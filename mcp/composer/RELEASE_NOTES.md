@@ -1,3 +1,24 @@
+# Composer v0.12.3
+
+- Generated media is kept. When a generation finishes for a clip, an audio
+  clip or the soundtrack of a composition that is already saved, the editor
+  saves the composition with the result. Before, the result lived only in the
+  unsaved editor state: reloading the page brought the clip back as a draft
+  with "Not generated yet". A composition that was never saved is not created
+  automatically.
+- A preview that cannot load its file shows a message and a link to the file
+  instead of a silent black frame. Preview videos are loaded with
+  `preload="auto"`.
+- Save & render stops with a message when an AI clip, audio clip or soundtrack
+  has no prompt and no file, instead of saving and queueing a render that
+  fails with "AI prompt required".
+
+Validation: panel build, UI tests, and a walk against a mocked API with a copy
+of a real composition and a real generated file: the save request after
+generation carries the stored file and the ready state.
+
+---
+
 # Composer v0.12.2
 
 - Media plays in the editor when the server's public address is a tunnel.
