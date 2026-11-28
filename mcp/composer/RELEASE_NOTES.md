@@ -1,3 +1,40 @@
+# Composer v0.12.0
+
+The editor is simpler. Nothing changes in the saved composition format, the
+tools or rendering, and the renderer worker stays at 0.11.3.
+
+- One place to edit. The right-hand inspector shows the composition's
+  settings when nothing is selected and the selected clip otherwise. The clip
+  dialog is gone, and so are the inspector's second copies of the text and
+  audio clip editors. Double-clicking a clip, or adding one, opens it in the
+  inspector. The soundtrack is selected and edited the same way.
+- An AI clip is a prompt and a Generate button. Only the fields that apply to
+  the kind are shown: voice for speech and avatars, presenter for avatars.
+  Reference images are picked from Storage and shown as thumbnails; ids and
+  URLs can still be typed under AI options. Model, aspect and size default to
+  automatic under AI options.
+- One length. For an AI video the Length field sets both the clip and the
+  requested generation length until the clip is generated; a new AI video clip
+  is 5 s on the timeline to match the 5 s it requests. Duration mode and the
+  timing rules are under Advanced timing.
+- Layout, trim/crop/motion, transitions, caption, text lettering and fitting,
+  audio trim and processing are collapsed sections.
+- One Add menu on the timeline replaces the toolbar buttons, the inspector's
+  add buttons and the dialog's generate buttons. Voice-over and Sound effect
+  now create that kind directly.
+- Connections (Storage, Media Studio, renderer) and where renders run moved
+  from the header into a settings menu, which shows a dot when something
+  needs attention.
+- The panel source is split: `editor-inspector.tsx`, `editor-menus.tsx` and
+  `editor-advanced.tsx` next to `ComposerPanel.tsx`.
+
+Validation: panel bundle build and import check, the UI regression tests, the
+Composer Go suite, and a walk through adding AI video, voice-over, reference
+images and the menus against a mocked API with the dashboard theme. Generation
+against Media Studio was not exercised in that walk.
+
+---
+
 # Composer v0.11.3
 
 - Browser captures no longer depend on host fonts. The renderer worker
