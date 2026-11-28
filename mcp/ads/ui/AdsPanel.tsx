@@ -4,6 +4,7 @@ import AudienceFields, { freshAudienceDraft, audienceDefinition, audienceDefinit
 import CampaignSettings from "./CampaignSettings";
 import CampaignBuilder from "./CampaignBuilder";
 import ConversionsWorkspace from "./ConversionsWorkspace";
+import LeadsWorkspace from "./LeadsWorkspace";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Area,
@@ -1341,7 +1342,7 @@ export default function AdsPanel({ projectId, installId }: NativePanelProps) {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [campaignBuilderOpen, setCampaignBuilderOpen] = useState(false);
-  const [activeView, setActiveView] = useState<"overview" | "campaigns" | "audiences" | "conversions">("overview");
+  const [activeView, setActiveView] = useState<"overview" | "campaigns" | "audiences" | "conversions" | "leads">("overview");
   const [performance, setPerformance] = useState<PerformanceResponse | null>(null);
   const [comparison, setComparison] = useState<PerformanceResponse | null>(null);
   const [loadingPerformance, setLoadingPerformance] = useState(false);
@@ -2325,7 +2326,7 @@ export default function AdsPanel({ projectId, installId }: NativePanelProps) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => (activeView === "audiences" || activeView === "conversions") ? setAudienceRefreshKey((current) => current + 1) : Promise.all([refreshCampaigns(selected), refreshPerformance(selected, true)])}
+                    onClick={() => (activeView === "audiences" || activeView === "conversions" || activeView === "leads") ? setAudienceRefreshKey((current) => current + 1) : Promise.all([refreshCampaigns(selected), refreshPerformance(selected, true)])}
                     disabled={loadingCampaigns || loadingPerformance}
                     aria-label="Refresh account data"
                     title="Refresh account data"
@@ -2344,7 +2345,7 @@ export default function AdsPanel({ projectId, installId }: NativePanelProps) {
               </header>
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-2">
                 <div className="inline-flex h-8 rounded border border-border bg-bg-input p-0.5">
-                  {(["overview", "campaigns", "audiences", "conversions"] as const).map((view) => (
+                  {(["overview", "campaigns", "audiences", "conversions", "leads"] as const).map((view) => (
                     <button
                       key={view}
                       type="button"
@@ -2356,7 +2357,7 @@ export default function AdsPanel({ projectId, installId }: NativePanelProps) {
                   ))}
                 </div>
                 {activeView === "campaigns" && selected.platform === "google" && <button type="button" onClick={() => setCampaignBuilderOpen(true)} className="h-8 rounded border border-border px-3 text-xs hover:bg-bg-input">Create campaign</button>}
-                {activeView !== "audiences" && <div className="grid w-full grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 sm:flex sm:w-auto sm:flex-wrap sm:justify-end">
+                {activeView !== "audiences" && activeView !== "leads" && <div className="grid w-full grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 sm:flex sm:w-auto sm:flex-wrap sm:justify-end">
                   <div className="col-span-3 inline-flex h-8 justify-self-end rounded border border-border p-0.5 sm:col-auto sm:justify-self-auto">
                     {[7, 30, 90].map((days) => (
                       <button
@@ -2388,6 +2389,8 @@ export default function AdsPanel({ projectId, installId }: NativePanelProps) {
               <div className="min-h-0 flex-1 overflow-auto">
                 {activeView === "conversions" ? (
                   <ConversionsWorkspace key={selected.id} scopeKey={`${installId}:${scopedProject}`} account={selected} callTool={callTool} dateFrom={dateFrom} dateTo={dateTo} refreshKey={audienceRefreshKey} cacheRefreshKey={conversionCacheKey} />
+                ) : activeView === "leads" ? (
+                  <LeadsWorkspace key={selected.id} account={selected} callTool={callTool} refreshKey={audienceRefreshKey} />
                 ) : activeView === "audiences" ? (
                   <AudienceWorkspace account={selected} callTool={callTool} refreshKey={audienceRefreshKey} />
                 ) : activeView === "overview" ? (
