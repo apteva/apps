@@ -57,6 +57,8 @@ type ContainerState struct {
 	Running  bool   `json:"running"`
 	Health   string `json:"health"`
 	ExitCode int    `json:"exit_code"`
+	// portsJSON is Docker's NetworkSettings.Ports, read from the same inspect.
+	portsJSON json.RawMessage
 }
 
 func (d LocalDocker) Probe(ctx context.Context) error {
@@ -176,6 +178,9 @@ func (d LocalDocker) Inspect(ctx context.Context, containerName string) (*Contai
 				Status string `json:"Status"`
 			} `json:"Health"`
 		} `json:"State"`
+		NetworkSettings struct {
+			Ports json.RawMessage `json:"Ports"`
+		} `json:"NetworkSettings"`
 	}
 	if err := json.Unmarshal([]byte(raw), &arr); err != nil {
 		return nil, err
@@ -183,7 +188,7 @@ func (d LocalDocker) Inspect(ctx context.Context, containerName string) (*Contai
 	if len(arr) == 0 {
 		return nil, errors.New("container not found")
 	}
-	st := &ContainerState{ID: arr[0].ID, Status: arr[0].State.Status, Running: arr[0].State.Running, ExitCode: arr[0].State.ExitCode}
+	st := &ContainerState{ID: arr[0].ID, Status: arr[0].State.Status, Running: arr[0].State.Running, ExitCode: arr[0].State.ExitCode, portsJSON: arr[0].NetworkSettings.Ports}
 	if arr[0].State.Health != nil {
 		st.Health = arr[0].State.Health.Status
 	}
@@ -396,6 +401,9 @@ func (d *RemoteDocker) Inspect(ctx context.Context, containerName string) (*Cont
 				Status string `json:"Status"`
 			} `json:"Health"`
 		} `json:"State"`
+		NetworkSettings struct {
+			Ports json.RawMessage `json:"Ports"`
+		} `json:"NetworkSettings"`
 	}
 	if err := json.Unmarshal([]byte(raw), &arr); err != nil {
 		return nil, err
@@ -403,7 +411,7 @@ func (d *RemoteDocker) Inspect(ctx context.Context, containerName string) (*Cont
 	if len(arr) == 0 {
 		return nil, errors.New("container not found")
 	}
-	st := &ContainerState{ID: arr[0].ID, Status: arr[0].State.Status, Running: arr[0].State.Running, ExitCode: arr[0].State.ExitCode}
+	st := &ContainerState{ID: arr[0].ID, Status: arr[0].State.Status, Running: arr[0].State.Running, ExitCode: arr[0].State.ExitCode, portsJSON: arr[0].NetworkSettings.Ports}
 	if arr[0].State.Health != nil {
 		st.Health = arr[0].State.Health.Status
 	}

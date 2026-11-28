@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	sdk "github.com/apteva/app-sdk"
 	"net"
 	"strconv"
 	"strings"
@@ -72,20 +73,100 @@ func savePublishedPorts(db *sql.DB, id string, ports []PortSpec) error {
 	}
 	return tx.Commit()
 }
-func publicWorkloadURL(host string, port PortSpec) string {
-	ip := net.ParseIP(strings.Trim(port.BindAddr, "[]"))
-	if port.Protocol != "tcp" || port.HostPort <= 0 {
-		return ""
-	}
-	if host == "" {
-		host = strings.Trim(port.BindAddr, "[]")
-		if ip != nil && ip.IsUnspecified() {
-			host = "127.0.0.1"
+
+// reportedHost is the address a port is reported at. A port bound to one
+// specific address (for example a private or WireGuard IP) is reported at that
+// address, where it listens; only wildcard binds use the remote machine's
+// public address. Loopback ports on a remote machine are not reachable from
+// here and get no address. remoteHost is empty for local workloads.
+func reportedHost(remote bool, remoteHost string, port PortSpec) string {
+	bind := strings.Trim(port.BindAddr, "[]")
+	ip := net.ParseIP(bind)
+	switch {
+	case ip != nil && ip.IsUnspecified():
+		if remote {
+			return strings.Trim(remoteHost, "[]")
 		}
-	} else if ip != nil && ip.IsLoopback() {
+		return "127.0.0.1"
+	case remote && ip != nil && ip.IsLoopback():
 		return ""
+	default:
+		return bind
 	}
-	return "http://" + net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port.HostPort))
+}
+
+// workloadURLs returns public_url and health_url for a workload's ports: the
+// first published TCP port, or the published port of health_port when set.
+func workloadURLs(remote bool, remoteHost string, ports []PortSpec, spec RunSpec) (publicURL, healthURL string) {
+	var first *PortSpec
+	for i := range ports {
+		if ports[i].Protocol == "tcp" && ports[i].HostPort > 0 {
+			first = &ports[i]
+			break
+		}
+	}
+	if first == nil {
+		return "", ""
+	}
+	if host := reportedHost(remote, remoteHost, *first); host != "" {
+		publicURL = "http://" + net.JoinHostPort(host, strconv.Itoa(first.HostPort))
+	}
+	if spec.HealthPath == "" || spec.DisableHealthCheck {
+		return publicURL, ""
+	}
+	health := first
+	if spec.HealthPort > 0 {
+		health = nil
+		for i := range ports {
+			if ports[i].Protocol == "tcp" && ports[i].ContainerPort == spec.HealthPort && ports[i].HostPort > 0 {
+				health = &ports[i]
+			}
+		}
+	}
+	if health == nil {
+		return publicURL, ""
+	}
+	if host := reportedHost(remote, remoteHost, *health); host != "" {
+		scheme := spec.HealthScheme
+		if scheme == "" {
+			scheme = "http"
+		}
+		healthURL = scheme + "://" + net.JoinHostPort(host, strconv.Itoa(health.HostPort)) + spec.HealthPath
+	}
+	return publicURL, healthURL
+}
+
+func publicWorkloadURL(host string, port PortSpec) string {
+	url, _ := workloadURLs(host != "", host, []PortSpec{port}, RunSpec{})
+	return url
+}
+
+func portsChanged(old, current []PortSpec) bool {
+	if len(old) != len(current) {
+		return true
+	}
+	for i := range old {
+		if old[i].HostPort != current[i].HostPort {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshWorkloadPorts saves the host ports Docker actually published and the
+// URLs that follow from them. Docker picks a new host port for an automatic
+// (host_port 0) binding on every start and restart, so the stored values
+// must follow it.
+func refreshWorkloadPorts(appCtx *sdk.AppCtx, db *sql.DB, id string, targetID int64, spec RunSpec, ports []PortSpec) error {
+	if err := savePublishedPorts(db, id, ports); err != nil {
+		return err
+	}
+	host := ""
+	if targetID > 0 {
+		host = remotePublicHost(appCtx, targetID)
+	}
+	publicURL, healthURL := workloadURLs(targetID > 0, host, ports, spec)
+	return updateWorkload(db, id, map[string]any{"public_url": publicURL, "health_url": healthURL})
 }
 
 type workloadHealthProber interface {
