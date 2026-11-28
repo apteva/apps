@@ -231,10 +231,8 @@ func RequiredBaseBars(p *Program) int {
 			}
 		}
 		for _, a := range r.Actions {
-			for _, e := range []*Expr{a.Price, a.Stop, a.Target, a.Value, a.Weight} {
-				if e != nil {
-					total = max(total, need(*e, 0))
-				}
+			for _, e := range a.Exprs() {
+				total = max(total, need(*e, 0))
 			}
 		}
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"sort"
 
 	"encoding/json"
 	"errors"
@@ -1347,8 +1348,98 @@ func captureBacktestMarketBarsAdjusted(parent context.Context, symbols []string,
 	if parent == nil {
 		parent = context.Background()
 	}
-	err := sdk.CallAppResultContext(parent, globalCtx.PlatformAPI(), "trading", "market_bars_capture", map[string]any{"symbols": symbols, "interval": interval, "start_at": startAt.Format(time.RFC3339), "end_at": endAt.Format(time.RFC3339), "adjustment_mode": adjustmentMode}, &out)
-	return out.Bars, out.Steps, out.Source, err
+	call := func(batch []string) ([]*BacktestMarketBar, int, string, error) {
+		out.Bars, out.Steps, out.Source = nil, 0, ""
+		err := sdk.CallAppResultContext(parent, globalCtx.PlatformAPI(), "trading", "market_bars_capture", map[string]any{"symbols": batch, "interval": interval, "start_at": startAt.Format(time.RFC3339), "end_at": endAt.Format(time.RFC3339), "adjustment_mode": adjustmentMode}, &out)
+		return out.Bars, out.Steps, out.Source, err
+	}
+	batches := captureBatches(symbols, interval, startAt, endAt)
+	if len(batches) == 1 {
+		return call(symbols)
+	}
+	var parts [][]*BacktestMarketBar
+	source := ""
+	for _, batch := range batches {
+		bars, _, src, err := call(batch)
+		if err != nil {
+			return nil, 0, src, err
+		}
+		if source == "" {
+			source = src
+		} else if src != source {
+			source = "mixed"
+		}
+		parts = append(parts, bars)
+	}
+	bars, steps := mergeCapturedBatches(parts)
+	if steps == 0 {
+		return nil, 0, source, errors.New("market bars have no common timestamps across symbols")
+	}
+	return bars, steps, source, nil
+}
+
+// captureBarBudget keeps one Trading reply well under the platform's 16 MiB
+// app-call limit (a captured bar serializes to roughly 300 bytes).
+const captureBarBudget = 30000
+
+// captureBatches splits a universe so each capture call stays within budget.
+func captureBatches(symbols []string, interval string, startAt, endAt time.Time) [][]string {
+	step := backtestIntervalDuration(interval)
+	perSymbol := 1
+	if step > 0 {
+		perSymbol = int(endAt.Sub(startAt)/step) + 1
+	}
+	size := max(1, captureBarBudget/max(perSymbol, 1))
+	var out [][]string
+	for i := 0; i < len(symbols); i += size {
+		out = append(out, symbols[i:min(i+size, len(symbols))])
+	}
+	if len(out) == 0 {
+		out = [][]string{symbols}
+	}
+	return out
+}
+
+// mergeCapturedBatches keeps the timestamps every batch shares, as Trading
+// does within one capture, and renumbers steps over that common clock.
+func mergeCapturedBatches(parts [][]*BacktestMarketBar) ([]*BacktestMarketBar, int) {
+	common := map[int64]int{}
+	for _, bars := range parts {
+		seen := map[int64]bool{}
+		for _, b := range bars {
+			if !seen[b.T] {
+				seen[b.T] = true
+				common[b.T]++
+			}
+		}
+	}
+	var times []int64
+	for t, n := range common {
+		if n == len(parts) {
+			times = append(times, t)
+		}
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+	index := make(map[int64]int, len(times))
+	for i, t := range times {
+		index[t] = i
+	}
+	var out []*BacktestMarketBar
+	for _, bars := range parts {
+		for _, b := range bars {
+			if i, ok := index[b.T]; ok {
+				b.Step = i + 1 // Trading numbers steps from 1
+				out = append(out, b)
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Step != out[j].Step {
+			return out[i].Step < out[j].Step
+		}
+		return out[i].Symbol < out[j].Symbol
+	})
+	return out, len(times)
 }
 
 func normalizeBacktestAdjustmentMode(value string) (string, error) {

@@ -29,13 +29,17 @@ the evaluator and execution engine contain no strategy-name or ticker branches.
 - Multi-symbol programs: `symbols` lists 1–500 instruments; expressions read the
   rule's current symbol or name one (`{"metric":"close","symbol":"KO"}`); rules
   with `for_each` run once per symbol. Correlation and beta against a named
-  symbol, calendar metrics (`day_of_month`, `month`), and scalar operators
+  symbol, calendar metrics (`day_of_month`, `month`, and `date` as YYYYMMDD in the
+  program timezone), and scalar operators
   `sign`, `log`, `exp`, `sqrt`, `clamp`, `if`.
 - Cross-sectional operators that evaluate an expression for every symbol at
   the same moment: `cs_rank`, `cs_zscore`, `cs_demean`, `cs_count`, `top`,
   `bottom`, `quantile`. Ties break by symbol; symbols without data drop out.
 - The `target` action: a signed weight per symbol, normalized as long and short
   legs, to a gross, or as given; per-symbol and gross caps; a turnover band.
+  The weight is either one `weight` expression evaluated for every symbol, or a
+  `weights` map with one expression per named symbol (unnamed symbols get 0),
+  for books whose legs differ by symbol, such as pairs.
   Closes and sales are ordered before buys. Working target orders that already
   get within a tenth of their size of the new book are kept, not replaced.
 - Opt-in spot shorts (`simulation.shorts`): proceeds to cash, continuous borrow
@@ -104,6 +108,28 @@ an explicitly named OCO group.
 Unknown program fields, invalid operators, invalid schedules, cycles, excessive
 history and incompatible timeframes are rejected. Expression depth is bounded;
 programs are data, not unrestricted executable source.
+
+## Pairs research: distance method
+
+`strategy_pairs_build` compiles the distance method of Gatev, Goetzmann &
+Rouwenhorst (2006) into one program. For each month from `start_at` it takes
+the trailing `formation_months` (default 12) of daily closes, keeps symbols with
+a close on every day, normalizes each to a cumulative index and picks the
+`pairs` (default 20) with the smallest sum of squared deviations. During the
+next `trading_months` (default 6) a pair opens when the spread of the two
+prices, renormalized at the formation close, passes `entry_sd` (default 2)
+formation standard deviations: short the rich leg, long the cheap one. It
+closes when the prices cross or the window ends. Portfolios start every month
+and overlap. Each pair slot is a direction variable updated by `set` actions
+and gated by `date`; one `target` action with a `weights` map nets every open
+leg into the book. Selection reads only data before each trading window; the
+program carries the selected pairs, base prices and σ as constants, so it is a
+dated research program, not a live strategy.
+
+The capture uses the Trading source's adjustment. With Yahoo that is split
+adjusted only, so dividends are missing from both legs; the paper uses total
+returns. The universe is whatever you pass, so a list of today's large caps
+carries survivorship bias.
 
 ## Market observations and execution
 

@@ -4,6 +4,7 @@ Strategies v0.1 owns automated strategies and research. It is a project-scoped
 Apteva app with its own database and a required integration with Trading >=0.16.
 
 - Versioned `trading-rules/1` strategy programs: one engine for backtests, validation and live assignments, from single-instrument trade rules to 500-symbol long/short books.
+- `strategy_pairs_build`: distance-method pairs selection (Gatev, Goetzmann & Rouwenhorst 2006) compiled into a rule program with overlapping monthly portfolios.
 - Strategy evaluation, assignments, scheduling and promotion scorecards.
 - Event backtests, agent simulations, validation suites and portable reports.
 - Sourced CSV market-data import and strategy performance attribution.

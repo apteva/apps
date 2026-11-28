@@ -1,3 +1,31 @@
+# Strategies v0.4.0
+
+- **`strategy_pairs_build`**: the distance method of Gatev, Goetzmann &
+  Rouwenhorst (2006). Each month it takes the trailing formation window
+  (default 12 months) of daily closes, picks the pairs (default 20) whose
+  normalized prices stayed closest, and trades them over the next window
+  (default 6 months): open past 2 formation standard deviations, close when
+  the prices cross or the window ends. Portfolios start monthly and overlap.
+  The result is one `trading-rules/1` program, optionally saved as a strategy,
+  backtested by the same engine. Selection reads only data before each
+  trading window.
+- **`date` metric**: the evaluation date as YYYYMMDD in the program timezone.
+- **`target.weights`**: a map from symbol to its own weight expression, for
+  books whose legs differ by symbol. Unnamed symbols get weight 0.
+- **Large captures**: market-bar capture is split into symbol batches so a
+  long daily history for a 100+ symbol universe stays under the platform's
+  16 MiB app-call limit. Batches are merged on their common timestamps.
+- **Speed**: the engine cached nothing about a program's timeframes and
+  re-walked every expression on every bar event. Large programs now run over
+  50 times faster (100 symbols, 1,140 rule actions, 245k events: 6.9 s).
+- The engine source hash changes, so backtest bundles exported by 0.3.x no
+  longer reproduce byte-for-byte; re-run them on 0.4.0.
+- Paper test: 20 pairs from 110 US large caps, 59 overlapping portfolios,
+  daily bars 2022-01-03 to 2026-11-27, $1M, 10 bps fees, 5 bps slippage:
+  +6.7% (1.3% a year), annual volatility 2.4%, max drawdown -2.8%, Sharpe
+  0.56, average gross exposure 60%. Fees and slippage took $57.6k of $124.4k
+  gross trading P&L. The single KO/PEP pair lost 20.7% over two years.
+
 # Strategies v0.3.3
 
 - The `pairs_ko_pep` preset stops out. It flattens when the spread's z-score

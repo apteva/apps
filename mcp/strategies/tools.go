@@ -69,6 +69,21 @@ func (a *App) researchTools() []sdk.Tool {
 			}, []string{"portfolio_id"}),
 			Handler: nil},
 
+		{Name: "strategy_pairs_build", Description: "Build a pairs-trading program with the distance method of Gatev, Goetzmann & Rouwenhorst (2006). Each month it forms a portfolio from the trailing formation window: the pairs whose normalized prices stayed closest (minimum sum of squared deviations). During the next trading window a pair opens when its spread passes entry_sd formation standard deviations, short the rich leg and long the cheap one, and closes when prices cross or the window ends. Portfolios overlap. Pass name to save the program as a strategy; backtest it with strategy_backtest_create from the first trade month with simulation shorts enabled.",
+			InputSchema: schemaObject(map[string]any{
+				"symbols":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Equity universe to search, 2-500 symbols."},
+				"start_at":         map[string]any{"type": "string", "description": "First trading month, YYYY-MM-DD. Formation data before it is captured automatically."},
+				"end_at":           map[string]any{"type": "string", "description": "Last trading day, YYYY-MM-DD; default today."},
+				"formation_months": map[string]any{"type": "integer", "description": "Default 12."},
+				"trading_months":   map[string]any{"type": "integer", "description": "Default 6."},
+				"pairs":            map[string]any{"type": "integer", "description": "Pairs per portfolio; default 20."},
+				"entry_sd":         map[string]any{"type": "number", "description": "Entry threshold in formation standard deviations; default 2."},
+				"gross":            map[string]any{"type": "number", "description": "Gross exposure if every pair in every live portfolio were open; default 1.5, max 2."},
+				"min_trade_pct":    map[string]any{"type": "number", "description": "Skip resizing trades smaller than this percent of equity; default 0.1."},
+				"name":             map[string]any{"type": "string", "description": "Save the program as a strategy with this name. Without it the definition is returned."},
+				"description":      map[string]any{"type": "string"},
+			}, []string{"symbols", "start_at"}),
+			Handler: a.toolStrategyPairsBuild},
 		{Name: "strategy_create", Description: "Create a versioned strategy from a trading-rules/1 program. The same program backtests and runs live. Call strategy_catalog for syntax and complete programs, and strategy_validate to check a definition before saving.",
 			InputSchema: schemaObject(map[string]any{
 				"name":                map[string]any{"type": "string"},

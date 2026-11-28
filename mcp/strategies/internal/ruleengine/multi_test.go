@@ -476,3 +476,48 @@ func TestTargetKeepsWorkingOrdersThatCoverTheBook(t *testing.T) {
 		t.Fatalf("commands = %+v, want cancel then a 100-share buy", commands)
 	}
 }
+
+// A weights map sets each named symbol's weight; unnamed symbols are flat.
+// The date metric gates the book to a calendar window.
+func TestTargetWeightsMapAndDateWindow(t *testing.T) {
+	syms := []string{"AAA", "BBB", "CCC"}
+	closes := trendingCloses(syms, 12)
+	start := float64(day0.AddDate(0, 0, 3).Year()*10000 + int(day0.AddDate(0, 0, 3).Month())*100 + day0.AddDate(0, 0, 3).Day())
+	live := Operation("if", Operation(">=", Expr{Metric: "date"}, Number(start)), Number(1), Number(0))
+	book := Rule{ID: "book", On: "bar.close", Actions: []Action{{Kind: "target", Weights: map[string]Expr{
+		"AAA": Operation("*", Number(0.3), live),
+		"BBB": Operation("*", Number(-0.2), live),
+	}, Construct: &Construct{Normalize: "none"}}}}
+	p := multiProgram(syms, book)
+	if err := Validate(p); err != nil {
+		t.Fatal(err)
+	}
+	e, out := runMulti(t, p, shortsConfig(), dailyTape(closes))
+	firstFill := time.Time{}
+	for _, o := range out {
+		if o.Type == "fill" && firstFill.IsZero() {
+			firstFill = o.At
+		}
+	}
+	if firstFill.Before(day0.AddDate(0, 0, 3)) {
+		t.Fatalf("traded before the date window opened: %s", firstFill)
+	}
+	eq := sim.Equity(shortsConfig(), e.State)
+	for symbol, want := range map[string]float64{"AAA": 0.3, "BBB": -0.2, "CCC": 0} {
+		got := e.State.Positions[symbol].Qty * e.State.Quotes[symbol].Price / eq
+		if math.Abs(got-want) > 0.03 {
+			t.Fatalf("%s weight = %.3f, want %.2f", symbol, got, want)
+		}
+	}
+	one := Number(1)
+	bad := []Action{
+		{Kind: "target", Weight: &one, Weights: map[string]Expr{"AAA": Number(1)}},
+		{Kind: "target", Weights: map[string]Expr{"ZZZ": Number(1)}},
+		{Kind: "flatten", Weights: map[string]Expr{"AAA": Number(1)}},
+	}
+	for i, a := range bad {
+		if err := Validate(multiProgram(syms, Rule{ID: "r", On: "bar.close", Actions: []Action{a}})); err == nil {
+			t.Fatalf("bad action %d validated", i)
+		}
+	}
+}

@@ -113,11 +113,9 @@ func liveSupport(def *StrategyDefinition) error {
 			}
 		}
 		for _, a := range r.Actions {
-			for _, e := range []*rules.Expr{a.Price, a.Stop, a.Target, a.Value, a.Weight} {
-				if e != nil {
-					if err := visit(*e, 0); err != nil {
-						return err
-					}
+			for _, e := range a.Exprs() {
+				if err := visit(*e, 0); err != nil {
+					return err
 				}
 			}
 			if a.Kind == "target" {

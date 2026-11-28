@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: strategies
 display_name: Strategies
-version: 0.3.3
+version: 0.4.0
 description: Rule-program strategies from single-instrument trade rules to 500-symbol long/short books, with one engine
   for event backtests, validation and live assignments, plus scheduling, research and performance attribution.
   Integrates with Trading for market data, authoritative portfolios and order execution.
@@ -66,6 +66,9 @@ provides:
     description: Discover rule-engine syntax, live limits, workflow, research presets and trade examples.
   - name: strategy_create
     description: Create a versioned trading-rules/1 strategy program; call strategy_catalog first.
+  - name: strategy_pairs_build
+    description: Build a Gatev-Goetzmann-Rouwenhorst distance-method pairs program from captured daily history;
+      overlapping monthly portfolios, optional save as a strategy.
   - name: strategy_update
     description: Update a deterministic strategy; definition changes create a new version.
   - name: strategy_get
@@ -183,7 +186,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: strategies/v0.3.3
+    ref: strategies/v0.4.0
     entry: mcp/strategies
   port: 8080
   health_check: /health

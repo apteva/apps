@@ -436,7 +436,15 @@ func (c context) target(rule string, a Action) ([]sim.Command, error) {
 	for _, symbol := range symbols {
 		x := c
 		x.symbol = symbol
-		w, err := x.eval(*a.Weight, 0)
+		expr := a.Weight
+		if a.Weights != nil {
+			e, ok := a.Weights[symbol]
+			if !ok {
+				e = Number(0)
+			}
+			expr = &e
+		}
+		w, err := x.eval(*expr, 0)
 		if errors.Is(err, ErrUnavailable) || s.Quotes[symbol].Price <= 0 {
 			held++
 			continue

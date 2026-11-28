@@ -70,23 +70,44 @@ type Rule struct {
 }
 
 type Action struct {
-	Kind               string     `json:"kind"` // enter, flatten, cancel, set, target
-	Symbol             string     `json:"symbol,omitempty"`
-	Weight             *Expr      `json:"weight,omitempty"`
-	Construct          *Construct `json:"construct,omitempty"`
-	Name               string     `json:"name,omitempty"`
-	Value              *Expr      `json:"value,omitempty"`
-	Side               string     `json:"side,omitempty"`
-	OrderType          string     `json:"order_type,omitempty"`
-	Price              *Expr      `json:"price,omitempty"`
-	Stop               *Expr      `json:"stop,omitempty"`
-	Target             *Expr      `json:"target,omitempty"`
-	StopPct            float64    `json:"stop_pct,omitempty"`
-	TargetPct          float64    `json:"target_pct,omitempty"`
-	TrailActivationPct float64    `json:"trail_activation_pct,omitempty"`
-	TrailDistancePct   float64    `json:"trail_distance_pct,omitempty"`
-	Sizing             Sizing     `json:"sizing,omitzero"`
-	Group              string     `json:"group,omitempty"`
+	Kind               string          `json:"kind"` // enter, flatten, cancel, set, target
+	Symbol             string          `json:"symbol,omitempty"`
+	Weight             *Expr           `json:"weight,omitempty"`
+	Weights            map[string]Expr `json:"weights,omitempty"` // target: one weight per named symbol; unnamed symbols get 0
+	Construct          *Construct      `json:"construct,omitempty"`
+	Name               string          `json:"name,omitempty"`
+	Value              *Expr           `json:"value,omitempty"`
+	Side               string          `json:"side,omitempty"`
+	OrderType          string          `json:"order_type,omitempty"`
+	Price              *Expr           `json:"price,omitempty"`
+	Stop               *Expr           `json:"stop,omitempty"`
+	Target             *Expr           `json:"target,omitempty"`
+	StopPct            float64         `json:"stop_pct,omitempty"`
+	TargetPct          float64         `json:"target_pct,omitempty"`
+	TrailActivationPct float64         `json:"trail_activation_pct,omitempty"`
+	TrailDistancePct   float64         `json:"trail_distance_pct,omitempty"`
+	Sizing             Sizing          `json:"sizing,omitzero"`
+	Group              string          `json:"group,omitempty"`
+}
+
+// Exprs lists the action's expressions, per-symbol target weights in symbol order.
+func (a Action) Exprs() []*Expr {
+	out := []*Expr{}
+	for _, e := range []*Expr{a.Price, a.Stop, a.Target, a.Value, a.Weight} {
+		if e != nil {
+			out = append(out, e)
+		}
+	}
+	symbols := make([]string, 0, len(a.Weights))
+	for symbol := range a.Weights {
+		symbols = append(symbols, symbol)
+	}
+	sort.Strings(symbols)
+	for _, symbol := range symbols {
+		e := a.Weights[symbol]
+		out = append(out, &e)
+	}
+	return out
 }
 
 // Construct turns raw signed target scores into an executable book.
@@ -255,7 +276,7 @@ func Validate(p *Program) error {
 		}
 		if e.Metric != "" {
 			switch e.Metric {
-			case "open", "high", "low", "close", "volume", "range", "body", "close_fraction", "sma", "ema", "stddev", "volatility", "rsi", "atr", "highest_high", "lowest_low", "return", "feature", "price", "bid", "ask", "position_qty", "entry_count", "minute", "weekday", "day_of_month", "month", "window_high", "window_low", "window_complete", "equity", "correlation", "beta":
+			case "open", "high", "low", "close", "volume", "range", "body", "close_fraction", "sma", "ema", "stddev", "volatility", "rsi", "atr", "highest_high", "lowest_low", "return", "feature", "price", "bid", "ask", "position_qty", "entry_count", "minute", "weekday", "day_of_month", "month", "date", "window_high", "window_low", "window_complete", "equity", "correlation", "beta":
 			default:
 				return fmt.Errorf("unsupported metric %q", e.Metric)
 			}
@@ -436,18 +457,16 @@ func Validate(p *Program) error {
 		}
 		var entries []Action
 		for _, a := range r.Actions {
-			for _, expr := range []*Expr{a.Price, a.Stop, a.Target, a.Value, a.Weight} {
-				if expr != nil {
-					if e := check(*expr, 0, map[string]bool{}); e != nil {
-						return e
-					}
+			for _, expr := range a.Exprs() {
+				if e := check(*expr, 0, map[string]bool{}); e != nil {
+					return e
 				}
 			}
 			if a.Symbol != "" && (!universe[a.Symbol] || (a.Kind != "enter" && a.Kind != "flatten" && a.Kind != "cancel")) {
 				return errors.New("action symbol must be a program symbol on enter, flatten or cancel")
 			}
-			if a.Kind != "target" && (a.Weight != nil || a.Construct != nil) {
-				return errors.New("weight and construct belong to target actions")
+			if a.Kind != "target" && (a.Weight != nil || a.Weights != nil || a.Construct != nil) {
+				return errors.New("weight, weights and construct belong to target actions")
 			}
 			if !bound && a.Kind != "target" {
 				for _, expr := range []*Expr{a.Price, a.Stop, a.Target, a.Value} {
@@ -467,8 +486,13 @@ func Validate(p *Program) error {
 			case "flatten", "cancel":
 			case "target":
 				targets++
-				if r.ForEach || a.Weight == nil {
-					return errors.New("target requires a rule without for_each and a weight expression")
+				if r.ForEach || (a.Weight == nil) == (a.Weights == nil) {
+					return errors.New("target requires a rule without for_each and either a weight expression or a weights map")
+				}
+				for symbol := range a.Weights {
+					if !universe[symbol] {
+						return fmt.Errorf("target weights name %s, which is not a program symbol", symbol)
+					}
 				}
 				if err := validateConstruct(a.Construct); err != nil {
 					return err
@@ -569,7 +593,7 @@ func symbolBound(p *Program, e Expr, depth int) bool {
 	}
 	if e.Metric != "" {
 		switch e.Metric {
-		case "minute", "weekday", "day_of_month", "month", "equity":
+		case "minute", "weekday", "day_of_month", "month", "date", "equity":
 			return true
 		}
 		if e.Symbol == "" && e.Input != nil {

@@ -36,12 +36,22 @@ type windowState struct {
 // triggers. It is derived from the tape and never serialized whole.
 type Runtime struct {
 	limits     map[string]int
+	frameSet   map[string]bool
 	location   *time.Location
 	Bars       map[string][]Candle    `json:"bars"`
 	Aggregates map[string]aggregate   `json:"aggregates"`
 	Windows    map[string]windowState `json:"windows"`
 	Variables  map[string]float64     `json:"variables"`
 	Fired      map[string]string      `json:"fired"`
+}
+
+// programFrames caches frames(p): observe runs on every bar event, and walking
+// a large program each time dominated runs with thousands of actions.
+func (r *Runtime) programFrames(p *Program) map[string]bool {
+	if r.frameSet == nil {
+		r.frameSet = frames(p)
+	}
+	return r.frameSet
 }
 
 func (r *Runtime) timezone(p *Program) *time.Location {
@@ -109,10 +119,8 @@ func historyLimits(p *Program) map[string]int {
 			}
 		}
 		for _, action := range rule.Actions {
-			for _, expr := range []*Expr{action.Price, action.Stop, action.Target, action.Value, action.Weight} {
-				if expr != nil {
-					visit(*expr)
-				}
+			for _, expr := range action.Exprs() {
+				visit(*expr)
 			}
 		}
 	}
@@ -145,10 +153,8 @@ func frames(p *Program) map[string]bool {
 			}
 		}
 		for _, a := range rule.Actions {
-			for _, e := range []*Expr{a.Price, a.Stop, a.Target, a.Value, a.Weight} {
-				if e != nil {
-					visit(*e)
-				}
+			for _, e := range a.Exprs() {
+				visit(*e)
 			}
 		}
 	}
@@ -165,7 +171,7 @@ func (r *Runtime) observe(p *Program, symbol string, in sim.Input) (map[string]b
 	}
 	fd, frameErr := duration(frame)
 	base, _ := duration(p.Timeframe)
-	if frameErr != nil || fd < base || fd%base != 0 || !frames(p)[frame] {
+	if frameErr != nil || fd < base || fd%base != 0 || !r.programFrames(p)[frame] {
 		return nil, errors.New("undeclared or incompatible rule candle timeframe")
 	}
 	d, _ := duration(frame)
@@ -187,7 +193,7 @@ func (r *Runtime) observe(p *Program, symbol string, in sim.Input) (map[string]b
 	if frame != p.Timeframe {
 		return closed, nil
 	}
-	for f := range frames(p) {
+	for f := range r.programFrames(p) {
 		if f == frame {
 			continue
 		}
@@ -551,7 +557,7 @@ func (c context) metric(e Expr) (float64, error) {
 	loc := c.runtime.timezone(p)
 	local := s.Now.In(loc)
 	switch e.Metric {
-	case "minute", "weekday", "day_of_month", "month", "equity":
+	case "minute", "weekday", "day_of_month", "month", "date", "equity":
 	default:
 		if c.symbol == "" && e.Input == nil {
 			return 0, errors.New("metric needs a symbol outside for_each rules")
@@ -584,6 +590,8 @@ func (c context) metric(e Expr) (float64, error) {
 		return float64(local.Day()), nil
 	case "month":
 		return float64(local.Month()), nil
+	case "date":
+		return float64(local.Year()*10000 + int(local.Month())*100 + local.Day()), nil
 	case "equity":
 		return sim.Equity(c.config, s), nil
 	case "entry_count":
