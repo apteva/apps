@@ -2,7 +2,7 @@
 
 ## 0.39.2 — 2026-11-28
 
-- Ships prebuilt packages for linux-amd64, linux-arm64, darwin-arm64 and darwin-amd64, like Workspaces. Installing or upgrading no longer downloads a Go toolchain and compiles the app; a new instance on the stock Apteva image only downloads and checks a package of about 5 MB. Platforms without a package still build from source.
+- Ships prebuilt packages for linux-amd64, linux-arm64, darwin-arm64 and darwin-amd64, like Workspaces. Installing or upgrading no longer downloads a Go toolchain and compiles the app; a new instance on the stock Apteva image only downloads and checks a package of about 7 MB. Platforms without a package still build from source.
 - Packages carry the whole built `ui/` folder: the panels and widgets, the embeddable chat (`ui/frontend.json` and the hashed client, React and styles files it lists, which Apteva Go's chat loads) and the voice capture worklet. `scripts/package-app.sh` now packs every built file under `ui/` and refuses a `frontend.json` whose version, files or checksums don't match the release.
 - No app changes since 0.39.1.
 
