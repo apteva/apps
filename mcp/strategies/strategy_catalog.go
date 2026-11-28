@@ -82,6 +82,24 @@ func strategyPresets(symbols []string) []strategyPreset {
 			{ID: "long_ko", On: "bar.close", When: canEnter(op("<", ref("z"), num(-2))), Actions: []rules.Action{resetHeld, {Kind: "enter", Symbol: "KO", Side: "buy", Sizing: half}}},
 			{ID: "short_pep", On: "bar.close", When: canEnter(op("<", ref("z"), num(-2))), Actions: []rules.Action{{Kind: "enter", Symbol: "PEP", Side: "sell", Sizing: half}}},
 		}}
+	// Jegadeesh & Titman (1993) 6/1/6: rank on the 6-month return skipping the
+	// last week; each month's cohort is held 6 months, so six cohorts overlap.
+	// Cohort c was ranked c months (21 bars) ago.
+	var winnerTerms, spreadTerms []rules.Expr
+	for c := 0; c < 6; c++ {
+		past := rules.Expr{Metric: "return", Period: 126, Offset: 5 + 21*c}
+		win := op("if", op("top", past, num(float64(decile))), num(1), num(0))
+		lose := op("if", op("bottom", past, num(float64(decile))), num(1), num(0))
+		winnerTerms = append(winnerTerms, win)
+		spreadTerms = append(spreadTerms, op("-", win, lose))
+	}
+	cohorts := func(terms []rules.Expr) rules.Expr {
+		total := terms[0]
+		for _, t := range terms[1:] {
+			total = op("+", total, t)
+		}
+		return total
+	}
 	return []strategyPreset{
 		{ID: "trend_rotation", Name: "Trend rotation", Description: "Monthly: hold up to four symbols that are above their 200-day average, chosen by 6-month return, equal weight, 25% cap. Long only; runs live.",
 			Definition: presetDefinition(daily(symbols, monthly("rotate", target(rotation, rules.Construct{Normalize: "gross", Gross: 1, MaxPosition: 0.25})), nil))},
@@ -97,6 +115,12 @@ func strategyPresets(symbols []string) []strategyPreset {
 		{ID: "news_sentiment", Name: "News sentiment", Shorts: true, Source: "Lopez-Lira & Tang (2023)",
 			Description: "Daily long/short on an imported sentiment score (feature sentiment.score in [-1, 1]), dollar neutral. Each score's available_at must be before the close it trades on.",
 			Definition:  presetDefinition(&rules.Program{Version: rules.Version, Symbols: symbols, Timeframe: "1d", Timezone: "America/New_York", Rules: []rules.Rule{{ID: "sentiment", On: "bar.close", Actions: []rules.Action{target(sentiment, rules.Construct{Normalize: "legs", Gross: 1, MinTradePct: 0.5})}}}})},
+		{ID: "momentum_jt", Name: "Momentum: winners minus losers", Shorts: true, Source: "Jegadeesh & Titman (1993)",
+			Description: "Monthly: rank the universe on its 6-month return, skipping the last week; buy the top decile and short the bottom decile, each month's picks held 6 months (six overlapping cohorts). Dollar neutral. Trades once 11 months of history exist.",
+			Definition:  presetDefinition(daily(symbols, monthly("momentum", target(cohorts(spreadTerms), rules.Construct{Normalize: "legs", Gross: 1, MinTradePct: 0.1})), nil))},
+		{ID: "momentum_winners", Name: "Momentum: winners only", Source: "Jegadeesh & Titman (1993), long leg",
+			Description: "Monthly: hold the top decile by 6-month return (skipping the last week), each month's picks kept 6 months, fully invested. Long only; runs live. Trades once 11 months of history exist.",
+			Definition:  presetDefinition(daily(symbols, monthly("momentum", target(cohorts(winnerTerms), rules.Construct{Normalize: "gross", Gross: 1, MinTradePct: 0.1})), nil))},
 		{ID: "pairs_ko_pep", Name: "Pairs: KO / PEP", Shorts: true, Source: "Gatev, Goetzmann & Rouwenhorst (2006)",
 			Description: "Trade the KO/PEP price ratio: when its 60-day z-score passes ±2, short the rich leg and buy the cheap one; flatten when it returns inside ±0.5. Stops out past ±3.5 or after 60 bars, then waits for the spread to revert inside ±0.5 before trading again.",
 			Definition:  presetDefinition(pairs)},

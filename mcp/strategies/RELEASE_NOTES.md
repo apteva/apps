@@ -1,3 +1,18 @@
+# Strategies v0.4.1
+
+- **Momentum templates** (Jegadeesh & Titman 1993, 6/1/6) in
+  `strategy_catalog`: `momentum_jt` ranks the universe monthly on its 6-month
+  return skipping the last week, buys the top decile and shorts the bottom
+  decile, and holds each month's picks for 6 months (six overlapping cohorts,
+  dollar neutral). `momentum_winners` keeps only the long leg, fully
+  invested, and runs live. Both take any symbol list; the decile follows its
+  size. They use only existing engine features (`return` with `offset`,
+  `top`/`bottom`, `target`).
+- Warm-up: a template started without history trades nothing until every
+  cohort's ranking has data (238 daily bars), then rebalances on the next
+  month; a symbol listed later stays out until its own history is long
+  enough. A test now covers this.
+
 # Strategies v0.4.0
 
 - **`strategy_pairs_build`**: the distance method of Gatev, Goetzmann &
