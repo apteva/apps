@@ -1,7 +1,7 @@
 import OutputPresets from "./output-presets";
 import ProcedurePreview from "./procedure-preview";
 import { Field } from "./editor-advanced";
-import { Filmstrip } from "./timeline-filmstrip";
+import { Filmstrip, useVideoPoster } from "./timeline-filmstrip";
 import { Inspector, patchAIInput } from "./editor-inspector";
 import { AddMenu, SettingsMenu } from "./editor-menus";
 // ComposerPanel - AI-native multi-track editor for the stable Composer timeline.
@@ -2598,6 +2598,16 @@ function PreviewStage({
   const activeVisuals = clips
     .filter((clip) => playhead >= clip.start && playhead < clip.start + clip.length)
     .sort((a, b) => Number(a.layout?.z_index || a.z_index || 0) - Number(b.layout?.z_index || b.z_index || 0));
+  // Video clips close to the playhead stay mounted, hidden and already seeked
+  // to where they will start, so moving into them does not begin with an
+  // empty player. Only the nearest few, to keep memory in check.
+  const warmVisuals = clips
+    .filter((clip) => clip.asset.type === "video" && resolved[clip.asset.src]?.url && !activeVisuals.includes(clip))
+    .map((clip) => ({ clip, distance: playhead < clip.start ? clip.start - playhead : playhead - (clip.start + clip.length) }))
+    .filter((entry) => entry.distance < 30)
+    .sort((a, b) => a.distance - b.distance)
+    .slice(0, 3)
+    .map((entry) => entry.clip);
   const activeAudio = audioClips.filter((clip) => clip.asset.type !== "silence" && playhead >= clip.start && playhead < clip.start + clip.length);
   const activeText = textClips.filter((text) => playhead >= text.start && playhead < text.start + text.length);
   const audioOnly = clips.length === 0 && audioClips.length > 0;
@@ -2634,6 +2644,9 @@ function PreviewStage({
             width: `min(100%, ${previewFrameMaxWidth(aspect)})`,
           }}
         >
+          {warmVisuals.map((clip) => (
+            <PreviewVisualLayer key={clip.id} clip={clip} asset={resolved[clip.asset.src]} playing={false} playhead={playhead} muted base={false} active={false} />
+          ))}
           {activeVisuals.map((clip, index) => (
             <PreviewVisualLayer
               key={clip.id}
@@ -2713,7 +2726,7 @@ function previewLayerStyle(clip: ClipDraft, base: boolean): React.CSSProperties 
   return style;
 }
 
-function PreviewVisualLayer({ clip, asset, playing, playhead, muted, base }: { clip: ClipDraft; asset?: ResolvedAsset; playing: boolean; playhead: number; muted: boolean; base: boolean }) {
+function PreviewVisualLayer({ clip, asset, playing, playhead, muted, base, active = true }: { clip: ClipDraft; asset?: ResolvedAsset; playing: boolean; playhead: number; muted: boolean; base: boolean; active?: boolean }) {
   const mediaRef = useRef<HTMLVideoElement | null>(null);
   const url = asset?.url || "";
   const localTime = Math.max(0, playhead - clip.start);
@@ -2733,20 +2746,42 @@ function PreviewVisualLayer({ clip, asset, playing, playhead, muted, base }: { c
     if (playing) media.play().catch(() => {}); else media.pause();
   }, [playing, playhead, clip.start, clip.source_start, clip.source_end, clip.playback_rate, localTime, url]);
   const [loadFailed, setLoadFailed] = useState(false);
-  useEffect(() => { setLoadFailed(false); }, [url]);
+  // The video is only shown once it has a frame, and not while a paused seek
+  // is in flight; a captured frame of the same moment stands in meanwhile, so
+  // scrubbing never shows an empty player or a frame from somewhere else.
+  const [hasFrame, setHasFrame] = useState(false);
+  const [seeking, setSeeking] = useState(false);
+  useEffect(() => { setLoadFailed(false); setHasFrame(false); setSeeking(false); }, [url]);
+  const poster = useVideoPoster(clip.asset.type === "video" ? url : "", (clip.source_start || 0) + localTime * (clip.playback_rate || 1));
+  const showVideo = hasFrame && !(seeking && !playing && poster);
   const fit = clip.layout?.fit || clip.fit || "cover";
   const camera = previewCameraAt(clip.transform, localTime);
   const crop = clip.crop;
   const mediaStyle = previewCropStyle(crop, fit, camera) as React.CSSProperties;
   return (
-    <div className="absolute" style={previewLayerStyle(clip, base)}>
+    <div className="absolute" style={active ? previewLayerStyle(clip, base) : { ...previewLayerStyle(clip, base), visibility: "hidden", pointerEvents: "none" }}>
       {!url ? <div className="w-full h-full border border-dashed border-border bg-bg-card flex items-center justify-center text-xs text-text-dim">{clip.ai?.status === "generating" ? "Generating..." : clip.ai ? "Not generated yet" : "Source missing"}</div>
         : loadFailed ? <div className="w-full h-full border border-dashed border-border bg-bg-card flex flex-col items-center justify-center gap-2 text-xs text-text-dim p-4 text-center">
             <span>This {clip.asset.type === "image" ? "image" : "video"} could not be loaded for the preview. It can still render.</span>
             <a href={url} target="_blank" rel="noreferrer" className="text-accent underline">Open the file</a>
           </div>
         : clip.asset.type === "image" ? <img src={url} alt="" draggable={false} style={mediaStyle} onError={() => setLoadFailed(true)} />
-          : <video ref={mediaRef} src={url} muted={muted} playsInline preload="auto" style={mediaStyle} onError={() => setLoadFailed(true)} />}
+          : <>
+            {poster && <img src={poster} alt="" draggable={false} style={mediaStyle} />}
+            {!poster && !hasFrame && <div className="w-full h-full flex items-center justify-center text-xs text-text-dim">Loading video...</div>}
+            <video
+              ref={mediaRef}
+              src={url}
+              muted={muted}
+              playsInline
+              preload="auto"
+              style={{ ...mediaStyle, opacity: showVideo ? 1 : 0 }}
+              onLoadedData={() => setHasFrame(true)}
+              onSeeking={() => setSeeking(true)}
+              onSeeked={() => setSeeking(false)}
+              onError={() => setLoadFailed(true)}
+            />
+          </>}
     </div>
   );
 }

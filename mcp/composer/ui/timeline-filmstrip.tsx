@@ -50,8 +50,10 @@ async function capture(url: string, strip: Strip) {
     const context = canvas.getContext("2d");
     if (!context) throw new Error("no canvas");
     for (let index = 0; index <= FRAME_COUNT; index++) {
-      const time = Math.min(Math.max(0, strip.duration - 0.05), (index * strip.duration) / FRAME_COUNT);
-      if (Math.abs(video.currentTime - time) > 0.01) {
+      // The first frame is taken just after the start and always through a
+      // seek: drawing right after load can give an empty picture.
+      const time = Math.min(Math.max(0, strip.duration - 0.05), Math.max(0.04, (index * strip.duration) / FRAME_COUNT));
+      if (Math.abs(video.currentTime - time) > 0.001) {
         video.currentTime = time;
         await once(video, "seeked", 15000);
       }
@@ -84,6 +86,27 @@ function stripFor(url: string): Strip {
 export function frameIndexAt(time: number, duration: number, count = FRAME_COUNT): number {
   if (!(duration > 0)) return 0;
   return Math.max(0, Math.min(count, Math.round((time / duration) * count)));
+}
+
+// The captured frame closest to a moment of the file, for use as a stand-in
+// picture while the real video is still loading or seeking. Falls back to the
+// nearest frame captured so far.
+export function useVideoPoster(url: string, time: number): string | undefined {
+  const [, redraw] = useState(0);
+  const strip = url ? stripFor(url) : null;
+  useEffect(() => {
+    if (!strip) return;
+    const listener = () => redraw((value) => value + 1);
+    strip.listeners.add(listener);
+    return () => { strip.listeners.delete(listener); };
+  }, [strip]);
+  if (!strip || strip.failed) return undefined;
+  const wanted = frameIndexAt(time, strip.duration);
+  for (let offset = 0; offset <= FRAME_COUNT; offset++) {
+    const frame = strip.frames[wanted - offset] || strip.frames[wanted + offset];
+    if (frame) return frame;
+  }
+  return undefined;
 }
 
 export function Filmstrip({

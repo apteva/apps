@@ -32,8 +32,12 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: composer
 display_name: Composer
-version: 0.13.0
+version: 0.13.1
 description: |
+  v0.13.1 smooths the preview player: moving the playhead into the middle of
+  a video shows a frame of that moment straight away while the video seeks,
+  instead of a black player, and nearby clips are loaded ahead of time.
+
   v0.13.0 shows what each clip is on the timeline: a video clip carries a
   filmstrip of its own frames along its length and an image clip shows the
   image, with the label on a dark band over it.

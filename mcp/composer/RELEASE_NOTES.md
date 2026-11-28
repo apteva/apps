@@ -1,3 +1,25 @@
+# Composer v0.13.1
+
+- No black player while scrubbing. When the playhead moves to another moment
+  of a video, or into a clip whose video has not loaded yet, the preview shows
+  the captured thumbnail frame nearest that moment until the video has the
+  real frame, then swaps to it. Before, the player was empty (black) while
+  the video loaded or seeked.
+- Nearby clips are warm. Up to three video clips within 30 s of the playhead
+  stay loaded, hidden and already seeked to where they will start, so
+  crossing into the next clip does not begin with a load.
+- The first thumbnail frame is taken through a seek just after the start;
+  drawing straight after load could give an empty picture.
+- With no thumbnail yet and no frame yet, the preview says "Loading video...".
+
+The stand-in frame is small (90 px high), so it looks soft for the moment it
+is shown. Files from another site have no thumbnails and behave as before.
+
+Validation: panel build and UI tests; with a real generated video, a seek to
+6 s shows the stand-in during the seek and the video after it.
+
+---
+
 # Composer v0.13.0
 
 - Timeline clips show their content. A video clip carries a filmstrip: frames
