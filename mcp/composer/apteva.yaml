@@ -2,8 +2,12 @@ schema: apteva-app/v1
 
 name: composer
 display_name: Composer
-version: 0.12.0
+version: 0.12.1
 description: |
+  v0.12.1 keeps the editor in step with queued AI jobs: a clip waiting on a
+  Media Studio job now becomes ready by itself when the job finishes, instead
+  of staying on "Generating" with the button disabled until the page reloads.
+
   v0.12.0 simplifies the editor. The inspector is the one place to edit:
   composition settings when nothing is selected, the clip when one is. The
   clip dialog and the duplicate clip lists are gone. A new AI clip is a prompt,

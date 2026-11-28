@@ -1,3 +1,19 @@
+# Composer v0.12.1
+
+- A clip waiting on a queued Media Studio job updates by itself. While any
+  visual clip, audio clip or the soundtrack is in the generating state, the
+  editor asks Composer every 5 seconds; Composer resumes the job by id and
+  returns the stored file when it is done, and the clip becomes ready. In
+  0.12.0 the editor never checked again and also disabled Generate in that
+  state, so the clip stayed on "Generating" until the page was reloaded even
+  though the job had finished.
+
+Validation: panel bundle build and import check, UI regression tests, and a
+walk through the queued, still-running and finished responses against a
+mocked API using a copy of a real composition.
+
+---
+
 # Composer v0.12.0
 
 The editor is simpler. Nothing changes in the saved composition format, the
