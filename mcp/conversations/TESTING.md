@@ -564,3 +564,12 @@ the first `spawn`; the driver checks that an agent message sent before the first
 helper started names the count and what the helpers won't change, that each
 helper has a short title that isn't its directive, that only the PAID todos
 were completed, and that the final answer names both refund requests.
+
+## Prebuilt packages (0.39.2)
+
+Packages are built from the committed tree with `scripts/package-app.sh
+conversations <version> --write-manifest` and checked before publishing by
+installing them on a clean server with `manifest_yaml` and `file://` artifact
+URLs: progress must say "Downloading prebuilt app…", `/ui/frontend.json`, every
+file it lists, the panels, the surface and `/ui/realtime-capture-worklet.js`
+must return 200, and a chat must answer.

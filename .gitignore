@@ -84,3 +84,6 @@ mcp/*/scripts/.env
 .code-test-results/
 
 .processes-test-results/
+
+# Prebuilt app packages (scripts/package-app.sh)
+/dist/packages/
