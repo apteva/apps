@@ -1311,7 +1311,10 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
       setDialNumber("");
       setDialerOpen(false);
       setStatus(`calling ${dialNumber.trim()}`);
-    } catch (e) { setStatus((e as Error).message || "Call failed"); }
+    } catch (e) {
+      const err = e as Error & { code?: string; reason?: string };
+      setStatus(err.code === "phone_busy" ? `line busy: ${err.reason === "incoming_call" ? "an incoming call is being picked up" : "already on a call"}` : err.message || "Call failed");
+    }
     finally { void loadCalls(); }
   };
   const answerSoftphoneCall = async (call: Call) => {

@@ -11,7 +11,7 @@ import { createBrowserAudio, type AudioConnection, type AudioRuntime } from "./a
 import { RecoveryRecorder, runRecoveryChecks, type MediaRecoveryRecord, type RecoveryEvidence } from "./media-recovery-record";
 import { rtcRecoveryLimits } from "./webrtc-audio";
 import { measureAudioSetup } from "../../ui/audio-setup";
-import { isIncomingBrowserCall, isTerminalCall, type AnswerRequest, type Call, type CallControlResult, type CallSession, type CallTermination, type CallTransfer, type DialRequest, type TelephonyClient } from "./client";
+import { isIncomingBrowserCall, isTerminalCall, TelephonyPhoneBusyError, type AnswerRequest, type Call, type CallControlResult, type CallSession, type CallTermination, type CallTransfer, type DialRequest, type TelephonyClient } from "./client";
 
 /** Carrier progress; connected is exposed only after browser media is live. */
 export type SoftphonePhase = "idle" | "placing" | "ringing" | "connected" | "ended";
@@ -296,6 +296,8 @@ export class HeadlessSoftphone {
       if (placed && (this.current(generation) || !attached || this.disposed)) {
         await this.recoverStartup(placed, generation, async () => { await this.client.hangup(placed!.call_id); });
       }
+      // A busy line placed nothing: the next dial is a new request.
+      if (error instanceof TelephonyPhoneBusyError) this.intent = undefined;
       if (this.current(generation)) this.update({ detail: message(error) });
       throw error;
     } finally { this.finish(generation); }

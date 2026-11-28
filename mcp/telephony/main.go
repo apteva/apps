@@ -1705,6 +1705,12 @@ func (a *App) placeOutboundLeg(ctx *sdk.AppCtx, carrier carrierAdapter, row *cal
 		unwind()
 		return err
 	}
+	if row.ApplicationUser != nil {
+		if err := a.outboundCapacityPreflight(row, row.ApplicationUser); err != nil {
+			unwind()
+			return err
+		}
+	}
 
 	if err := a.db().insertCall(*row, true); err != nil {
 		unwind()
@@ -1733,10 +1739,17 @@ func (a *App) placeOutboundLeg(ctx *sdk.AppCtx, carrier carrierAdapter, row *cal
 		}
 	}
 	if row.ApplicationUser != nil {
-		if err := a.setPhoneOwner(row, row.ApplicationUser, ""); err != nil {
+		if err := a.setOutboundOwner(row, row.ApplicationUser); err != nil {
+			// A claim can take the line between the preflight and this step.
+			var busy *phoneBusyError
+			if errors.As(err, &busy) {
+				_ = a.db().updateStatus(row.ID, "failed", busy.Error())
+				unwind()
+				return busy
+			}
 			_ = a.db().updateStatus(row.ID, "failed", "could not persist call owner")
 			unwind()
-			return errors.New("persist call owner before carrier placement")
+			return fmt.Errorf("persist call owner before carrier placement: %w", err)
 		}
 	}
 

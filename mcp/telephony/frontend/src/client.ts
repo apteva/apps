@@ -177,6 +177,25 @@ export class TelephonyOfferExpiredError extends Error {
     this.name = "TelephonyOfferExpiredError";
   }
 }
+/**
+ * Dial refused because the user's line is taken: `incoming_call` while an
+ * inbound call is being picked up, `on_call` while they are on a call. Calls
+ * that only ring the user never make a dial busy; the dial withdraws them.
+ */
+export class TelephonyPhoneBusyError extends Error {
+  readonly code = "phone_busy";
+  readonly status = 409;
+  constructor(readonly reason: "incoming_call" | "on_call" | (string & {}), message?: string, readonly requestId?: string, readonly clientRequestId?: string) {
+    super(message || "Phone busy");
+    this.name = "TelephonyPhoneBusyError";
+  }
+}
+/** The typed body of a 409 response, when it has one. */
+function conflictBody(error: unknown): { code?: string; reason?: string; message?: string } | undefined {
+  const response = error as { status?: number; body?: string };
+  if (response?.status !== 409 || typeof response.body !== "string") return undefined;
+  try { return JSON.parse(response.body); } catch { return undefined; }
+}
 export function isIncomingBrowserCall(call: Pick<Call, "direction" | "status" | "peer_kind" | "answerable" | "routing_waiting" | "ring_offers"> & { transfer?: Pick<CallTransfer, "status"> }): boolean {
   // A ringing transfer offers a connected call, inbound or outbound.
   if (call.transfer?.status === "ringing") return call.answerable === true && Boolean(call.ring_offers?.some(offer => offer.kind === "browser"));
@@ -369,7 +388,18 @@ export class TelephonyClient {
       throw new Error("Dial requires an E.164 number and an idempotency key");
     }
     const started = leaseClock();
-    return this.session(await this.mediaPost(this.path("/softphone/place"), request), undefined, "media", started);
+    let placed: unknown;
+    try {
+      placed = await this.mediaPost(this.path("/softphone/place"), request);
+    } catch (error) {
+      const payload = conflictBody(error);
+      if (payload?.code === "phone_busy") {
+        const diagnostic = requestDiagnostic(error);
+        throw new TelephonyPhoneBusyError(payload.reason ?? "on_call", payload.message, diagnostic.requestId, diagnostic.clientRequestId);
+      }
+      throw error;
+    }
+    return this.session(placed, undefined, "media", started);
   }
 
   async answer(id: string, request: AnswerRequest = {}, requestID?: string): Promise<CallSession> {
@@ -379,14 +409,10 @@ export class TelephonyClient {
       const init = requestID ? { headers: { "X-Request-ID": requestID } } : undefined;
       return this.session(await this.mediaPost(this.path(`/softphone/answer/${callID(id)}`), request, init), id, "media", started);
     } catch (error) {
-      const response = error as { status?: number; body?: string };
-      if (response.status === 409 && typeof response.body === "string") {
-        let payload: { code?: string } | undefined;
-        try { payload = JSON.parse(response.body); } catch { /* Other 409 responses retain their original error. */ }
-        if (payload?.code === "offer_expired") {
-          const diagnostic = requestDiagnostic(error);
-          throw new TelephonyOfferExpiredError(diagnostic.requestId, diagnostic.clientRequestId);
-        }
+      // Other 409 responses retain their original error.
+      if (conflictBody(error)?.code === "offer_expired") {
+        const diagnostic = requestDiagnostic(error);
+        throw new TelephonyOfferExpiredError(diagnostic.requestId, diagnostic.clientRequestId);
       }
       throw error;
     }
