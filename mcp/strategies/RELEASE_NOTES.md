@@ -18,6 +18,16 @@
 - **Speed**: the engine cached nothing about a program's timeframes and
   re-walked every expression on every bar event. Large programs now run over
   50 times faster (100 symbols, 1,140 rule actions, 245k events: 6.9 s).
+- **Faster event backtests**: checkpoints move to `backtest_simulation_state`
+  (migration 031). They were stored in the row that also holds the input
+  tape, so every committed event made SQLite rewrite the whole tape (81 MB
+  for a 98-symbol, 5-year daily run; about 1 s per commit, 45 minutes per
+  run). Commits now write only the state; per-event durability, revision
+  guards and exact resume are unchanged. A 100-symbol, 250-day synthetic run
+  went from 9.1 s to 2.8 s. Rows copied by the legacy import keep their
+  checkpoint in the old column and still resume.
+- `backtest_control cancel` works on a queued run whose create failed before
+  its simulation was stored.
 - The engine source hash changes, so backtest bundles exported by 0.3.x no
   longer reproduce byte-for-byte; re-run them on 0.4.0.
 - Paper test: 20 pairs from 110 US large caps, 59 overlapping portfolios,

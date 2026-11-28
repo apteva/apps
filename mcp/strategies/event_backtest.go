@@ -347,7 +347,7 @@ func storeSimulation(db *sql.DB, run *BacktestRun, spec simulationSpec, inputs [
 	if status != "queued" {
 		return errors.New("simulation inputs are immutable after start")
 	}
-	if _, err = tx.Exec(`INSERT INTO backtest_simulations(run_id,spec_json,inputs_json,input_sha256) VALUES(?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET spec_json=excluded.spec_json,inputs_json=excluded.inputs_json,input_sha256=excluded.input_sha256 WHERE backtest_simulations.state_json IS NULL`, run.ID, string(specJSON), string(inputJSON), hash); err != nil {
+	if _, err = tx.Exec(`INSERT INTO backtest_simulations(run_id,spec_json,inputs_json,input_sha256) VALUES(?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET spec_json=excluded.spec_json,inputs_json=excluded.inputs_json,input_sha256=excluded.input_sha256 WHERE backtest_simulations.state_json IS NULL AND NOT EXISTS(SELECT 1 FROM backtest_simulation_state WHERE run_id=backtest_simulations.run_id)`, run.ID, string(specJSON), string(inputJSON), hash); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM backtest_agent_decisions WHERE run_id=?`, run.ID); err != nil {
@@ -376,6 +376,16 @@ func loadSimulation(db *sql.DB, id int64) (*simulationRecord, error) {
 		return nil, err
 	}
 	if err := json.Unmarshal([]byte(inputs), &r.Inputs); err != nil {
+		return nil, err
+	}
+	// Checkpoints live in backtest_simulation_state; the column on
+	// backtest_simulations only holds rows copied by the legacy import.
+	var current string
+	var revision int
+	switch err := db.QueryRow(`SELECT state_json,revision FROM backtest_simulation_state WHERE run_id=?`, id).Scan(&current, &revision); {
+	case err == nil:
+		state, r.Revision = sql.NullString{String: current, Valid: true}, revision
+	case !errors.Is(err, sql.ErrNoRows):
 		return nil, err
 	}
 	if state.Valid {
@@ -475,7 +485,11 @@ func commitSimulation(db *sql.DB, run *BacktestRun, r *simulationRecord, e *sim.
 	if err != nil {
 		return err
 	}
-	res, err := tx.Exec(`UPDATE backtest_simulations SET state_json=?,revision=revision+1 WHERE run_id=? AND revision=? AND EXISTS(SELECT 1 FROM backtest_runs WHERE id=? AND status='running')`, string(stateJSON), run.ID, r.Revision, run.ID)
+	// The checkpoint row is separate from the input tape, so a commit writes
+	// only the state. The revision and running-status guards are unchanged.
+	res, err := tx.Exec(`INSERT INTO backtest_simulation_state(run_id,state_json,revision)
+		SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM backtest_runs WHERE id=? AND status='running')
+		ON CONFLICT(run_id) DO UPDATE SET state_json=excluded.state_json,revision=excluded.revision WHERE backtest_simulation_state.revision=?`, run.ID, string(stateJSON), r.Revision+1, run.ID, r.Revision)
 	if err != nil {
 		return err
 	}
@@ -937,7 +951,9 @@ func (a *App) toolBacktestControl(ctx *sdk.AppCtx, args map[string]any) (any, er
 	case "pause":
 		return pauseBacktestRun(run)
 	case "cancel":
-		if !eventBacktest(run) {
+		// A create that failed after inserting the run (for example at a
+		// sidecar restart) leaves a queued row with no simulation; let it go.
+		if !eventBacktest(run) && run.Status != "queued" {
 			return nil, errors.New("event simulation required")
 		}
 		_, err := ctx.AppDB().Exec(`UPDATE backtest_runs SET status='cancelled' WHERE id=? AND status IN ('queued','running','paused','failed')`, run.ID)
