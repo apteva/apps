@@ -231,6 +231,34 @@ test("panel: Agent work lists main, conversation threads and helpers by title", 
   await expect(page.getByRole("heading", { name: "Billing chat", exact: true })).toBeVisible();
 });
 
+test("panel: main's next wake shows only while it is idle, with its day", async ({ page, request }) => {
+  // Prod H Sites: "Thinking · Next wake 10:18 AM" while main answered, and the wake was tomorrow's.
+  const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1); tomorrow.setHours(10, 18, 0, 0);
+  const seed = (main: Record<string, unknown>) => request.post("/seed-agent-work", { data: { available: true, agents: [{ agent_id: 41, available: true, threads: [
+    { id: "main", kind: "main", next_wake_at: tomorrow.toISOString(), ...main },
+  ] }] } });
+  const row = page.locator('[data-agent-work] [data-agent-thread="main"]');
+  await request.post("/reset");
+  await request.post("/seed-panel", { data: [mk("conv-ops", "Ops chat")] });
+  await seed({ state: "working", current: { kind: "model", since: ago(2000) } });
+  await page.goto("/?host=dashboard&surface=panel");
+  await page.getByText("Ops chat", { exact: true }).first().click();
+  await expect(row).toContainText("Thinking");
+  await expect(row).not.toContainText("Next wake");
+  await page.screenshot({ path: test.info().outputPath("main-thinking.png") });
+
+  await seed({ state: "waiting" });
+  await page.reload();
+  await page.getByText("Ops chat", { exact: true }).first().click();
+  await expect(row).toContainText(/Next wake tomorrow 10:18\sAM/);
+
+  await seed({ state: "sleeping" });
+  await page.reload();
+  await page.getByText("Ops chat", { exact: true }).first().click();
+  await expect(row).toContainText(/Sleeping until tomorrow 10:18\sAM/);
+  await expect(row).not.toContainText("Next wake");
+});
+
 test("panel: Agent work says when the agent is paused", async ({ page, request }) => {
   await request.post("/reset");
   await request.post("/seed-panel", { data: [mk("conv-ops", "Ops chat")] });

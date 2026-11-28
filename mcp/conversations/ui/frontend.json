@@ -1,14 +1,14 @@
 {
   "schema": "apteva-app-frontend/v1",
   "app": "conversations",
-  "version": "0.39.0",
+  "version": "0.39.1",
   "client": {
     "path": "/ui/frontend/client-d8a0cc2d9cc6929a.mjs",
     "sha256": "d8a0cc2d9cc6929a26058e421a6e1b40c86ccd82640c559e739af67cf05af4d9"
   },
   "ui": {
-    "path": "/ui/frontend/react-6a2975cd967873c6.mjs",
-    "sha256": "6a2975cd967873c6d1a38341c0614059b4485ecacd98e92fb07035b5451c848d",
+    "path": "/ui/frontend/react-ebdbc931a1e0653b.mjs",
+    "sha256": "ebdbc931a1e0653bea1461fedf777e8bada29228a41e2c4ab6571855ffb6437c",
     "reactMajor": 19,
     "components": [
       "agent-conversations",

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.39.1 — 2026-11-28
+
+- Agent work no longer shows main's next wake while main is working. Prod H Sites read "Main · Thinking · Next wake 10:18 AM" while main was answering a message, which looked like it was both thinking and asleep. The wake is shown only when main is idle.
+- Wake times say their day when it isn't today: "Next wake tomorrow 10:18 AM", "Sleeping until Tue 10:00 AM", or the date beyond a week. That H Sites wake was the next morning's, shown as if it were later the same day. Days follow the conversation's timezone. Helper rows use the same format.
+- Spanish "En espera hasta las {time}" is now "En espera hasta {time}", so a day can come before the time.
+
 ## 0.39.0 — 2026-11-27
 
 Helpers read like ChatGPT and Claude Code instead of a full log in the chat (prod H Sites, 2026-11-26: five helpers appeared with no word about why, and their steps filled the conversation).

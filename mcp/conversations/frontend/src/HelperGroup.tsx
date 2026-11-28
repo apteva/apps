@@ -32,13 +32,13 @@ function firstLine(text?: string): string {
 }
 
 /** What a helper is doing now, or how it ended. One line, never its history. */
-export function helperActivity(worker: ConversationWorker, t: T, time: (value: string) => string): string {
+export function helperActivity(worker: ConversationWorker, t: T, wake: (value: string) => string): string {
   if (worker.outcome === STOPPED_BY_OPERATOR) return t("helpers.stoppedByYou");
   if (worker.outcome === "lost") return t("worker.state.lost");
   if (workerUnfinished(worker)) {
     if (worker.current?.kind === "tool" && worker.current.tool) return worker.current.reason?.trim() || t("worker.usingTool", { tool: toolLabel(worker.current.tool) });
     if (worker.current?.kind === "model") return t("worker.thinking");
-    if (worker.state === "sleeping" && worker.next_wake_at) return t("worker.state.sleepingUntil", { time: time(worker.next_wake_at) });
+    if (worker.state === "sleeping" && worker.next_wake_at) return t("worker.state.sleepingUntil", { time: wake(worker.next_wake_at) });
   } else if (worker.state === "done" || worker.state === "failed") {
     const line = firstLine(worker.result);
     if (line) return line;
@@ -258,10 +258,11 @@ function HelperRow({ worker, all, registry, title, t, time, now, onOpen }: {
   worker: ConversationWorker; all: ConversationWorker[]; registry: ToolVisualRegistry; title: string; t: T;
   time: (value: string) => string; now: number; onOpen: (worker: ConversationWorker) => void;
 }) {
+  const { wakeTime } = useConversationLocalization();
   const live = workerUnfinished(worker);
   const working = live && worker.state === "working";
   const failed = workerFailed(worker);
-  const activity = helperActivity(worker, t, time);
+  const activity = helperActivity(worker, t, wakeTime);
   const nested = useMemo(() => descendants(worker, all).length, [worker, all]);
   return (
     <button
@@ -310,14 +311,14 @@ export interface HelperDetailProps {
 }
 
 export function HelperDetail({ worker, all, chatId, registry, spawnReason, canStop, onOpen, onClose, parent }: HelperDetailProps) {
-  const { t: translate, dateTime, locale } = useConversationLocalization();
+  const { t: translate, dateTime, wakeTime, locale } = useConversationLocalization();
   const t = translate as unknown as T;
   const time = (value: string) => dateTime(value, { timeStyle: "short" });
   const { conversationsClient } = useConversationAPI();
   const live = workerUnfinished(worker);
   const now = useNow(live);
   const title = workerTitle(worker, spawnReason);
-  const activity = helperActivity(worker, t, time);
+  const activity = helperActivity(worker, t, wakeTime);
   const children = useMemo(() => directChildren(worker, all), [worker, all]);
   const [stepInfo, setStepInfo] = useState<{ model?: string; endText?: string }>({});
   const shown = useMemo(() => ({ ...worker, model: stepInfo.model || worker.model, result: worker.result || stepInfo.endText }), [worker, stepInfo]);

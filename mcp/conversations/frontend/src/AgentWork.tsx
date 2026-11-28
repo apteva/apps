@@ -20,6 +20,11 @@ function helperLabel(thread: AgentWorkThread): string {
   return thread.label?.trim() || humanizeThreadId(thread.name?.trim() || thread.id);
 }
 
+/** Running a model call or a tool right now. */
+function busy(thread: AgentWorkThread): boolean {
+  return !ended(thread) && (Boolean(thread.current) || thread.state === "working" || thread.state === "running");
+}
+
 function stateLabel(thread: AgentWorkThread, t: T, time: (v: string) => string, waitingFor = 0): string {
   if (!ended(thread) && waitingFor > 0 && !thread.current) return t("worker.waitingHelpersLabel", { count: waitingFor });
   if (!ended(thread) && thread.current?.kind === "tool" && thread.current.tool) return thread.current.reason?.trim() || t("worker.usingTool", { tool: thread.current.tool.replace(/^.*__/, "").replace(/_/g, " ") });
@@ -48,9 +53,10 @@ export function AgentWorkSection({ conversation, agentName, onOpenConversation, 
   /** Opens a helper of this conversation by its worker id. */
   onOpenHelper?: (workerId: number) => void;
 }) {
-  const { t: translate, dateTime } = useConversationLocalization();
+  const { t: translate, wakeTime } = useConversationLocalization();
   const t = translate as unknown as T;
-  const time = (value: string) => dateTime(value, { timeStyle: "short" });
+  // Only wake times are shown here: say the day when it isn't today.
+  const time = (value: string) => wakeTime(value);
   const { conversationsClient } = useConversationAPI();
   const [work, setWork] = useState<AgentWork | null>(null);
   const [hidden, setHidden] = useState(false);
@@ -107,6 +113,10 @@ function AgentThreads({ name, threads, t, time, onOpenConversation, onOpenHelper
   };
   // A thread waiting on its own live helpers says so, not "Thinking".
   const waitingFor = (thread: AgentWorkThread) => helpers.filter(helper => helper.parent_id === thread.id).length;
+  // Main's next scheduled wake only matters while it is idle: next to
+  // "Thinking" it read as if main were asleep.
+  const nextWake = (thread: AgentWorkThread) => thread.next_wake_at && thread.state !== "sleeping" && !busy(thread) && !waitingFor(thread)
+    ? t("agentWork.nextWake", { time: time(thread.next_wake_at) }) : "";
   const openHelper = (thread: AgentWorkThread) => thread.worker_id && onOpenHelper ? () => onOpenHelper(thread.worker_id!) : undefined;
   return (
     <div className="space-y-2 text-xs">
@@ -119,8 +129,7 @@ function AgentThreads({ name, threads, t, time, onOpenConversation, onOpenHelper
         </p>
       ) : null}
       {main && (
-        <Row thread={main} label={t("agentWork.main")} t={t} time={time} waitingFor={waitingFor(main)}
-          extra={main.next_wake_at && main.state !== "sleeping" && !waitingFor(main) ? t("agentWork.nextWake", { time: time(main.next_wake_at) }) : ""} />
+        <Row thread={main} label={t("agentWork.main")} t={t} time={time} waitingFor={waitingFor(main)} extra={nextWake(main)} />
       )}
       {chats.length > 0 && (
         <div className="space-y-1">

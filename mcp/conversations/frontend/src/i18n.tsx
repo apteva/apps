@@ -50,6 +50,22 @@ export function createConversationLocalization(options: ConversationLocalization
     const date = dateValue(value);
     return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat(locale, { ...format, timeZone }).format(date) : "";
   };
+  // A calendar day in this timezone, as days since the epoch.
+  const dayKeys = new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit", timeZone });
+  const dayNumber = (date: Date) => {
+    const [y, m, d] = dayKeys.format(date).split("-").map(Number);
+    return Date.UTC(y, m - 1, d) / 86_400_000;
+  };
+  /** A future time with its day when that is not today: "10:18 AM", "tomorrow 10:18 AM", "Mon 10:18 AM", or the date. */
+  const wakeTime = (value: string | number | Date, now: number = Date.now()) => {
+    const date = dateValue(value);
+    if (!Number.isFinite(date.getTime())) return "";
+    const days = dayNumber(date) - dayNumber(new Date(now));
+    if (days === 0) return dateTime(date, { timeStyle: "short" });
+    if (days === 1) return t("time.tomorrow", { time: dateTime(date, { timeStyle: "short" }) });
+    if (days > 1 && days < 7) return dateTime(date, { weekday: "short", hour: "numeric", minute: "2-digit" });
+    return dateTime(date, { dateStyle: "medium", timeStyle: "short" });
+  };
   const relativeTime = (value: string | number | Date | null, now = Date.now()) => {
     if (value === null) return "";
     const delta = (dateValue(value).getTime() - now) / 1000;
@@ -67,7 +83,7 @@ export function createConversationLocalization(options: ConversationLocalization
     error: "status.error", critical: "status.critical", approval: "card.approval", report: "card.report", alert: "card.alert",
   };
   const statusLabel = (value: string) => Object.prototype.hasOwnProperty.call(statusKeys, value) ? t(statusKeys[value]) : value;
-  return { locale, timeZone, t, dateTime, relativeTime, number: (value: number) => numbers.format(value), statusLabel,
+  return { locale, timeZone, t, dateTime, wakeTime, relativeTime, number: (value: number) => numbers.format(value), statusLabel,
     direction: /^(ar|fa|he|ur|ps|dv)$/.test(language) ? "rtl" as const : "ltr" as const };
 }
 

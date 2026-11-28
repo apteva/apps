@@ -37,6 +37,21 @@ test("absolute times use the supplied timezone and relative times use the suppli
   expect(fr.dateTime("invalid")).toBe("");
 });
 
+test("wake times name their day when it is not today, in the supplied timezone", () => {
+  const en = createConversationLocalization({ locale: "en", timeZone: "Europe/Paris" });
+  const fr = createConversationLocalization({ locale: "fr-FR", timeZone: "Europe/Paris" });
+  const now = Date.parse("2026-11-28T14:04:00Z"); // Saturday 15:04 in Paris
+  expect(en.wakeTime("2026-11-28T20:00:00Z", now)).toMatch(/^9:00\sPM$/);
+  // Prod H Sites main: "Next wake 10:18 AM" was tomorrow's.
+  expect(en.wakeTime("2026-11-29T09:18:49.528Z", now)).toMatch(/^tomorrow 10:18\sAM$/);
+  expect(fr.wakeTime("2026-11-29T09:18:49.528Z", now)).toBe("demain 10:18");
+  expect(en.wakeTime("2026-12-01T09:00:00Z", now)).toMatch(/^Tue 10:00\sAM$/);
+  expect(en.wakeTime("2026-12-20T09:00:00Z", now)).toMatch(/^Dec 20, 2026(,| at) 10:00\sAM$/);
+  // Calendar days follow the timezone, not UTC: 00:30 in Paris is tomorrow.
+  expect(en.wakeTime("2026-11-28T23:30:00Z", Date.parse("2026-11-28T22:30:00Z"))).toMatch(/^tomorrow 12:30\sAM$/);
+  expect(en.wakeTime("invalid", now)).toBe("");
+});
+
 test("all bundled translations preserve interpolation parameters", () => {
   const parameters = (message: string | object) => [...new Set((typeof message === "string" ? message : Object.values(message).join(" ")).match(/\{\w+\}/g) ?? [])].sort();
   for (const [key, translations] of Object.entries(catalog)) {
