@@ -32,8 +32,14 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: composer
 display_name: Composer
-version: 0.12.2
+version: 0.12.3
 description: |
+  v0.12.3 keeps generated media: when a generation finishes on a saved
+  composition the result is saved with it, so a reload no longer brings back
+  the draft clip. A preview that cannot load its file says so and links to
+  the file instead of showing black, and Save & render stops on an AI clip
+  that has no prompt.
+
   v0.12.2 fixes black previews when the server's public address is a tunnel:
   the editor now loads its own Storage files from the address the dashboard
   is on, so generated and picked media play in the preview.

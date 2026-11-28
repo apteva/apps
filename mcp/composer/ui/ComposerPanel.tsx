@@ -1293,6 +1293,9 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
   const detailRequest = useRef(0);
   const resolvePending = useRef(new Set<string>());
   const [dirty, setDirty] = useState(false);
+  // Set when a generation result lands; the result is then saved with the
+  // composition so a reload does not bring back the draft clip.
+  const autoSaveAfterAI = useRef(false);
   const undoStack = useRef<DraftState[]>([]);
   const redoStack = useRef<DraftState[]>([]);
 
@@ -1882,6 +1885,13 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
       setStatus("Add at least one clip before rendering.");
       return;
     }
+    if (tab !== "json") {
+      const noPrompt = (item: any) => item?.ai && !String(item.ai.prompt || "").trim() && !item.asset?.src;
+      if ([...draft.clips, ...draft.audioClips].some(noPrompt) || (draft.soundtrack?.ai && !String(draft.soundtrack.ai.prompt || "").trim() && !draft.soundtrack.src)) {
+        setStatus("An AI clip has no prompt yet. Describe it, or delete the clip, before rendering.");
+        return;
+      }
+    }
     if (renderBusy.current) return;
     renderBusy.current = true;
     const savedId = await save();
@@ -2091,6 +2101,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
           ? (nextAI.actual_duration_seconds || nextAI.estimated_duration_seconds || clip.length)
           : clip.length,
       });
+      autoSaveAfterAI.current = true;
       setStatus(`AI clip ready as storage:${storageId}.`);
     } catch (e) {
       updateClip(clip.id, { ai: { ...clip.ai, status: "failed", error: (e as Error).message } });
@@ -2126,6 +2137,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
           ai: nextAI,
         },
       }));
+      autoSaveAfterAI.current = true;
       setStatus(`AI soundtrack ready as storage:${storageId}.`);
     } catch (e) {
       updateDraft((cur) => ({
@@ -2174,6 +2186,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
           ? (nextAI.actual_duration_seconds || nextAI.estimated_duration_seconds || clip.length)
           : clip.length,
       });
+      autoSaveAfterAI.current = true;
       setStatus(`AI audio ready as storage:${storageId}.`);
     } catch (e) {
       updateAudioClip(clip.id, { ai: { ...clip.ai, status: "failed", error: (e as Error).message } });
@@ -2207,6 +2220,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
           const storageId = Number(nextAI.storage_id || 0);
           if (nextAI.status !== "generating" && storageId) {
             updateDraft((cur) => ({ ...cur, soundtrack: { src: `storage:${storageId}`, volume: cur.soundtrack?.volume ?? 1, ai: nextAI } }));
+            autoSaveAfterAI.current = true;
             setStatus(`AI soundtrack ready as storage:${storageId}.`);
           }
         } catch (e) {
@@ -2217,6 +2231,14 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
       jobPollBusy.current = false;
     }
   };
+  useEffect(() => {
+    if (!autoSaveAfterAI.current) return;
+    autoSaveAfterAI.current = false;
+    // Only compositions that already exist are saved; a new one is not
+    // created behind the user's back.
+    if (selectedId == null || tab === "json") return;
+    void save().then((id) => { if (id) setStatus("Generated media saved with the composition."); });
+  }, [draft]);
   useEffect(() => {
     if (!pendingJobs) return;
     const timer = setInterval(() => { void pollJobs.current(); }, 5000);
@@ -2708,6 +2730,8 @@ function PreviewVisualLayer({ clip, asset, playing, playhead, muted, base }: { c
     media.playbackRate = playbackRate;
     if (playing) media.play().catch(() => {}); else media.pause();
   }, [playing, playhead, clip.start, clip.source_start, clip.source_end, clip.playback_rate, localTime, url]);
+  const [loadFailed, setLoadFailed] = useState(false);
+  useEffect(() => { setLoadFailed(false); }, [url]);
   const fit = clip.layout?.fit || clip.fit || "cover";
   const camera = previewCameraAt(clip.transform, localTime);
   const crop = clip.crop;
@@ -2715,8 +2739,12 @@ function PreviewVisualLayer({ clip, asset, playing, playhead, muted, base }: { c
   return (
     <div className="absolute" style={previewLayerStyle(clip, base)}>
       {!url ? <div className="w-full h-full border border-dashed border-border bg-bg-card flex items-center justify-center text-xs text-text-dim">{clip.ai?.status === "generating" ? "Generating..." : clip.ai ? "Not generated yet" : "Source missing"}</div>
-        : clip.asset.type === "image" ? <img src={url} alt="" draggable={false} style={mediaStyle} />
-          : <video ref={mediaRef} src={url} muted={muted} playsInline style={mediaStyle} />}
+        : loadFailed ? <div className="w-full h-full border border-dashed border-border bg-bg-card flex flex-col items-center justify-center gap-2 text-xs text-text-dim p-4 text-center">
+            <span>This {clip.asset.type === "image" ? "image" : "video"} could not be loaded for the preview. It can still render.</span>
+            <a href={url} target="_blank" rel="noreferrer" className="text-accent underline">Open the file</a>
+          </div>
+        : clip.asset.type === "image" ? <img src={url} alt="" draggable={false} style={mediaStyle} onError={() => setLoadFailed(true)} />
+          : <video ref={mediaRef} src={url} muted={muted} playsInline preload="auto" style={mediaStyle} onError={() => setLoadFailed(true)} />}
     </div>
   );
 }

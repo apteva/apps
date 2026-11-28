@@ -65,7 +65,7 @@ test('async soundtrack generation is retained as queued, not failed',async()=>{
  const code=between('  const generateSoundtrackAI = async () => {','  const generateAudioClipAI =');
  let draft:any={soundtrack:{src:'',volume:1,ai:{media_kind:'music',prompt:'Test music'}}};
  await run(code+'\nreturn generateSoundtrackAI();',{
- draft,setAIBusy:()=>{},setStatus:()=>{},callComposerGenerate:async()=>({ai:{media_kind:'music',prompt:'Test music',status:'generating',job_id:123}}),
+ draft,autoSaveAfterAI:{current:false},setAIBusy:()=>{},setStatus:()=>{},callComposerGenerate:async()=>({ai:{media_kind:'music',prompt:'Test music',status:'generating',job_id:123}}),
  updateDraft:(fn:any)=>{draft=fn(draft)}
  });
  expect(draft.soundtrack.ai.status).toBe('generating');
