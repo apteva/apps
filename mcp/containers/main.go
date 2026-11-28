@@ -24,6 +24,8 @@ import (
 var manifestYAML string
 
 type App struct {
+	// urlsChecked marks workloads whose URLs were recomputed in this process.
+	urlsChecked     sync.Map
 	admissionMu     sync.Mutex
 	maintenanceMu   sync.Mutex
 	legacyHealth    time.Time
@@ -287,18 +289,12 @@ func (a *App) prepareOwnedWorkload(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, o
 		Hardened: spec.Hardened, ReadOnlyRootfs: spec.ReadOnlyRootfs, PidsLimit: spec.PidsLimit,
 		OwnerAppInstallID: owner.InstallID, OwnerAppName: owner.AppName, ProjectID: owner.ProjectID,
 	}
-	if len(spec.Ports) > 0 && spec.Ports[0].HostPort > 0 && spec.Ports[0].Protocol == "tcp" {
-		p := spec.Ports[0]
-		host := p.BindAddr
+	if len(spec.Ports) > 0 {
+		remoteHost := ""
 		if targetID != 0 {
-			if remoteHost := remotePublicHost(appCtx, targetID); remoteHost != "" {
-				host = remoteHost
-			}
+			remoteHost = remotePublicHost(appCtx, targetID)
 		}
-		if spec.HealthPath != "" && !spec.DisableHealthCheck {
-			w.HealthURL = fmt.Sprintf("%s://%s:%d%s", spec.HealthScheme, host, p.HostPort, spec.HealthPath)
-		}
-		w.PublicURL = fmt.Sprintf("http://%s:%d", host, p.HostPort)
+		w.PublicURL, w.HealthURL = workloadURLs(targetID != 0, remoteHost, spec.Ports, spec)
 	}
 	if err := insertWorkload(db, w, spec.Ports, spec.Volumes); err != nil {
 		log.Printf("[containers] insert workload failed name=%q image=%q err=%q", spec.Name, spec.Image, err.Error())
@@ -425,16 +421,8 @@ func (a *App) startWorkloadRuntime(ctx context.Context, appCtx *sdk.AppCtx, db *
 		if err != nil {
 			return cleanupRuntime(err)
 		}
-		if err = savePublishedPorts(db, id, ports); err != nil {
-			return cleanupRuntime(err)
-		}
 		spec.Ports = ports
-		host := ""
-		if runSpecTargetID(spec) > 0 {
-			host = remotePublicHost(appCtx, runSpecTargetID(spec))
-		}
-		url := publicWorkloadURL(host, ports[0])
-		if err = updateWorkload(db, id, map[string]any{"public_url": url}); err != nil {
+		if err = refreshWorkloadPorts(appCtx, db, id, runSpecTargetID(spec), spec, ports); err != nil {
 			return cleanupRuntime(err)
 		}
 	}
@@ -780,6 +768,9 @@ func (a *App) probeWorkloadUnlocked(ctx context.Context, appCtx *sdk.AppCtx, db 
 	if state.Running {
 		status = StatusRunning
 	}
+	if state.Running && len(w.Ports) > 0 && len(state.portsJSON) > 0 {
+		a.refreshPortsFromInspect(appCtx, db, w, state)
+	}
 	health := state.Health
 	if health == "" {
 		var healthSpec RunSpec
@@ -813,6 +804,31 @@ func (a *App) probeWorkloadUnlocked(ctx context.Context, appCtx *sdk.AppCtx, db 
 		fields["last_error"] = ""
 	}
 	return updateWorkload(db, id, fields)
+}
+
+// refreshPortsFromInspect keeps stored host ports and URLs in step with Docker:
+// automatic host ports change on every start and restart, including restarts
+// Docker or the host does on its own. URLs are also recomputed once per
+// workload per process, which corrects addresses stored by older versions.
+func (a *App) refreshPortsFromInspect(appCtx *sdk.AppCtx, db *sql.DB, w *Workload, state *ContainerState) {
+	current, err := parsePublishedPorts(string(state.portsJSON), w.Ports)
+	if err != nil {
+		return
+	}
+	_, checked := a.urlsChecked.LoadOrStore(w.ID, true)
+	if checked && !portsChanged(w.Ports, current) {
+		return
+	}
+	var spec RunSpec
+	_ = json.Unmarshal([]byte(w.ConfigJSON), &spec)
+	if err := refreshWorkloadPorts(appCtx, db, w.ID, workloadTargetID(w), spec, current); err != nil {
+		a.urlsChecked.Delete(w.ID)
+		return
+	}
+	if portsChanged(w.Ports, current) {
+		_ = recordEvent(db, w.ID, "ports_changed", "runtime", map[string]any{"ports": describePorts(current)})
+	}
+	w.Ports = current
 }
 
 func (a *App) pollHealth(ctx context.Context, appCtx *sdk.AppCtx, db *sql.DB) error {

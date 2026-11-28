@@ -1,5 +1,27 @@
 Containers manages individual Docker workloads locally and on hosts supplied by the Instances app. Version 0.5.0 contains the audit fixes based on `containers/v0.4.0` and pins installation source to `containers/v0.5.0`. See [RELEASE-0.5.0.md](RELEASE-0.5.0.md) for changes and upgrade notes.
 
+## v0.8.1
+
+Reported addresses that match where workloads actually listen.
+
+- **Bind-aware URLs.** `public_url` and `health_url` use a port's
+  `bind_addr` when it is one specific address (for example a private or
+  WireGuard IP). Only wildcard binds (`0.0.0.0`, `::`) use the remote
+  machine's public IP. Before, every remote workload was reported at the
+  public IP, where a privately bound port does not listen. Loopback ports on
+  a remote machine still get no URL; IPv6 public addresses are no longer
+  bracketed twice.
+- **Ports follow restarts.** Docker picks a new automatic host port
+  (`host_port` 0) on every start and restart. The stored ports, `public_url`
+  and `health_url` are now refreshed after `containers_start`,
+  `containers_restart` and on every health check, which also catches restarts
+  Docker or the host does on its own. The ports come from the same
+  `docker inspect` the health check already runs, so remote workloads need no
+  extra round trip. A change records a `ports_changed` event. URLs stored by
+  older versions are recomputed once per workload after an upgrade.
+- `health_url` is informational: the health check itself runs inside the
+  container's network on its own host, local or remote.
+
 ## v0.8.0
 
 Command runs and volume copies on remote hosts (workloads placed on an
