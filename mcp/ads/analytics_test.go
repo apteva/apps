@@ -233,7 +233,7 @@ func TestPerformanceToolAndCollectorAreDeclared(t *testing.T) {
 		t.Fatal("performance_get is not declared")
 	}
 	workers := (&App{}).Workers()
-	if len(workers) != 2 || workers[0].Name != "performance_collector" || workers[0].Schedule != "@every 1m" || workers[1].Name != "audience_sync_processor" || workers[1].Schedule != "@every 30s" {
+	if len(workers) != 3 || workers[0].Name != "performance_collector" || workers[0].Schedule != "@every 1m" || workers[1].Name != "audience_sync_processor" || workers[1].Schedule != "@every 30s" || workers[2].Name != "lead_collector" || workers[2].Schedule != "@every 2m" {
 		t.Fatalf("workers=%#v", workers)
 	}
 	if performanceCollectorIntervals["campaign"] != 15*time.Minute || performanceCollectorIntervals["ad_group"] != 30*time.Minute || performanceCollectorIntervals["ad"] != 30*time.Minute {

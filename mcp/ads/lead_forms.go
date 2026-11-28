@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	sdk "github.com/apteva/app-sdk"
 )
@@ -212,7 +213,12 @@ func (a *App) toolLeadFormCreate(ctx *sdk.AppCtx, args map[string]any) (any, err
 			return nil, err
 		}
 	}
-	return map[string]any{"resource": created.response(), "default": setDefault}, nil
+	out := map[string]any{"resource": created.response(), "default": setDefault, "lead_sync": true}
+	if err := a.enableLeadSync(ctx, acct, created, a.now().Add(-time.Minute)); err != nil {
+		out["lead_sync"] = false
+		out["lead_sync_error"] = err.Error()
+	}
+	return out, nil
 }
 
 func (a *App) toolLeadFormUpdate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -311,6 +317,7 @@ func (a *App) toolLeadFormArchive(ctx *sdk.AppCtx, args map[string]any) (any, er
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	_ = a.disableLeadSync(ctx, acct, resource.NativeID)
 	resource.Status = "archived"
 	return resource.response(), nil
 }

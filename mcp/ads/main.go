@@ -309,6 +309,7 @@ type App struct {
 	hierarchyMu       sync.Mutex
 	hierarchyInFlight map[string]*hierarchySyncCall
 	audienceMu        sync.Mutex
+	leadMu            sync.Mutex
 
 	clock     func() time.Time // replaced in tests
 	gate      providerGate
@@ -340,6 +341,7 @@ func (a *App) Workers() []sdk.Worker {
 	return []sdk.Worker{
 		{Name: "performance_collector", Schedule: "@every 1m", Run: a.runPerformanceCollector},
 		{Name: "audience_sync_processor", Schedule: "@every 30s", Run: a.runAudienceSyncProcessor},
+		{Name: "lead_collector", Schedule: "@every 2m", Run: a.runLeadCollector},
 	}
 }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
@@ -647,6 +649,30 @@ func (a *App) MCPTools() []sdk.Tool {
 			Description: "Archive a Meta lead form or remove a Google lead-form asset and clear its local default.",
 			InputSchema: leadFormArchiveSchema(),
 			Handler:     a.toolLeadFormArchive,
+		},
+		{
+			Name:        "lead_list",
+			Description: "List leads submitted through synced Meta and Google lead forms, newest first, with campaign/ad attribution and CRM sync status. Contact fields are masked unless include_contact is true.",
+			InputSchema: leadListSchema(),
+			Handler:     a.toolLeadList,
+		},
+		{
+			Name:        "lead_get",
+			Description: "Get one lead in full: answers, consent, contact fields, attribution, and the CRM contact/opportunity it created.",
+			InputSchema: leadGetSchema(),
+			Handler:     a.toolLeadGet,
+		},
+		{
+			Name:        "lead_sync_configure",
+			Description: "Turn lead sync on or off for a lead form. Forms created by this app sync automatically; use this for forms created elsewhere or to backfill up to 90 days. A provider form syncs into one project only.",
+			InputSchema: leadSyncConfigureSchema(),
+			Handler:     a.toolLeadSyncConfigure,
+		},
+		{
+			Name:        "lead_sync_status",
+			Description: "Show which lead forms of an ad account are synced, their cursor, last poll, last error, and stored lead count.",
+			InputSchema: leadSyncStatusSchema(),
+			Handler:     a.toolLeadSyncStatus,
 		},
 		{
 			Name:        "account_disconnect",

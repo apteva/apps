@@ -2,8 +2,21 @@ schema: apteva-app/v1
 
 name: ads
 display_name: Ads
-version: 0.1.56
+version: 0.1.57
 description: |
+  v0.1.57 syncs leads from Meta instant forms and Google lead-form assets.
+  A lead_collector worker polls every synced form every two minutes, through
+  the shared provider cooldown, and stores each submission once per project
+  with its answers, consent and campaign, ad set and ad. Forms created by
+  this app sync automatically; lead_sync_configure turns sync on for other
+  forms, with an optional backfill of up to 90 days, and a provider form
+  syncs into one project only. lead_list (contact fields masked unless asked)
+  and lead_get read them, lead_sync_status shows each form's state, and the
+  panel lists leads per account. When CRM is installed, each lead upserts a
+  contact by email or phone, opens one opportunity per contact and form
+  (source meta_lead_form or google_lead_form), and logs the answers on the
+  contact; CRM failures are retried. Without CRM, leads stay in Ads.
+  lead.received fires once per new lead, without contact details.
   v0.1.56 adds TikTok Ads as the fifth network, through TikTok Marketing API
   v1.3: advertiser discovery, campaigns, ad groups and ads, image and video
   upload, delivery activation and daily reports. A TikTok ad carries its
@@ -185,7 +198,7 @@ requires:
     - name: crm
       version: ">=0.5.0"
       optional: true
-      reason: "Resolve saved CRM segments for privacy-safe audience member sync."
+      reason: "Resolve saved CRM segments for privacy-safe audience member sync, and push ad lead-form submissions into CRM as contacts and opportunities."
 
 provides:
   http_routes:
@@ -195,7 +208,11 @@ provides:
       schedule: "@every 1m"
     - name: audience_sync_processor
       schedule: "@every 30s"
+    - name: lead_collector
+      schedule: "@every 2m"
   publishes:
+    - name: lead.received
+      description: "A new lead arrived from a Meta or Google lead form. Carries ad account, form, campaign, lead id and the CRM opportunity id when synced; no contact details."
     - name: conversion.updated
       description: "Event conversion cache refreshed; read cached event reports without another provider sync."
     - name: mobile_app.changed
@@ -242,6 +259,10 @@ provides:
     - { name: tracking_source_test_event_send, description: "Send a Conversions API test event and report API acceptance separately from test-session match and ad eligibility." }
     - { name: lead_form_create,             description: "Create a normalized Meta Instant Form or Google lead-form asset." }
     - { name: lead_form_list,               description: "List normalized lead forms and optionally refresh them from the provider." }
+    - { name: lead_list,                    description: "List synced lead-form submissions with attribution and CRM status." }
+    - { name: lead_get,                     description: "Get one lead in full, including answers, consent and CRM ids." }
+    - { name: lead_sync_configure,          description: "Turn lead sync on or off for a lead form, with optional backfill." }
+    - { name: lead_sync_status,             description: "Show lead sync state per form for an ad account." }
     - { name: lead_form_get,                description: "Get a normalized lead form by project-scoped resource id." }
     - { name: lead_form_update,             description: "Update provider-supported lead form fields." }
     - { name: lead_form_archive,            description: "Archive or remove a normalized lead form and clear its default." }
@@ -322,7 +343,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: ads/v0.1.56
+    ref: ads/v0.1.57
     entry: mcp/ads
   port: 8080
   health_check: /health

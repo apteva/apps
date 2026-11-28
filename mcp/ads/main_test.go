@@ -32,6 +32,8 @@ type recordingPlatform struct {
 	executeResponder   func(connID int64, tool string, input map[string]any) (*sdk.ExecuteResult, error)
 	executeResponses   map[string]*sdk.ExecuteResult
 	callAppResponses   map[string]json.RawMessage
+	callAppErrors      map[string]error
+	callAppResponder   func(appName, tool string, input map[string]any) (json.RawMessage, error)
 	identity           *sdk.InstallIdentity
 }
 
@@ -103,6 +105,12 @@ func (p *recordingPlatform) CallApp(appName, tool string, input map[string]any) 
 	p.mu.Lock()
 	p.callAppCalls = append(p.callAppCalls, callAppCall{AppName: appName, Tool: tool, Input: input})
 	p.mu.Unlock()
+	if p.callAppResponder != nil {
+		return p.callAppResponder(appName, tool, input)
+	}
+	if err, ok := p.callAppErrors[appName+":"+tool]; ok {
+		return nil, err
+	}
 	if r, ok := p.callAppResponses[appName+":"+tool]; ok {
 		return r, nil
 	}
