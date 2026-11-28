@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { frameIndexAt } from "./timeline-filmstrip";
 import { platformMediaURL, previewCameraAt, previewCropStyle, previewEase } from "./composer-preview";
 
 describe("Composer preview geometry", () => {
@@ -38,4 +39,12 @@ test('platform files load from the page origin, other links are untouched',()=>{
  expect(platformMediaURL('https://cdn.example/video.mp4',page)).toBe('https://cdn.example/video.mp4');
  expect(platformMediaURL('/api/apps/composer/cache/1',page)).toBe('/api/apps/composer/cache/1');
  expect(platformMediaURL('https://tunnel.example/api/apps/storage/x','')).toBe('https://tunnel.example/api/apps/storage/x');
+});
+
+test('filmstrip tiles pick the captured frame nearest their moment',()=>{
+ expect(frameIndexAt(0,10)).toBe(0);
+ expect(frameIndexAt(5,10)).toBe(8);
+ expect(frameIndexAt(10,10)).toBe(16);
+ expect(frameIndexAt(25,10)).toBe(16);
+ expect(frameIndexAt(3,0)).toBe(0);
 });
