@@ -2056,14 +2056,17 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
     return { ai: data.ai as AIAsset, pending: String(data.pending || "") };
   };
 
-  const generateClipAI = async (clip: ClipDraft) => {
+  const generateClipAI = async (clip: ClipDraft, quiet = false) => {
     if (!clip.ai) return;
     if (!clip.ai.prompt.trim()) {
       setStatus("AI prompt required.");
       return;
     }
-    setAIBusy(clip.id);
-    setStatus("Generating AI clip...");
+    // quiet: a background check on a job that is already running.
+    if (!quiet) {
+      setAIBusy(clip.id);
+      setStatus("Generating AI clip...");
+    }
     try {
       const { ai: nextAI, pending } = await callComposerGenerate(clip.ai);
       if (nextAI.status === "generating") {
@@ -2073,7 +2076,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
           estimated_length: estimated,
           ai: nextAI,
         });
-        setStatus(pending || `AI clip queued as job #${nextAI.job_id}.`);
+        if (!quiet) setStatus(pending || `AI clip queued as job #${nextAI.job_id}.`);
         return;
       }
       const storageId = Number(nextAI.storage_id || 0);
@@ -2093,7 +2096,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
       updateClip(clip.id, { ai: { ...clip.ai, status: "failed", error: (e as Error).message } });
       setStatus("AI generation failed: " + (e as Error).message);
     } finally {
-      setAIBusy("");
+      if (!quiet) setAIBusy("");
     }
   };
 
@@ -2135,14 +2138,16 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
     }
   };
 
-  const generateAudioClipAI = async (clip: AudioClipDraft) => {
+  const generateAudioClipAI = async (clip: AudioClipDraft, quiet = false) => {
     if (!clip.ai) return;
     if (!clip.ai.prompt.trim()) {
       setStatus("AI prompt required.");
       return;
     }
-    setAIBusy(clip.id);
-    setStatus("Generating AI audio...");
+    if (!quiet) {
+      setAIBusy(clip.id);
+      setStatus("Generating AI audio...");
+    }
     try {
       const draftBody = draftToBody(draft);
       const audioTrack = ((draftBody.tracks as Record<string, unknown>[]) || []).find((track) => track.type === "audio");
@@ -2154,7 +2159,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
           estimated_length: estimated,
           ai: nextAI,
         });
-        setStatus(pending || `AI audio queued as job #${nextAI.job_id}.`);
+        if (!quiet) setStatus(pending || `AI audio queued as job #${nextAI.job_id}.`);
         return;
       }
       const storageId = Number(nextAI.storage_id || 0);
@@ -2174,9 +2179,49 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
       updateAudioClip(clip.id, { ai: { ...clip.ai, status: "failed", error: (e as Error).message } });
       setStatus("AI generation failed: " + (e as Error).message);
     } finally {
-      setAIBusy("");
+      if (!quiet) setAIBusy("");
     }
   };
+
+  // A queued Media Studio job finishes on its own schedule. While any clip is
+  // waiting on one, ask Composer every few seconds; it resumes the job by id
+  // and returns the stored file once it is done, so the clip flips to ready
+  // without the user doing anything.
+  const pendingJobs = [
+    ...clips.filter((clip) => clip.ai?.status === "generating" && clip.ai.job_id).map((clip) => `v:${clip.id}`),
+    ...audioClips.filter((clip) => clip.ai?.status === "generating" && clip.ai.job_id).map((clip) => `a:${clip.id}`),
+    ...(draft.soundtrack?.ai?.status === "generating" && draft.soundtrack.ai.job_id ? ["s"] : []),
+  ].join(",");
+  const jobPollBusy = useRef(false);
+  const pollJobs = useRef<() => Promise<void>>(async () => {});
+  pollJobs.current = async () => {
+    if (jobPollBusy.current || aiBusy) return;
+    jobPollBusy.current = true;
+    try {
+      for (const clip of clips) if (clip.ai?.status === "generating" && clip.ai.job_id) await generateClipAI(clip, true);
+      for (const clip of audioClips) if (clip.ai?.status === "generating" && clip.ai.job_id) await generateAudioClipAI(clip, true);
+      const music = draft.soundtrack?.ai;
+      if (music?.status === "generating" && music.job_id) {
+        try {
+          const { ai: nextAI } = await callComposerGenerate(music);
+          const storageId = Number(nextAI.storage_id || 0);
+          if (nextAI.status !== "generating" && storageId) {
+            updateDraft((cur) => ({ ...cur, soundtrack: { src: `storage:${storageId}`, volume: cur.soundtrack?.volume ?? 1, ai: nextAI } }));
+            setStatus(`AI soundtrack ready as storage:${storageId}.`);
+          }
+        } catch (e) {
+          updateDraft((cur) => cur.soundtrack?.ai ? { ...cur, soundtrack: { ...cur.soundtrack, ai: { ...cur.soundtrack.ai, status: "failed", error: (e as Error).message } } } : cur);
+        }
+      }
+    } finally {
+      jobPollBusy.current = false;
+    }
+  };
+  useEffect(() => {
+    if (!pendingJobs) return;
+    const timer = setInterval(() => { void pollJobs.current(); }, 5000);
+    return () => clearInterval(timer);
+  }, [pendingJobs]);
 
   return (
     <div className="h-full flex flex-col bg-bg text-text">

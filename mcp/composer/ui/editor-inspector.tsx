@@ -257,7 +257,7 @@ function AIForm({
       ) : (
         <div className="text-xs text-text-dim">
           {ai.status === "generating" && ai.job_id
-            ? `Media Studio job #${ai.job_id} is running. The render waits for it.`
+            ? `Media Studio job #${ai.job_id} is running. This updates by itself when it finishes.`
             : ready
               ? `Saved as storage:${ai.storage_id}${ai.actual_duration_seconds ? `, ${ai.actual_duration_seconds.toFixed(1)}s` : ""}. Change the ${speaks ? "script" : "prompt"} to generate a new version.`
               : "You can also leave this: drafts are generated when you render."}
