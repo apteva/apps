@@ -55,6 +55,10 @@ type database struct {
 	schemas   schemaCache
 	users     int    // protected by Manager.mu
 	lastUse   uint64 // protected by Manager.mu
+
+	// writeMu runs AptevaDB record writes one at a time. They hold mu only
+	// for reading, so reads and the writer proceed together.
+	writeMu sync.Mutex
 }
 type Manager struct {
 	watchMu               sync.Mutex
@@ -368,6 +372,7 @@ func (m *Manager) Execute(ctx context.Context, scope, op string, r Request) (any
 
 func (m *Manager) executeDatabase(ctx context.Context, d *database, scope, op, kind string, r Request) (any, error) {
 	var e error
+	arrived := time.Now()
 	shortReadLocked := false
 	if d.info.Adapter == "aptevadb" && (kind == "find" || kind == "count" || kind == "aggregate" || kind == "read_batch") {
 		done, locked, err := m.admitNativeRead(ctx, d, op, r)
@@ -432,13 +437,22 @@ func (m *Manager) executeDatabase(ctx context.Context, d *database, scope, op, k
 			})
 		}
 	}
-	if write {
+	if write && isRecordWrite(op) && d.info.Adapter == "aptevadb" {
+		// AptevaDB reads run on their own committed view, so a record write
+		// only has to exclude other writers and schema changes (which take mu
+		// exclusively). Writers still stage against the latest commit.
+		d.writeMu.Lock()
+		defer d.writeMu.Unlock()
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+	} else if write {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 	} else if !shortReadLocked {
 		d.mu.RLock()
 		defer d.mu.RUnlock()
 	}
+	r.waited(arrived)
 	if d.closed {
 		return nil, fail("not_found", "database is closed")
 	}
@@ -818,6 +832,7 @@ func mutate(tx transaction, c Collection, op string, r Request) (any, error) {
 		for _, input := range r.Records {
 			row := input
 			var old Record
+			lookedUp := "" // primary key already read in this transaction
 			if op == "upsert" && r.ConflictIndex != "" {
 				var ix *Index
 				for _, idx := range c.Indexes {
@@ -853,6 +868,7 @@ func mutate(tx transaction, c Collection, op string, r Request) (any, error) {
 					if e != nil {
 						return nil, e
 					}
+					lookedUp = pk
 				}
 			}
 			if old != nil {
@@ -886,7 +902,7 @@ func mutate(tx transaction, c Collection, op string, r Request) (any, error) {
 			if e != nil {
 				return nil, e
 			}
-			if op == "upsert" && old == nil {
+			if op == "upsert" && old == nil && pk != lookedUp {
 				existing, e := tx.get(c, pk)
 				if e != nil {
 					return nil, e

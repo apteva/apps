@@ -24,6 +24,11 @@ type aptevaBackend struct {
 	options      AptevaOptions
 	builds       computedBuildWorker
 }
+
+// nativeWriteStaged runs after a record write has staged its rows and before it
+// commits. Test hook.
+var nativeWriteStaged func()
+
 type nativeRowKey struct{ collection, primary string }
 type nativeUniqueKey struct{ collection, index, tuple string }
 type aptevaTx struct {
@@ -178,6 +183,9 @@ func (b *aptevaBackend) transaction(ctx context.Context, write bool, fn func(tra
 	}
 	if !write {
 		return nil
+	}
+	if nativeWriteStaged != nil && t.ddl == nil {
+		nativeWriteStaged()
 	}
 	if t.ddl != nil {
 		return b.commitDDL(ctx, *t.ddl)

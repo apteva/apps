@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	sdk "github.com/apteva/app-sdk"
 	"github.com/apteva/apps/mcp/database/engine"
@@ -20,7 +21,13 @@ import (
 //go:embed apteva.yaml
 var manifestYAML []byte
 
-type App struct{ manager *engine.Manager }
+type App struct {
+	manager *engine.Manager
+	log     sdk.Logger
+}
+
+// Operations at least this slow are logged with their wait and total times.
+const slowOperation = 500 * time.Millisecond
 
 func main() { sdk.Run(&App{}) }
 func (a *App) Manifest() sdk.Manifest {
@@ -44,6 +51,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		return e
 	}
 	a.manager = m
+	a.log = ctx.Logger()
 	ctx.Logger().Info("database mounted", "durability_profile", options.SQLiteDurability, "aptevadb_sync_mode", options.Apteva.SyncMode, "aptevadb_cache_bytes", options.Apteva.CacheBytes, "aptevadb_mapped_cache_bytes", options.Apteva.MappedCacheBytes, "aptevadb_managed_memory_bytes", options.Apteva.ManagedMemoryBytes, "aptevadb_aggregate_disk_bytes", options.Apteva.AggregateDiskBytes, "aptevadb_max_groups", options.Apteva.AggregateMaxGroups, "aptevadb_memtable_bytes", options.Apteva.MemtableBytes, "aptevadb_total_cache_bytes", options.AptevaCacheBudgetBytes, "aptevadb_max_concurrent_queries", options.MaxConcurrentAptevaQueries, "aptevadb_aggregate_workers", options.Apteva.AggregateWorkers, "aptevadb_query_memory_bytes", options.Apteva.QueryWorkBytes)
 	return nil
 }
@@ -292,7 +300,11 @@ func (a *App) run(ctx context.Context, scope, op string, r engine.Request) (any,
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out, e := a.manager.Execute(ctx, scope, op, r)
+	out, timing, e := a.manager.ExecuteTimed(ctx, scope, op, r)
+	if a.log != nil && (timing.Total >= slowOperation || errors.Is(e, context.DeadlineExceeded)) {
+		a.log.Warn("slow database operation", "op", op, "database", r.Database, "collection", r.Collection,
+			"wait_ms", timing.Wait.Milliseconds(), "run_ms", (timing.Total - timing.Wait).Milliseconds(), "total_ms", timing.Total.Milliseconds(), "failed", e != nil)
+	}
 	var known *engine.Error
 	if e != nil && !errors.As(e, &known) {
 		if errors.Is(e, context.DeadlineExceeded) || errors.Is(e, context.Canceled) {
