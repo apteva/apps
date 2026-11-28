@@ -1,3 +1,22 @@
+# Composer v0.13.0
+
+- Timeline clips show their content. A video clip carries a filmstrip: frames
+  of that video laid along the clip, each tile showing the moment of the
+  source that sits under it (trim start and playback speed included). An
+  image clip repeats its image. The clip label and status sit on a dark band
+  over the thumbnails.
+- A video is sampled once per page into 17 small frames that every clip and
+  zoom level reuses. Files served from another site cannot be read back from
+  a canvas; those clips keep the plain look, as do clips without a file yet.
+- New file `ui/timeline-filmstrip.tsx`.
+
+Not included: waveforms on audio clips.
+
+Validation: unit test for the frame choice; panel build and UI tests; a real
+generated 10 s video shows three different frames across a 240 px clip.
+
+---
+
 # Composer v0.12.3
 
 - Generated media is kept. When a generation finishes for a clip, an audio

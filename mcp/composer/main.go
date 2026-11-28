@@ -32,8 +32,12 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: composer
 display_name: Composer
-version: 0.12.3
+version: 0.13.0
 description: |
+  v0.13.0 shows what each clip is on the timeline: a video clip carries a
+  filmstrip of its own frames along its length and an image clip shows the
+  image, with the label on a dark band over it.
+
   v0.12.3 keeps generated media: when a generation finishes on a saved
   composition the result is saved with it, so a reload no longer brings back
   the draft clip. A preview that cannot load its file says so and links to

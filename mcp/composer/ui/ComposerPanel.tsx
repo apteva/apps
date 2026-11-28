@@ -1,6 +1,7 @@
 import OutputPresets from "./output-presets";
 import ProcedurePreview from "./procedure-preview";
 import { Field } from "./editor-advanced";
+import { Filmstrip } from "./timeline-filmstrip";
 import { Inspector, patchAIInput } from "./editor-inspector";
 import { AddMenu, SettingsMenu } from "./editor-menus";
 // ComposerPanel - AI-native multi-track editor for the stable Composer timeline.
@@ -2365,6 +2366,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
                   audioClips={audioClips}
                   textClips={textClips}
                   soundtrack={draft.soundtrack}
+                  resolved={resolved}
                   markers={draft.markers}
                   selectedClipId={selectedClipId}
                   playhead={playhead}
@@ -2844,6 +2846,7 @@ function Timeline({
   audioClips,
   textClips,
   soundtrack,
+  resolved,
   markers,
   selectedClipId,
   playhead,
@@ -2865,6 +2868,7 @@ function Timeline({
   audioClips: AudioClipDraft[];
   textClips: TextClipDraft[];
   soundtrack: DraftState["soundtrack"];
+  resolved: Record<string, ResolvedAsset>;
   markers: TimelineMarker[];
   selectedClipId: string;
   playhead: number;
@@ -2963,7 +2967,7 @@ function Timeline({
                 style={{ position: "absolute", top: 0, bottom: 0, left: laneInset + Math.min(laneWidth, Math.max(0, playhead) * pxPerSecond), width: 1 }}
               />
               {trackIDs.map((trackID, index) => <TimelineLane key={trackID} label={index === 0 ? "Main visual" : `Visual ${index + 1}`} icon={<Film size={13} />} top={laneTop(index)} laneInset={laneInset} laneWidth={laneWidth}>
-                {clips.filter((clip) => (clip.track_id || "visual-1") === trackID).map((clip) => <TimelineClipBlock key={clip.id} id={clip.id} kind="visual" start={clip.start} length={clip.length} pxPerSecond={pxPerSecond} selected={clip.id === selectedClipId} label={visualClipLabel(clip)} subtitle={`${clip.ai?.status || clip.asset.type} · ${clip.length.toFixed(1)}s`} snapPoints={snapPoints} onSelect={() => { onSelect(clip.id); onSeek(clip.start); }} onEdit={() => onEdit(clip.id)} onCommit={(start, length) => onUpdateVisual(clip.id, { start, length })} />)}
+                {clips.filter((clip) => (clip.track_id || "visual-1") === trackID).map((clip) => <TimelineClipBlock key={clip.id} id={clip.id} kind="visual" media={resolved[clip.asset.src]?.url ? { url: resolved[clip.asset.src].url, kind: clip.asset.type === "image" ? "image" : "video", sourceStart: clip.source_start, playbackRate: clip.playback_rate } : undefined} start={clip.start} length={clip.length} pxPerSecond={pxPerSecond} selected={clip.id === selectedClipId} label={visualClipLabel(clip)} subtitle={`${clip.ai?.status || clip.asset.type} · ${clip.length.toFixed(1)}s`} snapPoints={snapPoints} onSelect={() => { onSelect(clip.id); onSeek(clip.start); }} onEdit={() => onEdit(clip.id)} onCommit={(start, length) => onUpdateVisual(clip.id, { start, length })} />)}
               </TimelineLane>)}
               {textClips.length > 0 && <TimelineLane label="Text" icon={<Type size={13} />} top={laneTop(trackIDs.length)} laneInset={laneInset} laneWidth={laneWidth}>
                 {textClips.map((clip) => <TimelineClipBlock key={clip.id} id={clip.id} kind="text" start={clip.start} length={clip.length} pxPerSecond={pxPerSecond} selected={clip.id === selectedClipId} label={clip.asset.text || "Text"} subtitle={`${clip.length.toFixed(1)}s`} snapPoints={snapPoints} onSelect={() => { onSelect(clip.id); onSeek(clip.start); }} onEdit={() => onEdit(clip.id)} onCommit={(start, length) => onUpdateText(clip.id, { start, length })} />)}
@@ -3006,7 +3010,7 @@ function snapTimelineValue(value: number, points: number[], threshold: number): 
   return Math.max(0, Number(best.toFixed(3)));
 }
 
-function TimelineClipBlock({ id, kind, start, length, pxPerSecond, selected, label, subtitle, snapPoints, onSelect, onEdit, onCommit }: { id: string; kind: TimelineBlockKind; start: number; length: number; pxPerSecond: number; selected?: boolean; label: string; subtitle: string; snapPoints: number[]; onSelect: () => void; onEdit: () => void; onCommit?: (start: number, length: number) => void }) {
+function TimelineClipBlock({ id, kind, media, start, length, pxPerSecond, selected, label, subtitle, snapPoints, onSelect, onEdit, onCommit }: { id: string; kind: TimelineBlockKind; media?: { url: string; kind: "video" | "image"; sourceStart?: number; playbackRate?: number }; start: number; length: number; pxPerSecond: number; selected?: boolean; label: string; subtitle: string; snapPoints: number[]; onSelect: () => void; onEdit: () => void; onCommit?: (start: number, length: number) => void }) {
   const gesture = useRef<{ mode: "move" | "left" | "right"; x: number; start: number; length: number } | null>(null);
   const [preview, setPreview] = useState<{ start: number; length: number } | null>(null);
   const current = preview || { start, length };
@@ -3047,10 +3051,19 @@ function TimelineClipBlock({ id, kind, start, length, pxPerSecond, selected, lab
   };
   return <div role="button" aria-label={`${label}, starts at ${current.start.toFixed(1)} seconds, length ${current.length.toFixed(1)} seconds`} tabIndex={0} title={`${label} · ${current.start.toFixed(1)}s–${(current.start + current.length).toFixed(1)}s`} onClick={(event) => { event.stopPropagation(); onSelect(); }} onDoubleClick={(event) => { event.stopPropagation(); onEdit(); }} onKeyDown={(event) => { if (event.key === "Enter") onEdit(); }} onPointerDown={(event) => begin(event, "move")} onPointerMove={move} onPointerUp={finish} onPointerCancel={finish} className={`absolute border rounded overflow-hidden cursor-grab active:cursor-grabbing ${colors[kind]} ${selected ? "ring-2 ring-accent ring-offset-1 ring-offset-bg z-10" : "hover:border-text-muted"}`} style={{ position: "absolute", top: 0, bottom: 0, left: current.start * pxPerSecond, width: Math.max(28, current.length * pxPerSecond), touchAction: "none" }}>
     {onCommit && <div className="absolute w-2 cursor-ew-resize z-20" style={{ position: "absolute", left: 0, top: 0, bottom: 0 }} onPointerDown={(event) => begin(event, "left")} />}
-    <div className="h-full px-2.5 flex flex-col justify-center pointer-events-none min-w-0">
-      <span className="text-[11px] font-medium text-text truncate">{label}</span>
-      <span className="text-[10px] text-text-dim truncate mt-0.5">{subtitle}</span>
-    </div>
+    {media && <Filmstrip url={media.url} kind={media.kind} width={Math.max(28, current.length * pxPerSecond)} height={60} pxPerSecond={pxPerSecond} sourceStart={media.sourceStart} playbackRate={media.playbackRate} />}
+    {media ? (
+      // Over thumbnails the label sits on a dark band so it stays readable.
+      <div className="pointer-events-none min-w-0" style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: "10px 8px 3px", background: "linear-gradient(to top, rgba(0,0,0,0.85), rgba(0,0,0,0))", display: "flex", gap: 6, alignItems: "baseline" }}>
+        <span className="font-medium truncate" style={{ fontSize: 11, color: "#fff" }}>{label}</span>
+        <span className="truncate" style={{ fontSize: 10, color: "rgba(255,255,255,0.7)", flexShrink: 0 }}>{subtitle}</span>
+      </div>
+    ) : (
+      <div className="h-full px-2.5 flex flex-col justify-center pointer-events-none min-w-0">
+        <span className="text-[11px] font-medium text-text truncate">{label}</span>
+        <span className="text-[10px] text-text-dim truncate mt-0.5">{subtitle}</span>
+      </div>
+    )}
     {onCommit && <div className="absolute w-2 cursor-ew-resize z-20" style={{ position: "absolute", right: 0, top: 0, bottom: 0 }} onPointerDown={(event) => begin(event, "right")} />}
   </div>;
 }
