@@ -44,16 +44,23 @@ type engine struct {
 	streams *streamHub
 }
 
+// defaultLockDir is ~/.apteva/mobile-locks, shared by every Mobile install
+// on the machine. A service started without a home directory (systemd sets
+// no $HOME by default) gets a locks folder in this install's data directory
+// instead, so device locks are then per install.
+func defaultLockDir(dataDir string) string {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".apteva", "mobile-locks")
+	}
+	return filepath.Join(dataDir, "locks")
+}
+
 func newEngine(db *sql.DB, dataDir string, d *drivers) (*engine, error) {
 	if dataDir == "" {
 		return nil, errors.New("Mobile requires a writable data directory")
 	}
 	if d.cfg.LockDir == "" {
-		home, e := os.UserHomeDir()
-		if e != nil {
-			return nil, e
-		}
-		d.cfg.LockDir = filepath.Join(home, ".apteva", "mobile-locks")
+		d.cfg.LockDir = defaultLockDir(dataDir)
 	}
 	if d.cfg.ArtifactDir == "" {
 		d.cfg.ArtifactDir = filepath.Join(dataDir, "uploads")

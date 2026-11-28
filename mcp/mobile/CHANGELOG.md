@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.1 — 2026-11-28
+
+- Mobile no longer fails to start with `OnMount: $HOME is not defined` when
+  its service has no home directory (systemd sets no `$HOME` by default).
+  Device locks still go in `lock_dir` when set, else `~/.apteva/mobile-locks`;
+  without a home directory they go in a `locks` folder in Mobile's data
+  directory. In that case locks are per install rather than shared by every
+  Mobile install on the machine, so two installs on one host would not see
+  each other's device locks; set `lock_dir` to share them.
+
 ## 0.12.0 — 2026-11-28
 
 - Lock state: device health reports `keyguard` (`none`, `swipe` or `secure`
