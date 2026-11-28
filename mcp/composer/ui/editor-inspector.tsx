@@ -26,6 +26,7 @@ import type {
   TextAnimationPreset,
   TextClipDraft,
 } from "./ComposerPanel";
+import { platformMediaURL } from "./composer-preview";
 import {
   AudioProcessingEditor,
   Field,
@@ -113,7 +114,7 @@ function RefThumb({ projectId, src, onRemove }: { projectId: string; src: string
     let cancelled = false;
     fetch(withProject(`${API}/assets/resolve?src=${encodeURIComponent(src)}`, projectId), { credentials: "same-origin" })
       .then((r) => (r.ok ? r.json() : null))
-      .then((asset) => { if (!cancelled && asset?.url) setUrl(asset.url); })
+      .then((asset) => { if (!cancelled && asset?.url) setUrl(platformMediaURL(asset.url, window.location.origin)); })
       .catch(() => {});
     return () => { cancelled = true; };
   }, [src, projectId]);
