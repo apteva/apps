@@ -51,3 +51,18 @@ export function previewCropStyle(crop: PreviewCrop | undefined, fit: string, cam
     transformOrigin: `${camera.x * 100}% ${camera.y * 100}%`,
   };
 }
+
+// Platform file links are signed against the server's public address, which
+// can be a tunnel that answers browsers with a warning page instead of the
+// file. The editor runs on that same server, so load its own files from the
+// address the page is on. Links to anything else are left alone.
+export function platformMediaURL(url: string, pageOrigin: string): string {
+  if (!/^https?:\/\//i.test(url) || !pageOrigin) return url;
+  try {
+    const parsed = new URL(url);
+    if (parsed.origin === pageOrigin || !parsed.pathname.startsWith("/api/apps/")) return url;
+    return parsed.pathname + parsed.search;
+  } catch {
+    return url;
+  }
+}

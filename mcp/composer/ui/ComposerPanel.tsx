@@ -34,7 +34,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { previewCameraAt, previewCropStyle } from "./composer-preview";
+import { platformMediaURL, previewCameraAt, previewCropStyle } from "./composer-preview";
 
 interface NativePanelProps {
   appName: string;
@@ -368,7 +368,7 @@ function cloneDraft(draft: DraftState): DraftState {
 
 function renderSrc(r: RenderRow | null | undefined): string {
   if (!r) return "";
-  if (r.storage_url) return r.storage_url;
+  if (r.storage_url) return platformMediaURL(r.storage_url, window.location.origin);
   if (r.local_cache_url) return r.local_cache_url;
   return "";
 }
@@ -1457,7 +1457,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
         .then((r) => (r.ok ? r.json() : null))
         .then((asset) => {
           if (!asset?.url || activeProject.current !== projectId) return;
-          setResolved((prev) => ({ ...prev, [src]: asset }));
+          setResolved((prev) => ({ ...prev, [src]: { ...asset, url: platformMediaURL(asset.url, window.location.origin) } }));
         })
         .catch(() => {})
         .finally(() => resolvePending.current.delete(requestKey));

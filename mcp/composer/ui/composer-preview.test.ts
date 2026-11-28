@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { previewCameraAt, previewCropStyle, previewEase } from "./composer-preview";
+import { platformMediaURL, previewCameraAt, previewCropStyle, previewEase } from "./composer-preview";
 
 describe("Composer preview geometry", () => {
   test("matches renderer easing equations", () => {
@@ -29,4 +29,13 @@ describe("Composer preview geometry", () => {
       transformOrigin: "50% 50%",
     });
   });
+});
+
+test('platform files load from the page origin, other links are untouched',()=>{
+ const page='http://localhost:5280';
+ expect(platformMediaURL('https://tunnel.example/api/apps/storage/public/files/7/content/a.mp4?sig=x&exp=1',page)).toBe('/api/apps/storage/public/files/7/content/a.mp4?sig=x&exp=1');
+ expect(platformMediaURL('http://localhost:5280/api/apps/storage/public/files/7/content/a.mp4?sig=x',page)).toBe('http://localhost:5280/api/apps/storage/public/files/7/content/a.mp4?sig=x');
+ expect(platformMediaURL('https://cdn.example/video.mp4',page)).toBe('https://cdn.example/video.mp4');
+ expect(platformMediaURL('/api/apps/composer/cache/1',page)).toBe('/api/apps/composer/cache/1');
+ expect(platformMediaURL('https://tunnel.example/api/apps/storage/x','')).toBe('https://tunnel.example/api/apps/storage/x');
 });

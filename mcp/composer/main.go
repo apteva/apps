@@ -32,8 +32,12 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: composer
 display_name: Composer
-version: 0.12.1
+version: 0.12.2
 description: |
+  v0.12.2 fixes black previews when the server's public address is a tunnel:
+  the editor now loads its own Storage files from the address the dashboard
+  is on, so generated and picked media play in the preview.
+
   v0.12.1 keeps the editor in step with queued AI jobs: a clip waiting on a
   Media Studio job now becomes ready by itself when the job finishes, instead
   of staying on "Generating" with the button disabled until the page reloads.

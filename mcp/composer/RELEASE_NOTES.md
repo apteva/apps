@@ -1,3 +1,20 @@
+# Composer v0.12.2
+
+- Media plays in the editor when the server's public address is a tunnel.
+  Storage links are signed against the public address; a tunnel such as zrok
+  answers browser requests with an HTML warning page instead of the file, so a
+  generated clip showed as a black preview although the file was fine. The
+  editor now loads platform file links (`/api/apps/...`) from the address the
+  dashboard itself is on. This covers clip and soundtrack previews, reference
+  image thumbnails and the latest-render preview. Links to other hosts are
+  unchanged, and so are the links Composer hands to renderers and agents.
+
+Validation: unit test for the link rewrite; panel build and UI tests; a real
+generated file from a local server whose public address is a zrok tunnel
+loads and decodes in the editor preview (1344x768, first frame read back).
+
+---
+
 # Composer v0.12.1
 
 - A clip waiting on a queued Media Studio job updates by itself. While any
