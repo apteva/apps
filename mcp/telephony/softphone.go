@@ -1396,6 +1396,13 @@ func (a *App) softphonePlace(w http.ResponseWriter, r *http.Request, project str
 			writeJSON(w, map[string]any{"code": "outbound_disabled", "message": "Outbound use is disabled"})
 			return
 		}
+		var busy *phoneBusyError
+		if errors.As(err, &busy) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			writeJSON(w, map[string]any{"code": "phone_busy", "reason": busy.Reason, "message": busy.Error()})
+			return
+		}
 
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -1821,6 +1828,9 @@ func (a *App) placeHumanCallForUserWithOptions(ctx *sdk.AppCtx, principal *phone
 		if existing != nil {
 			if existing.ToNumber != to || (requestedFrom != "" && existing.FromNumber != requestedFrom) {
 				return nil, errors.New("idempotency key was used for a different call")
+			}
+			if busy := phoneBusyFromCall(existing); busy != nil {
+				return nil, busy
 			}
 			return &softphoneSession{CallID: existing.ID, MediaURL: a.softphoneMediaURL(existing.ID, existing.PeerToken), To: existing.ToNumber, From: existing.FromNumber}, nil
 		}

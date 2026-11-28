@@ -1,6 +1,6 @@
 import { describe, expect, test, spyOn } from "bun:test";
 import { AptevaClient } from "@apteva/web-sdk";
-import { TelephonyClient, telephonyExtension, callTerminationLabel, type CallControlResult, type CallSession } from "../src/client";
+import { TelephonyClient, TelephonyPhoneBusyError, telephonyExtension, callTerminationLabel, type CallControlResult, type CallSession } from "../src/client";
 import type { AudioRuntime } from "../src/audio";
 import type { SoftphoneCallbacks } from "../../ui/softphone-audio";
 
@@ -247,6 +247,21 @@ describe("Telephony extension", () => {
     gate.resolve();
     await dialing;
     expect(f.requests[0].body.idempotency_key).toBe(f.requests[1].body.idempotency_key);
+    f.phone.dispose();
+  });
+  test("a busy line rejects the dial with phone_busy and the next dial is a new request", async () => {
+    const f = fixture();
+    let attempts = 0;
+    f.setResponse(async () => ++attempts === 1
+      ? Response.json({ code: "phone_busy", reason: "incoming_call", message: "phone busy: an incoming call is being picked up" }, { status: 409 })
+      : f.session);
+    const busy = f.phone.dial({ to: "+12025550100" });
+    await expect(busy).rejects.toBeInstanceOf(TelephonyPhoneBusyError);
+    await expect(busy).rejects.toMatchObject({ code: "phone_busy", status: 409, reason: "incoming_call" });
+    expect(f.started).toBe(0);
+    expect(f.phone.getSnapshot().busy).toBe(false);
+    await f.phone.dial({ to: "+12025550100" });
+    expect(f.requests[1].body.idempotency_key).not.toBe(f.requests[0].body.idempotency_key);
     f.phone.dispose();
   });
   test("supports live controls and keeps mute on reconnect; stale callbacks are ignored", async () => {

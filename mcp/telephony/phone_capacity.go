@@ -45,29 +45,38 @@ func reserveCapacityTx(tx *sql.Tx, callID, project, dest string, c destinationCa
 	if c.Limit == 0 {
 		return nil
 	}
-	// This first write serializes concurrent acquisition before counting. Existing
-	// nonterminal owners include outbound calls created before capacity was enabled.
-	if err := cleanupCapacityTx(tx, time.Now()); err != nil {
+	limit, count, err := capacityInUseTx(tx, callID, project, c)
+	if err != nil {
 		return err
+	}
+	if count >= limit {
+		return errPhoneCapacity
+	}
+	principal := c.Identity.key()
+	_, err = tx.Exec(`INSERT INTO phone_capacity(call_id,project_id,principal,destination_id,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(call_id,principal) DO UPDATE SET destination_id=excluded.destination_id,expires_at=CASE WHEN phone_capacity.expires_at='' OR excluded.expires_at='' THEN '' ELSE MAX(phone_capacity.expires_at,excluded.expires_at) END`, callID, project, principal, dest, expires)
+	return err
+}
+
+// capacityInUseTx returns the identity's effective limit and how many other
+// calls hold it. The cleanup write runs first, so concurrent acquisitions
+// serialize before counting. Existing nonterminal owners include outbound calls
+// created before capacity was enabled.
+func capacityInUseTx(tx *sql.Tx, callID, project string, c destinationCapacity) (limit, count int, err error) {
+	if err = cleanupCapacityTx(tx, time.Now()); err != nil {
+		return 0, 0, err
 	}
 	// Apply the strictest configured limit across aliases inside the write lock.
 	live, err := capacityForIdentityQuery(tx, project, c.Identity)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
+	limit = c.Limit
 	if live.Limit > 0 {
-		c.Limit = min(c.Limit, live.Limit)
+		limit = min(limit, live.Limit)
 	}
 	principal := c.Identity.key()
-	var count int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM (SELECT call_id FROM phone_capacity WHERE project_id=? AND principal=? AND call_id<>? UNION SELECT o.call_id FROM telephony_call_owners o JOIN calls c ON c.id=o.call_id WHERE o.project_id=? AND o.principal=? AND o.call_id<>? AND c.status NOT IN ('completed','failed','busy','no-answer','canceled'))`, project, principal, callID, project, principal, callID).Scan(&count); err != nil {
-		return err
-	}
-	if count >= c.Limit {
-		return errPhoneCapacity
-	}
-	_, err = tx.Exec(`INSERT INTO phone_capacity(call_id,project_id,principal,destination_id,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(call_id,principal) DO UPDATE SET destination_id=excluded.destination_id,expires_at=CASE WHEN phone_capacity.expires_at='' OR excluded.expires_at='' THEN '' ELSE MAX(phone_capacity.expires_at,excluded.expires_at) END`, callID, project, principal, dest, expires)
-	return err
+	err = tx.QueryRow(`SELECT COUNT(*) FROM (SELECT call_id FROM phone_capacity WHERE project_id=? AND principal=? AND call_id<>? UNION SELECT o.call_id FROM telephony_call_owners o JOIN calls c ON c.id=o.call_id WHERE o.project_id=? AND o.principal=? AND o.call_id<>? AND c.status NOT IN ('completed','failed','busy','no-answer','canceled'))`, project, principal, callID, project, principal, callID).Scan(&count)
+	return limit, count, err
 }
 
 func (a *App) capacityForIdentity(project string, identity phoneIdentity) (destinationCapacity, error) {

@@ -82,6 +82,12 @@ this Telephony change does not alter the SDK's own module-loading policy.
   of the same request on that controller. For recovery across reloads, supply and
   persist your own `idempotency_key` and exact request. Writes are not retried
   automatically. Failed audio setup attempts to hang up an accepted outbound leg.
+- A dial takes priority over inbound calls that only ring the user: their
+  offers are withdrawn and those calls go on to the next destination or the
+  fallback. When a call being picked up or a call in progress holds the line,
+  `dial()` rejects with `TelephonyPhoneBusyError` (`code: "phone_busy"`,
+  `reason: "incoming_call" | "on_call"`, HTTP 409) and places nothing; the next
+  `dial()` is a new request.
 - Answer claims a browser offer before attaching audio. Failed setup releases
   that claim. If cleanup fails, `getSnapshot().callId` remains available for
   explicit recovery. `join(callId)` explicitly rejoins a known call after reload.
