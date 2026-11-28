@@ -32,8 +32,17 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: composer
 display_name: Composer
-version: 0.11.3
+version: 0.12.0
 description: |
+  v0.12.0 simplifies the editor. The inspector is the one place to edit:
+  composition settings when nothing is selected, the clip when one is. The
+  clip dialog and the duplicate clip lists are gone. A new AI clip is a prompt,
+  optional reference images picked from Storage, and Generate; model, layout,
+  framing, transitions and timing rules sit in collapsed sections. One Add
+  menu replaces the three sets of add buttons, and connections and where
+  renders run moved into a settings menu. The saved format, tools and
+  rendering are unchanged.
+
   v0.11.3 makes browser captures independent of host fonts and reports
   renderer readiness at deploy. The renderer bundles Inter and Go Mono with its
   own fontconfig, so a minimal Linux host no longer renders blank text, and a

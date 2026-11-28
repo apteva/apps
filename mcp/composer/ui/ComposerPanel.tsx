@@ -1,5 +1,8 @@
 import OutputPresets from "./output-presets";
 import ProcedurePreview from "./procedure-preview";
+import { Field } from "./editor-advanced";
+import { Inspector, patchAIInput } from "./editor-inspector";
+import { AddMenu, SettingsMenu } from "./editor-menus";
 // ComposerPanel - AI-native multi-track editor for the stable Composer timeline.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -332,8 +335,7 @@ interface MediaHistoryGeneration {
 }
 
 type Tab = "timeline" | "json" | "outputs";
-type AssetPickerTarget = { kind: "clip"; clipId: string } | { kind: "audio"; clipId: string } | { kind: "soundtrack" };
-type ClipEditorTarget = { kind: "visual"; id: string } | { kind: "audio"; id: string } | { kind: "text"; id: string };
+type AssetPickerTarget = { kind: "clip"; clipId: string } | { kind: "audio"; clipId: string } | { kind: "soundtrack" } | { kind: "reference"; clipId: string };
 
 const TEXT_ANIMATIONS: TextAnimationPreset[] = ["none", "fade", "fade_up", "fade_down", "slide_left", "slide_right", "scale_pop", "typewriter", "word_by_word"];
 
@@ -1275,7 +1277,6 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
   const [jsonEdit, setJsonEdit] = useState("");
   const [jsonOutput, setJsonOutput] = useState("");
   const [pickerTarget, setPickerTarget] = useState<AssetPickerTarget | null>(null);
-  const [clipEditor, setClipEditor] = useState<ClipEditorTarget | null>(null);
   const [storageFiles, setStorageFiles] = useState<StorageFile[]>([]);
   const [storageLoading, setStorageLoading] = useState(false);
   const [storageError, setStorageError] = useState("");
@@ -1506,6 +1507,13 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
     setStatus("Redid edit.");
   };
 
+  // The inspector is the only editing surface: adding or double-clicking a
+  // clip selects it and makes sure the inspector is showing.
+  const focusClip = (id: string) => {
+    setSelectedClipId(id);
+    setInspectorOpen(true);
+  };
+
   const updateClip = (id: string, patch: Partial<ClipDraft>) => {
     updateDraft((cur) => ({
       ...cur,
@@ -1543,7 +1551,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
           track_id: trackID,
           asset: { type: kind === "image" ? "image" : "video", src: "" },
           start: endOfVisualTrack(cur.clips, trackID),
-          length: kind === "image" ? 4 : 6,
+          length: kind === "image" ? 4 : 5,
           duration_mode: defaultDurationMode(kind),
           transition: { in: "none", out: "none" },
           ai: defaultAI(kind, cur.output.aspect),
@@ -1551,8 +1559,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
         output: { ...cur.output, format: "mp4" },
       };
     });
-    setSelectedClipId(id);
-    setClipEditor({ kind: "visual", id });
+    focusClip(id);
   };
 
   const addClipFromFile = (file: StorageFile) => {
@@ -1612,8 +1619,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
         transition: { in: "fade", out: "fade" },
       }],
     }));
-    setSelectedClipId(id);
-    setClipEditor({ kind: "visual", id });
+    focusClip(id);
   };
 
   const duplicateSelectedClip = () => {
@@ -1710,8 +1716,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
       ],
       output: { ...cur.output, format: "mp4" },
     }));
-    setSelectedClipId(id);
-    setClipEditor({ kind: "text", id });
+    focusClip(id);
   };
 
   const addAudioClip = (ai: boolean | MediaKind = true) => {
@@ -1734,7 +1739,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
       ],
       output: cur.clips.length === 0 ? { ...cur.output, format: isAudioFormat(cur.output.format) ? cur.output.format : "mp3" } : cur.output,
     }));
-    setClipEditor({ kind: "audio", id });
+    focusClip(id);
   };
 
   const addSilenceClip = () => {
@@ -1753,7 +1758,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
       ],
       output: cur.clips.length === 0 ? { ...cur.output, format: isAudioFormat(cur.output.format) ? cur.output.format : "mp3" } : cur.output,
     }));
-    setClipEditor({ kind: "audio", id });
+    focusClip(id);
   };
 
   const editGapAsSilence = (start: number, length: number) => {
@@ -1772,9 +1777,8 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
       ],
       output: cur.clips.length === 0 ? { ...cur.output, format: isAudioFormat(cur.output.format) ? cur.output.format : "mp3" } : cur.output,
     }));
-    setSelectedClipId(id);
     setPlayhead(start);
-    setClipEditor({ kind: "audio", id });
+    focusClip(id);
   };
 
   const addAISoundtrack = () => {
@@ -1786,7 +1790,8 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
         ai: cur.soundtrack?.ai || defaultAI("music", cur.output.aspect),
       },
     }));
-    setStatus("AI music soundtrack added. Enter a prompt in the soundtrack panel, then generate now or render.");
+    focusClip("soundtrack");
+    setStatus("Music added. Describe it, then generate now or let the render do it.");
   };
 
   const deleteAudioClip = (id: string) => {
@@ -1949,8 +1954,8 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
         void save();
         return;
       }
-      if (event.key === "Escape") { setPickerTarget(null); setClipEditor(null); closeLightbox(); return; }
-      if (editing || lightbox || pickerTarget || clipEditor || target?.closest("button, a, [role='button']")) return;
+      if (event.key === "Escape") { setPickerTarget(null); closeLightbox(); return; }
+      if (editing || lightbox || pickerTarget || target?.closest("button, a, [role='button']")) return;
       if (mod && event.key.toLowerCase() === "z") {
         event.preventDefault();
         event.shiftKey ? redo() : undo();
@@ -2011,6 +2016,15 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
     }
     if (pickerTarget.kind === "audio") {
       updateAudioClip(pickerTarget.clipId, { asset: { type: "audio", src: `storage:${file.id}` } });
+      setPickerTarget(null);
+      return;
+    }
+    if (pickerTarget.kind === "reference") {
+      const target = clips.find((c) => c.id === pickerTarget.clipId);
+      if (target?.ai) {
+        const refs = Array.from(new Set([...aiSourceImages(target.ai), `storage:${file.id}`]));
+        updateClip(target.id, { ai: patchAIInput(target.ai, { source_images: refs, source_image: refs[0] }) });
+      }
       setPickerTarget(null);
       return;
     }
@@ -2201,16 +2215,7 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
           <IconButton label="Split at playhead (S)" onClick={splitSelectedClip}><Scissors size={16} /></IconButton>
           <IconButton label="Duplicate clip (Cmd/Ctrl+D)" onClick={duplicateSelectedClip}><Copy size={16} /></IconButton>
         </div>
-        <BindingStrip bindings={bindings} installId={installId} onChanged={loadBindings} setStatus={setStatus} />
-        <select
-          value={executor}
-          onChange={(e) => setExecutor(e.target.value as "auto" | "local" | "component")}
-          className="composer-executor bg-bg-input border border-border rounded px-2 py-1.5 text-xs"
-        >
-          <option value="auto">auto</option>
-          <option value="local">local</option>
-          <option value="component">renderer</option>
-        </select>
+        <SettingsMenu bindings={bindings} installId={installId} onChanged={loadBindings} setStatus={setStatus} executor={executor} onExecutor={setExecutor} />
         {tab!=="outputs" && <button onClick={save} className="h-8 px-3 text-sm border border-border rounded flex items-center gap-2 hover:bg-bg-input"><Save size={15} />{dirty ? "Save changes" : "Save"}</button>}
         {tab!=="outputs" && <button
           onClick={render}
@@ -2300,48 +2305,51 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
                   zoom={timelineZoom}
                   onZoom={setTimelineZoom}
                   onSelect={setSelectedClipId}
-  onEditVisual={(id) => setClipEditor({ kind: "visual", id })}
-  onEditAudio={(id) => setClipEditor({ kind: "audio", id })}
-  onEditText={(id) => setClipEditor({ kind: "text", id })}
+                  onEdit={focusClip}
                   onEditGap={(start, length) => editGapAsSilence(start, length)}
                   onSeek={setPlayhead}
                   onUpdateVisual={(id, patch) => updateClip(id, patch)}
                   onUpdateAudio={(id, patch) => updateAudioClip(id, patch)}
                   onUpdateText={(id, patch) => updateTextClip(id, patch)}
-                  onAdd={addClip}
-                  onAddLayer={addVisualLayer}
                   onAddAIVisual={addAIVisualClip}
-                  onAddAIAudio={() => addAudioClip("music")}
-                  onAddText={addTextClip}
-                  onAddSilence={addSilenceClip}
-                  onAddAISoundtrack={addAISoundtrack}
-                  onBrowse={() => openPicker(clips.length ? { kind: "clip", clipId: clips[0].id } : { kind: "clip", clipId: "" })}
+                  addMenu={<AddMenu
+                    onAIVisual={addAIVisualClip}
+                    onVoice={() => addAudioClip("audio_tts")}
+                    onSoundEffect={() => addAudioClip("audio_sfx")}
+                    onMusic={addAISoundtrack}
+                    onText={addTextClip}
+                    onStorage={() => openPicker({ kind: "clip", clipId: "" })}
+                    onEmptyClip={addClip}
+                    onOverlay={addVisualLayer}
+                    onSilence={addSilenceClip}
+                  />}
+                  onBrowse={() => openPicker({ kind: "clip", clipId: "" })}
                 />
                 <RenderPreview render={selectedFull?.latest_render || null} outputFormat={draft.output.format} aspect={draft.output.aspect} onOpen={openLightbox} />
               </section>
               {inspectorOpen && <Inspector
                 projectId={projectId}
                 draft={draft}
-                clip={selectedClip}
+                selectedId={selectedClipId}
+                visualClip={clips.find((clip) => clip.id === selectedClipId) || null}
+                audioClip={audioClips.find((clip) => clip.id === selectedClipId) || null}
+                textClip={textClips.find((clip) => clip.id === selectedClipId) || null}
+                onSelect={setSelectedClipId}
                 onDraft={updateDraft}
                 onClip={updateClip}
                 onAudioClip={updateAudioClip}
                 onTextClip={updateTextClip}
-                onDelete={deleteClip}
-                onDeleteAudio={deleteAudioClip}
-                onDeleteText={deleteTextClip}
+                onDelete={(id) => { deleteClip(id); setSelectedClipId(""); }}
+                onDeleteAudio={(id) => { deleteAudioClip(id); setSelectedClipId(""); }}
+                onDeleteText={(id) => { deleteTextClip(id); setSelectedClipId(""); }}
                 onMove={moveClip}
                 onDeleteComposition={deleteSelected}
                 canDeleteComposition={selectedId != null}
                 onBrowseClip={(clipId) => openPicker({ kind: "clip", clipId })}
                 onBrowseAudio={(clipId) => openPicker({ kind: "audio", clipId })}
                 onBrowseSoundtrack={() => openPicker({ kind: "soundtrack" })}
-                onAddClip={addClip}
-                onAddAudioClip={addAudioClip}
-                onAddTextClip={addTextClip}
-                onAddSilenceClip={addSilenceClip}
+                onPickReference={(clipId) => openPicker({ kind: "reference", clipId })}
                 onAddAISoundtrack={addAISoundtrack}
-                onAddAIVisualClip={addAIVisualClip}
                 onGenerateClipAI={generateClipAI}
                 onGenerateAudioClipAI={generateAudioClipAI}
                 onGenerateSoundtrackAI={generateSoundtrackAI}
@@ -2364,37 +2372,6 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
       </div>
 
       {lightbox && <Lightbox render={lightbox} outputFormat={draft.output.format} onClose={closeLightbox} />}
-      {clipEditor && (
-        <ClipEditorModal
-          projectId={projectId}
-          target={clipEditor}
-          visualClip={clipEditor.kind === "visual" ? clips.find((clip) => clip.id === clipEditor.id) || null : null}
-          audioClip={clipEditor.kind === "audio" ? audioClips.find((clip) => clip.id === clipEditor.id) || null : null}
-          textClip={clipEditor.kind === "text" ? textClips.find((clip) => clip.id === clipEditor.id) || null : null}
-          aspect={draft.output.aspect}
-          aiBusy={aiBusy}
-          onClose={() => setClipEditor(null)}
-          onVisualClip={updateClip}
-          onAudioClip={updateAudioClip}
-          onTextClip={updateTextClip}
-          onBrowseVisual={(id) => openPicker({ kind: "clip", clipId: id })}
-          onBrowseAudio={(id) => openPicker({ kind: "audio", clipId: id })}
-          onGenerateVisual={generateClipAI}
-          onGenerateAudio={generateAudioClipAI}
-          onDeleteVisual={(id) => {
-            deleteClip(id);
-            setClipEditor(null);
-          }}
-          onDeleteAudio={(id) => {
-            deleteAudioClip(id);
-            setClipEditor(null);
-          }}
-          onDeleteText={(id) => {
-            deleteTextClip(id);
-            setClipEditor(null);
-          }}
-        />
-      )}
       {pickerTarget && (
         <StoragePicker
           files={storageFiles}
@@ -2406,84 +2383,6 @@ export default function ComposerPanel({ projectId, installId }: NativePanelProps
         />
       )}
     </div>
-  );
-}
-
-function BindingStrip({
-  bindings,
-  installId,
-  onChanged,
-  setStatus,
-}: {
-  bindings: Bindings | null;
-  installId: number;
-  onChanged: () => void;
-  setStatus: (message: string) => void;
-}) {
-  const [saving, setSaving] = useState(false);
-  if (!bindings) return null;
-  const renderer = bindings.renderer;
-  const mode = renderer?.execution_mode ?? "local";
-  const renderMode = bindings.render_executor
-    ? bindings.render_executor
-    : mode === "component"
-      ? "renderer component"
-      : "local ffmpeg";
-  // The renderer is a private component placed by Server; this only selects
-  // where renders run. Deployment happens through the Components API.
-  const rendererTitle = renderer?.deployed
-    ? `Renderer deployed${renderer.platform ? ` (${renderer.platform})` : ""}${renderer.browser?.error ? `. Browser: ${renderer.browser.error}` : ""}`
-    : renderer?.error || "Renderer component not deployed";
-  const saveMode = async (next: string) => {
-    if (!installId) {
-      setStatus("Cannot save render execution: install id missing.");
-      return;
-    }
-    setSaving(true);
-    try {
-      const res = await fetch(`/api/apps/installs/${installId}/config`, {
-        method: "PUT",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ config: { execution_mode: next } }),
-      });
-      const text = await res.text();
-      if (!res.ok) throw new Error(`${res.status}: ${text.slice(0, 300)}`);
-      setStatus(next === "component" ? "Composer renders now run on the renderer component." : "Composer renders set to local ffmpeg.");
-      onChanged();
-    } catch (e) {
-      setStatus("Render execution save failed: " + (e as Error).message);
-    } finally {
-      setSaving(false);
-    }
-  };
-  return (
-    <div className="hidden lg:flex items-center gap-2 text-xs text-text-dim">
-      <Pill label={renderMode} active />
-      <Pill label="storage" active={bindings.storage_bound} />
-      <Pill label="media studio" active={bindings.mediastudio_bound} />
-      <span title={rendererTitle}>
-        <Pill label={renderer?.deployed ? "renderer" : "no renderer"} active={!!renderer?.deployed} />
-      </span>
-      <select
-        value={mode}
-        onChange={(e) => saveMode(e.target.value)}
-        disabled={saving}
-        title="Where Composer renders run"
-        className="bg-bg-input border border-border rounded px-2 py-1 text-xs text-text disabled:opacity-50"
-      >
-        <option value="local">local</option>
-        <option value="component">renderer</option>
-      </select>
-    </div>
-  );
-}
-
-function Pill({ label, active }: { label: string; active: boolean }) {
-  return (
-    <span className={`px-1.5 py-0.5 rounded ${active ? "bg-accent/10 text-accent" : "bg-border text-text-muted"}`}>
-      {label}
-    </span>
   );
 }
 
@@ -2689,16 +2588,6 @@ function PreviewStage({
               ) : (
                 <div className="text-text-muted text-sm">{clips.length ? "No visual at the playhead" : "No visual clips yet"}</div>
               )}
-              {clips.length === 0 && !audioOnly && (
-                <div className="flex items-center gap-2">
-                  <button type="button" onClick={onBrowse} className="px-3 py-1.5 text-sm border border-accent text-accent rounded hover:bg-accent hover:text-bg">
-                    Browse storage
-                  </button>
-                  <button type="button" onClick={onAdd} className="px-3 py-1.5 text-sm border border-border rounded hover:bg-bg-input">
-                    Add empty clip
-                  </button>
-                </div>
-              )}
             </div>
           )}
           {activeVisuals.filter((clip) => clip.text?.body).map((clip) => <div key={`${clip.id}-text`} className={`absolute z-40 left-6 right-6 text-center font-medium ${clip.text?.position === "top" ? "top-6" : clip.text?.position === "center" ? "top-1/2 -translate-y-1/2" : "bottom-6"}`} style={{ color: clip.text?.color || "#fff", fontSize: (clip.text?.font_size || 32) * textScale, textShadow: "0 1px 3px rgba(0,0,0,.7)" }}>{clip.text?.body}</div>)}
@@ -2780,7 +2669,7 @@ function PreviewVisualLayer({ clip, asset, playing, playhead, muted, base }: { c
   const mediaStyle = previewCropStyle(crop, fit, camera) as React.CSSProperties;
   return (
     <div className="absolute" style={previewLayerStyle(clip, base)}>
-      {!url ? <div className="w-full h-full border border-dashed border-border bg-bg-card flex items-center justify-center text-xs text-text-dim">{clip.ai?.status === "generating" ? "Generating..." : "Source missing"}</div>
+      {!url ? <div className="w-full h-full border border-dashed border-border bg-bg-card flex items-center justify-center text-xs text-text-dim">{clip.ai?.status === "generating" ? "Generating..." : clip.ai ? "Not generated yet" : "Source missing"}</div>
         : clip.asset.type === "image" ? <img src={url} alt="" draggable={false} style={mediaStyle} />
           : <video ref={mediaRef} src={url} muted={muted} playsInline style={mediaStyle} />}
     </div>
@@ -2889,21 +2778,14 @@ function Timeline({
   zoom,
   onZoom,
   onSelect,
-  onEditVisual,
-  onEditAudio,
-  onEditText,
+  onEdit,
   onEditGap,
   onSeek,
   onUpdateVisual,
   onUpdateAudio,
   onUpdateText,
-  onAdd,
-  onAddLayer,
   onAddAIVisual,
-  onAddAIAudio,
-  onAddText,
-  onAddSilence,
-  onAddAISoundtrack,
+  addMenu,
   onBrowse,
 }: {
   clips: ClipDraft[];
@@ -2917,21 +2799,14 @@ function Timeline({
   zoom: number;
   onZoom: (zoom: number) => void;
   onSelect: (id: string) => void;
-  onEditVisual: (id: string) => void;
-  onEditAudio: (id: string) => void;
-  onEditText: (id: string) => void;
+  onEdit: (id: string) => void;
   onEditGap: (start: number, length: number) => void;
   onSeek: (t: number) => void;
   onUpdateVisual: (id: string, patch: Partial<ClipDraft>) => void;
   onUpdateAudio: (id: string, patch: Partial<AudioClipDraft>) => void;
   onUpdateText: (id: string, patch: Partial<TextClipDraft>) => void;
-  onAdd: () => void;
-  onAddLayer: () => void;
   onAddAIVisual: (kind: "image" | "video" | "avatar") => void;
-  onAddAIAudio: () => void;
-  onAddText: () => void;
-  onAddSilence: () => void;
-  onAddAISoundtrack: () => void;
+  addMenu: React.ReactNode;
   onBrowse: () => void;
 }) {
   const hasSoundtrack = !!(soundtrack?.src || soundtrack?.ai);
@@ -2963,15 +2838,7 @@ function Timeline({
     <section className="border border-border rounded bg-bg-card overflow-hidden shadow-sm" style={{ flexShrink: 0 }}>
       <header className="min-h-12 px-3 py-2 border-b border-border flex items-center gap-1.5 flex-wrap">
         <h2 className="text-xs font-semibold uppercase tracking-wide text-text-dim mr-auto">Timeline</h2>
-        <ToolButton label="AI image" onClick={() => onAddAIVisual("image")} icon={<ImageIcon size={14} />} />
-        <ToolButton label="AI video" onClick={() => onAddAIVisual("video")} icon={<Film size={14} />} />
-        <ToolButton label="AI avatar" onClick={() => onAddAIVisual("avatar")} icon={<Bot size={14} />} />
-        <ToolButton label="Overlay layer" onClick={onAddLayer} icon={<Layers3 size={14} />} />
-        <ToolButton label="Text" onClick={onAddText} icon={<Type size={14} />} />
-        <ToolButton label="Voice / SFX" onClick={onAddAIAudio} icon={<AudioLines size={14} />} />
-        <ToolButton label="Music" onClick={onAddAISoundtrack} icon={<Music2 size={14} />} />
-        <ToolButton label="Silence" onClick={onAddSilence} icon={<VolumeX size={14} />} />
-        <ToolButton label="Storage" onClick={onBrowse} icon={<Search size={14} />} accent />
+        {addMenu}
         <div className="w-px h-6 bg-border mx-1" />
         <IconButton label="Zoom out" onClick={() => onZoom(Math.max(0.25, Number((zoom / 1.4).toFixed(2))))}><ZoomOut size={15} /></IconButton>
         <button type="button" onClick={() => onZoom(1)} className="h-8 px-2 text-[11px] border border-border rounded hover:bg-bg-input" title="Reset timeline zoom">{Math.round(zoom * 100)}%</button>
@@ -2982,16 +2849,11 @@ function Timeline({
           <div className="m-3 border border-dashed border-border rounded bg-bg px-4 py-10 text-center">
             <WandSparkles size={24} className="mx-auto mb-3 text-accent" />
             <div className="text-text text-sm font-medium">Build the first scene</div>
-            <div className="text-text-muted text-xs mt-1">Generate media, add an existing asset, or start with an empty clip.</div>
+            <div className="text-text-muted text-xs mt-1">Describe a shot and generate it, or bring in a file. Use Add for voice, music and text.</div>
             <div className="mt-3 flex items-center justify-center gap-2 flex-wrap">
+              <button type="button" onClick={() => onAddAIVisual("video")} className="px-3 py-1.5 text-sm bg-accent text-bg rounded font-semibold">AI video</button>
               <button type="button" onClick={() => onAddAIVisual("image")} className="px-3 py-1.5 text-sm border border-border rounded hover:bg-bg-input">AI image</button>
-              <button type="button" onClick={() => onAddAIVisual("video")} className="px-3 py-1.5 text-sm border border-border rounded hover:bg-bg-input">AI video</button>
-              <button type="button" onClick={() => onAddAIVisual("avatar")} className="px-3 py-1.5 text-sm border border-border rounded hover:bg-bg-input">AI avatar</button>
-              <button type="button" onClick={onAddText} className="px-3 py-1.5 text-sm border border-border rounded hover:bg-bg-input">Text</button>
-              <button type="button" onClick={onAddAISoundtrack} className="px-3 py-1.5 text-sm border border-border rounded hover:bg-bg-input">AI music</button>
-              <button type="button" onClick={onAddAIAudio} className="px-3 py-1.5 text-sm border border-border rounded hover:bg-bg-input">Timed AI audio</button>
-              <button type="button" onClick={onAddSilence} className="px-3 py-1.5 text-sm border border-border rounded hover:bg-bg-input">Silence</button>
-              <button type="button" onClick={onBrowse} className="px-3 py-1.5 text-sm border border-accent text-accent rounded hover:bg-accent hover:text-bg">Browse storage</button>
+              <button type="button" onClick={onBrowse} className="px-3 py-1.5 text-sm border border-border rounded hover:bg-bg-input">From storage</button>
             </div>
           </div>
         ) : (
@@ -3028,19 +2890,19 @@ function Timeline({
                 style={{ position: "absolute", top: 0, bottom: 0, left: laneInset + Math.min(laneWidth, Math.max(0, playhead) * pxPerSecond), width: 1 }}
               />
               {trackIDs.map((trackID, index) => <TimelineLane key={trackID} label={index === 0 ? "Main visual" : `Visual ${index + 1}`} icon={<Film size={13} />} top={laneTop(index)} laneInset={laneInset} laneWidth={laneWidth}>
-                {clips.filter((clip) => (clip.track_id || "visual-1") === trackID).map((clip) => <TimelineClipBlock key={clip.id} id={clip.id} kind="visual" start={clip.start} length={clip.length} pxPerSecond={pxPerSecond} selected={clip.id === selectedClipId} label={visualClipLabel(clip)} subtitle={`${clip.ai?.status || clip.asset.type} · ${clip.length.toFixed(1)}s`} snapPoints={snapPoints} onSelect={() => { onSelect(clip.id); onSeek(clip.start); }} onEdit={() => onEditVisual(clip.id)} onCommit={(start, length) => onUpdateVisual(clip.id, { start, length })} />)}
+                {clips.filter((clip) => (clip.track_id || "visual-1") === trackID).map((clip) => <TimelineClipBlock key={clip.id} id={clip.id} kind="visual" start={clip.start} length={clip.length} pxPerSecond={pxPerSecond} selected={clip.id === selectedClipId} label={visualClipLabel(clip)} subtitle={`${clip.ai?.status || clip.asset.type} · ${clip.length.toFixed(1)}s`} snapPoints={snapPoints} onSelect={() => { onSelect(clip.id); onSeek(clip.start); }} onEdit={() => onEdit(clip.id)} onCommit={(start, length) => onUpdateVisual(clip.id, { start, length })} />)}
               </TimelineLane>)}
               {textClips.length > 0 && <TimelineLane label="Text" icon={<Type size={13} />} top={laneTop(trackIDs.length)} laneInset={laneInset} laneWidth={laneWidth}>
-                {textClips.map((clip) => <TimelineClipBlock key={clip.id} id={clip.id} kind="text" start={clip.start} length={clip.length} pxPerSecond={pxPerSecond} selected={clip.id === selectedClipId} label={clip.asset.text || "Text"} subtitle={`${clip.length.toFixed(1)}s`} snapPoints={snapPoints} onSelect={() => { onSelect(clip.id); onSeek(clip.start); }} onEdit={() => onEditText(clip.id)} onCommit={(start, length) => onUpdateText(clip.id, { start, length })} />)}
+                {textClips.map((clip) => <TimelineClipBlock key={clip.id} id={clip.id} kind="text" start={clip.start} length={clip.length} pxPerSecond={pxPerSecond} selected={clip.id === selectedClipId} label={clip.asset.text || "Text"} subtitle={`${clip.length.toFixed(1)}s`} snapPoints={snapPoints} onSelect={() => { onSelect(clip.id); onSeek(clip.start); }} onEdit={() => onEdit(clip.id)} onCommit={(start, length) => onUpdateText(clip.id, { start, length })} />)}
               </TimelineLane>}
               <TimelineLane label="Audio" icon={<AudioLines size={13} />} top={laneTop(trackIDs.length + (textClips.length ? 1 : 0))} laneInset={laneInset} laneWidth={laneWidth}>
                 {gaps.map((gap, index) => {
                   return <TimelineClipBlock key={`gap-${index}-${gap.start}`} id={`gap-${index}`} kind="gap" start={gap.start} length={gap.length} pxPerSecond={pxPerSecond} label="Silence" subtitle={`${gap.length.toFixed(1)}s`} snapPoints={snapPoints} onSelect={() => onSeek(gap.start)} onEdit={() => onEditGap(gap.start, gap.length)} />;
                 })}
-                {audioClips.map((clip) => <TimelineClipBlock key={clip.id} id={clip.id} kind={clip.asset.type === "silence" ? "silence" : "audio"} start={clip.start} length={clip.length} pxPerSecond={pxPerSecond} selected={clip.id === selectedClipId} label={audioClipLabel(clip)} subtitle={audioClipSubtitle(clip)} snapPoints={snapPoints} onSelect={() => { onSelect(clip.id); onSeek(clip.start); }} onEdit={() => onEditAudio(clip.id)} onCommit={(start, length) => onUpdateAudio(clip.id, { start, length })} />)}
+                {audioClips.map((clip) => <TimelineClipBlock key={clip.id} id={clip.id} kind={clip.asset.type === "silence" ? "silence" : "audio"} start={clip.start} length={clip.length} pxPerSecond={pxPerSecond} selected={clip.id === selectedClipId} label={audioClipLabel(clip)} subtitle={audioClipSubtitle(clip)} snapPoints={snapPoints} onSelect={() => { onSelect(clip.id); onSeek(clip.start); }} onEdit={() => onEdit(clip.id)} onCommit={(start, length) => onUpdateAudio(clip.id, { start, length })} />)}
               </TimelineLane>
               {hasSoundtrack && <TimelineLane label="Soundtrack" icon={<Music2 size={13} />} top={laneTop(trackIDs.length + (textClips.length ? 1 : 0) + 1)} laneInset={laneInset} laneWidth={laneWidth}>
-                <TimelineClipBlock id="soundtrack" kind="music" start={0} length={Math.max(0.1, duration)} pxPerSecond={pxPerSecond} label={soundtrack?.ai ? `${aiKindLabel(soundtrack.ai.media_kind)} - ${shortPrompt(soundtrack.ai.prompt, "soundtrack")}` : soundtrack?.src || "Soundtrack"} subtitle={`full timeline · volume ${(soundtrack?.volume ?? 1).toFixed(2)}`} snapPoints={snapPoints} onSelect={() => onSeek(0)} onEdit={() => {}} />
+                <TimelineClipBlock id="soundtrack" kind="music" start={0} length={Math.max(0.1, duration)} pxPerSecond={pxPerSecond} label={soundtrack?.ai ? `${aiKindLabel(soundtrack.ai.media_kind)} - ${shortPrompt(soundtrack.ai.prompt, "soundtrack")}` : soundtrack?.src || "Soundtrack"} subtitle={`full timeline · volume ${(soundtrack?.volume ?? 1).toFixed(2)}`} snapPoints={snapPoints} selected={selectedClipId === "soundtrack"} onSelect={() => onSelect("soundtrack")} onEdit={() => onEdit("soundtrack")} />
               </TimelineLane>}
             </div>
           </div>
@@ -3050,9 +2912,6 @@ function Timeline({
   );
 }
 
-function ToolButton({ label, icon, onClick, accent }: { label: string; icon: React.ReactNode; onClick: () => void; accent?: boolean }) {
-  return <button type="button" aria-label={label} title={label} onClick={onClick} className={`h-8 px-2 inline-flex items-center gap-1.5 text-[11px] border rounded ${accent ? "border-accent text-accent hover:bg-accent hover:text-bg" : "border-border text-text-muted hover:text-text hover:bg-bg-input"}`}>{icon}<span className="hidden 2xl:inline">{label}</span></button>;
-}
 
 function TimelineLane({ label, icon, top, laneInset, laneWidth, children }: { label: string; icon: React.ReactNode; top: number; laneInset: number; laneWidth: number; children: React.ReactNode }) {
   return <div className="absolute border-b border-border/70" style={{ position: "absolute", top, left: 0, width: laneInset + laneWidth, height: 72 }}>
@@ -3121,1310 +2980,6 @@ function TimelineClipBlock({ id, kind, start, length, pxPerSecond, selected, lab
     </div>
     {onCommit && <div className="absolute w-2 cursor-ew-resize z-20" style={{ position: "absolute", right: 0, top: 0, bottom: 0 }} onPointerDown={(event) => begin(event, "right")} />}
   </div>;
-}
-
-function VisualLayoutEditor({ clip, onChange }: { clip: ClipDraft; onChange: (patch: Partial<ClipDraft>) => void }) {
-  const field = "bg-bg-input border border-border rounded px-2 py-1.5 text-sm w-full";
-  const layout = clip.layout || {};
-  const update = (patch: Partial<ClipLayout>) => onChange({ layout: { ...layout, ...patch } });
-  return <div className="border-t border-border pt-3 space-y-2">
-    <div className="text-[10px] uppercase tracking-wide text-text-dim">Layout</div>
-    <div className="grid grid-cols-2 gap-2">
-      <Field label="Fit"><select value={layout.fit || clip.fit || "cover"} onChange={(e) => update({ fit: e.target.value as ClipLayout["fit"] })} className={field}><option value="cover">Cover</option><option value="contain">Contain</option><option value="crop">Crop</option><option value="stretch">Stretch</option><option value="none">Original</option></select></Field>
-      <Field label="Anchor"><select value={layout.anchor || "top-left"} onChange={(e) => update({ anchor: e.target.value as ClipLayout["anchor"] })} className={field}><option value="top-left">Top left</option><option value="top">Top</option><option value="top-right">Top right</option><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option><option value="bottom-left">Bottom left</option><option value="bottom">Bottom</option><option value="bottom-right">Bottom right</option></select></Field>
-      <Field label="Width (0–1 or px)"><input type="number" min={0} step={0.01} value={layout.width ?? 0} onChange={(e) => update({ width: Number(e.target.value) || undefined })} className={field} /></Field>
-      <Field label="Height (0–1 or px)"><input type="number" min={0} step={0.01} value={layout.height ?? 0} onChange={(e) => update({ height: Number(e.target.value) || undefined })} className={field} /></Field>
-      <Field label="X (0–1 or px)"><input type="number" min={0} step={0.01} value={layout.x ?? 0} onChange={(e) => update({ x: Number(e.target.value) || undefined })} className={field} /></Field>
-      <Field label="Y (0–1 or px)"><input type="number" min={0} step={0.01} value={layout.y ?? 0} onChange={(e) => update({ y: Number(e.target.value) || undefined })} className={field} /></Field>
-      <Field label={`Opacity ${Math.round((layout.opacity ?? 1) * 100)}%`}><input type="range" min={0.05} max={1} step={0.05} value={layout.opacity ?? 1} onChange={(e) => update({ opacity: Number(e.target.value) })} className="w-full" /></Field>
-      <Field label="Corner radius"><input type="number" min={0} step={1} value={layout.border_radius ?? 0} onChange={(e) => update({ border_radius: Number(e.target.value) || undefined })} className={field} /></Field>
-    </div>
-    <label className="flex items-center gap-2 text-xs text-text-muted"><input type="checkbox" checked={!!layout.shadow} onChange={(e) => update({ shadow: e.target.checked || undefined })} />Drop shadow</label>
-  </div>;
-}
-
-function SourceFramingEditor({ clip, onChange }: { clip: ClipDraft; onChange: (patch: Partial<ClipDraft>) => void }) {
-  const field = "bg-bg-input border border-border rounded px-2 py-1.5 text-sm w-full";
-  const transform = clip.transform;
-  const keyframes = transform?.keyframes || [];
-  const updateTransform = (patch: Partial<SourceTransform>) => onChange({ transform: { x: 0.5, y: 0.5, scale: 1, ...transform, ...patch } });
-  const updateKeyframe = (index: number, patch: Partial<TransformKeyframe>) => {
-    const next = keyframes.map((keyframe, current) => current === index ? { ...keyframe, ...patch } : keyframe);
-    updateTransform({ keyframes: next.sort((a, b) => a.time - b.time) });
-  };
-  const addKeyframe = () => {
-    const last = keyframes[keyframes.length - 1];
-    const time = last ? Math.min(clip.length, last.time + Math.max(0.1, clip.length / 4)) : Math.max(0.1, clip.length / 2);
-    updateTransform({ keyframes: [...keyframes, { time, x: last?.x ?? transform?.x ?? 0.5, y: last?.y ?? transform?.y ?? 0.5, scale: last?.scale || transform?.scale || 1, easing: "ease_in_out" }] });
-  };
-  return <div className="border-t border-border pt-3 space-y-3">
-    <div className="flex items-center gap-2">
-      <div className="text-[10px] uppercase tracking-wide text-text-dim flex-1">Source framing</div>
-      {(clip.source_start || clip.source_end || (clip.playback_rate && clip.playback_rate !== 1) || clip.crop || clip.transform) && <button type="button" onClick={() => onChange({ source_start: undefined, source_end: undefined, playback_rate: undefined, crop: undefined, transform: undefined })} className="text-xs px-2 py-1 border border-border rounded hover:bg-bg-input">Reset</button>}
-    </div>
-    {clip.asset.type === "video" && <div className="grid grid-cols-3 gap-2">
-      <Field label="Source in (seconds)"><input type="number" min={0} step={0.1} value={clip.source_start ?? 0} onChange={(e) => onChange({ source_start: Math.max(0, Number(e.target.value)) || undefined })} className={field} /></Field>
-      <Field label="Source out (seconds)"><input type="number" min={0} step={0.1} value={clip.source_end ?? 0} onChange={(e) => onChange({ source_end: Math.max(0, Number(e.target.value)) || undefined })} className={field} /></Field>
-      <Field label="Playback rate"><input type="number" min={0.25} max={16} step={0.25} value={clip.playback_rate ?? 1} onChange={(e) => { const rate = Number(e.target.value); onChange({ playback_rate: rate === 1 ? undefined : rate }); }} className={field} /></Field>
-    </div>}
-    <div className="flex items-center gap-2">
-      <label className="flex items-center gap-2 text-xs text-text-muted flex-1"><input type="checkbox" checked={!!clip.crop} onChange={(e) => onChange({ crop: e.target.checked ? { x: 0, y: 0, width: 1, height: 1 } : undefined })} />Crop source</label>
-      <label className="flex items-center gap-2 text-xs text-text-muted"><input type="checkbox" checked={!!transform} onChange={(e) => onChange({ transform: e.target.checked ? { x: 0.5, y: 0.5, scale: 1, keyframes: [] } : undefined })} />Pan and zoom</label>
-    </div>
-    {clip.crop && <div className="grid grid-cols-4 gap-2">
-      <Field label="Crop X"><input type="number" min={0} max={1} step={0.01} value={clip.crop.x} onChange={(e) => onChange({ crop: { ...clip.crop!, x: Number(e.target.value) } })} className={field} /></Field>
-      <Field label="Crop Y"><input type="number" min={0} max={1} step={0.01} value={clip.crop.y} onChange={(e) => onChange({ crop: { ...clip.crop!, y: Number(e.target.value) } })} className={field} /></Field>
-      <Field label="Width"><input type="number" min={0.01} max={1} step={0.01} value={clip.crop.width} onChange={(e) => onChange({ crop: { ...clip.crop!, width: Number(e.target.value) } })} className={field} /></Field>
-      <Field label="Height"><input type="number" min={0.01} max={1} step={0.01} value={clip.crop.height} onChange={(e) => onChange({ crop: { ...clip.crop!, height: Number(e.target.value) } })} className={field} /></Field>
-    </div>}
-    {transform && <div className="space-y-2">
-      <div className="grid grid-cols-3 gap-2">
-        <Field label="Focus X"><input type="number" min={0} max={1} step={0.01} value={transform.x ?? 0.5} onChange={(e) => updateTransform({ x: Number(e.target.value) })} className={field} /></Field>
-        <Field label="Focus Y"><input type="number" min={0} max={1} step={0.01} value={transform.y ?? 0.5} onChange={(e) => updateTransform({ y: Number(e.target.value) })} className={field} /></Field>
-        <Field label="Zoom"><input type="number" min={1} max={8} step={0.1} value={transform.scale || 1} onChange={(e) => updateTransform({ scale: Number(e.target.value) })} className={field} /></Field>
-      </div>
-      {keyframes.map((keyframe, index) => <div key={`${index}-${keyframe.time}`} className="grid grid-cols-6 gap-1.5 items-end border border-border rounded p-2">
-        <Field label="Time"><input type="number" min={0} max={clip.length} step={0.1} value={keyframe.time} onChange={(e) => updateKeyframe(index, { time: Number(e.target.value) })} className={field} /></Field>
-        <Field label="X"><input type="number" min={0} max={1} step={0.01} value={keyframe.x ?? transform.x ?? 0.5} onChange={(e) => updateKeyframe(index, { x: Number(e.target.value) })} className={field} /></Field>
-        <Field label="Y"><input type="number" min={0} max={1} step={0.01} value={keyframe.y ?? transform.y ?? 0.5} onChange={(e) => updateKeyframe(index, { y: Number(e.target.value) })} className={field} /></Field>
-        <Field label="Zoom"><input type="number" min={1} max={8} step={0.1} value={keyframe.scale || transform.scale || 1} onChange={(e) => updateKeyframe(index, { scale: Number(e.target.value) })} className={field} /></Field>
-        <Field label="Easing"><select value={keyframe.easing || "linear"} onChange={(e) => updateKeyframe(index, { easing: e.target.value as TransformKeyframe["easing"] })} className={field}><option value="linear">Linear</option><option value="ease_in">Ease in</option><option value="ease_out">Ease out</option><option value="ease_in_out">Ease in/out</option></select></Field>
-        <button type="button" onClick={() => updateTransform({ keyframes: keyframes.filter((_, current) => current !== index) })} className="h-9 text-xs border border-red/50 text-red rounded hover:bg-red/10">Remove</button>
-      </div>)}
-      <button type="button" onClick={addKeyframe} className="w-full text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">Add pan/zoom keyframe</button>
-    </div>}
-  </div>;
-}
-
-function TimingEditor({
-  timing,
-  defaultSource,
-  onChange,
-}: {
-  timing?: Timing;
-  defaultSource: string;
-  onChange: (timing?: Timing) => void;
-}) {
-  const field = "bg-bg-input border border-border rounded px-2 py-1.5 text-sm w-full";
-  const nextTiming = timing || {};
-  const update = (patch: Partial<Timing>) => onChange({ ...nextTiming, ...patch });
-  return (
-    <div className="border border-border rounded p-2 space-y-2">
-      <div className="flex items-center gap-2">
-        <span className="text-[10px] uppercase tracking-wide text-text-dim flex-1">Timing</span>
-        <button type="button" onClick={() => onChange(undefined)} className="text-xs px-2 py-1 border border-border rounded hover:bg-bg-input">
-          Clear
-        </button>
-      </div>
-      <div className="grid grid-cols-3 gap-2">
-        <Field label="Mode">
-          <select value={nextTiming.mode || "fixed"} onChange={(e) => update({ mode: e.target.value as Timing["mode"] })} className={field}>
-            <option value="fixed">Fixed</option>
-            <option value="fit_source">Fit source</option>
-            <option value="fit_group">Fit group</option>
-            <option value="fit_timeline">Fit timeline</option>
-            <option value="fit_generated">Fit generated</option>
-          </select>
-        </Field>
-        <Field label="Source">
-          <input
-            value={nextTiming.source || defaultSource}
-            onChange={(e) => update({ source: e.target.value })}
-            placeholder={defaultSource}
-            className={field}
-          />
-        </Field>
-        <Field label="Behavior">
-          <select value={nextTiming.behavior || ""} onChange={(e) => update({ behavior: (e.target.value || undefined) as Timing["behavior"] })} className={field}>
-            <option value="">Default</option>
-            <option value="trim">Trim</option>
-            <option value="pad">Pad</option>
-            <option value="loop">Loop</option>
-            <option value="trim_or_loop">Trim or loop</option>
-            <option value="stretch">Stretch</option>
-            <option value="regenerate">Regenerate</option>
-          </select>
-        </Field>
-        <Field label="Reflow">
-          <select value={nextTiming.reflow || "following"} onChange={(e) => update({ reflow: e.target.value as Timing["reflow"] })} className={field}>
-            <option value="none">None</option>
-            <option value="following">Following</option>
-            <option value="track">Track</option>
-            <option value="linked_group">Linked group</option>
-            <option value="composition">Composition</option>
-          </select>
-        </Field>
-        <Field label="Padding after">
-          <input type="number" min={0} step={0.1} value={nextTiming.padding_after ?? 0} onChange={(e) => update({ padding_after: Number(e.target.value) || undefined })} className={field} />
-        </Field>
-        <Field label="Max length">
-          <input type="number" min={0} step={0.1} value={nextTiming.max_length ?? 0} onChange={(e) => update({ max_length: Number(e.target.value) || undefined })} className={field} />
-        </Field>
-      </div>
-      <button
-        type="button"
-        onClick={() => onChange({ mode: "fit_source", source: defaultSource, behavior: "loop", reflow: "following" })}
-        className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input"
-      >
-        Fit source with loop
-      </button>
-    </div>
-  );
-}
-
-function ClipEditorModal({
-  projectId,
-  target,
-  visualClip,
-  audioClip,
-  textClip,
-  aspect,
-  aiBusy,
-  onClose,
-  onVisualClip,
-  onAudioClip,
-  onTextClip,
-  onBrowseVisual,
-  onBrowseAudio,
-  onGenerateVisual,
-  onGenerateAudio,
-  onDeleteVisual,
-  onDeleteAudio,
-  onDeleteText,
-}: {
-  projectId: string;
-  target: ClipEditorTarget;
-  visualClip: ClipDraft | null;
-  audioClip: AudioClipDraft | null;
-  textClip: TextClipDraft | null;
-  aspect: Aspect;
-  aiBusy: string;
-  onClose: () => void;
-  onVisualClip: (id: string, patch: Partial<ClipDraft>) => void;
-  onAudioClip: (id: string, patch: Partial<AudioClipDraft>) => void;
-  onTextClip: (id: string, patch: Partial<TextClipDraft>) => void;
-  onBrowseVisual: (id: string) => void;
-  onBrowseAudio: (id: string) => void;
-  onGenerateVisual: (clip: ClipDraft) => void;
-  onGenerateAudio: (clip: AudioClipDraft) => void;
-  onDeleteVisual: (id: string) => void;
-  onDeleteAudio: (id: string) => void;
-  onDeleteText: (id: string) => void;
-}) {
-  const field = "bg-bg-input border border-border rounded px-2 py-1.5 text-sm w-full";
-  const missing = target.kind === "visual" ? !visualClip : target.kind === "audio" ? !audioClip : !textClip;
-  return (
-    <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-6" style={{ zIndex: 9997 }} onClick={onClose}>
-      <div className="bg-bg border border-border rounded shadow-xl w-full max-w-2xl max-h-[88vh] overflow-auto" onClick={(e) => e.stopPropagation()}>
-        <header className="px-4 py-3 border-b border-border flex items-center gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="text-sm text-text font-medium">{target.kind === "visual" ? "Edit visual clip" : target.kind === "audio" ? "Edit audio clip" : "Edit text overlay"}</div>
-            <div className="text-xs text-text-dim">{target.kind === "text" ? "Timed overlay text, styling, and animation" : "Storage, URL, or Media Studio generated source"}</div>
-          </div>
-          <button type="button" onClick={onClose} className="text-text-dim hover:text-text px-2 text-lg leading-none">x</button>
-        </header>
-        {missing ? (
-          <div className="p-4 text-sm text-text-muted">Clip not found.</div>
-        ) : target.kind === "visual" && visualClip ? (
-          <div className="p-4 space-y-4">
-            <div className="grid grid-cols-2 gap-2">
-              <Field label="Type">
-                <select
-                  value={visualClip.asset.type}
-                  onChange={(e) => onVisualClip(visualClip.id, { asset: { ...visualClip.asset, type: e.target.value as AssetType } })}
-                  className={field}
-                >
-                  <option value="video">Video</option>
-                  <option value="image">Image</option>
-                </select>
-              </Field>
-              <Field label="Track">
-                <input value={visualClip.track_id || "visual-1"} onChange={(e) => onVisualClip(visualClip.id, { track_id: e.target.value || "visual-1" })} className={field} />
-              </Field>
-              <Field label="Start">
-                <input type="number" min={0} step={0.1} value={visualClip.start} onChange={(e) => onVisualClip(visualClip.id, { start: Math.max(0, Number(e.target.value)) })} className={field} />
-              </Field>
-              <Field label="Length">
-                <input type="number" min={0.1} step={0.1} value={visualClip.length} onChange={(e) => onVisualClip(visualClip.id, { length: Number(e.target.value) })} className={field} />
-              </Field>
-              {visualClip.asset.type === "video" && (
-                <Field label="Source audio">
-                  <select value={visualClip.source_audio || "auto"} onChange={(e) => onVisualClip(visualClip.id, { source_audio: e.target.value as ClipDraft["source_audio"] })} className={field}>
-                    <option value="auto">Auto</option>
-                    <option value="keep">Keep</option>
-                    <option value="mute">Mute</option>
-                  </select>
-                </Field>
-              )}
-              {visualClip.ai && (
-                <Field label="Duration mode">
-                  <select value={visualClip.duration_mode || defaultDurationMode(visualClip.ai.media_kind)} onChange={(e) => onVisualClip(visualClip.id, { duration_mode: e.target.value as DurationMode })} className={field}>
-                    <option value="fit_generated_reflow">Fit + reflow</option>
-                    <option value="fit_generated_keep_start">Fit, keep start</option>
-                    <option value="fit_generated">Fit generated</option>
-                    <option value="fixed_trim_pad">Keep slot</option>
-                  </select>
-                </Field>
-              )}
-            </div>
-            <Field label="Source">
-              <div className="flex gap-2">
-                <input
-                  value={visualClip.asset.src}
-                  onChange={(e) => onVisualClip(visualClip.id, { asset: { ...visualClip.asset, src: e.target.value } })}
-                  placeholder="storage:1, mediastudio:4, or https://..."
-                  className={field}
-                />
-                <button type="button" onClick={() => onBrowseVisual(visualClip.id)} className="px-2 py-1.5 text-xs border border-border rounded hover:bg-bg-input">
-                  Browse
-                </button>
-              </div>
-            </Field>
-            <TimingEditor
-              timing={visualClip.timing}
-              defaultSource="track:audio"
-              onChange={(timing) => onVisualClip(visualClip.id, { timing })}
-            />
-            <VisualLayoutEditor clip={visualClip} onChange={(patch) => onVisualClip(visualClip.id, patch)} />
-            <SourceFramingEditor clip={visualClip} onChange={(patch) => onVisualClip(visualClip.id, patch)} />
-            {!visualClip.ai && (
-              <div className="grid grid-cols-3 gap-2">
-                <button type="button" onClick={() => onVisualClip(visualClip.id, { asset: { ...visualClip.asset, type: "image" }, duration_mode: defaultDurationMode("image"), ai: defaultAI("image", aspect) })} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">Generate image</button>
-                <button type="button" onClick={() => onVisualClip(visualClip.id, { asset: { ...visualClip.asset, type: "video" }, duration_mode: defaultDurationMode("video"), ai: defaultAI("video", aspect) })} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">Generate video</button>
-                <button type="button" onClick={() => onVisualClip(visualClip.id, { asset: { ...visualClip.asset, type: "video" }, duration_mode: defaultDurationMode("avatar"), ai: defaultAI("avatar", aspect) })} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">Generate avatar</button>
-              </div>
-            )}
-            {visualClip.ai && (
-              <AIAssetEditor
-                projectId={projectId}
-                title="AI source"
-                ai={visualClip.ai}
-                allowedKinds={["image", "video", "avatar"]}
-                busy={aiBusy === visualClip.id}
-                onChange={(ai) => {
-                  const mode = visualClip.duration_mode || defaultDurationMode(ai.media_kind);
-                  const estimate = estimateForAI(ai);
-                  onVisualClip(visualClip.id, {
-                    ai,
-                    duration_mode: mode,
-                    estimated_length: estimate || visualClip.estimated_length,
-                    length: fitsGenerated(mode) ? (estimate || visualClip.length) : visualClip.length,
-                    asset: { ...visualClip.asset, type: ai.media_kind === "image" ? "image" : "video" },
-                  });
-                }}
-                onGenerate={() => onGenerateVisual(visualClip)}
-                onClear={() => onVisualClip(visualClip.id, { ai: undefined })}
-              />
-            )}
-            <Field label="Text overlay">
-              <textarea
-                value={visualClip.text?.body || ""}
-                onChange={(e) => onVisualClip(visualClip.id, { text: e.target.value ? { ...(visualClip.text || {}), body: e.target.value, position: visualClip.text?.position || "bottom" } : undefined })}
-                className={`${field} resize-y`}
-                rows={3}
-              />
-            </Field>
-            <div className="flex justify-between gap-2">
-              <button type="button" onClick={() => onDeleteVisual(visualClip.id)} className="text-sm px-3 py-1.5 border border-red/50 text-red rounded hover:bg-red/10">Delete clip</button>
-              <button type="button" onClick={onClose} className="text-sm px-3 py-1.5 border border-border rounded hover:bg-bg-input">Done</button>
-            </div>
-          </div>
-        ) : target.kind === "text" && textClip ? (
-          <div className="p-4 space-y-4">
-            <Field label="Text">
-              <textarea
-                value={textClip.asset.text}
-                onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, text: e.target.value } })}
-                className={`${field} resize-y`}
-                rows={3}
-              />
-            </Field>
-            <div className="grid grid-cols-3 gap-2">
-              <Field label="Start">
-                <input type="number" min={0} step={0.1} value={textClip.start} onChange={(e) => onTextClip(textClip.id, { start: Number(e.target.value) })} className={field} />
-              </Field>
-              <Field label="Length">
-                <input type="number" min={0.1} step={0.1} value={textClip.length} onChange={(e) => onTextClip(textClip.id, { length: Number(e.target.value) })} className={field} />
-              </Field>
-              <Field label="Size">
-                <input type="number" min={12} max={180} value={textClip.asset.font?.size || 64} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, font: { ...(textClip.asset.font || {}), size: Number(e.target.value) } } })} className={field} />
-              </Field>
-              <Field label="Color">
-                <input type="color" value={textClip.asset.font?.color || "#ffffff"} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, font: { ...(textClip.asset.font || {}), color: e.target.value } } })} className="w-full h-9 bg-bg-input border border-border rounded" />
-              </Field>
-              <Field label="Weight">
-                <input type="number" min={100} max={900} step={100} value={textClip.asset.font?.weight || 800} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, font: { ...(textClip.asset.font || {}), weight: Number(e.target.value) } } })} className={field} />
-              </Field>
-              <Field label="Transform">
-                <select value={textClip.asset.style?.transform || "uppercase"} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, style: { ...(textClip.asset.style || {}), transform: e.target.value as any } } })} className={field}>
-                  <option value="none">None</option>
-                  <option value="uppercase">Uppercase</option>
-                  <option value="lowercase">Lowercase</option>
-                  <option value="capitalize">Capitalize</option>
-                </select>
-              </Field>
-              <Field label="Horizontal">
-                <select value={textClip.asset.align?.horizontal || "center"} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, align: { ...(textClip.asset.align || {}), horizontal: e.target.value as any } } })} className={field}>
-                  <option value="left">Left</option>
-                  <option value="center">Center</option>
-                  <option value="right">Right</option>
-                </select>
-              </Field>
-              <Field label="Vertical">
-                <select value={textClip.asset.align?.vertical || "center"} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, align: { ...(textClip.asset.align || {}), vertical: e.target.value as any } } })} className={field}>
-                  <option value="top">Top</option>
-                  <option value="center">Center</option>
-                  <option value="bottom">Bottom</option>
-                </select>
-              </Field>
-              <Field label="Letter spacing">
-                <input type="number" min={0} max={40} value={textClip.asset.style?.letter_spacing || 0} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, style: { ...(textClip.asset.style || {}), letter_spacing: Number(e.target.value) || undefined } } })} className={field} />
-              </Field>
-              <Field label="Line height">
-                <input type="number" min={0.5} max={4} step={0.05} value={textClip.asset.style?.line_height || 1.22} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, style: { ...(textClip.asset.style || {}), line_height: Number(e.target.value) || undefined } } })} className={field} />
-              </Field>
-              <Field label="Max width">
-                <input type="number" min={0} step={0.05} value={textClip.asset.style?.max_width || 0.84} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, style: { ...(textClip.asset.style || {}), max_width: Number(e.target.value) || undefined } } })} className={field} />
-              </Field>
-              <Field label="Max height">
-                <input type="number" min={0} step={0.05} value={textClip.asset.style?.max_height || 0.8} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, style: { ...(textClip.asset.style || {}), max_height: Number(e.target.value) || undefined } } })} className={field} />
-              </Field>
-              <Field label="Minimum font size">
-                <input type="number" min={8} max={512} step={1} value={textClip.asset.style?.min_font_size || 12} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, style: { ...(textClip.asset.style || {}), min_font_size: Number(e.target.value) || undefined } } })} className={field} />
-              </Field>
-              <Field label="Padding">
-                <input type="number" min={0} step={1} value={textClip.asset.style?.padding || 0} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, style: { ...(textClip.asset.style || {}), padding: Number(e.target.value) || undefined } } })} className={field} />
-              </Field>
-              <Field label="Safe area">
-                <input type="number" min={0} max={0.49} step={0.01} value={textClip.asset.style?.safe_area || 0.05} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, style: { ...(textClip.asset.style || {}), safe_area: Number(e.target.value) || undefined } } })} className={field} />
-              </Field>
-              <label className="flex items-center gap-2 text-xs text-text-muted"><input type="checkbox" checked={!!textClip.asset.style?.wrap} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, style: { ...(textClip.asset.style || {}), wrap: e.target.checked || undefined } } })} />Wrap text</label>
-              <label className="flex items-center gap-2 text-xs text-text-muted"><input type="checkbox" checked={!!textClip.asset.style?.auto_size} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, style: { ...(textClip.asset.style || {}), auto_size: e.target.checked || undefined } } })} />Auto-size to fit</label>
-              <Field label="Stroke width">
-                <input type="number" min={0} max={20} value={textClip.asset.stroke?.width ?? 3} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, stroke: { ...(textClip.asset.stroke || {}), width: Number(e.target.value) } } })} className={field} />
-              </Field>
-              <Field label="Stroke color">
-                <input type="color" value={textClip.asset.stroke?.color || "#000000"} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, stroke: { ...(textClip.asset.stroke || {}), color: e.target.value } } })} className="w-full h-9 bg-bg-input border border-border rounded" />
-              </Field>
-              <Field label="Glow/shadow">
-                <input type="color" value={textClip.asset.shadow?.color || "#ff2f6d"} onChange={(e) => onTextClip(textClip.id, { asset: { ...textClip.asset, shadow: { ...(textClip.asset.shadow || {}), color: e.target.value, offset_y: textClip.asset.shadow?.offset_y ?? 2, opacity: textClip.asset.shadow?.opacity ?? 0.65 } } })} className="w-full h-9 bg-bg-input border border-border rounded" />
-              </Field>
-              <Field label="Animate in">
-                <select value={textClip.animation?.in?.preset || "fade_up"} onChange={(e) => onTextClip(textClip.id, { animation: { ...(textClip.animation || {}), in: { ...(textClip.animation?.in || {}), preset: e.target.value as TextAnimationPreset } } })} className={field}>
-                  {TEXT_ANIMATIONS.map((name) => <option key={name} value={name}>{name}</option>)}
-                </select>
-              </Field>
-              <Field label="In duration">
-                <input type="number" min={0} step={0.1} value={textClip.animation?.in?.duration ?? 0.6} onChange={(e) => onTextClip(textClip.id, { animation: { ...(textClip.animation || {}), in: { ...(textClip.animation?.in || {}), duration: Number(e.target.value) } } })} className={field} />
-              </Field>
-              <Field label="Animate out">
-                <select value={textClip.animation?.out?.preset || "fade"} onChange={(e) => onTextClip(textClip.id, { animation: { ...(textClip.animation || {}), out: { ...(textClip.animation?.out || {}), preset: e.target.value as TextAnimationPreset } } })} className={field}>
-                  {TEXT_ANIMATIONS.map((name) => <option key={name} value={name}>{name}</option>)}
-                </select>
-              </Field>
-            </div>
-            <div className="flex justify-between gap-2">
-              <button type="button" onClick={() => onDeleteText(textClip.id)} className="text-sm px-3 py-1.5 border border-red/50 text-red rounded hover:bg-red/10">Delete text</button>
-              <button type="button" onClick={onClose} className="text-sm px-3 py-1.5 border border-border rounded hover:bg-bg-input">Done</button>
-            </div>
-          </div>
-        ) : audioClip ? (
-          <div className="p-4 space-y-4">
-            {audioClip.asset.type !== "silence" && (
-              <Field label="Source">
-                <div className="flex gap-2">
-                  <input
-                    value={audioClip.asset.src}
-                    onChange={(e) => onAudioClip(audioClip.id, { asset: { type: "audio", src: e.target.value } })}
-                    placeholder="storage:1 or https://..."
-                    className={field}
-                  />
-                  <button type="button" onClick={() => onBrowseAudio(audioClip.id)} className="px-2 py-1.5 text-xs border border-border rounded hover:bg-bg-input">
-                    Browse
-                  </button>
-                </div>
-              </Field>
-            )}
-            <div className="grid grid-cols-3 gap-2">
-              <Field label="Type">
-                <select value={audioClip.asset.type} onChange={(e) => onAudioClip(audioClip.id, { asset: { type: e.target.value as "audio" | "silence", src: e.target.value === "silence" ? "" : audioClip.asset.src } })} className={field}>
-                  <option value="audio">Audio</option>
-                  <option value="silence">Silence</option>
-                </select>
-              </Field>
-              <Field label="Start">
-                <input type="number" min={0} step={0.1} value={audioClip.start} onChange={(e) => onAudioClip(audioClip.id, { start: Number(e.target.value) })} className={field} />
-              </Field>
-              <Field label="Length">
-                <input type="number" min={0.1} step={0.1} value={audioClip.length} onChange={(e) => onAudioClip(audioClip.id, { length: Number(e.target.value) })} className={field} />
-              </Field>
-              <Field label="Volume">
-                <input type="number" min={0} max={1} step={0.05} value={audioClip.volume} onChange={(e) => onAudioClip(audioClip.id, { volume: Number(e.target.value) })} className={field} />
-              </Field>
-              {audioClip.asset.type !== "silence" && <Field label="Source in"><input type="number" min={0} step={0.1} value={audioClip.source_start ?? 0} onChange={(e) => onAudioClip(audioClip.id, { source_start: Math.max(0, Number(e.target.value)) || undefined })} className={field} /></Field>}
-              {audioClip.asset.type !== "silence" && <Field label="Source out"><input type="number" min={0} step={0.1} value={audioClip.source_end ?? 0} onChange={(e) => onAudioClip(audioClip.id, { source_end: Math.max(0, Number(e.target.value)) || undefined })} className={field} /></Field>}
-              {audioClip.asset.type !== "silence" && <Field label="Playback rate"><input type="number" min={0.25} max={16} step={0.25} value={audioClip.playback_rate ?? 1} onChange={(e) => { const rate = Number(e.target.value); onAudioClip(audioClip.id, { playback_rate: rate === 1 ? undefined : rate }); }} className={field} /></Field>}
-              {audioClip.ai && (
-                <Field label="Duration mode">
-                  <select value={audioClip.duration_mode || defaultDurationMode(audioClip.ai.media_kind)} onChange={(e) => onAudioClip(audioClip.id, { duration_mode: e.target.value as DurationMode })} className={field}>
-                    <option value="fit_generated_reflow">Fit + reflow</option>
-                    <option value="fit_generated_keep_start">Fit, keep start</option>
-                    <option value="fit_generated">Fit generated</option>
-                    <option value="fixed_trim_pad">Keep slot</option>
-                  </select>
-                </Field>
-              )}
-            </div>
-            <TimingEditor
-              timing={audioClip.timing}
-              defaultSource="self"
-              onChange={(timing) => onAudioClip(audioClip.id, { timing })}
-            />
-            {audioClip.asset.type !== "silence" && (
-              <AudioProcessingEditor clip={audioClip} onChange={(patch) => onAudioClip(audioClip.id, patch)} />
-            )}
-            {audioClip.asset.type !== "silence" && !audioClip.ai && (
-              <div className="grid grid-cols-3 gap-2">
-                <button type="button" onClick={() => onAudioClip(audioClip.id, { duration_mode: defaultDurationMode("music"), ai: defaultAI("music", aspect) })} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">Generate music</button>
-                <button type="button" onClick={() => onAudioClip(audioClip.id, { duration_mode: defaultDurationMode("audio_tts"), ai: defaultAI("audio_tts", aspect) })} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">Generate TTS</button>
-                <button type="button" onClick={() => onAudioClip(audioClip.id, { duration_mode: defaultDurationMode("audio_sfx"), ai: defaultAI("audio_sfx", aspect) })} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">Generate SFX</button>
-              </div>
-            )}
-            {audioClip.ai && (
-              <AIAssetEditor
-                projectId={projectId}
-                title="AI audio"
-                ai={audioClip.ai}
-                allowedKinds={["music", "audio_tts", "audio_sfx"]}
-                busy={aiBusy === audioClip.id}
-                onChange={(ai) => {
-                  const mode = audioClip.duration_mode || defaultDurationMode(ai.media_kind);
-                  const estimate = estimateForAI(ai);
-                  onAudioClip(audioClip.id, {
-                    ai,
-                    duration_mode: mode,
-                    estimated_length: estimate || audioClip.estimated_length,
-                    length: fitsGenerated(mode) ? (estimate || audioClip.length) : audioClip.length,
-                  });
-                }}
-                onGenerate={() => onGenerateAudio(audioClip)}
-                onClear={() => onAudioClip(audioClip.id, { ai: undefined })}
-              />
-            )}
-            <div className="flex justify-between gap-2">
-              <button type="button" onClick={() => onDeleteAudio(audioClip.id)} className="text-sm px-3 py-1.5 border border-red/50 text-red rounded hover:bg-red/10">Delete clip</button>
-              <button type="button" onClick={onClose} className="text-sm px-3 py-1.5 border border-border rounded hover:bg-bg-input">Done</button>
-            </div>
-          </div>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-function MarkerEditor({ markers, onChange }: { markers: TimelineMarker[]; onChange: (markers: TimelineMarker[]) => void }) {
-  const field = "bg-bg-input border border-border rounded px-2 py-1.5 text-xs w-full";
-  const update = (index: number, patch: Partial<TimelineMarker>) => onChange(markers.map((marker, current) => current === index ? { ...marker, ...patch } : marker));
-  const add = () => {
-    const lastTime = markers.reduce((latest, marker) => Math.max(latest, marker.time), 0);
-    onChange([...markers, { id: `marker-${Date.now()}`, time: lastTime, type: "event", label: "Event" }]);
-  };
-  return <div className="border-t border-border pt-3 space-y-2">
-    <div className="flex items-center gap-2">
-      <div className="text-[10px] uppercase tracking-wide text-text-dim flex-1">Event markers</div>
-      <button type="button" onClick={add} className="text-xs px-2 py-1 border border-accent text-accent rounded hover:bg-accent hover:text-bg">Add</button>
-    </div>
-    {markers.length === 0 ? <div className="text-xs text-text-muted border border-dashed border-border rounded p-2">Paste or generate markers through the API, or add one here.</div> : markers.map((marker, index) => <div key={marker.id || index} className="border border-border rounded p-2 bg-bg space-y-1.5">
-      <div className="grid grid-cols-2 gap-1.5">
-        <Field label="Time"><input type="number" min={0} step={0.1} value={marker.time} onChange={(e) => update(index, { time: Math.max(0, Number(e.target.value)) })} className={field} /></Field>
-        <Field label="Type"><input value={marker.type} onChange={(e) => update(index, { type: e.target.value })} placeholder="click" className={field} /></Field>
-      </div>
-      <Field label="Label"><input value={marker.label || ""} onChange={(e) => update(index, { label: e.target.value || undefined })} placeholder="Send" className={field} /></Field>
-      <Field label="Value"><input value={typeof marker.value === "string" || typeof marker.value === "number" ? String(marker.value) : ""} onChange={(e) => update(index, { value: e.target.value || undefined })} placeholder="thinking" className={field} /></Field>
-      <div className="flex items-center gap-2">
-        <span className="text-[10px] text-text-dim flex-1">{marker.region ? "Includes active-region coordinates" : "Timeline event"}</span>
-        <button type="button" onClick={() => onChange(markers.filter((_, current) => current !== index))} className="text-xs px-2 py-1 border border-red/50 text-red rounded hover:bg-red/10">Remove</button>
-      </div>
-    </div>)}
-  </div>;
-}
-
-function Inspector({
-  projectId,
-  draft,
-  clip,
-  onDraft,
-  onClip,
-  onAudioClip,
-  onTextClip,
-  onDelete,
-  onDeleteAudio,
-  onDeleteText,
-  onMove,
-  onDeleteComposition,
-  canDeleteComposition,
-  onBrowseClip,
-  onBrowseAudio,
-  onBrowseSoundtrack,
-  onAddClip,
-  onAddAudioClip,
-  onAddTextClip,
-  onAddSilenceClip,
-  onAddAISoundtrack,
-  onAddAIVisualClip,
-  onGenerateClipAI,
-  onGenerateAudioClipAI,
-  onGenerateSoundtrackAI,
-  aiBusy,
-}: {
-  projectId: string;
-  draft: DraftState;
-  clip: ClipDraft | null;
-  onDraft: (fn: (draft: DraftState) => DraftState) => void;
-  onClip: (id: string, patch: Partial<ClipDraft>) => void;
-  onAudioClip: (id: string, patch: Partial<AudioClipDraft>) => void;
-  onTextClip: (id: string, patch: Partial<TextClipDraft>) => void;
-  onDelete: (id: string) => void;
-  onDeleteAudio: (id: string) => void;
-  onDeleteText: (id: string) => void;
-  onMove: (id: string, dir: -1 | 1) => void;
-  onDeleteComposition: () => void;
-  canDeleteComposition: boolean;
-  onBrowseClip: (clipId: string) => void;
-  onBrowseAudio: (clipId: string) => void;
-  onBrowseSoundtrack: () => void;
-  onAddClip: () => void;
-  onAddAudioClip: (ai?: boolean | MediaKind) => void;
-  onAddTextClip: () => void;
-  onAddSilenceClip: () => void;
-  onAddAISoundtrack: () => void;
-  onAddAIVisualClip: (kind: "image" | "video" | "avatar") => void;
-  onGenerateClipAI: (clip: ClipDraft) => void;
-  onGenerateAudioClipAI: (clip: AudioClipDraft) => void;
-  onGenerateSoundtrackAI: () => void;
-  aiBusy: string;
-}) {
-  const field = "bg-bg-input border border-border rounded px-2 py-1.5 text-sm w-full";
-  return (
-    <aside className="composer-inspector-panel w-72 2xl:w-80 shrink-0 border-l border-border bg-bg-card overflow-auto">
-      <div className="p-4 space-y-5">
-        <section className="space-y-2">
-          <h2 className="text-xs uppercase tracking-wide text-text-dim">Composition</h2>
-          <input
-            value={draft.name}
-            onChange={(e) => onDraft((cur) => ({ ...cur, name: e.target.value }))}
-            placeholder="Name"
-            className={field}
-          />
-          <div className="grid grid-cols-2 gap-2">
-            <Field label="Format">
-              <select value={draft.output.format} onChange={(e) => onDraft((cur) => ({ ...cur, output: { ...cur.output, format: e.target.value as OutputFormat } }))} className={field}>
-                <option value="mp4">MP4 video</option>
-                <option value="mp3">MP3 audio</option>
-                <option value="wav">WAV audio</option>
-                <option value="m4a">M4A audio</option>
-                <option value="aac">AAC audio</option>
-              </select>
-            </Field>
-            <Field label="Aspect">
-              <select value={draft.output.aspect} onChange={(e) => onDraft((cur) => ({ ...cur, output: { ...cur.output, aspect: e.target.value as Aspect } }))} className={field}>
-                <option value="16:9">16:9</option>
-                <option value="9:16">9:16</option>
-                <option value="1:1">1:1</option>
-                <option value="4:3">4:3</option>
-              </select>
-            </Field>
-            <Field label="Resolution">
-              <select value={draft.output.resolution} onChange={(e) => onDraft((cur) => ({ ...cur, output: { ...cur.output, resolution: e.target.value as OutputDraft["resolution"] } }))} className={field}>
-                <option value="sd">SD</option>
-                <option value="hd">HD</option>
-                <option value="fullhd">Full HD</option>
-                <option value="4k">4K</option>
-              </select>
-            </Field>
-            <Field label="FPS">
-              <select value={draft.output.fps} onChange={(e) => onDraft((cur) => ({ ...cur, output: { ...cur.output, fps: Number(e.target.value) as OutputDraft["fps"] } }))} className={field}>
-                <option value={24}>24</option>
-                <option value={25}>25</option>
-                <option value={30}>30</option>
-                <option value={60}>60</option>
-              </select>
-            </Field>
-            <Field label="Background">
-              <input type="color" value={draft.background} onChange={(e) => onDraft((cur) => ({ ...cur, background: e.target.value }))} className="w-full h-9 bg-bg-input border border-border rounded" />
-            </Field>
-          </div>
-          <Field label="Soundtrack">
-            <div className="flex gap-2">
-              <input
-                value={draft.soundtrack?.src || ""}
-                onChange={(e) => onDraft((cur) => ({
-                  ...cur,
-                  soundtrack: e.target.value || cur.soundtrack?.ai
-                    ? { src: e.target.value, volume: cur.soundtrack?.volume ?? 1, ai: cur.soundtrack?.ai }
-                    : null,
-                }))}
-                placeholder="storage:99 or https://..."
-                className={field}
-              />
-              <button type="button" onClick={onBrowseSoundtrack} className="px-2 py-1.5 text-xs border border-border rounded hover:bg-bg-input">
-                Browse
-              </button>
-            </div>
-          </Field>
-          <button
-            type="button"
-            onClick={onAddAISoundtrack}
-            className="w-full text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input"
-          >
-            Add AI music soundtrack
-          </button>
-          {draft.soundtrack?.ai && (
-            <AIAssetEditor
-              projectId={projectId}
-              title="AI soundtrack"
-              ai={draft.soundtrack.ai}
-              allowedKinds={["music", "audio_tts", "audio_sfx"]}
-              busy={aiBusy === "soundtrack"}
-              onChange={(ai) => onDraft((cur) => ({
-                ...cur,
-                soundtrack: { src: cur.soundtrack?.src || "", volume: cur.soundtrack?.volume ?? 1, ai },
-              }))}
-              onGenerate={onGenerateSoundtrackAI}
-              onClear={() => onDraft((cur) => ({
-                ...cur,
-                soundtrack: cur.soundtrack ? { src: cur.soundtrack.src, volume: cur.soundtrack.volume } : null,
-              }))}
-            />
-          )}
-          {draft.soundtrack && (
-            <Field label={`Volume ${draft.soundtrack.volume.toFixed(2)}`}>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={draft.soundtrack.volume}
-                onChange={(e) => onDraft((cur) => ({ ...cur, soundtrack: cur.soundtrack ? { ...cur.soundtrack, volume: Number(e.target.value) } : null }))}
-                className="w-full"
-                style={{ accentColor: "var(--apteva-accent, #4ade80)" }}
-              />
-            </Field>
-          )}
-          <div className="grid grid-cols-2 gap-2">
-            <button type="button" onClick={() => onAddAIVisualClip("image")} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">
-              AI image
-            </button>
-            <button type="button" onClick={() => onAddAIVisualClip("video")} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">
-              AI video
-            </button>
-            <button type="button" onClick={() => onAddAIVisualClip("avatar")} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">
-              AI avatar
-            </button>
-            <button type="button" onClick={onAddTextClip} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">
-              Text
-            </button>
-            <button type="button" onClick={onAddAISoundtrack} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">
-              AI music
-            </button>
-            <button type="button" onClick={() => onAddAudioClip("music")} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">
-              Timed AI audio
-            </button>
-            <button type="button" onClick={onAddSilenceClip} className="text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input">
-              Silence
-            </button>
-          </div>
-          <MarkerEditor markers={draft.markers} onChange={(markers) => onDraft((cur) => ({ ...cur, markers }))} />
-        </section>
-
-        <section className="space-y-2">
-          <div className="flex items-center gap-2">
-            <h2 className="text-xs uppercase tracking-wide text-text-dim flex-1">Text overlays</h2>
-            <button type="button" onClick={onAddTextClip} className="text-xs px-2 py-1 border border-accent text-accent rounded hover:bg-accent hover:text-bg">
-              Add
-            </button>
-          </div>
-          {draft.textClips.length === 0 ? (
-            <div className="border border-dashed border-border rounded p-3 text-sm text-text-muted">
-              No text overlays.
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {draft.textClips.map((text) => (
-                <div key={text.id} className="border border-border rounded p-2 bg-bg space-y-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-text flex-1 truncate">{text.asset.text || "empty text"}</span>
-                    <button type="button" onClick={() => onDeleteText(text.id)} className="text-xs px-2 py-1 border border-red/50 text-red rounded hover:bg-red/10">
-                      Delete
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <Field label="Start">
-                      <input type="number" min={0} step={0.1} value={text.start} onChange={(e) => onTextClip(text.id, { start: Number(e.target.value) })} className={field} />
-                    </Field>
-                    <Field label="Length">
-                      <input type="number" min={0.1} step={0.1} value={text.length} onChange={(e) => onTextClip(text.id, { length: Number(e.target.value) })} className={field} />
-                    </Field>
-                  </div>
-                  <Field label="Text">
-                    <input value={text.asset.text} onChange={(e) => onTextClip(text.id, { asset: { ...text.asset, text: e.target.value } })} className={field} />
-                  </Field>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        <section className="space-y-2">
-          <div className="flex items-center gap-2">
-            <h2 className="text-xs uppercase tracking-wide text-text-dim flex-1">Audio clips</h2>
-            <button type="button" onClick={() => onAddAudioClip(true)} className="text-xs px-2 py-1 border border-accent text-accent rounded hover:bg-accent hover:text-bg">
-              AI audio
-            </button>
-            <button type="button" onClick={() => onAddAudioClip(false)} className="text-xs px-2 py-1 border border-border rounded hover:bg-bg-input">
-              Empty
-            </button>
-            <button type="button" onClick={onAddSilenceClip} className="text-xs px-2 py-1 border border-border rounded hover:bg-bg-input">
-              Silence
-            </button>
-          </div>
-          {draft.audioClips.length === 0 ? (
-            <div className="border border-dashed border-border rounded p-3 text-sm text-text-muted">
-              No timed audio clips.
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {draft.audioClips.map((audio) => (
-                <div key={audio.id} className="border border-border rounded p-3 space-y-2 bg-bg">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-text-dim flex-1 truncate">{audio.asset.type === "silence" ? "silence" : audio.asset.src || (audio.ai ? `AI ${audio.ai.media_kind}` : "empty audio")}</span>
-                    {audio.ai?.status && <span className="text-[10px] px-1.5 py-0.5 rounded bg-border text-text-muted">{audio.ai.status}</span>}
-                    <button type="button" onClick={() => onDeleteAudio(audio.id)} className="text-xs px-2 py-1 border border-red/50 text-red rounded hover:bg-red/10">
-                      Delete
-                    </button>
-                  </div>
-                  {audio.asset.type !== "silence" && (
-                    <Field label="Source">
-                      <div className="flex gap-2">
-                        <input
-                          value={audio.asset.src}
-                          onChange={(e) => onAudioClip(audio.id, { asset: { type: "audio", src: e.target.value } })}
-                          placeholder="storage:1 or https://..."
-                          className={field}
-                        />
-                        <button type="button" onClick={() => onBrowseAudio(audio.id)} className="px-2 py-1.5 text-xs border border-border rounded hover:bg-bg-input">
-                          Browse
-                        </button>
-                      </div>
-                    </Field>
-                  )}
-                  <div className="grid grid-cols-3 gap-2">
-                    <Field label="Type">
-                      <select value={audio.asset.type} onChange={(e) => onAudioClip(audio.id, { asset: { type: e.target.value as "audio" | "silence", src: e.target.value === "silence" ? "" : audio.asset.src } })} className={field}>
-                        <option value="audio">Audio</option>
-                        <option value="silence">Silence</option>
-                      </select>
-                    </Field>
-                    <Field label="Start">
-                      <input type="number" min={0} step={0.1} value={audio.start} onChange={(e) => onAudioClip(audio.id, { start: Number(e.target.value) })} className={field} />
-                    </Field>
-                    <Field label="Length">
-                      <input type="number" min={0.1} step={0.1} value={audio.length} onChange={(e) => onAudioClip(audio.id, { length: Number(e.target.value) })} className={field} />
-                    </Field>
-                    <Field label="Volume">
-                      <input type="number" min={0} max={1} step={0.05} value={audio.volume} onChange={(e) => onAudioClip(audio.id, { volume: Number(e.target.value) })} className={field} />
-                    </Field>
-                    {audio.asset.type !== "silence" && <Field label="Source in"><input type="number" min={0} step={0.1} value={audio.source_start ?? 0} onChange={(e) => onAudioClip(audio.id, { source_start: Math.max(0, Number(e.target.value)) || undefined })} className={field} /></Field>}
-                    {audio.asset.type !== "silence" && <Field label="Source out"><input type="number" min={0} step={0.1} value={audio.source_end ?? 0} onChange={(e) => onAudioClip(audio.id, { source_end: Math.max(0, Number(e.target.value)) || undefined })} className={field} /></Field>}
-                    {audio.asset.type !== "silence" && <Field label="Playback rate"><input type="number" min={0.25} max={16} step={0.25} value={audio.playback_rate ?? 1} onChange={(e) => { const rate = Number(e.target.value); onAudioClip(audio.id, { playback_rate: rate === 1 ? undefined : rate }); }} className={field} /></Field>}
-                    {audio.ai && (
-                      <Field label="Duration mode">
-                        <select value={audio.duration_mode || defaultDurationMode(audio.ai.media_kind)} onChange={(e) => onAudioClip(audio.id, { duration_mode: e.target.value as DurationMode })} className={field}>
-                          <option value="fit_generated_reflow">Fit + reflow</option>
-                          <option value="fit_generated_keep_start">Fit, keep start</option>
-                          <option value="fit_generated">Fit generated</option>
-                          <option value="fixed_trim_pad">Keep slot</option>
-                        </select>
-                      </Field>
-                    )}
-                  </div>
-                  {audio.asset.type !== "silence" && !audio.ai && (
-                    <button
-                      type="button"
-                      onClick={() => onAudioClip(audio.id, { duration_mode: defaultDurationMode("music"), ai: defaultAI("music", draft.output.aspect) })}
-                      className="w-full text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input"
-                    >
-                      Add AI source
-                    </button>
-                  )}
-                  {audio.asset.type !== "silence" && (
-                    <AudioProcessingEditor clip={audio} onChange={(patch) => onAudioClip(audio.id, patch)} />
-                  )}
-                  {audio.ai && (
-                    <AIAssetEditor
-                      projectId={projectId}
-                      title="AI audio"
-                      ai={audio.ai}
-                      allowedKinds={["music", "audio_tts", "audio_sfx"]}
-                      busy={aiBusy === audio.id}
-                      onChange={(ai) => {
-                        const mode = audio.duration_mode || defaultDurationMode(ai.media_kind);
-                        const estimate = estimateForAI(ai);
-                        onAudioClip(audio.id, {
-                          ai,
-                          duration_mode: mode,
-                          estimated_length: estimate || audio.estimated_length,
-                          length: fitsGenerated(mode) ? (estimate || audio.length) : audio.length,
-                        });
-                      }}
-                      onGenerate={() => onGenerateAudioClipAI(audio)}
-                      onClear={() => onAudioClip(audio.id, { ai: undefined })}
-                    />
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        {!clip && (
-          <section className="space-y-2">
-            <h2 className="text-xs uppercase tracking-wide text-text-dim">Selected clip</h2>
-            <div className="border border-dashed border-border rounded p-3 text-sm text-text-muted">
-              No clip selected.
-            </div>
-            <button onClick={() => onBrowseClip("")} className="w-full text-sm px-3 py-1.5 border border-accent text-accent rounded hover:bg-accent hover:text-bg">
-              Browse storage
-            </button>
-            <button onClick={onAddClip} className="w-full text-sm px-3 py-1.5 border border-border rounded hover:bg-bg-input">
-              Add empty clip
-            </button>
-          </section>
-        )}
-
-        {clip && (
-          <section className="space-y-2">
-            <div className="flex items-center gap-2">
-              <h2 className="text-xs uppercase tracking-wide text-text-dim flex-1">Selected clip</h2>
-              <button onClick={() => onMove(clip.id, -1)} className="text-xs px-2 py-1 border border-border rounded hover:bg-bg-input">Left</button>
-              <button onClick={() => onMove(clip.id, 1)} className="text-xs px-2 py-1 border border-border rounded hover:bg-bg-input">Right</button>
-            </div>
-            <Field label="Source">
-              <div className="flex gap-2">
-                <input
-                  value={clip.asset.src}
-                  onChange={(e) => onClip(clip.id, { asset: { ...clip.asset, src: e.target.value } })}
-                  placeholder="storage:1, mediastudio:4, or https://..."
-                  className={field}
-                />
-                <button type="button" onClick={() => onBrowseClip(clip.id)} className="px-2 py-1.5 text-xs border border-border rounded hover:bg-bg-input">
-                  Browse
-                </button>
-              </div>
-            </Field>
-            <button
-              type="button"
-              onClick={() => {
-                const kind = clip.asset.type === "image" ? "image" : "video";
-                onClip(clip.id, { duration_mode: defaultDurationMode(kind), ai: clip.ai || defaultAI(kind, draft.output.aspect) });
-              }}
-              className="w-full text-xs px-2 py-1.5 border border-border rounded hover:bg-bg-input"
-            >
-              Add AI source
-            </button>
-            {clip.ai && (
-              <AIAssetEditor
-                projectId={projectId}
-                title="AI source"
-                ai={clip.ai}
-                allowedKinds={["video", "image", "avatar"]}
-                busy={aiBusy === clip.id}
-                onChange={(ai) => {
-                  const mode = clip.duration_mode || defaultDurationMode(ai.media_kind);
-                  const estimate = estimateForAI(ai);
-                  onClip(clip.id, {
-                    ai,
-                    duration_mode: mode,
-                    estimated_length: estimate || clip.estimated_length,
-                    length: fitsGenerated(mode) ? (estimate || clip.length) : clip.length,
-                    asset: { ...clip.asset, type: ai.media_kind === "image" ? "image" : "video" },
-                  });
-                }}
-                onGenerate={() => onGenerateClipAI(clip)}
-                onClear={() => onClip(clip.id, { ai: undefined })}
-              />
-            )}
-            <div className="grid grid-cols-2 gap-2">
-              <Field label="Type">
-                <select value={clip.asset.type} onChange={(e) => onClip(clip.id, { asset: { ...clip.asset, type: e.target.value as AssetType } })} className={field}>
-                  <option value="video">Video</option>
-                  <option value="image">Image</option>
-                </select>
-              </Field>
-              <Field label="Length">
-                <input type="number" min={0.1} step={0.1} value={clip.length} onChange={(e) => onClip(clip.id, { length: Number(e.target.value) })} className={field} />
-              </Field>
-              {clip.ai && (
-                <Field label="Duration mode">
-                  <select value={clip.duration_mode || defaultDurationMode(clip.ai.media_kind)} onChange={(e) => onClip(clip.id, { duration_mode: e.target.value as DurationMode })} className={field}>
-                    <option value="fit_generated_reflow">Fit + reflow</option>
-                    <option value="fit_generated_keep_start">Fit, keep start</option>
-                    <option value="fit_generated">Fit generated</option>
-                    <option value="fixed_trim_pad">Keep slot</option>
-                  </select>
-                </Field>
-              )}
-              <Field label="Transition in">
-                <select value={clip.transition?.in || "none"} onChange={(e) => onClip(clip.id, { transition: { ...clip.transition, in: e.target.value } })} className={field}>
-                  <option value="none">None</option>
-                  <option value="fade">Fade</option>
-                </select>
-              </Field>
-              <Field label="Transition out">
-                <select value={clip.transition?.out || "none"} onChange={(e) => onClip(clip.id, { transition: { ...clip.transition, out: e.target.value } })} className={field}>
-                  <option value="none">None</option>
-                  <option value="fade">Fade</option>
-                </select>
-              </Field>
-            </div>
-            <VisualLayoutEditor clip={clip} onChange={(patch) => onClip(clip.id, patch)} />
-            <SourceFramingEditor clip={clip} onChange={(patch) => onClip(clip.id, patch)} />
-            <Field label="Text overlay">
-              <textarea
-                value={clip.text?.body || ""}
-                onChange={(e) => onClip(clip.id, { text: e.target.value ? { ...(clip.text || {}), body: e.target.value, position: clip.text?.position || "bottom" } : undefined })}
-                className={`${field} resize-y`}
-                rows={3}
-              />
-            </Field>
-            {clip.text?.body && (
-              <div className="grid grid-cols-3 gap-2">
-                <Field label="Position">
-                  <select value={clip.text.position || "bottom"} onChange={(e) => onClip(clip.id, { text: { ...clip.text!, position: e.target.value as "top" | "center" | "bottom" } })} className={field}>
-                    <option value="top">Top</option>
-                    <option value="center">Center</option>
-                    <option value="bottom">Bottom</option>
-                  </select>
-                </Field>
-                <Field label="Size">
-                  <input type="number" min={12} max={96} value={clip.text.font_size || 32} onChange={(e) => onClip(clip.id, { text: { ...clip.text!, font_size: Number(e.target.value) } })} className={field} />
-                </Field>
-                <Field label="Color">
-                  <input type="color" value={clip.text.color || "#ffffff"} onChange={(e) => onClip(clip.id, { text: { ...clip.text!, color: e.target.value } })} className="w-full h-9 bg-bg-input border border-border rounded" />
-                </Field>
-              </div>
-            )}
-            <button onClick={() => onDelete(clip.id)} className="w-full text-sm px-3 py-1.5 border border-red/50 text-red rounded hover:bg-red/10">
-              Delete clip
-            </button>
-          </section>
-        )}
-
-        {canDeleteComposition && (
-          <button onClick={onDeleteComposition} className="w-full text-sm px-3 py-1.5 border border-border text-text-muted rounded hover:bg-bg-input">
-            Delete composition
-          </button>
-        )}
-      </div>
-    </aside>
-  );
-}
-
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <label className="block">
-      <span className="text-text-muted text-xs block mb-1">{label}</span>
-      {children}
-    </label>
-  );
-}
-
-function AudioProcessingEditor({
-  clip,
-  onChange,
-}: {
-  clip: AudioClipDraft;
-  onChange: (patch: Partial<AudioClipDraft>) => void;
-}) {
-  const field = "bg-bg-input border border-border rounded px-2 py-1.5 text-sm w-full";
-  const fx = clip.audio || {};
-  const updateFX = (patch: Partial<AudioFX>) => onChange({ audio: { ...fx, ...patch } });
-  return (
-    <div className="border border-border rounded p-2 space-y-2">
-      <div className="text-[10px] uppercase tracking-wide text-text-dim">Audio processing</div>
-      <div className="grid grid-cols-3 gap-2">
-        <Field label="Gain dB">
-          <input type="number" min={-60} max={24} step={0.5} value={fx.gain_db ?? 0} onChange={(e) => updateFX({ gain_db: Number(e.target.value) || undefined })} className={field} />
-        </Field>
-        <Field label="Fade in">
-          <input type="number" min={0} step={0.1} value={fx.fade_in_seconds ?? 0} onChange={(e) => updateFX({ fade_in_seconds: Number(e.target.value) || undefined })} className={field} />
-        </Field>
-        <Field label="Fade out">
-          <input type="number" min={0} step={0.1} value={fx.fade_out_seconds ?? 0} onChange={(e) => updateFX({ fade_out_seconds: Number(e.target.value) || undefined })} className={field} />
-        </Field>
-      </div>
-      <div className="grid grid-cols-2 gap-2">
-        <label className="flex items-center gap-2 text-xs text-text-muted">
-          <input type="checkbox" checked={!!fx.normalize} onChange={(e) => updateFX({ normalize: e.target.checked || undefined })} />
-          Normalize
-        </label>
-        <label className="flex items-center gap-2 text-xs text-text-muted">
-          <input type="checkbox" checked={!!fx.trim_silence} onChange={(e) => updateFX({ trim_silence: e.target.checked || undefined })} />
-          Trim silence
-        </label>
-      </div>
-      {clip.ai?.audio_analysis && (
-        <div className="text-[11px] text-text-dim">
-          actual {clip.ai.audio_analysis.duration_seconds?.toFixed(1)}s
-          {clip.ai.audio_analysis.peak_db ? ` · peak ${clip.ai.audio_analysis.peak_db.toFixed(1)} dB` : ""}
-          {clip.ai.audio_analysis.rms_db ? ` · rms ${clip.ai.audio_analysis.rms_db.toFixed(1)} dB` : ""}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function AIAssetEditor({
-  projectId,
-  title,
-  ai,
-  allowedKinds,
-  busy,
-  onChange,
-  onGenerate,
-  onClear,
-}: {
-  projectId: string;
-  title: string;
-  ai: AIAsset;
-  allowedKinds: MediaKind[];
-  busy: boolean;
-  onChange: (ai: AIAsset) => void;
-  onGenerate: () => void;
-  onClear: () => void;
-}) {
-  const field = "bg-bg-input border border-border rounded px-2 py-1.5 text-sm w-full";
-  const generationInputKeys = new Set([
-    "media_kind",
-    "prompt",
-    "model",
-    "size",
-    "duration",
-    "aspect",
-    "voice",
-    "avatar",
-    "source_image",
-    "source_images",
-    "options",
-  ]);
-  const update = (patch: Partial<AIAsset>) => {
-    const changesGenerationInput = Object.keys(patch).some((key) => generationInputKeys.has(key));
-    const resetGeneratedState = changesGenerationInput && patch.status === undefined;
-    const next = {
-      ...ai,
-      ...patch,
-      status: resetGeneratedState ? "draft" : patch.status || ai.status || "draft",
-      cache_key: resetGeneratedState ? undefined : ai.cache_key,
-      input_fingerprint: resetGeneratedState ? undefined : ai.input_fingerprint,
-      continuity_fingerprint: resetGeneratedState ? undefined : ai.continuity_fingerprint,
-      storage_id: resetGeneratedState ? undefined : ai.storage_id,
-      generation_id: resetGeneratedState ? undefined : ai.generation_id,
-      provider_request_id: resetGeneratedState ? undefined : ai.provider_request_id,
-      job_id: resetGeneratedState ? undefined : ai.job_id,
-      actual_duration_seconds: resetGeneratedState ? undefined : ai.actual_duration_seconds,
-      audio_analysis: resetGeneratedState ? undefined : ai.audio_analysis,
-      peak_db: resetGeneratedState ? undefined : ai.peak_db,
-      rms_db: resetGeneratedState ? undefined : ai.rms_db,
-      error: resetGeneratedState ? "" : ai.error,
-    };
-    onChange(withDurationEstimate(next));
-  };
-  const [models, setModels] = useState<{ id: string; name?: string }[]>([]);
-  const [voices, setVoices] = useState<{ id: string; name?: string; language?: string }[]>([]);
-  const [avatars, setAvatars] = useState<{ id: string; name?: string }[]>([]);
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch(withProject(`/api/apps/media-studio/models?kind=${encodeURIComponent(ai.media_kind)}`, projectId), { credentials: "same-origin" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!cancelled) setModels(Array.isArray(data?.models) ? data.models : []);
-      })
-      .catch(() => !cancelled && setModels([]));
-    if (ai.media_kind === "audio_tts" || ai.media_kind === "avatar") {
-      fetch(withProject(`/api/apps/media-studio/voices?kind=${encodeURIComponent(ai.media_kind)}`, projectId), { credentials: "same-origin" })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (!cancelled) setVoices(Array.isArray(data?.voices) ? data.voices : []);
-        })
-        .catch(() => !cancelled && setVoices([]));
-    } else {
-      setVoices([]);
-    }
-    if (ai.media_kind === "avatar") {
-      fetch(withProject(`/api/apps/media-studio/avatars`, projectId), { credentials: "same-origin" })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data) => {
-          if (!cancelled) setAvatars(Array.isArray(data?.avatars) ? data.avatars : []);
-        })
-        .catch(() => !cancelled && setAvatars([]));
-    } else {
-      setAvatars([]);
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [ai.media_kind, projectId]);
-
-  return (
-    <div className="border border-border rounded p-3 space-y-2 bg-bg">
-      <div className="flex items-center gap-2">
-        <span className="text-xs uppercase tracking-wide text-text-dim flex-1">{title}</span>
-        {ai.status && <span className="text-[10px] px-1.5 py-0.5 rounded bg-border text-text-muted">{ai.status}</span>}
-        <button type="button" onClick={onClear} className="text-xs px-2 py-1 border border-border rounded hover:bg-bg-input">
-          Clear
-        </button>
-      </div>
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="Kind">
-          <select
-          value={ai.media_kind}
-            onChange={(e) => {
-              const mediaKind = e.target.value as MediaKind;
-              update({
-                media_kind: mediaKind,
-                size: mediaKind === "image" ? ai.size || "1024x1024" : undefined,
-                estimated_duration_seconds: undefined,
-                actual_duration_seconds: undefined,
-              });
-            }}
-            className={field}
-          >
-            {allowedKinds.map((kind) => <option key={kind} value={kind}>{kind}</option>)}
-          </select>
-        </Field>
-        <Field label="Duration">
-          <input
-            type="number"
-            min={1}
-            step={1}
-          value={ai.duration || ""}
-            onChange={(e) => update({ duration: Number(e.target.value) || undefined, estimated_duration_seconds: Number(e.target.value) || undefined })}
-            className={field}
-            disabled={ai.media_kind === "image"}
-          />
-        </Field>
-      </div>
-      <Field label={ai.media_kind === "audio_tts" || ai.media_kind === "avatar" ? "Script" : "Prompt"}>
-        <textarea
-          value={ai.prompt}
-          onChange={(e) => update({ prompt: e.target.value, estimated_duration_seconds: undefined, actual_duration_seconds: undefined })}
-          className={`${field} resize-y`}
-          rows={3}
-          placeholder={ai.media_kind === "music" ? "minimal upbeat electronic background music" : "Describe the asset to generate"}
-        />
-      </Field>
-      <div className="grid grid-cols-2 gap-2">
-        <Field label="Model">
-          {models.length > 0 ? (
-            <select value={ai.model || ""} onChange={(e) => update({ model: e.target.value })} className={field}>
-              <option value="">auto</option>
-              {models.map((m) => <option key={m.id} value={m.id}>{m.name || m.id}</option>)}
-            </select>
-          ) : (
-            <input value={ai.model || ""} onChange={(e) => update({ model: e.target.value })} placeholder="auto" className={field} />
-          )}
-        </Field>
-        {ai.media_kind === "image" && (
-          <Field label="Size">
-            <input
-              value={ai.size || ""}
-              onChange={(e) => update({ size: e.target.value })}
-              placeholder="1024x1024"
-              className={field}
-            />
-          </Field>
-        )}
-        <Field label="Aspect">
-          <input
-            value={ai.aspect || ""}
-            onChange={(e) => update({ aspect: e.target.value })}
-            placeholder="16:9"
-            className={field}
-            disabled={ai.media_kind !== "video" && ai.media_kind !== "avatar"}
-          />
-        </Field>
-        <Field label="Voice">
-          {voices.length > 0 ? (
-            <select value={ai.voice || ""} onChange={(e) => update({ voice: e.target.value })} className={field}>
-              <option value="">auto</option>
-              {voices.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.name || v.id}{v.language ? ` - ${v.language}` : ""}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <input
-              value={ai.voice || ""}
-              onChange={(e) => update({ voice: e.target.value })}
-              placeholder="voice_id"
-              className={field}
-              disabled={ai.media_kind !== "audio_tts" && ai.media_kind !== "avatar"}
-            />
-          )}
-        </Field>
-        <Field label="Avatar">
-          {avatars.length > 0 ? (
-            <select value={ai.avatar || ""} onChange={(e) => update({ avatar: e.target.value })} className={field}>
-              <option value="">select</option>
-              {avatars.map((a) => <option key={a.id} value={a.id}>{a.name || a.id}</option>)}
-            </select>
-          ) : (
-            <input
-              value={ai.avatar || ""}
-              onChange={(e) => update({ avatar: e.target.value })}
-              placeholder="avatar_id"
-              className={field}
-              disabled={ai.media_kind !== "avatar"}
-            />
-          )}
-        </Field>
-      </div>
-      {(ai.media_kind === "image" || ai.media_kind === "video" || ai.media_kind === "avatar") && (
-        <Field label="Reference images">
-          <textarea
-            value={aiSourceImages(ai).join("\n")}
-            onChange={(e) => {
-              const refs = e.target.value.split(/\r?\n|,/).map((ref) => ref.trim()).filter(Boolean);
-              update({ source_images: refs.length ? refs : undefined, source_image: refs[0] || undefined });
-            }}
-            placeholder={"storage:1\nstorage:2 or https://..."}
-            className={`${field} resize-y`}
-            rows={Math.max(2, Math.min(5, aiSourceImages(ai).length || 2))}
-          />
-          <div className="mt-1 text-[11px] text-text-dim">One storage id or URL per line. The first is also sent as the single-reference fallback.</div>
-        </Field>
-      )}
-      {ai.error && <div className="text-xs text-red whitespace-pre-wrap">{ai.error}</div>}
-      {ai.storage_id && <div className="text-xs text-text-dim">storage:{ai.storage_id}</div>}
-      {(ai.estimated_duration_seconds || ai.actual_duration_seconds) && (
-        <div className="text-xs text-text-dim">
-          {ai.actual_duration_seconds ? `actual ${ai.actual_duration_seconds.toFixed(1)}s` : `estimated ${ai.estimated_duration_seconds?.toFixed(1)}s`}
-        </div>
-      )}
-      {ai.job_id && ai.status === "generating" && <div className="text-xs text-text-dim">media-studio job #{ai.job_id}</div>}
-      <button
-        type="button"
-        onClick={onGenerate}
-        disabled={busy || !ai.prompt.trim()}
-        className="w-full text-sm px-3 py-1.5 border border-accent text-accent rounded hover:bg-accent hover:text-bg disabled:opacity-50"
-      >
-        {busy ? "Generating..." : "Generate now"}
-      </button>
-      <div className="text-[11px] text-text-dim">Saved draft AI clips generate automatically when the composition is rendered.</div>
-    </div>
-  );
 }
 
 function JSONEditor({
@@ -4500,6 +3055,7 @@ function StoragePicker({
     const kind = storageFileKind(file);
     if (target === "soundtrack") return kind === "audio" || kind === "video";
     if (target === "audio") return kind === "audio";
+    if (target === "reference") return kind === "image";
     return kind === "video" || kind === "image";
   });
   return (
@@ -4653,3 +3209,11 @@ function previewTextMotion(text: TextClipDraft, time: number, scale: number): st
  default: return "";
  }
 }
+
+// Shared with the editor-*.tsx files. Kept at the end of the file so the
+// helper block above stays free of export statements.
+export { API, TEXT_ANIMATIONS, aiSourceImages, defaultAI, defaultDurationMode, estimateForAI, fitsGenerated, formatTime, withDurationEstimate, withProject };
+export type {
+  AIAsset, Aspect, AudioClipDraft, AudioFX, Bindings, ClipDraft, ClipLayout, DraftState, DurationMode, MediaKind,
+  SourceTransform, TextAnimationPreset, TextClipDraft, TimelineMarker, Timing, TransformKeyframe,
+};
