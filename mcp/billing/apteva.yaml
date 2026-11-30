@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: billing
 display_name: Billing
-version: 0.14.0
+version: 0.15.0
 description: |
   Customers, invoices, and payments for Apteva agents and human teams.
   Billing issues local invoices. Stripe is an optional payment processor;
@@ -10,6 +10,9 @@ description: |
   created only when explicitly requested. Lifecycle is explicit
   (draft → open → paid/void/uncollectible) with an append-only audit
   log per invoice.
+  v0.15.0 adds a Revenue dashboard widget for project and All projects
+  Home: this month, the period, outstanding and overdue, and net revenue
+  per month.
   v0.14.0 marks read-only tools for multi-project agent grants and names
   the project on catalog price lookups from a global install.
   v0.13.2 returns expiring signed invoice PDF links through linked Storage,
@@ -187,6 +190,28 @@ provides:
       icon: receipt
       entry: /ui/BillingPanel.mjs
   ui_components:
+    # Dashboard Home widget. Works on a project's Home and on All projects,
+    # where it adds up every project the viewer can see.
+    - name: revenue
+      label: Revenue
+      description: Revenue this month and over the period, outstanding and overdue balances, and net revenue per month. Revenue is payments received net of refunds, one currency at a time. On All projects it adds up every project, with a project filter and revenue by project.
+      entry: /ui/BillingRevenueWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      suggested: true
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
+      refresh_topics: [payment.recorded, invoice.paid, invoice.refunded, invoice.finalized, invoice.voided, invoice.updated]
+      settings_schema:
+        type: object
+        properties:
+          months:
+            type: string
+            title: Period
+            enum: ["6", "12", "24"]
+            enum_names: [Last 6 months, Last 12 months, Last 24 months]
+            default: "6"
     # Inline invoice tile the agent attaches to chat messages via
     # respond(components=[{app:"billing", name:"invoice-card", props:{invoice_id:N}}]).
     # Renders status pill + amount + customer + open/pay link.
@@ -380,7 +405,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: billing/v0.14.0
+    ref: billing/v0.15.0
     entry: mcp/billing
   port: 8080
   health_check: /health

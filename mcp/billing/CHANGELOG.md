@@ -1,5 +1,21 @@
 # Billing release notes
 
+## 0.15.0
+
+- Add a `revenue` dashboard widget (`dashboard.home`, project and All
+  projects Home). It shows revenue this month against last month, revenue
+  over the last 6, 12 or 24 months against the previous period, outstanding
+  and overdue balances on open invoices, and a chart of net revenue per
+  month. Revenue is payments received net of refunds, bucketed by UTC month,
+  one currency at a time with a currency switch when a project bills in
+  several.
+- On All projects the widget adds up every project the platform lists for
+  the signed-in viewer, with a project filter and revenue by project
+  (coloured with the project's colour when the dashboard supplies it).
+  Delegated application users get 403; a project outside the list gets 403.
+- New read-only HTTP route `GET /stats?months=6|12|24[&currency=][&scope=global][&project_id=]`.
+  No new tools, permissions or migrations.
+
 ## 0.14.0
 
 - Mark the 11 tools that never write with the MCP `readOnlyHint`, so the

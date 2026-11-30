@@ -20,6 +20,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/payment-methods/", Handler: a.handleHTTPPaymentMethodItem},
 		{Pattern: "/setup-sessions", Handler: a.handleHTTPSetupSessionsCollection},
 		{Pattern: "/issuer", Handler: a.handleHTTPIssuer},
+		{Pattern: "/stats", Handler: a.handleHTTPStats},
 		{Pattern: "/defaults", Handler: func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodGet {
 				httpErr(w, 405, "method not allowed")
