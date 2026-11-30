@@ -82,12 +82,25 @@ func (a *App) prepareExecutionWorkspace(callCtx context.Context, app *sdk.AppCtx
 	if image == "" {
 		image = strings.TrimSpace(repo.WorkspaceImage)
 	}
+	if link != nil {
+		gone, err := a.reviveLinkedWorkspace(app, link)
+		if err != nil {
+			return nil, err
+		}
+		if gone {
+			// The workspace and its files no longer exist, so there is nothing
+			// left to preview or apply. Drop the dead link and provision anew.
+			if err := dbDeleteRepoWorkspace(app.AppDB(), repo.ProjectID, repo.ID); err != nil {
+				return nil, err
+			}
+			link = nil
+		}
+	}
 	if link == nil {
 		return a.createExecutionWorkspace(callCtx, app, repo, profile, image, workspacePaths, supportPaths, codeSnapshot)
 	}
 	workspaceSnapshot, err := a.exportExecutionWorkspace(app, link.WorkspaceID)
 	if err != nil {
-
 		return nil, err
 	}
 	profileChanged := link.Profile != profile
@@ -194,6 +207,47 @@ func (a *App) syncExecutionWorkspace(app *sdk.AppCtx, link *RepoWorkspace, snaps
 		return fmt.Errorf("sync Code source to workspace: %w; workspace and its source link were preserved; preview and reconcile the changes before retrying", err)
 	}
 	return nil
+}
+
+// linkedWorkspaceTTLMinutes matches the TTL Code requests when it creates an
+// execution workspace.
+const linkedWorkspaceTTLMinutes = 240
+
+// reviveLinkedWorkspace makes a linked execution workspace readable again.
+// Workspaces stops a workspace when its TTL ends (expired, volumes kept) and
+// destroys it once retention ends. A stopped workspace may still hold
+// unapplied changes, so it is extended and resumed rather than replaced. It
+// returns gone=true only when the workspace no longer exists (destroyed,
+// destroying, or unknown to Workspaces), so the caller can drop the link.
+func (a *App) reviveLinkedWorkspace(app *sdk.AppCtx, link *RepoWorkspace) (bool, error) {
+	var got struct {
+		Workspace workspaceWire `json:"workspace"`
+	}
+	if err := app.PlatformAPI().CallAppResult(workspacesAppName, "workspaces_get", map[string]any{
+		"workspace_id": link.WorkspaceID,
+	}, &got); err != nil {
+		if strings.Contains(err.Error(), "workspace not found") {
+			return true, nil
+		}
+		return false, fmt.Errorf("read linked execution workspace %s: %w", link.WorkspaceID, err)
+	}
+	switch status := got.Workspace.LifecycleStatus; status {
+	case "destroyed", "destroying":
+		return true, nil
+	case "expired", "suspended", "failed":
+		var out map[string]any
+		if err := app.PlatformAPI().CallAppResult(workspacesAppName, "workspace_extend", map[string]any{
+			"workspace_id": link.WorkspaceID, "ttl_minutes": linkedWorkspaceTTLMinutes,
+		}, &out); err != nil {
+			return false, fmt.Errorf("extend %s linked execution workspace %s: %w", status, link.WorkspaceID, err)
+		}
+		if err := app.PlatformAPI().CallAppResult(workspacesAppName, "workspace_resume", map[string]any{
+			"workspace_id": link.WorkspaceID,
+		}, &out); err != nil {
+			return false, fmt.Errorf("resume %s linked execution workspace %s: %w", status, link.WorkspaceID, err)
+		}
+	}
+	return false, nil
 }
 
 func (a *App) exportExecutionWorkspace(app *sdk.AppCtx, workspaceID string) (*sourceSnapshot, error) {
@@ -529,6 +583,16 @@ func (a *App) workspaceChanges(app *sdk.AppCtx, repo *Repo) (*workspaceChangesRe
 	}
 	if link == nil {
 		return nil, nil, nil, nil, errors.New("repository has no linked execution workspace; run a command with runtime=workspace first")
+	}
+	gone, err := a.reviveLinkedWorkspace(app, link)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if gone {
+		if err := dbDeleteRepoWorkspace(app.AppDB(), repo.ProjectID, repo.ID); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		return nil, nil, nil, nil, fmt.Errorf("linked execution workspace %s no longer exists, so it has no changes to preview or apply; the link was cleared and the next runtime=workspace command creates a new workspace", link.WorkspaceID)
 	}
 	code, err := a.snapshotRepoSourceMode(repo, link.WorkspacePaths, link.SupportPaths, false)
 	if err != nil {

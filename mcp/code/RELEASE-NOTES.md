@@ -1,3 +1,30 @@
+# Apteva Code 0.21.2
+
+Runs no longer get stuck on a linked workspace that is gone or stopped.
+
+## Fixes
+
+- `repos_run_command` (runtime=workspace) failed with `workspace is not
+  readable in status "destroyed"` once Workspaces had destroyed the
+  repository's linked workspace (TTL plus retention), and kept failing until
+  someone ran `repos_workspace_destroy`. Code now reads the linked
+  workspace's status first. A destroyed or unknown workspace has no files
+  left, so the link is cleared and a new workspace is created.
+- An expired, suspended or failed linked workspace failed the same way.
+  Its volumes may hold unapplied changes, so Code extends it by the usual
+  240 minutes and resumes it instead of replacing it.
+- `repos_workspace_changes` and `repos_workspace_apply` on a destroyed
+  workspace now clear the link and say the next run creates a new
+  workspace, instead of returning the raw Workspaces error.
+
+## Validation
+
+- New tests: destroyed, destroying and unknown workspaces are replaced
+  (on run and on changes); expired, suspended and failed workspaces are
+  extended and resumed in place, keeping the same link.
+- Found on the local server: the `apteva-apps` repository's link pointed at
+  a destroyed workspace and blocked every scoped `go test` run.
+
 # Apteva Code 0.21.1
 
 Fixes the Git & runs tab opening on Runs.

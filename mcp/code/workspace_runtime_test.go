@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,9 @@ type codeWorkspacePlatform struct {
 	images    []string
 	names     []string
 	createErr error
+	status    string // lifecycle_status workspaces_get reports; "" means running
+	getErr    error
+	created   int
 }
 
 func (p *codeWorkspacePlatform) CallAppResult(appName, tool string, input map[string]any, out any) error {
@@ -39,8 +43,37 @@ func (p *codeWorkspacePlatform) CallAppResult(appName, tool string, input map[st
 		p.images = append(p.images, image)
 		name, _ := input["name"].(string)
 		p.names = append(p.names, name)
-		response = map[string]any{"workspace": map[string]any{"id": "wsp_code", "lifecycle_status": "running", "image": image, "source_digest": p.digest, "source_paths": p.paths}}
+		p.created++
+		p.status = "running"
+		id := "wsp_code"
+		if p.created > 1 {
+			id = fmt.Sprintf("wsp_code_%d", p.created)
+		}
+		response = map[string]any{"workspace": map[string]any{"id": id, "lifecycle_status": "running", "image": image, "source_digest": p.digest, "source_paths": p.paths}}
+	case "workspaces_get":
+		if p.getErr != nil {
+			return p.getErr
+		}
+		status := p.status
+		if status == "" {
+			status = "running"
+		}
+		response = map[string]any{"workspace": map[string]any{"id": input["workspace_id"], "lifecycle_status": status}}
+	case "workspace_extend":
+		if p.status == "expired" {
+			p.status = "suspended"
+		}
+		response = map[string]any{"workspace": map[string]any{"id": input["workspace_id"], "lifecycle_status": p.status}}
+	case "workspace_resume":
+		if p.status != "suspended" && p.status != "failed" {
+			return fmt.Errorf("workspace cannot resume from status %q", p.status)
+		}
+		p.status = "running"
+		response = map[string]any{"workspace": map[string]any{"id": input["workspace_id"], "lifecycle_status": p.status}}
 	case "workspace_source_export":
+		if p.status != "" && p.status != "running" {
+			return fmt.Errorf("workspace is not readable in status %q", p.status)
+		}
 		response = map[string]any{"workspace_id": "wsp_code", "archive_base64": p.archive, "source_digest": p.digest}
 	case "workspace_source_sync":
 		p.archive, _ = input["source_archive_base64"].(string)
@@ -346,4 +379,109 @@ func countCall(calls []string, want string) int {
 		}
 	}
 	return count
+}
+
+// newWorkspaceTestApp builds a Code app with one repository holding hello.txt.
+func newWorkspaceTestApp(t *testing.T, platform *codeWorkspacePlatform) (*App, *sdk.AppCtx, *Repo) {
+	t.Helper()
+	db := openTestDB(t)
+	manifest := (&App{}).Manifest()
+	ctx := sdk.NewAppCtxForTest(&manifest, db, nil, platform, nil)
+	local := NewLocalFileStore(t.TempDir())
+	locks := newRepoLockSet()
+	app := &App{store: &lockedFileStore{inner: local, locks: locks}, locks: locks, dataDir: t.TempDir()}
+	repo, err := dbCreateRepo(db, "project-a", CreateRepoInput{Name: "Lifecycle test", Framework: "blank"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.CreateRepo(repoStoreKey(repo)); err != nil {
+		t.Fatal(err)
+	}
+	writeTestSource(t, local.RepoPath(repoStoreKey(repo)), "hello.txt", []byte("one\n"), 0o644)
+	return app, ctx, repo
+}
+
+func runWorkspaceTestCommand(t *testing.T, app *App, ctx *sdk.AppCtx, repo *Repo, callID string) (any, error) {
+	t.Helper()
+	callCtx := sdk.WithCaller(context.Background(), &sdk.Caller{ProjectID: "project-a", AgentID: 7, ThreadID: "task-lifecycle", ToolCallID: callID})
+	return app.toolRunCommand(callCtx, ctx, map[string]any{
+		"_project_id": "project-a", "slug": repo.Slug, "runtime": "workspace", "command": "true",
+	})
+}
+
+func TestDestroyedLinkedWorkspaceIsReplaced(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status string
+		getErr error
+	}{
+		{name: "destroyed", status: "destroyed"},
+		{name: "destroying", status: "destroying"},
+		{name: "unknown to Workspaces", getErr: errors.New("workspaces.workspaces_get: workspace not found (code=-32000)")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			platform := &codeWorkspacePlatform{}
+			app, ctx, repo := newWorkspaceTestApp(t, platform)
+			if _, err := runWorkspaceTestCommand(t, app, ctx, repo, "run-1"); err != nil {
+				t.Fatal(err)
+			}
+			platform.status, platform.getErr = tc.status, tc.getErr
+			if _, _, _, _, err := app.workspaceChanges(ctx, repo); err == nil || !strings.Contains(err.Error(), "no longer exists") {
+				t.Fatalf("changes on a gone workspace should explain the cleared link, got %v", err)
+			}
+			if link, err := dbGetRepoWorkspace(ctx.AppDB(), "project-a", repo.ID); err != nil || link != nil {
+				t.Fatalf("gone workspace link was not cleared: %+v, %v", link, err)
+			}
+			platform.getErr = nil
+			if _, err := runWorkspaceTestCommand(t, app, ctx, repo, "run-2"); err != nil {
+				t.Fatalf("run after the workspace was gone: %v", err)
+			}
+			link, err := dbGetRepoWorkspace(ctx.AppDB(), "project-a", repo.ID)
+			if err != nil || link == nil || link.WorkspaceID != "wsp_code_2" || platform.created != 2 {
+				t.Fatalf("expected a new linked workspace, got %+v (created=%d, err=%v)", link, platform.created, err)
+			}
+		})
+	}
+}
+
+func TestDestroyedLinkedWorkspaceIsReplacedOnRun(t *testing.T) {
+	platform := &codeWorkspacePlatform{}
+	app, ctx, repo := newWorkspaceTestApp(t, platform)
+	if _, err := runWorkspaceTestCommand(t, app, ctx, repo, "run-1"); err != nil {
+		t.Fatal(err)
+	}
+	platform.status = "destroyed"
+	if _, err := runWorkspaceTestCommand(t, app, ctx, repo, "run-2"); err != nil {
+		t.Fatalf("a destroyed linked workspace blocked the run: %v", err)
+	}
+	link, err := dbGetRepoWorkspace(ctx.AppDB(), "project-a", repo.ID)
+	if err != nil || link == nil || link.WorkspaceID != "wsp_code_2" {
+		t.Fatalf("expected the run to relink a new workspace, got %+v, %v", link, err)
+	}
+}
+
+func TestStoppedLinkedWorkspaceIsResumedNotReplaced(t *testing.T) {
+	for _, status := range []string{"expired", "suspended", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			platform := &codeWorkspacePlatform{}
+			app, ctx, repo := newWorkspaceTestApp(t, platform)
+			if _, err := runWorkspaceTestCommand(t, app, ctx, repo, "run-1"); err != nil {
+				t.Fatal(err)
+			}
+			platform.status = status
+			if _, err := runWorkspaceTestCommand(t, app, ctx, repo, "run-2"); err != nil {
+				t.Fatalf("a %s linked workspace blocked the run: %v", status, err)
+			}
+			if platform.created != 1 || platform.status != "running" {
+				t.Fatalf("%s workspace should be resumed in place: created=%d status=%q", status, platform.created, platform.status)
+			}
+			if !containsCall(platform.calls, "workspaces/workspace_extend") || !containsCall(platform.calls, "workspaces/workspace_resume") {
+				t.Fatalf("expected extend and resume calls: %v", platform.calls)
+			}
+			link, err := dbGetRepoWorkspace(ctx.AppDB(), "project-a", repo.ID)
+			if err != nil || link == nil || link.WorkspaceID != "wsp_code" {
+				t.Fatalf("resumed workspace link changed: %+v, %v", link, err)
+			}
+		})
+	}
 }
