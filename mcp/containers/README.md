@@ -1,5 +1,30 @@
 Containers manages individual Docker workloads locally and on hosts supplied by the Instances app. Version 0.5.0 contains the audit fixes based on `containers/v0.4.0` and pins installation source to `containers/v0.5.0`. See [RELEASE-0.5.0.md](RELEASE-0.5.0.md) for changes and upgrade notes.
 
+## v0.8.2
+
+A failed `containers_run` no longer blocks its name.
+
+- **Failed creates free the name.** When a `containers_run` fails (image, network,
+  volume, file injection or `docker run`) and everything it made on the host
+  was removed, the record is retired as `destroyed`, keeping `last_error`
+  and a `create_retired` event. A second `containers_run` with the same name
+  and owner then works. If the host cleanup itself failed, the record stays
+  in `error` so nothing on the host is forgotten; the next create with that
+  name retries the destroy and only reports a conflict if the host is still
+  unreachable.
+- **Old failed records are cleared.** Records left in `error` without a
+  container by earlier versions are destroyed when the same owner creates
+  that name again. Other owners' records and workloads that did start are
+  never touched. This also covers dashboard creates, which keep their error
+  record visible until then.
+- **`idempotency_key` on `containers_run`.** A retry with the same key
+  returns the existing workload instead of starting another; the same key
+  with a different name or image is a conflict. Keys are per project and
+  owner. After a failed create the key is free again, so a retry starts a
+  fresh create. Before, the field was rejected as unknown.
+- A name clash now returns a clear conflict instead of a raw SQLite
+  `UNIQUE constraint failed` error.
+
 ## v0.8.1
 
 Reported addresses that match where workloads actually listen.

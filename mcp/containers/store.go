@@ -157,13 +157,13 @@ func insertWorkload(db *sql.DB, w *Workload, ports []PortSpec, volumes []VolumeS
 			desired_status, container_id, container_name, network_name, public_url,
 			health_status, health_path, health_url, config_json, env_json,
 			resources_json, restart_policy, last_error, owner_app_install_id,
-			owner_app_name, project_id, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			owner_app_name, project_id, create_idempotency_key, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		w.ID, w.Name, w.BlueprintSlug, w.HostID, w.InstanceID, "container", w.Image, w.Status,
 		w.DesiredStatus, w.ContainerID, w.ContainerName, w.NetworkName, w.PublicURL,
 		w.HealthStatus, w.HealthPath, w.HealthURL, w.ConfigJSON, w.EnvJSON,
 		w.ResourcesJSON, w.RestartPolicy, w.LastError, w.OwnerAppInstallID,
-		w.OwnerAppName, w.ProjectID, now, now)
+		w.OwnerAppName, w.ProjectID, w.createIdempotency, now, now)
 	if err != nil {
 		log.Printf("[containers] db insert workload error workload_id=%s err=%q", w.ID, err.Error())
 		return err
@@ -520,6 +520,41 @@ func deleteWorkloadRows(db *sql.DB, id string) error {
 		}
 	}
 	if _, err := tx.Exec(`INSERT INTO containers_events (workload_id, kind, actor, payload_json) VALUES (?, 'destroyed', 'tool', '{}')`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// retireFailedCreate frees the name of a create that failed after its
+// on-host resources were removed. The row keeps last_error for history and
+// its volume rows, like a destroyed workload; a pending
+// containers_runtime_cleanup row still sweeps a container a timed-out
+// docker run may start late (its name is unique to this workload ID).
+func retireFailedCreate(db *sql.DB, id, cause string, removedVolumes []string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM containers_ports WHERE workload_id=?`, id); err != nil {
+		return err
+	}
+	for _, name := range removedVolumes {
+		if _, err := tx.Exec(`DELETE FROM containers_volumes WHERE workload_id=? AND docker_volume_name=?`, id, name); err != nil {
+			return err
+		}
+	}
+	res, err := tx.Exec(`UPDATE containers_workloads
+		 SET status='destroyed', desired_status='stopped', health_status='destroyed', updated_at=?
+		 WHERE id=? AND status=?`, nowUTC(), id, StatusError)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	if _, err := tx.Exec(`INSERT INTO containers_events (workload_id, kind, actor, payload_json) VALUES (?, 'create_retired', 'runtime', ?)`,
+		id, encodeJSON(map[string]any{"error": cause})); err != nil {
 		return err
 	}
 	return tx.Commit()
