@@ -8,7 +8,7 @@ import (
 	"strconv"
 
 	sdk "github.com/apteva/app-sdk"
-	"github.com/apteva/apps/mcp/database/engine"
+	"github.com/apteva/apps/mcp/database/enginehost/engine"
 )
 
 // OnRestore moves databases restored from a snapshot to the new project and

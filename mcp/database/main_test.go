@@ -18,7 +18,7 @@ import (
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
-	"github.com/apteva/apps/mcp/database/engine"
+	"github.com/apteva/apps/mcp/database/enginehost/engine"
 )
 
 func testApp(t *testing.T) *App {

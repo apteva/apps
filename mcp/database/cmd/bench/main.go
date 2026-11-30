@@ -20,7 +20,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/apteva/apps/mcp/database/engine"
+	"github.com/apteva/apps/mcp/database/enginehost/engine"
 )
 
 type metric struct {

@@ -14,7 +14,7 @@ import (
 
 func queryFixture(t *testing.T, rt relT) {
 	relCollection(rt, "facts", "id", "id text,centre text,period text,caller text,kind text,contracts integer,campaign text,adviser text,display_date text", "centre")
-	body, e := os.ReadFile("../testdata/dependent-records.json")
+	body, e := os.ReadFile("../../testdata/dependent-records.json")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -28,7 +28,7 @@ func queryFixture(t *testing.T, rt relT) {
 func queryRequest(t *testing.T) Request {
 	t.Helper()
 	var r Request
-	body, e := os.ReadFile("../testdata/dependent-aggregation.json")
+	body, e := os.ReadFile("../../testdata/dependent-aggregation.json")
 	if e != nil {
 		t.Fatal(e)
 	}

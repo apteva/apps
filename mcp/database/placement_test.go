@@ -18,8 +18,8 @@ import (
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
-	"github.com/apteva/apps/mcp/database/engine"
-	"github.com/apteva/apps/mcp/database/hosting"
+	"github.com/apteva/apps/mcp/database/enginehost/engine"
+	"github.com/apteva/apps/mcp/database/enginehost/hosting"
 	"gopkg.in/yaml.v3"
 )
 
@@ -397,6 +397,17 @@ func TestEngineComponentDeclarations(t *testing.T) {
 	}
 	if e := sdk.ValidateComponentDeclarations(m.Components); e != nil {
 		t.Fatal(e)
+	}
+	// Calls to owned components go through the app-call API, which the
+	// server gates on this permission.
+	callsApps := false
+	for _, p := range m.Requires.Permissions {
+		if p == "platform.apps.call" {
+			callsApps = true
+		}
+	}
+	if !callsApps {
+		t.Fatal("Database must require platform.apps.call to reach its engine components")
 	}
 	host, e := os.ReadFile("enginehost/apteva.yaml")
 	if e != nil {

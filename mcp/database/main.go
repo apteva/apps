@@ -15,8 +15,8 @@ import (
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
-	"github.com/apteva/apps/mcp/database/engine"
-	"github.com/apteva/apps/mcp/database/hosting"
+	"github.com/apteva/apps/mcp/database/enginehost/engine"
+	"github.com/apteva/apps/mcp/database/enginehost/hosting"
 )
 
 //go:embed apteva.yaml

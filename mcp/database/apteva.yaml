@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: database
 display_name: Database
-version: 0.20.0
+version: 0.20.1
 description: Independent local databases with collections, typed records, generic indexes and aggregation. SQLite, Pebble and embedded AptevaDB adapters share one contract.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/database
@@ -10,7 +10,8 @@ icon_style: monochrome
 tags: [database, data, storage]
 scopes: [project, global]
 requires:
-  permissions: [db.write.app]
+  # platform.apps.call lets Database call its own engine components.
+  permissions: [db.write.app, platform.apps.call]
 provides:
   http_routes:
     - prefix: /
@@ -68,7 +69,7 @@ provides:
       body_file: skills/how-to-use-database.md
 runtime:
   kind: source
-  source: {repo: github.com/apteva/apps, ref: database/v0.20.0, entry: mcp/database}
+  source: {repo: github.com/apteva/apps, ref: database/v0.20.1, entry: mcp/database}
   port: 8080
   health_check: /health
 db:

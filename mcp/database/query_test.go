@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	sdk "github.com/apteva/app-sdk"
-	"github.com/apteva/apps/mcp/database/engine"
+	"github.com/apteva/apps/mcp/database/enginehost/engine"
 )
 
 func queryTestJSON(t *testing.T, path string, dst any) {

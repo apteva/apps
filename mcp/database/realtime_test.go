@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	sdk "github.com/apteva/app-sdk"
-	"github.com/apteva/apps/mcp/database/engine"
+	"github.com/apteva/apps/mcp/database/enginehost/engine"
 	"io"
 	"net/http"
 	"net/http/httptest"

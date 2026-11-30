@@ -21,9 +21,9 @@ Engine components are Apteva owned components, the same mechanism Composer uses 
 - Database's manifest declares `engine-1` to `engine-4` under `components:`, with protocol `apteva.database-engine/v1`. A declaration starts nothing.
 - A platform admin creates one with `POST /api/apps/installs/<database install>/components/engine-1` and a placement. It can be moved later through `/components/engine-1/placement`.
 - Each component is its own managed install: it has its own data directory, deployment, health checks, recovery and upgrades. It runs the release its parent declares.
-- Only Database can call it, through `Components().Call`. The server checks ownership and protocol on every call.
+- Only Database can call it, through `Components().Call`. The server checks ownership and protocol on every call. Database requests `platform.apps.call` for this (from 0.20.1).
 
-The component's binary is `mcp/database/enginehost`, the same `engine` package in its own process. Its manifest is `enginehost/apteva.yaml`. The four declarations in `apteva.yaml` are generated from that file and pinned to the release commit; `TestEngineComponentDeclarations` fails if they drift.
+The component's binary is `mcp/database/enginehost`, the same `engine` package in its own process. Its manifest is `enginehost/apteva.yaml`. The platform builds it from a sparse checkout of that directory alone, so `enginehost` is a self-contained module that holds the `engine` and `hosting` packages; Database requires it through a local `replace`. The four declarations in `apteva.yaml` are generated from that file and pinned to the release commit; `TestEngineComponentDeclarations` fails if they drift.
 
 ## What stays in Database
 
@@ -89,7 +89,7 @@ A forwarded call adds one platform hop and, for a component on another machine, 
 
 `db_batch` and read batches keep request-heavy pages to one round trip. Measure p50 and p99 of `get`, `find` and a dashboard read batch, local and forwarded, on the target before moving a busy database.
 
-## Limits in 0.20.0
+## Limits in 0.20.1
 
 - **Fixed names.** There are four engine component names. Dynamic names need a server change.
 - **Offline moves.** The database is closed for the whole copy. Live moves (copy while open, then a short final pass) are the next phase.

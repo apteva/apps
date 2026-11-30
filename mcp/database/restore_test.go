@@ -10,7 +10,7 @@ import (
 
 	sdk "github.com/apteva/app-sdk"
 	"github.com/apteva/app-sdk/testkit"
-	"github.com/apteva/apps/mcp/database/engine"
+	"github.com/apteva/apps/mcp/database/enginehost/engine"
 )
 
 func TestRestoredScope(t *testing.T) {

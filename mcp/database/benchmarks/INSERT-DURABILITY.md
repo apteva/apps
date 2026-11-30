@@ -39,7 +39,7 @@ go test -p 2 -tags insertdiagnostic \
 
 The diagnostic is excluded from ordinary builds/tests unless explicitly selected with the build tag. SQLite fullfsync changes apply only to its temporary test connection. The Pebble probe preserves the original synchronous commit behavior. All nine diagnostic cases passed.
 
-- [Diagnostic source](../engine/insert_diagnostic_test.go)
+- [Diagnostic source](../enginehost/engine/insert_diagnostic_test.go)
 - [Raw samples and per-insert phase timings](results/insert-durability-2026-09-07.json)
 - [Go's macOS sync implementation](https://go.dev/src/internal/poll/fd_fsync_darwin.go)
 - [SQLite fullfsync documentation](https://www.sqlite.org/pragma.html#pragma_fullfsync)
