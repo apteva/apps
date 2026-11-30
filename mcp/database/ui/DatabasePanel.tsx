@@ -5,9 +5,51 @@ type Database = { id: string; name: string; adapter: string; engine?: string; mo
 type Collection = { name: string; fields: { name: string; type: string; nullable?: boolean }[]; primaryKey: string[]; indexes: unknown[] };
 type Props = { projectId: string; installId: number };
 type Row = Record<string, unknown>;
+type Backup = { id: string; label?: string; kind: string; state: string; started: string; finished?: string; bytes: number; bytesDone?: number; bytesEstimate?: number; databases: { name: string }[]; skipped: { name: string; reason: string }[]; error?: string };
+type BackupList = { backups: Backup[]; dir: string; keep: number; schedule: string };
 const initialSchema = JSON.stringify([{ name: "name", type: "text" }, { name: "amount", type: "number", nullable: true }], null, 2);
 const inputClass = "rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground";
 const buttonClass = "rounded-md border border-border px-3 py-2 text-sm hover:bg-muted disabled:opacity-40";
+const formatBytes = (n: number) => n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(1)} GiB` : n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MiB` : `${Math.max(1, Math.round(n / 1024))} KiB`;
+
+function BackupsSection({ api, busy, action }: { api: <T>(op: string, args?: Row) => Promise<T>; busy: boolean; action: (fn: () => Promise<void>) => Promise<void> }) {
+  const [list, setList] = useState<BackupList | null>(null);
+  const [label, setLabel] = useState("");
+  const [confirming, setConfirming] = useState("");
+  const load = useCallback(() => api<BackupList>("backups_list").then(setList), [api]);
+  const running = list?.backups.some(b => b.state === "running") ?? false;
+  useEffect(() => { void load().catch(() => {}); }, [load]);
+  useEffect(() => {
+    if (!running) return;
+    const timer = setInterval(() => void load().catch(() => {}), 2000);
+    return () => clearInterval(timer);
+  }, [running, load]);
+  return <section className="border-b border-border bg-muted/20 p-5" aria-label="Backups">
+    <div className="mb-3 flex flex-wrap items-end gap-3">
+      <div className="mr-auto">
+        <h3 className="font-medium">Backups</h3>
+        <p className="text-sm text-muted-foreground">Online copies of this project's databases. {list && <>Keeps {list.keep} in {list.dir}{list.schedule ? `; daily at ${list.schedule} UTC` : ""}.</>}</p>
+      </div>
+      <input aria-label="Backup label" placeholder="Label (optional)" className={inputClass} value={label} maxLength={120} onChange={e => setLabel(e.target.value)} />
+      <button className={buttonClass} disabled={busy || running} onClick={() => void action(async () => {
+        await api("backup", label ? { label } : {}); setLabel(""); await load();
+      })}>{running ? "Backing up…" : "Back up now"}</button>
+    </div>
+    {list && !list.backups.length && <p className="text-sm text-muted-foreground">No backups yet.</p>}
+    {!!list?.backups.length && <table className="w-full text-left text-sm"><thead className="text-muted-foreground"><tr>
+      <th className="p-2 font-medium">Started</th><th className="p-2 font-medium">State</th><th className="p-2 font-medium">Databases</th><th className="p-2 font-medium">Size</th><th className="p-2 font-medium">Label</th><th className="p-2" />
+    </tr></thead><tbody>{list.backups.map(b => <tr key={b.id} className="border-t border-border align-top">
+      <td className="whitespace-nowrap p-2" title={b.id}>{new Date(b.started).toLocaleString()}</td>
+      <td className="p-2">{b.state === "running" && b.bytesEstimate ? `running · ${Math.min(99, Math.round(100 * (b.bytesDone || 0) / b.bytesEstimate))}%` : b.state}{b.kind === "full" && b.state === "done" ? " · full" : ""}{b.error && <span className="block text-xs text-muted-foreground">{b.error}</span>}</td>
+      <td className="p-2">{b.databases.map(d => d.name).join(", ") || "None"}{!!b.skipped.length && <span className="block text-xs text-muted-foreground">Skipped: {b.skipped.map(x => `${x.name} (${x.reason})`).join(", ")}</span>}</td>
+      <td className="whitespace-nowrap p-2">{b.state === "done" ? formatBytes(b.bytes) : ""}</td>
+      <td className="p-2">{b.label || ""}</td>
+      <td className="whitespace-nowrap p-2 text-right">{b.state === "done" && (confirming === b.id
+        ? <><button className={buttonClass} disabled={busy} onClick={() => void action(async () => { await api("backup_delete", { id: b.id, confirm: true }); setConfirming(""); await load(); })}>Confirm delete</button> <button className={buttonClass} disabled={busy} onClick={() => setConfirming("")}>Cancel</button></>
+        : <button className={buttonClass} disabled={busy} onClick={() => setConfirming(b.id)}>Delete</button>)}</td>
+    </tr>)}</tbody></table>}
+  </section>;
+}
 
 export default function DatabasePanel({ projectId, installId }: Props) {
   const [databases, setDatabases] = useState<Database[]>([]);
@@ -24,6 +66,7 @@ export default function DatabasePanel({ projectId, installId }: Props) {
   const [newCollection, setNewCollection] = useState("");
   const [schema, setSchema] = useState(initialSchema);
   const [createOpen, setCreateOpen] = useState(false);
+  const [backupsOpen, setBackupsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -157,11 +200,13 @@ export default function DatabasePanel({ projectId, installId }: Props) {
             await api("realtime_configure", { database, enabled: !liveEnabled }); setLiveEnabled(!liveEnabled);
           })}>{liveEnabled ? "Disable realtime" : "Enable realtime"}</button>
         </>}
+        <button className={`${buttonClass} ${backupsOpen ? "bg-muted" : ""}`} disabled={busy} onClick={() => setBackupsOpen(!backupsOpen)}>Backups</button>
         <button className={buttonClass} disabled={busy} onClick={() => setCreateOpen(!createOpen)}>Create</button>
       </div>
     </header>
     {error && <div role="alert" className="m-4 rounded-md border border-red-500/30 bg-red-500/10 p-3 text-sm">{error}</div>}
     {notice && <div role="status" className="mx-4 mt-3 text-sm text-muted-foreground">{notice}</div>}
+    {backupsOpen && <BackupsSection api={api} busy={busy} action={action} />}
     {createOpen && <div className="grid gap-5 border-b border-border bg-muted/20 p-5 md:grid-cols-2">
       <form className="space-y-3" onSubmit={e => { e.preventDefault(); void action(async () => {
         const d = await api<Database>("database_create", { database: newDB, adapter });

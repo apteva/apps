@@ -108,6 +108,8 @@ type Request struct {
 	All              bool          `json:"all,omitempty"`
 	Confirm          bool          `json:"confirm,omitempty"`
 	App              string        `json:"app,omitempty"`
+	Label            string        `json:"label,omitempty"`
+	ID               string        `json:"id,omitempty"`
 	Access           string        `json:"access,omitempty"`
 	Query
 	GroupBy    []string    `json:"groupBy,omitempty"`

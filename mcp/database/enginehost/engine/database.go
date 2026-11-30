@@ -58,6 +58,7 @@ type database struct {
 	moving    bool // protected by Manager.mu; refuses new users while a move closes the database
 	schemas   schemaCache
 	users     int    // protected by Manager.mu
+	backups   int    // protected by Manager.mu; drop waits while a backup copies the database
 	lastUse   uint64 // protected by Manager.mu
 
 	// writeMu runs AptevaDB record writes one at a time. They hold mu only
@@ -431,6 +432,11 @@ func (m *Manager) executeDatabase(ctx context.Context, d *database, scope, op, k
 		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		// A backup copying this database finishes first; drop never fails
+		// because of it.
+		if e = m.waitForBackupsLocked(ctx, d); e != nil {
+			return nil, e
+		}
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		if d.closed {

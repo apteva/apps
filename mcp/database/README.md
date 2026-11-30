@@ -126,6 +126,10 @@ AptevaDB supports opt-in native capture, resumable `db_changes` polls and `POST 
 
 A database can run in an engine component: a separate process that the platform places on this host or on another machine. Callers keep the same tools, names, grants and cursors. `db_engines_list` shows the components, `db_database_create` takes `engine`, and `db_database_move` moves a database between Database and its components. See [ENGINE_COMPONENTS.md](ENGINE_COMPONENTS.md).
 
+## Backups
+
+`db_backup` copies the project's databases, or one database, while they stay in use; `db_backups_list` and `db_backup_delete` manage the copies, and `backup_schedule` takes a daily backup. See [docs/backups.md](docs/backups.md) for the layout, settings and restore steps.
+
 ## Computed collections
 
 On AptevaDB, use `db_collection_create` with a `computedCollection` definition
