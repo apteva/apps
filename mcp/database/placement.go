@@ -77,7 +77,7 @@ func homeName(h string) string {
 
 // stays reports operations that never leave this process.
 func stays(op string) bool {
-	return op == "databases_list" || strings.HasPrefix(op, "access_") || op == "engines_list" || op == "database_move"
+	return op == "databases_list" || strings.HasPrefix(op, "access_") || strings.HasPrefix(op, "backup") || op == "engines_list" || op == "database_move"
 }
 
 // route forwards op when its database lives in an engine component. handled

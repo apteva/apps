@@ -92,7 +92,7 @@ var nativeFlatCodecVersions = map[string]bool{
 	"0.2.0-alpha.15": true, "0.2.0-alpha.16": true, "0.2.0-alpha.17": true, "0.2.0-alpha.18": true,
 	"0.2.0-alpha.19": true,
 	"0.2.0-alpha.20": true, "0.2.0-alpha.21": true, "0.2.0-alpha.22": true,
-	"0.2.0-alpha.23": true, "0.2.0-alpha.25": true,
+	"0.2.0-alpha.23": true, "0.2.0-alpha.25": true, "0.2.0-alpha.26": true,
 }
 
 func (d *nativeScanDecoder) decodeFlat(data []byte) (bool, error) {

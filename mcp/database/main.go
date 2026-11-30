@@ -26,6 +26,7 @@ type App struct {
 	manager   *engine.Manager
 	log       sdk.Logger
 	placement *placement
+	backups   *backups
 }
 
 // Operations at least this slow are logged with their wait and total times.
@@ -63,10 +64,28 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	a.placement = newPlacement(engines, func(callCtx context.Context, component, tool string, input map[string]any, out any) error {
 		return ctx.Components().Call(callCtx, component, tool, input, out)
 	})
-	ctx.Logger().Info("database mounted", "durability_profile", options.SQLiteDurability, "aptevadb_sync_mode", options.Apteva.SyncMode, "aptevadb_cache_bytes", options.Apteva.CacheBytes, "aptevadb_mapped_cache_bytes", options.Apteva.MappedCacheBytes, "aptevadb_managed_memory_bytes", options.Apteva.ManagedMemoryBytes, "aptevadb_aggregate_disk_bytes", options.Apteva.AggregateDiskBytes, "aptevadb_max_groups", options.Apteva.AggregateMaxGroups, "aptevadb_memtable_bytes", options.Apteva.MemtableBytes, "aptevadb_total_cache_bytes", options.AptevaCacheBudgetBytes, "aptevadb_max_concurrent_queries", options.MaxConcurrentAptevaQueries, "aptevadb_aggregate_workers", options.Apteva.AggregateWorkers, "aptevadb_query_memory_bytes", options.Apteva.QueryWorkBytes)
+	settings, e := backupSettingsFrom(ctx.Config(), root)
+	if e != nil {
+		_ = m.Close()
+		return e
+	}
+	emit := func(topic, project string, data any) {
+		if project == "" {
+			ctx.Emit(topic, data)
+			return
+		}
+		ctx.EmitWithProject(topic, project, data)
+	}
+	if a.backups, e = newBackups(settings, filepath.Join(root, "database"), m, ctx.Logger(), emit, ctx.Manifest().Version); e != nil {
+		_ = m.Close()
+		return e
+	}
+	ctx.Logger().Info("database mounted", "backup_dir", settings.dir, "backup_keep", settings.keep, "backup_schedule", settings.schedule, "backup_max_bytes_per_second", settings.rate, "durability_profile", options.SQLiteDurability, "aptevadb_sync_mode", options.Apteva.SyncMode, "aptevadb_cache_bytes", options.Apteva.CacheBytes, "aptevadb_mapped_cache_bytes", options.Apteva.MappedCacheBytes, "aptevadb_managed_memory_bytes", options.Apteva.ManagedMemoryBytes, "aptevadb_aggregate_disk_bytes", options.Apteva.AggregateDiskBytes, "aptevadb_max_groups", options.Apteva.AggregateMaxGroups, "aptevadb_memtable_bytes", options.Apteva.MemtableBytes, "aptevadb_total_cache_bytes", options.AptevaCacheBudgetBytes, "aptevadb_max_concurrent_queries", options.MaxConcurrentAptevaQueries, "aptevadb_aggregate_workers", options.Apteva.AggregateWorkers, "aptevadb_query_memory_bytes", options.Apteva.QueryWorkBytes)
 	return nil
 }
 func (a *App) OnUnmount(*sdk.AppCtx) error {
+	// A running backup is cancelled and cleaned up before the engine closes.
+	a.backups.close()
 	a.placement.close()
 	if a.manager != nil {
 		return a.manager.Close()
@@ -117,6 +136,9 @@ var specs = []toolSpec{
 	{"database_move", "Move a database to an engine component, or back with engine \"local\". The database is unavailable (database_moving, retryable) while its files are copied; the call returns at once and db_engines_list reports progress. Names, grants and realtime cursors are kept.", []string{"engine"}, []string{"database", "engine"}},
 	{"engines_list", "List the engine components this Database can place databases in, what each holds and its size, and recent moves.", nil, nil},
 	{"access_grant", "Let a calling app use one existing project database with read or write access. Calling apps reach it with scope=\"project\". Repeating changes the access level.", []string{"app", "access"}, []string{"database", "app", "access"}},
+	{"backup", "Back up one database, or every database of the project when database is omitted, while reads and writes continue. Returns at once with the backup id; db_backups_list reports progress. One backup runs at a time.", []string{"label"}, nil},
+	{"backups_list", "List backups, newest first: running, failed and finished, with their size and databases.", nil, nil},
+	{"backup_delete", "Permanently delete a finished backup; confirm=true is required.", []string{"id", "confirm"}, []string{"id", "confirm"}},
 	{"access_revoke", "Remove a calling app's access to a project database.", []string{"app"}, []string{"database", "app"}},
 	{"access_list", "List calling apps allowed to use a project database.", nil, []string{"database"}},
 }
@@ -321,6 +343,8 @@ func (a *App) run(ctx context.Context, scope, op string, r engine.Request) (any,
 	case "database_move":
 		out, e := a.databaseMove(ctx, scope, r)
 		return out, publicError(e)
+	case "backup", "backups_list", "backup_delete":
+		return a.backupOp(ctx, scope, op, r)
 	}
 	start := time.Now()
 	out, handled, e := a.route(ctx, scope, op, r)
