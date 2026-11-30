@@ -481,8 +481,10 @@ func getNote(db *sql.DB, projectID string, id int64) (*Note, error) {
 
 func listNotes(db *sql.DB, projectID string, f noteFilter) ([]*Note, error) {
 	limit := f.Limit
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 {
 		limit = 100
+	} else if limit > 500 {
+		limit = 500
 	}
 	status := strings.TrimSpace(f.Status)
 	if status == "" {
