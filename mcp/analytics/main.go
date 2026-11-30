@@ -20,7 +20,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: analytics
 display_name: Analytics
-version: 0.20.4
+version: 0.20.5
 description: |
   Generic event analytics for Apteva apps. Other apps call
   analytics_track to record typed events; analytics_query / count /
@@ -145,6 +145,10 @@ description: |
   legends, stats sit three to a row on a full-width All projects widget,
   charts skip empty leading months and label every month (year on the first
   and on January), and the widget leaves room at the bottom.
+
+  v0.20.5 names the period picker's default by what the widget shows
+  ("This month · 12-month chart") instead of "Each widget's period", and
+  labels the picker "Period".
 
   v0.20.4 makes daily buckets follow the widget's timezone: a day runs
   from local midnight to local midnight (23- and 25-hour days included),
@@ -512,7 +516,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: analytics/v0.20.4
+    ref: analytics/v0.20.5
     entry: mcp/analytics
   port: 8080
   health_check: /health

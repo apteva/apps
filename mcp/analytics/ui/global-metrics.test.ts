@@ -40,7 +40,7 @@ describe("All projects metric entries", () => {
   });
 });
 
-import { PERIOD_OPTIONS, windowLabel, withPeriod } from "./dashboard-ui";
+import { PERIOD_OPTIONS, defaultPeriodLabel, periodOptions, windowLabel, withPeriod } from "./dashboard-ui";
 
 describe("period", () => {
   test("windows have readable names", () => {
@@ -70,5 +70,19 @@ describe("period", () => {
   test("comparison names longer periods too", () => {
     expect(comparisonText({ window: "30d", change_percent: 5 })).toBe("+5% vs the 30 days before");
     expect(comparisonText({ window: "12mo", change_percent: -2 })).toBe("-2% vs the 12 months before");
+  });
+});
+
+describe("default period label", () => {
+  const s = { window: "all", interval: "month", timezone: "Europe/Paris", compare: true } as any;
+  test("names the stats' period and the chart's", () => {
+    const specs = parseGlobalMetrics("a:stat@this_month,b:stat@this_month,a/bar+b/line:timeseries@12mo,b:table@this_month");
+    expect(defaultPeriodLabel(specs, s)).toBe("This month · 12-month chart");
+    expect(periodOptions(defaultPeriodLabel(specs, s))[0]).toEqual({ value: "", label: "This month · 12-month chart" });
+  });
+  test("one period reads plainly", () => {
+    expect(defaultPeriodLabel(parseGlobalMetrics("a:stat@last_month,a:table@last_month"), s)).toBe("Last month");
+    expect(defaultPeriodLabel(parseGlobalMetrics("a:timeseries@12mo"), s)).toBe("Last 12 months");
+    expect(defaultPeriodLabel(parseGlobalMetrics("a:stat"), s)).toBe("All time");
   });
 });

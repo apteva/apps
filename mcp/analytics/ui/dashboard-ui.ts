@@ -496,9 +496,37 @@ export function windowLabel(window: unknown): string {
 
 // The period picker on the All projects widget: "" keeps each entry's own.
 export const PERIOD_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: "", label: "Each widget's period" },
+  { value: "", label: "Default" },
   ...["this_month", "last_month", "this_week", "last_week", "7d", "30d", "90d", "6mo", "12mo", "24mo", "all"].map((value) => ({ value, label: windowLabel(value) })),
 ];
+
+// defaultPeriodLabel names what the widget shows when no period is picked,
+// from its own entries: "This month" when they agree, otherwise the stats'
+// period followed by the others ("This month · 12-month chart").
+export function defaultPeriodLabel(specs: GlobalMetricSpec[], s: GlobalWidgetSettings): string {
+  const charts = new Set<string>(), others: string[] = [];
+  for (const spec of specs) {
+    const w = spec.window || s.window;
+    if (spec.type === "timeseries") charts.add(w);
+    else if (!others.includes(w)) others.push(w);
+  }
+  const parts = others.map(windowLabel);
+  for (const w of charts) {
+    if (others.includes(w)) continue;
+    const m = /^(\d+)(mo|d)$/.exec(w);
+    if (m) parts.push(`${m[1]}-${m[2] === "mo" ? "month" : "day"} chart`);
+    else if (w === "all") parts.push("all-time chart");
+    else parts.push(`${windowLabel(w).toLowerCase()} chart`);
+  }
+  if (!others.length && charts.size === 1) return windowLabel([...charts][0]);
+  return parts.filter(Boolean).join(" · ") || "Default";
+}
+
+// periodOptions is the period picker's list; the first entry keeps each
+// entry's own period and is named after it.
+export function periodOptions(defaultLabel: string): Array<{ value: string; label: string }> {
+  return [{ value: "", label: defaultLabel || "Default" }, ...PERIOD_OPTIONS.slice(1)];
+}
 
 // withPeriod applies a chosen period to every entry; a chart then picks its
 // buckets from the range.

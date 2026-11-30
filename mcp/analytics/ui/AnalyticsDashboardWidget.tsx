@@ -16,7 +16,8 @@ import {
   selectDashboardID,
   WINDOW_OPTIONS,
   comparisonText,
-  PERIOD_OPTIONS,
+  periodOptions,
+  defaultPeriodLabel,
   windowLabel,
   withPeriod,
   globalMetricWidget,
@@ -872,14 +873,17 @@ function DashboardWidgetContent(props: HostProps) {
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-2">
           {globalMode && globalMetrics.length ? (
-            <select
-              aria-label="Analytics period"
-              value={globalPeriod}
-              onChange={(event) => setGlobalPeriod(event.target.value)}
-              className="max-w-40 rounded border border-border bg-bg-input px-2 py-1 text-[10px] text-text"
-            >
-              {PERIOD_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-            </select>
+            <label className="flex items-center gap-1 text-[10px] text-text-muted">
+              Period
+              <select
+                aria-label="Analytics period"
+                value={globalPeriod}
+                onChange={(event) => setGlobalPeriod(event.target.value)}
+                className="max-w-48 rounded border border-border bg-bg-input px-2 py-1 text-[10px] text-text"
+              >
+                {periodOptions(defaultPeriodLabel(globalMetrics, globalSettings)).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+              </select>
+            </label>
           ) : null}
           {globalMode && globalSummary?.projects?.length ? (
             <select
