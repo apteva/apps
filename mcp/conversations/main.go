@@ -217,10 +217,11 @@ var loadWhenNamed = map[string]any{"io.apteva/autoload": "named"}
 // views and suggestions are taught by the using-conversations skill and the
 // conversation thread directive; repeating them here crowded other tools out
 // of the model's tool budget.
-const sendToolDescription = "Post a chat reply, an alert card or a report card to a conversation. kind=message (default) is a reply from the thread that owns the conversation. " +
-	"Main replies only in the conversation it answers, or acknowledges its own resolved approval with phase=acknowledgement and approval_message_id; " +
-	"elsewhere main posts cards, not replies. kind=alert (text, severity) and kind=report (title, summary, optional sections and period) " +
-	"file Inbox cards in the operator conversation that owns the work. Without a conversation_id, main sets topic to reuse or create that work conversation. " +
+const sendToolDescription = "Post a chat reply, an alert card or a report card to a conversation. " +
+	"kind=message (default) answers a person, from the thread that owns the conversation; main replies only in the conversation it answers. " +
+	"Elsewhere main posts cards, not replies (or acknowledges its own resolved approval: phase=acknowledgement, approval_message_id). " +
+	"kind=alert (text, severity) and kind=report (title, summary, optional sections and period) file cards in the operator conversation that owns the work. " +
+	"Unprompted posts (scheduled checks, findings, summaries) are always cards, in main's own conversation too. " +
 	"Phases: an acknowledgement alone before work tools, progress only during long work, then one final outcome. " +
 	"Optionally attach one next-message suggestion to a final reply with " +
 	"components=[{app:conversations,name:reply-suggestions,props:{items:[{id:next,text:USER_MESSAGE}]}}]: a short first-person request the user could send " +
@@ -239,7 +240,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			InputSchema: schemaObject(map[string]any{
 				"conversation_id":     map[string]any{"type": "string", "description": "Exact id. A conversation thread may omit it for its own conversation."},
 				"topic":               map[string]any{"type": "string", "description": "Main, instead of conversation_id: a work topic title such as \"Backup recovery\", reused or created."},
-				"kind":                map[string]any{"type": "string", "enum": []string{sendKindMessage, kindAlert, kindReport}, "description": "message (default) replies in chat; alert and report file Inbox cards."},
+				"kind":                map[string]any{"type": "string", "enum": []string{sendKindMessage, kindAlert, kindReport}, "description": "message (default) answers a person's message; alert and report file cards, also for anything posted unprompted."},
 				"text":                map[string]any{"type": "string", "description": "Markdown reply, or the alert text. In a numbered list the list supplies the number: write \"1. Define the goal\", never \"1. 01. Define the goal\". When item titles carry their own sequence numbers, drop that prefix and use a plain numbered list."},
 				"phase":               map[string]any{"type": "string", "enum": []string{"acknowledgement", "progress", "final"}, "description": "message only. final (default) ends the visible response, also before pace; acknowledgement/progress mean work remains now."},
 				"severity":            map[string]any{"type": "string", "enum": []string{"info", "warn", "error"}, "description": "alert: error breaks things, warn degrades, info (default) informs."},

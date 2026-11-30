@@ -573,3 +573,23 @@ installing them on a clean server with `manifest_yaml` and `file://` artifact
 URLs: progress must say "Downloading prebuilt app…", `/ui/frontend.json`, every
 file it lists, the panels, the surface and `/ui/realtime-capture-worklet.js`
 must return 200, and a chat must answer.
+
+## Unprompted posts are cards (0.39.3)
+
+```sh
+GOWORK=off go test -run 'TestUnpromptedPostsAreCardsEverywhere|TestSendToolStaysSmall|TestSendDirectoryLineNamesItsKinds' .
+GOWORK=off apteva test --tier 3 --provider openai-codex --model gpt-6.2-sol \
+  scenarios/31-scheduled-triage-files-cards.yaml
+```
+
+The unit test pins the rule in the `conversations_send` description and in the
+skill. Scenario 31 now first has the operator ask main for a plain "Hourly
+check: inbox at zero." line, then runs two hourly checks and a daily summary;
+the last check holds only an account notice. Every scheduled post must be a card,
+and the driver fails on any plain message main posts after the operator's line.
+
+2026-11-30 on gpt-6.2-sol: passed with the 0.39.3 wording (70.8 s, 7 iterations,
+123K tokens: 2 alerts, 1 report, no plain posts) and also with the 0.39.2 wording
+(66.8 s, 121.8K tokens). The scenario guards the behaviour but does not reproduce
+the prod failure, which came from Claude Sonnet copying about two days of its own
+plain posts. Check the prod Messaging Agent's next hourly posts after upgrading.

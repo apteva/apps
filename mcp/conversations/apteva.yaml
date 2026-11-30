@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: conversations
 display_name: Conversations
-version: 0.39.2
+version: 0.39.3
 description: |
   One conversation system for dashboard chat and the inbox
   (approvals, reports, alerts, questions, and forms). Inbox items are messages — an
@@ -336,22 +336,9 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: conversations/v0.39.2, entry: mcp/conversations }
+  source: { repo: github.com/apteva/apps, ref: conversations/v0.39.3, entry: mcp/conversations }
   port: 8080
   health_check: /health
-  artifacts:
-    linux-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.39.2/conversations-v0.39.2-linux-amd64.tar.gz
-      sha256: 0263913bbeb2997b97b92675926ece4358159f397d7443f67666b192cf22ddb2
-    linux-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.39.2/conversations-v0.39.2-linux-arm64.tar.gz
-      sha256: b7d1a95ec284247bdad17c1e9d7d57de15f42ad0b792fa713dc5aeab097705c4
-    darwin-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.39.2/conversations-v0.39.2-darwin-arm64.tar.gz
-      sha256: e88b3e404078fe34285a9da727da505dd1859c625ad89140aeee9a2de4dca0aa
-    darwin-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.39.2/conversations-v0.39.2-darwin-amd64.tar.gz
-      sha256: e82777e04f70aba84595daac90f389a9bcea4b2a3c399c40169b3ea847a2a3a8
 
 db:
   driver: sqlite

@@ -11,6 +11,12 @@ Thoughts and plain assistant output are invisible. Only
 `conversations_send` creates user-visible chat text. It is also the one tool
 for Inbox cards: `kind=message` (the default) is a chat reply, while
 `kind=alert` and `kind=report` file cards (see "The inbox kinds" below).
+`kind=message` answers a person: their message, or a later answer to
+something they asked for. What you post unprompted, such as a scheduled
+check, a monitoring finding or a periodic summary from your directive, is
+always a card (`kind=alert` or `kind=report`), in every conversation,
+including the one main answers. If your history shows such posts sent as
+plain messages, send the next one as a card anyway.
 Approvals use `conversations_request_approval`. When a user
 message arrives (an event prefixed `[chat]`), reply into that same
 conversation — the id is in your thread's context. Do not answer
@@ -165,6 +171,9 @@ main with the conversation id and a short reply rule; answer there with
 `conversations_send` using the normal acknowledgement/work/final sequence.
 `conversations_list` returns it as `main_conversation_id`. Use it for reports,
 alerts and approvals from main's own work that belong to no other conversation.
+Main answers the person there with `kind=message`; its own scheduled findings
+and summaries there are still `kind=alert` and `kind=report` cards, never plain
+messages.
 Main keeps its own instructions and tools; this routing never changes them.
 
 ### Do conversation requests yourself
@@ -267,10 +276,12 @@ Generic workers always report the condition or blocked decision to their
 parent instead. The approval verdict returns to the asking main/conversation
 thread. (Agent status lives in the status app, not here.)
 
-- `conversations_send` with `kind=alert`, `text` and `severity` — a
-  genuinely urgent or materially important
-  problem: what broke, its impact, the next action. Severity honestly:
-  `error` breaks things, `warn` degrades, `info` informs. One alert
+- `conversations_send` with `kind=alert`, `text` and `severity` —
+  something the operator should see or act on: a genuinely urgent or
+  materially important problem (what broke, its impact, the next action),
+  or what a scheduled check found that its directive says to raise.
+  Severity honestly: `error` breaks things, `warn` degrades or needs
+  action, `info` is worth knowing. One alert
   per condition — never re-alert an unchanged problem on every check;
   if it resolves, say so once in the same conversation.
 - `conversations_send` with `kind=report`, `title`, `summary` and optional

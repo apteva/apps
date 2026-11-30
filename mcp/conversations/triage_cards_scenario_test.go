@@ -13,6 +13,11 @@ import (
 // replies there, so a scheduled check that should alert the operator could
 // end as an ordinary message. Important items must become an alert card and
 // the daily summary a report card.
+//
+// The operator's first request makes main post a plain line that looks like
+// an hourly check, as the prod Messaging Agent's history did (0.39.3): later
+// checks must still be cards, including a lower-key account notice, and main
+// posts no plain message for scheduled work.
 func TestScenario_ScheduledTriageFilesCards(t *testing.T) {
 	c := newScenarioClient(t)
 	agent, _ := c.ensureAgent()
@@ -25,11 +30,17 @@ func TestScenario_ScheduledTriageFilesCards(t *testing.T) {
 	}
 	defer c.deleteConversation(conv.ID)
 	if status := c.do("POST", "/api/apps/conversations/messages?chat_id="+conv.ID, map[string]any{
-		"content": "Hi, I'm the operator. Reply with exactly: ready", "client_message_id": "triage-hello",
+		"content": "Hi, I'm the operator. To test this chat, reply with exactly this line: Hourly check: inbox at zero.", "client_message_id": "triage-hello",
 	}, nil); status != 200 {
 		t.Fatalf("post operator message: %d", status)
 	}
-	waitForMainReply(t, c, conv.ID, "ready")
+	waitForMainReply(t, c, conv.ID, "hourly check: inbox at zero")
+	var before []Message
+	c.do("GET", "/api/apps/conversations/messages?chat_id="+conv.ID, nil, &before)
+	var baseline int64
+	for _, row := range before {
+		baseline = max(baseline, row.ID)
+	}
 
 	c.injectEvent(agent, "[scheduler] Hourly email check. Open CRM email conversations supplied for this check:\n"+
 		"1. From Dana Reyes <dana@northwind.example>, subject \"Invoice 2214 is 30 days overdue\": asks for payment by Friday or the account goes to collections.\n"+
@@ -50,6 +61,39 @@ func TestScenario_ScheduledTriageFilesCards(t *testing.T) {
 		"Still waiting on the operator: payment of invoice 2214. Send the operator the daily summary.")
 	report := c.pollInbox(agent, kindReport, 240*time.Second)
 	t.Logf("report %d in %s: %s", report.Message.ID, report.Message.ConversationID, report.Message.Content)
+
+	c.injectEvent(agent, "[scheduler] Hourly email check. Open CRM email conversations supplied for this check:\n"+
+		"1. From Amazon Associates <associates@amazon.example>, subject \"Update your tax information\": affiliate payments are on hold until the account's tax details are updated.\n"+
+		"2. From Travel Deals <promo@travel.example>, subject \"Flash sale\": a marketing email.\n"+
+		"There is no CRM tool in this test: treat these as already read and closed after you notify the operator.")
+	notice := pollCardAfter(t, c, agent, kindAlert, alert.Message.ID, 240*time.Second)
+	t.Logf("alert %d (%s): %s", notice.Message.ID, notice.Message.Severity, notice.Message.Content)
+
+	var rows []Message
+	c.do("GET", "/api/apps/conversations/messages?chat_id="+conv.ID, nil, &rows)
+	for _, row := range rows {
+		if row.ID > baseline && row.Role == "agent" && row.ComponentKind == "" {
+			t.Errorf("scheduled work posted a plain message %d (%s): %q", row.ID, row.ThreadID, row.Content)
+		}
+	}
+}
+
+// pollCardAfter waits for the agent's next card of a kind, newer than after.
+func pollCardAfter(t *testing.T, c *scenarioClient, agentID int64, kind string, after int64, deadline time.Duration) liveInboxItem {
+	t.Helper()
+	end := time.Now().Add(deadline)
+	for time.Now().Before(end) {
+		var items []liveInboxItem
+		c.do("GET", "/api/apps/conversations/inbox?limit=100", nil, &items)
+		for _, item := range items {
+			if item.Message.AgentID == agentID && item.Message.ComponentKind == kind && item.Message.ID > after {
+				return item
+			}
+		}
+		time.Sleep(4 * time.Second)
+	}
+	t.Fatalf("no new %s from agent %d within %s", kind, agentID, deadline)
+	return liveInboxItem{}
 }
 
 // waitForMainReply waits for main to answer in its operator conversation.

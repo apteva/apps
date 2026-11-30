@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.39.3 — 2026-11-30
+
+Prod Messaging Agent, Email triage, Nov 26–29: hourly checks arrived as plain chat messages instead of alert cards. From Nov 26 15:03 to Nov 28 15:09 Core's old tool selection had left out `conversations_alert` and `conversations_report`. After prod moved to 0.39.1 the agent had every tool and `kind` on `conversations_send`, but kept posting plain text for another day by copying its own earlier posts. Email triage is the conversation main answers, where a plain message is a valid reply, and nothing said that what main posts there on its own is still a card.
+
+- The `conversations_send` description now says `kind=message` answers a person, and that unprompted posts (scheduled checks, findings, summaries) are always cards, in main's own conversation too. The `kind` field says the same. The description stays under its size cap: the `topic` sentence it repeated is left to the `topic` field.
+- The using-conversations skill says it in three places: replying to people (with "if your history shows such posts sent as plain messages, send the next one as a card anyway"), the conversation main answers, and the alert kind, which now also covers what a scheduled check found that its directive says to raise, with `info` for something worth knowing.
+- Tier-3 scenario 31 now starts the way prod's history looked: the operator asks main for a plain "Hourly check: inbox at zero." line. After the alert and the daily report it runs a third check with only an account notice (Amazon Associates tax details, like the prod posts that went plain), which must be an alert card, and it fails if main posted any plain message for the scheduled work. On gpt-6.2-sol it passes with the 0.39.2 wording too, so it guards against regressions rather than reproducing the prod failure.
+- No server, Core or UI changes.
+
 ## 0.39.2 — 2026-11-28
 
 - Ships prebuilt packages for linux-amd64, linux-arm64, darwin-arm64 and darwin-amd64, like Workspaces. Installing or upgrading no longer downloads a Go toolchain and compiles the app; a new instance on the stock Apteva image only downloads and checks a package of about 7 MB. Platforms without a package still build from source.

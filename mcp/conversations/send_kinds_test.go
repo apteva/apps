@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -239,6 +240,32 @@ func TestSendDirectoryLineNamesItsKinds(t *testing.T) {
 	for _, want := range []string{"reply", "alert", "report"} {
 		if !strings.Contains(first, want) || len(first) > 90 {
 			t.Fatalf("first sentence %q must name %q within 90 characters", first, want)
+		}
+	}
+}
+
+// Prod Messaging Agent posted hourly findings as plain messages in the
+// conversation main answers, because nothing said unprompted posts are cards
+// there too. The tool description (always seen) and the skill both say so.
+func TestUnpromptedPostsAreCardsEverywhere(t *testing.T) {
+	for _, want := range []string{"answers a person", "Unprompted posts", "always cards, in main's own conversation too", "kind=alert", "kind=report"} {
+		if !strings.Contains(sendToolDescription, want) {
+			t.Errorf("send description missing %q", want)
+		}
+	}
+	skill, err := os.ReadFile("skills/using-conversations.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"What you post unprompted",
+		"including the one main answers",
+		"send the next one as a card anyway",
+		"its own scheduled findings\nand summaries there are still `kind=alert` and `kind=report` cards",
+		"or what a scheduled check found that its directive says to raise",
+	} {
+		if !strings.Contains(string(skill), want) {
+			t.Errorf("skill missing %q", want)
 		}
 	}
 }
