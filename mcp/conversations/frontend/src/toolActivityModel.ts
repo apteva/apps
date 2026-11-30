@@ -200,12 +200,12 @@ export function buildChatTimeline(
       });
       continue;
     }
-    // Messages delimit tool groups. Time spent thinking or executing must
-    // not split one uninterrupted sequence into additional summary rows. An
-    // agent's activity heading starts its own group and ends the previous one.
+    // Messages delimit tool groups: one round of calls between two messages
+    // is one row. Time spent thinking or executing must not split it, and
+    // neither does an activity heading: the heading labels the row, the
+    // latest one when the round has several.
     const heading = headings.length ? headingForTool(item.tool, headings) : undefined;
-    if (pendingTools.length > 0 && heading?.id !== pendingHeading?.id) flushTools();
-    pendingHeading = heading;
+    if (heading) pendingHeading = heading;
     pendingTools.push(item.tool);
   }
   flushTools();

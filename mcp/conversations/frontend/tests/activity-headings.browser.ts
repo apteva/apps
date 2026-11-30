@@ -36,15 +36,20 @@ for (const host of ["dashboard","external"]) {
   await group.getByRole("button").click();
   await expect(group.locator("[data-tool-subject]")).toHaveText(["Pay rent","Call the bank","Book dentist"]);
   await page.screenshot({path:test.info().outputPath("activity-heading-expanded.png")});
-  // A later call outside the closed heading starts its own group.
-  await request.post("/emit",{data:{chat_id:chat,tool_activity:{...tool(5,"running"),id:799,call_id:"later",request_id:"req-2",name:"tasks_list",reason:"Checking tasks",started_at:at(5000)}}});
-  await expect(rows).toHaveCount(2);
-  await expect(rows.nth(1)).toHaveAttribute("aria-label",/Checking tasks/);
+  // A later call in the same round, outside the closed heading, joins its row:
+  // one round of calls is one row.
+  const later={...tool(5,"running"),id:799,call_id:"later",request_id:"req-2",name:"tasks_list",reason:"Checking tasks",started_at:at(5000)};
+  await request.post("/emit",{data:{chat_id:chat,tool_activity:later}});
+  await expect(row.locator("[data-heading-status]")).toHaveText("1 running");
+  await expect(rows).toHaveCount(1);
+  await request.post("/emit",{data:{chat_id:chat,tool_activity:{...later,status:"completed",ended_at:at(5100),revision:2}}});
+  await expect(row.locator("[data-heading-status]")).toHaveText("6 done");
+  await expect(row.locator(".chat-tool-copy").first()).toHaveText("Rescheduled 5 todos: 3 today, 2 Dec 7");
   // The heading comes back from history.
   await page.reload();
-  await expect(rows).toHaveCount(2);
+  await expect(rows).toHaveCount(1);
   await expect(rows.first().locator(".chat-tool-copy").first()).toHaveText("Rescheduled 5 todos: 3 today, 2 Dec 7");
-  await expect(rows.first().locator("[data-heading-status]")).toHaveText("5 done");
+  await expect(rows.first().locator("[data-heading-status]")).toHaveText("6 done");
  });
 }
 
@@ -79,6 +84,29 @@ for (const style of [
  await expect(row.locator("[data-reason-group]")).toHaveCount(0);
  await expect(row.locator(".chat-tool-copy").filter({hasNotText:"Created 4 todos"})).toHaveText(style.rows);
  await page.screenshot({path:test.info().outputPath(`activity-heading-reasons-${style.name.replace(" ","-")}.png`)});
+});
+
+// Local 0.40.3: "Creating Reason check list" stood as its own row above the
+// heading over the todos it then created. One round of calls is one row.
+test("a call before the heading shares the heading's row",async({page,request})=>{
+ await request.post("/reset");await page.goto("/?host=dashboard");
+ await expect(page.getByTitle("Live")).toBeVisible();
+ const chat="chat-operator";
+ const t0=Date.now()-60_000;
+ const at=(ms:number)=>new Date(t0+ms).toISOString();
+ const base={chat_id:chat,agent_id:41,thread_id:chat,status:"completed",revision:2};
+ await request.post("/emit",{data:{chat_id:chat,tool_activity:{...base,id:950,call_id:"list",request_id:"req-l",name:"todo_lists_create",reason:"Creating Reason check list",started_at:at(0),ended_at:at(200)}}});
+ await request.post("/emit",{data:{chat_id:chat,activity_heading:{id:11,chat_id:chat,agent_id:41,thread_id:chat,call_id:"act-rc",request_id:"req-t",
+  title:"Creating 5 todos in the Reason check list",result:"Created 5 todos in the Reason check list",status:"done",started_at:at(1000),ended_at:at(1900),revision:2}}});
+ const titles=["Renew car insurance","Call the plumber","Update LinkedIn profile","Pay rent","Book dentist"];
+ for (let i=0;i<5;i++) await request.post("/emit",{data:{chat_id:chat,tool_activity:{...base,id:960+i,call_id:`rc-${i}`,request_id:"req-t",name:"todo_todos_create",reason:`Adding ${titles[i]}`,subject:titles[i],started_at:at(1010+i),ended_at:at(1500+i)}}});
+ const rows=page.locator(".chat-tool-activity");
+ await expect(rows.first().locator("[data-heading-status]")).toHaveText("6 done");
+ await expect(rows).toHaveCount(1);
+ await expect(rows.first().locator(".chat-tool-copy").first()).toHaveText("Created 5 todos in the Reason check list");
+ await rows.first().getByRole("button").first().click();
+ await expect(rows.first().locator(".chat-tool-copy").filter({hasNotText:"Created 5 todos"})).toHaveText(["Creating Reason check list",...titles.map((title)=>`Adding ${title}`)]);
+ await page.screenshot({path:test.info().outputPath("activity-heading-one-round.png")});
 });
 
 test("a heading the model is still writing names the calls it is writing",async({page,request})=>{

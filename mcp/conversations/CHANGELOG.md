@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.40.4 — 2026-11-30
+
+Local Claude Agent chat, 2026-11-30: the agent created a list, then five todos in it under a heading, and the chat showed two rows: "Creating Reason check list" and "Created 5 todos in the Reason check list". A heading started a row of its own, so the call before it stood apart.
+
+- One round of calls between two messages is one row again, as before headings. The heading labels that row, and calls outside it (before or after) are part of it: "Created 5 todos in the Reason check list · 6 done", which opens to the list call and the five todos.
+- When a round has more than one heading, the row shows the latest.
+
 ## 0.40.3 — 2026-11-30
 
 In 0.40.2, opening a run listed only the items ("Buy milk", "Call the bank"), which read as if the agent had written them. Each row now says what the call did to which item.

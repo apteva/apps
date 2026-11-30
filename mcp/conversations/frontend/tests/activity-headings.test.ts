@@ -10,12 +10,29 @@ const heading = (extra: Partial<TimelineHeading> = {}): TimelineHeading => ({
 });
 const groups = (items: ReturnType<typeof buildChatTimeline>) => items.flatMap(item => item.kind === "toolGroup" ? [item] : []);
 
-test("calls from the heading's own response join it, others form their own group", () => {
+test("one round of calls is one row under its heading, calls outside the heading included", () => {
   const tools = [call("a", 990, {requestId: "req-1"}), call("b", 1000, {requestId: "req-1"}), call("c", 1010, {requestId: "req-1"}), call("d", 9000, {requestId: "req-2"})];
   const out = groups(buildChatTimeline([], tools, 10_000, [], [heading({finishedAt: 5000, status: "done", result: "Rescheduled 3 todos"})]));
-  expect(out.map(group => group.tools.map(tool => tool.id))).toEqual([["a", "b", "c"], ["d"]]);
+  expect(out.map(group => group.tools.map(tool => tool.id))).toEqual([["a", "b", "c", "d"]]);
   expect(out[0]!.heading?.result).toBe("Rescheduled 3 todos");
-  expect(out[1]!.heading).toBeUndefined();
+});
+
+// Local 0.40.3: "Creating Reason check list" stood as its own row above
+// "Created 5 todos in the Reason check list", the heading over the todos.
+test("a call before the heading joins the heading's row", () => {
+  const tools = [call("list", 500, {requestId: "req-0", name: "todo_lists_create", reason: "Creating Reason check list"}),
+    ...["a", "b", "c", "d", "e"].map((id, i) => call(id, 1000 + i, {requestId: "req-1", name: "todo_todos_create"}))];
+  const out = groups(buildChatTimeline([], tools, 10_000, [], [heading({finishedAt: 5000, status: "done", result: "Created 5 todos in the Reason check list"})]));
+  expect(out).toHaveLength(1);
+  expect(out[0]!.tools.map(tool => tool.id)).toEqual(["list", "a", "b", "c", "d", "e"]);
+  expect(out[0]!.heading?.result).toBe("Created 5 todos in the Reason check list");
+});
+
+test("a message still ends the round", () => {
+  const message = {id: 1, role: "assistant", content: "Done.", created_at: new Date(2000).toISOString()} as any;
+  const tools = [call("a", 1000, {requestId: "req-1"}), call("b", 3000, {requestId: "req-2"})];
+  const out = groups(buildChatTimeline([message], tools, 10_000, [], [heading({finishedAt: 1500, status: "done", result: "Rescheduled 1 todo"})]));
+  expect(out.map(group => [group.tools.map(tool => tool.id), group.heading?.id])).toEqual([[["a"], "heading-1"], [["b"], undefined]]);
 });
 
 test("calls in later responses join a heading that is still open", () => {
@@ -47,12 +64,12 @@ test("a live heading claims only the calls it is being written with", () => {
   expect(headingForTool(call("b", 1000), [live])).toBeUndefined();
 });
 
-test("a new heading ends the previous group", () => {
+test("a round with two headings is one row under the latest", () => {
   const first = heading({finishedAt: undefined});
   const second = heading({id: "heading-2", requestId: "req-2", title: "Archiving 2 tasks", startedAt: 5000});
   const tools = [call("a", 1000, {requestId: "req-1"}), call("b", 1100, {requestId: "req-1"}), call("c", 5000, {requestId: "req-2"}), call("d", 5100, {requestId: "req-2"})];
   const out = groups(buildChatTimeline([], tools, 10_000, [], [first, second]));
-  expect(out.map(group => group.heading?.id)).toEqual(["heading-1", "heading-2"]);
+  expect(out.map(group => [group.tools.length, group.heading?.id])).toEqual([[4, "heading-2"]]);
 });
 
 test("without headings, grouping is unchanged", () => {
