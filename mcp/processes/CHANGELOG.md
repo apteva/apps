@@ -2,6 +2,11 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Delete event triggers; blocked runs aren't in progress (0.28.0)
+
+`trigger_status` archived deletes a trigger. Blocked runs are counted apart from
+runs in progress on the Assignments page. See `docs-release-0.28.0.md`.
+
 ## Required parameters can come from each run (0.27.2)
 
 Unscheduled assignments activate without values that each `start` or triggered

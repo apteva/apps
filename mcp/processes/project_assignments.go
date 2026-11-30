@@ -11,6 +11,7 @@ type projectAssignment struct {
 	ProcessVersion int                        `json:"process_version"`
 	RunCount       int                        `json:"run_count"`
 	OngoingCount   int                        `json:"ongoing_count"`
+	BlockedCount   int                        `json:"blocked_count"`
 	LastRunID      string                     `json:"last_run_id,omitempty"`
 	LastRunState   string                     `json:"last_run_state,omitempty"`
 	LastRunAt      string                     `json:"last_run_at,omitempty"`
@@ -35,7 +36,8 @@ func (a *App) projectAssignments(project string) (map[string]any, error) {
 	rows, e := a.db.Query(`SELECT x.id,x.process_id,x.revision,x.body_json,x.status,x.sync_pending,x.sync_error,x.next_run_at,x.scheduled_version,x.last_schedule_note,x.created_at,x.updated_at,
 		coalesce(json_extract(v.body_json,'$.name'),''),p.status,p.current_version,
 		(SELECT count(*) FROM process_runs r WHERE r.assignment_id=x.id),
-		(SELECT count(*) FROM process_runs r WHERE r.assignment_id=x.id AND r.state NOT IN ('completed','failed','cancelled')),
+		(SELECT count(*) FROM process_runs r WHERE r.assignment_id=x.id AND r.state NOT IN ('completed','failed','cancelled','blocked')),
+		(SELECT count(*) FROM process_runs r WHERE r.assignment_id=x.id AND r.state='blocked'),
 		coalesce((SELECT r.id||char(31)||r.state||char(31)||r.created_at FROM process_runs r WHERE r.assignment_id=x.id ORDER BY r.created_at DESC,r.id DESC LIMIT 1),'')
 		FROM process_assignments x JOIN processes p ON p.id=x.process_id
 		JOIN process_versions v ON v.process_id=p.id AND v.version=p.current_version
@@ -48,7 +50,7 @@ func (a *App) projectAssignments(project string) (map[string]any, error) {
 	for rows.Next() {
 		var y projectAssignment
 		var last string
-		x, e := scanAssignment(multiScanner{rows, []any{&y.ProcessName, &y.ProcessStatus, &y.ProcessVersion, &y.RunCount, &y.OngoingCount, &last}})
+		x, e := scanAssignment(multiScanner{rows, []any{&y.ProcessName, &y.ProcessStatus, &y.ProcessVersion, &y.RunCount, &y.OngoingCount, &y.BlockedCount, &last}})
 		if e != nil {
 			return nil, e
 		}

@@ -565,6 +565,7 @@ test("project Assignments tab lists assignments and opens their runs", async () 
     if (String(url).split("?")[0].endsWith("/processes/assignments"))
       return Response.json({ assignments: [
         { id: "a1", process_id: "p", name: "Monday digest", owner_agent_id: 7, status: "active", process_name: "Weekly review", process_status: "active", process_version: 4, run_count: 3, ongoing_count: 1, last_run_id: "r1", last_run_state: "running", last_run_at: "2026-09-23T10:00:00Z", parameters: {}, revision: 1, procedure_version: 1, follow_latest: true, sync_pending: false, sync_error: "" },
+        { id: "a2", process_id: "p2", name: "Daily Patreon analytics", owner_agent_id: 8, status: "archived", process_name: "Patreon pass", process_status: "active", process_version: 10, run_count: 9, ongoing_count: 0, blocked_count: 1, last_run_id: "r9", last_run_state: "blocked", last_run_at: "2026-11-30T18:00:00Z", parameters: {}, revision: 3, procedure_version: 10, follow_latest: true, sync_pending: false, sync_error: "" },
       ] });
     return read(url as string, init);
   }) as typeof fetch;
@@ -572,6 +573,19 @@ test("project Assignments tab lists assignments and opens their runs", async () 
   expect(document.querySelector('table[aria-label="Project assignments"]')?.textContent).toContain("Monday digest");
   expect(document.body.textContent).toContain("1 in progress");
   expect(document.querySelector('table[aria-label="Project assignments"]')?.textContent).toContain("v4 latest");
+  // An archived assignment's blocked run is not work in progress.
+  expect(document.querySelector('table[aria-label="Project assignments"]')?.textContent).not.toContain("Daily Patreon analytics");
+  expect([...document.querySelectorAll(".stat")].find((x) => x.textContent?.includes("Runs in progress"))?.querySelector("strong")?.textContent).toBe("1");
+  const statusFilter = document.querySelector<HTMLSelectElement>('[aria-label="Filter assignment status"]')!;
+  await act(async () => {
+    statusFilter.value = "archived";
+    statusFilter.dispatchEvent(new window.Event("change", { bubbles: true }) as unknown as Event);
+  });
+  expect(document.querySelector('table[aria-label="Project assignments"]')?.textContent).toContain("1 blocked");
+  await act(async () => {
+    statusFilter.value = "active";
+    statusFilter.dispatchEvent(new window.Event("change", { bubbles: true }) as unknown as Event);
+  });
   await click("Monday digest");
   const runsQuery = requests.filter((u) => u.includes("/processes/runs?")).at(-1)!;
   expect(runsQuery).toContain("process_id=p");

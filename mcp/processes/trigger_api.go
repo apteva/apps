@@ -16,7 +16,7 @@ func triggerSchema() map[string]any {
 	})
 }
 func (a *App) triggerTools() []sdk.Tool {
-	names := []string{"trigger_sources", "triggers", "trigger_get", "trigger_create", "trigger_update", "trigger_activate", "trigger_pause", "trigger_preview", "trigger_test_run", "trigger_events", "trigger_event_retry"}
+	names := []string{"trigger_sources", "triggers", "trigger_get", "trigger_create", "trigger_update", "trigger_activate", "trigger_pause", "trigger_archive", "trigger_preview", "trigger_test_run", "trigger_events", "trigger_event_retry"}
 	out := []sdk.Tool{}
 	for _, name := range names {
 		name := name
@@ -43,7 +43,7 @@ func (a *App) triggerTools() []sdk.Tool {
 			props["trigger"] = triggerSchema()
 			required = append(required, "trigger")
 		}
-		if name == "trigger_update" || name == "trigger_activate" || name == "trigger_pause" {
+		if name == "trigger_update" || name == "trigger_activate" || name == "trigger_pause" || name == "trigger_archive" {
 			props["expected_revision"] = map[string]any{"type": "integer", "minimum": 1}
 			required = append(required, "expected_revision")
 		}
@@ -65,6 +65,9 @@ func (a *App) triggerTools() []sdk.Tool {
 		}
 		if name == "trigger_preview" {
 			description = "Preview filters and mapped parameters without creating a run."
+		}
+		if name == "trigger_archive" {
+			description = "Delete an event trigger: its listener stops for good and it leaves trigger lists. Runs it already started and its event history are kept. Cannot be undone; create a new trigger to listen again."
 		}
 		if name == "trigger_test_run" {
 			description = "Explicitly start real work from a sample event. Requires an active assignment; use preview first. Reuse the idempotency key on retries."
@@ -110,12 +113,21 @@ func (a *App) executeTrigger(project, action string, args map[string]any) (any, 
 		return nil, e
 	}
 	switch action {
+	case "trigger_get", "trigger_events":
+	default:
+		if t.Status == "archived" && action != "trigger_archive" {
+			return nil, errors.New("trigger is archived; create a new trigger instead")
+		}
+	}
+	switch action {
 	case "trigger_get":
 		return t, nil
-	case "trigger_activate", "trigger_pause":
+	case "trigger_activate", "trigger_pause", "trigger_archive":
 		status := "paused"
 		if action == "trigger_activate" {
 			status = "active"
+		} else if action == "trigger_archive" {
+			status = "archived"
 		}
 		return a.setTriggerStatus(project, process, id, status, number(args, "expected_revision"))
 	case "trigger_events":

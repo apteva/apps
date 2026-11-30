@@ -13,6 +13,7 @@ export type ProjectAssignment = Assignment & {
   process_version: number;
   run_count: number;
   ongoing_count: number;
+  blocked_count?: number;
   last_run_id?: string;
   last_run_state?: string;
   last_run_at?: string;
@@ -158,6 +159,7 @@ export default function ProjectAssignments({ api, live, ownerName, cadence, date
                   <td>
                     {x.run_count}
                     {x.ongoing_count > 0 && <div className="sub"><span className="run-live">{x.ongoing_count} in progress</span></div>}
+                    {(x.blocked_count || 0) > 0 && <div className="sub"><span className="run-live attention">{x.blocked_count} blocked</span></div>}
                   </td>
                   <td>
                     {x.last_run_id ? (

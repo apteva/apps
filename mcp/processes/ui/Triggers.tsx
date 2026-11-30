@@ -240,6 +240,24 @@ export default function Triggers({
                   >
                     Event history
                   </button>
+                  <button
+                    disabled={busy}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          `Delete trigger ${t.config.name}? Its listener stops for good; runs it started are kept.`,
+                        )
+                      )
+                        work(async () => {
+                          await api(`/triggers/${t.id}/archive`, "POST", {
+                            expected_revision: t.revision,
+                          });
+                          if (editing?.id === t.id) setEditing(null);
+                        });
+                    }}
+                  >
+                    Delete
+                  </button>
                 </div>
               </div>
             ))}

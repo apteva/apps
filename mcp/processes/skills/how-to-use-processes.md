@@ -46,6 +46,11 @@ To start an assignment when something happens in another app:
 4. `trigger_status` active (refused while a required parameter is unmapped),
    then check `sync_pending` is false.
 
+To remove a trigger, call `trigger_status` archived with its `expected_revision`.
+That deletes it: the listener stops for good and it leaves the lists, while runs
+it started and its event history are kept. Pausing only stops it for now and
+leaves it listed. To replace a trigger, archive the old one and create a new one.
+
 ## Editing
 
 Use `patch` with `expected_version` and only the changed fields; steps and

@@ -702,7 +702,7 @@ func (a *App) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if r.Method == "POST" {
 				switch parts[3] {
-				case "activate", "pause", "preview", "test_run", "event_retry":
+				case "activate", "pause", "archive", "preview", "test_run", "event_retry":
 					action = "trigger_" + parts[3]
 				}
 			}

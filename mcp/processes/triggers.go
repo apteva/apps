@@ -61,7 +61,7 @@ func (a *App) triggers(project, process, assignment string) ([]Trigger, error) {
 	if _, e := a.assignment(project, process, assignment); e != nil {
 		return nil, e
 	}
-	rows, e := a.db.Query(`SELECT `+triggerColumns+` FROM process_triggers WHERE project_id=? AND assignment_id=? ORDER BY created_at,id`, project, assignment)
+	rows, e := a.db.Query(`SELECT `+triggerColumns+` FROM process_triggers WHERE project_id=? AND assignment_id=? AND status<>'archived' ORDER BY created_at,id`, project, assignment)
 	if e != nil {
 		return nil, e
 	}
@@ -262,6 +262,9 @@ func (a *App) saveTrigger(project, process, assignment, id string, expected int,
 		if t.Revision != expected {
 			return Trigger{}, errConflict
 		}
+		if t.Status == "archived" {
+			return Trigger{}, errors.New("trigger is archived; create a new trigger instead")
+		}
 		if t.Status != "paused" {
 			return Trigger{}, errors.New("pause trigger before editing")
 		}
@@ -377,6 +380,10 @@ func (a *App) setTriggerStatus(project, process, id, status string, expected int
 	}
 	if t.Revision != expected {
 		return t, errConflict
+	}
+	// Archiving is final: the listener stops and the trigger leaves the lists.
+	if t.Status == "archived" && status != "archived" {
+		return t, errors.New("trigger is archived; create a new trigger instead")
 	}
 	if status == "active" {
 		p, e := a.get(project, process)

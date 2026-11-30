@@ -15,13 +15,13 @@ import (
 var mergedStatusTools = map[string]bool{
 	"activate": true, "pause": true, "draft": true, "archive": true,
 	"assignment_get": true, "assignment_activate": true, "assignment_pause": true, "assignment_archive": true,
-	"trigger_activate": true, "trigger_pause": true,
+	"trigger_activate": true, "trigger_pause": true, "trigger_archive": true,
 }
 
 var statusActions = map[string]map[string]string{
 	"status":            {"active": "activate", "paused": "pause", "draft": "draft", "archived": "archive"},
 	"assignment_status": {"active": "assignment_activate", "paused": "assignment_pause", "archived": "assignment_archive"},
-	"trigger_status":    {"active": "trigger_activate", "paused": "trigger_pause"},
+	"trigger_status":    {"active": "trigger_activate", "paused": "trigger_pause", "archived": "trigger_archive"},
 }
 
 // statusAction resolves a consolidated tool call to its internal action.
@@ -101,8 +101,8 @@ func consolidatedTools(a *App, tools []sdk.Tool) []sdk.Tool {
 		sdk.Tool{Name: "assignment_status", Description: "Change one assignment's status. active: only with explicit user authorization and only after the reviewed process is active. paused: stop its future runs. archived: retire it.",
 			InputSchema: object([]string{"process_id", "assignment_id", "status"}, map[string]any{"process_id": textField("Process ID"), "assignment_id": textField("Assignment ID"), "status": map[string]any{"type": "string", "enum": []string{"active", "paused", "archived"}}}),
 			HandlerCtx:  a.consolidatedHandler("assignment_status")},
-		sdk.Tool{Name: "trigger_status", Description: "Activate or pause an event trigger. Preview sample events before activating; check sync_pending before claiming the listener is live.",
-			InputSchema: object([]string{"process_id", "trigger_id", "status", "expected_revision"}, map[string]any{"process_id": textField("Process ID"), "trigger_id": textField("Trigger ID"), "status": map[string]any{"type": "string", "enum": []string{"active", "paused"}}, "expected_revision": revision}),
+		sdk.Tool{Name: "trigger_status", Description: "Activate, pause or delete an event trigger. Preview sample events before activating; check sync_pending before claiming the listener is live. archived deletes it: the listener stops for good and it leaves trigger lists; runs it started and its event history are kept. Cannot be undone.",
+			InputSchema: object([]string{"process_id", "trigger_id", "status", "expected_revision"}, map[string]any{"process_id": textField("Process ID"), "trigger_id": textField("Trigger ID"), "status": map[string]any{"type": "string", "enum": []string{"active", "paused", "archived"}}, "expected_revision": revision}),
 			HandlerCtx:  a.consolidatedHandler("trigger_status")},
 	)
 }

@@ -22,6 +22,8 @@ func TestProjectAssignmentsAndProcessFilteredRuns(t *testing.T) {
 	for _, r := range []struct{ id, process, assignment, state, at string }{
 		{"run-old", p.ID, x.ID, "completed", "2026-11-01T09:00:00Z"},
 		{"run-new", p.ID, x.ID, "running", "2026-11-02T09:00:00Z"},
+		{"run-waiting", p.ID, x.ID, "waiting", "2026-11-01T10:00:00Z"},
+		{"run-blocked", p.ID, x.ID, "blocked", "2026-11-01T11:00:00Z"},
 		{"run-other", other.ID, "", "completed", "2026-11-03T09:00:00Z"},
 	} {
 		if _, err = a.db.Exec(`INSERT INTO process_runs(id,process_id,version,kind,request_key,created_at,backend,state,assignment_id,assignment_json,overrides_json) VALUES(?,?,1,'manual',?,?,'agent',?,?,'{}','{}')`, r.id, r.process, r.id, r.at, r.state, r.assignment); err != nil {
@@ -51,7 +53,8 @@ func TestProjectAssignmentsAndProcessFilteredRuns(t *testing.T) {
 			got = y
 		}
 	}
-	if got.ID != x.ID || got.Name != "Daily digest" || got.ProcessName != p.Name || got.ProcessVersion != p.Version || got.RunCount != 2 || got.OngoingCount != 1 || got.LastRunID != "run-new" || got.LastRunState != "running" {
+	// A blocked run waits on someone: counted apart from work in progress.
+	if got.ID != x.ID || got.Name != "Daily digest" || got.ProcessName != p.Name || got.ProcessVersion != p.Version || got.RunCount != 4 || got.OngoingCount != 2 || got.BlockedCount != 1 || got.LastRunID != "run-new" || got.LastRunState != "running" {
 		t.Fatalf("assignment summary: %+v", got)
 	}
 	if len(got.Triggers) != 1 || got.Triggers[0].Name != "Inbound email" || got.Triggers[0].Topic != "conversation.message.received" || got.Triggers[0].SourceInstallID != 48 || got.Triggers[0].Status != "active" || !got.Triggers[0].SubscriptionEnabled {

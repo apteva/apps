@@ -79,7 +79,7 @@ func (a *App) overviewAssignments(project string, live []overviewItem) ([]overvi
 		y := overviewAssignment{
 			ID: x.ID, ProcessID: x.ProcessID, ProcessName: x.ProcessName, Name: x.Name,
 			AgentID: x.OwnerAgentID, Schedule: x.Schedule, NextRunAt: x.NextRunAt,
-			Triggers: x.Triggers, OngoingCount: x.OngoingCount,
+			Triggers: x.Triggers, OngoingCount: x.OngoingCount + x.BlockedCount,
 			LastRunID: x.LastRunID, LastRunState: x.LastRunState, LastRunAt: x.LastRunAt,
 			Start: assignmentStart(x.Schedule, x.Triggers),
 		}
