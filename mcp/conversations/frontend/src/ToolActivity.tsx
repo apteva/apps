@@ -186,6 +186,7 @@ export function ChatToolActivity({
     : "";
   const allSucceeded = tools.every((tool) => visualState(tool) === "done");
   const remainingCount = heading ? 0 : tools.length - 1;
+  const reasonGroups = grouped && expanded ? groupToolsByReason(tools) : [];
   const resolvedDetailsId = detailsId || `chat-tool-details-${tools[0]!.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
   const accessibleSummary = `${title}, ${focusReason}, ${status.text}${waitingForModel ? `, ${waitingLabel || t("chat.thinkingLabel")}` : ""}`;
 
@@ -226,12 +227,6 @@ export function ChatToolActivity({
               <span className="shrink-0 text-[11px] font-medium text-text-muted sm:text-xs">+{remainingCount}</span>
             )}
           </span>
-          {heading && !visibleFailure && (
-            <span className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] font-medium sm:text-xs ${headingFailed ? "chat-tool-failed-text" : "text-text-muted"}`} data-heading-status>
-              {headingFailed && <FailureIcon />}
-              <span>{status.state === "done" ? t("chat.panel.toolsDoneCount", { count: tools.length }) : status.text}</span>
-            </span>
-          )}
           {visibleFailure ? (
             <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[10px] font-medium uppercase tracking-wide chat-tool-failed-text sm:text-[11px]">
               <FailureIcon />
@@ -248,6 +243,13 @@ export function ChatToolActivity({
           ) : null}
         </span>
         <span className="inline-flex shrink-0 items-center gap-2">
+          {/* The count sits apart from the heading so it never reads as part of the result. */}
+          {heading && !visibleFailure && (
+            <span className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] font-medium tabular-nums sm:text-xs ${headingFailed ? "chat-tool-failed-text" : "text-text-muted"}`} data-heading-status>
+              {headingFailed && <FailureIcon />}
+              <span>{status.state === "done" ? t("chat.panel.toolsDoneCount", { count: tools.length }) : status.text}</span>
+            </span>
+          )}
           {focusSize && <span className="text-[11px] tabular-nums text-text-dim" data-tool-arg-size>{focusSize}</span>}
           {duration && <span className="text-[11px] tabular-nums text-text-dim" title={t("tool.executionTime")}>{duration}</span>}
           {grouped && <ChevronIcon expanded={expanded} />}
@@ -255,9 +257,15 @@ export function ChatToolActivity({
       </button>
       {grouped && expanded && (
         <div id={resolvedDetailsId} className="mt-1 grid min-w-0 sm:pl-9">
-          {groupToolsByReason(tools).flatMap((group) => group.tools.length < REASON_GROUP_MIN
-            ? group.tools.map((tool) => <ToolCallRow key={tool.id} tool={tool} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />)
-            : [<ReasonGroupRow key={group.key} group={group} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />])}
+          {reasonGroups.length === 1
+            // One reason for every call: the row above already names it, so
+            // list the items instead of a second row that repeats it.
+            ? tools.map((tool) => tool.subject
+              ? <SubjectRow key={tool.id} tool={tool} underSummary />
+              : <ToolCallRow key={tool.id} tool={tool} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />)
+            : reasonGroups.flatMap((group) => group.tools.length < REASON_GROUP_MIN
+              ? group.tools.map((tool) => <ToolCallRow key={tool.id} tool={tool} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />)
+              : [<ReasonGroupRow key={group.key} group={group} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />])}
         </div>
       )}
     </section>
@@ -396,13 +404,21 @@ function ReasonGroupRow({
       {open && (
         <div className="grid min-w-0 pb-1 pl-9">
           {group.tools.map((tool) => tool.subject
-            ? <div key={tool.id} className="flex min-w-0 items-center gap-2 py-0.5 text-xs text-text-muted" data-tool-subject>
-                <span className="min-w-0 truncate">{tool.subject}</span>
-                {visualState(tool) === "failed" && <span className="inline-flex shrink-0 chat-tool-failed-text"><FailureIcon /></span>}
-              </div>
+            ? <SubjectRow key={tool.id} tool={tool} />
             : <ToolCallRow key={tool.id} tool={tool} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />)}
         </div>
       )}
+    </div>
+  );
+}
+
+// One item a call acted on ("Pay rent"), listed under the row naming the run.
+function SubjectRow({ tool, underSummary = false }: { tool: ToolActivity; underSummary?: boolean }) {
+  // Under the summary row, start where its text starts (after its padding and icon).
+  return (
+    <div className={`flex min-w-0 items-center gap-2 py-0.5 text-xs text-text-muted ${underSummary ? "sm:pl-1.5" : ""}`} data-tool-subject>
+      <span className="min-w-0 truncate">{tool.subject}</span>
+      {visualState(tool) === "failed" && <span className="inline-flex shrink-0 chat-tool-failed-text"><FailureIcon /></span>}
     </div>
   );
 }

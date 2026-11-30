@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.40.2 — 2026-11-30
+
+Local Claude Agent chat, 2026-11-30: "Created 8 todos in the Test list: 3 due Dec 1, 3 due Dec 2, 2 due Dec 3 8 done" opened to a second row "Creating todo 8" that said the same thing again. The eight todos were indented under that row, two steps in.
+
+- When every call in a row has the same reason, opening the row lists the items it acted on directly ("Buy milk", "Call the bank", ...), one step in, lined up with the row's text. There is no second row repeating the heading. This also applies to rows without a heading ("Moving to today +4"). Calls with different reasons still fold by reason as before.
+- A heading's count ("8 done", "7 running") now sits on the right next to the chevron, so it no longer reads as part of the result.
+
 ## 0.40.1 — 2026-11-30
 
 Local Claude Agent, main-routed chat, 2026-11-30: "Delete all todos" asked for approval, the operator approved, and Sonnet deleted 16 todos under a heading "Deleting 16 open todos". The chat showed the acknowledgement and the final message, but no tool rows and no heading. The verdict reaches main as an app event, not a chat message, so main's calls after it had no response in the conversation and were dropped. This has been so since main routing; the heading made it visible.

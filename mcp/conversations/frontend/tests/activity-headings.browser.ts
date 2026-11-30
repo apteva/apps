@@ -48,6 +48,38 @@ for (const host of ["dashboard","external"]) {
  });
 }
 
+// Local 0.40.1: "Created 8 todos…" opened to a second row "Creating todo 8"
+// that repeated it, with the todos indented under that. One reason lists the
+// items directly, and the count stays apart from the result.
+test("a heading over calls with one reason opens to the items",async({page,request})=>{
+ await request.post("/reset");await page.goto("/?host=dashboard");
+ await expect(page.getByTitle("Live")).toBeVisible();
+ const chat="chat-operator";
+ const t0=Date.now()-60_000;
+ const at=(ms:number)=>new Date(t0+ms).toISOString();
+ const titles=["Buy milk","Call the bank","Renew passport","Book dentist"];
+ await request.post("/emit",{data:{chat_id:chat,activity_heading:{id:9,chat_id:chat,agent_id:41,thread_id:chat,call_id:"act-create",request_id:"req-c",
+  title:"Creating 4 todos in the Test list",result:"Created 4 todos in the Test list: 2 due Dec 1, 2 due Dec 2",status:"done",started_at:at(0),ended_at:at(900),revision:2}}});
+ for (let i=0;i<4;i++) await request.post("/emit",{data:{chat_id:chat,tool_activity:{id:900+i,chat_id:chat,agent_id:41,thread_id:chat,call_id:`create-${i}`,request_id:"req-c",
+  name:"todo_todos_create",reason:"Creating todo",status:"completed",started_at:at(10+i),ended_at:at(500+i),subject:titles[i],revision:2}}});
+ const row=page.locator(".chat-tool-activity").first();
+ await expect(row.locator(".chat-tool-copy").first()).toHaveText("Created 4 todos in the Test list: 2 due Dec 1, 2 due Dec 2");
+ const summary=row.getByRole("button").first();
+ const status=row.locator("[data-heading-status]");
+ await expect(status).toHaveText("4 done");
+ const [box,statusBox,copyBox]=await Promise.all([summary.boundingBox(),status.boundingBox(),row.locator(".chat-tool-copy").first().boundingBox()]);
+ expect(statusBox!.x).toBeGreaterThan(copyBox!.x+copyBox!.width);
+ expect(box!.x+box!.width-(statusBox!.x+statusBox!.width)).toBeLessThan(48);
+ await summary.click();
+ await expect(row.locator("[data-reason-group]")).toHaveCount(0);
+ const items=row.locator("[data-tool-subject]");
+ await expect(items).toHaveText(titles);
+ // The items sit one step in, under the heading's text.
+ const itemBox=await items.first().locator("span").first().boundingBox();
+ expect(Math.abs(itemBox!.x-copyBox!.x)).toBeLessThan(2);
+ await page.screenshot({path:test.info().outputPath("activity-heading-one-reason.png")});
+});
+
 test("a heading the model is still writing names the calls it is writing",async({page,request})=>{
  await request.post("/reset");await page.goto("/?host=dashboard");
  await expect(page.getByTitle("Live")).toBeVisible();
