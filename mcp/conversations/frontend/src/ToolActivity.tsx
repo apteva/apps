@@ -258,11 +258,9 @@ export function ChatToolActivity({
       {grouped && expanded && (
         <div id={resolvedDetailsId} className="mt-1 grid min-w-0 sm:pl-9">
           {reasonGroups.length === 1
-            // One reason for every call: the row above already names it, so
-            // list the items instead of a second row that repeats it.
-            ? tools.map((tool) => tool.subject
-              ? <SubjectRow key={tool.id} tool={tool} underSummary />
-              : <ToolCallRow key={tool.id} tool={tool} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />)
+            // One reason for every call: no second row repeating the one
+            // above; each call says what it did to which item.
+            ? tools.map((tool) => <ToolCallRow key={tool.id} tool={tool} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />)
             : reasonGroups.flatMap((group) => group.tools.length < REASON_GROUP_MIN
               ? group.tools.map((tool) => <ToolCallRow key={tool.id} tool={tool} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />)
               : [<ReasonGroupRow key={group.key} group={group} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />])}
@@ -323,6 +321,8 @@ function ToolCallRow({
   const duration = showDuration || tool.name === COMPACTION_ACTIVITY ? durationLabel(toolDurationMs(tool, now)) : "";
   const stateText = stateLabel(tool, t);
   const reason = reasonLabel(tool, t);
+  // A reason that already names the item ("Creating todo Buy milk") needs no "· Buy milk".
+  const showSubject = Boolean(tool.subject) && !reason.toLowerCase().includes(tool.subject!.trim().toLowerCase());
   return (
     <div
       title={tool.name === COMPACTION_ACTIVITY ? reasonTitle(tool, t) : undefined}
@@ -336,7 +336,7 @@ function ToolCallRow({
         state === "preparing" || state === "running" ? "chat-tool-copy-running" : ""
       }`}>
         {reason}
-        {tool.subject && <span className="font-normal text-text-muted" data-tool-subject> · {tool.subject}</span>}
+        {showSubject && <span className="font-normal text-text-muted" data-tool-subject> · {tool.subject}</span>}
       </span>
       <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[10px] font-medium uppercase tracking-wide sm:text-[11px]">
         {showCompletion && state === "done" && (
@@ -413,10 +413,9 @@ function ReasonGroupRow({
 }
 
 // One item a call acted on ("Pay rent"), listed under the row naming the run.
-function SubjectRow({ tool, underSummary = false }: { tool: ToolActivity; underSummary?: boolean }) {
-  // Under the summary row, start where its text starts (after its padding and icon).
+function SubjectRow({ tool }: { tool: ToolActivity }) {
   return (
-    <div className={`flex min-w-0 items-center gap-2 py-0.5 text-xs text-text-muted ${underSummary ? "sm:pl-1.5" : ""}`} data-tool-subject>
+    <div className="flex min-w-0 items-center gap-2 py-0.5 text-xs text-text-muted" data-tool-subject>
       <span className="min-w-0 truncate">{tool.subject}</span>
       {visualState(tool) === "failed" && <span className="inline-flex shrink-0 chat-tool-failed-text"><FailureIcon /></span>}
     </div>

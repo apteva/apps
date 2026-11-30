@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.40.3 — 2026-11-30
+
+In 0.40.2, opening a run listed only the items ("Buy milk", "Call the bank"), which read as if the agent had written them. Each row now says what the call did to which item.
+
+- A run whose calls all share one reason opens to one row per call: the agent's reason, then the item taken from the call's result ("Creating todo · Buy milk"). There is still no second row repeating the heading.
+- When the reason already names the item ("Creating todo Buy milk", as Core's newer reason rule asks), the item is not repeated after it.
+
 ## 0.40.2 — 2026-11-30
 
 Local Claude Agent chat, 2026-11-30: "Created 8 todos in the Test list: 3 due Dec 1, 3 due Dec 2, 2 due Dec 3 8 done" opened to a second row "Creating todo 8" that said the same thing again. The eight todos were indented under that row, two steps in.
