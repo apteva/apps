@@ -65,6 +65,7 @@ Do not invoke the `scenario` Go build tag directly.
 | Queue and steer | Three steers sent at different points land in the running todo task; two queued follow-ups (one edited) run afterwards, each in its own turn; a removed destructive one never runs; Todo data and transcript both show all work done |
 | Bound approval | Approval/verdict remain in the originating chat |
 | Ownership | Unchanged main/chat profiles, no mutation/delegation attempts, history recall and restart/resume |
+| New chat named | An untitled chat answered by main and one answered by its chat thread are each named after their topic by the agent; a name the person set survives a change of topic |
 
 The image scenario declares Storage copying in `setup.app.config`, enables the
 optional Storage binding, and installs Tickets via `setup.apps` with the same
@@ -679,3 +680,26 @@ The tests found three bugs before release:
 - The subject lookup read the database outside the ingest transaction. With the store's single connection, that deadlocked every tool result.
 - The stream parser never kept `title` values, so the live title never showed.
 - Main's heading without `conversation_id` was rejected, although the schema said it went to the conversation main answers. Sonnet answering as main hit this on its first run: the start failed, so it had no heading to finish.
+
+## Naming new conversations (0.41.0)
+
+```sh
+GOWORK=off go test -run 'WhoNamed|NamesIts|NamesThe|UpdateRefuses|UnnamedConversation|TitleSourceBackfill|UpdateTool' .
+bun test frontend/tests/activity-headings.test.ts
+GOWORK=off apteva test --tier 3 --provider openai-codex --model gpt-6.2-sol scenarios/36-new-chat-named.yaml
+```
+
+The Go tests cover:
+- the source recorded at creation: an untitled chat (or one titled "Chat") is `default`, a chat the person titled is `operator`, an agent topic or app conversation is `fixed`;
+- a chat thread naming its conversation, tidying the title, a repeat being a no-op, renaming its own name, and a person's rename making the name final;
+- main naming the conversation it answers, with or without `conversation_id`, and refused elsewhere;
+- refusals: missing, blank, placeholder and over-long titles; a worker; another conversation; a room participant; a public chat; a chat the person named; an agent topic;
+- the "no name yet" line on the lead's messages only, not on soft breaks or public chats, and gone once named;
+- migration 023's backfill;
+- the tool loaded with the others, preloaded in chat threads and taught in the skill.
+
+The TS test hides the call from the transcript.
+
+Scenario 36 starts two chats without a title. Main answers the first ("a long weekend in Lisbon…") and a chat thread the second ("renovating my kitchen… wall tiles"). Each must be named by the agent, within a minute of its reply, with a short name containing its topic word. Then the person renames the second "My kitchen" and asks about houseplants; the name must stay "My kitchen".
+
+Sonnet runs through the Claude subscription recipe above, on a copy with `model_override: {provider: claude-subscription, model: sonnet}`.

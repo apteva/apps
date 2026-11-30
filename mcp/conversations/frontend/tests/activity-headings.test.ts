@@ -94,6 +94,12 @@ test("the heading tool is never drawn as a call row", () => {
   expect(isVisibleChatTool("todo_update")).toBe(true);
 });
 
+test("naming the conversation is never drawn as a call row", () => {
+  expect(isVisibleChatTool("conversations_update")).toBe(false);
+  expect(isVisibleChatTool("conversations-ab12_conversations_update")).toBe(false);
+  expect(isVisibleChatTool("todo_todos_update")).toBe(true);
+});
+
 test("stored rows map to timeline calls and headings", () => {
   const tool = toChatToolActivity({id: 9, chat_id: "chat-1", agent_id: 41, thread_id: "chat-1", call_id: "c9", request_id: "req-1", subject: "Pay rent", name: "todo_update", reason: "Moving to today", status: "completed", started_at: new Date(1000).toISOString(), ended_at: new Date(1500).toISOString(), revision: 2} as any);
   expect(tool.requestId).toBe("req-1");

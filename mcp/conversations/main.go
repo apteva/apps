@@ -305,6 +305,14 @@ func (a *App) MCPTools() []sdk.Tool {
 			HandlerCtx: a.toolAlert,
 		},
 		{
+			// Loaded with the other conversation tools: main must find it
+			// when an unnamed conversation's message names it.
+			Name:        updateToolName,
+			Description: updateToolDescription,
+			InputSchema: updateToolSchema(),
+			HandlerCtx:  a.toolUpdate,
+		},
+		{
 			Name: "create",
 			Meta: loadWhenNamed,
 			Description: "Main-thread conversation management only. Reuse the originating conversation or search existing work topics first. " +

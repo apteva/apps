@@ -100,6 +100,7 @@ var conversationThreadTools = []string{
 	"send", "spawn", "pace",
 	"conversations_send", "conversations_history", "conversations_activity",
 	"conversations_request_approval", "conversations_keep_thread",
+	"conversations_update",
 }
 
 // conversationThreadDirective is the suffix core appends to the agent's

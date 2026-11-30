@@ -47,6 +47,9 @@ type Conversation struct {
 	OwnerUserID int64     `json:"owner_user_id,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
+	// TitleSource is who named it: default, agent, operator or fixed
+	// (migration 023). Agents may rename only default and agent titles.
+	TitleSource string `json:"title_source,omitempty"`
 }
 
 // Component mirrors the typed cards the dashboard renders (approval-card,
@@ -65,12 +68,12 @@ type Component struct {
 type Message struct {
 	// Only trusted tool handlers set this. Provider call IDs can be reused;
 	// the store scopes automatic retry identity to the input and payload.
-	toolCallID     string
+	toolCallID string
 	// generatedBy is the model that produced an agent message. It is stored
 	// in its own column, outside the retry fingerprint: a retried send must
 	// not become "a different request" because a later call used another
 	// model.
-	generatedBy *ModelUse
+	generatedBy    *ModelUse
 	Revision       int64          `json:"revision,omitempty"`
 	ID             int64          `json:"id"`
 	ConversationID string         `json:"conversation_id"`
@@ -97,8 +100,8 @@ type Message struct {
 	QueuePosition  int64          `json:"queue_position,omitempty"`
 	// PlacedAfter is set when a queued message is released or steered: the
 	// message belongs right after this id in the transcript, not at its own.
-	PlacedAfter int64 `json:"placed_after,omitempty"`
-	CreatedAt      time.Time      `json:"created_at"`
+	PlacedAfter int64     `json:"placed_after,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 type Attachment struct {
@@ -147,7 +150,21 @@ type CreateConversationInput struct {
 	// agents without a project (the Apteva Helper), whose main thread is not
 	// a chat thread.
 	NoMainRouting bool
+	// TitleSource records who named it (see migration 023). Left empty, it
+	// is derived from the title and origin.
+	TitleSource string
 }
+
+// Title sources (migration 023). An agent may rename only the first two.
+const (
+	titleSourceDefault  = "default"
+	titleSourceAgent    = "agent"
+	titleSourceOperator = "operator"
+	titleSourceFixed    = "fixed"
+)
+
+// defaultConversationTitle names a conversation nobody has named yet.
+const defaultConversationTitle = "Chat"
 
 func (s *store) CreateConversation(in CreateConversationInput) (*Conversation, error) {
 	in.ProjectID = strings.TrimSpace(in.ProjectID)
@@ -160,8 +177,19 @@ func (s *store) CreateConversation(in CreateConversationInput) (*Conversation, e
 	if in.Origin == "" {
 		in.Origin = "web"
 	}
+	in.Title = strings.TrimSpace(in.Title)
+	if in.TitleSource == "" {
+		switch {
+		case in.Origin != "agent" && (in.Title == "" || in.Title == defaultConversationTitle):
+			in.TitleSource = titleSourceDefault
+		case in.Origin == "web":
+			in.TitleSource = titleSourceOperator
+		default:
+			in.TitleSource = titleSourceFixed
+		}
+	}
 	if in.Title == "" {
-		in.Title = "Chat"
+		in.Title = defaultConversationTitle
 	}
 	if in.Audience == "" {
 		in.Audience = "operator"
@@ -220,7 +248,7 @@ func (s *store) CreateConversation(in CreateConversationInput) (*Conversation, e
 
 func insertConversationTx(tx *sql.Tx, in CreateConversationInput) (string, error) {
 	id := newConversationID()
-	_, err := tx.Exec(`INSERT INTO conversations(id,project_id,lead_agent_id,title,kind,origin,conversation_key,audience,directive,owner_user_id,main_routing) VALUES(?,?,?,?,'direct',?,?,?,?,?,?)`, id, in.ProjectID, in.LeadAgentID, in.Title, in.Origin, in.ConversationKey, in.Audience, in.Directive, in.OwnerUserID, boolToInt(!in.NoMainRouting))
+	_, err := tx.Exec(`INSERT INTO conversations(id,project_id,lead_agent_id,title,kind,origin,conversation_key,audience,directive,owner_user_id,main_routing,title_source) VALUES(?,?,?,?,'direct',?,?,?,?,?,?,?)`, id, in.ProjectID, in.LeadAgentID, in.Title, in.Origin, in.ConversationKey, in.Audience, in.Directive, in.OwnerUserID, boolToInt(!in.NoMainRouting), in.TitleSource)
 	if err != nil {
 		return "", err
 	}
@@ -260,13 +288,13 @@ func insertConversationTx(tx *sql.Tx, in CreateConversationInput) (string, error
 	return id, nil
 }
 
-const conversationCols = `id, project_id, lead_agent_id, title, kind, origin, conversation_key, audience, directive, thread_id, owner_user_id, created_at, updated_at`
+const conversationCols = `id, project_id, lead_agent_id, title, kind, origin, conversation_key, audience, directive, thread_id, owner_user_id, created_at, updated_at, title_source`
 
 func scanConversation(row interface{ Scan(...any) error }) (*Conversation, error) {
 	var c Conversation
 	var created, updated string
 	if err := row.Scan(&c.ID, &c.ProjectID, &c.LeadAgentID, &c.Title, &c.Kind, &c.Origin,
-		&c.ConversationKey, &c.Audience, &c.Directive, &c.ThreadID, &c.OwnerUserID, &created, &updated); err != nil {
+		&c.ConversationKey, &c.Audience, &c.Directive, &c.ThreadID, &c.OwnerUserID, &created, &updated, &c.TitleSource); err != nil {
 		return nil, err
 	}
 	c.CreatedAt, _ = parseSQLiteTime(created)
@@ -558,12 +586,14 @@ func (s *store) getConversationAny(id string) (*Conversation, error) {
 		`SELECT `+conversationCols+` FROM conversations WHERE id = ?`, id))
 }
 
+// UpdateConversationTitle is a person renaming the conversation: from then
+// on its agents never rename it.
 func (s *store) UpdateConversationTitle(id, title string) (*Conversation, error) {
 	if len([]rune(title)) > 120 {
 		return nil, fmt.Errorf("title is too long")
 	}
 	res, err := s.db.Exec(`
-		UPDATE conversations SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND archived_at IS NULL`,
+		UPDATE conversations SET title = ?, title_source = 'operator', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND archived_at IS NULL`,
 		title, id)
 	if err != nil {
 		return nil, err
@@ -572,6 +602,26 @@ func (s *store) UpdateConversationTitle(id, title string) (*Conversation, error)
 		return nil, fmt.Errorf("conversation not found")
 	}
 	return s.getConversationAny(id)
+}
+
+// RenameByAgent sets a title the lead agent chose, only while nobody else
+// named the conversation. The source check is in the UPDATE itself, so a
+// person renaming it at the same moment always wins. renamed is false, with
+// the conversation as it is, when the title was not the agent's to change.
+func (s *store) RenameByAgent(id, title string) (conv *Conversation, renamed bool, err error) {
+	res, err := s.db.Exec(`
+		UPDATE conversations SET title = ?, title_source = 'agent', updated_at = CURRENT_TIMESTAMP
+		WHERE id = ? AND archived_at IS NULL AND title_source IN ('default', 'agent') AND title <> ?`,
+		title, id, title)
+	if err != nil {
+		return nil, false, err
+	}
+	n, _ := res.RowsAffected()
+	conv, err = s.GetConversation(id)
+	if err != nil {
+		return nil, false, fmt.Errorf("conversation not found")
+	}
+	return conv, n > 0, nil
 }
 
 func (s *store) UpdateConversationDirective(id, directive string) (*Conversation, error) {

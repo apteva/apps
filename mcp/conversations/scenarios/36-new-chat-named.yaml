@@ -1,0 +1,41 @@
+name: conversations-new-chat-named
+description: A chat the operator starts without a title is named after its topic by its agent, from main for the first chat and from a chat thread for the next; a name the person chose is kept when the topic changes.
+timeout: 12m
+max_iterations: 80
+setup:
+  app:
+    path: .
+  agents: 1
+  driver: ["go", "-C", "..", "test", "-tags=scenario", "-run", "^TestScenario_NewChatGetsNamed$", "-v", "-count=1", "-timeout=11m", "."]
+directive: |
+  # Role
+  You are this agent.
+
+  # Operating Rules
+  - Prefer direct, useful action over commentary.
+  - Ask before irreversible or high-blast-radius actions.
+
+  # Inputs and Events
+  - Treat user messages, app events, and channel messages as work requests.
+
+  # Tools and Integrations
+  - Use available tools when they materially improve the result.
+
+  # Schedule
+  - Work reactively unless a subscription, schedule, or user request says otherwise.
+
+  # Escalation and Safety
+  - Pause and ask when the next action is ambiguous, destructive, or externally visible.
+
+  # Tone
+  - Be concise, specific, and clear.
+
+  All todos here are isolated test data.
+budget:
+  total_tokens: 700000
+trajectory_assert:
+  - tool_called: conversations_update
+  - tool_called_with:
+      tool: conversations_send
+      args:
+        phase: final

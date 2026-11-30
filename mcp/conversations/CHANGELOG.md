@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.41.0 — 2026-11-30
+
+Chats the operator starts were all called "Chat": agents had no way to name a conversation after creating it, and the sidebar filled up with identical rows. A new chat is now named after its topic by its agent, the way a Claude Code or Codex session is.
+
+- New agent tool `conversations_update`. Today it names the conversation the agent is answering: `title`, 2-6 words naming its topic ("Lisbon weekend trip"). Only the lead agent can use it, from the thread that answers the conversation (its chat thread, or main for the chat main answers). It is loaded with the other conversation tools and preloaded in chat threads.
+- Conversations record who named them (`title_source`, migration 023): `default` (still "Chat"), `agent`, `operator` or `fixed`. The agent may name a `default` chat and rename its own name when the topic changes. A name the person set in Details, an agent topic title (which the agent finds the conversation by) and a name from a channel or app are never changed: the call returns `renamed=false` with the reason. Existing conversations still called "Chat" can be named; every other existing name counts as the person's or fixed.
+- While a chat has no name, each message its lead agent receives there ends with one line asking it to name the chat once its topic is clear, in the same response as its reply. The line goes away once the chat is named.
+- The naming call does not show as a row in the chat; the new name shows in the sidebar and header.
+- Public chats keep their names.
+- New tier-3 scenario 36: two untitled chats, one answered by main and one by its chat thread, must each be named by the agent after their topic; a name the person sets must survive a change of topic.
+
 ## 0.40.4 — 2026-11-30
 
 Local Claude Agent chat, 2026-11-30: the agent created a list, then five todos in it under a heading, and the chat showed two rows: "Creating Reason check list" and "Created 5 todos in the Reason check list". A heading started a row of its own, so the call before it stood apart.

@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: conversations
 display_name: Conversations
-version: 0.40.4
+version: 0.41.0
 description: |
   One conversation system for dashboard chat and the inbox
   (approvals, reports, alerts, questions, and forms). Inbox items are messages — an
@@ -185,6 +185,7 @@ provides:
         for autonomous work. Refused in public conversations. Set severity explicitly to error
         for failures, warn for degradation, or info for advisories. Omission defaults to info.
         Args: conversation_id, text, severity?
+    - { name: update,           description: "Update the conversation you are answering. Today this names it: title, 2-6 words naming its topic (\"Lisbon weekend trip\"). Name a conversation still called Chat once its topic is clear, in the same response as your reply; rename it only when the topic has clearly changed. Only the lead agent, from the thread that answers the conversation. A name the person chose, an agent topic title and a channel name are never changed: the call returns renamed=false with the reason. Args: conversation_id?, title." }
     - { name: create,           description: "Main-thread conversation management only. Reuse the originating conversation or search existing work topics first. Create only when none fits, using a meaningful work title such as November content plan or Backup recovery. Avoid generic Reports, Alerts, or Approvals buckets. Conversation threads and generic workers do not create conversations. Args: title. Title-idempotent per agent." }
     - { name: list,             description: "Main-thread conversation management only. Use a known originating conversation_id directly; otherwise search for the work topic before creating a conversation. List conversations this agent participates in. Conversation threads already have their exact id; generic workers report to their parent. Args: limit?, query?." }
     - { name: history,          description: "Read a conversation transcript. Main may inspect a participating conversation; a conversation thread may read only its own exact conversation; generic workers are not granted this tool. Args: conversation_id, since_id?, limit?." }
@@ -337,22 +338,9 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: conversations/v0.40.4, entry: mcp/conversations }
+  source: { repo: github.com/apteva/apps, ref: conversations/v0.41.0, entry: mcp/conversations }
   port: 8080
   health_check: /health
-  artifacts:
-    linux-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.40.4/conversations-v0.40.4-linux-amd64.tar.gz
-      sha256: 14a9a21d2fcf766b3669c54e150c064e03198b5ce9fca8182407e6a071380604
-    linux-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.40.4/conversations-v0.40.4-linux-arm64.tar.gz
-      sha256: 5189a1ee2cc863ac5e2f633cdffd0ae0a3c5082be0ae7f7266017d7df1c79992
-    darwin-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.40.4/conversations-v0.40.4-darwin-arm64.tar.gz
-      sha256: b4f2264388bc3d164e8bc6d53eca8271fdcff2a461f6c8a7144a19cfe0ae9857
-    darwin-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.40.4/conversations-v0.40.4-darwin-amd64.tar.gz
-      sha256: e2e91b70c9f916d48f8a1726d524f9e9cdf140c6c044ab491151735e85665755
 
 db:
   driver: sqlite

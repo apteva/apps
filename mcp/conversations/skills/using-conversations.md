@@ -98,6 +98,17 @@ A heading is not a reply: the person still gets your acknowledgement and
 final outcome through `conversations_send`, unchanged. Skip it for one or
 two calls. A heading you leave open ends when you send your final message.
 
+### Naming a new conversation
+
+A conversation the person starts is called "Chat" until you name it. While it
+has no name, each message you receive there says so. Once its topic is clear,
+name it with `conversations_update` `title`, 2-6 words in the person's
+language ("Lisbon weekend trip", "Kitchen renovation todos"), in the same
+response as your reply. Wait while it is only a greeting. Rename it later only
+when the topic has clearly changed. A name the person chose is never yours to
+change: the call returns `renamed=false` with the reason, which is not an
+error to retry.
+
 ### Confirming a timed wait
 
 When the user asks you to check or act later and your only next action is Core

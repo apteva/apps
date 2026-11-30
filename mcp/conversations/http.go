@@ -1131,6 +1131,9 @@ func (a *App) agentEventPayloadWithFileRefs(conv *Conversation, msg *Message, ag
 		text += fmt.Sprintf("\nConversation: %s (%s). Addressed agent: %d. Other addressed agent ids: %v. Reply with conversations_send to this conversation.",
 			conv.Title, conv.ID, agentID, targets)
 	}
+	if messageIntent(msg) != messageIntentSoftBreak {
+		text += unnamedConversationNote(conv, agentID)
+	}
 	if len(msg.Attachments) == 0 {
 		return text
 	}

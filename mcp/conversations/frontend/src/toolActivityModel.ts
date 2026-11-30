@@ -263,6 +263,8 @@ export function isVisibleChatTool(name: string): boolean {
   if (["", "search_tools", "send", "pace", "done", "wait", "think"].includes(normalized)) return false;
   // An activity heading is drawn as the heading over its calls, not as a row.
   if (normalized === "conversations_activity" || normalized.endsWith("_conversations_activity")) return false;
+  // Naming the conversation shows as its new name in the sidebar and header.
+  if (normalized === "conversations_update" || normalized.endsWith("_conversations_update")) return false;
   // Approval requests are represented by the durable approval card. Showing
   // their internal tool activity as a second transcript row duplicates the
   // decision UI and exposes an implementation detail to the operator.
