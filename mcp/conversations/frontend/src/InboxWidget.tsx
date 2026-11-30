@@ -28,6 +28,18 @@ export interface HostProps extends ConversationLocalization {
   widgetId?: string;
   widgetSize?: "half" | "full";
   widgetSettings?: Record<string, unknown>;
+  /** From the dashboard: the projects this widget may show, with the colour
+   * each one has across the platform. A global widget gets every project. */
+  widgetContext?: { projects?: { id: string; name?: string; color?: string | null }[] };
+}
+
+const projectHexColor = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+
+/** The colour the platform gives a project, or "" when it has none. */
+export function inboxProjectColor(props: Pick<HostProps, "widgetContext">, projectId?: string): string {
+  if (!projectId) return "";
+  const color = props.widgetContext?.projects?.find(project => project.id === projectId)?.color?.trim() || "";
+  return projectHexColor.test(color) ? color : "";
 }
 
 import { useConversationAPI } from "./context";
@@ -219,6 +231,7 @@ function InboxRow({
   onChanged,
   projectId,
   projectName,
+  projectColor,
 }: {
   item: InboxItem;
   now: number;
@@ -226,6 +239,7 @@ function InboxRow({
   onChanged: () => void;
   projectId: string;
   projectName?: string;
+  projectColor?: string;
 }) {
   const { t, relativeTime, dateTime, statusLabel } = useConversationLocalization();
   const { apiPost } = useConversationAPI();
@@ -275,7 +289,15 @@ function InboxRow({
             {projectName && (
               <>
                 <span className="text-text-muted">·</span>
-                <span className="shrink-0 rounded border border-border px-1 py-0.5 text-[10px]">{projectName}</span>
+                <span
+                  className="inbox-widget-project inline-flex shrink-0 items-center gap-1 rounded border border-border px-1 py-0.5 text-[10px]"
+                  style={{ maxWidth: "40%" }}
+                  title={projectName}
+                  data-project-color={projectColor || undefined}
+                >
+                  {projectColor && <span aria-hidden="true" className="shrink-0 rounded-full" style={{ width: 6, height: 6, backgroundColor: projectColor }} />}
+                  <span className="min-w-0 truncate">{projectName}</span>
+                </span>
               </>
             )}
             {preview && (
@@ -439,6 +461,7 @@ export default function InboxWidget(props: HostProps) {
             onChanged={() => void load()}
             projectId={item.project_id || projectId}
             projectName={global ? item.project_name || item.project_id : undefined}
+            projectColor={global ? inboxProjectColor(props, item.project_id) : undefined}
           />
         ))}
         {total > visible.length && (props.conversationsHref ? (

@@ -73,6 +73,31 @@ test("global Inbox resolves cards in the item's project rather than the dashboar
  expect(calls.some((c:any)=>c.path.endsWith("/BrowserViewCard.mjs")&&c.query.project_id==="other"&&c.query.install_id==="19")).toBe(true);
 });
 
+// The dashboard gives a global widget every project with the colour the
+// platform shows it in; the Inbox marks each project's items with it.
+test("global Inbox marks each item with its project's colour",async({page,request})=>{
+ await request.post("/reset");await fixtures(page);
+ await page.addInitScript(()=>{(window as any).APP_CARD_WIDGET_CONTEXT={scope:"global",projects:[
+  {id:"brand-a",name:"Brand A",color:"#e11d48"},{id:"brand-b",name:"Brand B",color:"#0EA5E9"},
+  {id:"plain",name:"Plain",color:""},{id:"forged",name:"Forged",color:"red;background:url(x)"}]};});
+ const row=(id:number,title:string)=>({id,conversation_id:`chat-${id}`,role:"agent",agent_id:41,phase:"final",content:title,created_at:new Date().toISOString(),component_kind:"alert",severity:"warning",components:[]});
+ const items=[["brand-a","Brand A"],["brand-b","Brand B"],["plain","Plain"],["forged","Forged"]].map(([id,name],i)=>({message:row(801+i,`Alert from ${name}`),priority:0,project_id:id,project_name:name}));
+ await page.route("**/api/apps/conversations/inbox?*",route=>route.fulfill({json:{items,total:items.length,next_cursor:"",attention:{},projects:items.map(item=>({id:item.project_id,name:item.project_name}))}}));
+ await page.goto("/__app-card-test?surface=global-inbox");
+ const chip=(name:string)=>page.locator(".inbox-widget-project",{hasText:name});
+ await expect(chip("Brand A")).toHaveAttribute("data-project-color","#e11d48");
+ await expect(chip("Brand B")).toHaveAttribute("data-project-color","#0EA5E9");
+ const dot=(name:string)=>chip(name).locator("span[aria-hidden]").evaluate(el=>getComputedStyle(el).backgroundColor);
+ expect(await dot("Brand A")).toBe("rgb(225, 29, 72)");
+ expect(await dot("Brand B")).toBe("rgb(14, 165, 233)");
+ // No colour, or a value that is not a colour: the name alone.
+ for(const name of ["Plain","Forged"]){
+  await expect(chip(name)).not.toHaveAttribute("data-project-color",/.*/);
+  await expect(chip(name).locator("span[aria-hidden]")).toHaveCount(0);
+ }
+ await page.locator(".inbox-widget-row").first().screenshot({path:test.info().outputPath("inbox-project-colour.png")});
+});
+
 const liveMessage=(id=701,title="Live dispatch")=>({id,conversation_id:"chat-operator",role:"agent",agent_id:41,phase:"final",content:"The resource is ready.",created_at:new Date().toISOString(),components:[{app:"view-fixture",name:"preview-card",resource:{app_install_id:21,resource_type:"preview.document",resource_id:"dispatch"},props:{record_id:"dispatch",title}}]});
 async function workspaceFixtures(page:Page){
  await page.route("**/api/apps?*",route=>route.fulfill({json:[{name:"view-fixture",install_id:21,project_id:"project",version:"1.0.0",status:"running",ui_components:[{name:"preview-card",entry:"/ui/PreviewCard.mjs",slots:["chat.message_attachment"],resource_types:["preview.document"]}]}]}));

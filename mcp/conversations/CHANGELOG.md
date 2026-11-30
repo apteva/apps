@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.41.1 — 2026-11-30
+
+The Inbox widget in the All projects view showed every project as the same grey chip, while the CRM inbox and the dashboard's project picker show each project in its own colour.
+
+- In the global Inbox, each item's project chip now starts with a dot in that project's colour, the colour the dashboard passes to widgets (`widgetContext.projects`). A project with no colour, or a value that is not a hex colour, shows its name alone.
+- The chip truncates a long project name instead of pushing the preview out of the row.
+
 ## 0.41.0 — 2026-11-30
 
 Chats the operator starts were all called "Chat": agents had no way to name a conversation after creating it, and the sidebar filled up with identical rows. A new chat is now named after its topic by its agent, the way a Claude Code or Codex session is.
