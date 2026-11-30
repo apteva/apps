@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/apteva/apps/mcp/database/engine"
+	"github.com/apteva/apps/mcp/database/enginehost/engine"
 )
 
 // ManagerOptions reads the engine settings shared by Database and its engine

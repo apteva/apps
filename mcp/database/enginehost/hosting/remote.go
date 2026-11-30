@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/apteva/apps/mcp/database/engine"
+	"github.com/apteva/apps/mcp/database/enginehost/engine"
 )
 
 // Protocol is the wire protocol between Database and its engine components.

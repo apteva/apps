@@ -15,7 +15,7 @@ import (
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
-	"github.com/apteva/apps/mcp/database/engine"
+	"github.com/apteva/apps/mcp/database/enginehost/engine"
 )
 
 // EngineApp is an engine component: the Database engine for the databases

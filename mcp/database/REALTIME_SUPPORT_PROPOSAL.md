@@ -172,4 +172,4 @@ Performance runs should compare capture off/on and 0/1/10/64 watchers, plus 100 
 
 Native sources: [change-feed API](https://github.com/apteva/db/blob/v0.2.0-alpha.5/change_feed.go), [cursor and snapshot boundary](https://github.com/apteva/db/blob/v0.2.0-alpha.5/change_cursor.go).
 
-Implementation references: [scope and HTTP guards](main.go), [database lifetime](engine/database.go), [native DDL publication](engine/aptevadb_schema.go), [panel](ui/DatabasePanel.tsx). Platform references at proposal time were `server/apps_loader.go`, `server/automatic_admission.go` and the public app-sdk event bus API.
+Implementation references: [scope and HTTP guards](main.go), [database lifetime](enginehost/engine/database.go), [native DDL publication](enginehost/engine/aptevadb_schema.go), [panel](ui/DatabasePanel.tsx). Platform references at proposal time were `server/apps_loader.go`, `server/automatic_admission.go` and the public app-sdk event bus API.

@@ -43,7 +43,7 @@ go test -p 2 -tags writebenchmark \
   -run '^TestConcurrentWriteBenchmark$' -count=1 -v ./engine
 ```
 
-- [Benchmark source](../engine/write_benchmark_test.go)
+- [Benchmark source](../enginehost/engine/write_benchmark_test.go)
 - [Raw samples and durable commit counts](results/grouped-writes-2026-09-07.json)
 - [Source hashes](results/grouped-writes-2026-09-07-source.json)
 - [Original durability diagnosis](INSERT-DURABILITY.md)
