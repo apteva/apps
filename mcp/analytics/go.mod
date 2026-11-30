@@ -3,7 +3,7 @@ module github.com/apteva/apps/mcp/analytics
 go 1.26.6
 
 require (
-	github.com/apteva/app-sdk v0.124.1-0.20261130180554-c8d055e3e618
+	github.com/apteva/app-sdk v0.125.0
 	github.com/google/uuid v1.6.0
 	modernc.org/sqlite v1.50.0
 )
