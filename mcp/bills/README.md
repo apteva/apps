@@ -1,8 +1,43 @@
-# Bills (v0.3.0)
+# Bills (v0.4.0)
 
 Vendors, bills, and bill payments for Apteva agents and human teams.
 The accounts-payable mirror of the `billing` app — money OUT instead
 of money in.
+
+## What's in v0.4.0
+
+Money events are now complete and reliable enough for a consumer such as
+Analytics to build spending from events alone.
+
+- **Payment fields.** `bill.payment_recorded` and `bill.paid` carry the
+  payment itself, named like Billing's `payment.recorded`: `event_id`,
+  `payment_id`, `payment_amount_cents`, `payment_method`,
+  `payment_currency` and `sent_at`, next to the bill snapshot.
+  `bill.paid` is sent only by the payment that settles the bill.
+- **Refunds and reversals.** `bill.adjusted` carries `adjustment_id`,
+  `adjustment_kind`, `adjustment_amount_minor` and `adjustment_reason`.
+  Refunds and reversals also carry their negative payment
+  (`payment_amount_cents` < 0); credits carry no cash fields. Their
+  `sent_at` is when the adjustment was recorded.
+- **Bills created already paid** (the create tool, `POST /bills` and
+  create-from-file) now send `bill.added` and `bill.payment_recorded`,
+  plus `bill.paid` only when the payment covers the bill. The bill and its
+  payment are written in one transaction.
+- **Outbox.** Money events are written to `bills_outbox` in the
+  transaction that records the money and delivered with acknowledgment,
+  right away and by the `bills-outbox` worker every 30s until they
+  succeed. Event IDs are stable (`bill-payment:<id>`,
+  `bill-payment:<id>:paid`, `bill-adjustment:<id>`); a request_key retry
+  sends nothing new.
+- **Republish.** `POST /payments/republish[?since=YYYY-MM-DD]` requeues
+  `bill.payment_recorded` for every payment and `bill.adjusted` for every
+  adjustment in the project, with the original event IDs and
+  `republished: true`. It is an HTTP route for signed-in users, not an MCP
+  tool, so agents can't run it; delegated application users get 403.
+- `bill.added`, `bill.updated` and `bill.scheduled` are now declared in
+  the manifest.
+
+New migration `004_outbox.sql`. No new tools or permissions.
 
 ## What's in v0.3.0
 
