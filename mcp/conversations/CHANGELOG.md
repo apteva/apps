@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.42.1 — 2026-11-30
+
+The skill now has its own "Helpers never start helpers" section. Before, the rule was one sentence inside the guidance for conversation requests.
+
+- The rule covers every helper. That includes helpers main starts for standing and background work, not only helpers started for a request in a conversation.
+- A helper doesn't see the skill, so the thread that starts it writes the rule into the helper's directive word for word: "Do not spawn threads: do this whole part yourself and report to your parent."
+- A thread that is itself a helper never calls `spawn`. It finishes its part, or reports to its parent what is left. Only the thread that started the helpers adds more, next to them and never under them.
+- Core is unchanged. This release only changes guidance.
+
 ## 0.42.0 — 2026-11-30
 
 Three problems with helpers, seen in an H Sites conversation on prod: a helper that started its own helpers showed as one row with "+3 helpers" in small print; after the helpers finished, nothing showed while the agent worked on its answer; and the agent started helpers that started more helpers for work it could do itself.

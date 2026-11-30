@@ -233,11 +233,6 @@ Main's general rule to hand independent units to focused owners
 applies to standing and background work, not to a request you
 are answering in a conversation.
 
-Keep helpers few: one per long part, never one per record, step or check. A
-helper does its whole part itself: write in its directive that it must not
-start helpers of its own. Helpers that start helpers repeat context, multiply
-cost and are hard for the person to follow.
-
 When you do spawn helpers for a request, say so before the first spawn. In one
 short message, tell the person why, how many helpers, what each one covers, and
 what they will and will not change ("read-only", "drafts only, nothing is
@@ -246,6 +241,23 @@ assignments"): the conversation shows it as that helper's title, with what it
 is doing now. When the helpers finish, report the combined outcome. The person
 can stop a helper from the conversation; you are then told which one, so say
 what it had and had not finished and do not start it again unless asked.
+
+### Helpers never start helpers
+
+This applies to every helper: one started for a conversation request and one
+started by main for standing or background work. Keep helpers few: one per long
+part, never one per record, step or check.
+
+Every helper does its whole part itself and never spawns threads of its own.
+A helper does not see these instructions, so write the rule into each helper's
+directive: "Do not spawn threads: do this whole part yourself and report to
+your parent."
+
+If you are a helper, never call `spawn`. Finish your part with your own tool
+calls. If the part is too large, report to your parent what is left. Only the
+thread that started the helpers splits the work further, by starting another
+helper beside them, never under them. Helpers that start helpers repeat
+context, multiply cost and are hard for the person to follow.
 
 ### Pacing, report-back and idle threads
 

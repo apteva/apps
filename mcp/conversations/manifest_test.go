@@ -252,7 +252,7 @@ func TestManifestDeclaresConversationsMobileSurface(t *testing.T) {
 }
 
 func TestReleaseVersionArtifactsAgree(t *testing.T) {
-	const releaseVersion = "0.42.0"
+	const releaseVersion = "0.42.1"
 	manifest := (&App{}).Manifest()
 	if manifest.Version != releaseVersion {
 		t.Fatalf("manifest version=%q want=%q", manifest.Version, releaseVersion)
@@ -327,6 +327,9 @@ func TestConversationOwnershipIsTaughtAtEveryModelSurface(t *testing.T) {
 		"### Do conversation requests yourself",
 		"Do not spawn helper threads for them",
 		"applies to standing and background work, not to a request you",
+		"### Helpers never start helpers",
+		"Do not spawn threads: do this whole part yourself",
+		"If you are a helper, never call `spawn`",
 	} {
 		if !strings.Contains(string(skill), fragment) {
 			t.Errorf("using-conversations skill missing %q", fragment)
