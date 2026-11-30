@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.40.0 — 2026-11-30
+
+Prod Personal Agent, Tasks chat, 2026-11-30: rescheduling a weekend of todos showed one row "Writing the next action… +76", then "Moving to Dec 7 +80", with 81 identical rows underneath. Nothing said what the run was doing or how far it had got. The agent now writes one heading over a run like that and closes it with the outcome.
+
+- New tool `conversations_activity`. Over a run of 3 or more similar work tool calls, the agent starts a heading first, in the same response as those calls: `title` only, present tense, saying what and how many ("Rescheduling 81 todos to 4 dates"). It finishes the heading in the same response as its next message, with `activity_id`, `status` done or failed, and a one-line past-tense `result` ("Rescheduled 81 todos: 11 today, 30 Dec 1, 40 Dec 7"). It is not a reply: the acknowledgement and final message are unchanged. Without `conversation_id`, a chat thread's heading goes to its own conversation and main's to the conversation it answers; main may not put one anywhere else. A finish without `activity_id` closes the thread's open heading. A heading left open ends with the agent's final message, a new heading in the same thread, or an app restart. A start the tool rejects never shows.
+- The chat groups calls under their heading: calls from the heading's own model response (Core's response id), then later calls of the same thread while the heading is open. The group shows the heading in place of one call's reason and "+N", with live counts ("1 writing · 80 ready", "81 running", "81 done"); once closed it shows the agent's result. While the model is still writing the calls, the title is read from the heading call's streamed arguments, so the heading shows before Core runs anything.
+- Expanded, three or more calls of one tool with the same reason fold into one row with a count ("Moving to today 25"). It opens to the items they acted on. Fewer than three stay as their own rows.
+- Calls now record the item they acted on (a todo's title, a file's name), read from the top-level `title`, `name` or `subject` of their result. This is shown as "Moving to today · Pay rent", in operator conversations only: public conversations never store it.
+- The chat-thread directive, main's reply rule and the using-conversations skill teach the heading. Chat threads preload the tool.
+- Migration 022 adds `conversation_activity_headings`, plus `request_id` and `subject` on `conversation_tool_activity`. New route `GET /activity/headings?chat_id=`; stream frames carry `activity_heading`; response progress carries `activity_title` and `activity_call_id`.
+- New tier-3 scenario 35: rescheduling nine overdue todos must put them all under one heading closed with a result, and a one-lookup follow-up must get none. It passes on Claude subscription Sonnet 5.5, gpt-6.2-sol and kimi-k3.1-pro.
+- Fixed before release, found by the new tests: reading a call's subject inside the activity ingest no longer deadlocks the store's single connection, and the stream parser keeps `title` values so the live heading shows.
+- No Core changes: Core still writes each call's `_reason`.
+
 ## 0.39.4 — 2026-11-30
 
 Prod Personal Agent, Tasks chat, 2026-11-30 07:06 UTC: after proposing a todo plan, it was asked "So with this - how many todos I will have today?". Claude Sonnet wrote the whole answer as plain assistant text and called only `pace`, so nothing reached the chat until the operator wrote "Hello?" a minute later. On its other turns it had sent with `conversations_send` and then written itself a plain recap; this time the answer went into the recap slot. It happened once in 311 operator messages on prod over two weeks.

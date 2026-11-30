@@ -1,8 +1,8 @@
 import { useConversationLocalization, type ConversationMessageKey, type ConversationMessageParams } from "./i18n";
 import { useConversationAPI } from "./context";
 import { useEffect, useState } from "react";
-import type { ToolActivity as StoredActivity } from "./types";
-import type { ToolActivity } from "./toolActivityModel";
+import type { ActivityHeading, ToolActivity as StoredActivity } from "./types";
+import type { TimelineHeading, ToolActivity } from "./toolActivityModel";
 import { buildToolVisualRegistry } from "./toolVisuals";
 import { toolSources } from "./toolSources";
 
@@ -29,5 +29,12 @@ export function toChatToolActivity(activity:StoredActivity):ToolActivity {
   return {id:String(activity.id),callId:activity.call_id,agentId:activity.agent_id,threadId:activity.thread_id,
     name:activity.name,reason:activity.reason,state:activity.status === "running" ? "running" : activity.status === "interrupted" ? "interrupted" : "done",
     success:activity.status === "failed" ? false : activity.status === "completed" ? true : undefined,
-    startedAt,finishedAt,durationMs:Number.isFinite(activity.duration_ms) && activity.duration_ms! >= 0 ? activity.duration_ms : finishedAt===undefined?undefined:Math.max(0,finishedAt-startedAt)};
+    startedAt,finishedAt,durationMs:Number.isFinite(activity.duration_ms) && activity.duration_ms! >= 0 ? activity.duration_ms : finishedAt===undefined?undefined:Math.max(0,finishedAt-startedAt),
+    ...(activity.request_id ? {requestId:activity.request_id} : {}),...(activity.subject ? {subject:activity.subject} : {})};
+}
+export function toTimelineHeading(heading:ActivityHeading):TimelineHeading {
+  const finishedAt=heading.ended_at ? Date.parse(heading.ended_at) || undefined : undefined;
+  return {id:`heading-${heading.id}`,agentId:heading.agent_id,threadId:heading.thread_id,...(heading.request_id ? {requestId:heading.request_id} : {}),
+    title:heading.title,...(heading.result ? {result:heading.result} : {}),status:heading.status,startedAt:Date.parse(heading.started_at)||0,
+    ...(finishedAt!==undefined ? {finishedAt} : {})};
 }

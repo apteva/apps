@@ -1,5 +1,5 @@
 import { defineAppExtension, type AppHandle, type SubscribeOptions } from "@apteva/web-sdk";
-import type { Attachment, AgentInfo, ChangePage, Conversation, ConversationPage, InboxPage, Message, MessageDelivery, ToolActivity, StreamFrame, UnreadEntry, ConversationWorker, WorkerActivityPage, AgentWork } from "./types";
+import type { Attachment, AgentInfo, ChangePage, Conversation, ConversationPage, InboxPage, Message, MessageDelivery, ToolActivity, StreamFrame, UnreadEntry, ConversationWorker, WorkerActivityPage, AgentWork, ActivityHeading } from "./types";
 
 export interface CreateConversation {
   title?: string;
@@ -117,6 +117,7 @@ export class ConversationsClient {
   unread = (agentId?: number, init?: RequestInit) =>
     this.app.get<UnreadEntry[]>(query("/unread-summary", { agent_id: agentId }), init);
   activity = (id: string, init?: RequestInit) => this.app.get<ToolActivity[]>(query("/activity", { chat_id: id }), init);
+  activityHeadings = (id: string, init?: RequestInit) => this.app.get<ActivityHeading[]>(query("/activity/headings", { chat_id: id }), init);
   workers = (id: string, init?: RequestInit) => this.app.get<ConversationWorker[]>(query("/workers", { chat_id: id }), init);
   workerActivity = (id: string, agentId: number, threadId: string, options: { cursor?: string; detail?: boolean; limit?: number } = {}, init?: RequestInit) =>
     this.app.get<WorkerActivityPage>(query("/workers/activity", { chat_id: id, agent_id: agentId, thread_id: threadId, cursor: options.cursor || undefined, detail: options.detail ? 1 : undefined, limit: options.limit }), init);

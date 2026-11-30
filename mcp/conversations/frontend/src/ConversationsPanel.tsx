@@ -16,8 +16,8 @@ import { ChatToolActivity } from "./ToolActivity";
 import { spawnKey, workerUnfinished } from "./WorkerCard";
 import { HelperDetail, HelperDetailContext, HelperGroup, TurnWorkFooter, turnWork, useHelperDetail, useHelperDetailHost, type HelperDetailHost } from "./HelperGroup";
 import { AgentWorkSection } from "./AgentWork";
-import { buildChatTimeline, isVisibleChatTool, type ToolActivity as TimelineTool } from "./toolActivityModel";
-import { toChatToolActivity, useToolVisualRegistry } from "./toolActivityAdapter";
+import { buildChatTimeline, isVisibleChatTool, type TimelineHeading, type ToolActivity as TimelineTool } from "./toolActivityModel";
+import { toChatToolActivity, toTimelineHeading, useToolVisualRegistry } from "./toolActivityAdapter";
 import { useCodeBlockLabels, useConversationLocalization, type ConversationLocalization, type ConversationMessageKey, type ConversationMessageParams } from "./i18n";
 import { AttachmentContent, reportSectionsText } from "./messageContent";
 // ConversationsPanel — chat + inbox for the conversations app.
@@ -97,7 +97,7 @@ export interface WorkspaceRailProps {
 }
 
 import { agentAvatarMode, showsAgentAvatar, ConversationIdentity, type AgentAvatarMode } from "./agentAppearance";
-import type { Conversation, Message, StreamFrame, InboxPage, InboxItem, UnreadEntry, AgentInfo, ChangePage, MessageDelivery, ToolActivity, ConversationWorker } from "./types";
+import type { Conversation, Message, StreamFrame, InboxPage, InboxItem, UnreadEntry, AgentInfo, ChangePage, MessageDelivery, ToolActivity, ConversationWorker, ActivityHeading } from "./types";
 import { ConversationActivityIndicator, ConversationUnreadIndicator, shouldShowConversationUnreadIndicator, useConversationActivity } from "./conversationActivity";
 export type { Conversation, Message } from "./types";
 
@@ -1114,6 +1114,17 @@ function useConversationTransport(conversationID: string, projectId: string) {
     }
     return changed ? [...map.values()] : current;
   });
+  const [headings, setHeadings] = useState<ActivityHeading[]>([]);
+  const mergeHeadings = (incoming: ActivityHeading[]) => setHeadings(current => {
+    const map = new Map(current.map(item => [item.id,item]));
+    let changed = false;
+    // A row without a title is not a heading (an older server's reply to an unknown route).
+    for (const item of incoming) if (item.chat_id === conversationID && typeof item.title === "string" && item.title && typeof item.call_id === "string"
+      && (!map.has(item.id) || item.revision > map.get(item.id)!.revision)) {
+      map.set(item.id,item); changed = true;
+    }
+    return changed ? [...map.values()] : current;
+  });
   const [workers, setWorkers] = useState<ConversationWorker[]>([]);
   const mergeWorkers = (incoming: ConversationWorker[]) => setWorkers(current => {
     const map = new Map(current.map(item => [item.id,item]));
@@ -1182,8 +1193,8 @@ function useConversationTransport(conversationID: string, projectId: string) {
   }, [conversationID, projectId, mergeMessages]);
   useEffect(() => {
     generationRef.current++;
-    let cancelled = false, loading = false, initialized = false, cursor = 0, workersAvailable = true;
-    setMessages([]); setActivities([]); setWorkers([]); setProgresses([]); setBubbles([]); setConnected(false); setHistoryError(""); setHasOlder(false);
+    let cancelled = false, loading = false, initialized = false, cursor = 0, workersAvailable = true, headingsAvailable = true;
+    setMessages([]); setActivities([]); setHeadings([]); setWorkers([]); setProgresses([]); setBubbles([]); setConnected(false); setHistoryError(""); setHasOlder(false);
     streamRef.current.clear(); settledRef.current.clear(); beforeRef.current = 0;lastUserIdRef.current=0;
     messagesRef.current=[];
     let paintHandle: number | undefined;
@@ -1208,6 +1219,11 @@ function useConversationTransport(conversationID: string, projectId: string) {
         return;
       }
       // Worker frames say nothing about the response itself.
+      // Activity headings label tool calls; they say nothing about the response.
+      if (frame.activity_heading) {
+        mergeHeadings([frame.activity_heading]);
+        return;
+      }
       if (frame.worker) {
         mergeWorkers([frame.worker]);
         return;
@@ -1293,6 +1309,13 @@ function useConversationTransport(conversationID: string, projectId: string) {
         const activity = await conversationsClient.activity(conversationID);
         if (!Array.isArray(activity)) throw new Error("Invalid tool activity response");
         if (!cancelled) mergeActivities(activity);
+        // Headings are optional: older app servers have none.
+        if (headingsAvailable) {
+          try {
+            const rows = await conversationsClient.activityHeadings(conversationID);
+            if (!cancelled && Array.isArray(rows)) mergeHeadings(rows);
+          } catch { headingsAvailable = false; }
+        }
         // Workers are optional: older app servers and visitors have none.
         if (workersAvailable) {
           try {
@@ -1321,7 +1344,7 @@ function useConversationTransport(conversationID: string, projectId: string) {
     }, 5000);
     return () => { cancelled=true; generationRef.current++; window.clearInterval(poll); if (paintHandle!==undefined) window.cancelAnimationFrame(paintHandle); es.close(); };
   }, [conversationID, projectId, mergeMessages, publishBubbles]);
-  return { messages, activities, workers, progresses, beginResponse, bubbles, bubble:bubbles.find(b=>!b.done) ?? null, connected, mergeMessages, hasOlder, loadOlder, historyError };
+  return { messages, activities, headings, workers, progresses, beginResponse, bubbles, bubble:bubbles.find(b=>!b.done) ?? null, connected, mergeMessages, hasOlder, loadOlder, historyError };
 }
 
 // Refresh every loaded page so deleted/archived rows cannot linger behind page one.
@@ -1407,7 +1430,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
   const { t } = useConversationLocalization();
   const toolVisualRegistry = useToolVisualRegistry();
   const { conversationsClient, legacyDrafts, replySuggestions, apiGet, apiPost, apiPatch, apiDelete } = useConversationAPI();
-  const { messages, activities: storedActivities, workers, progresses, beginResponse, bubble, bubbles, connected, mergeMessages, hasOlder, loadOlder, historyError } = useConversationTransport(conversation.id, conversation.project_id);
+  const { messages, activities: storedActivities, headings, workers, progresses, beginResponse, bubble, bubbles, connected, mergeMessages, hasOlder, loadOlder, historyError } = useConversationTransport(conversation.id, conversation.project_id);
   const helperDetail = useHelperDetail();
   const openHelper = helperDetail.open;
   const hostPage = useHostPageContext();
@@ -1689,12 +1712,21 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
     const agentName = (id?: number) => showAgentNames && id
       ? agentNames[id] || (id === conversation.lead_agent_id ? conversation.lead_agent_name : undefined) || t("common.agent")
       : undefined;
+    // Calls still being written belong under the heading the model wrote
+    // before them in the same response, until Core runs them.
+    const liveRequest = (p: LiveResponseProgress) => p.activity_title
+      && !headings.some(h => h.agent_id === p.agent_id && h.call_id === p.activity_call_id && h.request_id)
+      ? {requestId:`live:${p.run_id}`} : {};
     const preparingTools: TimelineTool[] = progresses.flatMap(p => (p.phase === "preparing_tool" || p.phase === "running") && p.tool_name && isVisibleChatTool(p.tool_name)
       && !activities.some(tool=>tool.agent_id===p.agent_id && tool.thread_id===p.thread_id && tool.call_id===p.call_id)
-      ? [{id:`preparing-${p.run_id}-${p.call_id}`,callId:p.call_id,agentId:p.agent_id ?? 0,threadId:p.thread_id ?? "",name:p.tool_name,reason:p.tool_reason ?? "",argBytes:p.phase === "preparing_tool" ? p.tool_arg_bytes : undefined,state:"preparing" as const,startedAt:Date.parse(p.tool_started_at ?? "") || p.sourceAt}]
+      ? [{id:`preparing-${p.run_id}-${p.call_id}`,callId:p.call_id,agentId:p.agent_id ?? 0,threadId:p.thread_id ?? "",name:p.tool_name,reason:p.tool_reason ?? "",argBytes:p.phase === "preparing_tool" ? p.tool_arg_bytes : undefined,state:"preparing" as const,startedAt:Date.parse(p.tool_started_at ?? "") || p.sourceAt,...liveRequest(p)}]
       : []).concat(progresses.flatMap(p => p.phase === "idle" ? [] : (p.ready_tools ?? []).filter(r => r.call_id !== p.call_id && isVisibleChatTool(r.tool_name)
       && !activities.some(tool=>tool.agent_id===p.agent_id && tool.thread_id===p.thread_id && tool.call_id===r.call_id))
-      .map(r => ({id:`preparing-${p.run_id}-${r.call_id}`,callId:r.call_id,agentId:p.agent_id ?? 0,threadId:p.thread_id ?? "",name:r.tool_name,reason:r.reason ?? "",argBytes:r.arg_bytes,state:"preparing" as const,ready:true,startedAt:Date.parse(r.started_at) || p.sourceAt}))));
+      .map(r => ({id:`preparing-${p.run_id}-${r.call_id}`,callId:r.call_id,agentId:p.agent_id ?? 0,threadId:p.thread_id ?? "",name:r.tool_name,reason:r.reason ?? "",argBytes:r.arg_bytes,state:"preparing" as const,ready:true,startedAt:Date.parse(r.started_at) || p.sourceAt,...liveRequest(p)}))));
+    const timelineHeadings: TimelineHeading[] = [...headings.map(toTimelineHeading),
+      ...progresses.flatMap(p => p.phase !== "idle" && liveRequest(p).requestId
+        ? [{id:`live-heading-${p.run_id}`,agentId:p.agent_id ?? 0,threadId:p.thread_id ?? "",requestId:`live:${p.run_id}`,title:p.activity_title!,status:"running",startedAt:p.sourceAt,live:true}]
+        : [])];
     const visibleMessages = voiceTranscriptMessages(messages.filter(message => message.queue_state !== "cancelled" && (archived || message.queue_state !== "queued")));
     // A spawn row whose thread is linked to this conversation shows as a
     // worker card. Nested workers render inside their parent's card.
@@ -1709,7 +1741,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
     // spawned directly.
     const waitingHelpers = (agentId?: number, threadId?: string) => workers.filter(w => w.agent_id === agentId && w.spawn_call_id
       && (!threadId || w.parent_thread_id === threadId) && workerUnfinished(w)).length;
-    const timeline = buildChatTimeline(visibleMessages,[...activities.map(toChatToolActivity),...preparingTools],Date.now(),bubbles.filter(b=>b.text).map(b=>({id:`${b.agentId}:${b.callId}:${b.runId}`,text:b.text,agentId:b.agentId,startedAt:b.createdAt ?? Date.now()}))).filter(item => item.kind !== "day" && item.kind !== "time");
+    const timeline = buildChatTimeline(visibleMessages,[...activities.map(toChatToolActivity),...preparingTools],Date.now(),bubbles.filter(b=>b.text).map(b=>({id:`${b.agentId}:${b.callId}:${b.runId}`,text:b.text,agentId:b.agentId,startedAt:b.createdAt ?? Date.now()})),timelineHeadings).filter(item => item.kind !== "day" && item.kind !== "time");
     const ownsToolGroup = (response: Parameters<typeof responseToolGroup>[0]) => Boolean(responseToolGroup(response,timeline,messages));
     const progressShowsThinking = (p: LiveResponseProgress) => {
       const belongsToResponse = (m: Message) => m.id > p.after_message_id
@@ -1758,6 +1790,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
               onToggle={() => toggleToolGroup(item.key)}
               waitingForModel={waiting && linked.length === 0}
               waitingLabel={helpers > 0 ? t("worker.waitingHelpers", { count: helpers }) : undefined}
+              heading={item.kind === "toolGroup" ? item.heading : undefined}
               registry={toolVisualRegistry}
               detailsId={`tools-${conversation.id}-${item.key.replace(/[^a-zA-Z0-9_-]/g, "-")}`}
               showCompletion={showToolCompletion}
@@ -1811,7 +1844,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
     </> : null;
     return { messageNodes, streamNode, hasTranscript: timeline.length > 0 };
   }, [
-    activities, agentNames, archived, awaitingProgressMessage, bubbles, conversation.id,
+    activities, agentNames, archived, awaitingProgressMessage, bubbles, conversation.id, headings,
     conversation.lead_agent_id, conversation.lead_agent_name, deliveries, expandedToolGroups,
     hasOlder, loadOlder, messages, onAction, progresses, retryDelivery, showAgentNames,
     showToolCompletion, showToolDuration, showHelperSteps, t, toggleToolGroup, toolVisualRegistry, workers, openHelper,

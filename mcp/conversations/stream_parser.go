@@ -27,6 +27,9 @@ type flatStringParser struct {
 	// kind is conversations_send's card kind. Alert and report sends file a
 	// card, so their text never streams as a reply.
 	kind string
+	// title is a top-level "title" (an activity heading's), once complete.
+	title     string
+	titleSeen bool
 }
 
 // card reports whether the streamed send is an alert or report card rather
@@ -79,6 +82,10 @@ func (p *flatStringParser) consume(raw string) {
 					p.reason = p.token.String()
 					p.reasonSeen = true
 				}
+				if p.key == "title" && !p.titleSeen {
+					p.title = p.token.String()
+					p.titleSeen = true
+				}
 			}
 			p.pos++
 			continue
@@ -113,7 +120,7 @@ func (p *flatStringParser) consume(raw string) {
 			value = raw[p.pos : p.pos+1]
 			p.pos++
 		}
-		if p.isKey || (p.depth == 1 && (p.key == "conversation_id" || p.key == "_reason" || p.key == "kind")) {
+		if p.isKey || (p.depth == 1 && (p.key == "conversation_id" || p.key == "_reason" || p.key == "kind" || p.key == "title")) {
 			p.token.WriteString(value)
 		}
 		if !p.isKey && p.depth == 1 && p.key == "text" {

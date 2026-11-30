@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useToolTranslation as useTranslation } from "./toolActivityAdapter";
 import { AppIcon } from "./toolAppIcon";
-import { toolDurationMs, toolGroupDurationMs, type ToolActivity } from "./toolActivityModel";
+import { groupToolsByReason, toolDurationMs, toolGroupDurationMs, type ReasonGroup, type TimelineHeading, type ToolActivity } from "./toolActivityModel";
 import {
   COMPACTION_ACTIVITY,
   resolveToolVisual,
@@ -23,6 +23,8 @@ interface ToolActivityProps {
   waitingForModel?: boolean;
   /** Replaces "Thinking…" while the response waits, such as on helpers. */
   waitingLabel?: string;
+  /** The agent's own heading over these calls, in place of one call's reason. */
+  heading?: TimelineHeading;
 }
 
 type VisualState = "preparing" | "ready" | "running" | "done" | "failed" | "interrupted";
@@ -136,6 +138,7 @@ export function ChatToolActivity({
   showDuration = false,
   waitingForModel = false,
   waitingLabel,
+  heading,
 }: ToolActivityProps) {
   const { t } = useTranslation();
   // Compaction always shows how long it took: that wait is why the row exists.
@@ -153,18 +156,26 @@ export function ChatToolActivity({
     ? durationLabel(toolGroupDurationMs(tools, now))
     : compactionFocus ? durationLabel(toolDurationMs(summaryFocusTool(tools), now)) : "";
 
-  const grouped = tools.length > 1;
+  const grouped = tools.length > 1 || Boolean(heading);
   const status = grouped
     ? aggregateStatus(tools, t)
     : { text: stateLabel(tools[0]!, t), state: visualState(tools[0]!) };
-  const title = grouped
-    ? parallel
-      ? t("chat.panel.parallelToolCalls", { count: tools.length })
-      : t("chat.panel.toolCalls", { count: tools.length })
-    : reasonLabel(tools[0]!, t);
   const focusTool = summaryFocusTool(tools);
-  const focusReason = reasonLabel(focusTool, t);
-  const focusTitle = reasonTitle(focusTool, t);
+  // The agent's heading names the whole run; once it closed the heading, its
+  // result replaces the present-tense title.
+  const headingText = heading
+    ? (heading.status === "done" || heading.status === "failed") && heading.result ? heading.result : heading.title
+    : "";
+  const headingFailed = heading?.status === "failed";
+  const title = heading
+    ? headingText
+    : grouped
+      ? parallel
+        ? t("chat.panel.parallelToolCalls", { count: tools.length })
+        : t("chat.panel.toolCalls", { count: tools.length })
+      : reasonLabel(tools[0]!, t);
+  const focusReason = heading ? headingText : reasonLabel(focusTool, t);
+  const focusTitle = heading ? headingText : reasonTitle(focusTool, t);
   const copyIsActive = status.state === "preparing" || status.state === "running";
   const focusSize = focusTool.state === "preparing" ? argSizeLabel(focusTool.argBytes) : "";
   const failedCount = tools.filter((tool) => visualState(tool) === "failed").length;
@@ -174,7 +185,7 @@ export function ChatToolActivity({
       : stateLabel(tools[0]!, t)
     : "";
   const allSucceeded = tools.every((tool) => visualState(tool) === "done");
-  const remainingCount = tools.length - 1;
+  const remainingCount = heading ? 0 : tools.length - 1;
   const resolvedDetailsId = detailsId || `chat-tool-details-${tools[0]!.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
   const accessibleSummary = `${title}, ${focusReason}, ${status.text}${waitingForModel ? `, ${waitingLabel || t("chat.thinkingLabel")}` : ""}`;
 
@@ -215,12 +226,18 @@ export function ChatToolActivity({
               <span className="shrink-0 text-[11px] font-medium text-text-muted sm:text-xs">+{remainingCount}</span>
             )}
           </span>
+          {heading && !visibleFailure && (
+            <span className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] font-medium sm:text-xs ${headingFailed ? "chat-tool-failed-text" : "text-text-muted"}`} data-heading-status>
+              {headingFailed && <FailureIcon />}
+              <span>{status.state === "done" ? t("chat.panel.toolsDoneCount", { count: tools.length }) : status.text}</span>
+            </span>
+          )}
           {visibleFailure ? (
             <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[10px] font-medium uppercase tracking-wide chat-tool-failed-text sm:text-[11px]">
               <FailureIcon />
               <span>{visibleFailure}</span>
             </span>
-          ) : showCompletion && allSucceeded ? (
+          ) : showCompletion && allSucceeded && !heading ? (
             <span
               className="inline-flex shrink-0 items-center text-green"
               title={status.text}
@@ -238,9 +255,9 @@ export function ChatToolActivity({
       </button>
       {grouped && expanded && (
         <div id={resolvedDetailsId} className="mt-1 grid min-w-0 sm:pl-9">
-          {tools.map((tool) => (
-            <ToolCallRow key={tool.id} tool={tool} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />
-          ))}
+          {groupToolsByReason(tools).flatMap((group) => group.tools.length < REASON_GROUP_MIN
+            ? group.tools.map((tool) => <ToolCallRow key={tool.id} tool={tool} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />)
+            : [<ReasonGroupRow key={group.key} group={group} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />])}
         </div>
       )}
     </section>
@@ -311,6 +328,7 @@ function ToolCallRow({
         state === "preparing" || state === "running" ? "chat-tool-copy-running" : ""
       }`}>
         {reason}
+        {tool.subject && <span className="font-normal text-text-muted" data-tool-subject> · {tool.subject}</span>}
       </span>
       <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[10px] font-medium uppercase tracking-wide sm:text-[11px]">
         {showCompletion && state === "done" && (
@@ -327,6 +345,64 @@ function ToolCallRow({
         {state === "preparing" && argSizeLabel(tool.argBytes) && <span className="normal-case tabular-nums text-text-dim" data-tool-arg-size>{argSizeLabel(tool.argBytes)}</span>}
         {duration && <span className="text-text-dim">{duration}</span>}
       </span>
+    </div>
+  );
+}
+
+// Calls of one tool with the same reason ("Moving to today" ×25) fold into one
+// row with a count; it opens to the items they acted on. One or two such calls
+// stay as their own rows.
+const REASON_GROUP_MIN = 3;
+function ReasonGroupRow({
+  group,
+  registry,
+  now,
+  showCompletion,
+  showDuration,
+}: {
+  group: ReasonGroup;
+  registry: ToolVisualRegistry;
+  now: number;
+  showCompletion: boolean;
+  showDuration: boolean;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const first = group.tools[0]!;
+  const visual = useMemo(() => resolveToolVisual(first.name, registry), [first.name, registry]);
+  const status = aggregateStatus(group.tools, t);
+  const failed = group.tools.filter((tool) => visualState(tool) === "failed").length;
+  const active = status.state === "running";
+  const label = reasonLabel(first, t);
+  return (
+    <div className="border-t border-border/60 first:border-t-0" data-reason-group>
+      <button
+        type="button"
+        className="grid min-h-10 w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 py-0.5 text-left hover:bg-bg-hover/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        aria-label={`${label}, ${group.tools.length}, ${status.text}`}
+      >
+        <ToolVisualIcon visual={visual} running={active} />
+        <span className="flex min-w-0 items-center gap-2">
+          <span className={`chat-tool-copy truncate text-[13px] font-medium leading-5 ${active ? "chat-tool-copy-running" : ""}`}>{label}</span>
+          <span className="shrink-0 rounded-md bg-bg-hover px-1.5 text-[11px] font-medium tabular-nums text-text-muted" data-reason-count>{group.tools.length}</span>
+        </span>
+        <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[10px] font-medium uppercase tracking-wide sm:text-[11px]">
+          {failed > 0 && <span className="inline-flex items-center gap-1 chat-tool-failed-text"><FailureIcon /><span>{t("chat.panel.toolsFailedCount", { count: failed })}</span></span>}
+          <ChevronIcon expanded={open} />
+        </span>
+      </button>
+      {open && (
+        <div className="grid min-w-0 pb-1 pl-9">
+          {group.tools.map((tool) => tool.subject
+            ? <div key={tool.id} className="flex min-w-0 items-center gap-2 py-0.5 text-xs text-text-muted" data-tool-subject>
+                <span className="min-w-0 truncate">{tool.subject}</span>
+                {visualState(tool) === "failed" && <span className="inline-flex shrink-0 chat-tool-failed-text"><FailureIcon /></span>}
+              </div>
+            : <ToolCallRow key={tool.id} tool={tool} registry={registry} now={now} showCompletion={showCompletion} showDuration={showDuration} />)}
+        </div>
+      )}
     </div>
   );
 }

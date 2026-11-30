@@ -12,6 +12,7 @@ let panelRows:any[]=[],panelOlderRows:any[]=[];
 let activeConversations:string[]=[];
 const unreadConversations=new Map<string,number>();
 const activityRows=new Map<string,any[]>();
+const headingRows=new Map<string,any[]>();
 const replyModels=new Map<string,any>();
 const responseFrames=new Map<string,any>();
 const resolved=new Set<string>();
@@ -31,7 +32,7 @@ Bun.serve({port:5292,hostname:"127.0.0.1",async fetch(req){
  const url=new URL(req.url);
  if(url.pathname==="/__app-card-test")return new Response(appCardHTML.replace('<script type="module"', '<script>window.APP_CARD_TEST={projectId:"project",installId:7,agentId:41}</script><script type="module"'),{headers:{"Content-Type":"text/html","Set-Cookie":"host_session=fixture; SameSite=Lax; Path=/"}});
  if(url.pathname.startsWith("/__card-assets/")){const file=cardAssets.get(url.pathname);return file?new Response(file,{headers:{"Content-Type":"text/javascript"}}):new Response("missing",{status:404});}
- if(url.pathname==="/reset" && req.method==="POST"){rows.clear();panelRows=[];panelOlderRows=[];activeConversations=[];unreadConversations.clear();activityRows.clear();replyModels.clear();responseFrames.clear();workerRows.clear();workerSteps.clear();agentWork=null;resolved.clear();calls.length=0;room=false;deliveryStatus="delivered";return Response.json({ok:true});}
+ if(url.pathname==="/reset" && req.method==="POST"){rows.clear();panelRows=[];panelOlderRows=[];activeConversations=[];unreadConversations.clear();activityRows.clear();headingRows.clear();replyModels.clear();responseFrames.clear();workerRows.clear();workerSteps.clear();agentWork=null;resolved.clear();calls.length=0;room=false;deliveryStatus="delivered";return Response.json({ok:true});}
  if(url.pathname==="/seed-panel" && req.method==="POST"){const seed=await req.json();panelRows=Array.isArray(seed)?seed:seed.current;panelOlderRows=Array.isArray(seed)?[]:seed.older;return Response.json({ok:true});}
  if(url.pathname==="/seed-activity" && req.method==="POST"){activeConversations=await req.json();publishActivity();return Response.json({ok:true});}
  // An agent reply that records a model lands in an open conversation.
@@ -64,6 +65,10 @@ Bun.serve({port:5292,hostname:"127.0.0.1",async fetch(req){
   if(frame.worker) {
    const current=workerRows.get(frame.chat_id)??[];
    workerRows.set(frame.chat_id,[...current.filter(w=>w.id!==frame.worker.id),frame.worker].sort((a,b)=>a.id-b.id));
+  }
+  if(frame.activity_heading) {
+   const current=headingRows.get(frame.chat_id)??[];
+   headingRows.set(frame.chat_id,[...current.filter(h=>h.id!==frame.activity_heading.id),frame.activity_heading]);
   }
   if(frame.tool_activity) {
    const current=activityRows.get(frame.chat_id)??[];
@@ -109,6 +114,7 @@ Bun.serve({port:5292,hostname:"127.0.0.1",async fetch(req){
   const found=uploaded.get(`${chat}:${url.searchParams.get("id")}`);return found?Response.json(found):new Response("missing",{status:404});
  }
  if(path==="/activity")return Response.json(activityRows.get(`chat-${user}`)??[]);
+ if(path==="/activity/headings")return Response.json(headingRows.get(url.searchParams.get("chat_id")||`chat-${user}`)??[]);
  if(path==="/workers")return Response.json(workerRows.get(url.searchParams.get("chat_id")||"")??[]);
  if(path==="/workers/stop" && req.method==="POST"){
   // Stops the helper and the helpers it started, like the app does.

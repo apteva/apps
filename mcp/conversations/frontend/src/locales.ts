@@ -101,6 +101,7 @@ export const catalog = {
   "chat.panel.toolsCompleted": ["Completed", "Terminés", "Completadas"],
   "chat.panel.toolsFailedCount": ["{count} failed", "{count} en échec", "{count} fallidas"],
   "chat.panel.toolsPreparingCount": ["{count} writing", "{count} en rédaction", "{count} redactando"],
+  "chat.panel.toolsDoneCount": ["{count} done", "{count} terminées", "{count} hechas"],
   "chat.panel.toolsRunningCount": ["{count} running", "{count} en cours", "{count} en curso"],
   "tool.running": ["Running", "En cours", "En curso"],
   "tool.completed": ["Completed", "Terminé", "Completado"],

@@ -58,6 +58,16 @@ export interface ToolActivity {
   id: number; chat_id: string; agent_id: number; thread_id: string; call_id: string;
   name: string; reason: string; status: "running" | "completed" | "failed" | "interrupted";
   started_at: string; ended_at: string; duration_ms?: number; revision: number;
+  /** The model response the call came from; shared with an activity heading's call. */
+  request_id?: string;
+  /** The item the call acted on, from its result (a todo's title). Operator conversations only. */
+  subject?: string;
+}
+/** A heading the agent wrote over a run of its tool calls, then closed with the outcome. */
+export interface ActivityHeading {
+  id: number; chat_id: string; agent_id: number; thread_id: string; call_id: string; request_id?: string;
+  title: string; result?: string; status: "running" | "done" | "failed" | "ended" | string;
+  started_at: string; ended_at?: string; revision: number;
 }
 export type WorkerState = "working" | "sleeping" | "waiting" | "paused" | "blocked" | "done" | "failed" | "stopped";
 /** A thread the agent spawned from this conversation (or from one of its workers). */
@@ -99,6 +109,8 @@ export interface ResponseProgress {
  tool_reason?: string; tool_arg_bytes?: number;
  /** Calls the model finished writing that wait for the end of its stream to run. */
  ready_tools?: Array<{ call_id: string; tool_name: string; reason?: string; arg_bytes?: number; started_at: string; ready_at: string }>;
+ /** An activity heading's title, read while the model still writes the calls under it. */
+ activity_title?: string; activity_call_id?: string;
 }
 export interface StreamFrame {
  snapshot?: boolean;
@@ -107,6 +119,7 @@ export interface StreamFrame {
 
   created_at?: string;
   tool_activity?: ToolActivity;
+  activity_heading?: ActivityHeading;
   worker?: ConversationWorker;
  after_message_id?: number;
  run_id?: string;

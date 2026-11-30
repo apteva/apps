@@ -256,6 +256,12 @@ func (a *App) MCPTools() []sdk.Tool {
 			HandlerCtx: a.toolSend,
 		},
 		{
+			Name:        activityToolName,
+			Description: activityToolDescription,
+			InputSchema: activityToolSchema(),
+			HandlerCtx:  a.toolActivity,
+		},
+		{
 			Name: "request_approval",
 			Meta: map[string]any{"io.apteva/wakeOnResult": true},
 			Description: "Ask the operator to approve gated work before doing it. The card asks the question, so do not announce it " +
@@ -659,6 +665,8 @@ func (a *App) toolSend(ctx context.Context, app *sdk.AppCtx, args map[string]any
 	a.streamer.settleAck(conv.ID, from.AgentID)
 	if phase == "final" || blocking {
 		a.streamer.finishResponse(conv.ID, from.AgentID)
+		// Work the agent left without a result ends with its answer.
+		a.closeHeadings(conv.ID, from.AgentID, from.ThreadID)
 	} else {
 		a.streamer.intermediateReply(conv.ID, from.AgentID)
 	}

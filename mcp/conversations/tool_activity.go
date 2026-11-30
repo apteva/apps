@@ -8,7 +8,9 @@ import (
 	"time"
 )
 
-// Only display metadata crosses into a chat; arguments and results stay in telemetry.
+// Only display metadata crosses into a chat; arguments and results stay in
+// telemetry. Subject is the one exception: the name of the item a call acted
+// on (a todo's title), kept only in operator conversations.
 type ToolActivity struct {
 	ID             int64    `json:"id"`
 	ConversationID string   `json:"chat_id"`
@@ -22,13 +24,17 @@ type ToolActivity struct {
 	EndedAt        string   `json:"ended_at"`
 	DurationMs     *float64 `json:"duration_ms,omitempty"`
 	Revision       int64    `json:"revision"`
+	// RequestID is the model response the call came from: calls sharing it
+	// with an activity heading's call are grouped under that heading.
+	RequestID string `json:"request_id,omitempty"`
+	Subject   string `json:"subject,omitempty"`
 }
 
-const activityColumns = `id,conversation_id,agent_id,thread_id,call_id,name,reason,status,started_at,ended_at,revision,duration_ms`
+const activityColumns = `id,conversation_id,agent_id,thread_id,call_id,name,reason,status,started_at,ended_at,revision,duration_ms,request_id,subject`
 
 func scanActivity(row interface{ Scan(...any) error }) (ToolActivity, error) {
 	var a ToolActivity
-	err := row.Scan(&a.ID, &a.ConversationID, &a.AgentID, &a.ThreadID, &a.CallID, &a.Name, &a.Reason, &a.Status, &a.StartedAt, &a.EndedAt, &a.Revision, &a.DurationMs)
+	err := row.Scan(&a.ID, &a.ConversationID, &a.AgentID, &a.ThreadID, &a.CallID, &a.Name, &a.Reason, &a.Status, &a.StartedAt, &a.EndedAt, &a.Revision, &a.DurationMs, &a.RequestID, &a.Subject)
 	return a, err
 }
 func (s *store) toolActivities(chat string) ([]ToolActivity, error) {
@@ -65,6 +71,11 @@ func (a *App) handleToolActivity(w http.ResponseWriter, r *http.Request) {
 func visibleActivityTool(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "" || name == "search_tools" || name == "send" || name == "pace" || name == "done" || name == "wait" || name == "think" {
+		return false
+	}
+	// An activity heading is shown as the heading over the calls it names,
+	// never as a row of its own.
+	if isActivityHeadingTool(name) {
 		return false
 	}
 	// Core send reports between threads and is internal conversation plumbing.
@@ -115,6 +126,8 @@ func (a *App) ingestToolActivity(event string, agent int64, thread, data string,
 		Success    *bool          `json:"success"`
 		IsError    bool           `json:"is_error"`
 		ToolSpanID string         `json:"tool_span_id"`
+		RequestID  string         `json:"request_id"`
+		Result     string         `json:"result"`
 		Args       map[string]any `json:"args"`
 	}
 	if err := json.Unmarshal([]byte(data), &d); err != nil {
@@ -122,10 +135,17 @@ func (a *App) ingestToolActivity(event string, agent int64, thread, data string,
 	}
 	name := firstNonEmptyString(d.Name, d.Tool)
 	call := firstNonEmptyString(d.ID, d.CallID, d.ToolCallID)
-	if call == "" || len(call) > 1024 || (event == "tool.call" && !visibleActivityTool(name)) {
+	if call == "" || len(call) > 1024 {
 		return nil
 	}
 	at := activityTime(ts)
+	if event == "tool.call" && isActivityHeadingTool(name) {
+		a.ingestHeadingCall(chat, agent, thread, call, d.RequestID, d.Args, at)
+		return nil
+	}
+	if event == "tool.call" && !visibleActivityTool(name) {
+		return nil
+	}
 	tx, err := a.store.db.Begin()
 	if err != nil {
 		return err
@@ -140,7 +160,7 @@ func (a *App) ingestToolActivity(event string, agent int64, thread, data string,
 			spawnThread, _ = d.Args["id"].(string)
 			spawnThread = truncateActivity(spawnThread, 256)
 		}
-		_, err = tx.Exec(`INSERT INTO conversation_tool_activity(conversation_id,agent_id,thread_id,call_id,name,reason,started_at,tool_span_id,spawn_thread_id) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, chat, agent, thread, call, truncateActivity(name, 256), truncateActivity(d.Reason, 500), at, span, spawnThread)
+		_, err = tx.Exec(`INSERT INTO conversation_tool_activity(conversation_id,agent_id,thread_id,call_id,name,reason,started_at,tool_span_id,spawn_thread_id,request_id) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`, chat, agent, thread, call, truncateActivity(name, 256), truncateActivity(d.Reason, 500), at, span, spawnThread, truncateActivity(d.RequestID, 256))
 		if err != nil {
 			return err
 		}
@@ -164,8 +184,11 @@ func (a *App) ingestToolActivity(event string, agent int64, thread, data string,
 		if d.DurationMs != nil && *d.DurationMs >= 0 {
 			item.DurationMs = d.DurationMs
 		}
+		if item.Subject == "" && operatorConversation(tx, chat) {
+			item.Subject = resultSubject(d.Result)
+		}
 		item.Revision++
-		_, err = tx.Exec(`UPDATE conversation_tool_activity SET status=?,ended_at=?,revision=?,duration_ms=? WHERE id=?`, item.Status, item.EndedAt, item.Revision, item.DurationMs, item.ID)
+		_, err = tx.Exec(`UPDATE conversation_tool_activity SET status=?,ended_at=?,revision=?,duration_ms=?,subject=? WHERE id=?`, item.Status, item.EndedAt, item.Revision, item.DurationMs, item.Subject, item.ID)
 	}
 	if err != nil {
 		return err
@@ -189,8 +212,23 @@ func truncateActivity(s string, n int) string {
 
 // A lost telemetry feed must not leave a permanent running indicator after restart.
 func (s *store) interruptToolActivities() error {
-	_, err := s.db.Exec(`UPDATE conversation_tool_activity SET status='interrupted',revision=revision+1 WHERE status='running'`)
-	return err
+	if _, err := s.db.Exec(`UPDATE conversation_tool_activity SET status='interrupted',revision=revision+1 WHERE status='running'`); err != nil {
+		return err
+	}
+	return s.endAllOpenHeadings()
+}
+
+// operatorConversation reports whether only operators read the conversation,
+// so a call's subject may be shown there. Visitor conversations never get one.
+// It reads through the caller's transaction: the store has one connection.
+func operatorConversation(q interface {
+	QueryRow(string, ...any) *sql.Row
+}, chat string) bool {
+	var audience string
+	if err := q.QueryRow(`SELECT COALESCE(audience,'') FROM conversations WHERE id=?`, chat).Scan(&audience); err != nil {
+		return false
+	}
+	return audience != "public"
 }
 
 func (s *store) interruptMainToolActivities() error {

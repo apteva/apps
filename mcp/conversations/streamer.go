@@ -38,22 +38,23 @@ import (
 // StreamFrame mirrors channel-chat's wire shape so the dashboard's
 // existing streaming-bubble machinery ports to the panel unchanged.
 type StreamFrame struct {
-	Snapshot       bool                `json:"snapshot,omitempty"`
-	Frames         []StreamFrame       `json:"frames,omitempty"`
-	Progress       *ResponseProgress   `json:"response_progress,omitempty"`
-	Activity       *ToolActivity       `json:"tool_activity,omitempty"`
-	Worker         *ConversationWorker `json:"worker,omitempty"`
-	AfterMessageID int64               `json:"after_message_id,omitempty"`
-	Type           string              `json:"type"` // always "stream"
-	ConversationID string              `json:"chat_id"`
-	AgentID        int64               `json:"agent_id,omitempty"`
-	ThreadID       string              `json:"thread_id"`
-	CallID         string              `json:"call_id"`
-	RunID          string              `json:"run_id,omitempty"`
-	Text           string              `json:"text"`
-	Phase          string              `json:"phase,omitempty"`
-	Done           bool                `json:"done"`
-	CreatedAt      time.Time           `json:"created_at"`
+	Snapshot        bool                `json:"snapshot,omitempty"`
+	Frames          []StreamFrame       `json:"frames,omitempty"`
+	Progress        *ResponseProgress   `json:"response_progress,omitempty"`
+	Activity        *ToolActivity       `json:"tool_activity,omitempty"`
+	ActivityHeading *ActivityHeading    `json:"activity_heading,omitempty"`
+	Worker          *ConversationWorker `json:"worker,omitempty"`
+	AfterMessageID  int64               `json:"after_message_id,omitempty"`
+	Type            string              `json:"type"` // always "stream"
+	ConversationID  string              `json:"chat_id"`
+	AgentID         int64               `json:"agent_id,omitempty"`
+	ThreadID        string              `json:"thread_id"`
+	CallID          string              `json:"call_id"`
+	RunID           string              `json:"run_id,omitempty"`
+	Text            string              `json:"text"`
+	Phase           string              `json:"phase,omitempty"`
+	Done            bool                `json:"done"`
+	CreatedAt       time.Time           `json:"created_at"`
 }
 
 type streamState struct {

@@ -629,3 +629,53 @@ gpt-6.2-sol in 75.5 s (7 iterations, 139K tokens), kimi-k3.1-pro in 95.8 s
 (9 iterations, 203K tokens). With the 0.39.3 wording Sonnet also passed (27.7 s),
 so the scenario guards the flow but does not reproduce the prod slip, which
 happened once in 311 operator messages.
+
+## Activity headings (0.40.0)
+
+```sh
+GOWORK=off go test -run 'ActivityHeading|ResultSubject|ActivitySubjects|ActivityTool' .
+bun test frontend/tests/activity-headings.test.ts
+bun x --no-install playwright test --config frontend/playwright.config.ts frontend/tests/activity-headings.browser.ts
+GOWORK=off apteva test --tier 3 --provider openai-codex --model gpt-6.2-sol scenarios/35-activity-heading.yaml
+GOWORK=off apteva test --tier 3 --provider opencode-go --model kimi-k3.1-pro scenarios/35-activity-heading.yaml
+```
+
+The Go tests cover:
+- starting and finishing a heading, and the validation of both;
+- only the starting thread can finish it;
+- a finish without `activity_id` closes the open heading;
+- a new heading ends the previous one, and so do the final send and a restart;
+- the default destination for chat threads and main, and main limited to the conversation it answers;
+- Core's `tool.call` linking a heading and its calls by response id, in either order;
+- a start the tool rejects never shows, and the finishing call is not a new heading;
+- subjects read from results, including cut-short ones, and never stored in public conversations;
+- the live title streamed while the heading call is written;
+- the tool described, preloaded in chat threads, and named in both reply contracts.
+
+The TS tests cover the grouping rule:
+- own response first, then a heading still open in the same thread;
+- a new heading splits the group;
+- live headings claim only the calls being written with them;
+- reason folding.
+
+The browser tests run on the dashboard and external hosts. They check:
+- the heading replaces "+N" and shows "5 running", then "5 done", then the agent's result;
+- three calls with one reason fold into a counted row that opens to their subjects, while two stay as rows;
+- a later call outside the closed heading starts its own group;
+- everything survives a reload;
+- the live title shows over "1 writing · 2 ready".
+
+Scenario 35 seeds 12 Personal todos, 9 of them overdue. It asks for all overdue ones to be moved, priority 1–2 to today and the rest to a date three days out. It checks:
+- every overdue todo moved;
+- at least 80% of the writes sit under a heading by the chat's rule;
+- every heading that holds them has a title and was closed with `status=done` and a result;
+- a following one-lookup question gets no heading.
+
+Sonnet runs through the Claude subscription recipe above, on a copy with `model_override: {provider: claude-subscription, model: sonnet}`.
+
+2026-11-30 results on the release code. Claude subscription Sonnet 5.5 passed in 58.6 s (10 iterations, 411K tokens): it started the heading in the same response as its lookups and nine updates, and finished it in the same response as its final message. gpt-6.2-sol passed in 101.0 s (12 iterations, 256K tokens): it started the heading in a response of its own, then the updates, so they joined it as the open heading. kimi-k3.1-pro passed in 76.6 s (10 iterations, 246K tokens). In all three, every update sat under the heading and the one-lookup follow-up got none.
+
+The tests found three bugs before release:
+- The subject lookup read the database outside the ingest transaction. With the store's single connection, that deadlocked every tool result.
+- The stream parser never kept `title` values, so the live title never showed.
+- Main's heading without `conversation_id` was rejected, although the schema said it went to the conversation main answers. Sonnet answering as main hit this on its first run: the start failed, so it had no heading to finish.

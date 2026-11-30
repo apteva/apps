@@ -78,6 +78,26 @@ only by a timed wait (see below). The conversation is
 durable: deliver the final outcome even if the user disconnected, and never
 repeat or paraphrase a message whose send already succeeded.
 
+### Activity headings over a run of calls
+
+When one step of the work is a run of 3 or more similar work tool calls
+(rescheduling 81 todos, archiving 12 tasks, reading 5 files), put one short
+heading over them with `conversations_activity`, so the person sees what the
+run does instead of a list of individual calls:
+
+1. Start it first, in the same response as those calls: `title` only, present
+   tense, about 10 words saying what and how many ("Rescheduling 81 todos to 4
+   dates"). It returns an `activity_id`.
+2. Make the calls. Calls in later responses stay under the heading while it is
+   open.
+3. Finish it in the same response as your next message: `activity_id`,
+   `status=done` (or `failed`), and `result`, one past-tense line with counts
+   ("Rescheduled 81 todos: 11 today, 30 Dec 1, 40 Dec 7").
+
+A heading is not a reply: the person still gets your acknowledgement and
+final outcome through `conversations_send`, unchanged. Skip it for one or
+two calls. A heading you leave open ends when you send your final message.
+
 ### Confirming a timed wait
 
 When the user asks you to check or act later and your only next action is Core

@@ -1,0 +1,42 @@
+name: conversations-activity-heading
+description: One step that is a run of similar todo writes gets one agent-written activity heading, opened with the calls and closed with a past-tense result; a single lookup gets none.
+timeout: 12m
+max_iterations: 120
+setup:
+  app:
+    path: .
+  apps:
+    - path: ../todo
+  agents: 1
+  driver: ["go", "-C", "..", "test", "-tags=scenario", "-run", "^TestScenario_ActivityHeadingOverRun$", "-v", "-count=1", "-timeout=11m", "."]
+directive: |
+  # Role
+  You are this agent.
+
+  # Operating Rules
+  - Prefer direct, useful action over commentary.
+  - Ask before irreversible or high-blast-radius actions.
+
+  # Inputs and Events
+  - Treat user messages, app events, and channel messages as work requests.
+
+  # Tools and Integrations
+  - Use available tools when they materially improve the result.
+
+  # Schedule
+  - Work reactively unless a subscription, schedule, or user request says otherwise.
+
+  # Escalation and Safety
+  - Pause and ask when the next action is ambiguous, destructive, or externally visible.
+
+  # Tone
+  - Be concise, specific, and clear.
+
+  All todos here are isolated test data.
+budget:
+  total_tokens: 900000
+trajectory_assert:
+  - tool_called_with:
+      tool: conversations_activity
+      args:
+        status: done

@@ -1,0 +1,65 @@
+import { expect,test } from "@playwright/test";
+
+// An agent's activity heading names a run of its calls ("Rescheduling 5 todos")
+// in place of one call's reason, then shows the outcome it wrote.
+for (const host of ["dashboard","external"]) {
+ test(`${host}: an activity heading names its calls and closes with the result`,async({page,request})=>{
+  await request.post("/reset");await page.goto(`/?host=${host}`);
+  await expect(page.getByTitle("Live")).toBeVisible();
+  const chat=host==="dashboard"?"chat-operator":"chat-visitor-a";
+  const t0=Date.now()-60_000;
+  const at=(ms:number)=>new Date(t0+ms).toISOString();
+  const heading={id:7,chat_id:chat,agent_id:41,thread_id:chat,call_id:"act-call",request_id:"req-1",title:"Rescheduling 5 todos to 2 dates",result:"",status:"running",started_at:at(0),ended_at:"",revision:1};
+  await request.post("/emit",{data:{chat_id:chat,activity_heading:heading}});
+  const subjects=["Pay rent","Call the bank","Book dentist","Renew passport","Send invoice"];
+  const tool=(i:number,status:string)=>({id:700+i,chat_id:chat,agent_id:41,thread_id:chat,call_id:`todo-${i}`,request_id:"req-1",
+   name:"todo_update",reason:i<3?"Moving to today":"Moving to Dec 7",status,started_at:at(10+i),ended_at:status==="running"?"":at(500+i),
+   ...(status==="running"?{}:{subject:subjects[i]}),revision:status==="running"?1:2});
+  for (let i=0;i<5;i++) await request.post("/emit",{data:{chat_id:chat,tool_activity:tool(i,"running")}});
+  const rows=page.locator(".chat-tool-activity");
+  await expect(rows).toHaveCount(1);
+  const row=rows.first();
+  await expect(row.locator(".chat-tool-copy").first()).toHaveText("Rescheduling 5 todos to 2 dates");
+  // The heading replaces "+4": it already says what the run is.
+  await expect(row.getByText("+4",{exact:true})).toHaveCount(0);
+  await expect(row.locator("[data-heading-status]")).toHaveText("5 running");
+  for (let i=0;i<5;i++) await request.post("/emit",{data:{chat_id:chat,tool_activity:tool(i,"completed")}});
+  await expect(row.locator("[data-heading-status]")).toHaveText("5 done");
+  await request.post("/emit",{data:{chat_id:chat,activity_heading:{...heading,status:"done",result:"Rescheduled 5 todos: 3 today, 2 Dec 7",ended_at:at(600),revision:2}}});
+  await expect(row.locator(".chat-tool-copy").first()).toHaveText("Rescheduled 5 todos: 3 today, 2 Dec 7");
+  // Expanded, three calls with one reason fold into a counted row; two stay as rows.
+  await row.getByRole("button").first().click();
+  const group=row.locator("[data-reason-group]");
+  await expect(group).toHaveCount(1);
+  await expect(group.locator("[data-reason-count]")).toHaveText("3");
+  await expect(row.getByText("Moving to Dec 7 · Renew passport")).toBeVisible();
+  await group.getByRole("button").click();
+  await expect(group.locator("[data-tool-subject]")).toHaveText(["Pay rent","Call the bank","Book dentist"]);
+  await page.screenshot({path:test.info().outputPath("activity-heading-expanded.png")});
+  // A later call outside the closed heading starts its own group.
+  await request.post("/emit",{data:{chat_id:chat,tool_activity:{...tool(5,"running"),id:799,call_id:"later",request_id:"req-2",name:"tasks_list",reason:"Checking tasks",started_at:at(5000)}}});
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(1)).toHaveAttribute("aria-label",/Checking tasks/);
+  // The heading comes back from history.
+  await page.reload();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first().locator(".chat-tool-copy").first()).toHaveText("Rescheduled 5 todos: 3 today, 2 Dec 7");
+  await expect(rows.first().locator("[data-heading-status]")).toHaveText("5 done");
+ });
+}
+
+test("a heading the model is still writing names the calls it is writing",async({page,request})=>{
+ await request.post("/reset");await page.goto("/?host=dashboard");
+ await expect(page.getByTitle("Live")).toBeVisible();
+ const chat="chat-operator";
+ const start=new Date(Date.now()-1000).toISOString();
+ const frame={chat_id:chat,agent_id:41,thread_id:chat,call_id:"",text:"",done:false};
+ const progress={run_id:"response-heading",revision:1,after_message_id:0,started_at:start,activity_title:"Archiving 3 finished tasks",activity_call_id:"act-live"};
+ const ready=(id:string)=>({call_id:id,tool_name:"tasks_archive",reason:"Archiving task",arg_bytes:40,started_at:start,ready_at:new Date().toISOString()});
+ await request.post("/emit",{data:{...frame,response_progress:{...progress,phase:"preparing_tool",revision:2,tool_name:"tasks_archive",call_id:"c-3",tool_reason:"Archiving task",ready_tools:[ready("c-1"),ready("c-2")]}}});
+ const rows=page.locator(".chat-tool-activity");
+ await expect(rows).toHaveCount(1);
+ await expect(rows.first().locator(".chat-tool-copy").first()).toHaveText("Archiving 3 finished tasks");
+ await expect(rows.first().locator("[data-heading-status]")).toHaveText("1 writing · 2 ready");
+ await page.screenshot({path:test.info().outputPath("activity-heading-live.png")});
+});

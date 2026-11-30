@@ -32,6 +32,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Method: "GET", Pattern: "/attachment-reference", Handler: a.handleAttachmentReference},
 		{Pattern: "/changes", Handler: a.handleChanges},
 		{Method: "GET", Pattern: "/activity", Handler: a.handleToolActivity},
+		{Method: "GET", Pattern: "/activity/headings", Handler: a.handleActivityHeadings},
 		{Method: "GET", Pattern: "/activity-summary", Handler: a.handleActivitySummary},
 		{Method: "GET", Pattern: "/workers", Handler: a.handleWorkers},
 		{Method: "GET", Pattern: "/workers/activity", Handler: a.handleWorkerActivity},

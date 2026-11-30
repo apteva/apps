@@ -29,6 +29,10 @@ type ResponseProgress struct {
 	// Calls whose arguments are complete (Core's llm.tool_ready) but that
 	// have not started running yet, in the order they became ready.
 	ReadyTools []ReadyTool `json:"ready_tools,omitempty"`
+	// The title of an activity heading the model wrote in this pass, read
+	// from its streamed arguments before Core runs the calls under it.
+	ActivityTitle  string `json:"activity_title,omitempty"`
+	ActivityCallID string `json:"activity_call_id,omitempty"`
 }
 
 // ReadyTool is a tool call the model has finished writing while it is still
@@ -62,6 +66,10 @@ type responseProgressState struct {
 	// its label and start time when it is reported ready after the model
 	// has moved on to the next call.
 	written map[string]ReadyTool
+	// Argument stream of an activity heading call (see ActivityTitle).
+	activityCall   string
+	activityArgs   strings.Builder
+	activityParser flatStringParser
 	// tokens is what the responding thread's model calls used (in + out).
 	tokens int64
 }
@@ -111,6 +119,35 @@ func (p *responseProgressState) clearModelPass() {
 	p.resetToolArgs()
 	p.ReadyTools = nil
 	p.written = nil
+	p.ActivityTitle, p.ActivityCallID, p.activityCall = "", "", ""
+	p.activityArgs.Reset()
+	p.activityParser = flatStringParser{}
+}
+
+// trackActivityTitle reads an activity heading's title from its streamed
+// arguments and reports when it becomes known. The heading shows over the
+// calls written after it while they are still being written.
+func (p *responseProgressState) trackActivityTitle(callID, chunk string) bool {
+	if callID != p.activityCall {
+		p.activityCall = callID
+		p.activityArgs.Reset()
+		p.activityParser = flatStringParser{}
+	}
+	if p.activityParser.titleSeen || p.activityArgs.Len() >= maxReasonScanBytes {
+		return false
+	}
+	p.activityArgs.WriteString(chunk)
+	p.activityParser.consume(p.activityArgs.String())
+	if !p.activityParser.titleSeen {
+		return false
+	}
+	p.activityArgs.Reset()
+	title := truncateRunes(strings.Join(strings.Fields(p.activityParser.title), " "), headingTitleRunes)
+	if title == "" {
+		return false
+	}
+	p.ActivityTitle, p.ActivityCallID = title, callID
+	return true
 }
 
 func (p *responseProgressState) readyIndex(callID string) int {
@@ -517,6 +554,14 @@ func (s *streamer) ingestProgress(event string, agent int64, thread, chat, raw s
 		}
 		p.clearModelPass()
 	case "llm.tool_chunk":
+		if isActivityHeadingTool(name) {
+			if !p.trackActivityTitle(firstNonEmptyString(d.ID, d.CallID, d.ToolCallID), firstNonEmptyString(d.Chunk, d.Delta)) {
+				s.mu.Unlock()
+				return
+			}
+			argsChanged = true
+			break
+		}
 		if !visibleActivityTool(name) {
 			s.mu.Unlock()
 			return

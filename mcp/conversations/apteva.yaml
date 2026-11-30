@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: conversations
 display_name: Conversations
-version: 0.39.4
+version: 0.40.0
 description: |
   One conversation system for dashboard chat and the inbox
   (approvals, reports, alerts, questions, and forms). Inbox items are messages — an
@@ -162,6 +162,7 @@ provides:
   mcp_tools:
     - { name: resolve_thread_identity, exposure: app_only, description: "Resolve the external principal bound to an agent thread. Restricted to configured trusted sibling app installations and the authenticated project." }
     - { name: send,             description: "Reply from the originating conversation thread to that exact conversation. Present each app resource once; preserve its producer-supplied resource={app_install_id,resource_type,resource_id} and reuse that view during follow-ups. The operator controls side-panel/floating placement. For useful ongoing live work, attach the view once in a progress message, then send text-only follow-ups and final outcome unless explicitly refreshing the same resource. Never invent resource locators or extend a resource lifetime because it is pinned. Optionally attach one next user-message draft to a final reply using components=[{app:conversations,name:reply-suggestions,props:{items:[{id:next,text:USER_MESSAGE}]}}]. Suggestions only prepare a user draft; never execute them, add an interaction, or send an extra message to propose one. Omit for routine exchanges. Args: conversation_id, text?, phase? (acknowledgement|progress|final), components?, attachments?. Interactive question-card/form-card components use interaction fields/actions; blocking defaults false and inbox defaults true. Continue using a stated assumption and finish without waiting for optional answers. Blocking widgets require phase=final, then pace; answers return asynchronously as component.result to the requesting thread. Widgets never replace approval authorization. Main routes requested outcomes back to the originating thread; generic workers report to their parent and are never granted Conversations tools. Acknowledge before work. For a confirmation followed only by Core pace/timed waiting, use phase=final before pace; the later timer wake is a fresh response. Do not use acknowledgement/progress just to keep a future follow-up open. For short flows, including several related tool calls, keep working through to the final outcome without a progress update. Tool count or a routine stage boundary alone is not a reason to send an update. For longer work, complete a substantial batch before sending a concise progress update, and only when meaningful work remains. Combine nearby milestones; normally leave about a minute between updates unless the user needs to know about a blocker, material plan change, or decision sooner. Do not narrate individual tool calls, routine retries, or unchanged waits. If completion is near, finish and send the final outcome instead. Use short paragraphs and simple lists; avoid Markdown tables, raw HTML, and transport-specific syntax. Basic formatting is adapted per bound surface." }
+    - { name: activity,         description: "Put one short heading in the chat over a run of 3 or more similar work tool calls, then close it with the outcome. Start: title only, present tense, about 10 words saying what and how many (\"Rescheduling 81 todos to 4 dates\"). Call it first, in the same response as those calls. Finish: activity_id, status=done or failed, and result, one past-tense line (\"Rescheduled 81 todos: 11 today, 30 Dec 1\"), in the same response as your next message. It is not a reply: the person still gets conversations_send. Skip it for one or two calls." }
     - { name: request_approval, description: "Ask the operator to approve gated work owned by main or by the originating conversation thread. Use the operator conversation that owns the work and preserve its conversation_id through delegation and escalation. For autonomous work, search for the relevant work topic first and create one only when none fits. Generic workers report the blocked decision to their parent. Refused in public conversations. Args: conversation_id, title, body?, actions? (default Approve/Deny; custom entries require id, label, optional style primary/secondary/danger). Request the card directly. The verdict returns to the asking thread as approval.result." }
     - name: report
       description: >-
@@ -336,22 +337,9 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: conversations/v0.39.4, entry: mcp/conversations }
+  source: { repo: github.com/apteva/apps, ref: conversations/v0.40.0, entry: mcp/conversations }
   port: 8080
   health_check: /health
-  artifacts:
-    linux-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.39.4/conversations-v0.39.4-linux-amd64.tar.gz
-      sha256: 2240bc6f3aae19dd3e36797a88f85c882cdd19d91c73fdf835ed2de8dd1a716b
-    linux-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.39.4/conversations-v0.39.4-linux-arm64.tar.gz
-      sha256: aec8d6a534e6ab7b840ef1e5a170d28533780cd844e7a85a8d7c29c58e57ec36
-    darwin-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.39.4/conversations-v0.39.4-darwin-arm64.tar.gz
-      sha256: f48090b7ff3593ef1f368de30341ff3eefcc7df2836d863e6c0fe51282d83f25
-    darwin-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.39.4/conversations-v0.39.4-darwin-amd64.tar.gz
-      sha256: c8eb9ed2732b1ed822f15a7d76f4f7e66562740c0dbf1f050580105e7fc54d90
 
 db:
   driver: sqlite

@@ -209,8 +209,9 @@ func TestInteractiveSchemaValidationAndExistingCards(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	// Interactive components add no tools. keep_thread (v0.27) is the
-	// lifecycle tool for conversation threads, not an interaction tool.
-	if len(names) != 10 {
+	// lifecycle tool for conversation threads and activity (v0.40) labels a
+	// run of calls; neither is an interaction tool.
+	if len(names) != 11 {
 		t.Fatalf("added tools: %v", names)
 	}
 }

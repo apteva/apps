@@ -24,6 +24,66 @@ export interface ToolActivity {
   durationMs?: number;
   startedAt: number;
   finishedAt?: number;
+  /** The model response the call came from (live: the response being written). */
+  requestId?: string;
+  /** The item the call acted on, from its result. */
+  subject?: string;
+}
+
+/** A heading the agent wrote over a run of its calls ("Rescheduling 81 todos"). */
+export interface TimelineHeading {
+  id: string;
+  agentId: number;
+  threadId: string;
+  /** Calls from this model response belong under it. */
+  requestId?: string;
+  title: string;
+  /** The agent's past-tense outcome, once it closed the heading. */
+  result?: string;
+  status: string;
+  startedAt: number;
+  finishedAt?: number;
+  /** Read from the arguments the model is still writing. */
+  live?: boolean;
+}
+
+// A heading recorded before Core reported its response id claims calls that
+// started this long before it: Core dispatches the calls of one response
+// together, and the heading's own record can land a moment after them.
+const HEADING_START_SLACK_MS = 2000;
+
+/** The heading a call belongs under: the one from its own model response,
+ * else a heading of its thread that was open when the call started. */
+export function headingForTool(tool: ToolActivity, headings: TimelineHeading[]): TimelineHeading | undefined {
+  if (tool.requestId) {
+    const own = headings.find(heading => heading.agentId === tool.agentId && heading.requestId === tool.requestId);
+    if (own) return own;
+  }
+  let open: TimelineHeading | undefined;
+  for (const heading of headings) {
+    if (heading.live || heading.agentId !== tool.agentId || heading.threadId !== tool.threadId) continue;
+    const slack = heading.requestId ? 0 : HEADING_START_SLACK_MS;
+    if (tool.startedAt < heading.startedAt - slack) continue;
+    if (heading.finishedAt !== undefined && tool.startedAt > heading.finishedAt) continue;
+    if (!open || heading.startedAt >= open.startedAt) open = heading;
+  }
+  return open;
+}
+
+export interface ReasonGroup { key: string; reason: string; tools: ToolActivity[] }
+
+/** Calls of one tool with the same reason ("Moving to today") form one group,
+ * in the order the first of each appeared. */
+export function groupToolsByReason(tools: ToolActivity[]): ReasonGroup[] {
+  const groups = new Map<string, ReasonGroup>();
+  for (const tool of tools) {
+    const reason = tool.reason.trim();
+    const key = `${tool.name}\u0000${reason}`;
+    const group = groups.get(key);
+    if (group) group.tools.push(tool);
+    else groups.set(key, { key, reason, tools: [tool] });
+  }
+  return [...groups.values()];
 }
 
 
@@ -34,7 +94,7 @@ export type ChatTimelineItem =
   | { kind: "stream"; key: string; ts: number; endTs: number; stream: TimelineStream }
   | { kind: "message"; key: string; ts: number; endTs: number; message: ChatMessageRow; compactBefore: boolean }
   | { kind: "tool"; key: string; ts: number; endTs: number; tool: ToolActivity }
-  | { kind: "toolGroup"; key: string; ts: number; endTs: number; tools: ToolActivity[]; parallel: boolean }
+  | { kind: "toolGroup"; key: string; ts: number; endTs: number; tools: ToolActivity[]; parallel: boolean; heading?: TimelineHeading }
   | { kind: "day"; key: string; ts: number }
   | { kind: "time"; key: string; ts: number };
 
@@ -62,6 +122,7 @@ export function buildChatTimeline(
   tools: Iterable<ToolActivity>,
   now = Date.now(),
   streams: TimelineStream[] = [],
+  headings: TimelineHeading[] = [],
 ): ChatTimelineItem[] {
   type RawItem =
     | { kind: "stream"; ts: number; stream: TimelineStream }
@@ -97,6 +158,7 @@ export function buildChatTimeline(
 
   const content: ContentTimelineItem[] = [];
   let pendingTools: ToolActivity[] = [];
+  let pendingHeading: TimelineHeading | undefined;
   const flushTools = () => {
     if (pendingTools.length === 0) return;
     const first = pendingTools[0]!;
@@ -107,8 +169,10 @@ export function buildChatTimeline(
       endTs: Math.max(...pendingTools.map((tool) => tool.finishedAt || tool.startedAt)),
       tools: pendingTools,
       parallel: toolsOverlap(pendingTools),
+      ...(pendingHeading ? { heading: pendingHeading } : {}),
     });
     pendingTools = [];
+    pendingHeading = undefined;
   };
 
   for (const item of raw) {
@@ -137,7 +201,11 @@ export function buildChatTimeline(
       continue;
     }
     // Messages delimit tool groups. Time spent thinking or executing must
-    // not split one uninterrupted sequence into additional summary rows.
+    // not split one uninterrupted sequence into additional summary rows. An
+    // agent's activity heading starts its own group and ends the previous one.
+    const heading = headings.length ? headingForTool(item.tool, headings) : undefined;
+    if (pendingTools.length > 0 && heading?.id !== pendingHeading?.id) flushTools();
+    pendingHeading = heading;
     pendingTools.push(item.tool);
   }
   flushTools();
@@ -193,6 +261,8 @@ export function isApprovalRequestTool(name: string): boolean {
 export function isVisibleChatTool(name: string): boolean {
   const normalized = name.trim().toLowerCase();
   if (["", "search_tools", "send", "pace", "done", "wait", "think"].includes(normalized)) return false;
+  // An activity heading is drawn as the heading over its calls, not as a row.
+  if (normalized === "conversations_activity" || normalized.endsWith("_conversations_activity")) return false;
   // Approval requests are represented by the durable approval card. Showing
   // their internal tool activity as a second transcript row duplicates the
   // decision UI and exposes an implementation detail to the operator.
