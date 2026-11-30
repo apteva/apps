@@ -207,7 +207,7 @@ func (a *App) toolBillsAdjust(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if err == nil {
 		err = loadBillChildren(ctx.AppDB(), pid, b)
 	}
-	_ = flushOutbox(ctx)
+	kickOutbox(ctx)
 	return map[string]any{"bill": b}, err
 }
 func (a *App) obligationTools() []sdk.Tool {

@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: bills
 display_name: Bills
-version: 0.4.0
+version: 0.5.0
 description: |
   Vendors, bills, and bill payments for Apteva agents and human teams.
   The accounts-payable mirror of the `billing` app — money OUT instead
@@ -19,6 +19,10 @@ description: |
   bill.adjusted, events for bills created already paid, delivery through
   a transactional outbox with stable event IDs, and an operator route to
   republish past payments.
+  v0.5.0 offers event history for bill.payment_recorded and bill.adjusted,
+  so a reader can fetch past money events with the same IDs and payloads
+  as live ones, and publishes them with their event IDs. The republish
+  route is deprecated.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/bills
@@ -162,11 +166,14 @@ provides:
     # Money events are delivered through a transactional outbox with a stable
     # event_id (deduplicate on it). Each carries the bill snapshot (id,
     # vendor_id, status, currency, total_cents, amount_paid_cents,
-    # credit_minor, ...).
+    # credit_minor, ...). The two topics marked history: true can be read
+    # back through event history with the same event IDs and payloads.
     - name: bill.payment_recorded
-      description: "Money left the account for a bill, including bills created already paid. Carries event_id (bill-payment:<payment_id>), payment_id, payment_amount_cents, payment_method, payment_currency and sent_at, plus the bill snapshot. republished: true on an operator replay."
+      history: true
+      description: "Money left the account for a bill, including bills created already paid. Carries event_id (bill-payment:<payment_id>), payment_id, payment_amount_cents, payment_method, payment_currency and sent_at, plus the bill snapshot. History: positive payments, recorded at sent_at."
     - name: bill.adjusted
-      description: "A credit, refund or payment reversal was recorded. Carries event_id (bill-adjustment:<adjustment_id>), adjustment_id, adjustment_kind, adjustment_amount_minor and adjustment_reason. Refunds and reversals also carry the negative payment (payment_id, negative payment_amount_cents, payment_method, sent_at = when it was recorded); credits carry no cash fields."
+      history: true
+      description: "A credit, refund or payment reversal was recorded. Carries event_id (bill-adjustment:<adjustment_id>), adjustment_id, adjustment_kind, adjustment_amount_minor and adjustment_reason. Refunds and reversals also carry the negative payment (payment_id, negative payment_amount_cents, payment_method, sent_at = when it was recorded); credits carry no cash fields. History: every adjustment, recorded when it was recorded."
     - name: bill.paid
       description: "The payment in this event settled the bill. Carries event_id (bill-payment:<payment_id>:paid) and that payment's fields."
     - name: bill.added
@@ -252,7 +259,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: bills/v0.4.0
+    ref: bills/v0.5.0
     entry: mcp/bills
   port: 8080
   health_check: /health

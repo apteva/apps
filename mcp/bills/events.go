@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -24,24 +25,34 @@ import (
 //	bill.paid              bill-payment:<payment_id>:paid
 //	bill.adjusted          bill-adjustment:<adjustment_id>
 //
-// Consumers deduplicate on event_id; a republish reuses the same IDs.
+// Consumers deduplicate on event_id; event history and the deprecated
+// republish route reuse the same IDs.
 
 const (
 	outboxBatch     = 100
 	outboxMaxRounds = 20
-	outboxTimeout   = 5 * time.Second
 )
+
+// outboxTimeout bounds one publish; a var so tests can shorten it.
+var outboxTimeout = 5 * time.Second
 
 var outboxMu sync.Mutex
 
-// billEventFieldsTx is the bill snapshot every money event carries: the same
-// fields emitBill sends, read inside the writing transaction.
-func billEventFieldsTx(tx *sql.Tx, billID int64) (string, map[string]any, error) {
+// rowQuerier is satisfied by *sql.Tx and *sql.DB, so the live path (inside
+// the writing transaction) and event history (a plain read) build payloads
+// with the same code.
+type rowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// billEventFields is the bill snapshot every money event carries: the same
+// fields emitBill sends.
+func billEventFields(q rowQuerier, billID int64) (string, map[string]any, error) {
 	var (
 		pid, invoiceNumber, status, currency, category, due, paidAt, sourceKey string
 		vendorID, total, paid, credit                                          int64
 	)
-	err := tx.QueryRow(
+	err := q.QueryRow(
 		`SELECT b.project_id, b.vendor_id, COALESCE(b.vendor_invoice_number,''), b.status,
 		        b.total_cents, b.amount_paid_cents, b.currency, COALESCE(b.category,''),
 		        COALESCE(CAST(b.due_date AS TEXT),''), COALESCE(CAST(b.paid_at AS TEXT),''),
@@ -68,13 +79,13 @@ func billEventFieldsTx(tx *sql.Tx, billID int64) (string, map[string]any, error)
 	}, nil
 }
 
-// paymentEventFieldsTx names the payment the way Billing's payment.recorded
+// paymentEventFields names the payment the way Billing's payment.recorded
 // does (payment_id, payment_amount_cents, payment_method), with sent_at as the
 // date the money left. Refunds and reversals are negative amounts.
-func paymentEventFieldsTx(tx *sql.Tx, paymentID int64) (map[string]any, error) {
+func paymentEventFields(q rowQuerier, paymentID int64) (map[string]any, error) {
 	var amount int64
 	var method, sentAt, currency string
-	if err := tx.QueryRow(
+	if err := q.QueryRow(
 		`SELECT amount_cents, method, CAST(sent_at AS TEXT), currency FROM bill_payments WHERE id = ?`, paymentID,
 	).Scan(&amount, &method, &sentAt, &currency); err != nil {
 		return nil, err
@@ -88,18 +99,84 @@ func paymentEventFieldsTx(tx *sql.Tx, paymentID int64) (map[string]any, error) {
 	}, nil
 }
 
-// queueBillEventTx writes one event. With requeue, an existing row is reset
-// to undelivered with a fresh payload (the republish path); otherwise an
-// existing ID is left alone, so a retried write never queues a duplicate.
-func queueBillEventTx(tx *sql.Tx, billID int64, topic, eventID string, extra map[string]any, requeue bool) error {
-	pid, payload, err := billEventFieldsTx(tx, billID)
-	if err != nil {
-		return err
+// adjustmentEventFields describes an adjustment. Refunds and reversals carry
+// their negative payment's cash fields; credits carry none, since no money
+// moved.
+func adjustmentEventFields(q rowQuerier, adjustmentID int64) (map[string]any, error) {
+	var kind, reason string
+	var amount int64
+	var paymentID sql.NullInt64
+	if err := q.QueryRow(
+		`SELECT kind, amount_minor, reason, payment_id FROM bill_adjustments WHERE id = ?`, adjustmentID,
+	).Scan(&kind, &amount, &reason, &paymentID); err != nil {
+		return nil, err
 	}
+	fields := map[string]any{
+		"adjustment_id":           adjustmentID,
+		"adjustment_kind":         kind,
+		"adjustment_amount_minor": amount,
+		"adjustment_reason":       reason,
+	}
+	if kind != "credit" && paymentID.Valid {
+		cash, err := paymentEventFields(q, paymentID.Int64)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range cash {
+			fields[k] = v
+		}
+	}
+	return fields, nil
+}
+
+func paymentEventID(paymentID int64) string { return fmt.Sprintf("bill-payment:%d", paymentID) }
+
+func adjustmentEventID(adjustmentID int64) string {
+	return fmt.Sprintf("bill-adjustment:%d", adjustmentID)
+}
+
+func mergePayload(base, extra map[string]any, eventID string) map[string]any {
 	for k, v := range extra {
-		payload[k] = v
+		base[k] = v
 	}
-	payload["event_id"] = eventID
+	base["event_id"] = eventID
+	return base
+}
+
+// paymentRecordedPayload is the bill.payment_recorded payload. The live path
+// and event history both use it.
+func paymentRecordedPayload(q rowQuerier, billID, paymentID int64) (string, map[string]any, error) {
+	pid, bill, err := billEventFields(q, billID)
+	if err != nil {
+		return "", nil, err
+	}
+	cash, err := paymentEventFields(q, paymentID)
+	if err != nil {
+		return "", nil, err
+	}
+	return pid, mergePayload(bill, cash, paymentEventID(paymentID)), nil
+}
+
+// adjustedPayload is the bill.adjusted payload. The live path and event
+// history both use it.
+func adjustedPayload(q rowQuerier, billID, adjustmentID int64) (string, map[string]any, error) {
+	pid, bill, err := billEventFields(q, billID)
+	if err != nil {
+		return "", nil, err
+	}
+	adj, err := adjustmentEventFields(q, adjustmentID)
+	if err != nil {
+		return "", nil, err
+	}
+	return pid, mergePayload(bill, adj, adjustmentEventID(adjustmentID)), nil
+}
+
+// writeOutboxTx writes one event; its event_id is the row id. With requeue, an
+// existing row is reset to undelivered with a fresh payload (the republish
+// path); otherwise an existing ID is left alone, so a retried write never
+// queues a duplicate.
+func writeOutboxTx(tx *sql.Tx, pid, topic string, payload map[string]any, requeue bool) error {
+	eventID, _ := payload["event_id"].(string)
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -114,67 +191,72 @@ func queueBillEventTx(tx *sql.Tx, billID int64, topic, eventID string, extra map
 	return err
 }
 
-func paymentEventID(paymentID int64) string { return fmt.Sprintf("bill-payment:%d", paymentID) }
-
-func adjustmentEventID(adjustmentID int64) string {
-	return fmt.Sprintf("bill-adjustment:%d", adjustmentID)
-}
-
 // queuePaymentEventsTx queues bill.payment_recorded for a new payment, and
 // bill.paid when this payment is the one that settled the bill.
 func queuePaymentEventsTx(tx *sql.Tx, billID, paymentID int64, settled bool) error {
-	fields, err := paymentEventFieldsTx(tx, paymentID)
+	pid, payload, err := paymentRecordedPayload(tx, billID, paymentID)
 	if err != nil {
 		return err
 	}
-	if err := queueBillEventTx(tx, billID, "bill.payment_recorded", paymentEventID(paymentID), fields, false); err != nil {
+	if err := writeOutboxTx(tx, pid, "bill.payment_recorded", payload, false); err != nil {
 		return err
 	}
-	if settled {
-		return queueBillEventTx(tx, billID, "bill.paid", paymentEventID(paymentID)+":paid", fields, false)
+	if !settled {
+		return nil
 	}
-	return nil
-}
-
-// adjustmentEventFieldsTx describes an adjustment. Refunds and reversals carry
-// their negative payment's cash fields; credits carry none, since no money
-// moved.
-func adjustmentEventFieldsTx(tx *sql.Tx, adjustmentID int64) (map[string]any, error) {
-	var kind, reason string
-	var amount int64
-	var paymentID sql.NullInt64
-	if err := tx.QueryRow(
-		`SELECT kind, amount_minor, reason, payment_id FROM bill_adjustments WHERE id = ?`, adjustmentID,
-	).Scan(&kind, &amount, &reason, &paymentID); err != nil {
-		return nil, err
+	paid := map[string]any{}
+	for k, v := range payload {
+		paid[k] = v
 	}
-	fields := map[string]any{
-		"adjustment_id":           adjustmentID,
-		"adjustment_kind":         kind,
-		"adjustment_amount_minor": amount,
-		"adjustment_reason":       reason,
-	}
-	if kind != "credit" && paymentID.Valid {
-		cash, err := paymentEventFieldsTx(tx, paymentID.Int64)
-		if err != nil {
-			return nil, err
-		}
-		for k, v := range cash {
-			fields[k] = v
-		}
-	}
-	return fields, nil
+	paid["event_id"] = paymentEventID(paymentID) + ":paid"
+	return writeOutboxTx(tx, pid, "bill.paid", paid, false)
 }
 
 func queueAdjustmentEventTx(tx *sql.Tx, billID, adjustmentID int64, requeue bool, extra map[string]any) error {
-	fields, err := adjustmentEventFieldsTx(tx, adjustmentID)
+	pid, payload, err := adjustedPayload(tx, billID, adjustmentID)
 	if err != nil {
 		return err
 	}
 	for k, v := range extra {
-		fields[k] = v
+		payload[k] = v
 	}
-	return queueBillEventTx(tx, billID, "bill.adjusted", adjustmentEventID(adjustmentID), fields, requeue)
+	return writeOutboxTx(tx, pid, "bill.adjusted", payload, requeue)
+}
+
+// outboxSync makes kickOutbox deliver before returning. Tests set it; the
+// app delivers in the background so a slow gateway never holds up a request.
+var outboxSync bool
+
+// kickOutbox starts delivery right after a write. Anything it can't deliver
+// stays pending for the bills-outbox worker.
+func kickOutbox(ctx *sdk.AppCtx) {
+	if outboxSync {
+		_ = flushOutbox(ctx)
+		return
+	}
+	go func() { _ = flushOutbox(ctx) }()
+}
+
+// publishOutboxEvent sends one event with its outbox id as the platform event
+// id (PublishAppEvent), which event history requires. A platform client
+// without the event bus falls back to the acknowledged emit. Either way the
+// wait is bounded by outboxTimeout; a late success is harmless because the
+// event id lets the platform and consumers drop the retry.
+func publishOutboxEvent(ctx *sdk.AppCtx, id, pid, topic string, payload map[string]any) error {
+	bus := ctx.EventBusAPI()
+	if bus == nil {
+		c, cancel := context.WithTimeout(context.Background(), outboxTimeout)
+		defer cancel()
+		return ctx.EmitWithProjectAck(c, topic, pid, payload)
+	}
+	done := make(chan error, 1)
+	go func() { done <- bus.PublishAppEvent(pid, id, topic, payload) }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(outboxTimeout):
+		return errors.New("event publish timed out")
+	}
 }
 
 // flushOutbox delivers pending events oldest first and stops at the first
@@ -211,10 +293,7 @@ func flushOutbox(ctx *sdk.AppCtx) error {
 			if err := json.Unmarshal([]byte(ev.raw), &payload); err != nil {
 				return err
 			}
-			c, cancel := context.WithTimeout(context.Background(), outboxTimeout)
-			err := ctx.EmitWithProjectAck(c, ev.topic, ev.pid, payload)
-			cancel()
-			if err != nil {
+			if err := publishOutboxEvent(ctx, ev.id, ev.pid, ev.topic, payload); err != nil {
 				_, _ = db.Exec(`UPDATE bills_outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?`, err.Error(), ev.id)
 				return err
 			}
@@ -286,12 +365,12 @@ func republishPayments(db *sql.DB, pid, since string) (payments, adjustments int
 	}
 	mark := map[string]any{"republished": true}
 	for _, p := range pays {
-		fields, err := paymentEventFieldsTx(tx, p.id)
+		pid, payload, err := paymentRecordedPayload(tx, p.bill, p.id)
 		if err != nil {
 			return 0, 0, err
 		}
-		fields["republished"] = true
-		if err := queueBillEventTx(tx, p.bill, "bill.payment_recorded", paymentEventID(p.id), fields, true); err != nil {
+		payload["republished"] = true
+		if err := writeOutboxTx(tx, pid, "bill.payment_recorded", payload, true); err != nil {
 			return 0, 0, err
 		}
 	}
@@ -308,8 +387,10 @@ func republishPayments(db *sql.DB, pid, since string) (payments, adjustments int
 
 // POST /payments/republish[?project_id=][&since=]
 //
-// Operator action, not an MCP tool, so agents cannot run it. Delegated
-// application users are refused. Delivery happens through the outbox.
+// Deprecated in 0.5.0: readers fetch past events through event history
+// instead (see history.go). Kept for one more release. Operator action, not
+// an MCP tool, so agents cannot run it. Delegated application users are
+// refused. Delivery happens through the outbox.
 func (a *App) handleHTTPRepublishPayments(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		httpErr(w, http.StatusMethodNotAllowed, "POST only")
@@ -347,7 +428,8 @@ func (a *App) handleHTTPRepublishPayments(w http.ResponseWriter, r *http.Request
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// Deliver in the background; the worker picks up anything left.
-	go func() { _ = flushOutbox(ctx) }()
-	httpJSON(w, map[string]any{"queued_payments": payments, "queued_adjustments": adjustments, "project_id": pid})
+	kickOutbox(ctx)
+	w.Header().Set("Deprecation", "true")
+	httpJSON(w, map[string]any{"queued_payments": payments, "queued_adjustments": adjustments, "project_id": pid,
+		"deprecated": "use event history (bill.payment_recorded, bill.adjusted) instead; removed in a later release"})
 }
