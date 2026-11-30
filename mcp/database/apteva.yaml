@@ -216,7 +216,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: aae8314ad832a8ce9041205a24209dd21af248a8, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: 4f48e7cd7eb32193fd9060c1b723a2e83a2476c5, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
@@ -338,7 +338,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: aae8314ad832a8ce9041205a24209dd21af248a8, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: 4f48e7cd7eb32193fd9060c1b723a2e83a2476c5, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
@@ -460,7 +460,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: aae8314ad832a8ce9041205a24209dd21af248a8, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: 4f48e7cd7eb32193fd9060c1b723a2e83a2476c5, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
@@ -582,7 +582,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: aae8314ad832a8ce9041205a24209dd21af248a8, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: 4f48e7cd7eb32193fd9060c1b723a2e83a2476c5, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
