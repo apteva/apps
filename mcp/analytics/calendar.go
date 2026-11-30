@@ -183,6 +183,12 @@ func buildGrid(db sqlRunner, f Filter, interval string, loc *time.Location) (tim
 	if loc == nil {
 		loc = time.UTC
 	}
+	if interval == "auto" {
+		var err error
+		if interval, err = autoInterval(db, f); err != nil {
+			return timeGrid{}, err
+		}
+	}
 	if interval != "week" && interval != "month" {
 		start, end, step, err := seriesGrid(db, f, interval)
 		if err != nil {
@@ -311,4 +317,35 @@ func eventRange(db sqlRunner, f Filter) (lo, hi int64, found bool, err error) {
 		return 0, 0, false, err
 	}
 	return l.Int64, h.Int64, l.Valid, nil
+}
+
+// autoInterval picks buckets that suit the range: days up to about six
+// weeks, weeks up to about seven months, months beyond. An unbounded range
+// uses the span of the matching events.
+func autoInterval(db sqlRunner, f Filter) (string, error) {
+	start, end := f.Since, f.Until
+	if start == 0 || end == 0 {
+		lo, hi, found, err := eventRange(db, f)
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			return "day", nil
+		}
+		if start == 0 {
+			start = lo
+		}
+		if end == 0 {
+			end = hi
+		}
+	}
+	const day = int64(24 * time.Hour / time.Millisecond)
+	switch span := end - start; {
+	case span <= 45*day:
+		return "day", nil
+	case span <= 215*day:
+		return "week", nil
+	default:
+		return "month", nil
+	}
 }

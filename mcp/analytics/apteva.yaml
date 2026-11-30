@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: analytics
 display_name: Analytics
-version: 0.20.2
+version: 0.20.3
 description: |
   Generic event analytics for Apteva apps. Other apps call
   analytics_track to record typed events; analytics_query / count /
@@ -175,6 +175,16 @@ description: |
   legends, stats sit three to a row on a full-width All projects widget,
   charts skip empty leading months and label every month (year on the first
   and on January), and the widget leaves room at the bottom.
+
+  v0.20.3 makes periods clear and adds a period filter. Every stat names
+  its period ("This month · -24% vs last month"). The All projects widget
+  has a Period picker that applies one period to every entry, and the
+  Money in / out dashboard gets a Period filter (default: this month for
+  stats, the last 12 months for the chart). Under the hood, any dashboard
+  can do the same: "$filters.key|fallback" keeps a widget's own value until
+  a filter is chosen, and interval "auto" picks day, week or month buckets
+  from the range. Re-apply the template to add the filter to an existing
+  dashboard.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/analytics
@@ -535,7 +545,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: analytics/v0.20.2
+    ref: analytics/v0.20.3
     entry: mcp/analytics
   port: 8080
   health_check: /health

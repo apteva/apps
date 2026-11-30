@@ -78,8 +78,11 @@ func TestFlowTemplateSetsUpEverythingOnceForAnyApps(t *testing.T) {
 		t.Fatal(err)
 	}
 	chart := d.Widgets[3]
-	chart.Config["window"] = "all"
-	result, err := evaluateWidget(db, "p1", chart, nil)
+	if chart.Config["window"] != "$filters.period|12mo" || chart.Config["interval"] != "auto" || len(d.Config["filters"].([]any)) != 1 {
+		t.Fatalf("chart=%v filters=%v", chart.Config, d.Config["filters"])
+	}
+	chart.Config["interval"] = "month"
+	result, err := evaluateWidget(db, "p1", chart, map[string]any{"period": "all"})
 	if err != nil {
 		t.Fatal(err)
 	}

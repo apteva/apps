@@ -8,7 +8,7 @@ import {
 } from "./Management";
 import { FilterControl, requestFilters } from "./FilterControl";
 import { useLiveRefresh } from "./use-live-refresh";
-import { areaChartGeometry, WINDOW_OPTIONS } from "./dashboard-ui";
+import { areaChartGeometry, comparisonText, windowLabel, WINDOW_OPTIONS } from "./dashboard-ui";
 import SeriesChart from "./SeriesChart";
 import FlowTemplateForm from "./FlowTemplateForm";
 // AnalyticsPanel — live overview of the generic event store.
@@ -1876,6 +1876,7 @@ function WidgetView({
       style={{ fontSize: "34px", lineHeight: 1 }}
     >
       {formatMetric(data.value ?? null, metricConfig)}
+      {(data.window || data.comparison) && <div className="text-text-muted text-xs font-normal mt-2">{[windowLabel(data.window), comparisonText(data.comparison)].filter(Boolean).join(" · ")}</div>}
     </div>
   ) : widget.type === "timeseries" && Array.isArray(data.multi) ? (
     <SeriesChart multi={data.multi} config={metricConfig} />
@@ -1940,7 +1941,7 @@ function initialFilterValues(
 function staticFilterOptions(
   filter: DashboardFilter,
 ): Array<{ value: string; label: string }> {
-  if (filter.type === "date_window") {
+  if (filter.type === "date_window" && !(Array.isArray(filter.options) && filter.options.length)) {
     return WINDOW_OPTIONS;
   }
   if (!Array.isArray(filter.options)) return [];

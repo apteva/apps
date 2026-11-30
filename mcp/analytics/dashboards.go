@@ -707,7 +707,7 @@ func evaluateWidgetScoped(db sqlRunner, projectID string, projectIDs []string, w
 			if err != nil {
 				return nil, err
 			}
-			result := map[string]any{"type": w.Type, "value": value, "aggregation": "calculated", "metric": metric.Key, "metric_label": metric.Label, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}
+			result := map[string]any{"type": w.Type, "value": value, "window": stringConfig(cfg, "window", ""), "aggregation": "calculated", "metric": metric.Key, "metric_label": metric.Label, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}
 			if stringConfig(cfg, "comparison", "") == "previous_period" {
 				if since, until, ok := previousWindowRange(stringConfig(cfg, "window", ""), loc, f.Since, f.Until); ok {
 					pf := f
@@ -750,6 +750,9 @@ func evaluateWidgetScoped(db sqlRunner, projectID string, projectIDs []string, w
 		}
 		if err := addPreviousPeriodComparison(db, result, f, cfg, aggregation); err != nil {
 			return nil, err
+		}
+		if _, set := result["window"]; !set {
+			result["window"] = stringConfig(cfg, "window", "24h")
 		}
 		return result, nil
 	case "timeseries":
@@ -1390,16 +1393,28 @@ func resolveDashboardFilters(cfg map[string]any, selected map[string]any) map[st
 	return out
 }
 
+// filterPlaceholderValue resolves "$filters.key". "$filters.key|fallback"
+// gives the fallback when nothing is selected, the selection is empty, or it
+// is "default", so one dashboard filter (a period, say) can override widgets
+// that otherwise keep their own value (this month for stats, 12 months for a
+// chart).
 func filterPlaceholderValue(s string, selected map[string]any) (any, bool) {
 	const prefix = "$filters."
 	if !strings.HasPrefix(s, prefix) {
 		return nil, false
 	}
-	if selected == nil {
-		return nil, true
+	key, fallback, hasFallback := strings.Cut(strings.TrimPrefix(s, prefix), "|")
+	value, ok := selected[key]
+	if hasFallback {
+		raw := value
+		if wrapped, isMap := value.(map[string]any); isMap {
+			raw = wrapped["value"]
+		}
+		if text, isText := raw.(string); !ok || raw == nil || (isText && (text == "" || text == "default")) {
+			return fallback, true
+		}
 	}
-	value, ok := selected[strings.TrimPrefix(s, prefix)]
-	if !ok {
+	if selected == nil || !ok {
 		return nil, true
 	}
 	if wrapped, ok := value.(map[string]any); ok {

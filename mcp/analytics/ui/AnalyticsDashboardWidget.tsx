@@ -16,6 +16,9 @@ import {
   selectDashboardID,
   WINDOW_OPTIONS,
   comparisonText,
+  PERIOD_OPTIONS,
+  windowLabel,
+  withPeriod,
   globalMetricWidget,
   globalWidgetSettings,
   parseGlobalMetrics,
@@ -343,18 +346,14 @@ function MetricCard({
               : "—"}
           </div>
           <div className="mt-1 flex items-center gap-2 text-[10px] text-text-dim">
-            {aggregation && <span className="capitalize">{aggregation}</span>}
+            {data?.window ? <span>{windowLabel(data.window)}</span> : aggregation && <span className="capitalize">{aggregation}</span>}
             {comparison &&
             (comparisonPercent != null || comparisonChange != null) ? (
               <span
                 className={comparisonPositive ? "text-success" : "text-error"}
                 title={`Previous value: ${formatMetric(Number(comparison.previous_value ?? 0), config)}`}
               >
-                {comparisonPositive ? "↑" : "↓"}{" "}
-                {comparisonPercent != null
-                  ? `${Math.abs(comparisonPercent).toFixed(1)}%`
-                  : formatMetric(Math.abs(comparisonChange ?? 0), config)}{" "}
-                vs previous {String(comparison.window || "period")}
+                {comparisonText(comparison) || `${comparisonPositive ? "+" : "-"}${formatMetric(Math.abs(comparisonChange ?? 0), config)}`}
               </span>
             ) : (
               typeof data?.change_percent === "number" && (
@@ -519,7 +518,7 @@ function ActivityFallback({ summary }: { summary: ActivitySummary | null }) {
   );
 }
 
-function GlobalMetricCards({ results, full, interval }: { results: GlobalMetricResult[]; full: boolean; interval: string }) {
+function GlobalMetricCards({ results, full, interval, periodOf }: { results: GlobalMetricResult[]; full: boolean; interval: string; periodOf: (spec: GlobalMetricSpec) => string }) {
   if (!results.length) return null;
   return (
     <div className="min-h-0 flex-1 overflow-auto p-3" style={{ paddingBottom: 24 }}>
@@ -539,7 +538,7 @@ function GlobalMetricCards({ results, full, interval }: { results: GlobalMetricR
           const compare = comparisonText(data?.comparison);
           return (
             <article key={spec.id} className="min-w-0 rounded border border-border px-3 py-3" style={span ? { gridColumn: span } : undefined}>
-              <div className="truncate text-[10px] font-bold uppercase tracking-wide text-text-dim">{title}</div>
+              <div className="flex items-baseline gap-2"><div className="min-w-0 truncate text-[10px] font-bold uppercase tracking-wide text-text-dim">{title}</div>{spec.type !== "stat" && windowLabel(periodOf(spec)) ? <div className="ml-auto shrink-0 text-[10px] text-text-dim">{windowLabel(periodOf(spec))}</div> : null}</div>
               {error || data?.error ? (
                 <div className="mt-2 truncate text-xs text-error" title={error || String(data?.error)}>{error || String(data?.error)}</div>
               ) : Array.isArray(data?.multi) ? (
@@ -551,7 +550,7 @@ function GlobalMetricCards({ results, full, interval }: { results: GlobalMetricR
               ) : (
                 <>
                   <div className="mt-1 truncate text-2xl font-semibold tabular-nums text-text">{formatMetric(data?.value == null ? null : Number(data.value), config)}</div>
-                  {compare && <div className="mt-0.5 truncate text-[10px] text-text-muted">{compare}</div>}
+                  <div className="mt-0.5 truncate text-[10px] text-text-muted">{[windowLabel(data?.window), compare].filter(Boolean).join(" · ")}</div>
                 </>
               )}
             </article>
@@ -609,6 +608,7 @@ function DashboardWidgetContent(props: HostProps) {
   const [globalSummary, setGlobalSummary] = useState<GlobalSummary | null>(null);
   const [globalMetricResults, setGlobalMetricResults] = useState<GlobalMetricResult[]>([]);
   const [selectedGlobalProject, setSelectedGlobalProject] = useState("");
+  const [globalPeriod, setGlobalPeriod] = useState("");
   // All projects gets no live app events, so global data reloads on the
   // host's periodic eventRevision bump and on this widget's own timer.
   const [globalTick, setGlobalTick] = useState(0);
@@ -659,7 +659,7 @@ function DashboardWidgetContent(props: HostProps) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               project_id: selectedGlobalProject || undefined,
-              widget: globalMetricWidget(spec, globalSettings),
+              widget: withPeriod(globalMetricWidget(spec, globalSettings), globalPeriod, globalSettings.compare),
             }),
           });
           if (!response.ok) throw new Error((await response.text()).trim() || response.statusText);
@@ -670,7 +670,7 @@ function DashboardWidgetContent(props: HostProps) {
       })).then(setGlobalMetricResults);
     }
     return () => { cancelled = true; };
-  }, [api, getJSON, globalMetrics, globalSettings, globalMode, props.preview, selectedGlobalProject, props.eventRevision, globalTick]);
+  }, [api, getJSON, globalMetrics, globalSettings, globalPeriod, globalMode, props.preview, selectedGlobalProject, props.eventRevision, globalTick]);
 
   const loadDashboards = useCallback(async () => {
     if (globalMode || !projectID || props.preview) return;
@@ -871,6 +871,16 @@ function DashboardWidgetContent(props: HostProps) {
           </p>
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-2">
+          {globalMode && globalMetrics.length ? (
+            <select
+              aria-label="Analytics period"
+              value={globalPeriod}
+              onChange={(event) => setGlobalPeriod(event.target.value)}
+              className="max-w-40 rounded border border-border bg-bg-input px-2 py-1 text-[10px] text-text"
+            >
+              {PERIOD_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </select>
+          ) : null}
           {globalMode && globalSummary?.projects?.length ? (
             <select
               aria-label="Analytics project"
@@ -917,7 +927,7 @@ function DashboardWidgetContent(props: HostProps) {
             const options = discovered.length
               ? discovered
               : filter.type === "date_window"
-                ? WINDOW_OPTIONS
+                ? (Array.isArray(filter.options) && filter.options.length ? asOptions(filter.options) : WINDOW_OPTIONS)
                 : asOptions(filter.options);
             return (
               <label
@@ -949,7 +959,7 @@ function DashboardWidgetContent(props: HostProps) {
         </div>
       )}
       {globalMode && globalMetricResults.length ? (
-        <GlobalMetricCards results={globalMetricResults} full={full} interval={globalSettings.interval} />
+        <GlobalMetricCards results={globalMetricResults} full={full} interval={globalPeriod ? "auto" : globalSettings.interval} periodOf={(spec) => globalPeriod || spec.window || globalSettings.window} />
       ) : !dashboard ? (
         <ActivityFallback summary={fallback} />
       ) : loading ? (

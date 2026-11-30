@@ -471,8 +471,44 @@ export function globalMetricWidget(spec: GlobalMetricSpec, s: GlobalWidgetSettin
 export function comparisonText(comparison: Record<string, any> | undefined): string {
   if (!comparison) return "";
   const against: Record<string, string> = { this_month: "last month", last_month: "the month before", this_week: "last week", last_week: "the week before" };
-  const label = against[String(comparison.window)] || "the previous period";
+  const w = String(comparison.window ?? "");
+  const label = against[w] || (/^\d+(mo|d|h)$/.test(w) ? `the ${windowLabel(w).toLowerCase().replace(/^last /, "")} before` : "the previous period");
   const pct = Number(comparison.change_percent);
   if (!Number.isFinite(pct)) return Number(comparison.previous_value) === 0 ? `nothing in ${label}` : "";
   return `${pct > 0 ? "+" : ""}${Math.round(pct)}% vs ${label}`;
+}
+
+// windowLabel names a window for people: "This month", "Last 30 days",
+// "Last 12 months", "All time". Unknown windows are shown as given.
+export function windowLabel(window: unknown): string {
+  const w = String(window ?? "").trim();
+  const fixed: Record<string, string> = {
+    this_month: "This month", last_month: "Last month", this_week: "This week", last_week: "Last week",
+    all: "All time", "24h": "Last 24 hours", "": "",
+  };
+  if (w in fixed) return fixed[w];
+  const m = /^(\d+)(mo|d|h|m)$/.exec(w);
+  if (!m) return w;
+  const n = Number(m[1]);
+  const unit = { mo: "month", d: "day", h: "hour", m: "minute" }[m[2] as "mo" | "d" | "h" | "m"];
+  return `Last ${n} ${unit}${n === 1 ? "" : "s"}`;
+}
+
+// The period picker on the All projects widget: "" keeps each entry's own.
+export const PERIOD_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "", label: "Each widget's period" },
+  ...["this_month", "last_month", "this_week", "last_week", "7d", "30d", "90d", "6mo", "12mo", "24mo", "all"].map((value) => ({ value, label: windowLabel(value) })),
+];
+
+// withPeriod applies a chosen period to every entry; a chart then picks its
+// buckets from the range.
+export function withPeriod(widget: { type: string; title: string; config: Record<string, unknown> }, period: string, compare = true) {
+  if (!period) return widget;
+  const config: Record<string, unknown> = { ...widget.config, window: period };
+  if (widget.type === "timeseries") config.interval = "auto";
+  if (widget.type === "stat") {
+    if (compare && period !== "all") config.comparison = "previous_period";
+    else delete config.comparison;
+  }
+  return { ...widget, config };
 }

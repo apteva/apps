@@ -154,14 +154,16 @@ func (t FlowTemplate) widgets() []DashboardWidget {
 		}
 		return cfg
 	}
+	// The dashboard's Period filter overrides every widget; left on its
+	// default, stats show this month and the chart the last 12 months.
 	stat := func(title, metric string) DashboardWidget {
-		return DashboardWidget{Type: "stat", Title: title, Config: shared(map[string]any{"metric": metric, "window": "this_month", "comparison": "previous_period"})}
+		return DashboardWidget{Type: "stat", Title: title, Config: shared(map[string]any{"metric": metric, "window": "$filters.period|this_month", "comparison": "previous_period"})}
 	}
 	return []DashboardWidget{
-		stat("In this month", t.Name+"_in"),
-		stat("Out this month", t.Name+"_out"),
-		stat("Net this month", t.Name+"_net"),
-		{Type: "timeseries", Title: t.Label, Config: shared(map[string]any{"window": "12mo", "interval": "month", "series": []any{
+		stat("In", t.Name+"_in"),
+		stat("Out", t.Name+"_out"),
+		stat("Net", t.Name+"_net"),
+		{Type: "timeseries", Title: t.Label, Config: shared(map[string]any{"window": "$filters.period|12mo", "interval": "auto", "series": []any{
 			map[string]any{"metric": t.Name + "_in", "label": "In", "style": "bar"},
 			map[string]any{"metric": t.Name + "_out", "label": "Out", "style": "bar"},
 			map[string]any{"metric": t.Name + "_net", "label": "Net", "style": "line"},
@@ -330,8 +332,22 @@ func projectCaptureConfigFromDB(db sqlRunner, projectID string) captureConfig {
 
 // upsertFlowDashboard creates the template's dashboard, or replaces the
 // widgets of the one it created before (found by its config marker).
+// flowPeriodFilter is the dashboard's one date filter. "default" keeps each
+// widget's own period.
+func flowPeriodFilter() map[string]any {
+	options := []map[string]any{{"value": "default", "label": "This month, 12-month chart"}}
+	for _, w := range []struct{ v, l string }{
+		{"this_month", "This month"}, {"last_month", "Last month"}, {"this_week", "This week"}, {"last_week", "Last week"},
+		{"7d", "Last 7 days"}, {"30d", "Last 30 days"}, {"90d", "Last 90 days"},
+		{"6mo", "Last 6 months"}, {"12mo", "Last 12 months"}, {"24mo", "Last 24 months"}, {"all", "All time"},
+	} {
+		options = append(options, map[string]any{"value": w.v, "label": w.l})
+	}
+	return map[string]any{"key": "period", "label": "Period", "type": "date_window", "default": "default", "options": options}
+}
+
 func upsertFlowDashboard(db sqlDatabase, projectID string, t FlowTemplate) (*Dashboard, error) {
-	cfg := map[string]any{"template": flowTemplateKind, "template_name": t.Name}
+	cfg := map[string]any{"template": flowTemplateKind, "template_name": t.Name, "filters": []map[string]any{flowPeriodFilter()}}
 	var id int64
 	err := db.QueryRow(`SELECT id FROM dashboards WHERE project_id=? AND json_extract(config_json,'$.template')=? AND json_extract(config_json,'$.template_name')=? ORDER BY id LIMIT 1`, projectID, flowTemplateKind, t.Name).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -346,7 +362,11 @@ func upsertFlowDashboard(db sqlDatabase, projectID string, t FlowTemplate) (*Das
 		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE dashboards SET name=?, updated_at=? WHERE id=?`, t.Label, now, id); err != nil {
+	cfgJSON, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE dashboards SET name=?, config_json=?, updated_at=? WHERE id=?`, t.Label, string(cfgJSON), now, id); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM dashboard_widgets WHERE dashboard_id=?`, id); err != nil {

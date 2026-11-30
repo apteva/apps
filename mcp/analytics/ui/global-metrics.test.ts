@@ -34,8 +34,41 @@ describe("All projects metric entries", () => {
 
   test("comparison text names the period", () => {
     expect(comparisonText({ window: "this_month", change_percent: 12.4, previous_value: 10 })).toBe("+12% vs last month");
-    expect(comparisonText({ window: "12mo", change_percent: -3 })).toBe("-3% vs the previous period");
+    expect(comparisonText({ window: "custom", change_percent: -3 })).toBe("-3% vs the previous period");
     expect(comparisonText({ window: "this_month", previous_value: 0 })).toBe("nothing in last month");
     expect(comparisonText(undefined)).toBe("");
+  });
+});
+
+import { PERIOD_OPTIONS, windowLabel, withPeriod } from "./dashboard-ui";
+
+describe("period", () => {
+  test("windows have readable names", () => {
+    expect(windowLabel("this_month")).toBe("This month");
+    expect(windowLabel("12mo")).toBe("Last 12 months");
+    expect(windowLabel("30d")).toBe("Last 30 days");
+    expect(windowLabel("1d")).toBe("Last 1 day");
+    expect(windowLabel("all")).toBe("All time");
+    expect(windowLabel(undefined)).toBe("");
+  });
+
+  test("the picker's first option keeps each entry's own period", () => {
+    expect(PERIOD_OPTIONS[0].value).toBe("");
+    expect(PERIOD_OPTIONS.map((o) => o.value)).toContain("last_month");
+  });
+
+  test("a chosen period applies to every entry; charts pick their own buckets", () => {
+    const stat = { type: "stat", title: "x", config: { metric: "a", window: "this_month", comparison: "previous_period" } };
+    const chart = { type: "timeseries", title: "x", config: { series: [], window: "12mo", interval: "month" } };
+    expect(withPeriod(stat, "")).toBe(stat);
+    expect(withPeriod(stat, "last_month").config).toMatchObject({ window: "last_month", comparison: "previous_period" });
+    expect(withPeriod(stat, "all").config.comparison).toBeUndefined();
+    expect(withPeriod(stat, "30d", false).config.comparison).toBeUndefined();
+    expect(withPeriod(chart, "30d").config).toMatchObject({ window: "30d", interval: "auto" });
+  });
+
+  test("comparison names longer periods too", () => {
+    expect(comparisonText({ window: "30d", change_percent: 5 })).toBe("+5% vs the 30 days before");
+    expect(comparisonText({ window: "12mo", change_percent: -2 })).toBe("-2% vs the 12 months before");
   });
 });
