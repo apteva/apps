@@ -91,6 +91,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/bills", Handler: a.handleHTTPBillsCollection},
 		{Pattern: "/bills/", Handler: a.handleHTTPBillItem},
 		{Pattern: "/payments", Handler: a.handleHTTPPaymentsCollection},
+		{Pattern: "/stats", Handler: a.handleHTTPStats},
 	}
 }
 
