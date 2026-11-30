@@ -357,3 +357,34 @@ func (a *App) synchronizeProcess(p *Process) error {
 	_, saveErr := a.db.Exec(`UPDATE processes SET sync_pending=?,sync_error=? WHERE id=? AND (sync_pending<>? OR sync_error<>?)`, e != nil, message, p.ID, e != nil, message)
 	return errors.Join(e, saveErr)
 }
+
+// mergeAssignmentChanges applies an update's changed fields onto the saved
+// assignment, so callers send only what changes. Top-level fields replace the
+// saved ones whole (parameters, roles, schedule ...); null clears a field.
+// A full assignment, as the dashboard sends, merges to itself.
+func (a *App) mergeAssignmentChanges(project, process, id string, changes []byte) ([]byte, error) {
+	current, err := a.assignment(project, process, id)
+	if err != nil {
+		return nil, err
+	}
+	base, err := json.Marshal(current.AssignmentConfig)
+	if err != nil {
+		return nil, err
+	}
+	merged := map[string]any{}
+	if err = json.Unmarshal(base, &merged); err != nil {
+		return nil, err
+	}
+	var patch map[string]any
+	if err = json.Unmarshal(changes, &patch); err != nil || patch == nil {
+		return nil, errors.New("assignment must be an object of fields to change")
+	}
+	for k, v := range patch {
+		if v == nil {
+			delete(merged, k)
+			continue
+		}
+		merged[k] = v
+	}
+	return json.Marshal(merged)
+}

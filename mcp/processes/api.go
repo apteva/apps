@@ -38,6 +38,7 @@ func (a *App) MCPTools() []sdk.Tool {
 	for _, name := range []string{"assignments", "assignment_get", "assignment_create", "assignment_update", "assignment_activate", "assignment_pause", "assignment_archive"} {
 		descriptions[name] = "Manage saved process assignments: separate owners, parameters, schedules, and execution modes. Update requires a paused assignment and expected_revision. Activate only after the process is active."
 	}
+	descriptions["assignment_update"] = "Change a paused assignment. Send only the fields to change in assignment; omitted fields keep their current values, and null clears one (e.g. schedule: null). A sent object such as parameters or roles replaces that whole field. Needs expected_revision. Activate only after the process is active."
 	descriptions["assignment_create"] = "After creating a procedure, configure an executor, parameters, and optional schedule. The assignment is always created paused and does not run. Activate it only with explicit user authorization after the process is active."
 	executorRequirements := " Processes automatically attaches its coordination tools to executing agents before dispatch. Executors must also have any apps required by their steps attached and configured."
 	for _, name := range []string{"assignment_create", "assignment_update", "start"} {
@@ -159,7 +160,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			props["assignment_id"] = textField("Assignment ID")
 			required = append(required, "assignment_id")
 			if name == "assignment_update" {
-				props["assignment"] = assignmentSchema()
+				props["assignment"] = assignmentChangesSchema()
 				props["expected_revision"] = map[string]any{"type": "integer", "minimum": 1}
 				required = append(required, "assignment", "expected_revision")
 			}
@@ -445,15 +446,20 @@ func (a *App) executeResponse(project, actor, action string, args map[string]any
 	case "assignment_create", "assignment_update":
 		var c AssignmentConfig
 		raw, e := json.Marshal(args["assignment"])
+		if text, ok := args["assignment"].(string); ok {
+			raw = []byte(text)
+		}
+		aid := str(args, "assignment_id")
+		if action == "assignment_create" {
+			aid = ""
+		} else if e == nil {
+			raw, e = a.mergeAssignmentChanges(project, id, aid, raw)
+		}
 		if e == nil {
 			e = json.Unmarshal(raw, &c)
 		}
 		if e != nil {
 			return nil, e
-		}
-		aid := str(args, "assignment_id")
-		if action == "assignment_create" {
-			aid = ""
 		}
 		return a.saveAssignment(project, id, aid, number(args, "expected_revision"), c)
 	case "assignment_activate":
@@ -811,6 +817,15 @@ func (a *App) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(result)
+}
+
+// assignmentChangesSchema is assignmentSchema with nothing required: an
+// update sends only the fields it changes.
+func assignmentChangesSchema() map[string]any {
+	s := assignmentSchema()
+	delete(s, "required")
+	s["description"] = "Only the fields to change; omitted fields keep their saved values, null clears one."
+	return s
 }
 
 func assignmentSchema() map[string]any {

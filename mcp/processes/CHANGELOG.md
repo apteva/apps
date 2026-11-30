@@ -2,6 +2,10 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Assignment updates take only changed fields (0.26.1)
+
+Omitted fields keep their saved values. See `docs-release-0.26.1.md`.
+
 ## Any project agent can cancel runs (0.26.0)
 
 `run_cancel` works for any agent in the project and for single-agent runs.
