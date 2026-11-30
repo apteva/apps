@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -644,6 +645,134 @@ func TestMainToolActivityOnlyInsideOwnedResponse(t *testing.T) {
 	}
 	if ids := app.streamer.activeConversationIDs(); len(ids) != 0 {
 		t.Fatalf("background work reopened the conversation: %v", ids)
+	}
+}
+
+// Live 0.40.0 bug: after the operator approved, main deleted 16 todos for the
+// conversation it answers, under a heading, and the chat showed none of it.
+// The verdict reaches main as an app event, not a chat message, so main's
+// calls had no response to belong to.
+func TestMainWorkAfterApprovalShowsInItsConversation(t *testing.T) {
+	app, ctx, platform := newTestEnv(t)
+	mountedCtx = ctx
+	app.streamer.telemetryConnected = true
+	app.streamer.mainTelemetryConnected = true
+	routed := mkAgentConversation(t, app, CreateConversationInput{Title: "Chat"})
+	at := time.Now()
+	step := func(typ, data string) {
+		t.Helper()
+		at = at.Add(time.Millisecond)
+		if err := app.ingestToolActivity(typ, routedAgent, mainThreadID, data, at); err != nil {
+			t.Fatal(err)
+		}
+		app.streamer.Ingest(typ, routedAgent, mainThreadID, data, at)
+	}
+	received := func(event sdk.AgentEventRequest) string {
+		text, _ := event.Message.(string)
+		raw, _ := json.Marshal(map[string]string{"source": "console", "message": coreEventPreview(text)})
+		return string(raw)
+	}
+	main := func(call string) context.Context { return callerCtxCall(routedAgent, mainThreadID, call) }
+
+	postUserMessage(t, app, routed, "Delete all todos")
+	at = time.Now()
+	step("event.received", received(platform.trackedEvents[0]))
+	step("llm.start", `{}`)
+	step("tool.call", `{"id":"list-1","name":"todo_todos_list","request_id":"req-1"}`)
+	out, err := app.toolRequestApproval(main("approval-1"), ctx, map[string]any{"conversation_id": routed.ID, "title": "Delete 3 todos?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.streamer.hasActiveResponse(routed.ID, routedAgent) {
+		t.Fatal("the approval card did not end the response")
+	}
+	// Main's own work while the operator decides is not this conversation's.
+	step("tool.call", `{"id":"background-1","name":"code_repos_list","request_id":"req-bg1"}`)
+	approval, _ := app.store.GetMessage(out.(map[string]any)["message_id"].(int64))
+	if _, err := app.resolveApproval(ctx, approval, "approve", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	verdict := platform.trackedEvents[len(platform.trackedEvents)-1]
+	if verdict.ThreadID != mainThreadID || !strings.Contains(fmt.Sprint(verdict.Message), "[approval.result]") {
+		t.Fatalf("verdict delivery %+v", verdict)
+	}
+	if !app.streamer.hasActiveResponse(routed.ID, routedAgent) {
+		t.Fatal("no Thinking after the verdict")
+	}
+	// Work Core runs before it takes the verdict is still background.
+	step("tool.call", `{"id":"background-2","name":"code_repos_list","request_id":"req-bg2"}`)
+	step("event.received", received(verdict))
+	step("llm.start", `{}`)
+	if _, err := app.toolSend(main("ack-1"), ctx, map[string]any{"conversation_id": routed.ID, "text": "Approval received. Deleting 3 todos now.",
+		"phase": "acknowledgement", "approval_message_id": float64(approval.ID)}); err != nil {
+		t.Fatal(err)
+	}
+	step("llm.start", `{}`)
+	step("tool.call", `{"id":"h-call","name":"conversations_activity","request_id":"req-2","args":{"title":"Deleting 3 todos"}}`)
+	if _, err := app.toolActivity(main("h-call"), ctx, map[string]any{"title": "Deleting 3 todos"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"del-1", "del-2", "del-3"} {
+		step("tool.call", `{"id":"`+id+`","name":"todo_todos_delete","request_id":"req-2","reason":"Deleting todo"}`)
+	}
+	for _, id := range []string{"del-1", "del-2", "del-3"} {
+		step("tool.result", `{"id":"`+id+`","name":"todo_todos_delete","success":true}`)
+	}
+	step("llm.start", `{}`)
+	if _, err := app.toolActivity(main("h-done"), ctx, map[string]any{"status": "done", "result": "Deleted 3 todos"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.toolSend(main("final-1"), ctx, map[string]any{"conversation_id": routed.ID, "text": "Done. Deleted 3 todos.", "phase": "final"}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := app.store.toolActivities(routed.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	for _, row := range rows {
+		calls = append(calls, row.CallID+"/"+row.Status)
+	}
+	if want := "list-1/running|del-1/completed|del-2/completed|del-3/completed"; strings.Join(calls, "|") != want {
+		t.Fatalf("activity rows %q, want %q", calls, want)
+	}
+	headings, _ := app.store.headings(routed.ID)
+	if len(headings) != 1 || headings[0].RequestID != "req-2" || headings[0].Status != "done" || headings[0].Result != "Deleted 3 todos" {
+		t.Fatalf("heading not over its calls: %+v", headings)
+	}
+	if ids := app.streamer.activeConversationIDs(); len(ids) != 0 {
+		t.Fatalf("Thinking stayed on after main's final reply: %v", ids)
+	}
+}
+
+// A verdict main only acknowledges for a conversation it does not answer
+// keeps main's telemetry out of that conversation.
+func TestMainVerdictForAnotherConversationDoesNotClaimMainWork(t *testing.T) {
+	app, ctx, platform := newTestEnv(t)
+	mountedCtx = ctx
+	app.streamer.telemetryConnected = true
+	app.streamer.mainTelemetryConnected = true
+	conv := mkConversation(t, app, 41)
+	out, err := app.toolRequestApproval(callerCtx(41, mainThreadID), ctx, map[string]any{"conversation_id": conv.ID, "title": "Proceed?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval, _ := app.store.GetMessage(out.(map[string]any)["message_id"].(int64))
+	if _, err := app.resolveApproval(ctx, approval, "approve", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	text, _ := platform.trackedEvents[len(platform.trackedEvents)-1].Message.(string)
+	raw, _ := json.Marshal(map[string]string{"source": "console", "message": coreEventPreview(text)})
+	at := time.Now()
+	for i, ev := range [][2]string{{"event.received", string(raw)}, {"llm.start", `{}`}, {"tool.call", `{"id":"main-work","name":"todo_todos_delete","request_id":"req-1"}`}} {
+		if err := app.ingestToolActivity(ev[0], 41, mainThreadID, ev[1], at.Add(time.Duration(i)*time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		app.streamer.Ingest(ev[0], 41, mainThreadID, ev[1], at.Add(time.Duration(i)*time.Millisecond))
+	}
+	if rows, _ := app.store.toolActivities(conv.ID); len(rows) != 0 {
+		t.Fatalf("main's work shown in a conversation it only acknowledges: %+v", rows)
 	}
 }
 

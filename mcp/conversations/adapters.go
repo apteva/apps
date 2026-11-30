@@ -134,7 +134,8 @@ func (d *agentAdapter) Deliver(app *sdk.AppCtx, target string, conv *Conversatio
 			event.Message = fmt.Sprint(event.Message) + "\nThis approval originated during a voice session that has ended. Continue any approved work in this durable conversation; do not resume the ended voice thread."
 		}
 	}
-	if conv != nil && threadID == mainThreadID && d.app != nil && d.app.store.mainRouted(conv.ID, agentID) {
+	mainRouted := conv != nil && threadID == mainThreadID && d.app != nil && d.app.store.mainRouted(conv.ID, agentID)
+	if mainRouted {
 		event.Message = fmt.Sprint(event.Message) + fmt.Sprintf("\nYou answer conversation %s from main. Acknowledge with conversations_send conversation_id=%s, phase=acknowledgement, approval_message_id=%d, then continue there as usual.", conv.ID, conv.ID, msg.ID)
 	} else if conv != nil && threadID == mainThreadID {
 		event.Message = fmt.Sprint(event.Message) + fmt.Sprintf("\nUse conversations_send with conversation_id=%s, phase=acknowledgement, approval_message_id=%d to acknowledge this decision from main. This exception only permits the receipt; ordinary replies remain in their conversation thread.", conv.ID, msg.ID)
@@ -151,14 +152,35 @@ func (d *agentAdapter) Deliver(app *sdk.AppCtx, target string, conv *Conversatio
 			return err
 		}
 	}
+	// Main answering this conversation does the approved work for it, as
+	// after a chat message: open a response gated on Core's receipt of the
+	// verdict, before sending since Core can start before the receipt
+	// returns, so main's calls and headings show here. A response already
+	// running in this conversation takes the verdict in its own turn.
+	opened := false
+	if mainRouted && !d.app.streamer.hasActiveResponse(conv.ID, agentID) {
+		d.app.streamer.emitEventAck(conv.ID, threadID, agentID, afterID, fmt.Sprint(event.Message))
+		opened = true
+	}
+	closeResponse := func() {
+		if opened {
+			d.app.streamer.finishResponse(conv.ID, agentID, afterID)
+		}
+	}
 	receipt, err := client.SendTrackedAgentEvent(sdk.AgentEventRequest{AgentID: agentID, ThreadID: threadID, SourceEventID: event.ID, Message: event.Message})
 	if err != nil {
+		closeResponse()
 		return err
 	}
 	if receipt == nil || receipt.SourceEventID != event.ID || receipt.ThreadID != threadID || (!receipt.Accepted && !receipt.Duplicate) {
+		closeResponse()
 		return errors.New("platform did not acknowledge the original approval destination")
 	}
-	if d.app != nil && conv != nil && !receipt.Duplicate {
+	if receipt.Duplicate {
+		closeResponse() // Already delivered: no new turn starts.
+		return nil
+	}
+	if d.app != nil && conv != nil && !mainRouted {
 		d.app.streamer.emitAck(conv.ID, threadID, agentID, afterID)
 	}
 	return nil

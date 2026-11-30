@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.40.1 — 2026-11-30
+
+Local Claude Agent, main-routed chat, 2026-11-30: "Delete all todos" asked for approval, the operator approved, and Sonnet deleted 16 todos under a heading "Deleting 16 open todos". The chat showed the acknowledgement and the final message, but no tool rows and no heading. The verdict reaches main as an app event, not a chat message, so main's calls after it had no response in the conversation and were dropped. This has been so since main routing; the heading made it visible.
+
+- A verdict delivered to main for the conversation main answers now opens that conversation's response the way a chat message does: before sending, and gated on Core's receipt of the verdict. Main's calls after the receipt show as rows in the chat, and a heading over them links to its calls. Work main runs before Core takes the verdict stays out.
+- A verdict main only acknowledges for a conversation it does not answer is unchanged: main's work is never shown there.
+- If the delivery fails or Core reports it as a duplicate, the response closes.
+
 ## 0.40.0 — 2026-11-30
 
 Prod Personal Agent, Tasks chat, 2026-11-30: rescheduling a weekend of todos showed one row "Writing the next action… +76", then "Moving to Dec 7 +80", with 81 identical rows underneath. Nothing said what the run was doing or how far it had got. The agent now writes one heading over a run like that and closes it with the outcome.

@@ -399,8 +399,10 @@ func (s *streamer) settleTrackedEvent(agent int64, thread, raw string) {
 // mainResponseChat returns the conversation whose open response main owns for
 // agent, and whether Core has received that message. Only receipt-gated
 // responses count: the conversation main answers has at most one per agent.
-// Approval receipts on main open ungated responses that settle on durable
-// messages, so main's telemetry is never attributed to them.
+// A verdict delivered to main for the conversation it answers opens a gated
+// response, like a chat message. Receipts main only acknowledges for another
+// conversation open ungated responses that settle on durable messages, so
+// main's telemetry is never attributed to them.
 func (s *streamer) mainResponseChat(agent int64) (chat string, received bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
