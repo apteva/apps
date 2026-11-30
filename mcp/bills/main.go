@@ -79,7 +79,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 
 func (a *App) OnUnmount(*sdk.AppCtx) error       { return nil }
 func (a *App) Channels() []sdk.ChannelFactory    { return nil }
-func (a *App) Workers() []sdk.Worker             { return nil }
+func (a *App) Workers() []sdk.Worker             { return billsWorkers() }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 
 // ─── HTTP routes ────────────────────────────────────────────────────
@@ -91,6 +91,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/bills", Handler: a.handleHTTPBillsCollection},
 		{Pattern: "/bills/", Handler: a.handleHTTPBillItem},
 		{Pattern: "/payments", Handler: a.handleHTTPPaymentsCollection},
+		{Pattern: "/payments/republish", Handler: a.handleHTTPRepublishPayments},
 		{Pattern: "/stats", Handler: a.handleHTTPStats},
 	}
 }
@@ -862,20 +863,12 @@ func (a *App) toolBillsCreate(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	created, err := dbBillCreate(ctx.AppDB(), bill, callerActor(args))
+	created, err := dbBillCreate(ctx.AppDB(), bill, callerActor(args), paid)
 	if err != nil {
 		return nil, err
 	}
-	if paid != nil {
-		updated, err := dbBillMarkPaidOnCreate(ctx.AppDB(), pid, created.ID, *paid, callerActor(args))
-		if err != nil {
-			return nil, err
-		}
-		created = updated
-		emitBill(ctx, "bill.paid", created)
-	} else {
-		emitBill(ctx, "bill.added", created)
-	}
+	emitBill(ctx, "bill.added", created)
+	_ = flushOutbox(ctx)
 	return map[string]any{"bill": created}, nil
 }
 
@@ -1084,10 +1077,7 @@ func (a *App) toolBillPaymentsRecord(ctx *sdk.AppCtx, args map[string]any) (any,
 	if err != nil {
 		return nil, err
 	}
-	emitBill(ctx, "bill.payment_recorded", bill)
-	if bill.Status == "paid" {
-		emitBill(ctx, "bill.paid", bill)
-	}
+	_ = flushOutbox(ctx)
 	return map[string]any{"payment": pay, "bill": bill}, nil
 }
 
@@ -1776,22 +1766,17 @@ func (a *App) handleHTTPBillCreate(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	created, err := dbBillCreate(ctx.AppDB(), bill, actorFromRequest(r))
+	created, err := dbBillCreate(ctx.AppDB(), bill, actorFromRequest(r), paid)
 	if err != nil {
-		httpErr(w, http.StatusInternalServerError, err.Error())
+		code := http.StatusInternalServerError
+		if paid != nil {
+			code = http.StatusBadRequest
+		}
+		httpErr(w, code, err.Error())
 		return
 	}
-	if paid != nil {
-		updated, err := dbBillMarkPaidOnCreate(ctx.AppDB(), pid, created.ID, *paid, actorFromRequest(r))
-		if err != nil {
-			httpErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		created = updated
-		emitBill(ctx, "bill.paid", created)
-	} else {
-		emitBill(ctx, "bill.added", created)
-	}
+	emitBill(ctx, "bill.added", created)
+	_ = flushOutbox(ctx)
 	httpJSON(w, map[string]any{"bill": created})
 }
 
@@ -2257,24 +2242,14 @@ func (a *App) handleHTTPBillsCreateFromFile(w http.ResponseWriter, r *http.Reque
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	created, err := dbBillCreate(ctx.AppDB(), bill, actorFromRequest(r))
+	created, err := dbBillCreate(ctx.AppDB(), bill, actorFromRequest(r), paid)
 	if err != nil {
 		httpErr(w, http.StatusBadRequest,
 			fmt.Sprintf("%s — file orphaned as storage id %d", err.Error(), fileID))
 		return
 	}
-	if paid != nil {
-		updated, err := dbBillMarkPaidOnCreate(ctx.AppDB(), pid, created.ID, *paid, actorFromRequest(r))
-		if err != nil {
-			httpErr(w, http.StatusBadRequest,
-				fmt.Sprintf("bill created but mark-paid failed: %s (bill_id=%d)", err.Error(), created.ID))
-			return
-		}
-		created = updated
-		emitBill(ctx, "bill.paid", created)
-	} else {
-		emitBill(ctx, "bill.added", created)
-	}
+	emitBill(ctx, "bill.added", created)
+	_ = flushOutbox(ctx)
 	if extracted != nil && len(fieldsFilled) > 0 {
 		if err := writeExtractedAudit(ctx.AppDB(), created.ID, ocrProvider, fieldsFilled, vendorVia, extracted.CostCents); err != nil {
 			ctx.Logger().Warn("audit write failed for ocr extraction", "err", err)
@@ -2485,10 +2460,7 @@ func (a *App) handleHTTPPaymentRecord(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	emitBill(ctx, "bill.payment_recorded", bill)
-	if bill.Status == "paid" {
-		emitBill(ctx, "bill.paid", bill)
-	}
+	_ = flushOutbox(ctx)
 	httpJSON(w, map[string]any{"payment": pay, "bill": bill})
 }
 
@@ -3073,7 +3045,10 @@ func lookupBill(db *sql.DB, pid string, args map[string]any) (*Bill, error) {
 	return nil, errors.New("id, or (vendor_id + vendor_invoice_number), required")
 }
 
-func dbBillCreate(db *sql.DB, bill *Bill, actor string) (*Bill, error) {
+// dbBillCreate inserts a bill. When paid is set, the already-paid payment is
+// recorded in the same transaction (with its money events), so a bill can't
+// exist without the payment it was created with.
+func dbBillCreate(db *sql.DB, bill *Bill, actor string, paid *PaidOnCreate) (*Bill, error) {
 	var n int
 	if err := db.QueryRow(
 		`SELECT COUNT(*) FROM vendors
@@ -3161,6 +3136,11 @@ func dbBillCreate(db *sql.DB, bill *Bill, actor string) (*Bill, error) {
 	}); err != nil {
 		return nil, err
 	}
+	if paid != nil {
+		if err := markPaidOnCreateTx(tx, bill.ProjectID, id, *paid, actor); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -3225,23 +3205,16 @@ func parsePaidOnCreate(body map[string]any) (*PaidOnCreate, error) {
 	}, nil
 }
 
-// dbBillMarkPaidOnCreate runs after dbBillCreate to record the
+// markPaidOnCreateTx runs inside dbBillCreate's transaction to record the
 // already-paid payment + flip the bill straight to 'paid', bypassing
 // the approve + schedule hops. Mirrors what the recordPayment +
-// approve transitions would do, but in a single tx and without the
-// status-gate (which forbids paying a 'received' bill).
+// approve transitions would do, but without the status-gate (which
+// forbids paying a 'received' bill). It queues bill.payment_recorded,
+// and bill.paid only when the payment covers the bill.
 //
 // Caller is expected to have already supplied a fully-validated
-// PaidOnCreate (parsePaidOnCreate did the method check). Returns the
-// reloaded bill (now in status='paid' with the payment + audit log
-// attached).
-func dbBillMarkPaidOnCreate(db *sql.DB, pid string, billID int64, paid PaidOnCreate, actor string) (*Bill, error) {
-	tx, err := db.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
+// PaidOnCreate (parsePaidOnCreate did the method check).
+func markPaidOnCreateTx(tx *sql.Tx, pid string, billID int64, paid PaidOnCreate, actor string) error {
 	var (
 		vid         int64
 		currency    string
@@ -3253,17 +3226,17 @@ func dbBillMarkPaidOnCreate(db *sql.DB, pid string, billID int64, paid PaidOnCre
 		`SELECT vendor_id, currency, total_cents, status, vendor_invoice_date
 		 FROM bills WHERE id = ? AND project_id = ? AND deleted_at IS NULL`,
 		billID, pid).Scan(&vid, &currency, &total, &status, &invoiceDate); err != nil {
-		return nil, err
+		return err
 	}
 	if status != "received" {
-		return nil, fmt.Errorf("dbBillMarkPaidOnCreate: bill %d is %s, expected freshly-created 'received'", billID, status)
+		return fmt.Errorf("mark paid on create: bill %d is %s, expected freshly-created 'received'", billID, status)
 	}
 	amount := paid.AmountCents
 	if amount == 0 {
 		amount = total
 	}
 	if amount <= 0 {
-		return nil, fmt.Errorf("paid.amount_cents must be positive (or omit to default to total %d)", total)
+		return fmt.Errorf("paid.amount_cents must be positive (or omit to default to total %d)", total)
 	}
 	// paid_at preference: caller-supplied → bill's vendor_invoice_date
 	// (the OCR-extracted issue date) → now. The middle case is the
@@ -3287,7 +3260,7 @@ func dbBillMarkPaidOnCreate(db *sql.DB, pid string, billID int64, paid PaidOnCre
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		pid, billID, vid, amount, currency, paid.Method, paidAt, nullStr(notes))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	payID, _ := res.LastInsertId()
 	// Full payment → 'paid'; partial → keep 'received' (caller can
@@ -3308,7 +3281,7 @@ func dbBillMarkPaidOnCreate(db *sql.DB, pid string, billID int64, paid PaidOnCre
 		     updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ?`,
 		amount, finalStatus, paidAt, "auto-paid", finalStatus, paidAt, billID); err != nil {
-		return nil, err
+		return err
 	}
 	auditAction := "created_paid"
 	if finalStatus != "paid" {
@@ -3322,19 +3295,9 @@ func dbBillMarkPaidOnCreate(db *sql.DB, pid string, billID int64, paid PaidOnCre
 		"reference":    paid.Reference,
 		"final_status": finalStatus,
 	}); err != nil {
-		return nil, err
+		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	out, err := dbBillGetByID(db, pid, billID)
-	if err != nil || out == nil {
-		return nil, err
-	}
-	if err := loadBillChildren(db, pid, out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return queuePaymentEventsTx(tx, billID, payID, finalStatus == "paid")
 }
 
 func dbBillUpdate(db *sql.DB, pid string, id int64, patch map[string]any, actor string, defaultBps int) (*Bill, error) {
@@ -4081,6 +4044,11 @@ func dbBillPaymentRecord(db *sql.DB, pid string, billID int64, amount int64,
 		"new_paid":     newPaid,
 		"total":        total,
 	}); err != nil {
+		return nil, nil, err
+	}
+	// Money events ride the same transaction; a request_key replay returns
+	// above without queueing anything, so a retry never sends twice.
+	if err := queuePaymentEventsTx(tx, billID, payID, newStatus == "paid" && status != "paid"); err != nil {
 		return nil, nil, err
 	}
 	if err := tx.Commit(); err != nil {

@@ -173,17 +173,18 @@ func (a *App) toolBillsAdjust(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		if amt > paid {
 			return nil, errors.New("refund or reversal exceeds recorded net payments")
 		}
-		res, e := tx.Exec(`INSERT INTO bill_payments(project_id,bill_id,vendor_id,amount_cents,currency,method,sent_at,notes) VALUES(?,?,?,?,?,?,CURRENT_TIMESTAMP,?)`, pid, id, vendor, -amt, currency, kind, reason)
+		res, e := tx.Exec(`INSERT INTO bill_payments(project_id,bill_id,vendor_id,amount_cents,currency,method,sent_at,notes) VALUES(?,?,?,?,?,?,?,?)`, pid, id, vendor, -amt, currency, kind, nowRFC3339(), reason)
 		if e != nil {
 			return nil, e
 		}
 		payment, _ = res.LastInsertId()
 		paid -= amt
 	}
-	_, err = tx.Exec(`INSERT INTO bill_adjustments(project_id,bill_id,request_key,kind,amount_minor,reason,actor,payment_id) VALUES(?,?,?,?,?,?,?,?)`, pid, id, key, kind, amt, reason, callerActor(args), payment)
+	res, err := tx.Exec(`INSERT INTO bill_adjustments(project_id,bill_id,request_key,kind,amount_minor,reason,actor,payment_id) VALUES(?,?,?,?,?,?,?,?)`, pid, id, key, kind, amt, reason, callerActor(args), payment)
 	if err != nil {
 		return nil, err
 	}
+	adjustmentID, _ := res.LastInsertId()
 	if status == "paid" && paid < total-credit {
 		status = "approved"
 	}
@@ -195,6 +196,10 @@ func (a *App) toolBillsAdjust(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if err = writeAuditTx(tx, id, callerActor(args), kind, map[string]any{"amount_minor": amt, "reason": reason, "request_key": key}); err != nil {
 		return nil, err
 	}
+	// Queued after the bill update so the event carries the new balance.
+	if err = queueAdjustmentEventTx(tx, id, adjustmentID, false, nil); err != nil {
+		return nil, err
+	}
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -202,9 +207,7 @@ func (a *App) toolBillsAdjust(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if err == nil {
 		err = loadBillChildren(ctx.AppDB(), pid, b)
 	}
-	if err == nil {
-		emitBill(ctx, "bill.adjusted", b)
-	}
+	_ = flushOutbox(ctx)
 	return map[string]any{"bill": b}, err
 }
 func (a *App) obligationTools() []sdk.Tool {
