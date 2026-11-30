@@ -2,6 +2,12 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Timer waits show as waiting; short rechecks keep their worker (0.27.0)
+
+A timer wait is `waiting`, not `blocked`, and isn't flagged until overdue.
+Timers under 5 minutes are refused: keep the step running and `pace(sleep)`.
+See `docs-release-0.27.0.md`.
+
 ## Assignment updates take only changed fields (0.26.1)
 
 Omitted fields keep their saved values. See `docs-release-0.26.1.md`.

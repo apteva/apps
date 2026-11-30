@@ -12,7 +12,7 @@ func workerNeedsContinuation(s StepRun) bool {
 	if terminal(s.State) || s.State == "pending" || s.State == "scheduled" {
 		return false
 	}
-	return s.RetainWorker || !(s.State == "blocked" && s.DeliverySuspended && s.UpdatedBy == "runtime")
+	return s.RetainWorker || !stepParked(s)
 }
 
 // Called under App.mu. The durable retirement prevents new dispatches to the
@@ -26,7 +26,7 @@ func (a *App) queueIdleWorkers(ctx context.Context, project string) error {
  AND NOT EXISTS(SELECT 1 FROM process_worker_cleanup c WHERE c.run_id=w.run_id AND c.agent_id=w.agent_id AND c.thread_id=w.thread_id)
  AND NOT EXISTS(SELECT 1 FROM process_step_runs s WHERE s.run_id=r.id AND s.target_thread_id=w.thread_id
   AND s.state IN ('ready','running','waiting','blocked')
-  AND NOT(s.state='blocked' AND s.delivery_suspended=1 AND s.updated_by='runtime' AND s.retain_worker=0))
+  AND NOT(`+parkedStepSQL+` AND s.retain_worker=0))
  ON CONFLICT DO NOTHING`, project)
 	return err
 }

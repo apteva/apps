@@ -5,6 +5,7 @@ import ProjectMap from "./ProjectMap";
 import ResultContent, { ResultModal } from "./ResultContent";
 import resultStyles from "./result-content.css" with { type: "text" };
 import { stepProblem } from "./flow-model";
+import { resumeAt } from "./Timing";
 import { StepEditor, RunSteps, type Step, type StepRun } from "./Workflow";
 import Assignments, {
   ParameterEditor,
@@ -408,7 +409,7 @@ function RunDetailCard({
       </div>}
       {active ? <>
         <div data-state={workerActivityStatus ? "waiting" : active.state} className={`run-activity-status ${live && ["running","ready","waiting"].includes(active.state) ? "active" : ""}`}>
-          {workerActivityStatus || (active.state === "running" ? "Worker is working" : active.state === "ready" ? "Ready to start" : active.state === "waiting" ? "Waiting for input, approval or timing" : active.state === "blocked" ? "Blocked — needs attention" : active.state === "completed" ? "Step completed" : active.state)}
+          {workerActivityStatus || (active.state === "running" ? "Worker is working" : active.state === "ready" ? "Ready to start" : active.state === "waiting" ? (resumeAt(active) ? `Waiting · resumes ${shortDate(resumeAt(active))}` : "Waiting for input, approval or timing") : active.state === "blocked" ? "Blocked — needs attention" : active.state === "completed" ? "Step completed" : active.state)}
         </div>
         {details}
       </> : <>

@@ -738,7 +738,7 @@ func (a *App) writeStepWait(s StepRun, state string, progress int, output, reaso
 		return e
 	}
 	if wait.releasable() {
-		state = "blocked"
+		state = wait.parkedState()
 	}
 	_, e = tx.Exec(`INSERT INTO process_step_events(step_id,actor,state,output,error,created_at) VALUES(?,?,?,?,?,?)`, s.ID, actor, state, output, reason, now)
 	if e != nil {
@@ -1144,7 +1144,7 @@ func (a *App) stepLifecycle(event sdk.Event, l *sdk.AgentEventLifecycle) (err er
 			return e
 		}
 	}
-	_, e = a.db.Exec(`UPDATE process_step_runs SET lifecycle_sequence=?,execution_state=?,execution_id=?,delivered_at=CASE WHEN delivered_at='' THEN ? ELSE delivered_at END,delivery_warning=CASE WHEN claim_attempts>0 AND state='ready' THEN delivery_warning ELSE '' END,next_attempt_at='',delivery_suspended=CASE WHEN state='blocked' AND updated_by='runtime' THEN delivery_suspended WHEN claim_attempts>0 AND state='ready' THEN delivery_suspended ELSE 0 END WHERE id=?`, l.Sequence, l.Type, l.ExecutionID, timestamp(), id)
+	_, e = a.db.Exec(`UPDATE process_step_runs SET lifecycle_sequence=?,execution_state=?,execution_id=?,delivered_at=CASE WHEN delivered_at='' THEN ? ELSE delivered_at END,delivery_warning=CASE WHEN claim_attempts>0 AND state='ready' THEN delivery_warning ELSE '' END,next_attempt_at='',delivery_suspended=CASE WHEN state IN ('waiting','blocked') AND updated_by='runtime' THEN delivery_suspended WHEN claim_attempts>0 AND state='ready' THEN delivery_suspended ELSE 0 END WHERE id=?`, l.Sequence, l.Type, l.ExecutionID, timestamp(), id)
 	return e
 
 }
@@ -1341,7 +1341,7 @@ func (a *App) authorizeStepWrite(s Task, r Run, all []Task, actor string) error 
 }
 
 func (a *App) updateTaskState(s Task, r Run, all []Task, actor string, args map[string]any) error {
-	if actor == "operator" && str(args, "state") == "running" && s.State == "blocked" && s.DeliverySuspended && s.UpdatedBy == "runtime" && !terminal(r.State) {
+	if actor == "operator" && str(args, "state") == "running" && stepParked(s) && !terminal(r.State) {
 		return a.resumeRetiredStep(s)
 	}
 	var normalizeError error

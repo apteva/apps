@@ -19,6 +19,7 @@ type Props = {
 type Step = {
   start_at?: string;
   due_at?: string;
+  wake_at?: string;
   completed_at?: string;
   id: string;
   name: string;

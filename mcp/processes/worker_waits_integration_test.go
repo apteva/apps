@@ -49,7 +49,7 @@ func TestSidecarCheckpointWaitTimerReleasesAndResumesAfterRestart(t *testing.T) 
 	defer gateway.Close()
 	db := filepath.Join(t.TempDir(), "checkpoint-wait.db")
 	spawn := func() *tk.Sidecar {
-		return tk.SpawnSidecar(t, ".", tk.WithProjectID("project-a"), tk.WithEnv("APTEVA_GATEWAY_URL", gateway.URL), tk.WithEnv("DB_PATH", db))
+		return tk.SpawnSidecar(t, ".", tk.WithProjectID("project-a"), tk.WithEnv("APTEVA_GATEWAY_URL", gateway.URL), tk.WithEnv("DB_PATH", db), tk.WithEnv("PROCESSES_MIN_WAIT_TIMER", "0s"))
 	}
 	app := spawn()
 	d := workflowDefinition().procedureOnly()
@@ -61,7 +61,7 @@ func TestSidecarCheckpointWaitTimerReleasesAndResumesAfterRestart(t *testing.T) 
 	x := sidecarAssignment(t, app, p, AssignmentConfig{Name: "Checkpoint wait", OwnerAgentID: 7, WorkerContinuity: "per_executor", ExecutionMode: "agent", FollowLatest: true})
 	base := "/processes/" + p.ID
 	app.POST(base+"/activate?project_id=project-a", map[string]any{}, nil)
-	app.MCPAs("assignment_activate", map[string]any{"process_id": p.ID, "assignment_id": x.ID}, 7, "main", "project-a")
+	app.MCPAs("assignment_status", map[string]any{"process_id": p.ID, "assignment_id": x.ID, "status": "active"}, 7, "main", "project-a")
 	var started struct {
 		Run Run `json:"run"`
 	}
@@ -91,7 +91,7 @@ func TestSidecarCheckpointWaitTimerReleasesAndResumesAfterRestart(t *testing.T) 
 	due := time.Now().UTC().Add(10 * time.Second)
 	app.MCPAs("step_update", map[string]any{"process_id": p.ID, "run_id": started.Run.ID, "step_id": first.ID, "state": "waiting", "output": "accepted-mail-id-123; next action is read reply, do not resend", "error": "follow-up delay", "wait": map[string]any{"kind": "timer", "wake_at": due.Format(time.RFC3339Nano)}}, 7, first.ThreadID, "project-a")
 	read()
-	if detail.Steps[0].Wait == nil || detail.Run.State != "blocked" || !detail.Steps[0].DeliverySuspended {
+	if detail.Steps[0].Wait == nil || detail.Run.State != "waiting" || detail.Steps[0].State != "waiting" || !detail.Steps[0].DeliverySuspended {
 		t.Fatal("checkpoint timer not saved", detail)
 	}
 	until := time.Now().Add(3 * time.Second)

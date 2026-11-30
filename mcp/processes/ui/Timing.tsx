@@ -169,9 +169,27 @@ export type TimedExecution = {
   start_at?: string;
   due_at?: string;
   completed_at?: string;
+  /** Overview steps: when a step parked on a Processes timer resumes. */
+  wake_at?: string;
+  /** Run steps: the registered wait, whose timer sets the resume time. */
+  wait?: { kind?: string; wake_at?: string };
 };
+/** When a step waiting on a Processes timer resumes, or "" for other waits. */
+export function resumeAt(s: TimedExecution): string {
+  if (s.state !== "waiting") return "";
+  return s.wake_at || (s.wait?.kind === "timer" ? s.wait.wake_at || "" : "");
+}
 export function timingLabel(s: TimedExecution, now = Date.now()): string {
   if (["completed", "failed", "cancelled"].includes(s.state)) return "";
+  const resume = resumeAt(s);
+  if (resume) {
+    const minutes = Math.ceil((Date.parse(resume) - now) / 60000);
+    return minutes <= 0
+      ? "Resuming"
+      : minutes < 60
+        ? `Resumes in ${minutes} min`
+        : `Resumes in ${minutes < 1440 ? `${Math.ceil(minutes / 60)} hr` : `${Math.ceil(minutes / 1440)} days`}`;
+  }
   if (s.state === "scheduled" && s.start_at) {
     const minutes = Math.ceil((Date.parse(s.start_at) - now) / 60000);
     return minutes <= 0

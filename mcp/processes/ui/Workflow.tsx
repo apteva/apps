@@ -36,6 +36,7 @@ export type StepRun = {
   target_thread_id?: string;
   execution_id?: string;
   provider?: { pin?: string; active?: string; missing?: boolean };
+  wait?: { kind?: string; wake_at?: string; reference?: string };
 };
 const examples: Step[] = [
   {

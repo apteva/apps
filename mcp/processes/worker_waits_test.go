@@ -84,7 +84,7 @@ func TestDurableWaitTimerSurvivesRestartAndCleanupFailure(t *testing.T) {
 	if err = a.tickDirect(context.Background(), deadline); err != nil {
 		t.Fatal(err)
 	}
-	if stepBy(t, a, r, s.Key).State != "blocked" || len(f.threads) != 1 {
+	if stepBy(t, a, r, s.Key).State != "waiting" || len(f.threads) != 1 {
 		t.Fatal("timer bypassed missing retirement reservation")
 	}
 	f.killError = errors.New("ack lost")

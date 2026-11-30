@@ -15,6 +15,7 @@ const overviewLimit = 12
 type overviewStep struct {
 	StartAt     string   `json:"start_at,omitempty"`
 	DueAt       string   `json:"due_at,omitempty"`
+	WakeAt      string   `json:"wake_at,omitempty"`
 	CompletedAt string   `json:"completed_at,omitempty"`
 	ID          string   `json:"id"`
 	ProjectID   string   `json:"project_id,omitempty"`
@@ -89,13 +90,20 @@ type overviewProject struct {
 	Name string `json:"name"`
 }
 
+// timedWaitGrace is how late a Processes timer may resume before its run is
+// flagged; the dispatcher ticks every minute.
+const timedWaitGrace = "-5 minutes"
+
 // Reads never dispatch work or acquire the worker mutex. Direct-run counts cover
 // the full project; payloads and optional inter-app history requests are bounded.
 func (a *App) overview(project string) (*processOverview, error) {
 	out := &processOverview{Active: []overviewItem{}, Upcoming: []overviewItem{}, Recent: []overviewItem{}, Attention: []overviewItem{}, Assignments: []overviewAssignment{}, LiveSteps: []overviewStep{}, Warnings: []string{}, GeneratedAt: timestamp()}
 	const direct = `(r.backend='agent' OR r.workflow=1)`
 	const active = `r.state NOT IN ('completed','failed','cancelled')`
-	const attention = `(r.state IN ('waiting','blocked') OR r.delivery_warning<>'' OR EXISTS (SELECT 1 FROM process_step_runs s WHERE s.run_id=r.id AND s.state NOT IN ('completed','cancelled') AND (s.state IN ('waiting','blocked','failed') OR (s.due_at<>'' AND julianday(s.due_at)<=julianday('now') AND s.state NOT IN ('completed','failed','cancelled')) OR s.delivery_warning<>'')))`
+	// A step parked on a Processes timer resumes by itself: it needs attention
+	// only once its wake time has passed by more than timedWaitGrace.
+	const timedWait = `(s.state='waiting' AND s.delivery_suspended=1 AND s.wait_wake_at<>'' AND julianday(rtrim(s.wait_wake_at,'Z'))>julianday('now','` + timedWaitGrace + `'))`
+	const attention = `(r.state='blocked' OR (r.state='waiting' AND NOT (r.workflow=1 AND EXISTS (SELECT 1 FROM process_step_runs s WHERE s.run_id=r.id AND ` + timedWait + `))) OR r.delivery_warning<>'' OR EXISTS (SELECT 1 FROM process_step_runs s WHERE s.run_id=r.id AND s.state NOT IN ('completed','cancelled') AND (s.state IN ('blocked','failed') OR (s.state='waiting' AND NOT ` + timedWait + `) OR (s.due_at<>'' AND julianday(s.due_at)<=julianday('now') AND s.state NOT IN ('completed','failed','cancelled')) OR s.delivery_warning<>'')))`
 	base := ` FROM process_runs r JOIN processes p ON p.id=r.process_id WHERE p.project_id=? AND ` + direct
 	if e := a.db.QueryRow(`SELECT COUNT(*),COALESCE(SUM(CASE WHEN `+attention+` THEN 1 ELSE 0 END),0)`+base+` AND `+active, project).Scan(&out.Counts.Active, &out.Counts.Attention); e != nil {
 		return nil, e
@@ -418,7 +426,7 @@ func (a *App) overviewSteps(x *overviewItem) error {
 	if e := a.db.QueryRow(`SELECT target_thread_id,execution_id,COALESCE((SELECT CASE WHEN length(t)>600 THEN substr(t,1,600)||'…' ELSE t END FROM (SELECT COALESCE(NULLIF(json_extract(body_json,'$.outcome'),''),json_extract(body_json,'$.blocker'),'') t FROM process_run_summaries WHERE run_id=r.id ORDER BY revision DESC LIMIT 1)),'') FROM process_runs r WHERE id=?`, x.ID).Scan(&x.ThreadID, &x.ExecutionID, &x.Summary); e != nil {
 		return e
 	}
-	rows, e := a.db.Query(`SELECT id,COALESCE(json_extract(definition_json,'$.name'),''),state,origin,executor_json,progress,updated_at,substr(delivery_warning,1,500),start_at,due_at,completed_at,target_thread_id,execution_id FROM process_step_runs WHERE run_id=? ORDER BY position,id LIMIT 60`, x.ID)
+	rows, e := a.db.Query(`SELECT id,COALESCE(json_extract(definition_json,'$.name'),''),state,origin,executor_json,progress,updated_at,substr(delivery_warning,1,500),start_at,due_at,CASE WHEN state='waiting' AND delivery_suspended=1 THEN wait_wake_at ELSE '' END,completed_at,target_thread_id,execution_id FROM process_step_runs WHERE run_id=? ORDER BY position,id LIMIT 60`, x.ID)
 	if e != nil {
 		return e
 	}
@@ -426,7 +434,7 @@ func (a *App) overviewSteps(x *overviewItem) error {
 	for rows.Next() {
 		var s overviewStep
 		var executor string
-		if e = rows.Scan(&s.ID, &s.Name, &s.State, &s.Origin, &executor, &s.Progress, &s.UpdatedAt, &s.Warning, &s.StartAt, &s.DueAt, &s.CompletedAt, &s.ThreadID, &s.ExecutionID); e != nil {
+		if e = rows.Scan(&s.ID, &s.Name, &s.State, &s.Origin, &executor, &s.Progress, &s.UpdatedAt, &s.Warning, &s.StartAt, &s.DueAt, &s.WakeAt, &s.CompletedAt, &s.ThreadID, &s.ExecutionID); e != nil {
 			return e
 		}
 		if e = json.Unmarshal([]byte(executor), &s.Executor); e != nil {

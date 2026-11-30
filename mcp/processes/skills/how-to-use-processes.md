@@ -95,9 +95,14 @@ owner and never claim or update Processes steps themselves.
 | Kind | Meaning |
 | --- | --- |
 | `hold` | Nothing live remains. The step is suspended and its worker released; recovery is an explicit operator action. |
-| `timer` | A new Processes-owned delay: exact RFC3339 `wake_at`. The worker is released and the step resumes then. |
+| `timer` | A new Processes-owned delay of 5 minutes or more: exact RFC3339 `wake_at`. The step shows as waiting, the worker is released, and a new worker resumes from the checkpoint then. |
 | `approval` / `callback` | Keep the worker; `reference` is the exact pending approval or callback/subscription ID. |
 | `thread_timer` | Keep an already armed native timer exactly (`wake_at` + `reference`); never recreate it. |
+
+To recheck in-flight external work sooner (a queued actor run, an accepted
+operation), don't wait: keep the step `running`, save the accepted IDs in
+`output`, `pace(sleep="30s")` on this worker, then recheck the same IDs.
+Processes refuses timers under 5 minutes.
 
 Unknown dependencies keep their worker. Never cancel or recreate an approval,
 callback or timer just to release a worker, and never repeat an accepted

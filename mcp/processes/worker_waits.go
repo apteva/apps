@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -23,7 +24,40 @@ type WorkerWait struct {
 
 func (w *WorkerWait) releasable() bool { return w != nil && (w.Kind == "hold" || w.Kind == "timer") }
 
-const workerWaitContract = `For waiting/blocked, persist a wait object and recoverable output: {kind:"hold"} only after verifying there is no pending approval, callback, active child, or native wake timer; this parks the step durably and releases its worker without retrying it. For a new resumable delay with no existing native timer, use {kind:"timer",wake_at:"exact RFC3339 deadline"}; Processes owns the deadline and resumes from the checkpoint. Preserve an already armed native timer as thread_timer; never clear it to migrate ownership. Preserve live dependencies using {kind:"approval"|"callback",reference:"exact durable record or subscription ID"}, or {kind:"thread_timer",wake_at:"exact existing native deadline",reference:"timer identity"}. Never cancel or recreate an approval, callback or timer to release a worker. Read the done response. Unknown dependencies must keep their worker; inspect them before choosing hold. Do not repeat completed external actions.`
+// parkedState is the step state a releasable wait is saved under. A timer is a
+// scheduled wait that resumes by itself, so it is "waiting"; only a hold, which
+// needs an explicit operator recovery, is "blocked".
+func (w *WorkerWait) parkedState() string {
+	if w != nil && w.Kind == "timer" {
+		return "waiting"
+	}
+	return "blocked"
+}
+
+// parkedStepSQL matches a step whose worker was released by a hold or timer.
+// Steps parked before 0.27.0 are "blocked" whatever their wait kind.
+const parkedStepSQL = `s.state IN ('waiting','blocked') AND s.delivery_suspended=1 AND s.updated_by='runtime'`
+
+// stepParked mirrors parkedStepSQL for a loaded step.
+func stepParked(s StepRun) bool {
+	return (s.State == "waiting" || s.State == "blocked") && s.DeliverySuspended && s.UpdatedBy == "runtime"
+}
+
+// minReleasableTimer is the shortest Processes-owned timer. Releasing a worker
+// costs a new thread that must rebuild its context, so a recheck of in-flight
+// work within a few minutes stays on the same worker. PROCESSES_MIN_WAIT_TIMER
+// lowers it for sidecar tests only.
+var minReleasableTimer = 5 * time.Minute
+
+func init() {
+	if d, err := time.ParseDuration(os.Getenv("PROCESSES_MIN_WAIT_TIMER")); err == nil && d >= 0 {
+		minReleasableTimer = d
+	}
+}
+
+const shortTimerRefusal = "timer waits under 5 minutes are refused: keep this step running on this worker. Save progress with state=running and an output naming the accepted operation IDs, then pace(sleep=\"30s\") (or the time the operation needs) and recheck the same IDs before updating again. Use a timer wait only for delays of 5 minutes or more."
+
+const workerWaitContract = `For waiting/blocked, persist a wait object and recoverable output: {kind:"hold"} only after verifying there is no pending approval, callback, active child, or native wake timer; this parks the step durably and releases its worker without retrying it. For a new resumable delay of 5 minutes or more with no existing native timer, use {kind:"timer",wake_at:"exact RFC3339 deadline"}; Processes owns the deadline, shows the step as waiting and resumes from the checkpoint on a new worker. To recheck in-flight external work sooner, do not wait: keep the step running, pace(sleep) on this worker and recheck the same operation IDs. Preserve an already armed native timer as thread_timer; never clear it to migrate ownership. Preserve live dependencies using {kind:"approval"|"callback",reference:"exact durable record or subscription ID"}, or {kind:"thread_timer",wake_at:"exact existing native deadline",reference:"timer identity"}. Never cancel or recreate an approval, callback or timer to release a worker. Read the done response. Unknown dependencies must keep their worker; inspect them before choosing hold. Do not repeat completed external actions.`
 
 func workerWaitSchema() map[string]any {
 	return map[string]any{"type": "object", "additionalProperties": false, "description": workerWaitContract, "required": []string{"kind"}, "properties": map[string]any{
@@ -59,7 +93,7 @@ func parseWorkerWait(args map[string]any, state string, r Run, s StepRun, output
 			return nil, errors.New("releasable waits require a non-delegating Processes worker")
 		}
 		if strings.TrimSpace(output) == "" {
-			return nil, errors.New("releasable wait requires a recoverable output checkpoint")
+			return nil, errors.New("releasable wait requires a recoverable output checkpoint: send output with the work done so far, any accepted operation IDs and the next check, together with the outcome")
 		}
 		if w.Reference != "" {
 			return nil, errors.New("hold/timer cannot retain a thread-bound reference; use approval or callback")
@@ -78,6 +112,9 @@ func parseWorkerWait(args map[string]any, state string, r Run, s StepRun, output
 		}
 		if w.Kind == "timer" && !at.After(time.Now()) {
 			return nil, errors.New("Processes wait timer must be in the future")
+		}
+		if w.Kind == "timer" && at.Before(time.Now().Add(minReleasableTimer)) {
+			return nil, errors.New(shortTimerRefusal)
 		}
 		w.WakeAt = at.UTC().Format(time.RFC3339Nano)
 	} else if w.WakeAt != "" {
@@ -105,7 +142,7 @@ func saveWorkerWait(tx *sql.Tx, s StepRun, actor string, w *WorkerWait) error {
 	}
 	_, err := tx.Exec(`UPDATE process_step_runs SET wait_json=?,wait_wake_at=? WHERE id=?`, encoded, wake, s.ID)
 	if err == nil && w.releasable() {
-		_, err = tx.Exec(`UPDATE process_step_runs SET state='blocked',updated_by='runtime',delivery_suspended=1,retain_worker=0,next_attempt_at='' WHERE id=?`, s.ID)
+		_, err = tx.Exec(`UPDATE process_step_runs SET state=?,updated_by='runtime',delivery_suspended=1,retain_worker=0,next_attempt_at='' WHERE id=?`, w.parkedState(), s.ID)
 	}
 	return err
 }
@@ -153,7 +190,7 @@ func (a *App) reconcileWorkerWaits(ctx context.Context, project string, now time
 	if err := a.repairSuspendedRuntimeHolds(ctx, project, now); err != nil {
 		return err
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT `+stepColumns+` FROM process_step_runs s WHERE project_id=? AND wait_wake_at<>'' AND rtrim(wait_wake_at,'Z')<=? AND state='blocked' AND delivery_suspended=1 AND retain_worker=0 AND EXISTS(SELECT 1 FROM process_runs r WHERE r.id=s.run_id AND r.state NOT IN ('completed','failed','cancelled')) ORDER BY wait_wake_at,id LIMIT 100`, project, deadlineKey(now))
+	rows, err := a.db.QueryContext(ctx, `SELECT `+stepColumns+` FROM process_step_runs s WHERE project_id=? AND wait_wake_at<>'' AND rtrim(wait_wake_at,'Z')<=? AND state IN ('waiting','blocked') AND delivery_suspended=1 AND updated_by='runtime' AND retain_worker=0 AND EXISTS(SELECT 1 FROM process_runs r WHERE r.id=s.run_id AND r.state NOT IN ('completed','failed','cancelled')) ORDER BY wait_wake_at,id LIMIT 100`, project, deadlineKey(now))
 	if err != nil {
 		return err
 	}
@@ -349,7 +386,7 @@ func (a *App) revalidateLegacyWaits(ctx context.Context, project string, now tim
 
 func (a *App) nextWorkerWaitWake(ctx context.Context, project string, now time.Time) (time.Time, error) {
 	var due sql.NullString
-	err := a.db.QueryRowContext(ctx, `SELECT MIN(rtrim(wait_wake_at,'Z')) FROM process_step_runs s WHERE project_id=? AND wait_wake_at<>'' AND rtrim(wait_wake_at,'Z')>? AND state='blocked' AND EXISTS(SELECT 1 FROM process_runs r WHERE r.id=s.run_id AND r.state NOT IN ('completed','failed','cancelled'))`, project, deadlineKey(now)).Scan(&due)
+	err := a.db.QueryRowContext(ctx, `SELECT MIN(rtrim(wait_wake_at,'Z')) FROM process_step_runs s WHERE project_id=? AND wait_wake_at<>'' AND rtrim(wait_wake_at,'Z')>? AND state IN ('waiting','blocked') AND delivery_suspended=1 AND EXISTS(SELECT 1 FROM process_runs r WHERE r.id=s.run_id AND r.state NOT IN ('completed','failed','cancelled'))`, project, deadlineKey(now)).Scan(&due)
 	if err != nil {
 		return time.Time{}, err
 	}
