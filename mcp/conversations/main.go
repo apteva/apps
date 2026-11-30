@@ -89,6 +89,12 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		}
 		return id
 	}
+	a.streamer.helperChat = func(agent int64, thread, helper string) string {
+		var id string
+		_ = a.store.db.QueryRow(`SELECT w.conversation_id FROM conversation_workers w JOIN conversations c ON c.id=w.conversation_id
+			WHERE w.agent_id=? AND w.thread_id=? AND w.parent_thread_id=? AND c.archived_at IS NULL AND c.audience<>'public' ORDER BY w.id DESC LIMIT 1`, agent, helper, thread).Scan(&id)
+		return id
+	}
 	a.telegramFeedback = newTelegramFeedbackManager(a)
 	a.streamer.onFrame = a.telegramFeedback.OnFrame
 	a.streamer.onActivityChange = func(chat string) {

@@ -64,11 +64,15 @@ for (const width of [1280, 390]) {
     await expect(group.getByText(longPurpose)).toHaveCount(0);
     await expect(researcher.getByText(/^3\ds$/)).toBeVisible();
 
-    // A helper's own helper is counted on its row.
-    await emit(request, { worker: worker({ id: 2, thread_id: "fetcher", parent_thread_id: "researcher", spawn_call_id: "", depth: 2,
-      name: "fetcher", label: "Fetch the price pages", purpose: "Fetch the price pages.", state: "sleeping", current: undefined, started_at: ago(10_000) }) });
-    await expect(researcher.getByText("+1 helper")).toBeVisible();
-    await expect(page.locator('[data-helper-group] > button, [data-helper-group] li')).toHaveCount(3);
+    // A helper's own helper shows under it and counts in the line.
+    const fetcher = (over: Record<string, unknown> = {}) => worker({ id: 2, thread_id: "fetcher", parent_thread_id: "researcher", spawn_call_id: "", depth: 2,
+      name: "fetcher", label: "Fetch the price pages", purpose: "Fetch the price pages.", state: "sleeping", current: undefined, started_at: ago(10_000), ...over });
+    await emit(request, { worker: fetcher() });
+    await expect(group.locator("[data-helper-summary]")).toHaveText("3 helpers working");
+    await expect(researcher.getByText("+1 helper")).toHaveCount(0);
+    await expect(page.locator('[data-helper-group] > button, [data-helper-group] li')).toHaveCount(4);
+    await expect(group.locator("li[data-helper-depth] [data-helper-title]")).toHaveText(["Compare supplier prices", "Fetch the price pages", "Draft the summary"]);
+    await expect(group.locator('li[data-helper-depth="1"] [data-worker-thread="fetcher"]')).toHaveCount(1);
 
     await request.post("/seed-worker-steps", { data: { thread_id: "researcher", steps: [
       { kind: "model", started_at: ago(29_000), ended_at: ago(26_900), duration_ms: 2100, status: "ok", model: "large" },
@@ -107,7 +111,7 @@ for (const width of [1280, 390]) {
     // It finishes: its row says how it ended, the line counts it.
     const result = "Supplier A is the cheapest at 610 EUR per tonne.\n\n" + "Supplier B follows. ".repeat(40).trim();
     await emit(request, { worker: worker({ state: "done", current: undefined, ended_at: new Date().toISOString(), outcome: "completed", result, revision: 2, tokens: 48_200, tool_steps: 7 }) });
-    await expect(group.locator("[data-helper-summary]")).toHaveText("2 helpers · 1 finished, 1 working");
+    await expect(group.locator("[data-helper-summary]")).toHaveText("3 helpers · 1 finished, 2 working");
     await expect(researcher.locator("[data-helper-activity]")).toHaveText("Supplier A is the cheapest at 610 EUR per tonne.");
     await researcher.click();
     await expect(detail.getByText("Result", { exact: true })).toBeVisible();
@@ -116,19 +120,20 @@ for (const width of [1280, 390]) {
     await expect(detail.getByRole("button", { name: "Show less" }).last()).toBeVisible();
     await page.keyboard.press("Escape");
 
+    await emit(request, { worker: fetcher({ state: "done", ended_at: new Date().toISOString(), outcome: "completed", result: "Fetched 3 pages.", revision: 2 }) });
     await emit(request, { worker: writer({ state: "done", current: undefined, ended_at: new Date().toISOString(), outcome: "completed", result: "Summary drafted.", revision: 2 }) });
-    await expect(group.locator("[data-helper-summary]")).toHaveText("2 helpers finished");
-    await expect(group.locator(".sr-only[role=status]")).toHaveText("2 helpers finished");
+    await expect(group.locator("[data-helper-summary]")).toHaveText("3 helpers finished");
+    await expect(group.locator(".sr-only[role=status]")).toHaveText("3 helpers finished");
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.screenshot({ path: test.info().outputPath(`helpers-done-${width}.png`) });
 
     // After a reload a finished group is one quiet line.
     await page.reload();
     const reloaded = page.locator("[data-helper-group]");
-    await expect(reloaded.locator("[data-helper-summary]")).toHaveText("2 helpers finished");
+    await expect(reloaded.locator("[data-helper-summary]")).toHaveText("3 helpers finished");
     await expect(reloaded.locator("[data-worker-thread]")).toHaveCount(0);
     await reloaded.locator("button[aria-expanded]").click();
-    await expect(reloaded.locator("[data-worker-thread]")).toHaveCount(2);
+    await expect(reloaded.locator("[data-worker-thread]")).toHaveCount(3);
   });
 }
 
@@ -185,6 +190,72 @@ test("an open response waiting on its helpers shows the group, not Thinking", as
   await expect(page.getByText("Waiting for 1 helper…")).toHaveCount(0);
   await emit(request, { worker: worker({ state: "done", current: undefined, ended_at: new Date().toISOString(), outcome: "completed", revision: 2 }) });
   await expect(page.getByText("Thinking…")).toBeVisible();
+});
+
+// Prod H Sites 0.39.4: main started one helper, "Deploying flexible inbox
+// approvals", which started five of its own. The chat showed one row with
+// "+3 helpers" in small print, unlike two helpers main started, which read as
+// one line with a dot each. Helpers a helper starts count in that line and
+// show under the helper that started them.
+test("a helper that starts helpers shows them under it, counted in the line", async ({ page, request }) => {
+  await request.post("/reset");
+  await page.goto("/?host=dashboard&theme=terminal");
+  await expect(page.getByTitle("Live")).toBeVisible();
+  const parent = "crm-flexible-approval-deploy";
+  await emit(request, { tool_activity: spawnRow(chat, 501, "spawn-1", ago(200_000), "Deploying flexible inbox approvals") });
+  await emit(request, { worker: worker({ thread_id: parent, name: parent, label: "Deploying flexible inbox approvals", state: "sleeping", current: undefined }) });
+  const nested = ["agent-callbacks", "triage-runtime", "triage-intake", "model-sop", "recruit-lead-sops"];
+  for (const [i, name] of nested.entries()) {
+    const done = i < 2;
+    await emit(request, { worker: worker({ id: 20 + i, thread_id: name, name, label: undefined, parent_thread_id: parent, spawn_call_id: undefined, depth: 2,
+      state: done ? "done" : "working", outcome: done ? "completed" : undefined, ended_at: done ? ago(5_000) : undefined, result: done ? "Updated." : undefined,
+      current: done ? undefined : { kind: "model", since: ago(2_000) }, started_at: ago(150_000) }) });
+  }
+  const group = page.locator("[data-helper-group]");
+  await expect(group).toHaveCount(1);
+  await expect(group).toHaveAttribute("data-helper-count", "6");
+  await expect(group.locator("[data-helper-summary]")).toHaveText("6 helpers · 2 finished, 4 working");
+  await expect(group.locator("[data-helper-summary]").locator("xpath=preceding-sibling::span[1]").locator("svg")).toHaveCount(6);
+  const rows = group.locator("li[data-helper-depth]");
+  await expect(rows).toHaveCount(6);
+  await expect(rows.first()).toHaveAttribute("data-helper-depth", "0");
+  await expect(rows.first().locator("[data-helper-title]")).toHaveText("Deploying flexible inbox approvals");
+  await expect(rows.first().locator("[data-helper-activity]")).toHaveText("Waiting for 3 helpers…");
+  await expect(group.getByText(/^\+\d+ helpers?$/)).toHaveCount(0);
+  await expect(group.locator('li[data-helper-depth="1"] [data-helper-title]')).toHaveText(["Agent callbacks", "Triage runtime", "Triage intake", "Model sop", "Recruit lead sops"]);
+  const [parentBox, childBox] = await Promise.all([rows.first().locator("[data-helper-title]").boundingBox(), rows.nth(1).locator("[data-helper-title]").boundingBox()]);
+  expect(childBox!.x).toBeGreaterThan(parentBox!.x + 12);
+  await page.screenshot({ path: test.info().outputPath("nested-helpers-live.png") });
+  for (const [i, name] of nested.entries()) if (i >= 2) {
+    await emit(request, { worker: worker({ id: 20 + i, thread_id: name, name, label: undefined, parent_thread_id: parent, spawn_call_id: undefined, depth: 2,
+      state: "done", outcome: "completed", ended_at: ago(1_000), result: "Updated.", current: undefined, started_at: ago(150_000), revision: 2 }) });
+  }
+  await emit(request, { worker: worker({ thread_id: parent, name: parent, label: "Deploying flexible inbox approvals", state: "done", outcome: "completed", ended_at: ago(500), result: "Deployed.", current: undefined, revision: 2 }) });
+  await expect(group.locator("[data-helper-summary]")).toHaveText("6 helpers finished");
+});
+
+// Prod H Sites 0.39.4: after "2 helpers finished", main read their results and
+// worked on the answer, but the chat showed nothing until the reply. Main's
+// turn after a helper report is the conversation's response: Thinking shows.
+test("main thinking after its helpers finished shows Thinking under them", async ({ page, request }) => {
+  await request.post("/reset");
+  await page.goto("/?host=dashboard");
+  await expect(page.getByTitle("Live")).toBeVisible();
+  const started = ago(130_000);
+  for (const [i, label] of ["Repairing CRM approval return paths", "Repairing CRM inbox SOP routing"].entries()) {
+    await emit(request, { tool_activity: { ...spawnRow(chat, 601 + i, `spawn-${i}`, started, label), thread_id: "main" } });
+    await emit(request, { worker: worker({ id: 30 + i, thread_id: `crm-repair-${i}`, name: `crm-repair-${i}`, label, parent_thread_id: "main", spawn_call_id: `spawn-${i}`,
+      state: "done", outcome: "completed", ended_at: ago(10_000), result: "Done.", current: undefined, started_at: started }) });
+  }
+  const group = page.locator("[data-helper-group]");
+  await expect(group.locator("[data-helper-summary]")).toHaveText("2 helpers finished");
+  await expect(page.getByText("Thinking…")).toHaveCount(0);
+  await emit(request, { thread_id: "main", response_progress: { phase: "thinking", run_id: "helpers-chat-operator-1", revision: 1, after_message_id: 0, started_at: ago(2_000) } });
+  const thinking = page.getByText("Thinking…");
+  await expect(thinking).toBeVisible();
+  const [groupBox, thinkingBox] = await Promise.all([group.boundingBox(), thinking.boundingBox()]);
+  expect(thinkingBox!.y).toBeGreaterThan(groupBox!.y + groupBox!.height - 1);
+  await page.screenshot({ path: test.info().outputPath("thinking-after-helpers.png") });
 });
 
 test("helpers speak the conversation's language", async ({ page, request }) => {
@@ -311,7 +382,7 @@ for (const width of [1280, 390]) {
       .toEqual([{ chat_id: "conv-ops", worker_id: 1 }]);
     await page.getByRole("button", { name: "Close helper" }).click();
     await expect(detail).toHaveCount(0);
-    await expect(page.locator("[data-helper-group] [data-helper-title]")).toHaveText("Compare supplier prices");
+    await expect(page.locator('[data-helper-group] [data-worker-thread="researcher"] [data-helper-title]')).toHaveText("Compare supplier prices");
     await expect(page.locator('[data-helper-group] [data-worker-thread="researcher"] [data-helper-activity]')).toHaveText("Stopped from this conversation");
 
     if (width >= 1024) {

@@ -1,7 +1,8 @@
 // Helpers in the chat. The helpers one reply started read as one line ("3
 // helpers · 1 finished, 2 working"), then one row per helper with only what it
-// is doing now or how it ended. Everything a helper did is in its detail view,
-// shown in the panel's side column, or in a drawer where there is none.
+// is doing now or how it ended. Helpers a helper started count in that line
+// and show under it. Everything a helper did is in its detail view, shown in
+// the panel's side column, or in a drawer where there is none.
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useConversationAPI } from "./context";
@@ -31,13 +32,15 @@ function firstLine(text?: string): string {
   return line.length > 160 ? `${line.slice(0, 159).trimEnd()}…` : line;
 }
 
-/** What a helper is doing now, or how it ended. One line, never its history. */
-export function helperActivity(worker: ConversationWorker, t: T, wake: (value: string) => string): string {
+/** What a helper is doing now, or how it ended. One line, never its history.
+ * liveHelpers: unfinished helpers it started, which it waits for between turns. */
+export function helperActivity(worker: ConversationWorker, t: T, wake: (value: string) => string, liveHelpers = 0): string {
   if (worker.outcome === STOPPED_BY_OPERATOR) return t("helpers.stoppedByYou");
   if (worker.outcome === "lost") return t("worker.state.lost");
   if (workerUnfinished(worker)) {
     if (worker.current?.kind === "tool" && worker.current.tool) return worker.current.reason?.trim() || t("worker.usingTool", { tool: toolLabel(worker.current.tool) });
     if (worker.current?.kind === "model") return t("worker.thinking");
+    if (liveHelpers > 0) return t("worker.waitingHelpers", { count: liveHelpers });
     if (worker.state === "sleeping" && worker.next_wake_at) return t("worker.state.sleepingUntil", { time: wake(worker.next_wake_at) });
   } else if (worker.state === "done" || worker.state === "failed") {
     const line = firstLine(worker.result);
@@ -64,6 +67,28 @@ export function helperGroupSummary(workers: ConversationWorker[], t: T): string 
     stopped ? t("helpers.stopped", { count: stopped }) : "",
   ].filter(Boolean);
   return `${t("helpers.count", { count })} · ${parts.join(", ")}`;
+}
+
+export interface HelperTreeRow { worker: ConversationWorker; depth: number }
+
+/** The helpers one reply started, each followed by the helpers it started,
+ * at any depth: the newest incarnation of each thread, once. */
+export function helperTree(workers: ConversationWorker[], all: ConversationWorker[]): HelperTreeRow[] {
+  const rows: HelperTreeRow[] = [];
+  const seen = new Set<string>();
+  const visit = (worker: ConversationWorker, depth: number) => {
+    const key = `${worker.agent_id}:${worker.thread_id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    rows.push({ worker, depth });
+    for (const child of directChildren(worker, all)) visit(child, depth + 1);
+  };
+  for (const worker of workers) visit(worker, 0);
+  return rows;
+}
+
+function liveHelpersOf(worker: ConversationWorker, all: ConversationWorker[]): number {
+  return directChildren(worker, all).filter(workerUnfinished).length;
 }
 
 function groupElapsed(workers: ConversationWorker[], now: number): number | undefined {
@@ -201,18 +226,22 @@ export function HelperGroup({ workers, all, registry, spawnReasons, onOpen, defa
   const { t: translate, dateTime } = useConversationLocalization();
   const t = translate as unknown as T;
   const time = (value: string) => dateTime(value, { timeStyle: "short" });
-  const live = workers.some(workerUnfinished);
+  // A helper that started helpers of its own: they count here and show
+  // under it, like helpers the reply started.
+  const tree = useMemo(() => helperTree(workers, all), [workers, all]);
+  const everyone = useMemo(() => tree.map(row => row.worker), [tree]);
+  const live = everyone.some(workerUnfinished);
   // Live helpers show their rows; a finished group is one quiet line.
   const [expanded, setExpanded] = useState(defaultExpanded ?? live);
   const now = useNow(live);
-  const summary = helperGroupSummary(workers, t);
+  const summary = helperGroupSummary(everyone, t);
   const [announcement, setAnnouncement] = useState("");
   const wasLive = useRef(live);
   useEffect(() => {
     if (wasLive.current && !live) setAnnouncement(summary);
     wasLive.current = live;
   }, [live, summary]);
-  if (workers.length === 1) {
+  if (tree.length === 1) {
     const worker = workers[0]!;
     return (
       <section className="chat-helper-group min-w-0 shrink-0" data-helper-group data-helper-count={1}>
@@ -223,7 +252,7 @@ export function HelperGroup({ workers, all, registry, spawnReasons, onOpen, defa
   }
   const listId = `helpers-${workers[0]!.chat_id}-${workers[0]!.id}`.replace(/[^a-zA-Z0-9_-]/g, "-");
   return (
-    <section className="chat-helper-group min-w-0 shrink-0" data-helper-group data-helper-count={workers.length}>
+    <section className="chat-helper-group min-w-0 shrink-0" data-helper-group data-helper-count={tree.length}>
       <button
         type="button"
         className="grid min-h-9 w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 rounded-lg px-1 text-left hover:bg-bg-hover/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
@@ -232,20 +261,20 @@ export function HelperGroup({ workers, all, registry, spawnReasons, onOpen, defa
         onClick={() => setExpanded(value => !value)}
       >
         <span className="inline-flex h-7 w-7 shrink-0 flex-wrap content-center items-center justify-center gap-0.5 rounded-md bg-bg-hover" aria-hidden="true">
-          {workers.slice(0, MAX_DOTS).map(worker => <StateDot key={worker.id} worker={worker} />)}
+          {everyone.slice(0, MAX_DOTS).map(worker => <StateDot key={worker.id} worker={worker} />)}
         </span>
         <span className={`chat-tool-copy min-w-0 text-[13px] font-medium leading-5 [overflow-wrap:anywhere] ${live ? "chat-tool-copy-running" : ""}`} data-helper-summary>{summary}</span>
         <span className="inline-flex shrink-0 items-center gap-2">
-          <span className="text-[11px] tabular-nums text-text-dim">{clockLabel(groupElapsed(workers, now))}</span>
+          <span className="text-[11px] tabular-nums text-text-dim">{clockLabel(groupElapsed(everyone, now))}</span>
           <ChevronIcon expanded={expanded} />
         </span>
       </button>
       <span className="sr-only" role="status" aria-live="polite">{announcement}</span>
       {expanded && (
         <ul id={listId} className="m-0 grid min-w-0 list-none gap-0.5 p-0 sm:pl-9">
-          {workers.map(worker => (
-            <li key={worker.id} className="min-w-0">
-              <HelperRow worker={worker} all={all} registry={registry} title={workerTitle(worker, spawnReasons?.get(worker.id))} t={t} time={time} now={now} onOpen={onOpen} />
+          {tree.map(({ worker, depth }) => (
+            <li key={worker.id} className="min-w-0" style={depth ? { paddingLeft: Math.min(depth, 3) * 20 } : undefined} data-helper-depth={depth}>
+              <HelperRow worker={worker} all={all} registry={registry} title={workerTitle(worker, spawnReasons?.get(worker.id))} t={t} time={time} now={now} onOpen={onOpen} nestedShown />
             </li>
           ))}
         </ul>
@@ -254,16 +283,18 @@ export function HelperGroup({ workers, all, registry, spawnReasons, onOpen, defa
   );
 }
 
-function HelperRow({ worker, all, registry, title, t, time, now, onOpen }: {
+function HelperRow({ worker, all, registry, title, t, time, now, onOpen, nestedShown }: {
   worker: ConversationWorker; all: ConversationWorker[]; registry: ToolVisualRegistry; title: string; t: T;
   time: (value: string) => string; now: number; onOpen: (worker: ConversationWorker) => void;
+  /** Its helpers have rows of their own below it, so it does not count them. */
+  nestedShown?: boolean;
 }) {
   const { wakeTime } = useConversationLocalization();
   const live = workerUnfinished(worker);
   const working = live && worker.state === "working";
   const failed = workerFailed(worker);
-  const activity = helperActivity(worker, t, wakeTime);
-  const nested = useMemo(() => descendants(worker, all).length, [worker, all]);
+  const activity = helperActivity(worker, t, wakeTime, liveHelpersOf(worker, all));
+  const nested = useMemo(() => (nestedShown ? 0 : descendants(worker, all).length), [worker, all, nestedShown]);
   return (
     <button
       type="button"
@@ -318,8 +349,8 @@ export function HelperDetail({ worker, all, chatId, registry, spawnReason, canSt
   const live = workerUnfinished(worker);
   const now = useNow(live);
   const title = workerTitle(worker, spawnReason);
-  const activity = helperActivity(worker, t, wakeTime);
   const children = useMemo(() => directChildren(worker, all), [worker, all]);
+  const activity = helperActivity(worker, t, wakeTime, children.filter(workerUnfinished).length);
   const [stepInfo, setStepInfo] = useState<{ model?: string; endText?: string }>({});
   const shown = useMemo(() => ({ ...worker, model: stepInfo.model || worker.model, result: worker.result || stepInfo.endText }), [worker, stepInfo]);
   const [confirming, setConfirming] = useState(false);

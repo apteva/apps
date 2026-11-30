@@ -102,6 +102,20 @@ func TestScenario_HelpersAnnounced(t *testing.T) {
 		t.Fatalf("no WATCH_DONE reply within 360s; agent messages=%+v", agentLines(messages))
 	}
 	direct = helpers()
+	if len(direct) > 2 {
+		t.Errorf("asked for two helpers, the agent started %d", len(direct))
+	}
+	// Each helper does its own part: none starts helpers of its own (prod H
+	// Sites 2026-11-30: one helper started five more).
+	var all []ConversationWorker
+	if status := c.do("GET", "/api/apps/conversations/workers?chat_id="+conv.ID, nil, &all); status != http.StatusOK {
+		t.Fatalf("read workers: status=%d", status)
+	}
+	for _, w := range all {
+		if !conversationThread(w.ParentThreadID) {
+			t.Errorf("helper %s was started by helper %s, not by the thread answering the conversation", w.ThreadID, w.ParentThreadID)
+		}
+	}
 
 	// Each helper is titled by its spawn reason, not its directive.
 	firstStart := time.Time{}

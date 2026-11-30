@@ -566,6 +566,30 @@ helper started names the count and what the helpers won't change, that each
 helper has a short title that isn't its directive, that only the PAID todos
 were completed, and that the final answer names both refund requests.
 
+## Helpers that start helpers, and Thinking after helpers (0.42.0)
+
+Go coverage in `helper_report_progress_test.go`. Main reading a helper's result
+(`[thread:<id> done]`) or a message the helper sent (`[from:<id>]`) opens Thinking
+in the conversation the helper works for. That turn then owns main's events
+until it paces. Webhooks, helpers of other threads, a helper's own helpers and
+Core's `[thread:<id>] started` notice never open it. A conversation thread
+reading its helper's result shows Thinking even after it replied and paced.
+`TestHelperRulesKeepHelpersFewAndFlat` checks that main's contract and the
+conversation thread directive both carry the helper rules.
+
+Browser coverage in `frontend/tests/workers.browser.ts`:
+- One helper that started five shows a line of six helpers, with six dots and
+  the five indented under it. Its row says "Waiting for 3 helpers…", and there is
+  no "+N helpers" count.
+- Main's Thinking shows under "2 helpers finished".
+- The layout test now expects the fetcher under the researcher, counted in the
+  line.
+
+Scenario 33 also fails when the agent starts more than the two helpers asked
+for, or when a helper starts one. Codex gpt-6.2-sol passed it on 2026-11-30:
+234 s, 50 iterations, about 807K tokens, and two spawns in one response from
+main, none nested.
+
 ## Prebuilt packages (0.39.2)
 
 Packages are built from the committed tree with `scripts/package-app.sh

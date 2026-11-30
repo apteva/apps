@@ -109,14 +109,23 @@ func mainReplyContract(conv *Conversation) string {
 		" Over a run of 3 or more similar work tool calls, call conversations_activity with a short title first, in the same"+
 		" response as those calls, and finish it with status and a one-line result in the same response as your next message."+
 		" Use this conversation for reports, alerts, approvals and questions about work requested here."+
-		" The person is waiting: a request made here is very small work you do yourself in this turn, even when it"+
-		" covers several items. Make the reads, lookups and approved writes directly, in parallel when they are"+
-		" independent; do not spawn a thread for them. Spawn only for work that must continue after your reply"+
-		" (waiting, polling, retries or a schedule) or that is too large to finish in this turn."+
+		helperRules+
 		" If you do spawn for this request, first tell the person here why, how many helpers, what each covers and what they"+
 		" will and will not change, and give each spawn a short _reason naming its part: it titles the helper in this conversation.",
 		conv.Title, conv.ID, conv.ID) + createdByAgentNote(conv)
 }
+
+// helperRules: when the thread answering a conversation may start helpers.
+// Core tells agents to hand independent units to helper threads. For a
+// request the person waits on, that turned a quick inbox triage into four
+// helpers (prod, 2026-11-24), and CRM fixes into one helper that started five
+// more of its own (prod H Sites, 2026-11-30).
+const helperRules = " The person is waiting: a request made here is very small work you do yourself in this turn, even when it" +
+	" covers several items. Make the reads, lookups, record and SOP updates and approved writes directly, in parallel when they" +
+	" are independent; do not spawn a thread for them. Spawn only for work that must continue after your reply" +
+	" (waiting, polling, retries or a schedule), for long parts that gain from running at the same time, or for one job" +
+	" too large to finish in this turn. Keep helpers few: one per long part, never one per record, step or check." +
+	" A helper does its whole part itself: write in its directive that it must not start helpers of its own."
 
 // createdByAgentNote tells main that the person is replying in a conversation
 // main created for its own output, so the reply is about that output and the

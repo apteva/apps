@@ -1,5 +1,5 @@
 name: conversations-helpers-announced
-description: Asked for two watchers that keep going after its reply, the agent first says how many, what each covers and what they will not change, then spawns each with a short reason that titles it in the conversation.
+description: Asked for two watchers that keep going after its reply, the agent first says how many, what each covers and what they will not change, then spawns each with a short reason that titles it in the conversation. It starts no more than the two, and neither helper starts helpers of its own.
 timeout: 15m
 max_iterations: 160
 setup:

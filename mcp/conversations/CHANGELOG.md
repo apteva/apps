@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.42.0 — 2026-11-30
+
+Three problems with helpers, seen in an H Sites conversation on prod: a helper that started its own helpers showed as one row with "+3 helpers" in small print; after the helpers finished, nothing showed while the agent worked on its answer; and the agent started helpers that started more helpers for work it could do itself.
+
+- Helpers that a helper starts are part of the reply's helper group. They count in its line ("6 helpers · 2 finished, 4 working"), each gets a dot, and each shows on its own row under the helper that started it. A helper that is only waiting for its own helpers says "Waiting for 3 helpers…".
+- When the thread answering a conversation reads a helper's result, or a message a helper sent it, the conversation shows Thinking until that turn ends. This covers both main and conversation threads. Main's tool calls in that turn now show in the conversation. Before, nothing showed between "2 helpers finished" and the reply. A response that is already open keeps its owner, and helpers of other conversations, a helper's own helpers, and webhooks never open one.
+- Main and conversation threads get the same rules for helpers. Do a request yourself, including record and SOP updates. Start helpers only for work that continues after the reply, long parts that gain from running at the same time, or one job too large for the turn. Keep helpers few, one per long part. A helper does its whole part itself and must not start helpers of its own. Conversation threads did not have the "do it yourself" rule before.
+- Tier-3 scenario 33 now also fails when the agent starts more than the two helpers asked for, or when a helper starts a helper.
+
 ## 0.41.1 — 2026-11-30
 
 The Inbox widget in the All projects view showed every project as the same grey chip, while the CRM inbox and the dashboard's project picker show each project in its own colour.

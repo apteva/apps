@@ -55,8 +55,12 @@ type responseProgressState struct {
 	modelStarted    bool
 	inboundPreview  string
 	inboundReceived bool
-	touched         time.Time
-	lastEvent       time.Time
+	// helperReport: opened when the thread read a report from a helper it
+	// started for this conversation, so the turn that follows is this
+	// conversation's work. Main's turns count for it like a message's.
+	helperReport bool
+	touched      time.Time
+	lastEvent    time.Time
 	// Argument stream of the tool call being written (see ToolReason).
 	toolArgs       strings.Builder
 	toolArgsParser flatStringParser
@@ -398,7 +402,8 @@ func (s *streamer) settleTrackedEvent(agent int64, thread, raw string) {
 
 // mainResponseChat returns the conversation whose open response main owns for
 // agent, and whether Core has received that message. Only receipt-gated
-// responses count: the conversation main answers has at most one per agent.
+// responses, and turns main starts by reading a report from a helper it
+// started for a conversation, count: main has at most one open per agent.
 // A verdict delivered to main for the conversation it answers opens a gated
 // response, like a chat message. Receipts main only acknowledges for another
 // conversation open ungated responses that settle on durable messages, so
@@ -407,7 +412,7 @@ func (s *streamer) mainResponseChat(agent int64) (chat string, received bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, p := range s.responses {
-		if p.threadID == mainThreadID && p.agentID == agent && p.inboundPreview != "" && p.Phase != "idle" {
+		if p.threadID == mainThreadID && p.agentID == agent && (p.inboundPreview != "" || p.helperReport) && p.Phase != "idle" {
 			return p.chatID, p.inboundReceived
 		}
 	}

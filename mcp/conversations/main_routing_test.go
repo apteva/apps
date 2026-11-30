@@ -817,6 +817,30 @@ func TestMainReplyContractKeepsRequestedWorkOnMain(t *testing.T) {
 	}
 }
 
+// Prod H Sites 2026-11-30: main answered CRM fixes in a chat by starting one
+// helper, which started five more; earlier requests there went the same way.
+// Main and conversation threads get the same rules: few helpers, only for
+// long or parallel work, and helpers never start helpers of their own.
+func TestHelperRulesKeepHelpersFewAndFlat(t *testing.T) {
+	conv := &Conversation{ID: "conv-1", Title: "Management"}
+	for name, text := range map[string]string{
+		"main":   mainReplyContract(conv),
+		"thread": conversationThreadDirective(conv),
+	} {
+		for _, fragment := range []string{
+			"very small work you do yourself in this turn",
+			"do not spawn a thread for them",
+			"for long parts that gain from running at the same time",
+			"Keep helpers few",
+			"must not start helpers of its own",
+		} {
+			if !strings.Contains(text, fragment) {
+				t.Errorf("%s guidance missing %q", name, fragment)
+			}
+		}
+	}
+}
+
 // Prod 2026-11-24 (Messaging Agent): main created "Email triage" for its
 // daily summaries. The person's first reply ("Thanks") gave it a chat thread,
 // which read the agent's standing instructions and started its own hourly

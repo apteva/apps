@@ -96,6 +96,9 @@ type streamer struct {
 	lastEmit map[string]string
 	touched  map[string]time.Time
 	ackTimes map[string]time.Time
+	// helperChat returns the conversation a helper works for when thread
+	// started it there, or "".
+	helperChat func(agent int64, thread, helper string) string
 	// pendingAcks maps conversation → the outstanding ack frame's call
 	// id. Ack ids are unique per emission (ackSeq): providers like
 	// Gemini reuse call ids across responses, and the panel tombstones
@@ -236,6 +239,9 @@ func (s *streamer) Ingest(eventType string, agentID int64, threadID, dataJSON st
 		s.settleTrackedEvent(agentID, threadID, dataJSON)
 		return
 	}
+	if eventType == "event.received" {
+		s.startHelperReportResponse(agentID, threadID, dataJSON, ts)
+	}
 	var conversationID string
 	if threadID == mainThreadID {
 		// Main also runs the agent's background work. Only the open response
@@ -336,6 +342,81 @@ func (s *streamer) startProactiveResponse(chat, thread string, agent int64, ts t
 		s.onActivityChange(chat)
 	}
 	return true
+}
+
+// helperReportThread returns the helper a message delivered to a thread comes
+// from: a helper's result ("[thread:<id> done] ...") or a message it sent
+// ("[from:<id>] ..."), as Core's event.received telemetry previews them.
+func helperReportThread(dataJSON string) string {
+	var d struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal([]byte(dataJSON), &d) != nil {
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(d.Message, "[thread:"); ok {
+		if id, _, found := strings.Cut(rest, " done]"); found && !strings.ContainsAny(id, " ]") {
+			return id
+		}
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(d.Message, "[from:"); ok {
+		if id, _, found := strings.Cut(rest, "]"); found && id != mainThreadID && !conversationThread(id) {
+			return id
+		}
+	}
+	return ""
+}
+
+// startHelperReportResponse shows Thinking in a conversation when the thread
+// answering it (main or its conversation thread) reads a report from a helper
+// it started there: the turn that follows works on the person's request,
+// though no new message started it. Without this the helpers' rows end and
+// nothing shows until the reply lands. A response already open keeps its
+// owner; a turn that only paces settles this one.
+func (s *streamer) startHelperReportResponse(agent int64, thread, dataJSON string, ts time.Time) {
+	if s.helperChat == nil || (thread != mainThreadID && conversationForThread(thread) == "") {
+		return
+	}
+	helper := helperReportThread(dataJSON)
+	if helper == "" {
+		return
+	}
+	chat := s.helperChat(agent, thread, helper)
+	if chat == "" {
+		return
+	}
+	s.mu.Lock()
+	s.pruneLocked()
+	key := responseProgressKey(chat, agent)
+	if p := s.responses[key]; p != nil && p.Phase != "idle" {
+		s.mu.Unlock()
+		return
+	}
+	if thread == mainThreadID {
+		for _, p := range s.responses {
+			if p.threadID == mainThreadID && p.agentID == agent && p.Phase != "idle" {
+				s.mu.Unlock()
+				return
+			}
+		}
+	}
+	s.ackSeq++
+	id := "helpers-" + chat + "-" + strconv.FormatUint(s.ackSeq, 10)
+	p := &responseProgressState{
+		ResponseProgress: ResponseProgress{Phase: "thinking", RunID: id, StartedAt: ts},
+		agentID:          agent, threadID: thread, chatID: chat,
+		inboundReceived: true, helperReport: true, touched: ts, lastEvent: ts,
+	}
+	s.responses[key] = p
+	s.progressSeq++
+	p.Revision = s.progressSeq
+	frame := s.progressFrame(p)
+	s.mu.Unlock()
+	s.publish(frame)
+	if s.onActivityChange != nil {
+		s.onActivityChange(chat)
+	}
 }
 
 func (s *streamer) onChunk(agentID int64, threadID, conversationID, dataJSON string, ts time.Time) {
