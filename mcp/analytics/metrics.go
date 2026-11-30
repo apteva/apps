@@ -30,13 +30,15 @@ func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	project, ok := requireRequestProject(w, r)
-	if !ok && globalCtx != nil && strings.TrimSpace(globalCtx.CurrentProject()) == "" {
-		project = "__global__"
-		ok = true
-	}
-	if !ok {
-		return
+	// No project context at all means the install-wide catalog that global
+	// widgets read. Decide that before writing anything, so the request gets
+	// one answer, not an error followed by a body.
+	project := globalMetricProject
+	if requestHasProjectContext(r) {
+		var ok bool
+		if project, ok = requireRequestProject(w, r); !ok {
+			return
+		}
 	}
 	switch r.Method {
 	case http.MethodGet:
@@ -129,50 +131,83 @@ func (a *App) handleGlobalQueryWidget(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	metric, ok, err := metricFromConfig(requestReadDB(r), "__global__", body.Widget.Config)
+	db := requestReadDB(r)
+	cfg, err := globalMetricWidgetConfig(db, body.Widget)
 	if err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	if !ok {
-		http.Error(w, "global widgets must reference a calculated metric", 400)
-		return
-	}
-	f := filterFromWidget("", body.Widget.Config)
-	f.ProjectIDs = ids
-	loc, err := widgetTimezone(body.Widget.Config)
+	data, err := evaluateWidgetAcrossProjects(db, ids, DashboardWidget{Type: body.Widget.Type, Title: body.Widget.Title, Config: cfg}, nil)
 	if err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	data := map[string]any{}
-	switch body.Widget.Type {
-	case "stat":
-		value, evalErr := evaluateMetric(requestReadDB(r), "__global__", metric, f, map[string]bool{})
-		if evalErr != nil {
-			http.Error(w, evalErr.Error(), 400)
-			return
+	if rows, ok := data["rows"].([]map[string]any); ok && stringConfig(cfg, "by", "") == "project_id" {
+		names := map[string]string{}
+		for _, p := range projects {
+			names[p.ID] = p.Name
 		}
-		data = map[string]any{"type": "stat", "value": value, "metric": metric.Key, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}
-	case "timeseries":
-		rows, evalErr := metricSeries(requestReadDB(r), "__global__", metric, f, stringConfig(body.Widget.Config, "interval", "day"), loc)
-		if evalErr != nil {
-			http.Error(w, evalErr.Error(), 400)
-			return
+		for _, row := range rows {
+			if name := names[fmt.Sprint(row["group"])]; name != "" {
+				row["label"] = name
+			}
 		}
-		data = map[string]any{"type": "timeseries", "series": rows, "metric": metric.Key, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}
-	case "table":
-		rows, evalErr := groupedCalculatedMetricRows(requestReadDB(r), "__global__", metric, f, stringConfig(body.Widget.Config, "by", "project_id"), intConfig(body.Widget.Config, "limit", 25))
-		if evalErr != nil {
-			http.Error(w, evalErr.Error(), 400)
-			return
-		}
-		data = map[string]any{"type": "table", "rows": rows, "metric": metric.Key, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}
-	default:
-		http.Error(w, "global widgets support stat, timeseries, and table", 400)
-		return
 	}
 	writeJSON(w, data)
+}
+
+// globalMetricWidgetConfig checks a global Home widget and fills its
+// defaults. Global widgets read saved metrics only: a stat, timeseries or
+// table names one metric of the global catalog, or a timeseries lists
+// series that each name one. Windows, timezone, month buckets and the
+// previous-period comparison work as on a project dashboard.
+func globalMetricWidgetConfig(db sqlRunner, w DashboardWidget) (map[string]any, error) {
+	if w.Type != "stat" && w.Type != "timeseries" && w.Type != "table" {
+		return nil, errors.New("global widgets support stat, timeseries, and table")
+	}
+	cfg := map[string]any{}
+	for k, v := range w.Config {
+		cfg[k] = v
+	}
+	if entries, ok := widgetSeriesEntries(cfg); ok {
+		if w.Type != "timeseries" {
+			return nil, errors.New("series are only supported on timeseries widgets")
+		}
+		for i, entry := range entries {
+			key, _ := entry["metric"].(string)
+			if strings.TrimSpace(key) == "" {
+				return nil, fmt.Errorf("series %d: global widgets must reference a calculated metric", i+1)
+			}
+			if _, err := getMetricDefinition(db, globalMetricProject, key); err != nil {
+				return nil, fmt.Errorf("series %q: no global metric with this key", key)
+			}
+		}
+	} else {
+		key, _ := cfg["metric"].(string)
+		if strings.TrimSpace(key) == "" {
+			return nil, errors.New("global widgets must reference a calculated metric")
+		}
+		if _, err := getMetricDefinition(db, globalMetricProject, key); err != nil {
+			return nil, fmt.Errorf("no global metric %q", key)
+		}
+	}
+	if _, ok := cfg["window"]; !ok {
+		cfg["window"] = "all"
+	}
+	if w.Type == "timeseries" {
+		if _, ok := cfg["interval"]; !ok {
+			cfg["interval"] = "day"
+		}
+	}
+	if w.Type == "table" {
+		if _, ok := cfg["by"]; !ok {
+			cfg["by"] = "project_id"
+		}
+		if _, ok := cfg["limit"]; !ok {
+			cfg["limit"] = 25
+		}
+	}
+	return cfg, nil
 }
 
 func listMetricDefinitions(db sqlRunner, project string) ([]MetricDefinition, error) {
@@ -451,54 +486,76 @@ func groupedCalculatedMetricRows(db sqlRunner, project string, metric MetricDefi
 	if !ok {
 		return nil, errors.New("invalid metric table group")
 	}
-	// For a calculated ranking such as outbound clicks / page views, use the
-	// first event source as the candidate set. This avoids evaluating a metric
-	// separately for every historical page with no numerator events.
-	candidate := f
-	if source, found := firstMetricSource(metric.Expression); found {
-		if value, ok := source["app"].(string); ok && value != "" {
-			candidate.App = value
+	// The candidate groups are the ones any of the metric's sources has
+	// events for (through referenced metrics too), so net = in - out lists a
+	// project that only paid money out, and skips projects with neither.
+	sources := allResolvedMetricSources(db, project, metric.Expression, map[string]bool{metric.Key: true})
+	candidates := []Filter{f}
+	if len(sources) > 0 {
+		candidates = candidates[:0]
+		for _, source := range sources {
+			c := f
+			if value, ok := source["app"].(string); ok && value != "" {
+				c.App = value
+			}
+			if value, ok := source["topic"].(string); ok && value != "" {
+				c.Topic = value
+			}
+			if value, ok := source["source"].(string); ok && value != "" {
+				c.Source = value
+			}
+			candidates = append(candidates, c)
 		}
-		if value, ok := source["topic"].(string); ok && value != "" {
-			candidate.Topic = value
-		}
-		if value, ok := source["source"].(string); ok && value != "" {
-			candidate.Source = value
-		}
 	}
-	where, args, err := candidate.buildWhere()
-	if err != nil {
-		return nil, err
-	}
-	q := "SELECT DISTINCT " + groupExpr + " FROM events"
-	if where != "" {
-		q += " WHERE " + where
-	}
-	// Fetch the candidate groups before applying the requested display limit.
-	// Sorting only the alphabetic SQL prefix can hide the pages with the
-	// highest calculated rate (for example, a page whose path sorts later).
-	q += " ORDER BY " + groupExpr
-	rows, err := db.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]map[string]any, 0)
-	for rows.Next() {
-		var group sql.NullString
-		if err := rows.Scan(&group); err != nil {
+	seenGroup := map[string]bool{}
+	var groups []sql.NullString
+	for _, candidate := range candidates {
+		where, args, err := candidate.buildWhere()
+		if err != nil {
 			return nil, err
 		}
+		q := "SELECT DISTINCT " + groupExpr + " FROM events"
+		if where != "" {
+			q += " WHERE " + where
+		}
+		// Read every group before evaluating: each evaluation queries again,
+		// and a read connection held by this cursor would block it.
+		rows, err := db.Query(q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var group sql.NullString
+			if err := rows.Scan(&group); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			key := fmt.Sprintf("%t:%s", group.Valid, group.String)
+			if !seenGroup[key] {
+				seenGroup[key] = true
+				groups = append(groups, group)
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	out := make([]map[string]any, 0, len(groups))
+	for _, group := range groups {
 		label := "(none)"
 		if group.Valid && group.String != "" {
 			label = group.String
 		}
 		gf := f
 		if by == "project_id" {
-			gf.ProjectID = group.String
+			// One project per row, not the whole visible set.
+			gf.ProjectID, gf.ProjectIDs = group.String, nil
 		} else {
-			if gf.Where == nil {
-				gf.Where = map[string]any{}
+			gf.Where = map[string]any{}
+			for k, v := range f.Where {
+				gf.Where[k] = v
 			}
 			gf.Where[by] = group.String
 		}
@@ -508,9 +565,6 @@ func groupedCalculatedMetricRows(db sqlRunner, project string, metric MetricDefi
 			row["error"] = evalErr.Error()
 		}
 		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 	// Calculated metric tables are used for rankings such as conversion rate
 	// by page. Sort by the evaluated value so the useful rows are visible
@@ -530,19 +584,28 @@ func groupedCalculatedMetricRows(db sqlRunner, project string, metric MetricDefi
 	return out, nil
 }
 
-func firstMetricSource(expr map[string]any) (map[string]any, bool) {
+// allResolvedMetricSources lists every event source of an expression,
+// following referenced metrics.
+func allResolvedMetricSources(db sqlRunner, project string, expr map[string]any, seen map[string]bool) []map[string]any {
 	if source, ok := expr["source"].(map[string]any); ok {
-		return source, true
+		return []map[string]any{source}
 	}
-	if left, ok := expr["left"].(map[string]any); ok {
-		if source, found := firstMetricSource(left); found {
-			return source, true
+	if key, ok := expr["metric"].(string); ok {
+		if seen[key] {
+			return nil
+		}
+		seen[key] = true
+		m, err := getMetricDefinition(db, project, key)
+		if err != nil {
+			return nil
+		}
+		return allResolvedMetricSources(db, project, m.Expression, seen)
+	}
+	var out []map[string]any
+	for _, side := range []string{"left", "right"} {
+		if child, ok := expr[side].(map[string]any); ok {
+			out = append(out, allResolvedMetricSources(db, project, child, seen)...)
 		}
 	}
-	if right, ok := expr["right"].(map[string]any); ok {
-		if source, found := firstMetricSource(right); found {
-			return source, true
-		}
-	}
-	return nil, false
+	return out
 }

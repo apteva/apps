@@ -15,6 +15,11 @@ import {
   scopedAppURL,
   selectDashboardID,
   WINDOW_OPTIONS,
+  comparisonText,
+  globalMetricWidget,
+  globalWidgetSettings,
+  parseGlobalMetrics,
+  type GlobalMetricSpec,
 } from "./dashboard-ui";
 
 interface HostProps {
@@ -75,11 +80,6 @@ interface GlobalSummary extends ActivitySummary {
   selected_project_id?: string;
 }
 
-interface GlobalMetricSpec {
-  key: string;
-  type: "stat" | "timeseries" | "table";
-}
-
 interface GlobalMetricResult {
   spec: GlobalMetricSpec;
   data?: Record<string, any>;
@@ -117,21 +117,6 @@ function settingBoolean(
 ): boolean {
   const value = settings?.[key];
   return typeof value === "boolean" ? value : fallback;
-}
-
-function globalMetricSpecs(settings: Record<string, unknown> | undefined): GlobalMetricSpec[] {
-  const raw = settings?.global_metrics;
-  if (typeof raw !== "string") return [];
-  return raw
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean)
-    .map((entry) => {
-      const [key, requestedType] = entry.split(":", 2).map((part) => part.trim());
-      const type = requestedType === "timeseries" || requestedType === "table" ? requestedType : "stat";
-      return { key, type };
-    })
-    .filter((spec) => /^[a-zA-Z0-9_-]+$/.test(spec.key));
 }
 
 function asOptions(raw?: Array<FilterOption | string>): FilterOption[] {
@@ -534,28 +519,37 @@ function ActivityFallback({ summary }: { summary: ActivitySummary | null }) {
   );
 }
 
-function GlobalMetricCards({ results, full }: { results: GlobalMetricResult[]; full: boolean }) {
+function GlobalMetricCards({ results, full, interval }: { results: GlobalMetricResult[]; full: boolean; interval: string }) {
   if (!results.length) return null;
   return (
     <div className="min-h-0 flex-1 overflow-auto p-3">
       <div className={`grid gap-2 ${full ? "grid-cols-2" : "grid-cols-1"}`}>
         {results.map(({ spec, data, error }) => {
           const config = {
-            format: data?.format,
-            currency: data?.currency,
+            format: data?.format ?? data?.multi?.[0]?.format,
+            currency: data?.currency ?? data?.multi?.[0]?.currency,
             unit: data?.unit,
+            interval,
           };
+          const title = spec.metrics.map((m) => m.key.replaceAll("_", " ")).join(" · ");
+          const wide = full && spec.type !== "stat";
+          const compare = comparisonText(data?.comparison);
           return (
-            <article key={`${spec.key}:${spec.type}`} className="min-w-0 rounded border border-border px-3 py-3">
-              <div className="truncate text-[10px] font-bold uppercase tracking-wide text-text-dim">{spec.key.replaceAll("_", " ")}</div>
+            <article key={spec.id} className="min-w-0 rounded border border-border px-3 py-3" style={wide ? { gridColumn: "1 / -1" } : undefined}>
+              <div className="truncate text-[10px] font-bold uppercase tracking-wide text-text-dim">{title}</div>
               {error || data?.error ? (
                 <div className="mt-2 truncate text-xs text-error" title={error || String(data?.error)}>{error || String(data?.error)}</div>
+              ) : Array.isArray(data?.multi) ? (
+                <div className="mt-2"><SeriesChart multi={data.multi} config={config} height={full ? 200 : 150} /></div>
               ) : spec.type === "timeseries" ? (
-                <AreaChart rows={data?.series ?? []} config={config} gradientId={`analytics-global-${spec.key}`} tone="accent" />
+                <AreaChart rows={data?.series ?? []} config={config} gradientId={`analytics-global-${spec.id.replace(/[^\w-]/g, "-")}`} tone="accent" />
               ) : spec.type === "table" ? (
-                <div className="mt-2 overflow-x-auto"><table className="w-full text-[10px]"><thead><tr className="text-left text-text-dim"><th className="pb-1">Project</th><th className="pb-1 text-right">Value</th></tr></thead><tbody>{(data?.rows ?? []).map((row: any) => <tr key={String(row.group)} className="border-t border-border"><td className="py-1.5 text-text-muted">{String(row.group)}</td><td className="py-1.5 text-right tabular-nums text-text">{formatMetric(Number(row.value), config)}</td></tr>)}</tbody></table></div>
+                <div className="mt-2 overflow-x-auto"><table className="w-full text-[10px]"><thead><tr className="text-left text-text-dim"><th className="pb-1">Project</th><th className="pb-1 text-right">Value</th></tr></thead><tbody>{(data?.rows ?? []).map((row: any) => <tr key={String(row.group)} className="border-t border-border"><td className="py-1.5 text-text-muted">{String(row.label ?? row.group)}</td><td className="py-1.5 text-right tabular-nums text-text">{formatMetric(Number(row.value), config)}</td></tr>)}</tbody></table></div>
               ) : (
-                <div className="mt-1 truncate text-2xl font-semibold tabular-nums text-text">{formatMetric(data?.value == null ? null : Number(data.value), config)}</div>
+                <>
+                  <div className="mt-1 truncate text-2xl font-semibold tabular-nums text-text">{formatMetric(data?.value == null ? null : Number(data.value), config)}</div>
+                  {compare && <div className="mt-0.5 truncate text-[10px] text-text-muted">{compare}</div>}
+                </>
               )}
             </article>
           );
@@ -581,7 +575,12 @@ function DashboardWidgetContent(props: HostProps) {
       Math.min(6, settingNumber(props.widgetSettings, "max_metrics", 3)),
     ),
   );
-  const globalMetrics = useMemo(() => globalMetricSpecs(props.widgetSettings), [props.widgetSettings]);
+  const globalMetrics = useMemo(() => parseGlobalMetrics(props.widgetSettings?.global_metrics), [props.widgetSettings]);
+  const globalSettings = useMemo(() => {
+    let tz = "UTC";
+    try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { /* keep UTC */ }
+    return globalWidgetSettings(props.widgetSettings, tz);
+  }, [props.widgetSettings]);
   const preferredDashboardID = Math.floor(
     settingNumber(props.widgetSettings, "dashboard_id", 0),
   );
@@ -657,11 +656,7 @@ function DashboardWidgetContent(props: HostProps) {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               project_id: selectedGlobalProject || undefined,
-              widget: {
-                type: spec.type,
-                title: spec.key,
-                config: { metric: spec.key, interval: "day", by: "project_id", limit: 25 },
-              },
+              widget: globalMetricWidget(spec, globalSettings),
             }),
           });
           if (!response.ok) throw new Error((await response.text()).trim() || response.statusText);
@@ -672,7 +667,7 @@ function DashboardWidgetContent(props: HostProps) {
       })).then(setGlobalMetricResults);
     }
     return () => { cancelled = true; };
-  }, [api, getJSON, globalMetrics, globalMode, props.preview, selectedGlobalProject, props.eventRevision, globalTick]);
+  }, [api, getJSON, globalMetrics, globalSettings, globalMode, props.preview, selectedGlobalProject, props.eventRevision, globalTick]);
 
   const loadDashboards = useCallback(async () => {
     if (globalMode || !projectID || props.preview) return;
@@ -951,7 +946,7 @@ function DashboardWidgetContent(props: HostProps) {
         </div>
       )}
       {globalMode && globalMetricResults.length ? (
-        <GlobalMetricCards results={globalMetricResults} full={full} />
+        <GlobalMetricCards results={globalMetricResults} full={full} interval={globalSettings.interval} />
       ) : !dashboard ? (
         <ActivityFallback summary={fallback} />
       ) : loading ? (

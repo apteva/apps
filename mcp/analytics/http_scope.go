@@ -34,6 +34,15 @@ func requestProjectID(r *http.Request) (string, error) {
 	return "", errors.New("project context required")
 }
 
+// requestHasProjectContext reports whether the request names a project in
+// any way (trusted header, the install's current project, or project_id).
+func requestHasProjectContext(r *http.Request) bool {
+	if strings.TrimSpace(r.Header.Get(trustedProjectHeader)) != "" || r.URL.Query().Has("project_id") {
+		return true
+	}
+	return globalCtx != nil && strings.TrimSpace(globalCtx.CurrentProject()) != ""
+}
+
 func requireRequestProject(w http.ResponseWriter, r *http.Request) (string, bool) {
 	projectID, err := requestProjectID(r)
 	if err != nil {

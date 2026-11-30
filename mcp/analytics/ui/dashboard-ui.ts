@@ -392,3 +392,87 @@ export const WINDOW_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "12mo", label: "12 months" },
   { value: "all", label: "All" },
 ];
+
+// All projects Home: each global_metrics entry is "key:type". A timeseries
+// entry may chart several metrics together, each with a style:
+// "in/bar+out/bar+net/line:timeseries". "@window" after the type overrides
+// the widget's window for that entry ("in:stat@this_month",
+// "net:timeseries@12mo"). Keys name metrics of the global catalog; the
+// server refuses anything else.
+export interface GlobalMetricSeries {
+  key: string;
+  style: "bar" | "line";
+}
+export interface GlobalMetricSpec {
+  id: string;
+  type: "stat" | "timeseries" | "table";
+  metrics: GlobalMetricSeries[];
+  window?: string;
+}
+
+const METRIC_KEY = /^[a-zA-Z0-9_-]+$/;
+
+export function parseGlobalMetrics(raw: unknown): GlobalMetricSpec[] {
+  if (typeof raw !== "string") return [];
+  const out: GlobalMetricSpec[] = [];
+  for (const entry of raw.split(",").map((part) => part.trim()).filter(Boolean)) {
+    const at = entry.lastIndexOf(":");
+    const body = at >= 0 ? entry.slice(0, at).trim() : entry;
+    const [requested, windowOverride] = (at >= 0 ? entry.slice(at + 1).trim() : "stat").split("@", 2).map((part) => part.trim());
+    const window = windowOverride && /^[a-z0-9_]+$/.test(windowOverride) ? windowOverride : undefined;
+    const type: GlobalMetricSpec["type"] = requested === "timeseries" || requested === "table" ? requested : "stat";
+    const metrics = body.split("+").map((part) => {
+      const [key, style] = part.split("/", 2).map((s) => s.trim());
+      return { key, style: style === "bar" ? "bar" : "line" } as GlobalMetricSeries;
+    });
+    if (!metrics.length || metrics.some((m) => !METRIC_KEY.test(m.key))) continue;
+    if (type !== "timeseries" && metrics.length > 1) continue;
+    out.push({ id: `${body}:${type}${window ? "@" + window : ""}`, type, metrics: metrics.slice(0, 8), ...(window ? { window } : {}) });
+  }
+  return out;
+}
+
+export interface GlobalWidgetSettings {
+  window: string;
+  interval: string;
+  timezone: string;
+  compare: boolean;
+}
+
+export function globalWidgetSettings(settings: Record<string, unknown> | undefined, defaultTimezone = "UTC"): GlobalWidgetSettings {
+  const text = (key: string, fallback: string) => {
+    const value = settings?.[key];
+    return typeof value === "string" && value.trim() ? value.trim() : fallback;
+  };
+  return {
+    window: text("global_window", "all"),
+    interval: text("global_interval", "day"),
+    timezone: text("global_timezone", defaultTimezone),
+    compare: settings?.global_compare !== false,
+  };
+}
+
+// globalMetricWidget is the widget sent to /global-query-widget.
+export function globalMetricWidget(spec: GlobalMetricSpec, s: GlobalWidgetSettings): { type: string; title: string; config: Record<string, unknown> } {
+  const window = spec.window || s.window;
+  const shared = { window, timezone: s.timezone };
+  const title = spec.metrics.map((m) => m.key).join(" · ");
+  if (spec.type === "timeseries" && spec.metrics.length > 1) {
+    return { type: "timeseries", title, config: { ...shared, interval: s.interval, series: spec.metrics.map((m) => ({ metric: m.key, style: m.style })) } };
+  }
+  const metric = spec.metrics[0].key;
+  if (spec.type === "timeseries") return { type: "timeseries", title, config: { ...shared, metric, interval: s.interval } };
+  if (spec.type === "table") return { type: "table", title, config: { ...shared, metric, by: "project_id", limit: 25 } };
+  return { type: "stat", title, config: { ...shared, metric, ...(s.compare && window !== "all" ? { comparison: "previous_period" } : {}) } };
+}
+
+// comparisonText describes a stat's previous-period comparison, e.g.
+// "+12% vs last month". Empty when there is nothing to compare.
+export function comparisonText(comparison: Record<string, any> | undefined): string {
+  if (!comparison) return "";
+  const against: Record<string, string> = { this_month: "last month", last_month: "the month before", this_week: "last week", last_week: "the week before" };
+  const label = against[String(comparison.window)] || "the previous period";
+  const pct = Number(comparison.change_percent);
+  if (!Number.isFinite(pct)) return Number(comparison.previous_value) === 0 ? `nothing in ${label}` : "";
+  return `${pct > 0 ? "+" : ""}${Math.round(pct)}% vs ${label}`;
+}

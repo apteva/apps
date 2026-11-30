@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: analytics
 display_name: Analytics
-version: 0.20.0
+version: 0.20.1
 description: |
   Generic event analytics for Apteva apps. Other apps call
   analytics_track to record typed events; analytics_query / count /
@@ -161,6 +161,15 @@ description: |
   (this_month, last_month, this_week, last_week, 6mo, 12mo, 24mo), month and
   week buckets in the widget's timezone, previous-period comparison on
   metric stats, money metrics, and up to 8 series on one chart.
+
+  v0.20.1 gives the All projects Analytics widget the same view as a
+  project dashboard. Global metric entries now honour a window (one for the
+  widget, or per entry with @window), a timezone, week and month buckets
+  and the previous-period comparison, and one timeseries entry can chart
+  several metrics as bars and lines (in/bar+out/bar+net/line:timeseries).
+  The by-project table now lists each project's own value under its name
+  (it was empty, and could hang, for metrics built from other metrics).
+  GET /metrics without a project returns the global catalog with no error.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/analytics
@@ -496,14 +505,32 @@ provides:
           global_metrics:
             type: string
             title: Global calculated metrics
-            description: Comma-separated metric entries for global Home, for example monthly_visits:timeseries,monthly_sales:stat.
+            description: "Comma-separated entries for All projects Home, each metric_key:type (stat, timeseries or table). A timeseries can chart several metrics with a style each, for example cash_flow_in/bar+cash_flow_out/bar+cash_flow_net/line:timeseries. Add @window after the type to override the window for one entry, for example cash_flow_net:stat@this_month or ...:timeseries@12mo. Keys name metrics of the global catalog."
             default: monthly_visits:timeseries,monthly_sales:stat
+          global_window:
+            type: string
+            title: Window on All projects
+            enum: [all, 7d, 30d, 90d, this_month, last_month, this_week, last_week, 6mo, 12mo, 24mo]
+            default: all
+          global_interval:
+            type: string
+            title: Chart interval on All projects
+            enum: [day, week, month]
+            default: day
+          global_timezone:
+            type: string
+            title: Timezone for days, weeks and months
+            description: IANA name such as Europe/Paris. Empty uses the viewer's browser timezone.
+          global_compare:
+            type: boolean
+            title: Compare stats with the previous period
+            default: true
 
 runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: analytics/v0.20.0
+    ref: analytics/v0.20.1
     entry: mcp/analytics
   port: 8080
   health_check: /health
