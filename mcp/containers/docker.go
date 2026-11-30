@@ -535,6 +535,12 @@ if ! command -v docker >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
     $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -y
     $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io
+    # Debian 13+ ships the docker command in docker-cli, which docker.io only
+    # recommends; hosts with Install-Recommends off get the daemon alone.
+    # Older releases have the CLI inside docker.io and may lack docker-cli.
+    if ! command -v docker >/dev/null 2>&1; then
+      $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y docker-cli
+    fi
   elif command -v dnf >/dev/null 2>&1; then
     $SUDO dnf install -y docker || $SUDO dnf install -y moby-engine
   elif command -v yum >/dev/null 2>&1; then
@@ -552,7 +558,15 @@ $SUDO systemctl enable --now docker >/dev/null 2>&1 ||
   $SUDO service docker start >/dev/null 2>&1 ||
   true
 
-docker version >/dev/null 2>&1`
+if ! command -v docker >/dev/null 2>&1; then
+  echo "docker CLI missing after install" >&2
+  exit 1
+fi
+if ! out=$(docker version 2>&1); then
+  echo "docker is installed but not working:" >&2
+  printf '%s\n' "$out" | tail -n 5 >&2
+  exit 1
+fi`
 
 func docker(ctx context.Context, args ...string) (string, error) {
 	return dockerWithInput(ctx, nil, args...)

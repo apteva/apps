@@ -149,7 +149,11 @@ func helperContainer(ctx context.Context, input []byte, limit int, args ...strin
 	}()
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(child, "docker", base...)
+	// Not CommandContext: killing the CLI while the daemon is still creating
+	// the helper leaves it in Created, after our removal already found
+	// nothing. On cancel the CLI stays alive and the helper is removed by name
+	// until the CLI returns, which also catches a create that lands late.
+	cmd := exec.Command("docker", base...)
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)
 	}
@@ -157,14 +161,54 @@ func helperContainer(ctx context.Context, input []byte, limit int, args ...strin
 	stderr := newLimitedBuffer(maxDockerErrorBytes)
 	cmd.Stdout = out
 	cmd.Stderr = stderr
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("helper failed: %w", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var err error
+	stopped := false
+	select {
+	case err = <-done:
+	case <-child.Done():
+		stopped = true
+		err = stopHelper(name, cmd, done)
+	}
 	if out.exceeded {
 		return "", errors.New("helper output exceeds byte limit")
+	}
+	if stopped {
+		return "", fmt.Errorf("helper cancelled: %w", ctx.Err())
 	}
 	if err != nil {
 		return "", fmt.Errorf("helper failed: %w: %s", err, stderr.String())
 	}
 	return out.buf.String(), nil
+}
+
+const helperStopGrace = 30 * time.Second
+
+// stopHelper removes a cancelled helper by name until its docker CLI exits.
+// If the CLI does not exit within helperStopGrace it is killed, and removal
+// keeps retrying briefly for a create the daemon finishes afterwards.
+func stopHelper(name string, cmd *exec.Cmd, done <-chan error) error {
+	deadline := time.After(helperStopGrace)
+	for {
+		_ = exec.Command("docker", "rm", "-f", name).Run()
+		select {
+		case err := <-done:
+			return err
+		case <-deadline:
+			_ = cmd.Process.Kill()
+			err := <-done
+			for i := 0; i < 20; i++ {
+				time.Sleep(250 * time.Millisecond)
+				_ = exec.Command("docker", "rm", "-f", name).Run()
+			}
+			return err
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
 }
 
 // containerTreeKill runs as user (the session's or command's own user, or the

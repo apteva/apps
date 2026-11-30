@@ -1,5 +1,29 @@
 Containers manages individual Docker workloads locally and on hosts supplied by the Instances app. Version 0.5.0 contains the audit fixes based on `containers/v0.4.0` and pins installation source to `containers/v0.5.0`. See [RELEASE-0.5.0.md](RELEASE-0.5.0.md) for changes and upgrade notes.
 
+## v0.8.3
+
+Remote Docker setup works on Debian 13 hosts.
+
+- **Installs the Docker command on Debian 13.** Debian 13 moved the
+  `docker` command out of `docker.io` into `docker-cli`, which `docker.io`
+  only recommends. On hosts that skip recommended packages (such as the
+  Hetzner Debian images) the setup installed the daemon but no `docker`
+  command and failed with a bare `exit status 127`. It now installs
+  `docker-cli` when `docker` is still missing after `docker.io`. Older
+  Debian and Ubuntu releases, where `docker.io` includes the command, are
+  unchanged. Hosts already stuck in this state are repaired on the next run.
+- **Clearer setup errors.** When setup still cannot get Docker working, the
+  error says why: `docker CLI missing after install`, or the last lines of
+  `docker version` (for example a daemon that does not respond).
+- **No more stuck helper containers.** When a health check (or another
+  short helper run) hit its deadline while Docker was still creating the
+  helper, the helper was left in `Created` forever: the run was killed, the
+  cleanup found nothing yet, and Docker finished the create afterwards.
+  Cancelled helpers are now removed by name until their `docker run`
+  returns, so a late create is caught too. Leftovers from earlier versions
+  can be removed with `docker rm $(docker ps -aq --filter
+  name=containers-helper- --filter status=created)`.
+
 ## v0.8.2
 
 A failed `containers_run` no longer blocks its name.
