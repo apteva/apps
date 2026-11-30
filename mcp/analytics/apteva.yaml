@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: analytics
 display_name: Analytics
-version: 0.20.1
+version: 0.20.2
 description: |
   Generic event analytics for Apteva apps. Other apps call
   analytics_track to record typed events; analytics_query / count /
@@ -170,6 +170,11 @@ description: |
   The by-project table now lists each project's own value under its name
   (it was empty, and could hang, for metrics built from other metrics).
   GET /metrics without a project returns the global catalog with no error.
+
+  v0.20.2 polishes the charts: metric labels replace raw keys in titles and
+  legends, stats sit three to a row on a full-width All projects widget,
+  charts skip empty leading months and label every month (year on the first
+  and on January), and the widget leaves room at the bottom.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/analytics
@@ -530,7 +535,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: analytics/v0.20.1
+    ref: analytics/v0.20.2
     entry: mcp/analytics
   port: 8080
   health_check: /health

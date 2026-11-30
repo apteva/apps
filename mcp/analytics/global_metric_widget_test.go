@@ -60,7 +60,7 @@ func globalMetricQuery(t *testing.T, body string) (int, map[string]any, string) 
 func TestGlobalMetricStatHasWindowAndComparison(t *testing.T) {
 	globalMoneyFixture(t)
 	code, out, body := globalMetricQuery(t, `{"widget":{"type":"stat","config":{"metric":"flow_in","window":"all"}}}`)
-	if code != 200 || out["value"].(float64) != 360 {
+	if code != 200 || out["value"].(float64) != 360 || out["metric_label"] != "In" {
 		t.Fatalf("all-time in: %d %s, want 100+200+40+30-10", code, body)
 	}
 	// This month against last month, in Paris time; the hidden project never counts.
@@ -96,6 +96,9 @@ func TestGlobalMetricChartHasMonthsAndSeveralSeries(t *testing.T) {
 		w := want[s["key"].(string)]
 		if len(got) != 2 || got[0] != w[0] || got[1] != w[1] {
 			t.Fatalf("%s by month=%v, want %v", s["key"], got, w)
+		}
+		if s["label"] == "" || s["label"] == s["key"] {
+			t.Fatalf("series %s has no metric label: %v", s["key"], s["label"])
 		}
 		if label := rows[1].(map[string]any)["label"]; label != thisMonth {
 			t.Fatalf("label=%v", label)

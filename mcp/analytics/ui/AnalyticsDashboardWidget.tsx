@@ -522,8 +522,8 @@ function ActivityFallback({ summary }: { summary: ActivitySummary | null }) {
 function GlobalMetricCards({ results, full, interval }: { results: GlobalMetricResult[]; full: boolean; interval: string }) {
   if (!results.length) return null;
   return (
-    <div className="min-h-0 flex-1 overflow-auto p-3">
-      <div className={`grid gap-2 ${full ? "grid-cols-2" : "grid-cols-1"}`}>
+    <div className="min-h-0 flex-1 overflow-auto p-3" style={{ paddingBottom: 24 }}>
+      <div className="grid gap-2" style={{ gridTemplateColumns: full ? "repeat(6, minmax(0, 1fr))" : "minmax(0, 1fr)" }}>
         {results.map(({ spec, data, error }) => {
           const config = {
             format: data?.format ?? data?.multi?.[0]?.format,
@@ -531,11 +531,14 @@ function GlobalMetricCards({ results, full, interval }: { results: GlobalMetricR
             unit: data?.unit,
             interval,
           };
-          const title = spec.metrics.map((m) => m.key.replaceAll("_", " ")).join(" · ");
-          const wide = full && spec.type !== "stat";
+          const title = data?.metric_label
+            || (Array.isArray(data?.multi) ? data.multi.map((s: any) => s.label || s.key).join(" · ") : "")
+            || spec.metrics.map((m) => m.key.replaceAll("_", " ")).join(" · ");
+          // Full width: stats three to a row, charts and tables across.
+          const span = !full ? undefined : spec.type === "stat" ? "span 2" : "1 / -1";
           const compare = comparisonText(data?.comparison);
           return (
-            <article key={spec.id} className="min-w-0 rounded border border-border px-3 py-3" style={wide ? { gridColumn: "1 / -1" } : undefined}>
+            <article key={spec.id} className="min-w-0 rounded border border-border px-3 py-3" style={span ? { gridColumn: span } : undefined}>
               <div className="truncate text-[10px] font-bold uppercase tracking-wide text-text-dim">{title}</div>
               {error || data?.error ? (
                 <div className="mt-2 truncate text-xs text-error" title={error || String(data?.error)}>{error || String(data?.error)}</div>

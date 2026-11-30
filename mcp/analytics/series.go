@@ -146,8 +146,11 @@ func evaluateMultiSeries(db sqlRunner, projectID string, projectIDs []string, w 
 			style = "line"
 		}
 		label, _ := entry["label"].(string)
+		if label == "" {
+			label, _ = result["metric_label"].(string)
+		}
 		item := map[string]any{"key": seriesEntryKey(entry, i), "label": label, "style": style, "series": result["series"]}
-		for _, k := range []string{"metric", "aggregation", "format", "currency", "unit", "fx", "breakdown"} {
+		for _, k := range []string{"metric", "metric_label", "aggregation", "format", "currency", "unit", "fx", "breakdown"} {
 			if v, ok := result[k]; ok {
 				item[k] = v
 			}

@@ -46,6 +46,27 @@ export function bucketLabel(row: Record<string, any> | undefined, interval?: str
   });
 }
 
+// firstFilledBucket is the first bucket where any series has a non-zero
+// value. Leading empty months (a 12-month window over 6 months of data) are
+// not drawn; the rest, gaps included, are.
+export function firstFilledBucket(values: Array<Array<number | null>>, buckets: number): number {
+  for (let b = 0; b < buckets; b++) {
+    if (values.some((series) => series[b] != null && series[b] !== 0)) return b;
+  }
+  return buckets;
+}
+
+// axisLabel is the short label under one bucket: "Jun" for a month, with the
+// year on the first bucket and on January; a date otherwise.
+export function axisLabel(row: Record<string, any> | undefined, interval: string | undefined, first: boolean): string {
+  const month = typeof row?.label === "string" ? /^(\d{4})-(\d{2})$/.exec(row.label) : null;
+  if (month) {
+    const d = new Date(Date.UTC(+month[1], +month[2] - 1, 15));
+    return d.toLocaleDateString(undefined, { month: "short", ...(first || month[2] === "01" ? { year: "2-digit" } : {}), timeZone: "UTC" });
+  }
+  return bucketLabel(row, interval);
+}
+
 // chartScale returns the value range including zero, padded a little.
 export function chartScale(values: Array<number | null>): { min: number; max: number } {
   const valid = values.filter((v): v is number => v != null);
@@ -59,11 +80,16 @@ export default function SeriesChart({ multi, config, height = 180 }: {
   multi: ChartSeries[]; config: Record<string, any>; height?: number;
 }) {
   const [active, setActive] = useState<number | null>(null);
-  const buckets = multi.reduce((n, s) => Math.max(n, s.series?.length ?? 0), 0);
-  if (!buckets) return <div className="text-text-dim text-sm">No observations in this window.</div>;
-  const axisRows = multi.find(s => (s.series?.length ?? 0) === buckets)?.series ?? [];
+  const total = multi.reduce((n, s) => Math.max(n, s.series?.length ?? 0), 0);
+  if (!total) return <div className="text-text-dim text-sm">No observations in this window.</div>;
+  const allRows = multi.find(s => (s.series?.length ?? 0) === total)?.series ?? [];
   const fmt = { ...config, format: multi[0]?.format || config.format, currency: multi[0]?.currency || config.currency };
-  const values = multi.map(s => Array.from({ length: buckets }, (_, i) => seriesValue(s.series?.[i])));
+  const allValues = multi.map(s => Array.from({ length: total }, (_, i) => seriesValue(s.series?.[i])));
+  const start = firstFilledBucket(allValues, total);
+  const buckets = total - start;
+  if (!buckets) return <div className="text-text-dim text-sm">No observations in this window.</div>;
+  const axisRows = allRows.slice(start);
+  const values = allValues.map(v => v.slice(start));
   const { min, max } = chartScale(values.flat());
   const W = 600, H = 160, left = 4, right = 4, top = 8, bottom = 8;
   const plotW = W - left - right, plotH = H - top - bottom;
@@ -74,7 +100,8 @@ export default function SeriesChart({ multi, config, height = 180 }: {
   const barW = Math.max(1, (slot * 0.72) / Math.max(1, bars.length));
   const cx = (b: number) => left + slot * (b + 0.5);
   const color = (i: number) => PALETTE[i % PALETTE.length];
-  const name = (s: ChartSeries) => s.label || s.key;
+  const name = (s: ChartSeries) => s.label || s.key.replaceAll("_", " ");
+  const every = Math.max(1, Math.ceil(buckets / 12));
   const ticks = [max, (max + min) / 2, min];
 
   return <div className="flex flex-col gap-2">
@@ -129,8 +156,8 @@ export default function SeriesChart({ multi, config, height = 180 }: {
         </div>}
       </div>
     </div>
-    <div className="flex justify-between text-text-dim" style={{ marginLeft: 60, fontSize: 10 }}>
-      <span>{bucketLabel(axisRows[0], config.interval)}</span><span>{bucketLabel(axisRows[buckets - 1], config.interval)}</span>
+    <div className="relative text-text-dim" style={{ marginLeft: 60, height: 14, fontSize: 10 }} aria-hidden="true">
+      {axisRows.map((row, b) => b % every === 0 || b === buckets - 1 ? <span key={b} className="absolute whitespace-nowrap" style={{ left: `${cx(b) / W * 100}%`, transform: "translateX(-50%)" }}>{axisLabel(row, config.interval, b === 0)}</span> : null)}
     </div>
   </div>;
 }

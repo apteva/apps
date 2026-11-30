@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bucketLabel, chartScale, seriesValue } from "./SeriesChart";
+import { axisLabel, bucketLabel, chartScale, firstFilledBucket, seriesValue } from "./SeriesChart";
 import { defaultFlowTemplate, parseFlowTemplate } from "./FlowTemplateForm";
 import { WINDOW_OPTIONS } from "./dashboard-ui";
 
@@ -26,6 +26,24 @@ describe("series chart helpers", () => {
     expect(s.max).toBeGreaterThan(100);
     expect(chartScale([]).max).toBeGreaterThan(0);
     expect(chartScale([null, 0]).max).toBeGreaterThan(0);
+  });
+});
+
+describe("chart axis", () => {
+  test("leading empty buckets are skipped, gaps after the first value are kept", () => {
+    expect(firstFilledBucket([[0, 0, 5, 0, 3], [null, 0, 0, 2, 0]], 5)).toBe(2);
+    expect(firstFilledBucket([[0, -4], [0, 0]], 2)).toBe(1);
+    expect(firstFilledBucket([[0, 0]], 2)).toBe(2);
+  });
+
+  test("month labels are short, with the year on the first bucket and on January", () => {
+    const first = axisLabel({ label: "2026-06" }, "month", true);
+    const later = axisLabel({ label: "2026-07" }, "month", false);
+    const january = axisLabel({ label: "2027-01" }, "month", false);
+    expect(first).toMatch(/26/);
+    expect(later).not.toMatch(/26/);
+    expect(january).toMatch(/27/);
+    expect(axisLabel({ label: "2026-W03" }, "week", false)).toBe("2026-W03");
   });
 });
 

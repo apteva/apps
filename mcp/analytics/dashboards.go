@@ -707,7 +707,7 @@ func evaluateWidgetScoped(db sqlRunner, projectID string, projectIDs []string, w
 			if err != nil {
 				return nil, err
 			}
-			result := map[string]any{"type": w.Type, "value": value, "aggregation": "calculated", "metric": metric.Key, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}
+			result := map[string]any{"type": w.Type, "value": value, "aggregation": "calculated", "metric": metric.Key, "metric_label": metric.Label, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}
 			if stringConfig(cfg, "comparison", "") == "previous_period" {
 				if since, until, ok := previousWindowRange(stringConfig(cfg, "window", ""), loc, f.Since, f.Until); ok {
 					pf := f
@@ -729,13 +729,13 @@ func evaluateWidgetScoped(db sqlRunner, projectID string, projectIDs []string, w
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"type": w.Type, "series": rows, "aggregation": "calculated", "metric": metric.Key, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}, nil
+			return map[string]any{"type": w.Type, "series": rows, "aggregation": "calculated", "metric": metric.Key, "metric_label": metric.Label, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}, nil
 		case "table":
 			rows, err := groupedCalculatedMetricRows(db, projectID, metric, f, stringConfig(cfg, "by", "project_id"), limit)
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"type": w.Type, "rows": rows, "by": stringConfig(cfg, "by", "project_id"), "aggregation": "calculated", "metric": metric.Key, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}, nil
+			return map[string]any{"type": w.Type, "rows": rows, "by": stringConfig(cfg, "by", "project_id"), "aggregation": "calculated", "metric": metric.Key, "metric_label": metric.Label, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}, nil
 		}
 	}
 	switch w.Type {
