@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: bills
 display_name: Bills
-version: 0.2.6
+version: 0.3.0
 description: |
   Vendors, bills, and bill payments for Apteva agents and human teams.
   The accounts-payable mirror of the `billing` app — money OUT instead
@@ -11,6 +11,9 @@ description: |
   schema migration. v0.1.0 is local-only: agents log bills they receive,
   approve them, schedule payment, and record when the money left the
   account.
+  v0.3.0 adds a Spending dashboard widget for project and All projects
+  Home: spent this month and over the period, bills to pay and overdue,
+  spending per month, and top vendors.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/bills
@@ -169,6 +172,28 @@ provides:
       icon: receipt-outgoing
       entry: /ui/BillsPanel.mjs
   ui_components:
+    # Dashboard Home widget. Works on a project's Home and on All projects,
+    # where it adds up every project the viewer can see.
+    - name: spending
+      label: Spending
+      description: Money paid out this month and over the period, bills still to pay and overdue, spending per month, and the vendors paid most. Spending is bill payments recorded net of vendor refunds and reversals, one currency at a time. On All projects it adds up every project, with a project filter and spending by project.
+      entry: /ui/BillsSpendingWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      suggested: true
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
+      refresh_topics: [bill.payment_recorded, bill.adjusted, bill.paid, bill.approved, bill.voided, bill.disputed]
+      settings_schema:
+        type: object
+        properties:
+          months:
+            type: string
+            title: Period
+            enum: ["6", "12", "24"]
+            enum_names: [Last 6 months, Last 12 months, Last 24 months]
+            default: "6"
     - name: bill-card
       entry: /ui/BillCard.mjs
       slots:
@@ -212,7 +237,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: bills/v0.2.6
+    ref: bills/v0.3.0
     entry: mcp/bills
   port: 8080
   health_check: /health

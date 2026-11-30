@@ -1,8 +1,29 @@
-# Bills (v0.2.6)
+# Bills (v0.3.0)
 
 Vendors, bills, and bill payments for Apteva agents and human teams.
 The accounts-payable mirror of the `billing` app — money OUT instead
 of money in.
+
+## What's in v0.3.0
+
+Adds a `spending` dashboard widget (`dashboard.home`, project and All
+projects Home), the counterpart of Billing's Revenue widget. It shows money
+spent this month against last month, spending over the last 6, 12 or 24
+months against the previous period, bills still to pay (received, approved,
+scheduled, net of payments and credits) and the overdue part, a chart of
+spending per month, and the vendors paid most in the period. Spending is
+bill payments recorded, net of vendor refunds and payment reversals,
+bucketed by UTC month of `sent_at`, one currency at a time with a currency
+switch. Disputed and void bills are not counted as to pay.
+
+On All projects the widget adds up every project the platform lists for the
+signed-in viewer, with a project filter and spending by project (coloured
+with the project's colour when the dashboard supplies it). Delegated
+application users get 403; a project outside the list gets 403.
+
+New read-only HTTP route
+`GET /stats?months=6|12|24[&currency=][&scope=global][&project_id=]`.
+No new tools, permissions or migrations.
 
 ## What's in v0.2.6
 
