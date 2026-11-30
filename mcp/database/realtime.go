@@ -54,6 +54,21 @@ func (a *App) handleWatch(w http.ResponseWriter, r *http.Request) {
 	// Reconnect through the authenticated gateway at least every five minutes.
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
+	if a.placement != nil {
+		name := req.Database
+		if name == "" {
+			name = "default"
+		}
+		info, found, e := a.manager.Placement(ctx, scope(project, nil), name)
+		if e != nil {
+			httpResult(w, nil, publicWatchError(e))
+			return
+		}
+		if found && (info.Engine != "" || info.Moving) {
+			a.bridgeWatch(ctx, w, scope(project, nil), info, req)
+			return
+		}
+	}
 	watch, e := a.manager.OpenWatch(ctx, scope(project, nil), req)
 	if e != nil {
 		httpResult(w, nil, publicWatchError(e))
@@ -151,4 +166,105 @@ func publicWatchError(e error) error {
 		return &engine.Error{Code: "resource_limit", Message: "watch deadline exceeded"}
 	}
 	return &engine.Error{Code: "storage_error", Message: "local watch failed"}
+}
+
+// bridgeWatch serves the watch stream of a database held by an engine
+// component by long-polling its changes feed. Frames, cursors and errors are
+// the same as for a local database; cursors are signed by the component with
+// the database's own key, so they survive moves.
+func (a *App) bridgeWatch(ctx context.Context, w http.ResponseWriter, scope string, info engine.DatabaseInfo, req engine.Request) {
+	if info.Moving {
+		httpResult(w, nil, &engine.Error{Code: "database_moving", Message: "database " + info.Name + " is moving; retry shortly"})
+		return
+	}
+	poll := func(r engine.Request, waitMS int) (map[string]json.RawMessage, error) {
+		r.WaitMS = waitMS
+		callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		raw, e := a.placement.remote.Execute(callCtx, info.Engine, scope, info.ID, "changes", r)
+		if e != nil {
+			return nil, e
+		}
+		var out map[string]json.RawMessage
+		if e = json.Unmarshal(raw, &out); e != nil {
+			return nil, &engine.Error{Code: "storage_error", Message: "invalid engine component reply"}
+		}
+		return out, nil
+	}
+	// A short first poll returns the subscription's ready cursor.
+	first, e := poll(req, 0)
+	if e != nil {
+		httpResult(w, nil, publicWatchError(e))
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	control := http.NewResponseController(w)
+	send := func(name string, data []byte, cursor string) error {
+		_ = control.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		if cursor != "" {
+			if _, e := fmt.Fprintf(w, "id: %s\n", cursor); e != nil {
+				return e
+			}
+		}
+		if _, e := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, data); e != nil {
+			return e
+		}
+		return control.Flush()
+	}
+	var cursor string
+	_ = json.Unmarshal(first["cursor"], &cursor)
+	if req.Initial != nil {
+		snapshot, _ := json.Marshal(map[string]json.RawMessage{"result": first["snapshot"]})
+		if send("snapshot", snapshot, "") != nil {
+			return
+		}
+	}
+	// The first poll may already carry an event after the ready cursor; the
+	// ready frame then reports the cursor the subscription started from.
+	var events []engine.WatchEvent
+	_ = json.Unmarshal(first["events"], &events)
+	ready := cursor
+	if len(events) > 0 && req.After != "" {
+		ready = req.After
+	}
+	readyData, _ := json.Marshal(map[string]any{"cursor": ready})
+	if send("ready", readyData, ready) != nil {
+		return
+	}
+	next0 := false
+	for {
+		for _, ev := range events {
+			data, _ := json.Marshal(ev)
+			if send(ev.Type, data, ev.Cursor) != nil {
+				return
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if len(events) == 0 && next0 {
+			// An idle poll doubles as the heartbeat.
+			_ = control.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			if _, e := io.WriteString(w, ": heartbeat\n\n"); e != nil || control.Flush() != nil {
+				return
+			}
+		}
+		next0 = true
+		next := req
+		next.Initial = nil
+		next.After = cursor
+		out, e := poll(next, 15000)
+		if e != nil {
+			if ctx.Err() == nil {
+				data, _ := json.Marshal(map[string]any{"error": publicWatchError(e)})
+				_ = send("error", data, "")
+			}
+			return
+		}
+		events = nil
+		_ = json.Unmarshal(out["events"], &events)
+		_ = json.Unmarshal(out["cursor"], &cursor)
+	}
 }

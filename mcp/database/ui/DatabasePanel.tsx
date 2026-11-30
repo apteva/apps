@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { watchCollection } from "./realtime-client";
 
-type Database = { id: string; name: string; adapter: string };
+type Database = { id: string; name: string; adapter: string; engine?: string; moving?: boolean };
 type Collection = { name: string; fields: { name: string; type: string; nullable?: boolean }[]; primaryKey: string[]; indexes: unknown[] };
 type Props = { projectId: string; installId: number };
 type Row = Record<string, unknown>;
@@ -149,7 +149,7 @@ export default function DatabasePanel({ projectId, installId }: Props) {
       <div className="flex items-center gap-2">
         <select aria-label="Database" className={inputClass} value={database} disabled={busy} onChange={e => setDatabase(e.target.value)}>
           {!databases.length && <option value="">No databases yet</option>}
-          {databases.map(d => <option key={d.id} value={d.name}>{d.name} · {d.adapter}</option>)}
+          {databases.map(d => <option key={d.id} value={d.name}>{d.name} · {d.adapter}{d.engine ? ` · ${d.engine}` : ""}{d.moving ? " · moving" : ""}</option>)}
         </select>
         {databases.find(d => d.name === database)?.adapter === "aptevadb" && <>
           <span role="status" className="text-xs text-muted-foreground">{liveEnabled ? liveStatus : "Live off"}</span>

@@ -16,14 +16,16 @@ import (
 
 	sdk "github.com/apteva/app-sdk"
 	"github.com/apteva/apps/mcp/database/engine"
+	"github.com/apteva/apps/mcp/database/hosting"
 )
 
 //go:embed apteva.yaml
 var manifestYAML []byte
 
 type App struct {
-	manager *engine.Manager
-	log     sdk.Logger
+	manager   *engine.Manager
+	log       sdk.Logger
+	placement *placement
 }
 
 // Operations at least this slow are logged with their wait and total times.
@@ -52,10 +54,20 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	}
 	a.manager = m
 	a.log = ctx.Logger()
+	var engines []string
+	for name, c := range ctx.Manifest().Components {
+		if c.Protocol == hosting.Protocol {
+			engines = append(engines, name)
+		}
+	}
+	a.placement = newPlacement(engines, func(callCtx context.Context, component, tool string, input map[string]any, out any) error {
+		return ctx.Components().Call(callCtx, component, tool, input, out)
+	})
 	ctx.Logger().Info("database mounted", "durability_profile", options.SQLiteDurability, "aptevadb_sync_mode", options.Apteva.SyncMode, "aptevadb_cache_bytes", options.Apteva.CacheBytes, "aptevadb_mapped_cache_bytes", options.Apteva.MappedCacheBytes, "aptevadb_managed_memory_bytes", options.Apteva.ManagedMemoryBytes, "aptevadb_aggregate_disk_bytes", options.Apteva.AggregateDiskBytes, "aptevadb_max_groups", options.Apteva.AggregateMaxGroups, "aptevadb_memtable_bytes", options.Apteva.MemtableBytes, "aptevadb_total_cache_bytes", options.AptevaCacheBudgetBytes, "aptevadb_max_concurrent_queries", options.MaxConcurrentAptevaQueries, "aptevadb_aggregate_workers", options.Apteva.AggregateWorkers, "aptevadb_query_memory_bytes", options.Apteva.QueryWorkBytes)
 	return nil
 }
 func (a *App) OnUnmount(*sdk.AppCtx) error {
+	a.placement.close()
 	if a.manager != nil {
 		return a.manager.Close()
 	}
@@ -78,7 +90,7 @@ var specs = []toolSpec{
 	{"realtime_describe", "Inspect realtime support, capture policy and watcher usage.", nil, nil},
 	{"changes", "Watch explicit collections for complete commit invalidations. Wait up to 20 seconds; repeat with the returned cursor. Optional initial snapshot reads find/count/aggregate atomically with the subscription boundary.", []string{"collections", "after", "initial", "waitMs"}, []string{"collections"}},
 	{"databases_list", "List databases in the authenticated project or calling app's private scope.", nil, nil},
-	{"database_create", "Create a named local database using sqlite (default), pebble or aptevadb. Repeating the same definition is safe.", []string{"adapter"}, []string{"database"}},
+	{"database_create", "Create a named database using sqlite (default), pebble or aptevadb. Repeating the same definition is safe. engine places it in an engine component (see db_engines_list); omitted or \"local\" keeps it in this app.", []string{"adapter", "engine"}, []string{"database"}},
 	{"database_describe", "Describe a named database.", nil, nil},
 	{"database_drop", "Permanently delete one database and all collections; confirm=true is required.", []string{"confirm"}, []string{"database", "confirm"}},
 	{"collections_list", "List collections in a database.", nil, nil},
@@ -102,6 +114,8 @@ var specs = []toolSpec{
 	{"joined_aggregate", "Run aggregate metrics over joined, deduplicated rows. Accepts the joins, computed, filter and distinct of joined_page, plus a join kind \"aggregate\" with metrics that adds per-row related metrics as as.metric. branches [{collection,as,where,joins,computed,filter,distinct,pick,select}] replaces collection and concatenates inputs selecting the same names; rollup {by,metrics,computed,filter} aggregates per key before the outer groupBy and metrics. pick {by,orderBy,where} keeps the first qualifying row per key under its order (use desc for latest). groupBy and metrics are those of aggregate: integer sums stay exact, count is \"0\" over no rows and sum is null. derived [{name,op:\"divide\",numerator,denominator,round?}] is null on a null side or zero denominator.", []string{"as", "where", "joins", "computed", "filter", "distinct", "pick", "branches", "rollup", "groupBy", "metrics", "orderBy", "limit", "derived"}, []string{"metrics"}},
 	{"query", "Execute a typed DAG of named scan, compute, join and aggregate relations in one read snapshot. version:1, nodes:[{name,op,...}], result:{from,orderBy?,limit?}. No intermediate truncation; limits may lower server row, memory and work budgets. See QUERY.md for numeric expressions, cardinality and scope filters.", []string{"version", "nodes", "result", "limits", "timeoutMs"}, []string{"version", "nodes", "result"}},
 	{"explain", "Inspect the adapter's planned find access without executing it; not evidence of what a count did (use count with diagnostics:true).", []string{"where", "orderBy", "requireIndex"}, []string{"collection"}},
+	{"database_move", "Move a database to an engine component, or back with engine \"local\". The database is unavailable (database_moving, retryable) while its files are copied; the call returns at once and db_engines_list reports progress. Names, grants and realtime cursors are kept.", []string{"engine"}, []string{"database", "engine"}},
+	{"engines_list", "List the engine components this Database can place databases in, what each holds and its size, and recent moves.", nil, nil},
 	{"access_grant", "Let a calling app use one existing project database with read or write access. Calling apps reach it with scope=\"project\". Repeating changes the access level.", []string{"app", "access"}, []string{"database", "app", "access"}},
 	{"access_revoke", "Remove a calling app's access to a project database.", []string{"app"}, []string{"database", "app"}},
 	{"access_list", "List calling apps allowed to use a project database.", nil, []string{"database"}},
@@ -300,20 +314,49 @@ func (a *App) run(ctx context.Context, scope, op string, r engine.Request) (any,
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	switch op {
+	case "engines_list":
+		out, e := a.enginesList(ctx)
+		return out, publicError(e)
+	case "database_move":
+		out, e := a.databaseMove(ctx, scope, r)
+		return out, publicError(e)
+	}
+	start := time.Now()
+	out, handled, e := a.route(ctx, scope, op, r)
+	if handled {
+		if a.log != nil && time.Since(start) >= slowOperation {
+			a.log.Warn("slow database operation", "op", op, "database", r.Database, "collection", r.Collection, "forwarded", true, "total_ms", time.Since(start).Milliseconds(), "failed", e != nil)
+		}
+		return out, publicError(e)
+	}
 	out, timing, e := a.manager.ExecuteTimed(ctx, scope, op, r)
+	var moved *engine.Error
+	if errors.As(e, &moved) && moved.Code == "database_moved" {
+		// The database moved between routing and running: route again.
+		if out, handled, e = a.route(ctx, scope, op, r); handled {
+			return out, publicError(e)
+		}
+	}
 	if a.log != nil && (timing.Total >= slowOperation || errors.Is(e, context.DeadlineExceeded)) {
 		a.log.Warn("slow database operation", "op", op, "database", r.Database, "collection", r.Collection,
 			"wait_ms", timing.Wait.Milliseconds(), "run_ms", (timing.Total - timing.Wait).Milliseconds(), "total_ms", timing.Total.Milliseconds(), "failed", e != nil)
 	}
-	var known *engine.Error
-	if e != nil && !errors.As(e, &known) {
-		if errors.Is(e, context.DeadlineExceeded) || errors.Is(e, context.Canceled) {
-			e = &engine.Error{Code: "resource_limit", Message: "operation deadline exceeded"}
-		} else {
-			e = &engine.Error{Code: "storage_error", Message: "local database operation failed"}
-		}
+	return out, publicError(e)
+}
+
+func publicError(e error) error {
+	if e == nil {
+		return nil
 	}
-	return out, e
+	var known *engine.Error
+	if errors.As(e, &known) {
+		return known
+	}
+	if errors.Is(e, context.DeadlineExceeded) || errors.Is(e, context.Canceled) {
+		return &engine.Error{Code: "resource_limit", Message: "operation deadline exceeded"}
+	}
+	return &engine.Error{Code: "storage_error", Message: "local database operation failed"}
 }
 
 // HTTP is the admin dashboard surface behind SDK bearer authentication. The
@@ -385,6 +428,8 @@ func httpResult(w http.ResponseWriter, v any, e error) {
 				status = 410
 			case "resource_limit":
 				status = 429
+			case "database_moving", "database_unavailable":
+				status = 503
 			case "storage_error":
 				status = 500
 			}
@@ -445,8 +490,9 @@ func inputSchema(s toolSpec) map[string]any {
 	all["waitMs"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 20000}
 	all["app"] = map[string]any{"type": "string", "description": "Installed app name, for example graphql."}
 	all["access"] = map[string]any{"type": "string", "enum": []string{"read", "write"}}
+	all["engine"] = map[string]any{"type": "string", "description": "An engine component name from db_engines_list, or \"local\" for this app."}
 	props := map[string]any{"database": all["database"], "scope": map[string]any{"type": "string", "enum": []string{"app", "project"}, "description": "Calling apps only: app (default) uses the app's private databases; project uses a project database an operator granted with db_access_grant."}}
-	if s.op != "query" && s.op != "batch" && !strings.HasPrefix(s.op, "database") && !strings.HasPrefix(s.op, "access_") {
+	if s.op != "query" && s.op != "batch" && s.op != "engines_list" && !strings.HasPrefix(s.op, "database") && !strings.HasPrefix(s.op, "access_") {
 		props["collection"] = all["collection"]
 	}
 	for _, k := range s.args {

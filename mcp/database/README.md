@@ -122,6 +122,10 @@ bun run scripts/build-panels.ts --app database
 
 AptevaDB supports opt-in native capture, resumable `db_changes` polls and `POST /realtime/watch` SSE. The dashboard can enable realtime and refresh the selected collection and submitted aggregates after commits. SQLite/Pebble capture is a later phase. See [API, permissions and limits](REALTIME.md) and [performance checks](benchmarks/REALTIME.md).
 
+## Engine components
+
+A database can run in an engine component: a separate process that the platform places on this host or on another machine. Callers keep the same tools, names, grants and cursors. `db_engines_list` shows the components, `db_database_create` takes `engine`, and `db_database_move` moves a database between Database and its components. See [ENGINE_COMPONENTS.md](ENGINE_COMPONENTS.md).
+
 ## Computed collections
 
 On AptevaDB, use `db_collection_create` with a `computedCollection` definition

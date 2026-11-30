@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -41,6 +40,10 @@ type DatabaseInfo struct {
 	Name    string            `json:"name"`
 	Adapter string            `json:"adapter"`
 	Memory  *NativeMemoryInfo `json:"memory,omitempty"`
+	// Engine names the engine component holding the database; empty means
+	// this process. Moving reports a move in progress.
+	Engine string `json:"engine,omitempty"`
+	Moving bool   `json:"moving,omitempty"`
 }
 type database struct {
 	watchesMu sync.Mutex
@@ -52,6 +55,7 @@ type database struct {
 	info      DatabaseInfo
 	key       []byte
 	closed    bool
+	moving    bool // protected by Manager.mu; refuses new users while a move closes the database
 	schemas   schemaCache
 	users     int    // protected by Manager.mu
 	lastUse   uint64 // protected by Manager.mu
@@ -80,6 +84,7 @@ type Manager struct {
 	nativeShortAdmissions chan struct{}
 	cacheClock            uint64
 	aggregateReads        *aggregateReuse
+	moves                 *transfers
 }
 
 func Open(root string) (*Manager, error) {
@@ -144,6 +149,10 @@ func OpenWithConfig(root string, options ManagerOptions) (*Manager, error) {
 		db.Close()
 		return nil, e
 	}
+	if e = migratePlacement(db, root); e != nil {
+		db.Close()
+		return nil, e
+	}
 	_, e = db.Exec(`INSERT OR IGNORE INTO settings VALUES ('secret',?)`, uuid.NewString())
 	if e != nil {
 		db.Close()
@@ -175,6 +184,7 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.closed = true
+	m.stopTransfers()
 	if m.aggregateReads != nil {
 		m.aggregateReads.close()
 	}
@@ -190,7 +200,7 @@ func (m *Manager) Close() error {
 	return errors.Join(errs...)
 }
 func (m *Manager) list(ctx context.Context, scope string) ([]DatabaseInfo, error) {
-	rows, e := m.registry.QueryContext(ctx, `SELECT id,name,adapter FROM databases WHERE scope=? ORDER BY name`, scope)
+	rows, e := m.registry.QueryContext(ctx, `SELECT id,name,adapter,home,moving FROM databases WHERE scope=? ORDER BY name`, scope)
 	if e != nil {
 		return nil, e
 	}
@@ -198,7 +208,7 @@ func (m *Manager) list(ctx context.Context, scope string) ([]DatabaseInfo, error
 	out := []DatabaseInfo{}
 	for rows.Next() {
 		var d DatabaseInfo
-		if e := rows.Scan(&d.ID, &d.Name, &d.Adapter); e != nil {
+		if e := rows.Scan(&d.ID, &d.Name, &d.Adapter, &d.Engine, &d.Moving); e != nil {
 			return nil, e
 		}
 		out = append(out, d)
@@ -222,16 +232,25 @@ func (m *Manager) resolveLocked(ctx context.Context, scope, name, adapter string
 	}
 	lookup := databaseName{scope: scope, name: name}
 	if d := m.names[lookup]; d != nil {
+		if d.moving {
+			return nil, errMoving(name)
+		}
 		if create && adapter != "" && adapter != d.info.Adapter {
 			return nil, fail("schema_conflict", "database already uses %s", d.info.Adapter)
 		}
 		return d, nil
 	}
 	var info DatabaseInfo
-	e := m.registry.QueryRowContext(ctx, `SELECT id,name,adapter FROM databases WHERE scope=? AND name=?`, scope, name).Scan(&info.ID, &info.Name, &info.Adapter)
+	e := m.registry.QueryRowContext(ctx, `SELECT id,name,adapter,home,moving FROM databases WHERE scope=? AND name=?`, scope, name).Scan(&info.ID, &info.Name, &info.Adapter, &info.Engine, &info.Moving)
 	fresh := errors.Is(e, sql.ErrNoRows)
 	if e != nil && !fresh {
 		return nil, e
+	}
+	if !fresh && info.Engine != "" {
+		return nil, fail("database_moved", "database %s runs in engine component %s", name, info.Engine)
+	}
+	if !fresh && info.Moving {
+		return nil, errMoving(name)
 	}
 	if fresh {
 		if !create {
@@ -305,8 +324,12 @@ func (m *Manager) resolveLocked(ctx context.Context, scope, name, adapter string
 			return nil, e
 		}
 	}
-	key := sha256.Sum256([]byte(m.secret + "/" + info.ID))
-	d := &database{backend: b, info: info, key: key[:], realtime: rt, watches: map[*Watch]struct{}{}}
+	key, e := m.databaseKey(ctx, info.ID)
+	if e != nil {
+		b.close()
+		return nil, e
+	}
+	d := &database{backend: b, info: info, key: key, realtime: rt, watches: map[*Watch]struct{}{}}
 	m.databases[info.ID] = d
 	m.names[lookup] = d
 	return d, nil
@@ -419,6 +442,7 @@ func (m *Manager) executeDatabase(ctx context.Context, d *database, scope, op, k
 		d.closed = true
 		d.closeWatches()
 		_, _ = m.registry.ExecContext(ctx, `DELETE FROM realtime WHERE id=?`, d.info.ID)
+		_, _ = m.registry.ExecContext(ctx, `DELETE FROM keys WHERE id=?`, d.info.ID)
 		// A later database with the same name must not inherit app access.
 		_, _ = m.registry.ExecContext(ctx, `DELETE FROM app_access WHERE scope=? AND database=?`, scope, r.Database)
 		delete(m.databases, d.info.ID)
