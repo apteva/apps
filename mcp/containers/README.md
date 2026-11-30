@@ -15,6 +15,14 @@ Remote Docker setup works on Debian 13 hosts.
 - **Clearer setup errors.** When setup still cannot get Docker working, the
   error says why: `docker CLI missing after install`, or the last lines of
   `docker version` (for example a daemon that does not respond).
+- **No more stuck helper containers.** When a health check (or another
+  short helper run) hit its deadline while Docker was still creating the
+  helper, the helper was left in `Created` forever: the run was killed, the
+  cleanup found nothing yet, and Docker finished the create afterwards.
+  Cancelled helpers are now removed by name until their `docker run`
+  returns, so a late create is caught too. Leftovers from earlier versions
+  can be removed with `docker rm $(docker ps -aq --filter
+  name=containers-helper- --filter status=created)`.
 
 ## v0.8.2
 
