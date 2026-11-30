@@ -340,6 +340,19 @@ runtime:
   source: { repo: github.com/apteva/apps, ref: conversations/v0.40.2, entry: mcp/conversations }
   port: 8080
   health_check: /health
+  artifacts:
+    linux-amd64:
+      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.40.2/conversations-v0.40.2-linux-amd64.tar.gz
+      sha256: 363d28928c2cfe023a4e34964ffcf0c5f32a3bb42a9e30283aabf7dddfe187e5
+    linux-arm64:
+      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.40.2/conversations-v0.40.2-linux-arm64.tar.gz
+      sha256: b87cc1b3b3d882e24220c21c6a945306d93d1fed2063b11bd992f698a356c1e7
+    darwin-arm64:
+      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.40.2/conversations-v0.40.2-darwin-arm64.tar.gz
+      sha256: d078d767c09979f6abb54ca3308b335a135c3d129df4279be69043ade6418a5f
+    darwin-amd64:
+      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.40.2/conversations-v0.40.2-darwin-amd64.tar.gz
+      sha256: 2a5036e6d8a9b7b6ec89b954d33465962f3a88c11f7d58eb53fc7faa6cddedfa
 
 db:
   driver: sqlite
