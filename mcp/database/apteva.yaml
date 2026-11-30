@@ -169,7 +169,7 @@ components:
       schema: apteva-app/v1
       name: database-engine
       display_name: Database Engine
-      version: 0.20.0
+      version: 0.20.1
       description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
       scopes: [project, global]
       provides:
@@ -188,7 +188,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: 547a019e198a7ed27a51ae9f21d15f7cff10f9c0, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: 804b2b83ed6b554ce53b923f124357db67590d8e, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
@@ -291,7 +291,7 @@ components:
       schema: apteva-app/v1
       name: database-engine
       display_name: Database Engine
-      version: 0.20.0
+      version: 0.20.1
       description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
       scopes: [project, global]
       provides:
@@ -310,7 +310,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: 547a019e198a7ed27a51ae9f21d15f7cff10f9c0, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: 804b2b83ed6b554ce53b923f124357db67590d8e, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
@@ -413,7 +413,7 @@ components:
       schema: apteva-app/v1
       name: database-engine
       display_name: Database Engine
-      version: 0.20.0
+      version: 0.20.1
       description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
       scopes: [project, global]
       provides:
@@ -432,7 +432,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: 547a019e198a7ed27a51ae9f21d15f7cff10f9c0, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: 804b2b83ed6b554ce53b923f124357db67590d8e, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
@@ -535,7 +535,7 @@ components:
       schema: apteva-app/v1
       name: database-engine
       display_name: Database Engine
-      version: 0.20.0
+      version: 0.20.1
       description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
       scopes: [project, global]
       provides:
@@ -554,7 +554,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: 547a019e198a7ed27a51ae9f21d15f7cff10f9c0, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: 804b2b83ed6b554ce53b923f124357db67590d8e, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
