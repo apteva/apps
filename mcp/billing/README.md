@@ -114,7 +114,22 @@ notifications. Independent reads use the SDK read pool; catalog lookups are
 memoized per request, UI catalog requests expire after 30 seconds, and event-driven
 refreshes coalesce over 150 ms.
 
+Payment events are published with the outbox row's id as the platform event id.
+`payment.recorded` and `invoice.refunded` also offer event history (`history: true`):
+a subscriber holding `platform.events.history` can page through every past payment
+of a project, oldest first, with the same `event_id` and payload as live delivery.
+A payment that has an outbox row returns that stored payload; one recorded before
+the outbox existed gets the payload the live path builds. `RecordedAt` is the
+payment's `received_at`. Payments with no invoice are left out. `invoice.paid` has
+no history.
+
 ## Upgrade and verification notes
+
+Migration 012 rewrites `payments.received_at` to RFC3339 UTC. Older versions stored
+some values as `2025-12-12 07:15:44.703+00` or with a space and no offset; SQLite
+could not read the first form, so `/stats` left those payments out. The copies of
+`received_at` inside queued payment events are brought in line; event ids and other
+fields are unchanged.
 
 Migration 011 flags duplicate normalized emails using `email_conflict` and
 `metadata.billing_email_conflict`. It preserves customer IDs and financial history;

@@ -1,5 +1,22 @@
 # Billing release notes
 
+## 0.16.0
+
+- Offer event history for `payment.recorded` and `invoice.refunded`
+  (app-sdk v0.125.0, `history: true`). A reader such as Analytics pages
+  through a project's past payments and refunds, oldest first, with the same
+  event ids (`payment:<id>`) and payloads as live delivery, dated by
+  `received_at`. Payments recorded before the outbox existed are rebuilt with
+  the live payload builder. `invoice.paid` offers no history.
+- Publish outbox events with `PublishAppEvent`, passing the outbox row id as
+  the platform event id. The outbox and its retry behaviour are unchanged.
+- Migration 012 rewrites every `payments.received_at` to RFC3339 UTC, and the
+  matching `received_at` in queued payment events. Payments stored as
+  `2025-12-12 07:15:44.703+00` were missing from the Revenue widget's monthly
+  totals; they are now counted.
+- Requires an apteva-server with event history (servers reject the
+  `history` manifest field otherwise).
+
 ## 0.15.0
 
 - Add a `revenue` dashboard widget (`dashboard.home`, project and All

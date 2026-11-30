@@ -494,7 +494,8 @@ func TestIntegrityPopulatedUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range paths {
-		if strings.Contains(path, "011_") {
+		// Build the pre-011 schema; 011 runs below against populated data.
+		if filepath.Base(path) >= "011_" {
 			continue
 		}
 		raw, e := os.ReadFile(path)

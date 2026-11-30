@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: billing
 display_name: Billing
-version: 0.15.0
+version: 0.16.0
 description: |
   Customers, invoices, and payments for Apteva agents and human teams.
   Billing issues local invoices. Stripe is an optional payment processor;
@@ -298,7 +298,8 @@ provides:
         total_cents: integer
         currency: string
     - name: payment.recorded
-      description: A payment was recorded. Stable event_id supports consumer deduplication.
+      description: A payment was recorded. Stable event_id supports consumer deduplication. Past payments are available as event history.
+      history: true
     - name: invoice.paid
       description: A billing invoice received a payment event; listeners should inspect status for fully paid invoices.
       payload:
@@ -321,7 +322,8 @@ provides:
         payment_method: string
         payment_amount_cents: integer
     - name: invoice.refunded
-      description: A Stripe refund was recorded against a billing invoice.
+      description: A refund (negative payment) was recorded against a billing invoice. Past refunds are available as event history.
+      history: true
       payload:
         id: integer
         customer_id: integer
@@ -405,7 +407,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: billing/v0.15.0
+    ref: billing/v0.16.0
     entry: mcp/billing
   port: 8080
   health_check: /health
