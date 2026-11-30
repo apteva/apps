@@ -172,6 +172,7 @@ requires:
   permissions:
     - db.write.app
     - platform.apps.call
+    - platform.events.history
   apps:
     - name: currencies
       version: ">=0.3.0"
@@ -185,6 +186,8 @@ provides:
       schedule: "@every 1m"
     - name: analytics-financial-refresh
       schedule: "@every 1m"
+    - name: analytics-history
+      schedule: "@every 30s"
   http_routes:
     - prefix: /
     - method: GET
@@ -228,6 +231,9 @@ provides:
       requires: events.read
     - name: analytics_template_apply
       description: Set up an In / Out / Net money view from any apps' events (capture, specs, three metrics, dashboard); dry_run previews.
+      requires: dashboards.manage
+    - name: analytics_history_load
+      description: Load the past events of one topic from the app that published them, so totals start from the beginning; without app and topic, list loads.
       requires: dashboards.manage
     - name: analytics_fx_rate_upsert
       description: Create or update a project-scoped FX reference rate.
@@ -602,6 +608,8 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Method: "GET", Pattern: "/capture", Handler: a.handleCaptureGet},
 		{Method: "POST", Pattern: "/capture", Handler: a.handleCaptureSet},
 		{Method: "POST", Pattern: "/templates/in-out-net", Handler: a.handleFlowTemplate},
+		{Method: "GET", Pattern: "/history", Handler: a.handleHistory},
+		{Method: "POST", Pattern: "/history", Handler: a.handleHistory},
 
 		// Saved dashboards and widget evaluation.
 		{Pattern: "/dashboards", Handler: a.handleDashboards},
@@ -631,7 +639,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 }
 func (a *App) Channels() []sdk.ChannelFactory { return nil }
 func (a *App) Workers() []sdk.Worker {
-	return []sdk.Worker{{Name: "analytics-retention", Schedule: "@every 5m", Run: a.retentionWorker}, {Name: "analytics-capture-inbox", Schedule: "@every 1m", Run: a.captureInboxWorker}, {Name: "analytics-financial-refresh", Schedule: "@every 1m", Run: a.financialRefreshWorker}}
+	return []sdk.Worker{{Name: "analytics-retention", Schedule: "@every 5m", Run: a.retentionWorker}, {Name: "analytics-capture-inbox", Schedule: "@every 1m", Run: a.captureInboxWorker}, {Name: "analytics-financial-refresh", Schedule: "@every 1m", Run: a.financialRefreshWorker}, {Name: "analytics-history", Schedule: "@every 30s", Run: a.historyWorker}}
 }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 
@@ -737,15 +745,26 @@ func (a *App) MCPTools() []sdk.Tool {
 			Name:        "analytics_template_apply",
 			Description: "Set up an In / Out / Net money view in the current project from any apps' events: capture for the listed topics, one upsert spec per topic (counted once by id_field, dated by date_field), metrics <name>_in, <name>_out and <name>_net in one currency, and a dashboard. Pass dry_run true first to see what changes. Safe to run again.",
 			InputSchema: schemaObject(map[string]any{
-				"name":     map[string]any{"type": "string", "description": "Identifier, for example cash_flow."},
-				"label":    map[string]any{"type": "string", "description": "Dashboard title, for example Cash flow."},
-				"currency": map[string]any{"type": "string", "description": "Reporting currency, for example EUR."},
-				"timezone": map[string]any{"type": "string", "description": "IANA timezone for months, for example Europe/Paris. Default UTC."},
-				"in":       map[string]any{"type": "array", "items": flowSourceSchema, "description": "Topics that bring money in."},
-				"out":      map[string]any{"type": "array", "items": flowSourceSchema, "description": "Topics that send money out."},
-				"dry_run":  map[string]any{"type": "boolean"},
+				"name":         map[string]any{"type": "string", "description": "Identifier, for example cash_flow."},
+				"label":        map[string]any{"type": "string", "description": "Dashboard title, for example Cash flow."},
+				"currency":     map[string]any{"type": "string", "description": "Reporting currency, for example EUR."},
+				"timezone":     map[string]any{"type": "string", "description": "IANA timezone for months, for example Europe/Paris. Default UTC."},
+				"in":           map[string]any{"type": "array", "items": flowSourceSchema, "description": "Topics that bring money in."},
+				"out":          map[string]any{"type": "array", "items": flowSourceSchema, "description": "Topics that send money out."},
+				"dry_run":      map[string]any{"type": "boolean"},
+				"load_history": map[string]any{"type": "boolean", "description": "Also load each topic's past events from its app when the app offers them (see analytics_history_load)."},
 			}, []string{"name", "currency", "in", "out"}),
 			Handler: a.toolFlowTemplateApply,
+		},
+		{
+			Name:        "analytics_history_load",
+			Description: "Load the past events of one topic into the current project from the app that published them, when that app offers its history. Events already captured count once (the topic's spec keys them). Runs in the background; call again without app and topic to see progress. Calling again with the same topic reloads from the start.",
+			InputSchema: schemaObject(map[string]any{
+				"app":               map[string]any{"type": "string", "description": "App that publishes the topic, for example the one in analytics_topics."},
+				"topic":             map[string]any{"type": "string", "description": "Exact topic name."},
+				"source_install_id": map[string]any{"type": "integer", "description": "Producer installation; found from captured events when omitted."},
+			}, nil),
+			Handler: a.toolHistoryLoad,
 		},
 		{
 			Name:        "analytics_fx_rate_upsert",

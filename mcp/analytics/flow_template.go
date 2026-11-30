@@ -40,6 +40,9 @@ type FlowTemplate struct {
 	In       []FlowSource `json:"in"`
 	Out      []FlowSource `json:"out"`
 	DryRun   bool         `json:"dry_run"`
+	// LoadHistory also loads each topic's past events from its app, when the
+	// app offers them, so totals start from the beginning.
+	LoadHistory bool `json:"load_history"`
 }
 
 var flowNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
@@ -265,6 +268,13 @@ func applyFlowTemplate(db sqlDatabase, projectID string, t FlowTemplate) (map[st
 	if retention.EventDays > 0 {
 		plan["warning"] = fmt.Sprintf("This project deletes events after %d days, so older amounts will drop out of these totals.", retention.EventDays)
 	}
+	if t.LoadHistory {
+		var topics []string
+		for _, s := range t.sources() {
+			topics = append(topics, s.App+"/"+s.Topic)
+		}
+		plan["history"] = topics
+	}
 	if t.DryRun {
 		return plan, nil
 	}
@@ -316,6 +326,27 @@ func applyFlowTemplate(db sqlDatabase, projectID string, t FlowTemplate) (map[st
 	}
 	loadCaptureProjects(db)
 	plan["dashboard"] = map[string]any{"id": dashboard.ID, "name": dashboard.Name, "widgets": len(dashboard.Widgets)}
+	if t.LoadHistory {
+		// History is best effort: the setup above stands even when an app
+		// offers no history or has not been seen yet.
+		var loads []map[string]any
+		seen := map[string]bool{}
+		for _, s := range t.sources() {
+			if seen[s.App+"/"+s.Topic] {
+				continue
+			}
+			seen[s.App+"/"+s.Topic] = true
+			entry := map[string]any{"app": s.App, "topic": s.Topic}
+			if load, err := startHistoryLoad(db, projectID, s.App, s.Topic, 0); err != nil {
+				entry["error"] = err.Error()
+			} else {
+				entry["status"], entry["id"] = load.Status, load.ID
+			}
+			loads = append(loads, entry)
+		}
+		plan["history"] = loads
+		kickHistory()
+	}
 	return plan, nil
 }
 

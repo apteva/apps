@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { scopedAppURL } from "./dashboard-ui";
+import HistoryLoads from "./HistoryLoads";
 const input = "border border-border bg-bg-input rounded px-2 py-1 text-sm";
 const button =
   "border border-border rounded px-3 py-1 text-sm hover:text-accent";
@@ -690,7 +691,7 @@ export function ManagementTab({ project }: { project: string }) {
   return (
     <section className="flex-1 overflow-auto p-4 space-y-4">
       <nav className="flex gap-2">
-        {["references", "FX rates", "retention"].map((v) => (
+        {["references", "FX rates", "past events", "retention"].map((v) => (
           <button key={v} className={button} onClick={() => setTab(v)}>
             {v}
           </button>
@@ -818,6 +819,7 @@ export function ManagementTab({ project }: { project: string }) {
           )}
         </>
       )}
+      {tab === "past events" && <HistoryLoads project={project} />}
       {tab === "FX rates" && (
         <>
           <h3>Exchange rates</h3>

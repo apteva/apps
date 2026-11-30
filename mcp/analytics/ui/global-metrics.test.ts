@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { historyStatusText } from "./HistoryLoads";
 import { comparisonText, globalMetricWidget, globalWidgetSettings, parseGlobalMetrics } from "./dashboard-ui";
 
 describe("All projects metric entries", () => {
@@ -84,5 +85,15 @@ describe("default period label", () => {
     expect(defaultPeriodLabel(parseGlobalMetrics("a:stat@last_month,a:table@last_month"), s)).toBe("Last month");
     expect(defaultPeriodLabel(parseGlobalMetrics("a:timeseries@12mo"), s)).toBe("Last 12 months");
     expect(defaultPeriodLabel(parseGlobalMetrics("a:stat"), s)).toBe("All time");
+  });
+});
+
+describe("past events status", () => {
+  const base = { id: 1, app: "shop", topic: "sale.settled", source_install_id: 7, updated_at: 0 };
+  test("reads as progress", () => {
+    expect(historyStatusText({ ...base, status: "running", loaded: 1200, skipped: 0 })).toBe(`Loading… ${(1200).toLocaleString()} loaded`);
+    expect(historyStatusText({ ...base, status: "done", loaded: 3, skipped: 1 })).toBe("Done, 3 loaded, 1 skipped");
+    expect(historyStatusText({ ...base, status: "failed", loaded: 0, skipped: 0, error: "boom" })).toBe("Stopped: boom");
+    expect(historyStatusText({ ...base, status: "unsupported", loaded: 0, skipped: 0 })).toContain("does not offer");
   });
 });

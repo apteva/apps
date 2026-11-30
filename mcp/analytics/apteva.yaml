@@ -208,6 +208,7 @@ requires:
   permissions:
     - db.write.app
     - platform.apps.call
+    - platform.events.history
   apps:
     - name: currencies
       version: ">=0.3.0"
@@ -222,6 +223,8 @@ provides:
       schedule: "@every 1m"
     - name: analytics-financial-refresh
       schedule: "@every 1m"
+    - name: analytics-history
+      schedule: "@every 30s"
   http_routes:
     - prefix: /
     - method: GET
@@ -265,6 +268,9 @@ provides:
       requires: events.read
     - name: analytics_template_apply
       description: Set up an In / Out / Net money view from any apps' events (capture, specs, three metrics, dashboard); dry_run previews.
+      requires: dashboards.manage
+    - name: analytics_history_load
+      description: Load the past events of one topic from the app that published them, so totals start from the beginning; without app and topic, list loads.
       requires: dashboards.manage
     - name: analytics_fx_rate_upsert
       description: Create or update one project-scoped FX reference rate without changing Analytics events.

@@ -459,20 +459,53 @@ func timestampForPolicy(fallback int64, values map[string]any, policy *EventInge
 	if !ok {
 		return 0, fmt.Errorf("timestamp_property %q must be a date, RFC3339 timestamp, or unix milliseconds", key)
 	}
-	s = strings.TrimSpace(s)
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02"} {
-		var parsed time.Time
-		var err error
-		if layout == time.RFC3339Nano {
-			parsed, err = time.Parse(layout, s)
-		} else {
-			parsed, err = time.ParseInLocation(layout, s, loc)
-		}
-		if err == nil {
-			return parsed.UnixMilli(), nil
+	if parsed, ok := parseEventTime(s, loc); ok {
+		return parsed.UnixMilli(), nil
+	}
+	return 0, fmt.Errorf("timestamp_property %q has invalid value %q", key, strings.TrimSpace(s))
+}
+
+// Layouts with an offset, then without one (read in the spec's timezone).
+// Apps store dates in many shapes: RFC 3339, a space instead of the T, a
+// short "+00" offset as PostgreSQL prints it, or no offset at all.
+var (
+	zonedEventLayouts = []string{
+		time.RFC3339Nano,
+		"2006-01-02T15:04:05.999999999Z07",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999Z07",
+		"2006-01-02 15:04:05.999999999 -0700",
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+	}
+	localEventLayouts = []string{
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02T15:04",
+		"2006-01-02 15:04",
+		"2006-01-02",
+	}
+)
+
+// parseEventTime reads a date or timestamp written by another app.
+func parseEventTime(raw string, loc *time.Location) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	for _, layout := range zonedEventLayouts {
+		if parsed, err := time.Parse(layout, s); err == nil {
+			return parsed, true
 		}
 	}
-	return 0, fmt.Errorf("timestamp_property %q has invalid value %q", key, s)
+	for _, layout := range localEventLayouts {
+		if parsed, err := time.ParseInLocation(layout, s, loc); err == nil {
+			return parsed, true
+		}
+	}
+	return time.Time{}, false
 }
 
 func propsObject(raw string) map[string]any {

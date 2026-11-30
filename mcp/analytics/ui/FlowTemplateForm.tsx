@@ -84,6 +84,7 @@ export default function FlowTemplateForm({ projectId, onApplied, onCancel }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [pasted, setPasted] = useState("");
+  const [loadHistory, setLoadHistory] = useState(true);
 
   useEffect(() => {
     analyticsRequest(projectId, "/dimensions").then(r => { setApps(r.apps ?? []); setTopics(r.topics ?? []); }).catch(() => {});
@@ -92,7 +93,7 @@ export default function FlowTemplateForm({ projectId, onApplied, onCancel }: {
   const run = async (dryRun: boolean) => {
     setBusy(true); setError("");
     try {
-      const result = await analyticsRequest(projectId, "/templates/in-out-net", "POST", { ...t, dry_run: dryRun });
+      const result = await analyticsRequest(projectId, "/templates/in-out-net", "POST", { ...t, dry_run: dryRun, load_history: loadHistory });
       if (dryRun) setPlan(result);
       else onApplied(Number(result.dashboard?.id));
     } catch (e) {
@@ -129,6 +130,10 @@ export default function FlowTemplateForm({ projectId, onApplied, onCancel }: {
       <textarea aria-label="Setup JSON" className={input + " mt-2 w-full font-mono"} rows={6} value={pasted} onChange={e => setPasted(e.target.value)} />
       <button type="button" className={button + " mt-1"} onClick={() => { try { change(parseFlowTemplate(pasted)); setError(""); } catch (e) { setError(e instanceof Error ? e.message : String(e)); } }}>Use this setup</button>
     </details>
+    <label className="flex items-center gap-2 text-sm text-text-muted">
+      <input type="checkbox" aria-label="Load past events" checked={loadHistory} onChange={e => { setLoadHistory(e.target.checked); setPlan(null); }} />
+      Load past events from these apps too
+    </label>
     {plan && <div className="border border-border rounded p-3 text-sm space-y-1" role="status">
       <div className="text-text">This will:</div>
       <ul className="list-disc pl-5 text-text-muted">
@@ -136,9 +141,12 @@ export default function FlowTemplateForm({ projectId, onApplied, onCancel }: {
         <li>Count each item once and date it by its own date for {plan.specs?.length ?? 0} topics</li>
         <li>Save metrics {(plan.metrics ?? []).join(", ")} in {plan.currency}</li>
         <li>Create or refresh the dashboard “{plan.dashboard?.name}”</li>
+        {Array.isArray(plan.history) && plan.history.length > 0 && <li>Load past events for {plan.history.length} topics from the apps that offer them</li>}
       </ul>
       {plan.warning && <div className="text-warn">{plan.warning}</div>}
-      <div className="text-text-dim text-xs">Past events reach Analytics only when the source apps replay them, after this is applied.</div>
+      <div className="text-text-dim text-xs">{loadHistory
+        ? "Past events load in the background; Management › past events shows progress. An app that offers no history adds only new events."
+        : "Only events from now on are counted."}</div>
     </div>}
     {error && <div role="alert" className="text-error text-sm">{error}</div>}
     <div className="flex gap-2">
