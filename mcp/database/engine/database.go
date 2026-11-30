@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -41,6 +40,10 @@ type DatabaseInfo struct {
 	Name    string            `json:"name"`
 	Adapter string            `json:"adapter"`
 	Memory  *NativeMemoryInfo `json:"memory,omitempty"`
+	// Engine names the engine component holding the database; empty means
+	// this process. Moving reports a move in progress.
+	Engine string `json:"engine,omitempty"`
+	Moving bool   `json:"moving,omitempty"`
 }
 type database struct {
 	watchesMu sync.Mutex
@@ -52,9 +55,14 @@ type database struct {
 	info      DatabaseInfo
 	key       []byte
 	closed    bool
+	moving    bool // protected by Manager.mu; refuses new users while a move closes the database
 	schemas   schemaCache
 	users     int    // protected by Manager.mu
 	lastUse   uint64 // protected by Manager.mu
+
+	// writeMu runs AptevaDB record writes one at a time. They hold mu only
+	// for reading, so reads and the writer proceed together.
+	writeMu sync.Mutex
 }
 type Manager struct {
 	watchMu               sync.Mutex
@@ -76,6 +84,7 @@ type Manager struct {
 	nativeShortAdmissions chan struct{}
 	cacheClock            uint64
 	aggregateReads        *aggregateReuse
+	moves                 *transfers
 }
 
 func Open(root string) (*Manager, error) {
@@ -140,6 +149,10 @@ func OpenWithConfig(root string, options ManagerOptions) (*Manager, error) {
 		db.Close()
 		return nil, e
 	}
+	if e = migratePlacement(db, root); e != nil {
+		db.Close()
+		return nil, e
+	}
 	_, e = db.Exec(`INSERT OR IGNORE INTO settings VALUES ('secret',?)`, uuid.NewString())
 	if e != nil {
 		db.Close()
@@ -171,6 +184,7 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.closed = true
+	m.stopTransfers()
 	if m.aggregateReads != nil {
 		m.aggregateReads.close()
 	}
@@ -186,7 +200,7 @@ func (m *Manager) Close() error {
 	return errors.Join(errs...)
 }
 func (m *Manager) list(ctx context.Context, scope string) ([]DatabaseInfo, error) {
-	rows, e := m.registry.QueryContext(ctx, `SELECT id,name,adapter FROM databases WHERE scope=? ORDER BY name`, scope)
+	rows, e := m.registry.QueryContext(ctx, `SELECT id,name,adapter,home,moving FROM databases WHERE scope=? ORDER BY name`, scope)
 	if e != nil {
 		return nil, e
 	}
@@ -194,7 +208,7 @@ func (m *Manager) list(ctx context.Context, scope string) ([]DatabaseInfo, error
 	out := []DatabaseInfo{}
 	for rows.Next() {
 		var d DatabaseInfo
-		if e := rows.Scan(&d.ID, &d.Name, &d.Adapter); e != nil {
+		if e := rows.Scan(&d.ID, &d.Name, &d.Adapter, &d.Engine, &d.Moving); e != nil {
 			return nil, e
 		}
 		out = append(out, d)
@@ -218,16 +232,25 @@ func (m *Manager) resolveLocked(ctx context.Context, scope, name, adapter string
 	}
 	lookup := databaseName{scope: scope, name: name}
 	if d := m.names[lookup]; d != nil {
+		if d.moving {
+			return nil, errMoving(name)
+		}
 		if create && adapter != "" && adapter != d.info.Adapter {
 			return nil, fail("schema_conflict", "database already uses %s", d.info.Adapter)
 		}
 		return d, nil
 	}
 	var info DatabaseInfo
-	e := m.registry.QueryRowContext(ctx, `SELECT id,name,adapter FROM databases WHERE scope=? AND name=?`, scope, name).Scan(&info.ID, &info.Name, &info.Adapter)
+	e := m.registry.QueryRowContext(ctx, `SELECT id,name,adapter,home,moving FROM databases WHERE scope=? AND name=?`, scope, name).Scan(&info.ID, &info.Name, &info.Adapter, &info.Engine, &info.Moving)
 	fresh := errors.Is(e, sql.ErrNoRows)
 	if e != nil && !fresh {
 		return nil, e
+	}
+	if !fresh && info.Engine != "" {
+		return nil, fail("database_moved", "database %s runs in engine component %s", name, info.Engine)
+	}
+	if !fresh && info.Moving {
+		return nil, errMoving(name)
 	}
 	if fresh {
 		if !create {
@@ -301,8 +324,12 @@ func (m *Manager) resolveLocked(ctx context.Context, scope, name, adapter string
 			return nil, e
 		}
 	}
-	key := sha256.Sum256([]byte(m.secret + "/" + info.ID))
-	d := &database{backend: b, info: info, key: key[:], realtime: rt, watches: map[*Watch]struct{}{}}
+	key, e := m.databaseKey(ctx, info.ID)
+	if e != nil {
+		b.close()
+		return nil, e
+	}
+	d := &database{backend: b, info: info, key: key, realtime: rt, watches: map[*Watch]struct{}{}}
 	m.databases[info.ID] = d
 	m.names[lookup] = d
 	return d, nil
@@ -368,6 +395,7 @@ func (m *Manager) Execute(ctx context.Context, scope, op string, r Request) (any
 
 func (m *Manager) executeDatabase(ctx context.Context, d *database, scope, op, kind string, r Request) (any, error) {
 	var e error
+	arrived := time.Now()
 	shortReadLocked := false
 	if d.info.Adapter == "aptevadb" && (kind == "find" || kind == "count" || kind == "aggregate" || kind == "read_batch") {
 		done, locked, err := m.admitNativeRead(ctx, d, op, r)
@@ -414,6 +442,7 @@ func (m *Manager) executeDatabase(ctx context.Context, d *database, scope, op, k
 		d.closed = true
 		d.closeWatches()
 		_, _ = m.registry.ExecContext(ctx, `DELETE FROM realtime WHERE id=?`, d.info.ID)
+		_, _ = m.registry.ExecContext(ctx, `DELETE FROM keys WHERE id=?`, d.info.ID)
 		// A later database with the same name must not inherit app access.
 		_, _ = m.registry.ExecContext(ctx, `DELETE FROM app_access WHERE scope=? AND database=?`, scope, r.Database)
 		delete(m.databases, d.info.ID)
@@ -432,13 +461,22 @@ func (m *Manager) executeDatabase(ctx context.Context, d *database, scope, op, k
 			})
 		}
 	}
-	if write {
+	if write && isRecordWrite(op) && d.info.Adapter == "aptevadb" {
+		// AptevaDB reads run on their own committed view, so a record write
+		// only has to exclude other writers and schema changes (which take mu
+		// exclusively). Writers still stage against the latest commit.
+		d.writeMu.Lock()
+		defer d.writeMu.Unlock()
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+	} else if write {
 		d.mu.Lock()
 		defer d.mu.Unlock()
 	} else if !shortReadLocked {
 		d.mu.RLock()
 		defer d.mu.RUnlock()
 	}
+	r.waited(arrived)
 	if d.closed {
 		return nil, fail("not_found", "database is closed")
 	}
@@ -818,6 +856,7 @@ func mutate(tx transaction, c Collection, op string, r Request) (any, error) {
 		for _, input := range r.Records {
 			row := input
 			var old Record
+			lookedUp := "" // primary key already read in this transaction
 			if op == "upsert" && r.ConflictIndex != "" {
 				var ix *Index
 				for _, idx := range c.Indexes {
@@ -853,6 +892,7 @@ func mutate(tx transaction, c Collection, op string, r Request) (any, error) {
 					if e != nil {
 						return nil, e
 					}
+					lookedUp = pk
 				}
 			}
 			if old != nil {
@@ -886,7 +926,7 @@ func mutate(tx transaction, c Collection, op string, r Request) (any, error) {
 			if e != nil {
 				return nil, e
 			}
-			if op == "upsert" && old == nil {
+			if op == "upsert" && old == nil && pk != lookedUp {
 				existing, e := tx.get(c, pk)
 				if e != nil {
 					return nil, e

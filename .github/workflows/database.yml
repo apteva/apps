@@ -41,3 +41,8 @@ jobs:
         run: bun run ../../scripts/build-panels.ts --app database
       - name: Build standalone source application
         run: go build -o /tmp/apteva-database .
+      - name: Build and vet the engine component
+        working-directory: mcp/database/enginehost
+        run: |
+          go vet .
+          go build -o /tmp/apteva-database-engine .

@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: database
 display_name: Database
-version: 0.19.0
+version: 0.20.0
 description: Independent local databases with collections, typed records, generic indexes and aggregation. SQLite, Pebble and embedded AptevaDB adapters share one contract.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/database
@@ -29,7 +29,7 @@ provides:
     - {name: db_realtime_describe, description: Inspect realtime support and usage.}
     - {name: db_changes, description: Wait for resumable collection invalidations.}
     - {name: db_databases_list, description: List available databases.}
-    - {name: db_database_create, description: "Create a local SQLite, Pebble or AptevaDB database."}
+    - {name: db_database_create, description: "Create a SQLite, Pebble or AptevaDB database, here or in an engine component."}
     - {name: db_database_describe, description: Describe a database.}
     - {name: db_database_drop, description: Delete a database with explicit confirmation.}
     - {name: db_collections_list, description: List collections in a database.}
@@ -52,6 +52,8 @@ provides:
     - {name: db_joined_aggregate, description: "Compatibility alias. Use db_aggregate with relational input or pipeline."}
     - {name: db_batch, description: "Atomic writes, or reads from one snapshot, within one database."}
     - {name: db_explain, description: Inspect query index use and sorting.}
+    - {name: db_database_move, description: "Move a database to an engine component, or back to this app."}
+    - {name: db_engines_list, description: "List engine components, the databases each holds, and moves."}
     - {name: db_access_grant, description: Let a calling app use a project database.}
     - {name: db_access_revoke, description: Remove a calling app's project database access.}
     - {name: db_access_list, description: List apps allowed to use a project database.}
@@ -66,7 +68,7 @@ provides:
       body_file: skills/how-to-use-database.md
 runtime:
   kind: source
-  source: {repo: github.com/apteva/apps, ref: database/v0.19.0, entry: mcp/database}
+  source: {repo: github.com/apteva/apps, ref: database/v0.20.0, entry: mcp/database}
   port: 8080
   health_check: /health
 db:
@@ -152,4 +154,493 @@ config_schema:
     default: "16"
     label: AptevaDB query memory budget (MiB)
     description: Per-query retained work budget. Budget-limited aggregates retry through bounded streaming and optional disk spill. Result and deadline limits still apply.
+components:
+  engine-1:
+    protocol: apteva.database-engine/v1
+    required: false
+    capabilities:
+      passive_start: true
+      drain: true
+      replica_safe: false
+      worker_coordination: false
+      routing: key
+    manifest:
+      schema: apteva-app/v1
+      name: database-engine
+      display_name: Database Engine
+      version: 0.20.0
+      description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
+      scopes: [project, global]
+      provides:
+        http_routes:
+          - prefix: /_apteva/runtime/app/
+        mcp_tools:
+          - {name: execute, description: Run one validated Database operation on a database held here.}
+          - {name: stats, description: Report this engine component's databases and sizes.}
+          - {name: send_begin, description: Close a database for a move and list its files.}
+          - {name: send_chunk, description: Read the next piece of a file of a database being moved out.}
+          - {name: send_finish, description: "End a move out: delete the copy here, or reopen it."}
+          - {name: receive_begin, description: Prepare to receive a database being moved here.}
+          - {name: receive_chunk, description: Write the next piece of a file of a database being moved here.}
+          - {name: receive_commit, description: Install a fully received database and open it.}
+          - {name: receive_abort, description: Discard a partly received database.}
+          - {name: unreceive, description: Remove a received database when its move could not be recorded.}
+      runtime:
+        kind: source
+        source: {repo: github.com/apteva/apps, ref: 547a019e198a7ed27a51ae9f21d15f7cff10f9c0, entry: mcp/database/enginehost}
+        port: 8080
+        health_check: /health
+        startup_timeout_seconds: 120
+        package:
+          app_capabilities:
+            passive_start: true
+            drain: true
+            replica_safe: false
+            worker_coordination: false
+            routing: key
+      config_schema:
+        - name: durability_profile
+          type: select
+          options: [durable, balanced]
+          default: durable
+          label: SQLite durability profile
+          description: Durable uses synchronous FULL. Balanced uses synchronous NORMAL for Tables-like write latency with a wider crash-loss window.
+        - name: aggregate_reuse_mode
+          type: select
+          options: [off, coalesce, cache]
+          default: off
+          label: Read batch reuse
+          description: Coalesce identical AptevaDB batches of get, find and aggregate reads, including deterministic pipelines, optionally retaining successful results in a bounded cache.
+        - name: aptevadb_sync_mode
+          type: select
+          options: [full, barrier, os]
+          default: full
+          label: AptevaDB write flush mode
+          description: Full flushes the drive cache. OS uses ordinary fsync, like SQLite's default on macOS. Barrier orders writes without forcing the drive cache. OS and barrier give weaker power-loss protection on macOS. Writes remain synchronous.
+        - name: aptevadb_cache_mib
+          type: select
+          options: ["0", "32", "64", "128", "256", "512"]
+          default: "64"
+          label: AptevaDB cache target (MiB)
+          description: Per-database logical cache target. Zero explicitly opts out of cache-target admission. This is not a process memory cap.
+        - name: aptevadb_mapped_cache_mib
+          type: select
+          options: ["0", "32", "64", "128", "256", "512"]
+          default: "64"
+          label: AptevaDB cold mapped cache target (MiB)
+          description: Periodically reclaim cold file translations. Zero disables reclamation. Hot pages, private buffers and runtime memory may exceed this soft target.
+        - name: aptevadb_managed_memory_mib
+          type: select
+          options: ["0", "64", "128", "256", "512", "1024"]
+          default: "0"
+          label: AptevaDB managed buffer target (MiB)
+          description: Optional per-database soft admission for native owned buffers and query reservations. Zero disables it. Pinned storage can cause resource_limit; this is not a process RSS cap.
+        - name: aptevadb_aggregate_disk_mib
+          type: select
+          options: ["0", "64", "256", "1024", "4096", "8192"]
+          default: "1024"
+          label: AptevaDB aggregate scratch quota (MiB)
+          description: Per-query temporary disk allowance for budget-limited aggregates. Zero disables spilling. Files stay in the owned database directory and are cleaned on completion or cancellation.
+        - name: aptevadb_max_groups
+          type: select
+          options: ["65536", "1048576", "4194304", "16777216"]
+          default: "1048576"
+          label: AptevaDB aggregate group guard
+          description: Maximum groups visited by native aggregate execution, including groups discarded from the result. Increasing this keeps memory, scratch, response and deadline limits in force.
+        - name: aptevadb_total_cache_mib
+          type: select
+          options: ["0", "128", "256", "512", "1024", "2048"]
+          default: "0"
+          label: AptevaDB total cache targets (MiB)
+          description: Zero selects the larger of 256 MiB or one database cache. Idle native handles close and reopen automatically; active queries and watches keep their handles. This is not an RSS limit. Uncapped per-database caches explicitly opt out.
+        - name: aptevadb_memtable_mib
+          type: select
+          options: ["0", "8", "16", "32", "64", "128", "256"]
+          default: "0"
+          label: AptevaDB write buffer (MiB)
+          description: Zero disables write buffering. Positive values opt into native buffering independently of the cache target. Writes keep the selected synchronous durability.
+        - name: aptevadb_max_concurrent_queries
+          type: select
+          options: ["1", "2", "3", "4", "8"]
+          default: "3"
+          label: Concurrent AptevaDB queries
+          description: Total read slots across native databases. With two or more slots, one serves bounded interactive reads. Other reads and initial watch snapshots share the bulk slots. Waiting counts toward the request deadline.
+        - name: aptevadb_aggregate_workers
+          type: select
+          options: ["1", "2", "4", "8"]
+          default: "4"
+          label: AptevaDB aggregate workers
+          description: Workers for broad native aggregates. Uncertain integer sums retain their checked fallback.
+        - name: aptevadb_query_memory_mib
+          type: select
+          options: ["8", "16", "32", "64", "128", "256"]
+          default: "16"
+          label: AptevaDB query memory budget (MiB)
+          description: Per-query retained work budget. Budget-limited aggregates retry through bounded streaming and optional disk spill. Result and deadline limits still apply.
+  engine-2:
+    protocol: apteva.database-engine/v1
+    required: false
+    capabilities:
+      passive_start: true
+      drain: true
+      replica_safe: false
+      worker_coordination: false
+      routing: key
+    manifest:
+      schema: apteva-app/v1
+      name: database-engine
+      display_name: Database Engine
+      version: 0.20.0
+      description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
+      scopes: [project, global]
+      provides:
+        http_routes:
+          - prefix: /_apteva/runtime/app/
+        mcp_tools:
+          - {name: execute, description: Run one validated Database operation on a database held here.}
+          - {name: stats, description: Report this engine component's databases and sizes.}
+          - {name: send_begin, description: Close a database for a move and list its files.}
+          - {name: send_chunk, description: Read the next piece of a file of a database being moved out.}
+          - {name: send_finish, description: "End a move out: delete the copy here, or reopen it."}
+          - {name: receive_begin, description: Prepare to receive a database being moved here.}
+          - {name: receive_chunk, description: Write the next piece of a file of a database being moved here.}
+          - {name: receive_commit, description: Install a fully received database and open it.}
+          - {name: receive_abort, description: Discard a partly received database.}
+          - {name: unreceive, description: Remove a received database when its move could not be recorded.}
+      runtime:
+        kind: source
+        source: {repo: github.com/apteva/apps, ref: 547a019e198a7ed27a51ae9f21d15f7cff10f9c0, entry: mcp/database/enginehost}
+        port: 8080
+        health_check: /health
+        startup_timeout_seconds: 120
+        package:
+          app_capabilities:
+            passive_start: true
+            drain: true
+            replica_safe: false
+            worker_coordination: false
+            routing: key
+      config_schema:
+        - name: durability_profile
+          type: select
+          options: [durable, balanced]
+          default: durable
+          label: SQLite durability profile
+          description: Durable uses synchronous FULL. Balanced uses synchronous NORMAL for Tables-like write latency with a wider crash-loss window.
+        - name: aggregate_reuse_mode
+          type: select
+          options: [off, coalesce, cache]
+          default: off
+          label: Read batch reuse
+          description: Coalesce identical AptevaDB batches of get, find and aggregate reads, including deterministic pipelines, optionally retaining successful results in a bounded cache.
+        - name: aptevadb_sync_mode
+          type: select
+          options: [full, barrier, os]
+          default: full
+          label: AptevaDB write flush mode
+          description: Full flushes the drive cache. OS uses ordinary fsync, like SQLite's default on macOS. Barrier orders writes without forcing the drive cache. OS and barrier give weaker power-loss protection on macOS. Writes remain synchronous.
+        - name: aptevadb_cache_mib
+          type: select
+          options: ["0", "32", "64", "128", "256", "512"]
+          default: "64"
+          label: AptevaDB cache target (MiB)
+          description: Per-database logical cache target. Zero explicitly opts out of cache-target admission. This is not a process memory cap.
+        - name: aptevadb_mapped_cache_mib
+          type: select
+          options: ["0", "32", "64", "128", "256", "512"]
+          default: "64"
+          label: AptevaDB cold mapped cache target (MiB)
+          description: Periodically reclaim cold file translations. Zero disables reclamation. Hot pages, private buffers and runtime memory may exceed this soft target.
+        - name: aptevadb_managed_memory_mib
+          type: select
+          options: ["0", "64", "128", "256", "512", "1024"]
+          default: "0"
+          label: AptevaDB managed buffer target (MiB)
+          description: Optional per-database soft admission for native owned buffers and query reservations. Zero disables it. Pinned storage can cause resource_limit; this is not a process RSS cap.
+        - name: aptevadb_aggregate_disk_mib
+          type: select
+          options: ["0", "64", "256", "1024", "4096", "8192"]
+          default: "1024"
+          label: AptevaDB aggregate scratch quota (MiB)
+          description: Per-query temporary disk allowance for budget-limited aggregates. Zero disables spilling. Files stay in the owned database directory and are cleaned on completion or cancellation.
+        - name: aptevadb_max_groups
+          type: select
+          options: ["65536", "1048576", "4194304", "16777216"]
+          default: "1048576"
+          label: AptevaDB aggregate group guard
+          description: Maximum groups visited by native aggregate execution, including groups discarded from the result. Increasing this keeps memory, scratch, response and deadline limits in force.
+        - name: aptevadb_total_cache_mib
+          type: select
+          options: ["0", "128", "256", "512", "1024", "2048"]
+          default: "0"
+          label: AptevaDB total cache targets (MiB)
+          description: Zero selects the larger of 256 MiB or one database cache. Idle native handles close and reopen automatically; active queries and watches keep their handles. This is not an RSS limit. Uncapped per-database caches explicitly opt out.
+        - name: aptevadb_memtable_mib
+          type: select
+          options: ["0", "8", "16", "32", "64", "128", "256"]
+          default: "0"
+          label: AptevaDB write buffer (MiB)
+          description: Zero disables write buffering. Positive values opt into native buffering independently of the cache target. Writes keep the selected synchronous durability.
+        - name: aptevadb_max_concurrent_queries
+          type: select
+          options: ["1", "2", "3", "4", "8"]
+          default: "3"
+          label: Concurrent AptevaDB queries
+          description: Total read slots across native databases. With two or more slots, one serves bounded interactive reads. Other reads and initial watch snapshots share the bulk slots. Waiting counts toward the request deadline.
+        - name: aptevadb_aggregate_workers
+          type: select
+          options: ["1", "2", "4", "8"]
+          default: "4"
+          label: AptevaDB aggregate workers
+          description: Workers for broad native aggregates. Uncertain integer sums retain their checked fallback.
+        - name: aptevadb_query_memory_mib
+          type: select
+          options: ["8", "16", "32", "64", "128", "256"]
+          default: "16"
+          label: AptevaDB query memory budget (MiB)
+          description: Per-query retained work budget. Budget-limited aggregates retry through bounded streaming and optional disk spill. Result and deadline limits still apply.
+  engine-3:
+    protocol: apteva.database-engine/v1
+    required: false
+    capabilities:
+      passive_start: true
+      drain: true
+      replica_safe: false
+      worker_coordination: false
+      routing: key
+    manifest:
+      schema: apteva-app/v1
+      name: database-engine
+      display_name: Database Engine
+      version: 0.20.0
+      description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
+      scopes: [project, global]
+      provides:
+        http_routes:
+          - prefix: /_apteva/runtime/app/
+        mcp_tools:
+          - {name: execute, description: Run one validated Database operation on a database held here.}
+          - {name: stats, description: Report this engine component's databases and sizes.}
+          - {name: send_begin, description: Close a database for a move and list its files.}
+          - {name: send_chunk, description: Read the next piece of a file of a database being moved out.}
+          - {name: send_finish, description: "End a move out: delete the copy here, or reopen it."}
+          - {name: receive_begin, description: Prepare to receive a database being moved here.}
+          - {name: receive_chunk, description: Write the next piece of a file of a database being moved here.}
+          - {name: receive_commit, description: Install a fully received database and open it.}
+          - {name: receive_abort, description: Discard a partly received database.}
+          - {name: unreceive, description: Remove a received database when its move could not be recorded.}
+      runtime:
+        kind: source
+        source: {repo: github.com/apteva/apps, ref: 547a019e198a7ed27a51ae9f21d15f7cff10f9c0, entry: mcp/database/enginehost}
+        port: 8080
+        health_check: /health
+        startup_timeout_seconds: 120
+        package:
+          app_capabilities:
+            passive_start: true
+            drain: true
+            replica_safe: false
+            worker_coordination: false
+            routing: key
+      config_schema:
+        - name: durability_profile
+          type: select
+          options: [durable, balanced]
+          default: durable
+          label: SQLite durability profile
+          description: Durable uses synchronous FULL. Balanced uses synchronous NORMAL for Tables-like write latency with a wider crash-loss window.
+        - name: aggregate_reuse_mode
+          type: select
+          options: [off, coalesce, cache]
+          default: off
+          label: Read batch reuse
+          description: Coalesce identical AptevaDB batches of get, find and aggregate reads, including deterministic pipelines, optionally retaining successful results in a bounded cache.
+        - name: aptevadb_sync_mode
+          type: select
+          options: [full, barrier, os]
+          default: full
+          label: AptevaDB write flush mode
+          description: Full flushes the drive cache. OS uses ordinary fsync, like SQLite's default on macOS. Barrier orders writes without forcing the drive cache. OS and barrier give weaker power-loss protection on macOS. Writes remain synchronous.
+        - name: aptevadb_cache_mib
+          type: select
+          options: ["0", "32", "64", "128", "256", "512"]
+          default: "64"
+          label: AptevaDB cache target (MiB)
+          description: Per-database logical cache target. Zero explicitly opts out of cache-target admission. This is not a process memory cap.
+        - name: aptevadb_mapped_cache_mib
+          type: select
+          options: ["0", "32", "64", "128", "256", "512"]
+          default: "64"
+          label: AptevaDB cold mapped cache target (MiB)
+          description: Periodically reclaim cold file translations. Zero disables reclamation. Hot pages, private buffers and runtime memory may exceed this soft target.
+        - name: aptevadb_managed_memory_mib
+          type: select
+          options: ["0", "64", "128", "256", "512", "1024"]
+          default: "0"
+          label: AptevaDB managed buffer target (MiB)
+          description: Optional per-database soft admission for native owned buffers and query reservations. Zero disables it. Pinned storage can cause resource_limit; this is not a process RSS cap.
+        - name: aptevadb_aggregate_disk_mib
+          type: select
+          options: ["0", "64", "256", "1024", "4096", "8192"]
+          default: "1024"
+          label: AptevaDB aggregate scratch quota (MiB)
+          description: Per-query temporary disk allowance for budget-limited aggregates. Zero disables spilling. Files stay in the owned database directory and are cleaned on completion or cancellation.
+        - name: aptevadb_max_groups
+          type: select
+          options: ["65536", "1048576", "4194304", "16777216"]
+          default: "1048576"
+          label: AptevaDB aggregate group guard
+          description: Maximum groups visited by native aggregate execution, including groups discarded from the result. Increasing this keeps memory, scratch, response and deadline limits in force.
+        - name: aptevadb_total_cache_mib
+          type: select
+          options: ["0", "128", "256", "512", "1024", "2048"]
+          default: "0"
+          label: AptevaDB total cache targets (MiB)
+          description: Zero selects the larger of 256 MiB or one database cache. Idle native handles close and reopen automatically; active queries and watches keep their handles. This is not an RSS limit. Uncapped per-database caches explicitly opt out.
+        - name: aptevadb_memtable_mib
+          type: select
+          options: ["0", "8", "16", "32", "64", "128", "256"]
+          default: "0"
+          label: AptevaDB write buffer (MiB)
+          description: Zero disables write buffering. Positive values opt into native buffering independently of the cache target. Writes keep the selected synchronous durability.
+        - name: aptevadb_max_concurrent_queries
+          type: select
+          options: ["1", "2", "3", "4", "8"]
+          default: "3"
+          label: Concurrent AptevaDB queries
+          description: Total read slots across native databases. With two or more slots, one serves bounded interactive reads. Other reads and initial watch snapshots share the bulk slots. Waiting counts toward the request deadline.
+        - name: aptevadb_aggregate_workers
+          type: select
+          options: ["1", "2", "4", "8"]
+          default: "4"
+          label: AptevaDB aggregate workers
+          description: Workers for broad native aggregates. Uncertain integer sums retain their checked fallback.
+        - name: aptevadb_query_memory_mib
+          type: select
+          options: ["8", "16", "32", "64", "128", "256"]
+          default: "16"
+          label: AptevaDB query memory budget (MiB)
+          description: Per-query retained work budget. Budget-limited aggregates retry through bounded streaming and optional disk spill. Result and deadline limits still apply.
+  engine-4:
+    protocol: apteva.database-engine/v1
+    required: false
+    capabilities:
+      passive_start: true
+      drain: true
+      replica_safe: false
+      worker_coordination: false
+      routing: key
+    manifest:
+      schema: apteva-app/v1
+      name: database-engine
+      display_name: Database Engine
+      version: 0.20.0
+      description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
+      scopes: [project, global]
+      provides:
+        http_routes:
+          - prefix: /_apteva/runtime/app/
+        mcp_tools:
+          - {name: execute, description: Run one validated Database operation on a database held here.}
+          - {name: stats, description: Report this engine component's databases and sizes.}
+          - {name: send_begin, description: Close a database for a move and list its files.}
+          - {name: send_chunk, description: Read the next piece of a file of a database being moved out.}
+          - {name: send_finish, description: "End a move out: delete the copy here, or reopen it."}
+          - {name: receive_begin, description: Prepare to receive a database being moved here.}
+          - {name: receive_chunk, description: Write the next piece of a file of a database being moved here.}
+          - {name: receive_commit, description: Install a fully received database and open it.}
+          - {name: receive_abort, description: Discard a partly received database.}
+          - {name: unreceive, description: Remove a received database when its move could not be recorded.}
+      runtime:
+        kind: source
+        source: {repo: github.com/apteva/apps, ref: 547a019e198a7ed27a51ae9f21d15f7cff10f9c0, entry: mcp/database/enginehost}
+        port: 8080
+        health_check: /health
+        startup_timeout_seconds: 120
+        package:
+          app_capabilities:
+            passive_start: true
+            drain: true
+            replica_safe: false
+            worker_coordination: false
+            routing: key
+      config_schema:
+        - name: durability_profile
+          type: select
+          options: [durable, balanced]
+          default: durable
+          label: SQLite durability profile
+          description: Durable uses synchronous FULL. Balanced uses synchronous NORMAL for Tables-like write latency with a wider crash-loss window.
+        - name: aggregate_reuse_mode
+          type: select
+          options: [off, coalesce, cache]
+          default: off
+          label: Read batch reuse
+          description: Coalesce identical AptevaDB batches of get, find and aggregate reads, including deterministic pipelines, optionally retaining successful results in a bounded cache.
+        - name: aptevadb_sync_mode
+          type: select
+          options: [full, barrier, os]
+          default: full
+          label: AptevaDB write flush mode
+          description: Full flushes the drive cache. OS uses ordinary fsync, like SQLite's default on macOS. Barrier orders writes without forcing the drive cache. OS and barrier give weaker power-loss protection on macOS. Writes remain synchronous.
+        - name: aptevadb_cache_mib
+          type: select
+          options: ["0", "32", "64", "128", "256", "512"]
+          default: "64"
+          label: AptevaDB cache target (MiB)
+          description: Per-database logical cache target. Zero explicitly opts out of cache-target admission. This is not a process memory cap.
+        - name: aptevadb_mapped_cache_mib
+          type: select
+          options: ["0", "32", "64", "128", "256", "512"]
+          default: "64"
+          label: AptevaDB cold mapped cache target (MiB)
+          description: Periodically reclaim cold file translations. Zero disables reclamation. Hot pages, private buffers and runtime memory may exceed this soft target.
+        - name: aptevadb_managed_memory_mib
+          type: select
+          options: ["0", "64", "128", "256", "512", "1024"]
+          default: "0"
+          label: AptevaDB managed buffer target (MiB)
+          description: Optional per-database soft admission for native owned buffers and query reservations. Zero disables it. Pinned storage can cause resource_limit; this is not a process RSS cap.
+        - name: aptevadb_aggregate_disk_mib
+          type: select
+          options: ["0", "64", "256", "1024", "4096", "8192"]
+          default: "1024"
+          label: AptevaDB aggregate scratch quota (MiB)
+          description: Per-query temporary disk allowance for budget-limited aggregates. Zero disables spilling. Files stay in the owned database directory and are cleaned on completion or cancellation.
+        - name: aptevadb_max_groups
+          type: select
+          options: ["65536", "1048576", "4194304", "16777216"]
+          default: "1048576"
+          label: AptevaDB aggregate group guard
+          description: Maximum groups visited by native aggregate execution, including groups discarded from the result. Increasing this keeps memory, scratch, response and deadline limits in force.
+        - name: aptevadb_total_cache_mib
+          type: select
+          options: ["0", "128", "256", "512", "1024", "2048"]
+          default: "0"
+          label: AptevaDB total cache targets (MiB)
+          description: Zero selects the larger of 256 MiB or one database cache. Idle native handles close and reopen automatically; active queries and watches keep their handles. This is not an RSS limit. Uncapped per-database caches explicitly opt out.
+        - name: aptevadb_memtable_mib
+          type: select
+          options: ["0", "8", "16", "32", "64", "128", "256"]
+          default: "0"
+          label: AptevaDB write buffer (MiB)
+          description: Zero disables write buffering. Positive values opt into native buffering independently of the cache target. Writes keep the selected synchronous durability.
+        - name: aptevadb_max_concurrent_queries
+          type: select
+          options: ["1", "2", "3", "4", "8"]
+          default: "3"
+          label: Concurrent AptevaDB queries
+          description: Total read slots across native databases. With two or more slots, one serves bounded interactive reads. Other reads and initial watch snapshots share the bulk slots. Waiting counts toward the request deadline.
+        - name: aptevadb_aggregate_workers
+          type: select
+          options: ["1", "2", "4", "8"]
+          default: "4"
+          label: AptevaDB aggregate workers
+          description: Workers for broad native aggregates. Uncertain integer sums retain their checked fallback.
+        - name: aptevadb_query_memory_mib
+          type: select
+          options: ["8", "16", "32", "64", "128", "256"]
+          default: "16"
+          label: AptevaDB query memory budget (MiB)
+          description: Per-query retained work budget. Budget-limited aggregates retry through bounded streaming and optional disk spill. Result and deadline limits still apply.
 upgrade_policy: auto-patch

@@ -62,6 +62,7 @@ type Query struct {
 	after        Record // authenticated cursor values, never accepted from JSON
 	hint         string // index an exists probe seeks through
 	diag         *countDiagnostics
+	timing       *Timing
 	examined     *int64   // adds the documents a scan read
 	Where        *Filter  `json:"where,omitempty"`
 	Select       []string `json:"select,omitempty"`
@@ -93,6 +94,7 @@ type Request struct {
 	Collection       string        `json:"collection,omitempty"`
 	Name             string        `json:"name,omitempty"`
 	Adapter          string        `json:"adapter,omitempty"`
+	Engine           string        `json:"engine,omitempty"`
 	Fields           []Field       `json:"fields,omitempty"`
 	PrimaryKey       []string      `json:"primaryKey,omitempty"`
 	Index            *Index        `json:"index,omitempty"`

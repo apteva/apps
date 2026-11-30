@@ -4,11 +4,12 @@ go 1.25.1
 
 require (
 	github.com/apteva/app-sdk v0.118.0
-	github.com/apteva/db v0.2.0-alpha.23
+	github.com/apteva/db v0.2.0-alpha.25
 	github.com/cockroachdb/pebble/v2 v2.1.7
 	github.com/google/uuid v1.6.0
 	github.com/valyala/fastjson v1.6.10
 	golang.org/x/sync v0.20.0
+	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.50.0
 )
 
@@ -47,7 +48,6 @@ require (
 	golang.org/x/sys v0.42.0 // indirect
 	golang.org/x/text v0.14.0 // indirect
 	google.golang.org/protobuf v1.33.0 // indirect
-	gopkg.in/yaml.v3 v3.0.1 // indirect
 	modernc.org/libc v1.72.0 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
