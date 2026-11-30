@@ -170,7 +170,10 @@ func (g timeGrid) label(start int64) string {
 		return ""
 	}
 	t := time.UnixMilli(start).In(g.Loc)
-	if g.Interval == "week" {
+	switch g.Interval {
+	case "day":
+		return t.Format("2006-01-02")
+	case "week":
 		year, week := t.ISOWeek()
 		return fmt.Sprintf("%04d-W%02d", year, week)
 	}
@@ -189,7 +192,10 @@ func buildGrid(db sqlRunner, f Filter, interval string, loc *time.Location) (tim
 			return timeGrid{}, err
 		}
 	}
-	if interval != "week" && interval != "month" {
+	// Days follow the widget's timezone (local midnights, 23- and 25-hour
+	// days included); in UTC they stay fixed steps as before.
+	localDays := interval == "day" && loc != time.UTC
+	if interval != "week" && interval != "month" && !localDays {
 		start, end, step, err := seriesGrid(db, f, interval)
 		if err != nil {
 			return timeGrid{}, err
@@ -221,16 +227,22 @@ func buildGrid(db sqlRunner, f Filter, interval string, loc *time.Location) (tim
 	}
 	g := timeGrid{End: end, Interval: interval, Loc: loc}
 	t := time.UnixMilli(start).In(loc)
-	if interval == "week" {
+	switch interval {
+	case "day":
+		t = startOfDay(t)
+	case "week":
 		t = startOfWeek(t)
-	} else {
+	default:
 		t = startOfMonth(t)
 	}
 	for t.UnixMilli() < end && len(g.Starts) < maxSeriesPoints {
 		g.Starts = append(g.Starts, t.UnixMilli())
-		if interval == "week" {
+		switch interval {
+		case "day":
+			t = t.AddDate(0, 0, 1)
+		case "week":
 			t = t.AddDate(0, 0, 7)
-		} else {
+		default:
 			t = t.AddDate(0, 1, 0)
 		}
 	}

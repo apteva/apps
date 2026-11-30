@@ -76,3 +76,9 @@ describe("in / out / net template form", () => {
     expect(values).not.toContain("12m");
   });
 });
+
+test("day labels read as dates", () => {
+  const label = bucketLabel({ label: "2026-10-01" }, "day");
+  expect(label).toContain("1");
+  expect(label).not.toContain("2026-10-01");
+});

@@ -48,3 +48,25 @@ func TestAutoIntervalFollowsTheRange(t *testing.T) {
 		t.Fatalf("grid interval=%q err=%v", g.Interval, err)
 	}
 }
+
+func TestDaysFollowTheTimezone(t *testing.T) {
+	db := testDashboardDB(t)
+	paris, _ := time.LoadLocation("Europe/Paris")
+	since := time.Date(2026, 10, 1, 0, 0, 0, 0, paris).UnixMilli()
+	until := time.Date(2026, 11, 1, 0, 0, 0, 0, paris).UnixMilli()
+	g, err := buildGrid(db, Filter{ProjectID: "p1", Since: since, Until: until}, "day", paris)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Starts) != 31 || g.label(g.Starts[0]) != "2026-10-01" || g.label(g.Starts[30]) != "2026-10-31" {
+		t.Fatalf("days=%d first=%s last=%s", len(g.Starts), g.label(g.Starts[0]), g.label(g.Starts[len(g.Starts)-1]))
+	}
+	// 25 October is the 25-hour day when Paris leaves summer time.
+	if hours := (g.bucketEnd(24) - g.Starts[24]) / 3600000; hours != 25 {
+		t.Fatalf("25 Oct is %d hours", hours)
+	}
+	utc, _ := buildGrid(db, Filter{ProjectID: "p1", Since: since, Until: until}, "day", time.UTC)
+	if utc.calendar() {
+		t.Fatal("UTC days should stay fixed steps")
+	}
+}

@@ -37,6 +37,8 @@ export function bucketLabel(row: Record<string, any> | undefined, interval?: str
   if (typeof row.label === "string" && row.label) {
     const month = /^(\d{4})-(\d{2})$/.exec(row.label);
     if (month) return new Date(Date.UTC(+month[1], +month[2] - 1, 15)).toLocaleDateString(undefined, { month: "short", year: "numeric", timeZone: "UTC" });
+    const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(row.label);
+    if (day) return new Date(Date.UTC(+day[1], +day[2] - 1, +day[3], 12)).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
     return row.label;
   }
   const ts = Number(row.ts) || Date.parse(String(row.bucket));
