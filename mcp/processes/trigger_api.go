@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	sdk "github.com/apteva/app-sdk"
-	"strings"
 )
 
 func triggerSchema() map[string]any {
@@ -177,37 +176,11 @@ func cloneMap(m map[string]any) map[string]any {
 	return out
 }
 
-// Runtime-provided required inputs are allowed only for unscheduled assignments
-// with a saved trigger mapping covering every missing required parameter.
+// A scheduled assignment has no caller to supply parameters, so every required
+// one needs an assignment value or default. An unscheduled assignment runs only
+// when something starts it: processes start and event triggers supply the
+// open values, and each run is validated with every required parameter.
 func (a *App) assignmentParametersReady(d Definition, x Assignment) error {
-	if _, err := validateParameters(d.Parameters, x.Parameters, false); err != nil {
-		return err
-	}
-	_, err := validateParameters(d.Parameters, x.Parameters, true)
-	if err == nil || x.Schedule != nil {
-		return err
-	}
-	rows, e := a.db.Query(`SELECT config_json FROM process_triggers WHERE assignment_id=?`, x.ID)
-	if e != nil {
-		return e
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var raw string
-		var c TriggerConfig
-		if rows.Scan(&raw) != nil || json.Unmarshal([]byte(raw), &c) != nil {
-			continue
-		}
-		covered := true
-		for _, p := range d.Parameters {
-			_, provided := x.Parameters[p.Key]
-			if p.Required && !provided && p.Default == nil && strings.TrimSpace(c.Mappings[p.Key]) == "" {
-				covered = false
-			}
-		}
-		if covered {
-			return nil
-		}
-	}
+	_, err := validateParameters(d.Parameters, x.Parameters, x.Schedule != nil)
 	return err
 }

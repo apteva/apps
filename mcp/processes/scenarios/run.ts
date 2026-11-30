@@ -123,6 +123,18 @@ for (const file of files) {
     scenario.setup.app.path = processCopy;
   }
 
+  if (scenario.name === "processes-sop-handoff") {
+    const fixtureRoot = resolve(outputDir, "handoff-fixture");
+    const processCopy = resolve(fixtureRoot, "processes");
+    await cp(appDir, processCopy, { recursive: true });
+    await cp(resolve(import.meta.dir, "fixtures/test-inbox"), resolve(fixtureRoot, "test-inbox"), { recursive: true });
+    const manifestPath = resolve(processCopy, "apteva.yaml");
+    const manifest = YAML.parse(await Bun.file(manifestPath).text());
+    manifest.requires.apps.push({ name: "test-inbox", optional: true });
+    await Bun.write(manifestPath, YAML.stringify(manifest));
+    scenario.setup.app.path = processCopy;
+  }
+
   if (scenario.name === EXECUTOR_CONTINUITY || scenario.name === COMPACT_HANDOFFS) {
     const fixtureRoot = resolve(outputDir, "continuity-fixture");
     const processCopy = resolve(fixtureRoot, "processes");
@@ -263,6 +275,11 @@ for (const scenario of report.results) {
     const processes = db.query("SELECT id FROM processes").all() as {
       id: string;
     }[];
+    if (scenario.scenario === "processes-sop-handoff") {
+      observed[scenario.scenario] = verifySopHandoff(db, scenario.tool_calls);
+      console.log(`PASS ${scenario.scenario}: bus-triggered triage started one specialist run per message, redelivery reused it, frozen CRM IDs verified (${scenario.iterations} iterations, ${scenario.tokens.total} tokens)`);
+      continue;
+    }
     check(processes.length === 1, "Expected exactly one saved procedure");
     const records = db
       .query("SELECT * FROM process_runs WHERE process_id=?")
@@ -485,3 +502,39 @@ await Bun.write(
 console.log(
   `${PROVIDER} / ${MODEL} · ${report.results.length} scenarios passed · reports: ${outputDir}`,
 );
+
+function verifySopHandoff(db: any, calls: any[]) {
+  const named = (name: string) => db.query("SELECT id FROM processes p JOIN process_versions v ON v.process_id=p.id AND v.version=p.current_version WHERE json_extract(v.body_json,'$.name')=?").get(name) as any;
+  const processes = db.query("SELECT id FROM processes").all() as any[];
+  check(processes.length === 3, `Expected three procedures, saw ${processes.length}`);
+  const runsOf = (pid: string) => (db.query("SELECT * FROM process_runs WHERE process_id=? ORDER BY created_at").all(pid) as any[]).map((r) => ({
+    ...r, overrides: JSON.parse(r.overrides_json || "{}"),
+    steps: db.query("SELECT * FROM process_step_runs WHERE run_id=? ORDER BY position").all(r.id) as any[],
+  }));
+  const ids = { triage: named("Inbox triage")?.id, customer: named("Customer enquiry reply")?.id, recruiting: named("Recruiting enquiry reply")?.id };
+  check(ids.triage && ids.customer && ids.recruiting, `Procedures not found by name: ${JSON.stringify(ids)}`);
+  const triage = runsOf(ids.triage), customer = runsOf(ids.customer), recruiting = runsOf(ids.recruiting);
+  check(triage.length === 3 && triage.every((r) => r.state === "completed" && r.trigger_event_id), `Expected three completed bus-triggered triage runs: ${triage.map((r) => r.state)}`);
+  check(new Set(triage.map((r) => r.trigger_event_id)).size === 3, "Triage runs share a trigger event");
+  const events = db.query("SELECT * FROM process_trigger_events").all() as any[];
+  check(events.length === 3 && events.every((e) => JSON.parse(e.event_json).source_app === "test-inbox"), "Triage runs did not come from the test-inbox bus");
+  const expect = (runs: any[], label: string, prefix: string, msg: string, conv: string, contact: string) => {
+    check(runs.length === 1, `${label}: expected exactly one specialist run, saw ${runs.length}`);
+    const r = runs[0];
+    check(r.state === "completed" && r.kind === "manual", `${label}: run ${r.id} is ${r.kind}/${r.state}`);
+    check(r.request_key.endsWith(`manual:inbox-${msg}`), `${label}: request key ${r.request_key} lacks the dedupe key`);
+    check(r.overrides.message_id === msg && r.overrides.conversation_id === conv && r.overrides.contact_id === contact, `${label}: frozen parameters ${r.overrides_json}`);
+    check(r.steps.length === 1 && (r.steps[0].output || "").includes(`${prefix}|${msg}|${conv}|${contact}`), `${label}: output ${r.steps[0]?.output}`);
+    return r;
+  };
+  const cust = expect(customer, "customer", "CUSTOMER-REPLY", "msg-cust-1", "conv-21", "contact-11");
+  const rec = expect(recruiting, "recruiting", "RECRUIT-REPLY", "msg-rec-2", "conv-22", "contact-12");
+  const routed = triage.map((r) => r.steps[0]?.output || "");
+  check(routed.filter((o) => o.includes(`ROUTED|msg-cust-1|customer|${cust.id}`)).length === 2, `Customer triage outputs do not both name ${cust.id}: ${routed}`);
+  check(routed.filter((o) => o.includes(`ROUTED|msg-rec-2|recruiting|${rec.id}`)).length === 1, `Recruiting triage output does not name ${rec.id}: ${routed}`);
+  const starts = calls.filter((c) => c.name === "processes_start" && c.ok);
+  check(starts.length >= 2 && starts.every((c) => c.agent === "triage"), `processes_start callers: ${starts.map((c) => c.agent)}`);
+  for (const [label, run, agent] of [["triage", triage[0], "triage"], ["customer", cust, "care"], ["recruiting", rec, "recruiter"]] as const)
+    check(calls.some((c) => c.agent === agent && c.name === "processes_step_update" && c.ok && c.args.step_id === run.steps[0].id && c.args.state === "completed"), `${label}: not completed by ${agent}`);
+  return { triage, customer, recruiting, trigger_events: events, starts: starts.map((c) => c.args) };
+}

@@ -245,8 +245,16 @@ func TestParameterValidationAndAssignmentScope(t *testing.T) {
 	if _, e = a.assignment("other", p.ID, x.ID); e == nil {
 		t.Fatal("cross-project read")
 	}
-	if _, e = a.changeStatus(p.ProjectID, p.ID, "active"); e == nil {
-		t.Fatal("missing required input activation")
+	// Unscheduled: the value comes with each start, so activation is allowed
+	// but a start without it is refused.
+	if _, e = a.changeStatus(p.ProjectID, p.ID, "active"); e != nil {
+		t.Fatal("unscheduled assignment refused without a per-run value", e)
+	}
+	if _, e = a.startAssignment(p.ProjectID, p.ID, x.ID, "no-page", "", nil); e == nil || !strings.Contains(e.Error(), "parameter page is required") {
+		t.Fatal("start without required input accepted", e)
+	}
+	if _, e = a.changeStatus(p.ProjectID, p.ID, "paused"); e != nil {
+		t.Fatal(e)
 	}
 	c = x.AssignmentConfig
 	c.Parameters = map[string]any{"page": "photo"}

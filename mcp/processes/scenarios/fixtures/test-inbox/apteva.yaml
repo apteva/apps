@@ -1,0 +1,16 @@
+schema: apteva-app/v1
+name: test-inbox
+display_name: Inbox test source
+version: 0.1.0
+scopes: [project]
+provides:
+  mcp_tools:
+    - {name: receive, description: Publish one fixed inbound message event through the real app bus.}
+  publishes:
+    - name: conversation.message.received
+      description: Simulated inbound email or WhatsApp message for isolated tests only.
+      payload: {message_id: string, contact_id: string, conversation_id: string, channel: string, text: string}
+runtime:
+  kind: source
+  source: {repo: github.com/apteva/apps, ref: main, entry: mcp/processes/scenarios/fixtures/test-inbox}
+  port: 8080

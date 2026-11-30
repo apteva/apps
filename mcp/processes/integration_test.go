@@ -161,8 +161,8 @@ func TestSidecarAssignmentsAndParameterIsolation(t *testing.T) {
 	if resp.Status != 200 {
 		t.Fatal(string(resp.Body))
 	}
-	app.MCPAs("assignment_activate", map[string]any{"process_id": p.ID, "assignment_id": initial.ID}, 7, "operator-thread", "project-a")
-	app.MCPAs("assignment_activate", map[string]any{"process_id": p.ID, "assignment_id": x.ID}, 7, "operator-thread", "project-a")
+	app.MCPAs("assignment_status", map[string]any{"process_id": p.ID, "assignment_id": initial.ID, "status": "active"}, 7, "operator-thread", "project-a")
+	app.MCPAs("assignment_status", map[string]any{"process_id": p.ID, "assignment_id": x.ID, "status": "active"}, 7, "operator-thread", "project-a")
 	var started struct {
 		Run Run `json:"run"`
 	}
@@ -224,7 +224,7 @@ func TestSidecarWorkflowAgentHandoffsAndGenericHumanStep(t *testing.T) {
 		t.Fatal(string(resp.Body))
 	}
 	app.POST(base+"/activate?project_id=project-a", map[string]any{}, &p)
-	app.MCPAs("assignment_activate", map[string]any{"process_id": p.ID, "assignment_id": x.ID}, 7, "owner-thread", "project-a")
+	app.MCPAs("assignment_status", map[string]any{"process_id": p.ID, "assignment_id": x.ID, "status": "active"}, 7, "owner-thread", "project-a")
 	var started struct {
 		Run Run `json:"run"`
 	}

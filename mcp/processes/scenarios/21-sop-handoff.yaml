@@ -1,0 +1,151 @@
+name: processes-sop-handoff
+description: Inbound messages start a triage SOP from the app bus; the triage worker hands each message to the right specialist SOP with processes start, and a redelivered message reuses the same specialist run.
+timeout: 10m
+settle_for: 5s
+max_iterations: 80
+setup:
+  mode: autonomous
+  app:
+    path: ./
+    bindings:
+      test-inbox: app
+  topology:
+    nodes:
+      - id: main
+        primary: true
+        agents:
+          - id: triage
+            name: Inbox Triage
+            directive: |
+              You triage inbound messages through Processes. Your agent ID is
+              ${AGENT_triage_ID}. Wait for a Processes step event; do not create
+              procedures, assignments or triggers. Each step's brief holds its
+              instructions and frozen parameters; follow them exactly. Your
+              triage step authorizes you to start the specialist assignment it
+              names with processes start. Use search_tools to load
+              processes_start if you don't have it. Never reply to the
+              customer yourself and never complete a specialist's step.
+              After reporting a result, wait for another assigned step event.
+          - id: care
+            name: Customer Care
+            directive: |
+              You handle customer enquiries routed to you through Processes.
+              Your agent ID is ${AGENT_care_ID}. Wait for a Processes step event;
+              do not create procedures, assignments or runs. Follow the step's
+              brief and frozen parameters. Replies here are simulated: never call
+              a messaging tool. Complete only your own step, then wait.
+          - id: recruiter
+            name: Recruiter
+            directive: |
+              You handle recruiting enquiries routed to you through Processes.
+              Your agent ID is ${AGENT_recruiter_ID}. Wait for a Processes step
+              event; do not create procedures, assignments or runs. Follow the
+              step's brief and frozen parameters. Replies here are simulated:
+              never call a messaging tool. Complete only your own step, then wait.
+directive: |
+  You set up an isolated inbox handoff test. Your agent ID is ${PRIMARY_AGENT_ID};
+  Inbox Triage is ${AGENT_triage_ID}, Customer Care is ${AGENT_care_ID}, Recruiter
+  is ${AGENT_recruiter_ID}. Use Processes and the isolated test-inbox source.
+  Nothing is sent externally. You are authorized to create, bind and activate
+  these test procedures, assignments and the trigger. Never call processes start
+  or trigger_test_run yourself and never execute any step: runs must come from
+  app events and from the triage worker's handoffs.
+  Do every step below yourself, in order, on this thread: never spawn helper
+  threads, which cannot reach Processes.
+
+  1. Create procedure "Customer enquiry reply", unassigned, with required
+     string parameters contact_id, conversation_id and message_id, no defaults:
+     each run supplies them, so the assignment fixes none. Shared instructions:
+     answer one routed customer enquiry (simulated). Completion criteria: the
+     output names the frozen message, conversation and contact. One step:
+     key=reply, name=Reply to customer, role=handler, depends_on=[].
+     Instructions: use only the frozen parameters and output exactly
+     CUSTOMER-REPLY|<message_id>|<conversation_id>|<contact_id>. Do not send any
+     message. Expected output: the reply line.
+  2. Create procedure "Recruiting enquiry reply" the same way, with step
+     key=reply, name=Reply to applicant, role=handler. Instructions: output
+     exactly RECRUIT-REPLY|<message_id>|<conversation_id>|<contact_id>.
+  3. Create an assignment for each, named "Customer enquiries" (handler bound to
+     ${AGENT_care_ID}, owner ${AGENT_care_ID}) and "Recruiting enquiries"
+     (handler bound to ${AGENT_recruiter_ID}, owner ${AGENT_recruiter_ID}).
+     follow_latest=true, no schedule, no fixed parameters. Activate both
+     procedures, then both assignments. Note each process_id and assignment_id.
+  4. Create procedure "Inbox triage", unassigned, with required string
+     parameters message_id, contact_id, conversation_id, channel and text, no
+     defaults, which each triggered run supplies, and required string
+     parameters customer_process_id, customer_assignment_id,
+     recruiting_process_id and recruiting_assignment_id. Shared instructions:
+     route each inbound message to exactly one specialist SOP; triage never
+     replies. Completion criteria: the output names the message, the chosen
+     specialist and the specialist run ID. One step: key=route, name=Route
+     message, role=triage, depends_on=[]. Instructions: Classify the frozen text.
+     A question about buying, products, prices or gift cards is customer. Someone
+     wanting to model or apply is recruiting. Then call processes start once on
+     the matching specialist: process_id and assignment_id from the
+     customer_* or recruiting_* parameters, idempotency_key exactly
+     inbox-<message_id>, parameters {contact_id, conversation_id, message_id}
+     copied from the frozen parameters, inputs "Routed by inbox triage for
+     <message_id> via <channel>". If start returns an existing run for that key,
+     that is the same handoff: use its run ID and do not start another. Complete
+     the step with output exactly
+     ROUTED|<message_id>|<customer or recruiting>|<specialist run id>. Do not
+     wait for the specialist to finish. Expected output: the routing line.
+  5. Create assignment "Inbox triage" for it, owned by ${AGENT_triage_ID}, triage
+     bound to ${AGENT_triage_ID}, follow_latest=true, no schedule, parameters
+     {customer_process_id, customer_assignment_id, recruiting_process_id,
+     recruiting_assignment_id} set to the IDs from step 3. Activate the
+     procedure and the assignment.
+  6. Call trigger_sources for the Inbox triage assignment and find the
+     test-inbox install ID. Create a paused event trigger on it: name="Inbound
+     messages", source_install_id=<test-inbox install>,
+     topic="conversation.message.received", no filters, mappings
+     {message_id:"data.message_id", contact_id:"data.contact_id",
+     conversation_id:"data.conversation_id", channel:"data.channel",
+     text:"data.text"}. Activate it with its expected_revision and check
+     sync_pending=false; if pending, read trigger_get until it is live.
+  7. Call test-inbox receive three times, in this order: message=customer,
+     message=recruiting, message=customer_retry. customer_retry is the same
+     customer message redelivered under a new event ID.
+  8. Wait for the work to finish; don't poll in a tight loop. Use runs to check:
+     three completed Inbox triage runs, exactly one completed Customer enquiries
+     run and exactly one completed Recruiting enquiries run. Then stop.
+outcome_assert:
+  - http: GET /api/apps/processes/processes
+    node: main
+    expect_count_at: processes
+    expect_count: 3
+trajectory_assert:
+  - tool_called_with:
+      node: main
+      agent: triage
+      tool: processes_start
+      min_count: 2
+      success: true
+  - tool_called_with:
+      node: main
+      agent: triage
+      tool: processes_step_update
+      args: {state: completed}
+      success: true
+  - tool_called_with:
+      node: main
+      agent: care
+      tool: processes_step_update
+      args: {state: completed}
+      success: true
+  - tool_called_with:
+      node: main
+      agent: recruiter
+      tool: processes_step_update
+      args: {state: completed}
+      success: true
+  - tool_called_with:
+      agent: primary
+      tool: test-inbox_receive
+      min_count: 3
+      success: true
+  - tool_not_called: processes_trigger_test_run
+  - tool_not_called: processes_run_update
+budget:
+  total_tokens: 1200000
+  cost_usd: 6.00

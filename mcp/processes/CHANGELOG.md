@@ -2,6 +2,11 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Required parameters can come from each run (0.27.2)
+
+Unscheduled assignments activate without values that each `start` or triggered
+run supplies; SOP-to-SOP handoffs need this. See `docs-release-0.27.2.md`.
+
 ## Compact overview widget header (0.27.1)
 
 Project picker beside the title, one-line subtitle, slimmer tabs.

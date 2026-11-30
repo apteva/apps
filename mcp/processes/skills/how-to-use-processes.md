@@ -17,6 +17,13 @@ separate tasks, forward steps by hand, or poll for status.
    procedure, `assignment_status` active on the assignment, then `start` with a
    stable `idempotency_key` (reuse it on retries).
 
+An assignment without a schedule may leave required parameters unset: each
+`start` (or each triggered run) supplies them in `parameters`, and a start that
+misses one is refused. A scheduled assignment needs every required value fixed.
+This is how one SOP hands work to another: the first SOP's worker calls `start`
+on the other assignment with the record IDs and a stable key such as
+`inbox-<message_id>`, so a redelivered message returns the same run.
+
 Make sure each executor agent has the apps its steps need. Processes attaches its
 own tools before dispatch; if that fails, dispatch is blocked and recorded.
 
