@@ -53,7 +53,12 @@ func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		in.ProjectID = project
+		in.Currency = strings.ToUpper(strings.TrimSpace(in.Currency))
 		if err := validateMetricDefinition(in); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		if err := validateMetricMoney(requestReadDB(r), in); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
@@ -133,7 +138,13 @@ func (a *App) handleGlobalQueryWidget(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "global widgets must reference a calculated metric", 400)
 		return
 	}
-	f := Filter{ProjectIDs: ids}
+	f := filterFromWidget("", body.Widget.Config)
+	f.ProjectIDs = ids
+	loc, err := widgetTimezone(body.Widget.Config)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
 	data := map[string]any{}
 	switch body.Widget.Type {
 	case "stat":
@@ -144,7 +155,7 @@ func (a *App) handleGlobalQueryWidget(w http.ResponseWriter, r *http.Request) {
 		}
 		data = map[string]any{"type": "stat", "value": value, "metric": metric.Key, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}
 	case "timeseries":
-		rows, evalErr := metricSeries(requestReadDB(r), "__global__", metric, f, stringConfig(body.Widget.Config, "interval", "day"))
+		rows, evalErr := metricSeries(requestReadDB(r), "__global__", metric, f, stringConfig(body.Widget.Config, "interval", "day"), loc)
 		if evalErr != nil {
 			http.Error(w, evalErr.Error(), 400)
 			return
@@ -218,7 +229,13 @@ func validateMetricDefinition(m MetricDefinition) error {
 	if len(m.Expression) == 0 {
 		return errors.New("metric expression is required")
 	}
-	return validateMetricExpr(m.Expression, map[string]bool{})
+	if err := validateMetricExpr(m.Expression, map[string]bool{}); err != nil {
+		return err
+	}
+	if m.Currency != "" && !validCurrencyCode(m.Currency) {
+		return errors.New("metric currency must be a three-letter ISO currency code")
+	}
+	return nil
 }
 func validateMetricExpr(expr map[string]any, stack map[string]bool) error {
 	if key, ok := expr["metric"].(string); ok {
@@ -255,9 +272,13 @@ func evaluateMetric(db sqlRunner, project string, metric MetricDefinition, f Fil
 	}
 	stack[metric.Key] = true
 	defer delete(stack, metric.Key)
-	return evaluateMetricExpr(db, project, metric.Expression, f, stack)
+	return evaluateMetricExpr(db, project, metric.Expression, f, stack, metric.Currency)
 }
-func evaluateMetricExpr(db sqlRunner, project string, expr map[string]any, f Filter, stack map[string]bool) (float64, error) {
+
+// evaluateMetricExpr evaluates one expression node. currency is the
+// reporting currency of the metric being evaluated; money sources convert
+// into it.
+func evaluateMetricExpr(db sqlRunner, project string, expr map[string]any, f Filter, stack map[string]bool, currency string) (float64, error) {
 	if contextName, ok := expr["context"].(string); ok {
 		now := time.Now().UnixMilli()
 		start := f.Since
@@ -302,6 +323,9 @@ func evaluateMetricExpr(db sqlRunner, project string, expr map[string]any, f Fil
 		if agg == "" {
 			agg = "sum"
 		}
+		if agg == "sum_money" {
+			return moneySourceSum(db, sf, source, currency)
+		}
 		if agg == "weighted_sum" {
 			weight, _ := source["weight"].(string)
 			return weightedSourceSum(db, sf, value, weight)
@@ -325,11 +349,11 @@ func evaluateMetricExpr(db sqlRunner, project string, expr map[string]any, f Fil
 	}
 	leftRaw, _ := expr["left"].(map[string]any)
 	rightRaw, _ := expr["right"].(map[string]any)
-	left, err := evaluateMetricExpr(db, project, leftRaw, f, stack)
+	left, err := evaluateMetricExpr(db, project, leftRaw, f, stack, currency)
 	if err != nil {
 		return 0, err
 	}
-	right, err := evaluateMetricExpr(db, project, rightRaw, f, stack)
+	right, err := evaluateMetricExpr(db, project, rightRaw, f, stack, currency)
 	if err != nil {
 		return 0, err
 	}
@@ -397,18 +421,21 @@ func metricFromConfig(db sqlRunner, project string, cfg map[string]any) (MetricD
 
 func metricWindowFilter(cfg map[string]any) Filter { f := filterFromWidget("", cfg); return f }
 
-func metricSeries(db sqlRunner, project string, metric MetricDefinition, f Filter, interval string) ([]map[string]any, error) {
-	start, end, step, err := seriesGrid(db, f, interval)
+func metricSeries(db sqlRunner, project string, metric MetricDefinition, f Filter, interval string, loc *time.Location) ([]map[string]any, error) {
+	g, err := buildGrid(db, f, interval, loc)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]map[string]any, 0)
-	for bucket := start; bucket < end; bucket += step {
+	out := make([]map[string]any, 0, len(g.Starts))
+	for i, bucket := range g.Starts {
 		bf := f
 		bf.Since = bucket
-		bf.Until = bucket + step
+		bf.Until = g.bucketEnd(i)
 		value, evalErr := evaluateMetric(db, project, metric, bf, map[string]bool{})
-		row := map[string]any{"bucket": time.UnixMilli(bucket).UTC().Format("2006-01-02"), "ts": bucket, "aggregation": "calculated"}
+		row := map[string]any{"bucket": time.UnixMilli(bucket).UTC().Format("2006-01-02"), "ts": bucket, "interval_ms": bf.Until - bucket, "aggregation": "calculated"}
+		if label := g.label(bucket); label != "" {
+			row["label"] = label
+		}
 		if evalErr != nil {
 			row["error"] = evalErr.Error()
 		} else {

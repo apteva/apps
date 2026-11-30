@@ -1,5 +1,6 @@
 import { FilterControl, requestFilters } from "./FilterControl";
 import { useLiveRefresh } from "./use-live-refresh";
+import SeriesChart from "./SeriesChart";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   areaChartEndMarkerPath,
@@ -13,6 +14,7 @@ import {
   resolveMetricConfig,
   scopedAppURL,
   selectDashboardID,
+  WINDOW_OPTIONS,
 } from "./dashboard-ui";
 
 interface HostProps {
@@ -421,6 +423,8 @@ function DetailCard({
         <div className="mt-3 truncate text-xs text-error">
           {String(data.error)}
         </div>
+      ) : widget.type === "timeseries" && Array.isArray(data?.multi) ? (
+        <div className="mt-2"><SeriesChart multi={data.multi} config={config} height={140} /></div>
       ) : widget.type === "timeseries" ? (
         <AreaChart
           rows={data?.series ?? []}
@@ -915,10 +919,7 @@ function DashboardWidgetContent(props: HostProps) {
             const options = discovered.length
               ? discovered
               : filter.type === "date_window"
-                ? ["7d", "30d", "90d", "all"].map((value) => ({
-                    value,
-                    label: value === "all" ? "All" : value,
-                  }))
+                ? WINDOW_OPTIONS
                 : asOptions(filter.options);
             return (
               <label

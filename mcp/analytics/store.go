@@ -634,7 +634,7 @@ func overview(db sqlRunner, f Filter) (map[string]any, error) {
 // window, oldest first: [{day:"2026-05-21", count:N}]. Days with zero
 // events are absent, with adaptive intervals limiting output to 1000 points.
 func dailySeries(db sqlRunner, f Filter) ([]map[string]any, error) {
-	rows, err := seriesForWidget(db, f, "day", "", "", "count")
+	rows, err := seriesForWidget(db, f, "day", nil, "", "", "count")
 	if err != nil {
 		return nil, err
 	}

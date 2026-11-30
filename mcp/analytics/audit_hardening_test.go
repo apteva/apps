@@ -257,18 +257,18 @@ func TestGridPreservesMissingObservationsAndBounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rows, err := seriesForWidget(db, Filter{ProjectID: "p1", Since: 60000, Until: 660000}, "minute", "props.x", "", "latest")
+	rows, err := seriesForWidget(db, Filter{ProjectID: "p1", Since: 60000, Until: 660000}, "minute", nil, "props.x", "", "latest")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(rows) != 10 || rows[1]["value"] != nil || rows[9]["value"] != float64(2) {
 		t.Fatalf("missing gap %#v", rows)
 	}
-	counts, err := seriesForWidget(db, Filter{ProjectID: "p1", Since: 60000, Until: 660000}, "minute", "", "", "count")
+	counts, err := seriesForWidget(db, Filter{ProjectID: "p1", Since: 60000, Until: 660000}, "minute", nil, "", "", "count")
 	if err != nil || counts[1]["count"] != int64(0) {
 		t.Fatal("count fill", err, counts)
 	}
-	rows, err = seriesForWidget(db, Filter{ProjectID: "p1", Since: 1, Until: time.Now().UnixMilli()}, "minute", "", "", "count")
+	rows, err = seriesForWidget(db, Filter{ProjectID: "p1", Since: 1, Until: time.Now().UnixMilli()}, "minute", nil, "", "", "count")
 	if err != nil || len(rows) > 1000 {
 		t.Fatal("unbounded grid", len(rows), err)
 	}

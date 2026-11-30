@@ -456,11 +456,18 @@ func moneySeriesForWidget(db sqlRunner, f Filter, interval string, cfg map[strin
 	if err != nil {
 		return nil, nil, err
 	}
-	start, end, step, err := seriesGrid(db, f, interval)
+	loc, err := widgetTimezone(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
-	buckets, err := moneyAggregate(db, f, q, gridBucketExpr(step))
+	g, err := buildGrid(db, f, interval, loc)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(g.Starts) == 0 {
+		return []map[string]any{}, moneyBucketResult(&moneyBucket{Breakdown: map[string]*moneyBreakdown{}, Rates: map[string]moneyRateUse{}}, q), nil
+	}
+	buckets, err := moneyAggregate(db, g.clip(f), q, g.bucketExpr())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -495,5 +502,5 @@ func moneySeriesForWidget(db sqlRunner, f Filter, interval string, cfg map[strin
 			all.Rates[rateKey] = rate
 		}
 	}
-	return fillSeries(rows, start, end, step, "sum_money"), moneyBucketResult(all, q), nil
+	return g.fill(rows, "sum_money"), moneyBucketResult(all, q), nil
 }

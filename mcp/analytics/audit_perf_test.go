@@ -29,7 +29,7 @@ func TestAuditPerfSmoke(t *testing.T) {
 		t.Logf("100,000 rows, %d identical money stat widget(s): %s", n, time.Since(start))
 	}
 	start := time.Now()
-	_, err = seriesForWidget(db, Filter{ProjectID: "p1"}, "minute", "props.amount", "", "latest")
+	_, err = seriesForWidget(db, Filter{ProjectID: "p1"}, "minute", nil, "props.amount", "", "latest")
 	if err != nil {
 		t.Fatal(err)
 	}

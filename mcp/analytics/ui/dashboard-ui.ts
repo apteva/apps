@@ -380,3 +380,15 @@ export function formatObjectivePeriod(
   });
   return `${formatter.format(new Date(start))} - ${formatter.format(new Date(end - 1))}`;
 }
+
+// Windows every picker offers. Rolling windows count back from now;
+// calendar windows follow the widget's timezone ("mo" is months, "m" minutes).
+export const WINDOW_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "7d", label: "7d" },
+  { value: "30d", label: "30d" },
+  { value: "90d", label: "90d" },
+  { value: "this_month", label: "This month" },
+  { value: "last_month", label: "Last month" },
+  { value: "12mo", label: "12 months" },
+  { value: "all", label: "All" },
+];

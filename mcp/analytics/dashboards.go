@@ -468,6 +468,10 @@ func (a *App) handleWidgetCreate(w http.ResponseWriter, r *http.Request, project
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if err := validateWidgetSeries(requestReadDB(r), projectID, body.Type, body.Config); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	widget, err := insertWidget(requestWriteDB(r), dashboardID, body)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -490,6 +494,10 @@ func (a *App) handleWidgetUpdate(w http.ResponseWriter, r *http.Request, project
 		body.Title = defaultWidgetTitle(body.Type)
 	}
 	if err := validateDashboardGoalLinks(requestWriteDB(r), projectID, body.Config); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := validateWidgetSeries(requestReadDB(r), projectID, body.Type, body.Config); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -677,13 +685,19 @@ func evaluateWidgetScoped(db sqlRunner, projectID string, projectIDs []string, w
 		f.ProjectID = ""
 		f.ProjectIDs = projectIDs
 	}
+	loc, err := widgetTimezone(cfg)
+	if err != nil {
+		return nil, err
+	}
 	if plan, ok := db.(*evaluationPlan); ok {
-		if ms := windowMillis(stringConfig(cfg, "window", "24h")); ms > 0 {
-			f.Since = plan.now - ms
-			f.Until = plan.now
+		if since, until, ok := windowRange(stringConfig(cfg, "window", "24h"), loc, time.UnixMilli(plan.now-1)); ok {
+			f.Since, f.Until = since, until
 		}
 	}
 	limit := intConfig(cfg, "limit", 10)
+	if entries, ok := widgetSeriesEntries(cfg); ok && w.Type == "timeseries" {
+		return evaluateMultiSeries(db, projectID, projectIDs, DashboardWidget{Type: w.Type, Config: cfg}, nil, entries)
+	}
 	if metric, ok, err := metricFromConfig(db, projectID, cfg); err != nil {
 		return nil, err
 	} else if ok {
@@ -693,9 +707,25 @@ func evaluateWidgetScoped(db sqlRunner, projectID string, projectIDs []string, w
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"type": w.Type, "value": value, "aggregation": "calculated", "metric": metric.Key, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}, nil
+			result := map[string]any{"type": w.Type, "value": value, "aggregation": "calculated", "metric": metric.Key, "unit": metric.Unit, "format": metric.Format, "currency": metric.Currency}
+			if stringConfig(cfg, "comparison", "") == "previous_period" {
+				if since, until, ok := previousWindowRange(stringConfig(cfg, "window", ""), loc, f.Since, f.Until); ok {
+					pf := f
+					pf.Since, pf.Until = since, until
+					previous, err := evaluateMetric(db, projectID, metric, pf, map[string]bool{})
+					if err != nil {
+						return nil, err
+					}
+					comparison := map[string]any{"kind": "previous_period", "window": stringConfig(cfg, "window", ""), "previous_value": previous, "change": value - previous}
+					if previous != 0 {
+						comparison["change_percent"] = (value - previous) / math.Abs(previous) * 100
+					}
+					result["comparison"] = comparison
+				}
+			}
+			return result, nil
 		case "timeseries":
-			rows, err := metricSeries(db, projectID, metric, f, stringConfig(cfg, "interval", "day"))
+			rows, err := metricSeries(db, projectID, metric, f, stringConfig(cfg, "interval", "day"), loc)
 			if err != nil {
 				return nil, err
 			}
@@ -740,6 +770,7 @@ func evaluateWidgetScoped(db sqlRunner, projectID string, projectIDs []string, w
 			db,
 			f,
 			stringConfig(cfg, "interval", "minute"),
+			loc,
 			stringConfig(cfg, "value", ""),
 			stringConfig(cfg, "by", ""),
 			aggregation,
@@ -850,13 +881,16 @@ func addPreviousPeriodComparison(db sqlRunner, result map[string]any, current Fi
 		return nil
 	}
 	windowName := stringConfig(cfg, "window", "")
-	period := windowMillis(windowName)
-	if period <= 0 || current.Since <= 0 {
+	loc, err := widgetTimezone(cfg)
+	if err != nil {
+		return err
+	}
+	since, until, ok := previousWindowRange(windowName, loc, current.Since, current.Until)
+	if !ok {
 		return nil
 	}
 	previous := current
-	previous.Until = current.Since
-	previous.Since = current.Since - period
+	previous.Since, previous.Until = since, until
 	previousResult, err := evaluateStatWidget(db, previous, "stat", cfg, aggregation)
 	if err != nil {
 		return err
@@ -975,16 +1009,20 @@ func widgetAggregation(cfg map[string]any) (string, error) {
 }
 
 func filterFromWidget(projectID string, cfg map[string]any) Filter {
-	window := windowMillis(stringConfig(cfg, "window", "24h"))
 	f := Filter{
 		App:       stringConfig(cfg, "app", ""),
 		Topic:     stringConfig(cfg, "topic", ""),
 		ProjectID: projectID,
 		Source:    stringConfig(cfg, "source", ""),
 	}
-	if window > 0 {
-		f.Until = time.Now().UnixMilli() + 1
-		f.Since = f.Until - window
+	loc, err := widgetTimezone(cfg)
+	if err != nil {
+		loc = time.UTC // reported by the series that needs it
+	}
+	if since, until, ok := windowRange(stringConfig(cfg, "window", "24h"), loc, time.Now()); ok {
+		f.Since, f.Until = since, until
+	} else if since, until := int64Config(cfg, sharedRangeSince, 0), int64Config(cfg, sharedRangeUntil, 0); since > 0 && until > since {
+		f.Since, f.Until = since, until
 	}
 	if raw, ok := cfg["where"].(map[string]any); ok {
 		f.Where = raw
@@ -992,16 +1030,19 @@ func filterFromWidget(projectID string, cfg map[string]any) Filter {
 	return f
 }
 
-func seriesForWidget(db sqlRunner, f Filter, interval, valueKey, by, aggregation string) ([]map[string]any, error) {
-	start, end, step, err := seriesGrid(db, f, interval)
+func seriesForWidget(db sqlRunner, f Filter, interval string, loc *time.Location, valueKey, by, aggregation string) ([]map[string]any, error) {
+	g, err := buildGrid(db, f, interval, loc)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := seriesForWidgetRaw(db, f, fmt.Sprintf("grid:%d", step), valueKey, by, aggregation)
+	if len(g.Starts) == 0 {
+		return []map[string]any{}, nil
+	}
+	rows, err := seriesForWidgetRaw(db, g.clip(f), "expr:"+g.bucketExpr(), valueKey, by, aggregation)
 	if err != nil {
 		return nil, err
 	}
-	return fillSeries(rows, start, end, step, aggregation), nil
+	return g.fill(rows, aggregation), nil
 }
 func seriesForWidgetRaw(db sqlRunner, f Filter, interval, valueKey, by, aggregation string) ([]map[string]any, error) {
 	where, args, filterErr := f.buildWhere()
@@ -1085,6 +1126,9 @@ func seriesForWidgetRaw(db sqlRunner, f Filter, interval, valueKey, by, aggregat
 }
 
 func dashboardBucketExpr(interval string) string {
+	if expr, ok := strings.CutPrefix(interval, "expr:"); ok {
+		return expr
+	}
 	if step, ok := parseGridInterval(interval); ok {
 		return gridBucketExpr(step)
 	}

@@ -349,7 +349,7 @@ export function WidgetEditor({
       />
       <div className="flex flex-wrap gap-2">
         <Field
-          name="Window (24h, 7d, all or $filters.window)"
+          name="Window (24h, 7d, this_month, last_month, 12mo, all or $filters.window)"
           value={draft.config.window}
           set={(window) =>
             setDraft({ ...draft, config: { ...draft.config, window } })
@@ -357,13 +357,20 @@ export function WidgetEditor({
         />
         {["timeseries"].includes(draft.type) && (
           <Field
-            name="Interval (minute, hour, day)"
+            name="Interval (minute, hour, day, week, month)"
             value={draft.config.interval}
             set={(interval) =>
               setDraft({ ...draft, config: { ...draft.config, interval } })
             }
           />
         )}
+        <Field
+          name="Timezone for weeks and months (default UTC)"
+          value={draft.config.timezone}
+          set={(timezone) =>
+            setDraft({ ...draft, config: { ...draft.config, timezone: timezone || undefined } })
+          }
+        />
         <Field
           name="Display format (number, percent, currency, compact)"
           value={draft.config.format}
@@ -399,6 +406,14 @@ export function WidgetEditor({
           />
         )}
       </div>
+      {draft.type === "timeseries" && (
+        <SeriesFields
+          series={Array.isArray(draft.config.series) ? draft.config.series : []}
+          set={(series) =>
+            setDraft({ ...draft, config: { ...draft.config, series: series.length ? series : undefined } })
+          }
+        />
+      )}
       {error && (
         <p role="alert" className="text-error">
           {error}
@@ -950,5 +965,40 @@ export function ManagementTab({ project }: { project: string }) {
         </>
       )}
     </section>
+  );
+}
+
+type SeriesEntry = { metric?: string; label?: string; style?: "bar" | "line"; [key: string]: unknown };
+
+// Several series on one chart: each a saved metric shown as bars or a line.
+// With no entries the widget charts its own single series as before.
+function SeriesFields({ series, set }: { series: SeriesEntry[]; set: (s: SeriesEntry[]) => void }) {
+  const update = (i: number, patch: Partial<SeriesEntry>) =>
+    set(series.map((entry, j) => (j === i ? { ...entry, ...patch } : entry)));
+  return (
+    <fieldset className="space-y-2 text-xs text-text-dim">
+      <legend>Series on this chart (saved metrics; leave empty for one series)</legend>
+      {series.map((entry, i) => (
+        <div key={i} className="flex flex-wrap items-end gap-2">
+          <Field name="Metric key" value={entry.metric} set={(metric) => update(i, { metric })} />
+          <Field name="Label" value={entry.label} set={(label) => update(i, { label })} />
+          <label className="flex flex-col gap-1">
+            Style
+            <select aria-label="Style" className={input} value={entry.style || "line"} onChange={(e) => update(i, { style: e.target.value as "bar" | "line" })}>
+              <option value="bar">Bars</option>
+              <option value="line">Line</option>
+            </select>
+          </label>
+          <button type="button" className={button} onClick={() => set(series.filter((_, j) => j !== i))}>
+            Remove
+          </button>
+        </div>
+      ))}
+      {series.length < 8 && (
+        <button type="button" className={button} onClick={() => set([...series, { metric: "", style: series.length ? "line" : "bar" }])}>
+          Add series
+        </button>
+      )}
+    </fieldset>
   );
 }

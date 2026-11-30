@@ -20,7 +20,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: analytics
 display_name: Analytics
-version: 0.19.0
+version: 0.20.0
 description: |
   Generic event analytics for Apteva apps. Other apps call
   analytics_track to record typed events; analytics_query / count /
@@ -120,6 +120,17 @@ description: |
   to narrow to one. Agents and app-to-app calls cannot read across projects,
   a viewer with no projects sees nothing, and global widgets refresh on new
   events and every 30 seconds.
+
+  v0.20.0 charts money in, money out and net by month from any apps' events.
+  The Money in / out template (also the analytics_template_apply tool) takes
+  the topics that bring money in and send it out, records them, counts each
+  item once by its id and dates it by its own date, converts currencies, and
+  builds a dashboard: this month's in, out and net against last month, and a
+  12-month chart with in and out as bars and net as a line. Preview shows
+  every change before anything is saved. Widgets gain calendar windows
+  (this_month, last_month, this_week, last_week, 6mo, 12mo, 24mo), month and
+  week buckets in the widget's timezone, previous-period comparison on
+  metric stats, money metrics, and up to 8 series on one chart.
 author: Apteva
 tags: [analytics, events, observability]
 scopes: [project, global]
@@ -158,6 +169,8 @@ provides:
       description: Manage canonical Analytics reference sets and values.
     - name: identity.manage
       description: Link anonymous website visitors to authenticated users via analytics_identify.
+    - name: dashboards.manage
+      description: Set up capture, event specs, metrics and dashboards from a template via analytics_template_apply.
   mcp_tools:
     - name: analytics_track
       description: Record one event in the current project. Project is assigned automatically from the calling agent; do not pass project_id.
@@ -180,6 +193,9 @@ provides:
     - name: analytics_sum_money
       description: Convert and sum mixed-currency event amounts without changing source events.
       requires: events.read
+    - name: analytics_template_apply
+      description: Set up an In / Out / Net money view from any apps' events (capture, specs, three metrics, dashboard); dry_run previews.
+      requires: dashboards.manage
     - name: analytics_fx_rate_upsert
       description: Create or update a project-scoped FX reference rate.
       requires: events.write
@@ -326,12 +342,12 @@ provides:
           window:
             type: string
             title: Window
-            enum: [7d, 30d, 90d, all]
+            enum: [7d, 30d, 90d, this_month, last_month, 12mo, all]
             default: 30d
           interval:
             type: string
             title: Interval
-            enum: [hour, day, week]
+            enum: [hour, day, week, month]
             default: day
     - name: analytics-ranking
       label: Analytics Ranking
@@ -398,7 +414,7 @@ provides:
           window:
             type: string
             title: Window
-            enum: [7d, 30d, 90d, all]
+            enum: [7d, 30d, 90d, this_month, last_month, 12mo, all]
             default: 30d
           limit:
             type: integer
@@ -449,7 +465,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: analytics/v0.19.0
+    ref: analytics/v0.20.0
     entry: mcp/analytics
   port: 8080
   health_check: /health
@@ -534,6 +550,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		// Bus auto-capture config — operator-only.
 		{Method: "GET", Pattern: "/capture", Handler: a.handleCaptureGet},
 		{Method: "POST", Pattern: "/capture", Handler: a.handleCaptureSet},
+		{Method: "POST", Pattern: "/templates/in-out-net", Handler: a.handleFlowTemplate},
 
 		// Saved dashboards and widget evaluation.
 		{Pattern: "/dashboards", Handler: a.handleDashboards},
@@ -664,6 +681,20 @@ func (a *App) MCPTools() []sdk.Tool {
 				"where":              map[string]any{"type": "object"},
 			}, []string{"value", "currency_field", "reporting_currency", "amount_unit"}),
 			Handler: a.toolSumMoney,
+		},
+		{
+			Name:        "analytics_template_apply",
+			Description: "Set up an In / Out / Net money view in the current project from any apps' events: capture for the listed topics, one upsert spec per topic (counted once by id_field, dated by date_field), metrics <name>_in, <name>_out and <name>_net in one currency, and a dashboard. Pass dry_run true first to see what changes. Safe to run again.",
+			InputSchema: schemaObject(map[string]any{
+				"name":     map[string]any{"type": "string", "description": "Identifier, for example cash_flow."},
+				"label":    map[string]any{"type": "string", "description": "Dashboard title, for example Cash flow."},
+				"currency": map[string]any{"type": "string", "description": "Reporting currency, for example EUR."},
+				"timezone": map[string]any{"type": "string", "description": "IANA timezone for months, for example Europe/Paris. Default UTC."},
+				"in":       map[string]any{"type": "array", "items": flowSourceSchema, "description": "Topics that bring money in."},
+				"out":      map[string]any{"type": "array", "items": flowSourceSchema, "description": "Topics that send money out."},
+				"dry_run":  map[string]any{"type": "boolean"},
+			}, []string{"name", "currency", "in", "out"}),
+			Handler: a.toolFlowTemplateApply,
 		},
 		{
 			Name:        "analytics_fx_rate_upsert",

@@ -8,7 +8,9 @@ import {
 } from "./Management";
 import { FilterControl, requestFilters } from "./FilterControl";
 import { useLiveRefresh } from "./use-live-refresh";
-import { areaChartGeometry } from "./dashboard-ui";
+import { areaChartGeometry, WINDOW_OPTIONS } from "./dashboard-ui";
+import SeriesChart from "./SeriesChart";
+import FlowTemplateForm from "./FlowTemplateForm";
 // AnalyticsPanel — live overview of the generic event store.
 //
 // Layout:
@@ -1875,6 +1877,8 @@ function WidgetView({
     >
       {formatMetric(data.value ?? null, metricConfig)}
     </div>
+  ) : widget.type === "timeseries" && Array.isArray(data.multi) ? (
+    <SeriesChart multi={data.multi} config={metricConfig} />
   ) : widget.type === "timeseries" ? (
     <TrendSeries
       config={metricConfig}
@@ -1937,12 +1941,7 @@ function staticFilterOptions(
   filter: DashboardFilter,
 ): Array<{ value: string; label: string }> {
   if (filter.type === "date_window") {
-    return [
-      { value: "7d", label: "7d" },
-      { value: "30d", label: "30d" },
-      { value: "90d", label: "90d" },
-      { value: "all", label: "All" },
-    ];
+    return WINDOW_OPTIONS;
   }
   if (!Array.isArray(filter.options)) return [];
   return filter.options.map((option) =>
@@ -1957,6 +1956,7 @@ function DashboardsTab({ projectId }: { projectId: string }) {
   const [dashboardName, setDashboardName] = useState("");
   const [selectedId, setSelectedId] = useState(0);
   const [selected, setSelected] = useState<Dashboard | null>(null);
+  const [flowForm, setFlowForm] = useState(false);
   const [widgetData, setWidgetData] = useState<Record<number, any>>({});
   const [filterValues, setFilterValues] = useState<Record<string, string>>({});
   const [filterOptions, setFilterOptions] = useState<
@@ -2216,6 +2216,12 @@ function DashboardsTab({ projectId }: { projectId: string }) {
         >
           Patreon Overview
         </button>
+        <button
+          onClick={() => setFlowForm(true)}
+          className="px-3 py-1.5 text-sm border border-border text-text rounded font-bold hover:text-accent"
+        >
+          Money in / out
+        </button>
         <form
           className="flex flex-col gap-2"
           onSubmit={async (e) => {
@@ -2252,7 +2258,7 @@ function DashboardsTab({ projectId }: { projectId: string }) {
           {dashboards.map((d) => (
             <button
               key={d.id}
-              onClick={() => setSelectedId(d.id)}
+              onClick={() => { setFlowForm(false); setSelectedId(d.id); }}
               className={
                 "text-left px-2 py-1.5 text-sm rounded border truncate " +
                 (selectedId === d.id
@@ -2266,7 +2272,17 @@ function DashboardsTab({ projectId }: { projectId: string }) {
         </div>
       </aside>
       <main className="flex-1 min-w-0 overflow-auto p-4 flex flex-col gap-4">
-        {!selected ? (
+        {flowForm ? (
+          <FlowTemplateForm
+            projectId={projectId}
+            onCancel={() => setFlowForm(false)}
+            onApplied={async (id) => {
+              setFlowForm(false);
+              await loadList();
+              if (id) { setSelectedId(id); await loadDashboard(id); }
+            }}
+          />
+        ) : !selected ? (
           <section className="border border-border rounded p-6">
             <div className="text-text font-medium">
               Create a live analytics dashboard
