@@ -78,7 +78,12 @@ directive: |
      route each inbound message to exactly one specialist SOP; triage never
      replies. Completion criteria: the output names the message, the chosen
      specialist and the specialist run ID. One step: key=route, name=Route
-     message, role=triage, depends_on=[]. Instructions: Classify the frozen text.
+     message, role=triage, depends_on=[]. Instructions: First verify the run's
+     source_event (in the step claim): source_app must be test-inbox, topic
+     conversation.message.received, and source_event.data.message_id and
+     data.channel must equal the frozen message_id and channel; otherwise
+     complete with output exactly REJECTED|<message_id> and start nothing.
+     Then classify the frozen text.
      A question about buying, products, prices or gift cards is customer. Someone
      wanting to model or apply is recruiting. Then call processes start once on
      the matching specialist: process_id and assignment_id from the

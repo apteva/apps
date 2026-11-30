@@ -1065,6 +1065,13 @@ func (a *App) stepAction(project, actor, process, run, id, action string, args m
 				result["summary_fields"] = d.SummaryFields
 			}
 			result["assignment"] = WorkerAssignment{ID: r.AssignmentID, Revision: r.AssignmentRevision, Name: r.Binding.Name, OwnerAgentID: r.Binding.OwnerAgentID}
+			source, err := a.runSourceEvent(r)
+			if err != nil {
+				return nil, err
+			}
+			if source != nil {
+				result["source_event"] = source
+			}
 		}
 		deduplicateWorkerContext(result)
 		return a.boundWorkerResponse(process, r, s, result, all)

@@ -201,7 +201,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			required = append(required, "run_id", "step_id")
 			if name == "step_read" {
 				props["direct_only"] = map[string]any{"type": "boolean", "description": "For dependencies: return only direct dependency metadata"}
-				props["target"] = map[string]any{"type": "string", "enum": []string{"instructions", "shared", "parameter", "parameters", "result", "dependency", "dependencies", "evidence"}}
+				props["target"] = map[string]any{"type": "string", "enum": []string{"instructions", "shared", "parameter", "parameters", "source_event", "result", "dependency", "dependencies", "evidence"}}
 				for _, key := range []string{"field", "parameter_key", "dependency_key", "evidence_id", "artifact_id"} {
 					props[key] = textField("Exact named selector; required for the corresponding target")
 				}

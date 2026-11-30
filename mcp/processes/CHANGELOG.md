@@ -2,6 +2,11 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Triggered steps get the full source event (0.29.0)
+
+The step claim of a triggered run includes `source_event`: where the event came
+from and its full data. See `docs-release-0.29.0.md`.
+
 ## Delete event triggers; blocked runs aren't in progress (0.28.0)
 
 `trigger_status` archived deletes a trigger. Blocked runs are counted apart from

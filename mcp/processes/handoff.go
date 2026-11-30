@@ -295,6 +295,15 @@ func (a *App) stepRead(project, process string, args map[string]any) (any, error
 		}
 	case "parameters":
 		result["parameters"] = r.Binding.Parameters
+	case "source_event":
+		source, err := a.runSourceEvent(r)
+		if err != nil {
+			return nil, err
+		}
+		if source == nil {
+			return nil, errors.New("this run was not started by an app event")
+		}
+		result["source_event"] = source
 	case "parameter":
 		key := str(args, "parameter_key")
 		value, exists := r.Binding.Parameters[key]
