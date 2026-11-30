@@ -593,3 +593,39 @@ and the driver fails on any plain message main posts after the operator's line.
 (66.8 s, 121.8K tokens). The scenario guards the behaviour but does not reproduce
 the prod failure, which came from Claude Sonnet copying about two days of its own
 plain posts. Check the prod Messaging Agent's next hourly posts after upgrading.
+
+## Answers needing no tool are sent (0.39.4)
+
+```sh
+GOWORK=off go test -run TestAnswersNeedingNoToolAreStillSends .
+GOWORK=off apteva test --tier 3 --provider openai-codex --model gpt-6.2-sol scenarios/34-followup-answer-sent.yaml
+GOWORK=off apteva test --tier 3 --provider opencode-go --model kimi-k3.1-pro scenarios/34-followup-answer-sent.yaml
+```
+
+The unit test pins the rule in the skill, main's reply rule and the chat-thread
+directive. Scenario 34 seeds a Personal todo list (overdue, due-today and later
+todos), asks for a plan without changes, then asks "So with this - how many todos
+will I have today?" and "And which one first?". Each must be answered by a final
+message in the chat within two minutes, and no todo may be completed.
+
+Claude subscription is not a provider the runner can seed on its own server (it
+signs in through the local `claude` CLI, not a key). Run it against a throwaway
+server started from a build that has the Claude pool (the dev install's
+`~/.apteva/bin/apteva-server`), with its own `DB_PATH`/`DATA_DIR`,
+`APTEVA_REGISTRATION=open`, `APTEVA_APPS_REMOTE=1` and `CORE_CMD`, from a clean
+environment (`env -i HOME PATH …`, so no Claude Code session variables reach the
+CLI). Register a user, mint a key, `POST /api/connections` with
+`{"app_slug":"claude-subscription","auth_type":"local_cli"}` on its project, and
+use a copy of the scenario with `setup.agent_config.model_override:
+{provider: claude-subscription, model: sonnet}` (the runner skips its own
+override for providers it doesn't know). Then
+`APTEVA_TEST_SERVER_API_KEY=… apteva test --tier 3 --server 127.0.0.1:<port>
+--project-id <project> --provider claude-subscription --model sonnet <copy>`.
+Don't commit the copy: the catalog test rejects two scenarios for one workflow.
+
+2026-11-30 results with the 0.39.4 wording: Claude subscription Sonnet 5.5
+passed in 49.0 s (8 iterations, 310K tokens, model confirmed sonnet only),
+gpt-6.2-sol in 75.5 s (7 iterations, 139K tokens), kimi-k3.1-pro in 95.8 s
+(9 iterations, 203K tokens). With the 0.39.3 wording Sonnet also passed (27.7 s),
+so the scenario guards the flow but does not reproduce the prod slip, which
+happened once in 311 operator messages.

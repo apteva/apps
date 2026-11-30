@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.39.4 — 2026-11-30
+
+Prod Personal Agent, Tasks chat, 2026-11-30 07:06 UTC: after proposing a todo plan, it was asked "So with this - how many todos I will have today?". Claude Sonnet wrote the whole answer as plain assistant text and called only `pace`, so nothing reached the chat until the operator wrote "Hello?" a minute later. On its other turns it had sent with `conversations_send` and then written itself a plain recap; this time the answer went into the recap slot. It happened once in 311 operator messages on prod over two weeks.
+
+- The using-conversations skill now says every answer is a `conversations_send` call, including a quick follow-up answered from what the agent already knows without another tool; that text outside the call never reaches the person; not to write the answer as plain text and end the turn with only `pace`; that a recap written after sending is not an answer; and to send an answer found in history that was written but never sent.
+- Main's reply rule said "Answers needing no tool go straight to phase=final" without naming the tool. It now says such an answer is still a `conversations_send` with `phase=final`, and that text outside that call never reaches the person. The chat-thread directive says the same.
+- The fix is guidance only: the agent sends its own answer. The app does not post or prompt on the agent's behalf.
+- New tier-3 scenario 34: a todo review and proposed plan, then two follow-ups the agent can answer without a tool ("how many todos will I have today?", "which one first?"); each must reach the chat as a final message within two minutes, and no todo may change. It passes on Claude subscription Sonnet 5.5, gpt-6.2-sol and kimi-k3.1-pro. With the 0.39.3 wording it also passes on Sonnet, so it guards this flow rather than reproducing the rare prod slip.
+
 ## 0.39.3 — 2026-11-30
 
 Prod Messaging Agent, Email triage, Nov 26–29: hourly checks arrived as plain chat messages instead of alert cards. From Nov 26 15:03 to Nov 28 15:09 Core's old tool selection had left out `conversations_alert` and `conversations_report`. After prod moved to 0.39.1 the agent had every tool and `kind` on `conversations_send`, but kept posting plain text for another day by copying its own earlier posts. Email triage is the conversation main answers, where a plain message is a valid reply, and nothing said that what main posts there on its own is still a card.

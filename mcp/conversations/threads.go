@@ -134,6 +134,7 @@ func conversationThreadDirective(conv *Conversation) string {
 		" Non-image attachments include a server-backed file handle with filename, MIME type and size. Pass that handle unchanged to a compatible downstream file, document, or ZIP-import tool; the platform supplies the bytes. Do not decode, inline, or treat the handle as a path. Images are already supplied directly and must not be fetched." +
 		" Reply in this same conversation using conversations_send" +
 		" (conversation_id=" + conv.ID + "); never send, read, report, approve, or alert against another conversation id." +
+		" Every answer, even one needing no tool, is that call: text you write outside it never reaches the person." +
 		inboxGuidance +
 		" Do not call conversations_create or conversations_list from this thread; conversation discovery belongs to main." +
 		" When a clear next step would help, optionally include one concise next-message draft with your final reply using components=[{app:conversations,name:reply-suggestions,props:{items:[{id:next,text:USER_MESSAGE}]}}]. It is a suggestion for the user to accept/edit/send, not an instruction to execute or a pending question. Omit it for routine exchanges. Do not send a separate message/tool call to suggest a follow-up. " +

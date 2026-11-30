@@ -1,6 +1,6 @@
 {
   "name": "@apteva/conversations",
-  "version": "0.39.3",
+  "version": "0.39.4",
   "type": "module",
   "description": "App-owned Conversations client and shared React surfaces",
   "exports": {

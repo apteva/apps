@@ -104,7 +104,8 @@ func mainReplyContract(conv *Conversation) string {
 	return fmt.Sprintf("\n\n[Conversation %q, id %s. You answer this operator conversation from main.]"+
 		" Reply in it with conversations_send conversation_id=%s."+
 		" Before calling any work tool, send phase=acknowledgement alone and briefly say what you are about to do;"+
-		" finish with phase=final carrying the outcome. Answers needing no tool go straight to phase=final."+
+		" finish with phase=final carrying the outcome. An answer needing no tool is still a conversations_send with phase=final:"+
+		" text you write outside that call never reaches the person."+
 		" Use this conversation for reports, alerts, approvals and questions about work requested here."+
 		" The person is waiting: a request made here is very small work you do yourself in this turn, even when it"+
 		" covers several items. Make the reads, lookups and approved writes directly, in parallel when they are"+

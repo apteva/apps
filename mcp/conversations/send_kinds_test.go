@@ -269,3 +269,31 @@ func TestUnpromptedPostsAreCardsEverywhere(t *testing.T) {
 		}
 	}
 }
+
+// Prod Personal Agent (2026-11-30) answered "how many todos today?" in plain
+// assistant text and called only pace, so nothing reached the chat. The skill,
+// main's reply rule and the chat-thread directive all say that an answer needing
+// no tool is still a conversations_send.
+func TestAnswersNeedingNoToolAreStillSends(t *testing.T) {
+	skill, err := os.ReadFile("skills/using-conversations.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Every answer is a `conversations_send` call, including a quick follow-up",
+		"do not write the answer\nas plain text and end the turn with only `pace`",
+		"A recap\nyou write for yourself after sending is not an answer",
+	} {
+		if !strings.Contains(string(skill), want) {
+			t.Errorf("skill missing %q", want)
+		}
+	}
+	conv := &Conversation{ID: "conv-1", Title: "Tasks", Origin: "web"}
+	if got := mainReplyContract(conv); !strings.Contains(got, "An answer needing no tool is still a conversations_send with phase=final") ||
+		!strings.Contains(got, "text you write outside that call never reaches the person") {
+		t.Errorf("main reply rule lacks the no-tool answer rule: %q", got)
+	}
+	if got := conversationThreadDirective(conv); !strings.Contains(got, "Every answer, even one needing no tool, is that call") {
+		t.Errorf("chat-thread directive lacks the no-tool answer rule")
+	}
+}
