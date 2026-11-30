@@ -520,7 +520,7 @@ func (b *nativeBackend) inspect(d nativeRecord, inst *Instance, policy ...*nativ
 		out.Process, _ = nativeProcessFromObservation(obs.Process)
 	}
 	out.ProcessResources = obs.ProcessResources
-	out.StateBytes, out.StateEntries, out.StateAvailableBytes = obs.StateBytes, obs.StateEntries, obs.StateAvailableBytes
+	out.StateBytes, out.StateEntries, out.StateAvailableBytes = obs.StateBytes, obs.StateEntries, b.withCacheSpace(obs.StateAvailableBytes)
 	out.SnapshotSHA256 = d.Execution.SnapshotSHA256
 	if e != nil || d.Restore != nil && (!d.Restore.Completed || d.Execution.SnapshotSHA256 != d.Restore.SHA256) {
 		b.invalidateRestore(d)

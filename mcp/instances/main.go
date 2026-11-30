@@ -42,7 +42,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: instances
 display_name: Instances
-version: 0.20.0
+version: 0.21.0
 description: |
   Compute-host inventory for Apteva. Manages local machine + VPS
   instances through a generic provider binding. Compatible provider
@@ -88,12 +88,17 @@ config_schema:
     label: Native snapshot archive limit (bytes)
     type: text
     default: "8589934592"
-    description: "Maximum compressed archive size. Default 8 GiB; hard maximum 16 GiB (17179869184 bytes). Applies after app restart."
+    description: "Maximum compressed archive size. Default 8 GiB; hard maximum 1 TiB (1099511627776 bytes). Raise native_snapshot_max_state_bytes too. Applies after app restart."
   - name: native_snapshot_max_state_bytes
     label: Native snapshot expanded-state limit (bytes)
     type: text
     default: "8589934592"
-    description: "Maximum cumulative file content and individual file size. Default 8 GiB; hard maximum 16 GiB. Tar metadata has a separate bounded allowance."
+    description: "Maximum cumulative file content and individual file size. Default 8 GiB; hard maximum 1 TiB. Raise native_snapshot_max_archive_bytes too. Tar metadata has a separate bounded allowance."
+  - name: native_snapshot_max_entries
+    label: Native snapshot file limit
+    type: text
+    default: "100000"
+    description: "Maximum files and directories in a moved app's data. Default 100000; maximum 1000000. Applies after app restart."
   - name: native_snapshot_timeout_seconds
     label: Native snapshot operation timeout (seconds)
     type: text
@@ -283,7 +288,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: instances/v0.20.0
+    ref: instances/v0.21.0
     entry: mcp/instances
   port: 8080
   health_check: /health

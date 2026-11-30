@@ -41,12 +41,88 @@ func TestNativeSnapshotLimitConfiguration(t *testing.T) {
 	if limits["max_archive_bytes"] != l.ArchiveBytes || limits["max_expanded_bytes"] != l.StateBytes || limits["max_file_bytes"] != l.StateBytes || limits["hard_max_bytes"] != nativeStateHardLimit {
 		t.Fatal(limits)
 	}
-	for _, raw := range []string{"", "-1", "0", "17179869185", "9223372036854775807", "NaN"} {
+	for _, raw := range []string{"", "-1", "0", "1099511627777", "9223372036854775807", "NaN"} {
 		t.Setenv("APTEVA_NATIVE_SNAPSHOT_MAX_STATE_BYTES", raw)
 		if _, _, e = loadNativeSnapshotLimits(); e == nil {
 			t.Fatalf("accepted limit %q", raw)
 		}
 	}
+}
+
+// Change 1 of the large-data move spec: 20+ GB states and more files are
+// allowed when an operator raises the limits, up to the Server's ceilings.
+func TestNativeSnapshotLimitsRaiseToServerCeiling(t *testing.T) {
+	for _, name := range []string{"APTEVA_NATIVE_SNAPSHOT_MAX_ARCHIVE_BYTES", "APTEVA_NATIVE_SNAPSHOT_MAX_STATE_BYTES", "APTEVA_NATIVE_SNAPSHOT_TIMEOUT_SECONDS", "APTEVA_NATIVE_SNAPSHOT_MAX_ENTRIES"} {
+		t.Setenv(name, "")
+		os.Unsetenv(name)
+	}
+	if l, _, e := loadNativeSnapshotLimits(); e != nil || nativeEntryLimit(l) != 100000 {
+		t.Fatalf("default entries: %+v %v", l, e)
+	}
+	config := sdk.Config{"native_snapshot_max_state_bytes": "34359738368", "native_snapshot_max_archive_bytes": "34359738368", "native_snapshot_max_entries": "500000"}
+	l, timeout, e := loadNativeSnapshotLimits(config)
+	if e != nil || l.StateBytes != 32<<30 || l.ArchiveBytes != 32<<30 || nativeEntryLimit(l) != 500000 {
+		t.Fatalf("raised limits: %+v %v", l, e)
+	}
+	caps := nativeCapabilitiesFor(l, timeout).(map[string]any)
+	policy := caps["state_transfer"].(nativeStatePolicy)
+	limits := caps["snapshot_limits"].(map[string]any)
+	if policy.MaxExpandedBytes != 32<<30 || policy.MaxArchiveBytes != 32<<30 || policy.MaxEntries != 500000 || limits["max_entries"] != int64(500000) || limits["hard_max_bytes"] != int64(1<<40) {
+		t.Fatalf("advertised: %+v %v", policy, limits)
+	}
+	t.Setenv("APTEVA_NATIVE_SNAPSHOT_MAX_STATE_BYTES", "1099511627776")
+	if l, _, e = loadNativeSnapshotLimits(); e != nil || l.StateBytes != 1<<40 {
+		t.Fatalf("1 TiB ceiling: %+v %v", l, e)
+	}
+	for _, raw := range []string{"0", "-5", "1000001", "lots"} {
+		t.Setenv("APTEVA_NATIVE_SNAPSHOT_MAX_ENTRIES", raw)
+		if _, _, e = loadNativeSnapshotLimits(); e == nil {
+			t.Fatalf("accepted entries %q", raw)
+		}
+	}
+}
+
+// The Server checks state_available_bytes before it stops the source. It must
+// also cover Instances' own archive cache, not only the machine's disk.
+func TestNativeReportedSpaceIncludesArchiveCache(t *testing.T) {
+	b, _, req := newNativeTest(t)
+	remote := int64(500 << 30)
+	b.stateDiskFree = func(string) (int64, error) { return 20 << 30, nil }
+	if got := b.withCacheSpace(&remote); got == nil || *got != 20<<30-nativeStateReserve {
+		t.Fatalf("cache-limited space = %v", got)
+	}
+	small := int64(1 << 30)
+	if got := b.withCacheSpace(&small); *got != 1<<30 {
+		t.Fatalf("machine-limited space = %d", *got)
+	}
+	if b.withCacheSpace(nil) != nil {
+		t.Fatal("unknown space must stay unknown")
+	}
+	b.stateDiskFree = func(string) (int64, error) { return 0, errors.New("statfs failed") }
+	if got := b.withCacheSpace(&remote); *got != remote {
+		t.Fatalf("cache check failure changed the report: %d", *got)
+	}
+	b.stateDiskFree = func(string) (int64, error) { return 20 << 30, nil }
+	b.transport = largeDiskProbe{b.transport}
+	req.Options = map[string]any{"gateway_url": "https://gateway.test"}
+	_, w := nativeCall(t, b, "inspect-target", req)
+	var target nativeTargetInfo
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &target) != nil {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if target.StateAvailableBytes == nil || *target.StateAvailableBytes != 20<<30-nativeStateReserve {
+		t.Fatalf("inspect-target ignored the archive cache: %v", target.StateAvailableBytes)
+	}
+}
+
+// A target machine with far more free space than Instances' cache.
+type largeDiskProbe struct{ nativeTransport }
+
+func (p largeDiskProbe) Probe(c context.Context, i *Instance, g string) (nativeProbe, error) {
+	probe, e := p.nativeTransport.Probe(c, i, g)
+	free := int64(500 << 30)
+	probe.StateAvailableBytes = &free
+	return probe, e
 }
 
 type nativeSpaceFake struct {

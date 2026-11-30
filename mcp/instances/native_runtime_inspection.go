@@ -371,7 +371,7 @@ func nativeInspectionMetadataScript(measure bool) string {
 		// Live estimates are refreshed at most once/minute. Transfers and stopped
 		// targets request fresh measurements. Unsafe/unreadable data blocks migration
 		// through null metadata without breaking ordinary service health inspection.
-		walk := "set -eu\n" + nativeDataSafe(nativeSnapshotLimits{ArchiveBytes: nativeStateHardLimit, StateBytes: nativeStateHardLimit, MaxEntries: nativeStateMaxEntries}) + `printf '%s %s' "$state_bytes" "$state_entries"`
+		walk := "set -eu\n" + nativeDataSafe(nativeSnapshotLimits{ArchiveBytes: nativeStateHardLimit, StateBytes: nativeStateHardLimit, MaxEntries: nativeStateMaxEntriesCeiling}) + `printf '%s %s' "$state_bytes" "$state_entries"`
 		// A slow tree must not turn a healthy app into an inspection failure.
 		script += `if command -v timeout >/dev/null && metadata=$(data="$data" timeout 2 sh -c ` + quoteShellArg(walk) + ` 2>/dev/null); then
   set -- $metadata;metadata_bytes=$1;metadata_entries=$2

@@ -17,12 +17,19 @@ import (
 )
 
 const nativeDefaultStateLimit int64 = 8 << 30
-const nativeStateHardLimit int64 = 16 << 30
+
+// nativeStateHardLimit matches the Server's own state-transfer ceiling (1 TiB,
+// apps_runtime_transfer_policy.go). The default stays 8 GiB; operators raise it.
+const nativeStateHardLimit int64 = 1 << 40
 
 // Tar headers, padding and bounded path metadata are separate from file content.
 const nativeStateTarOverhead int64 = 128 << 20
 const nativeStateReserve int64 = 256 << 20
 const nativeStateMaxEntries int64 = 100000
+
+// nativeStateMaxEntriesCeiling bounds the configurable entry limit. Restore
+// validation keeps every path in memory, so stay well below the Server's 10M.
+const nativeStateMaxEntriesCeiling int64 = 1000000
 
 type nativeSnapshotLimits struct {
 	ArchiveBytes int64 `json:"max_archive_bytes"`
@@ -61,6 +68,13 @@ func loadNativeSnapshotLimits(configs ...sdk.Config) (nativeSnapshotLimits, time
 			}
 			*value = n
 		}
+	}
+	if raw, ok := lookup("APTEVA_NATIVE_SNAPSHOT_MAX_ENTRIES", "native_snapshot_max_entries"); ok {
+		n, e := strconv.ParseInt(raw, 10, 64)
+		if e != nil || n <= 0 || n > nativeStateMaxEntriesCeiling {
+			return l, 0, fmt.Errorf("native_snapshot_max_entries (APTEVA_NATIVE_SNAPSHOT_MAX_ENTRIES) must be between 1 and %d", nativeStateMaxEntriesCeiling)
+		}
+		l.MaxEntries = n
 	}
 	seconds := int64(7200)
 	if raw, ok := lookup("APTEVA_NATIVE_SNAPSHOT_TIMEOUT_SECONDS", "native_snapshot_timeout_seconds"); ok {
@@ -116,6 +130,33 @@ func nativeRequireSpace(available, needed int64) error {
 		return errNativeDiskSpace
 	}
 	return nil
+}
+
+// withCacheSpace caps a reported state_available_bytes by Instances' own
+// archive cache. The Server checks that figure before it stops the source, so
+// a cache too small for the archive refuses the move while the app still runs.
+func (b *nativeBackend) withCacheSpace(available *int64) *int64 {
+	if available == nil || b.root == "" {
+		return available
+	}
+	var cache int64
+	var e error
+	if b.stateDiskFree != nil {
+		cache, e = b.stateDiskFree(b.root)
+	} else {
+		cache, e = nativeDiskAvailable(b.root)
+	}
+	if e != nil {
+		return available
+	}
+	cache -= nativeStateReserve
+	if cache < 0 {
+		cache = 0
+	}
+	if cache < *available {
+		return &cache
+	}
+	return available
 }
 func (b *nativeBackend) localStateSpace(name string, needed int64) error {
 	var available int64

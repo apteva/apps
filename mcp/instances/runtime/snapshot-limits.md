@@ -18,7 +18,7 @@ Instances publishes Server-compatible `state_transfer` policy plus detailed `sna
     "max_file_bytes": 8589934592,
     "max_entries": 100000,
     "tar_overhead_bytes": 134217728,
-    "hard_max_bytes": 17179869184,
+    "hard_max_bytes": 1099511627776,
     "disk_reserve_bytes": 268435456,
     "timeout_seconds": 7200
   },
@@ -41,9 +41,16 @@ Use the existing app installation settings; values apply when Instances restarts
 
 | Install configuration | Environment override | Default | Hard range |
 | --- | --- | --- | --- |
-| `native_snapshot_max_archive_bytes` | `APTEVA_NATIVE_SNAPSHOT_MAX_ARCHIVE_BYTES` | 8 GiB | 1 byte–16 GiB |
-| `native_snapshot_max_state_bytes` | `APTEVA_NATIVE_SNAPSHOT_MAX_STATE_BYTES` | 8 GiB | 1 byte–16 GiB |
+| `native_snapshot_max_archive_bytes` | `APTEVA_NATIVE_SNAPSHOT_MAX_ARCHIVE_BYTES` | 8 GiB | 1 byte–1 TiB |
+| `native_snapshot_max_state_bytes` | `APTEVA_NATIVE_SNAPSHOT_MAX_STATE_BYTES` | 8 GiB | 1 byte–1 TiB |
+| `native_snapshot_max_entries` | `APTEVA_NATIVE_SNAPSHOT_MAX_ENTRIES` | 100,000 | 1–1,000,000 |
 | `native_snapshot_timeout_seconds` | `APTEVA_NATIVE_SNAPSHOT_TIMEOUT_SECONDS` | 7200 | 60–21600 seconds |
+
+Since 0.21.0 the ceiling is 1 TiB, the Server's own state-transfer maximum (it
+was 16 GiB). To move a larger app, raise both byte limits: the archive is checked
+against `native_snapshot_max_archive_bytes` and the expanded data against
+`native_snapshot_max_state_bytes`. The entry ceiling stays at 1,000,000 because
+restore validation keeps every path in memory.
 
 An explicit environment value takes precedence over install configuration. Empty environment overrides,
 non-integer, zero, negative and out-of-range configured values are rejected at backend
@@ -68,13 +75,19 @@ capability must likewise retain Server's legacy fallback. Old Servers therefore
 remain supported but do not gain large migration support merely by updating this
 app. Server's negotiated policy support must be running and the backend's
 capabilities re-registered/refreshed for large transfers. Instances caps entries
-at 100,000 even when Server supports a larger count. Executable/package limits
+at the configured `native_snapshot_max_entries` (default 100,000, at most
+1,000,000) even when Server supports a larger count. Executable/package limits
 remain independent and unchanged.
 
 Execution `inspect` reports `state_bytes`, `state_entries` and
 `state_available_bytes`. `inspect-target` reports `state_available_bytes` for the
 existing state filesystem or nearest existing ancestor without provisioning any
-resource. Unknown/unsafe/unreadable metadata stays null, never invented zero.
+resource. Both reports are capped by the free space of Instances' own archive
+cache, minus the 256 MiB reserve: the Server checks this figure before it stops
+the source, so a cache too small for the archive refuses the move while the app
+still runs. When Instances and the Server's snapshot cache share a filesystem
+(an app moving off the Server's host), each side's check counts only its own
+archive: leave room for both. Unknown/unsafe/unreadable metadata stays null, never invented zero.
 Running-state size estimates are cached for at most one minute by deployment,
 data directory and target identity; ordinary health polling does not repeatedly
 walk the data tree or open another SSH connection. Negotiated inspection and
