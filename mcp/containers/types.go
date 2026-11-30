@@ -37,14 +37,15 @@ const (
 )
 
 type Workload struct {
-	ID                string            `json:"id"`
-	Name              string            `json:"name"`
-	BlueprintSlug     string            `json:"blueprint_slug"`
-	HostID            int64             `json:"host_id"`
-	InstanceID        int64             `json:"instance_id"`
-	Kind              string            `json:"kind"`
-	Image             string            `json:"image"`
-	Status            string            `json:"status"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	BlueprintSlug     string `json:"blueprint_slug"`
+	HostID            int64  `json:"host_id"`
+	InstanceID        int64  `json:"instance_id"`
+	Kind              string `json:"kind"`
+	Image             string `json:"image"`
+	Status            string `json:"status"`
+	createIdempotency string
 	DesiredStatus     string            `json:"desired_status"`
 	ContainerID       string            `json:"container_id"`
 	ContainerName     string            `json:"container_name"`
@@ -161,6 +162,7 @@ type RunSpec struct {
 	Hardened           bool              `json:"hardened,omitempty"`
 	ReadOnlyRootfs     bool              `json:"read_only_rootfs,omitempty"`
 	PidsLimit          int               `json:"pids_limit,omitempty"`
+	IdempotencyKey     string            `json:"idempotency_key,omitempty"`
 	runtimeWorkloadID  string            `json:"-"`
 }
 
@@ -512,6 +514,7 @@ func fileContentBytes(f FileSpec) ([]byte, error) {
 func sanitizeRunSpecForStorage(spec RunSpec) RunSpec {
 	out := spec
 	out.Env = redactEnvironment(out.Env)
+	out.IdempotencyKey = ""
 	out.Files = append([]FileSpec(nil), out.Files...)
 	for i := range out.Files {
 		out.Files[i].Content = ""

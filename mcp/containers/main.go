@@ -176,14 +176,28 @@ func (a *App) createWorkload(ctx context.Context, appCtx *sdk.AppCtx, db *sql.DB
 }
 
 func (a *App) createOwnedWorkload(ctx context.Context, appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, owner ownerIdentity) (*Workload, error) {
-	w, spec, err := a.prepareOwnedWorkload(appCtx, db, in, owner)
+	a.clearFailedCreates(ctx, appCtx, db, in.Name, owner)
+	w, spec, reused, err := a.prepareCreate(appCtx, db, in, owner)
 	if err != nil {
 		return nil, err
+	}
+	if reused {
+		log.Printf("[containers] mcp create reused workload_id=%s status=%s (same idempotency_key)", w.ID, w.Status)
+		return getWorkload(db, w.ID)
 	}
 	log.Printf("[containers] mcp create start workload_id=%s name=%q image=%q ports=%s volumes=%s",
 		w.ID, spec.Name, spec.Image, describePorts(spec.Ports), describeVolumes(spec.Volumes))
 	if err := a.startWorkloadRuntime(ctx, appCtx, db, w.ID, spec, w.ContainerName, w.NetworkName); err != nil {
 		log.Printf("[containers] mcp create failed workload_id=%s err=%q", w.ID, err.Error())
+		// The caller gets the error now, so the failed record need not hold
+		// the name. Only retire it once nothing is left on the host;
+		// otherwise it stays in error so containers_destroy can finish.
+		var clean *cleanCreateFailure
+		if errors.As(err, &clean) {
+			if retireErr := retireFailedCreate(db, w.ID, err.Error(), clean.removedVolumes); retireErr != nil {
+				log.Printf("[containers] retire failed create workload_id=%s err=%q", w.ID, retireErr.Error())
+			}
+		}
 		return nil, err
 	}
 	log.Printf("[containers] mcp create done workload_id=%s", w.ID)
@@ -195,9 +209,13 @@ func (a *App) queueWorkload(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec) (*Worklo
 	if appCtx != nil {
 		owner.ProjectID = appCtx.CurrentProject()
 	}
-	w, spec, err := a.prepareOwnedWorkload(appCtx, db, in, owner)
+	a.clearFailedCreates(context.Background(), appCtx, db, in.Name, owner)
+	w, spec, reused, err := a.prepareCreate(appCtx, db, in, owner)
 	if err != nil {
 		return nil, err
+	}
+	if reused {
+		return getWorkload(db, w.ID)
 	}
 	log.Printf("[containers] queued workload_id=%s name=%q image=%q container=%q network=%q ports=%s volumes=%s env_keys=%s",
 		w.ID, spec.Name, spec.Image, w.ContainerName, w.NetworkName, describePorts(spec.Ports), describeVolumes(spec.Volumes), describeEnvKeys(spec.Env))
@@ -218,8 +236,98 @@ func (a *App) prepareWorkload(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec) (*Work
 }
 
 func (a *App) prepareOwnedWorkload(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, owner ownerIdentity) (*Workload, RunSpec, error) {
+	w, spec, _, err := a.prepareCreate(appCtx, db, in, owner)
+	return w, spec, err
+}
+
+// cleanCreateFailure marks a create error after which nothing the create
+// made is left on the host, so the record can give up its name.
+type cleanCreateFailure struct {
+	err            error
+	removedVolumes []string
+}
+
+func (e *cleanCreateFailure) Error() string { return e.err.Error() }
+func (e *cleanCreateFailure) Unwrap() error { return e.err }
+
+// clearFailedCreates destroys this owner's failed creates under the same
+// name: records left in error that never got a container. Versions before
+// 0.8.2 kept those records, and with them the name, forever.
+func (a *App) clearFailedCreates(ctx context.Context, appCtx *sdk.AppCtx, db *sql.DB, name string, owner ownerIdentity) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return
+	}
+	rows, err := db.Query(`SELECT id FROM containers_workloads
+		WHERE project_id=? AND owner_app_install_id=? AND name=? AND status=? AND container_id=''`,
+		owner.ProjectID, owner.InstallID, name, StatusError)
+	if err != nil {
+		log.Printf("[containers] find failed creates name=%q err=%q", name, err.Error())
+		return
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		var pending int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM containers_runtime_cleanup WHERE workload_id=?`, id).Scan(&pending); err == nil && pending > 0 {
+			// A late container may still appear; destroy removes it by name
+			// either way, and the cleanup row keeps sweeping.
+			log.Printf("[containers] failed create has pending runtime cleanup workload_id=%s", id)
+		}
+		if err := a.destroyWorkload(ctx, appCtx, db, id, false); err != nil {
+			log.Printf("[containers] clear failed create workload_id=%s err=%q", id, err.Error())
+			continue
+		}
+		log.Printf("[containers] cleared failed create workload_id=%s name=%q", id, name)
+	}
+}
+
+func (a *App) prepareCreate(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, owner ownerIdentity) (*Workload, RunSpec, bool, error) {
 	a.admissionMu.Lock()
 	defer a.admissionMu.Unlock()
+	key := strings.TrimSpace(in.IdempotencyKey)
+	if len(key) > 256 {
+		return nil, in, false, errors.New("idempotency_key must be at most 256 characters")
+	}
+	in.IdempotencyKey = ""
+	if key != "" {
+		existing, err := workloadByIdempotencyKey(db, owner, key)
+		if err != nil {
+			return nil, in, false, err
+		}
+		if existing != nil {
+			name := strings.ToLower(strings.TrimSpace(in.Name))
+			if (name != "" && name != existing.Name) || (strings.TrimSpace(in.Image) != "" && strings.TrimSpace(in.Image) != existing.Image) {
+				return nil, in, false, fmt.Errorf("%w: idempotency_key already used by workload %s (%s, %s)", errConflict, existing.ID, existing.Name, existing.Image)
+			}
+			return existing, in, true, nil
+		}
+	}
+	w, spec, err := a.prepareCreateLocked(appCtx, db, in, owner, key)
+	return w, spec, false, err
+}
+
+func workloadByIdempotencyKey(db *sql.DB, owner ownerIdentity, key string) (*Workload, error) {
+	var id string
+	err := db.QueryRow(`SELECT id FROM containers_workloads
+		WHERE project_id=? AND owner_app_install_id=? AND create_idempotency_key=? AND status!='destroyed'`,
+		owner.ProjectID, owner.InstallID, key).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return getWorkload(db, id)
+}
+
+func (a *App) prepareCreateLocked(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, owner ownerIdentity, idempotencyKey string) (*Workload, RunSpec, error) {
 	var creating, active int
 	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='creating' THEN 1 ELSE 0 END),0) FROM containers_workloads WHERE status!='destroyed'`).Scan(&active, &creating); err != nil {
 		return nil, in, err
@@ -288,6 +396,7 @@ func (a *App) prepareOwnedWorkload(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, o
 		NetworkMode: spec.NetworkMode, EgressAllow: spec.EgressAllow, Tmpfs: spec.Tmpfs,
 		Hardened: spec.Hardened, ReadOnlyRootfs: spec.ReadOnlyRootfs, PidsLimit: spec.PidsLimit,
 		OwnerAppInstallID: owner.InstallID, OwnerAppName: owner.AppName, ProjectID: owner.ProjectID,
+		createIdempotency: idempotencyKey,
 	}
 	if len(spec.Ports) > 0 {
 		remoteHost := ""
@@ -298,6 +407,9 @@ func (a *App) prepareOwnedWorkload(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, o
 	}
 	if err := insertWorkload(db, w, spec.Ports, spec.Volumes); err != nil {
 		log.Printf("[containers] insert workload failed name=%q image=%q err=%q", spec.Name, spec.Image, err.Error())
+		if strings.Contains(strings.ToLower(err.Error()), "unique") {
+			return nil, spec, fmt.Errorf("%w: workload %q already exists for this owner; destroy it or choose another name", errConflict, spec.Name)
+		}
 		return nil, spec, err
 	}
 	log.Printf("[containers] prepared workload_id=%s name=%q image=%q status=%s health_url=%q public_url=%q",
@@ -332,7 +444,7 @@ func (a *App) startWorkloadRuntime(ctx context.Context, appCtx *sdk.AppCtx, db *
 	}
 	backend, err := a.backendForTarget(appCtx, runSpecTargetID(spec))
 	if err != nil {
-		return fail(err)
+		return &cleanCreateFailure{err: fail(err)}
 	}
 	createdNetwork := false
 	createdVolumes := make([]string, 0, len(spec.Volumes))
@@ -345,13 +457,14 @@ func (a *App) startWorkloadRuntime(ctx context.Context, appCtx *sdk.AppCtx, db *
 		}
 		if err := cleanupFailedRuntime(db, id, backend, containerName, runAttempted, networkName, createdNetwork, createdVolumes); err != nil {
 			log.Printf("[containers] runtime cleanup failed workload_id=%s err=%q", id, err.Error())
+			return fail(cause)
 		}
-		return fail(cause)
+		return &cleanCreateFailure{err: fail(cause), removedVolumes: createdVolumes}
 	}
 	log.Printf("[containers] runtime create_network workload_id=%s network=%q", id, networkName)
 	createdNetwork, err = backend.EnsureNetwork(ctx, networkName)
 	if err != nil {
-		return fail(err)
+		return cleanupRuntime(err)
 	}
 	for _, v := range spec.Volumes {
 		log.Printf("[containers] runtime create_volume workload_id=%s volume=%q mount=%q", id, v.DockerVolumeName, v.MountPath)
@@ -1426,6 +1539,7 @@ func runSchema() map[string]any {
 		"hardened":          map[string]any{"type": "boolean", "description": "Drop all Linux capabilities, set no-new-privileges, read-only root filesystem, process cap 256, and require a numeric non-root uid (uid or uid:gid)."},
 		"read_only_rootfs":  map[string]any{"type": "boolean"},
 		"pids_limit":        map[string]any{"type": "integer", "minimum": minPidsLimit, "maximum": maxPidsLimit},
+		"idempotency_key":   map[string]any{"type": "string", "maxLength": 256, "description": "Retry-safe create: a second containers_run with the same key returns the existing workload instead of starting another."},
 	}, []string{"name"})
 }
 
