@@ -2,6 +2,11 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Compact overview widget header (0.27.1)
+
+Project picker beside the title, one-line subtitle, slimmer tabs.
+See `docs-release-0.27.1.md`.
+
 ## Timer waits show as waiting; short rechecks keep their worker (0.27.0)
 
 A timer wait is `waiting`, not `blocked`, and isn't flagged until overdue.
