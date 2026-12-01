@@ -61,7 +61,7 @@ func effectiveItemDate(i ItemData, releases []ReleaseData) string {
 
 // applyEffective presents items and releases with their effective dates. It
 // works on copies the caller is about to return; nothing here is written back.
-func applyEffective(items []Item, releases []Release) {
+func applyEffective(pid string, items []Item, releases []Release) {
 	byItem := map[int64][]ReleaseData{}
 	for _, r := range releases {
 		byItem[r.ItemID] = append(byItem[r.ItemID], r.ReleaseData)
@@ -69,6 +69,8 @@ func applyEffective(items []Item, releases []Release) {
 	dates := map[int64]string{}
 	for n := range items {
 		items[n].EffectivePlannedAt = effectiveItemDate(items[n].ItemData, byItem[items[n].ID])
+		items[n].Media = presentedMedia(items[n].ItemData, pid)
+		items[n].Cover = coverOf(items[n].Media)
 		dates[items[n].ID] = items[n].EffectivePlannedAt
 	}
 	for n := range releases {
@@ -115,7 +117,7 @@ func loadPost(db queryer, pid string, itemID int64) (Item, []Release, error) {
 		return i, nil, e
 	}
 	items := []Item{i}
-	applyEffective(items, releases)
+	applyEffective(pid, items, releases)
 	return items[0], releases, nil
 }
 
@@ -331,9 +333,26 @@ type AttentionEntry struct {
 	Message   string `json:"message"`
 }
 
-var attentionLabels = map[string]string{"failed": "Failed", "needs_approval": "Needs approval", "overdue": "Overdue", "gap": "Nothing planned", "status_behind": "Status behind"}
+var attentionLabels = map[string]string{"failed": "Failed", "needs_approval": "Needs approval", "overdue": "Overdue", "broken_media": "Broken media", "gap": "Nothing planned", "status_behind": "Status behind"}
 
-var attentionOrder = map[string]int{"failed": 0, "needs_approval": 1, "overdue": 2, "gap": 3, "status_behind": 4}
+var attentionOrder = map[string]int{"failed": 0, "needs_approval": 1, "overdue": 2, "broken_media": 3, "gap": 4, "status_behind": 5}
+
+func missingMedia(list []MediaEntry) int {
+	n := 0
+	for _, m := range list {
+		if m.Missing {
+			n++
+		}
+	}
+	return n
+}
+
+func brokenMediaMessage(n int) string {
+	if n == 1 {
+		return "A Storage file is gone"
+	}
+	return fmt.Sprintf("%d Storage files are gone", n)
+}
 
 // attentionOverdueDays bounds "past its date and still planned" so a project
 // with years of history shows what is recent enough to act on.
@@ -414,7 +433,7 @@ func attention(db *sql.DB, pid string, args map[string]any, now time.Time) (any,
 	if e != nil {
 		return nil, e
 	}
-	applyEffective(items, releases)
+	applyEffective(pid, items, releases)
 	byItem := map[int64][]Release{}
 	for _, r := range releases {
 		byItem[r.ItemID] = append(byItem[r.ItemID], r)
@@ -440,11 +459,17 @@ func attention(db *sql.DB, pid string, args map[string]any, now time.Time) (any,
 			}
 			entries = append(entries, AttentionEntry{Kind: "needs_approval", ItemID: i.ID, Title: i.Title, BrandID: i.BrandID, At: i.EffectivePlannedAt, Message: msg})
 		}
+		if n := missingMedia(i.Media); n > 0 {
+			entries = append(entries, AttentionEntry{Kind: "broken_media", ItemID: i.ID, Title: i.Title, BrandID: i.BrandID, At: i.EffectivePlannedAt, Message: brokenMediaMessage(n)})
+		}
 		data := []ReleaseData{}
 		for _, r := range byItem[i.ID] {
 			data = append(data, r.ReleaseData)
 			if !activeRelease(r.ReleaseData) {
 				continue
+			}
+			if n := missingMedia(r.Media); n > 0 {
+				entries = append(entries, AttentionEntry{Kind: "broken_media", ItemID: i.ID, ReleaseID: r.ID, Title: i.Title, BrandID: i.BrandID, Channel: r.Channel, At: r.PlannedAt, Message: brokenMediaMessage(n)})
 			}
 			rAt, rDated := instant(r.PlannedAt)
 			if rDated && !rAt.Before(now) && !rAt.After(gapUntil) {
@@ -508,11 +533,15 @@ type cleanupReport struct {
 	ItemsSettled      map[string]int `json:"items_settled"`
 	ItemIDsSettled    []int64        `json:"item_ids_settled"`
 	UnknownResultKeys map[string]int `json:"unknown_result_keys"`
+	// MediaConverted lists items whose Storage links in attachments become
+	// media entries (0.8.0). Other links stay in attachments.
+	MediaConverted []int64 `json:"media_converted"`
+	MediaLinks     int     `json:"media_links"`
 }
 
 func (a *App) cleanup(ctx *sdk.AppCtx, pid string, apply bool) (cleanupReport, error) {
 	db := ctx.AppDB()
-	report := cleanupReport{Applied: apply, ReleasesFollowing: []int64{}, ItemsSettled: map[string]int{}, ItemIDsSettled: []int64{}, UnknownResultKeys: map[string]int{}}
+	report := cleanupReport{Applied: apply, ReleasesFollowing: []int64{}, ItemsSettled: map[string]int{}, ItemIDsSettled: []int64{}, UnknownResultKeys: map[string]int{}, MediaConverted: []int64{}}
 	s, e := getSettings(db, pid)
 	if e != nil {
 		return report, e
@@ -572,6 +601,10 @@ func (a *App) cleanup(ctx *sdk.AppCtx, pid string, apply bool) (cleanupReport, e
 			rows.Close()
 			return report, e
 		}
+		if n := len(storageAttachments(i, pid)); n > 0 {
+			report.MediaConverted = append(report.MediaConverted, id)
+			report.MediaLinks += n
+		}
 		if target := settleTarget(i, byItem[id], s); target != "" {
 			report.ItemsSettled[target]++
 			report.ItemIDsSettled = append(report.ItemIDsSettled, id)
@@ -592,6 +625,11 @@ func (a *App) cleanup(ctx *sdk.AppCtx, pid string, apply bool) (cleanupReport, e
 	}
 	for _, id := range settle {
 		if _, _, e := a.settleItem(ctx, pid, id); e != nil {
+			return report, fmt.Errorf("item %d: %w", id, e)
+		}
+	}
+	for _, id := range report.MediaConverted {
+		if e := a.convertAttachments(ctx, pid, id); e != nil {
 			return report, fmt.Errorf("item %d: %w", id, e)
 		}
 	}

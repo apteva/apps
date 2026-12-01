@@ -29,7 +29,7 @@ func integrations(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, invalid("unknown brand in this project")
 	}
 	if app == "" {
-		return map[string]any{"social": boundApp(ctx, "social") == nil, "campaigns": boundApp(ctx, "campaigns") == nil}, nil
+		return map[string]any{"social": boundApp(ctx, "social") == nil, "campaigns": boundApp(ctx, "campaigns") == nil, "storage": storageBound(ctx)}, nil
 	}
 	if e := boundApp(ctx, app); e != nil {
 		return nil, e

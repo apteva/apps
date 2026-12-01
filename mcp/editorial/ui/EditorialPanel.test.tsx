@@ -157,14 +157,23 @@ test("release tones", () => {
   expect(releaseTone("planned")).toBe("neutral");
 });
 
-const mountPanel = async (items: unknown[], releases: unknown[]) => {
+type MountOptions = { brands?: unknown[]; storage?: boolean; files?: unknown[] };
+const mountPanel = async (items: unknown[], releases: unknown[], opts: MountOptions = {}) => {
   const calls: { url: string; method: string; body?: string }[] = [];
   globalThis.fetch = (async (url: string, init?: RequestInit) => {
     const u = String(url);
     calls.push({ url: u, method: init?.method || "GET", body: init?.body as string | undefined });
     const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
+    if (u.startsWith("/api/apps/storage/files?")) return json({ files: opts.files || [] });
+    if (u.includes("/integrations"))
+      return json({ social: false, campaigns: false, storage: !!opts.storage });
+    if (u.includes("/media/refresh")) return json({ checked: 1, missing: 0, updated: 0 });
     if (u.includes("/settings"))
-      return json({ brands: [], statuses: ["draft", "published"], formats: ["article"], channels: ["Facebook", "TikTok"], revision: 1 });
+      return json({ brands: opts.brands || [], statuses: ["draft", "published"], formats: ["article"], channels: ["Facebook", "TikTok"], revision: 1 });
+    if (init?.method === "PATCH" && /\/items\/\d+/.test(u)) {
+      const body = JSON.parse(String(init.body));
+      return json({ ...(items[0] as object), ...body.patch, revision: 2, hints: ["Add alt text to the cover."] });
+    }
     if (u.includes("/items?")) return json({ items, releases, total: items.length });
     const detail = u.match(/\/items\/(\d+)/);
     if (detail)
@@ -239,7 +248,7 @@ test("Channels tab lists releases and records a publish", async () => {
   await click(buttons("List")[0]);
   await click(document.querySelector("button.record-title")!);
   const tabs = [...document.querySelectorAll('nav[aria-label="Content sections"] button')].map((b) => b.textContent);
-  expect(tabs).toEqual(["Post", "Channels (2)", "History"]);
+  expect(tabs).toEqual(["Post", "Channels (2)", "Media", "History"]);
   expect(document.querySelector(".more-details summary")!.textContent).toBe("More details");
   await click(buttons("Channels")[0]);
   const lines = [...document.querySelectorAll(".channel-line")];
@@ -283,4 +292,146 @@ test("release editor shows readable results and follows the post date", async ()
   expect(body.patch.planned_at).toBe("");
   // Results are untouched unless metrics change.
   expect("results" in body.patch).toBe(false);
+});
+
+const typeInto = async (el: Element, value: string) => {
+  await act(async () => {
+    el.dispatchEvent(new window.Event("focusin", { bubbles: true }) as unknown as Event);
+    let proto = Object.getPrototypeOf(el);
+    while (proto && !Object.getOwnPropertyDescriptor(proto, "value")) proto = Object.getPrototypeOf(proto);
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(el, value);
+    el.dispatchEvent(new window.Event("input", { bubbles: true }) as unknown as Event);
+    // happy-dom lacks document.oninput, so React watches keyup instead.
+    el.dispatchEvent(new window.Event("keyup", { bubbles: true }) as unknown as Event);
+    await new Promise((r) => setTimeout(r, 0));
+  });
+};
+const openFirst = async () => {
+  await click(buttons("List")[0]);
+  await click(document.querySelector("button.record-title")!);
+};
+
+test("Media tab without Storage offers links only and saves them", async () => {
+  const calls = await mountPanel([item({ id: 1, title: "Launch post", media: [] })], []);
+  await openFirst();
+  await click(buttons("Media")[0]);
+  expect(buttons("Add link")).toHaveLength(1);
+  expect(buttons("Pick from Storage")).toHaveLength(0);
+  expect(buttons("Upload")).toHaveLength(0);
+  expect(document.querySelector(".ed-storage-hint")!.textContent).toContain("Bind Storage");
+  await click(buttons("Add link")[0]);
+  await typeInto(document.querySelector('input[aria-label="Media link"]')!, "https://cdn.test/cover.jpg");
+  const add = buttons("Add").find((b) => b.textContent === "Add")!;
+  await click(add);
+  expect(document.querySelectorAll(".ed-media-tile")).toHaveLength(1);
+  await click(buttons("Set as cover")[0]);
+  expect(document.querySelector(".ed-cover-tag")!.textContent).toBe("Cover");
+  await click(buttons("Save content")[0]);
+  const patch = calls.find((c) => c.method === "PATCH" && c.url.includes("/items/1"));
+  expect(JSON.parse(patch!.body!).patch.media).toEqual([
+    { url: "https://cdn.test/cover.jpg", role: "cover", kind: "image" },
+  ]);
+  // Write-response hints show quietly.
+  expect(document.querySelector(".ed-hints")!.textContent).toContain("alt text");
+});
+
+test("Media tab with Storage shows the picker, upload, refresh and missing files", async () => {
+  const calls = await mountPanel(
+    [
+      item({
+        id: 1,
+        title: "Launch post",
+        media: [
+          { storage_file_id: 5, role: "cover", name: "hero.png", mime: "image/png" },
+          { storage_file_id: 6, name: "gone.mp4", mime: "video/mp4", missing: true },
+          { url: "https://iframe.mediadelivery.net/embed/1/abc", kind: "video" },
+        ],
+      }),
+    ],
+    [],
+    { storage: true, files: [{ id: 7, name: "extra.jpg", content_type: "image/jpeg", size_bytes: 2048 }] },
+  );
+  await openFirst();
+  await click(buttons("Media")[0]);
+  expect(buttons("Upload")).toHaveLength(1);
+  expect(document.querySelector(".ed-storage-hint")).toBeNull();
+  const tiles = [...document.querySelectorAll(".ed-media-tile")];
+  expect(tiles[0].classList.contains("cover")).toBe(true);
+  expect(tiles[0].querySelector("img")!.getAttribute("src")).toBe("/api/apps/storage/files/5/content?project_id=p1");
+  expect(tiles[1].textContent).toContain("File no longer in Storage");
+  expect(tiles[2].querySelector(".ed-thumb-embed")!.textContent).toContain("Bunny Stream");
+  await click(buttons("Refresh").find((b) => b.closest(".ed-media"))!);
+  expect(calls.some((c) => c.method === "POST" && c.url.includes("/items/1/media/refresh"))).toBe(true);
+  await click(buttons("Pick from Storage")[0]);
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 10));
+  });
+  const picked = document.querySelector(".ed-picker-tile")!;
+  expect(picked.textContent).toContain("extra.jpg");
+  await click(picked);
+  await click(buttons("Add 1")[0]);
+  expect(document.querySelectorAll(".ed-media-tile")).toHaveLength(4);
+  expect(calls.some((c) => c.url.startsWith("/api/apps/storage/files?") && c.url.includes("project_id=p1"))).toBe(true);
+});
+
+test("covers and brand colours show on board, list and calendar", async () => {
+  const today = new Date();
+  const planned = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-15`;
+  await mountPanel(
+    [
+      item({
+        id: 1,
+        title: "Covered post",
+        brand_id: "b1",
+        planned_at: planned,
+        media: [{ storage_file_id: 5, role: "cover", mime: "image/png" }],
+        cover: { storage_file_id: 5, role: "cover", mime: "image/png" },
+      }),
+      item({ id: 2, title: "Plain post" }),
+    ],
+    [],
+    { brands: [{ id: "b1", name: "Acme", color: "#ff0000", logo_url: "", logo_storage_file_id: 9, social_account_ids: [], campaign_ids: [] }] },
+  );
+  const event = [...document.querySelectorAll(".event")].find((e) => e.textContent?.includes("Covered post"))!;
+  expect(event.getAttribute("style")).toContain("border-left-color");
+  expect(event.querySelector(".ed-media-mark")).not.toBeNull();
+  await click(buttons("Board")[0]);
+  const cards = [...document.querySelectorAll(".content-card")];
+  const covered = cards.find((c) => c.textContent?.includes("Covered post"))!;
+  const plain = cards.find((c) => c.textContent?.includes("Plain post"))!;
+  expect(covered.querySelector(".ed-card-cover img")!.getAttribute("src")).toContain("/files/5/content");
+  expect(covered.getAttribute("style")).toContain("border-top");
+  expect(plain.querySelector(".ed-card-cover")).toBeNull();
+  // The brand logo comes from Storage when set.
+  expect([...covered.querySelectorAll("img")].some((i) => i.getAttribute("src")?.includes("/files/9/content"))).toBe(true);
+  await click(buttons("List")[0]);
+  const heads = [...document.querySelectorAll("th")].map((h) => h.textContent);
+  expect(heads.slice(0, 3)).toEqual(["", "Content", "Brand"]);
+  const rows = [...document.querySelectorAll("tbody tr")];
+  expect(rows[0].querySelector(".ed-list-thumb img")).not.toBeNull();
+  expect(rows[1].querySelector(".ed-list-thumb.empty")).not.toBeNull();
+  expect(rows[0].querySelector(".ed-brand-dot")!.getAttribute("style")).toContain("background");
+});
+
+test("channels use the post media unless they pick their own", async () => {
+  const calls = await mountPanel(
+    [item({ id: 1, title: "Launch post", media: [{ url: "https://cdn.test/a.jpg", kind: "image" }] })],
+    [release({ id: 10 }), release({ id: 11, channel: "TikTok", media: [{ url: "https://cdn.test/b.mp4", kind: "video" }] })],
+  );
+  await openFirst();
+  await click(buttons("Channels")[0]);
+  const lines = [...document.querySelectorAll(".channel-line")];
+  expect(lines[0].textContent).toContain("post media");
+  expect(lines[1].textContent).toContain("1 file");
+  await click(buttons("Edit")[0]);
+  const radios = [...document.querySelectorAll('input[type="radio"]')] as unknown as HTMLInputElement[];
+  expect(radios[0].checked).toBe(true);
+  await click(buttons("Save channel")[0]);
+  let patch = calls.filter((c) => c.method === "PATCH" && c.url.includes("/releases/10")).pop();
+  expect(JSON.parse(patch!.body!).patch.media).toEqual([]);
+  await click(radios[1]);
+  await click(document.querySelector(".ed-from-post .ed-picker-tile")!);
+  await click(buttons("Save channel")[0]);
+  patch = calls.filter((c) => c.method === "PATCH" && c.url.includes("/releases/10")).pop();
+  expect(JSON.parse(patch!.body!).patch.media).toEqual([{ url: "https://cdn.test/a.jpg", role: "asset", kind: "image" }]);
 });

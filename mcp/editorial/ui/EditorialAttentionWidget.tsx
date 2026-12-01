@@ -10,7 +10,7 @@ type Props = {
 };
 
 export type AttentionEntry = {
-  kind: "failed" | "needs_approval" | "overdue" | "gap" | "status_behind";
+  kind: "failed" | "needs_approval" | "overdue" | "broken_media" | "gap" | "status_behind";
   label: string;
   item_id?: number;
   release_id?: number;
@@ -21,7 +21,16 @@ export type AttentionEntry = {
   message: string;
 };
 
-type Brand = { id: string; name: string; color: string };
+type Brand = { id: string; name: string; color: string; logo_url?: string; logo_storage_file_id?: number };
+
+// brandLogo is a brand's logo source: its Storage file when set, else its link.
+export const brandLogo = (brand: Brand | undefined, projectId: string): string => {
+  if (!brand) return "";
+  if (brand.logo_storage_file_id && projectId) {
+    return `/api/apps/storage/files/${brand.logo_storage_file_id}/content?project_id=${encodeURIComponent(projectId)}`;
+  }
+  return brand.logo_url || "";
+};
 
 const PANEL = "/apps/editorial/page";
 
@@ -31,7 +40,7 @@ const setting = <T,>(settings: Record<string, unknown> | undefined, key: string,
 };
 
 const tone: Record<string, string> = {
-  failed: "error", needs_approval: "warn", overdue: "warn", gap: "info", status_behind: "muted",
+  failed: "error", needs_approval: "warn", overdue: "warn", broken_media: "warn", gap: "info", status_behind: "muted",
 };
 
 export const whenLabel = (value?: string, now = new Date()) => {
@@ -64,7 +73,8 @@ const css = `
 .ea-widget li + li{border-top:1px solid var(--color-border,#303030)}
 .ea-widget .ea-row{display:grid;grid-template-columns:3px minmax(0,1fr);gap:9px;padding:8px 14px}
 .ea-widget .ea-row:hover{background:var(--color-bg-hover,#1e1e1e)}
-.ea-widget .ea-mark{width:3px;border-radius:2px;background:var(--ea-tone)}
+.ea-widget .ea-mark{width:3px;border-radius:2px;background:var(--ea-brand,var(--ea-tone))}
+.ea-widget .ea-logo{width:16px;height:16px;border-radius:3px;object-fit:cover;flex:none;align-self:center}
 .ea-widget .ea-line{display:flex;align-items:baseline;gap:8px;min-width:0}
 .ea-widget .ea-title{font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .ea-widget .ea-when{margin-left:auto;font-size:10px;color:var(--color-text-muted,#999);white-space:nowrap}
@@ -75,9 +85,9 @@ const css = `
 .ea-widget .ea-more{padding:7px 14px;font-size:10px;color:var(--color-text-muted,#999);border-top:1px solid var(--color-border,#303030)}
 `;
 
-const ORDER: AttentionEntry["kind"][] = ["failed", "needs_approval", "overdue", "gap", "status_behind"];
+const ORDER: AttentionEntry["kind"][] = ["failed", "needs_approval", "overdue", "broken_media", "gap", "status_behind"];
 const COUNT_LABEL: Record<string, string> = {
-  failed: "failed", needs_approval: "need approval", overdue: "overdue", gap: "gaps", status_behind: "status behind",
+  failed: "failed", needs_approval: "need approval", overdue: "overdue", broken_media: "broken media", gap: "gaps", status_behind: "status behind",
 };
 
 export default function EditorialAttentionWidget(props: Props) {
@@ -132,7 +142,8 @@ export default function EditorialAttentionWidget(props: Props) {
     };
   }, [props.appName, props.projectId, props.installId, props.eventRevision, brandId, approvalHours, gapDays]);
 
-  const brandName = (id: string) => brands.find((b) => b.id === id)?.name || "";
+  const brandOf = (id: string) => brands.find((b) => b.id === id);
+  const brandName = (id: string) => brandOf(id)?.name || "";
   const shown = entries.slice(0, limit);
   const kinds = ORDER.filter((k) => counts[k]);
 
@@ -165,10 +176,14 @@ export default function EditorialAttentionWidget(props: Props) {
           {shown.map((e) => (
             <li key={`${e.kind}:${e.release_id || e.item_id || e.brand_id}`}>
               <a className="ea-row" href={PANEL} data-tone={tone[e.kind]}
+                style={brandOf(e.brand_id)?.color ? ({ "--ea-brand": brandOf(e.brand_id)?.color } as Record<string, string>) : undefined}
                 title={[e.label, e.title, e.channel, e.message].filter(Boolean).join(" · ")}>
                 <span className="ea-mark" aria-hidden="true" />
                 <span style={{ minWidth: 0 }}>
                   <span className="ea-line">
+                    {e.kind === "gap" && brandLogo(brandOf(e.brand_id), props.projectId || "") && (
+                      <img className="ea-logo" src={brandLogo(brandOf(e.brand_id), props.projectId || "")} alt="" loading="lazy" />
+                    )}
                     <span className="ea-title">{e.title || "Untitled"}</span>
                     {e.at && <span className="ea-when">{whenLabel(e.at)}</span>}
                   </span>
