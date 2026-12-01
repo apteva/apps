@@ -727,3 +727,23 @@ The TS test hides the call from the transcript.
 Scenario 36 starts two chats without a title. Main answers the first ("a long weekend in Lisbon…") and a chat thread the second ("renovating my kitchen… wall tiles"). Each must be named by the agent, within a minute of its reply, with a short name containing its topic word. Then the person renames the second "My kitchen" and asks about houseplants; the name must stay "My kitchen".
 
 Sonnet runs through the Claude subscription recipe above, on a copy with `model_override: {provider: claude-subscription, model: sonnet}`.
+
+## Helpers never start helpers (0.42.1)
+
+```sh
+GOWORK=off go test -run 'TestManifest|TestHelperRules|TestScenarioCatalog' .
+GOWORK=off apteva test --tier 3 --provider openai-codex --model gpt-6.2-sol scenarios/33-helpers-announced.yaml scenarios/28-main-does-requested-work.yaml scenarios/37-chat-thread-does-requested-work.yaml
+GOWORK=off apteva test --tier 3 --provider opencode-go --model kimi-k3.1-pro scenarios/33-helpers-announced.yaml scenarios/28-main-does-requested-work.yaml scenarios/37-chat-thread-does-requested-work.yaml
+```
+
+Scenario 37 is scenario 28 for a conversation thread. Main answers a first chat, and the second chat gets its own chat thread. It is asked to read three todo lists, name the sales pitches and close both "Failed payments" todos. The driver fails if main sends the answer, if a pitch is missing or if the wrong todos are closed. The YAML fails if any thread calls `spawn`.
+
+Results on 2026-11-30 against Conversations 0.42.1:
+
+| Scenario | gpt-6.2-sol | kimi-k3.1-pro | Sonnet (Claude subscription) |
+|---|---|---|---|
+| 33 helpers announced | pass, 254 s, 2 helpers | pass, 227 s, 2 helpers | behaviour pass, budget fail |
+| 28 main does the work | pass, 51 s, no spawn | pass, 41 s, no spawn | pass, 21 s, no spawn |
+| 37 chat thread does the work | pass, 39 s, no spawn | pass, 68 s, no spawn | pass, 26 s, no spawn |
+
+In scenario 33 on Sonnet the driver passed: two titled helpers were announced first, and neither started a helper. The run used 2.47M input tokens against the 1.2M budget. 2.33M of those were cache reads, because each Claude call resends the Claude Code system prompt, and each watcher ran 21–24 checks over its three minutes.

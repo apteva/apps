@@ -95,6 +95,8 @@ export type ChatTimelineItem =
   | { kind: "message"; key: string; ts: number; endTs: number; message: ChatMessageRow; compactBefore: boolean }
   | { kind: "tool"; key: string; ts: number; endTs: number; tool: ToolActivity }
   | { kind: "toolGroup"; key: string; ts: number; endTs: number; tools: ToolActivity[]; parallel: boolean; heading?: TimelineHeading }
+  /** An open heading none of whose calls has arrived yet. */
+  | { kind: "heading"; key: string; ts: number; endTs: number; heading: TimelineHeading }
   | { kind: "day"; key: string; ts: number }
   | { kind: "time"; key: string; ts: number };
 
@@ -117,17 +119,48 @@ function toolsOverlap(tools: ToolActivity[]): boolean {
   return false;
 }
 
+function headingOpen(heading: TimelineHeading): boolean {
+  return heading.finishedAt === undefined && heading.status !== "done" && heading.status !== "failed";
+}
+
+// A model can write a heading and then spend a long time writing the calls
+// under it: some providers send a response's calls only once it ends. The
+// newest open heading of a thread with no calls yet stands as its own row
+// until they arrive; the caller says which headings still have a live response.
+function unclaimedOpenHeadings(tools: ToolActivity[], headings: TimelineHeading[], visible: (heading: TimelineHeading) => boolean): TimelineHeading[] {
+  const claimed = new Set<string>();
+  for (const tool of tools) {
+    const heading = headingForTool(tool, headings);
+    if (heading) claimed.add(heading.id);
+  }
+  const newest = new Map<string, TimelineHeading>();
+  for (const heading of headings) {
+    if (claimed.has(heading.id) || !headingOpen(heading) || !visible(heading)) continue;
+    const key = `${heading.agentId}\u0000${heading.threadId}`;
+    const current = newest.get(key);
+    // The title read from the stream and the stored heading are one heading.
+    const same = current && current.title === heading.title && current.live !== heading.live;
+    if (!current || (same ? !heading.live : heading.startedAt > current.startedAt)) newest.set(key, heading);
+  }
+  return [...newest.values()];
+}
+
 export function buildChatTimeline(
   messages: ChatMessageRow[],
   tools: Iterable<ToolActivity>,
   now = Date.now(),
   streams: TimelineStream[] = [],
   headings: TimelineHeading[] = [],
+  options: { openHeadingVisible?: (heading: TimelineHeading) => boolean } = {},
 ): ChatTimelineItem[] {
   type RawItem =
     | { kind: "stream"; ts: number; stream: TimelineStream }
     | { kind: "message"; ts: number; message: ChatMessageRow }
-    | { kind: "tool"; ts: number; tool: ToolActivity };
+    | { kind: "tool"; ts: number; tool: ToolActivity }
+    | { kind: "heading"; ts: number; heading: TimelineHeading };
+  const toolList = [...tools];
+  const openHeadings = options.openHeadingVisible && headings.length
+    ? unclaimedOpenHeadings(toolList, headings, options.openHeadingVisible) : [];
   // A released queued message is shown just after the message that was last
   // when it reached the agent (placed_after), not when it was typed: the
   // reply it waited behind was saved later. Anchors may be placed too. Rows
@@ -146,7 +179,8 @@ export function buildChatTimeline(
       ts: messageTime(message),
       message,
     })),
-    ...[...tools].map((tool) => ({ kind: "tool" as const, ts: tool.startedAt, tool })),
+    ...toolList.map((tool) => ({ kind: "tool" as const, ts: tool.startedAt, tool })),
+    ...openHeadings.map((heading) => ({ kind: "heading" as const, ts: heading.startedAt, heading })),
   ];
   raw.sort((a, b) => {
     if (a.ts !== b.ts) return a.ts - b.ts;
@@ -176,6 +210,11 @@ export function buildChatTimeline(
   };
 
   for (const item of raw) {
+    if (item.kind === "heading") {
+      flushTools();
+      content.push({kind:"heading", key:`open-heading:${item.heading.id}`, ts:item.ts, endTs:item.ts, heading:item.heading});
+      continue;
+    }
     if (item.kind === "stream") {
       flushTools();
       content.push({kind:"stream", key:`stream:${item.stream.id}`, ts:item.ts, endTs:item.ts, stream:item.stream});

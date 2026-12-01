@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.42.2 — 2026-12-01
+
+An agent's heading now shows as soon as the agent writes it, before any of its calls arrive. In a Content Sites conversation on prod, Codex wrote "Closing 33 approved CRM email threads" and then spent 29 seconds on the 33 calls under it. Codex sends a response's tool calls only when the whole response ends, for every model and transport tested. So the conversation showed a bare Thinking row until all 33 calls landed at once.
+
+- An open heading with no calls yet is its own row: the heading, the thinking dots and how long it has been open. It replaces the Thinking row. When the first call arrives, the row becomes the usual heading over its calls.
+- This works the same for every model. Models that stream their calls, such as Claude, show it until the first call starts being written.
+- The row shows only while the agent's response is still running, and only the newest open heading of a thread. A heading the agent left open without calls never stays on screen.
+
 ## 0.42.1 — 2026-11-30
 
 The skill now has its own "Helpers never start helpers" section. Before, the rule was one sentence inside the guidance for conversation requests.

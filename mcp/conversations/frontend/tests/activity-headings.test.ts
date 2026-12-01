@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { buildChatTimeline, groupToolsByReason, headingForTool, isVisibleChatTool, type TimelineHeading, type ToolActivity } from "../src/toolActivityModel";
 import { toChatToolActivity, toTimelineHeading } from "../src/toolActivityAdapter";
+import { responseWaitingToolGroup } from "../src/responseActivity";
 
 const call = (id: string, startedAt: number, extra: Partial<ToolActivity> = {}): ToolActivity => ({
   id, callId: id, agentId: 41, threadId: "chat-1", name: "todo_update", reason: "Moving to today", state: "done", startedAt, finishedAt: startedAt + 50, ...extra,
@@ -107,4 +108,60 @@ test("stored rows map to timeline calls and headings", () => {
   const h = toTimelineHeading({id: 3, chat_id: "chat-1", agent_id: 41, thread_id: "chat-1", call_id: "act", request_id: "req-1", title: "Rescheduling", result: "Rescheduled", status: "done", started_at: new Date(900).toISOString(), ended_at: new Date(2000).toISOString(), revision: 2});
   expect(h).toMatchObject({id: "heading-3", requestId: "req-1", title: "Rescheduling", result: "Rescheduled", status: "done", startedAt: 900, finishedAt: 2000});
   expect(toTimelineHeading({...(h as any), id: 4, chat_id: "chat-1", agent_id: 41, thread_id: "chat-1", call_id: "x", request_id: "", title: "T", result: "", status: "running", started_at: new Date(900).toISOString(), ended_at: "", revision: 1}).finishedAt).toBeUndefined();
+});
+
+// Prod 2026-12-01: Codex wrote "Closing 33 approved CRM email threads" and
+// then 29 s of calls it sends only when the response ends. The panel showed
+// a bare Thinking row until all 33 calls landed at once.
+const always = {openHeadingVisible: () => true};
+const openRows = (items: ReturnType<typeof buildChatTimeline>) => items.flatMap(item => item.kind === "heading" ? [item.heading.id] : []);
+
+test("an open heading with no calls yet stands as its own row after earlier calls", () => {
+  const earlier = call("log", 500, {requestId: "req-0", name: "crm_contacts_log_activity"});
+  const items = buildChatTimeline([], [earlier], 10_000, [], [heading({requestId: "req-1"})], always);
+  expect(items.filter(item => item.kind !== "day" && item.kind !== "time").map(item => item.kind)).toEqual(["toolGroup", "heading"]);
+  expect(groups(items)[0]!.heading).toBeUndefined();
+});
+
+test("the heading row gives way to its calls once they arrive, in the earlier calls' row", () => {
+  const earlier = call("log", 500, {requestId: "req-0", name: "crm_contacts_log_activity"});
+  const before = buildChatTimeline([], [earlier], 10_000, [], [heading()], always);
+  const tools = [earlier, call("a", 5000, {requestId: "req-1"}), call("b", 5000, {requestId: "req-1"})];
+  const after = buildChatTimeline([], tools, 10_000, [], [heading()], always);
+  expect(openRows(after)).toEqual([]);
+  expect(groups(after).map(group => [group.key, group.tools.length, group.heading?.id])).toEqual([[groups(before)[0]!.key, 3, "heading-1"]]);
+});
+
+test("an open heading shows only while the caller says its response runs", () => {
+  expect(openRows(buildChatTimeline([], [], 10_000, [], [heading()]))).toEqual([]);
+  expect(openRows(buildChatTimeline([], [], 10_000, [], [heading()], {openHeadingVisible: () => false}))).toEqual([]);
+  expect(openRows(buildChatTimeline([], [], 10_000, [], [heading()], always))).toEqual(["heading-1"]);
+});
+
+test("a closed heading without calls draws nothing", () => {
+  const closed = heading({status: "done", result: "Nothing to do", finishedAt: 2000});
+  expect(openRows(buildChatTimeline([], [], 10_000, [], [closed], always))).toEqual([]);
+});
+
+test("the title read from the stream and the stored heading make one row, the stored one", () => {
+  const live = heading({id: "live-heading-r1", requestId: "live:r1", live: true, startedAt: 1200});
+  expect(openRows(buildChatTimeline([], [], 10_000, [], [heading(), live], always))).toEqual(["heading-1"]);
+  expect(openRows(buildChatTimeline([], [], 10_000, [], [live], always))).toEqual(["live-heading-r1"]);
+});
+
+test("each thread shows only its newest open heading without calls", () => {
+  const older = heading({id: "heading-old", title: "Checking inbox", startedAt: 500});
+  const other = heading({id: "heading-other", threadId: "chat-2", title: "Elsewhere"});
+  expect(openRows(buildChatTimeline([], [], 10_000, [], [older, heading(), other], always)).sort()).toEqual(["heading-1", "heading-other"]);
+});
+
+test("the heading row carries the response's wait instead of a Thinking row", () => {
+  const user = {id: 7, role: "user", content: "Close them", created_at: new Date(800).toISOString()} as any;
+  const timeline = buildChatTimeline([user], [], 10_000, [], [heading()], always);
+  const key = timeline.at(-1)!.key;
+  expect(responseWaitingToolGroup({agentId: 41, threadId: "chat-1", afterMessageId: 7}, timeline, [user])).toBe(key);
+  expect(responseWaitingToolGroup({agentId: 42, threadId: "chat-1", afterMessageId: 7}, timeline, [user])).toBeUndefined();
+  // A heading from before this response's message is not its wait.
+  const late = {...user, created_at: new Date(1500).toISOString()};
+  expect(responseWaitingToolGroup({agentId: 41, threadId: "chat-1", afterMessageId: 7}, timeline, [late])).toBeUndefined();
 });

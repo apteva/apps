@@ -124,3 +124,42 @@ test("a heading the model is still writing names the calls it is writing",async(
  await expect(rows.first().locator("[data-heading-status]")).toHaveText("1 writing · 2 ready");
  await page.screenshot({path:test.info().outputPath("activity-heading-live.png")});
 });
+
+// Prod 2026-12-01: Codex wrote a heading, then spent 29 s on calls it sends
+// only when the response ends. The heading stands alone, with a timer, until
+// its calls arrive and take it over.
+test("an open heading shows before its calls arrive",async({page,request})=>{
+ await request.post("/reset");await page.goto("/?host=dashboard");
+ await expect(page.getByTitle("Live")).toBeVisible();
+ const chat="chat-operator";
+ const t0=Date.now()-20_000;
+ const at=(ms:number)=>new Date(t0+ms).toISOString();
+ const frame={chat_id:chat,agent_id:41,thread_id:chat,call_id:"",text:"",done:false};
+ await request.post("/emit",{data:{...frame,response_progress:{run_id:"response-close",revision:1,after_message_id:0,started_at:at(0),phase:"thinking"}}});
+ const heading={id:21,chat_id:chat,agent_id:41,thread_id:chat,call_id:"act-close",request_id:"req-close",title:"Closing 33 approved CRM email threads",result:"",status:"running",started_at:at(4000),ended_at:"",revision:1};
+ await request.post("/emit",{data:{chat_id:chat,activity_heading:heading}});
+ const open=page.locator("[data-open-heading]");
+ await expect(open).toHaveCount(1);
+ await expect(open.locator(".chat-tool-copy")).toHaveText("Closing 33 approved CRM email threads");
+ await expect(open).toContainText(/1\d\.\ds/);
+ // The heading row is the wait: no second Thinking row under it.
+ await expect(page.getByText("Thinking…",{exact:true})).toHaveCount(0);
+ await page.screenshot({path:test.info().outputPath("activity-heading-open.png")});
+ for (let i=0;i<3;i++) await request.post("/emit",{data:{chat_id:chat,tool_activity:{id:2100+i,chat_id:chat,agent_id:41,thread_id:chat,call_id:`close-${i}`,request_id:"req-close",
+  name:"crm_contacts_set_conversation_status",reason:"Closing thread",status:"completed",started_at:at(18_000+i),ended_at:at(18_100+i),revision:2}}});
+ await expect(open).toHaveCount(0);
+ const rows=page.locator(".chat-tool-activity");
+ await expect(rows).toHaveCount(1);
+ await expect(rows.first().locator(".chat-tool-copy").first()).toHaveText(/Closing 33 approved CRM email threads|Thinking/);
+ await expect(rows.first().locator("[data-heading-status]")).toHaveText("3 done");
+});
+
+test("an open heading without a running response shows nothing",async({page,request})=>{
+ await request.post("/reset");await page.goto("/?host=dashboard");
+ await expect(page.getByTitle("Live")).toBeVisible();
+ const chat="chat-operator";
+ await request.post("/emit",{data:{chat_id:chat,activity_heading:{id:22,chat_id:chat,agent_id:41,thread_id:chat,call_id:"act-left",request_id:"req-left",
+  title:"Checking the inbox",result:"",status:"running",started_at:new Date(Date.now()-5000).toISOString(),ended_at:"",revision:1}}});
+ await expect(page.locator(".chat-tool-activity")).toHaveCount(0);
+ await expect(page.locator("[data-open-heading]")).toHaveCount(0);
+});

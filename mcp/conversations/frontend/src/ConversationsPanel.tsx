@@ -12,7 +12,7 @@ import type { SendMessage } from "./client";
 import { splitActivityPaint } from "./toolActivityPaint";
 import type { ResponseProgress } from "./types";
 import { pendingResponsePhase, responseToolGroup, responseWaitingToolGroup } from "./responseActivity";
-import { ChatToolActivity } from "./ToolActivity";
+import { ChatOpenHeading, ChatToolActivity } from "./ToolActivity";
 import { spawnKey, workerUnfinished } from "./WorkerCard";
 import { HelperDetail, HelperDetailContext, HelperGroup, TurnWorkFooter, turnWork, useHelperDetail, useHelperDetailHost, type HelperDetailHost } from "./HelperGroup";
 import { AgentWorkSection } from "./AgentWork";
@@ -1741,7 +1741,18 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
     // spawned directly.
     const waitingHelpers = (agentId?: number, threadId?: string) => workers.filter(w => w.agent_id === agentId && w.spawn_call_id
       && (!threadId || w.parent_thread_id === threadId) && workerUnfinished(w)).length;
-    const timeline = buildChatTimeline(visibleMessages,[...activities.map(toChatToolActivity),...preparingTools],Date.now(),bubbles.filter(b=>b.text).map(b=>({id:`${b.agentId}:${b.callId}:${b.runId}`,text:b.text,agentId:b.agentId,startedAt:b.createdAt ?? Date.now()})),timelineHeadings).filter(item => item.kind !== "day" && item.kind !== "time");
+    // An open heading without calls stands alone only while the response
+    // that wrote it is still running; a heading left open shows nothing.
+    const responseSince = (afterMessageId: number | undefined, fallback?: number) => {
+      const anchor = messages.find(message => message.id === afterMessageId);
+      return anchor?.role === "user" ? Date.parse(anchor.created_at) : fallback ?? Infinity;
+    };
+    const openHeadingVisible = (heading: TimelineHeading) =>
+      progresses.some(p => p.phase !== "idle" && p.agent_id === heading.agentId && (!p.thread_id || p.thread_id === heading.threadId)
+        && heading.startedAt >= responseSince(p.after_message_id, Date.parse(p.started_at)))
+      || bubbles.some(b => !b.done && b.agentId === heading.agentId && (!b.threadId || b.threadId === heading.threadId)
+        && heading.startedAt >= responseSince(b.afterMessageId, b.createdAt));
+    const timeline = buildChatTimeline(visibleMessages,[...activities.map(toChatToolActivity),...preparingTools],Date.now(),bubbles.filter(b=>b.text).map(b=>({id:`${b.agentId}:${b.callId}:${b.runId}`,text:b.text,agentId:b.agentId,startedAt:b.createdAt ?? Date.now()})),timelineHeadings,{openHeadingVisible}).filter(item => item.kind !== "day" && item.kind !== "time");
     const ownsToolGroup = (response: Parameters<typeof responseToolGroup>[0]) => Boolean(responseToolGroup(response,timeline,messages));
     const progressShowsThinking = (p: LiveResponseProgress) => {
       const belongsToResponse = (m: Message) => m.id > p.after_message_id
@@ -1808,6 +1819,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
             {waiting && group.length > 0 && (helpers === 0 || waitingElsewhere > 0) && <ThinkingMessagePlaceholder helpers={helpers} />}
           </Fragment>;
         }
+        if (item.kind === "heading") return <ChatOpenHeading key={item.key} heading={item.heading} />;
         if (item.kind === "stream") {
           const name = agentName(item.stream.agentId);
           return <div key={item.key}>

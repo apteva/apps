@@ -38,6 +38,14 @@ export function responseToolGroup(response: PendingResponse, timeline: ChatTimel
 // states. Never borrow a group across a newer message/stream or another turn.
 export function responseWaitingToolGroup(response: PendingResponse, timeline: ChatTimelineItem[], messages: Message[]): string | undefined {
   const item = timeline.at(-1);
+  // An open heading with no calls yet is the wait itself: its row shows it.
+  if (item?.kind === "heading") {
+    const anchor = messages.find(message => message.id === response.afterMessageId);
+    const since = !response.optimistic && anchor?.role === "user" ? Date.parse(anchor.created_at) : response.createdAt ?? Infinity;
+    const { heading } = item;
+    return heading.agentId === response.agentId && (!response.threadId || heading.threadId === response.threadId)
+      && heading.startedAt >= since ? item.key : undefined;
+  }
   const tools = item?.kind === "toolGroup" ? item.tools : item?.kind === "tool" ? [item.tool] : [];
   if (!tools.length || tools.some(tool => tool.state === "running" || tool.state === "preparing")) return;
   const anchor = messages.find(message => message.id === response.afterMessageId);

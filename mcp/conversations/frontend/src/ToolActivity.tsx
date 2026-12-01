@@ -270,6 +270,33 @@ export function ChatToolActivity({
   );
 }
 
+/** An open heading whose calls the model is still writing: it names the work
+ * and how long the model has been at it, until its first call arrives. */
+export function ChatOpenHeading({ heading }: { heading: TimelineHeading }) {
+  const { t } = useTranslation();
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <section
+      className="chat-tool-activity min-w-0 shrink-0"
+      role="status"
+      aria-live="polite"
+      aria-label={`${heading.title}, ${t("chat.thinkingLabel")}`}
+      data-open-heading
+    >
+      <div className="grid min-h-9 w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 rounded-lg px-1">
+        <span className="chat-thinking-dots inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1" aria-hidden="true"><span /><span /><span /></span>
+        <span className="chat-tool-copy chat-tool-copy-running truncate text-[13px] font-medium leading-5" title={heading.title}>{heading.title}</span>
+        <span className="text-[11px] tabular-nums text-text-dim" title={t("chat.thinkingLabel")}>{durationLabel(Math.max(0, now - heading.startedAt))}</span>
+      </div>
+    </section>
+  );
+}
+
 function ToolIconStack({
   tools,
   focusTool,

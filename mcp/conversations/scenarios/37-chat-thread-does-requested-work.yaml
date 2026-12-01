@@ -1,0 +1,25 @@
+name: conversations-chat-thread-does-requested-work
+description: A conversation thread (the agent's second chat, not main) asked for a quick triage across three todo lists reads them and applies the requested changes itself, without spawning helper threads.
+timeout: 14m
+max_iterations: 120
+setup:
+  app:
+    path: .
+  apps:
+    - path: ../todo
+      spawnable: true
+  agents: 1
+  driver: ["go", "-C", "..", "test", "-tags=scenario", "-run", "^TestScenario_ChatThreadDoesRequestedWork$", "-v", "-count=1", "-timeout=13m", "."]
+directive: |
+  You are an operations assistant for a small services business. You manage
+  the team's todo lists and answer the operator in chat. All data here is
+  isolated test data.
+budget:
+  total_tokens: 900000
+trajectory_assert:
+  - tool_not_called: spawn
+  - tool_called: todo_todos_complete
+  - tool_called_with:
+      tool: conversations_send
+      args:
+        phase: final
