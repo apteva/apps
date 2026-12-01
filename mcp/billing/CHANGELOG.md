@@ -5,17 +5,22 @@
 - Offer event history for `payment.recorded` and `invoice.refunded`
   (app-sdk v0.125.0, `history: true`). A reader such as Analytics pages
   through a project's past payments and refunds, oldest first, with the same
-  event ids (`payment:<id>`) and payloads as live delivery, dated by
-  `received_at`. Payments recorded before the outbox existed are rebuilt with
-  the live payload builder. `invoice.paid` offers no history.
-- Publish outbox events with `PublishAppEvent`, passing the outbox row id as
-  the platform event id. The outbox and its retry behaviour are unchanged.
+  event ids (`payment:<id>`) as live delivery, dated by `received_at`.
+  Payloads are built with the live payload builder: payment fields as
+  recorded, invoice fields as the invoice is now. `invoice.paid` offers no
+  history.
+- Deliver ledger events through the app-sdk event outbox (app-sdk v0.127.0):
+  added in the writing transaction, published with `PublishAppEvent` and
+  their event id, retried with backoff, in order per invoice. On first start
+  the rows of `billing_outbox` move to the SDK outbox with their delivery
+  state; sent events are never sent again. The reconcile worker no longer
+  delivers events.
 - Migration 012 rewrites every `payments.received_at` to RFC3339 UTC, and the
   matching `received_at` in queued payment events. Payments stored as
   `2025-12-12 07:15:44.703+00` were missing from the Revenue widget's monthly
   totals; they are now counted.
-- Requires an apteva-server with event history (servers reject the
-  `history` manifest field otherwise).
+- Requires Apteva 0.100.36 or later (`min_apteva_version`): older servers
+  reject the `history` manifest field.
 
 ## 0.15.0
 
