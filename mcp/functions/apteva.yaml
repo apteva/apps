@@ -2,8 +2,15 @@ schema: apteva-app/v1
 
 name: functions
 display_name: Functions
-version: 1.25.0
+version: 1.26.0
 description: |
+  v1.26.0 functions_performance and functions_slow_invocations stay fast on
+  large histories. Naming a function now uses that function's index, and two
+  covering timing indexes replace the old ones, so the reports never load
+  stored events or responses. A report that runs out of time returns
+  query_too_slow with a hint instead of a bare deadline error. The upgrade
+  builds the indexes once: on a large history, upgrade in a maintenance window.
+
   v1.25.0 functions_invoke can fail like an ordinary tool: with
   fail_on_error, any run that does not end ok (error, timeout, canceled,
   upstream_timeout) is returned as a tool error naming the status and
@@ -178,7 +185,7 @@ provides:
     - name: functions_performance
       description: "Rank hot, busy, slow or failing functions over window (1h|6h|24h|7d|30d) or since/until. Optional id/name, sort, limit. Returns calls, rate, errors, average/p95 latency, queue wait and total execution wall time."
     - name: functions_slow_invocations
-      description: "Find slow completed calls across the project or for id/name. Args: window or since/until, sort (duration_ms|execution_ms|queue_ms), min_ms, status, limit, cursor. Use returned id with functions_logs for timing and downstream details."
+      description: "Find slow completed calls across the project or for id/name. Args: window or since/until, sort (duration_ms|execution_ms|queue_ms), min_ms, status, limit, cursor. Use returned id with functions_logs for timing and downstream details. On query_too_slow, narrow the window or name a function."
     - name: functions_invoke_authenticated
       exposure: app_only
       description: "Invoke with a separate principal, exact Function scope, and original deadline; restricted to configured platform-verified caller installations. Optional stage or version."
@@ -257,7 +264,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: functions/v1.25.0
+    ref: functions/v1.26.0
     entry: mcp/functions
   port: 8080
   health_check: /health

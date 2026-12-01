@@ -1,4 +1,4 @@
-// Functions v1.25.0 — Lambda-style serverless functions.
+// Functions v1.26.0 — Lambda-style serverless functions.
 //
 // A function is an immutable, built version (functions_deploy) served
 // by a pool of warm worker processes (pool.go / worker.go). The
@@ -72,6 +72,12 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		ctx.Logger().Info("schema upgrade progress", "completed", done, "total", total)
 	}); err != nil {
 		return fmt.Errorf("upgrade execution schema: %w", err)
+	}
+	if err := migrateTimingIndexes(ctx.StartupContext(), ctx.AppDB(), func(done, total int) {
+		ctx.ReportStartupProgress("timing-indexes", int64(done), int64(total))
+		ctx.Logger().Info("timing index progress", "completed", done, "total", total)
+	}); err != nil {
+		return fmt.Errorf("build timing indexes: %w", err)
 	}
 	globalCtx = ctx
 	p, err := newPool(ctx)

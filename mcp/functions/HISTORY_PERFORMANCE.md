@@ -90,3 +90,15 @@ Full Functions Go suite passed (110.7 s), along with targeted history race tests
 (3.1 s), `go vet ./...`, and diff checks. Coverage includes HTTP cursor responses,
 read-pool routing, concurrent deletion snapshots, empty/project-scoped pages,
 status/function filters, cancellation, and index rollback/write-lock behavior.
+
+## Timing indexes (1.26.0)
+
+1.26.0 builds `ix_inv_fn_timing` and `ix_inv_proj_timing` and drops `ix_inv_fn`
+and `ix_inv_proj` in one transaction, recorded as `014_timing_indexes` in
+`_migrations`. It runs in `OnMount`, after the 005 columns exist, so it is not
+an SDK SQL file. The same maintenance-window rules as above apply: the build
+reads every retained invocation row, including the overflow pages of rows with
+large stored payloads, while holding the writer lock. Rehearse on a copy to
+estimate duration. To pre-create the indexes with all runtimes stopped, run the
+two `CREATE INDEX IF NOT EXISTS` statements from `timing_index.go`; startup then
+only drops the old indexes and records the receipt.
