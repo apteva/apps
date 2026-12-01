@@ -30,6 +30,24 @@ type CalendarEvent struct {
 	Channel      string   `json:"channel,omitempty"`
 	Destinations []string `json:"destinations,omitempty"`
 	URL          string   `json:"url,omitempty"`
+	// FollowsItem marks a release with no date of its own, shown on its item's.
+	FollowsItem bool `json:"follows_item,omitempty"`
+	// Channels is set on collapsed "post" entries: every release of the post
+	// landing that day, so a post on three networks is one row, not four.
+	Channels []CalendarChannel `json:"channels,omitempty"`
+	// PartOf marks a collapsed entry that carries only releases: the post's own
+	// date is another day (or the deadline view hides it).
+	PartOf bool `json:"part_of,omitempty"`
+}
+
+// CalendarChannel is one release inside a collapsed post entry.
+type CalendarChannel struct {
+	ReleaseID   int64  `json:"release_id"`
+	Channel     string `json:"channel"`
+	Status      string `json:"status"`
+	At          string `json:"at"`
+	URL         string `json:"url,omitempty"`
+	FollowsItem bool   `json:"follows_item,omitempty"`
 }
 
 // A window wider than this is a client bug, not a calendar. Bounding it keeps a
@@ -120,17 +138,22 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 	}
 
 	events := []CalendarEvent{}
-	itemSQL := `SELECT i.id,i.data,(
+	itemStatus := map[int64]string{}
+	itemDate := "COALESCE(json_extract(i.data,'$." + field + "'),'')"
+	if field == "planned_at" {
+		itemDate = itemEffSQL("i")
+	}
+	itemSQL := `SELECT i.id,i.data,` + itemDate + `,(
 			SELECT json_group_array(DISTINCT trim(json_extract(r.data,'$.channel')))
 			FROM editorial_releases r
 			WHERE r.project_id=i.project_id AND r.item_id=i.id
 				AND COALESCE(json_extract(r.data,'$.archived'),0)=0
 				AND trim(json_extract(r.data,'$.channel'))<>''
 		) FROM editorial_items i WHERE i.project_id=? AND json_extract(i.data,'$.archived')=?` +
-		" AND substr(COALESCE(json_extract(data,'$." + field + "'),''),1,10) BETWEEN ? AND ?"
+		" AND substr(" + itemDate + ",1,10) BETWEEN ? AND ?"
 	params := []any{pid, false, from, to}
 	if brandWhere != "" {
-		itemSQL += strings.Replace(brandWhere, "%s", "data", 1)
+		itemSQL += strings.Replace(brandWhere, "%s", "i.data", 1)
 		params = append(params, brandParams...)
 	}
 	rows, e := db.Query(itemSQL+" ORDER BY id LIMIT ?", append(params, limit+1)...)
@@ -139,8 +162,8 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 	}
 	for rows.Next() {
 		var id int64
-		var raw, rawDestinations string
-		if e = rows.Scan(&id, &raw, &rawDestinations); e != nil {
+		var raw, date, rawDestinations string
+		if e = rows.Scan(&id, &raw, &date, &rawDestinations); e != nil {
 			rows.Close()
 			return nil, e
 		}
@@ -155,10 +178,7 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 			return nil, e
 		}
 		sort.Strings(destinations)
-		date := d.PlannedAt
-		if field == "deadline" {
-			date = d.Deadline
-		}
+		itemStatus[id] = d.Status
 		events = append(events, CalendarEvent{Kind: "item", Date: dayPart(date), At: date, ItemID: id, Title: d.Title,
 			BrandID: d.BrandID, Format: d.Format, Status: d.Status, Approval: d.Approval, Owner: d.Owner, Destinations: destinations})
 	}
@@ -171,10 +191,11 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 	// Releases carry publication dates, so they belong to a publication calendar
 	// and not to a deadline one. The panel draws them under the same rule.
 	if field == "planned_at" && boolArg(args, "include_releases", true) {
-		releaseSQL := "SELECT r.id,r.item_id,r.data,i.data FROM editorial_releases r" +
+		releaseDate := releaseEffSQL("r", "i")
+		releaseSQL := "SELECT r.id,r.item_id,r.data,i.data," + releaseDate + " FROM editorial_releases r" +
 			" JOIN editorial_items i ON i.project_id=r.project_id AND i.id=r.item_id" +
 			" WHERE r.project_id=? AND json_extract(r.data,'$.archived')=? AND json_extract(i.data,'$.archived')=?" +
-			" AND substr(COALESCE(json_extract(r.data,'$.planned_at'),''),1,10) BETWEEN ? AND ?"
+			" AND substr(" + releaseDate + ",1,10) BETWEEN ? AND ?"
 		params = []any{pid, false, false, from, to}
 		if brandWhere != "" {
 			releaseSQL += strings.Replace(brandWhere, "%s", "i.data", 1)
@@ -186,8 +207,8 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 		}
 		for rows.Next() {
 			var id, itemID int64
-			var rawRelease, rawItem string
-			if e = rows.Scan(&id, &itemID, &rawRelease, &rawItem); e != nil {
+			var rawRelease, rawItem, at string
+			if e = rows.Scan(&id, &itemID, &rawRelease, &rawItem, &at); e != nil {
 				rows.Close()
 				return nil, e
 			}
@@ -201,9 +222,10 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 				rows.Close()
 				return nil, e
 			}
-			events = append(events, CalendarEvent{Kind: "release", Date: dayPart(rd.PlannedAt), At: rd.PlannedAt, ItemID: itemID,
+			itemStatus[itemID] = id2.Status
+			events = append(events, CalendarEvent{Kind: "release", Date: dayPart(at), At: at, ItemID: itemID,
 				ReleaseID: id, Title: id2.Title, BrandID: id2.BrandID, Format: id2.Format, Status: rd.Status,
-				Approval: id2.Approval, Owner: id2.Owner, Channel: rd.Channel, URL: rd.URL})
+				Approval: id2.Approval, Owner: id2.Owner, Channel: rd.Channel, URL: rd.URL, FollowsItem: rd.PlannedAt == ""})
 		}
 		e = rows.Err()
 		rows.Close()
@@ -224,9 +246,54 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 		}
 		return events[x].ReleaseID < events[y].ReleaseID
 	})
+	if boolArg(args, "collapse", false) {
+		events = collapseEvents(events, itemStatus)
+	}
 	truncated := int64(len(events)) > limit
 	if truncated {
 		events = events[:limit]
 	}
 	return map[string]any{"events": events, "from": from, "to": to, "date_field": field, "truncated": truncated}, nil
+}
+
+// collapseEvents folds an item and its releases landing on the same day into
+// one "post" entry. Release order inside a post follows the sorted stream.
+func collapseEvents(events []CalendarEvent, itemStatus map[int64]string) []CalendarEvent {
+	type key struct {
+		item int64
+		date string
+	}
+	index := map[key]int{}
+	out := []CalendarEvent{}
+	for _, ev := range events {
+		k := key{ev.ItemID, ev.Date}
+		n, seen := index[k]
+		if !seen {
+			post := ev
+			post.Kind, post.ReleaseID, post.Channel, post.URL, post.FollowsItem, post.Channels = "post", 0, "", "", false, []CalendarChannel{}
+			post.Status = itemStatus[ev.ItemID]
+			post.PartOf = ev.Kind != "item"
+			n = len(out)
+			index[k] = n
+			out = append(out, post)
+		}
+		if ev.Kind == "item" {
+			// An item row carries the post's own time; a release-first post keeps
+			// the earliest release time until the item row arrives.
+			out[n].At = ev.At
+			out[n].Destinations = ev.Destinations
+			out[n].PartOf = false
+			continue
+		}
+		out[n].Channels = append(out[n].Channels, CalendarChannel{ReleaseID: ev.ReleaseID, Channel: ev.Channel, Status: ev.Status, At: ev.At, URL: ev.URL, FollowsItem: ev.FollowsItem})
+		if ev.At < out[n].At && !seen {
+			out[n].At = ev.At
+		}
+	}
+	for n := range out {
+		if len(out[n].Channels) == 0 {
+			out[n].Channels = nil
+		}
+	}
+	return out
 }

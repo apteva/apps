@@ -43,6 +43,12 @@ type Item struct {
 	Revision  int64  `json:"revision"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
+	// EffectivePlannedAt is the date the item actually lands on: its own
+	// planned_at, else the earliest own date of its active releases. Computed on
+	// read, never stored.
+	EffectivePlannedAt string `json:"effective_planned_at,omitempty"`
+	// Releases is filled only when items_create planned channels inline.
+	Releases []Release `json:"releases,omitempty"`
 }
 type ReleaseData struct {
 	Channel     string         `json:"channel"`
@@ -55,7 +61,9 @@ type ReleaseData struct {
 	ExternalID  int64          `json:"external_id"`
 	Results     map[string]any `json:"results"`
 	SyncedAt    string         `json:"synced_at"`
-	Archived    bool           `json:"archived"`
+	// Error is the last delivery failure a publisher recorded; publishing clears it.
+	Error    string `json:"error,omitempty"`
+	Archived bool   `json:"archived"`
 }
 type Release struct {
 	ReleaseData
@@ -64,6 +72,11 @@ type Release struct {
 	Revision  int64  `json:"revision"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
+	// PlannedAtSource says where a presented planned_at came from: "release"
+	// for its own date, "item" when it follows its item, "" when it has none.
+	PlannedAtSource string `json:"planned_at_source,omitempty"`
+	// Warnings name results keys a client wrote that Editorial does not know.
+	Warnings []string `json:"warnings,omitempty"`
 }
 type Brand struct {
 	ID               string         `json:"id"`
@@ -265,7 +278,7 @@ func patchJSON(dst any, patch map[string]any, allowed []string) error {
 }
 
 var itemFields = []string{"brand_id", "title", "body", "format", "status", "owner", "deadline", "planned_at", "approval", "reviewer", "campaign", "sources", "attachments", "tags", "fields", "archived"}
-var releaseFields = []string{"channel", "planned_at", "published_at", "url", "status", "notes", "app", "external_id", "results", "archived"}
+var releaseFields = []string{"channel", "planned_at", "published_at", "url", "status", "notes", "app", "external_id", "results", "error", "archived"}
 
 func readItem(db queryer, pid string, id int64) (Item, error) {
 	var i Item
@@ -390,12 +403,22 @@ func saveRelease(db *sql.DB, pid string, id, itemID, revision int64, patch map[s
 		allowed = append(allowed, "synced_at")
 	}
 	oldApp, oldID := r.App, r.ExternalID
+	before := r.ReleaseData
 	if e = patchJSON(&r.ReleaseData, patch, allowed); e != nil {
 		return r, e
 	}
 	if oldApp != r.App || oldID != r.ExternalID {
 		r.Results = map[string]any{}
 		r.SyncedAt = ""
+	}
+	// A release dated exactly like its item follows the item: it moves when the
+	// item moves and shows as one calendar entry with it.
+	if _, touched := patch["planned_at"]; touched && r.PlannedAt != "" && r.PlannedAt == parent.PlannedAt {
+		r.PlannedAt = ""
+	}
+	var warnings []string
+	if !internal {
+		warnings = unknownResultWrites(before.Results, r.Results)
 	}
 	if e = validateRelease(&r.ReleaseData); e != nil {
 		return r, e
@@ -438,6 +461,7 @@ func saveRelease(db *sql.DB, pid string, id, itemID, revision int64, patch map[s
 	if e = history(tx, pid, r.ItemID, action, r); e != nil {
 		return r, e
 	}
+	r.Warnings = warnings
 	return r, tx.Commit()
 }
 func listItems(db *sql.DB, pid string, args map[string]any) (any, error) {
@@ -459,6 +483,11 @@ func listItems(db *sql.DB, pid string, args map[string]any) (any, error) {
 		}
 		where += " AND COALESCE(json_extract(data,'$.brand_id'),'')=?"
 		params = append(params, brand)
+	}
+	// Unscheduled is the panel's backlog: nothing dates the post, neither the
+	// item nor any active release.
+	if boolArg(args, "unscheduled", false) {
+		where += " AND " + itemEffSQL("editorial_items") + "=''"
 	}
 	if q := str(args, "q"); q != "" {
 		// Tags and custom fields are item data the panel shows and the API accepts,
@@ -541,6 +570,7 @@ func listItems(db *sql.DB, pid string, args map[string]any) (any, error) {
 			return nil, e
 		}
 	}
+	applyEffective(items, releases)
 	return map[string]any{"items": items, "releases": releases, "total": total, "limit": limit, "offset": offset}, nil
 }
 func itemDetail(db *sql.DB, pid string, id int64, options ...map[string]any) (any, error) {
@@ -578,6 +608,9 @@ func itemDetail(db *sql.DB, pid string, id int64, options ...map[string]any) (an
 		}
 		releases = append(releases, r)
 	}
+	presented := []Item{i}
+	applyEffective(presented, releases)
+	i = presented[0]
 	if !optionBool(opts, "include_history", true) {
 		return detailView(i, releases, []map[string]any{}, false, opts), nil
 	}

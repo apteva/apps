@@ -161,64 +161,9 @@ func (a *App) syncSocialRelease(ctx *sdk.AppCtx, original Release, post map[stri
 }
 
 // Retry parent aggregation even when release data is unchanged after a restart.
-// Status-only saves preserve the content and its existing approval.
+// The rule itself lives in settleItem, shared with every release write.
 func (a *App) syncSocialParent(ctx *sdk.AppCtx, itemID int64) error {
-	pid := ctx.CurrentProject()
-	parent, err := readItem(ctx.AppDB(), pid, itemID)
-	if err != nil || parent.Archived {
-		return err
-	}
-	rows, err := ctx.AppDB().Query("SELECT data FROM editorial_releases WHERE project_id=? AND item_id=?", pid, itemID)
-	if err != nil {
-		return err
-	}
-	var deliveries []ReleaseData
-	for rows.Next() {
-		var raw string
-		var delivery ReleaseData
-		if err = rows.Scan(&raw); err == nil {
-			err = json.Unmarshal([]byte(raw), &delivery)
-		}
-		if err != nil {
-			break
-		}
-		if !delivery.Archived {
-			deliveries = append(deliveries, delivery)
-		}
-	}
-	rowErr := rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	if rowErr != nil {
-		return rowErr
-	}
-	if len(deliveries) == 0 {
-		return nil
-	}
-	allPublished, allScheduled := true, true
-	for _, delivery := range deliveries {
-		allPublished = allPublished && delivery.Status == "published"
-		allScheduled = allScheduled && (delivery.Status == "scheduled" || delivery.Status == "published")
-	}
-	status := ""
-	if allPublished {
-		status = "published"
-	} else if allScheduled && parent.Status != "published" {
-		status = "scheduled"
-	}
-	if status == "" || status == parent.Status {
-		return nil
-	}
-	settings, err := getSettings(ctx.AppDB(), pid)
-	if err != nil || !has(settings.Statuses, status) {
-		return err
-	}
-	saved, err := saveItem(ctx.AppDB(), pid, parent.ID, parent.Revision, map[string]any{"status": status})
-	if err == nil {
-		a.emitItem(ctx, "content.updated", saved)
-	}
+	_, _, err := a.settleItem(ctx, ctx.CurrentProject(), itemID)
 	return err
 }
 
