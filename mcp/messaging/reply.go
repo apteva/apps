@@ -191,6 +191,14 @@ func replySender(ctx *sdk.AppCtx, pid string, m *Message) (string, string, error
 		if _, err := validateOutboundSender(ctx.AppDB(), pid, m.Channel, address, true); err == nil {
 			return address, "", nil
 		}
+		// A registered Apteva Mail domain covers every address on it.
+		if m.Channel == channelEmail {
+			if ident, _ := aptevaMailDomainIdentity(ctx.AppDB(), pid, address); ident != nil && (m.ProviderConnectionID == 0 || ident.ProviderConnectionID == m.ProviderConnectionID) {
+				if existing, _ := dbFindSender(ctx.AppDB(), pid, m.Channel, address); existing == nil || existing.DeletedAt != nil {
+					return address, "", nil
+				}
+			}
+		}
 		if m.Channel == channelEmail {
 			local, domain, _ := strings.Cut(address, "@")
 			if base, _, tagged := strings.Cut(local, "+"); tagged {
@@ -268,6 +276,9 @@ func prepareEmailReply(ctx *sdk.AppCtx, pid string, m *Message, headers map[stri
 	isOwned := func(address string) bool {
 		local, domain, _ := strings.Cut(address, "@")
 		base, _, _ := strings.Cut(local, "+")
+		if ident, _ := aptevaMailDomainIdentity(ctx.AppDB(), pid, address); ident != nil {
+			return true
+		}
 		return owned[address] || owned[base+"@"+domain]
 	}
 	seen = map[string]bool{}

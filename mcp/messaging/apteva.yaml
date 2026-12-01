@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: messaging
 display_name: Messaging
-version: 0.18.0
+version: 0.19.0
 description: |
   Multi-provider SMS through Twilio and Telnyx with account-pinned numbers,
   verified durable inbound webhooks, delivery tracking and receive-only mode.
@@ -26,7 +26,8 @@ description: |
   Sender domain setup publishes DMARC without requesting report emails.
   message_list accepts after_id, a cursor that returns newer messages oldest
   first, so pollers never skip mail that arrives while they page.
-  Send and receive email through AWS SES or Gmail and SMS/WhatsApp through
+  Send and receive email through AWS SES, Gmail or Apteva Mail (an Apteva-hosted
+  <name>.apteva.dev domain; no attachments yet) and SMS/WhatsApp through
   Twilio. Tracks
   delivery state, maintains a per-channel suppression list from
   bounces and complaints, and routes inbound mail/SMS/WhatsApp to
@@ -64,12 +65,12 @@ requires:
     - role: email_provider
       kind: integration
       mode: multiple
-      compatible_slugs: [aws-ses, gmail]
+      compatible_slugs: [aws-ses, gmail, apteva-mail]
       capabilities: [email.send, email.read]
       tools:
         email.send: send_email
       required: false
-      label: "Email providers (AWS SES or Gmail)"
+      label: "Email providers (AWS SES, Gmail or Apteva Mail)"
       hint: "Select one or more email accounts and a default. Sender addresses determine the connection used for each message."
     - role: sms_provider
       kind: integration
@@ -210,6 +211,8 @@ provides:
       schedule: "@every 30s"
     - name: gmail-mailbox-sync
       schedule: "@every 2m"
+    - name: apteva-mail-sync
+      schedule: "@every 1m"
     - name: ses-verify-poller
       schedule: "@every 5m"
 
@@ -220,7 +223,7 @@ runtime:
   startup_timeout_seconds: 600
   source:
     repo: github.com/apteva/apps
-    ref: messaging/v0.18.0
+    ref: messaging/v0.19.0
     entry: mcp/messaging
   port: 8080
   health_check: /health

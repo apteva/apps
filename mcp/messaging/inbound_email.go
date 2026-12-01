@@ -130,6 +130,13 @@ func inboundEmailOwnership(ctx *sdk.AppCtx, recipients []string, provider string
 				UNION SELECT project_id FROM identities WHERE kind='email_domain' AND address=? AND deleted_at IS NULL AND provider IN ('','aws-ses')
 			) ORDER BY project_id LIMIT 2`
 			args = []any{address, parentDomainOf(address)}
+		} else if provider == aptevaMailSlug {
+			// A registered Apteva Mail domain owns every address on it.
+			query = `SELECT DISTINCT project_id FROM (
+				SELECT project_id FROM senders WHERE channel='email' AND address=? AND deleted_at IS NULL AND provider=? AND provider_connection_id=?
+				UNION SELECT project_id FROM identities WHERE kind='email_domain' AND address=? AND deleted_at IS NULL AND provider=? AND provider_connection_id=?
+			) ORDER BY project_id LIMIT 2`
+			args = []any{address, provider, connectionID, parentDomainOf(address), provider, connectionID}
 		}
 		rows, err := ctx.AppDB().Query(query, args...)
 		if err != nil {
