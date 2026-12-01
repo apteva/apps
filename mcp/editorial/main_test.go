@@ -181,6 +181,11 @@ func TestProjectIsolationAndHTTPPrecedence(t *testing.T) {
 	beta := c.WithProject("beta")
 	if _, e := a.dispatch(beta, "items_get", map[string]any{"id": i.ID}); !errors.Is(e, sql.ErrNoRows) {
 		t.Fatal(e)
+	} else if want := fmt.Sprintf("item %d not found in this project", i.ID); e.Error() != want {
+		t.Fatalf("items_get error = %q, want %q", e.Error(), want)
+	}
+	if _, e := a.dispatch(c, "releases_get", map[string]any{"id": 987654}); e == nil || e.Error() != "release 987654 not found in this project" {
+		t.Fatalf("releases_get error = %v", e)
 	}
 	if _, e := a.dispatch(beta, "items_update", map[string]any{"id": i.ID, "revision": i.Revision, "patch": map[string]any{"title": "stolen"}}); !errors.Is(e, sql.ErrNoRows) {
 		t.Fatal(e)
