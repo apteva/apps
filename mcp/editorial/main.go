@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	sdk "github.com/apteva/app-sdk"
 	"io"
 	"math"
@@ -321,7 +322,42 @@ func itemTopic(patch map[string]any) string {
 	return "content.restored"
 }
 
+// dispatch turns a missing row into a not-found error that names the record.
+// Lookups are scoped to the caller's project, so an id that belongs to another
+// project (ids come from one shared sequence) or does not exist reads the same.
 func (a *App) dispatch(ctx *sdk.AppCtx, op string, args map[string]any) (any, error) {
+	result, e := a.dispatchOp(ctx, op, args)
+	if e != nil && errors.Is(e, sql.ErrNoRows) {
+		return nil, notFound(op, args, e)
+	}
+	return result, e
+}
+
+type notFoundError struct {
+	message string
+	cause   error
+}
+
+func (e notFoundError) Error() string { return e.message }
+func (e notFoundError) Unwrap() error { return e.cause }
+
+func notFound(op string, args map[string]any, cause error) error {
+	kind, key := "record", "id"
+	switch {
+	case op == "releases_create":
+		kind, key = "item", "item_id"
+	case strings.HasPrefix(op, "items_"):
+		kind = "item"
+	case strings.HasPrefix(op, "releases_"):
+		kind = "release"
+	}
+	if id := number(args, key); id > 0 {
+		return notFoundError{fmt.Sprintf("%s %d not found in this project", kind, id), cause}
+	}
+	return notFoundError{kind + " not found in this project", cause}
+}
+
+func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, error) {
 	if ctx == nil || ctx.AppDB() == nil {
 		return nil, errors.New("app not mounted")
 	}
