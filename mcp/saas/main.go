@@ -192,7 +192,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			"plan_key": strSchema(), "app_name": strSchema(), "tool_name": strSchema(), "feature_prefix": strSchema(), "feature_key": strSchema(),
 			"read_path": strSchema(), "quantity_path": strSchema(), "call_args": objSchema(), "metadata": objSchema(),
 		}, []string{"plan_key", "app_name", "tool_name"}), Handler: a.toolPlanUsageSourceAdd},
-		{Name: "saas_plan_action_add", Description: "Register a generic fulfillment action for a SaaS plan lifecycle event.", InputSchema: schemaObject(map[string]any{
+		{Name: "saas_plan_action_add", Description: "Register a generic fulfillment action for a SaaS plan lifecycle event. execution_kind: app (default; app_name + tool_name), integration_execute, or function (tool_name = a Function's name; its event is the expanded args, a failed run fails the action, and its JSON result is what store reads).", InputSchema: schemaObject(map[string]any{
 			"plan_key": strSchema(), "event": strSchema(), "execution_kind": strSchema(), "app_name": strSchema(), "tool_name": strSchema(),
 			"args": objSchema(), "store": objSchema(), "failure_mode": strSchema(), "execution_policy": strSchema(),
 			"persist_input": strSchema(), "persist_output": strSchema(), "sensitive_input_paths": strArraySchema(), "sensitive_output_paths": strArraySchema(),
@@ -3681,6 +3681,9 @@ func dbPlanUpsert(db *sql.DB, pid string, args map[string]any) (*Plan, error) {
 			return nil, err
 		}
 	}
+	if err := validateCredentialProvider(metadata); err != nil {
+		return nil, err
+	}
 	if err := validatePlanAuthOrg(db, pid, key, metadata); err != nil {
 		return nil, err
 	}
@@ -4098,10 +4101,14 @@ func dbPlanActionInsert(db *sql.DB, pid string, args map[string]any) (*PlanActio
 		return nil, errors.New("event required")
 	}
 	executionKind := firstNonEmpty(strArg(args, "execution_kind"), "app")
-	if executionKind != "app" && executionKind != "integration_execute" {
+	if !validExecutionKind(executionKind) {
 		return nil, fmt.Errorf("unsupported execution_kind %q", executionKind)
 	}
 	app, tool := strArg(args, "app_name"), strArg(args, "tool_name")
+	if executionKind == "function" {
+		// tool_name names the Function; Functions runs it.
+		app = "functions"
+	}
 	if tool == "" || (executionKind == "app" && app == "") {
 		return nil, errors.New("tool_name is required; app_name is also required for app execution")
 	}
@@ -4169,7 +4176,7 @@ func dbPlanActionUpdate(db *sql.DB, pid string, args map[string]any) (*PlanActio
 	vals := []any{}
 	if _, ok := args["execution_kind"]; ok {
 		executionKind := firstNonEmpty(strArg(args, "execution_kind"), "app")
-		if executionKind != "app" && executionKind != "integration_execute" {
+		if !validExecutionKind(executionKind) {
 			return nil, fmt.Errorf("unsupported execution_kind %q", executionKind)
 		}
 		if executionKind == "app" && existing.AppName == "" {

@@ -2,8 +2,13 @@ schema: apteva-app/v1
 
 name: saas
 display_name: SaaS
-version: 0.14.1
+version: 0.15.0
 description: |
+  Account keys can come from the API Gateway (0.15.0): a plan's
+  credential_provider takes fixed args (api_slug, default scopes) and
+  arg_names that map SaaS's fields onto the provider's tools.
+  Fulfillment actions can run a Function (execution_kind function): a
+  failed run fails the action and its JSON result feeds store mappings.
   Shared SaaS access control for Apteva apps. SaaS packages installed
   apps into sellable plans, creates customer accounts backed by Auth
   organizations, grants Entitlements, stores live usage gauges from
@@ -143,6 +148,12 @@ requires:
       version: ">=0.6.0"
       reason: default credential provider for prepaid account API keys, with SaaS as the token's admission hook
       optional: true
+    - name: api
+      reason: optional credential provider for account API keys on an API Gateway API (credential_provider app "api")
+      optional: true
+    - name: functions
+      reason: function-backed fulfillment actions (execution_kind "function") such as add-on provisioning
+      optional: true
     - name: messaging
       reason: transactional email — payment links, receipts, failed-payment notices, and trial-ending reminders; sends are best-effort and never block collection
       optional: true
@@ -227,7 +238,7 @@ provides:
       description: Register an app/tool plus response extraction config for live usage.
       requires: saas.admin
     - name: saas_plan_action_add
-      description: Register a generic fulfillment action with durable, configurable redaction that calls another app/tool on a SaaS lifecycle event.
+      description: Register a generic fulfillment action with durable, configurable redaction that calls another app/tool, an integration, or a Function on a SaaS lifecycle event.
       requires: saas.admin
     - name: saas_plan_action_update
       description: Update an existing generic fulfillment action and its persistence policy by id.

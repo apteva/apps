@@ -286,6 +286,28 @@ each batch. Sanitized records are indexed by persistence version and skipped on
 subsequent mounts. Changing an action's persistence mode or sensitive paths
 invalidates that action's history so the next mount applies the new policy.
 
+### Function-backed fulfillment (0.15.0)
+
+`execution_kind: function` runs a Function in the plan's project: `tool_name`
+is the Function's name and its event is the action's expanded `args`,
+including `idempotency_key`. A Function that throws or times out fails the
+action (the error names the invocation id, never the Function's output), and
+its JSON result is what `store` reads:
+
+```json
+{
+  "plan_key": "apteva-one",
+  "event": "account_active",
+  "execution_kind": "function",
+  "tool_name": "apteva-mail-provision",
+  "args": {"op": "provision", "account_id": "{{account.id}}", "slug": "{{account.slug}}"},
+  "store": {"metadata.addons.mail": "addon"}
+}
+```
+
+A plain `app` action on `functions_invoke` cannot do this: it reports a
+failed handler as a successful call and returns the result as a string.
+
 ### Integration-backed fulfillment
 
 `saas_connection_ensure` is the one-time credential-ingestion boundary. It
@@ -511,6 +533,30 @@ refused at authorize; cancelling an account revokes its keys.
 Account spaces (Production / Staging / Development) are not modelled in SaaS:
 `project` is a free-text label carried in token metadata and used as the
 Credits cap scope, so caps per space work through `credits_caps_set`.
+
+**Other credential providers (0.15.0).** `credential_provider` works on any
+plan, not only prepaid ones. `args` are fixed inputs added to every create,
+list and revoke call; SaaS's own fields win, and a caller's `scopes` replace
+default ones. `arg_names` renames SaaS's fields for providers that call them
+something else. SaaS reads the new key from `{id, token}` (llm) or
+`{key: {id, key_prefix}, secret}` (API Gateway). Keys on the API Gateway:
+
+```json
+{
+  "credential_provider": {
+    "app": "api",
+    "create_tool": "api_key_create",
+    "list_tool": "api_key_list_by_subject",
+    "revoke_tool": "api_key_revoke",
+    "args": {"api_slug": "apteva", "scopes": ["mail:send", "mail:read"]},
+    "arg_names": {"label": "name", "token_id": "id"}
+  }
+}
+```
+
+The key's subject is the account (`saas_account` / account id), which the
+gateway passes to Functions. A key created without a label is named
+`<account slug> key` when the provider renames `label`.
 
 `saas_account_get` and `saas_account_list` include the Credits wallet for
 prepaid accounts. Top-ups, caps and the statement are called on Credits

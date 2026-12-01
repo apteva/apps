@@ -103,6 +103,8 @@ func (a *App) executeFulfillmentAction(ctx *sdk.AppCtx, pid string, acct *Accoun
 		return out, err
 	case "integration_execute":
 		return a.executeIntegrationFulfillment(ctx, pid, acct, action, run, args)
+	case "function":
+		return executeFunctionFulfillment(ctx, pid, action, args)
 	default:
 		return nil, fmt.Errorf("unsupported execution_kind %q", action.ExecutionKind)
 	}

@@ -49,6 +49,10 @@ type platformStub struct {
 	// once empty, sends return "sent".
 	messagingStatuses []string
 	messagingSends    int64
+	// functionStatus / functionResponse answer functions_invoke
+	// (status "ok" and an empty object by default).
+	functionStatus   string
+	functionResponse string
 }
 
 type callAppCall struct {
@@ -270,6 +274,12 @@ func (p *platformStub) CallAppResult(appName, tool string, input map[string]any,
 		}
 	case "contacts_search":
 		body = map[string]any{"contacts": []any{}, "count": 0, "total": p.contacts, "offset": input["offset"]}
+	case "functions_invoke":
+		body = map[string]any{"status": firstNonEmpty(p.functionStatus, "ok"), "response": firstNonEmpty(p.functionResponse, "{}"), "invocation_id": 215}
+		if body["status"] != "ok" {
+			body["response"] = ""
+			body["stderr"] = "Error: secret-ish detail"
+		}
 	default:
 		body = map[string]any{"ok": true}
 	}
@@ -314,7 +324,7 @@ func TestEmbeddedManifest_Valid(t *testing.T) {
 	if m.Name != "saas" {
 		t.Errorf("manifest.Name=%q, want saas", m.Name)
 	}
-	if m.Version != "0.14.1" {
+	if m.Version != "0.15.0" {
 		t.Errorf("manifest.Version=%q, want 0.14.1", m.Version)
 	}
 	if !m.Requires.DynamicAppCalls {
