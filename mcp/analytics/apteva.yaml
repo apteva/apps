@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: analytics
 display_name: Analytics
-version: 0.20.5
+version: 0.21.0
 description: |
   Generic event analytics for Apteva apps. Other apps call
   analytics_track to record typed events; analytics_query / count /
@@ -175,6 +175,15 @@ description: |
   legends, stats sit three to a row on a full-width All projects widget,
   charts skip empty leading months and label every month (year on the first
   and on January), and the widget leaves room at the bottom.
+
+  v0.21.0 loads past events. Capture only sees events from the moment it
+  is on; an app that offers its history (event history, app-sdk v0.125)
+  can now send what happened before. Management has a "past events" tab,
+  the analytics_history_load tool starts a load, and the Money in / out
+  template loads each topic's history when "Load past events" is ticked.
+  Events already captured count once. Event dates also accept a space
+  instead of the T, short offsets such as "+00", and no offset (read in
+  the spec's timezone). Needs a server with event history.
 
   v0.20.5 names the period picker's default by what the widget shows
   ("This month · 12-month chart") instead of "Each widget's period", and
@@ -560,7 +569,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: analytics/v0.20.5
+    ref: analytics/v0.21.0
     entry: mcp/analytics
   port: 8080
   health_check: /health
