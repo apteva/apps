@@ -184,6 +184,44 @@ export function MediaThumb({ entry, className = "" }: { entry: MediaEntry; class
 }
 
 type StorageFile = { id: number; name: string; folder?: string; content_type?: string; size_bytes?: number };
+// A format icon for posts with no image yet, tinted in the brand colour.
+const formatPath = (format: string) => {
+  switch (format) {
+    case "video":
+      return <path d="M3 4.5h7v7H3zM10 7l3.5-2v6L10 9" />;
+    case "podcast":
+      return <path d="M8 2.5a2 2 0 0 1 2 2V8a2 2 0 0 1-4 0V4.5a2 2 0 0 1 2-2zM4.5 7.5a3.5 3.5 0 0 0 7 0M8 11v2.5" />;
+    case "newsletter":
+      return <path d="M2.5 4h11v8h-11zM2.5 4.5 8 9l5.5-4.5" />;
+    case "social_post":
+      return <path d="M3 3.5h10v7H7l-3 2.5v-2.5H3z" />;
+    case "article":
+    case "brief":
+    case "refresh":
+      return <path d="M4 2.5h8v11H4zM6 5.5h4M6 8h4M6 10.5h2.5" />;
+    case "campaign":
+      return <path d="M3 6.5h2.5l5-3v9l-5-3H3zM5.5 9.5l1 3" />;
+    case "idea":
+      return <path d="M8 2.5a3.5 3.5 0 0 0-2 6.4V10.5h4V8.9a3.5 3.5 0 0 0-2-6.4zM6.5 13h3" />;
+    default:
+      return <path d="M2.5 3.5h11v9h-11zM2.5 11l3.5-3.5 2.5 2.5 2-2 3 3" />;
+  }
+};
+
+// PostThumb is a post's cover, or its format icon when it has no image.
+export function PostThumb({ item, color = "", className = "" }: { item: { cover?: MediaEntry; media?: MediaEntry[]; format?: string }; color?: string; className?: string }) {
+  const cover = coverOf(item);
+  if (cover && mediaKind(cover) === "image" && !cover.missing) return <MediaThumb entry={cover} className={className} />;
+  return (
+    <span className={`ed-thumb ed-format-thumb ${className}`} aria-hidden="true"
+      style={color ? ({ "--ed-brand": color } as Record<string, string>) : undefined}>
+      <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" strokeLinecap="round">
+        {formatPath(item.format || "")}
+      </svg>
+    </span>
+  );
+}
+
 export const fileEntry = (f: StorageFile): MediaEntry => {
   const e: MediaEntry = { storage_file_id: f.id, name: f.name, mime: f.content_type, size: f.size_bytes };
   return { ...e, kind: mediaKind(e) };
@@ -594,8 +632,11 @@ export const mediaStyles = `
 .editorial .ed-picker-tile .ed-thumb{aspect-ratio:1;height:auto;border-radius:3px}
 .editorial .ed-picker-tile.picked{border-color:var(--accent);outline:1px solid var(--accent)}
 .editorial .ed-card-cover{display:block;margin:-12px -12px 10px;aspect-ratio:16/9;border-bottom:1px solid var(--border);overflow:hidden;border-radius:5px 5px 0 0}
-.editorial .ed-list-thumb{display:block;width:56px;height:32px;border-radius:3px;overflow:hidden;border:1px solid var(--border)}
-.editorial .ed-list-thumb.empty{background:var(--bg-card);border-style:dashed}
+.editorial .ed-list-thumb{display:block;width:64px;height:40px;border-radius:4px;overflow:hidden}
+.editorial .ed-format-thumb{--ed-brand:var(--text-muted);color:var(--ed-brand);background:color-mix(in srgb,var(--ed-brand) 14%,transparent);border:1px solid color-mix(in srgb,var(--ed-brand) 28%,transparent);border-radius:inherit}
+.editorial .ed-event-head{display:flex;align-items:center;gap:7px;min-width:0}
+.editorial .ed-event-thumb{display:block;width:34px;height:34px;border-radius:3px;overflow:hidden;flex:none}
+.editorial .ed-brand-logo{width:16px;height:16px;border-radius:3px;object-fit:cover;flex:none}
 .editorial .ed-brand-bar{height:3px;margin:-12px -16px 10px;border-radius:0}
 .editorial .ed-swatch{display:inline-block;width:10px;height:10px;border-radius:3px;flex:none;border:1px solid var(--border)}
 .editorial .ed-media-mark{display:inline-flex;color:var(--text-muted);vertical-align:-2px}
