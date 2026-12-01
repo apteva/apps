@@ -5230,3 +5230,68 @@ func TestSendersCreate_Domain_PublishDNSSkippedWhenNoDomainsApp(t *testing.T) {
 		}
 	}
 }
+
+// A poller walking after_id sees every message once, oldest first, even
+// when created_at disagrees with arrival order and mail lands mid-walk.
+func TestMessageList_AfterIDCursorWalksOldestFirst(t *testing.T) {
+	ctx := newTestCtx(t, nil)
+	insert := func(subject, createdAt string) {
+		t.Helper()
+		if _, err := ctx.AppDB().Exec(
+			`INSERT INTO messages (project_id, channel, direction, from_addr, to_addrs, subject, status, created_at)
+			 VALUES ('test-proj', 'email', 'in', 'a@example.com', '["b@example.com"]', ?, 'received', ?)`,
+			subject, createdAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("m1", "2026-06-02T10:00:00Z")
+	insert("m2", "2026-06-02T08:00:00Z") // older Date header, arrived later
+	insert("m3", "2026-06-02T11:00:00Z")
+	if _, err := ctx.AppDB().Exec(`INSERT INTO messages (project_id, channel, direction, from_addr, to_addrs, subject, status)
+		VALUES ('other-proj', 'email', 'in', 'a@example.com', '["b@example.com"]', 'foreign', 'received')`); err != nil {
+		t.Fatal(err)
+	}
+
+	page := func(after int64, offset int) map[string]any {
+		t.Helper()
+		out, err := (&App{}).toolMessageList(ctx, map[string]any{
+			"_project_id": "test-proj", "direction": "in", "after_id": float64(after), "limit": float64(2), "offset": float64(offset),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(map[string]any)
+	}
+	subjects := func(res map[string]any) []string {
+		var s []string
+		for _, m := range res["messages"].([]*Message) {
+			s = append(s, m.Subject)
+		}
+		return s
+	}
+
+	first := page(0, 5) // offset is ignored with a cursor
+	if got := subjects(first); len(got) != 2 || got[0] != "m1" || got[1] != "m2" || first["has_more"] != true {
+		t.Fatalf("first page = %v has_more=%v", got, first["has_more"])
+	}
+	insert("m4", "2026-06-01T00:00:00Z") // arrives mid-walk with an old date
+	second := page(first["next_after_id"].(int64), 0)
+	if got := subjects(second); len(got) != 2 || got[0] != "m3" || got[1] != "m4" || second["has_more"] != false {
+		t.Fatalf("second page = %v has_more=%v", got, second["has_more"])
+	}
+	last := page(second["next_after_id"].(int64), 0)
+	if len(subjects(last)) != 0 || last["next_after_id"] != second["next_after_id"] {
+		t.Fatalf("empty page should keep the cursor: %+v", last)
+	}
+
+	if _, err := (&App{}).toolMessageList(ctx, map[string]any{"_project_id": "test-proj", "after_id": float64(-1)}); err == nil {
+		t.Fatal("negative after_id should be refused")
+	}
+	plain, err := (&App{}).toolMessageList(ctx, map[string]any{"_project_id": "test-proj", "limit": float64(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := plain.(map[string]any)["next_after_id"]; ok || subjects(plain.(map[string]any))[0] != "m3" {
+		t.Fatalf("lists without after_id keep newest-first and no cursor: %+v", plain)
+	}
+}

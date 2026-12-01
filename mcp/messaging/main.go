@@ -272,7 +272,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "message_list",
-			Description: "List messages with normalized attachment metadata. Filters: q? (free text across sender, recipients, subject, and body), direction? (in|out), channel?, status?, since? (RFC3339), address? (URI), limit? (default 50, max 200), offset? (default 0). Returns total for pagination.",
+			Description: "List messages with normalized attachment metadata. Filters: q? (free text across sender, recipients, subject, and body), direction? (in|out), channel?, status?, since? (RFC3339), address? (URI), limit? (default 50, max 200), offset? (default 0), after_id? (cursor: only messages with a larger id, oldest first; offset is ignored). Returns total for pagination and next_after_id when after_id is set.",
 			InputSchema: schemaObject(map[string]any{
 				"q":         map[string]any{"type": "string", "maxLength": 500},
 				"direction": map[string]any{"type": "string"},
@@ -282,6 +282,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"address":   map[string]any{"type": "string"},
 				"limit":     map[string]any{"type": "integer"},
 				"offset":    map[string]any{"type": "integer"},
+				"after_id":  map[string]any{"type": "integer", "minimum": 0},
 			}, nil),
 			Handler: a.toolMessageList,
 		},
@@ -1883,6 +1884,15 @@ func (a *App) toolMessageList(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		Limit:     intArg(args, "limit", 50),
 		Offset:    intArg(args, "offset", 0),
 	}
+	_, cursor := args["after_id"]
+	if cursor {
+		opts.AfterID = int64Arg(args, "after_id")
+		if opts.AfterID < 0 {
+			return nil, errors.New("after_id must be a non-negative integer")
+		}
+		opts.Cursor = true
+		opts.Offset = 0
+	}
 	if opts.Address != "" {
 		// Best-effort normalise; callers may pass mailto:foo@bar.com
 		// or +1555... — strip the prefix and lowercase emails so the
@@ -1902,14 +1912,24 @@ func (a *App) toolMessageList(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	res := map[string]any{
 		"messages": out,
 		"count":    len(out),
 		"total":    total,
 		"limit":    opts.Limit,
 		"offset":   opts.Offset,
 		"has_more": opts.Offset+len(out) < total,
-	}, nil
+	}
+	if opts.Cursor {
+		// total counts every match after the cursor, so has_more holds as is.
+		next := opts.AfterID
+		if len(out) > 0 {
+			next = out[len(out)-1].ID
+		}
+		res["after_id"] = opts.AfterID
+		res["next_after_id"] = next
+	}
+	return res, nil
 }
 
 // ─── inbound_redispatch ────────────────────────────────────────────
@@ -6442,6 +6462,11 @@ type messageListOpts struct {
 	Summary                                       bool
 	Q, Direction, Channel, Status, Since, Address string
 	Limit, Offset                                 int
+	// Cursor reads (after_id set) return messages with id > AfterID,
+	// oldest first. Ids only grow, so a poller never skips new rows the
+	// way created_at DESC + offset can when mail arrives mid-walk.
+	Cursor  bool
+	AfterID int64
 }
 
 func dbMessageList(db *sql.DB, pid string, opts messageListOpts) ([]*Message, error) {
@@ -6459,6 +6484,10 @@ func dbMessageListPage(db *sql.DB, pid string, opts messageListOpts) ([]*Message
 	if opts.Channel != "" {
 		where = append(where, "channel = ?")
 		args = append(args, opts.Channel)
+	}
+	if opts.Cursor {
+		where = append(where, "id > ?")
+		args = append(args, opts.AfterID)
 	}
 	if opts.Status != "" {
 		where = append(where, "status = ?")
@@ -6503,8 +6532,12 @@ func dbMessageListPage(db *sql.DB, pid string, opts messageListOpts) ([]*Message
 		columns = strings.Replace(columns, "COALESCE(body_html,'')", "''", 1)
 		columns = strings.Replace(columns, "headers, attachment_storage_ids", "'{}', attachment_storage_ids", 1)
 	}
+	order := ` ORDER BY created_at DESC, id DESC`
+	if opts.Cursor {
+		order = ` ORDER BY id ASC`
+	}
 	q := `SELECT ` + columns + ` FROM messages WHERE ` + strings.Join(where, " AND ") +
-		` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+		order + ` LIMIT ? OFFSET ?`
 	args = append(args, opts.Limit, opts.Offset)
 	rows, err := db.Query(q, args...)
 	if err != nil {
