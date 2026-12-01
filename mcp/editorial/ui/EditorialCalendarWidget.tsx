@@ -40,6 +40,8 @@ export type CalendarEvent = {
   channels?: CalendarChannel[];
   // Only channels land this day; the post itself sits on another date.
   part_of?: boolean;
+  // On a part_of entry: the date of the post these channels follow up.
+  post_at?: string;
 };
 
 export type View = "month" | "week" | "list";
@@ -193,6 +195,7 @@ const css = `
 .ec-widget .ec-title{display:block;font-size:12px;font-weight:600;line-height:18px;overflow-wrap:anywhere}
 .ec-widget .ec-row-meta{display:flex;flex-wrap:wrap;align-items:center;gap:5px 8px;margin-top:4px}
 .ec-widget .ec-row :is(.ed-destination,.ed-status){font-size:11px}
+.ec-widget .ec-title.follow-up{font-weight:500;color:var(--color-text-muted,#aaa)}
 .ec-widget .ec-meta{font-size:10px;color:var(--color-text-muted,#999);overflow-wrap:anywhere}
 .ec-widget .ec-list{padding:3px 0}
 .ec-widget .ec-list .ec-row{gap:8px;padding:8px 14px}
@@ -253,6 +256,24 @@ export const entryStatus = (e: CalendarEvent) => {
   const first = e.channels[0].status;
   return e.channels.every((c) => c.status === first) ? first : e.status;
 };
+
+// Each channel's own delivery state, for the dot on its badge. A plain
+// release row carries its state in status.
+export const channelStateMap = (e: CalendarEvent): Record<string, string> | undefined => {
+  if (e.kind === "release") return e.channel ? { [e.channel]: e.status } : undefined;
+  if (!e.channels?.length) return undefined;
+  return Object.fromEntries(e.channels.map((c) => [c.channel, c.status]));
+};
+
+const shortDate = (value: string) => {
+  const key = day(value);
+  return key ? new Date(`${key}T12:00:00`).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }) : "";
+};
+
+// A follow-up row says which post it belongs to instead of repeating the
+// post's workflow status: the channel dots already carry its state.
+export const followUpLabel = (e: CalendarEvent) =>
+  e.part_of ? (e.post_at ? `Follow-up to the ${shortDate(e.post_at)} post` : "Follow-up") : "";
 
 export const entryKey = (e: CalendarEvent) => `${e.kind}${e.release_id || e.item_id}:${e.date}`;
 const entryClass = (e: CalendarEvent) => (e.kind === "release" || e.part_of ? "release" : "");
@@ -569,8 +590,8 @@ function Grid({
               >
                 <span className="ec-chip-title">{e.title}</span>
                 <span className="ec-chip-meta">
-                  <DestinationBadges channels={eventDestinations(e)} />
-                  <StatusBadge value={entryStatus(e)} />
+                  <DestinationBadges channels={eventDestinations(e)} states={channelStateMap(e)} />
+                  {!e.part_of && <StatusBadge value={entryStatus(e)} />}
                 </span>
               </a>
             ))}
@@ -648,12 +669,12 @@ function AgendaEntry({ brands, event: e, date }: { brands: Brand[]; event: Calen
       />
       <span className="ec-row-content">
         {date && <time className="ec-list-date" dateTime={date} title={agendaDate(date)}>{agendaDate(date)}</time>}
-        <span className="ec-title">{e.title || "Untitled"}</span>
+        <span className={`ec-title ${e.part_of ? "follow-up" : ""}`}>{e.title || "Untitled"}</span>
         <span className="ec-row-meta">
-          <StatusBadge value={entryStatus(e)} />
-          <DestinationBadges channels={eventDestinations(e)} />
+          {!e.part_of && <StatusBadge value={entryStatus(e)} />}
+          <DestinationBadges channels={eventDestinations(e)} states={channelStateMap(e)} />
           <span className="ec-meta">
-            {[e.kind === "release" ? "Release" : e.part_of ? "Channels only" : "", channelSummary(e), brandName(brands, e.brand_id)].filter(Boolean).join(" · ")}
+            {[e.kind === "release" ? "Release" : followUpLabel(e), channelSummary(e), brandName(brands, e.brand_id)].filter(Boolean).join(" · ")}
           </span>
         </span>
       </span>
