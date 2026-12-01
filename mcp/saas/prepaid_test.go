@@ -532,13 +532,16 @@ func TestAccountKeys_APIGatewayProvider(t *testing.T) {
 	app := &App{}
 	provider := map[string]any{
 		"app": "api", "create_tool": "api_key_create", "list_tool": "api_key_list_by_subject", "revoke_tool": "api_key_revoke",
-		"args":      map[string]any{"api_slug": "apteva", "scopes": []any{"mail:send", "mail:read"}},
-		"arg_names": map[string]any{"label": "name", "token_id": "id"},
+		"args":         map[string]any{"api_slug": "apteva", "scopes": []any{"mail:send", "mail:read"}},
+		"arg_names":    map[string]any{"label": "name", "token_id": "id"},
+		"result_paths": map[string]any{"id": "key.id", "secret": "secret", "display": "key.key_prefix"},
 	}
 	for _, bad := range []map[string]any{
 		{"app": "api", "create_tool": "api_key_create"},
 		{"app": "api", "create_tool": "api_key_create", "revoke_tool": "api_key_revoke", "args": "apteva"},
 		{"app": "api", "create_tool": "api_key_create", "revoke_tool": "api_key_revoke", "arg_names": map[string]any{"label": ""}},
+		{"app": "api", "create_tool": "api_key_create", "revoke_tool": "api_key_revoke", "result_paths": map[string]any{"token": "secret"}},
+		{"app": "api", "create_tool": "api_key_create", "revoke_tool": "api_key_revoke", "result_paths": map[string]any{"id": ""}},
 	} {
 		if _, err := app.toolPlanUpsert(ctx, map[string]any{"key": "one", "name": "One", "billing_mode": "free", "metadata": map[string]any{"credential_provider": bad}}); err == nil {
 			t.Fatalf("plan with credential_provider %#v should be refused", bad)
@@ -559,7 +562,7 @@ func TestAccountKeys_APIGatewayProvider(t *testing.T) {
 	}
 	res := asMap(t, out)
 	key := res["key"].(*AccountKey)
-	if res["token"] != "aptv_api_secret" || key.ProviderApp != "api" || key.TokenID == 0 || key.Display != "aptv_api_ab12" {
+	if res["token"] != "aptv_api_secret" || key.ProviderApp != "api" || key.TokenID == 0 || key.Display != "aptv_api_ab12" || key.Label != "acme key" {
 		t.Fatalf("create = %#v key=%#v", res, key)
 	}
 	in := pf.lastCall("api", "api_key_create")

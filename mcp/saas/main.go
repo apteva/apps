@@ -192,7 +192,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			"plan_key": strSchema(), "app_name": strSchema(), "tool_name": strSchema(), "feature_prefix": strSchema(), "feature_key": strSchema(),
 			"read_path": strSchema(), "quantity_path": strSchema(), "call_args": objSchema(), "metadata": objSchema(),
 		}, []string{"plan_key", "app_name", "tool_name"}), Handler: a.toolPlanUsageSourceAdd},
-		{Name: "saas_plan_action_add", Description: "Register a generic fulfillment action for a SaaS plan lifecycle event. execution_kind: app (default; app_name + tool_name), integration_execute, or function (tool_name = a Function's name; its event is the expanded args, a failed run fails the action, and its JSON result is what store reads).", InputSchema: schemaObject(map[string]any{
+		{Name: "saas_plan_action_add", Description: "Register a generic fulfillment action for a SaaS plan lifecycle event. execution_kind: app (default; app_name + tool_name) or integration_execute. A Function runs as an app action on functions/functions_invoke with args {name, event, fail_on_error: true, parse_response: true}; store reads response_json.<field>.", InputSchema: schemaObject(map[string]any{
 			"plan_key": strSchema(), "event": strSchema(), "execution_kind": strSchema(), "app_name": strSchema(), "tool_name": strSchema(),
 			"args": objSchema(), "store": objSchema(), "failure_mode": strSchema(), "execution_policy": strSchema(),
 			"persist_input": strSchema(), "persist_output": strSchema(), "sensitive_input_paths": strArraySchema(), "sensitive_output_paths": strArraySchema(),
@@ -2457,16 +2457,22 @@ func (a *App) runFulfillmentForPlan(ctx *sdk.AppCtx, pid string, acct *Account, 
 		}
 		templateAccount := *acct
 		templateAccount.PlanKey = planKey
-		args, _ := expandFulfillmentValue(mapFromAny(action.Args), fulfillmentTemplateContext(pid, &templateAccount, customer, plan)).(map[string]any)
-		if args == nil {
-			args = map[string]any{}
-		}
-		args["_project_id"] = pid
 		runTransitionID := transitionID
 		if action.ExecutionPolicy == "always" {
 			runTransitionID = transitionID + ":" + newID("inv")
 		}
-		args["idempotency_key"] = fulfillmentIdempotencyKey(pid, acct.ID, action.ID, runTransitionID)
+		idemKey := fulfillmentIdempotencyKey(pid, acct.ID, action.ID, runTransitionID)
+		// {{run.idempotency_key}} lets an action pass the key under the
+		// target's own field name or inside a payload (e.g. a Function's
+		// event), for tools that don't declare idempotency_key.
+		tmplCtx := fulfillmentTemplateContext(pid, &templateAccount, customer, plan)
+		tmplCtx["run"] = map[string]any{"idempotency_key": idemKey, "event": event}
+		args, _ := expandFulfillmentValue(mapFromAny(action.Args), tmplCtx).(map[string]any)
+		if args == nil {
+			args = map[string]any{}
+		}
+		args["_project_id"] = pid
+		args["idempotency_key"] = idemKey
 		run, phase, recErr := dbFulfillmentRunReserve(ctx.AppDB(), pid, acct.ID, &action, runTransitionID, args, fulfillmentClaimTimeout)
 		if recErr != nil {
 			return runs, recErr
@@ -4088,6 +4094,10 @@ func dbUsageSources(db *sql.DB, pid, planKey string) ([]UsageSource, error) {
 	return out, rows.Err()
 }
 
+func validExecutionKind(kind string) bool {
+	return kind == "app" || kind == "integration_execute"
+}
+
 func dbPlanActionInsert(db *sql.DB, pid string, args map[string]any) (*PlanAction, error) {
 	planKey, err := normalizeKey(strArg(args, "plan_key"))
 	if err != nil {
@@ -4105,10 +4115,6 @@ func dbPlanActionInsert(db *sql.DB, pid string, args map[string]any) (*PlanActio
 		return nil, fmt.Errorf("unsupported execution_kind %q", executionKind)
 	}
 	app, tool := strArg(args, "app_name"), strArg(args, "tool_name")
-	if executionKind == "function" {
-		// tool_name names the Function; Functions runs it.
-		app = "functions"
-	}
 	if tool == "" || (executionKind == "app" && app == "") {
 		return nil, errors.New("tool_name is required; app_name is also required for app execution")
 	}

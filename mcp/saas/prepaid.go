@@ -60,6 +60,11 @@ type credentialProvider struct {
 	// ArgNames renames SaaS's input fields for providers that call them
 	// something else, e.g. {"label":"name","token_id":"id"}.
 	ArgNames map[string]string `json:"arg_names,omitempty"`
+	// ResultPaths say where the create response holds the new key's id,
+	// secret and display, e.g. {"id":"key.id","secret":"secret"}. Missing
+	// paths use llm's shape: {token: {id, token, display}} or {id, token,
+	// display}.
+	ResultPaths map[string]string `json:"result_paths,omitempty"`
 }
 
 // input builds a provider call: the fixed args, then SaaS's fields,
@@ -82,21 +87,18 @@ func (p credentialProvider) input(fields map[string]any) map[string]any {
 	return out
 }
 
-// createdCredential reads the new credential's id, secret and display
-// from either provider shape: llm's {id, token, display} or the API
-// Gateway's {key: {id, key_prefix}, secret}.
-func createdCredential(created map[string]any) (int64, string, string) {
-	key := mapFromAny(created["key"])
-	id := int64FromAny(created["id"])
-	if id == 0 {
-		id = int64FromAny(key["id"])
+// createdCredential reads the new key's id, secret and display from a
+// create response, through result_paths or llm's default shape.
+func (p credentialProvider) createdCredential(created map[string]any) (int64, string, string) {
+	base := firstNonEmptyMap(unwrapMap(created, "token"), created)
+	read := func(field, def string) any {
+		if path := strings.TrimSpace(p.ResultPaths[field]); path != "" {
+			v, _ := valueAtPath(created, path)
+			return v
+		}
+		return base[def]
 	}
-	secret := strFromAny(created["token"])
-	if secret == "" {
-		secret = strFromAny(created["secret"])
-	}
-	display := firstNonEmpty(strFromAny(created["display"]), strFromAny(key["key_prefix"]))
-	return id, secret, display
+	return int64FromAny(read("id", "id")), strFromAny(read("secret", "token")), strFromAny(read("display", "display"))
 }
 
 type prepaidSettings struct {
@@ -137,6 +139,12 @@ func prepaidSettingsFromMetadata(meta map[string]any) prepaidSettings {
 			ListTool:   strings.TrimSpace(strArg(raw, "list_tool")),
 			RevokeTool: strings.TrimSpace(strArg(raw, "revoke_tool")),
 			Args:       mapFromAny(raw["args"]),
+		}
+		if paths := mapFromAny(raw["result_paths"]); len(paths) > 0 {
+			s.Provider.ResultPaths = map[string]string{}
+			for k, v := range paths {
+				s.Provider.ResultPaths[k] = strFromAny(v)
+			}
 		}
 		if names := mapFromAny(raw["arg_names"]); len(names) > 0 {
 			s.Provider.ArgNames = map[string]string{}
@@ -196,6 +204,20 @@ func validateCredentialProvider(metadata map[string]any) error {
 	}
 	if v, ok := cfg["args"]; ok && v != nil && mapFromAny(v) == nil {
 		return errors.New("metadata.credential_provider.args must be an object")
+	}
+	if v, ok := cfg["result_paths"]; ok && v != nil {
+		paths := mapFromAny(v)
+		if paths == nil {
+			return errors.New("metadata.credential_provider.result_paths must be an object")
+		}
+		for field, path := range paths {
+			if field != "id" && field != "secret" && field != "display" {
+				return fmt.Errorf("metadata.credential_provider.result_paths.%s: only id, secret and display", field)
+			}
+			if p, ok := path.(string); !ok || strings.TrimSpace(p) == "" {
+				return fmt.Errorf("metadata.credential_provider.result_paths.%s must be a path such as key.id", field)
+			}
+		}
 	}
 	if v, ok := cfg["arg_names"]; ok && v != nil {
 		names := mapFromAny(v)
@@ -1320,7 +1342,9 @@ func (a *App) toolAccountKeysCreate(ctx *sdk.AppCtx, args map[string]any) (any, 
 	if ctx.PlatformAPI() == nil {
 		return nil, errors.New("platform API unavailable")
 	}
-	label := strings.TrimSpace(strArg(args, "label"))
+	// A key always has a readable name, saved on the SaaS row and sent to
+	// the provider (some providers require one).
+	label := firstNonEmpty(strings.TrimSpace(strArg(args, "label")), firstNonEmpty(acct.Slug, acct.ID)+" key")
 	space := strings.TrimSpace(strArg(args, "project"))
 	metadata := map[string]any{"account_id": acct.ID}
 	if space != "" {
@@ -1334,11 +1358,6 @@ func (a *App) toolAccountKeysCreate(ctx *sdk.AppCtx, args map[string]any) (any, 
 		"metadata":     metadata,
 		"admission":    map[string]any{"app": "saas", "authorize_tool": "saas_usage_authorize", "settle_tool": "saas_usage_settle", "fail_mode": "closed"},
 	})
-	if to := strings.TrimSpace(provider.ArgNames["label"]); label == "" && to != "" {
-		// A provider that renames label (the API Gateway's required name)
-		// gets a readable default instead of an empty one.
-		input[to] = firstNonEmpty(acct.Slug, acct.ID) + " key"
-	}
 	if prefix := strings.TrimSpace(strArg(args, "prefix")); prefix != "" {
 		input["prefix"] = prefix
 	}
@@ -1349,8 +1368,7 @@ func (a *App) toolAccountKeysCreate(ctx *sdk.AppCtx, args map[string]any) (any, 
 	if err := ctx.PlatformAPI().CallAppResult(provider.App, provider.CreateTool, input, &created); err != nil {
 		return nil, fmt.Errorf("create key: %w", err)
 	}
-	created = firstNonEmptyMap(unwrapMap(created, "token"), created)
-	tokenID, secret, display := createdCredential(created)
+	tokenID, secret, display := provider.createdCredential(created)
 	if tokenID == 0 || secret == "" {
 		return nil, errors.New("credential provider returned no token id or secret")
 	}

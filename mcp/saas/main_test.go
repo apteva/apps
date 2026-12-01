@@ -275,9 +275,24 @@ func (p *platformStub) CallAppResult(appName, tool string, input map[string]any,
 	case "contacts_search":
 		body = map[string]any{"contacts": []any{}, "count": 0, "total": p.contacts, "offset": input["offset"]}
 	case "functions_invoke":
-		body = map[string]any{"status": firstNonEmpty(p.functionStatus, "ok"), "response": firstNonEmpty(p.functionResponse, "{}"), "invocation_id": 215}
-		if body["status"] != "ok" {
-			body["response"] = ""
+		// Functions >= 1.25.0: fail_on_error turns a failed run into a tool
+		// error; parse_response adds response_json.
+		status := firstNonEmpty(p.functionStatus, "ok")
+		if status != "ok" && input["fail_on_error"] == true {
+			return fmt.Errorf("functions.functions_invoke: tool returned error: function %s failed: status %s, invocation 215", strArg(input, "name"), status)
+		}
+		response := firstNonEmpty(p.functionResponse, "{}")
+		if status != "ok" {
+			response = ""
+		}
+		body = map[string]any{"status": status, "response": response, "invocation_id": 215}
+		if input["parse_response"] == true {
+			var parsed any
+			if json.Unmarshal([]byte(response), &parsed) == nil {
+				body["response_json"] = parsed
+			}
+		}
+		if status != "ok" {
 			body["stderr"] = "Error: secret-ish detail"
 		}
 	default:
@@ -325,7 +340,7 @@ func TestEmbeddedManifest_Valid(t *testing.T) {
 		t.Errorf("manifest.Name=%q, want saas", m.Name)
 	}
 	if m.Version != "0.15.0" {
-		t.Errorf("manifest.Version=%q, want 0.14.1", m.Version)
+		t.Errorf("manifest.Version=%q, want 0.15.0", m.Version)
 	}
 	if !m.Requires.DynamicAppCalls {
 		t.Error("manifest should allow dynamic app calls for configured usage sources")
