@@ -159,7 +159,7 @@ export default function SeriesChart({ multi, config, height = 180 }: {
       </div>
     </div>
     <div className="relative text-text-dim" style={{ marginLeft: 60, height: 14, fontSize: 10 }} aria-hidden="true">
-      {axisRows.map((row, b) => b % every === 0 || b === buckets - 1 ? <span key={b} className="absolute whitespace-nowrap" style={{ left: `${cx(b) / W * 100}%`, transform: "translateX(-50%)" }}>{axisLabel(row, config.interval, b === 0)}</span> : null)}
+      {axisRows.map((row, b) => (b % every === 0 && buckets - 1 - b >= every) || b === buckets - 1 ? <span key={b} className="absolute whitespace-nowrap" style={{ left: `${cx(b) / W * 100}%`, transform: "translateX(-50%)" }}>{axisLabel(row, config.interval, b === 0)}</span> : null)}
     </div>
   </div>;
 }

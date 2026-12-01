@@ -495,7 +495,7 @@ describe("tracking tag cross-domain handoff", () => {
     const approved = new URL(link(t, "https://app.example.org/signup?plan=pro"));
     const [vid, sid, at] = approved.searchParams.get("_apa")!.split(".");
     expect(vid).toBe(t.window.apa.visitorId());
-    expect(sid).toBe(new URL(t.fetched[0]).searchParams.get("sid"));
+    expect(sid).toBe(new URL(t.fetched[0]).searchParams.get("sid")!);
     expect(parseInt(at, 36)).toBe(1_000_000);
     expect(approved.searchParams.get("plan")).toBe("pro");
     expect(link(t, "https://other.example.net/")).toBe("https://other.example.net/");

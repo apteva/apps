@@ -76,3 +76,19 @@ export function widgetQueryRequest(api: string, kind: "trend" | "ranking", confi
 export function globalProjects(data: Record<string, any> | null): GlobalProject[] {
   return Array.isArray(data?.projects) ? data.projects.filter((p: any) => typeof p?.id === "string").map((p: any) => ({ id: p.id, name: String(p.name || p.id) })) : [];
 }
+
+// EACH is the filter choice "All, by <filter>": one query per configured
+// value instead of one combined query, so a trend draws a line per value and
+// a ranking says which value each row comes from.
+export const EACH = "__each__";
+export function splitConfigs(config: WidgetConfig, field: string, values: string[]): Array<{ value: string; config: WidgetConfig }> {
+  return values.map(value => ({ value, config: { ...config, where: { ...config.where, [field]: value } } }));
+}
+export type SplitRow = { label: string; value: number; count: number; group: string };
+// mergeRankings keeps the overall top rows across the per-value rankings. Each
+// value's own top `limit` rows always include its share of the overall top.
+export function mergeRankings(parts: Array<{ value: string; data: Record<string, any> | null }>, limit: number, order = "desc"): SplitRow[] {
+  const rows = parts.flatMap(part => rankingRows(part.data).map(row => ({ ...row, group: part.value })));
+  rows.sort((a, b) => order === "asc" ? a.value - b.value : b.value - a.value);
+  return rows.slice(0, limit);
+}
