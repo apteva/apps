@@ -43,7 +43,7 @@ func TestHistoryFillsInPastEventsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake := &fakeHistory{pages: map[string]sdk.EventHistoryPage{
-		"":  {Events: []sdk.HistoricalEvent{saleEvent("e1", "2026-05-02", 1000), saleEvent("e2", "2026-05-20 11:15:01.703+00", 2500)}, NextCursor: "p2"},
+		"":   {Events: []sdk.HistoricalEvent{saleEvent("e1", "2026-05-02", 1000), saleEvent("e2", "2026-05-20 11:15:01.703+00", 2500)}, NextCursor: "p2"},
 		"p2": {Events: []sdk.HistoricalEvent{saleEvent("e3", "2026-07-07 14:20:43", 400)}},
 	}}
 
@@ -53,6 +53,16 @@ func TestHistoryFillsInPastEventsOnce(t *testing.T) {
 	}
 	if load.SourceInstallID != 7 || load.Status != "running" {
 		t.Fatalf("load=%+v", load)
+	}
+	// Another project with its own shop install resolves to that one.
+	if _, err := insertEvent(db, EventInsert{TS: 1, App: "shop", Topic: "sale.refunded", ProjectID: "p2", InstallID: 42, Source: "bus", Props: `{}`}); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := startHistoryLoad(db, "p2", "shop", "sale.settled", 0); err != nil || other.SourceInstallID != 42 {
+		t.Fatalf("p2 load=%+v err=%v, want install 42", other, err)
+	}
+	if _, err := db.Exec(`DELETE FROM history_loads WHERE project_id='p2'`); err != nil {
+		t.Fatal(err)
 	}
 	for run := 0; run < 2; run++ {
 		if run == 1 {

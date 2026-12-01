@@ -88,17 +88,29 @@ func listHistoryLoads(db sqlRunner, projectID string) ([]historyLoad, error) {
 }
 
 // resolveSourceInstall finds the producer's installation from events already
-// captured from it. There is one sidecar per app name, so any row will do.
-func resolveSourceInstall(db sqlRunner, app, topic string) (int64, error) {
-	var id int64
-	err := db.QueryRow(`SELECT install_id FROM events WHERE app=? AND topic=? AND install_id>0 LIMIT 1`, app, topic).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = db.QueryRow(`SELECT install_id FROM events WHERE app=? AND install_id>0 LIMIT 1`, app).Scan(&id)
+// captured from it: first one that sent events to this project (an app may
+// have a project install beside its global one), then any.
+func resolveSourceInstall(db sqlRunner, projectID, app, topic string) (int64, error) {
+	queries := []struct {
+		sql  string
+		args []any
+	}{
+		{`SELECT install_id FROM events WHERE app=? AND topic=? AND project_id=? AND install_id>0 LIMIT 1`, []any{app, topic, projectID}},
+		{`SELECT install_id FROM events WHERE project_id=? AND app=? AND install_id>0 LIMIT 1`, []any{projectID, app}},
+		{`SELECT install_id FROM events WHERE app=? AND topic=? AND install_id>0 LIMIT 1`, []any{app, topic}},
+		{`SELECT install_id FROM events WHERE app=? AND install_id>0 LIMIT 1`, []any{app}},
 	}
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("no events from %s yet, so its installation is unknown; pass source_install_id", app)
+	for _, q := range queries {
+		var id int64
+		err := db.QueryRow(q.sql, q.args...).Scan(&id)
+		if err == nil {
+			return id, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
 	}
-	return id, err
+	return 0, fmt.Errorf("no events from %s yet, so its installation is unknown; pass source_install_id", app)
 }
 
 // startHistoryLoad creates or restarts the load of one topic into a project.
@@ -114,7 +126,7 @@ func startHistoryLoad(db sqlRunner, projectID, app, topic string, installID int6
 	}
 	if installID <= 0 {
 		var err error
-		if installID, err = resolveSourceInstall(db, app, topic); err != nil {
+		if installID, err = resolveSourceInstall(db, projectID, app, topic); err != nil {
 			return nil, err
 		}
 	}
