@@ -165,6 +165,12 @@ func (a *App) Workers() []sdk.Worker {
 		Run: func(_ context.Context, ctx *sdk.AppCtx) error {
 			return a.runIncludedUsage(ctx)
 		},
+	}, {
+		Name:     "cancel-grace",
+		Schedule: "@every 10m",
+		Run: func(_ context.Context, ctx *sdk.AppCtx) error {
+			return a.runCancelGrace(ctx)
+		},
 	}}
 }
 
@@ -192,7 +198,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			"plan_key": strSchema(), "app_name": strSchema(), "tool_name": strSchema(), "feature_prefix": strSchema(), "feature_key": strSchema(),
 			"read_path": strSchema(), "quantity_path": strSchema(), "call_args": objSchema(), "metadata": objSchema(),
 		}, []string{"plan_key", "app_name", "tool_name"}), Handler: a.toolPlanUsageSourceAdd},
-		{Name: "saas_plan_action_add", Description: "Register a generic fulfillment action for a SaaS plan lifecycle event.", InputSchema: schemaObject(map[string]any{
+		{Name: "saas_plan_action_add", Description: "Register a generic fulfillment action for a SaaS plan lifecycle event. execution_kind: app (default; app_name + tool_name) or integration_execute. A Function runs as an app action on functions/functions_invoke with args {name, event, fail_on_error: true, parse_response: true}; store reads response_json.<field>.", InputSchema: schemaObject(map[string]any{
 			"plan_key": strSchema(), "event": strSchema(), "execution_kind": strSchema(), "app_name": strSchema(), "tool_name": strSchema(),
 			"args": objSchema(), "store": objSchema(), "failure_mode": strSchema(), "execution_policy": strSchema(),
 			"persist_input": strSchema(), "persist_output": strSchema(), "sensitive_input_paths": strArraySchema(), "sensitive_output_paths": strArraySchema(),
@@ -216,7 +222,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		}, []string{"owner_email", "slug"}), Handler: a.toolCheckoutCreate},
 		{Name: "saas_checkout_get", Description: "Fetch durable checkout status and payment/setup URL.", InputSchema: schemaObject(map[string]any{"checkout_id": strSchema()}, []string{"checkout_id"}), Handler: a.toolCheckoutGet},
 		{Name: "saas_checkout_mark_paid", Description: "Administratively record a manual checkout payment through Billing. method: wire (default), cash, check, other or stripe; manual is accepted as other.", InputSchema: schemaObject(map[string]any{"checkout_id": strSchema(), "amount_cents": intSchema(), "method": map[string]any{"type": "string", "enum": manualPaymentMethods}, "notes": strSchema()}, []string{"checkout_id"}), Handler: a.toolCheckoutMarkPaid},
-		{Name: "saas_fulfillment_run", Description: "Run or retry configured fulfillment actions for a SaaS account lifecycle event.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "event": strSchema()}, []string{"account_id", "event"}), Handler: a.toolFulfillmentRun},
+		{Name: "saas_fulfillment_run", Description: "Run or retry configured fulfillment actions for a SaaS account lifecycle event. A failed account whose actions now all succeed moves on to its target status (recovered: true).", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "event": strSchema()}, []string{"account_id", "event"}), Handler: a.toolFulfillmentRun},
 		{Name: "saas_account_create", Description: "Create a SaaS account and apply plan access.", InputSchema: schemaObject(map[string]any{
 			"customer_id": intSchema(), "customer_email": strSchema(), "customer_name": strSchema(), "owner_email": strSchema(), "slug": strSchema(), "plan_key": strSchema(),
 			"billing_customer_id": intSchema(), "auth_org_id": intSchema(), "auth_user_id": intSchema(), "subscription_id": intSchema(), "create_owner_user": boolSchema(), "send_password_reset": boolSchema(), "metadata": objSchema(),
@@ -236,7 +242,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		}, nil), Handler: a.toolAccountList},
 		{Name: "saas_billing_sync", Description: "Refresh linked Billing invoice/payment projections.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "limit": intSchema(), "offset": intSchema()}, nil), Handler: a.toolBillingSync},
 		{Name: "saas_account_suspend", Description: "Suspend a SaaS account.", InputSchema: accountIDSchema(), Handler: a.toolAccountSuspend},
-		{Name: "saas_account_resume", Description: "Resume a SaaS account.", InputSchema: accountIDSchema(), Handler: a.toolAccountResume},
+		{Name: "saas_account_resume", Description: "Resume a suspended or past-due SaaS account, or reactivate a cancelled one when the plan's metadata.reactivation allows it (within_grace or always; paid plans come back through a new subscription). Runs account_resumed actions.", InputSchema: accountIDSchema(), Handler: a.toolAccountResume},
 		{Name: "saas_account_cancel", Description: "Cancel a SaaS account and its subscription. When the plan sets cancel_at_period_end, the account keeps access until the paid period ends and is cancelled (with its cancel actions) when Subscriptions reports the subscription ended; immediate: true cuts access now. A failed subscription cancel is recorded on the account and retried.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "reason": strSchema(), "actor": strSchema(), "immediate": boolSchema()}, []string{"account_id"}), Handler: a.toolAccountCancel},
 		{Name: "saas_subscription_sync", Description: "Apply subscription status to a SaaS account.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "subscription_id": intSchema(), "subscription_status": strSchema(), "actor": strSchema(), "allow_cancelled_reactivation": boolSchema()}, []string{"subscription_status"}), Handler: a.toolSubscriptionSync},
 		{Name: "saas_usage_sync", Description: "Pull live usage gauges from configured sources.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "status": strSchema()}, nil), Handler: a.toolUsageSync},
@@ -983,12 +989,19 @@ func (a *App) toolFulfillmentRun(ctx *sdk.AppCtx, args map[string]any) (any, err
 	if err != nil || acct == nil {
 		return nil, firstErr(err, errors.New("account not found"))
 	}
-	runs, err := a.runFulfillment(ctx, pid, acct, normalizeFulfillmentEvent(strArg(args, "event")))
+	event := normalizeFulfillmentEvent(strArg(args, "event"))
+	runs, err := a.runFulfillment(ctx, pid, acct, event)
+	if err != nil {
+		return nil, err
+	}
+	// Every required action has now succeeded: an account that failed in
+	// this transition moves on to its target status.
+	recovered, err := a.recoverFailedAccount(ctx, pid, acct, event)
 	if err != nil {
 		return nil, err
 	}
 	acct, _ = dbAccountGet(ctx.AppDB(), pid, acct.ID)
-	return map[string]any{"account": acct, "runs": runs, "count": len(runs)}, nil
+	return map[string]any{"account": acct, "runs": runs, "count": len(runs), "recovered": recovered}, nil
 }
 
 func (a *App) toolAccountCreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -1481,6 +1494,12 @@ func (a *App) toolAccessCheck(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		return nil, fmt.Errorf("check entitlement %s: %w", feature, err)
 	}
 	allowedStatus := acct.Status == StatusActive
+	graceUntil := ""
+	if g, ok := accountCancelGrace(acct); ok && acct.Status == StatusCancelled && g.active(lifecycleNow()) {
+		// Not allowed, but in the plan's cancellation grace: the service
+		// decides what still works (e.g. read-only) until this time.
+		graceUntil = g.Until.Format(time.RFC3339)
+	}
 	usage, err := dbUsageTotals(ctx.AppDB(), pid, map[string]any{"account_id": acct.ID, "feature_key": feature})
 	if err != nil {
 		return nil, err
@@ -1506,6 +1525,9 @@ func (a *App) toolAccessCheck(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		"usage_unknown": usageUnknown,
 		"stale_sources": staleSources,
 		"usage":         usage,
+	}
+	if graceUntil != "" {
+		out["cancel_grace_until"] = graceUntil
 	}
 	// Prepaid accounts also need credit: access depends on the balance,
 	// not on a plan payment.
@@ -2457,16 +2479,22 @@ func (a *App) runFulfillmentForPlan(ctx *sdk.AppCtx, pid string, acct *Account, 
 		}
 		templateAccount := *acct
 		templateAccount.PlanKey = planKey
-		args, _ := expandFulfillmentValue(mapFromAny(action.Args), fulfillmentTemplateContext(pid, &templateAccount, customer, plan)).(map[string]any)
-		if args == nil {
-			args = map[string]any{}
-		}
-		args["_project_id"] = pid
 		runTransitionID := transitionID
 		if action.ExecutionPolicy == "always" {
 			runTransitionID = transitionID + ":" + newID("inv")
 		}
-		args["idempotency_key"] = fulfillmentIdempotencyKey(pid, acct.ID, action.ID, runTransitionID)
+		idemKey := fulfillmentIdempotencyKey(pid, acct.ID, action.ID, runTransitionID)
+		// {{run.idempotency_key}} lets an action pass the key under the
+		// target's own field name or inside a payload (e.g. a Function's
+		// event), for tools that don't declare idempotency_key.
+		tmplCtx := fulfillmentTemplateContext(pid, &templateAccount, customer, plan)
+		tmplCtx["run"] = map[string]any{"idempotency_key": idemKey, "event": event}
+		args, _ := expandFulfillmentValue(mapFromAny(action.Args), tmplCtx).(map[string]any)
+		if args == nil {
+			args = map[string]any{}
+		}
+		args["_project_id"] = pid
+		args["idempotency_key"] = idemKey
 		run, phase, recErr := dbFulfillmentRunReserve(ctx.AppDB(), pid, acct.ID, &action, runTransitionID, args, fulfillmentClaimTimeout)
 		if recErr != nil {
 			return runs, recErr
@@ -2808,7 +2836,9 @@ func (a *App) setAccountStatus(ctx *sdk.AppCtx, args map[string]any, status, eve
 		return out, nil
 	}
 	if acct.Status == StatusCancelled && status == StatusActive && !boolArg(args, "allow_cancelled_reactivation") {
-		return nil, errors.New("cancelled account requires explicit reactivation policy")
+		if err := a.reactivationError(ctx, pid, acct, event); err != nil {
+			return nil, err
+		}
 	}
 	sourceKey := event + ":" + status
 	if subID := firstNonZero(int64Arg(args, "subscription_id"), int64PtrValue(acct.SubscriptionID)); subID != 0 && strings.HasPrefix(event, "subscription.") {
@@ -2840,13 +2870,7 @@ func (a *App) setAccountStatus(ctx *sdk.AppCtx, args map[string]any, status, eve
 			return nil, err
 		}
 	}
-	pricing.invalidateAccount(pid, acct.ID)
-	if status == StatusActive {
-		a.ensureIncludedUsageSoft(ctx, pid, acct.ID)
-	}
-	if status == StatusCancelled {
-		a.revokeAllAccountKeys(ctx, pid, acct.ID)
-	}
+	a.afterAccountStatus(ctx, pid, acct, acct.Status, status)
 	acct, err = dbAccountGet(ctx.AppDB(), pid, acct.ID)
 	if err != nil {
 		return nil, err
@@ -3681,6 +3705,12 @@ func dbPlanUpsert(db *sql.DB, pid string, args map[string]any) (*Plan, error) {
 			return nil, err
 		}
 	}
+	if err := validateCredentialProvider(metadata); err != nil {
+		return nil, err
+	}
+	if err := validateLifecyclePolicy(metadata); err != nil {
+		return nil, err
+	}
 	if err := validatePlanAuthOrg(db, pid, key, metadata); err != nil {
 		return nil, err
 	}
@@ -4085,6 +4115,10 @@ func dbUsageSources(db *sql.DB, pid, planKey string) ([]UsageSource, error) {
 	return out, rows.Err()
 }
 
+func validExecutionKind(kind string) bool {
+	return kind == "app" || kind == "integration_execute"
+}
+
 func dbPlanActionInsert(db *sql.DB, pid string, args map[string]any) (*PlanAction, error) {
 	planKey, err := normalizeKey(strArg(args, "plan_key"))
 	if err != nil {
@@ -4098,7 +4132,7 @@ func dbPlanActionInsert(db *sql.DB, pid string, args map[string]any) (*PlanActio
 		return nil, errors.New("event required")
 	}
 	executionKind := firstNonEmpty(strArg(args, "execution_kind"), "app")
-	if executionKind != "app" && executionKind != "integration_execute" {
+	if !validExecutionKind(executionKind) {
 		return nil, fmt.Errorf("unsupported execution_kind %q", executionKind)
 	}
 	app, tool := strArg(args, "app_name"), strArg(args, "tool_name")
@@ -4169,7 +4203,7 @@ func dbPlanActionUpdate(db *sql.DB, pid string, args map[string]any) (*PlanActio
 	vals := []any{}
 	if _, ok := args["execution_kind"]; ok {
 		executionKind := firstNonEmpty(strArg(args, "execution_kind"), "app")
-		if executionKind != "app" && executionKind != "integration_execute" {
+		if !validExecutionKind(executionKind) {
 			return nil, fmt.Errorf("unsupported execution_kind %q", executionKind)
 		}
 		if executionKind == "app" && existing.AppName == "" {

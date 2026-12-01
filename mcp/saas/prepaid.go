@@ -54,6 +54,51 @@ type credentialProvider struct {
 	CreateTool string `json:"create_tool"`
 	ListTool   string `json:"list_tool,omitempty"`
 	RevokeTool string `json:"revoke_tool"`
+	// Args are fixed inputs added to every provider call, e.g. the API
+	// Gateway's api_slug or default scopes. SaaS's own fields win.
+	Args map[string]any `json:"args,omitempty"`
+	// ArgNames renames SaaS's input fields for providers that call them
+	// something else, e.g. {"label":"name","token_id":"id"}.
+	ArgNames map[string]string `json:"arg_names,omitempty"`
+	// ResultPaths say where the create response holds the new key's id,
+	// secret and display, e.g. {"id":"key.id","secret":"secret"}. Missing
+	// paths use llm's shape: {token: {id, token, display}} or {id, token,
+	// display}.
+	ResultPaths map[string]string `json:"result_paths,omitempty"`
+}
+
+// input builds a provider call: the fixed args, then SaaS's fields,
+// then renames.
+func (p credentialProvider) input(fields map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range p.Args {
+		out[k] = v
+	}
+	for k, v := range fields {
+		out[k] = v
+	}
+	for from, to := range p.ArgNames {
+		from, to = strings.TrimSpace(from), strings.TrimSpace(to)
+		if v, ok := out[from]; ok && to != "" && to != from && from != "_project_id" {
+			delete(out, from)
+			out[to] = v
+		}
+	}
+	return out
+}
+
+// createdCredential reads the new key's id, secret and display from a
+// create response, through result_paths or llm's default shape.
+func (p credentialProvider) createdCredential(created map[string]any) (int64, string, string) {
+	base := firstNonEmptyMap(unwrapMap(created, "token"), created)
+	read := func(field, def string) any {
+		if path := strings.TrimSpace(p.ResultPaths[field]); path != "" {
+			v, _ := valueAtPath(created, path)
+			return v
+		}
+		return base[def]
+	}
+	return int64FromAny(read("id", "id")), strFromAny(read("secret", "token")), strFromAny(read("display", "display"))
 }
 
 type prepaidSettings struct {
@@ -93,6 +138,19 @@ func prepaidSettingsFromMetadata(meta map[string]any) prepaidSettings {
 			CreateTool: strings.TrimSpace(strArg(raw, "create_tool")),
 			ListTool:   strings.TrimSpace(strArg(raw, "list_tool")),
 			RevokeTool: strings.TrimSpace(strArg(raw, "revoke_tool")),
+			Args:       mapFromAny(raw["args"]),
+		}
+		if paths := mapFromAny(raw["result_paths"]); len(paths) > 0 {
+			s.Provider.ResultPaths = map[string]string{}
+			for k, v := range paths {
+				s.Provider.ResultPaths[k] = strFromAny(v)
+			}
+		}
+		if names := mapFromAny(raw["arg_names"]); len(names) > 0 {
+			s.Provider.ArgNames = map[string]string{}
+			for k, v := range names {
+				s.Provider.ArgNames[k] = strFromAny(v)
+			}
 		}
 	}
 	if s.MaxOutputTokens <= 0 {
@@ -126,10 +184,50 @@ func validatePrepaidPlan(args map[string]any, metadata map[string]any) error {
 			return fmt.Errorf("metadata.%s must not be negative", key)
 		}
 	}
-	if raw, ok := metadata["credential_provider"]; ok && raw != nil {
-		p := prepaidSettingsFromMetadata(metadata).Provider
-		if p.App == "" || p.CreateTool == "" || p.RevokeTool == "" {
-			return errors.New("metadata.credential_provider requires app, create_tool and revoke_tool")
+	return nil
+}
+
+// validateCredentialProvider checks metadata.credential_provider on any
+// plan: account keys are issued for every billing mode.
+func validateCredentialProvider(metadata map[string]any) error {
+	raw, ok := metadata["credential_provider"]
+	if !ok || raw == nil {
+		return nil
+	}
+	cfg := mapFromAny(raw)
+	if cfg == nil {
+		return errors.New("metadata.credential_provider must be an object")
+	}
+	p := prepaidSettingsFromMetadata(metadata).Provider
+	if p.App == "" || p.CreateTool == "" || p.RevokeTool == "" {
+		return errors.New("metadata.credential_provider requires app, create_tool and revoke_tool")
+	}
+	if v, ok := cfg["args"]; ok && v != nil && mapFromAny(v) == nil {
+		return errors.New("metadata.credential_provider.args must be an object")
+	}
+	if v, ok := cfg["result_paths"]; ok && v != nil {
+		paths := mapFromAny(v)
+		if paths == nil {
+			return errors.New("metadata.credential_provider.result_paths must be an object")
+		}
+		for field, path := range paths {
+			if field != "id" && field != "secret" && field != "display" {
+				return fmt.Errorf("metadata.credential_provider.result_paths.%s: only id, secret and display", field)
+			}
+			if p, ok := path.(string); !ok || strings.TrimSpace(p) == "" {
+				return fmt.Errorf("metadata.credential_provider.result_paths.%s must be a path such as key.id", field)
+			}
+		}
+	}
+	if v, ok := cfg["arg_names"]; ok && v != nil {
+		names := mapFromAny(v)
+		if names == nil {
+			return errors.New("metadata.credential_provider.arg_names must be an object")
+		}
+		for from, to := range names {
+			if name, ok := to.(string); !ok || strings.TrimSpace(name) == "" || from == "_project_id" {
+				return fmt.Errorf("metadata.credential_provider.arg_names.%s must be a non-empty field name", from)
+			}
 		}
 	}
 	return nil
@@ -1244,20 +1342,22 @@ func (a *App) toolAccountKeysCreate(ctx *sdk.AppCtx, args map[string]any) (any, 
 	if ctx.PlatformAPI() == nil {
 		return nil, errors.New("platform API unavailable")
 	}
-	label := strings.TrimSpace(strArg(args, "label"))
+	// A key always has a readable name, saved on the SaaS row and sent to
+	// the provider (some providers require one).
+	label := firstNonEmpty(strings.TrimSpace(strArg(args, "label")), firstNonEmpty(acct.Slug, acct.ID)+" key")
 	space := strings.TrimSpace(strArg(args, "project"))
 	metadata := map[string]any{"account_id": acct.ID}
 	if space != "" {
 		metadata["project"] = space
 	}
-	input := map[string]any{
+	input := provider.input(map[string]any{
 		"_project_id":  pid,
 		"subject_type": accountSubjectType,
 		"subject_id":   acct.ID,
 		"label":        label,
 		"metadata":     metadata,
 		"admission":    map[string]any{"app": "saas", "authorize_tool": "saas_usage_authorize", "settle_tool": "saas_usage_settle", "fail_mode": "closed"},
-	}
+	})
 	if prefix := strings.TrimSpace(strArg(args, "prefix")); prefix != "" {
 		input["prefix"] = prefix
 	}
@@ -1268,22 +1368,20 @@ func (a *App) toolAccountKeysCreate(ctx *sdk.AppCtx, args map[string]any) (any, 
 	if err := ctx.PlatformAPI().CallAppResult(provider.App, provider.CreateTool, input, &created); err != nil {
 		return nil, fmt.Errorf("create key: %w", err)
 	}
-	created = firstNonEmptyMap(unwrapMap(created, "token"), created)
-	tokenID := int64FromAny(created["id"])
-	secret := strFromAny(created["token"])
+	tokenID, secret, display := provider.createdCredential(created)
 	if tokenID == 0 || secret == "" {
 		return nil, errors.New("credential provider returned no token id or secret")
 	}
 	key := &AccountKey{
 		ID: newID("sak"), ProjectID: pid, AccountID: acct.ID, ProviderApp: provider.App, TokenID: tokenID,
-		Label: label, Space: space, Display: strFromAny(created["display"]), Status: keyStatusActive,
+		Label: label, Space: space, Display: display, Status: keyStatusActive,
 	}
 	if _, err := ctx.AppDB().Exec(`INSERT INTO saas_account_keys (id, project_id, account_id, provider_app, token_id, label, space, display, status)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, key.ID, pid, acct.ID, key.ProviderApp, tokenID, label, space, key.Display, keyStatusActive); err != nil {
 		// The key exists at the provider but SaaS could not record it, so
 		// revoke it rather than leave an untracked credential behind.
 		var ignored map[string]any
-		_ = ctx.PlatformAPI().CallAppResult(provider.App, provider.RevokeTool, map[string]any{"_project_id": pid, "token_id": tokenID}, &ignored)
+		_ = ctx.PlatformAPI().CallAppResult(provider.App, provider.RevokeTool, provider.input(map[string]any{"_project_id": pid, "token_id": tokenID}), &ignored)
 		return nil, err
 	}
 	key, _ = scanAccountKey(ctx.AppDB().QueryRow(`SELECT `+accountKeyColumns+` FROM saas_account_keys WHERE id=?`, key.ID))
@@ -1352,12 +1450,11 @@ func (a *App) revokeAccountKey(ctx *sdk.AppCtx, pid string, provider credentialP
 		return errors.New("platform API unavailable")
 	}
 	app := firstNonEmpty(key.ProviderApp, provider.App)
-	tool := provider.RevokeTool
 	if app != provider.App {
-		tool = defaultCredentialProvider().RevokeTool
+		provider = defaultCredentialProvider()
 	}
 	var out map[string]any
-	if err := ctx.PlatformAPI().CallAppResult(app, tool, map[string]any{"_project_id": pid, "token_id": key.TokenID}, &out); err != nil {
+	if err := ctx.PlatformAPI().CallAppResult(app, provider.RevokeTool, provider.input(map[string]any{"_project_id": pid, "token_id": key.TokenID}), &out); err != nil {
 		return fmt.Errorf("revoke key: %w", err)
 	}
 	_, err := ctx.AppDB().Exec(`UPDATE saas_account_keys SET status=?, revoked_at=CURRENT_TIMESTAMP WHERE id=? AND status=?`, keyStatusRevoked, key.ID, keyStatusActive)
