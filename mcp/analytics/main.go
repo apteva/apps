@@ -20,7 +20,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: analytics
 display_name: Analytics
-version: 0.21.0
+version: 0.21.1
 description: |
   Generic event analytics for Apteva apps. Other apps call
   analytics_track to record typed events; analytics_query / count /
@@ -146,6 +146,10 @@ description: |
   charts skip empty leading months and label every month (year on the first
   and on January), and the widget leaves room at the bottom.
 
+  v0.21.1 counts each event once when past events are loaded into a topic
+  that was captured before it had a spec: saving an upsert spec now keys the
+  events already stored for that topic, so the same event arriving again
+  replaces them.
   v0.21.0 loads past events. Capture only sees events from the moment it
   is on; an app that offers its history (event history, app-sdk v0.125)
   can now send what happened before. Management has a "past events" tab,
@@ -532,7 +536,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: analytics/v0.21.0
+    ref: analytics/v0.21.1
     entry: mcp/analytics
   port: 8080
   health_check: /health
