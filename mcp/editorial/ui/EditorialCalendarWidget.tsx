@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { badgeStyles, DestinationBadges, destinationNames, StatusBadge, statusLabel } from "./EditorialBadges";
 
 type Props = {
@@ -11,8 +11,89 @@ type Props = {
   widgetSettings?: Record<string, unknown>;
 };
 
+export type CalendarChannel = {
+  release_id: number;
+  channel: string;
+  status: string;
+  at: string;
+  url?: string;
+  follows_item?: boolean;
+};
+
+// A media entry as the calendar carries it: a Storage file or a link.
+export type CalendarCover = {
+  from_attachments?: boolean;
+  storage_file_id?: number;
+  url?: string;
+  kind?: string;
+  name?: string;
+  alt?: string;
+};
+
+// The project the widget renders for, so a Storage cover can build its link.
+const ProjectContext = createContext("");
+
+// coverSrc is an image source for a cover, or "" when it is not an image.
+// Storage files are served by Storage's content route under the viewer's session.
+export const coverSrc = (cover: CalendarCover | undefined, projectId: string): string => {
+  if (!cover || cover.kind !== "image") return "";
+  if (cover.from_attachments && cover.url) return cover.url;
+  if (cover.storage_file_id) {
+    if (!projectId) return "";
+    return `/api/apps/storage/files/${cover.storage_file_id}/content?project_id=${encodeURIComponent(projectId)}`;
+  }
+  return cover.url || "";
+};
+
+const MediaIcon = () => (
+  <svg className="ec-media-icon" viewBox="0 0 16 16" width="10" height="10" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5">
+    <rect x="2" y="3" width="12" height="10" rx="1.5" />
+    <circle cx="6" cy="6.5" r="1.2" />
+    <path d="M2.5 12l3.5-3.5 2.5 2.5 2-2 3 3" />
+  </svg>
+);
+
+// Placeholder icons by format, for posts with no image yet.
+const formatIcon = (format: string) => {
+  switch (format) {
+    case "video":
+      return <path d="M3 4.5h7v7H3zM10 7l3.5-2v6L10 9" />;
+    case "podcast":
+      return <path d="M8 2.5a2 2 0 0 1 2 2V8a2 2 0 0 1-4 0V4.5a2 2 0 0 1 2-2zM4.5 7.5a3.5 3.5 0 0 0 7 0M8 11v2.5" />;
+    case "newsletter":
+      return <path d="M2.5 4h11v8h-11zM2.5 4.5 8 9l5.5-4.5" />;
+    case "social_post":
+      return <path d="M3 3.5h10v7H7l-3 2.5v-2.5H3z" />;
+    case "article":
+    case "brief":
+    case "refresh":
+      return <path d="M4 2.5h8v11H4zM6 5.5h4M6 8h4M6 10.5h2.5" />;
+    case "campaign":
+      return <path d="M3 6.5h2.5l5-3v9l-5-3H3zM5.5 9.5l1 3" />;
+    default:
+      return <path d="M2.5 3.5h11v9h-11zM2.5 11l3.5-3.5 2.5 2.5 2-2 3 3" />;
+  }
+};
+
+function CoverThumb({ cover, placeholder, format = "", color = "" }: { cover?: CalendarCover; placeholder?: boolean; format?: string; color?: string }) {
+  const projectId = useContext(ProjectContext);
+  const [failed, setFailed] = useState(false);
+  const src = coverSrc(cover, projectId);
+  if (!src || failed)
+    return placeholder ? (
+      <span className="ec-thumb empty" aria-hidden="true" style={color ? ({ "--ec-brand": color } as Record<string, string>) : undefined}>
+        <svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" strokeLinecap="round">
+          {formatIcon(format)}
+        </svg>
+      </span>
+    ) : null;
+  return <img className="ec-thumb" src={src} alt={cover?.alt || ""} loading="lazy" onError={() => setFailed(true)} />;
+}
+
 export type CalendarEvent = {
-  kind: "item" | "release";
+  // "post" comes from collapse=true: one entry per post per day, its releases
+  // in channels. Older servers send item and release rows, still rendered.
+  kind: "item" | "release" | "post";
   date: string;
   at: string;
   item_id: number;
@@ -26,6 +107,14 @@ export type CalendarEvent = {
   channel?: string;
   destinations?: string[];
   url?: string;
+  channels?: CalendarChannel[];
+  // Only channels land this day; the post itself sits on another date.
+  part_of?: boolean;
+  // On a part_of entry: the date of the post these channels follow up.
+  post_at?: string;
+  // 0.8.0: the visual to show, and whether the entry has any media at all.
+  cover?: CalendarCover;
+  has_media?: boolean;
 };
 
 export type View = "month" | "week" | "list";
@@ -179,15 +268,30 @@ const css = `
 .ec-widget .ec-title{display:block;font-size:12px;font-weight:600;line-height:18px;overflow-wrap:anywhere}
 .ec-widget .ec-row-meta{display:flex;flex-wrap:wrap;align-items:center;gap:5px 8px;margin-top:4px}
 .ec-widget .ec-row :is(.ed-destination,.ed-status){font-size:11px}
+.ec-widget .ec-title.follow-up{font-weight:500;color:var(--color-text-muted,#aaa)}
 .ec-widget .ec-meta{font-size:10px;color:var(--color-text-muted,#999);overflow-wrap:anywhere}
 .ec-widget .ec-list{padding:3px 0}
 .ec-widget .ec-list .ec-row{gap:8px;padding:8px 14px}
 .ec-widget .ec-list .ec-row + .ec-row{border-top:1px solid var(--color-border,#303030)}
 .ec-widget .ec-list .ec-row:hover{background:var(--color-bg-hover,#1e1e1e)}
-.ec-widget .ec-list .ec-row-content{display:grid;grid-template-columns:5rem minmax(0,1fr);column-gap:8px;row-gap:3px;align-items:center}
+.ec-widget .ec-row:has(.ec-thumb){grid-template-columns:3px 40px minmax(0,1fr)}
+.ec-widget .ec-row:has(.ec-date){grid-template-columns:3px 2.4rem minmax(0,1fr)}
+.ec-widget .ec-row:has(.ec-date):has(.ec-thumb){grid-template-columns:3px 2.4rem 40px minmax(0,1fr)}
+.ec-widget .ec-date{display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.1;color:var(--color-text-muted,#999)}
+.ec-widget .ec-date-wd,.ec-widget .ec-date-mo{font-size:9px;text-transform:uppercase;letter-spacing:.04em}
+.ec-widget .ec-date-day{font-size:16px;font-weight:700;color:var(--color-text,#eceef2);font-variant-numeric:tabular-nums}
+.ec-widget .ec-thumb{display:block;width:40px;height:40px;border-radius:5px;object-fit:cover;align-self:center;background:var(--color-bg-hover,#1e1e1e)}
+.ec-widget .ec-thumb.empty{display:flex;align-items:center;justify-content:center;--ec-brand:var(--color-text-muted,#999);color:var(--ec-brand);background:color-mix(in srgb,var(--ec-brand) 14%,transparent);border:1px solid color-mix(in srgb,var(--ec-brand) 28%,transparent);opacity:.85}
+.ec-widget .ec-chip-head{display:flex;align-items:flex-start;gap:5px;min-width:0}
+.ec-widget .ec-chip-head .ec-chip-title{min-width:0;flex:1}
+.ec-widget .ec-chip .ec-thumb{width:18px;height:18px;border-radius:3px;flex:none;margin-top:-1px}
+.ec-widget .ec-grid.week .ec-chip-head{flex-direction:column;gap:4px}
+.ec-widget .ec-grid.week .ec-chip .ec-thumb{width:100%;height:auto;aspect-ratio:16/9;margin:0}
+.ec-widget .ec-media{display:inline-flex;color:var(--color-text-muted,#999)}
+.ec-widget .ec-list .ec-row-content{display:grid;grid-template-columns:minmax(0,1fr);row-gap:4px;align-content:center}
 .ec-widget .ec-list-date{color:var(--color-text-muted,#999);font-size:10px}
 .ec-widget .ec-list :is(.ec-title,.ec-list-date,.ec-meta,.ed-status-name){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ec-widget .ec-list .ec-row-meta{grid-column:2;flex-wrap:nowrap;gap:5px;margin-top:0;overflow:clip}
+.ec-widget .ec-list .ec-row-meta{flex-wrap:nowrap;gap:5px;margin-top:0;overflow:clip}
 .ec-widget .ec-list :is(.ed-status,.ed-destination){font-size:10px;padding:1px 4px}
 .ec-widget .ec-list .ed-status{min-width:0;max-width:35%}
 .ec-widget .ec-list .ed-destinations{flex-wrap:nowrap;gap:4px}
@@ -199,6 +303,7 @@ const css = `
 .ec-widget .ec-error{padding:12px 16px;font-size:11px;color:var(--color-danger,#f08b8b)}
 .ec-widget .ec-note{padding:7px 16px;font-size:10px;color:var(--color-text-muted,#999);border-top:1px solid var(--color-border,#303030)}
 @container editorial-calendar (width < 560px){
+  .ec-widget .ec-grid.month .ec-chip .ec-thumb{display:none}
   .ec-widget .ec-weekday{padding-inline:4px}
   .ec-widget .ec-cell{min-height:40px;padding:4px 3px}
   .ec-widget .ec-chip{border-block:0;border-right:0;padding:2px 3px}
@@ -215,10 +320,56 @@ const css = `
 
 // Colour is not a label: screen readers and colour-blind viewers get the brand
 // name through the accessible title instead.
-const eventDestinations = (e: CalendarEvent) =>
-  e.kind === "release" ? (e.channel ? [e.channel] : []) : e.destinations || [];
+export const eventDestinations = (e: CalendarEvent) =>
+  e.kind === "release"
+    ? (e.channel ? [e.channel] : [])
+    : e.channels?.length ? e.channels.map((c) => c.channel) : e.destinations || [];
+
+// A post's own status says where the content is; the channels say where it
+// went. Failures matter most, then progress.
+export const channelSummary = (e: CalendarEvent) => {
+  const active = (e.channels || []).filter((c) => c.status !== "cancelled");
+  if (!active.length) return "";
+  const failed = active.filter((c) => c.status === "failed").length;
+  if (failed) return `${failed} failed`;
+  const published = active.filter((c) => c.status === "published").length;
+  if (published === active.length) return active.length > 1 ? "All published" : "Published";
+  return published ? `${published}/${active.length} published` : "";
+};
+
+// The status badge on a channels-only entry is the channels' own status when
+// they agree, so a release day never shows the post's workflow status.
+export const entryStatus = (e: CalendarEvent) => {
+  if (e.kind !== "post" || !e.part_of || !e.channels?.length) return e.status;
+  const first = e.channels[0].status;
+  return e.channels.every((c) => c.status === first) ? first : e.status;
+};
+
+// Each channel's own delivery state, for the dot on its badge. A plain
+// release row carries its state in status.
+export const channelStateMap = (e: CalendarEvent): Record<string, string> | undefined => {
+  if (e.kind === "release") return e.channel ? { [e.channel]: e.status } : undefined;
+  if (!e.channels?.length) return undefined;
+  return Object.fromEntries(e.channels.map((c) => [c.channel, c.status]));
+};
+
+const shortDate = (value: string) => {
+  const key = day(value);
+  return key ? new Date(`${key}T12:00:00`).toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" }) : "";
+};
+
+// A follow-up row says which post it belongs to instead of repeating the
+// post's workflow status: the channel dots already carry its state.
+export const followUpLabel = (e: CalendarEvent) =>
+  e.part_of ? (e.post_at ? `Follow-up to the ${shortDate(e.post_at)} post` : "Follow-up") : "";
+
+export const entryKey = (e: CalendarEvent) => `${e.kind}${e.release_id || e.item_id}:${e.date}`;
+const entryClass = (e: CalendarEvent) => (e.kind === "release" || e.part_of ? "release" : "");
+
 const titleOf = (brands: Brand[], e: CalendarEvent) =>
-  [e.title, brandName(brands, e.brand_id), destinationNames(eventDestinations(e)).join(", "), statusLabel(e.status)]
+  [e.part_of ? `Part of ${e.title}` : e.title, brandName(brands, e.brand_id),
+    (e.channels?.length ? e.channels.map((c) => `${c.channel} ${statusLabel(c.status).toLowerCase()}`) : destinationNames(eventDestinations(e))).join(", "),
+    statusLabel(entryStatus(e))]
     .filter(Boolean).join(" · ");
 
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -300,6 +451,7 @@ export default function EditorialCalendarWidget(props: Props) {
       to: range.to,
       date_field: dateField,
       include_releases: showReleases ? "true" : "false",
+      collapse: "true",
     });
     if (props.installId) q.set("install_id", String(props.installId));
     if (brand) q.set("brand_id", brand);
@@ -360,6 +512,7 @@ export default function EditorialCalendarWidget(props: Props) {
   const fieldLabel = dateField === "deadline" ? "Editorial deadlines" : "Planned publications and releases";
 
   return (
+    <ProjectContext.Provider value={props.projectId || ""}>
     <section className="ec-widget" aria-label="Editorial calendar">
       <style>{badgeStyles + css}</style>
       <header>
@@ -464,6 +617,7 @@ export default function EditorialCalendarWidget(props: Props) {
 
       {truncated && <p className="ec-note">Showing the first events in this range. Open Editorial for the full calendar.</p>}
     </section>
+    </ProjectContext.Provider>
   );
 }
 
@@ -496,7 +650,7 @@ function Grid({
   loading: boolean;
 }) {
   return (
-    <div className="ec-grid" role="grid" aria-busy={loading}>
+    <div className={`ec-grid ${month < 0 ? "week" : "month"}`} role="grid" aria-busy={loading}>
       {WEEKDAYS.map((d) => (
         <div className="ec-weekday" key={d}>
           {d}
@@ -518,16 +672,20 @@ function Grid({
             </button>
             {dayEvents.map((e) => (
               <a
-                className={`ec-chip ${e.kind}`}
-                key={`${e.kind}${e.release_id || e.item_id}`}
+                className={`ec-chip ${entryClass(e)}`}
+                key={entryKey(e)}
                 href={PANEL}
                 title={titleOf(brands, e)}
                 style={{ borderLeftColor: brandColor(brands, e.brand_id) || undefined }}
               >
-                <span className="ec-chip-title">{e.title}</span>
+                <span className="ec-chip-head">
+                  <CoverThumb cover={e.cover} />
+                  <span className="ec-chip-title">{e.title}</span>
+                </span>
                 <span className="ec-chip-meta">
-                  <DestinationBadges channels={eventDestinations(e)} />
-                  <StatusBadge value={e.status} />
+                  {e.has_media && !coverSrc(e.cover, "-") && <span className="ec-media" title="Has media"><MediaIcon /></span>}
+                  <DestinationBadges channels={eventDestinations(e)} states={channelStateMap(e)} />
+                  {!e.part_of && <StatusBadge value={entryStatus(e)} />}
                 </span>
               </a>
             ))}
@@ -569,7 +727,7 @@ function Agenda({
       {entries.length ? (
         <div className="ec-list">
           {entries.slice(first, last).map((e) => (
-            <AgendaEntry key={`${e.kind}${e.release_id || e.item_id}`} brands={brands} event={e} date={eventDay(e)} />
+            <AgendaEntry key={entryKey(e)} brands={brands} event={e} date={eventDay(e)} thumbs />
           ))}
         </div>
       ) : (
@@ -591,7 +749,19 @@ function Agenda({
 const agendaDate = (date: string) =>
   new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
 
-function AgendaEntry({ brands, event: e, date }: { brands: Brand[]; event: CalendarEvent; date?: string }) {
+// A calendar-leaf date: weekday, day number, month. Every row shows it.
+function DateBlock({ date }: { date: string }) {
+  const d = new Date(`${date}T12:00:00`);
+  return (
+    <time className="ec-date" dateTime={date} title={agendaDate(date)}>
+      <span className="ec-date-wd">{d.toLocaleDateString(undefined, { weekday: "short" })}</span>
+      <span className="ec-date-day">{d.getDate()}</span>
+      <span className="ec-date-mo">{d.toLocaleDateString(undefined, { month: "short" })}</span>
+    </time>
+  );
+}
+
+function AgendaEntry({ brands, event: e, date, thumbs }: { brands: Brand[]; event: CalendarEvent; date?: string; thumbs?: boolean }) {
   return (
     <a
       className="ec-row"
@@ -600,17 +770,18 @@ function AgendaEntry({ brands, event: e, date }: { brands: Brand[]; event: Calen
       {...(e.url ? { target: "_blank", rel: "noreferrer" } : {})}
     >
       <span
-        className={`ec-mark ${e.kind === "release" ? "release" : ""}`}
+        className={`ec-mark ${entryClass(e)}`}
         style={{ background: brandColor(brands, e.brand_id) || undefined }}
       />
+      {date && <DateBlock date={date} />}
+      <CoverThumb cover={e.cover} placeholder={thumbs} format={e.format} color={brandColor(brands, e.brand_id)} />
       <span className="ec-row-content">
-        {date && <time className="ec-list-date" dateTime={date} title={agendaDate(date)}>{agendaDate(date)}</time>}
-        <span className="ec-title">{e.title || "Untitled"}</span>
+        <span className={`ec-title ${e.part_of ? "follow-up" : ""}`}>{e.title || "Untitled"}</span>
         <span className="ec-row-meta">
-          <StatusBadge value={e.status} />
-          <DestinationBadges channels={eventDestinations(e)} />
+          {!e.part_of && <StatusBadge value={entryStatus(e)} />}
+          <DestinationBadges channels={eventDestinations(e)} states={channelStateMap(e)} />
           <span className="ec-meta">
-            {[e.kind === "release" ? "Release" : "", brandName(brands, e.brand_id)].filter(Boolean).join(" · ")}
+            {[e.kind === "release" ? "Release" : followUpLabel(e), channelSummary(e), brandName(brands, e.brand_id)].filter(Boolean).join(" · ")}
           </span>
         </span>
       </span>
@@ -636,7 +807,7 @@ function DayGroup({ brands, date, events, onClose }: { brands: Brand[]; date: st
         <p className="ec-meta">Nothing scheduled.</p>
       ) : (
         events.map((e) => (
-          <AgendaEntry key={`${e.kind}${e.release_id || e.item_id}`} brands={brands} event={e} />
+          <AgendaEntry key={entryKey(e)} brands={brands} event={e} thumbs />
         ))
       )}
     </div>

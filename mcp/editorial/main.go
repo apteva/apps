@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	sdk "github.com/apteva/app-sdk"
 	"io"
 	"math"
@@ -70,7 +71,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		w.Header().Set("Content-Type", "image/svg+xml")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		w.Write(iconSVG)
-	}}, {Method: "GET", Pattern: "/mobile/calendar-summary", Handler: a.mobileCalendarSummary}, {Pattern: "/items", Handler: a.http}, {Pattern: "/items/", Handler: a.http}, {Pattern: "/releases", Handler: a.http}, {Pattern: "/releases/", Handler: a.http}, {Pattern: "/settings", Handler: a.http}, {Pattern: "/integrations", Handler: a.http}, {Pattern: "/calendar", Handler: a.http}}
+	}}, {Method: "GET", Pattern: "/mobile/calendar-summary", Handler: a.mobileCalendarSummary}, {Pattern: "/items", Handler: a.http}, {Pattern: "/items/", Handler: a.http}, {Pattern: "/releases", Handler: a.http}, {Pattern: "/releases/", Handler: a.http}, {Pattern: "/settings", Handler: a.http}, {Pattern: "/integrations", Handler: a.http}, {Pattern: "/calendar", Handler: a.http}, {Pattern: "/attention", Handler: a.http}, {Pattern: "/cleanup", Handler: a.http}}
 }
 func str(m map[string]any, k string) string { v, _ := m[k].(string); return v }
 func number(m map[string]any, k string) int64 {
@@ -106,26 +107,43 @@ func object(p map[string]any, required ...string) map[string]any {
 	}
 	return r
 }
+
+// mediaSchema describes one media list. Exactly one of storage_file_id or url.
+var mediaSchema = map[string]any{"type": "array", "maxItems": maxItemMedia, "description": "Optional files for this post or channel. Each entry is {storage_file_id} (a file in the project's Storage; needs Storage bound) or {url} (any http(s) link, e.g. a video embed). role cover marks the main visual; at most one. Name, type and size are filled from Storage.",
+	"items": map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
+		"storage_file_id": map[string]any{"type": "integer", "minimum": 1},
+		"url":             map[string]any{"type": "string"},
+		"role":            map[string]any{"type": "string", "enum": []string{"cover", "asset"}},
+		"kind":            map[string]any{"type": "string", "enum": mediaKinds},
+		"variant":         map[string]any{"type": "string", "description": "Free label like 9:16 or square."},
+		"alt":             map[string]any{"type": "string"},
+		"name":            map[string]any{"type": "string"}, "mime": map[string]any{"type": "string"}, "size": map[string]any{"type": "integer"},
+		"missing": map[string]any{"type": "boolean"}, "from_attachments": map[string]any{"type": "boolean"},
+	}}}
+
 func properties(keys []string) map[string]any {
 	p := map[string]any{}
 	for _, k := range keys {
 		t := map[string]any{"type": "string"}
 		switch k {
-		case "id", "revision", "item_id", "external_id", "limit", "offset":
+		case "id", "revision", "item_id", "release_id", "external_id", "limit", "offset", "approval_hours", "gap_days":
 			t = map[string]any{"type": "integer", "minimum": 0}
 		case "sources", "attachments", "tags", "statuses", "formats", "channels":
 			t = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 		case "brands":
 			t = map[string]any{"type": "array", "items": object(map[string]any{
 				"id": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"}, "color": map[string]any{"type": "string"}, "logo_url": map[string]any{"type": "string"},
-				"social_account_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1}},
-				"campaign_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1}},
-				"persona_id":         map[string]any{"type": "integer", "minimum": 0, "description": "Optional Persona Studio identity; zero means no persona."},
-				"operating_profile":  map[string]any{"type": "object", "description": "Canonical brand audience, voice, destinations, enabled formats, production profiles and approval policy. Configuration grants no execution authority."},
+				"logo_storage_file_id": map[string]any{"type": "integer", "minimum": 0, "description": "Brand logo as a Storage file id (needs Storage bound). Wins over logo_url."},
+				"social_account_ids":   map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1}},
+				"campaign_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1}},
+				"persona_id":           map[string]any{"type": "integer", "minimum": 0, "description": "Optional Persona Studio identity; zero means no persona."},
+				"operating_profile":    map[string]any{"type": "object", "description": "Canonical brand audience, voice, destinations, enabled formats, production profiles and approval policy. Configuration grants no execution authority."},
 			}, "id", "name")}
 		case "fields", "results":
 			t = map[string]any{"type": "object"}
-		case "archived", "include_releases":
+		case "media":
+			t = mediaSchema
+		case "archived", "include_releases", "unscheduled", "collapse", "apply":
 			t = map[string]any{"type": "boolean"}
 		}
 		p[k] = t
@@ -170,23 +188,31 @@ type toolSpec struct {
 // parameters against it.
 func toolSpecs() []toolSpec {
 	specs := []toolSpec{
-		{"items_list", "List planning items and releases with pagination. archived: false, true or all. brand_id: a brand ID, unassigned, or omit for all brands.", object(itemProperties([]string{"q", "brand_id", "status", "format", "owner", "campaign", "approval", "limit", "offset"}))},
+		{"items_list", "List planning items and releases with pagination. archived: false, true or all. brand_id: a brand ID, unassigned, or omit for all brands. unscheduled=true lists only posts nothing dates yet. Each item carries effective_planned_at: its own date, else the earliest date of its active releases. A release without its own date shows its item's date with planned_at_source item.", object(itemProperties([]string{"q", "brand_id", "status", "format", "owner", "campaign", "approval", "unscheduled", "limit", "offset"}))},
 		{"items_get", "Read an item and releases. Set include_history=false and include_results=false for bounded execution reads; field_keys optionally projects custom fields. Omitted options preserve legacy full detail.", object(detailProperties(), "id")},
-		{"items_create", "Create a planning item. Only title is required. Omit status and format to use the project's first configured values; call editorial_settings_get before supplying either. The approved value requires a reviewer. Finish reviewable content before approving because later content changes reset approval to pending. Dates: YYYY-MM-DD or RFC3339. No external action.", object(itemProperties(itemFields), "title")},
-		{"items_update", "Patch with current revision. Content changes invalidate an existing approval. Setting approval to approved requires an existing reviewer or one in the patch.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "patch": object(itemProperties(itemFields))}, "id", "revision", "patch")},
-		{"releases_create", "Plan a release; never schedules delivery. Release status is separate from content workflow status and defaults to planned. Optional app/external_id links an existing record.", object(releaseProperties(append(append([]string{}, releaseFields...), "item_id")), "item_id", "channel")},
-		{"releases_update", "Update using current revision. Release status is separate from content workflow status. Does not change the linked publisher record.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "patch": object(releaseProperties(releaseFields))}, "id", "revision", "patch")},
+		{"items_create", "Create a planning item (a post) and, optionally, its channel releases in the same call: releases is a list like [{channel: \"Facebook\"}, {channel: \"TikTok\", planned_at: \"2026-12-05T18:00:00Z\"}]. A release without planned_at follows the item's date. Only title is required. Omit status and format to use the project's first configured values; call editorial_settings_get before supplying either. The approved value requires a reviewer. Finish reviewable content before approving because later content changes reset approval to pending. Dates: YYYY-MM-DD or RFC3339. No external action. Media is optional: when you have an image or video for the post (a Storage file id or a link), attach it in media and mark the main one role cover; leave media empty for text-only posts.", object(itemProperties(itemFields), "title")},
+		{"items_update", "Patch with current revision. Content changes invalidate an existing approval. Setting approval to approved requires an existing reviewer or one in the patch. media replaces the whole list; changing which files are attached resets approval. Media is optional: when you have an image or video for the post (a Storage file id or a link), attach it in media and mark the main one role cover; leave media empty for text-only posts.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "patch": object(itemProperties(itemFields))}, "id", "revision", "patch")},
+		{"releases_create", "Plan a release; never schedules delivery. Release status is separate from content workflow status and defaults to planned. Omit planned_at to follow the item's date. Optional app/external_id links an existing record. When every active release is scheduled or published, the item's status follows. media is this channel's own cut (for example a vertical video for TikTok); omit it to use the post's media.", object(releaseProperties(append(append([]string{}, releaseFields...), "item_id")), "item_id", "channel")},
+		{"releases_update", "Update using current revision. Release status is separate from content workflow status. Set planned_at to \"\" (or to the item's date) to follow the item's date again. Does not change the linked publisher record. To record a publish outcome, prefer editorial_releases_record.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "patch": object(releaseProperties(releaseFields))}, "id", "revision", "patch")},
 		{"releases_get", "Read one release without history. Results are omitted by default; results_keys selects exact top-level result keys. include_results=true explicitly reads all results.", object(releaseReadProperties(), "id")},
 		{"releases_merge_results", "Atomically recursively merge only supplied result keys with a current revision. Unspecified keys/history remain untouched; arrays replace, null is a literal value. Returns compact receipt; never changes the publisher binding or external delivery.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "merge": map[string]any{"type": "object"}}, "id", "revision", "merge")},
+		{"releases_record", "Record what happened to a release after publishing or trying to: status (scheduled, published, failed...), url, app + external_id of the publisher record, published_at, error. No revision needed and safe to repeat. published sets published_at to now when missing and clears error. Moves the item to published once every active release is published.", object(map[string]any{"id": properties([]string{"id"})["id"], "status": releaseProperties([]string{"status"})["status"], "url": map[string]any{"type": "string"}, "app": map[string]any{"type": "string"}, "external_id": properties([]string{"external_id"})["external_id"], "published_at": map[string]any{"type": "string"}, "error": map[string]any{"type": "string", "description": "Why the release failed; shown in Needs attention. Empty clears it."}}, "id")},
+		{"attention", "What needs a person now: failed releases, posts due within approval_hours (default 48) that are not approved, releases past their date still planned (last 30 days), brands with nothing planned in the next gap_days (default 7), and items whose releases are all published but status lags. Read-only.", object(properties([]string{"brand_id", "approval_hours", "gap_days"}))},
+		{"cleanup", "One-time tidy-up for 0.7.0 dates and 0.8.0 media. apply=false (default) only reports. apply=true makes releases dated exactly like their item follow the item, moves items whose active releases are all published (or all scheduled) to that status, and moves Storage links (private or public) of this project's files from attachments into media entries (approval kept; needs Storage bound, links to files Storage does not find here stay in attachments). Never deletes; unknown results keys are only counted.", object(properties([]string{"apply"}))},
 		{"releases_refresh", "Refresh linked delivery results and Social destination/parent status. Missing or ambiguous destinations preserve existing state.", object(properties([]string{"id"}), "id")},
-		{"calendar", "List dated items and channel releases between from and to (YYYY-MM-DD) as one flat, sorted stream. Defaults to the next 30 days. date_field planned_at or deadline; releases appear on planned_at only.", object(properties([]string{"from", "to", "date_field", "brand_id", "include_releases", "limit"}))},
+		{"calendar", "List dated items and channel releases between from and to (YYYY-MM-DD) as one flat, sorted stream. Defaults to the next 30 days. date_field planned_at or deadline; releases appear on planned_at only. Dates are effective: an undated item sits on its earliest release, an undated release on its item. collapse=true returns one entry per post per day with its channels listed, instead of an item row plus a row per release.", object(properties([]string{"from", "to", "date_field", "brand_id", "include_releases", "collapse", "limit"}))},
+		{"media_resolve", "Get fetchable links for a post's media before publishing: the release's own media when release_id is given and it has any, else the post's. Storage files get signed links valid one hour; storage_file_ids lists them for publishers that take ids (Social media_storage_ids). source is release, item or none; none means a text-only post.", object(properties([]string{"item_id", "release_id"}), "item_id")},
+		{"media_refresh", "Re-read the Storage record of every file a post and its releases attach. Updates names and types, and marks files deleted from Storage as missing (shown in Needs attention as Broken media). Approval is kept.", object(properties([]string{"item_id"}), "item_id")},
 		{"settings_get", "Read project brands, content workflow statuses, formats, channel suggestions and the due-date timezone and time. The first status and format are the defaults used when an item omits them.", object(nil)},
 		{"settings_update", "Configure brands, formats, statuses, channels and when a bare date falls due (timezone as an IANA name, due_time as HH:MM). Brand IDs are stable; keep brands and values used by existing items.", object(properties([]string{"revision", "brands", "statuses", "formats", "channels", "timezone", "due_time"}), "revision", "statuses", "formats", "channels")},
-		{"integrations", "Check optional bindings; pass app social or campaigns to browse existing records, with optional brand_id to apply saved mappings. Never publishes.", object(properties([]string{"app", "brand_id"}))},
+		{"integrations", "Check optional bindings (social, campaigns, storage); pass app social or campaigns to browse existing records, with optional brand_id to apply saved mappings. Never publishes.", object(properties([]string{"app", "brand_id"}))},
 	}
 	for i := range specs {
 		if specs[i].name == "items_list" {
 			specs[i].schema["properties"].(map[string]any)["archived"] = map[string]any{"type": "string", "enum": []string{"false", "true", "all"}}
+		}
+		if specs[i].name == "items_create" {
+			specs[i].schema["properties"].(map[string]any)["releases"] = map[string]any{"type": "array", "maxItems": 50, "items": object(releaseProperties(releaseFields), "channel")}
 		}
 	}
 	return specs
@@ -321,7 +347,42 @@ func itemTopic(patch map[string]any) string {
 	return "content.restored"
 }
 
+// dispatch turns a missing row into a not-found error that names the record.
+// Lookups are scoped to the caller's project, so an id that belongs to another
+// project (ids come from one shared sequence) or does not exist reads the same.
 func (a *App) dispatch(ctx *sdk.AppCtx, op string, args map[string]any) (any, error) {
+	result, e := a.dispatchOp(ctx, op, args)
+	if e != nil && errors.Is(e, sql.ErrNoRows) {
+		return nil, notFound(op, args, e)
+	}
+	return result, e
+}
+
+type notFoundError struct {
+	message string
+	cause   error
+}
+
+func (e notFoundError) Error() string { return e.message }
+func (e notFoundError) Unwrap() error { return e.cause }
+
+func notFound(op string, args map[string]any, cause error) error {
+	kind, key := "record", "id"
+	switch {
+	case op == "releases_create":
+		kind, key = "item", "item_id"
+	case strings.HasPrefix(op, "items_"):
+		kind = "item"
+	case strings.HasPrefix(op, "releases_"):
+		kind = "release"
+	}
+	if id := number(args, key); id > 0 {
+		return notFoundError{fmt.Sprintf("%s %d not found in this project", kind, id), cause}
+	}
+	return notFoundError{kind + " not found in this project", cause}
+}
+
+func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, error) {
 	if ctx == nil || ctx.AppDB() == nil {
 		return nil, errors.New("app not mounted")
 	}
@@ -356,13 +417,23 @@ func (a *App) dispatch(ctx *sdk.AppCtx, op string, args map[string]any) (any, er
 		if e != nil {
 			return nil, e
 		}
+		if r, e = presentedRelease(db, pid, r); e != nil {
+			return nil, e
+		}
 		return releaseView(r, args), nil
 	case "calendar":
 		return calendarEvents(db, pid, args)
 	case "settings_get":
 		return getSettings(db, pid)
+	case "attention":
+		return attention(db, pid, args, a.clock())
 	case "integrations":
 		return integrations(ctx, args)
+	case "media_resolve":
+		if number(args, "item_id") <= 0 {
+			return nil, invalid("item_id is required")
+		}
+		return a.mediaResolve(ctx, pid, number(args, "item_id"), number(args, "release_id"))
 	case "releases_refresh":
 		result, e := a.refresh(ctx, number(args, "id"))
 		if r, ok := result.(Release); ok && e == nil {
@@ -385,12 +456,59 @@ func (a *App) dispatch(ctx *sdk.AppCtx, op string, args map[string]any) (any, er
 		}
 		a.emitRelease(ctx, "release.updated", r)
 		return mergeReceipt(r, patch), nil
-	case "items_create":
-		i, e := saveItem(db, pid, 0, 0, args)
-		if e == nil {
-			a.emitItem(ctx, "content.created", i)
+	case "media_refresh":
+		if number(args, "item_id") <= 0 {
+			return nil, invalid("item_id is required")
 		}
-		return i, e
+		return a.mediaRefresh(ctx, pid, number(args, "item_id"))
+	case "items_create":
+		inline, e := releaseInputs(args["releases"])
+		if e != nil {
+			return nil, e
+		}
+		delete(args, "releases")
+		if e = prepareMediaPatch(ctx, pid, args, maxItemMedia); e != nil {
+			return nil, e
+		}
+		for _, patch := range inline {
+			if e = prepareMediaPatch(ctx, pid, patch, maxReleaseMedia); e != nil {
+				return nil, e
+			}
+		}
+		i, e := saveItem(db, pid, 0, 0, args)
+		if e != nil {
+			return i, e
+		}
+		a.emitItem(ctx, "content.created", i)
+		for _, patch := range inline {
+			r, e := saveRelease(db, pid, 0, i.ID, 0, patch, false)
+			if e != nil {
+				return nil, fmt.Errorf("item %d was created but a release was not: %w", i.ID, e)
+			}
+			a.emitRelease(ctx, "release.created", r)
+			i.Releases = append(i.Releases, r)
+		}
+		if len(inline) > 0 {
+			if settled, changed, e := a.settleItem(ctx, pid, i.ID); e == nil && changed {
+				i.ItemData, i.Revision, i.UpdatedAt = settled.ItemData, settled.Revision, settled.UpdatedAt
+			}
+		}
+		return withHints(presentedItem(db, pid, i))
+	case "releases_record":
+		id := number(args, "id")
+		if id <= 0 {
+			return nil, invalid("positive id required")
+		}
+		r, changed, e := recordRelease(db, pid, id, args, a.clock())
+		if e != nil {
+			return nil, e
+		}
+		if changed {
+			a.emitRelease(ctx, "release.updated", r)
+		}
+		return a.afterReleaseWrite(ctx, pid, r)
+	case "cleanup":
+		return a.cleanup(ctx, pid, boolArg(args, "apply", false))
 	case "items_update", "releases_update":
 		id, revision := number(args, "id"), number(args, "revision")
 		if id <= 0 || revision <= 0 {
@@ -400,30 +518,46 @@ func (a *App) dispatch(ctx *sdk.AppCtx, op string, args map[string]any) (any, er
 		if !ok {
 			return nil, invalid("patch object required")
 		}
+		max := maxItemMedia
+		if op == "releases_update" {
+			max = maxReleaseMedia
+		}
+		if e := prepareMediaPatch(ctx, pid, patch, max); e != nil {
+			return nil, e
+		}
 		if op == "items_update" {
 			i, e := saveItem(db, pid, id, revision, patch)
-			if e == nil {
-				a.emitItem(ctx, itemTopic(patch), i)
+			if e != nil {
+				return i, e
 			}
-			return i, e
+			a.emitItem(ctx, itemTopic(patch), i)
+			return withHints(presentedItem(db, pid, i))
 		}
 		r, e := saveRelease(db, pid, id, 0, revision, patch, false)
-		if e == nil {
-			a.emitRelease(ctx, "release.updated", r)
+		if e != nil {
+			return r, e
 		}
-		return r, e
+		a.emitRelease(ctx, "release.updated", r)
+		return a.afterReleaseWrite(ctx, pid, r)
 	case "releases_create":
 		id := number(args, "item_id")
 		if id <= 0 {
 			return nil, invalid("item_id is required")
 		}
 		delete(args, "item_id")
-		r, e := saveRelease(db, pid, 0, id, 0, args, false)
-		if e == nil {
-			a.emitRelease(ctx, "release.created", r)
+		if e := prepareMediaPatch(ctx, pid, args, maxReleaseMedia); e != nil {
+			return nil, e
 		}
-		return r, e
+		r, e := saveRelease(db, pid, 0, id, 0, args, false)
+		if e != nil {
+			return r, e
+		}
+		a.emitRelease(ctx, "release.created", r)
+		return a.afterReleaseWrite(ctx, pid, r)
 	case "settings_update":
+		if e := prepareBrandLogos(ctx, pid, args); e != nil {
+			return nil, e
+		}
 		s, e := saveSettings(db, pid, args)
 		if e == nil {
 			ctx.Emit("settings.updated", map[string]any{"revision": s.Revision, "brands": len(s.Brands)})
@@ -432,6 +566,25 @@ func (a *App) dispatch(ctx *sdk.AppCtx, op string, args map[string]any) (any, er
 	}
 	return nil, invalid("unknown operation")
 }
+
+// withHints adds writer hints to an item a create or update returns.
+func withHints(i Item, e error) (Item, error) {
+	if e == nil {
+		i.Hints = mediaHints(i.ItemData, i.Media)
+	}
+	return i, e
+}
+
+// afterReleaseWrite settles the parent item's status and presents the release.
+// The release is already committed, so a settle failure becomes a warning
+// rather than failing the write.
+func (a *App) afterReleaseWrite(ctx *sdk.AppCtx, pid string, r Release) (Release, error) {
+	if _, _, e := a.settleItem(ctx, pid, r.ItemID); e != nil {
+		r.Warnings = append(r.Warnings, "item status was not updated from its releases: "+e.Error())
+	}
+	return presentedRelease(ctx.AppDB(), pid, r)
+}
+
 func (a *App) http(w http.ResponseWriter, r *http.Request) {
 	ctx := a.ctx
 	if ctx == nil {
@@ -502,6 +655,19 @@ func (a *App) http(w http.ResponseWriter, r *http.Request) {
 		args["id"] = path[1]
 	case len(path) == 1 && path[0] == "calendar" && r.Method == "GET":
 		op = "calendar"
+	case len(path) == 3 && path[0] == "releases" && path[2] == "record" && r.Method == "POST":
+		op = "releases_record"
+		args["id"] = path[1]
+	case len(path) == 3 && path[0] == "items" && path[2] == "media" && r.Method == "GET":
+		op = "media_resolve"
+		args["item_id"] = path[1]
+	case len(path) == 4 && path[0] == "items" && path[2] == "media" && path[3] == "refresh" && r.Method == "POST":
+		op = "media_refresh"
+		args["item_id"] = path[1]
+	case len(path) == 1 && path[0] == "attention" && r.Method == "GET":
+		op = "attention"
+	case len(path) == 1 && path[0] == "cleanup" && r.Method == "POST":
+		op = "cleanup"
 	case len(path) == 1 && path[0] == "settings" && r.Method == "GET":
 		op = "settings_get"
 	case len(path) == 1 && path[0] == "settings" && r.Method == "PATCH":

@@ -235,11 +235,14 @@ func (a *App) dueCandidates(db *sql.DB, pid string, settings Settings, loc *time
 		return nil, e
 	}
 
+	// A release that follows its item falls due on the item's date, so the
+	// release.due a Process waits on still fires after 0.7.0 drops copied dates.
+	releaseDate := releaseEffSQL("r", "i")
 	rows, e = db.Query(
-		"SELECT r.id,r.item_id,r.revision,r.data,i.data FROM editorial_releases r"+
+		"SELECT r.id,r.item_id,r.revision,r.data,i.data,"+releaseDate+" FROM editorial_releases r"+
 			" JOIN editorial_items i ON i.project_id=r.project_id AND i.id=r.item_id"+
 			" WHERE r.project_id=? AND json_extract(r.data,'$.archived')=? AND json_extract(i.data,'$.archived')=?"+
-			" AND substr(COALESCE(json_extract(r.data,'$.planned_at'),''),1,10) BETWEEN ? AND ?"+
+			" AND substr("+releaseDate+",1,10) BETWEEN ? AND ?"+
 			" ORDER BY r.id", pid, false, false, from, to)
 	if e != nil {
 		return nil, e
@@ -247,8 +250,8 @@ func (a *App) dueCandidates(db *sql.DB, pid string, settings Settings, loc *time
 	defer rows.Close()
 	for rows.Next() {
 		var id, itemID, revision int64
-		var rawRelease, rawItem string
-		if e = rows.Scan(&id, &itemID, &revision, &rawRelease, &rawItem); e != nil {
+		var rawRelease, rawItem, plannedAt string
+		if e = rows.Scan(&id, &itemID, &revision, &rawRelease, &rawItem, &plannedAt); e != nil {
 			return nil, e
 		}
 		var rd ReleaseData
@@ -259,8 +262,8 @@ func (a *App) dueCandidates(db *sql.DB, pid string, settings Settings, loc *time
 		if e = json.Unmarshal([]byte(rawItem), &parent); e != nil {
 			return nil, e
 		}
-		at, ok := dueInstant(rd.PlannedAt, loc, offset)
-		if !ok || !within(at) {
+		at, ok := dueInstant(plannedAt, loc, offset)
+		if !ok || !within(at) || rd.Status == "cancelled" {
 			continue
 		}
 		brandID, brandName := brandFields(settings, parent.BrandID)

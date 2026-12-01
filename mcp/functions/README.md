@@ -1,6 +1,10 @@
-# Functions 1.24.0
+# Functions 1.26.0
 
-**New in 1.24.0:** invocation history privacy. See [Stored responses and log access (1.24.0)](#stored-responses-and-log-access-1240).
+**New in 1.26.0:** performance reports stay fast on large histories. See [Performance reports on large histories (1.26.0)](#performance-reports-on-large-histories-1260).
+
+**1.25.0:** `functions_invoke` can fail like an ordinary tool. See [Failing calls and parsed responses (1.25.0)](#failing-calls-and-parsed-responses-1250).
+
+**1.24.0:** invocation history privacy. See [Stored responses and log access (1.24.0)](#stored-responses-and-log-access-1240).
 
 **1.23.0:** authenticated invocations and Function URLs can run a stage. **1.22.0:** named stages. See [Stages (1.22.0)](#stages-1220).
 
@@ -52,6 +56,62 @@ immutable, built **version** served by a pool of **warm worker
 processes**: the runtime boots once, loads your handler, and then
 serves invocations over a socketpair — no per-request process spawn,
 cold starts only when no suitable worker is available.
+
+## Performance reports on large histories (1.26.0)
+
+`functions_performance` and `functions_slow_invocations` read only timing
+columns. Before 1.26.0 they could time out on a project with millions of
+calls, even when filtered to one function:
+
+- The function filter was written so SQLite could not use the function's
+  index, so a single-function report walked the whole project's window.
+- `execution_ms`, `queue_ms` and the other timings were added after the event,
+  response, stderr and error columns, so reading them loaded each row's stored
+  payload.
+
+1.26.0 adds the function filter only when a function is named, and replaces
+`ix_inv_fn` and `ix_inv_proj` with `ix_inv_fn_timing` and `ix_inv_proj_timing`.
+They have the same leading keys plus the timing columns, so both reports run
+from the index alone and the number of indexes is unchanged. The slow-calls
+report picks its page from the index first, then loads only those rows.
+
+Report queries stop after 8 seconds, or a second before the caller's own
+deadline. A report that runs out of time returns `query_too_slow: … narrow
+since/until or name a function` instead of `context deadline exceeded`.
+
+**Upgrading a large install:** the first start of 1.26.0 builds both indexes
+before the app serves calls, reading every invocation row while holding the
+database write lock. On a large history this takes minutes. Upgrade in a quiet
+window, as described in [HISTORY_PERFORMANCE.md](HISTORY_PERFORMANCE.md).
+
+## Failing calls and parsed responses (1.25.0)
+
+By default `functions_invoke` returns every finished run as a successful tool
+call, and the caller reads `status`. Two opt-in arguments change that:
+
+- `fail_on_error: true` returns a tool error when the run ends with any
+  status other than `ok` (`error`, `timeout`, `canceled`,
+  `upstream_timeout`). Callers that only check for errors, such as app actions
+  and Jobs `app_tool` targets (and `CallAppResult` in Go), then see the
+  failure. The message is
+  `function <name> failed: status <status>, invocation <id>[, <error>]`. It
+  never includes console output; the handler's error text is filtered for
+  keys and tokens and capped at 512 bytes. The invocation is recorded as
+  usual, so `functions_logs` with that id shows the details.
+- `parse_response: true` adds `response_json`, the handler's output parsed
+  as JSON, next to the unchanged `response` string, so callers can use paths
+  such as `response_json.addon`. It is left out when the response is not
+  JSON. It is opt-in because it doubles the result size, and results are
+  limited to 8 MiB.
+
+```json
+{"app_name": "functions", "tool_name": "functions_invoke",
+ "args": {"name": "mail-provision", "fail_on_error": true, "parse_response": true,
+          "event": {"account_id": "{{account.id}}"}}}
+```
+
+`functions_invoke` does not take an `idempotency_key` argument; pass one
+inside `event` if the handler needs it.
 
 ## Stored responses and log access (1.24.0)
 

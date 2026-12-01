@@ -98,8 +98,13 @@ func TestCalendarIncludesReleasesWhoseParentIsOutsideTheWindow(t *testing.T) {
 	}
 
 	events := calendar(t, a, c, map[string]any{"from": "2026-10-01", "to": "2026-10-31"})
-	if len(events) != 2 || kinds(events)["release"] != 2 {
+	// Since 0.7.0 an undated item sits on its earliest release, so the rolling
+	// series shows as an item too; the dated parent stays out of the window.
+	if len(events) != 3 || kinds(events)["release"] != 2 || kinds(events)["item"] != 1 {
 		t.Fatalf("expected both releases regardless of their parents, got %+v", events)
+	}
+	if events[1].Kind != "item" || events[1].ItemID != undated.ID || events[1].Date != "2026-10-09" {
+		t.Fatalf("undated item should land on its release date, got %+v", events[1])
 	}
 	// Releases carry their parent's identity so the widget can label and open them.
 	if events[0].Title != "Evergreen guide" || events[0].Channel != "Newsletter" || events[0].ItemID != parent.ID {

@@ -1,0 +1,442 @@
+import { afterEach, expect, mock, test } from "bun:test";
+import { Window } from "happy-dom";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+
+mock.module("@apteva/ui-kit", () => ({
+  AppIcon: () => null,
+  Avatar: () => null,
+}));
+const {
+  default: EditorialPanel,
+  calendarEntries,
+  effectiveDate,
+  isUnscheduled,
+  panelView,
+  readableResults,
+  releaseTone,
+} = await import("./EditorialPanel");
+
+const originalFetch = globalThis.fetch;
+const window = new Window({ url: "http://localhost" });
+Object.assign(globalThis, {
+  window,
+  document: window.document,
+  location: window.location,
+  HTMLElement: window.HTMLElement,
+  IS_REACT_ACT_ENVIRONMENT: true,
+});
+let root: Root | undefined;
+afterEach(async () => {
+  await act(async () => root?.unmount());
+  root = undefined;
+  document.body.innerHTML = "";
+  globalThis.fetch = originalFetch;
+});
+
+const item = (over: Record<string, unknown> = {}) => ({
+  id: 1,
+  revision: 1,
+  brand_id: "",
+  title: "Launch post",
+  body: "",
+  format: "article",
+  status: "draft",
+  owner: "",
+  deadline: "",
+  planned_at: "",
+  approval: "not_required",
+  reviewer: "",
+  campaign: "",
+  sources: [],
+  attachments: [],
+  tags: [],
+  fields: {},
+  archived: false,
+  ...over,
+});
+const release = (over: Record<string, unknown> = {}) => ({
+  id: 10,
+  revision: 1,
+  item_id: 1,
+  channel: "Facebook",
+  planned_at: "",
+  published_at: "",
+  url: "",
+  status: "planned",
+  notes: "",
+  app: "",
+  external_id: 0,
+  results: {},
+  synced_at: "",
+  archived: false,
+  ...over,
+});
+
+test("old view names land on List", () => {
+  expect(panelView("content")).toBe("list");
+  expect(panelView("backlog")).toBe("list");
+  expect(panelView("board")).toBe("board");
+  expect(panelView("settings")).toBe("settings");
+  expect(panelView("")).toBe("calendar");
+  expect(panelView(null)).toBe("calendar");
+});
+
+test("effective date prefers the server value and falls back to the item's own", () => {
+  expect(effectiveDate({ planned_at: "", effective_planned_at: "2026-12-04" })).toBe("2026-12-04");
+  expect(effectiveDate({ planned_at: "2026-12-02" })).toBe("2026-12-02");
+  const rs = [release({ planned_at: "2026-12-05" })];
+  expect(isUnscheduled({ id: 1, planned_at: "", effective_planned_at: "2026-12-05" }, rs)).toBe(false);
+  expect(isUnscheduled({ id: 2, planned_at: "" }, rs)).toBe(true);
+  // An older server without effective_planned_at still counts dated releases.
+  expect(isUnscheduled({ id: 1, planned_at: "" }, rs)).toBe(false);
+  expect(isUnscheduled({ id: 1, planned_at: "" }, [release({ planned_at: "2026-12-05", archived: true })])).toBe(true);
+});
+
+test("one calendar entry per post; other-day releases become part-of entries", () => {
+  const items = [item({ id: 1, planned_at: "2026-12-03" })];
+  const rs = [
+    release({ id: 10, channel: "Facebook", planned_at: "2026-12-03", planned_at_source: "item" }),
+    release({ id: 11, channel: "TikTok", planned_at: "2026-12-03" }),
+    release({ id: 12, channel: "LinkedIn", planned_at: "2026-12-05" }),
+    release({ id: 13, channel: "X", planned_at: "2026-12-05" }),
+    release({ id: 14, channel: "Blog", planned_at: "2026-12-06", archived: true }),
+  ];
+  const out = calendarEntries(items, rs, "planned_at");
+  const third = out.get("2026-12-03")!;
+  expect(third).toHaveLength(1);
+  expect(third[0].kind).toBe("post");
+  expect(third[0].releases.map((r) => r.channel)).toEqual(["Facebook", "TikTok"]);
+  const fifth = out.get("2026-12-05")!;
+  expect(fifth).toHaveLength(1);
+  expect(fifth[0].kind).toBe("part");
+  expect(fifth[0].releases.map((r) => r.channel)).toEqual(["LinkedIn", "X"]);
+  expect(out.has("2026-12-06")).toBe(false);
+});
+
+test("an item with no own date lands on its effective date with that day's releases", () => {
+  const items = [item({ id: 1, effective_planned_at: "2026-12-04" })];
+  const out = calendarEntries(items, [release({ planned_at: "2026-12-04" })], "planned_at");
+  expect(out.get("2026-12-04")!.map((e) => e.kind)).toEqual(["post"]);
+  expect(out.get("2026-12-04")![0].releases).toHaveLength(1);
+});
+
+test("deadline calendars show posts only", () => {
+  const items = [item({ id: 1, deadline: "2026-12-01", planned_at: "2026-12-03" })];
+  const out = calendarEntries(items, [release({ planned_at: "2026-12-03" })], "deadline");
+  expect([...out.keys()]).toEqual(["2026-12-01"]);
+  expect(out.get("2026-12-01")![0].releases).toHaveLength(0);
+});
+
+test("results split into readable sections and keep unknown keys apart", () => {
+  const view = readableResults({
+    social_delivery: { status: "published", published_at: "2026-12-01T10:00:00Z", url: "https://x.test/p/1", id: 9 },
+    campaigns: { stats: { sent: 120, opened: 40 }, name: "Winter" },
+    metrics: { reach: 300, note: "manual" },
+    execution: [{ at: "a" }, { at: "b" }],
+    vendor_blob: { x: 1 },
+  });
+  expect(view.socialRows.map((r) => r.key)).toEqual(["status", "published_at", "url"]);
+  expect(view.campaignRows).toEqual([
+    { key: "sent", value: "120" },
+    { key: "opened", value: "40" },
+    { key: "name", value: "Winter" },
+  ]);
+  expect(view.metrics).toEqual([
+    { key: "reach", value: "300" },
+    { key: "note", value: "manual" },
+  ]);
+  expect(view.executionCount).toBe(2);
+  expect(Object.keys(view.other)).toEqual(["vendor_blob"]);
+  expect(readableResults({ social: { status: "scheduled" } }).socialRows).toEqual([{ key: "status", value: "scheduled" }]);
+});
+
+test("release tones", () => {
+  expect(releaseTone("published")).toBe("success");
+  expect(releaseTone("failed")).toBe("error");
+  expect(releaseTone("planned")).toBe("neutral");
+});
+
+type MountOptions = { brands?: unknown[]; storage?: boolean; files?: unknown[] };
+const mountPanel = async (items: unknown[], releases: unknown[], opts: MountOptions = {}) => {
+  const calls: { url: string; method: string; body?: string }[] = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    const u = String(url);
+    calls.push({ url: u, method: init?.method || "GET", body: init?.body as string | undefined });
+    const json = (data: unknown) => new Response(JSON.stringify(data), { status: 200 });
+    if (u.startsWith("/api/apps/storage/files?")) return json({ files: opts.files || [] });
+    if (u.includes("/integrations"))
+      return json({ social: false, campaigns: false, storage: !!opts.storage });
+    if (u.includes("/media/refresh")) return json({ checked: 1, missing: 0, updated: 0 });
+    if (u.includes("/settings"))
+      return json({ brands: opts.brands || [], statuses: ["draft", "published"], formats: ["article"], channels: ["Facebook", "TikTok"], revision: 1 });
+    if (init?.method === "PATCH" && /\/items\/\d+/.test(u)) {
+      const body = JSON.parse(String(init.body));
+      return json({ ...(items[0] as object), ...body.patch, revision: 2, hints: ["Add alt text to the cover."] });
+    }
+    if (u.includes("/items?")) return json({ items, releases, total: items.length });
+    const detail = u.match(/\/items\/(\d+)/);
+    if (detail)
+      return json({ item: items[0], releases: releases.filter((r: any) => r.item_id === Number(detail[1])), history: [], history_truncated: false });
+    if (u.includes("/record")) return json({ ...(releases[0] as object), status: "published" });
+    if (u.endsWith("/releases") || u.includes("/releases?")) return json({ ...release({ id: 99 }), warnings: [] });
+    return json({});
+  }) as typeof fetch;
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  root = createRoot(host as unknown as Element);
+  await act(async () => {
+    root!.render(<EditorialPanel appName="editorial" installId={1} projectId="p1" />);
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  return calls;
+};
+const buttons = (text: string) =>
+  [...document.querySelectorAll("button")].filter((b) => b.textContent?.trim().startsWith(text));
+const click = async (el: Element) => {
+  await act(async () => {
+    (el as HTMLElement).click();
+    await new Promise((r) => setTimeout(r, 0));
+  });
+};
+
+test("views are Calendar, Board, List, Settings and List filters unscheduled", async () => {
+  await mountPanel(
+    [
+      item({ id: 1, title: "Dated post", planned_at: "2026-12-03" }),
+      item({ id: 2, title: "Idea only" }),
+    ],
+    [],
+  );
+  const tabs = [...document.querySelectorAll('nav[aria-label="Editorial views"] button')].map((b) => b.textContent);
+  expect(tabs).toEqual(["Calendar", "Board", "List", "Settings"]);
+  await click(buttons("List")[0]);
+  expect(document.body.textContent).toContain("Dated post");
+  await click(document.querySelector("button.toggle")!);
+  expect(document.querySelector("button.toggle")!.getAttribute("aria-pressed")).toBe("true");
+  expect(document.body.textContent).toContain("Idea only");
+  expect(document.querySelector("tbody")!.textContent).not.toContain("Dated post");
+});
+
+test("board cards hide approval unless it needs attention", async () => {
+  await mountPanel(
+    [
+      item({ id: 1, title: "Approved one", approval: "approved" }),
+      item({ id: 2, title: "Pending one", approval: "pending" }),
+    ],
+    [release({ item_id: 1, status: "published" })],
+  );
+  await click(buttons("Board")[0]);
+  const cards = [...document.querySelectorAll(".content-card")];
+  const approved = cards.find((c) => c.textContent?.includes("Approved one"))!;
+  const pending = cards.find((c) => c.textContent?.includes("Pending one"))!;
+  expect(approved.querySelector(".ed-status")).toBeNull();
+  expect(pending.querySelector(".ed-status")!.textContent).toContain("Pending");
+  expect(approved.querySelector('.channel-chip[data-tone="success"]')).not.toBeNull();
+});
+
+test("Channels tab lists releases and records a publish", async () => {
+  const calls = await mountPanel(
+    [item({ id: 1, title: "Launch post", planned_at: "2026-12-03" })],
+    [
+      release({ id: 10, channel: "Facebook", planned_at: "2026-12-03", planned_at_source: "item" }),
+      release({ id: 11, channel: "TikTok", planned_at: "2026-12-05", planned_at_source: "release", error: "Token expired" }),
+    ],
+  );
+  await click(buttons("List")[0]);
+  await click(document.querySelector("button.record-title")!);
+  const tabs = [...document.querySelectorAll('nav[aria-label="Content sections"] button')].map((b) => b.textContent);
+  expect(tabs).toEqual(["Post", "Channels (2)", "Media", "History"]);
+  expect(document.querySelector(".more-details summary")!.textContent).toBe("More details");
+  await click(buttons("Channels")[0]);
+  const lines = [...document.querySelectorAll(".channel-line")];
+  expect(lines).toHaveLength(2);
+  expect(lines[0].textContent).toContain("with post");
+  expect(lines[1].textContent).toContain("Token expired");
+  await click(lines[0].querySelector("button")!);
+  const record = calls.find((c) => c.url.includes("/releases/10/record"));
+  expect(record?.method).toBe("POST");
+  expect(JSON.parse(record!.body!)).toEqual({ status: "published" });
+  await click(buttons("+ Add channel")[0]);
+  await click(buttons("TikTok").find((b) => b.closest(".quick-picks"))!);
+  const created = calls.find((c) => c.method === "POST" && /\/releases\?/.test(c.url));
+  expect(JSON.parse(created!.body!)).toEqual({ item_id: 1, channel: "TikTok" });
+});
+
+test("release editor shows readable results and follows the post date", async () => {
+  const calls = await mountPanel(
+    [item({ id: 1, title: "Launch post", planned_at: "2026-12-03" })],
+    [
+      release({
+        id: 10,
+        planned_at: "2026-12-03",
+        planned_at_source: "item",
+        results: { metrics: { reach: 5 }, execution: [{ a: 1 }], vendor: { z: 1 } },
+      }),
+    ],
+  );
+  await click(buttons("List")[0]);
+  await click(document.querySelector("button.record-title")!);
+  await click(buttons("Channels")[0]);
+  await click(buttons("Edit")[0]);
+  expect(document.body.textContent).toContain("Delivery log (1 entry)");
+  expect(document.body.textContent).toContain("Other data (vendor)");
+  expect(document.body.textContent).not.toContain("Publication results");
+  const follow = [...document.querySelectorAll("label.follow input")][0] as unknown as HTMLInputElement;
+  expect(follow.checked).toBe(true);
+  await click(buttons("Save channel")[0]);
+  const patch = calls.find((c) => c.method === "PATCH" && c.url.includes("/releases/10"));
+  const body = JSON.parse(patch!.body!);
+  expect(body.patch.planned_at).toBe("");
+  // Results are untouched unless metrics change.
+  expect("results" in body.patch).toBe(false);
+});
+
+const typeInto = async (el: Element, value: string) => {
+  await act(async () => {
+    el.dispatchEvent(new window.Event("focusin", { bubbles: true }) as unknown as Event);
+    let proto = Object.getPrototypeOf(el);
+    while (proto && !Object.getOwnPropertyDescriptor(proto, "value")) proto = Object.getPrototypeOf(proto);
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(el, value);
+    el.dispatchEvent(new window.Event("input", { bubbles: true }) as unknown as Event);
+    // happy-dom lacks document.oninput, so React watches keyup instead.
+    el.dispatchEvent(new window.Event("keyup", { bubbles: true }) as unknown as Event);
+    await new Promise((r) => setTimeout(r, 0));
+  });
+};
+const openFirst = async () => {
+  await click(buttons("List")[0]);
+  await click(document.querySelector("button.record-title")!);
+};
+
+test("Media tab without Storage offers links only and saves them", async () => {
+  const calls = await mountPanel([item({ id: 1, title: "Launch post", media: [] })], []);
+  await openFirst();
+  await click(buttons("Media")[0]);
+  expect(buttons("Add link")).toHaveLength(1);
+  expect(buttons("Pick from Storage")).toHaveLength(0);
+  expect(buttons("Upload")).toHaveLength(0);
+  expect(document.querySelector(".ed-storage-hint")!.textContent).toContain("Bind Storage");
+  await click(buttons("Add link")[0]);
+  await typeInto(document.querySelector('input[aria-label="Media link"]')!, "https://cdn.test/cover.jpg");
+  const add = buttons("Add").find((b) => b.textContent === "Add")!;
+  await click(add);
+  expect(document.querySelectorAll(".ed-media-tile")).toHaveLength(1);
+  await click(buttons("Set as cover")[0]);
+  expect(document.querySelector(".ed-cover-tag")!.textContent).toBe("Cover");
+  await click(buttons("Save content")[0]);
+  const patch = calls.find((c) => c.method === "PATCH" && c.url.includes("/items/1"));
+  expect(JSON.parse(patch!.body!).patch.media).toEqual([
+    { url: "https://cdn.test/cover.jpg", role: "cover", kind: "image" },
+  ]);
+  // Write-response hints show quietly.
+  expect(document.querySelector(".ed-hints")!.textContent).toContain("alt text");
+});
+
+test("Media tab with Storage shows the picker, upload, refresh and missing files", async () => {
+  const calls = await mountPanel(
+    [
+      item({
+        id: 1,
+        title: "Launch post",
+        media: [
+          { storage_file_id: 5, role: "cover", name: "hero.png", mime: "image/png" },
+          { storage_file_id: 6, name: "gone.mp4", mime: "video/mp4", missing: true },
+          { url: "https://iframe.mediadelivery.net/embed/1/abc", kind: "video" },
+        ],
+      }),
+    ],
+    [],
+    { storage: true, files: [{ id: 7, name: "extra.jpg", content_type: "image/jpeg", size_bytes: 2048 }] },
+  );
+  await openFirst();
+  await click(buttons("Media")[0]);
+  expect(buttons("Upload")).toHaveLength(1);
+  expect(document.querySelector(".ed-storage-hint")).toBeNull();
+  const tiles = [...document.querySelectorAll(".ed-media-tile")];
+  expect(tiles[0].classList.contains("cover")).toBe(true);
+  expect(tiles[0].querySelector("img")!.getAttribute("src")).toBe("/api/apps/storage/files/5/content?project_id=p1");
+  expect(tiles[1].textContent).toContain("File no longer in Storage");
+  expect(tiles[2].querySelector(".ed-thumb-embed")!.textContent).toContain("Bunny Stream");
+  await click(buttons("Refresh").find((b) => b.closest(".ed-media"))!);
+  expect(calls.some((c) => c.method === "POST" && c.url.includes("/items/1/media/refresh"))).toBe(true);
+  await click(buttons("Pick from Storage")[0]);
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 10));
+  });
+  const picked = document.querySelector(".ed-picker-tile")!;
+  expect(picked.textContent).toContain("extra.jpg");
+  await click(picked);
+  await click(buttons("Add 1")[0]);
+  expect(document.querySelectorAll(".ed-media-tile")).toHaveLength(4);
+  expect(calls.some((c) => c.url.startsWith("/api/apps/storage/files?") && c.url.includes("project_id=p1"))).toBe(true);
+});
+
+test("covers and brand colours show on board, list and calendar", async () => {
+  const today = new Date();
+  const planned = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-15`;
+  await mountPanel(
+    [
+      item({
+        id: 1,
+        title: "Covered post",
+        brand_id: "b1",
+        planned_at: planned,
+        media: [{ storage_file_id: 5, role: "cover", mime: "image/png" }],
+        cover: { storage_file_id: 5, role: "cover", mime: "image/png" },
+      }),
+      item({ id: 2, title: "Plain post" }),
+    ],
+    [],
+    { brands: [{ id: "b1", name: "Acme", color: "#ff0000", logo_url: "", logo_storage_file_id: 9, social_account_ids: [], campaign_ids: [] }] },
+  );
+  const event = [...document.querySelectorAll(".event")].find((e) => e.textContent?.includes("Covered post"))!;
+  expect(event.getAttribute("style")).toContain("border-left-color");
+  expect(event.querySelector(".ed-event-thumb img")!.getAttribute("src")).toContain("/files/5/content");
+  const plainEvent = [...document.querySelectorAll(".event")].find((e) => e.textContent?.includes("Plain post"));
+  if (plainEvent) expect(plainEvent.querySelector(".ed-format-thumb")).not.toBeNull();
+  await click(buttons("Board")[0]);
+  const cards = [...document.querySelectorAll(".content-card")];
+  const covered = cards.find((c) => c.textContent?.includes("Covered post"))!;
+  const plain = cards.find((c) => c.textContent?.includes("Plain post"))!;
+  expect(covered.querySelector(".ed-card-cover img")!.getAttribute("src")).toContain("/files/5/content");
+  expect(covered.getAttribute("style")).toContain("border-top");
+  expect(plain.querySelector(".ed-card-cover")).toBeNull();
+  // The brand logo comes from Storage when set.
+  expect([...covered.querySelectorAll("img")].some((i) => i.getAttribute("src")?.includes("/files/9/content"))).toBe(true);
+  await click(buttons("List")[0]);
+  const heads = [...document.querySelectorAll("th")].map((h) => h.textContent);
+  expect(heads.slice(0, 3)).toEqual(["", "Content", "Brand"]);
+  const rows = [...document.querySelectorAll("tbody tr")];
+  expect(rows[0].querySelector(".ed-list-thumb img")).not.toBeNull();
+  // No image: the format icon, never the empty-state block.
+  expect(rows[1].querySelector(".ed-list-thumb .ed-format-thumb")).not.toBeNull();
+  expect(rows[1].querySelector(".empty")).toBeNull();
+  // A brand with a logo shows the logo, ringed in its colour; without one, the dot.
+  expect(rows[0].querySelector(".ed-brand-logo")!.getAttribute("src")).toContain("/files/9/content");
+});
+
+test("channels use the post media unless they pick their own", async () => {
+  const calls = await mountPanel(
+    [item({ id: 1, title: "Launch post", media: [{ url: "https://cdn.test/a.jpg", kind: "image" }] })],
+    [release({ id: 10 }), release({ id: 11, channel: "TikTok", media: [{ url: "https://cdn.test/b.mp4", kind: "video" }] })],
+  );
+  await openFirst();
+  await click(buttons("Channels")[0]);
+  const lines = [...document.querySelectorAll(".channel-line")];
+  expect(lines[0].textContent).toContain("post media");
+  expect(lines[1].textContent).toContain("1 file");
+  await click(buttons("Edit")[0]);
+  const radios = [...document.querySelectorAll('input[type="radio"]')] as unknown as HTMLInputElement[];
+  expect(radios[0].checked).toBe(true);
+  await click(buttons("Save channel")[0]);
+  let patch = calls.filter((c) => c.method === "PATCH" && c.url.includes("/releases/10")).pop();
+  expect(JSON.parse(patch!.body!).patch.media).toEqual([]);
+  await click(radios[1]);
+  await click(document.querySelector(".ed-from-post .ed-picker-tile")!);
+  await click(buttons("Save channel")[0]);
+  patch = calls.filter((c) => c.method === "PATCH" && c.url.includes("/releases/10")).pop();
+  expect(JSON.parse(patch!.body!).patch.media).toEqual([{ url: "https://cdn.test/a.jpg", role: "asset", kind: "image" }]);
+});

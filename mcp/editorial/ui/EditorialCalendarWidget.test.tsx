@@ -352,3 +352,35 @@ test("a project with no brands gets no picker and no brand chrome", async () => 
   expect(host.querySelector("select")).toBeNull();
   expect(lastCalendar()).not.toContain("brand_id");
 });
+
+test("a collapsed post shows once with its channels, and a channels-only day says so", async () => {
+  const today = dateKey(new Date());
+  const { host, lastCalendar } = await mount(
+    { widgetSize: "half" },
+    {
+      events: [
+        event({ kind: "post", at: today, date: today, title: "Promo", status: "ready",
+          channels: [
+            { release_id: 1, channel: "Facebook", status: "published", at: today, follows_item: true },
+            { release_id: 2, channel: "TikTok", status: "planned", at: today, follows_item: true },
+          ] }),
+        event({ kind: "post", at: today, date: today, item_id: 2, title: "Recap", status: "ready", part_of: true,
+          post_at: "2026-10-10", channels: [{ release_id: 3, channel: "Patreon", status: "scheduled", at: today }] }),
+      ],
+    },
+  );
+  expect(lastCalendar()).toContain("collapse=true");
+  const rows = host.querySelectorAll(".ec-row");
+  expect(rows.length).toBe(2);
+  expect(rows[0].textContent).toContain("Facebook");
+  expect(rows[0].textContent).toContain("TikTok");
+  expect(rows[0].textContent).toContain("1/2 published");
+  // A follow-up names its post's date and drops the workflow status; the
+  // channel's own state rides on its badge.
+  expect(rows[1].textContent).toContain("Follow-up to the");
+  expect(rows[1].querySelector(".ed-status")).toBeNull();
+  const patreon = rows[1].querySelector(".ed-destination")!;
+  expect(patreon.getAttribute("data-state")).toBe("scheduled");
+  expect(patreon.getAttribute("data-known-icon")).toBe("");
+  expect(rows[0].querySelector('.ed-destination[title^="Facebook"]')?.getAttribute("data-state")).toBe("published");
+});

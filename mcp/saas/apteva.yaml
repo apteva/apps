@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: saas
 display_name: SaaS
-version: 0.14.1
+version: 0.15.0
 description: |
   Shared SaaS access control for Apteva apps. SaaS packages installed
   apps into sellable plans, creates customer accounts backed by Auth
@@ -77,6 +77,14 @@ description: |
   billing-cycle periods no longer stack allowances, raising an amount
   grants the extra, the first request of a period grants it on the spot,
   and the worker backs off lapsed cycles and drains every due account.
+  v0.15.0 supports add-ons: credential_provider takes args, arg_names and
+  result_paths so account keys can come from any provider (e.g. the API
+  Gateway); actions can pass {{run.idempotency_key}} anywhere (a Function
+  runs as an app action on functions_invoke with fail_on_error and
+  parse_response); plans can set cancel_grace_days (keys kept, access check
+  reports cancel_grace_until, account_grace_ended actions at the end) and
+  reactivation (never, within_grace, always); and saas_fulfillment_run
+  moves a failed account on once its actions succeed.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/saas
@@ -142,6 +150,13 @@ requires:
     - name: llm
       version: ">=0.6.0"
       reason: default credential provider for prepaid account API keys, with SaaS as the token's admission hook
+      optional: true
+    - name: api
+      reason: optional credential provider for account API keys on an API Gateway API (credential_provider app "api")
+      optional: true
+    - name: functions
+      version: ">=1.25.0"
+      reason: fulfillment actions that run a Function through functions_invoke (fail_on_error, parse_response), such as add-on provisioning
       optional: true
     - name: messaging
       reason: transactional email — payment links, receipts, failed-payment notices, and trial-ending reminders; sends are best-effort and never block collection
@@ -227,7 +242,7 @@ provides:
       description: Register an app/tool plus response extraction config for live usage.
       requires: saas.admin
     - name: saas_plan_action_add
-      description: Register a generic fulfillment action with durable, configurable redaction that calls another app/tool on a SaaS lifecycle event.
+      description: Register a generic fulfillment action with durable, configurable redaction that calls another app/tool or an integration on a SaaS lifecycle event.
       requires: saas.admin
     - name: saas_plan_action_update
       description: Update an existing generic fulfillment action and its persistence policy by id.
@@ -242,7 +257,7 @@ provides:
       description: Find or create a SaaS customer by email.
       requires: saas.admin
     - name: saas_fulfillment_run
-      description: Run or retry configured fulfillment actions for a SaaS account lifecycle event.
+      description: Run or retry configured fulfillment actions for a SaaS account lifecycle event; a failed account whose actions now succeed moves on to its target status.
       requires: saas.admin
     - name: saas_checkout_create
       description: Orchestrate free activation, Catalog discounts, no-card trials, or paid Billing/Subscription checkout for a SaaS account.
@@ -278,7 +293,7 @@ provides:
       description: Suspend a SaaS account and record lifecycle state.
       requires: saas.admin
     - name: saas_account_resume
-      description: Resume a suspended, past-due, or cancelled SaaS account.
+      description: Resume a suspended or past-due SaaS account, or reactivate a cancelled one when the plan's reactivation policy allows it.
       requires: saas.admin
     - name: saas_account_cancel
       description: Cancel a SaaS account and its subscription. On a cancel_at_period_end plan the account keeps access until the paid period ends and is cancelled, with its cancel actions, when Subscriptions reports the subscription ended; immediate true cuts access now. A failed subscription cancel is recorded on the account and retried.

@@ -7,8 +7,25 @@ import {
   type ReactNode,
   type ButtonHTMLAttributes,
 } from "react";
+import {
+  brandLogo,
+  coverOf,
+  MAX_CHANNEL_MEDIA,
+  MAX_POST_MEDIA,
+  MediaEditor,
+  MediaIcon,
+  MediaScope,
+  MediaThumb,
+  PostThumb,
+  mediaStyles,
+  StoragePicker,
+  uploadMedia,
+  useMediaScope,
+  writableMedia,
+  type MediaEntry,
+} from "./EditorialMedia";
 import { AppIcon, Avatar } from "@apteva/ui-kit";
-import { badgeStyles, DestinationBadges, itemDestinations, StatusBadge as Pill } from "./EditorialBadges";
+import { badgeStyles, DestinationBadges, StatusBadge as Pill } from "./EditorialBadges";
 
 type Props = { appName: string; installId: number; projectId: string };
 type Brand = {
@@ -16,6 +33,8 @@ type Brand = {
   name: string;
   color: string;
   logo_url: string;
+  // A Storage file used as the logo. Wins over logo_url when set.
+  logo_storage_file_id?: number;
   social_account_ids: number[];
   campaign_ids: number[];
   persona_id?: number;
@@ -47,6 +66,13 @@ type Item = {
   tags: string[];
   fields: Record<string, unknown>;
   archived: boolean;
+  // Computed by the server: the item's own date, else its earliest release date.
+  effective_planned_at?: string;
+  // Optional media. Reads also list attachments as entries marked
+  // from_attachments; cover and hints are read-only.
+  media?: MediaEntry[];
+  cover?: MediaEntry;
+  hints?: string[];
 };
 type Release = {
   id: number;
@@ -63,6 +89,12 @@ type Release = {
   results: Record<string, unknown>;
   synced_at: string;
   archived: boolean;
+  // "item" when planned_at is inherited from the post, "release" for its own date.
+  planned_at_source?: string;
+  error?: string;
+  warnings?: string[];
+  // Empty or absent: the channel uses the post's media.
+  media?: MediaEntry[];
 };
 type History = {
   id: number;
@@ -71,7 +103,14 @@ type History = {
   snapshot: unknown;
 };
 type API = (path: string, method?: string, body?: unknown) => Promise<any>;
-type View = "calendar" | "board" | "content" | "backlog" | "settings";
+export type View = "calendar" | "board" | "list" | "settings";
+// Content and Backlog merged into List in 0.7.0; old links still land somewhere useful.
+export const panelView = (v: string | null | undefined): View =>
+  v === "board" || v === "list" || v === "settings"
+    ? v
+    : v === "content" || v === "backlog"
+      ? "list"
+      : "calendar";
 const approvalStates = [
   "not_required",
   "pending",
@@ -95,6 +134,7 @@ const itemKeys = [
   "tags",
   "fields",
   "archived",
+  "media",
 ] as const;
 const releaseKeys = [
   "channel",
@@ -107,6 +147,7 @@ const releaseKeys = [
   "external_id",
   "results",
   "archived",
+  "media",
 ] as const;
 const label = (s: string) =>
   s.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
@@ -170,6 +211,131 @@ const blankRelease = (id: number, channel: string): Release => ({
 const pick = <T extends object>(value: T, keys: readonly (keyof T)[]) =>
   Object.fromEntries(keys.map((k) => [k, value[k]]));
 
+type Dated = { planned_at: string; effective_planned_at?: string };
+type ChannelRelease = Pick<Release, "item_id" | "channel" | "planned_at" | "status" | "archived">;
+// The date a post actually lands on. Older servers don't send the computed
+// field, so fall back to the item's own date.
+export const effectiveDate = (i: Dated) => i.effective_planned_at || i.planned_at || "";
+export const isUnscheduled = (i: Dated & { id: number }, releases: ChannelRelease[]) =>
+  !effectiveDate(i) && !releases.some((r) => r.item_id === i.id && !r.archived && r.planned_at);
+
+export type CalendarEntry<I, R> =
+  | { kind: "post"; item: I; releases: R[] }
+  | { kind: "part"; item: I; releases: R[] };
+// One entry per post per day: the post plus every release landing the same day.
+// A release on another day becomes its own "part of" entry on that day, grouped
+// per item so two channels going out together read as one line.
+export function calendarEntries<I extends Dated & { id: number; deadline?: string }, R extends ChannelRelease>(
+  items: I[],
+  releases: R[],
+  field: "planned_at" | "deadline",
+) {
+  const out = new Map<string, CalendarEntry<I, R>[]>();
+  const push = (key: string, e: CalendarEntry<I, R>) => {
+    if (!key) return;
+    const list = out.get(key) || [];
+    list.push(e);
+    out.set(key, list);
+  };
+  const posts = new Map<number, { key: string; entry: CalendarEntry<I, R> }>();
+  for (const item of items) {
+    const key = day(field === "deadline" ? item.deadline || "" : effectiveDate(item));
+    const entry: CalendarEntry<I, R> = { kind: "post", item, releases: [] };
+    posts.set(item.id, { key, entry });
+    push(key, entry);
+  }
+  if (field !== "planned_at") return out;
+  const parts = new Map<string, CalendarEntry<I, R>>();
+  for (const r of releases) {
+    const post = posts.get(r.item_id);
+    const key = day(r.planned_at);
+    if (!post || r.archived || !key) continue;
+    if (post.key === key) {
+      post.entry.releases.push(r);
+      continue;
+    }
+    const id = `${r.item_id}:${key}`;
+    const part = parts.get(id);
+    if (part) part.releases.push(r);
+    else {
+      const entry: CalendarEntry<I, R> = { kind: "part", item: post.entry.item, releases: [r] };
+      parts.set(id, entry);
+      push(key, entry);
+    }
+  }
+  return out;
+}
+
+const releaseTones: Record<string, string> = {
+  published: "success",
+  scheduled: "info",
+  failed: "error",
+  cancelled: "dim",
+};
+export const releaseTone = (status: string) => releaseTones[status] || "neutral";
+function ChannelChips({ releases, compact = false }: { releases?: readonly ChannelRelease[]; compact?: boolean }) {
+  const active = (releases || []).filter((r) => !r.archived && r.channel.trim());
+  if (!active.length) return null;
+  return (
+    <span className={`channel-chips ${compact ? "compact" : ""}`}>
+      {active.map((r, n) => (
+        <span className="channel-chip" key={n} data-tone={releaseTone(r.status)} title={`${r.channel} · ${label(r.status)}`}>
+          <DestinationBadges channels={[r.channel]} />
+          <span className="state-dot" aria-label={label(r.status)} />
+        </span>
+      ))}
+    </span>
+  );
+}
+
+// Results keys Editorial understands. Everything else is shown read-only and
+// never written back from the panel.
+const knownResultKeys = new Set(["execution", "social_delivery", "social", "campaigns", "metrics"]);
+type Row = { key: string; value: string };
+const show = (v: unknown) =>
+  v === null || v === undefined ? "—" : typeof v === "object" ? JSON.stringify(v) : String(v);
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === "object" && !Array.isArray(v);
+export function readableResults(results: Record<string, unknown> = {}) {
+  const social = isObject(results.social_delivery)
+    ? results.social_delivery
+    : isObject(results.social)
+      ? results.social
+      : null;
+  const socialRows: Row[] = social
+    ? (["status", "published_at", "url"] as const)
+        .filter((k) => social[k] !== undefined && social[k] !== "")
+        .map((k) => ({ key: k, value: show(social[k]) }))
+    : [];
+  const campaignRows: Row[] = [];
+  if (isObject(results.campaigns)) {
+    for (const [k, v] of Object.entries(results.campaigns)) {
+      if (isObject(v) && (k === "stats" || k === "metrics"))
+        for (const [sk, sv] of Object.entries(v)) campaignRows.push({ key: sk, value: show(sv) });
+      else campaignRows.push({ key: k, value: show(v) });
+    }
+  }
+  const metrics: Row[] = isObject(results.metrics)
+    ? Object.entries(results.metrics).map(([key, v]) => ({ key, value: typeof v === "string" ? v : JSON.stringify(v) }))
+    : [];
+  const execution = results.execution;
+  const executionCount = Array.isArray(execution)
+    ? execution.length
+    : isObject(execution)
+      ? Object.keys(execution).length
+      : execution === undefined
+        ? 0
+        : 1;
+  const other = Object.fromEntries(Object.entries(results).filter(([k]) => !knownResultKeys.has(k)));
+  return { socialRows, campaignRows, metrics, execution, executionCount, other };
+}
+const metricValue = (v: string): unknown => {
+  const t = v.trim();
+  if (t === "") return "";
+  const n = Number(t);
+  return Number.isFinite(n) && /^-?\d/.test(t) ? n : v;
+};
+
 // Panels are independently bundled. Use the host's runtime tokens directly,
 // matching CRM/Social without requiring new Tailwind utilities in the host build.
 const styles = `
@@ -182,8 +348,9 @@ const styles = `
 .editorial{height:100%;min-height:0;position:relative;display:flex;flex-direction:column;background:var(--bg);color:var(--text);font-family:inherit;font-size:12px;line-height:1.5}
 .editorial *{box-sizing:border-box}.editorial button,.editorial input,.editorial select,.editorial textarea{font:inherit;color:inherit}.editorial button{cursor:pointer}.editorial button:disabled{opacity:.45;cursor:default}.editorial h1,.editorial h2,.editorial h3,.editorial p{margin:0}.editorial h1,.editorial h2{font-size:14px;font-weight:600}.editorial h3{font-size:12px;font-weight:600}.editorial a{color:var(--accent)}.editorial :focus-visible{outline:2px solid var(--accent);outline-offset:2px}.editorial .muted{color:var(--text-muted)}.editorial .dim{color:var(--text-dim)}.editorial .small{font-size:11px}.editorial .row{display:flex;align-items:center;gap:8px}.editorial .wrap{flex-wrap:wrap}.editorial .between{justify-content:space-between}.editorial .grow{flex:1;min-width:0}.editorial .truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .editorial .shell-header{display:flex;align-items:center;gap:12px;min-height:45px;padding:0 16px;border-bottom:1px solid var(--border);flex-shrink:0}.editorial .identity{display:flex;gap:7px;align-items:center;font-weight:600}.editorial .identity-divider{height:20px;width:1px;background:var(--border)}.editorial .tabs{display:flex;align-self:stretch;gap:4px;align-items:stretch}.editorial .tab{padding:10px 12px 8px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--text-muted);white-space:nowrap}.editorial .tab:hover{color:var(--text);background:var(--bg-hover)}.editorial .tab.selected{color:var(--accent);border-bottom-color:var(--accent)}.editorial .actions{margin-left:auto;display:flex;align-items:center;gap:8px}.editorial .button{border:1px solid var(--border);border-radius:4px;background:transparent;padding:5px 10px;white-space:nowrap}.editorial .button:hover{background:var(--bg-hover)}.editorial .primary{background:var(--accent);color:var(--bg);border-color:transparent;font-weight:600}.editorial .primary:hover{background:var(--accent-hover)}.editorial .quiet{border-color:transparent;color:var(--text-muted)}.editorial .link-button{padding:0;border:0;background:transparent;color:var(--accent);text-align:left}.editorial .icon-button{width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;padding:0}.editorial .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--border);flex-shrink:0}.editorial .search{width:230px}.editorial input,.editorial select,.editorial textarea{min-width:0;max-width:100%;background:var(--bg-input);border:1px solid var(--border);border-radius:4px;padding:6px 8px;color:var(--text)}.editorial input::placeholder,.editorial textarea::placeholder{color:var(--text-dim)}.editorial textarea{resize:vertical}.editorial .summary{display:flex;gap:16px;align-items:center;padding:7px 16px;border-bottom:1px solid var(--border);color:var(--text-muted);font-size:11px}.editorial .summary strong{color:var(--text);font-weight:500}.editorial .workspace{display:flex;flex:1;min-height:0;overflow:hidden}.editorial .main{flex:1;min-width:0;overflow:auto}.editorial .pad{padding:16px}.editorial .pill{display:inline-flex;align-items:center;border-radius:4px;padding:2px 6px;font-size:10px;white-space:nowrap;background:var(--bg-hover);color:var(--text-muted)}.editorial .error{padding:8px 12px;border:1px solid color-mix(in srgb,var(--error) 40%,var(--border));background:color-mix(in srgb,var(--error) 8%,var(--bg));color:var(--error);margin:10px 16px;border-radius:4px}.editorial .empty{display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px;text-align:center;padding:64px 24px;color:var(--text-muted)}.editorial .empty h2{color:var(--text)}
-.editorial .month-header{padding:12px 16px;display:flex;gap:8px;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:1;background:var(--bg);border-bottom:1px solid var(--border)}.editorial .calendar{display:grid;grid-template-columns:repeat(7,minmax(95px,1fr));min-width:665px}.editorial .weekday{padding:7px 10px;font-size:11px;color:var(--text-muted);border-bottom:1px solid var(--border);text-align:right}.editorial .calendar-day{min-height:100px;border-right:1px solid var(--border);border-bottom:1px solid var(--border);padding:6px}.editorial .calendar-day:nth-child(7n){border-right:0}.editorial .outside{background:var(--bg-card);color:var(--text-dim)}.editorial .day-number{display:flex;justify-content:flex-end;margin-bottom:5px}.editorial .day-number span{width:22px;height:22px;display:flex;align-items:center;justify-content:center;border-radius:4px}.editorial .day-number .today{background:var(--accent);color:var(--bg);font-weight:600}.editorial .event{display:block;width:100%;text-align:left;border:1px solid var(--border);border-left:2px solid var(--accent);border-radius:3px;background:var(--bg-card);padding:5px 6px;margin-bottom:4px;font-size:11px}.editorial .event:hover{background:var(--bg-hover)}.editorial .event.release-event{border-left-color:var(--info)}.editorial .event.chosen{outline:1px solid var(--accent)}.editorial .unscheduled{padding:16px;border-top:1px solid var(--border)}.editorial .unscheduled-list{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.editorial .board{display:flex;align-items:flex-start;gap:12px;padding:16px;min-height:100%}.editorial .column{width:240px;min-width:240px}.editorial .column-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;color:var(--text-muted)}.editorial .content-card{border:1px solid var(--border);border-radius:6px;background:var(--bg-card);padding:12px;margin-bottom:8px}.editorial .content-card.chosen{border-color:var(--accent)}.editorial .card-title{display:block;width:100%;text-align:left;border:0;background:transparent;padding:8px 0;color:var(--text);font-weight:500}.editorial .card-footer{display:flex;justify-content:space-between;align-items:center;margin-top:10px;color:var(--text-muted);font-size:11px}.editorial table{width:100%;border-collapse:collapse;white-space:nowrap}.editorial th{text-align:left;font-size:11px;font-weight:500;color:var(--text-muted);background:var(--bg-card);position:sticky;top:0}.editorial th,.editorial td{padding:10px 12px;border-bottom:1px solid var(--border)}.editorial tbody tr:hover{background:var(--bg-hover)}.editorial tr.chosen{background:color-mix(in srgb,var(--accent) 8%,var(--bg))}.editorial .record-title{border:0;background:transparent;text-align:left;padding:0;font-weight:500;max-width:340px;display:block;color:var(--text)}.editorial .backlog-list{max-width:840px;margin:0 auto}.editorial .backlog-row{padding:12px 16px;border-bottom:1px solid var(--border);display:flex;gap:12px;align-items:center}.editorial .backlog-row:hover{background:var(--bg-hover)}
-.editorial .inspector{width:440px;max-width:100%;flex-shrink:0;border-left:1px solid var(--border);display:flex;flex-direction:column;min-height:0;background:var(--bg)}.editorial .inspector-header{padding:12px 16px;border-bottom:1px solid var(--border)}.editorial .inspector-title{width:100%;font-size:16px;font-weight:600;margin-top:10px}.editorial .inspector-tabs{display:flex;gap:2px;padding:0 12px;border-bottom:1px solid var(--border)}.editorial .inspector-body{flex:1;overflow:auto;padding:16px}.editorial .inspector-footer{padding:10px 16px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--bg-card)}.editorial .field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--text-muted);min-width:0}.editorial .field input,.editorial .field select,.editorial .field textarea{color:var(--text);font-size:12px}.editorial .fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}.editorial .wide{grid-column:1/-1}.editorial .stack{display:flex;flex-direction:column;gap:14px}.editorial .section{padding-top:16px;margin-top:16px;border-top:1px solid var(--border)}.editorial .brief{width:100%;min-height:300px;line-height:1.7}.editorial .key-value{display:grid;grid-template-columns:1fr 1.4fr 28px;gap:6px}.editorial .release-card{border:1px solid var(--border);border-radius:5px;margin-top:10px;background:var(--bg-card)}.editorial .release-card summary{padding:10px 12px;cursor:pointer;list-style:none}.editorial .release-form{padding:12px;border-top:1px solid var(--border)}.editorial .history-row{padding:10px 0;border-bottom:1px solid var(--border)}.editorial .history-row summary{cursor:pointer}.editorial pre{font-size:11px;white-space:pre-wrap;word-break:break-word;color:var(--text-muted);padding:8px;background:var(--bg-input);border-radius:4px}.editorial .settings{padding:24px;max-width:900px;margin:auto}.editorial .settings-section{display:grid;grid-template-columns:220px 1fr;gap:24px;padding:20px 0;border-bottom:1px solid var(--border)}.editorial .settings-section textarea{width:100%}.editorial .connection{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border)}.editorial .date-picker{border:1px solid var(--border);border-radius:4px;padding:8px;margin-top:5px;background:var(--bg-card)}.editorial .date-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px;margin-top:6px}.editorial .date-cell{border:0;background:transparent;padding:5px 0;text-align:center;border-radius:3px;font-size:11px}.editorial .date-cell:hover{background:var(--bg-hover)}.editorial .date-cell.selected{background:var(--accent);color:var(--bg)}.editorial .discard{padding:12px;background:var(--bg-card);border-bottom:1px solid var(--border)}
+.editorial .month-header{padding:12px 16px;display:flex;gap:8px;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:1;background:var(--bg);border-bottom:1px solid var(--border)}.editorial .calendar{display:grid;grid-template-columns:repeat(7,minmax(95px,1fr));min-width:665px}.editorial .weekday{padding:7px 10px;font-size:11px;color:var(--text-muted);border-bottom:1px solid var(--border);text-align:right}.editorial .calendar-day{min-height:100px;border-right:1px solid var(--border);border-bottom:1px solid var(--border);padding:6px}.editorial .calendar-day:nth-child(7n){border-right:0}.editorial .outside{background:var(--bg-card);color:var(--text-dim)}.editorial .day-number{display:flex;justify-content:flex-end;margin-bottom:5px}.editorial .day-number span{width:22px;height:22px;display:flex;align-items:center;justify-content:center;border-radius:4px}.editorial .day-number .today{background:var(--accent);color:var(--bg);font-weight:600}.editorial .event{display:block;width:100%;text-align:left;border:1px solid var(--border);border-left:2px solid var(--accent);border-radius:3px;background:var(--bg-card);padding:5px 6px;margin-bottom:4px;font-size:11px}.editorial .event:hover{background:var(--bg-hover)}.editorial .event.release-event{border-left-color:var(--info)}.editorial .event.chosen{outline:1px solid var(--accent)}.editorial .board{display:flex;align-items:flex-start;gap:12px;padding:16px;min-height:100%}.editorial .column{width:240px;min-width:240px}.editorial .column-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;color:var(--text-muted)}.editorial .content-card{border:1px solid var(--border);border-radius:6px;background:var(--bg-card);padding:12px;margin-bottom:8px}.editorial .content-card.chosen{border-color:var(--accent)}.editorial .card-title{display:block;width:100%;text-align:left;border:0;background:transparent;padding:8px 0;color:var(--text);font-weight:500}.editorial .card-footer{display:flex;justify-content:space-between;align-items:center;margin-top:10px;color:var(--text-muted);font-size:11px}.editorial table{width:100%;border-collapse:collapse;white-space:nowrap}.editorial th{text-align:left;font-size:11px;font-weight:500;color:var(--text-muted);background:var(--bg-card);position:sticky;top:0}.editorial th,.editorial td{padding:10px 12px;border-bottom:1px solid var(--border)}.editorial tbody tr:hover{background:var(--bg-hover)}.editorial tr.chosen{background:color-mix(in srgb,var(--accent) 8%,var(--bg))}.editorial .record-title{border:0;background:transparent;text-align:left;padding:0;font-weight:500;max-width:340px;display:block;color:var(--text)}
+.editorial .inspector{width:440px;max-width:100%;flex-shrink:0;border-left:1px solid var(--border);display:flex;flex-direction:column;min-height:0;background:var(--bg)}.editorial .inspector-header{padding:12px 16px;border-bottom:1px solid var(--border)}.editorial .inspector-title{width:100%;font-size:16px;font-weight:600;margin-top:10px}.editorial .inspector-tabs{display:flex;gap:2px;padding:0 12px;border-bottom:1px solid var(--border)}.editorial .inspector-body{flex:1;overflow:auto;padding:16px}.editorial .inspector-footer{padding:10px 16px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--bg-card)}.editorial .field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--text-muted);min-width:0}.editorial .field input,.editorial .field select,.editorial .field textarea{color:var(--text);font-size:12px}.editorial .fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}.editorial .wide{grid-column:1/-1}.editorial .stack{display:flex;flex-direction:column;gap:14px}.editorial .section{padding-top:16px;margin-top:16px;border-top:1px solid var(--border)}.editorial .brief{width:100%;min-height:300px;line-height:1.7}.editorial .key-value{display:grid;grid-template-columns:1fr 1.4fr 28px;gap:6px}.editorial .release-form{padding:12px;border-top:1px solid var(--border)}.editorial .history-row{padding:10px 0;border-bottom:1px solid var(--border)}.editorial .history-row summary{cursor:pointer}.editorial pre{font-size:11px;white-space:pre-wrap;word-break:break-word;color:var(--text-muted);padding:8px;background:var(--bg-input);border-radius:4px}.editorial .settings{padding:24px;max-width:900px;margin:auto}.editorial .settings-section{display:grid;grid-template-columns:220px 1fr;gap:24px;padding:20px 0;border-bottom:1px solid var(--border)}.editorial .settings-section textarea{width:100%}.editorial .connection{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--border)}.editorial .date-picker{border:1px solid var(--border);border-radius:4px;padding:8px;margin-top:5px;background:var(--bg-card)}.editorial .date-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:2px;margin-top:6px}.editorial .date-cell{border:0;background:transparent;padding:5px 0;text-align:center;border-radius:3px;font-size:11px}.editorial .date-cell:hover{background:var(--bg-hover)}.editorial .date-cell.selected{background:var(--accent);color:var(--bg)}.editorial .discard{padding:12px;background:var(--bg-card);border-bottom:1px solid var(--border)}
+.editorial .channel-chips{display:inline-flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}.editorial .channel-chip{display:inline-flex;align-items:center;gap:3px;--tone:var(--text-muted)}.editorial .channel-chip[data-tone=success]{--tone:var(--success)}.editorial .channel-chip[data-tone=info]{--tone:var(--info)}.editorial .channel-chip[data-tone=error]{--tone:var(--error)}.editorial .channel-chip[data-tone=dim]{--tone:var(--text-dim);opacity:.6}.editorial .state-dot{width:6px;height:6px;border-radius:50%;background:var(--tone);flex:none}.editorial .channel-chips.compact .ed-destination-name{position:absolute;clip-path:inset(50%);width:1px;height:1px}.editorial .event.part-event{border-left-color:var(--info);border-style:dashed;border-left-style:solid}.editorial .event .part-of{display:block;color:var(--text-muted);overflow-wrap:anywhere}.editorial .list-head{display:flex;align-items:center;gap:10px;padding:10px 16px;border-bottom:1px solid var(--border)}.editorial .toggle{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:4px;padding:4px 9px;background:transparent;color:var(--text-muted)}.editorial .toggle[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:color-mix(in srgb,var(--accent) 8%,var(--bg))}.editorial .calendar-foot{padding:12px 16px;border-top:1px solid var(--border);display:flex;align-items:center;gap:10px}.editorial .channel-line{border:1px solid var(--border);border-radius:5px;background:var(--bg-card);margin-top:8px}.editorial .channel-line-main{display:flex;align-items:center;gap:8px;padding:9px 10px;flex-wrap:wrap}.editorial .channel-line-error{padding:0 10px 9px;color:var(--error);font-size:11px;overflow-wrap:anywhere}.editorial .channel-line .release-form{border-top:1px solid var(--border)}.editorial .quick-picks{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;padding:10px;border:1px dashed var(--border);border-radius:5px}.editorial .readout{display:grid;grid-template-columns:minmax(90px,auto) 1fr;gap:3px 12px;font-size:11px}.editorial .readout dt{color:var(--text-muted)}.editorial .readout dd{margin:0;overflow-wrap:anywhere}.editorial .result-block{border-top:1px solid var(--border);padding-top:10px}.editorial .result-block summary{cursor:pointer;color:var(--text-muted)}.editorial .note{padding:7px 10px;border-radius:4px;border:1px solid color-mix(in srgb,var(--warn) 40%,var(--border));background:color-mix(in srgb,var(--warn) 8%,var(--bg));font-size:11px}.editorial .more-details{margin-top:16px;border-top:1px solid var(--border);padding-top:12px}.editorial .more-details>summary{cursor:pointer;font-weight:600}.editorial .follow{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted)}
 @media(max-width:1000px){.editorial .identity span.app-title{display:none}.editorial .shell-header{gap:6px;padding:0 12px}.editorial .tab{padding-left:8px;padding-right:8px}.editorial .inspector{width:380px}}@media(max-width:760px){.editorial .shell-header{flex-wrap:wrap;padding:8px 12px}.editorial .tabs{order:3;width:100%;overflow:auto}.editorial .identity span.app-title{display:inline}.editorial .identity-divider{display:none}.editorial .inspector{position:absolute;right:0;top:0;bottom:0;z-index:5;width:min(440px,100%);box-shadow:-12px 0 24px var(--bg-overlay)}.editorial .settings-section{grid-template-columns:1fr;gap:10px}.editorial .toolbar .search{width:100%}}
 `;
 function Button({
@@ -244,7 +411,14 @@ function Planner({ appName, installId, projectId }: Props) {
   const [items, setItems] = useState<Item[]>([]),
     [releases, setReleases] = useState<Release[]>([]),
     [settings, setSettings] = useState<Settings | null>(null);
-  const [view, setView] = useState<View>("calendar"),
+  const [view, setView] = useState<View>(() =>
+      panelView(
+        typeof location === "undefined"
+          ? ""
+          : new URLSearchParams(location.search).get("view"),
+      ),
+    ),
+    [onlyUnscheduled, setOnlyUnscheduled] = useState(false),
     [selected, setSelected] = useState<Item | null>(null),
     [loading, setLoading] = useState(true),
     [error, setError] = useState("");
@@ -331,6 +505,18 @@ function Planner({ appName, installId, projectId }: Props) {
       seq.current++;
     };
   }, [load]);
+  // Storage is optional. Without it the panel still takes media links.
+  const [storage, setStorage] = useState(false);
+  useEffect(() => {
+    let off = false;
+    api("/integrations")
+      .then((x) => !off && setStorage(!!x?.storage))
+      .catch(() => {});
+    return () => {
+      off = true;
+    };
+  }, [api]);
+  const brandList = settings?.brands || [];
   const open = (item: Item | null) => {
     if (item?.id && item.id === selected?.id) return;
     if (dirty.current) {
@@ -358,11 +544,8 @@ function Planner({ appName, installId, projectId }: Props) {
       ),
     [items, archived, q, status, format, owner, approval, campaign, brand],
   );
-  const unscheduled = filtered.filter(
-    (i) =>
-      !i.planned_at &&
-      !releases.some((r) => r.item_id === i.id && !r.archived && r.planned_at),
-  );
+  const unscheduled = filtered.filter((i) => isUnscheduled(i, releases));
+  const listed = onlyUnscheduled ? unscheduled : filtered;
   const select = (
     name: string,
     value: string,
@@ -384,31 +567,62 @@ function Planner({ appName, installId, projectId }: Props) {
   );
   const iconParams = new URLSearchParams({ project_id: projectId, v: "0.2.0" });
   if (installId) iconParams.set("install_id", String(installId));
-  const destinationsByItem = useMemo(() => itemDestinations(releases), [releases]);
-  const card = (i: Item) => (
+  const releasesByItem = useMemo(() => {
+    const m = new Map<number, Release[]>();
+    for (const r of releases) {
+      if (r.archived) continue;
+      const list = m.get(r.item_id) || [];
+      list.push(r);
+      m.set(r.item_id, list);
+    }
+    return m;
+  }, [releases]);
+  const card = (i: Item) => {
+    const cover = coverOf(i);
+    const b = brandOf(brandList, i.brand_id);
+    return (
     <article
       key={i.id}
       className={`content-card ${selected?.id === i.id ? "chosen" : ""}`}
+      style={b ? { borderTop: `3px solid ${b.color || "var(--accent)"}` } : undefined}
     >
+      {cover && (
+        <button
+          type="button"
+          className="ed-card-cover"
+          aria-label={`Open ${i.title}`}
+          onClick={() => open(i)}
+          style={{ border: 0, padding: 0, width: "calc(100% + 24px)" }}
+        >
+          <MediaThumb entry={cover} />
+        </button>
+      )}
       <div className="row between">
         <span className="dim small">{label(i.format)}</span>
-        {i.approval !== "not_required" && <Pill value={i.approval} />}
+        {(i.approval === "pending" || i.approval === "changes_requested") && (
+          <Pill value={i.approval} />
+        )}
       </div>
       <button className="card-title" onClick={() => open(i)}>
         {i.title}
       </button>
       <BrandBadge brands={settings?.brands || []} id={i.brand_id} />
-      <DestinationBadges channels={destinationsByItem.get(i.id)} />
+      <div style={{ marginTop: 6 }}>
+        <ChannelChips releases={releasesByItem.get(i.id)} />
+      </div>
       {i.campaign && <p className="small muted truncate">{i.campaign}</p>}
       <div className="card-footer">
         <Owner name={i.owner} />
         <span title={i.deadline}>Due {shortDate(i.deadline)}</span>
       </div>
     </article>
-  );
+    );
+  };
+  const current = brandOf(brandList, brand);
   return (
+    <MediaScope.Provider value={{ projectId, storage }}>
     <div className="editorial">
-      <style>{badgeStyles + styles}</style>
+      <style>{badgeStyles + styles + mediaStyles}</style>
       <header className="shell-header">
         <div className="identity">
           <AppIcon
@@ -424,7 +638,7 @@ function Planner({ appName, installId, projectId }: Props) {
         <span className="identity-divider" />
         <nav className="tabs" aria-label="Editorial views">
           {(
-            ["calendar", "board", "content", "backlog", "settings"] as View[]
+            ["calendar", "board", "list", "settings"] as View[]
           ).map((v) => (
             <button
               key={v}
@@ -463,6 +677,13 @@ function Planner({ appName, installId, projectId }: Props) {
       {view !== "settings" && (
         <>
           <div className="toolbar">
+            {current && (
+              <span
+                className="ed-swatch"
+                aria-hidden="true"
+                style={{ background: current.color || "var(--accent)" }}
+              />
+            )}
             <select
               aria-label="Filter by brand"
               value={brand}
@@ -473,8 +694,9 @@ function Planner({ appName, installId, projectId }: Props) {
             >
               <option value="">All brands</option>
               <option value="unassigned">Unassigned</option>
-              {(settings?.brands || []).map((b) => (
-                <option key={b.id} value={b.id}>
+              {brandList.map((b) => (
+                <option key={b.id} value={b.id} style={{ color: b.color || undefined }}>
+                  {"\u25A0 "}
                   {b.name}
                 </option>
               ))}
@@ -646,30 +868,30 @@ function Planner({ appName, installId, projectId }: Props) {
                     brands={settings?.brands || []}
                     items={filtered}
                     releases={releases}
-                    destinationsByItem={destinationsByItem}
                     field={dateField}
                     selected={selected?.id}
                     onOpen={open}
                   />
-                  <section className="unscheduled">
-                    <div className="row">
-                      <h3>Unscheduled</h3>
-                      <span className="pill">{unscheduled.length}</span>
-                    </div>
+                  <div className="calendar-foot small muted">
                     {unscheduled.length ? (
-                      <div className="unscheduled-list">
-                        {unscheduled.map((i) => (
-                          <Button key={i.id} onClick={() => open(i)}>
-                            {i.title}
-                          </Button>
-                        ))}
-                      </div>
+                      <>
+                        <span>
+                          <strong>{unscheduled.length}</strong> without a date
+                        </span>
+                        <Button
+                          quiet
+                          onClick={() => {
+                            setOnlyUnscheduled(true);
+                            setView("list");
+                          }}
+                        >
+                          Show in List
+                        </Button>
+                      </>
                     ) : (
-                      <p className="small muted" style={{ marginTop: 8 }}>
-                        All content in this view has a publication date.
-                      </p>
+                      <span>All content in this view has a publication date.</span>
                     )}
-                  </section>
+                  </div>
                 </>
               )}
               {view === "board" && (
@@ -695,28 +917,52 @@ function Planner({ appName, installId, projectId }: Props) {
                   ))}
                 </div>
               )}
-              {view === "content" && (
+              {view === "list" && (
+                <>
+                <div className="list-head">
+                  <button
+                    type="button"
+                    className="toggle"
+                    aria-pressed={onlyUnscheduled}
+                    onClick={() => setOnlyUnscheduled(!onlyUnscheduled)}
+                  >
+                    Unscheduled
+                    <span className="pill">{unscheduled.length}</span>
+                  </button>
+                  <span className="small muted">
+                    {onlyUnscheduled
+                      ? "Ideas and posts with no publication or channel date."
+                      : "All content matching the filters."}
+                  </span>
+                </div>
                 <table>
                   <thead>
                     <tr>
                       {[
+                        "",
                         "Content",
+                        "Brand",
                         "Status",
                         "Owner",
                         "Deadline",
                         "Publication",
                         "Approval",
                       ].map((h) => (
-                        <th key={h}>{h}</th>
+                        <th key={h || "cover"}>{h}</th>
                       ))}
                     </tr>
                   </thead>
                   <tbody>
-                    {filtered.map((i) => (
+                    {listed.map((i) => (
                       <tr
                         key={i.id}
                         className={selected?.id === i.id ? "chosen" : ""}
                       >
+                        <td style={{ width: 64, paddingRight: 0 }}>
+                          <span className="ed-list-thumb">
+                            <PostThumb item={i} color={brandOf(brandList, i.brand_id)?.color} />
+                          </span>
+                        </td>
                         <td>
                           <button
                             className="record-title truncate"
@@ -725,14 +971,13 @@ function Planner({ appName, installId, projectId }: Props) {
                             {i.title}
                           </button>
                           <span className="small dim">
-                            {label(i.format)} ·{" "}
-                            <BrandBadge
-                              brands={settings?.brands || []}
-                              id={i.brand_id}
-                            />
+                            {label(i.format)}
                             {i.campaign && ` · ${i.campaign}`}
                           </span>
-                          <div><DestinationBadges channels={destinationsByItem.get(i.id)} /></div>
+                          <div><ChannelChips releases={releasesByItem.get(i.id)} /></div>
+                        </td>
+                        <td>
+                          <BrandBadge brands={brandList} id={i.brand_id} />
                         </td>
                         <td>
                           <Pill value={i.status} />
@@ -741,7 +986,9 @@ function Planner({ appName, installId, projectId }: Props) {
                           <Owner name={i.owner} />
                         </td>
                         <td>{shortDate(i.deadline)}</td>
-                        <td>{shortDate(i.planned_at)}</td>
+                        <td title={i.planned_at ? "" : "From its earliest channel date"}>
+                          {shortDate(effectiveDate(i))}
+                        </td>
                         <td>
                           {i.approval === "not_required" ? (
                             <span className="dim">—</span>
@@ -753,55 +1000,15 @@ function Planner({ appName, installId, projectId }: Props) {
                     ))}
                   </tbody>
                 </table>
-              )}
-              {view === "backlog" && (
-                <div className="backlog-list">
-                  <div className="pad">
-                    <h2>Backlog</h2>
-                    <p className="small muted">
-                      Ideas and content without a planned publication or release
-                      date.
-                    </p>
-                  </div>
-                  {unscheduled.map((i) => (
-                    <div className="backlog-row" key={i.id}>
-                      <span className="pill">{label(i.format)}</span>
-                      <div className="grow">
-                        <button
-                          className="record-title"
-                          onClick={() => open(i)}
-                        >
-                          {i.title}
-                        </button>
-                        <BrandBadge
-                          brands={settings?.brands || []}
-                          id={i.brand_id}
-                        />
-                        <DestinationBadges channels={destinationsByItem.get(i.id)} />
-                        {i.campaign && (
-                          <span className="small muted">{i.campaign}</span>
-                        )}
-                      </div>
-                      <Owner name={i.owner} />
-                      <Pill value={i.status} />
-                      <Button quiet onClick={() => open(i)}>
-                        Plan →
-                      </Button>
-                    </div>
-                  ))}
-                  {!unscheduled.length && (
-                    <Empty title="Nothing in the backlog">
-                      <p>
-                        Add an idea or clear a publication date to plan it
-                        later.
-                      </p>
-                    </Empty>
-                  )}
-                </div>
+                {onlyUnscheduled && !unscheduled.length && (
+                  <Empty title="Nothing unscheduled">
+                    <p>Every post here has a publication or channel date.</p>
+                  </Empty>
+                )}
+                </>
               )}
               {!filtered.length &&
-                view !== "calendar" &&
-                view !== "backlog" && (
+                view !== "calendar" && (
                   <Empty title="No matching content">
                     <p>Try changing your filters.</p>
                   </Empty>
@@ -836,14 +1043,20 @@ function Planner({ appName, installId, projectId }: Props) {
         )}
       </div>
     </div>
+    </MediaScope.Provider>
   );
 }
+const brandOf = (brands: Brand[], id: string) =>
+  id ? brands.find((b) => b.id === id) : undefined;
+const brandStripe = (brands: Brand[], id: string) => {
+  const b = brandOf(brands, id);
+  return b?.color ? { borderLeftColor: b.color } : undefined;
+};
 function Calendar({
   brands,
   month,
   items,
   releases,
-  destinationsByItem,
   field,
   selected,
   onOpen,
@@ -852,7 +1065,6 @@ function Calendar({
   month: Date;
   items: Item[];
   releases: Release[];
-  destinationsByItem: Map<number, string[]>;
   field: "planned_at" | "deadline";
   selected?: number;
   onOpen: (i: Item) => void;
@@ -866,7 +1078,10 @@ function Calendar({
         7,
     ) * 7;
   first.setDate(first.getDate() - offset);
-  const byId = new Map(items.map((i) => [i.id, i]));
+  const entries = useMemo(
+    () => calendarEntries(items, releases, field),
+    [items, releases, field],
+  );
   return (
     <div style={{ overflowX: "auto" }}>
       <div className="calendar">
@@ -890,50 +1105,46 @@ function Calendar({
                   {d.getDate()}
                 </span>
               </div>
-              {items
-                .filter((i) => day(i[field]) === key)
-                .map((i) => (
+              {(entries.get(key) || []).map((e) =>
+                e.kind === "post" ? (
                   <button
-                    className={`event ${selected === i.id ? "chosen" : ""}`}
-                    key={`i${i.id}`}
-                    onClick={() => onOpen(i)}
+                    className={`event ${selected === e.item.id ? "chosen" : ""}`}
+                    key={`i${e.item.id}`}
+                    onClick={() => onOpen(e.item)}
+                    style={brandStripe(brands, e.item.brand_id)}
                   >
-                    <span className="editorial-event-title">{i.title}</span>
+                    <span className="ed-event-head">
+                      <span className="ed-event-thumb">
+                        <PostThumb item={e.item} color={brandOf(brands, e.item.brand_id)?.color} />
+                      </span>
+                      <span className="editorial-event-title">{e.item.title}</span>
+                    </span>
                     <span className="editorial-event-meta">
-                      <DestinationBadges channels={destinationsByItem.get(i.id)} />
-                      <Pill value={i.status} />
+                      <ChannelChips releases={e.releases} compact />
+                      <Pill value={e.item.status} />
                     </span>
                     <span className="editorial-event-detail">
-                      <span className="small dim">{label(i.format)}</span>
-                      <BrandBadge brands={brands} id={i.brand_id} />
+                      <span className="small dim">{label(e.item.format)}</span>
+                      <BrandBadge brands={brands} id={e.item.brand_id} />
                     </span>
                   </button>
-                ))}
-              {field === "planned_at" &&
-                releases
-                  .filter(
-                    (r) =>
-                      !r.archived &&
-                      byId.has(r.item_id) &&
-                      day(r.planned_at) === key,
-                  )
-                  .map((r) => (
-                    <button
-                      className={`event release-event ${selected === r.item_id ? "chosen" : ""}`}
-                      key={`r${r.id}`}
-                      onClick={() => onOpen(byId.get(r.item_id)!)}
-                    >
-                      <span className="editorial-event-title">{byId.get(r.item_id)!.title}</span>
-                      <span className="editorial-event-meta">
-                        <DestinationBadges channels={[r.channel]} />
-                        <Pill value={r.status} />
+                ) : (
+                  <button
+                    className={`event part-event ${selected === e.item.id ? "chosen" : ""}`}
+                    key={`p${e.item.id}`}
+                    onClick={() => onOpen(e.item)}
+                    style={brandStripe(brands, e.item.brand_id)}
+                  >
+                    <span className="editorial-event-meta">
+                      <ChannelChips releases={e.releases} compact />
+                      <span className="small">
+                        {e.releases.map((r) => r.channel).join(", ")}
                       </span>
-                      <BrandBadge
-                        brands={brands}
-                        id={byId.get(r.item_id)!.brand_id}
-                      />
-                    </button>
-                  ))}
+                    </span>
+                    <span className="part-of small">part of {e.item.title}</span>
+                  </button>
+                ),
+              )}
             </div>
           );
         })}
@@ -1068,7 +1279,7 @@ function Inspector({
   onReleasesChanged: () => Promise<void>;
 }) {
   const [draft, setDraft] = useState(item),
-    [tab, setTab] = useState("brief"),
+    [tab, setTab] = useState<"post" | "channels" | "media" | "history">("post"),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [changed, setChanged] = useState(false),
@@ -1087,7 +1298,19 @@ function Inspector({
       history: History[];
       history_truncated: boolean;
     }>({ releases: [], history: [], history_truncated: false }),
-    [newRelease, setNewRelease] = useState(false);
+    [editing, setEditing] = useState<number | null>(null),
+    [adding, setAdding] = useState(false),
+    [custom, setCustom] = useState(false),
+    [warnings, setWarnings] = useState<string[]>([]),
+    [hints, setHints] = useState<string[]>(item.hints || []),
+    [refreshing, setRefreshing] = useState(false);
+  const { projectId } = useMediaScope();
+  // Server media (missing flags, snapshots) replaces the draft's only while
+  // the user has not edited media since the last save.
+  const mediaTouched = useRef(false);
+  // The last status the server reported, so a settle (all channels published)
+  // can update the header without clobbering a status the user is editing.
+  const serverStatus = useRef(item.status);
   const mark = () => {
     setChanged(true);
     dirty(true);
@@ -1100,7 +1323,21 @@ function Inspector({
   const read = useCallback(async () => {
     if (!item.id) return;
     try {
-      setDetail(await api(`/items/${item.id}`));
+      const d = await api(`/items/${item.id}`);
+      setDetail(d);
+      const fresh: Item | undefined = d.item;
+      if (fresh) {
+        setDraft((x) => ({
+          ...x,
+          revision: fresh.revision,
+          effective_planned_at: fresh.effective_planned_at,
+          status: x.status === serverStatus.current ? fresh.status : x.status,
+          ...(mediaTouched.current || fresh.media === undefined
+            ? {}
+            : { media: fresh.media, cover: fresh.cover }),
+        }));
+        serverStatus.current = fresh.status;
+      }
     } catch (e) {
       setError((e as Error).message);
     }
@@ -1112,14 +1349,14 @@ function Inspector({
     setBusy(true);
     setError("");
     try {
-      const custom: Record<string, unknown> = {};
+      const customFields: Record<string, unknown> = {};
       for (const f of fields) {
-        if (!f.key.trim() || Object.hasOwn(custom, f.key.trim()))
+        if (!f.key.trim() || Object.hasOwn(customFields, f.key.trim()))
           throw new Error("Custom fields need unique, nonempty names.");
         try {
-          custom[f.key.trim()] = JSON.parse(f.value);
+          customFields[f.key.trim()] = JSON.parse(f.value);
         } catch {
-          custom[f.key.trim()] = f.value;
+          customFields[f.key.trim()] = f.value;
         }
       }
       const patch = {
@@ -1127,8 +1364,9 @@ function Inspector({
         sources: lines(sourceText),
         attachments: lines(attachmentText),
         tags: split(tagText),
-        fields: custom,
+        fields: customFields,
         archived: archived ?? draft.archived,
+        media: draft.media === undefined ? undefined : writableMedia(draft.media),
       };
       const saved: Item = await api(
         draft.id ? `/items/${draft.id}` : "/items",
@@ -1136,6 +1374,9 @@ function Inspector({
         draft.id ? { revision: draft.revision, patch } : patch,
       );
       setDraft(saved);
+      setHints(saved.hints || []);
+      mediaTouched.current = false;
+      serverStatus.current = saved.status;
       setChanged(false);
       dirty(false);
       setNotice(
@@ -1151,6 +1392,23 @@ function Inspector({
       setBusy(false);
     }
   };
+  // Release writes can settle the item's status, so re-read the item after each.
+  const released = async (out?: { warnings?: string[] }) => {
+    setWarnings(out?.warnings || []);
+    await read();
+    await onReleasesChanged();
+  };
+  const releaseAction = async (f: () => Promise<{ warnings?: string[] }>) => {
+    setBusy(true);
+    setError("");
+    try {
+      await released(await f());
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
   const text = (k: keyof Item, name: string) => (
     <Field name={name}>
       <input
@@ -1159,6 +1417,43 @@ function Inspector({
       />
     </Field>
   );
+  const active = detail.releases.filter((r) => !r.archived);
+  const media = draft.media || [];
+  const brand = settings.brands.find((b) => b.id === draft.brand_id);
+  const logo = brandLogo(brand, projectId);
+  const editMedia = (next: MediaEntry[]) => {
+    // Removing an entry that came from the attachment links removes the link
+    // too, or the next read would bring it back.
+    const gone = media.filter(
+      (e) => e.from_attachments && e.url && !next.some((n) => n.url === e.url),
+    );
+    if (gone.length)
+      setAttachmentText((t) =>
+        t
+          .split("\n")
+          .filter((l) => !gone.some((g) => g.url === l.trim()))
+          .join("\n"),
+      );
+    mediaTouched.current = true;
+    set("media", next);
+  };
+  const refreshMedia = async () => {
+    setRefreshing(true);
+    setError("");
+    try {
+      const out = await api(`/items/${draft.id}/media/refresh`, "POST", {});
+      setNotice(
+        out?.missing
+          ? `${out.missing} file${out.missing === 1 ? "" : "s"} no longer in Storage.`
+          : "Media checked",
+      );
+      await read();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setRefreshing(false);
+    }
+  };
   return (
     <aside className="inspector" aria-label="Content editor">
       {discard && (
@@ -1171,6 +1466,13 @@ function Inspector({
         </div>
       )}
       <div className="inspector-header">
+        {brand && (
+          <div
+            className="ed-brand-bar"
+            title={brand.name}
+            style={{ background: brand.color || "var(--accent)" }}
+          />
+        )}
         <div className="row between">
           <span className="small dim">
             {draft.id ? `Content #${draft.id}` : "New content"}
@@ -1192,23 +1494,24 @@ function Inspector({
           value={draft.title}
           onChange={(e) => set("title", e.target.value)}
         />
-        <div className="row" style={{ marginTop: 10 }}>
+        <div className="row wrap" style={{ marginTop: 10 }}>
           <Pill value={draft.status} />
-          <Pill value={draft.approval} />
+          {draft.approval !== "not_required" && <Pill value={draft.approval} />}
           {draft.archived && <span className="pill">Archived</span>}
+          <ChannelChips releases={active} />
         </div>
       </div>
       <nav className="inspector-tabs" aria-label="Content sections">
-        {["brief", "details", "releases", "history"].map((v) => (
+        {(["post", "channels", "media", "history"] as const).map((v) => (
           <button
             key={v}
             className={`tab ${tab === v ? "selected" : ""}`}
+            aria-current={tab === v ? "page" : undefined}
             onClick={() => setTab(v)}
           >
             {label(v)}
-            {v === "releases" && detail.releases.length
-              ? ` (${detail.releases.length})`
-              : ""}
+            {v === "channels" ? ` (${active.length})` : ""}
+            {v === "media" && media.length ? ` (${media.length})` : ""}
           </button>
         ))}
       </nav>
@@ -1218,9 +1521,75 @@ function Inspector({
         </div>
       )}
       <div className="inspector-body">
-        {tab === "brief" && (
+        {hints.length > 0 && (
+          <p className="note ed-hints" role="status" style={{ marginBottom: 12 }}>
+            {hints.join(" ")}
+          </p>
+        )}
+        {tab === "media" && (
+          <>
+            <MediaEditor
+              media={media}
+              onChange={editMedia}
+              max={MAX_POST_MEDIA}
+              brandId={draft.brand_id || ""}
+              disabled={draft.archived || busy}
+              onRefresh={draft.id ? refreshMedia : undefined}
+              refreshing={refreshing}
+            />
+            <p className="small muted" style={{ marginTop: 12 }}>
+              Optional. The cover shows on the board, list and calendar.
+              Channels use these files unless you pick their own. Save to keep
+              changes; changing media resets approval to pending.
+            </p>
+          </>
+        )}
+        {tab === "post" && (
           <div className="stack">
+            <Field name="Post">
+              <textarea
+                className="brief"
+                aria-label="Post body"
+                placeholder="Audience, angle, key points, draft copy…"
+                value={draft.body}
+                onChange={(e) => set("body", e.target.value)}
+              />
+            </Field>
             <div className="fields">
+              <Field name="Brand">
+                <span className="row" style={{ gap: 6 }}>
+                  {logo ? (
+                    <img
+                      className="ed-brand-logo"
+                      src={logo}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      style={{ width: 22, height: 22, objectFit: "contain", borderRadius: 3, flex: "none" }}
+                    />
+                  ) : (
+                    brand && (
+                      <span
+                        className="ed-swatch"
+                        aria-hidden="true"
+                        style={{ background: brand.color || "var(--accent)" }}
+                      />
+                    )
+                  )}
+                  <select
+                    className="grow"
+                    aria-label="Content brand"
+                    value={draft.brand_id || ""}
+                    onChange={(e) => set("brand_id", e.target.value)}
+                  >
+                    <option value="">Unassigned</option>
+                    {settings.brands.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </span>
+              </Field>
               <Field name="Format">
                 <select
                   value={draft.format}
@@ -1233,7 +1602,7 @@ function Inspector({
                   ))}
                 </select>
               </Field>
-              <Field name="Workflow">
+              <Field name="Status">
                 <select
                   value={draft.status}
                   onChange={(e) => set("status", e.target.value)}
@@ -1245,49 +1614,20 @@ function Inspector({
                   ))}
                 </select>
               </Field>
-            </div>
-            <Field name="Brief / draft">
-              <textarea
-                className="brief"
-                placeholder="Audience, angle, key points, draft copy…"
-                value={draft.body}
-                onChange={(e) => set("body", e.target.value)}
-              />
-            </Field>
-            <p className="small muted">
-              Use Details for ownership, dates, approval and source material.
-            </p>
-          </div>
-        )}
-        {tab === "details" && (
-          <>
-            <div className="fields">
+              <div>
+                <DateField
+                  name="Publication date"
+                  value={draft.planned_at}
+                  onChange={(v) => set("planned_at", v)}
+                />
+                {!draft.planned_at && draft.effective_planned_at && (
+                  <p className="small dim" style={{ marginTop: 4 }}>
+                    Lands {shortDate(draft.effective_planned_at)} with its first
+                    channel.
+                  </p>
+                )}
+              </div>
               {text("owner", "Owner")}
-              <Field name="Brand">
-                <select
-                  aria-label="Content brand"
-                  value={draft.brand_id || ""}
-                  onChange={(e) => set("brand_id", e.target.value)}
-                >
-                  <option value="">Unassigned</option>
-                  {settings.brands.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              {text("campaign", "Campaign / initiative")}
-              <DateField
-                name="Deadline"
-                value={draft.deadline}
-                onChange={(v) => set("deadline", v)}
-              />
-              <DateField
-                name="Planned publication"
-                value={draft.planned_at}
-                onChange={(v) => set("planned_at", v)}
-              />
               <Field name="Approval">
                 <select
                   value={draft.approval}
@@ -1300,155 +1640,293 @@ function Inspector({
                   ))}
                 </select>
               </Field>
-              {text("reviewer", "Reviewer")}
             </div>
-            <p className="small muted" style={{ marginTop: 10 }}>
-              Editing reviewed content resets approval to pending.
+            <p className="small muted">
+              Channels without their own date go out with the post. Editing
+              reviewed content resets approval to pending.
             </p>
-            <div className="section stack">
-              <Field name="Source links · one per line">
-                <textarea
-                  rows={3}
-                  value={sourceText}
-                  onChange={(e) => {
-                    mark();
-                    setSourceText(e.target.value);
-                  }}
-                />
-              </Field>
-              <Field name="Attachment links · one per line">
-                <textarea
-                  rows={3}
-                  value={attachmentText}
-                  onChange={(e) => {
-                    mark();
-                    setAttachmentText(e.target.value);
-                  }}
-                />
-              </Field>
-              <Field name="Tags">
-                <input
-                  value={tagText}
-                  placeholder="Comma-separated tags"
-                  onChange={(e) => {
-                    mark();
-                    setTagText(e.target.value);
-                  }}
-                />
-              </Field>
-            </div>
-            <section className="section stack">
-              <div className="row between">
-                <h3>Custom fields</h3>
-                <Button
-                  quiet
-                  onClick={() => {
-                    mark();
-                    setFields((f) => [...f, { key: "", value: "" }]);
-                  }}
-                >
-                  + Add field
-                </Button>
-              </div>
-              {fields.map((f, n) => (
-                <div className="key-value" key={n}>
-                  <input
-                    aria-label={`Field ${n + 1} name`}
-                    placeholder="Name"
-                    value={f.key}
-                    onChange={(e) => {
-                      mark();
-                      setFields((fs) =>
-                        fs.map((x, i) =>
-                          i === n ? { ...x, key: e.target.value } : x,
-                        ),
-                      );
-                    }}
+            <details className="more-details">
+              <summary>More details</summary>
+              <div className="stack" style={{ marginTop: 12 }}>
+                <div className="fields">
+                  {text("reviewer", "Reviewer")}
+                  <DateField
+                    name="Deadline"
+                    value={draft.deadline}
+                    onChange={(v) => set("deadline", v)}
                   />
-                  <input
-                    aria-label={`Field ${n + 1} value`}
-                    placeholder="Value"
-                    value={f.value}
-                    onChange={(e) => {
-                      mark();
-                      setFields((fs) =>
-                        fs.map((x, i) =>
-                          i === n ? { ...x, value: e.target.value } : x,
-                        ),
-                      );
-                    }}
-                  />
-                  <Button
-                    quiet
-                    className="icon-button"
-                    aria-label={`Remove field ${n + 1}`}
-                    onClick={() => {
-                      mark();
-                      setFields((fs) => fs.filter((_, i) => i !== n));
-                    }}
-                  >
-                    ×
-                  </Button>
+                  <div className="wide">
+                    {text("campaign", "Campaign / initiative")}
+                  </div>
                 </div>
-              ))}
-            </section>
-            {draft.id > 0 && (
-              <div className="section">
-                <Button disabled={busy} onClick={() => save(!draft.archived)}>
-                  {draft.archived ? "Restore content" : "Archive content"}
-                </Button>
+                <Field name="Source links · one per line">
+                  <textarea
+                    rows={3}
+                    value={sourceText}
+                    onChange={(e) => {
+                      mark();
+                      setSourceText(e.target.value);
+                    }}
+                  />
+                </Field>
+                <Field name="Attachment links · one per line">
+                  <textarea
+                    rows={3}
+                    value={attachmentText}
+                    onChange={(e) => {
+                      mark();
+                      setAttachmentText(e.target.value);
+                    }}
+                  />
+                </Field>
+                <Field name="Tags">
+                  <input
+                    value={tagText}
+                    placeholder="Comma-separated tags"
+                    onChange={(e) => {
+                      mark();
+                      setTagText(e.target.value);
+                    }}
+                  />
+                </Field>
+                <section className="stack">
+                  <div className="row between">
+                    <h3>Custom fields</h3>
+                    <Button
+                      quiet
+                      onClick={() => {
+                        mark();
+                        setFields((f) => [...f, { key: "", value: "" }]);
+                      }}
+                    >
+                      + Add field
+                    </Button>
+                  </div>
+                  {fields.map((f, n) => (
+                    <div className="key-value" key={n}>
+                      <input
+                        aria-label={`Field ${n + 1} name`}
+                        placeholder="Name"
+                        value={f.key}
+                        onChange={(e) => {
+                          mark();
+                          setFields((fs) =>
+                            fs.map((x, i) =>
+                              i === n ? { ...x, key: e.target.value } : x,
+                            ),
+                          );
+                        }}
+                      />
+                      <input
+                        aria-label={`Field ${n + 1} value`}
+                        placeholder="Value"
+                        value={f.value}
+                        onChange={(e) => {
+                          mark();
+                          setFields((fs) =>
+                            fs.map((x, i) =>
+                              i === n ? { ...x, value: e.target.value } : x,
+                            ),
+                          );
+                        }}
+                      />
+                      <Button
+                        quiet
+                        className="icon-button"
+                        aria-label={`Remove field ${n + 1}`}
+                        onClick={() => {
+                          mark();
+                          setFields((fs) => fs.filter((_, i) => i !== n));
+                        }}
+                      >
+                        ×
+                      </Button>
+                    </div>
+                  ))}
+                </section>
+                {draft.id > 0 && (
+                  <div>
+                    <Button
+                      disabled={busy}
+                      onClick={() => save(!draft.archived)}
+                    >
+                      {draft.archived ? "Restore content" : "Archive content"}
+                    </Button>
+                  </div>
+                )}
               </div>
-            )}
-          </>
+            </details>
+          </div>
         )}
-        {tab === "releases" && (
+        {tab === "channels" && (
           <>
             <div className="row between">
-              <h3>Channel releases</h3>
+              <h3>Channels</h3>
               <Button
-                disabled={!draft.id || draft.archived || newRelease}
-                onClick={() => setNewRelease(true)}
+                disabled={!draft.id || draft.archived || busy}
+                aria-expanded={adding}
+                onClick={() => setAdding(!adding)}
               >
-                + Plan release
+                + Add channel
               </Button>
             </div>
             <p className="small muted" style={{ marginTop: 8 }}>
-              Plan each channel separately. Delivery stays in your publishing
-              apps.
+              One line per place this post goes out. Delivery stays in your
+              publishing apps.
             </p>
             {!draft.id && (
               <p className="small muted" style={{ marginTop: 16 }}>
-                Save this item to add releases.
+                Save this item to add channels.
               </p>
             )}
+            {adding && draft.id > 0 && (
+              <div className="quick-picks" aria-label="Add channel">
+                {settings.channels.map((c) => (
+                  <Button
+                    key={c}
+                    disabled={busy}
+                    onClick={() =>
+                      releaseAction(async () => {
+                        const out = await api("/releases", "POST", {
+                          item_id: draft.id,
+                          channel: c,
+                        });
+                        setAdding(false);
+                        return out;
+                      })
+                    }
+                  >
+                    {c}
+                  </Button>
+                ))}
+                <Button
+                  quiet
+                  onClick={() => {
+                    setAdding(false);
+                    setCustom(true);
+                  }}
+                >
+                  Other…
+                </Button>
+              </div>
+            )}
+            {warnings.length > 0 && (
+              <p className="note" role="status" style={{ marginTop: 10 }}>
+                {warnings.join(" ")}
+              </p>
+            )}
+            {custom && (
+              <div className="channel-line">
+                <ReleaseEditor
+                  release={blankRelease(draft.id, "")}
+                  api={api}
+                  settings={settings}
+                  brandId={draft.brand_id || ""}
+                  postMedia={media}
+                  disabled={draft.archived}
+                  onCancel={() => setCustom(false)}
+                  onSaved={async (out) => {
+                    setCustom(false);
+                    await released(out);
+                  }}
+                />
+              </div>
+            )}
             {detail.releases.map((r) => (
-              <ReleaseEditor
-                key={`${r.id}:${r.revision}`}
-                release={r}
-                api={api}
-                settings={settings}
-                brandId={item.brand_id || ""}
-                disabled={draft.archived}
-                onSaved={async () => {
-                  await read();
-                  await onReleasesChanged();
-                }}
-              />
+              <div className="channel-line" key={r.id}>
+                <div className="channel-line-main">
+                  <ChannelChips releases={[r]} />
+                  <span className="small muted grow">
+                    {r.planned_at_source === "item"
+                      ? "with post"
+                      : r.planned_at
+                        ? shortDate(r.planned_at)
+                        : "No date"}
+                  </span>
+                  <span className="small dim" title="Media for this channel">
+                    {r.media?.length
+                      ? `${r.media.length} file${r.media.length === 1 ? "" : "s"}`
+                      : media.length
+                        ? "post media"
+                        : ""}
+                  </span>
+                  <Pill value={r.archived ? "archived" : r.status} />
+                  {r.url && (
+                    <a
+                      className="small"
+                      href={r.url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Open
+                    </a>
+                  )}
+                </div>
+                {r.error && (
+                  <p className="channel-line-error" role="alert">
+                    {r.error}
+                  </p>
+                )}
+                <div className="channel-line-main" style={{ paddingTop: 0 }}>
+                  {!r.archived &&
+                    r.status !== "published" &&
+                    r.status !== "cancelled" && (
+                      <>
+                        <Button
+                          disabled={busy || draft.archived}
+                          onClick={() =>
+                            releaseAction(() =>
+                              api(`/releases/${r.id}/record`, "POST", {
+                                status: "published",
+                              }),
+                            )
+                          }
+                        >
+                          Mark published
+                        </Button>
+                        <Button
+                          quiet
+                          disabled={busy || draft.archived}
+                          onClick={() =>
+                            releaseAction(() =>
+                              api(`/releases/${r.id}`, "PATCH", {
+                                revision: r.revision,
+                                patch: { status: "cancelled" },
+                              }),
+                            )
+                          }
+                        >
+                          Cancel
+                        </Button>
+                      </>
+                    )}
+                  <Button
+                    quiet
+                    aria-expanded={editing === r.id}
+                    onClick={() => setEditing(editing === r.id ? null : r.id)}
+                  >
+                    {editing === r.id ? "Close" : "Edit"}
+                  </Button>
+                </div>
+                {editing === r.id && (
+                  <ReleaseEditor
+                    key={`${r.id}:${r.revision}`}
+                    release={r}
+                    api={api}
+                    settings={settings}
+                    brandId={draft.brand_id || ""}
+                    postMedia={media}
+                    disabled={draft.archived}
+                    onCancel={() => setEditing(null)}
+                    onSaved={released}
+                  />
+                )}
+              </div>
             ))}
-            {newRelease && (
-              <ReleaseEditor
-                release={blankRelease(draft.id, settings.channels[0])}
-                api={api}
-                settings={settings}
-                brandId={item.brand_id || ""}
-                disabled={draft.archived}
-                onCancel={() => setNewRelease(false)}
-                onSaved={async () => {
-                  setNewRelease(false);
-                  await read();
-                  await onReleasesChanged();
-                }}
-              />
+            {draft.id > 0 && !detail.releases.length && !custom && (
+              <p className="small muted" style={{ marginTop: 16 }}>
+                No channels yet. Add one to plan where this post goes out.
+              </p>
             )}
           </>
         )}
@@ -1496,6 +1974,26 @@ function Inspector({
     </aside>
   );
 }
+function Readout({ rows }: { rows: Row[] }) {
+  return (
+    <dl className="readout">
+      {rows.map((r, n) => (
+        <div key={n} style={{ display: "contents" }}>
+          <dt>{label(r.key)}</dt>
+          <dd>
+            {/^https?:\/\//.test(r.value) ? (
+              <a href={r.value} target="_blank" rel="noreferrer">
+                {r.value}
+              </a>
+            ) : (
+              r.value
+            )}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
 function ReleaseEditor({
   brandId,
   release,
@@ -1504,20 +2002,31 @@ function ReleaseEditor({
   disabled,
   onSaved,
   onCancel,
+  postMedia = [],
 }: {
+  postMedia?: MediaEntry[];
   brandId: string;
   release: Release;
   api: API;
   settings: Settings;
   disabled: boolean;
-  onSaved: () => Promise<void>;
+  onSaved: (out?: { warnings?: string[] }) => Promise<void>;
   onCancel?: () => void;
 }) {
+  const view = useMemo(() => readableResults(release.results), [release.results]);
   const [r, setR] = useState(release),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
-    [results, setResults] = useState(JSON.stringify(release.results, null, 2)),
-    [records, setRecords] = useState<any[]>([]);
+    // A new release, or one already inheriting its date, follows the post.
+    [follow, setFollow] = useState(
+      !release.id || release.planned_at_source === "item",
+    ),
+    [metrics, setMetrics] = useState<Row[]>(view.metrics),
+    [metricsChanged, setMetricsChanged] = useState(false),
+    [records, setRecords] = useState<any[]>([]),
+    // No media of its own means the channel goes out with the post's.
+    [ownMedia, setOwnMedia] = useState(!!release.media?.length),
+    [media, setMedia] = useState<MediaEntry[]>(release.media || []);
   const set = (k: keyof Release, v: unknown) => setR((x) => ({ ...x, [k]: v }));
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
@@ -1530,213 +2039,313 @@ function ReleaseEditor({
       setBusy(false);
     }
   };
+  const editMetric = (n: number, part: Partial<Row>) => {
+    setMetricsChanged(true);
+    setMetrics((m) => m.map((x, i) => (i === n ? { ...x, ...part } : x)));
+  };
   const save = () =>
     run(async () => {
-      let manual = release.results;
-      if (!r.app) {
-        manual = JSON.parse(results);
-        if (!manual || Array.isArray(manual) || typeof manual !== "object")
-          throw new Error("Results must be a JSON object.");
-      }
-      const patch = {
+      const patch: Record<string, unknown> = {
         ...pick(r, releaseKeys),
+        planned_at: follow ? "" : r.planned_at,
         external_id: r.app ? r.external_id : 0,
-        results: manual,
+        media: ownMedia ? writableMedia(media) : [],
       };
-      await api(
+      // Results are written back only when the user edited metrics, and then
+      // every other key goes back exactly as it was read.
+      delete patch.results;
+      if (metricsChanged) {
+        const m: Record<string, unknown> = {};
+        for (const row of metrics) {
+          const k = row.key.trim();
+          if (!k) continue;
+          if (Object.hasOwn(m, k)) throw new Error("Metric names must be unique.");
+          m[k] = metricValue(row.value);
+        }
+        patch.results = { ...release.results, metrics: m };
+      }
+      const out = await api(
         r.id ? `/releases/${r.id}` : "/releases",
         r.id ? "PATCH" : "POST",
         r.id
           ? { revision: r.revision, patch }
           : { item_id: r.item_id, ...patch },
       );
-      await onSaved();
+      await onSaved(out);
     });
+  const otherKeys = Object.keys(view.other);
   return (
-    <details className="release-card" open={!release.id}>
-      <summary>
-        <div className="row between">
-          {r.channel ? <DestinationBadges channels={[r.channel]} /> : <strong>New release</strong>}
-          <Pill value={r.archived ? "archived" : r.status} />
-        </div>
-        <div className="small muted">
-          {r.planned_at ? shortDate(r.planned_at) : "No date"}
-          {r.app && ` · ${label(r.app)}`}
-          {typeof release.results.status === "string" &&
-            ` · Delivery: ${release.results.status}`}
-        </div>
-      </summary>
-      <div className="release-form stack">
-        {error && (
-          <p className="error" role="alert" style={{ margin: 0 }}>
-            {error}
-          </p>
-        )}
-        <div className="fields">
-          <Field name="Channel">
-            <input
-              list={`editorial-channels-${r.id}`}
-              value={r.channel}
-              onChange={(e) => set("channel", e.target.value)}
-            />
-            <datalist id={`editorial-channels-${r.id}`}>
-              {settings.channels.map((v) => (
-                <option key={v}>{v}</option>
-              ))}
-            </datalist>
-          </Field>
-          <Field name="Planning status">
-            <select
-              value={r.status}
-              onChange={(e) => set("status", e.target.value)}
-            >
-              {["planned", "scheduled", "published", "failed", "cancelled"].map(
-                (v) => (
-                  <option key={v} value={v}>
-                    {label(v)}
-                  </option>
-                ),
-              )}
-            </select>
-          </Field>
-          <DateField
-            name="Release date"
-            value={r.planned_at}
-            onChange={(v) => set("planned_at", v)}
-          />
-          <DateField
-            name="Published date"
-            value={r.published_at}
-            onChange={(v) => set("published_at", v)}
-          />
-          <Field name="Published URL" wide>
-            <input value={r.url} onChange={(e) => set("url", e.target.value)} />
-          </Field>
-          <Field name="Notes" wide>
-            <textarea
-              rows={2}
-              value={r.notes}
-              onChange={(e) => set("notes", e.target.value)}
-            />
-          </Field>
-          <Field name="Optional app">
-            <select
-              value={r.app}
-              onChange={(e) => {
-                set("app", e.target.value);
-                set("external_id", 0);
-                setRecords([]);
-              }}
-            >
-              <option value="">Standalone</option>
-              <option value="social">Social</option>
-              <option value="campaigns">Campaigns</option>
-            </select>
-          </Field>
-          {r.app && (
-            <Field name="Existing record ID">
-              <input
-                type="number"
-                min={1}
-                value={r.external_id || ""}
-                onChange={(e) => set("external_id", Number(e.target.value))}
-              />
-            </Field>
-          )}
-        </div>
-        {r.app ? (
-          <>
-            <Button
-              disabled={busy}
-              onClick={() =>
-                run(async () => {
-                  const out = await api(
-                    `/integrations?app=${r.app}&brand_id=${encodeURIComponent(brandId)}`,
-                  );
-                  setRecords(out.posts || out.campaigns || []);
-                })
-              }
-            >
-              Browse existing records
-            </Button>
-            {records.length > 0 && (
-              <select
-                aria-label="Existing publisher record"
-                value={r.external_id || ""}
-                onChange={(e) => set("external_id", Number(e.target.value))}
-              >
-                <option value="">Choose record</option>
-                {records.map((x) => (
-                  <option key={x.id} value={x.id}>
-                    #{x.id} ·{" "}
-                    {String(x.name || x.body || x.status).slice(0, 65)}
-                  </option>
-                ))}
-              </select>
-            )}
-            <p className="small muted">
-              Connect the optional app in installation settings. Linking does
-              not publish.
-            </p>
-          </>
-        ) : (
-          <Field name="Publication results · JSON">
-            <textarea
-              rows={3}
-              value={results}
-              onChange={(e) => setResults(e.target.value)}
-            />
-          </Field>
-        )}
-        <label className="row small muted">
+    <div className="release-form stack">
+      {error && (
+        <p className="error" role="alert" style={{ margin: 0 }}>
+          {error}
+        </p>
+      )}
+      <div className="fields">
+        <Field name="Channel">
           <input
-            type="checkbox"
-            checked={r.archived}
-            onChange={(e) => set("archived", e.target.checked)}
+            list={`editorial-channels-${r.id}`}
+            value={r.channel}
+            onChange={(e) => set("channel", e.target.value)}
           />
-          Archived release
-        </label>
-        <div className="row wrap">
-          <Button primary disabled={busy || disabled} onClick={save}>
-            Save release
-          </Button>
-          {onCancel && (
-            <Button disabled={busy} onClick={onCancel}>
-              Cancel
-            </Button>
-          )}
-          {release.id > 0 && release.app && (
-            <Button
-              disabled={busy || disabled}
-              onClick={() =>
-                run(async () => {
-                  await api(`/releases/${release.id}/refresh`, "POST", {});
-                  await onSaved();
-                })
-              }
-            >
-              Refresh results
-            </Button>
+          <datalist id={`editorial-channels-${r.id}`}>
+            {settings.channels.map((v) => (
+              <option key={v}>{v}</option>
+            ))}
+          </datalist>
+        </Field>
+        <Field name="Channel status">
+          <select
+            value={r.status}
+            onChange={(e) => set("status", e.target.value)}
+          >
+            {["planned", "scheduled", "published", "failed", "cancelled"].map(
+              (v) => (
+                <option key={v} value={v}>
+                  {label(v)}
+                </option>
+              ),
+            )}
+          </select>
+        </Field>
+        <div className="wide">
+          <label className="follow">
+            <input
+              type="checkbox"
+              checked={follow}
+              onChange={(e) => setFollow(e.target.checked)}
+            />
+            Same as post
+          </label>
+          {!follow && (
+            <DateField
+              name="Channel date"
+              value={r.planned_at}
+              onChange={(v) => set("planned_at", v)}
+            />
           )}
         </div>
-        {release.url && (
-          <a href={release.url} target="_blank" rel="noreferrer">
-            Open publication ↗
-          </a>
-        )}
-        {release.synced_at && (
-          <p className="small dim">
-            Refreshed {new Date(release.synced_at).toLocaleString()}
-          </p>
-        )}
-        {Object.keys(release.results).length > 0 && (
-          <details>
-            <summary>Saved results</summary>
-            <pre>{JSON.stringify(release.results, null, 2)}</pre>
-          </details>
+        <DateField
+          name="Published date"
+          value={r.published_at}
+          onChange={(v) => set("published_at", v)}
+        />
+        <Field name="Published URL">
+          <input value={r.url} onChange={(e) => set("url", e.target.value)} />
+        </Field>
+        <Field name="Notes" wide>
+          <textarea
+            rows={2}
+            value={r.notes}
+            onChange={(e) => set("notes", e.target.value)}
+          />
+        </Field>
+        <div className="wide stack" style={{ gap: 6 }}>
+          <span className="small muted">Media</span>
+          <label className="follow">
+            <input
+              type="radio"
+              name={`editorial-release-media-${r.id || "new"}`}
+              checked={!ownMedia}
+              onChange={() => setOwnMedia(false)}
+            />
+            Use post media
+            {postMedia.length ? ` (${postMedia.length})` : " (none yet)"}
+          </label>
+          <label className="follow">
+            <input
+              type="radio"
+              name={`editorial-release-media-${r.id || "new"}`}
+              checked={ownMedia}
+              onChange={() => setOwnMedia(true)}
+            />
+            Pick files for this channel
+          </label>
+          {ownMedia && (
+            <MediaEditor
+              media={media}
+              onChange={setMedia}
+              max={MAX_CHANNEL_MEDIA}
+              brandId={brandId}
+              fromPost={postMedia}
+              disabled={disabled}
+              label="Channel media"
+            />
+          )}
+        </div>
+        <Field name="Optional app">
+          <select
+            value={r.app}
+            onChange={(e) => {
+              set("app", e.target.value);
+              set("external_id", 0);
+              setRecords([]);
+            }}
+          >
+            <option value="">Standalone</option>
+            <option value="social">Social</option>
+            <option value="campaigns">Campaigns</option>
+          </select>
+        </Field>
+        {r.app && (
+          <Field name="Existing record ID">
+            <input
+              type="number"
+              min={1}
+              value={r.external_id || ""}
+              onChange={(e) => set("external_id", Number(e.target.value))}
+            />
+          </Field>
         )}
       </div>
-    </details>
+      {r.app && (
+        <>
+          <Button
+            disabled={busy}
+            onClick={() =>
+              run(async () => {
+                const out = await api(
+                  `/integrations?app=${r.app}&brand_id=${encodeURIComponent(brandId)}`,
+                );
+                setRecords(out.posts || out.campaigns || []);
+              })
+            }
+          >
+            Browse existing records
+          </Button>
+          {records.length > 0 && (
+            <select
+              aria-label="Existing publisher record"
+              value={r.external_id || ""}
+              onChange={(e) => set("external_id", Number(e.target.value))}
+            >
+              <option value="">Choose record</option>
+              {records.map((x) => (
+                <option key={x.id} value={x.id}>
+                  #{x.id} · {String(x.name || x.body || x.status).slice(0, 65)}
+                </option>
+              ))}
+            </select>
+          )}
+          <p className="small muted">
+            Connect the optional app in installation settings. Linking does not
+            publish.
+          </p>
+        </>
+      )}
+      {release.id > 0 && (
+        <div className="stack">
+          {view.socialRows.length > 0 && (
+            <div className="result-block">
+              <h3 style={{ marginBottom: 6 }}>Social delivery</h3>
+              <Readout rows={view.socialRows} />
+            </div>
+          )}
+          {view.campaignRows.length > 0 && (
+            <div className="result-block">
+              <h3 style={{ marginBottom: 6 }}>Campaign results</h3>
+              <Readout rows={view.campaignRows} />
+            </div>
+          )}
+          <div className="result-block stack" style={{ gap: 6 }}>
+            <div className="row between">
+              <h3>Metrics</h3>
+              <Button
+                quiet
+                disabled={disabled}
+                onClick={() => {
+                  setMetricsChanged(true);
+                  setMetrics((m) => [...m, { key: "", value: "" }]);
+                }}
+              >
+                + Add metric
+              </Button>
+            </div>
+            {!metrics.length && (
+              <p className="small dim">No metrics recorded.</p>
+            )}
+            {metrics.map((m, n) => (
+              <div className="key-value" key={n}>
+                <input
+                  aria-label={`Metric ${n + 1} name`}
+                  placeholder="Name"
+                  value={m.key}
+                  onChange={(e) => editMetric(n, { key: e.target.value })}
+                />
+                <input
+                  aria-label={`Metric ${n + 1} value`}
+                  placeholder="Value"
+                  value={m.value}
+                  onChange={(e) => editMetric(n, { value: e.target.value })}
+                />
+                <Button
+                  quiet
+                  className="icon-button"
+                  aria-label={`Remove metric ${n + 1}`}
+                  onClick={() => {
+                    setMetricsChanged(true);
+                    setMetrics((ms) => ms.filter((_, i) => i !== n));
+                  }}
+                >
+                  ×
+                </Button>
+              </div>
+            ))}
+          </div>
+          {view.execution !== undefined && (
+            <details className="result-block">
+              <summary>
+                Delivery log ({view.executionCount}{" "}
+                {view.executionCount === 1 ? "entry" : "entries"})
+              </summary>
+              <pre>{JSON.stringify(view.execution, null, 2)}</pre>
+            </details>
+          )}
+          {otherKeys.length > 0 && (
+            <details className="result-block">
+              <summary>Other data ({otherKeys.join(", ")})</summary>
+              <pre>{JSON.stringify(view.other, null, 2)}</pre>
+            </details>
+          )}
+        </div>
+      )}
+      <label className="row small muted">
+        <input
+          type="checkbox"
+          checked={r.archived}
+          onChange={(e) => set("archived", e.target.checked)}
+        />
+        Archived channel
+      </label>
+      <div className="row wrap">
+        <Button primary disabled={busy || disabled} onClick={save}>
+          Save channel
+        </Button>
+        {onCancel && (
+          <Button disabled={busy} onClick={onCancel}>
+            Close
+          </Button>
+        )}
+        {release.id > 0 && release.app && (
+          <Button
+            disabled={busy || disabled}
+            onClick={() =>
+              run(async () => {
+                await api(`/releases/${release.id}/refresh`, "POST", {});
+                await onSaved();
+              })
+            }
+          >
+            Refresh results
+          </Button>
+        )}
+      </div>
+      {release.synced_at && (
+        <p className="small dim">
+          Refreshed {new Date(release.synced_at).toLocaleString()}
+        </p>
+      )}
+    </div>
   );
 }
 function SettingsView({
@@ -1879,11 +2488,12 @@ function SettingsView({
           <h3>Optional connections</h3>
           <p className="small muted" style={{ marginTop: 5 }}>
             Editorial works independently. Connect Social or Campaigns only to
-            link delivery records and refresh results.
+            link delivery records and refresh results, and Storage to pick or
+            upload media and brand logos.
           </p>
         </div>
         <div>
-          {["social", "campaigns"].map((app) => (
+          {["social", "campaigns", "storage"].map((app) => (
             <div className="connection" key={app}>
               <span>{label(app)}</span>
               <span className="small muted">
@@ -1915,40 +2525,17 @@ function SettingsView({
 }
 
 function BrandBadge({ brands, id }: { brands: Brand[]; id: string }) {
+  const { projectId } = useMediaScope();
   const b = brands.find((b) => b.id === id);
   if (!b) return <span className="small dim">Unassigned</span>;
+  const logo = brandLogo(b, projectId);
   return (
-    <span
-      className="small"
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        gap: 5,
-        maxWidth: "100%",
-      }}
-    >
-      {b.logo_url ? (
-        <img
-          src={b.logo_url}
-          alt=""
-          referrerPolicy="no-referrer"
-          style={{
-            width: 14,
-            height: 14,
-            objectFit: "contain",
-            borderRadius: 3,
-          }}
-        />
+    <span className="small" style={{ display: "inline-flex", alignItems: "center", gap: 6, maxWidth: "100%" }}>
+      {logo ? (
+        <img className="ed-brand-logo" src={logo} alt="" referrerPolicy="no-referrer"
+          style={{ boxShadow: b.color ? `0 0 0 1px ${b.color}` : undefined }} />
       ) : (
-        <span
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: 4,
-            background: b.color || "var(--accent)",
-            flexShrink: 0,
-          }}
-        />
+        <span className="ed-brand-dot" style={{ width: 8, height: 8, borderRadius: 4, background: b.color || "var(--accent)", flexShrink: 0 }} />
       )}
       <span className="truncate">{b.name}</span>
     </span>
@@ -1965,6 +2552,10 @@ function BrandForm({
   onRemove: () => void;
   onError: (message: string) => void;
 }) {
+  const { projectId, storage } = useMediaScope();
+  const [picking, setPicking] = useState(false),
+    [uploading, setUploading] = useState(false);
+  const logoInput = useRef<HTMLInputElement | null>(null);
   const [profileText, setProfileText] = useState(JSON.stringify(b.operating_profile || {}, null, 2));
   const [profileError, setProfileError] = useState("");
   const setProfile = (key: string, value: unknown) => {
@@ -2010,7 +2601,61 @@ function BrandForm({
             onChange={(e) => onChange({ ...b, logo_url: e.target.value })}
           />
         </Field>
+        {storage && (
+          <div className="wide ed-logo-row">
+            {b.logo_storage_file_id ? (
+              <img src={brandLogo(b, projectId)} alt="" />
+            ) : null}
+            <span className="small muted grow">
+              {b.logo_storage_file_id
+                ? `Logo from Storage file #${b.logo_storage_file_id}; it wins over the URL.`
+                : "Or use an image from Storage."}
+            </span>
+            <Button onClick={() => setPicking(true)}>Pick logo</Button>
+            <Button disabled={uploading} onClick={() => logoInput.current?.click()}>
+              {uploading ? "Uploading…" : "Upload logo"}
+            </Button>
+            <input
+              ref={logoInput}
+              type="file"
+              accept="image/*"
+              hidden
+              aria-label="Upload brand logo"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (!file) return;
+                setUploading(true);
+                try {
+                  const entry = await uploadMedia(file, projectId, b.id);
+                  onChange({ ...b, logo_storage_file_id: entry.storage_file_id });
+                  onError("");
+                } catch (err) {
+                  onError((err as Error).message);
+                } finally {
+                  setUploading(false);
+                }
+              }}
+            />
+            {b.logo_storage_file_id ? (
+              <Button quiet onClick={() => onChange({ ...b, logo_storage_file_id: undefined })}>
+                Clear
+              </Button>
+            ) : null}
+          </div>
+        )}
       </div>
+      {picking && (
+        <StoragePicker
+          single
+          imagesOnly
+          onClose={() => setPicking(false)}
+          onPick={([entry]) => {
+            if (entry?.storage_file_id) onChange({ ...b, logo_storage_file_id: entry.storage_file_id });
+            setPicking(false);
+          }}
+        />
+      )}
       <details style={{ marginTop: 12 }}>
         <summary>Brand operating profile</summary>
         <p className="small muted">Editorial owns the brand's guidelines and destinations. A Persona Studio identity is optional. Schedules, budgets and execution permissions stay in Processes.</p>

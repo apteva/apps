@@ -78,6 +78,12 @@ func (p *prepaidStub) CallAppResult(appName, tool string, input map[string]any, 
 	case "llm:llm_tokens_create":
 		p.nextTokenID++
 		body = map[string]any{"id": p.nextTokenID, "token": "rl_live_secret", "display": "rl_live_…cret", "metadata": input["metadata"], "base_url": "/api/apps/llm/v1"}
+	case "api:api_key_create":
+		p.nextTokenID++
+		body = map[string]any{"created": true, "key": map[string]any{"id": p.nextTokenID, "key_prefix": "aptv_api_ab12", "subject_id": input["subject_id"]}, "secret": "aptv_api_secret"}
+	case "api:api_key_revoke":
+		p.revoked = append(p.revoked, int64FromAny(input["id"]))
+		body = map[string]any{"revoked": true}
 	case "llm:llm_tokens_revoke":
 		p.revoked = append(p.revoked, int64FromAny(input["token_id"]))
 		body = map[string]any{"revoked": true}
@@ -512,5 +518,84 @@ func TestPrepaid_InputMarginRefusesOldHoldBalance(t *testing.T) {
 	}
 	if res := asMap(t, out); res["allow"] != true || int64FromAny(res["amount"]) != 225 {
 		t.Fatalf("authorize with margin 0 = %#v, want allowed at 225", res)
+	}
+}
+
+// A plan can point account keys at the API Gateway: fixed args pick the
+// API and default scopes, arg_names map SaaS's fields onto its tools, and
+// the gateway's {key:{id}, secret} response is read.
+func TestAccountKeys_APIGatewayProvider(t *testing.T) {
+	pricing = &pricingCache{}
+	pf := newPrepaidStub()
+	ctx, db := newTestCtx(t, pf)
+	t.Cleanup(func() { db.Close() })
+	app := &App{}
+	provider := map[string]any{
+		"app": "api", "create_tool": "api_key_create", "list_tool": "api_key_list_by_subject", "revoke_tool": "api_key_revoke",
+		"args":         map[string]any{"api_slug": "apteva", "scopes": []any{"mail:send", "mail:read"}},
+		"arg_names":    map[string]any{"label": "name", "token_id": "id"},
+		"result_paths": map[string]any{"id": "key.id", "secret": "secret", "display": "key.key_prefix"},
+	}
+	for _, bad := range []map[string]any{
+		{"app": "api", "create_tool": "api_key_create"},
+		{"app": "api", "create_tool": "api_key_create", "revoke_tool": "api_key_revoke", "args": "apteva"},
+		{"app": "api", "create_tool": "api_key_create", "revoke_tool": "api_key_revoke", "arg_names": map[string]any{"label": ""}},
+		{"app": "api", "create_tool": "api_key_create", "revoke_tool": "api_key_revoke", "result_paths": map[string]any{"token": "secret"}},
+		{"app": "api", "create_tool": "api_key_create", "revoke_tool": "api_key_revoke", "result_paths": map[string]any{"id": ""}},
+	} {
+		if _, err := app.toolPlanUpsert(ctx, map[string]any{"key": "one", "name": "One", "billing_mode": "free", "metadata": map[string]any{"credential_provider": bad}}); err == nil {
+			t.Fatalf("plan with credential_provider %#v should be refused", bad)
+		}
+	}
+	if _, err := app.toolPlanUpsert(ctx, map[string]any{"key": "one", "name": "One", "billing_mode": "free", "metadata": map[string]any{"credential_provider": provider}}); err != nil {
+		t.Fatal(err)
+	}
+	created, err := app.toolAccountCreate(ctx, map[string]any{"owner_email": "acme@example.com", "slug": "acme", "plan_key": "one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct := asMap(t, created)["account"].(*Account)
+
+	out, err := app.toolAccountKeysCreate(ctx, map[string]any{"account_id": acct.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := asMap(t, out)
+	key := res["key"].(*AccountKey)
+	if res["token"] != "aptv_api_secret" || key.ProviderApp != "api" || key.TokenID == 0 || key.Display != "aptv_api_ab12" || key.Label != "acme key" {
+		t.Fatalf("create = %#v key=%#v", res, key)
+	}
+	in := pf.lastCall("api", "api_key_create")
+	if in["api_slug"] != "apteva" || in["name"] != "acme key" || in["subject_type"] != "saas_account" || in["subject_id"] != acct.ID {
+		t.Fatalf("api_key_create input = %#v", in)
+	}
+	if _, has := in["label"]; has {
+		t.Fatalf("label should be renamed to name: %#v", in)
+	}
+	if scopes, _ := in["scopes"].([]any); len(scopes) != 2 {
+		t.Fatalf("default scopes from args missing: %#v", in["scopes"])
+	}
+	if _, err := app.toolAccountKeysCreate(ctx, map[string]any{"account_id": acct.ID, "label": "Dashboard", "scopes": []any{"mail:read"}}); err != nil {
+		t.Fatal(err)
+	}
+	in = pf.lastCall("api", "api_key_create")
+	if scopes, _ := in["scopes"].([]any); in["name"] != "Dashboard" || len(scopes) != 1 || scopes[0] != "mail:read" {
+		t.Fatalf("caller label and scopes should win: %#v", in)
+	}
+
+	if _, err := app.toolAccountKeysRevoke(ctx, map[string]any{"account_id": acct.ID, "key_id": key.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if len(pf.revoked) != 1 || pf.revoked[0] != key.TokenID {
+		t.Fatalf("revoke should send the gateway's id: %v", pf.revoked)
+	}
+	if rv := pf.lastCall("api", "api_key_revoke"); rv["api_slug"] != "apteva" || rv["token_id"] != nil {
+		t.Fatalf("api_key_revoke input = %#v", rv)
+	}
+	if _, err := app.toolAccountCancel(ctx, map[string]any{"account_id": acct.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if len(pf.revoked) != 2 {
+		t.Fatalf("cancel should revoke the remaining key through the gateway: %v", pf.revoked)
 	}
 }

@@ -188,24 +188,62 @@ func performanceFunctionID(ctx *sdk.AppCtx, pid string, args map[string]any) (in
 	return fn.ID, nil
 }
 
-// Use the existing (project_id, started_at) index to restrict candidate days,
-// then compare actual timestamps. This also handles legacy SQLite timestamps
-// and RFC3339Nano strings with different fractional-second precision.
-const performanceWhere = `i.project_id=? AND i.started_at>=? AND i.started_at<?
-	AND julianday(i.started_at)>=julianday(?) AND julianday(i.started_at)<julianday(?)
-	AND (?=0 OR i.function_id=?)`
+// The function filter is added only when a function is named, so SQLite can
+// use the function's own index instead of scanning the whole project's window.
+// Both timing indexes cover every column these reports read (migration
+// 014_timing_indexes), so the large payload columns are never loaded.
+// started_at is first matched by day, then compared exactly. This also handles
+// legacy SQLite timestamps and RFC3339Nano strings with different
+// fractional-second precision.
+// performanceQueryLimit stays well under the platform's tool-call deadline, so
+// a slow report returns query_too_slow instead of a bare deadline error.
+const performanceQueryLimit = 8 * time.Second
 
-func (f performanceFilter) queryArgs(pid string) []any {
-	return []any{pid, f.Since.Format("2006-01-02"), f.Until.AddDate(0, 0, 1).Format("2006-01-02"), f.Since.Format(time.RFC3339Nano), f.Until.Format(time.RFC3339Nano), f.FunctionID, f.FunctionID}
+// performanceQueryContext bounds a report query by performanceQueryLimit and
+// ends it a second before the caller's own deadline, whichever comes first.
+func performanceQueryContext(parent context.Context) (context.Context, context.CancelFunc) {
+	limit := performanceQueryLimit
+	if deadline, ok := parent.Deadline(); ok {
+		if left := time.Until(deadline) - time.Second; left < limit {
+			limit = max(left, 100*time.Millisecond)
+		}
+	}
+	return context.WithTimeout(parent, limit)
 }
 
-func dbFunctionPerformance(parent context.Context, db *sql.DB, pid string, f performanceFilter) (*performanceReport, error) {
-	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-	defer cancel()
-	rows, err := db.QueryContext(ctx, `WITH selected AS (
+var errQueryTooSlow = errors.New("query_too_slow: the report did not finish in time; narrow since/until or name a function")
+
+// performanceQueryError replaces the driver's interrupt error when the query
+// ran out of its own time budget. A canceled caller keeps its own error.
+func performanceQueryError(ctx context.Context, err error) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errQueryTooSlow
+	}
+	return err
+}
+
+func (f performanceFilter) where() string {
+	w := `i.project_id=? AND i.started_at>=? AND i.started_at<?
+	AND julianday(i.started_at)>=julianday(?) AND julianday(i.started_at)<julianday(?)`
+	if f.FunctionID != 0 {
+		w += ` AND i.function_id=?`
+	}
+	return w
+}
+
+func (f performanceFilter) queryArgs(pid string) []any {
+	args := []any{pid, f.Since.Format("2006-01-02"), f.Until.AddDate(0, 0, 1).Format("2006-01-02"), f.Since.Format(time.RFC3339Nano), f.Until.Format(time.RFC3339Nano)}
+	if f.FunctionID != 0 {
+		args = append(args, f.FunctionID)
+	}
+	return args
+}
+
+func performanceReportQuery(f performanceFilter) string {
+	return `WITH selected AS (
 		SELECT i.function_id, i.status, i.duration_ms, i.execution_ms, i.queue_ms,
 			(i.status!='running' AND COALESCE(i.finished_at,'')!='') AS complete
-		FROM function_invocations i WHERE `+performanceWhere+`
+		FROM function_invocations i WHERE ` + f.where() + `
 	), ranked AS (
 		SELECT function_id, duration_ms, execution_ms,
 			ROW_NUMBER() OVER (PARTITION BY function_id ORDER BY duration_ms) AS dr,
@@ -234,16 +272,22 @@ func dbFunctionPerformance(parent context.Context, db *sql.DB, pid string, f per
 		g.avg_duration, p.p95_duration, g.max_duration, g.avg_execution, p.p95_execution,
 		g.max_execution, g.avg_queue, g.total_execution
 	FROM grouped g JOIN functions f ON f.id=g.function_id AND f.project_id=?
-	LEFT JOIN percentiles p ON p.function_id=g.function_id`, append(f.queryArgs(pid), pid)...)
+	LEFT JOIN percentiles p ON p.function_id=g.function_id`
+}
+
+func dbFunctionPerformance(parent context.Context, db *sql.DB, pid string, f performanceFilter) (*performanceReport, error) {
+	ctx, cancel := performanceQueryContext(parent)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, performanceReportQuery(f), append(f.queryArgs(pid), pid)...)
 	if err != nil {
-		return nil, err
+		return nil, performanceQueryError(ctx, err)
 	}
 	defer rows.Close()
 	report := &performanceReport{Since: f.Since.Format(time.RFC3339Nano), Until: f.Until.Format(time.RFC3339Nano), Sort: f.Sort, Functions: []*functionPerformance{}, TimingNotes: performanceTimingNotes}
 	for rows.Next() {
 		g := &functionPerformance{}
 		if err := rows.Scan(&g.FunctionID, &g.FunctionName, &g.Runtime, &g.Calls, &g.Completed, &g.Running, &g.Errors, &g.Canceled, &g.AvgDurationMS, &g.P95DurationMS, &g.MaxDurationMS, &g.AvgExecutionMS, &g.P95ExecutionMS, &g.MaxExecutionMS, &g.AvgQueueMS, &g.TotalExecutionMS); err != nil {
-			return nil, err
+			return nil, performanceQueryError(ctx, err)
 		}
 		g.CallsPerMinute = float64(g.Calls) / f.Until.Sub(f.Since).Minutes()
 		if g.Completed > 0 {
@@ -258,7 +302,7 @@ func dbFunctionPerformance(parent context.Context, db *sql.DB, pid string, f per
 		report.Totals.TotalExecutionMS += g.TotalExecutionMS
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, performanceQueryError(ctx, err)
 	}
 	sort.Slice(report.Functions, func(i, j int) bool {
 		a, b := report.Functions[i], report.Functions[j]
@@ -380,40 +424,55 @@ func slowFilter(ctx *sdk.AppCtx, pid string, args map[string]any) (performanceFi
 	return f, nil
 }
 
+// slowInvocationsQuery picks the page from the timing index alone, then loads
+// only those rows.
+func slowInvocationsQuery(pid string, f performanceFilter) (string, []any) {
+	args := f.queryArgs(pid)
+	pick := `SELECT i.id, i.` + f.Sort + ` AS v FROM function_invocations i
+		WHERE ` + f.where() + ` AND i.status!='running' AND COALESCE(i.finished_at,'')!=''
+		AND i.` + f.Sort + `>=?`
+	args = append(args, f.MinMS)
+	if f.Status != "" {
+		pick += ` AND i.status=?`
+		args = append(args, f.Status)
+	}
+	if f.Cursor != nil {
+		pick += ` AND (i.` + f.Sort + `<? OR (i.` + f.Sort + `=? AND i.id<?))`
+		args = append(args, f.Cursor.Value, f.Cursor.Value, f.Cursor.ID)
+	}
+	pick += ` ORDER BY i.` + f.Sort + ` DESC,i.id DESC LIMIT ?`
+	args = append(args, f.Limit+1)
+	query := `WITH picked AS (` + pick + `)
+		SELECT i.id,i.function_id,f.name,i.version_id,COALESCE(i.stage,''),i.started_at,i.finished_at,i.status,i.trigger_kind,
+		COALESCE(i.duration_ms,0),i.execution_ms,i.queue_ms,i.build_ms,i.cold_start_ms
+		FROM picked p JOIN function_invocations i ON i.id=p.id
+		JOIN functions f ON f.id=i.function_id AND f.project_id=i.project_id
+		ORDER BY p.v DESC,p.id DESC`
+	return query, args
+}
+
 func dbSlowInvocations(parent context.Context, db *sql.DB, pid string, f performanceFilter) (*slowInvocationsPage, error) {
 	if !containsSort(slowCallSorts, f.Sort) {
 		return nil, errors.New("invalid slow-call sort")
 	}
-	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+	ctx, cancel := performanceQueryContext(parent)
 	defer cancel()
-	args := f.queryArgs(pid)
-	query := `SELECT i.id,i.function_id,f.name,i.version_id,COALESCE(i.stage,''),i.started_at,i.finished_at,i.status,i.trigger_kind,
-		COALESCE(i.duration_ms,0),i.execution_ms,i.queue_ms,i.build_ms,i.cold_start_ms
-		FROM function_invocations i JOIN functions f ON f.id=i.function_id AND f.project_id=i.project_id
-		WHERE ` + performanceWhere + ` AND i.status!='running' AND COALESCE(i.finished_at,'')!=''
-		AND i.` + f.Sort + `>=? AND (?='' OR i.status=?)`
-	args = append(args, f.MinMS, f.Status, f.Status)
-	if f.Cursor != nil {
-		query += ` AND (i.` + f.Sort + `<? OR (i.` + f.Sort + `=? AND i.id<?))`
-		args = append(args, f.Cursor.Value, f.Cursor.Value, f.Cursor.ID)
-	}
-	query += ` ORDER BY i.` + f.Sort + ` DESC,i.id DESC LIMIT ?`
-	args = append(args, f.Limit+1)
+	query, args := slowInvocationsQuery(pid, f)
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, performanceQueryError(ctx, err)
 	}
 	defer rows.Close()
 	page := &slowInvocationsPage{Since: f.Since.Format(time.RFC3339Nano), Until: f.Until.Format(time.RFC3339Nano), Sort: f.Sort, Invocations: []*slowInvocation{}}
 	for rows.Next() {
 		i := &slowInvocation{}
 		if err := rows.Scan(&i.ID, &i.FunctionID, &i.FunctionName, &i.VersionID, &i.Stage, &i.StartedAt, &i.FinishedAt, &i.Status, &i.TriggerKind, &i.DurationMS, &i.ExecutionMS, &i.QueueMS, &i.BuildMS, &i.ColdStartMS); err != nil {
-			return nil, err
+			return nil, performanceQueryError(ctx, err)
 		}
 		page.Invocations = append(page.Invocations, i)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, performanceQueryError(ctx, err)
 	}
 	if len(page.Invocations) > f.Limit {
 		page.Invocations = page.Invocations[:f.Limit]
