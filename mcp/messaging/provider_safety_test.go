@@ -16,7 +16,7 @@ func TestReceiptUpdateRefusesMalformedState(t *testing.T) {
 		t.Run(body, func(t *testing.T) {
 			plat := &stubPlatform{replyByTool: map[string]*sdk.ExecuteResult{"describe_receipt_rule": {Success: true, Data: json.RawMessage(body)}}}
 			ctx := newTestCtx(t, plat)
-			if err := mergeReceiptRuleRecipient(ctx, 1, "existing", "inbound", "new.example.com", "unused", "unused"); err == nil {
+			if err := mergeReceiptRuleRecipient(ctx, 1, "existing", "inbound", "new.example.com", ""); err == nil {
 				t.Fatal("malformed response accepted")
 			}
 			if len(plat.executeCalls) != 1 {

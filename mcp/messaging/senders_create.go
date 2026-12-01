@@ -58,10 +58,15 @@ type sendersCreateReq struct {
 	TopicName          string `json:"topic_name"`    // auto-named if blank
 	RuleSetName        string `json:"rule_set_name"` // default "apteva-default"
 	RuleName           string `json:"rule_name"`     // default "messaging-inbound"
-	DisplayName        string `json:"display_name"`  // optional friendly name persisted on the local row
-	SetDefault         bool   `json:"set_default"`   // make this the default sender for (project, channel)
-	ConnectionID       int64  `json:"connection_id"` // bound provider connection; default binding when omitted
-	ProjectID          string `json:"-"`             // resolved from args / env; not user-supplied
+	// InboundRecipient is what the receipt rule matches for this domain:
+	// the domain itself (default) or a parent suffix such as ".apteva.dev"
+	// that covers every subdomain, so one rule serves any number of them
+	// (SES allows 100 recipients per rule).
+	InboundRecipient string `json:"inbound_recipient"`
+	DisplayName      string `json:"display_name"`  // optional friendly name persisted on the local row
+	SetDefault       bool   `json:"set_default"`   // make this the default sender for (project, channel)
+	ConnectionID     int64  `json:"connection_id"` // bound provider connection; default binding when omitted
+	ProjectID        string `json:"-"`             // resolved from args / env; not user-supplied
 }
 
 type bootstrapStep struct {
@@ -83,6 +88,7 @@ type sendersCreateInbound struct {
 	Region          string `json:"region,omitempty"`
 	RuleSetName     string `json:"rule_set_name,omitempty"`
 	RuleName        string `json:"rule_name,omitempty"`
+	RuleRecipient   string `json:"rule_recipient,omitempty"`
 	Error           string `json:"error,omitempty"`
 }
 
@@ -142,17 +148,18 @@ func (a *App) toolSendersCreate(ctx *sdk.AppCtx, args map[string]any) (any, erro
 		}
 	}
 	body := sendersCreateReq{
-		Address:      strArg(args, "address"),
-		Channel:      strArg(args, "channel"),
-		Inbound:      strArg(args, "inbound"),
-		Region:       strArg(args, "region"),
-		MailFromSub:  strArg(args, "mail_from_sub"),
-		BucketName:   strArg(args, "bucket_name"),
-		TopicName:    strArg(args, "topic_name"),
-		RuleSetName:  strArg(args, "rule_set_name"),
-		RuleName:     strArg(args, "rule_name"),
-		DisplayName:  strArg(args, "display_name"),
-		ConnectionID: int64Arg(args, "connection_id"),
+		Address:          strArg(args, "address"),
+		Channel:          strArg(args, "channel"),
+		Inbound:          strArg(args, "inbound"),
+		Region:           strArg(args, "region"),
+		MailFromSub:      strArg(args, "mail_from_sub"),
+		BucketName:       strArg(args, "bucket_name"),
+		TopicName:        strArg(args, "topic_name"),
+		RuleSetName:      strArg(args, "rule_set_name"),
+		RuleName:         strArg(args, "rule_name"),
+		DisplayName:      strArg(args, "display_name"),
+		InboundRecipient: strings.ToLower(strings.TrimSpace(strArg(args, "inbound_recipient"))),
+		ConnectionID:     int64Arg(args, "connection_id"),
 	}
 	body.MessagingProfileID = strArg(args, "messaging_profile_id")
 	body.AllowSharedProfile = boolArg(args, "allow_shared_profile", false)
@@ -570,11 +577,16 @@ func (a *App) sendersCreateDomainSteps(ctx *sdk.AppCtx, pid string, sesConnID in
 			ruleName = fmt.Sprintf("messaging-inbound-%d", iid.InstallID)
 		}
 	}
+	ruleRecipient, err := inboundRuleRecipient(domain, req.InboundRecipient)
+	if err != nil {
+		return nil, err
+	}
 	doEvents := snsBound != nil
 	if doInbound || doEvents {
 		resp.Inbound.BucketName = bucketName
 		resp.Inbound.RuleSetName = ruleSetName
 		resp.Inbound.RuleName = ruleName
+		resp.Inbound.RuleRecipient = ruleRecipient
 	}
 
 	// SNS topic + policy first (so we know the account id before
@@ -811,7 +823,7 @@ func (a *App) sendersCreateDomainSteps(ctx *sdk.AppCtx, pid string, sesConnID in
 		}
 		resp.Steps = append(resp.Steps, bootstrapStep{Step: "create_receipt_rule_set", OK: true})
 
-		if err := bootstrapCreateReceiptRule(ctx, sesConnID, ruleSetName, ruleName, domain, bucketName, topicArn); err != nil {
+		if err := bootstrapCreateReceiptRule(ctx, sesConnID, ruleSetName, ruleName, domain, ruleRecipient, bucketName, topicArn); err != nil {
 			resp.Steps = append(resp.Steps, bootstrapStep{Step: "create_receipt_rule", OK: false, Error: err.Error()})
 			return resp, nil
 		}
@@ -1025,6 +1037,7 @@ func inboundConfigJSON(inb *sendersCreateInbound) string {
 		"region":           inb.Region,
 		"rule_set_name":    inb.RuleSetName,
 		"rule_name":        inb.RuleName,
+		"rule_recipient":   inb.RuleRecipient,
 	}
 	b, err := json.Marshal(cfg)
 	if err != nil {
@@ -2014,8 +2027,11 @@ func bootstrapCreateRuleSet(ctx *sdk.AppCtx, connID int64, name string) error {
 // with the union of (existing_recipients, new_domain). Brief 50ms
 // window where the rule doesn't exist; for inbound mail that just
 // means SES retries the SMTP delivery.
-func bootstrapCreateReceiptRule(ctx *sdk.AppCtx, connID int64, ruleSetName, ruleName, domain, bucket, topicArn string) error {
-	args := buildReceiptRuleArgs(ruleSetName, ruleName, []string{domain}, bucket, topicArn)
+func bootstrapCreateReceiptRule(ctx *sdk.AppCtx, connID int64, ruleSetName, ruleName, domain, recipient, bucket, topicArn string) error {
+	if recipient == "" {
+		recipient = domain
+	}
+	args := buildReceiptRuleArgs(ruleSetName, ruleName, []string{recipient}, bucket, topicArn)
 	res, err := ctx.PlatformAPI().ExecuteIntegrationTool(connID, "create_receipt_rule", args)
 	if err != nil {
 		return fmt.Errorf("create_receipt_rule: %w", err)
@@ -2030,7 +2046,7 @@ func bootstrapCreateReceiptRule(ctx *sdk.AppCtx, connID int64, ruleSetName, rule
 	if !strings.Contains(raw, "AlreadyExists") {
 		return fmt.Errorf("create_receipt_rule non-2xx: %s", truncate(raw, 400))
 	}
-	return mergeReceiptRuleRecipient(ctx, connID, ruleSetName, ruleName, domain, bucket, topicArn)
+	return mergeReceiptRuleRecipient(ctx, connID, ruleSetName, ruleName, domain, recipient)
 }
 
 func buildReceiptRuleArgs(ruleSetName, ruleName string, recipients []string, bucket, topicArn string) map[string]any {
@@ -2049,8 +2065,10 @@ func buildReceiptRuleArgs(ruleSetName, ruleName string, recipients []string, buc
 	return args
 }
 
-// mergeReceiptRuleRecipient preserves the complete existing rule and updates in place.
-func mergeReceiptRuleRecipient(ctx *sdk.AppCtx, connID int64, ruleSetName, ruleName, domain, bucket, topicArn string) error {
+// mergeReceiptRuleRecipient preserves the complete existing rule and updates
+// it in place. It leaves the rule alone when a recipient already covers the
+// domain, so adding a subdomain under ".apteva.dev" never rewrites the rule.
+func mergeReceiptRuleRecipient(ctx *sdk.AppCtx, connID int64, ruleSetName, ruleName, domain, recipient string) error {
 	rule, err := readReceiptRule(ctx, connID, ruleSetName, ruleName)
 	if err != nil {
 		return err
@@ -2060,18 +2078,18 @@ func mergeReceiptRuleRecipient(ctx *sdk.AppCtx, connID int64, ruleSetName, ruleN
 		return err
 	}
 	// Empty recipients means the existing rule matches all recipients; preserve that meaning.
-	if len(recipients) > 0 {
-		found := false
-		for _, r := range recipients {
-			if strings.EqualFold(r, domain) {
-				found = true
-			}
-		}
-		if !found {
-			recipients = append(recipients, domain)
-		}
-		rule["Recipients"] = recipients
+	if len(recipients) == 0 {
+		return nil
 	}
+	next, changed := mergeRuleRecipients(recipients, domain, recipient)
+	if !changed {
+		return nil
+	}
+	rule["Recipients"] = next
+	return updateReceiptRule(ctx, connID, ruleSetName, rule)
+}
+
+func updateReceiptRule(ctx *sdk.AppCtx, connID int64, ruleSetName string, rule map[string]any) error {
 	args := map[string]any{"RuleSetName": ruleSetName}
 	flattenAWSQuery(args, "Rule", rule)
 	res, err := ctx.PlatformAPI().ExecuteIntegrationTool(connID, "update_receipt_rule", args)
@@ -2082,6 +2100,78 @@ func mergeReceiptRuleRecipient(ctx *sdk.AppCtx, connID int64, ruleSetName, ruleN
 		return fmt.Errorf("update receipt rule: %s", truncateResData(res))
 	}
 	return nil
+}
+
+// inboundRuleRecipient validates what the receipt rule should match for
+// domain: the domain itself, or a parent suffix (".apteva.dev") of it. The
+// parent must have at least two labels so a rule can't match a whole TLD.
+func inboundRuleRecipient(domain, requested string) (string, error) {
+	domain = strings.ToLower(strings.Trim(domain, "."))
+	requested = strings.ToLower(strings.TrimSpace(requested))
+	if requested == "" || requested == domain {
+		return domain, nil
+	}
+	parent := strings.TrimPrefix(requested, ".")
+	if !strings.HasPrefix(requested, ".") || !strings.Contains(parent, ".") || !strings.HasSuffix(domain, requested) {
+		return "", fmt.Errorf("inbound_recipient must be %q or a parent suffix of it such as %q", domain, "."+parentSuffix(domain))
+	}
+	return requested, nil
+}
+
+func parentSuffix(domain string) string {
+	if i := strings.Index(domain, "."); i >= 0 && strings.Contains(domain[i+1:], ".") {
+		return domain[i+1:]
+	}
+	return domain
+}
+
+// ruleRecipientCovers reports whether a receipt rule recipient matches mail
+// for domain: the same domain, or a ".parent" suffix of it.
+func ruleRecipientCovers(entry, domain string) bool {
+	entry = strings.ToLower(strings.TrimSpace(entry))
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if entry == domain {
+		return true
+	}
+	return strings.HasPrefix(entry, ".") && strings.HasSuffix(domain, entry)
+}
+
+// mergeRuleRecipients adds recipient for domain unless something already
+// covers the domain. Adding a parent suffix drops the exact subdomains it now
+// covers, which frees their slots.
+func mergeRuleRecipients(existing []string, domain, recipient string) ([]string, bool) {
+	if recipient == "" {
+		recipient = domain
+	}
+	for _, r := range existing {
+		if ruleRecipientCovers(r, domain) && (recipient == domain || strings.EqualFold(r, recipient)) {
+			return existing, false
+		}
+	}
+	next := make([]string, 0, len(existing)+1)
+	for _, r := range existing {
+		if recipient != domain && !strings.HasPrefix(r, ".") && ruleRecipientCovers(recipient, r) {
+			continue
+		}
+		next = append(next, r)
+	}
+	next = append(next, recipient)
+	return next, true
+}
+
+// removeRuleRecipient drops domain's exact entry. A parent suffix entry stays:
+// other domains still depend on it.
+func removeRuleRecipient(existing []string, domain string) ([]string, bool) {
+	next := make([]string, 0, len(existing))
+	changed := false
+	for _, r := range existing {
+		if strings.EqualFold(strings.TrimSpace(r), domain) {
+			changed = true
+			continue
+		}
+		next = append(next, r)
+	}
+	return next, changed
 }
 
 // describeReceiptRuleRecipients reads the exact named rule and rejects malformed lists.

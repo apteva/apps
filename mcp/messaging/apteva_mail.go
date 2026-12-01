@@ -120,6 +120,11 @@ func (a *App) sendersCreateAptevaMail(ctx *sdk.AppCtx, pid string, connectionID 
 	} else if err != sql.ErrNoRows {
 		return nil, err
 	}
+	// Place the inbound cursor now, not on the first sync tick: mail that
+	// arrives in between would otherwise be skipped.
+	if err := aptevaMailStartCursor(ctx, pid, connectionID); err != nil {
+		return nil, fmt.Errorf("start Apteva Mail inbox cursor: %w", err)
+	}
 	if kind == "domain" {
 		if _, err := dbUpsertIdentity(ctx.AppDB(), &identityUpsert{
 			ProjectID: pid, Kind: "email_domain", Address: domain,
@@ -397,23 +402,39 @@ func (a *App) syncAptevaMailboxes(ctx *sdk.AppCtx) error {
 	return firstErr
 }
 
+// aptevaMailStartCursor places the inbound cursor at the account's newest
+// message, once per project and connection. senders_create calls it so mail
+// that arrives before the first sync tick is imported; starting from 0 would
+// pull in the account's whole history. An existing cursor is kept.
+func aptevaMailStartCursor(ctx *sdk.AppCtx, pid string, connectionID int64) error {
+	var existing int64
+	err := ctx.AppDB().QueryRow(`SELECT after_id FROM apteva_mail_sync_state WHERE project_id=? AND connection_id=?`, pid, connectionID).Scan(&existing)
+	if err == nil {
+		return nil
+	}
+	if err != sql.ErrNoRows {
+		return err
+	}
+	var newest aptevaMailPage
+	if _, err := aptevaMailCall(ctx, connectionID, "list_messages", map[string]any{"direction": "in", "limit": 1}, &newest); err != nil {
+		return err
+	}
+	var cursor int64
+	if len(newest.Messages) > 0 {
+		if n, err := strconv.ParseInt(aptevaMailID(newest.Messages[0].ID), 10, 64); err == nil {
+			cursor = n
+		}
+	}
+	_, err = ctx.AppDB().Exec(`INSERT OR IGNORE INTO apteva_mail_sync_state(project_id,connection_id,after_id) VALUES(?,?,?)`, pid, connectionID, cursor)
+	return err
+}
+
 func (a *App) syncAptevaMailbox(ctx *sdk.AppCtx, pid string, connectionID int64) error {
 	var cursor int64
 	err := ctx.AppDB().QueryRow(`SELECT after_id FROM apteva_mail_sync_state WHERE project_id=? AND connection_id=?`, pid, connectionID).Scan(&cursor)
 	if err == sql.ErrNoRows {
-		// Start at the newest existing message: importing from 0 would pull
-		// in the account's whole history.
-		var newest aptevaMailPage
-		if _, err := aptevaMailCall(ctx, connectionID, "list_messages", map[string]any{"direction": "in", "limit": 1}, &newest); err != nil {
-			return err
-		}
-		if len(newest.Messages) > 0 {
-			if n, err := strconv.ParseInt(aptevaMailID(newest.Messages[0].ID), 10, 64); err == nil {
-				cursor = n
-			}
-		}
-		_, err = ctx.AppDB().Exec(`INSERT OR IGNORE INTO apteva_mail_sync_state(project_id,connection_id,after_id) VALUES(?,?,?)`, pid, connectionID, cursor)
-		return err
+		// Registered before 0.20.0, which placed no cursor at registration.
+		return aptevaMailStartCursor(ctx, pid, connectionID)
 	}
 	if err != nil {
 		return err
