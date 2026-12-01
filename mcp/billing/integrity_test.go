@@ -449,36 +449,48 @@ func (r *retryEmitter) EmitWithProjectAck(_ context.Context, topic, pid string, 
 	}
 	return nil
 }
-func TestIntegrityOutboxRetainsFailedDelivery(t *testing.T) {
-	emitter := &retryEmitter{fail: true}
+
+// Rows from the outbox Billing kept before the SDK had one move to the SDK
+// outbox on mount: a waiting event is still sent, a delivered one never again.
+func TestIntegrityLegacyOutboxMovesToSDK(t *testing.T) {
+	emitter := &retryEmitter{}
 	ctx := newTestCtx(t)
 	ctx.SetEmitter(emitter)
 	db := ctx.AppDB()
-	_, err := db.Exec(`INSERT INTO billing_outbox(id,project_id,topic,payload) VALUES('event-retry','test-proj','billing.invoice.paid','{"event_id":"event-retry"}')`)
+	if _, err := db.Exec(`INSERT INTO billing_outbox(id,project_id,topic,payload,delivered_at) VALUES
+		('event-waiting','test-proj','invoice.paid','{"event_id":"event-waiting"}',NULL),
+		('event-sent','test-proj','invoice.paid','{"event_id":"event-sent"}','2026-11-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	for run := 0; run < 2; run++ {
+		moved, err := importLegacyOutbox(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := map[int]int{0: 2, 1: 0}[run]; moved != want {
+			t.Fatalf("run %d moved %d, want %d", run, moved, want)
+		}
+	}
+	var left int
+	db.QueryRow("SELECT count(*) FROM billing_outbox").Scan(&left)
+	if left != 0 {
+		t.Fatalf("%d rows left in billing_outbox", left)
+	}
+	if err := flushOutbox(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(emitter.ids) != "[event-waiting]" {
+		t.Fatalf("sent %v, want only the waiting event", emitter.ids)
+	}
+	// The same id with other content is refused instead of silently dropped.
+	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if flushOutbox(ctx) == nil {
-		t.Fatal("expected delivery failure")
-	}
-	var pending int
-	db.QueryRow("SELECT count(*) FROM billing_outbox WHERE delivered_at IS NULL").Scan(&pending)
-	if pending != 1 {
-		t.Fatal("failed event discarded")
-	}
-	emitter.fail = false
-	if err = flushOutbox(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err = flushOutbox(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if len(emitter.ids) != 2 || emitter.ids[0] != emitter.ids[1] {
-		t.Fatalf("retry identities: %v", emitter.ids)
-	}
-	db.QueryRow("SELECT count(*) FROM billing_outbox WHERE delivered_at IS NULL").Scan(&pending)
-	if pending != 0 {
-		t.Fatal("successful event still pending")
+	defer tx.Rollback()
+	err = ctx.EventOutbox().Add(tx, sdk.OutboxEvent{ProjectID: "test-proj", EventID: "event-sent", Topic: "invoice.paid", Data: map[string]any{"other": true}})
+	if !errors.Is(err, sdk.ErrOutboxEventConflict) {
+		t.Fatalf("reused id: err = %v", err)
 	}
 }
 
@@ -494,7 +506,8 @@ func TestIntegrityPopulatedUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, path := range paths {
-		if strings.Contains(path, "011_") {
+		// Build the pre-011 schema; 011 runs below against populated data.
+		if filepath.Base(path) >= "011_" {
 			continue
 		}
 		raw, e := os.ReadFile(path)

@@ -58,6 +58,11 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	// Stash the ctx so HTTP handlers — which the SDK invokes without
 	// passing AppCtx — can reach it. (Same pattern as crm.)
 	globalCtx = ctx
+	if moved, err := importLegacyOutbox(ctx); err != nil {
+		return fmt.Errorf("move billing_outbox to the SDK outbox: %w", err)
+	} else if moved > 0 {
+		ctx.Logger().Info("billing: moved events to the SDK outbox", "events", moved)
+	}
 
 	if bound := ctx.IntegrationFor("payment_processor"); bound != nil {
 		ctx.Logger().Info("billing: payment_processor integration bound — on-demand Stripe payment links enabled")
