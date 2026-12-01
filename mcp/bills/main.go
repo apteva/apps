@@ -62,6 +62,11 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		return errors.New("bills requires a db block")
 	}
 	globalCtx = ctx
+	if moved, err := importLegacyOutbox(ctx); err != nil {
+		return fmt.Errorf("move bills_outbox to the SDK outbox: %w", err)
+	} else if moved > 0 {
+		ctx.Logger().Info("bills: moved events to the SDK outbox", "events", moved)
+	}
 
 	if cfg := ctx.Config(); cfg != nil {
 		if v := strings.ToLower(strings.TrimSpace(cfg.Get("default_provider"))); v != "" && v != "local" {
@@ -79,7 +84,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 
 func (a *App) OnUnmount(*sdk.AppCtx) error       { return nil }
 func (a *App) Channels() []sdk.ChannelFactory    { return nil }
-func (a *App) Workers() []sdk.Worker             { return billsWorkers() }
+func (a *App) Workers() []sdk.Worker             { return nil }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 
 // ─── HTTP routes ────────────────────────────────────────────────────
@@ -91,7 +96,6 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/bills", Handler: a.handleHTTPBillsCollection},
 		{Pattern: "/bills/", Handler: a.handleHTTPBillItem},
 		{Pattern: "/payments", Handler: a.handleHTTPPaymentsCollection},
-		{Pattern: "/payments/republish", Handler: a.handleHTTPRepublishPayments},
 		{Pattern: "/stats", Handler: a.handleHTTPStats},
 	}
 }

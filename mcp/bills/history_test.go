@@ -149,51 +149,22 @@ func TestHistoryCursorTiesOnTime(t *testing.T) {
 	}
 }
 
-// An outbox row's payload is returned as sent (minus the republish marker);
-// an older payment without one gets the same ID and the live builder's
-// payload.
+// History returns the live event's id and payload for a payment whose bill
+// has not changed since.
 func TestHistoryPayloadsMatchLive(t *testing.T) {
-	ctx, _ := newEventsCtx(t)
+	ctx, rec := newEventsCtx(t)
 	b := approvedBill(t, ctx, "INV-H3", 5000)
 	p1 := recordPayment(t, ctx, b.ID, 1000)
-	p2 := recordPayment(t, ctx, b.ID, 1500)
-	db := ctx.AppDB()
-
-	var stored1, stored2 string
-	if err := db.QueryRow(`SELECT payload FROM bills_outbox WHERE id = ?`, "bill-payment:"+itoa(p1)).Scan(&stored1); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.QueryRow(`SELECT payload FROM bills_outbox WHERE id = ?`, "bill-payment:"+itoa(p2)).Scan(&stored2); err != nil {
-		t.Fatal(err)
-	}
-	// p1 was replayed by the deprecated route; p2 predates the outbox.
-	var m map[string]any
-	_ = json.Unmarshal([]byte(stored1), &m)
-	m["republished"] = true
-	marked, _ := json.Marshal(m)
-	if _, err := db.Exec(`UPDATE bills_outbox SET payload = ? WHERE id = ?`, string(marked), "bill-payment:"+itoa(p1)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(`DELETE FROM bills_outbox WHERE id = ?`, "bill-payment:"+itoa(p2)); err != nil {
+	live, err := json.Marshal(rec.EventsByTopic("bill.payment_recorded")[0].Data)
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	page := history(t, ctx, sdk.EventHistoryRequest{Topic: "bill.payment_recorded"})
-	if len(page.Events) != 2 {
+	if len(page.Events) != 1 || page.Events[0].EventID != "bill-payment:"+itoa(p1) {
 		t.Fatalf("events=%v", eventIDs(page))
 	}
-	byID := map[string]json.RawMessage{}
-	for _, ev := range page.Events {
-		byID[ev.EventID] = ev.Data
-	}
-	assertSameJSON(t, byID["bill-payment:"+itoa(p1)], stored1)
-	built := byID["bill-payment:"+itoa(p2)]
-	if built == nil {
-		t.Fatalf("p2 missing: %v", eventIDs(page))
-	}
-	// The bill moved on since p2 was recorded (p1 came first, so the bill's
-	// paid total is the same), so the built payload equals what was sent.
-	assertSameJSON(t, built, stored2)
+	assertSameJSON(t, page.Events[0].Data, string(live))
 }
 
 func assertSameJSON(t *testing.T, got json.RawMessage, want string) {
@@ -340,7 +311,7 @@ func TestOutboxPublishesThroughEventBus(t *testing.T) {
 	}
 }
 
-// A failing or hanging bus leaves events pending for the worker.
+// A failing bus leaves events pending for the SDK worker to retry.
 func TestOutboxBusFailureLeavesPending(t *testing.T) {
 	bus := &busPlatform{err: errors.New("bus down")}
 	ctx := newTestCtx(t, tk.WithPlatform(bus))
@@ -349,23 +320,7 @@ func TestOutboxBusFailureLeavesPending(t *testing.T) {
 	if n := pendingOutbox(t, ctx); n != 2 {
 		t.Fatalf("pending after failure=%d", n)
 	}
-
-	old := outboxTimeout
-	outboxTimeout = 20 * time.Millisecond
-	defer func() { outboxTimeout = old }()
-	bus.err = nil
-	bus.block = make(chan struct{})
-	defer close(bus.block)
-	start := time.Now()
-	if err := flushOutbox(ctx); err == nil {
-		t.Fatal("hanging bus reported success")
-	}
-	if time.Since(start) > time.Second || pendingOutbox(t, ctx) != 2 {
-		t.Fatalf("took %v pending=%d", time.Since(start), pendingOutbox(t, ctx))
-	}
-	var lastErr string
-	_ = ctx.AppDB().QueryRow(`SELECT last_error FROM bills_outbox ORDER BY rowid LIMIT 1`).Scan(&lastErr)
-	if lastErr != "event publish timed out" {
-		t.Fatalf("last_error=%q", lastErr)
+	if len(bus.published()) != 0 {
+		t.Fatalf("published=%v", bus.published())
 	}
 }

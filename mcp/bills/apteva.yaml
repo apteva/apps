@@ -21,8 +21,8 @@ description: |
   republish past payments.
   v0.5.0 offers event history for bill.payment_recorded and bill.adjusted,
   so a reader can fetch past money events with the same IDs and payloads
-  as live ones, and publishes them with their event IDs. The republish
-  route is deprecated.
+  as live ones, and publishes them with their event IDs. Money events go
+  through the app-sdk event outbox, and the republish route is removed.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/bills
@@ -163,7 +163,7 @@ provides:
       read_only: true
       description: List payments OUT, optionally filtered by vendor / bill / method / date range.
   publishes:
-    # Money events are delivered through a transactional outbox with a stable
+    # Money events are delivered through the SDK event outbox with a stable
     # event_id (deduplicate on it). Each carries the bill snapshot (id,
     # vendor_id, status, currency, total_cents, amount_paid_cents,
     # credit_minor, ...). The two topics marked history: true can be read

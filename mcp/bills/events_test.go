@@ -42,11 +42,11 @@ func eventData(t *testing.T, ev tk.EmittedEvent) map[string]any {
 
 func pendingOutbox(t *testing.T, ctx *sdk.AppCtx) int {
 	t.Helper()
-	var n int
-	if err := ctx.AppDB().QueryRow(`SELECT count(*) FROM bills_outbox WHERE delivered_at IS NULL`).Scan(&n); err != nil {
+	stats, err := ctx.EventOutbox().Stats(context.Background())
+	if err != nil {
 		t.Fatal(err)
 	}
-	return n
+	return int(stats.Pending)
 }
 
 func approvedBill(t *testing.T, ctx *sdk.AppCtx, inv string, cents int64) *Bill {
@@ -204,7 +204,8 @@ func TestAdjustmentEvents(t *testing.T) {
 	}
 }
 
-// Events written while the gateway is down are delivered once it is back.
+// Events written while the gateway is down stay in the outbox; the SDK
+// worker retries them.
 func TestOutboxSurvivesDeliveryFailure(t *testing.T) {
 	ctx := newTestCtx(t)
 	ctx.SetEmitter(failingEmitter{})
@@ -216,92 +217,39 @@ func TestOutboxSurvivesDeliveryFailure(t *testing.T) {
 	if n := pendingOutbox(t, ctx); n != 2 {
 		t.Fatalf("pending=%d want 2", n)
 	}
-	var attempts int
-	var lastErr string
-	_ = ctx.AppDB().QueryRow(`SELECT attempts, last_error FROM bills_outbox ORDER BY rowid LIMIT 1`).Scan(&attempts, &lastErr)
-	if attempts != 1 || lastErr != "gateway down" {
-		t.Fatalf("attempts=%d err=%q", attempts, lastErr)
-	}
-	rec := tk.NewEmitRecorder()
-	ctx.SetEmitter(rec)
-	for _, w := range (&App{}).Workers() {
-		if w.Name == "bills-outbox" {
-			if err := w.Run(context.Background(), ctx); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if pendingOutbox(t, ctx) != 0 || len(rec.EventsByTopic("bill.payment_recorded")) != 1 || len(rec.EventsByTopic("bill.paid")) != 1 {
-		t.Fatalf("after recovery: pending=%d events=%d", pendingOutbox(t, ctx), len(rec.Events()))
-	}
 }
 
-func TestRepublishPayments(t *testing.T) {
+// Rows from the outbox Bills kept before the SDK had one move to the SDK
+// outbox on mount: a waiting event is still sent, a delivered one never again.
+func TestLegacyOutboxMovesToSDK(t *testing.T) {
 	ctx, rec := newEventsCtx(t)
-	app := &App{}
-	b := approvedBill(t, ctx, "INV-R1", 9000)
-	if _, err := app.toolBillPaymentsRecord(ctx, map[string]any{"bill_id": b.ID, "amount_cents": int64(9000), "method": "wire", "request_key": "r1"}); err != nil {
+	db := ctx.AppDB()
+	if _, err := db.Exec(`INSERT INTO bills_outbox(id,project_id,topic,payload,delivered_at) VALUES
+		('bill-payment:900','test-proj','bill.payment_recorded','{"event_id":"bill-payment:900"}',NULL),
+		('bill-payment:901','test-proj','bill.payment_recorded','{"event_id":"bill-payment:901"}','2026-11-01T00:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := app.toolBillsAdjust(ctx, map[string]any{"bill_id": b.ID, "amount_minor": int64(1000), "kind": "reversal", "reason": "Wrong amount", "request_key": "rv1"}); err != nil {
-		t.Fatal(err)
-	}
-	// A payment recorded before 0.4.0 has no outbox row.
-	if _, err := ctx.AppDB().Exec(`INSERT INTO bill_payments(project_id,bill_id,vendor_id,amount_cents,currency,method,sent_at) VALUES('test-proj',?,?,1234,'USD','check','2025-01-05T00:00:00Z')`, b.ID, b.VendorID); err != nil {
-		t.Fatal(err)
-	}
-	original := eventData(t, rec.EventsByTopic("bill.payment_recorded")[0])["event_id"]
-	rec.Reset()
-
-	post := func(url string, headers map[string]string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, url, nil)
-		for k, v := range headers {
-			req.Header.Set(k, v)
+	for run, want := range []int{2, 0} {
+		moved, err := importLegacyOutbox(ctx)
+		if err != nil || moved != want {
+			t.Fatalf("run %d moved=%d err=%v, want %d", run, moved, err, want)
 		}
-		w := httptest.NewRecorder()
-		app.handleHTTPRepublishPayments(w, req)
-		return w
 	}
-	if w := post("/payments/republish", nil); w.Code != http.StatusUnauthorized {
-		t.Fatalf("anonymous=%d", w.Code)
-	}
-	if w := post("/payments/republish", map[string]string{"X-User-ID": "1", "X-Apteva-Issuer-App": "portal"}); w.Code != http.StatusForbidden {
-		t.Fatalf("delegated=%d", w.Code)
-	}
-	if w := post("/payments/republish?since=yesterday", map[string]string{"X-User-ID": "1"}); w.Code != http.StatusBadRequest {
-		t.Fatalf("bad since=%d", w.Code)
-	}
-	w := post("/payments/republish", map[string]string{"X-User-ID": "1"})
-	if w.Code != http.StatusOK {
-		t.Fatalf("republish=%d %s", w.Code, w.Body.String())
-	}
-	var out struct {
-		Payments    int `json:"queued_payments"`
-		Adjustments int `json:"queued_adjustments"`
-	}
-	_ = json.Unmarshal(w.Body.Bytes(), &out)
-	if out.Payments != 2 || out.Adjustments != 1 {
-		t.Fatalf("queued=%+v", out)
+	var left int
+	_ = db.QueryRow(`SELECT count(*) FROM bills_outbox`).Scan(&left)
+	if left != 0 {
+		t.Fatalf("%d rows left in bills_outbox", left)
 	}
 	if err := flushOutbox(ctx); err != nil {
 		t.Fatal(err)
 	}
-	recorded := rec.EventsByTopic("bill.payment_recorded")
-	if len(recorded) != 2 || len(rec.EventsByTopic("bill.adjusted")) != 1 || len(rec.EventsByTopic("bill.paid")) != 0 {
-		t.Fatalf("republished recorded=%d adjusted=%d paid=%d", len(recorded), len(rec.EventsByTopic("bill.adjusted")), len(rec.EventsByTopic("bill.paid")))
-	}
-	first := eventData(t, recorded[0])
-	if first["event_id"] != original || first["republished"] != true {
-		t.Fatalf("republished payload=%v", first)
-	}
-	// since narrows the history.
-	if w := post("/payments/republish?since=2026-01-01", map[string]string{"X-User-ID": "1"}); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"queued_payments":1`) {
-		t.Fatalf("since=%d %s", w.Code, w.Body.String())
+	sent := rec.EventsByTopic("bill.payment_recorded")
+	if len(sent) != 1 || eventData(t, sent[0])["event_id"] != "bill-payment:900" {
+		t.Fatalf("sent=%v", sent)
 	}
 }
 
-// Republish is an operator route, never an MCP tool agents could call, and
-// every topic Bills sends is declared.
+// No MCP tool republishes events, and every topic Bills sends is declared.
 func TestEventsManifest(t *testing.T) {
 	for _, tool := range (&App{}).MCPTools() {
 		if strings.Contains(tool.Name, "republish") {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,8 +28,9 @@ import (
 // HH:MM:SS"), so ordering and bounds use julianday(), which reads them all.
 // A value julianday() can't read falls back to the row's created_at.
 //
-// When an outbox row exists its stored payload is returned as sent, minus the
-// deprecated republish marker; older rows are built with the live builders.
+// Payloads are built with the live builders: payment and adjustment fields
+// as recorded, the bill snapshot as the bill is now. Readers deduplicate on
+// the event id, so an event they already have live counts once.
 
 // historyTopic describes one topic's rows.
 type historyTopic struct {
@@ -120,14 +120,11 @@ func (a *App) EventHistory(ctx *sdk.AppCtx, req sdk.EventHistoryRequest) (sdk.Ev
 		args = append(args, ct, ct, cid)
 	}
 	args = append(args, limit+1)
-	q := fmt.Sprintf(`SELECT r.id, r.bill_id, r.t, o.payload
+	q := fmt.Sprintf(`SELECT r.id, r.bill_id, r.t
 		FROM (%s) r
-		LEFT JOIN bills_outbox o ON o.id = ? || r.id AND o.project_id = ?
 		WHERE %s
 		ORDER BY r.t, r.id
 		LIMIT ?`, topic.from, strings.Join(where, " AND "))
-	// The join's two parameters follow the subquery's project_id.
-	args = append([]any{args[0], topic.idPrefix, req.ProjectID}, args[1:]...)
 
 	rows, err := db.Query(q, args...)
 	if err != nil {
@@ -136,12 +133,11 @@ func (a *App) EventHistory(ctx *sdk.AppCtx, req sdk.EventHistoryRequest) (sdk.Ev
 	type hrow struct {
 		id, bill int64
 		t        float64
-		stored   sql.NullString
 	}
 	var found []hrow
 	for rows.Next() {
 		var r hrow
-		if err := rows.Scan(&r.id, &r.bill, &r.t, &r.stored); err != nil {
+		if err := rows.Scan(&r.id, &r.bill, &r.t); err != nil {
 			rows.Close()
 			return sdk.EventHistoryPage{}, err
 		}
@@ -161,14 +157,9 @@ func (a *App) EventHistory(ctx *sdk.AppCtx, req sdk.EventHistoryRequest) (sdk.Ev
 	for _, r := range found {
 		eventID := topic.idPrefix + strconv.FormatInt(r.id, 10)
 		var data []byte
-		if r.stored.Valid {
-			data, err = storedHistoryPayload(r.stored.String)
-		} else {
-			var payload map[string]any
-			_, payload, err = topic.build(db, r.bill, r.id)
-			if err == nil {
-				data, err = json.Marshal(payload)
-			}
+		_, payload, err := topic.build(db, r.bill, r.id)
+		if err == nil {
+			data, err = json.Marshal(payload)
 		}
 		if err != nil {
 			return sdk.EventHistoryPage{}, fmt.Errorf("%s: %w", eventID, err)
@@ -185,19 +176,4 @@ func (a *App) EventHistory(ctx *sdk.AppCtx, req sdk.EventHistoryRequest) (sdk.Ev
 		page.NextCursor = encodeHistoryCursor(last.t, last.id)
 	}
 	return page, nil
-}
-
-// storedHistoryPayload returns an outbox payload as it was sent live. The
-// deprecated republish route added a `republished` marker; history drops it
-// so a reader sees the same payload as live delivery.
-func storedHistoryPayload(raw string) ([]byte, error) {
-	if !strings.Contains(raw, `"republished"`) {
-		return []byte(raw), nil
-	}
-	var payload map[string]any
-	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
-		return nil, err
-	}
-	delete(payload, "republished")
-	return json.Marshal(payload)
 }
