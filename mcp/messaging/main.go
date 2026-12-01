@@ -120,6 +120,7 @@ func (a *App) Workers() []sdk.Worker {
 		{Name: "ses-inbound-subscriptions", Schedule: "@every 5m", Run: func(_ context.Context, ctx *sdk.AppCtx) error { return a.reconcileSESInboundSubscriptions(ctx) }},
 		{Name: "messaging-recovery", Schedule: "@every 30s", Run: func(_ context.Context, ctx *sdk.AppCtx) error { return a.retryMessagingWork(ctx) }},
 		{Name: "gmail-mailbox-sync", Schedule: "@every 2m", Run: func(_ context.Context, ctx *sdk.AppCtx) error { return a.syncGmailMailboxes(ctx) }},
+		{Name: "apteva-mail-sync", Schedule: "@every 1m", Run: func(_ context.Context, ctx *sdk.AppCtx) error { return a.syncAptevaMailboxes(ctx) }},
 		{
 			Name:     "ses-verify-poller",
 			Schedule: "@every 5m",
@@ -1009,18 +1010,43 @@ func (a *App) sendMessage(ctx *sdk.AppCtx, args map[string]any, replyToMessageID
 	if err != nil {
 		return nil, fmt.Errorf("from: %w", err)
 	}
-	sender, err := validateOutboundSender(ctx.AppDB(), pid, channel, from, os.Getenv("APTEVA_PROJECT_ID") == "")
+	// Any address on a registered Apteva Mail domain may send without its
+	// own sender row; the domain's connection carries it.
+	var aptevaDomain *identityRow
+	if channel == channelEmail {
+		if existing, _ := dbFindSender(ctx.AppDB(), pid, channel, from); existing == nil || existing.DeletedAt != nil {
+			if aptevaDomain, err = aptevaMailDomainIdentity(ctx.AppDB(), pid, from); err != nil {
+				return nil, err
+			}
+		}
+	}
+	sender, err := validateOutboundSender(ctx.AppDB(), pid, channel, from, os.Getenv("APTEVA_PROJECT_ID") == "" && aptevaDomain == nil)
 	if err != nil {
 		return nil, err
 	}
 	var emailBound *sdk.BoundIntegration
 	if channel == channelEmail {
-		emailBound, err = chooseEmailBinding(ctx, int64Arg(args, "connection_id"), sender)
+		requested := int64Arg(args, "connection_id")
+		if sender == nil && aptevaDomain != nil {
+			if requested != 0 && requested != aptevaDomain.ProviderConnectionID {
+				return nil, errors.New("connection_id does not match the registered Apteva Mail domain")
+			}
+			requested = aptevaDomain.ProviderConnectionID
+		}
+		emailBound, err = chooseEmailBinding(ctx, requested, sender)
 		if err != nil {
 			return nil, err
 		}
 		if emailBound.AppSlug == "gmail" && sender == nil {
 			return nil, errors.New("Gmail From address must be registered with senders_create")
+		}
+		if emailBound.AppSlug == aptevaMailSlug {
+			if sender == nil && aptevaDomain == nil {
+				return nil, errors.New("Apteva Mail From address must be on a domain registered with senders_create")
+			}
+			if len(attachmentInputs) > 0 {
+				return nil, errAptevaMailAttachments
+			}
 		}
 	}
 	if channel != channelEmail {
@@ -2904,7 +2930,11 @@ func (a *App) toolSendersGet(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	}
 	if channel == "email" {
 		if kind, raw, err := classifyEmailIdentity(addr); err == nil && kind == "domain" {
-			_ = a.refreshOneSESIdentity(ctx, pid, raw)
+			if ident, _ := dbFindIdentity(ctx.AppDB(), pid, "email_domain", raw); ident != nil && ident.Provider == aptevaMailSlug {
+				_ = a.refreshAptevaMailSenders(ctx, pid, ident.ProviderConnectionID)
+			} else {
+				_ = a.refreshOneSESIdentity(ctx, pid, raw)
+			}
 			if ident, _ := dbFindIdentity(ctx.AppDB(), pid, "email_domain", raw); ident != nil {
 				return identityRowToMap(ident), nil
 			}
@@ -2916,6 +2946,8 @@ func (a *App) toolSendersGet(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if channel == "email" {
 		if local != nil && local.Provider == "gmail" {
 			_ = a.refreshGmailSenders(ctx, pid, local.ProviderConnectionID)
+		} else if local != nil && local.Provider == aptevaMailSlug {
+			_ = a.refreshAptevaMailSenders(ctx, pid, local.ProviderConnectionID)
 		} else if local == nil || local.Kind != "email_mailbox" || local.ParentIdentityID == nil {
 			_ = a.refreshOneSESIdentity(ctx, pid, addr)
 		}
@@ -3114,6 +3146,8 @@ func (a *App) toolSendersDelete(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	provider := ""
 	if local != nil {
 		provider = local.Provider
+	} else if anchor != nil && anchor.Provider == aptevaMailSlug {
+		provider = aptevaMailSlug
 	} else if channel == "email" {
 		provider = "aws-ses"
 	} else {
@@ -3124,6 +3158,8 @@ func (a *App) toolSendersDelete(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	case "gmail":
 		// A Gmail alias may be shared by other applications; unassign it
 		// locally without deleting the upstream account setting.
+	case aptevaMailSlug:
+		// The domain is ours and verified on the hosted side; unassign locally.
 	case "aws-ses":
 		connID, _, err := emailProviderConn(ctx)
 		if err != nil {

@@ -74,6 +74,8 @@ func sendViaEmailProvider(ctx *sdk.AppCtx, bound *sdk.BoundIntegration, in provi
 		return id, "", err
 	case "gmail":
 		return sendViaGmail(ctx, bound.ConnectionID, in)
+	case aptevaMailSlug:
+		return sendViaAptevaMail(ctx, bound.ConnectionID, in)
 	default:
 		return "", "", fmt.Errorf("unsupported email provider %q", bound.AppSlug)
 	}

@@ -64,12 +64,12 @@ requires:
     - role: email_provider
       kind: integration
       mode: multiple
-      compatible_slugs: [aws-ses, gmail]
+      compatible_slugs: [aws-ses, gmail, apteva-mail]
       capabilities: [email.send, email.read]
       tools:
         email.send: send_email
       required: false
-      label: "Email providers (AWS SES or Gmail)"
+      label: "Email providers (AWS SES, Gmail or Apteva Mail)"
       hint: "Select one or more email accounts and a default. Sender addresses determine the connection used for each message."
     - role: sms_provider
       kind: integration
@@ -210,6 +210,8 @@ provides:
       schedule: "@every 30s"
     - name: gmail-mailbox-sync
       schedule: "@every 2m"
+    - name: apteva-mail-sync
+      schedule: "@every 1m"
     - name: ses-verify-poller
       schedule: "@every 5m"
 

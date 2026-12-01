@@ -46,6 +46,8 @@ func (a *App) refreshSendersFromProviders(ctx *sdk.AppCtx, pid string) error {
 			err = a.refreshSESIdentities(ctx, pid, bound.ConnectionID)
 		case "gmail":
 			err = a.refreshGmailSenders(ctx, pid, bound.ConnectionID)
+		case aptevaMailSlug:
+			err = a.refreshAptevaMailSenders(ctx, pid, bound.ConnectionID)
 		default:
 			err = fmt.Errorf("unsupported email provider %q", bound.AppSlug)
 		}

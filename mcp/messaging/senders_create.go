@@ -263,6 +263,9 @@ func (a *App) sendersCreateImpl(ctx *sdk.AppCtx, req sendersCreateReq) (result *
 		}
 		return a.sendersCreateGmail(ctx, pid, emailBound.ConnectionID, raw, req, resp)
 	}
+	if emailBound.AppSlug == aptevaMailSlug {
+		return a.sendersCreateAptevaMail(ctx, pid, emailBound.ConnectionID, normalisedKind, canonicalSenderAddress(kind, raw), req, resp)
+	}
 	if emailBound.AppSlug != "aws-ses" {
 		return nil, fmt.Errorf("unsupported email provider %q", emailBound.AppSlug)
 	}
