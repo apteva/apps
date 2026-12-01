@@ -19,9 +19,10 @@ import (
 //	payment.recorded  payments with amount_cents >= 0  payment:<id>
 //	invoice.refunded  payments with amount_cents <  0  payment:<id>
 //
-// RecordedAt is the payment's received_at. A payment with an outbox row
-// returns that row's stored payload unchanged; an older one, recorded before
-// the outbox existed, gets the payload the live path would have built.
+// RecordedAt is the payment's received_at. Payloads are built from the
+// tables with the live path's builder: payment fields are as recorded, the
+// invoice fields are the invoice as it is now. Readers deduplicate on the
+// event id, so an event they already have live is not counted twice.
 // invoice.paid is not offered: which past payment settled an invoice cannot
 // be worked out reliably, and money totals do not need it.
 
@@ -53,7 +54,7 @@ func paymentHistoryPage(db *sql.DB, req sdk.EventHistoryRequest, cond string) (s
 	// Payments without an invoice cannot carry the invoice payload. Every
 	// live write sets invoice_id; such rows would only be very old ones.
 	where := []string{"p.project_id = ?", "p.invoice_id IS NOT NULL", cond}
-	args := []any{req.Topic, req.ProjectID}
+	args := []any{req.ProjectID}
 	if !req.Since.IsZero() {
 		where = append(where, "julianday(p.received_at) >= julianday(?)")
 		args = append(args, req.Since.UTC().Format(historyTimeLayout))
@@ -71,9 +72,8 @@ func paymentHistoryPage(db *sql.DB, req sdk.EventHistoryRequest, cond string) (s
 		args = append(args, at, at, id)
 	}
 	args = append(args, limit+1)
-	rows, err := db.Query(`SELECT p.id, p.invoice_id, p.received_at, o.payload
+	rows, err := db.Query(`SELECT p.id, p.invoice_id, p.received_at
 		 FROM payments p
-		 LEFT JOIN billing_outbox o ON o.id = 'payment:' || p.id AND o.topic = ?
 		 WHERE `+strings.Join(where, " AND ")+`
 		 ORDER BY julianday(p.received_at), p.id
 		 LIMIT ?`, args...)
@@ -83,12 +83,11 @@ func paymentHistoryPage(db *sql.DB, req sdk.EventHistoryRequest, cond string) (s
 	type found struct {
 		id, invoiceID int64
 		receivedAt    string
-		stored        sql.NullString
 	}
 	var list []found
 	for rows.Next() {
 		var f found
-		if err := rows.Scan(&f.id, &f.invoiceID, &f.receivedAt, &f.stored); err != nil {
+		if err := rows.Scan(&f.id, &f.invoiceID, &f.receivedAt); err != nil {
 			rows.Close()
 			return sdk.EventHistoryPage{}, err
 		}
@@ -115,15 +114,13 @@ func paymentHistoryPage(db *sql.DB, req sdk.EventHistoryRequest, cond string) (s
 				return sdk.EventHistoryPage{}, fmt.Errorf("payment %d: received_at %q: %w", f.id, f.receivedAt, err)
 			}
 		}
-		data := json.RawMessage(f.stored.String)
-		if !f.stored.Valid {
-			_, payload, err := invoiceEventPayload(db, f.invoiceID, eventID, f.id)
-			if err != nil {
-				return sdk.EventHistoryPage{}, fmt.Errorf("payment %d: %w", f.id, err)
-			}
-			if data, err = json.Marshal(payload); err != nil {
-				return sdk.EventHistoryPage{}, err
-			}
+		_, payload, err := invoiceEventPayload(db, f.invoiceID, eventID, f.id)
+		if err != nil {
+			return sdk.EventHistoryPage{}, fmt.Errorf("payment %d: %w", f.id, err)
+		}
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return sdk.EventHistoryPage{}, err
 		}
 		page.Events = append(page.Events, sdk.HistoricalEvent{EventID: eventID, Topic: req.Topic, RecordedAt: recordedAt, Data: data})
 	}

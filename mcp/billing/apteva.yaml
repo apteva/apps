@@ -10,6 +10,9 @@ description: |
   created only when explicitly requested. Lifecycle is explicit
   (draft → open → paid/void/uncollectible) with an append-only audit
   log per invoice.
+  v0.16.0 offers event history for payment.recorded and invoice.refunded,
+  stores payment dates as RFC3339 UTC, and delivers ledger events through
+  the app-sdk event outbox.
   v0.15.0 adds a Revenue dashboard widget for project and All projects
   Home: this month, the period, outstanding and overdue, and net revenue
   per month.

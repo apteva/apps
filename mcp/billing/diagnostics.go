@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+
 	sdk "github.com/apteva/app-sdk"
 )
 
@@ -28,9 +30,10 @@ func (a *App) toolReconciliationStatus(ctx *sdk.AppCtx, args map[string]any) (an
 	if err != nil {
 		return nil, err
 	}
-	var pendingEvents int
-	if err = ctx.AppReadDB().QueryRow(`SELECT count(*) FROM billing_outbox WHERE project_id=? AND delivered_at IS NULL`, pid).Scan(&pendingEvents); err != nil {
+	// The SDK outbox counts for the whole app, not per project.
+	outbox, err := ctx.EventOutbox().Stats(context.Background())
+	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"operations": operations, "pending_events": pendingEvents}, nil
+	return map[string]any{"operations": operations, "pending_events": outbox.Pending, "refused_events": outbox.Failed}, nil
 }

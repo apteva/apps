@@ -106,7 +106,9 @@ page through payments, audit entries, and refund requests, each with its own
 continuation flag. Offset pages are stable for an unchanged result set; concurrent
 inserts can shift later pages.
 
-Ledger events are written to a transactional outbox with stable `event_id` values.
+Ledger events are added to the app-sdk event outbox, in the transaction that writes
+the ledger, with stable `event_id` values. The SDK delivers them with retries and
+backoff; events about one invoice keep their order.
 `payment.recorded` and `invoice.refunded` describe money movements; `invoice.paid`
 is a settlement transition. Delivery is acknowledged and at least once: downstream
 consumers must deduplicate `event_id`. Customer notifications remain ordinary SDK
@@ -114,16 +116,23 @@ notifications. Independent reads use the SDK read pool; catalog lookups are
 memoized per request, UI catalog requests expire after 30 seconds, and event-driven
 refreshes coalesce over 150 ms.
 
-Payment events are published with the outbox row's id as the platform event id.
+Payment events are published with their `event_id` as the platform event id.
 `payment.recorded` and `invoice.refunded` also offer event history (`history: true`):
 a subscriber holding `platform.events.history` can page through every past payment
 of a project, oldest first, with the same `event_id` and payload as live delivery.
-A payment that has an outbox row returns that stored payload; one recorded before
-the outbox existed gets the payload the live path builds. `RecordedAt` is the
+Payloads are built from the tables by the live path's builder: payment fields as
+recorded, invoice fields as the invoice is now. `RecordedAt` is the
 payment's `received_at`. Payments with no invoice are left out. `invoice.paid` has
 no history.
 
 ## Upgrade and verification notes
+
+On first start, 0.16.0 moves the rows of its own `billing_outbox` table into the
+SDK outbox (`_apteva_outbox`) with their ids and delivery state: undelivered events
+are still sent, delivered ones never again. `billing_outbox` is then empty and
+unused; it stays so an older version still finds it. The reconcile worker no longer
+delivers events. `billing_reconciliation_status` reports `pending_events` and
+`refused_events` for the whole app.
 
 Migration 012 rewrites `payments.received_at` to RFC3339 UTC. Older versions stored
 some values as `2025-12-12 07:15:44.703+00` or with a space and no offset; SQLite

@@ -41,66 +41,82 @@ func invoiceEventPayload(q rowQuerier, id int64, key string, paymentID int64) (s
 	return inv.ProjectID, payload, nil
 }
 
+// queueInvoiceEventTx adds an invoice or payment event to the SDK outbox in
+// the transaction that wrote it. The SDK delivers it once the transaction
+// commits and retries until the platform takes it. Events about one invoice
+// share an order key, so they arrive in the order they happened.
 func queueInvoiceEventTx(tx *sql.Tx, id int64, topic, key string, paymentID int64) error {
 	pid, payload, err := invoiceEventPayload(tx, id, key, paymentID)
 	if err != nil {
 		return err
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return err
+	return appOutbox().Add(tx, sdk.OutboxEvent{
+		ProjectID: pid,
+		EventID:   key,
+		Topic:     topic,
+		Data:      payload,
+		OrderKey:  fmt.Sprintf("invoice:%d", id),
+	})
+}
+
+// appOutbox is the SDK outbox of the mounted app. Store functions run with a
+// transaction only, so they reach it through globalCtx.
+func appOutbox() *sdk.EventOutbox {
+	if globalCtx == nil {
+		return nil
 	}
-	_, err = tx.Exec("INSERT OR IGNORE INTO billing_outbox(id,project_id,topic,payload) VALUES(?,?,?,?)", key, pid, topic, string(raw))
+	return globalCtx.EventOutbox()
+}
+
+// flushOutbox delivers what is waiting now instead of on the SDK worker's
+// next look. Callers use it after a provider webhook so the event goes out
+// before the response; tests use it to deliver synchronously.
+func flushOutbox(ctx *sdk.AppCtx) error {
+	_, err := ctx.EventOutbox().DeliverPending(context.Background())
 	return err
 }
 
-func flushOutbox(ctx *sdk.AppCtx) error {
-	unlock := operationLock(fmt.Sprintf("outbox:%p", ctx.AppDB()))
-	defer unlock()
-	rows, err := ctx.AppDB().Query("SELECT id,project_id,topic,payload FROM billing_outbox WHERE delivered_at IS NULL ORDER BY rowid LIMIT 100")
+// importLegacyOutbox moves rows from billing_outbox, the outbox Billing kept
+// before the SDK had one, into the SDK outbox with their ids and delivery
+// state, then empties it. The table stays so an older version still finds it.
+func importLegacyOutbox(ctx *sdk.AppCtx) (int, error) {
+	db := ctx.AppDB()
+	tx, err := db.Begin()
 	if err != nil {
-		return err
+		return 0, err
 	}
-	type event struct{ id, pid, topic, raw string }
-	var events []event
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT id, project_id, topic, payload, delivered_at IS NOT NULL, created_at FROM billing_outbox ORDER BY rowid`)
+	if err != nil {
+		return 0, err
+	}
+	var events []sdk.OutboxImport
 	for rows.Next() {
-		var ev event
-		if err = rows.Scan(&ev.id, &ev.pid, &ev.topic, &ev.raw); err != nil {
+		var ev sdk.OutboxImport
+		var payload, created string
+		if err := rows.Scan(&ev.EventID, &ev.ProjectID, &ev.Topic, &payload, &ev.Delivered, &created); err != nil {
 			rows.Close()
-			return err
+			return 0, err
+		}
+		ev.Payload = json.RawMessage(payload)
+		if t, err := time.Parse("2006-01-02 15:04:05", created); err == nil {
+			ev.RecordedAt = t
 		}
 		events = append(events, ev)
 	}
 	err = rows.Err()
 	rows.Close()
+	if err != nil || len(events) == 0 {
+		return 0, err
+	}
+	copied, err := sdk.ImportOutbox(ctx, tx, events)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	for _, ev := range events {
-		var payload map[string]any
-		if err = json.Unmarshal([]byte(ev.raw), &payload); err != nil {
-			return err
-		}
-		if err = publishOutboxEvent(ctx, ev.pid, ev.id, ev.topic, payload); err != nil {
-			return err
-		}
-		if _, err = ctx.AppDB().Exec("UPDATE billing_outbox SET delivered_at=? WHERE id=?", nowRFC3339(), ev.id); err != nil {
-			return err
-		}
+	if _, err := tx.Exec(`DELETE FROM billing_outbox`); err != nil {
+		return 0, err
 	}
-	return nil
-}
-
-// publishOutboxEvent sends one outbox row with its row id as the event id, so
-// a live delivery and the same event read back from history share one id.
-// Platforms without the event bus fall back to the acknowledged emit.
-func publishOutboxEvent(ctx *sdk.AppCtx, pid, eventID, topic string, payload map[string]any) error {
-	if bus := ctx.EventBusAPI(); bus != nil {
-		return bus.PublishAppEvent(pid, eventID, topic, payload)
-	}
-	c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return ctx.EmitWithProjectAck(c, topic, pid, payload)
+	return copied, tx.Commit()
 }
 
 func billingWorkers(a *App) []sdk.Worker {
@@ -117,6 +133,6 @@ func billingWorkers(a *App) []sdk.Worker {
 		if err := a.drainWebhookInbox(ctx); err != nil {
 			ctx.Logger().Warn("billing webhook retry", "error", err.Error())
 		}
-		return flushOutbox(ctx)
+		return nil
 	}}}
 }

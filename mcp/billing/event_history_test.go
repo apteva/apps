@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,12 +26,15 @@ type publishedEvent struct {
 }
 
 func (p *busPlatform) PutAppEventSubscription(sdk.AppEventSubscription) error { return nil }
-func (p *busPlatform) DeleteAppEventSubscription(string, string) error       { return nil }
+func (p *busPlatform) DeleteAppEventSubscription(string, string) error        { return nil }
 func (p *busPlatform) ListAppEventSources(string) ([]sdk.AppEventSource, error) {
 	return nil, nil
 }
 func (p *busPlatform) PublishAppEvent(projectID, eventID, topic string, data any) error {
-	m, _ := data.(map[string]any)
+	// The SDK outbox hands over the stored JSON.
+	var m map[string]any
+	raw, _ := json.Marshal(data)
+	_ = json.Unmarshal(raw, &m)
 	p.published = append(p.published, publishedEvent{projectID, eventID, topic, m})
 	return nil
 }
@@ -168,28 +172,34 @@ func TestEventHistoryOnlyRequestedProject(t *testing.T) {
 	}
 }
 
-func TestEventHistoryReturnsStoredOutboxPayload(t *testing.T) {
+func TestEventHistoryMatchesLiveEvent(t *testing.T) {
 	f := newHistoryFixture(t)
 	inv := f.invoice(t, "test-proj", 100_000)
 	id := f.livePayment(t, "test-proj", inv, 2500, f.base)
-	// Change the invoice after the fact: history must still return the
-	// payload as it was queued, not a rebuilt one.
-	f.exec(t, `UPDATE invoices SET number = 'CHANGED-LATER' WHERE id = ?`, inv)
-	var stored string
-	if err := f.ctx.AppDB().QueryRow(`SELECT payload FROM billing_outbox WHERE id = ?`, fmt.Sprintf("payment:%d", id)).Scan(&stored); err != nil {
+	if err := flushOutbox(f.ctx); err != nil {
 		t.Fatal(err)
 	}
+	if len(f.bus.published) != 1 {
+		t.Fatalf("published %d events, want 1", len(f.bus.published))
+	}
+	live := f.bus.published[0]
 
 	page := f.history(t, sdk.EventHistoryRequest{Topic: "payment.recorded", ProjectID: "test-proj"})
 	if len(page.Events) != 1 {
 		t.Fatalf("events = %d, want 1", len(page.Events))
 	}
 	e := page.Events[0]
-	if e.EventID != fmt.Sprintf("payment:%d", id) || e.Topic != "payment.recorded" {
-		t.Fatalf("event = %s %s", e.EventID, e.Topic)
+	if e.EventID != fmt.Sprintf("payment:%d", id) || e.EventID != live.eventID || e.Topic != "payment.recorded" {
+		t.Fatalf("event = %s %s, live %s", e.EventID, e.Topic, live.eventID)
 	}
-	if string(e.Data) != stored {
-		t.Fatalf("data = %s\nwant stored payload %s", e.Data, stored)
+	var data map[string]any
+	if err := json.Unmarshal(e.Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"event_id", "payment_id", "payment_amount_cents", "received_at", "currency", "customer_id"} {
+		if fmt.Sprint(data[k]) != fmt.Sprint(live.data[k]) {
+			t.Fatalf("%s = %v, live sent %v", k, data[k], live.data[k])
+		}
 	}
 	if !e.RecordedAt.Equal(f.base) {
 		t.Fatalf("recorded_at = %v, want %v", e.RecordedAt, f.base)
@@ -295,10 +305,9 @@ func TestOutboxPublishesWithOutboxID(t *testing.T) {
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("published = %v, want %v", got, want)
 	}
-	var pending int
-	f.ctx.AppDB().QueryRow(`SELECT count(*) FROM billing_outbox WHERE delivered_at IS NULL`).Scan(&pending)
-	if pending != 0 {
-		t.Fatalf("%d outbox rows left undelivered", pending)
+	stats, err := f.ctx.EventOutbox().Stats(context.Background())
+	if err != nil || stats.Pending != 0 {
+		t.Fatalf("outbox stats = %+v err=%v, want nothing pending", stats, err)
 	}
 }
 
