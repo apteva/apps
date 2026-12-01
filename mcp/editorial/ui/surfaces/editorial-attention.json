@@ -1,0 +1,46 @@
+{
+  "schema": "apteva-native-surface/v1",
+  "id": "editorial-attention",
+  "version": "1.0.0",
+  "title": "Needs attention",
+  "description": "Failed releases, posts waiting for approval, overdue releases and gaps in the plan",
+  "icon": "alert",
+  "context": {"scope": "project"},
+  "presentation": "widget",
+  "data_sources": {
+    "attention": {
+      "request": {
+        "method": "GET",
+        "path": "/attention",
+        "query": {
+          "brand_id": "$settings.brand_id",
+          "approval_hours": "$settings.approval_hours",
+          "gap_days": "$settings.gap_days"
+        }
+      },
+      "response": {"item": "$"},
+      "refresh": {"on_appear": true, "pull_to_refresh": true}
+    }
+  },
+  "blocks": [
+    {
+      "id": "entries",
+      "type": "list",
+      "title": "Needs attention",
+      "source": "attention",
+      "items": "$.entries",
+      "limit": 12,
+      "item": {
+        "id": "{item.kind}:{item.release_id}:{item.item_id}:{item.brand_id}",
+        "title": "{item.title}",
+        "subtitle": [
+          {"value": "{item.message}"},
+          {"value": "{item.channel}"},
+          {"value": "{item.at}", "format": "date_time"}
+        ],
+        "badge": {"value": "{item.label}"}
+      },
+      "empty": {"title": "Nothing needs attention", "icon": "check"}
+    }
+  ]
+}

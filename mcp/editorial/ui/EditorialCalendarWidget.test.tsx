@@ -352,3 +352,30 @@ test("a project with no brands gets no picker and no brand chrome", async () => 
   expect(host.querySelector("select")).toBeNull();
   expect(lastCalendar()).not.toContain("brand_id");
 });
+
+test("a collapsed post shows once with its channels, and a channels-only day says so", async () => {
+  const today = dateKey(new Date());
+  const { host, lastCalendar } = await mount(
+    { widgetSize: "half" },
+    {
+      events: [
+        event({ kind: "post", at: today, date: today, title: "Promo", status: "ready",
+          channels: [
+            { release_id: 1, channel: "Facebook", status: "published", at: today, follows_item: true },
+            { release_id: 2, channel: "TikTok", status: "planned", at: today, follows_item: true },
+          ] }),
+        event({ kind: "post", at: today, date: today, item_id: 2, title: "Recap", status: "ready", part_of: true,
+          channels: [{ release_id: 3, channel: "LinkedIn", status: "scheduled", at: today }] }),
+      ],
+    },
+  );
+  expect(lastCalendar()).toContain("collapse=true");
+  const rows = host.querySelectorAll(".ec-row");
+  expect(rows.length).toBe(2);
+  expect(rows[0].textContent).toContain("Facebook");
+  expect(rows[0].textContent).toContain("TikTok");
+  expect(rows[0].textContent).toContain("1/2 published");
+  expect(rows[1].textContent).toContain("Channels only");
+  // A channels-only day shows the channel's status, not the post's workflow.
+  expect(rows[1].textContent).toContain("Scheduled");
+});

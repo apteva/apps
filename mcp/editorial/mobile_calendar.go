@@ -146,7 +146,10 @@ func (a *App) mobileCalendarSummary(w http.ResponseWriter, r *http.Request) {
 		"date_field":       query.Get("date_field"),
 		"brand_id":         query.Get("brand_id"),
 		"include_releases": includeReleases,
-		"limit":            int64(maxMobileCalendarScan),
+		// One row per post: a post on three networks is one entry with three
+		// destinations, not an item row plus three release rows.
+		"collapse": true,
+		"limit":    int64(maxMobileCalendarScan),
 	})
 	if e != nil {
 		respond(w, nil, e)
@@ -168,13 +171,34 @@ func (a *App) mobileCalendarSummary(w http.ResponseWriter, r *http.Request) {
 	for _, event := range calendar {
 		id := fmt.Sprintf("item:%d", event.ItemID)
 		kindLabel := "Content"
-		if event.Kind == "release" {
+		destinations := event.Destinations
+		switch event.Kind {
+		case "release":
 			id = fmt.Sprintf("release:%d", event.ReleaseID)
 			kindLabel = "Release"
+		case "post":
+			channels := []string{}
+			for _, c := range event.Channels {
+				channels = append(channels, c.Channel)
+			}
+			if event.PartOf {
+				// Only channels land this day; the post itself is listed on its own date.
+				id = fmt.Sprintf("release:%d", event.Channels[0].ReleaseID)
+				kindLabel = "Release"
+				status := event.Channels[0].Status
+				for _, c := range event.Channels[1:] {
+					if c.Status != status {
+						status = ""
+					}
+				}
+				event.Kind, event.Channel, event.Status = "release", strings.Join(channels, ", "), status
+			} else if len(channels) > 0 {
+				destinations = channels
+			}
 		}
 		events = append(events, mobileCalendarEvent{
 			ID: id, Title: event.Title, At: mobileEventAt(event.At, loc, offset),
-			Detail: mobileEventDetail(event), Destinations: strings.Join(event.Destinations, ", "),
+			Detail: mobileEventDetail(event), Destinations: strings.Join(destinations, ", "),
 			BrandName: brandNames[event.BrandID], KindLabel: kindLabel,
 		})
 	}

@@ -11,8 +11,19 @@ type Props = {
   widgetSettings?: Record<string, unknown>;
 };
 
+export type CalendarChannel = {
+  release_id: number;
+  channel: string;
+  status: string;
+  at: string;
+  url?: string;
+  follows_item?: boolean;
+};
+
 export type CalendarEvent = {
-  kind: "item" | "release";
+  // "post" comes from collapse=true: one entry per post per day, its releases
+  // in channels. Older servers send item and release rows, still rendered.
+  kind: "item" | "release" | "post";
   date: string;
   at: string;
   item_id: number;
@@ -26,6 +37,9 @@ export type CalendarEvent = {
   channel?: string;
   destinations?: string[];
   url?: string;
+  channels?: CalendarChannel[];
+  // Only channels land this day; the post itself sits on another date.
+  part_of?: boolean;
 };
 
 export type View = "month" | "week" | "list";
@@ -215,10 +229,38 @@ const css = `
 
 // Colour is not a label: screen readers and colour-blind viewers get the brand
 // name through the accessible title instead.
-const eventDestinations = (e: CalendarEvent) =>
-  e.kind === "release" ? (e.channel ? [e.channel] : []) : e.destinations || [];
+export const eventDestinations = (e: CalendarEvent) =>
+  e.kind === "release"
+    ? (e.channel ? [e.channel] : [])
+    : e.channels?.length ? e.channels.map((c) => c.channel) : e.destinations || [];
+
+// A post's own status says where the content is; the channels say where it
+// went. Failures matter most, then progress.
+export const channelSummary = (e: CalendarEvent) => {
+  const active = (e.channels || []).filter((c) => c.status !== "cancelled");
+  if (!active.length) return "";
+  const failed = active.filter((c) => c.status === "failed").length;
+  if (failed) return `${failed} failed`;
+  const published = active.filter((c) => c.status === "published").length;
+  if (published === active.length) return active.length > 1 ? "All published" : "Published";
+  return published ? `${published}/${active.length} published` : "";
+};
+
+// The status badge on a channels-only entry is the channels' own status when
+// they agree, so a release day never shows the post's workflow status.
+export const entryStatus = (e: CalendarEvent) => {
+  if (e.kind !== "post" || !e.part_of || !e.channels?.length) return e.status;
+  const first = e.channels[0].status;
+  return e.channels.every((c) => c.status === first) ? first : e.status;
+};
+
+export const entryKey = (e: CalendarEvent) => `${e.kind}${e.release_id || e.item_id}:${e.date}`;
+const entryClass = (e: CalendarEvent) => (e.kind === "release" || e.part_of ? "release" : "");
+
 const titleOf = (brands: Brand[], e: CalendarEvent) =>
-  [e.title, brandName(brands, e.brand_id), destinationNames(eventDestinations(e)).join(", "), statusLabel(e.status)]
+  [e.part_of ? `Part of ${e.title}` : e.title, brandName(brands, e.brand_id),
+    (e.channels?.length ? e.channels.map((c) => `${c.channel} ${statusLabel(c.status).toLowerCase()}`) : destinationNames(eventDestinations(e))).join(", "),
+    statusLabel(entryStatus(e))]
     .filter(Boolean).join(" · ");
 
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -300,6 +342,7 @@ export default function EditorialCalendarWidget(props: Props) {
       to: range.to,
       date_field: dateField,
       include_releases: showReleases ? "true" : "false",
+      collapse: "true",
     });
     if (props.installId) q.set("install_id", String(props.installId));
     if (brand) q.set("brand_id", brand);
@@ -518,8 +561,8 @@ function Grid({
             </button>
             {dayEvents.map((e) => (
               <a
-                className={`ec-chip ${e.kind}`}
-                key={`${e.kind}${e.release_id || e.item_id}`}
+                className={`ec-chip ${entryClass(e)}`}
+                key={entryKey(e)}
                 href={PANEL}
                 title={titleOf(brands, e)}
                 style={{ borderLeftColor: brandColor(brands, e.brand_id) || undefined }}
@@ -527,7 +570,7 @@ function Grid({
                 <span className="ec-chip-title">{e.title}</span>
                 <span className="ec-chip-meta">
                   <DestinationBadges channels={eventDestinations(e)} />
-                  <StatusBadge value={e.status} />
+                  <StatusBadge value={entryStatus(e)} />
                 </span>
               </a>
             ))}
@@ -569,7 +612,7 @@ function Agenda({
       {entries.length ? (
         <div className="ec-list">
           {entries.slice(first, last).map((e) => (
-            <AgendaEntry key={`${e.kind}${e.release_id || e.item_id}`} brands={brands} event={e} date={eventDay(e)} />
+            <AgendaEntry key={entryKey(e)} brands={brands} event={e} date={eventDay(e)} />
           ))}
         </div>
       ) : (
@@ -600,17 +643,17 @@ function AgendaEntry({ brands, event: e, date }: { brands: Brand[]; event: Calen
       {...(e.url ? { target: "_blank", rel: "noreferrer" } : {})}
     >
       <span
-        className={`ec-mark ${e.kind === "release" ? "release" : ""}`}
+        className={`ec-mark ${entryClass(e)}`}
         style={{ background: brandColor(brands, e.brand_id) || undefined }}
       />
       <span className="ec-row-content">
         {date && <time className="ec-list-date" dateTime={date} title={agendaDate(date)}>{agendaDate(date)}</time>}
         <span className="ec-title">{e.title || "Untitled"}</span>
         <span className="ec-row-meta">
-          <StatusBadge value={e.status} />
+          <StatusBadge value={entryStatus(e)} />
           <DestinationBadges channels={eventDestinations(e)} />
           <span className="ec-meta">
-            {[e.kind === "release" ? "Release" : "", brandName(brands, e.brand_id)].filter(Boolean).join(" · ")}
+            {[e.kind === "release" ? "Release" : e.part_of ? "Channels only" : "", channelSummary(e), brandName(brands, e.brand_id)].filter(Boolean).join(" · ")}
           </span>
         </span>
       </span>
@@ -636,7 +679,7 @@ function DayGroup({ brands, date, events, onClose }: { brands: Brand[]; date: st
         <p className="ec-meta">Nothing scheduled.</p>
       ) : (
         events.map((e) => (
-          <AgendaEntry key={`${e.kind}${e.release_id || e.item_id}`} brands={brands} event={e} />
+          <AgendaEntry key={entryKey(e)} brands={brands} event={e} />
         ))
       )}
     </div>
