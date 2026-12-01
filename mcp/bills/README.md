@@ -1,8 +1,34 @@
-# Bills (v0.4.0)
+# Bills (v0.5.0)
 
 Vendors, bills, and bill payments for Apteva agents and human teams.
 The accounts-payable mirror of the `billing` app — money OUT instead
 of money in.
+
+## What's in v0.5.0
+
+Event history for the two money topics, so a reader such as Analytics can
+fill in what happened before it subscribed, and money events moved to the
+app-sdk event outbox. Requires Apteva 0.100.36 or later.
+
+- **`bill.payment_recorded` and `bill.adjusted` are marked `history: true`.**
+  Bills implements `EventHistory`. Payments come from positive
+  `bill_payments` rows, recorded at `sent_at`, with ID `bill-payment:<id>`.
+  Adjustments come from `bill_adjustments`, recorded when the adjustment was
+  recorded, with ID `bill-adjustment:<id>`. Refunds and reversals appear only
+  as `bill.adjusted`. `bill.paid` has no history.
+- **Same IDs and payloads as live events.** Payloads are built with the code
+  the live path uses: payment and adjustment fields as recorded, the bill
+  snapshot as the bill is now.
+- **Paging.** A (time, id) cursor, `since` inclusive, `until` exclusive, at
+  most 500 events a page. Stored times in different formats (RFC3339, plain
+  dates, SQLite timestamps) sort correctly.
+- **The SDK outbox delivers money events.** They are added to the app-sdk
+  event outbox in the transaction that records the money. The SDK publishes
+  them with `PublishAppEvent` and their event IDs, in the background, retries
+  with backoff, and keeps a bill's events in order. The `bills-outbox` worker
+  is gone. On first start the rows of `bills_outbox` move to the SDK outbox
+  with their delivery state; the table then stays empty.
+- **`POST /payments/republish` is removed.** Event history replaces it.
 
 ## What's in v0.4.0
 

@@ -197,7 +197,7 @@ func (a *App) toolBillsAdjust(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		return nil, err
 	}
 	// Queued after the bill update so the event carries the new balance.
-	if err = queueAdjustmentEventTx(tx, id, adjustmentID, false, nil); err != nil {
+	if err = queueAdjustmentEventTx(tx, id, adjustmentID); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -207,7 +207,7 @@ func (a *App) toolBillsAdjust(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if err == nil {
 		err = loadBillChildren(ctx.AppDB(), pid, b)
 	}
-	_ = flushOutbox(ctx)
+	kickOutbox(ctx)
 	return map[string]any{"bill": b}, err
 }
 func (a *App) obligationTools() []sdk.Tool {

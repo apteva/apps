@@ -62,6 +62,11 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		return errors.New("bills requires a db block")
 	}
 	globalCtx = ctx
+	if moved, err := importLegacyOutbox(ctx); err != nil {
+		return fmt.Errorf("move bills_outbox to the SDK outbox: %w", err)
+	} else if moved > 0 {
+		ctx.Logger().Info("bills: moved events to the SDK outbox", "events", moved)
+	}
 
 	if cfg := ctx.Config(); cfg != nil {
 		if v := strings.ToLower(strings.TrimSpace(cfg.Get("default_provider"))); v != "" && v != "local" {
@@ -79,7 +84,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 
 func (a *App) OnUnmount(*sdk.AppCtx) error       { return nil }
 func (a *App) Channels() []sdk.ChannelFactory    { return nil }
-func (a *App) Workers() []sdk.Worker             { return billsWorkers() }
+func (a *App) Workers() []sdk.Worker             { return nil }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 
 // ─── HTTP routes ────────────────────────────────────────────────────
@@ -91,7 +96,6 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/bills", Handler: a.handleHTTPBillsCollection},
 		{Pattern: "/bills/", Handler: a.handleHTTPBillItem},
 		{Pattern: "/payments", Handler: a.handleHTTPPaymentsCollection},
-		{Pattern: "/payments/republish", Handler: a.handleHTTPRepublishPayments},
 		{Pattern: "/stats", Handler: a.handleHTTPStats},
 	}
 }
@@ -868,7 +872,7 @@ func (a *App) toolBillsCreate(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		return nil, err
 	}
 	emitBill(ctx, "bill.added", created)
-	_ = flushOutbox(ctx)
+	kickOutbox(ctx)
 	return map[string]any{"bill": created}, nil
 }
 
@@ -1077,7 +1081,7 @@ func (a *App) toolBillPaymentsRecord(ctx *sdk.AppCtx, args map[string]any) (any,
 	if err != nil {
 		return nil, err
 	}
-	_ = flushOutbox(ctx)
+	kickOutbox(ctx)
 	return map[string]any{"payment": pay, "bill": bill}, nil
 }
 
@@ -1776,7 +1780,7 @@ func (a *App) handleHTTPBillCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	emitBill(ctx, "bill.added", created)
-	_ = flushOutbox(ctx)
+	kickOutbox(ctx)
 	httpJSON(w, map[string]any{"bill": created})
 }
 
@@ -2249,7 +2253,7 @@ func (a *App) handleHTTPBillsCreateFromFile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	emitBill(ctx, "bill.added", created)
-	_ = flushOutbox(ctx)
+	kickOutbox(ctx)
 	if extracted != nil && len(fieldsFilled) > 0 {
 		if err := writeExtractedAudit(ctx.AppDB(), created.ID, ocrProvider, fieldsFilled, vendorVia, extracted.CostCents); err != nil {
 			ctx.Logger().Warn("audit write failed for ocr extraction", "err", err)
@@ -2460,7 +2464,7 @@ func (a *App) handleHTTPPaymentRecord(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = flushOutbox(ctx)
+	kickOutbox(ctx)
 	httpJSON(w, map[string]any{"payment": pay, "bill": bill})
 }
 

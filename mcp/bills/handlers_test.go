@@ -6,6 +6,7 @@ package main
 // guard on (vendor, vendor_invoice_number), and the W-9 gate.
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -22,7 +23,28 @@ func newTestCtx(t *testing.T, opts ...tk.Option) *sdk.AppCtx {
 	full := append([]tk.Option{tk.WithProjectID("test-proj")}, opts...)
 	ctx := tk.NewAppCtx(t, "apteva.yaml", full...)
 	globalCtx = ctx
+	recordOutbox(ctx)
 	return ctx
+}
+
+// recordOutbox delivers outbox events through the test emitter when the test
+// platform has no event bus, so tests that read emitted events still see
+// them.
+//
+// It also runs one delivery pass, as the SDK worker does at boot, which
+// creates the outbox table.
+func recordOutbox(ctx *sdk.AppCtx) {
+	_, _ = ctx.EventOutbox().DeliverPending(context.Background())
+	if ctx.EventBusAPI() != nil {
+		return
+	}
+	ctx.EventOutbox().SetPublisher(func(c context.Context, project, _, topic string, data json.RawMessage) error {
+		var payload map[string]any
+		if err := json.Unmarshal(data, &payload); err != nil {
+			return err
+		}
+		return ctx.EmitWithProjectAck(c, topic, project, payload)
+	})
 }
 
 func mustVendor(t *testing.T, ctx *sdk.AppCtx, email, name string) *Vendor {
