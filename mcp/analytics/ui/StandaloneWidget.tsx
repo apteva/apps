@@ -30,7 +30,8 @@ function WidgetContent(props: WidgetHostProps & {kind: "trend" | "ranking"}) {
   const [projects, setProjects] = useState<GlobalProject[]>([]);
   const api = `/api/apps/${encodeURIComponent(appName)}`;
   const [topic, setTopic] = useState(settingString(settings, "topic"));
-  const [filter, setFilter] = useState(settingString(settings, "filter_value"));
+  // A ranking has no combined view: "All" always tags rows by filter value.
+  const [filter, setFilter] = useState(() => { const v = settingString(settings, "filter_value"); return props.kind === "ranking" && v === EACH ? "" : v; });
   const [window, setWindow] = useState(settingString(settings, "window", "30d"));
   const [eventOptions, setEventOptions] = useState<Option[]>([]), [filterOptions, setFilterOptions] = useState<Option[]>([]);
   const [data, setData] = useState<Record<string, any> | null>(null), [error, setError] = useState("");
@@ -66,8 +67,10 @@ function WidgetContent(props: WidgetHostProps & {kind: "trend" | "ranking"}) {
     if (props.preview || !request) { setLoading(false); return; }
     // "All, by <filter>": one query per value, drawn as separate lines or
     // tagged ranking rows. Waits for the value list.
-    const split = filter === EACH && field && query.config ? splitConfigs(query.config, field, filterOptions.map(o => o.value)) : null;
-    if (split && !split.length) return;
+    const splitting = filter === EACH || (props.kind === "ranking" && filter === "");
+    const values = filterOptions.map(o => o.value);
+    // Without known values there is nothing to split by; query them combined.
+    const split = splitting && field && query.config && values.length ? splitConfigs(query.config, field, values) : null;
     const abort = new AbortController(); controller.current = abort;
     // Event-driven refreshes (the dashboard's shared SSE path) update the
     // existing result in place. Only the first request needs a loading view.
@@ -107,7 +110,7 @@ function WidgetContent(props: WidgetHostProps & {kind: "trend" | "ranking"}) {
     <nav className="flex flex-wrap gap-2 border-b border-border px-4 py-2" aria-label="Widget filters">
       {global && <Selector label="Project" value={selectedProject} options={projects.map(p => ({ value: p.id, label: p.name }))} onChange={setSelectedProject}/>}
       {settings.show_event_selector !== false && <Selector label="Event" value={topic} options={eventOptions} onChange={setTopic}/>}
-      {field && <Selector label={settingString(settings, "filter_label", "Filter")} value={filter} options={filterOptions} onChange={setFilter} each={filterOptions.length > 1 ? `All, by ${settingString(settings, "filter_label", "filter").toLowerCase()}` : undefined}/>}
+      {field && <Selector label={settingString(settings, "filter_label", "Filter")} value={filter} options={filterOptions} onChange={setFilter} each={props.kind === "trend" && filterOptions.length > 1 ? `All, by ${settingString(settings, "filter_label", "filter").toLowerCase()}` : undefined}/>}
       <Selector label="Window" value={window} options={WINDOW_OPTIONS} all={false} onChange={setWindow}/>
     </nav>
     <div className="flex min-h-0 flex-1 flex-col overflow-auto p-4">

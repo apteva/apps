@@ -20,7 +20,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: analytics
 display_name: Analytics
-version: 0.21.2
+version: 0.21.3
 description: |
   Generic event analytics for Apteva apps. Other apps call
   analytics_track to record typed events; analytics_query / count /
@@ -145,6 +145,10 @@ description: |
   legends, stats sit three to a row on a full-width All projects widget,
   charts skip empty leading months and label every month (year on the first
   and on January), and the widget leaves room at the bottom.
+
+  v0.21.3 drops "All, combined" from Ranking widgets: with a filter, "All"
+  lists every value's rows, each tagged with its value. Trend widgets keep
+  both choices.
 
   v0.21.2 gives Trend and Ranking widgets an "All, by <filter>" choice next to
   "All, combined": the trend draws one line per filter value and the ranking
@@ -541,7 +545,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: analytics/v0.21.2
+    ref: analytics/v0.21.3
     entry: mcp/analytics
   port: 8080
   health_check: /health
