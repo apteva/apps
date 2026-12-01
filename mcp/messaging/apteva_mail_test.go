@@ -179,8 +179,8 @@ func TestAptevaMailSendersAcceptOnlyTheAccountDomain(t *testing.T) {
 		t.Fatalf("sender=%+v", sender)
 	}
 	for _, tool := range f.toolsCalled() {
-		if tool != "get_domain" {
-			t.Fatalf("binding/sender setup called %s; only get_domain is allowed (no AWS or DNS)", tool)
+		if tool != "get_domain" && tool != "list_messages" {
+			t.Fatalf("binding/sender setup called %s; only get_domain and the read-only list_messages cursor probe are allowed (no AWS or DNS)", tool)
 		}
 	}
 	if err := app.refreshSendersFromProviders(ctx, "test-proj"); err != nil {
@@ -291,11 +291,8 @@ func TestAptevaMailSyncStartsAtNewestThenImportsOnce(t *testing.T) {
 	f := newFakeAptevaMail()
 	ctx := newAptevaMailCtx(t, f)
 	app := &App{}
-	if _, err := app.toolSendersCreate(ctx, map[string]any{"address": "demo.apteva.dev"}); err != nil {
-		t.Fatal(err)
-	}
 	old := f.receive("old@example.org", "hello@demo.apteva.dev", "Old", "<old@x>", "")
-	if err := app.syncAptevaMailboxes(ctx); err != nil { // first tick only places the cursor
+	if _, err := app.toolSendersCreate(ctx, map[string]any{"address": "demo.apteva.dev"}); err != nil { // places the cursor at the newest message
 		t.Fatal(err)
 	}
 	var cursor int
@@ -422,7 +419,7 @@ func TestAptevaMailSenderDeleteIsLocal(t *testing.T) {
 		t.Fatalf("identity not removed: %+v", ident)
 	}
 	for _, tool := range f.toolsCalled() {
-		if tool != "get_domain" {
+		if tool != "get_domain" && tool != "list_messages" {
 			t.Fatalf("delete called %s", tool)
 		}
 	}
@@ -468,5 +465,55 @@ func TestAptevaMailReplyFromRegisteredDomain(t *testing.T) {
 				t.Fatalf("reply-all mailed our own address %s in %s", address, field)
 			}
 		}
+	}
+}
+
+func TestAptevaMailRegistrationPlacesCursor(t *testing.T) {
+	f := newFakeAptevaMail()
+	ctx := newAptevaMailCtx(t, f)
+	app := &App{}
+	old := f.receive("old@example.org", "hello@demo.apteva.dev", "Old", "<old@x>", "")
+	if _, err := app.toolSendersCreate(ctx, map[string]any{"address": "demo.apteva.dev"}); err != nil {
+		t.Fatal(err)
+	}
+	var cursor int
+	if err := ctx.AppDB().QueryRow(`SELECT after_id FROM apteva_mail_sync_state WHERE project_id='test-proj' AND connection_id=?`, aptevaMailConn).Scan(&cursor); err != nil || cursor != old {
+		t.Fatalf("cursor=%d want %d err=%v", cursor, old, err)
+	}
+	// Mail arriving before the first sync tick is imported by that tick.
+	early := f.receive("person@gmail.com", "hello@demo.apteva.dev", "Early", "<early@x>", "")
+	if err := app.syncAptevaMailboxes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var subjects []string
+	rows, _ := ctx.AppDB().Query(`SELECT subject FROM messages WHERE direction='in'`)
+	for rows.Next() {
+		var s string
+		_ = rows.Scan(&s)
+		subjects = append(subjects, s)
+	}
+	rows.Close()
+	if len(subjects) != 1 || subjects[0] != "Early" {
+		t.Fatalf("imported=%v (want only the message after registration, id %d)", subjects, early)
+	}
+	// Registering another address keeps the existing cursor.
+	if _, err := app.toolSendersCreate(ctx, map[string]any{"address": "sales@demo.apteva.dev"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctx.AppDB().QueryRow(`SELECT after_id FROM apteva_mail_sync_state`).Scan(&cursor); err != nil || cursor != early {
+		t.Fatalf("cursor after second registration=%d want %d", cursor, early)
+	}
+}
+
+func TestAptevaMailRegistrationFailsWhenInboxUnreachable(t *testing.T) {
+	f := newFakeAptevaMail()
+	f.listErr = reply(503, map[string]any{"error": map[string]any{"code": "unavailable"}})
+	ctx := newAptevaMailCtx(t, f)
+	app := &App{}
+	if _, err := app.toolSendersCreate(ctx, map[string]any{"address": "demo.apteva.dev"}); err == nil || !strings.Contains(err.Error(), "cursor") {
+		t.Fatalf("err=%v", err)
+	}
+	if ident, _ := dbFindIdentity(ctx.AppDB(), "test-proj", "email_domain", "demo.apteva.dev"); ident != nil {
+		t.Fatal("domain registered without an inbox cursor")
 	}
 }

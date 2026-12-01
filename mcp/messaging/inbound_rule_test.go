@@ -27,7 +27,7 @@ func TestMergeReceiptRuleRecipient_AcceptsRealSESActionShape(t *testing.T) {
 		"update_receipt_rule":   {Success: true, Data: json.RawMessage(`{}`)},
 	}}
 	ctx := newTestCtx(t, plat)
-	if err := mergeReceiptRuleRecipient(ctx, 1, "apteva-default", "messaging-inbound-47", "newdomain.com", "unused", "unused"); err != nil {
+	if err := mergeReceiptRuleRecipient(ctx, 1, "apteva-default", "messaging-inbound-47", "newdomain.com", ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(plat.executeCalls) != 2 || plat.executeCalls[1].Tool != "update_receipt_rule" {

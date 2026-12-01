@@ -447,8 +447,8 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "senders_delete",
-			Description: "Remove a sending identity from the provider. Args: address (URI or bare email/domain). Future sends from this identity will fail.",
-			InputSchema: schemaObject(map[string]any{"address": map[string]any{"type": "string"}}, []string{"address"}),
+			Description: "Remove a sending identity from the provider. Args: address (URI or bare email/domain), keep_provider_identity? (remove it from this install only, leaving the SES identity, e.g. when another install takes the domain over). For an SES domain it also leaves this install's inbound receipt rule. Future sends from this identity will fail.",
+			InputSchema: schemaObject(map[string]any{"address": map[string]any{"type": "string"}, "keep_provider_identity": map[string]any{"type": "boolean"}}, []string{"address"}),
 			Handler:     a.toolSendersDelete,
 		},
 		{
@@ -461,7 +461,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			Name: "senders_create",
 			Description: "Register a sender with a bound SES or Gmail email connection, or Twilio phone connection. Gmail adopts verified send-as aliases; SES also supports domains and inbound bootstrap. " +
 				"SES mailboxes use verify_email; SES domains use DKIM/SPF/DMARC and optional inbound bootstrap. Gmail addresses must already be verified send-as aliases. SMS numbers adopt a selected Twilio or Telnyx connection; WhatsApp retains the legacy Twilio binding. receive_only disables sending and automatic routing while keeping the inbox active. " +
-				"Args: address (required), channel? (email|sms|whatsapp), connection_id? (bound email account), inbound? (SES), publish_dns? (SES), spf?, dmarc?, mail_from?, mail_from_sub?, region?, bucket_name?, topic_name?, rule_set_name?, rule_name?, display_name?, set_default?. " +
+				"Args: address (required), channel? (email|sms|whatsapp), connection_id? (bound email account), inbound? (SES), publish_dns? (SES), spf?, dmarc?, mail_from?, mail_from_sub?, region?, bucket_name?, topic_name?, rule_set_name?, rule_name?, inbound_recipient? (what the receipt rule matches: the domain, or a parent suffix like .apteva.dev so one rule covers every subdomain), display_name?, set_default?. " +
 				"Idempotent. Writes a row in the local senders table. Returns {address, kind, dkim_tokens?, dns_records?, inbound:{bootstrapped, …}, steps[]}.",
 			InputSchema: schemaObject(map[string]any{
 				"receive_only":         map[string]any{"type": "boolean", "description": "Disable outbound sends and automatic inbound routing for this number; refresh preserves the setting."},
@@ -478,6 +478,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"mail_from_sub":        map[string]any{"type": "string"},
 				"region":               map[string]any{"type": "string"},
 				"bucket_name":          map[string]any{"type": "string"},
+				"inbound_recipient":    map[string]any{"type": "string", "description": "Receipt rule recipient: the domain (default) or a parent suffix such as .apteva.dev."},
 				"topic_name":           map[string]any{"type": "string"},
 				"rule_set_name":        map[string]any{"type": "string"},
 				"rule_name":            map[string]any{"type": "string"},
@@ -2935,7 +2936,7 @@ func (a *App) toolSendersGet(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 			} else {
 				_ = a.refreshOneSESIdentity(ctx, pid, raw)
 			}
-			if ident, _ := dbFindIdentity(ctx.AppDB(), pid, "email_domain", raw); ident != nil {
+			if ident, _ := dbFindIdentity(ctx.AppDB(), pid, "email_domain", raw); ident != nil && ident.DeletedAt == nil {
 				return identityRowToMap(ident), nil
 			}
 		}
@@ -3119,14 +3120,29 @@ func (a *App) toolSendersDelete(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	var anchor *identityRow
-	if local == nil && channel == channelEmail {
+	keepProvider := boolArg(args, "keep_provider_identity", false)
+	var anchor, retired *identityRow
+	// A domain has both a senders row and its identities row; look the
+	// identity up either way so both are retired together.
+	if channel == channelEmail && (local == nil || !strings.Contains(addr, "@")) {
 		anchor, err = dbFindIdentity(ctx.AppDB(), pid, "email_domain", addr)
 		if err != nil {
 			return nil, err
 		}
+		if anchor != nil && anchor.DeletedAt != nil {
+			retired, anchor = anchor, nil
+		}
 	}
-	if (local == nil || local.DeletedAt != nil) && (anchor == nil || anchor.DeletedAt != nil) {
+	if (local == nil || local.DeletedAt != nil) && anchor == nil {
+		// Deleted before 0.20.0, which left the domain in the receipt
+		// rule: take it out now.
+		if retired != nil && (retired.Provider == "" || retired.Provider == "aws-ses") {
+			if connID, _, err := emailProviderConn(ctx); err == nil {
+				if err := removeInboundRuleRecipient(ctx, connID, retired, addr); err != nil {
+					return nil, err
+				}
+			}
+		}
 		return map[string]any{"deleted": true, "address": addr, "already_absent": true}, nil
 	}
 	if anchor != nil {
@@ -3194,7 +3210,14 @@ func (a *App) toolSendersDelete(ctx *sdk.AppCtx, args map[string]any) (any, erro
 		// suffix walk.
 		// An inherited mailbox never owned a standalone SES identity, even
 		// when its parent is no longer verified or available.
-		skipUpstream := local != nil && local.Kind == "email_mailbox" && local.ParentIdentityID != nil
+		skipUpstream := keepProvider || (local != nil && local.Kind == "email_mailbox" && local.ParentIdentityID != nil)
+		if anchor != nil && owners == 0 {
+			// Stop receiving for the domain: drop its exact entry from this
+			// install's receipt rule. A parent suffix entry stays.
+			if err := removeInboundRuleRecipient(ctx, connID, anchor, addr); err != nil {
+				return nil, err
+			}
+		}
 		if !skipUpstream && owners == 0 {
 			res, err := ctx.PlatformAPI().ExecuteIntegrationTool(connID, "delete_identity", map[string]any{
 				"EmailIdentity": raw,
@@ -3257,7 +3280,51 @@ func (a *App) toolSendersDelete(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	if err := dbSoftDeleteSender(ctx.AppDB(), pid, channel, addr); err != nil {
 		return nil, fmt.Errorf("soft delete: %w", err)
 	}
-	return map[string]any{"deleted": true, "address": addr, "channel": channel}, nil
+	return map[string]any{"deleted": true, "address": addr, "channel": channel, "provider_identity_kept": keepProvider}, nil
+}
+
+// removeInboundRuleRecipient drops domain from the receipt rule recorded in
+// the identity's inbound config. A rule or recipient that is already gone is
+// fine; a rule that can't be read is an error, so nothing is overwritten blind.
+func removeInboundRuleRecipient(ctx *sdk.AppCtx, connID int64, identity *identityRow, domain string) error {
+	if identity == nil || !identity.InboundBootstrapped || identity.InboundConfig == "" {
+		return nil
+	}
+	var cfg struct {
+		RuleSetName string `json:"rule_set_name"`
+		RuleName    string `json:"rule_name"`
+	}
+	if err := json.Unmarshal([]byte(identity.InboundConfig), &cfg); err != nil || cfg.RuleSetName == "" || cfg.RuleName == "" {
+		return nil
+	}
+	rule, err := readReceiptRule(ctx, connID, cfg.RuleSetName, cfg.RuleName)
+	if err != nil {
+		if strings.Contains(err.Error(), "RuleDoesNotExist") || strings.Contains(err.Error(), "does not exist") {
+			return nil
+		}
+		return fmt.Errorf("read receipt rule %s: %w", cfg.RuleName, err)
+	}
+	recipients, err := receiptRecipients(rule["Recipients"])
+	if err != nil {
+		return err
+	}
+	next, changed := removeRuleRecipient(recipients, domain)
+	if !changed {
+		return nil
+	}
+	if len(next) == 0 {
+		// An empty list would make the rule match every recipient.
+		res, err := ctx.PlatformAPI().ExecuteIntegrationTool(connID, "delete_receipt_rule", map[string]any{"RuleSetName": cfg.RuleSetName, "RuleName": cfg.RuleName})
+		if err != nil {
+			return err
+		}
+		if res == nil || !res.Success {
+			return fmt.Errorf("delete receipt rule: %s", truncateResData(res))
+		}
+		return nil
+	}
+	rule["Recipients"] = next
+	return updateReceiptRule(ctx, connID, cfg.RuleSetName, rule)
 }
 
 // dkimCNAMERecords formats SES's three DKIM tokens as ready-to-paste

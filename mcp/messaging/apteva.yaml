@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: messaging
 display_name: Messaging
-version: 0.19.0
+version: 0.20.0
 description: |
   Multi-provider SMS through Twilio and Telnyx with account-pinned numbers,
   verified durable inbound webhooks, delivery tracking and receive-only mode.
@@ -32,6 +32,13 @@ description: |
   delivery state, maintains a per-channel suppression list from
   bounces and complaints, and routes inbound mail/SMS/WhatsApp to
   other app tools via a small pattern table.
+
+  One SES receiving rule can serve many domains: senders_create takes
+  inbound_recipient, the domain or a parent suffix such as .apteva.dev, and a
+  domain the rule already covers leaves the rule untouched. senders_delete
+  takes an SES domain out of the rule and retires its identity;
+  keep_provider_identity removes it from this install only, so another
+  install can take the domain over.
 
   Send with an explicit channel (email, sms, or whatsapp). Addresses
   accept plain mailbox/E.164 values and compatible URI prefixes.
@@ -223,7 +230,7 @@ runtime:
   startup_timeout_seconds: 600
   source:
     repo: github.com/apteva/apps
-    ref: messaging/v0.19.0
+    ref: messaging/v0.20.0
     entry: mcp/messaging
   port: 8080
   health_check: /health

@@ -2929,7 +2929,7 @@ func TestSendersCreate_Domain_AlreadyExists_MergesRecipients(t *testing.T) {
 		"describe_receipt_rule": {Success: true, Data: json.RawMessage(`{"DescribeReceiptRuleResponse":{"DescribeReceiptRuleResult":{"Rule":{"Name":"messaging-inbound-47","Recipients":{"member":"schwartzindustries.com"},"Enabled":true,"ScanEnabled":true,"TlsPolicy":"Require","Actions":{"member":{"S3Action":{"BucketName":"existing-bucket","ObjectKeyPrefix":"mail/"}}}}}}}`)},
 	}}
 	ctx := newTestCtx(t, plat)
-	if err := mergeReceiptRuleRecipient(ctx, 1, "existing-set", "messaging-inbound-47", "hypnofans.com", "unused", "unused"); err != nil {
+	if err := mergeReceiptRuleRecipient(ctx, 1, "existing-set", "messaging-inbound-47", "hypnofans.com", ""); err != nil {
 		t.Fatal(err)
 	}
 	if len(plat.executeCalls) != 2 || plat.executeCalls[0].Tool != "describe_receipt_rule" || plat.executeCalls[1].Tool != "update_receipt_rule" {
