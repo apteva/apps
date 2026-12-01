@@ -166,10 +166,13 @@ func storageIDs(list []MediaEntry) []int64 {
 	return out
 }
 
-var storageContentPath = regexp.MustCompile(`/api/apps/storage/files/(\d+)/content`)
+// Storage serves a file at a private route (session or key, ?project_id=) and,
+// when the file is public, at /public/files/<id>/content/<name>.
+var storageContentPath = regexp.MustCompile(`/api/apps/storage/(?:public/)?files/(\d+)/content`)
 
-// storageIDFromURL reads a Storage content link of this project. Prod agents
-// pasted these into attachments before media existed.
+// storageIDFromURL reads a Storage content link, private or public. Prod agents
+// pasted these into attachments before media existed. A private link naming
+// another project is not this project's file.
 func storageIDFromURL(link, pid string) int64 {
 	u, e := url.Parse(link)
 	if e != nil {
@@ -496,6 +499,35 @@ func storageAttachments(i ItemData, pid string) map[string]int64 {
 	return out
 }
 
+// convertibleLinks counts the Storage links cleanup would move into media.
+// With Storage bound it asks Storage, so a link to another project's file is
+// not reported again after every pass; unbound, every Storage link counts.
+func convertibleLinks(ctx *sdk.AppCtx, i ItemData, pid string) (int, error) {
+	links := storageAttachments(i, pid)
+	if len(links) == 0 || !storageBound(ctx) {
+		return len(links), nil
+	}
+	n := 0
+	seen := map[int64]bool{}
+	for _, m := range i.Media {
+		seen[m.StorageFileID] = true
+	}
+	for _, id := range links {
+		if seen[id] {
+			n++ // already in media: the link is only dropped
+			continue
+		}
+		_, found, e := lookupStorageFile(ctx, pid, id)
+		if e != nil {
+			return 0, e
+		}
+		if found {
+			n++
+		}
+	}
+	return n, nil
+}
+
 // convertAttachments moves an item's Storage links from attachments into
 // media. No reviewed content changes, so approval stays. Callers hold a.writes.
 func (a *App) convertAttachments(ctx *sdk.AppCtx, pid string, itemID int64) error {
@@ -513,8 +545,10 @@ func (a *App) convertAttachments(ctx *sdk.AppCtx, pid string, itemID int64) erro
 	for _, m := range media {
 		have[m.StorageFileID] = true
 	}
+	if !storageBound(ctx) {
+		return nil
+	}
 	kept := []string{}
-	bound := storageBound(ctx)
 	for _, link := range i.Attachments {
 		id, ok := links[link]
 		if !ok || len(media) >= maxItemMedia {
@@ -524,18 +558,17 @@ func (a *App) convertAttachments(ctx *sdk.AppCtx, pid string, itemID int64) erro
 		if have[id] {
 			continue
 		}
-		have[id] = true
-		entry := MediaEntry{StorageFileID: id, Role: "asset"}
-		if bound {
-			f, found, e := lookupStorageFile(ctx, pid, id)
-			if e != nil {
-				return e
-			}
-			entry.Missing = !found
-			if found {
-				entry.Name, entry.Mime, entry.Size = f.Name, f.ContentType, f.SizeBytes
-			}
+		f, found, e := lookupStorageFile(ctx, pid, id)
+		if e != nil {
+			return e
 		}
+		// A public link can point at another project's file; it stays a link.
+		if !found {
+			kept = append(kept, link)
+			continue
+		}
+		have[id] = true
+		entry := MediaEntry{StorageFileID: id, Role: "asset", Name: f.Name, Mime: f.ContentType, Size: f.SizeBytes}
 		entry.Kind = kindFor(entry.Mime, "", entry.Name)
 		media = append(media, entry)
 	}
