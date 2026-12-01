@@ -8,7 +8,7 @@ of money in.
 
 Event history for the two money topics, so a reader such as Analytics can
 fill in what happened before it subscribed, and money events moved to the
-app-sdk event outbox.
+app-sdk event outbox. Requires Apteva 0.100.36 or later.
 
 - **`bill.payment_recorded` and `bill.adjusted` are marked `history: true`.**
   Bills implements `EventHistory`. Payments come from positive

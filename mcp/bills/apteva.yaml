@@ -31,7 +31,7 @@ icon_style: monochrome
 tags: [bills, vendors, accounts-payable, finance]
 
 scopes: [project, global]
-min_apteva_version: "0.10.0"
+min_apteva_version: "0.100.36"
 
 requires:
   permissions:
