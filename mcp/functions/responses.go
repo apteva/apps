@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
+	"strings"
 )
 
 // Response storage policy for invocation records. The caller always gets
@@ -102,4 +105,37 @@ func redactTokens(s string) string {
 	})
 	s = authSchemeRE.ReplaceAllString(s, "$1 [redacted]")
 	return tokenShapeRE.ReplaceAllString(s, "[redacted]")
+}
+
+// invokeFailureErrorCap bounds the handler-provided error text that
+// fail_on_error puts in a tool error, which callers may store.
+const invokeFailureErrorCap = 512
+
+// invokeFailure is the tool error returned by functions_invoke with
+// fail_on_error for any finished run whose status is not ok. It never
+// includes stderr; the handler's error text is token-filtered and capped.
+// The invocation id leads to the full record (functions_logs).
+func invokeFailure(name string, res *invokeResult) error {
+	msg := fmt.Sprintf("function %s failed: status %s, invocation %d", name, res.Status, res.InvocationID)
+	if detail := strings.TrimSpace(redactTokens(res.Error)); detail != "" {
+		if len(detail) > invokeFailureErrorCap {
+			detail = strings.ToValidUTF8(detail[:invokeFailureErrorCap], "") + "…"
+		}
+		msg += ", " + detail
+	}
+	return errors.New(msg)
+}
+
+// parseResponseJSON returns the handler's response as a JSON value when it
+// is valid JSON.
+func parseResponseJSON(response string) (any, bool) {
+	trimmed := strings.TrimSpace(response)
+	if trimmed == "" || !json.Valid([]byte(trimmed)) {
+		return nil, false
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return nil, false
+	}
+	return v, true
 }

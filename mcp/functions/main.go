@@ -1,4 +1,4 @@
-// Functions v1.24.0 — Lambda-style serverless functions.
+// Functions v1.25.0 — Lambda-style serverless functions.
 //
 // A function is an immutable, built version (functions_deploy) served
 // by a pool of warm worker processes (pool.go / worker.go). The
@@ -219,13 +219,15 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "functions_invoke",
-			Description: "Synchronously invoke a function. Args: id (or name), event (any JSON; passed to the handler), stage? (run that stage's version with its vars/access/limits; unknown or paused stage is an error) or version? (run that ready version with the function's settings). Neither runs the active version.",
+			Description: "Synchronously invoke a function. Args: id (or name), event (any JSON; passed to the handler), stage? (run that stage's version with its vars/access/limits; unknown or paused stage is an error) or version? (run that ready version with the function's settings). Neither runs the active version. Returns status (ok, error, timeout, canceled, upstream_timeout) and response (the handler's output as a string). fail_on_error? makes any status other than ok a tool error; parse_response? adds response_json, the parsed value when response is JSON.",
 			InputSchema: schemaObject(map[string]any{
-				"id":      map[string]any{"type": "integer"},
-				"name":    map[string]any{"type": "string"},
-				"event":   map[string]any{"description": "JSON payload passed to the handler as its first argument."},
-				"stage":   map[string]any{"type": "string", "description": "Stage name. Mutually exclusive with version."},
-				"version": map[string]any{"type": "integer", "description": "Version number. Mutually exclusive with stage."},
+				"id":             map[string]any{"type": "integer"},
+				"name":           map[string]any{"type": "string"},
+				"event":          map[string]any{"description": "JSON payload passed to the handler as its first argument."},
+				"stage":          map[string]any{"type": "string", "description": "Stage name. Mutually exclusive with version."},
+				"version":        map[string]any{"type": "integer", "description": "Version number. Mutually exclusive with stage."},
+				"fail_on_error":  map[string]any{"type": "boolean", "description": "Return a tool error when the run fails or times out (any status other than ok), so callers that only check for errors (fulfillment actions, scheduled jobs) see the failure. The error names the status and invocation id, never console output. Default false."},
+				"parse_response": map[string]any{"type": "boolean", "description": "Also return response_json, the handler's response parsed as JSON (omitted when it is not JSON), so callers can read fields such as response_json.addon. Default false; it doubles the result size."},
 			}, nil),
 			HandlerCtx: a.toolInvokeContext,
 		},

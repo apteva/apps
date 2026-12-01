@@ -1174,6 +1174,15 @@ func (a *App) toolInvokeContext(parent context.Context, ctx *sdk.AppCtx, args ma
 	if fn.stage != "" {
 		out["stage"] = fn.stage
 	}
+	if args["parse_response"] == true {
+		if parsed, ok := parseResponseJSON(res.Response); ok {
+			out["response_json"] = parsed
+		}
+	}
+	if args["fail_on_error"] == true && res.Status != "ok" {
+		// The invocation is recorded as usual; the caller sees a tool error.
+		return nil, invokeFailure(fn.Name, res)
+	}
 	return out, nil
 }
 
