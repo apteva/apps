@@ -279,7 +279,6 @@ const css = `
 .ec-widget .ec-row:has(.ec-date):has(.ec-thumb){grid-template-columns:3px 2.4rem 40px minmax(0,1fr)}
 .ec-widget .ec-date{display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.1;color:var(--color-text-muted,#999)}
 .ec-widget .ec-date-wd,.ec-widget .ec-date-mo{font-size:9px;text-transform:uppercase;letter-spacing:.04em}
-.ec-widget .ec-date.repeat{opacity:.45}
 .ec-widget .ec-date-day{font-size:16px;font-weight:700;color:var(--color-text,#eceef2);font-variant-numeric:tabular-nums}
 .ec-widget .ec-thumb{display:block;width:40px;height:40px;border-radius:5px;object-fit:cover;align-self:center;background:var(--color-bg-hover,#1e1e1e)}
 .ec-widget .ec-thumb.empty{display:flex;align-items:center;justify-content:center;--ec-brand:var(--color-text-muted,#999);color:var(--ec-brand);background:color-mix(in srgb,var(--ec-brand) 14%,transparent);border:1px solid color-mix(in srgb,var(--ec-brand) 28%,transparent);opacity:.85}
@@ -727,9 +726,8 @@ function Agenda({
     <div aria-busy={loading}>
       {entries.length ? (
         <div className="ec-list">
-          {entries.slice(first, last).map((e, n, page) => (
-            <AgendaEntry key={entryKey(e)} brands={brands} event={e} date={eventDay(e)} thumbs
-              repeat={n > 0 && eventDay(page[n - 1]) === eventDay(e)} />
+          {entries.slice(first, last).map((e) => (
+            <AgendaEntry key={entryKey(e)} brands={brands} event={e} date={eventDay(e)} thumbs />
           ))}
         </div>
       ) : (
@@ -751,12 +749,11 @@ function Agenda({
 const agendaDate = (date: string) =>
   new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
 
-// A calendar-leaf date: weekday, day number, month. Every row shows it; later
-// entries of the same day show it muted, so a busy day still reads as a group.
-function DateBlock({ date, repeat }: { date: string; repeat?: boolean }) {
+// A calendar-leaf date: weekday, day number, month. Every row shows it.
+function DateBlock({ date }: { date: string }) {
   const d = new Date(`${date}T12:00:00`);
   return (
-    <time className={`ec-date ${repeat ? "repeat" : ""}`} dateTime={date} title={agendaDate(date)}>
+    <time className="ec-date" dateTime={date} title={agendaDate(date)}>
       <span className="ec-date-wd">{d.toLocaleDateString(undefined, { weekday: "short" })}</span>
       <span className="ec-date-day">{d.getDate()}</span>
       <span className="ec-date-mo">{d.toLocaleDateString(undefined, { month: "short" })}</span>
@@ -764,7 +761,7 @@ function DateBlock({ date, repeat }: { date: string; repeat?: boolean }) {
   );
 }
 
-function AgendaEntry({ brands, event: e, date, thumbs, repeat }: { brands: Brand[]; event: CalendarEvent; date?: string; thumbs?: boolean; repeat?: boolean }) {
+function AgendaEntry({ brands, event: e, date, thumbs }: { brands: Brand[]; event: CalendarEvent; date?: string; thumbs?: boolean }) {
   return (
     <a
       className="ec-row"
@@ -776,7 +773,7 @@ function AgendaEntry({ brands, event: e, date, thumbs, repeat }: { brands: Brand
         className={`ec-mark ${entryClass(e)}`}
         style={{ background: brandColor(brands, e.brand_id) || undefined }}
       />
-      {date && <DateBlock date={date} repeat={repeat} />}
+      {date && <DateBlock date={date} />}
       <CoverThumb cover={e.cover} placeholder={thumbs} format={e.format} color={brandColor(brands, e.brand_id)} />
       <span className="ec-row-content">
         <span className={`ec-title ${e.part_of ? "follow-up" : ""}`}>{e.title || "Untitled"}</span>
