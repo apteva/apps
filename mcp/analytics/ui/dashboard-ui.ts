@@ -470,7 +470,7 @@ export function globalMetricWidget(spec: GlobalMetricSpec, s: GlobalWidgetSettin
 // "+12% vs last month". Empty when there is nothing to compare.
 export function comparisonText(comparison: Record<string, any> | undefined): string {
   if (!comparison) return "";
-  const against: Record<string, string> = { this_month: "last month", last_month: "the month before", this_week: "last week", last_week: "the week before" };
+  const against: Record<string, string> = { this_month: "the same days last month", last_month: "the month before", this_week: "the same days last week", last_week: "the week before" };
   const w = String(comparison.window ?? "");
   const label = against[w] || (/^\d+(mo|d|h)$/.test(w) ? `the ${windowLabel(w).toLowerCase().replace(/^last /, "")} before` : "the previous period");
   const pct = Number(comparison.change_percent);

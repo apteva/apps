@@ -183,7 +183,8 @@ description: |
   template loads each topic's history when "Load past events" is ticked.
   Events already captured count once. Event dates also accept a space
   instead of the T, short offsets such as "+00", and no offset (read in
-  the spec's timezone). Needs a server with event history.
+  the spec's timezone). Needs a server with event history. "This month"
+  stats now say they compare with "the same days last month".
 
   v0.20.5 names the period picker's default by what the widget shows
   ("This month · 12-month chart") instead of "Each widget's period", and

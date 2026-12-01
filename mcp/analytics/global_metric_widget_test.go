@@ -28,10 +28,10 @@ func globalMoneyFixture(t *testing.T) (string, string) {
 		project, app, topic, day string
 		cents                    int
 	}{
-		{"p1", "shop", "sale.settled", day(last, 10), 10000},
+		{"p1", "shop", "sale.settled", day(last, 1), 10000},
 		{"p1", "shop", "sale.settled", day(this, 1), 20000},
 		{"p1", "vendor", "invoice.paid", day(this, 1), 5000},
-		{"p2", "shop", "sale.settled", day(last, 11), 4000},
+		{"p2", "shop", "sale.settled", day(last, 1), 4000},
 		{"p2", "shop", "sale.settled", day(this, 1), 3000},
 		{"p2", "shop", "sale.refunded", day(this, 1), -1000},
 		{"hidden", "shop", "sale.settled", day(this, 1), 999900},

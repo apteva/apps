@@ -34,9 +34,9 @@ describe("All projects metric entries", () => {
   });
 
   test("comparison text names the period", () => {
-    expect(comparisonText({ window: "this_month", change_percent: 12.4, previous_value: 10 })).toBe("+12% vs last month");
+    expect(comparisonText({ window: "this_month", change_percent: 12.4, previous_value: 10 })).toBe("+12% vs the same days last month");
     expect(comparisonText({ window: "custom", change_percent: -3 })).toBe("-3% vs the previous period");
-    expect(comparisonText({ window: "this_month", previous_value: 0 })).toBe("nothing in last month");
+    expect(comparisonText({ window: "this_month", previous_value: 0 })).toBe("nothing in the same days last month");
     expect(comparisonText(undefined)).toBe("");
   });
 });
