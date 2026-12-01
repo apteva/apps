@@ -607,6 +607,10 @@ func upsertEventSpec(db sqlDatabase, spec EventSpec, replaceProperties bool) (*E
 			}
 		}
 	}
+	spec.ID = id
+	if _, err := keyStoredEventsTx(tx, spec); err != nil {
+		return nil, fmt.Errorf("key stored events: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}

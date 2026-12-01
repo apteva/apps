@@ -175,3 +175,40 @@ func TestParseEventTimeReadsCommonShapes(t *testing.T) {
 		t.Error("ambiguous day/month should not parse")
 	}
 }
+
+// Events captured before a topic had its spec get the spec's key when the
+// spec is saved, so loading history afterwards counts each event once.
+func TestEventsStoredBeforeTheSpecCountOnce(t *testing.T) {
+	ctx := tk.NewAppCtx(t, "apteva.yaml", tk.WithProjectID("p1"))
+	db := ctx.AppDB()
+	withCaptureConfig(t, captureConfig{}, map[string]captureConfig{})
+	live := func(props string) {
+		t.Helper()
+		if _, err := insertEvent(db, EventInsert{TS: time.Now().UnixMilli(), App: "shop", Topic: "sale.settled", ProjectID: "p1", InstallID: 7, Source: "bus", Props: props}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// e1 arrived twice before the spec (a redelivery); e9 has no entry_id.
+	live(`{"entry_id":"e1","amount_cents":1000,"currency":"EUR","paid_on":"2026-05-02"}`)
+	live(`{"entry_id":"e1","amount_cents":1000,"currency":"EUR","paid_on":"2026-05-02"}`)
+	live(`{"amount_cents":5,"currency":"EUR","paid_on":"2026-05-03"}`)
+	if _, err := applyFlowTemplate(db, "p1", shopVendorTemplate()); err != nil {
+		t.Fatal(err)
+	}
+	if n := scalarInt(t, db, `SELECT COUNT(*) FROM events WHERE topic='sale.settled'`); n != 2 {
+		t.Fatalf("after the spec: %d rows, want 2 (e1 once, e9 kept)", n)
+	}
+	fake := &fakeHistory{pages: map[string]sdk.EventHistoryPage{"": {Events: []sdk.HistoricalEvent{saleEvent("e1", "2026-05-02", 1000), saleEvent("e2", "2026-05-04", 300)}}}}
+	if _, err := startHistoryLoad(db, "p1", "shop", "sale.settled", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := runHistoryLoads(context.Background(), db, fake); err != nil {
+		t.Fatal(err)
+	}
+	if n := scalarInt(t, db, `SELECT COUNT(*) FROM events WHERE topic='sale.settled'`); n != 3 {
+		t.Fatalf("after history: %d rows, want 3 (e1, e2, e9)", n)
+	}
+	if n := scalarInt(t, db, `SELECT COUNT(*) FROM events WHERE topic='sale.settled' AND upsert_key IS NULL`); n != 1 {
+		t.Fatalf("unkeyed rows = %d, want only e9", n)
+	}
+}
