@@ -537,6 +537,9 @@ type cleanupReport struct {
 	// media entries (0.8.0). Other links stay in attachments.
 	MediaConverted []int64 `json:"media_converted"`
 	MediaLinks     int     `json:"media_links"`
+	// MediaNeedsStorage says the conversion waits for Storage to be bound;
+	// apply leaves those links in attachments until then.
+	MediaNeedsStorage bool `json:"media_needs_storage,omitempty"`
 }
 
 func (a *App) cleanup(ctx *sdk.AppCtx, pid string, apply bool) (cleanupReport, error) {
@@ -601,7 +604,12 @@ func (a *App) cleanup(ctx *sdk.AppCtx, pid string, apply bool) (cleanupReport, e
 			rows.Close()
 			return report, e
 		}
-		if n := len(storageAttachments(i, pid)); n > 0 {
+		n, e := convertibleLinks(ctx, i, pid)
+		if e != nil {
+			rows.Close()
+			return report, e
+		}
+		if n > 0 {
 			report.MediaConverted = append(report.MediaConverted, id)
 			report.MediaLinks += n
 		}
@@ -613,6 +621,7 @@ func (a *App) cleanup(ctx *sdk.AppCtx, pid string, apply bool) (cleanupReport, e
 	}
 	e = rows.Err()
 	rows.Close()
+	report.MediaNeedsStorage = len(report.MediaConverted) > 0 && !storageBound(ctx)
 	if e != nil || !apply {
 		return report, e
 	}

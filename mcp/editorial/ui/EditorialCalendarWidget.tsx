@@ -22,6 +22,7 @@ export type CalendarChannel = {
 
 // A media entry as the calendar carries it: a Storage file or a link.
 export type CalendarCover = {
+  from_attachments?: boolean;
   storage_file_id?: number;
   url?: string;
   kind?: string;
@@ -36,6 +37,7 @@ const ProjectContext = createContext("");
 // Storage files are served by Storage's content route under the viewer's session.
 export const coverSrc = (cover: CalendarCover | undefined, projectId: string): string => {
   if (!cover || cover.kind !== "image") return "";
+  if (cover.from_attachments && cover.url) return cover.url;
   if (cover.storage_file_id) {
     if (!projectId) return "";
     return `/api/apps/storage/files/${cover.storage_file_id}/content?project_id=${encodeURIComponent(projectId)}`;

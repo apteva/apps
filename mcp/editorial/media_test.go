@@ -195,8 +195,11 @@ func TestAttachmentsPresentAsMediaAndCleanupConverts(t *testing.T) {
 		"https://agents.example/api/apps/storage/files/11/content?project_id=alpha",
 		"https://agents.example/api/apps/storage/files/40/content?project_id=other",
 		"https://example.com/brief.pdf",
+		"https://agents.example/api/apps/storage/public/files/12/content/teaser.mp4",
+		"https://agents.example/api/apps/storage/public/files/41/content/elsewhere.png",
 	}})
-	if len(post.Media) != 3 || post.Media[0].StorageFileID != 11 || !post.Media[0].FromAttachments || post.Media[1].StorageFileID != 0 || post.Media[2].Kind != "document" {
+	if len(post.Media) != 5 || post.Media[0].StorageFileID != 11 || !post.Media[0].FromAttachments || post.Media[1].StorageFileID != 0 || post.Media[2].Kind != "document" ||
+		post.Media[3].StorageFileID != 12 || post.Media[3].Kind != "video" || post.Media[4].Kind != "image" || post.Media[4].URL == "" {
 		t.Fatalf("attachments not presented as media: %+v", post.Media)
 	}
 	// Writing back what was read must not store attachment entries twice.
@@ -213,7 +216,7 @@ func TestAttachmentsPresentAsMediaAndCleanupConverts(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if len(report.MediaConverted) != 1 || report.MediaLinks != 1 {
+	if len(report.MediaConverted) != 1 || report.MediaLinks != 3 || !report.MediaNeedsStorage {
 		t.Fatalf("unexpected media report %+v", report)
 	}
 	p.bindings["storage"] = float64(9)
@@ -225,7 +228,8 @@ func TestAttachmentsPresentAsMediaAndCleanupConverts(t *testing.T) {
 		t.Fatal(e)
 	}
 	stored, _ = readItem(c.AppDB(), "alpha", post.ID)
-	if len(stored.Media) != 1 || stored.Media[0].Name != "cover.png" || len(stored.Attachments) != 2 || stored.Approval != "approved" {
+	// Files Storage finds here become media; the other project's public file stays a link.
+	if len(stored.Media) != 2 || stored.Media[0].Name != "cover.png" || stored.Media[1].Name != "teaser.mp4" || len(stored.Attachments) != 3 || stored.Approval != "approved" {
 		t.Fatalf("cleanup did not convert cleanly: %+v", stored.ItemData)
 	}
 	if report, _ = a.cleanup(c, "alpha", false); len(report.MediaConverted) != 0 {

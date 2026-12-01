@@ -148,7 +148,10 @@ export function MediaThumb({ entry, className = "" }: { entry: MediaEntry; class
   const { projectId } = useMediaScope();
   const [broken, setBroken] = useState(false);
   const kind = mediaKind(entry);
-  const src = entry.storage_file_id ? storagePreview(entry.storage_file_id, projectId) : entry.url || "";
+  // An entry read from an attachment link keeps that link, which already works
+  // (public Storage links need no session, and may name another project's file).
+  const src = entry.from_attachments && entry.url ? entry.url
+    : entry.storage_file_id ? storagePreview(entry.storage_file_id, projectId) : entry.url || "";
   const host = entry.url ? embedHost(entry.url) : "";
   let body;
   if (entry.missing) body = <span className="ed-thumb-note">File no longer in Storage</span>;
