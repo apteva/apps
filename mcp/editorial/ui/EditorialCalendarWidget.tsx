@@ -51,11 +51,40 @@ const MediaIcon = () => (
   </svg>
 );
 
-function CoverThumb({ cover }: { cover?: CalendarCover }) {
+// Placeholder icons by format, for posts with no image yet.
+const formatIcon = (format: string) => {
+  switch (format) {
+    case "video":
+      return <path d="M3 4.5h7v7H3zM10 7l3.5-2v6L10 9" />;
+    case "podcast":
+      return <path d="M8 2.5a2 2 0 0 1 2 2V8a2 2 0 0 1-4 0V4.5a2 2 0 0 1 2-2zM4.5 7.5a3.5 3.5 0 0 0 7 0M8 11v2.5" />;
+    case "newsletter":
+      return <path d="M2.5 4h11v8h-11zM2.5 4.5 8 9l5.5-4.5" />;
+    case "social_post":
+      return <path d="M3 3.5h10v7H7l-3 2.5v-2.5H3z" />;
+    case "article":
+    case "brief":
+    case "refresh":
+      return <path d="M4 2.5h8v11H4zM6 5.5h4M6 8h4M6 10.5h2.5" />;
+    case "campaign":
+      return <path d="M3 6.5h2.5l5-3v9l-5-3H3zM5.5 9.5l1 3" />;
+    default:
+      return <path d="M2.5 3.5h11v9h-11zM2.5 11l3.5-3.5 2.5 2.5 2-2 3 3" />;
+  }
+};
+
+function CoverThumb({ cover, placeholder, format = "", color = "" }: { cover?: CalendarCover; placeholder?: boolean; format?: string; color?: string }) {
   const projectId = useContext(ProjectContext);
   const [failed, setFailed] = useState(false);
   const src = coverSrc(cover, projectId);
-  if (!src || failed) return null;
+  if (!src || failed)
+    return placeholder ? (
+      <span className="ec-thumb empty" aria-hidden="true" style={color ? ({ "--ec-brand": color } as Record<string, string>) : undefined}>
+        <svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" strokeLinecap="round">
+          {formatIcon(format)}
+        </svg>
+      </span>
+    ) : null;
   return <img className="ec-thumb" src={src} alt={cover?.alt || ""} loading="lazy" onError={() => setFailed(true)} />;
 }
 
@@ -243,13 +272,24 @@ const css = `
 .ec-widget .ec-list .ec-row{gap:8px;padding:8px 14px}
 .ec-widget .ec-list .ec-row + .ec-row{border-top:1px solid var(--color-border,#303030)}
 .ec-widget .ec-list .ec-row:hover{background:var(--color-bg-hover,#1e1e1e)}
-.ec-widget .ec-row:has(.ec-thumb){grid-template-columns:3px minmax(0,1fr) 40px}
-.ec-widget .ec-thumb{width:40px;height:40px;border-radius:5px;object-fit:cover;align-self:center;background:var(--color-bg-hover,#1e1e1e)}
+.ec-widget .ec-row:has(.ec-thumb){grid-template-columns:3px 40px minmax(0,1fr)}
+.ec-widget .ec-row:has(.ec-date){grid-template-columns:3px 2.4rem minmax(0,1fr)}
+.ec-widget .ec-row:has(.ec-date):has(.ec-thumb){grid-template-columns:3px 2.4rem 40px minmax(0,1fr)}
+.ec-widget .ec-date{display:flex;flex-direction:column;align-items:center;justify-content:center;line-height:1.1;color:var(--color-text-muted,#999)}
+.ec-widget .ec-date-wd,.ec-widget .ec-date-mo{font-size:9px;text-transform:uppercase;letter-spacing:.04em}
+.ec-widget .ec-date-day{font-size:16px;font-weight:700;color:var(--color-text,#eceef2);font-variant-numeric:tabular-nums}
+.ec-widget .ec-thumb{display:block;width:40px;height:40px;border-radius:5px;object-fit:cover;align-self:center;background:var(--color-bg-hover,#1e1e1e)}
+.ec-widget .ec-thumb.empty{display:flex;align-items:center;justify-content:center;--ec-brand:var(--color-text-muted,#999);color:var(--ec-brand);background:color-mix(in srgb,var(--ec-brand) 14%,transparent);border:1px solid color-mix(in srgb,var(--ec-brand) 28%,transparent);opacity:.85}
+.ec-widget .ec-chip-head{display:flex;align-items:flex-start;gap:5px;min-width:0}
+.ec-widget .ec-chip-head .ec-chip-title{min-width:0;flex:1}
+.ec-widget .ec-chip .ec-thumb{width:18px;height:18px;border-radius:3px;flex:none;margin-top:-1px}
+.ec-widget .ec-grid.week .ec-chip-head{flex-direction:column;gap:4px}
+.ec-widget .ec-grid.week .ec-chip .ec-thumb{width:100%;height:auto;aspect-ratio:16/9;margin:0}
 .ec-widget .ec-media{display:inline-flex;color:var(--color-text-muted,#999)}
-.ec-widget .ec-list .ec-row-content{display:grid;grid-template-columns:5rem minmax(0,1fr);column-gap:8px;row-gap:3px;align-items:center}
+.ec-widget .ec-list .ec-row-content{display:grid;grid-template-columns:minmax(0,1fr);row-gap:4px;align-content:center}
 .ec-widget .ec-list-date{color:var(--color-text-muted,#999);font-size:10px}
 .ec-widget .ec-list :is(.ec-title,.ec-list-date,.ec-meta,.ed-status-name){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ec-widget .ec-list .ec-row-meta{grid-column:2;flex-wrap:nowrap;gap:5px;margin-top:0;overflow:clip}
+.ec-widget .ec-list .ec-row-meta{flex-wrap:nowrap;gap:5px;margin-top:0;overflow:clip}
 .ec-widget .ec-list :is(.ed-status,.ed-destination){font-size:10px;padding:1px 4px}
 .ec-widget .ec-list .ed-status{min-width:0;max-width:35%}
 .ec-widget .ec-list .ed-destinations{flex-wrap:nowrap;gap:4px}
@@ -261,6 +301,7 @@ const css = `
 .ec-widget .ec-error{padding:12px 16px;font-size:11px;color:var(--color-danger,#f08b8b)}
 .ec-widget .ec-note{padding:7px 16px;font-size:10px;color:var(--color-text-muted,#999);border-top:1px solid var(--color-border,#303030)}
 @container editorial-calendar (width < 560px){
+  .ec-widget .ec-grid.month .ec-chip .ec-thumb{display:none}
   .ec-widget .ec-weekday{padding-inline:4px}
   .ec-widget .ec-cell{min-height:40px;padding:4px 3px}
   .ec-widget .ec-chip{border-block:0;border-right:0;padding:2px 3px}
@@ -607,7 +648,7 @@ function Grid({
   loading: boolean;
 }) {
   return (
-    <div className="ec-grid" role="grid" aria-busy={loading}>
+    <div className={`ec-grid ${month < 0 ? "week" : "month"}`} role="grid" aria-busy={loading}>
       {WEEKDAYS.map((d) => (
         <div className="ec-weekday" key={d}>
           {d}
@@ -635,9 +676,12 @@ function Grid({
                 title={titleOf(brands, e)}
                 style={{ borderLeftColor: brandColor(brands, e.brand_id) || undefined }}
               >
-                <span className="ec-chip-title">{e.title}</span>
+                <span className="ec-chip-head">
+                  <CoverThumb cover={e.cover} />
+                  <span className="ec-chip-title">{e.title}</span>
+                </span>
                 <span className="ec-chip-meta">
-                  {e.has_media && <span className="ec-media" title="Has media"><MediaIcon /></span>}
+                  {e.has_media && !coverSrc(e.cover, "-") && <span className="ec-media" title="Has media"><MediaIcon /></span>}
                   <DestinationBadges channels={eventDestinations(e)} states={channelStateMap(e)} />
                   {!e.part_of && <StatusBadge value={entryStatus(e)} />}
                 </span>
@@ -680,8 +724,9 @@ function Agenda({
     <div aria-busy={loading}>
       {entries.length ? (
         <div className="ec-list">
-          {entries.slice(first, last).map((e) => (
-            <AgendaEntry key={entryKey(e)} brands={brands} event={e} date={eventDay(e)} />
+          {entries.slice(first, last).map((e, n, page) => (
+            <AgendaEntry key={entryKey(e)} brands={brands} event={e} date={eventDay(e)} thumbs
+              repeat={n > 0 && eventDay(page[n - 1]) === eventDay(e)} />
           ))}
         </div>
       ) : (
@@ -703,7 +748,24 @@ function Agenda({
 const agendaDate = (date: string) =>
   new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
 
-function AgendaEntry({ brands, event: e, date }: { brands: Brand[]; event: CalendarEvent; date?: string }) {
+// A calendar-leaf date: weekday, day number, month. Later entries of the same
+// day leave it blank so a busy day reads as one group.
+function DateBlock({ date, repeat }: { date: string; repeat?: boolean }) {
+  const d = new Date(`${date}T12:00:00`);
+  return (
+    <time className={`ec-date ${repeat ? "repeat" : ""}`} dateTime={date} title={agendaDate(date)}>
+      {!repeat && (
+        <>
+          <span className="ec-date-wd">{d.toLocaleDateString(undefined, { weekday: "short" })}</span>
+          <span className="ec-date-day">{d.getDate()}</span>
+          <span className="ec-date-mo">{d.toLocaleDateString(undefined, { month: "short" })}</span>
+        </>
+      )}
+    </time>
+  );
+}
+
+function AgendaEntry({ brands, event: e, date, thumbs, repeat }: { brands: Brand[]; event: CalendarEvent; date?: string; thumbs?: boolean; repeat?: boolean }) {
   return (
     <a
       className="ec-row"
@@ -715,8 +777,9 @@ function AgendaEntry({ brands, event: e, date }: { brands: Brand[]; event: Calen
         className={`ec-mark ${entryClass(e)}`}
         style={{ background: brandColor(brands, e.brand_id) || undefined }}
       />
+      {date && <DateBlock date={date} repeat={repeat} />}
+      <CoverThumb cover={e.cover} placeholder={thumbs} format={e.format} color={brandColor(brands, e.brand_id)} />
       <span className="ec-row-content">
-        {date && <time className="ec-list-date" dateTime={date} title={agendaDate(date)}>{agendaDate(date)}</time>}
         <span className={`ec-title ${e.part_of ? "follow-up" : ""}`}>{e.title || "Untitled"}</span>
         <span className="ec-row-meta">
           {!e.part_of && <StatusBadge value={entryStatus(e)} />}
@@ -726,7 +789,6 @@ function AgendaEntry({ brands, event: e, date }: { brands: Brand[]; event: Calen
           </span>
         </span>
       </span>
-      <CoverThumb cover={e.cover} />
     </a>
   );
 }
@@ -749,7 +811,7 @@ function DayGroup({ brands, date, events, onClose }: { brands: Brand[]; date: st
         <p className="ec-meta">Nothing scheduled.</p>
       ) : (
         events.map((e) => (
-          <AgendaEntry key={entryKey(e)} brands={brands} event={e} />
+          <AgendaEntry key={entryKey(e)} brands={brands} event={e} thumbs />
         ))
       )}
     </div>
