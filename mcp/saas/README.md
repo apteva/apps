@@ -182,6 +182,30 @@ marked as done and never sent back. A `subscription.cycle_due` renewal for a
 cancelled account creates no invoice: SaaS records `renewal.skipped` and cancels
 the stray subscription immediately.
 
+### Grace period and reactivation (0.15.0)
+
+Two plan metadata fields control what happens after a cancel:
+
+- `cancel_grace_days` (default 0): the account's API keys stay valid for
+  that many days. The account is `cancelled` (not allowed), and
+  `saas_access_check` returns `cancel_grace_until` so a service can keep
+  some access (for example read-only mail) until then. When the grace ends
+  (right away when it is 0) the `cancel-grace` worker revokes the keys and
+  runs the plan's `account_grace_ended` actions once, for example to retire
+  an add-on's data, and emits `saas.account.grace_ended`.
+- `reactivation`: `never` (default), `within_grace` (needs
+  `cancel_grace_days`) or `always`. When allowed, `saas_account_resume`
+  makes a cancelled account active again, clears the grace and runs the
+  `account_resumed` actions (provisioning again, so they should be safe to
+  repeat). Paid and subscription plans come back through a new subscription
+  (`saas_subscription_sync`), not a manual resume.
+
+`saas_fulfillment_run` on a `failed` account moves it on once every required
+action of that transition succeeds: an activation resumes provisioning (its
+finished steps are skipped) and ends `active`; other transitions complete to
+their target status. `last_error` is cleared and the result has
+`recovered: true`.
+
 ## Recovery and account browsing
 
 The checkout recovery worker resumes failed billing preparation and paid-invoice
@@ -286,27 +310,31 @@ each batch. Sanitized records are indexed by persistence version and skipped on
 subsequent mounts. Changing an action's persistence mode or sensitive paths
 invalidates that action's history so the next mount applies the new policy.
 
-### Function-backed fulfillment (0.15.0)
+### Running a Function (0.15.0)
 
-`execution_kind: function` runs a Function in the plan's project: `tool_name`
-is the Function's name and its event is the action's expanded `args`,
-including `idempotency_key`. A Function that throws or times out fails the
-action (the error names the invocation id, never the Function's output), and
-its JSON result is what `store` reads:
+A Function is an ordinary app action on `functions_invoke` (Functions
+1.25.0 or later). `fail_on_error` makes a failed or timed-out run fail the
+action, and `parse_response` returns the handler's JSON as `response_json`
+for `store` to read. `{{run.idempotency_key}}` passes the action's key into
+the event, so the Function can make the operation safe to repeat:
 
 ```json
 {
   "plan_key": "apteva-one",
   "event": "account_active",
-  "execution_kind": "function",
-  "tool_name": "apteva-mail-provision",
-  "args": {"op": "provision", "account_id": "{{account.id}}", "slug": "{{account.slug}}"},
-  "store": {"metadata.addons.mail": "addon"}
+  "app_name": "functions",
+  "tool_name": "functions_invoke",
+  "args": {
+    "name": "apteva-mail-provision", "fail_on_error": true, "parse_response": true,
+    "event": {"op": "provision", "account_id": "{{account.id}}", "slug": "{{account.slug}}", "idempotency_key": "{{run.idempotency_key}}"}
+  },
+  "store": {"metadata.addons.mail": "response_json.addon"}
 }
 ```
 
-A plain `app` action on `functions_invoke` cannot do this: it reports a
-failed handler as a successful call and returns the result as a string.
+`{{run.idempotency_key}}` and `{{run.event}}` work in any action's args, for
+tools that name their idempotency field differently or don't declare one
+(SaaS only adds `idempotency_key` itself to tools that declare it).
 
 ### Integration-backed fulfillment
 
@@ -538,8 +566,9 @@ Credits cap scope, so caps per space work through `credits_caps_set`.
 plan, not only prepaid ones. `args` are fixed inputs added to every create,
 list and revoke call; SaaS's own fields win, and a caller's `scopes` replace
 default ones. `arg_names` renames SaaS's fields for providers that call them
-something else. SaaS reads the new key from `{id, token}` (llm) or
-`{key: {id, key_prefix}, secret}` (API Gateway). Keys on the API Gateway:
+something else. `result_paths` say where the create response holds the
+key's `id`, `secret` and `display`; without them SaaS reads llm's
+`{id, token, display}`. Keys on the API Gateway:
 
 ```json
 {
@@ -549,14 +578,15 @@ something else. SaaS reads the new key from `{id, token}` (llm) or
     "list_tool": "api_key_list_by_subject",
     "revoke_tool": "api_key_revoke",
     "args": {"api_slug": "apteva", "scopes": ["mail:send", "mail:read"]},
-    "arg_names": {"label": "name", "token_id": "id"}
+    "arg_names": {"label": "name", "token_id": "id"},
+    "result_paths": {"id": "key.id", "secret": "secret", "display": "key.key_prefix"}
   }
 }
 ```
 
 The key's subject is the account (`saas_account` / account id), which the
 gateway passes to Functions. A key created without a label is named
-`<account slug> key` when the provider renames `label`.
+`<account slug> key`, on the provider and on the SaaS key row.
 
 `saas_account_get` and `saas_account_list` include the Credits wallet for
 prepaid accounts. Top-ups, caps and the statement are called on Credits
