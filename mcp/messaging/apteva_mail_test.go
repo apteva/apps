@@ -427,3 +427,46 @@ func TestAptevaMailSenderDeleteIsLocal(t *testing.T) {
 		}
 	}
 }
+
+func TestAptevaMailReplyFromRegisteredDomain(t *testing.T) {
+	f := newFakeAptevaMail()
+	ctx := newAptevaMailCtx(t, f)
+	app := &App{}
+	if _, err := app.toolSendersCreate(ctx, map[string]any{"address": "demo.apteva.dev"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.syncAptevaMailboxes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.receive("person@gmail.com", "hello@demo.apteva.dev", "Question", "<q1@gmail.com>", "")
+	f.mu.Lock()
+	f.inbox[len(f.inbox)-1]["to"] = []string{"hello@demo.apteva.dev", "team@demo.apteva.dev"}
+	f.inbox[len(f.inbox)-1]["cc"] = []string{"friend@example.org"}
+	f.mu.Unlock()
+	if err := app.syncAptevaMailboxes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var inID int64
+	if err := ctx.AppDB().QueryRow(`SELECT id FROM messages WHERE direction='in'`).Scan(&inID); err != nil {
+		t.Fatal(err)
+	}
+	out, err := app.toolSendMessage(ctx, map[string]any{"reply_to_message_id": inID, "reply_all": true, "body": "Answer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.(map[string]any)["status"] != "sent" {
+		t.Fatalf("reply=%v", out)
+	}
+	got := f.sent[len(f.sent)-1]
+	if got["from"] != "hello@demo.apteva.dev" || got["in_reply_to"] != "<q1@gmail.com>" || got["references"] != "<q1@gmail.com>" || got["subject"] != "Re: Question" {
+		t.Fatalf("reply input=%v", got)
+	}
+	for _, field := range []string{"to", "cc"} {
+		list, _ := got[field].([]string)
+		for _, address := range list {
+			if strings.HasSuffix(address, "@demo.apteva.dev") {
+				t.Fatalf("reply-all mailed our own address %s in %s", address, field)
+			}
+		}
+	}
+}
