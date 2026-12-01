@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: saas
 display_name: SaaS
-version: 0.15.0
+version: 0.16.0
 description: |
   Shared SaaS access control for Apteva apps. SaaS packages installed
   apps into sellable plans, creates customer accounts backed by Auth
@@ -85,6 +85,11 @@ description: |
   reports cancel_grace_until, account_grace_ended actions at the end) and
   reactivation (never, within_grace, always); and saas_fulfillment_run
   moves a failed account on once its actions succeed.
+  v0.16.0 gives any plan with metadata.credits_unit a paid wallet: free and
+  subscription plans can price meters and charge usage past their
+  included_usage (no_credit when the wallet is empty), existing accounts
+  get the wallet on first charge, and saas_account_included_usage reports
+  the overage price and the units charged this period.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/saas

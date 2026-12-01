@@ -168,6 +168,15 @@ func prepaidSettingsFor(plan *Plan) prepaidSettings {
 
 func isPrepaidPlan(plan *Plan) bool { return plan != nil && plan.BillingMode == billingModePrepaid }
 
+// planHasWallet reports whether accounts on the plan have a Credits wallet:
+// prepaid plans, and any other plan whose metadata sets credits_unit (e.g. a
+// subscription plan that charges usage past its included allowance). Such
+// plans can price meters; their wallet is created at activation or on first
+// use, and topped up with Credits' credits_topup_create.
+func planHasWallet(plan *Plan) bool {
+	return isPrepaidPlan(plan) || (plan != nil && prepaidSettingsFor(plan).CreditsUnit != "")
+}
+
 // validatePrepaidPlan runs inside dbPlanUpsert for billing_mode prepaid.
 func validatePrepaidPlan(args map[string]any, metadata map[string]any) error {
 	if boolArg(args, "subscription_required") {
@@ -237,8 +246,9 @@ func walletRef(pid, accountID, unit string) map[string]any {
 	return map[string]any{"_project_id": pid, "subject_type": accountSubjectType, "subject_id": accountID, "unit": unit}
 }
 
-// ensurePrepaidWallet is the provisioning step for prepaid plans: one wallet
-// per account, plus the optional signup credit (idempotent by source_ref).
+// ensurePrepaidWallet is the provisioning step for plans with a wallet: one
+// wallet per account, plus the optional signup credit (idempotent by
+// source_ref).
 func (a *App) ensurePrepaidWallet(ctx *sdk.AppCtx, pid string, acct *Account, customer *Customer, plan *Plan) (any, error) {
 	s := prepaidSettingsFor(plan)
 	if ctx.PlatformAPI() == nil {
@@ -365,8 +375,8 @@ func (a *App) toolPlanMeterSet(ctx *sdk.AppCtx, args map[string]any) (any, error
 	if err != nil || plan == nil {
 		return nil, firstErr(err, errors.New("plan not found"))
 	}
-	if !isPrepaidPlan(plan) {
-		return nil, errors.New("usage meters require a prepaid plan")
+	if !planHasWallet(plan) {
+		return nil, errors.New("usage meters need a wallet: a prepaid plan, or metadata.credits_unit (e.g. usd) on the plan")
 	}
 	sourceApp := strings.TrimSpace(strArg(args, "source_app"))
 	meter := strings.TrimSpace(strArg(args, "meter"))
@@ -453,10 +463,12 @@ type meterPriceInfo struct {
 }
 
 type accountSnapshot struct {
-	ID       string
-	Status   string
-	PlanKey  string
-	Prepaid  bool
+	ID      string
+	Status  string
+	PlanKey string
+	Prepaid bool
+	// Wallet: the plan has a Credits wallet (prepaid, or credits_unit set).
+	Wallet   bool
 	Settings prepaidSettings
 	Included []includedUsageItem
 	// IncludedNextCheck is when the allowance is next due for a grant
@@ -563,6 +575,7 @@ func (a *App) accountSnapshotFor(ctx *sdk.AppCtx, pid, accountID string) (*accou
 	planMetadata := mapFromAny(json.RawMessage(planMeta))
 	s := accountSnapshot{
 		ID: accountID, Status: status, PlanKey: planKey, Prepaid: billingMode == billingModePrepaid,
+		Wallet:   billingMode == billingModePrepaid || prepaidSettingsFromMetadata(planMetadata).CreditsUnit != "",
 		Settings: prepaidSettingsFromMetadata(planMetadata), Included: includedUsageFromMetadata(planMetadata),
 		IncludedNextCheck: includedNextCheck(&Account{PlanKey: planKey, Metadata: json.RawMessage(acctMeta)}),
 		expires:           now.Add(accountSnapshotTTL),
@@ -743,15 +756,15 @@ func (a *App) toolUsageAuthorize(ctx *sdk.AppCtx, args map[string]any) (any, err
 	sourceApp := firstNonEmpty(strings.TrimSpace(strArg(args, "source_app")), "llm")
 	meterKey := usageMeterKey(args, "model")
 	included := matchIncludedUsage(snap.Included, sourceApp, meterKey)
-	if !snap.Prepaid && included == nil {
-		return denyUsage(http.StatusForbidden, "permission_error", "account plan is not prepaid", "not_prepaid"), nil
-	}
 	var meter *resolvedMeter
-	if snap.Prepaid {
+	if snap.Wallet {
 		meter, err = a.resolveMeter(ctx, pid, snap.PlanKey, sourceApp, meterKey)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if !snap.Prepaid && included == nil && meter == nil {
+		return denyUsage(http.StatusForbidden, "permission_error", "account plan is not prepaid", "not_prepaid"), nil
 	}
 	if meter == nil && included == nil {
 		return denyUsage(http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("%s has no price on this plan", firstNonEmpty(strings.TrimPrefix(meterKey, "model:"), "request")), "no_price"), nil
@@ -816,6 +829,13 @@ func (a *App) toolUsageAuthorize(ctx *sdk.AppCtx, args map[string]any) (any, err
 	}
 	var moneyHold, availableAfter int64
 	if amount > 0 {
+		if !snap.Prepaid {
+			// Accounts that predate the plan's wallet get it on first use.
+			if err := a.ensureAccountWallet(ctx, pid, accountID); err != nil {
+				releaseIncluded()
+				return nil, err
+			}
+		}
 		input := walletRef(pid, accountID, snap.Settings.CreditsUnit)
 		input["amount"] = amount
 		input["reference"] = reference
@@ -1079,7 +1099,7 @@ func (a *App) toolUsageSettle(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	// wallet: through the request's hold when it has one, otherwise (or when
 	// the hold expired during a long session) directly.
 	var meter *resolvedMeter
-	if snap != nil && (snap.Prepaid || moneyHold != 0) {
+	if snap != nil && (snap.Wallet || moneyHold != 0) {
 		meter, err = a.resolveMeter(ctx, pid, snap.PlanKey, sourceApp, meterKey)
 		if err != nil {
 			return nil, err
@@ -1106,6 +1126,20 @@ func (a *App) toolUsageSettle(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		// committed in full rather than given away.
 		result["unpriced"] = true
 	}
+	// countOverage records the units charged past the allowance for
+	// saas_account_included_usage (once per request reference).
+	countOverage := func() {
+		if over <= 0 || !priced {
+			return
+		}
+		key := sourceApp + "/" + meterKey
+		if included != nil {
+			key = included.key()
+		}
+		period := a.overagePeriod(ctx, pid, accountID, included, includedNow())
+		_ = recordOverage(ctx.AppDB(), pid, reference, accountID, key, period, over, priceUsage(meter, usageQuantities{Quantity: over}))
+		result["overage_quantity"] = over
+	}
 	if moneyHold != 0 {
 		commit := map[string]any{"_project_id": pid, "hold_id": moneyHold}
 		if priced {
@@ -1122,6 +1156,7 @@ func (a *App) toolUsageSettle(ctx *sdk.AppCtx, args map[string]any) (any, error)
 			if out.Shortfall > 0 {
 				result["shortfall"] = out.Shortfall
 			}
+			countOverage()
 			return result, nil
 		case !holdGone(err) || !priced || snap == nil:
 			return nil, fmt.Errorf("credits commit: %w", err)
@@ -1129,6 +1164,11 @@ func (a *App) toolUsageSettle(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		result["hold_expired"] = true
 	}
 	if amount > 0 && snap != nil {
+		if !snap.Prepaid {
+			if err := a.ensureAccountWallet(ctx, pid, accountID); err != nil {
+				return nil, err
+			}
+		}
 		committed, short, err := a.chargeWithoutHold(ctx, pid, accountID, snap.Settings.CreditsUnit, amount, reference+"/settle", nil)
 		if err != nil {
 			return nil, err
@@ -1137,6 +1177,7 @@ func (a *App) toolUsageSettle(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		if short > 0 {
 			result["shortfall"] = short
 		}
+		countOverage()
 	}
 	return result, nil
 }
@@ -1499,7 +1540,7 @@ func (a *App) attachWallets(ctx *sdk.AppCtx, pid string, accounts []*Account) {
 			plan, _ = dbPlanGet(ctx.AppDB(), pid, acct.PlanKey)
 			plans[acct.PlanKey] = plan
 		}
-		if !isPrepaidPlan(plan) {
+		if !planHasWallet(plan) {
 			continue
 		}
 		if out, err := a.prepaidWallet(ctx, pid, acct.ID, prepaidSettingsFor(plan).CreditsUnit); err == nil {
@@ -1583,18 +1624,18 @@ func (a *App) handleCreditsTopupPaid(ctx *sdk.AppCtx, event sdk.Event) error {
 
 func (a *App) prepaidMCPTools() []sdk.Tool {
 	return []sdk.Tool{
-		{Name: "saas_plan_meter_set", Description: "Link a prepaid plan's usage meter (source_app + meter, e.g. llm + model:text-fast, or model:* as the default) to Catalog metered prices for input, output, cached_input and per_request. unit_price_id prices the meter's own quantity (e.g. per minute) for usage reported as estimated_quantity / quantity, including usage beyond a plan's included_usage. Prices must be metered, active and in the plan's credits_unit.", InputSchema: schemaObject(map[string]any{
+		{Name: "saas_plan_meter_set", Description: "Link a usage meter of a plan with a wallet (prepaid, or metadata.credits_unit set) (source_app + meter, e.g. llm + model:text-fast, or model:* as the default) to Catalog metered prices for input, output, cached_input and per_request. unit_price_id prices the meter's own quantity (e.g. per minute) for usage reported as estimated_quantity / quantity, including usage beyond a plan's included_usage. Prices must be metered, active and in the plan's credits_unit.", InputSchema: schemaObject(map[string]any{
 			"plan_key": strSchema(), "source_app": strSchema(), "meter": strSchema(),
 			"input_price_id": intSchema(), "output_price_id": intSchema(), "cached_input_price_id": intSchema(), "per_request_price_id": intSchema(),
 			"unit_price_id": intSchema(), "metadata": objSchema(),
 		}, []string{"plan_key", "source_app", "meter"}), Handler: a.toolPlanMeterSet},
 		{Name: "saas_plan_meters_list", Description: "List a plan's usage meters and their Catalog price links.", InputSchema: schemaObject(map[string]any{"plan_key": strSchema(), "source_app": strSchema()}, []string{"plan_key"}), Handler: a.toolPlanMetersList},
-		{Name: "saas_usage_authorize", Description: "Admission hook: price a request's worst case from the account's plan meters and hold that much credit. For quantity meters pass estimated_quantity (e.g. minutes; 1 if omitted); the plan's included_usage for the meter is held first and only the rest is priced from the paid wallet. Quantity holds last hold_seconds (default 24 hours). Returns {allow, admission_ref, max_quantity} (stop the session at max_quantity) or a refusal with http_status and error_type (included_exhausted when the allowance is used up and the plan has no paid price for the meter).", InputSchema: schemaObject(map[string]any{
+		{Name: "saas_usage_authorize", Description: "Admission hook: price a request's worst case from the account's plan meters and hold that much credit. For quantity meters pass estimated_quantity (e.g. minutes; 1 if omitted); the plan's included_usage for the meter is held first and only the rest is priced from the paid wallet. Quantity holds last hold_seconds (default 24 hours). Returns {allow, admission_ref, max_quantity} (stop the session at max_quantity) or a refusal with http_status and error_type (included_exhausted when the allowance is used up and the plan has no paid price for the meter; no_credit when the wallet can't cover the rest). Any plan with a wallet (prepaid, or metadata.credits_unit) charges usage past its allowance.", InputSchema: schemaObject(map[string]any{
 			"request_id": strSchema(), "token_metadata": objSchema(), "model": strSchema(), "meter": strSchema(), "source_app": strSchema(),
 			"estimated_input_tokens": intSchema(), "max_output_tokens": intSchema(),
 			"estimated_quantity": intSchema(), "hold_seconds": intSchema(),
 		}, []string{"request_id"}), Handler: a.toolUsageAuthorize},
-		{Name: "saas_usage_settle", Description: "Admission hook settlement: price the actual usage and commit the hold, or release it when the request failed. Pass request_id and, for quantity meters, the actual quantity: it is taken from the included allowance first (up to what is left), the rest is billed from the paid wallet at the meter's unit price, also when the hold expired during a long session. Usage with no price past the allowance is returned as unbilled_quantity. Safe to retry.", InputSchema: schemaObject(map[string]any{
+		{Name: "saas_usage_settle", Description: "Admission hook settlement: price the actual usage and commit the hold, or release it when the request failed. Pass request_id and, for quantity meters, the actual quantity: it is taken from the included allowance first (up to what is left), the rest is billed from the paid wallet at the meter's unit price, also when the hold expired during a long session. Usage with no price past the allowance is returned as unbilled_quantity; units charged past it are returned as overage_quantity and counted once per period. Safe to retry.", InputSchema: schemaObject(map[string]any{
 			"request_id": strSchema(), "admission_ref": strSchema(), "status": strSchema(), "token_metadata": objSchema(),
 			"requested_model": strSchema(), "model": strSchema(), "meter": strSchema(), "source_app": strSchema(),
 			"input_tokens": intSchema(), "output_tokens": intSchema(), "cached_tokens": intSchema(),
