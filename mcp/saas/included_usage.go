@@ -616,7 +616,7 @@ func (a *App) includedUsageSummary(ctx *sdk.AppCtx, pid string, acct *Account) (
 		return nil, err
 	}
 	items := includedUsageForPlan(plan)
-	if len(items) == 0 && !isPrepaidPlan(plan) {
+	if len(items) == 0 && !planHasWallet(plan) {
 		return nil, nil
 	}
 	if ctx.PlatformAPI() == nil {
@@ -677,10 +677,28 @@ func (a *App) includedUsageSummary(ctx *sdk.AppCtx, pid string, acct *Account) (
 		} else if err != nil {
 			entry["error"] = err.Error()
 		}
+		// A priced allowance reports its overage: the unit price and the
+		// units charged to the wallet past the allowance this period.
+		if planHasWallet(plan) {
+			if meter, err := a.resolveMeter(ctx, pid, plan.Key, item.SourceApp, item.Meter); err == nil {
+				if overage := overagePrice(meter); overage != nil {
+					overage["unit"] = prepaidSettingsFor(plan).CreditsUnit
+					overage["quantity_unit"] = item.Unit
+					overage["quantity"] = int64(0)
+					if start, ok := entry["period_start"].(string); ok {
+						if ps, err := time.Parse(time.RFC3339, start); err == nil {
+							n, _ := dbOverageQuantity(ctx.AppDB(), pid, acct.ID, item.key(), ps)
+							overage["quantity"] = n
+						}
+					}
+					entry["overage"] = overage
+				}
+			}
+		}
 		included = append(included, entry)
 	}
 	out := map[string]any{"included": included}
-	if isPrepaidPlan(plan) {
+	if planHasWallet(plan) {
 		unit := prepaidSettingsFor(plan).CreditsUnit
 		paid := map[string]any{"unit": unit, "available": int64(0)}
 		if wallet, err := a.prepaidWallet(ctx, pid, acct.ID, unit); err != nil {

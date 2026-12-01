@@ -640,8 +640,9 @@ holds what the allowance can cover and prices only the rest from the paid
 wallet through the meter's `unit_price_id` (set with `saas_plan_meter_set`).
 When the allowance is used up and the plan has no paid price for the meter
 (free plans), the request is refused with reason `included_exhausted`.
-Accounts on free or paid subscription plans can use metered usage up to
-their allowance; only prepaid plans spend paid credit. Without
+Paid credit is spent from the plan's wallet (see "Wallets on any plan"
+below); a plan without a wallet can use metered usage up to its allowance
+only. Without
 `estimated_quantity` one unit is assumed, so usage is always tracked.
 Quantity holds last `hold_seconds` (default 24 hours, at most 7 days).
 Authorize returns `max_quantity`: the allowance left plus what the paid
@@ -659,10 +660,43 @@ hold or 0>`; plain hold ids from earlier versions still settle.
 
 **Reporting.** `saas_account_included_usage` returns, per allowance,
 `included`, `used`, `remaining`, `period_start` and `resets_at`, plus the
-paid balance for prepaid plans ("42 of 60 free minutes left, resets 1 Dec").
+paid balance (`paid`) for any plan with a wallet ("42 of 60 free minutes
+left, resets 1 Dec"). An allowance whose meter has a unit price also returns
+`overage`: `{price_micros, unit_amount_cents, unit_size, exact, unit,
+quantity_unit, quantity}`, the price per unit as set in Catalog, rounded up
+to whole micro-units of `unit` (`exact` is false when rounding happened),
+and the units charged past the allowance this period ("then $0.02 per
+email; 12 extra emails this month").
 `saas_access_check` adds `included_usage`, and a prepaid account with no
 paid credit stays allowed while an allowance has units left.
 `saas_usage_get` with `account_id` adds `included_usage` and `paid_balance`.
+
+### Wallets on any plan (0.16.0)
+
+A plan has a paid wallet when it is prepaid or its metadata sets
+`credits_unit` (for example `"usd"`), so a free or subscription plan can
+include an allowance and charge usage past it:
+
+```json
+{
+  "credits_unit": "usd",
+  "included_usage": [
+    {"source_app": "mail", "meter": "email:send", "amount": 3000, "unit": "emails"}
+  ]
+}
+```
+
+- `saas_plan_meter_set` works on any plan with a wallet and refuses plans
+  without one.
+- Activation creates the wallet. Accounts activated before the plan had a
+  wallet get it on their first paid charge.
+- Customers top up through Credits (`credits_topup_create` on the account's
+  `credits_unit` wallet), not through Entitlements credit packs.
+- Past the allowance, authorize holds the priced remainder on the wallet;
+  an empty wallet is refused with `no_credit`, and a meter with no price
+  stays `included_exhausted`.
+- Settle returns `overage_quantity`, and each charged unit is counted once
+  per period (a retried settle doesn't count it again).
 
 Plan limits' `reset_interval` is deprecated: Entitlements stores it but never
 resets usage. Use `included_usage` for recurring allowances.

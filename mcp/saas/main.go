@@ -1723,7 +1723,7 @@ func (a *App) resumeProvisioning(ctx *sdk.AppCtx, pid string, acct *Account, cus
 	}); err != nil {
 		return false, err
 	}
-	if isPrepaidPlan(plan) {
+	if planHasWallet(plan) {
 		if err := runProvisioningStep(ctx.AppDB(), pid, acct.ID, "credits_wallet", func() (any, error) {
 			return a.ensurePrepaidWallet(ctx, pid, acct, customer, plan)
 		}); err != nil {
