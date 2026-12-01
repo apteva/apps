@@ -7,6 +7,22 @@ import {
   type ReactNode,
   type ButtonHTMLAttributes,
 } from "react";
+import {
+  brandLogo,
+  coverOf,
+  MAX_CHANNEL_MEDIA,
+  MAX_POST_MEDIA,
+  MediaEditor,
+  MediaIcon,
+  MediaScope,
+  MediaThumb,
+  mediaStyles,
+  StoragePicker,
+  uploadMedia,
+  useMediaScope,
+  writableMedia,
+  type MediaEntry,
+} from "./EditorialMedia";
 import { AppIcon, Avatar } from "@apteva/ui-kit";
 import { badgeStyles, DestinationBadges, StatusBadge as Pill } from "./EditorialBadges";
 
@@ -16,6 +32,8 @@ type Brand = {
   name: string;
   color: string;
   logo_url: string;
+  // A Storage file used as the logo. Wins over logo_url when set.
+  logo_storage_file_id?: number;
   social_account_ids: number[];
   campaign_ids: number[];
   persona_id?: number;
@@ -49,6 +67,11 @@ type Item = {
   archived: boolean;
   // Computed by the server: the item's own date, else its earliest release date.
   effective_planned_at?: string;
+  // Optional media. Reads also list attachments as entries marked
+  // from_attachments; cover and hints are read-only.
+  media?: MediaEntry[];
+  cover?: MediaEntry;
+  hints?: string[];
 };
 type Release = {
   id: number;
@@ -69,6 +92,8 @@ type Release = {
   planned_at_source?: string;
   error?: string;
   warnings?: string[];
+  // Empty or absent: the channel uses the post's media.
+  media?: MediaEntry[];
 };
 type History = {
   id: number;
@@ -108,6 +133,7 @@ const itemKeys = [
   "tags",
   "fields",
   "archived",
+  "media",
 ] as const;
 const releaseKeys = [
   "channel",
@@ -120,6 +146,7 @@ const releaseKeys = [
   "external_id",
   "results",
   "archived",
+  "media",
 ] as const;
 const label = (s: string) =>
   s.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
@@ -477,6 +504,18 @@ function Planner({ appName, installId, projectId }: Props) {
       seq.current++;
     };
   }, [load]);
+  // Storage is optional. Without it the panel still takes media links.
+  const [storage, setStorage] = useState(false);
+  useEffect(() => {
+    let off = false;
+    api("/integrations")
+      .then((x) => !off && setStorage(!!x?.storage))
+      .catch(() => {});
+    return () => {
+      off = true;
+    };
+  }, [api]);
+  const brandList = settings?.brands || [];
   const open = (item: Item | null) => {
     if (item?.id && item.id === selected?.id) return;
     if (dirty.current) {
@@ -537,11 +576,26 @@ function Planner({ appName, installId, projectId }: Props) {
     }
     return m;
   }, [releases]);
-  const card = (i: Item) => (
+  const card = (i: Item) => {
+    const cover = coverOf(i);
+    const b = brandOf(brandList, i.brand_id);
+    return (
     <article
       key={i.id}
       className={`content-card ${selected?.id === i.id ? "chosen" : ""}`}
+      style={b ? { borderTop: `3px solid ${b.color || "var(--accent)"}` } : undefined}
     >
+      {cover && (
+        <button
+          type="button"
+          className="ed-card-cover"
+          aria-label={`Open ${i.title}`}
+          onClick={() => open(i)}
+          style={{ border: 0, padding: 0, width: "calc(100% + 24px)" }}
+        >
+          <MediaThumb entry={cover} />
+        </button>
+      )}
       <div className="row between">
         <span className="dim small">{label(i.format)}</span>
         {(i.approval === "pending" || i.approval === "changes_requested") && (
@@ -561,10 +615,13 @@ function Planner({ appName, installId, projectId }: Props) {
         <span title={i.deadline}>Due {shortDate(i.deadline)}</span>
       </div>
     </article>
-  );
+    );
+  };
+  const current = brandOf(brandList, brand);
   return (
+    <MediaScope.Provider value={{ projectId, storage }}>
     <div className="editorial">
-      <style>{badgeStyles + styles}</style>
+      <style>{badgeStyles + styles + mediaStyles}</style>
       <header className="shell-header">
         <div className="identity">
           <AppIcon
@@ -619,6 +676,13 @@ function Planner({ appName, installId, projectId }: Props) {
       {view !== "settings" && (
         <>
           <div className="toolbar">
+            {current && (
+              <span
+                className="ed-swatch"
+                aria-hidden="true"
+                style={{ background: current.color || "var(--accent)" }}
+              />
+            )}
             <select
               aria-label="Filter by brand"
               value={brand}
@@ -629,8 +693,9 @@ function Planner({ appName, installId, projectId }: Props) {
             >
               <option value="">All brands</option>
               <option value="unassigned">Unassigned</option>
-              {(settings?.brands || []).map((b) => (
-                <option key={b.id} value={b.id}>
+              {brandList.map((b) => (
+                <option key={b.id} value={b.id} style={{ color: b.color || undefined }}>
+                  {"\u25A0 "}
                   {b.name}
                 </option>
               ))}
@@ -873,14 +938,16 @@ function Planner({ appName, installId, projectId }: Props) {
                   <thead>
                     <tr>
                       {[
+                        "",
                         "Content",
+                        "Brand",
                         "Status",
                         "Owner",
                         "Deadline",
                         "Publication",
                         "Approval",
                       ].map((h) => (
-                        <th key={h}>{h}</th>
+                        <th key={h || "cover"}>{h}</th>
                       ))}
                     </tr>
                   </thead>
@@ -890,6 +957,15 @@ function Planner({ appName, installId, projectId }: Props) {
                         key={i.id}
                         className={selected?.id === i.id ? "chosen" : ""}
                       >
+                        <td style={{ width: 56, paddingRight: 0 }}>
+                          {coverOf(i) ? (
+                            <span className="ed-list-thumb">
+                              <MediaThumb entry={coverOf(i)!} />
+                            </span>
+                          ) : (
+                            <span className="ed-list-thumb empty" />
+                          )}
+                        </td>
                         <td>
                           <button
                             className="record-title truncate"
@@ -898,14 +974,13 @@ function Planner({ appName, installId, projectId }: Props) {
                             {i.title}
                           </button>
                           <span className="small dim">
-                            {label(i.format)} ·{" "}
-                            <BrandBadge
-                              brands={settings?.brands || []}
-                              id={i.brand_id}
-                            />
+                            {label(i.format)}
                             {i.campaign && ` · ${i.campaign}`}
                           </span>
                           <div><ChannelChips releases={releasesByItem.get(i.id)} /></div>
+                        </td>
+                        <td>
+                          <BrandBadge brands={brandList} id={i.brand_id} />
                         </td>
                         <td>
                           <Pill value={i.status} />
@@ -971,8 +1046,15 @@ function Planner({ appName, installId, projectId }: Props) {
         )}
       </div>
     </div>
+    </MediaScope.Provider>
   );
 }
+const brandOf = (brands: Brand[], id: string) =>
+  id ? brands.find((b) => b.id === id) : undefined;
+const brandStripe = (brands: Brand[], id: string) => {
+  const b = brandOf(brands, id);
+  return b?.color ? { borderLeftColor: b.color } : undefined;
+};
 function Calendar({
   brands,
   month,
@@ -1032,8 +1114,16 @@ function Calendar({
                     className={`event ${selected === e.item.id ? "chosen" : ""}`}
                     key={`i${e.item.id}`}
                     onClick={() => onOpen(e.item)}
+                    style={brandStripe(brands, e.item.brand_id)}
                   >
-                    <span className="editorial-event-title">{e.item.title}</span>
+                    <span className="editorial-event-title">
+                      {(e.item.media || []).length > 0 && (
+                        <span className="ed-media-mark" title="Has media">
+                          <MediaIcon kind="image" size={12} />{" "}
+                        </span>
+                      )}
+                      {e.item.title}
+                    </span>
                     <span className="editorial-event-meta">
                       <ChannelChips releases={e.releases} compact />
                       <Pill value={e.item.status} />
@@ -1048,6 +1138,7 @@ function Calendar({
                     className={`event part-event ${selected === e.item.id ? "chosen" : ""}`}
                     key={`p${e.item.id}`}
                     onClick={() => onOpen(e.item)}
+                    style={brandStripe(brands, e.item.brand_id)}
                   >
                     <span className="editorial-event-meta">
                       <ChannelChips releases={e.releases} compact />
@@ -1193,7 +1284,7 @@ function Inspector({
   onReleasesChanged: () => Promise<void>;
 }) {
   const [draft, setDraft] = useState(item),
-    [tab, setTab] = useState<"post" | "channels" | "history">("post"),
+    [tab, setTab] = useState<"post" | "channels" | "media" | "history">("post"),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [changed, setChanged] = useState(false),
@@ -1215,7 +1306,13 @@ function Inspector({
     [editing, setEditing] = useState<number | null>(null),
     [adding, setAdding] = useState(false),
     [custom, setCustom] = useState(false),
-    [warnings, setWarnings] = useState<string[]>([]);
+    [warnings, setWarnings] = useState<string[]>([]),
+    [hints, setHints] = useState<string[]>(item.hints || []),
+    [refreshing, setRefreshing] = useState(false);
+  const { projectId } = useMediaScope();
+  // Server media (missing flags, snapshots) replaces the draft's only while
+  // the user has not edited media since the last save.
+  const mediaTouched = useRef(false);
   // The last status the server reported, so a settle (all channels published)
   // can update the header without clobbering a status the user is editing.
   const serverStatus = useRef(item.status);
@@ -1240,6 +1337,9 @@ function Inspector({
           revision: fresh.revision,
           effective_planned_at: fresh.effective_planned_at,
           status: x.status === serverStatus.current ? fresh.status : x.status,
+          ...(mediaTouched.current || fresh.media === undefined
+            ? {}
+            : { media: fresh.media, cover: fresh.cover }),
         }));
         serverStatus.current = fresh.status;
       }
@@ -1271,6 +1371,7 @@ function Inspector({
         tags: split(tagText),
         fields: customFields,
         archived: archived ?? draft.archived,
+        media: draft.media === undefined ? undefined : writableMedia(draft.media),
       };
       const saved: Item = await api(
         draft.id ? `/items/${draft.id}` : "/items",
@@ -1278,6 +1379,8 @@ function Inspector({
         draft.id ? { revision: draft.revision, patch } : patch,
       );
       setDraft(saved);
+      setHints(saved.hints || []);
+      mediaTouched.current = false;
       serverStatus.current = saved.status;
       setChanged(false);
       dirty(false);
@@ -1320,6 +1423,42 @@ function Inspector({
     </Field>
   );
   const active = detail.releases.filter((r) => !r.archived);
+  const media = draft.media || [];
+  const brand = settings.brands.find((b) => b.id === draft.brand_id);
+  const logo = brandLogo(brand, projectId);
+  const editMedia = (next: MediaEntry[]) => {
+    // Removing an entry that came from the attachment links removes the link
+    // too, or the next read would bring it back.
+    const gone = media.filter(
+      (e) => e.from_attachments && e.url && !next.some((n) => n.url === e.url),
+    );
+    if (gone.length)
+      setAttachmentText((t) =>
+        t
+          .split("\n")
+          .filter((l) => !gone.some((g) => g.url === l.trim()))
+          .join("\n"),
+      );
+    mediaTouched.current = true;
+    set("media", next);
+  };
+  const refreshMedia = async () => {
+    setRefreshing(true);
+    setError("");
+    try {
+      const out = await api(`/items/${draft.id}/media/refresh`, "POST", {});
+      setNotice(
+        out?.missing
+          ? `${out.missing} file${out.missing === 1 ? "" : "s"} no longer in Storage.`
+          : "Media checked",
+      );
+      await read();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setRefreshing(false);
+    }
+  };
   return (
     <aside className="inspector" aria-label="Content editor">
       {discard && (
@@ -1332,6 +1471,13 @@ function Inspector({
         </div>
       )}
       <div className="inspector-header">
+        {brand && (
+          <div
+            className="ed-brand-bar"
+            title={brand.name}
+            style={{ background: brand.color || "var(--accent)" }}
+          />
+        )}
         <div className="row between">
           <span className="small dim">
             {draft.id ? `Content #${draft.id}` : "New content"}
@@ -1361,7 +1507,7 @@ function Inspector({
         </div>
       </div>
       <nav className="inspector-tabs" aria-label="Content sections">
-        {(["post", "channels", "history"] as const).map((v) => (
+        {(["post", "channels", "media", "history"] as const).map((v) => (
           <button
             key={v}
             className={`tab ${tab === v ? "selected" : ""}`}
@@ -1370,6 +1516,7 @@ function Inspector({
           >
             {label(v)}
             {v === "channels" ? ` (${active.length})` : ""}
+            {v === "media" && media.length ? ` (${media.length})` : ""}
           </button>
         ))}
       </nav>
@@ -1379,6 +1526,29 @@ function Inspector({
         </div>
       )}
       <div className="inspector-body">
+        {hints.length > 0 && (
+          <p className="note ed-hints" role="status" style={{ marginBottom: 12 }}>
+            {hints.join(" ")}
+          </p>
+        )}
+        {tab === "media" && (
+          <>
+            <MediaEditor
+              media={media}
+              onChange={editMedia}
+              max={MAX_POST_MEDIA}
+              brandId={draft.brand_id || ""}
+              disabled={draft.archived || busy}
+              onRefresh={draft.id ? refreshMedia : undefined}
+              refreshing={refreshing}
+            />
+            <p className="small muted" style={{ marginTop: 12 }}>
+              Optional. The cover shows on the board, list and calendar.
+              Channels use these files unless you pick their own. Save to keep
+              changes; changing media resets approval to pending.
+            </p>
+          </>
+        )}
         {tab === "post" && (
           <div className="stack">
             <Field name="Post">
@@ -1392,18 +1562,38 @@ function Inspector({
             </Field>
             <div className="fields">
               <Field name="Brand">
-                <select
-                  aria-label="Content brand"
-                  value={draft.brand_id || ""}
-                  onChange={(e) => set("brand_id", e.target.value)}
-                >
-                  <option value="">Unassigned</option>
-                  {settings.brands.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name}
-                    </option>
-                  ))}
-                </select>
+                <span className="row" style={{ gap: 6 }}>
+                  {logo ? (
+                    <img
+                      className="ed-brand-logo"
+                      src={logo}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      style={{ width: 22, height: 22, objectFit: "contain", borderRadius: 3, flex: "none" }}
+                    />
+                  ) : (
+                    brand && (
+                      <span
+                        className="ed-swatch"
+                        aria-hidden="true"
+                        style={{ background: brand.color || "var(--accent)" }}
+                      />
+                    )
+                  )}
+                  <select
+                    className="grow"
+                    aria-label="Content brand"
+                    value={draft.brand_id || ""}
+                    onChange={(e) => set("brand_id", e.target.value)}
+                  >
+                    <option value="">Unassigned</option>
+                    {settings.brands.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                </span>
               </Field>
               <Field name="Format">
                 <select
@@ -1637,6 +1827,7 @@ function Inspector({
                   api={api}
                   settings={settings}
                   brandId={draft.brand_id || ""}
+                  postMedia={media}
                   disabled={draft.archived}
                   onCancel={() => setCustom(false)}
                   onSaved={async (out) => {
@@ -1656,6 +1847,13 @@ function Inspector({
                       : r.planned_at
                         ? shortDate(r.planned_at)
                         : "No date"}
+                  </span>
+                  <span className="small dim" title="Media for this channel">
+                    {r.media?.length
+                      ? `${r.media.length} file${r.media.length === 1 ? "" : "s"}`
+                      : media.length
+                        ? "post media"
+                        : ""}
                   </span>
                   <Pill value={r.archived ? "archived" : r.status} />
                   {r.url && (
@@ -1722,6 +1920,7 @@ function Inspector({
                     api={api}
                     settings={settings}
                     brandId={draft.brand_id || ""}
+                    postMedia={media}
                     disabled={draft.archived}
                     onCancel={() => setEditing(null)}
                     onSaved={released}
@@ -1808,7 +2007,9 @@ function ReleaseEditor({
   disabled,
   onSaved,
   onCancel,
+  postMedia = [],
 }: {
+  postMedia?: MediaEntry[];
   brandId: string;
   release: Release;
   api: API;
@@ -1827,7 +2028,10 @@ function ReleaseEditor({
     ),
     [metrics, setMetrics] = useState<Row[]>(view.metrics),
     [metricsChanged, setMetricsChanged] = useState(false),
-    [records, setRecords] = useState<any[]>([]);
+    [records, setRecords] = useState<any[]>([]),
+    // No media of its own means the channel goes out with the post's.
+    [ownMedia, setOwnMedia] = useState(!!release.media?.length),
+    [media, setMedia] = useState<MediaEntry[]>(release.media || []);
   const set = (k: keyof Release, v: unknown) => setR((x) => ({ ...x, [k]: v }));
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
@@ -1850,6 +2054,7 @@ function ReleaseEditor({
         ...pick(r, releaseKeys),
         planned_at: follow ? "" : r.planned_at,
         external_id: r.app ? r.external_id : 0,
+        media: ownMedia ? writableMedia(media) : [],
       };
       // Results are written back only when the user edited metrics, and then
       // every other key goes back exactly as it was read.
@@ -1940,6 +2145,39 @@ function ReleaseEditor({
             onChange={(e) => set("notes", e.target.value)}
           />
         </Field>
+        <div className="wide stack" style={{ gap: 6 }}>
+          <span className="small muted">Media</span>
+          <label className="follow">
+            <input
+              type="radio"
+              name={`editorial-release-media-${r.id || "new"}`}
+              checked={!ownMedia}
+              onChange={() => setOwnMedia(false)}
+            />
+            Use post media
+            {postMedia.length ? ` (${postMedia.length})` : " (none yet)"}
+          </label>
+          <label className="follow">
+            <input
+              type="radio"
+              name={`editorial-release-media-${r.id || "new"}`}
+              checked={ownMedia}
+              onChange={() => setOwnMedia(true)}
+            />
+            Pick files for this channel
+          </label>
+          {ownMedia && (
+            <MediaEditor
+              media={media}
+              onChange={setMedia}
+              max={MAX_CHANNEL_MEDIA}
+              brandId={brandId}
+              fromPost={postMedia}
+              disabled={disabled}
+              label="Channel media"
+            />
+          )}
+        </div>
         <Field name="Optional app">
           <select
             value={r.app}
@@ -2255,11 +2493,12 @@ function SettingsView({
           <h3>Optional connections</h3>
           <p className="small muted" style={{ marginTop: 5 }}>
             Editorial works independently. Connect Social or Campaigns only to
-            link delivery records and refresh results.
+            link delivery records and refresh results, and Storage to pick or
+            upload media and brand logos.
           </p>
         </div>
         <div>
-          {["social", "campaigns"].map((app) => (
+          {["social", "campaigns", "storage"].map((app) => (
             <div className="connection" key={app}>
               <span>{label(app)}</span>
               <span className="small muted">
@@ -2291,8 +2530,10 @@ function SettingsView({
 }
 
 function BrandBadge({ brands, id }: { brands: Brand[]; id: string }) {
+  const { projectId } = useMediaScope();
   const b = brands.find((b) => b.id === id);
   if (!b) return <span className="small dim">Unassigned</span>;
+  const logo = brandLogo(b, projectId);
   return (
     <span
       className="small"
@@ -2303,9 +2544,19 @@ function BrandBadge({ brands, id }: { brands: Brand[]; id: string }) {
         maxWidth: "100%",
       }}
     >
-      {b.logo_url ? (
+      <span
+        className="ed-brand-dot"
+        style={{
+          width: 7,
+          height: 7,
+          borderRadius: 4,
+          background: b.color || "var(--accent)",
+          flexShrink: 0,
+        }}
+      />
+      {logo && (
         <img
-          src={b.logo_url}
+          src={logo}
           alt=""
           referrerPolicy="no-referrer"
           style={{
@@ -2313,16 +2564,6 @@ function BrandBadge({ brands, id }: { brands: Brand[]; id: string }) {
             height: 14,
             objectFit: "contain",
             borderRadius: 3,
-          }}
-        />
-      ) : (
-        <span
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: 4,
-            background: b.color || "var(--accent)",
-            flexShrink: 0,
           }}
         />
       )}
@@ -2341,6 +2582,10 @@ function BrandForm({
   onRemove: () => void;
   onError: (message: string) => void;
 }) {
+  const { projectId, storage } = useMediaScope();
+  const [picking, setPicking] = useState(false),
+    [uploading, setUploading] = useState(false);
+  const logoInput = useRef<HTMLInputElement | null>(null);
   const [profileText, setProfileText] = useState(JSON.stringify(b.operating_profile || {}, null, 2));
   const [profileError, setProfileError] = useState("");
   const setProfile = (key: string, value: unknown) => {
@@ -2386,7 +2631,61 @@ function BrandForm({
             onChange={(e) => onChange({ ...b, logo_url: e.target.value })}
           />
         </Field>
+        {storage && (
+          <div className="wide ed-logo-row">
+            {b.logo_storage_file_id ? (
+              <img src={brandLogo(b, projectId)} alt="" />
+            ) : null}
+            <span className="small muted grow">
+              {b.logo_storage_file_id
+                ? `Logo from Storage file #${b.logo_storage_file_id}; it wins over the URL.`
+                : "Or use an image from Storage."}
+            </span>
+            <Button onClick={() => setPicking(true)}>Pick logo</Button>
+            <Button disabled={uploading} onClick={() => logoInput.current?.click()}>
+              {uploading ? "Uploading…" : "Upload logo"}
+            </Button>
+            <input
+              ref={logoInput}
+              type="file"
+              accept="image/*"
+              hidden
+              aria-label="Upload brand logo"
+              onChange={async (e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (!file) return;
+                setUploading(true);
+                try {
+                  const entry = await uploadMedia(file, projectId, b.id);
+                  onChange({ ...b, logo_storage_file_id: entry.storage_file_id });
+                  onError("");
+                } catch (err) {
+                  onError((err as Error).message);
+                } finally {
+                  setUploading(false);
+                }
+              }}
+            />
+            {b.logo_storage_file_id ? (
+              <Button quiet onClick={() => onChange({ ...b, logo_storage_file_id: undefined })}>
+                Clear
+              </Button>
+            ) : null}
+          </div>
+        )}
       </div>
+      {picking && (
+        <StoragePicker
+          single
+          imagesOnly
+          onClose={() => setPicking(false)}
+          onPick={([entry]) => {
+            if (entry?.storage_file_id) onChange({ ...b, logo_storage_file_id: entry.storage_file_id });
+            setPicking(false);
+          }}
+        />
+      )}
       <details style={{ marginTop: 12 }}>
         <summary>Brand operating profile</summary>
         <p className="small muted">Editorial owns the brand's guidelines and destinations. A Persona Studio identity is optional. Schedules, budgets and execution permissions stay in Processes.</p>

@@ -39,8 +39,8 @@ func TestStandaloneManifestAndPlanning(t *testing.T) {
 	if len(m.Requires.Apps) != 0 {
 		t.Fatal("standalone install must not auto-install apps")
 	}
-	if len(m.Requires.Integrations) != 2 {
-		t.Fatal("expected only two optional integrations")
+	if len(m.Requires.Integrations) != 3 {
+		t.Fatal("expected three optional integrations")
 	}
 	for _, d := range m.Requires.Integrations {
 		if d.Required {

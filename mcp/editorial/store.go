@@ -33,6 +33,7 @@ type ItemData struct {
 	Campaign    string         `json:"campaign"`
 	Sources     []string       `json:"sources"`
 	Attachments []string       `json:"attachments"`
+	Media       []MediaEntry   `json:"media,omitempty"`
 	Tags        []string       `json:"tags"`
 	Fields      map[string]any `json:"fields"`
 	Archived    bool           `json:"archived"`
@@ -49,6 +50,10 @@ type Item struct {
 	EffectivePlannedAt string `json:"effective_planned_at,omitempty"`
 	// Releases is filled only when items_create planned channels inline.
 	Releases []Release `json:"releases,omitempty"`
+	// Cover is the entry surfaces show for the post; computed on read.
+	Cover *MediaEntry `json:"cover,omitempty"`
+	// Hints are gentle suggestions for the writer, returned on writes only.
+	Hints []string `json:"hints,omitempty"`
 }
 type ReleaseData struct {
 	Channel     string         `json:"channel"`
@@ -62,8 +67,10 @@ type ReleaseData struct {
 	Results     map[string]any `json:"results"`
 	SyncedAt    string         `json:"synced_at"`
 	// Error is the last delivery failure a publisher recorded; publishing clears it.
-	Error    string `json:"error,omitempty"`
-	Archived bool   `json:"archived"`
+	Error string `json:"error,omitempty"`
+	// Media is this channel's own cut; empty means the post's media is used.
+	Media    []MediaEntry `json:"media,omitempty"`
+	Archived bool         `json:"archived"`
 }
 type Release struct {
 	ReleaseData
@@ -79,14 +86,16 @@ type Release struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 type Brand struct {
-	ID               string         `json:"id"`
-	Name             string         `json:"name"`
-	Color            string         `json:"color"`
-	LogoURL          string         `json:"logo_url"`
-	SocialAccountIDs []int64        `json:"social_account_ids"`
-	CampaignIDs      []int64        `json:"campaign_ids"`
-	PersonaID        int64          `json:"persona_id,omitempty"`
-	OperatingProfile map[string]any `json:"operating_profile,omitempty"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Color   string `json:"color"`
+	LogoURL string `json:"logo_url"`
+	// LogoStorageFileID points at the logo in Storage; it wins over LogoURL.
+	LogoStorageFileID int64          `json:"logo_storage_file_id,omitempty"`
+	SocialAccountIDs  []int64        `json:"social_account_ids"`
+	CampaignIDs       []int64        `json:"campaign_ids"`
+	PersonaID         int64          `json:"persona_id,omitempty"`
+	OperatingProfile  map[string]any `json:"operating_profile,omitempty"`
 }
 
 func findBrand(s Settings, id string) *Brand {
@@ -214,6 +223,11 @@ func validateItem(d *ItemData, s Settings) error {
 	if d.Fields == nil {
 		d.Fields = map[string]any{}
 	}
+	media, e := normalizeMedia(d.Media, maxItemMedia)
+	if e != nil {
+		return e
+	}
+	d.Media = media
 	return nil
 }
 func validateRelease(d *ReleaseData) error {
@@ -240,6 +254,11 @@ func validateRelease(d *ReleaseData) error {
 	if d.Results == nil {
 		d.Results = map[string]any{}
 	}
+	media, e := normalizeMedia(d.Media, maxReleaseMedia)
+	if e != nil {
+		return e
+	}
+	d.Media = media
 	return nil
 }
 func patchJSON(dst any, patch map[string]any, allowed []string) error {
@@ -277,8 +296,8 @@ func patchJSON(dst any, patch map[string]any, allowed []string) error {
 	return nil
 }
 
-var itemFields = []string{"brand_id", "title", "body", "format", "status", "owner", "deadline", "planned_at", "approval", "reviewer", "campaign", "sources", "attachments", "tags", "fields", "archived"}
-var releaseFields = []string{"channel", "planned_at", "published_at", "url", "status", "notes", "app", "external_id", "results", "error", "archived"}
+var itemFields = []string{"brand_id", "title", "body", "format", "status", "owner", "deadline", "planned_at", "approval", "reviewer", "campaign", "sources", "attachments", "media", "tags", "fields", "archived"}
+var releaseFields = []string{"channel", "planned_at", "published_at", "url", "status", "notes", "app", "external_id", "results", "error", "media", "archived"}
 
 func readItem(db queryer, pid string, id int64) (Item, error) {
 	var i Item
@@ -307,6 +326,12 @@ func history(tx *sql.Tx, pid string, id int64, action string, data any) error {
 	return e
 }
 func saveItem(db *sql.DB, pid string, id, revision int64, patch map[string]any) (Item, error) {
+	return saveItemWith(db, pid, id, revision, patch, false)
+}
+
+// saveItemWith can keep approval for writes that change no reviewed content,
+// like a media metadata refresh or the cleanup's attachment conversion.
+func saveItemWith(db *sql.DB, pid string, id, revision int64, patch map[string]any, keepApproval bool) (Item, error) {
 	tx, e := db.Begin()
 	if e != nil {
 		return Item{}, e
@@ -332,7 +357,7 @@ func saveItem(db *sql.DB, pid string, id, revision int64, patch map[string]any) 
 	}
 	// Approval applies to the reviewed content, not a later edit. A second save is
 	// required to approve changed content, even if approval was supplied in the patch.
-	if before.Approval == "approved" && (before.BrandID != i.BrandID || before.Title != i.Title || before.Body != i.Body || before.Format != i.Format || !reflect.DeepEqual(before.Sources, i.Sources) || !reflect.DeepEqual(before.Attachments, i.Attachments) || !reflect.DeepEqual(before.Fields, i.Fields)) {
+	if before.Approval == "approved" && (before.BrandID != i.BrandID || before.Title != i.Title || before.Body != i.Body || before.Format != i.Format || !reflect.DeepEqual(before.Sources, i.Sources) || !reflect.DeepEqual(before.Attachments, i.Attachments) || !reflect.DeepEqual(mediaRefs(before.Media), mediaRefs(i.Media)) || !reflect.DeepEqual(before.Fields, i.Fields)) && !keepApproval {
 		i.Approval = "pending"
 	}
 	if e = validateItem(&i.ItemData, s); e != nil {
@@ -570,7 +595,7 @@ func listItems(db *sql.DB, pid string, args map[string]any) (any, error) {
 			return nil, e
 		}
 	}
-	applyEffective(items, releases)
+	applyEffective(pid, items, releases)
 	return map[string]any{"items": items, "releases": releases, "total": total, "limit": limit, "offset": offset}, nil
 }
 func itemDetail(db *sql.DB, pid string, id int64, options ...map[string]any) (any, error) {
@@ -609,7 +634,7 @@ func itemDetail(db *sql.DB, pid string, id int64, options ...map[string]any) (an
 		releases = append(releases, r)
 	}
 	presented := []Item{i}
-	applyEffective(presented, releases)
+	applyEffective(pid, presented, releases)
 	i = presented[0]
 	if !optionBool(opts, "include_history", true) {
 		return detailView(i, releases, []map[string]any{}, false, opts), nil
@@ -680,6 +705,9 @@ func saveSettings(db *sql.DB, pid string, args map[string]any) (Settings, error)
 		}
 		if e := validateURL(b.LogoURL); e != nil {
 			return s, e
+		}
+		if b.LogoStorageFileID < 0 {
+			return s, invalid("logo_storage_file_id must be a positive Storage file id")
 		}
 		for _, list := range [][]int64{b.SocialAccountIDs, b.CampaignIDs} {
 			seen := map[int64]bool{}

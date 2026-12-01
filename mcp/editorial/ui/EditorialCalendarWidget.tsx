@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { badgeStyles, DestinationBadges, destinationNames, StatusBadge, statusLabel } from "./EditorialBadges";
 
 type Props = {
@@ -19,6 +19,45 @@ export type CalendarChannel = {
   url?: string;
   follows_item?: boolean;
 };
+
+// A media entry as the calendar carries it: a Storage file or a link.
+export type CalendarCover = {
+  storage_file_id?: number;
+  url?: string;
+  kind?: string;
+  name?: string;
+  alt?: string;
+};
+
+// The project the widget renders for, so a Storage cover can build its link.
+const ProjectContext = createContext("");
+
+// coverSrc is an image source for a cover, or "" when it is not an image.
+// Storage files are served by Storage's content route under the viewer's session.
+export const coverSrc = (cover: CalendarCover | undefined, projectId: string): string => {
+  if (!cover || cover.kind !== "image") return "";
+  if (cover.storage_file_id) {
+    if (!projectId) return "";
+    return `/api/apps/storage/files/${cover.storage_file_id}/content?project_id=${encodeURIComponent(projectId)}`;
+  }
+  return cover.url || "";
+};
+
+const MediaIcon = () => (
+  <svg className="ec-media-icon" viewBox="0 0 16 16" width="10" height="10" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5">
+    <rect x="2" y="3" width="12" height="10" rx="1.5" />
+    <circle cx="6" cy="6.5" r="1.2" />
+    <path d="M2.5 12l3.5-3.5 2.5 2.5 2-2 3 3" />
+  </svg>
+);
+
+function CoverThumb({ cover }: { cover?: CalendarCover }) {
+  const projectId = useContext(ProjectContext);
+  const [failed, setFailed] = useState(false);
+  const src = coverSrc(cover, projectId);
+  if (!src || failed) return null;
+  return <img className="ec-thumb" src={src} alt={cover?.alt || ""} loading="lazy" onError={() => setFailed(true)} />;
+}
 
 export type CalendarEvent = {
   // "post" comes from collapse=true: one entry per post per day, its releases
@@ -42,6 +81,9 @@ export type CalendarEvent = {
   part_of?: boolean;
   // On a part_of entry: the date of the post these channels follow up.
   post_at?: string;
+  // 0.8.0: the visual to show, and whether the entry has any media at all.
+  cover?: CalendarCover;
+  has_media?: boolean;
 };
 
 export type View = "month" | "week" | "list";
@@ -201,6 +243,9 @@ const css = `
 .ec-widget .ec-list .ec-row{gap:8px;padding:8px 14px}
 .ec-widget .ec-list .ec-row + .ec-row{border-top:1px solid var(--color-border,#303030)}
 .ec-widget .ec-list .ec-row:hover{background:var(--color-bg-hover,#1e1e1e)}
+.ec-widget .ec-row:has(.ec-thumb){grid-template-columns:3px minmax(0,1fr) 40px}
+.ec-widget .ec-thumb{width:40px;height:40px;border-radius:5px;object-fit:cover;align-self:center;background:var(--color-bg-hover,#1e1e1e)}
+.ec-widget .ec-media{display:inline-flex;color:var(--color-text-muted,#999)}
 .ec-widget .ec-list .ec-row-content{display:grid;grid-template-columns:5rem minmax(0,1fr);column-gap:8px;row-gap:3px;align-items:center}
 .ec-widget .ec-list-date{color:var(--color-text-muted,#999);font-size:10px}
 .ec-widget .ec-list :is(.ec-title,.ec-list-date,.ec-meta,.ed-status-name){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -424,6 +469,7 @@ export default function EditorialCalendarWidget(props: Props) {
   const fieldLabel = dateField === "deadline" ? "Editorial deadlines" : "Planned publications and releases";
 
   return (
+    <ProjectContext.Provider value={props.projectId || ""}>
     <section className="ec-widget" aria-label="Editorial calendar">
       <style>{badgeStyles + css}</style>
       <header>
@@ -528,6 +574,7 @@ export default function EditorialCalendarWidget(props: Props) {
 
       {truncated && <p className="ec-note">Showing the first events in this range. Open Editorial for the full calendar.</p>}
     </section>
+    </ProjectContext.Provider>
   );
 }
 
@@ -590,6 +637,7 @@ function Grid({
               >
                 <span className="ec-chip-title">{e.title}</span>
                 <span className="ec-chip-meta">
+                  {e.has_media && <span className="ec-media" title="Has media"><MediaIcon /></span>}
                   <DestinationBadges channels={eventDestinations(e)} states={channelStateMap(e)} />
                   {!e.part_of && <StatusBadge value={entryStatus(e)} />}
                 </span>
@@ -678,6 +726,7 @@ function AgendaEntry({ brands, event: e, date }: { brands: Brand[]; event: Calen
           </span>
         </span>
       </span>
+      <CoverThumb cover={e.cover} />
     </a>
   );
 }

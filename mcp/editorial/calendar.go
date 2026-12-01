@@ -41,7 +41,14 @@ type CalendarEvent struct {
 	// PostAt is the post's own effective date on a part_of entry, so a client
 	// can say which post these channels follow up.
 	PostAt string `json:"post_at,omitempty"`
-	postAt string
+	// Cover is the visual to show: a release's own cover, else its post's.
+	// HasMedia says the entry has any media at all, cover or not.
+	Cover    *MediaEntry `json:"cover,omitempty"`
+	HasMedia bool        `json:"has_media,omitempty"`
+	postAt   string
+	// itemCover and itemHasMedia are the post's own, for collapsing.
+	itemCover    *MediaEntry
+	itemHasMedia bool
 }
 
 // CalendarChannel is one release inside a collapsed post entry.
@@ -183,8 +190,11 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 		}
 		sort.Strings(destinations)
 		itemStatus[id] = d.Status
+		media := presentedMedia(d, pid)
+		cover := coverOf(media)
 		events = append(events, CalendarEvent{Kind: "item", Date: dayPart(date), At: date, ItemID: id, Title: d.Title,
-			BrandID: d.BrandID, Format: d.Format, Status: d.Status, Approval: d.Approval, Owner: d.Owner, Destinations: destinations})
+			BrandID: d.BrandID, Format: d.Format, Status: d.Status, Approval: d.Approval, Owner: d.Owner, Destinations: destinations,
+			Cover: cover, HasMedia: len(media) > 0, itemCover: cover, itemHasMedia: len(media) > 0})
 	}
 	e = rows.Err()
 	rows.Close()
@@ -227,9 +237,16 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 				return nil, e
 			}
 			itemStatus[itemID] = id2.Status
+			itemMedia := presentedMedia(id2, pid)
+			itemCover := coverOf(itemMedia)
+			cover := coverOf(rd.Media)
+			if cover == nil {
+				cover = itemCover
+			}
 			events = append(events, CalendarEvent{Kind: "release", Date: dayPart(at), At: at, ItemID: itemID,
 				ReleaseID: id, Title: id2.Title, BrandID: id2.BrandID, Format: id2.Format, Status: rd.Status,
-				Approval: id2.Approval, Owner: id2.Owner, Channel: rd.Channel, URL: rd.URL, FollowsItem: rd.PlannedAt == "", postAt: postAt})
+				Approval: id2.Approval, Owner: id2.Owner, Channel: rd.Channel, URL: rd.URL, FollowsItem: rd.PlannedAt == "", postAt: postAt,
+				Cover: cover, HasMedia: len(rd.Media) > 0 || len(itemMedia) > 0, itemCover: itemCover, itemHasMedia: len(itemMedia) > 0})
 		}
 		e = rows.Err()
 		rows.Close()
@@ -279,6 +296,8 @@ func collapseEvents(events []CalendarEvent, itemStatus map[int64]string) []Calen
 			post.PartOf = ev.Kind != "item"
 			if post.PartOf {
 				post.PostAt = ev.postAt
+			} else {
+				post.Cover, post.HasMedia = ev.itemCover, ev.itemHasMedia
 			}
 			n = len(out)
 			index[k] = n
@@ -291,6 +310,8 @@ func collapseEvents(events []CalendarEvent, itemStatus map[int64]string) []Calen
 			out[n].Destinations = ev.Destinations
 			out[n].PartOf = false
 			out[n].PostAt = ""
+			// The post's own visual wins once its item row is in the day.
+			out[n].Cover, out[n].HasMedia = ev.itemCover, ev.itemHasMedia
 			continue
 		}
 		out[n].Channels = append(out[n].Channels, CalendarChannel{ReleaseID: ev.ReleaseID, Channel: ev.Channel, Status: ev.Status, At: ev.At, URL: ev.URL, FollowsItem: ev.FollowsItem})
