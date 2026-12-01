@@ -394,7 +394,9 @@ test("covers and brand colours show on board, list and calendar", async () => {
   );
   const event = [...document.querySelectorAll(".event")].find((e) => e.textContent?.includes("Covered post"))!;
   expect(event.getAttribute("style")).toContain("border-left-color");
-  expect(event.querySelector(".ed-media-mark")).not.toBeNull();
+  expect(event.querySelector(".ed-event-thumb img")!.getAttribute("src")).toContain("/files/5/content");
+  const plainEvent = [...document.querySelectorAll(".event")].find((e) => e.textContent?.includes("Plain post"));
+  if (plainEvent) expect(plainEvent.querySelector(".ed-format-thumb")).not.toBeNull();
   await click(buttons("Board")[0]);
   const cards = [...document.querySelectorAll(".content-card")];
   const covered = cards.find((c) => c.textContent?.includes("Covered post"))!;
@@ -409,8 +411,11 @@ test("covers and brand colours show on board, list and calendar", async () => {
   expect(heads.slice(0, 3)).toEqual(["", "Content", "Brand"]);
   const rows = [...document.querySelectorAll("tbody tr")];
   expect(rows[0].querySelector(".ed-list-thumb img")).not.toBeNull();
-  expect(rows[1].querySelector(".ed-list-thumb.empty")).not.toBeNull();
-  expect(rows[0].querySelector(".ed-brand-dot")!.getAttribute("style")).toContain("background");
+  // No image: the format icon, never the empty-state block.
+  expect(rows[1].querySelector(".ed-list-thumb .ed-format-thumb")).not.toBeNull();
+  expect(rows[1].querySelector(".empty")).toBeNull();
+  // A brand with a logo shows the logo, ringed in its colour; without one, the dot.
+  expect(rows[0].querySelector(".ed-brand-logo")!.getAttribute("src")).toContain("/files/9/content");
 });
 
 test("channels use the post media unless they pick their own", async () => {

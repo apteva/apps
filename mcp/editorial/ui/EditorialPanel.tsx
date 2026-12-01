@@ -16,6 +16,7 @@ import {
   MediaIcon,
   MediaScope,
   MediaThumb,
+  PostThumb,
   mediaStyles,
   StoragePicker,
   uploadMedia,
@@ -957,14 +958,10 @@ function Planner({ appName, installId, projectId }: Props) {
                         key={i.id}
                         className={selected?.id === i.id ? "chosen" : ""}
                       >
-                        <td style={{ width: 56, paddingRight: 0 }}>
-                          {coverOf(i) ? (
-                            <span className="ed-list-thumb">
-                              <MediaThumb entry={coverOf(i)!} />
-                            </span>
-                          ) : (
-                            <span className="ed-list-thumb empty" />
-                          )}
+                        <td style={{ width: 64, paddingRight: 0 }}>
+                          <span className="ed-list-thumb">
+                            <PostThumb item={i} color={brandOf(brandList, i.brand_id)?.color} />
+                          </span>
                         </td>
                         <td>
                           <button
@@ -1116,13 +1113,11 @@ function Calendar({
                     onClick={() => onOpen(e.item)}
                     style={brandStripe(brands, e.item.brand_id)}
                   >
-                    <span className="editorial-event-title">
-                      {(e.item.media || []).length > 0 && (
-                        <span className="ed-media-mark" title="Has media">
-                          <MediaIcon kind="image" size={12} />{" "}
-                        </span>
-                      )}
-                      {e.item.title}
+                    <span className="ed-event-head">
+                      <span className="ed-event-thumb">
+                        <PostThumb item={e.item} color={brandOf(brands, e.item.brand_id)?.color} />
+                      </span>
+                      <span className="editorial-event-title">{e.item.title}</span>
                     </span>
                     <span className="editorial-event-meta">
                       <ChannelChips releases={e.releases} compact />
@@ -2535,37 +2530,12 @@ function BrandBadge({ brands, id }: { brands: Brand[]; id: string }) {
   if (!b) return <span className="small dim">Unassigned</span>;
   const logo = brandLogo(b, projectId);
   return (
-    <span
-      className="small"
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        gap: 5,
-        maxWidth: "100%",
-      }}
-    >
-      <span
-        className="ed-brand-dot"
-        style={{
-          width: 7,
-          height: 7,
-          borderRadius: 4,
-          background: b.color || "var(--accent)",
-          flexShrink: 0,
-        }}
-      />
-      {logo && (
-        <img
-          src={logo}
-          alt=""
-          referrerPolicy="no-referrer"
-          style={{
-            width: 14,
-            height: 14,
-            objectFit: "contain",
-            borderRadius: 3,
-          }}
-        />
+    <span className="small" style={{ display: "inline-flex", alignItems: "center", gap: 6, maxWidth: "100%" }}>
+      {logo ? (
+        <img className="ed-brand-logo" src={logo} alt="" referrerPolicy="no-referrer"
+          style={{ boxShadow: b.color ? `0 0 0 1px ${b.color}` : undefined }} />
+      ) : (
+        <span className="ed-brand-dot" style={{ width: 8, height: 8, borderRadius: 4, background: b.color || "var(--accent)", flexShrink: 0 }} />
       )}
       <span className="truncate">{b.name}</span>
     </span>
