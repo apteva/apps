@@ -38,6 +38,10 @@ type CalendarEvent struct {
 	// PartOf marks a collapsed entry that carries only releases: the post's own
 	// date is another day (or the deadline view hides it).
 	PartOf bool `json:"part_of,omitempty"`
+	// PostAt is the post's own effective date on a part_of entry, so a client
+	// can say which post these channels follow up.
+	PostAt string `json:"post_at,omitempty"`
+	postAt string
 }
 
 // CalendarChannel is one release inside a collapsed post entry.
@@ -192,7 +196,7 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 	// and not to a deadline one. The panel draws them under the same rule.
 	if field == "planned_at" && boolArg(args, "include_releases", true) {
 		releaseDate := releaseEffSQL("r", "i")
-		releaseSQL := "SELECT r.id,r.item_id,r.data,i.data," + releaseDate + " FROM editorial_releases r" +
+		releaseSQL := "SELECT r.id,r.item_id,r.data,i.data," + releaseDate + "," + itemEffSQL("i") + " FROM editorial_releases r" +
 			" JOIN editorial_items i ON i.project_id=r.project_id AND i.id=r.item_id" +
 			" WHERE r.project_id=? AND json_extract(r.data,'$.archived')=? AND json_extract(i.data,'$.archived')=?" +
 			" AND substr(" + releaseDate + ",1,10) BETWEEN ? AND ?"
@@ -207,8 +211,8 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 		}
 		for rows.Next() {
 			var id, itemID int64
-			var rawRelease, rawItem, at string
-			if e = rows.Scan(&id, &itemID, &rawRelease, &rawItem, &at); e != nil {
+			var rawRelease, rawItem, at, postAt string
+			if e = rows.Scan(&id, &itemID, &rawRelease, &rawItem, &at, &postAt); e != nil {
 				rows.Close()
 				return nil, e
 			}
@@ -225,7 +229,7 @@ func calendarEvents(db *sql.DB, pid string, args map[string]any) (any, error) {
 			itemStatus[itemID] = id2.Status
 			events = append(events, CalendarEvent{Kind: "release", Date: dayPart(at), At: at, ItemID: itemID,
 				ReleaseID: id, Title: id2.Title, BrandID: id2.BrandID, Format: id2.Format, Status: rd.Status,
-				Approval: id2.Approval, Owner: id2.Owner, Channel: rd.Channel, URL: rd.URL, FollowsItem: rd.PlannedAt == ""})
+				Approval: id2.Approval, Owner: id2.Owner, Channel: rd.Channel, URL: rd.URL, FollowsItem: rd.PlannedAt == "", postAt: postAt})
 		}
 		e = rows.Err()
 		rows.Close()
@@ -273,6 +277,9 @@ func collapseEvents(events []CalendarEvent, itemStatus map[int64]string) []Calen
 			post.Kind, post.ReleaseID, post.Channel, post.URL, post.FollowsItem, post.Channels = "post", 0, "", "", false, []CalendarChannel{}
 			post.Status = itemStatus[ev.ItemID]
 			post.PartOf = ev.Kind != "item"
+			if post.PartOf {
+				post.PostAt = ev.postAt
+			}
 			n = len(out)
 			index[k] = n
 			out = append(out, post)
@@ -283,6 +290,7 @@ func collapseEvents(events []CalendarEvent, itemStatus map[int64]string) []Calen
 			out[n].At = ev.At
 			out[n].Destinations = ev.Destinations
 			out[n].PartOf = false
+			out[n].PostAt = ""
 			continue
 		}
 		out[n].Channels = append(out[n].Channels, CalendarChannel{ReleaseID: ev.ReleaseID, Channel: ev.Channel, Status: ev.Status, At: ev.At, URL: ev.URL, FollowsItem: ev.FollowsItem})
