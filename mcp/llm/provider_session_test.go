@@ -79,3 +79,16 @@ func TestOpenCodeGoGetsAStableSessionPerToken(t *testing.T) {
 		t.Fatalf("openai got a session header: %q", s)
 	}
 }
+
+// Billing apps that count calls settle one per completed request.
+func TestSettlementPayloadCountsOneCallPerCompletedRequest(t *testing.T) {
+	if q := settlementPayload(&UsageEvent{Status: "completed"}, false)["quantity"]; q != int64(1) {
+		t.Fatalf("completed quantity = %v", q)
+	}
+	if q := settlementPayload(&UsageEvent{Status: "error"}, false)["quantity"]; q != int64(0) {
+		t.Fatalf("failed quantity = %v", q)
+	}
+	if q := settlementPayload(&UsageEvent{Status: "completed"}, true)["quantity"]; q != int64(1) {
+		t.Fatalf("partial quantity = %v", q)
+	}
+}
