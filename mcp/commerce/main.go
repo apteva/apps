@@ -64,7 +64,7 @@ func (a *App) EventHandlers() []sdk.EventHandler {
 }
 
 func (a *App) HTTPRoutes() []sdk.Route {
-	return []sdk.Route{
+	routes := []sdk.Route{
 		{Pattern: "/admin/summary", Handler: a.handleSummary},
 		{Pattern: "/admin/stores", Handler: a.handleStores},
 		{Pattern: "/admin/stores/", Handler: a.handleStore},
@@ -88,10 +88,20 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/admin/storefront", Handler: a.handleStorefrontConfiguration},
 		{Pattern: "/admin/marketing-channel", Handler: a.handleMarketingChannel},
 	}
+	return append(routes, commerceImports.Routes(importRequestContext)...)
+}
+
+// importRequestContext scopes an /imports request to its project.
+func importRequestContext(r *http.Request) *sdk.AppCtx {
+	ctx, _, err := requestAppContext(r)
+	if err != nil {
+		return globalCtx
+	}
+	return ctx
 }
 
 func (a *App) MCPTools() []sdk.Tool {
-	return []sdk.Tool{
+	tools := []sdk.Tool{
 		{Name: "commerce_stores_create", Description: "Create a store. Args: slug, name, default_currency?, default_locale?, timezone?.", InputSchema: schemaObject(storeProps(), []string{"slug", "name"}), Handler: a.toolStoresCreate},
 		{Name: "commerce_stores_list", Description: "List stores.", InputSchema: schemaObject(map[string]any{}, nil), Handler: a.toolStoresList},
 		{Name: "commerce_stores_get", Description: "Fetch one store by id or slug.", InputSchema: schemaObject(map[string]any{"id": typ("integer"), "slug": typ("string")}, nil), Handler: a.toolStoresGet},
@@ -150,6 +160,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "commerce_marketing_channel_disconnect", Description: "Disable a store marketing channel and remove it from the published storefront. Args: store_id, provider? (meta|google, defaults to meta).", InputSchema: schemaObject(map[string]any{"store_id": typ("integer")}, []string{"store_id"}), Handler: a.toolMarketingChannelDisconnect},
 		{Name: "commerce_marketing_channel_public_get", Description: "Return browser-public tracking configuration for a store as channels[], with the Meta channel mirrored at the top level for storefronts published before 0.9.0. Args: store_id.", InputSchema: schemaObject(map[string]any{"store_id": typ("integer")}, []string{"store_id"}), Handler: a.toolMarketingChannelPublicGet},
 	}
+	return append(tools, commerceImports.Tools()...)
 }
 
 type Store struct {
