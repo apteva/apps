@@ -17,7 +17,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: notes
 display_name: Notes
-version: 0.3.2
+version: 0.4.0
 description: Simple searchable notes for Apteva agents and human teams.
 author: Apteva
 icon: /ui/icon.svg
@@ -25,11 +25,23 @@ icon_style: monochrome
 scopes: [project, global]
 requires:
   permissions: [db.write.app]
-  integrations: []
+  integrations:
+    - role: notion_source
+      kind: integration
+      label: Notion (import)
+      compatible_slugs: [notion]
 provides:
+  imports:
+    - source: notion
+      role: notion_source
+      label: Import pages from Notion
+      description: "Every page the connection can see becomes a note, in a folder named after its parent. Database rows keep their properties. Images, files and comments are not imported."
   http_routes:
     - prefix: /
   mcp_tools:
+    - { name: imports_list,  description: "List the services Notes can import from." }
+    - { name: import_start,  description: "Start importing from a connected service." }
+    - { name: import_status, description: "Progress and result of an import run." }
     - { name: notes_create,  description: "Create a note." }
     - { name: notes_get,     description: "Fetch one note by id." }
     - { name: notes_update,  description: "Patch a note." }
@@ -64,9 +76,17 @@ upgrade_policy: auto-patch
 
 var globalCtx *sdk.AppCtx
 
-type App struct{}
+type App struct {
+	imports *sdk.Imports
+}
 
-func main() { sdk.Run(&App{}) }
+func main() { sdk.Run(newApp()) }
+
+func newApp() *App {
+	a := &App{}
+	a.imports = sdk.NewImports(a.importSources()...)
+	return a
+}
 
 func (a *App) Manifest() sdk.Manifest {
 	m, err := sdk.ParseManifest([]byte(manifestYAML))
@@ -91,16 +111,17 @@ func (a *App) Workers() []sdk.Worker             { return nil }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 
 func (a *App) HTTPRoutes() []sdk.Route {
-	return []sdk.Route{
+	routes := []sdk.Route{
 		{Pattern: "/notes", Handler: a.handleNotes},
 		{Pattern: "/notes/", Handler: a.handleNoteItem},
 		{Pattern: "/folders", Handler: a.handleFolders},
 		{Pattern: "/folders/", Handler: a.handleFolderItem},
 	}
+	return append(routes, a.imports.Routes(requestCtx)...)
 }
 
 func (a *App) MCPTools() []sdk.Tool {
-	return append(a.noteTools(), a.folderTools()...)
+	return append(append(a.noteTools(), a.folderTools()...), a.imports.Tools()...)
 }
 
 func (a *App) noteTools() []sdk.Tool {

@@ -517,6 +517,7 @@ export default function NotesPanel({ projectId }: NativePanelProps) {
           </div>
         )}
       </div>
+      <ImportBox url={url} onImported={() => { loadActive(); loadFolders(); }} />
     </nav>
   );
 
@@ -892,6 +893,147 @@ function FolderDialog({ state, onCancel, onSubmit, narrow }: { state: DialogStat
           </button>
         </div>
       </form>
+    </div>
+  );
+}
+
+interface ImportRun {
+  id: string;
+  status: "running" | "succeeded" | "failed";
+  preview: boolean;
+  total: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+  failed: number;
+  current?: string;
+  error?: string;
+}
+
+interface ImportSource {
+  source: string;
+  label?: string;
+  description?: string;
+  connected: boolean;
+  imported: number;
+  last_run?: ImportRun;
+}
+
+function importSummary(run: ImportRun): string {
+  if (run.status === "failed") return `Import stopped: ${run.error || "unknown error"}`;
+  const parts: string[] = [];
+  if (run.created) parts.push(`${run.created} new`);
+  if (run.updated) parts.push(`${run.updated} updated`);
+  if (run.skipped) parts.push(`${run.skipped} skipped`);
+  if (run.failed) parts.push(`${run.failed} failed`);
+  if (parts.length === 0) return "Everything is up to date.";
+  return parts.join(", ") + ".";
+}
+
+// The services this app can import from, at the foot of the folder list.
+// Renders nothing when the app offers none.
+function ImportBox({ url, onImported }: { url: (path: string) => string; onImported: () => void }) {
+  const [sources, setSources] = useState<ImportSource[]>([]);
+  const [run, setRun] = useState<ImportRun | null>(null);
+  const [error, setError] = useState("");
+  // The parent passes a new function on every render; the poll must not
+  // restart for that.
+  const onImportedRef = useRef(onImported);
+  onImportedRef.current = onImported;
+
+  const load = useCallback(async () => {
+    try {
+      const res = await fetch(url("/imports"), { credentials: "same-origin" });
+      if (!res.ok) return;
+      const data = await res.json();
+      const list: ImportSource[] = data.sources ?? [];
+      setSources(list);
+      // An import started elsewhere (an agent, another tab) is followed too.
+      const active = list.find((s) => s.last_run?.status === "running")?.last_run;
+      if (active) setRun((current) => current ?? active);
+    } catch {
+      // The box is optional: no sources, no box.
+    }
+  }, [url]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const runId = run?.status === "running" ? run.id : "";
+  useEffect(() => {
+    if (!runId) return;
+    let stopped = false;
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch(url(`/imports/runs?id=${encodeURIComponent(runId)}`), { credentials: "same-origin" });
+        if (!res.ok || stopped) return;
+        const next: ImportRun = await res.json();
+        setRun(next);
+        if (next.status !== "running") {
+          load();
+          onImportedRef.current();
+        }
+      } catch {
+        // Keep polling; the run goes on in the app whatever the network does.
+      }
+    }, 1000);
+    return () => { stopped = true; clearInterval(timer); };
+  }, [runId, url, load]);
+
+  const start = async (source: string) => {
+    setError("");
+    try {
+      const res = await fetch(url("/imports/start"), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setRun(data);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  if (sources.length === 0) return null;
+  const running = run?.status === "running";
+  return (
+    <div style={{ borderTop: `1px solid ${C.border}`, padding: "10px 14px", display: "flex", flexDirection: "column", gap: 8 }}>
+      <span style={{ fontSize: 11, color: C.dim, textTransform: "uppercase", letterSpacing: 0.6 }}>Import</span>
+      {sources.map((s) => {
+        const name = s.source.charAt(0).toUpperCase() + s.source.slice(1);
+        const shown = run && (running || run.id === s.last_run?.id) ? run : s.last_run;
+        return (
+          <div key={s.source} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {s.connected ? (
+              <button
+                type="button"
+                disabled={running}
+                title={s.description}
+                onClick={() => start(s.source)}
+                style={{ ...resetButton, padding: "6px 10px", borderRadius: 4, fontSize: 12, textAlign: "left", color: running ? C.dim : C.text, border: `1px solid ${C.border}`, cursor: running ? "default" : "pointer" }}
+              >
+                {running ? `Importing from ${name}…` : s.imported > 0 ? `Import changes from ${name}` : s.label || `Import from ${name}`}
+              </button>
+            ) : (
+              <span style={{ fontSize: 12, color: C.dim, lineHeight: 1.5 }}>
+                Connect {name} in this app's settings to import from it.
+              </span>
+            )}
+            {running && run && (
+              <span style={{ fontSize: 12, color: C.dim, lineHeight: 1.4, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {run.created + run.updated + run.unchanged + run.skipped + run.failed}{run.total ? ` of ${run.total}` : ""}{run.current ? ` · ${run.current}` : ""}
+              </span>
+            )}
+            {!running && shown && !shown.preview && (
+              <span style={{ fontSize: 12, color: shown.status === "failed" ? C.error : C.dim, lineHeight: 1.4 }}>{importSummary(shown)}</span>
+            )}
+          </div>
+        );
+      })}
+      {error && <span style={{ fontSize: 12, color: C.error, lineHeight: 1.4 }}>{error}</span>}
     </div>
   );
 }
