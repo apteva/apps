@@ -33,9 +33,14 @@ func TestReverseTunnelLoginCheck(t *testing.T) {
 		{"AllowGroups wildcard", "WARNING allowgroups apteva-*\n" + tunnelGroups, "", ""},
 		{"DenyUsers apteva-tunnel", "WARNING denyusers apteva-tunnel\n" + tunnelGroups, "DenyUsers apteva-tunnel", ""},
 		{"DenyUsers wins over AllowUsers", "WARNING allowusers *\nWARNING denyusers apteva-*\n" + tunnelGroups, "DenyUsers apteva-*", ""},
-		// A deny limited to one host is still refused: it is safer than a
-		// tunnel that fails from that address.
-		{"host-limited DenyUsers", "WARNING denyusers apteva-tunnel@1.2.3.4\n" + tunnelGroups, "DenyUsers apteva-tunnel@1.2.3.4", ""},
+		// A deny limited to some hosts only blocks machines connecting from
+		// there: a note, not a refusal. Only "*" covers every address.
+		{"DenyUsers one IP for everyone", "WARNING denyusers *@188.241.241.250\n" + tunnelGroups, "", "from 188.241.241.250"},
+		{"DenyUsers CIDR for the account", "WARNING denyusers apteva-tunnel@10.0.0.0/8\n" + tunnelGroups, "", "from 10.0.0.0/8"},
+		{"DenyUsers *", "WARNING denyusers *\n" + tunnelGroups, "DenyUsers *", ""},
+		{"DenyUsers *@*", "WARNING denyusers *@*\n" + tunnelGroups, "DenyUsers *@*", ""},
+		{"DenyUsers other account on a host", "WARNING denyusers root@1.2.3.4\n" + tunnelGroups, "", ""},
+		{"AllowUsers account@*", "WARNING allowusers apteva-tunnel@*\n" + tunnelGroups, "", ""},
 		{"DenyUsers other account", "WARNING denyusers root\n" + tunnelGroups, "", ""},
 		{"DenyGroups", "WARNING denygroups apteva-tunnel\n" + tunnelGroups, "DenyGroups apteva-tunnel", ""},
 		{"no groups reported", "WARNING allowgroups apteva-tunnel\nGROUPS\n", "AllowGroups", ""},
@@ -96,10 +101,10 @@ func TestReverseTunnelRegistrationReportsLoginRestrictions(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 
-	server.head = "WARNING allowusers root@83.44.223.181\nWARNING allowusers apteva-tunnel@83.44.223.181\nGROUPS apteva-tunnel\n"
+	server.head = "WARNING allowusers root@83.44.223.181\nWARNING allowusers apteva-tunnel@83.44.223.181\nWARNING denyusers *@188.241.241.250\nGROUPS apteva-tunnel\n"
 	_, auth := registerTunnel(t, ctx, "apteva-pi3")
 	note, _ := auth["tunnel_source_note"].(string)
-	if !strings.Contains(note, "83.44.223.181") || auth["command"] == "" {
+	if !strings.Contains(note, "83.44.223.181") || !strings.Contains(note, "188.241.241.250") || auth["command"] == "" {
 		t.Fatalf("authorization %+v", auth)
 	}
 
@@ -107,5 +112,21 @@ func TestReverseTunnelRegistrationReportsLoginRestrictions(t *testing.T) {
 	_, auth = registerTunnel(t, ctx, "Open")
 	if _, ok := auth["tunnel_source_note"]; ok {
 		t.Fatalf("note without a host restriction: %+v", auth)
+	}
+}
+
+// Prod's sshd: the account is only admitted from one address and one other
+// address is blocked for everyone. Both rules reach instance_register as one
+// note.
+func TestReverseTunnelLoginCheckCombinesNotes(t *testing.T) {
+	head := "WARNING allowusers root@83.44.223.181\nWARNING allowusers apteva-tunnel@83.44.223.181\nWARNING denyusers *@188.241.241.250\nGROUPS apteva-tunnel\n"
+	note, err := reverseTunnelLoginCheck(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"only accepts the apteva-tunnel account from 83.44.223.181", "DenyUsers blocks the apteva-tunnel account from 188.241.241.250"} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("note %q missing %q", note, want)
+		}
 	}
 }

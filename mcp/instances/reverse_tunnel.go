@@ -236,10 +236,10 @@ func ensureReverseTunnelServer() (string, string, error) {
 // Applies sshd's login checks to the tunnel account the way sshd does
 // (DenyUsers, AllowUsers, DenyGroups, AllowGroups; all must pass). Users are
 // matched on the part before the first "@" with sshd's "*" and "?" wildcards;
-// sshd has no negation there. A host part limits where machines may connect
-// from, which is only known when they connect: a deny entry with one is
-// refused anyway, and allow entries that only admit the account from certain
-// hosts produce a note instead of an error.
+// sshd has no negation there. A host part limits the entry to the addresses
+// machines connect from, which are only known when they connect: deny entries
+// with a host part other than "*", and allow entries that only admit the
+// account from certain hosts, produce notes instead of errors.
 func reverseTunnelLoginCheck(head string) (string, error) {
 	entries := map[string][]string{}
 	groups := []string{}
@@ -260,12 +260,20 @@ func reverseTunnelLoginCheck(head string) (string, error) {
 		user, host, _ := strings.Cut(entry, "@")
 		return user, host
 	}
+	notes, denied := []string{}, []string{}
 	for _, entry := range entries["denyusers"] {
-		if user, _ := userPart(entry); sshdWildcardMatch(user, reverseTunnelUser) {
+		user, host := userPart(entry)
+		if !sshdWildcardMatch(user, reverseTunnelUser) {
+			continue
+		}
+		if host == "" || host == "*" {
 			return "", refuse("DenyUsers", entry)
 		}
+		denied = append(denied, host)
 	}
-	note := ""
+	if len(denied) > 0 {
+		notes = append(notes, fmt.Sprintf("DenyUsers blocks the %s account from %s: machines can't connect from there.", reverseTunnelUser, strings.Join(denied, ", ")))
+	}
 	if allow := entries["allowusers"]; len(allow) > 0 {
 		hosts, open := []string{}, false
 		for _, entry := range allow {
@@ -273,7 +281,7 @@ func reverseTunnelLoginCheck(head string) (string, error) {
 			if !sshdWildcardMatch(user, reverseTunnelUser) {
 				continue
 			}
-			if host == "" {
+			if host == "" || host == "*" {
 				open = true
 			} else {
 				hosts = append(hosts, host)
@@ -283,7 +291,7 @@ func reverseTunnelLoginCheck(head string) (string, error) {
 			return "", refuse("AllowUsers", strings.Join(allow, " "))
 		}
 		if !open {
-			note = fmt.Sprintf("This server's SSH configuration only accepts the %s account from %s: machines must reach this server from there, or their tunnel is refused.", reverseTunnelUser, strings.Join(hosts, ", "))
+			notes = append(notes, fmt.Sprintf("This server's SSH configuration only accepts the %s account from %s: machines must reach this server from there, or their tunnel is refused.", reverseTunnelUser, strings.Join(hosts, ", ")))
 		}
 	}
 	for _, entry := range entries["denygroups"] {
@@ -304,7 +312,7 @@ func reverseTunnelLoginCheck(head string) (string, error) {
 			return "", refuse("AllowGroups", strings.Join(allow, " "))
 		}
 	}
-	return note, nil
+	return strings.Join(notes, " "), nil
 }
 
 // sshd's match_pattern: "*" matches any run, "?" one character, all else is

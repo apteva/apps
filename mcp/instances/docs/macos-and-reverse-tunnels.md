@@ -105,10 +105,13 @@ The first tunnel registration sets up the server through local host 0:
   (`sshd -T` prints one line per entry): `DenyUsers`, `AllowUsers`,
   `DenyGroups`, `AllowGroups`, with sshd's `*` and `?` wildcards (sshd has no
   `!` negation in these). It refuses when any of them keeps `apteva-tunnel`
-  out, or when a deny entry names it, even one limited to a host. When
-  `AllowUsers` only admits `apteva-tunnel@<host>`, registration goes ahead and
-  `instance_register` returns `tunnel_source_note`: machines must reach this
-  server from that address, or their tunnel is refused.
+  out everywhere. Entries with a host part (`user@1.2.3.4`,
+  `user@10.0.0.0/8`) only apply to machines connecting from those addresses,
+  so they give notes, not refusals: when `AllowUsers` only admits
+  `apteva-tunnel@<host>`, or `DenyUsers` blocks it from `<host>`,
+  registration goes ahead and `instance_register` returns
+  `tunnel_source_note` naming the addresses. A host part of `*` covers every
+  address and counts as no host part.
 
 ### Keys
 
