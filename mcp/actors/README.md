@@ -1,5 +1,7 @@
 # Actors
 
+Actors v0.13.0 guards native sends with `once_key` and scopes native taps to one list entry with `native_container`. See [Native sends and list entries](#native-sends-and-list-entries-v0130).
+
 Actors v0.11.0 waits for read views to show rows or their verified empty state before judging them, and lets configuration clicks confirm what they open and retry once. See [Settled views and confirmed configuration clicks](#settled-views-and-confirmed-configuration-clicks-v0110).
 
 Actors v0.10.0 adds `read_video_frames`: a read-only step that saves frames of a video on the current page at exact times or a fixed interval, and `actors_run_frames`, which hands those frames to an agent as images. See [Video frames](#video-frames-v0100).
@@ -546,6 +548,10 @@ markers that must all be on screen before Computer acts:
   text-entry and password fields, and is allowed in `read_only` operations.
   Markers and guards are rechecked on every screen; if they stop matching
   while paging, the step fails and saves nothing.
+- `native_tap` and `native_read` accept `native_container` (Android, Actors
+  0.13.0, Computer 0.18.0+): `native_target` is then `ITEM >> PART`, resolved
+  inside the one entry of that list containing ITEM. See
+  [Native sends and list entries](#native-sends-and-list-entries-v0130).
 - `native_type_secret` enters a `secret_ref` into `native_target`;
   `native_type_private` with `mode: "keypad"` taps a numeric secret digit by
   digit.
@@ -565,6 +571,37 @@ optional secret steps are rejected. These steps need a Computer release that
 reports the native actions in its Mobile capabilities; otherwise the
 capability preflight fails the run before any input.
 
+
+### Native sends and list entries (v0.13.0)
+
+A `native_tap` that sends, posts or pays may set `once_key` (and
+`once_scope`), exactly like a consequential web click: the key is reserved
+durably for that actor and operation before the tap, and any later attempt with
+the same key, from a retry, a re-run or another revision, is refused before
+Computer is called. The reservation is kept whatever the outcome; a failed tap
+is recorded as `uncertain`, so check the app (for example read the
+conversation) before issuing a new key. `once_key` is accepted only on
+`native_tap`, never on optional steps or in `read_only` operations. Verify the
+destination (the conversation header, the account) with `native_values` or
+`native_wait` markers before the guarded tap, and confirm the result after it.
+
+Feeds and similar lists often expose the same control in every entry (Comment,
+Like) without a clickable row around it, so `ROW >> PART` cannot tell them
+apart. Give `native_tap` or `native_read` a `native_container` and the target
+`ITEM >> PART` is resolved inside one entry of that list: ITEM (exact text, id
+or description, such as an author's name) must appear in exactly one entry and
+PART must be one enabled element inside it, with its centre inside the list.
+Entries are the list's items as `native_read_list` groups them. Otherwise the
+step fails without tapping. To bring the control into view first, give
+`native_scroll_to` the same `ITEM >> PART` target with `native_rows: "items"`;
+it swipes until that entry's PART is inside the list. Both need Computer
+0.18.0+ (`native_list_target`); an older Computer fails the run before any
+input.
+
+```json
+{"action": "native_tap", "native_app": "com.example", "native_required": ["Home"],
+ "native_container": "example:id/feed", "native_target": "{{post_author}} >> Comment"}
+```
 
 ## Platform variants (v0.6.0)
 
