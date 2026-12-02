@@ -143,9 +143,6 @@ func (a *App) createOrContinuePlanChange(ctx *sdk.AppCtx, args map[string]any) (
 	if !fromPlan.SubscriptionRequired || !targetPlan.SubscriptionRequired {
 		return nil, errors.New("plan changes require subscription-backed source and target plans")
 	}
-	if _, err := planChangeAddonCheck(ctx.AppDB(), pid, acct.ID, targetPlan); err != nil {
-		return nil, err
-	}
 	fromProduct, targetProduct := int64PtrValue(fromPlan.CatalogProductID), int64PtrValue(targetPlan.CatalogProductID)
 	if fromProduct == 0 || targetProduct == 0 {
 		return nil, errors.New("both plans must reference a Catalog product")
@@ -577,6 +574,11 @@ func (a *App) finalizePlanChange(ctx *sdk.AppCtx, pid, changeID string) error {
 		return err
 	}
 	pricing.invalidateAccount(pid, acct.ID)
+	// v0.18.0: add-ons the new plan doesn't offer are cancelled at period
+	// end; purchases it now includes stop being charged.
+	if moved, err := dbAccountGet(ctx.AppDB(), pid, acct.ID); err == nil && moved != nil {
+		a.settleAddonsAfterPlanChange(ctx, pid, moved, fromPlan, targetPlan)
+	}
 	// Grant the new plan's included usage; only the difference over what was
 	// already granted this period is added.
 	a.ensureIncludedUsageSoft(ctx, pid, acct.ID)

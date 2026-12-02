@@ -865,6 +865,17 @@ func (a *App) toolUsageAuthorize(ctx *sdk.AppCtx, args map[string]any) (any, err
 		estimatedInput := inputWithMargin(int64Arg(args, "estimated_input_tokens"), snap.Settings.InputMarginPct)
 		amount = priceUsage(meter, usageQuantities{Input: estimatedInput, Output: maxOutput, Requests: 1, Quantity: rest})
 	}
+	// Past the allowance: saas.usage.exhausted once per period, then the
+	// owning add-on's rule (pause, ask, or pay up to a monthly limit).
+	if rest > 0 && included != nil {
+		a.noteUsageExhausted(ctx, pid, accountID, sourceApp, included, meter)
+	}
+	if rest > 0 && amount > 0 {
+		if deny := a.checkAddonRule(ctx, pid, accountID, included, meter, amount); deny != nil {
+			releaseIncluded()
+			return deny, nil
+		}
+	}
 	var moneyHold, availableAfter int64
 	if amount > 0 {
 		if !snap.Prepaid {
@@ -1175,7 +1186,7 @@ func (a *App) toolUsageSettle(ctx *sdk.AppCtx, args map[string]any) (any, error)
 			key = included.key()
 		}
 		period := a.overagePeriod(ctx, pid, accountID, included, includedNow())
-		_ = recordOverage(ctx.AppDB(), pid, reference, accountID, key, period, over, priceUsage(meter, usageQuantities{Quantity: over}))
+		_ = recordOverage(ctx.AppDB(), pid, reference, accountID, key, ruleAddonKey(included, meter), period, over, priceUsage(meter, usageQuantities{Quantity: over}))
 		result["overage_quantity"] = over
 	}
 	if moneyHold != 0 {

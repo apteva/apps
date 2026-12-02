@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ type addonStub struct {
 	invoices       map[int64]string // id -> status
 	holdMeta       map[int64]map[string]any
 	paidInvoices   []map[string]any
+	collectOK      bool // v0.18.0: invoices_collect succeeds (a saved card)
 }
 
 const (
@@ -147,6 +149,19 @@ func (p *addonStub) CallAppResult(appName, tool string, input map[string]any, ou
 		body = map[string]any{"invoice": map[string]any{"id": id, "status": p.invoices[id]}}
 	case "billing:invoices_search":
 		body = map[string]any{"invoices": p.paidInvoices}
+	case "billing:invoices_collect":
+		p.record(appName, tool, input)
+		if !p.collectOK {
+			return errors.New("customer has no reusable payment method")
+		}
+		p.invoices[int64FromAny(input["invoice_id"])] = "paid"
+		body = map[string]any{"collection_attempt": map[string]any{"status": "succeeded"}}
+		raw, _ := json.Marshal(body)
+		return json.Unmarshal(raw, out)
+	case "credits:credits_topup_create":
+		body = map[string]any{"topup": map[string]any{"id": 5, "price_cents": input["price_cents"]}, "payment_session": map[string]any{"url": "https://pay.example/topup"}}
+	case "credits:credits_wallet_update":
+		body = map[string]any{"wallet": map[string]any{"low_threshold": input["low_threshold"], "auto_reload": input["auto_reload"]}}
 	default:
 		return p.includedStub.CallAppResult(appName, tool, input, out)
 	}
@@ -500,8 +515,10 @@ func TestV0170_BuyByCard(t *testing.T) {
 	if _, err := e.app.toolAddonUpsert(e.ctx, map[string]any{"key": "mail", "plans": []any{"go"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := planChangeAddonCheck(e.ctx.AppDB(), projectID(e.ctx, nil), e.acct.ID, &Plan{Key: "pro", Metadata: json.RawMessage(`{"credits_unit":"usd"}`)}); err == nil || !strings.Contains(err.Error(), "mail") {
-		t.Fatalf("plan change to a plan without mail: %v", err)
+	// v0.18.0: a plan that doesn't offer it cancels it instead of refusing.
+	moved, err := planChangeAddons(e.ctx.AppDB(), projectID(e.ctx, nil), e.acct.ID, &Plan{Key: "pro", Metadata: json.RawMessage(`{"credits_unit":"usd"}`)})
+	if err != nil || len(moved.Keep) != 0 || len(moved.Cancel) != 1 || moved.Cancel[0].AddonKey != "mail" {
+		t.Fatalf("plan change to a plan without mail: %+v err=%v", moved, err)
 	}
 	// Cancelling takes the item off at the next cycle.
 	if _, err := e.app.toolAccountAddonCancel(e.ctx, map[string]any{"account_id": e.acct.ID, "addon_key": "mail"}); err != nil {
@@ -510,13 +527,6 @@ func TestV0170_BuyByCard(t *testing.T) {
 	last := e.pf.changes[e.pf.nextChange]
 	if last["effective_at"] != "next_cycle" || len(sliceFromAny(last["items"])) != 1 {
 		t.Fatalf("removal change=%v", last)
-	}
-}
-
-func TestV0170_CardNeedsSubscription(t *testing.T) {
-	e := setupAddons(t, nil)
-	if _, err := e.app.toolAccountAddonActivate(e.ctx, map[string]any{"account_id": e.acct.ID, "addon_key": "mail", "idempotency_key": "c", "payment": "card"}); err == nil {
-		t.Fatal("card needs a subscription")
 	}
 }
 

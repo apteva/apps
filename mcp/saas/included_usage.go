@@ -597,6 +597,8 @@ func dbAccountsDueIncludedUsage(db *sql.DB, pid string, now time.Time, limit int
 		WHERE a.status=?
 		  AND ((json_type(p.metadata_json, '$.included_usage')='array'
 		        AND json_array_length(p.metadata_json, '$.included_usage') > 0)
+		       OR (json_type(p.metadata_json, '$.included_addons')='array'
+		        AND json_array_length(p.metadata_json, '$.included_addons') > 0)
 		       OR EXISTS (SELECT 1 FROM saas_account_addons aa
 		                  JOIN saas_addons d ON d.project_id=aa.project_id AND d.key=aa.addon_key
 		                  WHERE aa.project_id=a.project_id AND aa.account_id=a.id AND aa.status IN ('active','cancelling')
@@ -725,6 +727,12 @@ func (a *App) includedUsageSummary(ctx *sdk.AppCtx, pid string, acct *Account) (
 						}
 					}
 					entry["overage"] = overage
+				}
+				if key := ruleAddonKey(&item, meter); key != "" {
+					ps, _ := time.Parse(time.RFC3339, strArg(entry, "period_start"))
+					if rule := a.addonRuleView(ctx, pid, acct.ID, key, ps); rule != nil {
+						entry["rule"] = rule
+					}
 				}
 			}
 		}

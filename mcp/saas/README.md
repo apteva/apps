@@ -779,10 +779,9 @@ settings, the features and limits it grants now, and `state` (account
 `metadata.addons.<key>`). `available: true` adds the add-ons the plan can
 buy.
 
-**Plan changes.** A plan change refuses while the account has add-ons the
-target plan doesn't offer (cancel them first). Card add-on items are resent
-with the new plan item (Subscriptions replaces every item on a change), and
-limits keep the add-ons' share.
+**Plan changes.** Card add-on items are resent with the new plan item
+(Subscriptions replaces every item on a change), and limits keep the
+add-ons' share. Since 0.18.0 a plan change no longer refuses: see below.
 
 **Charges.** `saas_account_charges_list {account_id, since, limit}` lists,
 newest first, paid invoices (`plan`, `addon` for card add-ons, `topup` for
@@ -793,6 +792,74 @@ listed yet.
 
 Events: `saas.addon.activated`, `saas.addon.failed`, `saas.addon.cancelled`,
 `saas.addon.grace_ended`.
+
+## Add-ons (0.18.0)
+
+**Past the allowance.** Each account add-on has a rule, starting from the
+add-on's `overage_default`:
+
+| mode | past the allowance |
+|---|---|
+| `pay` | charged to the wallet; `monthly_limit_micros` caps it per period (0 = no cap), then `addon_limit_reached` |
+| `ask` | refused with `approval_required` until `saas_account_addon_allow` (rest of the period, or `until`) |
+| `pause` | refused with `addon_paused` |
+
+`saas_account_addon_settings_set {account_id, addon_key, mode?,
+monthly_limit_micros?}` sets it. The rule belongs to the add-on that prices
+the meter (or supplies the whole allowance). Denials carry `addon_key`.
+`saas_account_included_usage` entries gain `rule {addon_key, mode,
+monthly_limit_micros, spent_micros, allowed, allowed_until}`. The first
+request past an allowance in a period emits `saas.usage.exhausted`
+`{account_id, source_app, meter, unit, included, period_start, resets_at,
+priced, addon_key?, rule?}`, once per account, meter and period.
+
+**Quantity.** `saas_account_addon_update {account_id, addon_key, quantity,
+idempotency_key}`. An increase is charged now for the rest of the period:
+from the wallet (`updated:false` with a reason when it can't pay), prorated
+on the subscription for card add-ons, or a one-off invoice for card add-ons
+without a subscription. When the customer must pay it returns
+`checkout_url` and `pending`, and applies on `invoice.paid`. A decrease
+applies when the paid period ends, with no refund (`pending.at`). Applying
+runs `addon_quantity_changed` actions and emits
+`saas.addon.quantity_changed`.
+
+**Card add-ons without a subscription.** `payment: card` on an account with
+no subscription no longer refuses: SaaS invoices the rest of the period
+(`card_mode: invoice`), charges the saved card or returns a payment link
+that saves it, and activates on `invoice.paid`. Each next period the worker
+invoices the full fee and charges the saved card; the period advances once
+paid. A failed charge starts grace; paying that invoice brings the add-on
+back without re-running actions.
+
+**Add-ons a plan includes.** Plan `metadata.included_addons` lists add-on
+keys or `{key, quantity}`. Accounts on the plan get those add-ons'
+allowances, meters, features and limits like bought ones (listed with
+`source: plan`, `payment: included`). They can't be bought or cancelled on
+that plan. Changing the list re-grants the plan's accounts.
+
+**Plan changes.** Instead of refusing, a completed plan change:
+- carries add-ons the target offers (card items move with the plan item);
+- cancels add-ons the target doesn't offer at the end of their paid period
+  (`addon_cancelled` actions run; `saas.addon.cancelled` has
+  `reason: plan_change`);
+- retires purchases the target includes (removed, no actions, no more
+  charges; the plan keeps granting them).
+
+An add-on the old plan included and the new one doesn't stops granting at
+once (recorded as `addon.plan_inclusion_ended`; no grace actions run).
+`saas_plan_change_addons {account_id, plan_key}` previews all of this.
+
+**Wallet.** `saas_account_wallet_topup {account_id, amount_cents,
+idempotency_key}` starts a paid top-up (Credits `credits_topup_create`;
+the credit lands on `invoice.paid`) and returns `checkout_url`; it saves the
+card unless `save_payment_method: false`.
+`saas_account_wallet_settings_set {account_id, low_threshold_micros?,
+auto_topup?: {enabled, amount_cents, below_micros?}}` sets the low-balance
+threshold and automatic top-up (Credits `auto_reload`, charged to the saved
+card).
+
+**List.** `saas_account_addons_list` entries add `description`,
+`catalog_price_id`, `definition_metadata`, `rule` and `pending`.
 
 ## Transactional Email
 
