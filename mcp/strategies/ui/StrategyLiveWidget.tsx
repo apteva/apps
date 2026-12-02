@@ -141,7 +141,7 @@ function StrategyLive(props: Props) {
     const c = new AbortController();
     const q = new URLSearchParams({ project_id: props.projectId });
     if (props.installId) q.set("install_id", String(props.installId));
-    fetch(`/api/apps/${encodeURIComponent(props.appName || "trading")}/strategies/live?${q}`, {
+    fetch(`/api/apps/${encodeURIComponent(props.appName || "strategies")}/strategies/live?${q}`, {
       credentials: "same-origin",
       signal: c.signal,
     })

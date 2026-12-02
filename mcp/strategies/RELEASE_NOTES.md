@@ -1,3 +1,10 @@
+# Strategies v0.4.2
+
+- **Live strategies widget**: it called the Trading app's route when the
+  dashboard mounted it without an app name (which the dashboard always does),
+  so every load failed with "Strategies unavailable (400)". It now calls the
+  Strategies app. A test renders it the way the dashboard does.
+
 # Strategies v0.4.1
 
 - **Momentum templates** (Jegadeesh & Titman 1993, 6/1/6) in

@@ -80,7 +80,7 @@ const render = async (revision = 0) => {
   document.body.append(el);
   root = createRoot(el);
   await act(async () =>
-    root.render(<Widget projectId="p1" appName="trading" eventRevision={revision} widgetSettings={{ scope: "all" }} />),
+    root.render(<Widget projectId="p1" eventRevision={revision} widgetSettings={{ scope: "all" }} />),
   );
 };
 
@@ -100,6 +100,24 @@ test("live money is labelled, armed is distinguished, and shared lots are disclo
   // Failed runs surface without opening the row.
   expect(text).toContain("2 failed");
   expect(text).toContain("unassigned");
+});
+
+test("without an appName prop it calls the Strategies app, not Trading", async () => {
+  // The dashboard mounts widgets without appName; the route lives on this app.
+  const urls: string[] = [];
+  globalThis.fetch = (async (u: string) => {
+    urls.push(String(u));
+    return Response.json(fixture);
+  }) as typeof fetch;
+  await act(async () => {
+    const el = document.createElement("div");
+    document.body.append(el);
+    root = createRoot(el);
+    root.render(<Widget projectId="p1" installId={331} eventRevision={0} widgetSettings={{ scope: "all" }} />);
+  });
+  expect(urls).toHaveLength(1);
+  expect(urls[0]).toStartWith("/api/apps/strategies/strategies/live?");
+  expect(urls[0]).toContain("install_id=331");
 });
 
 test("filters narrow to live or paper without refetching", async () => {
@@ -146,7 +164,7 @@ test("a failed load keeps the last snapshot and offers a retry", async () => {
 
   offline = true;
   await act(async () =>
-    root.render(<Widget projectId="p1" appName="trading" eventRevision={1} widgetSettings={{ scope: "all" }} />),
+    root.render(<Widget projectId="p1" eventRevision={1} widgetSettings={{ scope: "all" }} />),
   );
   const text = document.body.textContent || "";
   expect(text).toContain("Strategies unavailable (503)");
