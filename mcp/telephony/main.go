@@ -209,7 +209,7 @@ provides:
     - { name: telephony_outbound_transport, description: "Read or configure outbound account/number transport for new calls, including automatic SIP setup. Platform principal only; SIP credentials are write-only." }
     - { name: telephony_outbound_settings_get, description: "Get outbound call defaults: answering machine detection mode and action." }
     - { name: telephony_outbound_settings_set, description: "Set outbound call defaults for future calls. Args: machine_detection? (off|detect|premium), machine_detection_action? (notify|hangup), default_timeout_sec? (0 keeps built-in defaults)." }
-    - { name: telephony_recordings_list, description: "List call recordings. Args: call_id?, limit?." }
+    - { name: telephony_recordings_list, description: "List call recordings. Agents see recordings of their own calls; platform callers see the whole project. Args: call_id?, limit?." }
     - { name: telephony_recording_get, description: "Get recording metadata and a private playback URL backed by Storage or the carrier. Args: recording_id." }
     - { name: telephony_recording_retry_import, description: "Retry copying a provider recording into Storage. Args: recording_id." }
     - { name: telephony_recording_delete, description: "Delete a recording from Storage and the carrier. Args: recording_id." }
@@ -1225,7 +1225,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "telephony_recordings_list",
-			Description: "List recordings in this project. Args: call_id?, limit?.",
+			Description: "List recordings in this project. Agents see recordings of their own calls; platform callers see the whole project. Args: call_id?, limit?.",
 			InputSchema: schemaObject(map[string]any{
 				"call_id": map[string]any{"type": "string"},
 				"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 200},
