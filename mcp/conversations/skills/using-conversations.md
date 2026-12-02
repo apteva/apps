@@ -455,7 +455,8 @@ Tell the visitor you are checking and relay the decision when main replies.
 ## Other conversations
 
 You may read another operator conversation, of this agent or another agent, when
-everyone in your conversation can open it in the app. Visitor conversations are
+everyone in the conversation you answer can open it in the app. Main follows the
+same rule for the conversation it answers. Visitor conversations are
 never readable from another thread, and a visitor conversation's thread reads
 nothing else. Reaching into other conversations is the exception, not a habit:
 

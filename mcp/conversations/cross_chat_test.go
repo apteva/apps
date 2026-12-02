@@ -116,21 +116,56 @@ func TestCrossChatReadFromMainAndWorkers(t *testing.T) {
 	private := mkOwnedConversation(t, app, 43, 1, "Falcon budget", "")
 	shared := mkOwnedConversation(t, app, 43, 0, "Backup recovery", "")
 	ownPrivate := mkOwnedConversation(t, app, 41, 2, "Own private", "")
+	secondPerson := mkOwnedConversation(t, app, 43, 2, "Second person's chat", "")
 	main := callerCtx(41, mainThreadID)
+	// Without a conversation to answer, main reads only what the whole project can open.
 	if _, err := app.toolHistory(main, ctx, map[string]any{"conversation_id": shared.ID}); err != nil {
 		t.Fatalf("main reads a shared conversation: %v", err)
 	}
 	if _, err := app.toolHistory(main, ctx, map[string]any{"conversation_id": private.ID}); err == nil {
-		t.Fatal("main must not read another agent's private conversation")
+		t.Fatal("main without a conversation must not read another agent's private conversation")
 	}
 	if _, err := app.toolHistory(main, ctx, map[string]any{"conversation_id": ownPrivate.ID}); err != nil {
 		t.Fatalf("main keeps reading its own agent's conversations: %v", err)
+	}
+	// Main answering person 1's chat reads what a thread of that chat would.
+	mainChat := mkOwnedConversation(t, app, 41, 1, "Everyday", "")
+	// newTestEnv parks each agent's main binding in another project; move it here.
+	if _, err := app.store.db.Exec(`UPDATE conversation_agent_threads SET conversation_id=? WHERE agent_id=41 AND thread_id=?`, mainChat.ID, mainThreadID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.toolHistory(main, ctx, map[string]any{"conversation_id": private.ID}); err != nil {
+		t.Fatalf("main answering person 1 reads person 1's chat with another agent: %v", err)
+	}
+	if _, err := app.toolHistory(main, ctx, map[string]any{"conversation_id": secondPerson.ID}); err == nil {
+		t.Fatal("main answering person 1 must not read person 2's private chat")
+	}
+	listed, err := app.toolList(main, ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var others []string
+	for _, c := range listed.(map[string]any)["other_agent_conversations"].([]otherConversation) {
+		others = append(others, c.ID)
+	}
+	if !slices.Contains(others, private.ID) || !slices.Contains(others, shared.ID) || slices.Contains(others, secondPerson.ID) {
+		t.Fatalf("main lists %v, want person 1's and shared chats only", others)
+	}
+	out, err := app.toolSend(main, ctx, map[string]any{"kind": "note", "conversation_id": private.ID, "text": "Budget is now 5,000 EUR."})
+	if err != nil {
+		t.Fatalf("main leaves a note in person 1's chat: %v", err)
+	}
+	if note, _ := app.store.GetMessage(out.(map[string]any)["message_id"].(int64)); noteMetadata(note)["from_conversation_id"] != mainChat.ID {
+		t.Fatalf("main's note must name the chat it answers: %+v", note)
+	}
+	if _, err := app.toolSend(main, ctx, map[string]any{"kind": "note", "conversation_id": secondPerson.ID, "text": "hi"}); err == nil {
+		t.Fatal("main answering person 1 must not leave notes in person 2's private chat")
 	}
 	worker := callerCtx(41, "worker-1")
 	if _, err := app.toolHistory(worker, ctx, map[string]any{"conversation_id": shared.ID}); err == nil {
 		t.Fatal("a generic worker must not read other agents' conversations")
 	}
-	listed, err := app.toolList(worker, ctx, nil)
+	listed, err = app.toolList(worker, ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

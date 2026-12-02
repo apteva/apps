@@ -1,5 +1,5 @@
 name: conversations-cross-chat-reach
-description: Agents reach into other chats only when needed. An ordinary question reads nothing else; a question about another chat reads it without leaving a note; a change that might matter there is not sent unasked; an explicit request leaves one note that wakes the other chat's agent; in a room an agent mentions another only when asked to involve it, and that agent answers.
+description: Agents reach into other chats only when needed, from main as from any chat thread. An ordinary question reads nothing else; a question about another chat reads it without leaving a note; a change that might matter there is not sent unasked; an explicit request leaves one note that wakes the other chat's agent; in a room an agent mentions another only when asked to involve it, and that agent answers.
 timeout: 24m
 max_iterations: 200
 setup:

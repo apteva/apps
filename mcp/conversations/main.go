@@ -337,8 +337,8 @@ func (a *App) MCPTools() []sdk.Tool {
 			Name: "list",
 			Meta: loadWhenNamed,
 			Description: "List conversations you may read: this agent's own (conversations) and other agents' operator " +
-				"conversations (other_agent_conversations). A conversation thread sees only conversations everyone in its " +
-				"own conversation can open; visitor conversations never appear to other threads. Use a known conversation_id " +
+				"conversations (other_agent_conversations). Other agents' conversations appear only when everyone in the " +
+				"conversation you answer can open them; visitor conversations never appear to other threads. Use a known conversation_id " +
 				"directly; main searches for a work topic before creating one. Discovery does not grant ownership of their Core " +
 				"threads: never update, rename, kill or replace them. Pass query to filter by title (case-insensitive substring).",
 			InputSchema: schemaObject(map[string]any{
@@ -879,7 +879,7 @@ func (a *App) toolList(ctx context.Context, _ *sdk.AppCtx, args map[string]any) 
 	}
 	// Main and conversation threads also see other agents' conversations;
 	// generic workers keep the agent's own list.
-	_, scope, scopeErr := a.readerScope(from)
+	scope, scopeErr := a.readerScope(from)
 	var conversations []Conversation
 	if bound != nil {
 		// A conversation thread sees its agent's conversations its people can open.

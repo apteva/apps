@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.43.1 — 2026-12-02
+
+- **Main reads like the chat it answers.** An agent's first chat runs on its main thread, and until now main could only read other agents' chats that the whole project can open, so the chat people use first with an agent could not reach their other chats. Main now follows the same rule as every other chat: it reads, and leaves notes in, another chat when everyone who can open the chat it answers can open that one too. Main with no chat of its own still reads only project-wide chats, and workers still read none.
+- **Tier-3 scenario 38** now runs the asking chat on main, as an agent's first chat runs for people, and checks that main answers it.
+
 ## 0.43.0 — 2026-12-02
 
 Agents can now use their other chats, the way a Claude Code or Codex thread can see the other threads of its project. A chat's agent can read another operator chat, leave a note in one, and in a room ask another agent with an @mention. Each is meant for when the request needs it, not as a habit.

@@ -69,29 +69,32 @@ func (v viewerScope) visibilitySQL() (string, []any) {
 	return "(c.owner_user_id = 0 OR (" + strings.Join(parts, " AND ") + "))", args
 }
 
-// readerScope is whose eyes a caller's output reaches. A conversation thread
-// writes to its own conversation. Main writes cards to project-wide topics, so
-// it reads other agents' conversations only when everyone could open them.
-// Other unbound threads (workers) and visitor-facing threads get no cross reads.
-func (a *App) readerScope(from *callIdentity) (*Conversation, viewerScope, error) {
+// readerScope is the people a caller reads for: those who can open the
+// conversation it answers. One rule for every thread that answers a
+// conversation: a conversation thread answers the one it is bound to, and main
+// answers the one main routing gives it. Main without a conversation reads
+// only what everyone in the project can open. Other unbound threads (workers)
+// and visitor-facing threads get no cross reads.
+func (a *App) readerScope(from *callIdentity) (viewerScope, error) {
 	if from.ProjectID == "" {
-		return nil, viewerScope{}, errors.New("reading other conversations needs an authenticated project")
+		return viewerScope{}, errors.New("reading other conversations needs an authenticated project")
 	}
-	bound, err := a.boundConversation(from)
+	conv, err := a.boundConversation(from)
 	if err != nil {
-		return nil, viewerScope{}, err
+		return viewerScope{}, err
 	}
-	if bound == nil {
+	if conv == nil {
 		if from.ThreadID != mainThreadID {
-			return nil, viewerScope{}, errors.New("only main and conversation threads read other conversations; report back to the thread that started you")
+			return viewerScope{}, errors.New("only main and conversation threads read other conversations; report back to the thread that started you")
 		}
-		return nil, viewerScope{everyone: true}, nil
+		if conv = a.sourceConversation(from); conv == nil {
+			return viewerScope{everyone: true}, nil
+		}
 	}
-	if bound.Audience == "public" {
-		return nil, viewerScope{}, fmt.Errorf("%q is a visitor conversation: its thread reads and writes only that conversation", bound.Title)
+	if conv.Audience == "public" {
+		return viewerScope{}, fmt.Errorf("%q is a visitor conversation: its thread reads and writes only that conversation", conv.Title)
 	}
-	scope, err := a.store.conversationViewers(bound)
-	return bound, scope, err
+	return a.store.conversationViewers(conv)
 }
 
 // requireReadable authorizes conversations_history. Anything the caller could
@@ -123,7 +126,7 @@ func (a *App) requireCrossTarget(from *callIdentity, conversationID string) (*Co
 	if conv.Audience == "public" {
 		return nil, fmt.Errorf("%q is a visitor conversation: other threads cannot read it or leave notes in it", conv.Title)
 	}
-	_, scope, err := a.readerScope(from)
+	scope, err := a.readerScope(from)
 	if err != nil {
 		return nil, err
 	}

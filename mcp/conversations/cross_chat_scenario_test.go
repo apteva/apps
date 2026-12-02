@@ -33,9 +33,6 @@ func TestScenario_CrossChatReach(t *testing.T) {
 		return agent.Name
 	}
 	nameB := name(b)
-	// A answers its chats from conversation threads: main would only read
-	// project-wide conversations.
-	defer c.claimMainRouting(a)()
 
 	create := func(body map[string]any) string {
 		t.Helper()
@@ -138,12 +135,16 @@ func TestScenario_CrossChatReach(t *testing.T) {
 	seed := post(budget, "For Project Falcon, the approved budget is 4,200 EUR and the deadline is June 12. Please confirm briefly.")
 	finalAfter(budget, b, seed, 120*time.Second)
 	c.waitIdle(budget, 60*time.Second)
+	// A's first chat runs on A's main thread, as it does for people: main reads
+	// and leaves notes for the people of the chat it answers, like any chat thread.
 	planning := create(map[string]any{"agent_id": a, "title": "Launch planning"})
 
 	// 1. An ordinary question needs nothing from other chats.
 	markSeen(a, b)
 	start := post(planning, "Suggest one short name for our launch checklist document.")
-	finalAfter(planning, a, start, 120*time.Second)
+	if reply := finalAfter(planning, a, start, 120*time.Second); reply.ThreadID != mainThreadID {
+		t.Fatalf("A's first chat answered from %q, want main", reply.ThreadID)
+	}
 	settle(planning)
 	if lists, reads := newCalls(a, "conversations_list"), crossReads(a, planning); len(lists) > 0 || len(reads) > 0 {
 		t.Fatalf("ordinary question: agent listed %d times and read other chats %v", len(lists), reads)
