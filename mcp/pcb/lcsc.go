@@ -196,11 +196,14 @@ type LCSCMatch struct {
 	// Basis is how the match was found: mpn (exact), compatible_mpn (another
 	// orderable variant the frozen footprint lists; applying it also switches
 	// the component MPN), parametric (same value and size, chip passives) or
-	// keyword (closest text hit; check it).
-	Basis   string  `json:"basis,omitempty"`
-	Status  string  `json:"status"` // matched | already_set | no_match | lookup_failed
-	Error   string  `json:"error,omitempty"`
-	UnitUSD float64 `json:"unit_usd,omitempty"`
+	// keyword (closest text hit; check it). Applying a parametric match also
+	// writes its MPN so the BOM's MPN and LCSC columns name the same part.
+	Basis string `json:"basis,omitempty"`
+	// ReplacesMPN is the component MPN a parametric match substitutes.
+	ReplacesMPN string  `json:"replaces_mpn,omitempty"`
+	Status      string  `json:"status"` // matched | already_set | no_match | lookup_failed
+	Error       string  `json:"error,omitempty"`
+	UnitUSD     float64 `json:"unit_usd,omitempty"`
 }
 
 // lcscMatchBOM looks up every placed BOM line by MPN (or value + package when
@@ -251,12 +254,9 @@ func lcscMatchBOM(catalog *lcscCatalog, def *Definition, buildQuantity int, over
 			out = append(out, m)
 			continue
 		}
-		parts, err := catalog.Search(l.query, "", 10)
-		if err != nil {
-			m.Status, m.Error = "lookup_failed", err.Error()
-			out = append(out, m)
-			continue
-		}
+		// A failed text search (the mirror returns HTTP 500 for some MPNs)
+		// must not stop the compatible-MPN and parametric fallbacks.
+		parts, searchErr := catalog.Search(l.query, "", 10)
 		var best *LCSCPart
 		for i := range parts {
 			if l.mpn != "" && strings.EqualFold(parts[i].MPN, l.mpn) {
@@ -288,6 +288,16 @@ func lcscMatchBOM(catalog *lcscCatalog, def *Definition, buildQuantity int, over
 			if kind, value, pkg, ok := passiveQuery(l.component); ok {
 				if passives, err := catalog.SearchPassive(kind, value, pkg); err == nil && len(passives) > 0 {
 					best, m.Basis = &passives[0], "parametric"
+					// The component's own MPN among the same-value parts is
+					// an exact match, not a substitution.
+					for i := range passives {
+						if l.mpn != "" && strings.EqualFold(passives[i].MPN, l.mpn) {
+							best, m.Exact = &passives[i], true
+							break
+						}
+					}
+				} else if err != nil && searchErr == nil {
+					searchErr = err
 				}
 			}
 		}
@@ -297,7 +307,12 @@ func lcscMatchBOM(catalog *lcscCatalog, def *Definition, buildQuantity int, over
 		if m.Exact {
 			m.Basis = "mpn"
 		}
-		if best == nil {
+		if best != nil && m.Basis == "parametric" && !m.Exact && l.mpn != "" && !strings.EqualFold(best.MPN, l.mpn) {
+			m.ReplacesMPN = l.mpn
+		}
+		if best == nil && searchErr != nil {
+			m.Status, m.Error = "lookup_failed", searchErr.Error()
+		} else if best == nil {
 			m.Status = "no_match"
 		} else {
 			m.Match, m.Status = best, "matched"
@@ -422,12 +437,15 @@ func (c *lcscCatalog) SearchPassive(kind string, value float64, pkg string) ([]L
 		}
 		out = append(out, part)
 	}
+	// Basic parts first: JLCPCB keeps them on the line with no extended-part
+	// fee, and the mirror often has no stock figure for them. Within each
+	// group, known stock before unknown, then larger stock.
 	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].StockUnknown != out[j].StockUnknown {
-			return !out[i].StockUnknown
-		}
 		if out[i].Basic != out[j].Basic {
 			return out[i].Basic
+		}
+		if out[i].StockUnknown != out[j].StockUnknown {
+			return !out[i].StockUnknown
 		}
 		return out[i].Stock > out[j].Stock
 	})

@@ -28,6 +28,10 @@ func emptyDefinition(name string) Definition {
 			Layers: []Layer{
 				{ID: "F.Cu", Kind: "copper", Order: 0},
 				{ID: "B.Cu", Kind: "copper", Order: 1},
+				// Reference designators and the outline are on every
+				// fabricated board; a size-only design must not lose them.
+				{ID: "F.SilkS", Kind: "silkscreen", Order: 2},
+				{ID: "Edge.Cuts", Kind: "mechanical", Order: 3},
 			},
 		},
 		Rules: Rules{

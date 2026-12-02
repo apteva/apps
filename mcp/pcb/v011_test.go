@@ -408,12 +408,13 @@ func TestPassiveValueParsingAndParametricMatch(t *testing.T) {
 	catalog, _ := newLCSCCatalog(srv.URL)
 	def := Definition{Components: []Component{{ID: "c1", Designator: "C1", Value: "10uF", MPN: "UNLISTED-MPN", Footprint: "C_0402_1005Metric", Pads: []Pad{{ID: "1"}}}}}
 	matches := lcscMatchBOM(catalog, &def, 5, false)
-	if len(matches) != 1 || matches[0].Status != "matched" || matches[0].Basis != "parametric" || matches[0].Exact || matches[0].Match.LCSC != "C96446" {
+	if len(matches) != 1 || matches[0].Status != "matched" || matches[0].Basis != "parametric" || matches[0].Exact || matches[0].Match.LCSC != "C96446" || matches[0].ReplacesMPN != "UNLISTED-MPN" {
 		t.Fatalf("parametric match %+v", matches)
 	}
 	parts, _ := catalog.SearchPassive("capacitor", 10e-6, "0402")
-	if len(parts) != 3 || parts[0].LCSC != "C96446" || parts[0].StockUnknown || !parts[1].StockUnknown || !parts[2].StockUnknown {
-		t.Fatalf("unknown-stock rows should be kept and ranked last: %+v", parts)
+	// Basic before extended; within basic, known stock before unknown.
+	if len(parts) != 3 || parts[0].LCSC != "C96446" || parts[1].LCSC != "C7" || parts[2].LCSC != "C15525" {
+		t.Fatalf("passive ranking %+v", parts)
 	}
 }
 

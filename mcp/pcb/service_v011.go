@@ -76,8 +76,9 @@ func (s *Service) lcscCatalog(app *sdk.AppCtx) (*lcscCatalog, error) {
 }
 
 // LCSCMatch looks up every placed BOM line in the LCSC catalog. With apply,
-// exact MPN matches are written to the components' lcsc field as a new
-// revision; value-only matches are never applied automatically.
+// exact and compatible-MPN matches are written as a new revision; parametric
+// (same value and size) matches only with acceptParametric, and then the
+// catalog part's MPN is written with its LCSC number.
 func (s *Service) LCSCMatch(app *sdk.AppCtx, designID, revisionID, expectedParentID int64, buildQuantity int, apply, overwrite, acceptParametric bool, author string) (map[string]any, error) {
 	catalog, err := s.lcscCatalog(app)
 	if err != nil {
@@ -125,7 +126,7 @@ func (s *Service) LCSCMatch(app *sdk.AppCtx, designID, revisionID, expectedParen
 			}
 			c := base.Components[i]
 			c.LCSC = m.Match.LCSC
-			if m.Basis == "compatible_mpn" {
+			if m.Basis == "compatible_mpn" || m.Basis == "parametric" {
 				c.MPN = m.Match.MPN
 			}
 			ops = append(ops, Operation{Type: "component.replace", Component: &c})

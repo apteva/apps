@@ -38,7 +38,7 @@ func TestDefinitionDefaultsAndStrictFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(def.Board.Layers) != 2 || def.Rules.MinClearanceNM != defaultClearance || def.Components == nil {
+	if len(def.Board.Layers) != 4 || def.Rules.MinClearanceNM != defaultClearance || def.Components == nil {
 		t.Fatalf("defaults not applied: %#v", def)
 	}
 	bad := strings.Replace(string(body), `"schema":`, `"surprise":true,"schema":`, 1)
