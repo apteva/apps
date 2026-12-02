@@ -63,7 +63,11 @@ func newNotionFixture(t *testing.T) (*App, *sdk.AppCtx, *fakeNotion) {
 	if err := sdk.ValidateManifest(&manifest); err != nil {
 		t.Fatalf("manifest: %v", err)
 	}
-	ctx := sdk.NewAppCtxForTest(&manifest, testDB(t), nil, nil, nil).WithProject("proj")
+	db := testDB(t)
+	// The test database has no busy timeout. One connection keeps the
+	// import's writes and the test's status polls from colliding.
+	db.SetMaxOpenConns(1)
+	ctx := sdk.NewAppCtxForTest(&manifest, db, nil, nil, nil).WithProject("proj")
 	row := notionTestPage("row-1", "Acme renewal", "2026-11-03T10:00:00Z", map[string]any{"type": "database_id", "database_id": "db-1"})
 	properties := row["properties"].(map[string]any)
 	properties["Stage"] = map[string]any{"type": "select", "select": map[string]any{"name": "Negotiation"}}
@@ -216,7 +220,9 @@ func TestNotionImportMakesNotesFromPages(t *testing.T) {
 
 func TestNotionImportAgainUpdatesOnlyWhatChanged(t *testing.T) {
 	app, ctx, notion := newNotionFixture(t)
-	runImport(t, app, ctx, false)
+	if first := runImport(t, app, ctx, false); first.Created != 3 || first.Failed != 0 {
+		t.Fatalf("first import: %+v", first)
+	}
 	blockCalls := notion.calls["list_blocks"]
 
 	// Nothing changed in Notion: nothing is written and no page is re-read.
