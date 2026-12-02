@@ -102,10 +102,11 @@ describe("a ring-time connection",()=>{
 });
 
 type Fake={standbyURL?:string;url?:string;alive:boolean;stopped:boolean;startError?:Error;cb:SoftphoneCallbacks};
-function fakeConnection(created:Fake[],cb:SoftphoneCallbacks={} as SoftphoneCallbacks):AudioConnection{
+// opening, when given, holds each ring-time connection's setup until it settles.
+function fakeConnection(created:Fake[],cb:SoftphoneCallbacks={} as SoftphoneCallbacks,opening?:Promise<void>):AudioConnection{
  const state:Fake={alive:false,stopped:false,cb};created.push(state);
  return {
-  async standby(url){state.standbyURL=url;state.alive=true;},
+  async standby(url){state.standbyURL=url;await opening;if(state.stopped)throw new Error("Ring-time audio connection ended");state.alive=true;},
   standing:()=>state.alive&&!state.stopped,
   async start(url){state.url=url;if(state.startError)throw state.startError;state.alive=false;cb.onState?.("live");},
   stop(){state.stopped=true;state.alive=false;},setMuted(){},sendDTMF(){},setOutputVolume(){},
@@ -158,7 +159,7 @@ describe("choosing a transport with a ring-time connection",()=>{
 
 const offered=(id="call-1"):Call=>({id,status:"pending",direction:"inbound",peer_kind:"human",answerable:true,ring_offers:[{id:"offer-"+id,kind:"browser",destination_id:"sales"}]} as unknown as Call);
 const standbyID="s".repeat(64);
-function controller(answer:(body:any)=>Record<string,unknown>,standby:()=>Response=()=>Response.json({standby_id:standbyID,call_id:"call-1",media_url:"/api/apps/telephony/_install/42/softphone/media/call-1/standbytok",expires_in_ms:20000}),softphone:Record<string,unknown>={}){
+function controller(answer:(body:any)=>Record<string,unknown>,standby:()=>Response=()=>Response.json({standby_id:standbyID,call_id:"call-1",media_url:"/api/apps/telephony/_install/42/softphone/media/call-1/standbytok",expires_in_ms:20000}),softphone:Record<string,unknown>={},opening?:Promise<void>){
  const standbys:any[]=[],answers:any[]=[],created:Fake[]=[];
  const sdk=new AptevaClient({baseURL:"https://gateway.example",accessToken:"token",fetch:(async(url:unknown,init:any)=>{
   const path=new URL(String(url)).pathname;
@@ -169,7 +170,7 @@ function controller(answer:(body:any)=>Record<string,unknown>,standby:()=>Respon
   return Response.json({});
  }) as typeof fetch});
  const client=sdk.use(telephonyExtension,{projectId:"p1",installId:42});
- const runtime:AudioRuntime={async preflight(){},create(cb){return fakeConnection(created,cb);}};
+ const runtime:AudioRuntime={async preflight(){},create(cb){return fakeConnection(created,cb,opening);}};
  const phone=client.createSoftphone({audioRuntime:runtime,pollIntervalMs:0,mediaTransport:"auto",...softphone});
  return {phone,standbys,answers,created};
 }
@@ -244,6 +245,54 @@ describe("the softphone while a call rings",()=>{
    expect(c.standbys).toHaveLength(0);
    c.phone.dispose();
   }
+ });
+ test("an automatic answer waits for one still opening and answers on it",async()=>{
+  let open=()=>{};
+  const c=controller(body=>body.standby_id===standbyID?{standby:"promoted"}:{},undefined,{},new Promise<void>(resolve=>{open=resolve;}));
+  c.phone.observeCalls([offered()]);
+  await settle();
+  let done=false;
+  const answering=c.phone.answer("call-1",{destination_id:"sales",auto_answer_session:"auto-1"}).then(()=>{done=true;});
+  await settle();
+  // Nothing is claimed while it opens, and it is not closed by the call list.
+  c.phone.observeCalls([offered()]);
+  await settle();
+  expect(c.answers).toHaveLength(0);
+  expect(done).toBe(false);
+  expect(c.created[0].stopped).toBe(false);
+  open();
+  await answering;
+  expect(c.answers[0].standby_id).toBe(standbyID);
+  expect(c.created).toHaveLength(1);
+  expect(c.phone.getSnapshot().audioState).toBe("live");
+  c.phone.dispose();
+ });
+ test("an automatic answer connects anew when the one opening fails or takes too long",async()=>{
+  for(const outcome of ["fails","slow"] as const){
+   let open=()=>{};
+   const c=controller(()=>({}),undefined,{ringStandbyWaitMs:outcome==="slow"?20:60000},new Promise<void>(resolve=>{open=resolve;}));
+   c.phone.observeCalls([offered()]);
+   await settle();
+   const answering=c.phone.answer("call-1",{destination_id:"sales",auto_answer_session:"auto-1"});
+   await settle();
+   if(outcome==="fails"){c.created[0].stopped=true;open();}
+   await answering;
+   expect(c.answers[0].standby_id).toBeUndefined();
+   expect(c.created).toHaveLength(2);
+   expect(c.created[0].stopped).toBe(true);
+   expect(c.created[1].url).toContain("tokclaim");
+   open();
+   c.phone.dispose();
+  }
+ });
+ test("a manual pick-up claims at once and does not wait for one still opening",async()=>{
+  const c=controller(()=>({}),undefined,{},new Promise<void>(()=>{}));
+  c.phone.observeCalls([offered()]);
+  await settle();
+  await c.phone.answer("call-1",{destination_id:"sales"});
+  expect(c.answers[0].standby_id).toBeUndefined();
+  expect(c.created[0].stopped).toBe(true);
+  c.phone.dispose();
  });
  test("an install without it is not asked again for each call",async()=>{
   const c=controller(()=>({}),()=>new Response("not found",{status:404}));

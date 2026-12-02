@@ -73,6 +73,9 @@ export interface SoftphoneOptions {
    * answering does not wait for it. Needs observeCalls; WebRTC and automatic
    * transport only. On by default. */
   ringStandby?: boolean;
+  /** How long an automatic answer waits for a ring-time connection that is
+   * still opening before it connects anew. 3000 ms by default. */
+  ringStandbyWaitMs?: number;
 }
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -126,7 +129,8 @@ export class HeadlessSoftphone {
   /** The call an answer is under way for, before its session arrives. */
   private answeringCallId?: string;
   // One ring-time connection per idle tab, for one offered call.
-  private standby?:{callId:string;ref:AudioRef;audio:AudioConnection;abort:AbortController;id?:string;ready?:boolean;claiming?:boolean};
+  // settled resolves once it is ready or dropped.
+  private standby?:{callId:string;ref:AudioRef;audio:AudioConnection;abort:AbortController;settled:Promise<void>;settle:()=>void;id?:string;ready?:boolean;claiming?:boolean};
   private standbyTried=new Set<string>();
   private standbyPausedUntil=0;
 
@@ -330,7 +334,9 @@ export class HeadlessSoftphone {
     if(!audio.standby){try{audio.stop();}catch{/* adapters must not block */}return;}
     // Its callbacks stay inert until an answer adopts it as this.audio.
     ref.audio=audio;
-    const entry:NonNullable<HeadlessSoftphone["standby"]>={callId:call.id,ref,audio,abort:new AbortController()};
+    let settle=()=>{};
+    const settled=new Promise<void>(resolve=>{settle=resolve;});
+    const entry:NonNullable<HeadlessSoftphone["standby"]>={callId:call.id,ref,audio,abort:new AbortController(),settled,settle};
     this.standby=entry;
     const destination=call.ring_offers?.find(offer=>offer.kind==="browser")?.destination_id;
     void (async()=>{
@@ -339,7 +345,7 @@ export class HeadlessSoftphone {
         if(this.standby!==entry)return;
         entry.id=grant.standby_id;
         await audio.standby!(grant.url,{...this.audioOptions});
-        if(this.standby===entry)entry.ready=true;
+        if(this.standby===entry){entry.ready=true;entry.settle();}
       }catch(error){
         // An install without ring-time connections is not asked again for a while.
         const status=(error as {status?:number})?.status,body=String((error as {body?:unknown})?.body??"");
@@ -348,9 +354,17 @@ export class HeadlessSoftphone {
       }
     })();
   }
+  // Resolves with the milliseconds waited once the ring-time connection is
+  // ready or gone, or when the wait runs out.
+  private waitForStandby(entry:NonNullable<HeadlessSoftphone["standby"]>):Promise<number>{
+    const started=Date.now();
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    const limit=new Promise<void>(resolve=>{timer=setTimeout(resolve,Math.max(0,this.options.ringStandbyWaitMs??3000));});
+    return Promise.race([entry.settled,limit]).then(()=>Date.now()-started).finally(()=>clearTimeout(timer));
+  }
   private dropStandby(){
     const entry=this.standby;if(!entry)return;
-    this.standby=undefined;entry.abort.abort();
+    this.standby=undefined;entry.abort.abort();entry.settle();
     try{entry.audio.stop();}catch{/* adapters must not block */}
   }
   async answer(id: string, request: AnswerRequest = {}): Promise<void> {
@@ -362,13 +376,17 @@ export class HeadlessSoftphone {
   private async answerCall(id: string, request: AnswerRequest, clickedAt: string): Promise<void> {
     if(!request.auto_answer_session)this.autoAnswer.cancel(id);
     // A ready ring-time connection for this call lets the answer skip setup.
-    const standby=this.standby;
-    if(standby?.callId===id&&!request.rejoin&&standby.ready&&standby.id&&standby.audio.standing?.())request={...request,standby_id:standby.id};
-    else this.dropStandby();
+    // An automatic answer can come while it is still opening: the rest of its
+    // setup is shorter than a new one. A manual pick-up claims at once instead.
+    const standby=this.standby?.callId===id&&!request.rejoin?this.standby:undefined;
+    const opening=standby&&request.auto_answer_session&&!standby.ready?standby:undefined;
+    if(standby?.ready&&standby.id&&standby.audio.standing?.())request={...request,standby_id:standby.id};
+    else if(!opening)this.dropStandby();
     const prepared=Boolean(request.auto_answer_session&&this.autoPrepared&&this.runtime.isPrepared?.()!==false);
     const generation = this.begin(true,prepared);
     // Only once this answer runs: a refused one must not pin the standby.
-    if(request.standby_id&&this.standby?.callId===id)this.standby.claiming=true;
+    if((request.standby_id||opening)&&this.standby?.callId===id)this.standby.claiming=true;
+    const standbyWait=opening&&this.standby===opening?this.waitForStandby(opening):undefined;
     const signal = this.cancellation.signal;
     const manualPickup = !request.auto_answer_session && !request.rejoin;
     const requestID = manualPickup ? `tel-${diagnosticID()}` : undefined;
@@ -411,6 +429,13 @@ export class HeadlessSoftphone {
       const setupEvents = claim
         ? (await this.cancellable(Promise.all([preparation, claim]), generation))[0]
         : await preparation;
+      if(standbyWait&&opening){
+        const waited=await this.cancellable(standbyWait,generation);
+        const ready=this.standby===opening&&opening.ready&&opening.id&&opening.audio.standing?.();
+        if(ready)request={...request,standby_id:opening.id};
+        else if(this.standby===opening)this.dropStandby();
+        setupEvents.push({timestamp:new Date().toISOString(),action:"audio_transport",outcome:ready?"standby_awaited":"standby_not_ready",duration_ms:waited});
+      }
       this.autoPrepared=false;
       this.automaticAnswerStartedAt=request.auto_answer_session?Date.now():undefined;
       if(this.automaticAnswerStartedAt){

@@ -329,9 +329,25 @@ is attached, as before. If the connection is not ready or was lost, the answer
 connects as it always did. Answering skips the WebRTC setup, which was most
 of the time between the click and live audio.
 
+The softphone only learns about offered calls from `observeCalls()`. A host
+that watches calls itself must pass it the whole call list on every update;
+calling only `observeCall()` for the current call never opens a connection.
+Such a host also creates the softphone with `pollIntervalMs: 0`. Otherwise
+automatic answering keeps its own watcher too, and a list from either source
+that arrives late without the ringing call cancels its countdown.
+
+An automatic answer can fire while the connection is still opening (a short
+pick-up delay). It waits for that connection, up to `ringStandbyWaitMs`
+(3000 ms by default), because the rest of its setup is shorter than a new one.
+If it fails or takes longer, the answer connects anew. A manual pick-up claims
+the call at once and does not wait.
+
 ```ts
 // On by default; turn it off for one softphone.
 const phone = telephony.createSoftphone({ mediaTransport: "auto", ringStandby: false });
+// A host with its own watcher: no SDK polling, and the full list on every update.
+const fed = telephony.createSoftphone({ mediaTransport: "auto", pollIntervalMs: 0 });
+telephony.watchCalls(calls => fed.observeCalls(calls));
 ```
 
 The install setting `softphone_webrtc_standby` (on by default) turns it off
