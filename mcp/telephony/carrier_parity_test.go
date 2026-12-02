@@ -28,7 +28,10 @@ func withTelephonyTestContext(t *testing.T, platform sdk.PlatformClient) (*App, 
 	previous := globalCtx
 	globalCtx = ctx
 	t.Cleanup(func() { globalCtx = previous })
-	return &App{installID: 42}, ctx
+	app := &App{installID: 42}
+	// Registered after the context, so it runs before the test DB closes.
+	t.Cleanup(app.lifecyclePublishes.wait)
+	return app, ctx
 }
 
 func TestPlivoRouteConfigurationAndRestore(t *testing.T) {
