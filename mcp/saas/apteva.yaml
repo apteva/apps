@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: saas
 display_name: SaaS
-version: 0.18.0
+version: 0.18.1
 description: |
   Shared SaaS access control for Apteva apps. SaaS packages installed
   apps into sellable plans, creates customer accounts backed by Auth
@@ -111,6 +111,9 @@ description: |
   (saas_plan_change_addons previews it); saas_account_wallet_topup and
   saas_account_wallet_settings_set top up the wallet and set automatic
   top-ups.
+  v0.18.1 accepts metadata on saas_checkout_create (an object up to 16 KB,
+  merged into the new account's metadata; SaaS-owned keys win; ignored on a
+  repeated idempotency_key).
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/saas
