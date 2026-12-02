@@ -82,6 +82,10 @@ type includedUsageItem struct {
 	Amount    int64  `json:"amount"`
 	Unit      string `json:"unit"`
 	Period    string `json:"period"`
+	// PlanAmount is the plan's share of Amount; Addons lists the add-ons
+	// adding to it (v0.17.0). Both are for reporting.
+	PlanAmount int64    `json:"-"`
+	Addons     []string `json:"-"`
 }
 
 func (i includedUsageItem) key() string { return i.SourceApp + "/" + i.Meter }
@@ -116,6 +120,16 @@ func includedUsageForPlan(plan *Plan) []includedUsageItem {
 		return nil
 	}
 	return includedUsageFromMetadata(mapFromAny(plan.Metadata))
+}
+
+// accountIncludedUsage is the plan's allowances plus those of the account's
+// granting add-ons (x quantity), merged per meter.
+func accountIncludedUsage(db *sql.DB, pid, accountID string, plan *Plan) ([]includedUsageItem, error) {
+	granting, err := dbGrantingAddons(db, pid, accountID)
+	if err != nil {
+		return nil, err
+	}
+	return mergeIncludedUsage(includedUsageForPlan(plan), granting), nil
 }
 
 // validateIncludedUsage runs on plan upsert.
@@ -369,7 +383,10 @@ func (a *App) ensureIncludedUsage(ctx *sdk.AppCtx, pid, accountID string) (map[s
 	if err != nil {
 		return nil, err
 	}
-	items := includedUsageForPlan(plan)
+	items, err := accountIncludedUsage(db, pid, acct.ID, plan)
+	if err != nil {
+		return nil, err
+	}
 	if len(items) == 0 {
 		return map[string]any{"skipped": "no_included_usage"}, nil
 	}
@@ -578,8 +595,12 @@ func dbAccountsDueIncludedUsage(db *sql.DB, pid string, now time.Time, limit int
 		SELECT a.id FROM saas_accounts a
 		JOIN saas_plans p ON p.project_id=a.project_id AND p.key=a.plan_key
 		WHERE a.status=?
-		  AND json_type(p.metadata_json, '$.included_usage')='array'
-		  AND json_array_length(p.metadata_json, '$.included_usage') > 0
+		  AND ((json_type(p.metadata_json, '$.included_usage')='array'
+		        AND json_array_length(p.metadata_json, '$.included_usage') > 0)
+		       OR EXISTS (SELECT 1 FROM saas_account_addons aa
+		                  JOIN saas_addons d ON d.project_id=aa.project_id AND d.key=aa.addon_key
+		                  WHERE aa.project_id=a.project_id AND aa.account_id=a.id AND aa.status IN ('active','cancelling')
+		                    AND json_array_length(d.included_usage_json) > 0))
 		  AND (json_extract(a.metadata_json, '$.` + includedUsageStateKey + `.next_check_at') IS NULL
 		       OR json_extract(a.metadata_json, '$.` + includedUsageStateKey + `.next_check_at') <= ?
 		       OR COALESCE(json_extract(a.metadata_json, '$.` + includedUsageStateKey + `.plan_key'), '') <> a.plan_key)`
@@ -615,9 +636,16 @@ func (a *App) includedUsageSummary(ctx *sdk.AppCtx, pid string, acct *Account) (
 	if err != nil {
 		return nil, err
 	}
-	items := includedUsageForPlan(plan)
+	items, err := accountIncludedUsage(ctx.AppDB(), pid, acct.ID, plan)
+	if err != nil {
+		return nil, err
+	}
 	if len(items) == 0 && !planHasWallet(plan) {
 		return nil, nil
+	}
+	snap, err := a.accountSnapshotFor(ctx, pid, acct.ID)
+	if err != nil {
+		return nil, err
 	}
 	if ctx.PlatformAPI() == nil {
 		return nil, errors.New("platform API unavailable")
@@ -635,7 +663,12 @@ func (a *App) includedUsageSummary(ctx *sdk.AppCtx, pid string, acct *Account) (
 	for _, item := range items {
 		entry := map[string]any{
 			"source_app": item.SourceApp, "meter": item.Meter, "unit": item.Unit, "period": item.Period,
-			"plan_amount": item.Amount, "included": int64(0), "remaining": int64(0), "used": int64(0),
+			"plan_amount": item.PlanAmount, "included": int64(0), "remaining": int64(0), "used": int64(0),
+		}
+		if len(item.Addons) > 0 {
+			entry["addon_key"] = item.Addons[0]
+			entry["addon_keys"] = item.Addons
+			entry["addon_amount"] = item.Amount - item.PlanAmount
 		}
 		period, ok, err := currentIncludedPeriod(item, acct, subs, now)
 		if err == nil && ok {
@@ -679,8 +712,8 @@ func (a *App) includedUsageSummary(ctx *sdk.AppCtx, pid string, acct *Account) (
 		}
 		// A priced allowance reports its overage: the unit price and the
 		// units charged to the wallet past the allowance this period.
-		if planHasWallet(plan) {
-			if meter, err := a.resolveMeter(ctx, pid, plan.Key, item.SourceApp, item.Meter); err == nil {
+		if planHasWallet(plan) && snap != nil {
+			if meter, err := a.resolveAccountMeter(ctx, pid, snap, item.SourceApp, item.Meter); err == nil {
 				if overage := overagePrice(meter); overage != nil {
 					overage["unit"] = prepaidSettingsFor(plan).CreditsUnit
 					overage["quantity_unit"] = item.Unit

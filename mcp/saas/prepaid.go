@@ -371,19 +371,29 @@ func (a *App) toolPlanMeterSet(ctx *sdk.AppCtx, args map[string]any) (any, error
 	if err != nil {
 		return nil, err
 	}
-	plan, err := dbPlanGet(ctx.AppDB(), pid, strArg(args, "plan_key"))
-	if err != nil || plan == nil {
-		return nil, firstErr(err, errors.New("plan not found"))
-	}
-	if !planHasWallet(plan) {
-		return nil, errors.New("usage meters need a wallet: a prepaid plan, or metadata.credits_unit (e.g. usd) on the plan")
+	// ownerKey is the plan key, or addon:<key> for an add-on's meters.
+	var ownerKey, unit string
+	if addonKey := strings.TrimSpace(strArg(args, "addon_key")); addonKey != "" {
+		addon, err := dbAddonGet(ctx.AppDB(), pid, addonKey)
+		if err != nil || addon == nil {
+			return nil, firstErr(err, errors.New("add-on not found"))
+		}
+		ownerKey, unit = addonOwnerKey(addon.Key), addon.CreditsUnit
+	} else {
+		plan, err := dbPlanGet(ctx.AppDB(), pid, strArg(args, "plan_key"))
+		if err != nil || plan == nil {
+			return nil, firstErr(err, errors.New("plan not found"))
+		}
+		if !planHasWallet(plan) {
+			return nil, errors.New("usage meters need a wallet: a prepaid plan, or metadata.credits_unit (e.g. usd) on the plan")
+		}
+		ownerKey, unit = plan.Key, prepaidSettingsFor(plan).CreditsUnit
 	}
 	sourceApp := strings.TrimSpace(strArg(args, "source_app"))
 	meter := strings.TrimSpace(strArg(args, "meter"))
 	if sourceApp == "" || meter == "" {
 		return nil, errors.New("source_app and meter required")
 	}
-	unit := prepaidSettingsFor(plan).CreditsUnit
 	ids := map[string]int64{}
 	for _, field := range meterPriceFields {
 		id := int64Arg(args, field)
@@ -398,7 +408,7 @@ func (a *App) toolPlanMeterSet(ctx *sdk.AppCtx, args map[string]any) (any, error
 			return nil, fmt.Errorf("%s: %w", field, err)
 		}
 		if !strings.EqualFold(price.Currency, unit) {
-			return nil, fmt.Errorf("%s is priced in %s but the plan's credits_unit is %s", field, strings.ToUpper(price.Currency), unit)
+			return nil, fmt.Errorf("%s is priced in %s but the credits_unit is %s", field, strings.ToUpper(price.Currency), unit)
 		}
 		ids[field] = id
 	}
@@ -420,15 +430,15 @@ func (a *App) toolPlanMeterSet(ctx *sdk.AppCtx, args map[string]any) (any, error
 			unit_price_id=excluded.unit_price_id,
 			metadata_json=excluded.metadata_json,
 			updated_at=CURRENT_TIMESTAMP`,
-		pid, plan.Key, sourceApp, meter,
+		pid, ownerKey, sourceApp, meter,
 		nullableInt64(ids["input_price_id"]), nullableInt64(ids["output_price_id"]),
 		nullableInt64(ids["cached_input_price_id"]), nullableInt64(ids["per_request_price_id"]), nullableInt64(ids["unit_price_id"]),
 		jsonOrEmpty(meterMetadata, "{}"))
 	if err != nil {
 		return nil, err
 	}
-	pricing.invalidatePlan(pid, plan.Key)
-	m, err := scanPlanMeter(ctx.AppDB().QueryRow(`SELECT `+planMeterColumns+` FROM saas_plan_meters WHERE project_id=? AND plan_key=? AND source_app=? AND meter=?`, pid, plan.Key, sourceApp, meter))
+	pricing.invalidatePlan(pid, ownerKey)
+	m, err := scanPlanMeter(ctx.AppDB().QueryRow(`SELECT `+planMeterColumns+` FROM saas_plan_meters WHERE project_id=? AND plan_key=? AND source_app=? AND meter=?`, pid, ownerKey, sourceApp, meter))
 	if err != nil {
 		return nil, err
 	}
@@ -441,8 +451,11 @@ func (a *App) toolPlanMetersList(ctx *sdk.AppCtx, args map[string]any) (any, err
 		return nil, err
 	}
 	planKey := strArg(args, "plan_key")
+	if k := strings.TrimSpace(strArg(args, "addon_key")); k != "" {
+		planKey = addonOwnerKey(k)
+	}
 	if planKey == "" {
-		return nil, errors.New("plan_key required")
+		return nil, errors.New("plan_key or addon_key required")
 	}
 	meters, err := dbPlanMetersList(ctx.AppDB(), pid, planKey, strings.TrimSpace(strArg(args, "source_app")))
 	if err != nil {
@@ -471,6 +484,9 @@ type accountSnapshot struct {
 	Wallet   bool
 	Settings prepaidSettings
 	Included []includedUsageItem
+	// Addons are the add-on keys the account has that grant (active or
+	// cancelling), in activation order; their meter prices win over the plan's.
+	Addons []string
 	// IncludedNextCheck is when the allowance is next due for a grant
 	// (zero: due now).
 	IncludedNextCheck time.Time
@@ -494,6 +510,23 @@ var pricing = &pricingCache{}
 func (c *pricingCache) invalidateAccount(pid, accountID string) {
 	c.mu.Lock()
 	delete(c.accounts, pid+"\x00"+accountID)
+	c.mu.Unlock()
+}
+
+// invalidateProject drops every cached account and meter set of a project
+// (an add-on definition changed).
+func (c *pricingCache) invalidateProject(pid string) {
+	c.mu.Lock()
+	for k := range c.accounts {
+		if strings.HasPrefix(k, pid+"\x00") {
+			delete(c.accounts, k)
+		}
+	}
+	for k := range c.meters {
+		if strings.HasPrefix(k, pid+"\x00") {
+			delete(c.meters, k)
+		}
+	}
 	c.mu.Unlock()
 }
 
@@ -573,10 +606,15 @@ func (a *App) accountSnapshotFor(ctx *sdk.AppCtx, pid, accountID string) (*accou
 		return nil, err
 	}
 	planMetadata := mapFromAny(json.RawMessage(planMeta))
+	granting, err := dbGrantingAddons(ctx.AppDB(), pid, accountID)
+	if err != nil {
+		return nil, err
+	}
 	s := accountSnapshot{
 		ID: accountID, Status: status, PlanKey: planKey, Prepaid: billingMode == billingModePrepaid,
 		Wallet:   billingMode == billingModePrepaid || prepaidSettingsFromMetadata(planMetadata).CreditsUnit != "",
-		Settings: prepaidSettingsFromMetadata(planMetadata), Included: includedUsageFromMetadata(planMetadata),
+		Settings: prepaidSettingsFromMetadata(planMetadata), Included: mergeIncludedUsage(includedUsageFromMetadata(planMetadata), granting),
+		Addons:            grantingAddonKeys(granting),
 		IncludedNextCheck: includedNextCheck(&Account{PlanKey: planKey, Metadata: json.RawMessage(acctMeta)}),
 		expires:           now.Add(accountSnapshotTTL),
 	}
@@ -758,7 +796,7 @@ func (a *App) toolUsageAuthorize(ctx *sdk.AppCtx, args map[string]any) (any, err
 	included := matchIncludedUsage(snap.Included, sourceApp, meterKey)
 	var meter *resolvedMeter
 	if snap.Wallet {
-		meter, err = a.resolveMeter(ctx, pid, snap.PlanKey, sourceApp, meterKey)
+		meter, err = a.resolveAccountMeter(ctx, pid, snap, sourceApp, meterKey)
 		if err != nil {
 			return nil, err
 		}
@@ -839,7 +877,7 @@ func (a *App) toolUsageAuthorize(ctx *sdk.AppCtx, args map[string]any) (any, err
 		input := walletRef(pid, accountID, snap.Settings.CreditsUnit)
 		input["amount"] = amount
 		input["reference"] = reference
-		input["metadata"] = map[string]any{"meter": meter.Meter.Meter, "plan_key": snap.PlanKey}
+		input["metadata"] = map[string]any{"meter": meter.Meter.Meter, "source_app": sourceApp, "plan_key": snap.PlanKey, "addon_key": addonKeyOf(meter.Meter.PlanKey)}
 		if scope != "" {
 			input["scope"] = scope
 		}
@@ -1100,7 +1138,7 @@ func (a *App) toolUsageSettle(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	// the hold expired during a long session) directly.
 	var meter *resolvedMeter
 	if snap != nil && (snap.Wallet || moneyHold != 0) {
-		meter, err = a.resolveMeter(ctx, pid, snap.PlanKey, sourceApp, meterKey)
+		meter, err = a.resolveAccountMeter(ctx, pid, snap, sourceApp, meterKey)
 		if err != nil {
 			return nil, err
 		}
@@ -1624,12 +1662,12 @@ func (a *App) handleCreditsTopupPaid(ctx *sdk.AppCtx, event sdk.Event) error {
 
 func (a *App) prepaidMCPTools() []sdk.Tool {
 	return []sdk.Tool{
-		{Name: "saas_plan_meter_set", Description: "Link a usage meter of a plan with a wallet (prepaid, or metadata.credits_unit set) (source_app + meter, e.g. llm + model:text-fast, or model:* as the default) to Catalog metered prices for input, output, cached_input and per_request. unit_price_id prices the meter's own quantity (e.g. per minute) for usage reported as estimated_quantity / quantity, including usage beyond a plan's included_usage. Prices must be metered, active and in the plan's credits_unit.", InputSchema: schemaObject(map[string]any{
-			"plan_key": strSchema(), "source_app": strSchema(), "meter": strSchema(),
+		{Name: "saas_plan_meter_set", Description: "Link a usage meter of a plan with a wallet (prepaid, or metadata.credits_unit set), or of an add-on (addon_key instead of plan_key; the add-on's price wins for accounts that have it) (source_app + meter, e.g. llm + model:text-fast, or model:* as the default) to Catalog metered prices for input, output, cached_input and per_request. unit_price_id prices the meter's own quantity (e.g. per minute) for usage reported as estimated_quantity / quantity, including usage beyond a plan's included_usage. Prices must be metered, active and in the plan's credits_unit.", InputSchema: schemaObject(map[string]any{
+			"plan_key": strSchema(), "addon_key": strSchema(), "source_app": strSchema(), "meter": strSchema(),
 			"input_price_id": intSchema(), "output_price_id": intSchema(), "cached_input_price_id": intSchema(), "per_request_price_id": intSchema(),
 			"unit_price_id": intSchema(), "metadata": objSchema(),
-		}, []string{"plan_key", "source_app", "meter"}), Handler: a.toolPlanMeterSet},
-		{Name: "saas_plan_meters_list", Description: "List a plan's usage meters and their Catalog price links.", InputSchema: schemaObject(map[string]any{"plan_key": strSchema(), "source_app": strSchema()}, []string{"plan_key"}), Handler: a.toolPlanMetersList},
+		}, []string{"source_app", "meter"}), Handler: a.toolPlanMeterSet},
+		{Name: "saas_plan_meters_list", Description: "List a plan's (plan_key) or add-on's (addon_key) usage meters and their Catalog price links.", InputSchema: schemaObject(map[string]any{"plan_key": strSchema(), "addon_key": strSchema(), "source_app": strSchema()}, nil), Handler: a.toolPlanMetersList},
 		{Name: "saas_usage_authorize", Description: "Admission hook: price a request's worst case from the account's plan meters and hold that much credit. For quantity meters pass estimated_quantity (e.g. minutes; 1 if omitted); the plan's included_usage for the meter is held first and only the rest is priced from the paid wallet. Quantity holds last hold_seconds (default 24 hours). Returns {allow, admission_ref, max_quantity} (stop the session at max_quantity) or a refusal with http_status and error_type (included_exhausted when the allowance is used up and the plan has no paid price for the meter; no_credit when the wallet can't cover the rest). Any plan with a wallet (prepaid, or metadata.credits_unit) charges usage past its allowance.", InputSchema: schemaObject(map[string]any{
 			"request_id": strSchema(), "token_metadata": objSchema(), "model": strSchema(), "meter": strSchema(), "source_app": strSchema(),
 			"estimated_input_tokens": intSchema(), "max_output_tokens": intSchema(),

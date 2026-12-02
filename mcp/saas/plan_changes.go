@@ -143,6 +143,9 @@ func (a *App) createOrContinuePlanChange(ctx *sdk.AppCtx, args map[string]any) (
 	if !fromPlan.SubscriptionRequired || !targetPlan.SubscriptionRequired {
 		return nil, errors.New("plan changes require subscription-backed source and target plans")
 	}
+	if _, err := planChangeAddonCheck(ctx.AppDB(), pid, acct.ID, targetPlan); err != nil {
+		return nil, err
+	}
 	fromProduct, targetProduct := int64PtrValue(fromPlan.CatalogProductID), int64PtrValue(targetPlan.CatalogProductID)
 	if fromProduct == 0 || targetProduct == 0 {
 		return nil, errors.New("both plans must reference a Catalog product")
@@ -185,14 +188,25 @@ func (a *App) createOrContinuePlanChange(ctx *sdk.AppCtx, args map[string]any) (
 func (a *App) continuePlanChange(ctx *sdk.AppCtx, change *PlanChange, targetPlan *Plan, targetPrice checkoutPrice) error {
 	pid := change.ProjectID
 	if int64PtrValue(change.SubscriptionChangeID) == 0 {
+		// Subscriptions replaces every active item, so the account's card
+		// add-ons are resent with the new plan item (v0.17.0).
+		keep, err := planChangeAddonCheck(ctx.AppDB(), pid, change.AccountID, targetPlan)
+		if err != nil {
+			return err
+		}
+		addonItems, err := a.addonItemsForPlanChange(ctx, pid, change.SubscriptionID, keep)
+		if err != nil {
+			return err
+		}
+		items := append([]any{map[string]any{
+			"catalog_product_id": targetPrice.ProductID, "catalog_price_id": targetPrice.PriceID, "title": targetPlan.Name,
+			"quantity": 1, "unit_amount_cents": targetPrice.UnitAmountCents, "currency": targetPrice.Currency,
+			"metadata": map[string]any{"saas_plan_key": targetPlan.Key},
+		}}, addonItems...)
 		var out map[string]any
 		input := map[string]any{
 			"_project_id": pid, "subscription_id": change.SubscriptionID,
-			"items": []any{map[string]any{
-				"catalog_product_id": targetPrice.ProductID, "catalog_price_id": targetPrice.PriceID, "title": targetPlan.Name,
-				"quantity": 1, "unit_amount_cents": targetPrice.UnitAmountCents, "currency": targetPrice.Currency,
-				"metadata": map[string]any{"saas_plan_key": targetPlan.Key},
-			}},
+			"items":        items,
 			"effective_at": change.EffectiveMode, "proration_policy": change.ProrationPolicy, "discount_policy": change.DiscountPolicy,
 			"interval": targetPrice.Interval, "interval_count": targetPrice.IntervalCount,
 			"subscription_metadata_patch": subscriptionPlanMetadataPatch(targetPlan),
@@ -592,10 +606,15 @@ func (a *App) removeObsoletePlanAccess(ctx *sdk.AppCtx, pid string, acct *Accoun
 		if targetLimits[limit.FeatureKey] {
 			continue
 		}
+		// An add-on may still raise this limit (v0.17.0): keep its share.
+		addonTotals, err := addonLimitTotals(ctx.AppDB(), pid, acct.ID)
+		if err != nil {
+			return err
+		}
 		var ignored map[string]any
 		if err := ctx.PlatformAPI().CallAppResult("entitlements", "entitlement_limits_set", map[string]any{
 			"_project_id": pid, "subject_type": "saas_account", "subject_id": acct.ID, "feature_key": limit.FeatureKey,
-			"limit_type": "quota", "limit_value": 0, "reset_interval": "none", "metadata": map[string]any{"cleared_by_plan_change": true, "plan_key": targetPlan.Key},
+			"limit_type": "quota", "limit_value": addonTotals[limit.FeatureKey], "reset_interval": "none", "metadata": map[string]any{"cleared_by_plan_change": true, "plan_key": targetPlan.Key},
 		}, &ignored); err != nil {
 			return fmt.Errorf("clear obsolete limit %s: %w", limit.FeatureKey, err)
 		}
