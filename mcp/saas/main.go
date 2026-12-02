@@ -171,6 +171,12 @@ func (a *App) Workers() []sdk.Worker {
 		Run: func(_ context.Context, ctx *sdk.AppCtx) error {
 			return a.runCancelGrace(ctx)
 		},
+	}, {
+		Name:     "addons",
+		Schedule: "@every 10m",
+		Run: func(_ context.Context, ctx *sdk.AppCtx) error {
+			return a.runAddons(ctx)
+		},
 	}}
 }
 
@@ -198,18 +204,18 @@ func (a *App) MCPTools() []sdk.Tool {
 			"plan_key": strSchema(), "app_name": strSchema(), "tool_name": strSchema(), "feature_prefix": strSchema(), "feature_key": strSchema(),
 			"read_path": strSchema(), "quantity_path": strSchema(), "call_args": objSchema(), "metadata": objSchema(),
 		}, []string{"plan_key", "app_name", "tool_name"}), Handler: a.toolPlanUsageSourceAdd},
-		{Name: "saas_plan_action_add", Description: "Register a generic fulfillment action for a SaaS plan lifecycle event. execution_kind: app (default; app_name + tool_name) or integration_execute. A Function runs as an app action on functions/functions_invoke with args {name, event, fail_on_error: true, parse_response: true}; store reads response_json.<field>.", InputSchema: schemaObject(map[string]any{
-			"plan_key": strSchema(), "event": strSchema(), "execution_kind": strSchema(), "app_name": strSchema(), "tool_name": strSchema(),
+		{Name: "saas_plan_action_add", Description: "Register a generic fulfillment action for a SaaS plan lifecycle event, or for an add-on (addon_key instead of plan_key; events addon_activated, addon_cancelled, addon_grace_ended; templates also get {{addon.key}}, {{addon.quantity}}, {{addon.args.*}}). execution_kind: app (default; app_name + tool_name) or integration_execute. A Function runs as an app action on functions/functions_invoke with args {name, event, fail_on_error: true, parse_response: true}; store reads response_json.<field>.", InputSchema: schemaObject(map[string]any{
+			"plan_key": strSchema(), "addon_key": strSchema(), "event": strSchema(), "execution_kind": strSchema(), "app_name": strSchema(), "tool_name": strSchema(),
 			"args": objSchema(), "store": objSchema(), "failure_mode": strSchema(), "execution_policy": strSchema(),
 			"persist_input": strSchema(), "persist_output": strSchema(), "sensitive_input_paths": strArraySchema(), "sensitive_output_paths": strArraySchema(),
 			"enabled": boolSchema(), "metadata": objSchema(),
-		}, []string{"plan_key", "event", "tool_name"}), Handler: a.toolPlanActionAdd},
+		}, []string{"event", "tool_name"}), Handler: a.toolPlanActionAdd},
 		{Name: "saas_plan_action_update", Description: "Update a generic fulfillment action by id.", InputSchema: schemaObject(map[string]any{
 			"id": intSchema(), "execution_kind": strSchema(), "args": objSchema(), "store": objSchema(), "failure_mode": strSchema(), "execution_policy": strSchema(),
 			"persist_input": strSchema(), "persist_output": strSchema(), "sensitive_input_paths": strArraySchema(), "sensitive_output_paths": strArraySchema(),
 			"enabled": boolSchema(), "metadata": objSchema(),
 		}, []string{"id"}), Handler: a.toolPlanActionUpdate},
-		{Name: "saas_plan_action_list", Description: "List generic fulfillment actions for a SaaS plan.", InputSchema: schemaObject(map[string]any{"plan_key": strSchema(), "event": strSchema()}, []string{"plan_key"}), Handler: a.toolPlanActionList},
+		{Name: "saas_plan_action_list", Description: "List generic fulfillment actions for a SaaS plan (plan_key) or add-on (addon_key).", InputSchema: schemaObject(map[string]any{"plan_key": strSchema(), "addon_key": strSchema(), "event": strSchema()}, nil), Handler: a.toolPlanActionList},
 		{Name: "saas_connection_ensure", Description: "Securely create or rotate an app-owned integration connection, optionally attaching its reference to a SaaS account.", InputSchema: schemaObject(map[string]any{
 			"account_id": strSchema(), "key": strSchema(), "app_slug": strSchema(), "name": strSchema(), "auth_type": strSchema(), "fields": objSchema(), "metadata_key": strSchema(),
 		}, []string{"key", "app_slug", "fields"}), Handler: a.toolConnectionEnsure},
@@ -252,6 +258,7 @@ func (a *App) MCPTools() []sdk.Tool {
 	}
 	tools = append(tools, a.creditMCPTools()...)
 	tools = append(tools, sdk.Tool{Name: "saas_account_included_usage", Description: "Show an account's included usage for the current period per meter (included, used, remaining, resets_at) and its paid balance, e.g. \"42 of 60 free minutes left, resets 1 Dec\". Grants come from account activation, plan changes, paid renewals and the included-usage worker.", InputSchema: schemaObject(map[string]any{"account_id": strSchema()}, []string{"account_id"}), Handler: a.toolAccountIncludedUsage})
+	tools = append(tools, a.addonMCPTools()...)
 	return append(tools, a.prepaidMCPTools()...)
 }
 
@@ -838,8 +845,12 @@ func (a *App) toolPlanActionAdd(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	if err := validateActionAuthOrg(ctx.AppDB(), pid, strArg(args, "plan_key"), args["args"]); err != nil {
-		return nil, err
+	if strArg(args, "addon_key") == "" {
+		if err := validateActionAuthOrg(ctx.AppDB(), pid, strArg(args, "plan_key"), args["args"]); err != nil {
+			return nil, err
+		}
+	} else if !validAddonEvent(normalizeFulfillmentEvent(strArg(args, "event"))) {
+		return nil, errors.New("add-on actions run on addon_activated, addon_cancelled or addon_grace_ended")
 	}
 	action, err := dbPlanActionInsert(ctx.AppDB(), pid, args)
 	if err != nil {
@@ -876,7 +887,7 @@ func (a *App) toolPlanActionList(ctx *sdk.AppCtx, args map[string]any) (any, err
 	if err != nil {
 		return nil, err
 	}
-	planKey, err := normalizeKey(strArg(args, "plan_key"))
+	planKey, err := actionOwnerKey(ctx.AppDB(), pid, args)
 	if err != nil {
 		return nil, err
 	}
@@ -1549,7 +1560,7 @@ func (a *App) toolAccessCheck(ctx *sdk.AppCtx, args map[string]any) (any, error)
 			out["allowed"] = false
 			out["reason"] = "no_credit"
 		}
-	} else if len(includedUsageForPlan(plan)) > 0 {
+	} else if items, _ := accountIncludedUsage(ctx.AppDB(), pid, acct.ID, plan); len(items) > 0 {
 		includedUsageLeft(ctx, a, pid, acct, plan, out)
 	}
 	return out, nil
@@ -1558,7 +1569,7 @@ func (a *App) toolAccessCheck(ctx *sdk.AppCtx, args map[string]any) (any, error)
 // includedUsageLeft adds the included-usage summary to out and reports
 // whether any allowance has units left this period.
 func includedUsageLeft(ctx *sdk.AppCtx, a *App, pid string, acct *Account, plan *Plan, out map[string]any) bool {
-	if len(includedUsageForPlan(plan)) == 0 {
+	if items, _ := accountIncludedUsage(ctx.AppDB(), pid, acct.ID, plan); len(items) == 0 {
 		return false
 	}
 	summary, err := a.includedUsageSummary(ctx, pid, acct)
@@ -2439,6 +2450,13 @@ func (a *App) runFulfillment(ctx *sdk.AppCtx, pid string, acct *Account, event s
 }
 
 func (a *App) runFulfillmentForPlan(ctx *sdk.AppCtx, pid string, acct *Account, planKey, event string, transitionIDs ...string) ([]*FulfillmentRun, error) {
+	return a.runFulfillmentActions(ctx, pid, acct, planKey, planKey, event, nil, transitionIDs...)
+}
+
+// runFulfillmentActions runs the actions stored under actionsKey (a plan key,
+// or addon:<key> for an add-on's actions) for event. extra adds template data
+// (e.g. {{addon.*}}).
+func (a *App) runFulfillmentActions(ctx *sdk.AppCtx, pid string, acct *Account, actionsKey, planKey, event string, extra map[string]any, transitionIDs ...string) ([]*FulfillmentRun, error) {
 	event = normalizeFulfillmentEvent(event)
 	if event == "" {
 		return nil, errors.New("fulfillment event required")
@@ -2460,7 +2478,7 @@ func (a *App) runFulfillmentForPlan(ctx *sdk.AppCtx, pid string, acct *Account, 
 		}
 		transitionID = transition.ID
 	}
-	actions, err := dbPlanActions(ctx.AppDB(), pid, planKey, event, true)
+	actions, err := dbPlanActions(ctx.AppDB(), pid, actionsKey, event, true)
 	if err != nil || len(actions) == 0 {
 		return nil, err
 	}
@@ -2489,6 +2507,9 @@ func (a *App) runFulfillmentForPlan(ctx *sdk.AppCtx, pid string, acct *Account, 
 		// event), for tools that don't declare idempotency_key.
 		tmplCtx := fulfillmentTemplateContext(pid, &templateAccount, customer, plan)
 		tmplCtx["run"] = map[string]any{"idempotency_key": idemKey, "event": event}
+		for k, v := range extra {
+			tmplCtx[k] = v
+		}
 		args, _ := expandFulfillmentValue(mapFromAny(action.Args), tmplCtx).(map[string]any)
 		if args == nil {
 			args = map[string]any{}
@@ -2790,6 +2811,12 @@ func (a *App) applyPlanGrants(ctx *sdk.AppCtx, pid string, acct *Account, plan *
 }
 
 func (a *App) applyPlanLimits(ctx *sdk.AppCtx, pid string, acct *Account, plan *Plan) error {
+	// v0.17.0: each limit is the plan's value plus the account's add-ons'.
+	if n, err := dbAccountAddonCount(ctx.AppDB(), pid, acct.ID); err != nil {
+		return err
+	} else if n > 0 {
+		return a.applyAccountLimits(ctx, pid, acct, plan, dbAddonLimitFeatures(ctx.AppDB(), pid, acct.ID))
+	}
 	for _, l := range plan.Limits {
 		var out map[string]any
 		input := map[string]any{
@@ -3342,6 +3369,9 @@ func (a *App) handleInvoicePaid(ctx *sdk.AppCtx, event sdk.Event) error {
 		return err
 	}
 	if handled, err := a.handlePlanChangeInvoicePaid(ctx, pid, invoiceID); err != nil || handled {
+		return err
+	}
+	if handled, err := a.handleAddonInvoicePaid(ctx, pid, invoiceID); err != nil || handled {
 		return err
 	}
 	op, err := dbCommerceOperationByInvoice(ctx.AppDB(), pid, invoiceID)
@@ -4120,11 +4150,8 @@ func validExecutionKind(kind string) bool {
 }
 
 func dbPlanActionInsert(db *sql.DB, pid string, args map[string]any) (*PlanAction, error) {
-	planKey, err := normalizeKey(strArg(args, "plan_key"))
+	planKey, err := actionOwnerKey(db, pid, args)
 	if err != nil {
-		return nil, err
-	}
-	if err := requirePlanExists(db, pid, planKey); err != nil {
 		return nil, err
 	}
 	event := normalizeFulfillmentEvent(strArg(args, "event"))
@@ -5116,12 +5143,34 @@ func dbUsageTotals(db *sql.DB, pid string, args map[string]any) ([]UsageTotal, e
 			return nil, err
 		}
 		if limit.Valid {
-			u.LimitValue = &limit.Int64
-			u.OverLimit = limit.Int64 > 0 && u.Quantity > limit.Int64
+			v := limit.Int64
+			u.LimitValue = &v
 		}
 		out = append(out, u)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	// Add-on limits are added once the rows are read (one DB connection).
+	addonTotals := map[string]map[string]int64{}
+	for i := range out {
+		u := &out[i]
+		addons, ok := addonTotals[u.AccountID]
+		if !ok {
+			addons, _ = addonLimitTotals(db, pid, u.AccountID)
+			addonTotals[u.AccountID] = addons
+		}
+		planValue, planHas := int64(0), u.LimitValue != nil
+		if planHas {
+			planValue = *u.LimitValue
+		}
+		if value, has := effectiveLimit(planValue, planHas, addons[u.FeatureKey]); has {
+			u.LimitValue = &value
+			u.OverLimit = value > 0 && u.Quantity > value
+		}
+	}
+	return out, nil
 }
 
 func dbQuotaMeasurements(db *sql.DB, pid string, acct *Account) ([]quotaMeasurement, error) {

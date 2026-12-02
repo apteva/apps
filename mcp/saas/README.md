@@ -701,6 +701,99 @@ include an allowance and charge usage past it:
 Plan limits' `reset_interval` is deprecated: Entitlements stores it but never
 resets usage. Use `included_usage` for recurring allowances.
 
+## Add-ons (0.17.0)
+
+An account can buy add-ons on top of its plan, one by one. An add-on can
+sell any mix of a monthly fee, an included allowance with a price per unit
+past it, features it turns on and limits it raises.
+
+**Definition.** `saas_addon_upsert` (read with `saas_addon_get`, list with
+`saas_addon_list`); only the fields passed change:
+
+```json
+{
+  "key": "mail", "name": "Mail", "category": "communication",
+  "catalog_price_id": 31,
+  "credits_unit": "usd",
+  "quantity": {"min": 1, "max": 3},
+  "included_usage": [{"source_app": "mail", "meter": "email:send", "amount": 3000, "unit": "emails"}],
+  "features": ["custom_domain"],
+  "limits": {"storage_gb": 10},
+  "plans": [],
+  "overage_default": {"mode": "pay", "monthly_limit_micros": 5000000},
+  "metadata": {"icon": "mail"}
+}
+```
+
+- `catalog_price_id` is a recurring monthly Catalog price per unit of
+  quantity, in `credits_unit`. Leave it out for a free add-on.
+- An add-on is offered on plans with a wallet in its `credits_unit`, limited
+  to `plans` when set.
+- Meters: `saas_plan_meter_set` with `addon_key` instead of `plan_key`. For
+  accounts that have the add-on, its price wins over the plan's.
+- Actions: `saas_plan_action_add` with `addon_key`, on `addon_activated`,
+  `addon_cancelled` and `addon_grace_ended`. Templates also get
+  `{{addon.key}}`, `{{addon.quantity}}`, `{{addon.args.*}}`; `store` writes
+  account metadata as before (e.g. `metadata.addons.mail`).
+- `overage_default` is stored on each account add-on as `settings`; the
+  pause/ask/pay rules are not enforced yet.
+
+**Buying.** `saas_account_addon_activate {account_id, addon_key, quantity,
+payment, args, idempotency_key}`:
+
+- `payment: "wallet"` (the default when priced) holds the fee for the rest of
+  the current period (the subscription's cycle, or the UTC month), runs the
+  `addon_activated` actions, then takes it. It renews from the wallet at each
+  period end. An empty wallet returns `{activated: false, reason:
+  "no_credit", http_status: 402}` and activates nothing. A renewal the wallet
+  can't pay starts grace.
+- `payment: "card"` adds the add-on as an item on the account's subscription
+  (accounts without one must use the wallet). The rest of the cycle is
+  prorated; when there is something to pay the result has `checkout_url` and
+  status `awaiting_payment`, and the add-on activates on `invoice.paid`.
+- A failed action leaves status `failed` with a short `error` and nothing
+  charged from the wallet; the same call with the same `idempotency_key`
+  retries. A card add-on whose actions fail after payment stays on the
+  subscription until it is cancelled (no automatic refund).
+- While `active` (or `cancelling`) an add-on grants: its allowance (x
+  quantity) is added to the plan's for the same meter, its features are
+  granted (Entitlements source `saas_addon`), and each limit is the plan's
+  value plus the add-on's x quantity (a plan value of 0, unlimited, stays
+  unlimited). `saas_account_included_usage` entries carry `addon_key`,
+  `addon_amount` and the add-on's `overage` price.
+
+**Cancelling.** `saas_account_addon_cancel {account_id, addon_key,
+at_period_end=true}` runs `addon_cancelled` actions and keeps the add-on
+until the period end (`cancelling`; a card item leaves the subscription at
+the next cycle, no refund). Then it is in `grace` for the plan's
+`cancel_grace_days` (nothing granted, resources kept), then
+`addon_grace_ended` actions run and it is `removed`. Buying it again during
+grace brings it back with its `metadata.addons` state, without running
+`addon_activated` again. The `addons` worker (every 10 minutes) moves
+add-ons along and renews wallet add-ons.
+
+**Listing.** `saas_account_addons_list {account_id, available}` returns each
+add-on's status (`provisioning`, `awaiting_payment`, `active`, `failed`,
+`cancelling`, `grace`, `removed`), quantity, price, payment, period,
+settings, the features and limits it grants now, and `state` (account
+`metadata.addons.<key>`). `available: true` adds the add-ons the plan can
+buy.
+
+**Plan changes.** A plan change refuses while the account has add-ons the
+target plan doesn't offer (cancel them first). Card add-on items are resent
+with the new plan item (Subscriptions replaces every item on a change), and
+limits keep the add-ons' share.
+
+**Charges.** `saas_account_charges_list {account_id, since, limit}` lists,
+newest first, paid invoices (`plan`, `addon` for card add-ons, `topup` for
+wallet top-ups, with `receipt_url`) and wallet charges (`addon` fees, and
+`usage` grouped per add-on or meter per day). Rows are `{at, description,
+amount_micros, currency, kind, addon_key?, receipt_url?}`. Refunds are not
+listed yet.
+
+Events: `saas.addon.activated`, `saas.addon.failed`, `saas.addon.cancelled`,
+`saas.addon.grace_ended`.
+
 ## Transactional Email
 
 When the optional messaging app is installed, SaaS emails the account owner

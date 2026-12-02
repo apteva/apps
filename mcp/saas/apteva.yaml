@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: saas
 display_name: SaaS
-version: 0.16.0
+version: 0.17.0
 description: |
   Shared SaaS access control for Apteva apps. SaaS packages installed
   apps into sellable plans, creates customer accounts backed by Auth
@@ -90,6 +90,16 @@ description: |
   included_usage (no_credit when the wallet is empty), existing accounts
   get the wallet on first charge, and saas_account_included_usage reports
   the overage price and the units charged this period.
+  v0.17.0 adds add-ons bought one by one: saas_addon_upsert defines a
+  monthly fee, an included allowance, meters, features, limits and the
+  plans that can buy it; saas_account_addon_activate buys one by card (a
+  prorated subscription item) or from the wallet (no_credit activates
+  nothing), runs addon_activated actions and grants it;
+  saas_account_addon_cancel keeps it to the period end, then grace, then
+  removal; allowances, prices, features and limits add up with the plan's;
+  plan changes keep card add-on items and refuse plans that don't offer an
+  account's add-ons; saas_account_charges_list lists plan, add-on, usage
+  and top-up charges.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/saas
@@ -227,6 +237,18 @@ provides:
         currency: string
         paid_at: string
         idempotency_key: string
+    - name: saas.addon.activated
+      description: An account's add-on became active (bought, paid, or brought back during grace).
+      payload: {account_id: string, addon_key: string, quantity: integer, payment: string}
+    - name: saas.addon.failed
+      description: An add-on activation failed (an action or the payment step); error is safe to show.
+      payload: {account_id: string, addon_key: string, error: string}
+    - name: saas.addon.cancelled
+      description: An account's add-on was cancelled; it stops granting at cancel_at.
+      payload: {account_id: string, addon_key: string, cancel_at: string}
+    - name: saas.addon.grace_ended
+      description: An add-on's grace ended and it was removed (addon_grace_ended actions ran).
+      payload: {account_id: string, addon_key: string}
   mcp_tools:
     - name: saas_plan_list
       description: List SaaS plans with their Catalog product identity, features, limits, and usage sources.
@@ -320,6 +342,27 @@ provides:
       requires: saas.read
     - name: saas_account_included_usage
       description: Show an account's included usage this period (included, used, remaining, reset date) and its paid balance.
+      requires: saas.read
+    - name: saas_addon_upsert
+      description: Create or update an add-on (monthly fee, included allowance, features, limits, plans that can buy it).
+      requires: saas.admin
+    - name: saas_addon_get
+      description: Read an add-on definition with its meters and actions.
+      requires: saas.read
+    - name: saas_addon_list
+      description: List add-on definitions.
+      requires: saas.read
+    - name: saas_account_addon_activate
+      description: Add an add-on to an account, paid by card (subscription item) or from the wallet.
+      requires: saas.checkout
+    - name: saas_account_addon_cancel
+      description: Cancel an account's add-on at the period end (then grace and removal) or now.
+      requires: saas.admin
+    - name: saas_account_addons_list
+      description: List an account's add-ons and, with available, the ones its plan can buy.
+      requires: saas.read
+    - name: saas_account_charges_list
+      description: One list of an account's charges (plan, add-ons, usage, top-ups), newest first.
       requires: saas.read
     - name: saas_credit_pack_checkout_create
       description: Create a one-time Catalog credit-pack checkout; grant credits only after invoice.paid.
