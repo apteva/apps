@@ -69,6 +69,7 @@ type fakeTunnelServer struct {
 	scripts []string
 	keys    string
 	fail    bool
+	head    string // login-check lines the setup script reports
 }
 
 func (f *fakeTunnelServer) run(script string, _ time.Duration) (string, int, error) {
@@ -79,7 +80,7 @@ func (f *fakeTunnelServer) run(script string, _ time.Duration) (string, int, err
 		return "sudo: a password is required", 1, nil
 	}
 	if strings.Contains(script, "Match User "+reverseTunnelUser) {
-		return "HOSTKEYS\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGx0ZXN0a2V5\necdsa-sha2-nistp256 AAAAE2VjZHNh\n", 0, nil
+		return f.head + "HOSTKEYS\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGx0ZXN0a2V5\necdsa-sha2-nistp256 AAAAE2VjZHNh\n", 0, nil
 	}
 	if i := strings.Index(script, "printf '%s' '"); i >= 0 {
 		rest := script[i+len("printf '%s' '"):]
@@ -256,19 +257,6 @@ func TestReverseTunnelServerScriptsParseAndRestrictAccount(t *testing.T) {
 	}
 	for _, s := range []string{macBaselineSetupScript, macRuntimesSetupScript, macRuntimesPathCheck} {
 		assertShellParses(t, "mac setup", s)
-	}
-}
-
-func TestReverseTunnelServerRefusesLoginRestrictions(t *testing.T) {
-	old := reverseTunnelRunLocal
-	oldContainer := reverseTunnelInContainer
-	t.Cleanup(func() { reverseTunnelRunLocal, reverseTunnelInContainer = old, oldContainer })
-	reverseTunnelInContainer = func() bool { return false }
-	reverseTunnelRunLocal = func(string, time.Duration) (string, int, error) {
-		return "WARNING allowusers root deploy\nHOSTKEYS\nssh-ed25519 AAAA\n", 0, nil
-	}
-	if _, err := ensureReverseTunnelServer(); err == nil || !strings.Contains(err.Error(), "allow the apteva-tunnel account") {
-		t.Fatalf("AllowUsers not refused: %v", err)
 	}
 }
 

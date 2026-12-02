@@ -119,7 +119,7 @@ func registerHost(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		if tunnelConfig, err = loadReverseTunnelConfig(ctx.Config()); err != nil {
 			return nil, err
 		}
-		if knownHosts, err = ensureReverseTunnelServer(); err != nil {
+		if knownHosts, _, err = ensureReverseTunnelServer(); err != nil {
 			return nil, err
 		}
 		host = "127.0.0.1"
@@ -265,6 +265,7 @@ func enrollmentResponse(ctx *sdk.AppCtx, inst *Instance) (any, error) {
 		}
 	}
 	var tunnel *tunnelEnrollment
+	tunnelNote := ""
 	if inst.ConnectMode == "reverse_tunnel" {
 		t, err := getReverseTunnel(ctx.AppDB(), inst.ID)
 		if err != nil {
@@ -274,7 +275,7 @@ func enrollmentResponse(ctx *sdk.AppCtx, inst *Instance) (any, error) {
 			return nil, errors.New("this registration's reverse tunnel was removed; register the machine again")
 		}
 		// Re-assert the server side: setup and keys are idempotent.
-		if _, err = ensureReverseTunnelServer(); err != nil {
+		if _, tunnelNote, err = ensureReverseTunnelServer(); err != nil {
 			return nil, err
 		}
 		if err = syncReverseTunnelKeys(ctx.AppDB()); err != nil {
@@ -294,6 +295,9 @@ func enrollmentResponse(ctx *sdk.AppCtx, inst *Instance) (any, error) {
 		authorization["tunnel_server"] = net.JoinHostPort(tunnel.ServerHost, fmt.Sprint(tunnel.ServerPort))
 	}
 	authorization["host_key_check"] = "The command prints the machine's SSH host key fingerprints; pass that value to instance_wait_ready as expected_host_key so Instances verifies it instead of trusting the first key it sees."
+	if tunnelNote != "" {
+		authorization["tunnel_source_note"] = tunnelNote
+	}
 	if tunnel != nil && tunnel.KeysOnly {
 		authorization["public_ssh_note"] = "Public SSH is on: the command also makes this machine's SSH server accept keys only."
 	}

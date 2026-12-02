@@ -2,8 +2,11 @@ schema: apteva-app/v1
 
 name: instances
 display_name: Instances
-version: 0.21.0
+version: 0.21.1
 description: |
+  v0.21.1 lets reverse tunnels use servers whose AllowUsers already admits
+  apteva-tunnel (including user@host entries); every AllowUsers/AllowGroups/
+  DenyUsers/DenyGroups entry is now checked, not only the first.
   v0.21.0 moves larger apps: the snapshot size ceiling rises from 16 GiB to
   1 TiB (default still 8 GiB), the file limit is configurable up to 1,000,000,
   and Instances' own archive cache is counted in the free space the Server
@@ -364,7 +367,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: instances/v0.21.0
+    ref: instances/v0.21.1
     entry: mcp/instances
   port: 8080
   health_check: /health

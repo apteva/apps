@@ -188,37 +188,37 @@ effective=$($SUDO "$sshd_bin" -T -C "user=$user,host=apteva-tunnel-check,addr=19
 for expected in 'allowtcpforwarding remote' 'permitopen none' 'permittty no' 'x11forwarding no' 'allowagentforwarding no' 'gatewayports no' 'forcecommand /bin/false'; do
  printf '%s\n' "$effective" | grep -qx "$expected" || { echo "The SSH server does not apply the tunnel settings to the apteva-tunnel account ($expected); check its configuration for an earlier Match block"; exit 1; }
 done
+# sshd -T prints one line per entry; report every entry and the account's
+# groups so all of them are checked, not only the first.
 for directive in allowusers allowgroups denyusers denygroups; do
- values=$(printf '%s\n' "$effective" | sed -n "s/^$directive //p")
- [ -z "$values" ] || echo "WARNING $directive $values"
+ printf '%s\n' "$effective" | sed -n "s/^$directive \(.*\)$/WARNING $directive \1/p"
 done
+echo "GROUPS $(id -Gn "$user" 2>/dev/null)"
 echo HOSTKEYS
 for key in /etc/ssh/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ecdsa_key.pub /etc/ssh/ssh_host_rsa_key.pub; do [ -r "$key" ] && cut -d' ' -f1,2 "$key"; done
 `
 }
 
 // Ensures the server side is set up and returns known_hosts lines for the
-// tunnel alias. A configured AllowUsers/AllowGroups that excludes the tunnel
-// account would silently refuse every machine, so it is refused here.
-func ensureReverseTunnelServer() (string, error) {
+// tunnel alias, plus a note when sshd only admits the tunnel account from
+// certain addresses. AllowUsers/AllowGroups/DenyUsers/DenyGroups settings that
+// keep the tunnel account out would silently refuse every machine, so they are
+// refused here.
+func ensureReverseTunnelServer() (string, string, error) {
 	if reverseTunnelInContainer() {
-		return "", errors.New("reverse tunnels need Instances to run directly on the server, not in a container: the tunnel listens on the server's loopback address")
+		return "", "", errors.New("reverse tunnels need Instances to run directly on the server, not in a container: the tunnel listens on the server's loopback address")
 	}
 	out, code, err := reverseTunnelRunLocal(reverseTunnelServerSetupScript(), reverseTunnelSetupTimeout)
 	if err != nil || code != 0 {
-		return "", fmt.Errorf("reverse tunnel server setup failed: %s", strings.TrimSpace(truncateSetupOutput(out)))
+		return "", "", fmt.Errorf("reverse tunnel server setup failed: %s", strings.TrimSpace(truncateSetupOutput(out)))
 	}
 	head, keys, found := strings.Cut(out, "HOSTKEYS\n")
 	if !found {
-		return "", errors.New("reverse tunnel server setup returned no host keys")
+		return "", "", errors.New("reverse tunnel server setup returned no host keys")
 	}
-	for _, line := range strings.Split(head, "\n") {
-		if rest, ok := strings.CutPrefix(line, "WARNING "); ok {
-			directive, values, _ := strings.Cut(rest, " ")
-			if directive == "allowusers" || directive == "allowgroups" {
-				return "", fmt.Errorf("the SSH server restricts logins (%s %s); allow the %s account before using reverse tunnels", directive, values, reverseTunnelUser)
-			}
-		}
+	note, err := reverseTunnelLoginCheck(head)
+	if err != nil {
+		return "", "", err
 	}
 	known := []string{}
 	for _, line := range strings.Split(strings.TrimSpace(keys), "\n") {
@@ -228,9 +228,103 @@ func ensureReverseTunnelServer() (string, error) {
 		}
 	}
 	if len(known) == 0 {
-		return "", errors.New("the Apteva server has no readable SSH host keys")
+		return "", "", errors.New("the Apteva server has no readable SSH host keys")
 	}
-	return strings.Join(known, "\n") + "\n", nil
+	return strings.Join(known, "\n") + "\n", note, nil
+}
+
+// Applies sshd's login checks to the tunnel account the way sshd does
+// (DenyUsers, AllowUsers, DenyGroups, AllowGroups; all must pass). Users are
+// matched on the part before the first "@" with sshd's "*" and "?" wildcards;
+// sshd has no negation there. A host part limits where machines may connect
+// from, which is only known when they connect: a deny entry with one is
+// refused anyway, and allow entries that only admit the account from certain
+// hosts produce a note instead of an error.
+func reverseTunnelLoginCheck(head string) (string, error) {
+	entries := map[string][]string{}
+	groups := []string{}
+	for _, line := range strings.Split(head, "\n") {
+		if rest, ok := strings.CutPrefix(line, "WARNING "); ok {
+			directive, value, _ := strings.Cut(strings.TrimSpace(rest), " ")
+			if value = strings.TrimSpace(value); value != "" {
+				entries[directive] = append(entries[directive], value)
+			}
+		} else if rest, ok := strings.CutPrefix(line, "GROUPS"); ok {
+			groups = strings.Fields(rest)
+		}
+	}
+	refuse := func(directive, entry string) error {
+		return fmt.Errorf("the SSH server refuses the %s account (%s %s); allow it before using reverse tunnels", reverseTunnelUser, directive, entry)
+	}
+	userPart := func(entry string) (string, string) {
+		user, host, _ := strings.Cut(entry, "@")
+		return user, host
+	}
+	for _, entry := range entries["denyusers"] {
+		if user, _ := userPart(entry); sshdWildcardMatch(user, reverseTunnelUser) {
+			return "", refuse("DenyUsers", entry)
+		}
+	}
+	note := ""
+	if allow := entries["allowusers"]; len(allow) > 0 {
+		hosts, open := []string{}, false
+		for _, entry := range allow {
+			user, host := userPart(entry)
+			if !sshdWildcardMatch(user, reverseTunnelUser) {
+				continue
+			}
+			if host == "" {
+				open = true
+			} else {
+				hosts = append(hosts, host)
+			}
+		}
+		if !open && len(hosts) == 0 {
+			return "", refuse("AllowUsers", strings.Join(allow, " "))
+		}
+		if !open {
+			note = fmt.Sprintf("This server's SSH configuration only accepts the %s account from %s: machines must reach this server from there, or their tunnel is refused.", reverseTunnelUser, strings.Join(hosts, ", "))
+		}
+	}
+	for _, entry := range entries["denygroups"] {
+		for _, group := range groups {
+			if sshdWildcardMatch(entry, group) {
+				return "", refuse("DenyGroups", entry)
+			}
+		}
+	}
+	if allow := entries["allowgroups"]; len(allow) > 0 {
+		matched := false
+		for _, entry := range allow {
+			for _, group := range groups {
+				matched = matched || sshdWildcardMatch(entry, group)
+			}
+		}
+		if !matched {
+			return "", refuse("AllowGroups", strings.Join(allow, " "))
+		}
+	}
+	return note, nil
+}
+
+// sshd's match_pattern: "*" matches any run, "?" one character, all else is
+// literal (including "!" and ",").
+func sshdWildcardMatch(pattern, s string) bool {
+	if pattern == "" {
+		return s == ""
+	}
+	switch pattern[0] {
+	case '*':
+		for i := 0; i <= len(s); i++ {
+			if sshdWildcardMatch(pattern[1:], s[i:]) {
+				return true
+			}
+		}
+		return false
+	case '?':
+		return s != "" && sshdWildcardMatch(pattern[1:], s[1:])
+	}
+	return s != "" && s[0] == pattern[0] && sshdWildcardMatch(pattern[1:], s[1:])
 }
 
 func reverseTunnelKeyLine(t reverseTunnel) string {

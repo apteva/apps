@@ -149,7 +149,7 @@ Match User apteva-tunnel
 	if !strings.HasSuffix(strings.TrimSpace(upgraded), "1\n1") {
 		t.Fatalf("sshd block not upgraded exactly once: %s", upgraded)
 	}
-	if _, err = ensureReverseTunnelServer(); err != nil {
+	if _, _, err = ensureReverseTunnelServer(); err != nil {
 		t.Fatal(err)
 	}
 	if again := config(); again != upgraded {

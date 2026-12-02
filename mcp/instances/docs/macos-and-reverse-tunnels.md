@@ -101,7 +101,14 @@ The first tunnel registration sets up the server through local host 0:
 - Validates the new configuration with `sshd -t` before installing it, keeps a
   backup at `sshd_config.apteva-backup`, then reloads sshd.
 - Confirms each of those settings in the effective configuration (`sshd -T`).
-- Refuses when `AllowUsers` or `AllowGroups` would block the tunnel account.
+- Applies sshd's own login checks to the tunnel account, reading every entry
+  (`sshd -T` prints one line per entry): `DenyUsers`, `AllowUsers`,
+  `DenyGroups`, `AllowGroups`, with sshd's `*` and `?` wildcards (sshd has no
+  `!` negation in these). It refuses when any of them keeps `apteva-tunnel`
+  out, or when a deny entry names it, even one limited to a host. When
+  `AllowUsers` only admits `apteva-tunnel@<host>`, registration goes ahead and
+  `instance_register` returns `tunnel_source_note`: machines must reach this
+  server from that address, or their tunnel is refused.
 
 ### Keys
 
