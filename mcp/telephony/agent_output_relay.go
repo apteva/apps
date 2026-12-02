@@ -21,6 +21,31 @@ const agentOutputReadAheadBytes = 24000 // 500 ms plus one batch bounded by the 
 const agentOutputDeliveryMargin = 250 * time.Millisecond
 const agentOutputDeliveryTimeout = agentPlaybackPressureGrace + agentPlaybackPressureRetry + agentCoreWriteBudget + agentOutputDeliveryMargin
 
+// Core can send audio the moment the link is up, for instance a greeting it
+// generated while the call was being answered, but the bridge reads only once
+// its own setup is done. Delivery waits for the bridge's playback.ready rather
+// than running the delivery deadline against that setup; the output stays in
+// the bounded read-ahead meanwhile, where an overflow is cleared as usual. The
+// bound only covers a bridge that would never announce itself.
+const agentBridgeReadyWait = 5 * time.Second
+
+func (l *agentCoreLink) markBridgeReading() {
+	l.bridgeReadingOnce.Do(func() { close(l.bridgeReading) })
+}
+
+func (l *agentCoreLink) waitBridgeReading() bool {
+	timer := time.NewTimer(agentBridgeReadyWait)
+	defer timer.Stop()
+	select {
+	case <-l.bridgeReading:
+	case <-l.ctx.Done():
+		return false
+	case <-timer.C:
+		l.event("bridge_ready_wait_exhausted", 0)
+	}
+	return true
+}
+
 type agentRelayOutput struct {
 	metadata []byte
 	control  realtimeBridgeControl
@@ -95,6 +120,9 @@ func (l *agentCoreLink) enqueueOutput(m agentRelayOutput) error {
 
 func (l *agentCoreLink) deliverOutput(writer *agentRelayWriter) {
 	defer l.cancel()
+	if !l.waitBridgeReading() {
+		return
+	}
 	for {
 		var m agentRelayOutput
 		select {
