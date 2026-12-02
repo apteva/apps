@@ -2,8 +2,17 @@ schema: apteva-app/v1
 
 name: computer
 display_name: Computer
-version: 0.17.1
+version: 0.18.0
 description: |
+  v0.18.0 lets native_tap and native_read take native_container on Android
+  (Mobile 0.8.0+, capability native_list_target): the target ITEM >> PART is
+  scoped to the one list entry containing ITEM, for lists such as a feed whose
+  entries are not clickable rows, so the same control repeated in every entry
+  (Comment, Like) can be told apart. ITEM must be in exactly one entry, PART
+  must be one enabled control inside it, and its centre must lie inside the
+  list; otherwise nothing is tapped. native_scroll_to with native_rows=items
+  resolves ITEM >> PART the same way, so it can swipe until one entry's
+  control is fully in view.
   v0.17.1 fixes repeated text in native_read_list native_rows=text: screens
   are joined where they overlap even when a line shows on only one of them
   (a control scrolled out at the edge, a label loaded late), so a block seen
@@ -626,7 +635,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.17.1
+    ref: computer/v0.18.0
     entry: mcp/computer
   port: 8080
   health_check: /health

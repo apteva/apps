@@ -12,7 +12,11 @@ Regular typing, replacement and reads reject password fields. Secure input uses 
 For repeated Android form IDs, use an exact direct-child path such as
 `com.example:id/bio > com.example:id/form > android.widget.EditText`.
 Paths are bounded to eight segments and must identify one visible enabled
-target. Disabled layout containers do not disable enabled Android children;
+target. For a repeated control inside list entries that are not clickable rows,
+`native_tap` and `native_read` accept `native_container`: `ITEM >> PART` is
+resolved inside the one entry containing ITEM, and the control's centre must
+lie inside the list. `native_scroll_to` with `native_rows: "items"` resolves
+its target the same way. Disabled layout containers do not disable enabled Android children;
 the actionable target's own enabled state is checked.
 
 ADB text replacement checks the focused package/resource/current value before

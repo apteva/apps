@@ -21,15 +21,21 @@ type NativeOptions struct {
 	// State is native_select's desired end state (default true).
 	State *bool
 	// Container names the one scrollable list native_scroll_to swipes inside.
+	// On native_tap and native_read it scopes the target "ITEM >> PART" to
+	// the one entry of that list containing ITEM (see matchAndroidInList).
 	Container string
 	// Direction is native_scroll_to's direction: "down" (default) or "up".
 	Direction string
 	// MaxSwipes bounds native_scroll_to (1-20, default 8).
 	MaxSwipes int
+	// Rows "items" makes native_scroll_to resolve "ITEM >> PART" inside one
+	// entry of Container, as native_tap does with a container, instead of
+	// inside a clickable row. Empty keeps the clickable-row meaning.
+	Rows string
 }
 
 func (o NativeOptions) selectionUsed(action string) bool {
-	return len(o.Checked) > 0 || action == "native_select" || action == "native_scroll_to"
+	return len(o.Checked) > 0 || action == "native_select" || action == "native_scroll_to" || o.Container != ""
 }
 
 // ErrNativeTargetAbsent reports that no visible element matched the target.
@@ -315,44 +321,7 @@ func matchAndroidChecked(nodes []androidNode, required []string, target string, 
 		if err != nil {
 			return androidNode{}, err
 		}
-		if len(candidates) == 0 {
-			return androidNode{}, fmt.Errorf("native target must match one visible enabled element: %w", ErrNativeTargetAbsent)
-		}
-		matches := map[int]bool{}
-		for _, i := range candidates {
-			if !nodes[i].enabled {
-				continue
-			}
-			if forTap {
-				for !nodes[i].clickable && nodes[i].parent >= 0 {
-					i = nodes[i].parent
-				}
-				if !nodes[i].clickable || !nodes[i].enabled {
-					continue
-				}
-			}
-			matches[i] = true
-		}
-		if forTap {
-			// Compose can expose the same physical button twice, as clickable
-			// parent and child. Collapse only nested targets with identical bounds;
-			// separate or overlapping controls remain ambiguous.
-			for child := range matches {
-				for parent := nodes[child].parent; parent >= 0; parent = nodes[parent].parent {
-					a, b := nodes[child], nodes[parent]
-					if matches[parent] && a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h {
-						delete(matches, parent)
-					}
-				}
-			}
-		}
-		if len(matches) != 1 {
-			return androidNode{}, errors.New("native target must match one visible enabled element")
-		}
-		for i := range matches {
-			return nodes[i], nil
-		}
-		panic("unreachable")
+		return pickTarget(nodes, candidates, forTap, -1)
 	}
 	for field, value := range values {
 		n, err := find(field, false, false)
@@ -377,6 +346,115 @@ func matchAndroidChecked(nodes []androidNode, required []string, target string, 
 		return androidNode{}, nil
 	}
 	return find(target, tap, badged)
+}
+
+// pickTarget narrows selector matches to the one enabled element a read
+// names, or for a tap the one enabled clickable element it activates. With
+// scope >= 0 that element must lie inside node scope.
+func pickTarget(nodes []androidNode, candidates []int, forTap bool, scope int) (androidNode, error) {
+	if len(candidates) == 0 {
+		return androidNode{}, fmt.Errorf("native target must match one visible enabled element: %w", ErrNativeTargetAbsent)
+	}
+	matches := map[int]bool{}
+	for _, i := range candidates {
+		if !nodes[i].enabled {
+			continue
+		}
+		if forTap {
+			for !nodes[i].clickable && nodes[i].parent >= 0 {
+				i = nodes[i].parent
+			}
+			if !nodes[i].clickable || !nodes[i].enabled {
+				continue
+			}
+		}
+		if scope >= 0 && !withinRow(nodes, i, scope) {
+			continue
+		}
+		matches[i] = true
+	}
+	if forTap {
+		// Compose can expose the same physical button twice, as clickable
+		// parent and child. Collapse only nested targets with identical bounds;
+		// separate or overlapping controls remain ambiguous.
+		for child := range matches {
+			for parent := nodes[child].parent; parent >= 0; parent = nodes[parent].parent {
+				a, b := nodes[child], nodes[parent]
+				if matches[parent] && a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h {
+					delete(matches, parent)
+				}
+			}
+		}
+	}
+	if len(matches) != 1 {
+		return androidNode{}, errors.New("native target must match one visible enabled element")
+	}
+	for i := range matches {
+		return nodes[i], nil
+	}
+	panic("unreachable")
+}
+
+// matchAndroidInList checks markers and guards like matchAndroidChecked, then
+// resolves "ITEM >> PART" inside one entry of a list: entries are the
+// container's items as native_read_list groups them (one feed post, one
+// message), ITEM (exact text, id or description) must appear in exactly one
+// of them, and PART must name one visible enabled element inside that entry,
+// for a tap the one clickable element it activates. It is for lists whose
+// entries are not clickable rows, where "ROW >> PART" cannot tell apart the
+// same control repeated in every entry. The chosen element's centre must lie
+// inside the list, so a tap never lands on a toolbar drawn over its edge.
+func matchAndroidInList(nodes []androidNode, required []string, target, container string, tap bool, values map[string]string, checked map[string]bool) (androidNode, error) {
+	if _, err := matchAndroidChecked(nodes, required, "", false, false, values, checked); err != nil {
+		return androidNode{}, err
+	}
+	item, part, scoped := strings.Cut(target, " >> ")
+	item, part = strings.TrimSpace(item), strings.TrimSpace(part)
+	if !scoped || item == "" || part == "" || strings.Contains(part, " >> ") {
+		return androidNode{}, errors.New("a native_container target must be ITEM >> PART")
+	}
+	box, _, err := scrollContainer(nodes, container)
+	if err != nil {
+		return androidNode{}, err
+	}
+	list := -1
+	for i, n := range nodes {
+		if n.visible && (n.matches(container, false) || n.kind == container) {
+			list = i
+			break
+		}
+	}
+	entry := -1
+	for _, e := range listEntries(nodes, list, "items") {
+		// UI source is in document order, so an entry's subtree is contiguous.
+		for i := e; i < len(nodes) && withinRow(nodes, i, e); i++ {
+			if nodes[i].visible && nodes[i].matches(item, false) {
+				if entry >= 0 {
+					return androidNode{}, errors.New("native list item must match one entry of native_container")
+				}
+				entry = e
+				break
+			}
+		}
+	}
+	if entry < 0 {
+		return androidNode{}, fmt.Errorf("native list item is not visible in native_container: %w", ErrNativeTargetAbsent)
+	}
+	var candidates []int
+	for i := entry; i < len(nodes) && withinRow(nodes, i, entry); i++ {
+		if n := nodes[i]; n.visible && (n.matches(part, false) || n.kind == part) {
+			candidates = append(candidates, i)
+		}
+	}
+	node, err := pickTarget(nodes, candidates, tap, entry)
+	if err != nil {
+		return androidNode{}, err
+	}
+	cx, cy := node.x+node.w/2, node.y+node.h/2
+	if cx < box.x || cx >= box.x+box.w || cy < box.y || cy >= box.y+box.h {
+		return androidNode{}, fmt.Errorf("native target is outside native_container's visible area: %w", ErrNativeTargetAbsent)
+	}
+	return node, nil
 }
 
 // supportsSelectionState reports Mobile >= 0.8.0 on ADB: the UI source
@@ -413,6 +491,13 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 	if action != "native_assert" && target == "" {
 		return "", errors.New("native action requires one exact target")
 	}
+	if !scrolling && (opts.Direction != "" || opts.MaxSwipes != 0 || opts.Rows != "") {
+		return "", errors.New("direction, max_swipes and native_rows are only valid for native_scroll_to")
+	}
+	inList := !scrolling && opts.Container != ""
+	if inList && action != "native_tap" && action != "native_read" {
+		return "", errors.New("native_container scopes only native_tap and native_read targets")
+	}
 	if typing {
 		if err := checkAndroidInput(action, text, c.lease.Device.Capabilities); err != nil {
 			return "", err
@@ -423,9 +508,6 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 	if opts.State != nil && !selecting {
 		return "", errors.New("native_state is only valid for native_select")
 	}
-	if !scrolling && (opts.Container != "" || opts.Direction != "" || opts.MaxSwipes != 0) {
-		return "", errors.New("native_container, direction and max_swipes are only valid for native_scroll_to")
-	}
 	observeWith := func(checked map[string]bool) (androidNode, error) {
 		source, err := c.nativeSource()
 		if err != nil {
@@ -434,6 +516,9 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 		nodes, err := androidTree(source, app, c.display.Width, c.display.Height)
 		if err != nil {
 			return androidNode{}, err
+		}
+		if inList {
+			return matchAndroidInList(nodes, required, target, opts.Container, tap, values, checked)
 		}
 		return matchAndroidChecked(nodes, required, target, action == "native_tap_badged", tap, values, checked)
 	}
@@ -661,6 +746,9 @@ func (c *Computer) androidScrollTo(app string, required []string, target string,
 	if direction != "down" && direction != "up" {
 		return "", errors.New("native_scroll_to direction must be down or up")
 	}
+	if opts.Rows != "" && opts.Rows != "items" {
+		return "", errors.New("native_scroll_to native_rows must be items")
+	}
 	last := ""
 	for swipes := 0; ; swipes++ {
 		source, err := c.nativeSource()
@@ -671,7 +759,11 @@ func (c *Computer) androidScrollTo(app string, required []string, target string,
 		if err != nil {
 			return "", err
 		}
-		_, err = matchAndroidChecked(nodes, required, target, false, false, values, opts.Checked)
+		if opts.Rows == "items" {
+			_, err = matchAndroidInList(nodes, required, target, opts.Container, false, values, opts.Checked)
+		} else {
+			_, err = matchAndroidChecked(nodes, required, target, false, false, values, opts.Checked)
+		}
 		if err == nil {
 			return "visible", nil
 		}

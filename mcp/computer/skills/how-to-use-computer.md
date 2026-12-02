@@ -106,6 +106,18 @@ only when needed and confirms the new state: `native_value` is `changed` or
 scrollable `native_container` until `native_target` is visible; it never taps
 and fails at the end of the list or after `max_swipes` (default 8).
 
+In a list whose entries are not clickable rows, such as a feed where every
+post repeats Comment and Like, pass `native_container` to `native_tap` or
+`native_read` (capability `native_list_target`): `native_target` is then
+`ITEM >> PART`, where ITEM (exact text, id or description, such as the
+author's name) must appear in exactly one entry of the list and PART must be
+one enabled control or element inside that entry, e.g. `"Ana Lopez >>
+Comment"`. Entries are the list's items as `native_read_list` groups them.
+The control's centre must lie inside the list, so a toolbar drawn over the
+list's edge is never tapped; otherwise nothing is tapped. To bring that control
+into view first, give `native_scroll_to` the same target with
+`native_rows: "items"`: it swipes until the entry's PART is inside the list.
+
 `native_read_list` (Mobile 0.8.0+) reads the visible text of one scrollable
 `native_container`, such as a feed, search results or a profile. It never
 taps. `native_rows` groups the rows: `items` (default, one row per list entry;
