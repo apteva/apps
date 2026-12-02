@@ -28,7 +28,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: llm
 display_name: LLM Gateway
-version: 0.6.4
+version: 0.6.5
 description: Generic OpenAI-compatible text, image, audio, and embedding access with streaming, per-minute limits, admission hooks, and provider-cost metering for Apteva-hosted apps and agents.
 author: Apteva
 icon: /ui/icon.svg
@@ -196,7 +196,7 @@ const (
 	imageTokenEstimate   = 1024
 )
 
-const appVersion = "0.6.4"
+const appVersion = "0.6.5"
 
 type App struct {
 	httpClient *http.Client
@@ -367,6 +367,9 @@ func ensureGatewaySchema(db *sql.DB) error {
 		return err
 	}
 	if err := ensureGatewayV06Schema(tx); err != nil {
+		return err
+	}
+	if err := ensurePublicModelInfoSchema(tx); err != nil {
 		return err
 	}
 
@@ -605,8 +608,10 @@ func (a *App) MCPTools() []sdk.Tool {
 		}, nil), Handler: a.toolPublicModelsList},
 		{Name: "llm_public_models_upsert", Description: "Create or update a public model name, such as text-fast, that routes to provider models in order.", InputSchema: schemaObject(map[string]any{
 			"project_id": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"},
-			"routes":  map[string]any{"type": "array", "description": "Ordered [{provider, model}] routes; later routes are fallbacks."},
-			"enabled": map[string]any{"type": "boolean"},
+			"routes":           map[string]any{"type": "array", "description": "Ordered [{provider, model}] routes; later routes are fallbacks."},
+			"enabled":          map[string]any{"type": "boolean"},
+			"context_window":   map[string]any{"type": "integer", "description": "Tokens callers may send, shown in /v1/models. 0 or omitted: the smallest context window of the routes' catalog entries."},
+			"input_modalities": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Input types shown in /v1/models, e.g. [\"text\", \"image\"]. Omitted: what every route's catalog entry accepts."},
 		}, []string{"name", "routes"}), Handler: a.toolPublicModelUpsert},
 		{Name: "llm_public_models_delete", Description: "Delete a public model name.", InputSchema: schemaObject(map[string]any{
 			"project_id": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"},
@@ -903,20 +908,28 @@ func (a *App) handleV1Models(ctx *sdk.AppCtx, ident *TokenIdentity, w http.Respo
 		writeOpenAIError(w, http.StatusInternalServerError, "server_error", err.Error())
 		return
 	}
+	cached, err := dbProviderModelsList(ctx.AppDB(), providerModelFilter{ProjectID: ident.ProjectID, Status: "active"})
+	if err != nil {
+		writeOpenAIError(w, http.StatusInternalServerError, "server_error", err.Error())
+		return
+	}
+	catalog := make(map[string]ProviderModel, len(cached))
+	for _, model := range cached {
+		id := model.GatewayModel
+		if id == "" {
+			id = gatewayModelID(model.Provider, model.ModelID)
+		}
+		catalog[id] = model
+	}
 	for _, pm := range public {
 		if _, _, err := resolveAttempts(ctx.AppDB(), ident.ProjectID, pm.Name, policies, 0); err != nil {
 			continue
 		}
 		seen[pm.Name] = true
-		data = append(data, map[string]any{"id": pm.Name, "object": "model", "owned_by": "gateway", "description": pm.Description})
+		data = append(data, publicModelInfo(pm, catalog))
 	}
 	if isCustomerKey(ident) {
 		writeJSON(w, map[string]any{"object": "list", "data": data})
-		return
-	}
-	cached, err := dbProviderModelsList(ctx.AppDB(), providerModelFilter{ProjectID: ident.ProjectID, Status: "active"})
-	if err != nil {
-		writeOpenAIError(w, http.StatusInternalServerError, "server_error", err.Error())
 		return
 	}
 	for _, model := range cached {
@@ -933,7 +946,7 @@ func (a *App) handleV1Models(ctx *sdk.AppCtx, ident *TokenIdentity, w http.Respo
 		seen[id] = true
 		data = append(data, map[string]any{
 			"id": id, "object": "model", "owned_by": model.Provider, "display_name": model.DisplayName,
-			"input_modalities": model.InputModalities, "output_modalities": model.OutputModalities, "capabilities": model.Capabilities,
+			"context_window": model.ContextWindow, "input_modalities": model.InputModalities, "output_modalities": model.OutputModalities, "capabilities": model.Capabilities,
 		})
 	}
 	for _, pol := range policies {
