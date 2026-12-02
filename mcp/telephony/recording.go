@@ -787,7 +787,14 @@ func recordingPublic(recording recordingRow) map[string]any {
 }
 
 func (a *App) toolRecordingsList(callerCtx context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	rows, err := a.db().listAgentRecordings(currentProject(ctx), strings.TrimSpace(strArg(args, "call_id", "")), callerAgentID(callerCtx), intArg(args, "limit", 50))
+	project, callID, limit := currentProject(ctx), strings.TrimSpace(strArg(args, "call_id", "")), intArg(args, "limit", 50)
+	var rows []recordingRow
+	var err error
+	if agent := callerAgentID(callerCtx); agent != 0 {
+		rows, err = a.db().listAgentRecordings(project, callID, agent, limit)
+	} else {
+		rows, err = a.db().listRecordings(project, callID, limit)
+	}
 	if err != nil {
 		return mcpError(err.Error()), nil
 	}
@@ -798,13 +805,20 @@ func (a *App) toolRecordingsList(callerCtx context.Context, ctx *sdk.AppCtx, arg
 	return map[string]any{"recordings": out}, nil
 }
 
+// recordingVisibleTo scopes recording tools like the route and call tools: an
+// agent reaches the recordings of its own calls, and a platform caller (no
+// agent) the whole project, including calls an AI agent handled.
+func recordingVisibleTo(callerAgent int64, call *callRow) bool {
+	return callerAgent == 0 || call.AgentID == callerAgent
+}
+
 func (a *App) ownedRecording(callerCtx context.Context, ctx *sdk.AppCtx, id string) (*recordingRow, string) {
 	recording, err := a.db().findRecording(id)
 	if err != nil || recording == nil || recording.ProjectID != currentProject(ctx) || recording.DeletedAt != "" {
 		return nil, "recording not found"
 	}
 	call, err := a.db().findCall(recording.CallID)
-	if err != nil || call == nil || call.AgentID != callerAgentID(callerCtx) {
+	if err != nil || call == nil || !recordingVisibleTo(callerAgentID(callerCtx), call) {
 		return nil, "recording belongs to another agent"
 	}
 	return recording, ""
