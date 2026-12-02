@@ -497,7 +497,7 @@ func validateActorDefinition(def actorDefinition) error {
 		if err := validateClickOpens(step); err != nil {
 			return fmt.Errorf("steps[%d]: %w", i, err)
 		}
-		if step.OnceScope != "" && (step.OnceKey == "" || (step.Action != "click" && step.Action != "click_verified") || strings.TrimSpace(step.OnceScope) != step.OnceScope || len(step.OnceScope) > 100) {
+		if step.OnceScope != "" && (step.OnceKey == "" || (step.Action != "click" && step.Action != "click_verified" && step.Action != "native_tap") || strings.TrimSpace(step.OnceScope) != step.OnceScope || len(step.OnceScope) > 100) {
 			return fmt.Errorf("steps[%d].once_scope requires a guarded click and a nonempty scope of at most 100 bytes", i)
 		}
 		if (def.ReadOnly || step.ReadOnly) && !readOnlyActorAction(step.Action) {

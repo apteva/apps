@@ -223,6 +223,17 @@ on an empty or short list. A screen change while paging fails the step and
 saves nothing. `native_replace` now takes up to 4096 bytes of single-line
 Unicode (Computer 0.17.0, Mobile 0.11.0); `native_type` stays at 256 bytes.
 
+Native sends and list entries (Actors 0.13.0): put `once_key:
+"{{request_id}}"` (optionally `once_scope`) on the `native_tap` that sends,
+posts or pays; a repeated key is refused before the tap, even after a failed
+or uncertain attempt, so read the app's state before issuing a new key. Check
+the destination with `native_values` before that tap. To tap one entry's copy
+of a control repeated in every list entry (a feed post's Comment), add
+`native_container` to `native_tap` or `native_read` and use `"{{author}} >>
+Comment"`: ITEM must be in exactly one entry of that list (Computer 0.18.0+).
+Scroll to it first with `native_scroll_to`, the same target and
+`native_rows: "items"`.
+
 
 ### Platform variants
 

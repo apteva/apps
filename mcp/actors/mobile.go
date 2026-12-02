@@ -67,8 +67,8 @@ func validateScreenStep(step actorStep, templates bool) error {
 		if step.NativeRows == "text" && (step.MaxItems != 0 || step.MinItems > 1) {
 			return errors.New("native_read_list with native_rows=text returns one text; max_items does not apply")
 		}
-	} else if step.NativeRows != "" {
-		return errors.New("native_rows is only valid for native_read_list")
+	} else if step.NativeRows != "" && (step.Action != "native_scroll_to" || step.NativeRows != "items") {
+		return errors.New("native_rows is only valid for native_read_list, and as items for native_scroll_to")
 	}
 	if err := validateNativeSelection(step); err != nil {
 		return err
@@ -175,8 +175,11 @@ func validateMobileActor(def actorDefinition, templates bool) error {
 		default:
 			return fmt.Errorf("steps[%d]: Mobile does not support %s; DOM, SoM, form controls and uploads are unavailable", i, s.Action)
 		}
-		if locatorHasTarget(s.Locator) || s.TargetID != "" || s.ExpectedName != "" || s.ExpectedRole != "" || s.ExpectedText != "" || s.ExpectedEffect != "" || s.EffectPhase != "" || s.ConfirmConsequence != "" || s.OnceKey != "" || s.ReadViews != nil || s.URLFromField != "" {
-			return fmt.Errorf("steps[%d]: Mobile does not support semantic targets or DOM/consequence guards", i)
+		if locatorHasTarget(s.Locator) || s.TargetID != "" || s.ExpectedName != "" || s.ExpectedRole != "" || s.ExpectedText != "" || s.ExpectedEffect != "" || s.EffectPhase != "" || s.ConfirmConsequence != "" || (s.OnceKey != "" && s.Action != "native_tap") || s.ReadViews != nil || s.URLFromField != "" {
+			return fmt.Errorf("steps[%d]: Mobile does not support semantic targets or DOM/consequence guards; once_key is only valid on native_tap", i)
+		}
+		if s.OnceKey != "" && (s.Optional || strings.TrimSpace(s.OnceKey) == "" || len(s.OnceKey) > 200) {
+			return fmt.Errorf("steps[%d]: a once_key native_tap must not be optional and needs a key of 1–200 bytes", i)
 		}
 		if err := validateScreenStep(s, templates); err != nil {
 			return fmt.Errorf("steps[%d]: %w", i, err)
@@ -322,6 +325,9 @@ func validateMobileCapabilities(def actorDefinition, session *browserSession) er
 		if action := mobileComputerAction(s); action != "" && !hasCapability(c.Actions, action) {
 			return fmt.Errorf("Mobile does not support action %s", s.Action)
 		}
+		if ((s.Action == "native_tap" || s.Action == "native_read") && s.NativeContainer != "" || s.Action == "native_scroll_to" && s.NativeRows == "items") && !hasCapability(c.Actions, "native_list_target") {
+			return fmt.Errorf("%s with native_container needs Computer 0.18.0+ (native_list_target)", s.Action)
+		}
 		if s.Action == "key" && !hasCapability(c.Keys, s.Key) {
 			return fmt.Errorf("Mobile does not support key %q", s.Key)
 		}
@@ -361,6 +367,9 @@ func (e *actorExecution) screenInteract(step actorStep) error {
 		if step.Action == "native_select" && step.NativeState != nil {
 			args["native_state"] = *step.NativeState
 		}
+		if (step.Action == "native_tap" || step.Action == "native_read") && step.NativeContainer != "" {
+			args["native_container"] = step.NativeContainer
+		}
 		if step.Action == "native_scroll_to" || step.Action == "native_read_list" {
 			args["native_container"] = step.NativeContainer
 			if step.Direction != "" {
@@ -369,6 +378,9 @@ func (e *actorExecution) screenInteract(step actorStep) error {
 			if step.MaxSwipes > 0 {
 				args["max_swipes"] = step.MaxSwipes
 			}
+		}
+		if step.Action == "native_scroll_to" && step.NativeRows != "" {
+			args["native_rows"] = step.NativeRows
 		}
 		if step.Action == "native_read_list" {
 			if step.NativeRows != "" {
@@ -462,7 +474,9 @@ func finishScreenInteraction(out map[string]any) error {
 
 // validateNativeSelection checks the Android selection fields Computer 0.15.0
 // accepts: native_checked guards on any native screen step, native_state on
-// native_select, and native_container/direction/max_swipes on native_scroll_to.
+// native_select, native_container/direction/max_swipes on native_scroll_to and
+// native_read_list, and native_container on native_tap and native_read, where
+// it scopes the target ITEM >> PART to one list entry (Computer 0.18.0).
 func validateNativeSelection(step actorStep) error {
 	native := strings.HasPrefix(step.Action, "native_")
 	if len(step.NativeChecked) > 0 && !native {
@@ -479,15 +493,27 @@ func validateNativeSelection(step actorStep) error {
 	if step.NativeState != nil && step.Action != "native_select" {
 		return errors.New("native_state is only valid for native_select")
 	}
+	listTarget := step.Action == "native_tap" || step.Action == "native_read"
 	if step.Action != "native_scroll_to" && step.Action != "native_read_list" {
-		if step.NativeContainer != "" || step.MaxSwipes != 0 {
-			return errors.New("native_container and max_swipes are only valid for native_scroll_to and native_read_list")
+		if (step.NativeContainer != "" && !listTarget) || step.MaxSwipes != 0 {
+			return errors.New("native_container is only valid for native_scroll_to, native_read_list, native_tap and native_read; max_swipes only for the first two")
 		}
 		if native && step.Direction != "" {
 			return errors.New("direction on a native step is only valid for native_scroll_to and native_read_list")
 		}
 	}
 	switch step.Action {
+	case "native_tap", "native_read":
+		if step.NativeContainer == "" {
+			break
+		}
+		if strings.TrimSpace(step.NativeContainer) == "" || len(step.NativeContainer) > 500 {
+			return errors.New("native_container must contain 1–500 bytes")
+		}
+		item, part, scoped := strings.Cut(step.NativeTarget, " >> ")
+		if !scoped || strings.TrimSpace(item) == "" || strings.TrimSpace(part) == "" || strings.Contains(part, " >> ") {
+			return errors.New("native_container on native_tap and native_read needs native_target ITEM >> PART")
+		}
 	case "native_select":
 		if step.Text != "" {
 			return errors.New("native_select does not accept input text")
@@ -504,6 +530,12 @@ func validateNativeSelection(step actorStep) error {
 		}
 		if step.Text != "" {
 			return errors.New("native_scroll_to does not accept input text")
+		}
+		if step.NativeRows == "items" {
+			item, part, scoped := strings.Cut(step.NativeTarget, " >> ")
+			if !scoped || strings.TrimSpace(item) == "" || strings.TrimSpace(part) == "" || strings.Contains(part, " >> ") {
+				return errors.New("native_scroll_to with native_rows=items needs native_target ITEM >> PART")
+			}
 		}
 	case "native_read_list":
 		if strings.TrimSpace(step.NativeContainer) == "" || len(step.NativeContainer) > 500 {

@@ -26,6 +26,15 @@ func (e *actorExecution) clickOnce(step actorStep) error {
 	if step.OnceKey == "" {
 		return e.click(step)
 	}
+	return e.once(step, func() error { return e.click(step) })
+}
+
+// once reserves step.OnceKey for this actor operation, then runs do: a
+// consequential click, or a native tap such as a Mobile send button. A key
+// already reserved by any earlier run refuses the step before do runs. The
+// reservation stays whatever the outcome; an error leaves it "uncertain"
+// unless do proves nothing was dispatched.
+func (e *actorExecution) once(step actorStep, do func() error) error {
 	var input struct {
 		Operation string `json:"operation"`
 	}
@@ -53,14 +62,14 @@ func (e *actorExecution) clickOnce(step actorStep) error {
 		if err := e.ctx.AppDB().QueryRow(`SELECT run_id FROM actors_effect_guards WHERE project_id=? AND actor_id=? AND operation=? AND once_key=?`, projectID(e.ctx), e.run.ActorID, input.Operation, step.OnceKey).Scan(&previousRun); err != nil {
 			return err
 		}
-		return fmt.Errorf("%w by run %d; refusing a duplicate consequential click", errActorEffectReserved, previousRun)
+		return fmt.Errorf("%w by run %d; refusing a duplicate consequential action", errActorEffectReserved, previousRun)
 	}
 	effect := map[string]any{"once_key": step.OnceKey, "expected_effect": step.ExpectedEffect, "state": "reserved"}
 	if step.EffectPhase != "" {
 		effect["effect_phase"] = step.EffectPhase
 	}
 	e.effects = append(e.effects, effect)
-	err = e.click(step)
+	err = do()
 	state := "completed"
 	if err != nil {
 		state = "uncertain"
