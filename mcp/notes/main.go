@@ -24,7 +24,7 @@ icon: /ui/icon.svg
 icon_style: monochrome
 scopes: [project, global]
 requires:
-  permissions: [db.write.app]
+  permissions: [db.write.app, platform.connections.execute]
   integrations:
     - role: notion_source
       kind: integration

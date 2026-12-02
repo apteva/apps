@@ -21,6 +21,7 @@ min_apteva_version: "0.10.0"
 requires:
   permissions:
     - db.write.app
+    - platform.connections.execute   # imports read the bound connection
   integrations:
     - role: notion_source
       kind: integration

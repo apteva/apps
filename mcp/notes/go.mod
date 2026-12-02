@@ -3,7 +3,7 @@ module github.com/apteva/apps/mcp/notes
 go 1.25.1
 
 require (
-	github.com/apteva/app-sdk v0.127.1-0.20261202074114-3e7721445085
+	github.com/apteva/app-sdk v0.127.1-0.20261202081940-2de45cd5d96e
 	modernc.org/sqlite v1.50.0
 )
 
