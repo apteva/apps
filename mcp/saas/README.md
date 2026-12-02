@@ -66,6 +66,15 @@ they do not need SaaS-specific hooks.
 This keeps the sales flow inside SaaS without moving invoices, payments,
 subscriptions, auth, or product data out of their owner apps.
 
+`metadata` (an object, at most 16 KB as JSON; since 0.18.1) is merged into the
+new account's metadata on every checkout path. SaaS-owned keys win:
+`checkout_id`, `subscription_id`, `checkout_status`, `trial_ends_at`,
+`payment_required_at` and `payment_method_missing`. A repeated call with the
+same `idempotency_key` returns the existing checkout and account and ignores
+its `metadata`. It is stored on the account only, not sent to Billing or
+Subscriptions, and it is returned by `saas_account_get` and
+`saas_account_list`, so don't put secrets in it.
+
 Plans may set `catalog_discount_id` for one automatic promotion. Public checkout
 may instead provide one `discount_code`; automatic and code discounts do not
 stack. SaaS stores reservation and pricing state for recovery, while Catalog

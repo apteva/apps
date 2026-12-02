@@ -220,11 +220,11 @@ func (a *App) MCPTools() []sdk.Tool {
 			"account_id": strSchema(), "key": strSchema(), "app_slug": strSchema(), "name": strSchema(), "auth_type": strSchema(), "fields": objSchema(), "metadata_key": strSchema(),
 		}, []string{"key", "app_slug", "fields"}), Handler: a.toolConnectionEnsure},
 		{Name: "saas_customer_create", Description: "Find or create a SaaS customer by email.", InputSchema: schemaObject(map[string]any{"email": strSchema(), "name": strSchema(), "billing_customer_id": intSchema(), "auth_user_id": intSchema(), "metadata": objSchema()}, []string{"email"}), Handler: a.toolCustomerCreate},
-		{Name: "saas_checkout_create", Description: "Create a SaaS checkout: free activation, no-card trials, or paid Billing/Subscription checkout.", InputSchema: schemaObject(map[string]any{
+		{Name: "saas_checkout_create", Description: "Create a SaaS checkout: free activation, no-card trials, or paid Billing/Subscription checkout. metadata (object, at most 16 KB as JSON) is merged into the new account's metadata when the checkout creates the account; SaaS-owned keys (checkout_id, subscription_id, checkout_status, trial_ends_at, payment_required_at, payment_method_missing) win. A repeated call with the same idempotency_key returns the existing checkout and account and ignores its metadata; a retry of a checkout that failed before creating its account uses the retry's metadata.", InputSchema: schemaObject(map[string]any{
 			"owner_email": strSchema(), "customer_name": strSchema(), "slug": strSchema(), "plan_key": strSchema(),
 			"create_owner_user": boolSchema(), "send_password_reset": boolSchema(),
 			"idempotency_key": strSchema(), "payment_mode": strSchema(), "discount_code": strSchema(),
-			"success_url": strSchema(), "cancel_url": strSchema(),
+			"success_url": strSchema(), "cancel_url": strSchema(), "metadata": objSchema(),
 		}, []string{"owner_email", "slug"}), Handler: a.toolCheckoutCreate},
 		{Name: "saas_checkout_get", Description: "Fetch durable checkout status and payment/setup URL.", InputSchema: schemaObject(map[string]any{"checkout_id": strSchema()}, []string{"checkout_id"}), Handler: a.toolCheckoutGet},
 		{Name: "saas_checkout_mark_paid", Description: "Administratively record a manual checkout payment through Billing. method: wire (default), cash, check, other or stripe; manual is accepted as other.", InputSchema: schemaObject(map[string]any{"checkout_id": strSchema(), "amount_cents": intSchema(), "method": map[string]any{"type": "string", "enum": manualPaymentMethods}, "notes": strSchema()}, []string{"checkout_id"}), Handler: a.toolCheckoutMarkPaid},
@@ -1825,11 +1825,14 @@ func (a *App) createCheckout(ctx *sdk.AppCtx, args map[string]any) (map[string]a
 		"customer_id", "billing_customer_id", "auth_org_id", "auth_user_id", "subscription_id",
 		"discount_id", "catalog_discount_id",
 		"provider", "period_start", "period_end", "unit_amount_cents", "currency", "interval", "interval_count", "title",
-		"metadata", "subscription_metadata", "trial_start", "trial_end", "trial_days", "trial_requires_payment_method",
+		"subscription_metadata", "trial_start", "trial_end", "trial_days", "trial_requires_payment_method",
 	} {
 		if _, ok := args[unsafe]; ok {
 			return nil, fmt.Errorf("%s is not accepted by public checkout", unsafe)
 		}
+	}
+	if err := validateCheckoutMetadata(args); err != nil {
+		return nil, err
 	}
 	paymentMode := strings.ToLower(strings.TrimSpace(strArg(args, "payment_mode")))
 	if paymentMode == "manual" || paymentMode == "none" {
@@ -6407,6 +6410,29 @@ func copyMap(m map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+// checkoutMetadataMaxBytes caps saas_checkout_create metadata (as JSON).
+const checkoutMetadataMaxBytes = 16 << 10
+
+// validateCheckoutMetadata accepts a missing/null metadata or an object of at
+// most checkoutMetadataMaxBytes as JSON.
+func validateCheckoutMetadata(args map[string]any) error {
+	raw, ok := args["metadata"]
+	if !ok || raw == nil {
+		return nil
+	}
+	if _, isObject := raw.(map[string]any); !isObject {
+		return errors.New("metadata must be an object")
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("metadata: %w", err)
+	}
+	if len(b) > checkoutMetadataMaxBytes {
+		return fmt.Errorf("metadata is %d bytes as JSON; the limit is %d", len(b), checkoutMetadataMaxBytes)
+	}
+	return nil
 }
 
 func mergeMetadata(raw any, extra map[string]any) map[string]any {
