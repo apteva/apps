@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: commerce
 display_name: Commerce
-version: 0.10.0
+version: 0.12.0
 description: |
   Multi-store commerce orchestration for Apteva. Owns stores, storefront
   listings, variants, collections, immutable sale snapshots, and merchant
@@ -22,6 +22,12 @@ description: |
   mismatched products. Version 0.10.0 adds authorized partial and full Stripe
   refunds through Commerce, with durable duplicate protection, recovery, and
   reconciled sale and payment outcomes. Billing remains the refund executor.
+  Version 0.12.0 imports a Shopify catalogue from the Imports tab: products
+  become Catalog products and draft listings, variants keep their exact
+  prices in the shop's currency, collections keep their products, and stock
+  per location goes to Inventory. Re-imports update in place and never
+  publish. Orders, customers, discounts, metafields and image files are not
+  imported.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/commerce
@@ -30,7 +36,7 @@ icon_style: monochrome
 tags: [commerce, ecommerce, stores, storefront, shop, catalog, checkout, dropshipping, print-on-demand]
 
 scopes: [project, global]
-min_apteva_version: "0.11.0"
+min_apteva_version: "0.100.38"
 
 requires:
   permissions:
@@ -63,11 +69,39 @@ requires:
       required: false
       label: "Product and fulfillment providers"
       hint: "Bind one or more Printful, Printify, Prodigi, BigBuy, or CJ Dropshipping connections."
+    - role: shopify_source
+      kind: integration
+      compatible_slugs: [shopify]
+      required: false
+      label: "Shopify (import)"
+      hint: "Bind a Shopify connection to import its catalogue. Nothing is written to Shopify."
+
+config_schema:
+  - name: shopify_import_store
+    type: select_from_app
+    app: commerce
+    discovery:
+      route: /admin/stores
+      value_field: slug
+      label_field: name
+    fallback: text
+    label: Store for Shopify imports
+    description: |
+      The store that imported Shopify products go into, as drafts. Leave it
+      empty when the project has only one store.
 
 provides:
+  imports:
+    - source: shopify
+      role: shopify_source
+      label: Import products from Shopify
+      description: "Products become draft listings with their variants, exact prices, collections and stock per location. Orders, customers, discounts, metafields and image files are not imported; each product keeps its Shopify image URL. Nothing is written to Shopify."
   http_routes:
     - prefix: /
   mcp_tools:
+    - { name: imports_list, description: "List the services Commerce can import from (shopify), whether each is connected, and its last import." }
+    - { name: import_start, description: "Start importing from a connected service (source: shopify) into the store set in shopify_import_store. Runs in the background; never duplicates and never publishes; preview=true only counts. Args: source, preview?." }
+    - { name: import_status, description: "Progress and result of an import run, with each skipped or failed item and why. Args: run_id." }
     - { name: commerce_stores_create, description: "Create a store. Args: slug, name, default_currency?, default_locale?, timezone?." }
     - { name: commerce_stores_list, description: "List stores." }
     - { name: commerce_stores_get, description: "Fetch one store by id or slug." }
@@ -169,7 +203,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: commerce/v0.10.0
+    ref: commerce/v0.12.0
     entry: mcp/commerce
   port: 8080
   health_check: /health
