@@ -789,9 +789,18 @@ func (a *App) toolPlanUpsert(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if err != nil {
 		return nil, err
 	}
+	var before *Plan
+	if key, err := normalizeKey(strArg(args, "key")); err == nil {
+		before, _ = dbPlanGet(ctx.AppDB(), pid, key)
+	}
 	p, err := dbPlanUpsert(ctx.AppDB(), pid, args)
 	if err != nil {
 		return nil, err
+	}
+	// v0.18.0: changed included_addons re-grant features and limits to the
+	// plan's accounts.
+	if before != nil && includedAddonsSig(before) != includedAddonsSig(p) {
+		a.reapplyPlanAddonAccess(ctx, pid, p.Key)
 	}
 	return map[string]any{"plan": p}, nil
 }
@@ -2817,6 +2826,10 @@ func (a *App) applyPlanLimits(ctx *sdk.AppCtx, pid string, acct *Account, plan *
 	} else if n > 0 {
 		return a.applyAccountLimits(ctx, pid, acct, plan, dbAddonLimitFeatures(ctx.AppDB(), pid, acct.ID))
 	}
+	// v0.18.0: add-ons the plan includes grant their features and limits.
+	if len(planIncludedAddons(plan)) > 0 && acct.PlanKey == plan.Key {
+		return a.applyAddonAccess(ctx, pid, acct)
+	}
 	for _, l := range plan.Limits {
 		var out map[string]any
 		input := map[string]any{
@@ -3750,8 +3763,11 @@ func dbPlanUpsert(db *sql.DB, pid string, args map[string]any) (*Plan, error) {
 	if err := validateIncludedUsage(metadata, billingMode, subscriptionRequired); err != nil {
 		return nil, err
 	}
+	if err := validateIncludedAddons(db, pid, metadata); err != nil {
+		return nil, err
+	}
 	var previousIncluded string
-	if err := db.QueryRow(`SELECT COALESCE(json_extract(metadata_json, '$.included_usage'), '') FROM saas_plans WHERE project_id=? AND key=?`, pid, key).Scan(&previousIncluded); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := db.QueryRow(`SELECT COALESCE(json_extract(metadata_json, '$.included_usage'), '') || '|' || COALESCE(json_extract(metadata_json, '$.included_addons'), '') FROM saas_plans WHERE project_id=? AND key=?`, pid, key).Scan(&previousIncluded); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
 	if billingMode == "paid" && strArg(metadata, "collection_method") == "" {
@@ -3790,7 +3806,7 @@ func dbPlanUpsert(db *sql.DB, pid string, args map[string]any) (*Plan, error) {
 	// account on the plan by the next included-usage pass, or on its next
 	// request, instead of waiting for the period to end.
 	var currentIncluded string
-	if err := db.QueryRow(`SELECT COALESCE(json_extract(metadata_json, '$.included_usage'), '') FROM saas_plans WHERE project_id=? AND key=?`, pid, key).Scan(&currentIncluded); err != nil {
+	if err := db.QueryRow(`SELECT COALESCE(json_extract(metadata_json, '$.included_usage'), '') || '|' || COALESCE(json_extract(metadata_json, '$.included_addons'), '') FROM saas_plans WHERE project_id=? AND key=?`, pid, key).Scan(&currentIncluded); err != nil {
 		return nil, err
 	}
 	if currentIncluded != previousIncluded {

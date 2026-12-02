@@ -72,7 +72,7 @@ func addonKeyOf(ownerKey string) string {
 
 func validAddonEvent(event string) bool {
 	switch event {
-	case "addon_activated", "addon_cancelled", "addon_grace_ended":
+	case "addon_activated", "addon_cancelled", "addon_grace_ended", "addon_quantity_changed":
 		return true
 	}
 	return false
@@ -535,6 +535,8 @@ type AccountAddon struct {
 	SubscriptionChangeID *int64          `json:"subscription_change_id,omitempty"`
 	InvoiceID            *int64          `json:"invoice_id,omitempty"`
 	PaymentLink          json.RawMessage `json:"-"`
+	CardMode             string          `json:"card_mode,omitempty"`
+	Pending              json.RawMessage `json:"-"`
 	LastError            string          `json:"error,omitempty"`
 	ActivatedAt          string          `json:"activated_at,omitempty"`
 	CancelledAt          string          `json:"cancelled_at,omitempty"`
@@ -547,15 +549,15 @@ func (r *AccountAddon) granting() bool { return r.Status == AddonActive || r.Sta
 
 const accountAddonColumns = `project_id, id, account_id, addon_key, quantity, status, source, payment, unit_amount_cents, currency,
 	args_json, settings_json, metadata_json, idempotency_key, activation_seq, charge_attempts, period_start, period_end, cancel_at, grace_until,
-	subscription_change_id, invoice_id, payment_link_json, last_error, activated_at, cancelled_at, removed_at, created_at, updated_at`
+	subscription_change_id, invoice_id, payment_link_json, last_error, activated_at, cancelled_at, removed_at, created_at, updated_at, card_mode, pending_json`
 
 func scanAccountAddon(r interface{ Scan(...any) error }) (*AccountAddon, error) {
 	var x AccountAddon
 	var change, invoice sql.NullInt64
-	var args, settings, meta, link string
+	var args, settings, meta, link, pending string
 	if err := r.Scan(&x.ProjectID, &x.ID, &x.AccountID, &x.AddonKey, &x.Quantity, &x.Status, &x.Source, &x.Payment, &x.UnitAmountCents, &x.Currency,
 		&args, &settings, &meta, &x.IdempotencyKey, &x.ActivationSeq, &x.ChargeAttempts, &x.PeriodStart, &x.PeriodEnd, &x.CancelAt, &x.GraceUntil,
-		&change, &invoice, &link, &x.LastError, &x.ActivatedAt, &x.CancelledAt, &x.RemovedAt, &x.CreatedAt, &x.UpdatedAt); err != nil {
+		&change, &invoice, &link, &x.LastError, &x.ActivatedAt, &x.CancelledAt, &x.RemovedAt, &x.CreatedAt, &x.UpdatedAt, &x.CardMode, &pending); err != nil {
 		return nil, err
 	}
 	x.SubscriptionChangeID, x.InvoiceID = nullInt(change), nullInt(invoice)
@@ -563,6 +565,7 @@ func scanAccountAddon(r interface{ Scan(...any) error }) (*AccountAddon, error) 
 	x.Settings = json.RawMessage(firstNonEmpty(settings, "{}"))
 	x.Metadata = json.RawMessage(firstNonEmpty(meta, "{}"))
 	x.PaymentLink = json.RawMessage(firstNonEmpty(link, "{}"))
+	x.Pending = json.RawMessage(firstNonEmpty(pending, "{}"))
 	return &x, nil
 }
 
@@ -606,12 +609,12 @@ func dbAccountAddons(db *sql.DB, pid, accountID string) ([]*AccountAddon, error)
 func dbAccountAddonUpdate(db *sql.DB, x *AccountAddon) error {
 	_, err := db.Exec(`UPDATE saas_account_addons SET quantity=?, status=?, payment=?, unit_amount_cents=?, currency=?, args_json=?, settings_json=?,
 		idempotency_key=?, activation_seq=?, charge_attempts=?, period_start=?, period_end=?, cancel_at=?, grace_until=?, subscription_change_id=?, invoice_id=?,
-		payment_link_json=?, last_error=?, activated_at=?, cancelled_at=?, removed_at=?, updated_at=CURRENT_TIMESTAMP
+		payment_link_json=?, last_error=?, activated_at=?, cancelled_at=?, removed_at=?, card_mode=?, pending_json=?, updated_at=CURRENT_TIMESTAMP
 		WHERE project_id=? AND id=?`,
 		x.Quantity, x.Status, x.Payment, x.UnitAmountCents, x.Currency, string(x.Args), string(x.Settings),
 		x.IdempotencyKey, x.ActivationSeq, x.ChargeAttempts, x.PeriodStart, x.PeriodEnd, x.CancelAt, x.GraceUntil,
 		nullableInt64(int64PtrValue(x.SubscriptionChangeID)), nullableInt64(int64PtrValue(x.InvoiceID)),
-		string(x.PaymentLink), x.LastError, x.ActivatedAt, x.CancelledAt, x.RemovedAt, x.ProjectID, x.ID)
+		string(x.PaymentLink), x.LastError, x.ActivatedAt, x.CancelledAt, x.RemovedAt, x.CardMode, string(jsonRawOr(x.Pending, "{}")), x.ProjectID, x.ID)
 	return err
 }
 
@@ -628,6 +631,7 @@ func dbGrantingAddons(db *sql.DB, pid, accountID string) ([]grantingAddon, error
 		return nil, err
 	}
 	out := []grantingAddon{}
+	bought := map[string]bool{}
 	for _, r := range rows {
 		d, err := dbAddonGet(db, pid, r.AddonKey)
 		if err != nil {
@@ -635,9 +639,15 @@ func dbGrantingAddons(db *sql.DB, pid, accountID string) ([]grantingAddon, error
 		}
 		if d != nil {
 			out = append(out, grantingAddon{Addon: d, Row: r})
+			bought[r.AddonKey] = true
 		}
 	}
-	return out, nil
+	// Add-ons the plan includes grant like bought ones (v0.18.0).
+	included, err := planIncludedGranting(db, pid, accountID, bought)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, included...), nil
 }
 
 func grantingAddonKeys(g []grantingAddon) []string {
@@ -981,6 +991,9 @@ func (a *App) toolAccountAddonActivate(ctx *sdk.AppCtx, args map[string]any) (an
 	if err := addonOffered(addon, plan); err != nil {
 		return nil, err
 	}
+	if _, ok := planIncludesAddon(plan, addon.Key); ok {
+		return nil, fmt.Errorf("add-on %s is included in plan %s", addon.Key, plan.Key)
+	}
 	quantity := int64Arg(args, "quantity")
 	if quantity == 0 {
 		quantity = 1
@@ -1003,9 +1016,6 @@ func (a *App) toolAccountAddonActivate(ctx *sdk.AppCtx, args map[string]any) (an
 	switch payment {
 	case addonPaymentFree, addonPaymentWallet:
 	case addonPaymentCard:
-		if int64PtrValue(acct.SubscriptionID) == 0 {
-			return nil, errors.New("card payment adds the add-on to the account's subscription, and this account has none; use payment wallet")
-		}
 	default:
 		return nil, errors.New("payment must be card or wallet")
 	}
@@ -1035,11 +1045,22 @@ func (a *App) toolAccountAddonActivate(ctx *sdk.AppCtx, args map[string]any) (an
 	row.IdempotencyKey, row.ActivationSeq = idem, row.ActivationSeq+1
 	row.Status, row.LastError = AddonProvisioning, ""
 	row.SubscriptionChangeID, row.InvoiceID, row.PaymentLink = nil, nil, json.RawMessage("{}")
+	row.CardMode = ""
+	if payment == addonPaymentCard {
+		// Without a subscription SaaS bills the add-on itself (v0.18.0).
+		row.CardMode = cardModeSubscription
+		if int64PtrValue(acct.SubscriptionID) == 0 {
+			row.CardMode = cardModeInvoice
+		}
+	}
 	if err := dbAccountAddonUpdate(db, row); err != nil {
 		return nil, err
 	}
 	switch payment {
 	case addonPaymentCard:
+		if row.CardMode == cardModeInvoice {
+			return a.activateAddonByInvoice(ctx, pid, acct, addon, row, price, args)
+		}
 		return a.activateAddonByCard(ctx, pid, acct, addon, row, price, reactivate, args)
 	case addonPaymentWallet:
 		return a.activateAddonFromWallet(ctx, pid, acct, addon, row, reactivate, prevStatus)
@@ -1061,6 +1082,13 @@ func (a *App) retryAddonActivation(ctx *sdk.AppCtx, pid string, acct *Account, a
 	case addonPaymentWallet:
 		return a.activateAddonFromWallet(ctx, pid, acct, addon, row, false, AddonFailed)
 	case addonPaymentCard:
+		if row.usesInvoiceCard() {
+			price, err := a.addonCatalogPrice(ctx, pid, int64PtrValue(addon.CatalogPriceID))
+			if err != nil {
+				return nil, err
+			}
+			return a.activateAddonByInvoice(ctx, pid, acct, addon, row, price, nil)
+		}
 		if int64PtrValue(row.SubscriptionChangeID) != 0 {
 			// Paid (or nothing to pay) and the item is on the subscription:
 			// only the actions are left.
@@ -1305,6 +1333,9 @@ func (a *App) handleAddonInvoicePaid(ctx *sdk.AppCtx, pid string, invoiceID int6
 	if invoiceID == 0 {
 		return false, nil
 	}
+	if handled, err := a.handlePendingInvoicePaid(ctx, pid, invoiceID); handled || err != nil {
+		return handled, err
+	}
 	db := ctx.AppDB()
 	rows, err := dbAccountAddonsQuery(db, `project_id=? AND invoice_id=?`, pid, invoiceID)
 	if err != nil || len(rows) == 0 {
@@ -1338,9 +1369,18 @@ func (a *App) handleAddonInvoicePaid(ctx *sdk.AppCtx, pid string, invoiceID int6
 	if err != nil || addon == nil {
 		return true, firstErr(err, errors.New("add-on not found"))
 	}
-	if err := a.applyAddonSubscriptionChange(ctx, pid, int64PtrValue(row.SubscriptionChangeID)); err != nil {
-		_, _ = a.failAddon(ctx, pid, row, err)
-		return true, err
+	if !row.usesInvoiceCard() {
+		if err := a.applyAddonSubscriptionChange(ctx, pid, int64PtrValue(row.SubscriptionChangeID)); err != nil {
+			_, _ = a.failAddon(ctx, pid, row, err)
+			return true, err
+		}
+	}
+	if row.usesInvoiceCard() {
+		// Keep the period that was invoiced.
+		if err := a.finishAddonActivation(ctx, pid, acct, addon, row, row.ActivatedAt == ""); err != nil {
+			return true, err
+		}
+		return true, nil
 	}
 	_, err = a.completeCardActivation(ctx, pid, acct, addon, row, row.ActivatedAt == "", map[string]any{"payment": addonPaymentCard, "invoice_id": invoiceID})
 	return true, err
@@ -1429,6 +1469,9 @@ func (a *App) toolAccountAddonCancel(ctx *sdk.AppCtx, args map[string]any) (any,
 		return nil, firstErr(err, errors.New("add-on not found"))
 	}
 	atPeriodEnd := boolArgDefault(args, "at_period_end", true)
+	if row.Source == "plan" {
+		return nil, fmt.Errorf("add-on %s is included in the plan", row.AddonKey)
+	}
 	switch row.Status {
 	case AddonCancelling, AddonGrace, AddonRemoved:
 		if row.Status == AddonCancelling && !atPeriodEnd {
@@ -1437,7 +1480,7 @@ func (a *App) toolAccountAddonCancel(ctx *sdk.AppCtx, args map[string]any) (any,
 		return a.addonResponse(ctx, pid, row, nil), nil
 	case AddonFailed, AddonAwaitingPayment, AddonProvisioning:
 		// Never active: remove it, and take a card item back off.
-		if row.Payment == addonPaymentCard && int64PtrValue(row.SubscriptionChangeID) != 0 && row.Status == AddonFailed {
+		if row.Payment == addonPaymentCard && !row.usesInvoiceCard() && int64PtrValue(row.SubscriptionChangeID) != 0 && row.Status == AddonFailed {
 			if err := a.removeAddonItem(ctx, pid, acct, row, "immediate"); err != nil {
 				return nil, err
 			}
@@ -1453,7 +1496,7 @@ func (a *App) toolAccountAddonCancel(ctx *sdk.AppCtx, args map[string]any) (any,
 		if err := a.runAddonActions(ctx, pid, acct, addon, row, "addon_cancelled", fmt.Sprintf("cancelled:%d", row.ActivationSeq)); err != nil {
 			return nil, err
 		}
-		if row.Payment == addonPaymentCard {
+		if row.Payment == addonPaymentCard && !row.usesInvoiceCard() {
 			mode := "next_cycle"
 			if !atPeriodEnd {
 				mode = "immediate"
@@ -1573,7 +1616,8 @@ func (a *App) runAddons(ctx *sdk.AppCtx) error {
 	}
 	due, err := dbAccountAddonsQuery(db, `((status='cancelling' AND cancel_at<>'' AND cancel_at<=?)
 		OR (status='grace' AND grace_until<>'' AND grace_until<=?)
-		OR (status='active' AND payment='wallet' AND period_end<>'' AND period_end<=?))`+pidFilter+` ORDER BY updated_at LIMIT ?`,
+		OR (status='active' AND payment IN ('wallet','card') AND period_end<>'' AND period_end<=?
+		    AND COALESCE(json_extract(pending_json, '$.kind'), '') <> 'renewal'))`+pidFilter+` ORDER BY updated_at LIMIT ?`,
 		append(append([]any{now, now, now}, pidArgs...), addonSweepLimit)...)
 	if err != nil {
 		return err
@@ -1589,7 +1633,14 @@ func (a *App) runAddons(ctx *sdk.AppCtx) error {
 		case AddonGrace:
 			_ = a.endAddonGrace(ctx, row.ProjectID, acct, row)
 		case AddonActive:
-			_ = a.renewWalletAddon(ctx, row.ProjectID, acct, row)
+			switch {
+			case row.Payment == addonPaymentWallet:
+				_ = a.renewWalletAddon(ctx, row.ProjectID, acct, row)
+			case row.usesInvoiceCard():
+				_ = a.renewInvoiceAddon(ctx, row.ProjectID, acct, row)
+			default:
+				_ = a.rollSubscriptionCardAddon(ctx, row.ProjectID, acct, row)
+			}
 		}
 	}
 	return nil
@@ -1610,6 +1661,7 @@ func (a *App) renewWalletAddon(ctx *sdk.AppCtx, pid string, acct *Account, row *
 		row.CancelAt = row.PeriodEnd
 		return a.startAddonGrace(ctx, pid, acct, row)
 	}
+	a.applyDueDecrease(ctx, pid, acct, addon, row)
 	start, next := a.addonPeriod(ctx, pid, acct, end)
 	if !next.After(end) {
 		start, next = calendarMonth(end)
@@ -1664,9 +1716,25 @@ func (a *App) accountAddonView(db *sql.DB, pid string, row *AccountAddon, acctMe
 	view := map[string]any{}
 	_ = json.Unmarshal(b, &view)
 	view["price"] = map[string]any{"unit_amount_cents": row.UnitAmountCents, "currency": row.Currency, "quantity": row.Quantity}
+	if p := row.pending(); p.Kind != "" {
+		pending := map[string]any{"kind": p.Kind, "quantity": p.Quantity}
+		if p.At != "" {
+			pending["at"] = p.At
+		}
+		if p.InvoiceID != 0 {
+			pending["invoice_id"] = p.InvoiceID
+		}
+		view["pending"] = pending
+	}
+	view["rule"] = parseAddonRule(row.Settings)
 	if d, _ := dbAddonGet(db, pid, row.AddonKey); d != nil {
 		view["name"] = d.Name
 		view["category"] = d.Category
+		view["description"] = d.Description
+		if d.CatalogPriceID != nil {
+			view["catalog_price_id"] = *d.CatalogPriceID
+		}
+		view["definition_metadata"] = mapFromAny(d.Metadata)
 		if row.granting() {
 			view["features"] = d.Features
 			limits := map[string]int64{}
@@ -1714,12 +1782,24 @@ func (a *App) toolAccountAddonsList(ctx *sdk.AppCtx, args map[string]any) (any, 
 		have[r.AddonKey] = r.Status != AddonRemoved
 		list = append(list, a.accountAddonView(db, pid, r, meta))
 	}
+	plan, err := dbPlanGet(db, pid, acct.PlanKey)
+	if err != nil {
+		return nil, err
+	}
+	bought := map[string]bool{}
+	for k, granting := range have {
+		if granting {
+			bought[k] = true
+		}
+	}
+	if included, err := planIncludedGranting(db, pid, acct.ID, bought); err == nil {
+		for _, g := range included {
+			have[g.Addon.Key] = true
+			list = append(list, a.accountAddonView(db, pid, g.Row, meta))
+		}
+	}
 	out := map[string]any{"account_id": acct.ID, "plan_key": acct.PlanKey, "addons": list, "count": len(list)}
 	if boolArg(args, "available") {
-		plan, err := dbPlanGet(db, pid, acct.PlanKey)
-		if err != nil {
-			return nil, err
-		}
 		defs, err := dbAddonsList(db, pid, false)
 		if err != nil {
 			return nil, err
@@ -1736,36 +1816,157 @@ func (a *App) toolAccountAddonsList(ctx *sdk.AppCtx, args map[string]any) (any, 
 	return out, nil
 }
 
-// planChangeAddonCheck refuses a plan change while the account has add-ons
-// the target plan doesn't offer. It returns the card add-ons whose items must
-// be kept on the subscription.
-func planChangeAddonCheck(db *sql.DB, pid, accountID string, target *Plan) ([]*AccountAddon, error) {
+// addonPlanChange sorts an account's add-ons for a move to target (v0.18.0):
+// Keep are card add-ons on the subscription the target offers (their items
+// are resent with the plan change), Carry every add-on that stays, Cancel
+// those the target doesn't offer (cancelled at period end), Included the
+// purchases the target includes (no longer charged).
+type addonPlanChange struct {
+	Keep     []*AccountAddon
+	Carry    []*AccountAddon
+	Cancel   []*AccountAddon
+	Included []*AccountAddon
+}
+
+func planChangeAddons(db *sql.DB, pid, accountID string, target *Plan) (addonPlanChange, error) {
+	var out addonPlanChange
 	rows, err := dbAccountAddonsQuery(db, `project_id=? AND account_id=? AND status IN ('active','cancelling','awaiting_payment','provisioning')`, pid, accountID)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
-	var blocked []string
-	var card []*AccountAddon
 	for _, r := range rows {
 		d, err := dbAddonGet(db, pid, r.AddonKey)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		if r.Status == AddonCancelling {
 			continue
 		}
-		if err := addonOffered(d, target); err != nil {
-			blocked = append(blocked, r.AddonKey)
+		if _, ok := planIncludesAddon(target, r.AddonKey); ok {
+			out.Included = append(out.Included, r)
 			continue
 		}
-		if r.Payment == addonPaymentCard && r.Status == AddonActive {
-			card = append(card, r)
+		if addonOffered(d, target) != nil {
+			out.Cancel = append(out.Cancel, r)
+			continue
+		}
+		out.Carry = append(out.Carry, r)
+		if r.Payment == addonPaymentCard && !r.usesInvoiceCard() && r.Status == AddonActive {
+			out.Keep = append(out.Keep, r)
 		}
 	}
-	if len(blocked) > 0 {
-		return nil, fmt.Errorf("plan %s doesn't offer the account's add-ons %s; cancel them first (saas_account_addon_cancel)", target.Key, strings.Join(blocked, ", "))
+	return out, nil
+}
+
+// planChangeAddonCheck returns the card add-ons whose subscription items must
+// be resent with a plan change to target.
+func planChangeAddonCheck(db *sql.DB, pid, accountID string, target *Plan) ([]*AccountAddon, error) {
+	c, err := planChangeAddons(db, pid, accountID, target)
+	return c.Keep, err
+}
+
+// settleAddonsAfterPlanChange runs once the account is on target: add-ons
+// target doesn't offer are cancelled at the end of their paid period (their
+// subscription item already left with the plan change), purchases target
+// includes are retired without actions (the plan keeps granting them).
+func (a *App) settleAddonsAfterPlanChange(ctx *sdk.AppCtx, pid string, acct *Account, from, target *Plan) {
+	db := ctx.AppDB()
+	c, err := planChangeAddons(db, pid, acct.ID, target)
+	if err != nil {
+		return
 	}
-	return card, nil
+	now := addonNow()
+	for _, r := range c.Included {
+		r.Status, r.RemovedAt, r.IdempotencyKey = AddonRemoved, now.Format(time.RFC3339), ""
+		r.LastError = "included in plan " + target.Key
+		r.setPending(addonPending{})
+		if dbAccountAddonUpdate(db, r) == nil {
+			_ = recordEvent(db, pid, acct.ID, "addon.included_by_plan", "saas", map[string]any{"addon_key": r.AddonKey, "plan_key": target.Key})
+		}
+	}
+	for _, r := range c.Cancel {
+		if r.Status != AddonActive {
+			r.Status, r.RemovedAt, r.IdempotencyKey = AddonRemoved, now.Format(time.RFC3339), ""
+			_ = dbAccountAddonUpdate(db, r)
+			continue
+		}
+		if addon, err := dbAddonGet(db, pid, r.AddonKey); err == nil && addon != nil {
+			if err := a.runAddonActions(ctx, pid, acct, addon, r, "addon_cancelled", fmt.Sprintf("cancelled:%d", r.ActivationSeq)); err != nil {
+				_ = recordEvent(db, pid, acct.ID, "addon.action_failed", "saas", map[string]any{"addon_key": r.AddonKey, "event": "addon_cancelled", "error": err.Error()})
+			}
+		}
+		cancelAt := now
+		if end, err := time.Parse(time.RFC3339, r.PeriodEnd); err == nil && end.After(now) {
+			cancelAt = end
+		}
+		r.CancelledAt, r.CancelAt, r.Status = now.Format(time.RFC3339), cancelAt.Format(time.RFC3339), AddonCancelling
+		r.setPending(addonPending{})
+		if err := dbAccountAddonUpdate(db, r); err != nil {
+			continue
+		}
+		payload := map[string]any{"account_id": acct.ID, "addon_key": r.AddonKey, "cancel_at": r.CancelAt, "reason": "plan_change", "plan_key": target.Key}
+		_ = recordEvent(db, pid, acct.ID, "addon.cancelled", "saas", payload)
+		ctx.EmitWithProject("saas.addon.cancelled", pid, payload)
+	}
+	// Add-ons the old plan included and the new one doesn't stop granting.
+	if from != nil {
+		for _, it := range planIncludedAddons(from) {
+			if _, still := planIncludesAddon(target, it.Key); !still {
+				_ = recordEvent(db, pid, acct.ID, "addon.plan_inclusion_ended", "saas", map[string]any{"addon_key": it.Key, "plan_key": target.Key})
+			}
+		}
+	}
+	if len(c.Included)+len(c.Cancel) > 0 || len(planIncludedAddons(from)) > 0 || len(planIncludedAddons(target)) > 0 {
+		if err := a.afterAddonGrantChange(ctx, pid, acct); err != nil {
+			_ = recordEvent(db, pid, acct.ID, "addon.access_failed", "saas", map[string]any{"error": err.Error()})
+		}
+	}
+}
+
+// toolPlanChangeAddons previews what a move to plan_key does to the
+// account's add-ons.
+func (a *App) toolPlanChangeAddons(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	pid, err := requireProject(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	db := ctx.AppDB()
+	acct, err := dbAccountGet(db, pid, strArg(args, "account_id"))
+	if err != nil || acct == nil {
+		return nil, firstErr(err, errors.New("account not found"))
+	}
+	target, err := dbPlanGet(db, pid, strArg(args, "plan_key"))
+	if err != nil || target == nil {
+		return nil, firstErr(err, errors.New("plan not found"))
+	}
+	c, err := planChangeAddons(db, pid, acct.ID, target)
+	if err != nil {
+		return nil, err
+	}
+	keys := func(rows []*AccountAddon) []string {
+		out := []string{}
+		for _, r := range rows {
+			out = append(out, r.AddonKey)
+		}
+		return out
+	}
+	included := []string{}
+	for _, it := range planIncludedAddons(target) {
+		included = append(included, it.Key)
+	}
+	lost := []string{}
+	if from, err := dbPlanGet(db, pid, acct.PlanKey); err == nil {
+		for _, it := range planIncludedAddons(from) {
+			if _, ok := planIncludesAddon(target, it.Key); !ok {
+				lost = append(lost, it.Key)
+			}
+		}
+	}
+	return map[string]any{
+		"account_id": acct.ID, "from_plan_key": acct.PlanKey, "plan_key": target.Key,
+		"carried": keys(c.Carry), "cancelled_at_period_end": keys(c.Cancel), "now_included": keys(c.Included),
+		"plan_includes": included, "no_longer_included": lost,
+	}, nil
 }
 
 // addonItemsForPlanChange returns the active card add-ons' current items to
@@ -1806,7 +2007,7 @@ func firstNonNil(values ...any) any {
 }
 
 func (a *App) addonMCPTools() []sdk.Tool {
-	return []sdk.Tool{
+	return append([]sdk.Tool{
 		{Name: "saas_addon_upsert", Description: "Create or update an add-on accounts can buy on top of their plan. Fields: key ([a-z][a-z0-9_-]{0,39}), name, description, category, catalog_price_id (recurring monthly Catalog price per unit of quantity; empty = free), credits_unit (default usd; the plan's wallet unit), quantity {min, max} (default 1/1), included_usage (same shape as plan metadata.included_usage; x quantity, merged with the plan's allowance per meter), features (feature keys it grants), limits ({feature: amount}, added to the plan's value x quantity), plans (plan keys that can buy it; empty = every plan with a wallet in credits_unit), overage_default, metadata (icon, inputs it asks for...), status (active|archived). Only the fields passed change. Meters: saas_plan_meter_set with addon_key. Actions: saas_plan_action_add with addon_key on addon_activated, addon_cancelled, addon_grace_ended.", InputSchema: schemaObject(map[string]any{
 			"key": strSchema(), "name": strSchema(), "description": strSchema(), "category": strSchema(), "catalog_price_id": intSchema(),
 			"credits_unit": strSchema(), "quantity": objSchema(), "included_usage": map[string]any{"type": "array"}, "features": map[string]any{"type": "array"},
@@ -1827,5 +2028,5 @@ func (a *App) addonMCPTools() []sdk.Tool {
 		{Name: "saas_account_charges_list", Description: "One list of what an account was charged, newest first: paid invoices (kind plan, addon for card add-ons, topup for wallet top-ups, with receipt_url) and wallet charges (kind addon for add-on fees, usage grouped per add-on or meter per day). Each row: {at, description, amount_micros, currency, kind, addon_key?, receipt_url?}.", InputSchema: schemaObject(map[string]any{
 			"account_id": strSchema(), "since": strSchema(), "limit": intSchema(),
 		}, []string{"account_id"}), Handler: a.toolAccountChargesList},
-	}
+	}, a.addonV018Tools()...)
 }

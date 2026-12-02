@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: saas
 display_name: SaaS
-version: 0.17.0
+version: 0.18.0
 description: |
   Shared SaaS access control for Apteva apps. SaaS packages installed
   apps into sellable plans, creates customer accounts backed by Auth
@@ -100,6 +100,17 @@ description: |
   plan changes keep card add-on items and refuse plans that don't offer an
   account's add-ons; saas_account_charges_list lists plan, add-on, usage
   and top-up charges.
+  v0.18.0 enforces rules past an add-on's allowance (pay up to a monthly
+  limit, ask, or pause; saas_account_addon_settings_set and
+  saas_account_addon_allow) and emits saas.usage.exhausted;
+  saas_account_addon_update changes quantity (increases charged now,
+  decreases at period end); plans can include add-ons
+  (metadata.included_addons); card add-ons work without a subscription
+  (monthly invoices charged to the saved card); plan changes carry add-ons
+  the new plan offers and cancel the rest at period end instead of refusing
+  (saas_plan_change_addons previews it); saas_account_wallet_topup and
+  saas_account_wallet_settings_set top up the wallet and set automatic
+  top-ups.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/saas
@@ -249,6 +260,12 @@ provides:
     - name: saas.addon.grace_ended
       description: An add-on's grace ended and it was removed (addon_grace_ended actions ran).
       payload: {account_id: string, addon_key: string}
+    - name: saas.addon.quantity_changed
+      description: An account's add-on quantity changed (addon_quantity_changed actions ran).
+      payload: {account_id: string, addon_key: string, quantity: integer, previous_quantity: integer}
+    - name: saas.usage.exhausted
+      description: An account's usage went past an allowance for the first time this period; rule is the add-on's pay, ask or pause.
+      payload: {account_id: string, source_app: string, meter: string, unit: string, included: integer, period_start: string, resets_at: string, priced: boolean, addon_key: string, rule: string}
   mcp_tools:
     - name: saas_plan_list
       description: List SaaS plans with their Catalog product identity, features, limits, and usage sources.
@@ -363,6 +380,24 @@ provides:
       requires: saas.read
     - name: saas_account_charges_list
       description: One list of an account's charges (plan, add-ons, usage, top-ups), newest first.
+      requires: saas.read
+    - name: saas_account_addon_settings_set
+      description: Set what happens past an add-on's allowance (pay up to a monthly limit, ask, or pause).
+      requires: saas.admin
+    - name: saas_account_addon_allow
+      description: Let usage past an add-on's allowance through for the rest of the period.
+      requires: saas.checkout
+    - name: saas_account_addon_update
+      description: Change an add-on's quantity (increase charged now, decrease at period end).
+      requires: saas.checkout
+    - name: saas_account_wallet_topup
+      description: Start a paid top-up of an account's wallet; returns checkout_url.
+      requires: saas.checkout
+    - name: saas_account_wallet_settings_set
+      description: Set an account wallet's low-balance threshold and automatic top-up.
+      requires: saas.admin
+    - name: saas_plan_change_addons
+      description: Preview what a plan change does to an account's add-ons.
       requires: saas.read
     - name: saas_credit_pack_checkout_create
       description: Create a one-time Catalog credit-pack checkout; grant credits only after invoice.paid.

@@ -55,12 +55,12 @@ func (a *App) overagePeriod(ctx *sdk.AppCtx, pid, accountID string, item *includ
 
 // recordOverage counts units charged past the allowance; a retried settle
 // (same reference) counts once.
-func recordOverage(db *sql.DB, pid, reference, accountID, meterKey string, periodStart time.Time, quantity, amount int64) error {
+func recordOverage(db *sql.DB, pid, reference, accountID, meterKey, addonKey string, periodStart time.Time, quantity, amount int64) error {
 	if quantity <= 0 {
 		return nil
 	}
-	_, err := db.Exec(`INSERT OR IGNORE INTO saas_overage_usage (project_id, reference, account_id, meter_key, period_start, quantity, amount)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`, pid, reference, accountID, meterKey, periodStart.Format(time.RFC3339), quantity, amount)
+	_, err := db.Exec(`INSERT OR IGNORE INTO saas_overage_usage (project_id, reference, account_id, meter_key, period_start, quantity, amount, addon_key)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, pid, reference, accountID, meterKey, periodStart.Format(time.RFC3339), quantity, amount, addonKey)
 	return err
 }
 
