@@ -23,9 +23,13 @@ type PublicModel struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	Routes      []FallbackRoute `json:"routes"`
-	Enabled     bool            `json:"enabled"`
-	CreatedAt   string          `json:"created_at,omitempty"`
-	UpdatedAt   string          `json:"updated_at,omitempty"`
+	// ContextWindow and InputModalities describe the model to callers in
+	// /v1/models. Zero / empty: taken from the routes' provider catalog.
+	ContextWindow   int64    `json:"context_window,omitempty"`
+	InputModalities []string `json:"input_modalities,omitempty"`
+	Enabled         bool     `json:"enabled"`
+	CreatedAt       string   `json:"created_at,omitempty"`
+	UpdatedAt       string   `json:"updated_at,omitempty"`
 }
 
 var publicModelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
@@ -61,20 +65,53 @@ func dbPublicModelUpsert(db *sql.DB, projectID string, args map[string]any) (*Pu
 	if _, ok := args["enabled"]; ok {
 		enabled = boolArg(args, "enabled")
 	}
+	// Omitted context_window / input_modalities keep what was saved before.
+	existing, err := dbPublicModelGet(db, projectID, name, false)
+	if err != nil {
+		return nil, err
+	}
+	var contextWindow int64
+	var modalities []string
+	if existing != nil {
+		contextWindow, modalities = existing.ContextWindow, existing.InputModalities
+	}
+	if v, ok := args["context_window"]; ok {
+		contextWindow = int64FromAny(v)
+		if contextWindow < 0 {
+			return nil, errors.New("context_window must be zero or positive")
+		}
+	}
+	if v, ok := args["input_modalities"]; ok {
+		modalities = nil
+		if v != nil {
+			if err := json.Unmarshal(jsonFromAny(v), &modalities); err != nil {
+				return nil, errors.New("input_modalities must be an array such as [\"text\", \"image\"]")
+			}
+		}
+		for _, m := range modalities {
+			switch m {
+			case "text", "image", "audio", "video", "file":
+			default:
+				return nil, fmt.Errorf("unknown input modality %q", m)
+			}
+		}
+	}
 	routesJSON, _ := json.Marshal(routes)
-	if _, err := db.Exec(`INSERT INTO public_models (project_id, name, description, routes_json, enabled, updated_at)
-		VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+	modalitiesJSON, _ := json.Marshal(nonNilStrings(modalities))
+	if _, err := db.Exec(`INSERT INTO public_models (project_id, name, description, routes_json, enabled, context_window, input_modalities_json, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(project_id, name) DO UPDATE SET
 			description=excluded.description, routes_json=excluded.routes_json,
-			enabled=excluded.enabled, updated_at=CURRENT_TIMESTAMP`,
-		projectID, name, strArg(args, "description"), string(routesJSON), boolToInt(enabled)); err != nil {
+			enabled=excluded.enabled, context_window=excluded.context_window,
+			input_modalities_json=excluded.input_modalities_json, updated_at=CURRENT_TIMESTAMP`,
+		projectID, name, strArg(args, "description"), string(routesJSON), boolToInt(enabled), contextWindow, string(modalitiesJSON)); err != nil {
 		return nil, err
 	}
 	return dbPublicModelGet(db, projectID, name, false)
 }
 
 func dbPublicModelGet(db *sql.DB, projectID, name string, enabledOnly bool) (*PublicModel, error) {
-	query := `SELECT id, project_id, name, description, routes_json, enabled, COALESCE(created_at,''), COALESCE(updated_at,'')
+	query := `SELECT id, project_id, name, description, routes_json, enabled, COALESCE(context_window,0), COALESCE(input_modalities_json,'[]'), COALESCE(created_at,''), COALESCE(updated_at,'')
 		FROM public_models WHERE project_id=? AND name=?`
 	if enabledOnly {
 		query += ` AND enabled=1`
@@ -87,7 +124,7 @@ func dbPublicModelGet(db *sql.DB, projectID, name string, enabledOnly bool) (*Pu
 }
 
 func dbPublicModelsList(db *sql.DB, projectID string, enabledOnly bool) ([]PublicModel, error) {
-	query := `SELECT id, project_id, name, description, routes_json, enabled, COALESCE(created_at,''), COALESCE(updated_at,'')
+	query := `SELECT id, project_id, name, description, routes_json, enabled, COALESCE(context_window,0), COALESCE(input_modalities_json,'[]'), COALESCE(created_at,''), COALESCE(updated_at,'')
 		FROM public_models WHERE project_id=?`
 	if enabledOnly {
 		query += ` AND enabled=1`
@@ -119,10 +156,14 @@ func dbPublicModelDelete(db *sql.DB, projectID, name string) (bool, error) {
 
 func scanPublicModel(row interface{ Scan(...any) error }) (*PublicModel, error) {
 	var pm PublicModel
-	var routes string
+	var routes, modalities string
 	var enabled int
-	if err := row.Scan(&pm.ID, &pm.ProjectID, &pm.Name, &pm.Description, &routes, &enabled, &pm.CreatedAt, &pm.UpdatedAt); err != nil {
+	if err := row.Scan(&pm.ID, &pm.ProjectID, &pm.Name, &pm.Description, &routes, &enabled, &pm.ContextWindow, &modalities, &pm.CreatedAt, &pm.UpdatedAt); err != nil {
 		return nil, err
+	}
+	_ = json.Unmarshal([]byte(modalities), &pm.InputModalities)
+	if len(pm.InputModalities) == 0 {
+		pm.InputModalities = nil
 	}
 	pm.Enabled = enabled != 0
 	if err := json.Unmarshal([]byte(routes), &pm.Routes); err != nil {
@@ -209,4 +250,87 @@ func (a *App) handlePublicModels(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func nonNilStrings(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
+}
+
+// v0.6.5: what a public model tells callers about itself.
+func ensurePublicModelInfoSchema(tx *sql.Tx) error {
+	for _, col := range []struct{ name, decl string }{
+		{"context_window", `INTEGER NOT NULL DEFAULT 0`},
+		{"input_modalities_json", `TEXT NOT NULL DEFAULT '[]'`},
+	} {
+		has, err := txTableHasColumn(tx, "public_models", col.name)
+		if err != nil {
+			return err
+		}
+		if !has {
+			if _, err := tx.Exec(`ALTER TABLE public_models ADD COLUMN ` + col.name + ` ` + col.decl); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// publicModelInfo is what /v1/models says about a public model: its own
+// context_window and input_modalities when set, otherwise what every route's
+// provider catalog entry agrees on (the smallest context window; the input
+// types all routes accept), since a fallback may serve any request. Unknown
+// stays absent rather than guessed.
+func publicModelInfo(pm PublicModel, catalog map[string]ProviderModel) map[string]any {
+	out := map[string]any{"id": pm.Name, "object": "model", "owned_by": "gateway", "description": pm.Description}
+	contextWindow := pm.ContextWindow
+	modalities := pm.InputModalities
+	if contextWindow == 0 || len(modalities) == 0 {
+		var minContext int64
+		var common map[string]bool
+		knownContext, knownModalities := true, true
+		for _, route := range pm.Routes {
+			entry, ok := catalog[route.Model]
+			if !ok || entry.ContextWindow <= 0 {
+				knownContext = false
+			} else if minContext == 0 || entry.ContextWindow < minContext {
+				minContext = entry.ContextWindow
+			}
+			var routeModalities []string
+			if ok {
+				_ = json.Unmarshal(entry.InputModalities, &routeModalities)
+			}
+			if len(routeModalities) == 0 {
+				knownModalities = false
+				continue
+			}
+			set := map[string]bool{}
+			for _, m := range routeModalities {
+				if common == nil || common[m] {
+					set[m] = true
+				}
+			}
+			common = set
+		}
+		if contextWindow == 0 && knownContext && len(pm.Routes) > 0 {
+			contextWindow = minContext
+		}
+		if len(modalities) == 0 && knownModalities && len(common) > 0 {
+			for _, m := range []string{"text", "image", "audio", "video", "file"} {
+				if common[m] {
+					modalities = append(modalities, m)
+				}
+			}
+		}
+	}
+	if contextWindow > 0 {
+		out["context_window"] = contextWindow
+	}
+	if len(modalities) > 0 {
+		out["input_modalities"] = modalities
+		out["output_modalities"] = []string{"text"}
+	}
+	return out
 }
