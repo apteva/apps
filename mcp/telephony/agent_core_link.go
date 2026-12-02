@@ -75,6 +75,9 @@ type agentCoreLinkOptions struct {
 	rejects       func(realtimeBridgeControl) bool
 	discarded     func(realtimeBridgeControl, int) []byte
 	maxBatchBytes int64
+	// The bridge sends playback.ready right before it starts reading Core's
+	// output (bridges whose session has receipt evidence).
+	bridgeSendsReady bool
 }
 type agentCoreLink struct {
 	byteRate       int
@@ -113,6 +116,9 @@ type agentCoreLink struct {
 	localClosed    chan struct{}
 	localCloseOnce sync.Once
 	parent         context.Context
+	// Closed once the bridge reads Core's output (its playback.ready).
+	bridgeReading     chan struct{}
+	bridgeReadingOnce sync.Once
 }
 
 // endWith records why the link ends unless a reason is already known.
@@ -367,7 +373,7 @@ func (a *App) resilientAgentBridge(ctx context.Context, row *callRow, conn net.C
 		}
 		session.cancel(c.ItemID, c.Generation)
 	}
-	l := newAgentCoreLink(ctx, conn, dial, interrupt, agentCoreLinkOptions{rejects: func(c realtimeBridgeControl) bool { return session.rejects(c.ItemID, c.Generation) }, discarded: session.linkDiscarded, byteRate: session.byteRate(), maxBatchBytes: int64(session.profile.BacklogMS) * int64(session.byteRate()) / 1000})
+	l := newAgentCoreLink(ctx, conn, dial, interrupt, agentCoreLinkOptions{rejects: func(c realtimeBridgeControl) bool { return session.rejects(c.ItemID, c.Generation) }, discarded: session.linkDiscarded, byteRate: session.byteRate(), maxBatchBytes: int64(session.profile.BacklogMS) * int64(session.byteRate()) / 1000, bridgeSendsReady: session.capabilities.ReceiptEvidence})
 	session.mu.Lock()
 	session.link = l
 	session.mu.Unlock()
@@ -383,7 +389,11 @@ func newAgentCoreLink(parent context.Context, initial net.Conn, dial func(contex
 	l.output = make(chan agentRelayOutput, 64)
 	l.outputControl = make(chan agentRelayOutput, 16)
 	l.outputProgress = make(chan struct{}, 1)
+	l.bridgeReading = make(chan struct{})
 	l.maxBatchBytes = 48000
+	if len(options) == 0 || !options[0].bridgeSendsReady {
+		l.markBridgeReading()
+	}
 	if len(options) > 0 {
 		l.byteRate = options[0].byteRate
 		l.rejects = options[0].rejects
@@ -441,6 +451,7 @@ func newAgentCoreLink(parent context.Context, initial net.Conn, dial func(contex
 					l.mu.Lock()
 					l.ready = append(l.ready[:0], raw...)
 					l.mu.Unlock()
+					l.markBridgeReading()
 				}
 
 				if !l.connected.Load() && ok && c.Type != "playback.overflow" {
