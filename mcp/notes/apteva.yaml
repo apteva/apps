@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: notes
 display_name: Notes
-version: 0.3.2
+version: 0.4.0
 description: |
   Simple searchable notes for Apteva agents and human teams. Capture
   customer ideas, meeting notes, research snippets, decisions, and
@@ -21,12 +21,25 @@ min_apteva_version: "0.10.0"
 requires:
   permissions:
     - db.write.app
-  integrations: []
+    - platform.connections.execute   # imports read the bound connection
+  integrations:
+    - role: notion_source
+      kind: integration
+      label: Notion (import)
+      compatible_slugs: [notion]
 
 provides:
+  imports:
+    - source: notion
+      role: notion_source
+      label: Import pages from Notion
+      description: "Every page the connection can see becomes a note, in a folder named after its parent. Database rows keep their properties. Images, files and comments are not imported."
   http_routes:
     - prefix: /
   mcp_tools:
+    - { name: imports_list, description: "List the services Notes can import existing data from, whether each is connected, and its last import." }
+    - { name: import_start, description: "Start importing from a connected service (source: notion). Runs in the background; never duplicates; preview=true only counts. Args: source, preview?." }
+    - { name: import_status, description: "Progress and result of an import run. Args: run_id." }
     - { name: notes_create, description: "Create a note. Args: title, body?, folder_id? or folder? (name), kind?, tags?, source?, metadata?." }
     - { name: notes_get, description: "Fetch one note by id. Args: id." }
     - { name: notes_update, description: "Patch a note. Args: id, title?, body?, folder_id? or folder? (name), kind?, tags?, source?, metadata?." }
