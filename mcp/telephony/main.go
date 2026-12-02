@@ -606,6 +606,7 @@ type App struct {
 	pickupTimings       sync.Map // call ID → *pickupTiming
 	softphoneStandbys   softphoneStandbyRegistry
 	softphones          softphoneRegistry
+	lifecyclePublishes  lifecyclePublishQueue
 	phoneAttachments    phoneAttachmentCache
 	listeners           callListenerRegistry
 	preparations        realtimePreparations
@@ -4094,14 +4095,21 @@ func (a *App) db() *callsDB {
 		afterCommit: a.routingCommitted,
 		db:          globalCtx.AppDB(),
 		afterTransition: func(callID string) {
-			if err := a.publishLifecycleEvents(globalCtx, callID); err != nil {
-				globalCtx.Logger().Warn("publish call lifecycle event", "call", callID, "err", err)
-			}
-			row, err := (&callsDB{db: globalCtx.AppDB()}).findCall(callID)
+			// The browser and the call's audio path learn the new state at once.
+			// The platform event is an HTTP round trip to the gateway, which
+			// a pick-up must not wait for: it goes out in the background, and
+			// the lifecycle worker retries what it could not deliver.
+			ctx := globalCtx
+			row, err := (&callsDB{db: ctx.AppDB()}).findCall(callID)
 			if err == nil && row != nil {
 				a.softphones.updateCallState(callID, row.Direction, row.Status)
 				a.pushSoftphoneStatus(row)
 			}
+			a.lifecyclePublishes.kick(callID, func(id string) {
+				if err := a.publishLifecycleEvents(ctx, id); err != nil {
+					ctx.Logger().Warn("publish call lifecycle event", "call", id, "err", err)
+				}
+			})
 		},
 	}
 }

@@ -497,6 +497,48 @@ func eventNotAfter(occurredAt, terminalAt string) bool {
 	return err == nil && !occurred.After(terminal)
 }
 
+// lifecyclePublishQueue publishes a call's lifecycle events off the path that
+// changed the call. One publisher runs per call, so its events keep their
+// order; a change made while it runs is published by that same publisher.
+type lifecyclePublishQueue struct {
+	mu      sync.Mutex
+	running map[string]bool
+	again   map[string]bool
+	wg      sync.WaitGroup
+}
+
+func (q *lifecyclePublishQueue) kick(callID string, publish func(string)) {
+	q.mu.Lock()
+	if q.running == nil {
+		q.running, q.again = map[string]bool{}, map[string]bool{}
+	}
+	if q.running[callID] {
+		q.again[callID] = true
+		q.mu.Unlock()
+		return
+	}
+	q.running[callID] = true
+	q.wg.Add(1)
+	q.mu.Unlock()
+	go func() {
+		defer q.wg.Done()
+		for {
+			publish(callID)
+			q.mu.Lock()
+			if !q.again[callID] {
+				delete(q.running, callID)
+				q.mu.Unlock()
+				return
+			}
+			delete(q.again, callID)
+			q.mu.Unlock()
+		}
+	}()
+}
+
+// wait returns once every publish started so far has finished.
+func (q *lifecyclePublishQueue) wait() { q.wg.Wait() }
+
 func (a *App) publishLifecycleEvents(ctx *sdk.AppCtx, callID string) error {
 	return a.publishLifecycleEventsContext(context.Background(), ctx, callID)
 }
