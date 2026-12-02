@@ -72,6 +72,8 @@ type Opportunity struct {
 	CreatedAt         string   `json:"created_at,omitempty"`
 	UpdatedAt         string   `json:"updated_at,omitempty"`
 	ArchivedAt        string   `json:"archived_at,omitempty"`
+	// ExternalRefs links an imported opportunity to the service it came from.
+	ExternalRefs []externalRef `json:"external_refs,omitempty"`
 
 	PipelineName  string `json:"pipeline_name,omitempty"`
 	StageName     string `json:"stage_name,omitempty"`
@@ -1316,6 +1318,7 @@ func (a *App) toolOpportunitiesGet(ctx *sdk.AppCtx, args map[string]any) (any, e
 	if o == nil {
 		return map[string]any{"opportunity": nil, "found": false}, nil
 	}
+	o.ExternalRefs = externalRefsFor(ctx.AppDB(), pid, refOpportunity, o.ID)
 	hist, err := dbOpportunityHistory(ctx.AppDB(), pid, id)
 	if err != nil {
 		return nil, err

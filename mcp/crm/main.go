@@ -40,6 +40,20 @@ var manifestYAML string
 
 type App struct{}
 
+// crmImports reads Pipedrive and Mailchimp into CRM; see import_store.go.
+var crmImports = sdk.NewImports(pipedriveImportSource(), mailchimpImportSource())
+
+// importRequestCtx scopes an import route to the request's project.
+func importRequestCtx(r *http.Request) *sdk.AppCtx {
+	if globalCtx == nil {
+		return nil
+	}
+	if pid, err := resolveProjectFromRequest(r); err == nil {
+		return globalCtx.WithProject(pid)
+	}
+	return globalCtx
+}
+
 func (a *App) Manifest() sdk.Manifest {
 	m, err := sdk.ParseManifest([]byte(manifestYAML))
 	if err != nil {
@@ -81,6 +95,10 @@ func (a *App) EventHandlers() []sdk.EventHandler {
 // resolveProject() picks the right one based on install scope.
 
 func (a *App) HTTPRoutes() []sdk.Route {
+	return append(a.coreHTTPRoutes(), crmImports.Routes(importRequestCtx)...)
+}
+
+func (a *App) coreHTTPRoutes() []sdk.Route {
 	return []sdk.Route{
 		// Method-aware dispatcher for /contacts (collection-level GET/POST).
 		{Pattern: "/contacts", Handler: a.handleHTTPContactsCollection},
@@ -309,6 +327,10 @@ func (a *App) handleHTTPPostActivity(w http.ResponseWriter, r *http.Request) {
 // ─── MCP tools (the agent's surface) ───────────────────────────────
 
 func (a *App) MCPTools() []sdk.Tool {
+	return append(a.coreMCPTools(), crmImports.Tools()...)
+}
+
+func (a *App) coreMCPTools() []sdk.Tool {
 	return append([]sdk.Tool{
 		{
 			Name:        "contacts_search",
@@ -1022,27 +1044,29 @@ func resolveProjectFromRequest(r *http.Request) (string, error) {
 // ─── Domain types ──────────────────────────────────────────────────
 
 type Contact struct {
-	MergedIntoID   int64       `json:"merged_into_id,omitempty"`
-	ID             int64       `json:"id"`
-	ProjectID      string      `json:"project_id,omitempty"`
-	FirstName      string      `json:"first_name,omitempty"`
-	LastName       string      `json:"last_name,omitempty"`
-	DisplayName    string      `json:"display_name,omitempty"`
-	Pronouns       string      `json:"pronouns,omitempty"`
-	PrimaryEmail   string      `json:"primary_email,omitempty"`
-	PrimaryPhone   string      `json:"primary_phone,omitempty"`
-	Company        string      `json:"company,omitempty"`
-	JobTitle       string      `json:"job_title,omitempty"`
-	OwnerUserID    *int64      `json:"owner_user_id,omitempty"`
-	Status         string      `json:"status"`
-	Source         string      `json:"source,omitempty"`
-	FirstContactAt string      `json:"first_contact_at,omitempty"`
-	LastContactAt  string      `json:"last_contact_at,omitempty"`
-	CreatedAt      string      `json:"created_at,omitempty"`
-	UpdatedAt      string      `json:"updated_at,omitempty"`
-	Channels       []Channel   `json:"channels,omitempty"`
-	Tags           []string    `json:"tags,omitempty"`
-	Attributes     []Attribute `json:"attributes,omitempty"`
+	MergedIntoID int64 `json:"merged_into_id,omitempty"`
+	// ExternalRefs links an imported contact to the services it came from.
+	ExternalRefs   []externalRef `json:"external_refs,omitempty"`
+	ID             int64         `json:"id"`
+	ProjectID      string        `json:"project_id,omitempty"`
+	FirstName      string        `json:"first_name,omitempty"`
+	LastName       string        `json:"last_name,omitempty"`
+	DisplayName    string        `json:"display_name,omitempty"`
+	Pronouns       string        `json:"pronouns,omitempty"`
+	PrimaryEmail   string        `json:"primary_email,omitempty"`
+	PrimaryPhone   string        `json:"primary_phone,omitempty"`
+	Company        string        `json:"company,omitempty"`
+	JobTitle       string        `json:"job_title,omitempty"`
+	OwnerUserID    *int64        `json:"owner_user_id,omitempty"`
+	Status         string        `json:"status"`
+	Source         string        `json:"source,omitempty"`
+	FirstContactAt string        `json:"first_contact_at,omitempty"`
+	LastContactAt  string        `json:"last_contact_at,omitempty"`
+	CreatedAt      string        `json:"created_at,omitempty"`
+	UpdatedAt      string        `json:"updated_at,omitempty"`
+	Channels       []Channel     `json:"channels,omitempty"`
+	Tags           []string      `json:"tags,omitempty"`
+	Attributes     []Attribute   `json:"attributes,omitempty"`
 }
 
 type Channel struct {
@@ -1246,6 +1270,7 @@ func (a *App) toolGetContext(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 }
 
 func loadContactCurrentState(db *sql.DB, pid string, c *Contact) ([]*List, error) {
+	c.ExternalRefs = externalRefsFor(db, pid, refContact, c.ID)
 	if err := loadChannels(db, c); err != nil {
 		return nil, err
 	}

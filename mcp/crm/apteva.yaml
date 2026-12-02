@@ -2,13 +2,14 @@ schema: apteva-app/v1
 
 name: crm
 display_name: CRM
-version: 0.11.0
+version: 0.12.0
 description: |
   Contacts store for Apteva agents and human teams. Multi-value channels
   (emails, phones, social), typed custom attributes with provenance,
   append-only activity log, opportunities/pipelines, archival/restoration + merge. Agents read/write via
   MCP tools (find-or-create, search, log activity, set attribute, merge);
   the dashboard panel renders the same data with a structured detail view.
+  Imports existing contacts, deals and lists from Pipedrive and Mailchimp.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/crm
@@ -24,6 +25,7 @@ requires:
     - db.write.app
     - platform.instances.read
     - platform.apps.call
+    - platform.connections.execute   # imports read the bound Pipedrive or Mailchimp connection
   apps:
     - name: messaging
       version: ">=0.15.0"
@@ -57,8 +59,29 @@ requires:
       required: false
       label: "Email verification (optional)"
       hint: "When bound, CRM annotates new email channels with Email Checker deliverability results. CRM remains fully functional when it is absent or temporarily unavailable."
+    - role: pipedrive_source
+      kind: integration
+      compatible_slugs: [pipedrive]
+      required: false
+      label: "Pipedrive (import)"
+      hint: "Connect Pipedrive to import its persons, pipelines, deals, notes and activities. Nothing is written to Pipedrive."
+    - role: mailchimp_source
+      kind: integration
+      compatible_slugs: [mailchimp]
+      required: false
+      label: "Mailchimp (import)"
+      hint: "Connect Mailchimp to import its audiences and members. Nothing is written to Mailchimp."
 
 provides:
+  imports:
+    - source: pipedrive
+      role: pipedrive_source
+      label: Import from Pipedrive
+      description: "Persons become contacts (organization as company), pipelines and stages are matched by name, deals become opportunities, notes and activities go on the contact's timeline. A person matching an existing contact by email or phone is merged into it without overwriting what was typed in CRM. Not imported: deals with no person, deleted items, products, files and custom fields."
+    - source: mailchimp
+      role: mailchimp_source
+      label: Import from Mailchimp
+      description: "Audiences become lists and members become contacts with their Mailchimp tags. Unsubscribed and cleaned members are imported as not messageable. Not imported: pending, transactional and archived members, campaigns and reports."
   # The same canonical Agent Skill is also discovered portably through
   # plugin.json + skills/crm/SKILL.md. Declaring it here keeps every existing
   # Apteva installation path compatible, including older servers.
@@ -72,6 +95,12 @@ provides:
   http_routes:
     - prefix: /
   mcp_tools:
+    - name: imports_list
+      description: List the services CRM can import from (Pipedrive, Mailchimp), whether each is connected, and its last import.
+    - name: import_start
+      description: Start importing from a connected service (source pipedrive or mailchimp). Runs in the background, never duplicates, never writes to the service; preview=true only counts.
+    - name: import_status
+      description: Progress and result of an import run, with every skipped and failed item and the reason.
     - name: contacts_search
       description: Filtered contact search over core fields including created_at/updated_at timestamps, attributes, and list predicates.
     - name: contacts_get
@@ -549,7 +578,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: crm/v0.11.0
+    ref: crm/v0.12.0
     entry: mcp/crm
   port: 8080
   health_check: /health
