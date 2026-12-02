@@ -332,6 +332,9 @@ of the time between the click and live audio.
 The softphone only learns about offered calls from `observeCalls()`. A host
 that watches calls itself must pass it the whole call list on every update;
 calling only `observeCall()` for the current call never opens a connection.
+Such a host also creates the softphone with `pollIntervalMs: 0`. Otherwise
+automatic answering keeps its own watcher too, and a list from either source
+that arrives late without the ringing call cancels its countdown.
 
 An automatic answer can fire while the connection is still opening (a short
 pick-up delay). It waits for that connection, up to `ringStandbyWaitMs`
@@ -342,8 +345,9 @@ the call at once and does not wait.
 ```ts
 // On by default; turn it off for one softphone.
 const phone = telephony.createSoftphone({ mediaTransport: "auto", ringStandby: false });
-// Feed it the full call list from your own watcher.
-telephony.watchCalls(calls => phone.observeCalls(calls));
+// A host with its own watcher: no SDK polling, and the full list on every update.
+const fed = telephony.createSoftphone({ mediaTransport: "auto", pollIntervalMs: 0 });
+telephony.watchCalls(calls => fed.observeCalls(calls));
 ```
 
 The install setting `softphone_webrtc_standby` (on by default) turns it off
