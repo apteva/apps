@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.12.2 — 2026-12-02
+
+- Mobile can now be deployed onto a machine managed by Instances (for
+  example a Raspberry Pi with phones plugged in) through the server's native
+  deployment backend, which refuses manifests that declare storage mounts.
+  The unused `artifacts` mount at `/data` is removed from the manifest; it
+  also blocked moving an existing install between machines. Mobile keeps its
+  files in its app data directory as before, so existing installs are
+  unaffected.
+
 ## 0.12.1 — 2026-11-28
 
 - Mobile no longer fails to start with `OnMount: $HOME is not defined` when

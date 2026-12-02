@@ -1,8 +1,9 @@
 schema: apteva-app/v1
 name: mobile
 display_name: Mobile
-version: 0.12.1
+version: 0.12.2
 description: |
+  v0.12.2 can be deployed onto Instances machines through the native backend (the unused storage mount is gone from the manifest).
   v0.12.1 starts when the service has no home directory ($HOME unset, as under systemd): device locks then go in the data directory's locks folder.
   v0.12.0 reports lock state (none, swipe, secure) in health and the baseline and adds wake, deepens clean (device admins, accessibility, notification listeners, permissions, Wi-Fi, always-on VPN, all shared-storage files, operator-listed system apps) with a not_undone report, and binds live-video links to an owner.
   v0.11.0 lets a replaced text field wrap its new text and change height (the check before typing still needs its exact box), returns the field's new bounds, and adds the replace_text_resizable capability.
@@ -112,12 +113,10 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: mobile/v0.12.1
+    ref: mobile/v0.12.2
     entry: mcp/mobile
   port: 8080
   health_check: /health
-  storage:
-    - { name: artifacts, mount_path: /data }
 db:
   driver: sqlite
   path: /data/mobile.db
