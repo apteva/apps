@@ -28,7 +28,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: llm
 display_name: LLM Gateway
-version: 0.6.3
+version: 0.6.4
 description: Generic OpenAI-compatible text, image, audio, and embedding access with streaming, per-minute limits, admission hooks, and provider-cost metering for Apteva-hosted apps and agents.
 author: Apteva
 icon: /ui/icon.svg
@@ -196,7 +196,7 @@ const (
 	imageTokenEstimate   = 1024
 )
 
-const appVersion = "0.6.3"
+const appVersion = "0.6.4"
 
 type App struct {
 	httpClient *http.Client
@@ -1205,6 +1205,7 @@ func (a *App) handleV1Embeddings(ctx *sdk.AppCtx, ident *TokenIdentity, w http.R
 }
 
 func (a *App) executeEmbeddingsContext(reqCtx context.Context, ctx *sdk.AppCtx, ident *TokenIdentity, body map[string]any) (*chatResult, error) {
+	reqCtx = withProviderSession(reqCtx, ident)
 	if _, exists := body["input"]; !exists {
 		return nil, userError("input is required")
 	}
@@ -1245,6 +1246,7 @@ func (a *App) callEmbeddings(ctx context.Context, cfg *ProviderConfig, apiKey st
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
+	setProviderHeaders(req, cfg)
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -1293,6 +1295,7 @@ type providerAttempt struct {
 }
 
 func (a *App) executeChatContext(reqCtx context.Context, ctx *sdk.AppCtx, ident *TokenIdentity, body map[string]any) (*chatResult, error) {
+	reqCtx = withProviderSession(reqCtx, ident)
 	adm, err := a.admitChat(reqCtx, ctx, ident, body, false)
 	if err != nil {
 		return nil, err
@@ -1451,6 +1454,7 @@ func (a *App) callOpenAICompatible(ctx context.Context, cfg *ProviderConfig, api
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
+	setProviderHeaders(req, cfg)
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -1493,6 +1497,7 @@ func (a *App) callAnthropic(ctx context.Context, cfg *ProviderConfig, apiKey str
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	req.Header.Set("Anthropic-Version", "2023-06-01")
+	setProviderHeaders(req, cfg)
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
 		return nil, err

@@ -277,6 +277,7 @@ func (a *App) streamOpenAICompatible(reqCtx context.Context, cfg *ProviderConfig
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
+	setProviderHeaders(req, cfg)
 	resp, err := a.streamClient().Do(req)
 	if err != nil {
 		return nil, err
@@ -389,6 +390,7 @@ func (a *App) streamAnthropic(reqCtx context.Context, cfg *ProviderConfig, apiKe
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	req.Header.Set("Anthropic-Version", "2023-06-01")
+	setProviderHeaders(req, cfg)
 	resp, err := a.streamClient().Do(req)
 	if err != nil {
 		return nil, err
@@ -507,6 +509,7 @@ func (a *App) streamAnthropic(reqCtx context.Context, cfg *ProviderConfig, apiKe
 
 // streamChat serves /v1/chat/completions with stream=true.
 func (a *App) streamChat(w http.ResponseWriter, r *http.Request, ctx *sdk.AppCtx, ident *TokenIdentity, body map[string]any) {
+	r = r.WithContext(withProviderSession(r.Context(), ident))
 	includeUsage := false
 	if opts, ok := body["stream_options"].(map[string]any); ok {
 		includeUsage = boolArg(opts, "include_usage")
@@ -563,6 +566,7 @@ func (a *App) streamChat(w http.ResponseWriter, r *http.Request, ctx *sdk.AppCtx
 // streamResponses serves /v1/responses with stream=true by translating chat
 // chunks into Responses API events as they arrive.
 func (a *App) streamResponses(w http.ResponseWriter, r *http.Request, ctx *sdk.AppCtx, ident *TokenIdentity, chatReq map[string]any) {
+	r = r.WithContext(withProviderSession(r.Context(), ident))
 	adm, err := a.admitChat(r.Context(), ctx, ident, chatReq, true)
 	if err != nil {
 		writeGatewayError(w, err)

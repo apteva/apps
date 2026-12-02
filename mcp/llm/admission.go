@@ -300,6 +300,14 @@ func settlementPayload(ev *UsageEvent, partial bool) map[string]any {
 		"_project_id":            ev.ProjectID,
 		"usage_event_id":         ev.ID,
 	}
+	// v0.6.4: every model call is one request. Billing apps that count calls
+	// (SaaS included_usage on llm assumes one at authorize) settle this
+	// quantity; a failed call counts none.
+	if status == "completed" {
+		payload["quantity"] = int64(1)
+	} else {
+		payload["quantity"] = int64(0)
+	}
 	if len(details.Units) > 0 {
 		payload["units"] = details.Units
 	}
