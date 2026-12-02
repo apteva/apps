@@ -65,6 +65,8 @@ func (a *App) EventHandlers() []sdk.EventHandler {
 
 func (a *App) HTTPRoutes() []sdk.Route {
 	routes := []sdk.Route{
+		{Pattern: "/widgets/sales", Handler: a.handleWidgetSales},
+		{Pattern: "/widgets/orders", Handler: a.handleWidgetOrders},
 		{Pattern: "/admin/summary", Handler: a.handleSummary},
 		{Pattern: "/admin/stores", Handler: a.handleStores},
 		{Pattern: "/admin/stores/", Handler: a.handleStore},

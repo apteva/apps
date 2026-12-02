@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: commerce
 display_name: Commerce
-version: 0.12.0
+version: 0.13.0
 description: |
   Multi-store commerce orchestration for Apteva. Owns stores, storefront
   listings, variants, collections, immutable sale snapshots, and merchant
@@ -28,6 +28,12 @@ description: |
   per location goes to Inventory. Re-imports update in place and never
   publish. Orders, customers, discounts, metafields and image files are not
   imported.
+  Version 0.13.0 adds two widgets for the dashboard Home. Sales shows net
+  revenue, orders, average order, gross margin and best sellers over 7, 30
+  or 90 days against the period before. Orders to handle lists paid orders
+  someone has to act on: a failed follow-up, a supplier order to review,
+  failed or not shipped in time, and a refund Billing has not confirmed.
+  Both work on a project's Home and on All projects.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/commerce
@@ -164,6 +170,49 @@ provides:
       label: Commerce
       icon: shopping-bag
       entry: /ui/CommercePanel.mjs
+  ui_components:
+    # Dashboard Home widgets. Both work on a project's Home and on All
+    # projects, where they cover every project the viewer can see.
+    - name: sales
+      label: Sales
+      description: Net revenue and orders over the last 7, 30 or 90 days against the period before, average order, gross margin where costs are known, revenue per day or week, and best sellers. A sale counts once paid, net of refunds, one currency at a time. On All projects it adds up every project, with a project filter and sales by project.
+      entry: /ui/CommerceSalesWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      suggested: true
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
+      refresh_topics: [commerce.sale.paid, commerce.sale.created]
+      settings_schema:
+        type: object
+        properties:
+          days:
+            type: string
+            title: Period
+            enum: ["7", "30", "90"]
+            enum_names: [Last 7 days, Last 30 days, Last 90 days]
+            default: "30"
+    - name: orders-to-handle
+      label: Orders to handle
+      description: Paid orders someone has to act on, oldest first. A failed follow-up after payment, a supplier order waiting for review or failed, a supplier order not shipped after a few days, and a refund Billing has not confirmed. Orders shipped by hand are not tracked.
+      entry: /ui/CommerceOrdersWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      suggested: true
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
+      refresh_topics: [commerce.sale.paid, commerce.sale.processing_failed, commerce.fulfillment.submitted]
+      settings_schema:
+        type: object
+        properties:
+          late_after_days:
+            type: string
+            title: Late after
+            enum: ["2", "3", "5"]
+            enum_names: [2 days, 3 days, 5 days]
+            default: "3"
   publishes:
     - name: commerce.store.created
       description: A commerce store was created.
@@ -203,7 +252,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: commerce/v0.12.0
+    ref: commerce/v0.13.0
     entry: mcp/commerce
   port: 8080
   health_check: /health

@@ -309,7 +309,7 @@ func (f *shopifyFixture) listingByHandle(handle string) *Listing {
 func (f *shopifyFixture) count(table string) int {
 	f.t.Helper()
 	var n int
-	if err := f.ctx.AppDB().QueryRow(`SELECT COUNT(*) FROM ` + table + ` WHERE project_id=?`, f.pid).Scan(&n); err != nil {
+	if err := f.ctx.AppDB().QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE project_id=?`, f.pid).Scan(&n); err != nil {
 		f.t.Fatalf("count %s: %v", table, err)
 	}
 	return n
@@ -635,7 +635,7 @@ func TestManifestDeclaresShopifyImport(t *testing.T) {
 	if len(m.Provides.Imports) != 1 || m.Provides.Imports[0].Source != shopifySource || m.Provides.Imports[0].Role != shopifyRole {
 		t.Fatalf("imports = %+v", m.Provides.Imports)
 	}
-	if m.Version != "0.12.0" || m.Runtime.Source.Ref != "commerce/v0.12.0" {
+	if m.Runtime.Source.Ref != "commerce/v"+m.Version {
 		t.Fatalf("version %s with ref %s", m.Version, m.Runtime.Source.Ref)
 	}
 }
