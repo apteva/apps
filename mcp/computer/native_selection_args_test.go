@@ -52,11 +52,24 @@ func TestComputerUseNativeSelectionArgs(t *testing.T) {
 	if err != nil || out.(map[string]any)["target_visible"] != true || comp.opts.Container != "pages" || comp.opts.Direction != "up" || comp.opts.MaxSwipes != 5 {
 		t.Fatalf("scroll_to args: %#v %v opts=%#v", out, err, comp.opts)
 	}
+	if _, err := app.toolComputerUse(ctx, base(map[string]any{"action": "native_scroll_to", "native_target": "Ana >> Comment", "native_container": "feed", "native_rows": "items"})); err != nil || comp.opts.Rows != "items" {
+		t.Fatalf("scroll_to items: %v opts=%#v", err, comp.opts)
+	}
+
+	for _, action := range []string{"native_tap", "native_read"} {
+		comp.opts = mobile.NativeOptions{}
+		if _, err := app.toolComputerUse(ctx, base(map[string]any{"action": action, "native_target": "Ana >> Comment", "native_container": "feed"})); err != nil || comp.action != action || comp.target != "Ana >> Comment" || comp.opts.Container != "feed" {
+			t.Fatalf("%s in a list: %v opts=%#v", action, err, comp.opts)
+		}
+	}
 
 	for name, extra := range map[string]map[string]any{
 		"checked not bool":         {"action": "native_assert", "native_checked": map[string]any{"x": "yes"}},
 		"checked not object":       {"action": "native_assert", "native_checked": []any{"x"}},
-		"container outside scroll": {"action": "native_tap", "native_target": "x", "native_container": "pages"},
+		"container on typing":      {"action": "native_type", "native_target": "x", "text": "a", "native_container": "pages"},
+		"empty container on tap":   {"action": "native_tap", "native_target": "a >> b", "native_container": ""},
+		"swipes on tap":            {"action": "native_tap", "native_target": "a >> b", "native_container": "pages", "max_swipes": 2},
+		"rows on tap":              {"action": "native_tap", "native_target": "a >> b", "native_container": "pages", "native_rows": "items"},
 		"state not bool":           {"action": "native_select", "native_target": "x", "native_state": "true"},
 	} {
 		if _, err := app.toolComputerUse(ctx, base(extra)); err == nil {

@@ -67,8 +67,17 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: computer
 display_name: Computer
-version: 0.17.1
+version: 0.18.0
 description: |
+  v0.18.0 lets native_tap and native_read take native_container on Android
+  (Mobile 0.8.0+, capability native_list_target): the target ITEM >> PART is
+  scoped to the one list entry containing ITEM, for lists such as a feed whose
+  entries are not clickable rows, so the same control repeated in every entry
+  (Comment, Like) can be told apart. ITEM must be in exactly one entry, PART
+  must be one enabled control inside it, and its centre must lie inside the
+  list; otherwise nothing is tapped. native_scroll_to with native_rows=items
+  resolves ITEM >> PART the same way, so it can swipe until one entry's
+  control is fully in view.
   v0.17.1 fixes repeated text in native_read_list native_rows=text: screens
   are joined where they overlap even when a line shows on only one of them
   (a control scrolled out at the edge, a label loaded late), so a block seen
@@ -341,7 +350,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.17.1
+    ref: computer/v0.18.0
     entry: mcp/computer
   port: 8080
   health_check: /health
@@ -825,14 +834,14 @@ func (a *App) MCPTools() []sdk.Tool {
 			InputSchema: schemaObject(map[string]any{
 				"native_app":       map[string]any{"type": "string", "description": "Exact foreground app: Android package ID or iOS app label."},
 				"native_required":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 12},
-				"native_target":    map[string]any{"type": "string", "description": "One exact resource ID, accessibility label or visible text. On Android, 'ROW >> PART' scopes PART (text/id/description or class) to the one clickable row containing ROW."},
+				"native_target":    map[string]any{"type": "string", "description": "One exact resource ID, accessibility label or visible text. On Android, 'ROW >> PART' scopes PART (text/id/description or class) to the one clickable row containing ROW; with native_container, to the one list entry containing ROW."},
 				"password":         map[string]any{"type": "string", "description": "Secret input for native_type_secure; never returned."},
 				"native_values":    map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Exact expected values for uniquely identified screen fields, e.g. the active account header."},
 				"native_checked":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "boolean"}, "description": "Android: selector -> required checked state, verified before acting. Supports row scoping, e.g. 'Page name >> android.widget.RadioButton'. Requires Mobile 0.8.0+."},
 				"native_state":     map[string]any{"type": "boolean", "description": "native_select: desired checked state (default true). Already in that state returns native_value=unchanged without tapping."},
-				"native_container": map[string]any{"type": "string", "description": "native_scroll_to and native_read_list: the one scrollable list to swipe inside or read (resource id, text, description or class)."},
+				"native_container": map[string]any{"type": "string", "description": "native_scroll_to and native_read_list: the one scrollable list to swipe inside or read (resource id, text, description or class). native_tap and native_read (Android, capability native_list_target): scopes native_target 'ITEM >> PART' to the one list entry containing ITEM, for lists such as a feed whose entries are not clickable rows."},
 				"max_swipes":       map[string]any{"type": "integer", "minimum": 0, "maximum": 20, "description": "native_scroll_to: swipe limit 1-20 (default 8). native_read_list: 0-10 (default 0, the current screen only)."},
-				"native_rows":      map[string]any{"type": "string", "enum": []string{"items", "clickable", "text"}, "description": "native_read_list grouping: items (default; one row per list entry such as a feed post or profile section), clickable (one row per tappable row such as a search result or inbox row) or text (the whole list as one text in reading order, such as a profile)."},
+				"native_rows":      map[string]any{"type": "string", "enum": []string{"items", "clickable", "text"}, "description": "native_read_list grouping: items (default; one row per list entry such as a feed post or profile section), clickable (one row per tappable row such as a search result or inbox row) or text (the whole list as one text in reading order, such as a profile). native_scroll_to (capability native_list_target): items resolves native_target 'ITEM >> PART' inside the one list entry containing ITEM instead of inside a clickable row."},
 				"max_items":        map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "native_read_list: row limit (default 20)."},
 				"session_id":       map[string]any{"type": "string"},
 				"read_only":        map[string]any{"type": "boolean", "description": "Only for navigate: explicitly asserts this is a read-only GET. Browserbase may retry a transient network failure once in a fresh page in the same saved context. Never use for an uncertain Save, upload, submission or write; inspect instead."},
@@ -2952,16 +2961,24 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 			}
 			return out, nil
 		}
-		if rawArgPresent(args, "native_rows") || rawArgPresent(args, "max_items") {
-			return nil, errors.New("native_rows and max_items are only valid for native_read_list")
+		if (rawArgPresent(args, "native_rows") && action != "native_scroll_to") || rawArgPresent(args, "max_items") {
+			return nil, errors.New("max_items is only valid for native_read_list; native_rows for native_read_list and native_scroll_to")
 		}
 		opts := mobile.NativeOptions{Checked: checked}
 		if action == "native_scroll_to" {
 			opts.Container = stringArg(args, "native_container")
 			opts.Direction = stringArg(args, "direction")
 			opts.MaxSwipes = intArg(args, "max_swipes")
-		} else if rawArgPresent(args, "native_container") || rawArgPresent(args, "max_swipes") {
-			return nil, errors.New("native_container and max_swipes are only valid for native_scroll_to and native_read_list")
+			opts.Rows = stringArg(args, "native_rows")
+		} else if rawArgPresent(args, "max_swipes") {
+			return nil, errors.New("max_swipes is only valid for native_scroll_to and native_read_list")
+		} else if rawArgPresent(args, "native_container") {
+			if action != "native_tap" && action != "native_read" {
+				return nil, errors.New("native_container is only valid for native_scroll_to, native_read_list, native_tap and native_read")
+			}
+			if opts.Container = stringArg(args, "native_container"); opts.Container == "" {
+				return nil, errors.New("native_container must name one list")
+			}
 		}
 		if raw, supplied := args["native_state"]; supplied && raw != nil {
 			state, ok := raw.(bool)
