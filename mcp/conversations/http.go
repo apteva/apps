@@ -1120,7 +1120,7 @@ func (a *App) agentEventPayload(conv *Conversation, msg *Message, agentID int64,
 }
 
 func (a *App) agentEventPayloadWithFileRefs(conv *Conversation, msg *Message, agentID int64, targets []int64, fileRefs map[string]sdk.FileHandle) any {
-	text := "[chat] " + msg.Content + pageContextText(msg) + a.voiceContextBefore(conv.ID, msg.ID)
+	text := inboundEventText(msg) + pageContextText(msg) + a.voiceContextBefore(conv.ID, msg.ID) + agentMessageGuidance(msg)
 	if messageIntent(msg) == messageIntentSoftBreak {
 		text = "[chat soft break] The user requested a conversational break while work may still be in progress. " +
 			"This is a new advisory event: no model call, tool, or thread was canceled. " +
@@ -1130,6 +1130,7 @@ func (a *App) agentEventPayloadWithFileRefs(conv *Conversation, msg *Message, ag
 	if conv.Kind == "room" {
 		text += fmt.Sprintf("\nConversation: %s (%s). Addressed agent: %d. Other addressed agent ids: %v. Reply with conversations_send to this conversation.",
 			conv.Title, conv.ID, agentID, targets)
+		text += a.roomParticipantsLine(conv, agentID)
 	}
 	if messageIntent(msg) != messageIntentSoftBreak {
 		text += unnamedConversationNote(conv, agentID)

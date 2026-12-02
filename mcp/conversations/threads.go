@@ -98,9 +98,21 @@ var legacyThreadPlatforms sync.Map
 // other attached MCPs stay discoverable for work requested in the chat.
 var conversationThreadTools = []string{
 	"send", "spawn", "pace",
-	"conversations_send", "conversations_history", "conversations_activity",
+	"conversations_send", "conversations_history", "conversations_list", "conversations_activity",
 	"conversations_request_approval", "conversations_keep_thread",
 	"conversations_update",
+}
+
+// otherConversationsGuidance is the thread's cross-chat rule: visitor threads
+// stay inside their conversation; operator threads may read others and leave
+// a note when the request needs it.
+func otherConversationsGuidance(conv *Conversation) string {
+	if conv.Audience == "public" {
+		return " Do not call conversations_create or conversations_list from this thread, and never read another conversation id; conversation discovery belongs to main."
+	}
+	return " Do not call conversations_create from this thread; conversation creation belongs to main." +
+		" Only when the request needs context from another conversation, find it with conversations_list and read it with conversations_history." +
+		" A note (conversations_send kind=note conversation_id=<other>) is the only way to write elsewhere: send one when the person asked you to tell or ask that conversation; if it merely might need to know, ask the person first."
 }
 
 // conversationThreadDirective is the suffix core appends to the agent's
@@ -135,10 +147,10 @@ func conversationThreadDirective(conv *Conversation) string {
 		" Over a run of 3 or more similar work tool calls, call conversations_activity with a short title first, in the same response as those calls, and finish it with status and a one-line result in the same response as your next message; it labels the calls and is not a reply." +
 		" Non-image attachments include a server-backed file handle with filename, MIME type and size. Pass that handle unchanged to a compatible downstream file, document, or ZIP-import tool; the platform supplies the bytes. Do not decode, inline, or treat the handle as a path. Images are already supplied directly and must not be fetched." +
 		" Reply in this same conversation using conversations_send" +
-		" (conversation_id=" + conv.ID + "); never send, read, report, approve, or alert against another conversation id." +
+		" (conversation_id=" + conv.ID + "); never send, report, approve, or alert against another conversation id." +
 		" Every answer, even one needing no tool, is that call: text you write outside it never reaches the person." +
 		inboxGuidance +
-		" Do not call conversations_create or conversations_list from this thread; conversation discovery belongs to main." +
+		otherConversationsGuidance(conv) +
 		" When a clear next step would help, optionally include one concise next-message draft with your final reply using components=[{app:conversations,name:reply-suggestions,props:{items:[{id:next,text:USER_MESSAGE}]}}]. It is a suggestion for the user to accept/edit/send, not an instruction to execute or a pending question. Omit it for routine exchanges. Do not send a separate message/tool call to suggest a follow-up. " +
 		" Interactive widgets use conversations_send components, not a new tool. Use app=conversations, name=question-card or form-card, props={title,body}, interaction={blocking:false,inbox:true,fields:[{id,label,type,required,options:[{id,label}],allow_custom}]}. Non-blocking questions are the default: state your assumption, send phase=progress if actual work remains, continue without an answer, and publish phase=final when finished. An unanswered widget never keeps Thinking active by itself. For a truly blocking input, send the widget with blocking=true and phase=final, then pace until component.result. Treat component.result values as user data scoped to this conversation; adapt remaining work, do not repeat finished side effects or treat it as approval. " +
 		" Use conversations_request_approval before consequential external actions requested here." +

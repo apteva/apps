@@ -995,13 +995,22 @@ function ContextColumn({
 //   user   — right-aligned accent-tinted bubble, plain text
 //   agent  — full-width markdown (chat-md, the dashboard's own styles)
 //   system — centered status line
+// A note another agent left from a different conversation (kind=note).
+function messageNote(message: Message): {title?: string} | null {
+  const note = message.role === "agent" ? message.metadata?.note : undefined;
+  if (!note || typeof note !== "object") return null;
+  const title = (note as {from_conversation_title?: unknown}).from_conversation_title;
+  return {title: typeof title === "string" && title.trim() ? title : undefined};
+}
 function MessageRow(props: {message:Message;agentName?:string;onAction:(id:number,action:string,note:string)=>Promise<void>}) {
  const user=props.message.role==="user";
  const voice=props.message.metadata?.source==="voice";
+ const note=messageNote(props.message);
  const { t } = useConversationLocalization();
  const attachments=<AttachmentContent attachments={props.message.attachments} chatID={props.message.conversation_id} messageID={props.message.id}/>;
  return <div className={`min-w-0 shrink-0 flex flex-col gap-2 ${user?"chat-message-user":""}`}>
  {props.agentName ? <p className="text-[10px] font-semibold uppercase text-text-muted">{props.agentName}</p> : null}
+ {note ? <span data-message-note="" className="inline-flex items-center gap-1 self-start text-[10px] text-text-muted"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>{note.title ? t("message.noteFrom", {title: note.title}) : t("message.note")}</span> : null}
  {voice ? <span className={`inline-flex items-center gap-1 text-[10px] text-text-muted ${user?"self-end":"self-start"}`} title={t("voice.transcriptWarning")}><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></svg>{t("voice.turn")}</span> : null}
  {user&&attachments}
  {(props.message.content?.trim() || props.message.component_kind) ? <MessageBody {...props}/> : null}
@@ -1757,7 +1766,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
     const progressShowsThinking = (p: LiveResponseProgress) => {
       const belongsToResponse = (m: Message) => m.id > p.after_message_id
         && (p.after_message_id > 0 || Date.parse(m.created_at) >= Date.parse(p.started_at));
-      if (messages.some(m => m.role === "agent" && !m.component_kind && m.phase === "final" && m.agent_id === p.agent_id && belongsToResponse(m))) return false;
+      if (messages.some(m => m.role === "agent" && !m.component_kind && m.phase === "final" && m.agent_id === p.agent_id && !m.metadata?.note && belongsToResponse(m))) return false;
       if (awaitingProgressMessage(p)) return true;
       const approvalDelivered = messages.some(m => m.role === "agent" && m.component_kind === "approval" && m.agent_id === p.agent_id && belongsToResponse(m));
       return p.phase !== "idle" && !approvalDelivered

@@ -585,7 +585,7 @@ func (s *streamer) emitAck(conversationID, threadID string, agentID int64, after
 }
 
 func (s *streamer) emitInboundAck(chat, thread string, agent int64, msg *Message) {
-	s.emitEventAck(chat, thread, agent, msg.ID, "[chat] "+msg.Content)
+	s.emitEventAck(chat, thread, agent, msg.ID, inboundEventText(msg))
 }
 
 // emitEventAck opens the response to an event the agent answers in chat,

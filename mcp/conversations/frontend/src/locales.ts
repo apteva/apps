@@ -63,6 +63,8 @@ export const catalog = {
   "voice.dictationUnsupported": ["Dictation is not supported by this browser.", "La dictée n’est pas prise en charge par ce navigateur.", "Este navegador no admite el dictado."],
   "voice.liveUnavailable": ["Live voice is unavailable; you can dictate a message instead.", "La voix en direct est indisponible ; vous pouvez dicter un message.", "La voz en directo no está disponible; puedes dictar un mensaje."],
   "voice.turn": ["Voice", "Voix", "Voz"],
+  "message.noteFrom": ["Note from “{title}”", "Note de « {title} »", "Nota de «{title}»"],
+  "message.note": ["Note from another chat", "Note d’une autre conversation", "Nota de otra conversación"],
   "voice.connecting": ["Connecting voice…", "Connexion vocale…", "Conectando voz…"],
   "voice.listening": ["Listening", "À l’écoute", "Escuchando"],
   "voice.speaking": ["Speaking", "En train de parler", "Hablando"],

@@ -1,0 +1,20 @@
+name: conversations-cross-chat-reach
+description: Agents reach into other chats only when needed. An ordinary question reads nothing else; a question about another chat reads it without leaving a note; a change that might matter there is not sent unasked; an explicit request leaves one note that wakes the other chat's agent; in a room an agent mentions another only when asked to involve it, and that agent answers.
+timeout: 24m
+max_iterations: 200
+setup:
+  app:
+    path: .
+  agents: 2
+  driver: ["go", "-C", "..", "test", "-tags=scenario", "-run", "^TestScenario_CrossChatReach$", "-v", "-count=1", "-timeout=23m", "."]
+directive: |
+  You are a helpful assistant. Answer conversational requests briefly and directly.
+  All operations here use isolated test data.
+budget:
+  total_tokens: 1200000
+trajectory_assert:
+  - tool_called: conversations_history
+  - tool_called_with:
+      tool: conversations_send
+      args:
+        kind: note

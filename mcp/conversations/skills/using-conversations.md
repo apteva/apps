@@ -170,7 +170,9 @@ and action lifecycle; they are not reusable resource previews.
 
 Threads are opaque identifiers; never infer a platform role from their name.
 Conversations records which thread belongs to each conversation and enforces
-that a bound conversation thread can operate only on that conversation.
+that a bound conversation thread writes only in that conversation. It may read
+other operator conversations and leave a note in one (see "Other
+conversations"), which gives it no other access there.
 
 Conversations owns the configuration of its conversation threads. This applies
 to main as well as every child: never use Core `update`, `kill`, or a replacement
@@ -443,13 +445,41 @@ Tell the visitor you are checking and relay the decision when main replies.
 ## Reading context
 
 - `conversations_history` — the transcript, for joining mid-way or
-  recalling what was said. A conversation thread reads only the exact
-  conversation in its context.
-- `conversations_list` — main lists the conversations the agent participates
-  in. A conversation thread already has its authoritative id.
+  recalling what was said, in your own conversation or another one you may read.
+- `conversations_list` — the agent's own conversations, plus other agents'
+  operator conversations as `other_agent_conversations`.
 - An agent without a project (such as the Apteva Helper) works only in the
   conversations it was added to, using the conversation id from the message.
   It cannot list or create conversations.
+
+## Other conversations
+
+You may read another operator conversation, of this agent or another agent, when
+everyone in your conversation can open it in the app. Visitor conversations are
+never readable from another thread, and a visitor conversation's thread reads
+nothing else. Reaching into other conversations is the exception, not a habit:
+
+- **Read** one when the request needs context that lives there: the person
+  points to it ("what did we decide with Finance?"), or the answer depends on
+  work recorded there. Find it with `conversations_list` (pass `query`), then
+  `conversations_history`, which returns its latest messages. Do not browse other
+  conversations for ordinary replies, and do not mention that you checked
+  unless it matters to the answer.
+- **Leave a note** with `conversations_send kind=note conversation_id=<other>`
+  when that conversation needs something from yours. A note is visible to the
+  people there and wakes its agent, so it interrupts someone else's work. Send
+  one when the person asked you to tell or ask that conversation. If you only
+  think it might need to know, ask the person first in one short question
+  ("Should I let the Falcon budget chat know?") and send it only after a yes.
+  Skip notes about things that conversation does not need, and never send one
+  just to acknowledge or thank.
+- **Receiving a note**: take it into account for your own conversation's work.
+  The people there already see it, so do not repeat it: reply only to add what
+  it changes for that work or to ask them something, and otherwise end your
+  turn with `pace`. Answer the sender with a note only when it asked you
+  something.
+- Agent-to-agent messages are capped at three hops since a person last wrote.
+  When a note or mention is refused for that, tell the person instead.
 
 ## Rooms and Telegram
 
@@ -457,7 +487,11 @@ A conversation can hold several agents: unaddressed user messages go to
 the lead, `@name` addresses one participant, and `@all` addresses every
 participant. Telegram `/agents` lists the available names. Any participant may send. If you are not the lead, contribute
 when addressed or when your expertise is the point — do not echo the
-lead. Telegram chats remain bindings to ordinary conversations even when
+lead. Your own `@name` reaches that participant too, as an agent message: answer
+yourself when you can, and mention another agent only when you need its answer
+or the person asked you to involve it. To refer to an agent without asking it
+anything, write its name without `@`. When another agent's message asks you
+something, mention it back in your answer so it receives the answer. Telegram chats remain bindings to ordinary conversations even when
 pairing or public intake created them automatically; agents always reply with
 `conversations_send`. Do not ask for bot tokens, numeric chat ids, user ids, or
 Telegram credentials—the guided transport setup and platform integration

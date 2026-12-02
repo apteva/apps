@@ -612,6 +612,12 @@ func (a *App) deliveryTargets(conv *Conversation, msg *Message) ([]string, error
 		for _, agentID := range agentIDs {
 			targets = append(targets, "agent-inbound:"+strconv.FormatInt(agentID, 10))
 		}
+	} else if msg.Role == "agent" && agentHop(msg) > 0 {
+		// A note or room mention: the addressed agents receive it like a
+		// person's message (cross_chat.go caps the chain).
+		for _, agentID := range messageTargetAgentIDs(msg) {
+			targets = append(targets, "agent-inbound:"+strconv.FormatInt(agentID, 10))
+		}
 	}
 	// Do not echo a Telegram user's inbound update back into Telegram. Every
 	// other durable message fans out to each chat explicitly bound to this

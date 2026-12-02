@@ -66,6 +66,7 @@ Do not invoke the `scenario` Go build tag directly.
 | Bound approval | Approval/verdict remain in the originating chat |
 | Ownership | Unchanged main/chat profiles, no mutation/delegation attempts, history recall and restart/resume |
 | New chat named | An untitled chat answered by main and one answered by its chat thread are each named after their topic by the agent; a name the person set survives a change of topic |
+| Cross-chat reach | Two agents: an ordinary question reads no other chat; a question about another chat reads it and writes nothing there; a change that may matter there sends no unasked note; an explicit request leaves exactly one note that wakes the other chat's agent, which answers in its own chat without noting back; in a room the lead @mentions the other agent only when asked to involve it, the mention reaches only that agent, and a question the lead can answer involves nobody |
 
 The image scenario declares Storage copying in `setup.app.config`, enables the
 optional Storage binding, and installs Tickets via `setup.apps` with the same

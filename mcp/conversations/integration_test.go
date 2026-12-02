@@ -37,6 +37,25 @@ func mcpErr(t *testing.T, sc *tk.Sidecar, tool string, args map[string]any, agen
 
 func mcpErrAsThread(t *testing.T, sc *tk.Sidecar, tool string, args map[string]any, agentID int64, threadID string) string {
 	t.Helper()
+	msg, ok := mcpCallAsThread(t, sc, tool, args, agentID, threadID)
+	if ok {
+		t.Fatalf("%s: expected a tool error, got success", tool)
+	}
+	return msg
+}
+
+// mcpOKAsThread calls a tool expecting success and returns its result text.
+func mcpOKAsThread(t *testing.T, sc *tk.Sidecar, tool string, args map[string]any, agentID int64, threadID string) string {
+	t.Helper()
+	text, ok := mcpCallAsThread(t, sc, tool, args, agentID, threadID)
+	if !ok {
+		t.Fatalf("%s: %s", tool, text)
+	}
+	return text
+}
+
+func mcpCallAsThread(t *testing.T, sc *tk.Sidecar, tool string, args map[string]any, agentID int64, threadID string) (string, bool) {
+	t.Helper()
 	payload, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": tool, "arguments": args},
@@ -58,14 +77,15 @@ func mcpErrAsThread(t *testing.T, sc *tk.Sidecar, tool string, args map[string]a
 		Error *struct {
 			Message string `json:"message"`
 		} `json:"error"`
+		Result json.RawMessage `json:"result"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if out.Error == nil {
-		t.Fatalf("%s: expected a tool error, got success", tool)
+	if out.Error != nil {
+		return out.Error.Message, false
 	}
-	return out.Error.Message
+	return string(out.Result), true
 }
 
 type telegramGatewayFixture struct {
@@ -325,21 +345,21 @@ func TestSidecar_PersistedConversationThreadCannotCrossOrManageGlobally(t *testi
 		"send":    {"conversation_id": targetID, "text": "escape"},
 		"alert":   {"conversation_id": targetID, "text": "escape", "severity": "error"},
 		"report":  {"conversation_id": targetID, "title": "Escape", "summary": "Wrong conversation"},
-		"history": {"conversation_id": targetID},
 	} {
 		msg := mcpErrAsThread(t, sc, tool, args, 41, threadID)
 		if !strings.Contains(msg, "belongs to conversation "+ownedID) {
 			t.Fatalf("%s cross-conversation error=%q", tool, msg)
 		}
 	}
-	for tool, args := range map[string]map[string]any{
-		"create": {"title": "Forbidden"},
-		"list":   {},
-	} {
-		msg := mcpErrAsThread(t, sc, tool, args, 41, threadID)
-		if !strings.Contains(msg, "parent/main") {
-			t.Fatalf("%s bound-thread error=%q", tool, msg)
-		}
+	if msg := mcpErrAsThread(t, sc, "create", map[string]any{"title": "Forbidden"}, 41, threadID); !strings.Contains(msg, "parent/main") {
+		t.Fatalf("create bound-thread error=%q", msg)
+	}
+	// Reading another conversation the same person can open is allowed.
+	if out := mcpOKAsThread(t, sc, "history", map[string]any{"conversation_id": targetID}, 41, threadID); !strings.Contains(out, "Other conversation") {
+		t.Fatalf("cross read result=%s", out)
+	}
+	if out := mcpOKAsThread(t, sc, "list", map[string]any{}, 41, threadID); !strings.Contains(out, targetID) {
+		t.Fatalf("bound-thread list=%s", out)
 	}
 
 	var targetTranscript []map[string]any

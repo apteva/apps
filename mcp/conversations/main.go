@@ -226,8 +226,9 @@ var loadWhenNamed = map[string]any{"io.apteva/autoload": "named"}
 const sendToolDescription = "Post a chat reply, an alert card or a report card to a conversation. " +
 	"kind=message (default) answers a person, from the thread that owns the conversation; main replies only in the conversation it answers. " +
 	"Elsewhere main posts cards, not replies (or acknowledges its own resolved approval: phase=acknowledgement, approval_message_id). " +
-	"kind=alert (text, severity) and kind=report (title, summary, optional sections and period) file cards in the operator conversation that owns the work. " +
+	"kind=alert and kind=report file cards in the operator conversation that owns the work. " +
 	"Unprompted posts (scheduled checks, findings, summaries) are always cards, in main's own conversation too. " +
+	"kind=note leaves a note in another operator conversation for its agent (see the skill). " +
 	"Phases: an acknowledgement alone before work tools, progress only during long work, then one final outcome. " +
 	"Optionally attach one next-message suggestion to a final reply with " +
 	"components=[{app:conversations,name:reply-suggestions,props:{items:[{id:next,text:USER_MESSAGE}]}}]: a short first-person request the user could send " +
@@ -246,7 +247,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			InputSchema: schemaObject(map[string]any{
 				"conversation_id":     map[string]any{"type": "string", "description": "Exact id. A conversation thread may omit it for its own conversation."},
 				"topic":               map[string]any{"type": "string", "description": "Main, instead of conversation_id: a work topic title such as \"Backup recovery\", reused or created."},
-				"kind":                map[string]any{"type": "string", "enum": []string{sendKindMessage, kindAlert, kindReport}, "description": "message (default) answers a person's message; alert and report file cards, also for anything posted unprompted."},
+				"kind":                map[string]any{"type": "string", "enum": []string{sendKindMessage, kindAlert, kindReport, sendKindNote}, "description": "message (default) answers a person's message; alert and report file cards, also for anything posted unprompted."},
 				"text":                map[string]any{"type": "string", "description": "Markdown reply, or the alert text. In a numbered list the list supplies the number: write \"1. Define the goal\", never \"1. 01. Define the goal\". When item titles carry their own sequence numbers, drop that prefix and use a plain numbered list."},
 				"phase":               map[string]any{"type": "string", "enum": []string{"acknowledgement", "progress", "final"}, "description": "message only. final (default) ends the visible response, also before pace; acknowledgement/progress mean work remains now."},
 				"severity":            map[string]any{"type": "string", "enum": []string{"info", "warn", "error"}, "description": "alert: error breaks things, warn degrades, info (default) informs."},
@@ -335,11 +336,11 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name: "list",
 			Meta: loadWhenNamed,
-			Description: "Main-thread conversation management only. List conversations this agent participates in. " +
-				"Use a known originating conversation_id directly; otherwise search for the work topic before creating a conversation. " +
-				"Discovery does not grant ownership of their Core threads: never update, rename, kill or replace them. " +
-				"Conversation threads already have their exact id; generic workers report to their parent. Pass query " +
-				"to filter by title (case-insensitive substring) — search before creating.",
+			Description: "List conversations you may read: this agent's own (conversations) and other agents' operator " +
+				"conversations (other_agent_conversations). A conversation thread sees only conversations everyone in its " +
+				"own conversation can open; visitor conversations never appear to other threads. Use a known conversation_id " +
+				"directly; main searches for a work topic before creating one. Discovery does not grant ownership of their Core " +
+				"threads: never update, rename, kill or replace them. Pass query to filter by title (case-insensitive substring).",
 			InputSchema: schemaObject(map[string]any{
 				"limit": map[string]any{"type": "integer"},
 				"query": map[string]any{"type": "string"},
@@ -349,8 +350,9 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name: "history",
 			Meta: loadWhenNamed,
-			Description: "Read a conversation transcript. Main may inspect a participating conversation; a conversation " +
-				"thread may read only its own exact conversation; generic workers are not granted this tool.",
+			Description: "Read a conversation transcript: your own, or another operator conversation that conversations_list " +
+				"returns, when the request needs its context. Another conversation returns its latest messages (limit, default 30). " +
+				"Reading grants no other access to it. Generic workers are not granted this tool.",
 			InputSchema: schemaObject(map[string]any{
 				"conversation_id": map[string]any{"type": "string"},
 				"since_id":        map[string]any{"type": "integer"},
@@ -593,8 +595,11 @@ func (a *App) toolSend(ctx context.Context, app *sdk.AppCtx, args map[string]any
 	if kind == "" {
 		kind = sendKindMessage
 	}
-	if kind != sendKindMessage && kind != kindAlert && kind != kindReport {
-		return nil, fmt.Errorf("invalid kind %q: use message, alert or report", kind)
+	if kind != sendKindMessage && kind != kindAlert && kind != kindReport && kind != sendKindNote {
+		return nil, fmt.Errorf("invalid kind %q: use message, alert, report or note", kind)
+	}
+	if kind == sendKindNote {
+		return a.toolSendNote(app, from, args)
 	}
 	conv, err := a.resolveDestination(from, args, kind != sendKindMessage)
 	if err != nil {
@@ -665,12 +670,14 @@ func (a *App) toolSend(ctx context.Context, app *sdk.AppCtx, args map[string]any
 	if hasInteraction {
 		kind, actionStatus = kindInteractive, interactionMessageState(components)
 	}
+	// In a room, @name in an agent's message reaches that participant.
+	mentionMeta, mentionSkipped := a.roomMentionMetadata(app, conv, text, from.AgentID)
 	msg, inserted, err := a.appendAndDeliver(app, conv, &Message{
 		ComponentKind: kind, ActionStatus: actionStatus,
 		ConversationID: conv.ID, Role: "agent", Content: text,
 		AgentID: from.AgentID, ThreadID: from.ThreadID,
 		ClientID: clientID, toolCallID: from.ToolCallID, Phase: phase,
-		Components: components, Attachments: attachments,
+		Components: components, Attachments: attachments, Metadata: mentionMeta,
 	})
 	if err != nil {
 		return nil, err
@@ -686,6 +693,12 @@ func (a *App) toolSend(ctx context.Context, app *sdk.AppCtx, args map[string]any
 	}
 	receipt := map[string]any{"message_id": msg.ID, "conversation_id": conv.ID, "phase": msg.Phase,
 		"inserted": inserted, "duplicate_suppressed": !inserted}
+	if ids := messageTargetAgentIDs(msg); agentHop(msg) > 0 && len(ids) > 0 {
+		receipt["mentioned_agent_ids"] = ids
+	}
+	if mentionSkipped != "" {
+		receipt["mention_not_delivered"] = mentionSkipped
+	}
 	var refs []map[string]any
 	for _, component := range components {
 		if component.Resource != nil {
@@ -855,16 +868,43 @@ func (a *App) toolList(ctx context.Context, _ *sdk.AppCtx, args map[string]any) 
 	if err := requireCallerProject(from, "conversations_list"); err != nil {
 		return nil, err
 	}
-	if err := a.requireGlobalCaller(from, "conversations_list"); err != nil {
+	limit := intArg(args, "limit", 50)
+	query := strings.TrimSpace(stringArg(args, "query"))
+	bound, err := a.boundConversation(from)
+	if err != nil {
 		return nil, err
 	}
-	limit := intArg(args, "limit", 50)
-	conversations, err := a.store.SearchConversationsForAgent(from.ProjectID, from.AgentID, strings.TrimSpace(stringArg(args, "query")), limit)
+	if bound != nil && bound.Audience == "public" {
+		return nil, fmt.Errorf("conversations_list is not available from visitor conversation %s: its thread works only in that conversation", bound.ID)
+	}
+	// Main and conversation threads also see other agents' conversations;
+	// generic workers keep the agent's own list.
+	_, scope, scopeErr := a.readerScope(from)
+	var conversations []Conversation
+	if bound != nil {
+		// A conversation thread sees its agent's conversations its people can open.
+		conversations, err = a.store.ReadableConversations(from.ProjectID, from.AgentID, true, scope, query, limit)
+	} else {
+		conversations, err = a.store.SearchConversationsForAgent(from.ProjectID, from.AgentID, query, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
 
 	out := map[string]any{"conversations": conversations}
+	if scopeErr == nil {
+		others, err := a.store.ReadableConversations(from.ProjectID, from.AgentID, false, scope, query, limit)
+		if err != nil {
+			return nil, err
+		}
+		app := mountedCtx
+		listed := make([]otherConversation, 0, len(others))
+		for _, c := range others {
+			listed = append(listed, otherConversation{ID: c.ID, Title: c.Title, Kind: c.Kind, LeadAgentID: c.LeadAgentID,
+				LeadAgentName: a.agentName(app, c.LeadAgentID), UpdatedAt: c.UpdatedAt.UTC().Format(time.RFC3339)})
+		}
+		out["other_agent_conversations"] = listed
+	}
 	if from.ThreadID == mainThreadID {
 		// Agent-facing only: the conversation whose messages arrive in main.
 		if id := a.store.mainConversationID(from.ProjectID, from.AgentID); id != "" {
@@ -879,9 +919,16 @@ func (a *App) toolHistory(ctx context.Context, _ *sdk.AppCtx, args map[string]an
 	if err != nil {
 		return nil, err
 	}
-	conv, err := a.requireParticipant(from, stringArg(args, "conversation_id"))
+	conv, cross, err := a.requireReadable(from, stringArg(args, "conversation_id"))
 	if err != nil {
 		return nil, err
+	}
+	if cross && intArg(args, "since_id", 0) == 0 {
+		messages, more, err := a.store.LatestTranscript(conv.ID, intArg(args, "limit", crossReadLimit))
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"conversation_id": conv.ID, "title": conv.Title, "messages": messages, "earlier_messages": more}, nil
 	}
 	messages, err := a.store.Transcript(conv.ID, int64(intArg(args, "since_id", 0)), intArg(args, "limit", 100))
 	if err != nil {

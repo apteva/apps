@@ -374,17 +374,16 @@ func TestBoundConversationThreadCanOperateOnlyOnItsConversation(t *testing.T) {
 		t.Fatalf("history for own conversation: %v", err)
 	}
 
-	for tool, call := range map[string]func() (any, error){
-		"create": func() (any, error) {
-			return app.toolCreate(from, ctx, map[string]any{"title": "Wrong place"})
-		},
-		"list": func() (any, error) {
-			return app.toolList(from, ctx, nil)
-		},
-	} {
-		if _, err := call(); err == nil || !strings.Contains(err.Error(), "parent/main") {
-			t.Fatalf("bound conversation %s: err=%v, want parent/main guidance", tool, err)
-		}
+	if _, err := app.toolCreate(from, ctx, map[string]any{"title": "Wrong place"}); err == nil || !strings.Contains(err.Error(), "parent/main") {
+		t.Fatalf("bound conversation create: err=%v, want parent/main guidance", err)
+	}
+	// Listing is reading: a bound thread sees the conversations its people can open.
+	listed, err := app.toolList(from, ctx, nil)
+	if err != nil {
+		t.Fatalf("bound conversation list: %v", err)
+	}
+	if own := listed.(map[string]any)["conversations"].([]Conversation); len(own) != 1 || own[0].ID != conv.ID {
+		t.Fatalf("bound conversation list = %+v, want its own conversation", own)
 	}
 }
 
@@ -409,9 +408,6 @@ func TestBoundConversationThreadCannotCrossConversation(t *testing.T) {
 		"approval": func() (any, error) {
 			return app.toolRequestApproval(from, ctx, map[string]any{
 				"conversation_id": target.ID, "title": "Escape?"})
-		},
-		"history": func() (any, error) {
-			return app.toolHistory(from, ctx, map[string]any{"conversation_id": target.ID})
 		},
 	}
 	for tool, call := range calls {
@@ -1005,12 +1001,12 @@ func TestFirstMessageAtomicallyEnsuresConversationThread(t *testing.T) {
 		t.Fatal("conversation profile is missing send, which also files reports and alerts")
 	}
 	// Reports and alerts are send kinds; their legacy aliases load only when named.
-	for _, forbidden := range []string{"conversations_create", "conversations_list", "conversations_inbox_post", "conversations_report", "conversations_alert"} {
+	for _, forbidden := range []string{"conversations_create", "conversations_inbox_post", "conversations_report", "conversations_alert"} {
 		if slices.Contains(ensure.Tools, forbidden) {
 			t.Fatalf("conversation preload contains global/app-only tool %q: %v", forbidden, ensure.Tools)
 		}
 	}
-	for _, required := range []string{"bound only to conversation " + conv.ID, "never send, read, report, approve, or alert against another conversation id", "Do not grant the child Conversations tools", "A [chat soft break] is an advisory user event", "conversations_send kind=report"} {
+	for _, required := range []string{"bound only to conversation " + conv.ID, "never send, report, approve, or alert against another conversation id", "Do not grant the child Conversations tools", "A [chat soft break] is an advisory user event", "conversations_send kind=report"} {
 		if !strings.Contains(ensure.DirectiveSuffix, required) {
 			t.Fatalf("conversation directive missing %q: %s", required, ensure.DirectiveSuffix)
 		}

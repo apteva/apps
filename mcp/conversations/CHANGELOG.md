@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.43.0 — 2026-12-02
+
+Agents can now use their other chats, the way a Claude Code or Codex thread can see the other threads of its project. A chat's agent can read another operator chat, leave a note in one, and in a room ask another agent with an @mention. Each is meant for when the request needs it, not as a habit.
+
+- **Reading other chats.** `conversations_list` also returns other agents' operator chats, and `conversations_history` can read them, returning their latest 30 messages. A chat's thread reads another chat only when everyone who can open its own chat in the app can open that one too, so one person's private chat never shows up in another person's chat. Visitor chats are never readable from another thread, and a visitor chat's thread reads only its own. Main reads other agents' chats only when the whole project can see them.
+- **Notes.** `conversations_send kind=note conversation_id=<other chat>` leaves a note in another operator chat. The people there see it, labelled with the chat it came from, and that chat's agent receives it. The note gives the sender no other access there. The agent that receives a note takes it into account and replies only when it has something to add.
+- **Agent @mentions in rooms.** When an agent writes `@Name` or `@all` in a room, those agents now receive the message, marked as coming from an agent. The other participants' names are listed in each room event.
+- **A cap on agent-to-agent messages.** Notes and agent mentions stop after 3 hops in a chat since a person last wrote there. The agent is told why and tells the person instead.
+- **When to reach out.** The skill and the chat thread's directive say to read another chat only when the request needs it, to send a note when the person asked, and to ask first when the other chat only might need to know. Core is unchanged.
+- **Tier-3 scenario 38** runs two agents through six rounds, and each round checks what they did not do as well as what they did: an ordinary question, a question about another chat, a change that might matter there, an explicit request to tell that chat, a room request to involve the other agent, and a room question the lead answers alone.
+
 ## 0.42.2 — 2026-12-01
 
 An agent's heading now shows as soon as the agent writes it, before any of its calls arrive. In a Content Sites conversation on prod, Codex wrote "Closing 33 approved CRM email threads" and then spent 29 seconds on the 33 calls under it. Codex sends a response's tool calls only when the whole response ends, for every model and transport tested. So the conversation showed a bare Thinking row until all 33 calls landed at once.

@@ -252,7 +252,7 @@ func TestManifestDeclaresConversationsMobileSurface(t *testing.T) {
 }
 
 func TestReleaseVersionArtifactsAgree(t *testing.T) {
-	const releaseVersion = "0.42.2"
+	const releaseVersion = "0.43.0"
 	manifest := (&App{}).Manifest()
 	if manifest.Version != releaseVersion {
 		t.Fatalf("manifest version=%q want=%q", manifest.Version, releaseVersion)
@@ -300,8 +300,8 @@ func TestConversationOwnershipIsTaughtAtEveryModelSurface(t *testing.T) {
 		"report":           {"Alias of conversations_send kind=report"},
 		"alert":            {"Alias of conversations_send kind=alert"},
 		"create":           {"Main-thread conversation management only", "generic workers do not create"},
-		"list":             {"Main-thread conversation management only", "generic workers report"},
-		"history":          {"conversation thread may read only its own exact conversation", "generic workers are not granted"},
+		"list":             {"other_agent_conversations", "everyone in its own conversation can open", "visitor conversations never appear", "Discovery does not grant ownership"},
+		"history":          {"when the request needs its context", "grants no other access", "Generic workers are not granted"},
 	}
 	for tool, fragments := range wants {
 		for _, fragment := range fragments {
