@@ -2,8 +2,23 @@ schema: apteva-app/v1
 
 name: api
 display_name: API Gateway
-version: 0.16.1
+version: 0.17.0
 description: |
+  v0.17.0 OpenAPI and restricted API keys, both off by default. An API can
+  serve an OpenAPI 3.1 document at /openapi.json (path configurable), built
+  from its routes (generated) or supplied by the owner (document). The
+  gateway fills servers, security schemes and, where an operation has none,
+  its route's security and x-required-scopes; the settings and document are
+  copied into configurations, so promote and rollback move the spec with the
+  routes. api_config_create reports coverage warnings. Keys can be limited to
+  routes (method and path pattern), methods, read-only, client addresses
+  (the platform-signed client IP, never forwarded headers) and stages; refusals
+  are 403 with a code (route_not_allowed, method_not_allowed, ip_not_allowed,
+  stage_not_allowed) recorded in the request log. Key templates preset
+  scopes, claims, limits, expiry and usage plan. api_key_update changes a key
+  in place and closes its open streams with code 4005. Authorization: Bearer
+  with a gateway API key now reaches the api_key method on any_of routes.
+
   v0.16.1 WebSocket fixes. The viewer's pings and pongs count as activity, so
   a viewer of a still screen is no longer cut by idle_timeout; the gateway
   pings often enough to fit short idle windows. bytes_per_second is one
@@ -139,23 +154,31 @@ provides:
       no_auth: true
   mcp_tools:
     - name: api_create
-      description: "Create an API and optionally expose a hostname. CORS requires explicit HTTP(S) origins and is registered with Apteva using delegated app preflight. Args: slug, name?, description?, hostname?, dns_mode? (manual|domains|skipped), allow_http?, cors?, auth?."
+      description: "Create an API and optionally expose a hostname. CORS requires explicit HTTP(S) origins and is registered with Apteva using delegated app preflight. Args: slug, name?, description?, hostname?, dns_mode? (manual|domains|skipped), allow_http?, cors?, auth?, openapi?, openapi_document? (0.17.0: see api_update)."
     - name: api_get
       description: "Fetch one API by id or slug."
     - name: api_list
       description: "List APIs in this project."
     - name: api_update
-      description: "Update API metadata, hostname state, default CORS/auth, or status."
+      description: "Update API metadata, hostname state, default CORS/auth, status, or openapi settings and document."
     - name: api_delete
       description: "Delete an API, routes, keys, and logs."
     - name: api_route_add
-      description: "Add or update a route. target_kind may be function, app, http, app_events, or ws_ticket. GET app routes take websocket (true or limits) to accept WebSocket connections; ws_ticket routes (POST, target_ref gateway) mint single-use 60 s WebSocket tickets for the calling API key. app_events routes support exact/bounded-in matching and projections only from explicitly constrained data fields. Function routes take an optional stage (Functions stage, templatable with {{stage.name}} / {{stage.vars.<key>}})."
+      description: "Add or update a route. target_kind may be function, app, http, app_events, or ws_ticket. GET app routes take websocket (true or limits) to accept WebSocket connections; ws_ticket routes (POST, target_ref gateway) mint single-use 60 s WebSocket tickets for the calling API key. app_events routes support exact/bounded-in matching and projections only from explicitly constrained data fields. Function routes take an optional stage (Functions stage, templatable with {{stage.name}} / {{stage.vars.<key>}}). Optional summary, description, tags, operation_id, request_schema and response_schema document the route in generated OpenAPI."
     - name: api_route_list
       description: "List routes for an API."
     - name: api_route_delete
       description: "Delete a route by id."
     - name: api_key_create
-      description: "Create a generic API credential. Returns plaintext only once; supports optional subject, claims, scopes, expiration, external ID, metadata, and idempotent issuance."
+      description: "Create a generic API credential. Returns plaintext only once; supports optional subject, claims, scopes, expiration, external ID, metadata, idempotent issuance, a template, and limits (allowed_routes, allowed_methods, allowed_cidrs, allowed_stages, read_only)."
+    - name: api_key_update
+      description: "Change an active key's name, scopes, claims, metadata, expiry, limits or template. Open streams of the key close with code 4005."
+    - name: api_key_template_save
+      description: "Create or replace a named key template: scopes, claims, limits, ttl_seconds, usage_plan_id. Existing keys never change."
+    - name: api_key_template_list
+      description: "List key templates for an API."
+    - name: api_key_template_delete
+      description: "Delete a key template; keys made from it keep their values."
     - name: api_key_get
       description: "Fetch API key metadata by id without returning a secret or hash."
     - name: api_key_list
@@ -181,13 +204,15 @@ provides:
     - name: api_logs
       description: "List recent request logs for an API."
     - name: api_config_create
-      description: "Create an immutable configuration snapshot without changing the live API."
+      description: "Create an immutable configuration snapshot without changing the live API. Optional openapi and openapi_document replace those for the snapshot; returns openapi_warnings."
     - name: api_config_clone
       description: "Clone an immutable API configuration into a new version."
     - name: api_config_list
       description: "List immutable API configurations."
     - name: api_config_diff
       description: "Compare two immutable API configurations."
+    - name: api_openapi_get
+      description: "Render the OpenAPI document served for a stage, a configuration or the live API, with coverage warnings."
     - name: api_stage_create
       description: "Create an opt-in stage pointing at an immutable configuration. vars fill {{stage.vars.<key>}} route target placeholders."
     - name: api_stage_list
@@ -210,7 +235,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: api/v0.16.1
+    ref: api/v0.17.0
     entry: mcp/api
   port: 8080
   health_check: /health

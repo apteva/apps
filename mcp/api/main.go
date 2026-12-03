@@ -161,6 +161,14 @@ func httpErr(w http.ResponseWriter, code int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
+// httpErrCode writes {"error": msg, "code": code}. The error text stays where
+// 0.16 clients read it; code is added for refusals with a stable reason.
+func httpErrCode(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg, "code": code})
+}
+
 func schemaObject(props map[string]any, required []string) map[string]any {
 	out := map[string]any{"type": "object", "properties": props}
 	if len(required) > 0 {

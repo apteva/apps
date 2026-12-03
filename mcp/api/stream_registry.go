@@ -15,6 +15,7 @@ var (
 	errStreamCredentialExpired = errors.New("credential expired")
 	errStreamConfigChanged     = errors.New("route configuration changed")
 	errStreamShutdown          = errors.New("gateway shutting down")
+	errStreamCredentialChanged = errors.New("credential changed")
 )
 
 const (

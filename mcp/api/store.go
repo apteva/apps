@@ -37,6 +37,9 @@ type API struct {
 	ConfigurationID       int64  `json:"-"`
 	StageName             string `json:"-"`
 	StageVarsJSON         string `json:"-"`
+	// OpenAPIJSON holds the openapi settings (0.17.0); for a stage-served
+	// request it comes from the stage's configuration.
+	OpenAPIJSON string `json:"openapi_json,omitempty"`
 }
 
 type APIRoute struct {
@@ -57,11 +60,13 @@ type APIRoute struct {
 	WebSocketJSON string `json:"websocket_json,omitempty"`
 	AuthJSON      string `json:"auth_json,omitempty"`
 	CORSJSON      string `json:"cors_json,omitempty"`
-	TimeoutMS     int    `json:"timeout_ms"`
-	Enabled       bool   `json:"enabled"`
-	Priority      int    `json:"priority"`
-	CreatedAt     string `json:"created_at,omitempty"`
-	UpdatedAt     string `json:"updated_at,omitempty"`
+	// OpenAPIJSON documents the route for generated OpenAPI (0.17.0).
+	OpenAPIJSON string `json:"openapi_json,omitempty"`
+	TimeoutMS   int    `json:"timeout_ms"`
+	Enabled     bool   `json:"enabled"`
+	Priority    int    `json:"priority"`
+	CreatedAt   string `json:"created_at,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
 }
 
 type APIKey struct {
@@ -81,8 +86,13 @@ type APIKey struct {
 	LastUsedAt  string         `json:"last_used_at,omitempty"`
 	CreatedAt   string         `json:"created_at,omitempty"`
 	RevokedAt   string         `json:"revoked_at,omitempty"`
-	IssuanceKey string         `json:"-"`
-	Fingerprint string         `json:"-"`
+	// Limits and TemplateID are 0.17.0. A key keeps its own copy of the
+	// values it got from a template.
+	Limits      keyLimits `json:"limits"`
+	TemplateID  int64     `json:"template_id,omitempty"`
+	UpdatedAt   string    `json:"updated_at,omitempty"`
+	IssuanceKey string    `json:"-"`
+	Fingerprint string    `json:"-"`
 }
 
 type apiKeyInput struct {
@@ -98,6 +108,8 @@ type apiKeyInput struct {
 	ExternalID   string
 	IssuanceKey  string
 	Fingerprint  string
+	LimitsJSON   string
+	TemplateID   int64
 }
 
 type RequestLog struct {
@@ -158,6 +170,7 @@ type routeInput struct {
 	Enabled     bool
 	Priority    int
 	PrioritySet bool
+	OpenAPIJSON string
 }
 
 var slugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -285,7 +298,7 @@ func validateTarget(kind, ref string) error {
 }
 
 const apiBaseCols = `id, project_id, slug, name, description, status, hostname, dns_mode,
-	dns_status, ingress_status, allow_http, cors_json, auth_json, created_at, updated_at`
+	dns_status, ingress_status, allow_http, cors_json, auth_json, created_at, updated_at, openapi_json`
 const apiCols = apiBaseCols + `,
  COALESCE((SELECT pending FROM api_policy_sync WHERE api_id=apis.id),0),
  COALESCE((SELECT error FROM api_policy_sync WHERE api_id=apis.id),''),
@@ -296,7 +309,7 @@ func scanAPI(row interface{ Scan(dest ...any) error }) (*API, error) {
 	var allow int
 	if err := row.Scan(&a.ID, &a.ProjectID, &a.Slug, &a.Name, &a.Description, &a.Status,
 		&a.Hostname, &a.DNSMode, &a.DNSStatus, &a.IngressStatus, &allow,
-		&a.CORSJSON, &a.AuthJSON, &a.CreatedAt, &a.UpdatedAt, &a.BrowserOriginsPending, &a.BrowserOriginsError, &a.ExposureError); err != nil {
+		&a.CORSJSON, &a.AuthJSON, &a.CreatedAt, &a.UpdatedAt, &a.OpenAPIJSON, &a.BrowserOriginsPending, &a.BrowserOriginsError, &a.ExposureError); err != nil {
 		return nil, err
 	}
 	a.AllowHTTP = allow != 0
@@ -523,7 +536,7 @@ func dbDeleteAPI(db *sql.DB, pid string, id int64) (bool, error) {
 	if _, err = tx.Exec(`UPDATE api_exposures SET cleanup=1 WHERE project_id=? AND api_id=?`, pid, id); err != nil {
 		return false, err
 	}
-	for _, table := range []string{"api_request_logs", "api_keys", "api_stages", "api_configuration_routes", "api_configurations", "api_routes"} {
+	for _, table := range []string{"api_request_logs", "api_key_templates", "api_keys", "api_stages", "api_configuration_routes", "api_configurations", "api_routes"} {
 		if _, err = tx.Exec("DELETE FROM "+table+" WHERE project_id=? AND api_id=?", pid, id); err != nil {
 			return false, err
 		}
@@ -541,14 +554,14 @@ func dbDeleteAPI(db *sql.DB, pid string, id int64) (bool, error) {
 }
 
 const routeCols = `id, project_id, api_id, method, path_pattern, target_kind, target_ref,
-	target_path, events_json, auth_json, cors_json, timeout_ms, enabled, priority, created_at, updated_at, target_stage, websocket_json`
+	target_path, events_json, auth_json, cors_json, timeout_ms, enabled, priority, created_at, updated_at, target_stage, websocket_json, openapi_json`
 
 func scanRoute(row interface{ Scan(dest ...any) error }) (*APIRoute, error) {
 	var r APIRoute
 	var enabled int
 	if err := row.Scan(&r.ID, &r.ProjectID, &r.APIID, &r.Method, &r.PathPattern, &r.TargetKind,
 		&r.TargetRef, &r.TargetPath, &r.EventsJSON, &r.AuthJSON, &r.CORSJSON, &r.TimeoutMS, &enabled,
-		&r.Priority, &r.CreatedAt, &r.UpdatedAt, &r.TargetStage, &r.WebSocketJSON); err != nil {
+		&r.Priority, &r.CreatedAt, &r.UpdatedAt, &r.TargetStage, &r.WebSocketJSON, &r.OpenAPIJSON); err != nil {
 		return nil, err
 	}
 	r.Enabled = enabled != 0
@@ -623,10 +636,10 @@ func dbUpsertRoute(db *sql.DB, in routeInput) (*APIRoute, string, error) {
 	}
 	if existing != nil {
 		_, err = db.Exec(`UPDATE api_routes SET target_kind=?, target_ref=?, target_path=?, events_json=?,
-			auth_json=?, cors_json=?, timeout_ms=?, enabled=?, priority=?, updated_at=?, target_stage=?, websocket_json=?
+			auth_json=?, cors_json=?, timeout_ms=?, enabled=?, priority=?, updated_at=?, target_stage=?, websocket_json=?, openapi_json=?
 			WHERE id=? AND project_id=?`,
 			kind, strings.TrimSpace(in.TargetRef), strings.TrimSpace(in.TargetPath), defaultJSON(in.EventsJSON), defaultJSON(in.AuthJSON),
-			defaultJSON(in.CORSJSON), in.TimeoutMS, enabled, in.Priority, now, in.TargetStage, wsJSON, existing.ID, in.ProjectID)
+			defaultJSON(in.CORSJSON), in.TimeoutMS, enabled, in.Priority, now, in.TargetStage, wsJSON, defaultJSON(in.OpenAPIJSON), existing.ID, in.ProjectID)
 		if err != nil {
 			return nil, "", err
 		}
@@ -635,14 +648,14 @@ func dbUpsertRoute(db *sql.DB, in routeInput) (*APIRoute, string, error) {
 		return r, "updated", err
 	}
 	res, err := db.Exec(`INSERT INTO api_routes
-		(project_id, api_id, method, path_pattern, target_kind, target_ref, target_path, events_json, auth_json, cors_json, timeout_ms, enabled, priority, created_at, updated_at, target_stage, websocket_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(project_id, api_id, method, path_pattern, target_kind, target_ref, target_path, events_json, auth_json, cors_json, timeout_ms, enabled, priority, created_at, updated_at, target_stage, websocket_json, openapi_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT(project_id,api_id,method,path_pattern) DO UPDATE SET
  target_kind=excluded.target_kind,target_ref=excluded.target_ref,target_path=excluded.target_path,
  events_json=excluded.events_json,auth_json=excluded.auth_json,cors_json=excluded.cors_json,
- timeout_ms=excluded.timeout_ms,enabled=excluded.enabled,priority=excluded.priority,updated_at=excluded.updated_at,target_stage=excluded.target_stage,websocket_json=excluded.websocket_json`,
+ timeout_ms=excluded.timeout_ms,enabled=excluded.enabled,priority=excluded.priority,updated_at=excluded.updated_at,target_stage=excluded.target_stage,websocket_json=excluded.websocket_json,openapi_json=excluded.openapi_json`,
 		in.ProjectID, in.APIID, method, pattern, kind, strings.TrimSpace(in.TargetRef), strings.TrimSpace(in.TargetPath),
-		defaultJSON(in.EventsJSON), defaultJSON(in.AuthJSON), defaultJSON(in.CORSJSON), in.TimeoutMS, enabled, in.Priority, now, now, in.TargetStage, wsJSON)
+		defaultJSON(in.EventsJSON), defaultJSON(in.AuthJSON), defaultJSON(in.CORSJSON), in.TimeoutMS, enabled, in.Priority, now, now, in.TargetStage, wsJSON, defaultJSON(in.OpenAPIJSON))
 	if err != nil {
 		return nil, "", err
 	}
@@ -754,7 +767,7 @@ func makeAPIKey() (plaintext, prefix, hash string, err error) {
 	if _, err = rand.Read(buf); err != nil {
 		return "", "", "", err
 	}
-	plaintext = "aptv_api_" + hex.EncodeToString(buf)
+	plaintext = apiKeyPlaintextPrefix + hex.EncodeToString(buf)
 	prefix = plaintext[:18]
 	sum := sha256.Sum256([]byte(plaintext))
 	return plaintext, prefix, hex.EncodeToString(sum[:]), nil
@@ -768,15 +781,20 @@ func hashAPIKey(k string) string {
 const apiKeyColumns = `id, project_id, api_id, name, key_prefix, status,
 	subject_type, subject_id, claims_json, scopes_json, COALESCE(expires_at,''),
 	metadata_json, external_id, issuance_key, issuance_fingerprint,
-	COALESCE(last_used_at,''), created_at, COALESCE(revoked_at,'')`
+	COALESCE(last_used_at,''), created_at, COALESCE(revoked_at,''),
+	limits_json, template_id, updated_at`
 
 func scanAPIKey(scanner interface{ Scan(...any) error }) (*APIKey, error) {
 	var k APIKey
-	var claimsJSON, scopesJSON, metadataJSON string
+	var claimsJSON, scopesJSON, metadataJSON, limitsJSON string
 	if err := scanner.Scan(&k.ID, &k.ProjectID, &k.APIID, &k.Name, &k.KeyPrefix, &k.Status,
 		&k.SubjectType, &k.SubjectID, &claimsJSON, &scopesJSON, &k.ExpiresAt,
 		&metadataJSON, &k.ExternalID, &k.IssuanceKey, &k.Fingerprint,
-		&k.LastUsedAt, &k.CreatedAt, &k.RevokedAt); err != nil {
+		&k.LastUsedAt, &k.CreatedAt, &k.RevokedAt, &limitsJSON, &k.TemplateID, &k.UpdatedAt); err != nil {
+		return nil, err
+	}
+	var err error
+	if k.Limits, err = parseKeyLimits(limitsJSON); err != nil {
 		return nil, err
 	}
 	claims := json.NewDecoder(strings.NewReader(claimsJSON))
@@ -814,11 +832,11 @@ func dbCreateAPIKey(db *sql.DB, in apiKeyInput) (*APIKey, string, bool, error) {
 	res, err := db.Exec(`INSERT INTO api_keys
 		(project_id, api_id, name, key_prefix, key_hash, status, subject_type, subject_id,
 		 claims_json, scopes_json, expires_at, metadata_json, external_id, issuance_key,
-		 issuance_fingerprint, created_at)
-		VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, NULLIF(?,''), ?, ?, ?, ?, ?)`,
+		 issuance_fingerprint, created_at, limits_json, template_id, updated_at)
+		VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, NULLIF(?,''), ?, ?, ?, ?, ?, ?, ?, ?)`,
 		in.ProjectID, in.APIID, strings.TrimSpace(in.Name), prefix, hash, in.SubjectType, in.SubjectID,
 		in.ClaimsJSON, in.ScopesJSON, in.ExpiresAt, in.MetadataJSON, in.ExternalID,
-		in.IssuanceKey, in.Fingerprint, now)
+		in.IssuanceKey, in.Fingerprint, now, defaultJSON(in.LimitsJSON), in.TemplateID, now)
 	if err != nil {
 		// A concurrent retry may win the unique issuance-key race.
 		if in.IssuanceKey != "" {
@@ -917,11 +935,11 @@ func dbGetActiveAPIKeyByID(db *sql.DB, pid string, apiID, id int64) (*APIKey, bo
 
 func loadActiveAPIKey(db *sql.DB, row *sql.Row, matches func(hash string) bool) (*APIKey, bool, error) {
 	var k APIKey
-	var claimsJSON, scopesJSON, metadataJSON, want string
+	var claimsJSON, scopesJSON, metadataJSON, limitsJSON, want string
 	if err := row.Scan(&k.ID, &k.ProjectID, &k.APIID, &k.Name, &k.KeyPrefix, &k.Status,
 		&k.SubjectType, &k.SubjectID, &claimsJSON, &scopesJSON, &k.ExpiresAt,
 		&metadataJSON, &k.ExternalID, &k.IssuanceKey, &k.Fingerprint,
-		&k.LastUsedAt, &k.CreatedAt, &k.RevokedAt, &want); err != nil {
+		&k.LastUsedAt, &k.CreatedAt, &k.RevokedAt, &limitsJSON, &k.TemplateID, &k.UpdatedAt, &want); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, false, nil
 		}
@@ -930,6 +948,11 @@ func loadActiveAPIKey(db *sql.DB, row *sql.Row, matches func(hash string) bool) 
 	if !matches(want) {
 		return nil, false, nil
 	}
+	limits, err := parseKeyLimits(limitsJSON)
+	if err != nil {
+		return nil, false, err
+	}
+	k.Limits = limits
 	if k.ExpiresAt != "" {
 		expires, err := time.Parse(time.RFC3339, k.ExpiresAt)
 		if err != nil {

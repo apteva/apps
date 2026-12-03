@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -37,6 +38,7 @@ func TestGenericCredentialMigrationPreservesLegacyRows(t *testing.T) {
 	if _, err := db.Exec(string(script)); err != nil {
 		t.Fatal(err)
 	}
+	applyLaterMigrations(t, db, 6)
 	key, err := dbGetAPIKey(db, testProject, 1)
 	if err != nil || key == nil {
 		t.Fatalf("legacy key after migration = %+v err=%v", key, err)
@@ -197,4 +199,27 @@ func formatID(id int64) string {
 		id /= 10
 	}
 	return string(buf[i:])
+}
+
+// applyLaterMigrations applies every migration numbered from first on, so a
+// test of one migration can still read rows with the current code.
+func applyLaterMigrations(t *testing.T, db *sql.DB, first int) {
+	t.Helper()
+	entries, err := os.ReadDir("migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		var n int
+		if _, err := fmt.Sscanf(e.Name(), "%03d_", &n); err != nil || n < first {
+			continue
+		}
+		script, err := os.ReadFile("migrations/" + e.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(string(script)); err != nil {
+			t.Fatalf("apply %s: %v", e.Name(), err)
+		}
+	}
 }

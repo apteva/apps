@@ -12,6 +12,7 @@ import (
 
 type authorizationError struct {
 	status     int
+	code       string // machine-readable refusal reason, e.g. route_not_allowed (0.17.0)
 	message    string
 	cause      error
 	retryAfter time.Duration
@@ -21,6 +22,12 @@ func (e *authorizationError) Error() string { return e.message }
 func (e *authorizationError) Unwrap() error { return e.cause }
 func authFailure(status int, message string, cause error) error {
 	return &authorizationError{status: status, message: message, cause: cause}
+}
+
+// authFailureCode is authFailure with a machine-readable code, returned in
+// the response body next to the message and recorded in the request log.
+func authFailureCode(status int, code, message string, cause error) error {
+	return &authorizationError{status: status, code: code, message: message, cause: cause}
 }
 func throttleFailure(retryAfter time.Duration) error {
 	return &authorizationError{status: http.StatusTooManyRequests, message: "api key request rate exceeded", retryAfter: retryAfter}
@@ -36,10 +43,10 @@ func authBackendFailure(err error) error {
 	return authFailure(502, "authentication service unavailable", err)
 }
 func (a *App) writeAuthorizationError(w http.ResponseWriter, r *http.Request, err error, row *RequestLog, start time.Time) {
-	status, message := http.StatusUnauthorized, "authentication rejected"
+	status, message, code := http.StatusUnauthorized, "authentication rejected", ""
 	var failure *authorizationError
 	if errors.As(err, &failure) {
-		status, message = failure.status, failure.message
+		status, message, code = failure.status, failure.message, failure.code
 	}
 	if r.Context().Err() != nil {
 		status = 499
@@ -51,6 +58,9 @@ func (a *App) writeAuthorizationError(w http.ResponseWriter, r *http.Request, er
 	}
 	row.StatusCode = status
 	row.Error = message
+	if code != "" {
+		row.Error = "[" + code + "] " + message
+	}
 	deadline, _ := r.Context().Deadline()
 	connection := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprint(r.Context().Value(http.LocalAddrContextKey))+"|"+r.RemoteAddr)))[:16]
 	cause := err
@@ -75,6 +85,10 @@ func (a *App) writeAuthorizationError(w http.ResponseWriter, r *http.Request, er
 		w.Header().Set("Retry-After", fmt.Sprint(seconds))
 	} else if status == 503 {
 		w.Header().Set("Retry-After", "1")
+	}
+	if code != "" {
+		httpErrCode(w, status, code, message)
+		return
 	}
 	httpErr(w, status, message)
 }

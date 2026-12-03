@@ -123,7 +123,11 @@ func TestAlternativeCredentialsReachSameFunction(t *testing.T) {
 		{"missing", "", "", "", "", 401, 0},
 		{"platform token alone", "Bearer gateway-internal", "", "", "", 401, 0},
 		{"invalid session", "Bearer invalid", "", "", "", 401, 1},
-		{"key in bearer never falls back", "Bearer " + secret, "", "", "", 401, 1},
+		// 0.17.0: a gateway key sent as a bearer token goes to the api_key
+		// method instead of the authorizer.
+		{"key in bearer uses api_key", "Bearer " + secret, "", "", "api_key:" + formatID(key.ID), 200, 0},
+		{"key in bearer and key header", "Bearer " + secret, secret, "", "", 400, 0},
+		{"unknown key in bearer", "Bearer aptv_api_0000000000000000", "", "", "", 401, 0},
 		{"invalid key", "", "invalid", "", "", 401, 0},
 		{"insufficient key scopes", "", unscoped, "", "", 403, 0},
 		{"both credentials", "Bearer session-token", secret, "", "", 400, 0},

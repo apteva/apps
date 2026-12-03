@@ -59,6 +59,9 @@ const (
 	wsCloseMaxDuration       = 4002
 	wsCloseIdleTimeout       = 4003
 	wsCloseCredentialExpired = 4004
+	// 4005: the key's scopes, limits or expiry were changed (0.17.0); the
+	// client may reconnect and is checked against the new values.
+	wsCloseCredentialChanged = 4005
 )
 
 // webSocketConfig is a route's stored WebSocket setting.
@@ -304,6 +307,11 @@ func (a *App) authorizeWebSocket(r *http.Request, api *API, route *APIRoute, tic
 	}
 	if !ok {
 		return authContext{Kind: "api_key"}, authFailure(401, "invalid api key", nil)
+	}
+	// The ticket stands in for the key, so the key's limits apply to the
+	// upgrade itself: stage, client address, method and path (0.17.0).
+	if err := checkKeyLimits(r, api, credential.Limits, r.Method, gatewayPath(r), true); err != nil {
+		return authContext{Kind: "api_key", Subject: "api_key:" + strconv.FormatInt(credential.ID, 10), KeyID: credential.ID}, err
 	}
 	if !keyHasRequiredScopes(credential.Scopes, keyPolicy.RequiredScopes) {
 		return authContext{Kind: "api_key", Subject: "api_key", KeyID: credential.ID}, authFailure(403, "api key lacks a required scope", nil)
@@ -683,6 +691,8 @@ func wsCloseForCause(cause error) (int, string) {
 		return wsCloseCredentialRevoked, "credential revoked"
 	case errors.Is(cause, errStreamCredentialExpired):
 		return wsCloseCredentialExpired, "credential expired"
+	case errors.Is(cause, errStreamCredentialChanged):
+		return wsCloseCredentialChanged, "credential changed"
 	case errors.Is(cause, errStreamConfigChanged):
 		return websocket.CloseServiceRestart, "route configuration changed"
 	case errors.Is(cause, errStreamShutdown):

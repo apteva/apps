@@ -268,7 +268,7 @@ func (a *App) handleGateway(w http.ResponseWriter, r *http.Request) {
 	}
 	logRow := RequestLog{ProjectID: pid, APIID: api.ID, StageID: api.StageID, ConfigurationID: api.ConfigurationID, Hostname: host, Method: r.Method, Path: publicPath, StatusCode: 500, RequestID: newRequestID()}
 	w.Header().Set("X-Request-ID", logRow.RequestID)
-	r = r.Clone(context.WithValue(r.Context(), gatewayRequestIDKey{}, logRow.RequestID))
+	r = r.Clone(context.WithValue(context.WithValue(r.Context(), gatewayRequestIDKey{}, logRow.RequestID), gatewayPathKey{}, publicPath))
 	r.Header.Set("X-Request-ID", logRow.RequestID)
 	defer func() {
 		logRow.DurationMS = time.Since(start).Milliseconds()
@@ -283,6 +283,12 @@ func (a *App) handleGateway(w http.ResponseWriter, r *http.Request) {
 	requestMethod := r.Method
 	preflight := r.Method == http.MethodOptions && strings.TrimSpace(r.Header.Get("Origin")) != "" &&
 		strings.TrimSpace(r.Header.Get("Access-Control-Request-Method")) != ""
+	// The OpenAPI path is answered by the gateway itself when the API (or the
+	// stage's configuration) turned it on; otherwise it is routed as before.
+	if spec := parseOpenAPISettings(api.OpenAPIJSON); spec.enabled() && publicPath == spec.Path {
+		a.serveOpenAPI(w, r, api, spec, preflight, &logRow, start)
+		return
+	}
 	if preflight {
 		requestMethod = strings.ToUpper(strings.TrimSpace(r.Header.Get("Access-Control-Request-Method")))
 	}
@@ -498,6 +504,17 @@ func (a *App) resolvePublicAPI(r *http.Request, pid, host, path string) (*API, s
 	return api, rest, nil
 }
 
+// gatewayPathKey carries the public request path (after the API slug or
+// stage hostname) to the authorizers, for path-based key limits.
+type gatewayPathKey struct{}
+
+func gatewayPath(r *http.Request) string {
+	if p, ok := r.Context().Value(gatewayPathKey{}).(string); ok {
+		return p
+	}
+	return r.URL.Path
+}
+
 type authContext struct {
 	Kind      string     `json:"kind"`
 	Principal *Principal `json:"-"`
@@ -541,6 +558,9 @@ func (a *App) authorizeRequest(r *http.Request, api *API, route *APIRoute) (auth
 		}
 		if !ok {
 			return authContext{Kind: "api_key"}, authFailure(401, "invalid api key", nil)
+		}
+		if err := checkKeyLimits(r, api, credential.Limits, r.Method, gatewayPath(r), true); err != nil {
+			return authContext{Kind: "api_key", Subject: "api_key:" + strconv.FormatInt(credential.ID, 10), KeyID: credential.ID}, err
 		}
 		if !keyHasRequiredScopes(credential.Scopes, policy.RequiredScopes) {
 			return authContext{Kind: "api_key", Subject: "api_key", KeyID: credential.ID}, authFailure(403, "api key lacks a required scope", nil)

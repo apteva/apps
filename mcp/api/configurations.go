@@ -22,7 +22,17 @@ type APIConfiguration struct {
 	AllowHTTP   bool   `json:"allow_http"`
 	CORSJSON    string `json:"cors_json,omitempty"`
 	AuthJSON    string `json:"auth_json,omitempty"`
+	// OpenAPIJSON is the openapi settings snapshot (0.17.0). The document
+	// itself is stored beside it and loaded only when served.
+	OpenAPIJSON string `json:"openapi_json,omitempty"`
 	CreatedAt   string `json:"created_at,omitempty"`
+}
+
+// configurationOpenAPI optionally replaces the openapi settings and
+// document copied into a new configuration. nil fields keep the source's.
+type configurationOpenAPI struct {
+	SettingsJSON *string
+	Document     *string
 }
 
 type APIStage struct {
@@ -55,13 +65,13 @@ func (e *stageRevConflictError) Error() string {
 }
 
 const configurationCols = `id, project_id, api_id, version, name, description,
- allow_http, cors_json, auth_json, created_at`
+ allow_http, cors_json, auth_json, created_at, openapi_json`
 
 func scanConfiguration(row interface{ Scan(dest ...any) error }) (*APIConfiguration, error) {
 	var c APIConfiguration
 	var allow int
 	err := row.Scan(&c.ID, &c.ProjectID, &c.APIID, &c.Version, &c.Name, &c.Description,
-		&allow, &c.CORSJSON, &c.AuthJSON, &c.CreatedAt)
+		&allow, &c.CORSJSON, &c.AuthJSON, &c.CreatedAt, &c.OpenAPIJSON)
 	c.AllowHTTP = allow != 0
 	return &c, err
 }
@@ -120,15 +130,19 @@ func dbGetConfigurationRouteByID(db *sql.DB, pid string, id int64) (*APIRoute, e
 // existing configuration. The source is copied in one transaction so a stage
 // can never observe a partially-created configuration.
 func dbCreateConfiguration(db *sql.DB, pid string, apiID, sourceID int64, name string) (*APIConfiguration, error) {
+	return dbCreateConfigurationWith(db, pid, apiID, sourceID, name, nil)
+}
+
+func dbCreateConfigurationWith(db *sql.DB, pid string, apiID, sourceID int64, name string, openapi *configurationOpenAPI) (*APIConfiguration, error) {
 	tx, err := db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	var apiName, description, corsJSON, authJSON string
+	var apiName, description, corsJSON, authJSON, openapiJSON, openapiDoc string
 	var allow int
-	if err := tx.QueryRow(`SELECT name,description,allow_http,cors_json,auth_json FROM apis WHERE project_id=? AND id=?`, pid, apiID).
-		Scan(&apiName, &description, &allow, &corsJSON, &authJSON); err != nil {
+	if err := tx.QueryRow(`SELECT name,description,allow_http,cors_json,auth_json,openapi_json,openapi_document FROM apis WHERE project_id=? AND id=?`, pid, apiID).
+		Scan(&apiName, &description, &allow, &corsJSON, &authJSON, &openapiJSON, &openapiDoc); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, errors.New("api not found")
 		}
@@ -145,10 +159,19 @@ func dbCreateConfiguration(db *sql.DB, pid string, apiID, sourceID int64, name s
 		if sourceAPI != apiID {
 			return nil, errors.New("configuration belongs to another api")
 		}
-		if err := tx.QueryRow(`SELECT name,description,allow_http,cors_json,auth_json FROM api_configurations WHERE project_id=? AND id=?`, pid, sourceID).
-			Scan(&apiName, &description, &allow, &corsJSON, &authJSON); err != nil {
+		if err := tx.QueryRow(`SELECT name,description,allow_http,cors_json,auth_json,openapi_json,openapi_document FROM api_configurations WHERE project_id=? AND id=?`, pid, sourceID).
+			Scan(&apiName, &description, &allow, &corsJSON, &authJSON, &openapiJSON, &openapiDoc); err != nil {
 			return nil, err
 		}
+	}
+	if openapi != nil && openapi.SettingsJSON != nil {
+		openapiJSON = *openapi.SettingsJSON
+	}
+	if openapi != nil && openapi.Document != nil {
+		openapiDoc = *openapi.Document
+	}
+	if settings := parseOpenAPISettings(openapiJSON); settings.Mode == openAPIModeDocument && strings.TrimSpace(openapiDoc) == "" {
+		return nil, errors.New("openapi mode is document but no openapi_document was given or stored")
 	}
 	var version int64
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(version),0)+1 FROM api_configurations WHERE project_id=? AND api_id=?`, pid, apiID).Scan(&version); err != nil {
@@ -159,18 +182,18 @@ func dbCreateConfiguration(db *sql.DB, pid string, apiID, sourceID int64, name s
 		name = fmt.Sprintf("v%d", version)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := tx.Exec(`INSERT INTO api_configurations(project_id,api_id,version,name,description,allow_http,cors_json,auth_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)`,
-		pid, apiID, version, name, description, allow, defaultJSON(corsJSON), defaultJSON(authJSON), now)
+	res, err := tx.Exec(`INSERT INTO api_configurations(project_id,api_id,version,name,description,allow_http,cors_json,auth_json,created_at,openapi_json,openapi_document) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		pid, apiID, version, name, description, allow, defaultJSON(corsJSON), defaultJSON(authJSON), now, defaultJSON(openapiJSON), openapiDoc)
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
 	if sourceID != 0 {
-		_, err = tx.Exec(`INSERT INTO api_configuration_routes(project_id,api_id,configuration_id,method,path_pattern,target_kind,target_ref,target_path,events_json,auth_json,cors_json,timeout_ms,enabled,priority,created_at,updated_at,target_stage,websocket_json)
- SELECT project_id,api_id,?,method,path_pattern,target_kind,target_ref,target_path,events_json,auth_json,cors_json,timeout_ms,enabled,priority,created_at,updated_at,target_stage,websocket_json FROM api_configuration_routes WHERE project_id=? AND configuration_id=?`, id, pid, sourceID)
+		_, err = tx.Exec(`INSERT INTO api_configuration_routes(project_id,api_id,configuration_id,method,path_pattern,target_kind,target_ref,target_path,events_json,auth_json,cors_json,timeout_ms,enabled,priority,created_at,updated_at,target_stage,websocket_json,openapi_json)
+ SELECT project_id,api_id,?,method,path_pattern,target_kind,target_ref,target_path,events_json,auth_json,cors_json,timeout_ms,enabled,priority,created_at,updated_at,target_stage,websocket_json,openapi_json FROM api_configuration_routes WHERE project_id=? AND configuration_id=?`, id, pid, sourceID)
 	} else {
-		_, err = tx.Exec(`INSERT INTO api_configuration_routes(project_id,api_id,configuration_id,method,path_pattern,target_kind,target_ref,target_path,events_json,auth_json,cors_json,timeout_ms,enabled,priority,created_at,updated_at,target_stage,websocket_json)
- SELECT project_id,api_id,?,method,path_pattern,target_kind,target_ref,target_path,events_json,auth_json,cors_json,timeout_ms,enabled,priority,created_at,updated_at,target_stage,websocket_json FROM api_routes WHERE project_id=? AND api_id=?`, id, pid, apiID)
+		_, err = tx.Exec(`INSERT INTO api_configuration_routes(project_id,api_id,configuration_id,method,path_pattern,target_kind,target_ref,target_path,events_json,auth_json,cors_json,timeout_ms,enabled,priority,created_at,updated_at,target_stage,websocket_json,openapi_json)
+ SELECT project_id,api_id,?,method,path_pattern,target_kind,target_ref,target_path,events_json,auth_json,cors_json,timeout_ms,enabled,priority,created_at,updated_at,target_stage,websocket_json,openapi_json FROM api_routes WHERE project_id=? AND api_id=?`, id, pid, apiID)
 	}
 	if err != nil {
 		return nil, err
@@ -532,6 +555,7 @@ func dbGetPublicStageAPI(db *sql.DB, pid, host string) (*API, error) {
 	}
 	a.StageVarsJSON = string(varsJSON)
 	a.Hostname, a.AllowHTTP, a.CORSJSON, a.AuthJSON = s.Hostname, c.AllowHTTP, c.CORSJSON, c.AuthJSON
+	a.OpenAPIJSON = c.OpenAPIJSON
 	if strings.TrimSpace(s.CORSJSON) != "" {
 		a.CORSJSON = s.CORSJSON
 	}

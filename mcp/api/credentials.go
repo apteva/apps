@@ -17,6 +17,14 @@ var subjectTypePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._:-]{0,63}$`)
 var scopePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
 
 func normalizedCredentialInput(pid string, apiID int64, args map[string]any) (apiKeyInput, error) {
+	return normalizedCredentialInputFrom(pid, apiID, args, nil)
+}
+
+// normalizedCredentialInputFrom builds a key from args, filling the scopes,
+// claims and limits that args leave out from tmpl when one is given. A
+// template's ttl_seconds is applied by the caller after the fingerprint, so
+// an idempotent retry with the same arguments still matches.
+func normalizedCredentialInputFrom(pid string, apiID int64, args map[string]any, tmpl *keyTemplate) (apiKeyInput, error) {
 	in := apiKeyInput{
 		ProjectID:   pid,
 		APIID:       apiID,
@@ -52,16 +60,32 @@ func normalizedCredentialInput(pid string, apiID int64, args map[string]any) (ap
 		}
 		in.ExpiresAt = expires.UTC().Format(time.RFC3339)
 	}
-	claims, err := normalizedCredentialClaims(args["claims"])
+	claimsArg, scopesArg := args["claims"], args["scopes"]
+	limits := keyLimits{}
+	if tmpl != nil {
+		in.TemplateID = tmpl.ID
+		limits = tmpl.Limits
+		if _, ok := args["claims"]; !ok {
+			claimsArg = tmpl.Claims
+		}
+		if _, ok := args["scopes"]; !ok {
+			scopesArg = append([]string(nil), tmpl.Scopes...)
+		}
+	}
+	claims, err := normalizedCredentialClaims(claimsArg)
 	if err != nil {
 		return in, err
 	}
 	in.ClaimsJSON = string(claims)
-	scopes, err := normalizedScopes(args["scopes"])
+	scopes, err := normalizedScopes(scopesArg)
 	if err != nil {
 		return in, err
 	}
 	in.ScopesJSON = string(scopes)
+	if limits, err = normalizeKeyLimitArgs(args, limits); err != nil {
+		return in, err
+	}
+	in.LimitsJSON = limits.json()
 	metadata, err := normalizedMetadata(args["metadata"])
 	if err != nil {
 		return in, err
@@ -72,6 +96,7 @@ func normalizedCredentialInput(pid string, apiID int64, args map[string]any) (ap
 		"subject_id": in.SubjectID, "claims": json.RawMessage(in.ClaimsJSON),
 		"scopes": json.RawMessage(in.ScopesJSON), "expires_at": in.ExpiresAt,
 		"metadata": json.RawMessage(in.MetadataJSON), "external_id": in.ExternalID,
+		"limits": json.RawMessage(in.LimitsJSON), "template_id": in.TemplateID,
 	})
 	sum := sha256.Sum256(fingerprint)
 	in.Fingerprint = hex.EncodeToString(sum[:])

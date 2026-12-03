@@ -35,6 +35,16 @@ func selectAuthMethod(r *http.Request, policy authorizerPolicy) (authorizerPolic
 		// arbitrary bearer credential as internal.
 		bearerPresent = false
 	}
+	// An API key sent as "Authorization: Bearer aptv_api_..." goes to the
+	// route's api_key method (0.17.0); before, any_of sent every bearer token
+	// to the authorizer, which rejected the key.
+	keyFromBearer := false
+	if bearerPresent && validBearer && strings.HasPrefix(fields[1], apiKeyPlaintextPrefix) && policyAcceptsAPIKey(policy) {
+		if keyPresent {
+			return policy, r, authFailure(400, "ambiguous authentication credentials", nil)
+		}
+		keyPresent, bearerPresent, keyFromBearer = true, false, true
+	}
 	if bearerPresent && keyPresent {
 		return policy, r, authFailure(400, "ambiguous authentication credentials", nil)
 	}
@@ -44,7 +54,7 @@ func selectAuthMethod(r *http.Request, policy authorizerPolicy) (authorizerPolic
 	if bearerPresent && !validBearer {
 		return policy, r, authFailure(401, "invalid bearer token", nil)
 	}
-	if keyPresent && strings.TrimSpace(r.Header.Get("X-API-Key")) == "" && strings.TrimSpace(query.Get("api_key")) == "" {
+	if keyPresent && !keyFromBearer && strings.TrimSpace(r.Header.Get("X-API-Key")) == "" && strings.TrimSpace(query.Get("api_key")) == "" {
 		return policy, r, authFailure(401, "invalid api key", nil)
 	}
 	for _, raw := range policy.Methods {
@@ -62,4 +72,12 @@ func selectAuthMethod(r *http.Request, policy authorizerPolicy) (authorizerPolic
 		return method, r, nil
 	}
 	return policy, r, authFailure(500, "invalid authentication configuration", nil)
+}
+
+// apiKeyPlaintextPrefix starts every key this gateway issues.
+const apiKeyPlaintextPrefix = "aptv_api_"
+
+func policyAcceptsAPIKey(policy authorizerPolicy) bool {
+	_, ok := apiKeyPolicyOf(policy)
+	return ok
 }

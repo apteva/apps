@@ -310,6 +310,7 @@ func TestStageVarsMigrationOnExistingDB(t *testing.T) {
 	if _, err := dbRollbackStage(db, testProject, 1, 0, 0); err == nil {
 		t.Fatal("migrated stage has no previous configuration")
 	}
+	applyLaterMigrations(t, db, 7)
 	served, err := dbGetPublicStageAPI(db, testProject, "prod.example")
 	if err != nil || served == nil || served.StageName != "prod" || served.StageVarsJSON != "{}" {
 		t.Fatalf("served = %+v err=%v", served, err)

@@ -3,6 +3,91 @@
 API Gateway exposes project APIs backed by Functions, installed apps, HTTP
 origins, or safe AppBus invalidation streams.
 
+## OpenAPI and restricted keys (0.17.0)
+
+### OpenAPI per API and configuration
+
+`api_update` (and `api_config_create`, as an override) takes an `openapi`
+object:
+
+| Field | Values | Default |
+|---|---|---|
+| `mode` | `off`, `generated`, `document` | `off` |
+| `visibility` | `public`, `authenticated` | `public` |
+| `path` | fixed gateway path | `/openapi.json` |
+| `title`, `description`, `version` | info fields | API name, `config-<id>` or `live` |
+| `base_path` | e.g. `/v1`, appended to the server URL | none |
+
+- `generated` builds an OpenAPI 3.1 document from the enabled routes:
+  `:id` becomes `{id}`, `*` becomes `{path}`, `ANY` expands to the five
+  common methods, and each operation gets its security (API key header,
+  Bearer) and `x-required-scopes`. Routes can carry `summary`,
+  `description`, `tags`, `operation_id`, `deprecated`, `request_schema`
+  and `response_schema` through `api_route_add`.
+- `document` serves an owner-supplied OpenAPI 3.1 document
+  (`openapi_document`, at most 2 MiB, checked for shape only). The owner's
+  `info`, `security` and `x-required-scopes` are kept; the gateway only
+  fills what is missing and reports mismatches as warnings (an operation
+  with no route, a route with no operation, documented scopes that differ
+  from the route's).
+- Settings and document are copied into each configuration, so promoting
+  or rolling back a stage moves the spec with the routes.
+- The document is served at `path` with GET/HEAD only, an `ETag`
+  (304 on `If-None-Match`) and `Cache-Control: max-age=60`. With
+  `visibility: authenticated` any active key of the API can read it (its
+  stage and IP limits apply), or any credential the API's default policy
+  accepts. Requests are logged with target kind `openapi`.
+- `api_openapi_get` returns the rendered document, its URL and warnings
+  for the live API, a `stage_id` or a `configuration_id`.
+
+With `mode: off` (the default) nothing changes: the path is routed as
+before.
+
+### Restricted API keys
+
+`api_key_create` and `api_key_update` take limits, either top level or in
+a `limits` object:
+
+| Limit | Meaning | Refusal (403 `code`) |
+|---|---|---|
+| `allowed_stages` | stage names the key works on; stage-less requests are refused | `stage_not_allowed` |
+| `allowed_cidrs` | client IP ranges; a single IP becomes /32 or /128 | `ip_not_allowed` |
+| `read_only` | GET, HEAD and OPTIONS only | `method_not_allowed` |
+| `allowed_methods` | e.g. `["GET","POST"]` (`ANY` is refused) | `method_not_allowed` |
+| `allowed_routes` | `"METHOD /pattern"` or `"/pattern"`, matched like routes | `route_not_allowed` |
+
+- The client IP is only the address the platform signs
+  (`sdk.ClientIPFromRequest`); forwarded headers are never trusted, and a
+  request with no signed address is refused when `allowed_cidrs` is set.
+- Limits apply to header keys, Bearer keys and WebSocket tickets alike.
+- Error bodies are `{"error": "...", "code": "..."}`; the request log
+  records `[code] message`.
+
+`api_key_update` changes an active key's `name`, `scopes`, `claims`,
+`metadata`, `expires_at` (empty or null removes it), limits or
+`template`. A limit field given replaces only itself; null clears it.
+Every update closes the key's open WebSockets and event streams (close
+code 4005 "credential changed") and drops its unused tickets, so
+connections are checked again against the new values. Pass `actor` to
+record who made the change in the app log.
+
+### Key templates
+
+`api_key_template_save` / `_list` / `_delete` manage named presets per API:
+scopes, claims, limits, `ttl_seconds` and `usage_plan_id`. `api_key_create`
+and `api_key_update` take `template` (name or id): its values are copied
+onto the key, explicit fields in the same call win, and the key keeps the
+template id. Changing or deleting a template never changes existing keys.
+If attaching the template's usage plan fails on create, the key and its
+secret are still returned with `usage_plan_error`.
+
+### API keys as Bearer tokens
+
+On `any_of` policies that accept API keys, `Authorization: Bearer
+aptv_api_...` is now treated as an API key instead of being sent to the
+JWT or authorizer methods. Sending both a Bearer key and `X-API-Key` is a
+400.
+
 ## Function route stages (0.15.0)
 
 A `function` route may set `stage` (via `api_route_add`), the Functions stage

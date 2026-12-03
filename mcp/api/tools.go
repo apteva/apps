@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	sdk "github.com/apteva/app-sdk"
 )
@@ -12,17 +13,19 @@ func (a *App) MCPTools() []sdk.Tool {
 	return []sdk.Tool{
 		{
 			Name:        "api_create",
-			Description: "Create an API and optionally expose a hostname. Args: slug, name?, description?, hostname?, dns_mode? (manual|domains|skipped), allow_http?, cors?, auth?.",
+			Description: "Create an API and optionally expose a hostname. Args: slug, name?, description?, hostname?, dns_mode? (manual|domains|skipped), allow_http?, cors?, auth?, openapi?, openapi_document?.",
 			InputSchema: schemaObject(map[string]any{
-				"project_id":  map[string]any{"type": "string"},
-				"slug":        map[string]any{"type": "string"},
-				"name":        map[string]any{"type": "string"},
-				"description": map[string]any{"type": "string"},
-				"hostname":    map[string]any{"type": "string"},
-				"dns_mode":    map[string]any{"type": "string"},
-				"allow_http":  map[string]any{"type": "boolean"},
-				"cors":        corsPolicySchema(),
-				"auth":        authPolicySchema(),
+				"project_id":       map[string]any{"type": "string"},
+				"slug":             map[string]any{"type": "string"},
+				"name":             map[string]any{"type": "string"},
+				"description":      map[string]any{"type": "string"},
+				"hostname":         map[string]any{"type": "string"},
+				"dns_mode":         map[string]any{"type": "string"},
+				"allow_http":       map[string]any{"type": "boolean"},
+				"cors":             corsPolicySchema(),
+				"auth":             authPolicySchema(),
+				"openapi":          openAPISettingsSchema(),
+				"openapi_document": openAPIDocumentSchema(),
 			}, []string{"slug"}),
 			Handler: a.toolAPICreate,
 		},
@@ -34,18 +37,20 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "api_list", Description: "List APIs in this project.", InputSchema: schemaObject(map[string]any{
 			"project_id": map[string]any{"type": "string"},
 		}, nil), Handler: a.toolAPIList},
-		{Name: "api_update", Description: "Update an API. Args: id or slug plus name?, description?, status?, hostname?, dns_mode?, allow_http?, cors?, auth?.", InputSchema: schemaObject(map[string]any{
-			"project_id":  map[string]any{"type": "string"},
-			"id":          map[string]any{"type": "integer"},
-			"slug":        map[string]any{"type": "string"},
-			"name":        map[string]any{"type": "string"},
-			"description": map[string]any{"type": "string"},
-			"status":      map[string]any{"type": "string"},
-			"hostname":    map[string]any{"type": "string"},
-			"dns_mode":    map[string]any{"type": "string"},
-			"allow_http":  map[string]any{"type": "boolean"},
-			"cors":        corsPolicySchema(),
-			"auth":        authPolicySchema(),
+		{Name: "api_update", Description: "Update an API. Args: id or slug plus name?, description?, status?, hostname?, dns_mode?, allow_http?, cors?, auth?, openapi?, openapi_document?. openapi settings and document are copied into configurations created afterwards; stages serve the copy in their configuration.", InputSchema: schemaObject(map[string]any{
+			"openapi":          openAPISettingsSchema(),
+			"openapi_document": openAPIDocumentSchema(),
+			"project_id":       map[string]any{"type": "string"},
+			"id":               map[string]any{"type": "integer"},
+			"slug":             map[string]any{"type": "string"},
+			"name":             map[string]any{"type": "string"},
+			"description":      map[string]any{"type": "string"},
+			"status":           map[string]any{"type": "string"},
+			"hostname":         map[string]any{"type": "string"},
+			"dns_mode":         map[string]any{"type": "string"},
+			"allow_http":       map[string]any{"type": "boolean"},
+			"cors":             corsPolicySchema(),
+			"auth":             authPolicySchema(),
 		}, nil), Handler: a.toolAPIUpdate},
 		{Name: "api_delete", Description: "Delete an API.", InputSchema: schemaObject(map[string]any{
 			"project_id": map[string]any{"type": "string"},
@@ -70,11 +75,18 @@ func (a *App) MCPTools() []sdk.Tool {
 					"description": "true, or an object with enabled, max_connections_per_key (default 4), max_duration_seconds (default 3600), idle_timeout_seconds (default 300), max_message_bytes (default 4194304), bytes_per_second (one budget for both directions, 0 = unlimited). Gateway close codes: 4001 credential revoked, 4002 max duration, 4003 idle timeout, 4004 credential expired, 1009 message too big, 1012 route changed. Upstream close codes are relayed unchanged.",
 					"oneOf":       []any{map[string]any{"type": "boolean"}, map[string]any{"type": "object"}},
 				},
-				"auth":       authPolicySchema(),
-				"cors":       corsPolicySchema(),
-				"timeout_ms": map[string]any{"type": "integer", "description": "Total upstream budget in milliseconds, including queueing, preparation, execution and response transfer (default 30000, maximum 300000)."},
-				"priority":   map[string]any{"type": "integer"},
-				"enabled":    map[string]any{"type": "boolean"},
+				"auth":            authPolicySchema(),
+				"cors":            corsPolicySchema(),
+				"timeout_ms":      map[string]any{"type": "integer", "description": "Total upstream budget in milliseconds, including queueing, preparation, execution and response transfer (default 30000, maximum 300000)."},
+				"priority":        map[string]any{"type": "integer"},
+				"enabled":         map[string]any{"type": "boolean"},
+				"summary":         map[string]any{"type": "string", "description": "OpenAPI (generated mode): operation summary."},
+				"description":     map[string]any{"type": "string", "description": "OpenAPI (generated mode): operation description."},
+				"tags":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "OpenAPI (generated mode): operation tags."},
+				"operation_id":    map[string]any{"type": "string", "description": "OpenAPI (generated mode): operationId; generated from method and path when empty."},
+				"deprecated":      map[string]any{"type": "boolean"},
+				"request_schema":  map[string]any{"type": "object", "description": "OpenAPI (generated mode): JSON Schema of the JSON request body."},
+				"response_schema": map[string]any{"type": "object", "description": "OpenAPI (generated mode): JSON Schema of the JSON 200 response."},
 			}, []string{"method", "path_pattern", "target_kind", "target_ref"}),
 			Handler: a.toolRouteAdd,
 		},
@@ -100,7 +112,52 @@ func (a *App) MCPTools() []sdk.Tool {
 			"metadata":        map[string]any{"type": "object", "description": "Management metadata; never forwarded to Functions."},
 			"external_id":     map[string]any{"type": "string", "description": "Optional unique external credential identifier within the API."},
 			"idempotency_key": map[string]any{"type": "string", "description": "Optional issuance operation key. Reuse with different arguments is rejected."},
+			"template":        map[string]any{"description": "Optional key template name or id. The key copies the template's scopes, claims, limits, expiry (ttl_seconds) and usage plan; fields given here win. Unknown templates are refused.", "oneOf": []any{map[string]any{"type": "string"}, map[string]any{"type": "integer"}}},
+			"allowed_routes":  keyLimitSchema()["allowed_routes"],
+			"allowed_methods": keyLimitSchema()["allowed_methods"],
+			"allowed_cidrs":   keyLimitSchema()["allowed_cidrs"],
+			"allowed_stages":  keyLimitSchema()["allowed_stages"],
+			"read_only":       keyLimitSchema()["read_only"],
 		}, []string{"name"}), Handler: a.toolKeyCreate},
+		{Name: "api_key_update", Description: "Change an active key: name, scopes, claims, metadata, expires_at (empty removes it), limits, or template (re-copies the template's current values). A limit field given replaces that field; null clears it. The key's open WebSockets and event streams close with code 4005 and its unused tickets are dropped, so they reconnect under the new values. The secret never changes. actor is an optional label recorded in the gateway log.", InputSchema: schemaObject(map[string]any{
+			"project_id":      map[string]any{"type": "string"},
+			"id":              map[string]any{"type": "integer"},
+			"name":            map[string]any{"type": "string"},
+			"scopes":          map[string]any{"type": "array", "maxItems": 64, "uniqueItems": true, "items": map[string]any{"type": "string"}},
+			"claims":          map[string]any{"type": "object"},
+			"metadata":        map[string]any{"type": "object"},
+			"expires_at":      map[string]any{"type": "string", "description": "RFC3339 timestamp, or empty to remove the expiry."},
+			"template":        map[string]any{"oneOf": []any{map[string]any{"type": "string"}, map[string]any{"type": "integer"}}},
+			"actor":           map[string]any{"type": "string", "description": "Who asked for the change; written to the gateway log."},
+			"allowed_routes":  keyLimitSchema()["allowed_routes"],
+			"allowed_methods": keyLimitSchema()["allowed_methods"],
+			"allowed_cidrs":   keyLimitSchema()["allowed_cidrs"],
+			"allowed_stages":  keyLimitSchema()["allowed_stages"],
+			"read_only":       keyLimitSchema()["read_only"],
+		}, []string{"id"}), Handler: a.toolKeyUpdate},
+		{Name: "api_key_template_save", Description: "Create or replace a named key template for an API: scopes, claims, limits, ttl_seconds (default expiry) and usage_plan_id. Changing a template affects keys created from it later, never existing keys.", InputSchema: schemaObject(map[string]any{
+			"project_id":      map[string]any{"type": "string"},
+			"api_id":          map[string]any{"type": "integer"},
+			"api_slug":        map[string]any{"type": "string"},
+			"name":            map[string]any{"type": "string", "description": "Lowercase letters, digits and dashes, unique per API."},
+			"description":     map[string]any{"type": "string"},
+			"scopes":          map[string]any{"type": "array", "maxItems": 64, "uniqueItems": true, "items": map[string]any{"type": "string"}},
+			"claims":          map[string]any{"type": "object"},
+			"ttl_seconds":     map[string]any{"type": "integer", "minimum": 0},
+			"usage_plan_id":   map[string]any{"type": "integer"},
+			"allowed_routes":  keyLimitSchema()["allowed_routes"],
+			"allowed_methods": keyLimitSchema()["allowed_methods"],
+			"allowed_cidrs":   keyLimitSchema()["allowed_cidrs"],
+			"allowed_stages":  keyLimitSchema()["allowed_stages"],
+			"read_only":       keyLimitSchema()["read_only"],
+		}, []string{"name"}), Handler: a.toolKeyTemplateSave},
+		{Name: "api_key_template_list", Description: "List key templates for an API.", InputSchema: schemaObject(map[string]any{
+			"project_id": map[string]any{"type": "string"}, "api_id": map[string]any{"type": "integer"}, "api_slug": map[string]any{"type": "string"},
+		}, nil), Handler: a.toolKeyTemplateList},
+		{Name: "api_key_template_delete", Description: "Delete a key template by name or id. Keys made from it keep their values.", InputSchema: schemaObject(map[string]any{
+			"project_id": map[string]any{"type": "string"}, "api_id": map[string]any{"type": "integer"}, "api_slug": map[string]any{"type": "string"},
+			"template": map[string]any{"oneOf": []any{map[string]any{"type": "string"}, map[string]any{"type": "integer"}}},
+		}, []string{"template"}), Handler: a.toolKeyTemplateDelete},
 		{Name: "api_key_get", Description: "Fetch API key metadata by id. Secrets and hashes are never returned.", InputSchema: schemaObject(map[string]any{
 			"project_id": map[string]any{"type": "string"}, "id": map[string]any{"type": "integer"},
 		}, []string{"id"}), Handler: a.toolKeyGet},
@@ -134,8 +191,9 @@ func (a *App) MCPTools() []sdk.Tool {
 			"limit":      map[string]any{"type": "integer"},
 			"before_id":  map[string]any{"type": "integer", "minimum": 1},
 		}, nil), Handler: a.toolLogs},
-		{Name: "api_config_create", Description: "Create an immutable configuration snapshot of the current API routes and policies.", InputSchema: schemaObject(map[string]any{
+		{Name: "api_config_create", Description: "Create an immutable configuration snapshot of the current API routes and policies, including the API's openapi settings and document. openapi and openapi_document replace those for this snapshot only. Returns openapi_warnings (spec operations without a route, routes without a spec operation, scope mismatches); warnings never block the save.", InputSchema: schemaObject(map[string]any{
 			"project_id": map[string]any{"type": "string"}, "api_id": map[string]any{"type": "integer"}, "api_slug": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"},
+			"openapi": openAPISettingsSchema(), "openapi_document": openAPIDocumentSchema(),
 		}, nil), Handler: a.toolConfigCreate},
 		{Name: "api_config_clone", Description: "Clone an immutable API configuration into a new version.", InputSchema: schemaObject(map[string]any{
 			"project_id": map[string]any{"type": "string"}, "api_id": map[string]any{"type": "integer"}, "api_slug": map[string]any{"type": "string"}, "configuration_id": map[string]any{"type": "integer"}, "name": map[string]any{"type": "string"},
@@ -149,6 +207,10 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "api_stage_get", Description: "Fetch a stage by id.", InputSchema: schemaObject(map[string]any{"project_id": map[string]any{"type": "string"}, "stage_id": map[string]any{"type": "integer"}}, []string{"stage_id"}), Handler: a.toolStageGet},
 		{Name: "api_stage_update", Description: "Update stage metadata, hostname, enabled state, vars, or optional CORS/auth defaults. vars replaces the whole variable map. Pass expected_rev to fail with a conflict if the stage changed since it was read.", InputSchema: schemaObject(map[string]any{"project_id": map[string]any{"type": "string"}, "stage_id": map[string]any{"type": "integer"}, "name": map[string]any{"type": "string"}, "hostname": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "cors": corsPolicySchema(), "auth": authPolicySchema(), "vars": stageVarsSchema(), "expected_rev": expectedRevSchema()}, []string{"stage_id"}), Handler: a.toolStageUpdate},
 		{Name: "api_stage_promote", Description: "Atomically point a stage at an immutable configuration, recording the replaced one as previous_configuration_id.", InputSchema: schemaObject(map[string]any{"project_id": map[string]any{"type": "string"}, "stage_id": map[string]any{"type": "integer"}, "configuration_id": map[string]any{"type": "integer"}, "expected_rev": expectedRevSchema()}, []string{"stage_id", "configuration_id"}), Handler: a.toolStagePromote},
+		{Name: "api_openapi_get", Description: "Render the OpenAPI document as it is served: for a stage (stage_id), a configuration (configuration_id) or the live API. Returns document, warnings, settings and the served url.", InputSchema: schemaObject(map[string]any{
+			"project_id": map[string]any{"type": "string"}, "api_id": map[string]any{"type": "integer"}, "api_slug": map[string]any{"type": "string"},
+			"stage_id": map[string]any{"type": "integer"}, "configuration_id": map[string]any{"type": "integer"},
+		}, nil), Handler: a.toolOpenAPIGet},
 		{Name: "api_stage_rollback", Description: "Roll a stage back to its previous configuration, or to configuration_id when given. Errors when the stage has no previous configuration.", InputSchema: schemaObject(map[string]any{"project_id": map[string]any{"type": "string"}, "stage_id": map[string]any{"type": "integer"}, "configuration_id": map[string]any{"type": "integer", "description": "Optional; defaults to the stage's previous_configuration_id."}, "expected_rev": expectedRevSchema()}, []string{"stage_id"}), Handler: a.toolStageRollback},
 	}
 }
@@ -171,6 +233,13 @@ func (a *App) toolAPICreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	openapiJSON, openapiDoc, setSettings, setDoc, err := openAPIArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	if setSettings && parseOpenAPISettings(openapiJSON).Mode == openAPIModeDocument && openapiDoc == "" {
+		return nil, errors.New("openapi mode document needs openapi_document")
+	}
 	api, err := dbCreateAPI(ctx.AppDB(), apiInput{
 		ProjectID:   pid,
 		Slug:        stringArg(args, "slug", ""),
@@ -184,6 +253,11 @@ func (a *App) toolAPICreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	if setSettings || setDoc {
+		if _, err := ctx.AppDB().Exec(`UPDATE apis SET openapi_json=?, openapi_document=? WHERE project_id=? AND id=?`, defaultJSON(openapiJSON), openapiDoc, pid, api.ID); err != nil {
+			return nil, err
+		}
 	}
 	a.configureExposure(ctx, api)
 	api, _ = dbGetAPIByID(ctx.AppDB(), pid, api.ID)
@@ -248,9 +322,37 @@ func (a *App) toolAPIUpdate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err := validateEffectivePolicies(ctx.AppDB(), &candidate, nil, 0); err != nil {
 		return nil, err
 	}
+	openapiJSON, openapiDoc, setSettings, setDoc, err := openAPIArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	if setSettings || setDoc {
+		finalSettings, finalDoc := api.OpenAPIJSON, ""
+		if setSettings {
+			finalSettings = openapiJSON
+		}
+		if setDoc {
+			finalDoc = openapiDoc
+		} else if finalDoc, err = dbOpenAPIDocument(ctx.AppDB(), api.ProjectID, api.ID, 0); err != nil {
+			return nil, err
+		}
+		if parseOpenAPISettings(finalSettings).Mode == openAPIModeDocument && strings.TrimSpace(finalDoc) == "" {
+			return nil, errors.New("openapi mode document needs an openapi_document")
+		}
+	}
 	updated, err := dbUpdateAPI(ctx.AppDB(), api.ProjectID, api.ID, args)
 	if err != nil {
 		return nil, err
+	}
+	if setSettings {
+		if _, err := ctx.AppDB().Exec(`UPDATE apis SET openapi_json=? WHERE project_id=? AND id=?`, openapiJSON, api.ProjectID, api.ID); err != nil {
+			return nil, err
+		}
+	}
+	if setDoc {
+		if _, err := ctx.AppDB().Exec(`UPDATE apis SET openapi_document=? WHERE project_id=? AND id=?`, openapiDoc, api.ProjectID, api.ID); err != nil {
+			return nil, err
+		}
 	}
 	a.streams.cancelMatching(api.ProjectID, api.ID, 0, 0)
 	if api.Hostname != "" && (updated.Hostname != api.Hostname || updated.Status != "active") {
@@ -315,6 +417,10 @@ func (a *App) toolRouteAdd(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	openapiJSON, err := routeOpenAPIArg(args)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := parseEffectiveCORSPolicy(api.CORSJSON, corsJSON); err != nil {
 		return nil, err
 	}
@@ -374,6 +480,7 @@ func (a *App) toolRouteAdd(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		Enabled:     enabled,
 		Priority:    priority,
 		PrioritySet: true,
+		OpenAPIJSON: openapiJSON,
 	})
 	if err != nil {
 		return nil, err
@@ -439,15 +546,32 @@ func (a *App) toolKeyCreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err != nil || api == nil {
 		return nil, err
 	}
-	in, err := normalizedCredentialInput(api.ProjectID, api.ID, args)
+	tmpl, err := templateArg(ctx.AppDB(), api.ProjectID, api.ID, args)
 	if err != nil {
 		return nil, err
+	}
+	in, err := normalizedCredentialInputFrom(api.ProjectID, api.ID, args, tmpl)
+	if err != nil {
+		return nil, err
+	}
+	if tmpl != nil && tmpl.TTLSeconds > 0 && in.ExpiresAt == "" {
+		in.ExpiresAt = time.Now().Add(time.Duration(tmpl.TTLSeconds) * time.Second).UTC().Format(time.RFC3339)
 	}
 	key, plaintext, created, err := dbCreateAPIKey(ctx.AppDB(), in)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]any{"key": key, "created": created}
+	if created && tmpl != nil && tmpl.UsagePlanID != 0 {
+		// The key exists and its secret is returned below either way; a plan
+		// that disappeared since the template was saved is reported, not fatal.
+		if err := dbAttachUsagePlan(ctx.AppDB(), api.ProjectID, key.ID, tmpl.UsagePlanID); err != nil {
+			out["usage_plan_error"] = err.Error()
+		} else {
+			out["usage_plan_id"] = tmpl.UsagePlanID
+		}
+		a.forgetThrottle(key.ID)
+	}
 	if created {
 		out["secret"] = plaintext
 	}
@@ -579,8 +703,29 @@ func (a *App) toolConfigCreate(ctx *sdk.AppCtx, args map[string]any) (any, error
 	if err != nil || api == nil {
 		return nil, err
 	}
-	c, err := dbCreateConfiguration(ctx.AppDB(), api.ProjectID, api.ID, 0, stringArg(args, "name", ""))
-	return map[string]any{"configuration": c}, err
+	openapiJSON, openapiDoc, setSettings, setDoc, err := openAPIArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	var override *configurationOpenAPI
+	if setSettings || setDoc {
+		override = &configurationOpenAPI{}
+		if setSettings {
+			override.SettingsJSON = &openapiJSON
+		}
+		if setDoc {
+			override.Document = &openapiDoc
+		}
+	}
+	c, err := dbCreateConfigurationWith(ctx.AppDB(), api.ProjectID, api.ID, 0, stringArg(args, "name", ""), override)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"configuration": c}
+	if parseOpenAPISettings(c.OpenAPIJSON).enabled() {
+		out["openapi_warnings"] = a.openAPIWarningsForConfiguration(ctx.AppDB(), api, c)
+	}
+	return out, nil
 }
 
 func (a *App) toolConfigClone(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -777,4 +922,48 @@ func (a *App) resolveAPI(ctx *sdk.AppCtx, args map[string]any) (*API, error) {
 		return api, err
 	}
 	return nil, errors.New("api not found")
+}
+
+// keyLimitSchema describes the per-key limit fields (0.17.0).
+func keyLimitSchema() map[string]any {
+	strs := func(desc string) map[string]any {
+		return map[string]any{"type": []any{"array", "null"}, "maxItems": maxKeyLimitEntries, "items": map[string]any{"type": "string"}, "description": desc}
+	}
+	return map[string]any{
+		"allowed_routes":  strs("Optional. Entries \"METHOD /pattern\" or \"/pattern\" (same pattern syntax as routes: :param, terminal *), matched against the public request path. Others get 403 route_not_allowed."),
+		"allowed_methods": strs("Optional. Methods the key may use. Others get 403 method_not_allowed."),
+		"allowed_cidrs":   strs("Optional. IPv4/IPv6 addresses or CIDRs. Checked against the client address the platform signs for this app; forwarded headers are never trusted. Others, or requests without a signed address, get 403 ip_not_allowed."),
+		"allowed_stages":  strs("Optional. Stage names the key may be used on; requests not served by one of them (including the stage-less API path) get 403 stage_not_allowed."),
+		"read_only":       map[string]any{"type": []any{"boolean", "null"}, "description": "Allows GET, HEAD and OPTIONS only, even if the key's scopes include writes. Others get 403 method_not_allowed."},
+	}
+}
+
+// openAPIArgs reads the optional openapi settings and document arguments.
+func openAPIArgs(args map[string]any) (settings, document string, setSettings, setDocument bool, err error) {
+	if v, ok := args["openapi"]; ok {
+		if settings, err = normalizeOpenAPISettings(v); err != nil {
+			return
+		}
+		setSettings = true
+	}
+	if v, ok := args["openapi_document"]; ok {
+		if document, err = normalizeOpenAPIDocument(v); err != nil {
+			return
+		}
+		setDocument = true
+	}
+	return
+}
+
+func openAPISettingsSchema() map[string]any {
+	return map[string]any{"type": []any{"object", "null"}, "description": "OpenAPI per API (0.17.0): {mode: off|generated|document, visibility: public|authenticated, path (default /openapi.json), base_path (e.g. /v1, appended to the server URL), title, description, version}. generated builds paths from routes and their summary/tags/request_schema/response_schema; document serves openapi_document. Either way the gateway fills servers, security schemes and, where an operation has none, its route's security and x-required-scopes.",
+		"properties": map[string]any{
+			"mode": map[string]any{"type": "string", "enum": []any{"off", "generated", "document"}}, "visibility": map[string]any{"type": "string", "enum": []any{"public", "authenticated"}},
+			"path": map[string]any{"type": "string"}, "base_path": map[string]any{"type": "string"}, "title": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "version": map[string]any{"type": "string"},
+		}}
+}
+
+func openAPIDocumentSchema() map[string]any {
+	return map[string]any{"description": "An OpenAPI 3.1 document (object or JSON string, at most 2 MiB) for mode document. Paths are relative to base_path. Empty or null removes it.",
+		"oneOf": []any{map[string]any{"type": "object"}, map[string]any{"type": "string"}, map[string]any{"type": "null"}}}
 }
