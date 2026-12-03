@@ -130,6 +130,8 @@ A database can run in an engine component: a separate process that the platform 
 
 `db_backup` copies the project's databases, or one database, while they stay in use; `db_backups_list` and `db_backup_delete` manage the copies, and `backup_schedule` takes a daily backup. See [docs/backups.md](docs/backups.md) for the layout, settings and restore steps.
 
+`db_collection_stats` reports each collection's record count and estimated size (a 50-record sample times the count) and the database's size on disk. `db_slow_queries_list` keeps the last 300 reads and record writes slower than `slow_query_ms` (default 500) per project, with the filter's fields and operators but never its values, and whether an index was used; `db_slow_queries_clear` empties it. `db_settings_describe` shows the app's effective configuration. The dashboard page shows all of these under Overview, Performance and Settings.
+
 ## Computed collections
 
 On AptevaDB, use `db_collection_create` with a `computedCollection` definition
