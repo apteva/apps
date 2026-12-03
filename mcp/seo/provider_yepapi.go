@@ -214,10 +214,10 @@ func (p *yepAPIProvider) RefreshKeyword(ctx *sdk.AppCtx, k *Keyword, loc *SEOLoc
 	featuresJSON, _ := json.Marshal(item.SERPFeatures)
 	res, err := tx.Exec(
 		`INSERT INTO keyword_metrics
-		   (keyword_id, location_id, provider, ts, volume, difficulty, cpc_usd,
+		   (term_id, location_id, provider, ts, volume, difficulty, cpc_usd,
 		    intent_json, serp_features_json, raw_json)
 		 VALUES (?, ?, 'yepapi', ?, ?, ?, ?, ?, ?, ?)`,
-		k.ID, loc.ID, now, item.effectiveVolume(), item.Difficulty, item.CPC,
+		k.TermID, loc.ID, now, item.effectiveVolume(), item.Difficulty, item.CPC,
 		string(intentJSON), string(featuresJSON), string(rawResponse))
 	if err != nil {
 		return nil, fmt.Errorf("insert yepapi keyword_metrics: %w", err)
@@ -231,11 +231,11 @@ func (p *yepAPIProvider) RefreshKeyword(ctx *sdk.AppCtx, k *Keyword, loc *SEOLoc
 		}
 		if _, err := tx.Exec(
 			`INSERT INTO keyword_volume_history
-			   (keyword_id, location_id, provider, year, month, volume)
+			   (term_id, location_id, provider, year, month, volume)
 			 VALUES (?, ?, 'yepapi', ?, ?, ?)
-			 ON CONFLICT(keyword_id, location_id, provider, year, month)
+			 ON CONFLICT(term_id, location_id, provider, year, month)
 			 DO UPDATE SET volume = excluded.volume`,
-			k.ID, loc.ID, year, month, trend.Volume); err != nil {
+			k.TermID, loc.ID, year, month, trend.Volume); err != nil {
 			return nil, fmt.Errorf("upsert yepapi volume history (%s): %w", trend.Month, err)
 		}
 		historyRows++
@@ -312,10 +312,10 @@ func (p *yepAPIProvider) RefreshDomain(ctx *sdk.AppCtx, d *Domain, loc *SEOLocat
 	now := time.Now().Unix()
 	res, err := ctx.AppDB().Exec(
 		`INSERT INTO domain_metrics
-		   (domain_id, location_id, provider, ts, country_iso, organic_traffic,
+		   (host_id, location_id, provider, ts, country_iso, organic_traffic,
 		    organic_keywords, backlinks_count, referring_domains_count, raw_json)
 		 VALUES (?, ?, 'yepapi', ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, loc.ID, now, loc.CountryISO, overview.OrganicTraffic, overview.OrganicKeywords,
+		d.HostID, loc.ID, now, loc.CountryISO, overview.OrganicTraffic, overview.OrganicKeywords,
 		overview.Backlinks, overview.ReferringDomains, string(overviewEnvelope))
 	if err != nil {
 		return nil, fmt.Errorf("insert yepapi domain_metrics: %w", err)
@@ -353,10 +353,11 @@ func persistYepRankedKeywords(db *sql.DB, d *Domain, loc *SEOLocation, rows []ye
 		return rankedKeywordRefreshSummary{}, err
 	}
 	defer tx.Rollback()
-	if err := replaceRankingObservation(tx, d.ID, loc.ID, "yepapi", "desktop", observedDate, now); err != nil {
+	if err := replaceRankingObservation(tx, d.HostID, loc.ID, "yepapi", "desktop", observedDate, now); err != nil {
 		return rankedKeywordRefreshSummary{}, err
 	}
 	summary := rankedKeywordRefreshSummary{}
+	var termIDs []int64
 	for _, item := range rows {
 		keywordText := normaliseKeyword(item.Keyword)
 		rankURL := strings.TrimSpace(item.URL)
@@ -367,14 +368,12 @@ func persistYepRankedKeywords(db *sql.DB, d *Domain, loc *SEOLocation, rows []ye
 		if volume == nil {
 			volume = item.Volume
 		}
-		keywordID, created, err := upsertRankedKeyword(tx, "yepapi", "google", d.ProjectID, keywordText, loc, volume, item.Difficulty, item.CPC, item)
+		termID, err := upsertRankedTerm(tx, "yepapi", "google", keywordText, loc, d.privateScope, volume, item.Difficulty, item.CPC, item)
 		if err != nil {
 			return rankedKeywordRefreshSummary{}, err
 		}
-		if created {
-			summary.KeywordRows++
-		}
-		if created, err := upsertPageForRankURL(tx, d.ID, rankURL, item.Title); err != nil {
+		termIDs = append(termIDs, termID)
+		if created, err := upsertPageForRankURL(tx, d.HostID, rankURL, item.Title); err != nil {
 			return rankedKeywordRefreshSummary{}, err
 		} else if created {
 			summary.PageRows++
@@ -382,20 +381,23 @@ func persistYepRankedKeywords(db *sql.DB, d *Domain, loc *SEOLocation, rows []ye
 		raw, _ := json.Marshal(item)
 		if _, err := tx.Exec(
 			`INSERT INTO rankings
-			   (domain_id, keyword_id, location_id, provider, ts, observed_date, rank, rank_url, device, serp_features_json)
+			   (host_id, term_id, location_id, provider, ts, observed_date, rank, rank_url, device, serp_features_json)
 			 VALUES (?, ?, ?, 'yepapi', ?, ?, ?, ?, 'desktop', ?)
-			 ON CONFLICT(domain_id, keyword_id, location_id, provider, rank_url, device, observed_date)
+			 ON CONFLICT(host_id, term_id, location_id, provider, rank_url, device, observed_date)
 			 DO UPDATE SET ts = excluded.ts, rank = excluded.rank, serp_features_json = excluded.serp_features_json`,
-			d.ID, keywordID, loc.ID, now, observedDate, item.Position, rankURL, string(raw)); err != nil {
+			d.HostID, termID, loc.ID, now, observedDate, item.Position, rankURL, string(raw)); err != nil {
 			return rankedKeywordRefreshSummary{}, fmt.Errorf("upsert yepapi ranking for %q: %w", keywordText, err)
 		}
 		summary.RankingRows++
 	}
 	if _, err := tx.Exec(
 		`UPDATE ranking_observations SET result_count = ?, ts = ?
-		  WHERE domain_id = ? AND location_id = ? AND provider = 'yepapi'
+		  WHERE host_id = ? AND location_id = ? AND provider = 'yepapi'
 		    AND device = 'desktop' AND observed_date = ?`,
-		summary.RankingRows, now, d.ID, loc.ID, observedDate); err != nil {
+		summary.RankingRows, now, d.HostID, loc.ID, observedDate); err != nil {
+		return rankedKeywordRefreshSummary{}, err
+	}
+	if err := refreshTermLibraryMetrics(tx, termIDs...); err != nil {
 		return rankedKeywordRefreshSummary{}, err
 	}
 	if len(rows) == 0 {
@@ -474,12 +476,12 @@ func (p *yepAPIProvider) RefreshBacklinks(ctx *sdk.AppCtx, d *Domain) (any, erro
 		raw, _ := json.Marshal(item)
 		_, err := tx.Exec(
 			`INSERT INTO backlinks
-			   (domain_id, provider, source_url, dest_url, anchor, is_dofollow, is_nofollow,
+			   (host_id, provider, source_url, dest_url, anchor, is_dofollow, is_nofollow,
 			    source_authority, first_seen, last_seen, is_lost, raw_json)
 			 VALUES (?, 'yepapi', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(domain_id, provider, source_url, dest_url, anchor)
+			 ON CONFLICT(host_id, provider, source_url, dest_url, anchor)
 			 DO UPDATE SET last_seen = excluded.last_seen, is_lost = excluded.is_lost, raw_json = excluded.raw_json`,
-			d.ID, sourceURL, destURL, anchor, boolToInt(dofollow), boolToInt(!dofollow),
+			d.HostID, sourceURL, destURL, anchor, boolToInt(dofollow), boolToInt(!dofollow),
 			authority, parseDfsTime(item.FirstSeen), parseDfsTime(item.LastSeen),
 			boolToInt(strings.EqualFold(item.Status, "lost")), string(raw))
 		if err != nil {

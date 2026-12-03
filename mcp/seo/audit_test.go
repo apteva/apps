@@ -17,14 +17,15 @@ func TestAuditEmptySERPDoesNotReviveLegacyRankings(t *testing.T) {
 	keyword, _ := insertKeywordRecord(db, "p", "google", "seo", loc, "US", "en")
 	domain, _ := upsertDomainRecord(db, "p", "example.com", "", loc)
 	for _, q := range []string{
-		fmt.Sprintf(`INSERT INTO rankings (domain_id, keyword_id, location_id, provider, ts, observed_date, rank, rank_url, device) VALUES (%d,%d,%d,'dataforseo',100,'2026-07-01',3,'https://example.com','desktop')`, domain, keyword, loc),
-		fmt.Sprintf(`INSERT INTO ranking_observations (domain_id, location_id, provider, device, ts, observed_date, result_count) VALUES (%d,%d,'dataforseo','desktop',100,'2026-07-01',1)`, domain, loc),
+		fmt.Sprintf(`INSERT INTO rankings (host_id, term_id, location_id, provider, ts, observed_date, rank, rank_url, device) VALUES (%d,%d,%d,'dataforseo',100,'2026-07-01',3,'https://example.com','desktop')`, hostIDForDomain(t, db, domain), termIDForKeyword(t, db, keyword), loc),
+		fmt.Sprintf(`INSERT INTO ranking_observations (host_id, location_id, provider, device, ts, observed_date, result_count) VALUES (%d,%d,'dataforseo','desktop',100,'2026-07-01',1)`, hostIDForDomain(t, db, domain), loc),
 	} {
 		if _, err := db.Exec(q); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_, _, err := persistSERPSnapshot(db, "p", "google", &keyword, "seo", loc, "dataforseo", 20, &providerSERPResponse{ResultRaw: json.RawMessage(`{"items":[]}`), Raw: json.RawMessage(`{}`)})
+	termID := termIDForKeyword(t, db, keyword)
+	_, _, err := persistSERPSnapshot(db, &termID, "google", "seo", loc, "dataforseo", "desktop", 20, &providerSERPResponse{ResultRaw: json.RawMessage(`{"items":[]}`), Raw: json.RawMessage(`{}`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,8 +39,9 @@ func TestAuditAllProvidersKeepsLatestOfEach(t *testing.T) {
 	db := newRankTrackingTestDB(t)
 	loc := insertTestLocation(t, db, "google", 2840)
 	keyword, _ := insertKeywordRecord(db, "p", "google", "seo", loc, "US", "en")
+	termID := termIDForKeyword(t, db, keyword)
 	for _, provider := range []string{"dataforseo", "yepapi", "yepapi"} {
-		_, _, err := persistSERPSnapshot(db, "p", "google", &keyword, "seo", loc, provider, 20, &providerSERPResponse{ResultRaw: json.RawMessage(`{"items":[{"type":"organic","rank_absolute":1,"url":"https://example.com"}]}`), Raw: json.RawMessage(`{}`)})
+		_, _, err := persistSERPSnapshot(db, &termID, "google", "seo", loc, provider, "desktop", 20, &providerSERPResponse{ResultRaw: json.RawMessage(`{"items":[{"type":"organic","rank_absolute":1,"url":"https://example.com"}]}`), Raw: json.RawMessage(`{}`)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -59,8 +61,12 @@ func TestAuditFailedPaidJobStillConsumesBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 8, 12, 12, 0, 0, 0, time.UTC)
-	_, err := db.Exec(`INSERT INTO serp_refresh_jobs (project_id,keyword_id,location_id,provider,depth,observed_date,status,provider_task_id,actual_cost_usd,submitted_at) VALUES ('p',?,?,'dataforseo',20,'2026-08-11','failed','paid-task',5,?)`, keyword, loc, now.Add(-24*time.Hour).Unix())
+	res, err := db.Exec(`INSERT INTO serp_refresh_jobs (created_by_project_id,term_id,location_id,provider,depth,observed_date,status,provider_task_id,actual_cost_usd,submitted_at) VALUES ('p',?,?,'dataforseo',20,'2026-08-11','failed','paid-task',5,?)`, termIDForKeyword(t, db, keyword), loc, now.Add(-24*time.Hour).Unix())
 	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, _ := res.LastInsertId()
+	if _, err := db.Exec(`INSERT INTO serp_refresh_job_projects (job_id, project_id, role, charged_usd, created_at) VALUES (?, 'p', 'payer', 5, 0)`, jobID); err != nil {
 		t.Fatal(err)
 	}
 	if err := createDueRefreshJobs(db, "p", rankTrackingSettings{MonthlyBudgetUSD: 5}, now); err != nil {
@@ -115,17 +121,21 @@ func BenchmarkAuditBacklinkMovement(b *testing.B) {
 	// Use the same migrated SQLite fixture as the behavior tests.
 	db := newSEOTestDB(b, "migrations/001_init.sql", "migrations/010_backlink_summary_index.sql")
 	defer db.Close()
-	if _, err := db.Exec(`INSERT INTO domains (project_id,host) VALUES ('p','example.com');
- WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<100000)
- INSERT INTO backlinks (domain_id,provider,source_url,dest_url,first_seen,last_seen,is_lost)
- SELECT 1,'dataforseo','https://source/'||x,'https://example.com',1780000000+x*60,1780000000+x*60,x%2 FROM n`); err != nil {
+	domainID, err := upsertDomainRecord(db, "p", "example.com", "", nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	hostID := hostIDForDomain(b, db, domainID)
+	if _, err := db.Exec(`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<100000)
+ INSERT INTO backlinks (host_id,provider,source_url,dest_url,first_seen,last_seen,is_lost)
+ SELECT ?,'dataforseo','https://source/'||x,'https://example.com',1780000000+x*60,1780000000+x*60,x%2 FROM n`, hostID); err != nil {
 		b.Fatal(err)
 	}
 	now := time.Date(2026, 8, 12, 12, 0, 0, 0, time.UTC)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := cachedBacklinkMovement(db, 1, "dataforseo", 90, now); err != nil {
+		if _, err := cachedBacklinkMovement(db, domainID, hostID, "dataforseo", 90, now); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -165,11 +175,11 @@ func TestAuditMetricPreflightLeavesNoJobs(t *testing.T) {
 
 func TestAuditBacklinkBucketsMatchIndividualLinks(t *testing.T) {
 	db := newRankTrackingTestDB(t)
-	applySEOMigration(t, db, "migrations/010_backlink_summary_index.sql")
 	domain, err := upsertDomainRecord(db, "p", "example.com", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	hostID := hostIDForDomain(t, db, domain)
 	now := time.Date(2026, 8, 12, 23, 0, 0, 0, time.UTC)
 	from := time.Date(2026, 8, 3, 0, 0, 0, 0, time.UTC).Unix()
 	end := time.Date(2026, 8, 13, 0, 0, 0, 0, time.UTC).Unix()
@@ -197,7 +207,7 @@ func TestAuditBacklinkBucketsMatchIndividualLinks(t *testing.T) {
 			first = 0
 		}
 		isLost := int64(i % 2)
-		if _, err := tx.Exec(`INSERT INTO backlinks (domain_id,provider,source_url,dest_url,first_seen,last_seen,is_lost) VALUES (?,'dataforseo',?,'https://example.com',?,?,?)`, domain, fmt.Sprintf("https://source/%d", i), firstArg, lastArg, isLost); err != nil {
+		if _, err := tx.Exec(`INSERT INTO backlinks (host_id,provider,source_url,dest_url,first_seen,last_seen,is_lost) VALUES (?,'dataforseo',?,'https://example.com',?,?,?)`, hostID, fmt.Sprintf("https://source/%d", i), firstArg, lastArg, isLost); err != nil {
 			t.Fatal(err)
 		}
 		if isLost == 0 {
@@ -221,7 +231,7 @@ func TestAuditBacklinkBucketsMatchIndividualLinks(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	got, err := cachedBacklinkMovement(db, domain, "dataforseo", 10, now)
+	got, err := cachedBacklinkMovement(db, domain, hostID, "dataforseo", 10, now)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -39,8 +39,8 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: seo
 display_name: SEO
-version: 0.7.2
-description: Generic SEO research workbench — locale-aware domains, keywords, rankings, backlinks behind one pluggable provider integration.
+version: 0.8.0
+description: Generic SEO research workbench — locale-aware domains, keywords, rankings, backlinks behind one pluggable provider integration. A global install shares market data and a keyword library across projects.
 author: Apteva
 scopes: [project, global]
 requires:
@@ -67,8 +67,8 @@ provides:
     - { name: entities_list, description: "List tracked search entities. Args: search_engine?, entity_type?, limit?." }
     - { name: entities_get, description: "Read one tracked search entity. Args: id." }
     - { name: entities_remove, description: "Remove one tracked search entity. Args: id." }
-    - { name: serp_search, description: "Run a paid provider SERP search and cache ranked results. Args: search_engine? (google default or youtube), keyword or keyword_id, location_id or country_iso+language_code, depth?. YouTube stores video results only." }
-    - { name: keyword_ideas, description: "Find keyword/content ideas. Args: search_engine? (google default or youtube), seed_keywords or keywords, location_id or country_iso+language_code, limit?, refresh?." }
+    - { name: serp_search, description: "Run a provider SERP search, or reuse a shared result from the last 24 hours at no charge. Args: search_engine? (google default or youtube), keyword or keyword_id, location_id or country_iso+language_code, depth?, force?, max_age_hours?. YouTube stores video results only." }
+    - { name: keyword_ideas, description: "Find keyword/content ideas; shared results from the last 30 days are reused at no charge. Args: search_engine? (google default or youtube), seed_keywords or keywords, location_id or country_iso+language_code, limit?, refresh?, force?, max_age_hours?." }
     - { name: rankings_for_entity, description: "List cached ranking rows for a generic search entity. Args: entity_id, since?, limit?." }
     - { name: rankings_for_keywords, description: "List cached SERP rankings for multiple keywords. Args: keyword_ids, since?, limit?, history?." }
     - { name: rank_trackers_list, description: "List automatic rank trackers, refresh frequency, and status. Args: keyword_id?." }
@@ -78,11 +78,16 @@ provides:
     - { name: domains_add,    description: "Add a domain (hostname) to track; accepts location_id or country_iso+language_code for the default locale." }
     - { name: domains_list,   description: "List tracked domains in this scope." }
     - { name: domains_get,    description: "Read one domain plus latest metrics." }
-    - { name: domains_remove, description: "Remove a domain (cascades to children)." }
+    - { name: domains_remove, description: "Remove a domain from this project. Shared market data stays for other projects." }
     - { name: keywords_add,    description: "Add a keyword to track; requires location_id or country_iso+language_code." }
     - { name: keywords_list,   description: "List keywords in this scope. Args: search_engine?, country_iso?, limit?." }
     - { name: keywords_get,    description: "Read one keyword plus latest metrics." }
-    - { name: keywords_remove, description: "Remove a keyword (cascades to children)." }
+    - { name: keywords_remove, description: "Remove a keyword from this project. Shared metrics and SERPs stay for other projects." }
+    - { name: keyword_library_search, description: "Search the shared keyword library: every keyword any project has seen, with the latest volume, difficulty and CPC. Free; no provider call." }
+    - { name: keywords_add_from_library, description: "Add library keywords to this project by term_ids. Free; reuses existing metrics." }
+    - { name: domain_library_search, description: "Search the shared domain library with the latest cached metrics. Free; no provider call." }
+    - { name: spend_summary, description: "This month's provider calls, cache hits and charged amounts for this project." }
+    - { name: library_settings, description: "Read or set whether this project's new discoveries are shared to the library (share_to_library, default true)." }
     - { name: rankings_for_domain,    description: "Cached current rankings for a domain; pass history=true for daily observations." }
     - { name: rankings_for_keyword,   description: "Cached SERP rankings for a keyword with one uniform Google/YouTube result shape." }
     - { name: backlinks_list,         description: "Cached backlinks pointing at a domain." }
@@ -138,6 +143,18 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		        last_error = 'refresh interrupted by app restart; resume to continue missing fields',
 		        updated_at = ?
 		  WHERE status = 'running'`, time.Now().Unix())
+	// Shared fetches in flight died with the process; waiting callers would
+	// otherwise hold off until the stale timeout.
+	_, _ = ctx.AppDB().Exec(`UPDATE seo_fetches SET status = 'failed', completed_at = ?,
+		last_error = 'interrupted by app restart' WHERE status = 'running'`, time.Now().Unix())
+	go func() {
+		for {
+			if err := cleanupSharedData(ctx.AppDB(), time.Now()); err != nil {
+				ctx.Logger().Warn("seo shared data cleanup failed", "err", err)
+			}
+			time.Sleep(24 * time.Hour)
+		}
+	}()
 	ctx.Logger().Info("seo mounted")
 	return nil
 }
@@ -171,6 +188,8 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/locations", Handler: a.handleLocationsList},
 		{Pattern: "/locations/sync", Handler: a.handleLocationsSync},
 		{Pattern: "/providers", Handler: a.handleProvidersList},
+		{Pattern: "/library/settings", Handler: a.handleLibrarySettings},
+		{Pattern: "/spend", Handler: a.handleSpend},
 		{Pattern: "/tools/call", Handler: a.handleToolsCall},
 	}
 }
@@ -218,7 +237,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "integer"}}, []string{"id"}),
 			Handler:     a.toolEntitiesRemove},
 		{Name: "serp_search",
-			Description: "Run a paid provider SERP search and cache ranked results. Args: provider? (default binding), search_engine? (google default or youtube), keyword or keyword_id, location_id or country_iso+language_code, depth?. YouTube stores video results only.",
+			Description: "Run a provider SERP search and cache ranked results. A shared result for the same keyword, location, device and depth from the last 24 hours is reused at no charge (cache_hit=true, charged=false). Args: provider? (default binding), search_engine? (google default or youtube), keyword or keyword_id, location_id or country_iso+language_code, depth?, force? (always fetch new data), max_age_hours?. YouTube stores video results only.",
 			InputSchema: schemaObject(map[string]any{
 				"provider":      map[string]any{"type": "string", "enum": []string{"dataforseo", "yepapi"}},
 				"search_engine": map[string]any{"type": "string"},
@@ -229,10 +248,12 @@ func (a *App) MCPTools() []sdk.Tool {
 				"language_code": map[string]any{"type": "string"},
 				"depth":         map[string]any{"type": "integer"},
 				"device":        map[string]any{"type": "string"},
+				"force":         map[string]any{"type": "boolean"},
+				"max_age_hours": map[string]any{"type": "number"},
 			}, nil),
 			Handler: a.toolSERPSearch},
 		{Name: "keyword_ideas",
-			Description: "Find keyword/content ideas. Google calls the selected provider; YouTube derives ideas from cached or freshly fetched YouTube SERPs. Args: provider? (default binding), search_engine?, seed_keywords or keywords, location_id or country_iso+language_code, limit?, refresh?.",
+			Description: "Find keyword/content ideas. Google calls the selected provider, reusing a shared result for the same seeds from the last 30 days at no charge; YouTube derives ideas from cached or freshly fetched YouTube SERPs. Args: provider? (default binding), search_engine?, seed_keywords or keywords, location_id or country_iso+language_code, limit?, refresh?, force? (always fetch new data), max_age_hours?.",
 			InputSchema: schemaObject(map[string]any{
 				"provider":      map[string]any{"type": "string", "enum": []string{"dataforseo", "yepapi"}},
 				"search_engine": map[string]any{"type": "string"},
@@ -243,6 +264,8 @@ func (a *App) MCPTools() []sdk.Tool {
 				"language_code": map[string]any{"type": "string"},
 				"limit":         map[string]any{"type": "integer"},
 				"refresh":       map[string]any{"type": "boolean"},
+				"force":         map[string]any{"type": "boolean"},
+				"max_age_hours": map[string]any{"type": "number"},
 			}, nil),
 			Handler: a.toolKeywordIdeas},
 		{Name: "rankings_for_entity",
@@ -309,7 +332,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			}, []string{"id"}),
 			Handler: a.toolDomainsGet},
 		{Name: "domains_remove",
-			Description: "Remove a domain. Cascades to its pages, metrics, rankings, and backlinks. Args: id.",
+			Description: "Remove a domain from this project, with its trackers. Shared metrics, rankings, pages and backlinks stay in the library for other projects. Args: id.",
 			InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "integer"}}, []string{"id"}),
 			Handler:     a.toolDomainsRemove},
 
@@ -342,9 +365,55 @@ func (a *App) MCPTools() []sdk.Tool {
 			}, []string{"id"}),
 			Handler: a.toolKeywordsGet},
 		{Name: "keywords_remove",
-			Description: "Remove a keyword. Cascades to its metrics, volume history, and rankings. Args: id.",
+			Description: "Remove a keyword from this project, with its trackers. Shared metrics, volume history and SERPs stay in the library for other projects. Args: id.",
 			InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "integer"}}, []string{"id"}),
 			Handler:     a.toolKeywordsRemove},
+
+		// ── shared library (v0.8) ───────────────────────────────
+		{Name: "keyword_library_search",
+			Description: "Search the shared keyword library: every keyword any project in this install has added, researched or seen ranking, with the latest volume, difficulty and CPC. Free; makes no provider call. Projects that turned sharing off only see their own private terms plus shared ones. Args: query?, search_engine?, location_id?, country_iso?, language_code?, min_volume?, max_difficulty?, has_metrics?, not_in_project?, sort? (volume default, difficulty, cpc, last_seen, keyword), limit? (default 50, max 500), offset?.",
+			InputSchema: schemaObject(map[string]any{
+				"query":          map[string]any{"type": "string"},
+				"search_engine":  map[string]any{"type": "string"},
+				"location_id":    map[string]any{"type": "integer"},
+				"country_iso":    map[string]any{"type": "string"},
+				"language_code":  map[string]any{"type": "string"},
+				"min_volume":     map[string]any{"type": "integer"},
+				"max_difficulty": map[string]any{"type": "integer"},
+				"has_metrics":    map[string]any{"type": "boolean"},
+				"not_in_project": map[string]any{"type": "boolean"},
+				"sort":           map[string]any{"type": "string", "enum": []string{"volume", "difficulty", "cpc", "last_seen", "keyword"}},
+				"limit":          map[string]any{"type": "integer"},
+				"offset":         map[string]any{"type": "integer"},
+			}, nil),
+			Handler: a.toolKeywordLibrarySearch},
+		{Name: "keywords_add_from_library",
+			Description: "Add keywords from the shared library to this project by term id (from keyword_library_search). Free; the project sees the existing metrics at once. Terms already in the project are returned unchanged. Args: term_ids.",
+			InputSchema: schemaObject(map[string]any{
+				"term_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+			}, []string{"term_ids"}),
+			Handler: a.toolKeywordsAddFromLibrary},
+		{Name: "domain_library_search",
+			Description: "Search the shared domain library: every host any project has tracked, with the latest cached traffic and backlink metrics. Free; makes no provider call. Args: query?, has_metrics?, not_in_project?, sort?, limit?, offset?.",
+			InputSchema: schemaObject(map[string]any{
+				"query":          map[string]any{"type": "string"},
+				"has_metrics":    map[string]any{"type": "boolean"},
+				"not_in_project": map[string]any{"type": "boolean"},
+				"sort":           map[string]any{"type": "string"},
+				"limit":          map[string]any{"type": "integer"},
+				"offset":         map[string]any{"type": "integer"},
+			}, nil),
+			Handler: a.toolDomainLibrarySearch},
+		{Name: "spend_summary",
+			Description: "This month's SEO provider usage for this project: provider calls it paid for, cache hits it got free, and charged dollars where the provider reports a price. The project that starts a fetch pays; reusing shared data is free. Args: none.",
+			InputSchema: schemaObject(map[string]any{}, nil),
+			Handler:     a.toolSpendSummary},
+		{Name: "library_settings",
+			Description: "Read or change whether this project's new keyword and domain discoveries go to the shared library. Sharing is on by default. Turning it off keeps future discoveries private; data already shared stays shared. Args: share_to_library? (omit to read).",
+			InputSchema: schemaObject(map[string]any{
+				"share_to_library": map[string]any{"type": "boolean"},
+			}, nil),
+			Handler: a.toolLibrarySettings},
 
 		// ── read-only views (v0.2) ──────────────────────────────
 		{Name: "rankings_for_domain",
@@ -424,15 +493,20 @@ func (a *App) MCPTools() []sdk.Tool {
 type Domain struct {
 	ID                int64  `json:"id"`
 	ProjectID         string `json:"project_id"`
+	HostID            int64  `json:"host_id"`
 	Host              string `json:"host"`
 	Label             string `json:"label,omitempty"`
 	DefaultLocationID *int64 `json:"default_location_id,omitempty"`
 	CreatedAt         string `json:"created_at"`
+	// privateScope is the project id when the project keeps its discoveries
+	// out of the shared library; providers stamp it on new terms and hosts.
+	privateScope string
 }
 
 type Keyword struct {
 	ID           int64  `json:"id"`
 	ProjectID    string `json:"project_id"`
+	TermID       int64  `json:"term_id"`
 	SearchEngine string `json:"search_engine"`
 	Text         string `json:"text"`
 	LocationID   int64  `json:"location_id"`
@@ -778,9 +852,9 @@ func getDomain(db *sql.DB, pid string, id int64) (*Domain, error) {
 	var d Domain
 	var defaultLoc sql.NullInt64
 	err := db.QueryRow(
-		`SELECT id, project_id, host, label, default_location_id, created_at
+		`SELECT id, project_id, COALESCE(host_id, 0), host, label, default_location_id, created_at
 		   FROM domains WHERE id = ? AND project_id = ?`, id, pid,
-	).Scan(&d.ID, &d.ProjectID, &d.Host, &d.Label, &defaultLoc, &d.CreatedAt)
+	).Scan(&d.ID, &d.ProjectID, &d.HostID, &d.Host, &d.Label, &defaultLoc, &d.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("domain %d not found", id)
 	}
@@ -795,7 +869,7 @@ func getDomain(db *sql.DB, pid string, id int64) (*Domain, error) {
 
 func listDomains(db *sql.DB, pid string) ([]Domain, error) {
 	rows, err := db.Query(
-		`SELECT id, project_id, host, label, default_location_id, created_at
+		`SELECT id, project_id, COALESCE(host_id, 0), host, label, default_location_id, created_at
 		   FROM domains WHERE project_id = ? ORDER BY host`, pid)
 	if err != nil {
 		return nil, err
@@ -805,7 +879,7 @@ func listDomains(db *sql.DB, pid string) ([]Domain, error) {
 	for rows.Next() {
 		var d Domain
 		var defaultLoc sql.NullInt64
-		if err := rows.Scan(&d.ID, &d.ProjectID, &d.Host, &d.Label, &defaultLoc, &d.CreatedAt); err != nil {
+		if err := rows.Scan(&d.ID, &d.ProjectID, &d.HostID, &d.Host, &d.Label, &defaultLoc, &d.CreatedAt); err != nil {
 			return nil, err
 		}
 		if defaultLoc.Valid {
@@ -816,15 +890,16 @@ func listDomains(db *sql.DB, pid string) ([]Domain, error) {
 	return out, rows.Err()
 }
 
-// latestDomainMetrics returns the most recent domain_metrics row, optionally
-// scoped to one provider. Nil + no error if there are none.
-func latestDomainMetrics(db *sql.DB, domainID int64, provider string) (*DomainMetrics, error) {
-	query := `SELECT id, domain_id, location_id, provider, ts, country_iso,
+// latestDomainMetrics returns the most recent shared domain_metrics row for a
+// host, optionally scoped to one provider. DomainID is filled in with the
+// caller's project domain id. Nil + no error if there are none.
+func latestDomainMetrics(db *sql.DB, d *Domain, provider string) (*DomainMetrics, error) {
+	query := `SELECT id, ?, location_id, provider, ts, country_iso,
 		        authority_score, spam_score, organic_traffic,
 		        organic_keywords, paid_traffic, paid_keywords,
 		        backlinks_count, referring_domains_count
-		   FROM domain_metrics WHERE domain_id = ?`
-	args := []any{domainID}
+		   FROM domain_metrics WHERE host_id = ?`
+	args := []any{d.ID, d.HostID}
 	if provider != "" {
 		query += ` AND provider = ?`
 		args = append(args, strings.ToLower(provider))
@@ -848,12 +923,12 @@ func latestDomainMetrics(db *sql.DB, domainID int64, provider string) (*DomainMe
 func getKeyword(db *sql.DB, pid string, id int64) (*Keyword, error) {
 	var k Keyword
 	err := db.QueryRow(
-		`SELECT k.id, k.project_id, COALESCE(NULLIF(l.search_engine, ''), NULLIF(k.search_engine, ''), 'google') AS search_engine,
+		`SELECT k.id, k.project_id, COALESCE(k.term_id, 0), COALESCE(NULLIF(l.search_engine, ''), NULLIF(k.search_engine, ''), 'google') AS search_engine,
 		        k.text, k.location_id, k.country_iso, k.language_iso, k.created_at
 		   FROM keywords k
 		   LEFT JOIN seo_locations l ON l.id = k.location_id
 		  WHERE k.id = ? AND k.project_id = ?`, id, pid,
-	).Scan(&k.ID, &k.ProjectID, &k.SearchEngine, &k.Text, &k.LocationID, &k.CountryISO, &k.LanguageISO, &k.CreatedAt)
+	).Scan(&k.ID, &k.ProjectID, &k.TermID, &k.SearchEngine, &k.Text, &k.LocationID, &k.CountryISO, &k.LanguageISO, &k.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("keyword %d not found", id)
 	}
@@ -871,7 +946,7 @@ func listKeywordsWithSearchEngine(db *sql.DB, pid, provider, searchEngine, count
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	sqlText := `SELECT k.id, k.project_id, COALESCE(NULLIF(l.search_engine, ''), NULLIF(k.search_engine, ''), 'google') AS search_engine,
+	sqlText := `SELECT k.id, k.project_id, COALESCE(k.term_id, 0), COALESCE(NULLIF(l.search_engine, ''), NULLIF(k.search_engine, ''), 'google') AS search_engine,
 	                   k.text, k.location_id, k.country_iso, k.language_iso, k.created_at
 	              FROM keywords k
 	              LEFT JOIN seo_locations l ON l.id = k.location_id
@@ -899,7 +974,7 @@ func listKeywordsWithSearchEngine(db *sql.DB, pid, provider, searchEngine, count
 	out := []Keyword{}
 	for rows.Next() {
 		var k Keyword
-		if err := rows.Scan(&k.ID, &k.ProjectID, &k.SearchEngine, &k.Text, &k.LocationID, &k.CountryISO, &k.LanguageISO, &k.CreatedAt); err != nil {
+		if err := rows.Scan(&k.ID, &k.ProjectID, &k.TermID, &k.SearchEngine, &k.Text, &k.LocationID, &k.CountryISO, &k.LanguageISO, &k.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, k)
@@ -907,11 +982,13 @@ func listKeywordsWithSearchEngine(db *sql.DB, pid, provider, searchEngine, count
 	return out, rows.Err()
 }
 
-func latestKeywordMetrics(db *sql.DB, keywordID int64, provider string) (*KeywordMetrics, error) {
-	query := `SELECT id, keyword_id, location_id, provider, ts, volume, difficulty,
+// latestKeywordMetrics returns the newest shared metrics row for a keyword's
+// term. KeywordID is filled in with the caller's project keyword id.
+func latestKeywordMetrics(db *sql.DB, k *Keyword, provider string) (*KeywordMetrics, error) {
+	query := `SELECT id, ?, location_id, provider, ts, volume, difficulty,
 		        cpc_usd, clicks, organic_ctr, intent_json, serp_features_json
-		   FROM keyword_metrics WHERE keyword_id = ?`
-	args := []any{keywordID}
+		   FROM keyword_metrics WHERE term_id = ?`
+	args := []any{k.ID, k.TermID}
 	if provider != "" {
 		query += ` AND provider = ?`
 		args = append(args, strings.ToLower(provider))
@@ -961,12 +1038,17 @@ func (a *App) toolDomainsAdd(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 }
 
 func upsertDomainRecord(db *sql.DB, pid, host, label string, locID any) (int64, error) {
-	_, err := db.Exec(
-		`INSERT INTO domains (project_id, host, label, default_location_id) VALUES (?, ?, ?, ?)
+	hostID, err := upsertHost(db, host, privateScopeFor(db, pid))
+	if err != nil {
+		return 0, err
+	}
+	_, err = db.Exec(
+		`INSERT INTO domains (project_id, host, label, default_location_id, host_id) VALUES (?, ?, ?, ?, ?)
 		   ON CONFLICT(project_id, host) DO UPDATE SET
 		     label = CASE WHEN excluded.label != '' THEN excluded.label ELSE domains.label END,
-		     default_location_id = COALESCE(excluded.default_location_id, domains.default_location_id)`,
-		pid, host, label, locID)
+		     default_location_id = COALESCE(excluded.default_location_id, domains.default_location_id),
+		     host_id = excluded.host_id`,
+		pid, host, label, locID, hostID)
 	if err != nil {
 		return 0, fmt.Errorf("insert domain: %w", err)
 	}
@@ -996,7 +1078,7 @@ func (a *App) toolDomainsGet(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	m, err := latestDomainMetrics(ctx.AppDB(), id, provider)
+	m, err := latestDomainMetrics(ctx.AppDB(), d, provider)
 	if err != nil {
 		return nil, err
 	}
@@ -1049,11 +1131,15 @@ func (a *App) toolKeywordsAdd(ctx *sdk.AppCtx, args map[string]any) (any, error)
 }
 
 func insertKeywordRecord(db *sql.DB, pid, searchEngine, text string, locID int64, country, lang string) (int64, error) {
-	_, err := db.Exec(
-		`INSERT INTO keywords (project_id, search_engine, text, location_id, country_iso, language_iso)
-		   VALUES (?, ?, ?, ?, ?, ?)
-		   ON CONFLICT(project_id, text, location_id) DO NOTHING`,
-		pid, searchEngine, text, locID, country, lang)
+	termID, err := upsertTerm(db, searchEngine, text, locID, country, lang, "manual", privateScopeFor(db, pid))
+	if err != nil {
+		return 0, err
+	}
+	_, err = db.Exec(
+		`INSERT INTO keywords (project_id, search_engine, text, location_id, country_iso, language_iso, term_id)
+		   VALUES (?, ?, ?, ?, ?, ?, ?)
+		   ON CONFLICT(project_id, text, location_id) DO UPDATE SET term_id = excluded.term_id`,
+		pid, searchEngine, text, locID, country, lang, termID)
 	if err != nil {
 		return 0, fmt.Errorf("insert keyword: %w", err)
 	}
@@ -1098,7 +1184,7 @@ func (a *App) toolKeywordsGet(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	m, err := latestKeywordMetrics(ctx.AppDB(), id, provider)
+	m, err := latestKeywordMetrics(ctx.AppDB(), k, provider)
 	if err != nil {
 		return nil, err
 	}
@@ -1199,7 +1285,8 @@ func (a *App) toolRankingsForDomain(ctx *sdk.AppCtx, args map[string]any) (any, 
 	if id == 0 {
 		return nil, errors.New("domain_id required")
 	}
-	if _, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id); err != nil {
+	d, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
+	if err != nil {
 		return nil, err
 	}
 	since := toInt64(args["since"])
@@ -1208,26 +1295,26 @@ func (a *App) toolRankingsForDomain(ctx *sdk.AppCtx, args map[string]any) (any, 
 		limit = 200
 	}
 	var rows *sql.Rows
-	var err error
 	provider, err := cachedProviderFromArgs(ctx, args)
 	if err != nil {
 		return nil, err
 	}
 	if boolArg(args, "history", false) {
-		query := `SELECT id, domain_id, keyword_id, location_id, provider, ts, observed_date,
-			        rank, rank_url, device, serp_features_json
-			   FROM rankings
-			   WHERE domain_id = ? AND ts >= ?`
-		qargs := []any{id, since}
+		query := `SELECT r.id, ?, k.id, r.location_id, r.provider, r.ts, r.observed_date,
+			        r.rank, r.rank_url, r.device, r.serp_features_json
+			   FROM rankings r
+			   JOIN keywords k ON k.project_id = ? AND k.term_id = r.term_id
+			   WHERE r.host_id = ? AND r.ts >= ?`
+		qargs := []any{d.ID, d.ProjectID, d.HostID, since}
 		if provider != "" {
-			query += ` AND provider = ?`
+			query += ` AND r.provider = ?`
 			qargs = append(qargs, provider)
 		}
-		query += ` ORDER BY ts DESC, rank ASC LIMIT ?`
+		query += ` ORDER BY r.ts DESC, r.rank ASC LIMIT ?`
 		qargs = append(qargs, limit)
 		rows, err = ctx.AppDB().Query(query, qargs...)
 	} else {
-		return currentRankingsForDomainProvider(ctx.AppDB(), id, since, limit, provider)
+		return currentRankingsForDomainProvider(ctx.AppDB(), d, since, limit, provider)
 	}
 	if err != nil {
 		return nil, err
@@ -1235,30 +1322,34 @@ func (a *App) toolRankingsForDomain(ctx *sdk.AppCtx, args map[string]any) (any, 
 	return scanRankings(rows)
 }
 
-func currentRankingsForDomain(db *sql.DB, domainID, since int64, limit int) ([]Ranking, error) {
-	return currentRankingsForDomainProvider(db, domainID, since, limit, "")
+func currentRankingsForDomain(db *sql.DB, d *Domain, since int64, limit int) ([]Ranking, error) {
+	return currentRankingsForDomainProvider(db, d, since, limit, "")
 }
 
-func currentRankingsForDomainProvider(db *sql.DB, domainID, since int64, limit int, provider string) ([]Ranking, error) {
+// currentRankingsForDomainProvider reads the host's latest shared ranking
+// observation, limited to keywords the project follows (ranked keywords are
+// added to the project when it refreshes the domain).
+func currentRankingsForDomainProvider(db *sql.DB, d *Domain, since int64, limit int, provider string) ([]Ranking, error) {
 	providerFilter := ""
-	args := []any{domainID, since}
+	args := []any{d.HostID, since}
 	if provider != "" {
 		providerFilter = ` AND provider = ?`
 		args = append(args, provider)
 	}
-	args = append(args, limit)
+	args = append(args, d.ID, d.ProjectID, limit)
 	rows, err := db.Query(
 		`WITH latest_observations AS (
-			    SELECT domain_id, location_id, provider, device, MAX(observed_date) AS observed_date
+			    SELECT host_id, location_id, provider, device, MAX(observed_date) AS observed_date
 			      FROM ranking_observations
-			     WHERE domain_id = ? AND ts >= ?`+providerFilter+`
-			     GROUP BY domain_id, location_id, provider, device
+			     WHERE host_id = ? AND ts >= ?`+providerFilter+`
+			     GROUP BY host_id, location_id, provider, device
 			  )
-			  SELECT r.id, r.domain_id, r.keyword_id, r.location_id, r.provider, r.ts, r.observed_date,
+			  SELECT r.id, ?, k.id, r.location_id, r.provider, r.ts, r.observed_date,
 			         r.rank, r.rank_url, r.device, r.serp_features_json
 			    FROM rankings r
+			    JOIN keywords k ON k.project_id = ? AND k.term_id = r.term_id
 			    JOIN latest_observations latest
-			      ON latest.domain_id = r.domain_id
+			      ON latest.host_id = r.host_id
 			     AND latest.location_id = r.location_id
 			     AND latest.provider = r.provider
 			     AND latest.device = r.device
@@ -1340,23 +1431,22 @@ func searchRankingsForKeywordsProvider(db *sql.DB, pid string, keywordIDs []int6
 		       s.location_id, s.provider, s.ts,
 		       ROW_NUMBER() OVER (PARTITION BY k.id, s.provider, s.location_id ORDER BY s.ts DESC, s.id DESC) AS snapshot_rank
 		  FROM keywords k
-		  JOIN search_serp_snapshots s
-		    ON s.project_id = k.project_id
-		   AND (s.keyword_id = k.id OR
-		       (s.keyword_id IS NULL AND s.keyword_text = k.text AND s.location_id = k.location_id))
+		  JOIN search_serp_snapshots s ON s.term_id = k.term_id
 		 WHERE k.project_id = ? AND k.id IN (` + placeholders(len(keywordIDs)) + `) AND s.ts >= ?` + providerFilter + `
 	), selected_snapshots AS (
 		SELECT * FROM matched_snapshots WHERE 1 = 1` + latestFilter + `
 	)
-	SELECT r.id, r.snapshot_id, r.entity_id, s.search_engine, s.resolved_keyword_id, s.keyword_text,
+	SELECT r.id, r.snapshot_id, e.id, s.search_engine, s.resolved_keyword_id, s.keyword_text,
 	       s.location_id, s.provider, s.ts, r.rank, r.result_type, r.title, r.url,
 	       r.identifier, r.channel_identifier, r.channel_title, r.snippet, r.published_at
 	  FROM selected_snapshots s
 	  JOIN search_serp_results r ON r.snapshot_id = s.snapshot_id
+	  LEFT JOIN search_entities e ON e.project_id = ? AND e.search_engine = s.search_engine
+	       AND e.entity_type = r.entity_type AND e.identifier = r.identifier AND r.entity_type <> ''
 	 WHERE s.search_engine != 'youtube' OR r.result_type = 'video'
 	 ORDER BY s.ts DESC, s.resolved_keyword_id, r.rank ASC
 	 LIMIT ?`
-	args = append(args, limit)
+	args = append(args, pid, limit)
 	rows, err := db.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -1409,34 +1499,32 @@ func legacyGoogleRankingsAsSearchResultsProvider(db *sql.DB, pid string, keyword
 	if !history {
 		snapshotFilter = ` AND NOT EXISTS (
 		    SELECT 1 FROM search_serp_snapshots s
-		     WHERE s.project_id = k.project_id AND s.search_engine = k.search_engine
+		     WHERE s.term_id = k.term_id AND s.search_engine = k.search_engine
 		       AND s.provider = r.provider AND s.ts >= ?
-		       AND (s.keyword_id = k.id OR
-		           (s.keyword_id IS NULL AND s.keyword_text = k.text AND s.location_id = k.location_id))
 		)`
 		args = append(args, since)
 	}
 	observationJoin := ""
 	if !history {
 		observationJoin = `JOIN (
-		    SELECT domain_id, location_id, provider, device, MAX(observed_date) AS observed_date
+		    SELECT host_id, location_id, provider, device, MAX(observed_date) AS observed_date
 		      FROM ranking_observations
-		     GROUP BY domain_id, location_id, provider, device
+		     GROUP BY host_id, location_id, provider, device
 		  ) latest
-		    ON latest.domain_id = r.domain_id AND latest.location_id = r.location_id
+		    ON latest.host_id = r.host_id AND latest.location_id = r.location_id
 		   AND latest.provider = r.provider AND latest.device = r.device
 		   AND latest.observed_date = r.observed_date`
 	}
-	q := `SELECT r.id, 0, NULL, 'google', r.keyword_id, k.text,
+	q := `SELECT r.id, 0, NULL, 'google', k.id, k.text,
 	             r.location_id, r.provider, r.ts, r.rank, 'tracked_domain',
 	             CASE WHEN d.label != '' THEN d.label ELSE d.host END,
 	             r.rank_url, d.host, '', '', '', ''
 	        FROM rankings r
-	        JOIN keywords k ON k.id = r.keyword_id
-	        JOIN domains d ON d.id = r.domain_id
+	        JOIN keywords k ON k.term_id = r.term_id
+	        JOIN domains d ON d.host_id = r.host_id AND d.project_id = k.project_id
 	        ` + observationJoin + `
 	       WHERE k.project_id = ? AND k.id IN (` + placeholders(len(keywordIDs)) + `) AND r.ts >= ?` + providerFilter + snapshotFilter + `
-	       ORDER BY r.ts DESC, r.keyword_id, r.rank ASC
+	       ORDER BY r.ts DESC, k.id, r.rank ASC
 	       LIMIT ?`
 	args = append(args, limit)
 	rows, err := db.Query(q, args...)
@@ -1469,7 +1557,8 @@ func (a *App) toolBacklinksList(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	if id == 0 {
 		return nil, errors.New("domain_id required")
 	}
-	if _, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id); err != nil {
+	d, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
+	if err != nil {
 		return nil, err
 	}
 	limit := int(toInt64(args["limit"]))
@@ -1483,12 +1572,12 @@ func (a *App) toolBacklinksList(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	q := `SELECT id, domain_id, provider, source_url, dest_url, anchor,
+	q := `SELECT id, ?, provider, source_url, dest_url, anchor,
 	             is_dofollow, is_nofollow, is_ugc, is_sponsored,
 	             source_authority, first_seen, last_seen, is_lost
 	        FROM backlinks
-	       WHERE domain_id = ? AND is_lost = ?`
-	qargs := []any{id, boolToInt(wantLost)}
+	       WHERE host_id = ? AND is_lost = ?`
+	qargs := []any{d.ID, d.HostID, boolToInt(wantLost)}
 	if provider != "" {
 		q += ` AND provider = ?`
 		qargs = append(qargs, provider)
@@ -1522,7 +1611,8 @@ func (a *App) toolBacklinksBrowse(ctx *sdk.AppCtx, args map[string]any) (any, er
 	if id == 0 {
 		return nil, errors.New("domain_id required")
 	}
-	if _, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id); err != nil {
+	d, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
+	if err != nil {
 		return nil, err
 	}
 	provider, err := cachedProviderFromArgs(ctx, args)
@@ -1535,7 +1625,8 @@ func (a *App) toolBacklinksBrowse(ctx *sdk.AppCtx, args map[string]any) (any, er
 	}
 	return cachedBacklinksPage(
 		ctx.AppDB(),
-		id,
+		d.ID,
+		d.HostID,
 		provider,
 		strArg(args, "status", "all"),
 		strArg(args, "query", ""),
@@ -1545,7 +1636,9 @@ func (a *App) toolBacklinksBrowse(ctx *sdk.AppCtx, args map[string]any) (any, er
 	)
 }
 
-func cachedBacklinksPage(db *sql.DB, domainID int64, provider, status, query string, dofollow *bool, limit, offset int) (*BacklinkPage, error) {
+// cachedBacklinksPage pages through a host's shared backlinks; domainID is the
+// caller's project domain id, echoed on each row.
+func cachedBacklinksPage(db *sql.DB, domainID, hostID int64, provider, status, query string, dofollow *bool, limit, offset int) (*BacklinkPage, error) {
 	status = strings.ToLower(strings.TrimSpace(status))
 	if status == "" {
 		status = "all"
@@ -1565,8 +1658,8 @@ func cachedBacklinksPage(db *sql.DB, domainID int64, provider, status, query str
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	query = strings.TrimSpace(query)
 
-	where := ` WHERE domain_id = ?`
-	args := []any{domainID}
+	where := ` WHERE host_id = ?`
+	args := []any{hostID}
 	if provider != "" {
 		where += ` AND provider = ?`
 		args = append(args, provider)
@@ -1591,8 +1684,8 @@ func cachedBacklinksPage(db *sql.DB, domainID int64, provider, status, query str
 	if err := db.QueryRow(`SELECT COUNT(*) FROM backlinks`+where, args...).Scan(&total); err != nil {
 		return nil, err
 	}
-	rowArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := db.Query(`SELECT id, domain_id, provider, source_url, dest_url, anchor,
+	rowArgs := append(append([]any{domainID}, args...), limit, offset)
+	rows, err := db.Query(`SELECT id, ?, provider, source_url, dest_url, anchor,
 		is_dofollow, is_nofollow, is_ugc, is_sponsored,
 		source_authority, first_seen, last_seen, is_lost
 		FROM backlinks`+where+` ORDER BY is_lost ASC, last_seen DESC, id DESC LIMIT ? OFFSET ?`, rowArgs...)
@@ -1633,7 +1726,8 @@ func (a *App) toolBacklinkMovement(ctx *sdk.AppCtx, args map[string]any) (any, e
 	if id == 0 {
 		return nil, errors.New("domain_id required")
 	}
-	if _, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id); err != nil {
+	d, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
+	if err != nil {
 		return nil, err
 	}
 	provider, err := cachedProviderFromArgs(ctx, args)
@@ -1641,10 +1735,10 @@ func (a *App) toolBacklinkMovement(ctx *sdk.AppCtx, args map[string]any) (any, e
 		return nil, err
 	}
 	days := int(toInt64(args["days"]))
-	return cachedBacklinkMovement(ctx.AppDB(), id, provider, days, time.Now().UTC())
+	return cachedBacklinkMovement(ctx.AppDB(), d.ID, d.HostID, provider, days, time.Now().UTC())
 }
 
-func cachedBacklinkMovement(db *sql.DB, domainID int64, provider string, days int, now time.Time) (*BacklinkMovement, error) {
+func cachedBacklinkMovement(db *sql.DB, domainID, hostID int64, provider string, days int, now time.Time) (*BacklinkMovement, error) {
 	if days <= 0 {
 		days = 90
 	}
@@ -1657,8 +1751,8 @@ func cachedBacklinkMovement(db *sql.DB, domainID int64, provider string, days in
 	endExclusive := toDay.AddDate(0, 0, 1)
 
 	provider = strings.ToLower(strings.TrimSpace(provider))
-	where := ` FROM backlinks WHERE domain_id = ?`
-	args := []any{domainID}
+	where := ` FROM backlinks WHERE host_id = ?`
+	args := []any{hostID}
 	if provider != "" {
 		where += ` AND provider = ?`
 		args = append(args, provider)
@@ -1720,13 +1814,14 @@ func (a *App) toolKeywordVolumeHistory(ctx *sdk.AppCtx, args map[string]any) (an
 	if id == 0 {
 		return nil, errors.New("keyword_id required")
 	}
-	if _, err := getKeyword(ctx.AppDB(), projectScopeFromArgs(ctx, args), id); err != nil {
+	k, err := getKeyword(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
+	if err != nil {
 		return nil, err
 	}
 	query := `SELECT provider, location_id, year, month, volume
 		   FROM keyword_volume_history
-		   WHERE keyword_id = ?`
-	qargs := []any{id}
+		   WHERE term_id = ?`
+	qargs := []any{k.TermID}
 	provider, err := cachedProviderFromArgs(ctx, args)
 	if err != nil {
 		return nil, err
@@ -2121,7 +2216,6 @@ func (a *App) toolSERPSearch(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	}
 	pid := projectScopeFromArgs(ctx, args)
 	db := ctx.AppDB()
-	var keywordID any
 	var keywordText string
 	var defaultLoc *int64
 	if id := toInt64(args["keyword_id"]); id != 0 {
@@ -2132,7 +2226,6 @@ func (a *App) toolSERPSearch(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 		if k.SearchEngine != "" && k.SearchEngine != search_engine {
 			return nil, fmt.Errorf("keyword %d belongs to search_engine %s, not %s", id, k.SearchEngine, search_engine)
 		}
-		keywordID = id
 		keywordText = k.Text
 		defaultLoc = &k.LocationID
 	} else {
@@ -2162,39 +2255,67 @@ func (a *App) toolSERPSearch(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if depth > 100 {
 		depth = 100
 	}
-	providerResponse, err := provider.SERPSearch(ctx, search_engine, keywordText, loc, depth, strArg(args, "device", "desktop"))
+	device := strings.ToLower(strings.TrimSpace(strArg(args, "device", "desktop")))
+	if device == "" {
+		device = "desktop"
+	}
+	country, lang := locationLocale(loc)
+	termID, err := upsertTerm(db, search_engine, keywordText, loc.ID, country, lang, "serp", privateScopeFor(db, pid))
 	if err != nil {
 		return nil, err
 	}
-	var keywordIDPtr *int64
-	if id, ok := keywordID.(int64); ok {
-		keywordIDPtr = &id
-	}
-	snapshotID, stored, err := persistSERPSnapshot(db, pid, search_engine, keywordIDPtr,
-		keywordText, loc.ID, provider.Slug(), depth, providerResponse)
+	var tool string
+	outcome, err := runSharedFetch(db, pid, fetchKindSERP, strconv.FormatInt(termID, 10), provider.Slug(), device, depth,
+		freshnessFromArgs(fetchKindSERP, args), func() error {
+			providerResponse, err := provider.SERPSearch(ctx, search_engine, keywordText, loc, depth, device)
+			if err != nil {
+				return err
+			}
+			tool = providerResponse.Tool
+			_, _, err = persistSERPSnapshot(db, &termID, search_engine, keywordText, loc.ID, provider.Slug(), device, depth, providerResponse)
+			return err
+		})
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	snapshotID, ok := latestSnapshotForTerm(db, termID, provider.Slug(), device, 0)
+	if !ok {
+		return nil, fmt.Errorf("no cached SERP for %q; retry with force=true", keywordText)
+	}
+	if err := applySERPToProject(db, pid, snapshotID); err != nil {
+		return nil, err
+	}
+	stored, err := snapshotRankingsForProject(db, pid, snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	if depth > 0 && len(stored) > depth {
+		stored = stored[:depth]
+	}
+	return outcome.apply(map[string]any{
 		"provider":      provider.Slug(),
-		"tool":          providerResponse.Tool,
+		"tool":          tool,
 		"search_engine": search_engine,
 		"keyword":       keywordText,
 		"location_id":   loc.ID,
 		"snapshot_id":   snapshotID,
 		"results":       stored,
 		"count":         len(stored),
-	}, nil
+	}), nil
 }
 
-// persistSERPSnapshot is shared by interactive live searches and the scheduled
-// DataForSEO queue collector. Full snapshots are bounded; compact tracked-rank
-// observations are written separately by completeRefreshJob.
-func persistSERPSnapshot(db *sql.DB, pid, searchEngine string, keywordID *int64,
-	keywordText string, locationID int64, provider string, depth int, response *providerSERPResponse) (int64, []SearchRanking, error) {
+// persistSERPSnapshot stores a shared SERP snapshot. It is used by live
+// searches and the scheduled DataForSEO queue collector. Project entities and
+// visibility are applied separately (applySERPToProject); compact tracked-rank
+// observations are written by completeRefreshJob.
+func persistSERPSnapshot(db *sql.DB, termID *int64, searchEngine string,
+	keywordText string, locationID int64, provider, device string, depth int, response *providerSERPResponse) (int64, []SearchRanking, error) {
 	items, err := decodeSERPItems(response.ResultRaw)
 	if err != nil {
 		return 0, nil, err
+	}
+	if device == "" {
+		device = "desktop"
 	}
 	now := time.Now().Unix()
 	tx, err := db.Begin()
@@ -2204,9 +2325,9 @@ func persistSERPSnapshot(db *sql.DB, pid, searchEngine string, keywordID *int64,
 	defer tx.Rollback()
 	res, err := tx.Exec(
 		`INSERT INTO search_serp_snapshots
-		    (project_id, search_engine, keyword_id, keyword_text, location_id, provider, ts, raw_json)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		pid, searchEngine, keywordID, keywordText, locationID, provider, now, string(response.Raw))
+		    (term_id, search_engine, keyword_text, location_id, provider, device, depth, ts, raw_json)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		termID, searchEngine, keywordText, locationID, provider, device, depth, now, string(response.Raw))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -2227,39 +2348,31 @@ func persistSERPSnapshot(db *sql.DB, pid, searchEngine string, keywordID *int64,
 		if depth > 0 && len(stored) >= depth {
 			break
 		}
-		var entityID any
+		entityType := ""
 		if item.EntityType != "" && item.Identifier != "" {
-			id, err := upsertSearchEntity(tx, pid, searchEngine, item.EntityType, item.Identifier, item.Title, item.URL, locationID, item.RawJSON)
-			if err != nil {
-				return 0, nil, err
-			}
-			entityID = id
+			entityType = item.EntityType
 		}
 		rowRes, err := tx.Exec(
 			`INSERT INTO search_serp_results
-			    (snapshot_id, entity_id, rank, result_type, title, url, identifier,
+			    (snapshot_id, entity_type, rank, result_type, title, url, identifier,
 			     channel_identifier, channel_title, snippet, published_at, raw_json)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			snapshotID, entityID, item.Rank, item.ResultType, item.Title, item.URL, item.Identifier,
+			snapshotID, entityType, item.Rank, item.ResultType, item.Title, item.URL, item.Identifier,
 			item.ChannelIdentifier, item.ChannelTitle, item.Snippet, item.PublishedAt, item.RawJSON)
 		if err != nil {
 			return 0, nil, err
 		}
 		resultID, _ := rowRes.LastInsertId()
-		var eid *int64
-		if value, ok := entityID.(int64); ok {
-			eid = &value
-		}
 		stored = append(stored, SearchRanking{
-			ID: resultID, SnapshotID: snapshotID, EntityID: eid, SearchEngine: searchEngine,
-			KeywordID: keywordID, KeywordText: keywordText, LocationID: &locationID,
+			ID: resultID, SnapshotID: snapshotID, SearchEngine: searchEngine,
+			KeywordText: keywordText, LocationID: &locationID,
 			Provider: provider, TS: now, Rank: item.Rank, ResultType: item.ResultType,
 			Title: item.Title, URL: item.URL, Identifier: item.Identifier,
 			ChannelIdentifier: item.ChannelIdentifier, ChannelTitle: item.ChannelTitle,
 			Snippet: item.Snippet, PublishedAt: item.PublishedAt,
 		})
 	}
-	if err := pruneSERPSnapshots(tx, pid, searchEngine, keywordText, locationID, 30); err != nil {
+	if err := pruneSERPSnapshots(tx, searchEngine, keywordText, locationID, 30); err != nil {
 		return 0, nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -2268,7 +2381,7 @@ func persistSERPSnapshot(db *sql.DB, pid, searchEngine string, keywordID *int64,
 	return snapshotID, stored, nil
 }
 
-func pruneSERPSnapshots(tx *sql.Tx, pid, searchEngine, keywordText string, locationID int64, keep int) error {
+func pruneSERPSnapshots(tx *sql.Tx, searchEngine, keywordText string, locationID int64, keep int) error {
 	if keep <= 0 {
 		return nil
 	}
@@ -2277,10 +2390,10 @@ func pruneSERPSnapshots(tx *sql.Tx, pid, searchEngine, keywordText string, locat
 		  WHERE id IN (
 		        SELECT id
 		          FROM search_serp_snapshots
-		         WHERE project_id = ? AND search_engine = ? AND keyword_text = ? AND location_id = ?
+		         WHERE search_engine = ? AND keyword_text = ? AND location_id = ?
 		         ORDER BY ts DESC, id DESC
 		         LIMIT -1 OFFSET ?
-		  )`, pid, searchEngine, keywordText, locationID, keep)
+		  )`, searchEngine, keywordText, locationID, keep)
 	if err != nil {
 		return fmt.Errorf("prune SERP snapshots: %w", err)
 	}
@@ -2422,13 +2535,17 @@ func (a *App) toolRankingsForEntity(ctx *sdk.AppCtx, args map[string]any) (any, 
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	q := `SELECT r.id, r.snapshot_id, r.entity_id, s.search_engine, s.keyword_id, s.keyword_text,
+	q := `SELECT r.id, r.snapshot_id, CASE WHEN r.entity_type = ? AND r.identifier = ? THEN ? END,
+	             s.search_engine, k.id, s.keyword_text,
 	             s.location_id, s.provider, s.ts, r.rank, r.result_type, r.title, r.url,
 	             r.identifier, r.channel_identifier, r.channel_title, r.snippet, r.published_at
 	        FROM search_serp_results r
 	        JOIN search_serp_snapshots s ON s.id = r.snapshot_id
-	       WHERE s.project_id = ? AND s.ts >= ? AND (r.entity_id = ?`
-	qargs := []any{pid, since, id}
+	        LEFT JOIN keywords k ON k.project_id = ? AND k.term_id = s.term_id
+	       WHERE s.term_id IN (` + projectVisibleTermsSQL + `)
+	         AND s.search_engine = ? AND s.ts >= ?
+	         AND ((r.entity_type = ? AND r.identifier = ?)`
+	qargs := []any{e.EntityType, e.Identifier, id, pid, pid, pid, e.SearchEngine, since, e.EntityType, e.Identifier}
 	if e.SearchEngine == "youtube" && e.EntityType == "channel" {
 		q += ` OR lower(r.channel_identifier) = lower(?) OR lower(r.channel_title) = lower(?)`
 		qargs = append(qargs, e.Identifier, strings.TrimPrefix(e.Identifier, "@"))
@@ -2523,7 +2640,7 @@ func (a *App) toolKeywordIdeas(ctx *sdk.AppCtx, args map[string]any) (any, error
 			}
 		}
 	}
-	return youtubeIdeasFromCachedSERPs(ctx.AppDB(), projectScopeFromArgs(ctx, args), seeds, loc.ID, limit, provider.Slug())
+	return youtubeIdeasFromCachedSERPs(ctx.AppDB(), seeds, loc.ID, limit, provider.Slug())
 }
 
 func googleKeywordIdeasViaProvider(ctx *sdk.AppCtx, args map[string]any, seeds []string, limit int) (any, error) {
@@ -2531,38 +2648,174 @@ func googleKeywordIdeasViaProvider(ctx *sdk.AppCtx, args map[string]any, seeds [
 	if err != nil {
 		return nil, err
 	}
+	db := ctx.AppDB()
+	pid := projectScopeFromArgs(ctx, args)
 	locArgs := copyArgs(args)
 	locArgs["search_engine"] = "google"
 	locArgs["provider"] = provider.Slug()
-	loc, err := resolveLocationFromArgs(ctx.AppDB(), locArgs, nil)
+	loc, err := resolveLocationFromArgs(db, locArgs, nil)
 	if err != nil {
 		return nil, err
 	}
 	if err := validateProviderLocation(provider, loc); err != nil {
 		return nil, err
 	}
-	response, err := provider.KeywordIdeas(ctx, seeds, loc, limit)
+	seedsKey := keywordIdeaSeedsKey(seeds, limit)
+	fetchKey := strconv.FormatInt(loc.ID, 10) + ":" + seedsKey
+	privateScope := privateScopeFor(db, pid)
+	outcome, err := runSharedFetch(db, pid, fetchKindKeywordIdeas, fetchKey, provider.Slug(), "desktop", 0,
+		freshnessFromArgs(fetchKindKeywordIdeas, args), func() error {
+			response, err := provider.KeywordIdeas(ctx, seeds, loc, limit)
+			if err != nil {
+				return err
+			}
+			return storeKeywordIdeaSet(db, provider.Slug(), loc, seedsKey, limit, response, privateScope)
+		})
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{
+	set, err := loadKeywordIdeaSet(db, pid, provider.Slug(), loc.ID, seedsKey)
+	if err != nil {
+		return nil, err
+	}
+	return outcome.apply(map[string]any{
 		"provider":      provider.Slug(),
 		"search_engine": "google",
 		"capability":    "keyword_ideas",
 		"location_id":   loc.ID,
-		"tool":          response.Tool,
-		"items":         response.Items,
-		"raw":           json.RawMessage(response.Raw),
-	}, nil
+		"tool":          set.Tool,
+		"items":         set.Items,
+	}), nil
 }
 
-func youtubeIdeasFromCachedSERPs(db *sql.DB, pid string, seeds []string, locationID int64, limit int, provider string) (any, error) {
+type keywordIdeaSet struct {
+	Tool  string
+	Items []map[string]any
+}
+
+// storeKeywordIdeaSet saves every idea as a library keyword with the metrics
+// the provider returned, and caches the result list for the seed set.
+func storeKeywordIdeaSet(db *sql.DB, provider string, loc *SEOLocation, seedsKey string, limit int, response *providerKeywordIdeasResponse, privateScope string) error {
+	country, lang := locationLocale(loc)
+	now := time.Now().Unix()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO seo_keyword_idea_sets (provider, location_id, seeds_key, item_limit, tool, fetched_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(provider, location_id, seeds_key) DO UPDATE SET
+		  item_limit = excluded.item_limit, tool = excluded.tool, fetched_at = excluded.fetched_at`,
+		provider, loc.ID, seedsKey, limit, response.Tool, now); err != nil {
+		return err
+	}
+	var setID int64
+	if err := tx.QueryRow(`SELECT id FROM seo_keyword_idea_sets WHERE provider = ? AND location_id = ? AND seeds_key = ?`,
+		provider, loc.ID, seedsKey).Scan(&setID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM seo_keyword_idea_items WHERE set_id = ?`, setID); err != nil {
+		return err
+	}
+	termIDs := []int64{}
+	for position, item := range response.Items {
+		keyword := normaliseKeyword(fmt.Sprint(item["keyword"]))
+		if keyword == "" {
+			continue
+		}
+		termID, err := upsertTerm(tx, "google", keyword, loc.ID, country, lang, "ideas", privateScope)
+		if err != nil {
+			return err
+		}
+		raw, _ := json.Marshal(item)
+		if _, err := tx.Exec(`INSERT INTO seo_keyword_idea_items (set_id, position, term_id, raw_json) VALUES (?, ?, ?, ?)`,
+			setID, position, termID, string(raw)); err != nil {
+			return err
+		}
+		volume, difficulty, cpc := ideaNumber(item["volume"]), ideaNumber(item["difficulty"]), item["cpc"]
+		if volume != nil || difficulty != nil || cpc != nil {
+			if _, err := tx.Exec(`INSERT INTO keyword_metrics (term_id, location_id, provider, ts, volume, difficulty, cpc_usd, raw_json)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, termID, loc.ID, provider, now, volume, difficulty, cpc, string(raw)); err != nil {
+				return err
+			}
+			termIDs = append(termIDs, termID)
+		}
+	}
+	if err := refreshTermLibraryMetrics(tx, termIDs...); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func ideaNumber(value any) any {
+	switch v := value.(type) {
+	case float64:
+		return int64(v)
+	case float32:
+		return int64(v)
+	case int:
+		return int64(v)
+	case int64:
+		return v
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+		if f, err := v.Float64(); err == nil {
+			return int64(f)
+		}
+	}
+	return nil
+}
+
+func loadKeywordIdeaSet(db *sql.DB, pid, provider string, locationID int64, seedsKey string) (*keywordIdeaSet, error) {
+	var setID int64
+	out := &keywordIdeaSet{Items: []map[string]any{}}
+	err := db.QueryRow(`SELECT id, tool FROM seo_keyword_idea_sets WHERE provider = ? AND location_id = ? AND seeds_key = ?`,
+		provider, locationID, seedsKey).Scan(&setID, &out.Tool)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.Query(`SELECT i.term_id, i.raw_json, k.id FROM seo_keyword_idea_items i
+		LEFT JOIN keywords k ON k.project_id = ? AND k.term_id = i.term_id
+		WHERE i.set_id = ? ORDER BY i.position`, pid, setID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var termID int64
+		var raw string
+		var keywordID sql.NullInt64
+		if err := rows.Scan(&termID, &raw, &keywordID); err != nil {
+			return nil, err
+		}
+		item := map[string]any{}
+		_ = json.Unmarshal([]byte(raw), &item)
+		item["term_id"] = termID
+		item["in_project"] = keywordID.Valid
+		if keywordID.Valid {
+			item["keyword_id"] = keywordID.Int64
+		}
+		out.Items = append(out.Items, item)
+	}
+	return out, rows.Err()
+}
+
+// youtubeIdeasFromCachedSERPs derives ideas from the shared YouTube SERPs for
+// the seeds. Search results are market data, so any project's cached search
+// for the same seed and locale is used.
+func youtubeIdeasFromCachedSERPs(db *sql.DB, seeds []string, locationID int64, limit int, provider string) (any, error) {
 	rows, err := db.Query(
 		`WITH latest_snapshots AS (
 		    SELECT id, keyword_text,
 		           ROW_NUMBER() OVER (PARTITION BY keyword_text ORDER BY ts DESC, id DESC) AS rn
 		      FROM search_serp_snapshots
-		     WHERE project_id = ? AND search_engine = 'youtube' AND location_id = ?
+		     WHERE search_engine = 'youtube' AND location_id = ?
 		       AND keyword_text IN (`+placeholders(len(seeds))+`)
 		)
 		 SELECT s.keyword_text, r.title, r.channel_title, r.published_at, r.rank, r.url
@@ -2570,7 +2823,7 @@ func youtubeIdeasFromCachedSERPs(db *sql.DB, pid string, seeds []string, locatio
 		   JOIN latest_snapshots s ON s.id = r.snapshot_id AND s.rn = 1
 		  WHERE r.result_type = 'video'
 		  ORDER BY s.keyword_text, r.rank ASC`,
-		append([]any{pid, locationID}, stringsToAny(seeds)...)...)
+		append([]any{locationID}, stringsToAny(seeds)...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -2649,7 +2902,7 @@ func contentOpportunities(db *sql.DB, pid, searchEngine string, limit int) (any,
 
 func contentOpportunitiesProvider(db *sql.DB, pid, searchEngine string, limit int, provider string) (any, error) {
 	where := `s.snapshot_rank = 1`
-	qargs := []any{pid, searchEngine}
+	qargs := []any{pid, pid, searchEngine}
 	snapshotProviderFilter := ""
 	if provider = strings.ToLower(strings.TrimSpace(provider)); provider != "" {
 		snapshotProviderFilter = ` AND s.provider = ?`
@@ -2658,28 +2911,26 @@ func contentOpportunitiesProvider(db *sql.DB, pid, searchEngine string, limit in
 	if searchEngine == "youtube" {
 		where += ` AND r.result_type = 'video'`
 	}
-	qargs = append(qargs, limit)
+	qargs = append(qargs, pid, limit)
 	rows, err := db.Query(
 		`WITH ranked_snapshots AS (
 		    SELECT s.*,
 		           ROW_NUMBER() OVER (
-		             PARTITION BY s.project_id, s.search_engine, s.keyword_text, s.location_id
+		             PARTITION BY s.search_engine, s.keyword_text, s.location_id
 		             ORDER BY s.ts DESC, s.id DESC
 		           ) AS snapshot_rank
 		      FROM search_serp_snapshots s
-		     WHERE s.project_id = ? AND s.search_engine = ?`+snapshotProviderFilter+`
+		     WHERE s.term_id IN (`+projectVisibleTermsSQL+`) AND s.search_engine = ?`+snapshotProviderFilter+`
 		), resolved_snapshots AS (
-		    SELECT s.*, COALESCE(s.keyword_id, k.id) AS resolved_keyword_id
+		    SELECT s.*, k.id AS resolved_keyword_id
 		      FROM ranked_snapshots s
 		      LEFT JOIN keywords k
-		        ON k.project_id = s.project_id
-		       AND k.search_engine = s.search_engine
-		       AND k.text = s.keyword_text
-		       AND k.location_id = s.location_id
+		        ON k.project_id = ?
+		       AND k.term_id = s.term_id
 		), latest_keyword_metrics AS (
-		    SELECT keyword_id, provider, ts, volume, difficulty,
+		    SELECT term_id, provider, ts, volume, difficulty,
 		           ROW_NUMBER() OVER (
-		             PARTITION BY keyword_id, provider ORDER BY ts DESC, id DESC
+		             PARTITION BY term_id, provider ORDER BY ts DESC, id DESC
 		           ) AS metric_rank
 		      FROM keyword_metrics
 		)
@@ -2702,7 +2953,7 @@ func contentOpportunitiesProvider(db *sql.DB, pid, searchEngine string, limit in
 		   JOIN search_serp_results r ON r.snapshot_id = s.id
 		   JOIN seo_locations l ON l.id = s.location_id
 		   LEFT JOIN latest_keyword_metrics km
-		     ON km.keyword_id = s.resolved_keyword_id
+		     ON km.term_id = s.term_id
 		    AND km.provider = s.provider
 		    AND km.metric_rank = 1
 		  WHERE `+where+`
@@ -3175,7 +3426,7 @@ func locationArgsFromQuery(r *http.Request) map[string]any {
 			args["location_id"] = id
 		}
 	}
-	for _, k := range []string{"country_iso", "language_code", "language_iso", "search_engine", "provider"} {
+	for _, k := range []string{"country_iso", "language_code", "language_iso", "search_engine", "provider", "force", "max_age_hours"} {
 		if v := strings.TrimSpace(q.Get(k)); v != "" {
 			args[k] = v
 		}
@@ -3226,30 +3477,95 @@ var errProviderUnbound = errors.New("no SEO data provider is bound - connect Dat
 // normalizers; HTTP and credential handling remain in the integration runner.
 
 func refreshDomain(ctx *sdk.AppCtx, domainID int64, args map[string]any) (any, error) {
+	db := ctx.AppDB()
 	pid := projectScopeFromArgs(ctx, args)
-	d, err := getDomain(ctx.AppDB(), pid, domainID)
+	d, err := getDomain(db, pid, domainID)
 	if err != nil {
 		return nil, err
 	}
+	if d.HostID == 0 {
+		return nil, fmt.Errorf("domain %d has no shared host; re-add it", domainID)
+	}
+	d.privateScope = privateScopeFor(db, pid)
 	provider, err := selectProvider(ctx, strArg(args, "provider", ""))
 	if err != nil {
 		return nil, err
 	}
 	locArgs := copyArgs(args)
 	locArgs["provider"] = provider.Slug()
-	loc, err := resolveLocationFromArgs(ctx.AppDB(), locArgs, d.DefaultLocationID)
+	loc, err := resolveLocationFromArgs(db, locArgs, d.DefaultLocationID)
 	if err != nil {
 		return nil, err
 	}
 	if err := validateProviderLocation(provider, loc); err != nil {
 		return nil, err
 	}
-	return provider.RefreshDomain(ctx, d, loc)
+	var fetched map[string]any
+	outcome, err := runSharedFetch(db, pid, fetchKindDomain, keyPair(d.HostID, loc.ID), provider.Slug(), "desktop", 0,
+		freshnessFromArgs(fetchKindDomain, args), func() error {
+			out, err := provider.RefreshDomain(ctx, d, loc)
+			if err != nil {
+				return err
+			}
+			fetched, _ = out.(map[string]any)
+			return refreshHostLibraryMetrics(db, d.HostID)
+		})
+	if err != nil {
+		return nil, err
+	}
+	created, err := applyRankedKeywordsToProject(db, pid, d.HostID, loc.ID, provider.Slug())
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]any{}
+	for k, v := range fetched {
+		result[k] = v
+	}
+	result["domain_id"] = d.ID
+	result["location_id"] = loc.ID
+	result["provider"] = provider.Slug()
+	result["keyword_rows"] = created
+	if outcome.CacheHit {
+		if m, err := latestDomainMetricsAt(db, d, provider.Slug(), loc.ID); err == nil && m != nil {
+			result["snapshot_id"] = m.ID
+			result["organic_kw"] = m.OrganicKeywords
+			result["organic_etv"] = m.OrganicTraffic
+			result["paid_kw"] = m.PaidKeywords
+			result["paid_etv"] = m.PaidTraffic
+		}
+		var rankingRows int
+		_ = db.QueryRow(`SELECT COALESCE(MAX(result_count), 0) FROM ranking_observations
+			WHERE host_id = ? AND location_id = ? AND provider = ? AND device = 'desktop'
+			  AND observed_date = (SELECT MAX(observed_date) FROM ranking_observations
+			                        WHERE host_id = ? AND location_id = ? AND provider = ? AND device = 'desktop')`,
+			d.HostID, loc.ID, provider.Slug(), d.HostID, loc.ID, provider.Slug()).Scan(&rankingRows)
+		result["ranking_rows"] = rankingRows
+	}
+	return outcome.apply(result), nil
+}
+
+func latestDomainMetricsAt(db *sql.DB, d *Domain, provider string, locationID int64) (*DomainMetrics, error) {
+	var m DomainMetrics
+	err := db.QueryRow(`SELECT id, ?, location_id, provider, ts, country_iso,
+		        authority_score, spam_score, organic_traffic,
+		        organic_keywords, paid_traffic, paid_keywords,
+		        backlinks_count, referring_domains_count
+		   FROM domain_metrics WHERE host_id = ? AND provider = ? AND location_id = ?
+		  ORDER BY ts DESC, id DESC LIMIT 1`, d.ID, d.HostID, provider, locationID).
+		Scan(&m.ID, &m.DomainID, &m.LocationID, &m.Provider, &m.TS, &m.CountryISO,
+			&m.AuthorityScore, &m.SpamScore, &m.OrganicTraffic,
+			&m.OrganicKeywords, &m.PaidTraffic, &m.PaidKeywords,
+			&m.BacklinksCount, &m.ReferringDomainsCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &m, err
 }
 
 func refreshKeyword(ctx *sdk.AppCtx, keywordID int64, args map[string]any) (any, error) {
+	db := ctx.AppDB()
 	pid := projectScopeFromArgs(ctx, args)
-	k, err := getKeyword(ctx.AppDB(), pid, keywordID)
+	k, err := getKeyword(db, pid, keywordID)
 	if err != nil {
 		return nil, err
 	}
@@ -3262,27 +3578,93 @@ func refreshKeyword(ctx *sdk.AppCtx, keywordID int64, args map[string]any) (any,
 	}
 	locArgs := copyArgs(args)
 	locArgs["provider"] = provider.Slug()
-	loc, err := resolveLocationFromArgs(ctx.AppDB(), locArgs, &k.LocationID)
+	loc, err := resolveLocationFromArgs(db, locArgs, &k.LocationID)
 	if err != nil {
 		return nil, err
 	}
 	if err := validateProviderLocation(provider, loc); err != nil {
 		return nil, err
 	}
-	return provider.RefreshKeyword(ctx, k, loc)
+	f := freshnessFromArgs(fetchKindKeywordMetrics, args)
+	key := keyPair(k.TermID, loc.ID)
+	if !f.Force {
+		if at, ok := latestFetchAt(db, fetchKindKeywordMetrics, key, provider.Slug(), "desktop", 0); ok && time.Since(time.Unix(at, 0)) <= f.MaxAge {
+			logSpend(db, pid, fetchKindKeywordMetrics, provider.Slug(), key, 1, true, nil)
+			metrics, err := latestKeywordMetrics(db, k, provider.Slug())
+			if err != nil {
+				return nil, err
+			}
+			out := map[string]any{
+				"status": "completed", "keyword_id": k.ID, "location_id": loc.ID,
+				"provider": provider.Slug(), "last_refreshed_at": at,
+				"available": []string{"difficulty", "volume"}, "unavailable": []string{},
+			}
+			if metrics != nil {
+				out["snapshot_id"] = metrics.ID
+				out["volume"] = metrics.Volume
+				out["difficulty"] = metrics.Difficulty
+			}
+			return fetchOutcome{CacheHit: true, FetchedAt: at}.apply(out), nil
+		}
+	}
+	out, err := provider.RefreshKeyword(ctx, k, loc)
+	if err != nil {
+		return nil, err
+	}
+	if err := refreshTermLibraryMetrics(db, k.TermID); err != nil {
+		return nil, err
+	}
+	result, _ := out.(map[string]any)
+	if result == nil {
+		return out, nil
+	}
+	if provider.Slug() != "dataforseo" {
+		// DataForSEO refreshes log spend through the metric job.
+		logSpend(db, pid, fetchKindKeywordMetrics, provider.Slug(), key, 1, false, nil)
+	}
+	return fetchOutcome{FetchedAt: time.Now().Unix()}.apply(result), nil
 }
 
 func refreshBacklinks(ctx *sdk.AppCtx, domainID int64, args map[string]any) (any, error) {
+	db := ctx.AppDB()
 	pid := projectScopeFromArgs(ctx, args)
-	d, err := getDomain(ctx.AppDB(), pid, domainID)
+	d, err := getDomain(db, pid, domainID)
 	if err != nil {
 		return nil, err
+	}
+	if d.HostID == 0 {
+		return nil, fmt.Errorf("domain %d has no shared host; re-add it", domainID)
 	}
 	provider, err := selectProvider(ctx, strArg(args, "provider", ""))
 	if err != nil {
 		return nil, err
 	}
-	return provider.RefreshBacklinks(ctx, d)
+	var fetched map[string]any
+	outcome, err := runSharedFetch(db, pid, fetchKindBacklinks, strconv.FormatInt(d.HostID, 10), provider.Slug(), "desktop", 0,
+		freshnessFromArgs(fetchKindBacklinks, args), func() error {
+			out, err := provider.RefreshBacklinks(ctx, d)
+			if err != nil {
+				return err
+			}
+			fetched, _ = out.(map[string]any)
+			return nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]any{}
+	for k, v := range fetched {
+		result[k] = v
+	}
+	result["domain_id"] = d.ID
+	result["provider"] = provider.Slug()
+	if outcome.CacheHit {
+		var rows int64
+		_ = db.QueryRow(`SELECT COUNT(*) FROM backlinks WHERE host_id = ? AND provider = ?`, d.HostID, provider.Slug()).Scan(&rows)
+		result["rows_cached"] = rows
+		result["rows_upserted"] = 0
+	}
+	return outcome.apply(result), nil
 }
 
 // ─── Tiny arg helpers (mirrors the pattern in todo/calendar apps) ─
@@ -3360,4 +3742,77 @@ func boolToInt(b bool) int64 {
 
 func main() {
 	sdk.Run(&App{})
+}
+
+// ─── Shared library tools (v0.8) ─────────────────────────────────
+
+func (a *App) toolKeywordLibrarySearch(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return searchKeywordLibrary(ctx.AppDB(), projectScopeFromArgs(ctx, args), args)
+}
+
+func (a *App) toolKeywordsAddFromLibrary(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	ids := int64SliceArg(args, "term_ids")
+	if len(ids) == 0 {
+		return nil, errors.New("term_ids required")
+	}
+	keywords, err := addKeywordsFromLibrary(ctx.AppDB(), projectScopeFromArgs(ctx, args), ids)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"keywords": keywords, "count": len(keywords)}, nil
+}
+
+func (a *App) toolDomainLibrarySearch(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return searchDomainLibrary(ctx.AppDB(), projectScopeFromArgs(ctx, args), args)
+}
+
+func (a *App) toolSpendSummary(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return projectSpendSummary(ctx.AppDB(), projectScopeFromArgs(ctx, args), time.Now())
+}
+
+func (a *App) toolLibrarySettings(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	db := ctx.AppDB()
+	pid := projectScopeFromArgs(ctx, args)
+	settings := getProjectSettings(db, pid)
+	if _, ok := args["share_to_library"]; ok {
+		settings.ShareToLibrary = boolArg(args, "share_to_library", true)
+		if err := saveProjectSettings(db, settings); err != nil {
+			return nil, err
+		}
+	}
+	return settings, nil
+}
+
+func (a *App) handleLibrarySettings(w http.ResponseWriter, r *http.Request) {
+	ctx := mustCtx(r)
+	args := map[string]any{"_project_id": projectScopeFromRequest(ctx, r)}
+	switch r.Method {
+	case http.MethodGet:
+	case http.MethodPatch, http.MethodPost, http.MethodPut:
+		var body struct {
+			ShareToLibrary *bool `json:"share_to_library"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if body.ShareToLibrary != nil {
+			args["share_to_library"] = *body.ShareToLibrary
+		}
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	out, err := a.toolLibrarySettings(ctx, args)
+	writeJSONOrErr(w, out, err)
+}
+
+func (a *App) handleSpend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ctx := mustCtx(r)
+	out, err := projectSpendSummary(ctx.AppDB(), projectScopeFromRequest(ctx, r), time.Now())
+	writeJSONOrErr(w, out, err)
 }

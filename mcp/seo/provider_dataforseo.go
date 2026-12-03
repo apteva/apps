@@ -195,10 +195,10 @@ func refreshDomainViaDataForSEO(ctx *sdk.AppCtx, connID int64, d *Domain, loc *S
 	now := time.Now().Unix()
 	res, err := ctx.AppDB().Exec(
 		`INSERT INTO domain_metrics
-		    (domain_id, location_id, provider, ts, country_iso, organic_traffic,
+		    (host_id, location_id, provider, ts, country_iso, organic_traffic,
 		     organic_keywords, paid_traffic, paid_keywords, raw_json)
 		 VALUES (?, ?, 'dataforseo', ?, ?, ?, ?, ?, ?, ?)`,
-		d.ID, loc.ID, now, loc.CountryISO,
+		d.HostID, loc.ID, now, loc.CountryISO,
 		int64(m.Organic.ETV), m.Organic.Count,
 		int64(m.Paid.ETV), m.Paid.Count,
 		string(taskRaw),
@@ -303,7 +303,8 @@ func refreshRankedKeywordsViaDataForSEO(ctx *sdk.AppCtx, connID int64, d *Domain
 	defer tx.Rollback()
 
 	summary := rankedKeywordRefreshSummary{}
-	if err := replaceRankingObservation(tx, d.ID, loc.ID, "dataforseo", "desktop", observedDate, now); err != nil {
+	var termIDs []int64
+	if err := replaceRankingObservation(tx, d.HostID, loc.ID, "dataforseo", "desktop", observedDate, now); err != nil {
 		return rankedKeywordRefreshSummary{}, fmt.Errorf("replace current ranking observation: %w", err)
 	}
 	for _, item := range parsed.Items {
@@ -312,14 +313,12 @@ func refreshRankedKeywordsViaDataForSEO(ctx *sdk.AppCtx, connID int64, d *Domain
 		if keywordText == "" || rankURL == "" {
 			continue
 		}
-		keywordID, createdKeyword, err := upsertRankedKeyword(tx, "dataforseo", "google", d.ProjectID, keywordText, loc, item.KeywordData.SearchVolume, item.KeywordData.KeywordDifficulty, item.KeywordData.CPC, item)
+		termID, err := upsertRankedTerm(tx, "dataforseo", "google", keywordText, loc, d.privateScope, item.KeywordData.SearchVolume, item.KeywordData.KeywordDifficulty, item.KeywordData.CPC, item)
 		if err != nil {
 			return rankedKeywordRefreshSummary{}, err
 		}
-		if createdKeyword {
-			summary.KeywordRows++
-		}
-		if createdPage, err := upsertPageForRankURL(tx, d.ID, rankURL, item.RankedSERPElement.SerpItem.Title); err != nil {
+		termIDs = append(termIDs, termID)
+		if createdPage, err := upsertPageForRankURL(tx, d.HostID, rankURL, item.RankedSERPElement.SerpItem.Title); err != nil {
 			return rankedKeywordRefreshSummary{}, err
 		} else if createdPage {
 			summary.PageRows++
@@ -328,14 +327,14 @@ func refreshRankedKeywordsViaDataForSEO(ctx *sdk.AppCtx, connID int64, d *Domain
 		raw, _ := json.Marshal(item)
 		if _, err := tx.Exec(
 			`INSERT INTO rankings
-			   (domain_id, keyword_id, location_id, provider, ts, observed_date, rank, rank_url, device, serp_features_json)
+			   (host_id, term_id, location_id, provider, ts, observed_date, rank, rank_url, device, serp_features_json)
 			 VALUES (?, ?, ?, 'dataforseo', ?, ?, ?, ?, 'desktop', ?)
-			 ON CONFLICT(domain_id, keyword_id, location_id, provider, rank_url, device, observed_date)
+			 ON CONFLICT(host_id, term_id, location_id, provider, rank_url, device, observed_date)
 			 DO UPDATE SET
 			    ts = excluded.ts,
 			    rank = excluded.rank,
 			    serp_features_json = excluded.serp_features_json`,
-			d.ID, keywordID, loc.ID, now, observedDate, rank, rankURL, string(raw),
+			d.HostID, termID, loc.ID, now, observedDate, rank, rankURL, string(raw),
 		); err != nil {
 			return rankedKeywordRefreshSummary{}, fmt.Errorf("upsert ranking for %q: %w", keywordText, err)
 		}
@@ -344,10 +343,13 @@ func refreshRankedKeywordsViaDataForSEO(ctx *sdk.AppCtx, connID int64, d *Domain
 	if _, err := tx.Exec(
 		`UPDATE ranking_observations
 		    SET result_count = ?, ts = ?
-		  WHERE domain_id = ? AND location_id = ? AND provider = 'dataforseo'
+		  WHERE host_id = ? AND location_id = ? AND provider = 'dataforseo'
 		    AND device = 'desktop' AND observed_date = ?`,
-		summary.RankingRows, now, d.ID, loc.ID, observedDate); err != nil {
+		summary.RankingRows, now, d.HostID, loc.ID, observedDate); err != nil {
 		return rankedKeywordRefreshSummary{}, fmt.Errorf("finalize ranking observation: %w", err)
+	}
+	if err := refreshTermLibraryMetrics(tx, termIDs...); err != nil {
+		return rankedKeywordRefreshSummary{}, err
 	}
 	if len(parsed.Items) == 0 {
 		summary.Note = "ranked_keywords returned zero items"
@@ -358,69 +360,57 @@ func refreshRankedKeywordsViaDataForSEO(ctx *sdk.AppCtx, connID int64, d *Domain
 	return summary, nil
 }
 
-func replaceRankingObservation(tx *sql.Tx, domainID, locationID int64, provider, device, observedDate string, ts int64) error {
+func replaceRankingObservation(tx *sql.Tx, hostID, locationID int64, provider, device, observedDate string, ts int64) error {
 	if _, err := tx.Exec(
 		`DELETE FROM rankings
-		  WHERE domain_id = ? AND location_id = ? AND provider = ?
+		  WHERE host_id = ? AND location_id = ? AND provider = ?
 		    AND device = ? AND observed_date = ?`,
-		domainID, locationID, provider, device, observedDate); err != nil {
+		hostID, locationID, provider, device, observedDate); err != nil {
 		return err
 	}
 	_, err := tx.Exec(
 		`INSERT INTO ranking_observations
-		    (domain_id, location_id, provider, device, ts, observed_date, result_count)
+		    (host_id, location_id, provider, device, ts, observed_date, result_count)
 		 VALUES (?, ?, ?, ?, ?, ?, 0)
-		 ON CONFLICT(domain_id, location_id, provider, device, observed_date)
+		 ON CONFLICT(host_id, location_id, provider, device, observed_date)
 		 DO UPDATE SET ts = excluded.ts, result_count = 0`,
-		domainID, locationID, provider, device, ts, observedDate)
+		hostID, locationID, provider, device, ts, observedDate)
 	return err
 }
 
-func upsertRankedKeyword(tx *sql.Tx, provider, searchEngine, projectID, text string, loc *SEOLocation, volume *int64, difficulty *int64, cpc *float64, raw any) (id int64, created bool, err error) {
-	country := ""
-	if loc.CountryISO != nil {
-		country = strings.ToUpper(*loc.CountryISO)
-	}
-	res, err := tx.Exec(
-		`INSERT INTO keywords (project_id, search_engine, text, location_id, country_iso, language_iso)
-		   VALUES (?, ?, ?, ?, ?, ?)
-		   ON CONFLICT(project_id, text, location_id) DO NOTHING`,
-		projectID, searchEngine, text, loc.ID, country, strings.ToLower(loc.LanguageCode))
+// upsertRankedTerm records a keyword a domain ranks for as a shared term
+// and stores the metrics the ranked-keywords response carried. It does not
+// touch any project's keyword list: applyRankedKeywordsToProject does that
+// for the project that asked, on fresh fetches and cache hits alike.
+func upsertRankedTerm(tx *sql.Tx, provider, searchEngine, text string, loc *SEOLocation, privateScope string, volume *int64, difficulty *int64, cpc *float64, raw any) (int64, error) {
+	country, lang := locationLocale(loc)
+	termID, err := upsertTerm(tx, searchEngine, text, loc.ID, country, lang, "ranked", privateScope)
 	if err != nil {
-		return 0, false, fmt.Errorf("upsert ranked keyword %q: %w", text, err)
-	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		created = true
-	}
-	if err := tx.QueryRow(
-		`SELECT id FROM keywords WHERE project_id = ? AND text = ? AND location_id = ?`,
-		projectID, text, loc.ID,
-	).Scan(&id); err != nil {
-		return 0, false, fmt.Errorf("lookup ranked keyword %q: %w", text, err)
+		return 0, fmt.Errorf("upsert ranked keyword %q: %w", text, err)
 	}
 	rawText, _ := json.Marshal(raw)
 	if _, err := tx.Exec(
 		`INSERT INTO keyword_metrics
-		   (keyword_id, location_id, provider, ts, volume, difficulty, cpc_usd, raw_json)
+		   (term_id, location_id, provider, ts, volume, difficulty, cpc_usd, raw_json)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, loc.ID, provider, time.Now().Unix(), volume, difficulty, cpc, string(rawText),
+		termID, loc.ID, provider, time.Now().Unix(), volume, difficulty, cpc, string(rawText),
 	); err != nil {
-		return 0, false, fmt.Errorf("insert ranked keyword metrics for %q: %w", text, err)
+		return 0, fmt.Errorf("insert ranked keyword metrics for %q: %w", text, err)
 	}
-	return id, created, nil
+	return termID, nil
 }
 
-func upsertPageForRankURL(tx *sql.Tx, domainID int64, rawURL string, title string) (bool, error) {
+func upsertPageForRankURL(tx *sql.Tx, hostID int64, rawURL string, title string) (bool, error) {
 	path := pagePathFromURL(rawURL)
 	if path == "" {
 		return false, nil
 	}
 	res, err := tx.Exec(
-		`INSERT INTO pages (domain_id, path, label)
+		`INSERT INTO pages (host_id, path, label)
 		   VALUES (?, ?, ?)
-		   ON CONFLICT(domain_id, path) DO UPDATE SET
+		   ON CONFLICT(host_id, path) DO UPDATE SET
 		     label = CASE WHEN excluded.label != '' THEN excluded.label ELSE pages.label END`,
-		domainID, path, strings.TrimSpace(title))
+		hostID, path, strings.TrimSpace(title))
 	if err != nil {
 		return false, fmt.Errorf("upsert page %q: %w", path, err)
 	}
@@ -517,7 +507,7 @@ func refreshKeywordViaDataForSEO(ctx *sdk.AppCtx, connID int64, k *Keyword, loc 
 	if loc.ID != k.LocationID {
 		return nil, fmt.Errorf("keyword %d belongs to location %d, not %d", k.ID, k.LocationID, loc.ID)
 	}
-	jobs, err := createKeywordMetricJobs(ctx.AppDB(), k.ProjectID, []int64{k.ID})
+	jobs, err := createKeywordMetricJobsForce(ctx.AppDB(), k.ProjectID, []int64{k.ID}, true)
 	if err != nil {
 		return nil, err
 	}
@@ -532,15 +522,15 @@ func refreshKeywordViaDataForSEO(ctx *sdk.AppCtx, connID int64, k *Keyword, loc 
 	if completed.Status != "completed" && completed.Status != "partial" {
 		return nil, fmt.Errorf("keyword metrics refresh %s: %s", completed.Status, completed.LastError)
 	}
-	metrics, err := latestKeywordMetrics(ctx.AppDB(), k.ID, "dataforseo")
+	metrics, err := latestKeywordMetrics(ctx.AppDB(), k, "dataforseo")
 	if err != nil {
 		return nil, err
 	}
 	var historyRows int
 	if err := ctx.AppDB().QueryRow(
 		`SELECT COUNT(*) FROM keyword_volume_history
-		  WHERE keyword_id = ? AND location_id = ? AND provider = 'dataforseo'`,
-		k.ID, loc.ID).Scan(&historyRows); err != nil {
+		  WHERE term_id = ? AND location_id = ? AND provider = 'dataforseo'`,
+		k.TermID, loc.ID).Scan(&historyRows); err != nil {
 		return nil, err
 	}
 	items, err := listKeywordMetricJobItems(ctx.AppDB(), job.ID, completed.Status)
@@ -642,16 +632,16 @@ func refreshBacklinksViaDataForSEO(ctx *sdk.AppCtx, connID int64, d *Domain) (an
 		isNofollow := !b.Dofollow
 		_, err := tx.Exec(
 			`INSERT INTO backlinks
-			   (domain_id, provider, source_url, dest_url, anchor,
+			   (host_id, provider, source_url, dest_url, anchor,
 			    is_dofollow, is_nofollow, is_ugc, is_sponsored,
 			    source_authority, first_seen, last_seen, is_lost, raw_json)
 			 VALUES (?, 'dataforseo', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(domain_id, provider, source_url, dest_url, anchor)
+			 ON CONFLICT(host_id, provider, source_url, dest_url, anchor)
 			 DO UPDATE SET
 			    last_seen = excluded.last_seen,
 			    is_lost   = excluded.is_lost,
 			    raw_json  = excluded.raw_json`,
-			d.ID, b.URLFrom, b.URLTo, b.Anchor,
+			d.HostID, b.URLFrom, b.URLTo, b.Anchor,
 			boolToInt(b.Dofollow), boolToInt(isNofollow),
 			boolToInt(isUGC), boolToInt(isSponsored),
 			b.DomainFromRank,

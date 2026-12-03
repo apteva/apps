@@ -62,12 +62,16 @@ type keywordMetricJobItemStatus struct {
 type keywordMetricJobItem struct {
 	ItemID     int64
 	KeywordID  int64
+	TermID     int64
 	Text       string
 	SnapshotID sql.NullInt64
 }
 
 type keywordMetricJobCreateRequest struct {
 	KeywordIDs []int64 `json:"keyword_ids"`
+	// Force fetches every keyword again, even when shared metrics from the
+	// last 30 days already exist.
+	Force bool `json:"force,omitempty"`
 	Provider   string  `json:"provider,omitempty"`
 }
 
@@ -106,7 +110,7 @@ func (a *App) handleKeywordMetricJobs(w http.ResponseWriter, r *http.Request) {
 		}
 		balance := float64(0)
 		checked := map[int64]bool{}
-		jobs, err := createKeywordMetricJobsWithPreflight(mustCtx(r).AppDB(), pid, body.KeywordIDs, func(slug string) error {
+		jobs, err := createKeywordMetricJobsWithOptions(mustCtx(r).AppDB(), pid, body.KeywordIDs, body.Force, func(slug string) error {
 			if body.Provider != "" && !strings.EqualFold(body.Provider, slug) {
 				return &requestValidationError{Message: fmt.Sprintf("keyword metric job uses provider %q, not requested provider %q", slug, body.Provider)}
 			}
@@ -228,12 +232,21 @@ func preflightDataForSEO(ctx *sdk.AppCtx, connID int64) (float64, error) {
 }
 
 func createKeywordMetricJobs(db *sql.DB, pid string, keywordIDs []int64) ([]keywordMetricJob, error) {
-	return createKeywordMetricJobsWithPreflight(db, pid, keywordIDs, nil)
+	return createKeywordMetricJobsWithOptions(db, pid, keywordIDs, false, nil)
+}
+
+func createKeywordMetricJobsForce(db *sql.DB, pid string, keywordIDs []int64, force bool) ([]keywordMetricJob, error) {
+	return createKeywordMetricJobsWithOptions(db, pid, keywordIDs, force, nil)
+}
+
+func createKeywordMetricJobsWithPreflight(db *sql.DB, pid string, keywordIDs []int64, preflight func(string) error) ([]keywordMetricJob, error) {
+	return createKeywordMetricJobsWithOptions(db, pid, keywordIDs, false, preflight)
 }
 
 // Validate every group and its provider before creating any jobs. A rejected
 // request must not leave permanently queued rows with no worker to run them.
-func createKeywordMetricJobsWithPreflight(db *sql.DB, pid string, keywordIDs []int64, preflight func(string) error) ([]keywordMetricJob, error) {
+// A forced job never joins an unforced active job: it must fetch again.
+func createKeywordMetricJobsWithOptions(db *sql.DB, pid string, keywordIDs []int64, force bool, preflight func(string) error) ([]keywordMetricJob, error) {
 	keywordIDs = uniquePositiveInt64s(keywordIDs)
 	if len(keywordIDs) == 0 {
 		return nil, errors.New("keyword_ids required")
@@ -302,8 +315,9 @@ func createKeywordMetricJobsWithPreflight(db *sql.DB, pid string, keywordIDs []i
 				   JOIN keyword_metric_job_items ji ON ji.job_id = j.id
 				  WHERE j.project_id = ? AND j.provider = ? AND j.location_id = ?
 				    AND j.status IN ('pending', 'running') AND ji.keyword_id = ?
+				    AND (j.force = 1 OR ? = 0)
 				  ORDER BY j.id DESC LIMIT 1`,
-				pid, g.Provider, g.LocationID, keywordID,
+				pid, g.Provider, g.LocationID, keywordID, boolToInt(force),
 			).Scan(&activeJobID)
 			if err == nil {
 				if !returnedJobIDs[activeJobID] {
@@ -331,9 +345,9 @@ func createKeywordMetricJobsWithPreflight(db *sql.DB, pid string, keywordIDs []i
 		res, err := tx.Exec(
 			`INSERT INTO keyword_metric_jobs
 			   (project_id, provider, search_engine, location_id, status, phase,
-			    total_keywords, incomplete_keywords, created_at, updated_at)
-			 VALUES (?, ?, 'google', ?, 'pending', 'queued', ?, ?, ?, ?)`,
-			pid, g.Provider, g.LocationID, len(newIDs), len(newIDs), now, now)
+			    total_keywords, incomplete_keywords, force, created_at, updated_at)
+			 VALUES (?, ?, 'google', ?, 'pending', 'queued', ?, ?, ?, ?, ?)`,
+			pid, g.Provider, g.LocationID, len(newIDs), len(newIDs), boolToInt(force), now, now)
 		if err != nil {
 			tx.Rollback()
 			return nil, err
@@ -386,6 +400,14 @@ func runKeywordMetricJob(ctx *sdk.AppCtx, jobID int64) error {
 		setKeywordMetricJobError(db, jobID, err)
 		return err
 	}
+	remaining, err := reuseFreshKeywordMetrics(db, job, loc.ID)
+	if err != nil {
+		setKeywordMetricJobError(db, jobID, err)
+		return err
+	}
+	if remaining == 0 {
+		return finalizeKeywordMetricJob(db, jobID)
+	}
 	if _, err := preflightDataForSEO(ctx, connID); err != nil {
 		setKeywordMetricJobError(db, jobID, err)
 		return err
@@ -399,6 +421,71 @@ func runKeywordMetricJob(ctx *sdk.AppCtx, jobID int64) error {
 		return err
 	}
 	return finalizeKeywordMetricJob(db, jobID)
+}
+
+// reuseFreshKeywordMetrics completes, without a provider call, every item
+// whose shared term already has volume and difficulty from the last 30 days.
+// Forced jobs reuse nothing. Returns how many items still need fetching.
+func reuseFreshKeywordMetrics(db *sql.DB, job *keywordMetricJob, locationID int64) (int, error) {
+	var force int
+	if err := db.QueryRow(`SELECT force FROM keyword_metric_jobs WHERE id = ?`, job.ID).Scan(&force); err != nil {
+		return 0, err
+	}
+	if force == 0 {
+		cutoff := time.Now().Add(-defaultFetchMaxAge[fetchKindKeywordMetrics]).Unix()
+		rows, err := db.Query(
+			`SELECT ji.id, k.term_id,
+			        (SELECT m.id FROM keyword_metrics m
+			          WHERE m.term_id = k.term_id AND m.location_id = ? AND m.provider = ?
+			            AND m.volume IS NOT NULL AND m.difficulty IS NOT NULL AND m.ts >= ?
+			          ORDER BY m.ts DESC, m.id DESC LIMIT 1)
+			   FROM keyword_metric_job_items ji JOIN keywords k ON k.id = ji.keyword_id
+			  WHERE ji.job_id = ? AND (ji.volume_done = 0 OR ji.difficulty_done = 0)
+			    AND k.term_id IS NOT NULL`,
+			locationID, job.Provider, cutoff, job.ID)
+		if err != nil {
+			return 0, err
+		}
+		type reuse struct{ itemID, termID, metricID int64 }
+		var reused []reuse
+		for rows.Next() {
+			var r reuse
+			var metricID sql.NullInt64
+			if err := rows.Scan(&r.itemID, &r.termID, &metricID); err != nil {
+				rows.Close()
+				return 0, err
+			}
+			if metricID.Valid {
+				r.metricID = metricID.Int64
+				reused = append(reused, r)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, err
+		}
+		now := time.Now().Unix()
+		for _, r := range reused {
+			if _, err := db.Exec(
+				`UPDATE keyword_metric_job_items
+				    SET metric_snapshot_id = ?, volume_done = 1, difficulty_done = 1,
+				        volume_unavailable = 0, difficulty_unavailable = 0,
+				        last_error = '', updated_at = ?
+				  WHERE id = ?`, r.metricID, now, r.itemID); err != nil {
+				return 0, err
+			}
+			logSpend(db, job.ProjectID, fetchKindKeywordMetrics, job.Provider, keyPair(r.termID, locationID), 1, true, nil)
+		}
+		if len(reused) > 0 {
+			refreshKeywordMetricJobCounts(db, job.ID)
+		}
+	}
+	var remaining int
+	err := db.QueryRow(
+		`SELECT COUNT(*) FROM keyword_metric_job_items
+		  WHERE job_id = ? AND ((volume_done = 0 AND volume_unavailable = 0)
+		                     OR (difficulty_done = 0 AND difficulty_unavailable = 0))`, job.ID).Scan(&remaining)
+	return remaining, err
 }
 
 func loadKeywordMetricJobRuntime(ctx *sdk.AppCtx, jobID int64) (*keywordMetricJob, *SEOLocation, int64, error) {
@@ -458,6 +545,7 @@ func runKeywordMetricVolumePhase(ctx *sdk.AppCtx, job *keywordMetricJob, loc *SE
 		if err := persistKeywordVolumeBatch(ctx.AppDB(), loc.ID, batch, values); err != nil {
 			return err
 		}
+		logSpend(ctx.AppDB(), job.ProjectID, fetchKindKeywordMetrics, job.Provider, "volume:"+strconv.FormatInt(loc.ID, 10), len(batch), false, nil)
 		refreshKeywordMetricJobCounts(ctx.AppDB(), job.ID)
 	}
 	return nil
@@ -494,6 +582,7 @@ func runKeywordMetricDifficultyPhase(ctx *sdk.AppCtx, job *keywordMetricJob, loc
 		if err := persistKeywordDifficultyBatch(ctx.AppDB(), loc.ID, batch, values); err != nil {
 			return err
 		}
+		logSpend(ctx.AppDB(), job.ProjectID, fetchKindKeywordMetrics, job.Provider, "difficulty:"+strconv.FormatInt(loc.ID, 10), len(batch), false, nil)
 		refreshKeywordMetricJobCounts(ctx.AppDB(), job.ID)
 	}
 	return nil
@@ -584,11 +673,11 @@ func persistKeywordVolumeBatch(db *sql.DB, locationID int64, batch []keywordMetr
 				continue
 			}
 			if _, err := tx.Exec(
-				`INSERT INTO keyword_volume_history (keyword_id, location_id, provider, year, month, volume)
+				`INSERT INTO keyword_volume_history (term_id, location_id, provider, year, month, volume)
 				 VALUES (?, ?, 'dataforseo', ?, ?, ?)
-				 ON CONFLICT(keyword_id, location_id, provider, year, month)
+				 ON CONFLICT(term_id, location_id, provider, year, month)
 				 DO UPDATE SET volume = excluded.volume`,
-				pending.KeywordID, locationID, month.Year, month.Month, month.Volume); err != nil {
+				pending.TermID, locationID, month.Year, month.Month, month.Volume); err != nil {
 				return err
 			}
 		}
@@ -599,6 +688,9 @@ func persistKeywordVolumeBatch(db *sql.DB, locationID int64, batch []keywordMetr
 			        last_error = '', updated_at = ? WHERE id = ?`, snapshotID, now, pending.ItemID); err != nil {
 			return err
 		}
+	}
+	if err := refreshTermLibraryMetrics(tx, batchTermIDs(batch)...); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -637,6 +729,9 @@ func persistKeywordDifficultyBatch(db *sql.DB, locationID int64, batch []keyword
 			return err
 		}
 	}
+	if err := refreshTermLibraryMetrics(tx, batchTermIDs(batch)...); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -649,8 +744,8 @@ func ensureJobMetricSnapshot(tx *sql.Tx, pending keywordMetricJobItem, locationI
 		}
 	} else {
 		res, err := tx.Exec(
-			`INSERT INTO keyword_metrics (keyword_id, location_id, provider, ts, raw_json)
-			 VALUES (?, ?, 'dataforseo', ?, '{}')`, pending.KeywordID, locationID, time.Now().Unix())
+			`INSERT INTO keyword_metrics (term_id, location_id, provider, ts, raw_json)
+			 VALUES (?, ?, 'dataforseo', ?, '{}')`, pending.TermID, locationID, time.Now().Unix())
 		if err != nil {
 			return 0, "", err
 		}
@@ -686,7 +781,7 @@ func pendingKeywordMetricItems(db *sql.DB, jobID int64, field string) ([]keyword
 		unavailableColumn = "difficulty_unavailable"
 	}
 	rows, err := db.Query(
-		`SELECT ji.id, ji.keyword_id, k.text, ji.metric_snapshot_id
+		`SELECT ji.id, ji.keyword_id, COALESCE(k.term_id, 0), k.text, ji.metric_snapshot_id
 		   FROM keyword_metric_job_items ji JOIN keywords k ON k.id = ji.keyword_id
 		  WHERE ji.job_id = ? AND ji.`+column+` = 0 AND ji.`+unavailableColumn+` = 0
 		  ORDER BY ji.keyword_id`, jobID)
@@ -697,7 +792,7 @@ func pendingKeywordMetricItems(db *sql.DB, jobID int64, field string) ([]keyword
 	out := []keywordMetricJobItem{}
 	for rows.Next() {
 		var item keywordMetricJobItem
-		if err := rows.Scan(&item.ItemID, &item.KeywordID, &item.Text, &item.SnapshotID); err != nil {
+		if err := rows.Scan(&item.ItemID, &item.KeywordID, &item.TermID, &item.Text, &item.SnapshotID); err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -915,6 +1010,16 @@ func uniquePositiveInt64s(values []int64) []int64 {
 		}
 		seen[value] = struct{}{}
 		out = append(out, value)
+	}
+	return out
+}
+
+func batchTermIDs(batch []keywordMetricJobItem) []int64 {
+	out := make([]int64, 0, len(batch))
+	for _, item := range batch {
+		if item.TermID > 0 {
+			out = append(out, item.TermID)
+		}
 	}
 	return out
 }

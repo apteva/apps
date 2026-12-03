@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: seo
 display_name: SEO
-version: 0.7.2
+version: 0.8.0
 description: |
   Generic SEO research workbench. Track domains, keywords, rankings,
   and backlinks; pull metrics from any provider behind one pluggable
@@ -90,6 +90,12 @@ description: |
         metric availability, returns successful partial keyword refreshes,
         serializes and deduplicates metric work, exposes per-keyword progress,
         and adds DataForSEO Retry-After guidance.
+  v0.8.0: shares market data across projects in a global install. Metrics,
+        rankings, backlinks and SERPs are stored once per keyword or host;
+        a fresh enough result is reused at no charge, the project that
+        starts a fetch pays, and concurrent fetches of the same data wait
+        for one provider call. Adds a shared keyword and domain library
+        (shared by default, per-project opt-out) and a monthly spend view.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/seo
@@ -141,8 +147,8 @@ provides:
     - { name: entities_list, description: "List tracked search entities. Args: search_engine?, entity_type?, limit?." }
     - { name: entities_get, description: "Read one tracked search entity. Args: id." }
     - { name: entities_remove, description: "Remove one tracked search entity. Args: id." }
-    - { name: serp_search, description: "Run a paid provider SERP search and cache ranked results. Args: provider?, search_engine? (google default or youtube), keyword or keyword_id, location_id or country_iso+language_code, depth?. YouTube stores video results only." }
-    - { name: keyword_ideas, description: "Find keyword/content ideas. Args: provider?, search_engine? (google default or youtube), seed_keywords or keywords, location_id or country_iso+language_code, limit?, refresh?." }
+    - { name: serp_search, description: "Run a provider SERP search, or reuse a shared result from the last 24 hours at no charge. Args: provider?, search_engine? (google default or youtube), keyword or keyword_id, location_id or country_iso+language_code, depth?, force?, max_age_hours?. YouTube stores video results only." }
+    - { name: keyword_ideas, description: "Find keyword/content ideas; shared results from the last 30 days are reused at no charge. Args: provider?, search_engine? (google default or youtube), seed_keywords or keywords, location_id or country_iso+language_code, limit?, refresh?, force?, max_age_hours?." }
     - { name: rankings_for_entity, description: "List cached ranking rows for a generic search entity. Args: entity_id, provider? (default binding; all for every provider), since?, limit?." }
     - { name: rankings_for_keywords, description: "List cached SERP rankings for multiple keywords. Args: keyword_ids, provider? (default binding; all for every provider), since?, limit?, history?." }
     - { name: rank_trackers_list, description: "List automatic rank trackers, refresh frequency, and status. Args: keyword_id?." }
@@ -153,12 +159,17 @@ provides:
     - { name: domains_add,    description: "Add a domain (hostname) to track. Args: host (required), label?, location_id? or country_iso+language_code? for the default locale." }
     - { name: domains_list,   description: "List tracked domains in this scope." }
     - { name: domains_get,    description: "Read one domain plus its latest metrics snapshot. Args: id, provider? (default binding; all for newest across providers)." }
-    - { name: domains_remove, description: "Remove a domain. Cascades to its pages, metrics, rankings, backlinks. Args: id." }
+    - { name: domains_remove, description: "Remove a domain from this project. Shared metrics, rankings, pages and backlinks stay for other projects. Args: id." }
     # ── keyword CRUD (v0.1) ─────────────────────────────────────────
     - { name: keywords_add,    description: "Add a keyword to track. Args: text (required), location_id or country_iso+language_code. No implicit locale fallback is applied." }
     - { name: keywords_list,   description: "List keywords in this scope. Args: provider? (default binding; all for every provider), search_engine?, country_iso?, limit? (default 200)." }
     - { name: keywords_get,    description: "Read one keyword plus its latest metrics snapshot. Args: id, provider? (default binding; all for newest across providers)." }
-    - { name: keywords_remove, description: "Remove a keyword. Cascades to its metrics, volume history, rankings. Args: id." }
+    - { name: keywords_remove, description: "Remove a keyword from this project. Shared metrics, volume history and SERPs stay for other projects. Args: id." }
+    - { name: keyword_library_search, description: "Search the shared keyword library: every keyword any project has seen, with the latest volume, difficulty and CPC. Free; no provider call." }
+    - { name: keywords_add_from_library, description: "Add library keywords to this project by term_ids. Free; reuses existing metrics." }
+    - { name: domain_library_search, description: "Search the shared domain library with the latest cached metrics. Free; no provider call." }
+    - { name: spend_summary, description: "This month's provider calls, cache hits and charged amounts for this project." }
+    - { name: library_settings, description: "Read or set whether this project's new discoveries are shared to the library (share_to_library, default true)." }
     # ── read-only views (v0.2) ──────────────────────────────────────
     # Refresh tools are deliberately NOT exposed as MCP. The agent
     # reads cached rows here and uses last_refreshed_at to flag

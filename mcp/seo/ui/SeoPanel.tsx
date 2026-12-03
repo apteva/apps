@@ -143,7 +143,65 @@ interface KeywordMetricJob {
   updated_at: number;
 }
 
-interface KeywordRefreshResult {
+// Every refresh and paid search reports whether it reused shared data.
+interface FetchOutcome {
+  cache_hit?: boolean;
+  joined?: boolean;
+  charged?: boolean;
+  fetched_at?: number;
+}
+
+interface LibraryTerm {
+  term_id: number;
+  keyword: string;
+  search_engine: string;
+  location_id: number;
+  country_iso?: string | null;
+  volume?: number | null;
+  difficulty?: number | null;
+  cpc_usd?: number | null;
+  metrics_fetched_at?: number | null;
+  source?: string;
+  last_seen_at?: number;
+  in_project?: boolean;
+  keyword_id?: number | null;
+}
+
+interface LibraryHost {
+  host_id: number;
+  host: string;
+  organic_traffic?: number | null;
+  organic_keywords?: number | null;
+  authority_score?: number | null;
+  backlinks_count?: number | null;
+  metrics_fetched_at?: number | null;
+  in_project?: boolean;
+  domain_id?: number | null;
+}
+
+interface SpendKind {
+  kind: string;
+  provider_calls: number;
+  cache_hits: number;
+  charged_usd: number;
+}
+
+interface SpendSummary {
+  month: string;
+  provider_calls: number;
+  cache_hits: number;
+  charged_usd: number;
+  cost_note: string;
+  kinds: SpendKind[];
+}
+
+interface CachedRetry {
+  label: string;
+  fetchedAt?: number;
+  run(): Promise<void>;
+}
+
+interface KeywordRefreshResult extends FetchOutcome {
   status: "completed" | "partial";
   available: string[];
   unavailable: string[];
@@ -276,7 +334,7 @@ interface PageRankingSummary {
 type SearchEngine = "google" | "youtube";
 type SEOProvider = "dataforseo" | "yepapi";
 type RefreshFrequency = "daily" | "weekly" | "monthly";
-type View = "overview" | "domains" | "keywords" | "explorer" | "settings";
+type View = "overview" | "domains" | "keywords" | "explorer" | "library" | "settings";
 type ExplorerMode = "research" | "entities";
 
 interface ProviderStatus {
@@ -294,6 +352,7 @@ const navigation: { id: View; label: string }[] = [
   { id: "domains", label: "Domains" },
   { id: "keywords", label: "Keywords" },
   { id: "explorer", label: "Explorer" },
+  { id: "library", label: "Library" },
   { id: "settings", label: "Settings" },
 ];
 const inputCls =
@@ -307,6 +366,34 @@ function fmt(n?: number | null): string {
   if (n === null || n === undefined) return "-";
   return n.toLocaleString();
 }
+
+function ago(ts?: number | null): string {
+  if (!ts) return "earlier";
+  const seconds = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+  if (seconds < 90) return "just now";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 90) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 36) return `${hours} h ago`;
+  return `${Math.round(hours / 24)} days ago`;
+}
+
+// sharedNote describes a refresh that reused shared data instead of paying.
+function sharedNote(outcome: FetchOutcome | null | undefined): string {
+  if (!outcome) return "";
+  if (outcome.joined) return "joined a fetch already running, no charge";
+  if (outcome.cache_hit) return `updated ${ago(outcome.fetched_at)}, no charge`;
+  return "";
+}
+
+const spendKindLabels: Record<string, string> = {
+  domain: "Domain overviews",
+  backlinks: "Backlinks",
+  serp: "SERP searches",
+  serp_tracking: "Scheduled rank checks",
+  keyword_ideas: "Keyword ideas",
+  keyword_metrics: "Keyword metrics",
+};
 
 function date(ts?: number): string {
   if (!ts) return "-";
@@ -405,6 +492,18 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [err, setErr] = useState("");
+  const [cachedRetry, setCachedRetry] = useState<CachedRetry | null>(null);
+
+  // noteOutcome reports a cache hit and offers a forced refetch.
+  function noteOutcome(outcome: FetchOutcome | null | undefined, label: string, run: () => Promise<void>): string {
+    const note = sharedNote(outcome);
+    if (note) {
+      setCachedRetry({ label, fetchedAt: outcome?.fetched_at, run });
+    } else {
+      setCachedRetry(null);
+    }
+    return note;
+  }
 
   const withParams = useCallback(
     (extra: Record<string, string> = {}) =>
@@ -694,7 +793,7 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     }
   }
 
-  async function refreshDomain(domain: Domain, backlinks = false) {
+  async function refreshDomain(domain: Domain, backlinks = false, force = false) {
     setBusy(true);
     setErr("");
     try {
@@ -702,8 +801,9 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
       const params = {
         ...(loc ? { location_id: String(loc) } : {}),
         ...(provider ? { provider } : {}),
+        ...(force ? { force: "true" } : {}),
       };
-      await api<Record<string, unknown>>(
+      const outcome = await api<FetchOutcome>(
         "POST",
         backlinks ? `/domains/${domain.id}/backlinks/refresh` : `/domains/${domain.id}/refresh`,
         params,
@@ -720,8 +820,10 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
       } else {
         await reloadBacklinkInsights(domain.id);
       }
-      setStatus(backlinks ? "Backlinks refreshed" : "Domain metrics refreshed");
-      pushActivity(`${backlinks ? "Backlinks" : "Domain metrics"} refreshed for ${domain.host}`);
+      const label = backlinks ? "Backlinks" : "Domain metrics";
+      const note = noteOutcome(outcome, `${label} for ${domain.host}`, () => refreshDomain(domain, backlinks, true));
+      setStatus(note ? `${label} ${note}` : `${label} refreshed`);
+      pushActivity(`${label} ${note || "refreshed"} for ${domain.host}`);
     } catch (e) {
       setErr((e as Error).message);
     } finally {
@@ -729,20 +831,24 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     }
   }
 
-  async function refreshKeyword(keyword: Keyword) {
+  async function refreshKeyword(keyword: Keyword, force = false) {
     setBusy(true);
     setErr("");
     try {
       const result = await api<KeywordRefreshResult>("POST", `/keywords/${keyword.id}/refresh`, {
         location_id: String(keyword.location_id),
         ...(provider ? { provider } : {}),
+        ...(force ? { force: "true" } : {}),
       });
       await reloadKeywords();
       setSelectedKeyword(keyword);
       const detail = await callTool<{ keyword: Keyword; metrics: KeywordMetrics | null }>("keywords_get", { id: keyword.id, ...(provider ? { provider } : {}) });
       setKeywordMetrics(detail.metrics || null);
       const unavailable = result.unavailable || [];
-      const message = result.status === "partial"
+      const note = noteOutcome(result, `Metrics for ${keyword.text}`, () => refreshKeyword(keyword, true));
+      const message = note
+        ? `Keyword metrics ${note}`
+        : result.status === "partial"
         ? `Keyword refreshed; ${unavailable.join(" and ") || "some metrics"} unavailable from provider`
         : "Keyword refreshed";
       setStatus(message);
@@ -840,20 +946,22 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     }
   }
 
-  async function refreshKeywordSERP(keyword: Keyword) {
+  async function refreshKeywordSERP(keyword: Keyword, force = false) {
     setBusy(true);
     setErr("");
     try {
-      const resp = await callTool<{ results: SearchRanking[]; count: number }>("serp_search", {
+      const resp = await callTool<{ results: SearchRanking[]; count: number } & FetchOutcome>("serp_search", {
         ...(provider ? { provider } : {}),
         search_engine: keyword.search_engine || searchEngine,
         keyword_id: keyword.id,
         location_id: keyword.location_id,
         depth: 20,
+        ...(force ? { force: true } : {}),
       });
       setSerpResults(resp.results || []);
       await Promise.all([reloadEntities(), reloadOpportunities()]);
-      setStatus(`Cached ${fmt(resp.count || 0)} ${(keyword.search_engine || searchEngine)} results`);
+      const note = noteOutcome(resp, `Results for ${keyword.text}`, () => refreshKeywordSERP(keyword, true));
+      setStatus(note ? `${fmt(resp.count || 0)} results ${note}` : `Cached ${fmt(resp.count || 0)} ${(keyword.search_engine || searchEngine)} results`);
       pushActivity(`Searched ${(keyword.search_engine || searchEngine)}: ${keyword.text}`);
     } catch (e) {
       setErr((e as Error).message);
@@ -1011,6 +1119,31 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
         </div>
       )}
 
+      {cachedRetry && !err && (
+        <div className="mx-6 mt-4 px-3 py-2 rounded border border-border bg-surface-2 text-sm flex flex-wrap items-center justify-between gap-3">
+          <span className="text-text-dim">
+            {cachedRetry.label}: shared data updated {ago(cachedRetry.fetchedAt)}. No charge.
+          </span>
+          <span className="flex items-center gap-2">
+            <button
+              type="button"
+              className={buttonCls}
+              disabled={busy}
+              onClick={() => {
+                const retry = cachedRetry;
+                setCachedRetry(null);
+                void retry.run();
+              }}
+            >
+              Fetch new data
+            </button>
+            <button type="button" className="px-2 py-1.5 text-text-dim hover:text-text" onClick={() => setCachedRetry(null)} aria-label="Dismiss">
+              Dismiss
+            </button>
+          </span>
+        </div>
+      )}
+
       {view === "overview" && (
         <OverviewView
           domains={domains}
@@ -1162,6 +1295,21 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
         </div>
       )}
 
+      {view === "library" && (
+        <LibraryView
+          callTool={callTool}
+          locations={locations}
+          searchEngine={searchEngine}
+          busy={busy}
+          onAdded={async (message) => {
+            await Promise.all([reloadKeywords(), reloadDomains()]);
+            setStatus(message);
+            pushActivity(message);
+          }}
+          onError={(message) => setErr(message)}
+        />
+      )}
+
       {view === "settings" && (
         <SettingsView
           providers={providers}
@@ -1170,6 +1318,7 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
           activity={activity}
           onSync={syncLocations}
           busy={busy}
+          callTool={callTool}
         />
       )}
     </div>
@@ -1324,8 +1473,9 @@ function SettingsView(props: {
   activity: string[];
   onSync(): Promise<void>;
   busy: boolean;
+  callTool<T>(tool: string, args?: Record<string, unknown>): Promise<T>;
 }) {
-  const [section, setSection] = useState<"sources" | "locations" | "activity">("sources");
+  const [section, setSection] = useState<"sources" | "sharing" | "locations" | "activity">("sources");
   const [filter, setFilter] = useState("");
   const rows = props.locations.filter((location) => localeLabel(location).toLowerCase().includes(filter.toLowerCase())).slice(0, 500);
   const providerName = (value: string) => value === "dataforseo" ? "DataForSEO" : value === "yepapi" ? "YepAPI" : value;
@@ -1338,6 +1488,7 @@ function SettingsView(props: {
         </div>
         {([
           ["sources", "Data sources"],
+          ["sharing", "Sharing and spend"],
           ["locations", "Search locations"],
           ["activity", "Activity"],
         ] as const).map(([id, label]) => (
@@ -1386,7 +1537,366 @@ function SettingsView(props: {
             </div>
           </div>
         )}
+        {section === "sharing" && <SharingSettings callTool={props.callTool} />}
         {section === "activity" && <div className="max-w-3xl border border-border rounded overflow-hidden"><ActivityFeed rows={props.activity} /></div>}
+      </div>
+    </div>
+  );
+}
+
+function SharingSettings({ callTool }: { callTool<T>(tool: string, args?: Record<string, unknown>): Promise<T> }) {
+  const [share, setShare] = useState<boolean | null>(null);
+  const [spend, setSpend] = useState<SpendSummary | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      callTool<{ share_to_library: boolean }>("library_settings"),
+      callTool<SpendSummary>("spend_summary"),
+    ])
+      .then(([settings, summary]) => {
+        if (cancelled) return;
+        setShare(settings.share_to_library);
+        setSpend(summary);
+      })
+      .catch((e) => !cancelled && setError((e as Error).message));
+    return () => {
+      cancelled = true;
+    };
+  }, [callTool]);
+
+  async function toggle(next: boolean) {
+    setSaving(true);
+    setError("");
+    try {
+      const settings = await callTool<{ share_to_library: boolean }>("library_settings", { share_to_library: next });
+      setShare(settings.share_to_library);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="max-w-3xl space-y-6">
+      <div>
+        <h3 className="text-xl font-semibold">Sharing and spend</h3>
+        <p className="mt-1 text-sm text-text-dim">
+          In a global install, projects share market data: metrics, rankings, backlinks and search results are stored once.
+          The project that starts a fetch pays; any project that reuses fresh data pays nothing.
+        </p>
+      </div>
+      {error && <div className="p-3 rounded border border-red-500/30 bg-red-500/10 text-sm text-red-300">{error}</div>}
+      <div className="border border-border rounded p-4 flex items-start justify-between gap-4">
+        <div>
+          <div className="font-medium">Share discoveries to the library</div>
+          <div className="mt-1 text-xs text-text-dim">
+            New keywords and domains this project adds or finds become visible in every project's library.
+            Turning this off keeps future discoveries private to this project. Anything already shared stays shared.
+          </div>
+        </div>
+        <label className="flex items-center gap-2 text-sm shrink-0">
+          <input type="checkbox" checked={share ?? true} disabled={share === null || saving} onChange={(event) => toggle(event.target.checked)} />
+          {share === null ? "Loading" : share ? "On" : "Off"}
+        </label>
+      </div>
+      <div className="space-y-3">
+        <div className="flex items-end justify-between gap-4">
+          <h4 className="font-semibold">This month{spend ? ` (${spend.month})` : ""}</h4>
+          {spend && <div className="text-xs text-text-dim">{fmt(spend.provider_calls)} paid calls, {fmt(spend.cache_hits)} free reuses</div>}
+        </div>
+        <MetricGrid
+          rows={[
+            ["Provider calls", fmt(spend?.provider_calls)],
+            ["Reused at no charge", fmt(spend?.cache_hits)],
+            ["Charged", spend ? `$${spend.charged_usd.toFixed(4)}` : "-"],
+          ]}
+        />
+        <div className="border border-border rounded overflow-hidden">
+          <table className="w-full text-sm">
+            <thead className="bg-surface-2 text-text-dim">
+              <tr>
+                <th className="text-left font-medium px-3 py-2">Data</th>
+                <th className="text-right font-medium px-3 py-2">Paid calls</th>
+                <th className="text-right font-medium px-3 py-2">Reused</th>
+                <th className="text-right font-medium px-3 py-2">Charged</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(spend?.kinds || []).length === 0 ? (
+                <tr><td colSpan={4} className="px-3 py-4 text-text-dim">No provider activity this month.</td></tr>
+              ) : (spend?.kinds || []).map((row) => (
+                <tr key={row.kind} className="border-t border-border">
+                  <td className="px-3 py-2">{spendKindLabels[row.kind] || row.kind}</td>
+                  <td className="px-3 py-2 text-right">{fmt(row.provider_calls)}</td>
+                  <td className="px-3 py-2 text-right text-text-dim">{fmt(row.cache_hits)}</td>
+                  <td className="px-3 py-2 text-right text-text-dim">{row.charged_usd > 0 ? `$${row.charged_usd.toFixed(4)}` : "-"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {spend?.cost_note && <p className="text-xs text-text-dim">{spend.cost_note}</p>}
+      </div>
+    </div>
+  );
+}
+
+function LibraryView(props: {
+  callTool<T>(tool: string, args?: Record<string, unknown>): Promise<T>;
+  locations: SEOLocation[];
+  searchEngine: SearchEngine;
+  busy: boolean;
+  onAdded(message: string): Promise<void>;
+  onError(message: string): void;
+}) {
+  const { callTool } = props;
+  const [mode, setMode] = useState<"keywords" | "domains">("keywords");
+  const [query, setQuery] = useState("");
+  const [minVolume, setMinVolume] = useState("");
+  const [maxDifficulty, setMaxDifficulty] = useState("");
+  const [locationId, setLocationId] = useState("");
+  const [notInProject, setNotInProject] = useState(true);
+  const [sort, setSort] = useState("volume");
+  const [terms, setTerms] = useState<LibraryTerm[]>([]);
+  const [hosts, setHosts] = useState<LibraryHost[]>([]);
+  const [total, setTotal] = useState(0);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [loading, setLoading] = useState(false);
+  const locationsById = useMemo(() => new Map(props.locations.map((location) => [location.id, location])), [props.locations]);
+  const keywordLocations = useMemo(
+    () => props.locations.filter((location) => location.search_engine === props.searchEngine),
+    [props.locations, props.searchEngine],
+  );
+
+  const search = useCallback(async () => {
+    setLoading(true);
+    try {
+      if (mode === "keywords") {
+        const resp = await callTool<{ items: LibraryTerm[]; total: number }>("keyword_library_search", {
+          search_engine: props.searchEngine,
+          sort,
+          limit: 200,
+          not_in_project: notInProject,
+          ...(query.trim() ? { query: query.trim() } : {}),
+          ...(minVolume ? { min_volume: Number(minVolume) } : {}),
+          ...(maxDifficulty ? { max_difficulty: Number(maxDifficulty) } : {}),
+          ...(locationId ? { location_id: Number(locationId) } : {}),
+        });
+        setTerms(resp.items || []);
+        setTotal(resp.total || 0);
+      } else {
+        const resp = await callTool<{ items: LibraryHost[]; total: number }>("domain_library_search", {
+          limit: 200,
+          not_in_project: notInProject,
+          ...(query.trim() ? { query: query.trim() } : {}),
+        });
+        setHosts(resp.items || []);
+        setTotal(resp.total || 0);
+      }
+      setSelected(new Set());
+    } catch (e) {
+      props.onError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+    // props.onError is stable enough for a search trigger; listing it would refetch on every parent render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [callTool, locationId, maxDifficulty, minVolume, mode, notInProject, props.searchEngine, query, sort]);
+
+  useEffect(() => {
+    void search();
+    // Search on mode, engine and toggle changes; text filters run on submit.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, props.searchEngine, notInProject, sort]);
+
+  async function addSelectedKeywords() {
+    if (selected.size === 0) return;
+    setLoading(true);
+    try {
+      const resp = await callTool<{ count: number }>("keywords_add_from_library", { term_ids: [...selected] });
+      await props.onAdded(`Added ${fmt(resp.count)} keyword${resp.count === 1 ? "" : "s"} from the library`);
+      await search();
+    } catch (e) {
+      props.onError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function trackHost(row: LibraryHost) {
+    setLoading(true);
+    try {
+      await callTool<Domain>("domains_add", { host: row.host, search_engine: "google" });
+      await props.onAdded(`Tracking ${row.host} from the library`);
+      await search();
+    } catch (e) {
+      props.onError((e as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function toggle(id: number) {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  const addable = terms.filter((term) => !term.in_project);
+  return (
+    <div className="flex-1 min-h-0 overflow-auto">
+      <div className="max-w-7xl mx-auto p-6 space-y-5">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <h2 className="text-2xl font-semibold">Library</h2>
+            <p className="mt-1 text-sm text-text-dim">
+              Every keyword and domain seen across projects, with the latest shared metrics. Browsing and adding are free.
+            </p>
+          </div>
+          <div className="flex rounded border border-border overflow-hidden text-xs">
+            {(["keywords", "domains"] as const).map((item) => (
+              <button key={item} type="button" onClick={() => setMode(item)} className={`px-3 py-1.5 ${mode === item ? "bg-surface-2 text-text" : "text-text-dim hover:text-text"}`}>
+                {item === "keywords" ? "Keywords" : "Domains"}
+              </button>
+            ))}
+          </div>
+        </div>
+        <form
+          className="flex flex-wrap items-end gap-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void search();
+          }}
+        >
+          <label className="text-xs text-text-dim space-y-1 min-w-56 flex-1">
+            <span>Search</span>
+            <input className={inputCls} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={mode === "keywords" ? "Keyword contains" : "Host contains"} />
+          </label>
+          {mode === "keywords" && (
+            <>
+              <label className="text-xs text-text-dim space-y-1 w-32">
+                <span>Min volume</span>
+                <input className={inputCls} inputMode="numeric" value={minVolume} onChange={(event) => setMinVolume(event.target.value.replace(/[^0-9]/g, ""))} />
+              </label>
+              <label className="text-xs text-text-dim space-y-1 w-32">
+                <span>Max difficulty</span>
+                <input className={inputCls} inputMode="numeric" value={maxDifficulty} onChange={(event) => setMaxDifficulty(event.target.value.replace(/[^0-9]/g, ""))} />
+              </label>
+              <label className="text-xs text-text-dim space-y-1 w-64">
+                <span>Location</span>
+                <select className={inputCls} value={locationId} onChange={(event) => setLocationId(event.target.value)}>
+                  <option value="">All locations</option>
+                  {keywordLocations.map((location) => <option key={location.id} value={location.id}>{localeLabel(location)}</option>)}
+                </select>
+              </label>
+              <label className="text-xs text-text-dim space-y-1 w-36">
+                <span>Sort</span>
+                <select className={inputCls} value={sort} onChange={(event) => setSort(event.target.value)}>
+                  <option value="volume">Volume</option>
+                  <option value="difficulty">Difficulty</option>
+                  <option value="cpc">CPC</option>
+                  <option value="last_seen">Recently seen</option>
+                  <option value="keyword">Keyword</option>
+                </select>
+              </label>
+            </>
+          )}
+          <label className="flex items-center gap-2 text-sm pb-2">
+            <input type="checkbox" checked={notInProject} onChange={(event) => setNotInProject(event.target.checked)} />
+            Not in this project
+          </label>
+          <button type="submit" className={buttonCls} disabled={loading}>Search</button>
+        </form>
+        <div className="flex items-center justify-between gap-3 text-xs text-text-dim">
+          <span>{loading ? "Searching..." : `${fmt(total)} ${mode === "keywords" ? "keywords" : "domains"} in the library match`}</span>
+          {mode === "keywords" && (
+            <span className="flex items-center gap-2">
+              <button type="button" className={buttonCls} disabled={addable.length === 0} onClick={() => setSelected(new Set(addable.map((term) => term.term_id)))}>Select all shown</button>
+              <button type="button" className={primaryBtn} disabled={selected.size === 0 || loading || props.busy} onClick={addSelectedKeywords}>
+                Add {selected.size > 0 ? fmt(selected.size) : ""} to project
+              </button>
+            </span>
+          )}
+        </div>
+        {mode === "keywords" ? (
+          <div className="border border-border rounded overflow-hidden">
+            <table className="w-full text-sm">
+              <thead className="bg-surface-2 text-text-dim">
+                <tr>
+                  <th className="w-10 px-3 py-2" />
+                  <th className="text-left font-medium px-3 py-2">Keyword</th>
+                  <th className="text-left font-medium px-3 py-2">Location</th>
+                  <th className="text-right font-medium px-3 py-2">Volume</th>
+                  <th className="text-right font-medium px-3 py-2">Difficulty</th>
+                  <th className="text-right font-medium px-3 py-2">CPC</th>
+                  <th className="text-left font-medium px-3 py-2">Metrics</th>
+                </tr>
+              </thead>
+              <tbody>
+                {terms.length === 0 ? (
+                  <tr><td colSpan={7} className="px-3 py-6 text-text-dim">{loading ? "Searching..." : "No library keywords match."}</td></tr>
+                ) : terms.map((term) => (
+                  <tr key={term.term_id} className="border-t border-border">
+                    <td className="px-3 py-2">
+                      <input type="checkbox" aria-label={`Select ${term.keyword}`} disabled={!!term.in_project} checked={!!term.in_project || selected.has(term.term_id)} onChange={() => toggle(term.term_id)} />
+                    </td>
+                    <td className="px-3 py-2">
+                      {term.keyword}
+                      {term.in_project && <span className="ml-2 text-xs text-text-dim">in project</span>}
+                    </td>
+                    <td className="px-3 py-2 text-text-dim">{localeLabel(locationsById.get(term.location_id))}</td>
+                    <td className="px-3 py-2 text-right">{fmt(term.volume)}</td>
+                    <td className="px-3 py-2 text-right">{fmt(term.difficulty)}</td>
+                    <td className="px-3 py-2 text-right">{term.cpc_usd != null ? `$${term.cpc_usd.toFixed(2)}` : "-"}</td>
+                    <td className="px-3 py-2 text-text-dim">{term.metrics_fetched_at ? `updated ${ago(term.metrics_fetched_at)}` : "not fetched"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="border border-border rounded overflow-hidden">
+            <table className="w-full text-sm">
+              <thead className="bg-surface-2 text-text-dim">
+                <tr>
+                  <th className="text-left font-medium px-3 py-2">Domain</th>
+                  <th className="text-right font-medium px-3 py-2">Organic traffic</th>
+                  <th className="text-right font-medium px-3 py-2">Keywords</th>
+                  <th className="text-right font-medium px-3 py-2">Backlinks</th>
+                  <th className="text-left font-medium px-3 py-2">Metrics</th>
+                  <th className="px-3 py-2" />
+                </tr>
+              </thead>
+              <tbody>
+                {hosts.length === 0 ? (
+                  <tr><td colSpan={6} className="px-3 py-6 text-text-dim">{loading ? "Searching..." : "No library domains match."}</td></tr>
+                ) : hosts.map((row) => (
+                  <tr key={row.host_id} className="border-t border-border">
+                    <td className="px-3 py-2">{row.host}</td>
+                    <td className="px-3 py-2 text-right">{fmt(row.organic_traffic)}</td>
+                    <td className="px-3 py-2 text-right">{fmt(row.organic_keywords)}</td>
+                    <td className="px-3 py-2 text-right">{fmt(row.backlinks_count)}</td>
+                    <td className="px-3 py-2 text-text-dim">{row.metrics_fetched_at ? `updated ${ago(row.metrics_fetched_at)}` : "not fetched"}</td>
+                    <td className="px-3 py-2 text-right">
+                      {row.in_project ? (
+                        <span className="text-xs text-text-dim">Tracked</span>
+                      ) : (
+                        <button type="button" className={buttonCls} disabled={loading || props.busy} onClick={() => trackHost(row)}>Track</button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   );

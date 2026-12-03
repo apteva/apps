@@ -3,45 +3,73 @@
 Generic SEO research workbench for Apteva. Track domains, keywords, rankings,
 and backlinks; pull metrics from any provider behind one pluggable role.
 
-## Schema (v0.7.2)
+## Shared market data (v0.8.0)
 
-Twenty tables, grounded in the convergent shape across DataForSEO / Ahrefs / Moz and extended with generic search-engine entities:
+A global install serves many projects from one database. Since 0.8.0, data
+about the market is stored once and shared; what a project chose to follow
+stays per project.
+
+- **Shared:** `seo_terms` (a keyword at a location) and `seo_hosts` (a
+  hostname), plus everything measured about them: keyword metrics and volume
+  history, domain metrics, pages and page metrics, rankings and ranking
+  observations, backlinks, SERP snapshots and results, keyword-idea results.
+- **Per project:** `keywords` and `domains` (each points at its term or host),
+  search entities, rank trackers and their history, tracking budgets, metric
+  jobs, and which shared SERPs the project has looked at (`project_searches`).
+- **Freshness:** a refresh reuses shared data newer than its window instead of
+  calling the provider: domain overview and ranked keywords 24 h, SERPs 24 h,
+  backlinks 7 days, keyword metrics and keyword ideas 30 days. Callers can pass
+  `force` to always fetch, or `max_age_hours` to tighten the window. Results
+  report `cache_hit`, `fetched_at` and `charged`.
+- **Who pays:** the project that starts a fetch pays. A project that reuses
+  fresh data, or that arrives while the same fetch is running and waits for it
+  (`seo_fetches`), pays nothing. Scheduled rank checks are one shared job per
+  keyword, device and day: the first project pays, others join for free, and a
+  check blocked by one project's budget can be taken over by another.
+  `seo_spend` logs every call per project; `spend_summary` and the panel's
+  Settings show the month.
+- **Library:** `keyword_library_search` and `domain_library_search` browse every
+  term and host any project has seen, with the latest metrics, for free;
+  `keywords_add_from_library` adds terms to a project. Sharing is on by
+  default. A project with `share_to_library` off keeps its new discoveries
+  private (`private_project_id`); a term or host another project also uses is
+  public.
+
+Removing a keyword or domain removes it from the project only; the shared data
+stays for other projects.
+
+## Schema (v0.8.0)
 
 - `seo_locations` — provider/search-engine/language/location catalog used to
   make every paid refresh locale-explicit
-- `domains` — hostname identity (one row per host)
-- `pages` — optional path under a domain (URL-level tracking)
-- `domain_metrics` — `(domain, provider, ts)` snapshot
-- `page_metrics` — `(page, provider, ts)` snapshot
-- `keywords` — `(text, country_iso, language_iso)` identity
-- `keyword_metrics` — `(keyword, provider, ts)` snapshot
-- `keyword_volume_history` — monthly volume series, all three providers expose
-  ~24 months of this inline so it gets its own table
-- `keyword_metric_jobs` — resumable bulk refresh progress grouped by provider,
-  search engine, and locale
-- `keyword_metric_job_items` — per-keyword volume/difficulty checkpoints and
-  retry state for each bulk job
-- `rankings` — `(domain, keyword, ts) → rank, rank_url, device, serp_features`
-- `ranking_observations` — successful domain ranking refreshes, including
-  empty observations, used to distinguish current rows from retained history
-- `backlinks` — `(domain, source_url, target_url) → anchor, follow flags,
-  first_seen, last_seen, is_lost`
-- `search_entities` — generic Google/YouTube entities such as domains, pages,
-  channels, and videos
-- `search_serp_snapshots` — cached paid SERP searches by search engine,
-  keyword, locale, provider, and timestamp
-- `search_serp_results` — ranked result rows linked to cached SERP snapshots
-- `serp_tracking_settings` — project-level scheduler and monthly budget controls
-- `serp_trackers` — opt-in keyword/target/device tracking configuration
-- `serp_refresh_jobs` — deduplicated DataForSEO Standard Queue task lifecycle
-- `serp_rank_observations` — durable scheduled rank or explicit not-found history
+- `seo_terms` / `seo_hosts` — shared keyword and hostname identities, with the
+  latest metrics denormalised for the library
+- `domains` / `keywords` — a project's tracked hosts and keywords
+- `pages`, `page_metrics`, `domain_metrics`, `backlinks`, `rankings`,
+  `ranking_observations` — shared, keyed by host (and term)
+- `keyword_metrics`, `keyword_volume_history` — shared, keyed by term
+- `keyword_metric_jobs` / `keyword_metric_job_items` — per-project bulk refresh
+  progress; fresh shared metrics complete items without a provider call unless
+  the job is forced
+- `search_entities` — per-project Google/YouTube entities
+- `search_serp_snapshots` / `search_serp_results` — shared SERPs; results carry
+  `entity_type` + identifier and resolve to each project's entities on read
+- `project_searches` — which shared SERPs a project has searched
+- `seo_keyword_idea_sets` / `seo_keyword_idea_items` — cached keyword ideas
+- `serp_tracking_settings`, `serp_trackers`, `serp_rank_observations` — per
+  project
+- `serp_refresh_jobs` + `serp_refresh_job_projects` — shared scheduled checks
+  and each project's role (payer, joined, budget_blocked) and charge
+- `seo_fetches` — running-fetch lock and freshness record
+- `seo_spend` — per-project provider calls and cache hits
+- `seo_project_settings` — `share_to_library`
 
 Every snapshot table carries a `raw_json` column that stores the unflattened
 provider response, so provider-specific fields survive without schema churn.
 
 ## Status
 
-v0.7.2 supports DataForSEO, YepAPI, or both through one provider-neutral adapter.
+v0.8.0 supports DataForSEO, YepAPI, or both through one provider-neutral adapter.
 An installation may bind multiple providers and designate a default; paid MCP
 tools and panel actions can select a specific provider. Provider locations,
 metrics, rankings, backlinks, and SERP snapshots remain separately tagged.

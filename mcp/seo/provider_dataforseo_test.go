@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -208,13 +210,13 @@ func TestUpsertSearchEntity_ReturnsCanonicalIDAfterConflict(t *testing.T) {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`INSERT INTO search_serp_snapshots
-		(project_id, search_engine, keyword_text, location_id, provider, ts, raw_json)
-		VALUES ('project-1', 'google', 'p2p lending europe', 1, 'dataforseo', 12345, '{}')`); err != nil {
+		(search_engine, keyword_text, location_id, provider, ts, raw_json)
+		VALUES ('google', 'p2p lending europe', 1, 'dataforseo', 12345, '{}')`); err != nil {
 		t.Fatalf("insert dummy snapshot: %v", err)
 	}
 	res, err := tx.Exec(`INSERT INTO search_serp_snapshots
-		(project_id, search_engine, keyword_text, location_id, provider, ts, raw_json)
-		VALUES ('project-1', 'google', 'p2p lending europe', 1, 'dataforseo', 12346, '{}')`)
+		(search_engine, keyword_text, location_id, provider, ts, raw_json)
+		VALUES ('google', 'p2p lending europe', 1, 'dataforseo', 12346, '{}')`)
 	if err != nil {
 		t.Fatalf("insert snapshot: %v", err)
 	}
@@ -232,10 +234,10 @@ func TestUpsertSearchEntity_ReturnsCanonicalIDAfterConflict(t *testing.T) {
 		t.Fatalf("conflict upsertSearchEntity id = %d, want canonical id %d", gotID, entityID)
 	}
 	if _, err := tx.Exec(`INSERT INTO search_serp_results
-		(snapshot_id, entity_id, rank, result_type, title, url, identifier, raw_json)
-		VALUES (?, ?, 1, 'organic', 'Updated', 'https://example.com/a', 'https://example.com/a', '{}')`,
-		snapshotID, gotID); err != nil {
-		t.Fatalf("insert result with returned entity id: %v", err)
+		(snapshot_id, entity_type, rank, result_type, title, url, identifier, raw_json)
+		VALUES (?, 'page', 1, 'organic', 'Updated', 'https://example.com/a', 'https://example.com/a', '{}')`,
+		snapshotID); err != nil {
+		t.Fatalf("insert result for the entity: %v", err)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("commit tx: %v", err)
@@ -273,7 +275,7 @@ func TestNormalizeSERPItem_YouTubeClassifiesMixedResults(t *testing.T) {
 }
 
 func TestYouTubeIdeasFromCachedSERPs_UsesVideoRowsOnly(t *testing.T) {
-	db := newSEOTestDB(t, "migrations/001_init.sql", "migrations/004_search_entities.sql")
+	db := newSEOTestDBThrough(t, "011")
 	if _, err := db.Exec(`INSERT INTO seo_locations
 		(provider, search_engine, location_code, location_name, country_iso, language_code, language_name)
 		VALUES ('dataforseo', 'youtube', 2840, 'United States', 'US', 'en', 'English')`); err != nil {
@@ -306,8 +308,9 @@ func TestYouTubeIdeasFromCachedSERPs_UsesVideoRowsOnly(t *testing.T) {
 		VALUES (?, 1, 'video', 'Ancient Duplicate Phrase Example', 'https://www.youtube.com/watch?v=old', '{}')`, oldSnapshotID); err != nil {
 		t.Fatalf("insert old result: %v", err)
 	}
+	migrateSEOTestDBAfter(t, db, "011")
 
-	got, err := youtubeIdeasFromCachedSERPs(db, "project-1", []string{"hypnosis obedience trigger"}, 1, 20, "dataforseo")
+	got, err := youtubeIdeasFromCachedSERPs(db, []string{"hypnosis obedience trigger"}, 1, 20, "dataforseo")
 	if err != nil {
 		t.Fatalf("youtubeIdeasFromCachedSERPs returned error: %v", err)
 	}
@@ -327,7 +330,7 @@ func TestYouTubeIdeasFromCachedSERPs_UsesVideoRowsOnly(t *testing.T) {
 }
 
 func TestSearchRankingsForKeywords_ReturnsLatestYouTubeVideoRowsOnly(t *testing.T) {
-	db := newSEOTestDB(t, "migrations/001_init.sql", "migrations/004_search_entities.sql", "migrations/005_search_engine_keyword_backfill.sql")
+	db := newSEOTestDBThrough(t, "011")
 	if _, err := db.Exec(`INSERT INTO seo_locations
 		(provider, search_engine, location_code, location_name, country_iso, language_code, language_name)
 		VALUES ('dataforseo', 'youtube', 2840, 'United States', 'US', 'en', 'English')`); err != nil {
@@ -364,6 +367,7 @@ func TestSearchRankingsForKeywords_ReturnsLatestYouTubeVideoRowsOnly(t *testing.
 		oldSnapshot, latestSnapshot, latestSnapshot, latestSnapshot); err != nil {
 		t.Fatalf("insert SERP rows: %v", err)
 	}
+	migrateSEOTestDBAfter(t, db, "011")
 
 	current, err := searchRankingsForKeywords(db, "project-1", []int64{keywordID}, 0, 20, false)
 	if err != nil {
@@ -383,7 +387,7 @@ func TestSearchRankingsForKeywords_ReturnsLatestYouTubeVideoRowsOnly(t *testing.
 }
 
 func TestSearchEngineKeywordBackfillMigration_CleansLegacyYouTubeRows(t *testing.T) {
-	db := newSEOTestDB(t, "migrations/001_init.sql", "migrations/004_search_entities.sql")
+	db := newSEOTestDBThrough(t, "004")
 	if _, err := db.Exec(`INSERT INTO seo_locations
 		(provider, search_engine, location_code, location_name, country_iso, language_code, language_name)
 		VALUES ('dataforseo', 'youtube', 2840, 'United States', 'US', 'en', 'English')`); err != nil {
@@ -448,7 +452,7 @@ func TestResolveLocationFromArgs_RejectsSearchEngineMismatch(t *testing.T) {
 }
 
 func TestSearchRankingsForKeywords_IsUniformAndLatestForGoogle(t *testing.T) {
-	db := newSEOTestDB(t, "migrations/001_init.sql", "migrations/004_search_entities.sql", "migrations/005_search_engine_keyword_backfill.sql")
+	db := newSEOTestDBThrough(t, "011")
 	if _, err := db.Exec(`INSERT INTO seo_locations
 		(provider, search_engine, location_code, location_name, country_iso, language_code, language_name)
 		VALUES ('dataforseo', 'google', 2840, 'United States', 'US', 'en', 'English')`); err != nil {
@@ -475,6 +479,7 @@ func TestSearchRankingsForKeywords_IsUniformAndLatestForGoogle(t *testing.T) {
 			t.Fatalf("insert result: %v", err)
 		}
 	}
+	migrateSEOTestDBAfter(t, db, "011")
 	current, err := searchRankingsForKeywords(db, "project-1", []int64{keywordID}, 0, 20, false)
 	if err != nil {
 		t.Fatalf("current rankings: %v", err)
@@ -489,7 +494,7 @@ func TestSearchRankingsForKeywords_IsUniformAndLatestForGoogle(t *testing.T) {
 }
 
 func TestContentOpportunities_UsesLatestSnapshotOnly(t *testing.T) {
-	db := newSEOTestDB(t, "migrations/001_init.sql", "migrations/004_search_entities.sql", "migrations/005_search_engine_keyword_backfill.sql")
+	db := newSEOTestDBThrough(t, "011")
 	if _, err := db.Exec(`INSERT INTO seo_locations
 		(provider, search_engine, location_code, location_name, country_iso, language_code, language_name)
 		VALUES ('dataforseo', 'youtube', 2840, 'United States', 'US', 'en', 'English')`); err != nil {
@@ -511,6 +516,7 @@ func TestContentOpportunities_UsesLatestSnapshotOnly(t *testing.T) {
 			}
 		}
 	}
+	migrateSEOTestDBAfter(t, db, "011")
 	got, err := contentOpportunities(db, "project-1", "youtube", 10)
 	if err != nil {
 		t.Fatalf("content opportunities: %v", err)
@@ -522,25 +528,20 @@ func TestContentOpportunities_UsesLatestSnapshotOnly(t *testing.T) {
 }
 
 func TestContentOpportunities_SeparatesLocalesAndUsesMatchingMetrics(t *testing.T) {
-	db := newSEOTestDB(t, "migrations/001_init.sql", "migrations/004_search_entities.sql", "migrations/005_search_engine_keyword_backfill.sql")
+	db := newSEOTestDBThrough(t, "011")
 	if _, err := db.Exec(`INSERT INTO seo_locations
 		(provider, search_engine, location_code, location_name, country_iso, language_code, language_name)
 		VALUES ('dataforseo', 'google', 2840, 'United States', 'US', 'en', 'English'),
 		       ('dataforseo', 'google', 2826, 'United Kingdom', 'GB', 'en', 'English')`); err != nil {
 		t.Fatal(err)
 	}
-	usKeyword, err := insertKeywordRecord(db, "project-1", "google", "best dividend etf", 1, "US", "en")
-	if err != nil {
+	if _, err := db.Exec(`INSERT INTO keywords (id, project_id, search_engine, text, location_id, country_iso, language_iso) VALUES
+		(1, 'project-1', 'google', 'best dividend etf', 1, 'US', 'en'),
+		(2, 'project-1', 'google', 'best dividend etf', 2, 'GB', 'en'),
+		(3, 'project-2', 'google', 'other project keyword', 1, 'US', 'en')`); err != nil {
 		t.Fatal(err)
 	}
-	ukKeyword, err := insertKeywordRecord(db, "project-1", "google", "best dividend etf", 2, "GB", "en")
-	if err != nil {
-		t.Fatal(err)
-	}
-	otherKeyword, err := insertKeywordRecord(db, "project-2", "google", "other project keyword", 1, "US", "en")
-	if err != nil {
-		t.Fatal(err)
-	}
+	usKeyword, ukKeyword, otherKeyword := int64(1), int64(2), int64(3)
 	if _, err := db.Exec(`INSERT INTO keyword_metrics
 		(keyword_id, location_id, provider, ts, volume, difficulty, raw_json)
 		VALUES (?, 1, 'dataforseo', 150, 18100, 20, '{}'),
@@ -572,6 +573,7 @@ func TestContentOpportunities_SeparatesLocalesAndUsesMatchingMetrics(t *testing.
 			t.Fatal(err)
 		}
 	}
+	migrateSEOTestDBAfter(t, db, "011")
 
 	got, err := contentOpportunitiesProvider(db, "project-1", "google", 10, "dataforseo")
 	if err != nil {
@@ -596,7 +598,7 @@ func TestContentOpportunities_SeparatesLocalesAndUsesMatchingMetrics(t *testing.
 }
 
 func TestCurrentRankingsForDomain_ExcludesOlderObservation(t *testing.T) {
-	db := newSEOTestDB(t, "migrations/001_init.sql", "migrations/002_rankings_current_unique.sql", "migrations/003_rankings_daily_history.sql", "migrations/004_search_entities.sql", "migrations/005_search_engine_keyword_backfill.sql", "migrations/006_serp_consistency_and_retention.sql")
+	db := newSEOTestDBThrough(t, "011")
 	if _, err := db.Exec(`INSERT INTO seo_locations
 		(provider, search_engine, location_code, location_name, country_iso, language_code, language_name)
 		VALUES ('dataforseo', 'google', 2840, 'United States', 'US', 'en', 'English');
@@ -613,7 +615,12 @@ func TestCurrentRankingsForDomain_ExcludesOlderObservation(t *testing.T) {
 		VALUES (1, 1, 'dataforseo', 'desktop', 200, '2026-07-11', 1)`); err != nil {
 		t.Fatalf("seed rankings: %v", err)
 	}
-	rows, err := currentRankingsForDomain(db, 1, 0, 20)
+	migrateSEOTestDBAfter(t, db, "011")
+	domain, err := getDomain(db, "project-1", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := currentRankingsForDomain(db, domain, 0, 20)
 	if err != nil || len(rows) != 1 || rows[0].RankURL != "https://example.com/new" {
 		t.Fatalf("current rows = %+v, err=%v", rows, err)
 	}
@@ -622,11 +629,11 @@ func TestCurrentRankingsForDomain_ExcludesOlderObservation(t *testing.T) {
 		t.Fatalf("uniform fallback rows = %+v, err=%v", uniformRows, err)
 	}
 	if _, err := db.Exec(`INSERT INTO ranking_observations
-		(domain_id, location_id, provider, device, ts, observed_date, result_count)
-		VALUES (1, 1, 'dataforseo', 'desktop', 300, '2026-07-12', 0)`); err != nil {
+		(host_id, location_id, provider, device, ts, observed_date, result_count)
+		VALUES (?, 1, 'dataforseo', 'desktop', 300, '2026-07-12', 0)`, domain.HostID); err != nil {
 		t.Fatalf("insert empty observation: %v", err)
 	}
-	rows, err = currentRankingsForDomain(db, 1, 0, 20)
+	rows, err = currentRankingsForDomain(db, domain, 0, 20)
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("rows after empty latest observation = %+v, err=%v", rows, err)
 	}
@@ -645,8 +652,8 @@ func TestPruneSERPSnapshots_KeepsNewestThirty(t *testing.T) {
 	}
 	for ts := int64(1); ts <= 35; ts++ {
 		if _, err := db.Exec(`INSERT INTO search_serp_snapshots
-			(project_id, search_engine, keyword_text, location_id, provider, ts, raw_json)
-			VALUES ('project-1', 'google', 'retention test', 1, 'dataforseo', ?, '{}')`, ts); err != nil {
+			(search_engine, keyword_text, location_id, provider, ts, raw_json)
+			VALUES ('google', 'retention test', 1, 'dataforseo', ?, '{}')`, ts); err != nil {
 			t.Fatalf("insert snapshot: %v", err)
 		}
 	}
@@ -654,7 +661,7 @@ func TestPruneSERPSnapshots_KeepsNewestThirty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pruneSERPSnapshots(tx, "project-1", "google", "retention test", 1, 30); err != nil {
+	if err := pruneSERPSnapshots(tx, "google", "retention test", 1, 30); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -799,7 +806,16 @@ func newSEOTestDB(t testing.TB, migrations ...string) *sql.DB {
 	if _, err := db.Exec(`PRAGMA foreign_keys = ON`); err != nil {
 		t.Fatalf("enable foreign keys: %v", err)
 	}
-	for _, migration := range migrations {
+	// Tests run against the current schema: every migration, in order. The
+	// list a test passes is kept for readability but no longer selects a
+	// subset, because 012 rebuilds most tables around shared terms and hosts.
+	_ = migrations
+	all, err := filepath.Glob("migrations/*.sql")
+	if err != nil {
+		t.Fatalf("list migrations: %v", err)
+	}
+	sort.Strings(all)
+	for _, migration := range all {
 		applySEOMigration(t, db, migration)
 	}
 	return db

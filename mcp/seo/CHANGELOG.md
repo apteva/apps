@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.0
+
+- Share market data across projects in a global install. Keyword metrics and
+  volume history, domain metrics, pages, rankings, backlinks, SERPs and keyword
+  ideas are stored once per keyword (`seo_terms`) or host (`seo_hosts`);
+  tracked keywords, domains, entities, trackers and budgets stay per project.
+  Migration 012 moves existing data and merges duplicates, keeping project ids.
+- Reuse fresh shared data instead of paying again (domain 24 h, SERP 24 h,
+  backlinks 7 days, keyword metrics and ideas 30 days). `force` and
+  `max_age_hours` override; results report `cache_hit`, `fetched_at`, `charged`.
+- The project that starts a fetch pays. Concurrent requests for the same data
+  wait for one provider call. Scheduled rank checks are one shared job per
+  keyword and day: the first project pays, others join free, and a check
+  blocked by one budget can be taken over by a project with budget left.
+- Add the keyword and domain library (`keyword_library_search`,
+  `keywords_add_from_library`, `domain_library_search`), shared by default with
+  a per-project `share_to_library` opt-out, and a monthly `spend_summary`.
+- Panel: Library tab, "updated X ago, no charge" notices with a Fetch new data
+  action, and a Sharing and spend section in Settings.
+- Removing a keyword or domain no longer deletes shared data other projects use.
+
 ## 0.7.2
 
 - Keep content opportunities separate by provider and locale, join only the

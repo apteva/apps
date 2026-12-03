@@ -41,9 +41,10 @@ func TestCachedReadsUseDefaultProviderUnlessAllRequested(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`INSERT INTO domain_metrics (domain_id, location_id, provider, ts, organic_traffic)
+	hostID := hostIDForDomain(t, db, domainID)
+	if _, err := db.Exec(`INSERT INTO domain_metrics (host_id, location_id, provider, ts, organic_traffic)
 		VALUES (?, ?, 'dataforseo', 200, 100), (?, ?, 'yepapi', 100, 200)`,
-		domainID, dataForSEOLocationID, domainID, yepLocationID); err != nil {
+		hostID, dataForSEOLocationID, hostID, yepLocationID); err != nil {
 		t.Fatal(err)
 	}
 	manifest := (&App{}).Manifest()
@@ -215,13 +216,10 @@ func TestNormalizeProviderKeywordIdea_UsesUniformShape(t *testing.T) {
 func TestYepAPIRefreshKeyword_PersistsUniformMetricsAndHistory(t *testing.T) {
 	db := newSEOTestDB(t, "migrations/001_init.sql", "migrations/004_search_entities.sql", "migrations/005_search_engine_keyword_backfill.sql")
 	locID := insertProviderTestLocation(t, db, "yepapi", "google", 2724, "Spain", "ES", "es")
-	res, err := db.Exec(`INSERT INTO keywords
-		(project_id, search_engine, text, location_id, country_iso, language_iso)
-		VALUES ('project-1', 'google', 'seo api', ?, 'ES', 'es')`, locID)
+	keywordID, err := insertKeywordRecord(db, "project-1", "google", "seo api", locID, "ES", "es")
 	if err != nil {
 		t.Fatal(err)
 	}
-	keywordID, _ := res.LastInsertId()
 	stub := &yepPlatformStub{responses: map[string]json.RawMessage{
 		"seo_keywords": json.RawMessage(`{
 			"ok": true,
@@ -248,7 +246,7 @@ func TestYepAPIRefreshKeyword_PersistsUniformMetricsAndHistory(t *testing.T) {
 	if _, err := (&yepAPIProvider{connID: 42}).RefreshKeyword(ctx, keyword, loc); err != nil {
 		t.Fatalf("RefreshKeyword returned error: %v", err)
 	}
-	metrics, err := latestKeywordMetrics(db, keywordID, "yepapi")
+	metrics, err := latestKeywordMetrics(db, keyword, "yepapi")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +258,7 @@ func TestYepAPIRefreshKeyword_PersistsUniformMetricsAndHistory(t *testing.T) {
 	}
 	var historyVolume int64
 	if err := db.QueryRow(`SELECT volume FROM keyword_volume_history
-		WHERE keyword_id = ? AND provider = 'yepapi' AND year = 2026 AND month = 7`, keywordID).Scan(&historyVolume); err != nil {
+		WHERE term_id = ? AND provider = 'yepapi' AND year = 2026 AND month = 7`, keyword.TermID).Scan(&historyVolume); err != nil {
 		t.Fatal(err)
 	}
 	if historyVolume != 320 {
@@ -324,7 +322,11 @@ func TestPersistYepRankedKeywords_UsesYepProvider(t *testing.T) {
 	}
 	loc, _ := getLocation(db, locID)
 	position, volume, difficulty := int64(3), int64(1000), int64(22)
-	summary, err := persistYepRankedKeywords(db, &Domain{ID: domainID, ProjectID: "project-1", Host: "example.com"}, loc, []yepRankedKeyword{{
+	domain, err := getDomain(db, "project-1", domainID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := persistYepRankedKeywords(db, domain, loc, []yepRankedKeyword{{
 		Keyword: "example guide", Position: &position, SearchVolume: &volume,
 		Difficulty: &difficulty, URL: "https://example.com/guide", Title: "Guide",
 	}}, 1_786_406_400)
