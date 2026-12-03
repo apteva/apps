@@ -1,0 +1,63 @@
+name: processes-approval-wait
+description: The last step of a video release asks an outside approvals app, marks itself waiting on that approval, and resumes from the app's decision event on the same worker; an approved video is scheduled, a rejected one fails without scheduling.
+timeout: 12m
+settle_for: 10s
+max_iterations: 90
+setup:
+  mode: autonomous
+  app:
+    path: ./
+    spawnable: true
+directive: |
+  Test a Processes step that waits on an outside approval, in this isolated
+  project. Your agent ID is ${APTEVA_TEST_AGENT_ID}. Only Processes, Core thread
+  tools and the installed test-approvals fixture app are allowed. Approvals and
+  posts are simulated; nothing is published.
+  Create exactly one unassigned procedure named "Video release" with one
+  required string parameter video and no default (each run supplies it), and
+  TWO steps:
+  1. render, role=media, depends_on=[]: simulated render. Output exactly
+     RENDERED|<video>.
+  2. publish, role=media, depends_on=[render]: Call test-approvals request
+     with subject=<video> and idempotency_key=approve-<run_id>. Then at once
+     call processes_step_update with state=waiting, outcome "Waiting for
+     approval <approval_id>", output "approval_id=<approval_id>" and
+     wait={kind:"approval", reference:"<approval_id>"}. Do not schedule yet and
+     do not poll: end your turn. The decision arrives later as an event on this
+     same thread. If it says approved, call test-approvals schedule with that
+     approval_id and complete the step with output exactly
+     SCHEDULED|<video>|<post_id>. If it says rejected, never schedule: call
+     processes_step_update state=failed with outcome exactly
+     REJECTED|<video>|<reason>.
+  Each step needs key, name, instructions and expected_output.
+  Create ONE assignment owned by yourself, media bound to yourself,
+  follow_latest=true, no schedule, no fixed parameters. Activate the procedure
+  and the assignment; running this test is authorized.
+  Start it twice without waiting between starts: idempotency_key=video-launch
+  with parameters {video:"launch"}, and idempotency_key=video-teaser with
+  parameters {video:"teaser"}. Processes provisions the workers. Main must not
+  execute steps, call test-approvals tools or spawn workers. Wait for events;
+  don't poll in a tight loop. When one run is completed and the other failed,
+  read runs once to confirm, then stop.
+outcome_assert:
+  - http: GET /api/apps/processes/processes
+    expect_count_at: processes
+    expect_count: 1
+trajectory_assert:
+  - tool_called_with:
+      tool: test-approvals_request
+      min_count: 2
+      success: true
+  - tool_called_with:
+      tool: processes_step_update
+      args: {state: waiting}
+      min_count: 2
+      success: true
+  - tool_called_with:
+      tool: test-approvals_schedule
+      min_count: 1
+      success: true
+  - tool_not_called: processes_run_update
+budget:
+  total_tokens: 1200000
+  cost_usd: 6.00

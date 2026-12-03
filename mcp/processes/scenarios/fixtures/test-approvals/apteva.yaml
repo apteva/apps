@@ -1,0 +1,16 @@
+schema: apteva-app/v1
+name: test-approvals
+display_name: Approvals test fixture
+version: 0.1.0
+scopes: [project]
+requires:
+  permissions: [platform.instances.write, platform.threads.write]
+provides:
+  mcp_tools:
+    - {name: request, description: Ask for a simulated approval; the decision arrives later as an event on the caller's thread.}
+    - {name: get, description: Read one simulated approval.}
+    - {name: schedule, description: Schedule one simulated social post; refused unless its approval was granted.}
+runtime:
+  kind: source
+  source: {repo: github.com/apteva/apps, ref: main, entry: mcp/processes/scenarios/fixtures/test-approvals}
+  port: 8080

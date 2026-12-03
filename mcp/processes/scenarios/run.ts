@@ -135,6 +135,20 @@ for (const file of files) {
     scenario.setup.app.path = processCopy;
   }
 
+  if (scenario.name === "processes-approval-wait") {
+    const fixtureRoot = resolve(outputDir, "approval-fixture");
+    const processCopy = resolve(fixtureRoot, "processes");
+    const sourceCopy = resolve(fixtureRoot, "test-approvals");
+    await cp(appDir, processCopy, { recursive: true });
+    await cp(resolve(import.meta.dir, "fixtures/test-approvals"), sourceCopy, { recursive: true });
+    const manifestPath = resolve(processCopy, "apteva.yaml");
+    const manifest = YAML.parse(await Bun.file(manifestPath).text());
+    manifest.requires.apps.push({ name: "test-approvals", optional: true });
+    await Bun.write(manifestPath, YAML.stringify(manifest));
+    scenario.setup.app.path = processCopy;
+    scenario.setup.apps = [{ path: sourceCopy, spawnable: true }];
+  }
+
   if (scenario.name === EXECUTOR_CONTINUITY || scenario.name === COMPACT_HANDOFFS) {
     const fixtureRoot = resolve(outputDir, "continuity-fixture");
     const processCopy = resolve(fixtureRoot, "processes");
@@ -275,6 +289,11 @@ for (const scenario of report.results) {
     const processes = db.query("SELECT id FROM processes").all() as {
       id: string;
     }[];
+    if (scenario.scenario === "processes-approval-wait") {
+      observed[scenario.scenario] = verifyApprovalWait(db, scenario.tool_calls);
+      console.log(`PASS ${scenario.scenario}: both publish steps waited on their outside approval and resumed from its event; the approved video was scheduled after its wait, the rejected one failed unscheduled (${scenario.iterations} iterations, ${scenario.tokens.total} tokens)`);
+      continue;
+    }
     if (scenario.scenario === "processes-next-run-notes") {
       observed[scenario.scenario] = verifyNextRunNotes(db, scenario.tool_calls);
       console.log(`PASS ${scenario.scenario}: run 1 got and handled the operator note and left one for run 2, which got only that note; the standing note reached both (${scenario.iterations} iterations, ${scenario.tokens.total} tokens)`);
@@ -507,6 +526,41 @@ await Bun.write(
 console.log(
   `${PROVIDER} / ${MODEL} · ${report.results.length} scenarios passed · reports: ${outputDir}`,
 );
+
+function verifyApprovalWait(db: any, calls: any[]) {
+  const processes = db.query("SELECT id FROM processes").all() as any[];
+  check(processes.length === 1, `Expected one procedure, saw ${processes.length}`);
+  const runs = (db.query("SELECT * FROM process_runs WHERE process_id=?").all(processes[0].id) as any[]).map((r) => ({
+    ...r, video: JSON.parse(r.overrides_json || "{}").video,
+    steps: db.query("SELECT * FROM process_step_runs WHERE run_id=? ORDER BY position").all(r.id) as any[],
+  }));
+  check(runs.length === 2, `Expected two runs, saw ${runs.length}`);
+  const launch = runs.find((r) => r.video === "launch"), teaser = runs.find((r) => r.video === "teaser");
+  check(launch && teaser, `Runs by video: ${runs.map((r) => r.video)}`);
+  const publish = (r: any) => r.steps.find((s: any) => s.step_key === "publish");
+  check(launch.state === "completed" && (publish(launch).output || "").includes("SCHEDULED|launch|post-launch"), `Launch run ${launch.state}: ${publish(launch)?.output}`);
+  check(teaser.state === "failed" && `${publish(teaser).output} ${publish(teaser).error}`.includes("REJECTED|teaser"), `Teaser run ${teaser.state}: ${publish(teaser)?.output} / ${publish(teaser)?.error}`);
+  // Tool arguments arrive as the model sent them; objects may be JSON strings.
+  const waitOf = (c: any) => { const w = c.args?.wait; if (typeof w !== "string") return w; try { return JSON.parse(w); } catch { return undefined; } };
+  const at = (pred: (c: any) => boolean) => calls.findIndex(pred);
+  const requests = calls.filter((c) => c.name === "test-approvals_request" && c.ok);
+  check(requests.length >= 2, `Expected two approval requests, saw ${requests.length}`);
+  for (const [label, r] of [["launch", launch], ["teaser", teaser]] as const) {
+    const step = publish(r);
+    const wait = at((c) => c.name === "processes_step_update" && c.ok && c.args.step_id === step.id && c.args.state === "waiting" && waitOf(c)?.kind === "approval" && /^appr-\d+$/.test(waitOf(c)?.reference || ""));
+    check(wait >= 0, `${label}: publish step never recorded an approval wait`);
+    const done = at((c) => c.name === "processes_step_update" && c.ok && c.args.step_id === step.id && (c.args.state === "completed" || c.args.state === "failed"));
+    check(done > wait, `${label}: step finished before its approval wait`);
+  }
+  const schedules = calls.filter((c) => c.name === "test-approvals_schedule");
+  check(schedules.length >= 1 && schedules.every((c) => c.ok), `Schedule calls (a refused one means scheduling before approval): ${JSON.stringify(schedules.map((c) => ({ ok: c.ok, args: c.args })))}`);
+  const launchWait = at((c) => c.name === "processes_step_update" && c.ok && c.args.step_id === publish(launch).id && c.args.state === "waiting");
+  check(at((c) => c.name === "test-approvals_schedule" && c.ok) > launchWait, "Launch was scheduled before its approval wait");
+  const teaserApproval = (calls.find((c) => c.name === "processes_step_update" && c.ok && c.args.step_id === publish(teaser).id && c.args.state === "waiting")?.args && waitOf(calls.find((c) => c.name === "processes_step_update" && c.ok && c.args.step_id === publish(teaser).id && c.args.state === "waiting"))?.reference) || "";
+  check(!schedules.some((c) => c.args.approval_id === teaserApproval), `Rejected teaser (${teaserApproval}) was scheduled`);
+  check(!calls.some((c) => c.name.startsWith("test-approvals_") && (c.thread_id || "main") === "main"), "Main called the approvals fixture instead of a Processes worker");
+  return { runs: runs.map((r) => ({ id: r.id, video: r.video, state: r.state, publish: { output: publish(r).output, error: publish(r).error } })) };
+}
 
 function verifyNextRunNotes(db: any, calls: any[]) {
   const processes = db.query("SELECT id FROM processes").all() as any[];

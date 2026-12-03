@@ -25,6 +25,7 @@ runs exactly these.
 | `20-trigger-discovery.yaml` | The agent finds which app event can start an assignment with `trigger_sources`, uses the suggested mappings and a score filter; among four real pipeline events only the qualifying lead starts a run. |
 | `21-sop-handoff.yaml` | An inbox event starts a triage SOP; the triage worker calls `processes_start` on the matching specialist assignment, which another agent owns, with the CRM IDs as parameters and dedupe key `inbox-<message_id>`. A redelivered message reuses the same specialist run, and the triage output records that run ID. |
 | `22-next-run-notes.yaml` | A weekly editorial assignment: an operator note (and a standing sign-off note) reach the next run; that run handles the note and leaves one for the run after with `note_add`. The second run gets only the new note plus the standing one, and handles it. |
+| `23-approval-wait.yaml` | A video release whose last step asks the `test-approvals` fixture for approval, saves `wait: {kind: approval, reference}` and ends its turn. The fixture decides about 45 s later and sends the decision as an event to the worker's thread. The approved video is scheduled only after the wait; the rejected one fails and is never scheduled. |
 
 ## Extended suite
 
