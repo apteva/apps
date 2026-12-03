@@ -46,6 +46,37 @@ SaaS declares dynamic app calls so operators can meter whichever installed
 apps they configure in usage sources. Target apps are still ordinary apps;
 they do not need SaaS-specific hooks.
 
+## The SaaS page (0.21.0)
+
+The project page has four tabs:
+
+- **Overview**: monthly revenue (plan price × active accounts), account
+  counts by status, a **Needs attention** list (past-due, suspended, failed
+  and awaiting-payment accounts, plus failed fulfillment runs, checkouts and
+  plan changes) and one card per product.
+- **Products**: each product's plans with price, access, limits, included
+  usage, usage sources and fulfillment actions, the add-ons offered on them,
+  and account counts that open the filtered account list.
+- **Accounts**: a searchable, filterable table. **New account** starts a
+  checkout. An account page shows usage and allowances, charges, history
+  (with a retry for failed fulfillment), details, wallet (top-up and
+  automatic top-up), add-ons (add, change quantity, past-allowance rule,
+  cancel), API keys, custom metadata and an access check, with suspend,
+  resume / reactivate, change plan (with an add-on preview) and cancel (at
+  period end or now).
+- **Activity**: everything that happened, newest first, or only failures.
+
+`saas_activity_list {account_id?, kind?, problems?, limit, offset}` is the
+feed behind History and Activity: events, fulfillment runs, checkouts and
+plan changes in one list (`kind` is `event`, `fulfillment`, `checkout` or
+`plan_change`; `problems: true` keeps failed runs, checkouts and plan
+changes). `saas_account_list` (and `GET /accounts`) take `q` to search slug
+and owner email (substring, case-insensitive) or an exact account id.
+
+Panel styling uses only Tailwind classes the dashboard already ships; grid
+templates go through inline styles. A test fails on bracket classes such as
+`grid-cols-[340px_1fr]`, which prod's dashboard CSS doesn't contain.
+
 ## Products and plans (0.20.0)
 
 Start with `saas_product_list`: one row per Catalog product (`product_id`,

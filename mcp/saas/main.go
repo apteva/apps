@@ -193,6 +193,9 @@ func (a *App) HTTPRoutes() []sdk.Route {
 func (a *App) MCPTools() []sdk.Tool {
 	tools := []sdk.Tool{
 		{Name: "saas_product_list", Description: "List the SaaS products (Catalog products) with their plans in short form: key, name, billing mode, price, subscription_required, add-on count and account counts by status. Plans without a product are grouped under one \"No product\" row. Start here to see what this SaaS sells.", InputSchema: schemaObject(nil, nil), Handler: a.toolProductList},
+		{Name: "saas_activity_list", Description: "What happened in this SaaS, newest first: events, fulfillment action runs, checkouts and plan changes in one list. Each item: {at, kind (event, fulfillment, checkout, plan_change), id, account_id, account_slug, type, status, title, error, detail}. Filter by account_id and kind; problems=true returns only failed runs, checkouts and plan changes. limit (default 50, max 200) and offset.", InputSchema: schemaObject(map[string]any{
+			"account_id": strSchema(), "kind": strSchema(), "problems": boolSchema(), "limit": intSchema(), "offset": intSchema(),
+		}, nil), Handler: a.toolActivityList},
 		{Name: "saas_plan_list", Description: "List SaaS plans in short form (key, name, product, billing mode, price, subscription_required, add-on count, account counts). Filter by catalog_product_id (0 = plans without a product); page with limit (default 50, max 200) and offset. detail=true returns full plans with features, limits, usage sources and actions (max 20 per page); saas_plan_get returns one plan in full.", InputSchema: schemaObject(map[string]any{
 			"catalog_product_id": intSchema(), "detail": boolSchema(), "limit": intSchema(), "offset": intSchema(),
 		}, nil), Handler: a.toolPlanList},
@@ -246,8 +249,8 @@ func (a *App) MCPTools() []sdk.Tool {
 			"discount_policy": strSchema(), "idempotency_key": strSchema(), "success_url": strSchema(), "cancel_url": strSchema(),
 		}, []string{"account_id", "target_plan_key", "idempotency_key"}), Handler: a.toolAccountChangePlan},
 		{Name: "saas_plan_change_get", Description: "Fetch a durable SaaS plan-change status and payment URL.", InputSchema: schemaObject(map[string]any{"change_id": strSchema()}, []string{"change_id"}), Handler: a.toolPlanChangeGet},
-		{Name: "saas_account_list", Description: "List SaaS accounts with customer and Billing summaries. metadata_key alone lists accounts that have that top-level metadata key; with metadata_value (string, number or boolean) only those where it equals that value (e.g. which account owns a name).", InputSchema: schemaObject(map[string]any{
-			"customer_id": intSchema(), "customer_email": strSchema(), "subscription_id": intSchema(), "status": strSchema(), "plan_key": strSchema(), "catalog_product_id": intSchema(),
+		{Name: "saas_account_list", Description: "List SaaS accounts with customer and Billing summaries. q searches slug, owner email (substring) and account id. metadata_key alone lists accounts that have that top-level metadata key; with metadata_value (string, number or boolean) only those where it equals that value (e.g. which account owns a name).", InputSchema: schemaObject(map[string]any{
+			"q": strSchema(), "customer_id": intSchema(), "customer_email": strSchema(), "subscription_id": intSchema(), "status": strSchema(), "plan_key": strSchema(), "catalog_product_id": intSchema(),
 			"created_before": strSchema(), "created_after": strSchema(), "has_paid": boolSchema(),
 			"paid_since": strSchema(), "paid_until": strSchema(), "last_paid_before": strSchema(), "last_paid_after": strSchema(),
 			"metadata_key": strSchema(), "metadata_value": map[string]any{"type": []string{"string", "number", "boolean"}},
@@ -4721,6 +4724,12 @@ func accountSearchFrom(pid string, args map[string]any) (string, []any) {
 		where = append(where, clause)
 		vals = append(vals, clauseVals...)
 	}
+	if q := strings.ToLower(strings.TrimSpace(strArg(args, "q"))); q != "" {
+		// v0.21.0: free-text search on slug, owner email and account id.
+		like := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(q) + "%"
+		where = append(where, `(lower(a.slug) LIKE ? ESCAPE '\' OR lower(a.owner_email) LIKE ? ESCAPE '\' OR a.id=?)`)
+		vals = append(vals, like, like, q)
+	}
 	if email := strings.ToLower(strArg(args, "customer_email")); email != "" {
 		where = append(where, "c.email=?")
 		vals = append(vals, email)
@@ -5997,7 +6006,7 @@ func (a *App) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		args := map[string]any{}
-		for _, key := range []string{"status", "plan_key", "catalog_product_id", "customer_id", "customer_email", "subscription_id", "created_before", "created_after", "paid_since", "paid_until", "last_paid_before", "last_paid_after", "limit", "offset"} {
+		for _, key := range []string{"q", "status", "plan_key", "catalog_product_id", "customer_id", "customer_email", "subscription_id", "created_before", "created_after", "paid_since", "paid_until", "last_paid_before", "last_paid_after", "limit", "offset"} {
 			if value := r.URL.Query().Get(key); value != "" {
 				args[key] = value
 			}
@@ -6014,6 +6023,8 @@ func (a *App) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			handleJSONOrErr(w, nil, err)
 			return
 		}
+		// v0.21.0: the panel shows wallet balances in the account table.
+		a.attachWallets(ctx, pid, accounts)
 		counts, err := dbAccountStatusCounts(ctx.AppDB(), pid, args)
 		if err != nil {
 			handleJSONOrErr(w, nil, err)
