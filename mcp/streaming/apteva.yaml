@@ -60,8 +60,8 @@ provides:
 runtime:
   kind: source
   source:
-    repo: github.com/apteva/apps
-    ref: main
+    repo: https://github.com/apteva/apps.git
+    ref: streaming/v0.4.0
     entry: mcp/streaming
   port: 8080
   health_check: /health
