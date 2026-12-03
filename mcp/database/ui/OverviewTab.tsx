@@ -6,11 +6,12 @@ import type { Nav } from "./DatabasePanel";
 import { countNumber, fmtAgo, fmtBytes, fmtCount, fmtMs, plural, useApi, useLoad } from "./lib";
 import type { BackupList, Database, SlowList } from "./lib";
 import { AUTO_METRICS, Bar, Button, Card, Empty, Metric, SortHead, Tag } from "./parts";
+import { healthAttention, lastBackup, lastDay } from "./health";
+import type { Attention } from "./health";
+import { isFullScan } from "./slow";
 import { useAllStats } from "./stats";
 
 type SortKey = "name" | "collections" | "records" | "bytes";
-
-interface Attention { kind: "warn" | "error" | "info"; text: string; action?: { label: string; nav: Nav } }
 
 export function OverviewTab({ databases, loading, backups, go, onCreate }: {
   databases: Database[];
@@ -42,19 +43,12 @@ export function OverviewTab({ databases, loading, backups, go, onCreate }: {
   const records = all.reduce((n, s) => n + s.collections.reduce((m, c) => m + countNumber(c.records), 0), 0);
   const bytes = all.reduce((n, s) => n + (s.bytes || 0), 0);
   const counting = stats.pending > 0;
-  const lastBackup = backups?.backups.find((b) => b.state === "done");
-  const latest = backups?.backups[0];
-  const dayAgo = Date.now() - 24 * 3600 * 1000;
-  const recentSlow = (slow.data?.entries || []).filter((e) => Date.parse(e.at) >= dayAgo);
-  const scans = recentSlow.filter((e) => e.plan && !e.plan.indexed && e.where?.length);
+  const done = lastBackup(backups);
+  const recentSlow = lastDay(slow.data?.entries || []);
+  const scans = recentSlow.filter(isFullScan);
   const maxBytes = Math.max(1, ...all.map((s) => s.bytes || 0));
 
-  const attention: Attention[] = [];
-  for (const d of databases) if (d.moving) attention.push({ kind: "info", text: `${d.name} is moving to another engine and is unavailable until it finishes.`, action: { label: "Open settings", nav: { tab: "settings", database: d.name } } });
-  if (latest?.state === "failed") attention.push({ kind: "error", text: `The last backup failed: ${latest.error || "no reason given"}.`, action: { label: "Open backups", nav: { tab: "backups" } } });
-  if (!lastBackup && databases.length) attention.push({ kind: "warn", text: "No backup yet.", action: { label: "Open backups", nav: { tab: "backups" } } });
-  else if (lastBackup && Date.parse(lastBackup.finished || lastBackup.started) < Date.now() - 7 * 24 * 3600 * 1000) attention.push({ kind: "warn", text: `The last backup is ${fmtAgo(lastBackup.finished || lastBackup.started)}.`, action: { label: "Open backups", nav: { tab: "backups" } } });
-  if (scans.length) attention.push({ kind: "warn", text: `${plural(scans.length, "slow query", "slow queries")} in the last day read every record of a collection.`, action: { label: "Open performance", nav: { tab: "performance" } } });
+  const attention: Attention[] = healthAttention({ databases, backups, slow: slow.data?.entries });
   for (const [name, err] of Object.entries(stats.errors)) attention.push({ kind: "error", text: `${name}: ${err}` });
 
   const rows = databases.map((d) => {
@@ -83,7 +77,7 @@ export function OverviewTab({ databases, loading, backups, go, onCreate }: {
         <Metric label="Collections" value={counting && !all.length ? "…" : fmtCount(collections)} />
         <Metric label="Records" value={counting && !all.length ? "…" : fmtCount(records)} sub={counting ? "counting..." : undefined} />
         <Metric label="Size on disk" value={counting && !all.length ? "…" : fmtBytes(bytes)} />
-        <Metric label="Last backup" value={lastBackup ? fmtAgo(lastBackup.finished || lastBackup.started) : "never"} warn={!lastBackup} onClick={() => go({ tab: "backups" })} />
+        <Metric label="Last backup" value={done ? fmtAgo(done.finished || done.started) : "never"} warn={!done} onClick={() => go({ tab: "backups" })} />
         <Metric label="Slow queries, 24 h" value={slow.data ? recentSlow.length : "…"} sub={slow.data ? `over ${fmtMs(slow.data.thresholdMs)}` : undefined} warn={scans.length > 0} onClick={() => go({ tab: "performance" })} />
       </div>
 

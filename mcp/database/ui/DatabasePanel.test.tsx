@@ -10,7 +10,9 @@ Object.assign(globalThis, {
   HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
 });
 const { createRoot } = await import("react-dom/client");
-const { default: DatabasePanel } = await import("./DatabasePanel");
+const { default: DatabasePanel, initialNav } = await import("./DatabasePanel");
+const { default: DatabaseHealthWidget } = await import("./DatabaseHealthWidget");
+const { default: SlowQueriesWidget } = await import("./SlowQueriesWidget");
 const originalFetch = globalThis.fetch;
 
 let root: ReturnType<typeof createRoot>;
@@ -34,16 +36,20 @@ const responses: Record<string, (args: Record<string, unknown>) => unknown> = {
       ? [{ name: "leads", records: "1200", fields: 3, indexes: 1, avgRecordBytes: 300, estimatedBytes: 360000 }, { name: "calls", records: "90", fields: 2, indexes: 0, avgRecordBytes: 80, estimatedBytes: 7200 }]
       : [],
   }),
-  slow_queries_list: () => ({ total: 1, thresholdMs: 500, kept: 300, entries: [
+  slow_queries_list: (a) => ({ total: 2, thresholdMs: 500, kept: 300, entries: [
     { id: 1, at: now, op: "find", database: "crm", collection: "calls", caller: "agent 12", totalMs: 1800, waitMs: 0, where: ["lead_id eq"], rows: 4, plan: { indexed: false } },
-  ] }),
+    { id: 2, at: now, op: "aggregate", database: "logs", collection: "events", caller: "app", totalMs: 700, waitMs: 0, where: ["kind eq"], rows: 1, plan: { indexed: true, index: "by_kind" } },
+  ].filter((e) => !a.database || e.database === a.database) }),
   collections_list: () => collections,
   find: () => ({ records: [{ id: 1, email: "a@example.test", status: "new" }], hasMore: false }),
   count: () => ({ count: "1" }),
   explain: () => ({ index: "by_status" }),
   realtime_describe: () => ({ enabled: false }),
   settings_describe: () => ({ slowQueryMs: 500, slowQueriesKept: 300, backup: { dir: "/data/backups", keep: 7, schedule: "03:00", maxBytesPerSecond: 0 }, engines: [] }),
-  engines_list: () => ({ engines: [{ name: "local", available: true, databases: [], bytes: 2050000 }], moves: [] }),
+  engines_list: () => ({ engines: [{ name: "local", available: true, bytes: 2050000, databases: [
+    { id: "1", name: "crm", adapter: "aptevadb", open: true, bytes: 2_000_000 },
+    { id: "2", name: "logs", adapter: "sqlite", open: true, bytes: 50_000 },
+  ] }], moves: [] }),
   slow_queries_clear: () => ({ cleared: true }),
 };
 
@@ -168,4 +174,59 @@ test("panel sources use no bracket Tailwind classes", () => {
     }
   }
   expect(offenders).toEqual([]);
+});
+
+async function render(node: JSX.Element) {
+  await act(async () => root.render(node));
+  await settle();
+}
+
+test("links open the panel on the asked tab and database", () => {
+  expect(initialNav("?tab=performance&database=crm&project_id=p1")).toEqual({ tab: "performance", database: "crm" });
+  expect(initialNav("?tab=nope")).toEqual({ tab: "overview" });
+});
+
+test("health widget shows size, backup, slow queries and attention without counting records", async () => {
+  await render(<DatabaseHealthWidget projectId="p1" installId={9} widgetSize="half" />);
+  const text = host.textContent || "";
+  expect(text).toContain("2 databases");
+  expect(text).toContain("On disk1.96 MiB");
+  expect(text).toContain("Slow queries, 24 h2");
+  expect(text).toContain("1 read every record");
+  expect(text).toContain("The last backup failed: disk full.");
+  expect(text).toContain("Largest databases");
+  expect(calls.some((c) => c.op === "collection_stats")).toBe(false);
+  const links = [...host.querySelectorAll("a")].map((a) => a.getAttribute("href") || "");
+  expect(links).toContain("/apps/database/page?project_id=p1&install_id=9&tab=performance");
+  expect(links).toContain("/apps/database/page?project_id=p1&install_id=9&tab=data&database=crm");
+});
+
+test("health widget can hide the attention list and asks for a project on All projects", async () => {
+  await render(<DatabaseHealthWidget projectId="p1" installId={9} widgetSettings={{ show_attention: false }} />);
+  expect(host.textContent).not.toContain("Needs attention");
+  await render(<DatabaseHealthWidget dashboardScope="global" installId={9} />);
+  expect(host.textContent).toContain("Open a project's Home");
+});
+
+test("slow queries widget lists shapes and plans and filters by database and full scans", async () => {
+  await render(<SlowQueriesWidget projectId="p1" installId={9} />);
+  let text = host.textContent || "";
+  expect(text).toContain("2 queries over 500 ms in 24 h");
+  expect(text).toContain("crm.calls");
+  expect(text).toContain("where lead_id eq");
+  expect(text).toContain("full scan");
+  expect(text).toContain("index by_kind");
+
+  const box = host.querySelector("input[type=checkbox]") as unknown as HTMLInputElement;
+  await act(async () => box.click());
+  await settle();
+  text = host.textContent || "";
+  expect(text).toContain("crm.calls");
+  expect(text).not.toContain("logs.events");
+
+  await render(<SlowQueriesWidget key="logs" projectId="p1" installId={9} widgetSettings={{ database: "logs" }} />);
+  expect(calls.filter((c) => c.op === "slow_queries_list").at(-1)?.args.database).toBe("logs");
+  text = host.textContent || "";
+  expect(text).toContain("logs.events");
+  expect(text).not.toContain("crm.calls");
 });

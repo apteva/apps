@@ -6,30 +6,11 @@ import type { Nav } from "./DatabasePanel";
 import { countNumber, fmtAgo, fmtBytes, fmtCount, fmtMs, fmtTime, plural, useApi, useLoad } from "./lib";
 import type { Database, SlowEntry, SlowList } from "./lib";
 import { AUTO_METRICS, Bar, Button, Card, CONTROL_INLINE, Empty, Metric, Notice, Segmented, SortHead, Tag } from "./parts";
+import { isFullScan, PlanTag, shape } from "./slow";
 import { useAllStats } from "./stats";
 
 type Order = "newest" | "slowest";
 type CompareKey = "name" | "records" | "bytes" | "avg" | "indexes" | "fields" | "slow";
-
-function shape(e: SlowEntry): string {
-  const parts: string[] = [];
-  if (e.where?.length) parts.push(`where ${e.where.join(" and ")}`);
-  if (e.groupBy?.length) parts.push(`group by ${e.groupBy.join(", ")}`);
-  if (e.orderBy?.length) parts.push(`order by ${e.orderBy.join(", ")}`);
-  if (e.joins) parts.push(plural(e.joins, "join"));
-  if (e.pipeline) parts.push("pipeline");
-  if (e.limit) parts.push(`limit ${e.limit}`);
-  return parts.join(" · ") || "all records";
-}
-
-function PlanTag({ e }: { e: SlowEntry }) {
-  if (e.failed) return <Tag kind="error">failed</Tag>;
-  if (e.forwarded) return <Tag>engine</Tag>;
-  if (!e.plan) return <Tag>no plan</Tag>;
-  if (!e.where?.length && !e.plan.indexed) return <Tag title="No filter: every record is read by design">all records</Tag>;
-  if (e.plan.indexed) return <Tag kind="indexed" title={e.plan.steps?.join("\n")}>{e.plan.index ? `index ${e.plan.index}` : "indexed"}</Tag>;
-  return <Tag kind="scan" title={e.plan.steps?.join("\n")}>full scan</Tag>;
-}
 
 export function PerformanceTab({ databases, database, go }: { databases: Database[]; database?: string; go: (n: Nav) => void }) {
   const api = useApi();
@@ -47,10 +28,10 @@ export function PerformanceTab({ databases, database, go }: { databases: Databas
   // above them and the collections compared.
   const entries = (slow.data?.entries || []).filter((e) => !dbFilter || e.database === dbFilter);
   const shown = useMemo(() => {
-    const list = entries.filter((e) => !scansOnly || (e.plan && !e.plan.indexed && !!e.where?.length));
+    const list = entries.filter((e) => !scansOnly || isFullScan(e));
     return order === "slowest" ? [...list].sort((a, b) => b.totalMs - a.totalMs) : list;
   }, [entries, scansOnly, order]);
-  const scans = entries.filter((e) => e.plan && !e.plan.indexed && e.where?.length).length;
+  const scans = entries.filter(isFullScan).length;
   const slowest = entries.reduce((m, e) => Math.max(m, e.totalMs), 0);
   const waited = entries.filter((e) => e.waitMs > e.totalMs / 2).length;
 
