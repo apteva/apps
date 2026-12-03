@@ -590,8 +590,13 @@ func configurationDiff(db *sql.DB, pid string, leftID, rightID int64) (map[strin
 		if l := leftBy[k]; l == nil {
 			added = append(added, k)
 		} else {
-			lb, _ := json.Marshal(l)
-			rb, _ := json.Marshal(r)
+			// Each configuration stores its own copy of a route, so row
+			// ids always differ; compare what the route does.
+			lc, rc := *l, *r
+			lc.ID, rc.ID = 0, 0
+			lc.CreatedAt, rc.CreatedAt, lc.UpdatedAt, rc.UpdatedAt = "", "", "", ""
+			lb, _ := json.Marshal(lc)
+			rb, _ := json.Marshal(rc)
 			if string(lb) != string(rb) {
 				changed = append(changed, k)
 			}

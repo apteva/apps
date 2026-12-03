@@ -132,3 +132,40 @@ func TestConfigurationDiffReportsRouteChanges(t *testing.T) {
 		t.Fatalf("added = %#v", added)
 	}
 }
+
+func TestConfigurationDiffIgnoresRowIDs(t *testing.T) {
+	app, ctx := mountTestApp(t)
+	out, err := app.toolAPICreate(ctx, map[string]any{"slug": "diffed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := out.(map[string]any)["api"].(*API)
+	for _, p := range []string{"/a", "/b"} {
+		if _, err := app.toolRouteAdd(ctx, map[string]any{"api_id": api.ID, "method": "GET", "path_pattern": p, "target_kind": "http", "target_ref": "https://upstream.example"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := app.toolConfigCreate(ctx, map[string]any{"api_id": api.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.toolRouteAdd(ctx, map[string]any{"api_id": api.ID, "method": "GET", "path_pattern": "/b", "target_kind": "http", "target_ref": "https://other.example"}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := app.toolConfigCreate(ctx, map[string]any{"api_id": api.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := app.toolConfigDiff(ctx, map[string]any{
+		"left_configuration_id":  first.(map[string]any)["configuration"].(*APIConfiguration).ID,
+		"right_configuration_id": second.(map[string]any)["configuration"].(*APIConfiguration).ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff := got.(map[string]any)["diff"].(map[string]any)
+	changed, _ := diff["changed"].([]string)
+	if len(changed) != 1 || changed[0] != "GET /b" {
+		t.Fatalf("changed = %v (diff %v)", changed, diff)
+	}
+}

@@ -2,8 +2,11 @@ schema: apteva-app/v1
 
 name: api
 display_name: API Gateway
-version: 0.17.0
+version: 0.17.1
 description: |
+  v0.17.1 redesigns the dashboard panel: overview, routes, stages, keys,
+  OpenAPI, logs and settings tabs, and fixes configuration diffs that
+  listed every route as changed.
   v0.17.0 OpenAPI and restricted API keys, both off by default. An API can
   serve an OpenAPI 3.1 document at /openapi.json (path configurable), built
   from its routes (generated) or supplied by the owner (document). The
@@ -235,7 +238,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: api/v0.17.0
+    ref: api/v0.17.1
     entry: mcp/api
   port: 8080
   health_check: /health
