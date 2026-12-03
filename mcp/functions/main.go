@@ -1,4 +1,4 @@
-// Functions v1.27.0 — Lambda-style serverless functions.
+// Functions v1.28.0 — Lambda-style serverless functions.
 //
 // A function is an immutable, built version (functions_deploy) served
 // by a pool of warm worker processes (pool.go / worker.go). The
@@ -109,6 +109,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/capacity/settings", Handler: a.handleHTTPCapacitySettings},
 		{Pattern: "/performance", Handler: a.handleHTTPPerformance},
 		{Pattern: "/invocations/slow", Handler: a.handleHTTPSlowInvocations},
+		{Pattern: "/last-calls", Handler: a.handleHTTPLastCalls},
 		// CRUD on functions.
 		{Pattern: "/functions", Handler: a.handleHTTPFunctionsCollection},
 		{Pattern: "/functions/", Handler: a.handleHTTPFunctionItem},

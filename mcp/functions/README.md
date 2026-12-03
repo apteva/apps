@@ -1,6 +1,8 @@
-# Functions 1.27.0
+# Functions 1.28.0
 
-**New in 1.27.0:** invocation cleanup keeps up with busy installs, and retention is an install setting. See [Invocation history on busy installs (1.27.0)](#invocation-history-on-busy-installs-1270).
+**New in 1.28.0:** a redesigned panel. See [Panel (1.28.0)](#panel-1280).
+
+**1.27.0:** invocation cleanup keeps up with busy installs, and retention is an install setting. See [Invocation history on busy installs (1.27.0)](#invocation-history-on-busy-installs-1270).
 
 **1.26.0:** performance reports stay fast on large histories. See [Performance reports on large histories (1.26.0)](#performance-reports-on-large-histories-1260).
 
@@ -58,6 +60,28 @@ immutable, built **version** served by a pool of **warm worker
 processes**: the runtime boots once, loads your handler, and then
 serves invocations over a socketpair — no per-request process spawn,
 cold starts only when no suitable worker is available.
+
+## Panel (1.28.0)
+
+- **Functions** (default tab): every function with its calls, errors, p95
+  time over the last 24 hours, and when it was last called. Search from the
+  header; filter by Active, Disabled, Failing (errors in 24 h) or Unused (no
+  call in 30 days); sort by any column. Call numbers come from the
+  performance report (the 200 busiest functions) and `GET /last-calls`.
+- **Function page**: opens in place of the list, with Overview (24-hour
+  numbers, runtime readiness, recent calls), Code & versions (live code,
+  versions, build failures, deploy), Stages, Settings (Function URL,
+  environment, limits, stored responses, enable/disable, delete) and Test
+  (invoke console).
+- **Activity**: the live call log, with relative times, errors highlighted,
+  and call details in a side drawer. The badge shows when the newest call
+  was made.
+- **Performance**: function ranking and slow calls.
+- **Storage**: database size, cleanup status, retention and capacity. Any
+  storage alert also shows as a banner above every tab.
+
+`GET /last-calls` returns `{"last_calls": {"<function id>": "<started_at>"}}`
+for the project, one indexed lookup per function.
 
 ## Invocation history on busy installs (1.27.0)
 

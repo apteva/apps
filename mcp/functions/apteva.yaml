@@ -2,8 +2,16 @@ schema: apteva-app/v1
 
 name: functions
 display_name: Functions
-version: 1.27.0
+version: 1.28.0
 description: |
+  v1.28.0 A redesigned panel. It opens on a searchable list of functions with
+  their calls, errors, p95 time and last call over the last 24 hours, with
+  Active, Disabled, Failing and Unused filters. Activity, Performance and
+  Storage are separate tabs, and storage alerts show as a banner on every
+  tab. A function opens as a page with Overview, Code & versions, Stages,
+  Settings and Test sections instead of a dialog. Call details open in a side
+  drawer.
+
   v1.27.0 Invocation cleanup keeps up with busy installs: each run keeps taking
   short batches until nothing is due or its time budget is spent, and a run
   that leaves rows due gives the next one a larger catch-up budget. Before, a
@@ -292,7 +300,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: functions/v1.27.0
+    ref: functions/v1.28.0
     entry: mcp/functions
   port: 8080
   health_check: /health

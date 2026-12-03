@@ -152,10 +152,14 @@ export function PerformanceView({ api, functions, onSelect, renderInvocation }: 
     </th>
   );
   const timestamp = report?.until || slow?.until;
+  // Bar under each ranked function: its value relative to the top one.
+  const rankValue = (f: FunctionPerformance) => Number((f as unknown as Record<string, number | null>)[ranking] ?? 0);
+  const top = Math.max(0, ...(report?.functions || []).map(rankValue));
+  const share = (f: FunctionPerformance) => top > 0 ? Math.max(2, Math.round(rankValue(f) / top * 100)) : 0;
 
   return (
-    <section className="m-4 rounded-lg border border-border bg-bg-card" aria-label="Function performance">
-      <div className="p-4 space-y-3">
+    <section className="py-4" aria-label="Function performance">
+      <div className="px-6 pb-3 space-y-3">
         <div className="flex flex-wrap items-center gap-3">
           <h2 className="font-medium text-text">Performance</h2>
           <div className="flex gap-1" role="group" aria-label="Performance view">
@@ -165,9 +169,9 @@ export function PerformanceView({ api, functions, onSelect, renderInvocation }: 
           <label className="ml-auto text-xs text-text-muted">Period <select aria-label="Performance period" className={control} value={window} onChange={e => setWindow(e.target.value)}>
             <option value="1h">Last hour</option><option value="6h">Last 6 hours</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option>
           </select></label>
-          <button type="button" className={control} disabled={loading || paging} onClick={() => setRefresh(n => n + 1)}>Refresh performance</button>
+          <button type="button" className="rounded border border-border px-3 py-1 text-sm text-text-muted hover:bg-bg-input disabled:opacity-50" disabled={loading || paging} onClick={() => setRefresh(n => n + 1)}>Refresh performance</button>
         </div>
-        <p className="text-xs text-text-muted">Find busy functions by calls or total execution time. p95 is the time 95% of completed calls finish within. Execution includes downstream calls; total time adds preparation, queueing and worker startup.</p>
+        <p className="text-xs text-text-dim">Find busy functions by calls or total execution time. p95 is the time 95% of completed calls finish within. Execution includes downstream calls; total time adds preparation, queueing and worker startup.</p>
         <div className="flex flex-wrap items-center gap-3">
           <label className="text-xs text-text-muted">Function <select aria-label="Performance function" className={control} value={functionId} onChange={e => setFunctionId(e.target.value)}>
             <option value="">All functions</option>{functions.map(f => <option key={f.id} value={String(f.id)}>{f.name}</option>)}
@@ -188,9 +192,9 @@ export function PerformanceView({ api, functions, onSelect, renderInvocation }: 
         </div>
         {loading && <p role="status" className="text-sm text-text-muted">Loading performance…</p>}
         {error && <p role="alert" className="text-sm text-red">{error}</p>}
-        {report && <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm">
+        {report && report.totals.calls > 0 && <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-sm">
           {[["Calls", report.totals.calls.toLocaleString()], ["Completed / running", `${report.totals.completed.toLocaleString()} / ${report.totals.running.toLocaleString()}`], ["Errors / canceled", `${report.totals.errors.toLocaleString()} / ${report.totals.canceled.toLocaleString()}`], ["Total execution time", timingText(report.totals.total_execution_ms)]].map(([label, value]) =>
-            <div key={label} className="border border-border rounded p-3"><div className="text-xs text-text-muted">{label}</div><strong className="text-text">{value}</strong></div>)}
+            <div key={label} className="border border-border rounded p-3"><div className="text-xs text-text-muted">{label}</div><div className="mt-1 text-lg text-text">{value}</div></div>)}
         </div>}
       </div>
       {report && (report.functions.length ? <div className="overflow-auto" style={{ maxHeight: "32rem" }}>
@@ -203,7 +207,8 @@ export function PerformanceView({ api, functions, onSelect, renderInvocation }: 
             {sortHeader("errors", "Errors")}<th className={cell}></th>
           </tr></thead>
           <tbody>{report.functions.map(f => <tr key={f.function_id} className="border-t border-border hover:bg-bg-input/30">
-            <td className={cell}><button type="button" className="text-accent font-medium hover:underline" onClick={() => onSelect(f.function_id)}>{f.function_name}</button><div className="text-text-dim">{f.runtime} · {f.completed} completed{f.running ? ` · ${f.running} running` : ""}</div></td>
+            <td className={cell}><button type="button" className="text-accent font-medium hover:underline" onClick={() => onSelect(f.function_id)}>{f.function_name}</button><div className="text-text-dim">{f.runtime} · {f.completed} completed{f.running ? ` · ${f.running} running` : ""}</div>
+              <div className="mt-1 rounded-full bg-border" style={{ height: 4, width: 160 }} aria-hidden="true"><div className="rounded-full bg-accent" style={{ height: 4, width: `${share(f)}%` }} /></div></td>
             <td className={cell}>{f.calls.toLocaleString()}<div className="text-text-dim">{f.calls_per_minute.toFixed(2)}/min</div></td>
             <td className={cell}>{timingText(f.avg_execution_ms)}</td><td className={cell}>{timingText(f.p95_execution_ms)}</td>
             <td className={cell}>{timingText(f.p95_duration_ms)}</td><td className={cell}>{timingText(f.avg_queue_ms)}</td>
@@ -212,7 +217,7 @@ export function PerformanceView({ api, functions, onSelect, renderInvocation }: 
             <td className={cell}><button type="button" className="text-accent hover:underline" onClick={() => showSlow(f.function_id)} aria-label={`Slow calls for ${f.function_name}`}>Slow calls →</button></td>
           </tr>)}</tbody>
         </table>
-      </div> : <p className="px-4 pb-4 text-sm text-text-muted">No recorded calls in this period. Try a longer period or another function.</p>)}
+      </div> : <p className="px-6 py-4 text-sm text-text-muted">No recorded calls in this period. Try a longer period or another function.</p>)}
       {slow && (slow.invocations.length ? <div className="overflow-auto" style={{ maxHeight: "32rem" }}>
         <table className="w-full text-xs text-left" aria-label="Slow function calls">
           <thead className="text-text-dim bg-bg-input sticky top-0 z-10"><tr>
@@ -230,8 +235,8 @@ export function PerformanceView({ api, functions, onSelect, renderInvocation }: 
           </Fragment>)}</tbody>
         </table>
         {slow.next_cursor && <button type="button" className={`${control} m-4`} disabled={paging} onClick={more}>{paging ? "Loading…" : "Load more slow calls"}</button>}
-      </div> : <p className="px-4 pb-4 text-sm text-text-muted">No completed calls match these filters. Try a longer period or lower the minimum time.</p>)}
-      {timestamp && <div className="p-4 space-y-1 text-xs text-text-dim">
+      </div> : <p className="px-6 py-4 text-sm text-text-muted">No completed calls match these filters. Try a longer period or lower the minimum time.</p>)}
+      {timestamp && <div className="px-6 py-3 space-y-1 text-xs text-text-dim">
         {report?.has_more && <p>Showing the top {report.functions.length} of {report.function_count} functions. Totals cover all matching functions; use the function filter to inspect another.</p>}
         <p>Snapshot ending {new Date(timestamp).toLocaleString()}. Refresh to include new calls.</p>
         <p>Retained history only. p95 uses completed calls, including failures; running calls have no finalized latency. Older timing breakdowns may be zero when not recorded.</p>

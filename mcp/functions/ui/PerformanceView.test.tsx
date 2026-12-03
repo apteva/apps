@@ -132,21 +132,63 @@ test("timings distinguish missing measurements from measured zero", () => {
   expect(timingText(120000)).toBe("2.0 min");
 });
 
-test("management status filters do not hide functions from performance diagnostics", async () => {
+async function renderPanel(lastCalls: Record<string, string> = {}) {
   (browser as any).__aptevaAppEvents = { subscribe: () => () => {} };
   globalThis.fetch = (async (input: any) => {
     const url = String(input);
     const rows = functions.map((f, i) => ({ ...f, runtime: "node", status: i === 0 ? "active" : "disabled", timeout_ms: 30000, max_memory_mb: 256, runtime_readiness: { state: "ready" } }));
-    const value = url.includes("/performance") ? report : url.includes("/functions?") ? { functions: rows, next_cursor: "" } : {};
+    const value = url.includes("/versions") ? { versions: [{ id: 11, function_id: 1, version: 1, source_kind: "inline", source: "export default async () => 'live-source'", build_status: "ready" }] }
+      : url.includes("/functions/1/invocations") ? { invocations: [] }
+      : url.includes("/functions/1?") ? { function: { ...rows[0], source_kind: "inline", active_version_id: 11, stages: [] } }
+      : url.includes("/performance") ? report : url.includes("/functions?") ? { functions: rows, next_cursor: "" } : url.includes("/last-calls") ? { last_calls: lastCalls } : url.includes("/storage") ? { alerts: [] } : {};
     return new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
   }) as typeof fetch;
   await act(async () => root.render(<FunctionsPanel projectId="p" installId={1} appName="functions" />));
-  const select = container.querySelector<HTMLSelectElement>("header select")!;
-  await act(async () => { select.value = "disabled"; select.dispatchEvent(new browser.Event("change", { bubbles: true }) as any); });
-  const management = [...container.querySelectorAll("table")].at(-1)!;
-  expect(management.textContent).toContain("slow");
-  expect(management.textContent).not.toContain("busy");
+}
+const press = async (el: Element) => { await act(async () => { el.dispatchEvent(new browser.Event("click", { bubbles: true }) as any); }); };
+const tabButton = (name: string) => [...container.querySelectorAll('[role="tab"]')].find(b => b.textContent === name)!;
+
+test("the panel opens on the function list with call numbers, filters and search", async () => {
+  await renderPanel({ "1": new Date().toISOString() });
+  expect(tabButton("Functions").getAttribute("aria-selected")).toBe("true");
+  const list = container.querySelector('table[aria-label="Functions"]')!;
+  expect(list.textContent).toContain("busy");
+  expect(list.textContent).toContain("100");
+  expect(list.textContent).toContain("just now");
+  expect(list.textContent).toContain("Never");
+  const disabled = [...container.querySelectorAll('[aria-label="Function filters"] button')].find(b => b.textContent?.startsWith("Disabled"))!;
+  await press(disabled);
+  const filtered = container.querySelector('table[aria-label="Functions"]')!;
+  expect(filtered.textContent).toContain("slow");
+  expect(filtered.textContent).not.toContain("busy");
+  const unused = [...container.querySelectorAll('[aria-label="Function filters"] button')].find(b => b.textContent?.startsWith("Unused"))!;
+  expect(unused.textContent).toContain("1");
+});
+
+test("management filters do not hide functions from performance diagnostics", async () => {
+  await renderPanel();
+  const disabled = [...container.querySelectorAll('[aria-label="Function filters"] button')].find(b => b.textContent?.startsWith("Disabled"))!;
+  await press(disabled);
+  await press(tabButton("Performance"));
   const performanceOptions = container.querySelector('select[aria-label="Performance function"]')!;
   expect(performanceOptions.textContent).toContain("busy");
   expect(performanceOptions.textContent).toContain("slow");
+});
+
+
+test("a function opens as a page with its own sections and returns to the list", async () => {
+  await renderPanel();
+  const open = [...container.querySelectorAll('table[aria-label="Functions"] button')].find(b => b.textContent === "busy")!;
+  await press(open);
+  await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+  expect(container.querySelector("h2")?.textContent).toBe("busy");
+  expect(container.textContent).toContain("v1 live");
+  expect(container.textContent).toContain("Calls, last 24 h");
+  await press(tabButton("Code & versions"));
+  expect(container.textContent).toContain("live-source");
+  await press(tabButton("Settings"));
+  expect(container.textContent).toContain("Delete function");
+  const back = [...container.querySelectorAll("button")].find(b => b.textContent === "← All functions")!;
+  await press(back);
+  expect(container.querySelector('table[aria-label="Functions"]')).not.toBeNull();
 });

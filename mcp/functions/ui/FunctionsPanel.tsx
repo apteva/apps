@@ -10,8 +10,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FunctionActivityView } from "./FunctionActivityView";
-import { StorageView } from "./StorageView";
-import { PerformanceView } from "./PerformanceView";
+import { StorageAlertBanner, StorageView } from "./StorageView";
+import { PerformanceView, timingText } from "./PerformanceView";
+import { FunctionList, type ListFilter } from "./FunctionList";
+import { Badge, Tabs, ago, exactTime, inputCls as searchCls, percent, primaryButtonCls, buttonCls } from "./common";
 
 // Inlined SDK app-event subscription. Each app ships its own copy
 // because panels are bundled standalone and apps install independently.
@@ -209,18 +211,6 @@ const SAMPLE_GO =
   "\treturn map[string]any{\"hello\": e.Name}, nil\n" +
   "}";
 
-function relTime(s?: string): string {
-  if (!s) return "—";
-  const d = new Date(s);
-  if (isNaN(d.getTime())) return s;
-  const diff = (d.getTime() - Date.now()) / 1000;
-  const abs = Math.abs(diff);
-  if (abs < 60) return `${Math.round(abs)}s ago`;
-  if (abs < 3600) return `${Math.round(abs / 60)}m ago`;
-  if (abs < 86400) return `${Math.round(abs / 3600)}h ago`;
-  return d.toLocaleString();
-}
-
 function fnStatusTone(s: Status): string {
   return s === "active" ? "bg-green/15 text-green" : "bg-border text-text-muted";
 }
@@ -298,7 +288,10 @@ function handleCodeTab(
 
 export default function FunctionsPanel({ projectId, installId }: NativePanelProps) {
   const [functions, setFunctions] = useState<FunctionRow[]>([]);
-  const [statusFilter, setStatusFilter] = useState<Status | "">("");
+  const [listFilter, setListFilter] = useState<ListFilter>("all");
+  const [tab, setTab] = useState<PanelTab>(() => initialTab());
+  const [search, setSearch] = useState("");
+  const [listRevision, setListRevision] = useState(0);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [detail, setDetail] = useState<FunctionRow | null>(null);
   const [versions, setVersions] = useState<Version[]>([]);
@@ -337,6 +330,7 @@ export default function FunctionsPanel({ projectId, installId }: NativePanelProp
 
   const detailGeneration = useRef(0);
   const listGeneration = useRef(0);
+  const [listLoaded, setListLoaded] = useState(false);
   const loadList = useCallback(async () => {
     const generation = ++listGeneration.current;
     try {
@@ -350,8 +344,11 @@ export default function FunctionsPanel({ projectId, installId }: NativePanelProp
       } while(cursor);
       setFunctions(rows);
       setError("");
+      setListLoaded(true);
     } catch (e) {
+      if(generation !== listGeneration.current) return;
       setError((e as Error).message);
+      setListLoaded(true);
     }
   }, [api]);
 
@@ -380,7 +377,7 @@ export default function FunctionsPanel({ projectId, installId }: NativePanelProp
   useEffect(() => { loadList(); }, [loadList]);
   const preparing = functions.some(f=>f.status==="active" && f.runtime_readiness?.state==="preparing");
   useEffect(()=>{if(!preparing)return;const timer=setInterval(()=>{if(document.visibilityState!=="hidden")loadList();},2000);return()=>clearInterval(timer);},[preparing,loadList]);
-  useEffect(() => { ++detailGeneration.current; ++listGeneration.current; setSelectedId(null);setDetail(null);setVersions([]);setInvocations([]);loadList();return()=>{++detailGeneration.current;++listGeneration.current;}; }, [projectId, installId]);
+  useEffect(() => { ++detailGeneration.current; ++listGeneration.current; setListLoaded(false); setSelectedId(null);setDetail(null);setVersions([]);setInvocations([]);loadList();return()=>{++detailGeneration.current;++listGeneration.current;}; }, [projectId, installId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -434,89 +431,88 @@ export default function FunctionsPanel({ projectId, installId }: NativePanelProp
     return v ? `v${v.version}` : f.active_version_id ? "…" : "—";
   };
 
-  const visibleFunctions = functions.filter(f => !statusFilter || f.status === statusFilter);
+  const openTab = (next: PanelTab) => {
+    closeDetail();
+    setTab(next);
+    try { window.localStorage.setItem(TAB_KEY, next); } catch {}
+  };
 
   return (
     <div className="h-full flex flex-col">
       <header className="px-6 py-3 border-b border-border flex flex-wrap items-center gap-3">
         <h1 className="text-text font-medium">Functions</h1>
         <span className="text-text-dim text-xs">
-          {visibleFunctions.length} function{visibleFunctions.length !== 1 ? "s" : ""}
+          {functions.length} function{functions.length !== 1 ? "s" : ""}
         </span>
-        <select
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value as Status | "")}
-          className="bg-bg-input border border-border rounded px-2 py-1 text-sm sm:ml-4"
-        >
-          <option value="">all statuses</option>
-          <option value="active">active</option>
-          <option value="disabled">disabled</option>
-        </select>
-        <button
-          type="button"
-          onClick={loadList}
-          className="px-2 py-1 text-xs border border-border rounded hover:bg-bg-input"
-        >Refresh</button>
-        <button
-          type="button"
-          onClick={() => setCreating(true)}
-          className="ml-auto px-3 py-1 text-sm border border-accent text-accent rounded hover:bg-accent hover:text-bg"
-        >+ New function</button>
+        <input
+          type="search"
+          aria-label="Search functions"
+          placeholder="Search functions"
+          value={search}
+          onChange={(e) => { setSearch(e.target.value); if (tab !== "functions" || detail) openTab("functions"); }}
+          className={`${searchCls} w-full sm:w-64`}
+        />
+        <button type="button" onClick={() => { void loadList(); setListRevision(n => n + 1); }} className={`${buttonCls} ml-auto`}>Refresh</button>
+        <button type="button" onClick={() => setCreating(true)} className={primaryButtonCls}>+ New function</button>
       </header>
+      {tab !== "storage" && <StorageAlertBanner key={`alerts:${projectId}:${installId}`} api={api} onOpen={() => openTab("storage")} />}
+      <nav className="px-6 border-b border-border">
+        <Tabs label="Functions sections" value={tab} onChange={openTab} tabs={[
+          ["functions", "Functions"],
+          ["activity", "Activity"],
+          ["performance", "Performance"],
+          ["storage", "Storage"],
+        ]} />
+      </nav>
 
       <main className="flex-1 overflow-auto">
-        <FunctionActivityView
-          key={`activity:${projectId}:${installId}`}
-          api={api}
-          functions={functions}
-          refreshToken={activityRevision}
-          renderInvocation={id => <LoadedInvocation id={id} api={api} />}
-        />
-        <PerformanceView key={`performance:${projectId}:${installId}`} api={api} functions={functions} onSelect={select} renderInvocation={id => <LoadedInvocation id={id} api={api} />} />
- <StorageView key={`storage:${projectId}:${installId}`} api={api}/>
- <CapacityView api={api}/>
-        {error ? (
-          <div className="p-6 text-red text-sm">{error}</div>
-        ) : visibleFunctions.length === 0 ? (
-          <div className="py-12 px-6 text-center text-text-muted text-sm">
-            No functions yet.{" "}
-            <button type="button" onClick={() => setCreating(true)} className="text-accent">
-              Create one
-            </button>
-            .
-          </div>
+        {error && <div role="alert" className="px-6 py-3 text-red text-sm">{error}</div>}
+        {detail ? (
+          <FunctionPage
+            key={`${projectId}:${installId}:${detail.id}`}
+            onDeleted={loadList}
+            fn={detail}
+            versions={versions}
+            invocations={invocations}
+            api={api}
+            activeVersionNo={activeVersionNo(detail)}
+            onClose={closeDetail}
+            onChanged={refreshDetail}
+            withParams={withParams}
+            publicBaseURL={publicBaseURL}
+          />
+        ) : selectedId ? (
+          <p role="status" className="px-6 py-6 text-sm text-text-muted">Loading function…</p>
+        ) : tab === "functions" && !listLoaded ? (
+          <p role="status" className="px-6 py-6 text-sm text-text-muted">Loading functions…</p>
+        ) : tab === "functions" ? (
+          <FunctionList
+            key={`list:${projectId}:${installId}`}
+            api={api}
+            functions={functions}
+            search={search}
+            refreshToken={listRevision}
+            onSelect={select}
+            onCreate={() => setCreating(true)}
+            filter={listFilter}
+            onFilter={setListFilter}
+          />
+        ) : tab === "activity" ? (
+          <FunctionActivityView
+            key={`activity:${projectId}:${installId}`}
+            api={api}
+            functions={functions}
+            refreshToken={activityRevision}
+            onSelectFunction={select}
+            renderInvocation={id => <LoadedInvocation id={id} api={api} />}
+          />
+        ) : tab === "performance" ? (
+          <PerformanceView key={`performance:${projectId}:${installId}`} api={api} functions={functions} onSelect={select} renderInvocation={id => <LoadedInvocation id={id} api={api} />} />
         ) : (
-          <table className="w-full text-sm">
-            <thead className="text-text-dim text-xs uppercase tracking-wide bg-bg-input/50 sticky top-0">
-              <tr>
-                <th className="text-left px-4 py-2 font-normal">Name</th>
-                <th className="text-left px-4 py-2 font-normal w-24">Runtime</th>
-                <th className="text-left px-4 py-2 font-normal w-24">Status</th>
-                <th className="text-left px-4 py-2 font-normal w-24">Timeout</th>
-                <th className="text-left px-4 py-2 font-normal w-44">Endpoint</th>
-              </tr>
-            </thead>
-            <tbody>
-              {visibleFunctions.map((f) => (
-                <tr
-                  key={f.id}
-                  onClick={() => select(f.id)}
-                  className="border-t border-border cursor-pointer hover:bg-bg-input/50"
-                >
-                  <td className="px-4 py-2 text-text font-medium truncate max-w-md">{f.name}</td>
-                  <td className="px-4 py-2 text-text-muted font-mono text-xs">{f.runtime}</td>
-                  <td className="px-4 py-2">
-                    <span className={`text-[10px] px-1.5 py-0.5 rounded ${fnStatusTone(f.status)}`}>
-                      {f.status}
-                    </span>
- <div className="text-[10px] text-text-muted mt-1">Runtime: {f.runtime_readiness?.state || "preparing"}</div>
-                  </td>
-                  <td className="px-4 py-2 text-text-muted">{(f.timeout_ms / 1000).toFixed(0)}s</td>
-                  <td className="px-4 py-2 text-text-dim text-xs font-mono truncate">/fn/{f.name}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <>
+            <StorageView key={`storage:${projectId}:${installId}`} api={api} />
+            <CapacityView api={api} defaultOpen />
+          </>
         )}
       </main>
 
@@ -530,29 +526,36 @@ export default function FunctionsPanel({ projectId, installId }: NativePanelProp
           api={api}
         />
       )}
-
-      {detail && (
-        <DetailDialog
-          key={`${projectId}:${installId}:${detail.id}`}
-          onDeleted={loadList}
-          fn={detail}
-          versions={versions}
-          invocations={invocations}
-          api={api}
-          activeVersionNo={activeVersionNo(detail)}
-          onClose={closeDetail}
-          onChanged={refreshDetail}
-          withParams={withParams}
-          publicBaseURL={publicBaseURL}
-        />
-      )}
     </div>
   );
 }
 
-// ─── Detail dialog ────────────────────────────────────────────────────
+type PanelTab = "functions" | "activity" | "performance" | "storage";
+const TAB_KEY = "apteva.functions.tab";
+function initialTab(): PanelTab {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("invocation_id") || params.get("status")) return "activity";
+    const saved = window.localStorage.getItem(TAB_KEY);
+    if (saved === "functions" || saved === "activity" || saved === "performance" || saved === "storage") return saved;
+  } catch {}
+  return "functions";
+}
 
-function DetailDialog({
+// ─── Function page ────────────────────────────────────────────────────
+
+type FunctionSection = "overview" | "code" | "stages" | "settings" | "test";
+
+interface FunctionMetrics { calls: number; completed: number; errors: number; error_rate: number; p95_duration_ms: number | null; avg_duration_ms: number | null }
+
+function CopyButton({ text, label }: { text: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  return <button type="button" aria-label={label} className="text-accent hover:underline" onClick={async () => {
+    try { await navigator.clipboard.writeText(text); setCopied(true); window.setTimeout(() => setCopied(false), 1500); } catch {}
+  }}>{copied ? "Copied" : "Copy"}</button>;
+}
+
+function FunctionPage({
   fn, versions, invocations, api, activeVersionNo, onClose, onChanged, onDeleted, withParams, publicBaseURL,
 }: {
   fn: FunctionRow;
@@ -566,6 +569,8 @@ function DetailDialog({
   withParams: (extra?: Record<string, string>) => string;
   publicBaseURL: string;
 }) {
+  const [section, setSection] = useState<FunctionSection>("overview");
+  const [metrics, setMetrics] = useState<FunctionMetrics | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deploying, setDeploying] = useState(false);
@@ -605,162 +610,83 @@ function DetailDialog({
     }
   };
 
+  useEffect(() => {
+    let live = true;
+    api<{ functions?: FunctionMetrics[] }>("GET", "/performance", undefined, { window: "24h", id: String(fn.id) })
+      .then(r => { if (live) setMetrics(r.functions?.[0] || { calls: 0, completed: 0, errors: 0, error_rate: 0, p95_duration_ms: null, avg_duration_ms: null }); })
+      .catch(() => { if (live) setMetrics(null); });
+    return () => { live = false; };
+  }, [api, fn.id, invocations.length]);
+
+  const endpoint = `POST /api/apps/functions/fn/${fn.name}`;
+  const activeVersion = versions.find(v => v.id === fn.active_version_id);
+  const source = activeVersion?.source || fn.source || "";
+  const lastCall = invocations[0]?.started_at;
+  const failedBuilds = versions.filter(v => v.build_status === "failed");
+  const stat = (label: string, value: string, note?: string, tone = "text-text") => (
+    <div key={label} className="rounded border border-border p-3">
+      <div className="text-xs text-text-muted">{label}</div>
+      <div className={`mt-1 text-lg ${tone}`}>{value}</div>
+      {note && <div className="text-xs text-text-dim">{note}</div>}
+    </div>
+  );
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" onClick={onClose}>
-      <div className="absolute inset-0 bg-bg/80 backdrop-blur-sm" />
-      <div
-        className="relative bg-bg-card border border-border rounded-lg shadow-lg max-w-4xl w-full mx-4 overflow-auto flex flex-col max-h-[90vh] p-5 gap-4"
-        role="dialog" aria-modal="true" tabIndex={-1}
-        ref={el=>{if(el && !el.contains(document.activeElement)) el.focus();}}
-        onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();const close=e.currentTarget.querySelector<HTMLButtonElement>("button");close?.focus();}if(e.key==="Tab"){const nodes=Array.from(e.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled),textarea,select,[tabindex='0']")).filter(el=>el.offsetParent!==null);const first=nodes[0],last=nodes[nodes.length-1];if(e.shiftKey&&(document.activeElement===first||document.activeElement===e.currentTarget)){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}}}}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <header className="flex items-start gap-3">
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 mb-1">
-              <h2 className="text-lg text-text font-semibold truncate">{fn.name}</h2>
-              <span className={`text-[11px] px-2 py-0.5 rounded ${fnStatusTone(fn.status)}`}>
-                {fn.status}
-              </span>
-              <span className="text-[11px] px-2 py-0.5 rounded bg-border text-text-muted font-mono">
-                {fn.runtime}
-              </span>
-              <span className="text-[11px] px-2 py-0.5 rounded bg-accent/15 text-accent font-mono">
-                {activeVersionNo} active
-              </span>
-            </div>
-            <p className="text-text-muted text-sm">
-              timeout {(fn.timeout_ms / 1000).toFixed(0)}s · mem {fn.max_memory_mb}MB
-            </p>
-            <p className="text-text-dim text-xs mt-1 font-mono">
-              POST /api/apps/functions/fn/{fn.name}
-            </p>
-            {fn.function_url?.enabled && fn.function_url.token && (
-              <p className="text-text-dim text-xs mt-1 font-mono truncate">
-                URL {functionURLPath(fn, withParams, publicBaseURL)}
-              </p>
-            )}
+    <div className="px-6 py-4 space-y-4" aria-label={`Function ${fn.name}`}>
+      <button type="button" onClick={onClose} className="text-sm text-text-muted hover:text-text">← All functions</button>
+      <header className="flex flex-wrap items-start gap-3">
+        <div className="flex-1 min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-lg text-text font-semibold truncate">{fn.name}</h2>
+            <Badge tone={fn.status === "active" ? "green" : "muted"}>{fn.status}</Badge>
+            <Badge tone="muted">{fn.runtime}</Badge>
+            <Badge tone="accent">{activeVersionNo} live</Badge>
           </div>
-          <button onClick={onClose} className="text-text-muted hover:text-text text-xl leading-none">×</button>
-        </header>
-
-        {busy && <div className="text-red text-xs">{busy}</div>}
-
-        <FunctionURLSettings
-          fn={fn}
-          api={api}
-          withParams={withParams}
-          publicBaseURL={publicBaseURL}
-          onChanged={onChanged}
-        />
-
-        <RuntimePreparation fn={fn} api={api} onChanged={onChanged}/>
-        <InvokeConsole fn={fn} withParams={withParams} onInvoked={onChanged} />
-
-        <StagesSection stages={fn.stages || []} />
-
-        {/* Versions */}
-        <section>
-          <div className="flex items-center gap-2 mb-2">
-            <h3 className="text-xs uppercase tracking-wide text-text-dim">
-              Versions ({versions.length})
-            </h3>
-            <button
-              type="button"
-              onClick={() => setDeploying(true)}
-              className="ml-auto px-2 py-0.5 text-xs border border-accent text-accent rounded hover:bg-accent hover:text-bg"
-            >Deploy new version</button>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-text-dim">
+            <code className="font-mono">{endpoint}</code>
+            <CopyButton text={endpoint} label="Copy endpoint" />
+            <span>· timeout {(fn.timeout_ms / 1000).toFixed(0)} s · memory {fn.max_memory_mb} MB</span>
           </div>
-          {versions.length === 0 ? (
-            <p className="text-text-muted text-sm">No versions.</p>
-          ) : (
-            <table className="w-full text-sm">
-              <thead className="text-text-dim text-xs uppercase tracking-wide bg-bg-input/50">
-                <tr>
-                  <th className="text-left px-3 py-2 font-normal w-20">Version</th>
-                  <th className="text-left px-3 py-2 font-normal w-24">Build</th>
-                  <th className="text-left px-3 py-2 font-normal w-20">Deps</th>
-                  <th className="text-left px-3 py-2 font-normal">Deployed</th>
-                  <th className="text-left px-3 py-2 font-normal w-28"></th>
-                </tr>
-              </thead>
-              <tbody>
-                {versions.map((v) => {
-                  const isActive = v.id === fn.active_version_id;
-                  return (
-                    <tr key={v.id} className="border-t border-border">
-                      <td className="px-3 py-2 text-text font-mono">
-                        v{v.version}
-                        {isActive && <span className="ml-1 text-accent text-[10px]">● active</span>}
-                      </td>
-                      <td className="px-3 py-2">
-                        <span className={`text-[10px] px-1.5 py-0.5 rounded ${buildStatusTone(v.build_status)}`}>
-                          {v.build_status}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2 text-text-muted text-xs">
-                        {v.package_json ? "package.json" : "—"}
-                      </td>
-                      <td className="px-3 py-2 text-text-muted">{relTime(v.created_at)}</td>
-                      <td className="px-3 py-2">
-                        {!isActive && v.build_status === "ready" && (
-                          <button
-                            type="button"
-                            onClick={() => handleRollback(v.version)}
-                            className="px-2 py-0.5 text-xs border border-border text-text-muted rounded hover:bg-bg-input"
-                          >Activate</button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
-        </section>
-
-        {/* Actions */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleToggleStatus}
-            className="px-3 py-1 text-sm border border-border text-text-muted rounded hover:bg-bg-input"
-          >{fn.status === "active" ? "Disable" : "Enable"}</button>
-          {confirming ? (
-            <div className="ml-auto flex items-center gap-2">
-              <span className="text-text-muted text-xs">Delete this function, all its versions + invocations?</span>
-              <button
-                type="button"
-                onClick={() => setConfirming(false)}
-                disabled={deleting}
-                className="px-3 py-1 text-sm border border-border text-text-muted rounded"
-              >Keep</button>
-              <button
-                type="button"
-                onClick={handleDelete}
-                disabled={deleting}
-                className="px-3 py-1 text-sm bg-red text-white rounded font-bold disabled:opacity-50"
-              >{deleting ? "Deleting…" : "Yes, delete"}</button>
+          {fn.function_url?.enabled && fn.function_url.token && (
+            <div className="mt-1 flex items-center gap-2 text-xs text-text-dim min-w-0">
+              <code className="font-mono truncate">URL {functionURLPath(fn, withParams, publicBaseURL)}</code>
+              <CopyButton text={functionURLPath(fn, withParams, publicBaseURL)} label="Copy function URL" />
             </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setConfirming(true)}
-              className="px-3 py-1 text-sm text-red border border-red rounded ml-auto"
-            >Delete function</button>
           )}
         </div>
+        <div className="flex items-center gap-2">
+          <button type="button" className={buttonCls} onClick={() => setSection("test")}>Invoke</button>
+          <button type="button" className={primaryButtonCls} onClick={() => setDeploying(true)}>Deploy new version</button>
+        </div>
+      </header>
 
-        {/* Recent invocations */}
+      {busy && <div role="alert" className="text-red text-xs">{busy}</div>}
+
+      <div className="border-b border-border">
+        <Tabs label="Function sections" value={section} onChange={setSection} tabs={[
+          ["overview", "Overview"],
+          ["code", "Code & versions"],
+          ["stages", `Stages (${(fn.stages || []).length})`],
+          ["settings", "Settings"],
+          ["test", "Test"],
+        ]} />
+      </div>
+
+      {section === "overview" && <div className="space-y-4">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {stat("Calls, last 24 h", metrics ? metrics.calls.toLocaleString() : "—")}
+          {stat("Errors", metrics ? metrics.errors.toLocaleString() : "—", metrics && metrics.completed ? `${percent(metrics.error_rate)} of completed calls` : undefined, metrics?.errors ? "text-red" : "text-text")}
+          {stat("p95 time", timingText(metrics?.p95_duration_ms), metrics?.avg_duration_ms != null ? `average ${timingText(metrics.avg_duration_ms)}` : undefined)}
+          {stat("Last call", lastCall ? ago(lastCall) : "Never", exactTime(lastCall) || undefined)}
+        </div>
+        <RuntimePreparation fn={fn} api={api} onChanged={onChanged}/>
         <section>
-          <h3 className="text-xs uppercase tracking-wide text-text-dim mb-2">
-            Recent invocations ({invocations.length})
-          </h3>
+          <h3 className="text-sm text-text font-medium mb-2">Recent calls</h3>
           {invocations.length === 0 ? (
             <p className="text-text-muted text-sm">No invocations yet.</p>
           ) : (
             <table className="w-full text-sm">
-              <thead className="text-text-dim text-xs uppercase tracking-wide bg-bg-input/50">
+              <thead className="text-text-dim text-xs bg-bg-input">
                 <tr>
                   <th className="text-left px-3 py-2 font-normal">Started</th>
                   <th className="text-left px-3 py-2 font-normal w-24">Trigger</th>
@@ -777,11 +703,11 @@ function DetailDialog({
                       onClick={() => setExpanded(expanded === inv.id ? null : inv.id)}
                       className="border-t border-border cursor-pointer hover:bg-bg-input/50"
                     >
-                      <td className="px-3 py-2 text-text-muted">{relTime(inv.started_at)}</td>
+                      <td className="px-3 py-2 text-text-muted whitespace-nowrap" title={exactTime(inv.started_at)}>{ago(inv.started_at)}</td>
                       <td className="px-3 py-2 text-text-dim text-xs">{inv.trigger_kind}</td>
-                      <td className="px-3 py-2 text-text-muted">{inv.duration_ms} ms<div className="text-[10px] text-text-dim">Execution {inv.execution_ms ?? 0} ms</div></td>
+                      <td className="px-3 py-2 text-text-muted whitespace-nowrap">{timingText(inv.duration_ms)}<div className="text-xs text-text-dim">Execution {timingText(inv.execution_ms ?? 0)}</div></td>
                       <td className="px-3 py-2">
-                        <span className={`text-[10px] px-1.5 py-0.5 rounded ${invStatusTone(inv.status)}`}>
+                        <span className={`text-xs px-2 py-0.5 rounded ${invStatusTone(inv.status)}`}>
                           {({ canceled: "Caller canceled", upstream_timeout: "Upstream timeout", timeout: "Function timeout" } as Partial<Record<InvStatus, string>>)[inv.status] || inv.status}
                         </span>
                       </td>
@@ -803,22 +729,108 @@ function DetailDialog({
             </table>
           )}
         </section>
+      </div>}
 
+      {section === "code" && <div className="space-y-4">
+        <section>
+          <div className="flex items-center gap-2 mb-2">
+            <h3 className="text-sm text-text font-medium">Live code {activeVersionNo !== "—" && <span className="text-text-dim font-normal">({activeVersionNo})</span>}</h3>
+            <button type="button" onClick={() => setDeploying(true)} className={`${primaryButtonCls} ml-auto`}>Deploy new version</button>
+          </div>
+          {fn.source_kind === "repo"
+            ? <p className="text-sm text-text-muted">Deployed from a repository{fn.repo_path ? `: ${fn.repo_path}` : ""}.</p>
+            : source
+              ? <pre className="overflow-auto rounded border border-border bg-bg-input p-3 text-xs font-mono text-text" style={{ maxHeight: "28rem" }}>{source}</pre>
+              : <p className="text-sm text-text-muted">No source available.</p>}
+        </section>
+        {failedBuilds.map(v => <details key={v.id} className="rounded border border-border p-3 text-xs"><summary className="cursor-pointer text-red">v{v.version} build failed</summary><pre className="mt-2 whitespace-pre-wrap overflow-auto text-text-muted" style={{ maxHeight: "10rem" }}>{v.build_log || "No diagnostics available"}</pre></details>)}
+        <section>
+          <h3 className="text-sm text-text font-medium mb-2">Versions ({versions.length})</h3>
+          {versions.length === 0 ? (
+            <p className="text-text-muted text-sm">No versions.</p>
+          ) : (
+            <table className="w-full text-sm">
+              <thead className="text-text-dim text-xs bg-bg-input">
+                <tr>
+                  <th className="text-left px-3 py-2 font-normal w-20">Version</th>
+                  <th className="text-left px-3 py-2 font-normal w-24">Build</th>
+                  <th className="text-left px-3 py-2 font-normal w-20">Deps</th>
+                  <th className="text-left px-3 py-2 font-normal">Deployed</th>
+                  <th className="text-left px-3 py-2 font-normal w-28"></th>
+                </tr>
+              </thead>
+              <tbody>
+                {versions.map((v) => {
+                  const isActive = v.id === fn.active_version_id;
+                  return (
+                    <tr key={v.id} className="border-t border-border">
+                      <td className="px-3 py-2 text-text font-mono">
+                        v{v.version}
+                        {isActive && <span className="ml-1 text-accent text-xs">● active</span>}
+                      </td>
+                      <td className="px-3 py-2">
+                        <span className={`text-xs px-2 py-0.5 rounded ${buildStatusTone(v.build_status)}`}>
+                          {v.build_status}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-text-muted text-xs">
+                        {v.package_json ? "package.json" : "—"}
+                      </td>
+                      <td className="px-3 py-2 text-text-muted whitespace-nowrap" title={exactTime(v.created_at)}>{ago(v.created_at)}</td>
+                      <td className="px-3 py-2">
+                        {!isActive && v.build_status === "ready" && (
+                          <button
+                            type="button"
+                            onClick={() => handleRollback(v.version)}
+                            className="px-2 py-0.5 text-xs border border-border text-text-muted rounded hover:bg-bg-input"
+                          >Activate</button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </section>
+      </div>}
+
+      {section === "stages" && <StagesSection stages={fn.stages || []} />}
+
+      {section === "settings" && <div className="space-y-4">
+        <FunctionURLSettings fn={fn} api={api} withParams={withParams} publicBaseURL={publicBaseURL} onChanged={onChanged} />
         <SettingsEditor fn={fn} api={api} onChanged={onChanged}/>
-        {versions.filter(v=>v.build_status==="failed").map(v=><details key={v.id} className="text-xs text-red"><summary>v{v.version} build failed</summary><pre className="whitespace-pre-wrap max-h-40 overflow-auto">{v.build_log || "No diagnostics available"}</pre></details>)}
-        {deploying && (
-          <DeployDialog
-            fn={fn}
-            activeVersion={versions.find(v=>v.id===fn.active_version_id)}
-            api={api}
-            onClose={() => setDeploying(false)}
-            onDeployed={async () => {
-              setDeploying(false);
-              await onChanged();
-            }}
-          />
-        )}
-      </div>
+        <section className="rounded border border-border p-3 space-y-2">
+          <h3 className="text-sm text-text font-medium">Status and removal</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" onClick={handleToggleStatus} className={buttonCls}>{fn.status === "active" ? "Disable function" : "Enable function"}</button>
+            {confirming ? (
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                <span className="text-text-muted text-xs">Delete this function, all its versions and invocations?</span>
+                <button type="button" onClick={() => setConfirming(false)} disabled={deleting} className={buttonCls}>Keep</button>
+                <button type="button" onClick={handleDelete} disabled={deleting} className="px-3 py-1 text-sm bg-red text-white rounded font-bold disabled:opacity-50">{deleting ? "Deleting…" : "Yes, delete"}</button>
+              </div>
+            ) : (
+              <button type="button" onClick={() => setConfirming(true)} className="ml-auto px-3 py-1 text-sm text-red border border-red rounded">Delete function</button>
+            )}
+          </div>
+        </section>
+      </div>}
+
+      {section === "test" && <InvokeConsole fn={fn} withParams={withParams} onInvoked={onChanged} />}
+
+      {deploying && (
+        <DeployDialog
+          fn={fn}
+          activeVersion={activeVersion}
+          api={api}
+          onClose={() => setDeploying(false)}
+          onDeployed={async () => {
+            setDeploying(false);
+            await onChanged();
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -882,7 +894,7 @@ function StagesSection({ stages }: { stages: Stage[] }) {
                     {overrides.length ? overrides.join(", ") : "inherits function"}
                   </td>
                   <td className="px-3 py-2 text-text-muted">
-                    {relTime(st.updated_at)} <span style={small}>rev {st.rev}</span>
+                    <span title={exactTime(st.updated_at)}>{ago(st.updated_at)}</span> <span style={small}>rev {st.rev}</span>
                   </td>
                 </tr>
               );
@@ -901,22 +913,22 @@ function InvocationDetail({ inv }: { inv: Invocation }) {
  <CallMemory resources={inv.resources}/>
       {inv.event_json && (
         <div>
-          <div className="text-[10px] uppercase tracking-wide text-text-dim mb-1">Event</div>
-          <pre className="text-[11px] bg-bg border border-border rounded p-2 overflow-auto max-h-32 whitespace-pre-wrap font-mono">{inv.event_json}</pre>
+          <div className="text-xs uppercase tracking-wide text-text-dim mb-1">Event</div>
+          <pre className="text-xs bg-bg border border-border rounded p-2 overflow-auto max-h-32 whitespace-pre-wrap font-mono">{inv.event_json}</pre>
         </div>
       )}
       {inv.details_expired && <p className="text-xs text-text-muted">Detailed logs and payloads expired under the storage retention policy. Execution summary is retained.</p>}
       {inv.response_omitted && <p className="text-xs text-text-muted">Return value not stored ({({authenticated:"authenticated call",policy_never:"function stores no responses",errors_only:"function stores failed calls only",success_details_disabled:"successful-call details are off"} as Record<string,string>)[inv.response_omitted] ?? inv.response_omitted}){inv.response_bytes ? `, ${inv.response_bytes} bytes` : ""}.</p>}
       {inv.response_body && (
         <div>
-          <div className="text-[10px] uppercase tracking-wide text-text-dim mb-1">Return value</div>
-          <pre className="text-[11px] bg-bg border border-border rounded p-2 overflow-auto max-h-32 whitespace-pre-wrap font-mono">{inv.response_body}</pre>
+          <div className="text-xs uppercase tracking-wide text-text-dim mb-1">Return value</div>
+          <pre className="text-xs bg-bg border border-border rounded p-2 overflow-auto max-h-32 whitespace-pre-wrap font-mono">{inv.response_body}</pre>
         </div>
       )}
       {inv.stderr && (
         <div>
-          <div className="text-[10px] uppercase tracking-wide text-text-dim mb-1">Console output</div>
-          <pre className="text-[11px] bg-bg border border-border rounded p-2 overflow-auto max-h-32 whitespace-pre-wrap font-mono text-text-muted">{inv.stderr}</pre>
+          <div className="text-xs uppercase tracking-wide text-text-dim mb-1">Console output</div>
+          <pre className="text-xs bg-bg border border-border rounded p-2 overflow-auto max-h-32 whitespace-pre-wrap font-mono text-text-muted">{inv.stderr}</pre>
         </div>
       )}
       {inv.error && <div className="text-red text-xs">error: {inv.error}</div>}
@@ -980,7 +992,7 @@ function FunctionURLSettings({
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 mb-1">
             <h3 className="text-xs uppercase tracking-wide text-text-dim">Function URL</h3>
-            <span className={`text-[10px] px-1.5 py-0.5 rounded ${
+            <span className={`text-xs px-1.5 py-0.5 rounded ${
               enabled ? "bg-green/15 text-green" : "bg-border text-text-muted"
             }`}>
               {enabled ? "enabled" : "disabled"}
@@ -1023,7 +1035,7 @@ function FunctionURLSettings({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-3">
+          <div className="flex flex-col md:flex-row gap-3">
             <div className="flex flex-col gap-1">
               <label className={labelCls}>Allowed methods</label>
               <div className="flex flex-wrap gap-1">
@@ -1140,7 +1152,7 @@ function InvokeConsole({
       <div className="flex items-center gap-2 mb-2">
         <h3 className="text-xs uppercase tracking-wide text-text-dim">Invoke</h3>
         {fn.status !== "active" && (
-          <span className="text-[10px] text-text-muted">function is disabled — enable it to invoke</span>
+          <span className="text-xs text-text-muted">function is disabled — enable it to invoke</span>
         )}
       </div>
       <div className="flex flex-col gap-2">
@@ -1165,7 +1177,7 @@ function InvokeConsole({
         {result && (
           <div className="flex flex-col gap-1">
             <div className="flex items-center gap-2 text-xs">
-              <span className={`text-[10px] px-1.5 py-0.5 rounded ${
+              <span className={`text-xs px-1.5 py-0.5 rounded ${
                 result.status === "ok" ? "bg-green/15 text-green" :
                 result.status === "timeout" ? "bg-blue/15 text-blue" :
                 "bg-red/15 text-red"
@@ -1174,7 +1186,7 @@ function InvokeConsole({
                 <span className="text-text-dim">invocation #{result.invocationId}</span>
               )}
             </div>
-            <pre className="text-[11px] bg-bg border border-border rounded p-2 overflow-auto max-h-40 whitespace-pre-wrap font-mono">
+            <pre className="text-xs bg-bg border border-border rounded p-2 overflow-auto max-h-40 whitespace-pre-wrap font-mono">
               {result.body || "(empty response)"}
             </pre>
           </div>
@@ -1281,7 +1293,8 @@ function CreateFunctionDialog({
     <div className="fixed inset-0 z-50 flex items-center justify-center" onClick={()=>{if(!submitting && window.confirm("Discard this new function?")) onClose();}}>
       <div className="absolute inset-0 bg-bg/80 backdrop-blur-sm" />
       <div
-        className="relative bg-bg-card border border-border rounded-lg shadow-lg max-w-5xl w-full mx-4 overflow-auto flex flex-col max-h-[90vh] p-4 gap-3"
+        className="relative bg-bg-card border border-border rounded-lg shadow-lg max-w-5xl w-full mx-4 overflow-auto flex flex-col p-4 gap-3"
+        style={{ maxHeight: "90vh" }}
         role="dialog" aria-modal="true" tabIndex={-1}
         ref={el=>{if(el && !el.contains(document.activeElement)) el.focus();}}
         onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();const close=e.currentTarget.querySelector<HTMLButtonElement>("button");close?.focus();}if(e.key==="Tab"){const nodes=Array.from(e.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled),textarea,select,[tabindex='0']")).filter(el=>el.offsetParent!==null);const first=nodes[0],last=nodes[nodes.length-1];if(e.shiftKey&&(document.activeElement===first||document.activeElement===e.currentTarget)){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}}}}
@@ -1450,10 +1463,11 @@ function DeployDialog({
   };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center" onClick={() => { if(!submitting && (source===(activeVersion?.source ?? fn.source ?? "") && packageJSON===(activeVersion?.package_json ?? "") || window.confirm("Discard deployment edits?"))) onClose(); }}>
+    <div className="fixed inset-0 flex items-center justify-center" style={{ zIndex: 60 }} onClick={() => { if(!submitting && (source===(activeVersion?.source ?? fn.source ?? "") && packageJSON===(activeVersion?.package_json ?? "") || window.confirm("Discard deployment edits?"))) onClose(); }}>
       <div className="absolute inset-0 bg-bg/80 backdrop-blur-sm" />
       <div
-        className="relative bg-bg-card border border-border rounded-lg shadow-lg max-w-5xl w-full mx-4 overflow-auto flex flex-col max-h-[90vh] p-4 gap-3"
+        className="relative bg-bg-card border border-border rounded-lg shadow-lg max-w-5xl w-full mx-4 overflow-auto flex flex-col p-4 gap-3"
+        style={{ maxHeight: "90vh" }}
         role="dialog" aria-modal="true" tabIndex={-1}
         ref={el=>{if(el && !el.contains(document.activeElement)) el.focus();}}
         onKeyDown={e=>{if(e.key==="Escape"){e.stopPropagation();const close=e.currentTarget.querySelector<HTMLButtonElement>("button");close?.focus();}if(e.key==="Tab"){const nodes=Array.from(e.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled),input:not(:disabled),textarea,select,[tabindex='0']")).filter(el=>el.offsetParent!==null);const first=nodes[0],last=nodes[nodes.length-1];if(e.shiftKey&&(document.activeElement===first||document.activeElement===e.currentTarget)){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}}}}
@@ -1532,7 +1546,7 @@ function SettingsEditor({fn,api,onChanged}:{fn:FunctionRow;api:ApiFn;onChanged:(
  const [storeResponses,setStoreResponses]=useState(fn.store_responses);
  const [error,setError]=useState(""),[saving,setSaving]=useState(false);
  const save=async()=>{setSaving(true);try { const parsed=envLinesToMap(env);if(typeof parsed==="string") throw Error(parsed);await api("PATCH",`/functions/${fn.id}`,{env:parsed,timeout_ms:timeout,max_memory_mb:memory,limits,access:JSON.parse(access),worker_isolation:workerIsolation,...(storeResponses?{store_responses:storeResponses}:{})});await onChanged();setError("");}catch(e){setError((e as Error).message);}finally{setSaving(false);}};
- return <details className="text-sm border border-border rounded p-3"><summary>Environment, limits and access</summary><div className="grid gap-2 mt-2"><label>Environment (KEY=value)<textarea value={env} onChange={e=>setEnv(e.target.value)} className={inputCls}/></label><label>Timeout (ms)<input type="number" min={1} max={300000} value={timeout} onChange={e=>setTimeoutValue(Number(e.target.value))} className={inputCls}/></label><label>Hard worker memory limit (MiB)<input type="number" min={16} max={65536} value={memory} onChange={e=>setMemory(Number(e.target.value))} className={inputCls}/></label><label>Capacity class<select value={limits.class||"interactive"} onChange={e=>setLimits({...limits,class:e.target.value})} className={inputCls}><option value="interactive">Interactive</option><option value="background">Background</option></select></label>
+ return <details open className="text-sm border border-border rounded p-3"><summary className="cursor-pointer text-text font-medium">Environment, limits and access</summary><div className="grid gap-2 mt-2"><label>Environment (KEY=value)<textarea value={env} onChange={e=>setEnv(e.target.value)} className={inputCls}/></label><label>Timeout (ms)<input type="number" min={1} max={300000} value={timeout} onChange={e=>setTimeoutValue(Number(e.target.value))} className={inputCls}/></label><label>Hard worker memory limit (MiB)<input type="number" min={16} max={65536} value={memory} onChange={e=>setMemory(Number(e.target.value))} className={inputCls}/></label><label>Capacity class<select value={limits.class||"interactive"} onChange={e=>setLimits({...limits,class:e.target.value})} className={inputCls}><option value="interactive">Interactive</option><option value="background">Background</option></select></label>
  {fn.worker_isolation && <label>
    Worker isolation
    <select value={workerIsolation ?? fn.worker_isolation} onChange={e=>setWorkerIsolation(e.target.value as WorkerIsolation)} className={inputCls}>
@@ -1706,8 +1720,8 @@ interface CapacitySnapshot {
   calls: CallResources[];
 }
 
-function CapacityView({ api }: { api: ApiFn }) {
-  const [open, setOpen] = useState(false);
+function CapacityView({ api, defaultOpen = false }: { api: ApiFn; defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
   const [data, setData] = useState<CapacitySnapshot | null>(null);
   const [settings, setSettings] = useState<CapacitySettings | null>(null);
   const [error, setError] = useState("");
@@ -1744,7 +1758,7 @@ function CapacityView({ api }: { api: ApiFn }) {
     }
   };
   return (
-    <details className="m-4 p-3 border border-border rounded-lg text-sm" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
+    <details className="mx-6 my-4 p-3 border border-border rounded-lg text-sm" open={open} onToggle={e => setOpen(e.currentTarget.open)}>
       <summary className="cursor-pointer font-medium">Capacity and memory usage</summary>
       {error && <p role="alert" className="text-red mt-2">{error}</p>}
       {data && <div className="mt-3 space-y-3">
@@ -1809,7 +1823,7 @@ function CapacityView({ api }: { api: ApiFn }) {
           </table>
         </div>
         <div className="text-xs">{Object.entries(data.global.rejections || {}).map(([reason, count]) => (
-          <span key={reason} className="mr-4">{reason}: {count}</span>
+          <span key={reason} style={{ marginRight: 12 }}>{reason}: {count}</span>
         ))}</div>
         {data.calls?.map(c => (
           <details key={c.invocation_id}>

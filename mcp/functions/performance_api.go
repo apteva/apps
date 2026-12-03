@@ -591,3 +591,54 @@ func performanceTool(a *App, slow bool) sdk.Tool {
 	tool.InputSchema = schemaObject(properties, nil)
 	return tool
 }
+
+// dbLastCalls returns when each of the project's functions was last called.
+// Each lookup is one seek on ix_inv_fn_timing (function_id, project_id,
+// started_at), so it stays cheap on large histories.
+func dbLastCalls(parent context.Context, db *sql.DB, pid string) (map[string]string, error) {
+	ctx, cancel := performanceQueryContext(parent)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, `SELECT f.id, (SELECT MAX(i.started_at) FROM function_invocations i WHERE i.function_id=f.id AND i.project_id=f.project_id)
+		FROM functions f WHERE f.project_id=?`, pid)
+	if err != nil {
+		return nil, performanceQueryError(ctx, err)
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var id int64
+		var last sql.NullString
+		if err := rows.Scan(&id, &last); err != nil {
+			return nil, performanceQueryError(ctx, err)
+		}
+		if last.Valid {
+			out[strconv.FormatInt(id, 10)] = last.String
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, performanceQueryError(ctx, err)
+	}
+	return out, nil
+}
+
+func (a *App) handleHTTPLastCalls(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		httpErr(w, 405, "GET required")
+		return
+	}
+	pid, err := resolveProjectFromRequest(r)
+	if err != nil {
+		httpErr(w, 400, err.Error())
+		return
+	}
+	if globalCtx == nil {
+		httpErr(w, 503, "runtime unavailable")
+		return
+	}
+	last, err := dbLastCalls(r.Context(), globalCtx.AppReadDB(), pid)
+	if err != nil {
+		httpErr(w, 503, err.Error())
+		return
+	}
+	httpJSON(w, map[string]any{"last_calls": last})
+}
