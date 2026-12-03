@@ -1,6 +1,8 @@
-# Functions 1.29.0
+# Functions 1.30.0
 
-**New in 1.29.0:** legacy databases convert themselves so freed space returns to disk; see [STORAGE_MANAGEMENT.md](STORAGE_MANAGEMENT.md#automatic-conversion-129).
+**New in 1.30.0:** the panel drops its Storage tab and storage banner (storage health stays in the API, `functions_storage` and `storage.alert` events); capacity settings are under Performance.
+
+**1.29.0:** legacy databases convert themselves so freed space returns to disk; see [STORAGE_MANAGEMENT.md](STORAGE_MANAGEMENT.md#automatic-conversion-129).
 
 **1.28.0:** a redesigned panel. See [Panel (1.28.0)](#panel-1280).
 
@@ -78,9 +80,11 @@ cold starts only when no suitable worker is available.
 - **Activity**: the live call log, with relative times, errors highlighted,
   and call details in a side drawer. The badge shows when the newest call
   was made.
-- **Performance**: function ranking and slow calls.
-- **Storage**: database size, cleanup status, retention and capacity. Any
-  storage alert also shows as a banner above every tab.
+- **Performance**: function ranking and slow calls, with capacity and memory
+  settings at the bottom.
+
+Storage health is not shown in the panel (since 1.30.0); read it with
+`GET /storage` or the `functions_storage` tool.
 
 `GET /last-calls` returns `{"last_calls": {"<function id>": "<started_at>"}}`
 for the project, one indexed lookup per function.

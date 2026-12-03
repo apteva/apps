@@ -194,7 +194,7 @@ should occur while any old process/SQLite connection still uses the database.
 ## Monitoring
 
 `GET /storage?project_id=<id>`, `functions_storage` (with `_project_id` for global
-installations), and the panel's **Storage and retention** section expose:
+installations) expose (the panel's Storage tab was removed in 1.30.0):
 
 - Physical database, WAL and SHM lengths, SQLite page bytes and reusable bytes.
   These are **installation-wide**; project isolation applies to record metrics.
@@ -241,7 +241,7 @@ Structured warnings are logged at most hourly for disabled conversion,
 configuration-disabled incremental reclamation, DB+WAL over the configured
 threshold, at least 256 MiB and 20% reusable pages, WAL over 512 MiB, or more than
 1000 expired rows, plus a deferred checkpoint backlog over 8 MiB. Maintenance failures appear in the health response and the
-hourly log sample. The panel refreshes once a minute while expanded. Connect the
+hourly log sample. Connect the
 existing log-monitoring system to `functions storage alert` and its `code` field
 for notifications; the app does not send email/messages itself.
 

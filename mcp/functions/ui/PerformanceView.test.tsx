@@ -140,7 +140,7 @@ async function renderPanel(lastCalls: Record<string, string> = {}) {
     const value = url.includes("/versions") ? { versions: [{ id: 11, function_id: 1, version: 1, source_kind: "inline", source: "export default async () => 'live-source'", build_status: "ready" }] }
       : url.includes("/functions/1/invocations") ? { invocations: [] }
       : url.includes("/functions/1?") ? { function: { ...rows[0], source_kind: "inline", active_version_id: 11, stages: [] } }
-      : url.includes("/performance") ? report : url.includes("/functions?") ? { functions: rows, next_cursor: "" } : url.includes("/last-calls") ? { last_calls: lastCalls } : url.includes("/storage") ? { alerts: [] } : {};
+      : url.includes("/performance") ? report : url.includes("/functions?") ? { functions: rows, next_cursor: "" } : url.includes("/last-calls") ? { last_calls: lastCalls } : {};
     return new Response(JSON.stringify(value), { headers: { "Content-Type": "application/json" } });
   }) as typeof fetch;
   await act(async () => root.render(<FunctionsPanel projectId="p" installId={1} appName="functions" />));

@@ -10,7 +10,6 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { FunctionActivityView } from "./FunctionActivityView";
-import { StorageAlertBanner, StorageView } from "./StorageView";
 import { PerformanceView, timingText } from "./PerformanceView";
 import { FunctionList, type ListFilter } from "./FunctionList";
 import { Badge, Tabs, ago, exactTime, inputCls as searchCls, percent, primaryButtonCls, buttonCls } from "./common";
@@ -455,13 +454,11 @@ export default function FunctionsPanel({ projectId, installId }: NativePanelProp
         <button type="button" onClick={() => { void loadList(); setListRevision(n => n + 1); }} className={`${buttonCls} ml-auto`}>Refresh</button>
         <button type="button" onClick={() => setCreating(true)} className={primaryButtonCls}>+ New function</button>
       </header>
-      {tab !== "storage" && <StorageAlertBanner key={`alerts:${projectId}:${installId}`} api={api} onOpen={() => openTab("storage")} />}
       <nav className="px-6 border-b border-border">
         <Tabs label="Functions sections" value={tab} onChange={openTab} tabs={[
           ["functions", "Functions"],
           ["activity", "Activity"],
           ["performance", "Performance"],
-          ["storage", "Storage"],
         ]} />
       </nav>
 
@@ -506,12 +503,10 @@ export default function FunctionsPanel({ projectId, installId }: NativePanelProp
             onSelectFunction={select}
             renderInvocation={id => <LoadedInvocation id={id} api={api} />}
           />
-        ) : tab === "performance" ? (
-          <PerformanceView key={`performance:${projectId}:${installId}`} api={api} functions={functions} onSelect={select} renderInvocation={id => <LoadedInvocation id={id} api={api} />} />
         ) : (
           <>
-            <StorageView key={`storage:${projectId}:${installId}`} api={api} />
-            <CapacityView api={api} defaultOpen />
+            <PerformanceView key={`performance:${projectId}:${installId}`} api={api} functions={functions} onSelect={select} renderInvocation={id => <LoadedInvocation id={id} api={api} />} />
+            <CapacityView api={api} />
           </>
         )}
       </main>
@@ -530,14 +525,14 @@ export default function FunctionsPanel({ projectId, installId }: NativePanelProp
   );
 }
 
-type PanelTab = "functions" | "activity" | "performance" | "storage";
+type PanelTab = "functions" | "activity" | "performance";
 const TAB_KEY = "apteva.functions.tab";
 function initialTab(): PanelTab {
   try {
     const params = new URLSearchParams(window.location.search);
     if (params.get("invocation_id") || params.get("status")) return "activity";
     const saved = window.localStorage.getItem(TAB_KEY);
-    if (saved === "functions" || saved === "activity" || saved === "performance" || saved === "storage") return saved;
+    if (saved === "functions" || saved === "activity" || saved === "performance") return saved;
   } catch {}
   return "functions";
 }

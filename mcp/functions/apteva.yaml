@@ -2,8 +2,13 @@ schema: apteva-app/v1
 
 name: functions
 display_name: Functions
-version: 1.29.0
+version: 1.30.0
 description: |
+  v1.30.0 The panel has three tabs: Functions, Activity and Performance. The
+  Storage tab and the storage warning banner are gone; capacity and memory
+  settings moved to the bottom of Performance. Storage health stays
+  available through GET /storage, the functions_storage tool and
+  storage.alert events.
   v1.29.0 Databases created before 1.18.0 now convert themselves to
   incremental reclamation, so freed space returns to disk without a planned
   maintenance step. The conversion runs once, in a gap between calls,
@@ -311,7 +316,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: functions/v1.29.0
+    ref: functions/v1.30.0
     entry: mcp/functions
   port: 8080
   health_check: /health
