@@ -173,6 +173,10 @@ func (p *platformStub) CallAppResult(appName, tool string, input map[string]any,
 			price["metadata"] = p.priceMetadata
 		}
 		body = map[string]any{"price": price}
+	case "catalog_prices_list":
+		body = map[string]any{"prices": []map[string]any{
+			{"id": 8001, "product_id": 7001, "unit_amount_cents": 2900, "currency": "usd", "interval": "month", "interval_count": 1, "nickname": "Monthly"},
+		}}
 	case "catalog_products_list":
 		body = map[string]any{"products": []map[string]any{
 			{"id": 7001, "name": "CRM", "slug": "crm", "type": "recurring", "category": "business", "color": "#2563eb"},
@@ -339,8 +343,8 @@ func TestEmbeddedManifest_Valid(t *testing.T) {
 	if m.Name != "saas" {
 		t.Errorf("manifest.Name=%q, want saas", m.Name)
 	}
-	if m.Version != "0.19.0" {
-		t.Errorf("manifest.Version=%q, want 0.19.0", m.Version)
+	if m.Version != "0.20.0" {
+		t.Errorf("manifest.Version=%q, want 0.20.0", m.Version)
 	}
 	if !m.Requires.DynamicAppCalls {
 		t.Error("manifest should allow dynamic app calls for configured usage sources")
@@ -445,8 +449,8 @@ func TestPlanList_ProjectsCatalogProductIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plans := out.(map[string]any)["plans"].([]*Plan)
-	var crm *Plan
+	plans := out.(map[string]any)["plans"].([]*PlanSummary)
+	var crm *PlanSummary
 	for _, plan := range plans {
 		if plan.Key == "crm-basic" {
 			crm = plan
@@ -514,7 +518,7 @@ func TestPlanList_CatalogProjectionFailureIsNonBlocking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan list should survive Catalog display-data failure: %v", err)
 	}
-	plans := out.(map[string]any)["plans"].([]*Plan)
+	plans := out.(map[string]any)["plans"].([]*PlanSummary)
 	if len(plans) == 0 {
 		t.Fatal("plan list lost its local SaaS plans")
 	}
@@ -2440,7 +2444,7 @@ func TestPlanListDoesNotHoldRowsWhileHydrating(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		out, err := app.toolPlanList(ctx, map[string]any{})
+		out, err := app.toolPlanList(ctx, map[string]any{"detail": true})
 		if err == nil {
 			plans := out.(map[string]any)["plans"].([]*Plan)
 			if len(plans) != 1 || len(plans[0].Limits) != 1 || len(plans[0].Actions) != 1 {

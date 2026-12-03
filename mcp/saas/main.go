@@ -192,7 +192,10 @@ func (a *App) HTTPRoutes() []sdk.Route {
 
 func (a *App) MCPTools() []sdk.Tool {
 	tools := []sdk.Tool{
-		{Name: "saas_plan_list", Description: "List SaaS plans with Catalog product identity.", InputSchema: schemaObject(nil, nil), Handler: a.toolPlanList},
+		{Name: "saas_product_list", Description: "List the SaaS products (Catalog products) with their plans in short form: key, name, billing mode, price, subscription_required, add-on count and account counts by status. Plans without a product are grouped under one \"No product\" row. Start here to see what this SaaS sells.", InputSchema: schemaObject(nil, nil), Handler: a.toolProductList},
+		{Name: "saas_plan_list", Description: "List SaaS plans in short form (key, name, product, billing mode, price, subscription_required, add-on count, account counts). Filter by catalog_product_id (0 = plans without a product); page with limit (default 50, max 200) and offset. detail=true returns full plans with features, limits, usage sources and actions (max 20 per page); saas_plan_get returns one plan in full.", InputSchema: schemaObject(map[string]any{
+			"catalog_product_id": intSchema(), "detail": boolSchema(), "limit": intSchema(), "offset": intSchema(),
+		}, nil), Handler: a.toolPlanList},
 		{Name: "saas_plan_get", Description: "Fetch one SaaS plan with Catalog product identity.", InputSchema: schemaObject(map[string]any{"plan_key": strSchema()}, []string{"plan_key"}), Handler: a.toolPlanGet},
 		{Name: "saas_plan_upsert", Description: "Create or update a SaaS plan.", InputSchema: schemaObject(map[string]any{
 			"key": strSchema(), "name": strSchema(), "billing_mode": strSchema(), "catalog_product_id": intSchema(), "catalog_price_id": intSchema(),
@@ -728,19 +731,6 @@ func expandUsageString(s, pid string, acct *Account) any {
 	}
 	out = expandTemplateString(out, ctx).(string)
 	return out
-}
-
-func (a *App) toolPlanList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	pid, err := requireProject(ctx, args)
-	if err != nil {
-		return nil, err
-	}
-	plans, err := dbPlanList(ctx.AppDB(), pid)
-	if err != nil {
-		return nil, err
-	}
-	a.enrichPlansWithCatalog(ctx, pid, plans)
-	return map[string]any{"plans": plans, "count": len(plans)}, nil
 }
 
 func (a *App) toolPlanGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
