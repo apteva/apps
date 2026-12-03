@@ -75,14 +75,21 @@ beyond the configured duration. Partial indexes remove already-expired rows
 from future detail sweeps; the indexed batch queries do not repeatedly scan all
 old cleared payloads. Running rows that finish later become eligible normally.
 
+Since 1.27.0 the retention days and the storage warning are also install
+settings (`config_schema`): `invocation_retention_days`, `success_details_days`,
+`failure_details_days` and `storage_warn_gib`. A valid install setting wins
+over the environment variable; an empty or out-of-range one falls back to it.
+Changes apply to the next cleanup run.
+
 | Environment variable | Default | Accepted values |
 | --- | ---: | --- |
 | `APTEVA_FUNCTIONS_INVOCATION_RETENTION_DAYS` | 30 | 1–3650 |
 | `APTEVA_FUNCTIONS_SUCCESS_DETAILS_DAYS` | min(7, summary days) | 0–summary days; 0 keeps no successful-call detail |
 | `APTEVA_FUNCTIONS_FAILURE_DETAILS_DAYS` | summary days | 1–summary days |
-| `APTEVA_FUNCTIONS_RETENTION_BATCH_ROWS` | 32 | 1–128 per phase; the effective batch halves after a run that spends its budget and grows back after fast runs |
+| `APTEVA_FUNCTIONS_RETENTION_BATCH_ROWS` | 128 | 1–1000 rows per batch (1–128, default 32, before 1.27.0); the effective batch halves when one batch takes over a quarter of the budget and grows back after fast batches |
 | `APTEVA_FUNCTIONS_VACUUM_PAGES` | 32 | 0–1024; 0 disables incremental reclamation |
 | `APTEVA_FUNCTIONS_STORAGE_BUDGET_MS` | 100 | 10–1000 |
+| `APTEVA_FUNCTIONS_STORAGE_CATCHUP_BUDGET_MS` | 400 | 10–2000, at least the budget; used by a run that follows one which left rows due (1.27.0) |
 | `APTEVA_FUNCTIONS_STORAGE_INTERVAL_SECONDS` | 5 | 1–3600 |
 | `APTEVA_FUNCTIONS_STORAGE_WARN_GIB` | 10 | 1–1024 |
 
@@ -177,6 +184,18 @@ installations), and the panel's **Storage and retention** section expose:
   running when the budget ran out), `failed_maintenance_runs` (consecutive runs
   that did not finish) and `cleanup_lag_seconds` (how far past its cutoff the
   oldest record still due for cleanup is). Errors are prefixed with their step.
+
+### Keeping up with busy installs (1.27.0)
+
+Before 1.27.0 a run took one batch per step, at most 32 rows every 5 seconds
+per step (about 550,000 rows a day), whatever the traffic. An install writing
+more than that never caught up: details stayed in place and the file grew.
+
+A run now keeps taking batches, each its own short transaction, until nothing
+is due or its budget is spent. It starts another batch only while at least
+twice its slowest batch is left. A run that ends with rows still due reports
+`backlog`, and the next run gets the catch-up budget (400 ms by default) instead
+of the base budget. `batches` and `slowest_batch_ms` show the last run's work.
 
 ### Cleanup budget (1.24.0)
 

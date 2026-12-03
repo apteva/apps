@@ -1,6 +1,8 @@
-# Functions 1.26.0
+# Functions 1.27.0
 
-**New in 1.26.0:** performance reports stay fast on large histories. See [Performance reports on large histories (1.26.0)](#performance-reports-on-large-histories-1260).
+**New in 1.27.0:** invocation cleanup keeps up with busy installs, and retention is an install setting. See [Invocation history on busy installs (1.27.0)](#invocation-history-on-busy-installs-1270).
+
+**1.26.0:** performance reports stay fast on large histories. See [Performance reports on large histories (1.26.0)](#performance-reports-on-large-histories-1260).
 
 **1.25.0:** `functions_invoke` can fail like an ordinary tool. See [Failing calls and parsed responses (1.25.0)](#failing-calls-and-parsed-responses-1250).
 
@@ -56,6 +58,35 @@ immutable, built **version** served by a pool of **warm worker
 processes**: the runtime boots once, loads your handler, and then
 serves invocations over a socketpair — no per-request process spawn,
 cold starts only when no suitable worker is available.
+
+## Invocation history on busy installs (1.27.0)
+
+Each call is stored as an invocation record. Cleanup removes details after
+`success_details_days` / `failure_details_days` and whole records after
+`invocation_retention_days`. Before 1.27.0 it cleared at most one small batch
+per step every 5 seconds, so an install with thousands of calls a minute
+never caught up and its database kept growing. Cleanup now keeps taking short
+batches until nothing is due or its budget is spent, and runs with a larger
+catch-up budget while rows are due. See
+[STORAGE_MANAGEMENT.md](STORAGE_MANAGEMENT.md#keeping-up-with-busy-installs-1270).
+
+**Install settings.** `invocation_retention_days` (default 30),
+`success_details_days` (default 7; 0 stores successful calls as summaries),
+`failure_details_days` (default the history days) and `storage_warn_gib`
+(default 10) can be set per install. Empty keeps the default or the matching
+`APTEVA_FUNCTIONS_*` environment variable.
+
+**High-volume functions.** Set `store_responses: errors_only` on a function
+whose successful calls need no history, such as UI data endpoints. Its
+successful calls keep only their summary (status, timing and response size);
+failed calls keep everything. Before 1.27.0 errors_only dropped only the
+response body.
+
+**Existing large databases.** Faster cleanup stops the growth, but SQLite does
+not shrink a file by itself unless it was created in incremental auto-vacuum
+mode (`functions_storage` shows `auto_vacuum`). Returning the space of an
+already large file takes a one-time `VACUUM` with the app stopped, as described
+in STORAGE_MANAGEMENT.md.
 
 ## Performance reports on large histories (1.26.0)
 

@@ -2,8 +2,17 @@ schema: apteva-app/v1
 
 name: functions
 display_name: Functions
-version: 1.26.0
+version: 1.27.0
 description: |
+  v1.27.0 Invocation cleanup keeps up with busy installs: each run keeps taking
+  short batches until nothing is due or its time budget is spent, and a run
+  that leaves rows due gives the next one a larger catch-up budget. Before, a
+  run cleared at most one small batch per step, so high-traffic installs never
+  caught up and their database kept growing. Retention days, success and
+  failure detail days and the storage warning size are now install settings.
+  A function set to store_responses errors_only now keeps only the summary of
+  a successful call (no event, response or console output).
+
   v1.26.0 functions_performance and functions_slow_invocations stay fast on
   large histories. Naming a function now uses that function's index, and two
   covering timing indexes replace the old ones, so the reports never load
@@ -260,11 +269,30 @@ provides:
             minimum: 4
             maximum: 20
 
+config_schema:
+  # Leave empty to keep the default (or the APTEVA_FUNCTIONS_* environment
+  # variable of the same meaning). Changes apply to the next cleanup run.
+  - name: invocation_retention_days
+    type: number
+    label: Invocation history (days)
+    description: Days invocation records are kept before they are deleted, with their resources and caller identity. 1-3650. Default 30.
+  - name: success_details_days
+    type: number
+    label: Successful call details (days)
+    description: Days a successful call keeps its event, response and console output before only its summary (status, size and timing) remains. 0 stores successful calls as summaries from the start. Default 7, at most the history days.
+  - name: failure_details_days
+    type: number
+    label: Failed call details (days)
+    description: Days a failed call keeps its details. 1 to the history days. Default the history days.
+  - name: storage_warn_gib
+    type: number
+    label: Storage warning (GiB)
+    description: Raise the large_storage alert when the database and WAL exceed this size. 1-1024. Default 10.
 runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: functions/v1.26.0
+    ref: functions/v1.27.0
     entry: mcp/functions
   port: 8080
   health_check: /health

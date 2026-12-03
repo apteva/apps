@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,18 +79,37 @@ type storagePolicy struct {
 	Batch       int `json:"batch_rows"`
 	Pages       int `json:"vacuum_pages"`
 	BudgetMS    int `json:"budget_ms"`
+	// CatchUpBudgetMS replaces BudgetMS for a run that follows one which left
+	// rows due, so cleanup keeps up with busy installs.
+	CatchUpBudgetMS int `json:"catch_up_budget_ms"`
+	WarnGiB         int `json:"warn_gib"`
+}
+
+// storageSetting reads a retention setting: the install's own configuration
+// (config_schema in apteva.yaml) wins, then the environment variable, then the
+// default. Out-of-range values fall through to the next source.
+func storageSetting(name, env string, def, lo, hi int) int {
+	if c := globalCtx; c != nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(c.Config().Get(name))); err == nil && n >= lo && n <= hi {
+			return n
+		}
+	}
+	return envInt(env, def, lo, hi)
 }
 
 func invocationStoragePolicy() storagePolicy {
-	summary := envInt("APTEVA_FUNCTIONS_INVOCATION_RETENTION_DAYS", 30, 1, 3650)
+	summary := storageSetting("invocation_retention_days", "APTEVA_FUNCTIONS_INVOCATION_RETENTION_DAYS", 30, 1, 3650)
+	budget := envInt("APTEVA_FUNCTIONS_STORAGE_BUDGET_MS", 100, 10, 1000)
 	return storagePolicy{
 		SummaryDays: summary,
 		// 0 keeps no details of successful calls: they are written as summaries.
-		SuccessDays: envInt("APTEVA_FUNCTIONS_SUCCESS_DETAILS_DAYS", min(7, summary), 0, summary),
-		FailureDays: envInt("APTEVA_FUNCTIONS_FAILURE_DETAILS_DAYS", summary, 1, summary),
-		Batch:       envInt("APTEVA_FUNCTIONS_RETENTION_BATCH_ROWS", 32, 1, 128),
-		Pages:       envInt("APTEVA_FUNCTIONS_VACUUM_PAGES", 32, 0, 1024),
-		BudgetMS:    envInt("APTEVA_FUNCTIONS_STORAGE_BUDGET_MS", 100, 10, 1000),
+		SuccessDays:     storageSetting("success_details_days", "APTEVA_FUNCTIONS_SUCCESS_DETAILS_DAYS", min(7, summary), 0, summary),
+		FailureDays:     storageSetting("failure_details_days", "APTEVA_FUNCTIONS_FAILURE_DETAILS_DAYS", summary, 1, summary),
+		Batch:           envInt("APTEVA_FUNCTIONS_RETENTION_BATCH_ROWS", 128, 1, 1000),
+		Pages:           envInt("APTEVA_FUNCTIONS_VACUUM_PAGES", 32, 0, 1024),
+		BudgetMS:        budget,
+		CatchUpBudgetMS: max(budget, envInt("APTEVA_FUNCTIONS_STORAGE_CATCHUP_BUDGET_MS", 400, 10, 2000)),
+		WarnGiB:         storageSetting("storage_warn_gib", "APTEVA_FUNCTIONS_STORAGE_WARN_GIB", 10, 1, 1024),
 	}
 }
 func retentionCutoff(now time.Time, days int) string {
@@ -116,6 +136,12 @@ type storageWork struct {
 	BatchRows int `json:"batch_rows,omitempty"`
 	// BudgetExhausted names the step that was running when the budget ran out.
 	BudgetExhausted string `json:"budget_exhausted,omitempty"`
+	// Batches is how many cleanup batches the run committed; SlowestBatchMS
+	// is the longest one, which sizes the next run's batches.
+	Batches        int   `json:"batches,omitempty"`
+	SlowestBatchMS int64 `json:"slowest_batch_ms,omitempty"`
+	// Backlog is true when the run ended with rows still due.
+	Backlog bool `json:"backlog,omitempty"`
 }
 
 // Step names used in storageWork.StepMS and maintenance errors.
@@ -195,58 +221,134 @@ func expireInvocationDetails(ctx context.Context, db *sql.DB, predicate, cutoff 
 	return int64(len(ids)), tx.Commit()
 }
 
+// maintainInvocationStorage runs cleanup batches until nothing is due or the
+// run's time budget is spent. Each batch is its own short transaction, so live
+// invocations never wait long for the writer. Before 1.27.0 a run did one batch
+// per step, which capped cleanup at a few rows a second whatever the traffic.
 func maintainInvocationStorage(ctx context.Context, db *sql.DB, policy storagePolicy, now time.Time, idle bool, firstPhase int) (storageWork, error) {
 	var work storageWork
-	// Rotate the first phase each tick. Slow detail expiry must not indefinitely
-	// starve summary deletion or physical reclamation under a shared time budget.
-	phases := []func() error{
-		func() error {
-			n, err := expireInvocationDetails(ctx, db, successDetailsPredicate, retentionCutoff(now, policy.SuccessDays), policy.Batch)
-			if err == nil {
-				work.DetailsExpired += n
-			}
-			return err
-		},
-		func() error {
-			n, err := expireInvocationDetails(ctx, db, failureDetailsPredicate, retentionCutoff(now, policy.FailureDays), policy.Batch)
-			if err == nil {
-				work.DetailsExpired += n
-			}
-			return err
-		},
-		func() error {
-			result, err := db.ExecContext(ctx, `DELETE FROM function_invocations WHERE id IN (SELECT id FROM function_invocations WHERE started_at < ? AND status!='running' ORDER BY started_at LIMIT ?)`, retentionCutoff(now, policy.SummaryDays), policy.Batch)
-			if err != nil {
-				return err
-			}
-			work.SummariesDeleted, err = result.RowsAffected()
-			return err
-		},
-		func() error {
-			if !idle {
-				work.VacuumSkipped = "active_work"
-				return nil
-			}
-			var err error
-			work.PagesReclaimed, work.VacuumSkipped, err = reclaimStoragePages(ctx, db, policy.Pages)
-			return err
-		},
-	}
 	work.StepMS = map[string]int64{}
 	work.BatchRows = policy.Batch
-	for i := range phases {
-		k := (firstPhase + i) % len(phases)
+	batch := func(step string, run func() (int64, error)) (bool, error) {
 		started := time.Now()
-		err := phases[k]()
-		work.StepMS[storageStepNames[k]] = time.Since(started).Milliseconds()
+		n, err := run()
+		took := time.Since(started)
+		work.StepMS[step] += took.Milliseconds()
 		if err != nil {
 			if ctx.Err() != nil {
-				work.BudgetExhausted = storageStepNames[k]
+				work.BudgetExhausted = step
 			}
-			return work, fmt.Errorf("%s: %w", storageStepNames[k], err)
+			return false, fmt.Errorf("%s: %w", step, err)
+		}
+		if n > 0 {
+			work.Batches++
+			work.SlowestBatchMS = max(work.SlowestBatchMS, took.Milliseconds())
+		}
+		return n >= int64(policy.Batch), nil
+	}
+	// Rotate the first step each tick so no step starves the others.
+	steps := []func() (bool, error){
+		func() (bool, error) {
+			return batch(stepSuccessDetails, func() (int64, error) {
+				n, err := expireInvocationDetails(ctx, db, successDetailsPredicate, retentionCutoff(now, policy.SuccessDays), policy.Batch)
+				work.DetailsExpired += n
+				return n, err
+			})
+		},
+		func() (bool, error) {
+			return batch(stepFailureDetails, func() (int64, error) {
+				n, err := expireInvocationDetails(ctx, db, failureDetailsPredicate, retentionCutoff(now, policy.FailureDays), policy.Batch)
+				work.DetailsExpired += n
+				return n, err
+			})
+		},
+		func() (bool, error) {
+			return batch(stepSummaries, func() (int64, error) {
+				result, err := db.ExecContext(ctx, `DELETE FROM function_invocations WHERE id IN (SELECT id FROM function_invocations WHERE started_at < ? AND status!='running' ORDER BY started_at LIMIT ?)`, retentionCutoff(now, policy.SummaryDays), policy.Batch)
+				if err != nil {
+					return 0, err
+				}
+				n, err := result.RowsAffected()
+				work.SummariesDeleted += n
+				return n, err
+			})
+		},
+	}
+	// Start another batch only while at least twice the slowest batch so far
+	// is left, so a batch is rarely cut off by the deadline.
+	hasTime := func() bool {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return ctx.Err() == nil
+		}
+		return time.Until(deadline) > 2*time.Duration(max(work.SlowestBatchMS, 5))*time.Millisecond
+	}
+	reclaim := func() error {
+		started := time.Now()
+		defer func() { work.StepMS[stepReclaim] += time.Since(started).Milliseconds() }()
+		if !idle {
+			work.VacuumSkipped = "active_work"
+			return nil
+		}
+		var err error
+		work.PagesReclaimed, work.VacuumSkipped, err = reclaimStoragePages(ctx, db, policy.Pages)
+		if err != nil {
+			if ctx.Err() != nil {
+				work.BudgetExhausted = stepReclaim
+			}
+			return fmt.Errorf("%s: %w", stepReclaim, err)
+		}
+		return nil
+	}
+	// Reclaim runs once per run: first on every fourth tick, otherwise after
+	// the first round of batches, so it gets budget even under a backlog.
+	reclaimFirst := firstPhase%(len(steps)+1) == len(steps)
+	if reclaimFirst {
+		if err := reclaim(); err != nil {
+			return work, err
 		}
 	}
-	return work, nil
+	due := []bool{true, true, true}
+	for round := 0; ; round++ {
+		for i := range steps {
+			k := (firstPhase + i) % len(steps)
+			if !due[k] {
+				continue
+			}
+			if round > 0 && !hasTime() {
+				work.Backlog = true
+				return work, nil
+			}
+			full, err := steps[k]()
+			if err != nil {
+				work.Backlog = true
+				return work, err
+			}
+			due[k] = full
+		}
+		if round == 0 && !reclaimFirst {
+			if err := reclaim(); err != nil {
+				work.Backlog = anyDue(due)
+				return work, err
+			}
+		}
+		if !anyDue(due) {
+			return work, nil
+		}
+		if !hasTime() {
+			work.Backlog = true
+			return work, nil
+		}
+	}
+}
+
+func anyDue(due []bool) bool {
+	for _, d := range due {
+		if d {
+			return true
+		}
+	}
+	return false
 }
 
 func reclaimStoragePages(ctx context.Context, db *sql.DB, limit int) (int64, string, error) {
@@ -421,25 +523,31 @@ func (p *pool) retainInvocations() {
 	idle := p.activeWork == 0 && !p.draining && !p.closed
 	firstPhase := p.storageNextPhase
 	p.storageNextPhase = (p.storageNextPhase + 1) % 4
-	// Adaptive batch: a run that spends its budget halves the batch, a
-	// clean fast run grows it back towards the configured size.
+	// Adaptive batch: keep each batch short next to live traffic. A batch that
+	// took over a quarter of the base budget, or was cut off by the deadline,
+	// halves the size; fast batches grow it back towards the configured size.
 	if p.storageBatch <= 0 || p.storageBatch > policy.Batch {
 		p.storageBatch = policy.Batch
 	}
 	policy.Batch = p.storageBatch
+	budget := policy.BudgetMS
+	if p.storageBacklog {
+		budget = policy.CatchUpBudgetMS
+	}
 	p.mu.Unlock()
-	ctx, cancel := context.WithTimeout(p.life, time.Duration(policy.BudgetMS)*time.Millisecond)
-	started := time.Now()
+	ctx, cancel := context.WithTimeout(p.life, time.Duration(budget)*time.Millisecond)
 	work, err := maintainInvocationStorage(ctx, db, policy, time.Now(), idle, firstPhase)
-	elapsed := time.Since(started)
 	cancel()
 	p.mu.Lock()
+	base := time.Duration(policy.BudgetMS) * time.Millisecond
+	slowest := time.Duration(work.SlowestBatchMS) * time.Millisecond
 	switch {
-	case work.BudgetExhausted != "":
+	case work.BudgetExhausted != "" || slowest > base/4:
 		p.storageBatch = max(1, p.storageBatch/2)
-	case err == nil && elapsed < time.Duration(policy.BudgetMS)*time.Millisecond/2:
+	case err == nil && slowest < base/16:
 		p.storageBatch = min(invocationStoragePolicy().Batch, p.storageBatch*2)
 	}
+	p.storageBacklog = work.Backlog
 	p.mu.Unlock()
 	p.recordStorageRun(work, err, policy)
 }
@@ -628,7 +736,7 @@ func readStorageReport(ctx context.Context, db *sql.DB, pid string, policy stora
 	if mode == 2 && policy.Pages == 0 {
 		out.Alerts = append(out.Alerts, storageAlert{"reclamation_disabled", "Incremental space reclamation is disabled by configuration."})
 	}
-	if out.DatabaseBytes+out.WALBytes >= int64(envInt("APTEVA_FUNCTIONS_STORAGE_WARN_GIB", 10, 1, 1024))*1024*1024*1024 {
+	if out.DatabaseBytes+out.WALBytes >= int64(policy.WarnGiB)*1024*1024*1024 {
 		out.Alerts = append(out.Alerts, storageAlert{"large_storage", "Functions database and WAL exceed the configured storage warning threshold."})
 	}
 	if free*pageSize >= 256*1024*1024 && free*5 >= pages {

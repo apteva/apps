@@ -199,8 +199,10 @@ func invokeFunctionWithStream(ctx *sdk.AppCtx, parent context.Context, fn *Funct
 			Stderr: truncate(logs, stderrCap), Error: truncate(storedError, stderrCap),
 			Truncated: inv.Truncated || len(storedResponse) > stdoutCap,
 			BuildMS:   timings.build.Milliseconds(), QueueMS: timings.queue.Milliseconds(), ColdStartMS: timings.cold.Milliseconds(), ExecutionMS: timings.execution.Milliseconds(),
-			// success_details_days=0: a successful call keeps its summary only.
-			ExpireDetails: ok && successDays == 0,
+			// success_details_days=0, or a function set to errors_only: a
+			// successful call keeps its summary only (no event, response,
+			// console output, resources or caller identity).
+			ExpireDetails: ok && (successDays == 0 || fn.StoreResponses == storeResponsesErrorsOnly),
 		})
 		if err != nil {
 			ctx.Logger().Warn("finalize invocation", "id", id, "err", err)

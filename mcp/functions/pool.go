@@ -101,6 +101,7 @@ type pool struct {
 	storageLastError                                         string
 	storageDB                                                *sql.DB
 	storageBatch                                             int
+	storageBacklog                                           bool // last cleanup run left rows due
 	storageFailStreak                                        int
 	storageLastComplete                                      time.Time
 	storageAlerts                                            map[string]storageAlert

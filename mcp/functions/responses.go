@@ -32,7 +32,7 @@ func validateStoreResponses(value any) error {
 func storeResponsesSchema() map[string]any {
 	return map[string]any{
 		"type": "string", "enum": []string{storeResponsesAuto, storeResponsesNever, storeResponsesErrorsOnly, storeResponsesAlways},
-		"description": "What invocation history keeps of each response body. auto (default): unauthenticated responses are kept, authenticated ones are not (status, size and timing only). never: no bodies. errors_only: bodies of failed calls only. always: every body. Bodies of authenticated calls and of errors_only records are kept only after anything that looks like a key or token is replaced with [redacted].",
+		"description": "What invocation history keeps of each response body. auto (default): unauthenticated responses are kept, authenticated ones are not (status, size and timing only). never: no bodies. errors_only: successful calls keep their summary only (status, size and timing, no event, response or console output); failed calls keep everything. always: every body. Bodies of authenticated calls and of errors_only records are kept only after anything that looks like a key or token is replaced with [redacted].",
 	}
 }
 

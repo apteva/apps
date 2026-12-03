@@ -138,14 +138,13 @@ func TestStorageRetentionBatchAndIndexedProgress(t *testing.T) {
 	}
 	now := time.Date(2026, 10, 25, 12, 0, 0, 0, time.UTC)
 	policy := storagePolicy{SummaryDays: 30, SuccessDays: 7, FailureDays: 30, Batch: 2}
-	for _, want := range []int64{2, 4, 6, 8, 9} {
-		w, e := maintainInvocationStorage(context.Background(), db, policy, now, true, 0)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if w.DetailsExpired > 2 || storageScalar(t, db, "SELECT count(*) FROM function_invocations WHERE details_expired=1") != want {
-			t.Fatalf("batch=%+v want=%d", w, want)
-		}
+	// With no deadline, one run keeps taking batches until nothing is due.
+	w, e := maintainInvocationStorage(context.Background(), db, policy, now, true, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if w.DetailsExpired != 9 || w.Batches != 5 || w.Backlog || storageScalar(t, db, "SELECT count(*) FROM function_invocations WHERE details_expired=1") != 9 {
+		t.Fatalf("run=%+v", w)
 	}
 	for _, v := range []struct{ predicate, index string }{{successDetailsPredicate, "ix_inv_success_details"}, {failureDetailsPredicate, "ix_inv_failure_details"}} {
 		plan := historyPlan(t, db, `SELECT id FROM function_invocations WHERE `+v.predicate+` AND started_at < ? ORDER BY started_at,id LIMIT ?`, "2026-10-01", 32)
