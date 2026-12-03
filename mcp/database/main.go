@@ -27,6 +27,11 @@ type App struct {
 	log       sdk.Logger
 	placement *placement
 	backups   *backups
+
+	options        engine.ManagerOptions
+	backupSettings backupSettings
+	slow           *slowLog
+	stats          statsCache
 }
 
 // Operations at least this slow are logged with their wait and total times.
@@ -55,6 +60,16 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	}
 	a.manager = m
 	a.log = ctx.Logger()
+	a.options = options
+	threshold, e := slowThresholdFrom(ctx.Config())
+	if e != nil {
+		_ = m.Close()
+		return e
+	}
+	a.slow = newSlowLog(threshold, func(c context.Context, scope string, r engine.Request) (any, error) {
+		return a.manager.Execute(c, scope, "explain", r)
+	})
+	a.stats.byDB = map[string]databaseStats{}
 	var engines []string
 	for name, c := range ctx.Manifest().Components {
 		if c.Protocol == hosting.Protocol {
@@ -76,6 +91,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		}
 		ctx.EmitWithProject(topic, project, data)
 	}
+	a.backupSettings = settings
 	if a.backups, e = newBackups(settings, filepath.Join(root, "database"), m, ctx.Logger(), emit, ctx.Manifest().Version); e != nil {
 		_ = m.Close()
 		return e
@@ -139,6 +155,10 @@ var specs = []toolSpec{
 	{"backup", "Back up one database, or every database of the project when database is omitted, while reads and writes continue. Returns at once with the backup id; db_backups_list reports progress. One backup runs at a time.", []string{"label"}, nil},
 	{"backups_list", "List backups, newest first: running, failed and finished, with their size and databases.", nil, nil},
 	{"backup_delete", "Permanently delete a finished backup; confirm=true is required.", []string{"id", "confirm"}, []string{"id", "confirm"}},
+	{"collection_stats", "Measure one database for comparison: size on disk, and per collection the exact record count (4 s budget each), fields, indexes and an estimated data size from a 50-record sample. Results are kept for 30 seconds.", nil, nil},
+	{"slow_queries_list", "List recent slow reads and record writes in this project, newest first: when, operation, database and collection, caller, total and wait time, the filter's fields and operators (never values), rows returned and the plan (index or full scan). Optional database, collection and limit (1–300). Kept in memory; a restart empties it.", []string{"limit"}, nil},
+	{"slow_queries_clear", "Empty this project's slow-query log.", nil, nil},
+	{"settings_describe", "Report this Database's configuration: durability, slow-query threshold, backup settings, AptevaDB limits and engine components. Holds no secrets.", nil, nil},
 	{"access_revoke", "Remove a calling app's access to a project database.", []string{"app"}, []string{"database", "app"}},
 	{"access_list", "List calling apps allowed to use a project database.", nil, []string{"database"}},
 }
@@ -155,7 +175,7 @@ func permission(op string) string {
 	switch op {
 	case "changes":
 		return "database.watch"
-	case "realtime_describe":
+	case "realtime_describe", "collection_stats", "slow_queries_list", "settings_describe":
 		return "database.read"
 	case "query", "databases_list", "database_describe", "collections_list", "collection_describe", "indexes_list", "get", "find", "count", "aggregate", "related_read", "joined_page", "joined_aggregate", "explain":
 		return "database.read"
@@ -345,10 +365,21 @@ func (a *App) run(ctx context.Context, scope, op string, r engine.Request) (any,
 		return out, publicError(e)
 	case "backup", "backups_list", "backup_delete":
 		return a.backupOp(ctx, scope, op, r)
+	case "collection_stats":
+		out, e := a.collectionStats(ctx, scope, r)
+		return out, publicError(e)
+	case "slow_queries_list":
+		return a.slow.list(scope, r.Database, r.Collection, "", r.Limit), nil
+	case "slow_queries_clear":
+		a.slow.clear(scope)
+		return map[string]any{"cleared": true}, nil
+	case "settings_describe":
+		return a.settingsDescribe(), nil
 	}
 	start := time.Now()
 	out, handled, e := a.route(ctx, scope, op, r)
 	if handled {
+		a.slow.record(ctx, scope, op, r, time.Since(start), 0, true, out, e)
 		if a.log != nil && time.Since(start) >= slowOperation {
 			a.log.Warn("slow database operation", "op", op, "database", r.Database, "collection", r.Collection, "forwarded", true, "total_ms", time.Since(start).Milliseconds(), "failed", e != nil)
 		}
@@ -362,6 +393,7 @@ func (a *App) run(ctx context.Context, scope, op string, r engine.Request) (any,
 			return out, publicError(e)
 		}
 	}
+	a.slow.record(ctx, scope, op, r, timing.Total, timing.Wait, false, out, e)
 	if a.log != nil && (timing.Total >= slowOperation || errors.Is(e, context.DeadlineExceeded)) {
 		a.log.Warn("slow database operation", "op", op, "database", r.Database, "collection", r.Collection,
 			"wait_ms", timing.Wait.Milliseconds(), "run_ms", (timing.Total - timing.Wait).Milliseconds(), "total_ms", timing.Total.Milliseconds(), "failed", e != nil)

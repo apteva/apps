@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: database
 display_name: Database
-version: 0.21.0
+version: 0.22.0
 description: Independent local databases with collections, typed records, generic indexes and aggregation. SQLite, Pebble and embedded AptevaDB adapters share one contract.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/database
@@ -61,6 +61,10 @@ provides:
     - {name: db_backup, description: "Start an online backup of this project's databases, or one database, while they stay in use."}
     - {name: db_backups_list, description: List finished and running backups with their size and state.}
     - {name: db_backup_delete, description: Delete a finished backup with explicit confirmation.}
+    - {name: db_collection_stats, description: "Measure a database for comparison: size on disk, record counts, fields, indexes and estimated size per collection."}
+    - {name: db_slow_queries_list, description: "List recent slow reads and writes: time, caller, filter shape (no values), rows and plan."}
+    - {name: db_slow_queries_clear, description: Empty this project's slow-query log.}
+    - {name: db_settings_describe, description: "Report durability, slow-query threshold, backup settings and AptevaDB limits."}
   publishes:
     - {name: backup.done, description: "A backup finished. Carries its id, kind, size, databases and skipped databases."}
     - {name: backup.failed, description: "A backup failed or was cancelled. Carries its id and the error; the partial copy is removed."}
@@ -75,7 +79,7 @@ provides:
       body_file: skills/how-to-use-database.md
 runtime:
   kind: source
-  source: {repo: github.com/apteva/apps, ref: database/v0.21.0, entry: mcp/database}
+  source: {repo: github.com/apteva/apps, ref: database/v0.22.0, entry: mcp/database}
   port: 8080
   health_check: /health
 db:
@@ -183,6 +187,12 @@ config_schema:
     default: "100"
     label: AptevaDB backup read rate (MiB/s)
     description: Limits how fast an AptevaDB backup reads, so live reads and writes keep their disk. Zero means no limit.
+  - name: slow_query_ms
+    type: select
+    options: ["100", "250", "500", "1000", "2000", "5000"]
+    default: "500"
+    label: Slow query threshold (ms)
+    description: Reads and record writes taking at least this long are logged and listed in the panel's Performance tab. The list is kept in memory (the latest 300 per project) and empties on restart.
 components:
   engine-1:
     protocol: apteva.database-engine/v1
@@ -197,7 +207,7 @@ components:
       schema: apteva-app/v1
       name: database-engine
       display_name: Database Engine
-      version: 0.21.0
+      version: 0.22.0
       description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
       scopes: [project, global]
       provides:
@@ -216,7 +226,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: 4f48e7cd7eb32193fd9060c1b723a2e83a2476c5, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: ce9b304fab6f55b1114664cb21df0b760d465b77, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
@@ -319,7 +329,7 @@ components:
       schema: apteva-app/v1
       name: database-engine
       display_name: Database Engine
-      version: 0.21.0
+      version: 0.22.0
       description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
       scopes: [project, global]
       provides:
@@ -338,7 +348,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: 4f48e7cd7eb32193fd9060c1b723a2e83a2476c5, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: ce9b304fab6f55b1114664cb21df0b760d465b77, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
@@ -441,7 +451,7 @@ components:
       schema: apteva-app/v1
       name: database-engine
       display_name: Database Engine
-      version: 0.21.0
+      version: 0.22.0
       description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
       scopes: [project, global]
       provides:
@@ -460,7 +470,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: 4f48e7cd7eb32193fd9060c1b723a2e83a2476c5, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: ce9b304fab6f55b1114664cb21df0b760d465b77, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
@@ -563,7 +573,7 @@ components:
       schema: apteva-app/v1
       name: database-engine
       display_name: Database Engine
-      version: 0.21.0
+      version: 0.22.0
       description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
       scopes: [project, global]
       provides:
@@ -582,7 +592,7 @@ components:
           - {name: unreceive, description: Remove a received database when its move could not be recorded.}
       runtime:
         kind: source
-        source: {repo: github.com/apteva/apps, ref: 4f48e7cd7eb32193fd9060c1b723a2e83a2476c5, entry: mcp/database/enginehost}
+        source: {repo: github.com/apteva/apps, ref: ce9b304fab6f55b1114664cb21df0b760d465b77, entry: mcp/database/enginehost}
         port: 8080
         health_check: /health
         startup_timeout_seconds: 120
