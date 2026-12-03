@@ -28,10 +28,17 @@ export default function ApiPanel({ projectId, installId }: NativePanelProps) {
   const scope = `${projectId}:${installId}`;
   const storageKey = `api-gateway.selected.${scope}`;
   const [apis, setApis] = useState<APIRecord[] | null>(null);
+  // Home widgets link here with ?api_id=&tab=; otherwise the last API viewed.
+  const [initial] = useState(() => {
+    const q = new URLSearchParams(typeof window === "undefined" ? "" : window.location.search);
+    const t = q.get("tab") as Tab | null;
+    return { apiId: Number(q.get("api_id")) || null, tab: t && TABS.some((x) => x.id === t) ? t : null };
+  });
   const [selectedId, setSelectedId] = useState<number | null>(() => {
+    if (initial.apiId) return initial.apiId;
     try { const v = localStorage.getItem(storageKey); return v ? Number(v) : null; } catch { return null; }
   });
-  const [tab, setTab] = useState<Tab>("overview");
+  const [tab, setTab] = useState<Tab>(initial.tab || "overview");
   const [data, setData] = useState<GatewayData | null>(null);
   const [loading, setLoading] = useState(false);
   const [listError, setListError] = useState("");

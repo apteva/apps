@@ -381,9 +381,16 @@ export function Table({ head, children, empty }: { head: ReactNode[]; children: 
   );
 }
 
+/** Parses a server timestamp. SQLite's "YYYY-MM-DD HH:MM:SS" is UTC, not local time. */
+export function parseTime(value?: string | null): number {
+  if (!value) return NaN;
+  const v = value.trim();
+  return Date.parse(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(v) ? v.replace(" ", "T") + "Z" : v);
+}
+
 export function relTime(iso?: string): string {
   if (!iso) return "never";
-  const t = Date.parse(iso);
+  const t = parseTime(iso);
   if (Number.isNaN(t)) return iso;
   const diff = Date.now() - t;
   const future = diff < 0;
@@ -395,7 +402,7 @@ export function relTime(iso?: string): string {
 
 export function fullTime(iso?: string): string {
   if (!iso) return "";
-  const t = Date.parse(iso);
+  const t = parseTime(iso);
   return Number.isNaN(t) ? iso : new Date(t).toLocaleString();
 }
 

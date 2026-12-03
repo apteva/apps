@@ -1,15 +1,15 @@
 import type { ReactNode } from "react";
 import { parseJSON } from "../policy";
 import type { APIConfiguration, APIStage, TabProps } from "./types";
-import { Button, CopyIcon, Dot, EmptyState, ExternalIcon, MethodBadge, Pill, Section, grid, relTime } from "./ui";
+import { Button, CopyIcon, Dot, EmptyState, ExternalIcon, MethodBadge, Pill, Section, grid, parseTime, relTime } from "./ui";
 import { TARGET_LABELS, authKind, authLabel, compactNumber, gatewayQuery, logStats, refusalCode, targetText } from "./format";
 
 export function OverviewTab({ data, gatewayBase, projectId, installId, onOpenTab }: TabProps & { onOpenTab(tab: string): void }) {
   const { api, routes, keys, stages, configurations, logs } = data;
   const stats = logStats(logs);
   const latest = configurations.reduce<APIConfiguration | null>((m, c) => (!m || c.id > m.id ? c : m), null);
-  const latestAt = latest?.created_at ? Date.parse(latest.created_at) : 0;
-  const liveChanged = !!latest && routes.some((r) => r.updated_at && Date.parse(r.updated_at) > latestAt);
+  const latestAt = latest?.created_at ? parseTime(latest.created_at) : 0;
+  const liveChanged = !!latest && routes.some((r) => r.updated_at && parseTime(r.updated_at) > latestAt);
   const spec = parseJSON(api.openapi_json);
   const specOn = spec.mode === "generated" || spec.mode === "document";
   const specPath = typeof spec.path === "string" && spec.path ? spec.path : "/openapi.json";

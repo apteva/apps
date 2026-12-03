@@ -2,9 +2,9 @@ schema: apteva-app/v1
 
 name: api
 display_name: API Gateway
-version: 0.17.3
+version: 0.18.0
 description: |
-  v0.17.3 picks route Functions, apps and allowed Functions from searchable lists and gives destinations roomier cards. v0.17.2 uses the full panel width and folds the overview into one metrics strip and an endpoints list. v0.17.1 redesigns the dashboard panel: overview, routes, stages, keys,
+  v0.18.0 adds three Home widgets: API traffic, APIs needs attention, and Live API requests, each on a project Home or across All projects. v0.17.3 picks route Functions, apps and allowed Functions from searchable lists and gives destinations roomier cards. v0.17.2 uses the full panel width and folds the overview into one metrics strip and an endpoints list. v0.17.1 redesigns the dashboard panel: overview, routes, stages, keys,
   OpenAPI, logs and settings tabs, and fixes configuration diffs that
   listed every route as changed.
   v0.17.0 OpenAPI and restricted API keys, both off by default. An API can
@@ -233,12 +233,43 @@ provides:
       label: API Gateway
       icon: network
       entry: /ui/ApiPanel.mjs
+  ui_components:
+    - name: api-traffic
+      label: API traffic
+      description: Requests, server errors, p95 latency and refused requests over the last 24 hours compared with the day before, an hourly chart, and each API's traffic. On All projects it adds up every project, with a project filter.
+      entry: /ui/ApiTrafficWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      suggested: true
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
+    - name: api-attention
+      label: "APIs: needs attention"
+      description: What to act on across your APIs - routes with server errors, bursts of refused requests by reason, stages behind the latest configuration, hostnames whose DNS or TLS is pending or failed, and keys expiring within 7 days. Each item opens the right tab.
+      entry: /ui/ApiAttentionWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      suggested: true
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
+    - name: api-recent-requests
+      label: Live API requests
+      description: The 20 newest requests through the gateway across APIs with status, method, path, API and duration, refreshed every 10 seconds. Each row opens the API's logs.
+      entry: /ui/ApiRecentWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      suggested: false
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
 
 runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: api/v0.17.3
+    ref: api/v0.18.0
     entry: mcp/api
   port: 8080
   health_check: /health

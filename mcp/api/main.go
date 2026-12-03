@@ -89,6 +89,9 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/apis", Handler: a.handleAPIs},
 		{Pattern: "/apis/", Handler: a.handleAPIItem},
 		{Pattern: "/tools/call", Handler: a.handleToolsCall},
+		{Pattern: "/widgets/traffic", Handler: a.handleWidgetTraffic},
+		{Pattern: "/widgets/attention", Handler: a.handleWidgetAttention},
+		{Pattern: "/widgets/recent", Handler: a.handleWidgetRecent},
 		{Pattern: "/gw/", Handler: a.handleGateway, NoAuth: true},
 	}
 }

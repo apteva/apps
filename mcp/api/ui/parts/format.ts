@@ -1,5 +1,6 @@
 import { parseJSON } from "../policy";
 import type { APIKey, APIRecord, APIRoute, KeyLimits, RequestLog } from "./types";
+import { parseTime } from "./ui";
 
 export const AUTH_LABELS: Record<string, string> = {
   default: "API default",
@@ -81,7 +82,7 @@ export function limitBadges(l?: KeyLimits): string[] {
 export function keyState(k: APIKey): { label: string; tone: "ok" | "warn" | "error" | "muted" } {
   if (k.status !== "active") return { label: k.status, tone: "muted" };
   if (k.expires_at) {
-    const t = Date.parse(k.expires_at);
+    const t = parseTime(k.expires_at);
     if (!Number.isNaN(t) && t < Date.now()) return { label: "expired", tone: "error" };
     if (!Number.isNaN(t) && t - Date.now() < 7 * 86_400_000) return { label: "expires soon", tone: "warn" };
   }
@@ -119,7 +120,7 @@ export interface LogStats {
 
 export function logStats(logs: RequestLog[]): LogStats {
   const since = Date.now() - 86_400_000;
-  const recent = logs.filter((l) => { const t = Date.parse(l.created_at || ""); return Number.isNaN(t) || t >= since; });
+  const recent = logs.filter((l) => { const t = parseTime(l.created_at || ""); return Number.isNaN(t) || t >= since; });
   const sampled = logs.length >= 500 && recent.length === logs.length;
   const durations = recent.filter((l) => l.status_code !== 101).map((l) => l.duration_ms).sort((a, b) => a - b);
   const p95 = durations.length ? durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.95))] : 0;

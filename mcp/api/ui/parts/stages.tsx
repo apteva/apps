@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { parseJSON } from "../policy";
 import type { APIConfiguration, APIStage, TabProps } from "./types";
-import { Button, Confirm, CopyIcon, Drawer, EmptyState, Field, KeyValue, LayersIcon, Modal, Pill, PlusIcon, Section, errorText, fullTime, grid, inputCls, monoInputCls, relTime } from "./ui";
+import { Button, Confirm, CopyIcon, Drawer, EmptyState, Field, KeyValue, LayersIcon, Modal, Pill, PlusIcon, Section, errorText, fullTime, grid, inputCls, monoInputCls, parseTime, relTime } from "./ui";
 
 function specLabel(c?: APIConfiguration): string {
   const m = parseJSON(c?.openapi_json).mode;
@@ -13,8 +13,8 @@ export function StagesTab({ data, call, reload, notify }: TabProps) {
   const { stages, configurations, routes } = data;
   const configs = [...configurations].sort((a, b) => b.id - a.id);
   const latest = configs[0] || null;
-  const latestAt = latest?.created_at ? Date.parse(latest.created_at) : 0;
-  const liveChanged = !latest || routes.some((r) => r.updated_at && Date.parse(r.updated_at) > latestAt);
+  const latestAt = latest?.created_at ? parseTime(latest.created_at) : 0;
+  const liveChanged = !latest || routes.some((r) => r.updated_at && parseTime(r.updated_at) > latestAt);
   const [freezing, setFreezing] = useState(false);
   const [newStage, setNewStage] = useState(false);
   const [promote, setPromote] = useState<APIStage | null>(null);
