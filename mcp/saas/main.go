@@ -233,6 +233,9 @@ func (a *App) MCPTools() []sdk.Tool {
 			"customer_id": intSchema(), "customer_email": strSchema(), "customer_name": strSchema(), "owner_email": strSchema(), "slug": strSchema(), "plan_key": strSchema(),
 			"billing_customer_id": intSchema(), "auth_org_id": intSchema(), "auth_user_id": intSchema(), "subscription_id": intSchema(), "create_owner_user": boolSchema(), "send_password_reset": boolSchema(), "metadata": objSchema(),
 		}, []string{"owner_email", "slug"}), Handler: a.toolAccountCreate},
+		{Name: "saas_account_metadata_set", Description: "Merge top-level keys into an existing account's metadata, on any plan and in any status. A null value removes the key; an object value replaces that key whole. Keys SaaS owns (checkout_id, subscription_id, trial and cancel state, provisioning, included_usage_state, plan change keys, connections, addons) and keys that a plan's or add-on's actions store results to are refused. At most 16 KB of JSON per call. Applied in one database update, so it never overwrites keys SaaS writes at the same time. Returns the account and emits saas.account.metadata_changed {account_id, set, unset}.", InputSchema: schemaObject(map[string]any{
+			"account_id": strSchema(), "metadata": objSchema(),
+		}, []string{"account_id", "metadata"}), Handler: a.toolAccountMetadataSet},
 		{Name: "saas_account_get", Description: "Fetch one SaaS account with customer and Billing summary.", InputSchema: accountIDSchema(), Handler: a.toolAccountGet},
 		{Name: "saas_account_reconcile", Description: "Repair Subscription and Entitlements projections from the account's authoritative SaaS plan. For a cancelled account, make sure its subscription is cancelled instead.", InputSchema: accountIDSchema(), Handler: a.toolAccountReconcile},
 		{Name: "saas_account_change_plan", Description: "Upgrade or downgrade an active account within the same SaaS product, with durable proration and payment orchestration.", InputSchema: schemaObject(map[string]any{
@@ -240,10 +243,11 @@ func (a *App) MCPTools() []sdk.Tool {
 			"discount_policy": strSchema(), "idempotency_key": strSchema(), "success_url": strSchema(), "cancel_url": strSchema(),
 		}, []string{"account_id", "target_plan_key", "idempotency_key"}), Handler: a.toolAccountChangePlan},
 		{Name: "saas_plan_change_get", Description: "Fetch a durable SaaS plan-change status and payment URL.", InputSchema: schemaObject(map[string]any{"change_id": strSchema()}, []string{"change_id"}), Handler: a.toolPlanChangeGet},
-		{Name: "saas_account_list", Description: "List SaaS accounts with customer and Billing summaries.", InputSchema: schemaObject(map[string]any{
+		{Name: "saas_account_list", Description: "List SaaS accounts with customer and Billing summaries. metadata_key alone lists accounts that have that top-level metadata key; with metadata_value (string, number or boolean) only those where it equals that value (e.g. which account owns a name).", InputSchema: schemaObject(map[string]any{
 			"customer_id": intSchema(), "customer_email": strSchema(), "subscription_id": intSchema(), "status": strSchema(), "plan_key": strSchema(), "catalog_product_id": intSchema(),
 			"created_before": strSchema(), "created_after": strSchema(), "has_paid": boolSchema(),
 			"paid_since": strSchema(), "paid_until": strSchema(), "last_paid_before": strSchema(), "last_paid_after": strSchema(),
+			"metadata_key": strSchema(), "metadata_value": map[string]any{"type": []string{"string", "number", "boolean"}},
 			"limit": intSchema(), "offset": intSchema(),
 		}, nil), Handler: a.toolAccountList},
 		{Name: "saas_billing_sync", Description: "Refresh linked Billing invoice/payment projections.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "limit": intSchema(), "offset": intSchema()}, nil), Handler: a.toolBillingSync},
@@ -1123,6 +1127,9 @@ func validateAccountSearchArgs(args map[string]any) error {
 		if _, err := time.Parse(time.RFC3339, value); err != nil {
 			return fmt.Errorf("%s must be an RFC3339 timestamp", key)
 		}
+	}
+	if _, _, err := accountMetadataFilter(args); err != nil {
+		return err
 	}
 	if _, ok := args["has_paid"]; ok && !boolArg(args, "has_paid") {
 		if strArg(args, "paid_since") != "" || strArg(args, "paid_until") != "" || strArg(args, "last_paid_before") != "" || strArg(args, "last_paid_after") != "" {
@@ -2185,7 +2192,12 @@ func (a *App) ensureCheckoutAccount(ctx *sdk.AppCtx, checkout *Checkout, custome
 		accountMeta["payment_required_at"] = checkout.TrialEndsAt
 		accountMeta["payment_method_missing"] = true
 	}
-	accountArgs["metadata"] = mergeMetadata(args["metadata"], accountMeta)
+	// SaaS-owned keys win: the caller's copies are dropped (v0.19.0).
+	reserved, err := reservedAccountKeys(ctx.AppDB(), checkout.ProjectID)
+	if err != nil {
+		return nil, false, err
+	}
+	accountArgs["metadata"] = mergeMetadata(stripReservedKeys(mapFromAny(args["metadata"]), reserved), accountMeta)
 	account, activated, err := a.createAccount(ctx, accountArgs)
 	if err != nil {
 		return nil, false, err
@@ -4714,6 +4726,10 @@ func accountSearchFrom(pid string, args map[string]any) (string, []any) {
 		} else {
 			where = append(where, "EXISTS (SELECT 1 FROM saas_plans p WHERE p.project_id=a.project_id AND p.key=a.plan_key AND p.catalog_product_id IS NULL)")
 		}
+	}
+	if clause, clauseVals, err := accountMetadataFilter(args); err == nil && clause != "" {
+		where = append(where, clause)
+		vals = append(vals, clauseVals...)
 	}
 	if email := strings.ToLower(strArg(args, "customer_email")); email != "" {
 		where = append(where, "c.email=?")

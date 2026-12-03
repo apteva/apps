@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: saas
 display_name: SaaS
-version: 0.18.1
+version: 0.19.0
 description: |
   Shared SaaS access control for Apteva apps. SaaS packages installed
   apps into sellable plans, creates customer accounts backed by Auth
@@ -114,6 +114,10 @@ description: |
   v0.18.1 accepts metadata on saas_checkout_create (an object up to 16 KB,
   merged into the new account's metadata; SaaS-owned keys win; ignored on a
   repeated idempotency_key).
+  v0.19.0 adds saas_account_metadata_set (merge or remove top-level keys on
+  any account, in one database update; SaaS-owned keys and action store
+  targets refused) with saas.account.metadata_changed, and metadata_key /
+  metadata_value filters on saas_account_list.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/saas
@@ -230,6 +234,9 @@ provides:
     - name: saas.quota.recovered
       description: Account usage moved down from its previous quota state.
       payload: *quota_event_payload
+    - name: saas.account.metadata_changed
+      description: Keys were set or removed on an account's metadata through saas_account_metadata_set.
+      payload: {account_id: string, set: array, unset: array}
     - name: saas.account.plan_changed
       description: A durable same-product upgrade, downgrade, or lateral plan change completed.
       payload:
@@ -321,6 +328,9 @@ provides:
     - name: saas_account_get
       description: Fetch one SaaS account.
       requires: saas.read
+    - name: saas_account_metadata_set
+      description: Merge or remove top-level keys in an existing account's metadata (SaaS-owned keys refused).
+      requires: saas.admin
     - name: saas_account_reconcile
       description: Repair Subscription metadata and Entitlements projections from the account's authoritative SaaS plan. For a cancelled account, make sure its subscription is cancelled instead.
       requires: saas.admin
