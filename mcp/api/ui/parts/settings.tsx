@@ -3,9 +3,10 @@ import { corsCredentialsFrom, corsEnabledFrom, corsOriginsFrom, parseJSON, updat
 import type { TabProps } from "./types";
 import { Button, Confirm, Field, KeyValue, ListEditor, Pill, Section, Toggle, errorText, grid, inputCls, monoInputCls } from "./ui";
 import { AuthEditor } from "./auth";
+import { useCatalog } from "./catalog";
 import { authKind } from "./format";
 
-export function SettingsTab({ data, call, reload, notify, onDeleted }: TabProps & { onDeleted(): Promise<void> }) {
+export function SettingsTab({ data, call, reload, notify, projectId, onDeleted }: TabProps & { onDeleted(): Promise<void> }) {
   const api = data.api;
   const [name, setName] = useState(api.name);
   const [description, setDescription] = useState(api.description || "");
@@ -21,6 +22,7 @@ export function SettingsTab({ data, call, reload, notify, onDeleted }: TabProps 
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [deleting, setDeleting] = useState(false);
+  const catalog = useCatalog(projectId);
 
   useEffect(() => {
     setName(api.name); setDescription(api.description || ""); setStatus(api.status || "active");
@@ -88,7 +90,7 @@ export function SettingsTab({ data, call, reload, notify, onDeleted }: TabProps 
       </div>
       <div className="space-y-4">
       <Section title="Default access" description="Used by routes that don't set their own. Each route can override it.">
-        <AuthEditor kind={authK} value={authV} onKind={setAuthK} onChange={setAuthV} />
+        <AuthEditor kind={authK} value={authV} onKind={setAuthK} onChange={setAuthV} catalog={catalog} />
       </Section>
 
       <Section title="Browser access (CORS)" description="Lets web pages on other domains call this API.">

@@ -2,13 +2,21 @@ import { useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { parseJSON, updatedAuth } from "../policy";
 import type { APIRoute, TabProps } from "./types";
-import { AppIcon, BoltIcon, Button, Confirm, Drawer, EmptyState, Field, FormBlock, GlobeIcon, MethodBadge, Pill, PlusIcon, RouteIcon, SearchIcon, SignalIcon, TicketIcon, Toggle, errorText, grid, inputCls, monoInputCls } from "./ui";
+import { AppIcon, BoltIcon, Button, Picker, Confirm, Drawer, EmptyState, Field, FormBlock, GlobeIcon, MethodBadge, Pill, PlusIcon, RouteIcon, SearchIcon, SignalIcon, TicketIcon, Toggle, errorText, grid, inputCls, monoInputCls } from "./ui";
 import { AuthEditor } from "./auth";
+import { useCatalog } from "./catalog";
 import { TARGET_LABELS, authKind, authLabel, eventTopics, isWebSocket, requiredScopes, splitList, targetText } from "./format";
 
 const TARGET_ICONS: Record<string, ReactNode> = { function: <BoltIcon />, app: <AppIcon />, http: <GlobeIcon />, app_events: <SignalIcon />, ws_ticket: <TicketIcon /> };
+const TARGET_CARDS: { kind: string; icon: ReactNode; title: string; detail: string }[] = [
+  { kind: "function", icon: <BoltIcon size={18} />, title: "Function", detail: "Run one of your Functions" },
+  { kind: "app", icon: <AppIcon size={18} />, title: "App", detail: "Forward to an installed app" },
+  { kind: "http", icon: <GlobeIcon size={18} />, title: "HTTP origin", detail: "Proxy to an external URL" },
+  { kind: "app_events", icon: <SignalIcon size={18} />, title: "Live events", detail: "Stream an app's events" },
+  { kind: "ws_ticket", icon: <TicketIcon size={18} />, title: "WebSocket tickets", detail: "Issue browser tickets" },
+];
 
-export function RoutesTab({ data, call, reload, notify, gatewayBase }: TabProps) {
+export function RoutesTab({ data, call, reload, notify, gatewayBase, projectId }: TabProps) {
   const [q, setQ] = useState("");
   const [editing, setEditing] = useState<APIRoute | "new" | null>(null);
   const [deleting, setDeleting] = useState<APIRoute | null>(null);
@@ -96,7 +104,7 @@ export function RoutesTab({ data, call, reload, notify, gatewayBase }: TabProps)
         </div>
       )}
 
-      {editing && <RouteDrawer route={editing === "new" ? null : editing} {...{ data, call, reload, notify }} onClose={() => setEditing(null)} />}
+      {editing && <RouteDrawer route={editing === "new" ? null : editing} {...{ data, call, reload, notify, projectId }} onClose={() => setEditing(null)} />}
       {deleting && (
         <Confirm title="Delete route" danger confirmLabel="Delete route" onClose={() => setDeleting(null)}
           message={<>Delete <span className="font-mono text-text">{deleting.method} {deleting.path_pattern}</span>? Callers get 404 right away on the live API. Stages keep serving their frozen configuration.</>}
@@ -125,7 +133,7 @@ function routeArgs(r: APIRoute): Record<string, unknown> {
 
 const METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "ANY"];
 
-function RouteDrawer({ route, data, call, reload, notify, onClose }: Pick<TabProps, "data" | "call" | "reload" | "notify"> & { route: APIRoute | null; onClose(): void }) {
+function RouteDrawer({ route, data, call, reload, notify, projectId, onClose }: Pick<TabProps, "data" | "call" | "reload" | "notify" | "projectId"> & { route: APIRoute | null; onClose(): void }) {
   const ev = parseJSON(route?.events_json);
   const ws = parseJSON(route?.websocket_json);
   const doc = parseJSON(route?.openapi_json);
@@ -161,6 +169,8 @@ function RouteDrawer({ route, data, call, reload, notify, onClose }: Pick<TabPro
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
+  const catalog = useCatalog(projectId);
+  const fn = kind === "function" ? catalog.functions.find((f) => f.name === ref.trim() || String(f.id) === ref.trim()) : undefined;
   const methodLocked = kind === "app_events" || websocket;
   const effectiveMethod = kind === "app_events" || websocket ? "GET" : kind === "ws_ticket" ? "POST" : method;
 
@@ -213,7 +223,7 @@ function RouteDrawer({ route, data, call, reload, notify, onClose }: Pick<TabPro
 
   return (
     <Drawer title={route ? "Edit route" : "Add route"} subtitle={route ? <span className="font-mono">{route.method} {route.path_pattern}</span> : "Changes apply to the live API right away. Stages change only when you promote."}
-      onClose={onClose} width={620}
+      onClose={onClose} width={720}
       footer={<>
         {err && <span className="text-sm text-red mr-auto">{err}</span>}
         <Button onClick={onClose}>Cancel</Button>
@@ -231,17 +241,34 @@ function RouteDrawer({ route, data, call, reload, notify, onClose }: Pick<TabPro
       </FormBlock>
 
       <FormBlock title="Destination">
-        <div style={grid("repeat(5, minmax(0, 1fr))", 6)}>
-          {(["function", "app", "http", "app_events", "ws_ticket"] as const).map((k) => (
-            <button key={k} type="button" onClick={() => { setKind(k); if (k !== "app") setWebsocket(false); }}
-              className={"flex flex-col items-center gap-1 px-2 py-2 rounded border text-xs " + (kind === k ? "border-accent bg-accent/10 text-text" : "border-border bg-bg-card text-text-muted hover:text-text")}>
-              {TARGET_ICONS[k]}<span className="text-center">{TARGET_LABELS[k]}</span>
-            </button>
-          ))}
+        <div style={grid("repeat(auto-fill, minmax(190px, 1fr))", 8)}>
+          {TARGET_CARDS.map((c) => {
+            const on = kind === c.kind;
+            return (
+              <button key={c.kind} type="button" onClick={() => { if (kind !== c.kind) setRef(""); setKind(c.kind); if (c.kind !== "app") setWebsocket(false); }}
+                className={"flex items-center gap-3 px-3 py-3 rounded border text-left " + (on ? "border-accent bg-accent/10" : "border-border bg-bg-card hover:bg-bg-hover")}>
+                <span className={"flex-shrink-0 inline-flex items-center justify-center rounded bg-bg-input " + (on ? "text-accent" : "text-text-muted")} style={{ width: 32, height: 32 }}>{c.icon}</span>
+                <span className="min-w-0">
+                  <span className={"block text-sm font-medium " + (on ? "text-text" : "text-text-muted")}>{c.title}</span>
+                  <span className="block text-xs text-text-dim">{c.detail}</span>
+                </span>
+              </button>
+            );
+          })}
         </div>
         {kind !== "ws_ticket" && (
-          <div style={grid(kind === "function" ? "minmax(0, 1fr) minmax(0, 1fr) 140px" : kind === "app_events" ? "minmax(0, 1fr)" : "minmax(0, 1fr) minmax(0, 1fr)")}>
-            <Field label={refLabel}><input className={monoInputCls} value={ref} onChange={(e) => setRef(e.target.value)} placeholder={refPlaceholder} /></Field>
+          <div style={grid(kind === "function" ? "minmax(0, 1.4fr) minmax(0, 1fr) 140px" : kind === "app_events" ? "minmax(0, 1fr)" : "minmax(0, 1fr) minmax(0, 1fr)")}>
+            <Field label={refLabel} hint={kind === "function" && fn ? `#${fn.id} · ${fn.runtime || "function"}${fn.status && fn.status !== "active" ? ` · ${fn.status}` : ""}` : undefined}>
+              {kind === "function" ? (
+                <Picker value={ref} onChange={setRef} placeholder="Choose a Function" loading={catalog.loading} mono emptyText="No Functions in this project"
+                  options={catalog.functions.map((f) => ({ value: f.name, label: f.name, detail: `#${f.id}${f.status && f.status !== "active" ? ` · ${f.status}` : ""}` }))} />
+              ) : kind === "app" || kind === "app_events" ? (
+                <Picker value={ref} onChange={setRef} placeholder="Choose an app" loading={catalog.loading} mono
+                  options={catalog.apps.map((a) => ({ value: a.name, label: a.name, detail: a.display_name }))} />
+              ) : (
+                <input className={monoInputCls} value={ref} onChange={(e) => setRef(e.target.value)} placeholder={refPlaceholder} />
+              )}
+            </Field>
             {kind !== "app_events" && <Field label="Upstream path" hint="Optional. Defaults to the request path."><input className={monoInputCls} value={targetPath} onChange={(e) => setTargetPath(e.target.value)} placeholder="/v1/orders" /></Field>}
             {kind === "function" && <Field label="Function stage" hint="Optional"><input className={monoInputCls} value={fnStage} onChange={(e) => setFnStage(e.target.value)} placeholder="prod" /></Field>}
           </div>
@@ -262,7 +289,7 @@ function RouteDrawer({ route, data, call, reload, notify, onClose }: Pick<TabPro
       </FormBlock>
 
       <FormBlock title="Access">
-        <AuthEditor kind={authK} value={authV} onKind={setAuthK} onChange={setAuthV} allowDefault allowPublic={kind !== "app_events"} />
+        <AuthEditor kind={authK} value={authV} onKind={setAuthK} onChange={setAuthV} allowDefault allowPublic={kind !== "app_events"} catalog={catalog} suggestFunction={fn?.id} />
       </FormBlock>
 
       <FormBlock title="Documentation" description="Shown in the OpenAPI spec when it is built from routes.">

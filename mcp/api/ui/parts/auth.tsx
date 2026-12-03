@@ -1,6 +1,7 @@
 import { authAlternativeMethods } from "../policy";
 import { AUTH_LABELS } from "./format";
-import { Field, inputCls, grid } from "./ui";
+import { Field, MultiPicker, Picker, inputCls, grid } from "./ui";
+import type { Catalog } from "./catalog";
 
 const AUTH_HELP: Record<string, string> = {
   default: "Use the API's default policy from Settings.",
@@ -11,8 +12,8 @@ const AUTH_HELP: Record<string, string> = {
   any_of: "Accepts either a signed-in user's token or an API key. One credential per request.",
 };
 
-export function AuthEditor({ kind, value, onKind, onChange, allowDefault, allowPublic = true }: {
-  kind: string; value: Record<string, unknown>;
+export function AuthEditor({ kind, value, onKind, onChange, allowDefault, allowPublic = true, catalog, suggestFunction }: {
+  kind: string; value: Record<string, unknown>; catalog?: Catalog; suggestFunction?: number;
   onKind(kind: string): void; onChange(value: Record<string, unknown>): void;
   allowDefault?: boolean; allowPublic?: boolean;
 }) {
@@ -26,15 +27,15 @@ export function AuthEditor({ kind, value, onKind, onChange, allowDefault, allowP
       </Field>
       {(kind === "api_key" || kind === "auth_jwt" || kind === "authorizer" || kind === "any_of") && (
         <div className="border border-border rounded p-3 bg-bg-card">
-          <AuthorizerFields kind={kind} value={value} onChange={onChange} />
+          <AuthorizerFields kind={kind} value={value} onChange={onChange} catalog={catalog} suggestFunction={suggestFunction} />
         </div>
       )}
     </div>
   );
 }
 
-function AuthorizerFields({ kind, value, onChange, nested = false }: {
-  kind: string; value: Record<string, unknown>; onChange(value: Record<string, unknown>): void; nested?: boolean;
+function AuthorizerFields({ kind, value, onChange, nested = false, catalog, suggestFunction }: {
+  kind: string; value: Record<string, unknown>; onChange(value: Record<string, unknown>): void; nested?: boolean; catalog?: Catalog; suggestFunction?: number;
 }) {
   if (kind === "any_of") {
     const [bearer, apiKey] = authAlternativeMethods(value);
@@ -47,9 +48,9 @@ function AuthorizerFields({ kind, value, onChange, nested = false }: {
             <option value="authorizer">Custom authorizer</option>
           </select>
         </Field>
-        <AuthorizerFields kind={String(bearer.kind)} value={bearer} onChange={(next) => update(next, apiKey)} nested />
+        <AuthorizerFields kind={String(bearer.kind)} value={bearer} onChange={(next) => update(next, apiKey)} nested catalog={catalog} />
         <AuthorizerFields kind="api_key" value={apiKey} onChange={(next) => update(bearer, next)} nested />
-        <FunctionScopeFields value={value} onChange={onChange} />
+        <FunctionScopeFields value={value} onChange={onChange} catalog={catalog} suggestFunction={suggestFunction} />
       </div>
     );
   }
@@ -69,7 +70,8 @@ function AuthorizerFields({ kind, value, onChange, nested = false }: {
           </Field>
         )}
         {kind !== "api_key" && provider === "app" && <>
-          <Field label="Authorizer app"><input className={inputCls} value={String(value.app || "")} onChange={(e) => set("app", e.target.value)} placeholder="identity-provider" /></Field>
+          <Field label="Authorizer app"><Picker value={String(value.app || "")} onChange={(v) => set("app", v)} placeholder="Choose an app" loading={catalog?.loading} mono
+            options={(catalog?.apps || []).map((a) => ({ value: a.name, label: a.name, detail: a.display_name }))} /></Field>
           <Field label="Check with">
             <select className={inputCls} value={usesTool ? "tool" : "path"} onChange={(e) => onChange({ ...value, tool: e.target.value === "tool" ? "" : undefined })}>
               <option value="path">HTTP endpoint</option>
@@ -91,16 +93,29 @@ function AuthorizerFields({ kind, value, onChange, nested = false }: {
           </Field>
         )}
       </div>
-      {!nested && <FunctionScopeFields value={value} onChange={onChange} />}
+      {!nested && <FunctionScopeFields value={value} onChange={onChange} catalog={catalog} suggestFunction={suggestFunction} />}
     </div>
   );
 }
 
-function FunctionScopeFields({ value, onChange }: { value: Record<string, unknown>; onChange(value: Record<string, unknown>): void }) {
+function FunctionScopeFields({ value, onChange, catalog, suggestFunction }: { value: Record<string, unknown>; onChange(value: Record<string, unknown>): void; catalog?: Catalog; suggestFunction?: number }) {
+  const ids = (Array.isArray(value.function_ids) ? value.function_ids : []).map((v) => String(v).trim()).filter(Boolean);
+  const byId = new Map((catalog?.functions || []).map((f) => [String(f.id), f]));
+  const set = (next: string[]) => onChange({ ...value, function_ids: next.map((v) => (/^\d+$/.test(v) ? Number(v) : v)) });
+  const missing = suggestFunction && !ids.includes(String(suggestFunction)) ? byId.get(String(suggestFunction)) : undefined;
   return (
-    <Field label="Permitted Function IDs" hint="Needed when routes call Functions: the destination ID and any nested Function IDs. Each Function must trust this API.">
-      <input className={inputCls} value={Array.isArray(value.function_ids) ? value.function_ids.join(", ") : ""}
-        onChange={(e) => onChange({ ...value, function_ids: e.target.value.split(",").map((s) => s.trim()) })} placeholder="12, 34" />
+    <Field label="Functions allowed to receive the caller" hint="The destination Function and any Functions it calls. Each one must also trust this API.">
+      <div className="space-y-2">
+        <MultiPicker values={ids} onChange={set} placeholder="Add a Function" loading={catalog?.loading}
+          options={(catalog?.functions || []).map((f) => ({ value: String(f.id), label: f.name, detail: `#${f.id}` }))}
+          labelFor={(v) => { const f = byId.get(v); return f ? <><span className="font-mono">{f.name}</span><span className="text-text-dim">#{v}</span></> : <span className="font-mono">#{v}</span>; }} />
+        {missing && (
+          <div className="flex items-center gap-2 text-xs text-yellow">
+            <span className="flex-1">The destination <span className="font-mono">{missing.name}</span> is not in this list yet.</span>
+            <button type="button" className="text-accent hover:underline" onClick={() => set([...ids, String(missing.id)])}>Add it</button>
+          </div>
+        )}
+      </div>
     </Field>
   );
 }

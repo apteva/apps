@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode, CSSProperties, ButtonHTMLAttributes } from "react";
 
 // Only theme classes the dashboard stylesheet ships are used here; layout
@@ -269,6 +269,89 @@ export function ListEditor({ values, onChange, placeholder, mono = true }: { val
   );
 }
 
+export interface PickOption { value: string; label: string; detail?: string; muted?: boolean }
+
+/** Searchable dropdown. With allowCustom, typed text that matches nothing can be used as is. */
+export function Picker({ value, options, onChange, placeholder = "Choose…", loading, allowCustom = true, mono, emptyText = "Nothing found" }: {
+  value: string; options: PickOption[]; onChange(v: string): void; placeholder?: string; loading?: boolean;
+  allowCustom?: boolean; mono?: boolean; emptyText?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const [active, setActive] = useState(0);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => { if (box.current && !box.current.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
+  }, [open]);
+  const needle = q.trim().toLowerCase();
+  const shown = options.filter((o) => !needle || `${o.label} ${o.value} ${o.detail || ""}`.toLowerCase().includes(needle));
+  const custom = allowCustom && q.trim() && !options.some((o) => o.value === q.trim()) ? q.trim() : "";
+  const rows: PickOption[] = [...shown, ...(custom ? [{ value: custom, label: `Use "${custom}"`, muted: true }] : [])];
+  const selected = options.find((o) => o.value === value);
+  const pick = (v: string) => { onChange(v); setOpen(false); setQ(""); };
+  return (
+    <div ref={box} className="relative">
+      <button type="button" className={inputCls + " flex items-center gap-2 text-left"} onClick={() => { setOpen((o) => !o); setActive(0); }}>
+        <span className={"flex-1 min-w-0 truncate " + (mono ? "font-mono " : "") + (value ? "text-text" : "text-text-dim")}>
+          {selected ? selected.label : value || placeholder}
+        </span>
+        {selected?.detail && <span className="text-xs text-text-dim truncate" style={{ maxWidth: "45%" }}>{selected.detail}</span>}
+        <ChevronDown />
+      </button>
+      {open && (
+        <div className="bg-bg border border-border rounded shadow-lg" style={{ position: "absolute", top: "100%", left: 0, minWidth: "100%", width: 340, maxWidth: "80vw", marginTop: 4, zIndex: 60 }}>
+          <div className="p-2 border-b border-border">
+            <input autoFocus className={inputCls} value={q} placeholder="Search" onChange={(e) => { setQ(e.target.value); setActive(0); }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowDown") { e.preventDefault(); setActive((a) => Math.min(a + 1, rows.length - 1)); }
+                else if (e.key === "ArrowUp") { e.preventDefault(); setActive((a) => Math.max(a - 1, 0)); }
+                else if (e.key === "Enter") { e.preventDefault(); if (rows[active]) pick(rows[active].value); }
+                else if (e.key === "Escape") { setOpen(false); }
+              }} />
+          </div>
+          <div style={{ maxHeight: 280, overflowY: "auto" }}>
+            {loading && <div className="px-3 py-2 text-sm text-text-dim">Loading…</div>}
+            {!loading && rows.length === 0 && <div className="px-3 py-2 text-sm text-text-dim">{emptyText}</div>}
+            {rows.map((o, i) => (
+              <button key={o.value + i} type="button" onMouseEnter={() => setActive(i)} onClick={() => pick(o.value)}
+                className={"w-full flex items-center gap-3 px-3 py-2 text-left text-sm " + (i === active ? "bg-bg-hover" : "") + (o.value === value ? " text-accent" : o.muted ? " text-text-muted" : " text-text")}>
+                <span className={"flex-1 min-w-0 truncate " + (mono && !o.muted ? "font-mono" : "")}>{o.label}</span>
+                {o.detail && <span className="text-xs text-text-dim truncate" style={{ maxWidth: "50%" }}>{o.detail}</span>}
+                {o.value === value && <CheckIcon />}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Picker that collects several values as removable chips. */
+export function MultiPicker({ values, options, onChange, placeholder = "Add…", loading, labelFor }: {
+  values: string[]; options: PickOption[]; onChange(v: string[]): void; placeholder?: string; loading?: boolean; labelFor?(v: string): ReactNode;
+}) {
+  return (
+    <div className="space-y-2">
+      {values.length > 0 && (
+        <div className="flex flex-wrap gap-1">
+          {values.map((v) => (
+            <span key={v} className="inline-flex items-center gap-1 text-xs px-2 py-1 rounded border border-border bg-bg-input text-text">
+              {labelFor ? labelFor(v) : v}
+              <button type="button" className="text-text-dim hover:text-red" title="Remove" onClick={() => onChange(values.filter((x) => x !== v))}><CloseIcon size={12} /></button>
+            </span>
+          ))}
+        </div>
+      )}
+      <Picker value="" placeholder={placeholder} loading={loading} options={options.filter((o) => !values.includes(o.value))}
+        onChange={(v) => { if (v && !values.includes(v)) onChange([...values, v]); }} />
+    </div>
+  );
+}
+
 export function KeyValue({ rows }: { rows: [ReactNode, ReactNode][] }) {
   return (
     <div className="divide-y divide-border">
@@ -343,9 +426,9 @@ export const LayersIcon = ({ size = 24 }: { size?: number }) => <Svg size={size}
 export const DocIcon = ({ size = 24 }: { size?: number }) => <Svg size={size}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /><path d="M9 13h6" /><path d="M9 17h4" /></Svg>;
 export const ListIcon = ({ size = 24 }: { size?: number }) => <Svg size={size}><path d="M8 6h13" /><path d="M8 12h13" /><path d="M8 18h13" /><path d="M3 6h.01" /><path d="M3 12h.01" /><path d="M3 18h.01" /></Svg>;
 export const ExternalIcon = () => <Svg size={13}><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></Svg>;
-export const BoltIcon = () => <Svg size={13}><path d="M13 2 3 14h9l-1 8 10-12h-9z" /></Svg>;
-export const AppIcon = () => <Svg size={13}><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></Svg>;
-export const GlobeIcon = () => <Svg size={13}><circle cx="12" cy="12" r="10" /><path d="M2 12h20" /><path d="M12 2a15 15 0 0 1 0 20" /><path d="M12 2a15 15 0 0 0 0 20" /></Svg>;
-export const SignalIcon = () => <Svg size={13}><path d="M2 12h3l3-8 4 16 3-8h7" /></Svg>;
-export const TicketIcon = () => <Svg size={13}><path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z" /></Svg>;
+export const BoltIcon = ({ size = 13 }: { size?: number }) => <Svg size={size}><path d="M13 2 3 14h9l-1 8 10-12h-9z" /></Svg>;
+export const AppIcon = ({ size = 13 }: { size?: number }) => <Svg size={size}><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></Svg>;
+export const GlobeIcon = ({ size = 13 }: { size?: number }) => <Svg size={size}><circle cx="12" cy="12" r="10" /><path d="M2 12h20" /><path d="M12 2a15 15 0 0 1 0 20" /><path d="M12 2a15 15 0 0 0 0 20" /></Svg>;
+export const SignalIcon = ({ size = 13 }: { size?: number }) => <Svg size={size}><path d="M2 12h3l3-8 4 16 3-8h7" /></Svg>;
+export const TicketIcon = ({ size = 13 }: { size?: number }) => <Svg size={size}><path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z" /></Svg>;
 export const LockIcon = () => <Svg size={13}><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></Svg>;
