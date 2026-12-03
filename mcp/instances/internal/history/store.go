@@ -800,6 +800,56 @@ func (s *Store) ListIncidents(id int64, limit int) ([]monitor.Incident, error) {
 	}
 	return out, rows.Err()
 }
+
+// HostIncident is an incident with the host it was recorded on.
+type HostIncident struct {
+	Host int64 `json:"instance_id"`
+	monitor.Incident
+}
+
+// RecentIncidentCount counts incidents across every host that started or were
+// updated at or after since.
+func (s *Store) RecentIncidentCount(since int64) (int, error) {
+	if err := s.Flush(); err != nil {
+		return 0, err
+	}
+	var n int
+	err := s.DB.QueryRow(`SELECT count(*) FROM incidents WHERE updated>=?`, since).Scan(&n)
+	return n, err
+}
+
+// RecentIncidents lists incidents across every host that started or were
+// updated at or after since, newest first, without their recordings.
+func (s *Store) RecentIncidents(since int64, limit int) ([]HostIncident, error) {
+	if limit < 1 || limit > 200 {
+		return nil, errors.New("limit must be 1–200")
+	}
+	if err := s.Flush(); err != nil {
+		return nil, err
+	}
+	rows, err := s.DB.Query(`SELECT host,data,detail IS NULL FROM incidents WHERE updated>=? ORDER BY start DESC LIMIT ?`, since, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []HostIncident{}
+	for rows.Next() {
+		var host int64
+		var data string
+		var expired bool
+		if err := rows.Scan(&host, &data, &expired); err != nil {
+			return nil, err
+		}
+		var ev monitor.Incident
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			return nil, err
+		}
+		ev.Recordings = nil
+		ev.DetailExpired = expired || ev.DetailExpired
+		out = append(out, HostIncident{Host: host, Incident: ev})
+	}
+	return out, rows.Err()
+}
 func (s *Store) Incident(id int64, event string) (*monitor.Incident, error) {
 	// A detail view always gets the newest recordings, even mid-throttle.
 	s.mu.Lock()

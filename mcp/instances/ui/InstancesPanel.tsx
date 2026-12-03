@@ -10,7 +10,7 @@ import { normalizeArchitecture } from "./catalog-state";
 // future Containers / Backup) own their own surfaces — this panel
 // just inventories the substrate.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 interface NativePanelProps {
   appName: string;
@@ -152,6 +152,14 @@ interface MetricsWire {
 }
 
 const API = "/api/apps/instances/api";
+
+// Home widgets link to /apps/instances/page?instance_id=<id>.
+export function panelFocusInstanceID(search: string): number | undefined {
+  const raw = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search).get("instance_id");
+  if (raw === null || raw === "") return undefined;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) && id >= 0 ? id : undefined;
+}
 
 export function presenceText(inst: Pick<Instance, "connected" | "last_seen_at">, now = Date.now()): string {
   if (inst.connected) return "online";
@@ -338,6 +346,7 @@ export default function InstancesPanel({ projectId, installId }: NativePanelProp
   const [publicSSHInstance, setPublicSSHInstance] = useState<Instance | null>(null);
   const [pendingUpgrade, setPendingUpgrade] = useState<Instance | null>(null);
   const [volumeInstance, setVolumeInstance] = useState<Instance | null>(null);
+  const focusInstanceID = useMemo(() => panelFocusInstanceID(typeof window === "undefined" ? "" : window.location.search), []);
 
   const withParams = useCallback(
     () =>
@@ -478,6 +487,7 @@ export default function InstancesPanel({ projectId, installId }: NativePanelProp
             <InstanceCard
               key={inst.id}
               inst={inst}
+              focused={inst.id === focusInstanceID}
               withParams={withParams}
               busy={busy}
               onUpgrade={() => setPendingUpgrade(inst)}
@@ -1167,9 +1177,11 @@ function UpgradeDialog({
 const STALE_THRESHOLD_MS = 30000; // 30s without a successful poll → "stale"
 
 export function InstanceCard({
-  inst, withParams, busy, onUpgrade, onVolumes, onDestroy, onSetup, onPublicSSH,
+  inst, withParams, busy, onUpgrade, onVolumes, onDestroy, onSetup, onPublicSSH, focused = false,
 }: {
   inst: Instance;
+  // Opened from a Home widget link (?instance_id=): start expanded, in view.
+  focused?: boolean;
   withParams: () => string;
   busy: boolean;
   onUpgrade: () => void;
@@ -1182,7 +1194,11 @@ export function InstanceCard({
   const [metricsError, setMetricsError] = useState("");
   const [monitoring, setMonitoring] = useState<MonitoringStatus | null>(null);
   const [lastPollAt, setLastPollAt] = useState(0);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(focused);
+  const cardRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (focused) cardRef.current?.scrollIntoView?.({ block: "start" });
+  }, [focused]);
 	const [comparison, setComparison] = useState<{ complete?: boolean; warnings?: string[]; differences?: string[]; provider_state?: string; checked_at?: string } | null>(null);
 	const [diagnosticBusy, setDiagnosticBusy] = useState(false);
 	const [benchmark, setBenchmark] = useState<{ output?: string; elapsed_seconds?: number; measured_at?: string } | null>(null);
@@ -1262,6 +1278,7 @@ export function InstanceCard({
 
   return (
     <article
+      ref={cardRef}
       className="overflow-hidden rounded"
       style={{ backgroundColor: "var(--bg-card, transparent)", border: `1px solid ${SUBTLE_BORDER}` }}
     >

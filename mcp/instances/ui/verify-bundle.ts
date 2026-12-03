@@ -9,7 +9,11 @@ export function verifyPanelBundle(source: string): void {
   }
 }
 
+export const shippedBundles = ["InstancesPanel.mjs", "InstancesMachinesWidget.mjs", "InstancesIncidentsWidget.mjs", "InstancesTrendWidget.mjs"];
+
 if (import.meta.main) {
-  verifyPanelBundle(await Bun.file(new URL("./InstancesPanel.mjs", import.meta.url)).text());
-  console.log("Panel production JSX runtime verified");
+  for (const name of shippedBundles) {
+    verifyPanelBundle(await Bun.file(new URL(`./${name}`, import.meta.url)).text());
+  }
+  console.log("Panel and widget production JSX runtime verified");
 }

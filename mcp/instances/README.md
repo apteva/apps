@@ -595,6 +595,45 @@ Build collector release assets with
 that step so they embed the correct checksums. Attach all five files to the
 GitHub release matching the app/source/collector version.
 
+## Home widgets (0.22.0)
+
+Three widgets for the dashboard Home, on a project's Home and on All projects.
+Machines are global, so every Home sees the same list.
+
+| Widget | Shows | Settings |
+|---|---|---|
+| Machines | Every machine with a health dot, CPU, memory and disk bars and uptime; at full size also load and network. Problems first. | `problems_only`, `max_machines` (half size, default 6) |
+| Machine incidents | Machines that are offline, in error or not reporting, then CPU spikes from every machine with peak, duration and top process. | `hours` (default 24), `max_incidents` (half size, default 6) |
+| Machine trend | CPU (average, peak, busiest core) and memory for one machine over 1 h, 24 h or 7 d, with averages and time over 80% CPU. | `instance_id` (default this server), `range` |
+
+How health is decided (`GET /api/instances-summary`):
+
+- **error**: the instance is in error. **offline**: a remote machine whose
+  presence check fails. **pending**: not ready yet.
+- **critical** at 95% and **warning** at 80% CPU, memory or disk; **warning**
+  for an ongoing whole-machine CPU spike or a failing or stale collector.
+  Single-core spikes do not mark a machine.
+- Thresholds are checked only against a sample under 2 minutes old; an older
+  sample shows as "Last metrics … ago".
+- Disk is the fullest real data volume. Device, kernel, snap, boot and macOS
+  system or simulator mounts are skipped; on macOS `/System/Volumes/Data` is
+  used instead of the sealed `/`.
+- Machines being removed are counted, not listed.
+
+The widgets read stored samples only: no SSH, and they never put a machine on
+fast sampling (the trend chart reads history with `passive=1`). A row or
+incident opens the Instances page with `instance_id`, which expands that
+machine.
+
+Endpoints:
+
+- `GET /api/instances-summary`: machines with `health`, `reasons`, `metrics`
+  and `counts` (`total`, `online`, `offline`, `problems`, `removing`).
+- `GET /api/instances-incidents?hours=24&limit=50`: incidents across machines,
+  newest first, without recordings, with `total` for the whole window.
+- `GET /api/instances/{id}/metrics/history?passive=1`: history without
+  marking the machine as watched.
+
 ## Naming
 
 "Instance" here = compute machine (AWS/Vultr/EC2-style). Apteva-core

@@ -359,7 +359,11 @@ func monitoringHistory(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	m.watch(id)
+	// Home widgets read passively, so a pinned chart never keeps the machine
+	// on fast sampling.
+	if strArg(args, "passive") != "1" {
+		m.watch(id)
+	}
 	return m.store.History(id, from, to, strArg(args, "resolution"), max)
 }
 func monitoringIncidents(ctx *sdk.AppCtx, args map[string]any) (any, error) {

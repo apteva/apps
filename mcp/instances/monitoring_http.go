@@ -35,7 +35,7 @@ func (a *App) httpMonitoring(w http.ResponseWriter, r *http.Request, id int64, r
 		return
 	}
 	args := map[string]any{"id": id}
-	for _, key := range []string{"from", "to", "resolution", "incident_id"} {
+	for _, key := range []string{"from", "to", "resolution", "incident_id", "passive"} {
 		if value := r.URL.Query().Get(key); value != "" {
 			args[key] = value
 		}

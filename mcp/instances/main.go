@@ -42,7 +42,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: instances
 display_name: Instances
-version: 0.21.2
+version: 0.22.0
 description: |
   Compute-host inventory for Apteva. Manages local machine + VPS
   instances through a generic provider binding. Compatible provider
@@ -284,11 +284,84 @@ provides:
         destroyed_at: string
   ui_panels:
     - { slot: project.page, label: "Instances", icon: server, entry: /ui/InstancesPanel.mjs }
+  ui_components:
+    - name: machines
+      label: Machines
+      description: Every registered machine with its health, CPU, memory and disk at a glance, problems first. Offline, failing and overloaded machines are flagged; a row opens that machine on the Instances page.
+      entry: /ui/InstancesMachinesWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      suggested: true
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
+      refresh_topics: [instance.created, instance.ready, instance.connected, instance.disconnected, instance.error, instance.destroyed]
+      settings_schema:
+        type: object
+        properties:
+          problems_only:
+            type: boolean
+            title: Only machines that need attention
+            default: false
+          max_machines:
+            type: integer
+            title: Machines shown at half size
+            minimum: 1
+            maximum: 50
+            default: 6
+    - name: incidents
+      label: Machine incidents
+      description: CPU spikes recorded on any machine, with peak, duration and top process, plus machines that are offline, in error or not reporting metrics.
+      entry: /ui/InstancesIncidentsWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
+      refresh_topics: [instance.connected, instance.disconnected, instance.error, instance.destroyed]
+      settings_schema:
+        type: object
+        properties:
+          hours:
+            type: integer
+            title: Hours of history
+            minimum: 1
+            maximum: 720
+            default: 24
+          max_incidents:
+            type: integer
+            title: Incidents shown at half size
+            minimum: 1
+            maximum: 50
+            default: 6
+    - name: machine-trend
+      label: Machine trend
+      description: CPU and memory over 1 hour, 24 hours or 7 days for one machine, with average, peak and time spent over 80% CPU.
+      entry: /ui/InstancesTrendWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
+      refresh_topics: [instance.destroyed]
+      settings_schema:
+        type: object
+        properties:
+          instance_id:
+            type: integer
+            title: Machine ID
+            description: Shows this server (ID 0) or the first machine when unset or removed; the widget also has a machine picker.
+            minimum: 0
+          range:
+            type: string
+            title: Default range
+            enum: [1h, 24h, 7d]
+            default: 24h
 runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: instances/v0.21.2
+    ref: instances/v0.22.0
     entry: mcp/instances
   port: 8080
   health_check: /health
@@ -400,6 +473,8 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: nativePrefix + "/", Handler: a.handleNativeRuntime},
 		{Pattern: proxyPrefix + "/", Handler: a.handleProxyAdapter},
 		{Pattern: "/api/instances-register", Handler: a.httpRegister},
+		{Pattern: "/api/instances-summary", Handler: a.handleWidgetSummary},
+		{Pattern: "/api/instances-incidents", Handler: a.handleWidgetIncidents},
 		{Pattern: "/api/instances", Handler: a.handleInstancesCollection},
 		{Pattern: "/api/instances/", Handler: a.handleInstanceItem},
 		{Pattern: "/api/instances-quote", Handler: a.handleInstanceQuote},
