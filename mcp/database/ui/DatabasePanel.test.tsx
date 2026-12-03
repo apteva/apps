@@ -131,6 +131,21 @@ test("performance tab compares collections and clears the log in two steps", asy
   expect(calls.some((c) => c.op === "slow_queries_clear")).toBe(true);
 });
 
+test("performance database filter also filters the collections", async () => {
+  await mount();
+  await click("Performance");
+  expect(host.textContent).toContain("crm.calls");
+  const select = host.querySelector('select[aria-label="Filter by database"]') as unknown as HTMLSelectElement;
+  await act(async () => {
+    select.value = "logs";
+    select.dispatchEvent(new window.Event("change", { bubbles: true }) as unknown as Event);
+  });
+  await settle();
+  expect(host.textContent).not.toContain("crm.calls");
+  expect(host.textContent).not.toContain("agent 12");
+  expect(host.textContent).toContain("Collections in logs");
+});
+
 test("backups and settings tabs render", async () => {
   await mount();
   await click("Backups");
