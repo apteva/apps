@@ -154,3 +154,29 @@ func TestNormalizePlanScanThroughPrimary(t *testing.T) {
 		t.Fatalf("seek = %+v", seek)
 	}
 }
+
+// A measurement with a count that ran out of time is not kept: the next call
+// counts again instead of repeating the gap for 30 s.
+func TestCollectionStatsSkipCacheWhenACountTimesOut(t *testing.T) {
+	f := newBackupFixture(t, 2, 0)
+	f.seed(t, "p1", "partial", "sqlite", 10)
+	saved := statsCountTimeout
+	statsCountTimeout = time.Nanosecond
+	first := f.call(t, "p1", "collection_stats", map[string]any{"database": "partial"}).(databaseStats)
+	statsCountTimeout = saved
+	missing := false
+	for _, c := range first.Collections {
+		if c.Records == nil {
+			missing = true
+		}
+	}
+	if !missing {
+		t.Skip("the count finished inside 1 ns; nothing to check")
+	}
+	second := f.call(t, "p1", "collection_stats", map[string]any{"database": "partial"}).(databaseStats)
+	for _, c := range second.Collections {
+		if c.Records == nil {
+			t.Fatalf("%s still uncounted: a partial measurement was cached", c.Name)
+		}
+	}
+}

@@ -18,10 +18,12 @@ import (
 
 const (
 	statsSample        = 50
-	statsCountTimeout  = 4 * time.Second
 	statsTotalTimeout  = 25 * time.Second
 	statsCacheLifetime = 30 * time.Second
 )
+
+// statsCountTimeout is a variable so tests can force a count past it.
+var statsCountTimeout = 4 * time.Second
 
 type collectionStats struct {
 	Name           string  `json:"name"`
@@ -115,9 +117,19 @@ func (a *App) collectionStats(ctx context.Context, scope string, r engine.Reques
 	wg.Wait()
 	out.MeasuredAt = time.Now().UTC()
 	out.TookMS = time.Since(start).Milliseconds()
-	a.stats.mu.Lock()
-	a.stats.byDB[key] = out
-	a.stats.mu.Unlock()
+	// Keep only complete measurements: a count that ran out of time under
+	// load should be tried again on the next call, not repeated for 30 s.
+	complete := true
+	for _, c := range out.Collections {
+		if c.CountError != "" {
+			complete = false
+		}
+	}
+	if complete {
+		a.stats.mu.Lock()
+		a.stats.byDB[key] = out
+		a.stats.mu.Unlock()
+	}
 	return out, nil
 }
 

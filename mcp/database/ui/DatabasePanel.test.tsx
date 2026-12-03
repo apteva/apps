@@ -91,6 +91,7 @@ test("overview shows totals, attention and database cards", async () => {
   expect(text).toContain("The last backup failed: disk full");
   expect(text).toContain("1 slow query in the last day read every record");
   expect(text).toContain("leads");
+  expect(host.querySelectorAll("tbody tr").length).toBe(2);
   expect(calls.filter((c) => c.op === "collection_stats").map((c) => c.args.database).sort()).toEqual(["crm", "logs"]);
 });
 
@@ -106,8 +107,11 @@ test("data tab lists collections with counts and shows records", async () => {
 test("indexes view suggests the scanned filter", async () => {
   await mount();
   await click("Data");
-  const calls_ = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("calls"));
-  await act(async () => (calls_ as unknown as HTMLButtonElement).click());
+  const select = host.querySelector('select[aria-label="Collection"]') as unknown as HTMLSelectElement;
+  await act(async () => {
+    select.value = "calls";
+    select.dispatchEvent(new window.Event("change", { bubbles: true }) as unknown as Event);
+  });
   await settle();
   await click("Indexes");
   expect(host.textContent).toContain("lead_id eq");
@@ -125,6 +129,21 @@ test("performance tab compares collections and clears the log in two steps", asy
   expect(calls.some((c) => c.op === "slow_queries_clear")).toBe(false);
   await click("Clear log");
   expect(calls.some((c) => c.op === "slow_queries_clear")).toBe(true);
+});
+
+test("performance database filter also filters the collections", async () => {
+  await mount();
+  await click("Performance");
+  expect(host.textContent).toContain("crm.calls");
+  const select = host.querySelector('select[aria-label="Filter by database"]') as unknown as HTMLSelectElement;
+  await act(async () => {
+    select.value = "logs";
+    select.dispatchEvent(new window.Event("change", { bubbles: true }) as unknown as Event);
+  });
+  await settle();
+  expect(host.textContent).not.toContain("crm.calls");
+  expect(host.textContent).not.toContain("agent 12");
+  expect(host.textContent).toContain("Collections in logs");
 });
 
 test("backups and settings tabs render", async () => {

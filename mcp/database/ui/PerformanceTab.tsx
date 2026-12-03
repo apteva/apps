@@ -26,28 +26,31 @@ function PlanTag({ e }: { e: SlowEntry }) {
   if (e.failed) return <Tag kind="error">failed</Tag>;
   if (e.forwarded) return <Tag>engine</Tag>;
   if (!e.plan) return <Tag>no plan</Tag>;
+  if (!e.where?.length && !e.plan.indexed) return <Tag title="No filter: every record is read by design">all records</Tag>;
   if (e.plan.indexed) return <Tag kind="indexed" title={e.plan.steps?.join("\n")}>{e.plan.index ? `index ${e.plan.index}` : "indexed"}</Tag>;
   return <Tag kind="scan" title={e.plan.steps?.join("\n")}>full scan</Tag>;
 }
 
-export function PerformanceTab({ databases, go }: { databases: Database[]; go: (n: Nav) => void }) {
+export function PerformanceTab({ databases, database, go }: { databases: Database[]; database?: string; go: (n: Nav) => void }) {
   const api = useApi();
   const slow = useLoad(() => api.call<SlowList>("slow_queries_list", { limit: 300 }), [api]);
   const [tick, setTick] = useState(0);
   const stats = useAllStats(api, databases, tick);
   const [order, setOrder] = useState<Order>("newest");
-  const [dbFilter, setDbFilter] = useState("");
+  const [dbFilter, setDbFilter] = useState(database || "");
   const [scansOnly, setScansOnly] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [error, setError] = useState("");
   const [sort, setSort] = useState<{ key: CompareKey; dir: "asc" | "desc" }>({ key: "bytes", dir: "desc" });
 
-  const entries = slow.data?.entries || [];
+  // The database filter applies to the whole tab: slow queries, the numbers
+  // above them and the collections compared.
+  const entries = (slow.data?.entries || []).filter((e) => !dbFilter || e.database === dbFilter);
   const shown = useMemo(() => {
-    const list = entries.filter((e) => (!dbFilter || e.database === dbFilter) && (!scansOnly || (e.plan && !e.plan.indexed)));
+    const list = entries.filter((e) => !scansOnly || (e.plan && !e.plan.indexed && !!e.where?.length));
     return order === "slowest" ? [...list].sort((a, b) => b.totalMs - a.totalMs) : list;
-  }, [entries, dbFilter, scansOnly, order]);
-  const scans = entries.filter((e) => e.plan && !e.plan.indexed).length;
+  }, [entries, scansOnly, order]);
+  const scans = entries.filter((e) => e.plan && !e.plan.indexed && e.where?.length).length;
   const slowest = entries.reduce((m, e) => Math.max(m, e.totalMs), 0);
   const waited = entries.filter((e) => e.waitMs > e.totalMs / 2).length;
 
@@ -58,7 +61,7 @@ export function PerformanceTab({ databases, go }: { databases: Database[]; go: (
   }, [entries]);
 
   const rows = useMemo(() => {
-    const list = Object.values(stats.byName).flatMap((s) => s.collections.map((c) => ({
+    const list = Object.values(stats.byName).filter((s) => !dbFilter || s.database === dbFilter).flatMap((s) => s.collections.map((c) => ({
       database: s.database,
       name: c.name,
       records: countNumber(c.records),
@@ -75,10 +78,11 @@ export function PerformanceTab({ databases, go }: { databases: Database[]; go: (
       if (sort.key === "name") return dir * `${a.database}.${a.name}`.localeCompare(`${b.database}.${b.name}`);
       return dir * ((a[sort.key] as number) - (b[sort.key] as number));
     });
-  }, [stats.byName, slowByCollection, sort]);
+  }, [stats.byName, slowByCollection, sort, dbFilter]);
   const maxCollection = Math.max(1, ...rows.map((r) => r.bytes));
   const dbSizes = Object.values(stats.byName).map((s) => ({ name: s.database, bytes: s.bytes || 0, collections: s.collections.length })).sort((a, b) => b.bytes - a.bytes);
   const totalBytes = dbSizes.reduce((n, d) => n + d.bytes, 0);
+  const shownBytes = dbFilter ? (dbSizes.find((d) => d.name === dbFilter)?.bytes || 0) : totalBytes;
 
   function head(key: CompareKey, label: string, right = true) {
     return <SortHead label={label} right={right} active={sort.key === key} direction={sort.dir} onClick={() => setSort((s) => ({ key, dir: s.key === key && s.dir === "desc" ? "asc" : "desc" }))} />;
@@ -90,13 +94,24 @@ export function PerformanceTab({ databases, go }: { databases: Database[]; go: (
   }
 
   return (
+    <div>
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-5 py-3 border-b border-border">
+      <label className="inline-flex items-center gap-2 text-sm">
+        <span className="text-text-dim">Database</span>
+        <select className={`${CONTROL_INLINE} font-mono text-sm`} value={dbFilter} onChange={(e) => setDbFilter(e.target.value)} aria-label="Filter by database" style={{ minWidth: 260 }}>
+          <option value="">All databases</option>
+          {databases.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)}
+        </select>
+      </label>
+      <span className="text-xs text-text-dim">{dbFilter ? "Slow queries and collections of this database only" : "Every database in the project"}</span>
+    </div>
     <div className="p-5 space-y-5">
       <div style={AUTO_METRICS}>
-        <Metric label="Slow queries kept" value={slow.data ? fmtCount(slow.data.total) : "…"} sub={slow.data ? `over ${fmtMs(slow.data.thresholdMs)}, last ${slow.data.kept}` : undefined} />
+        <Metric label="Slow queries kept" value={slow.data ? fmtCount(dbFilter ? entries.length : slow.data.total) : "…"} sub={slow.data ? `over ${fmtMs(slow.data.thresholdMs)}, last ${slow.data.kept}` : undefined} />
         <Metric label="Slowest" value={entries.length ? fmtMs(slowest) : "—"} />
         <Metric label="Full scans" value={slow.data ? scans : "…"} warn={scans > 0} sub="read every record" />
         <Metric label="Mostly waiting" value={slow.data ? waited : "…"} sub="queued behind other work" />
-        <Metric label="Data on disk" value={stats.pending && !dbSizes.length ? "…" : fmtBytes(totalBytes)} sub={plural(databases.length, "database")} />
+        <Metric label="Data on disk" value={stats.pending && !dbSizes.length ? "…" : fmtBytes(shownBytes)} sub={dbFilter ? `of ${fmtBytes(totalBytes)} in ${plural(databases.length, "database")}` : plural(databases.length, "database")} />
       </div>
 
       {error && <Notice kind="error" onClose={() => setError("")}>{error}</Notice>}
@@ -106,10 +121,6 @@ export function PerformanceTab({ databases, go }: { databases: Database[]; go: (
         padded={false}
         actions={
           <span className="inline-flex items-center gap-2 flex-wrap">
-            <select className={CONTROL_INLINE} value={dbFilter} onChange={(e) => setDbFilter(e.target.value)} aria-label="Filter by database">
-              <option value="">All databases</option>
-              {databases.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)}
-            </select>
             <label className="inline-flex items-center gap-1.5 text-xs text-text-dim">
               <input type="checkbox" checked={scansOnly} onChange={(e) => setScansOnly(e.target.checked)} /> Full scans only
             </label>
@@ -169,7 +180,7 @@ export function PerformanceTab({ databases, go }: { databases: Database[]; go: (
       </Card>
       <p className="text-xs text-text-dim">The log keeps each filter's fields and operators, never the values. It lives in memory and empties when the app restarts. Change the threshold with slow_query_ms in the app config.</p>
 
-      <Card title="Collections compared" padded={false} actions={<Button onClick={() => setTick((t) => t + 1)}>Recount</Button>}>
+      <Card title={dbFilter ? <span>Collections in <span className="font-mono">{dbFilter}</span></span> : "Collections compared"} padded={false} actions={<Button onClick={() => setTick((t) => t + 1)}>Recount</Button>}>
         {rows.length === 0 ? <Empty>{stats.pending ? "Counting..." : "No collections yet."}</Empty> : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -212,7 +223,7 @@ export function PerformanceTab({ databases, go }: { databases: Database[]; go: (
             {dbSizes.map((d) => (
               <li key={d.name}>
                 <div className="flex text-sm gap-2 mb-1">
-                  <button type="button" className="font-mono text-xs hover:text-accent" onClick={() => go({ tab: "data", database: d.name })}>{d.name}</button>
+                  <button type="button" className={`font-mono text-xs hover:text-accent ${d.name === dbFilter ? "text-accent" : ""}`} onClick={() => setDbFilter(d.name === dbFilter ? "" : d.name)} title="Filter this tab on this database">{d.name}</button>
                   <span className="text-xs text-text-dim">{plural(d.collections, "collection")}</span>
                   <span className="ml-auto tabular-nums text-xs">{fmtBytes(d.bytes)}{totalBytes ? ` · ${Math.round((d.bytes / totalBytes) * 100)}%` : ""}</span>
                 </div>
@@ -222,6 +233,7 @@ export function PerformanceTab({ databases, go }: { databases: Database[]; go: (
           </ul>
         )}
       </Card>
+    </div>
     </div>
   );
 }

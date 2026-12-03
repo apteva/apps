@@ -110,10 +110,12 @@ export function makeApi(projectId: string, installId: number): Api {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(args),
       });
+      const text = await response.text();
       let body: any = null;
-      try { body = await response.json(); } catch { /* empty body */ }
+      try { body = text ? JSON.parse(text) : null; } catch { /* not JSON */ }
       if (!response.ok) {
-        throw new ApiError(body?.error?.message || `Request failed (${response.status})`, body?.error?.code || "", response.status);
+        const detail = body?.error?.message || (typeof body?.error === "string" ? body.error : "") || (body ? "" : text.trim().slice(0, 200));
+        throw new ApiError(detail ? `${detail} (${response.status})` : `Request failed (${response.status})`, body?.error?.code || "", response.status);
       }
       return body as T;
     },

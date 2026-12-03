@@ -1,11 +1,14 @@
 // Overview tab: the project's databases at a glance, what needs attention,
 // and one card per database with its size and largest collections.
 
+import { useState } from "react";
 import type { Nav } from "./DatabasePanel";
 import { countNumber, fmtAgo, fmtBytes, fmtCount, fmtMs, plural, useApi, useLoad } from "./lib";
 import type { BackupList, Database, SlowList } from "./lib";
-import { AUTO_CARDS, AUTO_METRICS, Bar, Button, Card, Empty, Metric, Tag } from "./parts";
+import { AUTO_METRICS, Bar, Button, Card, Empty, Metric, SortHead, Tag } from "./parts";
 import { useAllStats } from "./stats";
+
+type SortKey = "name" | "collections" | "records" | "bytes";
 
 interface Attention { kind: "warn" | "error" | "info"; text: string; action?: { label: string; nav: Nav } }
 
@@ -18,6 +21,7 @@ export function OverviewTab({ databases, loading, backups, go, onCreate }: {
 }) {
   const api = useApi();
   const stats = useAllStats(api, databases);
+  const [sort, setSort] = useState<{ key: SortKey; dir: "asc" | "desc" }>({ key: "bytes", dir: "desc" });
   const slow = useLoad(() => api.call<SlowList>("slow_queries_list", { limit: 300 }), [api]);
 
   if (!loading && databases.length === 0) {
@@ -52,9 +56,24 @@ export function OverviewTab({ databases, loading, backups, go, onCreate }: {
   else if (lastBackup && Date.parse(lastBackup.finished || lastBackup.started) < Date.now() - 7 * 24 * 3600 * 1000) attention.push({ kind: "warn", text: `The last backup is ${fmtAgo(lastBackup.finished || lastBackup.started)}.`, action: { label: "Open backups", nav: { tab: "backups" } } });
   if (scans.length) attention.push({ kind: "warn", text: `${plural(scans.length, "slow query", "slow queries")} in the last day read every record of a collection.`, action: { label: "Open performance", nav: { tab: "performance" } } });
   for (const [name, err] of Object.entries(stats.errors)) attention.push({ kind: "error", text: `${name}: ${err}` });
-  for (const s of all) {
-    const failed = s.collections.filter((c) => c.records === null).length;
-    if (failed) attention.push({ kind: "info", text: `${s.database}: ${plural(failed, "collection")} took too long to count.`, action: { label: "Open data", nav: { tab: "data", database: s.database } } });
+
+  const rows = databases.map((d) => {
+    const st = stats.byName[d.name];
+    const largest = st ? [...st.collections].sort((a, b) => countNumber(b.records) - countNumber(a.records))[0] : undefined;
+    return {
+      id: d.id, name: d.name, adapter: d.adapter, engine: d.engine, moving: !!d.moving, error: stats.errors[d.name] || "",
+      measured: !!st,
+      collections: st?.collections.length || 0,
+      records: st ? st.collections.reduce((n, c) => n + countNumber(c.records), 0) : 0,
+      uncounted: st ? st.collections.filter((c) => c.records === null).length : 0,
+      bytes: st?.bytes || 0,
+      largest: largest && countNumber(largest.records) > 0 ? { name: largest.name, records: countNumber(largest.records) } : null,
+    };
+  });
+  const dir = sort.dir === "asc" ? 1 : -1;
+  rows.sort((a, b) => sort.key === "name" ? dir * a.name.localeCompare(b.name) : dir * (a[sort.key] - b[sort.key]));
+  function head(key: SortKey, label: string, right = true) {
+    return <SortHead label={label} right={right} active={sort.key === key} direction={sort.dir} onClick={() => setSort((x) => ({ key, dir: x.key === key && x.dir === "desc" ? "asc" : "desc" }))} />;
   }
 
   return (
@@ -82,40 +101,42 @@ export function OverviewTab({ databases, loading, backups, go, onCreate }: {
         </Card>
       )}
 
-      <div style={AUTO_CARDS}>
-        {databases.map((d) => {
-          const s = stats.byName[d.name];
-          const top = s ? [...s.collections].sort((a, b) => countNumber(b.records) - countNumber(a.records)).slice(0, 4) : [];
-          const recs = s ? s.collections.reduce((n, c) => n + countNumber(c.records), 0) : 0;
-          return (
-            <button key={d.id} type="button" onClick={() => go({ tab: "data", database: d.name })} className="flex flex-col justify-start text-left bg-bg-card border border-border rounded-lg p-4 hover:bg-bg-hover min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="font-mono text-sm font-semibold truncate flex-1 min-w-0">{d.name}</span>
-                <Tag kind={d.adapter === "aptevadb" ? "aptevadb" : undefined}>{d.adapter}</Tag>
-                {d.engine && d.engine !== "local" && <Tag>{d.engine}</Tag>}
-                {d.moving && <Tag kind="moving">moving</Tag>}
-              </div>
-              <div className="flex items-baseline gap-3 mt-3 text-xs text-text-dim">
-                <span className="text-lg font-semibold text-text tabular-nums">{s ? fmtBytes(s.bytes) : "…"}</span>
-                {s && <span>{plural(s.collections.length, "collection")} · {fmtCount(recs)} records</span>}
-              </div>
-              <div className="mt-2"><Bar value={s?.bytes ? s.bytes / maxBytes : 0} /></div>
-              {stats.errors[d.name] && <div className="text-xs text-red mt-2">{stats.errors[d.name]}</div>}
-              {top.length > 0 && (
-                <ul className="mt-3 space-y-1">
-                  {top.map((c) => (
-                    <li key={c.name} className="flex text-xs gap-2">
-                      <span className="font-mono truncate flex-1 min-w-0 text-text-dim">{c.name}</span>
-                      <span className="tabular-nums">{c.records === null ? "?" : fmtCount(c.records)}</span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {s && s.collections.length === 0 && <div className="text-xs text-text-dim mt-3">No collections yet.</div>}
-            </button>
-          );
-        })}
-      </div>
+      <Card title={`Databases · ${databases.length}`} padded={false}>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="border-b border-border">
+              <tr className="text-xs">
+                {head("name", "Database", false)}
+                <th className="px-3 py-2 text-left font-medium text-text-dim">Adapter</th>
+                {head("collections", "Collections")}
+                {head("records", "Records")}
+                {head("bytes", "Size")}
+                <th className="px-3 py-2" style={{ width: "16%" }} />
+                <th className="px-3 py-2 text-left font-medium text-text-dim">Largest collection</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.id} className="border-b border-border hover:bg-bg-hover cursor-pointer" onClick={() => go({ tab: "data", database: r.name })}>
+                  <td className="px-3 py-2 font-mono text-xs">
+                    {r.name}
+                    {r.moving && <span className="ml-2"><Tag kind="moving">moving</Tag></span>}
+                    {r.error && <div className="text-xs text-red mt-1 font-sans">{r.error}</div>}
+                  </td>
+                  <td className="px-3 py-2 whitespace-nowrap">
+                    <span className="inline-flex gap-1"><Tag kind={r.adapter === "aptevadb" ? "aptevadb" : undefined}>{r.adapter}</Tag>{r.engine && r.engine !== "local" && <Tag>{r.engine}</Tag>}</span>
+                  </td>
+                  <td className="px-3 py-2 text-right tabular-nums">{r.measured ? fmtCount(r.collections) : "…"}</td>
+                  <td className="px-3 py-2 text-right tabular-nums">{r.measured ? fmtCount(r.records) : "…"}{r.uncounted > 0 && <span className="text-warn" title={`${plural(r.uncounted, "collection")} took too long to count`}> +?</span>}</td>
+                  <td className="px-3 py-2 text-right tabular-nums whitespace-nowrap">{r.measured ? fmtBytes(r.bytes) : "…"}</td>
+                  <td className="px-3 py-2"><Bar value={r.bytes / maxBytes} /></td>
+                  <td className="px-3 py-2 font-mono text-xs text-text-dim whitespace-nowrap">{r.largest ? <>{r.largest.name} <span className="tabular-nums">{fmtCount(r.largest.records)}</span></> : r.measured ? "—" : ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Card>
     </div>
   );
 }
