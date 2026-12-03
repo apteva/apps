@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { parseJSON } from "../policy";
 import type { APIConfiguration, APIStage, TabProps } from "./types";
-import { Button, CopyIcon, Dot, EmptyState, ExternalIcon, MethodBadge, Pill, Section, StatCard, grid, relTime } from "./ui";
+import { Button, CopyIcon, Dot, EmptyState, ExternalIcon, MethodBadge, Pill, Section, grid, relTime } from "./ui";
 import { TARGET_LABELS, authKind, authLabel, compactNumber, gatewayQuery, logStats, refusalCode, targetText } from "./format";
 
 export function OverviewTab({ data, gatewayBase, projectId, installId, onOpenTab }: TabProps & { onOpenTab(tab: string): void }) {
@@ -24,48 +24,52 @@ export function OverviewTab({ data, gatewayBase, projectId, installId, onOpenTab
   ];
   const pending = steps.filter((s) => !s.done);
 
+  const next = pending[0];
+  const errPct = `${(stats.errorRate * 100).toFixed(stats.errorRate > 0 && stats.errorRate < 0.1 ? 1 : 0)}%`;
+  const query = gatewayQuery(api, projectId, installId);
+
   return (
     <div className="space-y-4">
-      {pending.length > 0 && (
-        <Section title="Finish setting up" description={`${steps.length - pending.length} of ${steps.length} done`}>
-          <div className="space-y-2">
-            {steps.map((s) => (
-              <div key={s.label} className="flex items-center gap-3 text-sm">
-                <Dot tone={s.done ? "ok" : "muted"} />
-                <span className={"flex-1 " + (s.done ? "text-text-dim" : "text-text")}>{s.label}</span>
-                {!s.done && <Button small onClick={() => onOpenTab(s.tab)}>{s.action}</Button>}
-              </div>
-            ))}
-          </div>
-        </Section>
+      {next && (
+        <div className="flex items-center gap-3 px-4 py-2 border border-border rounded bg-bg-card text-sm">
+          <Dot tone="warn" />
+          <span className="text-text-dim">Setup {steps.length - pending.length} of {steps.length}</span>
+          <span className="text-text flex-1 min-w-0 truncate">Next: {next.label}</span>
+          <Button small onClick={() => onOpenTab(next.tab)}>{next.action}</Button>
+        </div>
       )}
 
-      <div style={grid("repeat(auto-fill, minmax(300px, 1fr))")}>
-        <EndpointCard
-          title="Live API"
-          subtitle={liveChanged ? "Routes changed since the last configuration" : "Current routes, edited in Routes"}
-          tone={liveChanged ? "warn" : "ok"}
-          url={gatewayBase}
-          query={gatewayQuery(api, projectId, installId)}
-          specPath={specOn ? specPath : ""}
-          footer={<>
-            <Pill tone={api.status === "active" ? "ok" : "muted"}>{api.status}</Pill>
-            {api.hostname && <Pill tone={api.dns_status === "ok" || api.dns_status === "ready" ? "ok" : "muted"}>DNS {api.dns_status || "pending"}</Pill>}
-            {api.hostname && api.ingress_status && <Pill tone={api.ingress_status === "ok" || api.ingress_status === "ready" ? "ok" : "muted"}>TLS {api.ingress_status}</Pill>}
-          </>}
-          actions={<Button small onClick={() => onOpenTab("routes")}>Routes</Button>}
-        />
-        {stages.map((s) => (
-          <StageCard key={s.id} stage={s} latest={latest} configurations={configurations} specOn={specOn} specPath={specPath} onOpen={() => onOpenTab("stages")} />
-        ))}
-      </div>
+      <section className="border border-border rounded bg-bg-card">
+        <div className="divide-x divide-border" style={grid("repeat(5, minmax(0, 1fr))", 0)}>
+          <Metric label="Requests" value={compactNumber(stats.total)} hint={stats.windowLabel} />
+          <Metric label="Server errors" value={errPct} tone={stats.errorRate > 0.05 ? "error" : stats.errorRate > 0 ? "warn" : undefined} hint="5xx responses" />
+          <Metric label="p95 latency" value={stats.total ? `${stats.p95} ms` : "—"} hint="excluding WebSockets" />
+          <Metric label="Refused" value={compactNumber(stats.refusals)} tone={stats.refusals > 0 ? "warn" : undefined} hint="401, 403 and 429" />
+          <Metric label="Default access" value={<span className="text-base">{authLabel(api.auth_json, "public")}</span>}
+            hint={`${activeKeys} active key${activeKeys === 1 ? "" : "s"} · ${data.plans.length} usage plan${data.plans.length === 1 ? "" : "s"}`} />
+        </div>
+      </section>
 
-      <div style={grid("repeat(4, minmax(0, 1fr))")}>
-        <StatCard label="Requests" value={compactNumber(stats.total)} hint={stats.windowLabel} />
-        <StatCard label="Server errors" value={`${(stats.errorRate * 100).toFixed(stats.errorRate > 0 && stats.errorRate < 0.1 ? 1 : 0)}%`} tone={stats.errorRate > 0.05 ? "error" : stats.errorRate > 0 ? "warn" : undefined} hint="5xx responses" />
-        <StatCard label="p95 latency" value={stats.total ? `${stats.p95} ms` : "—"} hint="excluding WebSockets" />
-        <StatCard label="Refused" value={compactNumber(stats.refusals)} tone={stats.refusals > 0 ? "warn" : undefined} hint="401, 403 and 429" />
-      </div>
+      <Section title="Endpoints" description="The live API and each published stage" flush
+        actions={<>
+          <Button tone="ghost" small onClick={() => onOpenTab("routes")}>Routes</Button>
+          <Button tone="ghost" small onClick={() => onOpenTab("stages")}>Stages</Button>
+        </>}>
+        <div className="divide-y divide-border">
+          <EndpointRow
+            name="Live API"
+            detail={liveChanged ? "Routes changed since the last configuration" : `${routes.length} route${routes.length === 1 ? "" : "s"}, edited in Routes`}
+            tone={liveChanged ? "warn" : api.status === "active" ? "ok" : "muted"}
+            url={gatewayBase} query={query} specPath={specOn ? specPath : ""}
+            pills={<>
+              <Pill tone={api.status === "active" ? "ok" : "muted"}>{api.status}</Pill>
+              {api.hostname && <Pill tone={api.dns_status === "ok" || api.dns_status === "ready" ? "ok" : "muted"}>DNS {api.dns_status || "pending"}</Pill>}
+              {api.hostname && api.ingress_status && <Pill tone={api.ingress_status === "ok" || api.ingress_status === "ready" ? "ok" : "muted"}>TLS {api.ingress_status}</Pill>}
+            </>}
+          />
+          {stages.map((s) => <StageRow key={s.id} stage={s} latest={latest} configurations={configurations} specOn={specOn} specPath={specPath} onOpen={() => onOpenTab("stages")} />)}
+        </div>
+      </Section>
 
       <div style={grid("minmax(0, 3fr) minmax(0, 2fr)")}>
         <Section title="Busiest routes" description={stats.windowLabel} flush actions={<Button tone="ghost" small onClick={() => onOpenTab("routes")}>All routes</Button>}>
@@ -79,7 +83,7 @@ export function OverviewTab({ data, gatewayBase, projectId, installId, onOpenTab
                   <div key={b.routeId} className="px-4 py-2 flex items-center gap-3 text-sm">
                     {r ? <MethodBadge method={r.method} /> : <span className="text-text-dim text-xs">#{b.routeId}</span>}
                     <span className="font-mono truncate flex-1 min-w-0">{r?.path_pattern || "deleted route"}</span>
-                    {r && <span className="text-xs text-text-dim truncate" style={{ maxWidth: 160 }}>{TARGET_LABELS[r.target_kind] || r.target_kind} · {targetText(r)}</span>}
+                    {r && <span className="text-xs text-text-dim truncate" style={{ maxWidth: 260 }}>{TARGET_LABELS[r.target_kind] || r.target_kind} · {targetText(r)}</span>}
                     {b.errors > 0 && <Pill tone="warn">{b.errors} failed</Pill>}
                     <span className="text-text font-medium text-right" style={{ minWidth: 48 }}>{compactNumber(b.count)}</span>
                   </div>
@@ -105,49 +109,48 @@ export function OverviewTab({ data, gatewayBase, projectId, installId, onOpenTab
           )}
         </Section>
       </div>
-
-      <Section title="Access" description="Default policy for routes that don't set their own">
-        <div className="flex items-center gap-3 flex-wrap text-sm">
-          <Pill tone="accent">{authLabel(api.auth_json, "public")}</Pill>
-          <span className="text-text-muted">{activeKeys} active key{activeKeys === 1 ? "" : "s"}</span>
-          <span className="text-text-muted">{data.templates.length} template{data.templates.length === 1 ? "" : "s"}</span>
-          <span className="text-text-muted">{data.plans.length} usage plan{data.plans.length === 1 ? "" : "s"}</span>
-          <span className="ml-auto flex gap-2">
-            <Button small onClick={() => onOpenTab("keys")}>Keys</Button>
-            <Button small onClick={() => onOpenTab("settings")}>Settings</Button>
-          </span>
-        </div>
-      </Section>
     </div>
   );
 }
 
-function EndpointCard({ title, subtitle, tone, url, query, specPath, footer, actions }: {
-  title: ReactNode; subtitle: ReactNode; tone: "ok" | "warn" | "muted"; url: string; query: string; specPath: string; footer: ReactNode; actions: ReactNode;
-}) {
+function Metric({ label, value, hint, tone }: { label: string; value: ReactNode; hint?: ReactNode; tone?: "ok" | "warn" | "error" }) {
+  const color = tone === "warn" ? "text-yellow" : tone === "error" ? "text-red" : tone === "ok" ? "text-green" : "text-text";
   return (
-    <div className="border border-border rounded bg-bg-card p-4 space-y-3 min-w-0">
-      <div className="flex items-start gap-2">
+    <div className="px-4 py-3 min-w-0">
+      <div className="text-xs text-text-dim">{label}</div>
+      <div className={"text-2xl font-semibold mt-1 truncate " + color}>{value}</div>
+      {hint && <div className="text-xs text-text-dim mt-1 truncate">{hint}</div>}
+    </div>
+  );
+}
+
+function EndpointRow({ name, detail, tone, url, query, specPath, pills, actions }: {
+  name: ReactNode; detail: ReactNode; tone: "ok" | "warn" | "muted"; url: string; query: string; specPath: string; pills: ReactNode; actions?: ReactNode;
+}) {
+  const real = url.startsWith("http");
+  return (
+    <div className="px-4 py-3 items-center text-sm" style={grid("minmax(0, 1.2fr) minmax(0, 2.5fr) minmax(0, 1fr) auto", 16)}>
+      <div className="flex items-center gap-2 min-w-0">
         <Dot tone={tone} />
-        <div className="min-w-0 flex-1" style={{ marginTop: -4 }}>
-          <div className="text-sm font-semibold text-text">{title}</div>
-          <div className={"text-xs " + (tone === "warn" ? "text-yellow" : "text-text-dim")}>{subtitle}</div>
+        <div className="min-w-0">
+          <div className="font-semibold text-text truncate">{name}</div>
+          <div className={"text-xs truncate " + (tone === "warn" ? "text-yellow" : "text-text-dim")}>{detail}</div>
         </div>
-        <div className="flex gap-2">{actions}</div>
       </div>
-      <div className="flex items-center gap-2 bg-bg-input border border-border rounded px-2 py-1">
-        <span className="font-mono text-xs text-text truncate flex-1 min-w-0" title={url + query}>{url}</span>
-        <CopyIcon value={url + query} />
+      <div className="flex items-center gap-2 bg-bg-input border border-border rounded px-2 py-1 min-w-0">
+        <span className={"font-mono text-xs truncate flex-1 min-w-0 " + (real ? "text-text" : "text-text-dim")} title={url + query}>{url}</span>
+        {real && <CopyIcon value={url + query} />}
       </div>
-      <div className="flex items-center gap-2 flex-wrap">
-        {footer}
-        {specPath && <a className="ml-auto text-xs text-accent hover:underline inline-flex items-center gap-1" href={url + specPath + query} target="_blank" rel="noreferrer">OpenAPI <ExternalIcon /></a>}
+      <div className="flex items-center gap-2 flex-wrap min-w-0">{pills}</div>
+      <div className="flex items-center gap-3 justify-end">
+        {specPath && real && <a className="text-xs text-accent hover:underline inline-flex items-center gap-1" href={url + specPath + query} target="_blank" rel="noreferrer">OpenAPI <ExternalIcon /></a>}
+        {actions}
       </div>
     </div>
   );
 }
 
-function StageCard({ stage, latest, configurations, specOn, specPath, onOpen }: {
+function StageRow({ stage, latest, configurations, specOn, specPath, onOpen }: {
   stage: APIStage; latest: APIConfiguration | null; configurations: APIConfiguration[]; specOn: boolean; specPath: string; onOpen(): void;
 }) {
   const config = configurations.find((c) => c.id === stage.configuration_id);
@@ -156,18 +159,18 @@ function StageCard({ stage, latest, configurations, specOn, specPath, onOpen }: 
   const stageSpecOn = config ? (stageSpec.mode === "generated" || stageSpec.mode === "document") : specOn;
   const url = stage.hostname ? `https://${stage.hostname}` : "";
   return (
-    <EndpointCard
-      title={<>Stage {stage.name}</>}
-      subtitle={<>Configuration {config ? `v${config.version}${config.name ? ` · ${config.name}` : ""}` : `#${stage.configuration_id}`}{behind ? ` · v${latest!.version} available` : ""}</>}
+    <EndpointRow
+      name={<>Stage {stage.name}</>}
+      detail={<>Configuration {config ? `v${config.version}${config.name ? ` · ${config.name}` : ""}` : `#${stage.configuration_id}`}{behind ? ` · v${latest!.version} available` : ""}</>}
       tone={stage.status !== "active" ? "muted" : behind ? "warn" : "ok"}
       url={url || "No hostname"}
       query=""
       specPath={url && stageSpecOn ? (typeof stageSpec.path === "string" && stageSpec.path ? stageSpec.path : specPath) : ""}
-      footer={<>
+      pills={<>
         <Pill tone={stage.status === "active" ? "ok" : "muted"}>{stage.status}</Pill>
         <span className="text-xs text-text-dim">updated {relTime(stage.updated_at)}</span>
       </>}
-      actions={<Button small onClick={onOpen}>{behind ? "Promote" : "Manage"}</Button>}
+      actions={behind ? <Button small onClick={onOpen}>Promote</Button> : undefined}
     />
   );
 }

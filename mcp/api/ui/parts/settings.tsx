@@ -43,7 +43,9 @@ export function SettingsTab({ data, call, reload, notify, onDeleted }: TabProps 
   };
 
   return (
-    <div className="space-y-4" style={{ maxWidth: 860 }}>
+    <div className="space-y-4">
+      <div style={grid("repeat(auto-fit, minmax(420px, 1fr))", 16)}>
+      <div className="space-y-4">
       <Section title="General">
         <div className="space-y-4">
           <div style={grid("minmax(0, 2fr) minmax(0, 1fr)")}>
@@ -83,6 +85,8 @@ export function SettingsTab({ data, call, reload, notify, onDeleted }: TabProps 
         </div>
       </Section>
 
+      </div>
+      <div className="space-y-4">
       <Section title="Default access" description="Used by routes that don't set their own. Each route can override it.">
         <AuthEditor kind={authK} value={authV} onKind={setAuthK} onChange={setAuthV} />
       </Section>
@@ -98,6 +102,8 @@ export function SettingsTab({ data, call, reload, notify, onDeleted }: TabProps 
           </>}
         </div>
       </Section>
+      </div>
+      </div>
 
       <div className="flex items-center justify-end gap-3">
         {err && <span className="text-sm text-red mr-auto">{err}</span>}

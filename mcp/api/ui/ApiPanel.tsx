@@ -169,7 +169,7 @@ export default function ApiPanel({ projectId, installId }: NativePanelProps) {
         ) : !tabProps ? (
           <div className="p-6 text-sm text-text-dim">Loading {selected?.name || selected?.slug}…</div>
         ) : (
-          <div className="p-4" style={{ maxWidth: 1280 }}>
+          <div className="p-4">
             {tab === "overview" && <OverviewTab {...tabProps} onOpenTab={(t) => setTab(t as Tab)} />}
             {tab === "routes" && <RoutesTab {...tabProps} />}
             {tab === "stages" && <StagesTab {...tabProps} />}
