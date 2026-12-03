@@ -46,6 +46,31 @@ SaaS declares dynamic app calls so operators can meter whichever installed
 apps they configure in usage sources. Target apps are still ordinary apps;
 they do not need SaaS-specific hooks.
 
+## Products and plans (0.20.0)
+
+Start with `saas_product_list`: one row per Catalog product (`product_id`,
+`name`, `slug`) with its plans in short form, the number of add-ons offered
+on any of them, and account counts (`total`, `by_status`). Plans with no
+Catalog product are grouped in one last row with `no_product: true`.
+
+Each short plan has `key`, `name`, `billing_mode`, `catalog_product_id` and
+`catalog_product`, `catalog_price_id` and `price` (`unit_amount_cents`,
+`currency`, `interval`, `interval_count`, `nickname`), `subscription_required`,
+`addons` and `accounts`. Prices come from one `catalog_prices_list` call; if
+Catalog doesn't answer, plans keep `catalog_price_id` only.
+
+`saas_plan_list` returns the same short plans, sorted by key:
+
+- `catalog_product_id`: only that product's plans; `0` for plans with no
+  product.
+- `limit` (default 50, max 200) and `offset`; the result has `total` and
+  `has_more`.
+- `detail: true` returns full plans (metadata, features, limits, usage
+  sources, actions), at most 20 per page. Before 0.20.0 this was the only
+  form, with every plan at once.
+
+`saas_plan_get {plan_key}` still returns one plan in full.
+
 ## Checkout
 
 `saas_checkout_create` is the paid-sale entrypoint. For a paid plan it:
