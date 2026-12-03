@@ -466,8 +466,21 @@ func (a *App) runViewerCounter(ctx context.Context, app *sdk.AppCtx) error {
 // finalizeStream, the same function streams_stop uses.
 
 func (a *App) runWatchdog(ctx context.Context, app *sdk.AppCtx) error {
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
+	if a.closing {
+		return nil
+	}
 	if app == nil {
 		return nil
+	}
+	if a.standby {
+		if err := a.acquireOwnership(app); err != nil {
+			return err
+		}
+		if a.standby {
+			return nil
+		}
 	}
 	a.runnersMu.Lock()
 	dead := []int64{}
@@ -498,6 +511,19 @@ func (a *App) runWatchdog(ctx context.Context, app *sdk.AppCtx) error {
 			continue
 		}
 		if status == "ended" || status == "errored" {
+			a.viewers.drop(id)
+			continue
+		}
+		a.stopRelays(id)
+		s, readErr := a.dbGet(app, pid, id)
+		if readErr != nil {
+			return readErr
+		}
+		if s != nil && s.Continuous && s.DesiredRunning {
+			if err := a.idleContinuous(app, s); err != nil {
+				return err
+			}
+			emitStreamEvent(app, s, EventKindPublisherDisconnect, "", nil)
 			a.viewers.drop(id)
 			continue
 		}
@@ -564,7 +590,11 @@ func (a *App) runWatchdog(ctx context.Context, app *sdk.AppCtx) error {
 				m.BitrateKbps, m.FPS, m.Resolution, m.DroppedFrames, id, pid)
 		}
 	}
-	return nil
+	if err := a.restoreContinuous(app); err != nil {
+		return err
+	}
+	return a.startEligibleRelays(app)
+
 }
 
 // randomViewerID — short opaque cookie for anonymous viewers.

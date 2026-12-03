@@ -127,7 +127,7 @@ func (a *App) finalizeStream(ctx *sdk.AppCtx, pid string, id int64, opts finaliz
 // length, and TARGETDURATION is still computed from whatever the
 // resulting set actually holds.
 //
-// Lexical sort == numeric order because the runner writes seg-%05d.ts.
+// Segment numbers expand past five digits on continuous channels.
 func writeReplayPlaylist(dir string, segSeconds int) error {
 	if segSeconds <= 0 {
 		segSeconds = 4
@@ -142,7 +142,7 @@ func writeReplayPlaylist(dir string, segSeconds int) error {
 	names := []string{}
 	for _, e := range entries {
 		n := e.Name()
-		if e.IsDir() || !strings.HasPrefix(n, "seg-") || !strings.HasSuffix(n, ".ts") {
+		if _, ok := segmentNumber(n); e.IsDir() || !ok {
 			continue
 		}
 		names = append(names, n)
@@ -150,13 +150,26 @@ func writeReplayPlaylist(dir string, segSeconds int) error {
 	if len(names) == 0 {
 		return nil
 	}
-	sort.Strings(names)
+	sort.Slice(names, func(i, j int) bool {
+		// FFmpeg pads to a minimum width of five digits.
+		if len(names[i]) != len(names[j]) {
+			return len(names[i]) < len(names[j])
+		}
+		return names[i] < names[j]
+	})
 
 	logged := readSegmentDurations(dir)
+	discontinuities := make([]bool, len(names))
 	durations := make([]float64, len(names))
 	longest := 0.0
 	for i, n := range names {
 		d, ok := logged[n]
+		if !ok {
+			if data, err := os.ReadFile(filepath.Join(dir, n+".duration")); err == nil {
+				_, err = fmt.Sscan(string(data), &d, &discontinuities[i])
+				ok = err == nil
+			}
+		}
 		if !ok || d <= 0 {
 			d = float64(segSeconds)
 		}
@@ -179,10 +192,14 @@ func writeReplayPlaylist(dir string, segSeconds int) error {
 	b.WriteString("#EXTM3U\n")
 	b.WriteString("#EXT-X-VERSION:3\n")
 	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", target)
-	b.WriteString("#EXT-X-MEDIA-SEQUENCE:0\n")
+	first, _ := segmentNumber(names[0])
+	fmt.Fprintf(&b, "#EXT-X-MEDIA-SEQUENCE:%d\n", first)
 	b.WriteString("#EXT-X-PLAYLIST-TYPE:VOD\n")
 	b.WriteString("#EXT-X-INDEPENDENT-SEGMENTS\n")
 	for i, n := range names {
+		if i > 0 && discontinuities[i] {
+			b.WriteString("#EXT-X-DISCONTINUITY\n")
+		}
 		fmt.Fprintf(&b, "#EXTINF:%.3f,\n%s\n", durations[i], n)
 	}
 	b.WriteString("#EXT-X-ENDLIST\n")

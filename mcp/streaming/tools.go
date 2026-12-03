@@ -15,6 +15,12 @@ import (
 // ─── streams_create ───────────────────────────────────────────────
 
 func (a *App) toolCreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
+	if a.closing || a.standby {
+		return nil, errors.New("streaming handoff in progress")
+	}
+
 	pid, err := resolveProjectFromArgs(args)
 	if err != nil {
 		return nil, err
@@ -22,6 +28,16 @@ func (a *App) toolCreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	name := strings.TrimSpace(strArg(args, "name"))
 	if name == "" {
 		return nil, errors.New("name required")
+	}
+
+	continuous := boolArg(args, "continuous", false)
+	record := boolArg(args, "record", !continuous)
+	if continuous && record {
+		return nil, errors.New("continuous streams require record=false")
+	}
+	minutes := intArg(args, "live_retention_minutes", 120)
+	if minutes < 1 || minutes > int(time.Duration(1<<63-1)/time.Minute) {
+		return nil, errors.New("live_retention_minutes must be a positive duration")
 	}
 
 	// Cap concurrency BEFORE allocating a port — refuse cleanly when
@@ -57,7 +73,6 @@ func (a *App) toolCreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	streamKey := randomToken()
 	playbackToken := randomToken()
 	signingSecret := randomToken()
-	record := boolArg(args, "record", true)
 	retention := intArg(args, "retention_days", 30)
 	if retention < 0 {
 		retention = 0
@@ -72,13 +87,13 @@ func (a *App) toolCreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 			(project_id, name, owner_app, owner_tag,
 			 ingest_protocol, ingest_port, stream_key, playback_token,
 			 url_signing_secret, visibility, status, record,
-			 retention_days, storage_prefix, created_at)
-		 VALUES (?, ?, ?, ?, 'rtmp', ?, ?, ?, ?, ?, 'idle', ?, ?, '', ?)`,
+			 retention_days, storage_prefix, created_at,continuous,desired_running,live_retention_minutes)
+		 VALUES (?, ?, ?, ?, 'rtmp', ?, ?, ?, ?, ?, 'idle', ?, ?, '', ?,?,?,?)`,
 		pid, name,
 		nullStr(strArg(args, "owner_app")),
 		nullStr(strArg(args, "owner_tag")),
 		port, streamKey, playbackToken, signingSecret, visibility,
-		boolToInt(record), retention, nowStamp())
+		boolToInt(record), retention, nowStamp(), continuous, continuous, minutes)
 	if err != nil {
 		a.ports.release(port)
 		return nil, fmt.Errorf("insert stream: %w", err)
@@ -97,14 +112,16 @@ func (a *App) toolCreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 
 	// Spawn the runner. If it fails, roll back the row + port.
 	runner, err := a.runnerFactory(runnerOpts{
-		streamID:  id,
-		port:      port,
-		ffmpegBin: a.ffmpegPath(ctx),
-		dataDir:   streamDataDir(ctx, storagePrefix),
-		streamKey: streamKey,
-		hlsTime:   a.hlsSegmentSeconds(ctx),
-		hlsWindow: a.hlsWindowSegments(ctx),
-		record:    record,
+		owner:      a.owner,
+		streamID:   id,
+		port:       port,
+		ffmpegBin:  a.ffmpegPath(ctx),
+		dataDir:    streamDataDir(ctx, storagePrefix),
+		streamKey:  streamKey,
+		hlsTime:    a.hlsSegmentSeconds(ctx),
+		hlsWindow:  a.hlsWindowSegments(ctx),
+		record:     record,
+		continuous: continuous, retentionMinutes: minutes,
 	})
 	if err != nil {
 		_, _ = ctx.AppDB().Exec(`DELETE FROM streams WHERE id = ?`, id)
@@ -149,6 +166,10 @@ func (a *App) toolGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return map[string]any{"stream": nil, "found": false}, nil
 	}
 	a.materializeURLs(ctx, s)
+	s.Destinations, err = listDestinations(ctx, pid, id)
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{"stream": s, "found": true}, nil
 }
 
@@ -209,6 +230,12 @@ func (a *App) toolList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 // ─── streams_stop ─────────────────────────────────────────────────
 
 func (a *App) toolStop(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
+	if a.closing || a.standby {
+		return nil, errors.New("streaming handoff in progress")
+	}
+
 	pid, err := resolveProjectFromArgs(args)
 	if err != nil {
 		return nil, err
@@ -224,10 +251,14 @@ func (a *App) toolStop(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if s == nil {
 		return nil, errors.New("stream not found")
 	}
+	if _, err = ctx.AppDB().Exec(`UPDATE streams SET desired_running=0 WHERE id=? AND project_id=?`, id, pid); err != nil {
+		return nil, err
+	}
 	if s.Status == "ended" || s.Status == "errored" {
 		return map[string]any{"stream": s, "noop": true}, nil
 	}
 
+	a.stopRelays(id)
 	a.runnersMu.Lock()
 	runner := a.runners[id]
 	delete(a.runners, id)
@@ -255,6 +286,12 @@ func (a *App) toolStop(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 // ─── streams_delete ───────────────────────────────────────────────
 
 func (a *App) toolDelete(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
+	if a.closing || a.standby {
+		return nil, errors.New("streaming handoff in progress")
+	}
+
 	pid, err := resolveProjectFromArgs(args)
 	if err != nil {
 		return nil, err
@@ -275,6 +312,10 @@ func (a *App) toolDelete(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	// Stop the runner if any. Short grace on purpose: everything the
 	// long grace protects (the mp4's moov rewrite) is about to be
 	// deleted anyway.
+	if _, err = ctx.AppDB().Exec(`UPDATE streams SET desired_running=0 WHERE id=? AND project_id=?`, id, pid); err != nil {
+		return nil, err
+	}
+	a.stopRelays(id)
 	a.runnersMu.Lock()
 	runner := a.runners[id]
 	delete(a.runners, id)
@@ -318,6 +359,12 @@ func (a *App) toolDelete(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 // stream to `idle` and spawned ffmpeg for it — bypassing the
 // max_concurrent_streams cap streams_create enforces.
 func (a *App) toolRotateKey(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
+	if a.closing || a.standby {
+		return nil, errors.New("streaming handoff in progress")
+	}
+
 	pid, err := resolveProjectFromArgs(args)
 	if err != nil {
 		return nil, err
@@ -348,6 +395,7 @@ func (a *App) toolRotateKey(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	// Kill any active session for this stream — the new key invalidates
 	// the URL the publisher is using. Full grace: the old session's
 	// recording still has to be flushed.
+	a.stopRelays(id)
 	a.runnersMu.Lock()
 	runner := a.runners[id]
 	delete(a.runners, id)
@@ -382,7 +430,7 @@ func (a *App) toolRotateKey(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	// honest end state is a terminal row that claims no port.
 	abandon := func(cause error) {
 		if _, err := ctx.AppDB().Exec(
-			`UPDATE streams SET status='errored', ingest_port = NULL, ended_at = ?, error = ?
+			`UPDATE streams SET status='errored', desired_running=0, ingest_port = NULL, ended_at = ?, error = ?
 			 WHERE id = ? AND project_id = ?`,
 			nowStamp(), "key rotation failed: "+cause.Error(), id, pid); err != nil {
 			ctx.Logger().Warn("rotate: abandon", "id", id, "err", err)
@@ -444,14 +492,16 @@ func (a *App) toolRotateKey(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, fmt.Errorf("prepare session dir: %w", err)
 	}
 	newRunner, err := a.runnerFactory(runnerOpts{
-		streamID:    id,
-		port:        port,
-		ffmpegBin:   a.ffmpegPath(ctx),
-		dataDir:     sessionDir,
-		streamKey:   newKey,
-		hlsTime:     a.hlsSegmentSeconds(ctx),
-		hlsWindow:   a.hlsWindowSegments(ctx),
-		record:      s.Record,
+		owner:      a.owner,
+		streamID:   id,
+		port:       port,
+		ffmpegBin:  a.ffmpegPath(ctx),
+		dataDir:    sessionDir,
+		streamKey:  newKey,
+		hlsTime:    a.hlsSegmentSeconds(ctx),
+		hlsWindow:  a.hlsWindowSegments(ctx),
+		record:     s.Record,
+		continuous: s.Continuous, retentionMinutes: s.LiveRetentionMinutes,
 		startNumber: startNumber,
 	})
 	if err != nil {
@@ -652,6 +702,11 @@ func (a *App) toolGetMetrics(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 		out["dropped_frames"] = m.DroppedFrames
 		out["uptime_seconds"] = m.UptimeSeconds
 	}
+	dests, err := listDestinations(ctx, pid, id)
+	if err != nil {
+		return nil, err
+	}
+	out["destinations"] = dests
 	return out, nil
 }
 
@@ -751,7 +806,7 @@ const streamColumns = `id, project_id, name,
 		COALESCE(resolution,''), dropped_frames,
 		current_viewers, peak_viewers, total_viewer_seconds,
 		created_at, COALESCE(started_at,''), COALESCE(ended_at,''),
-		COALESCE(pruned_at,''), COALESCE(error,'')`
+		COALESCE(pruned_at,''), COALESCE(error,''),continuous,desired_running,live_retention_minutes`
 
 // rowScanner is satisfied by both *sql.Row and *sql.Rows.
 type rowScanner interface{ Scan(dest ...any) error }
@@ -771,7 +826,7 @@ func scanStream(row rowScanner) (*Stream, error) {
 		&s.Resolution, &s.DroppedFrames,
 		&s.CurrentViewers, &s.PeakViewers, &s.TotalViewerSeconds,
 		&s.CreatedAt, &s.StartedAt, &s.EndedAt,
-		&s.PrunedAt, &s.Error,
+		&s.PrunedAt, &s.Error, &s.Continuous, &s.DesiredRunning, &s.LiveRetentionMinutes,
 	); err != nil {
 		return nil, err
 	}
