@@ -470,6 +470,37 @@ filters are RFC3339. For example, callers identify accounts older than two
 calendar months by calculating that boundary and passing it as
 `created_before`.
 
+Since 0.19.0, `metadata_key` lists accounts that have that top-level metadata
+key, and `metadata_key` + `metadata_value` (string, number or boolean) only
+those where it equals the value, e.g. which account owns a chosen name. It
+filters with `json_extract` on the project's accounts (no index).
+
+### Account metadata (0.19.0)
+
+`saas_account_metadata_set {account_id, metadata}` merges top-level keys into
+an existing account's metadata, on any plan and in any status. It is for what
+a customer chooses after signup (a name, a region, a display name).
+
+- A `null` value removes the key. An object value replaces that key whole;
+  nested objects are not merged.
+- Refused keys: those SaaS writes (`checkout_id`, `subscription_id`,
+  `checkout_status`, trial, past-due and cancel state, `provisioning`,
+  `included_usage_state`, plan change keys, `connections`, `addons`) and the
+  first segment of any path a plan's or add-on's actions store results to.
+  `saas_checkout_create` drops the same keys from its `metadata`.
+- At most 16 KB of JSON per call. Keys can't contain quotes or backslashes.
+- The merge is one SQL `UPDATE` (`json_set` / `json_remove`), so keys SaaS
+  writes at the same time are kept. An action that read the account before
+  this call and stores its result afterwards can still write the whole
+  metadata back; avoid setting keys while the account is provisioning.
+- Nothing makes a value unique across accounts: reserve it elsewhere first
+  (e.g. create the mailbox), then store it here.
+- Returns `{account, set, unset}` and emits `saas.account.metadata_changed
+  {account_id, set, unset}`. Requires `saas.admin`.
+
+Account metadata is returned by `saas_account_get` and `saas_account_list`;
+don't store secrets in it.
+
 Billing remains authoritative. SaaS already consumes Billing invoice lifecycle
 events; on a linked invoice event it calls `billing.invoices_get` and replaces
 only its local query projection for that invoice and its payments. Listing is
