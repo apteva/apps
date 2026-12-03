@@ -91,6 +91,7 @@ test("overview shows totals, attention and database cards", async () => {
   expect(text).toContain("The last backup failed: disk full");
   expect(text).toContain("1 slow query in the last day read every record");
   expect(text).toContain("leads");
+  expect(host.querySelectorAll("tbody tr").length).toBe(2);
   expect(calls.filter((c) => c.op === "collection_stats").map((c) => c.args.database).sort()).toEqual(["crm", "logs"]);
 });
 
@@ -106,8 +107,11 @@ test("data tab lists collections with counts and shows records", async () => {
 test("indexes view suggests the scanned filter", async () => {
   await mount();
   await click("Data");
-  const calls_ = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("calls"));
-  await act(async () => (calls_ as unknown as HTMLButtonElement).click());
+  const select = host.querySelector('select[aria-label="Collection"]') as unknown as HTMLSelectElement;
+  await act(async () => {
+    select.value = "calls";
+    select.dispatchEvent(new window.Event("change", { bubbles: true }) as unknown as Event);
+  });
   await settle();
   await click("Indexes");
   expect(host.textContent).toContain("lead_id eq");

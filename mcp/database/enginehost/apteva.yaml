@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: database-engine
 display_name: Database Engine
-version: 0.22.0
+version: 0.22.1
 description: Private engine component of Database. Holds the databases its parent Database places in it; placement is managed by Server owned components.
 scopes: [project, global]
 provides:

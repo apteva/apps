@@ -26,17 +26,18 @@ function PlanTag({ e }: { e: SlowEntry }) {
   if (e.failed) return <Tag kind="error">failed</Tag>;
   if (e.forwarded) return <Tag>engine</Tag>;
   if (!e.plan) return <Tag>no plan</Tag>;
+  if (!e.where?.length && !e.plan.indexed) return <Tag title="No filter: every record is read by design">all records</Tag>;
   if (e.plan.indexed) return <Tag kind="indexed" title={e.plan.steps?.join("\n")}>{e.plan.index ? `index ${e.plan.index}` : "indexed"}</Tag>;
   return <Tag kind="scan" title={e.plan.steps?.join("\n")}>full scan</Tag>;
 }
 
-export function PerformanceTab({ databases, go }: { databases: Database[]; go: (n: Nav) => void }) {
+export function PerformanceTab({ databases, database, go }: { databases: Database[]; database?: string; go: (n: Nav) => void }) {
   const api = useApi();
   const slow = useLoad(() => api.call<SlowList>("slow_queries_list", { limit: 300 }), [api]);
   const [tick, setTick] = useState(0);
   const stats = useAllStats(api, databases, tick);
   const [order, setOrder] = useState<Order>("newest");
-  const [dbFilter, setDbFilter] = useState("");
+  const [dbFilter, setDbFilter] = useState(database || "");
   const [scansOnly, setScansOnly] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [error, setError] = useState("");
@@ -44,10 +45,10 @@ export function PerformanceTab({ databases, go }: { databases: Database[]; go: (
 
   const entries = slow.data?.entries || [];
   const shown = useMemo(() => {
-    const list = entries.filter((e) => (!dbFilter || e.database === dbFilter) && (!scansOnly || (e.plan && !e.plan.indexed)));
+    const list = entries.filter((e) => (!dbFilter || e.database === dbFilter) && (!scansOnly || (e.plan && !e.plan.indexed && !!e.where?.length)));
     return order === "slowest" ? [...list].sort((a, b) => b.totalMs - a.totalMs) : list;
   }, [entries, dbFilter, scansOnly, order]);
-  const scans = entries.filter((e) => e.plan && !e.plan.indexed).length;
+  const scans = entries.filter((e) => e.plan && !e.plan.indexed && e.where?.length).length;
   const slowest = entries.reduce((m, e) => Math.max(m, e.totalMs), 0);
   const waited = entries.filter((e) => e.waitMs > e.totalMs / 2).length;
 

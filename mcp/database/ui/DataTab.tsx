@@ -1,13 +1,14 @@
 // Data tab: a rail of databases and their collections, and for the chosen
 // collection four views: Records, Query, Indexes and Schema.
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import type { DataView, Nav } from "./DatabasePanel";
 import { CreateCollectionDialog } from "./CreateDialogs";
 import { IndexesView } from "./IndexesView";
-import { fmtBytes, fmtCount, plural, useApi, useLoad } from "./lib";
+import { DatabaseBar } from "./DatabaseBar";
+import { fmtCount, plural, useApi, useLoad } from "./lib";
 import type { Collection, Database, DatabaseStats } from "./lib";
-import { Button, CONTROL, Empty, Notice, Segmented, Tag } from "./parts";
+import { Button, CONTROL_INLINE, Empty, Notice, Segmented, Tag } from "./parts";
 import { QueryView } from "./QueryView";
 import { RecordsView } from "./RecordsView";
 import { SchemaView } from "./SchemaView";
@@ -30,7 +31,6 @@ export function DataTab({ databases, loading, nav, go, onCreateDatabase, onDatab
   const api = useApi();
   const database = nav.database && databases.some((d) => d.name === nav.database) ? nav.database : databases[0]?.name || "";
   const db = databases.find((d) => d.name === database);
-  const [filter, setFilter] = useState("");
   const [creating, setCreating] = useState(false);
 
   const collections = useLoad(
@@ -51,9 +51,7 @@ export function DataTab({ databases, loading, nav, go, onCreateDatabase, onDatab
     return out;
   }, [stats.data]);
 
-  useEffect(() => { setFilter(""); }, [database]);
-
-  const visible = list.filter((c) => !filter || c.name.includes(filter.toLowerCase()));
+  const sorted = useMemo(() => [...list].sort((a, b) => a.name.localeCompare(b.name)), [list]);
   const reloadSchema = () => { collections.reload(); stats.reload(); };
 
   if (!loading && databases.length === 0) {
@@ -70,51 +68,34 @@ export function DataTab({ databases, loading, nav, go, onCreateDatabase, onDatab
   }
 
   return (
-    <div className="flex-1 min-h-0 flex">
-      <aside className="w-64 shrink-0 border-r border-border flex flex-col min-h-0 bg-bg-card">
-        <div className="p-3 border-b border-border space-y-2">
-          <select className={CONTROL} value={database} onChange={(e) => go({ ...nav, tab: "data", database: e.target.value, collection: undefined })} aria-label="Database">
-            {databases.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)}
+    <div className="flex-1 min-h-0 flex flex-col">
+      <DatabaseBar databases={databases} value={database} onChange={(name) => go({ ...nav, tab: "data", database: name, collection: undefined })} bytes={stats.data?.bytes}>
+        <label className="inline-flex items-center gap-2 text-sm">
+          <span className="text-text-dim">Collection</span>
+          <select
+            className={`${CONTROL_INLINE} font-mono text-sm`}
+            value={collection}
+            onChange={(e) => go({ ...nav, tab: "data", database, collection: e.target.value })}
+            aria-label="Collection"
+            disabled={list.length === 0}
+            style={{ minWidth: 240 }}
+          >
+            {list.length === 0 && <option value="">{collections.loading ? "Loading..." : "No collections"}</option>}
+            {sorted.map((c) => (
+              <option key={c.name} value={c.name}>{c.name}{counts[c.name] !== undefined ? `  (${counts[c.name]})` : ""}{c.computedCollection ? "  · computed" : ""}</option>
+            ))}
           </select>
-          {db && (
-            <div className="flex items-center gap-1.5 flex-wrap text-xs text-text-dim">
-              <Tag kind={db.adapter === "aptevadb" ? "aptevadb" : undefined}>{db.adapter}</Tag>
-              {db.engine && <Tag>{db.engine}</Tag>}
-              {db.moving && <Tag kind="moving">moving</Tag>}
-              <span className="ml-auto tabular-nums">{fmtBytes(stats.data?.bytes)}</span>
-            </div>
-          )}
-          <input className={CONTROL} value={filter} onChange={(e) => setFilter(e.target.value)} placeholder={`Filter ${list.length} collections`} aria-label="Filter collections" />
-        </div>
-        <div className="flex-1 min-h-0 overflow-y-auto p-2">
-          {collections.loading && !collections.data && <Empty>Loading...</Empty>}
-          {collections.error && <Notice kind="error">{collections.error}</Notice>}
-          {visible.map((c) => (
-            <button
-              key={c.name}
-              type="button"
-              onClick={() => go({ ...nav, tab: "data", database, collection: c.name })}
-              className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-left text-sm ${c.name === collection ? "bg-bg-hover text-text" : "text-text-dim hover:bg-bg-hover hover:text-text"}`}
-              title={c.name}
-            >
-              <span className="flex-1 min-w-0 truncate font-mono text-xs">{c.name}</span>
-              {c.computedCollection ? <Tag>computed</Tag> : null}
-              <span className="text-xs tabular-nums text-text-dim">{counts[c.name] ?? ""}</span>
-            </button>
-          ))}
-          {!collections.loading && list.length > 0 && visible.length === 0 && <Empty>No collection matches.</Empty>}
-          {!collections.loading && list.length === 0 && database && <Empty>No collections yet.</Empty>}
-        </div>
-        <div className="p-3 border-t border-border">
-          <Button onClick={() => setCreating(true)} disabled={!database}>New collection</Button>
-        </div>
-      </aside>
+        </label>
+        <span className="text-xs text-text-dim">{list.length ? plural(list.length, "collection") : ""}</span>
+        <div className="ml-auto"><Button onClick={() => setCreating(true)} disabled={!database}>New collection</Button></div>
+      </DatabaseBar>
+      {collections.error && <div className="px-5 pt-3"><Notice kind="error">{collections.error}</Notice></div>}
 
       <section className="flex-1 min-w-0 min-h-0 flex flex-col">
         {!selected ? (
           <div className="p-5">
             <Empty>
-              {database ? (
+              {collections.loading && !collections.data ? "Loading..." : database ? (
                 <div className="space-y-3">
                   <p>{database} has no collections yet.</p>
                   <Button kind="primary" onClick={() => setCreating(true)}>New collection</Button>

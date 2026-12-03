@@ -76,7 +76,7 @@ export default function DatabasePanel({ projectId, installId }: NativePanelProps
         <main className="flex-1 min-h-0 overflow-hidden flex flex-col">
           {nav.tab === "overview" && <Scroll><OverviewTab databases={list} loading={databases.loading} backups={backups.data} go={go} onCreate={() => setCreating(true)} /></Scroll>}
           {nav.tab === "data" && <DataTab databases={list} loading={databases.loading} nav={nav} go={go} onCreateDatabase={() => setCreating(true)} onDatabasesChanged={databases.reload} />}
-          {nav.tab === "performance" && <Scroll><PerformanceTab databases={list} go={go} /></Scroll>}
+          {nav.tab === "performance" && <Scroll><PerformanceTab databases={list} database={nav.database} go={go} /></Scroll>}
           {nav.tab === "backups" && <Scroll><BackupsTab onChanged={backups.reload} /></Scroll>}
           {nav.tab === "settings" && <Scroll><SettingsTab databases={list} nav={nav} go={go} onDatabasesChanged={databases.reload} /></Scroll>}
         </main>

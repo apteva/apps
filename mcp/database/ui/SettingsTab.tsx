@@ -6,7 +6,8 @@ import { useEffect, useState } from "react";
 import type { Nav } from "./DatabasePanel";
 import { fmtBytes, fmtMs, fmtAgo, useApi, useLoad } from "./lib";
 import type { Database, EngineList, Settings } from "./lib";
-import { Bar, Button, Card, ConfirmDialog, CONTROL, CONTROL_INLINE, Empty, Field, Notice, Rows, Tag } from "./parts";
+import { DatabaseBar } from "./DatabaseBar";
+import { Bar, Button, Card, ConfirmDialog, CONTROL, Empty, Field, Notice, Rows, Tag } from "./parts";
 
 export function SettingsTab({ databases, nav, go, onDatabasesChanged }: {
   databases: Database[];
@@ -29,17 +30,13 @@ export function SettingsTab({ databases, nav, go, onDatabasesChanged }: {
   }, [moving, engines.reload, onDatabasesChanged]);
 
   return (
+    <div>
+    {databases.length > 0 && <DatabaseBar databases={databases} value={database} onChange={(name) => go({ ...nav, tab: "settings", database: name })} />}
     <div className="p-5 space-y-4">
       <div className="flex flex-wrap gap-4 items-start">
         <div className="flex-1 min-w-0 space-y-4" style={{ minWidth: 320 }}>
-          <Card title="Database settings">
+          <Card title={db ? <span>Settings for <span className="font-mono">{db.name}</span></span> : "Database settings"}>
             {settings.error && <Notice kind="error">{settings.error}</Notice>}
-            <div className="flex items-center gap-3 mb-4">
-              <span className="text-sm text-text-dim">Database</span>
-              <select className={CONTROL_INLINE} value={database} onChange={(e) => go({ ...nav, tab: "settings", database: e.target.value })} aria-label="Database">
-                {databases.map((d) => <option key={d.id} value={d.name}>{d.name}</option>)}
-              </select>
-            </div>
             {!db ? <Empty>No databases yet.</Empty> : (
               <DatabaseSettings key={db.name} db={db} engines={engines.data} onChanged={() => { engines.reload(); onDatabasesChanged(); }} onDropped={() => { onDatabasesChanged(); go({ tab: "settings" }); }} />
             )}
@@ -73,6 +70,7 @@ export function SettingsTab({ databases, nav, go, onDatabasesChanged }: {
           )}
         </div>
       </div>
+    </div>
     </div>
   );
 }
@@ -196,11 +194,10 @@ function EnginesCard({ data, error, loading }: { data: EngineList | null; error:
               <div className="flex items-center gap-2 text-sm">
                 <span className="font-medium">{e.name === "local" ? "This app" : e.name}</span>
                 {e.version && <span className="text-xs text-text-dim">{e.version}</span>}
-                {!e.available && <Tag kind="error">unreachable</Tag>}
-                <span className="ml-auto text-xs text-text-dim tabular-nums">{e.databases.length} databases · {fmtBytes(e.bytes)}</span>
+                {!e.available && <Tag title={e.error}>not running</Tag>}
+                <span className="ml-auto text-xs text-text-dim tabular-nums">{e.available ? `${e.databases.length} databases · ${fmtBytes(e.bytes)}` : "declared, not running"}</span>
               </div>
-              <div className="mt-2"><Bar value={e.bytes / total} /></div>
-              {e.error && <div className="text-xs text-red mt-1">{e.error}</div>}
+              {e.available && <div className="mt-2"><Bar value={e.bytes / total} /></div>}
             </li>
           ))}
         </ul>

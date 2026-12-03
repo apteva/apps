@@ -1,4 +1,4 @@
-// Loads collection_stats for every database, a few at a time. Results are
+// Loads collection_stats for every database, one at a time. Results are
 // cached by the app for 30 s, so tabs can call this freely.
 
 import { useEffect, useState } from "react";
@@ -28,7 +28,10 @@ export function useAllStats(api: Api, databases: Database[], tick = 0): AllStats
         }
       }
     };
-    void Promise.all([worker(), worker(), worker()]);
+    // One database at a time: each already counts 4 collections in parallel,
+    // and AptevaDB admits only a few queries at once, so more would queue the
+    // counts past their budget.
+    void worker();
     return () => { cancelled = true; };
   }, [api, names, tick]);
   return state;
