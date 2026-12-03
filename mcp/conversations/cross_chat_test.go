@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
 )
 
 func mkOwnedConversation(t *testing.T, app *App, agentID, owner int64, title, audience string) *Conversation {

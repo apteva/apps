@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.43.2 — 2026-12-03
+
+- **No leftover live text after main's reply.** In an agent's first chat, which its main thread answers, a long reply could stay on screen twice: the saved reply, and above it the live text cut off mid-sentence. Main's final `conversations_send` reached the app before Core's last stream events for the same call, settled the response, and the late events were then dropped, so the live text never caught up or closed; every reconnect and heartbeat sent it again for up to five minutes. The saved message now ends its own live text: the chat gets the saved text and a closing frame, and nothing is left for later snapshots.
+- **Tier-3 scenario 39** asks main for long replies and checks what a browser keeps: every live text ends on a saved message and closes, and a fresh connection carries no live text.
+
 ## 0.43.1 — 2026-12-02
 
 - **Main reads like the chat it answers.** An agent's first chat runs on its main thread, and until now main could only read other agents' chats that the whole project can open, so the chat people use first with an agent could not reach their other chats. Main now follows the same rule as every other chat: it reads, and leaves notes in, another chat when everyone who can open the chat it answers can open that one too. Main with no chat of its own still reads only project-wide chats, and workers still read none.

@@ -682,7 +682,11 @@ func (a *App) toolSend(ctx context.Context, app *sdk.AppCtx, args map[string]any
 	if err != nil {
 		return nil, err
 	}
-	// The durable reply supersedes any pending thinking bubble.
+	// The durable reply supersedes this call's live text and any pending
+	// thinking bubble.
+	if msg != nil {
+		a.streamer.completeStream(conv.ID, from.AgentID, from.ThreadID, from.ToolCallID, msg.Content)
+	}
 	a.streamer.settleAck(conv.ID, from.AgentID)
 	if phase == "final" || blocking {
 		a.streamer.finishResponse(conv.ID, from.AgentID)

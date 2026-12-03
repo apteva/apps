@@ -1,0 +1,27 @@
+name: conversations-main-reply-live-text-settles
+description: |
+  In the agent's main chat, long replies stream live and then land as saved
+  messages. Every live text must end on the saved reply's text and close,
+  and a fresh connection must carry no leftover live text. Prod regression
+  2026-12-03: main's final send settled the response before Core's last
+  stream events arrived, so the cut-off live text stayed above the saved
+  reply and snapshots re-sent it for minutes. main_stream_race_test.go
+  replays the exact event order.
+timeout: 12m
+max_iterations: 80
+setup:
+  app:
+    path: .
+  agents: 1
+  driver: ["go", "-C", "..", "test", "-tags=scenario", "-run", "^TestScenario_MainReplyLiveTextSettles$", "-v", "-count=1", "-timeout=11m", "."]
+directive: |
+  You are a helpful assistant for a small services business. You answer the
+  operator in chat. All data here is isolated test data.
+budget:
+  total_tokens: 600000
+trajectory_assert:
+  - tool_called_with:
+      tool: conversations_send
+      args:
+        phase: final
+      min_count: 3

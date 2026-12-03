@@ -571,6 +571,41 @@ func (s *streamer) onToolEnd(agentID int64, threadID, conversationID, dataJSON s
 	})
 }
 
+// completeStream ends the live text of the tool call whose durable message
+// just landed in chat. The saved text is final: the bubble shows it and
+// closes even when the call's own telemetry (last chunks, tool.call,
+// tool.result) arrives after the send settled main's response, which drops
+// it, or never arrives. Without this the cut-off text stayed beside the
+// saved reply and every snapshot re-sent it until the buffer was pruned.
+func (s *streamer) completeStream(chat string, agentID int64, threadID, callID, text string) {
+	if s == nil || callID == "" {
+		return
+	}
+	key := streamCallKey(agentID, threadID, callID)
+	s.mu.Lock()
+	st := s.buffers[key]
+	if st == nil || st.conversationID != chat {
+		s.mu.Unlock()
+		return
+	}
+	last := s.lastEmit[key]
+	runID, createdAt, after := st.runID, st.createdAt, st.afterMessageID
+	delete(s.touched, key)
+	delete(s.buffers, key)
+	delete(s.lastEmit, key)
+	s.mu.Unlock()
+	if last != "" && text != "" && last != text {
+		s.publish(StreamFrame{
+			Type: "stream", ConversationID: chat, AgentID: agentID, ThreadID: threadID,
+			CallID: callID, RunID: runID, Text: text, CreatedAt: createdAt, AfterMessageID: after,
+		})
+	}
+	s.publish(StreamFrame{
+		Type: "stream", ConversationID: chat, AgentID: agentID, ThreadID: threadID,
+		CallID: callID, RunID: runID, Done: true, CreatedAt: time.Now(),
+	})
+}
+
 // ─── Stage-1 phase frames (fallback + instant feedback) ──────────────
 
 // emitAck publishes the acknowledgement bubble shown between "user

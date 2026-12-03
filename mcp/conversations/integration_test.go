@@ -342,9 +342,9 @@ func TestSidecar_PersistedConversationThreadCannotCrossOrManageGlobally(t *testi
 	}
 	threadID := conversationThreadID(ownedID)
 	for tool, args := range map[string]map[string]any{
-		"send":    {"conversation_id": targetID, "text": "escape"},
-		"alert":   {"conversation_id": targetID, "text": "escape", "severity": "error"},
-		"report":  {"conversation_id": targetID, "title": "Escape", "summary": "Wrong conversation"},
+		"send":   {"conversation_id": targetID, "text": "escape"},
+		"alert":  {"conversation_id": targetID, "text": "escape", "severity": "error"},
+		"report": {"conversation_id": targetID, "title": "Escape", "summary": "Wrong conversation"},
 	} {
 		msg := mcpErrAsThread(t, sc, tool, args, 41, threadID)
 		if !strings.Contains(msg, "belongs to conversation "+ownedID) {

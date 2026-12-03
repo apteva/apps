@@ -17,7 +17,7 @@ type voiceRuntimePlatform struct {
 	*recordingPlatform
 	sdk.RuntimeClient
 	providers []sdk.RuntimeRealtimeProvider
-	err error
+	err       error
 }
 
 func (p *voiceRuntimePlatform) ListRuntimeRealtimeProviders(projectID string) ([]sdk.RuntimeRealtimeProvider, error) {
