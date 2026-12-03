@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: saas
 display_name: SaaS
-version: 0.20.0
+version: 0.21.0
 description: |
   Shared SaaS access control for Apteva apps. SaaS packages installed
   apps into sellable plans, creates customer accounts backed by Auth
@@ -122,6 +122,11 @@ description: |
   plans, price, add-on and account counts) and makes saas_plan_list short by
   default, with catalog_product_id, limit/offset and detail=true for full
   plans.
+  v0.21.0 rebuilds the SaaS page: Overview (revenue, account counts, what
+  needs attention, products), Products (plans with access, limits, included
+  usage and fulfillment), Accounts (searchable table and an account page
+  with usage, charges, wallet, add-ons, API keys, metadata and history) and
+  Activity. Adds saas_activity_list and a q search on saas_account_list.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/saas
@@ -281,6 +286,9 @@ provides:
       description: An account's usage went past an allowance for the first time this period; rule is the add-on's pay, ask or pause.
       payload: {account_id: string, source_app: string, meter: string, unit: string, included: integer, period_start: string, resets_at: string, priced: boolean, addon_key: string, rule: string}
   mcp_tools:
+    - name: saas_activity_list
+      description: What happened in this SaaS, newest first - events, fulfillment runs, checkouts and plan changes - filtered by account, kind or failures only.
+      requires: saas.read
     - name: saas_product_list
       description: List SaaS products (Catalog products) with their plans in short form, price, add-on count, and account counts by status.
       requires: saas.read
