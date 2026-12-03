@@ -225,7 +225,7 @@ func (a *App) dueCandidates(db *sql.DB, pid string, settings Settings, loc *time
 			out = append(out, dueCandidate{topic: f.topic, ref: id, due: at, payload: map[string]any{
 				"id": id, "revision": revision, "brand_id": brandID, "brand": brandName,
 				"title": d.Title, "format": d.Format, "status": d.Status, "approval": d.Approval,
-				"owner": d.Owner, "date_field": f.field, "due_at": at.UTC().Format(time.RFC3339),
+				"owner": d.Owner, "tags": tagList(d.Tags), "tags_text": tagsText(d.Tags), "date_field": f.field, "due_at": at.UTC().Format(time.RFC3339),
 			}})
 		}
 	}
@@ -270,8 +270,27 @@ func (a *App) dueCandidates(db *sql.DB, pid string, settings Settings, loc *time
 		out = append(out, dueCandidate{topic: "release.due", ref: id, due: at, payload: map[string]any{
 			"id": id, "item_id": itemID, "revision": revision, "brand_id": brandID, "brand": brandName,
 			"title": parent.Title, "format": parent.Format, "channel": rd.Channel, "status": rd.Status, "url": rd.URL,
-			"approval": parent.Approval, "owner": parent.Owner, "due_at": at.UTC().Format(time.RFC3339),
+			"approval": parent.Approval, "owner": parent.Owner, "tags": tagList(parent.Tags), "tags_text": tagsText(parent.Tags), "due_at": at.UTC().Format(time.RFC3339),
 		}})
 	}
 	return out, rows.Err()
+}
+
+// Tags go out as an empty array rather than null, so a contains filter never
+// meets a missing field.
+func tagList(tags []string) []string {
+	if tags == nil {
+		return []string{}
+	}
+	return tags
+}
+
+// Trigger conditions compare strings, so tags also go out as one string with
+// a comma on each side of every tag: contains ",launch," matches that tag
+// exactly and never a longer one such as "relaunch".
+func tagsText(tags []string) string {
+	if len(tags) == 0 {
+		return ""
+	}
+	return "," + strings.Join(tags, ",") + ","
 }

@@ -467,7 +467,7 @@ func (a *App) mediaRefresh(ctx *sdk.AppCtx, pid string, itemID int64) (any, erro
 			return nil, e
 		}
 		updated++
-		a.emitItem(ctx, "content.updated", saved)
+		a.emitItem(ctx, pid, "content.updated", saved)
 	}
 	for _, r := range releases {
 		list, changed, e := refresh(r.Media)
@@ -482,7 +482,7 @@ func (a *App) mediaRefresh(ctx *sdk.AppCtx, pid string, itemID int64) (any, erro
 			return nil, e
 		}
 		updated++
-		a.emitRelease(ctx, "release.refreshed", saved)
+		a.emitRelease(ctx, pid, "release.refreshed", saved)
 	}
 	return map[string]any{"item_id": itemID, "checked": checked, "missing": missing, "updated": updated}, nil
 }
@@ -576,6 +576,6 @@ func (a *App) convertAttachments(ctx *sdk.AppCtx, pid string, itemID int64) erro
 	if e != nil {
 		return e
 	}
-	a.emitItem(ctx, "content.updated", saved)
+	a.emitItem(ctx, pid, "content.updated", saved)
 	return nil
 }

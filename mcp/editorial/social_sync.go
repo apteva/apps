@@ -218,7 +218,7 @@ func (a *App) runSocialSync(runCtx context.Context, ctx *sdk.AppCtx) error {
 		saved, changed, syncErr := a.syncSocialRelease(ctx, r, post)
 		if syncErr == nil {
 			if changed {
-				a.emitRelease(ctx, "release.refreshed", saved)
+				a.emitRelease(ctx, ctx.CurrentProject(), "release.refreshed", saved)
 			}
 			syncErr = a.syncSocialParent(ctx, r.ItemID)
 		}

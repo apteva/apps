@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: editorial
 display_name: Editorial
-version: 0.8.5
+version: 0.9.0
 description: Standalone editorial calendar and content operations. Plan ideas, briefs, articles, videos, podcasts, campaigns and refreshes with owners, approvals and channel-specific releases. No other apps required.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/editorial
@@ -110,21 +110,114 @@ provides:
     - name: due_scanner
       schedule: "@every 5m"
   publishes:
-    - { name: content.due, description: "A content item reached its planned publication date." }
-    - { name: content.deadline, description: "A content item reached its editorial deadline." }
-    - { name: release.due, description: "A channel release reached its planned publication date." }
-    - { name: content.created, description: "A content item was created." }
-    - { name: content.published, description: "Every active release of a content item is published, so the item moved to published." }
-    - { name: content.updated, description: "Content fields changed, including planning dates and approval." }
-    - { name: content.archived, description: "A content item was archived and left every calendar." }
-    - { name: content.restored, description: "An archived content item was restored." }
-    - { name: release.created, description: "A channel release was planned for a content item." }
-    - { name: release.updated, description: "A channel release changed, including its planned date or link." }
-    - { name: release.refreshed, description: "Results were read from a linked Social or Campaigns record." }
-    - { name: settings.updated, description: "Brands, workflow statuses, formats or channels changed." }
+    # Every content.* event carries the same flat item fields and every
+    # release.* event the release fields plus its item's brand, format and
+    # tags, so a Processes trigger can filter on them without a lookup.
+    - name: content.created
+      description: "A content item was created. Filter on data.format, data.brand_id, data.status or data.tags_text; for example data.format eq social_post and data.brand_id eq my-cloud-mac."
+      payload: &item_payload
+        id: "integer: content item id"
+        revision: integer
+        brand_id: "string: brand id from settings; empty when unassigned"
+        brand: "string: brand name; empty when unassigned"
+        title: string
+        format: "string: idea, brief, article, video, podcast, social_post, newsletter, campaign, refresh (or a custom format from settings)"
+        status: "string: idea, brief, in_progress, review, ready, published (or a custom status from settings)"
+        approval: "string: not_required, pending, approved or changes_requested"
+        owner: string
+        reviewer: string
+        campaign: string
+        tags: "array of strings"
+        tags_text: "string: tags as \",a,b,\" for filters; contains \",launch,\" matches the tag launch"
+        has_media: "boolean: the item has a cover or other media"
+        planned_at: "string: YYYY-MM-DD or RFC3339; empty when undated"
+        deadline: "string: YYYY-MM-DD or RFC3339; empty when none"
+        archived: boolean
+    - name: content.updated
+      description: "Content fields changed, including status, planning dates, approval and media. Filter on data.format, data.brand_id, data.status or data.tags_text; for example data.format eq social_post and data.brand_id eq my-cloud-mac."
+      payload: *item_payload
+    - name: content.published
+      description: "Every active release of a content item is published, so the item moved to published. Filter on data.format, data.brand_id, data.status or data.tags_text; for example data.format eq social_post and data.brand_id eq my-cloud-mac."
+      payload: *item_payload
+    - name: content.archived
+      description: "A content item was archived and left every calendar. Filter on data.format, data.brand_id, data.status or data.tags_text; for example data.format eq social_post and data.brand_id eq my-cloud-mac."
+      payload: *item_payload
+    - name: content.restored
+      description: "An archived content item was restored. Filter on data.format, data.brand_id, data.status or data.tags_text; for example data.format eq social_post and data.brand_id eq my-cloud-mac."
+      payload: *item_payload
+    - name: content.due
+      description: "A content item reached its planned publication date (once per item and date). Filter on data.format, data.brand_id, data.status or data.tags_text; for example data.format eq social_post and data.brand_id eq my-cloud-mac."
+      payload: &due_payload
+        id: "integer: content item id"
+        revision: integer
+        brand_id: string
+        brand: string
+        title: string
+        format: string
+        status: string
+        approval: string
+        owner: string
+        tags: "array of strings"
+        tags_text: "string: tags as \",a,b,\" for filters; contains \",launch,\" matches the tag launch"
+        date_field: "string: planned_at or deadline"
+        due_at: "string: RFC3339 instant that was reached"
+    - name: content.deadline
+      description: "A content item reached its editorial deadline (once per item and date). Filter on data.format, data.brand_id, data.status or data.tags_text; for example data.format eq social_post and data.brand_id eq my-cloud-mac."
+      payload: *due_payload
+    - name: release.created
+      description: "A channel release was planned for a content item. Filter on data.channel, data.format, data.brand_id, data.status or data.tags_text; for example data.channel eq Facebook."
+      payload: &release_payload
+        id: "integer: release id"
+        item_id: "integer: the content item it belongs to"
+        revision: integer
+        channel: "string: Website, Newsletter, LinkedIn, Facebook ... (from settings)"
+        status: "string: planned, scheduled, published, failed or cancelled"
+        planned_at: "string: own date; empty when it follows the item's date"
+        published_at: string
+        url: string
+        app: "string: social or campaigns when linked; empty otherwise"
+        has_media: "boolean: the release has its own media"
+        archived: boolean
+        brand_id: "string: copied from the item"
+        brand: "string: copied from the item"
+        title: "string: copied from the item"
+        format: "string: copied from the item"
+        approval: "string: copied from the item"
+        owner: "string: copied from the item"
+        tags: "array of strings, copied from the item"
+        tags_text: "string: copied from the item, as \",a,b,\"; contains \",launch,\" matches the tag launch"
+    - name: release.updated
+      description: "A channel release changed, including its status, planned date or link. Filter on data.channel, data.format, data.brand_id, data.status or data.tags_text; for example data.channel eq Facebook."
+      payload: *release_payload
+    - name: release.refreshed
+      description: "Results were read from a linked Social or Campaigns record. Filter on data.channel, data.format, data.brand_id, data.status or data.tags_text; for example data.channel eq Facebook."
+      payload: *release_payload
+    - name: release.due
+      description: "A channel release reached its planned publication date (once per release and date). Filter on data.channel, data.format, data.brand_id, data.status or data.tags_text; for example data.channel eq Facebook."
+      payload:
+        id: "integer: release id"
+        item_id: integer
+        revision: integer
+        brand_id: string
+        brand: string
+        title: string
+        format: string
+        channel: string
+        status: string
+        url: string
+        approval: string
+        owner: string
+        tags: "array of strings"
+        tags_text: "string: tags as \",a,b,\" for filters; contains \",launch,\" matches the tag launch"
+        due_at: "string: RFC3339 instant that was reached"
+    - name: settings.updated
+      description: "Brands, workflow statuses, formats or channels changed."
+      payload:
+        revision: integer
+        brands: "integer: number of brands"
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: editorial/v0.8.5, entry: mcp/editorial }
+  source: { repo: github.com/apteva/apps, ref: editorial/v0.9.0, entry: mcp/editorial }
   port: 8080
   health_check: /health
 db:
