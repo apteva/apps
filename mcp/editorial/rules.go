@@ -236,9 +236,9 @@ func (a *App) settleItem(ctx *sdk.AppCtx, pid string, itemID int64) (Item, bool,
 	if e != nil {
 		return i, false, e
 	}
-	a.emitItem(ctx, "content.updated", saved)
+	a.emitItem(ctx, pid, "content.updated", saved)
 	if target == "published" {
-		a.emitItem(ctx, "content.published", saved)
+		a.emitItem(ctx, pid, "content.published", saved)
 	}
 	return saved, true, nil
 }
@@ -630,7 +630,7 @@ func (a *App) cleanup(ctx *sdk.AppCtx, pid string, apply bool) (cleanupReport, e
 		if e != nil {
 			return report, fmt.Errorf("release %d: %w", f.id, e)
 		}
-		a.emitRelease(ctx, "release.updated", r)
+		a.emitRelease(ctx, pid, "release.updated", r)
 	}
 	for _, id := range settle {
 		if _, _, e := a.settleItem(ctx, pid, id); e != nil {

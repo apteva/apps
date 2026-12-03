@@ -325,13 +325,40 @@ func checkQuery(op, method string, query url.Values, idFromPath bool) error {
 // something on a calendar announces itself. Emission is best-effort by design:
 // a dropped event leaves a widget stale until its next render, and must never
 // turn a committed write into a failed one.
-func (a *App) emitItem(ctx *sdk.AppCtx, topic string, i Item) {
-	ctx.Emit(topic, map[string]any{"id": i.ID, "revision": i.Revision, "brand_id": i.BrandID, "title": i.Title,
-		"status": i.Status, "approval": i.Approval, "planned_at": i.PlannedAt, "deadline": i.Deadline, "archived": i.Archived})
+func (a *App) emitItem(ctx *sdk.AppCtx, pid, topic string, i Item) {
+	ctx.Emit(topic, a.itemPayload(ctx, pid, i))
 }
-func (a *App) emitRelease(ctx *sdk.AppCtx, topic string, r Release) {
-	ctx.Emit(topic, map[string]any{"id": r.ID, "item_id": r.ItemID, "revision": r.Revision, "channel": r.Channel,
-		"status": r.Status, "planned_at": r.PlannedAt, "published_at": r.PublishedAt, "archived": r.Archived})
+func (a *App) emitRelease(ctx *sdk.AppCtx, pid, topic string, r Release) {
+	ctx.Emit(topic, a.releasePayload(ctx, pid, r))
+}
+
+// Triggers filter on what a post is (brand, format, status, tags), so every
+// content and release event carries the same flat, documented fields as the
+// due events. Releases copy their post's fields: a trigger on "social posts
+// for My Cloud Mac" then works on release topics too. A failed lookup only
+// leaves the copied fields empty; it never blocks the write that was made.
+func (a *App) itemPayload(ctx *sdk.AppCtx, pid string, i Item) map[string]any {
+	brandID, brandName := i.BrandID, ""
+	if s, e := getSettings(ctx.AppDB(), pid); e == nil {
+		brandID, brandName = brandFields(s, i.BrandID)
+	}
+	return map[string]any{"id": i.ID, "revision": i.Revision, "brand_id": brandID, "brand": brandName,
+		"title": i.Title, "format": i.Format, "status": i.Status, "approval": i.Approval,
+		"owner": i.Owner, "reviewer": i.Reviewer, "campaign": i.Campaign, "tags": tagList(i.Tags), "tags_text": tagsText(i.Tags),
+		"has_media": len(i.Media) > 0, "planned_at": i.PlannedAt, "deadline": i.Deadline, "archived": i.Archived}
+}
+func (a *App) releasePayload(ctx *sdk.AppCtx, pid string, r Release) map[string]any {
+	out := map[string]any{"id": r.ID, "item_id": r.ItemID, "revision": r.Revision, "channel": r.Channel,
+		"status": r.Status, "planned_at": r.PlannedAt, "published_at": r.PublishedAt, "url": r.URL,
+		"app": r.App, "has_media": len(r.Media) > 0, "archived": r.Archived,
+		"brand_id": "", "brand": "", "title": "", "format": "", "approval": "", "owner": "", "tags": []string{}, "tags_text": ""}
+	if parent, e := readItem(ctx.AppDB(), pid, r.ItemID); e == nil {
+		p := a.itemPayload(ctx, pid, parent)
+		for _, k := range []string{"brand_id", "brand", "title", "format", "approval", "owner", "tags", "tags_text"} {
+			out[k] = p[k]
+		}
+	}
+	return out
 }
 
 // Archiving is what removes an item from every calendar, so it gets its own
@@ -437,7 +464,7 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 	case "releases_refresh":
 		result, e := a.refresh(ctx, number(args, "id"))
 		if r, ok := result.(Release); ok && e == nil {
-			a.emitRelease(ctx, "release.refreshed", r)
+			a.emitRelease(ctx, pid, "release.refreshed", r)
 		}
 		return result, e
 	}
@@ -454,7 +481,7 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 		if e != nil {
 			return nil, e
 		}
-		a.emitRelease(ctx, "release.updated", r)
+		a.emitRelease(ctx, pid, "release.updated", r)
 		return mergeReceipt(r, patch), nil
 	case "media_refresh":
 		if number(args, "item_id") <= 0 {
@@ -479,13 +506,13 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 		if e != nil {
 			return i, e
 		}
-		a.emitItem(ctx, "content.created", i)
+		a.emitItem(ctx, pid, "content.created", i)
 		for _, patch := range inline {
 			r, e := saveRelease(db, pid, 0, i.ID, 0, patch, false)
 			if e != nil {
 				return nil, fmt.Errorf("item %d was created but a release was not: %w", i.ID, e)
 			}
-			a.emitRelease(ctx, "release.created", r)
+			a.emitRelease(ctx, pid, "release.created", r)
 			i.Releases = append(i.Releases, r)
 		}
 		if len(inline) > 0 {
@@ -504,7 +531,7 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 			return nil, e
 		}
 		if changed {
-			a.emitRelease(ctx, "release.updated", r)
+			a.emitRelease(ctx, pid, "release.updated", r)
 		}
 		return a.afterReleaseWrite(ctx, pid, r)
 	case "cleanup":
@@ -530,14 +557,14 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 			if e != nil {
 				return i, e
 			}
-			a.emitItem(ctx, itemTopic(patch), i)
+			a.emitItem(ctx, pid, itemTopic(patch), i)
 			return withHints(presentedItem(db, pid, i))
 		}
 		r, e := saveRelease(db, pid, id, 0, revision, patch, false)
 		if e != nil {
 			return r, e
 		}
-		a.emitRelease(ctx, "release.updated", r)
+		a.emitRelease(ctx, pid, "release.updated", r)
 		return a.afterReleaseWrite(ctx, pid, r)
 	case "releases_create":
 		id := number(args, "item_id")
@@ -552,7 +579,7 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 		if e != nil {
 			return r, e
 		}
-		a.emitRelease(ctx, "release.created", r)
+		a.emitRelease(ctx, pid, "release.created", r)
 		return a.afterReleaseWrite(ctx, pid, r)
 	case "settings_update":
 		if e := prepareBrandLogos(ctx, pid, args); e != nil {
