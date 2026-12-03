@@ -46,7 +46,7 @@ test("the alert banner appears only when storage needs attention and opens stora
   let opened = 0;
   const api = async <T,>() => report as T;
   await act(async () => root.render(<StorageAlertBanner api={api} onOpen={() => opened++} />));
-  expect(container.textContent).toContain("Space is not returned to disk");
+  expect(container.textContent).toContain("Automatic conversion cannot run");
   const button = [...container.querySelectorAll("button")].find(b => b.textContent === "Open storage")!;
   await act(async () => { button.dispatchEvent(new browser.Event("click", { bubbles: true }) as any); });
   expect(opened).toBe(1);
@@ -60,4 +60,12 @@ test("storage reports unavailable metrics without inventing zero disk usage", as
   await act(async () => root.render(<StorageView api={api} />));
   expect(container.querySelector('[role="alert"]')?.textContent).toBe("storage health unavailable");
   expect(container.textContent).not.toContain("0 B");
+});
+test("a conversion that will run by itself is shown as status, not as an alert", async () => {
+  const pending = { ...report, alerts: [], conversion: { state: "pending", reason: "waits for 15 s without calls" } };
+  const api = async <T,>() => pending as T;
+  await act(async () => root.render(<StorageView api={api} />));
+  expect(container.textContent).toContain("Not yet converted");
+  expect(container.textContent).toContain("Converts automatically: waits for 15 s without calls");
+  expect(container.querySelector('[role="status"]')).toBeNull();
 });

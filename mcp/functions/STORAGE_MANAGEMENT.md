@@ -99,6 +99,33 @@ default batch/cadence, each retention phase can process at most 6.4 rows/second;
 actual throughput can be lower when the budget expires or the writer is busy.
 Monitor backlog and rehearse larger batches/budgets on staging before tuning.
 
+## Automatic conversion (1.29.0)
+
+A database still in mode `NONE` converts itself to `INCREMENTAL` once, from the
+cleanup loop, with one `VACUUM`. It runs only when all of these hold:
+
+- automatic conversion is on (`storage_conversion_seconds` install setting or
+  `APTEVA_FUNCTIONS_STORAGE_CONVERSION_SECONDS`, default 25, 0 turns it off);
+- the live data (pages that are not free) would copy within that limit at a
+  conservative 40 MiB/s;
+- free disk next to the database and in the temp directory covers a copy of
+  the live data each (twice when they share a filesystem), plus 256 MiB;
+- cleanup has caught up, so only kept rows are copied;
+- no call or build is running in any runtime sharing the file, and no new call
+  was recorded for twice the expected duration (at least 15 s).
+
+`VACUUM` holds the write lock while it copies. Calls that arrive meanwhile wait
+up to 30 s for the lock, which is why the default limit stays under it; a
+higher limit lets them fail. A conversion that runs over its limit is
+interrupted and rolled back by SQLite (the file is unchanged) and is retried
+after 6 hours. A successful one empties the free list, truncates the WAL and
+emits `storage.converted`.
+
+`GET /storage` reports `conversion` (`state`: `pending`, `converting` or
+`blocked`, with `reason`). The `conversion_required` alert appears only while
+the conversion is `blocked`; its message says why. Large databases that cannot
+convert within the limit can still use the manual procedure below.
+
 ## First upgrade: maintenance window required
 
 Migration `010_storage_retention.sql` adds the expiry flag and builds two partial
@@ -159,7 +186,7 @@ For every database file/installation separately:
    Retention/reclamation catches up gradually; a large backlog is not an instant
    compaction request. Keep the backup until the upgraded installation is stable.
 
-The app intentionally supplies no live conversion endpoint. Downgrading cannot
+There is no conversion endpoint; since 1.29.0 the conversion runs by itself when it is safe (see above). Downgrading cannot
 restore expired payloads; use the verified backup through the established
 restore procedure if rollback needs the old detail data. No file replacement
 should occur while any old process/SQLite connection still uses the database.
@@ -252,6 +279,8 @@ transaction rollback/cancellation, retained summaries and later-completing work,
 batch progress, actual incremental file shrinkage, cross-runtime active-work
 protection, writer contention, bounded project-scoped backlog and HTTP/MCP access.
 They are local checks, not a production load/latency guarantee.
+
+Local validation of 1.29.0 (2026-12-03): local install 558 (legacy NONE mode, 120 MB file, 15 MB live) converted by itself in a gap between its scheduled calls; the file shrank to 14 MB, quick_check ok, no rows lost. Conversion speed measured about 60 MiB/s on a laptop SSD; a 20 ms limit interrupts and rolls back cleanly.
 
 Release validation (2026-10-25): full Functions Go suite passed (116 s) with
 SDK v0.107.0, targeted storage race tests and `go vet` passed, and all 8 Functions

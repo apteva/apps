@@ -550,6 +550,9 @@ func (p *pool) retainInvocations() {
 	p.storageBacklog = work.Backlog
 	p.mu.Unlock()
 	p.recordStorageRun(work, err, policy)
+	if err == nil {
+		p.maybeConvertStorage(db, idle, time.Now())
+	}
 }
 
 // recordStorageRun keeps the last run's outcome, raises or clears the
@@ -645,6 +648,9 @@ type storageReport struct {
 	// CleanupLagSeconds is how far past its cutoff the oldest record still
 	// due for cleanup is (0 when nothing is overdue).
 	CleanupLagSeconds int64 `json:"cleanup_lag_seconds"`
+	// Conversion is the automatic switch of a legacy (auto_vacuum=none)
+	// database to incremental reclamation (1.29.0).
+	Conversion *storageConversion `json:"conversion,omitempty"`
 }
 
 // Physical file metrics are installation-wide; record age/backlog are project
@@ -792,7 +798,25 @@ func (p *pool) addStorageRuntimeStatus(report *storageReport) {
 	if a, ok := p.storageAlerts["cleanup_failing"]; ok {
 		report.Alerts = append(report.Alerts, a)
 	}
+	conversion := p.storageConversion
 	p.mu.Unlock()
+	if report.AutoVacuum == "none" {
+		if conversion.State == "" || conversion.State == "none" || conversion.State == "converted" {
+			conversion = storageConversion{State: "pending", Reason: "checked on the next cleanup run"}
+		}
+		report.Conversion = &conversion
+		// A conversion that will run on its own is not an alert; only one that
+		// cannot run is.
+		alerts := report.Alerts[:0]
+		for _, a := range report.Alerts {
+			if a.Code != "conversion_required" {
+				alerts = append(alerts, a)
+			} else if conversion.State == "blocked" {
+				alerts = append(alerts, storageAlert{"conversion_required", "Freed space is not returned to disk: automatic conversion " + conversion.Reason + "."})
+			}
+		}
+		report.Alerts = alerts
+	}
 	if report.LastWork.VacuumSkipped == "checkpoint_deferred" {
 		report.Alerts = append(report.Alerts, storageAlert{"checkpoint_deferred", "More than 8 MiB of WAL frames await checkpointing; physical shrinkage is deferred. Check reader/checkpoint pressure and plan maintenance if it persists."})
 	}

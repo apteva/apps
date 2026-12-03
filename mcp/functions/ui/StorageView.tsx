@@ -15,6 +15,7 @@ export interface StorageReport {
   alerts: { code: string; message: string }[];
   last_maintenance?: { details_expired?: number; summaries_deleted?: number; pages_reclaimed?: number; batches?: number; backlog?: boolean };
   last_maintenance_error?: string;
+  conversion?: { state: string; reason?: string; live_bytes?: number; last_attempt?: string; retry_after?: string };
 }
 
 // Loads the storage report now and every `everyMs` (default one minute).
@@ -41,7 +42,7 @@ const alertTitles: Record<string, string> = {
   cleanup_behind: "Cleanup is behind",
   cleanup_backlog: "Cleanup backlog",
   cleanup_failing: "Cleanup is failing",
-  conversion_required: "Space is not returned to disk",
+  conversion_required: "Automatic conversion cannot run",
   reclamation_disabled: "Space reclamation is off",
   reusable_space: "Reusable space waiting",
   large_wal: "Large WAL",
@@ -98,7 +99,11 @@ export function StorageView({ api }: { api: Api }) {
           {card("Database", bytes(report.database_bytes))}
           {card("WAL", bytes(report.wal_bytes))}
           {card("Reusable space", bytes(report.reusable_bytes))}
-          {card("Reclamation", report.auto_vacuum, report.auto_vacuum === "incremental" ? "Freed space returns to disk" : "Freed space is reused, the file does not shrink")}
+          {card("Reclamation", report.auto_vacuum === "none" ? "Not yet converted" : report.auto_vacuum,
+            report.auto_vacuum === "incremental" ? "Freed space returns to disk"
+              : report.conversion?.state === "converting" ? "Converting now"
+              : report.conversion?.state === "pending" ? `Converts automatically: ${report.conversion.reason || "on the next quiet moment"}`
+              : report.auto_vacuum === "none" ? "Freed space is reused, the file does not shrink" : "Freed space returns to disk")}
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="rounded border border-border p-3 space-y-1">

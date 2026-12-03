@@ -1,6 +1,8 @@
-# Functions 1.28.0
+# Functions 1.29.0
 
-**New in 1.28.0:** a redesigned panel. See [Panel (1.28.0)](#panel-1280).
+**New in 1.29.0:** legacy databases convert themselves so freed space returns to disk; see [STORAGE_MANAGEMENT.md](STORAGE_MANAGEMENT.md#automatic-conversion-129).
+
+**1.28.0:** a redesigned panel. See [Panel (1.28.0)](#panel-1280).
 
 **1.27.0:** invocation cleanup keeps up with busy installs, and retention is an install setting. See [Invocation history on busy installs (1.27.0)](#invocation-history-on-busy-installs-1270).
 

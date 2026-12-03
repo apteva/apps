@@ -106,6 +106,9 @@ type pool struct {
 	storageLastComplete                                      time.Time
 	storageAlerts                                            map[string]storageAlert
 	storageLastWork                                          storageWork
+	storageConversion                                        storageConversion
+	storageConversionRetry, storageQuietSince                time.Time
+	storageNewestCall                                        int64
 }
 type fnPool struct {
 	sem                 chan struct{}

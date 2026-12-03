@@ -2,8 +2,15 @@ schema: apteva-app/v1
 
 name: functions
 display_name: Functions
-version: 1.28.0
+version: 1.29.0
 description: |
+  v1.29.0 Databases created before 1.18.0 now convert themselves to
+  incremental reclamation, so freed space returns to disk without a planned
+  maintenance step. The conversion runs once, in a gap between calls,
+  once cleanup has caught up and when free disk covers a copy of the live
+  data; it is rolled back if it runs over storage_conversion_seconds (25 s by
+  default, under the 30 s calls wait for the database). The storage warning
+  only appears when the conversion cannot run, with the reason.
   v1.28.0 A redesigned panel. It opens on a searchable list of functions with
   their calls, errors, p95 time and last call over the last 24 hours, with
   Active, Disabled, Failing and Unused filters. Activity, Performance and
@@ -296,11 +303,15 @@ config_schema:
     type: number
     label: Storage warning (GiB)
     description: Raise the large_storage alert when the database and WAL exceed this size. 1-1024. Default 10.
+  - name: storage_conversion_seconds
+    type: number
+    label: Storage conversion limit (seconds)
+    description: Databases created before 1.18.0 are converted once, automatically, so freed space returns to disk. It runs only in a gap between calls (15 s, or twice its expected duration), once cleanup has caught up and with enough free disk, and is rolled back if it takes longer than this. Above 30 s, calls that arrive during it can fail. 0 turns it off. 0-1800. Default 25.
 runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: functions/v1.28.0
+    ref: functions/v1.29.0
     entry: mcp/functions
   port: 8080
   health_check: /health
