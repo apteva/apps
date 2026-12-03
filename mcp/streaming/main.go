@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -38,57 +39,20 @@ import (
 
 // ─── Embedded manifest ────────────────────────────────────────────
 //
-// Mirrored from apteva.yaml so the running binary is self-describing
-// for `streaming --help` etc. CRM keeps the same pattern; the two can
-// drift slightly (config_schema is on disk only) — manifest_test guards
-// the parts that matter.
-
-const manifestYAML = `schema: apteva-app/v1
-name: streaming
-display_name: Streaming
-version: 0.3.0
-description: |
-  Live ingest + HLS packaging for sibling Apteva apps. Fully
-  standalone: segments and recordings live on the sidecar's local
-  data dir.
-author: Apteva
-icon: /ui/icon.svg
-icon_style: monochrome
-scopes: [project, global]
-requires:
-  permissions:
-    - db.write.app
-    - net.egress
-provides:
-  http_routes:
-    - prefix: /
-  mcp_tools:
-    - { name: streams_create,        description: "Allocate a stream — returns ingest_url, playback_url, stream_key, playback_token." }
-    - { name: streams_get,           description: "Full state snapshot." }
-    - { name: streams_list,          description: "Filter by status, owner_app, owner_tag." }
-    - { name: streams_stop,          description: "Graceful stop; finalize recording; emit stream.ended." }
-    - { name: streams_delete,        description: "Tear down + delete segments + recording." }
-    - { name: streams_rotate_key,    description: "Generate new stream_key; optionally rotate playback_token + signing secret." }
-    - { name: streams_get_metrics,   description: "Lightweight metrics for the dashboard polling lane." }
-    - { name: streams_replay_url,    description: "Once status=ended, returns the replay URL." }
-    - { name: streams_signed_url,    description: "Expiring signed playback/replay URL, scoped to its kind." }
-    - { name: streams_set_url_policy, description: "Require expiring signed URLs for a stream." }
-    - { name: streams_load_test,     description: "Synthetic load generator — simulate N concurrent viewers." }
-runtime:
-  kind: source
-  source: { repo: github.com/apteva/apps, ref: main, entry: mcp/streaming }
-  port: 8080
-  health_check: /health
-db:
-  driver: sqlite
-  path: /data/streaming.db
-  migrations: migrations/
-upgrade_policy: auto-patch
-`
+//go:embed apteva.yaml
+var manifestYAML string
 
 // ─── App ──────────────────────────────────────────────────────────
 
 type App struct {
+	owner   *os.File
+	standby bool
+	// Serializes changes to stream intent, runner identity and relay ownership.
+	lifecycle    sync.Mutex
+	closing      bool
+	relays       map[int64]*relayJob
+	relayFactory relayAttempt
+
 	// Active runners — one per status=live (or pre-live idle) row.
 	// Mutex-guarded; the watchdog and tool handlers both touch it.
 	runners   map[int64]*streamRunner
@@ -168,8 +132,17 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		a.runnerFactory = newFFmpegRunner
 	}
 
-	if err := a.reconcileOrphans(ctx); err != nil {
-		return fmt.Errorf("reconcile: %w", err)
+	a.closing = false
+	a.standby = true
+	if err := a.acquireOwnership(ctx); err != nil {
+		return err
+	}
+	if !a.standby {
+		if err := a.restoreContinuous(ctx); err != nil {
+			a.owner.Close()
+			a.owner = nil
+			return err
+		}
 	}
 
 	ctx.Logger().Info("streaming mounted",
@@ -200,7 +173,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 // so what reaches this function is a hard kill — hence `errored`.
 func (a *App) reconcileOrphans(ctx *sdk.AppCtx) error {
 	rows, err := ctx.AppDB().Query(
-		`SELECT id, project_id FROM streams WHERE status IN ('live','idle')`)
+		`SELECT id, project_id FROM streams WHERE status IN ('live','idle') AND (continuous=0 OR desired_running=0)`)
 	if err != nil {
 		return err
 	}
@@ -235,6 +208,14 @@ func (a *App) reconcileOrphans(ctx *sdk.AppCtx) error {
 }
 
 func (a *App) OnUnmount(ctx *sdk.AppCtx) error {
+	a.lifecycle.Lock()
+	defer a.lifecycle.Unlock()
+	a.closing = true
+	if a.owner != nil {
+		defer func() { a.owner.Close(); a.owner = nil }()
+	}
+	a.stopRelays(0)
+
 	// Stop every active runner gracefully so recordings get finalized,
 	// then write that outcome to the DB.
 	//
@@ -287,6 +268,16 @@ func (a *App) OnUnmount(ctx *sdk.AppCtx) error {
 		// must not be recorded as a clean end just because shutdown is
 		// what finally noticed. classifyExit only returns nil for an
 		// exit we requested.
+		s, err := a.dbGet(ctx, pid, id)
+		if err != nil {
+			return err
+		}
+		if s != nil && s.Continuous && s.DesiredRunning {
+			if err := a.idleContinuous(ctx, s); err != nil {
+				return err
+			}
+			continue
+		}
 		opts := finalizeOpts{status: "ended"}
 		if err := stopErrs[id]; err != nil {
 			opts = finalizeOpts{status: "errored", errMsg: err.Error()}
@@ -346,17 +337,19 @@ func (a *App) HTTPRoutes() []sdk.Route {
 }
 
 func (a *App) MCPTools() []sdk.Tool {
-	return []sdk.Tool{
+	return append([]sdk.Tool{
 		{
 			Name:        "streams_create",
-			Description: "Allocate a stream — returns ingest_url, playback_url, stream_key, playback_token. Args: name, owner_app?, owner_tag?, record? (default true), visibility? (signed|public, default signed), retention_days? (default 30).",
+			Description: "Allocate a stream — returns ingest_url, playback_url, stream_key, playback_token. Args: name, owner_app?, owner_tag?, continuous?, live_retention_minutes? (default 120), record? (default false for continuous, true otherwise), visibility? (signed|public, default signed), retention_days? (default 30).",
 			InputSchema: schemaObject(map[string]any{
-				"name":           map[string]any{"type": "string"},
-				"owner_app":      map[string]any{"type": "string"},
-				"owner_tag":      map[string]any{"type": "string"},
-				"record":         map[string]any{"type": "boolean"},
-				"visibility":     map[string]any{"type": "string"},
-				"retention_days": map[string]any{"type": "integer"},
+				"name":                   map[string]any{"type": "string"},
+				"owner_app":              map[string]any{"type": "string"},
+				"owner_tag":              map[string]any{"type": "string"},
+				"continuous":             map[string]any{"type": "boolean"},
+				"live_retention_minutes": map[string]any{"type": "integer", "minimum": 1},
+				"record":                 map[string]any{"type": "boolean"},
+				"visibility":             map[string]any{"type": "string"},
+				"retention_days":         map[string]any{"type": "integer"},
 			}, []string{"name"}),
 			Handler: a.toolCreate,
 		},
@@ -449,10 +442,10 @@ func (a *App) MCPTools() []sdk.Tool {
 			}, []string{"id"}),
 			Handler: a.toolLoadTest,
 		},
-	}
+	}, a.destinationTools()...)
 }
 
-func main() { sdk.Run(&App{}) }
+func main() { runContinuousChild(); sdk.Run(&App{}) }
 
 // ─── Project resolution (CRM's pattern) ───────────────────────────
 
@@ -479,6 +472,11 @@ func resolveProjectFromRequest(r *http.Request) (string, error) {
 // ─── Domain types ─────────────────────────────────────────────────
 
 type Stream struct {
+	Continuous           bool          `json:"continuous"`
+	DesiredRunning       bool          `json:"-"`
+	LiveRetentionMinutes int           `json:"live_retention_minutes,omitempty"`
+	Destinations         []Destination `json:"destinations,omitempty"`
+
 	ID             int64  `json:"id"`
 	ProjectID      string `json:"project_id,omitempty"`
 	Name           string `json:"name"`
@@ -900,11 +898,17 @@ func emitStreamEvent(ctx *sdk.AppCtx, s *Stream, kind, body string, detail map[s
 		s.ProjectID, s.ID, kind, nullStr(body), detailJSON, nowStamp()); err != nil {
 		ctx.Logger().Warn("emit stream event: db insert failed", "kind", kind, "err", err)
 	}
-	ctx.Emit("stream."+kind, map[string]any{
+	payload := map[string]any{
 		"id":        s.ID,
 		"owner_app": s.OwnerApp,
 		"owner_tag": s.OwnerTag,
-	})
+	}
+	for _, k := range []string{"destination_id", "ingest_port"} {
+		if v, ok := detail[k]; ok {
+			payload[k] = v
+		}
+	}
+	ctx.Emit("stream."+kind, payload)
 }
 
 // ─── HTTP utilities ───────────────────────────────────────────────

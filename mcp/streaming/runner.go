@@ -26,14 +26,17 @@ import (
 // disconnects gracefully ffmpeg exits 0; on crash/SIGTERM it exits
 // nonzero — both paths flow through done(), which the watchdog reads.
 type streamRunner struct {
-	streamID  int64
-	port      int
-	ffmpegBin string
-	dataDir   string // absolute, where segments + recording live
-	streamKey string
-	hlsTime   int
-	hlsWindow int
-	record    bool
+	continuous       bool
+	startNumber      int
+	retentionMinutes int
+	streamID         int64
+	port             int
+	ffmpegBin        string
+	dataDir          string // absolute, where segments + recording live
+	streamKey        string
+	hlsTime          int
+	hlsWindow        int
+	record           bool
 
 	cmd *exec.Cmd
 
@@ -77,14 +80,17 @@ type streamRunner struct {
 }
 
 type runnerOpts struct {
-	streamID  int64
-	port      int
-	ffmpegBin string
-	dataDir   string
-	streamKey string
-	hlsTime   int
-	hlsWindow int
-	record    bool
+	owner            *os.File
+	continuous       bool
+	retentionMinutes int
+	streamID         int64
+	port             int
+	ffmpegBin        string
+	dataDir          string
+	streamKey        string
+	hlsTime          int
+	hlsWindow        int
+	record           bool
 	// startNumber is the first HLS segment index this session writes.
 	// Non-zero when respawning into a directory that already holds a
 	// previous session's segments — see prepareSessionDir.
@@ -102,6 +108,9 @@ func newFFmpegRunner(opts runnerOpts) (*streamRunner, error) {
 		return nil, fmt.Errorf("mkdir %s: %w", opts.dataDir, err)
 	}
 
+	if opts.continuous && opts.hlsWindow == 0 {
+		opts.hlsWindow = 10
+	}
 	indexPath := filepath.Join(opts.dataDir, indexPlaylistFile)
 	segPath := filepath.Join(opts.dataDir, "seg-%05d.ts")
 
@@ -130,12 +139,16 @@ func newFFmpegRunner(opts runnerOpts) (*streamRunner, error) {
 	// restarted at seg-00000.ts and overwrote the first session's
 	// segments one by one, while append_list kept the stale playlist
 	// entries pointing at files that now held different video.
+	flags := "independent_segments+program_date_time+append_list"
+	if opts.continuous {
+		flags += "+omit_endlist+temp_file"
+	}
 	args = append(args,
 		"-c", "copy",
 		"-f", "hls",
 		"-hls_time", strconv.Itoa(opts.hlsTime),
 		"-hls_list_size", strconv.Itoa(opts.hlsWindow),
-		"-hls_flags", "independent_segments+program_date_time+append_list",
+		"-hls_flags", flags,
 		"-start_number", strconv.Itoa(opts.startNumber),
 		"-hls_segment_filename", segPath,
 		indexPath,
@@ -152,32 +165,50 @@ func newFFmpegRunner(opts runnerOpts) (*streamRunner, error) {
 	}
 
 	cmd := exec.Command(opts.ffmpegBin, args...)
+	var lifetime *os.File
+	if opts.continuous {
+		var err error
+		cmd, lifetime, err = continuousCommand(opts.ffmpegBin, args, opts.owner)
+		if err != nil {
+			return nil, err
+		}
+		defer cmd.ExtraFiles[0].Close()
+	}
 	// Group children so a SIGTERM hits the whole tree, not just the
 	// ffmpeg PID — defensive against any future ffmpeg subprocesses.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		if lifetime != nil {
+			lifetime.Close()
+		}
 		return nil, fmt.Errorf("stderr pipe: %w", err)
 	}
 
 	r := &streamRunner{
-		streamID:  opts.streamID,
-		port:      opts.port,
-		ffmpegBin: opts.ffmpegBin,
-		dataDir:   opts.dataDir,
-		streamKey: opts.streamKey,
-		hlsTime:   opts.hlsTime,
-		hlsWindow: opts.hlsWindow,
-		record:    opts.record,
-		cmd:       cmd,
-		done:      make(chan runnerExit, 1),
-		scraped:   make(chan struct{}),
-		quit:      make(chan struct{}),
-		tracked:   make(chan struct{}),
+		streamID:         opts.streamID,
+		continuous:       opts.continuous,
+		retentionMinutes: opts.retentionMinutes,
+		startNumber:      opts.startNumber,
+		port:             opts.port,
+		ffmpegBin:        opts.ffmpegBin,
+		dataDir:          opts.dataDir,
+		streamKey:        opts.streamKey,
+		hlsTime:          opts.hlsTime,
+		hlsWindow:        opts.hlsWindow,
+		record:           opts.record,
+		cmd:              cmd,
+		done:             make(chan runnerExit, 1),
+		scraped:          make(chan struct{}),
+		quit:             make(chan struct{}),
+		tracked:          make(chan struct{}),
 	}
 
 	if err := cmd.Start(); err != nil {
+		if lifetime != nil {
+			lifetime.Close()
+		}
 		return nil, fmt.Errorf("start ffmpeg: %w", err)
 	}
 
@@ -185,7 +216,12 @@ func newFFmpegRunner(opts runnerOpts) (*streamRunner, error) {
 		r.scrape(stderr)
 		close(r.scraped)
 	}()
-	go r.wait()
+	go func() {
+		r.wait()
+		if lifetime != nil {
+			lifetime.Close()
+		}
+	}()
 	go r.trackSegmentDurations()
 
 	return r, nil
@@ -226,6 +262,18 @@ func (r *streamRunner) trackSegmentDurations() {
 	defer tick.Stop()
 
 	seen := map[string]bool{}
+	if r.continuous {
+		var lastSweep time.Time
+		for {
+			select {
+			case <-r.quit:
+				r.harvestContinuous(seen, &lastSweep)
+				return
+			case <-tick.C:
+				r.harvestContinuous(seen, &lastSweep)
+			}
+		}
+	}
 	for name := range readSegmentDurations(r.dataDir) {
 		seen[name] = true // resume across a respawn
 	}

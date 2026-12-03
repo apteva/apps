@@ -2,32 +2,10 @@ schema: apteva-app/v1
 
 name: streaming
 display_name: Streaming
-version: 0.3.0
+version: 0.4.0
 description: |
-  Live ingest + HLS packaging for sibling Apteva apps. Owns RTMP ingest,
-  ffmpeg-driven HLS segmentation, recording-to-mp4, viewer heartbeats,
-  signed-URL playback gating, retention enforcement, and a built-in
-  synthetic load generator for capacity planning. Has no opinion about
-  *why* a stream exists — webinars, podcasts, demo days, hardware
-  cameras all share one engine.
-
-  Fully standalone: segments and recordings live on the sidecar's
-  local data dir and are served directly from there. No storage/media
-  dependency — keeps the replay path local-only and the deployment
-  trivial. v0.4 adds optional storage upload + media derivatives.
-
-  v0.3 closes the gaps v0.2's own hardening left open: every terminal
-  transition (including restart and shutdown) now goes through one
-  finalize path, signatures are bound to the URL kind they were minted
-  for, rotate_key no longer overwrites the session it replaces, the
-  heartbeat throttle reads a forwarded address it can trust and sizes
-  for shared egress, and the VOD manifest carries real segment
-  durations.
-
-  BREAKING: signed URLs issued by v0.2 stop validating — the signature
-  now covers the URL's scope. Streams left at the default
-  require_signed_urls=0 are unaffected; for the rest, re-issue with
-  streams_signed_url (or read playback_url again).
+  RTMP ingest, HLS playback, optional MP4 recording and supervised RTMP(S)
+  destinations. Continuous channels reconnect and retain a rolling replay window.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/streaming
@@ -48,7 +26,7 @@ provides:
     - prefix: /
   mcp_tools:
     - name: streams_create
-      description: "Allocate a stream — returns ingest_url (RTMP push target), playback_url (HLS), stream_key, playback_token. Idle until the first publisher push, then status flips to 'live'. Args: name, owner_app?, owner_tag?, record? (default true), visibility? (signed|public, default signed), retention_days? (default 30)."
+      description: "Allocate a stream — returns ingest_url (RTMP push target), playback_url (HLS), stream_key, playback_token. Idle until the first publisher push, then status flips to 'live'. Args: name, owner_app?, owner_tag?, continuous? (default false), live_retention_minutes? (default 120), record? (defaults to false for continuous streams and true otherwise), visibility? (signed|public, default signed), retention_days? (default 30)."
     - name: streams_get
       description: "Full state: status (idle|live|ended|errored), current_bitrate, current_fps, resolution, viewer_count, peak_viewers, started_at, ended_at, error. Args: id."
     - name: streams_list
@@ -69,13 +47,21 @@ provides:
       description: "Require expiring signed URLs for a stream. With require_signed_urls=true a bare ?t=<playback_token> is rejected — every playback and heartbeat request must also carry a valid exp+sig from streams_signed_url. Args: id, require_signed_urls."
     - name: streams_load_test
       description: "Synthetic load generator. Spawns N goroutine 'viewers' against the playback URL, fetches manifest + segments, discards bytes. Reports p50/p95/p99 first-byte latency, served bitrate, refusals, http_5xx, segments_late. The agent uses this to bisect for the box's viewer ceiling. Args: id, viewers (default 50), duration_seconds (default 30, max 300)."
+    - name: streams_destination_add
+      description: "Add a relay with id, label, url, stream_key and optional enabled."
+    - name: streams_destination_update
+      description: "Change a destination by id and destination_id. Fields are optional."
+    - name: streams_destination_list
+      description: "List public destination state for stream id."
+    - name: streams_destination_remove
+      description: "Remove the destination by id and destination_id."
   ui_panels: []
 
 runtime:
   kind: source
   source:
-    repo: github.com/apteva/apps
-    ref: main
+    repo: https://github.com/apteva/apps.git
+    ref: streaming/v0.4.0
     entry: mcp/streaming
   port: 8080
   health_check: /health
@@ -86,6 +72,18 @@ db:
   migrations: migrations/
 
 config_schema:
+  - name: max_destinations_per_stream
+    type: number
+    default: 5
+    label: Maximum destinations per stream
+  - name: relay_backoff_max_seconds
+    type: number
+    default: 60
+    label: Maximum relay retry delay in seconds
+  - name: destination_allow_private_hosts
+    type: toggle
+    default: false
+    label: Permit destinations on private networks
   - name: rtmp_port_range
     type: text
     default: "1935-1965"

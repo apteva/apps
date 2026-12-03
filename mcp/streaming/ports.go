@@ -43,7 +43,7 @@ func newPortAllocator(spec string) (*portAllocator, error) {
 // Same address ffmpeg listens on (0.0.0.0), so a conflict on any
 // interface shows up here.
 func probeTCPPort(port int) error {
-	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port))
+	ln, err := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port))
 	if err != nil {
 		return err
 	}
@@ -63,13 +63,19 @@ func probeTCPPort(port int) error {
 // Inherently a TOCTOU check — we close the probe listener before
 // ffmpeg binds — but it catches the persistent-occupant case, which
 // is the one that actually happens.
-func (p *portAllocator) allocate() (int, error) {
+func (p *portAllocator) allocate() (int, error) { return p.allocatePreferred(0, nil) }
+
+func (p *portAllocator) allocatePreferred(preferred int, reserved map[int]bool) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if preferred >= p.low && preferred <= p.high && !p.used[preferred] && (p.probe == nil || p.probe(preferred) == nil) {
+		p.used[preferred] = true
+		return preferred, nil
+	}
 	var lastErr error
 	blocked := 0
 	for port := p.low; port <= p.high; port++ {
-		if p.used[port] {
+		if p.used[port] || reserved[port] {
 			continue
 		}
 		if p.probe != nil {

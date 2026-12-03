@@ -1,8 +1,29 @@
-# Streaming (v0.3)
+# Streaming 0.4.0
 
 Live ingest + HLS packaging for sibling Apteva apps.
 
-## What's in the box
+## Forward a stream
+
+Create a stream with `streams_create`. Configure each provider endpoint independently, including the primary and backup for one YouTube broadcast.
+
+```text
+streams_destination_add(id=42, label="YouTube primary", url="rtmps://a.rtmps.youtube.com/live2", stream_key=<provider key>)
+streams_destination_list(id=42)
+streams_destination_update(id=42, destination_id=7, enabled=false)
+streams_destination_remove(id=42, destination_id=7)
+```
+
+Each enabled relay reads the current local HLS playlist and copies the first H.264 video and AAC audio tracks into FLV. Install `ffprobe` alongside `ffmpeg`. Adding or updating a destination takes effect on the next watchdog tick. Read `streams_get_metrics` for current bitrate, frame rate, progress time and status. A transient failure retries with exponential backoff. An incompatible codec or explicit credential rejection sets `failed`. Update the destination to resume. Budget one stream bitrate of outbound bandwidth per destination.
+
+The sidecar encrypts provider URLs and keys with AES-GCM. Back up `streaming-destinations.key` from the data directory with the database. FFmpeg publishing arguments are visible to processes with access to the sidecar process list. Tools return the destination origin and a key hint. RTMPS verifies the original server hostname. Use `destination_allow_private_hosts` for a controlled private-network receiver.
+
+## Continuous channels
+
+Create a channel with `streams_create(name="News EN", continuous=true, live_retention_minutes=120)`. Continuous mode disables single-file recording. After publisher loss or a sidecar restart the publisher can reconnect using the same key and port. If the port is occupied, `stream.ingest_moved` reports its replacement. Retrieve the new ingest URL through `streams_get`. Explicit stop completes the retained HLS replay and clears restart intent. Signed playback clients should refresh before the reported expiry.
+
+At 6 Mbps the default two-hour rolling replay uses approximately 5.4 GB per language plus overhead. Pruning runs once a minute and protects the live playlist and in-progress segment. Continuous streams use a bounded playlist even when the ordinary stream setting is zero.
+
+## Ordinary stream behavior
 
 - **RTMP ingest** via per-stream `ffmpeg -listen 1`. Each `streams_create`
   allocates a port from `rtmp_port_range` (default `1935-1965`) and
@@ -116,13 +137,13 @@ all generated URLs (playback, replay, heartbeat, signed) carry
 
 ## What's deliberately deferred
 
-- Multi-bitrate ABR (one ffmpeg per rung) — v0.4.
-- LL-HLS (sub-5s latency) — v0.4 (packager flag tuning).
-- WebRTC ingest ("Go Live" from browser, no OBS) — v0.4 (needs SFU).
-- Storage app integration for replay persistence — v0.4.
-- Media app integration for low-bitrate replay rungs + thumbnails — v0.4.
-- mediamtx-as-multiplexer to replace ffmpeg-per-stream — v0.4.
-- Admin UI panel — v0.4 (REST surface is in place).
+- Multi-bitrate ABR (one ffmpeg per rung).
+- LL-HLS (sub-5s latency).
+- WebRTC ingest ("Go Live" from browser, no OBS).
+- Storage app integration for replay persistence.
+- Media app integration for low-bitrate replay rungs + thumbnails.
+- mediamtx-as-multiplexer to replace ffmpeg-per-stream.
+- Admin UI panel.
 - Concatenating rotated sessions into a single mp4 (needs a remux pass).
 
 ## Local development
@@ -151,6 +172,7 @@ The sidecar binds:
 | `streams_delete` | Tear down + remove segments + recording |
 | `streams_rotate_key` | Rotate stream_key; optionally playback_token + signing secret |
 | `streams_get_metrics` | bitrate / fps / viewer_count / uptime |
+| `streams_destination_add/update/list/remove` | Manage independent outbound relays |
 | `streams_replay_url` | Replay URLs once status=ended |
 | `streams_signed_url` | Expiring signed playback/replay URL, scoped to its `kind` |
 | `streams_set_url_policy` | Require signed URLs for a stream |
@@ -202,6 +224,9 @@ the whole audience as one client.
 
 | Key | Default | Notes |
 |---|---|---|
+| `max_destinations_per_stream` | 5 | Includes disabled destinations |
+| `relay_backoff_max_seconds` | 60 | Maximum retry delay |
+| `destination_allow_private_hosts` | false | Permit private network publishing targets |
 | `rtmp_port_range` | `1935-1965` | One port per active stream; probed for bindability at allocation |
 | `hls_segment_seconds` | 4 | Lower = lower latency, higher request rate |
 | `hls_window_segments` | 10 | Entries in the *live* playlist. 0 = unbounded (v0.1 behavior) |
