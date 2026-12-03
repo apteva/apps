@@ -6,6 +6,7 @@ import { CreateIndexDialog } from "./CreateDialogs";
 import { fmtAgo, fmtMs, useApi, useLoad } from "./lib";
 import type { Collection, SlowList } from "./lib";
 import { Button, Card, Empty, Notice, Tag } from "./parts";
+import { isFullScan } from "./slow";
 
 export function IndexesView({ database, collection, onChanged }: { database: string; collection: Collection; onChanged: () => void }) {
   const api = useApi();
@@ -14,7 +15,7 @@ export function IndexesView({ database, collection, onChanged }: { database: str
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const slow = useLoad(() => api.call<SlowList>("slow_queries_list", { database, collection: collection.name, limit: 300 }), [api, database, collection.name]);
-  const scans = (slow.data?.entries || []).filter((e) => e.plan && !e.plan.indexed && e.where?.length);
+  const scans = (slow.data?.entries || []).filter(isFullScan);
   // Filter shapes that scanned, most frequent first: candidates for an index.
   const shapes = new Map<string, { count: number; worst: number; last: string }>();
   for (const e of scans) {

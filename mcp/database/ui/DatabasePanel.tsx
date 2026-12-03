@@ -28,6 +28,14 @@ export interface Nav {
   view?: DataView;
 }
 
+/** The tab and database a link asked for (?tab=performance&database=crm). */
+export function initialNav(search: string): Nav {
+  const q = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const tab = q.get("tab") as Tab | null;
+  const database = q.get("database") || undefined;
+  return { tab: tab && TABS.some((t) => t.id === tab) ? tab : "overview", ...(database ? { database } : {}) };
+}
+
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "overview", label: "Overview" },
   { id: "data", label: "Data" },
@@ -38,7 +46,7 @@ const TABS: Array<{ id: Tab; label: string }> = [
 
 export default function DatabasePanel({ projectId, installId }: NativePanelProps) {
   const api = useMemo(() => makeApi(projectId, installId), [projectId, installId]);
-  const [nav, setNav] = useState<Nav>({ tab: "overview" });
+  const [nav, setNav] = useState<Nav>(() => initialNav(typeof window === "undefined" ? "" : window.location.search));
   const [creating, setCreating] = useState(false);
   const databases = useLoad(() => api.call<Database[]>("databases_list"), [api]);
   const backups = useLoad(() => api.call<BackupList>("backups_list"), [api]);
