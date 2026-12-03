@@ -65,8 +65,11 @@ func (a *App) MCPTools() []sdk.Tool {
 	descriptions["quality_get"] = "Executors may read this to learn how reviewers judged past work. Read procedure quality: per-version average score, rating coverage and score distribution, top reason tags, rubric criteria aggregates, step ratings per executor agent, lowest-rated runs and open review counts. Optional version narrows tags, criteria and executors."
 	descriptions["review_queue"] = "List review items (low scores, failed runs, sampled runs) for a procedure; default state active = open + claimed. Each item has the run state, rating summary and an exact run reread."
 	descriptions["review_update"] = "Claim, release (open), resolve or dismiss a review item with expected_revision. Resolving or dismissing needs a short resolution describing what was done."
+	descriptions["notes"] = "Read notes left for an assignment's next run (default open; state=all adds handled and dismissed history), or with run_id the notes that run received and the ones it left for the next run."
+	descriptions["note_add"] = "Leave a note for an assignment's next run, e.g. something recent to cover or avoid. Any project agent or the operator. Give assignment_id, or run_id when a run leaves a note for the next one. The next run gets every open note; a one-time note keeps reaching later runs until a run marks it handled. standing=true makes it apply to every run until dismissed. Not an approval. Stable idempotency_key on retries."
+	descriptions["note_update"] = "Update a note. state=handled with run_id and outcome: a run that received the one-time note acted on it, so later runs no longer get it (run owner or its step executors). state=dismissed: drop it (anyone). Omit state to edit the body of an open note. Standing notes are only dismissed."
 	out := []sdk.Tool{}
-	for _, name := range []string{"list", "get", "validate_definition", "create", "update", "patch", "activate", "pause", "draft", "archive", "start", "runs", "run_get", "run_update", "run_evidence", "summary_get", "summary_update", "memory_list", "memory_upsert", "run_rate", "run_ratings", "quality_get", "review_queue", "review_update", "assignments", "assignment_get", "assignment_create", "assignment_update", "assignment_activate", "assignment_pause", "assignment_archive", "step_get", "step_read", "step_evidence_save", "step_claim", "step_update", "run_cancel", "run_advance"} {
+	for _, name := range []string{"list", "get", "validate_definition", "create", "update", "patch", "activate", "pause", "draft", "archive", "start", "runs", "run_get", "run_update", "run_evidence", "summary_get", "summary_update", "memory_list", "memory_upsert", "run_rate", "run_ratings", "quality_get", "review_queue", "review_update", "notes", "note_add", "note_update", "assignments", "assignment_get", "assignment_create", "assignment_update", "assignment_activate", "assignment_pause", "assignment_archive", "step_get", "step_read", "step_evidence_save", "step_claim", "step_update", "run_cancel", "run_advance"} {
 		name := name
 		props := map[string]any{}
 		required := []string{}
@@ -125,6 +128,25 @@ func (a *App) MCPTools() []sdk.Tool {
 				props["sha256"] = textField("Hash from first page or reference; detects changes between reads")
 				required = append(required, "section")
 			}
+		case "notes":
+			props["assignment_id"] = textField("Assignment ID")
+			props["run_id"] = textField("Run ID: the notes this run received and left")
+			props["state"] = map[string]any{"type": "string", "enum": []string{"open", "handled", "dismissed", "all"}, "default": "open"}
+		case "note_add":
+			props["assignment_id"] = textField("Assignment whose next run gets the note")
+			props["run_id"] = textField("The run leaving this note, if any; the assignment comes from it")
+			props["body"] = textField("The note, max 2048 bytes")
+			props["standing"] = map[string]any{"type": "boolean", "description": "Apply to every run until dismissed (default false: one-time)"}
+			props["idempotency_key"] = textField("Stable key; reuse on retries")
+			required = append(required, "body")
+		case "note_update":
+			props["note_id"] = textField("Note ID")
+			props["state"] = map[string]any{"type": "string", "enum": []string{"handled", "dismissed"}}
+			props["run_id"] = textField("For handled: the run that acted on the note")
+			props["outcome"] = textField("For handled: what the run did about it")
+			props["body"] = textField("New text for an open note (omit state)")
+			props["expected_revision"] = map[string]any{"type": "integer", "minimum": 1}
+			required = append(required, "note_id")
 		case "run_rate":
 			props["run_id"] = textField("Exact finished run ID")
 			props["step_id"] = textField("Exact step execution ID; omit to rate the whole run")
@@ -201,7 +223,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			required = append(required, "run_id", "step_id")
 			if name == "step_read" {
 				props["direct_only"] = map[string]any{"type": "boolean", "description": "For dependencies: return only direct dependency metadata"}
-				props["target"] = map[string]any{"type": "string", "enum": []string{"instructions", "shared", "parameter", "parameters", "source_event", "result", "dependency", "dependencies", "evidence"}}
+				props["target"] = map[string]any{"type": "string", "enum": []string{"instructions", "shared", "parameter", "parameters", "source_event", "notes", "result", "dependency", "dependencies", "evidence"}}
 				for _, key := range []string{"field", "parameter_key", "dependency_key", "evidence_id", "artifact_id"} {
 					props[key] = textField("Exact named selector; required for the corresponding target")
 				}
@@ -285,7 +307,7 @@ func (a *App) executeResponse(project, actor, action string, args map[string]any
 	case "create", "update", "patch", "activate", "pause", "draft", "archive", "start",
 		"assignment_create", "assignment_update", "assignment_activate", "assignment_pause", "assignment_archive",
 		"run_advance", "run_cancel", "run_update", "step_claim", "step_update", "step_evidence_save",
-		"summary_update", "memory_upsert", "run_rate", "review_update",
+		"summary_update", "memory_upsert", "run_rate", "review_update", "note_add", "note_update",
 		"trigger_create", "trigger_update", "trigger_activate", "trigger_pause", "trigger_archive", "trigger_test_run", "trigger_event_retry":
 		defer a.wakeDispatch(project)
 	}
@@ -484,6 +506,12 @@ func (a *App) executeResponse(project, actor, action string, args map[string]any
 		return a.memoryList(project, id, args)
 	case "memory_upsert":
 		return a.memoryUpsert(project, actor, id, args)
+	case "notes":
+		return a.notesList(project, id, args)
+	case "note_add":
+		return a.noteAdd(project, actor, id, args)
+	case "note_update":
+		return a.noteUpdate(project, actor, id, args)
 	case "run_rate":
 		return a.runRate(project, actor, id, args)
 	case "run_ratings":
@@ -731,6 +759,20 @@ func (a *App) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		args["process_id"] = parts[0]
 		args["review_id"] = parts[2]
 		action = "review_update"
+	}
+	if len(parts) == 4 && parts[1] == "assignments" && parts[3] == "notes" {
+		args["process_id"], args["assignment_id"] = parts[0], parts[2]
+		if r.Method == "GET" {
+			action = "notes"
+		} else if r.Method == "POST" {
+			action = "note_add"
+		}
+	}
+	if len(parts) == 4 && parts[1] == "runs" && parts[3] == "notes" && r.Method == "GET" {
+		args["process_id"], args["run_id"], action = parts[0], parts[2], "notes"
+	}
+	if len(parts) == 3 && parts[1] == "notes" && r.Method == "POST" {
+		args["process_id"], args["note_id"], action = parts[0], parts[2], "note_update"
 	}
 	if len(parts) == 2 && parts[1] == "memory" && r.Method == "GET" {
 		args["process_id"] = parts[0]

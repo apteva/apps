@@ -273,8 +273,12 @@ func (a *App) dueDirect(p *Process, now time.Time) error {
 	}
 	note := ""
 	if outstanding == 0 {
-		_, err = tx.Exec(`INSERT INTO process_runs(id,process_id,version,kind,request_key,inputs,created_at,backend,scheduled_for,assignment_id,assignment_revision,assignment_json,workflow) VALUES(?,?,?,'manual',?,'',?,?,?,?,?,?,?)`, newID("run-"), p.ID, p.Version, fmt.Sprintf("%s:scheduled:v%d:%s", p.Assignment.ID, p.Version, p.NextRunAt), timestamp(), p.ExecutionMode, p.NextRunAt, p.Assignment.ID, p.Assignment.Revision, jsonText(binding), len(p.Steps) > 0)
+		runID, created := newID("run-"), timestamp()
+		_, err = tx.Exec(`INSERT INTO process_runs(id,process_id,version,kind,request_key,inputs,created_at,backend,scheduled_for,assignment_id,assignment_revision,assignment_json,workflow) VALUES(?,?,?,'manual',?,'',?,?,?,?,?,?,?)`, runID, p.ID, p.Version, fmt.Sprintf("%s:scheduled:v%d:%s", p.Assignment.ID, p.Version, p.NextRunAt), created, p.ExecutionMode, p.NextRunAt, p.Assignment.ID, p.Assignment.Revision, jsonText(binding), len(p.Steps) > 0)
 		if err != nil {
+			return err
+		}
+		if err = freezeRunNotes(tx, runID, p.Assignment.ID, created); err != nil {
 			return err
 		}
 	} else {

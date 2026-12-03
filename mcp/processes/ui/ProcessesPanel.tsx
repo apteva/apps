@@ -17,6 +17,7 @@ import Assignments, {
 } from "./Assignments";
 import Triggers from "./Triggers";
 import ProjectAssignments, { projectAssignmentStyles, type ProjectAssignment } from "./ProjectAssignments";
+import { RunNotes } from "./Notes";
 import ExecutionTools, { type ToolSource } from "./ExecutionTools";
 import { QualityTab, RatingBadge, RunRating, qualityStyles, type RunRatingSummary } from "./Quality";
 type Props = {
@@ -464,6 +465,7 @@ function RunDetailCard({
       <details className="block"><summary>Run checkpoint {run.summary ? `· revision ${run.summary.revision}` : "· unavailable"}</summary>
         {run.summary ? <><p className="small muted">Agent-authored · {run.summary.author} · {date(run.summary.created_at)}. Verify exact evidence before relying on findings.</p>{["attempted","completed","findings","outcome","blocker","next_actions"].map(key=>{const value=run.summary?.[key as keyof typeof run.summary];return typeof value==="string"&&value?<div key={key}><strong>{key.replaceAll("_"," ")}</strong><ResultContent content={value}/></div>:null;})}{Object.entries(run.summary.fields || {}).map(([key,value])=><p key={key}><strong>{summaryLabels.find(f=>f.key===key)?.label || key}:</strong> {String(value)}</p>)}{run.summary.references?.map(reference=><p className="small" key={reference}>{reference}</p>)}</> : <p className="small muted">No checkpoint was saved for this run. Its original results and step receipts remain available.</p>}
       </details>
+      {entry.assignment_id && <RunNotes runId={run.id} api={api} />}
       <details className="block" onToggle={event=>setMemoryOpen(event.currentTarget.open)}><summary>Cross-run knowledge</summary>{memoryOpen&&<><div className="row"><input style={{flex:1,minWidth:160,maxWidth:360}} aria-label="Knowledge scope" placeholder="Campaign / scope" value={memoryScope} onChange={event=>{setMemoryScope(event.target.value);setMemoryEntries([]);setMemoryCursor("");}}/><button disabled={!memoryScope.trim()} onClick={()=>loadMemory()}>Search knowledge</button></div>{memoryEntries.map(item=><div className="block" key={item.key}><strong>{item.kind} · {item.key}</strong><ResultContent content={item.content}/><p className="small muted">Source run {item.run_id}{item.step_id?` · step ${item.step_id}`:""} · revision {item.revision}</p>{item.references?.map((ref:string)=><p className="small" key={ref}>{ref}</p>)}</div>)}{memoryCursor&&<button onClick={()=>loadMemory(true)}>Load more knowledge</button>}</>}</details>
       {run.error && <div className="notice"><ResultContent content={run.error} /></div>}
       <RunRating api={api} runID={run.id} runState={run.state} steps={steps} agentName={ownerName} />

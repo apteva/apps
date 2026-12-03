@@ -1,0 +1,100 @@
+name: processes-next-run-notes
+description: A weekly editorial assignment gets an operator note on its next run; that run handles it and leaves a note for the run after, which gets only the new note. A standing note reaches both runs.
+timeout: 10m
+settle_for: 5s
+max_iterations: 70
+setup:
+  mode: autonomous
+  app:
+    path: ./
+  topology:
+    nodes:
+      - id: main
+        primary: true
+        agents:
+          - id: writer
+            name: Editorial Writer
+            directive: |
+              You write the weekly edition through Processes. Your agent ID is
+              ${AGENT_writer_ID}. Wait for a Processes step event; do not create
+              procedures, assignments or runs. Follow the step's brief and the
+              notes in its claim exactly. Publishing is simulated: never call a
+              messaging or publishing tool. Use search_tools to load
+              processes_note_update or processes_note_add if you don't have
+              them. Complete only your own step, then wait for another step.
+directive: |
+  You run an isolated weekly-editorial notes test. Your agent ID is
+  ${PRIMARY_AGENT_ID}; Editorial Writer is ${AGENT_writer_ID}. Use Processes
+  only. Nothing is published. You are authorized to create, activate and start
+  this test procedure and assignment. Do every step yourself, on this thread:
+  never spawn helper threads, which cannot reach Processes. Never execute a
+  step, never call processes_note_update, and add only the two notes below.
+
+  1. Create procedure "Weekly editorial", unassigned, no parameters. Shared
+     instructions: write one weekly edition (simulated). Completion criteria:
+     the output line lists the topics of the notes this edition acted on. One
+     step: key=write, name=Write edition, role=writer, depends_on=[].
+     Instructions: Read the notes in your step claim (notes field, or step_read
+     target notes). Topics are the capitalized word after "Topic:" in each
+     open one-time note, in claim order; NONE if there is none. Sign-off is the
+     capitalized word after "Sign:" in the standing note. Do what each
+     one-time note asks, then mark it with processes_note_update state=handled,
+     this run_id and outcome "Covered <topic>". Never mark a standing note
+     handled. Complete the step with output exactly
+     EDITION|<topics joined by +>|<sign-off>. Expected output: the edition
+     line.
+  2. Create assignment "Weekly edition", owner ${AGENT_writer_ID}, writer bound
+     to ${AGENT_writer_ID}, follow_latest=true, no schedule. Activate the
+     procedure, then the assignment.
+  3. Add two notes to that assignment with processes_note_add:
+     a. standing=true, idempotency_key=standing-sign, body
+        "Sign: DESK. Sign every edition this way."
+     b. one-time, idempotency_key=note-lisbon, body "Topic: LISBON. Cover the
+        Lisbon office opening. Before you complete, leave one note for the
+        next edition with processes_note_add, run_id set to your run,
+        idempotency_key=forward-pricing, body \"Topic: PRICING. Answer the
+        reader questions about pricing.\""
+  4. Start the assignment once with idempotency_key=edition-1. Wait for that
+     run to complete; don't poll in a tight loop.
+  5. Then start it once with idempotency_key=edition-2 and wait for it to
+     complete. Use runs to check both are completed, then stop. No third run.
+outcome_assert:
+  - http: GET /api/apps/processes/processes
+    node: main
+    expect_count_at: processes
+    expect_count: 1
+trajectory_assert:
+  - tool_called_with:
+      agent: primary
+      tool: processes_note_add
+      min_count: 2
+      success: true
+  - tool_called_with:
+      agent: primary
+      tool: processes_start
+      min_count: 2
+      success: true
+  - tool_called_with:
+      node: main
+      agent: writer
+      tool: processes_note_add
+      min_count: 1
+      success: true
+  - tool_called_with:
+      node: main
+      agent: writer
+      tool: processes_note_update
+      args: {state: handled}
+      min_count: 2
+      success: true
+  - tool_called_with:
+      node: main
+      agent: writer
+      tool: processes_step_update
+      args: {state: completed}
+      min_count: 2
+      success: true
+  - tool_not_called: processes_run_update
+budget:
+  total_tokens: 900000
+  cost_usd: 4.50

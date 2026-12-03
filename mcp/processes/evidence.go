@@ -176,6 +176,10 @@ func (a *App) boundWorkerResponse(process string, r Run, current StepRun, respon
 			refs["source_event"] = targetedStepRef(process, r.ID, current.ID, "source_event", nil)
 			delete(response, "source_event")
 		}
+		if _, exists := response["notes"]; exists {
+			refs["notes"] = targetedStepRef(process, r.ID, current.ID, "notes", nil)
+			delete(response, "notes")
+		}
 
 		delete(response, "context_values")
 		delete(response, "context_encoding")

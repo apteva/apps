@@ -12,6 +12,7 @@ type projectAssignment struct {
 	RunCount       int                        `json:"run_count"`
 	OngoingCount   int                        `json:"ongoing_count"`
 	BlockedCount   int                        `json:"blocked_count"`
+	OpenNoteCount  int                        `json:"open_note_count"`
 	LastRunID      string                     `json:"last_run_id,omitempty"`
 	LastRunState   string                     `json:"last_run_state,omitempty"`
 	LastRunAt      string                     `json:"last_run_at,omitempty"`
@@ -69,10 +70,15 @@ func (a *App) projectAssignments(project string) (map[string]any, error) {
 	if e != nil {
 		return nil, e
 	}
+	notes, e := a.openNoteCounts(project)
+	if e != nil {
+		return nil, e
+	}
 	for i := range out {
 		if ts := triggers[out[i].ID]; ts != nil {
 			out[i].Triggers = ts
 		}
+		out[i].OpenNoteCount = notes[out[i].ID]
 	}
 	return map[string]any{"assignments": out}, nil
 }

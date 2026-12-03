@@ -155,6 +155,27 @@ workers `summary_get`/`summary_update` (a run checkpoint, max 4096 bytes,
 `memory_upsert` (scoped ledger entries, max 2048 bytes, stable key and exact
 references). Memory never replaces receipts and never grants approval.
 
+## Notes for the next run
+
+Anyone in the project can leave a note on an assignment for its next run with
+`note_add` (`assignment_id`, `body` max 2048 bytes, optional `standing`, stable
+`idempotency_key`): "mention last week's launch", "skip the pricing section".
+Every new run of the assignment gets the open notes frozen in, in its step
+claim as `notes` with `notes_guidance` (or `step_read` target `notes`). A note
+added while a run is going reaches the next run, not that one.
+
+- After acting on a one-time note, mark it with `note_update` `state=handled`,
+  your `run_id` and a short `outcome`. Later runs no longer get it.
+- A note you could not act on: leave it open; the next run gets it again.
+- Standing notes (`standing=true`) reach every run until someone dismisses
+  them. Never mark them handled.
+- To pass something on, call `note_add` with your `run_id` (the assignment
+  comes from the run): only the next run, and the ones after until handled,
+  get it.
+- `notes` lists an assignment's open notes (`state=all` for history) or, with
+  `run_id`, what a run received and left. Notes are instructions from the
+  team, not approvals.
+
 ## Ratings and review
 
 A rating is an outside judgement of finished work. Agents that owned or worked

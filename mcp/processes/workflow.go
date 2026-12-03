@@ -283,7 +283,7 @@ func dependenciesReady(s StepRun, all []StepRun) bool {
 // not carry their descriptions in every turn. Claims are only valid for a
 // persistent sequential worker; independently dispatched steps are already
 // assigned and use step_update directly.
-const processWorkerTools = "processes_step_get,processes_step_read,processes_step_evidence_save,processes_step_update,processes_summary_update"
+const processWorkerTools = "processes_step_get,processes_step_read,processes_step_evidence_save,processes_step_update,processes_summary_update,processes_note_add,processes_note_update"
 const processMemoryWorkerTools = "processes_runs,processes_run_get,processes_summary_get,processes_memory_list,processes_memory_upsert"
 const staleStepReminderAfter = 10 * time.Minute
 const staleStepReminderCooldown = 10 * time.Minute
@@ -1071,6 +1071,13 @@ func (a *App) stepAction(project, actor, process, run, id, action string, args m
 			}
 			if source != nil {
 				result["source_event"] = source
+			}
+			notes, err := a.runNotes(r)
+			if err != nil {
+				return nil, err
+			}
+			if len(notes) > 0 {
+				result["notes"], result["notes_guidance"] = notes, notesWorkerGuidance
 			}
 		}
 		deduplicateWorkerContext(result)

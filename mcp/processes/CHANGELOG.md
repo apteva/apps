@@ -2,6 +2,11 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Notes for the next run (0.30.0)
+
+Leave notes on an assignment for its next run; runs mark one-time notes handled
+and can leave notes for the run after. See `docs-release-0.30.0.md`.
+
 ## Triggered steps get the full source event (0.29.0)
 
 The step claim of a triggered run includes `source_event`: where the event came

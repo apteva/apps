@@ -24,6 +24,7 @@ runs exactly these.
 | `17-worker-cleanup.yaml` | Persistent workers complete, fail and park; Processes stops finished workers and their pending wake timers. |
 | `20-trigger-discovery.yaml` | The agent finds which app event can start an assignment with `trigger_sources`, uses the suggested mappings and a score filter; among four real pipeline events only the qualifying lead starts a run. |
 | `21-sop-handoff.yaml` | An inbox event starts a triage SOP; the triage worker calls `processes_start` on the matching specialist assignment, which another agent owns, with the CRM IDs as parameters and dedupe key `inbox-<message_id>`. A redelivered message reuses the same specialist run, and the triage output records that run ID. |
+| `22-next-run-notes.yaml` | A weekly editorial assignment: an operator note (and a standing sign-off note) reach the next run; that run handles the note and leaves one for the run after with `note_add`. The second run gets only the new note plus the standing one, and handles it. |
 
 ## Extended suite
 

@@ -1,4 +1,5 @@
 import Triggers from "./Triggers";
+import Notes from "./Notes";
 import { useState } from "react";
 import { Trash2 } from "lucide-react";
 import parameterStyles from "./parameter-editor.css" with { type: "text" };
@@ -842,6 +843,7 @@ export default function Assignments({
               api={api}
               processStatus={processStatus}
             />
+            <Notes assignment={x} api={api} />
           </article>
         ))
       )}

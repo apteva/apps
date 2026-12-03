@@ -508,7 +508,10 @@ type runWriter interface {
 
 func insertProcessRun(db runWriter, r Run) error {
 	_, e := db.Exec(`INSERT INTO process_runs(id,process_id,version,kind,request_key,inputs,created_at,backend,assignment_id,assignment_revision,assignment_json,overrides_json,workflow,trigger_event_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, r.ID, r.ProcessID, r.Version, r.Kind, r.RequestKey, r.Inputs, r.CreatedAt, r.Backend, r.AssignmentID, r.AssignmentRevision, jsonText(r.Binding), jsonText(r.Overrides), r.Workflow, r.TriggerEventID)
-	return e
+	if e != nil {
+		return e
+	}
+	return freezeRunNotes(db, r.ID, r.AssignmentID, r.CreatedAt)
 }
 
 const runColumns = `id,process_id,version,kind,request_key,inputs,task_id,delivery_warning,created_at,backend,state,progress,current_step,result,error,execution_id,target_thread_id,delivered_at,delivery_attempts,next_attempt_at,scheduled_for,schedule_paused,lifecycle_sequence,execution_state,assignment_id,assignment_revision,assignment_json,overrides_json,workflow,trigger_event_id,delivery_suspended`

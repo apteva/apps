@@ -6,6 +6,7 @@ import { SourceIcon, type ToolSource } from "./ExecutionTools";
 import { Clock } from "lucide-react";
 import { eventTitle, scheduleTitle } from "./start-labels";
 export { eventTitle, scheduleTitle };
+export const noteCountLabel = (n: number) => `${n} ${n === 1 ? "note" : "notes"} for next run`;
 
 export type ProjectAssignment = Assignment & {
   process_name: string;
@@ -14,6 +15,7 @@ export type ProjectAssignment = Assignment & {
   run_count: number;
   ongoing_count: number;
   blocked_count?: number;
+  open_note_count?: number;
   last_run_id?: string;
   last_run_state?: string;
   last_run_at?: string;
@@ -160,6 +162,7 @@ export default function ProjectAssignments({ api, live, ownerName, cadence, date
                     {x.run_count}
                     {x.ongoing_count > 0 && <div className="sub"><span className="run-live">{x.ongoing_count} in progress</span></div>}
                     {(x.blocked_count || 0) > 0 && <div className="sub"><span className="run-live attention">{x.blocked_count} blocked</span></div>}
+                    {(x.open_note_count || 0) > 0 && <div className="sub muted">{noteCountLabel(x.open_note_count || 0)}</div>}
                   </td>
                   <td>
                     {x.last_run_id ? (

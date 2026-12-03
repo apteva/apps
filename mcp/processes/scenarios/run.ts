@@ -275,6 +275,11 @@ for (const scenario of report.results) {
     const processes = db.query("SELECT id FROM processes").all() as {
       id: string;
     }[];
+    if (scenario.scenario === "processes-next-run-notes") {
+      observed[scenario.scenario] = verifyNextRunNotes(db, scenario.tool_calls);
+      console.log(`PASS ${scenario.scenario}: run 1 got and handled the operator note and left one for run 2, which got only that note; the standing note reached both (${scenario.iterations} iterations, ${scenario.tokens.total} tokens)`);
+      continue;
+    }
     if (scenario.scenario === "processes-sop-handoff") {
       observed[scenario.scenario] = verifySopHandoff(db, scenario.tool_calls);
       console.log(`PASS ${scenario.scenario}: bus-triggered triage started one specialist run per message, redelivery reused it, frozen CRM IDs verified (${scenario.iterations} iterations, ${scenario.tokens.total} tokens)`);
@@ -503,6 +508,29 @@ console.log(
   `${PROVIDER} / ${MODEL} · ${report.results.length} scenarios passed · reports: ${outputDir}`,
 );
 
+function verifyNextRunNotes(db: any, calls: any[]) {
+  const processes = db.query("SELECT id FROM processes").all() as any[];
+  check(processes.length === 1, `Expected one procedure, saw ${processes.length}`);
+  const runs = db.query("SELECT * FROM process_runs WHERE process_id=? ORDER BY created_at").all(processes[0].id) as any[];
+  check(runs.length === 2 && runs.every((r) => r.state === "completed"), `Expected two completed runs: ${runs.map((r) => r.state)}`);
+  check(runs[0].request_key.endsWith("edition-1") && runs[1].request_key.endsWith("edition-2"), `Run keys ${runs.map((r) => r.request_key)}`);
+  const output = (r: any) => ((db.query("SELECT output FROM process_step_runs WHERE run_id=? ORDER BY position").all(r.id) as any[])[0]?.output || "");
+  check(output(runs[0]).includes("EDITION|LISBON|DESK"), `Run 1 output: ${output(runs[0])}`);
+  check(output(runs[1]).includes("EDITION|PRICING|DESK"), `Run 2 output: ${output(runs[1])}`);
+  const notes = db.query("SELECT * FROM process_assignment_notes ORDER BY created_at").all() as any[];
+  check(notes.length === 3, `Expected three notes, saw ${notes.length}`);
+  const byKey = (key: string) => notes.find((n) => n.request_key === key);
+  const standing = byKey("standing-sign"), lisbon = byKey("note-lisbon"), pricing = byKey("forward-pricing");
+  check(standing && standing.standing === 1 && standing.state === "open", `Standing note: ${JSON.stringify(standing)}`);
+  check(lisbon && lisbon.state === "handled" && lisbon.handled_by_run_id === runs[0].id, `Operator note: ${JSON.stringify(lisbon)}`);
+  check(pricing && pricing.source_run_id === runs[0].id && pricing.state === "handled" && pricing.handled_by_run_id === runs[1].id, `Forward note: ${JSON.stringify(pricing)}`);
+  const received = (r: any) => (db.query("SELECT note_id FROM process_run_notes WHERE run_id=?").all(r.id) as any[]).map((x) => x.note_id).sort();
+  check(JSON.stringify(received(runs[0])) === JSON.stringify([lisbon.id, standing.id].sort()), `Run 1 received ${received(runs[0])}`);
+  check(JSON.stringify(received(runs[1])) === JSON.stringify([pricing.id, standing.id].sort()), `Run 2 received ${received(runs[1])}`);
+  check(!calls.some((c) => c.agent === "primary" && c.name === "processes_note_update"), "Primary marked a note");
+  check(calls.some((c) => c.agent === "writer" && c.name === "processes_note_add" && c.ok && c.args.run_id === runs[0].id), "Writer did not leave the forward note from run 1");
+  return { runs: runs.map((r) => ({ id: r.id, output: output(r), received: received(r) })), notes };
+}
 function verifySopHandoff(db: any, calls: any[]) {
   const named = (name: string) => db.query("SELECT id FROM processes p JOIN process_versions v ON v.process_id=p.id AND v.version=p.current_version WHERE json_extract(v.body_json,'$.name')=?").get(name) as any;
   const processes = db.query("SELECT id FROM processes").all() as any[];
