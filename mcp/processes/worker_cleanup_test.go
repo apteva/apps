@@ -153,6 +153,11 @@ func TestTerminalWorkerRejectsLateEventsAndDelivery(t *testing.T) {
 	if _, err := a.cancelWorkflow(p.ProjectID, "operator", p.ID, r.ID, "stop"); err != nil {
 		t.Fatal(err)
 	}
+	// Cancel closes the live step; a late callback must not change it after.
+	s = stepBy(t, a, r, "research")
+	if s.State != "cancelled" {
+		t.Fatal("cancel left the step live", s.State)
+	}
 	if err := a.stepLifecycle(sdk.Event{ProjectID: p.ProjectID, SourceApp: "apteva-server", InstanceID: s.Executor.AgentID}, &sdk.AgentEventLifecycle{SourceEventID: s.DeliveryEventID, ThreadID: s.ThreadID, Type: "event.error", Reason: "late", Sequence: 99}); err != nil {
 		t.Fatal(err)
 	}

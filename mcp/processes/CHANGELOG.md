@@ -2,6 +2,12 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Cancel closes live steps; parameters merge (0.30.2)
+
+Cancelling or failing a run closes all its live steps, and old ended runs are
+repaired. `assignment_update` merges `parameters` key by key, with `null`
+removing a key. See `docs-release-0.30.2.md`.
+
 ## Read tools marked read-only (0.30.1)
 
 Read tools such as `runs` and `run_get` carry `readOnlyHint`, so read-only tool

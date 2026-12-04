@@ -78,6 +78,9 @@ func (a *App) claimStep(r Run, s StepRun, all []StepRun, actor string) error {
 	if aiParallel(r) && terminal(r.State) && !terminal(s.State) {
 		return errors.New("run is terminal")
 	}
+	if terminal(r.State) && s.State == "cancelled" {
+		return fmt.Errorf("run is %s; this step was cancelled and will not run", r.State)
+	}
 	if !terminal(s.State) && !terminal(r.State) {
 		available, err := a.workerClaimAvailable(r, s)
 		if err != nil {

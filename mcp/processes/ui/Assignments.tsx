@@ -289,6 +289,19 @@ export function ParameterEditor({
 }
 // Every agent an assignment puts to work: the coordinating owner first, then
 // agents bound to roles. Unbound roles fall back to the owner, as the backend does.
+// assignment_update merges parameters key by key, so a key the form dropped
+// must be sent as null to be removed.
+export function parameterChanges(
+  saved: Record<string, unknown> | undefined,
+  edited: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...edited };
+  for (const key of Object.keys(saved || {})) {
+    if (!(key in edited)) out[key] = null;
+  }
+  return out;
+}
+
 export function assignmentAgentIDs(x: { owner_agent_id?: number; roles?: Record<string, Executor> }): number[] {
   const ids = x.owner_agent_id ? [x.owner_agent_id] : [];
   for (const r of Object.values(x.roles || {}))
@@ -460,6 +473,12 @@ export default function Assignments({
                 {
                   assignment: {
                     ...draft,
+                    parameters: draft.id
+                      ? parameterChanges(
+                          items.find((x) => x.id === draft.id)?.parameters,
+                          draft.parameters || {},
+                        )
+                      : draft.parameters,
                     roles: Object.fromEntries(
                       Object.entries(draft.roles || {}).filter(([role]) =>
                         workflow.some((s) => s.role === role),

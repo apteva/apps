@@ -28,8 +28,21 @@ func TestAssignmentUpdateKeepsOmittedFields(t *testing.T) {
 	if y.Name != "Daily report" || y.OwnerAgentID != 7 || y.Schedule == nil || y.Schedule.Cron != "0 8 * * *" {
 		t.Fatalf("omitted fields lost: %+v", y.AssignmentConfig)
 	}
-	if y.Parameters["topic"] != "H Sites Operations" || y.Parameters["old_id"] != nil {
-		t.Fatalf("parameters must be replaced whole: %+v", y.Parameters)
+	if y.Parameters["topic"] != "H Sites Operations" || y.Parameters["old_id"] != "conv-1" {
+		t.Fatalf("parameters must merge key by key: %+v", y.Parameters)
+	}
+
+	// A parameter set to null is removed; the others stay.
+	out, err = a.execute(p.ProjectID, "agent:7:main", "assignment_update", map[string]any{
+		"process_id": p.ID, "assignment_id": x.ID, "expected_revision": float64(y.Revision),
+		"assignment": `{"parameters":{"old_id":null}}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	y = out.(*Assignment)
+	if _, kept := y.Parameters["old_id"]; kept || y.Parameters["topic"] != "H Sites Operations" {
+		t.Fatalf("null did not remove only that parameter: %+v", y.Parameters)
 	}
 
 	// null clears a field; an object payload works too.

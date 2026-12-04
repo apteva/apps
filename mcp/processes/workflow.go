@@ -775,7 +775,7 @@ func (a *App) reconcileWorkflowAt(p *Process, r *Run, now time.Time) error {
 	// external task status to reconcile before evaluating the DAG.
 	for _, s := range all {
 		if s.Required && (s.State == "failed" || s.State == "cancelled") {
-			_, e = a.db.Exec(`UPDATE process_runs SET state='failed',error=?,current_step=? WHERE id=?`, s.Definition.Name+": "+s.Output+" "+s.Error, s.Definition.Name, r.ID)
+			e = a.failWorkflowRun(r.ID, s)
 			if e == nil {
 				fresh, readErr := a.getRun(p.ProjectID, p.ID, r.ID)
 				if readErr != nil {
@@ -1251,6 +1251,40 @@ func dependencyOutputs(s StepRun, all []StepRun) map[string]string {
 	return out
 }
 
+// Step states that still claim work. A run that turns terminal closes every
+// one of them, or an agent keeps seeing live work in a run nobody will finish.
+const liveStepStates = `'pending','scheduled','ready','running','waiting','blocked'`
+
+type execer interface {
+	Exec(string, ...any) (sql.Result, error)
+}
+
+func closeLiveSteps(db execer, run, actor, reason string) error {
+	now := timestamp()
+	if _, e := db.Exec(`INSERT INTO process_step_events(step_id,actor,state,error,created_at) SELECT id,?,'cancelled',?,? FROM process_step_runs WHERE run_id=? AND state IN (`+liveStepStates+`)`, actor, reason, now, run); e != nil {
+		return e
+	}
+	_, e := db.Exec(`UPDATE process_step_runs SET state='cancelled',error=?,updated_by=?,updated_at=?,revision=revision+1,retain_worker=0 WHERE run_id=? AND state IN (`+liveStepStates+`)`, reason, actor, now, run)
+	return e
+}
+
+// A required step that failed or was cancelled fails the run; steps still
+// live on other branches are cancelled with it.
+func (a *App) failWorkflowRun(run string, s Task) error {
+	tx, e := a.db.Begin()
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	if e = closeLiveSteps(tx, run, "workflow", "Run failed: required step "+s.Definition.Name+" "+s.State); e != nil {
+		return e
+	}
+	if _, e = tx.Exec(`UPDATE process_runs SET state='failed',error=?,current_step=? WHERE id=?`, s.Definition.Name+": "+s.Output+" "+s.Error, s.Definition.Name, run); e != nil {
+		return e
+	}
+	return tx.Commit()
+}
+
 func (a *App) cancelWorkflow(project, actor, process, run, reason string) (any, error) {
 	r, e := a.getRun(project, process, run)
 	if e != nil {
@@ -1281,13 +1315,7 @@ func (a *App) cancelWorkflow(project, actor, process, run, reason string) (any, 
 		return nil, e
 	}
 	defer tx.Rollback()
-	now := timestamp()
-	_, e = tx.Exec(`INSERT INTO process_step_events(step_id,actor,state,error,created_at) SELECT id,?,'cancelled',?,? FROM process_step_runs WHERE run_id=? AND state IN ('pending','scheduled')`, actor, reason, now, run)
-	if e != nil {
-		return nil, e
-	}
-	_, e = tx.Exec(`UPDATE process_step_runs SET state='cancelled',error=?,updated_by=?,updated_at=? WHERE run_id=? AND state IN ('pending','scheduled')`, reason, actor, now, run)
-	if e != nil {
+	if e = closeLiveSteps(tx, run, actor, reason); e != nil {
 		return nil, e
 	}
 	_, e = tx.Exec(`UPDATE process_runs SET state='cancelled',error=?,current_step='Cancelled; worker shutdown queued. External actions already accepted may require reconciliation' WHERE id=?`, reason, run)

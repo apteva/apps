@@ -360,7 +360,8 @@ func (a *App) synchronizeProcess(p *Process) error {
 
 // mergeAssignmentChanges applies an update's changed fields onto the saved
 // assignment, so callers send only what changes. Top-level fields replace the
-// saved ones whole (parameters, roles, schedule ...); null clears a field.
+// saved ones whole (roles, schedule ...) except parameters, which merge key by
+// key; null clears a field or a parameter.
 // A full assignment, as the dashboard sends, merges to itself.
 func (a *App) mergeAssignmentChanges(project, process, id string, changes []byte) ([]byte, error) {
 	current, err := a.assignment(project, process, id)
@@ -384,7 +385,31 @@ func (a *App) mergeAssignmentChanges(project, process, id string, changes []byte
 			delete(merged, k)
 			continue
 		}
+		if k == "parameters" {
+			if sent, ok := v.(map[string]any); ok {
+				saved, _ := merged[k].(map[string]any)
+				merged[k] = mergeParameters(saved, sent)
+				continue
+			}
+		}
 		merged[k] = v
 	}
 	return json.Marshal(merged)
+}
+
+// Parameters merge key by key: a sent key sets that value, null removes the
+// key, unsent keys stay. Changing one parameter never drops the others.
+func mergeParameters(saved, sent map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range saved {
+		out[k] = v
+	}
+	for k, v := range sent {
+		if v == nil {
+			delete(out, k)
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }

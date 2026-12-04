@@ -38,7 +38,7 @@ func (a *App) MCPTools() []sdk.Tool {
 	for _, name := range []string{"assignments", "assignment_get", "assignment_create", "assignment_update", "assignment_activate", "assignment_pause", "assignment_archive"} {
 		descriptions[name] = "Manage saved process assignments: separate owners, parameters, schedules, and execution modes. Update requires a paused assignment and expected_revision. Activate only after the process is active."
 	}
-	descriptions["assignment_update"] = "Change a paused assignment. Send only the fields to change in assignment; omitted fields keep their current values, and null clears one (e.g. schedule: null). A sent object such as parameters or roles replaces that whole field. Needs expected_revision. Activate only after the process is active."
+	descriptions["assignment_update"] = "Change a paused assignment. Send only the fields to change in assignment; omitted fields keep their current values, and null clears one (e.g. schedule: null). Parameters merge key by key: sent keys change, unsent keys stay, and a key set to null is removed. Other objects such as roles replace the whole field. Needs expected_revision. Activate only after the process is active."
 	descriptions["assignment_create"] = "After creating a procedure, configure an executor, parameters, and optional schedule. The assignment is always created paused and does not run. Activate it only with explicit user authorization after the process is active."
 	executorRequirements := " Processes automatically attaches its coordination tools to executing agents before dispatch. Executors must also have any apps required by their steps attached and configured."
 	for _, name := range []string{"assignment_create", "assignment_update", "start"} {
