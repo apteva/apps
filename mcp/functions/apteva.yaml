@@ -2,8 +2,15 @@ schema: apteva-app/v1
 
 name: functions
 display_name: Functions
-version: 1.30.0
+version: 1.31.0
 description: |
+  v1.31.0 A per-function capture setting (full, metadata, none) limits what
+  call history stores. metadata stores no input event or response body;
+  none keeps status, timing, exit code, trigger and error type only (no
+  input, response, console output, error message or caller identity), for
+  functions that receive personal data. functions_invocations_purge clears
+  the payloads of a function's earlier calls and keeps them as summaries.
+  Migration 014 only adds columns.
   v1.30.0 The panel has three tabs: Functions, Activity and Performance. The
   Storage tab and the storage warning banner are gone; capacity and memory
   settings moved to the bottom of Performance. Storage health stays
@@ -223,11 +230,13 @@ provides:
     - name: functions_prepare
       description: "Prepare active runtime artifacts without invoking the handler. Args: id or name, warm (default true) to start a worker, wait (default false). Initialization and build scripts can run."
     - name: functions_create
-      description: "Create a function and deploy v1. Args: name, runtime (node|go), source (inline handler) OR (repo_id+repo_path), package_json?, env?, timeout_ms?, max_memory_mb?, function_url?, worker_isolation?, limits?."
+      description: "Create a function and deploy v1. Args: name, runtime (node|go), source (inline handler) OR (repo_id+repo_path), package_json?, env?, timeout_ms?, max_memory_mb?, function_url?, worker_isolation?, limits?, store_responses?, capture? (full|metadata|none)."
     - name: functions_update
-      description: "Update a function's metadata (env, timeout_ms, max_memory_mb, status, function_url, worker_isolation, limits). Source/runtime changes go through functions_deploy."
+      description: "Update a function's metadata (env, timeout_ms, max_memory_mb, status, function_url, worker_isolation, limits, store_responses, capture). Source/runtime changes go through functions_deploy."
     - name: functions_delete
       description: "Delete a function and all its versions + invocation rows."
+    - name: functions_invocations_purge
+      description: "Clear the stored payloads of one function's earlier calls (input event, response body, console output, error message, resource records, caller identity); the calls stay as summaries. Args: id (or name), before? (default now)."
     - name: functions_list
       description: "List functions in the project. Optional filter by runtime, status."
     - name: functions_get
@@ -316,7 +325,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: functions/v1.30.0
+    ref: functions/v1.31.0
     entry: mcp/functions
   port: 8080
   health_check: /health

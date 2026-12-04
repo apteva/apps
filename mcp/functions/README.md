@@ -1,6 +1,8 @@
-# Functions 1.30.0
+# Functions 1.31.0
 
-**New in 1.30.0:** the panel drops its Storage tab and storage banner (storage health stays in the API, `functions_storage` and `storage.alert` events); capacity settings are under Performance.
+**New in 1.31.0:** a per-function `capture` setting (`full`, `metadata`, `none`) limits what call history stores of each call's data, and `functions_invocations_purge` clears earlier calls. See [Captured call data (1.31.0)](#captured-call-data-1310).
+
+**1.30.0:** the panel drops its Storage tab and storage banner (storage health stays in the API, `functions_storage` and `storage.alert` events); capacity settings are under Performance.
 
 **1.29.0:** legacy databases convert themselves so freed space returns to disk; see [STORAGE_MANAGEMENT.md](STORAGE_MANAGEMENT.md#automatic-conversion-129).
 
@@ -64,6 +66,45 @@ immutable, built **version** served by a pool of **warm worker
 processes**: the runtime boots once, loads your handler, and then
 serves invocations over a socketpair — no per-request process spawn,
 cold starts only when no suitable worker is available.
+
+## Captured call data (1.31.0)
+
+Every call is recorded in `function_invocations`. By default the record keeps
+the first 4 KiB of the input event, up to 64 KiB of the response (as
+`store_responses` allows), 16 KiB of console output and the error message,
+in plain text, until retention removes them. For functions that handle
+personal data, set `capture` on `functions_create` / `functions_update` or in
+the panel's function Settings:
+
+| `capture` | Input event | Response | Console output | Error | Caller identity | Status, timing, exit code, trigger |
+| --- | --- | --- | --- | --- | --- | --- |
+| `full` (default) | kept | as `store_responses` allows | kept | kept | kept | kept |
+| `metadata` | not stored | not stored | kept | kept | kept | kept |
+| `none` | not stored | not stored | not stored | error type only (e.g. `timeout`, `error`) | not stored | kept |
+
+- **Use `none` for any function that receives personal data.** Console output
+  and error messages often echo the input (an upstream integration error
+  usually quotes the request), so `none` keeps neither. With `metadata`, the
+  function's author is responsible for not logging personal data.
+- `capture` is the outer limit: `metadata` and `none` override
+  `store_responses`; under `full`, `store_responses` decides response bodies
+  as before.
+- The caller always gets the full result; only the stored copy changes. The
+  call row itself is always kept: with only its metadata, it is the audit
+  record. It stacks with retention: whatever is captured is still removed
+  after the retention days.
+- Records say what they left out: `capture` and `payload_note` on
+  `functions_invocations` / `functions_logs`, and a note in the panel's call
+  details instead of empty fields.
+- Changing `capture` never touches earlier calls. To clear them, run
+  `functions_invocations_purge` with `id` (or `name`) and optionally `before`
+  (RFC 3339 time or `YYYY-MM-DD`, default now). It clears the input, response,
+  console output, error message, resource records and caller identity of that
+  function's finished calls, keeps the rows as summaries, and runs with
+  SQLite `secure_delete` so the cleared content is overwritten in the file.
+  It then empties the WAL (old page copies) if no reader holds it within a
+  second, and reports `wal_cleared`; when false, later checkpoints overwrite
+  them. Copies already in backups are not affected.
 
 ## Panel (1.28.0)
 

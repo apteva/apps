@@ -520,9 +520,10 @@ func TestStageMigrationOnExistingDatabase(t *testing.T) {
 	}
 	apply("012_stages.sql")
 	apply("013_response_storage.sql")
+	apply("014_capture.sql")
 
 	inv, err := dbGetInvocation(db, "p", 1)
-	if err != nil || inv == nil || inv.ResponseBody != "kept" || inv.Stage != "" {
+	if err != nil || inv == nil || inv.ResponseBody != "kept" || inv.Stage != "" || inv.Capture != "" || inv.PayloadNote != "" {
 		t.Fatalf("existing invocation: %v %+v", err, inv)
 	}
 	stages, err := dbListStages(db, "p", 1)

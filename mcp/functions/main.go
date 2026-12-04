@@ -1,4 +1,4 @@
-// Functions v1.30.0 — Lambda-style serverless functions.
+// Functions v1.31.0 — Lambda-style serverless functions.
 //
 // A function is an immutable, built version (functions_deploy) served
 // by a pool of warm worker processes (pool.go / worker.go). The
@@ -151,12 +151,13 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "functions_prepare", Description: "Prepare the active runtime artifact without invoking the handler. Optional warm (default true) boots and validates a worker; module initialization and dependency build scripts may run. wait (default false) waits for preparation.", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"id": map[string]any{"type": "integer"}, "name": map[string]any{"type": "string"}, "_project_id": map[string]any{"type": "string"}, "warm": map[string]any{"type": "boolean"}, "wait": map[string]any{"type": "boolean"}}}, HandlerCtx: a.toolPrepare},
 		{
 			Name:        "functions_create",
-			Description: "Create a function and deploy v1. Args: name, runtime (node|go), source (inline handler — node: `export default async (event, context) => result`; go: `func Handle(event json.RawMessage, ctx *Context) (any, error)`) OR (repo_id+repo_path), package_json?, env?, timeout_ms?, max_memory_mb?, function_url?, store_responses?.",
+			Description: "Create a function and deploy v1. Args: name, runtime (node|go), source (inline handler — node: `export default async (event, context) => result`; go: `func Handle(event json.RawMessage, ctx *Context) (any, error)`) OR (repo_id+repo_path), package_json?, env?, timeout_ms?, max_memory_mb?, function_url?, store_responses?, capture? (full|metadata|none).",
 			InputSchema: schemaObject(map[string]any{
 				"limits":            map[string]any{"type": "object", "description": "Runtime policy: class (interactive/background), concurrency, max_idle_workers, warm_workers (proactive idle target, default 0), idle_timeout_ms, queue_timeout_ms, app_timeout_ms, integration_timeout_ms. Zero durations inherit defaults."},
 				"invocation_policy": invocationPolicySchema(),
 				"worker_isolation":  workerIsolationSchema(),
 				"store_responses":   storeResponsesSchema(),
+				"capture":           captureSchema(),
 				"access":            map[string]any{"type": "object", "description": "Optional apps and integrations arrays of app.tool or app.* rules. Empty arrays deny calls."},
 				"name":              map[string]any{"type": "string"},
 				"runtime":           map[string]any{"type": "string", "enum": []any{"node", "go"}},
@@ -177,7 +178,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "functions_update",
-			Description: "Update a function's metadata: env, timeout_ms, max_memory_mb, status, function_url, store_responses. Source / runtime changes go through functions_deploy. Args: id (or name) + the fields to change.",
+			Description: "Update a function's metadata: env, timeout_ms, max_memory_mb, status, function_url, store_responses, capture. Source / runtime changes go through functions_deploy. Args: id (or name) + the fields to change.",
 			InputSchema: schemaObject(map[string]any{
 				"id":                map[string]any{"type": "integer"},
 				"name":              map[string]any{"type": "string"},
@@ -190,6 +191,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"invocation_policy": invocationPolicySchema(),
 				"worker_isolation":  workerIsolationSchema(),
 				"store_responses":   storeResponsesSchema(),
+				"capture":           captureSchema(),
 				"access":            map[string]any{"type": "object", "description": "Optional apps and integrations arrays of app.tool or app.* rules. Empty arrays deny calls."},
 			}, nil),
 			Handler: a.toolUpdate,
@@ -202,6 +204,16 @@ func (a *App) MCPTools() []sdk.Tool {
 				"name": map[string]any{"type": "string"},
 			}, nil),
 			Handler: a.toolDelete,
+		},
+		{
+			Name:        "functions_invocations_purge",
+			Description: "Clear the stored payloads of one function's earlier calls: input event, response body, console output, error message, resource records and caller identity. The calls stay as summaries (status, timing, exit code, trigger). Returns purged and wal_cleared. Use it after switching a function to capture metadata or none. Args: id (or name), before? (RFC 3339 time or YYYY-MM-DD; default now).",
+			InputSchema: schemaObject(map[string]any{
+				"id":     map[string]any{"type": "integer"},
+				"name":   map[string]any{"type": "string"},
+				"before": map[string]any{"type": "string", "description": "Only calls started before this time (RFC 3339 or YYYY-MM-DD). Default now."},
+			}, nil),
+			Handler: a.toolInvocationsPurge,
 		},
 		{
 			Name:        "functions_list",

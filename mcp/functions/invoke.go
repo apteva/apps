@@ -105,15 +105,20 @@ func invokeFunctionWithStream(ctx *sdk.AppCtx, parent context.Context, fn *Funct
 		eventLog = strings.ReplaceAll(eventLog, fn.FunctionURL.Token, "[redacted]")
 	}
 	eventLog = redactSecrets(eventLog, fn.Env)
+	if fn.Capture == captureMetadata || fn.Capture == captureNone {
+		eventLog = "" // capture metadata/none: the input event is never stored
+	}
 	// Nested calls brokered by this invocation inherit its stage name.
 	parent = context.WithValue(parent, stageContextKey{}, fn.stage)
 	invokeCtx = context.WithValue(invokeCtx, stageContextKey{}, fn.stage)
-	inv := &Invocation{FunctionID: fn.ID, VersionID: fn.ActiveVersionID, Stage: fn.stage, ConfigHash: configHash(fn), StartedAt: started.Format(time.RFC3339Nano), Status: "running", TriggerKind: triggerKind, EventJSON: truncate(eventLog, eventJSONCap), Truncated: len(eventLog) > eventJSONCap}
+	inv := &Invocation{FunctionID: fn.ID, VersionID: fn.ActiveVersionID, Stage: fn.stage, ConfigHash: configHash(fn), Capture: fn.Capture, StartedAt: started.Format(time.RFC3339Nano), Status: "running", TriggerKind: triggerKind, EventJSON: truncate(eventLog, eventJSONCap), Truncated: len(eventLog) > eventJSONCap}
 	identityJSON, err := json.Marshal(security.Identity)
 	if err != nil {
 		return nil, err
 	}
-	inv.Identity = identityJSON
+	if fn.Capture != captureNone {
+		inv.Identity = identityJSON // capture none keeps no caller identity
+	}
 	id, err := dbInsertInvocation(ctx.AppDB(), fn.ProjectID, inv, p.owner.id)
 	if err != nil {
 		return nil, fmt.Errorf("record invocation: %w", err)
@@ -191,6 +196,24 @@ func invokeFunctionWithStream(ctx *sdk.AppCtx, parent context.Context, fn *Funct
 		}
 		successDays := invocationStoragePolicy().SuccessDays
 		storedResponse, omitted := responseStorage(fn.StoreResponses, authenticated, ok, successDays, redactSecrets(res.Response, fn.Env))
+		switch fn.Capture {
+		case captureMetadata, captureNone:
+			if res.Response != "" {
+				storedResponse, omitted = "", captureOmitted(fn.Capture)
+			}
+		}
+		if fn.Capture == captureNone {
+			// Console output and error messages can echo the input (an
+			// upstream integration error often quotes the request), so none
+			// keeps the error type only.
+			logs, storedError = "", ""
+			if !ok {
+				storedError = res.ErrorCode
+				if storedError == "" {
+					storedError = res.Status
+				}
+			}
+		}
 		err := finishInvocationRecord(ctx.AppDB(), invocationFinish{
 			ID: id, ProjectID: fn.ProjectID, StartedAt: inv.StartedAt,
 			FinishedAt: time.Now().UTC().Format(time.RFC3339Nano), DurationMS: res.DurationMS,

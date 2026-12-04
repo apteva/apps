@@ -70,6 +70,11 @@ func validateFunctionArgs(args map[string]any, create bool) error {
 			return err
 		}
 	}
+	if raw, has := args["capture"]; has {
+		if err := validateCapture(raw); err != nil {
+			return err
+		}
+	}
 	if raw, has := args["invocation_policy"]; has {
 		if _, err := parseInvocationPolicy(raw); err != nil {
 			return err

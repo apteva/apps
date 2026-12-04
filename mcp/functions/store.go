@@ -20,6 +20,7 @@ import (
 type Function struct {
 	WorkerIsolation    string             `json:"worker_isolation"`
 	StoreResponses     string             `json:"store_responses"`
+	Capture            string             `json:"capture"`
 	InvocationPolicy   *InvocationPolicy  `json:"invocation_policy,omitempty"`
 	Limits             RuntimePolicy      `json:"limits"`
 	RuntimeReadiness   *RuntimeReadiness  `json:"runtime_readiness,omitempty"`
@@ -117,8 +118,15 @@ type Invocation struct {
 	// ResponseOmitted names why the body was not stored (authenticated,
 	// policy_never, errors_only or success_details_disabled).
 	ResponseOmitted string `json:"response_omitted,omitempty"`
-	Stderr          string `json:"stderr,omitempty"`
-	Error           string `json:"error,omitempty"`
+	// Capture is the capture mode the call was recorded under (1.31.0;
+	// empty for older rows). metadata and none mean the payload fields were
+	// never stored, not that they were empty.
+	Capture string `json:"capture,omitempty"`
+	// PayloadNote explains fields that were never stored, so an empty value
+	// is not mistaken for a bug.
+	PayloadNote string `json:"payload_note,omitempty"`
+	Stderr      string `json:"stderr,omitempty"`
+	Error       string `json:"error,omitempty"`
 }
 
 type FunctionFilter struct {
@@ -203,6 +211,12 @@ func dbCreateFunction(db *sql.DB, pid string, fn *Function) (*Function, error) {
 	if err := validateStoreResponses(fn.StoreResponses); err != nil {
 		return nil, err
 	}
+	if fn.Capture == "" {
+		fn.Capture = captureFull
+	}
+	if err := validateCapture(fn.Capture); err != nil {
+		return nil, err
+	}
 	fn.TimeoutMS = clampInt(fn.TimeoutMS, defaultTimeout, 1, maxTimeoutMS)
 	fn.MaxMemoryMB = clampInt(fn.MaxMemoryMB, defaultMemoryMB, 1, maxMemoryMB)
 
@@ -220,12 +234,12 @@ func dbCreateFunction(db *sql.DB, pid string, fn *Function) (*Function, error) {
 		`INSERT INTO functions (
 			project_id, name, runtime, source_kind, source, repo_id, repo_path,
 			source_hash, env_json, timeout_ms, max_memory_mb, status,
-			function_url_json, created_at, updated_at, instance_key, access_json, worker_isolation, store_responses
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, lower(hex(randomblob(16))), ?, ?, ?)`,
+			function_url_json, created_at, updated_at, instance_key, access_json, worker_isolation, store_responses, capture
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, lower(hex(randomblob(16))), ?, ?, ?, ?)`,
 		pid, fn.Name, fn.Runtime, fn.SourceKind,
 		nullStr(fn.Source), nullableInt64Ptr(fn.RepoID), nullStr(fn.RepoPath),
 		fn.SourceHash, envJSON, fn.TimeoutMS, fn.MaxMemoryMB,
-		fnURLJSON, now, now, accessJSON(fn.Access), fn.WorkerIsolation, fn.StoreResponses)
+		fnURLJSON, now, now, accessJSON(fn.Access), fn.WorkerIsolation, fn.StoreResponses, fn.Capture)
 	if err != nil {
 		return nil, err
 	}
@@ -350,6 +364,13 @@ func dbUpdateFunction(db *sql.DB, pid string, id int64, patch map[string]any, ne
 			return nil, err
 		}
 		sets = append(sets, "store_responses = ?")
+		args = append(args, raw)
+	}
+	if raw, has := patch["capture"]; has {
+		if err := validateCapture(raw); err != nil {
+			return nil, err
+		}
+		sets = append(sets, "capture = ?")
 		args = append(args, raw)
 	}
 	if newSourceHash != "" {
@@ -497,7 +518,7 @@ const fnColumns = `id, project_id, name, runtime, source_kind,
 		source_hash, COALESCE(env_json,''),
 		timeout_ms, max_memory_mb, status,
 		COALESCE(function_url_json,''),
-		active_version_id, created_at, updated_at, instance_key, deployment_revision, COALESCE(access_json,''), COALESCE((SELECT policy_json FROM function_runtime_policies WHERE function_id=functions.id),'{}'), COALESCE((SELECT policy_json FROM function_invocation_policies WHERE function_id=functions.id),'null'), worker_isolation, store_responses`
+		active_version_id, created_at, updated_at, instance_key, deployment_revision, COALESCE(access_json,''), COALESCE((SELECT policy_json FROM function_runtime_policies WHERE function_id=functions.id),'{}'), COALESCE((SELECT policy_json FROM function_invocation_policies WHERE function_id=functions.id),'null'), worker_isolation, store_responses, capture`
 
 type scanRow interface {
 	Scan(dest ...any) error
@@ -513,7 +534,7 @@ func scanFunction(row scanRow) (*Function, error) {
 		&fn.SourceHash, &envJSON,
 		&fn.TimeoutMS, &fn.MaxMemoryMB, &fn.Status,
 		&fnURLJSON,
-		&activeVer, &fn.CreatedAt, &fn.UpdatedAt, &fn.InstanceKey, &fn.DeploymentRevision, &accessJSON, &policyJSON, &invocationPolicyJSON, &fn.WorkerIsolation, &fn.StoreResponses)
+		&activeVer, &fn.CreatedAt, &fn.UpdatedAt, &fn.InstanceKey, &fn.DeploymentRevision, &accessJSON, &policyJSON, &invocationPolicyJSON, &fn.WorkerIsolation, &fn.StoreResponses, &fn.Capture)
 	if err != nil {
 		return nil, err
 	}
@@ -695,13 +716,13 @@ func dbInsertInvocation(db *sql.DB, pid string, inv *Invocation, owner ...string
 	res, err := tx.Exec(
 		`INSERT INTO function_invocations (
 			project_id, function_id, started_at, finished_at, duration_ms,
-			status, exit_code, trigger_kind, event_json, response_body, stderr, error, version_id, config_hash, truncated, stage
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			status, exit_code, trigger_kind, event_json, response_body, stderr, error, version_id, config_hash, truncated, stage, capture
+		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		pid, inv.FunctionID,
 		inv.StartedAt, nullStr(inv.FinishedAt), inv.DurationMS,
 		inv.Status, inv.ExitCode, inv.TriggerKind,
 		nullStr(inv.EventJSON), nullStr(inv.ResponseBody),
-		nullStr(inv.Stderr), nullStr(inv.Error), nullableInt64Ptr(inv.VersionID), inv.ConfigHash, inv.Truncated, nullStr(inv.Stage))
+		nullStr(inv.Stderr), nullStr(inv.Error), nullableInt64Ptr(inv.VersionID), inv.ConfigHash, inv.Truncated, nullStr(inv.Stage), nullStr(inv.Capture))
 	if err != nil {
 		return 0, err
 	}
@@ -721,13 +742,18 @@ func dbInsertInvocation(db *sql.DB, pid string, inv *Invocation, owner ...string
 }
 
 func scanInvocation(row scanRow, inv *Invocation) error {
-	return row.Scan(&inv.ID, &inv.FunctionID, &inv.FunctionName, &inv.StartedAt, &inv.FinishedAt,
+	err := row.Scan(&inv.ID, &inv.FunctionID, &inv.FunctionName, &inv.StartedAt, &inv.FinishedAt,
 		&inv.DurationMS, &inv.Status, &inv.ExitCode,
 		&inv.TriggerKind, &inv.EventJSON, &inv.ResponseBody,
 		&inv.Stderr, &inv.Error, &inv.VersionID, &inv.ConfigHash, &inv.Truncated,
 		&inv.BuildMS, &inv.QueueMS, &inv.ColdStartMS, &inv.ExecutionMS,
 		&inv.Resources, &inv.Identity, &inv.DetailsExpired, &inv.Stage,
-		&inv.ResponseBytes, &inv.ResponseOmitted)
+		&inv.ResponseBytes, &inv.ResponseOmitted, &inv.Capture)
+	if err != nil {
+		return err
+	}
+	inv.PayloadNote = capturePayloadNote(inv.Capture)
+	return nil
 }
 
 func dbListInvocations(db *sql.DB, pid string, fnID int64, limit int, before ...int64) ([]*Invocation, error) {
@@ -738,7 +764,7 @@ func dbListInvocations(db *sql.DB, pid string, fnID int64, limit int, before ...
 		`SELECT i.id, i.function_id, f.name, i.started_at, COALESCE(i.finished_at,''),
 			COALESCE(i.duration_ms,0), i.status, COALESCE(i.exit_code,0),
 			i.trigger_kind, COALESCE(i.event_json,''), COALESCE(i.response_body,''),
-			COALESCE(i.stderr,''), COALESCE(i.error,''), i.version_id, COALESCE(i.config_hash,''), i.truncated,i.build_ms,i.queue_ms,i.cold_start_ms,i.execution_ms,COALESCE((SELECT resources_json FROM function_invocation_resources WHERE invocation_id=i.id),'null'),COALESCE((SELECT identity_json FROM function_invocation_identities WHERE invocation_id=i.id),'null'),i.details_expired,COALESCE(i.stage,''),i.response_bytes,COALESCE(i.response_omitted,'')
+			COALESCE(i.stderr,''), COALESCE(i.error,''), i.version_id, COALESCE(i.config_hash,''), i.truncated,i.build_ms,i.queue_ms,i.cold_start_ms,i.execution_ms,COALESCE((SELECT resources_json FROM function_invocation_resources WHERE invocation_id=i.id),'null'),COALESCE((SELECT identity_json FROM function_invocation_identities WHERE invocation_id=i.id),'null'),i.details_expired,COALESCE(i.stage,''),i.response_bytes,COALESCE(i.response_omitted,''),COALESCE(i.capture,'')
 		 FROM function_invocations i JOIN functions f ON f.id=i.function_id AND f.project_id=i.project_id
 		 WHERE i.project_id = ? AND i.function_id = ? AND (?=0 OR i.id<?)
 		 ORDER BY i.id DESC LIMIT ?`,
@@ -764,7 +790,7 @@ func dbGetInvocation(db *sql.DB, pid string, id int64) (*Invocation, error) {
 		`SELECT i.id, i.function_id, f.name, i.started_at, COALESCE(i.finished_at,''),
 			COALESCE(i.duration_ms,0), i.status, COALESCE(i.exit_code,0),
 			i.trigger_kind, COALESCE(i.event_json,''), COALESCE(i.response_body,''),
-			COALESCE(i.stderr,''), COALESCE(i.error,''), i.version_id, COALESCE(i.config_hash,''), i.truncated,i.build_ms,i.queue_ms,i.cold_start_ms,i.execution_ms,COALESCE((SELECT resources_json FROM function_invocation_resources WHERE invocation_id=i.id),'null'),COALESCE((SELECT identity_json FROM function_invocation_identities WHERE invocation_id=i.id),'null'),i.details_expired,COALESCE(i.stage,''),i.response_bytes,COALESCE(i.response_omitted,'')
+			COALESCE(i.stderr,''), COALESCE(i.error,''), i.version_id, COALESCE(i.config_hash,''), i.truncated,i.build_ms,i.queue_ms,i.cold_start_ms,i.execution_ms,COALESCE((SELECT resources_json FROM function_invocation_resources WHERE invocation_id=i.id),'null'),COALESCE((SELECT identity_json FROM function_invocation_identities WHERE invocation_id=i.id),'null'),i.details_expired,COALESCE(i.stage,''),i.response_bytes,COALESCE(i.response_omitted,''),COALESCE(i.capture,'')
 		 FROM function_invocations i JOIN functions f ON f.id=i.function_id AND f.project_id=i.project_id
 		 WHERE i.project_id = ? AND i.id = ?`,
 		pid, id)
@@ -839,7 +865,7 @@ func invocationHistoryDetailsQuery(pid string, ids []int64) (string, []any) {
 			i.trigger_kind, '', '', '', COALESCE(i.error,''), i.version_id, COALESCE(i.config_hash,''), i.truncated,
 			i.build_ms,i.queue_ms,i.cold_start_ms,i.execution_ms,
 			COALESCE((SELECT resources_json FROM function_invocation_resources WHERE invocation_id=i.id),'null'),
-			COALESCE((SELECT identity_json FROM function_invocation_identities WHERE invocation_id=i.id),'null'),i.details_expired,COALESCE(i.stage,''),i.response_bytes,COALESCE(i.response_omitted,'')
+			COALESCE((SELECT identity_json FROM function_invocation_identities WHERE invocation_id=i.id),'null'),i.details_expired,COALESCE(i.stage,''),i.response_bytes,COALESCE(i.response_omitted,''),COALESCE(i.capture,'')
 		 FROM function_invocations i JOIN functions f ON f.id=i.function_id AND f.project_id=i.project_id
 		 WHERE i.project_id = ? AND i.id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + `)`, args
 }
