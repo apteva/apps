@@ -2,6 +2,11 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Read tools marked read-only (0.30.1)
+
+Read tools such as `runs` and `run_get` carry `readOnlyHint`, so read-only tool
+searches find them. See `docs-release-0.30.1.md`.
+
 ## Notes for the next run (0.30.0)
 
 Leave notes on an assignment for its next run; runs mark one-time notes handled

@@ -80,6 +80,16 @@ func (a *App) consolidatedHandler(tool string) func(context.Context, *sdk.AppCtx
 	}
 }
 
+// readOnlyTools never change state. They carry the standard MCP readOnlyHint
+// so agents that search for read-only tools find them; without it Core guesses
+// from the name, and names like run_get or runs are not classed as reads.
+var readOnlyTools = map[string]bool{
+	"list": true, "get": true, "validate_definition": true, "runs": true, "run_get": true, "run_evidence": true,
+	"summary_get": true, "memory_list": true, "notes": true, "run_ratings": true, "quality_get": true,
+	"review_queue": true, "assignments": true, "step_get": true, "step_read": true,
+	"trigger_sources": true, "triggers": true, "trigger_get": true, "trigger_events": true,
+}
+
 func consolidatedTools(a *App, tools []sdk.Tool) []sdk.Tool {
 	out := make([]sdk.Tool, 0, len(tools))
 	for _, tool := range tools {
@@ -94,7 +104,7 @@ func consolidatedTools(a *App, tools []sdk.Tool) []sdk.Tool {
 		out = append(out, tool)
 	}
 	revision := map[string]any{"type": "integer", "minimum": 1}
-	return append(out,
+	out = append(out,
 		sdk.Tool{Name: "status", Description: "Change a procedure's status. active: only with explicit user authorization, after review; an unassigned procedure schedules no work. paused: stop future scheduled runs without interrupting current work. draft: return to draft for editing; stops new runs, existing runs continue. archived: retire it. Check sync_pending before claiming success.",
 			InputSchema: object([]string{"process_id", "status"}, map[string]any{"process_id": textField("Process ID"), "status": map[string]any{"type": "string", "enum": []string{"active", "paused", "draft", "archived"}}}),
 			HandlerCtx:  a.consolidatedHandler("status")},
@@ -105,4 +115,10 @@ func consolidatedTools(a *App, tools []sdk.Tool) []sdk.Tool {
 			InputSchema: object([]string{"process_id", "trigger_id", "status", "expected_revision"}, map[string]any{"process_id": textField("Process ID"), "trigger_id": textField("Trigger ID"), "status": map[string]any{"type": "string", "enum": []string{"active", "paused", "archived"}}, "expected_revision": revision}),
 			HandlerCtx:  a.consolidatedHandler("trigger_status")},
 	)
+	for i := range out {
+		if readOnlyTools[out[i].Name] {
+			out[i].Annotations = map[string]any{"readOnlyHint": true}
+		}
+	}
+	return out
 }
