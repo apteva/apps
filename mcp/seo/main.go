@@ -39,7 +39,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: seo
 display_name: SEO
-version: 0.8.0
+version: 0.8.1
 description: Generic SEO research workbench — locale-aware domains, keywords, rankings, backlinks behind one pluggable provider integration. A global install shares market data and a keyword library across projects.
 author: Apteva
 scopes: [project, global]
@@ -176,6 +176,10 @@ func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 // cached ranking and opportunity tools remain read-only.
 
 func (a *App) HTTPRoutes() []sdk.Route {
+	return requireProjectForRoutes(a.httpRoutes())
+}
+
+func (a *App) httpRoutes() []sdk.Route {
 	return []sdk.Route{
 		{Pattern: "/rank-tracking/settings", Handler: a.handleRankTrackingSettings},
 		{Pattern: "/rank-tracking/", Handler: a.handleRankTrackingItem},
@@ -197,6 +201,10 @@ func (a *App) HTTPRoutes() []sdk.Route {
 // ─── MCP tools ───────────────────────────────────────────────────
 
 func (a *App) MCPTools() []sdk.Tool {
+	return requireProjectForTools(a.mcpTools())
+}
+
+func (a *App) mcpTools() []sdk.Tool {
 	return []sdk.Tool{
 		{Name: "search_engines_list",
 			Description: "List supported search engines and their generic SEO capabilities. Args: none. Google is the default search_engine.",

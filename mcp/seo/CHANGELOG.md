@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1
+
+- In a global install, reject project-data tools and routes called without a
+  project instead of writing rows no project can see. Catalog tools
+  (search engines, providers, locations) still work without one.
+- Add `cmd/seo-merge` to combine several project installs' databases into one
+  database for a global install.
+
 ## 0.8.0
 
 - Share market data across projects in a global install. Keyword metrics and

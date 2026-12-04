@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: seo
 display_name: SEO
-version: 0.8.0
+version: 0.8.1
 description: |
   Generic SEO research workbench. Track domains, keywords, rankings,
   and backlinks; pull metrics from any provider behind one pluggable
@@ -96,6 +96,8 @@ description: |
         starts a fetch pays, and concurrent fetches of the same data wait
         for one provider call. Adds a shared keyword and domain library
         (shared by default, per-project opt-out) and a monthly spend view.
+  v0.8.1: a global install requires a project on every project-data call,
+        and cmd/seo-merge combines project installs into one database.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/seo
