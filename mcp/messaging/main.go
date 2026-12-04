@@ -462,7 +462,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			Description: "Register a sender with a bound SES or Gmail email connection, or Twilio phone connection. Gmail adopts verified send-as aliases; SES also supports domains and inbound bootstrap. " +
 				"SES mailboxes use verify_email; SES domains use DKIM/SPF/DMARC and optional inbound bootstrap. Gmail addresses must already be verified send-as aliases. SMS numbers adopt a selected Twilio or Telnyx connection; WhatsApp retains the legacy Twilio binding. receive_only disables sending and automatic routing while keeping the inbox active. " +
 				"Args: address (required), channel? (email|sms|whatsapp), connection_id? (bound email account), inbound? (SES), publish_dns? (SES), spf?, dmarc?, mail_from?, mail_from_sub?, region?, bucket_name?, topic_name?, rule_set_name?, rule_name?, inbound_recipient? (what the receipt rule matches: the domain, or a parent suffix like .apteva.dev so one rule covers every subdomain), display_name?, set_default?. " +
-				"Idempotent. Writes a row in the local senders table. Returns {address, kind, dkim_tokens?, dns_records?, inbound:{bootstrapped, …}, steps[]}.",
+				"Idempotent. Writes a row in the local senders table and records the calling agent, app or user as created_by. A mailbox is refused when its parent domain identity is missing, deleted or in another project. Returns {address, kind, dkim_tokens?, dns_records?, inbound:{bootstrapped, …}, steps[]}.",
 			InputSchema: schemaObject(map[string]any{
 				"receive_only":         map[string]any{"type": "boolean", "description": "Disable outbound sends and automatic inbound routing for this number; refresh preserves the setting."},
 				"messaging_profile_id": map[string]any{"type": "string"},
@@ -485,7 +485,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"display_name":         map[string]any{"type": "string"},
 				"set_default":          map[string]any{"type": "boolean"},
 			}, []string{"address"}),
-			Handler: a.toolSendersCreate,
+			HandlerCtx: a.toolSendersCreateCtx,
 		},
 		{
 			Name:        "senders_refresh",

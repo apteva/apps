@@ -29,6 +29,7 @@ package main
 // idempotent — re-running senders_create converges on the same state.
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -67,6 +68,9 @@ type sendersCreateReq struct {
 	SetDefault       bool   `json:"set_default"`   // make this the default sender for (project, channel)
 	ConnectionID     int64  `json:"connection_id"` // bound provider connection; default binding when omitted
 	ProjectID        string `json:"-"`             // resolved from args / env; not user-supplied
+	// Creator is who asked for this sender: from the platform's Caller
+	// (tools) or the operator header (HTTP). Never from the body.
+	Creator creator `json:"-"`
 }
 
 type bootstrapStep struct {
@@ -130,6 +134,7 @@ func (a *App) handleSendersCreate(w http.ResponseWriter, r *http.Request) {
 	if pid, _ := resolveProjectFromRequest(r); pid != "" {
 		body.ProjectID = pid
 	}
+	body.Creator = creatorFromRequest(r)
 	out, err := a.sendersCreateImpl(globalCtx, body)
 	if err != nil {
 		httpErr(w, http.StatusBadRequest, err.Error())
@@ -138,8 +143,18 @@ func (a *App) handleSendersCreate(w http.ResponseWriter, r *http.Request) {
 	httpJSON(w, out)
 }
 
-// MCP entry point — args mirror sendersCreateReq.
+// MCP entry point — args mirror sendersCreateReq. The registered
+// handler is toolSendersCreateCtx, which records the calling agent,
+// app or user as the creator.
+func (a *App) toolSendersCreateCtx(c context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return a.toolSendersCreateAs(ctx, args, creatorFromContext(c))
+}
+
 func (a *App) toolSendersCreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return a.toolSendersCreateAs(ctx, args, creator{})
+}
+
+func (a *App) toolSendersCreateAs(ctx *sdk.AppCtx, args map[string]any, who creator) (any, error) {
 	for _, key := range []string{"receive_only", "allow_shared_profile"} {
 		if value, present := args[key]; present {
 			if _, ok := value.(bool); !ok {
@@ -192,10 +207,19 @@ func (a *App) toolSendersCreate(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	if pid, err := resolveProjectFromArgs(args); err == nil {
 		body.ProjectID = pid
 	}
+	body.Creator = who
 	return a.sendersCreateImpl(ctx, body)
 }
 
 func (a *App) sendersCreateImpl(ctx *sdk.AppCtx, req sendersCreateReq) (result *sendersCreateResp, resultErr error) {
+	// Rows that already exist keep their creator; only rows this call
+	// brings into being (or revives) get attributed to the caller.
+	stampCreator := a.snapshotCreatorTargets(ctx, req)
+	defer func() {
+		if resultErr == nil && result != nil {
+			stampCreator()
+		}
+	}()
 	defer func() {
 		if resultErr != nil || result == nil || !req.SetDefault {
 			return
@@ -341,12 +365,13 @@ func (a *App) sendersCreateEmailViaParentDomain(ctx *sdk.AppCtx, pid string, ses
 	// is still pending (or its DKIM DNS failed to publish) was the "lie
 	// about success" bug — the panel showed green for a mailbox that
 	// couldn't actually send yet.
-	var parentID int64
-	parentVerified := false
-	if parentIdentity != nil {
-		parentID = parentIdentity.ID
-		parentVerified = parentIdentity.Verified && parentIdentity.DeletedAt == nil
+	// Never link the mailbox to a parent the domain flow didn't leave
+	// live in this project (deleted, missing, lookup error).
+	if parentIdentity == nil || parentIdentity.DeletedAt != nil {
+		return nil, fmt.Errorf("parent domain %s has no live identity in this project; create the domain first", parent)
 	}
+	parentID := parentIdentity.ID
+	parentVerified := parentIdentity.Verified
 	mboxStatus := "pending"
 	mboxDkim := resp.DkimStatus
 	if parentVerified {
@@ -355,7 +380,7 @@ func (a *App) sendersCreateEmailViaParentDomain(ctx *sdk.AppCtx, pid string, ses
 			mboxDkim = "SUCCESS"
 		}
 	}
-	a.persistSenderRow(ctx, pid, &senderUpsert{
+	if err := a.persistSenderRow(ctx, pid, &senderUpsert{
 		ProjectID:            pid,
 		Channel:              "email",
 		Address:              addr,
@@ -370,7 +395,9 @@ func (a *App) sendersCreateEmailViaParentDomain(ctx *sdk.AppCtx, pid string, ses
 		DkimStatus:           mboxDkim,
 		ParentIdentityID:     parentID,
 		MarkSyncedNow:        true,
-	}, resp)
+	}, resp); err != nil {
+		return nil, err
+	}
 	if parentVerified {
 		resp.Pending = false
 		resp.NextStep = fmt.Sprintf("inherits DKIM from %s — ready to send", parent)
@@ -435,7 +462,7 @@ func (a *App) sendersCreateEmail(ctx *sdk.AppCtx, pid string, connID int64, addr
 	}
 	resp.Steps = append(resp.Steps, bootstrapStep{Step: "ses_verify_email", OK: true})
 	resp.NextStep = verifyNextStepHint("email")
-	a.persistSenderRow(ctx, pid, &senderUpsert{
+	if err := a.persistSenderRow(ctx, pid, &senderUpsert{
 		ProjectID:            pid,
 		Channel:              "email",
 		Address:              addr,
@@ -448,7 +475,9 @@ func (a *App) sendersCreateEmail(ctx *sdk.AppCtx, pid string, connID int64, addr
 		VerificationStatus:   "pending",
 		SendingEnabled:       true,
 		MarkSyncedNow:        true,
-	}, resp)
+	}, resp); err != nil {
+		return nil, err
+	}
 	return resp, nil
 }
 
@@ -1046,23 +1075,80 @@ func inboundConfigJSON(inb *sendersCreateInbound) string {
 	return string(b)
 }
 
+// snapshotCreatorTargets notes which of the rows senders_create may
+// write (the sender, the domain identity, a mailbox's parent domain)
+// don't exist live yet, and returns a func that stamps req.Creator on
+// those rows once the create succeeded.
+func (a *App) snapshotCreatorTargets(ctx *sdk.AppCtx, req sendersCreateReq) func() {
+	db := ctx.AppDB()
+	if db == nil || req.Creator.Type == "" {
+		return func() {}
+	}
+	pid := req.ProjectID
+	if pid == "" {
+		pid = strings.TrimSpace(os.Getenv("APTEVA_PROJECT_ID"))
+	}
+	channel := strings.ToLower(strings.TrimSpace(req.Channel))
+	addr := strings.ToLower(strings.TrimSpace(stripScheme(req.Address)))
+	if channel == "" {
+		channel = inferChannelFromAddress(addr)
+	}
+	if channel == "" {
+		channel = "email"
+	}
+	if pid == "" || addr == "" {
+		return func() {}
+	}
+	senderNew := false
+	if s, err := dbFindSender(db, pid, channel, addr); err == nil && (s == nil || s.DeletedAt != nil) {
+		senderNew = true
+	}
+	domain := ""
+	if channel == "email" {
+		domain = addr
+		if i := strings.LastIndex(addr, "@"); i >= 0 {
+			domain = addr[i+1:]
+		}
+	}
+	domainNew := false
+	if domain != "" {
+		if d, err := dbFindIdentity(db, pid, "email_domain", domain); err == nil && (d == nil || d.DeletedAt != nil) {
+			domainNew = true
+		}
+	}
+	return func() {
+		if senderNew {
+			if s, err := dbFindSender(db, pid, channel, addr); err == nil && s != nil && s.DeletedAt == nil {
+				_ = dbStampSenderCreator(db, s.ID, req.Creator)
+			}
+		}
+		if domainNew {
+			if d, err := dbFindIdentity(db, pid, "email_domain", domain); err == nil && d != nil && d.DeletedAt == nil {
+				_ = dbStampIdentityCreator(db, d.ID, req.Creator)
+			}
+		}
+	}
+}
+
 // persistSenderRow upserts the local row + optionally flips the
 // default flag when req.SetDefault is true. Failures get appended as
 // a non-fatal "persist_local" step — the provider work already
 // succeeded so we don't roll that back; the next senders_refresh
 // will reconcile.
-func (a *App) persistSenderRow(ctx *sdk.AppCtx, pid string, u *senderUpsert, resp *sendersCreateResp) {
+func (a *App) persistSenderRow(ctx *sdk.AppCtx, pid string, u *senderUpsert, resp *sendersCreateResp) error {
 	db := ctx.AppDB()
 	if db == nil {
-		return
+		return nil
 	}
 	id, err := dbUpsertSender(db, u)
 	if err != nil {
-		resp.Steps = append(resp.Steps, bootstrapStep{Step: "persist_local", OK: false, Error: err.Error()})
-		return
+		// A mailbox that couldn't be saved (bad parent identity, owned
+		// by another connection) is a failed create, not a warning.
+		return fmt.Errorf("save sender %s: %w", u.Address, err)
 	}
 	step := bootstrapStep{Step: "persist_local", OK: true, Detail: fmt.Sprintf("sender id=%d", id)}
 	resp.Steps = append(resp.Steps, step)
+	return nil
 }
 
 // sendersCreatePhone — Twilio branch. Adopts an already-purchased
@@ -1230,7 +1316,7 @@ func (a *App) sendersCreatePhone(ctx *sdk.AppCtx, pid, channel, addr string, req
 			inboundCfg = string(b)
 		}
 	}
-	a.persistSenderRow(ctx, pid, &senderUpsert{
+	if err := a.persistSenderRow(ctx, pid, &senderUpsert{
 		ProjectID:            pid,
 		Channel:              channel,
 		Address:              addr,
@@ -1245,7 +1331,9 @@ func (a *App) sendersCreatePhone(ctx *sdk.AppCtx, pid, channel, addr string, req
 		InboundBootstrapped:  resp.Inbound != nil && resp.Inbound.Bootstrapped,
 		InboundConfig:        inboundCfg,
 		MarkSyncedNow:        true,
-	}, resp)
+	}, resp); err != nil {
+		return nil, err
+	}
 
 	if err := setReceiveOnly(ctx, pid, channel, addr, req.ReceiveOnly); err != nil {
 		return nil, err
@@ -1361,7 +1449,7 @@ func (a *App) sendersCreateWhatsApp(ctx *sdk.AppCtx, pid, addr string, req sende
 		}
 	}
 
-	a.persistSenderRow(ctx, pid, &senderUpsert{
+	if err := a.persistSenderRow(ctx, pid, &senderUpsert{
 		ProjectID:            pid,
 		Channel:              "whatsapp",
 		Address:              addr,
@@ -1376,7 +1464,9 @@ func (a *App) sendersCreateWhatsApp(ctx *sdk.AppCtx, pid, addr string, req sende
 		InboundBootstrapped:  resp.Inbound != nil && resp.Inbound.Bootstrapped,
 		InboundConfig:        inboundCfg,
 		MarkSyncedNow:        true,
-	}, resp)
+	}, resp); err != nil {
+		return nil, err
+	}
 	if verified {
 		if doInbound {
 			resp.NextStep = "WhatsApp sender " + addr + " is approved and ready to send + receive WhatsApp via messaging."

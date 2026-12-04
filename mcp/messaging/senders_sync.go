@@ -163,19 +163,20 @@ func (a *App) refreshSESIdentities(ctx *sdk.AppCtx, pid string, connID int64) er
 		v, ok := inventory[r.Address]
 		parentID := int64(0)
 		if r.ParentIdentityID != nil {
-			parentID = *r.ParentIdentityID
-			parent, err := dbGetIdentity(ctx.AppDB(), parentID)
+			parent, err := liveParentIdentity(ctx, pid, r)
 			if err != nil {
 				return err
 			}
 			if parent != nil {
+				parentID = parent.ID
 				v, ok = inventory[parent.Address]
 			}
-		} else if !ok {
+		}
+		if parentID == 0 && !ok {
 			v, ok = inventory[parentDomainOf(r.Address)]
 		}
 		if !ok {
-			if parentID != 0 {
+			if parentID != 0 || r.ParentIdentityID != nil {
 				if _, err := ctx.AppDB().Exec(`UPDATE senders SET verified=0,sending_enabled=0,verification_status='missing',last_synced_at=CURRENT_TIMESTAMP,last_sync_error='' WHERE id=?`, r.ID); err != nil {
 					return err
 				}
@@ -189,6 +190,30 @@ func (a *App) refreshSESIdentities(ctx *sdk.AppCtx, pid string, connID int64) er
 		}
 	}
 	return nil
+}
+
+// liveParentIdentity returns the mailbox's parent domain when it is
+// still a live email_domain in the same project. A dead link (parent
+// deleted, missing or in another project) is re-pointed at the live
+// domain anchor for the mailbox's domain when there is one; otherwise
+// nil, and the row keeps its link so delete still skips SES (an
+// inherited mailbox never had its own SES identity).
+func liveParentIdentity(ctx *sdk.AppCtx, pid string, r *senderRow) (*identityRow, error) {
+	parent, err := dbGetIdentity(ctx.AppDB(), *r.ParentIdentityID)
+	if err != nil {
+		return nil, err
+	}
+	if parent != nil && parent.ProjectID == pid && parent.Kind == "email_domain" && parent.DeletedAt == nil {
+		return parent, nil
+	}
+	anchor, err := dbFindIdentity(ctx.AppDB(), pid, "email_domain", parentDomainOf(r.Address))
+	if err != nil || anchor == nil || anchor.DeletedAt != nil {
+		return nil, err
+	}
+	if _, err := ctx.AppDB().Exec(`UPDATE senders SET parent_identity_id=? WHERE id=?`, anchor.ID, r.ID); err != nil {
+		return nil, err
+	}
+	return anchor, nil
 }
 
 // parentDomainOf returns the domain part of a mailbox address — e.g.
@@ -463,6 +488,9 @@ func identityRowToMap(r *identityRow) map[string]any {
 		"verification_status":    r.VerificationStatus,
 		"dkim_status":            r.DkimStatus,
 		"inbound_bootstrapped":   r.InboundBootstrapped,
+	}
+	if by := creatorFields(r.CreatedByType, r.CreatedByID, r.CreatedByName); by != nil {
+		m["created_by"] = by
 	}
 	if r.InboundConfig != "" {
 		var cfg map[string]any
