@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: saas
 display_name: SaaS
-version: 0.21.1
+version: 0.21.2
 description: |
   Shared SaaS access control for Apteva apps. SaaS packages installed
   apps into sellable plans, creates customer accounts backed by Auth
@@ -133,6 +133,11 @@ description: |
   account and closes its open checkout. A retry keeps that decision. A
   payment that still lands on a cancelled account no longer reactivates it;
   it is logged as invoice.paid_after_cancel for a refund.
+  v0.21.2 fixes a paid account's default cancel ending it at once: the
+  "never paid" check also reads the paid invoice, paid billing operation,
+  active checkout and checkout.paid / invoice.paid events, and a
+  fulfillment's stored output is written onto the current account metadata
+  so it can no longer put checkout_status back to awaiting_payment.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/saas
