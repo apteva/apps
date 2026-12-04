@@ -40,7 +40,7 @@ const (
 //     one at period end.
 //   - otherwise the plan's cancel_at_period_end setting.
 func (a *App) decideCancelAtPeriodEnd(ctx *sdk.AppCtx, pid string, acct *Account, immediate bool) bool {
-	if immediate || accountAwaitingFirstPayment(acct) {
+	if immediate || dbAccountAwaitingFirstPayment(ctx.AppDB(), pid, acct) {
 		return false
 	}
 	if prev := subscriptionCancelState(acct); len(prev) > 0 && int64Arg(prev, "subscription_id") == int64PtrValue(acct.SubscriptionID) {

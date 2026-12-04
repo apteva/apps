@@ -272,7 +272,7 @@ func (a *App) scheduleAccountCancel(ctx *sdk.AppCtx, args map[string]any) (map[s
 	if err != nil || acct == nil {
 		return nil, false, firstErr(err, errors.New("account not found"))
 	}
-	if acct.Status == StatusCancelled || int64PtrValue(acct.SubscriptionID) == 0 || accountAwaitingFirstPayment(acct) || !a.accountCancelAtPeriodEnd(ctx, pid, acct) {
+	if acct.Status == StatusCancelled || int64PtrValue(acct.SubscriptionID) == 0 || dbAccountAwaitingFirstPayment(ctx.AppDB(), pid, acct) || !a.accountCancelAtPeriodEnd(ctx, pid, acct) {
 		return nil, false, nil
 	}
 	db := ctx.AppDB()

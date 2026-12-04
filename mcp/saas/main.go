@@ -2597,11 +2597,7 @@ func (a *App) applyFulfillmentStore(ctx *sdk.AppCtx, pid string, acct *Account, 
 	if len(store) == 0 {
 		return nil
 	}
-	meta := mapFromAny(acct.Metadata)
-	if meta == nil {
-		meta = map[string]any{}
-	}
-	changed := false
+	values := map[string]any{}
 	for target, rawSource := range store {
 		sourcePath := strFromAny(rawSource)
 		if sourcePath == "" {
@@ -2615,13 +2611,48 @@ func (a *App) applyFulfillmentStore(ctx *sdk.AppCtx, pid string, acct *Account, 
 		if target == "" {
 			continue
 		}
-		setPathValue(meta, strings.Split(target, "."), value)
-		changed = true
+		values[target] = value
 	}
-	if !changed {
+	if len(values) == 0 {
 		return nil
 	}
-	return dbAccountSetMetadata(ctx.AppDB(), pid, acct.ID, meta)
+	// v0.21.2: apply the stored values to the account's current metadata, not
+	// to acct's copy. A fulfillment call can take seconds, and a concurrent
+	// handler (the paid invoice completing the checkout) may have changed the
+	// metadata meanwhile; rewriting the old copy put it back.
+	return dbAccountUpdateMetadata(ctx.AppDB(), pid, acct.ID, func(meta map[string]any) {
+		for target, value := range values {
+			setPathValue(meta, strings.Split(target, "."), value)
+		}
+	})
+}
+
+// dbAccountUpdateMetadata applies update to the account's current metadata in
+// one transaction, so keys written by other handlers are kept.
+func dbAccountUpdateMetadata(db *sql.DB, pid, id string, update func(meta map[string]any)) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var raw string
+	if err := tx.QueryRow(`SELECT COALESCE(metadata_json,'{}') FROM saas_accounts WHERE project_id=? AND id=?`, pid, id).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("account not found")
+		}
+		return err
+	}
+	meta := map[string]any{}
+	if strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+			return err
+		}
+	}
+	update(meta)
+	if _, err := tx.Exec(`UPDATE saas_accounts SET metadata_json=?, updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=?`, jsonOrEmpty(meta, "{}"), pid, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func fulfillmentTemplateContext(pid string, acct *Account, customer *Customer, plan *Plan) map[string]any {
@@ -2903,7 +2934,7 @@ func (a *App) setAccountStatus(ctx *sdk.AppCtx, args map[string]any, status, eve
 	if err != nil {
 		return nil, err
 	}
-	skipFulfillment := fe == "account_past_due" && accountAwaitingFirstPayment(acct)
+	skipFulfillment := fe == "account_past_due" && dbAccountAwaitingFirstPayment(ctx.AppDB(), pid, acct)
 	if transition.Status != "completed" && skipFulfillment {
 		_ = recordEvent(ctx.AppDB(), pid, acct.ID, "fulfillment.skipped", actor(args), map[string]any{
 			"event": fe, "lifecycle_event": event, "reason": "awaiting_first_payment",
@@ -6573,6 +6604,10 @@ func newID(prefix string) string {
 // "active" once the first invoice is paid, so later renewal failures still run
 // them. A trial account had access, so a failed first charge after the trial
 // still runs them too.
+//
+// It reads only the account metadata. Callers that decide what to do with a
+// real account use dbAccountAwaitingFirstPayment, which also checks the
+// durable payment records.
 func accountAwaitingFirstPayment(acct *Account) bool {
 	if acct == nil {
 		return false
@@ -6586,4 +6621,27 @@ func accountAwaitingFirstPayment(acct *Account) bool {
 		return true
 	}
 	return false
+}
+
+// dbAccountAwaitingFirstPayment is accountAwaitingFirstPayment checked
+// against the durable payment records (v0.21.2): an account whose metadata
+// still says awaiting_payment but that has a paid SaaS invoice, a paid
+// commerce operation, an active checkout or a checkout.paid / invoice.paid
+// event has paid. Stale metadata must never make a paid account look unpaid.
+func dbAccountAwaitingFirstPayment(db *sql.DB, pid string, acct *Account) bool {
+	if !accountAwaitingFirstPayment(acct) {
+		return false
+	}
+	var paid int
+	err := db.QueryRow(`SELECT
+		EXISTS(SELECT 1 FROM saas_commerce_operations WHERE project_id=? AND account_id=? AND status='paid') OR
+		EXISTS(SELECT 1 FROM saas_billing_invoices WHERE project_id=? AND account_id=? AND status='paid') OR
+		EXISTS(SELECT 1 FROM saas_checkouts WHERE project_id=? AND account_id=? AND status IN ('active','trialing')) OR
+		EXISTS(SELECT 1 FROM saas_events WHERE project_id=? AND account_id=? AND event_type IN ('checkout.paid','invoice.paid'))`,
+		pid, acct.ID, pid, acct.ID, pid, acct.ID, pid, acct.ID).Scan(&paid)
+	if err != nil {
+		// Unknown: treat as paid, so a cancel never ends a paid period early.
+		return false
+	}
+	return paid == 0
 }

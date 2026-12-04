@@ -254,6 +254,15 @@ reactivate the account or its subscription: the commerce operation moves to
 An `invoice.voided` or failed payment on a cancelled account never moves it
 or its subscription to `past_due`. Requires Billing 0.13.0 or later.
 
+"Never paid" (v0.21.2) is read from the durable records, not only
+`checkout_status` in the account metadata: a paid SaaS invoice, a paid billing
+operation, an active or trialing checkout, or a `checkout.paid` /
+`invoice.paid` event means the account has paid, so its default cancel waits
+for the period end. Values a plan action stores (`store`) are written onto the
+account's current metadata in one transaction, so a slow fulfillment that
+finishes after the checkout completed no longer restores an old
+`checkout_status`.
+
 The request is recorded in the account metadata under `subscription_cancel`
 (`requested`, `done` or `failed`, with attempts and the last error). A failed
 call never rolls the account back: it is retried by a repeated
