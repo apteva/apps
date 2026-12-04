@@ -22,9 +22,31 @@ interface BookingType {
   crm_enabled: boolean;
   active: boolean;
   availability_rules: AvailabilityRules;
-  intake_schema: unknown[];
+  intake_schema: IntakeQuestion[] | null;
+  email_enabled: boolean;
+  email_sender: string;
+  email_from_name: string;
+  email_reply_to: string;
+  email_language: "en" | "fr";
   public_url?: string;
 }
+
+type IntakeQuestionType = "text" | "textarea" | "email" | "url" | "phone" | "select";
+
+interface IntakeQuestion {
+  key: string;
+  label: string;
+  type: IntakeQuestionType;
+  required?: boolean;
+  options?: string[];
+  placeholder?: string;
+}
+
+const suggestedQuestions: IntakeQuestion[] = [
+  { key: "company", label: "Company", type: "text" },
+  { key: "website", label: "Website", type: "url", placeholder: "example.com" },
+  { key: "goal", label: "What would you like help with?", type: "textarea" },
+];
 
 interface Booking {
   id: number;
@@ -82,6 +104,12 @@ type DraftType = {
   buffer_after_minutes: number;
   working_hours: Record<string, { start: string; end: string }>;
   availability_extra: Record<string, unknown>;
+  email_enabled: boolean;
+  email_sender: string;
+  email_from_name: string;
+  email_reply_to: string;
+  email_language: "en" | "fr";
+  intake: IntakeQuestion[];
 };
 
 const emptyDraft: DraftType = {
@@ -105,6 +133,12 @@ const emptyDraft: DraftType = {
     wed: { start: "09:00", end: "17:00" }, thu: { start: "09:00", end: "17:00" }, fri: { start: "09:00", end: "17:00" },
   },
   availability_extra: {},
+  email_enabled: true,
+  email_sender: "",
+  email_from_name: "",
+  email_reply_to: "",
+  email_language: "en",
+  intake: [],
 };
 
 const newDraft = (): DraftType => ({
@@ -112,6 +146,7 @@ const newDraft = (): DraftType => ({
   calendar_ids: [],
   working_hours: Object.fromEntries(Object.entries(emptyDraft.working_hours).map(([day, hours]) => [day, { ...hours }])),
   availability_extra: {},
+  intake: [],
 });
 
 export default function BookingsPanel({ projectId }: NativePanelProps) {
@@ -542,7 +577,84 @@ function Editor({
       <Field label="Description">
         <textarea value={draft.description} maxLength={10000} onChange={(e) => update({ description: e.target.value })} rows={3} className="input" />
       </Field>
+      <InviteeEmailFields draft={draft} update={update} />
+      <IntakeQuestionsEditor questions={draft.intake} onChange={(intake) => update({ intake })} />
     </PanelSection>
+  );
+}
+
+function InviteeEmailFields({ draft, update }: { draft: DraftType; update: (patch: Partial<DraftType>) => void }) {
+  return (
+    <div className="space-y-3 border-t border-border pt-3">
+      <label className="flex items-center gap-2 text-xs text-text-muted">
+        <input type="checkbox" checked={draft.email_enabled} onChange={(e) => update({ email_enabled: e.target.checked })} />
+        Email the invitee: confirmation with calendar invite, reminders 24 h and 1 h before, and reschedule and cancel notices
+      </label>
+      {draft.email_enabled && (
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <Field label="Sender address">
+              <input value={draft.email_sender} maxLength={320} placeholder="Project default sender" onChange={(e) => update({ email_sender: e.target.value })} className="input" />
+            </Field>
+            <Field label="Sender name">
+              <input value={draft.email_from_name} maxLength={120} placeholder="Brand or person" onChange={(e) => update({ email_from_name: e.target.value })} className="input" />
+            </Field>
+            <Field label="Reply-to">
+              <input value={draft.email_reply_to} maxLength={320} placeholder="Optional" onChange={(e) => update({ email_reply_to: e.target.value })} className="input" />
+            </Field>
+            <Field label="Email language">
+              <select value={draft.email_language} onChange={(e) => update({ email_language: e.target.value === "fr" ? "fr" : "en" })} className="input">
+                <option value="en">English</option>
+                <option value="fr">French</option>
+              </select>
+            </Field>
+          </div>
+          <div className="text-xs text-text-dim">Sent through Messaging, which must be connected to Bookings. The sender must be a verified Messaging sender; leave it empty to use the project default.</div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function IntakeQuestionsEditor({ questions, onChange }: { questions: IntakeQuestion[]; onChange: (questions: IntakeQuestion[]) => void }) {
+  const set = (index: number, patch: Partial<IntakeQuestion>) => onChange(questions.map((q, i) => (i === index ? { ...q, ...patch } : q)));
+  const missingSuggestions = suggestedQuestions.filter((s) => !questions.some((q) => q.key === s.key));
+  return (
+    <div className="space-y-2 border-t border-border pt-3">
+      <div className="text-xs text-text-muted">Questions on the booking page</div>
+      {questions.length === 0 && <div className="text-xs text-text-dim">Name, email and phone are always asked. Without questions the page also shows an optional Notes field.</div>}
+      {questions.map((q, index) => (
+        <div key={index} className="rounded border border-border p-2 space-y-2">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+            <input value={q.label} maxLength={200} placeholder="Question" onChange={(e) => set(index, { label: e.target.value })} className="input md:col-span-2" />
+            <select value={q.type} onChange={(e) => set(index, { type: e.target.value as IntakeQuestionType })} className="input">
+              <option value="text">Short text</option>
+              <option value="textarea">Long text</option>
+              <option value="email">Email</option>
+              <option value="url">Website</option>
+              <option value="phone">Phone</option>
+              <option value="select">Choice</option>
+            </select>
+          </div>
+          {q.type === "select" && (
+            <input value={(q.options || []).join(", ")} placeholder="Choices, separated by commas" onChange={(e) => set(index, { options: e.target.value.split(",") })} className="input" />
+          )}
+          <div className="flex items-center gap-3 text-xs text-text-muted">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={Boolean(q.required)} onChange={(e) => set(index, { required: e.target.checked })} />
+              Required
+            </label>
+            <button type="button" className="ml-auto text-text-dim hover:text-text" onClick={() => onChange(questions.filter((_, i) => i !== index))}>Remove</button>
+          </div>
+        </div>
+      ))}
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="px-2 py-1 text-xs border border-border rounded hover:bg-bg-input disabled:opacity-50" disabled={questions.length >= 20} onClick={() => onChange([...questions, { key: "", label: "", type: "text" }])}>Add question</button>
+        {missingSuggestions.length > 0 && (
+          <button type="button" className="px-2 py-1 text-xs border border-border rounded hover:bg-bg-input disabled:opacity-50" disabled={questions.length + missingSuggestions.length > 20} onClick={() => onChange([...questions, ...missingSuggestions.map((q) => ({ ...q }))])}>Add suggested questions</button>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -567,6 +679,12 @@ function typeToDraft(type: BookingType): DraftType {
     buffer_after_minutes: rules.buffer_after_minutes ?? 0,
     working_hours: Object.fromEntries(Object.entries(rules.working_hours || {}).map(([day, hours]) => [day, { ...hours }])),
     availability_extra: extra,
+    email_enabled: Boolean(type.email_enabled),
+    email_sender: type.email_sender || "",
+    email_from_name: type.email_from_name || "",
+    email_reply_to: type.email_reply_to || "",
+    email_language: type.email_language === "fr" ? "fr" : "en",
+    intake: Array.isArray(type.intake_schema) ? type.intake_schema.map((q) => ({ ...q, options: q.options ? [...q.options] : undefined })) : [],
   };
 }
 
@@ -592,7 +710,37 @@ function draftToPayload(draft: DraftType) {
       buffer_after_minutes: draft.buffer_after_minutes,
       working_hours: draft.working_hours,
     },
+    email_enabled: draft.email_enabled,
+    email_sender: draft.email_sender.trim(),
+    email_from_name: draft.email_from_name.trim(),
+    email_reply_to: draft.email_reply_to.trim(),
+    email_language: draft.email_language,
+    intake_schema: intakeForSave(draft.intake),
   };
+}
+
+function questionKey(label: string, taken: Set<string>) {
+  let base = label.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 36);
+  if (!/^[a-z]/.test(base)) base = `q_${base}`.replace(/_+$/, "");
+  let key = base || "question";
+  for (let n = 2; taken.has(key); n++) key = `${base}_${n}`;
+  return key;
+}
+
+// Questions keep their key once saved; a new one gets a key from its label.
+function intakeForSave(questions: IntakeQuestion[]): IntakeQuestion[] {
+  const taken = new Set(questions.map((q) => q.key).filter(Boolean));
+  return questions
+    .filter((q) => q.label.trim())
+    .map((q) => {
+      const key = q.key || questionKey(q.label, taken);
+      taken.add(key);
+      const out: IntakeQuestion = { key, label: q.label.trim(), type: q.type };
+      if (q.required) out.required = true;
+      if (q.placeholder?.trim()) out.placeholder = q.placeholder.trim();
+      if (q.type === "select") out.options = (q.options || []).map((o) => o.trim()).filter(Boolean);
+      return out;
+    });
 }
 
 function PanelSection({ title, children }: { title: string; children: React.ReactNode }) {

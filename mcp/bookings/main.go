@@ -30,7 +30,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: bookings
 display_name: Bookings
-version: 0.4.0
+version: 0.5.0
 description: Calendly-style booking links for client meetings.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/bookings
@@ -62,6 +62,12 @@ requires:
       capabilities: [contact.read, contact.write]
       required: false
       label: "CRM"
+    - role: messaging
+      kind: app
+      compatible_app_names: [messaging]
+      capabilities: [message.send]
+      required: false
+      label: "Messaging"
 provides:
   http_routes:
     - prefix: /public/
@@ -76,8 +82,8 @@ provides:
     - { name: booking_types_update, description: "Patch a booking type." }
     - { name: booking_types_archive, description: "Archive a booking type." }
     - { name: bookings_find_slots, description: "Find slots for a booking type." }
-    - { name: bookings_create, description: "Create a booking." }
-    - { name: bookings_get, description: "Fetch one booking." }
+    - { name: bookings_create, description: "Create a booking and queue the invitee's emails." }
+    - { name: bookings_get, description: "Fetch one booking and its invitee emails." }
     - { name: bookings_list, description: "List bookings." }
     - { name: bookings_reschedule, description: "Reschedule a booking." }
     - { name: bookings_cancel, description: "Cancel a booking." }
@@ -228,7 +234,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 
 func (a *App) OnUnmount(*sdk.AppCtx) error       { return nil }
 func (a *App) Channels() []sdk.ChannelFactory    { return nil }
-func (a *App) Workers() []sdk.Worker             { return nil }
+func (a *App) Workers() []sdk.Worker             { return []sdk.Worker{a.notificationWorker()} }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 
 func (a *App) HTTPRoutes() []sdk.Route {
@@ -251,13 +257,15 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "booking_types_get", Description: "Fetch a booking type by id or slug. Args: id? or slug?.", InputSchema: schemaObject(map[string]any{
 			"id": map[string]any{"type": "integer"}, "slug": map[string]any{"type": "string"},
 		}, nil), Handler: a.toolBookingTypesGet},
-		{Name: "booking_types_create", Description: "Create a booking type. Args: title, duration_minutes?, slug?, description?, timezone?, calendar_ids?, destination_calendar_id?, location_kind?, location_value?, calls_enabled?, crm_enabled?, availability_rules?, intake_schema?.", InputSchema: schemaObject(map[string]any{
+		{Name: "booking_types_create", Description: "Create a booking type. Args: title, duration_minutes?, slug?, description?, timezone?, calendar_ids?, destination_calendar_id?, location_kind?, location_value?, calls_enabled?, crm_enabled?, availability_rules?, intake_schema?, email_enabled?, email_sender?, email_from_name?, email_reply_to?, email_language?. intake_schema is an array of {key, label, type (text|textarea|email|url|phone|select), required?, options? (select), placeholder?}; the public page asks these questions. Invitee emails (sent through Messaging when it is connected): email_enabled (default true), email_sender (a verified Messaging sender; empty uses the project default), email_from_name, email_reply_to, email_language (en|fr).", InputSchema: schemaObject(map[string]any{
+			"email_enabled": map[string]any{"type": "boolean"}, "email_sender": map[string]any{"type": "string"}, "email_from_name": map[string]any{"type": "string"}, "email_reply_to": map[string]any{"type": "string"}, "email_language": map[string]any{"type": "string", "enum": []string{"en", "fr"}},
 			"title": map[string]any{"type": "string"}, "duration_minutes": map[string]any{"type": "integer"}, "slug": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"},
 			"timezone": map[string]any{"type": "string"}, "calendar_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "destination_calendar_id": map[string]any{"type": "integer"},
 			"location_kind": map[string]any{"type": "string"}, "location_value": map[string]any{"type": "string"}, "calls_enabled": map[string]any{"type": "boolean"}, "crm_enabled": map[string]any{"type": "boolean"},
 			"availability_rules": map[string]any{"type": "object"}, "intake_schema": map[string]any{"type": "array"}, "confirmation_policy": map[string]any{"type": "object"},
 		}, []string{"title"}), Handler: a.toolBookingTypesCreate},
-		{Name: "booking_types_update", Description: "Patch a booking type. Args: id plus any mutable fields.", InputSchema: schemaObject(map[string]any{
+		{Name: "booking_types_update", Description: "Patch a booking type. Args: id plus any mutable fields, including the intake_schema and email_* fields of booking_types_create.", InputSchema: schemaObject(map[string]any{
+			"email_enabled": map[string]any{"type": "boolean"}, "email_sender": map[string]any{"type": "string"}, "email_from_name": map[string]any{"type": "string"}, "email_reply_to": map[string]any{"type": "string"}, "email_language": map[string]any{"type": "string", "enum": []string{"en", "fr"}},
 			"id": map[string]any{"type": "integer"}, "title": map[string]any{"type": "string"}, "slug": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"},
 			"duration_minutes": map[string]any{"type": "integer"}, "timezone": map[string]any{"type": "string"}, "calendar_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "destination_calendar_id": map[string]any{"type": "integer"},
 			"location_kind": map[string]any{"type": "string"}, "location_value": map[string]any{"type": "string"}, "calls_enabled": map[string]any{"type": "boolean"}, "crm_enabled": map[string]any{"type": "boolean"}, "active": map[string]any{"type": "boolean"},
@@ -267,10 +275,10 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "bookings_find_slots", Description: "Find available slots for a booking type. Args: booking_type_id? or slug?, window_start?, window_end?, limit?.", InputSchema: schemaObject(map[string]any{
 			"booking_type_id": map[string]any{"type": "integer"}, "slug": map[string]any{"type": "string"}, "window_start": map[string]any{"type": "string"}, "window_end": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"},
 		}, nil), Handler: a.toolBookingsFindSlots},
-		{Name: "bookings_create", Description: "Create a booking after revalidating availability. Args: booking_type_id? or slug?, start_at, invitee_name?, invitee_email, invitee_phone?, intake_answers?, idempotency_key?.", InputSchema: schemaObject(map[string]any{
-			"booking_type_id": map[string]any{"type": "integer"}, "slug": map[string]any{"type": "string"}, "start_at": map[string]any{"type": "string"}, "invitee_name": map[string]any{"type": "string"}, "invitee_email": map[string]any{"type": "string"}, "invitee_phone": map[string]any{"type": "string"}, "intake_answers": map[string]any{"type": "object"}, "source": map[string]any{"type": "string"}, "idempotency_key": map[string]any{"type": "string"},
+		{Name: "bookings_create", Description: "Create a booking after revalidating availability. Args: booking_type_id? or slug?, start_at, invitee_name?, invitee_email, invitee_phone?, invitee_timezone? (IANA, used for email times), intake_answers? (checked against the type's intake questions), idempotency_key?. Queues the invitee's confirmation and reminder emails when the type has emails on.", InputSchema: schemaObject(map[string]any{
+			"booking_type_id": map[string]any{"type": "integer"}, "slug": map[string]any{"type": "string"}, "start_at": map[string]any{"type": "string"}, "invitee_name": map[string]any{"type": "string"}, "invitee_email": map[string]any{"type": "string"}, "invitee_phone": map[string]any{"type": "string"}, "intake_answers": map[string]any{"type": "object"}, "invitee_timezone": map[string]any{"type": "string"}, "source": map[string]any{"type": "string"}, "idempotency_key": map[string]any{"type": "string"},
 		}, []string{"start_at"}), Handler: a.toolBookingsCreate},
-		{Name: "bookings_get", Description: "Fetch one booking. Args: id.", InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "integer"}}, []string{"id"}), Handler: a.toolBookingsGet},
+		{Name: "bookings_get", Description: "Fetch one booking and its invitee emails (notifications: kind, status, scheduled_for, sent_at, error). Args: id.", InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "integer"}}, []string{"id"}), Handler: a.toolBookingsGet},
 		{Name: "bookings_list", Description: "List bookings. Args: status?, active?, calls_only?, booking_type_id?, from?, to?, ends_after?, order? (asc|desc), limit?.", InputSchema: schemaObject(map[string]any{
 			"status": map[string]any{"type": "string"}, "active": map[string]any{"type": "boolean"}, "calls_only": map[string]any{"type": "boolean"}, "booking_type_id": map[string]any{"type": "integer"}, "from": map[string]any{"type": "string"}, "to": map[string]any{"type": "string"}, "ends_after": map[string]any{"type": "string"}, "order": map[string]any{"type": "string", "enum": []string{"asc", "desc"}}, "limit": map[string]any{"type": "integer"},
 		}, nil), Handler: a.toolBookingsList},
@@ -305,6 +313,11 @@ type BookingType struct {
 	AvailabilityRules     json.RawMessage `json:"availability_rules"`
 	IntakeSchema          json.RawMessage `json:"intake_schema"`
 	ConfirmationPolicy    json.RawMessage `json:"confirmation_policy"`
+	EmailEnabled          bool            `json:"email_enabled"`
+	EmailSender           string          `json:"email_sender"`
+	EmailFromName         string          `json:"email_from_name"`
+	EmailReplyTo          string          `json:"email_reply_to"`
+	EmailLanguage         string          `json:"email_language"`
 	CreatedAt             string          `json:"created_at"`
 	UpdatedAt             string          `json:"updated_at"`
 	PublicURL             string          `json:"public_url,omitempty"`
@@ -333,6 +346,8 @@ type Booking struct {
 	RescheduleToken         string          `json:"reschedule_token,omitempty"`
 	IdempotencyKey          string          `json:"-"`
 	Source                  string          `json:"source"`
+	InviteeTimezone         string          `json:"invitee_timezone,omitempty"`
+	ICSSequence             int             `json:"-"`
 	CreatedAt               string          `json:"created_at"`
 	UpdatedAt               string          `json:"updated_at"`
 	PublicManageURL         string          `json:"public_manage_url,omitempty"`
@@ -394,7 +409,7 @@ func (a *App) toolBookingTypesList(ctx *sdk.AppCtx, args map[string]any) (any, e
 	qargs = append(qargs, limit)
 	rows, err := ctx.AppDB().Query(`SELECT id, project_id, slug, title, description, duration_minutes, timezone, location_kind, location_value,
 		       target_kind, calendar_ids, destination_calendar_id, agent_instance_id, calls_enabled, crm_enabled, active,
-		       availability_rules, intake_schema, confirmation_policy, created_at, updated_at
+		       availability_rules, intake_schema, confirmation_policy, email_enabled, email_sender, email_from_name, email_reply_to, email_language, created_at, updated_at
 		  FROM booking_types WHERE `+where+` ORDER BY title LIMIT ?`, qargs...)
 	if err != nil {
 		return nil, err
@@ -471,6 +486,18 @@ func (a *App) toolBookingTypesCreate(ctx *sdk.AppCtx, args map[string]any) (any,
 	if err != nil {
 		return nil, err
 	}
+	if intake, err = normalizedIntakeSchema(intake); err != nil {
+		return nil, err
+	}
+	email := emailSettings{
+		Sender:   strings.TrimSpace(strArg(args, "email_sender")),
+		FromName: strings.TrimSpace(strArg(args, "email_from_name")),
+		ReplyTo:  strings.TrimSpace(strArg(args, "email_reply_to")),
+		Language: strArgDefault(args, "email_language", "en"),
+	}
+	if err := validateEmailSettings(email); err != nil {
+		return nil, err
+	}
 	policy, err := jsonStringArg(args, "confirmation_policy", "{}")
 	if err != nil {
 		return nil, err
@@ -506,12 +533,14 @@ func (a *App) toolBookingTypesCreate(ctx *sdk.AppCtx, args map[string]any) (any,
 		`INSERT INTO booking_types
 		   (project_id, slug, title, description, duration_minutes, timezone, location_kind, location_value,
 		    target_kind, calendar_ids, destination_calendar_id, agent_instance_id, calls_enabled, crm_enabled, active,
-		    availability_rules, intake_schema, confirmation_policy)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'human', ?, ?, '', ?, ?, 1, ?, ?, ?)`,
+		    availability_rules, intake_schema, confirmation_policy,
+		    email_enabled, email_sender, email_from_name, email_reply_to, email_language)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'human', ?, ?, '', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		pid, slug, title, strArg(args, "description"), duration, timezone,
 		locationKind, strArg(args, "location_value"), string(calIDs), int64Arg(args, "destination_calendar_id"),
 		boolToInt(callsEnabled), boolToInt(boolArg(args, "crm_enabled", true)),
 		availability, intake, policy,
+		boolToInt(boolArg(args, "email_enabled", true)), email.Sender, email.FromName, email.ReplyTo, email.Language,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert booking type: %w", err)
@@ -639,10 +668,27 @@ func (a *App) toolBookingTypesUpdate(ctx *sdk.AppCtx, args map[string]any) (any,
 		}
 		add("destination_calendar_id", destinationID)
 	}
-	for _, key := range []string{"calls_enabled", "crm_enabled", "active"} {
+	for _, key := range []string{"calls_enabled", "crm_enabled", "active", "email_enabled"} {
 		if _, ok := args[key]; ok {
 			add(key, boolToInt(boolArg(args, key, false)))
 		}
+	}
+	email := emailSettings{Sender: bt.EmailSender, FromName: bt.EmailFromName, ReplyTo: bt.EmailReplyTo, Language: bt.EmailLanguage}
+	emailChanged := false
+	for key, field := range map[string]*string{"email_sender": &email.Sender, "email_from_name": &email.FromName, "email_reply_to": &email.ReplyTo, "email_language": &email.Language} {
+		if _, ok := args[key]; ok {
+			*field = strings.TrimSpace(strArg(args, key))
+			emailChanged = true
+		}
+	}
+	if emailChanged {
+		if err := validateEmailSettings(email); err != nil {
+			return nil, err
+		}
+		add("email_sender", email.Sender)
+		add("email_from_name", email.FromName)
+		add("email_reply_to", email.ReplyTo)
+		add("email_language", email.Language)
 	}
 	for _, key := range []string{"availability_rules", "intake_schema", "confirmation_policy"} {
 		if _, ok := args[key]; ok {
@@ -652,6 +698,11 @@ func (a *App) toolBookingTypesUpdate(ctx *sdk.AppCtx, args map[string]any) (any,
 			}
 			if key == "availability_rules" {
 				if err := validateAvailabilityJSON(s); err != nil {
+					return nil, err
+				}
+			}
+			if key == "intake_schema" {
+				if s, err = normalizedIntakeSchema(s); err != nil {
 					return nil, err
 				}
 			}
@@ -756,17 +807,26 @@ func (a *App) toolBookingsCreate(ctx *sdk.AppCtx, args map[string]any) (any, err
 	if len(answers) > 64*1024 {
 		return nil, errors.New("intake_answers must be at most 64 KiB")
 	}
+	if answers, err = validateIntakeAnswers(bt, answers); err != nil {
+		return nil, err
+	}
+	inviteeTimezone := strings.TrimSpace(strArg(args, "invitee_timezone"))
+	if inviteeTimezone != "" {
+		if _, err := time.LoadLocation(inviteeTimezone); err != nil || len(inviteeTimezone) > 128 || inviteeTimezone == "Local" {
+			inviteeTimezone = ""
+		}
+	}
 	cancelToken := randomToken()
 	rescheduleToken := randomToken()
 	res, err := ctx.AppDB().Exec(
 		`INSERT INTO bookings
 		   (project_id, booking_type_id, status, start_at, end_at, timezone, invitee_name, invitee_email,
 		    invitee_phone, intake_answers, assigned_target_kind, assigned_agent_instance_id,
-		    cancellation_token, reschedule_token, source, idempotency_key)
-		 VALUES (?, ?, 'confirmed', ?, ?, ?, ?, ?, ?, ?, 'human', '', ?, ?, ?, ?)`,
+		    cancellation_token, reschedule_token, source, idempotency_key, invitee_timezone)
+		 VALUES (?, ?, 'confirmed', ?, ?, ?, ?, ?, ?, ?, 'human', '', ?, ?, ?, ?, ?)`,
 		pid, bt.ID, start.UTC().Format(time.RFC3339), end.UTC().Format(time.RFC3339), bt.Timezone,
 		strArg(args, "invitee_name"), strArg(args, "invitee_email"), strArg(args, "invitee_phone"), answers,
-		cancelToken, rescheduleToken, strArgDefault(args, "source", "manual"), idempotencyKey,
+		cancelToken, rescheduleToken, strArgDefault(args, "source", "manual"), idempotencyKey, inviteeTimezone,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("insert booking: %w", err)
@@ -803,6 +863,7 @@ func (a *App) toolBookingsCreate(ctx *sdk.AppCtx, args map[string]any) (any, err
 	}
 	a.recordEvent(ctx, pid, id, "created", map[string]any{"source": b.Source})
 	a.emitBooking(ctx, pid, "booking.created", bt, b)
+	a.queueInviteeEmails(ctx, pid, bt, b, "created")
 	return map[string]any{"booking": b, "booking_type": bt}, nil
 }
 
@@ -822,7 +883,11 @@ func (a *App) toolBookingsGet(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if b == nil {
 		return map[string]any{"booking": nil, "found": false}, nil
 	}
-	return map[string]any{"booking": b, "found": true}, nil
+	notifications, err := listBookingNotifications(ctx, pid, id)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"booking": b, "found": true, "notifications": notifications}, nil
 }
 
 func (a *App) toolBookingsList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -879,7 +944,7 @@ func (a *App) toolBookingsList(ctx *sdk.AppCtx, args map[string]any) (any, error
 		       invitee_name, invitee_email, invitee_phone, intake_answers,
 		       calendar_event_id, calls_room_id, calls_guest_join_url, calls_host_join_url, crm_contact_id,
 		       assigned_target_kind, assigned_agent_instance_id, cancellation_token, reschedule_token,
-		       source, idempotency_key, created_at, updated_at
+		       source, idempotency_key, invitee_timezone, ics_sequence, created_at, updated_at
 		  FROM bookings WHERE `+strings.Join(where, " AND ")+` ORDER BY start_at `+order+`, id `+order+` LIMIT ?`, qargs...)
 	if err != nil {
 		return nil, err
@@ -970,6 +1035,7 @@ func (a *App) toolBookingsReschedule(ctx *sdk.AppCtx, args map[string]any) (any,
 		ctx.Logger().Warn("bookings crm activity failed", "err", err.Error(), "booking_id", id, "event", "rescheduled")
 	}
 	a.emitBooking(ctx, pid, "booking.rescheduled", bt, b)
+	a.queueInviteeEmails(ctx, pid, bt, b, "rescheduled")
 	return map[string]any{"booking": b}, nil
 }
 
@@ -1027,6 +1093,7 @@ func (a *App) toolBookingsCancel(ctx *sdk.AppCtx, args map[string]any) (any, err
 		ctx.Logger().Warn("bookings crm activity failed", "err", err.Error(), "booking_id", id, "event", "cancelled")
 	}
 	a.emitBooking(ctx, pid, "booking.cancelled", bt, b)
+	a.queueInviteeEmails(ctx, pid, bt, b, "cancelled")
 	return map[string]any{"booking": b}, nil
 }
 
@@ -1127,6 +1194,7 @@ func (a *App) setBookingStatus(ctx *sdk.AppCtx, args map[string]any, status, top
 		ctx.Logger().Warn("bookings crm activity failed", "err", err.Error(), "booking_id", id, "event", status)
 	}
 	a.emitBooking(ctx, pid, topic, bt, b)
+	a.queueInviteeEmails(ctx, pid, bt, b, status)
 	return map[string]any{"booking": b}, nil
 }
 
@@ -2001,8 +2069,8 @@ func publicPageHTML(pid, slug string, bt *BookingType) string {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>` + title + `</title>
 <style>
-body{font-family:Inter,ui-sans-serif,system-ui;margin:0;background:#f8fafc;color:#111827}.wrap{max-width:960px;margin:0 auto;padding:32px 18px}.grid{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:24px}@media(max-width:760px){.grid{grid-template-columns:1fr}.wrap{padding-top:18px}}.panel{background:white;border:1px solid #e5e7eb;border-radius:10px;padding:20px}.muted{color:#6b7280}.meta{display:grid;gap:5px;margin:18px 0}.day{margin-top:18px}.day h3{font-size:14px;margin:0 0 8px}.slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px}.slot{border:1px solid #d1d5db;background:#fff;border-radius:6px;padding:10px;text-align:left;cursor:pointer}.slot:hover,.slot:focus-visible{border-color:#2563eb}.slot.sel{border-color:#2563eb;background:#eff6ff}input,textarea{width:100%;box-sizing:border-box;border:1px solid #d1d5db;border-radius:6px;padding:9px;margin-top:5px}label{display:block;font-size:13px;margin:10px 0}button.primary{background:#111827;color:white;border:0;border-radius:6px;padding:10px 14px;cursor:pointer}button.primary:disabled{opacity:.45}.err{color:#b91c1c}.ok{color:#047857;word-break:break-word}
-</style></head><body><main class="wrap"><div class="grid"><section><h1>` + title + `</h1><p class="muted">` + desc + `</p><div class="meta muted"><span>` + strconv.Itoa(bt.DurationMinutes) + ` minutes</span><span>` + location + `</span><span id="timezone"></span></div></section><section class="panel"><h2>Select a time</h2><div id="status" class="muted" aria-live="polite">Loading available times…</div><div id="slots"></div><form id="form" hidden><h2>Your details</h2><label>Name<input name="invitee_name" maxlength="200" autocomplete="name" required></label><label>Email<input name="invitee_email" type="email" maxlength="320" autocomplete="email" required></label><label>Phone<input name="invitee_phone" maxlength="80" autocomplete="tel"></label><label>Notes<textarea name="notes" maxlength="4000" rows="3"></textarea></label><button class="primary" id="book" type="submit">Book meeting</button></form><div id="done" aria-live="polite"></div></section></div></main>
+body{font-family:Inter,ui-sans-serif,system-ui;margin:0;background:#f8fafc;color:#111827}.wrap{max-width:960px;margin:0 auto;padding:32px 18px}.grid{display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.2fr);gap:24px}@media(max-width:760px){.grid{grid-template-columns:1fr}.wrap{padding-top:18px}}.panel{background:white;border:1px solid #e5e7eb;border-radius:10px;padding:20px}.muted{color:#6b7280}.meta{display:grid;gap:5px;margin:18px 0}.day{margin-top:18px}.day h3{font-size:14px;margin:0 0 8px}.slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px}.slot{border:1px solid #d1d5db;background:#fff;border-radius:6px;padding:10px;text-align:left;cursor:pointer}.slot:hover,.slot:focus-visible{border-color:#2563eb}.slot.sel{border-color:#2563eb;background:#eff6ff}input,textarea,select{width:100%;box-sizing:border-box;border:1px solid #d1d5db;border-radius:6px;padding:9px;margin-top:5px;font:inherit;background:#fff}label{display:block;font-size:13px;margin:10px 0}button.primary{background:#111827;color:white;border:0;border-radius:6px;padding:10px 14px;cursor:pointer}button.primary:disabled{opacity:.45}.err{color:#b91c1c}.ok{color:#047857;word-break:break-word}
+</style></head><body><main class="wrap"><div class="grid"><section><h1>` + title + `</h1><p class="muted">` + desc + `</p><div class="meta muted"><span>` + strconv.Itoa(bt.DurationMinutes) + ` minutes</span><span>` + location + `</span><span id="timezone"></span></div></section><section class="panel"><h2>Select a time</h2><div id="status" class="muted" aria-live="polite">Loading available times…</div><div id="slots"></div><form id="form" hidden><h2>Your details</h2><label>Name<input name="invitee_name" maxlength="200" autocomplete="name" required></label><label>Email<input name="invitee_email" type="email" maxlength="320" autocomplete="email" required></label><label>Phone<input name="invitee_phone" maxlength="80" autocomplete="tel"></label>` + intakeFieldsHTML(intakeQuestionsFor(bt)) + `<button class="primary" id="book" type="submit">Book meeting</button></form><div id="done" aria-live="polite"></div></section></div></main>
 <script>
 const PID=` + jsString(pid) + `, SLUG=` + jsString(slug) + `;
 let selected=null,idempotencyKey=null;
@@ -2012,7 +2080,8 @@ const fmt=s=>new Intl.DateTimeFormat(undefined,{hour:"numeric",minute:"2-digit"}
 const dayFmt=s=>new Intl.DateTimeFormat(undefined,{weekday:"long",month:"long",day:"numeric"}).format(new Date(s));
 function showError(target,message){target.replaceChildren();const p=document.createElement("p");p.className="err";p.textContent=message;target.appendChild(p)}
 async function load(){try{const res=await fetch("/api/apps/bookings/public/"+encodeURIComponent(SLUG)+"/slots?project_id="+encodeURIComponent(PID)+"&limit=40");if(!res.ok)throw new Error("Could not load available times.");const data=await res.json(),slots=data.slots||[];statusEl.textContent=slots.length?"Pick one available slot.":"No slots are currently available.";slotsEl.replaceChildren();const groups=new Map();for(const slot of slots){const key=dayFmt(slot.start);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(slot)}for(const [day,items] of groups){const section=document.createElement("section");section.className="day";const heading=document.createElement("h3");heading.textContent=day;section.appendChild(heading);const grid=document.createElement("div");grid.className="slots";for(const slot of items){const b=document.createElement("button");b.type="button";b.className="slot";b.textContent=fmt(slot.start);b.onclick=()=>{selected=slot;idempotencyKey=crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random();document.querySelectorAll(".slot").forEach(x=>x.classList.remove("sel"));b.classList.add("sel");form.hidden=false};grid.appendChild(b)}section.appendChild(grid);slotsEl.appendChild(section)}}catch(e){showError(statusEl,e.message)}}
-form.onsubmit=async e=>{e.preventDefault();if(!selected)return;const fd=new FormData(form),body={start_at:selected.start,invitee_name:fd.get("invitee_name"),invitee_email:fd.get("invitee_email"),invitee_phone:fd.get("invitee_phone"),intake_answers:{notes:fd.get("notes")},idempotency_key:idempotencyKey};const btn=document.getElementById("book");btn.disabled=true;done.replaceChildren();try{const res=await fetch("/api/apps/bookings/public/"+encodeURIComponent(SLUG)+"/book?project_id="+encodeURIComponent(PID),{method:"POST",headers:{"Content-Type":"application/json","Accept":"application/json"},body:JSON.stringify(body)});if(!res.ok)throw new Error((await res.text()).trim()||"Booking failed.");const data=await res.json();form.hidden=true;slotsEl.hidden=true;statusEl.textContent="";const confirmation=document.createElement("p");confirmation.className="ok";confirmation.textContent="Booked for "+dayFmt(data.booking.start_at)+" at "+fmt(data.booking.start_at)+".";done.appendChild(confirmation);if(data.booking.calls_guest_join_url){appendLink(done,data.booking.calls_guest_join_url,"Join call")}else if(data.booking_type.location_kind==="external_url"&&data.booking_type.location_value){appendLink(done,data.booking_type.location_value,"Open meeting link")}if(data.booking.public_manage_url){appendLink(done,data.booking.public_manage_url,"Manage or reschedule this booking")}}catch(e){showError(done,e.message);btn.disabled=false;}};
+form.onsubmit=async e=>{e.preventDefault();if(!selected)return;const fd=new FormData(form),body={start_at:selected.start,invitee_name:fd.get("invitee_name"),invitee_email:fd.get("invitee_email"),invitee_phone:fd.get("invitee_phone"),intake_answers:intakeAnswers(),invitee_timezone:browserZone,idempotency_key:idempotencyKey};const btn=document.getElementById("book");btn.disabled=true;done.replaceChildren();try{const res=await fetch("/api/apps/bookings/public/"+encodeURIComponent(SLUG)+"/book?project_id="+encodeURIComponent(PID),{method:"POST",headers:{"Content-Type":"application/json","Accept":"application/json"},body:JSON.stringify(body)});if(!res.ok)throw new Error((await res.text()).trim()||"Booking failed.");const data=await res.json();form.hidden=true;slotsEl.hidden=true;statusEl.textContent="";const confirmation=document.createElement("p");confirmation.className="ok";confirmation.textContent="Booked for "+dayFmt(data.booking.start_at)+" at "+fmt(data.booking.start_at)+".";done.appendChild(confirmation);if(data.booking.calls_guest_join_url){appendLink(done,data.booking.calls_guest_join_url,"Join call")}else if(data.booking_type.location_kind==="external_url"&&data.booking_type.location_value){appendLink(done,data.booking_type.location_value,"Open meeting link")}if(data.booking.public_manage_url){appendLink(done,data.booking.public_manage_url,"Manage or reschedule this booking")}}catch(e){showError(done,e.message);btn.disabled=false;}};
+function intakeAnswers(){const answers={};for(const el of form.querySelectorAll("[data-intake]")){answers[el.dataset.intake]=el.value}return answers}
 function appendLink(target,href,label){const p=document.createElement("p"),a=document.createElement("a");a.href=href;a.rel="noreferrer";a.textContent=label;p.appendChild(a);target.appendChild(p)}
 load();
 </script></body></html>`
@@ -2072,7 +2141,7 @@ func loadBookingTypeByID(ctx *sdk.AppCtx, pid string, id int64) (*BookingType, e
 	return scanBookingType(ctx.AppDB().QueryRow(
 		`SELECT id, project_id, slug, title, description, duration_minutes, timezone, location_kind, location_value,
 		        target_kind, calendar_ids, destination_calendar_id, agent_instance_id, calls_enabled, crm_enabled, active,
-		        availability_rules, intake_schema, confirmation_policy, created_at, updated_at
+		        availability_rules, intake_schema, confirmation_policy, email_enabled, email_sender, email_from_name, email_reply_to, email_language, created_at, updated_at
 		   FROM booking_types WHERE project_id=? AND id=?`, pid, id))
 }
 
@@ -2080,7 +2149,7 @@ func loadBookingTypeBySlug(ctx *sdk.AppCtx, pid, slug string) (*BookingType, err
 	return scanBookingType(ctx.AppDB().QueryRow(
 		`SELECT id, project_id, slug, title, description, duration_minutes, timezone, location_kind, location_value,
 		        target_kind, calendar_ids, destination_calendar_id, agent_instance_id, calls_enabled, crm_enabled, active,
-		        availability_rules, intake_schema, confirmation_policy, created_at, updated_at
+		        availability_rules, intake_schema, confirmation_policy, email_enabled, email_sender, email_from_name, email_reply_to, email_language, created_at, updated_at
 		   FROM booking_types WHERE project_id=? AND slug=?`, pid, slug))
 }
 
@@ -2091,9 +2160,10 @@ type rowScanner interface {
 func scanBookingType(row rowScanner) (*BookingType, error) {
 	var bt BookingType
 	var calendarIDs, availability, intake, policy string
-	var calls, crm, active int
+	var calls, crm, active, email int
 	err := row.Scan(&bt.ID, &bt.ProjectID, &bt.Slug, &bt.Title, &bt.Description, &bt.DurationMinutes, &bt.Timezone, &bt.LocationKind, &bt.LocationValue,
-		&bt.TargetKind, &calendarIDs, &bt.DestinationCalendarID, &bt.AgentInstanceID, &calls, &crm, &active, &availability, &intake, &policy, &bt.CreatedAt, &bt.UpdatedAt)
+		&bt.TargetKind, &calendarIDs, &bt.DestinationCalendarID, &bt.AgentInstanceID, &calls, &crm, &active, &availability, &intake, &policy,
+		&email, &bt.EmailSender, &bt.EmailFromName, &bt.EmailReplyTo, &bt.EmailLanguage, &bt.CreatedAt, &bt.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -2104,6 +2174,7 @@ func scanBookingType(row rowScanner) (*BookingType, error) {
 	bt.CallsEnabled = calls == 1
 	bt.CRMEnabled = crm == 1
 	bt.Active = active == 1
+	bt.EmailEnabled = email == 1
 	bt.AvailabilityRules = json.RawMessage(availability)
 	bt.IntakeSchema = json.RawMessage(intake)
 	bt.ConfirmationPolicy = json.RawMessage(policy)
@@ -2116,7 +2187,7 @@ func loadBookingByID(ctx *sdk.AppCtx, pid string, id int64) (*Booking, error) {
 		        invitee_name, invitee_email, invitee_phone, intake_answers,
 		        calendar_event_id, calls_room_id, calls_guest_join_url, calls_host_join_url, crm_contact_id,
 		        assigned_target_kind, assigned_agent_instance_id, cancellation_token, reschedule_token,
-		        source, idempotency_key, created_at, updated_at
+		        source, idempotency_key, invitee_timezone, ics_sequence, created_at, updated_at
 		   FROM bookings WHERE project_id=? AND id=?`, pid, id,
 	))
 }
@@ -2127,7 +2198,7 @@ func loadBookingByIdempotencyKey(ctx *sdk.AppCtx, pid, key string) (*Booking, er
 		        invitee_name, invitee_email, invitee_phone, intake_answers,
 		        calendar_event_id, calls_room_id, calls_guest_join_url, calls_host_join_url, crm_contact_id,
 		        assigned_target_kind, assigned_agent_instance_id, cancellation_token, reschedule_token,
-		        source, idempotency_key, created_at, updated_at
+		        source, idempotency_key, invitee_timezone, ics_sequence, created_at, updated_at
 		   FROM bookings WHERE project_id=? AND idempotency_key=?`, pid, key,
 	))
 }
@@ -2140,7 +2211,7 @@ func scanBooking(ctx *sdk.AppCtx, row rowScanner) (*Booking, error) {
 		&b.InviteeName, &b.InviteeEmail, &b.InviteePhone, &answers,
 		&calID, &roomID, &b.CallsGuestJoinURL, &b.CallsHostJoinURL, &crmID,
 		&b.AssignedTargetKind, &b.AssignedAgentInstanceID, &b.CancellationToken, &b.RescheduleToken,
-		&b.Source, &b.IdempotencyKey, &b.CreatedAt, &b.UpdatedAt)
+		&b.Source, &b.IdempotencyKey, &b.InviteeTimezone, &b.ICSSequence, &b.CreatedAt, &b.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -2728,6 +2799,7 @@ func publicError(w http.ResponseWriter, err error) {
 		"required", "valid email", "minimum notice", "booking horizon", "outside working hours",
 		"15-minute boundary", "no longer available", "unsupported target_kind", "active booking type not found",
 		"cannot cancel", "cannot reschedule", "maximum length", "must be at most",
+		"valid web address", "listed options", "answer must be text", "intake_answers must be",
 	}
 	for _, fragment := range allowed {
 		if strings.Contains(message, fragment) {

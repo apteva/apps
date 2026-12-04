@@ -26,6 +26,11 @@ type bookingPlatform struct {
 	// crmActivities records every contacts_log_activity input.
 	crmActivities []map[string]any
 	crmUpserts    int
+	// messages records every messaging.send_message input; messagingErr,
+	// when set, fails those calls.
+	messages      []map[string]any
+	messagingErr  error
+	nextMessageID int64
 }
 
 func newBookingPlatform() *bookingPlatform {
@@ -79,6 +84,13 @@ func (p *bookingPlatform) CallAppResult(appName, tool string, input map[string]a
 	case "crm:contacts_upsert_by_channel":
 		p.crmUpserts++
 		response = map[string]any{"contact": map[string]any{"id": 300}}
+	case "messaging:send_message":
+		if p.messagingErr != nil {
+			return p.messagingErr
+		}
+		p.messages = append(p.messages, input)
+		p.nextMessageID++
+		response = map[string]any{"id": 900 + p.nextMessageID, "status": "queued"}
 	case "crm:contacts_log_activity":
 		p.crmActivities = append(p.crmActivities, input)
 		response = map[string]any{"activity": map[string]any{"id": len(p.crmActivities)}}
@@ -108,6 +120,8 @@ func newBookingsTest(t *testing.T, platform sdk.PlatformClient) (*App, *sdk.AppC
 	app := &App{}
 	globalCtx = ctx
 	publicRateLimit = newRequestLimiter()
+	notifyInline = true
+	t.Cleanup(func() { notifyInline = false })
 	return app, ctx
 }
 
@@ -480,6 +494,8 @@ func newBookingsTestWithEvents(t *testing.T, platform sdk.PlatformClient) (*App,
 	ctx := tk.NewAppCtx(t, "apteva.yaml", tk.WithProjectID("test-proj"), tk.WithPlatform(platform), tk.WithEmitter(rec))
 	globalCtx = ctx
 	publicRateLimit = newRequestLimiter()
+	notifyInline = true
+	t.Cleanup(func() { notifyInline = false })
 	return &App{}, ctx, rec
 }
 

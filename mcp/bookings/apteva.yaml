@@ -2,13 +2,16 @@ schema: apteva-app/v1
 
 name: bookings
 display_name: Bookings
-version: 0.4.0
+version: 0.5.0
 description: |
   Calendly-style booking links for client meetings. Booking
   types define availability, duration, conflict and destination calendars,
   and meeting location. Bookings reads free slots from Calendar, creates
   the booked Calendar event, optionally creates a Calls room, and can
-  attach invitees and booking activity to CRM.
+  attach invitees and booking activity to CRM. With Messaging connected,
+  invitees get a confirmation with a calendar invite, reminders 24 hours
+  and 1 hour before, and notices when the booking moves or is cancelled,
+  from a sender and language set per booking type.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/bookings
@@ -45,6 +48,13 @@ requires:
       required: false
       label: "CRM"
       hint: "When enabled on a booking type, invitees are upserted as contacts and booking activity is logged."
+    - role: messaging
+      kind: app
+      compatible_app_names: [messaging]
+      capabilities: [message.send]
+      required: false
+      label: "Messaging"
+      hint: "Sends invitee emails: confirmation with a calendar invite, reminders 24 hours and 1 hour before, and reschedule and cancel notices. Each booking type picks its sender, display name, reply-to and language (English or French)."
 
 provides:
   http_routes:
@@ -59,7 +69,7 @@ provides:
     - name: booking_types_get
       description: Fetch one booking type by id or slug.
     - name: booking_types_create
-      description: Create a booking type. Defines duration, timezone, conflict and destination calendars, Calls/CRM behavior, and availability rules.
+      description: Create a booking type. Defines duration, timezone, conflict and destination calendars, Calls/CRM behavior, availability rules, intake questions, and invitee email sender and language.
     - name: booking_types_update
       description: Patch a booking type.
     - name: booking_types_archive
@@ -67,9 +77,9 @@ provides:
     - name: bookings_find_slots
       description: Find slots for a booking type by applying its rules over Calendar availability.
     - name: bookings_create
-      description: Revalidate an available slot, create a booking, and mirror it into Calendar; optionally creates a Calls room and CRM contact/activity.
+      description: Revalidate an available slot, create a booking, and mirror it into Calendar; optionally creates a Calls room and CRM contact/activity, and queues the invitee's confirmation and reminder emails.
     - name: bookings_get
-      description: Fetch one booking.
+      description: Fetch one booking and its invitee emails.
     - name: bookings_list
       description: List bookings by lifecycle state, booking type, time window, or Calls-room presence, with controllable time ordering.
     - name: bookings_reschedule
