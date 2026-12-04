@@ -87,7 +87,7 @@ func (a *App) cancelAccountSubscription(ctx *sdk.AppCtx, pid string, acct *Accou
 		acct = fresh
 	}
 	prev := subscriptionCancelState(acct)
-	if !opts.Force && strArg(prev, "status") == subscriptionCancelDone {
+	if !opts.Force && strArg(prev, "status") == subscriptionCancelDone && !cancelOverridesPrevious(prev, opts.AtPeriodEnd) {
 		return prev
 	}
 	reason := firstNonEmpty(strings.TrimSpace(opts.Reason), subscriptionCancelReason)
@@ -125,8 +125,6 @@ func (a *App) cancelAccountSubscription(ctx *sdk.AppCtx, pid string, acct *Accou
 		})
 		return state
 	}
-	state["status"] = subscriptionCancelDone
-	state["completed_at"] = time.Now().UTC().Format(time.RFC3339)
 	sub := mapFromAny(out["subscription"])
 	if len(sub) == 0 {
 		sub = out
@@ -137,11 +135,43 @@ func (a *App) cancelAccountSubscription(ctx *sdk.AppCtx, pid string, acct *Accou
 	if c := strArg(sub, "cancel_at"); c != "" {
 		state["cancel_at"] = c
 	}
-	_ = setSubscriptionCancelState(db, pid, acct.ID, state)
-	_ = recordEvent(db, pid, acct.ID, "subscription.cancel_requested", actorName, map[string]any{
+	payload := map[string]any{
 		"subscription_id": subID, "at_period_end": opts.AtPeriodEnd, "reason": reason,
 		"subscription_status": state["subscription_status"],
-	})
+	}
+	if !opts.AtPeriodEnd {
+		// v0.21.1: a cancel now also voids the account's unpaid invoices. A
+		// Billing failure leaves the request failed so the sweep retries it
+		// (subscriptions_cancel is idempotent).
+		closed, err := a.closeUnpaidAccountInvoices(ctx, pid, acct, actorName)
+		if err != nil {
+			msg := "close unpaid invoices: " + err.Error()
+			if len(msg) > 1000 {
+				msg = msg[:1000]
+			}
+			state["status"] = subscriptionCancelFailed
+			state["error"] = msg
+			_ = setSubscriptionCancelState(db, pid, acct.ID, state)
+			_ = recordEvent(db, pid, acct.ID, "subscription.cancel_failed", actorName, map[string]any{
+				"subscription_id": subID, "at_period_end": false, "error": msg, "attempts": state["attempts"],
+				"subscription_status": state["subscription_status"],
+			})
+			return state
+		}
+		state["voided_invoice_ids"] = closed["voided_invoice_ids"]
+		payload["voided_invoice_ids"] = closed["voided_invoice_ids"]
+		if skipped, _ := closed["skipped_invoices"].([]map[string]any); len(skipped) > 0 {
+			state["skipped_invoices"] = skipped
+			payload["skipped_invoices"] = skipped
+		}
+		if n := int64FromAny(closed["cancelled_checkouts"]); n > 0 {
+			payload["cancelled_checkouts"] = n
+		}
+	}
+	state["status"] = subscriptionCancelDone
+	state["completed_at"] = time.Now().UTC().Format(time.RFC3339)
+	_ = setSubscriptionCancelState(db, pid, acct.ID, state)
+	_ = recordEvent(db, pid, acct.ID, "subscription.cancel_requested", actorName, payload)
 	return state
 }
 
@@ -176,7 +206,7 @@ func (a *App) retryPendingSubscriptionCancels(ctx *sdk.AppCtx) error {
 	}
 	for _, acct := range accounts {
 		a.cancelAccountSubscription(ctx, acct.ProjectID, acct, subscriptionCancelOpts{
-			AtPeriodEnd: a.accountCancelAtPeriodEnd(ctx, acct.ProjectID, acct),
+			AtPeriodEnd: a.decideCancelAtPeriodEnd(ctx, acct.ProjectID, acct, false),
 			Actor:       "saas",
 		})
 	}
@@ -231,7 +261,8 @@ func cancelScheduledState(acct *Account) map[string]any {
 // account keeps access until Subscriptions reports subscription.ended, which
 // runs the cancelled transition and its actions. It returns scheduled=false
 // when the cancel should happen now instead (no subscription, plan without
-// cancel_at_period_end, or the account is already cancelled).
+// cancel_at_period_end, the account is already cancelled, or it never paid
+// its first invoice).
 func (a *App) scheduleAccountCancel(ctx *sdk.AppCtx, args map[string]any) (map[string]any, bool, error) {
 	pid, err := requireProject(ctx, args)
 	if err != nil {
@@ -241,7 +272,7 @@ func (a *App) scheduleAccountCancel(ctx *sdk.AppCtx, args map[string]any) (map[s
 	if err != nil || acct == nil {
 		return nil, false, firstErr(err, errors.New("account not found"))
 	}
-	if acct.Status == StatusCancelled || int64PtrValue(acct.SubscriptionID) == 0 || !a.accountCancelAtPeriodEnd(ctx, pid, acct) {
+	if acct.Status == StatusCancelled || int64PtrValue(acct.SubscriptionID) == 0 || accountAwaitingFirstPayment(acct) || !a.accountCancelAtPeriodEnd(ctx, pid, acct) {
 		return nil, false, nil
 	}
 	db := ctx.AppDB()

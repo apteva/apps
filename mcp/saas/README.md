@@ -233,6 +233,27 @@ moves to `cancelled` and the plan's `account_cancelled` actions run (for
 example releasing a hosted machine). Pass `immediate: true` to cut access at
 once, including on an account whose cancel is already scheduled.
 
+A cancel now (v0.21.1) means now for the subscription too. With
+`immediate: true`, or for an account that never paid its first invoice (still
+awaiting its first payment, no trial), the subscription is cancelled with
+`at_period_end: false` whatever the plan says, and SaaS closes what is still
+open: for each unpaid invoice it created for the account (checkout, renewal,
+plan change, add-on or credit pack) it cancels the payment session
+(`invoices_cancel_payment`) and voids the invoice (`invoices_void`, reason
+"Account cancelled"). Paid, partly paid and draft invoices are left alone.
+Open checkouts and their commerce operations move to `cancelled`, and the
+`subscription.cancel_requested` event lists `voided_invoice_ids`. An immediate
+cancel after one already sent at period end replaces it. The decision is
+stored with the request (`subscription_cancel.at_period_end`), so a retry or
+reconcile never turns a cancel now into one at period end. A Billing failure
+leaves the request `failed` and the worker retries the whole step.
+
+If a payment still lands on a cancelled account's invoice, SaaS does not
+reactivate the account or its subscription: the commerce operation moves to
+`paid_after_cancel` and an `invoice.paid_after_cancel` event flags the refund.
+An `invoice.voided` or failed payment on a cancelled account never moves it
+or its subscription to `past_due`. Requires Billing 0.13.0 or later.
+
 The request is recorded in the account metadata under `subscription_cancel`
 (`requested`, `done` or `failed`, with attempts and the last error). A failed
 call never rolls the account back: it is retried by a repeated

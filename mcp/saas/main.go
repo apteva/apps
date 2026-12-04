@@ -259,7 +259,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "saas_billing_sync", Description: "Refresh linked Billing invoice/payment projections.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "limit": intSchema(), "offset": intSchema()}, nil), Handler: a.toolBillingSync},
 		{Name: "saas_account_suspend", Description: "Suspend a SaaS account.", InputSchema: accountIDSchema(), Handler: a.toolAccountSuspend},
 		{Name: "saas_account_resume", Description: "Resume a suspended or past-due SaaS account, or reactivate a cancelled one when the plan's metadata.reactivation allows it (within_grace or always; paid plans come back through a new subscription). Runs account_resumed actions.", InputSchema: accountIDSchema(), Handler: a.toolAccountResume},
-		{Name: "saas_account_cancel", Description: "Cancel a SaaS account and its subscription. When the plan sets cancel_at_period_end, the account keeps access until the paid period ends and is cancelled (with its cancel actions) when Subscriptions reports the subscription ended; immediate: true cuts access now. A failed subscription cancel is recorded on the account and retried.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "reason": strSchema(), "actor": strSchema(), "immediate": boolSchema()}, []string{"account_id"}), Handler: a.toolAccountCancel},
+		{Name: "saas_account_cancel", Description: "Cancel a SaaS account and its subscription. When the plan sets cancel_at_period_end, the account keeps access until the paid period ends and is cancelled (with its cancel actions) when Subscriptions reports the subscription ended. immediate: true cuts access now and cancels the subscription and any unpaid invoices now (also the default for an account that never paid its first invoice). A failed subscription cancel is recorded on the account and retried.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "reason": strSchema(), "actor": strSchema(), "immediate": boolSchema()}, []string{"account_id"}), Handler: a.toolAccountCancel},
 		{Name: "saas_subscription_sync", Description: "Apply subscription status to a SaaS account.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "subscription_id": intSchema(), "subscription_status": strSchema(), "actor": strSchema(), "allow_cancelled_reactivation": boolSchema()}, []string{"subscription_status"}), Handler: a.toolSubscriptionSync},
 		{Name: "saas_usage_sync", Description: "Pull live usage gauges from configured sources.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "status": strSchema()}, nil), Handler: a.toolUsageSync},
 		{Name: "saas_usage_record", Description: "Upsert one live usage gauge.", InputSchema: schemaObject(map[string]any{"account_id": strSchema(), "feature_key": strSchema(), "quantity": intSchema(), "source_app": strSchema(), "metadata": objSchema()}, []string{"account_id", "feature_key"}), Handler: a.toolUsageRecord},
@@ -2870,10 +2870,12 @@ func (a *App) setAccountStatus(ctx *sdk.AppCtx, args map[string]any, status, eve
 		out := map[string]any{"account": acct, "changed": false}
 		// A repeated explicit cancel retries a subscription cancel that failed
 		// or was never sent.
+		// An immediate cancel after one at period end cancels now (v0.21.1).
 		if status == StatusCancelled && event == "cancelled" && int64PtrValue(acct.SubscriptionID) != 0 &&
-			strArg(subscriptionCancelState(acct), "status") != subscriptionCancelDone {
+			(strArg(subscriptionCancelState(acct), "status") != subscriptionCancelDone ||
+				cancelOverridesPrevious(subscriptionCancelState(acct), a.decideCancelAtPeriodEnd(ctx, pid, acct, boolArg(args, "immediate")))) {
 			out["subscription_cancel"] = a.cancelAccountSubscription(ctx, pid, acct, subscriptionCancelOpts{
-				AtPeriodEnd: a.accountCancelAtPeriodEnd(ctx, pid, acct),
+				AtPeriodEnd: a.decideCancelAtPeriodEnd(ctx, pid, acct, boolArg(args, "immediate")),
 				Reason:      strArg(args, "reason"),
 				Actor:       actor(args),
 			})
@@ -2888,6 +2890,10 @@ func (a *App) setAccountStatus(ctx *sdk.AppCtx, args map[string]any, status, eve
 			return nil, err
 		}
 	}
+	// Decide before the transition: it may change the checkout state that
+	// marks an account still awaiting its first payment.
+	cancelAtPeriodEnd := status == StatusCancelled && event == "cancelled" &&
+		a.decideCancelAtPeriodEnd(ctx, pid, acct, boolArg(args, "immediate"))
 	sourceKey := event + ":" + status
 	if subID := firstNonZero(int64Arg(args, "subscription_id"), int64PtrValue(acct.SubscriptionID)); subID != 0 && strings.HasPrefix(event, "subscription.") {
 		sourceKey = fmt.Sprintf("subscription:%d:%s", subID, status)
@@ -2931,7 +2937,7 @@ func (a *App) setAccountStatus(ctx *sdk.AppCtx, args map[string]any, status, eve
 			// Explicit cancel: stop the subscription too. A failure keeps the
 			// account cancelled and is retried by reconcile or the sweep.
 			out["subscription_cancel"] = a.cancelAccountSubscription(ctx, pid, acct, subscriptionCancelOpts{
-				AtPeriodEnd: a.accountCancelAtPeriodEnd(ctx, pid, acct),
+				AtPeriodEnd: cancelAtPeriodEnd,
 				Reason:      strArg(args, "reason"),
 				Actor:       actor(args),
 			})
@@ -3413,6 +3419,10 @@ func (a *App) handleInvoicePaid(ctx *sdk.AppCtx, event sdk.Event) error {
 		})
 		return nil
 	}
+	// v0.21.1: a payment on a cancelled account never reactivates it.
+	if handled, err := a.handlePaidAfterCancel(ctx, pid, op, invoice); err != nil || handled {
+		return err
+	}
 	op, claimed, err := dbCommercePaymentClaim(ctx.AppDB(), pid, invoiceID)
 	if err != nil || op == nil {
 		return err
@@ -3586,6 +3596,14 @@ func (a *App) handleInvoiceCollectionFailed(ctx *sdk.AppCtx, event sdk.Event) er
 		return a.handleInvoicePaid(ctx, sdk.Event{Event: "invoice.paid", ProjectID: pid, Data: map[string]any{"id": invoiceID}})
 	}
 	if (eventName == "invoice.voided" || eventName == "invoice.void") && projection.Status != "void" && projection.Status != "voided" {
+		return nil
+	}
+	// v0.21.1: a cancelled account stays cancelled. Its subscription is
+	// already cancelled, so never move it (or the account) to past_due.
+	if acct, acctErr := dbAccountGet(ctx.AppDB(), pid, op.AccountID); acctErr == nil && acct != nil && acct.Status == StatusCancelled {
+		if op.Status != commerceStatusCancelled && op.Status != commerceStatusPaidAfterCancel && op.Status != "paid" {
+			return dbCommerceOperationFail(ctx.AppDB(), pid, op.ID, commerceStatusCancelled, eventName+" after account cancelled")
+		}
 		return nil
 	}
 	behavior := "past_due"

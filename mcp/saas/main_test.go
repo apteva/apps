@@ -38,6 +38,9 @@ type platformStub struct {
 	invoiceGetTotal             int64
 	invoiceGetCurrency          string
 	invoiceGetPayments          []map[string]any
+	// invoiceStatusByID overrides invoiceGetStatus per invoice; voiding an
+	// invoice sets it to "void".
+	invoiceStatusByID map[int64]string
 	subscriptionDiscountCents   int64
 	discountPercentageBPS       int64
 	managedConnectionRequests   []sdk.ManagedConnectionRequest
@@ -234,7 +237,7 @@ func (p *platformStub) CallAppResult(appName, tool string, input map[string]any,
 		}
 		body = map[string]any{"invoices": invoices, "count": len(invoices)}
 	case "invoices_get":
-		status := firstNonEmpty(p.invoiceGetStatus, "open")
+		status := firstNonEmpty(p.invoiceStatusByID[int64FromAny(input["id"])], p.invoiceGetStatus, "open")
 		body = map[string]any{"invoice": map[string]any{
 			"id": input["id"], "status": status, "customer_id": 501,
 			"currency":    firstNonEmpty(p.invoiceGetCurrency, "USD"),
@@ -242,6 +245,14 @@ func (p *platformStub) CallAppResult(appName, tool string, input map[string]any,
 			"paid_at": p.invoiceGetPaidAt, "created_at": "2026-05-01T10:00:00Z", "updated_at": "2026-07-01T10:00:00Z",
 			"payments": p.invoiceGetPayments,
 		}, "found": true}
+	case "invoices_cancel_payment":
+		body = map[string]any{"active": false}
+	case "invoices_void":
+		if p.invoiceStatusByID == nil {
+			p.invoiceStatusByID = map[int64]string{}
+		}
+		p.invoiceStatusByID[int64FromAny(input["invoice_id"])] = "void"
+		body = map[string]any{"invoice": map[string]any{"id": input["invoice_id"], "status": "void"}}
 	case "subscription_cycles_update":
 		body = map[string]any{"cycle": map[string]any{"id": input["id"], "invoice_id": input["invoice_id"], "payment_status": input["payment_status"]}}
 	case "subscriptions_update_status":
@@ -343,7 +354,7 @@ func TestEmbeddedManifest_Valid(t *testing.T) {
 	if m.Name != "saas" {
 		t.Errorf("manifest.Name=%q, want saas", m.Name)
 	}
-	if m.Version != "0.21.0" {
+	if m.Version != "0.21.1" {
 		t.Errorf("manifest.Version=%q, want 0.21.0", m.Version)
 	}
 	if !m.Requires.DynamicAppCalls {
@@ -376,7 +387,7 @@ func TestEmbeddedManifest_Valid(t *testing.T) {
 		required[dep.Name] = !dep.Optional
 		versions[dep.Name] = dep.Version
 	}
-	if versions["catalog"] != ">=0.2.0" || versions["billing"] != ">=0.10.0" || versions["subscriptions"] != ">=0.7.0" || versions["entitlements"] != ">=0.2.0" {
+	if versions["catalog"] != ">=0.2.0" || versions["billing"] != ">=0.13.0" || versions["subscriptions"] != ">=0.7.0" || versions["entitlements"] != ">=0.2.0" {
 		t.Fatalf("dependency versions not enforced: %+v", versions)
 	}
 	permissions := map[string]bool{}

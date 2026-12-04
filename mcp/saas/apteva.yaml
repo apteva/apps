@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: saas
 display_name: SaaS
-version: 0.21.0
+version: 0.21.1
 description: |
   Shared SaaS access control for Apteva apps. SaaS packages installed
   apps into sellable plans, creates customer accounts backed by Auth
@@ -127,6 +127,12 @@ description: |
   usage and fulfillment), Accounts (searchable table and an account page
   with usage, charges, wallet, add-ons, API keys, metadata and history) and
   Activity. Adds saas_activity_list and a q search on saas_account_list.
+  v0.21.1 makes a cancel now really cancel now: immediate: true (or an
+  account that never paid its first invoice) cancels the subscription now
+  instead of at period end, voids the unpaid invoices SaaS created for the
+  account and closes its open checkout. A retry keeps that decision. A
+  payment that still lands on a cancelled account no longer reactivates it;
+  it is logged as invoice.paid_after_cancel for a refund.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/saas
@@ -151,7 +157,7 @@ requires:
       reason: price resolution plus generic discount reservation and redemption
       optional: false
     - name: billing
-      version: ">=0.10.0"
+      version: ">=0.13.0"
       reason: durable invoices, payment links, reusable payment methods, idempotent automatic collection, and payment lifecycle events
       optional: false
       events:

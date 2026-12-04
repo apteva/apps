@@ -197,7 +197,8 @@ func TestAccountReconcile_RetriesSubscriptionCancelForCancelledAccount(t *testin
 		t.Fatalf("reconcile did not cancel the subscription: %+v", steps)
 	}
 	calls := subscriptionCancelCalls(pf.calls)
-	if len(calls) != 2 || calls[1].Input["at_period_end"] != true {
+	// v0.21.1: the retry keeps the immediate cancel's decision.
+	if len(calls) != 2 || calls[1].Input["at_period_end"] != false {
 		t.Fatalf("unexpected cancel calls: %+v", calls)
 	}
 	if countCalls(pf.calls, "entitlements", "entitlement_grants_upsert") != grantsBefore || hasCall(pf.calls, "subscriptions:subscriptions_update_metadata") {

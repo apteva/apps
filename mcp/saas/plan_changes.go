@@ -674,7 +674,7 @@ func (a *App) toolAccountReconcile(ctx *sdk.AppCtx, args map[string]any) (any, e
 		// its subscription is cancelled too (retries failed or missing requests).
 		if int64PtrValue(acct.SubscriptionID) != 0 {
 			state := a.cancelAccountSubscription(ctx, pid, acct, subscriptionCancelOpts{
-				AtPeriodEnd: planCancelAtPeriodEnd(plan),
+				AtPeriodEnd: a.decideCancelAtPeriodEnd(ctx, pid, acct, false),
 				Actor:       firstNonEmpty(strArg(args, "actor"), "saas"),
 				Force:       true,
 			})
