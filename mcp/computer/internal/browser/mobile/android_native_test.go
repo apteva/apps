@@ -3,9 +3,11 @@ package mobile
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
@@ -18,6 +20,55 @@ func androidFixture(handle string) string {
 		`<node package="com.example" class="android.widget.Button" content-desc="Edit profile" clickable="true" enabled="true" bounds="[0,20][100,50]"><node package="com.example" text="Edit profile" enabled="true" bounds="[10,25][90,45]"/></node>` +
 		`<node package="com.example" resource-id="bio" class="android.widget.EditText" text="Old bio" focused="true" clickable="true" enabled="true" bounds="[0,60][100,100]"/>` +
 		`<node package="com.example" text="test-account" enabled="true" bounds="[0,110][100,150]"/></node></hierarchy>`
+}
+
+func TestNativeWaitErrors(t *testing.T) {
+	const waitTimeout = "native screen wait timed out; no input replayed"
+	unreachable := errors.New("http 502: target unreachable")
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"timeout during read", waitTimeout},
+		{"timeout between reads", waitTimeout},
+		{"gateway failure", unreachable.Error()},
+		{"caller canceled", context.Canceled.Error()},
+		{"caller deadline", context.DeadlineExceeded.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				device := &fakeDevice{screens: []string{androidFixture("test-account")}}
+				c := device.computer(t)
+				parentTimeout := time.Hour
+				if tc.name == "caller deadline" {
+					parentTimeout = 5 * time.Millisecond
+				}
+				parent, cancel := context.WithTimeout(t.Context(), parentTimeout)
+				defer cancel()
+				defer c.BindRequest(parent)()
+				read := c.call
+				c.call = func(ctx context.Context, tool string, args map[string]any, out any) error {
+					if tool != "mobile_observe" {
+						t.Fatalf("unexpected call to %s", tool)
+					}
+					switch tc.name {
+					case "timeout between reads":
+						return read(ctx, tool, args, out)
+					case "gateway failure":
+						return unreachable
+					case "caller canceled":
+						cancel()
+					}
+					<-ctx.Done()
+					return fmt.Errorf("http 502: target unreachable: %v", ctx.Err())
+				}
+				_, err := c.NativeGuarded("native_wait", "com.example", []string{"missing"}, "", "", nil, 50)
+				if err == nil || err.Error() != tc.want {
+					t.Fatalf("got %v, want %q", err, tc.want)
+				}
+			})
+		})
+	}
 }
 
 func TestAndroidGuardsRejectWrongStateBeforeInput(t *testing.T) {
@@ -115,6 +166,53 @@ func TestAndroidReadAndReplacementVerification(t *testing.T) {
 			}
 			if mode == "unicode" && inputs != 0 {
 				t.Fatal("unsupported bytes changed the field")
+			}
+		})
+	}
+}
+
+func TestAndroidEditableFieldClasses(t *testing.T) {
+	const auto = "android.widget.AutoCompleteTextView"
+	for _, tc := range []struct {
+		name, action, kind, afterKind, input string
+		wantActions                          string
+		wantError                            bool
+	}{
+		{"regular text", "native_type", "android.widget.EditText", "android.widget.EditText", "hello", "tap,text", false},
+		{"autocomplete", "native_replace", auto, auto, "café 🎉", "tap,text", false},
+		{"multi autocomplete", "native_type", "android.widget.MultiAutoCompleteTextView", "android.widget.MultiAutoCompleteTextView", "hello", "tap,text", false},
+		{"search autocomplete", "native_replace", "androidx.appcompat.widget.SearchView$SearchAutoComplete", "androidx.appcompat.widget.SearchView$SearchAutoComplete", "café", "tap,text", false},
+		{"plain text view", "native_type", "android.widget.TextView", "android.widget.TextView", "hello", "", true},
+		{"class changed after input", "native_replace", auto, "android.widget.EditText", "café", "tap,text", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := func(kind, value string) string {
+				screen := strings.ReplaceAll(androidFixture("test-account"), "android.widget.EditText", kind)
+				return strings.Replace(screen, "Old bio", value, 1)
+			}
+			before := field(tc.kind, "")
+			device := &fakeDevice{screens: []string{before, before, field(tc.afterKind, tc.input)}}
+			c := device.computer(t, "source", "replace_text", "replace_text_resizable")
+			call := c.call
+			var actions []string
+			c.call = func(ctx context.Context, tool string, args map[string]any, out any) error {
+				if tool == "mobile_action" {
+					action := args["action"].(string)
+					actions = append(actions, action)
+					if action == "text" {
+						if args["text"] != tc.input {
+							t.Fatalf("sent text %q, want %q", args["text"], tc.input)
+						}
+						if tc.action == "native_replace" && (args["replace"] != true || args["expected_class"] != tc.kind || args["expected_resource_id"] != "bio") {
+							t.Fatalf("unexpected replacement arguments: %v", args)
+						}
+					}
+				}
+				return call(ctx, tool, args, out)
+			}
+			_, err := c.NativeGuarded(tc.action, "com.example", []string{"header"}, "bio", tc.input, nil, 0)
+			if (err != nil) != tc.wantError || strings.Join(actions, ",") != tc.wantActions {
+				t.Fatalf("err = %v, actions = %v", err, actions)
 			}
 		})
 	}

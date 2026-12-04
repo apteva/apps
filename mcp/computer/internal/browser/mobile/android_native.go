@@ -65,11 +65,15 @@ func (c *Computer) NativeGuardedWithOptions(action, app string, required []strin
 		if duration < 1 || duration > 28000 || target != "" || text != "" {
 			return "", errors.New("native_wait requires a bounded duration and screen markers only")
 		}
-		ctx, cancel := context.WithTimeout(c.ctx(), time.Duration(duration)*time.Millisecond)
+		timeout := errors.New("native screen wait timed out; no input replayed")
+		ctx, cancel := context.WithTimeoutCause(c.ctx(), time.Duration(duration)*time.Millisecond, timeout)
 		defer cancel()
 		defer c.BindRequest(ctx)()
 		for {
 			_, err := c.NativeGuardedWithOptions("native_assert", app, required, "", "", values, 0, NativeOptions{Checked: opts.Checked})
+			if cause := context.Cause(ctx); cause != nil {
+				return "", cause
+			}
 			if !errors.Is(err, ErrNativeScreenMarkerAbsent) {
 				return "", err
 			}
@@ -77,7 +81,7 @@ func (c *Computer) NativeGuardedWithOptions(action, app string, required []strin
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return "", errors.New("native screen wait timed out; no input replayed")
+				return "", context.Cause(ctx)
 			case <-timer.C:
 			}
 		}
@@ -578,7 +582,7 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 			}
 		}
 	}
-	if typing && (!strings.HasSuffix(node.kind, "EditText") || (action == "native_type" && node.value != "")) {
+	if typing && (!androidEditableClass(node.kind) || (action == "native_type" && node.value != "")) {
 		return "", errors.New("native input requires a regular editable field; use replacement for nonempty text")
 	}
 	var out any
@@ -692,6 +696,14 @@ func plainASCII(text string) bool {
 	return true
 }
 
+// androidEditableClass matches the regular field classes supported by Mobile's
+// Android text replacement driver.
+func androidEditableClass(kind string) bool {
+	return strings.HasSuffix(kind, "EditText") ||
+		strings.HasSuffix(kind, "AutoCompleteTextView") ||
+		strings.HasSuffix(kind, "SearchView$SearchAutoComplete")
+}
+
 // sameFocusedField reports whether exactly one focused field holds text and
 // is the field typed into: same class, same resource ID when it has one, and
 // otherwise the same left and right edges with an overlapping vertical range
@@ -703,7 +715,7 @@ func sameFocusedField(nodes []androidNode, was androidNode, text string) bool {
 			continue
 		}
 		match++
-		if match > 1 || n.password || !n.visible || n.kind != was.kind || n.value != text || !strings.HasSuffix(n.kind, "EditText") {
+		if match > 1 || n.password || !n.visible || n.kind != was.kind || n.value != text || !androidEditableClass(n.kind) {
 			return false
 		}
 		if was.id != "" {
