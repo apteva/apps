@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +23,9 @@ type bookingPlatform struct {
 	events      []map[string]any
 	nextEventID int64
 	nextRoomID  int64
+	// crmActivities records every contacts_log_activity input.
+	crmActivities []map[string]any
+	crmUpserts    int
 }
 
 func newBookingPlatform() *bookingPlatform {
@@ -72,7 +77,11 @@ func (p *bookingPlatform) CallAppResult(appName, tool string, input map[string]a
 	case "calls:calls_end_room":
 		response = map[string]any{"ended": true}
 	case "crm:contacts_upsert_by_channel":
+		p.crmUpserts++
 		response = map[string]any{"contact": map[string]any{"id": 300}}
+	case "crm:contacts_log_activity":
+		p.crmActivities = append(p.crmActivities, input)
+		response = map[string]any{"activity": map[string]any{"id": len(p.crmActivities)}}
 	}
 	data, err := json.Marshal(response)
 	if err != nil {
@@ -424,5 +433,176 @@ func TestBookingsListCanSelectUpcomingCallsForWidget(t *testing.T) {
 	}
 	if bookings[0].Status != "rescheduled" || bookings[1].Status != "confirmed" || bookings[0].StartAt >= bookings[1].StartAt {
 		t.Fatalf("bookings not in ascending widget order: %+v", bookings)
+	}
+}
+
+func TestManifestPublishesBookingLifecycleEvents(t *testing.T) {
+	embedded := (&App{}).Manifest()
+	raw, err := os.ReadFile("apteva.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := sdk.ParseManifest(raw)
+	if err != nil {
+		t.Fatalf("parse apteva.yaml: %v", err)
+	}
+	if !reflect.DeepEqual(embedded.Provides.Publishes, source.Provides.Publishes) {
+		t.Fatalf("embedded and apteva.yaml publishes differ:\nembedded=%+v\nsource=%+v", embedded.Provides.Publishes, source.Provides.Publishes)
+	}
+	want := []string{"booking.created", "booking.rescheduled", "booking.cancelled", "booking.completed", "booking.no_show"}
+	if len(embedded.Provides.Publishes) != len(want) {
+		t.Fatalf("publishes=%+v", embedded.Provides.Publishes)
+	}
+	// Every declared field must be in the runtime payload, and the reverse.
+	payload := bookingEventPayload("p", &BookingType{Slug: "s"}, &Booking{})
+	for i, decl := range embedded.Provides.Publishes {
+		if decl.Name != want[i] || decl.Description == "" {
+			t.Fatalf("event %d=%+v, want %s with description", i, decl, want[i])
+		}
+		if len(decl.Payload) != len(payload) {
+			t.Fatalf("%s declares %d fields, payload has %d", decl.Name, len(decl.Payload), len(payload))
+		}
+		for field := range payload {
+			if _, ok := decl.Payload[field]; !ok {
+				t.Fatalf("%s does not declare payload field %q", decl.Name, field)
+			}
+		}
+	}
+	widget := embedded.Provides.UIComponents[0].RefreshTopics
+	if !reflect.DeepEqual(widget, want) {
+		t.Fatalf("widget refresh topics %v drifted from published events %v", widget, want)
+	}
+}
+
+func newBookingsTestWithEvents(t *testing.T, platform sdk.PlatformClient) (*App, *sdk.AppCtx, *tk.EmitRecorder) {
+	t.Helper()
+	rec := tk.NewEmitRecorder()
+	ctx := tk.NewAppCtx(t, "apteva.yaml", tk.WithProjectID("test-proj"), tk.WithPlatform(platform), tk.WithEmitter(rec))
+	globalCtx = ctx
+	publicRateLimit = newRequestLimiter()
+	return &App{}, ctx, rec
+}
+
+func enableCRM(t *testing.T, app *App, ctx *sdk.AppCtx, bt *BookingType) {
+	t.Helper()
+	if _, err := app.toolBookingTypesUpdate(ctx, map[string]any{"_project_id": "test-proj", "id": bt.ID, "crm_enabled": true}); err != nil {
+		t.Fatalf("enable CRM: %v", err)
+	}
+}
+
+func lastEvent(t *testing.T, rec *tk.EmitRecorder, topic string) map[string]any {
+	t.Helper()
+	events := rec.EventsByTopic(topic)
+	if len(events) == 0 {
+		t.Fatalf("no %s event; got %+v", topic, rec.Events())
+	}
+	data, ok := events[len(events)-1].Data.(map[string]any)
+	if !ok {
+		t.Fatalf("%s data is %T", topic, events[len(events)-1].Data)
+	}
+	return data
+}
+
+func TestBookingLifecycleEventsCarrySlugAndSourceAndLogCRM(t *testing.T) {
+	platform := newBookingPlatform()
+	app, ctx, rec := newBookingsTestWithEvents(t, platform)
+	bt := createTestType(t, app, ctx, false)
+	enableCRM(t, app, ctx, bt)
+
+	args := bookingArgs(bt, futureSlot(), "lifecycle-1")
+	args["source"] = "public"
+	out, err := app.toolBookingsCreate(ctx, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := out.(map[string]any)["booking"].(*Booking)
+	created := lastEvent(t, rec, "booking.created")
+	if created["booking_type_slug"] != "client-call" || created["source"] != "public" || created["crm_contact_id"] != int64(300) {
+		t.Fatalf("created payload=%+v", created)
+	}
+
+	newStart := futureSlot().Add(2 * time.Hour)
+	if _, err := app.toolBookingsReschedule(ctx, map[string]any{"_project_id": "test-proj", "id": b.ID, "start_at": newStart.Format(time.RFC3339)}); err != nil {
+		t.Fatal(err)
+	}
+	rescheduled := lastEvent(t, rec, "booking.rescheduled")
+	if rescheduled["booking_type_slug"] != "client-call" || rescheduled["source"] != "public" || rescheduled["start_at"] != newStart.Format(time.RFC3339) {
+		t.Fatalf("rescheduled payload=%+v", rescheduled)
+	}
+
+	if _, err := app.toolBookingsCancel(ctx, map[string]any{"_project_id": "test-proj", "id": b.ID, "reason": "client asked"}); err != nil {
+		t.Fatal(err)
+	}
+	cancelled := lastEvent(t, rec, "booking.cancelled")
+	if cancelled["booking_type_slug"] != "client-call" || cancelled["status"] != "cancelled" {
+		t.Fatalf("cancelled payload=%+v", cancelled)
+	}
+
+	if platform.crmUpserts != 1 {
+		t.Fatalf("contact upserted %d times, want once", platform.crmUpserts)
+	}
+	wantPrefixes := []string{"Booked Client call for ", "Rescheduled Client call from " + futureSlot().Format(time.RFC3339) + " to " + newStart.Format(time.RFC3339), "Cancelled Client call for " + newStart.Format(time.RFC3339) + ": client asked"}
+	if len(platform.crmActivities) != len(wantPrefixes) {
+		t.Fatalf("crm activities=%+v", platform.crmActivities)
+	}
+	for i, prefix := range wantPrefixes {
+		activity := platform.crmActivities[i]
+		body, _ := activity["body"].(string)
+		if !strings.HasPrefix(body, prefix) || int64FromAny(activity["contact_id"]) != 300 || activity["source"] != "bookings" {
+			t.Fatalf("activity %d=%+v, want body starting %q", i, activity, prefix)
+		}
+	}
+}
+
+func TestCompletedAndNoShowLogCRMAndEmitSlug(t *testing.T) {
+	platform := newBookingPlatform()
+	app, ctx, rec := newBookingsTestWithEvents(t, platform)
+	bt := createTestType(t, app, ctx, false)
+	first, err := app.toolBookingsCreate(ctx, bookingArgs(bt, futureSlot(), "status-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := app.toolBookingsCreate(ctx, bookingArgs(bt, futureSlot().Add(time.Hour), "status-2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// CRM turned on after booking: the contact is created on the next change.
+	enableCRM(t, app, ctx, bt)
+	if _, err := app.toolBookingsMarkCompleted(ctx, map[string]any{"_project_id": "test-proj", "id": first.(map[string]any)["booking"].(*Booking).ID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.toolBookingsMarkNoShow(ctx, map[string]any{"_project_id": "test-proj", "id": second.(map[string]any)["booking"].(*Booking).ID}); err != nil {
+		t.Fatal(err)
+	}
+	for _, topic := range []string{"booking.completed", "booking.no_show"} {
+		payload := lastEvent(t, rec, topic)
+		if payload["booking_type_slug"] != "client-call" || payload["source"] != "manual" || payload["crm_contact_id"] != int64(300) {
+			t.Fatalf("%s payload=%+v", topic, payload)
+		}
+	}
+	if len(platform.crmActivities) != 2 {
+		t.Fatalf("crm activities=%+v", platform.crmActivities)
+	}
+	if body := platform.crmActivities[0]["body"].(string); !strings.HasPrefix(body, "Completed Client call on ") {
+		t.Fatalf("completed body=%q", body)
+	}
+	if body := platform.crmActivities[1]["body"].(string); !strings.HasPrefix(body, "No-show for Client call on ") {
+		t.Fatalf("no-show body=%q", body)
+	}
+}
+
+func TestCRMDisabledLogsNothing(t *testing.T) {
+	platform := newBookingPlatform()
+	app, ctx := newBookingsTest(t, platform)
+	bt := createTestType(t, app, ctx, false)
+	out, err := app.toolBookingsCreate(ctx, bookingArgs(bt, futureSlot(), "no-crm-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.toolBookingsCancel(ctx, map[string]any{"_project_id": "test-proj", "id": out.(map[string]any)["booking"].(*Booking).ID}); err != nil {
+		t.Fatal(err)
+	}
+	if platform.crmUpserts != 0 || len(platform.crmActivities) != 0 {
+		t.Fatalf("CRM called with CRM disabled: upserts=%d activities=%+v", platform.crmUpserts, platform.crmActivities)
 	}
 }

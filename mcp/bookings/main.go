@@ -30,7 +30,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: bookings
 display_name: Bookings
-version: 0.3.0
+version: 0.4.0
 description: Calendly-style booking links for client meetings.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/bookings
@@ -107,6 +107,87 @@ provides:
           horizon_days: { type: integer, title: "Days ahead", description: "Upcoming window to display. Use 0 for all future calls.", default: 30, minimum: 0, maximum: 365 }
           max_items: { type: integer, title: "Maximum calls", default: 6, minimum: 1, maximum: 20 }
           booking_type_id: { type: integer, title: "Booking type ID", description: "Show every Calls booking type when unset or 0.", default: 0, minimum: 0 }
+  publishes:
+    - name: booking.created
+      description: A booking was confirmed, from the public booking page or a tool call.
+      payload:
+        project_id: string
+        booking_id: integer
+        booking_type_id: integer
+        booking_type_slug: string
+        source: "string — public for the booking page, manual or a caller-supplied label otherwise"
+        status: string
+        start_at: "string (RFC3339, UTC)"
+        end_at: "string (RFC3339, UTC)"
+        calendar_event_id: integer
+        calls_room_id: integer
+        crm_contact_id: integer
+        assigned_target_kind: string
+        assigned_agent_instance_id: string
+    - name: booking.rescheduled
+      description: A booking moved to a new time; start_at and end_at are the new times.
+      payload:
+        project_id: string
+        booking_id: integer
+        booking_type_id: integer
+        booking_type_slug: string
+        source: "string — public for the booking page, manual or a caller-supplied label otherwise"
+        status: string
+        start_at: "string (RFC3339, UTC)"
+        end_at: "string (RFC3339, UTC)"
+        calendar_event_id: integer
+        calls_room_id: integer
+        crm_contact_id: integer
+        assigned_target_kind: string
+        assigned_agent_instance_id: string
+    - name: booking.cancelled
+      description: A booking was cancelled by the invitee or the host; its Calendar event and Calls room are removed.
+      payload:
+        project_id: string
+        booking_id: integer
+        booking_type_id: integer
+        booking_type_slug: string
+        source: "string — public for the booking page, manual or a caller-supplied label otherwise"
+        status: string
+        start_at: "string (RFC3339, UTC)"
+        end_at: "string (RFC3339, UTC)"
+        calendar_event_id: integer
+        calls_room_id: integer
+        crm_contact_id: integer
+        assigned_target_kind: string
+        assigned_agent_instance_id: string
+    - name: booking.completed
+      description: A booking was marked completed.
+      payload:
+        project_id: string
+        booking_id: integer
+        booking_type_id: integer
+        booking_type_slug: string
+        source: "string — public for the booking page, manual or a caller-supplied label otherwise"
+        status: string
+        start_at: "string (RFC3339, UTC)"
+        end_at: "string (RFC3339, UTC)"
+        calendar_event_id: integer
+        calls_room_id: integer
+        crm_contact_id: integer
+        assigned_target_kind: string
+        assigned_agent_instance_id: string
+    - name: booking.no_show
+      description: A booking was marked as a no-show.
+      payload:
+        project_id: string
+        booking_id: integer
+        booking_type_id: integer
+        booking_type_slug: string
+        source: "string — public for the booking page, manual or a caller-supplied label otherwise"
+        status: string
+        start_at: "string (RFC3339, UTC)"
+        end_at: "string (RFC3339, UTC)"
+        calendar_event_id: integer
+        calls_room_id: integer
+        crm_contact_id: integer
+        assigned_target_kind: string
+        assigned_agent_instance_id: string
 runtime:
   kind: source
   source: { repo: github.com/apteva/apps, ref: main, entry: mcp/bookings }
@@ -713,7 +794,7 @@ func (a *App) toolBookingsCreate(ctx *sdk.AppCtx, args map[string]any) (any, err
 		return nil, err
 	}
 	b.CalendarEventID = eventID
-	if err := a.attachOptionalCRM(ctx, pid, bt, b); err != nil {
+	if err := a.logBookingToCRM(ctx, pid, bt, b, crmActivityBody("created", bt, b, "", "")); err != nil {
 		ctx.Logger().Warn("bookings crm attach failed", "err", err.Error(), "booking_id", id)
 	}
 	b, err = loadBookingByID(ctx, pid, id)
@@ -721,7 +802,7 @@ func (a *App) toolBookingsCreate(ctx *sdk.AppCtx, args map[string]any) (any, err
 		return nil, err
 	}
 	a.recordEvent(ctx, pid, id, "created", map[string]any{"source": b.Source})
-	a.emitBooking(ctx, pid, "booking.created", b)
+	a.emitBooking(ctx, pid, "booking.created", bt, b)
 	return map[string]any{"booking": b, "booking_type": bt}, nil
 }
 
@@ -880,9 +961,15 @@ func (a *App) toolBookingsReschedule(ctx *sdk.AppCtx, args map[string]any) (any,
 		}
 		return nil, err
 	}
-	b, _ = loadBookingByID(ctx, pid, id)
+	previousStart := oldStart.UTC().Format(time.RFC3339)
+	if reloaded, err := loadBookingByID(ctx, pid, id); err == nil && reloaded != nil {
+		b = reloaded
+	}
 	a.recordEvent(ctx, pid, id, "rescheduled", map[string]any{"start_at": b.StartAt, "end_at": b.EndAt})
-	a.emitBooking(ctx, pid, "booking.rescheduled", b)
+	if err := a.logBookingToCRM(ctx, pid, bt, b, crmActivityBody("rescheduled", bt, b, previousStart, "")); err != nil {
+		ctx.Logger().Warn("bookings crm activity failed", "err", err.Error(), "booking_id", id, "event", "rescheduled")
+	}
+	a.emitBooking(ctx, pid, "booking.rescheduled", bt, b)
 	return map[string]any{"booking": b}, nil
 }
 
@@ -930,9 +1017,16 @@ func (a *App) toolBookingsCancel(ctx *sdk.AppCtx, args map[string]any) (any, err
 	if _, err := ctx.AppDB().Exec(`UPDATE bookings SET status='cancelled', updated_at=CURRENT_TIMESTAMP WHERE id=? AND project_id=?`, id, pid); err != nil {
 		return nil, err
 	}
-	b, _ = loadBookingByID(ctx, pid, id)
-	a.recordEvent(ctx, pid, id, "cancelled", map[string]any{"reason": strArg(args, "reason")})
-	a.emitBooking(ctx, pid, "booking.cancelled", b)
+	if reloaded, err := loadBookingByID(ctx, pid, id); err == nil && reloaded != nil {
+		b = reloaded
+	}
+	reason := strArg(args, "reason")
+	a.recordEvent(ctx, pid, id, "cancelled", map[string]any{"reason": reason})
+	bt := a.bookingTypeForEvent(ctx, pid, b)
+	if err := a.logBookingToCRM(ctx, pid, bt, b, crmActivityBody("cancelled", bt, b, "", reason)); err != nil {
+		ctx.Logger().Warn("bookings crm activity failed", "err", err.Error(), "booking_id", id, "event", "cancelled")
+	}
+	a.emitBooking(ctx, pid, "booking.cancelled", bt, b)
 	return map[string]any{"booking": b}, nil
 }
 
@@ -1028,8 +1122,27 @@ func (a *App) setBookingStatus(ctx *sdk.AppCtx, args map[string]any, status, top
 		return nil, err
 	}
 	a.recordEvent(ctx, pid, id, status, nil)
-	a.emitBooking(ctx, pid, topic, b)
+	bt := a.bookingTypeForEvent(ctx, pid, b)
+	if err := a.logBookingToCRM(ctx, pid, bt, b, crmActivityBody(status, bt, b, "", "")); err != nil {
+		ctx.Logger().Warn("bookings crm activity failed", "err", err.Error(), "booking_id", id, "event", status)
+	}
+	a.emitBooking(ctx, pid, topic, bt, b)
 	return map[string]any{"booking": b}, nil
+}
+
+// bookingTypeForEvent loads a booking's type for event payloads and CRM
+// logging. A missing type is not fatal: the status change has already
+// been committed, so the event still goes out without the slug.
+func (a *App) bookingTypeForEvent(ctx *sdk.AppCtx, pid string, b *Booking) *BookingType {
+	if b == nil {
+		return nil
+	}
+	bt, err := loadBookingTypeByID(ctx, pid, b.BookingTypeID)
+	if err != nil {
+		ctx.Logger().Warn("bookings type lookup failed", "err", err.Error(), "booking_id", b.ID)
+		return nil
+	}
+	return bt
 }
 
 // ─── Orchestration ────────────────────────────────────────────────
@@ -1249,8 +1362,53 @@ func availabilityCalendarIDs(ctx *sdk.AppCtx, pid string, bt *BookingType) ([]in
 	return ids, nil
 }
 
-func (a *App) attachOptionalCRM(ctx *sdk.AppCtx, pid string, bt *BookingType, b *Booking) error {
-	if !bt.CRMEnabled || b == nil || b.InviteeEmail == "" || ctx.PlatformAPI() == nil {
+// logBookingToCRM records a booking lifecycle change as a CRM activity
+// when the booking type has CRM enabled. The contact is upserted first
+// if the booking has none yet (CRM turned on after booking, or a CRM
+// outage at creation). CRM is optional: callers log and continue on error.
+func (a *App) logBookingToCRM(ctx *sdk.AppCtx, pid string, bt *BookingType, b *Booking, body string) error {
+	if bt == nil || !bt.CRMEnabled || b == nil || ctx.PlatformAPI() == nil {
+		return nil
+	}
+	if b.CRMContactID == 0 {
+		if err := a.upsertCRMContact(ctx, pid, b); err != nil {
+			return err
+		}
+	}
+	if b.CRMContactID == 0 {
+		return nil
+	}
+	return ctx.WithProject(pid).PlatformAPI().CallAppResult("crm", "contacts_log_activity", map[string]any{
+		"contact_id": b.CRMContactID,
+		"kind":       "meeting",
+		"body":       body,
+		"source":     "bookings",
+	}, &map[string]any{})
+}
+
+func crmActivityBody(event string, bt *BookingType, b *Booking, previousStart, reason string) string {
+	title := "meeting"
+	if bt != nil && bt.Title != "" {
+		title = bt.Title
+	}
+	switch event {
+	case "rescheduled":
+		return fmt.Sprintf("Rescheduled %s from %s to %s", title, previousStart, b.StartAt)
+	case "cancelled":
+		if reason != "" {
+			return fmt.Sprintf("Cancelled %s for %s: %s", title, b.StartAt, reason)
+		}
+		return fmt.Sprintf("Cancelled %s for %s", title, b.StartAt)
+	case "completed":
+		return fmt.Sprintf("Completed %s on %s", title, b.StartAt)
+	case "no_show":
+		return fmt.Sprintf("No-show for %s on %s", title, b.StartAt)
+	}
+	return fmt.Sprintf("Booked %s for %s", title, b.StartAt)
+}
+
+func (a *App) upsertCRMContact(ctx *sdk.AppCtx, pid string, b *Booking) error {
+	if b == nil || b.InviteeEmail == "" || ctx.PlatformAPI() == nil {
 		return nil
 	}
 	defaults := map[string]any{
@@ -1276,12 +1434,6 @@ func (a *App) attachOptionalCRM(ctx *sdk.AppCtx, pid string, bt *BookingType, b 
 			return err
 		}
 		b.CRMContactID = got.Contact.ID
-		_ = ctx.WithProject(pid).PlatformAPI().CallAppResult("crm", "contacts_log_activity", map[string]any{
-			"contact_id": got.Contact.ID,
-			"kind":       "meeting",
-			"body":       fmt.Sprintf("Booked %s for %s", bt.Title, b.StartAt),
-			"source":     "bookings",
-		}, &map[string]any{})
 	}
 	return nil
 }
@@ -2061,14 +2213,29 @@ func (a *App) recordEvent(ctx *sdk.AppCtx, pid string, bookingID int64, kind str
 	_, _ = ctx.AppDB().Exec(`INSERT INTO booking_events (project_id, booking_id, kind, payload) VALUES (?, ?, ?, ?)`, pid, bookingID, kind, string(b))
 }
 
-func (a *App) emitBooking(ctx *sdk.AppCtx, pid, topic string, b *Booking) {
+// emitBooking publishes one of the booking.* events declared under
+// provides.publishes. Keep the payload in step with that declaration.
+func (a *App) emitBooking(ctx *sdk.AppCtx, pid, topic string, bt *BookingType, b *Booking) {
 	if b == nil {
 		return
 	}
-	ctx.Emit(topic, map[string]any{
+	ctx.Emit(topic, bookingEventPayload(pid, bt, b))
+}
+
+func bookingEventPayload(pid string, bt *BookingType, b *Booking) map[string]any {
+	if b == nil {
+		return nil
+	}
+	slug := ""
+	if bt != nil {
+		slug = bt.Slug
+	}
+	return map[string]any{
 		"project_id":                 pid,
 		"booking_id":                 b.ID,
 		"booking_type_id":            b.BookingTypeID,
+		"booking_type_slug":          slug,
+		"source":                     b.Source,
 		"status":                     b.Status,
 		"start_at":                   b.StartAt,
 		"end_at":                     b.EndAt,
@@ -2077,7 +2244,7 @@ func (a *App) emitBooking(ctx *sdk.AppCtx, pid, topic string, b *Booking) {
 		"crm_contact_id":             b.CRMContactID,
 		"assigned_target_kind":       b.AssignedTargetKind,
 		"assigned_agent_instance_id": b.AssignedAgentInstanceID,
-	})
+	}
 }
 
 // ─── Request / utility helpers ────────────────────────────────────

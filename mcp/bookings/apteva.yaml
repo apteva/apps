@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: bookings
 display_name: Bookings
-version: 0.3.0
+version: 0.4.0
 description: |
   Calendly-style booking links for client meetings. Booking
   types define availability, duration, conflict and destination calendars,
@@ -122,6 +122,87 @@ provides:
             description: Show every Calls booking type when unset or 0.
             default: 0
             minimum: 0
+  publishes:
+    - name: booking.created
+      description: A booking was confirmed, from the public booking page or a tool call.
+      payload:
+        project_id: string
+        booking_id: integer
+        booking_type_id: integer
+        booking_type_slug: string
+        source: "string — public for the booking page, manual or a caller-supplied label otherwise"
+        status: string
+        start_at: "string (RFC3339, UTC)"
+        end_at: "string (RFC3339, UTC)"
+        calendar_event_id: integer
+        calls_room_id: integer
+        crm_contact_id: integer
+        assigned_target_kind: string
+        assigned_agent_instance_id: string
+    - name: booking.rescheduled
+      description: A booking moved to a new time; start_at and end_at are the new times.
+      payload:
+        project_id: string
+        booking_id: integer
+        booking_type_id: integer
+        booking_type_slug: string
+        source: "string — public for the booking page, manual or a caller-supplied label otherwise"
+        status: string
+        start_at: "string (RFC3339, UTC)"
+        end_at: "string (RFC3339, UTC)"
+        calendar_event_id: integer
+        calls_room_id: integer
+        crm_contact_id: integer
+        assigned_target_kind: string
+        assigned_agent_instance_id: string
+    - name: booking.cancelled
+      description: A booking was cancelled by the invitee or the host; its Calendar event and Calls room are removed.
+      payload:
+        project_id: string
+        booking_id: integer
+        booking_type_id: integer
+        booking_type_slug: string
+        source: "string — public for the booking page, manual or a caller-supplied label otherwise"
+        status: string
+        start_at: "string (RFC3339, UTC)"
+        end_at: "string (RFC3339, UTC)"
+        calendar_event_id: integer
+        calls_room_id: integer
+        crm_contact_id: integer
+        assigned_target_kind: string
+        assigned_agent_instance_id: string
+    - name: booking.completed
+      description: A booking was marked completed.
+      payload:
+        project_id: string
+        booking_id: integer
+        booking_type_id: integer
+        booking_type_slug: string
+        source: "string — public for the booking page, manual or a caller-supplied label otherwise"
+        status: string
+        start_at: "string (RFC3339, UTC)"
+        end_at: "string (RFC3339, UTC)"
+        calendar_event_id: integer
+        calls_room_id: integer
+        crm_contact_id: integer
+        assigned_target_kind: string
+        assigned_agent_instance_id: string
+    - name: booking.no_show
+      description: A booking was marked as a no-show.
+      payload:
+        project_id: string
+        booking_id: integer
+        booking_type_id: integer
+        booking_type_slug: string
+        source: "string — public for the booking page, manual or a caller-supplied label otherwise"
+        status: string
+        start_at: "string (RFC3339, UTC)"
+        end_at: "string (RFC3339, UTC)"
+        calendar_event_id: integer
+        calls_room_id: integer
+        crm_contact_id: integer
+        assigned_target_kind: string
+        assigned_agent_instance_id: string
 
 runtime:
   kind: source
