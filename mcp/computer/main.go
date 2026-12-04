@@ -67,8 +67,11 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: computer
 display_name: Computer
-version: 0.18.0
+version: 0.18.1
 description: |
+  v0.18.1 reports a native_wait timeout when its deadline interrupts a screen
+  read. Android native input recognizes autocomplete and search fields
+  before typing and when verifying the result.
   v0.18.0 lets native_tap and native_read take native_container on Android
   (Mobile 0.8.0+, capability native_list_target): the target ITEM >> PART is
   scoped to the one list entry containing ITEM, for lists such as a feed whose
@@ -350,7 +353,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.18.0
+    ref: computer/v0.18.1
     entry: mcp/computer
   port: 8080
   health_check: /health
