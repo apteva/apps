@@ -49,11 +49,17 @@ type senderRow struct {
 	// by refresh to keep inheritance mailboxes alive even though SES
 	// doesn't list them, and by delete to skip the bogus SES call.
 	ParentIdentityID *int64
-	LastSyncedAt     *time.Time
-	LastSyncError    string
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
-	DeletedAt        *time.Time
+	// CreatedBy* record who created the row (migration 024):
+	// type agent|app|user|system, plus the caller's id and a label.
+	// Empty when the row predates 0.21.0 or nobody was recorded.
+	CreatedByType string
+	CreatedByID   string
+	CreatedByName string
+	LastSyncedAt  *time.Time
+	LastSyncError string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	DeletedAt     *time.Time
 }
 
 // senderUpsert is the input shape for upsertSender — leaves the
@@ -93,6 +99,7 @@ const senderColumns = `id, project_id, channel, address, kind,
 	inbound_bootstrapped, COALESCE(inbound_config,''),
 	is_default, COALESCE(notes,''), COALESCE(metadata,''),
 	parent_identity_id,
+	COALESCE(created_by_type,''), COALESCE(created_by_id,''), COALESCE(created_by_name,''),
 	last_synced_at, COALESCE(last_sync_error,''),
 	created_at, updated_at, deleted_at`
 
@@ -112,6 +119,7 @@ func scanSender(row interface {
 		&s.InboundBootstrapped, &s.InboundConfig,
 		&s.IsDefault, &s.Notes, &s.Metadata,
 		&parentIdentityID,
+		&s.CreatedByType, &s.CreatedByID, &s.CreatedByName,
 		&lastSynced, &s.LastSyncError,
 		&s.CreatedAt, &s.UpdatedAt, &deletedAt,
 	)
@@ -153,6 +161,11 @@ func dbUpsertSender(db *sql.DB, u *senderUpsert) (int64, error) {
 	if err == nil && (existingProvider != u.Provider || (existingConnection != 0 && u.ProviderConnectionID != 0 && existingConnection != u.ProviderConnectionID)) {
 		return 0, fmt.Errorf("sender %s already belongs to %s connection %d; remove it before assigning another provider", addr, existingProvider, existingConnection)
 	}
+	if u.ParentIdentityID != 0 {
+		if err := dbCheckParentIdentity(db, u.ProjectID, u.ParentIdentityID); err != nil {
+			return 0, fmt.Errorf("sender %s: %w", addr, err)
+		}
+	}
 	syncedClause := ""
 	if u.MarkSyncedNow {
 		syncedClause = ", last_synced_at = CURRENT_TIMESTAMP, last_sync_error = ?"
@@ -185,7 +198,13 @@ func dbUpsertSender(db *sql.DB, u *senderUpsert) (int64, error) {
 			inbound_bootstrapped = excluded.inbound_bootstrapped,
 			inbound_config = COALESCE(NULLIF(excluded.inbound_config,''), inbound_config),
 			metadata = COALESCE(NULLIF(excluded.metadata,''), metadata),
-			parent_identity_id = COALESCE(excluded.parent_identity_id, parent_identity_id),
+			parent_identity_id = CASE
+				WHEN senders.deleted_at IS NOT NULL THEN excluded.parent_identity_id
+				ELSE COALESCE(excluded.parent_identity_id, senders.parent_identity_id)
+			END,
+			created_by_type = CASE WHEN senders.deleted_at IS NOT NULL THEN NULL ELSE senders.created_by_type END,
+			created_by_id = CASE WHEN senders.deleted_at IS NOT NULL THEN NULL ELSE senders.created_by_id END,
+			created_by_name = CASE WHEN senders.deleted_at IS NOT NULL THEN NULL ELSE senders.created_by_name END,
 			last_synced_at = excluded.last_synced_at,
 			last_sync_error = excluded.last_sync_error,
 			updated_at = CURRENT_TIMESTAMP,
@@ -217,6 +236,41 @@ func dbUpsertSender(db *sql.DB, u *senderUpsert) (int64, error) {
 		return 0, fmt.Errorf("upsert sender: fetch id: %w", err)
 	}
 	return id, nil
+}
+
+// dbCheckParentIdentity refuses a parent link that points at a
+// missing, deleted, non-domain or other-project identity. A mailbox
+// must never hang off an anchor the project can't see.
+func dbCheckParentIdentity(db *sql.DB, projectID string, parentID int64) error {
+	var pid, kind string
+	var deleted sql.NullTime
+	err := db.QueryRow(`SELECT project_id, kind, deleted_at FROM identities WHERE id = ?`, parentID).Scan(&pid, &kind, &deleted)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("parent identity %d does not exist", parentID)
+	}
+	if err != nil {
+		return err
+	}
+	if pid != projectID {
+		return fmt.Errorf("parent identity %d belongs to another project", parentID)
+	}
+	if deleted.Valid {
+		return fmt.Errorf("parent identity %d was deleted", parentID)
+	}
+	if kind != "email_domain" {
+		return fmt.Errorf("parent identity %d is a %s, not an email domain", parentID, kind)
+	}
+	return nil
+}
+
+// dbStampSenderCreator records the creator on a sender row that has
+// none yet. Rows already attributed keep their original creator.
+func dbStampSenderCreator(db *sql.DB, id int64, c creator) error {
+	if id == 0 || c.Type == "" {
+		return nil
+	}
+	_, err := db.Exec(`UPDATE senders SET created_by_type=?, created_by_id=?, created_by_name=? WHERE id=? AND created_by_type IS NULL`, c.Type, c.ID, c.Name, id)
+	return err
 }
 
 // conditionalTS returns a SQL fragment that's CURRENT_TIMESTAMP when
@@ -508,6 +562,12 @@ func senderRowToMap(s *senderRow) map[string]any {
 		"inbound_bootstrapped":   s.InboundBootstrapped,
 		"is_default":             s.IsDefault,
 		"notes":                  s.Notes,
+	}
+	if s.ParentIdentityID != nil {
+		out["parent_identity_id"] = *s.ParentIdentityID
+	}
+	if by := creatorFields(s.CreatedByType, s.CreatedByID, s.CreatedByName); by != nil {
+		out["created_by"] = by
 	}
 	if s.LastSyncedAt != nil {
 		out["last_synced_at"] = s.LastSyncedAt.Format(time.RFC3339)

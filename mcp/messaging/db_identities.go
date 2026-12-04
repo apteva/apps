@@ -39,6 +39,9 @@ type identityRow struct {
 	InboundConfig        string // JSON
 	Notes                string
 	Metadata             string // JSON
+	CreatedByType        string
+	CreatedByID          string
+	CreatedByName        string
 	LastSyncedAt         *time.Time
 	LastSyncError        string
 	CreatedAt            time.Time
@@ -69,6 +72,7 @@ const identityColumns = `id, project_id, kind, address,
 	COALESCE(dkim_status,''),
 	inbound_bootstrapped, COALESCE(inbound_config,''),
 	COALESCE(notes,''), COALESCE(metadata,''),
+	COALESCE(created_by_type,''), COALESCE(created_by_id,''), COALESCE(created_by_name,''),
 	last_synced_at, COALESCE(last_sync_error,''),
 	created_at, updated_at, deleted_at`
 
@@ -85,6 +89,7 @@ func scanIdentity(row interface {
 		&i.DkimStatus,
 		&i.InboundBootstrapped, &i.InboundConfig,
 		&i.Notes, &i.Metadata,
+		&i.CreatedByType, &i.CreatedByID, &i.CreatedByName,
 		&lastSynced, &i.LastSyncError,
 		&i.CreatedAt, &i.UpdatedAt, &deletedAt,
 	)
@@ -131,6 +136,9 @@ func dbUpsertIdentity(db *sql.DB, u *identityUpsert) (int64, error) {
 			END,
 			inbound_config = COALESCE(NULLIF(excluded.inbound_config,''), inbound_config),
 			metadata = COALESCE(NULLIF(excluded.metadata,''), metadata),
+			created_by_type = CASE WHEN identities.deleted_at IS NOT NULL THEN NULL ELSE identities.created_by_type END,
+			created_by_id = CASE WHEN identities.deleted_at IS NOT NULL THEN NULL ELSE identities.created_by_id END,
+			created_by_name = CASE WHEN identities.deleted_at IS NOT NULL THEN NULL ELSE identities.created_by_name END,
 			last_synced_at = excluded.last_synced_at,
 			last_sync_error = excluded.last_sync_error,
 			updated_at = CURRENT_TIMESTAMP,
@@ -160,6 +168,16 @@ func dbUpsertIdentity(db *sql.DB, u *identityUpsert) (int64, error) {
 		return 0, fmt.Errorf("upsert identity: fetch id: %w", err)
 	}
 	return id, nil
+}
+
+// dbStampIdentityCreator records the creator on an identity row that
+// has none yet.
+func dbStampIdentityCreator(db *sql.DB, id int64, c creator) error {
+	if id == 0 || c.Type == "" {
+		return nil
+	}
+	_, err := db.Exec(`UPDATE identities SET created_by_type=?, created_by_id=?, created_by_name=? WHERE id=? AND created_by_type IS NULL`, c.Type, c.ID, c.Name, id)
+	return err
 }
 
 func dbFindIdentity(db *sql.DB, projectID, kind, address string) (*identityRow, error) {
