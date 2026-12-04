@@ -25,6 +25,10 @@ import (
 const maxImage = 12 << 20
 const maxSource = 4 << 20
 
+// Chrome uses the calling application's ID to find its existing tab.
+const browserAppIDExtra = "com.android.browser.application_id"
+const mobileBrowserAppID = "ai.apteva.mobile"
+
 type runnerConfig struct {
 	AppiumURL     string
 	DevicesJSON   string
@@ -487,13 +491,21 @@ func (d *drivers) Action(ctx context.Context, s Session, action string, args map
 		if s.Mode == "structured" {
 			return d.sessionWire(ctx, s, "POST", "/url", map[string]any{"url": str(args, "url")})
 		}
-		p := map[string]any{"url": str(args, "url")}
+		rawURL := str(args, "url")
 		if s.Device.Platform == "ios" {
-			p["bundleId"] = "com.apple.mobilesafari"
-		} else {
-			p["package"] = "com.android.chrome"
+			return d.script(ctx, s, "deepLink", map[string]any{"url": rawURL, "bundleId": "com.apple.mobilesafari"})
 		}
-		return d.script(ctx, s, "deepLink", p)
+		out, err := d.script(ctx, s, "startActivity", map[string]any{
+			"action":  "android.intent.action.VIEW",
+			"package": "com.android.chrome",
+			"wait":    true,
+			"uri":     shellQuote(rawURL), // UiAutomator2 passes this argument directly to adb shell.
+			"extras":  [][]string{{"s", browserAppIDExtra, mobileBrowserAppID}},
+		})
+		if result, ok := out.(string); ok && strings.Contains(strings.ToLower(result), "unable to resolve intent") {
+			return nil, problem("infrastructure_error", "Android could not open the URL in Chrome")
+		}
+		return nil, err
 	case "tap", "swipe":
 		x, e := coord(args, "x")
 		if e != nil {
@@ -608,7 +620,8 @@ func (d *drivers) adbAction(ctx context.Context, s Session, action string, args 
 	var command []string
 	switch action {
 	case "navigate":
-		command = []string{"am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", str(args, "url"), "-p", "com.android.chrome"}
+		command = []string{"am", "start", "-W", "-a", "android.intent.action.VIEW",
+			"-d", str(args, "url"), "-p", "com.android.chrome", "--es", browserAppIDExtra, mobileBrowserAppID}
 	case "tap", "swipe":
 		x, e := coord(args, "x")
 		if e != nil {
