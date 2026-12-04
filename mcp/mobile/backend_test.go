@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -94,6 +96,54 @@ func TestURLAndAppValidation(t *testing.T) {
 		if _, err := appID(map[string]any{"app_id": v}); err == nil {
 			t.Fatalf("bad app id %s", v)
 		}
+	}
+}
+
+func TestADBRepeatedNavigateUsesMobileChromeTab(t *testing.T) {
+	d := newDrivers(runnerConfig{})
+	s := Session{Device: Device{Driver: "adb", UDID: "phone"}}
+	for _, rawURL := range []string{"https://example.com/first", "https://example.org/next?q=one&v=two"} {
+		var got []string
+		d.command = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			got = append([]string{name}, args...)
+			return []byte("Status: ok"), nil
+		}
+		if _, err := d.Action(t.Context(), s, "navigate", map[string]any{"url": rawURL}); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"adb", "-s", "phone", "shell", "'am' 'start' '-W' '-a' 'android.intent.action.VIEW' '-d' " +
+			shellQuote(rawURL) + " '-p' 'com.android.chrome' '--es' 'com.android.browser.application_id' 'ai.apteva.mobile'"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("navigate sent %q, want %q", got, want)
+		}
+	}
+}
+
+func TestAppiumAndroidScreenNavigateUsesMobileChromeTab(t *testing.T) {
+	const rawURL = "https://example.com/search?q=it's+ready&lang=en"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Script string
+			Args   []map[string]any
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		want := []map[string]any{{
+			"action": "android.intent.action.VIEW", "package": "com.android.chrome", "wait": true,
+			"uri": shellQuote(rawURL), "extras": []any{[]any{"s", "com.android.browser.application_id", "ai.apteva.mobile"}},
+		}}
+		if r.URL.Path != "/session/provider/execute/sync" || req.Script != "mobile: startActivity" || !reflect.DeepEqual(req.Args, want) {
+			t.Errorf("unexpected navigation request at %s: %+v", r.URL.Path, req)
+		}
+		writeJSON(w, map[string]any{"value": "Status: ok"})
+	}))
+	defer server.Close()
+	d := newDrivers(runnerConfig{AppiumURL: server.URL})
+	s := Session{ProviderID: "provider", Device: Device{Driver: "appium", Platform: "android"}, Mode: "screen"}
+	if _, err := d.Action(t.Context(), s, "navigate", map[string]any{"url": rawURL}); err != nil {
+		t.Fatal(err)
 	}
 }
 

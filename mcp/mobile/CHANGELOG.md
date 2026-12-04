@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.12.3 — 2026-12-04
+
+- Repeated `navigate` actions reuse Mobile's Chrome tab on Android. ADB and
+  Appium screen sessions send the same caller ID with each URL. Chrome opens
+  a tab when it has no matching one.
+
 ## 0.12.2 — 2026-12-02
 
 - Mobile can now be deployed onto a machine managed by Instances (for
