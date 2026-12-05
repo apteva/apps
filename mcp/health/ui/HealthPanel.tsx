@@ -15,7 +15,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-const API = "/api/apps/health";
+import Activities from "./Activities";
+import { endpoint, button, primary } from "./activityTypes";
 
 interface NativePanelProps {
   appName: string;
@@ -35,6 +36,7 @@ interface Metric {
 }
 
 interface Workout {
+  duration_known?:boolean;
   id: number;
   kind: string;
   started_at: string;
@@ -56,6 +58,7 @@ interface Goal {
 }
 
 interface GoalStatus {
+  label?:string;
   goal: Goal;
   observed: number;
   pass: boolean;
@@ -72,7 +75,15 @@ interface KindRow {
 
 type Window = "today" | "7d" | "30d" | "90d";
 
-export default function HealthPanel({}: NativePanelProps) {
+export default function HealthPanel(props: NativePanelProps) {
+  const host=useMemo(()=>({projectId:props.projectId,installId:props.installId,appName:props.appName}),[props.projectId,props.installId,props.appName]);
+  const [activities,showActivities]=useState(true);
+  return <div className="h-full flex flex-col"><nav className="flex gap-2 p-3 border-b border-border">
+    <button className={activities?primary:button} onClick={()=>showActivities(true)}>Activities</button>
+    <button className={activities?button:primary} onClick={()=>showActivities(false)}>Health overview</button></nav>
+    {activities?<Activities key={host.installId+"-"+host.projectId} host={host}/>:<HealthOverview key={host.installId+"-"+host.projectId} {...host}/>}</div>
+}
+function HealthOverview(host:NativePanelProps) {
   const [pins, setPins] = useState<string[]>([]);
   const [kinds, setKinds] = useState<KindRow[]>([]);
   const [selected, setSelected] = useState<string>("");
@@ -85,14 +96,14 @@ export default function HealthPanel({}: NativePanelProps) {
 
   const loadKinds = useCallback(async () => {
     try {
-      const res = await fetch(`${API}/kinds`, { credentials: "same-origin" });
+      const res = await fetch(endpoint(host,`/kinds`), { credentials: "same-origin" });
       if (res.ok) setKinds(await res.json() || []);
     } catch {}
   }, []);
 
   const loadPins = useCallback(async () => {
     try {
-      const res = await fetch(`${API}/pins`, { credentials: "same-origin" });
+      const res = await fetch(endpoint(host,`/pins`), { credentials: "same-origin" });
       if (res.ok) {
         const data = await res.json();
         setPins(data || []);
@@ -105,7 +116,7 @@ export default function HealthPanel({}: NativePanelProps) {
     if (!selected) { setSeries([]); return; }
     try {
       const res = await fetch(
-        `${API}/metrics?kind=${encodeURIComponent(selected)}&from=${window}`,
+        endpoint(host,`/metrics?kind=${encodeURIComponent(selected)}&from=${window}`),
         { credentials: "same-origin" },
       );
       if (res.ok) setSeries(await res.json() || []);
@@ -115,7 +126,7 @@ export default function HealthPanel({}: NativePanelProps) {
   const loadWorkouts = useCallback(async () => {
     try {
       const res = await fetch(
-        `${API}/workouts?from=${window}`,
+        endpoint(host,`/workouts?from=${window}`),
         { credentials: "same-origin" },
       );
       if (res.ok) setWorkouts(await res.json() || []);
@@ -124,7 +135,7 @@ export default function HealthPanel({}: NativePanelProps) {
 
   const loadGoals = useCallback(async () => {
     try {
-      const res = await fetch(`${API}/goals_status`, { credentials: "same-origin" });
+      const res = await fetch(endpoint(host,`/goals_status`), { credentials: "same-origin" });
       if (res.ok) setGoalStatus(await res.json() || []);
     } catch {}
   }, []);
@@ -137,7 +148,7 @@ export default function HealthPanel({}: NativePanelProps) {
     e.preventDefault();
     if (!logText.trim()) return;
     try {
-      const res = await fetch(`${API}/log`, {
+      const res = await fetch(endpoint(host,`/log`), {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
@@ -157,7 +168,7 @@ export default function HealthPanel({}: NativePanelProps) {
     const next = pins.includes(kind)
       ? pins.filter((k) => k !== kind)
       : [...pins, kind];
-    await fetch(`${API}/pins`, {
+    await fetch(endpoint(host,`/pins`), {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -169,7 +180,7 @@ export default function HealthPanel({}: NativePanelProps) {
 
   const removeWorkout = async (id: number) => {
     if (!confirm("Delete this workout?")) return;
-    await fetch(`${API}/workouts/${id}`, { method: "DELETE", credentials: "same-origin" });
+    await fetch(endpoint(host,`/workouts/${id}`), { method: "DELETE", credentials: "same-origin" });
     loadWorkouts();
   };
 
@@ -195,7 +206,7 @@ export default function HealthPanel({}: NativePanelProps) {
                 g.pass ? "text-success border border-success/40" : "text-warn border border-warn/40"
               }`}
             >
-              {g.goal.kind} {g.goal.op === "gte" ? "≥" : g.goal.op === "lte" ? "≤" : "="} {g.goal.target}
+              {g.label||g.goal.kind} {g.goal.op === "gte" ? "≥" : g.goal.op === "lte" ? "≤" : "="} {g.goal.target}
               {" · "}
               <span className="text-text-dim">{g.observed}</span>
             </span>
@@ -300,7 +311,7 @@ export default function HealthPanel({}: NativePanelProps) {
                       {w.started_at.slice(0, 10)}
                     </span>
                     <span className="text-text text-sm w-16">{w.kind}</span>
-                    <span className="text-text-muted text-xs w-16">{w.duration_min}m</span>
+                    <span className="text-text-muted text-xs w-16">{w.duration_known===false?"—":w.duration_min+"m"}</span>
                     {w.distance_km != null && (
                       <span className="text-text-muted text-xs w-16">
                         {w.distance_km.toFixed(1)}km
