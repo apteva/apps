@@ -8,12 +8,13 @@
 package main
 
 import (
+	"context"
 	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -24,57 +25,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const manifestYAML = `schema: apteva-app/v1
-name: health
-display_name: Health
-version: 0.1.1
-description: Personal health log — metrics, workouts, goals, NL ingest.
-author: Apteva
-icon: /ui/icon.svg
-icon_style: monochrome
-scopes: [project, global]
-requires:
-  permissions: [db.write.app]
-  integrations: []
-provides:
-  http_routes:
-    - prefix: /
-  mcp_tools:
-    - { name: health_log,      description: "Log a NL one-liner." }
-    - { name: metrics_record,  description: "Structured metric insert." }
-    - { name: metrics_list,    description: "Window query for one kind." }
-    - { name: metrics_kinds,   description: "List logged kinds with last value." }
-    - { name: metrics_summary, description: "Per-kind avg/min/max/last/streak in a window." }
-    - { name: metrics_delete,  description: "Delete a metric row." }
-    - { name: workouts_log,    description: "Structured workout insert." }
-    - { name: workouts_list,   description: "Recent workouts." }
-    - { name: workouts_delete, description: "Delete a workout." }
-    - { name: goals_set,       description: "Upsert a goal." }
-    - { name: goals_list,      description: "List configured goals." }
-    - { name: goals_status,    description: "Per-goal pass/fail for current period." }
-    - { name: goals_delete,    description: "Delete a goal." }
-    - { name: pins_set,        description: "Pin metric kinds for the panel sidebar." }
-    - { name: pins_get,        description: "Read pinned kinds." }
-    - { name: health_summary,  description: "Free-text rollup over a window." }
-  ui_panels:
-    - slot: project.page
-      label: Health
-      icon: heart
-      entry: /ui/HealthPanel.mjs
-runtime:
-  kind: source
-  source:
-    repo: github.com/apteva/apps
-    ref: main
-    entry: mcp/health
-  port: 8080
-  health_check: /health
-db:
-  driver: sqlite
-  path: /data/health.db
-  migrations: migrations/
-upgrade_policy: auto-patch
-`
+//go:embed apteva.yaml
+var manifestYAML string
 
 var globalCtx *sdk.AppCtx
 
@@ -85,25 +37,25 @@ var globalCtx *sdk.AppCtx
 // caller passed (or none) and the panel falls back to a raw axis.
 
 type kindMeta struct {
-	Unit       string  // canonical unit
-	ChartLow   float64 // sensible y-axis floor (used by sparklines)
-	ChartHigh  float64 // 0 means auto-scale
-	Aliases    []string
-	Pretty     string
+	Unit      string  // canonical unit
+	ChartLow  float64 // sensible y-axis floor (used by sparklines)
+	ChartHigh float64 // 0 means auto-scale
+	Aliases   []string
+	Pretty    string
 }
 
 var kindCatalog = map[string]kindMeta{
-	"weight":        {Unit: "kg", Pretty: "Weight"},
-	"sleep_hours":   {Unit: "h", ChartLow: 0, ChartHigh: 12, Aliases: []string{"sleep"}, Pretty: "Sleep"},
-	"mood":          {Unit: "1-10", ChartLow: 1, ChartHigh: 10, Pretty: "Mood"},
-	"energy":        {Unit: "1-10", ChartLow: 1, ChartHigh: 10, Pretty: "Energy"},
-	"resting_hr":    {Unit: "bpm", Aliases: []string{"hr", "resting", "rhr"}, Pretty: "Resting HR"},
-	"bp_systolic":   {Unit: "mmHg", Pretty: "BP Systolic"},
-	"bp_diastolic":  {Unit: "mmHg", Pretty: "BP Diastolic"},
-	"steps":         {Unit: "steps", Pretty: "Steps"},
-	"water_ml":      {Unit: "ml", Aliases: []string{"water"}, Pretty: "Water"},
-	"calories":      {Unit: "kcal", Pretty: "Calories"},
-	"body_fat":      {Unit: "%", Pretty: "Body fat"},
+	"weight":       {Unit: "kg", Pretty: "Weight"},
+	"sleep_hours":  {Unit: "h", ChartLow: 0, ChartHigh: 12, Aliases: []string{"sleep"}, Pretty: "Sleep"},
+	"mood":         {Unit: "1-10", ChartLow: 1, ChartHigh: 10, Pretty: "Mood"},
+	"energy":       {Unit: "1-10", ChartLow: 1, ChartHigh: 10, Pretty: "Energy"},
+	"resting_hr":   {Unit: "bpm", Aliases: []string{"hr", "resting", "rhr"}, Pretty: "Resting HR"},
+	"bp_systolic":  {Unit: "mmHg", Pretty: "BP Systolic"},
+	"bp_diastolic": {Unit: "mmHg", Pretty: "BP Diastolic"},
+	"steps":        {Unit: "steps", Pretty: "Steps"},
+	"water_ml":     {Unit: "ml", Aliases: []string{"water"}, Pretty: "Water"},
+	"calories":     {Unit: "kcal", Pretty: "Calories"},
+	"body_fat":     {Unit: "%", Pretty: "Body fat"},
 }
 
 // resolveKind picks a canonical kind name from a raw token. Returns
@@ -152,6 +104,7 @@ func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 
 func (a *App) HTTPRoutes() []sdk.Route {
 	return []sdk.Route{
+		{Pattern: "/activities/", Handler: handleActivities},
 		{Pattern: "/metrics", Handler: a.handleMetrics},
 		{Pattern: "/metrics/", Handler: a.handleMetricsItem},
 		{Pattern: "/kinds", Handler: a.handleKinds},
@@ -167,7 +120,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 }
 
 func (a *App) MCPTools() []sdk.Tool {
-	return []sdk.Tool{
+	tools := append(activityTools(), []sdk.Tool{
 		{Name: "health_log",
 			Description: "Log a single natural-language line. Recognised shapes: 'weight 78.4', 'weight 172 lb yesterday', 'slept 7h tossing', 'mood 6/10', 'bp 122/78', 'hr 58', 'ran 5k 26min', 'lifted 45min legs', 'walked 30min'. Routes to metrics or workouts and returns the row(s) created. Args: text (required), source? (human|agent|device).",
 			InputSchema: schemaObject(map[string]any{
@@ -286,7 +239,19 @@ func (a *App) MCPTools() []sdk.Tool {
 			Description: "Free-text markdown rollup of the last window. Args: window (today|week|month; default 'week').",
 			InputSchema: schemaObject(map[string]any{"window": map[string]any{"type": "string"}}, nil),
 			Handler:     a.toolHealthSummary},
+	}...)
+	for i := range tools {
+		handle := tools[i].Handler
+		tools[i].HandlerCtx = func(call context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
+			if install := globalCtx.CurrentProject(); install != "" {
+				ctx = ctx.WithProject(install)
+			} else if caller := sdk.CallerFrom(call); caller != nil && caller.ProjectID != "" {
+				ctx = ctx.WithProject(caller.ProjectID)
+			}
+			return handle(ctx, args)
+		}
 	}
+	return tools
 }
 
 // ─── Models ──────────────────────────────────────────────────────
@@ -303,16 +268,17 @@ type Metric struct {
 }
 
 type Workout struct {
-	ID          int64    `json:"id"`
-	Kind        string   `json:"kind"`
-	StartedAt   string   `json:"started_at"`
-	DurationMin int      `json:"duration_min"`
-	DistanceKm  *float64 `json:"distance_km,omitempty"`
-	AvgHR       *int     `json:"avg_hr,omitempty"`
-	Perceived   *int     `json:"perceived,omitempty"`
-	Notes       string   `json:"notes"`
-	Source      string   `json:"source"`
-	CreatedAt   string   `json:"created_at"`
+	DurationKnown bool     `json:"duration_known"`
+	ID            int64    `json:"id"`
+	Kind          string   `json:"kind"`
+	StartedAt     string   `json:"started_at"`
+	DurationMin   int      `json:"duration_min"`
+	DistanceKm    *float64 `json:"distance_km,omitempty"`
+	AvgHR         *int     `json:"avg_hr,omitempty"`
+	Perceived     *int     `json:"perceived,omitempty"`
+	Notes         string   `json:"notes"`
+	Source        string   `json:"source"`
+	CreatedAt     string   `json:"created_at"`
 }
 
 type Goal struct {
@@ -325,6 +291,7 @@ type Goal struct {
 }
 
 type GoalStatus struct {
+	Label    string  `json:"label,omitempty"`
 	Goal     Goal    `json:"goal"`
 	Period   string  `json:"period"`
 	Observed float64 `json:"observed"`
@@ -332,13 +299,6 @@ type GoalStatus struct {
 }
 
 // ─── DB helpers ──────────────────────────────────────────────────
-
-func projectScope() string {
-	if pid := os.Getenv("APTEVA_PROJECT_ID"); pid != "" {
-		return pid
-	}
-	return "default"
-}
 
 func insertMetric(db *sql.DB, pid, kind string, value float64, unit, notes, source, recordedAt string) (*Metric, error) {
 	if recordedAt == "" {
@@ -564,11 +524,11 @@ func insertWorkout(db *sql.DB, pid string, w *Workout) (*Workout, error) {
 	}
 	res, err := db.Exec(
 		`INSERT INTO workouts
-		  (project_id, kind, started_at, duration_min, distance_km, avg_hr, perceived, notes, source)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		  (project_id, kind, started_at, duration_min, distance_km, avg_hr, perceived, notes, source,duration_known)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?,?)`,
 		pid, w.Kind, w.StartedAt, w.DurationMin,
 		nullF64(w.DistanceKm), nullInt64(w.AvgHR), nullInt64(w.Perceived),
-		w.Notes, w.Source,
+		w.Notes, w.Source, w.DurationMin != 0 || w.DurationKnown,
 	)
 	if err != nil {
 		return nil, err
@@ -582,9 +542,9 @@ func getWorkout(db *sql.DB, pid string, id int64) (*Workout, error) {
 	var dist sql.NullFloat64
 	var hr, perc sql.NullInt64
 	err := db.QueryRow(
-		`SELECT id, kind, started_at, duration_min, distance_km, avg_hr, perceived, notes, source, created_at
+		`SELECT id, kind, started_at, duration_min, distance_km, avg_hr, perceived, notes, source, created_at, duration_known
 		   FROM workouts WHERE id = ? AND project_id = ?`, id, pid,
-	).Scan(&w.ID, &w.Kind, &w.StartedAt, &w.DurationMin, &dist, &hr, &perc, &w.Notes, &w.Source, &w.CreatedAt)
+	).Scan(&w.ID, &w.Kind, &w.StartedAt, &w.DurationMin, &dist, &hr, &perc, &w.Notes, &w.Source, &w.CreatedAt, &w.DurationKnown)
 	if err != nil {
 		return nil, err
 	}
@@ -609,9 +569,9 @@ func listWorkouts(db *sql.DB, pid, from, to string, limit int) ([]Workout, error
 	}
 	fromT, toT := resolveWindow(from, to, "30d")
 	rows, err := db.Query(
-		`SELECT id, kind, started_at, duration_min, distance_km, avg_hr, perceived, notes, source, created_at
+		`SELECT id, kind, started_at, duration_min, distance_km, avg_hr, perceived, notes, source, created_at, duration_known
 		   FROM workouts
-		  WHERE project_id = ? AND started_at >= ? AND started_at <= ?
+		  WHERE state='finished' AND project_id = ? AND started_at >= ? AND started_at <= ?
 		  ORDER BY started_at DESC LIMIT ?`,
 		pid, fromT, toT, limit,
 	)
@@ -624,7 +584,7 @@ func listWorkouts(db *sql.DB, pid, from, to string, limit int) ([]Workout, error
 		var w Workout
 		var dist sql.NullFloat64
 		var hr, perc sql.NullInt64
-		if err := rows.Scan(&w.ID, &w.Kind, &w.StartedAt, &w.DurationMin, &dist, &hr, &perc, &w.Notes, &w.Source, &w.CreatedAt); err != nil {
+		if err := rows.Scan(&w.ID, &w.Kind, &w.StartedAt, &w.DurationMin, &dist, &hr, &perc, &w.Notes, &w.Source, &w.CreatedAt, &w.DurationKnown); err != nil {
 			return nil, err
 		}
 		if dist.Valid {
@@ -681,13 +641,19 @@ func goalStatus(db *sql.DB, pid string, g Goal) (GoalStatus, error) {
 		var n int
 		err := db.QueryRow(
 			`SELECT COUNT(*) FROM workouts
-			  WHERE project_id = ? AND started_at >= ? AND started_at <= ?`,
+			  WHERE state='finished' AND counts_as_workout=1 AND project_id = ? AND started_at >= ? AND started_at <= ?`,
 			pid, fromT, toT,
 		).Scan(&n)
 		if err != nil {
 			return GoalStatus{}, err
 		}
 		observed = float64(n)
+	} else if strings.HasPrefix(g.Kind, "exercise:") {
+		var err error
+		observed, err = exerciseGoal(db, pid, g.Kind, fromT, toT)
+		if err != nil {
+			return GoalStatus{}, err
+		}
 	} else {
 		var avg sql.NullFloat64
 		err := db.QueryRow(
@@ -710,8 +676,18 @@ func goalStatus(db *sql.DB, pid string, g Goal) (GoalStatus, error) {
 	case "eq":
 		pass = observed == g.Target
 	}
+	label := g.Kind
+	if strings.HasPrefix(g.Kind, "exercise:") {
+		parts := strings.SplitN(g.Kind, ":", 3)
+		if len(parts) == 3 {
+			var name string
+			if db.QueryRow("SELECT name FROM exercises WHERE project_id=? AND id=?", pid, parts[1]).Scan(&name) == nil {
+				label = name + " · " + strings.TrimPrefix(parts[2], "sum:")
+			}
+		}
+	}
 	return GoalStatus{
-		Goal:     g,
+		Label: label, Goal: g,
 		Period:   fromT + "/" + toT,
 		Observed: round2(observed),
 		Pass:     pass,
@@ -752,8 +728,8 @@ func getPins(db *sql.DB, pid string) []string {
 var (
 	reBP        = regexp.MustCompile(`^(\d{2,3})/(\d{2,3})$`)
 	reMoodScale = regexp.MustCompile(`^(\d{1,2})/10$`)
-	reHM        = regexp.MustCompile(`^(\d+)h(\d+)?m?$`)        // "1h30", "1h30m", "2h"
-	reMin       = regexp.MustCompile(`^(\d+)(?:min|m)$`)        // "26min", "45m"
+	reHM        = regexp.MustCompile(`^(\d+)h(\d+)?m?$`)         // "1h30", "1h30m", "2h"
+	reMin       = regexp.MustCompile(`^(\d+)(?:min|m)$`)         // "26min", "45m"
 	reKm        = regexp.MustCompile(`^(\d+(?:\.\d+)?)k(?:m)?$`) // "5k", "5km", "10.5km"
 	reFloat     = regexp.MustCompile(`^(-?\d+(?:\.\d+)?)$`)
 )
@@ -793,6 +769,24 @@ func healthLog(db *sql.DB, pid, text, source string) (*logResult, error) {
 	}
 	head := strings.ToLower(tokens[0])
 
+	// Saved exercises take precedence over arbitrary custom metric names.
+	// Use "activity:" to explicitly select an exercise with a reserved name.
+	explicit := strings.HasPrefix(strings.ToLower(text), "activity:")
+	_, knownUnit := resolveKind(head)
+	if explicit || (knownUnit == "" && head != "slept" && head != "bp" && head != "blood") {
+		line := text
+		if explicit {
+			line = strings.TrimSpace(text[len("activity:"):])
+		}
+		if out, matched, err := quickActivity(db, pid, line, recordedAt, source, explicit); matched || err != nil {
+			if err == nil || !isWorkoutVerb(head) || strings.Contains(line, "=") {
+				return out, err
+			}
+		}
+		if explicit {
+			return nil, errors.New("exercise not found in library")
+		}
+	}
 	// Workout shapes — verb first.
 	if isWorkoutVerb(head) {
 		return parseWorkout(db, pid, head, tokens[1:], recordedAt, source)
@@ -1058,7 +1052,7 @@ func parseFlexibleTime(s string) (time.Time, error) {
 
 func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	ctx := mustCtx(r)
-	pid := projectScope()
+	pid := httpProject(r)
 	switch r.Method {
 	case http.MethodGet:
 		kind := r.URL.Query().Get("kind")
@@ -1110,7 +1104,7 @@ func (a *App) handleMetricsItem(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := mustCtx(r)
 	id := pathSuffixInt(r.URL.Path, "/metrics/")
-	if _, err := ctx.AppDB().Exec(`DELETE FROM metrics WHERE id = ? AND project_id = ?`, id, projectScope()); err != nil {
+	if _, err := ctx.AppDB().Exec(`DELETE FROM metrics WHERE id = ? AND project_id = ?`, id, httpProject(r)); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
@@ -1122,7 +1116,7 @@ func (a *App) handleKinds(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET", 405)
 		return
 	}
-	out, err := listKinds(mustCtx(r).AppDB(), projectScope())
+	out, err := listKinds(mustCtx(r).AppDB(), httpProject(r))
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -1132,7 +1126,7 @@ func (a *App) handleKinds(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleWorkouts(w http.ResponseWriter, r *http.Request) {
 	ctx := mustCtx(r)
-	pid := projectScope()
+	pid := httpProject(r)
 	switch r.Method {
 	case http.MethodGet:
 		out, err := listWorkouts(
@@ -1184,7 +1178,7 @@ func (a *App) handleWorkoutsItem(w http.ResponseWriter, r *http.Request) {
 	}
 	id := pathSuffixInt(r.URL.Path, "/workouts/")
 	if _, err := mustCtx(r).AppDB().Exec(
-		`DELETE FROM workouts WHERE id = ? AND project_id = ?`, id, projectScope(),
+		`DELETE FROM workouts WHERE id = ? AND project_id = ?`, id, httpProject(r),
 	); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -1194,7 +1188,7 @@ func (a *App) handleWorkoutsItem(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleGoals(w http.ResponseWriter, r *http.Request) {
 	ctx := mustCtx(r)
-	pid := projectScope()
+	pid := httpProject(r)
 	switch r.Method {
 	case http.MethodGet:
 		out, err := listGoals(ctx.AppDB(), pid)
@@ -1238,7 +1232,7 @@ func (a *App) handleGoalsItem(w http.ResponseWriter, r *http.Request) {
 	}
 	id := pathSuffixInt(r.URL.Path, "/goals/")
 	if _, err := mustCtx(r).AppDB().Exec(
-		`DELETE FROM goals WHERE id = ? AND project_id = ?`, id, projectScope(),
+		`DELETE FROM goals WHERE id = ? AND project_id = ?`, id, httpProject(r),
 	); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -1252,7 +1246,7 @@ func (a *App) handleGoalsStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := mustCtx(r)
-	pid := projectScope()
+	pid := httpProject(r)
 	goals, err := listGoals(ctx.AppDB(), pid)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
@@ -1272,7 +1266,7 @@ func (a *App) handleGoalsStatus(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handlePins(w http.ResponseWriter, r *http.Request) {
 	ctx := mustCtx(r)
-	pid := projectScope()
+	pid := httpProject(r)
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, getPins(ctx.AppDB(), pid))
@@ -1300,7 +1294,7 @@ func (a *App) handleLog(w http.ResponseWriter, r *http.Request) {
 		Source string `json:"source"`
 	}
 	json.NewDecoder(r.Body).Decode(&body)
-	out, err := healthLog(mustCtx(r).AppDB(), projectScope(), body.Text, body.Source)
+	out, err := healthLog(mustCtx(r).AppDB(), httpProject(r), body.Text, body.Source)
 	if err != nil {
 		http.Error(w, err.Error(), 400)
 		return
@@ -1314,7 +1308,7 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	window := r.URL.Query().Get("window")
-	out, err := healthSummary(mustCtx(r).AppDB(), projectScope(), window)
+	out, err := healthSummary(mustCtx(r).AppDB(), httpProject(r), window)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -1355,7 +1349,10 @@ func healthSummary(db *sql.DB, pid, window string) (map[string]any, error) {
 			if i >= 5 {
 				break
 			}
-			fmt.Fprintf(&md, "- %s · %s · %dm", w.StartedAt[:10], w.Kind, w.DurationMin)
+			fmt.Fprintf(&md, "- %s · %s", strings.SplitN(w.StartedAt, "T", 2)[0], w.Kind)
+			if w.DurationKnown {
+				fmt.Fprintf(&md, " · %dm", w.DurationMin)
+			}
 			if w.DistanceKm != nil {
 				fmt.Fprintf(&md, " · %.1fkm", *w.DistanceKm)
 			}
@@ -1366,10 +1363,10 @@ func healthSummary(db *sql.DB, pid, window string) (map[string]any, error) {
 		}
 	}
 	return map[string]any{
-		"window":      window,
-		"metrics":     summary,
-		"workouts":    map[string]any{"count": len(wks), "total_min": totalMin, "rows": wks},
-		"markdown":    md.String(),
+		"window":   window,
+		"metrics":  summary,
+		"workouts": map[string]any{"count": len(wks), "total_min": totalMin, "rows": wks},
+		"markdown": md.String(),
 	}, nil
 }
 
@@ -1378,7 +1375,7 @@ func healthSummary(db *sql.DB, pid, window string) (map[string]any, error) {
 func (a *App) toolHealthLog(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	text, _ := args["text"].(string)
 	source, _ := args["source"].(string)
-	return healthLog(ctx.AppDB(), projectScope(), text, source)
+	return healthLog(ctx.AppDB(), projectScope(ctx), text, source)
 }
 
 func (a *App) toolMetricsRecord(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -1391,7 +1388,7 @@ func (a *App) toolMetricsRecord(ctx *sdk.AppCtx, args map[string]any) (any, erro
 		return nil, errors.New("value required (number)")
 	}
 	return insertMetric(
-		ctx.AppDB(), projectScope(),
+		ctx.AppDB(), projectScope(ctx),
 		kind, val,
 		strArg(args, "unit", ""),
 		strArg(args, "notes", ""),
@@ -1406,7 +1403,7 @@ func (a *App) toolMetricsList(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		return nil, errors.New("kind required")
 	}
 	return listMetrics(
-		ctx.AppDB(), projectScope(),
+		ctx.AppDB(), projectScope(ctx),
 		kind,
 		strArg(args, "from", ""),
 		strArg(args, "to", ""),
@@ -1416,7 +1413,7 @@ func (a *App) toolMetricsList(ctx *sdk.AppCtx, args map[string]any) (any, error)
 }
 
 func (a *App) toolMetricsKinds(ctx *sdk.AppCtx, _ map[string]any) (any, error) {
-	return listKinds(ctx.AppDB(), projectScope())
+	return listKinds(ctx.AppDB(), projectScope(ctx))
 }
 
 func (a *App) toolMetricsSummary(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -1431,9 +1428,9 @@ func (a *App) toolMetricsSummary(ctx *sdk.AppCtx, args map[string]any) (any, err
 		kinds = ks
 	}
 	if len(kinds) == 0 {
-		kinds = getPins(ctx.AppDB(), projectScope())
+		kinds = getPins(ctx.AppDB(), projectScope(ctx))
 	}
-	return summariseMetrics(ctx.AppDB(), projectScope(), kinds, fromT, toT)
+	return summariseMetrics(ctx.AppDB(), projectScope(ctx), kinds, fromT, toT)
 }
 
 func (a *App) toolMetricsDelete(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -1442,7 +1439,7 @@ func (a *App) toolMetricsDelete(ctx *sdk.AppCtx, args map[string]any) (any, erro
 		return nil, errors.New("id required")
 	}
 	if _, err := ctx.AppDB().Exec(
-		`DELETE FROM metrics WHERE id = ? AND project_id = ?`, id, projectScope(),
+		`DELETE FROM metrics WHERE id = ? AND project_id = ?`, id, projectScope(ctx),
 	); err != nil {
 		return nil, err
 	}
@@ -1474,12 +1471,12 @@ func (a *App) toolWorkoutsLog(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if v := int(toInt64(args["perceived"])); v != 0 {
 		w.Perceived = &v
 	}
-	return insertWorkout(ctx.AppDB(), projectScope(), w)
+	return insertWorkout(ctx.AppDB(), projectScope(ctx), w)
 }
 
 func (a *App) toolWorkoutsList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	return listWorkouts(
-		ctx.AppDB(), projectScope(),
+		ctx.AppDB(), projectScope(ctx),
 		strArg(args, "from", ""),
 		strArg(args, "to", ""),
 		int(toInt64(args["limit"])),
@@ -1492,7 +1489,7 @@ func (a *App) toolWorkoutsDelete(ctx *sdk.AppCtx, args map[string]any) (any, err
 		return nil, errors.New("id required")
 	}
 	if _, err := ctx.AppDB().Exec(
-		`DELETE FROM workouts WHERE id = ? AND project_id = ?`, id, projectScope(),
+		`DELETE FROM workouts WHERE id = ? AND project_id = ?`, id, projectScope(ctx),
 	); err != nil {
 		return nil, err
 	}
@@ -1509,7 +1506,7 @@ func (a *App) toolGoalsSet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if g.Kind == "" || g.Op == "" {
 		return nil, errors.New("kind + op required")
 	}
-	pid := projectScope()
+	pid := projectScope(ctx)
 	if _, err := ctx.AppDB().Exec(
 		`INSERT INTO goals (project_id, kind, op, target, cadence, enabled)
 		 VALUES (?, ?, ?, ?, ?, 1)
@@ -1523,11 +1520,11 @@ func (a *App) toolGoalsSet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 }
 
 func (a *App) toolGoalsList(ctx *sdk.AppCtx, _ map[string]any) (any, error) {
-	return listGoals(ctx.AppDB(), projectScope())
+	return listGoals(ctx.AppDB(), projectScope(ctx))
 }
 
 func (a *App) toolGoalsStatus(ctx *sdk.AppCtx, _ map[string]any) (any, error) {
-	pid := projectScope()
+	pid := projectScope(ctx)
 	goals, err := listGoals(ctx.AppDB(), pid)
 	if err != nil {
 		return nil, err
@@ -1549,7 +1546,7 @@ func (a *App) toolGoalsDelete(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		return nil, errors.New("id required")
 	}
 	if _, err := ctx.AppDB().Exec(
-		`DELETE FROM goals WHERE id = ? AND project_id = ?`, id, projectScope(),
+		`DELETE FROM goals WHERE id = ? AND project_id = ?`, id, projectScope(ctx),
 	); err != nil {
 		return nil, err
 	}
@@ -1566,14 +1563,14 @@ func (a *App) toolPinsSet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, err
 	}
 	raw, _ := json.Marshal(names)
-	if err := setPref(ctx.AppDB(), projectScope(), "pins", string(raw)); err != nil {
+	if err := setPref(ctx.AppDB(), projectScope(ctx), "pins", string(raw)); err != nil {
 		return nil, err
 	}
 	return names, nil
 }
 
 func (a *App) toolPinsGet(ctx *sdk.AppCtx, _ map[string]any) (any, error) {
-	pins := getPins(ctx.AppDB(), projectScope())
+	pins := getPins(ctx.AppDB(), projectScope(ctx))
 	if pins == nil {
 		pins = []string{}
 	}
@@ -1582,7 +1579,7 @@ func (a *App) toolPinsGet(ctx *sdk.AppCtx, _ map[string]any) (any, error) {
 }
 
 func (a *App) toolHealthSummary(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	return healthSummary(ctx.AppDB(), projectScope(), strArg(args, "window", "week"))
+	return healthSummary(ctx.AppDB(), projectScope(ctx), strArg(args, "window", "week"))
 }
 
 // ─── helpers ─────────────────────────────────────────────────────
@@ -1706,11 +1703,11 @@ func main() {
 
 type wrapApp struct{ app *App }
 
-func (w *wrapApp) Manifest() sdk.Manifest             { return w.app.Manifest() }
-func (w *wrapApp) OnMount(ctx *sdk.AppCtx) error      { globalCtx = ctx; return w.app.OnMount(ctx) }
-func (w *wrapApp) OnUnmount(c *sdk.AppCtx) error      { return w.app.OnUnmount(c) }
-func (w *wrapApp) HTTPRoutes() []sdk.Route            { return w.app.HTTPRoutes() }
-func (w *wrapApp) MCPTools() []sdk.Tool               { return w.app.MCPTools() }
-func (w *wrapApp) Channels() []sdk.ChannelFactory     { return w.app.Channels() }
-func (w *wrapApp) Workers() []sdk.Worker              { return w.app.Workers() }
-func (w *wrapApp) EventHandlers() []sdk.EventHandler  { return w.app.EventHandlers() }
+func (w *wrapApp) Manifest() sdk.Manifest            { return w.app.Manifest() }
+func (w *wrapApp) OnMount(ctx *sdk.AppCtx) error     { globalCtx = ctx; return w.app.OnMount(ctx) }
+func (w *wrapApp) OnUnmount(c *sdk.AppCtx) error     { return w.app.OnUnmount(c) }
+func (w *wrapApp) HTTPRoutes() []sdk.Route           { return w.app.HTTPRoutes() }
+func (w *wrapApp) MCPTools() []sdk.Tool              { return w.app.MCPTools() }
+func (w *wrapApp) Channels() []sdk.ChannelFactory    { return w.app.Channels() }
+func (w *wrapApp) Workers() []sdk.Worker             { return w.app.Workers() }
+func (w *wrapApp) EventHandlers() []sdk.EventHandler { return w.app.EventHandlers() }

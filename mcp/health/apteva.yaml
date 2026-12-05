@@ -2,15 +2,11 @@ schema: apteva-app/v1
 
 name: health
 display_name: Health
-version: 0.1.1
+version: 0.2.0
 description: |
-  Personal health log — weight, sleep, mood, heart rate, blood
-  pressure, workouts. One flexible time-series table for any numeric
-  metric ('kind' is open-ended); a separate list table for workouts.
-  Agent ingests natural-language one-liners ('weight 78.4',
-  'ran 5k 26min', 'slept 7h tossing') via health_log; the panel
-  charts pinned kinds and lists recent workouts. v0.2 adds device
-  sync (Apple Health, Oura, Garmin) — same tables, source='device'.
+  Personal health metrics and structured activity tracking. Create reusable exercises
+  with custom measurements, plan workouts, record sets, intervals and attempts,
+  and follow each exercise across sessions. Supports bodyweight and assisted exercises.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/health
@@ -46,6 +42,16 @@ provides:
     - { name: pins_set,          description: "Pin kinds for the panel sidebar. Args: kinds (array of kind names)." }
     - { name: pins_get,          description: "Read the current pinned-kinds list." }
     - { name: health_summary,    description: "Free-text rollup over a window. Args: window (today|week|month). Returns a short markdown brief — used by the Sunday-night recap and the panel header." }
+    - { name: exercises_list, description: "List reusable exercise IDs, aliases and typed fields." }
+    - { name: activity_quick_log, description: "Log one activity by name or alias. New activities accept Name | Field=value, Duration=15 min." }
+    - { name: exercise_save, description: "Create or update an exercise. Fields have key, type (number, text or boolean) and optional unit. On edit include all existing fields and the current version." }
+    - { name: exercise_history, description: "Page through finished sessions with recorded results for this exercise, newest first. Filter returned parts by exercise_id." }
+    - { name: routines_list, description: "List workout templates and ordered exercise targets." }
+    - { name: routine_save, description: "Create or replace a named workout template with ordered parts and target sets." }
+    - { name: routine_delete, description: "Remove a workout template. Logged sessions keep their copy." }
+    - { name: sessions_list, description: "Read sessions including nested exercise parts, targets and actual results. Filter by id or state, or paginate." }
+    - { name: session_save, description: "Start, log, correct or finish a workout or activity. To start from a template supply routine_id. To edit, send a complete session with its id, version and started_at. Each result is one completed effort with typed field values. Use an empty object for a completed unmeasured effort. Retry the same edit with the same request_id." }
+    - { name: session_delete, description: "Delete one session including its exercise results." }
   ui_panels:
     - slot: project.page
       label: Health
@@ -56,7 +62,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: health/v0.2.0
     entry: mcp/health
   port: 8080
   health_check: /health
