@@ -2,36 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
-	"slices"
-	"strings"
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
 )
-
-const runpodExecutor = "runpod"
-
-var targetNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-
-// A configured target contains routing and policy only. Compute stores the
-// selected values on each job, while the platform retains the credentials.
-type runpodTarget struct {
-	ProjectID     string   `json:"project_id"`
-	Name          string   `json:"name"`
-	Executor      string   `json:"executor"`
-	ConnectionID  int64    `json:"connection_id"`
-	EndpointID    string   `json:"endpoint_id"`
-	AllowedApps   []string `json:"allowed_apps"`
-	InFlightLimit int      `json:"max_in_flight"`
-	QueueTimeout  int      `json:"queue_timeout_s"`
-}
 
 type invokeRequest struct {
 	Target        string         `json:"target"`
@@ -51,7 +32,7 @@ func parseInvoke(app *sdk.AppCtx, args map[string]any) (invokeRequest, string, i
 	if !ok || input == nil || !targetNamePattern.MatchString(req.Target) {
 		return req, "", 0, errors.New("invoke requires a target name and an input object")
 	}
-	for _, key := range []string{"command", "cwd", "env", "host_id", "pool", "endpoint_id", "connection_id", "executor", "provider", "url", "webhook", "policy", "s3Config"} {
+	for _, key := range []string{"command", "cwd", "env", "host_id", "pool", "endpoint_id", "connection_id", "executor", "provider", "url", "path", "credential_ref", "instances_install_id", "instance_id", "target_port", "webhook", "policy", "s3Config"} {
 		if _, present := args[key]; present {
 			return req, "", 0, fmt.Errorf("%s is unavailable for invoke jobs", key)
 		}
@@ -75,54 +56,6 @@ func parseInvoke(app *sdk.AppCtx, args map[string]any) (invokeRequest, string, i
 		return req, "", 0, errors.New("job metadata exceeds the maximum length")
 	}
 	return req, key, int(wait), nil
-}
-
-func resolveRunPodTarget(app *sdk.AppCtx, caller *sdk.Caller, name string) (runpodTarget, error) {
-	var targets []runpodTarget
-	raw := strings.TrimSpace(app.Config()["targets"])
-	if raw == "" {
-		return runpodTarget{}, errors.New("Compute targets are not configured")
-	}
-	if len(raw) > 65536 {
-		return runpodTarget{}, errors.New("Compute target configuration exceeds 64 KiB")
-	}
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&targets); err != nil || !json.Valid([]byte(raw)) || len(targets) > 128 {
-		return runpodTarget{}, errors.New("Compute targets must be a JSON array with at most 128 entries")
-	}
-	var selected *runpodTarget
-	for _, target := range targets {
-		if target.ProjectID == "" {
-			target.ProjectID = app.CurrentProject()
-		}
-		if target.Name != name || target.ProjectID != caller.ProjectID {
-			continue
-		}
-		if selected != nil {
-			return runpodTarget{}, errors.New("duplicate target in project configuration")
-		}
-		selected = &target
-	}
-	if selected == nil || !slices.Contains(selected.AllowedApps, caller.AppName) {
-		return runpodTarget{}, errors.New("target is unavailable to this app in the current project")
-	}
-	if selected.Executor != runpodExecutor {
-		return runpodTarget{}, errors.New("this target executor is unavailable")
-	}
-	if selected.ConnectionID <= 0 || !targetNamePattern.MatchString(selected.EndpointID) {
-		return runpodTarget{}, errors.New("target requires a RunPod connection ID and a valid endpoint ID")
-	}
-	if selected.InFlightLimit == 0 {
-		selected.InFlightLimit = 1
-	}
-	if selected.QueueTimeout == 0 {
-		selected.QueueTimeout = 600
-	}
-	if selected.InFlightLimit < 1 || selected.InFlightLimit > 64 || selected.QueueTimeout < 10 || selected.QueueTimeout > 86400 {
-		return runpodTarget{}, errors.New("target max_in_flight must be 1–64 and queue_timeout_s must be 10–86400")
-	}
-	return *selected, nil
 }
 
 func verifyRunPodBinding(app *sdk.AppCtx, project string, id int64) error {
@@ -161,11 +94,11 @@ func (a *App) toolInvoke(callCtx context.Context, app *sdk.AppCtx, owner *sdk.Ca
 		return nil, err
 	}
 	if job == nil {
-		target, err := resolveRunPodTarget(a.ctx, owner, req.Target)
+		target, err := resolveInvokeTarget(a.ctx, owner, req.Target)
 		if err != nil {
 			return nil, err
 		}
-		if err := verifyRunPodBinding(app, owner.ProjectID, target.ConnectionID); err != nil {
+		if err := prepareInvokeTarget(app, owner.ProjectID, &target); err != nil {
 			return nil, err
 		}
 		a.mu.Lock()
@@ -189,8 +122,8 @@ func (a *App) toolInvoke(callCtx context.Context, app *sdk.AppCtx, owner *sdk.Ca
 			if job == nil {
 				return nil, errors.New("could not find the existing invocation")
 			}
-		} else if err := a.dispatchRunPod(callCtx, a.ctx); err != nil {
-			app.Logger().Warn("RunPod dispatch will retry on its next tick", "error", err)
+		} else if err := a.dispatchInvocations(callCtx, a.ctx); err != nil {
+			app.Logger().Warn("Invocation dispatch will retry on its next tick", "error", err)
 		}
 	}
 	if waitMS > 0 && activeJob(job.Status) {
@@ -247,7 +180,7 @@ func findInvokeReplay(db *sql.DB, owner *sdk.Caller, key, fingerprint string) (*
 	return getJob(db, owner.ProjectID, id, owner.AppInstallID, true)
 }
 
-func insertInvocation(app *sdk.AppCtx, owner *sdk.Caller, target runpodTarget, req invokeRequest, key, fingerprint string) (*ComputeJob, error) {
+func insertInvocation(app *sdk.AppCtx, owner *sdk.Caller, target invokeTarget, req invokeRequest, key, fingerprint string) (*ComputeJob, error) {
 	db := app.AppDB()
 	tx, err := db.Begin()
 	if err != nil {
@@ -257,9 +190,9 @@ func insertInvocation(app *sdk.AppCtx, owner *sdk.Caller, target runpodTarget, r
 	var id int64
 	now := timestamp()
 	err = tx.QueryRow(`INSERT INTO compute_jobs (project_id,owner_app,owner_install_id,owner_ref,submit_key,priority,resource_class,
-		executor,kind,command,timeout_s,target,phase,queued_at,updated_at) VALUES (?,?,?,?,?,?,?,'runpod','invoke','',?,?,'waiting',?,?)
+		executor,kind,command,timeout_s,target,phase,queued_at,updated_at) VALUES (?,?,?,?,?,?,?,?,'invoke','',?,?,'waiting',?,?)
 		ON CONFLICT(project_id,owner_install_id,submit_key) WHERE submit_key!='' DO NOTHING RETURNING id`,
-		owner.ProjectID, owner.AppName, owner.AppInstallID, req.OwnerRef, key, req.Priority, req.ResourceClass, req.Timeout, target.Name, now, now).Scan(&id)
+		owner.ProjectID, owner.AppName, owner.AppInstallID, req.OwnerRef, key, req.Priority, req.ResourceClass, target.Executor, req.Timeout, target.Name, now, now).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) && key != "" {
 		return nil, nil
 	}
@@ -270,8 +203,11 @@ func insertInvocation(app *sdk.AppCtx, owner *sdk.Caller, target runpodTarget, r
 	if err != nil {
 		return nil, err
 	}
-	_, err = tx.Exec(`INSERT INTO compute_invocations(job_id,connection_id,endpoint_id,in_flight_limit,request_hash,input_json,queue_deadline_ms)
-		VALUES(?,?,?,?,?,?,?)`, id, target.ConnectionID, target.EndpointID, target.InFlightLimit, fingerprint, string(input), time.Now().Add(time.Duration(target.QueueTimeout)*time.Second).UnixMilli())
+	_, err = tx.Exec(`INSERT INTO compute_invocations(job_id,connection_id,endpoint_id,in_flight_limit,request_hash,input_json,queue_deadline_ms,
+		worker_origin,worker_path,credential_ref,instances_install_id,instance_id,target_port,invocation_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, target.ConnectionID, target.EndpointID, target.InFlightLimit, fingerprint, string(input),
+		time.Now().Add(time.Duration(target.QueueTimeout)*time.Second).UnixMilli(), target.Origin, target.Path, target.CredentialRef,
+		target.InstancesInstallID, target.InstanceID, target.TargetPort, rand.Text())
 	if err != nil {
 		return nil, err
 	}

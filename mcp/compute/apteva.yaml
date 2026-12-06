@@ -2,19 +2,19 @@ schema: apteva-app/v1
 
 name: compute
 display_name: Compute
-version: 0.3.1
+version: 0.4.0
 description: >-
   Prioritized job queue for trusted Apteva apps. Shell jobs run in isolated
-  local Containers workloads. Structured jobs invoke configured targets
-  through the RunPod Serverless integration. The dashboard shows progress,
-  results, and cancellation controls for both.
+  local Containers workloads. Structured jobs invoke configured HTTP, Instances,
+  or RunPod Serverless targets. The dashboard shows progress, results, and
+  cancellation controls.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/compute
 icon: /ui/icon.svg
 icon_style: monochrome
 tags: [compute, queue, workloads, infrastructure]
 scopes: [project, global]
-min_apteva_version: "0.94.1"
+min_apteva_version: "0.100.13"
 
 requires:
   permissions: [db.write.app, platform.apps.call, platform.connections.read, platform.connections.execute]
@@ -26,6 +26,12 @@ requires:
       compatible_slugs: [runpod]
       label: RunPod Serverless
       hint: Bind the project connections used by your configured RunPod targets.
+    - role: instances
+      kind: app
+      required: false
+      compatible_app_names: [instances]
+      label: Instances
+      hint: Bind Instances to reach a worker through an SSH tunnel.
   apps:
     - name: containers
       version: ">=0.8.3"
@@ -37,7 +43,7 @@ provides:
     - prefix: /summary
   mcp_tools:
     - name: compute_submit
-      description: Queue a local shell job or invoke a configured RunPod target. Only bound apps can submit.
+      description: Queue a local shell job or invoke a configured execution target. Only bound apps can submit.
       exposure: app_only
     - name: compute_get
       description: Read a job and its captured output or structured result.
@@ -58,7 +64,7 @@ provides:
     - name: compute.queued
       description: A new job was queued.
     - name: compute.started
-      description: Containers accepted a shell command or RunPod started an invocation.
+      description: A shell command or structured invocation started.
     - name: compute.completed
       description: A job completed successfully.
     - name: compute.failed
@@ -66,13 +72,13 @@ provides:
     - name: compute.cancelled
       description: The executor confirmed cancellation or the job was cancelled before dispatch.
     - name: compute.submission_unknown
-      description: RunPod may have accepted the job, but Compute has no upstream ID to track.
+      description: A job submission may have reached the executor without a recoverable acknowledgement.
     - name: compute.outcome_unknown
       description: Compute could not establish the final outcome of a submitted job.
   workers:
     - name: dispatcher
       schedule: "@every 1s"
-    - name: runpod-dispatcher
+    - name: invocation-dispatcher
       schedule: "@every 1s"
 
 runtime:
@@ -81,7 +87,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: compute/v0.3.1
+    ref: compute/v0.4.0
     entry: mcp/compute
   port: 8080
   health_check: /health
@@ -96,12 +102,16 @@ config_schema:
     type: text
     default: "[]"
     label: Execution targets
-    description: JSON array of targets with project_id, name, executor, connection_id, endpoint_id, allowed_apps, max_in_flight, and queue_timeout_s. Queue-based RunPod targets use executor runpod.
+    description: JSON array of project targets with a name, executor, allowed_apps, and executor-specific routing. Supported executors are http, instances, and runpod.
+  - name: worker_credentials
+    type: secret
+    label: Worker credential references
+    description: Encrypted JSON object mapping project IDs to objects whose keys are credential references and whose values are worker bearer tokens.
   - name: local_enabled
     type: text
     default: "true"
     label: Local executor enabled
-    description: When disabled, new shell jobs are rejected and queued shell jobs wait. RunPod targets keep operating.
+    description: When disabled, new shell jobs are rejected and queued shell jobs wait. Invocation targets keep operating.
   - name: local_max_concurrency
     type: text
     default: "1"

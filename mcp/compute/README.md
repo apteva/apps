@@ -1,10 +1,10 @@
 # Compute
 
-Compute queues short-lived shell jobs for bound Apteva apps. The project dashboard shows waiting jobs in priority order, active jobs, and recent outcomes. Select a run to see its captured output. Project editors can request cancellation from the dashboard.
+Compute queues short-lived shell jobs and structured invocations for bound Apteva apps. The project dashboard shows waiting jobs in priority order, active jobs, and recent outcomes. Select a run to see its captured output. Project editors can request cancellation from the dashboard when the executor supports it.
 
 ## Run jobs
 
-Install Compute with Containers 0.8.3 or later and a local Docker host. A submitting app declares `platform.apps.call` and binds Compute in `requires.apps`, then calls `compute_submit` using its authenticated SDK project context. Each app installation reads and cancels its own jobs through MCP. Scope each idempotency key to a logical submission. Retries reuse the job ID and emit one queue event.
+Shell jobs use Containers 0.8.3 or later and a local Docker host. A submitting app declares `platform.apps.call` and binds Compute in `requires.apps`, then calls `compute_submit` using its authenticated SDK project context. Each app installation reads and cancels its own jobs through MCP. Scope each idempotency key to a logical submission. Retries reuse the job ID and emit one queue event.
 
 Jobs run as a non-root user in separate, network-disabled workloads with a read-only root filesystem and writable `/tmp`. The runner image defaults to `alpine:3.23`. Operators can configure a trusted image with `/bin/sh` and `sleep`. Job paths are inside the container. `timeout_s` covers command execution, with a separate bounded provisioning step. Use `env` for non-secret inputs. Captured output is visible in the project dashboard.
 
@@ -19,9 +19,30 @@ bun test ui/ComputePanel.test.tsx
 bun run ../../scripts/build-panels.ts --app compute
 ```
 
-## RunPod Serverless targets
+## Invoke a target
 
-Bind a project-scoped RunPod integration connection to Compute's **RunPod Serverless** role. In Compute's installation settings, set **Execution targets** to a JSON array. Use the existing queue-based endpoint ID and its Apteva connection ID. Every target requires an `allowed_apps` list. A global installation also needs an explicit `project_id` for each target.
+In Compute's installation settings, set **Execution targets** to a JSON array. Each entry defines a target name, an executor, and an `allowed_apps` list. A global installation requires an explicit `project_id` for each target. `max_in_flight` defaults to 1 and `queue_timeout_s` defaults to 600. Job priority and capacity are shared across destinations for the same project and target name.
+
+A bound caller submits through `compute_submit`:
+
+```json
+{
+  "kind": "invoke",
+  "target": "text-inference",
+  "input": { "prompt": "Summarize this document" },
+  "idempotency_key": "summary-doc-42-v1",
+  "wait_ms": 2000,
+  "timeout_s": 120
+}
+```
+
+`wait_ms` defaults to zero and accepts up to 5,000 ms. When the wait ends, the caller receives the current job and can retrieve the structured JSON under `job.result` through `compute_get`. The execution timeout accepts 5–86,400 seconds. Use artifact references for results above 256 KiB.
+
+To move a workload, replace the target's configuration and keep its name and input contract. New jobs use the updated destination. Existing jobs and idempotent retries use the stored route. Use a fresh key for a new invocation after changing a target. Shell executor slots and invocation target slots are independent.
+
+### RunPod Serverless
+
+Bind a project-scoped RunPod integration connection to Compute's **RunPod Serverless** role. Use the existing queue-based endpoint ID and its Apteva connection ID.
 
 ```json
 [
@@ -38,19 +59,49 @@ Bind a project-scoped RunPod integration connection to Compute's **RunPod Server
 ]
 ```
 
-A bound caller submits through `compute_submit`:
+The queue timeout covers waiting in Compute and waiting for a RunPod worker. Monitor the queue at RunPod through its read-only endpoint health operation. This supports a minimum worker count of zero. If a submission response is lost, `submission_unknown` signals that RunPod may have accepted the job. `outcome_unknown` means Compute could not establish the result of a known upstream job by its retrieval deadline. Active RunPod jobs keep their stored connection, endpoint, and upstream job ID across an upgrade.
+
+### Direct HTTP
+
+Set the worker's HTTP(S) origin in `url` and its fixed invocation route in `path`. The path defaults to `/invoke`.
 
 ```json
-{
-  "kind": "invoke",
-  "target": "text-inference",
-  "input": { "prompt": "Summarize this document" },
-  "idempotency_key": "summary-doc-42-v1",
-  "wait_ms": 2000,
-  "timeout_s": 120
-}
+[
+  {
+    "project_id": "project-id",
+    "name": "text-inference",
+    "executor": "http",
+    "url": "https://workers.example.com",
+    "path": "/v1/inference",
+    "credential_ref": "inference-worker",
+    "allowed_apps": ["media"]
+  }
+]
 ```
 
-`wait_ms` defaults to zero and accepts up to 5,000 ms. It controls when the call returns the job. The execution timeout accepts 5–86,400 seconds. The target's queue timeout covers waiting in Compute and waiting for a RunPod worker. `compute_get` returns the structured JSON under `job.result`. Use artifact references for results above 256 KiB. Monitor the queue at RunPod through its read-only endpoint health operation. This supports a minimum worker count of zero.
+### Instances
 
-Local shell slots and RunPod target slots are independent. Changing a target affects new jobs. Existing jobs and idempotent retries keep the captured route and upstream job ID. Use a fresh key for a new invocation after changing a target. If a submission response is lost, `submission_unknown` signals that RunPod may have accepted the job. Check the provider before deciding to submit again. `outcome_unknown` means Compute could not establish the result of a known upstream job. Wait for in-flight RunPod jobs to finish before downgrading to a Compute release without RunPod support.
+Bind the **Instances** app role and point the target at an existing remote instance and its worker port. Exact installation routing requires Apteva 0.100.13 or later. Compute and Instances share a loopback network namespace for the tunnel. Compute opens or reuses the tunnel when it dispatches the job. If it cannot connect to the tunnel, it resolves the port once more before trying to send the request.
+
+```json
+[
+  {
+    "project_id": "project-id",
+    "name": "text-inference",
+    "executor": "instances",
+    "instance_id": 91,
+    "target_port": 8090,
+    "path": "/v1/inference",
+    "credential_ref": "inference-worker",
+    "allowed_apps": ["media"]
+  }
+]
+```
+
+### HTTP worker contract
+
+Both worker executors send the caller's `input` as a JSON POST and expect a terminal 2xx response with a valid JSON body. The body becomes `job.result`. Compute sends a stable invocation ID in `X-Apteva-Invocation-ID` and `Idempotency-Key`, plus the Unix deadline in milliseconds in `X-Apteva-Deadline-Ms`. Workers can use the ID for correlation or deduplication and the deadline to stop work on time.
+
+For an optional bearer token, store the project-specific value in the secret **Worker credential references** setting, for example `{"project-id":{"inference-worker":"YOUR_TOKEN"}}`. The job stores the reference. Direct HTTP targets with credentials require HTTPS outside loopback. Compute follows no redirects.
+
+Compute can cancel a worker job before it sends the POST. After dispatch, HTTP workers have no cancellation operation. A lost response or a restart during an active POST may leave the job in `outcome_unknown`, with no automatic replay. HTTP 202 and 5xx responses also leave the result unconfirmed. Drain in-flight invocation jobs before downgrading to a Compute version that lacks their executor.

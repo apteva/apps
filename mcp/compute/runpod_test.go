@@ -74,9 +74,9 @@ func submitInvoke(t *testing.T, a *App, app *sdk.AppCtx, args map[string]any) *C
 	return data.(map[string]any)["job"].(*ComputeJob)
 }
 
-func tickRunPod(t *testing.T, a *App, app *sdk.AppCtx) {
+func tickInvocations(t *testing.T, a *App, app *sdk.AppCtx) {
 	t.Helper()
-	if err := a.dispatchRunPod(t.Context(), app); err != nil {
+	if err := a.dispatchInvocations(t.Context(), app); err != nil {
 		t.Fatal(err)
 	}
 	await(t, func() (int, bool) { a.mu.Lock(); defer a.mu.Unlock(); return len(a.remoteRuns), len(a.remoteRuns) == 0 })
@@ -129,7 +129,7 @@ func TestRunPodRestartResumeAndPinTarget(t *testing.T) {
 	if again := submitInvoke(t, restarted, app, invokeArgs("stable")); again.ID != job.ID {
 		t.Fatalf("replay selected a new target: %+v", again)
 	}
-	tickRunPod(t, restarted, app)
+	tickInvocations(t, restarted, app)
 	result := waitStatus(t, app, job.ID, statusOK)
 	if string(result.Result) != `{"text":"hi"}` || submissions.Load() != 1 {
 		t.Fatalf("bad recovered result: %+v, submits=%d", result, submissions.Load())
@@ -166,7 +166,7 @@ func TestRunPodLostSubmissionIsNeverReplayed(t *testing.T) {
 	if _, err := a.toolSubmit(sdk.WithCaller(t.Context(), testOwner), app, other); err == nil {
 		t.Fatal("accepted different request with the same key")
 	}
-	tickRunPod(t, a, app)
+	tickInvocations(t, a, app)
 	if submits.Load() != 1 || len(rec.EventsByTopic("compute.submission_unknown")) != 1 {
 		t.Fatalf("retried unknown submission: %d %+v", submits.Load(), rec.Events())
 	}
@@ -231,7 +231,7 @@ func TestRunPodCapacityDoesNotBlockContainersAndCancellationIsConfirmed(t *testi
 	if _, err := a.cancelJob(testProject, first.ID, 0); err != nil {
 		t.Fatal(err)
 	}
-	tickRunPod(t, a, app)
+	tickInvocations(t, a, app)
 	waitStatus(t, app, first.ID, statusCancelling)
 	if len(rec.EventsByTopic("compute.cancelled")) != 0 || cancelled.Load() == 0 {
 		t.Fatal("cancellation emitted before provider confirmed it")
@@ -240,9 +240,9 @@ func TestRunPodCapacityDoesNotBlockContainersAndCancellationIsConfirmed(t *testi
 	if _, err := app.AppDB().Exec(`UPDATE compute_invocations SET next_check_ms=0 WHERE job_id=?`, first.ID); err != nil {
 		t.Fatal(err)
 	}
-	tickRunPod(t, a, app)
+	tickInvocations(t, a, app)
 	waitStatus(t, app, first.ID, statusCancelled)
-	tickRunPod(t, a, app)
+	tickInvocations(t, a, app)
 	if submits.Load() != 2 || len(rec.EventsByTopic("compute.cancelled")) != 1 {
 		t.Fatalf("capacity did not reopen: %d %+v", submits.Load(), rec.Events())
 	}
@@ -294,11 +294,11 @@ func TestRunPodRateLimitAndCompletionRace(t *testing.T) {
 	if _, err := app.AppDB().Exec(`UPDATE compute_invocations SET next_check_ms=0 WHERE job_id=?`, job.ID); err != nil {
 		t.Fatal(err)
 	}
-	tickRunPod(t, a, app)
+	tickInvocations(t, a, app)
 	if job, err := a.cancelJob(testProject, job.ID, 0); err != nil || job.Status != statusCancelling {
 		t.Fatalf("cancel: %+v %v", job, err)
 	}
-	tickRunPod(t, a, app)
+	tickInvocations(t, a, app)
 	if finished := waitStatus(t, app, job.ID, statusOK); string(finished.Result) != "[1,2,3]" {
 		t.Fatalf("completion was lost: %+v", finished)
 	}
@@ -316,7 +316,7 @@ func TestRunPodRestartDistinguishesPreparedFromPossiblySent(t *testing.T) {
 		calls.Add(1)
 		return runpodReply(200, `{"id":"recovered","status":"COMPLETED","output":true}`)
 	}})
-	target, err := resolveRunPodTarget(app, testOwner, "text-inference")
+	target, err := resolveInvokeTarget(app, testOwner, "text-inference")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func TestRunPodRestartDistinguishesPreparedFromPossiblySent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := claimRunPod(app.AppDB(), persisted, time.Now().UnixMilli()); err != nil || !ok {
+	if ok, err := claimInvocation(app.AppDB(), persisted, time.Now().UnixMilli()); err != nil || !ok {
 		t.Fatalf("claim: %v %v", ok, err)
 	}
 	if err := a.OnUnmount(app); err != nil {
@@ -339,7 +339,7 @@ func TestRunPodRestartDistinguishesPreparedFromPossiblySent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.OnUnmount(app)
-	tickRunPod(t, restarted, app)
+	tickInvocations(t, restarted, app)
 	waitStatus(t, app, prepared.ID, statusOK)
 	possible, err := insertInvocation(app, testOwner, target, invokeRequest{Target: target.Name, Input: map[string]any{}, Timeout: 60}, "sent", "sent")
 	if err != nil {
@@ -348,7 +348,7 @@ func TestRunPodRestartDistinguishesPreparedFromPossiblySent(t *testing.T) {
 	if _, err := app.AppDB().Exec(`UPDATE compute_jobs SET status='running',phase='submitting' WHERE id=?`, possible.ID); err != nil {
 		t.Fatal(err)
 	}
-	tickRunPod(t, restarted, app)
+	tickInvocations(t, restarted, app)
 	waitStatus(t, app, possible.ID, statusSubmissionUnknown)
 	if calls.Load() != 1 {
 		t.Fatalf("sent %d upstream requests, expected one", calls.Load())
@@ -390,7 +390,7 @@ func TestRunPodPollErrorsPreserveUpstreamJobUntilDeadline(t *testing.T) {
 					return nil, errors.New(tool)
 				}
 			}})
-			target, err := resolveRunPodTarget(app, testOwner, "text-inference")
+			target, err := resolveInvokeTarget(app, testOwner, "text-inference")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -402,7 +402,7 @@ func TestRunPodPollErrorsPreserveUpstreamJobUntilDeadline(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if claimed, err := claimRunPod(app.AppDB(), job, time.Now().UnixMilli()); err != nil || !claimed {
+			if claimed, err := claimInvocation(app.AppDB(), job, time.Now().UnixMilli()); err != nil || !claimed {
 				t.Fatalf("claim=%v: %v", claimed, err)
 			}
 			if err := a.advanceRunPod(app, job.id, true); err != nil {

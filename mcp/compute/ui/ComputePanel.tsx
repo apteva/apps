@@ -65,6 +65,15 @@ function formatDate(value?: string) {
   return Number.isNaN(date.valueOf()) ? "—" : date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
+function executorLabel(executor: Job["executor"]) {
+  switch (executor) {
+    case "runpod": return "RunPod Serverless";
+    case "instances": return "Instances";
+    case "http": return "HTTP worker";
+    default: return "Containers";
+  }
+}
+
 function JobStatus({ status, phase }: { status: Status; phase?: string }) {
   const label = status === "running" && phase === "provider_queued" ? "RunPod queue"
     : status === "running" && phase === "submitting" ? "Submitting"
@@ -131,7 +140,7 @@ function Panel(props: Props) {
         {error && <div role="alert" className="compute-notice danger">{error}</div>}
         {!summary && !error && <div role="status" className="compute-empty">Loading jobs…</div>}
         {summary && <>
-          {!summary.enabled && <div role="status" className="compute-notice">The local Containers executor is paused. RunPod targets can still run jobs.</div>}
+          {!summary.enabled && <div role="status" className="compute-notice">The local Containers executor is paused. Invocation targets can still run jobs.</div>}
           <dl className="compute-stats" aria-label="Job totals">
             {[["Queued", counts?.queued], ["Active", active], ["Completed", counts?.ok], ["Failed", counts?.failed]].map(([label, count]) =>
               <div key={label} className="compute-stat"><dt>{label}</dt><dd>{count ?? 0}</dd></div>)}
@@ -215,9 +224,9 @@ function Detail({ projectId, installId, appName, id, knownStatus, revision, clos
       <JobStatus status={job.status} phase={job.phase} />
       <dl className="compute-facts">
         <div><dt>App</dt><dd>{job.owner_app || "—"}</dd></div>
-        {job.target && <><div><dt>Target</dt><dd>{job.target}</dd></div><div><dt>Executor</dt><dd>RunPod Serverless</dd></div></>}
+        {job.target && <><div><dt>Target</dt><dd>{job.target}</dd></div><div><dt>Executor</dt><dd>{executorLabel(job.executor)}</dd></div></>}
         <div><dt>Resource class</dt><dd>{job.resource_class}</dd></div>
-        <div><dt>Command timeout</dt><dd>{job.timeout_s}s</dd></div>
+        <div><dt>{job.target ? "Execution timeout" : "Command timeout"}</dt><dd>{job.timeout_s}s</dd></div>
         {!job.target && <div><dt>Exit code</dt><dd>{job.exit_code ?? "—"}</dd></div>}
         <div><dt>Started</dt><dd>{formatDate(job.started_at)}</dd></div>
         <div><dt>Finished</dt><dd>{formatDate(job.completed_at)}</dd></div>
@@ -231,7 +240,8 @@ function Detail({ projectId, installId, appName, id, knownStatus, revision, clos
         </> : <button type="button" className="compute-button danger" onClick={() => setConfirm(true)}>Cancel job</button>}
       </div>}
       {actionError && <p role="alert" className="compute-notice danger">{actionError}</p>}
-      {job.status === "cancelling" && <p role="status" className="compute-meta">{job.target ? "Waiting for RunPod to confirm cancellation." : "Waiting for the sandbox to stop."}</p>}
+      {job.status === "cancelling" && <p role="status" className="compute-meta">{job.executor === "runpod" ? "Waiting for RunPod to confirm cancellation." : job.target ? "Cancelling before the worker request starts." : "Waiting for the sandbox to stop."}</p>}
+      {job.status === "running" && job.phase === "http_request_sent" && <p className="compute-meta">This worker has no cancellation operation.</p>}
       <h3>{job.target ? "Result" : "Output"}</h3>
       {job.output_truncated && <p className="compute-meta">{job.output ? "Captured output was truncated." : "Captured output is unavailable."}</p>}
       {job.result !== undefined ? <pre tabIndex={0}>{JSON.stringify(job.result, null, 2)}</pre> : job.output ? <pre tabIndex={0}>{job.output}</pre> : !job.output_truncated && <p className="compute-meta">{["queued", "running", "cancelling"].includes(job.status) ? "Results appear after the job finishes." : "No result captured."}</p>}
