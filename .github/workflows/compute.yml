@@ -35,4 +35,5 @@ jobs:
         run: |
           bun test mcp/compute/ui/ComputePanel.test.tsx
           bun run scripts/build-panels.ts --app compute
-          git diff --exit-code -- mcp/compute/ui/ComputePanel.mjs mcp/compute/ui/ComputePanel.mjs.map
+          # Bun's debug IDs can differ across hosts even when the code and mappings match.
+          git diff --exit-code -I '^[[:space:]]*("debugId":|//# debugId=)' -- mcp/compute/ui/ComputePanel.mjs mcp/compute/ui/ComputePanel.mjs.map

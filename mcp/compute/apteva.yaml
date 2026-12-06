@@ -2,12 +2,12 @@ schema: apteva-app/v1
 
 name: compute
 display_name: Compute
-version: 0.2.0
+version: 0.3.0
 description: >-
-  Prioritized queue for short-lived shell jobs submitted by trusted Apteva apps.
-  Each job runs in its own hardened local Containers workload without network
-  access. The dashboard shows queued jobs, active runs, outcomes, and captured
-  output. Remote placement is unavailable.
+  Prioritized job queue for trusted Apteva apps. Shell jobs run in isolated
+  local Containers workloads. Structured jobs invoke configured targets
+  through the RunPod Serverless integration. The dashboard shows progress,
+  results, and cancellation controls for both.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/compute
 icon: /ui/icon.svg
@@ -17,7 +17,15 @@ scopes: [project, global]
 min_apteva_version: "0.94.1"
 
 requires:
-  permissions: [db.write.app, platform.apps.call]
+  permissions: [db.write.app, platform.apps.call, platform.connections.read, platform.connections.execute]
+  integrations:
+    - role: runpod
+      kind: integration
+      mode: multiple
+      required: false
+      compatible_slugs: [runpod]
+      label: RunPod Serverless
+      hint: Bind the project connections used by your configured RunPod targets.
   apps:
     - name: containers
       version: ">=0.8.3"
@@ -29,10 +37,10 @@ provides:
     - prefix: /summary
   mcp_tools:
     - name: compute_submit
-      description: Queue a shell job in an isolated local container. Environment values are for non-secret configuration.
+      description: Queue a local shell job or invoke a configured RunPod target. Only bound apps can submit.
       exposure: app_only
     - name: compute_get
-      description: Read a job and its captured output.
+      description: Read a job and its captured output or structured result.
       exposure: app_only
     - name: compute_list
       description: List your jobs.
@@ -50,15 +58,21 @@ provides:
     - name: compute.queued
       description: A new job was queued.
     - name: compute.started
-      description: A job command was accepted by the executor.
+      description: Containers accepted a shell command or RunPod started an invocation.
     - name: compute.completed
-      description: A job completed successfully and its sandbox was removed.
+      description: A job completed successfully.
     - name: compute.failed
-      description: A job failed and its sandbox was removed.
+      description: A job failed.
     - name: compute.cancelled
-      description: A job was cancelled and its sandbox was removed.
+      description: The executor confirmed cancellation or the job was cancelled before dispatch.
+    - name: compute.submission_unknown
+      description: RunPod may have accepted the job, but Compute has no upstream ID to track.
+    - name: compute.outcome_unknown
+      description: Compute could not establish the final outcome of a submitted job.
   workers:
     - name: dispatcher
+      schedule: "@every 1s"
+    - name: runpod-dispatcher
       schedule: "@every 1s"
 
 runtime:
@@ -67,7 +81,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: compute/v0.2.0
+    ref: compute/v0.3.0
     entry: mcp/compute
   port: 8080
   health_check: /health
@@ -78,16 +92,21 @@ db:
   migrations: migrations/
 
 config_schema:
+  - name: targets
+    type: text
+    default: "[]"
+    label: Execution targets
+    description: JSON array of targets with project_id, name, executor, connection_id, endpoint_id, allowed_apps, max_in_flight, and queue_timeout_s. Queue-based RunPod targets use executor runpod.
   - name: local_enabled
     type: text
     default: "true"
     label: Local executor enabled
-    description: When disabled, new jobs are rejected and queued jobs wait. Active jobs can finish or be cancelled.
+    description: When disabled, new shell jobs are rejected and queued shell jobs wait. RunPod targets keep operating.
   - name: local_max_concurrency
     type: text
     default: "1"
     label: Concurrent jobs
-    description: Maximum active jobs across this installation, from 1 to 16.
+    description: Maximum active Containers jobs in this installation, from 1 to 16.
   - name: runner_image
     type: text
     default: "alpine:3.23"
