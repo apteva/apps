@@ -32,33 +32,35 @@ var (
 )
 
 type ComputeJob struct {
-	ID              int64           `json:"id"`
-	ProjectID       string          `json:"project_id"`
-	Target          string          `json:"target,omitempty"`
-	Phase           string          `json:"phase,omitempty"`
-	Result          json.RawMessage `json:"result,omitempty"`
-	OwnerApp        string          `json:"owner_app,omitempty"`
-	OwnerRef        string          `json:"owner_ref,omitempty"`
-	Priority        int             `json:"priority"`
-	ResourceClass   string          `json:"resource_class"`
-	Pool            string          `json:"pool,omitempty"`
-	HostID          *int64          `json:"host_id,omitempty"`
-	Executor        string          `json:"executor"`
-	Kind            string          `json:"kind"`
-	TimeoutSeconds  int             `json:"timeout_s"`
-	Status          string          `json:"status"`
-	CanCancel       bool            `json:"can_cancel"`
-	Attempt         int             `json:"attempt"`
-	ProgressPct     int             `json:"progress_pct"`
-	Output          string          `json:"output,omitempty"`
-	OutputTruncated bool            `json:"output_truncated,omitempty"`
-	Error           string          `json:"error,omitempty"`
-	ExitCode        *int            `json:"exit_code,omitempty"`
-	QueuedAt        string          `json:"queued_at"`
-	StartedAt       string          `json:"started_at,omitempty"`
-	CompletedAt     string          `json:"completed_at,omitempty"`
-	UpdatedAt       string          `json:"updated_at"`
-	CancelledAt     string          `json:"cancelled_at,omitempty"`
+	ID                 int64           `json:"id"`
+	ProjectID          string          `json:"project_id"`
+	Target             string          `json:"target,omitempty"`
+	Phase              string          `json:"phase,omitempty"`
+	Result             json.RawMessage `json:"result,omitempty"`
+	ProviderHTTPStatus int             `json:"provider_http_status,omitempty"`
+	ProviderRequestID  string          `json:"provider_request_id,omitempty"`
+	OwnerApp           string          `json:"owner_app,omitempty"`
+	OwnerRef           string          `json:"owner_ref,omitempty"`
+	Priority           int             `json:"priority"`
+	ResourceClass      string          `json:"resource_class"`
+	Pool               string          `json:"pool,omitempty"`
+	HostID             *int64          `json:"host_id,omitempty"`
+	Executor           string          `json:"executor"`
+	Kind               string          `json:"kind"`
+	TimeoutSeconds     int             `json:"timeout_s"`
+	Status             string          `json:"status"`
+	CanCancel          bool            `json:"can_cancel"`
+	Attempt            int             `json:"attempt"`
+	ProgressPct        int             `json:"progress_pct"`
+	Output             string          `json:"output,omitempty"`
+	OutputTruncated    bool            `json:"output_truncated,omitempty"`
+	Error              string          `json:"error,omitempty"`
+	ExitCode           *int            `json:"exit_code,omitempty"`
+	QueuedAt           string          `json:"queued_at"`
+	StartedAt          string          `json:"started_at,omitempty"`
+	CompletedAt        string          `json:"completed_at,omitempty"`
+	UpdatedAt          string          `json:"updated_at"`
+	CancelledAt        string          `json:"cancelled_at,omitempty"`
 
 	ownerInstallID int64
 	workloadName   string
@@ -170,9 +172,11 @@ func submitJob(ctx *sdk.AppCtx, project string, owner *sdk.Caller, args map[stri
 func isLocalHost(raw any) bool { return intArg(raw, -1) == 0 }
 
 func getJob(db *sql.DB, project string, id, owner int64, withOutput bool) (*ComputeJob, error) {
-	columns := jobColumns + ", '', ''"
+	columns := jobColumns + ", '', '', 0, ''"
 	if withOutput {
-		columns = jobColumns + `, output, COALESCE((SELECT result_json FROM compute_invocations WHERE job_id=compute_jobs.id),'')`
+		columns = jobColumns + `, output, COALESCE((SELECT result_json FROM compute_invocations WHERE job_id=compute_jobs.id),''),
+			COALESCE((SELECT provider_http_status FROM compute_invocations WHERE job_id=compute_jobs.id),0),
+			COALESCE((SELECT provider_request_id FROM compute_invocations WHERE job_id=compute_jobs.id),'')`
 	}
 	job, err := scanJob(db.QueryRow(`SELECT `+columns+` FROM compute_jobs WHERE project_id=? AND id=? AND (?=0 OR owner_install_id=?)`, project, id, owner, owner))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -190,7 +194,7 @@ func listJobs(db *sql.DB, project string, f JobFilter) ([]*ComputeJob, error) {
 }
 
 func queryJobs(db *sql.DB, tail string, args ...any) ([]*ComputeJob, error) {
-	rows, err := db.Query(`SELECT `+jobColumns+`, '', '' FROM compute_jobs WHERE `+tail, args...)
+	rows, err := db.Query(`SELECT `+jobColumns+`, '', '', 0, '' FROM compute_jobs WHERE `+tail, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +215,7 @@ func claimNextJob(db *sql.DB, limit int) (*ComputeJob, error) {
 	return scanJob(db.QueryRow(`UPDATE compute_jobs SET status='running', attempt=attempt+1, started_at=?, updated_at=?
 		WHERE id=(SELECT id FROM compute_jobs WHERE status='queued' AND executor='containers' ORDER BY priority, id LIMIT 1)
 		AND (SELECT COUNT(*) FROM compute_jobs WHERE executor='containers' AND status IN ('running','cancelling')) < ?
-		RETURNING `+jobColumns+`, '', ''`, now, now, limit))
+		RETURNING `+jobColumns+`, '', '', 0, ''`, now, now, limit))
 }
 
 func loadInput(db *sql.DB, id int64) (jobInput, error) {
@@ -258,7 +262,7 @@ func finishJob(db *sql.DB, id int64) (*ComputeJob, error) {
 	now := timestamp()
 	return scanJob(db.QueryRow(`UPDATE compute_jobs SET status=finish_status, finish_status='',
 		progress_pct=CASE WHEN finish_status='ok' THEN 100 ELSE 0 END, completed_at=?, updated_at=?
-		WHERE id=? AND status IN ('running','cancelling') AND finish_status!='' RETURNING `+jobColumns+`, '', ''`, now, now, id))
+		WHERE id=? AND status IN ('running','cancelling') AND finish_status!='' RETURNING `+jobColumns+`, '', '', 0, ''`, now, now, id))
 }
 
 func markInterrupted(db *sql.DB, id int64) error {
@@ -293,7 +297,7 @@ func requestCancellation(db *sql.DB, project string, id, owner int64) (*ComputeJ
 		cancelled_at=?, updated_at=?
 		WHERE id=? AND project_id=? AND (?=0 OR owner_install_id=?) AND status IN ('queued','running') AND finish_status=''
 		AND phase!=?
-		RETURNING `+jobColumns+`, '', ''`, now, now, now, id, project, owner, owner, phaseWorkerSent))
+		RETURNING `+jobColumns+`, '', '', 0, ''`, now, now, now, id, project, owner, owner, phaseWorkerSent))
 	if err == nil {
 		if _, err := tx.Exec(`DELETE FROM compute_job_inputs WHERE job_id=?`, id); err != nil {
 			return nil, false, err
@@ -388,7 +392,7 @@ func scanJob(row scanner) (*ComputeJob, error) {
 	err := row.Scan(&job.ID, &job.ProjectID, &job.OwnerApp, &job.OwnerRef, &job.Priority, &job.ResourceClass, &job.Pool,
 		&job.HostID, &job.Executor, &job.Kind, &job.TimeoutSeconds, &job.Status, &job.Attempt, &job.ProgressPct, &job.Error,
 		&job.ExitCode, &job.QueuedAt, &started, &completed, &job.UpdatedAt, &cancelled, &job.ownerInstallID,
-		&job.workloadName, &job.workloadID, &job.finishStatus, &job.OutputTruncated, &job.Target, &job.Phase, &job.Output, &result)
+		&job.workloadName, &job.workloadID, &job.finishStatus, &job.OutputTruncated, &job.Target, &job.Phase, &job.Output, &result, &job.ProviderHTTPStatus, &job.ProviderRequestID)
 	if err != nil {
 		return nil, err
 	}

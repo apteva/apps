@@ -299,6 +299,7 @@ func TestUpgradeFrom030ResumesAcceptedRunPodJob(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	applyComputeMigration(t, db, "004_worker_routes.sql")
 	applyComputeMigration(t, db, "005_managed_targets.sql")
+	applyComputeMigration(t, db, "006_direct_invocations.sql")
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		verifyWorkerRequest(t, r, "/render/", "")
 		_, _ = io.WriteString(w, portableResult)

@@ -17,24 +17,41 @@ import (
 )
 
 type managedSpec struct {
-	Name         string   `json:"name"`
-	Executor     string   `json:"executor"`
-	ConnectionID int64    `json:"connection_id"`
-	Image        string   `json:"image"`
-	GPUPool      string   `json:"gpu_pool"`
-	MaxWorkers   int      `json:"max_workers"`
-	IdleTimeout  int      `json:"idle_timeout_s"`
-	Timeout      int      `json:"timeout_s"`
-	AllowedApps  []string `json:"allowed_apps"`
+	Name         string                     `json:"name"`
+	Executor     string                     `json:"executor"`
+	ConnectionID int64                      `json:"connection_id"`
+	Image        string                     `json:"image"`
+	GPUPool      string                     `json:"gpu_pool"`
+	MaxWorkers   int                        `json:"max_workers"`
+	IdleTimeout  int                        `json:"idle_timeout_s"`
+	Timeout      int                        `json:"timeout_s"`
+	AllowedApps  []string                   `json:"allowed_apps"`
+	Mode         string                     `json:"mode,omitempty"`
+	Serving      *managedServing            `json:"serving,omitempty"`
+	Artifacts    map[string]managedArtifact `json:"artifacts,omitempty"`
+	Config       map[string]string          `json:"config,omitempty"`
+	FlashBoot    bool                       `json:"flashboot,omitempty"`
+	MinWorkers   int                        `json:"min_workers,omitempty"`
+	ZeroIdleCost bool                       `json:"zero_idle_cost,omitempty"`
 }
 
 type managedPolicy struct {
-	Managers      []string `json:"managers"`
-	Connections   []int64  `json:"connections"`
-	ImagePrefixes []string `json:"image_prefixes"`
-	GPUPools      []string `json:"gpu_pools"`
-	MaxTargets    int      `json:"max_targets"`
-	MaxWorkers    int      `json:"max_workers"`
+	Managers         []string `json:"managers"`
+	Connections      []int64  `json:"connections"`
+	ImagePrefixes    []string `json:"image_prefixes"`
+	GPUPools         []string `json:"gpu_pools"`
+	MaxTargets       int      `json:"max_targets"`
+	MaxWorkers       int      `json:"max_workers"`
+	DirectOperations []string `json:"direct_operations"`
+	ArtifactPrefixes []string `json:"artifact_prefixes"`
+	ConfigKeys       []string `json:"config_keys"`
+}
+
+type managedScaling struct {
+	Type        string `json:"type"`
+	MinWorkers  int    `json:"min_workers"`
+	MaxWorkers  int    `json:"max_workers"`
+	IdleTimeout int    `json:"idle_timeout_s"`
 }
 
 type managedTarget struct {
@@ -46,6 +63,8 @@ type managedTarget struct {
 	Retiring          bool            `json:"retiring"`
 	Error             string          `json:"error,omitempty"`
 	Workers           json.RawMessage `json:"workers,omitempty"`
+	RunningWorkers    *int            `json:"running_workers,omitempty"`
+	Scaling           *managedScaling `json:"scaling,omitempty"`
 	ObservedAt        int64           `json:"observed_at_ms,omitempty"`
 	Effective         *managedSpec    `json:"effective,omitempty"`
 
@@ -79,8 +98,18 @@ func scanManaged(row scanner) (managedTarget, error) {
 			return target, err
 		}
 	}
+	if target.Effective != nil {
+		target.Scaling = &managedScaling{Type: target.Effective.scaler(), MaxWorkers: target.Effective.MaxWorkers, IdleTimeout: target.Effective.IdleTimeout}
+	}
 	if workers != "" {
 		target.Workers = json.RawMessage(workers)
+		var observation runPodWorkerObservation
+		if err := json.Unmarshal(target.Workers, &observation); err != nil {
+			return target, err
+		}
+		if running, known := observation.Summary["running"]; known {
+			target.RunningWorkers = &running
+		}
 	}
 	return target, nil
 }
@@ -139,7 +168,8 @@ func parseManagedSpec(raw any, policy managedPolicy) (managedSpec, error) {
 	}
 	slices.Sort(spec.AllowedApps)
 	spec.AllowedApps = slices.Compact(spec.AllowedApps)
-	return spec, nil
+	err = normalizeManagedMode(&spec, policy)
+	return spec, err
 }
 
 func (a *App) toolTargetApply(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
@@ -182,7 +212,7 @@ func (a *App) toolTargetApply(ctx context.Context, app *sdk.AppCtx, args map[str
 	if err := verifyRunPodBinding(app.WithProject(caller.ProjectID), caller.ProjectID, spec.ConnectionID); err != nil {
 		return nil, err
 	}
-	if err := verifyRunPodManagement(app.WithProject(caller.ProjectID)); err != nil {
+	if err := verifyManagedCatalog(app.WithProject(caller.ProjectID), spec); err != nil {
 		return nil, err
 	}
 
@@ -208,6 +238,8 @@ func (a *App) toolTargetApply(ctx context.Context, app *sdk.AppCtx, args map[str
 		return current, nil
 	case current.Retiring || current.State != "ready" || current.connection != spec.ConnectionID:
 		return nil, errors.New("target must be ready and retain its original connection before applying a new revision")
+	case current.requested.Mode != spec.Mode:
+		return nil, errors.New("changing RunPod serving mode requires a new target name")
 	default:
 		_, err = db.Exec(`UPDATE compute_managed_targets SET state='updating',requested_spec=?,requested_revision=?,error='',next_check_ms=0 WHERE id=?`, string(raw), revision, current.ID)
 	}
@@ -279,7 +311,14 @@ func resolveManagedInvocation(db *sql.DB, caller *sdk.Caller, name string) (invo
 	if target.State != "ready" || target.Retiring {
 		return invokeTarget{}, errors.New("managed target is not accepting new jobs")
 	}
-	return invokeTarget{ProjectID: target.project, Name: target.Name, Executor: runpodExecutor,
+	executor, operation := runpodExecutor, ""
+	if target.Effective.Mode == "direct" {
+		if target.Effective.Serving == nil || !targetNamePattern.MatchString(target.providerID) {
+			return invokeTarget{}, errors.New("managed direct target has an invalid stored route")
+		}
+		executor, operation = runpodDirectExecutor, target.Effective.Serving.Operation
+	}
+	return invokeTarget{ProjectID: target.project, Name: target.Name, Executor: executor, Operation: operation,
 		ConnectionID: target.connection, EndpointID: target.providerID, InFlightLimit: target.Effective.MaxWorkers,
 		QueueTimeout: 600, ManagedID: target.ID, ManagedRevision: target.DeployedRevision, ManagedTimeout: target.Effective.Timeout}, nil
 }

@@ -38,6 +38,7 @@ type invokeTarget struct {
 	InstancesInstallID int64    `json:"instances_install_id"`
 	InstanceID         int64    `json:"instance_id"`
 	TargetPort         int      `json:"target_port"`
+	Operation          string   `json:"-"`
 	ManagedID          int64    `json:"-"`
 	ManagedRevision    string   `json:"-"`
 	ManagedTimeout     int      `json:"-"`
@@ -165,7 +166,7 @@ func prepareInvokeTarget(app *sdk.AppCtx, project string, target *invokeTarget) 
 			return err
 		}
 		if target.Executor == runpodDirectExecutor {
-			return verifyRunPodDirectOperation(app)
+			return verifyRunPodDirectOperation(app, target.Operation)
 		}
 		return nil
 	case instancesExecutor:

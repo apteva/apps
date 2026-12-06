@@ -25,6 +25,11 @@ type liveRunPodPlatform struct {
 }
 
 func liveRequest(ctx context.Context, token, method, path string, body, out any) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+	}
 	var payload []byte
 	if body != nil {
 		var err error
@@ -39,7 +44,7 @@ func liveRequest(ctx context.Context, token, method, path string, body, out any)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -92,6 +97,12 @@ func TestManagedRunPodLive(t *testing.T) {
 		spec.GPUPool = pool
 	}
 	spec.Name = fmt.Sprintf("compute-smoke-%d", time.Now().Unix())
+	if operation := os.Getenv("COMPUTE_RUNPOD_DIRECT_OPERATION"); operation != "" {
+		spec.Mode = "direct"
+		spec.Timeout = 180
+		spec.Serving = &managedServing{Port: 5000, HealthPath: "/ping", Operation: operation}
+		spec.ZeroIdleCost = true
+	}
 	if installID <= 0 || connection <= 0 || project == "" || !pinnedImage.MatchString(spec.Image) {
 		t.Fatal("supply install, connection, project and digest-pinned image")
 	}
@@ -127,7 +138,7 @@ func TestManagedRunPodLive(t *testing.T) {
 		if result.(managedTarget).State == "deleted" {
 			return
 		}
-		until := time.Now().Add(110 * time.Second)
+		until := time.Now().Add(time.Duration(runpodDirectMaxSeconds+60) * time.Second)
 		for time.Now().Before(until) {
 			_ = a.dispatchInvocations(caller, app)
 			if err := a.dispatchManagedTargets(caller, app); err != nil {
@@ -168,6 +179,12 @@ func TestManagedRunPodLive(t *testing.T) {
 	}
 	ready := waitTarget(50*time.Second, func(x managedTarget) bool { return x.State == "ready" })
 	t.Logf("Compute verified endpoint %s at the requested revision", ready.providerID)
+	if ready.RunningWorkers == nil || *ready.RunningWorkers != 0 || ready.DeployedRevision != target.RequestedRevision {
+		t.Fatal("new target should be ready with its requested revision and zero running workers")
+	}
+	if spec.Mode == "direct" && (ready.Scaling == nil || ready.Scaling.Type != "REQUEST_COUNT" || ready.Scaling.MinWorkers != 0) {
+		t.Fatal("direct target did not verify request-based scaling from zero")
+	}
 	replay := testApplyTarget(t, a, app, owner, spec)
 	if replay.ID != target.ID || replay.providerID != ready.providerID {
 		t.Fatal("reapply changed the deployment")
@@ -187,7 +204,12 @@ func TestManagedRunPodLive(t *testing.T) {
 
 	submit := func(key string) {
 		t.Helper()
-		data, err := a.toolSubmit(caller, app, map[string]any{"kind": "invoke", "target": spec.Name, "input": map[string]any{"greeting": "world"}, "idempotency_key": key})
+		started := time.Now()
+		input := map[string]any{"greeting": "world"}
+		if spec.Mode == "direct" {
+			input = map[string]any{"prompt": "Compute smoke test"}
+		}
+		data, err := a.toolSubmit(caller, app, map[string]any{"kind": "invoke", "target": spec.Name, "input": input, "idempotency_key": key})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -203,14 +225,18 @@ func TestManagedRunPodLive(t *testing.T) {
 			}
 			job := reply.(map[string]any)["job"].(*ComputeJob)
 			if job.Status == statusOK {
-				if !strings.Contains(strings.ToLower(string(job.Result)), "hello") {
+				expected := "hello"
+				if spec.Mode == "direct" {
+					expected = "compute smoke test"
+				}
+				if !strings.Contains(strings.ToLower(string(job.Result)), expected) {
 					t.Fatalf("worker returned unexpected output: %s", job.Result)
 				}
-				t.Logf("Compute job %d completed", id)
+				t.Logf("Compute %s job %d completed in %s", key, id, time.Since(started).Round(time.Millisecond))
 				return
 			}
 			if !activeJob(job.Status) {
-				t.Fatalf("Compute job %d %s: %s", id, job.Status, job.Error)
+				t.Fatalf("Compute job %d %s: %s (HTTP %d, request ID %s)", id, job.Status, job.Error, job.ProviderHTTPStatus, job.ProviderRequestID)
 			}
 			time.Sleep(time.Second)
 		}
@@ -243,13 +269,27 @@ func TestManagedRunPodLive(t *testing.T) {
 	t.Logf("Both calls used running worker %s with the same start time", warmID)
 	stopped := waitTarget(85*time.Second, func(x managedTarget) bool {
 		var observation runPodWorkerObservation
-		if json.Unmarshal(x.Workers, &observation) != nil || x.ObservedAt <= got.ObservedAt {
+		if json.Unmarshal(x.Workers, &observation) != nil || x.ObservedAt <= got.ObservedAt || x.State != "ready" {
 			return false
 		}
 		running, found := observation.Summary["running"]
-		return found && running == 0
+		return found && running == 0 && observation.Summary["initializing"] == 0 && observation.Summary["unhealthy"] == 0 && observation.Summary["throttled"] == 0
 	})
 	t.Logf("Compute observed zero running workers at %s", time.UnixMilli(stopped.ObservedAt).UTC())
+	for range 3 {
+		response, err := a.toolTargetGet(caller, app, map[string]any{"target": target.Name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := response.(managedTarget)
+		if current.State != "ready" || current.RunningWorkers == nil || *current.RunningWorkers != 0 {
+			t.Fatalf("unexpected dormant state: %+v", current)
+		}
+	}
+	stillStopped := waitTarget(20*time.Second, func(x managedTarget) bool { return x.ObservedAt > stopped.ObservedAt })
+	if stillStopped.State != "ready" || stillStopped.RunningWorkers == nil || *stillStopped.RunningWorkers != 0 {
+		t.Fatal("management reads must leave workers dormant")
+	}
 	if _, err := a.toolTargetDelete(caller, app, map[string]any{"target": target.Name}); err != nil {
 		t.Fatal(err)
 	}

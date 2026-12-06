@@ -16,8 +16,8 @@ const remoteActions = 8
 type invocation struct {
 	id, connectionID, queueDeadline, expiry             int64
 	project, status, phase, endpoint, upstreamID        string
-	input, stopReason                                   string
-	timeout, failures                                   int
+	input, stopReason, operation, providerRequestID     string
+	timeout, failures, providerHTTPStatus               int
 	executor, origin, path, credentialRef, invocationID string
 	instancesInstallID, instanceID                      int64
 	targetPort                                          int
@@ -146,10 +146,10 @@ func loadInvocation(db *sql.DB, id int64) (invocation, error) {
 	job := invocation{id: id}
 	err := db.QueryRow(`SELECT j.project_id,j.status,j.phase,j.timeout_s,i.connection_id,i.endpoint_id,i.upstream_id,
 		i.input_json,i.queue_deadline_ms,i.upstream_expiry_ms,i.failures,i.stop_reason,j.executor,i.worker_origin,i.worker_path,i.credential_ref,
-        i.instances_install_id,i.instance_id,i.target_port,i.invocation_id
+        i.instances_install_id,i.instance_id,i.target_port,i.invocation_id,i.operation
 		FROM compute_invocations i JOIN compute_jobs j ON j.id=i.job_id WHERE j.id=?`, id).Scan(&job.project, &job.status, &job.phase, &job.timeout,
 		&job.connectionID, &job.endpoint, &job.upstreamID, &job.input, &job.queueDeadline, &job.expiry, &job.failures, &job.stopReason, &job.executor, &job.origin, &job.path, &job.credentialRef,
-		&job.instancesInstallID, &job.instanceID, &job.targetPort, &job.invocationID)
+		&job.instancesInstallID, &job.instanceID, &job.targetPort, &job.invocationID, &job.operation)
 	return job, err
 }
 
@@ -201,7 +201,7 @@ func finishInvocation(app *sdk.AppCtx, job invocation, status, message string, r
 	if err != nil || !updated {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE compute_invocations SET input_json='',result_json=? WHERE job_id=?`, string(result), job.id); err != nil {
+	if _, err := tx.Exec(`UPDATE compute_invocations SET input_json='',result_json=?,provider_http_status=?,provider_request_id=? WHERE job_id=?`, string(result), job.providerHTTPStatus, job.providerRequestID, job.id); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
