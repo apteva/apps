@@ -6,8 +6,7 @@ test('release modules mount against the production host import map', async ({ pa
   await page.route('**/api/apps/storage/**', async route => {
     const path = new URL(route.request().url()).pathname;
     if (path.includes('/ui/')) return route.continue();
-    if (path.endsWith('/folders')) return route.fulfill({ json: { folders: [] } });
-    return route.fulfill({ json: { files: [] } });
+    return route.fulfill({ json: { folders: [], files: [], offset: 0, total: 0, total_files: 0, total_folders: 0 } });
   });
   await page.goto('/');
   await expect(page.getByRole('button', { name: '+ Folder', exact: true })).toBeVisible();

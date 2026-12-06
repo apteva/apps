@@ -1,8 +1,8 @@
-# Storage 0.14.0
+# Storage 0.15.0
 
 Storage provides project-scoped file metadata, virtual folders, uploads, search,
 and sharing. Bytes live on disk or in a bound S3-compatible bucket. The Go
-sidecar uses app-sdk v0.106.0; the build requires Go 1.26.8 or newer. The React
+sidecar uses app-sdk v0.128.0 and requires Go 1.26.8 or newer. The React
 panel, file card, and native mobile surface share the HTTP API.
 
 Direct multipart completions expose `checksum_status=pending` while a durable
@@ -18,7 +18,20 @@ and queued for repair. Startup, periodic sweeps, and new upload admission
 reconcile reservations against completion receipts and cleanup jobs without
 changing saved files or genuine unfinished uploads.
 
-## Version 0.14.0: change feed and cursor discovery
+## Version 0.15.0
+
+- The dashboard upload dialog can be hidden while transfers continue. Filter
+  by status, cancel queued or active files, and retry failed files during the
+  panel session. Each upload keeps the folder selected when it was queued.
+- The dashboard shows 25 entries per page by default, with 50 and 100 as
+  options. Folders appear first and names sort numerically within each group.
+  The authenticated `GET /browse` endpoint returns the page and exact totals.
+- The file list lazily fetches small thumbnails on the authenticated
+  `GET /files/:id/thumbnail` route. It supports JPEG, PNG, GIF and WebP within
+  the image decoder limits. Small MP4, MOV and WebM files can display a still
+  frame when FFmpeg is on the Storage sidecar's PATH.
+
+## Version 0.14.0
 
 Inventory consumers no longer need to re-list a project to notice changes.
 

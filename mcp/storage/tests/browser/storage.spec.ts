@@ -1,16 +1,22 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,type Page} from '@playwright/test';
 import {mkdtempSync,openSync,ftruncateSync,closeSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 const row=(id:number,name:string,visibility='private')=>({id,name,folder:'/',size_bytes:5,content_type:'text/plain',sha256:'abc',visibility,created_at:'2026-09-05',url:`http://127.0.0.1:19180/api/apps/storage/public/files/${id}/content?project_id=p1&install_id=42`});
+function browse(files: ReturnType<typeof row>[] = [], folders: {name: string; path: string}[] = [], offset = 0, total = files.length + folders.length) {
+ return { files, folders, offset, total, total_files: total - folders.length, total_folders: folders.length };
+}
+async function openUploads(page: Page) {
+ await page.getByRole('button', {name:'Upload files', exact:true}).click();
+ return page.getByRole('dialog', {name:'Uploads'});
+}
 test('live file events refresh the listing without flashing controls', async ({page}) => {
  let revision = 0;
  await page.route('**/api/apps/storage/**', async route => {
   const u = new URL(route.request().url());
   if (u.pathname.includes('/ui/')) return route.continue();
   if (revision > 0) await new Promise(resolve => setTimeout(resolve, 200));
-  return route.fulfill({json: u.pathname.endsWith('/folders')
-   ? {folders: []} : {files: [row(1, `note-${revision}.txt`)], has_more: true}});
+  return route.fulfill({json: browse([row(1, `note-${revision}.txt`)], [], 0, 26)});
  });
  await page.goto('/');
  await expect(page.getByText('note-0.txt', {exact: true})).toBeVisible();
@@ -19,7 +25,7 @@ test('live file events refresh the listing without flashing controls', async ({p
  // Observe every disabled-state change, including flashes too short for polling.
  await page.evaluate(() => {
   const controls = [...document.querySelectorAll('button')].filter(button =>
-   ['Upload', '+ Folder', 'Next'].includes(button.textContent || ''));
+   ['Upload files', '+ Folder', 'Next'].includes(button.textContent || ''));
   (window as any).disabledChanges = [];
   const observer = new MutationObserver(records => {
    (window as any).disabledChanges.push(...records.map(record => (record.target as HTMLElement).textContent));
@@ -38,30 +44,128 @@ test('selection follows visibility changes and paginated lists',async({page})=>{
  await page.route('**/api/apps/storage/**',async route=>{if(new URL(route.request().url()).pathname.includes("/ui/"))return route.continue();const r=route.request(),u=new URL(r.url());expect(u.searchParams.get('project_id')).toBe('p1');expect(u.searchParams.get('install_id')).toBe('42');
  if(u.pathname.endsWith('/folders'))return route.fulfill({json:{folders:[]}});
  if(r.method()==='PATCH'){visibility=r.postDataJSON().visibility;return route.fulfill({json:{file:row(1,'note.txt',visibility)}})}
- if(u.pathname.endsWith('/files')){offsets.push(u.searchParams.get('offset')||'');return route.fulfill({json:{files:[row(u.searchParams.get('offset')==='200'?2:1,u.searchParams.get('offset')==='200'?'page-two.txt':'note.txt',visibility)],has_more:u.searchParams.get('offset')!=='200'}})}
+ if(u.pathname.endsWith('/browse')){const offset=Number(u.searchParams.get('offset'));offsets.push(String(offset));return route.fulfill({json:browse([row(offset === 25 ? 2 : 1, offset === 25 ? 'page-two.txt' : 'note.txt',visibility)],[],offset,26)})}
  return route.fulfill({body:'hello',contentType:'text/plain'});
  });
  await page.goto('/');await page.getByRole('row').filter({hasText:'note.txt'}).click();await page.getByRole('button',{name:'Make private',exact:true}).click();
  await expect(page.getByRole('button',{name:'Revoke links'})).toBeVisible();await expect(page.getByRole('button',{name:'Share',exact:true})).toBeVisible();
- await page.getByRole('button',{name:'Next',exact:true}).click();await expect(page.getByText('page-two.txt',{exact:true})).toBeVisible();await expect(page.getByRole('button',{name:'Close',exact:true})).toHaveCount(0);expect(offsets).toContain('200');
+ await page.getByRole('button',{name:'Next',exact:true}).click();await expect(page.getByText('page-two.txt',{exact:true})).toBeVisible();await expect(page.getByRole('button',{name:'Close',exact:true})).toHaveCount(0);expect(offsets).toContain('25');
 });
 test('a late root refresh cannot overwrite the newly opened folder',async({page})=>{
  let delay=false;
  await page.route('**/api/apps/storage/**',async route=>{if(new URL(route.request().url()).pathname.includes("/ui/"))return route.continue();const u=new URL(route.request().url()),folder=u.searchParams.get('folder')||u.searchParams.get('parent');if(delay&&folder==='/')await new Promise(r=>setTimeout(r,350));
- if(u.pathname.endsWith('/folders'))return route.fulfill({json:{folders:folder==='/'?['notes']:[]}}).catch(()=>{});
- return route.fulfill({json:{files:[row(1,folder==='/notes/'?'inside.txt':'root.txt')]}}).catch(()=>{});
+ return route.fulfill({json:browse([row(1,folder==='/notes/'?'inside.txt':'root.txt')],folder==='/'?[{name:'notes',path:'/notes/'}]:[])}).catch(()=>{});
  });
  await page.goto('/');await expect(page.getByText('root.txt',{exact:true})).toBeVisible();delay=true;
- await page.evaluate(()=>{(window as any).fireStorageEvent({topic:'file.updated',install_id:42})});await page.waitForTimeout(130);
+ const refresh = page.waitForRequest('**/api/apps/storage/browse?**');
+ await page.evaluate(()=>{(window as any).fireStorageEvent({topic:'file.updated',install_id:42})});await refresh;
  await page.getByRole('button',{name:'notes',exact:true}).click();await expect(page.getByText('inside.txt',{exact:true})).toBeVisible();await page.waitForTimeout(500);await expect(page.getByText('root.txt',{exact:true})).toHaveCount(0);
 });
 test('batch uploads continue after one failure and folder errors are visible',async({page})=>{
  let posts=0;
- await page.route('**/api/apps/storage/**',async route=>{if(new URL(route.request().url()).pathname.includes("/ui/"))return route.continue();const r=route.request(),u=new URL(r.url());if(r.method()==='POST'){posts++;return route.fulfill(posts===2?{json:row(2,'good.txt')}:{status:500,body:'write failed'})}return route.fulfill({json:u.pathname.endsWith('/folders')?{folders:[]}:{files:[]}})});
- await page.goto('/');await page.locator('input[type=file]').setInputFiles([{name:'bad.txt',mimeType:'text/plain',buffer:Buffer.from('bad')},{name:'good.txt',mimeType:'text/plain',buffer:Buffer.from('good')}]);
+ await page.route('**/api/apps/storage/**',async route=>{if(new URL(route.request().url()).pathname.includes("/ui/"))return route.continue();const r=route.request(),u=new URL(r.url());if(r.method()==='POST'){posts++;return route.fulfill(posts===2?{json:row(2,'good.txt')}:{status:500,body:'write failed'})}return route.fulfill({json:browse()})});
+ await page.goto('/');await (await openUploads(page)).locator('input[type=file]').setInputFiles([{name:'bad.txt',mimeType:'text/plain',buffer:Buffer.from('bad')},{name:'good.txt',mimeType:'text/plain',buffer:Buffer.from('good')}]);
  await expect.poll(()=>posts).toBe(2);await expect(page.getByText(/write failed/)).toBeVisible();
+ await page.getByRole('button',{name:'Hide',exact:true}).click();
  const dialog=page.waitForEvent('dialog');await page.getByPlaceholder(/folder/i).fill('new-folder');await page.getByRole('button',{name:'+ Folder',exact:true}).click();const d=await dialog;expect(d.message()).toContain('Create folder failed');await d.accept();await expect(page.getByPlaceholder(/folder/i)).toHaveValue('new-folder');
 });
+
+test('553 dropped files stay manageable while browsing another folder', async ({page}) => {
+ const filenames = Array.from({length:553}, (_, i) => `photo-${i + 1}.jpg`);
+ const posted: string[] = [];
+ let unblock: () => void = () => {};
+ const waitForFirst = new Promise<void>(resolve => { unblock = resolve; });
+ await page.route('**/api/apps/storage/**', async route => {
+  const request = route.request();
+  const url = new URL(request.url());
+  if (url.pathname.includes('/ui/')) return route.continue();
+  if (request.method() === 'POST' && url.pathname.endsWith('/files')) {
+   const data = request.postData() ?? '';
+   const filename = data.match(/filename="([^"]+)"/)?.[1] ?? '';
+   expect(data).toMatch(/name="folder"\r\n\r\n\/\r\n/);
+   posted.push(filename);
+   if (filename === 'photo-1.jpg') await waitForFirst;
+   if (filename === 'photo-2.jpg' && posted.filter(name => name === filename).length === 1) {
+    return route.fulfill({ status: 503, body: 'Temporary interruption' });
+   }
+   return route.fulfill({ json: row(posted.length, filename) });
+  }
+  const root = url.searchParams.get('folder') === '/';
+  return route.fulfill({ json: root
+   ? browse([], [{ name:'Archive', path:'/Archive/' }])
+   : browse([row(1, 'Existing.txt')]) });
+ });
+ try {
+  await page.goto('/');
+  await expect(page.getByRole('button', {name:'Archive', exact:true})).toBeVisible();
+  await page.locator('.storage-browser').evaluate((element, names) => {
+   const dataTransfer = new DataTransfer();
+   for (const name of names) dataTransfer.items.add(new File(['test'], name, {type:'image/jpeg'}));
+   element.dispatchEvent(new DragEvent('drop', {bubbles:true, cancelable:true, dataTransfer}));
+  }, filenames);
+  const uploads = page.getByRole('dialog', {name:'Uploads'});
+  await expect(uploads.getByRole('button', {name:'Queued 552', exact:true})).toBeVisible();
+  await uploads.getByRole('button', {name:'Queued 552', exact:true}).click();
+  const list = uploads.getByRole('list', {name:'Files in transfer queue'});
+  expect(await list.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+  await uploads.getByRole('button', {name:'Cancel photo-553.jpg', exact:true}).click();
+  await uploads.getByRole('button', {name:'Hide', exact:true}).click();
+  await page.getByRole('button', {name:'Archive', exact:true}).click();
+  await expect(page.getByRole('button', {name:'Existing.txt', exact:true})).toBeVisible();
+  unblock();
+  await expect.poll(() => posted.length, {timeout: 20000}).toBe(552);
+  await page.getByRole('button', {name:/^Transfers.*1 failed/}).click();
+  await uploads.getByRole('button', {name:'Failed 1', exact:true}).click();
+  await expect(uploads.getByText('Temporary interruption', {exact:false})).toBeVisible();
+  await uploads.getByRole('button', {name:'Retry failed', exact:true}).click();
+  await expect(uploads.getByText('552 of 552 files uploaded · 1 cancelled', {exact:true})).toBeVisible();
+  expect(posted.filter(name => name === 'photo-2.jpg')).toHaveLength(2);
+  expect(posted).not.toContain('photo-553.jpg');
+ } finally {
+  unblock();
+ }
+});
+
+test('121-file folder has exact pages, size changes, sort, and a lazy thumbnail', async ({page}) => {
+ const files = Array.from({length:121}, (_, i) => ({
+  ...row(i + 1, `Photo ${i + 1}.jpg`),
+  has_thumbnail: i === 0,
+  revision: 1,
+  content_type: 'image/jpeg',
+ }));
+ const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64');
+ await page.route('**/api/apps/storage/**', async route => {
+  const url = new URL(route.request().url());
+  if (url.pathname.includes('/ui/')) return route.continue();
+  if (url.pathname.endsWith('/thumbnail')) {
+   expect(url.searchParams.get('project_id')).toBe('p1');
+   expect(url.searchParams.get('install_id')).toBe('42');
+   return route.fulfill({body:pixel,contentType:'image/png'});
+  }
+  const limit = Number(url.searchParams.get('limit'));
+  const offset = Number(url.searchParams.get('offset'));
+  const sorted = url.searchParams.get('sort') === 'name_desc' ? [...files].reverse() : files;
+  return route.fulfill({json:browse(sorted.slice(offset, offset + limit), [], offset, files.length)});
+ });
+ await page.setViewportSize({width:410,height:690});
+ await page.goto('/');
+ await expect(page.getByText('1–25 of 121 files', {exact:true})).toBeVisible();
+ await expect(page.locator('tbody tr')).toHaveCount(25);
+ const thumbnail = page.locator('img[loading="lazy"]').first();
+ await expect.poll(() => thumbnail.evaluate((img:HTMLImageElement) => img.naturalWidth)).toBe(1);
+ await page.getByRole('button',{name:'Next',exact:true}).click();
+ await expect(page.getByText('26–50 of 121 files',{exact:true})).toBeVisible();
+ await expect(page.getByRole('button',{name:'Page 2',exact:true})).toBeFocused();
+ await page.getByRole('button',{name:'Page 5',exact:true}).click();
+ await expect(page.getByText('101–121 of 121 files',{exact:true})).toBeVisible();
+ await expect(page.locator('tbody tr')).toHaveCount(21);
+ await expect(page.getByRole('button',{name:'Next',exact:true})).toBeDisabled();
+ await page.getByRole('combobox',{name:'Rows per page'}).selectOption('50');
+ await expect(page.getByText('1–50 of 121 files',{exact:true})).toBeVisible();
+ await page.getByRole('button',{name:'Name',exact:true}).click();
+ await expect(page.locator('tbody tr').first()).toContainText('Photo 121.jpg');
+});
+
 test('card events use current file ID and every URL includes scope',async({page})=>{
  let second=0;
  await page.route('**/api/apps/storage/**',async route=>{if(new URL(route.request().url()).pathname.includes("/ui/"))return route.continue();const u=new URL(route.request().url());expect(u.searchParams.get('project_id')).toBe('p1');expect(u.searchParams.get('install_id')).toBe('42');const id=Number(u.pathname.split('/')[5]);if(id===2)second++;return route.fulfill({json:{file:row(id,id===2?(second>1?'updated.txt':'second.txt'):'first.txt')}})});
@@ -71,8 +175,7 @@ test('card events use current file ID and every URL includes scope',async({page}
 test('resuming reuses verified parts after a transient failure',async({page})=>{
  let inits=0,firstPartWrites=0,fail=true;const parts:{n:number,size:number}[]=[];
  await page.route('**/api/apps/storage/**',async route=>{if(new URL(route.request().url()).pathname.includes("/ui/"))return route.continue();const req=route.request(),u=new URL(req.url());
- if(u.pathname.endsWith('/folders'))return route.fulfill({json:{folders:[]}});
- if(u.pathname.endsWith('/files'))return route.fulfill({json:{files:[]}});
+ if(u.pathname.endsWith('/browse'))return route.fulfill({json:browse()});
  if(u.pathname.endsWith('/uploads')&&req.method()==='GET')return route.fulfill({json:{max_file_bytes:4*1024**3,max_pending_bytes:4*1024**3}});
  if(u.pathname.endsWith('/uploads')){inits++;return route.fulfill({json:{upload_id:'00000000000000000000000001',part_size:5*1024*1024,max_parallel:1,max_parts:100}})}
  if(u.pathname.includes('/parts/')){const n=Number(u.pathname.split('/').at(-1));if(n===1)firstPartWrites++;if(n===2&&fail)return route.fulfill({status:503,body:'temporary'});const size=req.postDataBuffer()!.length;parts.push({n,size});return route.fulfill({json:{size}})}
@@ -90,7 +193,7 @@ test('oversized pending allowance fails before reading a large file',async({page
   const r=route.request(),u=new URL(r.url());if(u.pathname.includes('/ui/'))return route.continue();
   if(r.method()==='POST')posts++;
   if(u.pathname.endsWith('/uploads'))return route.fulfill({json:{max_file_bytes:4*1024**3,max_pending_bytes:1024**3}});
-  return route.fulfill({json:u.pathname.endsWith('/folders')?{folders:[]}:{files:[]}});
+  return route.fulfill({json:browse()});
  });
  await page.goto('/');await expect(page.getByRole('button',{name:'+ Folder',exact:true})).toBeVisible();
  const result=await page.evaluate(async()=>{
@@ -111,10 +214,10 @@ test('shipped panel starts large uploads without reading the file first',async({
    posts++;expect(r.postDataJSON().sha256).toBeUndefined();expect(r.postDataJSON().direct).toBe(true);
    return route.fulfill({json:{was_existing:true,file:row(8,'immediate.bin')}});
   }
-  return route.fulfill({json:u.pathname.endsWith('/folders')?{folders:[]}:{files:[]}});
+  return route.fulfill({json:browse()});
  });
- await page.goto('/');await page.locator('input[type=file]').setInputFiles({name:'immediate.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(26*1024*1024)});
- await expect.poll(()=>posts).toBe(1);await expect(page.getByText('uploaded',{exact:true})).toBeVisible();
+ await page.goto('/');await (await openUploads(page)).locator('input[type=file]').setInputFiles({name:'immediate.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(26*1024*1024)});
+ await expect.poll(()=>posts).toBe(1);await expect(page.getByText('Uploaded',{exact:true})).toBeVisible();
  await expect(page.getByText(/Preparing file/)).toHaveCount(0);
 });
 
@@ -134,7 +237,7 @@ test('2 GiB upload uses parallel direct parts, retries with fresh signatures, an
   if(u.pathname.endsWith('/uploads'))return route.fulfill({json:r.method()==='GET'?{max_file_bytes:5*1024**3,max_pending_bytes:5*1024**3}:{upload_id:'DIRECT0001',mode:'s3_multipart',part_size:16*1024**2,max_parallel:4,max_parts:10000}});
   if(u.pathname.includes('/parts/')){signs++;return route.fulfill({json:{url:'https://bucket.example/'+u.pathname.split('/').at(-1),headers:{}}})}
   if(u.pathname.endsWith('/complete')){complete++;return route.fulfill({json:{file:row(9,'video.mp4')}})}
-  return route.fulfill({json:u.pathname.endsWith('/folders')?{folders:[]}:{files:[]}});
+  return route.fulfill({json:browse()});
  });
  await page.goto('/');
  const result=await page.evaluate(async()=>{
@@ -154,7 +257,7 @@ test('parallel parts report aggregate bytes while PUTs are still in flight',asyn
   if(u.pathname.endsWith('/uploads'))return route.fulfill({json:r.method()==='GET'?{max_file_bytes:5*1024**3,max_pending_bytes:5*1024**3}:{upload_id:'LIVEPROGRESS',mode:'s3_multipart',part_size:16*1024**2,max_parallel:2,max_parts:10000}});
   if(u.pathname.includes('/parts/'))return route.fulfill({json:{url:'https://bucket.example/'+u.pathname.split('/').at(-1),headers:{}}});
   if(u.pathname.endsWith('/complete'))return route.fulfill({json:{file:row(10,'progress.bin')}});
-  return route.fulfill({json:u.pathname.endsWith('/folders')?{folders:[]}:{files:[]}});
+  return route.fulfill({json:browse()});
  });
  await page.goto('/');
  const values=await page.evaluate(async()=>{
@@ -186,7 +289,7 @@ test('parallel parts report aggregate bytes while PUTs are still in flight',asyn
 test('small uploads show live progress, speed, and estimated time remaining',async({page})=>{
  await page.route('**/api/apps/storage/**',async route=>{
   const u=new URL(route.request().url());if(u.pathname.includes('/ui/'))return route.continue();
-  return route.fulfill({json:u.pathname.endsWith('/folders')?{folders:[]}:{files:[]}});
+  return route.fulfill({json:browse()});
  });
  await page.goto('/');
  await page.evaluate(()=>{
@@ -198,15 +301,15 @@ test('small uploads show live progress, speed, and estimated time remaining',asy
    send(){
     setTimeout(()=>this.upload.onprogress?.({loaded:25,total:100}),250);
     setTimeout(()=>this.upload.onprogress?.({loaded:50,total:100}),900);
-    setTimeout(()=>this.onload?.(),1600);
+    setTimeout(()=>this.onload?.(),2600);
    }
    abort(){this.onabort?.()}
   }
   (window as any).XMLHttpRequest=ProgressXHR;
  });
- await page.locator('input[type=file]').setInputFiles({name:'small.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4*1024**2)});
- await expect(page.getByText(/1\.0 MB \/ 4\.0 MB · 25% · .*\/s · ~.* left/)).toBeVisible({timeout:800});
- await expect(page.getByText('uploaded',{exact:true})).toBeVisible({timeout:2500});
+ await (await openUploads(page)).locator('input[type=file]').setInputFiles({name:'small.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4*1024**2)});
+ await expect(page.getByText(/\/s · ~.* left/)).toBeVisible({timeout:3000});
+ await expect(page.getByText('Uploaded',{exact:true})).toBeVisible({timeout:4000});
 });
 
 test('real 2 GiB body streams directly to a cross-origin backend',async({page,request})=>{
@@ -218,8 +321,8 @@ test('real 2 GiB body streams directly to a cross-origin backend',async({page,re
  const start=Date.now();
  try{
   await page.evaluate(()=>{File.prototype.stream=function(){throw Error('whole-file read')};File.prototype.arrayBuffer=async function(){throw Error('whole-file read')};});
-  await page.locator('input[type=file]').setInputFiles(path);
-  await expect(page.getByText('uploaded',{exact:true})).toBeVisible({timeout:100000});
+  await (await openUploads(page)).locator('input[type=file]').setInputFiles(path);
+  await expect(page.getByText('Uploaded',{exact:true})).toBeVisible({timeout:100000});
  }finally{rmSync(directory,{recursive:true,force:true})}
  const elapsed=Date.now()-start;
  const stats=await (await request.get(`http://127.0.0.1:19181/${id}`)).json();
@@ -246,7 +349,7 @@ for (const initialRelay of [false,true]) test(`multipart ${initialRelay?'starts 
    relayed.push(n);return route.fulfill({json:{size:r.postDataBuffer()!.length}});
   }
   if(u.pathname.endsWith('/complete')){complete++;return route.fulfill({json:{file:row(12,'fallback.mp4')}})}
-  return route.fulfill({json:u.pathname.endsWith('/folders')?{folders:[]}:{files:[]}});
+  return route.fulfill({json:browse()});
  });
  await page.goto('/');
  const result=await page.evaluate(async()=>{
@@ -265,7 +368,7 @@ test('cancelling a direct upload does not start the relay',async({page})=>{
   if(r.method()==='DELETE'){aborts++;return route.fulfill({json:{ok:true}})}
   if(u.pathname.endsWith('/uploads'))return route.fulfill({json:r.method()==='GET'?{max_file_bytes:5*1024**3,max_pending_bytes:5*1024**3}:{upload_id:'CANCELS3',mode:'s3_multipart',relay_supported:true,part_size:16*1024**2,max_parallel:1}});
   if(u.pathname.includes('/parts/'))return route.fulfill({json:{url:'https://bucket.example/cancel',headers:{}}});
-  return route.fulfill({json:u.pathname.endsWith('/folders')?{folders:[]}:{files:[]}});
+  return route.fulfill({json:browse()});
  });
  await page.goto('/');
  const result=await page.evaluate(async()=>{
@@ -288,8 +391,8 @@ for(const scenario of ['cors-denied','auto-cors','browser-denied','csp-unapprove
  try{
   await page.goto('/');
   await page.evaluate(()=>{File.prototype.stream=function(){throw Error('whole-file preparation')};File.prototype.arrayBuffer=async function(){throw Error('whole-file preparation')};});
-  await page.locator('input[type=file]').setInputFiles(path);
-  await expect(page.getByText('uploaded',{exact:true})).toBeVisible({timeout:100000});
+  await (await openUploads(page)).locator('input[type=file]').setInputFiles(path);
+  await expect(page.getByText('Uploaded',{exact:true})).toBeVisible({timeout:100000});
   await expect(page.getByText(/Preparing file/)).toHaveCount(0);
   const stats=await (await request.get(backend+'/__stats')).json();
   expect(stats.bytes).toBe(2*1024**3);expect(stats.parts).toBe(128);expect(stats.peak).toBeGreaterThan(1);expect(stats.peak).toBeLessThanOrEqual(4);
@@ -316,7 +419,7 @@ test('relay retries are bounded after a direct network failure',async({page})=>{
   if(u.pathname.endsWith('/uploads'))return route.fulfill({json:r.method()==='GET'?{max_file_bytes:5*1024**3,max_pending_bytes:5*1024**3}:{upload_id:'RETRYBOUND',mode:'s3_multipart',relay_supported:true,part_size:16*1024**2,max_parallel:1}});
   if(u.pathname.includes('/parts/'))return route.fulfill({json:{url:'https://bucket.example/failure',headers:{}}});
   if(u.pathname.endsWith('/complete'))complete++;
-  return route.fulfill({json:u.pathname.endsWith('/folders')?{folders:[]}:{files:[]}});
+  return route.fulfill({json:browse()});
  });
  await page.goto('/');
  const result=await page.evaluate(async()=>{

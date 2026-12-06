@@ -173,6 +173,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		// Ordered change feed (see changes.go). Exact pattern, like
 		// /files/from-url, so it never parses as a file id.
 		{Pattern: "/files/changes", Handler: a.httpFileChanges},
+		{Pattern: "/browse", Handler: a.httpBrowse},
 		{Pattern: "/folders", Handler: a.handleFolders},
 		// Resumable upload protocol (browser-only — not in MCP). See
 		// uploads.go for the on-disk session layout + endpoint shapes.
@@ -1102,6 +1103,8 @@ func (a *App) handleFilesItem(w http.ResponseWriter, r *http.Request) {
 		firstSeg = tail[:i]
 	}
 	switch firstSeg {
+	case "thumbnail":
+		a.httpThumbnail(w, r, id)
 	case "content":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			httpErr(w, http.StatusMethodNotAllowed, "GET or HEAD only")
@@ -2423,7 +2426,9 @@ func dbListChildFolders(db *sql.DB, pid, parent string) ([]string, error) {
 	return out, nil
 }
 
-func dbListChildFolderInfos(db *sql.DB, pid, parent string) ([]FolderInfo, error) {
+func dbListChildFolderInfos(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, pid, parent string) ([]FolderInfo, error) {
 	parent, err := validateFolder(parent)
 	if err != nil {
 		return nil, err
