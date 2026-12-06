@@ -100,7 +100,7 @@ func TestManagedRunPodLive(t *testing.T) {
 	if operation := os.Getenv("COMPUTE_RUNPOD_DIRECT_OPERATION"); operation != "" {
 		spec.Mode = "direct"
 		spec.Timeout = 180
-		spec.Serving = &managedServing{Port: 8080, HealthPath: "/status/200", Operation: operation}
+		spec.Serving = &managedServing{Port: 5000, HealthPath: "/ping", Operation: operation}
 		spec.ZeroIdleCost = true
 	}
 	if installID <= 0 || connection <= 0 || project == "" || !pinnedImage.MatchString(spec.Image) {
@@ -138,7 +138,7 @@ func TestManagedRunPodLive(t *testing.T) {
 		if result.(managedTarget).State == "deleted" {
 			return
 		}
-		until := time.Now().Add(110 * time.Second)
+		until := time.Now().Add(time.Duration(runpodDirectMaxSeconds+60) * time.Second)
 		for time.Now().Before(until) {
 			_ = a.dispatchInvocations(caller, app)
 			if err := a.dispatchManagedTargets(caller, app); err != nil {
@@ -207,7 +207,7 @@ func TestManagedRunPodLive(t *testing.T) {
 		started := time.Now()
 		input := map[string]any{"greeting": "world"}
 		if spec.Mode == "direct" {
-			input = map[string]any{}
+			input = map[string]any{"prompt": "Compute smoke test"}
 		}
 		data, err := a.toolSubmit(caller, app, map[string]any{"kind": "invoke", "target": spec.Name, "input": input, "idempotency_key": key})
 		if err != nil {
@@ -227,7 +227,7 @@ func TestManagedRunPodLive(t *testing.T) {
 			if job.Status == statusOK {
 				expected := "hello"
 				if spec.Mode == "direct" {
-					expected = `"uuid"`
+					expected = "compute smoke test"
 				}
 				if !strings.Contains(strings.ToLower(string(job.Result)), expected) {
 					t.Fatalf("worker returned unexpected output: %s", job.Result)
@@ -236,7 +236,7 @@ func TestManagedRunPodLive(t *testing.T) {
 				return
 			}
 			if !activeJob(job.Status) {
-				t.Fatalf("Compute job %d %s: %s", id, job.Status, job.Error)
+				t.Fatalf("Compute job %d %s: %s (HTTP %d, request ID %s)", id, job.Status, job.Error, job.ProviderHTTPStatus, job.ProviderRequestID)
 			}
 			time.Sleep(time.Second)
 		}
@@ -273,7 +273,7 @@ func TestManagedRunPodLive(t *testing.T) {
 			return false
 		}
 		running, found := observation.Summary["running"]
-		return found && running == 0
+		return found && running == 0 && observation.Summary["initializing"] == 0 && observation.Summary["unhealthy"] == 0 && observation.Summary["throttled"] == 0
 	})
 	t.Logf("Compute observed zero running workers at %s", time.UnixMilli(stopped.ObservedAt).UTC())
 	for range 3 {

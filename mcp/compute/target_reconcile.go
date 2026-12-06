@@ -109,7 +109,7 @@ func createManagedTarget(ctx context.Context, app *sdk.AppCtx, target managedTar
 	if runPodTargetRejected(err) {
 		return managedState(db, target, "failed", err.Error(), 0)
 	}
-	if err != nil || endpoint.Name != target.providerName || !runPodManagedID.MatchString(endpoint.ID) || (target.requested.Mode == "direct" && !targetNamePattern.MatchString(endpoint.ID)) {
+	if err != nil || endpoint.Name != target.providerName || !runPodManagedID.MatchString(endpoint.ID) {
 		return managedState(db, target, "create_unknown", "Create may have been accepted. Compute will look for the recorded endpoint name.", 5*time.Second)
 	}
 	return recordManagedProviderID(db, target, endpoint.ID)
@@ -214,6 +214,9 @@ func inspectManagedTarget(ctx context.Context, app *sdk.AppCtx, target managedTa
 			state = "failed"
 		}
 		return managedState(db, target, state, err.Error(), 15*time.Second)
+	}
+	if target.requested.Mode == "direct" && !targetNamePattern.MatchString(endpoint.ID) {
+		return managedState(db, target, "failed", "RunPod endpoint ID is not a valid routing hostname label.", 0)
 	}
 	if target.State == "ready" && target.Effective != nil {
 		if !runPodMatchesSpec(endpoint, *target.Effective) {

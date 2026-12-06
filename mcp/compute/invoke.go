@@ -32,7 +32,7 @@ func parseInvoke(app *sdk.AppCtx, args map[string]any) (invokeRequest, string, i
 	if !ok || input == nil || !targetNamePattern.MatchString(req.Target) {
 		return req, "", 0, errors.New("invoke requires a target name and an input object")
 	}
-	for _, key := range []string{"command", "cwd", "env", "host_id", "pool", "endpoint_id", "connection_id", "executor", "provider", "url", "path", "credential_ref", "instances_install_id", "instance_id", "target_port", "webhook", "policy", "s3Config"} {
+	for _, key := range []string{"command", "cwd", "env", "host_id", "pool", "endpoint_id", "endpointId", "connection_id", "executor", "provider", "operation", "url", "path", "credential_ref", "instances_install_id", "instance_id", "target_port", "webhook", "policy", "s3Config"} {
 		if _, present := args[key]; present {
 			return req, "", 0, fmt.Errorf("%s is unavailable for invoke jobs", key)
 		}
