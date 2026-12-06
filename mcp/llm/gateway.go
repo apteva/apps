@@ -110,7 +110,7 @@ func resolveAttempts(db *sql.DB, projectID, model string, policies []*Policy, ma
 				}
 				continue
 			}
-			attempts = append(attempts, providerAttempt{Provider: p, Model: m})
+			attempts = append(attempts, providerAttempt{Provider: p, Model: m, WorkerModel: route.WorkerModel})
 		}
 		if len(attempts) == 0 {
 			if firstErr == nil {
@@ -161,8 +161,18 @@ func (a *App) admit(reqCtx context.Context, ctx *sdk.AppCtx, ident *TokenIdentit
 		}
 		return nil, err
 	}
+	attempts, err = eligibleComputeRoutes(db, ident.ProjectID, req, public, attempts)
+	if err != nil {
+		return nil, err
+	}
 	adm.public, adm.attempts = public, attempts
 	primary := attempts[0]
+	if primary.Provider == "compute" && requestedOutput == 0 {
+		requestedOutput = int64Arg(req.Body, "max_completion_tokens")
+		if err := policiesAllowRoute(policies, primary.Provider, primary.Model, requestedOutput, public != nil); err != nil {
+			return nil, err
+		}
+	}
 	if req.CheckModality {
 		if err := ensureModelSupportsRequest(db, ident.ProjectID, primary.Provider, primary.Model, req.Body); err != nil {
 			_ = dbAudit(db, ident, "request.denied", primary.Provider, primary.Model, "denied", err.Error(), map[string]any{"input_modality": "image"})
@@ -319,11 +329,17 @@ func (adm *gatewayAdmission) run(body map[string]any, call attemptFunc) (*chatRe
 				continue
 			}
 		}
-		cfg, err := providerConfigFor(ctx, ident.ProjectID, attempt.Provider)
+		var cfg *ProviderConfig
+		var err error
+		if attempt.Provider == "compute" {
+			cfg = &ProviderConfig{Provider: "compute"}
+		} else {
+			cfg, err = providerConfigFor(ctx, ident.ProjectID, attempt.Provider)
+		}
 		var callResult *chatResult
 		if err == nil {
 			key := ""
-			if cfg.Provider != "openai-codex" {
+			if cfg.Provider != "openai-codex" && cfg.Provider != "compute" {
 				key, err = resolveProviderKey(ctx, cfg)
 			}
 			if err == nil {
@@ -347,13 +363,16 @@ func (adm *gatewayAdmission) run(body map[string]any, call attemptFunc) (*chatRe
 			return result, used, nil
 		}
 		lastErr = err
+		if errors.Is(err, errComputePending) {
+			return nil, used, err
+		}
 		if adm.streamStarted {
 			adm.attemptDetails = append(adm.attemptDetails, map[string]any{"provider": attempt.Provider, "model": attempt.Model, "status": "interrupted", "error": err.Error()})
 			return callResult, used, err
 		}
 		adm.failedAttempts++
 		adm.attemptDetails = append(adm.attemptDetails, map[string]any{"provider": attempt.Provider, "model": attempt.Model, "status": "failed", "error": err.Error()})
-		retryable := isRetryableProviderError(err)
+		retryable := isRetryableProviderError(err) && !errors.Is(err, errComputeExecuted)
 		ctx.EmitWithProject("llm.provider.failed", ident.ProjectID, map[string]any{
 			"request_id": adm.req.RequestID, "provider": attempt.Provider, "model": attempt.Model,
 			"subject_type": ident.SubjectType, "subject_id": ident.SubjectID, "endpoint": adm.req.Endpoint,
@@ -445,6 +464,7 @@ func (adm *gatewayAdmission) complete(used providerAttempt, result *chatResult, 
 		return nil, err
 	}
 	adm.rate.Settle(ev.RequestTokens + ev.ResponseTokens)
+	adm.app.computeRates.Delete(ev.ID)
 	if asyncSettlement && ev.AdmissionJSON != "{}" && ev.AdmissionJSON != "" {
 		if outboxID := outboxIDForUsage(db, ev.ID); outboxID > 0 {
 			go func() { _, _ = deliverOutbox(ctx, outboxID) }()
@@ -638,6 +658,9 @@ func finishUsageReservationFull(db *sql.DB, id int64, f finishArgs) (*UsageEvent
 		return nil, err
 	}
 	if err := enqueueSettlement(tx, ev, f.Partial); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM compute_requests WHERE usage_id=?`, id); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

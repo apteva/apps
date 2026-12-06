@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: llm
 display_name: LLM Gateway
-version: 0.6.5
+version: 0.7.0
 description: |
   Managed AI API access for Apteva-hosted apps and agents. Provides an
   OpenAI-compatible tenant-safe gateway that routes text, image, audio, and
@@ -18,7 +18,7 @@ icon_style: monochrome
 tags: [llm, ai, gateway, openai-compatible, multimodal, vision, audio, streaming, usage]
 
 scopes: [project, global]
-min_apteva_version: "0.11.0"
+min_apteva_version: "0.100.13"
 
 requires:
   # Admission hooks name their billing app at runtime (token or policy
@@ -31,6 +31,12 @@ requires:
     - platform.connections.execute
     - platform.apps.call
   integrations:
+    - role: compute
+      kind: app
+      compatible_app_names: [compute]
+      required: false
+      label: Compute model workers
+      hint: Bind Compute to serve public text models through configured invocation targets.
     - role: anthropic_provider
       kind: integration
       compatible_slugs: [anthropic-api]
@@ -151,10 +157,11 @@ provides:
       description: A settlement has failed repeatedly and is now retried hourly. Carries the admission ref, app, and last error.
 
 runtime:
+  activation_strategy: exclusive
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: llm/v0.7.0
     entry: mcp/llm
   port: 8080
   health_check: /health

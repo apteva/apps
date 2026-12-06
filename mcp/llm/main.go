@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
@@ -28,7 +29,8 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: llm
 display_name: LLM Gateway
-version: 0.6.5
+version: 0.7.0
+min_apteva_version: "0.100.13"
 description: Generic OpenAI-compatible text, image, audio, and embedding access with streaming, per-minute limits, admission hooks, and provider-cost metering for Apteva-hosted apps and agents.
 author: Apteva
 icon: /ui/icon.svg
@@ -45,6 +47,12 @@ requires:
     - platform.connections.execute
     - platform.apps.call
   integrations:
+    - role: compute
+      kind: app
+      compatible_app_names: [compute]
+      required: false
+      label: Compute model workers
+      hint: Bind Compute to serve public text models through configured invocation targets.
     - role: anthropic_provider
       kind: integration
       compatible_slugs: [anthropic-api]
@@ -154,10 +162,11 @@ provides:
     - name: llm.settlement.stuck
       description: A settlement has failed repeatedly and is now retried hourly. Carries the admission ref, app, and last error.
 runtime:
+  activation_strategy: exclusive
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: llm/v0.7.0
     entry: mcp/llm
   port: 8080
   health_check: /health
@@ -196,11 +205,13 @@ const (
 	imageTokenEstimate   = 1024
 )
 
-const appVersion = "0.6.5"
+const appVersion = "0.7.0"
 
 type App struct {
-	httpClient *http.Client
-	limiter    *rateLimiter
+	computeActive sync.Map
+	computeRates  sync.Map
+	httpClient    *http.Client
+	limiter       *rateLimiter
 }
 
 var globalCtx *sdk.AppCtx
@@ -452,6 +463,7 @@ func (a *App) Workers() []sdk.Worker {
 		return nil
 	}
 	return []sdk.Worker{
+		{Name: "compute-recovery", Schedule: "@every 10s", Run: a.recoverCompute},
 		{Name: "model-sync-initial", Run: run},
 		{Name: "model-sync-refresh", Schedule: "@every 6h", Run: run},
 		{Name: "gateway-maintenance", Schedule: "@every 24h", Run: func(_ context.Context, app *sdk.AppCtx) error {
@@ -608,7 +620,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		}, nil), Handler: a.toolPublicModelsList},
 		{Name: "llm_public_models_upsert", Description: "Create or update a public model name, such as text-fast, that routes to provider models in order.", InputSchema: schemaObject(map[string]any{
 			"project_id": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"},
-			"routes":           map[string]any{"type": "array", "description": "Ordered [{provider, model}] routes; later routes are fallbacks."},
+			"routes":           map[string]any{"type": "array", "description": "Ordered provider/model routes. For compute, model is the configured target and worker_model optionally selects the native model."},
 			"enabled":          map[string]any{"type": "boolean"},
 			"context_window":   map[string]any{"type": "integer", "description": "Tokens callers may send, shown in /v1/models. 0 or omitted: the smallest context window of the routes' catalog entries."},
 			"input_modalities": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Input types shown in /v1/models, e.g. [\"text\", \"image\"]. Omitted: what every route's catalog entry accepts."},
@@ -770,8 +782,9 @@ type TokenRecord struct {
 }
 
 type FallbackRoute struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model"`
+	WorkerModel string `json:"worker_model,omitempty"`
+	Provider    string `json:"provider"`
+	Model       string `json:"model"`
 }
 
 type FallbackPolicy struct {
@@ -1303,8 +1316,9 @@ func (a *App) executeChat(ctx *sdk.AppCtx, ident *TokenIdentity, body map[string
 }
 
 type providerAttempt struct {
-	Provider string
-	Model    string
+	WorkerModel string
+	Provider    string
+	Model       string
 }
 
 func (a *App) executeChatContext(reqCtx context.Context, ctx *sdk.AppCtx, ident *TokenIdentity, body map[string]any) (*chatResult, error) {
@@ -1313,7 +1327,11 @@ func (a *App) executeChatContext(reqCtx context.Context, ctx *sdk.AppCtx, ident 
 	if err != nil {
 		return nil, err
 	}
+	defer a.computeActive.Delete(adm.reservation.ID)
 	result, used, callErr := adm.run(body, func(attempt providerAttempt, cfg *ProviderConfig, key string, attemptBody map[string]any) (*chatResult, error) {
+		if attempt.Provider == "compute" {
+			return adm.invokeCompute(reqCtx, attempt, attemptBody)
+		}
 		var res *chatResult
 		var err error
 		if cfg.Provider == "openai-codex" {
@@ -1326,6 +1344,9 @@ func (a *App) executeChatContext(reqCtx context.Context, ctx *sdk.AppCtx, ident 
 		}
 		return res, err
 	})
+	if errors.Is(callErr, errComputePending) {
+		return nil, adm.clientError(callErr)
+	}
 	if _, err := adm.complete(used, result, callErr); err != nil {
 		return nil, err
 	}

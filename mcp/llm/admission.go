@@ -465,7 +465,7 @@ func truncate(s string, n int) string {
 // (for example after a crash) and queues their settlement, so a billing app
 // does not hold credit forever.
 func sweepStaleReservations(db *sql.DB) (int, error) {
-	rows, err := db.Query(`SELECT id FROM usage_events WHERE status='reserved' AND created_at < datetime('now', ?)`,
+	rows, err := db.Query(`SELECT id FROM usage_events WHERE status='reserved' AND NOT EXISTS (SELECT 1 FROM compute_requests WHERE usage_id=usage_events.id) AND created_at < datetime('now', ?)`,
 		fmt.Sprintf("-%d seconds", int(staleReservationAge.Seconds())))
 	if err != nil {
 		return 0, err
@@ -488,7 +488,7 @@ func sweepStaleReservations(db *sql.DB) (int, error) {
 		}
 		res, err := tx.Exec(`UPDATE usage_events SET status='failed', response_tokens=0, total_tokens=request_tokens,
 			usage_details_json=json_set(CASE WHEN json_valid(usage_details_json) THEN usage_details_json ELSE '{}' END, '$.abandoned', json('true'))
-			WHERE id=? AND status='reserved'`, id)
+			WHERE id=? AND status='reserved' AND NOT EXISTS (SELECT 1 FROM compute_requests WHERE usage_id=usage_events.id)`, id)
 		if err != nil {
 			tx.Rollback()
 			return swept, err

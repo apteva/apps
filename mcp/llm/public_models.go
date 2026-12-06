@@ -59,7 +59,15 @@ func dbPublicModelUpsert(db *sql.DB, projectID string, args map[string]any) (*Pu
 		if model == "" || provider == "" {
 			return nil, fmt.Errorf("route %d needs a provider or a provider-prefixed model", i+1)
 		}
-		routes[i] = FallbackRoute{Provider: provider, Model: gatewayModelID(provider, model)}
+		workerModel := strings.TrimSpace(routes[i].WorkerModel)
+		if provider == "compute" {
+			if !computeTargetName.MatchString(upstreamModel(provider, model)) {
+				return nil, errors.New("invalid Compute target name")
+			}
+		} else if workerModel != "" {
+			return nil, errors.New("worker_model requires a Compute route")
+		}
+		routes[i] = FallbackRoute{Provider: provider, Model: gatewayModelID(provider, model), WorkerModel: workerModel}
 	}
 	enabled := true
 	if _, ok := args["enabled"]; ok {
