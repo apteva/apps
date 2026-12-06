@@ -158,6 +158,8 @@ interface AuditLog {
 type Tab = "test" | "providers" | "rates" | "policy" | "tokens" | "usage" | "audit";
 
 const API = "/api/apps/llm";
+const gatewayModels = ":gateway";
+interface PublicModel { name: string; enabled: boolean; input_modalities?: string[] }
 const knownProviders = ["openai", "anthropic", "openai-codex", "opencode-go", "fireworks", "openrouter", "minimax", "z-ai", "moonshot-ai"];
 const providerBaseURLs: Record<string, string> = {
   openai: "https://api.openai.com/v1",
@@ -192,7 +194,7 @@ const defaultRate: ProviderRate = {
   source: "manual",
 };
 
-export default function LLMPanel({ projectId }: NativePanelProps) {
+export default function LLMPanel({ projectId, installId }: NativePanelProps) {
   const [tab, setTab] = useState<Tab>("test");
   const [providers, setProviders] = useState<ProviderConfig[]>([]);
   const [models, setModels] = useState<ProviderModel[]>([]);
@@ -217,7 +219,9 @@ export default function LLMPanel({ projectId }: NativePanelProps) {
   const [tokenLifetimeDays, setTokenLifetimeDays] = useState(30);
   const [includeRevoked, setIncludeRevoked] = useState(false);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [publicModels, setPublicModels] = useState<PublicModel[]>([]);
   const [selectedProvider, setSelectedProvider] = useState("");
+  const usingGateway = selectedProvider === gatewayModels;
   const [modelId, setModelId] = useState("");
   const [customModel, setCustomModel] = useState(false);
   const [prompt, setPrompt] = useState("Reply with one short sentence confirming the gateway works.");
@@ -232,7 +236,7 @@ export default function LLMPanel({ projectId }: NativePanelProps) {
 
   const api = useCallback(async <T,>(path: string, init?: RequestInit): Promise<T> => {
     const sep = path.includes("?") ? "&" : "?";
-    const res = await fetch(`${API}${path}${sep}project_id=${encodeURIComponent(projectId)}`, {
+    const res = await fetch(`${API}${path}${sep}${installId ? `install_id=${installId}&` : ""}project_id=${encodeURIComponent(projectId)}`, {
       credentials: "include",
       headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
       ...init,
@@ -244,25 +248,30 @@ export default function LLMPanel({ projectId }: NativePanelProps) {
     }
     if (!res.ok) throw new Error(data?.error?.message || data?.error || res.statusText);
     return data as T;
-  }, [projectId]);
+  }, [installId, projectId]);
 
   const loadCore = useCallback(async () => {
     setStatus("");
     try {
-      const [providerData, modelData, rateData, policyData, usageData] = await Promise.all([
+      const [providerData, modelData, rateData, policyData, usageData, gatewayData] = await Promise.all([
         api<{ providers: ProviderConfig[] }>("/providers"),
         api<{ models: ProviderModel[] }>("/models"),
         api<{ provider_rates: ProviderRate[] }>("/provider-rates"),
         api<{ policy: Policy }>("/policy"),
         api<UsageSummary>("/usage"),
+        api<{ public_models: PublicModel[] }>("/public-models"),
       ]);
       const nextProviders = providerData.providers || [];
       setProviders(nextProviders);
       setModels(modelData.models || []);
       setProviderRates(rateData.provider_rates || []);
-      setSelectedProvider((current) => nextProviders.some((p) => p.enabled && p.provider === current)
-        ? current
-        : nextProviders.find((p) => p.enabled)?.provider || "");
+      const aliases = (gatewayData.public_models || []).filter((model) => model.enabled);
+      setPublicModels(aliases);
+      setSelectedProvider((current) => {
+        if (current === gatewayModels && aliases.length) return current;
+        if (nextProviders.some((p) => p.enabled && p.provider === current)) return current;
+        return aliases.length ? gatewayModels : nextProviders.find((p) => p.enabled)?.provider || "";
+      });
       if (policyScope === "project") setPolicy(normalizePolicy(policyData.policy, projectId));
       setUsage(usageData);
     } catch (error) {
@@ -304,10 +313,12 @@ export default function LLMPanel({ projectId }: NativePanelProps) {
   }, [loadAudit, loadRates, loadTokens, loadUsage, tab]);
 
   const activeProviders = useMemo(() => providers.filter((provider) => provider.enabled), [providers]);
-  const modelSuggestions = useMemo(() => models
+  const modelSuggestions = useMemo(() => usingGateway
+    ? publicModels.map((model) => ({ id: model.name, label: model.name }))
+    : models
     .filter((model) => model.provider === selectedProvider && model.status === "active")
-    .map((model) => ({ id: model.model_id, label: model.display_name || model.model_id })), [models, selectedProvider]);
-  const selectedModel = useMemo(() => models.find((model) => model.provider === selectedProvider && model.model_id === modelId && model.status === "active"), [modelId, models, selectedProvider]);
+    .map((model) => ({ id: model.model_id, label: model.display_name || model.model_id })), [models, selectedProvider, publicModels, usingGateway]);
+  const selectedModel = useMemo(() => usingGateway ? publicModels.find((model) => model.name === modelId) : models.find((model) => model.provider === selectedProvider && model.model_id === modelId && model.status === "active"), [modelId, models, selectedProvider, publicModels, usingGateway]);
   const selectedModalities = selectedModel?.input_modalities || [];
   const imageUnsupported = !!testImage && selectedModalities.length > 0 && !selectedModalities.some(isImageModality);
 
@@ -366,7 +377,7 @@ export default function LLMPanel({ projectId }: NativePanelProps) {
     const data = await api<any>("/test/chat", {
       method: "POST",
       body: JSON.stringify({
-        model: modelForRequest(selectedProvider, modelId),
+        model: usingGateway ? modelId : modelForRequest(selectedProvider, modelId),
         messages: [{ role: "user", content }],
         max_tokens: maxTokens,
       }),
@@ -495,8 +506,9 @@ export default function LLMPanel({ projectId }: NativePanelProps) {
         <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[minmax(360px,500px)_1fr]">
           <main className="overflow-auto p-4 xl:border-r border-border space-y-3">
             <Field label="Provider">
-              <select value={selectedProvider} onChange={(event) => { setSelectedProvider(event.target.value); setCustomModel(false); }} disabled={activeProviders.length === 0} className={controlClass}>
-                {activeProviders.length === 0 && <option value="">No enabled providers</option>}
+              <select value={selectedProvider} onChange={(event) => { setSelectedProvider(event.target.value); setCustomModel(false); }} disabled={!publicModels.length && !activeProviders.length} className={controlClass}>
+                {publicModels.length > 0 && <option value={gatewayModels}>Gateway models</option>}
+                {!publicModels.length && activeProviders.length === 0 && <option value="">No enabled providers</option>}
                 {activeProviders.map((provider) => <option key={provider.provider} value={provider.provider}>{provider.provider}{provider.source === "bound_integration" ? " (integration)" : ""}</option>)}
               </select>
             </Field>
@@ -506,7 +518,7 @@ export default function LLMPanel({ projectId }: NativePanelProps) {
                   <select value={modelId} onChange={(event) => setModelId(event.target.value)} className={controlClass}>
                     {modelSuggestions.map((model) => <option key={model.id} value={model.id}>{model.label === model.id ? model.id : `${model.label} (${model.id})`}</option>)}
                   </select>
-                  <button type="button" onClick={() => { setCustomModel(true); setModelId(""); }} className={secondaryButton}>Custom</button>
+                  {!usingGateway && <button type="button" onClick={() => { setCustomModel(true); setModelId(""); }} className={secondaryButton}>Custom</button>}
                 </div>
               ) : (
                 <div className="flex gap-2">
@@ -515,10 +527,10 @@ export default function LLMPanel({ projectId }: NativePanelProps) {
                 </div>
               )}
             </Field>
-            <div className="flex items-center gap-2 min-w-0">
+            {!usingGateway && <div className="flex items-center gap-2 min-w-0">
               <button type="button" onClick={() => void syncModels()} disabled={!!busy || !selectedProvider} className={secondaryButton}>{busy === "sync" ? "Syncing..." : "Sync models"}</button>
               <span className="text-xs text-text-dim truncate">{selectedProvider === "z-ai" ? "Z.ai model IDs are entered manually." : "Models also refresh automatically."}</span>
-            </div>
+            </div>}
             <Field label="Prompt">
               <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} className={`${controlClass} min-h-[180px] resize-y`} />
             </Field>
@@ -583,7 +595,7 @@ export default function LLMPanel({ projectId }: NativePanelProps) {
         <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[360px_1fr]">
           <aside className="border-b lg:border-b-0 lg:border-r border-border overflow-auto max-h-72 lg:max-h-none">
             <div className="p-2 border-b border-border flex gap-2">
-              <button type="button" onClick={() => setRateDraft({ ...defaultRate, project_id: projectId, provider: selectedProvider })} className={`${secondaryButton} flex-1`}>New override</button>
+              <button type="button" onClick={() => setRateDraft({ ...defaultRate, project_id: projectId, provider: usingGateway ? "" : selectedProvider })} className={`${secondaryButton} flex-1`}>New override</button>
               <button type="button" onClick={refreshRates} disabled={!!busy} className={secondaryButton}>{busy === "rate-refresh" ? "Refreshing..." : "Refresh"}</button>
             </div>
             {providerRates.length === 0 && <div className="p-4 text-sm text-text-dim">No provider rates available.</div>}
