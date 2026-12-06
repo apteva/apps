@@ -5,7 +5,7 @@ go 1.25.1
 require (
 	github.com/apteva/app-sdk v0.128.0
 	github.com/apteva/apps/mcp/database/enginehost v0.0.0
-	github.com/apteva/db v0.2.0-alpha.26.0.20261206163555-2878447b410c
+	github.com/apteva/db v0.2.0-alpha.27
 	gopkg.in/yaml.v3 v3.0.1
 )
 
