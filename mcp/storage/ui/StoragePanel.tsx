@@ -171,6 +171,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const setSelected = (f: FileRow | null) => setSelectedId(f ? String(f.id) : null);
   const [showTransfers, setShowTransfers] = useState(false);
+  const [bulkMode, setBulkMode] = useState(false);
   const [checked, setChecked] = useState(() => new Map<string, string>());
   const [bulkAction, setBulkAction] = useState<BulkAction["action"] | null>(null);
   const [bulkPending, setBulkPending] = useState(false);
@@ -202,6 +203,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
   const page = listing?.key === listingScope ? listing.page : undefined;
   const folders = page?.folders ?? [];
   const files = page?.files ?? [];
+  const showBulkChecks = bulkMode && files.length > 0;
   const pageChecked = files.filter((file) => checked.has(String(file.id))).length;
   const wholePageChecked = files.length > 0 && pageChecked === files.length;
   const selected = files.find(f => String(f.id) === selectedId) || null;
@@ -259,7 +261,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
 
   useEffect(() => {
     if (allCheckbox.current) allCheckbox.current.indeterminate = pageChecked > 0 && !wholePageChecked;
-  }, [pageChecked, wholePageChecked]);
+  }, [pageChecked, wholePageChecked, showBulkChecks]);
 
   function scheduleRefresh() {
     if (refreshTimer.current) return;
@@ -284,10 +286,17 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
   function navigate(nextFolder: string, nextOffset: number, nextLimit = limit, nextSort = sort) {
     setSelected(null);
     if (nextFolder !== folder) {
+      setBulkMode(false);
       setChecked(new Map());
       setBulkFeedback(undefined);
     }
     setPosition({ folder: nextFolder, offset: nextOffset, limit: nextLimit, sort: nextSort });
+  }
+
+  function toggleBulkMode() {
+    if (bulkMode) setChecked(new Map());
+    else setSelected(null);
+    setBulkMode(!bulkMode);
   }
 
   function checkFiles(nextFiles: FileRow[], value: boolean) {
@@ -553,6 +562,10 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
             disabled={!newFolder.trim()}
             className="px-2 py-1 text-sm border border-border rounded hover:bg-bg-input disabled:opacity-50"
           >+ Folder</button>
+          {(bulkMode || (page?.total_files ?? 0) > 0) && (
+            <button type="button" className={`${pageButton} text-sm ${bulkMode ? "border-accent text-accent" : ""}`}
+              onClick={toggleBulkMode}>{bulkMode ? "Done selecting" : "Select files"}</button>
+          )}
           <button
             type="button"
             onClick={() => setShowTransfers(true)}
@@ -561,7 +574,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
         </div>
       </div>
 
-      {checked.size > 0 && (
+      {bulkMode && checked.size > 0 && (
         <div className="storage-bulk-toolbar rounded border border-border bg-bg-card px-3 py-2 text-xs" role="group" aria-label="Bulk file actions">
           <strong role="status">{checked.size.toLocaleString()} selected</strong>
           <button type="button" className={pageButton} onClick={() => setBulkAction("move")}>Move</button>
@@ -597,11 +610,11 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
           <table className="storage-table w-full table-fixed text-sm">
             <thead className="bg-bg-card text-xs text-text-dim">
               <tr>
-                <th scope="col" className="storage-check-cell">
+                {showBulkChecks && <th scope="col" className="storage-check-cell">
                   <input ref={allCheckbox} type="checkbox" aria-label="Select all files on this page"
-                    checked={wholePageChecked} disabled={files.length === 0 || bulkPending}
+                    checked={wholePageChecked} disabled={bulkPending}
                     onChange={(event) => checkFiles(files, event.currentTarget.checked)} />
-                </th>
+                </th>}
                 <th scope="col" aria-sort={sort === "name_asc" ? "ascending" : "descending"} className="px-3 py-2 text-left font-medium">
                   <button type="button" onClick={() => navigate(folder, 0, limit, sort === "name_asc" ? "name_desc" : "name_asc")}>
                     Name <span aria-hidden="true">{sort === "name_asc" ? "↑" : "↓"}</span>
@@ -616,7 +629,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
             <tbody>
               {folders.map((f) => (
                 <tr key={`folder-${f.path}`} className="border-t border-border hover:bg-bg-input/30">
-                  <td className="storage-check-cell" />
+                  {showBulkChecks && <td className="storage-check-cell" />}
                   <td className="px-3 py-1.5">
                     <button
                       type="button"
@@ -642,18 +655,19 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
               {files.map((f) => {
                 const isSel = selected?.id === f.id;
                 const isChecked = checked.has(String(f.id));
+                const activate = () => bulkMode ? checkFiles([f], !isChecked) : setSelected(f);
                 return (
                   <tr
                     key={f.id}
-                    onClick={() => setSelected(f)}
+                    onClick={activate}
                     className={`cursor-pointer border-t border-border ${isSel || isChecked ? "bg-accent/10" : "hover:bg-bg-input/30"}`}
                   >
-                    <td className="storage-check-cell" onClick={(event) => event.stopPropagation()}>
+                    {showBulkChecks && <td className="storage-check-cell" onClick={(event) => event.stopPropagation()}>
                       <input type="checkbox" aria-label={`Select ${f.name}`} checked={isChecked} disabled={bulkPending}
                         onChange={(event) => checkFiles([f], event.currentTarget.checked)} />
-                    </td>
+                    </td>}
                     <td className="px-3 py-1.5">
-                      <button type="button" aria-pressed={isSel} onClick={(event) => { event.stopPropagation(); setSelected(f); }}
+                      <button type="button" aria-pressed={bulkMode ? isChecked : isSel} onClick={(event) => { event.stopPropagation(); activate(); }}
                         className="flex w-full items-center gap-2 text-left text-text">
                         <FileTile key={`${f.id}:${f.revision}`} kind={fileTileKind(f)} src={f.has_thumbnail ? thumbnailURL(f) : undefined} />
                         <span className="truncate" title={f.name}>{f.name}</span>

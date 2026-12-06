@@ -21,9 +21,10 @@ changing saved files or genuine unfinished uploads.
 ## Version 0.15.1
 
 - The dashboard can generate thumbnails for JPEGs up to 32 megapixels.
-- Select individual files or all files on the current page. Selection carries
-  across pages in the same folder. Move, change visibility, or delete the
-  selection together. Deletion requires confirmation, and files whose
+- Choose **Select files** to show checkboxes and select individual files or
+  all files on the current page. Selection carries across pages in the same
+  folder until you choose **Done selecting**. Move, change visibility, or
+  delete the selection together. Deletion requires confirmation, and files whose
   operation could not be confirmed stay selected for retry.
 
 ## Version 0.15.0

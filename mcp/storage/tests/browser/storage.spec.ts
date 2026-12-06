@@ -197,6 +197,9 @@ test('bulk selection spans pages, confirms deletion, and retains failed files', 
   return route.fulfill({json:browse(files.slice(offset, offset + limit), [], offset, files.length)});
  });
  await page.goto('/');
+ await expect(page.getByRole('button',{name:'Select files',exact:true})).toBeVisible();
+ await expect(page.locator('.storage-check-cell')).toHaveCount(0);
+ await page.getByRole('button',{name:'Select files',exact:true}).click();
  await page.getByRole('checkbox',{name:'Select all files on this page'}).check();
  await page.getByRole('button',{name:'Next',exact:true}).click();
  await page.getByRole('checkbox',{name:'Select Note 26.txt',exact:true}).check();
@@ -237,6 +240,15 @@ test('bulk selection spans pages, confirms deletion, and retains failed files', 
  await move.getByRole('button',{name:'Move files',exact:true}).click();
  await expect(page.getByText('2 files moved',{exact:true})).toBeVisible();
  expect(requests[3]).toMatchObject({ids:['27','28'],action:'move',folder:'/archive/'});
+
+ await page.getByRole('button',{name:'Note 29.txt',exact:true}).click();
+ await expect(page.getByText('1 selected',{exact:true})).toBeVisible();
+ await expect(page.getByRole('checkbox',{name:'Select Note 29.txt',exact:true})).toBeChecked();
+ await page.getByRole('button',{name:'Done selecting',exact:true}).click();
+ await expect(page.locator('.storage-check-cell')).toHaveCount(0);
+ await expect(page.getByRole('group',{name:'Bulk file actions'})).toHaveCount(0);
+ await page.getByRole('button',{name:'Note 29.txt',exact:true}).click();
+ await expect(page.getByRole('complementary',{name:'File details'})).toBeVisible();
 });
 
 test('card events use current file ID and every URL includes scope',async({page})=>{
