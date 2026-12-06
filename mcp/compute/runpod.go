@@ -178,11 +178,8 @@ func (a *App) advanceRunPod(app *sdk.AppCtx, id int64, submitClaim bool) error {
 		}
 		// The job may have finished before the cancellation request arrived.
 	}
-	out, code, err := a.callRunPod(app, job, "get_job_status", map[string]any{"jobId": job.upstreamID})
+	out, _, err := a.callRunPod(app, job, "get_job_status", map[string]any{"jobId": job.upstreamID})
 	if err != nil {
-		if code == 404 && job.failures >= 2 {
-			return finishRunPod(app, job, statusOutcomeUnknown, "RunPod no longer has a result for this job.", nil)
-		}
 		return deferRunPod(db, job, false)
 	}
 	if out.ID != "" && out.ID != job.upstreamID {
@@ -328,7 +325,7 @@ func deferRunPod(db *sql.DB, job invocation, healthy bool) error {
 		failures = 0
 		delay = 2 * time.Second
 	}
-	_, err := db.Exec(`UPDATE compute_invocations SET failures=?,next_check_ms=? WHERE job_id=?`, failures, time.Now().Add(delay).UnixMilli(), job.id)
+	_, err := db.Exec(`UPDATE compute_invocations SET failures=?,next_check_ms=? WHERE job_id=?`, failures, min(time.Now().Add(delay).UnixMilli(), job.expiry), job.id)
 	return err
 }
 
