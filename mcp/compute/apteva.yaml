@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: compute
 display_name: Compute
-version: 0.5.0
+version: 0.6.0
 description: >-
   Prioritized job queue for trusted Apteva apps. Shell jobs run in isolated
   local Containers workloads. Structured jobs invoke configured HTTP, Instances,
@@ -42,6 +42,15 @@ provides:
     - prefix: /jobs
     - prefix: /summary
   mcp_tools:
+    - name: compute_target_apply
+      description: Apply a managed execution target specification.
+      exposure: app_only
+    - name: compute_target_get
+      description: Read a managed target and its deployment state.
+      exposure: app_only
+    - name: compute_target_delete
+      description: Retire a managed target, drain its jobs and remove the owned endpoint.
+      exposure: app_only
     - name: compute_submit
       description: Queue a local shell job or invoke a configured execution target. Only bound apps can submit.
       exposure: app_only
@@ -80,6 +89,8 @@ provides:
       schedule: "@every 1s"
     - name: invocation-dispatcher
       schedule: "@every 1s"
+    - name: managed-targets
+      schedule: "@every 1s"
 
 runtime:
   kind: source
@@ -87,7 +98,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: compute/v0.5.0
+    ref: compute/v0.6.0
     entry: mcp/compute
   port: 8080
   health_check: /health
@@ -98,6 +109,10 @@ db:
   migrations: migrations/
 
 config_schema:
+  - name: managed_target_policy
+    type: text
+    label: Managed target policy
+    description: Optional project-keyed JSON policy for apps, bound RunPod connections, worker images, GPU pools, and provisioning limits.
   - name: targets
     type: text
     default: "[]"

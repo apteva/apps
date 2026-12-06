@@ -63,7 +63,7 @@ The queue timeout covers waiting in Compute and waiting for a RunPod worker. Mon
 
 #### RunPod direct chat
 
-For a load-balanced RunPod endpoint serving OpenAI-compatible chat completions, set `mode` to `direct`. Use an Apteva Server build with RunPod direct support and install the RunPod catalog entry that exposes `chat_completion` and bind the RunPod connection as usual. Queue-based targets may omit `mode` or set it to `queue`.
+For a load-balanced RunPod endpoint serving OpenAI-compatible chat completions, set `mode` to `direct`. Use an Apteva Server build that supports validated hostname templates, install the RunPod catalog entry that declares `hostname_param` for `chat_completion`, and bind the RunPod connection. Queue-based targets may omit `mode` or set it to `queue`.
 
 ```json
 [
@@ -124,3 +124,48 @@ Both worker executors send the caller's `input` as a JSON POST and expect a term
 For an optional bearer token, store the project-specific value in the secret **Worker credential references** setting, for example `{"project-id":{"inference-worker":"YOUR_TOKEN"}}`. The job stores the reference. Direct HTTP targets with credentials require HTTPS outside loopback. Compute follows no redirects.
 
 Compute can cancel a worker job before it sends the POST. After dispatch, HTTP workers have no cancellation operation. A lost response or a restart during an active POST may leave the job in `outcome_unknown`, with no automatic replay. HTTP 202 and 5xx responses also leave the result unconfirmed. Drain in-flight invocation jobs before downgrading to a Compute version that lacks their executor.
+
+## Managed RunPod targets
+
+Compute can provision a named RunPod Serverless queue endpoint from a digest-pinned worker image. Eligibility comes from the **Managed target policy** installation setting. Configure the approved apps, bounds, and destinations per project. For example:
+
+```json
+{
+  "project-id": {
+    "managers": ["media"],
+    "connections": [41],
+    "image_prefixes": ["example/worker@"],
+    "gpu_pools": ["AMPERE_16"],
+    "max_targets": 1,
+    "max_workers": 1
+  }
+}
+```
+
+The connection must be bound to Compute and allow Serverless reads and writes. The active RunPod catalog must provide v2 list, create, get, update, delete, and worker status operations. Queue operations continue to use RunPod's inference API.
+
+A bound manager calls `compute_target_apply` with a `spec` object:
+
+```json
+{
+  "spec": {
+    "name": "document-render",
+    "executor": "runpod",
+    "connection_id": 41,
+    "image": "example/worker@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "gpu_pool": "AMPERE_16",
+    "max_workers": 1,
+    "idle_timeout_s": 30,
+    "timeout_s": 120,
+    "allowed_apps": ["media"]
+  }
+}
+```
+
+The apply call returns the target identity, requested revision, and current state. Poll `compute_target_get` with `{"target":"document-render"}` until the target is ready. It reports the deployed revision, effective settings, and a timestamped worker observation. Status calls read the management API so they leave scaled-down workers dormant. Each managed endpoint uses zero minimum workers, one GPU per worker, and no attached persistent volumes. RunPod bills for startup, execution, and the wait before scale-down.
+
+Use the same target name in `compute_submit`. Compute snapshots the endpoint for each accepted job. Reapplying an equivalent specification returns the existing target. For a changed revision, Compute drains accepted jobs, updates the owned endpoint, and verifies the settings and worker rollout before accepting new jobs. If a create response is lost, Compute searches for the recorded deployment name and verifies the configuration before attaching it. An unresolved create stays visible for reconciliation.
+
+Call `compute_target_delete` with the target name to close admission and drain accepted jobs before deletion. Only the original managing app installation can mutate a managed target. Compute confirms deletion through a management read. Operator-configured targets continue to use their existing configuration.
+
+The optional `TestManagedRunPodLive` test uses a new database and a disposable endpoint with one maximum worker. It requires `COMPUTE_RUNPOD_LIVE=1`, a local Server at port 5280, and the environment variables `COMPUTE_RUNPOD_ADMIN_KEY_FILE`, `COMPUTE_RUNPOD_INSTALL_ID`, `COMPUTE_RUNPOD_CONNECTION_ID`, `COMPUTE_RUNPOD_PROJECT`, and `COMPUTE_RUNPOD_WORKER_IMAGE`. The image must be a queue worker that responds to a hello-world greeting. The test creates a billable workload and retires it after verification.
