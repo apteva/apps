@@ -131,7 +131,7 @@ func submitJob(ctx *sdk.AppCtx, project string, owner *sdk.Caller, args map[stri
 	err = db.QueryRow(`INSERT INTO compute_jobs (
 		project_id, owner_app, owner_install_id, owner_ref, idempotency_key, priority, resource_class,
 		executor, kind, command, cwd, env_json, timeout_s, queued_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'local', 'shell', ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'containers', 'shell', ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(project_id, owner_install_id, idempotency_key) WHERE idempotency_key != '' DO NOTHING
 		RETURNING id`, project, owner.AppName, owner.AppInstallID, ownerRef, key, parsePriority(args["priority"]),
 		class, command, cwd, string(encoded), timeout, now, now).Scan(&id)
@@ -188,7 +188,7 @@ func queryJobs(db *sql.DB, tail string, args ...any) ([]*ComputeJob, error) {
 func claimNextJob(db *sql.DB, limit int) (*ComputeJob, error) {
 	now := timestamp()
 	return scanJob(db.QueryRow(`UPDATE compute_jobs SET status='running', attempt=attempt+1, started_at=?, updated_at=?
-		WHERE id=(SELECT id FROM compute_jobs WHERE status='queued' ORDER BY priority, id LIMIT 1)
+		WHERE id=(SELECT id FROM compute_jobs WHERE status='queued' AND executor='containers' ORDER BY priority, id LIMIT 1)
 		AND (SELECT COUNT(*) FROM compute_jobs WHERE status IN ('running','cancelling')) < ?
 		RETURNING `+jobColumns+`, ''`, now, now, limit))
 }

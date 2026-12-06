@@ -14,7 +14,7 @@ icon: /ui/icon.svg
 icon_style: monochrome
 tags: [compute, queue, workloads, infrastructure]
 scopes: [project, global]
-min_apteva_version: "0.50.4"
+min_apteva_version: "0.94.1"
 
 requires:
   permissions: [db.write.app, platform.apps.call]
@@ -63,6 +63,8 @@ provides:
 
 runtime:
   kind: source
+  activation_strategy: exclusive
+  database_upgrade: requires_restore
   source:
     repo: github.com/apteva/apps
     ref: compute/v0.2.0
