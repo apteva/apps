@@ -191,25 +191,41 @@ func parseReadPages(raw any) ([]int, error) {
 }
 
 func readableImage(data []byte) (sdk.MCPContent, error) {
-	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	img, err := decodeBoundedImage(data)
 	if err != nil {
-		return sdk.MCPContent{}, fmt.Errorf("decode image: %w", err)
-	}
-	if config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > readMaxPixels {
-		return sdk.MCPContent{}, errors.New("image exceeds 20 million pixels")
-	}
-	img, _, err := image.Decode(bytes.NewReader(data))
-	if err != nil {
-		return sdk.MCPContent{}, fmt.Errorf("decode image: %w", err)
+		return sdk.MCPContent{}, err
 	}
 	return imageContent(img)
 }
 
+func decodeBoundedImage(data []byte) (image.Image, error) {
+	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("decode image: %w", err)
+	}
+	if config.Width <= 0 || config.Height <= 0 || config.Width > readMaxPixels/config.Height {
+		return nil, errors.New("image exceeds 20 million pixels")
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("decode image: %w", err)
+	}
+	return img, nil
+}
+
 func imageContent(img image.Image) (sdk.MCPContent, error) {
+	data, err := resizedJPEG(img, readImageEdge, 85)
+	if err != nil {
+		return sdk.MCPContent{}, err
+	}
+	return sdk.MCPContent{Type: "image", MIMEType: "image/jpeg", Data: base64.StdEncoding.EncodeToString(data)}, nil
+}
+
+func resizedJPEG(img image.Image, edge, quality int) ([]byte, error) {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	if w > readImageEdge || h > readImageEdge {
-		scale := float64(readImageEdge) / float64(max(w, h))
+	if w > edge || h > edge {
+		scale := float64(edge) / float64(max(w, h))
 		w, h = max(1, int(float64(w)*scale)), max(1, int(float64(h)*scale))
 	}
 	// Flatten transparency against white and normalize formats for all vision providers.
@@ -217,10 +233,10 @@ func imageContent(img image.Image) (sdk.MCPContent, error) {
 	draw.Draw(canvas, canvas.Bounds(), image.White, image.Point{}, draw.Src)
 	draw.CatmullRom.Scale(canvas, canvas.Bounds(), img, b, draw.Over, nil)
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: 85}); err != nil {
-		return sdk.MCPContent{}, err
+	if err := jpeg.Encode(&buf, canvas, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, err
 	}
-	return sdk.MCPContent{Type: "image", MIMEType: "image/jpeg", Data: base64.StdEncoding.EncodeToString(buf.Bytes())}, nil
+	return buf.Bytes(), nil
 }
 
 func isTextExtension(ext string) bool {

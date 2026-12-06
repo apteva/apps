@@ -44,7 +44,7 @@ const imports = {
   'react-dom/client': '/vendor/react-dom-client.mjs',
   '@apteva/ui-kit': '/vendor/ui-kit.mjs',
 };
-const html = `<div id="root"></div><script type="importmap">${JSON.stringify({ imports })}</script><script type="module" src="/test.js"></script>`;
+const html = `<style>html,body,#root{height:100%;margin:0}</style><div id="root"></div><script type="importmap">${JSON.stringify({ imports })}</script><script type="module" src="/test.js"></script>`;
 let goBackend=false;
 Bun.serve({
   port: 19180, hostname: '127.0.0.1', maxRequestBodySize:128*1024**2,
@@ -66,7 +66,7 @@ Bun.serve({
       if(path.endsWith('/uploads'))return Response.json(req.method==='GET'?{max_file_bytes:5*1024**3,max_pending_bytes:5*1024**3}:{upload_id:'STREAMREAL2G',mode:'s3_multipart',part_size:16*1024**2,max_parallel:4,max_parts:10000});
       if(path.includes('/parts/'))return Response.json({url:'http://127.0.0.1:19181/STREAMREAL2G/'+path.split('/').at(-1),headers:{}});
       if(path.endsWith('/complete'))return Response.json({file:{id:10,name:'real-2g.mp4',size_bytes:2*1024**3,folder:'/',content_type:'video/mp4',visibility:'private'}});
-      return Response.json(path.endsWith('/folders')?{folders:[]}:{files:[]});
+      return Response.json({folders:[],files:[],offset:0,total:0,total_files:0,total_folders:0});
     }
     // Serve exact release artifacts without rebuilding their TSX sources.
     if (['/api/apps/storage/ui/StoragePanel.mjs', '/api/apps/storage/ui/FileCard.mjs'].includes(path)) {

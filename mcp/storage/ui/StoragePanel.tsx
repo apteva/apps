@@ -4,7 +4,9 @@
 // theme via Tailwind tokens.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { uploadResumable, abortUploadServer } from "./uploadResumable";
+import { File, FileAudio, FileImage, FileVideo, Folder } from "lucide-react";
+import { formatSize, TransfersDialog, useTransfers } from "./Transfers";
+import { storageStyles } from "./storageStyles";
 
 // Inlined SDK app-event subscription. Panels are runtime-bundled
 // standalone .mjs files and each app is independently installable
@@ -101,6 +103,8 @@ interface FileRow {
   sha256: string;
   created_at: string;
   updated_at?: string;
+  has_thumbnail?: boolean;
+  revision?: number;
   // Canonical absolute URL minted by storage. Same shape regardless
   // of visibility — what differs is whether the request needs auth.
   // For visibility=public, anyone with this URL can fetch; for
@@ -118,27 +122,18 @@ interface FolderRow {
   size_bytes?: number;
 }
 
-interface FoldersResp { folders?: string[]; folder_details?: FolderRow[] }
-interface FilesResp { files?: FileRow[]; has_more?: boolean; next_offset?: number }
-interface RenameFolderResp { from: string; to: string; updated: number }
-
+interface BrowsePage {
+  folders: FolderRow[];
+  files: FileRow[];
+  offset: number;
+  total: number;
+  total_files: number;
+  total_folders: number;
+}
 const API = "/api/apps/storage";
-
-function formatSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} kB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
-
-function formatEta(seconds: number): string {
-  const rounded = Math.max(1, Math.ceil(seconds));
-  if (rounded < 60) return `~${rounded}s left`;
-  if (rounded < 3600) return `~${Math.floor(rounded / 60)}m ${rounded % 60}s left`;
-  const hours = Math.floor(rounded / 3600);
-  const minutes = Math.ceil((rounded % 3600) / 60);
-  return `~${hours}h${minutes > 0 ? ` ${minutes}m` : ""} left`;
-}
+type Sort = "name_asc" | "name_desc";
+const browseKey = (folder: string, offset: number, limit: number, sort: Sort) => JSON.stringify([folder, offset, limit, sort]);
+const pageButton = "rounded border border-border px-2.5 py-1 hover:bg-bg-input disabled:opacity-40";
 
 function formatDate(s?: string): string {
   if (!s) return "-";
@@ -152,66 +147,25 @@ function formatFolderCount(n?: number): string {
   return `${n} file${n === 1 ? "" : "s"}`;
 }
 
-function folderRows(resp: FoldersResp, parent: string): FolderRow[] {
-  if (resp.folder_details && resp.folder_details.length > 0) {
-    return resp.folder_details.map((f) => ({
-      ...f,
-      path: f.path || `${parent}${f.name}/`,
-    }));
-  }
-  return (resp.folders || []).map((name) => ({
-    name,
-    path: `${parent}${name}/`,
-  }));
-}
-
-// Per-file upload state surfaced as a progress strip above the table.
-// Mirrors the shape uploadResumable's onProgress hands us; status =
-// "uploading" until the resumable helper resolves, then "done" or
-// "error" so the strip can finish/auto-clear.
-interface UploadJob {
-  id: number;
-  name: string;
-  total: number;
-  loaded: number;
-  speedBps?: number;
-  etaSeconds?: number;
-  phase?: "checking" | "uploading" | "finalizing";
-  status: "uploading" | "done" | "error" | "cancelled";
-  error?: string;
-  // Set when the user clicks the row's Cancel button. The
-  // controller is fired on the in-flight upload; uploadResumable
-  // catches the AbortError and DELETEs server-side. We also keep
-  // the upload_id once the server hands one out, so a Cancel that
-  // races with the abort propagation can still clean up directly.
-  controller?: AbortController;
-  serverUploadId?: string;
-}
-
 export default function StoragePanel(props: NativePanelProps) { return <StoragePanelContent key={`${props.projectId}:${props.installId}`} {...props} />; }
 function StoragePanelContent({ projectId, installId }: NativePanelProps) {
-  const [folder, setFolder] = useState("/");
-  const [folders, setFolders] = useState<FolderRow[]>([]);
-  const [files, setFiles] = useState<FileRow[]>([]);
-  const [status, setStatus] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const busy = loading || uploading;
-  const [offset, setOffset] = useState(0);
-  const [hasMore, setHasMore] = useState(false);
+  const [{ folder, offset, limit, sort }, setPosition] = useState({ folder: "/", offset: 0, limit: 25, sort: "name_asc" as Sort });
+  const [listing, setListing] = useState<{ key: string; page: BrowsePage }>();
+  const [loadError, setLoadError] = useState<{ key: string; message: string }>();
+  const [loading, setLoading] = useState(true);
   const loadGeneration = useRef(0);
   const loadAbort = useRef<AbortController | null>(null);
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshPending = useRef(false);
+  const scroll = useRef<HTMLDivElement>(null);
   const [newFolder, setNewFolder] = useState("");
   const [renameFolder, setRenameFolder] = useState<string | null>(null);
   const [renameName, setRenameName] = useState("");
   const [renameError, setRenameError] = useState("");
   const [renameBusy, setRenameBusy] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const selected = files.find(f => String(f.id) === selectedId) || null;
   const setSelected = (f: FileRow | null) => setSelectedId(f ? String(f.id) : null);
-  const [uploads, setUploads] = useState<UploadJob[]>([]);
-  const uploadRef = useRef<HTMLInputElement | null>(null);
+  const [showTransfers, setShowTransfers] = useState(false);
 
   const withParams = useCallback((extra: Record<string, string>) => {
     const u = new URLSearchParams({ project_id: projectId, install_id: String(installId), ...extra });
@@ -232,178 +186,86 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
     return res.json();
   }, [withParams]);
 
-  const listingScope = `${folder}:${offset}:${projectId}:${installId}`;
+  const listingScope = browseKey(folder, offset, limit, sort);
   const currentListingScope = useRef(listingScope); currentListingScope.current = listingScope;
-  const load = useCallback(async (background = false) => {
+  const page = listing?.key === listingScope ? listing.page : undefined;
+  const folders = page?.folders ?? [];
+  const files = page?.files ?? [];
+  const selected = files.find(f => String(f.id) === selectedId) || null;
+  const error = loadError?.key === listingScope ? loadError.message : "";
+  const load: (background?: boolean) => Promise<void> = useCallback(async (background = false) => {
     if (currentListingScope.current !== listingScope) return;
+    if (background && loadAbort.current) {
+      refreshPending.current = true;
+      return;
+    }
     const generation = ++loadGeneration.current;
     loadAbort.current?.abort();
-    const controller = new AbortController(); loadAbort.current = controller;
-    // Live updates keep the current listing interactive. Only foreground
-    // loads (navigation and actions) should dim/disable the controls.
-    if (!background) setLoading(true);
+    const controller = new AbortController();
+    loadAbort.current = controller;
+    if (!background) {
+      setLoading(true);
+      setLoadError(undefined);
+    }
     try {
-      const [foldersResp, filesResp] = await Promise.all([
-        api<FoldersResp>("GET", "/folders", { parent: folder }, undefined, controller.signal),
-        api<FilesResp>("GET", "/files", { folder, limit: "200", offset: String(offset) }, undefined, controller.signal),
-      ]);
-      if (generation !== loadGeneration.current) return;
-      const nextFolders = folderRows(foldersResp, folder);
-      setFolders(nextFolders); setFiles(filesResp.files || []); setHasMore(!!filesResp.has_more);
-      setStatus(`${(filesResp.files || []).length} files · ${nextFolders.length} folders`);
+      const result = await api<BrowsePage>("GET", "/browse", {
+        folder, limit: String(limit), offset: String(offset), sort,
+      }, undefined, controller.signal);
+      if (generation !== loadGeneration.current || currentListingScope.current !== listingScope) return;
+      setListing({ key: browseKey(folder, result.offset, limit, sort), page: result });
+      setLoadError(undefined);
+      if (result.offset !== offset) setPosition({ folder, offset: result.offset, limit, sort });
     } catch (e) {
-      if (generation === loadGeneration.current && !controller.signal.aborted) setStatus("Error: " + (e as Error).message);
-    } finally { if (generation === loadGeneration.current) setLoading(false); }
-  }, [folder, offset, api, listingScope]);
+      if (generation === loadGeneration.current && !controller.signal.aborted) {
+        setLoadError({ key: listingScope, message: (e as Error).message });
+      }
+    } finally {
+      if (generation === loadGeneration.current) {
+        loadAbort.current = null;
+        setLoading(false);
+        if (refreshPending.current) {
+          refreshPending.current = false;
+          void load(true);
+        }
+      }
+    }
+  }, [folder, offset, limit, sort, api, listingScope]);
 
-  useEffect(() => { setSelectedId(null); setFiles([]); setFolders([]); setFolder("/"); setOffset(0); }, [projectId, installId]);
-  useEffect(() => { setSelectedId(null); setOffset(0); }, [folder]);
-  useEffect(() => { void load(); return () => { loadGeneration.current++; loadAbort.current?.abort(); if (refreshTimer.current) clearTimeout(refreshTimer.current); }; }, [load]);
+  useEffect(() => {
+    void load();
+    if (scroll.current) scroll.current.scrollTop = 0;
+    return () => {
+      loadGeneration.current++;
+      loadAbort.current?.abort();
+      refreshPending.current = false;
+      if (refreshTimer.current) clearTimeout(refreshTimer.current);
+      refreshTimer.current = null;
+    };
+  }, [load]);
+
+  function scheduleRefresh() {
+    if (refreshTimer.current) return;
+    refreshTimer.current = setTimeout(() => {
+      refreshTimer.current = null;
+      void load(true);
+    }, 500);
+  }
+  const transfers = useTransfers(projectId, installId, scheduleRefresh);
+  const pendingTransfers = transfers.jobs.filter((job) => job.status === "queued" || job.status === "active").length;
+  const failedTransfers = transfers.jobs.filter((job) => job.status === "failed").length;
+
   useAppEvents("storage", projectId, ev => {
     if (ev.install_id && ev.install_id !== installId) return;
+    if (pendingTransfers && ev.topic === "file.added") return;
     if (["file.added", "file.deleted", "file.updated"].includes(ev.topic)) {
-      if (refreshTimer.current) clearTimeout(refreshTimer.current);
-      refreshTimer.current = setTimeout(() => { void load(true); }, 100);
+      scheduleRefresh();
     }
   });
 
-  const handleUpload = async (ev: React.ChangeEvent<HTMLInputElement>) => {
-    const fileList = Array.from(ev.target.files || []);
-    if (fileList.length === 0) return;
-    setUploading(true);
-    // Seed one job per selected file. Preserve insertion order — the
-    // strip renders top-to-bottom matching what the user picked.
-    const baseId = Date.now();
-    const initialJobs: UploadJob[] = fileList.map((f, i) => ({
-      id: baseId + i,
-      name: f.name,
-      total: f.size,
-      loaded: 0,
-      status: "uploading" as const,
-      controller: new AbortController(),
-    }));
-    setUploads((prev) => [...prev, ...initialJobs]);
-
-    const updateJob = (id: number, patch: Partial<UploadJob>) => {
-      setUploads((prev) =>
-        prev.map((j) => (j.id === id ? { ...j, ...patch } : j)),
-      );
-    };
-
-    try {
-      for (let i = 0; i < fileList.length; i++) {
-        const file = fileList[i];
-        const job = initialJobs[i];
-        let sampleAt = 0;
-        let sampleBytes = 0;
-        let smoothedSpeed = 0;
-        try {
-          await uploadResumable(file, {
-            folder,
-            projectId,
-            installId,
-            signal: job.controller!.signal,
-            onPhase: (phase) => {
-              if (phase === "uploading" && sampleAt === 0) {
-                sampleAt = performance.now();
-                sampleBytes = 0;
-                smoothedSpeed = 0;
-              }
-              updateJob(job.id, {
-                phase,
-                ...(phase === "uploading" ? { speedBps: undefined, etaSeconds: undefined } : {}),
-              });
-            },
-            onUploadIdAssigned: (sid) => {
-              job.serverUploadId = sid;
-              updateJob(job.id, { serverUploadId: sid });
-            },
-            onProgress: (bytes, total) => {
-              const now = performance.now();
-              if (sampleAt === 0) sampleAt = now;
-              const elapsedSeconds = (now - sampleAt) / 1000;
-              const byteDelta = bytes - sampleBytes;
-              const patch: Partial<UploadJob> = { loaded: bytes, total };
-              if (byteDelta > 0 && elapsedSeconds < 0.1 && sampleBytes === 0) {
-                // A resumed multipart upload reports previously completed bytes
-                // immediately. Treat that as a baseline, not fresh throughput.
-                sampleAt = now;
-                sampleBytes = bytes;
-              } else if (byteDelta > 0 && elapsedSeconds >= 0.1) {
-                const instantaneous = byteDelta / elapsedSeconds;
-                smoothedSpeed = smoothedSpeed === 0
-                  ? instantaneous
-                  : smoothedSpeed * 0.75 + instantaneous * 0.25;
-                sampleAt = now;
-                sampleBytes = bytes;
-                patch.speedBps = smoothedSpeed;
-                patch.etaSeconds = bytes < total
-                  ? Math.max(0, (total - bytes) / smoothedSpeed)
-                  : 0;
-              }
-              updateJob(job.id, patch);
-            },
-          });
-          updateJob(job.id, { loaded: file.size, etaSeconds: 0, status: "done" });
-        } catch (e) {
-          // Distinguish user-cancel from genuine failure — the
-          // strip styles them differently and a cancel is not a
-          // setStatus("Upload failed: ...") situation.
-          const isAbort =
-            (e as DOMException).name === "AbortError" ||
-            job.controller?.signal.aborted;
-          updateJob(job.id, {
-            status: isAbort ? "cancelled" : "error",
-            error: isAbort ? undefined : (e as Error).message,
-          });
-          if (isAbort) {
-            // Skip to the next file; cancelling one shouldn't kill
-            // the rest of a multi-file selection.
-            continue;
-          }
-          // The panel releases the File after this attempt; reclaim its
-          // session so selecting it again cannot exhaust the pending quota.
-          if (job.serverUploadId) await abortUploadServer(job.serverUploadId, { projectId, installId });
-          setStatus("Upload failed: " + (e as Error).message);
-          continue;
-        }
-      }
-    } catch (e) {
-      setStatus("Upload failed: " + (e as Error).message);
-    } finally {
-      ev.target.value = "";
-      setUploading(false);
-      load();
-      // Auto-clear terminal jobs that don't need user action.
-      // Errors and cancels stick around — user dismisses them.
-      window.setTimeout(() => {
-        setUploads((prev) => prev.filter((j) => j.status !== "done"));
-      }, 2500);
-    }
-  };
-
-  // cancelUpload — fired by the row's Cancel button. Aborts the
-  // fetch chain (uploadResumable's catch path issues DELETE), and
-  // for safety also fires DELETE directly if we already know the
-  // server upload_id (covers a race where the resumable helper has
-  // already returned before the abort propagated).
-  const cancelUpload = (jobId: number) => {
-    setUploads((prev) =>
-      prev.map((j) => {
-        if (j.id !== jobId) return j;
-        if (j.status !== "uploading") return j;
-        try { j.controller?.abort(); } catch {}
-        if (j.serverUploadId) {
-          abortUploadServer(j.serverUploadId, { projectId, installId }).catch(() => undefined);
-        }
-        return { ...j, status: "cancelled" };
-      }),
-    );
-  };
-
-  const dismissUpload = (id: number) => {
-    setUploads((prev) => prev.filter((j) => j.id !== id));
-  };
+  function navigate(nextFolder: string, nextOffset: number, nextLimit = limit, nextSort = sort) {
+    setSelected(null);
+    setPosition({ folder: nextFolder, offset: nextOffset, limit: nextLimit, sort: nextSort });
+  }
 
   const handleMakeFolder = async () => {
     const name = newFolder.trim();
@@ -457,8 +319,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
     setRenameBusy(true);
     setRenameError("");
     try {
-      const resp = await api<RenameFolderResp>("PATCH", "/folders", undefined, { from, to });
-      setStatus(`Renamed folder - ${resp.updated} file${resp.updated === 1 ? "" : "s"} moved`);
+      await api("PATCH", "/folders", undefined, { from, to });
       setRenameFolder(null);
       setRenameName("");
       load();
@@ -556,19 +417,33 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
   };
 
   const contentURL = (f: FileRow) => `${API}/files/${f.id}/content?${withParams({})}`;
+  const thumbnailURL = (f: FileRow) => `${API}/files/${f.id}/thumbnail?${withParams({ rev: String(f.revision ?? 0) })}`;
 
   const breadcrumbParts = folder.split("/").filter(Boolean);
 
   return (
-    <div className="h-full flex">
-    <div className="flex-1 flex flex-col p-6 gap-4 min-w-0">
+    <div className="storage-panel">
+    <style>{storageStyles}</style>
+    <div className="storage-browser flex min-h-0 min-w-0 flex-1 flex-col gap-3 p-3 sm:p-5"
+      onDragOver={(event) => {
+        if (event.dataTransfer.types.includes("Files")) {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "copy";
+        }
+      }}
+      onDrop={(event) => {
+        if (!event.dataTransfer.files.length) return;
+        event.preventDefault();
+        transfers.add(Array.from(event.dataTransfer.files), folder);
+        setShowTransfers(true);
+      }}>
       <div className="flex items-center justify-between gap-4 flex-wrap">
-        <nav className="flex items-center gap-1 text-sm">
+        <nav className="flex flex-wrap items-center gap-1 text-sm" aria-label="Current folder">
           <button
             type="button"
             className="text-accent hover:underline"
-            onClick={() => setFolder("/")}
-          >/</button>
+            onClick={() => navigate("/", 0)}
+          >Storage</button>
           {breadcrumbParts.map((part, i) => {
             const target = "/" + breadcrumbParts.slice(0, i + 1).join("/") + "/";
             const last = i === breadcrumbParts.length - 1;
@@ -576,95 +451,83 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
               <span key={target} className="flex items-center gap-1">
                 <span className="text-text-dim">/</span>
                 {last ? (
-                  <span className="text-text">{part}</span>
+                  <span className="text-text" aria-current="location">{part}</span>
                 ) : (
                   <button
                     type="button"
                     className="text-accent hover:underline"
-                    onClick={() => setFolder(target)}
+                    onClick={() => navigate(target, 0)}
                   >{part}</button>
                 )}
               </span>
             );
           })}
         </nav>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <input
             type="text"
             value={newFolder}
             onChange={(e) => setNewFolder(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") handleMakeFolder(); }}
             placeholder="new folder…"
-            className="bg-bg-input border border-border rounded px-2 py-1 text-sm w-40"
+            aria-label="New folder name"
+            className="bg-bg-input border border-border rounded px-2 py-1 text-sm w-36"
           />
           <button
             type="button"
             onClick={handleMakeFolder}
-            disabled={!newFolder.trim() || busy}
+            disabled={!newFolder.trim()}
             className="px-2 py-1 text-sm border border-border rounded hover:bg-bg-input disabled:opacity-50"
           >+ Folder</button>
           <button
             type="button"
-            onClick={() => uploadRef.current?.click()}
-            disabled={busy}
+            onClick={() => setShowTransfers(true)}
             className="px-3 py-1 text-sm border border-accent text-accent rounded hover:bg-accent hover:text-bg disabled:opacity-50"
-          >Upload</button>
-          <input
-            ref={uploadRef}
-            type="file"
-            multiple
-            onChange={handleUpload}
-            className="hidden"
-          />
+          >Upload files</button>
         </div>
       </div>
 
-      {uploads.length > 0 && (
-        <div className="flex flex-col gap-2 border border-border rounded p-3 bg-bg-input/30">
-          {uploads.map((job) => (
-            <UploadProgressRow
-              key={job.id}
-              job={job}
-              onDismiss={() => dismissUpload(job.id)}
-              onCancel={() => cancelUpload(job.id)}
-            />
-          ))}
-        </div>
-      )}
-
-      <div className="flex-1 overflow-auto border border-border rounded">
-        {folders.length === 0 && files.length === 0 ? (
+      {error && <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-red">
+        <span>Couldn’t load this folder. {error}</span>
+        <button type="button" className={pageButton} onClick={() => void load()}>Retry</button>
+      </div>}
+      <div ref={scroll} aria-busy={loading} className="storage-scroll min-h-0 flex-1 overflow-auto rounded border border-border">
+        {!page || page.total === 0 ? (
           <div className="py-12 px-6 text-center text-text-muted text-sm">
-            {busy ? "Loading…" : "Empty folder. Drop a file or create a sub-folder to get started."}
+            {page ? "Empty folder. Drop files here or create a folder." : error ? "" : "Loading…"}
           </div>
         ) : (
-          <table className="w-full text-sm">
-            <thead className="text-text-dim text-xs uppercase tracking-wide bg-bg-input/50">
+          <table className="storage-table w-full table-fixed text-sm">
+            <thead className="bg-bg-card text-xs text-text-dim">
               <tr>
-                <th className="text-left px-4 py-2 font-normal">Name</th>
-                <th className="text-left px-4 py-2 font-normal w-32 whitespace-nowrap">Size</th>
-                <th className="text-left px-4 py-2 font-normal w-44">Modified</th>
-                <th className="text-left px-4 py-2 font-normal w-24">Visibility</th>
-                <th className="text-right px-4 py-2 font-normal w-32">Actions</th>
+                <th scope="col" aria-sort={sort === "name_asc" ? "ascending" : "descending"} className="px-3 py-2 text-left font-medium">
+                  <button type="button" onClick={() => navigate(folder, 0, limit, sort === "name_asc" ? "name_desc" : "name_asc")}>
+                    Name <span aria-hidden="true">{sort === "name_asc" ? "↑" : "↓"}</span>
+                  </button>
+                </th>
+                <th scope="col" className="storage-size px-3 py-2 text-left font-medium">Size</th>
+                <th scope="col" className="storage-date px-3 py-2 text-left font-medium">Modified</th>
+                <th scope="col" className="storage-visibility px-3 py-2 text-left font-medium">Visibility</th>
+                <th scope="col" className="storage-actions px-3 py-2 text-right font-medium">Actions</th>
               </tr>
             </thead>
             <tbody>
               {folders.map((f) => (
                 <tr key={`folder-${f.path}`} className="border-t border-border hover:bg-bg-input/30">
-                  <td className="px-4 py-2">
+                  <td className="px-3 py-1.5">
                     <button
                       type="button"
-                      onClick={() => setFolder(f.path)}
-                      className="text-accent hover:underline flex items-center gap-1"
+                      onClick={() => navigate(f.path, 0)}
+                      className="flex w-full items-center gap-2 text-left text-accent hover:underline"
                     >
-                      <span aria-hidden>📁</span>
-                      <span>{f.name}</span>
+                      <FileTile kind="folder" />
+                      <span className="truncate" title={f.name}>{f.name}</span>
                     </button>
                   </td>
-                  <td className="px-4 py-2 text-text-dim whitespace-nowrap">{formatFolderCount(f.file_count)}</td>
-                  <td className="px-4 py-2 text-text-dim whitespace-nowrap">{formatDate(f.updated_at || f.created_at)}</td>
-                  <td className="px-4 py-2 text-text-dim">folder</td>
-                  <td className="px-4 py-2 text-right">
+                  <td className="storage-size px-3 py-1.5 text-text-dim">{formatFolderCount(f.file_count)}</td>
+                  <td className="storage-date px-3 py-1.5 text-text-dim">{formatDate(f.updated_at || f.created_at)}</td>
+                  <td className="storage-visibility px-3 py-1.5" />
+                  <td className="px-3 py-1.5 text-right">
                     <button
                       type="button"
                       onClick={() => openRenameFolder(f.name)}
@@ -679,22 +542,27 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
                   <tr
                     key={f.id}
                     onClick={() => setSelected(f)}
-                    className={`border-t border-border cursor-pointer ${isSel ? "bg-accent/10" : "hover:bg-bg-input/30"}`}
+                    className={`cursor-pointer border-t border-border ${isSel ? "bg-accent/10" : "hover:bg-bg-input/30"}`}
                   >
-                    <td className="px-4 py-2">
-                      <span className="text-text truncate max-w-md inline-block align-middle" title={f.name}>{f.name}</span>
+                    <td className="px-3 py-1.5">
+                      <button type="button" aria-pressed={isSel} onClick={(event) => { event.stopPropagation(); setSelected(f); }}
+                        className="flex w-full items-center gap-2 text-left text-text">
+                        <FileTile key={`${f.id}:${f.revision}`} kind={fileTileKind(f)} src={f.has_thumbnail ? thumbnailURL(f) : undefined} />
+                        <span className="truncate" title={f.name}>{f.name}</span>
+                      </button>
                     </td>
-                    <td className="px-4 py-2 text-text-muted whitespace-nowrap">{formatSize(f.size_bytes)}</td>
-                    <td className="px-4 py-2 text-text-muted whitespace-nowrap">{formatDate(f.updated_at || f.created_at)}</td>
-                    <td className="px-4 py-2">
+                    <td className="storage-size px-3 py-1.5 text-text-muted">{formatSize(f.size_bytes)}</td>
+                    <td className="storage-date px-3 py-1.5 text-text-muted">{formatDate(f.updated_at || f.created_at)}</td>
+                    <td className="storage-visibility px-3 py-1.5">
                       <VisibilityBadge value={f.visibility} />
                     </td>
-                    <td className="px-4 py-2 text-right">
+                    <td className="px-3 py-1.5 text-right">
                       <button
                         type="button"
                         onClick={(e) => { e.stopPropagation(); handleDownload(f); }}
                         className="text-xs px-2 py-1 border border-border rounded hover:bg-bg-input"
-                      >Open</button>
+                        aria-label={`Download ${f.name}`}
+                      >Download</button>
                     </td>
                   </tr>
                 );
@@ -704,12 +572,16 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
         )}
       </div>
 
-      <div className="text-xs text-text-dim">{status}</div>
-    <div className="flex items-center gap-3 p-3">
-      <button type="button" disabled={loading || offset === 0} onClick={() => setOffset(v => Math.max(0, v - 200))}>Previous</button>
-      <span>Page {Math.floor(offset / 200) + 1}</span>
-      <button type="button" disabled={loading || !hasMore} onClick={() => setOffset(v => v + 200)}>Next</button>
-    </div>
+      <footer className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs">
+        <FolderPagination page={page} limit={limit} loading={loading}
+          onPage={(next) => navigate(folder, (next - 1) * limit)}
+          onLimit={(next) => navigate(folder, 0, next)} />
+        {transfers.jobs.length > 0 && (
+          <button type="button" className={pageButton} onClick={() => setShowTransfers(true)}>
+            Transfers{pendingTransfers ? ` · ${pendingTransfers} pending` : ""}{failedTransfers ? ` · ${failedTransfers} failed` : ""}
+          </button>
+        )}
+      </footer>
     </div>
     {selected && (
       <FileDetail
@@ -734,7 +606,92 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
         onSubmit={submitRenameFolder}
       />
     )}
+    {showTransfers && <TransfersDialog queue={transfers} folder={folder} onClose={() => setShowTransfers(false)} />}
     </div>
+  );
+}
+
+function FolderPagination({ page, limit, loading, onPage, onLimit }: {
+  page?: BrowsePage;
+  limit: number;
+  loading: boolean;
+  onPage: (page: number) => void;
+  onLimit: (limit: number) => void;
+}) {
+  const nav = useRef<HTMLElement>(null);
+  const focusPage = useRef(false);
+  const total = page?.total ?? 0;
+  const current = page ? Math.floor(page.offset / limit) + 1 : 1;
+  const pages = Math.ceil(total / limit);
+  const shown = pages <= 7
+    ? Array.from({ length: pages }, (_, i) => i + 1)
+    : Array.from(new Set([1, Math.max(2, current - 1), Math.max(2, current), Math.min(pages - 1, current + 1), pages])).sort((a, b) => a - b);
+  const start = page && total ? page.offset + 1 : 0;
+  const end = page ? page.offset + page.files.length + page.folders.length : 0;
+
+  useEffect(() => {
+    if (!loading && page && focusPage.current) {
+      focusPage.current = false;
+      nav.current?.querySelector<HTMLButtonElement>('[aria-current="page"]')?.focus();
+    }
+  }, [loading, page]);
+
+  function go(next: number) {
+    if (current === next) return;
+    focusPage.current = true;
+    onPage(next);
+  }
+
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
+      <span className="text-text-muted" role="status">
+        {page && (total === 0 ? "0 files" : `${start}–${end} of ${total.toLocaleString()} ${page.total_folders ? "items" : "files"}`)}
+      </span>
+      {pages > 1 && <nav ref={nav} className="flex flex-wrap items-center gap-1" aria-label="Folder pages">
+        <button type="button" className={pageButton} disabled={loading || current <= 1} onClick={() => go(current - 1)}>Previous</button>
+        {shown.map((number, i) => (
+          <span key={number} className="inline-flex items-center gap-1">
+            {i > 0 && number - shown[i - 1] > 1 && <span aria-hidden="true">…</span>}
+            <button type="button" aria-label={`Page ${number}`} aria-current={number === current ? "page" : undefined}
+              disabled={loading && number !== current}
+              className={`${pageButton} ${number === current ? "border-accent text-accent" : ""}`}
+              onClick={() => { if (!loading) go(number); }}>{number}</button>
+          </span>
+        ))}
+        <button type="button" className={pageButton} disabled={loading || current >= pages} onClick={() => go(current + 1)}>Next</button>
+      </nav>}
+      <label className="flex items-center gap-1.5 whitespace-nowrap text-text-muted">
+        Rows per page
+        <select value={limit} onChange={(event) => onLimit(Number(event.currentTarget.value))}
+          className="rounded border border-border bg-bg-input px-1.5 py-1 text-text">
+          {[25, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}
+        </select>
+      </label>
+    </div>
+  );
+}
+
+const tileIcons = { folder: Folder, image: FileImage, video: FileVideo, audio: FileAudio, file: File };
+type TileKind = keyof typeof tileIcons;
+
+function fileTileKind(file: FileRow): TileKind {
+  const type = file.content_type || "";
+  if (type.startsWith("image/") || /\.(jpe?g|png|gif|webp)$/i.test(file.name)) return "image";
+  if (type.startsWith("video/") || /\.(mp4|m4v|mov|webm|3gp)$/i.test(file.name)) return "video";
+  if (type.startsWith("audio/")) return "audio";
+  return "file";
+}
+
+function FileTile({ kind, src }: { kind: TileKind; src?: string }) {
+  const [failed, setFailed] = useState(false);
+  const Icon = tileIcons[kind];
+  return (
+    <span aria-hidden="true" className="storage-tile rounded bg-bg-input text-text-muted">
+      {src && !failed
+        ? <img src={src} alt="" width={32} height={32} loading="lazy" decoding="async" draggable={false}
+            className="h-full w-full object-contain" onError={() => setFailed(true)} />
+        : <Icon size={16} />}
+    </span>
   );
 }
 
@@ -840,7 +797,7 @@ function FileDetail({
   useEffect(() => { setConfirmDelete(false); }, [file.id]);
 
   return (
-    <aside className="w-96 border-l border-border bg-bg-card flex flex-col">
+    <aside aria-label="File details" className="storage-details flex min-h-0 min-w-0 flex-col border-l border-border bg-bg-card">
       <header className="flex items-center gap-2 px-4 py-3 border-b border-border">
         <span className="text-text font-medium truncate flex-1" title={file.name}>{file.name}</span>
         <button
@@ -929,7 +886,7 @@ function FileDetail({
               type="button"
               onClick={onDownload}
               className="flex-1 text-xs px-2 py-1 border border-border rounded hover:bg-bg-input"
-            >Open</button>
+            >Download</button>
             <button
               type="button"
               onClick={onShare}
@@ -1061,85 +1018,6 @@ function VisibilityBadge({ value }: { value: string | undefined | null }) {
 // One row in the upload-progress strip. Renders filename, a
 // percentage bar, and human bytes/total. Errors swap the bar for a
 // red error message + dismiss button.
-function UploadProgressRow({
-  job,
-  onDismiss,
-  onCancel,
-}: {
-  job: UploadJob;
-  onDismiss: () => void;
-  onCancel: () => void;
-}) {
-  const shownBytes = job.loaded;
-  const pct = job.total > 0 ? Math.min(100, Math.floor((shownBytes / job.total) * 100)) : 0;
-  const isError = job.status === "error";
-  const isDone = job.status === "done";
-  const isCancelled = job.status === "cancelled";
-  const isUploading = job.status === "uploading";
-  // Bar tint per status. Cancelled gets the muted color so the
-  // strip doesn't scream visually for an action the user took.
-  const barClass = isError
-    ? "bg-red"
-    : isDone
-    ? "bg-green"
-    : isCancelled
-    ? "bg-text-muted"
-    : "bg-accent";
-  const statusText = isError
-    ? "failed"
-    : isDone
-    ? "uploaded"
-    : isCancelled
-    ? "cancelled"
-    : job.phase === "checking"
-    ? "Checking upload…"
-    : job.phase === "finalizing"
-    ? "Finishing upload…"
-    : [
-        `${formatSize(job.loaded)} / ${formatSize(job.total)}`,
-        `${pct}%`,
-        job.speedBps && job.speedBps > 0 ? `${formatSize(job.speedBps)}/s` : "",
-        job.etaSeconds && job.etaSeconds > 0 ? formatEta(job.etaSeconds) : "",
-      ].filter(Boolean).join(" · ");
-  return (
-    <div className="flex items-center gap-3 text-xs">
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center justify-between gap-2 mb-1">
-          <span className="text-text truncate" title={job.name}>{job.name}</span>
-          <span className={`flex-shrink-0 ${isError ? "text-red" : "text-text-muted"}`}>
-            {statusText}
-          </span>
-        </div>
-        <div className="h-1.5 bg-bg-input rounded overflow-hidden">
-          <div
-            className={`h-full transition-all duration-150 ${barClass}`}
-            style={{ width: isError || isDone || isCancelled ? "100%" : `${pct}%` }}
-          />
-        </div>
-        {isError && job.error && (
-          <div className="text-red mt-1">{job.error}</div>
-        )}
-      </div>
-      {isUploading && (
-        <button
-          type="button"
-          onClick={onCancel}
-          className="text-text-muted hover:text-red px-2 py-0.5 border border-border rounded text-[10px]"
-          aria-label="Cancel upload"
-        >Cancel</button>
-      )}
-      {(isError || isDone || isCancelled) && (
-        <button
-          type="button"
-          onClick={onDismiss}
-          className="text-text-muted hover:text-text px-1"
-          aria-label="Dismiss"
-        >×</button>
-      )}
-    </div>
-  );
-}
-
 function TextPreview({ contentURL }: { contentURL: string }) {
   const [text, setText] = useState<string | null>(null);
   const [err, setErr] = useState("");
