@@ -74,9 +74,10 @@ type managedTarget struct {
 }
 
 var (
-	pinnedImage      = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]*/[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}$`)
-	workerPool       = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,39}$`)
-	errMissingTarget = errors.New("execution target is not configured in this project")
+	pinnedImage       = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]*/[a-z0-9][a-z0-9._/-]*@sha256:[a-f0-9]{64}$`)
+	workerPool        = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,39}$`)
+	errMissingTarget  = errors.New("execution target is not configured in this project")
+	errTargetRetiring = errors.New("managed target name is reserved until deletion is confirmed")
 )
 
 const managedSelect = `SELECT id,project_id,name,owner_install_id,connection_id,provider_name,COALESCE(provider_id,''),
@@ -115,7 +116,7 @@ func scanManaged(row scanner) (managedTarget, error) {
 }
 
 func managedByName(db *sql.DB, project, name string) (managedTarget, error) {
-	return scanManaged(db.QueryRow(managedSelect+` WHERE project_id=? AND name=?`, project, name))
+	return scanManaged(db.QueryRow(managedSelect+` WHERE project_id=? AND name=? ORDER BY id DESC LIMIT 1`, project, name))
 }
 
 func managedManager(app *sdk.AppCtx, caller *sdk.Caller) (managedPolicy, error) {
@@ -200,11 +201,16 @@ func (a *App) toolTargetApply(ctx context.Context, app *sdk.AppCtx, args map[str
 	revision := hex.EncodeToString(hash[:])
 	db := app.AppDB()
 	existing, err := managedByName(db, caller.ProjectID, spec.Name)
-	if err == nil && existing.owner != caller.AppInstallID {
-		return nil, errNotFound
-	}
-	if err == nil && existing.RequestedRevision == revision {
-		return existing, nil
+	if err == nil && existing.State != "deleted" {
+		if existing.owner != caller.AppInstallID {
+			return nil, errNotFound
+		}
+		if existing.Retiring {
+			return nil, errTargetRetiring
+		}
+		if existing.RequestedRevision == revision {
+			return existing, nil
+		}
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -219,32 +225,46 @@ func (a *App) toolTargetApply(ctx context.Context, app *sdk.AppCtx, args map[str
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	current, err := managedByName(db, caller.ProjectID, spec.Name)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		var count int
-		if err := db.QueryRow(`SELECT COUNT(*) FROM compute_managed_targets WHERE project_id=? AND state!='deleted'`, caller.ProjectID).Scan(&count); err != nil {
-			return nil, err
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && current.State == "deleted") {
+		// Check capacity in the same write that reserves the name. The
+		// partial unique index allows one current deployment and keeps history.
+		created, insertErr := changed(db.Exec(`INSERT INTO compute_managed_targets
+			(project_id,name,owner_install_id,connection_id,provider_name,requested_spec,requested_revision)
+			SELECT ?,?,?,?,?,?,?
+			WHERE (SELECT COUNT(*) FROM compute_managed_targets WHERE project_id=? AND state!='deleted') < ?
+			ON CONFLICT(project_id,name) WHERE state!='deleted' DO NOTHING`,
+			caller.ProjectID, spec.Name, caller.AppInstallID, spec.ConnectionID, "apteva-"+strings.ToLower(rand.Text()), string(raw), revision,
+			caller.ProjectID, policy.MaxTargets))
+		if insertErr != nil {
+			return nil, insertErr
 		}
-		if count >= policy.MaxTargets {
+		current, err = managedByName(db, caller.ProjectID, spec.Name)
+		if !created && (errors.Is(err, sql.ErrNoRows) || (err == nil && current.State == "deleted")) {
 			return nil, errors.New("project managed target limit reached")
 		}
-		_, err = db.Exec(`INSERT INTO compute_managed_targets(project_id,name,owner_install_id,connection_id,provider_name,requested_spec,requested_revision)
-			VALUES (?,?,?,?,?,?,?)`, caller.ProjectID, spec.Name, caller.AppInstallID, spec.ConnectionID, "apteva-"+strings.ToLower(rand.Text()), string(raw), revision)
+	}
+	switch {
 	case err != nil:
 		return nil, err
 	case current.owner != caller.AppInstallID:
 		return nil, errNotFound
+	case current.Retiring:
+		return nil, errTargetRetiring
 	case current.RequestedRevision == revision:
 		return current, nil
-	case current.Retiring || current.State != "ready" || current.connection != spec.ConnectionID:
+	case current.State != "ready" || current.connection != spec.ConnectionID:
 		return nil, errors.New("target must be ready and retain its original connection before applying a new revision")
 	case current.requested.Mode != spec.Mode:
 		return nil, errors.New("changing RunPod serving mode requires a new target name")
-	default:
-		_, err = db.Exec(`UPDATE compute_managed_targets SET state='updating',requested_spec=?,requested_revision=?,error='',next_check_ms=0 WHERE id=?`, string(raw), revision, current.ID)
 	}
+	updated, err := changed(db.Exec(`UPDATE compute_managed_targets
+		SET state='updating',requested_spec=?,requested_revision=?,error='',next_check_ms=0
+		WHERE id=? AND state='ready' AND delete_requested=0 AND requested_revision=?`, string(raw), revision, current.ID, current.RequestedRevision))
 	if err != nil {
 		return nil, err
+	}
+	if !updated {
+		return nil, errors.New("managed target changed while applying a new revision")
 	}
 	return managedByName(db, caller.ProjectID, spec.Name)
 }
