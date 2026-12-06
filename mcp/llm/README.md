@@ -1,5 +1,13 @@
 # LLM Gateway
 
+## Deploy a text worker from LLM Gateway
+
+Bind Compute 0.7.1 or later under **Compute model workers**. In the project's Compute managed target policy, authorize the `llm` app, the integration connection, the worker image, GPU pool and serving operation. For direct RunPod chat, use a digest-pinned image that starts its own chat server and an approved `chat_completion` operation. Compute owns the RunPod credentials.
+
+In **Deployments**, enter the target name and its Compute specification, then select **Apply deployment**. LLM gives the target to Compute with `allowed_apps: ["llm"]` and `zero_idle_cost: true`. Compute validates the project policy and worker settings. Include approved artifacts and non-secret settings in the spec if the image needs them. Status polling reads Compute's management state and leaves a dormant worker asleep.
+
+When the requested revision is ready, select **Publish model** to create a gateway name. Use **Test → Gateway models** to send a request. To replace a deleted worker, wait for **deleted**, then apply the same target name with the original or updated settings. The existing public model continues to use that name. Compute keeps earlier jobs linked to their original deployment.
+
 ## Serve a text model through Compute
 
 Use Apteva 0.100.13 or later. Bind the Compute installation in LLM Gateway's **Compute model workers** setting. In that installation, configure a project target named `qwen-35b-chat` and include `llm` in its `allowed_apps`. Compute owns the worker destination and credentials.
@@ -30,4 +38,4 @@ Set `context_window` to the worker's configured context length. The optional `wo
 
 Chat Completions, non-streaming Responses, and `llm_chat_complete` share this route. The worker receives an OpenAI-compatible chat request and returns a completed chat response with `choices` and preferably `usage.prompt_tokens` and `usage.completion_tokens`. Compute's structured input and inline result each have a 256 KiB limit. Gateway reservations, policies, and settlements apply to Compute requests.
 
-For an HTTP or Instances target serving llama.cpp, set Compute's worker path to `/v1/chat/completions`. These executor types require a Compute build with portable target support. Compute v0.3.1 supports a queue-based RunPod target whose handler accepts the chat payload and returns the completion as its output. RunPod load-balancing endpoints serving HTTP use the HTTP executor. Switching a target's executor preserves the client's model name.
+For an HTTP or Instances target serving llama.cpp, set Compute's worker path to `/v1/chat/completions`. These executor types require a Compute build with portable target support. Compute v0.3.1 supports a queue-based RunPod target whose handler accepts the chat payload and returns the completion as its output. Managed RunPod load-balancing endpoints use Compute's direct mode. Switching a target's executor preserves the client's model name.

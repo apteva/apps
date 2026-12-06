@@ -155,7 +155,7 @@ interface AuditLog {
   created_at: string;
 }
 
-type Tab = "test" | "providers" | "rates" | "policy" | "tokens" | "usage" | "audit";
+type Tab = "deployments" | "test" | "providers" | "rates" | "policy" | "tokens" | "usage" | "audit";
 
 const API = "/api/apps/llm";
 const gatewayModels = ":gateway";
@@ -238,8 +238,8 @@ export default function LLMPanel({ projectId, installId }: NativePanelProps) {
     const sep = path.includes("?") ? "&" : "?";
     const res = await fetch(`${API}${path}${sep}${installId ? `install_id=${installId}&` : ""}project_id=${encodeURIComponent(projectId)}`, {
       credentials: "include",
-      headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
       ...init,
+      headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     });
     const text = await res.text();
     let data: any = null;
@@ -492,7 +492,7 @@ export default function LLMPanel({ projectId, installId }: NativePanelProps) {
       <header className="flex items-center gap-3 border-b border-border px-4 py-2 min-w-0">
         <div className="font-medium whitespace-nowrap">LLM Gateway</div>
         <nav className="flex items-center gap-1 overflow-x-auto min-w-0" aria-label="LLM Gateway views">
-          {(["test", "providers", "rates", "policy", "tokens", "usage", "audit"] as Tab[]).map((item) => (
+          {(["test", "deployments", "providers", "rates", "policy", "tokens", "usage", "audit"] as Tab[]).map((item) => (
             <TabButton key={item} active={tab === item} onClick={() => setTab(item)}>{item === "rates" ? "Provider rates" : titleCase(item)}</TabButton>
           ))}
         </nav>
@@ -501,6 +501,8 @@ export default function LLMPanel({ projectId, installId }: NativePanelProps) {
           {!status && notice && <div className="text-xs text-success truncate max-w-[36rem]" title={notice}>{notice}</div>}
         </div>
       </header>
+
+      {tab === "deployments" && <Deployments key={`${projectId}:${installId}`} api={api} onPublished={loadCore} />}
 
       {tab === "test" && (
         <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[minmax(360px,500px)_1fr]">
@@ -702,6 +704,102 @@ const controlClass = "w-full min-w-0 bg-bg-input border border-border rounded px
 const primaryButton = "px-3 py-1.5 text-sm bg-accent text-bg rounded hover:opacity-90 disabled:opacity-50 whitespace-nowrap";
 const secondaryButton = "px-3 py-1.5 text-sm border border-border rounded hover:bg-bg-input disabled:opacity-50 whitespace-nowrap";
 const dangerButton = "px-3 py-1.5 text-sm border border-error/40 text-error rounded hover:bg-error/10 disabled:opacity-50 whitespace-nowrap";
+
+interface Deployment {
+  id: number;
+  name: string;
+  state: string;
+  retiring: boolean;
+  requested_revision: string;
+  deployed_revision?: string;
+  running_workers?: number;
+  error?: string;
+  effective?: Record<string, unknown>;
+}
+
+const workerSettings = {
+  executor: "runpod", mode: "direct", connection_id: 0, image: "", gpu_pool: "",
+  max_workers: 1, min_workers: 0, idle_timeout_s: 10, timeout_s: 180,
+  serving: { port: 8080, health_path: "/ping", operation: "chat_completion" },
+};
+
+function Deployments({ api, onPublished }: {
+  api: <T>(path: string, init?: RequestInit) => Promise<T>;
+  onPublished: () => Promise<void>;
+}) {
+  const [name, setName] = useState("");
+  const [settings, setSettings] = useState(JSON.stringify(workerSettings, null, 2));
+  const [target, setTarget] = useState<Deployment | null>(null);
+  const [alias, setAlias] = useState("");
+  const [workerModel, setWorkerModel] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const path = `/deployments?target=${encodeURIComponent(name)}`;
+  const ready = target?.state === "ready" && !target.retiring && target.requested_revision === target.deployed_revision;
+  const polling = target && target.state !== "deleted" && (target.retiring || (target.state !== "ready" && target.state !== "failed"));
+  useEffect(() => {
+    if (!polling || busy || error) return;
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const current = await api<Deployment>(path, { signal: controller.signal });
+        if (!controller.signal.aborted) setTarget(current);
+      } catch (e) {
+        if (!controller.signal.aborted) setError(String(e));
+      }
+    }, 2500);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [api, path, target, polling, busy, error]);
+
+  async function act(method: "GET" | "PUT" | "DELETE" | "publish") {
+    if (method === "DELETE" && !window.confirm(`Delete Compute deployment ${name}?`)) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      if (method === "publish") {
+        await api("/public-models", { method: "POST", headers: { "If-None-Match": "*" },
+          body: JSON.stringify({ name: alias.trim(), input_modalities: ["text"],
+            routes: [{ provider: "compute", model: name, worker_model: workerModel.trim() }] }) });
+        await onPublished();
+        setNotice(`${alias.trim()} is available under Gateway models in Test.`);
+      } else {
+        const current = await api<Deployment>(path, { method, body: method === "PUT" ? settings : undefined });
+        setTarget(current);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally { setBusy(false); }
+  }
+
+  return <main className="flex-1 overflow-auto p-4"><div className="max-w-2xl space-y-4">
+    <Field label="Compute target name"><input className={controlClass} value={name} disabled={busy}
+      onChange={event => { setName(event.target.value); setTarget(null); setNotice(""); setError(""); }}
+      placeholder="text-worker" /></Field>
+    <Field label="Compute target specification (JSON)"><textarea value={settings} disabled={busy} onChange={event => setSettings(event.target.value)}
+      className={`${controlClass} min-h-[230px] font-mono text-xs`} spellCheck={false} /></Field>
+    <p className="text-xs text-text-muted">Use the connection ID, digest-pinned image, and GPU pool approved in Compute. The worker must serve a compatible chat response.</p>
+    <div className="flex flex-wrap gap-2">
+      <button className={primaryButton} disabled={busy || !name || (target?.retiring && target.state !== "deleted")} onClick={() => act("PUT")}>Apply deployment</button>
+      <button className={secondaryButton} disabled={busy || !name} onClick={() => act("GET")}>Check status</button>
+      {target?.effective && <button className={secondaryButton} disabled={busy} onClick={() => setSettings(JSON.stringify(target.effective, null, 2))}>Load deployed settings</button>}
+      {target && target.state !== "deleted" && !target.retiring && <button className={dangerButton} disabled={busy} onClick={() => act("DELETE")}>Delete deployment</button>}
+    </div>
+    {target && <div role="status" className="text-sm space-y-1">
+      <div>{target.name} · deployment {target.id} · {target.retiring && target.state !== "deleted" ? "deleting" : target.state}</div>
+      {target.running_workers !== undefined && target.state !== "deleted" && <div>Running workers: {target.running_workers}</div>}
+      {target.error && <div className="text-error">{target.error}</div>}
+    </div>}
+    {ready && <div className="space-y-2 border-t border-border pt-3">
+      <Field label="New public model name"><input className={controlClass} value={alias} disabled={busy} onChange={e => setAlias(e.target.value)} /></Field>
+      <Field label="Worker model ID (optional)"><input className={controlClass} value={workerModel} disabled={busy} onChange={e => setWorkerModel(e.target.value)} /></Field>
+      <button className={primaryButton} disabled={busy || !alias.trim()} onClick={() => act("publish")}>Publish model</button>
+    </div>}
+    {error && <div role="alert" className="text-error text-sm">{error}</div>}
+    {notice && <div role="status" className="text-success text-sm">{notice}</div>}
+  </div></main>;
+}
 
 function TabButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: ReactNode }) {
   return <button type="button" onClick={onClick} aria-current={active ? "page" : undefined} className={`px-2 py-1 text-sm border rounded whitespace-nowrap ${active ? "border-accent text-accent" : "border-transparent text-text-muted hover:bg-bg-input"}`}>{children}</button>;

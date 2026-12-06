@@ -35,6 +35,12 @@ type PublicModel struct {
 var publicModelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$`)
 
 func dbPublicModelUpsert(db *sql.DB, projectID string, args map[string]any) (*PublicModel, error) {
+	return savePublicModel(db, projectID, args, false)
+}
+
+var errModelNameTaken = errors.New("this public model name already exists")
+
+func savePublicModel(db *sql.DB, projectID string, args map[string]any, createOnly bool) (*PublicModel, error) {
 	if strings.TrimSpace(projectID) == "" {
 		return nil, errors.New("project_id is required")
 	}
@@ -106,14 +112,29 @@ func dbPublicModelUpsert(db *sql.DB, projectID string, args map[string]any) (*Pu
 	}
 	routesJSON, _ := json.Marshal(routes)
 	modalitiesJSON, _ := json.Marshal(nonNilStrings(modalities))
-	if _, err := db.Exec(`INSERT INTO public_models (project_id, name, description, routes_json, enabled, context_window, input_modalities_json, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-		ON CONFLICT(project_id, name) DO UPDATE SET
+	query := `INSERT INTO public_models (project_id, name, description, routes_json, enabled, context_window, input_modalities_json, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(project_id, name) `
+	if createOnly {
+		query += "DO NOTHING"
+	} else {
+		query += `DO UPDATE SET
 			description=excluded.description, routes_json=excluded.routes_json,
 			enabled=excluded.enabled, context_window=excluded.context_window,
-			input_modalities_json=excluded.input_modalities_json, updated_at=CURRENT_TIMESTAMP`,
-		projectID, name, strArg(args, "description"), string(routesJSON), boolToInt(enabled), contextWindow, string(modalitiesJSON)); err != nil {
+			input_modalities_json=excluded.input_modalities_json, updated_at=CURRENT_TIMESTAMP`
+	}
+	res, err := db.Exec(query,
+		projectID, name, strArg(args, "description"), string(routesJSON), boolToInt(enabled), contextWindow, string(modalitiesJSON))
+	if err != nil {
 		return nil, err
+	}
+	if createOnly {
+		rows, err := res.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if rows == 0 {
+			return nil, errModelNameTaken
+		}
 	}
 	return dbPublicModelGet(db, projectID, name, false)
 }
@@ -242,7 +263,11 @@ func (a *App) handlePublicModels(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		pm, err := dbPublicModelUpsert(db, projectID, args)
+		pm, err := savePublicModel(db, projectID, args, r.Header.Get("If-None-Match") == "*")
+		if errors.Is(err, errModelNameTaken) {
+			http.Error(w, err.Error(), http.StatusPreconditionFailed)
+			return
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
