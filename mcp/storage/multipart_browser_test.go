@@ -33,7 +33,11 @@ func TestBrowserMultipartServer(t *testing.T) {
 	}
 	rec := tk.NewEmitRecorder()
 	platform := &dashboardPlatform{}
-	ctx := newTestCtx(t, tk.WithPlatform(platform), tk.WithProjectID(""), tk.WithEmitter(rec), tk.WithEnv("APTEVA_PUBLIC_URL", "http://127.0.0.1:19180"), tk.WithEnv("STORAGE_UPLOADS_DIR", t.TempDir()), tk.WithConfig(map[string]string{"max_upload_size_mb": "5120", "s3_part_size_mb": "16"}))
+	ctx := newTestCtx(t, tk.WithPlatform(platform), tk.WithProjectID(""), tk.WithEmitter(rec), tk.WithEnv("APTEVA_PUBLIC_URL", "http://127.0.0.1:19180"), tk.WithEnv("STORAGE_UPLOADS_DIR", t.TempDir()), tk.WithConfig(map[string]string{
+		"max_upload_size_mb":       "5120",
+		"s3_part_size_mb":          "16",
+		"browser_upload_transport": "direct", // Exercise direct setup and its relay fallbacks.
+	}))
 	type session struct {
 		key      string
 		parts    map[int]remotePart
