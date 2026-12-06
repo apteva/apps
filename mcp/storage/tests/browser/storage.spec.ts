@@ -167,7 +167,11 @@ test('121-file folder has exact pages, size changes, sort, and a lazy thumbnail'
 });
 
 test('bulk selection spans pages, confirms deletion, and retains failed files', async ({page}) => {
- let files = Array.from({length:53}, (_, i) => row(i + 1, `Note ${i + 1}.txt`));
+ const largeID = '9007199254740993';
+ let files = Array.from({length:53}, (_, i) => i === 25
+  ? {...row(Number(largeID), 'Note 26.txt'), id_string:largeID}
+  : row(i + 1, `Note ${i + 1}.txt`));
+ const fileID = (file: typeof files[number]) => 'id_string' in file ? file.id_string : String(file.id);
  const requests: {ids: string[]; action: string; folder?: string; visibility?: string}[] = [];
  let failOnce = true;
  await page.route('**/api/apps/storage/**', async route => {
@@ -177,12 +181,12 @@ test('bulk selection spans pages, confirms deletion, and retains failed files', 
    const body = route.request().postDataJSON() as typeof requests[number];
    requests.push(body);
    const results = body.ids.map(id => {
-    if (body.action === 'delete' && id === '26' && failOnce) {
+    if (body.action === 'delete' && id === largeID && failOnce) {
      failOnce = false;
      return {id,error:'Temporary storage error'};
     }
-    if (body.action === 'delete' || body.action === 'move') files = files.filter(file => String(file.id) !== id);
-    if (body.action === 'visibility') files = files.map(file => String(file.id) === id ? {...file,visibility:body.visibility!} : file);
+    if (body.action === 'delete' || body.action === 'move') files = files.filter(file => fileID(file) !== id);
+    if (body.action === 'visibility') files = files.map(file => fileID(file) === id ? {...file,visibility:body.visibility!} : file);
     return {id};
    });
    return route.fulfill({ json:{results} });
@@ -208,12 +212,12 @@ test('bulk selection spans pages, confirms deletion, and retains failed files', 
  await deletion.getByRole('button',{name:'Delete files',exact:true}).click();
  await expect(page.getByText('25 files deleted · 1 could not be confirmed',{exact:true})).toBeVisible();
  await expect(page.getByText('1 selected',{exact:true})).toBeVisible();
- expect(requests[0].ids).toEqual(Array.from({length:26},(_,i)=>String(i + 1)));
+ expect(requests[0].ids).toEqual([...Array.from({length:25},(_,i)=>String(i + 1)),largeID]);
 
  await page.getByRole('button',{name:'Delete selected',exact:true}).click();
  await deletion.getByRole('button',{name:'Delete files',exact:true}).click();
  await expect(page.getByText('1 file deleted',{exact:true})).toBeVisible();
- expect(requests[1].ids).toEqual(['26']);
+ expect(requests[1].ids).toEqual([largeID]);
 
  await page.getByRole('button',{name:'Previous',exact:true}).click();
  await page.getByRole('checkbox',{name:'Select Note 27.txt',exact:true}).check();

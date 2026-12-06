@@ -131,6 +131,9 @@ interface BrowsePage {
   total_files: number;
   total_folders: number;
 }
+type BrowseResponse = Omit<BrowsePage, "files"> & {
+  files: (Omit<FileRow, "id"> & { id: string | number; id_string?: string })[];
+};
 const API = "/api/apps/storage";
 type Sort = "name_asc" | "name_desc";
 const browseKey = (folder: string, offset: number, limit: number, sort: Sort) => JSON.stringify([folder, offset, limit, sort]);
@@ -218,11 +221,12 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
       setLoadError(undefined);
     }
     try {
-      const result = await api<BrowsePage>("GET", "/browse", {
+      const result = await api<BrowseResponse>("GET", "/browse", {
         folder, limit: String(limit), offset: String(offset), sort,
       }, undefined, controller.signal);
       if (generation !== loadGeneration.current || currentListingScope.current !== listingScope) return;
-      setListing({ key: browseKey(folder, result.offset, limit, sort), page: result });
+      const files = result.files.map(({ id_string, ...file }) => ({ ...file, id: id_string ?? String(file.id) }));
+      setListing({ key: browseKey(folder, result.offset, limit, sort), page: { ...result, files } });
       setLoadError(undefined);
       if (result.offset !== offset) setPosition({ folder, offset: result.offset, limit, sort });
     } catch (e) {

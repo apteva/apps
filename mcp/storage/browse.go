@@ -61,7 +61,7 @@ type browsePage struct {
 
 type browseFile struct {
 	*File
-	ID           string `json:"id"`
+	IDString     string `json:"id_string"`
 	HasThumbnail bool   `json:"has_thumbnail"`
 }
 
@@ -160,7 +160,7 @@ func browseFolder(ctx context.Context, db *sql.DB, project, folder string, limit
 		// Browser rows do not need backend object identifiers.
 		file.StorageKey = ""
 		result.Files = append(result.Files, browseFile{
-			File: file, ID: strconv.FormatInt(file.ID, 10), HasThumbnail: thumbnailKind(file) != "",
+			File: file, IDString: strconv.FormatInt(file.ID, 10), HasThumbnail: thumbnailKind(file) != "",
 		})
 	}
 	return result, rows.Err()
