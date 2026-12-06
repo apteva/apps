@@ -18,12 +18,13 @@ import (
 var manifestYAML string
 
 type App struct {
-	ctx       *sdk.AppCtx
-	mu        sync.Mutex
-	runs      map[int64]context.CancelFunc
-	lifecycle context.Context
-	stop      context.CancelFunc
-	wg        sync.WaitGroup
+	ctx        *sdk.AppCtx
+	mu         sync.Mutex
+	runs       map[int64]context.CancelFunc
+	remoteRuns map[int64]bool
+	lifecycle  context.Context
+	stop       context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 func (a *App) Manifest() sdk.Manifest {
@@ -43,6 +44,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	}
 	a.ctx = ctx
 	a.runs = make(map[int64]context.CancelFunc)
+	a.remoteRuns = make(map[int64]bool)
 	a.lifecycle, a.stop = context.WithCancel(context.Background())
 	return nil
 }
@@ -66,7 +68,10 @@ func (a *App) OnUnmount(*sdk.AppCtx) error {
 func (a *App) Channels() []sdk.ChannelFactory    { return nil }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 func (a *App) Workers() []sdk.Worker {
-	return []sdk.Worker{{Name: "dispatcher", Schedule: "@every 1s", Run: a.dispatchTick}}
+	return []sdk.Worker{
+		{Name: "dispatcher", Schedule: "@every 1s", Run: a.dispatchTick},
+		{Name: "runpod-dispatcher", Schedule: "@every 1s", Run: a.dispatchRunPod},
+	}
 }
 
 func (a *App) HTTPRoutes() []sdk.Route {
@@ -82,9 +87,10 @@ func (a *App) MCPTools() []sdk.Tool {
 	integer := map[string]any{"type": "integer"}
 	id := schemaObject(map[string]any{"id": integer}, "id")
 	return []sdk.Tool{
-		{Name: "compute_submit", Description: "Queue a shell job in an isolated local container. Environment values are for non-secret configuration.", Exposure: sdk.ToolExposureAppOnly,
+		{Name: "compute_submit", Description: "Queue a local shell job or invoke a configured RunPod target.", Exposure: sdk.ToolExposureAppOnly,
 			InputSchema: schemaObject(map[string]any{"command": text, "kind": text, "timeout_s": integer, "priority": map[string]any{},
-				"owner_ref": text, "resource_class": text, "idempotency_key": text, "cwd": text, "env": map[string]any{"type": "object", "additionalProperties": text}}, "command"), HandlerCtx: a.toolSubmit},
+				"owner_ref": text, "resource_class": text, "idempotency_key": text, "cwd": text, "env": map[string]any{"type": "object", "additionalProperties": text},
+				"target": text, "input": map[string]any{"type": "object"}, "wait_ms": integer}), HandlerCtx: a.toolSubmit},
 		{Name: "compute_get", Description: "Read a job and its captured output.", Exposure: sdk.ToolExposureAppOnly, InputSchema: id, HandlerCtx: a.toolGet},
 		{Name: "compute_list", Description: "List your jobs. Args: status?, owner_app?, resource_class?, pool?, host_id?, before_id?, limit?.", Exposure: sdk.ToolExposureAppOnly,
 			InputSchema: schemaObject(map[string]any{"status": text, "owner_app": text, "resource_class": text, "pool": text, "host_id": integer, "before_id": integer, "limit": integer}), HandlerCtx: a.toolList},
@@ -107,6 +113,9 @@ func (a *App) toolSubmit(callCtx context.Context, app *sdk.AppCtx, args map[stri
 	owner, err := boundCaller(callCtx, app)
 	if err != nil {
 		return nil, err
+	}
+	if strArg(args, "kind") == "invoke" {
+		return a.toolInvoke(callCtx, app, owner, args)
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -1,10 +1,14 @@
 import { useEffect, useState } from "react";
 
 type Props = { projectId?: string; installId?: number; appName?: string };
-type Status = "queued" | "running" | "cancelling" | "ok" | "failed" | "cancelled";
+type Status = "queued" | "running" | "cancelling" | "ok" | "failed" | "cancelled" | "submission_unknown" | "outcome_unknown";
 type View = "queue" | "active" | "history";
 type Job = {
   id: number;
+  target?: string;
+  executor?: string;
+  phase?: string;
+  result?: unknown;
   owner_app?: string;
   owner_ref?: string;
   resource_class: string;
@@ -31,6 +35,7 @@ type Summary = {
 
 const statusLabel: Record<Status, string> = {
   queued: "Queued", running: "Running", cancelling: "Cancelling", ok: "Completed", failed: "Failed", cancelled: "Cancelled",
+  submission_unknown: "Submission unknown", outcome_unknown: "Outcome unknown",
 };
 const views: { id: View; label: string; empty: string }[] = [
   { id: "queue", label: "Queue", empty: "No jobs are waiting to run." },
@@ -60,8 +65,12 @@ function formatDate(value?: string) {
   return Number.isNaN(date.valueOf()) ? "—" : date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-function JobStatus({ status }: { status: Status }) {
-  return <span className={`compute-status ${status}`}><span aria-hidden="true" />{statusLabel[status]}</span>;
+function JobStatus({ status, phase }: { status: Status; phase?: string }) {
+  const label = status === "running" && phase === "provider_queued" ? "RunPod queue"
+    : status === "running" && phase === "submitting" ? "Submitting"
+    : status === "running" && phase === "waiting_to_retry" ? "Rate limited"
+    : statusLabel[status];
+  return <span className={`compute-status ${status}`}><span aria-hidden="true" />{label}</span>;
 }
 
 function RefreshIcon() {
@@ -102,7 +111,7 @@ function Panel(props: Props) {
 
   const counts = summary?.counts;
   const active = (counts?.running ?? 0) + (counts?.cancelling ?? 0);
-  const runCounts = [counts?.queued ?? 0, active, (counts?.ok ?? 0) + (counts?.failed ?? 0) + (counts?.cancelled ?? 0)];
+  const runCounts = [counts?.queued ?? 0, active, (counts?.ok ?? 0) + (counts?.failed ?? 0) + (counts?.cancelled ?? 0) + (counts?.submission_unknown ?? 0) + (counts?.outcome_unknown ?? 0)];
   const rows = view === "queue" ? summary?.pending : view === "active" ? summary?.running : summary?.recent;
   const currentView = views.find(item => item.id === view)!;
   const refresh = () => setRevision(value => value + 1);
@@ -122,7 +131,7 @@ function Panel(props: Props) {
         {error && <div role="alert" className="compute-notice danger">{error}</div>}
         {!summary && !error && <div role="status" className="compute-empty">Loading jobs…</div>}
         {summary && <>
-          {!summary.enabled && <div role="status" className="compute-notice">The executor is paused. Queued jobs will wait until it is enabled.</div>}
+          {!summary.enabled && <div role="status" className="compute-notice">The local Containers executor is paused. RunPod targets can still run jobs.</div>}
           <dl className="compute-stats" aria-label="Job totals">
             {[["Queued", counts?.queued], ["Active", active], ["Completed", counts?.ok], ["Failed", counts?.failed]].map(([label, count]) =>
               <div key={label} className="compute-stat"><dt>{label}</dt><dd>{count ?? 0}</dd></div>)}
@@ -138,8 +147,8 @@ function Panel(props: Props) {
                   <thead><tr><th>Job</th><th>Status</th><th>Priority</th><th className="compute-date">Submitted</th></tr></thead>
                   <tbody>{rows.map(job => <tr key={job.id} className={selection === job.id ? "selected" : undefined}>
                     <td><button className="compute-link" type="button" aria-pressed={selection === job.id} onClick={() => setSelection(job.id)}>#{job.id}</button>
-                      <div className="compute-meta" title={job.owner_ref || job.owner_app}>{job.owner_app || "Legacy job"}{job.owner_ref ? ` · ${job.owner_ref}` : ""}</div></td>
-                    <td><JobStatus status={job.status} /></td>
+                      <div className="compute-meta" title={job.owner_ref || job.owner_app}>{job.owner_app || "Legacy job"}{job.target ? ` · ${job.target}` : job.owner_ref ? ` · ${job.owner_ref}` : ""}</div></td>
+                    <td><JobStatus status={job.status} phase={job.phase} /></td>
                     <td className="compute-num">{job.priority}</td>
                     <td className="compute-date">{formatDate(job.queued_at)}</td>
                   </tr>)}</tbody>
@@ -203,12 +212,13 @@ function Detail({ projectId, installId, appName, id, knownStatus, revision, clos
     {error && <div role="alert" className="compute-notice danger">{error}</div>}
     {!job && !error && <p role="status" className="compute-meta">Loading job…</p>}
     {job && <>
-      <JobStatus status={job.status} />
+      <JobStatus status={job.status} phase={job.phase} />
       <dl className="compute-facts">
         <div><dt>App</dt><dd>{job.owner_app || "—"}</dd></div>
+        {job.target && <><div><dt>Target</dt><dd>{job.target}</dd></div><div><dt>Executor</dt><dd>RunPod Serverless</dd></div></>}
         <div><dt>Resource class</dt><dd>{job.resource_class}</dd></div>
         <div><dt>Command timeout</dt><dd>{job.timeout_s}s</dd></div>
-        <div><dt>Exit code</dt><dd>{job.exit_code ?? "—"}</dd></div>
+        {!job.target && <div><dt>Exit code</dt><dd>{job.exit_code ?? "—"}</dd></div>}
         <div><dt>Started</dt><dd>{formatDate(job.started_at)}</dd></div>
         <div><dt>Finished</dt><dd>{formatDate(job.completed_at)}</dd></div>
       </dl>
@@ -221,10 +231,10 @@ function Detail({ projectId, installId, appName, id, knownStatus, revision, clos
         </> : <button type="button" className="compute-button danger" onClick={() => setConfirm(true)}>Cancel job</button>}
       </div>}
       {actionError && <p role="alert" className="compute-notice danger">{actionError}</p>}
-      {job.status === "cancelling" && <p role="status" className="compute-meta">Waiting for the sandbox to stop.</p>}
-      <h3>Output</h3>
+      {job.status === "cancelling" && <p role="status" className="compute-meta">{job.target ? "Waiting for RunPod to confirm cancellation." : "Waiting for the sandbox to stop."}</p>}
+      <h3>{job.target ? "Result" : "Output"}</h3>
       {job.output_truncated && <p className="compute-meta">{job.output ? "Captured output was truncated." : "Captured output is unavailable."}</p>}
-      {job.output ? <pre tabIndex={0}>{job.output}</pre> : !job.output_truncated && <p className="compute-meta">{["queued", "running", "cancelling"].includes(job.status) ? "Output will appear after the job finishes." : "No output captured."}</p>}
+      {job.result !== undefined ? <pre tabIndex={0}>{JSON.stringify(job.result, null, 2)}</pre> : job.output ? <pre tabIndex={0}>{job.output}</pre> : !job.output_truncated && <p className="compute-meta">{["queued", "running", "cancelling"].includes(job.status) ? "Results appear after the job finishes." : "No result captured."}</p>}
     </>}
   </aside>;
 }
@@ -236,7 +246,7 @@ const styles = `
 .compute-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:0 0 18px!important}.compute-stat,.compute-card{border:1px solid var(--cp-line);border-radius:12px;background:var(--cp-card);min-width:0}.compute-stat{padding:14px 16px}.compute-stat dt,.compute-facts dt{color:var(--cp-muted);font-size:12px}.compute-stat dd{font-size:25px;font-weight:650;font-variant-numeric:tabular-nums;margin-top:3px}.compute-layout{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;align-items:start}.compute-layout.has-detail{grid-template-columns:minmax(0,1.65fr) minmax(270px,1fr)}
 .compute-tabs{display:flex;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--cp-line);padding:0 15px}.compute-tabs button{font:inherit;font-weight:550;color:var(--cp-muted);border:0;border-bottom:2px solid transparent;background:none;padding:11px 2px 9px;white-space:nowrap;cursor:pointer}.compute-tabs button[aria-pressed=true]{color:var(--cp-text);border-color:var(--cp-accent)}.compute-tabs button span{font-size:11px;color:var(--cp-muted);margin-left:7px;font-variant-numeric:tabular-nums}
 .compute-table-wrap{overflow:auto}.compute-panel table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}.compute-panel :is(th,td){padding:11px 14px;border-bottom:1px solid var(--cp-line);vertical-align:middle}.compute-panel th{font-weight:550;font-size:12px;color:var(--cp-muted);white-space:nowrap}.compute-panel tr:last-child td{border-bottom:0}.compute-panel tr.selected td{background:color-mix(in srgb,var(--cp-accent) 9%,transparent)}.compute-link{border:0;padding:0;background:none;color:var(--cp-text);font:inherit;font-weight:650;cursor:pointer}.compute-link:hover{text-decoration:underline;color:var(--cp-accent)}.compute-meta{font-size:12px;overflow-wrap:anywhere}.compute-panel td .compute-meta{max-width:290px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.compute-num{font-variant-numeric:tabular-nums}.compute-date{white-space:nowrap}.compute-empty{padding:37px 20px;text-align:center;color:var(--cp-muted)}.compute-table-note{padding:9px 14px;border-top:1px solid var(--cp-line);font-size:12px;color:var(--cp-muted)}
-.compute-status{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--cp-line);border-radius:99px;color:var(--cp-muted);padding:3px 8px;white-space:nowrap;font-size:11px;font-weight:600}.compute-status span{width:5px;height:5px;background:currentColor;border-radius:50%}.compute-status.ok{color:var(--color-success,#76cfae)}.compute-status.running{color:var(--cp-accent)}.compute-status.failed{color:var(--color-error,#e78582)}.compute-status.cancelling{color:var(--color-warning,#e5b970)}
+.compute-status{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--cp-line);border-radius:99px;color:var(--cp-muted);padding:3px 8px;white-space:nowrap;font-size:11px;font-weight:600}.compute-status span{width:5px;height:5px;background:currentColor;border-radius:50%}.compute-status.ok{color:var(--color-success,#76cfae)}.compute-status.running{color:var(--cp-accent)}.compute-status.failed{color:var(--color-error,#e78582)}.compute-status.cancelling,.compute-status.submission_unknown,.compute-status.outcome_unknown{color:var(--color-warning,#e5b970)}
 .compute-detail{padding:15px 16px}.compute-detail-head{margin-bottom:12px}.compute-detail h2{font-size:17px;font-weight:650}.compute-detail h3{margin:16px 0 6px;font-size:13px;font-weight:650}.compute-facts{display:grid;grid-template-columns:1fr 1fr;gap:10px 12px;margin:12px 0!important}.compute-facts dd{font-size:13px;overflow-wrap:anywhere}.compute-notice{margin:0 0 14px;padding:9px 12px;border:1px solid var(--cp-line);border-radius:8px;color:var(--cp-muted);background:var(--cp-card);overflow-wrap:anywhere}.compute-cancel{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0}.compute-cancel p{width:100%}.compute-panel pre{margin:6px 0 0;overflow:auto;max-height:300px;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px;border-radius:8px;border:1px solid var(--cp-line);background:var(--cp-bg);font-size:12px}
 @media(max-width:930px){.compute-layout.has-detail{grid-template-columns:minmax(0,1fr)}.compute-detail{grid-row:1}}@media(max-width:620px){.compute-panel{padding:16px}.compute-stats{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.compute-panel .compute-date{display:none}.compute-panel :is(th,td){padding:9px 10px}.compute-panel td .compute-meta{max-width:130px}}
 `;

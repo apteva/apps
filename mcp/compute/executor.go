@@ -27,7 +27,7 @@ func (a *App) dispatchTick(ctx context.Context, app *sdk.AppCtx) error {
 		return nil
 	}
 	db := app.AppDB()
-	pending, err := queryJobs(db, `status IN ('running','cancelling') ORDER BY id`)
+	pending, err := queryJobs(db, `executor='containers' AND status IN ('running','cancelling') ORDER BY id`)
 	if err != nil {
 		return err
 	}

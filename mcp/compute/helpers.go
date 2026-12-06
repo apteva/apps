@@ -108,6 +108,6 @@ func emitJob(ctx *sdk.AppCtx, topic string, job *ComputeJob) {
 	ctx.EmitWithProject("compute."+topic, job.ProjectID, map[string]any{
 		"id": job.ID, "owner_app": job.OwnerApp, "owner_ref": job.OwnerRef, "priority": job.Priority,
 		"resource_class": job.ResourceClass, "pool": job.Pool, "host_id": job.HostID, "executor": job.Executor,
-		"status": job.Status, "progress_pct": job.ProgressPct,
+		"status": job.Status, "progress_pct": job.ProgressPct, "target": job.Target, "phase": job.Phase,
 	})
 }

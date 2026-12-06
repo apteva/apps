@@ -96,3 +96,16 @@ test("project changes discard selection and pending responses", async () => {
   expect(container.querySelector("aside")).toBeNull();
   expect(container.textContent).not.toContain("render complete");
 });
+
+test("shows RunPod routing and structured output in job detail", async () => {
+  const invocation = { ...completed, target: "text-inference", executor: "runpod", output: undefined, result: { text: "hello" } };
+  globalThis.fetch = (async (input: string) => input.includes("/summary")
+    ? json({ counts: { ok: 1 }, pending: [], running: [], recent: [{ ...invocation, result: undefined }], enabled: true })
+    : json({ job: invocation })) as typeof fetch;
+  await open();
+  await click("Recent runs");
+  await click("#9");
+  expect(container.querySelector("aside")?.textContent).toContain("RunPod Serverless");
+  expect(container.querySelector("aside")?.textContent).toContain("text-inference");
+  expect(container.querySelector("pre")?.textContent).toContain('"text": "hello"');
+});
