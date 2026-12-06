@@ -202,7 +202,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: storage/local-v0.15.1-dev.1
+    ref: storage/v0.15.1-dev.1
     entry: mcp/storage
   port: 8080
   health_check: /health
