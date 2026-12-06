@@ -176,7 +176,21 @@ func TestMoveRoundTripEveryAdapter(t *testing.T) {
 			a, te := placementApp(t)
 			seed(t, a, "crm", adapter, 300)
 			seed(t, a, "other", adapter, 5)
-			want := run(t, a, "find", map[string]any{"database": "crm", "collection": "items", "where": map[string]any{"field": "id", "op": "gte", "value": "r0100"}, "orderBy": []any{map[string]any{"field": "id"}}, "limit": 3})
+			findPage := func(cursor string) map[string]any {
+				t.Helper()
+				return asMap(t, run(t, a, "find", map[string]any{
+					"database": "crm", "collection": "items",
+					"where":   map[string]any{"field": "id", "op": "gte", "value": "r0100"},
+					"orderBy": []any{map[string]any{"field": "id"}},
+					"limit":   3, "cursor": cursor,
+				}))
+			}
+			want := findPage("")
+			cursor, _ := want["nextCursor"].(string)
+			if cursor == "" {
+				t.Fatal("expected a cursor from the first page")
+			}
+			wantNext := findPage(cursor)
 
 			move(t, a, "crm", "engine-1")
 			if h := homeOf(t, a, "crm"); h != "engine-1" {
@@ -194,8 +208,17 @@ func TestMoveRoundTripEveryAdapter(t *testing.T) {
 			if _, e := os.Stat(filepath.Join(a.manager.Root(), "databases", id)); !os.IsNotExist(e) {
 				t.Fatal("parent kept its copy")
 			}
-			if got := run(t, a, "find", map[string]any{"database": "crm", "collection": "items", "where": map[string]any{"field": "id", "op": "gte", "value": "r0100"}, "orderBy": []any{map[string]any{"field": "id"}}, "limit": 3}); !reflect.DeepEqual(asMap(t, got), asMap(t, want)) {
-				t.Fatalf("find after move: %v want %v", got, want)
+			for i, pages := range [][2]map[string]any{{findPage(""), want}, {findPage(cursor), wantNext}} {
+				// Cursor tokens contain a wall-clock expiry. A cursor issued
+				// before the move must still continue the same page afterward.
+				for _, page := range pages {
+					if token, ok := page["nextCursor"].(string); ok {
+						page["nextCursor"] = token != ""
+					}
+				}
+				if !reflect.DeepEqual(pages[0], pages[1]) {
+					t.Fatalf("page %d after move: %v, want %v", i+1, pages[0], pages[1])
+				}
 			}
 			// Writes and schema changes go to the engine component.
 			run(t, a, "insert", map[string]any{"database": "crm", "collection": "items", "records": []any{map[string]any{"id": "x1", "n": "1"}}})
