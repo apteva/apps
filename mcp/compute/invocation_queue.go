@@ -45,7 +45,7 @@ func (a *App) dispatchInvocations(ctx context.Context, app *sdk.AppCtx) error {
 	}
 	now := time.Now().UnixMilli()
 	var candidates []invocationCandidate
-	for _, executor := range []string{runpodExecutor, httpExecutor, instancesExecutor} {
+	for _, executor := range []string{runpodExecutor, runpodDirectExecutor, httpExecutor, instancesExecutor} {
 		slots := remoteActions
 		for _, activeExecutor := range a.remoteRuns {
 			if activeExecutor == executor {
@@ -79,7 +79,7 @@ func (a *App) dispatchInvocations(ctx context.Context, app *sdk.AppCtx) error {
 	return nil
 }
 
-// Separate action slots keep slow HTTP requests from delaying status checks for
+// Separate action slots keep direct requests from delaying status checks for
 // accepted RunPod jobs. The dispatcher lock protects the active IDs.
 func (a *App) invocationCandidates(db *sql.DB, executor string, slots int, now int64) ([]invocationCandidate, error) {
 	rows, err := db.Query(`SELECT j.id, j.status='queued', j.priority FROM compute_invocations i JOIN compute_jobs j ON j.id=i.job_id
@@ -129,9 +129,10 @@ func (a *App) startInvocationAction(app *sdk.AppCtx, candidate invocationCandida
 		defer func() { a.mu.Lock(); delete(a.remoteRuns, id); a.mu.Unlock() }()
 		scoped := app.WithProject(job.project)
 		var err error
-		if executor == runpodExecutor {
+		switch executor {
+		case runpodExecutor, runpodDirectExecutor:
 			err = a.advanceRunPod(scoped, id, launchSubmission)
-		} else {
+		default:
 			err = a.advanceWorkerInvocation(scoped, id)
 		}
 		if err != nil {
@@ -181,7 +182,7 @@ func finishInvocation(app *sdk.AppCtx, job invocation, status, message string, r
 		return err
 	}
 	defer tx.Rollback()
-	// Serialize cancellation with completion while a plain worker request is
+	// Serialize cancellation with completion while a direct request is
 	// still in preparation. Once armed, the HTTP response owns the outcome.
 	if job.executor != runpodExecutor {
 		var state, phase string

@@ -57,7 +57,7 @@ func (a *App) runWorkerInvocation(app *sdk.AppCtx, job invocation) error {
 		return finishInvocation(app, job, statusFailed, "Job expired before Compute could contact the worker.", nil)
 	}
 	deadline := time.Now().Add(time.Duration(job.timeout) * time.Second)
-	armed, err := armWorkerInvocation(app.AppDB(), job.id, deadline.UnixMilli())
+	armed, err := armDirectInvocation(app.AppDB(), job.id, deadline.UnixMilli())
 	if err != nil || !armed {
 		return err
 	}
@@ -80,7 +80,7 @@ func (a *App) runWorkerInvocation(app *sdk.AppCtx, job invocation) error {
 	return finishInvocation(app, job, result.status, result.message, result.output)
 }
 
-func armWorkerInvocation(db *sql.DB, id, deadline int64) (bool, error) {
+func armDirectInvocation(db *sql.DB, id, deadline int64) (bool, error) {
 	tx, err := db.Begin()
 	if err != nil {
 		return false, err

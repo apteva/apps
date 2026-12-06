@@ -98,6 +98,12 @@ func (a *App) toolInvoke(callCtx context.Context, app *sdk.AppCtx, owner *sdk.Ca
 		if err != nil {
 			return nil, err
 		}
+		if target.Executor == runpodDirectExecutor {
+			if err := validateRunPodDirectInput(req.Input); err != nil {
+				return nil, err
+			}
+			req.Timeout = min(req.Timeout, runpodDirectMaxSeconds)
+		}
 		if err := prepareInvokeTarget(app, owner.ProjectID, &target); err != nil {
 			return nil, err
 		}

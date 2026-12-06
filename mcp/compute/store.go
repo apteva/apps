@@ -28,7 +28,7 @@ var (
 	errNotFound                      = errors.New("job not found")
 	errAlreadyFinished               = errors.New("job has already finished")
 	errUnknownCancellation           = errors.New("cancellation cannot be confirmed for a job with an unknown outcome")
-	errWorkerCancellationUnsupported = errors.New("the worker has no cancellation operation and the request has already started")
+	errWorkerCancellationUnsupported = errors.New("the request has already started and the executor has no cancellation operation")
 )
 
 type ComputeJob struct {
@@ -391,6 +391,9 @@ func scanJob(row scanner) (*ComputeJob, error) {
 		&job.workloadName, &job.workloadID, &job.finishStatus, &job.OutputTruncated, &job.Target, &job.Phase, &job.Output, &result)
 	if err != nil {
 		return nil, err
+	}
+	if job.Executor == runpodDirectExecutor {
+		job.Executor = runpodExecutor
 	}
 	if result != "" {
 		job.Result = json.RawMessage(result)

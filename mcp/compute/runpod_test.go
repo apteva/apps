@@ -16,6 +16,8 @@ const runpodConfig = `[{"name":"text-inference","executor":"runpod","connection_
 
 type runpodTestPlatform struct {
 	mockPlatform
+	sdk.RuntimeClient
+	catalog []sdk.RuntimeCatalogIntegrationTool
 	project string
 	execute func(context.Context, int64, string, map[string]any) (*sdk.ExecuteResult, error)
 }
@@ -30,6 +32,13 @@ func (p runpodTestPlatform) GetConnection(id int64) (*sdk.PlatformConnection, er
 
 func (p runpodTestPlatform) ExecuteIntegrationToolContext(ctx context.Context, id int64, tool string, args map[string]any) (*sdk.ExecuteResult, error) {
 	return p.execute(ctx, id, tool, args)
+}
+
+func (p runpodTestPlatform) ListRuntimeCatalogIntegrationTools(slug string) ([]sdk.RuntimeCatalogIntegrationTool, error) {
+	if slug != runpodExecutor {
+		return nil, errors.New("unexpected integration catalog")
+	}
+	return p.catalog, nil
 }
 
 func runpodReply(code int, data string) (*sdk.ExecuteResult, error) {
