@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"time"
@@ -15,12 +16,21 @@ import (
 var runPodManagedID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 type runPodManagedEndpoint struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Type    string `json:"type"`
-	Image   string `json:"image"`
-	Timeout int    `json:"timeout"`
-	Workers struct {
+	ID        string            `json:"id"`
+	Name      string            `json:"name"`
+	Type      string            `json:"type"`
+	Image     string            `json:"image"`
+	Timeout   int               `json:"timeout"`
+	Ports     []string          `json:"ports"`
+	Env       map[string]string `json:"env"`
+	FlashBoot string            `json:"flashboot"`
+	Scaling   struct {
+		Type         string `json:"type"`
+		RequestCount int    `json:"requestCount"`
+	} `json:"scaling"`
+	Args     string `json:"args"`
+	Registry string `json:"registry"`
+	Workers  struct {
 		Min  *int `json:"min"`
 		Max  int  `json:"max"`
 		Idle int  `json:"idleTimeout"`
@@ -47,7 +57,7 @@ type runPodWorkerObservation struct {
 	} `json:"workers"`
 }
 
-func verifyRunPodManagement(app *sdk.AppCtx) error {
+func verifyRunPodManagement(app *sdk.AppCtx, direct bool) error {
 	catalog := app.RuntimeAPI()
 	if catalog == nil {
 		return errors.New("managed targets require the RunPod v2 integration catalog")
@@ -64,7 +74,9 @@ func verifyRunPodManagement(app *sdk.AppCtx) error {
 		}
 		if tool.Name == "create_endpoint" || tool.Name == "update_endpoint" {
 			fields, _ := tool.InputSchema["properties"].(map[string]any)
-			if fields["workers"] == nil || fields["scaling"] == nil {
+			if fields["workers"] == nil || fields["scaling"] == nil ||
+				(direct && (fields["env"] == nil || fields["ports"] == nil || fields["flashboot"] == nil ||
+					(tool.Name == "create_endpoint" && fields["type"] == nil))) {
 				continue
 			}
 		}
@@ -79,20 +91,36 @@ func verifyRunPodManagement(app *sdk.AppCtx) error {
 }
 
 func runPodManagedArgs(spec managedSpec) map[string]any {
-	return map[string]any{
+	args := map[string]any{
 		"image":   spec.Image,
 		"gpu":     map[string]any{"pools": []string{spec.GPUPool}, "count": 1},
 		"workers": map[string]any{"min": 0, "max": spec.MaxWorkers, "idleTimeout": spec.IdleTimeout},
 		"scaling": map[string]any{"type": "QUEUE_DELAY", "queueDelay": 1},
 		"timeout": spec.Timeout * 1000,
 	}
+	if spec.Mode == "direct" {
+		args["scaling"] = map[string]any{"type": spec.scaler(), "requestCount": 1}
+		args["ports"] = spec.servingPorts()
+		args["env"] = spec.servingEnvironment()
+		args["flashboot"] = spec.flashBootMode()
+	}
+	return args
 }
 
 func runPodMatchesSpec(endpoint runPodManagedEndpoint, spec managedSpec) bool {
-	return endpoint.Type == "QUEUE" && endpoint.Image == spec.Image && endpoint.Timeout == spec.Timeout*1000 &&
+	matches := endpoint.Type == spec.providerType() && endpoint.Image == spec.Image && endpoint.Timeout == spec.Timeout*1000 &&
 		endpoint.Workers.Min != nil && *endpoint.Workers.Min == 0 && endpoint.Workers.Max == spec.MaxWorkers && endpoint.Workers.Idle == spec.IdleTimeout &&
 		endpoint.GPU.Count == 1 && slices.Equal(endpoint.GPU.Pools, []string{spec.GPUPool}) &&
 		len(endpoint.NetworkVolumes)+len(endpoint.Mounts.Network)+len(endpoint.Mounts.Global)+len(endpoint.Mounts.External) == 0
+	if !matches || spec.Mode != "direct" {
+		return matches
+	}
+	ports := slices.Clone(endpoint.Ports)
+	slices.Sort(ports)
+	return spec.Serving != nil && endpoint.Args == "" && endpoint.Registry == "" &&
+		endpoint.Scaling.Type == spec.scaler() && endpoint.Scaling.RequestCount == 1 &&
+		endpoint.FlashBoot == spec.flashBootMode() && slices.Equal(ports, spec.servingPorts()) &&
+		maps.Equal(endpoint.Env, spec.servingEnvironment())
 }
 
 type managementError struct{ status int }

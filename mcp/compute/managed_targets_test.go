@@ -14,7 +14,7 @@ import (
 func managementCatalog() []sdk.RuntimeCatalogIntegrationTool {
 	var tools []sdk.RuntimeCatalogIntegrationTool
 	for _, name := range []string{"list_endpoints", "get_endpoint", "list_endpoint_workers", "create_endpoint", "update_endpoint", "delete_endpoint"} {
-		tools = append(tools, sdk.RuntimeCatalogIntegrationTool{Name: name, InputSchema: map[string]any{"properties": map[string]any{"workers": true, "scaling": true}}})
+		tools = append(tools, sdk.RuntimeCatalogIntegrationTool{Name: name, InputSchema: map[string]any{"properties": map[string]any{"workers": true, "scaling": true, "env": true, "ports": true, "type": true, "flashboot": true}}})
 	}
 	return tools
 }
@@ -26,10 +26,16 @@ func managedFixtureSpec(connection int64, image string) managedSpec {
 
 func managedConfig(project string, spec managedSpec) map[string]string {
 	image, _, _ := strings.Cut(spec.Image, "@")
-	raw, _ := json.Marshal(map[string]managedPolicy{project: {
+	policy := managedPolicy{
 		Managers: []string{"media"}, Connections: []int64{spec.ConnectionID}, ImagePrefixes: []string{image + "@"}, GPUPools: []string{spec.GPUPool},
 		MaxWorkers: 1, MaxTargets: 1,
-	}})
+	}
+	if spec.Serving != nil {
+		policy.DirectOperations = []string{spec.Serving.Operation, runpodDirectOperation}
+		policy.ArtifactPrefixes = []string{"https://assets.example.com/models/"}
+		policy.ConfigKeys = []string{"MODEL_VARIANT"}
+	}
+	raw, _ := json.Marshal(map[string]managedPolicy{project: policy})
 	return map[string]string{"managed_target_policy": string(raw), "local_enabled": "false"}
 }
 

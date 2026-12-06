@@ -127,7 +127,7 @@ Compute can cancel a worker job before it sends the POST. After dispatch, HTTP w
 
 ## Managed RunPod targets
 
-Compute can provision a named RunPod Serverless queue endpoint from a digest-pinned worker image. Eligibility comes from the **Managed target policy** installation setting. Configure the approved apps, bounds, and destinations per project. For example:
+Compute can provision named queue and load-balanced direct RunPod Serverless endpoints from digest-pinned worker images. Eligibility comes from the **Managed target policy** installation setting. Configure the approved apps, bounds, and destinations per project. For example:
 
 ```json
 {
@@ -137,7 +137,10 @@ Compute can provision a named RunPod Serverless queue endpoint from a digest-pin
     "image_prefixes": ["example/worker@"],
     "gpu_pools": ["AMPERE_16"],
     "max_targets": 1,
-    "max_workers": 1
+    "max_workers": 1,
+    "direct_operations": ["chat_completion"],
+    "artifact_prefixes": ["https://assets.example.com/models/"],
+    "config_keys": ["MODEL_VARIANT"]
   }
 }
 ```
@@ -162,10 +165,38 @@ A bound manager calls `compute_target_apply` with a `spec` object:
 }
 ```
 
-The apply call returns the target identity, requested revision, and current state. Poll `compute_target_get` with `{"target":"document-render"}` until the target is ready. It reports the deployed revision, effective settings, and a timestamped worker observation. Status calls read the management API so they leave scaled-down workers dormant. Each managed endpoint uses zero minimum workers, one GPU per worker, and no attached persistent volumes. RunPod bills for startup, execution, and the wait before scale-down.
+Omit `mode` or set it to `queue` for the queue API. For a direct target, set `mode: "direct"` and add a `serving` object to the specification. This example uses a worker with an OpenAI-compatible chat handler:
 
-Use the same target name in `compute_submit`. Compute snapshots the endpoint for each accepted job. Reapplying an equivalent specification returns the existing target. For a changed revision, Compute drains accepted jobs, updates the owned endpoint, and verifies the settings and worker rollout before accepting new jobs. If a create response is lost, Compute searches for the recorded deployment name and verifies the configuration before attaching it. An unresolved create stays visible for reconciliation.
+```json
+{
+  "mode": "direct",
+  "serving": {
+    "port": 8080,
+    "health_port": 8080,
+    "health_path": "/health",
+    "operation": "chat_completion"
+  },
+  "artifacts": {
+    "model": {
+      "url": "https://assets.example.com/models/model.gguf",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  "config": { "MODEL_VARIANT": "compact" },
+  "zero_idle_cost": true,
+  "min_workers": 0,
+  "flashboot": true
+}
+```
+
+The operation must appear in the project's `direct_operations` policy and in the active RunPod catalog. Use an Apteva Server and catalog that expose validated hostname templates. Choose operations with a fixed worker route, an `endpointId` hostname parameter, and a synchronous JSON response. A managed target pins the operation. Compute forwards workload fields through the bound connection and supplies the endpoint ID. For chat, pass the usual non-streaming request. For other operations, follow their workload schema. Successful JSON is available as `job.result`. If the result is uncertain, Compute records `outcome_unknown` and returns that job on an idempotent retry. Job details include `provider_http_status` and `provider_request_id` when available.
+
+The worker image starts its own server. RunPod receives the readiness path and ports as `HEALTH_CHECK_PATH`, `PORT`, and `PORT_HEALTH`. The latter defaults to the serving port and the path defaults to `/ping`. The optional `config` fields become environment variables and must use operator-approved non-secret keys. The optional artifacts are passed as a JSON object in `APTEVA_ARTIFACTS`. The image is responsible for retrieving artifacts and verifying their SHA-256 digests. FlashBoot is optional. RunPod's v2 management API does not expose a provider-managed model cache.
+
+The apply call returns the target identity, requested revision, and current state. Poll `compute_target_get` with `{"target":"document-render"}` until the target is ready. It reports the deployed revision, effective scaling, running worker count, and timestamped worker states. A target can remain ready while its workers are scaled down. Status calls read the management API so they leave scaled-down workers dormant. Each managed endpoint uses zero minimum workers, one GPU per worker, and no attached persistent volumes. RunPod bills for startup, execution, and the wait before scale-down.
+
+Use the same target name in `compute_submit`. Compute snapshots the endpoint for each accepted job. Reapplying an equivalent specification returns the existing target. For a changed revision, Compute drains accepted jobs, updates the owned endpoint, and verifies the settings and worker rollout before accepting new jobs. Use a new target name to change the serving mode. If a create response is lost, Compute searches for the recorded deployment name and verifies the configuration before attaching it. An unresolved create stays visible for reconciliation.
 
 Call `compute_target_delete` with the target name to close admission and drain accepted jobs before deletion. Only the original managing app installation can mutate a managed target. Compute confirms deletion through a management read. Operator-configured targets continue to use their existing configuration.
 
-The optional `TestManagedRunPodLive` test uses a new database and a disposable endpoint with one maximum worker. It requires `COMPUTE_RUNPOD_LIVE=1`, a local Server at port 5280, and the environment variables `COMPUTE_RUNPOD_ADMIN_KEY_FILE`, `COMPUTE_RUNPOD_INSTALL_ID`, `COMPUTE_RUNPOD_CONNECTION_ID`, `COMPUTE_RUNPOD_PROJECT`, and `COMPUTE_RUNPOD_WORKER_IMAGE`. The image must be a queue worker that responds to a hello-world greeting. The test creates a billable workload and retires it after verification.
+The optional `TestManagedRunPodLive` test uses a new database and a disposable endpoint with one maximum worker. It requires `COMPUTE_RUNPOD_LIVE=1`, a local Server at port 5280, and the environment variables `COMPUTE_RUNPOD_ADMIN_KEY_FILE`, `COMPUTE_RUNPOD_INSTALL_ID`, `COMPUTE_RUNPOD_CONNECTION_ID`, `COMPUTE_RUNPOD_PROJECT`, and `COMPUTE_RUNPOD_WORKER_IMAGE`. By default the image must be a queue worker that responds to a hello-world greeting. To test direct mode, set `COMPUTE_RUNPOD_DIRECT_OPERATION` to an installed operation for a disposable HTTP test image that returns a UUID, serves on port 8080, and responds to `/status/200` for readiness. The test creates a billable workload and retires it after verification.

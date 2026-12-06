@@ -93,7 +93,7 @@ func createManagedTarget(ctx context.Context, app *sdk.AppCtx, target managedTar
 	if err := verifyRunPodBinding(app, target.project, target.connection); err != nil {
 		return managedState(db, target, "failed", err.Error(), 0)
 	}
-	if err := verifyRunPodManagement(app); err != nil {
+	if err := verifyManagedCatalog(app, target.requested); err != nil {
 		return managedState(db, target, "failed", err.Error(), 0)
 	}
 	armed, err := changed(db.Exec(`UPDATE compute_managed_targets SET state='creating' WHERE id=? AND state='pending' AND delete_requested=0`, target.ID))
@@ -103,13 +103,13 @@ func createManagedTarget(ctx context.Context, app *sdk.AppCtx, target managedTar
 	target.State = "creating"
 	args := runPodManagedArgs(target.requested)
 	args["name"] = target.providerName
-	args["type"] = "QUEUE"
+	args["type"] = target.requested.providerType()
 	var endpoint runPodManagedEndpoint
 	err = runPodManage(ctx, app, target, "create_endpoint", args, &endpoint)
 	if runPodTargetRejected(err) {
 		return managedState(db, target, "failed", err.Error(), 0)
 	}
-	if err != nil || endpoint.Name != target.providerName || !runPodManagedID.MatchString(endpoint.ID) {
+	if err != nil || endpoint.Name != target.providerName || !runPodManagedID.MatchString(endpoint.ID) || (target.requested.Mode == "direct" && !targetNamePattern.MatchString(endpoint.ID)) {
 		return managedState(db, target, "create_unknown", "Create may have been accepted. Compute will look for the recorded endpoint name.", 5*time.Second)
 	}
 	return recordManagedProviderID(db, target, endpoint.ID)
@@ -175,6 +175,9 @@ func updateManagedTarget(ctx context.Context, app *sdk.AppCtx, target managedTar
 	if err := verifyRunPodBinding(app, target.project, target.connection); err != nil {
 		return managedState(db, target, target.State, err.Error(), 15*time.Second)
 	}
+	if err := verifyManagedCatalog(app, target.requested); err != nil {
+		return managedState(db, target, target.State, err.Error(), 15*time.Second)
+	}
 	endpoint, err := confirmOwnedEndpoint(ctx, app, target)
 	if err != nil {
 		return managedState(db, target, target.State, err.Error(), 15*time.Second)
@@ -220,7 +223,7 @@ func inspectManagedTarget(ctx context.Context, app *sdk.AppCtx, target managedTa
 	}
 	if !runPodMatchesSpec(endpoint, target.requested) {
 		if target.State == "verifying" {
-			return managedState(db, target, "failed", "RunPod did not report the requested image, worker limits, timeout and storage settings.", 0)
+			return managedState(db, target, "failed", "RunPod did not report the requested endpoint configuration.", 0)
 		}
 		return managedState(db, target, target.State, "Waiting for RunPod to report the requested revision.", 10*time.Second)
 	}
@@ -239,7 +242,7 @@ func publishManagedObservation(ctx context.Context, app *sdk.AppCtx, target mana
 	}
 	if target.State == "update_sent" || target.State == "updating" {
 		for _, worker := range observation.Workers {
-			if worker.Status == "RUNNING" && worker.Stale {
+			if worker.Status != "IDLE" && worker.Stale {
 				return managedState(db, target, target.State, "Waiting for workers on the previous revision to stop.", 5*time.Second)
 			}
 		}
