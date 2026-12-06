@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { File, FileAudio, FileImage, FileVideo, Folder } from "lucide-react";
 import { formatSize, TransfersDialog, useTransfers } from "./Transfers";
 import { storageStyles } from "./storageStyles";
+import { BulkFileDialog, type BulkAction, type BulkFileResponse } from "./BulkFileActions";
 
 // Inlined SDK app-event subscription. Panels are runtime-bundled
 // standalone .mjs files and each app is independently installable
@@ -130,10 +131,14 @@ interface BrowsePage {
   total_files: number;
   total_folders: number;
 }
+type BrowseResponse = Omit<BrowsePage, "files"> & {
+  files: (Omit<FileRow, "id"> & { id: string | number; id_string?: string })[];
+};
 const API = "/api/apps/storage";
 type Sort = "name_asc" | "name_desc";
 const browseKey = (folder: string, offset: number, limit: number, sort: Sort) => JSON.stringify([folder, offset, limit, sort]);
 const pageButton = "rounded border border-border px-2.5 py-1 hover:bg-bg-input disabled:opacity-40";
+const bulkBatchSize = 50;
 
 function formatDate(s?: string): string {
   if (!s) return "-";
@@ -166,6 +171,13 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const setSelected = (f: FileRow | null) => setSelectedId(f ? String(f.id) : null);
   const [showTransfers, setShowTransfers] = useState(false);
+  const [bulkMode, setBulkMode] = useState(false);
+  const [checked, setChecked] = useState(() => new Map<string, string>());
+  const [bulkAction, setBulkAction] = useState<BulkAction["action"] | null>(null);
+  const [bulkPending, setBulkPending] = useState(false);
+  const [bulkProcessed, setBulkProcessed] = useState(0);
+  const [bulkFeedback, setBulkFeedback] = useState<{ summary: string; failures: { name: string; error: string }[] }>();
+  const allCheckbox = useRef<HTMLInputElement>(null);
 
   const withParams = useCallback((extra: Record<string, string>) => {
     const u = new URLSearchParams({ project_id: projectId, install_id: String(installId), ...extra });
@@ -191,6 +203,9 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
   const page = listing?.key === listingScope ? listing.page : undefined;
   const folders = page?.folders ?? [];
   const files = page?.files ?? [];
+  const showBulkChecks = bulkMode && files.length > 0;
+  const pageChecked = files.filter((file) => checked.has(String(file.id))).length;
+  const wholePageChecked = files.length > 0 && pageChecked === files.length;
   const selected = files.find(f => String(f.id) === selectedId) || null;
   const error = loadError?.key === listingScope ? loadError.message : "";
   const load: (background?: boolean) => Promise<void> = useCallback(async (background = false) => {
@@ -208,11 +223,12 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
       setLoadError(undefined);
     }
     try {
-      const result = await api<BrowsePage>("GET", "/browse", {
+      const result = await api<BrowseResponse>("GET", "/browse", {
         folder, limit: String(limit), offset: String(offset), sort,
       }, undefined, controller.signal);
       if (generation !== loadGeneration.current || currentListingScope.current !== listingScope) return;
-      setListing({ key: browseKey(folder, result.offset, limit, sort), page: result });
+      const files = result.files.map(({ id_string, ...file }) => ({ ...file, id: id_string ?? String(file.id) }));
+      setListing({ key: browseKey(folder, result.offset, limit, sort), page: { ...result, files } });
       setLoadError(undefined);
       if (result.offset !== offset) setPosition({ folder, offset: result.offset, limit, sort });
     } catch (e) {
@@ -243,6 +259,10 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
     };
   }, [load]);
 
+  useEffect(() => {
+    if (allCheckbox.current) allCheckbox.current.indeterminate = pageChecked > 0 && !wholePageChecked;
+  }, [pageChecked, wholePageChecked, showBulkChecks]);
+
   function scheduleRefresh() {
     if (refreshTimer.current) return;
     refreshTimer.current = setTimeout(() => {
@@ -256,6 +276,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
 
   useAppEvents("storage", projectId, ev => {
     if (ev.install_id && ev.install_id !== installId) return;
+    if (bulkPending) return;
     if (pendingTransfers && ev.topic === "file.added") return;
     if (["file.added", "file.deleted", "file.updated"].includes(ev.topic)) {
       scheduleRefresh();
@@ -264,7 +285,69 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
 
   function navigate(nextFolder: string, nextOffset: number, nextLimit = limit, nextSort = sort) {
     setSelected(null);
+    if (nextFolder !== folder) {
+      setBulkMode(false);
+      setChecked(new Map());
+      setBulkFeedback(undefined);
+    }
     setPosition({ folder: nextFolder, offset: nextOffset, limit: nextLimit, sort: nextSort });
+  }
+
+  function toggleBulkMode() {
+    if (bulkMode) setChecked(new Map());
+    else setSelected(null);
+    setBulkMode(!bulkMode);
+  }
+
+  function checkFiles(nextFiles: FileRow[], value: boolean) {
+    setChecked((previous) => {
+      const next = new Map(previous);
+      for (const file of nextFiles) {
+        const id = String(file.id);
+        if (value) next.set(id, file.name);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }
+
+  async function applyBulk(action: BulkAction) {
+    if (bulkPending || !checked.size) return;
+    const ids = Array.from(checked.keys());
+    const changed = new Set<string>();
+    const failures: { name: string; error: string }[] = [];
+    setBulkPending(true);
+    setBulkProcessed(0);
+    setBulkFeedback(undefined);
+    try {
+      for (let start = 0; start < ids.length; start += bulkBatchSize) {
+        const batch = ids.slice(start, start + bulkBatchSize);
+        const response = await api<BulkFileResponse>("POST", "/files/bulk", undefined, { ...action, ids: batch });
+        const results = new Map(response.results.map((result) => [result.id, result]));
+        for (const id of batch) {
+          const result = results.get(id);
+          if (result && !result.error) changed.add(id);
+          else failures.push({ name: checked.get(id)!, error: result?.error ?? "Storage did not confirm this file" });
+        }
+        setBulkProcessed(start + batch.length);
+      }
+    } catch (error) {
+      const message = (error as Error).message;
+      for (const id of ids.slice(changed.size + failures.length)) {
+        failures.push({ name: checked.get(id)!, error: message });
+      }
+    } finally {
+      setChecked((previous) => new Map(Array.from(previous).filter(([id]) => !changed.has(id))));
+      setSelectedId((id) => id && changed.has(id) && action.action !== "visibility" ? null : id);
+      const verb = action.action === "delete" ? "deleted" : action.action === "move" ? "moved" : `set to ${action.visibility}`;
+      setBulkFeedback({
+        summary: `${changed.size.toLocaleString()} ${changed.size === 1 ? "file" : "files"} ${verb}${failures.length ? ` · ${failures.length.toLocaleString()} could not be confirmed` : ""}`,
+        failures,
+      });
+      setBulkAction(null);
+      setBulkPending(false);
+      void load();
+    }
   }
 
   const handleMakeFolder = async () => {
@@ -479,6 +562,10 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
             disabled={!newFolder.trim()}
             className="px-2 py-1 text-sm border border-border rounded hover:bg-bg-input disabled:opacity-50"
           >+ Folder</button>
+          {(bulkMode || (page?.total_files ?? 0) > 0) && (
+            <button type="button" className={`${pageButton} text-sm ${bulkMode ? "border-accent text-accent" : ""}`}
+              onClick={toggleBulkMode}>{bulkMode ? "Done selecting" : "Select files"}</button>
+          )}
           <button
             type="button"
             onClick={() => setShowTransfers(true)}
@@ -487,6 +574,29 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
         </div>
       </div>
 
+      {bulkMode && checked.size > 0 && (
+        <div className="storage-bulk-toolbar rounded border border-border bg-bg-card px-3 py-2 text-xs" role="group" aria-label="Bulk file actions">
+          <strong role="status">{checked.size.toLocaleString()} selected</strong>
+          <button type="button" className={pageButton} onClick={() => setBulkAction("move")}>Move</button>
+          <button type="button" className={pageButton} onClick={() => setBulkAction("visibility")}>Visibility</button>
+          <button type="button" className={`${pageButton} text-red`} onClick={() => setBulkAction("delete")}>Delete selected</button>
+          <button type="button" className={pageButton} onClick={() => setChecked(new Map())}>Clear selection</button>
+        </div>
+      )}
+      {bulkFeedback && (
+        <div className="storage-bulk-feedback text-xs" role="status">
+          <div className="storage-bulk-toolbar">
+            <span>{bulkFeedback.summary}</span>
+            <button type="button" className={pageButton} onClick={() => setBulkFeedback(undefined)}>Dismiss</button>
+          </div>
+          {bulkFeedback.failures.length > 0 && (
+            <details>
+              <summary>Show failed files</summary>
+              <ul>{bulkFeedback.failures.map((entry, index) => <li key={index}>{entry.name} · {entry.error}</li>)}</ul>
+            </details>
+          )}
+        </div>
+      )}
       {error && <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-red">
         <span>Couldn’t load this folder. {error}</span>
         <button type="button" className={pageButton} onClick={() => void load()}>Retry</button>
@@ -500,6 +610,11 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
           <table className="storage-table w-full table-fixed text-sm">
             <thead className="bg-bg-card text-xs text-text-dim">
               <tr>
+                {showBulkChecks && <th scope="col" className="storage-check-cell">
+                  <input ref={allCheckbox} type="checkbox" aria-label="Select all files on this page"
+                    checked={wholePageChecked} disabled={bulkPending}
+                    onChange={(event) => checkFiles(files, event.currentTarget.checked)} />
+                </th>}
                 <th scope="col" aria-sort={sort === "name_asc" ? "ascending" : "descending"} className="px-3 py-2 text-left font-medium">
                   <button type="button" onClick={() => navigate(folder, 0, limit, sort === "name_asc" ? "name_desc" : "name_asc")}>
                     Name <span aria-hidden="true">{sort === "name_asc" ? "↑" : "↓"}</span>
@@ -514,6 +629,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
             <tbody>
               {folders.map((f) => (
                 <tr key={`folder-${f.path}`} className="border-t border-border hover:bg-bg-input/30">
+                  {showBulkChecks && <td className="storage-check-cell" />}
                   <td className="px-3 py-1.5">
                     <button
                       type="button"
@@ -538,14 +654,20 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
               ))}
               {files.map((f) => {
                 const isSel = selected?.id === f.id;
+                const isChecked = checked.has(String(f.id));
+                const activate = () => bulkMode ? checkFiles([f], !isChecked) : setSelected(f);
                 return (
                   <tr
                     key={f.id}
-                    onClick={() => setSelected(f)}
-                    className={`cursor-pointer border-t border-border ${isSel ? "bg-accent/10" : "hover:bg-bg-input/30"}`}
+                    onClick={activate}
+                    className={`cursor-pointer border-t border-border ${isSel || isChecked ? "bg-accent/10" : "hover:bg-bg-input/30"}`}
                   >
+                    {showBulkChecks && <td className="storage-check-cell" onClick={(event) => event.stopPropagation()}>
+                      <input type="checkbox" aria-label={`Select ${f.name}`} checked={isChecked} disabled={bulkPending}
+                        onChange={(event) => checkFiles([f], event.currentTarget.checked)} />
+                    </td>}
                     <td className="px-3 py-1.5">
-                      <button type="button" aria-pressed={isSel} onClick={(event) => { event.stopPropagation(); setSelected(f); }}
+                      <button type="button" aria-pressed={bulkMode ? isChecked : isSel} onClick={(event) => { event.stopPropagation(); activate(); }}
                         className="flex w-full items-center gap-2 text-left text-text">
                         <FileTile key={`${f.id}:${f.revision}`} kind={fileTileKind(f)} src={f.has_thumbnail ? thumbnailURL(f) : undefined} />
                         <span className="truncate" title={f.name}>{f.name}</span>
@@ -607,6 +729,8 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
       />
     )}
     {showTransfers && <TransfersDialog queue={transfers} folder={folder} onClose={() => setShowTransfers(false)} />}
+    {bulkAction && <BulkFileDialog action={bulkAction} count={checked.size} pending={bulkPending} processed={bulkProcessed}
+      onCancel={() => setBulkAction(null)} onApply={(action) => void applyBulk(action)} />}
     </div>
   );
 }

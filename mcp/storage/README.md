@@ -1,4 +1,4 @@
-# Storage 0.15.0
+# Storage 0.15.1
 
 Storage provides project-scoped file metadata, virtual folders, uploads, search,
 and sharing. Bytes live on disk or in a bound S3-compatible bucket. The Go
@@ -17,6 +17,15 @@ receipt. Completion replay retries stale cleanup; failed releases are logged
 and queued for repair. Startup, periodic sweeps, and new upload admission
 reconcile reservations against completion receipts and cleanup jobs without
 changing saved files or genuine unfinished uploads.
+
+## Version 0.15.1
+
+- The dashboard can generate thumbnails for JPEGs up to 32 megapixels.
+- Choose **Select files** to show checkboxes and select individual files or
+  all files on the current page. Selection carries across pages in the same
+  folder until you choose **Done selecting**. Move, change visibility, or
+  delete the selection together. Deletion requires confirmation, and files whose
+  operation could not be confirmed stay selected for retry.
 
 ## Version 0.15.0
 

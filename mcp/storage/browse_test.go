@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -73,7 +74,8 @@ func TestDashboardBrowsePaginatesFoldersAndFiles(t *testing.T) {
 		}
 		for _, file := range result.Files {
 			seen++
-			if file.Name != fmt.Sprintf("Photo %d.jpg", seen) || !file.HasThumbnail || file.StorageKey != "" {
+			if file.Name != fmt.Sprintf("Photo %d.jpg", seen) || file.IDString != strconv.FormatInt(file.ID, 10) ||
+				!file.HasThumbnail || file.StorageKey != "" {
 				t.Fatalf("unexpected file %d: %+v", seen, file)
 			}
 		}

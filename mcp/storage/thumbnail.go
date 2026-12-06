@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	thumbnailEdge       = 96
-	videoPosterMaxBytes = 64 << 20
+	thumbnailEdge          = 96
+	thumbnailJPEGMaxPixels = 32_000_000
+	videoPosterMaxBytes    = 64 << 20
 )
 
 var (
@@ -139,7 +140,7 @@ func generateThumbnail(ctx context.Context, file *File, kind string) ([]byte, er
 	if len(data) > readMaxBytes {
 		return nil, errThumbnailUnavailable
 	}
-	img, err := decodeBoundedImage(data)
+	img, err := decodeBoundedImage(data, thumbnailJPEGMaxPixels)
 	if err != nil {
 		return nil, errThumbnailUnavailable
 	}

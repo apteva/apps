@@ -166,6 +166,91 @@ test('121-file folder has exact pages, size changes, sort, and a lazy thumbnail'
  await expect(page.locator('tbody tr').first()).toContainText('Photo 121.jpg');
 });
 
+test('bulk selection spans pages, confirms deletion, and retains failed files', async ({page}) => {
+ const largeID = '9007199254740993';
+ let files = Array.from({length:53}, (_, i) => i === 25
+  ? {...row(Number(largeID), 'Note 26.txt'), id_string:largeID}
+  : row(i + 1, `Note ${i + 1}.txt`));
+ const fileID = (file: typeof files[number]) => 'id_string' in file ? file.id_string : String(file.id);
+ const requests: {ids: string[]; action: string; folder?: string; visibility?: string}[] = [];
+ let failOnce = true;
+ await page.route('**/api/apps/storage/**', async route => {
+  const url = new URL(route.request().url());
+  if (url.pathname.includes('/ui/')) return route.continue();
+  if (url.pathname.endsWith('/files/bulk')) {
+   const body = route.request().postDataJSON() as typeof requests[number];
+   requests.push(body);
+   const results = body.ids.map(id => {
+    if (body.action === 'delete' && id === largeID && failOnce) {
+     failOnce = false;
+     return {id,error:'Temporary storage error'};
+    }
+    if (body.action === 'delete' || body.action === 'move') files = files.filter(file => fileID(file) !== id);
+    if (body.action === 'visibility') files = files.map(file => fileID(file) === id ? {...file,visibility:body.visibility!} : file);
+    return {id};
+   });
+   return route.fulfill({ json:{results} });
+  }
+  const limit = Number(url.searchParams.get('limit'));
+  const requested = Number(url.searchParams.get('offset'));
+  const offset = Math.min(requested, Math.floor(Math.max(0, files.length - 1) / limit) * limit);
+  return route.fulfill({json:browse(files.slice(offset, offset + limit), [], offset, files.length)});
+ });
+ await page.goto('/');
+ await expect(page.getByRole('button',{name:'Select files',exact:true})).toBeVisible();
+ await expect(page.locator('.storage-check-cell')).toHaveCount(0);
+ await page.getByRole('button',{name:'Select files',exact:true}).click();
+ await page.getByRole('checkbox',{name:'Select all files on this page'}).check();
+ await page.getByRole('button',{name:'Next',exact:true}).click();
+ await page.getByRole('checkbox',{name:'Select Note 26.txt',exact:true}).check();
+ await expect(page.getByText('26 selected',{exact:true})).toBeVisible();
+ expect(await page.getByRole('checkbox',{name:'Select all files on this page'}).evaluate((input:HTMLInputElement) => input.indeterminate)).toBe(true);
+
+ await page.getByRole('button',{name:'Delete selected',exact:true}).click();
+ const deletion = page.getByRole('dialog',{name:'Delete files'});
+ await expect(deletion.getByText('Permanently delete 26 files?',{exact:false})).toBeVisible();
+ await deletion.getByRole('button',{name:'Cancel',exact:true}).click();
+ expect(requests).toHaveLength(0);
+ await page.getByRole('button',{name:'Delete selected',exact:true}).click();
+ await deletion.getByRole('button',{name:'Delete files',exact:true}).click();
+ await expect(page.getByText('25 files deleted · 1 could not be confirmed',{exact:true})).toBeVisible();
+ await expect(page.getByText('1 selected',{exact:true})).toBeVisible();
+ expect(requests[0].ids).toEqual([...Array.from({length:25},(_,i)=>String(i + 1)),largeID]);
+
+ await page.getByRole('button',{name:'Delete selected',exact:true}).click();
+ await deletion.getByRole('button',{name:'Delete files',exact:true}).click();
+ await expect(page.getByText('1 file deleted',{exact:true})).toBeVisible();
+ expect(requests[1].ids).toEqual([largeID]);
+
+ await page.getByRole('button',{name:'Previous',exact:true}).click();
+ await page.getByRole('checkbox',{name:'Select Note 27.txt',exact:true}).check();
+ await page.getByRole('checkbox',{name:'Select Note 28.txt',exact:true}).check();
+ await page.getByRole('button',{name:'Visibility',exact:true}).click();
+ const visibility = page.getByRole('dialog',{name:'Change visibility'});
+ await visibility.getByRole('combobox').selectOption('public');
+ await visibility.getByRole('button',{name:'Change visibility',exact:true}).click();
+ await expect(page.getByText('2 files set to public',{exact:true})).toBeVisible();
+ expect(requests[2]).toMatchObject({ids:['27','28'],action:'visibility',visibility:'public'});
+
+ await page.getByRole('checkbox',{name:'Select Note 27.txt',exact:true}).check();
+ await page.getByRole('checkbox',{name:'Select Note 28.txt',exact:true}).check();
+ await page.getByRole('button',{name:'Move',exact:true}).click();
+ const move = page.getByRole('dialog',{name:'Move files'});
+ await move.getByRole('textbox').fill('/archive/');
+ await move.getByRole('button',{name:'Move files',exact:true}).click();
+ await expect(page.getByText('2 files moved',{exact:true})).toBeVisible();
+ expect(requests[3]).toMatchObject({ids:['27','28'],action:'move',folder:'/archive/'});
+
+ await page.getByRole('button',{name:'Note 29.txt',exact:true}).click();
+ await expect(page.getByText('1 selected',{exact:true})).toBeVisible();
+ await expect(page.getByRole('checkbox',{name:'Select Note 29.txt',exact:true})).toBeChecked();
+ await page.getByRole('button',{name:'Done selecting',exact:true}).click();
+ await expect(page.locator('.storage-check-cell')).toHaveCount(0);
+ await expect(page.getByRole('group',{name:'Bulk file actions'})).toHaveCount(0);
+ await page.getByRole('button',{name:'Note 29.txt',exact:true}).click();
+ await expect(page.getByRole('complementary',{name:'File details'})).toBeVisible();
+});
+
 test('card events use current file ID and every URL includes scope',async({page})=>{
  let second=0;
  await page.route('**/api/apps/storage/**',async route=>{if(new URL(route.request().url()).pathname.includes("/ui/"))return route.continue();const u=new URL(route.request().url());expect(u.searchParams.get('project_id')).toBe('p1');expect(u.searchParams.get('install_id')).toBe('42');const id=Number(u.pathname.split('/')[5]);if(id===2)second++;return route.fulfill({json:{file:row(id,id===2?(second>1?'updated.txt':'second.txt'):'first.txt')}})});
