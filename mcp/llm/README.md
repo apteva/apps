@@ -20,6 +20,8 @@ Register the public name through `llm_public_models_upsert` in the same project:
 }
 ```
 
+To try an enabled public model in the dashboard, open the LLM Gateway installation that owns it. In **Test**, select **Gateway models** under **Provider**, choose the public model name, enter a prompt, and click **Run**.
+
 Set `context_window` to the worker's configured context length. The optional `worker_model` field supplies the model ID sent to the runtime. Omit it for a dedicated worker that selects its model internally. Clients use the public name in their ordinary request:
 
 ```json

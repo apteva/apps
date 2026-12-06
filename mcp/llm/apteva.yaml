@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: llm
 display_name: LLM Gateway
-version: 0.7.0
+version: 0.7.1
 description: |
   Managed AI API access for Apteva-hosted apps and agents. Provides an
   OpenAI-compatible tenant-safe gateway that routes text, image, audio, and
@@ -161,7 +161,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: llm/v0.7.0
+    ref: llm/v0.7.1
     entry: mcp/llm
   port: 8080
   health_check: /health

@@ -29,7 +29,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: llm
 display_name: LLM Gateway
-version: 0.7.0
+version: 0.7.1
 min_apteva_version: "0.100.13"
 description: Generic OpenAI-compatible text, image, audio, and embedding access with streaming, per-minute limits, admission hooks, and provider-cost metering for Apteva-hosted apps and agents.
 author: Apteva
@@ -166,7 +166,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: llm/v0.7.0
+    ref: llm/v0.7.1
     entry: mcp/llm
   port: 8080
   health_check: /health
@@ -205,7 +205,7 @@ const (
 	imageTokenEstimate   = 1024
 )
 
-const appVersion = "0.7.0"
+const appVersion = "0.7.1"
 
 type App struct {
 	computeActive sync.Map
