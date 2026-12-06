@@ -354,3 +354,98 @@ func TestRunPodRestartDistinguishesPreparedFromPossiblySent(t *testing.T) {
 		t.Fatalf("sent %d upstream requests, expected one", calls.Load())
 	}
 }
+
+func TestRunPodPollErrorsPreserveUpstreamJobUntilDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		completes bool
+	}{
+		{"503 timeout and 404 followed by completion", true},
+		{"repeated 404s through the deadline", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			submissions, polls := 0, 0
+			a, app, events := newRunPodTestApp(t, nil, runpodTestPlatform{execute: func(_ context.Context, _ int64, tool string, args map[string]any) (*sdk.ExecuteResult, error) {
+				switch tool {
+				case "run_endpoint_async":
+					submissions++
+					return runpodReply(200, `{"id":"original","status":"IN_QUEUE"}`)
+				case "get_job_status":
+					polls++
+					if args["jobId"] != "original" {
+						t.Fatalf("polled a different job: %v", args)
+					}
+					if tc.completes {
+						switch polls {
+						case 1:
+							return runpodReply(503, `{}`)
+						case 2:
+							return nil, context.DeadlineExceeded
+						case 4:
+							return runpodReply(200, `{"id":"original","status":"COMPLETED","output":{"ok":true}}`)
+						}
+					}
+					return runpodReply(404, `{}`)
+				default:
+					return nil, errors.New(tool)
+				}
+			}})
+			target, err := resolveRunPodTarget(app, testOwner, "text-inference")
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := insertInvocation(app, testOwner, target, invokeRequest{Target: target.Name, Input: map[string]any{}, Timeout: 60}, "regression", "regression")
+			if err != nil {
+				t.Fatal(err)
+			}
+			job, err := loadInvocation(app.AppDB(), created.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if claimed, err := claimRunPod(app.AppDB(), job, time.Now().UnixMilli()); err != nil || !claimed {
+				t.Fatalf("claim=%v: %v", claimed, err)
+			}
+			if err := a.advanceRunPod(app, job.id, true); err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				if err := a.advanceRunPod(app, job.id, false); err != nil {
+					t.Fatal(err)
+				}
+				waitStatus(t, app, job.id, statusRunning)
+			}
+			want := statusOK
+			wantPolls := 4
+			if !tc.completes {
+				deadline := time.Now().Add(5 * time.Second).UnixMilli()
+				if _, err := app.AppDB().Exec(`UPDATE compute_invocations SET upstream_expiry_ms=? WHERE job_id=?`, deadline, job.id); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.advanceRunPod(app, job.id, false); err != nil {
+					t.Fatal(err)
+				}
+				var nextCheck int64
+				if err := app.AppDB().QueryRow(`SELECT next_check_ms FROM compute_invocations WHERE job_id=?`, job.id).Scan(&nextCheck); err != nil || nextCheck != deadline {
+					t.Fatalf("check=%d, deadline=%d: %v", nextCheck, deadline, err)
+				}
+				if _, err := app.AppDB().Exec(`UPDATE compute_invocations SET upstream_expiry_ms=? WHERE job_id=?`, time.Now().UnixMilli()-1, job.id); err != nil {
+					t.Fatal(err)
+				}
+				want = statusOutcomeUnknown
+			}
+			if err := a.advanceRunPod(app, job.id, false); err != nil {
+				t.Fatal(err)
+			}
+			got := waitStatus(t, app, job.id, want)
+			if tc.completes && string(got.Result) != `{"ok":true}` {
+				t.Fatalf("missing result: %+v", got)
+			}
+			if !tc.completes && len(events.EventsByTopic("compute.outcome_unknown")) != 1 {
+				t.Fatal("expected one outcome_unknown event")
+			}
+			if submissions != 1 || polls != wantPolls {
+				t.Fatalf("submissions=%d polls=%d", submissions, polls)
+			}
+		})
+	}
+}

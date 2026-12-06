@@ -90,7 +90,7 @@ func await[T any](t *testing.T, test func() (T, bool)) T {
 func TestManifestAndHTTPAccess(t *testing.T) {
 	a, _, _ := newTestApp(t, nil, nil)
 	m := a.Manifest()
-	if m.Version != "0.3.0" || m.Runtime.ActivationStrategy != "exclusive" || m.Runtime.DatabaseUpgrade != "backward_compatible" || len(m.Provides.UIPanels) != 1 || len(m.Requires.Apps) != 1 {
+	if m.Version != "0.3.1" || m.Runtime.ActivationStrategy != "exclusive" || m.Runtime.DatabaseUpgrade != "backward_compatible" || len(m.Provides.UIPanels) != 1 || len(m.Requires.Apps) != 1 {
 		t.Fatalf("invalid release wiring: %+v", m)
 	}
 	for _, tool := range m.Provides.MCPTools {
