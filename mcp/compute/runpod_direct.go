@@ -26,7 +26,10 @@ func verifyRunPodDirectOperation(app *sdk.AppCtx) error {
 	}
 	for _, tool := range tools {
 		if tool.Name == runpodDirectOperation {
-			return nil
+			if supported, _ := tool.InputSchema["x-apteva-runpod-direct"].(bool); supported {
+				return nil
+			}
+			return errors.New("update Apteva Server to a build that supports RunPod direct mode")
 		}
 	}
 	return errors.New("RunPod direct mode requires the chat_completion operation in the active integration catalog")

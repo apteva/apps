@@ -23,7 +23,7 @@ func directChatArgs(key string) map[string]any {
 }
 
 func runpodDirectCatalog() []sdk.RuntimeCatalogIntegrationTool {
-	return []sdk.RuntimeCatalogIntegrationTool{{Name: runpodDirectOperation}}
+	return []sdk.RuntimeCatalogIntegrationTool{{Name: runpodDirectOperation, InputSchema: map[string]any{"x-apteva-runpod-direct": true}}}
 }
 
 func TestRunPodDirectPreservesChatResponseAndUsesExecutionDeadline(t *testing.T) {
