@@ -404,7 +404,7 @@ func TestMigrationScrubsAndPreservesLegacyHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, filename := range []string{"migrations/001_init.sql", "migrations/002_isolated_execution.sql", "migrations/003_runpod.sql"} {
+	for _, filename := range []string{"migrations/001_init.sql", "migrations/002_isolated_execution.sql", "migrations/003_runpod.sql", "migrations/004_worker_routes.sql"} {
 		data, err := os.ReadFile(filename)
 		if err != nil {
 			t.Fatal(err)

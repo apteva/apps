@@ -109,3 +109,19 @@ test("shows RunPod routing and structured output in job detail", async () => {
   expect(container.querySelector("aside")?.textContent).toContain("text-inference");
   expect(container.querySelector("pre")?.textContent).toContain('"text": "hello"');
 });
+
+for (const [executor, label] of [["http", "HTTP worker"], ["instances", "Instances"]]) {
+  test(`shows ${label} routing and active cancellation availability`, async () => {
+    const invocation = { ...queued, target: "document-render", executor, status: "running", phase: "http_request_sent", can_cancel: false };
+    globalThis.fetch = (async (input: string) => input.includes("/summary")
+      ? json({ counts: { running: 1 }, pending: [], running: [invocation], recent: [], enabled: false })
+      : json({ job: invocation })) as typeof fetch;
+    await open();
+    await click("Active");
+    await click("#12");
+    const detail = container.querySelector("aside");
+    expect(detail?.textContent).toContain(label);
+    expect(detail?.textContent).toContain("This worker has no cancellation operation.");
+    expect(findButton("Cancel job")).toBeUndefined();
+  });
+}

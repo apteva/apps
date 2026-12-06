@@ -25,9 +25,10 @@ const (
 )
 
 var (
-	errNotFound            = errors.New("job not found")
-	errAlreadyFinished     = errors.New("job has already finished")
-	errUnknownCancellation = errors.New("cancellation cannot be confirmed for a job with an unknown RunPod outcome")
+	errNotFound                      = errors.New("job not found")
+	errAlreadyFinished               = errors.New("job has already finished")
+	errUnknownCancellation           = errors.New("cancellation cannot be confirmed for a job with an unknown outcome")
+	errWorkerCancellationUnsupported = errors.New("the worker has no cancellation operation and the request has already started")
 )
 
 type ComputeJob struct {
@@ -291,12 +292,13 @@ func requestCancellation(db *sql.DB, project string, id, owner int64) (*ComputeJ
 		completed_at=CASE WHEN status='queued' THEN ? ELSE completed_at END,
 		cancelled_at=?, updated_at=?
 		WHERE id=? AND project_id=? AND (?=0 OR owner_install_id=?) AND status IN ('queued','running') AND finish_status=''
-		RETURNING `+jobColumns+`, '', ''`, now, now, now, id, project, owner, owner))
+		AND phase!=?
+		RETURNING `+jobColumns+`, '', ''`, now, now, now, id, project, owner, owner, phaseWorkerSent))
 	if err == nil {
 		if _, err := tx.Exec(`DELETE FROM compute_job_inputs WHERE job_id=?`, id); err != nil {
 			return nil, false, err
 		}
-		if job.Executor == "runpod" {
+		if job.Kind == "invoke" {
 			if _, err := tx.Exec(`UPDATE compute_invocations SET next_check_ms=0,
 				input_json=CASE WHEN ?='cancelled' THEN '' ELSE input_json END WHERE job_id=?`, job.Status, id); err != nil {
 				return nil, false, err
@@ -322,6 +324,9 @@ func requestCancellation(db *sql.DB, project string, id, owner int64) (*ComputeJ
 	}
 	if job.Status == statusSubmissionUnknown || job.Status == statusOutcomeUnknown {
 		return job, false, errUnknownCancellation
+	}
+	if job.Status == statusRunning && job.Phase == phaseWorkerSent {
+		return job, false, errWorkerCancellationUnsupported
 	}
 	return job, false, errAlreadyFinished
 }
@@ -390,7 +395,7 @@ func scanJob(row scanner) (*ComputeJob, error) {
 	if result != "" {
 		job.Result = json.RawMessage(result)
 	}
-	job.CanCancel = (job.Status == statusQueued || job.Status == statusRunning) && job.finishStatus == ""
+	job.CanCancel = (job.Status == statusQueued || job.Status == statusRunning) && job.finishStatus == "" && job.Phase != phaseWorkerSent
 	job.StartedAt, job.CompletedAt, job.CancelledAt = started.String, completed.String, cancelled.String
 	return job, nil
 }
