@@ -2,66 +2,61 @@ schema: apteva-app/v1
 
 name: compute
 display_name: Compute
-version: 0.1.1
-description: |
-  Shared transient compute queue for Apteva apps. Apps submit short-
-  lived resource-heavy jobs, and Compute serializes them across local
-  or remote hosts with priority, ownership, timeout, cancellation, and
-  run history. It is the resource scheduler layer between high-level
-  apps such as Media/Composer and low-level host providers such as
-  Instances.
-
+version: 0.2.0
+description: >-
+  Prioritized queue for short-lived shell jobs submitted by trusted Apteva apps.
+  Each job runs in its own hardened local Containers workload without network
+  access. The dashboard shows queued jobs, active runs, outcomes, and captured
+  output. Remote placement is unavailable.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/compute
 icon: /ui/icon.svg
 icon_style: monochrome
-tags: [compute, queue, workloads, render, infrastructure]
-
+tags: [compute, queue, workloads, infrastructure]
 scopes: [project, global]
-min_apteva_version: "0.10.0"
+min_apteva_version: "0.50.4"
 
 requires:
-  permissions:
-    - db.write.app
-    - net.egress
-    - platform.apps.call
-  integrations:
-    - role: hosts
-      kind: app
-      required: false
-      compatible_app_names: [instances]
-      label: Instances app
-      hint: Optional. When bound, Compute can dispatch jobs to remote hosts. Without it, jobs run through the local executor with the same queue semantics.
-    - role: containers
-      kind: app
-      required: false
-      compatible_app_names: [containers]
-      label: Containers app
-      hint: Optional future executor backend for containerized one-off tasks.
+  permissions: [db.write.app, platform.apps.call]
+  apps:
+    - name: containers
+      version: ">=0.8.3"
+      reason: Containers supplies the hardened local Docker executor and manages asynchronous command deadlines.
 
 provides:
   http_routes:
-    - prefix: /
+    - prefix: /jobs
+    - prefix: /summary
   mcp_tools:
     - name: compute_submit
-      description: "Submit a transient compute job. Args: command, timeout_s?, priority?, owner_app?, resource_class?, pool?, host_id?, idempotency_key?."
+      description: Queue a shell job in an isolated local container. Environment values are for non-secret configuration.
+      exposure: app_only
     - name: compute_get
-      description: "Fetch one compute job by id."
+      description: Read a job and its captured output.
+      exposure: app_only
     - name: compute_list
-      description: "List compute jobs by status, owner_app, resource_class, host_id, pool."
+      description: List your jobs.
+      exposure: app_only
     - name: compute_cancel
-      description: "Cancel a queued or running compute job. Running local jobs are marked cancelling and the worker stops the process."
+      description: Request cancellation of a queued or running job.
+      exposure: app_only
+  ui_panels:
+    - slot: project.page
+      label: Compute
+      icon: cpu
+      entry: /ui/ComputePanel.mjs
+      suggested: true
   publishes:
     - name: compute.queued
-      description: A compute job was queued.
+      description: A new job was queued.
     - name: compute.started
-      description: A compute job started on an executor.
+      description: A job command was accepted by the executor.
     - name: compute.completed
-      description: A compute job completed successfully.
+      description: A job completed successfully and its sandbox was removed.
     - name: compute.failed
-      description: A compute job failed.
+      description: A job failed and its sandbox was removed.
     - name: compute.cancelled
-      description: A compute job was cancelled.
+      description: A job was cancelled and its sandbox was removed.
   workers:
     - name: dispatcher
       schedule: "@every 1s"
@@ -70,7 +65,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: compute/v0.2.0
     entry: mcp/compute
   port: 8080
   health_check: /health
@@ -85,26 +80,26 @@ config_schema:
     type: text
     default: "true"
     label: Local executor enabled
-    description: When true, Compute can run jobs on the same machine as the sidecar.
+    description: When disabled, new jobs are rejected and queued jobs wait. Active jobs can finish or be cancelled.
   - name: local_max_concurrency
     type: text
     default: "1"
-    label: Local max concurrency
-    description: Maximum concurrently running local jobs. Keep low on small hosts.
+    label: Concurrent jobs
+    description: Maximum active jobs across this installation, from 1 to 16.
+  - name: runner_image
+    type: text
+    default: "alpine:3.23"
+    label: Runner image
+    description: Trusted Docker image with /bin/sh and sleep. Each job starts with fresh writable space in /tmp.
   - name: default_timeout_seconds
     type: text
     default: "1800"
-    label: Default timeout (seconds)
-    description: Default deadline for jobs that omit timeout_s.
+    label: Default command timeout
+    description: Command deadline in seconds, from 1 to 86400. Container provisioning has its own deadline.
   - name: max_output_bytes
     type: text
     default: "1048576"
-    label: Max captured output bytes
-    description: Combined stdout/stderr cap stored on the job row.
-  - name: instances_enabled
-    type: text
-    default: "false"
-    label: Instances executor enabled
-    description: Reserved for remote host dispatch through the Instances app.
+    label: Captured output limit
+    description: Maximum job output stored in bytes, from 1 to 1048576.
 
 upgrade_policy: auto-patch
