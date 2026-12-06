@@ -98,6 +98,9 @@ func (a *App) toolInvoke(callCtx context.Context, app *sdk.AppCtx, owner *sdk.Ca
 		if err != nil {
 			return nil, err
 		}
+		if target.ManagedTimeout > 0 {
+			req.Timeout = min(req.Timeout, target.ManagedTimeout)
+		}
 		if target.Executor == runpodDirectExecutor {
 			if err := validateRunPodDirectInput(req.Input); err != nil {
 				return nil, err
@@ -193,6 +196,9 @@ func insertInvocation(app *sdk.AppCtx, owner *sdk.Caller, target invokeTarget, r
 		return nil, err
 	}
 	defer tx.Rollback()
+	if err := verifyManagedAdmission(tx, target); err != nil {
+		return nil, err
+	}
 	var id int64
 	now := timestamp()
 	err = tx.QueryRow(`INSERT INTO compute_jobs (project_id,owner_app,owner_install_id,owner_ref,submit_key,priority,resource_class,
@@ -210,10 +216,10 @@ func insertInvocation(app *sdk.AppCtx, owner *sdk.Caller, target invokeTarget, r
 		return nil, err
 	}
 	_, err = tx.Exec(`INSERT INTO compute_invocations(job_id,connection_id,endpoint_id,in_flight_limit,request_hash,input_json,queue_deadline_ms,
-		worker_origin,worker_path,credential_ref,instances_install_id,instance_id,target_port,invocation_id)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, target.ConnectionID, target.EndpointID, target.InFlightLimit, fingerprint, string(input),
+		worker_origin,worker_path,credential_ref,instances_install_id,instance_id,target_port,invocation_id,managed_target_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,0))`, id, target.ConnectionID, target.EndpointID, target.InFlightLimit, fingerprint, string(input),
 		time.Now().Add(time.Duration(target.QueueTimeout)*time.Second).UnixMilli(), target.Origin, target.Path, target.CredentialRef,
-		target.InstancesInstallID, target.InstanceID, target.TargetPort, rand.Text())
+		target.InstancesInstallID, target.InstanceID, target.TargetPort, rand.Text(), target.ManagedID)
 	if err != nil {
 		return nil, err
 	}

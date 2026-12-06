@@ -38,36 +38,50 @@ type invokeTarget struct {
 	InstancesInstallID int64    `json:"instances_install_id"`
 	InstanceID         int64    `json:"instance_id"`
 	TargetPort         int      `json:"target_port"`
+	ManagedID          int64    `json:"-"`
+	ManagedRevision    string   `json:"-"`
+	ManagedTimeout     int      `json:"-"`
 }
 
-func resolveInvokeTarget(app *sdk.AppCtx, caller *sdk.Caller, name string) (invokeTarget, error) {
+func configuredInvokeTarget(app *sdk.AppCtx, project, name string) (*invokeTarget, error) {
 	var targets []invokeTarget
 	raw := strings.TrimSpace(app.Config()["targets"])
 	if raw == "" {
-		return invokeTarget{}, errors.New("Compute targets are not configured")
+		return nil, nil
 	}
 	if len(raw) > 65536 {
-		return invokeTarget{}, errors.New("Compute target configuration exceeds 64 KiB")
+		return nil, errors.New("Compute target configuration exceeds 64 KiB")
 	}
 	decoder := json.NewDecoder(strings.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&targets); err != nil || !json.Valid([]byte(raw)) || len(targets) > 128 {
-		return invokeTarget{}, errors.New("Compute targets must be a JSON array with at most 128 entries")
+		return nil, errors.New("Compute targets must be a JSON array with at most 128 entries")
 	}
 	var selected *invokeTarget
 	for _, target := range targets {
 		if target.ProjectID == "" {
 			target.ProjectID = app.CurrentProject()
 		}
-		if target.Name != name || target.ProjectID != caller.ProjectID {
+		if target.Name != name || target.ProjectID != project {
 			continue
 		}
 		if selected != nil {
-			return invokeTarget{}, errors.New("duplicate target in project configuration")
+			return nil, errors.New("duplicate target in project configuration")
 		}
 		selected = &target
 	}
-	if selected == nil || !slices.Contains(selected.AllowedApps, caller.AppName) {
+	return selected, nil
+}
+
+func resolveInvokeTarget(app *sdk.AppCtx, caller *sdk.Caller, name string) (invokeTarget, error) {
+	selected, err := configuredInvokeTarget(app, caller.ProjectID, name)
+	if err != nil {
+		return invokeTarget{}, err
+	}
+	if selected == nil {
+		return resolveManagedInvocation(app.AppDB(), caller, name)
+	}
+	if !slices.Contains(selected.AllowedApps, caller.AppName) {
 		return invokeTarget{}, errors.New("target is unavailable to this app in the current project")
 	}
 	if selected.InFlightLimit == 0 {

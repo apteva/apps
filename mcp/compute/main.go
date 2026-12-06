@@ -18,13 +18,14 @@ import (
 var manifestYAML string
 
 type App struct {
-	ctx        *sdk.AppCtx
-	mu         sync.Mutex
-	runs       map[int64]context.CancelFunc
-	remoteRuns map[int64]string
-	lifecycle  context.Context
-	stop       context.CancelFunc
-	wg         sync.WaitGroup
+	ctx            *sdk.AppCtx
+	mu             sync.Mutex
+	runs           map[int64]context.CancelFunc
+	remoteRuns     map[int64]string
+	managedRunning bool
+	lifecycle      context.Context
+	stop           context.CancelFunc
+	wg             sync.WaitGroup
 }
 
 func (a *App) Manifest() sdk.Manifest {
@@ -71,6 +72,7 @@ func (a *App) Workers() []sdk.Worker {
 	return []sdk.Worker{
 		{Name: "dispatcher", Schedule: "@every 1s", Run: a.dispatchTick},
 		{Name: "invocation-dispatcher", Schedule: "@every 1s", Run: a.dispatchInvocations},
+		{Name: "managed-targets", Schedule: "@every 1s", Run: a.dispatchManagedTargets},
 	}
 }
 
@@ -86,7 +88,14 @@ func (a *App) MCPTools() []sdk.Tool {
 	text := map[string]any{"type": "string"}
 	integer := map[string]any{"type": "integer"}
 	id := schemaObject(map[string]any{"id": integer}, "id")
+	target := schemaObject(map[string]any{"target": text}, "target")
 	return []sdk.Tool{
+		{Name: "compute_target_apply", Description: "Apply a managed execution target specification.", Exposure: sdk.ToolExposureAppOnly,
+			InputSchema: schemaObject(map[string]any{"spec": map[string]any{"type": "object"}}, "spec"), HandlerCtx: a.toolTargetApply},
+		{Name: "compute_target_get", Description: "Read a managed target and its deployment state.", Exposure: sdk.ToolExposureAppOnly,
+			InputSchema: target, HandlerCtx: a.toolTargetGet},
+		{Name: "compute_target_delete", Description: "Retire a managed target, drain its jobs and remove the owned endpoint.", Exposure: sdk.ToolExposureAppOnly,
+			InputSchema: target, HandlerCtx: a.toolTargetDelete},
 		{Name: "compute_submit", Description: "Queue a local shell job or invoke a configured execution target.", Exposure: sdk.ToolExposureAppOnly,
 			InputSchema: schemaObject(map[string]any{"command": text, "kind": text, "timeout_s": integer, "priority": map[string]any{},
 				"owner_ref": text, "resource_class": text, "idempotency_key": text, "cwd": text, "env": map[string]any{"type": "object", "additionalProperties": text},
