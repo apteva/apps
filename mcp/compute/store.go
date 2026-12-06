@@ -25,8 +25,9 @@ const (
 )
 
 var (
-	errNotFound        = errors.New("job not found")
-	errAlreadyFinished = errors.New("job has already finished")
+	errNotFound            = errors.New("job not found")
+	errAlreadyFinished     = errors.New("job has already finished")
+	errUnknownCancellation = errors.New("cancellation cannot be confirmed for a job with an unknown RunPod outcome")
 )
 
 type ComputeJob struct {
@@ -318,6 +319,9 @@ func requestCancellation(db *sql.DB, project string, id, owner int64) (*ComputeJ
 	}
 	if job.Status == statusCancelling || job.Status == statusCancelled {
 		return job, false, nil
+	}
+	if job.Status == statusSubmissionUnknown || job.Status == statusOutcomeUnknown {
+		return job, false, errUnknownCancellation
 	}
 	return job, false, errAlreadyFinished
 }

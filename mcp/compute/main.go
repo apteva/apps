@@ -283,7 +283,7 @@ func (a *App) httpJobError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errNotFound):
 		httpErr(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, errAlreadyFinished):
+	case errors.Is(err, errAlreadyFinished), errors.Is(err, errUnknownCancellation):
 		httpErr(w, http.StatusConflict, err.Error())
 	default:
 		a.ctx.Logger().Warn("Compute request failed", "error", err)

@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	phasePreparing      = "preparing_submission"
 	phaseSubmitting     = "submitting"
 	phaseSubmitRetry    = "waiting_to_retry"
 	phaseProviderQueued = "provider_queued"
@@ -118,7 +119,7 @@ func claimRunPod(db *sql.DB, job invocation, now int64) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	started, err := changed(tx.Exec(`UPDATE compute_jobs AS j SET status='running',phase='submitting',attempt=attempt+1,updated_at=?
+	started, err := changed(tx.Exec(`UPDATE compute_jobs AS j SET status='running',phase='preparing_submission',attempt=attempt+1,updated_at=?
 		WHERE j.id=? AND (status='queued' OR (status='running' AND phase='waiting_to_retry'))
 		AND (j.phase='waiting_to_retry' OR `+runpodCapacity+`<(SELECT in_flight_limit FROM compute_invocations WHERE job_id=j.id))`, timestamp(), job.id, now))
 	if err != nil || !started {
@@ -162,7 +163,7 @@ func (a *App) advanceRunPod(app *sdk.AppCtx, id int64, submitClaim bool) error {
 				return finishRunPod(app, job, statusCancelled, "", nil)
 			}
 		}
-		if !submitClaim {
+		if !submitClaim && job.phase != phasePreparing {
 			return nil
 		}
 		return a.submitRunPod(app, job)
@@ -223,6 +224,11 @@ func (a *App) submitRunPod(app *sdk.AppCtx, job invocation) error {
 	}
 	if time.Now().UnixMilli() >= current.queueDeadline {
 		return finishRunPod(app, current, statusFailed, "Job expired before RunPod accepted it.", nil)
+	}
+	started, err := changed(db.Exec(`UPDATE compute_jobs SET phase='submitting',updated_at=?
+		WHERE id=? AND status='running' AND phase='preparing_submission'`, timestamp(), current.id))
+	if err != nil || !started {
+		return err
 	}
 	out, code, err := a.executeRunPod(app, current, "run_endpoint_async", map[string]any{
 		"input":  json.RawMessage(current.input),

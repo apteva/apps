@@ -306,3 +306,51 @@ func TestRunPodRateLimitAndCompletionRace(t *testing.T) {
 		t.Fatalf("invalid attempt count or cancellation event")
 	}
 }
+
+func TestRunPodRestartDistinguishesPreparedFromPossiblySent(t *testing.T) {
+	var calls atomic.Int32
+	a, app, _ := newRunPodTestApp(t, nil, runpodTestPlatform{execute: func(_ context.Context, _ int64, tool string, _ map[string]any) (*sdk.ExecuteResult, error) {
+		if tool != "run_endpoint_async" {
+			t.Errorf("unexpected provider step: %s", tool)
+		}
+		calls.Add(1)
+		return runpodReply(200, `{"id":"recovered","status":"COMPLETED","output":true}`)
+	}})
+	target, err := resolveRunPodTarget(app, testOwner, "text-inference")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := insertInvocation(app, testOwner, target, invokeRequest{Target: target.Name, Input: map[string]any{}, Timeout: 60}, "prepared", "prepared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := loadInvocation(app.AppDB(), prepared.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := claimRunPod(app.AppDB(), persisted, time.Now().UnixMilli()); err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	if err := a.OnUnmount(app); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &App{}
+	if err := restarted.OnMount(app); err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.OnUnmount(app)
+	tickRunPod(t, restarted, app)
+	waitStatus(t, app, prepared.ID, statusOK)
+	possible, err := insertInvocation(app, testOwner, target, invokeRequest{Target: target.Name, Input: map[string]any{}, Timeout: 60}, "sent", "sent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.AppDB().Exec(`UPDATE compute_jobs SET status='running',phase='submitting' WHERE id=?`, possible.ID); err != nil {
+		t.Fatal(err)
+	}
+	tickRunPod(t, restarted, app)
+	waitStatus(t, app, possible.ID, statusSubmissionUnknown)
+	if calls.Load() != 1 {
+		t.Fatalf("sent %d upstream requests, expected one", calls.Load())
+	}
+}
