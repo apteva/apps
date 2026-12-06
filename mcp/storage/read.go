@@ -191,20 +191,24 @@ func parseReadPages(raw any) ([]int, error) {
 }
 
 func readableImage(data []byte) (sdk.MCPContent, error) {
-	img, err := decodeBoundedImage(data)
+	img, err := decodeBoundedImage(data, readMaxPixels)
 	if err != nil {
 		return sdk.MCPContent{}, err
 	}
 	return imageContent(img)
 }
 
-func decodeBoundedImage(data []byte) (image.Image, error) {
-	config, _, err := image.DecodeConfig(bytes.NewReader(data))
+func decodeBoundedImage(data []byte, jpegMaxPixels int) (image.Image, error) {
+	config, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("decode image: %w", err)
 	}
-	if config.Width <= 0 || config.Height <= 0 || config.Width > readMaxPixels/config.Height {
-		return nil, errors.New("image exceeds 20 million pixels")
+	maxPixels := readMaxPixels
+	if format == "jpeg" {
+		maxPixels = jpegMaxPixels
+	}
+	if config.Width <= 0 || config.Height <= 0 || config.Width > maxPixels/config.Height {
+		return nil, fmt.Errorf("image exceeds %d million pixels", maxPixels/1_000_000)
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {

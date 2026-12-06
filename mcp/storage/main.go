@@ -173,6 +173,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		// Ordered change feed (see changes.go). Exact pattern, like
 		// /files/from-url, so it never parses as a file id.
 		{Pattern: "/files/changes", Handler: a.httpFileChanges},
+		{Pattern: "/files/bulk", Handler: a.httpBulkFiles},
 		{Pattern: "/browse", Handler: a.httpBrowse},
 		{Pattern: "/folders", Handler: a.handleFolders},
 		// Resumable upload protocol (browser-only — not in MCP). See

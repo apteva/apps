@@ -14,10 +14,14 @@ export const storageStyles = `
   .storage-tile { display: grid; place-items: center; flex: none; width: 32px; height: 32px; overflow: hidden; }
   .storage-tile img { width: 32px; height: 32px; object-fit: contain; }
   .storage-details { flex: 0 0 min(36%, 24rem); }
+  .storage-check-cell { width: 2rem; text-align: center; }
+  .storage-check-cell input { appearance: auto; width: 1rem; height: 1rem; accent-color: var(--accent, AccentColor); }
+  .storage-bulk-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+  .storage-bulk-feedback details { max-height: 7rem; overflow: auto; }
   @media (max-width: 48rem) {
     .storage-details { position: absolute; inset: 0; z-index: 2; background: var(--bg-card, Canvas); }
   }
-  .storage-transfers {
+  .storage-transfers, .storage-bulk-dialog {
     position: fixed;
     inset: 0;
     margin: auto;
@@ -27,7 +31,8 @@ export const storageStyles = `
     background: var(--bg-card, Canvas);
     color: var(--text, CanvasText);
   }
-  .storage-transfers::backdrop { background: rgb(0 0 0 / 0.6); }
+  .storage-bulk-dialog { width: min(29rem, calc(100% - 2rem)); }
+  .storage-transfers::backdrop, .storage-bulk-dialog::backdrop { background: rgb(0 0 0 / 0.6); }
   .storage-transfer-list { max-height: min(19rem, 38dvh); overflow: auto; }
   .storage-transfers progress { accent-color: var(--accent, AccentColor); }
   .storage-transfers button[aria-pressed="true"] { border-color: var(--accent, AccentColor); color: var(--accent, AccentColor); }

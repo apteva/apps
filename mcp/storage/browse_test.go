@@ -73,7 +73,7 @@ func TestDashboardBrowsePaginatesFoldersAndFiles(t *testing.T) {
 		}
 		for _, file := range result.Files {
 			seen++
-			if file.Name != fmt.Sprintf("Photo %d.jpg", seen) || !file.HasThumbnail || file.StorageKey != "" {
+			if file.Name != fmt.Sprintf("Photo %d.jpg", seen) || file.ID == "" || !file.HasThumbnail || file.StorageKey != "" {
 				t.Fatalf("unexpected file %d: %+v", seen, file)
 			}
 		}
