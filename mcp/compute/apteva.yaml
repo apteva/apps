@@ -64,7 +64,7 @@ provides:
 runtime:
   kind: source
   activation_strategy: exclusive
-  database_upgrade: requires_restore
+  database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
     ref: compute/v0.2.0

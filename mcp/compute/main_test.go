@@ -90,7 +90,7 @@ func await[T any](t *testing.T, test func() (T, bool)) T {
 func TestManifestAndHTTPAccess(t *testing.T) {
 	a, _, _ := newTestApp(t, nil, nil)
 	m := a.Manifest()
-	if m.Version != "0.2.0" || m.Runtime.ActivationStrategy != "exclusive" || m.Runtime.DatabaseUpgrade != "requires_restore" || len(m.Provides.UIPanels) != 1 || len(m.Requires.Apps) != 1 {
+	if m.Version != "0.2.0" || m.Runtime.ActivationStrategy != "exclusive" || m.Runtime.DatabaseUpgrade != "backward_compatible" || len(m.Provides.UIPanels) != 1 || len(m.Requires.Apps) != 1 {
 		t.Fatalf("invalid release wiring: %+v", m)
 	}
 	for _, tool := range m.Provides.MCPTools {
@@ -117,6 +117,10 @@ func TestCallerOwnershipAndPrivateInputs(t *testing.T) {
 		t.Fatal("unbound caller submitted a job")
 	}
 	job := submit(t, a, ctx, args)
+	var oldCommand, oldEnv string
+	if err := ctx.AppDB().QueryRow(`SELECT command, env_json FROM compute_jobs WHERE id=?`, job.ID).Scan(&oldCommand, &oldEnv); err != nil || oldCommand != "" || oldEnv != "{}" || job.Executor != "containers" {
+		t.Fatalf("legacy dispatcher can see the new execution payload: %v", err)
+	}
 	if job.OwnerApp != testOwner.AppName {
 		t.Fatalf("owner is %q", job.OwnerApp)
 	}
@@ -234,9 +238,9 @@ func TestPriorityAndBoundedDispatchWithIsolatedRuntime(t *testing.T) {
 	if got.Output != "hello [redacted]" || got.ExitCode == nil || *got.ExitCode != 0 {
 		t.Fatalf("result: %+v", got)
 	}
-	var payload string
-	if err := ctx.AppDB().QueryRow(`SELECT env_json FROM compute_jobs WHERE id=?`, high.ID).Scan(&payload); err != nil || payload != "{}" {
-		t.Fatalf("environment still stored: %q, %v", payload, err)
+	var inputCount int
+	if err := ctx.AppDB().QueryRow(`SELECT COUNT(*) FROM compute_job_inputs WHERE job_id=?`, high.ID).Scan(&inputCount); err != nil || inputCount != 0 {
+		t.Fatalf("execution inputs still stored: %d, %v", inputCount, err)
 	}
 	list := request(a.handleJobs, http.MethodGet, "/jobs", testProject)
 	if strings.Contains(list.Body.String(), "hello") {

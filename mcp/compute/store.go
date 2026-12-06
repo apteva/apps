@@ -126,20 +126,30 @@ func submitJob(ctx *sdk.AppCtx, project string, owner *sdk.Caller, args map[stri
 		return nil, false, err
 	}
 	db := ctx.AppDB()
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
 	now := timestamp()
 	var id int64
-	err = db.QueryRow(`INSERT INTO compute_jobs (
-		project_id, owner_app, owner_install_id, owner_ref, idempotency_key, priority, resource_class,
-		executor, kind, command, cwd, env_json, timeout_s, queued_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'containers', 'shell', ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(project_id, owner_install_id, idempotency_key) WHERE idempotency_key != '' DO NOTHING
+	err = tx.QueryRow(`INSERT INTO compute_jobs (
+		project_id, owner_app, owner_install_id, owner_ref, submit_key, priority, resource_class,
+		executor, kind, command, timeout_s, queued_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'containers', 'shell', '', ?, ?, ?)
+		ON CONFLICT(project_id, owner_install_id, submit_key) WHERE submit_key != '' DO NOTHING
 		RETURNING id`, project, owner.AppName, owner.AppInstallID, ownerRef, key, parsePriority(args["priority"]),
-		class, command, cwd, string(encoded), timeout, now, now).Scan(&id)
+		class, timeout, now, now).Scan(&id)
 	created := err == nil
-	if errors.Is(err, sql.ErrNoRows) && key != "" {
-		err = db.QueryRow(`SELECT id FROM compute_jobs WHERE project_id=? AND owner_install_id=? AND idempotency_key=?`, project, owner.AppInstallID, key).Scan(&id)
+	if created {
+		_, err = tx.Exec(`INSERT INTO compute_job_inputs (job_id, command, cwd, env_json) VALUES (?, ?, ?, ?)`, id, command, cwd, string(encoded))
+	} else if errors.Is(err, sql.ErrNoRows) && key != "" {
+		err = tx.QueryRow(`SELECT id FROM compute_jobs WHERE project_id=? AND owner_install_id=? AND submit_key=?`, project, owner.AppInstallID, key).Scan(&id)
 	}
 	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
 	job, err := getJob(db, project, id, owner.AppInstallID, false)
@@ -196,7 +206,8 @@ func claimNextJob(db *sql.DB, limit int) (*ComputeJob, error) {
 func loadInput(db *sql.DB, id int64) (jobInput, error) {
 	var in jobInput
 	var env string
-	err := db.QueryRow(`SELECT command, cwd, env_json FROM compute_jobs WHERE id=? AND status='running' AND finish_status=''`, id).Scan(&in.Command, &in.CWD, &env)
+	err := db.QueryRow(`SELECT inputs.command, inputs.cwd, inputs.env_json FROM compute_job_inputs inputs
+		JOIN compute_jobs jobs ON inputs.job_id=jobs.id WHERE jobs.id=? AND jobs.status='running' AND jobs.finish_status='' `, id).Scan(&in.Command, &in.CWD, &env)
 	if err != nil {
 		return jobInput{}, err
 	}
@@ -214,11 +225,22 @@ func recordWorkloadID(db *sql.DB, id int64, workloadID string) error {
 }
 
 func stageResult(db *sql.DB, id int64, result jobResult) error {
-	_, err := db.Exec(`UPDATE compute_jobs SET finish_status=CASE WHEN status='cancelling' THEN 'cancelled' ELSE ? END,
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`UPDATE compute_jobs SET finish_status=CASE WHEN status='cancelling' THEN 'cancelled' ELSE ? END,
 		output=?, output_truncated=?, exit_code=?, error=CASE WHEN status='cancelling' THEN '' ELSE ? END,
-		command='', cwd='', env_json='{}', updated_at=? WHERE id=? AND status IN ('running','cancelling') AND finish_status=''`,
+		updated_at=? WHERE id=? AND status IN ('running','cancelling') AND finish_status=''`,
 		result.status, result.output, result.truncated, result.exitCode, result.message, timestamp(), id)
-	return err
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM compute_job_inputs WHERE job_id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func finishJob(db *sql.DB, id int64) (*ComputeJob, error) {
@@ -229,22 +251,51 @@ func finishJob(db *sql.DB, id int64) (*ComputeJob, error) {
 }
 
 func markInterrupted(db *sql.DB, id int64) error {
-	_, err := db.Exec(`UPDATE compute_jobs SET finish_status=CASE WHEN status='cancelling' THEN 'cancelled' ELSE 'failed' END,
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`UPDATE compute_jobs SET finish_status=CASE WHEN status='cancelling' THEN 'cancelled' ELSE 'failed' END,
 		error=CASE WHEN status='cancelling' THEN '' ELSE 'Compute restarted before the job finished.' END,
-		command='', cwd='', env_json='{}', updated_at=? WHERE status IN ('running','cancelling') AND finish_status='' AND (?=0 OR id=?)`, timestamp(), id, id)
-	return err
+		updated_at=? WHERE status IN ('running','cancelling') AND finish_status='' AND (?=0 OR id=?)`, timestamp(), id, id)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM compute_job_inputs WHERE job_id IN (
+		SELECT id FROM compute_jobs WHERE finish_status!='' AND (?=0 OR id=?))`, id, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func requestCancellation(db *sql.DB, project string, id, owner int64) (*ComputeJob, bool, error) {
 	now := timestamp()
-	job, err := scanJob(db.QueryRow(`UPDATE compute_jobs SET
+	tx, err := db.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	job, err := scanJob(tx.QueryRow(`UPDATE compute_jobs SET
 		status=CASE WHEN status='queued' THEN 'cancelled' ELSE 'cancelling' END,
 		completed_at=CASE WHEN status='queued' THEN ? ELSE completed_at END,
-		command='', cwd='', env_json='{}', cancelled_at=?, updated_at=?
+		cancelled_at=?, updated_at=?
 		WHERE id=? AND project_id=? AND (?=0 OR owner_install_id=?) AND status IN ('queued','running') AND finish_status=''
 		RETURNING `+jobColumns+`, ''`, now, now, now, id, project, owner, owner))
+	if err == nil {
+		if _, err := tx.Exec(`DELETE FROM compute_job_inputs WHERE job_id=?`, id); err != nil {
+			return nil, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		return job, true, nil
+	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return job, err == nil, err
+		return nil, false, err
+	}
+	if err := tx.Rollback(); err != nil {
+		return nil, false, err
 	}
 	job, err = getJob(db, project, id, owner, false)
 	if err != nil {
