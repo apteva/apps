@@ -6,10 +6,10 @@ github.com/RaduBerinde/btreemap v0.0.0-20250419174037-3d62b7205d54 h1:bsU8Tzxr/P
 github.com/RaduBerinde/btreemap v0.0.0-20250419174037-3d62b7205d54/go.mod h1:0tr7FllbE9gJkHq7CVeeDDFAFKQVy5RnCSSNBOvdqbc=
 github.com/aclements/go-perfevent v0.0.0-20240301234650-f7843625020f h1:JjxwchlOepwsUWcQwD2mLUAGE9aCp0/ehy6yCHFBOvo=
 github.com/aclements/go-perfevent v0.0.0-20240301234650-f7843625020f/go.mod h1:tMDTce/yLLN/SK8gMOxQfnyeMeCg8KGzp0D1cbECEeo=
-github.com/apteva/app-sdk v0.118.0 h1:qvdgsrw9NTt9zD5mope7b0Dbvid2chslgQGiV9MzOqo=
-github.com/apteva/app-sdk v0.118.0/go.mod h1:Z49czKFBxCEHI/i5xWLOPQoGQd70l7Q09rYJoIQVdmY=
-github.com/apteva/db v0.2.0-alpha.26 h1:9MrKrCOUdRRQQUT1LYX7APt7cqlaUzXTnabgpSHdCyE=
-github.com/apteva/db v0.2.0-alpha.26/go.mod h1:g1aROFEShHWYjiQW1itoDxRf1X5dSw4Cl6jsxyKNluc=
+github.com/apteva/app-sdk v0.128.0 h1:6lpF23IsZHy4N3n9fpwZ48ZFOA8jPgYCM/R8iq6dQK0=
+github.com/apteva/app-sdk v0.128.0/go.mod h1:Z49czKFBxCEHI/i5xWLOPQoGQd70l7Q09rYJoIQVdmY=
+github.com/apteva/db v0.2.0-alpha.27 h1:mBx7G6O6bpJJTRaw4s/jaeGyX68KFVqcjIORF8uZHoA=
+github.com/apteva/db v0.2.0-alpha.27/go.mod h1:g1aROFEShHWYjiQW1itoDxRf1X5dSw4Cl6jsxyKNluc=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
 github.com/cespare/xxhash/v2 v2.2.0 h1:DC2CZ1Ep5Y4k3ZQ899DldepgrayRUGE6BBZ/cd9Cj44=
