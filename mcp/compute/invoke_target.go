@@ -13,9 +13,11 @@ import (
 )
 
 const (
-	runpodExecutor    = "runpod"
-	httpExecutor      = "http"
-	instancesExecutor = "instances"
+	runpodExecutor = "runpod"
+	// Older Compute releases must skip direct jobs during a rollback.
+	runpodDirectExecutor = "runpod_direct"
+	httpExecutor         = "http"
+	instancesExecutor    = "instances"
 )
 
 var targetNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
@@ -24,6 +26,7 @@ type invokeTarget struct {
 	ProjectID          string   `json:"project_id"`
 	Name               string   `json:"name"`
 	Executor           string   `json:"executor"`
+	Mode               string   `json:"mode"`
 	AllowedApps        []string `json:"allowed_apps"`
 	InFlightLimit      int      `json:"max_in_flight"`
 	QueueTimeout       int      `json:"queue_timeout_s"`
@@ -89,8 +92,18 @@ func validateTargetRoute(target *invokeTarget) error {
 			target.CredentialRef != "" || target.InstancesInstallID != 0 || target.InstanceID != 0 || target.TargetPort != 0 {
 			return errors.New("RunPod targets require a connection ID and endpoint ID as their destination")
 		}
+		switch target.Mode {
+		case "", "queue":
+		case "direct":
+			target.Executor = runpodDirectExecutor
+		default:
+			return errors.New("RunPod mode must be queue or direct")
+		}
 		return nil
 	case httpExecutor, instancesExecutor:
+		if target.Mode != "" {
+			return errors.New("mode is available only on RunPod targets")
+		}
 		if target.ConnectionID != 0 || target.EndpointID != "" {
 			return errors.New("HTTP and Instances targets use worker routing fields")
 		}
@@ -133,8 +146,14 @@ func loopbackHost(host string) bool {
 
 func prepareInvokeTarget(app *sdk.AppCtx, project string, target *invokeTarget) error {
 	switch target.Executor {
-	case runpodExecutor:
-		return verifyRunPodBinding(app, project, target.ConnectionID)
+	case runpodExecutor, runpodDirectExecutor:
+		if err := verifyRunPodBinding(app, project, target.ConnectionID); err != nil {
+			return err
+		}
+		if target.Executor == runpodDirectExecutor {
+			return verifyRunPodDirectOperation(app)
+		}
+		return nil
 	case instancesExecutor:
 		var chosen *sdk.BoundIntegration
 		for _, item := range app.IntegrationsFor("instances") {

@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: compute
 display_name: Compute
-version: 0.4.0
+version: 0.5.0
 description: >-
   Prioritized job queue for trusted Apteva apps. Shell jobs run in isolated
   local Containers workloads. Structured jobs invoke configured HTTP, Instances,
@@ -17,7 +17,7 @@ scopes: [project, global]
 min_apteva_version: "0.100.13"
 
 requires:
-  permissions: [db.write.app, platform.apps.call, platform.connections.read, platform.connections.execute]
+  permissions: [db.write.app, platform.apps.call, platform.connections.read, platform.connections.execute, platform.runtime_catalog.read]
   integrations:
     - role: runpod
       kind: integration
@@ -25,7 +25,7 @@ requires:
       required: false
       compatible_slugs: [runpod]
       label: RunPod Serverless
-      hint: Bind the project connections used by your configured RunPod targets.
+      hint: Bind the project connections used by your configured queue and direct RunPod targets.
     - role: instances
       kind: app
       required: false
@@ -87,7 +87,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: compute/v0.4.0
+    ref: compute/v0.5.0
     entry: mcp/compute
   port: 8080
   health_check: /health
@@ -102,7 +102,7 @@ config_schema:
     type: text
     default: "[]"
     label: Execution targets
-    description: JSON array of project targets with a name, executor, allowed_apps, and executor-specific routing. Supported executors are http, instances, and runpod.
+    description: JSON array of project targets with a name, executor, allowed_apps, and executor-specific routing. Supported executors are http, instances, and runpod. RunPod mode defaults to queue and also supports direct chat.
   - name: worker_credentials
     type: secret
     label: Worker credential references

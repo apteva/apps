@@ -31,6 +31,9 @@ func (a *App) advanceRunPod(app *sdk.AppCtx, id int64, submitClaim bool) error {
 	if err != nil || !activeJob(job.status) {
 		return err
 	}
+	if job.executor == runpodDirectExecutor {
+		return a.advanceRunPodDirect(app, job)
+	}
 	now := time.Now().UnixMilli()
 	if job.upstreamID == "" {
 		if job.phase == phaseSubmitting && !submitClaim {

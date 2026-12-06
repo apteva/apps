@@ -61,6 +61,25 @@ Bind a project-scoped RunPod integration connection to Compute's **RunPod Server
 
 The queue timeout covers waiting in Compute and waiting for a RunPod worker. Monitor the queue at RunPod through its read-only endpoint health operation. This supports a minimum worker count of zero. If a submission response is lost, `submission_unknown` signals that RunPod may have accepted the job. `outcome_unknown` means Compute could not establish the result of a known upstream job by its retrieval deadline. Active RunPod jobs keep their stored connection, endpoint, and upstream job ID across an upgrade.
 
+#### RunPod direct chat
+
+For a load-balanced RunPod endpoint serving OpenAI-compatible chat completions, set `mode` to `direct`. Install the RunPod catalog entry that exposes `chat_completion` and bind the RunPod connection as usual. Queue-based targets may omit `mode` or set it to `queue`.
+
+```json
+[
+  {
+    "name": "qwen-35b-chat",
+    "executor": "runpod",
+    "mode": "direct",
+    "connection_id": 41,
+    "endpoint_id": "your-load-balanced-endpoint",
+    "allowed_apps": ["llm"]
+  }
+]
+```
+
+LLM Gateway sends the same invocation target and non-streaming chat payload. Compute sends one chat request through the bound connection and stores the complete JSON response, including `choices` and `usage`, in `job.result`. The execution deadline covers the cold start and generation, up to 450 seconds. Direct chat can be cancelled before dispatch. If the reply is lost after dispatch, the job becomes `outcome_unknown` and Compute does not replay the request.
+
 ### Direct HTTP
 
 Set the worker's HTTP(S) origin in `url` and its fixed invocation route in `path`. The path defaults to `/invoke`.
