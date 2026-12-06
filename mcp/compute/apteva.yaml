@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: compute
 display_name: Compute
-version: 0.7.0
+version: 0.7.1
 description: >-
   Prioritized job queue for trusted Apteva apps. Shell jobs run in isolated
   local Containers workloads. Structured jobs invoke configured HTTP, Instances,
@@ -98,7 +98,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: compute/v0.7.0
+    ref: compute/v0.7.1
     entry: mcp/compute
   port: 8080
   health_check: /health
