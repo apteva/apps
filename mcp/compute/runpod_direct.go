@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	runpodDirectOperation  = "chat_completion"
-	runpodDirectMaxSeconds = 450
+	runpodDirectOperation       = "chat_completion"
+	runpodDirectMaxSeconds      = 450
+	validatedHostnameCapability = "x-apteva-validated-hostname-template"
 )
 
 func verifyRunPodDirectOperation(app *sdk.AppCtx) error {
@@ -26,10 +27,10 @@ func verifyRunPodDirectOperation(app *sdk.AppCtx) error {
 	}
 	for _, tool := range tools {
 		if tool.Name == runpodDirectOperation {
-			if supported, _ := tool.InputSchema["x-apteva-runpod-direct"].(bool); supported {
+			if supported, _ := tool.InputSchema[validatedHostnameCapability].(bool); supported {
 				return nil
 			}
-			return errors.New("update Apteva Server to a build that supports RunPod direct mode")
+			return errors.New("RunPod chat_completion requires an Apteva Server and catalog with validated hostname templates")
 		}
 	}
 	return errors.New("RunPod direct mode requires the chat_completion operation in the active integration catalog")

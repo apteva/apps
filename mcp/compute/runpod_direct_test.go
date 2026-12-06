@@ -23,7 +23,7 @@ func directChatArgs(key string) map[string]any {
 }
 
 func runpodDirectCatalog() []sdk.RuntimeCatalogIntegrationTool {
-	return []sdk.RuntimeCatalogIntegrationTool{{Name: runpodDirectOperation, InputSchema: map[string]any{"x-apteva-runpod-direct": true}}}
+	return []sdk.RuntimeCatalogIntegrationTool{{Name: runpodDirectOperation, InputSchema: map[string]any{validatedHostnameCapability: true}}}
 }
 
 func TestRunPodDirectPreservesChatResponseAndUsesExecutionDeadline(t *testing.T) {
@@ -83,6 +83,28 @@ func TestRunPodDirectRejectsInvalidInputAndMissingOperation(t *testing.T) {
 	var jobs int
 	if err := app.AppDB().QueryRow("SELECT COUNT(*) FROM compute_jobs").Scan(&jobs); err != nil || jobs != 0 || calls.Load() != 0 {
 		t.Fatalf("invalid requests left jobs or sent provider calls: jobs=%d calls=%d err=%v", jobs, calls.Load(), err)
+	}
+}
+
+func TestRunPodDirectRequiresValidatedHostnameCapability(t *testing.T) {
+	for name, schema := range map[string]map[string]any{
+		"missing":                        nil,
+		"unavailable":                    {validatedHostnameCapability: false},
+		"old RunPod-specific capability": {"x-apteva-runpod-direct": true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, app, _ := newRunPodTestApp(t, map[string]string{"targets": runpodDirectConfig}, runpodTestPlatform{
+				catalog: []sdk.RuntimeCatalogIntegrationTool{{Name: runpodDirectOperation, InputSchema: schema}},
+			})
+			caller := sdk.WithCaller(t.Context(), testOwner)
+			if _, err := a.toolSubmit(caller, app, directChatArgs("unsupported")); err == nil || !strings.Contains(err.Error(), "validated hostname templates") {
+				t.Fatalf("direct chat was not rejected by capability validation: %v", err)
+			}
+			var jobs int
+			if err := app.AppDB().QueryRow("SELECT COUNT(*) FROM compute_jobs").Scan(&jobs); err != nil || jobs != 0 {
+				t.Fatalf("unsupported target left jobs: %d (%v)", jobs, err)
+			}
+		})
 	}
 }
 

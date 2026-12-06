@@ -63,7 +63,7 @@ The queue timeout covers waiting in Compute and waiting for a RunPod worker. Mon
 
 #### RunPod direct chat
 
-For a load-balanced RunPod endpoint serving OpenAI-compatible chat completions, set `mode` to `direct`. Use an Apteva Server build with RunPod direct support and install the RunPod catalog entry that exposes `chat_completion` and bind the RunPod connection as usual. Queue-based targets may omit `mode` or set it to `queue`.
+For a load-balanced RunPod endpoint serving OpenAI-compatible chat completions, set `mode` to `direct`. Use an Apteva Server build that supports validated hostname templates, install the RunPod catalog entry that declares `hostname_param` for `chat_completion`, and bind the RunPod connection. Queue-based targets may omit `mode` or set it to `queue`.
 
 ```json
 [
