@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.44.1 — 2026-12-07
+
+Live progress frames no longer carry placeholder times. `wake_at` and `tool_started_at` were tagged `omitempty`, which Go's JSON encoder ignores for time values, so every frame sent `0001-01-01T00:00:00Z` for both. They are now tagged `omitzero`: `wake_at` is sent only while a response is waiting, and `tool_started_at` only once a tool has started. The chat looked the same before, because the UI reads each field only in the state where it is set.
+
+- **Tests.** `TestProgressFramesOmitUnsetTimes` replays a wait and checks every frame: `wake_at` appears only on waiting frames, `tool_started_at` never before a tool starts, and the running frame carries it. It fails on the old tags.
+
 ## 0.44.0 — 2026-12-07
 
 A reply the agent is waiting on no longer looks stuck. In an H Sites chat on prod, the agent acknowledged a request, started an actor run that works in the background, and paced for 75 seconds to let it finish before answering. Conversations ended the response at every `pace`, so for those 75 seconds the chat showed no Thinking and no running tool. The pass after the wait, which read the run and wrote the answer, showed nothing live either, and the reply then appeared all at once.
