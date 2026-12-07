@@ -1259,6 +1259,12 @@ type execer interface {
 	Exec(string, ...any) (sql.Result, error)
 }
 
+// A step or run that resumes or completes is no longer blocked: its old
+// waiting/blocked reason is cleared unless the update sends a new one.
+func clearsReason(from, to string) bool {
+	return !terminal(from) && from != to && (to == "running" || to == "completed")
+}
+
 func closeLiveSteps(db execer, run, actor, reason string) error {
 	now := timestamp()
 	if _, e := db.Exec(`INSERT INTO process_step_events(step_id,actor,state,error,created_at) SELECT id,?,'cancelled',?,? FROM process_step_runs WHERE run_id=? AND state IN (`+liveStepStates+`)`, actor, reason, now, run); e != nil {
@@ -1416,6 +1422,8 @@ func (a *App) updateTaskState(s Task, r Run, all []Task, actor string, args map[
 	}
 	if _, ok := args["error"]; ok {
 		reason = str(args, "error")
+	} else if clearsReason(s.State, state) {
+		reason = ""
 	}
 	progress := s.Progress
 	if v, ok := args["progress"]; ok {

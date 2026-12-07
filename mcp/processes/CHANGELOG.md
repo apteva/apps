@@ -2,6 +2,11 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Completed steps drop their old blocker (0.31.1)
+
+Moving a step or run to running or completed clears its old waiting/blocked
+reason unless the update sends a new one. See `docs-release-0.31.1.md`.
+
 ## Live edits and instruction blocks (0.31.0)
 
 Edits to an active procedure apply live, without pausing it; schedules keep

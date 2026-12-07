@@ -185,6 +185,8 @@ func (a *App) directRunResponse(project, actor, process, id, action string, args
 		}
 		if _, ok := args["error"]; ok {
 			reason = str(args, "error")
+		} else if clearsReason(r.State, state) {
+			reason = ""
 		}
 		if len(step)+len(result)+len(reason) > 64000 {
 			return nil, errors.New("run update exceeds 64 KB")
