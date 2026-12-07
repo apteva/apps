@@ -114,7 +114,7 @@ export default function EditorialAttentionWidget(props: Props) {
     attentionQuery.set("gap_days", String(gapDays));
     if (brandId) attentionQuery.set("brand_id", brandId);
     setLoading(true);
-    fetch(`${base}/settings?${q}`, { credentials: "same-origin", signal: controller.signal })
+    fetch(`${base}/settings?profiles=summary&${q}`, { credentials: "same-origin", signal: controller.signal })
       .then((r) => (r.ok ? r.json() : { brands: [] }))
       .then((data) => alive && setBrands(Array.isArray(data?.brands) ? data.brands : []))
       .catch(() => {

@@ -203,7 +203,10 @@ func toolSpecs() []toolSpec {
 		{"calendar", "List dated items and channel releases between from and to (YYYY-MM-DD) as one flat, sorted stream. Defaults to the next 30 days. date_field planned_at or deadline; releases appear on planned_at only. Dates are effective: an undated item sits on its earliest release, an undated release on its item. collapse=true returns one entry per post per day with its channels listed, instead of an item row plus a row per release.", object(properties([]string{"from", "to", "date_field", "brand_id", "include_releases", "collapse", "limit"}))},
 		{"media_resolve", "Get fetchable links for a post's media before publishing: the release's own media when release_id is given and it has any, else the post's. Storage files get signed links valid one hour; storage_file_ids lists them for publishers that take ids (Social media_storage_ids). source is release, item or none; none means a text-only post.", object(properties([]string{"item_id", "release_id"}), "item_id")},
 		{"media_refresh", "Re-read the Storage record of every file a post and its releases attach. Updates names and types, and marks files deleted from Storage as missing (shown in Needs attention as Broken media). Approval is kept.", object(properties([]string{"item_id"}), "item_id")},
-		{"settings_get", "Read project brands, content workflow statuses, formats, channel suggestions and the due-date timezone and time. The first status and format are the defaults used when an item omits them.", object(nil)},
+		{"settings_get", "Read project brands, content workflow statuses, formats, channel suggestions and the due-date timezone and time. The first status and format are the defaults used when an item omits them. Brand operating profiles are long: a plain call returns every brand's full profile and can be several hundred KB. To list brands, statuses or formats, pass profiles: \"summary\" (each profile becomes its sections and size in operating_profile_summary); to read one brand's profile, pass brand_id. Writing brands back from a summary read keeps their stored profiles.", object(map[string]any{
+			"brand_id": map[string]any{"type": "string", "description": "Return only this brand, with its operating_profile."},
+			"profiles": map[string]any{"type": "string", "enum": []string{"full", "summary"}, "description": "full (default) returns operating profiles; summary replaces each with its sections and size. Use summary whenever you do not need profile text."},
+		})},
 		{"settings_update", "Configure brands, formats, statuses, channels and when a bare date falls due (timezone as an IANA name, due_time as HH:MM). Brand IDs are stable; keep brands and values used by existing items.", object(properties([]string{"revision", "brands", "statuses", "formats", "channels", "timezone", "due_time"}), "revision", "statuses", "formats", "channels")},
 		{"integrations", "Check optional bindings (social, campaigns, storage); pass app social or campaigns to browse existing records, with optional brand_id to apply saved mappings. Never publishes.", object(properties([]string{"app", "brand_id"}))},
 	}
@@ -451,7 +454,11 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 	case "calendar":
 		return calendarEvents(db, pid, args)
 	case "settings_get":
-		return getSettings(db, pid)
+		s, e := getSettings(db, pid)
+		if e != nil {
+			return s, e
+		}
+		return settingsView(s, args)
 	case "attention":
 		return attention(db, pid, args, a.clock())
 	case "integrations":

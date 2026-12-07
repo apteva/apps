@@ -211,10 +211,10 @@ func TestMCPArgumentsRejectUnknownKeys(t *testing.T) {
 	if _, e := a.dispatch(c, "items_create", map[string]any{"title": "x", "bogus": 1}); e == nil {
 		t.Fatal("items_create accepted an unknown argument")
 	}
-	// An operation that takes nothing says so rather than listing an empty set.
+	// The refusal names what the operation does accept.
 	_, e := a.dispatch(c, "settings_get", map[string]any{"status": "idea"})
-	if e == nil || !strings.Contains(e.Error(), "takes no arguments") {
-		t.Fatalf("settings_get should refuse arguments: %v", e)
+	if e == nil || !strings.Contains(e.Error(), "accepts brand_id, profiles") {
+		t.Fatalf("settings_get should refuse unknown arguments: %v", e)
 	}
 
 	// Documented arguments still work, and transport parameters are not
