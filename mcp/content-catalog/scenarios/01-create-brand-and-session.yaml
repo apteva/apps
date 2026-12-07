@@ -1,0 +1,54 @@
+name: content-catalog-create-brand-and-session
+description: |
+  Regression for prod H Sites (2026-12-07): content_catalog_sessions_create
+  named brand_id and title only in its description, so a model that fills
+  only declared schema properties called it with no arguments and got
+  "brand_id required". Every write tool now declares its arguments. The agent
+  must create a brand, then a dated session under it, passing brand_id,
+  title and session_date on the first try, then add notes with
+  sessions_update.
+timeout: 4m
+max_iterations: 16
+setup:
+  mode: autonomous
+  app:
+    path: ./
+  apps:
+    - path: ../storage
+directive: |
+  Set up a new brand in the Content Catalog and file one production session.
+
+    - Brand: name "Satin Step Test", slug "satin-step-test",
+      Storage root "/satin-step-test/". No video hosting.
+    - Session under that brand: title "Window Light (Reference Cut)",
+      recorded 2026-12-04.
+    - Then set the session's notes to
+      "Composer 37, render 46, 120 s, 1280x720."
+
+  Use the IDs the Catalog returns. Then stop.
+assert:
+  - tool_called_with:
+      tool: content_catalog_brands_create
+      args: {slug: satin-step-test, storage_root: /satin-step-test/}
+      count: 1
+      success: true
+  - tool_called_with:
+      tool: content_catalog_sessions_create
+      args: {title: "Window Light (Reference Cut)", session_date: "2026-12-04"}
+      count: 1
+      success: true
+  - tool_not_called_with:
+      tool: content_catalog_sessions_create
+      success: false
+  - tool_called_with:
+      tool: content_catalog_sessions_update
+      args: {notes: "Composer 37, render 46, 120 s, 1280x720."}
+      success: true
+  - http: GET /api/apps/content-catalog/sessions
+    expect_status: 200
+    expect_count_at: sessions
+    expect_count: 1
+  - iterations_at_most: 12
+budget:
+  total_tokens: 200000
+  cost_usd: 0.50
