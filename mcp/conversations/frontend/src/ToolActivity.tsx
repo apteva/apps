@@ -183,6 +183,7 @@ export function ChatToolActivity({
   const focusReason = heading ? headingText : reasonLabel(focusTool, t);
   const focusTitle = heading ? headingText : reasonTitle(focusTool, t);
   const copyIsActive = status.state === "preparing" || status.state === "running";
+  const timedWait = waitingForModel && waitingUntil !== undefined && !copyIsActive;
   const focusSize = focusTool.state === "preparing" ? argSizeLabel(focusTool.argBytes) : "";
   const failedCount = tools.filter((tool) => visualState(tool) === "failed").length;
   const visibleFailure = failedCount > 0
@@ -220,11 +221,11 @@ export function ChatToolActivity({
         <ToolIconStack tools={tools} focusTool={focusTool} registry={registry} />
         <span className="flex min-w-0 flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
           <span className="flex min-w-0 items-center gap-1.5">
-            {waitingForModel && !copyIsActive ? <span role="status" aria-live={waitingUntil !== undefined ? "off" : "polite"} aria-label={modelWaitLabel || t("chat.thinkingLabel")}
-              className="chat-tool-copy chat-tool-copy-continuing truncate text-[13px] font-medium leading-5" data-tool-waiting-until={waitingUntil}>
+            {waitingForModel && !copyIsActive && !timedWait ? <span role="status" aria-live="polite" aria-label={modelWaitLabel || t("chat.thinkingLabel")}
+              className="chat-tool-copy chat-tool-copy-continuing truncate text-[13px] font-medium leading-5">
               {modelWaitLabel || t("chat.thinking")}
             </span> : <span
-              className={`chat-tool-copy truncate text-[13px] font-medium leading-5 ${copyIsActive ? "chat-tool-copy-running" : ""}`}
+              className={`chat-tool-copy truncate text-[13px] font-medium leading-5 ${copyIsActive ? "chat-tool-copy-running" : timedWait ? "chat-tool-copy-continuing" : ""}`}
               title={focusTitle}
             >
               {focusReason}
@@ -232,6 +233,12 @@ export function ChatToolActivity({
             {remainingCount > 0 && (
               <span className="shrink-0 text-[11px] font-medium text-text-muted sm:text-xs">+{remainingCount}</span>
             )}
+            {/* The work these calls started is still running: the call keeps its
+                own text and the next check follows it on the same line. */}
+            {timedWait && <span role="status" aria-live="off" aria-label={modelWaitLabel}
+              className="shrink-0 whitespace-nowrap text-[11px] font-medium tabular-nums text-text-muted sm:text-xs" data-tool-waiting-until={waitingUntil}>
+              {modelWaitLabel}
+            </span>}
           </span>
           {visibleFailure ? (
             <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[10px] font-medium uppercase tracking-wide chat-tool-failed-text sm:text-[11px]">
