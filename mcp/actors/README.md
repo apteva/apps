@@ -282,6 +282,25 @@ In v0.3.0, omitting `operation` returns metadata and operation names only, with
 while `operations_complete:false`. `actors_list` also omits definitions and
 pages within the response budget; pass `next_cursor` back as `cursor` (or `after`) while `has_more`.
 
+## Saved logins (contexts)
+
+`actors_context_list(actor_id?)` shows which saved logins an actor can run as.
+Saved logins are Computer contexts; Actors stores only their ids. Each entry has
+`context_id`, its Computer `name` and `backend` (`in_computer:false` when Computer
+no longer has it), `used_by` (actors, `default`, and preset names whose
+`context_id` resolves to it), `last_run`, and `last_completed_run` with that
+run's scalar `expected_*` inputs, such as `expected_store_id` or
+`expected_creator_identity`. An operation that asserts those values only
+completes when the page matched, so they name the account the login last
+proved to be. Omit `actor_id` to also list saved contexts no actor uses yet.
+It scans the 2000 most recent runs (`runs_scanned`) and returns no
+credentials. If Computer cannot be reached, entries still come back from
+definitions and runs, with `computer_error`.
+
+Prefer one preset per account (its `context_id` plus the `expected_*` identity
+inputs), so callers choose an account by preset name instead of a raw context id.
+
+
 Full definitions require explicit `actors_definition_export(id, revision)` for
 editing/debugging. It returns bounded base64 chunks, byte offsets, total bytes,
 a SHA-256 digest and explicit completeness metadata. Assemble all chunks for

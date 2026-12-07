@@ -75,6 +75,25 @@ Inspect a pinned actor with `actors_get(id, revision)`; use its returned `retrie
 
 A repair uses `actors_run_recover`, not a changed request/idempotency key. First inspect the failed run and explicitly review the replacement revision. Obtain a fresh complete read-only duplicate check using the replacement's configured recovery inspection operation in the original context, reading every dataset cursor. Pass `id`, `revision`, `reviewed:true` and `duplicate_check_run_id`. Unknown or successful original outcomes, consequence reservations, wrong contexts, incomplete/stale coverage or matching records block recovery; never bypass these checks. Recovery retains logical inputs and once keys and performs another fresh inspection as a linked child run before continuing.
 
+## Saved logins (contexts)
+
+`actors_context_list(actor_id?)` shows which saved logins an actor can run as.
+Saved logins are Computer contexts; Actors stores only their ids. Each entry has
+`context_id`, its Computer `name` and `backend` (`in_computer:false` when Computer
+no longer has it), `used_by` (actors, `default`, and preset names whose
+`context_id` resolves to it), `last_run`, and `last_completed_run` with that
+run's scalar `expected_*` inputs, such as `expected_store_id` or
+`expected_creator_identity`. An operation that asserts those values only
+completes when the page matched, so they name the account the login last
+proved to be. Omit `actor_id` to also list saved contexts no actor uses yet.
+It scans the 2000 most recent runs (`runs_scanned`) and returns no
+credentials. If Computer cannot be reached, entries still come back from
+definitions and runs, with `computer_error`.
+
+Prefer one preset per account (its `context_id` plus the `expected_*` identity
+inputs), so callers choose an account by preset name instead of a raw context id.
+
+
 For a pinned named operation, call `actors_get(id=..., revision=..., operation=...)`.
 Read the complete compact operation and its shared execution settings; verify
 `retrieved_revision`, `complete` and `step_count`. Do not infer that an operation
