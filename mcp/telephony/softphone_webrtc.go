@@ -208,12 +208,16 @@ type rtcMediaSnapshot struct {
 type rtcMediaStats struct {
 	ice             atomic.Pointer[rtcICESession]
 	captureMaxQueue atomic.Int64
-	ingress         rtcIngressTelemetry
-	direction       string
-	voice           rtcVoiceControl
-	rtp             rtcSendTelemetry
-	mu              sync.Mutex
-	value           rtcMediaSnapshot
+	// The receive reserve now, in microseconds. Timing events only carry it
+	// when something happens (start, rejection, resync), but the adaptive
+	// estimator moves it on every packet.
+	receiveReserveUS atomic.Int64
+	ingress          rtcIngressTelemetry
+	direction        string
+	voice            rtcVoiceControl
+	rtp              rtcSendTelemetry
+	mu               sync.Mutex
+	value            rtcMediaSnapshot
 }
 
 func (s *rtcMediaStats) snapshot() rtcMediaSnapshot {
@@ -231,6 +235,9 @@ func (s *rtcMediaStats) snapshot() rtcMediaSnapshot {
 		v.ICEEvents = ice.snapshot()
 	}
 	v.CaptureMaxQueueMS = s.captureMaxQueue.Load()
+	if reserve := s.receiveReserveUS.Load(); reserve > 0 {
+		v.Timing.TargetMS = float64(reserve) / 1000
+	}
 	v.Encoder = s.voice.codec.Load()
 	v.EncoderControlErrors = s.voice.configurationErrors.Load()
 	v.RTP = s.rtp.snapshot()
@@ -821,6 +828,7 @@ func receiveRTCAudio(remote *webrtc.TrackRemote, stats *rtcMediaStats, done <-ch
 			if !j.push(p, received.at) {
 				stats.drop("webrtc_rtp_rejected", direction, uint64(p.SequenceNumber), 0)
 			}
+			stats.observeReceiveReserve(j.reserve)
 			if release.epoch != j.epoch {
 				release.resetTimeline(stats, direction, j.epoch, time.Now())
 				timeline.valid = false
