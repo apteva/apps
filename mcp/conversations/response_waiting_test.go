@@ -150,6 +150,51 @@ func TestMainTimedPaceBeforeFinalWaitsAndWakePassStreams(t *testing.T) {
 	}
 }
 
+// Progress frames carry wake_at only while waiting and tool_started_at only
+// once a tool has started, never a year-one placeholder for an unset time.
+func TestProgressFramesOmitUnsetTimes(t *testing.T) {
+	_, _, log, ingest, _ := mainWaitEnv(t, 0)
+	ingest("tool.call", `{"name":"actors_actors_run","id":"call_run","args":{"actor_id":"33"}}`, 10*time.Millisecond)
+	ingest("tool.result", `{"name":"actors_actors_run","id":"call_run","success":true}`, 60*time.Millisecond)
+	ingest("llm.start", `{}`, 62*time.Millisecond)
+	ingest("tool.call", `{"name":"pace","id":"call_pace","args":{"sleep":"75s"}}`, 1500*time.Millisecond)
+	ingest("llm.start", `{}`, 76500*time.Millisecond)
+
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	toolStarted, waited, ranWithStart := false, false, false
+	for _, f := range log.frames {
+		if f.Progress == nil {
+			continue
+		}
+		raw, err := json.Marshal(f.Progress)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		_, hasWake := fields["wake_at"]
+		_, hasToolStart := fields["tool_started_at"]
+		phase := f.Progress.Phase
+		if hasWake != (phase == "waiting") {
+			t.Errorf("phase %s frame: wake_at present=%v: %s", phase, hasWake, raw)
+		}
+		waited = waited || phase == "waiting"
+		if f.Progress.ToolName != "" {
+			toolStarted = true
+			ranWithStart = ranWithStart || (phase == "running" && hasToolStart)
+		}
+		if !toolStarted && hasToolStart {
+			t.Errorf("phase %s frame before any tool carries tool_started_at: %s", phase, raw)
+		}
+	}
+	if !waited || !ranWithStart {
+		t.Fatalf("expected a waiting frame (%v) and a running frame with its start time (%v)", waited, ranWithStart)
+	}
+}
+
 // A pace sent alongside the final can reach the app before the final does.
 // The final closes the response within the grace, so no wait ever shows.
 func TestPaceAlongsideFinalNeverShowsWaiting(t *testing.T) {

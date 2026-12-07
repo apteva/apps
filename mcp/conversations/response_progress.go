@@ -20,7 +20,7 @@ type ResponseProgress struct {
 	StartedAt           time.Time `json:"started_at"`
 	ToolName            string    `json:"tool_name,omitempty"`
 	CallID              string    `json:"call_id,omitempty"`
-	ToolStartedAt       time.Time `json:"tool_started_at,omitempty"`
+	ToolStartedAt       time.Time `json:"tool_started_at,omitzero"`
 	// While the model writes a tool call's arguments: its activity label as
 	// soon as Core's "_reason" argument is complete, and how many argument
 	// bytes have arrived so far.
@@ -35,7 +35,7 @@ type ResponseProgress struct {
 	ActivityCallID string `json:"activity_call_id,omitempty"`
 	// WakeAt is when a waiting response's thread checks again (phase
 	// "waiting"): it paced on a timer before sending its final reply.
-	WakeAt time.Time `json:"wake_at,omitempty"`
+	WakeAt time.Time `json:"wake_at,omitzero"`
 }
 
 // ReadyTool is a tool call the model has finished writing while it is still
