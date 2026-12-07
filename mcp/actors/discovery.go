@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -124,14 +125,40 @@ func getActorDiscoveryMetadata(ctx *sdk.AppCtx, id int64, name string) (*actorRe
 
 func requestedActorRevision(args map[string]any, latest int) (int, error) {
 	if raw, ok := args["revision"]; ok {
-		n := intArg(args, "revision")
-		if n <= 0 || fmt.Sprint(raw) != fmt.Sprint(n) {
+		n, ok := wholeNumberArg(raw)
+		if !ok || n <= 0 {
 			return 0, errors.New("revision must be a positive integer")
 		}
 		return n, nil
 	}
 	return latest, nil
 }
+
+// wholeNumberArg reads an integer argument strictly. JSON numbers arrive as
+// float64, and large ones (1e+06 and up) do not print as plain digits, so the
+// value is checked numerically instead of by its printed form.
+func wholeNumberArg(value any) (int, bool) {
+	switch x := value.(type) {
+	case int:
+		return x, true
+	case int64:
+		return int(x), true
+	case float64:
+		if x != math.Trunc(x) || math.IsInf(x, 0) || x > math.MaxInt32 || x < math.MinInt32 {
+			return 0, false
+		}
+		return int(x), true
+	case json.Number:
+		n, err := x.Int64()
+		return int(n), err == nil
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(x))
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
 func immutableActorJSON(ctx *sdk.AppCtx, id int64, revision int) ([]byte, error) {
 	var raw string
 	err := ctx.AppDB().QueryRow(`SELECT definition_json FROM actors_versions WHERE project_id=? AND actor_id=? AND revision=?`, projectID(ctx), id, revision).Scan(&raw)
@@ -224,9 +251,13 @@ func (a *App) toolActorDefinitionExport(ctx *sdk.AppCtx, args map[string]any) (a
 			return nil, err
 		}
 	}
-	offset := intArg(args, "offset")
-	if value, supplied := args["offset"]; supplied && fmt.Sprint(value) != fmt.Sprint(offset) {
-		return nil, errors.New("offset must be an integer")
+	offset := 0
+	if value, supplied := args["offset"]; supplied {
+		n, ok := wholeNumberArg(value)
+		if !ok {
+			return nil, errors.New("offset must be an integer")
+		}
+		offset = n
 	}
 	if offset < 0 || offset > len(raw) {
 		return nil, errors.New("offset outside immutable export")
