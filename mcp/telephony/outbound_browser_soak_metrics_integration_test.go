@@ -9,14 +9,26 @@ import (
 
 func TestOutboundSIPBrowserSoakMetrics(t *testing.T) {
 	start := time.Now()
-	for _, profile := range []string{"normal", "growing_delay", "high_latency", "silent_audio", "healthy_gap", "transport_error", "queue_overflow", "recording_drops", "no_markers", "missing_fault", "unrecovered_fault"} {
+	for _, profile := range []string{"normal", "reserve_adaptation", "growing_delay", "growth_beyond_reserve", "high_latency", "silent_audio", "healthy_gap", "transport_error", "queue_overflow", "recording_drops", "no_markers", "missing_fault", "unrecovered_fault"} {
 		t.Run(profile, func(t *testing.T) {
 			c := &outboundSoakCall{ID: "metric-control", Codec: "PCMA", Profile: "healthy", Epoch: start}
+			if profile == "reserve_adaptation" || profile == "growth_beyond_reserve" {
+				// After 30 s the receiver holds its 100 ms ceiling instead of 60 ms.
+				for s := 0; s <= 60; s++ {
+					c.Samples = append(c.Samples, outboundSoakSample{AtMS: float64(s * 1000), ReceiveReserveMS: map[bool]float64{true: 60, false: 100}[s < 30]})
+				}
+			}
 			for i := 0; i < 120; i++ {
 				at := float64(start.UnixNano())/1e6 + float64(i)*500
 				delay := 120.
 				if profile == "growing_delay" {
 					delay += float64(i) * 2
+				}
+				if profile == "reserve_adaptation" && i >= 60 {
+					delay += 60 // the reserve's 40 ms plus one 20 ms frame
+				}
+				if profile == "growth_beyond_reserve" && i >= 60 {
+					delay += 90
 				}
 				if profile == "high_latency" {
 					delay = 350
@@ -47,7 +59,7 @@ func TestOutboundSIPBrowserSoakMetrics(t *testing.T) {
 				c.Incidents = []outboundSoakIncident{{StartMS: 3000, EndMS: 3420}}
 			}
 			r := c.report(start, time.Minute)
-			want := profile == "normal"
+			want := profile == "normal" || profile == "reserve_adaptation"
 			if r["accepted"] != want {
 				t.Fatalf("acceptance failed negative control %s: %v", profile, r["failures"])
 			}

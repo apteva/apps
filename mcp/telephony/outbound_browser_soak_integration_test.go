@@ -59,6 +59,9 @@ type outboundSoakSample struct {
 	Pacer            livePacerSnapshot `json:"pacer"`
 	CaptureQueueMS   int64             `json:"capture_queue_ms"`
 	CaptureDroppedMS int64             `json:"capture_dropped_ms"`
+	// The server's WebRTC receive reserve. The adaptive estimator raises it
+	// (60-100 ms) after delay variation and keeps it for its 10 s window.
+	ReceiveReserveMS float64 `json:"receive_reserve_ms"`
 }
 type outboundSoakCall struct {
 	sourceMarkers      map[int]float64
@@ -376,7 +379,7 @@ measurementLoop:
 			}
 			s := hub.serverAudioSnapshot()
 			c.mu.Lock()
-			c.Samples = append(c.Samples, outboundSoakSample{AtMS: float64(time.Since(start).Milliseconds()), Packets: c.Packets, Pacer: s.CarrierPacer, CaptureQueueMS: s.WebRTC.CaptureMaxQueueMS, CaptureDroppedMS: s.WebRTC.IngressDiscardedMS})
+			c.Samples = append(c.Samples, outboundSoakSample{AtMS: float64(time.Since(start).Milliseconds()), Packets: c.Packets, Pacer: s.CarrierPacer, CaptureQueueMS: s.WebRTC.CaptureMaxQueueMS, CaptureDroppedMS: s.WebRTC.IngressDiscardedMS, ReceiveReserveMS: s.WebRTC.Timing.TargetMS})
 			bad := len(c.Errors) > 0
 			last := c.lastPacket
 			c.mu.Unlock()
@@ -778,20 +781,45 @@ func (c *outboundSoakCall) report(start time.Time, duration time.Duration) map[s
 	failures := []string{}
 	delays := []float64{}
 	early, late := []float64{}, []float64{}
+	earlyQueued, lateQueued := []float64{}, []float64{}
+	earlyReserve, lateReserve := []float64{}, []float64{}
 	windows := map[int][]float64{}
+	startMS := float64(start.UnixNano()) / 1e6
+	// The server's receive reserve when the marker arrived (nearest sample).
+	// The adaptive estimator holds up to 40 ms more reserve for 10 s after
+	// delay variation, such as the shift180 fault. That is playout headroom by
+	// design, not delay accumulating in a queue.
+	reserveAt := func(arrivedMS float64) float64 {
+		reserve, distance, found := 0.0, 0.0, false
+		for _, s := range c.Samples {
+			if s.ReceiveReserveMS <= 0 {
+				continue
+			}
+			if d := math.Abs(s.AtMS - (arrivedMS - startMS)); !found || d < distance {
+				reserve, distance, found = s.ReceiveReserveMS, d, true
+			}
+		}
+		return reserve
+	}
 	for _, m := range c.Markers {
 		if !m.Healthy {
 			continue
 		}
 		delays = append(delays, m.DelayMS)
-		at := m.SourceMS - float64(start.UnixNano())/1e6
+		at := m.SourceMS - startMS
 		bucket := int(at / 60000)
 		windows[bucket] = append(windows[bucket], m.DelayMS)
 		if at < duration.Seconds()*1000/3 {
+			reserve := reserveAt(m.ArrivedMS)
 			early = append(early, m.DelayMS)
+			earlyReserve = append(earlyReserve, reserve)
+			earlyQueued = append(earlyQueued, m.DelayMS-reserve)
 		}
 		if at > duration.Seconds()*2000/3 {
+			reserve := reserveAt(m.ArrivedMS)
 			late = append(late, m.DelayMS)
+			lateReserve = append(lateReserve, reserve)
+			lateQueued = append(lateQueued, m.DelayMS-reserve)
 		}
 	}
 	percentile := func(values []float64, q float64) float64 {
@@ -803,6 +831,8 @@ func (c *outboundSoakCall) report(start time.Time, duration time.Duration) map[s
 		return v[int(float64(len(v)-1)*q)]
 	}
 	growth := percentile(late, .5) - percentile(early, .5)
+	accumulated := percentile(lateQueued, .5) - percentile(earlyQueued, .5)
+	reserveGrowth := percentile(lateReserve, .5) - percentile(earlyReserve, .5)
 	if (c.Profile == "shift180" || strings.HasPrefix(c.Profile, "pause")) && duration > 12*time.Second {
 		expected := int((duration-3*time.Second)/(30*time.Second)) + 1
 		if len(c.Incidents) < expected {
@@ -812,8 +842,8 @@ func (c *outboundSoakCall) report(start time.Time, duration time.Duration) map[s
 	if len(delays) < int(duration.Seconds()*.5) {
 		failures = append(failures, "too few healthy source markers")
 	}
-	if growth > 40 {
-		failures = append(failures, fmt.Sprintf("accumulating delay: median grew %.1fms", growth))
+	if accumulated > 40 {
+		failures = append(failures, fmt.Sprintf("accumulating delay: median grew %.1fms beyond the receive reserve (raw growth %.1fms)", accumulated, growth))
 	}
 	if percentile(delays, .95) > 300 {
 		failures = append(failures, "healthy source-to-carrier delay exceeds 300ms")
@@ -851,7 +881,7 @@ func (c *outboundSoakCall) report(start time.Time, duration time.Duration) map[s
 	for _, key := range keys {
 		minutes = append(minutes, map[string]any{"minute": key, "p50_ms": percentile(windows[key], .5), "p95_ms": percentile(windows[key], .95), "max_ms": percentile(windows[key], 1)})
 	}
-	return map[string]any{"id": c.ID, "codec": c.Codec, "profile": c.Profile, "accepted": len(failures) == 0, "failures": failures, "healthy_delay_p50_ms": percentile(delays, .5), "healthy_delay_p95_ms": percentile(delays, .95), "median_delay_growth_ms": growth, "longest_speech_delivery_interruption_ms": math.Max(c.LongestGapMS, c.SilenceMS), "longest_healthy_speech_delivery_interruption_ms": math.Max(c.HealthyGapMS, c.SilenceMS), "delay_by_minute": minutes, "evidence": c}
+	return map[string]any{"id": c.ID, "codec": c.Codec, "profile": c.Profile, "accepted": len(failures) == 0, "failures": failures, "healthy_delay_p50_ms": percentile(delays, .5), "healthy_delay_p95_ms": percentile(delays, .95), "median_delay_growth_ms": growth, "receive_reserve_growth_ms": reserveGrowth, "accumulated_delay_ms": accumulated, "longest_speech_delivery_interruption_ms": math.Max(c.LongestGapMS, c.SilenceMS), "longest_healthy_speech_delivery_interruption_ms": math.Max(c.HealthyGapMS, c.SilenceMS), "delay_by_minute": minutes, "evidence": c}
 }
 
 // Test-only UDP fault link. STUN/DTLS/RTCP pass unchanged; only encrypted
