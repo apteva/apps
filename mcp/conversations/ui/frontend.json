@@ -7,8 +7,8 @@
     "sha256": "c0b4e651ecd98cce720a53f8e72738b21ec4212eec68549cae14f7bb3409cc47"
   },
   "ui": {
-    "path": "/ui/frontend/react-ae2c1046ec660ec2.mjs",
-    "sha256": "ae2c1046ec660ec2bcd0445f47c4a6e2806a7fe1466a44f2fc91947340870ac0",
+    "path": "/ui/frontend/react-9192f0eaf26c8e97.mjs",
+    "sha256": "9192f0eaf26c8e97b3f74d7b64b16abf239c63d533ac21546f9c07574327a0f6",
     "reactMajor": 19,
     "components": [
       "agent-conversations",

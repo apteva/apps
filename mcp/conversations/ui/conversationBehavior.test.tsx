@@ -569,6 +569,31 @@ test("a timed pace before the final shows a waiting row instead of Thinking, the
  expect(element.querySelector("[data-response-waiting]")).toBeNull();
 });
 
+test("a timed wait after a call shows on that call's row, in one line, until the wake pass", async () => {
+ const ack={...message(301,"a","I’ll start the weekly sales report, then check the totals."),role:"agent",agent_id:41,phase:"acknowledgement"};
+ const started={id:81,chat_id:"a",agent_id:41,thread_id:"main",call_id:"start-call",name:"report-fixture_start_report",reason:"Starting the weekly sales report",status:"completed",started_at:"2026-09-05T00:00:01Z",ended_at:"2026-09-05T00:00:02Z",revision:2};
+ fetcher=url=>url.includes("/activity")?json([started]):url.includes("/deliveries")?json([]):json({messages:[ack],cursor:301,before:301,has_more:false});
+ await render();
+ const events=FakeEvents.instances[0];
+ const progress=(revision:number,phase:string,extra:Record<string,unknown>={})=>act(async()=>events.listeners.get("stream")?.({data:JSON.stringify({chat_id:"a",agent_id:41,thread_id:"main",response_progress:{phase,run_id:"wait-run",revision,after_message_id:300,started_at:message(300).created_at,...extra}})}));
+ expect(element.querySelector(".chat-tool-activity")?.textContent).toContain("Starting the weekly sales report");
+ await progress(1,"waiting",{wake_at:new Date(Date.now()+45_000).toISOString()});
+ const rows=element.querySelectorAll(".chat-tool-activity");
+ expect(rows.length).toBe(1);
+ expect(rows[0]!.hasAttribute("data-response-waiting")).toBe(true);
+ expect(rows[0]!.querySelector("[data-tool-waiting-until]")?.textContent).toMatch(/^Waiting · checking again in 0:4[45]$/);
+ // The call's row is the only line: no waiting row of its own, no Thinking.
+ expect(element.querySelectorAll("[data-response-waiting]").length).toBe(1);
+ expect(element.querySelectorAll('[aria-label="Thinking"]').length).toBe(0);
+ // The wake pass thinks on the same row, as after any call.
+ await progress(2,"continuing");
+ expect(element.querySelector("[data-tool-waiting-until]")).toBeNull();
+ expect(element.querySelector('.chat-tool-activity [aria-label="Thinking"]')).not.toBeNull();
+ await act(async()=>events.emit({...message(302,"a","128 orders, $18,420."),role:"agent",agent_id:41,phase:"final"}));
+ expect(element.querySelector("[data-response-waiting]")).toBeNull();
+ expect(element.querySelector(".chat-tool-activity")?.textContent).toContain("Starting the weekly sales report");
+});
+
 test("new approval clears its agent's thinking while historical cards and other agents remain isolated", async () => {
  await render();
  const events=FakeEvents.instances[0];

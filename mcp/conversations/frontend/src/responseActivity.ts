@@ -62,3 +62,10 @@ export function waitCountdown(wakeAt: number, now: number, clock: (at: Date) => 
   if (left >= 3600) return { kind: "at", text: clock(new Date(wakeAt)) };
   return { kind: "in", text: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` };
 }
+
+type WaitingKey = "chat.waitingIn" | "chat.waitingAt" | "chat.waitingDue";
+// The label a wait shows, on its tool row or on a row of its own.
+export function waitingText(wakeAt: number, now: number, t: (key: WaitingKey, params?: { time: string }) => string): string {
+  const left = waitCountdown(wakeAt, now, at => at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+  return left.kind === "due" ? t("chat.waitingDue") : t(left.kind === "in" ? "chat.waitingIn" : "chat.waitingAt", { time: left.text });
+}

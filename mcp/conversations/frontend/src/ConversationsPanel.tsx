@@ -11,7 +11,7 @@ import { useComposerAttachments, type ComposerOptions } from "./composer";
 import type { SendMessage } from "./client";
 import { splitActivityPaint } from "./toolActivityPaint";
 import type { ResponseProgress } from "./types";
-import { pendingResponsePhase, responseToolGroup, responseWaitingToolGroup, waitCountdown } from "./responseActivity";
+import { pendingResponsePhase, responseToolGroup, responseWaitingToolGroup, waitingText } from "./responseActivity";
 import { ChatOpenHeading, ChatToolActivity } from "./ToolActivity";
 import { spawnKey, workerUnfinished } from "./WorkerCard";
 import { HelperDetail, HelperDetailContext, HelperGroup, TurnWorkFooter, turnWork, useHelperDetail, useHelperDetailHost, type HelperDetailHost } from "./HelperGroup";
@@ -345,8 +345,7 @@ function WaitingMessagePlaceholder({ wakeAt }: { wakeAt: number }) {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
-  const left = waitCountdown(wakeAt, now, at => at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
-  const label = left.kind === "due" ? t("chat.waitingDue") : t(left.kind === "in" ? "chat.waitingIn" : "chat.waitingAt", { time: left.text });
+  const label = waitingText(wakeAt, now, t);
   return (
     <div
       className="grid min-h-[42px] min-w-0 shrink-0 grid-cols-[1.9rem_minmax(0,1fr)_auto] items-center gap-2 px-1 py-0.5"
@@ -1816,6 +1815,29 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
       const key = responseWaitingToolGroup(response,timeline,messages);
       return Boolean(key && waitingToolGroups.has(key));
     };
+    // A timed wait before the final reply: when its next check is due, or NaN.
+    const waitingWakeAt = (p: LiveResponseProgress) => {
+      if (p.phase !== "waiting" || awaitingProgressMessage(p)) return NaN;
+      const answered = messages.some(m => m.role === "agent" && !m.component_kind && m.phase === "final" && m.agent_id === p.agent_id
+        && !m.metadata?.note && m.id > p.after_message_id);
+      return answered ? NaN : Date.parse(p.wake_at ?? "");
+    };
+    // The wait shows on the response's last tool row, in place of its reason,
+    // as Thinking does after a call. Only without such a row (an
+    // acknowledgement alone, or calls that started helpers) does it get a row
+    // of its own.
+    const waitingUntilByToolGroup = new Map<string, number>();
+    const waitsOnToolRow = new Set<LiveResponseProgress>();
+    for (const p of progresses) {
+      const wakeAt = waitingWakeAt(p);
+      if (!Number.isFinite(wakeAt)) continue;
+      const key = responseWaitingToolGroup({agentId:p.agent_id,threadId:p.thread_id,afterMessageId:p.after_message_id,createdAt:Date.parse(p.started_at)},timeline,messages);
+      const item = key ? timeline.find(entry => entry.key === key) : undefined;
+      const tools = item?.kind === "toolGroup" ? item.tools : item?.kind === "tool" ? [item.tool] : [];
+      if (!key || !tools.length || tools.some(tool => workerFor(tool))) continue;
+      waitingUntilByToolGroup.set(key, wakeAt);
+      waitsOnToolRow.add(p);
+    }
 
     const messageNodes = <>
       {hasOlder && <button type="button" className="text-sm text-accent" onClick={loadOlder}>{t("chat.loadEarlierMessages")}</button>}
@@ -1825,6 +1847,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
           const linked = tools.filter(tool => workerFor(tool));
           const plain = linked.length ? tools.filter(tool => !workerFor(tool)) : tools;
           const waiting = waitingToolGroups.has(item.key);
+          const waitingUntil = waitingUntilByToolGroup.get(item.key);
           const owner = tools[tools.length - 1];
           const helpers = waiting && owner ? waitingHelpers(owner.agentId, owner.threadId) : 0;
           // The helpers these spawns started, newest incarnation once each.
@@ -1838,8 +1861,9 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
               parallel={item.kind === "toolGroup" && item.parallel && plain.length > 1}
               expanded={expandedToolGroups.has(item.key)}
               onToggle={() => toggleToolGroup(item.key)}
-              waitingForModel={waiting && linked.length === 0}
+              waitingForModel={(waiting || waitingUntil !== undefined) && linked.length === 0}
               waitingLabel={helpers > 0 ? t("worker.waitingHelpers", { count: helpers }) : undefined}
+              waitingUntil={waitingUntil}
               heading={item.kind === "toolGroup" ? item.heading : undefined}
               registry={toolVisualRegistry}
               detailsId={`tools-${conversation.id}-${item.key.replace(/[^a-zA-Z0-9_-]/g, "-")}`}
@@ -1889,10 +1913,8 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
       })}
       {progresses.map(p => {
         if (p.phase === "waiting" && !awaitingProgressMessage(p)) {
-          const wakeAt = Date.parse(p.wake_at ?? "");
-          const belongsToResponse = (m: Message) => m.id > p.after_message_id;
-          const answered = messages.some(m => m.role === "agent" && !m.component_kind && m.phase === "final" && m.agent_id === p.agent_id && !m.metadata?.note && belongsToResponse(m));
-          return Number.isFinite(wakeAt) && !answered ? <WaitingMessagePlaceholder key={`waiting-${p.agent_id}`} wakeAt={wakeAt} /> : null;
+          const wakeAt = waitingWakeAt(p);
+          return Number.isFinite(wakeAt) && !waitsOnToolRow.has(p) ? <WaitingMessagePlaceholder key={`waiting-${p.agent_id}`} wakeAt={wakeAt} /> : null;
         }
         if (!progressShowsThinking(p)) return null;
         if (!awaitingProgressMessage(p) && waitsInToolGroup({agentId:p.agent_id,threadId:p.thread_id,afterMessageId:p.after_message_id,createdAt:Date.parse(p.started_at)})) return null;

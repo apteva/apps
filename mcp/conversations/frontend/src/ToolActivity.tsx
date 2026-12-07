@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useToolTranslation as useTranslation } from "./toolActivityAdapter";
 import { AppIcon } from "./toolAppIcon";
 import { groupToolsByReason, toolDurationMs, toolGroupDurationMs, type ReasonGroup, type TimelineHeading, type ToolActivity } from "./toolActivityModel";
+import { waitingText } from "./responseActivity";
 import {
   COMPACTION_ACTIVITY,
   resolveToolVisual,
@@ -23,6 +24,8 @@ interface ToolActivityProps {
   waitingForModel?: boolean;
   /** Replaces "Thinking…" while the response waits, such as on helpers. */
   waitingLabel?: string;
+  /** The agent paced on a timer after these calls: counts down to its next check. */
+  waitingUntil?: number;
   /** The agent's own heading over these calls, in place of one call's reason. */
   heading?: TimelineHeading;
 }
@@ -138,20 +141,23 @@ export function ChatToolActivity({
   showDuration = false,
   waitingForModel = false,
   waitingLabel,
+  waitingUntil,
   heading,
 }: ToolActivityProps) {
   const { t } = useTranslation();
   // Compaction always shows how long it took: that wait is why the row exists.
   const compactionFocus = tools.length > 0 && summaryFocusTool(tools).name === COMPACTION_ACTIVITY;
   const running = (showDuration || compactionFocus) && tools.some(tool => tool.state === "running");
+  const ticking = running || waitingUntil !== undefined;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    if (!running) return;
+    if (!ticking) return;
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [running]);
+  }, [ticking]);
   if (tools.length === 0) return null;
+  const modelWaitLabel = waitingUntil !== undefined ? waitingText(waitingUntil, now, t) : waitingLabel;
   const duration = showDuration
     ? durationLabel(toolGroupDurationMs(tools, now))
     : compactionFocus ? durationLabel(toolDurationMs(summaryFocusTool(tools), now)) : "";
@@ -188,7 +194,7 @@ export function ChatToolActivity({
   const remainingCount = heading ? 0 : tools.length - 1;
   const reasonGroups = grouped && expanded ? groupToolsByReason(tools) : [];
   const resolvedDetailsId = detailsId || `chat-tool-details-${tools[0]!.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
-  const accessibleSummary = `${title}, ${focusReason}, ${status.text}${waitingForModel ? `, ${waitingLabel || t("chat.thinkingLabel")}` : ""}`;
+  const accessibleSummary = `${title}, ${focusReason}, ${status.text}${waitingForModel ? `, ${modelWaitLabel || t("chat.thinkingLabel")}` : ""}`;
 
   return (
     <section
@@ -214,9 +220,9 @@ export function ChatToolActivity({
         <ToolIconStack tools={tools} focusTool={focusTool} registry={registry} />
         <span className="flex min-w-0 flex-col gap-0.5 sm:flex-row sm:items-center sm:gap-2">
           <span className="flex min-w-0 items-center gap-1.5">
-            {waitingForModel && !copyIsActive ? <span role="status" aria-live="polite" aria-label={waitingLabel || t("chat.thinkingLabel")}
-              className="chat-tool-copy chat-tool-copy-continuing truncate text-[13px] font-medium leading-5">
-              {waitingLabel || t("chat.thinking")}
+            {waitingForModel && !copyIsActive ? <span role="status" aria-live={waitingUntil !== undefined ? "off" : "polite"} aria-label={modelWaitLabel || t("chat.thinkingLabel")}
+              className="chat-tool-copy chat-tool-copy-continuing truncate text-[13px] font-medium leading-5" data-tool-waiting-until={waitingUntil}>
+              {modelWaitLabel || t("chat.thinking")}
             </span> : <span
               className={`chat-tool-copy truncate text-[13px] font-medium leading-5 ${copyIsActive ? "chat-tool-copy-running" : ""}`}
               title={focusTitle}
