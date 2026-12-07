@@ -1,5 +1,19 @@
 # Billing release notes
 
+## 0.17.0
+
+- The Revenue widget can be set to quarter width (`supported_sizes:
+  [quarter, half, full]`; the default stays half, so existing layouts do not
+  change). At quarter width it shows revenue this month in compact money,
+  its change against last month, a small line of net revenue per month over
+  the Period setting, and a red dot when invoices are overdue. The tile links
+  to the Billing page on a project's Home.
+- On All projects the quarter tile shows the total across projects in the
+  currency `/stats` picks, with no project or currency select; those stay in
+  the half and full layouts. Three-quarter keeps the half layout, as before.
+- Loading shows a skeleton of the tile's height; a failed refresh keeps the
+  last number and shows a retry icon. No Go, route or migration changes.
+
 ## 0.16.0
 
 - Offer event history for `payment.recorded` and `invoice.refunded`

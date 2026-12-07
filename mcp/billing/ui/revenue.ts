@@ -51,7 +51,9 @@ export interface RevenueHostProps {
   dashboardScope?: "project" | "global";
   // Dashboard-supplied project details; color is "#rgb"/"#rrggbb" or "".
   widgetContext?: { projects?: { id: string; name?: string; color?: string }[] };
-  widgetSize?: "half" | "full";
+  // The host offers three-quarter when a widget declares half and full; the
+  // widget lays it out like half, as it always has.
+  widgetSize?: "quarter" | "half" | "three-quarter" | "full";
   widgetSettings?: Record<string, unknown>;
 }
 
@@ -137,4 +139,47 @@ export function revenueProjectColor(props: RevenueHostProps, projectId?: string)
 
 export function revenuePeriodLabel(months: number): string {
   return `Last ${months} months`;
+}
+
+// The quarter tile's change line, against last month.
+export function revenueMonthChange(current: number, previous: number): { text: string; direction: "up" | "down" | "flat" } {
+  if (current === previous) return { text: "Same as last month", direction: "flat" };
+  if (previous <= 0) {
+    return current > previous
+      ? { text: previous === 0 ? "Up from nothing last month" : "Up on last month", direction: "up" }
+      : { text: "Down on last month", direction: "down" };
+  }
+  const pct = Math.round(((current - previous) / previous) * 100);
+  if (pct === 0) return { text: "About the same as last month", direction: "flat" };
+  return { text: `${Math.abs(pct)}% vs last month`, direction: pct > 0 ? "up" : "down" };
+}
+
+export interface RevenueSparkline {
+  // SVG polyline points in a width x height box.
+  points: string;
+  // The last point, as fractions of the box (0..1), for the end marker.
+  last: { x: number; y: number };
+  // True when there is nothing to compare: fewer than two months, or every
+  // month the same. The line is then a flat baseline.
+  flat: boolean;
+}
+
+// Scales from the period's minimum, not from zero, so a month made negative
+// by refunds still fits and small changes stay visible.
+export function revenueSparkline(values: number[], width: number, height: number, pad = 2): RevenueSparkline {
+  const inner = Math.max(1, height - pad * 2);
+  const min = values.length ? Math.min(...values) : 0;
+  const max = values.length ? Math.max(...values) : 0;
+  if (values.length < 2 || max === min) {
+    const y = height - pad;
+    return { points: `0,${y} ${width},${y}`, last: { x: 1, y: y / height }, flat: true };
+  }
+  const step = width / (values.length - 1);
+  const coords = values.map((value, index) => {
+    const x = index * step;
+    const y = pad + (1 - (value - min) / (max - min)) * inner;
+    return [Math.round(x * 100) / 100, Math.round(y * 100) / 100] as const;
+  });
+  const [lx, ly] = coords[coords.length - 1];
+  return { points: coords.map(([x, y]) => `${x},${y}`).join(" "), last: { x: lx / width, y: ly / height }, flat: false };
 }

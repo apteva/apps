@@ -10,11 +10,13 @@ import {
   revenueAPIURL,
   revenueDelta,
   revenueIsGlobal,
+  revenueMonthChange,
   revenueMonthLabel,
   revenuePageLink,
   revenuePeriodLabel,
   revenuePreferences,
   revenueProjectColor,
+  revenueSparkline,
   type RevenueHostProps,
   type RevenueResponse,
   type RevenueResponseProject,
@@ -113,6 +115,154 @@ function MonthlyBars({ stats }: { stats: RevenueStats }) {
   );
 }
 
+// ─── Quarter tile ───────────────────────────────────────────────────────
+// One number and one small graph: revenue this month, its change against
+// last month, and net revenue per month over the Period setting. Selects,
+// tiles, bars and By project stay in the half and full layouts. Sizes are
+// inline styles or theme classes: the dashboard does not scan app bundles
+// for arbitrary Tailwind values.
+
+const quarterMinHeight = 136;
+const sparkWidth = 100;
+const sparkHeight = 36;
+
+function ChangeArrow({ direction }: { direction: "up" | "down" }) {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 10 10" width={10} height={10} style={{ flexShrink: 0 }}>
+      <path d={direction === "up" ? "M5 1.5 9 7.5H1z" : "M5 8.5 1 2.5h8z"} fill="currentColor" />
+    </svg>
+  );
+}
+
+function RetryIcon() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 16 16" width={12} height={12} fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round">
+      <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" />
+      <path d="M13.5 2.5v3h-3" />
+    </svg>
+  );
+}
+
+function Sparkline({ stats }: { stats: RevenueStats }) {
+  const line = revenueSparkline(stats.months.map(month => month.revenue_cents), sparkWidth, sparkHeight);
+  return (
+    <div
+      className="relative w-full"
+      style={{ height: sparkHeight }}
+      role="img"
+      aria-label={`Net revenue per month in ${stats.currency}, ${revenuePeriodLabel(stats.period_months).toLowerCase()}`}
+      data-sparkline={line.flat ? "flat" : "line"}
+    >
+      <svg viewBox={`0 0 ${sparkWidth} ${sparkHeight}`} preserveAspectRatio="none" width="100%" height={sparkHeight} style={{ display: "block", overflow: "visible" }}>
+        <polyline
+          points={line.points}
+          fill="none"
+          stroke={line.flat ? "var(--border-strong, var(--border))" : "var(--accent)"}
+          strokeWidth={1.5}
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          vectorEffect="non-scaling-stroke"
+        />
+      </svg>
+      {!line.flat && (
+        <span
+          aria-hidden="true"
+          className="absolute rounded-full"
+          data-sparkline-end=""
+          style={{
+            width: 6,
+            height: 6,
+            left: `calc(${line.last.x * 100}% - 3px)`,
+            top: `calc(${line.last.y * 100}% - 3px)`,
+            backgroundColor: "var(--accent)",
+            boxShadow: "0 0 0 2px var(--bg-card)",
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function QuarterRevenue({ stats, error, link, onRetry }: { stats: RevenueStats | null; error: string; link: string | null; onRetry: () => void }) {
+  const shell = "flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-bg-card p-3";
+  if (!stats) {
+    if (error) {
+      return (
+        <section className={shell} style={{ minHeight: quarterMinHeight }} data-size="quarter" role="alert">
+          <p className="text-xs font-semibold text-text-muted">Revenue</p>
+          <p className="mt-2 line-clamp-2 text-xs text-red" title={error}>Couldn't load revenue.</p>
+          <button type="button" onClick={onRetry} className="mt-2 self-start rounded border border-border px-2 py-1 text-xs text-text-muted hover:bg-bg-hover">Retry</button>
+        </section>
+      );
+    }
+    return (
+      <section className={shell} style={{ minHeight: quarterMinHeight }} data-size="quarter" aria-busy="true" aria-label="Loading revenue">
+        <p className="text-xs font-semibold text-text-muted">Revenue</p>
+        <div className="mt-2 animate-pulse rounded bg-bg-input" style={{ height: 26, width: "60%" }} />
+        <div className="mt-2 animate-pulse rounded bg-bg-input" style={{ height: 12, width: "45%" }} />
+        <div className="mt-auto animate-pulse rounded bg-bg-input" style={{ height: sparkHeight - 12 }} />
+      </section>
+    );
+  }
+  const change = revenueMonthChange(stats.this_month_revenue_cents, stats.last_month_revenue_cents);
+  const changeColor = change.direction === "up" ? "var(--success)" : change.direction === "down" ? "var(--error)" : "var(--text-muted)";
+  const overdue = stats.overdue_cents > 0;
+  const body = (
+    <>
+      <p
+        className="truncate whitespace-nowrap text-2xl font-bold leading-tight tabular-nums text-text"
+        title={formatMoney(stats.this_month_revenue_cents, stats.currency)}
+        data-stat="this_month"
+      >
+        {formatMoney(stats.this_month_revenue_cents, stats.currency, true)}
+      </p>
+      <p className="mt-0.5 flex min-w-0 items-center gap-1 text-xs" style={{ color: changeColor }} data-stat="change">
+        {change.direction !== "flat" && <ChangeArrow direction={change.direction} />}
+        <span className="truncate">{change.text}</span>
+      </p>
+      <div className="mt-auto pt-2">
+        <Sparkline stats={stats} />
+      </div>
+    </>
+  );
+  return (
+    <section className={shell} style={{ minHeight: quarterMinHeight }} data-size="quarter">
+      <div className="flex min-w-0 items-center gap-1.5">
+        <p className="min-w-0 truncate text-xs font-semibold text-text-muted">
+          Revenue{stats.currencies.length > 1 ? <span className="font-normal text-text-dim"> · {stats.currency}</span> : null}
+        </p>
+        {overdue && (
+          <span
+            className="shrink-0 rounded-full"
+            role="img"
+            aria-label={`${stats.overdue_invoices} overdue`}
+            title={`${stats.overdue_invoices} overdue ${stats.overdue_invoices === 1 ? "invoice" : "invoices"} · ${formatMoney(stats.overdue_cents, stats.currency)}`}
+            data-overdue=""
+            style={{ width: 7, height: 7, backgroundColor: "var(--error)" }}
+          />
+        )}
+        {error && (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="ml-auto shrink-0 rounded p-0.5 text-text-dim hover:bg-bg-hover hover:text-text"
+            title={`Couldn't refresh: ${error}. Retry`}
+            aria-label="Couldn't refresh. Retry"
+            data-retry=""
+          >
+            <RetryIcon />
+          </button>
+        )}
+      </div>
+      {link ? (
+        <a href={link} className="mt-1.5 flex min-h-0 flex-1 flex-col text-text no-underline" aria-label="Open Billing">{body}</a>
+      ) : (
+        <div className="mt-1.5 flex min-h-0 flex-1 flex-col">{body}</div>
+      )}
+    </section>
+  );
+}
+
 export default function BillingRevenueWidget(props: RevenueHostProps) {
   const global = revenueIsGlobal(props);
   const preferences = useMemo(() => revenuePreferences(props.widgetSettings), [props.widgetSettings]);
@@ -160,6 +310,12 @@ export default function BillingRevenueWidget(props: RevenueHostProps) {
         </div>
       </section>
     );
+  }
+
+  // Quarter shows the cross-project total on All projects: no project or
+  // currency select at this size.
+  if (props.widgetSize === "quarter") {
+    return <QuarterRevenue stats={stats} error={error} link={revenuePageLink(props)} onRetry={() => void load()} />;
   }
 
   const full = props.widgetSize === "full";
