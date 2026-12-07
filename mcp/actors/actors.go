@@ -256,6 +256,10 @@ func (a *App) actorTools() []sdk.Tool {
 		{Name: "actors_definition_export", Description: "Explicit editing/debugging export of one immutable definition or operation contract as bounded base64 chunks. Assemble all chunks and verify sha256 before use. Never needed for ordinary discovery or execution.", InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "integer"}, "name": map[string]any{"type": "string"}, "revision": map[string]any{"type": "integer", "minimum": 1}, "operation": map[string]any{"type": "string"}, "platform": map[string]any{"type": "string", "enum": []string{"ios", "android", "web"}}, "offset": map[string]any{"type": "integer", "minimum": 0}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": maxActorExportChunkBytes}}, []string{"revision"}), Annotations: map[string]any{"readOnlyHint": true}, Handler: a.toolActorDefinitionExport},
 
 		{
+			Name: "actors_context_list", Description: "List the saved logins (Computer contexts) actors can run as: name and backend from Computer, which actors and presets use each one, its last run, and its last completed run with that run's expected_* inputs (the account identity the operation asserted, e.g. expected_store_id). Pass actor_id for one actor's contexts; omit it to also see saved contexts no actor uses yet. Returns no credentials.",
+			InputSchema: schemaObject(map[string]any{"actor_id": map[string]any{"type": "integer", "minimum": 1}}, nil), Handler: a.toolContextList,
+		},
+		{
 			Name: "actors_delete", Description: "Delete an actor definition. Existing run snapshots remain reproducible.",
 			InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "integer"}}, []string{"id"}), Handler: a.toolActorDelete,
 		},
