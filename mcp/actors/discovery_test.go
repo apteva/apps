@@ -228,3 +228,57 @@ func TestActorDiscoveryMCPAndEditorExport(t *testing.T) {
 		t.Fatal("discovery/export executed actor")
 	}
 }
+
+func TestWholeNumberArg(t *testing.T) {
+	for _, tc := range []struct {
+		in   any
+		want int
+		ok   bool
+	}{
+		{float64(1_000_000), 1_000_000, true},
+		{float64(1_871_872), 1_871_872, true},
+		{float64(12288), 12288, true},
+		{1.5, 0, false},
+		{json.Number("2000000"), 2_000_000, true},
+		{"1000000", 1_000_000, true},
+		{"1e+06", 0, false},
+		{int64(7), 7, true},
+		{true, 0, false},
+	} {
+		got, ok := wholeNumberArg(tc.in)
+		if ok != tc.ok || (ok && got != tc.want) {
+			t.Fatalf("wholeNumberArg(%#v) = %d, %v; want %d, %v", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestExportOffsetPastOneMillion(t *testing.T) {
+	ctx, a := newTestCtx(t, newFakePlatform())
+	def, _ := galleryGetFixture(t)
+	for i := 0; i < 420; i++ {
+		def["operations"].(map[string]any)[fmt.Sprintf("large_%03d", i)] = map[string]any{"steps": []any{map[string]any{"action": "wait", "duration": 1, "label": strings.Repeat("huge unrelated definition ", 120)}}}
+	}
+	rec := saveFixtureActor(t, ctx, a, def)
+	// MCP arguments arrive JSON-decoded, so numbers are float64.
+	var args map[string]any
+	if err := json.Unmarshal([]byte(fmt.Sprintf(`{"id":%d,"revision":1,"offset":1000000}`, rec.ID)), &args); err != nil {
+		t.Fatal(err)
+	}
+	out, err := a.toolActorDefinitionExport(ctx, args)
+	if err != nil {
+		t.Fatalf("export at offset 1000000: %v", err)
+	}
+	m := out.(map[string]any)
+	if m["total_bytes"].(int) <= 1_000_000 || m["offset"] != 1_000_000 {
+		t.Fatalf("fixture too small or wrong offset: total=%v offset=%v", m["total_bytes"], m["offset"])
+	}
+	full := readExportFixture(t, a, ctx, map[string]any{"id": rec.ID, "revision": 1})
+	part, _ := base64.StdEncoding.DecodeString(m["content_base64"].(string))
+	if string(full[1_000_000:1_000_000+len(part)]) != string(part) {
+		t.Fatal("chunk at offset 1000000 does not match the assembled export")
+	}
+	args["offset"] = 1.5
+	if _, err := a.toolActorDefinitionExport(ctx, args); err == nil || !strings.Contains(err.Error(), "offset must be an integer") {
+		t.Fatalf("fractional offset error = %v", err)
+	}
+}
