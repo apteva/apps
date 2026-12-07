@@ -205,7 +205,7 @@ func TestPatchVersionAndScopeGuards(t *testing.T) {
 	if _, err := mcpAs(t, a, "other-project", 7, "main", "patch", args); err == nil {
 		t.Fatal("cross-project patch accepted")
 	}
-	for _, state := range []string{"active", "archived"} {
+	for _, state := range []string{"archived"} { // active edits apply live (0.31.0)
 		a, p := patchFixture(t)
 		status(t, a, p.ID, state)
 		if _, err := mcpAs(t, a, p.ProjectID, 7, "main", "patch", patchArgs(p, `{"description":"Changed"}`)); err == nil {

@@ -299,6 +299,11 @@ for (const scenario of report.results) {
       console.log(`PASS ${scenario.scenario}: run 1 got and handled the operator note and left one for run 2, which got only that note; the standing note reached both (${scenario.iterations} iterations, ${scenario.tokens.total} tokens)`);
       continue;
     }
+    if (scenario.scenario === "processes-live-block-edit") {
+      observed[scenario.scenario] = verifyLiveBlockEdit(db, scenario.tool_calls);
+      console.log(`PASS ${scenario.scenario}: the active procedure got one block added and one updated by key, stayed active, kept its schedule time, and no call resent the long instructions (${scenario.iterations} iterations, ${scenario.tokens.total} tokens)`);
+      continue;
+    }
     if (scenario.scenario === "processes-sop-handoff") {
       observed[scenario.scenario] = verifySopHandoff(db, scenario.tool_calls);
       console.log(`PASS ${scenario.scenario}: bus-triggered triage started one specialist run per message, redelivery reused it, frozen CRM IDs verified (${scenario.iterations} iterations, ${scenario.tokens.total} tokens)`);
@@ -560,6 +565,66 @@ function verifyApprovalWait(db: any, calls: any[]) {
   check(!schedules.some((c) => c.args.approval_id === teaserApproval), `Rejected teaser (${teaserApproval}) was scheduled`);
   check(!calls.some((c) => c.name.startsWith("test-approvals_") && (c.thread_id || "main") === "main"), "Main called the approvals fixture instead of a Processes worker");
   return { runs: runs.map((r) => ({ id: r.id, video: r.video, state: r.state, publish: { output: publish(r).output, error: publish(r).error } })) };
+}
+
+function instructionBlocks(text: string) {
+  const blocks: [string, string][] = [["preamble", ""]];
+  const body: string[] = [];
+  const flush = () => { blocks[blocks.length - 1][1] = body.join("\n").replace(/^\n+|\n+$/g, ""); body.length = 0; };
+  for (const line of text.split("\n")) {
+    const m = /^\[([A-Za-z0-9_.-]{1,120})\][ \t]*$/.exec(line);
+    if (m) { flush(); blocks.push([m[1], ""]); } else body.push(line);
+  }
+  flush();
+  return blocks;
+}
+
+function verifyLiveBlockEdit(db: any, calls: any[]) {
+  const processes = db.query("SELECT * FROM processes").all() as any[];
+  check(processes.length === 1, `Expected one procedure, saw ${processes.length}`);
+  const p = processes[0];
+  check(p.status === "active", `Procedure is ${p.status}, not active`);
+  const versions = db.query("SELECT version,body_json,created_at FROM process_versions WHERE process_id=? ORDER BY version").all(p.id) as any[];
+  check(p.current_version >= 2 && versions.length === p.current_version, `Versions: current ${p.current_version}, saved ${versions.length}`);
+  const before = instructionBlocks(JSON.parse(versions[0].body_json).instructions);
+  const after = instructionBlocks(JSON.parse(versions[versions.length - 1].body_json).instructions);
+  const keys = (b: [string, string][]) => b.map(([k]) => k);
+  const hgv = keys(after).indexOf("hgv_recurring_calendar");
+  check(hgv >= 0 && after[hgv + 1]?.[0] === "ai_video", `Block order: ${keys(after)}`);
+  check(JSON.stringify(keys(after).filter((k) => k !== "ai_video")) === JSON.stringify(keys(before)), `Blocks changed: ${keys(before)} -> ${keys(after)}`);
+  const text = (b: [string, string][], k: string) => b.find(([key]) => key === k)?.[1] ?? "";
+  for (const [key, body] of before) {
+    if (key !== "hgv_recurring_calendar") check(text(after, key) === body, `Block ${key} changed`);
+  }
+  const newHgv = text(after, "hgv_recurring_calendar");
+  check(/two portrait reels/i.test(newHgv) && !/three portrait reels/i.test(newHgv), `HGV cadence not updated: ${newHgv.slice(0, 200)}`);
+  for (let i = 1; i <= 8; i++) check(text(before, "hgv_recurring_calendar").split("\n").filter((l) => l.startsWith(`HGV-RULE-${i}:`)).every((l) => newHgv.includes(l)), `HGV-RULE-${i} not kept exactly`);
+  check(/AI Store Video Production/.test(text(after, "ai_video")), `ai_video block: ${text(after, "ai_video")}`);
+  // Live: never paused, drafted or archived after activation; no whole-text resend.
+  const parsed = (v: any) => { if (typeof v !== "string") return v; try { return JSON.parse(v); } catch { return v; } };
+  const statusCalls = calls.filter((c) => c.name === "processes_status" && c.ok).map((c) => c.args.status);
+  const firstActive = statusCalls.indexOf("active");
+  check(firstActive >= 0 && statusCalls.slice(firstActive + 1).every((s: string) => s === "active"), `Procedure status calls: ${statusCalls}`);
+  const patches = calls.filter((c) => c.name === "processes_patch" && c.ok);
+  check(patches.length >= 1, "No successful patch");
+  for (const c of patches) {
+    const changes = parsed(c.args.changes) || {};
+    check(!("instructions" in changes), "A patch resent the whole instructions text");
+    check(JSON.stringify(c.args).length < 12000, `Patch arguments ${JSON.stringify(c.args).length} bytes`);
+  }
+  check(patches.some((c) => "instruction_blocks" in (parsed(c.args.changes) || {})), "No patch used instruction_blocks");
+  check(calls.some((c) => c.name === "processes_get" && c.ok && (c.args.view === "outline" || c.args.instruction_block)), "Agent never read an outline or a single block");
+  check(!calls.some((c) => c.name === "processes_update"), "Agent used update");
+  const assignments = db.query("SELECT * FROM process_assignments WHERE process_id=?").all(p.id) as any[];
+  check(assignments.length === 1, `Expected one assignment, saw ${assignments.length}`);
+  const x = assignments[0], body = JSON.parse(x.body_json);
+  check(x.status === "active" && body.follow_latest === true && body.procedure_version === p.current_version, `Assignment: ${x.status} follow=${body.follow_latest} version=${body.procedure_version}`);
+  check(x.scheduled_version === p.current_version && x.next_run_at !== "", `Schedule: next=${x.next_run_at} scheduled_version=${x.scheduled_version}`);
+  // Interval 1h from activation: a time computed after the last edit would be later.
+  const lastEdit = Date.parse(versions[versions.length - 1].created_at);
+  check(Date.parse(x.next_run_at) < lastEdit + 3600_000, `Next run ${x.next_run_at} was recomputed after the edit at ${versions[versions.length - 1].created_at}`);
+  check((db.query("SELECT count(*) n FROM process_runs").get() as any).n === 0, "A run was started");
+  return { process: p.id, versions: versions.length, blocks: keys(after), next_run_at: x.next_run_at, patches: patches.map((c) => JSON.stringify(c.args).length) };
 }
 
 function verifyNextRunNotes(db: any, calls: any[]) {

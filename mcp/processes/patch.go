@@ -33,6 +33,7 @@ func patchSchema() map[string]any {
 			"remove": map[string]any{"type": "array", "maxItems": full["maxItems"], "items": textField("Existing stable key")},
 		})
 	}
+	props["instruction_blocks"] = instructionBlocksSchema()
 	out := object([]string{}, props)
 	out["minProperties"] = 1
 	return out
@@ -226,19 +227,30 @@ func (a *App) patchDefinition(project, id, actor string, args map[string]any) (a
 		collections[name] = receipt
 		delete(fields, name)
 	}
+	if value, exists := fields["instruction_blocks"]; exists {
+		if _, both := fields["instructions"]; both {
+			return nil, errors.New("send either instructions or instruction_blocks, not both")
+		}
+		var receipt CollectionPatchReceipt
+		if d.Instructions, receipt, err = patchInstructionBlocks(d.Instructions, value); err != nil {
+			return nil, fmt.Errorf("instruction_blocks: %w", err)
+		}
+		collections["instruction_blocks"] = receipt
+		delete(fields, "instruction_blocks")
+	}
 	d, err = mergePatch(d, fields, fullSchema)
 	if err != nil {
 		return nil, err
 	}
 	// The shared save path validates the entire resulting graph/schema and uses
 	// a transaction/CAS for the immutable version and follow-latest assignments.
-	saved, err := a.save(project, id, actor, int(expected), d)
+	saved, err := a.saveDefinition(project, id, actor, int(expected), d, args["save_as_draft"] == true)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
 		"process_id": saved.ID, "previous_version": int(expected), "version": saved.Version,
-		"status": saved.Status, "changed_fields": changed, "collections": collections,
+		"status": saved.Status, "live": saved.Status == "active", "changed_fields": changed, "collections": collections,
 		"reread": map[string]any{"tool": "processes_get", "args": map[string]any{"process_id": saved.ID, "version": saved.Version}},
 	}, nil
 }

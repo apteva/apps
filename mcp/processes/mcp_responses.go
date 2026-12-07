@@ -1,6 +1,10 @@
 package main
 
-import "sort"
+import (
+	"errors"
+	"fmt"
+	"sort"
+)
 
 // References contain existing tool names and exact typed arguments. They are
 // recovery instructions, never summaries or replacements for saved evidence.
@@ -89,6 +93,9 @@ func (a *App) getMCP(project, id string, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if focused, ok, e := a.focusedProcedureRead(p, args); ok || e != nil {
+		return focused, e
+	}
 	result := map[string]any{"process": p, "versions": versions, "reread": procedureReread(id, p.Version)}
 	if version := number(args, "version"); version > 0 {
 		d, e := a.definition(id, version)
@@ -127,4 +134,73 @@ func mcpRunAcknowledgement(process string, r Run) map[string]any {
 		result["error"] = r.Error
 	}
 	return result
+}
+
+type StepOutline struct {
+	Key               string   `json:"key"`
+	Name              string   `json:"name"`
+	Role              string   `json:"role,omitempty"`
+	DependsOn         []string `json:"depends_on,omitempty"`
+	InstructionsChars int      `json:"instructions_chars"`
+}
+
+// focusedProcedureRead answers get with view=outline, instruction_block or
+// step_key: only the part asked for, so agents editing a long procedure never
+// load all of it.
+func (a *App) focusedProcedureRead(p *Process, args map[string]any) (any, bool, error) {
+	view, block, stepKey := str(args, "view"), str(args, "instruction_block"), str(args, "step_key")
+	if view == "" && block == "" && stepKey == "" {
+		return nil, false, nil
+	}
+	if view != "" && view != "outline" && view != "full" {
+		return nil, true, errors.New("view must be outline or full")
+	}
+	if view == "full" && block == "" && stepKey == "" {
+		return nil, false, nil
+	}
+	version, d := p.Version, p.Definition
+	if v := number(args, "version"); v > 0 && v != p.Version {
+		old, e := a.definition(p.ID, v)
+		if e != nil {
+			return nil, true, errNotFound
+		}
+		version, d = v, old
+	}
+	result := map[string]any{"process": processMetadata(*p), "version": version, "reread": procedureReread(p.ID, version),
+		"edit": "patch with expected_version=" + fmt.Sprint(p.Version) + "; changes.instruction_blocks or changes.steps edit one part"}
+	if block != "" {
+		b, e := instructionBlock(d.Instructions, block)
+		if e != nil {
+			return nil, true, e
+		}
+		result["instruction_block"] = b
+	}
+	if stepKey != "" {
+		found := false
+		for _, step := range d.Steps {
+			if step.Key == stepKey {
+				result["step"], found = step, true
+			}
+		}
+		if !found {
+			return nil, true, fmt.Errorf("step %s not found", stepKey)
+		}
+	}
+	if view == "outline" {
+		steps := make([]StepOutline, 0, len(d.Steps))
+		for _, step := range d.Steps {
+			steps = append(steps, StepOutline{Key: step.Key, Name: step.Name, Role: step.Role, DependsOn: step.DependsOn, InstructionsChars: len(step.Instructions)})
+		}
+		parameters := make([]string, 0, len(d.Parameters))
+		for _, x := range d.Parameters {
+			parameters = append(parameters, x.Key)
+		}
+		result["outline"] = map[string]any{
+			"instructions_chars": len(d.Instructions), "instruction_blocks": instructionOutline(d.Instructions),
+			"steps": steps, "parameters": parameters,
+			"field_chars": map[string]int{"required_inputs": len(d.RequiredInputs), "default_inputs": len(d.DefaultInputs),
+				"approval_requirements": len(d.ApprovalRequirements), "completion_criteria": len(d.CompletionCriteria)},
+		}
+	}
+	return result, true, nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/robfig/cron/v3"
 	"strings"
 	"time"
@@ -355,6 +356,7 @@ func (a *App) saveDefinition(project, id, actor string, expected int, d Definiti
 		return nil, err
 	}
 	var previous *Process
+	live := false
 	version := 1
 	now := timestamp()
 	create := id == ""
@@ -369,10 +371,29 @@ func (a *App) saveDefinition(project, id, actor string, expected int, d Definiti
 		if p.Version != expected {
 			return nil, errConflict
 		}
-		if p.SyncPending || (p.Status == "active" && !asDraft) || p.Status == "archived" {
-			return nil, errors.New("pause and synchronize the process before editing")
+		if p.Status == "archived" {
+			return nil, errors.New("archived procedures cannot be edited")
+		}
+		if p.SyncPending {
+			return nil, errors.New("wait for the process to finish synchronizing before editing")
 		}
 		version = p.Version + 1
+		live = p.Status == "active" && !asDraft
+		if live {
+			// Assignments that run the latest version pick this one up on their
+			// next run; refuse an edit any of them could not run.
+			for _, x := range p.Assignments {
+				if x.Status != "active" || !x.FollowLatest {
+					continue
+				}
+				if err := a.validateRoles(project, d, x.AssignmentConfig); err != nil {
+					return nil, fmt.Errorf("active assignment %s (%s) could not run this version: %w; fix the assignment first or save as a draft", x.Name, x.ID, err)
+				}
+				if err := a.assignmentParametersReady(d, x); err != nil {
+					return nil, fmt.Errorf("active assignment %s (%s) could not run this version: %w; fix the assignment first or save as a draft", x.Name, x.ID, err)
+				}
+			}
+		}
 	}
 	body, _ := json.Marshal(d)
 	tx, err := a.db.Begin()
@@ -384,7 +405,13 @@ func (a *App) saveDefinition(project, id, actor string, expected int, d Definiti
 		_, err = tx.Exec(`INSERT INTO processes(id,project_id,created_at,updated_at) VALUES(?,?,?,?)`, id, project, now, now)
 	} else {
 		var result sql.Result
-		result, err = tx.Exec(`UPDATE processes SET current_version=?,status='draft',sync_error='',next_run_at='',scheduled_version=0,last_schedule_note='',updated_at=? WHERE id=? AND project_id=? AND current_version=? AND sync_pending=0 AND (status IN ('draft','paused') OR (? AND status='active'))`, version, now, id, project, expected, asDraft)
+		if live {
+			// The process stays active and its schedules keep their next times;
+			// runs already started keep the version they started with.
+			result, err = tx.Exec(`UPDATE processes SET current_version=?,updated_at=? WHERE id=? AND project_id=? AND current_version=? AND sync_pending=0 AND status='active'`, version, now, id, project, expected)
+		} else {
+			result, err = tx.Exec(`UPDATE processes SET current_version=?,status='draft',sync_error='',next_run_at='',scheduled_version=0,last_schedule_note='',updated_at=? WHERE id=? AND project_id=? AND current_version=? AND sync_pending=0 AND status IN ('draft','paused','active')`, version, now, id, project, expected)
+		}
 		if err == nil {
 			var affected int64
 			affected, err = result.RowsAffected()
@@ -408,7 +435,9 @@ func (a *App) saveDefinition(project, id, actor string, expected int, d Definiti
 				c.ProcedureVersion = version
 				changed = true
 			}
-			if changed {
+			if changed && live {
+				_, err = tx.Exec(`UPDATE process_assignments SET revision=revision+1,body_json=?,scheduled_version=CASE WHEN next_run_at<>'' THEN ? ELSE scheduled_version END,updated_at=? WHERE id=?`, jsonText(c), version, now, x.ID)
+			} else if changed {
 				_, err = tx.Exec(`UPDATE process_assignments SET revision=revision+1,body_json=?,next_run_at='',scheduled_version=0,updated_at=? WHERE id=?`, jsonText(c), now, x.ID)
 				if err != nil {
 					return nil, err

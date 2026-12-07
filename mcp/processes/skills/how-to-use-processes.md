@@ -62,11 +62,26 @@ leaves it listed. To replace a trigger, archive the old one and create a new one
 ## Editing
 
 Use `patch` with `expected_version` and only the changed fields; steps and
-parameters use `add`/`update`/`remove` by key. The process must be draft or
-paused. Each save is one validated immutable version; existing runs keep the
-version they started with. `update` replaces the whole definition. On a version
-conflict, reread and reconsider rather than retrying blindly. `status` draft
-returns a published procedure to draft (new runs stop, existing runs continue).
+parameters use `add`/`update`/`remove` by key. Each save is one validated
+immutable version; existing runs keep the version they started with.
+
+Long instructions are split into named blocks: a line holding only
+`[block_key]` starts a block (text before the first block is `preamble`). Read
+a long procedure with `get` `view: outline` (block keys, step keys, sizes), then
+`instruction_block` or `step_key` for the one part you need. Change it with
+`changes.instruction_blocks` `add` (optionally `after` a key), `update` or
+`remove`; never resend the whole `instructions` text for a one-rule change. Put
+each new rule in its own block with a clear key.
+
+Editing an active process does not need a pause: the new version applies live.
+The process stays active, schedules keep their next times, and assignments that
+follow the latest version use it from their next run. The edit is refused if an
+active assignment could not run it (for example a new required parameter);
+fix the assignment first, or pass `save_as_draft: true` to stage it in draft.
+Draft and paused processes move to draft on save. `update` replaces the whole
+definition. On a version conflict, reread and reconsider rather than retrying
+blindly. `status` draft returns a published procedure to draft (new runs stop,
+existing runs continue).
 
 ## Running a step (workers)
 

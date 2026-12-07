@@ -2,6 +2,12 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Live edits and instruction blocks (0.31.0)
+
+Edits to an active procedure apply live, without pausing it; schedules keep
+their next times. `get` reads an outline or one `[block]`, and `patch` edits
+`instruction_blocks` by key. See `docs-release-0.31.0.md`.
+
 ## Cancel closes live steps; parameters merge (0.30.2)
 
 Cancelling or failing a run closes all its live steps, and old ended runs are

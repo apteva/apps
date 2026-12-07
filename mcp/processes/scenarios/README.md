@@ -26,6 +26,7 @@ runs exactly these.
 | `21-sop-handoff.yaml` | An inbox event starts a triage SOP; the triage worker calls `processes_start` on the matching specialist assignment, which another agent owns, with the CRM IDs as parameters and dedupe key `inbox-<message_id>`. A redelivered message reuses the same specialist run, and the triage output records that run ID. |
 | `22-next-run-notes.yaml` | A weekly editorial assignment: an operator note (and a standing sign-off note) reach the next run; that run handles the note and leaves one for the run after with `note_add`. The second run gets only the new note plus the standing one, and handles it. |
 | `23-approval-wait.yaml` | A video release whose last step asks the `test-approvals` fixture for approval, saves `wait: {kind: approval, reference}` and ends its turn. The fixture decides about 45 s later and sends the decision as an event to the worker's thread. The approved video is scheduled only after the wait; the rejected one fails and is never scheduled. |
+| `24-live-block-edit.yaml` | A 24 KB procedure seeded as a draft with named `[blocks]`. The agent activates it with an hourly assignment, then changes the HGV cadence and adds an `ai_video` block while it stays active. The verifier checks that the agent read an outline or a single block, patched with `instruction_blocks` (never the whole text), that every other block is byte-identical, that the process was never paused or drafted, and that the assignment moved to the new version without its next run time being recomputed. |
 
 ## Extended suite
 
