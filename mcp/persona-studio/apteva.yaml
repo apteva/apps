@@ -2,8 +2,11 @@ schema: apteva-app/v1
 
 name: persona-studio
 display_name: Persona Studio
-version: 0.2.0
+version: 0.3.0
 description: |
+  v0.3.0 forwards brand_id and production_profile to Media Studio so
+  generations follow the brand's Editorial production profile, and skips
+  the local cache for brand-policy requests so every reuse is revalidated.
   v0.2.0 adds Song, Image video, and Full clip exports on each canonical
   Composer composition, sharing audio and keeping independent previews.
   Virtual influencer and reusable persona workspace. Persona Studio owns
