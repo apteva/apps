@@ -121,6 +121,8 @@ func (a *App) handleCallNotifications(w http.ResponseWriter, r *http.Request) {
 	defer close()
 	if p := phoneUserFrom(r); p != nil {
 		defer a.softphoneStreams.enter(project, p.Identity)()
+		// An adviser coming online may be the one a queued caller waits for.
+		a.wakeProjectQueuesAsync(project, "", "adviser_online")
 	}
 	control := http.NewResponseController(w)
 	// A slow or abandoned browser must not retain a stream worker indefinitely.

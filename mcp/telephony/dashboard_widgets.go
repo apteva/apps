@@ -70,13 +70,14 @@ type liveWidgetCall struct {
 	CallID      string `json:"call_id"`
 	Direction   string `json:"direction"`
 	Status      string `json:"status"`
-	Phase       string `json:"phase"` // ringing | in_progress | on_hold
+	Phase       string `json:"phase"` // ringing | queued | in_progress | on_hold
 	Number      string `json:"number"`
 	Remote      string `json:"remote"`
 	AnsweredBy  string `json:"answered_by"` // person | ai | ""
 	Handler     string `json:"handler"`
 	StartedAt   string `json:"started_at"`
 	AnsweredAt  string `json:"answered_at,omitempty"`
+	Queue       string `json:"queue,omitempty"`
 	destination string
 	owner       string
 }
@@ -144,10 +145,12 @@ func (a *App) liveCallsWidget(ctx context.Context, project, direction, number st
 		where += ` AND (CASE WHEN c.direction='inbound' THEN c.to_number ELSE c.from_number END)=?`
 		args = append(args, number)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT c.id,c.direction,c.status,c.from_number,c.to_number,c.placed_at,COALESCE(c.answered_at,''),c.peer_kind,c.hold_state,c.agent_id,c.routing_destination_id,COALESCE(o.principal,''),COALESCE(d.name,'')
+	rows, err := tx.QueryContext(ctx, `SELECT c.id,c.direction,c.status,c.from_number,c.to_number,c.placed_at,COALESCE(c.answered_at,''),c.peer_kind,c.hold_state,c.agent_id,c.routing_destination_id,COALESCE(o.principal,''),COALESCE(d.name,''),COALESCE(q.name,'')
  FROM calls c INDEXED BY idx_calls_live_lifecycle
  LEFT JOIN telephony_call_owners o ON o.call_id=c.id AND o.project_id=c.project_id
  LEFT JOIN routing_destinations d ON d.id=c.routing_destination_id AND d.project_id=c.project_id
+ LEFT JOIN call_queue_entries qe ON qe.call_id=c.id AND qe.status IN ('waiting','offering')
+ LEFT JOIN call_queues q ON q.id=qe.queue_id
  WHERE `+where+` ORDER BY c.placed_at,c.id LIMIT 201`, args...)
 	if err != nil {
 		return nil, err
@@ -155,9 +158,9 @@ func (a *App) liveCallsWidget(ctx context.Context, project, direction, number st
 	calls := []liveWidgetCall{}
 	for rows.Next() {
 		var c liveWidgetCall
-		var from, to, peer, hold, destName string
+		var from, to, peer, hold, destName, queueName string
 		var agent int64
-		if err := rows.Scan(&c.CallID, &c.Direction, &c.Status, &from, &to, &c.StartedAt, &c.AnsweredAt, &peer, &hold, &agent, &c.destination, &c.owner, &destName); err != nil {
+		if err := rows.Scan(&c.CallID, &c.Direction, &c.Status, &from, &to, &c.StartedAt, &c.AnsweredAt, &peer, &hold, &agent, &c.destination, &c.owner, &destName, &queueName); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -167,6 +170,10 @@ func (a *App) liveCallsWidget(ctx context.Context, project, direction, number st
 		}
 		answered := c.AnsweredAt != ""
 		c.Phase = liveCallPhase(c.Status, hold, answered)
+		if queueName != "" && c.Status == "pending" {
+			// A queue answers the line to play its audio; no one has the call yet.
+			c.Phase, c.Queue, answered = "queued", queueName, false
+		}
 		switch {
 		case answered && peer == "human":
 			c.AnsweredBy = "person"
@@ -197,7 +204,7 @@ func (a *App) liveCallsWidget(ctx context.Context, project, direction, number st
 	if err != nil {
 		return nil, err
 	}
-	summary := map[string]int{"ringing": 0, "in_progress": 0, "on_hold": 0}
+	summary := map[string]int{"ringing": 0, "queued": 0, "in_progress": 0, "on_hold": 0}
 	for _, c := range calls {
 		summary[c.Phase]++
 	}

@@ -6,13 +6,14 @@ interface LiveCall {
   call_id: string;
   direction: "inbound" | "outbound";
   status: string;
-  phase: "ringing" | "in_progress" | "on_hold";
+  phase: "ringing" | "queued" | "in_progress" | "on_hold";
   number: string;
   remote: string;
   answered_by: "person" | "ai" | "";
   handler: string;
   started_at: string;
   answered_at?: string;
+  queue?: string;
 }
 interface Answerer {
   id: string;
@@ -26,13 +27,14 @@ interface LiveResponse {
   generated_at: string;
   calls: LiveCall[];
   truncated: boolean;
-  summary: { ringing: number; in_progress: number; on_hold: number };
+  summary: { ringing: number; queued?: number; in_progress: number; on_hold: number };
   answerers: Answerer[];
 }
 
-const phaseLabel = { ringing: "Ringing", in_progress: "In progress", on_hold: "On hold" } as const;
+const phaseLabel = { ringing: "Ringing", queued: "Queued", in_progress: "In progress", on_hold: "On hold" } as const;
 const phaseTone = {
   ringing: "border-warn/30 bg-warn/10 text-warn",
+  queued: "border-accent/30 bg-accent/10 text-accent",
   in_progress: "border-success/30 bg-success/10 text-success",
   on_hold: "border-info/30 bg-info/10 text-info",
 } as const;
@@ -84,16 +86,16 @@ export default function LiveCallsWidget(props: AudioDashboardHost) {
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border p-3">
         <div>
           <h2 className="text-sm font-semibold">Live calls</h2>
-          <p className="mt-1 text-xs text-text-muted">Calls ringing, in progress or on hold right now</p>
+          <p className="mt-1 text-xs text-text-muted">Calls ringing, queued, in progress or on hold right now</p>
         </div>
         <button type="button" aria-label="Refresh live calls" onClick={() => void reload()} disabled={loading} className="rounded border border-border px-3 py-1.5 text-xs text-text-muted disabled:opacity-50">{loading ? "Refreshing…" : "Refresh"}</button>
       </header>
 
-      <div className="grid grid-cols-3 gap-2 border-b border-border p-3">
-        {(["ringing", "in_progress", "on_hold"] as const).map((phase) => (
+      <div className="grid grid-cols-4 gap-2 border-b border-border p-3">
+        {(["ringing", "queued", "in_progress", "on_hold"] as const).map((phase) => (
           <div key={phase}>
             <p className="text-xs text-text-muted">{phaseLabel[phase]}</p>
-            <strong className={`text-xl tabular-nums ${phase === "ringing" && (data?.summary.ringing || 0) > 0 ? "text-warn" : "text-text"}`}>{data ? data.summary[phase] : "—"}</strong>
+            <strong className={`text-xl tabular-nums ${phase === "ringing" && (data?.summary.ringing || 0) > 0 ? "text-warn" : "text-text"}`}>{data ? data.summary[phase] ?? 0 : "—"}</strong>
           </div>
         ))}
       </div>
@@ -138,7 +140,7 @@ export default function LiveCallsWidget(props: AudioDashboardHost) {
                 <p className="truncate text-sm text-text">{call.number || "Unknown number"}</p>
                 <p className="truncate text-xs text-text-muted">
                   {call.direction === "inbound" ? "From" : "To"} {call.remote || "unknown"}
-                  {call.handler ? ` · ${call.answered_by === "" ? "ringing " : ""}${call.handler}` : ""}
+                  {call.phase === "queued" && call.queue ? ` · waiting in ${call.queue}` : call.handler ? ` · ${call.answered_by === "" ? "ringing " : ""}${call.handler}` : ""}
                 </p>
               </div>
               <div className="flex shrink-0 flex-col items-end gap-1">

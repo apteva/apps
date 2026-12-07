@@ -559,7 +559,7 @@ func (g *sipGateway) handleInvite(request *sip.Request, transaction sip.ServerTr
 	if err := g.app.deliverOutboxCall(projectCtx, call.ID); err != nil {
 		projectCtx.Logger().Warn("deliver direct SIP incoming call event", "call", call.ID, "err", err)
 	}
-	if plan, err := g.app.resolveInboundRoutingPlan(&routeForCall, caller, nil); err == nil && plan != nil {
+	if plan, err := g.app.resolveInboundRoutingPlanFor(call.ID, &routeForCall, caller, nil); err == nil && plan != nil {
 		if err = g.app.executeSIPRoutingPlan(projectCtx, call, plan); err != nil {
 			session.finish("local_error", err)
 		}

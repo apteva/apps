@@ -156,6 +156,11 @@ provides:
     - { name: telephony_audio_incident, description: "Read-only report of browser audio drops across a project in a time window: what stopped first on each call, when it reconnected, which calls stayed healthy, alerts and network checks. Args: from?, to? (RFC 3339, at most 6 hours; default the last 15 minutes)." }
     - { name: telephony_call_get, description: "Get one project call, including its current verified softphone owner when present." }
     - { name: telephony_decisions_list, description: "Reconcile routing decisions and fallback reasons for a call." }
+    - { name: telephony_queues_save, description: "Create or update a call queue shared by flows: messages, music, waiting limits." }
+    - { name: telephony_queues_list, description: "List call queues with the callers waiting now." }
+    - { name: telephony_queues_status, description: "List the callers waiting in a queue, in service order." }
+    - { name: telephony_queues_stats, description: "Read queue statistics: answered, abandoned, timed out, waits and service level." }
+    - { name: telephony_queue_wake, description: "Tell the queues an adviser may be free so the longest-waiting caller is routed now. Args: queue_id?, destination_id?, reason?." }
     - { name: telephony_call_events_list, description: "List durable lifecycle events for one call." }
     - { name: telephony_recording_settings_get, description: "Get the project's recording and durable-storage policy." }
     - { name: telephony_recording_settings_set, description: "Set recording policy for future calls. Args: default_mode?, channels?, storage_mode?, storage_format?, retention_days?, max_file_bytes?." }
@@ -198,6 +203,32 @@ provides:
     - { name: telephony.routing.exhausted, description: "Durable correlated routing outcome: exhausted.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.waiting, description: "Durable correlated routing outcome: waiting.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.canceled, description: "Durable correlated routing outcome: canceled.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
+    - name: telephony.queue.entered
+      description: A caller joined a call queue.
+      payload: &queue_event_payload
+        schema_version: integer
+        event_id: string
+        revision: integer
+        topic: string
+        occurred_at: string
+        project_id: string
+        call_id: string
+        queue_id: string
+        entry_id: string
+        node_id: string
+        status: string
+        reason: string
+        priority: integer
+        entered_at: string
+        deadline_at: string
+        waited_seconds: integer
+        offers: integer
+        destination_id: string
+        caller: string
+        called: string
+    - { name: telephony.queue.offered, description: "A queue offered its caller to one or more advisers.", payload: *queue_event_payload }
+    - { name: telephony.queue.connected, description: "An adviser took a queued caller.", payload: *queue_event_payload }
+    - { name: telephony.queue.left, description: "A caller left a queue without an adviser: timed out, callback, full, abandoned or moved on.", payload: *queue_event_payload }
     - { name: telephony.routing.offer.offered, description: "Durable correlated routing outcome: offer.offered.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.offer.declined, description: "Durable correlated routing outcome: offer.declined.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.offer.acknowledged, description: "Durable correlated routing outcome: offer.acknowledged.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }

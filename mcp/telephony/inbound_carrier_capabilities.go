@@ -14,6 +14,9 @@ type inboundCarrierCapabilities struct {
 	Voicemail             bool
 	ExternalDestinations  bool
 	TerminalAnnouncements bool
+	// Queues: the transport can answer the caller, play waiting audio for
+	// minutes, hear the keypad and hand the call to an adviser afterwards.
+	Queues bool
 }
 
 func inboundCapabilities(route *routeRow) inboundCarrierCapabilities {
@@ -26,16 +29,16 @@ func inboundCapabilities(route *routeRow) inboundCarrierCapabilities {
 		// a local speech, digit-gather and recording engine.
 		switch route.CarrierSlug {
 		case "twilio", "telnyx", "didww":
-			return inboundCarrierCapabilities{Decisions: true, DTMFMenu: true, Voicemail: true, ExternalDestinations: true, TerminalAnnouncements: true}
+			return inboundCarrierCapabilities{Decisions: true, DTMFMenu: true, Voicemail: true, ExternalDestinations: true, TerminalAnnouncements: true, Queues: true}
 		default:
 			return inboundCarrierCapabilities{}
 		}
 	}
 	switch route.CarrierSlug {
 	case "twilio":
-		return inboundCarrierCapabilities{Decisions: true, DTMFMenu: true, Voicemail: true, ExternalDestinations: true, TerminalAnnouncements: true}
+		return inboundCarrierCapabilities{Decisions: true, DTMFMenu: true, Voicemail: true, ExternalDestinations: true, TerminalAnnouncements: true, Queues: true}
 	case "telnyx":
-		return inboundCarrierCapabilities{Decisions: true, DTMFMenu: true, ExternalDestinations: true, TerminalAnnouncements: true}
+		return inboundCarrierCapabilities{Decisions: true, DTMFMenu: true, ExternalDestinations: true, TerminalAnnouncements: true, Queues: true}
 	case "bandwidth":
 		return inboundCarrierCapabilities{Decisions: true, TerminalAnnouncements: true}
 	case "plivo":
