@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.44.2 — 2026-12-07
+
+A wait now shows on the call that started the background work, in one line. In 0.44.0 the waiting row sat on its own line under that call's row, which looked finished while the work it started was still running.
+
+- **The countdown takes the call's row.** When the response's last item is a tool row, that row shows "Waiting · checking again in 0:21" in place of its reason, pulsing as it does for "Thinking…" after a call, and the countdown ticks each second. When the timer wakes the agent, the same row shows Thinking, and the final reply returns it to the call's reason.
+- **A row of its own only without a call.** The separate waiting row still shows when there is no tool row to use: the agent paced right after its acknowledgement, or its last calls started helpers.
+- **Tests.** A UI test loads a finished call, sends a waiting frame and checks that there is one line with the countdown and no Thinking, that the wake pass thinks on the same row, and that the final reply restores the call's reason. It fails without the change.
+
 ## 0.44.1 — 2026-12-07
 
 Live progress frames no longer carry placeholder times. `wake_at` and `tool_started_at` were tagged `omitempty`, which Go's JSON encoder ignores for time values, so every frame sent `0001-01-01T00:00:00Z` for both. They are now tagged `omitzero`: `wake_at` is sent only while a response is waiting, and `tool_started_at` only once a tool has started. The chat looked the same before, because the UI reads each field only in the state where it is set.
