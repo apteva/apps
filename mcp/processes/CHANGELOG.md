@@ -2,6 +2,12 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Assignment instructions (0.32.0)
+
+Assignments have an optional `instructions` field (16 KB) that workers follow
+on top of the procedure, while parameters stay data. Brand-specific rules go
+there instead of the shared procedure. See `docs-release-0.32.0.md`.
+
 ## Completed steps drop their old blocker (0.31.1)
 
 Moving a step or run to running or completed clears its old waiting/blocked

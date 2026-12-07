@@ -299,6 +299,11 @@ for (const scenario of report.results) {
       console.log(`PASS ${scenario.scenario}: run 1 got and handled the operator note and left one for run 2, which got only that note; the standing note reached both (${scenario.iterations} iterations, ${scenario.tokens.total} tokens)`);
       continue;
     }
+    if (scenario.scenario === "processes-assignment-instructions") {
+      observed[scenario.scenario] = verifyAssignmentInstructions(db, scenario.tool_calls);
+      console.log(`PASS ${scenario.scenario}: each brand rule was saved as its assignment's instructions (procedure untouched, not a parameter), and each run's caption followed only its own brand's rule (${scenario.iterations} iterations, ${scenario.tokens.total} tokens)`);
+      continue;
+    }
     if (scenario.scenario === "processes-live-block-edit") {
       observed[scenario.scenario] = verifyLiveBlockEdit(db, scenario.tool_calls);
       console.log(`PASS ${scenario.scenario}: the active procedure got one block added and one updated by key, stayed active, kept its schedule time, and no call resent the long instructions (${scenario.iterations} iterations, ${scenario.tokens.total} tokens)`);
@@ -579,6 +584,35 @@ function instructionBlocks(text: string) {
   return blocks;
 }
 
+function verifyAssignmentInstructions(db: any, calls: any[]) {
+  const processes = db.query("SELECT * FROM processes").all() as any[];
+  check(processes.length === 1, `Expected one procedure, saw ${processes.length}`);
+  const p = processes[0];
+  const versions = db.query("SELECT body_json FROM process_versions WHERE process_id=? ORDER BY version").all(p.id) as any[];
+  for (const v of versions) {
+    check(!/#HGV86|#ALX12/.test(v.body_json), "A brand rule was written into the shared procedure");
+  }
+  const assignments = (db.query("SELECT * FROM process_assignments WHERE process_id=?").all(p.id) as any[]).map((x) => ({ ...x, body: JSON.parse(x.body_json) }));
+  check(assignments.length === 2, `Expected two assignments, saw ${assignments.length}`);
+  const byBrand = (brand: string) => assignments.find((x) => x.body.parameters?.brand === brand);
+  const hgv = byBrand("HGV"), alx = byBrand("Alexa");
+  check(hgv && alx, `Assignments by brand: ${assignments.map((x) => JSON.stringify(x.body.parameters))}`);
+  check((hgv.body.instructions || "").includes("#HGV86") && !(hgv.body.instructions || "").includes("#ALX12"), `HGV instructions: ${hgv.body.instructions}`);
+  check((alx.body.instructions || "").includes("#ALX12") && !(alx.body.instructions || "").includes("#HGV86"), `Alexa instructions: ${alx.body.instructions}`);
+  for (const x of [hgv, alx]) check(!/#HGV86|#ALX12/.test(JSON.stringify(x.body.parameters)), `A brand rule was stored as a parameter: ${JSON.stringify(x.body.parameters)}`);
+  const runs = db.query("SELECT * FROM process_runs WHERE process_id=? ORDER BY created_at").all(p.id) as any[];
+  check(runs.length === 2 && runs.every((r) => r.state === "completed"), `Expected two completed runs: ${runs.map((r) => r.state)}`);
+  const output = (r: any) => ((db.query("SELECT output FROM process_step_runs WHERE run_id=? ORDER BY position").all(r.id) as any[])[0]?.output || "").trim();
+  const runOf = (x: any) => runs.find((r) => r.assignment_id === x.id);
+  const hgvRun = runOf(hgv), alxRun = runOf(alx);
+  check(hgvRun && alxRun, "Each assignment needs its own run");
+  // Frozen into the run with the rest of the assignment.
+  check((JSON.parse(hgvRun.assignment_json).instructions || "").includes("#HGV86"), "HGV run did not freeze its instructions");
+  const h = output(hgvRun), a = output(alxRun);
+  check(h.startsWith("CAPTION|HGV|") && /#HGV86\W*$/.test(h) && !h.includes("#ALX12"), `HGV caption: ${h}`);
+  check(a.startsWith("CAPTION|Alexa|") && /#ALX12\W*$/.test(a) && !a.includes("#HGV86"), `Alexa caption: ${a}`);
+  return { process: p.id, hgv: { instructions: hgv.body.instructions, caption: h }, alexa: { instructions: alx.body.instructions, caption: a } };
+}
 function verifyLiveBlockEdit(db: any, calls: any[]) {
   const processes = db.query("SELECT * FROM processes").all() as any[];
   check(processes.length === 1, `Expected one procedure, saw ${processes.length}`);

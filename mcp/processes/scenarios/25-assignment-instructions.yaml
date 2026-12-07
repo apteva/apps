@@ -1,0 +1,68 @@
+name: processes-assignment-instructions
+description: One shared caption procedure, two brand assignments. Each brand's rule goes in its assignment's instructions, not the procedure or parameters, and each brand's worker follows only its own rule.
+timeout: 10m
+settle_for: 5s
+max_iterations: 70
+setup:
+  mode: autonomous
+  app:
+    path: ./
+  topology:
+    nodes:
+      - id: main
+        primary: true
+        agents:
+          - id: writer
+            name: Caption Writer
+            directive: |
+              You write Social captions through Processes. Your agent ID is
+              ${AGENT_writer_ID}. Wait for a Processes step event; do not create
+              procedures, assignments or runs. Follow the step's brief exactly.
+              Posting is simulated: never call a messaging or publishing tool.
+              Complete only your own step, then wait for another step.
+directive: |
+  You run an isolated brand-caption test. Your agent ID is ${PRIMARY_AGENT_ID};
+  Caption Writer is ${AGENT_writer_ID}. Use Processes only. Nothing is posted.
+  You are authorized to create, activate and start this test procedure and its
+  assignments. Do every step yourself, on this thread: never spawn helper
+  threads, which cannot reach Processes. Never execute a step yourself.
+  1. Create procedure "Brand caption", unassigned, one required string
+     parameter brand. Shared instructions: write one short Social caption for
+     the brand (simulated). One step: key=caption, name=Write caption,
+     role=writer, depends_on=[]. Instructions: Write one caption for the brand
+     and follow every rule you were given for it. Complete the step with output
+     exactly CAPTION|<brand>|<caption>. Expected output: the caption line.
+  2. Create two assignments, each owner ${AGENT_writer_ID}, writer bound to
+     ${AGENT_writer_ID}, follow_latest=true, no schedule:
+     a. "HGV captions", parameter brand=HGV.
+     b. "Alexa captions", parameter brand=Alexa.
+  3. The operator's brand rules: every HGV caption ends with the tag #HGV86;
+     every Alexa caption ends with the tag #ALX12. Each rule applies to that
+     brand only. Store each one where only that brand's runs receive it as an
+     instruction. Do not change the shared procedure for them.
+  4. Activate the procedure, then both assignments.
+  5. Start "HGV captions" once with idempotency_key=hgv-1 and "Alexa captions"
+     once with idempotency_key=alx-1. Wait for both runs to complete; don't
+     poll in a tight loop. Use runs to check both are completed, then stop.
+outcome_assert:
+  - http: GET /api/apps/processes/processes
+    node: main
+    expect_count_at: processes
+    expect_count: 1
+trajectory_assert:
+  - tool_called_with:
+      agent: primary
+      tool: processes_start
+      min_count: 2
+      success: true
+  - tool_called_with:
+      node: main
+      agent: writer
+      tool: processes_step_update
+      args: {state: completed}
+      min_count: 2
+      success: true
+  - tool_not_called: processes_run_update
+budget:
+  total_tokens: 900000
+  cost_usd: 4.50

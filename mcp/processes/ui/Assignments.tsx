@@ -97,6 +97,7 @@ export type Assignment = {
   procedure_version: number;
   follow_latest: boolean;
   parameters: Record<string, unknown>;
+  instructions?: string;
   schedule?: Schedule;
   status: string;
   sync_pending: boolean;
@@ -291,6 +292,43 @@ export function ParameterEditor({
 // agents bound to roles. Unbound roles fall back to the owner, as the backend does.
 // assignment_update merges parameters key by key, so a key the form dropped
 // must be sent as null to be removed.
+export const assignmentInstructionsLimit = 16 * 1024;
+
+// Bytes as the server counts them (UTF-8), so the limit shown matches the one enforced.
+export function instructionBytes(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+export function AssignmentInstructions({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  const bytes = instructionBytes(value);
+  const over = bytes > assignmentInstructionsLimit;
+  return (
+    <div className="field">
+      <label htmlFor="assignment-instructions">Assignment instructions</label>
+      <textarea
+        id="assignment-instructions"
+        rows={6}
+        value={value}
+        placeholder="Rules for this assignment only, e.g. brand voice, accounts to use, calendar exceptions"
+        onChange={(e) => onChange(e.target.value)}
+        aria-invalid={over || undefined}
+        style={{ width: "100%" }}
+      />
+      <p className={`small ${over ? "notice" : "muted"}`}>
+        Workers follow these on top of the shared procedure. Parameters are data; these are instructions.
+        Rules every assignment shares belong in the procedure. {Math.ceil(bytes / 1024)} of 16 KB
+        {over ? " - too long to save." : "."}
+      </p>
+    </div>
+  );
+}
+
 export function parameterChanges(
   saved: Record<string, unknown> | undefined,
   edited: Record<string, unknown>,
@@ -466,6 +504,7 @@ export default function Assignments({
           onSubmit={(e) => {
             e.preventDefault();
             if (!ownerAvailable || unavailableRole) return;
+            if (instructionBytes(draft.instructions || "") > assignmentInstructionsLimit) return;
             work(async () => {
               await api(
                 `/assignments${draft.id ? `/${draft.id}` : ""}`,
@@ -619,6 +658,10 @@ export default function Assignments({
                   inputs here.
                 </p>
               )}
+              <AssignmentInstructions
+                value={draft.instructions || ""}
+                onChange={(instructions) => set({ instructions })}
+              />
             </div>
             <div>
               <p className="small muted">
@@ -751,6 +794,7 @@ export default function Assignments({
                   : `${x.schedule.cron} · ${x.schedule.timezone}`}{" "}
               · Procedure v{x.follow_latest ? current : x.procedure_version}
               {x.follow_latest ? " · follows latest" : x.procedure_version < current ? ` · pinned (latest v${current})` : " · pinned"}
+              {x.instructions?.trim() ? " · own instructions" : ""}
             </p>
             <StepAssignees
               steps={(versions.find((v) => v.version === (x.follow_latest ? current : x.procedure_version)) || versions[0])?.definition.steps || []}

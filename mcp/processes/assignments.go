@@ -32,6 +32,10 @@ type AssignmentConfig struct {
 	Schedule          *Schedule           `json:"schedule,omitempty"`
 	ProcedureVersion  int                 `json:"procedure_version"`
 	Parameters        map[string]any      `json:"parameters"`
+	// Instructions are the operator's standing rules for this assignment
+	// (brand, account or calendar rules). Workers follow them on top of the
+	// procedure; parameters stay data. Frozen per run with the rest.
+	Instructions string `json:"instructions,omitempty"`
 }
 type Assignment struct {
 	ID               string `json:"id"`

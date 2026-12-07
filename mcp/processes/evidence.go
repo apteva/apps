@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -162,7 +163,7 @@ func (a *App) boundWorkerResponse(process string, r Run, current StepRun, respon
 	b, _ = json.Marshal(response)
 	if len(b) > workerDetailBudget-2048 {
 		refs := map[string]any{}
-		for _, key := range []string{"instructions", "required_inputs", "default_inputs", "completion_criteria", "approval_requirements", "inputs"} {
+		for _, key := range []string{"instructions", "assignment_instructions", "required_inputs", "default_inputs", "completion_criteria", "approval_requirements", "inputs"} {
 			if _, exists := response[key]; exists {
 				refs[key] = targetedStepRef(process, r.ID, current.ID, "shared", map[string]any{"field": key})
 				delete(response, key)
@@ -208,6 +209,9 @@ func executionContext(r Run, d Definition) map[string]any {
 	context := map[string]any{"instructions": d.Instructions, "required_inputs": d.RequiredInputs, "default_inputs": d.DefaultInputs, "completion_criteria": d.CompletionCriteria, "approval_requirements": d.ApprovalRequirements, "inputs": r.Inputs, "parameters": r.Binding.Parameters, "assignment": WorkerAssignment{ID: r.AssignmentID, Revision: r.AssignmentRevision, Name: r.Binding.Name, OwnerAgentID: r.Binding.OwnerAgentID}}
 	if len(d.SummaryFields) > 0 {
 		context["summary_fields"] = d.SummaryFields
+	}
+	if strings.TrimSpace(r.Binding.Instructions) != "" {
+		context["assignment_instructions"] = r.Binding.Instructions
 	}
 	return context
 }

@@ -193,7 +193,14 @@ func (d Definition) procedureOnly() Definition {
 	}
 	return d
 }
+// assignmentInstructionsLimit keeps per-assignment rules short enough to
+// travel with every worker claim; longer text belongs in the procedure.
+const assignmentInstructionsLimit = 16 * 1024
+
 func validateExecution(c AssignmentConfig) error {
+	if len(c.Instructions) > assignmentInstructionsLimit {
+		return fmt.Errorf("assignment instructions are %d bytes; keep them under %d (shared rules belong in the procedure)", len(c.Instructions), assignmentInstructionsLimit)
+	}
 	if _, err := normalizeControlMode(c.ControlMode); err != nil {
 		return err
 	}

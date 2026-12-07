@@ -110,7 +110,7 @@ func workerDependencyEvidence(process string, r Run, current StepRun, all []Step
 // Deduplicate exact long context values, without inferring policy applicability,
 // interpreting parameter text as authority, or changing saved audit data.
 func deduplicateWorkerContext(response map[string]any) {
-	keys := []string{"instructions", "required_inputs", "default_inputs", "completion_criteria", "approval_requirements", "inputs"}
+	keys := []string{"instructions", "assignment_instructions", "required_inputs", "default_inputs", "completion_criteria", "approval_requirements", "inputs"}
 	counts := map[string]int{}
 	count := func(value any) {
 		if s, ok := value.(string); ok && len(s) >= 256 {

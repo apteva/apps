@@ -1061,6 +1061,9 @@ func (a *App) stepAction(project, actor, process, run, id, action string, args m
 			result["instructions"], result["required_inputs"], result["default_inputs"] = d.Instructions, d.RequiredInputs, d.DefaultInputs
 			result["completion_criteria"], result["approval_requirements"], result["inputs"] = d.CompletionCriteria, d.ApprovalRequirements, r.Inputs
 			result["parameters"] = r.Binding.Parameters
+			if strings.TrimSpace(r.Binding.Instructions) != "" {
+				result["assignment_instructions"] = r.Binding.Instructions
+			}
 			if len(d.SummaryFields) > 0 {
 				result["summary_fields"] = d.SummaryFields
 			}
