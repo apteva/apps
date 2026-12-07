@@ -16,6 +16,7 @@ type rtcAudioRelease struct {
 	storage       [16][480]int16
 	head, count   int
 	next          time.Time
+	released      time.Time // the last release
 	tail          [120]int16
 	tailN         int
 	crossfade     bool
@@ -40,10 +41,33 @@ func (q *rtcAudioRelease) push(pcm []int16, at time.Time, stats *rtcMediaStats, 
 		at = at.Add(time.Duration(n) * time.Second / 24000)
 	}
 }
+
+// When pop can release the next frame. A lone frame may leave up to half a
+// frame early, and never less than half a frame after the previous release.
+// After a burst or a change in the jitter reserve, frames arrive just after a
+// cadence slot; without this the cadence only re-anchors after falling a whole
+// frame behind, and every frame waits almost 20 ms for the rest of the call.
+// A backlog keeps the full cadence, so bursts stay paced.
+func (q *rtcAudioRelease) due() time.Time {
+	if q.count != 1 || q.next.IsZero() {
+		return q.next
+	}
+	half := time.Duration(len(q.frames[q.head].pcm)) * time.Second / 24000 / 2
+	early := q.next.Add(-half)
+	if gap := q.released.Add(half); early.Before(gap) {
+		early = gap
+	}
+	if q.next.Before(early) {
+		return q.next
+	}
+	return early
+}
+
 func (q *rtcAudioRelease) pop(now time.Time, stats *rtcMediaStats, direction string) (rtcReleaseFrame, bool) {
-	if now.Before(q.next) {
+	if now.Before(q.due()) {
 		return rtcReleaseFrame{}, false
 	}
+	early := now.Before(q.next)
 	// After a pause, a paced backlog can remain at the edge of the shared
 	// 250ms source budget forever. Leave room for the loopback and carrier pacer
 	// by catching up to the fresh end of a backlog. Never change source times;
@@ -74,8 +98,9 @@ func (q *rtcAudioRelease) pop(now time.Time, stats *rtcMediaStats, direction str
 		// Keep absolute media cadence under ordinary timer lateness. Reset only
 		// after a full missed interval; a scheduler pause cannot trigger a
 		// catch-up burst, and sub-frame lateness cannot accumulate clock drift.
+		// An early lone frame re-anchors the cadence on itself.
 		step := time.Duration(len(f.pcm)) * time.Second / 24000
-		if q.next.IsZero() || now.Sub(q.next) >= step {
+		if early || q.next.IsZero() || now.Sub(q.next) >= step {
 			q.next = now.Add(step)
 		} else {
 			q.next = q.next.Add(step)
@@ -84,6 +109,7 @@ func (q *rtcAudioRelease) pop(now time.Time, stats *rtcMediaStats, direction str
 			applyPCMOverlapCrossfade(q.tail[:q.tailN], f.pcm, min(q.tailN, len(f.pcm)))
 		}
 		q.crossfade = false
+		q.released = now
 		q.tailN = min(len(q.tail), len(f.pcm))
 		copy(q.tail[:q.tailN], f.pcm[len(f.pcm)-q.tailN:])
 		return f, true

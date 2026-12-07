@@ -857,8 +857,8 @@ func receiveRTCAudio(remote *webrtc.TrackRemote, stats *rtcMediaStats, done <-ch
 		if len(j.packets) > 0 {
 			wake = j.packets[0].due
 		}
-		if release.count > 0 && (wake.IsZero() || release.next.Before(wake)) {
-			wake = release.next
+		if at := release.due(); release.count > 0 && (wake.IsZero() || at.Before(wake)) {
+			wake = at
 		}
 		if !wake.IsZero() {
 			timer.Reset(max(time.Until(wake), time.Microsecond))
