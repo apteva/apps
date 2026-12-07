@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -96,6 +97,16 @@ type Brand struct {
 	CampaignIDs       []int64        `json:"campaign_ids"`
 	PersonaID         int64          `json:"persona_id,omitempty"`
 	OperatingProfile  map[string]any `json:"operating_profile,omitempty"`
+	// ProfileSummary replaces OperatingProfile in compact reads. It is output
+	// only: saves ignore it.
+	ProfileSummary *ProfileSummary `json:"operating_profile_summary,omitempty"`
+}
+
+// ProfileSummary says what a brand's operating profile holds without its text,
+// so a read of every brand stays small however long the profiles grow.
+type ProfileSummary struct {
+	Sections []string `json:"sections"`
+	Bytes    int      `json:"bytes"`
 }
 
 func findBrand(s Settings, id string) *Brand {
@@ -688,9 +699,21 @@ func saveSettings(db *sql.DB, pid string, args map[string]any) (Settings, error)
 	if len(s.Brands) > 100 {
 		return s, invalid("at most 100 brands per project")
 	}
+	// A brand sent without operating_profile keeps the stored one, so writing
+	// back a compact read never erases profiles. Send {} to clear a profile.
+	stored := map[string]map[string]any{}
+	for _, b := range old.Brands {
+		stored[b.ID] = b.OperatingProfile
+	}
 	ids, names := map[string]bool{}, map[string]bool{}
 	for n := range s.Brands {
 		b := &s.Brands[n]
+		b.ProfileSummary = nil
+		if b.OperatingProfile == nil {
+			b.OperatingProfile = stored[b.ID]
+		} else if len(b.OperatingProfile) == 0 {
+			b.OperatingProfile = nil
+		}
 		if e := validateBrandProfile(*b); e != nil {
 			return s, e
 		}
@@ -777,4 +800,43 @@ func saveSettings(db *sql.DB, pid string, args map[string]any) (Settings, error)
 		return s, e
 	}
 	return s, tx.Commit()
+}
+
+// settingsView shapes a settings read. With brand_id it returns that brand
+// alone. profiles=summary replaces each operating profile with its sections
+// and size. The default stays full: Media Studio reads production profiles
+// from an argument-less call, so only callers that ask get the compact shape.
+func settingsView(s Settings, args map[string]any) (Settings, error) {
+	brandID := strings.TrimSpace(str(args, "brand_id"))
+	mode := str(args, "profiles")
+	if mode == "" {
+		mode = "full"
+	}
+	if mode != "summary" && mode != "full" {
+		return s, invalid(`profiles must be "summary" or "full"`)
+	}
+	brands := s.Brands
+	if brandID != "" {
+		b := findBrand(s, brandID)
+		if b == nil {
+			return s, invalid("unknown brand_id " + brandID)
+		}
+		brands = []Brand{*b}
+	}
+	out := s
+	out.Brands = make([]Brand, len(brands))
+	for n, b := range brands {
+		if mode == "summary" && b.OperatingProfile != nil {
+			raw, _ := json.Marshal(b.OperatingProfile)
+			sections := make([]string, 0, len(b.OperatingProfile))
+			for k := range b.OperatingProfile {
+				sections = append(sections, k)
+			}
+			sort.Strings(sections)
+			b.ProfileSummary = &ProfileSummary{Sections: sections, Bytes: len(raw)}
+			b.OperatingProfile = nil
+		}
+		out.Brands[n] = b
+	}
+	return out, nil
 }

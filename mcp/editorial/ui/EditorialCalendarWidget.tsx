@@ -421,7 +421,7 @@ export default function EditorialCalendarWidget(props: Props) {
     const controller = new AbortController();
     const q = new URLSearchParams({ project_id: props.projectId });
     if (props.installId) q.set("install_id", String(props.installId));
-    fetch(`/api/apps/${encodeURIComponent(props.appName || "editorial")}/settings?${q}`, {
+    fetch(`/api/apps/${encodeURIComponent(props.appName || "editorial")}/settings?profiles=summary&${q}`, {
       credentials: "same-origin",
       signal: controller.signal,
     })
