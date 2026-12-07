@@ -30,6 +30,14 @@ type rtcTimingSnapshot struct {
 	Events             []rtcTimingEvent  `json:"events,omitempty"`
 }
 
+// Publishes the receive reserve after each packet so snapshots report the
+// current target_ms, not the value at the last timing event.
+func (s *rtcMediaStats) observeReceiveReserve(reserve time.Duration) {
+	if reserve > 0 {
+		s.receiveReserveUS.Store(reserve.Microseconds())
+	}
+}
+
 func (s *rtcMediaStats) timing(e rtcTimingEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

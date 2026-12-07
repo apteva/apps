@@ -511,6 +511,39 @@ func TestRTCReceiveHealthyPCMIdentical(t *testing.T) {
 	}
 }
 
+// A sustained 180 ms delay step moves the adaptive reserve packet by packet
+// without any timing event. The snapshot reports the reserve now.
+func TestRTCTimingSnapshotReportsLiveReserve(t *testing.T) {
+	stats := &rtcMediaStats{}
+	if stats.snapshot().Timing.TargetMS != 0 {
+		t.Fatal("target before any packet")
+	}
+	j := rtcJitter{adaptive: true, onTiming: stats.timing}
+	base := time.Unix(100, 0)
+	for i := 0; i < 500; i++ {
+		at := base.Add(time.Duration(i) * 20 * time.Millisecond)
+		if i >= 100 {
+			at = at.Add(180 * time.Millisecond)
+		}
+		if !j.push(&rtp.Packet{Header: rtp.Header{SSRC: 42, SequenceNumber: uint16(i), Timestamp: uint32(i * 960)}, Payload: []byte{1}}, at) {
+			t.Fatal(i, j.lastReject)
+		}
+		stats.observeReceiveReserve(j.reserve)
+		for j.pop(at) != nil {
+		}
+	}
+	if j.reserve <= 60*time.Millisecond {
+		t.Fatalf("the delay step did not raise the reserve: %v", j.reserve)
+	}
+	got := stats.snapshot().Timing
+	if got.TargetMS != float64(j.reserve.Microseconds())/1000 {
+		t.Fatalf("target_ms %.3f, reserve %v", got.TargetMS, j.reserve)
+	}
+	if n := len(got.Events); n != 1 || got.Events[0].Kind != "initialized" || got.Events[0].TargetMS != 60 {
+		t.Fatalf("expected only the initialization event at 60 ms: %+v", got.Events)
+	}
+}
+
 func TestRTCTimingConcurrentSnapshots(t *testing.T) {
 	stats := &rtcMediaStats{}
 	var wg sync.WaitGroup
