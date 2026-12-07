@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.44.3 — 2026-12-07
+
+The call stays visible while the agent waits on it. 0.44.2 put the countdown in place of the call's text, so the row read only "Waiting · checking again in 0:40" and the call that started the work disappeared.
+
+- **The call's text stays, live.** The row keeps the call's own text, such as "Starting the weekly sales report", and it pulses while the agent waits on the work that call started.
+- **The countdown follows it on the same line.** "Waiting · checking again in 0:40" sits right after the call's text in muted type and ticks each second. When the timer wakes the agent, the row shows Thinking as after any call, and the final reply leaves the call's text alone on the row.
+- **Unchanged.** Waiting on helpers and Thinking after a call still show in place of the call's text, and the separate waiting row still shows when there is no call row to use.
+- **Tests.** The UI test now also requires the call's text on the row, pulsing, next to the countdown. 0.44.2 fails it.
+
 ## 0.44.2 — 2026-12-07
 
 A wait now shows on the call that started the background work, in one line. In 0.44.0 the waiting row sat on its own line under that call's row, which looked finished while the work it started was still running.
