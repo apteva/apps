@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { responseWaitingToolGroup } from "../frontend/src/responseActivity";
+import { responseWaitingToolGroup, waitCountdown } from "../frontend/src/responseActivity";
 import { buildChatTimeline } from "../frontend/src/toolActivityModel";
 import type { Message } from "../frontend/src/types";
 
@@ -14,4 +14,16 @@ test("model waits stay scoped to the latest batch and response",()=>{
  expect(responseWaitingToolGroup(response,buildChatTimeline([user,later],[tool]),[user,later])).toBeUndefined();
  const running={...tool,state:"running" as const};
  expect(responseWaitingToolGroup(response,buildChatTimeline([user],[running]),[user])).toBeUndefined();
+});
+
+test("a waiting response counts down within the hour, then names the time",()=>{
+ const now=Date.parse("2026-12-07T14:20:34Z");
+ const clock=(at:Date)=>at.toISOString().slice(11,16);
+ expect(waitCountdown(now+75_000,now,clock)).toEqual({kind:"in",text:"1:15"});
+ expect(waitCountdown(now+59_400,now,clock)).toEqual({kind:"in",text:"1:00"});
+ expect(waitCountdown(now+3_599_000,now,clock)).toEqual({kind:"in",text:"59:59"});
+ expect(waitCountdown(now+3*3_600_000,now,clock)).toEqual({kind:"at",text:"17:20"});
+ expect(waitCountdown(now,now,clock)).toEqual({kind:"due"});
+ expect(waitCountdown(now-5_000,now,clock)).toEqual({kind:"due"});
+ expect(waitCountdown(Number.NaN,now,clock)).toEqual({kind:"due"});
 });

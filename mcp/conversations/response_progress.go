@@ -33,6 +33,9 @@ type ResponseProgress struct {
 	// from its streamed arguments before Core runs the calls under it.
 	ActivityTitle  string `json:"activity_title,omitempty"`
 	ActivityCallID string `json:"activity_call_id,omitempty"`
+	// WakeAt is when a waiting response's thread checks again (phase
+	// "waiting"): it paced on a timer before sending its final reply.
+	WakeAt time.Time `json:"wake_at,omitempty"`
 }
 
 // ReadyTool is a tool call the model has finished writing while it is still
@@ -76,6 +79,23 @@ type responseProgressState struct {
 	activityParser flatStringParser
 	// tokens is what the responding thread's model calls used (in + out).
 	tokens int64
+	// waitPending: the thread paced on a timer before its final reply. The
+	// response turns "waiting" once waitingGrace passes without that reply,
+	// so a final sent alongside the pace never flashes the waiting row.
+	waitPending bool
+	waitSeq     uint64
+}
+
+// owesReply reports whether the response answers a message (or a helper
+// report) whose final reply has not been sent yet. A sent final deletes the
+// response, so any open one that answers something still owes it.
+func (p *responseProgressState) owesReply() bool {
+	return (p.inboundPreview != "" && p.inboundReceived) || p.helperReport
+}
+
+// waiting reports whether the thread is asleep on a timer mid-response.
+func (p *responseProgressState) waiting() bool {
+	return p.Phase == "waiting" || p.waitPending
 }
 
 // TurnWork is how long a response took and what its model calls used. It is
@@ -391,7 +411,9 @@ func (s *streamer) settleTrackedEvent(agent int64, thread, raw string) {
 	}
 	s.mu.Lock()
 	p := s.responses[responseProgressKey(chat, agent)]
-	match := p != nil && p.threadID == thread && p.AfterMessageID == messageID
+	// Core settles the event when the thread paces. A thread that paced on a
+	// timer before its final reply still owes it: the response waits.
+	match := p != nil && p.threadID == thread && p.AfterMessageID == messageID && !p.waiting()
 	s.mu.Unlock()
 	if !match {
 		return
@@ -450,6 +472,7 @@ func (s *streamer) finishResponseWithMessage(chat string, agent, messageID int64
 	s.progressSeq++
 	p.Revision = s.progressSeq
 	p.Phase = "idle"
+	p.WakeAt, p.waitPending = time.Time{}, false
 	p.CompletionMessageID = messageID
 	p.clearModelPass()
 	frame := s.progressFrame(p)
@@ -489,16 +512,17 @@ func (s *streamer) intermediateReply(chat string, agent int64) {
 }
 func (s *streamer) ingestProgress(event string, agent int64, thread, chat, raw string, ts time.Time) {
 	var d struct {
-		Name       string `json:"name"`
-		Tool       string `json:"tool"`
-		ID         string `json:"id"`
-		CallID     string `json:"call_id"`
-		ToolCallID string `json:"tool_call_id"`
-		Message    string `json:"message"`
-		Source     string `json:"source"`
-		Chunk      string `json:"chunk"`
-		Delta      string `json:"delta"`
-		ArgBytes   int    `json:"arg_bytes"`
+		Name       string         `json:"name"`
+		Tool       string         `json:"tool"`
+		ID         string         `json:"id"`
+		CallID     string         `json:"call_id"`
+		ToolCallID string         `json:"tool_call_id"`
+		Message    string         `json:"message"`
+		Source     string         `json:"source"`
+		Chunk      string         `json:"chunk"`
+		Delta      string         `json:"delta"`
+		ArgBytes   int            `json:"arg_bytes"`
+		Args       map[string]any `json:"args"`
 	}
 	_ = json.Unmarshal([]byte(raw), &d)
 	name := firstNonEmptyString(d.Name, d.Tool)
@@ -533,6 +557,16 @@ func (s *streamer) ingestProgress(event string, agent int64, thread, chat, raw s
 		return
 	}
 	p.lastEvent = ts
+	if terminal && event == "tool.call" && name == "pace" && p.owesReply() {
+		// A timed pace before the final reply is a wait inside this
+		// response, such as polling a background run: the thread wakes and
+		// carries on. Other paces (clear_wake, or one that keeps an unknown
+		// earlier timer) end it as before.
+		if wake := paceWakeFromArgs(d.Args); !wake.never && wake.delay > minimumTimerWake {
+			s.holdForWakeLocked(p, ts.Add(wake.delay))
+			return
+		}
+	}
 	if terminal {
 		s.mu.Unlock()
 		s.settleAck(chat, agent)
@@ -653,6 +687,11 @@ func (s *streamer) ingestProgress(event string, agent int64, thread, chat, raw s
 		s.mu.Unlock()
 		return
 	}
+	// Any model activity ends a wait: the thread woke and carries on.
+	p.WakeAt, p.waitPending = time.Time{}, false
+	if phase == "waiting" {
+		phase = "continuing"
+	}
 	p.Phase = phase
 	p.lastCallID = p.CallID
 	p.touched = ts
@@ -661,4 +700,73 @@ func (s *streamer) ingestProgress(event string, agent int64, thread, chat, raw s
 	frame := s.progressFrame(p)
 	s.mu.Unlock()
 	s.publish(frame)
+}
+
+// waitingGrace is how long a timed pace must go without the final reply
+// before the response shows as waiting. Core reports a pace sent alongside
+// the final through telemetry, which can land before the final itself.
+const waitingGrace = 3 * time.Second
+
+// holdForWakeLocked marks p as waiting for its thread's timer. Called with mu
+// held; it unlocks. The response stays open so the wake pass streams into the
+// conversation and its final reply closes it; until then the agent is idle,
+// so queued messages are released and new input ends the wait.
+func (s *streamer) holdForWakeLocked(p *responseProgressState, wakeAt time.Time) {
+	p.clearModelPass()
+	p.WakeAt = wakeAt
+	p.waitPending = true
+	p.waitSeq++
+	key, seq, grace := responseProgressKey(p.chatID, p.agentID), p.waitSeq, s.waitingGrace
+	chat := p.chatID
+	s.mu.Unlock()
+	if grace <= 0 {
+		s.publishWaiting(key, seq)
+	} else {
+		time.AfterFunc(grace, func() { s.publishWaiting(key, seq) })
+	}
+	if s.onActivityChange != nil {
+		s.onActivityChange(chat)
+	}
+}
+
+// publishWaiting shows the wait once the grace passed with the response
+// still open and still asleep on the same pace.
+func (s *streamer) publishWaiting(key string, seq uint64) {
+	s.mu.Lock()
+	p := s.responses[key]
+	if p == nil || !p.waitPending || p.waitSeq != seq {
+		s.mu.Unlock()
+		return
+	}
+	p.waitPending = false
+	p.Phase = "waiting"
+	p.touched = time.Now()
+	s.progressSeq++
+	p.Revision = s.progressSeq
+	frame := s.progressFrame(p)
+	s.mu.Unlock()
+	s.publish(frame)
+}
+
+// endWaitsOnInput ends the waits of thread when new input reaches it before
+// its timer: the turn that follows answers that input, not this response,
+// which then settles as it did before waits existed.
+func (s *streamer) endWaitsOnInput(agent int64, thread string, ts time.Time) {
+	type ended struct {
+		chat  string
+		after int64
+	}
+	var done []ended
+	s.mu.Lock()
+	for _, p := range s.responses {
+		if p.agentID == agent && p.threadID == thread && p.waiting() && ts.After(p.lastEvent) {
+			p.waitPending = false
+			done = append(done, ended{p.chatID, p.AfterMessageID})
+		}
+	}
+	s.mu.Unlock()
+	for _, e := range done {
+		s.settleAck(e.chat, agent)
+		s.finishResponse(e.chat, agent, e.after)
+	}
 }

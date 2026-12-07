@@ -1,0 +1,19 @@
+schema: apteva-app/v1
+name: report-fixture
+display_name: Report Fixture
+version: 1.0.0
+description: Disposable background report runner for tests where the agent waits on queued work before it can answer.
+scopes: [project]
+provides:
+  http_routes:
+    - prefix: /
+  mcp_tools:
+    - name: start_report
+      description: Queue the weekly sales report. It runs in the background and returns a run id at once.
+    - name: report_status
+      description: Read a report run's status, and its totals once it has finished.
+runtime:
+  kind: source
+  source: {repo: github.com/apteva/apps, ref: main, entry: mcp/conversations/testdata/report-fixture}
+  port: 8080
+  health_check: /health

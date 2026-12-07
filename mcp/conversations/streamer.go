@@ -110,6 +110,8 @@ type streamer struct {
 	onActivityChange func(string)
 	// onResponseDone receives a finished response's work (see TurnWork).
 	onResponseDone func(chat string, agent, messageID, afterMessageID int64, work TurnWork)
+	// waitingGrace: see the constant. Tests set 0 to show waits at once.
+	waitingGrace time.Duration
 }
 
 // responseActive reports whether the mapped agent currently owns a live
@@ -122,7 +124,8 @@ func (s *streamer) responseActive(chat string, agent int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.responses[responseProgressKey(chat, agent)]
-	return p != nil && p.Phase != "idle"
+	// A waiting response's thread is asleep: messages go straight to it.
+	return p != nil && p.Phase != "idle" && !p.waiting()
 }
 
 func (s *streamer) publish(frame StreamFrame) {
@@ -141,6 +144,7 @@ func newStreamer(h *hub) *streamer {
 		lastEmit:       map[string]string{},
 		touched:        map[string]time.Time{}, ackTimes: map[string]time.Time{},
 		pendingAcks: map[string]string{}, telemetrySeen: map[int64]bool{}, models: map[string]ModelUse{},
+		waitingGrace: waitingGrace,
 	}
 }
 
@@ -153,7 +157,12 @@ func (s *streamer) pruneLocked() {
 		}
 	}
 	for key, p := range s.responses {
-		if now.Sub(p.touched) > 5*time.Minute || len(s.responses) > 1024 {
+		last := p.touched
+		if p.waiting() && p.WakeAt.After(last) {
+			// Kept until the thread's timer, then as long as any response.
+			last = p.WakeAt
+		}
+		if now.Sub(last) > 5*time.Minute || len(s.responses) > 1024 {
 			delete(s.responses, key)
 		}
 	}
@@ -240,6 +249,7 @@ func (s *streamer) Ingest(eventType string, agentID int64, threadID, dataJSON st
 		return
 	}
 	if eventType == "event.received" {
+		s.endWaitsOnInput(agentID, threadID, ts)
 		s.startHelperReportResponse(agentID, threadID, dataJSON, ts)
 	}
 	var conversationID string
@@ -719,7 +729,8 @@ func (s *streamer) activeConversationIDs() []string {
 	s.pruneLocked()
 	active := make(map[string]bool)
 	for _, progress := range s.responses {
-		if progress.Phase != "idle" && progress.chatID != "" {
+		// A waiting thread is asleep, not working.
+		if progress.Phase != "idle" && !progress.waiting() && progress.chatID != "" {
 			active[progress.chatID] = true
 		}
 	}

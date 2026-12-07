@@ -102,7 +102,7 @@ export interface AgentWorkThread {
 export interface AgentWork { available: boolean; agents: Array<{ agent_id: number; available: boolean; threads: AgentWorkThread[] }> }
 export interface ResponseProgress {
  completion_message_id?: number;
- phase: "thinking" | "preparing" | "preparing_tool" | "running" | "continuing" | "idle";
+ phase: "thinking" | "preparing" | "preparing_tool" | "running" | "continuing" | "waiting" | "idle";
  run_id: string; revision: number; after_message_id: number; started_at: string;
  tool_name?: string; call_id?: string; tool_started_at?: string;
  /** While the model writes the call's arguments: its label once known, and bytes written so far. */
@@ -111,6 +111,8 @@ export interface ResponseProgress {
  ready_tools?: Array<{ call_id: string; tool_name: string; reason?: string; arg_bytes?: number; started_at: string; ready_at: string }>;
  /** An activity heading's title, read while the model still writes the calls under it. */
  activity_title?: string; activity_call_id?: string;
+ /** phase "waiting": the thread paced on a timer before its final reply and checks again at this time. */
+ wake_at?: string;
 }
 export interface StreamFrame {
  snapshot?: boolean;

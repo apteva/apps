@@ -52,3 +52,13 @@ export function responseWaitingToolGroup(response: PendingResponse, timeline: Ch
   const since = !response.optimistic && anchor?.role === "user" ? Date.parse(anchor.created_at) : response.createdAt ?? Infinity;
   if (tools.some(tool => tool.agentId === response.agentId && (!response.threadId || tool.threadId === response.threadId) && tool.startedAt >= since)) return item!.key;
 }
+
+// How a waiting response's next check reads: a countdown within the hour,
+// a clock time beyond it, and "due" once the timer has passed.
+export type WaitCountdown = { kind: "in" | "at"; text: string } | { kind: "due" };
+export function waitCountdown(wakeAt: number, now: number, clock: (at: Date) => string): WaitCountdown {
+  const left = Math.ceil((wakeAt - now) / 1000);
+  if (!Number.isFinite(left) || left <= 0) return { kind: "due" };
+  if (left >= 3600) return { kind: "at", text: clock(new Date(wakeAt)) };
+  return { kind: "in", text: `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` };
+}

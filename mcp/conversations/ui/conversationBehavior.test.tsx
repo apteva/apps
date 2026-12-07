@@ -550,6 +550,25 @@ test("an acknowledgement keeps Thinking during active hidden pacing until idle",
  expect(element.querySelectorAll('[aria-label="Thinking"]').length).toBe(0);
 });
 
+test("a timed pace before the final shows a waiting row instead of Thinking, then the wake pass takes over", async () => {
+ const ack={...message(301,"a","Checking the actor's latest revision and rerunning the report, read-only."),role:"agent",agent_id:41,phase:"acknowledgement"};
+ fetcher=url=>url.includes("/activity")||url.includes("/deliveries")?json([]):json({messages:[ack],cursor:301,before:301,has_more:false});
+ await render();
+ const events=FakeEvents.instances[0];
+ const progress=(revision:number,phase:string,extra:Record<string,unknown>={})=>act(async()=>events.listeners.get("stream")?.({data:JSON.stringify({chat_id:"a",agent_id:41,thread_id:"main",response_progress:{phase,run_id:"wait-run",revision,after_message_id:300,started_at:message(300).created_at,...extra}})}));
+ await progress(1,"waiting",{wake_at:new Date(Date.now()+75_000).toISOString()});
+ const row=element.querySelector("[data-response-waiting]");
+ expect(row?.textContent).toMatch(/^Waiting · checking again in 1:1[45]$/);
+ expect(element.querySelectorAll('[aria-label="Thinking"]').length).toBe(0);
+ await progress(2,"continuing");
+ expect(element.querySelector("[data-response-waiting]")).toBeNull();
+ expect(element.querySelectorAll('[aria-label="Thinking"]').length).toBe(1);
+ await progress(3,"waiting",{wake_at:new Date(Date.now()+3*3_600_000).toISOString()});
+ expect(element.querySelector("[data-response-waiting]")?.textContent).toMatch(/^Waiting · checking again at /);
+ await act(async()=>events.emit({...message(302,"a","The fix worked."),role:"agent",agent_id:41,phase:"final"}));
+ expect(element.querySelector("[data-response-waiting]")).toBeNull();
+});
+
 test("new approval clears its agent's thinking while historical cards and other agents remain isolated", async () => {
  await render();
  const events=FakeEvents.instances[0];

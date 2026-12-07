@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.44.0 — 2026-12-07
+
+A reply the agent is waiting on no longer looks stuck. In an H Sites chat on prod, the agent acknowledged a request, started an actor run that works in the background, and paced for 75 seconds to let it finish before answering. Conversations ended the response at every `pace`, so for those 75 seconds the chat showed no Thinking and no running tool. The pass after the wait, which read the run and wrote the answer, showed nothing live either, and the reply then appeared all at once.
+
+- **A waiting row.** When the agent paces on a timer (`sleep` or `rate`) before it has sent its final reply, the response stays open and shows "Waiting · checking again in 1:15", counting down. A wait longer than an hour shows the time instead. The row replaces Thinking while the agent is asleep.
+- **The pass after the wait shows live.** When the timer wakes the agent, its Thinking, tool rows and reply text stream into the same response until the final reply closes it. Before, main's events after the wait were no longer attributed to the chat.
+- **Unchanged cases.** A pace after the final reply still ends the turn, so nothing shows after a normal answer. A pace sent together with the final never shows the row: it appears only if the response is still open 3 seconds later. A pace with no timer, or `done`, ends the response as before. New input that wakes the agent before its timer (a message, a webhook, a helper report) ends the wait, and the response settles as it did before.
+- **The agent stays idle while it waits.** Messages sent during a wait go to the agent straight away instead of queueing behind the response, the chat list does not show the chat as working, and the composer behaves as when the agent is idle.
+- **Tests.** Unit tests replay the prod event order (acknowledgement, a queued run, a 75-second pace, Core settling the message's event, the wake pass, the final), a pace sent with the final, new input during a wait, untimed paces and a chat thread waiting after a progress message. Tier-3 scenario 40 asks main for a report that takes 45 seconds, using a test app (`testdata/report-fixture`), and checks the live frames: the response does not close before the final, a waiting row with a future wake time, the wake pass shown live, the final closing the response, and a reload carrying nothing open.
+
 ## 0.43.2 — 2026-12-03
 
 - **No leftover live text after main's reply.** In an agent's first chat, which its main thread answers, a long reply could stay on screen twice: the saved reply, and above it the live text cut off mid-sentence. Main's final `conversations_send` reached the app before Core's last stream events for the same call, settled the response, and the late events were then dropped, so the live text never caught up or closed; every reconnect and heartbeat sent it again for up to five minutes. The saved message now ends its own live text: the chat gets the saved text and a closing frame, and nothing is left for later snapshots.

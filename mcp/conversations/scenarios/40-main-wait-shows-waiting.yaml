@@ -1,0 +1,34 @@
+name: conversations-main-wait-shows-waiting
+description: |
+  In the agent's main chat, a report that runs in the background for 45
+  seconds is asked for. The agent acknowledges, starts it, waits on a timer
+  and answers after it finishes. The chat must show a waiting row with the
+  next check time during the wait, then the pass after it live, then the
+  final reply closing the response. Prod regression 2026-12-07 (H Sites):
+  every pace ended the response, so the chat looked stuck during the wait
+  and showed nothing live afterwards. response_waiting_test.go replays the
+  exact event order.
+timeout: 12m
+max_iterations: 80
+setup:
+  app:
+    path: .
+  apps:
+    - path: ./testdata/report-fixture
+      spawnable: true
+  agents: 1
+  driver: ["go", "-C", "..", "test", "-tags=scenario", "-run", "^TestScenario_MainWaitShowsWaiting$", "-v", "-count=1", "-timeout=11m", "."]
+directive: |
+  You are an operations assistant for a small coffee roastery. You answer the
+  operator in chat and run reports with the Report Fixture tools. All data
+  here is isolated test data; do not contact external services.
+budget:
+  total_tokens: 500000
+trajectory_assert:
+  - tool_called: report-fixture_start_report
+  - tool_called: report-fixture_report_status
+  - tool_called_with:
+      tool: conversations_send
+      args:
+        phase: final
+      min_count: 1

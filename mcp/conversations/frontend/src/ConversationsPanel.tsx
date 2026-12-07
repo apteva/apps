@@ -11,7 +11,7 @@ import { useComposerAttachments, type ComposerOptions } from "./composer";
 import type { SendMessage } from "./client";
 import { splitActivityPaint } from "./toolActivityPaint";
 import type { ResponseProgress } from "./types";
-import { pendingResponsePhase, responseToolGroup, responseWaitingToolGroup } from "./responseActivity";
+import { pendingResponsePhase, responseToolGroup, responseWaitingToolGroup, waitCountdown } from "./responseActivity";
 import { ChatOpenHeading, ChatToolActivity } from "./ToolActivity";
 import { spawnKey, workerUnfinished } from "./WorkerCard";
 import { HelperDetail, HelperDetailContext, HelperGroup, TurnWorkFooter, turnWork, useHelperDetail, useHelperDetailHost, type HelperDetailHost } from "./HelperGroup";
@@ -331,6 +331,34 @@ function ThinkingMessagePlaceholder({ preparing = false, helpers = 0 }: { prepar
         <span />
       </span>
       <span className="text-[13px] leading-5 text-text-muted">{t(preparing ? "chat.panel.startingResponse" : "chat.thinking")}</span>
+      <span className="h-4 w-4 shrink-0" aria-hidden="true" />
+    </div>
+  );
+}
+
+// The agent paced on a timer before its final reply, typically to let a
+// background run finish: it is idle until wakeAt, then carries on here.
+function WaitingMessagePlaceholder({ wakeAt }: { wakeAt: number }) {
+  const { t } = useConversationLocalization();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const left = waitCountdown(wakeAt, now, at => at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+  const label = left.kind === "due" ? t("chat.waitingDue") : t(left.kind === "in" ? "chat.waitingIn" : "chat.waitingAt", { time: left.text });
+  return (
+    <div
+      className="grid min-h-[42px] min-w-0 shrink-0 grid-cols-[1.9rem_minmax(0,1fr)_auto] items-center gap-2 px-1 py-0.5"
+      role="status"
+      aria-live="off"
+      aria-label={label}
+      data-response-waiting=""
+    >
+      <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center text-text-muted" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+      </span>
+      <span className="text-[13px] leading-5 text-text-muted">{label}</span>
       <span className="h-4 w-4 shrink-0" aria-hidden="true" />
     </div>
   );
@@ -1478,7 +1506,8 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
   const resolvedAgentOnline = agentOnline ?? (directoryAgent ? directoryAgent.status === "running" : undefined);
   const runningActivity = activities.find(item => item.status === "running");
   const awaitingProgressMessage = useCallback((p: ResponseProgress) => Boolean(p.completion_message_id && !messages.some(m => m.id === p.completion_message_id)), [messages]);
-  const responseProgress = progresses.find(p=>p.phase!=="idle" || awaitingProgressMessage(p));
+  // A waiting response's agent is asleep: the composer treats it as idle.
+  const responseProgress = progresses.find(p=>(p.phase!=="idle" && p.phase!=="waiting") || awaitingProgressMessage(p));
   const activeResponse = bubble ?? (runningActivity ? {callId:runningActivity.call_id,agentId:runningActivity.agent_id} : responseProgress ? {callId:responseProgress.call_id || responseProgress.run_id,agentId:responseProgress.agent_id} : null);
   const queuedMessages = useMemo(() => archived ? [] : messages.filter(message=>message.conversation_id===conversation.id&&message.role==="user"&&message.queue_state==="queued")
     .sort((a,b)=>(a.queue_position||a.id)-(b.queue_position||b.id)||a.id-b.id), [archived, messages, conversation.id]);
@@ -1768,6 +1797,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
         && (p.after_message_id > 0 || Date.parse(m.created_at) >= Date.parse(p.started_at));
       if (messages.some(m => m.role === "agent" && !m.component_kind && m.phase === "final" && m.agent_id === p.agent_id && !m.metadata?.note && belongsToResponse(m))) return false;
       if (awaitingProgressMessage(p)) return true;
+      if (p.phase === "waiting") return false;
       const approvalDelivered = messages.some(m => m.role === "agent" && m.component_kind === "approval" && m.agent_id === p.agent_id && belongsToResponse(m));
       return p.phase !== "idle" && !approvalDelivered
         && !ownsToolGroup({agentId:p.agent_id,threadId:p.thread_id,afterMessageId:p.after_message_id,createdAt:Date.parse(p.started_at)})
@@ -1858,6 +1888,12 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
         return <ThinkingMessagePlaceholder key={`${b.agentId}:${b.callId}:${b.runId}`} preparing={b.optimistic} helpers={waitingHelpers(b.agentId, b.threadId)} />;
       })}
       {progresses.map(p => {
+        if (p.phase === "waiting" && !awaitingProgressMessage(p)) {
+          const wakeAt = Date.parse(p.wake_at ?? "");
+          const belongsToResponse = (m: Message) => m.id > p.after_message_id;
+          const answered = messages.some(m => m.role === "agent" && !m.component_kind && m.phase === "final" && m.agent_id === p.agent_id && !m.metadata?.note && belongsToResponse(m));
+          return Number.isFinite(wakeAt) && !answered ? <WaitingMessagePlaceholder key={`waiting-${p.agent_id}`} wakeAt={wakeAt} /> : null;
+        }
         if (!progressShowsThinking(p)) return null;
         if (!awaitingProgressMessage(p) && waitsInToolGroup({agentId:p.agent_id,threadId:p.thread_id,afterMessageId:p.after_message_id,createdAt:Date.parse(p.started_at)})) return null;
         return <ThinkingMessagePlaceholder key={`progress-${p.agent_id}`} helpers={waitingHelpers(p.agent_id, p.thread_id)} />;

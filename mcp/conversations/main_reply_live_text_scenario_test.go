@@ -148,7 +148,9 @@ func checkLiveTextSettled(t *testing.T, frames *frameLog, messages []Message, af
 	return len(order)
 }
 
-func normalizeLiveText(s string) string { return strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n")) }
+func normalizeLiveText(s string) string {
+	return strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
+}
 
 func clip(s string) string {
 	if len(s) <= 120 {
