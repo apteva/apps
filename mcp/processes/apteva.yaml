@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: processes
 display_name: Processes
-version: 0.32.0
+version: 0.33.0
 description: Create and run company procedures. Processes automatically attaches its coordination tools to executing agents before dispatch. Executors must also have any apps required by their steps attached and configured.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/processes
@@ -89,7 +89,7 @@ provides:
     - { name: review_update, description: "Claim, release, resolve or dismiss a review item." }
     - { name: assignments, description: "List saved process assignments, or read one with assignment_id." }
     - { name: assignment_create, description: "Configure a new assignment with agents, parameter values, and schedule. Processes automatically attaches its coordination tools to executing agents before dispatch. Executors must also have any apps required by their steps attached and configured." }
-    - { name: assignment_update, description: "Revise a paused assignment. Processes automatically attaches its coordination tools to executing agents before dispatch. Executors must also have any apps required by their steps attached and configured." }
+    - { name: assignment_update, description: "Revise an assignment; an active one is edited live (no pause) and the change applies from its next run. Processes automatically attaches its coordination tools to executing agents before dispatch. Executors must also have any apps required by their steps attached and configured." }
     - { name: step_claim, description: Claim an assigned step and reuse its persistent run worker. }
     - { name: step_read, description: "Recover exact current instructions, one dependency result or artifact evidence by name." }
     - { name: step_evidence_save, description: "Save immutable detailed diagnostics separately from compact step handoffs." }
@@ -147,7 +147,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: processes/v0.32.0
+    ref: processes/v0.33.0
     entry: mcp/processes
   port: 8080
   health_check: /health

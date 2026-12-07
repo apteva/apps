@@ -65,13 +65,16 @@ change on an overview read.
   native to Processes.
 - Follow the latest procedure version, or pin an assignment to a selected version.
 
-Pause and confirm synchronization before editing an active assignment. Pausing
-or archiving the whole process stops future schedules for all assignments.
+An active assignment can be edited without pausing it. It stays active, keeps
+its next run time unless its schedule changes, and uses the change from its next
+run; runs already started keep their settings. The edit is refused if the
+assignment could not run with it. Pausing or archiving the whole process stops
+future schedules for all assignments.
 Already requested runs continue, including pending delivery retries. Individual
 assignment pause choices survive process pause/reactivation.
 
-Procedure edits currently require pausing the process and confirming schedule
-synchronization. Saving creates a new draft version. Assignments that follow
+Editing an active procedure applies live (see the skill guide). Saving a draft or
+paused procedure creates a new draft version. Assignments that follow
 latest advance to that version, while pinned assignments stay unchanged.
 Activate the process to resume enabled assignments. New required parameters
 must be configured before activation. Runs already created never change.

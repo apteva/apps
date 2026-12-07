@@ -271,16 +271,57 @@ func (a *App) saveAssignment(project, process, id string, expected int, c Assign
 		if x.Revision != expected {
 			return nil, errConflict
 		}
-		if x.Status == "archived" || x.SyncPending || (x.Status == "active" && p.Status == "active") || p.SyncPending {
-			return nil, errors.New("pause and synchronize the assignment before editing")
+		if x.Status == "archived" {
+			return nil, errors.New("archived assignments cannot be edited")
 		}
-		_, e = a.db.Exec(`UPDATE process_assignments SET revision=revision+1,body_json=?,next_run_at='',scheduled_version=0,last_schedule_note='',updated_at=? WHERE id=?`, jsonText(c), now, id)
+		if x.SyncPending || p.SyncPending {
+			return nil, errors.New("wait for the assignment to finish synchronizing before editing")
+		}
+		if x.Status == "active" && p.Status == "active" {
+			return a.saveLiveAssignment(p, x, c, now)
+		}
+		_, e = a.db.Exec(`UPDATE process_assignments SET revision=revision+1,body_json=?,next_run_at='',scheduled_version=0,last_schedule_note='',updated_at=? WHERE id=? AND revision=?`, jsonText(c), now, id, expected)
 	}
 	if e != nil {
 		return nil, e
 	}
 	x, e := a.assignment(project, process, id)
 	return &x, e
+}
+// saveLiveAssignment edits an active assignment in place: no pause. The change
+// must pass the same checks as activation. It applies from the next run; runs
+// already started keep the settings they started with. The next run time is
+// kept unless the schedule itself changed.
+func (a *App) saveLiveAssignment(p *Process, x Assignment, c AssignmentConfig, now string) (*Assignment, error) {
+	y := x
+	y.AssignmentConfig = c
+	if e := a.checkAssignment(p.ProjectID, y); e != nil {
+		return nil, fmt.Errorf("active assignment could not run with this change: %w; fix the change or pause the assignment first", e)
+	}
+	var result sql.Result
+	var e error
+	if jsonText(x.Schedule) == jsonText(c.Schedule) {
+		result, e = a.db.Exec(`UPDATE process_assignments SET revision=revision+1,body_json=?,scheduled_version=CASE WHEN next_run_at<>'' THEN ? ELSE scheduled_version END,updated_at=? WHERE id=? AND revision=? AND status='active' AND sync_pending=0`, jsonText(c), c.ProcedureVersion, now, x.ID, x.Revision)
+	} else {
+		result, e = a.db.Exec(`UPDATE process_assignments SET revision=revision+1,body_json=?,next_run_at='',scheduled_version=0,last_schedule_note='',updated_at=? WHERE id=? AND revision=? AND status='active' AND sync_pending=0`, jsonText(c), now, x.ID, x.Revision)
+	}
+	if e != nil {
+		return nil, e
+	}
+	if n, _ := result.RowsAffected(); n != 1 {
+		return nil, errConflict
+	}
+	saved, e := a.assignment(p.ProjectID, p.ID, x.ID)
+	if e != nil {
+		return nil, e
+	}
+	v, e := a.assigned(p, saved)
+	if e != nil {
+		return nil, e
+	}
+	_ = a.synchronize(v)
+	saved, e = a.assignment(p.ProjectID, p.ID, x.ID)
+	return &saved, e
 }
 func (a *App) assignmentStatus(project, process, id, status string) (*Assignment, error) {
 	p, e := a.get(project, process)

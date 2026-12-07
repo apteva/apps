@@ -693,3 +693,15 @@ test("multi-agent assignment lists every agent and who does each step", async ()
     "3ReviewreviewerOwner (default)",
   ]);
 });
+test("an active assignment on an active process can be edited without pausing", async () => {
+  await mount({}, { status: "active", assignments: [assignment] });
+  await click("Weekly review");
+  await click("Assignments");
+  const edit = [...document.querySelectorAll("button")].find(
+    (b) => b.textContent === "Edit assignment",
+  )!;
+  expect(edit.disabled).toBe(false);
+  await click("Edit assignment");
+  expect(document.querySelector("#assignment-agent")).not.toBeNull();
+  expect(document.body.textContent).toContain("edited live");
+});

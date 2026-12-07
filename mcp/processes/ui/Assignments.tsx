@@ -743,8 +743,9 @@ export default function Assignments({
                 </>
               )}
               <p className="small muted">
-                Pause an assignment before changing its settings. Other
-                assignments continue independently.
+                An active assignment is edited live: it stays active, keeps its
+                next run unless you change its schedule, and uses the change from
+                its next run. Other assignments continue independently.
               </p>
             </div>
           </div>
@@ -872,11 +873,7 @@ export default function Assignments({
                     {x.status === "active" ? "Pause" : "Activate"}
                   </button>
                   <button
-                    disabled={
-                      busy ||
-                      x.sync_pending ||
-                      (x.status === "active" && processStatus === "active")
-                    }
+                    disabled={busy || x.sync_pending || x.status === "archived"}
                     onClick={() => edit(x)}
                   >
                     Edit assignment

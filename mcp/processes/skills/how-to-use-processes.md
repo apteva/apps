@@ -83,6 +83,12 @@ a long procedure with `get` `view: outline` (block keys, step keys, sizes), then
 `remove`; never resend the whole `instructions` text for a one-rule change. Put
 each new rule in its own block with a clear key.
 
+Editing an active assignment does not need a pause either: `assignment_update`
+saves it live, the assignment stays active and keeps its next run time unless
+you change its schedule, and the change applies from its next run (runs already
+started keep their settings). It is refused if the assignment could not run with
+the change, the same checks as activation.
+
 Editing an active process does not need a pause: the new version applies live.
 The process stays active, schedules keep their next times, and assignments that
 follow the latest version use it from their next run. The edit is refused if an

@@ -2,6 +2,12 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Live edits of active assignments (0.33.0)
+
+`assignment_update` edits an active assignment in place, with no pause. It
+keeps its next run unless its schedule changes, and the change applies from the
+next run. See `docs-release-0.33.0.md`.
+
 ## Assignment instructions (0.32.0)
 
 Assignments have an optional `instructions` field (16 KB) that workers follow
