@@ -257,7 +257,7 @@ func (s *rtcMediaStats) drop(reason, direction string, sequence uint64, duration
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch reason {
-	case "webrtc_capture_timeline_reset", "webrtc_capture_source_age", "webrtc_capture_release_overflow", "webrtc_capture_release_recovery":
+	case "webrtc_capture_timeline_reset", "webrtc_capture_source_age", "webrtc_capture_release_overflow", "webrtc_capture_release_recovery", "webrtc_capture_release_backlog":
 		s.value.IngressDiscardedMS += int64(duration)
 	case "webrtc_rtp_rejected":
 		s.value.IngressRejectedPackets++
@@ -348,6 +348,7 @@ type rtcJitter struct {
 	baseTS     uint32
 	base       time.Time
 	last       uint32
+	lastSeq    uint16
 	played     bool
 	packets    []rtcPacket
 	arrival    time.Time
@@ -442,8 +443,24 @@ func (j *rtcJitter) push(p *rtp.Packet, now time.Time) bool {
 	return true
 }
 
+// When the head packet plays. A packet after a gap plays when the missing
+// audio was due: decoding it conceals the gap in its own slot. Waiting for the
+// packet's own slot left the carrier no audio for the missing slot, then two
+// frames at once, one of which stood behind the other for the rest of the call.
+// A missing packet arriving later still is rejected as already played, as it
+// was once its successor played.
+func (j *rtcJitter) headDue() time.Time {
+	q := j.packets[0]
+	missing := int(int16(q.packet.SequenceNumber-j.lastSeq)) - 1
+	span := int64(int32(q.packet.Timestamp - j.last))
+	if !j.played || missing <= 0 || missing > 16 || span <= 0 {
+		return q.due
+	}
+	return q.due.Add(-time.Duration(span*int64(missing)/int64(missing+1)) * time.Second / 48000)
+}
+
 func (j *rtcJitter) pop(now time.Time) *rtp.Packet {
-	for len(j.packets) > 0 && !j.packets[0].due.After(now) {
+	for len(j.packets) > 0 && !j.headDue().After(now) {
 		q := j.packets[0]
 		j.packets = j.packets[1:]
 		if now.Sub(q.due) > 320*time.Millisecond || (j.played && int32(q.packet.Timestamp-j.last) <= 0) {
@@ -458,6 +475,7 @@ func (j *rtcJitter) pop(now time.Time) *rtp.Packet {
 			continue
 		}
 		j.last = q.packet.Timestamp
+		j.lastSeq = q.packet.SequenceNumber
 		j.played = true
 		return q.packet
 	}
@@ -855,10 +873,10 @@ func receiveRTCAudio(remote *webrtc.TrackRemote, stats *rtcMediaStats, done <-ch
 		due = nil
 		var wake time.Time
 		if len(j.packets) > 0 {
-			wake = j.packets[0].due
+			wake = j.headDue()
 		}
-		if at := release.due(); release.count > 0 && (wake.IsZero() || at.Before(wake)) {
-			wake = at
+		if release.count > 0 && (wake.IsZero() || release.next.Before(wake)) {
+			wake = release.next
 		}
 		if !wake.IsZero() {
 			timer.Reset(max(time.Until(wake), time.Microsecond))

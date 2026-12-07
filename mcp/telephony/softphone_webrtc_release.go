@@ -8,6 +8,7 @@ import "time"
 type rtcReleaseFrame struct {
 	pcm    []int16
 	source time.Time
+	seen   time.Time // the first pop that found it queued
 }
 type rtcAudioRelease struct {
 	epoch         uint64
@@ -16,11 +17,25 @@ type rtcAudioRelease struct {
 	storage       [16][480]int16
 	head, count   int
 	next          time.Time
-	released      time.Time // the last release
 	tail          [120]int16
 	tailN         int
 	crossfade     bool
+	// Consecutive releases of a frame that waited at least half a frame.
+	standing int
+	pause    rtcPauseDetector
 }
+
+// Nothing else gives back time a frame spends waiting here: decode adds one
+// frame per 20 ms and the queue releases one, so the backlog a delivery stall
+// shorter than the 180 ms recovery leaves, or the lag behind a cadence that the
+// jitter reserve moved away from, stays as delay for the rest of the call. The
+// carrier pacer re-clocks every frame, so only a shorter stream lowers that
+// delay: once frames have kept waiting this long, drop one, in a pause first,
+// in speech only after longer and with the usual crossfade.
+const (
+	rtcReleaseBacklogPauseReleases  = 10 // 200 ms
+	rtcReleaseBacklogSpeechReleases = 25 // 500 ms
+)
 
 func (q *rtcAudioRelease) push(pcm []int16, at time.Time, stats *rtcMediaStats, direction string) {
 	for len(pcm) > 0 {
@@ -34,40 +49,23 @@ func (q *rtcAudioRelease) push(pcm []int16, at time.Time, stats *rtcMediaStats, 
 		}
 		slot := (q.head + q.count) % len(q.frames)
 		copy(q.storage[slot][:], pcm[:n])
-		q.frames[slot] = rtcReleaseFrame{q.storage[slot][:n], at}
+		q.frames[slot] = rtcReleaseFrame{pcm: q.storage[slot][:n], source: at}
 		q.count++
 		atomicMax(&stats.captureMaxQueue, int64(q.count*20))
 		pcm = pcm[n:]
 		at = at.Add(time.Duration(n) * time.Second / 24000)
 	}
 }
-
-// When pop can release the next frame. A lone frame may leave up to half a
-// frame early, and never less than half a frame after the previous release.
-// After a burst or a change in the jitter reserve, frames arrive just after a
-// cadence slot; without this the cadence only re-anchors after falling a whole
-// frame behind, and every frame waits almost 20 ms for the rest of the call.
-// A backlog keeps the full cadence, so bursts stay paced.
-func (q *rtcAudioRelease) due() time.Time {
-	if q.count != 1 || q.next.IsZero() {
-		return q.next
-	}
-	half := time.Duration(len(q.frames[q.head].pcm)) * time.Second / 24000 / 2
-	early := q.next.Add(-half)
-	if gap := q.released.Add(half); early.Before(gap) {
-		early = gap
-	}
-	if q.next.Before(early) {
-		return q.next
-	}
-	return early
-}
-
 func (q *rtcAudioRelease) pop(now time.Time, stats *rtcMediaStats, direction string) (rtcReleaseFrame, bool) {
-	if now.Before(q.due()) {
+	// The receive loop pops after every decode, so this is when a frame arrived.
+	for i := range q.count {
+		if f := &q.frames[(q.head+i)%len(q.frames)]; f.seen.IsZero() {
+			f.seen = now
+		}
+	}
+	if now.Before(q.next) {
 		return rtcReleaseFrame{}, false
 	}
-	early := now.Before(q.next)
 	// After a pause, a paced backlog can remain at the edge of the shared
 	// 250ms source budget forever. Leave room for the loopback and carrier pacer
 	// by catching up to the fresh end of a backlog. Never change source times;
@@ -95,12 +93,25 @@ func (q *rtcAudioRelease) pop(now time.Time, stats *rtcMediaStats, direction str
 			q.crossfade = true
 			continue
 		}
+		step := time.Duration(len(f.pcm)) * time.Second / 24000
+		quiet := q.pause.observe(f.pcm) || q.pause.active()
+		if now.Sub(f.seen) < step/2 {
+			q.standing = 0
+		} else if q.standing++; q.standing >= rtcReleaseBacklogSpeechReleases || quiet && q.standing >= rtcReleaseBacklogPauseReleases {
+			stats.drop("webrtc_capture_release_backlog", direction, 0, len(f.pcm)*1000/24000)
+			q.standing = 0
+			q.crossfade = true
+			if q.count > 0 {
+				continue // its successor takes this slot
+			}
+			// The next frame arrives after this slot: it restarts the cadence.
+			q.next = time.Time{}
+			return rtcReleaseFrame{}, false
+		}
 		// Keep absolute media cadence under ordinary timer lateness. Reset only
 		// after a full missed interval; a scheduler pause cannot trigger a
 		// catch-up burst, and sub-frame lateness cannot accumulate clock drift.
-		// An early lone frame re-anchors the cadence on itself.
-		step := time.Duration(len(f.pcm)) * time.Second / 24000
-		if early || q.next.IsZero() || now.Sub(q.next) >= step {
+		if q.next.IsZero() || now.Sub(q.next) >= step {
 			q.next = now.Add(step)
 		} else {
 			q.next = q.next.Add(step)
@@ -109,7 +120,6 @@ func (q *rtcAudioRelease) pop(now time.Time, stats *rtcMediaStats, direction str
 			applyPCMOverlapCrossfade(q.tail[:q.tailN], f.pcm, min(q.tailN, len(f.pcm)))
 		}
 		q.crossfade = false
-		q.released = now
 		q.tailN = min(len(q.tail), len(f.pcm))
 		copy(q.tail[:q.tailN], f.pcm[len(f.pcm)-q.tailN:])
 		return f, true
@@ -135,6 +145,7 @@ func (q *rtcAudioRelease) resetTimeline(stats *rtcMediaStats, direction string, 
 		q.count--
 	}
 	q.next = time.Time{}
+	q.standing = 0
 	q.crossfade = true
 	q.recoveryEpoch = epoch
 }
