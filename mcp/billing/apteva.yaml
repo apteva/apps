@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: billing
 display_name: Billing
-version: 0.16.0
+version: 0.17.0
 description: |
   Customers, invoices, and payments for Apteva agents and human teams.
   Billing issues local invoices. Stripe is an optional payment processor;
@@ -197,13 +197,13 @@ provides:
     # where it adds up every project the viewer can see.
     - name: revenue
       label: Revenue
-      description: Revenue this month and over the period, outstanding and overdue balances, and net revenue per month. Revenue is payments received net of refunds, one currency at a time. On All projects it adds up every project, with a project filter and revenue by project.
+      description: Revenue this month and over the period, outstanding and overdue balances, and net revenue per month. Revenue is payments received net of refunds, one currency at a time. On All projects it adds up every project, with a project filter and revenue by project. At quarter width it shows revenue this month, its change against last month and a small graph of the period.
       entry: /ui/BillingRevenueWidget.mjs
       slots: [dashboard.home]
       dashboard_scopes: [project, global]
       suggested: true
       visibility: project
-      supported_sizes: [half, full]
+      supported_sizes: [quarter, half, full]
       default_size: half
       refresh_topics: [payment.recorded, invoice.paid, invoice.refunded, invoice.finalized, invoice.voided, invoice.updated]
       settings_schema:
@@ -410,7 +410,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: billing/v0.16.0
+    ref: billing/v0.17.0
     entry: mcp/billing
   port: 8080
   health_check: /health
