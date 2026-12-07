@@ -197,6 +197,13 @@ func (a *App) renderLocalSpeech(ctx context.Context, appCtx *sdk.AppCtx, c local
 	return newPCMResampler(c.SampleRate, 24000).Process(bytesToPCM16(raw)), nil
 }
 func readLocalPromptAudio(path string) ([]int16, error) {
+	return readLocalAudio(path, 120, false)
+}
+
+// readLocalAudio decodes a WAV or MP3 file to 24 kHz mono PCM. Audio longer
+// than maxSeconds is an error, or is cut at maxSeconds when truncate is set
+// (looping queue music).
+func readLocalAudio(path string, maxSeconds int, truncate bool) ([]int16, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -208,27 +215,33 @@ func readLocalPromptAudio(path string) ([]int16, error) {
 		return nil, err
 	}
 	if string(magic[:]) == "RIFF" {
-		return readLocalPromptWAV(path)
+		return readLocalWAV(path, maxSeconds, truncate)
 	}
 	_, err = f.Seek(0, io.SeekStart)
 	if err != nil {
 		return nil, err
 	}
-	return decodeLocalMP3(f)
+	return decodeMP3(f, maxSeconds, truncate)
 }
 func decodeLocalMP3(source io.Reader) ([]int16, error) {
+	return decodeMP3(source, 120, false)
+}
+func decodeMP3(source io.Reader, maxSeconds int, truncate bool) ([]int16, error) {
 	decoder, err := mp3.NewDecoder(source)
 	if err != nil {
 		return nil, fmt.Errorf("prompt must be PCM WAV or MP3: %w", err)
 	}
 	rate := decoder.SampleRate()
-	limit := rate * 4 * 120
+	limit := rate * 4 * maxSeconds
 	raw, err := io.ReadAll(io.LimitReader(decoder, int64(limit+1)))
 	if err != nil {
 		return nil, err
 	}
 	if len(raw) > limit {
-		return nil, errors.New("prompt exceeds 120 seconds")
+		if !truncate {
+			return nil, fmt.Errorf("prompt exceeds %d seconds", maxSeconds)
+		}
+		raw = raw[:limit]
 	}
 	if len(raw) == 0 || len(raw)%4 != 0 {
 		return nil, errors.New("invalid MP3 audio")
@@ -241,6 +254,9 @@ func decodeLocalMP3(source io.Reader) ([]int16, error) {
 	return newPCMResampler(rate, 24000).Process(mono), nil
 }
 func readLocalPromptWAV(path string) ([]int16, error) {
+	return readLocalWAV(path, 120, false)
+}
+func readLocalWAV(path string, maxSeconds int, truncate bool) ([]int16, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -250,7 +266,11 @@ func readLocalPromptWAV(path string) ([]int16, error) {
 	if err != nil {
 		return nil, err
 	}
-	if info.SampleRate < 8000 || info.SampleRate > 48000 || info.DataSize > int64(info.SampleRate*info.Channels*2*120) {
+	limit := int64(info.SampleRate * info.Channels * 2 * maxSeconds)
+	if truncate && info.DataSize > limit {
+		info.DataSize = limit
+	}
+	if info.SampleRate < 8000 || info.SampleRate > 48000 || info.DataSize > limit {
 		return nil, errors.New("prompt WAV exceeds supported rate/duration")
 	}
 	if _, err = f.Seek(info.DataOffset, io.SeekStart); err != nil {
@@ -278,6 +298,10 @@ type sipLocalRuntime struct {
 	digits chan string
 	plans  map[string]bool
 	config localMediaSettings
+	// queue is the queue whose waiting audio the running local task plays;
+	// queueGreeted is the queue entry whose entry message already played.
+	queue        string
+	queueGreeted string
 }
 
 func (s *sipSession) stopLocalMedia() error {
@@ -303,6 +327,13 @@ func (a *App) executeSIPRoutingPlan(ctx *sdk.AppCtx, row *callRow, plan *inbound
 	s := g.sessionByCall(row.ID)
 	if s == nil || s.ended.Load() {
 		return errAnswerCallEnded
+	}
+	if plan.QueueID != "" {
+		// Waiting in a queue and the offers it makes share one player.
+		return a.ensureSIPQueuePlayer(ctx, g, s, row, plan)
+	}
+	if err := s.stopQueuePlayer(); err != nil {
+		return err
 	}
 	s.local.mu.Lock()
 	if s.local.plans == nil {

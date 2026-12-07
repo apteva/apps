@@ -57,17 +57,18 @@ type decisionRecord struct {
 	NotBefore       string          `json:"not_before,omitempty"`
 	DispatchDelayMS int64           `json:"dispatch_delay_ms"`
 	DurationMS      int64           `json:"duration_ms"`
+	QueueID         string          `json:"queue_id,omitempty"`
 
 	responseReceivedAt time.Time
 	callLockAcquiredAt time.Time
 }
 
-const decisionColumns = `id,call_id,project_id,flow_version_id,node_id,status,request_json,result_json,reason,created_at,deadline_at,completed_at,applied,plan_json,started_at,not_before`
+const decisionColumns = `id,call_id,project_id,flow_version_id,node_id,status,request_json,result_json,reason,created_at,deadline_at,completed_at,applied,plan_json,started_at,not_before,queue_id`
 
 func scanDecision(s interface{ Scan(...any) error }) (decisionRecord, error) {
 	var d decisionRecord
 	var req, res string
-	err := s.Scan(&d.ID, &d.CallID, &d.ProjectID, &d.VersionID, &d.NodeID, &d.Status, &req, &res, &d.Reason, &d.CreatedAt, &d.DeadlineAt, &d.CompletedAt, &d.Applied, &d.PlanJSON, &d.StartedAt, &d.NotBefore)
+	err := s.Scan(&d.ID, &d.CallID, &d.ProjectID, &d.VersionID, &d.NodeID, &d.Status, &req, &res, &d.Reason, &d.CreatedAt, &d.DeadlineAt, &d.CompletedAt, &d.Applied, &d.PlanJSON, &d.StartedAt, &d.NotBefore, &d.QueueID)
 	d.Request = json.RawMessage(req)
 	d.Result = json.RawMessage(res)
 	if start, e := time.Parse(time.RFC3339Nano, d.CreatedAt); e == nil {
@@ -113,7 +114,7 @@ func parseDecisionConfig(n routingNode) (decisionConfig, error) {
 	return c, nil
 }
 func decisionTargetAllowed(n routingNode, id string) bool {
-	c, e := parseDecisionConfig(n)
+	c, e := nodeDecisionConfig(n)
 	if e != nil {
 		return false
 	}
@@ -127,7 +128,7 @@ func decisionTargetAllowed(n routingNode, id string) bool {
 func decisionNode(ex routingExecutionContext, id string) (routingNode, error) {
 	id, _ = decisionRuntimeNode(id)
 	for _, n := range ex.Definition.Nodes {
-		if n.ID == id && n.Type == "decision" {
+		if n.ID == id && (n.Type == "decision" || n.Type == "queue") {
 			return n, nil
 		}
 	}
@@ -165,6 +166,19 @@ func decisionCallExpiryTx(tx *sql.Tx, callID string, plan *inboundRoutingPlan, n
 	node, err := decisionNode(ex, plan.NodeID)
 	if err != nil {
 		return time.Time{}, err
+	}
+	if node.Type == "queue" {
+		// A queued caller stays until their queue deadline, plus a margin
+		// for the timeout branch's durable transition.
+		var deadline string
+		if err := tx.QueryRow(`SELECT deadline_at FROM call_queue_entries WHERE call_id=? AND status IN ('waiting','offering')`, callID).Scan(&deadline); err != nil && err != sql.ErrNoRows {
+			return time.Time{}, err
+		}
+		expires := now.Add(30 * time.Second)
+		if at, err := time.Parse(time.RFC3339Nano, deadline); err == nil && at.Add(30*time.Second).After(expires) {
+			expires = at.Add(30 * time.Second)
+		}
+		return expires, nil
 	}
 	cfg, err := parseDecisionConfig(node)
 	if err != nil {
@@ -205,6 +219,9 @@ func (a *App) nextDecisionPlan(row *callRow, d decisionRecord, delay time.Durati
 	n, err := decisionNode(ex, d.NodeID)
 	if err != nil {
 		return nil, false, err
+	}
+	if n.Type == "queue" {
+		return a.queueNextPlan(row, d, ex, n, delay)
 	}
 	cfg, err := parseDecisionConfig(n)
 	if err != nil {
@@ -252,7 +269,7 @@ func (a *App) decisionSettings(d decisionRecord) (decisionConfig, error) {
 	if err != nil {
 		return decisionConfig{}, err
 	}
-	return parseDecisionConfig(n)
+	return nodeDecisionConfig(n)
 }
 
 func (a *App) finalDecisionPlan(row *callRow, d decisionRecord, resolution string, callbackOnAI bool) (*inboundRoutingPlan, error) {
@@ -289,7 +306,7 @@ func (a *App) priorFunctionFailures(callID, base, currentID string) (int, error)
 }
 
 func enqueueDecisionTx(tx *sql.Tx, callID, project string, plan *inboundRoutingPlan) error {
-	if plan == nil || plan.TerminalType != "decision" {
+	if plan == nil || (plan.TerminalType != "decision" && plan.TerminalType != "queue") {
 		return nil
 	}
 	var ex routingExecutionContext
@@ -300,16 +317,33 @@ func enqueueDecisionTx(tx *sql.Tx, callID, project string, plan *inboundRoutingP
 	if e != nil {
 		return e
 	}
-	cfg, e := parseDecisionConfig(n)
+	cfg, e := nodeDecisionConfig(n)
 	if e != nil {
 		return e
+	}
+	// A queued round waits for its turn: its deadline is the caller's queue
+	// deadline until dispatch gives it the function's own deadline.
+	queueID, queueDeadline := "", ""
+	if n.Type == "queue" {
+		q, _, _ := parseQueueNode(n)
+		queueID = q.QueueID
+		if e = tx.QueryRow(`SELECT deadline_at FROM call_queue_entries WHERE call_id=? AND status IN ('waiting','offering')`, callID).Scan(&queueDeadline); e == sql.ErrNoRows {
+			return nil // a replay for a caller who already left the queue
+		} else if e != nil {
+			return e
+		}
+	}
+	decisionOrder, offerOrder := ` ORDER BY created_at,id`, ` ORDER BY offered_at,id`
+	if queueID != "" {
+		// A long wait makes many rounds; send the recent ones.
+		decisionOrder, offerOrder = ` ORDER BY created_at DESC,id DESC LIMIT 20`, ` ORDER BY offered_at DESC,id DESC LIMIT 20`
 	}
 	var from, to string
 	if e = tx.QueryRow(`SELECT from_number,to_number FROM calls WHERE id=? AND project_id=?`, callID, project).Scan(&from, &to); e != nil {
 		return e
 	}
 	previous := []map[string]any{}
-	rows, e := tx.Query(`SELECT id,status,result_json,reason FROM routing_decisions WHERE call_id=? ORDER BY created_at,id`, callID)
+	rows, e := tx.Query(`SELECT id,status,result_json,reason FROM routing_decisions WHERE call_id=?`+decisionOrder, callID)
 	if e != nil {
 		return e
 	}
@@ -327,7 +361,7 @@ func enqueueDecisionTx(tx *sql.Tx, callID, project string, plan *inboundRoutingP
 		return e
 	}
 	outcomes := []map[string]any{}
-	rows, e = tx.Query(`SELECT id,destination_id,status,offered_at,expires_at,acknowledged_at FROM call_offers WHERE call_id=? AND status<>'queued' ORDER BY offered_at,id`, callID)
+	rows, e = tx.Query(`SELECT id,destination_id,status,offered_at,expires_at,acknowledged_at FROM call_offers WHERE call_id=? AND status<>'queued'`+offerOrder, callID)
 	if e != nil {
 		return e
 	}
@@ -343,6 +377,14 @@ func enqueueDecisionTx(tx *sql.Tx, callID, project string, plan *inboundRoutingP
 	rows.Close()
 	if e != nil {
 		return e
+	}
+	if queueID != "" {
+		for i, j := 0, len(previous)-1; i < j; i, j = i+1, j-1 {
+			previous[i], previous[j] = previous[j], previous[i]
+		}
+		for i, j := 0, len(outcomes)-1; i < j; i, j = i+1, j-1 {
+			outcomes[i], outcomes[j] = outcomes[j], outcomes[i]
+		}
 	}
 	now := time.Now()
 	readyAt := now
@@ -367,14 +409,23 @@ func enqueueDecisionTx(tx *sql.Tx, callID, project string, plan *inboundRoutingP
 	if totalDeadline < deadline {
 		deadline = totalDeadline
 	}
+	attempt := len(previous) + 1
+	if queueID != "" {
+		deadline, totalDeadline = queueDeadline, queueDeadline
+		if e = tx.QueryRow(`SELECT COUNT(*)+1 FROM routing_decisions WHERE call_id=?`, callID).Scan(&attempt); e != nil {
+			return e
+		}
+	}
 	id := "decision_" + callID + "_" + plan.NodeID
-	request, _ := json.Marshal(map[string]any{"schema_version": 2, "decision_id": id, "attempt": len(previous) + 1, "node_attempt": nodeAttempt, "project_id": project, "call_id": callID, "flow_version_id": plan.VersionID, "node_id": base, "caller": from, "called": to, "digits": ex.Digits, "variables": cfg.Variables, "previous_decisions": previous, "previous_offers": outcomes, "deadline_at": deadline, "total_deadline_at": totalDeadline})
-	res, e := tx.Exec(`INSERT OR IGNORE INTO routing_decisions(id,call_id,project_id,flow_version_id,node_id,request_json,created_at,deadline_at,not_before) VALUES(?,?,?,?,?,?,?,?,?)`, id, callID, project, plan.VersionID, plan.NodeID, string(request), ringTime(now), deadline, plan.DecisionNotBefore)
+	request, _ := json.Marshal(map[string]any{"schema_version": 2, "decision_id": id, "attempt": attempt, "node_attempt": nodeAttempt, "project_id": project, "call_id": callID, "flow_version_id": plan.VersionID, "node_id": base, "caller": from, "called": to, "digits": ex.Digits, "variables": cfg.Variables, "previous_decisions": previous, "previous_offers": outcomes, "deadline_at": deadline, "total_deadline_at": totalDeadline})
+	res, e := tx.Exec(`INSERT OR IGNORE INTO routing_decisions(id,call_id,project_id,flow_version_id,node_id,request_json,created_at,deadline_at,not_before,queue_id) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, callID, project, plan.VersionID, plan.NodeID, string(request), ringTime(now), deadline, plan.DecisionNotBefore, queueID)
 	if e != nil {
 		return e
 	}
 	count, e := res.RowsAffected()
-	if e != nil || count == 0 {
+	if e != nil || count == 0 || queueID != "" {
+		// Queued rounds are not announced one by one; the queue publishes
+		// its own entered, offered, connected and left events.
 		return e
 	}
 	return decisionEventTx(tx, id, "requested", id, "", ringTime(now), nil)
@@ -406,13 +457,22 @@ func (a *App) decisionPlan(row *callRow, d decisionRecord, response decisionResp
 	if e != nil {
 		return nil, destinationCapacity{}, e
 	}
-	cfg, e := parseDecisionConfig(n)
+	cfg, e := nodeDecisionConfig(n)
 	if e != nil {
 		return nil, destinationCapacity{}, e
 	}
 	if response.Action != "offer" {
-		p, e := a.resolveRoutingDefinition(&ex.Route, row.FromNumber, ex.Digits, &routingFlowVersionRow{ID: d.VersionID, FlowID: row.RoutingFlowID}, ex.Definition, n.Branches["fallback"])
+		p, e := a.resolveRoutingDefinitionFor(row.ID, &ex.Route, row.FromNumber, ex.Digits, &routingFlowVersionRow{ID: d.VersionID, FlowID: row.RoutingFlowID}, ex.Definition, decisionFallbackNode(n))
 		return p, destinationCapacity{}, e
+	}
+	queueID := ""
+	if n.Type == "queue" {
+		q, _, _ := parseQueueNode(n)
+		queueID = q.QueueID
+		if q.Selection == "ring_group" {
+			p, e := a.queueRingGroupPlan(row, d, ex, raw, q)
+			return p, destinationCapacity{}, e
+		}
 	}
 	if !decisionTargetAllowed(n, response.DestinationID) {
 		return nil, destinationCapacity{}, errors.New("destination_not_allowed")
@@ -457,14 +517,14 @@ func (a *App) decisionPlan(row *callRow, d decisionRecord, response decisionResp
 	if timeout < 5 || timeout > cfg.RingTimeout {
 		return nil, cap, errors.New("invalid_ring_timeout")
 	}
-	overflow := n.Branches["fallback"]
+	overflow := decisionFallbackNode(n)
 	if cfg.MaxAttempts > 1 {
 		overflow = d.NodeID
 	}
-	p := &inboundRoutingPlan{FlowID: row.RoutingFlowID, VersionID: d.VersionID, NodeID: d.NodeID, TerminalType: "ring_group", RingGroupID: d.ID, AnswerMode: answerModeHumanBrowser, TimeoutSec: timeout, HoldPrompt: ex.Route.HoldPrompt, ContextJSON: raw, OverflowNodeID: overflow, GroupDestinations: map[string]routingDestinationRow{dest.ID: dest}}
+	p := &inboundRoutingPlan{FlowID: row.RoutingFlowID, VersionID: d.VersionID, NodeID: d.NodeID, TerminalType: "ring_group", RingGroupID: d.ID, AnswerMode: answerModeHumanBrowser, TimeoutSec: timeout, HoldPrompt: ex.Route.HoldPrompt, ContextJSON: raw, OverflowNodeID: overflow, GroupDestinations: map[string]routingDestinationRow{dest.ID: dest}, QueueID: queueID}
 	p.Group = &ringGroupRow{ID: d.ID, ProjectID: row.ProjectID, Name: "Decision offer", Strategy: "simultaneous", TimeoutSec: timeout, Enabled: true, Members: []ringGroupMemberRow{{DestinationID: dest.ID, TimeoutSec: timeout, Enabled: true}}}
 	base, _ := decisionRuntimeNode(d.NodeID)
-	p.Trace = []routingTraceStep{{NodeID: base, NodeType: "decision", Outcome: "accepted"}}
+	p.Trace = []routingTraceStep{{NodeID: base, NodeType: n.Type, Outcome: "accepted"}}
 	return p, cap, nil
 }
 
@@ -506,12 +566,31 @@ func (a *App) runDecisionTick(workerCtx context.Context, ctx *sdk.AppCtx) error 
 			expired = append(expired, d)
 			continue
 		}
+		if d.QueueID != "" {
+			continue // queued rounds start oldest caller first, below
+		}
 		row, err := a.db().findCall(d.CallID)
 		if err != nil {
 			return err
 		}
 		if row == nil || row.Status != "pending" {
 			expired = append(expired, d)
+			continue
+		}
+		if err := a.dispatchDecision(workerCtx, ctx, d); err != nil {
+			return err
+		}
+	}
+	queued, err := a.queueDispatchOrder(workerCtx, project, time.Now())
+	if err != nil {
+		return err
+	}
+	for _, d := range queued {
+		row, err := a.db().findCall(d.CallID)
+		if err != nil {
+			return err
+		}
+		if row == nil || row.Status != "pending" {
 			continue
 		}
 		if err := a.dispatchDecision(workerCtx, ctx, d); err != nil {
@@ -570,7 +649,16 @@ func (a *App) dispatchDecision(workerCtx context.Context, ctx *sdk.AppCtx, d dec
 		return runtimeErr
 	}
 	d.StartedAt = ringTime(time.Now())
-	res, err := ctx.AppDB().Exec(`UPDATE routing_decisions SET status='running',started_at=? WHERE id=? AND status='pending' AND deadline_at>?`, d.StartedAt, d.ID, d.StartedAt)
+	if d.QueueID != "" {
+		request, deadline, err := a.queueDecisionRequest(d)
+		if err != nil {
+			runtimeDone()
+			<-decisionSlots
+			return nil // the caller left the queue; the round expires
+		}
+		d.Request, d.DeadlineAt = request, deadline
+	}
+	res, err := ctx.AppDB().Exec(`UPDATE routing_decisions SET status='running',started_at=?,request_json=?,deadline_at=? WHERE id=? AND status='pending' AND deadline_at>?`, d.StartedAt, string(d.Request), d.DeadlineAt, d.ID, d.StartedAt)
 	if err != nil {
 		runtimeDone()
 		<-decisionSlots
@@ -615,9 +703,15 @@ func (a *App) invokeDecision(rpcCtx context.Context, ctx *sdk.AppCtx, d decision
 	if e != nil {
 		return decisionResponse{}, "context_unavailable", time.Time{}
 	}
-	cfg, e := parseDecisionConfig(n)
+	cfg, e := nodeDecisionConfig(n)
 	if e != nil {
 		return decisionResponse{}, "invalid_config", time.Time{}
+	}
+	if n.Type == "queue" {
+		if q, _, _ := parseQueueNode(n); q.Selection == "ring_group" {
+			response, reason := a.localQueueRingDecision(d, ex, q)
+			return response, reason, time.Now()
+		}
 	}
 	var out struct {
 		Status   string `json:"status"`
@@ -706,22 +800,31 @@ func (a *App) completeDecisionLocked(d decisionRecord, response decisionResponse
 		if err != nil {
 			return err
 		}
+		// A queued caller retries an unusable offer after a pause rather
+		// than at once: the policy may keep naming a busy adviser.
+		retryNow := time.Duration(0)
+		if d.QueueID != "" {
+			retryNow = time.Duration(cfg.RetryDelaySec) * time.Second
+		}
 		switch status {
 		case "accepted":
 			plan, cap, e = a.decisionPlan(row, d, response)
 			if e != nil {
 				reason, status = e.Error(), "rejected"
 				var continued bool
-				plan, continued, e = a.nextDecisionPlan(row, d, 0)
-				if e == nil && !continued {
+				plan, continued, e = a.nextDecisionPlan(row, d, retryNow)
+				if e == nil && !continued && plan.RoutingResolution != "queue_timeout" {
 					plan.RoutingResolution = "routing_error"
 				}
 			}
 		case "waiting":
 			var continued bool
 			plan, continued, e = a.nextDecisionPlan(row, d, time.Duration(response.RetryAfterSec)*time.Second)
-			if !continued {
+			if e == nil && !continued {
 				status, reason = "exhausted", "routing_budget_exhausted"
+				if plan.RoutingResolution == "queue_timeout" {
+					reason = "queue_timeout"
+				}
 			}
 		case "exhausted":
 			plan, e = a.finalDecisionPlan(row, d, "routing_exhausted", cfg.CallbackOnAI)
@@ -736,7 +839,7 @@ func (a *App) completeDecisionLocked(d decisionRecord, response decisionResponse
 			if (reason == "function_failed" || reason == "timed_out") && prior < cfg.FunctionRetries {
 				var continued bool
 				plan, continued, e = a.nextDecisionPlan(row, d, time.Duration(cfg.RetryDelaySec)*time.Second)
-				if e == nil && !continued {
+				if e == nil && !continued && plan.RoutingResolution != "queue_timeout" {
 					plan.RoutingResolution = "routing_error"
 				}
 			} else {
@@ -770,7 +873,7 @@ func (a *App) completeDecisionLocked(d decisionRecord, response decisionResponse
 		reason = "call_progressed"
 		plan = nil
 	}
-	if status == "accepted" {
+	if status == "accepted" && response.DestinationID != "" {
 		if !time.Now().Before(deadline) {
 			tx.Rollback()
 			return a.rejectDecision(d, response, "timed_out")
@@ -812,16 +915,20 @@ func (a *App) rejectDecision(d decisionRecord, response decisionResponse, reason
 	if e != nil {
 		return e
 	}
+	retryNow := time.Duration(0)
+	if d.QueueID != "" {
+		retryNow = time.Duration(cfg.RetryDelaySec) * time.Second
+	}
 	if reason == "timed_out" && prior < cfg.FunctionRetries {
 		var continued bool
 		plan, continued, e = a.nextDecisionPlan(row, d, time.Duration(cfg.RetryDelaySec)*time.Second)
-		if e == nil && !continued {
+		if e == nil && !continued && plan.RoutingResolution != "queue_timeout" {
 			plan.RoutingResolution = "routing_error"
 		}
 	} else if cfg.MaxAttempts > 1 && reason != "timed_out" {
 		var continued bool
-		plan, continued, e = a.nextDecisionPlan(row, d, 0)
-		if e == nil && !continued {
+		plan, continued, e = a.nextDecisionPlan(row, d, retryNow)
+		if e == nil && !continued && plan.RoutingResolution != "queue_timeout" {
 			plan.RoutingResolution = "routing_error"
 		}
 	} else {
@@ -867,8 +974,10 @@ func (a *App) finishDecisionTx(tx *sql.Tx, d decisionRecord, response decisionRe
 	if _, e := tx.Exec(`UPDATE routing_decisions SET status=?,result_json=?,reason=?,completed_at=?,plan_json=?,applied=? WHERE id=?`, status, string(result), reason, now, string(raw), status == "canceled", d.ID); e != nil {
 		return e
 	}
-	if e := decisionEventTx(tx, d.ID, status, d.ID, "", now, nil); e != nil {
-		return e
+	if d.QueueID == "" || (status != "waiting" && status != "canceled") {
+		if e := decisionEventTx(tx, d.ID, status, d.ID, "", now, nil); e != nil {
+			return e
+		}
 	}
 	if plan != nil {
 		if e := writeRoutingProgressTx(tx, d.CallID, d.ProjectID, plan); e != nil {
@@ -927,6 +1036,11 @@ func (a *App) deliverDecision(ctx *sdk.AppCtx, d decisionRecord) error {
 	} else if row != nil && row.Status == "answering" {
 		return errAnswerPreparationInProgress
 	} else if row != nil && row.Status == "pending" && node == p.NodeID {
+		if p.QueueID == "" {
+			if e = a.leaveCarrierQueueAudio(ctx, row); e != nil {
+				return e
+			}
+		}
 		if a.callUsesDirectSIP(row) {
 			e = a.executeSIPRoutingPlan(ctx, row, &p)
 		} else if p.TerminalType == "hangup" || p.TerminalType == "reject" {

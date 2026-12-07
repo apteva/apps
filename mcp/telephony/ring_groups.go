@@ -278,6 +278,9 @@ func claimRingOfferTx(tx *sql.Tx, callID, project, destinationID, kind string, a
 	if _, err = tx.Exec(`UPDATE call_route_executions SET selected_destination_id=?,status='claimed' WHERE call_id=?`, o.DestinationID, callID); err != nil {
 		return true, false, err
 	}
+	if err = markQueueConnectedTx(tx, callID, o.DestinationID); err != nil {
+		return true, false, err
+	}
 	return true, true, nil
 }
 
@@ -379,6 +382,9 @@ func releaseRingClaimTx(tx *sql.Tx, callID string) error {
 		return err
 	}
 	if _, err = tx.Exec(`UPDATE call_route_executions SET status='ringing',selected_destination_id='' WHERE call_id=?`, callID); err != nil {
+		return err
+	}
+	if err = reopenQueueClaimTx(tx, callID); err != nil {
 		return err
 	}
 	return advanceRingRunTx(tx, runID, time.Now())
@@ -602,7 +608,7 @@ func (a *App) finishRingRun(ctx *sdk.AppCtx, runID, callID, overflow string) err
 		}
 		plan, _, err = a.nextDecisionPlan(row, d, 0)
 	} else {
-		plan, err = a.resolveRoutingDefinition(&execution.Route, row.FromNumber, execution.Digits, &routingFlowVersionRow{ID: row.RoutingFlowVersionID, FlowID: row.RoutingFlowID}, execution.Definition, overflow)
+		plan, err = a.resolveRoutingDefinitionFor(callID, &execution.Route, row.FromNumber, execution.Digits, &routingFlowVersionRow{ID: row.RoutingFlowVersionID, FlowID: row.RoutingFlowID}, execution.Definition, overflow)
 	}
 	if err != nil {
 		return err
@@ -628,6 +634,11 @@ func (a *App) finishRingRun(ctx *sdk.AppCtx, runID, callID, overflow string) err
 	// SIP executes the same pinned plan locally.
 	if a.callUsesDirectSIP(row) {
 		return a.executeSIPRoutingPlan(ctx, row, plan)
+	}
+	if plan.QueueID == "" {
+		if err = a.leaveCarrierQueueAudio(ctx, row); err != nil {
+			return err
+		}
 	}
 	// XML providers pick up the new pinned node on their next wait callback.
 	if plan.TerminalType == "hangup" || plan.TerminalType == "reject" {

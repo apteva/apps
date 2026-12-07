@@ -203,6 +203,11 @@ provides:
     - { name: telephony_audio_incident, description: "Read-only report of browser audio drops across a project in a time window: what stopped first on each call, when it reconnected, which calls stayed healthy, alerts and network checks. Args: from?, to? (RFC 3339, at most 6 hours; default the last 15 minutes)." }
     - { name: telephony_call_get, description: "Get one project call, including its current verified softphone owner when present." }
     - { name: telephony_decisions_list, description: "Reconcile routing decisions and fallback reasons for a call." }
+    - { name: telephony_queues_save, description: "Create or update a call queue shared by flows: messages, music, waiting limits." }
+    - { name: telephony_queues_list, description: "List call queues with the callers waiting now." }
+    - { name: telephony_queues_status, description: "List the callers waiting in a queue, in service order." }
+    - { name: telephony_queues_stats, description: "Read queue statistics: answered, abandoned, timed out, waits and service level." }
+    - { name: telephony_queue_wake, description: "Tell the queues an adviser may be free so the longest-waiting caller is routed now. Args: queue_id?, destination_id?, reason?." }
     - { name: telephony_call_events_list, description: "List durable lifecycle events for one call." }
     - { name: telephony_recording_settings_get, description: "Get the project's recording and durable-storage policy." }
     - { name: telephony_recording_settings_set, description: "Set recording policy for future calls. Args: default_mode?, channels?, storage_mode?, storage_format?, retention_days?, max_file_bytes?." }
@@ -245,6 +250,32 @@ provides:
     - { name: telephony.routing.exhausted, description: "Durable correlated routing outcome: exhausted.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.waiting, description: "Durable correlated routing outcome: waiting.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.canceled, description: "Durable correlated routing outcome: canceled.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
+    - name: telephony.queue.entered
+      description: A caller joined a call queue.
+      payload: &queue_event_payload
+        schema_version: integer
+        event_id: string
+        revision: integer
+        topic: string
+        occurred_at: string
+        project_id: string
+        call_id: string
+        queue_id: string
+        entry_id: string
+        node_id: string
+        status: string
+        reason: string
+        priority: integer
+        entered_at: string
+        deadline_at: string
+        waited_seconds: integer
+        offers: integer
+        destination_id: string
+        caller: string
+        called: string
+    - { name: telephony.queue.offered, description: "A queue offered its caller to one or more advisers.", payload: *queue_event_payload }
+    - { name: telephony.queue.connected, description: "An adviser took a queued caller.", payload: *queue_event_payload }
+    - { name: telephony.queue.left, description: "A caller left a queue without an adviser: timed out, callback, full, abandoned or moved on.", payload: *queue_event_payload }
     - { name: telephony.routing.offer.offered, description: "Durable correlated routing outcome: offer.offered.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.offer.declined, description: "Durable correlated routing outcome: offer.declined.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.offer.acknowledged, description: "Durable correlated routing outcome: offer.acknowledged.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
@@ -786,6 +817,7 @@ func (a *App) Workers() []sdk.Worker {
 		{Name: "carrier-activations", Schedule: "@every 1s", Run: a.runCarrierActivations},
 		{Name: "ai-handoffs", Schedule: "@every 1s", Run: a.runAIHandoffs},
 		{Name: "call-transfers", Schedule: "@every 1s", Run: a.runCallTransfers},
+		{Name: "call-queues", Schedule: "@every 5s", Run: a.runQueueSweep},
 		{Name: "routing-reconciliation", Schedule: "@every 30s", Run: a.runRoutingReconciliation},
 		{Workload: "maintenance", Name: "historical-housekeeping", Schedule: "@every 1m", Run: a.runHousekeeping},
 		{
@@ -1145,6 +1177,11 @@ func (a *App) MCPTools() []sdk.Tool {
 			HandlerCtx: a.toolLiveOccupancy,
 		},
 		{Name: "telephony_decisions_list", Description: "List project-scoped routing decision requests, results, deadlines and fallback reasons for a call.", InputSchema: schemaObject(map[string]any{"call_id": map[string]any{"type": "string"}}, []string{"call_id"}), HandlerCtx: a.toolDecisionsList},
+		{Name: "telephony_queues_save", Description: "Create or update a call queue, a project resource that flows from several numbers and IVR branches can share. Args: id? (omit to create), name, enabled?, settings {entry_message {text|storage_file_id}, music {storage_file_id|url|off; empty uses the project hold music}, periodic_message {every_seconds 15..600, text|storage_file_id, announce_position, position_text with {position}}, max_wait_seconds 10..1800 (default 300), max_callers 1..500 (default 50), voice, language}. Callers already waiting keep the settings they joined with; a disabled queue takes no new callers.", InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"}, "enabled": map[string]any{"type": "boolean"}, "settings": map[string]any{"type": "object"}}, nil), HandlerCtx: a.toolQueuesSave},
+		{Name: "telephony_queues_list", Description: "List call queues with their settings, the callers waiting now and the longest current wait.", InputSchema: schemaObject(map[string]any{}, nil), HandlerCtx: a.toolQueuesList},
+		{Name: "telephony_queues_status", Description: "List the callers waiting in one queue, or in every queue, in service order: position, priority, wait time, offers made and the adviser being offered.", InputSchema: schemaObject(map[string]any{"queue_id": map[string]any{"type": "string"}}, nil), HandlerCtx: a.toolQueuesStatus},
+		{Name: "telephony_queues_stats", Description: "Queue statistics for a window (RFC 3339 from/to, default the last 24 hours, at most 93 days): callers entered, connected, abandoned, timed out, callback, full, average and longest waits, answer rate and 30-second service level.", InputSchema: schemaObject(map[string]any{"queue_id": map[string]any{"type": "string"}, "from": map[string]any{"type": "string"}, "to": map[string]any{"type": "string"}}, nil), HandlerCtx: a.toolQueuesStats},
+		{Name: "telephony_queue_wake", Description: "Tell the queues an adviser may be free, for example after a CRM status change, so the longest-waiting caller is routed now instead of at the next retry. Args: queue_id? (default every queue of the project), destination_id? (the freed adviser, passed to the routing function), reason?.", InputSchema: schemaObject(map[string]any{"queue_id": map[string]any{"type": "string"}, "destination_id": map[string]any{"type": "string"}, "reason": map[string]any{"type": "string"}}, nil), HandlerCtx: a.toolQueueWake},
 		{
 			Name:        "telephony_audio_incident",
 			Description: "Read-only report of browser audio drops across a project in a time window: what stopped first on each call (audio, signaling, both or neither), when it reconnected, which active calls stayed healthy, alerts and network checks. Args: from?, to? (RFC 3339, at most 6 hours; default the last 15 minutes).",
@@ -2854,6 +2891,9 @@ func (a *App) answerInboundCarrierCall(ctx *sdk.AppCtx, row *callRow, requests .
 		// the already-answered leg; issuing answer_call twice is rejected by the
 		// carrier and leaves the browser stuck in "answering".
 		if carrierAnswerObserved(row) {
+			if err := a.stopTelnyxQueueAudio(ctx, row); err != nil {
+				return err
+			}
 			return a.startTelnyxStream(ctx, row, requests...)
 		}
 		input := map[string]any{
@@ -3691,7 +3731,12 @@ func (a *App) handleTelnyxInbound(w http.ResponseWriter, r *http.Request) {
 			switch event.Data.EventType {
 			case "call.answered":
 				_, plan, planErr := a.routingPlanForCall(row, nil)
-				if planErr == nil && plan != nil && (plan.TerminalType == "dtmf_menu" || plan.TerminalType == "hangup" || plan.TerminalType == "reject") {
+				if planErr == nil && plan != nil && plan.QueueID != "" {
+					if err := a.ensureTelnyxQueueAudio(ctx, row, plan); err != nil {
+						http.Error(w, "queue audio pending; retry", 503)
+						return
+					}
+				} else if planErr == nil && plan != nil && (plan.TerminalType == "dtmf_menu" || plan.TerminalType == "hangup" || plan.TerminalType == "reject") {
 					if err := a.ensureRoutingEffect(row, plan); err != nil {
 						http.Error(w, "persist routing effect", 500)
 						return
@@ -3716,8 +3761,15 @@ func (a *App) handleTelnyxInbound(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				}
-			case "call.speak.ended":
-				if event.Data.Payload.ClientState != terminalAnnouncementClientState(row.ID) || event.Data.Payload.MediaResult != "completed" {
+			case "call.speak.ended", "call.playback.ended":
+				if queued, err := a.telnyxQueueEvent(ctx, row, event.Data.Payload.ClientState, event.Data.Payload.MediaResult); queued {
+					if err != nil {
+						http.Error(w, "queue audio pending; retry", 503)
+						return
+					}
+					break
+				}
+				if event.Data.EventType != "call.speak.ended" || event.Data.Payload.ClientState != terminalAnnouncementClientState(row.ID) || event.Data.Payload.MediaResult != "completed" {
 					break
 				}
 				if err := a.completeTelnyxAnnouncementEvent(ctx, row); err != nil {
@@ -3727,6 +3779,13 @@ func (a *App) handleTelnyxInbound(w http.ResponseWriter, r *http.Request) {
 			case "call.dtmf.received":
 				if validDTMFDigits(event.Data.Payload.Digit) {
 					a.observeAICaller(row, true, time.Now().UTC())
+				}
+				if queued, err := a.telnyxQueueDigit(ctx, row, strings.TrimSpace(event.Data.Payload.Digit)); queued && err != nil {
+					ctx.Logger().Warn("queue callback key", "call", row.ID, "err", err)
+					if retryAnswerPreparation(err) {
+						http.Error(w, "queue callback pending; retry", http.StatusServiceUnavailable)
+						return
+					}
 				}
 			case "call.gather.ended":
 				defer lockRoutingCall(row.ID)()
@@ -3826,6 +3885,19 @@ func (a *App) handleTelnyxInbound(w http.ResponseWriter, r *http.Request) {
 		if err := a.driveRoutingEffect(globalCtx.WithProject(route.ProjectID), stored.ID, plan.NodeID); err != nil {
 			http.Error(w, "carrier action pending; retry", 503)
 			return
+		}
+	} else if !isTerminalStatus(stored.Status) && route.RoutingTerminalType == "queue" && globalCtx != nil {
+		// A queue answers at once so the caller hears its audio.
+		_, plan, err := a.routingPlanForCall(stored, nil)
+		if err != nil || plan == nil {
+			http.Error(w, "routing plan unavailable; retry", 503)
+			return
+		}
+		if plan.QueueID != "" {
+			if err := a.ensureTelnyxQueueAudio(globalCtx.WithProject(route.ProjectID), stored, plan); err != nil {
+				http.Error(w, "queue answer pending; retry", 503)
+				return
+			}
 		}
 	} else if created {
 		a.enqueueImmediateAnswer(route, stored.ID)
@@ -4104,6 +4176,7 @@ func (a *App) db() *callsDB {
 			if err == nil && row != nil {
 				a.softphones.updateCallState(callID, row.Direction, row.Status)
 				a.pushSoftphoneStatus(row)
+				a.queueCallTransition(row)
 			}
 			a.lifecyclePublishes.kick(callID, func(id string) {
 				if err := a.publishLifecycleEvents(ctx, id); err != nil {

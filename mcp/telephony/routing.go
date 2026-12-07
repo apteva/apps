@@ -70,13 +70,18 @@ type ringGroupMemberRow struct {
 }
 
 type routingSimulationContext struct {
-	Caller            string                      `json:"caller,omitempty"`
-	Called            string                      `json:"called,omitempty"`
-	At                string                      `json:"at,omitempty"`
-	Digits            map[string]string           `json:"digits,omitempty"`
-	Decisions         map[string]decisionResponse `json:"decisions,omitempty"`
-	StartNode         string                      `json:"-"`
-	StopAtInteraction bool                        `json:"-"`
+	Caller    string                      `json:"caller,omitempty"`
+	Called    string                      `json:"called,omitempty"`
+	At        string                      `json:"at,omitempty"`
+	Digits    map[string]string           `json:"digits,omitempty"`
+	Decisions map[string]decisionResponse `json:"decisions,omitempty"`
+	// Queues mocks a queue step's outcome for simulation: timeout, full or
+	// callback. Without a mock the simulation stops at the queue.
+	Queues            map[string]string `json:"queues,omitempty"`
+	StartNode         string            `json:"-"`
+	StopAtInteraction bool              `json:"-"`
+	// QueueAdmits reports whether a caller may join a queue right now.
+	QueueAdmits func(queueID string) bool `json:"-"`
 }
 
 const routingTimeoutSelection = "__timeout__"
@@ -97,6 +102,9 @@ type routingSimulation struct {
 	TerminalType   string             `json:"terminal_type,omitempty"`
 	DestinationID  string             `json:"destination_id,omitempty"`
 	RingGroupID    string             `json:"ring_group_id,omitempty"`
+	QueueID        string             `json:"queue_id,omitempty"`
+	QueueFullID    string             `json:"-"`
+	QueueCallback  bool               `json:"-"`
 }
 
 type inboundRoutingPlan struct {
@@ -114,6 +122,10 @@ type inboundRoutingPlan struct {
 	RoutingResolution                                           string
 	CallbackOnAI                                                bool
 	TurnDetection                                               *sdk.RealtimeTurnDetection `json:",omitempty"`
+	// QueueID is set while the caller waits in a queue step and on the offers
+	// that step makes. QueueFullID names a queue the caller could not join.
+	QueueID     string `json:",omitempty"`
+	QueueFullID string `json:",omitempty"`
 }
 
 var routingIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
@@ -128,6 +140,7 @@ var supportedRoutingNodes = map[string]bool{
 	"dtmf_menu":    true,
 	"destination":  true,
 	"ring_group":   true,
+	"queue":        true,
 	"voicemail":    true,
 	"reject":       true,
 	"hangup":       true,
@@ -180,6 +193,11 @@ func validateRoutingDefinition(def routingDefinition) []string {
 		if node.Type == "decision" {
 			if _, err := parseDecisionConfig(node); err != nil {
 				errs = append(errs, fmt.Sprintf("decision node %s: %v", node.ID, err))
+			}
+		}
+		if node.Type == "queue" {
+			if _, _, err := parseQueueNode(node); err != nil {
+				errs = append(errs, fmt.Sprintf("queue step %s: %v", node.ID, err))
 			}
 		}
 		nodes[node.ID] = node
@@ -367,6 +385,34 @@ func simulateRoutingDefinition(def routingDefinition, input routingSimulationCon
 			} else {
 				trace.Outcome = "mock_fallback"
 				next = node.Branches["fallback"]
+			}
+		case "queue":
+			q, _, _ := parseQueueNode(node)
+			digit := ""
+			if input.Digits != nil {
+				digit = strings.TrimSpace(input.Digits[node.ID])
+			}
+			mock := ""
+			if !input.StopAtInteraction && input.Queues != nil {
+				mock = input.Queues[node.ID]
+			}
+			switch {
+			case q.CallbackDigit != "" && (digit == q.CallbackDigit || mock == "callback"):
+				trace.Outcome, next = "callback", node.Branches["callback"]
+				result.QueueCallback = true
+			case mock == "full" || (input.StopAtInteraction && input.QueueAdmits != nil && !input.QueueAdmits(q.QueueID)):
+				trace.Outcome, next = "full", queueFullNode(node)
+				result.QueueFullID = q.QueueID
+			case mock == "timeout":
+				trace.Outcome, next = "timeout", node.Branches["timeout"]
+			case mock != "" && mock != "wait":
+				result.Valid = false
+				result.Errors = []string{"invalid mock queue outcome for node " + node.ID + " (use wait, timeout, full or callback)"}
+				return result
+			default:
+				trace.Outcome = "waiting"
+				result.QueueID = q.QueueID
+				result.TerminalNodeID, result.TerminalType = node.ID, node.Type
 			}
 		case "announcement":
 			trace.Outcome = "play"
@@ -700,6 +746,8 @@ func (a *App) validateRoutingReferences(project string, def routingDefinition) [
 					errs = append(errs, fmt.Sprintf("node %q references an unavailable ring group", node.ID))
 				}
 			}
+		case "queue":
+			errs = append(errs, a.validateQueueNodeReferences(project, node)...)
 		}
 	}
 	overflowEdges := map[string]string{}
@@ -787,6 +835,12 @@ func (a *App) validateFlowForRoute(project string, def routingDefinition, route 
 		}
 		if node.Type == "decision" && !capabilities.Decisions {
 			errs = append(errs, fmt.Sprintf("%s %s routes do not support routing decisions", route.CarrierSlug, route.InboundTransport))
+		}
+		if node.Type == "queue" {
+			if !capabilities.Queues {
+				errs = append(errs, fmt.Sprintf("%s %s routes do not support call queues yet", route.CarrierSlug, route.InboundTransport))
+			}
+			errs = append(errs, a.validateQueueForRoute(project, node, route, mediaSettings)...)
 		}
 		if node.Type == "dtmf_menu" && !capabilities.DTMFMenu {
 			errs = append(errs, fmt.Sprintf("%s does not support Telephony-managed DTMF menus on this route", route.CarrierSlug))
@@ -1301,6 +1355,12 @@ func (a *App) ensureLegacyRoutingFlows(ctx *sdk.AppCtx) error {
 }
 
 func (a *App) resolveInboundRoutingPlan(route *routeRow, caller string, digits map[string]string) (*inboundRoutingPlan, error) {
+	return a.resolveInboundRoutingPlanFor("", route, caller, digits)
+}
+
+// resolveInboundRoutingPlanFor resolves for a known call, so queue admission
+// counts that call as already waiting.
+func (a *App) resolveInboundRoutingPlanFor(callID string, route *routeRow, caller string, digits map[string]string) (*inboundRoutingPlan, error) {
 	if route == nil || route.PublishedFlowVersionID == "" {
 		return nil, nil
 	}
@@ -1317,7 +1377,7 @@ func (a *App) resolveInboundRoutingPlan(route *routeRow, caller string, digits m
 			return nil, err
 		}
 	}
-	plan, err := a.resolveRoutingDefinition(route, caller, digits, version, def)
+	plan, err := a.resolveRoutingDefinitionFor(callID, route, caller, digits, version, def)
 	if err != nil {
 		return nil, err
 	}
@@ -1379,23 +1439,41 @@ func (a *App) resolveInboundRoutingPlan(route *routeRow, caller string, digits m
 }
 
 func (a *App) resolveRoutingDefinition(route *routeRow, caller string, digits map[string]string, version *routingFlowVersionRow, def routingDefinition, startNode ...string) (*inboundRoutingPlan, error) {
+	return a.resolveRoutingDefinitionFor("", route, caller, digits, version, def, startNode...)
+}
+
+// resolveRoutingDefinitionFor resolves the graph for a known call (callID may
+// be empty before the call exists). The call identity only matters to queue
+// admission: a caller already waiting in a queue always keeps their place.
+func (a *App) resolveRoutingDefinitionFor(callID string, route *routeRow, caller string, digits map[string]string, version *routingFlowVersionRow, def routingDefinition, startNode ...string) (*inboundRoutingPlan, error) {
 	def = expandRoutingDefinition(def, route)
 	start := ""
 	if len(startNode) > 0 {
 		start = startNode[0]
 	}
-	simulation := simulateRoutingDefinition(def, routingSimulationContext{StartNode: start, Caller: caller, Called: route.PhoneNumber, Digits: digits, StopAtInteraction: true})
+	simulation := simulateRoutingDefinition(def, routingSimulationContext{StartNode: start, Caller: caller, Called: route.PhoneNumber, Digits: digits, StopAtInteraction: true, QueueAdmits: a.queueAdmission(route.ProjectID, callID)})
 	if !simulation.Valid {
 		return nil, errors.New(strings.Join(simulation.Errors, "; "))
 	}
 	plan := &inboundRoutingPlan{FlowID: version.FlowID, VersionID: version.ID, TerminalType: simulation.TerminalType, DestinationID: simulation.DestinationID, Trace: simulation.Trace, AnswerMode: route.AnswerMode, Directive: route.AutoDirective, Voice: route.AutoVoice, Greeting: route.AutoGreeting, HoldPrompt: route.HoldPrompt, AgentID: route.AgentID, TimeoutSec: route.TimeoutSec}
 	plan.RingGroupID = simulation.RingGroupID
 	plan.NodeID = simulation.TerminalNodeID
-	if plan.TerminalType == "decision" {
+	plan.QueueID = simulation.QueueID
+	plan.QueueFullID = simulation.QueueFullID
+	if simulation.QueueFullID != "" {
+		plan.RoutingResolution = "queue_full"
+	}
+	if simulation.QueueCallback {
+		plan.RoutingResolution = "queue_callback"
+	}
+	if plan.TerminalType == "decision" || plan.TerminalType == "queue" {
 		plan.AgentID = 0
 		plan.AnswerMode = answerModeHumanBrowser
 		plan.TimeoutSec = 10
 		plan.HoldPrompt = "Please wait while we connect your call."
+	}
+	if plan.TerminalType == "queue" {
+		plan.HoldPrompt = ""
 	}
 	if simulation.TerminalType == "dtmf_menu" {
 		for _, node := range def.Nodes {
@@ -1568,6 +1646,9 @@ func (a *App) resolveRoutingDefinition(route *routeRow, caller string, digits ma
 		switch plan.TerminalType {
 		case "dtmf_menu", "voicemail":
 			plan.Prompt = strings.TrimSpace(prefix + " " + plan.Prompt)
+		case "queue":
+			// The queue plays the announcements itself, from its entry's
+			// intro text, before its own messages.
 		default:
 			if plan.AnswerMode == answerModeRealtimeImmediate {
 				plan.Greeting = strings.TrimSpace(prefix + " " + plan.Greeting)
@@ -1613,7 +1694,15 @@ func persistRoutingExecutionTx(tx *sql.Tx, callID, project string, plan *inbound
 	if _, err := tx.Exec(`UPDATE calls SET routing_flow_id=?,routing_flow_version_id=?,routing_destination_id=? WHERE id=? AND project_id=? AND (routing_flow_version_id='' OR routing_flow_version_id=?)`, plan.FlowID, plan.VersionID, plan.DestinationID, callID, project, plan.VersionID); err != nil {
 		return err
 	}
-	if plan.TerminalType == "decision" {
+	if plan.RoutingResolution != "" {
+		if _, err := tx.Exec(`UPDATE calls SET routing_resolution=? WHERE id=? AND project_id=?`, plan.RoutingResolution, callID, project); err != nil {
+			return err
+		}
+	}
+	if err := syncQueueEntryTx(tx, callID, project, plan); err != nil {
+		return err
+	}
+	if plan.TerminalType == "decision" || plan.TerminalType == "queue" {
 		expires, err := decisionCallExpiryTx(tx, callID, plan, time.Now().UTC())
 		if err != nil {
 			return err
@@ -1702,13 +1791,19 @@ func (a *App) routingPlanForCall(row *callRow, digits map[string]string) (*route
 		if input == nil {
 			input = map[string]string{}
 		}
-		if value, ok := digits[current]; ok {
+		base, _ := decisionRuntimeNode(current)
+		value, ok := digits[current]
+		if !ok && base != current {
+			// A queue's keypad action names its step, not the current round.
+			value, ok = digits[base]
+		}
+		if ok {
 			input[current] = value
+			input[base] = value
 		}
 		version := &routingFlowVersionRow{ID: row.RoutingFlowVersionID, FlowID: row.RoutingFlowID}
-		base, _ := decisionRuntimeNode(current)
-		plan, err = a.resolveRoutingDefinition(route, row.FromNumber, input, version, execution.Definition, base)
-		if err == nil && plan.TerminalType == "decision" {
+		plan, err = a.resolveRoutingDefinitionFor(row.ID, route, row.FromNumber, input, version, execution.Definition, base)
+		if err == nil && (plan.TerminalType == "decision" || plan.TerminalType == "queue") {
 			plan.NodeID = current
 			if selected, e := a.acceptedDecisionPlan(row, current); e != nil {
 				return nil, nil, e
@@ -1717,7 +1812,7 @@ func (a *App) routingPlanForCall(row *callRow, digits map[string]string) (*route
 			}
 		}
 	} else {
-		plan, err = a.resolveInboundRoutingPlan(route, row.FromNumber, digits)
+		plan, err = a.resolveInboundRoutingPlanFor(row.ID, route, row.FromNumber, digits)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -1810,6 +1905,9 @@ func writeRoutingProgressTx(tx *sql.Tx, callID, project string, plan *inboundRou
 			return err
 		}
 	}
+	if err := syncQueueEntryTx(tx, callID, project, plan); err != nil {
+		return err
+	}
 	if currentNode != plan.NodeID && plan.Group == nil {
 		now := time.Now().UTC()
 		expires := now.Add(time.Duration(max(plan.TimeoutSec, 5)) * time.Second)
@@ -1819,7 +1917,7 @@ func writeRoutingProgressTx(tx *sql.Tx, callID, project string, plan *inboundRou
 		if plan.TerminalType == "dtmf_menu" {
 			expires = now.Add(time.Duration(max(plan.TimeoutSec, 30)) * time.Second)
 		}
-		if plan.TerminalType == "decision" {
+		if plan.TerminalType == "decision" || plan.TerminalType == "queue" {
 			var err error
 			expires, err = decisionCallExpiryTx(tx, callID, plan, now)
 			if err != nil {
@@ -1888,6 +1986,11 @@ func (a *App) twilioIVRActionURL(row *callRow, nodeID string) string {
 func (a *App) writeTwilioRoutingPlan(w http.ResponseWriter, row *callRow, route *routeRow, plan *inboundRoutingPlan, waitContexts ...context.Context) error {
 	if plan == nil {
 		return errors.New("routing plan is unavailable")
+	}
+	if plan.QueueID != "" {
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(a.twilioQueueTwiML(globalCtx.WithProject(row.ProjectID), row, route, plan)))
+		return nil
 	}
 	switch plan.TerminalType {
 	case "decision":
@@ -2076,6 +2179,16 @@ func (a *App) startTelnyxStream(ctx *sdk.AppCtx, row *callRow, requests ...conte
 func (a *App) executeTelnyxRoutingPlan(ctx *sdk.AppCtx, row *callRow, route *routeRow, plan *inboundRoutingPlan) error {
 	if row == nil || plan == nil {
 		return errors.New("routing plan unavailable")
+	}
+	if plan.QueueID != "" {
+		// Waiting in a queue, or offered from one: the queue audio plays on.
+		if err := a.updateCallRoutingPlan(row, plan); err != nil {
+			return err
+		}
+		return a.ensureTelnyxQueueAudio(ctx, row, plan)
+	}
+	if err := a.stopTelnyxQueueAudio(ctx, row); err != nil {
+		return err
 	}
 	if plan.TerminalType == "hangup" || plan.TerminalType == "reject" || plan.TerminalType == "dtmf_menu" {
 		if err := a.updateCallRoutingPlan(row, plan); err != nil {
@@ -2368,6 +2481,10 @@ func (a *App) handleRouting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.Trim(strings.TrimPrefix(r.URL.Path, "/routing/"), "/")
+	if path == "queues" || strings.HasPrefix(path, "queues/") {
+		a.handleQueueRouting(w, r, project, path)
+		return
+	}
 	if r.Method == http.MethodGet && path == "decisions" {
 		a.handleDecisionList(w, r, project)
 		return
@@ -2545,7 +2662,12 @@ func (a *App) routingSnapshot(w http.ResponseWriter, project string) {
 	for _, row := range routes {
 		routeOut = append(routeOut, routePublic(a, row))
 	}
-	writeJSON(w, map[string]any{"flows": flowOut, "destinations": destinationOut, "ring_groups": groupOut, "routes": routeOut, "node_types": []string{"announcement", "schedule", "caller_match", "dtmf_menu", "destination", "ring_group", "voicemail", "reject", "hangup"}, "destination_kinds": []string{"browser", "agent", "ai", "pstn", "sip", "voicemail"}})
+	queues, err := a.callQueuesPublic(project)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{"flows": flowOut, "destinations": destinationOut, "ring_groups": groupOut, "routes": routeOut, "queues": queues, "node_types": []string{"announcement", "schedule", "caller_match", "dtmf_menu", "destination", "ring_group", "queue", "voicemail", "reject", "hangup"}, "destination_kinds": []string{"browser", "agent", "ai", "pstn", "sip", "voicemail"}})
 }
 
 func (a *App) listRoutesForProject(project string) ([]routeRow, error) {
@@ -2907,14 +3029,30 @@ func (a *App) snapshotRoutingReferences(project string, def *routingDefinition) 
 				return err
 			}
 		}
+		groupID := ""
 		if node.Type == "ring_group" {
+			groupID = routingConfigString(node.Config, "ring_group_id")
+		}
+		if node.Type == "queue" {
+			q, cfg, e := parseQueueNode(node)
+			if e != nil {
+				return e
+			}
+			for _, id := range cfg.Destinations {
+				if e = add(id); e != nil {
+					return e
+				}
+			}
+			groupID = q.RingGroupID
+		}
+		if groupID != "" {
 			groups, err := a.listRingGroups(project)
 			if err != nil {
 				return err
 			}
 			found := false
 			for _, group := range groups {
-				if group.ID == routingConfigString(node.Config, "ring_group_id") {
+				if group.ID == groupID {
 					found = true
 					if err := validateExecutableRingGroup(group); err != nil {
 						return err

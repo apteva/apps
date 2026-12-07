@@ -397,7 +397,7 @@ func (a *App) aiFailurePlan(row *callRow, allowBranch bool) (*inboundRoutingPlan
 	}
 	for _, n := range ex.Definition.Nodes {
 		if allowBranch && n.ID == node && n.Branches["ai_startup_failed"] != "" {
-			plan, e := a.resolveRoutingDefinition(route, row.FromNumber, ex.Digits, &routingFlowVersionRow{ID: row.RoutingFlowVersionID, FlowID: row.RoutingFlowID}, ex.Definition, n.Branches["ai_startup_failed"])
+			plan, e := a.resolveRoutingDefinitionFor(row.ID, route, row.FromNumber, ex.Digits, &routingFlowVersionRow{ID: row.RoutingFlowVersionID, FlowID: row.RoutingFlowID}, ex.Definition, n.Branches["ai_startup_failed"])
 			// A failed call-wide AI budget cannot be reset by another graph node.
 			// An invalid legacy branch also uses the safe terminal fallback.
 			if e == nil && aiFallbackCanRun(plan) {
