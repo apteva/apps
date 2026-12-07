@@ -582,9 +582,13 @@ test("a timed wait after a call shows on that call's row, in one line, until the
  expect(rows.length).toBe(1);
  expect(rows[0]!.hasAttribute("data-response-waiting")).toBe(true);
  expect(rows[0]!.querySelector("[data-tool-waiting-until]")?.textContent).toMatch(/^Waiting · checking again in 0:4[45]$/);
- // The call keeps its own text, still live, with the next check beside it.
+ // The call keeps its own text, still, as a finished call: only the wait
+ // beside it is live.
  const reason=[...rows[0]!.querySelectorAll(".chat-tool-copy")].find(el=>el.textContent==="Starting the weekly sales report");
- expect(reason?.classList.contains("chat-tool-copy-continuing")).toBe(true);
+ expect(reason).toBeDefined();
+ expect(reason!.classList.contains("chat-tool-copy-continuing")).toBe(false);
+ expect(reason!.classList.contains("chat-tool-copy-running")).toBe(false);
+ expect(rows[0]!.querySelector("[data-tool-waiting-until]")!.classList.contains("chat-tool-copy-continuing")).toBe(true);
  // The call's row is the only line: no waiting row of its own, no Thinking.
  expect(element.querySelectorAll("[data-response-waiting]").length).toBe(1);
  expect(element.querySelectorAll('[aria-label="Thinking"]').length).toBe(0);

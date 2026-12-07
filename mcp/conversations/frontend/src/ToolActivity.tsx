@@ -225,7 +225,7 @@ export function ChatToolActivity({
               className="chat-tool-copy chat-tool-copy-continuing truncate text-[13px] font-medium leading-5">
               {modelWaitLabel || t("chat.thinking")}
             </span> : <span
-              className={`chat-tool-copy truncate text-[13px] font-medium leading-5 ${copyIsActive ? "chat-tool-copy-running" : timedWait ? "chat-tool-copy-continuing" : ""}`}
+              className={`chat-tool-copy truncate text-[13px] font-medium leading-5 ${copyIsActive ? "chat-tool-copy-running" : ""}`}
               title={focusTitle}
             >
               {focusReason}
@@ -233,11 +233,14 @@ export function ChatToolActivity({
             {remainingCount > 0 && (
               <span className="shrink-0 text-[11px] font-medium text-text-muted sm:text-xs">+{remainingCount}</span>
             )}
-            {/* The work these calls started is still running: the call keeps its
-                own text and the next check follows it on the same line. */}
-            {timedWait && <span role="status" aria-live="off" aria-label={modelWaitLabel}
-              className="shrink-0 whitespace-nowrap text-[11px] font-medium tabular-nums text-text-muted sm:text-xs" data-tool-waiting-until={waitingUntil}>
-              {modelWaitLabel}
+            {/* The calls returned; the agent waits on what they started. The
+                call stays still, as finished, and only the wait is live. */}
+            {timedWait && <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[12px] font-medium leading-5 tabular-nums">
+              <span className="text-text-dim" aria-hidden="true">·</span>
+              <svg className="chat-tool-copy chat-tool-copy-continuing" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              <span role="status" aria-live="off" aria-label={modelWaitLabel} className="chat-tool-copy chat-tool-copy-continuing"
+                data-tool-waiting-until={waitingUntil}>{modelWaitLabel}</span>
             </span>}
           </span>
           {visibleFailure ? (
