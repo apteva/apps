@@ -1,5 +1,14 @@
 # Content Catalog
 
+## Version 0.6.14 — Declared tool arguments
+
+Every Catalog tool now declares its arguments as named schema properties,
+including optional ones. Before, 18 tools such as
+`content_catalog_sessions_create` and `content_catalog_assets_attach` named
+their arguments only in the description. Models that fill only declared
+fields called them with no arguments and got errors like
+`brand_id required`. Extra fields are still accepted.
+
 ## Version 0.6.13 — Catalog display titles
 
 Assets support an optional human-readable `title` in Catalog. Cards, details,
