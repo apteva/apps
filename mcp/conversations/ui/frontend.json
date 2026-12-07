@@ -1,7 +1,7 @@
 {
   "schema": "apteva-app-frontend/v1",
   "app": "conversations",
-  "version": "0.44.3",
+  "version": "0.44.4",
   "client": {
     "path": "/ui/frontend/client-c0b4e651ecd98cce.mjs",
     "sha256": "c0b4e651ecd98cce720a53f8e72738b21ec4212eec68549cae14f7bb3409cc47"

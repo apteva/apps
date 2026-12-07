@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.44.4 — 2026-12-07
+
+During a timed wait, the call reads as finished and only the wait is live. In 0.44.3 the call's own text pulsed during the wait, which made it look as if the call were still running, though it had returned and only the work it started was still going.
+
+- **The call stays still.** Its text, such as "Starting the weekly sales report", looks like any finished call.
+- **The wait is the live part.** After a separator, a small clock and "Waiting · checking again in 0:40" follow on the same line. They are the only parts that pulse, and the countdown ticks each second. When the timer wakes the agent, the row shows Thinking as after any call, and the final reply leaves the call's text alone on the row.
+- **Tests.** The UI test requires the call's text to be present and still (neither pulsing nor running) and the wait label to pulse. 0.44.3 fails it.
+
 ## 0.44.3 — 2026-12-07
 
 The call stays visible while the agent waits on it. 0.44.2 put the countdown in place of the call's text, so the row read only "Waiting · checking again in 0:40" and the call that started the work disappeared.
