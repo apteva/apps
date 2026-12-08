@@ -121,6 +121,27 @@ var mediaSchema = map[string]any{"type": "array", "maxItems": maxItemMedia, "des
 		"missing": map[string]any{"type": "boolean"}, "from_attachments": map[string]any{"type": "boolean"},
 	}}}
 
+// operatingProfileDoc is the brand profile contract agents see. Only the keys
+// below are checked; everything else is free-form brand policy.
+var operatingProfileDoc = "Canonical brand policy: audience, voice, destinations, enabled formats, production profiles and approval policy. Configuration grants no execution authority. Free-form JSON (max 64 KiB) except: audience, positioning, voice and visual_style must be text; production_profiles is an object keyed by profile name (max 30), each {asset_type (required: " + strings.Join(productionAssetTypes, ", ") + "), required_provider, model, persona_id, persona_style_profile_id, plus any other settings}; required_provider heygen needs asset_type avatar; never put api_key in a profile. Omit operating_profile to keep the stored one; {} clears it. Read an existing brand with editorial_settings_get brand_id for a worked example."
+
+// brandUpdateProperties reuses the brand item schema from settings_update so
+// both tools describe the same fields.
+func brandUpdateProperties() map[string]any {
+	brand := properties([]string{"brands"})["brands"].(map[string]any)["items"].(map[string]any)["properties"].(map[string]any)
+	p := map[string]any{
+		"revision":      map[string]any{"type": "integer", "minimum": 0},
+		"brand_id":      map[string]any{"type": "string", "description": "The brand to change, as in settings_get. Unknown IDs add a new brand."},
+		"profile_patch": map[string]any{"type": "object", "description": "JSON merge patch applied to the stored operating_profile. null deletes a key."},
+	}
+	for k, v := range brand {
+		if k != "id" {
+			p[k] = v
+		}
+	}
+	return p
+}
+
 func properties(keys []string) map[string]any {
 	p := map[string]any{}
 	for _, k := range keys {
@@ -137,7 +158,7 @@ func properties(keys []string) map[string]any {
 				"social_account_ids":   map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1}},
 				"campaign_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 1}},
 				"persona_id":           map[string]any{"type": "integer", "minimum": 0, "description": "Optional Persona Studio identity; zero means no persona."},
-				"operating_profile":    map[string]any{"type": "object", "description": "Canonical brand audience, voice, destinations, enabled formats, production profiles and approval policy. Configuration grants no execution authority."},
+				"operating_profile":    map[string]any{"type": "object", "description": operatingProfileDoc},
 			}, "id", "name")}
 		case "fields", "results":
 			t = map[string]any{"type": "object"}
@@ -213,7 +234,8 @@ func toolSpecs() []toolSpec {
 			"brand_id": map[string]any{"type": "string", "description": "Return only this brand, with its operating_profile."},
 			"profiles": map[string]any{"type": "string", "enum": []string{"full", "summary"}, "description": "full (default) returns operating profiles; summary replaces each with its sections and size. Use summary whenever you do not need profile text."},
 		})},
-		{"settings_update", "Configure brands, formats, statuses, channels and when a bare date falls due (timezone as an IANA name, due_time as HH:MM). Brand IDs are stable; keep brands and values used by existing items.", object(properties([]string{"revision", "brands", "statuses", "formats", "channels", "timezone", "due_time"}), "revision", "statuses", "formats", "channels")},
+		{"settings_update", "Configure the whole brand list, formats, statuses, channels and when a bare date falls due (timezone as an IANA name, due_time as HH:MM). brands replaces the full list: a brand left out is removed (refused while items use it). To change one brand use editorial_brand_update instead. Brand IDs are stable; keep brands and values used by existing items.", object(properties([]string{"revision", "brands", "statuses", "formats", "channels", "timezone", "due_time"}), "revision", "statuses", "formats", "channels")},
+		{"brand_update", "Change one brand without sending the others: fields you pass replace that field, fields you omit stay as stored. Use this instead of settings_update for any per-brand edit. profile_patch merges into the stored operating_profile (JSON merge patch: objects merge key by key, null deletes a key, other values replace), so adding one production profile is {production_profiles: {my_profile: {asset_type: video, ...}}}. operating_profile replaces the whole profile ({} clears it); pass one or the other. An unknown brand_id adds a new brand and needs name. revision is optional; when given it must match settings_get's.", object(brandUpdateProperties(), "brand_id")},
 		{"integrations", "Check optional bindings (social, campaigns, storage); pass app social or campaigns to browse existing records, with optional brand_id to apply saved mappings. Never publishes.", object(properties([]string{"app", "brand_id"}))},
 	}
 	for i := range specs {
@@ -594,6 +616,20 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 		}
 		a.emitRelease(ctx, pid, "release.created", r)
 		return a.afterReleaseWrite(ctx, pid, r)
+	case "brand_update":
+		next, e := brandUpdateArgs(db, pid, args)
+		if e != nil {
+			return nil, e
+		}
+		if e := prepareBrandLogos(ctx, pid, next); e != nil {
+			return nil, e
+		}
+		s, e := saveSettings(db, pid, next)
+		if e != nil {
+			return nil, e
+		}
+		ctx.Emit("settings.updated", map[string]any{"revision": s.Revision, "brands": len(s.Brands)})
+		return settingsView(s, map[string]any{"brand_id": str(args, "brand_id")})
 	case "settings_update":
 		if e := prepareBrandLogos(ctx, pid, args); e != nil {
 			return nil, e
@@ -712,6 +748,9 @@ func (a *App) http(w http.ResponseWriter, r *http.Request) {
 		op = "settings_get"
 	case len(path) == 1 && path[0] == "settings" && r.Method == "PATCH":
 		op = "settings_update"
+	case len(path) == 2 && path[0] == "brands" && r.Method == "PATCH":
+		op = "brand_update"
+		args["brand_id"] = path[1]
 	case len(path) == 1 && path[0] == "integrations" && r.Method == "GET":
 		op = "integrations"
 	default:

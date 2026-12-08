@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: editorial
 display_name: Editorial
-version: 0.10.1
+version: 0.11.0
 description: Standalone editorial calendar and content operations. Plan ideas, briefs, articles, videos, podcasts, campaigns and refreshes with owners, approvals and channel-specific releases. No other apps required.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/editorial
@@ -53,6 +53,7 @@ provides:
     - { name: editorial_calendar, description: "List dated content and channel releases between two dates as one flat, sorted stream. Read-only planning view; never publishes or schedules." }
     - { name: editorial_settings_get, description: "Read configurable content workflow statuses, formats and channels. The first status and format are item creation defaults." }
     - { name: editorial_settings_update, description: "Replace formats, statuses and channels using revision. Existing used formats/statuses must remain available." }
+    - { name: editorial_brand_update, description: "Change one brand (fields, Social accounts, persona, operating profile) without re-sending the others. profile_patch merges into the stored profile." }
     - { name: editorial_integrations, description: "Check optional Social/Campaigns/Storage bindings and browse existing records. No dependency required for planning." }
   ui_panels:
     - slot: project.page
@@ -217,7 +218,7 @@ provides:
         brands: "integer: number of brands"
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: editorial/v0.10.1, entry: mcp/editorial }
+  source: { repo: github.com/apteva/apps, ref: editorial/v0.11.0, entry: mcp/editorial }
   port: 8080
   health_check: /health
 db:
