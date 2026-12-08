@@ -111,6 +111,10 @@ type Request struct {
 	Label            string        `json:"label,omitempty"`
 	ID               string        `json:"id,omitempty"`
 	Access           string        `json:"access,omitempty"`
+	// Backup app provider arguments (see the database app's docs/backups.md).
+	InstallWide   bool `json:"install_wide,omitempty"`
+	Download      bool `json:"download,omitempty"`
+	PrepareStream bool `json:"prepare_stream,omitempty"`
 	Query
 	GroupBy    []string    `json:"groupBy,omitempty"`
 	Metrics    []Metric    `json:"metrics,omitempty"`

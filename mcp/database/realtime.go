@@ -54,6 +54,13 @@ func (a *App) handleWatch(w http.ResponseWriter, r *http.Request) {
 	// Reconnect through the authenticated gateway at least every five minutes.
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
+	// The gate is held only while the watch opens: a restore closes open
+	// watches when it closes the engine, which ends this stream.
+	release, e := a.enter()
+	if e != nil {
+		httpResult(w, nil, e)
+		return
+	}
 	if a.placement != nil {
 		name := req.Database
 		if name == "" {
@@ -61,15 +68,18 @@ func (a *App) handleWatch(w http.ResponseWriter, r *http.Request) {
 		}
 		info, found, e := a.manager.Placement(ctx, scope(project, nil), name)
 		if e != nil {
+			release()
 			httpResult(w, nil, publicWatchError(e))
 			return
 		}
 		if found && (info.Engine != "" || info.Moving) {
+			release()
 			a.bridgeWatch(ctx, w, scope(project, nil), info, req)
 			return
 		}
 	}
 	watch, e := a.manager.OpenWatch(ctx, scope(project, nil), req)
+	release()
 	if e != nil {
 		httpResult(w, nil, publicWatchError(e))
 		return

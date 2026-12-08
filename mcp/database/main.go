@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
@@ -32,6 +33,15 @@ type App struct {
 	backupSettings backupSettings
 	slow           *slowLog
 	stats          statsCache
+
+	// Backup app provider: see backup_provider.go.
+	appCtx       *sdk.AppCtx
+	dataDir      string
+	providerApps map[string]bool
+	transfers    transferStore
+	// gate is held for reading by every operation and for writing by a
+	// restore while it swaps the engine folder.
+	gate sync.RWMutex
 }
 
 // Operations at least this slow are logged with their wait and total times.
@@ -61,6 +71,10 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	a.manager = m
 	a.log = ctx.Logger()
 	a.options = options
+	a.appCtx = ctx
+	a.dataDir = root
+	a.providerApps = providerAppsFrom(ctx.Config())
+	removeStaleRestores(root)
 	threshold, e := slowThresholdFrom(ctx.Config())
 	if e != nil {
 		_ = m.Close()
@@ -112,7 +126,7 @@ func (a *App) Channels() []sdk.ChannelFactory    { return nil }
 func (a *App) Workers() []sdk.Worker             { return nil }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 func (a *App) HTTPRoutes() []sdk.Route {
-	return []sdk.Route{{Pattern: "/operations/", Handler: a.handleHTTP}, {Method: "POST", Pattern: "/realtime/watch", Handler: a.handleWatch}}
+	return []sdk.Route{{Pattern: "/operations/", Handler: a.handleHTTP}, {Method: "POST", Pattern: "/realtime/watch", Handler: a.handleWatch}, {Pattern: transferPath, Handler: a.handleTransfer, NoAuth: true}}
 }
 
 type toolSpec struct {
@@ -152,8 +166,9 @@ var specs = []toolSpec{
 	{"database_move", "Move a database to an engine component, or back with engine \"local\". The database is unavailable (database_moving, retryable) while its files are copied; the call returns at once and db_engines_list reports progress. Names, grants and realtime cursors are kept.", []string{"engine"}, []string{"database", "engine"}},
 	{"engines_list", "List the engine components this Database can place databases in, what each holds and its size, and recent moves.", nil, nil},
 	{"access_grant", "Let a calling app use one existing project database with read or write access. Calling apps reach it with scope=\"project\". Repeating changes the access level.", []string{"app", "access"}, []string{"database", "app", "access"}},
-	{"backup", "Back up one database, or every database of the project when database is omitted, while reads and writes continue. Returns at once with the backup id; db_backups_list reports progress. One backup runs at a time.", []string{"label"}, nil},
-	{"backups_list", "List backups, newest first: running, failed and finished, with their size and databases.", nil, nil},
+	{"backup", "Back up one database, or every database of the project when database is omitted, while reads and writes continue. Returns at once with the backup id; db_backups_list reports progress. One backup runs at a time. install_wide (Backup app only) backs up every database of the install.", []string{"label", "install_wide"}, nil},
+	{"backups_list", "List backups, newest first: running, failed and finished, with their size and databases. id returns that backup alone; download (Backup app only) adds a one-time download_url to a finished one.", []string{"id", "download"}, nil},
+	{"backup_restore", "Backup app only: prepare_stream returns a one-time upload_url. POSTing a full install-wide backup archive there replaces every database of the install; the previous data is kept beside it. The response is the restore report.", []string{"install_wide", "prepare_stream"}, nil},
 	{"backup_delete", "Permanently delete a finished backup; confirm=true is required.", []string{"id", "confirm"}, []string{"id", "confirm"}},
 	{"collection_stats", "Measure one database for comparison: size on disk, and per collection the exact record count (4 s budget each), fields, indexes and an estimated data size from a 50-record sample. Results are kept for 30 seconds.", nil, nil},
 	{"slow_queries_list", "List recent slow reads and record writes in this project, newest first: when, operation, database and collection, caller, total and wait time, the filter's fields and operators (never values), rows returned and the plan (index or full scan). Optional database, collection and limit (1–300). Kept in memory; a restart empties it.", []string{"limit"}, nil},
@@ -204,6 +219,11 @@ func (a *App) MCPTools() []sdk.Tool {
 			if caller.SubjectID != "" {
 				return nil, &engine.Error{Code: "permission_denied", Message: "delegated-user database access is not enabled"}
 			}
+			release, e := a.enter()
+			if e != nil {
+				return nil, e
+			}
+			defer release()
 			clean := map[string]any{}
 			namespace := "project"
 			if caller.AppInstallID > 0 {
@@ -231,6 +251,12 @@ func (a *App) MCPTools() []sdk.Tool {
 			r, e := parseArgs(clean, s)
 			if e != nil {
 				return nil, e
+			}
+			if isBackupOp(s.op) && caller.AppInstallID > 0 && a.providerApps[caller.AppName] {
+				return a.providerBackupOp(ctx, caller, s.op, r)
+			}
+			if r.InstallWide || r.Download || r.PrepareStream || s.op == "backup_restore" {
+				return nil, providerOnly()
 			}
 			db := r.Database
 			if db == "" {
@@ -363,7 +389,7 @@ func (a *App) run(ctx context.Context, scope, op string, r engine.Request) (any,
 	case "database_move":
 		out, e := a.databaseMove(ctx, scope, r)
 		return out, publicError(e)
-	case "backup", "backups_list", "backup_delete":
+	case "backup", "backups_list", "backup_delete", "backup_restore":
 		return a.backupOp(ctx, scope, op, r)
 	case "collection_stats":
 		out, e := a.collectionStats(ctx, scope, r)
@@ -447,6 +473,12 @@ func (a *App) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		return
 	}
+	release, e := a.enter()
+	if e != nil {
+		httpResult(w, nil, e)
+		return
+	}
+	defer release()
 	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 	d := json.NewDecoder(r.Body)
 	d.UseNumber()
@@ -463,6 +495,10 @@ func (a *App) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	req, e := parseArgs(args, *spec)
 	if e != nil {
 		httpResult(w, nil, e)
+		return
+	}
+	if req.InstallWide || req.Download || req.PrepareStream || op == "backup_restore" {
+		httpResult(w, nil, providerOnly())
 		return
 	}
 	out, e := a.run(r.Context(), scope(project, nil), op, req)
@@ -547,6 +583,11 @@ func inputSchema(s toolSpec) map[string]any {
 	all["app"] = map[string]any{"type": "string", "description": "Installed app name, for example graphql."}
 	all["access"] = map[string]any{"type": "string", "enum": []string{"read", "write"}}
 	all["engine"] = map[string]any{"type": "string", "description": "An engine component name from db_engines_list, or \"local\" for this app."}
+	all["id"] = str()
+	all["label"] = map[string]any{"type": "string", "maxLength": 120}
+	all["install_wide"] = map[string]any{"type": "boolean", "description": "Backup app only: every database of the install."}
+	all["download"] = map[string]any{"type": "boolean", "description": "Backup app only: add a one-time download_url to a finished backup."}
+	all["prepare_stream"] = map[string]any{"type": "boolean", "description": "Backup app only: return a one-time upload_url for the archive to restore."}
 	props := map[string]any{"database": all["database"], "scope": map[string]any{"type": "string", "enum": []string{"app", "project"}, "description": "Calling apps only: app (default) uses the app's private databases; project uses a project database an operator granted with db_access_grant."}}
 	if s.op != "query" && s.op != "batch" && s.op != "engines_list" && !strings.HasPrefix(s.op, "database") && !strings.HasPrefix(s.op, "access_") {
 		props["collection"] = all["collection"]

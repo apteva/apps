@@ -123,6 +123,7 @@ type backups struct {
 	running    *backupInfo
 	cancel     context.CancelFunc
 	lastFailed map[string]backupInfo // by project
+	restoring  bool                  // a restore is replacing the engine folder
 	life       context.Context
 	stop       context.CancelFunc
 	wg         sync.WaitGroup
@@ -174,7 +175,13 @@ func (b *backups) start(ctx context.Context, project, database, label string) (b
 	if len(label) > 120 {
 		return backupInfo{}, engine.Invalid("label is at most 120 characters")
 	}
-	stored, err := b.manager.Stored(ctx)
+	b.mu.Lock()
+	manager, restoring := b.manager, b.restoring
+	b.mu.Unlock()
+	if restoring {
+		return backupInfo{}, &engine.Error{Code: "backup_busy", Message: "a restore is running"}
+	}
+	stored, err := manager.Stored(ctx)
 	if err != nil {
 		return backupInfo{}, err
 	}
@@ -225,6 +232,9 @@ func (b *backups) start(ctx context.Context, project, database, label string) (b
 	defer b.mu.Unlock()
 	if b.running != nil {
 		return backupInfo{}, &engine.Error{Code: "backup_busy", Message: "backup " + b.running.ID + " is running; one backup runs at a time"}
+	}
+	if b.restoring {
+		return backupInfo{}, &engine.Error{Code: "backup_busy", Message: "a restore is running"}
 	}
 	if b.life.Err() != nil {
 		return backupInfo{}, backupError("storage_error", "database app is closing")
@@ -489,7 +499,9 @@ func (b *backups) list(project string) []backupInfo {
 	b.mu.Lock()
 	if b.running != nil && (b.running.Project == project || b.running.Project == "") {
 		r := *b.running
-		r.Databases = filterDatabases(r.Databases, project)
+		if project != "" {
+			r.Databases = filterDatabases(r.Databases, project)
+		}
 		out = append(out, r)
 	}
 	if f, ok := b.lastFailed[project]; ok {
@@ -588,6 +600,27 @@ func (b *backups) removeStalePartials() {
 	}
 }
 
+// beginRestore claims the install for one restore; backups and other
+// restores are refused until endRestore.
+func (b *backups) beginRestore() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch {
+	case b.restoring:
+		return &engine.Error{Code: "backup_busy", Message: "another restore is running"}
+	case b.running != nil:
+		return &engine.Error{Code: "backup_busy", Message: "backup " + b.running.ID + " is running; restore after it ends"}
+	}
+	b.restoring = true
+	return nil
+}
+
+func (b *backups) endRestore() {
+	b.mu.Lock()
+	b.restoring = false
+	b.mu.Unlock()
+}
+
 // nextScheduled is the next HH:MM UTC strictly after now.
 func nextScheduled(now time.Time, hhmm string) time.Time {
 	t, _ := time.Parse("15:04", hhmm)
@@ -632,6 +665,9 @@ func (a *App) backupOp(ctx context.Context, scopeKey, op string, r engine.Reques
 		return nil, backupError("permission_denied", "backups belong to a project")
 	}
 	project := parts[0]
+	if op == "backup_restore" {
+		return nil, providerOnly()
+	}
 	switch op {
 	case "backup":
 		return a.backups.start(ctx, project, r.Database, r.Label)
