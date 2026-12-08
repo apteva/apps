@@ -311,6 +311,7 @@ func streamProviderSnapshot(opCtx context.Context, ctx *sdk.AppCtx, dst io.Write
 		if err := requireAppDataProvider(ctx, &scope); err != nil {
 			return 0, "", err
 		}
+		return streamAppDataSnapshot(opCtx, ctx, dst, scope)
 	}
 	tool, err := providerSnapshotTool(scope)
 	if err != nil {
@@ -335,27 +336,32 @@ func streamProviderSnapshot(opCtx context.Context, ctx *sdk.AppCtx, dst io.Write
 	if len(resp.Manifest) > 0 && string(resp.Manifest) != "null" {
 		manifest = string(resp.Manifest)
 	}
-	if resp.ArchiveURL != "" {
-		if err := validateProviderStreamURL(resp.ArchiveURL); err != nil {
-			return 0, "", err
-		}
-		req, err := http.NewRequestWithContext(opCtx, http.MethodGet, resp.ArchiveURL, nil)
-		if err != nil {
-			return 0, "", err
-		}
-		response, err := providerHTTPClient().Do(req)
-		if err != nil {
-			return 0, "", fmt.Errorf("download provider snapshot: %w", err)
-		}
-		defer response.Body.Close()
-		if response.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-			return 0, "", fmt.Errorf("download provider snapshot: %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
-		}
-		n, err := io.Copy(dst, response.Body)
-		return n, manifest, err
+	if resp.ArchiveURL == "" {
+		return 0, "", fmt.Errorf("%s.%s does not support streaming snapshots; upgrade the provider app", scope.SourceApp, tool)
 	}
-	return 0, "", fmt.Errorf("%s.%s does not support streaming snapshots; upgrade the provider app", scope.SourceApp, tool)
+	n, err := downloadProviderArchive(opCtx, resp.ArchiveURL, dst)
+	return n, manifest, err
+}
+
+// downloadProviderArchive copies a provider's one-time archive link to dst.
+func downloadProviderArchive(opCtx context.Context, archiveURL string, dst io.Writer) (int64, error) {
+	if err := validateProviderStreamURL(archiveURL); err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(opCtx, http.MethodGet, archiveURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	response, err := providerHTTPClient().Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("download provider snapshot: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+		return 0, fmt.Errorf("download provider snapshot: %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return io.Copy(dst, response.Body)
 }
 
 func validateProviderStreamURL(raw string) error {
@@ -393,7 +399,7 @@ func providerSnapshotTool(scope Scope) (string, error) {
 		if err := validateAppDataScope(scope); err != nil {
 			return "", err
 		}
-		return appDataSnapshotTool, nil
+		return appDataProfileFor(scope.SourceApp).Backup, nil
 	default:
 		return "", fmt.Errorf("unsupported backup scope %q", scope.Kind)
 	}
@@ -410,7 +416,7 @@ func providerRestoreTool(scope Scope) (string, error) {
 		if err := validateAppDataScope(scope); err != nil {
 			return "", err
 		}
-		return appDataRestoreTool, nil
+		return appDataProfileFor(scope.SourceApp).Restore, nil
 	default:
 		return "", fmt.Errorf("unsupported restore scope %q", scope.Kind)
 	}

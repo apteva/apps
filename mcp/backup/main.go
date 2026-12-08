@@ -54,7 +54,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: backup
 display_name: Backup
-version: 0.3.8
+version: 0.3.9
 description: |
   Verified platform snapshots stored on local disk, AWS S3, or Cloudflare R2,
   with durable scheduling, isolated retention, and optional encryption.
@@ -97,7 +97,7 @@ requires:
       required: false
       compatible_app_names: [database]
       label: App data providers (optional)
-      hint: Bind apps that export consistent backups of their own data (app_backup_snapshot / app_backup_restore), such as Database.
+      hint: Bind apps whose own backup tools Backup should run and store, such as Database.
     - role: cloud_storage
       kind: integration
       compatible_slugs: [aws-s3, cloudflare-r2]
@@ -127,7 +127,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: backup/v0.3.8
+    ref: backup/v0.3.9
     entry: mcp/backup
   port: 8080
   health_check: /health

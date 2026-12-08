@@ -132,6 +132,11 @@ func restoreProviderRunStream(opCtx context.Context, ctx *sdk.AppCtx, run *Run, 
 		"scope_id":       run.Scope.ID,
 		"prepare_stream": true,
 	}
+	if run.Scope.Kind == appDataScopeKind {
+		profile := appDataProfileFor(run.Scope.SourceApp)
+		args = profile.args(profile.RestoreArgs, run.Scope)
+		args["prepare_stream"] = true
+	}
 	if run.Scope.Kind == "fleet_tenant" {
 		args["tenant_id"] = run.Scope.ID
 	}

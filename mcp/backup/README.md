@@ -112,33 +112,51 @@ Failed and interrupted run rows are retained for 90 days by default. Set
 `failed_history_retention_days` to `0` to retain them indefinitely. Successful
 history remains tied to the stored object and scheduled retention policy.
 
-## App data (0.3.8)
+## App data (0.3.8, provider tools since 0.3.9)
 
 Some apps keep live data outside SQLite (the Database app's AptevaDB and
 Pebble stores, for example). A platform snapshot copies those files raw while
 they change, so the copy may not be usable. The `app_data` scope asks the app
 itself for a consistent archive instead.
 
-To offer it, a provider app:
+Backup reuses the provider's own backup tools. A provider is listed in
+Backup's `app_data_provider` role (`compatible_app_names`; `database` today)
+and the operator binds it to Backup. Backup then runs the same flow for every
+provider:
 
-1. is listed in Backup's `app_data_provider` role (`compatible_app_names`;
-   `database` today) and the operator binds it to Backup;
-2. exposes two `app_only` MCP tools, using the same streaming protocol as
-   Fleet tenant backups:
-   - `app_backup_snapshot` with `{scope_kind: "app_data", scope_id: <app>,
-     supports_streaming: true}` returns `{archive_url, manifest?}`, a gzip tar
-     containing `manifest.json` that Backup downloads once;
-   - `app_backup_restore` with `{scope_kind: "app_data", scope_id: <app>,
-     prepare_stream: true}` returns `{upload_url}`. Backup POSTs the verified
-     (and decrypted) archive there; the response body is the JSON restore
-     report (`partial_failure` / `failures` are surfaced like other restores).
+1. **Start.** Call the provider's backup tool. A reply with `archive_url`
+   (or `download_url`) is ready to download. A reply with
+   `{id, state: "running"}` is followed with step 2.
+2. **Wait.** Call the provider's status tool with `{id, download: true}`
+   every few seconds. The reply is the backup itself or a list under
+   `backups` that holds it, with `state` `running`, `done` or `failed`. A
+   `done` backup carries `download_url` (or `downloadUrl`): a one-time link to
+   the finished backup as a gzip tar with `manifest.json` at its root. If the
+   reply reports `bytesDone`, it has to keep moving within Backup's 30-minute
+   idle limit.
+3. **Download** the link, verify the archive, encrypt and store it.
+4. **Restore.** Call the provider's restore tool with `prepare_stream: true`;
+   it returns `{upload_url}`. Backup POSTs the verified (and decrypted)
+   archive there; the response body is the JSON restore report
+   (`partial_failure` / `failures` are surfaced like other restores).
+
+Links must be HTTPS, or HTTP on a loopback address. The tool names per
+provider are a data table in `app_data.go` (`appDataProfiles`):
+
+| Provider | Backup | Status | Restore |
+|---|---|---|---|
+| `database` | `db_backup {install_wide: true, label}` | `db_backups_list` | `db_backup_restore` |
+| any other | `app_backup_snapshot {scope_kind, scope_id, supports_streaming}` | (none: must answer with a link) | `app_backup_restore {scope_kind, scope_id}` |
+
+Adding a provider is a row in that table and its name in
+`compatible_app_names`; no new code.
 
 Backup checks the binding when a policy or run is created and again before
 every snapshot and restore, so unbinding a provider stops both. App-data
 backups use the same destinations, encryption, scheduling, retention and
 verification as every other scope; objects live under `app_data/<app>/`.
-Until a provider implements the tools, its scope appears in the panel but runs
-fail with the provider's "tool not found" error.
+Until a provider supports its part, its scope appears in the panel but runs
+fail with the provider's error.
 
 ## Cloud Storage
 
