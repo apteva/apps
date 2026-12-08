@@ -123,19 +123,30 @@ func restoreProviderRunStream(opCtx context.Context, ctx *sdk.AppCtx, run *Run, 
 			return nil, err
 		}
 	}
-	tool, err := providerRestoreTool(run.Scope)
-	if err != nil {
-		return nil, err
-	}
-	args := map[string]any{
-		"scope_kind":     run.Scope.Kind,
-		"scope_id":       run.Scope.ID,
-		"prepare_stream": true,
-	}
+	var (
+		tool string
+		args map[string]any
+	)
 	if run.Scope.Kind == appDataScopeKind {
-		profile := appDataProfileFor(run.Scope.SourceApp)
-		args = profile.args(profile.RestoreArgs, run.Scope)
+		tools, err := appDataToolsFor(opCtx, ctx, run.Scope.SourceApp)
+		if err != nil {
+			return nil, err
+		}
+		if tools.Restore == "" {
+			return nil, fmt.Errorf("%s tags no restore tool, so its backups cannot be restored through Backup", run.Scope.SourceApp)
+		}
+		tool, args = tools.Restore, scopeArgs(tools.RestoreArgs, run.Scope)
 		args["prepare_stream"] = true
+	} else {
+		var err error
+		if tool, err = providerRestoreTool(run.Scope); err != nil {
+			return nil, err
+		}
+		args = map[string]any{
+			"scope_kind":     run.Scope.Kind,
+			"scope_id":       run.Scope.ID,
+			"prepare_stream": true,
+		}
 	}
 	if run.Scope.Kind == "fleet_tenant" {
 		args["tenant_id"] = run.Scope.ID

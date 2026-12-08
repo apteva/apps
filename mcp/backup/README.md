@@ -112,7 +112,7 @@ Failed and interrupted run rows are retained for 90 days by default. Set
 `failed_history_retention_days` to `0` to retain them indefinitely. Successful
 history remains tied to the stored object and scheduled retention policy.
 
-## App data (0.3.8, provider tools since 0.3.9)
+## App data (0.3.8; provider tools 0.3.9; tool tags 0.3.10)
 
 Some apps keep live data outside SQLite (the Database app's AptevaDB and
 Pebble stores, for example). A platform snapshot copies those files raw while
@@ -121,8 +121,29 @@ itself for a consistent archive instead.
 
 Backup reuses the provider's own backup tools. A provider is listed in
 Backup's `app_data_provider` role (`compatible_app_names`; `database` today)
-and the operator binds it to Backup. Backup then runs the same flow for every
-provider:
+and the operator binds it to Backup. The provider says which of its tools to
+use by tagging them in its own `apteva.yaml`:
+
+```yaml
+provides:
+  mcp_tools:
+    - name: db_backup
+      meta: {io.apteva/backup: start, io.apteva/backupArgs: {install_wide: true}}
+    - name: db_backups_list
+      meta: {io.apteva/backup: status}
+    - name: db_backup_restore
+      meta: {io.apteva/backup: restore}
+```
+
+`io.apteva/backup` is `start`, `status` or `restore`, at most one tool each;
+`io.apteva/backupArgs` is an object of fixed arguments Backup sends that tool.
+Tagged tools must not be `app_only`, since those are left out of `tools/list`.
+Backup reads the tags before each backup and restore by sending `tools/list`
+to `/api/apps/callback/apps/<name>/proxy/mcp`. A provider installed in a
+project is reached in that project; this needs an Apteva server with
+apteva/server#145. A provider with no tags gets the default tools below.
+
+Backup then runs the same flow for every provider:
 
 1. **Start.** Call the provider's backup tool. A reply with `archive_url`
    (or `download_url`) is ready to download. A reply with
@@ -140,16 +161,15 @@ provider:
    archive there; the response body is the JSON restore report
    (`partial_failure` / `failures` are surfaced like other restores).
 
-Links must be HTTPS, or HTTP on a loopback address. The tool names per
-provider are a data table in `app_data.go` (`appDataProfiles`):
+Links must be HTTPS, or HTTP on a loopback address. Without tags, or for a
+tagged tool without `io.apteva/backupArgs`, Backup sends
+`{scope_kind: "app_data", scope_id: <app>}` (plus `supports_streaming: true`
+on start). An untagged provider must offer `app_backup_snapshot`, answering
+with a link, and `app_backup_restore`. A provider that tags no restore tool
+can be backed up but not restored through Backup.
 
-| Provider | Backup | Status | Restore |
-|---|---|---|---|
-| `database` | `db_backup {install_wide: true, label}` | `db_backups_list` | `db_backup_restore` |
-| any other | `app_backup_snapshot {scope_kind, scope_id, supports_streaming}` | (none: must answer with a link) | `app_backup_restore {scope_kind, scope_id}` |
-
-Adding a provider is a row in that table and its name in
-`compatible_app_names`; no new code.
+Adding a provider is tags in its own yaml and its name in Backup's
+`compatible_app_names`; no Backup code.
 
 Backup checks the binding when a policy or run is created and again before
 every snapshot and restore, so unbinding a provider stops both. App-data

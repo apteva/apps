@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -17,10 +20,18 @@ import (
 // Database app's AptevaDB/Pebble stores, for example) hand Backup a
 // consistent archive instead of the raw files a platform snapshot copies.
 //
-// Backup reuses each provider's own backup tools. A profile names them; an
-// app without a profile is expected to offer the default names:
+// Backup runs the provider's own backup tools. The provider says which ones
+// in its apteva.yaml, by tagging them in provides.mcp_tools[].meta:
 //
-//	backup  (profile args, or {scope_kind:"app_data", scope_id:<app>, supports_streaming:true})
+//	io.apteva/backup:     start | status | restore
+//	io.apteva/backupArgs: {...}   fixed arguments Backup sends that tool
+//
+// Backup reads the tags from the provider's tools/list through the platform's
+// app proxy. A provider with no tags is expected to offer the default tools,
+// app_backup_snapshot and app_backup_restore, called with
+// {scope_kind:"app_data", scope_id:<app>}.
+//
+//	start   (backupArgs, or the scope args plus supports_streaming:true)
 //	  → {archive_url}             ready now: download it
 //	  → {id, state:"running"}     started: poll status until it is done
 //	status  {id, download:true}
@@ -28,7 +39,7 @@ import (
 //	    state running|done|failed; download_url (or downloadUrl) is a
 //	    one-time link to the finished backup as a gzip tar with
 //	    manifest.json at its root.
-//	restore (profile args, or {scope_kind, scope_id}) plus prepare_stream:true
+//	restore (backupArgs, or the scope args) plus prepare_stream:true
 //	  → {upload_url}              Backup POSTs the verified archive; the
 //	                              response body is the JSON restore report
 //
@@ -39,41 +50,144 @@ const (
 	appDataProviderRole = "app_data_provider"
 	appDataSnapshotTool = "app_backup_snapshot"
 	appDataRestoreTool  = "app_backup_restore"
+	appDataMetaRole     = "io.apteva/backup"
+	appDataMetaArgs     = "io.apteva/backupArgs"
 )
 
-// appDataProfile names a provider's existing backup tools and the fixed
-// arguments Backup sends them. Empty Args means the generic scope args.
-type appDataProfile struct {
-	Backup      string
-	BackupArgs  map[string]any
+// appDataTools are the provider tools Backup runs and the fixed arguments it
+// sends them. Nil args mean the generic scope args.
+type appDataTools struct {
+	Start       string
+	StartArgs   map[string]any
 	Status      string
 	Restore     string
 	RestoreArgs map[string]any
 }
 
-// appDataProfiles maps provider apps to their own tools. Adding a provider
-// is a row here plus its name in the role's compatible_app_names; the flow
-// itself is the same for every app.
-var appDataProfiles = map[string]appDataProfile{
-	"database": {
-		Backup:      "db_backup",
-		BackupArgs:  map[string]any{"install_wide": true, "label": "Backup app"},
-		Status:      "db_backups_list",
-		Restore:     "db_backup_restore",
-		RestoreArgs: map[string]any{},
-	},
+// providerTool is one entry of an app's MCP tools/list.
+type providerTool struct {
+	Name string         `json:"name"`
+	Meta map[string]any `json:"_meta"`
 }
 
-func appDataProfileFor(app string) appDataProfile {
-	if p, ok := appDataProfiles[app]; ok {
-		return p
+// providerToolLister lets tests answer tools/list without a platform.
+type providerToolLister interface {
+	ListAppTools(ctx context.Context, app string) ([]providerTool, error)
+}
+
+// appDataToolsFor reads which of the provider's tools are tagged for
+// backups. An app with no tags gets the default tools.
+func appDataToolsFor(opCtx context.Context, ctx *sdk.AppCtx, app string) (appDataTools, error) {
+	var (
+		tools []providerTool
+		err   error
+	)
+	if lister, ok := ctx.PlatformAPI().(providerToolLister); ok {
+		tools, err = lister.ListAppTools(opCtx, app)
+	} else {
+		tools, err = listProviderTools(opCtx, app)
 	}
-	return appDataProfile{Backup: appDataSnapshotTool, Restore: appDataRestoreTool}
+	if err != nil {
+		return appDataTools{}, fmt.Errorf("read %s's backup tools: %w", app, err)
+	}
+	return appDataToolsFromList(app, tools)
 }
 
-// args returns a fresh copy so callers can add keys without touching the
-// shared table.
-func (p appDataProfile) args(fixed map[string]any, s Scope) map[string]any {
+func appDataToolsFromList(app string, tools []providerTool) (appDataTools, error) {
+	var out appDataTools
+	tagged := false
+	for _, t := range tools {
+		role, _ := t.Meta[appDataMetaRole].(string)
+		if role == "" {
+			continue
+		}
+		tagged = true
+		var args map[string]any
+		if raw, ok := t.Meta[appDataMetaArgs]; ok && raw != nil {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				return appDataTools{}, fmt.Errorf("%s.%s: %s must be an object", app, t.Name, appDataMetaArgs)
+			}
+			args = m
+		}
+		var slot *string
+		switch role {
+		case "start":
+			slot, out.StartArgs = &out.Start, args
+		case "status":
+			slot = &out.Status
+		case "restore":
+			slot, out.RestoreArgs = &out.Restore, args
+		default:
+			return appDataTools{}, fmt.Errorf("%s.%s: unknown %s value %q", app, t.Name, appDataMetaRole, role)
+		}
+		if *slot != "" {
+			return appDataTools{}, fmt.Errorf("%s tags two %q backup tools: %s and %s", app, role, *slot, t.Name)
+		}
+		*slot = t.Name
+	}
+	if !tagged {
+		return appDataTools{Start: appDataSnapshotTool, Restore: appDataRestoreTool}, nil
+	}
+	if out.Start == "" {
+		return appDataTools{}, fmt.Errorf("%s tags backup tools but none as start", app)
+	}
+	return out, nil
+}
+
+// listProviderTools asks the bound provider for its tools/list through the
+// platform's app proxy. The platform checks the binding and, for a provider
+// installed in a project, runs the call in that project.
+func listProviderTools(opCtx context.Context, app string) ([]providerTool, error) {
+	token := os.Getenv("APTEVA_OUTBOUND_TOKEN")
+	if token == "" {
+		token = os.Getenv("APTEVA_APP_TOKEN")
+	}
+	gateway := strings.TrimRight(os.Getenv("APTEVA_GATEWAY_URL"), "/")
+	if token == "" || gateway == "" {
+		return nil, errors.New("platform gateway is not configured")
+	}
+	body := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	req, err := http.NewRequestWithContext(opCtx, http.MethodPost, gateway+"/api/apps/callback/apps/"+url.PathEscape(app)+"/proxy/mcp", body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	if id := os.Getenv("APTEVA_INSTALL_ID"); id != "" {
+		req.Header.Set("X-Apteva-App-Install-ID", id)
+	}
+	client := *platformTransferClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var rpc struct {
+		Result struct {
+			Tools []providerTool `json:"tools"`
+		} `json:"result"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &rpc); err != nil {
+		return nil, fmt.Errorf("decode tools/list: %w", err)
+	}
+	if rpc.Error != nil {
+		return nil, errors.New(rpc.Error.Message)
+	}
+	return rpc.Result.Tools, nil
+}
+
+// scopeArgs returns a fresh copy of fixed, or the generic scope args when
+// the provider declared none.
+func scopeArgs(fixed map[string]any, s Scope) map[string]any {
 	out := map[string]any{}
 	if fixed == nil {
 		out["scope_kind"] = appDataScopeKind
@@ -209,22 +323,25 @@ func decodeAppDataEntry(raw json.RawMessage, id string) (appDataBackupEntry, boo
 // streamAppDataSnapshot runs a provider's own backup: start it, wait until
 // the provider reports it done with a download link, then download it.
 func streamAppDataSnapshot(opCtx context.Context, ctx *sdk.AppCtx, dst io.Writer, scope Scope) (int64, string, error) {
-	profile := appDataProfileFor(scope.SourceApp)
 	app := scope.SourceApp
-	args := profile.args(profile.BackupArgs, scope)
-	if profile.BackupArgs == nil {
+	tools, err := appDataToolsFor(opCtx, ctx, app)
+	if err != nil {
+		return 0, "", err
+	}
+	args := scopeArgs(tools.StartArgs, scope)
+	if tools.StartArgs == nil {
 		args["supports_streaming"] = true
 	}
 	var started json.RawMessage
 	prepared := progressFrom(opCtx).wait()
-	err := sdk.CallAppResultContext(opCtx, ctx.PlatformAPI(), app, profile.Backup, args, &started)
+	err = sdk.CallAppResultContext(opCtx, ctx.PlatformAPI(), app, tools.Start, args, &started)
 	prepared()
 	if err != nil {
-		return 0, "", fmt.Errorf("%s.%s: %w", app, profile.Backup, err)
+		return 0, "", fmt.Errorf("%s.%s: %w", app, tools.Start, err)
 	}
 	var entry appDataBackupEntry
 	if err := json.Unmarshal(started, &entry); err != nil {
-		return 0, "", fmt.Errorf("decode %s.%s reply: %w", app, profile.Backup, err)
+		return 0, "", fmt.Errorf("decode %s.%s reply: %w", app, tools.Start, err)
 	}
 	entry.raw = started
 	var withManifest struct {
@@ -235,10 +352,10 @@ func streamAppDataSnapshot(opCtx context.Context, ctx *sdk.AppCtx, dst io.Writer
 		if entry.State == "failed" {
 			return 0, "", fmt.Errorf("%s backup %s failed: %s", app, entry.ID, entry.Error)
 		}
-		if entry.ID == "" || profile.Status == "" {
-			return 0, "", fmt.Errorf("%s.%s returned neither a download link nor a backup id to follow", app, profile.Backup)
+		if entry.ID == "" || tools.Status == "" {
+			return 0, "", fmt.Errorf("%s.%s returned neither a download link nor a backup id to follow", app, tools.Start)
 		}
-		if entry, err = waitAppDataBackup(opCtx, ctx, app, profile.Status, entry.ID); err != nil {
+		if entry, err = waitAppDataBackup(opCtx, ctx, app, tools.Status, entry.ID); err != nil {
 			return 0, "", err
 		}
 		withManifest.Manifest = nil

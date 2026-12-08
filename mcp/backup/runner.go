@@ -396,10 +396,7 @@ func providerSnapshotTool(scope Scope) (string, error) {
 		}
 		return "fleet_tenant_snapshot", nil
 	case appDataScopeKind:
-		if err := validateAppDataScope(scope); err != nil {
-			return "", err
-		}
-		return appDataProfileFor(scope.SourceApp).Backup, nil
+		return "", errors.New("app_data tools are read from the provider's tool tags")
 	default:
 		return "", fmt.Errorf("unsupported backup scope %q", scope.Kind)
 	}
@@ -413,10 +410,7 @@ func providerRestoreTool(scope Scope) (string, error) {
 		}
 		return "fleet_tenant_restore", nil
 	case appDataScopeKind:
-		if err := validateAppDataScope(scope); err != nil {
-			return "", err
-		}
-		return appDataProfileFor(scope.SourceApp).Restore, nil
+		return "", errors.New("app_data tools are read from the provider's tool tags")
 	default:
 		return "", fmt.Errorf("unsupported restore scope %q", scope.Kind)
 	}

@@ -17,9 +17,10 @@ import (
 )
 
 // appDataProviderPlatform plays a provider app bound to Backup's
-// app_data_provider role. As "database" it answers with Database's own
-// tools (db_backup starts, db_backups_list reports, db_backup_restore takes
-// an upload); any other app answers the default app_backup_* contract.
+// app_data_provider role. As "database" it tags its own tools the way
+// Database's apteva.yaml does (db_backup starts, db_backups_list reports,
+// db_backup_restore takes an upload); any other app tags nothing and answers
+// the default app_backup_* contract.
 type appDataProviderPlatform struct {
 	tk.BasePlatformClient
 	bound      bool
@@ -32,6 +33,29 @@ type appDataProviderPlatform struct {
 	polls     int
 	failState string
 	noLink    bool
+	// noRestoreTag drops the restore tag; toolsErr fails tools/list.
+	noRestoreTag bool
+	toolsErr     error
+	listed       []string
+}
+
+func (p *appDataProviderPlatform) ListAppTools(_ context.Context, app string) ([]providerTool, error) {
+	p.listed = append(p.listed, app)
+	if p.toolsErr != nil {
+		return nil, p.toolsErr
+	}
+	if app != "database" {
+		return []providerTool{{Name: "files_list"}}, nil
+	}
+	tools := []providerTool{
+		{Name: "db_backup", Meta: map[string]any{appDataMetaRole: "start", appDataMetaArgs: map[string]any{"install_wide": true}}},
+		{Name: "db_backups_list", Meta: map[string]any{appDataMetaRole: "status"}},
+		{Name: "db_query"},
+	}
+	if !p.noRestoreTag {
+		tools = append(tools, providerTool{Name: "db_backup_restore", Meta: map[string]any{appDataMetaRole: "restore", appDataMetaArgs: map[string]any{}}})
+	}
+	return tools, nil
 }
 
 func (p *appDataProviderPlatform) WhoAmI() (*sdk.InstallIdentity, error) {
@@ -188,7 +212,7 @@ func TestAppDataScopeRequiresBoundListedProvider(t *testing.T) {
 	}
 }
 
-func TestAppDataDefaultContractForAppsWithoutProfile(t *testing.T) {
+func TestAppDataDefaultContractForAppsWithoutTags(t *testing.T) {
 	archive := makeSnapshotArchive(t, true)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(archive) }))
 	defer server.Close()
@@ -206,8 +230,9 @@ func TestAppDataDefaultContractForAppsWithoutProfile(t *testing.T) {
 	if strings.Join(platform.calls, ",") != "storage."+appDataSnapshotTool || platform.inputs[0]["supports_streaming"] != true {
 		t.Fatalf("calls=%v inputs=%v", platform.calls, platform.inputs)
 	}
-	if tool, _ := providerRestoreTool(Scope{Kind: appDataScopeKind, SourceApp: "storage"}); tool != appDataRestoreTool {
-		t.Fatalf("restore tool = %s", tool)
+	tools, err := appDataToolsFor(context.Background(), ctx, "storage")
+	if err != nil || tools.Restore != appDataRestoreTool || tools.RestoreArgs != nil {
+		t.Fatalf("tools = %+v, %v", tools, err)
 	}
 }
 
@@ -239,5 +264,83 @@ func TestAppDataStatusReplyShapes(t *testing.T) {
 	list := json.RawMessage(`{"backups":[{"id":"b0","state":"done"}]}`)
 	if _, ok, _ := decodeAppDataEntry(list, "b1"); ok {
 		t.Fatal("found a backup that is not listed")
+	}
+}
+
+func TestAppDataToolTagErrors(t *testing.T) {
+	tag := func(name, role string, args any) providerTool {
+		meta := map[string]any{appDataMetaRole: role}
+		if args != nil {
+			meta[appDataMetaArgs] = args
+		}
+		return providerTool{Name: name, Meta: meta}
+	}
+	for name, c := range map[string]struct {
+		tools []providerTool
+		want  string
+	}{
+		"two starts":   {[]providerTool{tag("a", "start", nil), tag("b", "start", nil)}, "two \"start\""},
+		"unknown role": {[]providerTool{tag("a", "begin", nil)}, "unknown"},
+		"args shape":   {[]providerTool{tag("a", "start", "install_wide")}, "must be an object"},
+		"no start":     {[]providerTool{tag("a", "status", nil)}, "none as start"},
+	} {
+		if _, err := appDataToolsFromList("x", c.tools); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+	}
+}
+
+func TestAppDataToolListFailuresStopTheRun(t *testing.T) {
+	manifest := (&App{}).Manifest()
+	platform := &appDataProviderPlatform{bound: true, toolsErr: fmt.Errorf("http 403: target app is not bound")}
+	ctx := sdk.NewAppCtxForTest(&manifest, openTestDB(t), sdk.Config{}, platform, silentLogger{})
+	_, _, err := streamProviderSnapshot(context.Background(), ctx, io.Discard, Scope{Kind: appDataScopeKind, SourceApp: "database"})
+	if err == nil || !strings.Contains(err.Error(), "read database's backup tools") || len(platform.calls) != 0 {
+		t.Fatalf("err = %v calls = %v", err, platform.calls)
+	}
+
+	platform = &appDataProviderPlatform{bound: true, noRestoreTag: true}
+	ctx = sdk.NewAppCtxForTest(&manifest, openTestDB(t), sdk.Config{}, platform, silentLogger{})
+	run := &Run{Scope: Scope{Kind: appDataScopeKind, SourceApp: "database"}}
+	if _, err := restoreProviderRunStream(context.Background(), ctx, run, strings.NewReader("x")); err == nil || !strings.Contains(err.Error(), "tags no restore tool") {
+		t.Fatalf("restore err = %v", err)
+	}
+}
+
+func TestListProviderToolsThroughAppProxy(t *testing.T) {
+	var gotPath, gotAuth, gotInstall, gotMethod string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotAuth, gotInstall = r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("X-Apteva-App-Install-ID")
+		var body struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotMethod = body.Method
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"db_backup","_meta":{"io.apteva/backup":"start","io.apteva/backupArgs":{"install_wide":true}}},{"name":"db_query"}]}}`))
+	}))
+	defer server.Close()
+	t.Setenv("APTEVA_GATEWAY_URL", server.URL)
+	t.Setenv("APTEVA_OUTBOUND_TOKEN", "")
+	t.Setenv("APTEVA_APP_TOKEN", "app-token")
+	t.Setenv("APTEVA_INSTALL_ID", "12")
+	list, err := listProviderTools(context.Background(), "database")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/api/apps/callback/apps/database/proxy/mcp" || gotAuth != "Bearer app-token" || gotInstall != "12" || gotMethod != "tools/list" {
+		t.Fatalf("path=%q auth=%q install=%q method=%q", gotPath, gotAuth, gotInstall, gotMethod)
+	}
+	tools, err := appDataToolsFromList("database", list)
+	if err != nil || tools.Start != "db_backup" || tools.StartArgs["install_wide"] != true || tools.Restore != "" {
+		t.Fatalf("tools = %+v, %v", tools, err)
+	}
+
+	refused := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "project_id required for global app installs", http.StatusBadRequest)
+	}))
+	defer refused.Close()
+	t.Setenv("APTEVA_GATEWAY_URL", refused.URL)
+	if _, err := listProviderTools(context.Background(), "database"); err == nil || !strings.Contains(err.Error(), "http 400") {
+		t.Fatalf("refused: %v", err)
 	}
 }
