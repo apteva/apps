@@ -26,6 +26,15 @@ func strictAttributeValueInputSchema() map[string]any {
 	}
 }
 
+// attributeWritesInputSchema is the {key,value,source?} array shared by
+// contacts_create and contacts_update patches. Keys must already be defined
+// for the project; one unknown key rejects the whole call.
+func attributeWritesInputSchema(description string) map[string]any {
+	attribute := schemaObject(map[string]any{"key": map[string]any{"type": "string", "minLength": 1, "description": "An existing project attribute key from contacts_attribute_definitions_list."}, "value": strictAttributeValueInputSchema(), "source": map[string]any{"type": "string", "description": "Optional per-attribute provenance overriding the outer source."}}, []string{"key", "value"})
+	attribute["additionalProperties"] = false
+	return map[string]any{"type": "array", "items": attribute, "description": description, "examples": []any{[]any{map[string]any{"key": "lead_score", "value": 88}, map[string]any{"key": "do_not_contact", "value": false}}}}
+}
+
 func contactPatchInputSchema() map[string]any {
 	properties := map[string]any{}
 	for _, key := range []string{"first_name", "last_name", "display_name", "pronouns", "company", "job_title"} {
@@ -43,9 +52,7 @@ func contactPatchInputSchema() map[string]any {
 	}, []string{"kind", "value"})
 	channel["additionalProperties"] = false
 	properties["channels"] = map[string]any{"type": "array", "maxItems": 100, "items": channel, "description": "Replaces the entire channel list, including primary markers. Omit to keep it unchanged; [] removes all channels. primary_email/primary_phone are read-only mirrors."}
-	attribute := schemaObject(map[string]any{"key": map[string]any{"type": "string", "minLength": 1}, "value": strictAttributeValueInputSchema(), "source": map[string]any{"type": "string", "description": "Optional per-attribute provenance overriding the outer source."}}, []string{"key", "value"})
-	attribute["additionalProperties"] = false
-	properties["attributes"] = map[string]any{"type": "array", "items": attribute, "description": "Array of {key,value,source?}, NOT a key/value dictionary. Updates only listed attributes; omitted keys and [] leave existing values unchanged. Explicit value:null clears an optional attribute. Definitions must already exist; discover with contacts_attribute_definitions_list.", "examples": []any{[]any{map[string]any{"key": "lead_score", "value": 88}, map[string]any{"key": "do_not_contact", "value": false}}}}
+	properties["attributes"] = attributeWritesInputSchema("Array of {key,value,source?}, NOT a key/value dictionary. Updates only listed attributes; omitted keys and [] leave existing values unchanged. Explicit value:null clears an optional attribute. Definitions must already exist; discover with contacts_attribute_definitions_list.")
 	schema := schemaObject(properties, nil)
 	schema["additionalProperties"] = false
 	return schema

@@ -257,3 +257,32 @@ func TestMessageToolDescriptionsWarnAboutExternalSideEffects(t *testing.T) {
 		}
 	}
 }
+
+// CRM 0.12.1: an agent put an invented key (proposals_client_id) on
+// contacts_create. The create guidance, schema and error must steer it to
+// the defined keys instead of to contacts_define_attribute.
+func TestCreateGuidance_DefinedAttributeKeysOnly(t *testing.T) {
+	for _, tool := range (&App{}).MCPTools() {
+		switch tool.Name {
+		case "contacts_create", "contacts_upsert_by_channel":
+			if !strings.Contains(tool.Description, "contacts_attribute_definitions_list") {
+				t.Errorf("%s description does not point to contacts_attribute_definitions_list", tool.Name)
+			}
+		}
+		if tool.Name == "contacts_create" {
+			props, _ := tool.InputSchema["properties"].(map[string]any)
+			attrs, _ := props["attributes"].(map[string]any)
+			if _, ok := attrs["items"].(map[string]any); !ok {
+				t.Errorf("contacts_create attributes schema has no item shape: %v", attrs)
+			}
+		}
+	}
+	ctx := newTestCtx(t)
+	_, err := (&App{}).toolCreate(ctx, map[string]any{
+		"display_name": "Alaire Living",
+		"attributes":   []any{map[string]any{"key": "proposals_client_id", "value": "2"}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "contacts_attribute_definitions_list") {
+		t.Fatalf("error=%v, want a pointer to contacts_attribute_definitions_list", err)
+	}
+}

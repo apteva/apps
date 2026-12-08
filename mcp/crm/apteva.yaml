@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: crm
 display_name: CRM
-version: 0.12.0
+version: 0.12.1
 description: |
   Contacts store for Apteva agents and human teams. Multi-value channels
   (emails, phones, social), typed custom attributes with provenance,
@@ -108,11 +108,11 @@ provides:
     - name: contacts_get_context
       description: Authoritative pre-flight read with complete current state plus bounded recent activities, conversations, and opportunities with truncation metadata.
     - name: contacts_create
-      description: Create a contact with channels, tags, and attributes.
+      description: "Create a contact with channels, tags, and attributes. attributes is an array of {key,value,source?} using only keys from contacts_attribute_definitions_list; an unknown key rejects the whole create, so never invent keys."
     - name: contacts_update
       description: "Partial-patch a contact with patch.attributes as an array of {key,value,source?}; native JSON types, not a key/value dictionary. Attributes merge by key; explicit value:null clears optional values and missing value is rejected. channels replaces the list. Discover definitions first and verify readback."
     - name: contacts_upsert_by_channel
-      description: Find-or-create by email or phone. Returns was_created.
+      description: Find-or-create by email or phone. Returns was_created. defaults.attributes uses only defined keys, like contacts_create.
     - name: contacts_verify_email
       description: Re-check one stored email channel, optionally including a direct SMTP probe, and persist its deliverability metadata.
     - name: contacts_merge
@@ -578,7 +578,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: crm/v0.12.0
+    ref: crm/v0.12.1
     entry: mcp/crm
   port: 8080
   health_check: /health
