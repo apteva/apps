@@ -79,6 +79,11 @@ customer conversations, lists, segments, opportunities, and pipelines.
   (keys, types, required flags, allowed `enum_values`, labels and system flags)
   and `count`, including built-in defaults without database writes. Do not guess
   keys/options or use `contacts_define_attribute` just to inspect definitions.
+- The same applies to `contacts_create` and `contacts_upsert_by_channel`
+  `defaults`: `attributes` takes only defined keys. One unknown key rejects
+  the whole create and saves nothing. Never invent a key to store something
+  (an id from another app, a note); put it in a note or tag instead, and only
+  call `contacts_define_attribute` when the operator asked for a new field.
 - Batch updates use **an array inside patch.attributes**, not a dictionary:
   `{"id":123,"patch":{"attributes":[{"key":"lead_score","value":88},{"key":"do_not_contact","value":false}]},"source":"agent:Research"}`.
   Each item requires key/value and may override source. Update patches require

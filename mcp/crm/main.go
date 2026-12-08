@@ -367,8 +367,11 @@ func (a *App) coreMCPTools() []sdk.Tool {
 			Handler: a.toolGetContext,
 		},
 		{
-			Name:        "contacts_create",
-			Description: "Create a contact. Args: first_name, last_name, display_name, company, job_title, channels [{kind,value,label,is_primary}], tags [string], attributes [{key,value}], source, list_ids [int|slug] / list_id (add the new contact to these lists directly).",
+			Name: "contacts_create",
+			Description: "Create a contact. Args: first_name, last_name, display_name, company, job_title, channels [{kind,value,label,is_primary}], tags [string], attributes [{key,value,source?}], source, list_ids [int|slug] / list_id (add the new contact to these lists directly). " +
+				"attributes only accepts keys already defined for this project: call contacts_attribute_definitions_list first and use only the keys it returns; never invent a key (e.g. an id from another app). Values use native JSON types matching the definition (number=88, bool=false, multi_select=[allowed strings]). " +
+				"The create is all-or-nothing: one unknown key or invalid value rejects the whole call and saves nothing. Keep anything without a defined key out of attributes (put it in a note via contacts_log_activity or a tag); call contacts_define_attribute only when the operator asked for a new field. " +
+				"Example: {\"display_name\":\"Acme\",\"company\":\"Acme\",\"tags\":[\"prospect\"],\"attributes\":[{\"key\":\"lead_score\",\"value\":88}],\"source\":\"agent:Sales\"}. Read back with contacts_get.",
 			InputSchema: schemaObject(map[string]any{
 				"first_name":   map[string]any{"type": "string"},
 				"last_name":    map[string]any{"type": "string"},
@@ -378,7 +381,7 @@ func (a *App) coreMCPTools() []sdk.Tool {
 				"job_title":    map[string]any{"type": "string"},
 				"channels":     map[string]any{"type": "array"},
 				"tags":         map[string]any{"type": "array"},
-				"attributes":   map[string]any{"type": "array"},
+				"attributes":   attributeWritesInputSchema("Array of {key,value,source?}, NOT a key/value dictionary. Every key must already be defined for the project (contacts_attribute_definitions_list); an unknown key rejects the whole create."),
 				"source":       map[string]any{"type": "string"},
 				"list_ids":     map[string]any{"type": "array"},
 				"list_id":      map[string]any{"type": "string"},
@@ -397,7 +400,7 @@ func (a *App) coreMCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "contacts_upsert_by_channel",
-			Description: "Find-or-create by email/phone. Returns {contact, was_created}. Args: kind (email|phone), value, defaults (subset of contact fields used only on create), source, list_ids [int|slug] / list_id (ensure the contact is in these lists, whether found or created).",
+			Description: "Find-or-create by email/phone. Returns {contact, was_created}. Args: kind (email|phone), value, defaults (subset of contact fields used only on create), source, list_ids [int|slug] / list_id (ensure the contact is in these lists, whether found or created). defaults.attributes follows contacts_create: an array of {key,value} using only keys from contacts_attribute_definitions_list; an unknown key rejects the call and creates nothing.",
 			InputSchema: schemaObject(map[string]any{
 				"kind":     map[string]any{"type": "string"},
 				"value":    map[string]any{"type": "string"},
@@ -3279,7 +3282,7 @@ func resolveAttributeDefinition(db sqlQueryExecer, pid, key string) (*attributeD
 		pid, key,
 	).Scan(&def.ID, &def.Type, &def.EnumJSON, &required)
 	if err == sql.ErrNoRows {
-		return nil, fmt.Errorf("attribute %q not defined — call contacts_define_attribute first", key)
+		return nil, fmt.Errorf("attribute %q not defined in this project — list the defined keys with contacts_attribute_definitions_list and use one of those, or leave the value out (a note or tag can hold it); call contacts_define_attribute only when the operator asked for a new field", key)
 	}
 	if err != nil {
 		return nil, err
