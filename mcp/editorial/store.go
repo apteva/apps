@@ -845,3 +845,106 @@ func settingsView(s Settings, args map[string]any) (Settings, error) {
 	}
 	return out, nil
 }
+
+// brandUpdateArgs turns a one-brand edit into a settings_update for the whole
+// list. Other brands go back without operating_profile, which saveSettings
+// reads as "keep the stored one", so they cannot be overwritten.
+func brandUpdateArgs(db queryer, pid string, args map[string]any) (map[string]any, error) {
+	id := strings.TrimSpace(str(args, "brand_id"))
+	if id == "" {
+		return nil, invalid("brand_id is required")
+	}
+	_, full := args["operating_profile"]
+	patch, hasPatch := args["profile_patch"]
+	if full && hasPatch {
+		return nil, invalid("pass operating_profile (replace) or profile_patch (merge), not both")
+	}
+	s, e := getSettings(db, pid)
+	if e != nil {
+		return nil, e
+	}
+	revision := s.Revision
+	if _, ok := args["revision"]; ok {
+		revision = number(args, "revision")
+	}
+	var brands []any
+	found := false
+	for _, b := range s.Brands {
+		m, e := brandMap(b)
+		if e != nil {
+			return nil, e
+		}
+		if b.ID != id {
+			delete(m, "operating_profile")
+			brands = append(brands, m)
+			continue
+		}
+		found = true
+		brands = append(brands, editBrand(m, b.OperatingProfile, args, patch, hasPatch))
+	}
+	if !found {
+		if strings.TrimSpace(str(args, "name")) == "" {
+			return nil, invalid(fmt.Sprintf("brand %s does not exist yet; pass name to add it", id))
+		}
+		brands = append(brands, editBrand(map[string]any{"id": id}, nil, args, patch, hasPatch))
+	}
+	return map[string]any{"revision": revision, "brands": brands}, nil
+}
+
+func brandMap(b Brand) (map[string]any, error) {
+	b.ProfileSummary = nil
+	raw, e := json.Marshal(b)
+	if e != nil {
+		return nil, e
+	}
+	m := map[string]any{}
+	return m, json.Unmarshal(raw, &m)
+}
+
+func editBrand(m, stored map[string]any, args map[string]any, patch any, hasPatch bool) map[string]any {
+	for k, v := range args {
+		if k != "brand_id" && k != "revision" && k != "profile_patch" {
+			m[k] = v
+		}
+	}
+	if hasPatch {
+		merged, _ := mergePatch(cloneJSON(stored), patch).(map[string]any)
+		if merged == nil {
+			merged = map[string]any{}
+		}
+		m["operating_profile"] = merged
+	} else if _, ok := args["operating_profile"]; !ok {
+		delete(m, "operating_profile")
+	}
+	return m
+}
+
+// mergePatch applies an RFC 7396 JSON merge patch.
+func mergePatch(target, patch any) any {
+	p, ok := patch.(map[string]any)
+	if !ok {
+		return patch
+	}
+	t, ok := target.(map[string]any)
+	if !ok {
+		t = map[string]any{}
+	}
+	for k, v := range p {
+		if v == nil {
+			delete(t, k)
+			continue
+		}
+		t[k] = mergePatch(t[k], v)
+	}
+	return t
+}
+
+func cloneJSON(v map[string]any) any {
+	if v == nil {
+		return map[string]any{}
+	}
+	raw, _ := json.Marshal(v)
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	return out
+}
