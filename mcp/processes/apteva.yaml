@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: processes
 display_name: Processes
-version: 0.33.0
+version: 0.34.0
 description: Create and run company procedures. Processes automatically attaches its coordination tools to executing agents before dispatch. Executors must also have any apps required by their steps attached and configured.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/processes
@@ -67,7 +67,7 @@ provides:
     - { name: list, description: "Find procedure discovery metadata; follow reread references for full instructions." }
     - { name: get, description: "Read current content and version metadata, or one requested immutable definition." }
     - { name: validate_definition, description: Validate and normalize a semantic procedure without saving it. }
-    - { name: create, description: Create an unassigned draft company procedure. }
+    - { name: create, description: "Create an unassigned draft company procedure; all procedure fields go inside definition." }
     - { name: update, description: Replace the complete definition with an immutable draft revision. }
     - { name: patch, description: "Edit selected fields or steps/parameters by key; receive a compact immutable draft revision receipt." }
     - { name: start, description: "Start one execution of an active assignment. Processes automatically attaches its coordination tools to executing agents before dispatch. Executors must also have any apps required by their steps attached and configured." }
@@ -147,7 +147,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: processes/v0.33.0
+    ref: processes/v0.34.0
     entry: mcp/processes
   port: 8080
   health_check: /health

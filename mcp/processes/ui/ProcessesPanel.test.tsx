@@ -572,7 +572,9 @@ test("project Assignments tab lists assignments and opens their runs", async () 
   await click("Assignments");
   expect(document.querySelector('table[aria-label="Project assignments"]')?.textContent).toContain("Monday digest");
   expect(document.body.textContent).toContain("1 in progress");
-  expect(document.querySelector('table[aria-label="Project assignments"]')?.textContent).toContain("v4 latest");
+  expect([...document.querySelectorAll('table[aria-label="Project assignments"] .assignment-sop')].map((x) => [...x.children].map((c) => c.textContent).join(" "))).toContain("Weekly review v4 latest");
+  // Every row has the same two-line cells.
+  expect(document.querySelectorAll('table[aria-label="Project assignments"] tbody tr td:first-child .cell-sub').length).toBe(1);
   // An archived assignment's blocked run is not work in progress.
   expect(document.querySelector('table[aria-label="Project assignments"]')?.textContent).not.toContain("Daily Patreon analytics");
   expect([...document.querySelectorAll(".stat")].find((x) => x.textContent?.includes("Runs in progress"))?.querySelector("strong")?.textContent).toBe("1");
@@ -597,6 +599,60 @@ test("project Assignments tab lists assignments and opens their runs", async () 
   await click("×");
   expect(document.querySelector(".filter-chip")).toBeNull();
 });
+test("project Assignments tab groups assignments of one SOP into an expandable row", async () => {
+  await mount({}, {}, {
+    runs: [
+      { id: "r1", process_id: "p", process_name: "Weekly review", version: 1, assignment_id: "a1", state: "running", current_step: "Checking evidence", created_at: "2026-09-23T10:00:00Z" },
+    ],
+    next_cursor: "older",
+  });
+  const read = globalThis.fetch;
+  const requests: string[] = [];
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    requests.push(String(url));
+    if (String(url).split("?")[0].endsWith("/processes/assignments"))
+      return Response.json({ assignments: [
+        { id: "a1", process_id: "p", name: "Monday digest", owner_agent_id: 7, status: "active", process_name: "Weekly review", process_status: "active", process_version: 4, run_count: 3, ongoing_count: 1, last_run_id: "r1", last_run_state: "running", last_run_at: "2026-09-23T10:00:00Z", parameters: {}, revision: 1, procedure_version: 1, follow_latest: true, sync_pending: false, sync_error: "" },
+        { id: "a3", process_id: "p", name: "Friday digest", owner_agent_id: 8, status: "active", process_name: "Weekly review", process_status: "active", process_version: 4, run_count: 2, ongoing_count: 0, blocked_count: 1, last_run_id: "r3", last_run_state: "completed", last_run_at: "2026-09-25T10:00:00Z", parameters: {}, revision: 1, procedure_version: 4, follow_latest: false, sync_pending: false, sync_error: "" },
+        { id: "a2", process_id: "p2", name: "Daily Patreon analytics", owner_agent_id: 8, status: "archived", process_name: "Patreon pass", process_status: "active", process_version: 10, run_count: 9, ongoing_count: 0, blocked_count: 1, last_run_id: "r9", last_run_state: "blocked", last_run_at: "2026-11-30T18:00:00Z", parameters: {}, revision: 3, procedure_version: 10, follow_latest: true, sync_pending: false, sync_error: "" },
+      ] });
+    return read(url as string, init);
+  }) as typeof fetch;
+  await click("Assignments");
+  const table = () => document.querySelector('table[aria-label="Project assignments"]')!;
+  const group = () => table().querySelector("tr.group")!;
+  expect(table().querySelectorAll("tbody tr").length).toBe(1);
+  expect(group().getAttribute("aria-expanded")).toBe("false");
+  expect(group().textContent).toContain("Weekly review");
+  expect(group().textContent).toContain("2 assignments");
+  expect(group().textContent).toContain("1 blocked");
+  expect(group().textContent).toContain("completed");
+  expect(table().textContent).not.toContain("Monday digest");
+  await act(async () => { (group().querySelector(".group-toggle") as HTMLButtonElement).click(); });
+  expect(group().getAttribute("aria-expanded")).toBe("true");
+  expect([...table().querySelectorAll("tr.child")].map((r) => r.querySelector(".assignment-title button")?.textContent)).toEqual(["Monday digest", "Friday digest"]);
+  // Searching opens the matching group.
+  await act(async () => { (group().querySelector(".group-toggle") as HTMLButtonElement).click(); });
+  const search = document.querySelector<HTMLInputElement>('[aria-label="Search assignments"]')!;
+  await act(async () => {
+    const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+    set.call(search, "friday");
+    search.dispatchEvent(new window.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  // One match left: it shows as a plain row.
+  expect(table().querySelector("tr.group")).toBeNull();
+  expect([...table().querySelectorAll("tbody tr")].map((r) => r.querySelector(".assignment-title button")?.textContent)).toEqual(["Friday digest"]);
+  await act(async () => {
+    const set = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+    set.call(search, "weekly");
+    search.dispatchEvent(new window.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  // Several matches in one SOP: the group opens on its own.
+  expect(group().getAttribute("aria-expanded")).toBe("true");
+  expect(table().querySelectorAll("tr.child").length).toBe(2);
+  globalThis.fetch = read;
+});
+
 
 test("assignment offers step-by-step run and freezes the selected mode in start", async () => {
   const steps = [

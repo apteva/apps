@@ -2,6 +2,13 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Grouped assignments and clear definition errors (0.34.0)
+
+The project Assignments tab has rows of one height and groups assignments of
+the same SOP into one expandable row. `create`, `update` and
+`validate_definition` say when procedure fields are not inside `definition`.
+See `docs-release-0.34.0.md`.
+
 ## Live edits of active assignments (0.33.0)
 
 `assignment_update` edits an active assignment in place, with no pause. It
