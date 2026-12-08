@@ -166,6 +166,12 @@ func itemProperties(keys []string) map[string]any {
 	if field, ok := p["reviewer"].(map[string]any); ok {
 		field["description"] = "Free-text reviewer name. Required when approval is approved."
 	}
+	if field, ok := p["sources"].(map[string]any); ok {
+		field["description"] = "Web links only: each entry must be a full http:// or https:// URL, e.g. https://example.com/brief. Put plain-text source notes (who asked, which conversation, record ids) in body instead."
+	}
+	if field, ok := p["attachments"].(map[string]any); ok {
+		field["description"] = "Web links only: each entry must be a full http:// or https:// URL. For project files use media with storage_file_id."
+	}
 	return p
 }
 

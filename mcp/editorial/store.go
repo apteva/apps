@@ -217,9 +217,14 @@ func validateItem(d *ItemData, s Settings) error {
 			return e
 		}
 	}
-	for _, v := range append(append([]string{}, d.Sources...), d.Attachments...) {
-		if e := validateURL(v); e != nil {
-			return e
+	for _, l := range []struct {
+		name string
+		vals []string
+	}{{"sources", d.Sources}, {"attachments", d.Attachments}} {
+		for _, v := range l.vals {
+			if validateURL(v) != nil {
+				return invalid(fmt.Sprintf("%s takes web links only (full http or https URLs); %q is not one. Put plain-text notes in body", l.name, v))
+			}
 		}
 	}
 	if d.Sources == nil {
