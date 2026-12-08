@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: backup
 display_name: Backup
-version: 0.3.7
+version: 0.3.8
 description: |
   Verified platform snapshots stored on local disk, AWS S3, or Cloudflare R2,
   with durable scheduling, isolated retention, and optional encryption.
@@ -68,7 +68,8 @@ provides:
     - name: backup_list
       description: List past backup runs with size, destination, scope, and status.
     - name: backup_restore
-      description: Verify and restore a past backup after explicit operator confirmation.
+      description: Verify and restore a past backup after explicit operator confirmation. Not available to agents; restores start from the Backup panel.
+      exposure: app_only
   ui_panels:
     - slot: project.page
       label: Backup
@@ -80,7 +81,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: backup/v0.3.7
+    ref: backup/v0.3.8
     entry: mcp/backup
   port: 8080
   health_check: /health

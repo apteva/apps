@@ -49,7 +49,7 @@ func prepareStoredSnapshot(ctx *sdk.AppCtx, rawPath string, rawSize int64, rawSH
 		return "", 0, "", false, cleanup, err
 	}
 	defer in.Close()
-	out, err := os.CreateTemp("", "apteva-snapshot-*.tar.gz.age")
+	out, err := os.CreateTemp(backupTempDir(), "apteva-snapshot-*.tar.gz.age")
 	if err != nil {
 		return "", 0, "", false, cleanup, err
 	}
@@ -86,7 +86,7 @@ func prepareStoredSnapshot(ctx *sdk.AppCtx, rawPath string, rawSize int64, rawSH
 // encrypting through a pipe when configured. This avoids keeping raw and
 // encrypted copies on the local disk at the same time.
 func putStoredSnapshot(opCtx context.Context, ctx *sdk.AppCtx, destination Destination_writer, key, rawPath string, rawSize int64, rawSHA string) (size int64, sha string, encrypted bool, err error) {
-	passphrase := backupPassphrase(ctx)
+	passphrase := runPassphrase(opCtx, func() string { return backupPassphrase(ctx) })
 	opCtx = context.WithValue(opCtx, uploadSizeContextKey{}, rawSize)
 	if passphrase == "" {
 		in, openErr := os.Open(rawPath)
@@ -94,7 +94,7 @@ func putStoredSnapshot(opCtx context.Context, ctx *sdk.AppCtx, destination Desti
 			return 0, "", false, openErr
 		}
 		defer in.Close()
-		if putErr := destination.Put(opCtx, key, in, rawSize); putErr != nil {
+		if putErr := destination.Put(opCtx, key, &progressFile{File: in, progress: progressFrom(opCtx)}, rawSize); putErr != nil {
 			return 0, "", false, putErr
 		}
 		return rawSize, rawSHA, false, nil
@@ -183,7 +183,7 @@ func decryptStoredSnapshot(ctx *sdk.AppCtx, encryptedPath string) (string, func(
 	if err != nil {
 		return "", func() {}, fmt.Errorf("decrypt backup: %w", err)
 	}
-	out, err := os.CreateTemp("", "apteva-restored-*.tar.gz")
+	out, err := os.CreateTemp(backupTempDir(), "apteva-restored-*.tar.gz")
 	if err != nil {
 		return "", func() {}, err
 	}
@@ -210,8 +210,8 @@ func decryptStoredSnapshot(ctx *sdk.AppCtx, encryptedPath string) (string, func(
 // restore. The stored encrypted object has already been downloaded and
 // SHA-verified before this is called, so streaming preserves verify-before-
 // restore semantics while cutting temporary disk usage roughly in half.
-func openDecryptedSnapshot(ctx *sdk.AppCtx, encryptedPath string) (io.ReadCloser, error) {
-	passphrase := backupPassphrase(ctx)
+func openDecryptedSnapshot(opCtx context.Context, ctx *sdk.AppCtx, encryptedPath string) (io.ReadCloser, error) {
+	passphrase := runPassphrase(opCtx, func() string { return backupPassphrase(ctx) })
 	if passphrase == "" {
 		return nil, fmt.Errorf("backup is encrypted but encryption_passphrase is not configured")
 	}

@@ -332,6 +332,7 @@ func instanceRequest(ctx context.Context, op *instanceOperation, method, url str
 	return resp, nil
 }
 func waitInstanceOperation(opCtx context.Context, ctx *sdk.AppCtx, op *instanceOperation, base string, runID int64, wanted string) (map[string]any, error) {
+	lastDisplay := ""
 	for {
 		status, e := readInstanceStatus(opCtx, op, base)
 		if e != nil {
@@ -345,6 +346,12 @@ func waitInstanceOperation(opCtx context.Context, ctx *sdk.AppCtx, op *instanceO
 		display := "instance " + stage
 		if files, ok := status["files"].(float64); ok {
 			display += fmt.Sprintf(" (%d files)", int64(files))
+		}
+		// The helper works remotely without sending bytes; a changing stage or
+		// file count is the progress signal for the idle deadline.
+		if display != lastDisplay {
+			progressFrom(opCtx).touch()
+			lastDisplay = display
 		}
 		if strings.HasPrefix(op.Kind, "restore-") {
 			_, e = ctx.AppDB().Exec(`UPDATE runs SET stage=? WHERE id=? AND status='success'`, "instance restore "+stage, runID)
@@ -445,7 +452,7 @@ func restoreInstanceRun(opCtx context.Context, ctx *sdk.AppCtx, run *Run, body i
 	if _, e = probeInstance(ctx, target, nil); e != nil {
 		return nil, e
 	}
-	file, e := os.CreateTemp("", "apteva-instance-restore-*")
+	file, e := os.CreateTemp(backupTempDir(), "apteva-instance-restore-*")
 	if e != nil {
 		return nil, e
 	}
@@ -468,7 +475,21 @@ func restoreInstanceRun(opCtx context.Context, ctx *sdk.AppCtx, run *Run, body i
 		return nil, e
 	}
 	if op.State == "restored" {
-		return map[string]any{"restored": true, "target_path": options.Path, "target_instance_id": target, "already_completed": true}, nil
+		present, e := instanceRestoreReceiptPresent(ctx, target, options.Path, op.ID)
+		if e != nil {
+			return nil, e
+		}
+		if present {
+			return map[string]any{"restored": true, "target_path": options.Path, "target_instance_id": target, "already_completed": true}, nil
+		}
+		// The earlier restore's folder is gone (or replaced). Start a fresh
+		// operation instead of reporting success for data that is not there.
+		if _, e = ctx.AppDB().Exec(`DELETE FROM instance_operations WHERE id=?`, op.ID); e != nil {
+			return nil, e
+		}
+		if op, e = loadInstanceOperation(ctx, run.ID, kind, target, cfg); e != nil {
+			return nil, e
+		}
 	}
 	base, e := openInstanceOperation(ctx, op)
 	if e != nil {
@@ -483,7 +504,7 @@ func restoreInstanceRun(opCtx context.Context, ctx *sdk.AppCtx, run *Run, body i
 		if _, e = file.Seek(0, io.SeekStart); e != nil {
 			return nil, e
 		}
-		resp, e := instanceRequest(opCtx, op, "POST", base+"/restore", file, size)
+		resp, e := instanceRequest(opCtx, op, "POST", base+"/restore", &progressFile{File: file, progress: progressFrom(opCtx)}, size)
 		if e != nil {
 			return nil, e
 		}
@@ -583,4 +604,16 @@ func readInstanceStatus(ctx context.Context, op *instanceOperation, base string)
 		return nil, errors.New("invalid worker status")
 	}
 	return status, nil
+}
+
+// instanceRestoreReceiptPresent checks the helper's completion receipt inside
+// the restored folder. Only a receipt carrying this operation's id proves the
+// earlier restore is still in place.
+func instanceRestoreReceiptPresent(ctx *sdk.AppCtx, instanceID int64, targetPath, operationID string) (bool, error) {
+	receipt := shellQuote(strings.TrimRight(targetPath, "/") + "/.apteva-recovery.json")
+	out, e := instanceCommand(ctx, instanceID, "if [ -f "+receipt+" ] && grep -qF "+shellQuote(operationID)+" "+receipt+"; then echo present; else echo missing; fi")
+	if e != nil {
+		return false, e
+	}
+	return strings.TrimSpace(out) == "present", nil
 }

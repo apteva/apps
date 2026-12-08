@@ -41,13 +41,19 @@ The HTTP Run now action commits a durable queued run and returns HTTP 202;
 progress and failures appear in run history. Repeated clicks reuse an existing
 queued/running backup for the same destination and scope. Scheduled jobs use the
 same queue.
-Only one operation executes per Backup process. A transfer has a two-hour
-context deadline, including preparation before response headers arrive.
+Only one operation executes per Backup process. Since 0.3.8 a backup or
+restore fails when it makes no progress for 30 minutes, not after a fixed
+time, so large archives on slow links can finish. Server-side preparation
+before the first response byte keeps its own two-hour limit, and a 48-hour cap
+bounds any single operation. Temporary archives live in a per-install folder
+under the system temp directory that is emptied when Backup starts, so files
+left by a crash or OOM kill do not fill the disk; stale `.tmp` uploads in local
+destinations are removed on the next write.
 
 Archive data streams through bounded buffers. Backup keeps one compressed
 archive on disk to validate gzip/tar before upload. The separate server streaming improvements stage one SQLite database at a time
 and compute hashes while streaming, but those changes are not shipped in
-Backup v0.3.7. Until that server update is released and deployed, platform
+Backup v0.3.8. Until that server update is released and deployed, platform
 snapshots still use the installed server's existing copy/VACUUM implementation.
 There is no stop-the-platform phase; independent databases and changing files
 are not captured as one cross-database transaction.
@@ -226,7 +232,8 @@ operation directory. Backup streams it into its existing verification,
 encryption and local/S3/R2 destination pipeline. Allow disk space for a source
 archive on the host and a temporary archive on Backup's host. Temporary worker
 files are removed on successful completion, or when the two-hour worker limit
-expires. A powered-off host cannot run expiry cleanup until it starts again.
+expires. The host-side worker still applies that two-hour limit to a folder
+backup in 0.3.8 (its binary is unchanged from 0.3.7). A powered-off host cannot run expiry cleanup until it starts again.
 
 Both scheduled and immediate instance backups enter the durable SQL queue.
 Restart reconciliation reuses the run and remote operation IDs; a completed
@@ -261,10 +268,14 @@ Policy scope example:
 `backup_now` / `backup_schedule` use `scope_kind`, `scope_id`, `source_app`,
 and `source_config` for the same fields. `backup_restore` adds `target_path`
 and optional `target_instance_id` alongside `run_id` and `confirm: true`.
+Since 0.3.8 `backup_restore` is app-only: agents cannot list or call it, so a
+restore always starts from the Backup panel.
 `backup_now` with `retry_run_id` retries a failed instance run.
 
 Worker regression tests are included in `go test ./...`. To build all four
-helper release assets, run `go run ./cmd/build-helpers -version 0.3.7 -out /tmp/backup-helper-assets`.
+helper release assets, run `go run ./cmd/build-helpers -version <release> -out /tmp/backup-helper-assets`.
+Backup 0.3.8 reuses the unchanged 0.3.7 helper binaries; `helper-assets.json`
+still points at the `backup/v0.3.7` release assets and their checksums.
 Commit the resulting `helper-assets.json` and attach those exact binaries to
 the matching Backup release before publishing its registry entry.
 Go tests exercise the real worker and HTTP streams through a local test adapter

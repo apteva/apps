@@ -40,11 +40,17 @@ func restoreFromRunWithOptions(ctx *sdk.AppCtx, runID int64, options InstanceRes
 		return nil, err
 	}
 	defer release()
-	opCtx, cancelOperation := context.WithTimeout(context.Background(), transferTimeout)
+	opCtx, cancelOperation := withTransferDeadline(context.Background())
 	defer cancelOperation()
+	opCtx = withPassphrase(opCtx, backupPassphrase(ctx))
+	report, err := restoreRunObject(opCtx, ctx, run, options)
+	return report, transferError(opCtx, err)
+}
+
+func restoreRunObject(opCtx context.Context, ctx *sdk.AppCtx, run *Run, options InstanceRestore) (map[string]any, error) {
 	dest, err := dbGetDestination(ctx.AppDB(), run.DestinationID)
 	if err != nil {
-		return nil, fmt.Errorf("destination %d for run %d: %w", run.DestinationID, runID, err)
+		return nil, fmt.Errorf("destination %d for run %d: %w", run.DestinationID, run.ID, err)
 	}
 	writer, err := openDestination(dest, ctx, defaultLocalBackupDir(ctx))
 	if err != nil {
@@ -56,17 +62,17 @@ func restoreFromRunWithOptions(ctx *sdk.AppCtx, runID int64, options InstanceRes
 		return nil, fmt.Errorf("download %s: %w", run.RemoteKey, err)
 	}
 	defer body.Close()
-	if err := requireDiskSpace(os.TempDir(), 0); err != nil {
+	if err := requireDiskSpace(backupTempDir(), 0); err != nil {
 		return nil, err
 	}
-	stored, err := os.CreateTemp("", "apteva-restore-object-*")
+	stored, err := os.CreateTemp(backupTempDir(), "apteva-restore-object-*")
 	if err != nil {
 		return nil, err
 	}
 	storedPath := stored.Name()
 	defer os.Remove(storedPath)
 	hash := sha256.New()
-	if _, err := io.Copy(&archiveDiskWriter{ctx: opCtx, out: io.MultiWriter(stored, hash), path: os.TempDir(), remaining: 1 << 40}, contextReader{ctx: opCtx, r: body}); err != nil {
+	if _, err := io.Copy(&archiveDiskWriter{ctx: opCtx, out: io.MultiWriter(stored, hash), path: backupTempDir(), remaining: 1 << 40}, contextReader{ctx: opCtx, r: body}); err != nil {
 		_ = stored.Close()
 		return nil, fmt.Errorf("download %s: %w", run.RemoteKey, err)
 	}
@@ -79,7 +85,7 @@ func restoreFromRunWithOptions(ctx *sdk.AppCtx, runID int64, options InstanceRes
 	}
 	var restoreBody io.ReadCloser
 	if run.Encrypted || strings.HasSuffix(run.RemoteKey, ".age") {
-		restoreBody, err = openDecryptedSnapshot(ctx, storedPath)
+		restoreBody, err = openDecryptedSnapshot(opCtx, ctx, storedPath)
 		if err != nil {
 			return nil, err
 		}
@@ -158,7 +164,7 @@ func restoreProviderRunStream(opCtx context.Context, ctx *sdk.AppCtx, run *Run, 
 }
 
 func postRestore(appCtx *sdk.AppCtx, body []byte) (map[string]any, error) {
-	opCtx, cancel := context.WithTimeout(context.Background(), transferTimeout)
+	opCtx, cancel := withTransferDeadline(context.Background())
 	defer cancel()
 	return postRestoreReader(opCtx, appCtx, bytes.NewReader(body), int64(len(body)))
 }
@@ -169,12 +175,16 @@ func postRestoreReader(ctx context.Context, appCtx *sdk.AppCtx, body io.Reader, 
 		return nil, err
 	}
 	var report map[string]any
-	if backupPassphrase(appCtx) != "" {
+	// The body is a local, already-verified file; once the server has it, it
+	// validates and stages the restore without sending bytes back.
+	applying := progressFrom(ctx).wait()
+	defer applying()
+	if passphrase := runPassphrase(ctx, func() string { return backupPassphrase(appCtx) }); passphrase != "" {
 		recovery, recoveryErr := platformRecoveryAPI(api)
 		if recoveryErr != nil {
 			return nil, recoveryErr
 		}
-		report, err = recovery.RestorePlatformSnapshotWithPassphrase(ctx, body, size, backupPassphrase(appCtx))
+		report, err = recovery.RestorePlatformSnapshotWithPassphrase(ctx, body, size, passphrase)
 	} else {
 		report, err = api.RestorePlatformSnapshot(ctx, body, size)
 	}

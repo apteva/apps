@@ -77,6 +77,15 @@ func runBackupQueue(ctx context.Context, app *sdk.AppCtx) {
 }
 
 func processQueuedBackup(parent context.Context, ctx *sdk.AppCtx) error {
+	// Peek before taking the process-wide lock: holding it on every idle tick
+	// made concurrent restores fail with "backup is running" at random.
+	var pending int
+	if err := ctx.AppDB().QueryRow(`SELECT COUNT(1) FROM backup_queue q JOIN runs r ON r.id=q.run_id WHERE r.status='queued'`).Scan(&pending); err != nil {
+		return err
+	}
+	if pending == 0 {
+		return nil
+	}
 	release, err := acquireOperation("backup")
 	if err != nil {
 		return nil
@@ -137,8 +146,14 @@ func processQueuedBackup(parent context.Context, ctx *sdk.AppCtx) error {
 		activePolicy = &policy
 	}
 	_, runErr := executeBackup(parent, ctx, &dest, activePolicy, run)
-	if parent.Err() != nil && runErr != nil && run.Scope.Kind == "instance" {
-		result, e := ctx.AppDB().Exec(`UPDATE runs SET status='queued',stage='reconnecting instance',finished_at=NULL,error='' WHERE id=? AND status!='success'`, id)
+	if parent.Err() != nil && runErr != nil {
+		// Shutdown (unmount or auto-patch upgrade) is not a backup failure:
+		// keep the durable request so the next process runs it.
+		stage := "queued after restart"
+		if run.Scope.Kind == "instance" {
+			stage = "reconnecting instance"
+		}
+		result, e := ctx.AppDB().Exec(`UPDATE runs SET status='queued',stage=?,finished_at=NULL,error='' WHERE id=? AND status!='success'`, stage, id)
 		if e != nil {
 			return e
 		}

@@ -54,7 +54,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: backup
 display_name: Backup
-version: 0.3.7
+version: 0.3.8
 description: |
   Verified platform snapshots stored on local disk, AWS S3, or Cloudflare R2,
   with durable scheduling, isolated retention, and optional encryption.
@@ -109,7 +109,7 @@ provides:
     - { name: backup_now, description: "Run a platform or Fleet tenant backup immediately." }
     - { name: backup_schedule, description: "Create a scheduled platform or Fleet tenant backup policy." }
     - { name: backup_list, description: "List past backup runs." }
-    - { name: backup_restore, description: "Verify and restore a past backup after explicit operator confirmation." }
+    - { name: backup_restore, description: "Verify and restore a past backup after explicit operator confirmation. Not available to agents; restores start from the Backup panel.", exposure: app_only }
   ui_panels:
     - slot: project.page
       label: Backup
@@ -119,7 +119,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: backup/v0.3.7
+    ref: backup/v0.3.8
     entry: mcp/backup
   port: 8080
   health_check: /health
@@ -164,6 +164,11 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		return errors.New("backup requires a db block")
 	}
 	globalCtx = ctx
+	if removed, err := prepareTempDir(tempOwner(ctx)); err != nil {
+		ctx.Logger().Warn("prepare backup temp dir", "err", err.Error())
+	} else if removed > 0 {
+		ctx.Logger().Info("removed leftover backup temp files", "count", removed)
+	}
 	if err := reconcileInterruptedRuns(ctx); err != nil {
 		return fmt.Errorf("reconcile interrupted backup runs: %w", err)
 	}
@@ -253,7 +258,11 @@ func (a *App) MCPTools() []sdk.Tool {
 			Handler: a.toolBackupSchedule,
 		},
 		{
-			Name:        "backup_restore",
+			Name: "backup_restore",
+			// A restore replaces platform data. Agents only ever see a confirm
+			// flag they can set themselves, so the tool stays off the agent MCP
+			// surface; operators restore from the panel (HTTP /restore).
+			Exposure:    sdk.ToolExposureAppOnly,
 			Description: "Restore the bytes of a past run after explicit operator confirmation. Format-v2 recovery activates on server restart; legacy servers may replace app DBs live. Args: run_id and confirm=true (both required).",
 			InputSchema: schemaObject(map[string]any{
 				"run_id":             map[string]any{"type": "integer"},
@@ -405,7 +414,9 @@ func failedHistoryRetentionDays(ctx *sdk.AppCtx) int {
 }
 
 func reconcileInterruptedRuns(ctx *sdk.AppCtx) error {
-	if _, err := ctx.AppDB().Exec(`UPDATE runs SET status='queued',stage='reconnecting instance' WHERE status='running' AND scope_kind='instance' AND id IN (SELECT run_id FROM backup_queue)`); err != nil {
+	// Scheduled runs keep their durable queue row while running, so a crash
+	// or kill re-queues them instead of silently skipping that night's backup.
+	if _, err := ctx.AppDB().Exec(`UPDATE runs SET status='queued',stage=CASE WHEN scope_kind='instance' THEN 'reconnecting instance' ELSE 'queued after restart' END,finished_at=NULL,error='' WHERE status='running' AND id IN (SELECT run_id FROM backup_queue)`); err != nil {
 		return err
 	}
 	_, err := ctx.AppDB().Exec(

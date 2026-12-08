@@ -237,6 +237,22 @@ func TestInstanceFolderEncryptedBackupAndReplacementRestore(t *testing.T) {
 	if _, e = restoreFromRunWithOptions(ctx, run.ID, InstanceRestore{InstanceID: 43, Path: target}); e == nil {
 		t.Fatal("overwrote existing restore target")
 	}
+	// The operator deletes the restored folder and restores to the same path
+	// again: the earlier operation's DB state must not report success for a
+	// folder that no longer exists.
+	if e = os.RemoveAll(target); e != nil {
+		t.Fatal(e)
+	}
+	again, e := restoreFromRunWithOptions(ctx, run.ID, InstanceRestore{InstanceID: 42, Path: target})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if again["already_completed"] == true {
+		t.Fatal("reported a deleted restore as already completed")
+	}
+	if actual, e = os.ReadFile(filepath.Join(target, "0", "data.bin")); e != nil || string(actual) != string(content) {
+		t.Fatal("second restore did not recreate the folder", e)
+	}
 	for _, tool := range platform.calls {
 		if tool == "instance_download_file" {
 			t.Fatal("archive crossed MCP file payload")

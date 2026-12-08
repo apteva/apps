@@ -53,7 +53,11 @@ func (r contextReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}
-	return r.r.Read(p)
+	n, err := r.r.Read(p)
+	if n > 0 {
+		progressFrom(r.ctx).touch()
+	}
+	return n, err
 }
 
 const (
@@ -181,6 +185,7 @@ func (d *localDest) Put(ctx context.Context, key string, body io.Reader, size in
 	if err := requireDiskSpace(filepath.Dir(dst), size); err != nil {
 		return err
 	}
+	removeStalePartialObjects(filepath.Dir(dst))
 	tmp := dst + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -456,4 +461,19 @@ func (d *cloudDest) Delete(ctx context.Context, key string) error {
 		return fmt.Errorf("S3 delete %s: %w", key, err)
 	}
 	return nil
+}
+
+// removeStalePartialObjects deletes upload leftovers from a killed process.
+// An active write updates its file continuously and fails after the idle
+// window, so a .tmp untouched for twice that long cannot be in flight.
+func removeStalePartialObjects(dir string) {
+	cutoff := time.Now().Add(-2 * transferIdleTimeout)
+	for _, pattern := range []string{"*.tar.gz.tmp", "*.tar.gz.age.tmp"} {
+		matches, _ := filepath.Glob(filepath.Join(dir, pattern))
+		for _, path := range matches {
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.ModTime().Before(cutoff) {
+				_ = os.Remove(path)
+			}
+		}
+	}
 }

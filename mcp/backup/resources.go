@@ -52,6 +52,9 @@ func (w *archiveDiskWriter) Write(p []byte) (int, error) {
 		w.since = 0
 	}
 	n, err := w.out.Write(p)
+	if n > 0 {
+		progressFrom(w.ctx).touch()
+	}
 	w.remaining -= int64(n)
 	w.since += int64(n)
 	return n, err

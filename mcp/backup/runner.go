@@ -39,8 +39,9 @@ import (
 )
 
 const (
-	transferTimeout     = 2 * time.Hour
-	responseHeaderLimit = transferTimeout
+	// Server-side preparation before the first response byte (copy/VACUUM of
+	// large databases) is bounded separately from the streaming idle window.
+	responseHeaderLimit = 2 * time.Hour
 	maxManifestBytes    = 4 << 20
 )
 
@@ -115,10 +116,15 @@ func runBackup(ctx *sdk.AppCtx, dest *Destination, policy *Policy, scope Scope) 
 // Caller owns operationState; queued runs have already been durably inserted.
 func executeBackup(parent context.Context, ctx *sdk.AppCtx, dest *Destination, policy *Policy, run *Run) (*Run, error) {
 	id, scope := run.ID, run.Scope
-	opCtx, cancelOperation := context.WithTimeout(parent, transferTimeout)
+	opCtx, cancelOperation := withTransferDeadline(parent)
 	defer cancelOperation()
+	passphrase := backupPassphrase(ctx)
+	opCtx = withPassphrase(opCtx, passphrase)
 
 	finish := func(status, errMsg string, bytes int64, sha, key, manifestJSON string, encrypted bool) (*Run, error) {
+		if status == "failed" && opCtx.Err() != nil {
+			errMsg = transferError(opCtx, errors.New(errMsg)).Error()
+		}
 		if err := dbFinishRun(ctx.AppDB(), id, status, bytes, sha, key, manifestJSON, errMsg, encrypted); err != nil {
 			return nil, fmt.Errorf("record backup result: %w", err)
 		}
@@ -143,15 +149,15 @@ func executeBackup(parent context.Context, ctx *sdk.AppCtx, dest *Destination, p
 	}
 
 	// 2) Stream snapshot to a temp file, hashing as we go.
-	if err := requireDiskSpace(os.TempDir(), 0); err != nil {
+	if err := requireDiskSpace(backupTempDir(), 0); err != nil {
 		return finish("failed", err.Error(), 0, "", "", "", false)
 	}
-	if backupPassphrase(ctx) != "" {
+	if passphrase != "" {
 		if err := requireEncryptionMemory(); err != nil {
 			return finish("failed", err.Error(), 0, "", "", "", false)
 		}
 	}
-	tmp, err := os.CreateTemp("", "apteva-snapshot-*.tar.gz")
+	tmp, err := os.CreateTemp(backupTempDir(), "apteva-snapshot-*.tar.gz")
 	if err != nil {
 		return finish("failed", "tempfile: "+err.Error(), 0, "", "", "", false)
 	}
@@ -187,7 +193,7 @@ func executeBackup(parent context.Context, ctx *sdk.AppCtx, dest *Destination, p
 	if err != nil {
 		return finish("failed", "validate snapshot: "+err.Error(), written, sha, "", "", false)
 	}
-	if scope.Kind == "platform" && backupPassphrase(ctx) != "" {
+	if scope.Kind == "platform" && passphrase != "" {
 		var recovery struct {
 			FormatVersion int    `json:"format_version"`
 			KeyPolicy     string `json:"key_policy"`
@@ -203,7 +209,7 @@ func executeBackup(parent context.Context, ctx *sdk.AppCtx, dest *Destination, p
 
 	// 4) Upload the validated snapshot. Encryption streams through a pipe so
 	// the host never needs a second full encrypted temporary file.
-	encrypted := backupPassphrase(ctx) != ""
+	encrypted := passphrase != ""
 	key := buildRemoteKey(run, encrypted)
 	stage := "uploading"
 	if encrypted {
@@ -212,7 +218,11 @@ func executeBackup(parent context.Context, ctx *sdk.AppCtx, dest *Destination, p
 	_ = dbUpdateRunStage(ctx.AppDB(), id, stage)
 	uploadSize, uploadSHA, encrypted, err := putStoredSnapshot(opCtx, ctx, writer, key, tmpPath, written, sha)
 	if err != nil {
-		_ = writer.Delete(opCtx, key)
+		// opCtx may already be cancelled (stall, shutdown); the cleanup of a
+		// partial object still needs its own short window.
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(opCtx), time.Minute)
+		_ = writer.Delete(cleanupCtx, key)
+		cancelCleanup()
 		return finish("failed", "upload: "+err.Error(), uploadSize, uploadSHA, "", manifestJSON, encrypted)
 	}
 
@@ -242,7 +252,10 @@ func streamSnapshot(ctx context.Context, appCtx *sdk.AppCtx, dst io.Writer) (int
 		return 0, err
 	}
 	var reader io.ReadCloser
-	passphrase := backupPassphrase(appCtx)
+	passphrase := runPassphrase(ctx, func() string { return backupPassphrase(appCtx) })
+	// The server copies databases before the first byte; that is bounded by
+	// responseHeaderLimit rather than the streaming idle window.
+	prepared := progressFrom(ctx).wait()
 	if passphrase != "" {
 		recovery, recoveryErr := platformRecoveryAPI(api)
 		if recoveryErr != nil {
@@ -255,6 +268,7 @@ func streamSnapshot(ctx context.Context, appCtx *sdk.AppCtx, dst io.Writer) (int
 	} else {
 		reader, err = api.OpenPlatformSnapshot(ctx)
 	}
+	prepared()
 	if err != nil {
 		return 0, normalizePlatformBackupError(err)
 	}
@@ -306,7 +320,10 @@ func streamProviderSnapshot(opCtx context.Context, ctx *sdk.AppCtx, dst io.Write
 		args["tenant_id"] = scope.ID
 	}
 	var resp providerSnapshotResponse
-	if err := sdk.CallAppResultContext(opCtx, ctx.PlatformAPI(), scope.SourceApp, tool, args, &resp); err != nil {
+	prepared := progressFrom(opCtx).wait()
+	err = sdk.CallAppResultContext(opCtx, ctx.PlatformAPI(), scope.SourceApp, tool, args, &resp)
+	prepared()
+	if err != nil {
 		return 0, "", fmt.Errorf("%s.%s: %w", scope.SourceApp, tool, err)
 	}
 	manifest := ""

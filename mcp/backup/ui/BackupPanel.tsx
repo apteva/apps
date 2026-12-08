@@ -17,6 +17,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { normalizeTimestamp, durationOf } from "./backupTime";
+import { initialRestoreTarget, isEligibleTarget, parseRetention, restoreConnectionDropped, runsPollInterval } from "./backupForm";
 
 interface AppEventEnvelope<T = unknown> {
   topic: string;
@@ -269,7 +270,14 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
     setLastRun(result.last_run);
     setLastSuccess(result.last_success);
   }, []);
-  useEffect(() => { setCursor(""); setPreviousCursors([]); }, [selectedScope, showAllScopes]);
+  // Changing the history filter starts from the newest page in the same
+  // render, so history loads once instead of once per state change.
+  const changeScope = useCallback((value: string) => {
+    setSelectedScope(value); setCursor(""); setPreviousCursors([]);
+  }, []);
+  const changeShowAllScopes = useCallback((value: boolean) => {
+    setShowAllScopes(value); setCursor(""); setPreviousCursors([]);
+  }, []);
 
   const fetchRuns = useCallback(async () => {
     const seq = ++runsSeq.current;
@@ -277,52 +285,74 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
     if (seq === runsSeq.current) applyRuns(result);
   }, [api, historyPath, applyRuns]);
 
-  const reload = useCallback(async () => {
+  // Destinations, policies and scopes do not depend on the history page or
+  // filter. /scopes also calls the Fleet and Instances apps, so it is loaded
+  // on mount, after actions and every five minutes, not on every page click.
+  const reloadConfig = useCallback(async () => {
     const seq = ++reloadSeq.current;
     try {
-      const [d, p, , s] = await Promise.all([
+      const [d, p, s] = await Promise.all([
         api<{ destinations: Destination[] }>("GET", "/destinations"),
         api<{ policies: Policy[] }>("GET", "/policies"),
-        fetchRuns(),
         api<ScopesResponse>("GET", "/scopes"),
       ]);
       if (seq !== reloadSeq.current) return;
       setDestinations(d.destinations || []);
       setPolicies(p.policies || []);
       setScopes(s);
-      setStatus("");
+      setStatus((value) => (value.startsWith("Error: ") ? "" : value));
     } catch (e) {
       setStatus("Error: " + (e as Error).message);
     }
-  }, [api, fetchRuns]);
+  }, [api]);
 
   const reloadRuns = useCallback(async () => {
     try {
       await fetchRuns();
+      setStatus((value) => (value.startsWith("Error refreshing backup history") ? "" : value));
     } catch (e) {
       setStatus("Error refreshing backup history: " + (e as Error).message);
     }
   }, [fetchRuns]);
 
-  useEffect(() => { reload(); }, [reload]);
-  useAppEvents("backup", projectId, () => reloadRuns());
+  const reload = useCallback(async () => {
+    await Promise.all([reloadConfig(), reloadRuns()]);
+  }, [reloadConfig, reloadRuns]);
+
+  useEffect(() => { reloadConfig(); }, [reloadConfig]);
+  useEffect(() => { reloadRuns(); }, [reloadRuns]);
+
+  // A running backup emits a burst of stage events; coalesce them.
+  const eventTimer = useRef<number | undefined>(undefined);
+  useAppEvents("backup", projectId, () => {
+    window.clearTimeout(eventTimer.current);
+    eventTimer.current = window.setTimeout(() => { reloadRuns(); }, 750);
+  });
+  useEffect(() => () => window.clearTimeout(eventTimer.current), []);
+
+  const pollEvery = runsPollInterval(runs.map((run) => run.status));
   useEffect(() => {
-    const timer = window.setInterval(reloadRuns, 15_000);
-    return () => window.clearInterval(timer);
-  }, [reloadRuns]);
+    const tick = () => { if (!document.hidden) reloadRuns(); };
+    const timer = window.setInterval(tick, pollEvery);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [reloadRuns, pollEvery]);
 
   useEffect(() => {
-    const timer = window.setInterval(reload, 5 * 60_000);
+    const timer = window.setInterval(() => { if (!document.hidden) reloadConfig(); }, 5 * 60_000);
     return () => window.clearInterval(timer);
-  }, [reload]);
+  }, [reloadConfig]);
 
   useEffect(() => {
     if (!selectedScope.startsWith("fleet:") || !scopes) return;
     const tenantID = selectedScope.slice(6);
     if (!scopes.fleet_tenants.some((tenant) => tenant.id === tenantID && tenant.restorable)) {
-      setSelectedScope("platform");
+      changeScope("platform");
     }
-  }, [scopes, selectedScope]);
+  }, [scopes, selectedScope, changeScope]);
 
   const scopeForSelection = useCallback((): Scope => {
     if (selectedScope.startsWith("instance:")) return instanceFolderScope(selectedScope, instancePaths);
@@ -333,7 +363,7 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
   }, [selectedScope, instancePaths]);
 
   const historyRuns = runs;
-  const operationBusy = busy?.startsWith("run-") || busy?.startsWith("restore-");
+  const operationBusy = busy?.startsWith("run-") || busy?.startsWith("restore-") || busy?.startsWith("retry-");
 
   // ─── modals (themed; replace window.confirm / window.alert) ────
 
@@ -365,6 +395,7 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
 
   const doRestore = async (runID: number, options?: InstanceRestoreOptions) => {
     setBusy(`restore-${runID}`);
+    setStatus("");
     try {
       const out = await api<{ report: {
         restart_required?: boolean;
@@ -392,9 +423,26 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
       });
       await reload();
     } catch (e) {
-      setStatus("Restore failed: " + (e as Error).message);
+      if (restoreConnectionDropped(e)) {
+        setNotice({
+          title: "Restore may still be running",
+          body: "The connection to the server dropped before the restore finished, but the server keeps restoring. Do not start another restore. Check the Backup app logs for the result, then restart apteva-server if this was a platform restore.",
+        });
+      } else {
+        setStatus("Restore failed: " + (e as Error).message);
+      }
     } finally { setBusy(null); }
   };
+
+  // Leaving the page mid-restore loses the result and the restart
+  // instruction; ask the browser to confirm first.
+  const restoring = Boolean(busy?.startsWith("restore-"));
+  useEffect(() => {
+    if (!restoring) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [restoring]);
 
   const testDestination = async (id: number) => {
     setBusy(`test-${id}`);
@@ -410,13 +458,27 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
   };
 
   const doDeleteDestination = async (id: number) => {
+    setBusy(`delete-destination-${id}`);
+    setStatus("");
     try { await api("DELETE", `/destinations/${id}`); await reload(); }
     catch (e) { setStatus("Delete failed: " + (e as Error).message); }
+    finally { setBusy(null); }
   };
 
   const doDeletePolicy = async (id: number) => {
+    setBusy(`delete-policy-${id}`);
+    setStatus("");
     try { await api("DELETE", `/policies/${id}`); await reload(); }
     catch (e) { setStatus("Delete failed: " + (e as Error).message); }
+    finally { setBusy(null); }
+  };
+
+  const retryInstanceRun = async (runID: number) => {
+    setBusy(`retry-${runID}`);
+    setStatus("");
+    try { await api("POST", "/instance-retry", { run_id: runID }); await reloadRuns(); }
+    catch (e) { setStatus("Retry failed: " + (e as Error).message); }
+    finally { setBusy(null); }
   };
 
   const onConfirm = async (options?: InstanceRestoreOptions) => {
@@ -444,7 +506,7 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
         <select
           id="backup-scope"
           value={selectedScope}
-          onChange={(e) => setSelectedScope(e.target.value)}
+          onChange={(e) => changeScope(e.target.value)}
           className="bg-bg border border-border rounded px-2 py-1.5 text-sm text-text min-w-52"
         >
           <option value="platform">Platform recovery</option>
@@ -513,8 +575,8 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
         {destinations.map(d => (
           <Row key={d.id}>
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <strong className="text-text">{d.name}</strong>
+              <div className="flex items-center gap-2 flex-wrap">
+                <strong className="text-text break-all">{d.name}</strong>
                 <Pill>{d.kind}</Pill>
                 {d.kind === "s3" && d.connection_id ? <Pill>connection {d.connection_id}</Pill> : null}
               </div>
@@ -526,6 +588,7 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
             <div className="flex items-center gap-2 shrink-0">
               <button
                 onClick={() => runNow(d.id)}
+                aria-label={`Run backup now to ${d.name}`}
                 disabled={Boolean(operationBusy || busy?.startsWith("test-") || (selectedScope.startsWith("instance:") && !instancePaths.trim()))}
                 className="px-3 py-1 text-xs bg-accent text-bg rounded font-bold hover:bg-accent-hover disabled:opacity-50"
               >
@@ -533,6 +596,7 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
               </button>
               <button
                 onClick={() => testDestination(d.id)}
+                aria-label={`Test destination ${d.name}`}
                 disabled={Boolean(busy)}
                 className="px-2 py-1 text-xs border border-border text-text-muted rounded hover:bg-bg-hover hover:text-text disabled:opacity-50"
               >
@@ -541,9 +605,10 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
               <button
                 onClick={() => setPending({ kind: "delete-destination", id: d.id, name: d.name })}
                 disabled={Boolean(busy)}
-                className="px-2 py-1 text-xs border border-border text-text-muted rounded hover:bg-bg-hover hover:text-text"
+                aria-label={`Delete destination ${d.name}`}
+                className="px-2 py-1 text-xs border border-border text-text-muted rounded hover:bg-bg-hover hover:text-text disabled:opacity-50"
               >
-                Delete
+                {busy === `delete-destination-${d.id}` ? "Deleting…" : "Delete"}
               </button>
             </div>
           </Row>
@@ -576,9 +641,10 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
             <button
               onClick={() => setPending({ kind: "delete-policy", id: p.id, name: p.name || `policy ${p.id}` })}
               disabled={Boolean(busy)}
-              className="px-2 py-1 text-xs border border-border text-text-muted rounded hover:bg-bg-hover hover:text-text shrink-0"
+              aria-label={`Delete policy ${p.name || p.id}`}
+              className="px-2 py-1 text-xs border border-border text-text-muted rounded hover:bg-bg-hover hover:text-text disabled:opacity-50 shrink-0"
             >
-              Delete
+              {busy === `delete-policy-${p.id}` ? "Deleting…" : "Delete"}
             </button>
           </Row>
         ))}
@@ -593,7 +659,7 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
             <input
               type="checkbox"
               checked={showAllScopes}
-              onChange={(event) => setShowAllScopes(event.target.checked)}
+              onChange={(event) => changeShowAllScopes(event.target.checked)}
             />
             Show all scopes
           </label>
@@ -604,10 +670,11 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
         {historyRuns.map(r => (
           <Row key={r.id}>
             <div className="min-w-0 flex-1 flex items-start gap-2">
-              <span className={`inline-block w-2 h-2 rounded-full mt-1.5 shrink-0 ${statusColor(r.status)}`} />
+              <span aria-hidden="true" className={`inline-block w-2 h-2 rounded-full mt-1.5 shrink-0 ${statusColor(r.status)}`} />
               <div className="min-w-0 flex-1">
                 <div className="text-sm text-text-muted">
-                  {formatTime(r.started_at)} →{" "}
+                  <span className={`font-bold capitalize ${r.status === "failed" ? "text-error" : r.status === "success" ? "text-text" : "text-warn"}`}>{r.status}</span>
+                  {" · "}{formatTime(r.started_at)} →{" "}
                   <span className="text-text font-bold">{r.destination_name}</span>
                   {" · "}{formatBytes(r.bytes_compressed)}
                   {" · "}{durationOf(r)}
@@ -620,10 +687,20 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
                 )}
               </div>
             </div>
-            {r.status === "failed" && r.scope.kind === "instance" && <button disabled={Boolean(busy)} className="text-accent text-xs" onClick={async () => { setBusy(`run-${r.id}`); try { await api("POST", "/instance-retry", {run_id:r.id}); await reloadRuns(); } catch(e) {setStatus((e as Error).message);} finally {setBusy(null);} }}>Retry same recovery point</button>}
+            {r.status === "failed" && r.scope.kind === "instance" && (
+              <button
+                onClick={() => retryInstanceRun(r.id)}
+                disabled={Boolean(busy)}
+                aria-label={`Retry backup run ${r.id} with the same recovery point`}
+                className="px-2 py-1 text-xs border border-border text-text-muted rounded hover:bg-bg-hover hover:text-text disabled:opacity-50 shrink-0"
+              >
+                {busy === `retry-${r.id}` ? "Retrying…" : "Retry same recovery point"}
+              </button>
+            )}
             {r.status === "success" && r.remote_key && (
               <button
                 onClick={() => setPending({ kind: "restore", runID: r.id, destName: r.destination_name, scope: r.scope, encrypted: r.encrypted })}
+                aria-label={`Restore backup run ${r.id}`}
                 disabled={Boolean(operationBusy || busy?.startsWith("test-"))}
                 className="px-2 py-1 text-xs border border-border text-text-muted rounded hover:bg-bg-hover hover:text-text disabled:opacity-50 shrink-0"
               >
@@ -670,7 +747,14 @@ function ConfirmModal({
 }: { pending: PendingAction | null; instances: InstanceChoice[]; onCancel: () => void; onConfirm: (options?: InstanceRestoreOptions) => void }) {
   const [targetID, setTargetID] = useState("");
   const [targetPath, setTargetPath] = useState("");
-  useEffect(() => { setTargetID(pending?.kind === "restore" ? pending.scope.id || "" : ""); setTargetPath(""); }, [pending]);
+  // Initialise once per dialog: instances is a fresh array on every reload
+  // and must not reset the operator's choice.
+  const instancesRef = useRef(instances);
+  instancesRef.current = instances;
+  useEffect(() => {
+    setTargetID(pending?.kind === "restore" ? initialRestoreTarget(pending.scope.id, instancesRef.current) : "");
+    setTargetPath("");
+  }, [pending]);
   const instanceRestore = pending?.kind === "restore" && pending.scope.kind === "instance";
   if (!pending) return null;
 
@@ -745,9 +829,9 @@ function ConfirmModal({
           Cancel
         </button>
         <button
-          disabled={instanceRestore && (!targetID || !targetPath.startsWith("/") || targetPath === "/")}
+          disabled={instanceRestore && (!isEligibleTarget(targetID, instances) || !targetPath.startsWith("/") || targetPath === "/")}
           onClick={() => onConfirm(instanceRestore ? {target_instance_id:Number(targetID),target_path:targetPath} : undefined)}
-          className={`px-3 py-1.5 text-sm rounded font-bold ${
+          className={`px-3 py-1.5 text-sm rounded font-bold disabled:opacity-50 ${
             danger
               ? "bg-error text-bg hover:opacity-90"
               : "bg-accent text-bg hover:bg-accent-hover"
@@ -787,6 +871,11 @@ function ModalShell({
 }: { title: string; children: React.ReactNode; onClose: () => void }) {
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
+  // Parents pass a new onClose on every render (polls, live events). Reading
+  // it through a ref keeps the focus setup to one run per opened dialog;
+  // re-running it moved focus away from the field the operator was typing in.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     const previouslyFocused = document.activeElement as HTMLElement | null;
     const focusableSelector = "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]";
@@ -794,7 +883,7 @@ function ModalShell({
     focusable()[0]?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        onClose();
+        onCloseRef.current();
         return;
       }
       if (e.key !== "Tab") return;
@@ -815,10 +904,10 @@ function ModalShell({
       window.removeEventListener("keydown", onKey);
       previouslyFocused?.focus();
     };
-  }, [onClose]);
+  }, []);
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-bg-overlay"
+      className="fixed inset-0 z-50 flex justify-center p-4 bg-bg-overlay overflow-y-auto"
       onClick={onClose}
     >
       <div
@@ -826,7 +915,7 @@ function ModalShell({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="bg-bg-card border border-border rounded-lg shadow-popover w-full max-w-md p-5 space-y-3"
+        className="bg-bg-card border border-border rounded-lg shadow-popover w-full max-w-md p-5 space-y-3 my-auto"
         onClick={(e) => e.stopPropagation()}
       >
         <h3 id={titleId} className="text-text text-base font-bold">{title}</h3>
@@ -848,7 +937,7 @@ function Row({ children }: { children: React.ReactNode }) {
 
 function Pill({ children }: { children: React.ReactNode }) {
   return (
-    <span className="text-[10px] uppercase tracking-wide bg-bg-input text-text-muted px-1.5 py-0.5 rounded">
+    <span className="text-xs uppercase tracking-wide bg-bg-input text-text-muted px-1.5 py-0.5 rounded">
       {children}
     </span>
   );
@@ -1071,14 +1160,19 @@ function PolicyForm({
   // useState's initializer (which runs only once) already locked destID
   // at "". Reconcile when destinations populate.
   useEffect(() => {
-    if (destID === "" && destinations.length > 0) {
+    if (destinations.length > 0 && !destinations.some((d) => d.id === destID)) {
       setDestID(destinations[0].id);
     }
   }, [destinations, destID]);
 
+  // Fill the default once; an operator clearing the field must be able to
+  // type a new value without the default reappearing mid-edit.
+  const keepInitialized = useRef(false);
   useEffect(() => {
-    if (keep === "" && scopes) setKeep(String(scopes.default_retention));
-  }, [scopes, keep]);
+    if (keepInitialized.current || !scopes) return;
+    keepInitialized.current = true;
+    setKeep((value) => (value === "" ? String(scopes.default_retention) : value));
+  }, [scopes]);
 
   if (!open) return (
     <button
@@ -1097,8 +1191,9 @@ function PolicyForm({
     if (!name.trim()) { setErr("Name is required"); return; }
     if (!schedule.trim()) { setErr("Schedule is required"); return; }
     if (!destID) { setErr("Pick a destination"); return; }
-    const retention = Number(keep);
-    if (!Number.isInteger(retention) || retention < 0) { setErr("Retention must be a whole number of 0 or greater"); return; }
+    const retention = parseRetention(keep);
+    if (retention === null) { setErr("Retention must be a whole number of 0 or greater (0 keeps every backup)"); return; }
+    if (scopeKey.startsWith("instance:") && !instancePaths.trim()) { setErr("Add at least one source folder"); return; }
     const scope: Scope = scopeKey.startsWith("instance:") ? instanceFolderScope(scopeKey, instancePaths) : scopeKey.startsWith("fleet:")
       ? { kind: "fleet_tenant", id: scopeKey.slice(6), source_app: "fleet" }
       : { kind: "platform" };
@@ -1151,7 +1246,7 @@ function PolicyForm({
         <button
           onClick={submit}
           disabled={submitting || !name.trim() || !schedule.trim()}
-          className="px-3 py-1.5 text-sm bg-accent text-bg rounded font-bold hover:bg-accent-hover"
+          className="px-3 py-1.5 text-sm bg-accent text-bg rounded font-bold hover:bg-accent-hover disabled:opacity-50"
         >
           {submitting ? "Creating…" : "Create"}
         </button>
@@ -1162,7 +1257,8 @@ function PolicyForm({
 
 function FormGrid({ children }: { children: React.ReactNode }) {
   return (
-    <div className="grid grid-cols-1 sm:grid-cols-[120px_minmax(0,1fr)] gap-2 items-center">
+    // Inline template: the dashboard CSS does not ship arbitrary grid values.
+    <div className="grid gap-2 items-center" style={{ gridTemplateColumns: "max-content minmax(0, 1fr)" }}>
       {children}
     </div>
   );
