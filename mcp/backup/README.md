@@ -112,6 +112,34 @@ Failed and interrupted run rows are retained for 90 days by default. Set
 `failed_history_retention_days` to `0` to retain them indefinitely. Successful
 history remains tied to the stored object and scheduled retention policy.
 
+## App data (0.3.8)
+
+Some apps keep live data outside SQLite (the Database app's AptevaDB and
+Pebble stores, for example). A platform snapshot copies those files raw while
+they change, so the copy may not be usable. The `app_data` scope asks the app
+itself for a consistent archive instead.
+
+To offer it, a provider app:
+
+1. is listed in Backup's `app_data_provider` role (`compatible_app_names`;
+   `database` today) and the operator binds it to Backup;
+2. exposes two `app_only` MCP tools, using the same streaming protocol as
+   Fleet tenant backups:
+   - `app_backup_snapshot` with `{scope_kind: "app_data", scope_id: <app>,
+     supports_streaming: true}` returns `{archive_url, manifest?}`, a gzip tar
+     containing `manifest.json` that Backup downloads once;
+   - `app_backup_restore` with `{scope_kind: "app_data", scope_id: <app>,
+     prepare_stream: true}` returns `{upload_url}`. Backup POSTs the verified
+     (and decrypted) archive there; the response body is the JSON restore
+     report (`partial_failure` / `failures` are surfaced like other restores).
+
+Backup checks the binding when a policy or run is created and again before
+every snapshot and restore, so unbinding a provider stops both. App-data
+backups use the same destinations, encryption, scheduling, retention and
+verification as every other scope; objects live under `app_data/<app>/`.
+Until a provider implements the tools, its scope appears in the panel but runs
+fail with the provider's "tool not found" error.
+
 ## Cloud Storage
 
 Cloud destinations use the install's optional `cloud_storage` binding and read

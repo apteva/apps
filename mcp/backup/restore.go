@@ -118,6 +118,11 @@ func restoreRunObject(opCtx context.Context, ctx *sdk.AppCtx, run *Run, options 
 }
 
 func restoreProviderRunStream(opCtx context.Context, ctx *sdk.AppCtx, run *Run, body io.Reader) (map[string]any, error) {
+	if run.Scope.Kind == appDataScopeKind {
+		if err := requireAppDataProvider(ctx, &run.Scope); err != nil {
+			return nil, err
+		}
+	}
 	tool, err := providerRestoreTool(run.Scope)
 	if err != nil {
 		return nil, err

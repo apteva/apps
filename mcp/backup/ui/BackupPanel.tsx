@@ -17,7 +17,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { normalizeTimestamp, durationOf } from "./backupTime";
-import { initialRestoreTarget, isEligibleTarget, parseRetention, restoreConnectionDropped, runsPollInterval } from "./backupForm";
+import { historyFilterForKey, initialRestoreTarget, isEligibleTarget, parseRetention, restoreConnectionDropped, runsPollInterval, scopeFromKey } from "./backupForm";
 
 interface AppEventEnvelope<T = unknown> {
   topic: string;
@@ -143,7 +143,7 @@ interface Run {
 }
 
 interface Scope {
-  kind: "platform" | "fleet_tenant" | "instance";
+  kind: "platform" | "fleet_tenant" | "instance" | "app_data";
   config?: { method: "folders"; paths: string[]; identity?: string };
   id?: string;
   source_app?: string;
@@ -168,6 +168,8 @@ interface ScopesResponse {
   fleet_bound: boolean;
   fleet_error?: string;
   fleet_tenants: FleetTenantScope[];
+  app_data_bound?: boolean;
+  app_data?: { app: string }[];
 }
 
 const API = "/api/apps/backup";
@@ -206,6 +208,7 @@ function statusColor(s: Run["status"]): string {
 function scopeLabel(scope: Scope | undefined, scopes: ScopesResponse | null): string {
   if (!scope || scope.kind === "platform") return "Platform";
   if (scope.kind === "instance") return `Instance: ${scopes?.instances?.find(i => String(i.id) === scope.id)?.name || scope.id} · folders`;
+  if (scope.kind === "app_data") return `App data: ${scope.source_app || scope.id}`;
   const tenant = scopes?.fleet_tenants.find((item) => item.id === scope.id);
   return tenant ? `Fleet: ${tenant.slug}` : `Fleet: ${scope.id || "tenant"}`;
 }
@@ -257,9 +260,9 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
   const historyPath = useCallback(() => {
     const query = new URLSearchParams({ limit: "50", cursor });
     if (!showAllScopes) {
-      query.set("scope_kind", selectedScope.startsWith("fleet:") ? "fleet_tenant" : selectedScope.startsWith("instance:") ? "instance" : "platform");
-      if (selectedScope.startsWith("fleet:")) query.set("scope_id", selectedScope.slice(6));
-      if (selectedScope.startsWith("instance:")) query.set("scope_id", selectedScope.slice(9));
+      const filter = historyFilterForKey(selectedScope);
+      query.set("scope_kind", filter.scope_kind);
+      if (filter.scope_id) query.set("scope_id", filter.scope_id);
     }
     return `/runs?${query}`;
   }, [cursor, selectedScope, showAllScopes]);
@@ -347,19 +350,20 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
   }, [reloadConfig]);
 
   useEffect(() => {
-    if (!selectedScope.startsWith("fleet:") || !scopes) return;
-    const tenantID = selectedScope.slice(6);
-    if (!scopes.fleet_tenants.some((tenant) => tenant.id === tenantID && tenant.restorable)) {
-      changeScope("platform");
+    if (!scopes) return;
+    if (selectedScope.startsWith("fleet:")) {
+      const tenantID = selectedScope.slice(6);
+      if (!scopes.fleet_tenants.some((tenant) => tenant.id === tenantID && tenant.restorable)) changeScope("platform");
+    }
+    if (selectedScope.startsWith("app:")) {
+      const app = selectedScope.slice(4);
+      if (!(scopes.app_data || []).some((item) => item.app === app)) changeScope("platform");
     }
   }, [scopes, selectedScope, changeScope]);
 
   const scopeForSelection = useCallback((): Scope => {
     if (selectedScope.startsWith("instance:")) return instanceFolderScope(selectedScope, instancePaths);
-    if (selectedScope.startsWith("fleet:")) {
-      return { kind: "fleet_tenant", id: selectedScope.slice(6), source_app: "fleet" };
-    }
-    return { kind: "platform" };
+    return scopeFromKey(selectedScope);
   }, [selectedScope, instancePaths]);
 
   const historyRuns = runs;
@@ -415,6 +419,8 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
           ? `Folders restored to ${options?.target_path}. Source folders are numbered 0, 1, …; .apteva-recovery.json records their original paths.`
           : fleetTenant
           ? `${scopeLabel(run?.scope, scopes)} was restored and restarted if it was previously running.`
+          : run?.scope?.kind === "app_data"
+          ? `${run.scope.source_app} restored its data from this backup.`
           : restart
           ? out.report.format_version_seen === 2
             ? "Recovery has been staged. Restart apteva-server to activate the restored platform and app data."
@@ -513,6 +519,9 @@ export default function BackupPanel({ projectId, installId }: NativePanelProps) 
           {(scopes?.instances || []).map(i => <option key={`instance-${i.id}`} value={`instance:${i.id}`} disabled={!i.eligible}>Instance: {i.name}{!i.eligible ? " (unavailable)" : ""}</option>)}
           {(scopes?.fleet_tenants || []).filter((t) => t.restorable).map((tenant) => (
             <option key={tenant.id} value={`fleet:${tenant.id}`}>Fleet: {tenant.slug}</option>
+          ))}
+          {(scopes?.app_data || []).map((item) => (
+            <option key={`app-${item.app}`} value={`app:${item.app}`}>App data: {item.app}</option>
           ))}
         </select>
         <Pill>{scopes?.encryption_enabled ? "encrypted" : "not encrypted"}</Pill>
@@ -777,6 +786,8 @@ function ConfirmModal({
         <ul className="list-disc pl-5 mt-2 space-y-1 text-text-muted">
           {instanceRestore ? <li>Restore folders into a new directory on the original or a compatible replacement host. Existing data will not be overwritten.</li> : fleetTenant ? (
             <li>Only Fleet tenant {pending.scope.id} will be replaced and restarted if it is currently running.</li>
+          ) : pending.scope?.kind === "app_data" ? (
+            <li>The {pending.scope.source_app} app replaces its own data with this backup. Data it stored after the backup is lost.</li>
           ) : (
             <>
               <li>This restores the platform database and the app, agent, and managed source files captured in this backup.</li>
@@ -1194,9 +1205,7 @@ function PolicyForm({
     const retention = parseRetention(keep);
     if (retention === null) { setErr("Retention must be a whole number of 0 or greater (0 keeps every backup)"); return; }
     if (scopeKey.startsWith("instance:") && !instancePaths.trim()) { setErr("Add at least one source folder"); return; }
-    const scope: Scope = scopeKey.startsWith("instance:") ? instanceFolderScope(scopeKey, instancePaths) : scopeKey.startsWith("fleet:")
-      ? { kind: "fleet_tenant", id: scopeKey.slice(6), source_app: "fleet" }
-      : { kind: "platform" };
+    const scope: Scope = scopeKey.startsWith("instance:") ? instanceFolderScope(scopeKey, instancePaths) : scopeFromKey(scopeKey);
     setSubmitting(true);
     try {
       await api("POST", "/policies", {
@@ -1229,6 +1238,9 @@ function PolicyForm({
           {(scopes?.instances || []).map(i => <option key={`instance-${i.id}`} value={`instance:${i.id}`} disabled={!i.eligible}>Instance: {i.name}{!i.eligible ? " (unavailable)" : ""}</option>)}
           {(scopes?.fleet_tenants || []).filter((tenant) => tenant.restorable).map((tenant) => (
             <option key={tenant.id} value={`fleet:${tenant.id}`}>Fleet: {tenant.slug}</option>
+          ))}
+          {(scopes?.app_data || []).map((item) => (
+            <option key={`app-${item.app}`} value={`app:${item.app}`}>App data: {item.app}</option>
           ))}
         </Select>
         {scopeKey.startsWith("instance:") && <div className="col-span-2"><InstanceFolderFields instanceID={Number(scopeKey.slice(9))} paths={instancePaths} setPaths={setInstancePaths} api={api} /></div>}

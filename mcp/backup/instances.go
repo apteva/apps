@@ -167,6 +167,9 @@ func resolveInstanceScope(ctx *sdk.AppCtx, s *Scope) error {
 	return nil
 }
 func prepareScope(ctx *sdk.AppCtx, s *Scope) error {
+	if s.Kind == appDataScopeKind {
+		return requireAppDataProvider(ctx, s)
+	}
 	if e := resolveInstanceScope(ctx, s); e != nil {
 		return e
 	}

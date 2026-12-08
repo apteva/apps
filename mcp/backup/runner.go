@@ -307,6 +307,11 @@ func streamProviderSnapshot(opCtx context.Context, ctx *sdk.AppCtx, dst io.Write
 	if ctx == nil {
 		return 0, "", fmt.Errorf("app context required for %s backup", scope.Kind)
 	}
+	if scope.Kind == appDataScopeKind {
+		if err := requireAppDataProvider(ctx, &scope); err != nil {
+			return 0, "", err
+		}
+	}
 	tool, err := providerSnapshotTool(scope)
 	if err != nil {
 		return 0, "", err
@@ -384,6 +389,11 @@ func providerSnapshotTool(scope Scope) (string, error) {
 			return "", fmt.Errorf("fleet_tenant source_app must be fleet, got %q", scope.SourceApp)
 		}
 		return "fleet_tenant_snapshot", nil
+	case appDataScopeKind:
+		if err := validateAppDataScope(scope); err != nil {
+			return "", err
+		}
+		return appDataSnapshotTool, nil
 	default:
 		return "", fmt.Errorf("unsupported backup scope %q", scope.Kind)
 	}
@@ -396,6 +406,11 @@ func providerRestoreTool(scope Scope) (string, error) {
 			return "", fmt.Errorf("fleet_tenant source_app must be fleet, got %q", scope.SourceApp)
 		}
 		return "fleet_tenant_restore", nil
+	case appDataScopeKind:
+		if err := validateAppDataScope(scope); err != nil {
+			return "", err
+		}
+		return appDataRestoreTool, nil
 	default:
 		return "", fmt.Errorf("unsupported restore scope %q", scope.Kind)
 	}

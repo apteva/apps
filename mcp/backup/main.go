@@ -58,7 +58,8 @@ version: 0.3.8
 description: |
   Verified platform snapshots stored on local disk, AWS S3, or Cloudflare R2,
   with durable scheduling, isolated retention, and optional encryption.
-  Supports individual local Fleet tenants. Archive coverage depends on the
+  Supports individual local Fleet tenants and app-provided data exports
+  (app_data scope, e.g. Database). Archive coverage depends on the
   server: format-v2 includes managed app and agent data; legacy snapshots
   include the platform DB and running sidecar databases. External storage
   and unmanaged host files are outside the archive.
@@ -90,6 +91,13 @@ requires:
       compatible_app_names: [fleet]
       label: Fleet app
       hint: Bind Fleet to create, schedule, and restore per-tenant backups.
+    - role: app_data_provider
+      kind: app
+      mode: multiple
+      required: false
+      compatible_app_names: [database]
+      label: App data providers (optional)
+      hint: Bind apps that export consistent backups of their own data (app_backup_snapshot / app_backup_restore), such as Database.
     - role: cloud_storage
       kind: integration
       compatible_slugs: [aws-s3, cloudflare-r2]
@@ -218,7 +226,7 @@ func (a *App) MCPTools() []sdk.Tool {
 	return []sdk.Tool{
 		{
 			Name:        "backup_now",
-			Description: "Run a backup immediately. Args: destination_id (default: only enabled destination), scope_kind? (default platform), scope_id?, source_app?. For Fleet tenant backups use scope_kind=fleet_tenant, source_app=fleet, scope_id=<tenant_id>. For instance folders use scope_kind=instance, source_app=instances, scope_id=<registered id>, source_config={method:folders,paths:[absolute folders]}. Instance runs return a durable queued run.",
+			Description: "Run a backup immediately. Args: destination_id (default: only enabled destination), scope_kind? (default platform), scope_id?, source_app?. For Fleet tenant backups use scope_kind=fleet_tenant, source_app=fleet, scope_id=<tenant_id>. For instance folders use scope_kind=instance, source_app=instances, scope_id=<registered id>, source_config={method:folders,paths:[absolute folders]}. For an app's own data use scope_kind=app_data, source_app=<bound provider app, e.g. database>. Instance runs return a durable queued run.",
 			InputSchema: schemaObject(map[string]any{
 				"retry_run_id":    map[string]any{"type": "integer", "description": "Retry an interrupted instance recovery point using the same run and operation identity."},
 				"policy_id":       map[string]any{"type": "integer"},
@@ -243,7 +251,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "backup_schedule",
-			Description: "Create a scheduled backup policy through the Jobs app. Args: name, schedule (cron), destination_id? (defaults to only enabled destination), retention_keep? (default 14), scope_kind? (default platform), scope_id?, source_app?, project_id?. For Fleet tenant backups use scope_kind=fleet_tenant, source_app=fleet, scope_id=<tenant_id>. For instance folders use scope_kind=instance, source_app=instances, scope_id=<registered id>, source_config={method:folders,paths:[absolute folders]}. Instance runs return a durable queued run.",
+			Description: "Create a scheduled backup policy through the Jobs app. Args: name, schedule (cron), destination_id? (defaults to only enabled destination), retention_keep? (default 14), scope_kind? (default platform), scope_id?, source_app?, project_id?. For Fleet tenant backups use scope_kind=fleet_tenant, source_app=fleet, scope_id=<tenant_id>. For instance folders use scope_kind=instance, source_app=instances, scope_id=<registered id>, source_config={method:folders,paths:[absolute folders]}. For an app's own data use scope_kind=app_data, source_app=<bound provider app, e.g. database>. Instance runs return a durable queued run.",
 			InputSchema: schemaObject(map[string]any{
 				"name":           map[string]any{"type": "string"},
 				"schedule":       map[string]any{"type": "string"},
@@ -460,6 +468,7 @@ func (a *App) handleScopes(w http.ResponseWriter, r *http.Request) {
 		"fleet_tenants": []any{},
 	}
 	addInstanceScopes(ctx, out)
+	addAppDataScopes(ctx, out)
 	if ctx.IntegrationFor("fleet_provider") == nil {
 		httpJSON(w, out)
 		return
@@ -755,7 +764,7 @@ func (a *App) handleRunsCollection(w http.ResponseWriter, r *http.Request) {
 		limit = 50
 	}
 	opts := runListOptions{DestinationID: destID, Limit: limit + 1, Cursor: r.URL.Query().Get("cursor"), ScopeKind: r.URL.Query().Get("scope_kind"), ScopeID: r.URL.Query().Get("scope_id")}
-	if opts.ScopeKind != "" && opts.ScopeKind != "platform" && opts.ScopeKind != "fleet_tenant" && opts.ScopeKind != "instance" {
+	if opts.ScopeKind != "" && opts.ScopeKind != "platform" && opts.ScopeKind != "fleet_tenant" && opts.ScopeKind != "instance" && opts.ScopeKind != appDataScopeKind {
 		httpErr(w, 400, "invalid scope_kind")
 		return
 	}
@@ -1308,6 +1317,8 @@ func validateScope(s Scope) error {
 		return nil
 	case "instance":
 		return validateInstanceScope(s)
+	case appDataScopeKind:
+		return validateAppDataScope(s)
 	case "fleet_tenant":
 		if s.ID == "" {
 			return errors.New("fleet_tenant backups require scope_id")

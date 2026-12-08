@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { initialRestoreTarget, isEligibleTarget, parseRetention, restoreConnectionDropped, runsPollInterval } from "./backupForm";
+import { historyFilterForKey, initialRestoreTarget, isEligibleTarget, parseRetention, restoreConnectionDropped, runsPollInterval, scopeFromKey } from "./backupForm";
 
 test("retention rejects an empty field instead of keeping every backup", () => {
   expect(parseRetention("")).toBeNull();
@@ -32,4 +32,13 @@ test("history polls fast only while a run is active", () => {
   expect(runsPollInterval(["success", "failed"])).toBe(60_000);
   expect(runsPollInterval(["success", "running"])).toBe(15_000);
   expect(runsPollInterval(["queued"])).toBe(15_000);
+});
+
+test("app data selector keys map to the provider app", () => {
+  expect(scopeFromKey("app:database")).toEqual({ kind: "app_data", id: "database", source_app: "database" });
+  expect(scopeFromKey("fleet:t1")).toEqual({ kind: "fleet_tenant", id: "t1", source_app: "fleet" });
+  expect(scopeFromKey("platform")).toEqual({ kind: "platform" });
+  expect(historyFilterForKey("app:database")).toEqual({ scope_kind: "app_data", scope_id: "database" });
+  expect(historyFilterForKey("instance:41")).toEqual({ scope_kind: "instance", scope_id: "41" });
+  expect(historyFilterForKey("platform")).toEqual({ scope_kind: "platform" });
 });

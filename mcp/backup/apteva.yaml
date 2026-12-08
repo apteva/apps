@@ -6,7 +6,8 @@ version: 0.3.8
 description: |
   Verified platform snapshots stored on local disk, AWS S3, or Cloudflare R2,
   with durable scheduling, isolated retention, and optional encryption.
-  Supports individual local Fleet tenants. Archive coverage depends on the
+  Supports individual local Fleet tenants and app-provided data exports
+  (app_data scope, e.g. Database). Archive coverage depends on the
   server: format-v2 includes managed app and agent data; legacy snapshots
   include the platform DB and running sidecar databases. External storage
   and unmanaged host files are outside the archive.
@@ -44,6 +45,13 @@ requires:
       compatible_app_names: [fleet]
       label: Fleet app
       hint: Bind Fleet to create, schedule, and restore per-tenant backups from this panel.
+    - role: app_data_provider
+      kind: app
+      mode: multiple
+      required: false
+      compatible_app_names: [database]
+      label: App data providers (optional)
+      hint: Bind apps that export consistent backups of their own data (app_backup_snapshot / app_backup_restore), such as Database.
     - role: cloud_storage
       kind: integration
       compatible_slugs: [aws-s3, cloudflare-r2]

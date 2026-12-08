@@ -35,3 +35,20 @@ export function isEligibleTarget(targetID: string, instances: InstanceOption[]):
 export function runsPollInterval(statuses: string[]): number {
   return statuses.some((s) => s === "queued" || s === "running") ? 15_000 : 60_000;
 }
+
+export interface SelectedScope { kind: "platform" | "fleet_tenant" | "app_data"; id?: string; source_app?: string }
+
+// Scope selector keys: "platform", "fleet:<tenant>", "app:<provider app>".
+// Instance keys ("instance:<id>") carry folder paths and are built elsewhere.
+export function scopeFromKey(key: string): SelectedScope {
+  if (key.startsWith("fleet:")) return { kind: "fleet_tenant", id: key.slice(6), source_app: "fleet" };
+  if (key.startsWith("app:")) return { kind: "app_data", id: key.slice(4), source_app: key.slice(4) };
+  return { kind: "platform" };
+}
+
+// History filter for a selector key: scope_kind plus scope_id when narrowed.
+export function historyFilterForKey(key: string): { scope_kind: string; scope_id?: string } {
+  if (key.startsWith("instance:")) return { scope_kind: "instance", scope_id: key.slice(9) };
+  const scope = scopeFromKey(key);
+  return scope.id ? { scope_kind: scope.kind, scope_id: scope.id } : { scope_kind: scope.kind };
+}
