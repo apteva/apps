@@ -2,11 +2,14 @@ schema: apteva-app/v1
 
 name: whatsapp-web
 display_name: WhatsApp Web
-version: 0.4.1
+version: 0.4.2
 description: |
   WhatsApp linked-device provider for WhatsApp and WhatsApp Business app
   accounts. Uses WhatsApp Web multi-device pairing, not the official
-  WhatsApp Business Platform API. v0.4.1 shows names instead of
+  WhatsApp Business Platform API. v0.4.2 adds a reply box to the
+  panel's chat view, and replies (panel or send_whatsapp) reach
+  contacts WhatsApp only identifies by LID.
+  v0.4.1 shows names instead of
   numbers: senders and @mentions (including mentions by WhatsApp's
   internal LID) resolve from the synced contacts, in the panel, the
   tools and events; the chat list counts only mentions of you from
@@ -29,8 +32,8 @@ description: |
   receipt status from moving backwards, and is project-scoped (one
   linked device per install).
 author: Apteva
-homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.4.1/mcp/whatsapp-web
-icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.4.1/mcp/whatsapp-web/ui/icon.svg
+homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.4.2/mcp/whatsapp-web
+icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.4.2/mcp/whatsapp-web/ui/icon.svg
 tags: [whatsapp, messaging, whatsapp-web]
 
 scopes: [project]
@@ -54,7 +57,7 @@ provides:
     - { name: whatsapp_web_messages,       description: "List recent WhatsApp messages, one-to-one and group. Args: limit?, chat_type? (direct|group), chat? (thread_id, group JID or phone), before?." }
     - { name: whatsapp_web_groups,         description: "List the groups the linked account is in (jid, name, participants, admins_only, is_admin)." }
     - { name: list_whatsapp_senders,       description: "Provider-compatible sender list for Messaging. Returns the linked WhatsApp account when paired." }
-    - { name: send_whatsapp,               description: "Provider-compatible WhatsApp text send. Args: To (international phone or group JID), Body, From?. Fails if the number is not on WhatsApp or the account cannot post in the group." }
+    - { name: send_whatsapp,               description: "Provider-compatible WhatsApp text send. Args: To (international phone, group JID, or a thread_id from whatsapp_web_chats), Body, From?. Fails if the number is not on WhatsApp or the account cannot post in the group." }
   ui_panels:
     - slot: project.page
       label: WhatsApp Web
@@ -102,7 +105,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: whatsapp-web/v0.4.1
+    ref: whatsapp-web/v0.4.2
     entry: mcp/whatsapp-web
   port: 8080
   health_check: /health

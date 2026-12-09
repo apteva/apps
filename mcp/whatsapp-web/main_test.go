@@ -59,7 +59,7 @@ func countMessages(t *testing.T, ctx *sdk.AppCtx) int {
 
 func TestManifestIsProjectScoped(t *testing.T) {
 	m := (&App{}).Manifest()
-	if m.Version != "0.4.1" {
+	if m.Version != "0.4.2" {
 		t.Fatalf("version=%q", m.Version)
 	}
 	if len(m.Scopes) != 1 || m.Scopes[0] != "project" {
@@ -660,5 +660,25 @@ func TestNamesAndMentionsResolvedFromContacts(t *testing.T) {
 	_ = json.Unmarshal(data, &got)
 	if got["body_text"] != "@Marco check this" || got["sender_name"] != "Lorenzo" || got["mentions_me"] != true {
 		t.Fatalf("event = %v", got)
+	}
+}
+
+func TestSendRouteValidates(t *testing.T) {
+	app, _, _ := newTestApp(t)
+	for _, tc := range []struct {
+		method, body, want string
+		code               int
+	}{
+		{http.MethodGet, ``, "method not allowed", http.StatusMethodNotAllowed},
+		{http.MethodPost, `not json`, "invalid JSON body", http.StatusBadRequest},
+		{http.MethodPost, `{"to":"+33612345678","body":"  "}`, "message is empty", http.StatusBadRequest},
+		{http.MethodPost, `{"to":"+33612345678","body":"hi"}`, "not connected", http.StatusBadRequest},
+		{http.MethodPost, `{"to":"123456789012345@lid","body":"hi"}`, "not connected", http.StatusBadRequest},
+	} {
+		rec := httptest.NewRecorder()
+		app.handleSend(rec, httptest.NewRequest(tc.method, "/send", strings.NewReader(tc.body)))
+		if rec.Code != tc.code || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Fatalf("%s %q: %d %s, want %d %q", tc.method, tc.body, rec.Code, rec.Body.String(), tc.code, tc.want)
+		}
 	}
 }
