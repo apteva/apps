@@ -84,6 +84,9 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState("");
   const alive = useRef(true);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
@@ -157,6 +160,38 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
     }
   };
 
+  const send = async () => {
+    const body = draft.trim();
+    if (!body || !selected || sending) return;
+    setSending(true);
+    setSendError("");
+    try {
+      const res = await fetch(url("/send"), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ to: selected, body }),
+      });
+      const text = await res.text();
+      let data: any = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = { error: text };
+      }
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!alive.current) return;
+      setDraft("");
+      stickToBottom.current = true;
+      await loadThread();
+      loadChats();
+    } catch (e) {
+      if (alive.current) setSendError((e as Error).message);
+    } finally {
+      if (alive.current) setSending(false);
+    }
+  };
+
   const phase = phaseOf(account);
   const fastPoll = phase === "pairing" || phase === "connecting" || phase === "loading";
 
@@ -181,6 +216,8 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
 
   useEffect(() => {
     stickToBottom.current = true;
+    setDraft("");
+    setSendError("");
     setThread([]);
     loadThread();
     const id = window.setInterval(loadThread, 5000);
@@ -373,6 +410,36 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
                   })}
                   <div ref={bottomRef} />
                 </div>
+                <form
+                  className="border-t border-border p-2"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    send();
+                  }}
+                >
+                  {sendError ? <div className="mb-2 rounded border border-error/30 bg-error/10 px-2 py-1 text-xs text-red">{sendError}</div> : null}
+                  <div className="flex items-end gap-2">
+                    <textarea
+                      className="flex-1 min-w-0 resize-none rounded border border-border bg-bg-input px-3 py-2 text-sm text-text"
+                      rows={Math.min(5, Math.max(1, draft.split("\n").length))}
+                      placeholder={account.connected ? "Write a message" : "Connect WhatsApp to reply"}
+                      aria-label="Message"
+                      value={draft}
+                      disabled={!account.connected || sending}
+                      onChange={(e) => setDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          send();
+                        }
+                      }}
+                    />
+                    <button type="submit" className={btn} disabled={!account.connected || sending || !draft.trim()}>
+                      {sending ? "Sending…" : "Send"}
+                    </button>
+                  </div>
+                  <div className="mt-1 text-xs text-text-dim">Enter to send, Shift+Enter for a new line.</div>
+                </form>
               </>
             ) : (
               <div className="m-auto text-xs text-text-muted">Select a chat.</div>

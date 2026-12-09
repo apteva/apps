@@ -144,6 +144,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/senders", Handler: a.handleSenders},
 		{Pattern: "/groups", Handler: a.handleGroups},
 		{Pattern: "/chats", Handler: a.handleChats},
+		{Pattern: "/send", Handler: a.handleSend},
 	}
 }
 
@@ -208,7 +209,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "send_whatsapp",
-			Description: "Provider-compatible WhatsApp text send. Args: To (required: a phone number in international format e.g. +33612345678, or a group JID from whatsapp_web_groups e.g. 120363...@g.us), Body (required), From? (must match the linked account if given). Fails if the number is not on WhatsApp or the account cannot post in the group.",
+			Description: "Provider-compatible WhatsApp text send. Args: To (required: a phone number in international format e.g. +33612345678, or a group JID from whatsapp_web_groups e.g. 120363...@g.us, or a thread_id from whatsapp_web_chats), Body (required), From? (must match the linked account if given). Fails if the number is not on WhatsApp or the account cannot post in the group.",
 			InputSchema: schemaObject(map[string]any{
 				"To":   map[string]any{"type": "string"},
 				"Body": map[string]any{"type": "string"},
@@ -1088,7 +1089,15 @@ func (a *App) sendText(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 	}
 	groupJID, isGroup := parseGroupJID(toRaw)
 	toPhone := ""
+	// A one-to-one chat WhatsApp only identifies by LID (no phone shared):
+	// reply to it by that LID, keeping the reply in the same thread.
+	var lid types.JID
 	if !isGroup {
+		if j, err := types.ParseJID(strings.TrimSpace(toRaw)); err == nil && j.Server == types.HiddenUserServer && j.User != "" {
+			lid = j.ToNonAD()
+		}
+	}
+	if !isGroup && lid.IsEmpty() {
 		toPhone = normalizePhone(toRaw)
 		if toPhone == "" {
 			return nil, fmt.Errorf("invalid WhatsApp number %q: use international format, e.g. +33612345678, or a group JID from whatsapp_web_groups", toRaw)
@@ -1114,7 +1123,14 @@ func (a *App) sendText(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 
 	var jid types.JID
 	chatType, chatName, toAddr := "direct", "", toPhone
-	if isGroup {
+	if !lid.IsEmpty() && client.Store != nil && client.Store.LIDs != nil {
+		if pn, err := client.Store.LIDs.GetPNForLID(context.Background(), lid); err == nil && !pn.IsEmpty() {
+			toPhone, toAddr, lid = "+"+pn.User, "+"+pn.User, types.EmptyJID
+		}
+	}
+	if !lid.IsEmpty() {
+		jid, toAddr = lid, lid.String()
+	} else if isGroup {
 		info, err := a.checkGroupPostable(client, groupJID)
 		if err != nil {
 			return nil, err
@@ -1471,6 +1487,33 @@ func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"messages": a.recentMessages(messageFilter{
 		Limit: limit, ChatType: q.Get("chat_type"), Chat: q.Get("chat"), Before: before,
 	})})
+}
+
+// handleSend is the panel's reply box: POST {"to": thread_id, "body": text}.
+// "to" is what /chats returns as thread_id (phone, group JID or LID).
+func (a *App) handleSend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var in struct {
+		To   string `json:"to"`
+		Body string `json:"body"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if strings.TrimSpace(in.Body) == "" {
+		writeError(w, http.StatusBadRequest, "message is empty")
+		return
+	}
+	out, err := a.sendText(a.ctx, map[string]any{"to": in.To, "body": in.Body})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (a *App) handleChats(w http.ResponseWriter, r *http.Request) {
