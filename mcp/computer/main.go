@@ -67,8 +67,14 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: computer
 display_name: Computer
-version: 0.19.0
+version: 0.20.0
 description: |
+  v0.20.0 lines up callers waiting for the same busy phone: an open with
+  wait_seconds and an exact device joins that phone's waiting list, and only
+  the oldest waiter asks Mobile for it, across projects on a global install.
+  An open without wait_seconds is refused with mobile_device_busy
+  (waiting_callers) while others are in line; a wait that ends in line reports
+  queue_position. Callers see only their own place, never who is ahead.
   v0.19.0 waits for a busy phone instead of failing: a Mobile open refused
   because another session holds the phone returns error_code
   mobile_device_busy (retryable, retry_after_ms), and browser_session
@@ -357,7 +363,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.19.0
+    ref: computer/v0.20.0
     entry: mcp/computer
   port: 8080
   health_check: /health
@@ -792,7 +798,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"context_id":        map[string]any{"type": "string", "description": "App-managed saved context id. Unknown ids return context_not_found. Import provider ids with computer_context_create or use the explicit provider_context_id compatibility argument."},
 				"target":            targetSchema(),
 				"device_id":         map[string]any{"type": "string", "description": "Exact Mobile device id; requires backend=mobile."},
-				"wait_seconds":      map[string]any{"type": "integer", "minimum": 0, "maximum": 300, "description": "backend=mobile open only: if another session holds the phone, keep retrying for up to this many seconds instead of failing with mobile_device_busy. Omit to fail at once."},
+				"wait_seconds":      map[string]any{"type": "integer", "minimum": 0, "maximum": 300, "description": "backend=mobile open only: if another session holds the phone, wait in line for up to this many seconds (oldest waiter gets the phone first) instead of failing with mobile_device_busy. Omit to fail at once; while others are in line an open without wait_seconds is refused."},
 				"context_name":      map[string]any{"type": "string", "description": "App-managed context name. Pass this when creating or reopening a reusable saved context."},
 				"provider_context_id": map[string]any{
 					"type": "string",
@@ -1016,7 +1022,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"context_id":        map[string]any{"type": "string"},
 				"target":            targetSchema(),
 				"device_id":         map[string]any{"type": "string", "description": "Exact Mobile device id; requires backend=mobile."},
-				"wait_seconds":      map[string]any{"type": "integer", "minimum": 0, "maximum": 300, "description": "backend=mobile open only: if another session holds the phone, keep retrying for up to this many seconds instead of failing with mobile_device_busy. Omit to fail at once."},
+				"wait_seconds":      map[string]any{"type": "integer", "minimum": 0, "maximum": 300, "description": "backend=mobile open only: if another session holds the phone, wait in line for up to this many seconds (oldest waiter gets the phone first) instead of failing with mobile_device_busy. Omit to fail at once; while others are in line an open without wait_seconds is refused."},
 				"context_name":      map[string]any{"type": "string", "description": "App-managed context name. Pass this when creating or reopening a reusable saved context."},
 				"provider_context_id": map[string]any{
 					"type": "string",
@@ -2038,6 +2044,7 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 	cfg.Target = *target
 	if backend == "mobile" {
 		cfg.MobileCall = mobileCaller(ctx)
+		cfg.MobileQueue = newDeviceQueue(ctx)
 	}
 	if usingProductionBackendFactory() {
 		if err := validateBackendConfigured(cfg); err != nil {

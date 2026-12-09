@@ -43,6 +43,8 @@ type Computer struct {
 	startupWindow     time.Duration
 	startupRetryDelay time.Duration
 	busyRetryDelay    time.Duration
+	queue             Queue
+	queuePoll         time.Duration
 	closed            bool
 }
 

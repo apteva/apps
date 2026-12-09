@@ -22,12 +22,14 @@ import (
 type Config struct {
 	Target     api.SessionTarget `json:"target,omitempty"`
 	MobileCall mobile.Caller     `json:"-"`
-	Type       string            `json:"type"`                 // "browserbase", "steel", "browser-engine", "service", "local", "mobile"
-	URL        string            `json:"url,omitempty"`        // for "service" type; also BaseURL override for "browser-engine"
-	APIKey     string            `json:"api_key,omitempty"`    // for "browserbase", "steel", "browser-engine"
-	ProjectID  string            `json:"project_id,omitempty"` // for "browserbase"
-	Width      int               `json:"width,omitempty"`      // display width (default 2000)
-	Height     int               `json:"height,omitempty"`     // display height (default 1000)
+	// MobileQueue lines up opens waiting for the same busy phone.
+	MobileQueue mobile.Queue `json:"-"`
+	Type        string       `json:"type"`                 // "browserbase", "steel", "browser-engine", "service", "local", "mobile"
+	URL         string       `json:"url,omitempty"`        // for "service" type; also BaseURL override for "browser-engine"
+	APIKey      string       `json:"api_key,omitempty"`    // for "browserbase", "steel", "browser-engine"
+	ProjectID   string       `json:"project_id,omitempty"` // for "browserbase"
+	Width       int          `json:"width,omitempty"`      // display width (default 2000)
+	Height      int          `json:"height,omitempty"`     // display height (default 1000)
 
 	// Browserbase-only extended options. Omit any field to use
 	// Browserbase's server-side default.
@@ -138,7 +140,14 @@ func New(cfg Config) (Computer, error) {
 			Metadata:   cfg.Metadata,
 		})
 	case "mobile":
-		return mobile.New(cfg.Target, cfg.MobileCall)
+		c, err := mobile.New(cfg.Target, cfg.MobileCall)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.MobileQueue != nil {
+			c.SetQueue(cfg.MobileQueue)
+		}
+		return c, nil
 	case "service":
 		return service.New(cfg.URL, display)
 	case "local":
