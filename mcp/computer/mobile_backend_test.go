@@ -27,6 +27,7 @@ type mobilePlatform struct {
 	tools     []string
 	failClose bool
 	image     []byte
+	busyOpens int
 }
 
 func (p *mobilePlatform) CallAppContext(context.Context, string, string, map[string]any) (json.RawMessage, error) {
@@ -52,6 +53,10 @@ func (p *mobilePlatform) CallAppResultContext(ctx context.Context, app, tool str
 	case "mobile_session":
 		if p.failClose && args["action"] == "close" {
 			return errors.New("runner offline")
+		}
+		if p.busyOpens > 0 && args["action"] == "open" {
+			p.busyOpens--
+			return errors.New("mobile.mobile_session: device already has an exclusive session (code=-32000)")
 		}
 		result = map[string]any{"session": map[string]any{"id": "ses_phone", "status": "active", "device": map[string]any{"id": "iphone-test", "platform": "ios", "driver": "xctest"}, "expires_at": time.Now().Add(15 * time.Minute).Unix()}}
 	case "mobile_observe":
@@ -352,5 +357,57 @@ func TestMobileStartupToolResultExplainsUserAuthorization(t *testing.T) {
 	}
 	if !strings.Contains(result["next_step"].(string), "directly on the phone") {
 		t.Fatal("missing human authorization instruction")
+	}
+}
+
+func TestMobileBusyOpenReturnsRetryableBusyResult(t *testing.T) {
+	app, ctx, p := mobileTestApp(t)
+	p.busyOpens = 1
+	out, err := app.toolBrowserSession(ctx, map[string]any{"action": "open", "backend": "mobile", "device_id": "iphone-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := out.(map[string]any)
+	if result["success"] != false || result["error_code"] != mobile.DeviceBusyCode || result["status"] != "busy" || result["retryable"] != true || result["user_action_required"] != false || result["waited_seconds"] != 0 {
+		t.Fatalf("busy result: %+v", result)
+	}
+	if ms, _ := result["retry_after_ms"].(int); ms <= 0 {
+		t.Fatalf("missing retry_after_ms: %+v", result)
+	}
+	if !strings.Contains(result["next_step"].(string), "wait_seconds") {
+		t.Fatal("busy result does not mention wait_seconds")
+	}
+	if result["session_id"] != nil || len(app.listSessions()) != 0 || len(p.calls) != 1 {
+		t.Fatalf("busy open left a session or retried: calls=%d", len(p.calls))
+	}
+}
+
+func TestMobileOpenWaitSecondsWaitsForBusyPhone(t *testing.T) {
+	app, ctx, p := mobileTestApp(t)
+	p.busyOpens = 1
+	result := openMobileTest(t, app, ctx, map[string]any{"action": "open", "backend": "mobile", "device_id": "iphone-test", "wait_seconds": 30})
+	if result["session_id"] == nil || result["success"] == false {
+		t.Fatalf("open did not wait for the phone: %+v", result)
+	}
+	opens := 0
+	for i, tool := range p.tools {
+		if tool == "mobile_session" && p.calls[i]["action"] == "open" {
+			opens++
+		}
+	}
+	if opens != 2 {
+		t.Fatalf("open attempts=%d", opens)
+	}
+}
+
+func TestMobileOpenRejectsWaitSecondsOutOfRange(t *testing.T) {
+	app, ctx, p := mobileTestApp(t)
+	for _, wait := range []any{-1, 301} {
+		if _, err := app.toolBrowserSession(ctx, map[string]any{"action": "open", "backend": "mobile", "device_id": "iphone-test", "wait_seconds": wait}); err == nil || !strings.Contains(err.Error(), "wait_seconds") {
+			t.Fatalf("wait_seconds=%v: %v", wait, err)
+		}
+	}
+	if len(p.calls) != 0 {
+		t.Fatal("out-of-range wait reached Mobile")
 	}
 }

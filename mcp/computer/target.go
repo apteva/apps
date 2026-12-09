@@ -253,5 +253,8 @@ func mobileStartupResponse(err error) (map[string]any, bool) {
 	if failure.RetryAfterMS > 0 {
 		out["retry_after_ms"] = failure.RetryAfterMS
 	}
+	if failure.Code == mobile.DeviceBusyCode {
+		out["waited_seconds"] = failure.WaitedSeconds
+	}
 	return out, true
 }

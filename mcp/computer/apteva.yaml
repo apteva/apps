@@ -2,8 +2,12 @@ schema: apteva-app/v1
 
 name: computer
 display_name: Computer
-version: 0.18.1
+version: 0.19.0
 description: |
+  v0.19.0 waits for a busy phone instead of failing: a Mobile open refused
+  because another session holds the phone returns error_code
+  mobile_device_busy (retryable, retry_after_ms), and browser_session
+  open takes wait_seconds (up to 300) to keep retrying until it frees up.
   v0.18.1 reports a native_wait timeout when its deadline interrupts a screen
   read. Android native input recognizes autocomplete and search fields
   before typing and when verifying the result.
@@ -143,7 +147,9 @@ provides:
         backend=mobile with device_id or target (kind, device_id, platform,
         physical, mode, app_id). Saved Mobile contexts bind the exact device
         and calling project. Mobile leases accept timeout=30..3600 seconds
-        (default 900) and renew during use. Consult returned capabilities.
+        (default 900) and renew during use. A phone held by another session
+        fails with error_code=mobile_device_busy; pass wait_seconds (0..300)
+        to wait for it. Consult returned capabilities.
         For browser targets, open a fresh session, inspect it, close it, or switch
         its tabs. For ordinary browsing, pass only action=open plus url or
         context_id/context_name, for example
@@ -638,7 +644,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.18.1
+    ref: computer/v0.19.0
     entry: mcp/computer
   port: 8080
   health_check: /health

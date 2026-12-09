@@ -790,6 +790,11 @@ type OpenOptions struct {
 	// Backends must reject applying it while attaching to an existing provider
 	// session because that would mutate an already-established browser identity.
 	Environment EnvironmentOptions
+
+	// WaitSeconds lets a Mobile open wait up to this long for a phone that
+	// another session holds, retrying the refused open. Zero fails at once
+	// with a retryable busy error. Other backends reject it.
+	WaitSeconds int
 }
 
 // EnvironmentOptions is a provider-neutral, opt-in browser environment.
