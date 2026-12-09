@@ -1,4 +1,4 @@
-# Storage 0.15.1
+# Storage 0.15.2
 
 Storage provides project-scoped file metadata, virtual folders, uploads, search,
 and sharing. Bytes live on disk or in a bound S3-compatible bucket. The Go
@@ -17,6 +17,13 @@ receipt. Completion replay retries stale cleanup; failed releases are logged
 and queued for repair. Startup, periodic sweeps, and new upload admission
 reconcile reservations against completion receipts and cleanup jobs without
 changing saved files or genuine unfinished uploads.
+
+## Version 0.15.2
+
+- The dashboard's folder pages and thumbnail lookups read from the read-only
+  database pool. A late page of a very large folder sorts the whole folder;
+  on the single writer connection it held up every upload and file change
+  while it ran.
 
 ## Version 0.15.1
 
