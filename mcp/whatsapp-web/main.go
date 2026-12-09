@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -766,6 +767,96 @@ func contactName(client *whatsmeow.Client, jids ...types.JID) (string, string) {
 	return "", ""
 }
 
+// nameResolver turns WhatsApp identifiers into the names the phone shows:
+// address-book name, then business name, then the WhatsApp profile name.
+// History messages carry no sender name and message text carries mentions as
+// "@<number or LID>", so both are resolved when read. One resolver serves one
+// request and caches its lookups.
+type nameResolver struct {
+	client *whatsmeow.Client
+	ctx    context.Context
+	cache  map[string]string
+}
+
+func (a *App) newResolver(ctx context.Context) *nameResolver {
+	a.mu.Lock()
+	client := a.client
+	a.mu.Unlock()
+	return &nameResolver{client: client, ctx: ctx, cache: map[string]string{}}
+}
+
+func (r *nameResolver) usable() bool {
+	return r != nil && r.client != nil && r.client.Store != nil && r.client.Store.Contacts != nil
+}
+
+// contact returns the display name for a user JID (phone or LID), or "".
+func (r *nameResolver) contact(jid types.JID) string {
+	if !r.usable() || jid.IsEmpty() {
+		return ""
+	}
+	jid = jid.ToNonAD()
+	key := jid.String()
+	if v, ok := r.cache[key]; ok {
+		return v
+	}
+	name := ""
+	if info, err := r.client.Store.Contacts.GetContact(r.ctx, jid); err == nil && info.Found {
+		name = firstNonEmpty(info.FullName, info.FirstName, info.BusinessName, info.PushName)
+	}
+	if name == "" && jid.Server == types.HiddenUserServer && r.client.Store.LIDs != nil {
+		if pn, err := r.client.Store.LIDs.GetPNForLID(r.ctx, jid); err == nil && !pn.IsEmpty() {
+			name = r.contact(pn)
+		}
+	}
+	if name == "" && r.client.Store.ID != nil {
+		own := r.client.Store.ID.ToNonAD().User
+		if jid.User == own || jid.User == r.client.Store.LID.ToNonAD().User {
+			name = r.client.Store.PushName
+		}
+	}
+	r.cache[key] = name
+	return name
+}
+
+// person names a stored address: a phone ("+33…") or a raw LID JID.
+func (r *nameResolver) person(addr string) string {
+	if p := normalizePhone(addr); p != "" {
+		return r.contact(types.NewJID(strings.TrimPrefix(p, "+"), types.DefaultUserServer))
+	}
+	if jid, err := types.ParseJID(addr); err == nil && jid.Server == types.HiddenUserServer {
+		return r.contact(jid)
+	}
+	return ""
+}
+
+var mentionRe = regexp.MustCompile(`(^|[^\w@.+])@(\d{6,20})\b`)
+
+// mentions rewrites "@<number>" and "@<LID>" in message text to "@Name", the
+// way WhatsApp displays them. Unknown LIDs become the phone number when
+// WhatsApp shared it; anything unresolved is left as written.
+func (r *nameResolver) mentions(body string) string {
+	if !r.usable() || !strings.Contains(body, "@") {
+		return body
+	}
+	return mentionRe.ReplaceAllStringFunc(body, func(match string) string {
+		sub := mentionRe.FindStringSubmatch(match)
+		prefix, digits := sub[1], sub[2]
+		lid := types.NewJID(digits, types.HiddenUserServer)
+		if name := r.contact(lid); name != "" {
+			return prefix + "@" + name
+		}
+		if name := r.contact(types.NewJID(digits, types.DefaultUserServer)); name != "" {
+			return prefix + "@" + name
+		}
+		if r.client.Store.LIDs != nil {
+			if pn, err := r.client.Store.LIDs.GetPNForLID(r.ctx, lid); err == nil && !pn.IsEmpty() {
+				return prefix + "@+" + pn.User
+			}
+		}
+		return match
+	})
+}
+
 // nameDirectThread names a one-to-one thread from the contact store, falling
 // back to the sender's profile name on the message.
 func (a *App) nameDirectThread(x execer, client *whatsmeow.Client, pid string, m *storedMessage, chat, alt types.JID) {
@@ -812,6 +903,11 @@ func (a *App) persistWAEvent(client *whatsmeow.Client, evt *events.Message) {
 	if !inserted || m.Direction != "in" {
 		return
 	}
+	names := a.newResolver(context.Background())
+	m.Body = names.mentions(m.Body)
+	if n := names.person(m.From); n != "" {
+		m.SenderName = n
+	}
 	if m.Kind == "group" {
 		// Its own topic, so listeners for direct messages never mistake group
 		// chatter for someone writing to the account.
@@ -823,7 +919,7 @@ func (a *App) persistWAEvent(client *whatsmeow.Client, evt *events.Message) {
 		return
 	}
 	a.ctx.EmitWithProject("message.received", pid, map[string]any{
-		"from": m.From, "to": m.To, "body_text": m.Body, "message_id": m.MessageID,
+		"from": m.From, "to": m.To, "body_text": m.Body, "message_id": m.MessageID, "sender_name": m.SenderName,
 	})
 }
 
@@ -1430,8 +1526,11 @@ type chatRow struct {
 	LastSender    string `json:"last_sender,omitempty"`
 	LastAt        string `json:"last_at"`
 	Messages      int    `json:"messages"`
-	Mentions      int    `json:"mentions,omitempty"`
+	Mentions      int    `json:"mentions,omitempty"` // mentions of the account in the last 7 days
 }
+
+// mentionWindow is how far back the chat list counts mentions of the account.
+const mentionWindow = 7 * 24 * time.Hour
 
 type chatFilter struct {
 	Limit    int
@@ -1455,7 +1554,8 @@ func (a *App) listChats(f chatFilter) []chatRow {
 		limit = 500
 	}
 	where := []string{"m.project_id = ?", "m.thread_id <> ''"}
-	args := []any{a.projectID()}
+	// The first placeholder is the mention window in the SELECT list.
+	args := []any{time.Now().Add(-mentionWindow).UTC().Format(time.RFC3339), a.projectID()}
 	switch f.ChatType {
 	case "direct", "group":
 		where = append(where, "m.chat_type = ?")
@@ -1470,7 +1570,7 @@ func (a *App) listChats(f chatFilter) []chatRow {
 	rows, err := db.Query(
 		`SELECT m.thread_id, m.chat_type, m.chat_jid, COALESCE(NULLIF(c.name, ''), NULLIF(m.chat_name, ''), ''),
 		        MAX(m.occurred_at), m.body_text, m.direction, CASE WHEN m.sender_name <> '' THEN m.sender_name ELSE m.from_addr END,
-		        COUNT(*), SUM(m.mentions_me)
+		        COUNT(*), SUM(CASE WHEN m.mentions_me = 1 AND m.occurred_at >= ? THEN 1 ELSE 0 END)
 		   FROM messages m
 		   LEFT JOIN chats c ON c.project_id = m.project_id AND c.thread_id = m.thread_id
 		  WHERE `+strings.Join(where, " AND ")+`
@@ -1483,6 +1583,7 @@ func (a *App) listChats(f chatFilter) []chatRow {
 		return out
 	}
 	defer rows.Close()
+	names := a.newResolver(context.Background())
 	for rows.Next() {
 		var c chatRow
 		if err := rows.Scan(&c.ThreadID, &c.ChatType, &c.ChatJID, &c.Name, &c.LastAt, &c.LastBody, &c.LastDirection, &c.LastSender, &c.Messages, &c.Mentions); err != nil {
@@ -1497,7 +1598,10 @@ func (a *App) listChats(f chatFilter) []chatRow {
 		}
 		if c.ChatType != "group" || c.LastDirection == "out" {
 			c.LastSender = ""
+		} else if n := names.person(c.LastSender); n != "" {
+			c.LastSender = n
 		}
+		c.LastBody = names.mentions(c.LastBody)
 		out = append(out, c)
 	}
 	return out
@@ -1549,6 +1653,7 @@ func (a *App) recentMessages(f messageFilter) []messageRow {
 		return out
 	}
 	defer rows.Close()
+	names := a.newResolver(context.Background())
 	for rows.Next() {
 		var m messageRow
 		var mentions int
@@ -1557,6 +1662,12 @@ func (a *App) recentMessages(f messageFilter) []messageRow {
 			continue
 		}
 		m.MentionsMe = mentions == 1
+		if m.Direction == "in" {
+			if n := names.person(m.From); n != "" {
+				m.SenderName = n
+			}
+		}
+		m.BodyText = names.mentions(m.BodyText)
 		out = append(out, m)
 	}
 	return out
