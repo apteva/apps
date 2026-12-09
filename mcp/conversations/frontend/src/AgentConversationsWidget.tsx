@@ -28,6 +28,8 @@ import {
   showToolCompletion,
   showToolDuration,
   showMessageStatus,
+  activityDisplay,
+  compactActivity,
   singleConversationListPath,
   unreadSummaryPath,
   type AgentConversationWidgetSettings,
@@ -402,6 +404,8 @@ function ConversationBrowser({
           showToolCompletion={showToolCompletion(widgetSettings)}
           showToolDuration={showToolDuration(widgetSettings)}
           showMessageStatus={showMessageStatus(widgetSettings)}
+          activityDisplay={activityDisplay(widgetSettings)}
+          compactActivity={compactActivity(widgetSettings)}
         />
       ) : (
         <section className="grid min-h-0 place-items-center p-6 text-center text-sm text-text-muted">
@@ -620,6 +624,8 @@ function SingleConversation({
           showToolCompletion={showToolCompletion(widgetSettings)}
           showToolDuration={showToolDuration(widgetSettings)}
           showMessageStatus={showMessageStatus(widgetSettings)}
+          activityDisplay={activityDisplay(widgetSettings)}
+          compactActivity={compactActivity(widgetSettings)}
           headerActions={(
             <>
               {showCreate && (

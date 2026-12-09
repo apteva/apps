@@ -1,4 +1,5 @@
 import type { ComposerSuggestion } from "./composerHost";
+import { activityDisplayChoice, compactActivityOverrides, type ActivityDisplayChoice, type CompactActivityOptions } from "./compactActivityModel";
 export type ConversationDisplayMode = "browser" | "single";
 
 export interface AgentConversationWidgetSettings {
@@ -12,6 +13,16 @@ export interface AgentConversationWidgetSettings {
   show_tool_duration?: boolean;
   /** Sent, delivered and read under people's messages; on unless false. */
   show_message_status?: boolean;
+  /** Agent activity: default follows the conversation, then the install. */
+  activity_display?: ActivityDisplayChoice;
+  /** Compact bubble icon: the current tool, the agent's mark, or none. */
+  compact_icon?: CompactActivityOptions["icon"];
+  /** Compact bubble text: dots only, or the activity title. */
+  compact_label?: CompactActivityOptions["label"];
+  /** Under a compact reply: nothing, a Show steps link, or the time worked. */
+  compact_after_reply?: CompactActivityOptions["afterReply"];
+  /** Tap the compact bubble to see the steps. */
+  compact_expandable?: boolean;
   /** Presentation-only empty transcript text; never persisted as a message. */
   empty_message?: string;
   /** Presentation-only welcome text; never persisted as a message. */
@@ -95,6 +106,20 @@ export function showToolDuration(settings?: AgentConversationWidgetSettings): bo
 
 export function showMessageStatus(settings?: AgentConversationWidgetSettings): boolean {
   return settings?.show_message_status !== false;
+}
+
+export function activityDisplay(settings?: AgentConversationWidgetSettings): ActivityDisplayChoice {
+  return activityDisplayChoice(settings?.activity_display);
+}
+
+/** Only the compact fields the widget sets; the rest follow the install. */
+export function compactActivity(settings?: AgentConversationWidgetSettings): Partial<CompactActivityOptions> {
+  return compactActivityOverrides({ icon: settings?.compact_icon, label: settings?.compact_label, afterReply: settings?.compact_after_reply, expandable: settings?.compact_expandable });
+}
+
+/** React props as widget settings. */
+export function activityWidgetSettings(display?: ActivityDisplayChoice, compact?: Partial<CompactActivityOptions>): AgentConversationWidgetSettings {
+  return { activity_display: display, compact_icon: compact?.icon, compact_label: compact?.label, compact_after_reply: compact?.afterReply, compact_expandable: compact?.expandable };
 }
 
 export function fixedAgentConversationInput(instanceId: number, projectId: string, title: string) {

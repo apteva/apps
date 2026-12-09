@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.46.0 — 2026-12-09
+
+Chats for people who only need to know the agent is working can show its work as one small bubble instead of a row per step. While the agent works, a single gray bubble with the current tool's icon and three dots replaces its tool calls, headings, helpers, waits and the Thinking row. It is an option, not the default: every chat shows each step until an install, a conversation, a widget or a viewer chooses compact.
+
+- **The bubble.** Thinking before any call shows the agent's mark. Each call swaps in its app's icon, held for under a second so quick calls don't flicker. No reasons are shown, only dots. Screen readers still hear what the agent is doing ("Using News", the activity title, or "Thinking"). The agent's own messages, its replies, cards, approvals, questions, errors, queued messages and message status always show as before.
+- **Four options.** Icon: the current tool's (default), the agent's mark, or none. Text: dots only (default) or the activity title the agent wrote ("Checking today's news"). After the reply: nothing (default), a "Show 3 steps" link that opens the detailed rows in place, or "Worked for…". While working: tap the bubble to see the steps (default), or not.
+- **Where it is set.** The first level that chooses wins: the viewer's **Display → Agent activity** in the panel (or an embedded widget's `activity_display`, or React's `activityDisplay` prop), then the conversation's **Agent activity** in its details, then the install's new **Agent activity** setting. The install setting has Detailed (default), Compact, and Auto, which is compact for public conversations and detailed for operators. The four options are install settings (`compact_icon`, `compact_label`, `compact_after_reply`, `compact_expandable`), widget settings with the same names, and React's `compactActivity` prop. EN/FR/ES strings.
+- **API.** `GET /display-settings` returns the install's defaults (`message_status` and `activity`). `PATCH /chats?id=` accepts `activity_display` (`""`, `detailed` or `compact`).
+- **Data.** Migration 025 adds `conversations.activity_display`, empty for existing chats, so they keep following the install.
+
 ## 0.45.0 — 2026-12-09
 
 People can see how far their message got. Under a person's latest message a small line reads **Sent**, **Delivered** or **Read** with the time the agent started on it, like the status line in messaging apps. It is on by default.

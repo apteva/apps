@@ -98,6 +98,8 @@ export interface WorkspaceRailProps {
 
 import { agentAvatarMode, showsAgentAvatar, ConversationIdentity, type AgentAvatarMode } from "./agentAppearance";
 import { mergeMessageReceipts, messageStatusLine } from "./messageStatus";
+import { CompactActivityBubble, CompactStepsLink, useDisplaySettings } from "./CompactActivity";
+import { activityDisplayChoice, compactFocusTool, compactWorkRuns, resolveActivityDisplay, resolveCompactOptions, type ActivityDisplayChoice, type CompactActivityOptions, type CompactWorkRun } from "./compactActivityModel";
 import type { Conversation, Message, StreamFrame, InboxPage, InboxItem, UnreadEntry, AgentInfo, ChangePage, MessageDelivery, MessageReceipt, ToolActivity, ConversationWorker, ActivityHeading } from "./types";
 import { ConversationActivityIndicator, ConversationUnreadIndicator, shouldShowConversationUnreadIndicator, useConversationActivity } from "./conversationActivity";
 export type { Conversation, Message } from "./types";
@@ -610,6 +612,9 @@ export function DetailsDialog({
   const { conversationsClient, apiGet, apiPost, apiPatch, apiDelete } = useConversationAPI();
   const [title, setTitle] = useState(conversation.title);
   const [directive, setDirective] = useState(conversation.directive || "");
+  const [activity, setActivity] = useState<string>(conversation.activity_display || "");
+  const displaySettings = useDisplaySettings(conversationsClient);
+  const installActivity = resolveActivityDisplay({ install: displaySettings?.activity?.display, audience: conversation.audience });
   const [participants, setParticipants] = useState<ParticipantsInfo | null>(null);
   const [addAgentId, setAddAgentId] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -620,6 +625,7 @@ export function DetailsDialog({
     if (!open) return;
     setTitle(conversation.title);
     setDirective(conversation.directive || "");
+    setActivity(conversation.activity_display || "");
     setAddAgentId("");
     setConfirmDelete(false);
     setError("");
@@ -627,7 +633,7 @@ export function DetailsDialog({
       setParticipants,
       (err) => setError(err instanceof Error ? err.message : String(err)),
     );
-  }, [open, conversation.id, conversation.title, conversation.directive]);
+  }, [open, conversation.id, conversation.title, conversation.directive, conversation.activity_display]);
 
   const agentName = (id: number) =>
     agents?.find((a) => a.id === id)?.name || t("chat.agentName", { id: String(id) });
@@ -668,6 +674,20 @@ export function DetailsDialog({
     if (next === (conversation.directive || "")) return;
     void run(async () => {
       await apiPatch(`/chats?id=${encodeURIComponent(conversation.id)}`, { directive: next }, conversation.project_id);
+      onChanged();
+    });
+  };
+
+  const saveActivity = (next: string) => {
+    const previous = activity;
+    setActivity(next);
+    void run(async () => {
+      try {
+        await apiPatch(`/chats?id=${encodeURIComponent(conversation.id)}`, { activity_display: next }, conversation.project_id);
+      } catch (err) {
+        setActivity(previous);
+        throw err;
+      }
       onChanged();
     });
   };
@@ -772,6 +792,22 @@ export function DetailsDialog({
               {t("common.save")}
             </button>
           </div>
+        </div>
+
+        <div>
+          <label htmlFor={`activity-${conversation.id}`} className="mb-1 block text-xs uppercase text-text-muted">{t("chat.activity")}</label>
+          <select
+            id={`activity-${conversation.id}`}
+            value={activity}
+            disabled={saving}
+            onChange={(e) => saveActivity(e.target.value)}
+            className="w-full rounded border border-border bg-bg-input px-2 py-1.5 text-sm text-text focus:border-accent focus:outline-none disabled:opacity-60"
+          >
+            <option value="">{t("chat.activityInstall", { mode: t(installActivity === "compact" ? "chat.activityCompact" : "chat.activityDetailed") })}</option>
+            <option value="detailed">{t("chat.activityDetailed")}</option>
+            <option value="compact">{t("chat.activityCompact")}</option>
+          </select>
+          <p className="mt-1 text-[11px] text-text-dim">{t("chat.activityHint")}</p>
         </div>
 
         <div>
@@ -1451,6 +1487,10 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
   showToolDuration?: boolean;
   /** Sent, delivered and read under people's messages. On unless the install turns it off. */
   showMessageStatus?: boolean;
+  /** Agent activity: every step, or one compact bubble. Default follows the conversation, then the install. */
+  activityDisplay?: ActivityDisplayChoice;
+  /** Compact bubble details; unset fields follow the install. */
+  compactActivity?: Partial<CompactActivityOptions>;
   /** @deprecated Start helper groups with every helper's row shown. Live groups show them already. */
   showHelperSteps?: boolean;
   onOpenDetails?: () => void;
@@ -1473,6 +1513,8 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
   showToolCompletion = false,
   showToolDuration = false,
   showMessageStatus = true,
+  activityDisplay = "default",
+  compactActivity,
   showHelperSteps = false,
   onOpenDetails,
   leadingAction,
@@ -1530,6 +1572,17 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
   const queuedMessages = useMemo(() => archived ? [] : messages.filter(message=>message.conversation_id===conversation.id&&message.role==="user"&&message.queue_state==="queued")
     .sort((a,b)=>(a.queue_position||a.id)-(b.queue_position||b.id)||a.id-b.id), [archived, messages, conversation.id]);
 
+  const displaySettings = useDisplaySettings(conversationsClient);
+  const activityMode = resolveActivityDisplay({ choice: activityDisplay, conversation: conversation.activity_display, install: displaySettings?.activity?.display, audience: conversation.audience });
+  const compactKey = JSON.stringify(compactActivity ?? {});
+  const compactOptions = useMemo(() => resolveCompactOptions(displaySettings?.activity, compactActivity), [displaySettings, compactKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [openCompactRuns, setOpenCompactRuns] = useState<Set<string>>(() => new Set());
+  const toggleCompactRun = useCallback((key: string) => setOpenCompactRuns(current => {
+    const next = new Set(current);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    return next;
+  }), []);
   const [expandedToolGroups,setExpandedToolGroups]=useState<Set<string>>(()=>new Set());
   const toggleToolGroup = useCallback((key: string) => setExpandedToolGroups(current => {
     const next = new Set(current);
@@ -1864,55 +1917,89 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
       waitsOnToolRow.add(p);
     }
 
+    type WorkTimelineItem = Extract<typeof timeline[number], { kind: "tool" | "toolGroup" | "heading" }>;
+    const renderWorkItem = (item: WorkTimelineItem): ReactNode => {
+      if (item.kind === "heading") return <ChatOpenHeading key={item.key} heading={item.heading} />;
+      const tools = item.kind === "toolGroup" ? item.tools : [item.tool];
+      const linked = tools.filter(tool => workerFor(tool));
+      const plain = linked.length ? tools.filter(tool => !workerFor(tool)) : tools;
+      const waiting = waitingToolGroups.has(item.key);
+      const waitingUntil = waitingUntilByToolGroup.get(item.key);
+      const owner = tools[tools.length - 1];
+      const helpers = waiting && owner ? waitingHelpers(owner.agentId, owner.threadId) : 0;
+      // The helpers these spawns started, newest incarnation once each.
+      const group = [...new Map(linked.map(tool => [workerFor(tool)!.id, workerFor(tool)!])).values()];
+      const spawnReasons = new Map(linked.map(tool => [workerFor(tool)!.id, tool.reason]));
+      // The group line already says its own helpers are working.
+      const waitingElsewhere = helpers - group.filter(workerUnfinished).length;
+      return <Fragment key={item.key}>
+        {plain.length > 0 && <ChatToolActivity
+          tools={plain}
+          parallel={item.kind === "toolGroup" && item.parallel && plain.length > 1}
+          expanded={expandedToolGroups.has(item.key)}
+          onToggle={() => toggleToolGroup(item.key)}
+          waitingForModel={(waiting || waitingUntil !== undefined) && linked.length === 0}
+          waitingLabel={helpers > 0 ? t("worker.waitingHelpers", { count: helpers }) : undefined}
+          waitingUntil={waitingUntil}
+          heading={item.kind === "toolGroup" ? item.heading : undefined}
+          registry={toolVisualRegistry}
+          detailsId={`tools-${conversation.id}-${item.key.replace(/[^a-zA-Z0-9_-]/g, "-")}`}
+          showCompletion={showToolCompletion}
+          showDuration={showToolDuration}
+        />}
+        {group.length > 0 && <HelperGroup
+          key={`helpers-${group[0]!.id}`}
+          workers={group}
+          all={workers}
+          registry={toolVisualRegistry}
+          spawnReasons={spawnReasons}
+          onOpen={worker => openHelper(worker.id)}
+          defaultExpanded={showHelperSteps || undefined}
+        />}
+        {waiting && group.length > 0 && (helpers === 0 || waitingElsewhere > 0) && <ThinkingMessagePlaceholder helpers={helpers} />}
+      </Fragment>;
+    };
+    // Compact activity folds each stretch of an agent's work into one bubble
+    // while it is live; once done, an optional line goes under the reply.
+    const compact = activityMode === "compact";
+    const work = compact ? compactWorkRuns(timeline) : undefined;
+    const runLive = (run: CompactWorkRun) => run.items.some(item => item.kind === "heading" || waitingToolGroups.has(item.key) || waitingUntilByToolGroup.has(item.key))
+      || run.tools.some(tool => tool.state === "running" || tool.state === "preparing")
+      // Helpers still working count until the agent replies.
+      || (!run.replyKey && run.tools.some(tool => { const worker = workerFor(tool); return Boolean(worker && workerUnfinished(worker)); }));
+    const compactAgent = (agentId?: number) => agentDirectory.find(agent => agent.id === agentId);
+    const compactDetailsId = (key: string) => `steps-${conversation.id}-${key.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+    const compactSteps = (run: CompactWorkRun) => openCompactRuns.has(run.key)
+      ? <div id={compactDetailsId(run.key)} className="chat-compact-steps">{run.items.map(renderWorkItem)}</div> : null;
+    const afterReply = (run: CompactWorkRun) => compactOptions.afterReply === "steps" && run.tools.length > 0 ? <div key={`after-${run.key}`} className="chat-compact-after">
+      <CompactStepsLink count={run.tools.length} expanded={openCompactRuns.has(run.key)} onToggle={() => toggleCompactRun(run.key)} detailsId={compactDetailsId(run.key)} />
+      {compactSteps(run)}
+    </div> : null;
+    const compactRun = (run: CompactWorkRun): ReactNode => {
+      if (!runLive(run)) return run.replyKey ? null : afterReply(run);
+      const expandable = compactOptions.expandable;
+      return <Fragment key={run.key}>
+        <CompactActivityBubble options={compactOptions} registry={toolVisualRegistry} tool={compactFocusTool(run.tools)} agent={compactAgent(run.agentId)} title={run.title}
+          expanded={expandable && openCompactRuns.has(run.key)} onToggle={expandable ? () => toggleCompactRun(run.key) : undefined} detailsId={compactDetailsId(run.key)} />
+        {expandable && compactSteps(run)}
+      </Fragment>;
+    };
+    const repliedRuns = (key: string) => work?.runsByReply.get(key)?.filter(run => !runLive(run)).map(afterReply);
+    const compactWait = (key: string, agentId?: number) => <CompactActivityBubble key={key} options={compactOptions} registry={toolVisualRegistry} agent={compactAgent(agentId)} />;
     const messageNodes = <>
       {hasOlder && <button type="button" className="text-sm text-accent" onClick={loadOlder}>{t("chat.loadEarlierMessages")}</button>}
       {timeline.map(item => {
-        if (item.kind === "toolGroup" || item.kind === "tool") {
-          const tools = item.kind === "toolGroup" ? item.tools : [item.tool];
-          const linked = tools.filter(tool => workerFor(tool));
-          const plain = linked.length ? tools.filter(tool => !workerFor(tool)) : tools;
-          const waiting = waitingToolGroups.has(item.key);
-          const waitingUntil = waitingUntilByToolGroup.get(item.key);
-          const owner = tools[tools.length - 1];
-          const helpers = waiting && owner ? waitingHelpers(owner.agentId, owner.threadId) : 0;
-          // The helpers these spawns started, newest incarnation once each.
-          const group = [...new Map(linked.map(tool => [workerFor(tool)!.id, workerFor(tool)!])).values()];
-          const spawnReasons = new Map(linked.map(tool => [workerFor(tool)!.id, tool.reason]));
-          // The group line already says its own helpers are working.
-          const waitingElsewhere = helpers - group.filter(workerUnfinished).length;
-          return <Fragment key={item.key}>
-            {plain.length > 0 && <ChatToolActivity
-              tools={plain}
-              parallel={item.kind === "toolGroup" && item.parallel && plain.length > 1}
-              expanded={expandedToolGroups.has(item.key)}
-              onToggle={() => toggleToolGroup(item.key)}
-              waitingForModel={(waiting || waitingUntil !== undefined) && linked.length === 0}
-              waitingLabel={helpers > 0 ? t("worker.waitingHelpers", { count: helpers }) : undefined}
-              waitingUntil={waitingUntil}
-              heading={item.kind === "toolGroup" ? item.heading : undefined}
-              registry={toolVisualRegistry}
-              detailsId={`tools-${conversation.id}-${item.key.replace(/[^a-zA-Z0-9_-]/g, "-")}`}
-              showCompletion={showToolCompletion}
-              showDuration={showToolDuration}
-            />}
-            {group.length > 0 && <HelperGroup
-              key={`helpers-${group[0]!.id}`}
-              workers={group}
-              all={workers}
-              registry={toolVisualRegistry}
-              spawnReasons={spawnReasons}
-              onOpen={worker => openHelper(worker.id)}
-              defaultExpanded={showHelperSteps || undefined}
-            />}
-            {waiting && group.length > 0 && (helpers === 0 || waitingElsewhere > 0) && <ThinkingMessagePlaceholder helpers={helpers} />}
-          </Fragment>;
+        if (item.kind === "toolGroup" || item.kind === "tool" || item.kind === "heading") {
+          if (!work) return renderWorkItem(item);
+          const run = work.runByItem.get(item.key);
+          return run && run.items[0] === item ? compactRun(run) : null;
         }
-        if (item.kind === "heading") return <ChatOpenHeading key={item.key} heading={item.heading} />;
         if (item.kind === "stream") {
           const name = agentName(item.stream.agentId);
           return <div key={item.key}>
             {name && <p className="mb-2 text-[10px] font-semibold uppercase text-text-muted">{name}</p>}
             <StreamingBubble text={item.stream.text} />
+            {repliedRuns(item.key)}
           </div>;
         }
         const message = item.message;
@@ -1920,7 +2007,8 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
           <fieldset disabled={archived} className="min-w-0">
             <MessageRow message={message} agentName={message.role === "agent" ? agentName(message.agent_id) : undefined} onAction={onAction} />
           </fieldset>
-          {message.role === "agent" && turnWork(message.metadata) && <div className="mt-1"><TurnWorkFooter work={turnWork(message.metadata)!} /></div>}
+          {repliedRuns(item.key)}
+          {message.role === "agent" && turnWork(message.metadata) && (!compact || compactOptions.afterReply === "work") && <div className="mt-1"><TurnWorkFooter work={turnWork(message.metadata)!} /></div>}
           {statusShown && message.role === "user" && (() => {
             if (deliveries.some(d => d.message_id === message.id && ["failed", "ambiguous"].includes(d.status))) return null;
             const line = messageStatusLine(receipts.filter(r => r.message_id === message.id), receiptAgentName, {t, dateTime}, statusNow);
@@ -1939,15 +2027,18 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
       {bubbles.map(b => {
         const phase = pendingResponsePhase(b, activities, messages);
         if (b.text || phase === null || ownsToolGroup(b) || waitsInToolGroup(b) || progresses.some(p => p.agent_id === b.agentId)) return null;
+        if (compact) return compactWait(`${b.agentId}:${b.callId}:${b.runId}`, b.agentId);
         return <ThinkingMessagePlaceholder key={`${b.agentId}:${b.callId}:${b.runId}`} preparing={b.optimistic} helpers={waitingHelpers(b.agentId, b.threadId)} />;
       })}
       {progresses.map(p => {
         if (p.phase === "waiting" && !awaitingProgressMessage(p)) {
           const wakeAt = waitingWakeAt(p);
-          return Number.isFinite(wakeAt) && !waitsOnToolRow.has(p) ? <WaitingMessagePlaceholder key={`waiting-${p.agent_id}`} wakeAt={wakeAt} /> : null;
+          if (!Number.isFinite(wakeAt) || waitsOnToolRow.has(p)) return null;
+          return compact ? compactWait(`waiting-${p.agent_id}`, p.agent_id) : <WaitingMessagePlaceholder key={`waiting-${p.agent_id}`} wakeAt={wakeAt} />;
         }
         if (!progressShowsThinking(p)) return null;
         if (!awaitingProgressMessage(p) && waitsInToolGroup({agentId:p.agent_id,threadId:p.thread_id,afterMessageId:p.after_message_id,createdAt:Date.parse(p.started_at)})) return null;
+        if (compact) return compactWait(`progress-${p.agent_id}`, p.agent_id);
         return <ThinkingMessagePlaceholder key={`progress-${p.agent_id}`} helpers={waitingHelpers(p.agent_id, p.thread_id)} />;
       })}
     </> : null;
@@ -1958,6 +2049,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
     hasOlder, loadOlder, messages, onAction, progresses, retryDelivery, showAgentNames,
     showToolCompletion, showToolDuration, showHelperSteps, t, toggleToolGroup, toolVisualRegistry, workers, openHelper,
     receipts, receiptsEnabled, showMessageStatus, dateTime,
+    activityMode, compactOptions, openCompactRuns, toggleCompactRun, agentDirectory,
   ]);
   const openWorker = helperDetail.openId === null ? undefined : workers.find(worker => worker.id === helperDetail.openId);
   const openWorkerParent = openWorker ? workers.filter(worker => worker.agent_id === openWorker.agent_id && worker.thread_id === openWorker.parent_thread_id).sort((a, b) => b.id - a.id)[0] : undefined;
@@ -2409,13 +2501,15 @@ interface ToolDisplayPreferences {
   showDuration: boolean;
   /** Sent, delivered and read; on unless this person turned it off. */
   showMessageStatus: boolean;
+  /** This person's agent activity choice; default follows each chat. */
+  activityDisplay: ActivityDisplayChoice;
 }
 function readToolDisplayPreferences(): ToolDisplayPreferences {
-  const defaults = { showCompletion: false, showDuration: false, showMessageStatus: true };
+  const defaults: ToolDisplayPreferences = { showCompletion: false, showDuration: false, showMessageStatus: true, activityDisplay: "default" };
   try {
     const saved = JSON.parse(window.localStorage.getItem(TOOL_DISPLAY_STORAGE_KEY) || "null");
     if (!saved || typeof saved !== "object") return defaults;
-    return { showCompletion: saved.showCompletion === true, showDuration: saved.showDuration === true, showMessageStatus: saved.showMessageStatus !== false };
+    return { showCompletion: saved.showCompletion === true, showDuration: saved.showDuration === true, showMessageStatus: saved.showMessageStatus !== false, activityDisplay: activityDisplayChoice(saved.activityDisplay) };
   } catch { return defaults; }
 }
 
@@ -2800,6 +2894,7 @@ const [inboxAttention,setInboxAttention]=useState<Record<string,number>>({});
               showToolCompletion={toolDisplay.showCompletion}
               showToolDuration={toolDisplay.showDuration}
               showMessageStatus={toolDisplay.showMessageStatus}
+              activityDisplay={toolDisplay.activityDisplay}
               leadingAction={isMobile && <button ref={mobileBackRef} type="button" onClick={() => setMobileDetail(false)} className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded text-text-muted hover:bg-bg-input hover:text-text" aria-label={t(tab === "inbox" ? "panel.backToInbox" : "panel.backToChats")}><Glyph d={GLYPH_BACK} size={18} /></button>}
               headerActions={<details className="relative">
                 <summary role="button" className={`flex cursor-pointer list-none items-center rounded text-xs text-text-muted hover:bg-bg-input hover:text-text ${isMobile ? "h-11 w-11 justify-center border border-border" : "border border-border px-2 py-1.5"}`} aria-label={isMobile ? t("panel.conversationOptions") : undefined}>{isMobile ? <Glyph d={GLYPH_MORE} size={16} /> : t("chat.display")}</summary>
@@ -2817,6 +2912,15 @@ const [inboxAttention,setInboxAttention]=useState<Record<string,number>>({});
                   <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-text">
                     <input type="checkbox" checked={toolDisplay.showMessageStatus} onChange={event => setToolDisplay(current => ({...current, showMessageStatus: event.target.checked}))} />
                     {t("chat.showMessageStatus")}
+                  </label>
+                  <label className="mt-3 block text-xs text-text">
+                    <span className="mb-1 block text-text-muted">{t("chat.activity")}</span>
+                    <select value={toolDisplay.activityDisplay} onChange={event => setToolDisplay(current => ({...current, activityDisplay: activityDisplayChoice(event.target.value)}))}
+                      className="w-full rounded border border-border bg-bg-input px-2 py-1 text-xs text-text focus:border-accent focus:outline-none">
+                      <option value="default">{t("chat.activityChat")}</option>
+                      <option value="detailed">{t("chat.activityDetailed")}</option>
+                      <option value="compact">{t("chat.activityCompact")}</option>
+                    </select>
                   </label>
                 </div>
               </details>}

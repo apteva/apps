@@ -50,6 +50,9 @@ type Conversation struct {
 	// TitleSource is who named it: default, agent, operator or fixed
 	// (migration 023). Agents may rename only default and agent titles.
 	TitleSource string `json:"title_source,omitempty"`
+	// ActivityDisplay overrides the install's activity_display for this
+	// conversation: "" (follow the install), detailed or compact (migration 025).
+	ActivityDisplay string `json:"activity_display,omitempty"`
 }
 
 // Component mirrors the typed cards the dashboard renders (approval-card,
@@ -288,13 +291,13 @@ func insertConversationTx(tx *sql.Tx, in CreateConversationInput) (string, error
 	return id, nil
 }
 
-const conversationCols = `id, project_id, lead_agent_id, title, kind, origin, conversation_key, audience, directive, thread_id, owner_user_id, created_at, updated_at, title_source`
+const conversationCols = `id, project_id, lead_agent_id, title, kind, origin, conversation_key, audience, directive, thread_id, owner_user_id, created_at, updated_at, title_source, activity_display`
 
 func scanConversation(row interface{ Scan(...any) error }) (*Conversation, error) {
 	var c Conversation
 	var created, updated string
 	if err := row.Scan(&c.ID, &c.ProjectID, &c.LeadAgentID, &c.Title, &c.Kind, &c.Origin,
-		&c.ConversationKey, &c.Audience, &c.Directive, &c.ThreadID, &c.OwnerUserID, &created, &updated, &c.TitleSource); err != nil {
+		&c.ConversationKey, &c.Audience, &c.Directive, &c.ThreadID, &c.OwnerUserID, &created, &updated, &c.TitleSource, &c.ActivityDisplay); err != nil {
 		return nil, err
 	}
 	c.CreatedAt, _ = parseSQLiteTime(created)
@@ -629,6 +632,22 @@ func (s *store) UpdateConversationDirective(id, directive string) (*Conversation
 		return nil, fmt.Errorf("directive is too long")
 	}
 	res, err := s.db.Exec(`UPDATE conversations SET directive=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND archived_at IS NULL`, directive, id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, fmt.Errorf("conversation not found")
+	}
+	return s.getConversationAny(id)
+}
+
+// UpdateConversationActivityDisplay sets how this conversation shows agents'
+// work; "" returns it to the install's setting.
+func (s *store) UpdateConversationActivityDisplay(id, mode string) (*Conversation, error) {
+	if mode != "" && mode != activityDetailed && mode != activityCompact {
+		return nil, fmt.Errorf("activity_display must be detailed, compact or empty")
+	}
+	res, err := s.db.Exec(`UPDATE conversations SET activity_display=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND archived_at IS NULL`, mode, id)
 	if err != nil {
 		return nil, err
 	}

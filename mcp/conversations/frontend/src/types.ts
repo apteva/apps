@@ -10,6 +10,8 @@ export interface Conversation {
   audience?: string;
   directive?: string;
   thread_id?: string;
+  /** "" follows the install; detailed or compact overrides it for this chat. */
+  activity_display?: "" | "detailed" | "compact";
   created_at: string;
   updated_at: string;
   archived_at?: string | null;

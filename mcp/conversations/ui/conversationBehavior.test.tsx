@@ -975,3 +975,94 @@ test("message status stays hidden when the install, the person or a failed deliv
  await act(async()=>root.render(<ConversationChat key="d" conversation={conv("a")} archived={false} onActed={()=>{}} onRemoved={()=>{}}/>));await settle();
  expect(element.querySelector(".chat-message-status")?.textContent).toBe("Sent");
 });
+
+test("compact activity shows one bubble while the agent works and a Show steps link under the reply", async () => {
+ let activity:Record<string,unknown>={display:"compact",icon:"tool",label:"none",after_reply:"steps",expandable:true};
+ fetcher=(url)=>url.includes("/display-settings")?json({message_status:true,activity})
+  :url.includes("/agents")?json([{id:41,name:"Coder",status:"running",icon:"code"}])
+  :(url.includes("/deliveries")||url.includes("/activity"))?json([]):json({messages:[],cursor:0,has_more:false,before:0});
+ await render();
+ const events=FakeEvents.instances[0]!;
+ const frame=async(value:any)=>act(async()=>events.listeners.get("stream")!({data:JSON.stringify({chat_id:"a",agent_id:41,thread_id:"chat-a",call_id:"",text:"",done:false,...value})}));
+ const at=(seconds:number)=>new Date(Date.parse("2026-09-23T14:36:42.661Z")+seconds*1000).toISOString();
+ let revision=0;
+ const progress=async(phase:string,seconds:number)=>frame({response_progress:{phase,run_id:"run-news",revision:++revision,after_message_id:900,started_at:at(0)}});
+ const bubbles=()=>[...element.querySelectorAll("[data-compact-activity]")];
+ await act(async()=>events.emit({...message(900,"a","Check today's news"),created_at:at(0)}));
+ // Thinking before any tool: the agent's mark and dots, no Thinking row.
+ await progress("thinking",0);
+ expect(bubbles()).toHaveLength(1);
+ expect(bubbles()[0]!.querySelector("[data-agent-icon]")).not.toBeNull();
+ expect(element.textContent).not.toContain("Thinking");
+ await act(async()=>events.emit({...message(901,"a","On it."),role:"agent",agent_id:41,phase:"acknowledgement",created_at:at(1)}));
+ const tool=(i:number)=>({id:300+i,chat_id:"a",agent_id:41,thread_id:"chat-a",call_id:`news-${i}`,name:"apteva-server_app_tool_call",reason:`Reading source ${i}`,status:"running",started_at:at(2+i),ended_at:"",revision:1});
+ for (const i of [1,2]) {
+   await frame({tool_activity:tool(i)}); await settle();
+   // One bubble with the tool's icon; no rows, no reasons.
+   expect(bubbles()).toHaveLength(1);
+   expect(bubbles()[0]!.querySelector(".chat-tool-icon")).not.toBeNull();
+   expect(element.querySelector(".chat-tool-activity")).toBeNull();
+   expect(element.textContent).not.toContain(`Reading source ${i}`);
+   expect(element.innerHTML.indexOf("On it.")).toBeLessThan(element.innerHTML.indexOf("data-compact-activity"));
+   await frame({tool_activity:{...tool(i),status:"completed",ended_at:at(2.5+i),revision:2}});
+   await progress("continuing",3+i); await settle();
+   // Between calls the same bubble stays, still with dots.
+   expect(bubbles()).toHaveLength(1);
+   expect(element.querySelector(".chat-tool-activity")).toBeNull();
+   expect(element.textContent).not.toContain("Thinking");
+ }
+ // Tapping the bubble shows the steps; tapping again hides them.
+ await act(async()=>(bubbles()[0]!.querySelector("button") as unknown as HTMLButtonElement).click());
+ expect(element.querySelectorAll(".chat-compact-steps .chat-tool-activity").length).toBeGreaterThan(0);
+ // The same rows the detailed view shows right now: the calls, then Thinking.
+ expect(element.querySelector(".chat-compact-steps")!.textContent).toContain("Thinking");
+ await act(async()=>(bubbles()[0]!.querySelector("button") as unknown as HTMLButtonElement).click());
+ expect(element.querySelector(".chat-compact-steps")).toBeNull();
+ // The reply replaces the bubble; the steps link sits under it.
+ await frame({call_id:"final",run_id:"2",text:"Top stories today.",created_at:at(8),after_message_id:900});
+ expect(bubbles()).toHaveLength(0);
+ await frame({call_id:"final",run_id:"2",done:true});
+ await progress("idle",9);
+ await act(async()=>events.emit({...message(902,"a","Top stories today."),role:"agent",agent_id:41,phase:"final",created_at:at(9),metadata:{work:{duration_ms:120000}}}));
+ await settle();
+ expect(bubbles()).toHaveLength(0);
+ const link=element.querySelector("[data-compact-steps]") as unknown as HTMLButtonElement;
+ expect(link?.textContent).toBe("Show 2 steps");
+ expect(element.textContent!.indexOf("Top stories today.")).toBeLessThan(element.textContent!.indexOf("Show 2 steps"));
+ expect(element.querySelector("[data-turn-work]")).toBeNull();
+ await act(async()=>link.click());
+ expect(link.textContent).toBe("Hide steps");
+ expect(element.textContent).toContain("Reading source 2");
+ // An embed can show the time worked instead of the link.
+ await act(async()=>root.render(<ConversationChat key="a" conversation={conv("a")} archived={false} compactActivity={{afterReply:"work"}} onActed={()=>{}} onRemoved={()=>{}}/>));await settle();
+ expect(element.querySelector("[data-compact-steps]")).toBeNull();
+ expect(element.querySelector("[data-turn-work]")?.textContent).toContain("Worked for");
+});
+
+test("compact activity follows the person, then the conversation, then the install", async () => {
+ const user={...message(910,"a","Check the news"),created_at:"2026-09-23T14:36:42.661Z"};
+ const running={id:400,chat_id:"a",agent_id:41,thread_id:"chat-a",call_id:"news",name:"apteva-server_app_tool_call",reason:"Reading the news",status:"running",started_at:"2026-09-23T14:36:44Z",ended_at:"",revision:1};
+ fetcher=(url)=>url.includes("/display-settings")?json({message_status:true,activity:{display:"detailed",icon:"none",label:"title",after_reply:"hidden",expandable:false}})
+  :/\/chat-activity|\/activity\?/.test(url)&&!url.includes("/workers/")?json([running]):(url.includes("/deliveries")||url.includes("/activity"))?json([]):json({messages:url.includes("/messages")?[user]:[],cursor:910,before:910,has_more:false});
+ const show=async(key:string,props:Record<string,unknown>={},conversation:Conversation=conv("a"))=>{
+  await act(async()=>root.render(<ConversationChat key={key} conversation={conversation} archived={false} onActed={()=>{}} onRemoved={()=>{}} {...props}/>));await settle();
+ };
+ await show("detailed");
+ expect(element.querySelector("[data-compact-activity]")).toBeNull();
+ expect(element.textContent).toContain("Reading the news");
+ // The conversation chooses compact; the install's fine options apply.
+ await show("conversation",{}, {...conv("a"),activity_display:"compact"});
+ const bubble=element.querySelector("[data-compact-activity]");
+ expect(bubble).not.toBeNull();
+ expect(bubble!.querySelector(".chat-tool-icon")).toBeNull();
+ expect(bubble!.querySelector("[data-agent-icon]")).toBeNull();
+ expect(bubble!.querySelector("button")).toBeNull();
+ expect(element.textContent).not.toContain("Reading the news");
+ // A person's or embed's choice wins over the conversation.
+ await show("person",{activityDisplay:"detailed"}, {...conv("a"),activity_display:"compact"});
+ expect(element.querySelector("[data-compact-activity]")).toBeNull();
+ // Embeds can tune the bubble: icon and a tap target.
+ await show("embed",{activityDisplay:"compact",compactActivity:{icon:"tool",expandable:true}});
+ expect(element.querySelector("[data-compact-activity] .chat-tool-icon")).not.toBeNull();
+ expect(element.querySelector("[data-compact-activity] button")).not.toBeNull();
+});

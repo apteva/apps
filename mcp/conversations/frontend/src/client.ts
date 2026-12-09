@@ -1,5 +1,6 @@
 import { defineAppExtension, type AppHandle, type SubscribeOptions } from "@apteva/web-sdk";
 import type { Attachment, AgentInfo, ChangePage, Conversation, ConversationPage, InboxPage, Message, MessageDelivery, MessageReceipts, ToolActivity, StreamFrame, UnreadEntry, ConversationWorker, WorkerActivityPage, AgentWork, ActivityHeading } from "./types";
+import type { DisplaySettings } from "./compactActivityModel";
 
 export interface CreateConversation {
   title?: string;
@@ -135,6 +136,8 @@ export class ConversationsClient {
   dismiss = (messageId: number, init?: RequestInit) => this.app.post("/message-dismiss", { message_id: messageId }, init);
   deliveries = (id: string, init?: RequestInit) => this.app.get<MessageDelivery[]>(query("/deliveries", { chat_id: id }), init);
   receipts = (id: string, init?: RequestInit) => this.app.get<MessageReceipts>(query("/receipts", { chat_id: id }), init);
+  /** The install's display defaults (message status, agent activity). */
+  displaySettings = (init?: RequestInit) => this.app.get<DisplaySettings>("/display-settings", init);
   retryDelivery = (id: number, init?: RequestInit) => this.app.post("/delivery-failures", { id }, init);
 
   subscribe = (id: string, handlers: ConversationSubscription) => {

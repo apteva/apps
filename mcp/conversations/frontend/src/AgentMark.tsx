@@ -48,11 +48,11 @@ const roleSymbols: Record<Exclude<AgentIconId, "robot">, ReactNode> = {
 };
 
 export function AgentMark({ icon = "robot", size = "md", name }: {
-  icon?: string; color?: string; size?: "sm" | "md" | "lg"; name?: string;
+  icon?: string; color?: string; size?: "xs" | "sm" | "md" | "lg"; name?: string;
 }) {
   const safeIcon = suggestedAgentIcon(icon);
-  const dimensions = size === "lg" ? "h-20 w-20 rounded-2xl" : size === "sm" ? "h-8 w-8 rounded-lg" : "h-10 w-10 rounded-xl";
-  const glyphSize = size === "lg" ? 60 : size === "sm" ? 25 : 30;
+  const dimensions = size === "lg" ? "h-20 w-20 rounded-2xl" : size === "sm" ? "h-8 w-8 rounded-lg" : size === "xs" ? "h-6 w-6 rounded-md" : "h-10 w-10 rounded-xl";
+  const glyphSize = size === "lg" ? 60 : size === "sm" ? 25 : size === "xs" ? 19 : 30;
   const label = AGENT_ICONS.find((option) => option.id === safeIcon)?.label || "Generic";
   return <span data-agent-icon={safeIcon} style={{color:"var(--accent)",background:"var(--bg-input)",border:"1px solid var(--border)"}} className={`agent-mark ${dimensions} inline-flex shrink-0 items-center justify-center`}
     aria-hidden={name ? undefined : true} role={name ? "img" : undefined}

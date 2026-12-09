@@ -517,6 +517,28 @@
 .apteva-conversations .chat-message-entry:hover > .chat-message-status-earlier,
 .apteva-conversations .chat-message-entry:focus-within > .chat-message-status-earlier {opacity:1}
 
+/* Compact activity: a reply's work as one bubble with an icon and dots. */
+.apteva-conversations .chat-compact-activity {display:flex;min-width:0;padding:2px 0}
+.apteva-conversations .chat-compact-bubble {display:inline-flex;align-items:center;gap:8px;max-width:100%;min-height:36px;box-sizing:border-box;padding:5px 14px 5px 6px;border:1px solid var(--color-border,#333);border-radius:18px;background:var(--color-bg-input,#1a1a1a);color:var(--color-text-muted,#aaa);font:inherit;font-size:13px;line-height:20px;text-align:left}
+.apteva-conversations .chat-compact-bubble-bare {padding:5px 14px}
+.apteva-conversations button.chat-compact-bubble {cursor:pointer}
+.apteva-conversations button.chat-compact-bubble:hover {border-color:var(--color-text-muted,#aaa)}
+.apteva-conversations button.chat-compact-bubble:focus-visible {outline:2px solid var(--color-accent,#f97316);outline-offset:2px}
+.apteva-conversations .chat-compact-icon {display:inline-flex;flex-shrink:0;animation:chat-compact-icon-in 180ms ease-out}
+.apteva-conversations .chat-compact-icon .chat-tool-icon {width:24px;height:24px;background:var(--color-bg-card,#111)}
+.apteva-conversations .chat-compact-label {min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--color-text,#eee)}
+.apteva-conversations .chat-compact-dots {height:20px;padding:0 2px}
+.apteva-conversations .chat-compact-dots > span {width:5px;height:5px}
+.apteva-conversations .chat-compact-after {display:flex;flex-direction:column;align-items:flex-start;min-width:0}
+.apteva-conversations .chat-compact-after > .chat-compact-steps {align-self:stretch}
+.apteva-conversations .chat-compact-steps {margin:4px 0 2px;padding-left:10px;border-left:2px solid var(--color-border,#333)}
+.apteva-conversations .chat-compact-steps-link {display:inline-block;margin:4px 0 0;padding:0;border:0;background:none;color:var(--color-accent,#f97316);font:inherit;font-size:12px;line-height:18px;cursor:pointer}
+.apteva-conversations .chat-compact-steps-link:hover {text-decoration:underline}
+@keyframes chat-compact-icon-in {from {opacity:0;transform:scale(0.85)} to {opacity:1;transform:none}}
+@media (prefers-reduced-motion: reduce) {
+ .apteva-conversations .chat-compact-icon {animation:none}
+}
+
 /* User attachments belong above their text, on the same side of the chat. */
 .apteva-conversations .chat-message-attachments {display:flex;flex-wrap:wrap;gap:8px;max-width:100%;align-items:flex-end}
 .apteva-conversations .chat-message-user > .chat-message-attachments {align-self:flex-end;justify-content:flex-end}

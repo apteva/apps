@@ -40,6 +40,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Method: "POST", Pattern: "/workers/stop", Handler: a.handleStopWorker},
 		{Pattern: "/deliveries", Handler: a.handleDeliveryStatus},
 		{Method: "GET", Pattern: "/receipts", Handler: a.handleReceipts},
+		{Method: "GET", Pattern: "/display-settings", Handler: a.handleDisplaySettings},
 		{Method: "GET", Pattern: "/stream", Handler: a.handleStream},
 		{Method: "GET", Pattern: "/inbox", Handler: a.handleInbox},
 		{Method: "POST", Pattern: "/message-action", Handler: a.handleMessageAction},
@@ -543,9 +544,10 @@ func (a *App) handleCreateChat(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleUpdateChat(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	var body struct {
-		Title     *string `json:"title"`
-		Archived  *bool   `json:"archived"`
-		Directive *string `json:"directive"`
+		Title           *string `json:"title"`
+		Archived        *bool   `json:"archived"`
+		Directive       *string `json:"directive"`
+		ActivityDisplay *string `json:"activity_display"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil || id == "" {
 		http.Error(w, "id and a title or archived field required", http.StatusBadRequest)
@@ -590,14 +592,20 @@ func (a *App) handleUpdateChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if body.ActivityDisplay != nil {
+		if conv, err = a.store.UpdateConversationActivityDisplay(id, strings.TrimSpace(*body.ActivityDisplay)); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 	if conv == nil {
-		http.Error(w, "title, archived, or directive field required", http.StatusBadRequest)
+		http.Error(w, "title, archived, directive or activity_display field required", http.StatusBadRequest)
 		return
 	}
 	// Archive/unarchive callers already have the conversation identity and do
 	// not need a decorated list entry. Avoid a synchronous platform lookup on
 	// this latency-sensitive mutation path.
-	if body.Archived != nil && body.Title == nil && body.Directive == nil {
+	if body.Archived != nil && body.Title == nil && body.Directive == nil && body.ActivityDisplay == nil {
 		writeJSON(w, map[string]any{"id": conv.ID, "archived": *body.Archived})
 		return
 	}

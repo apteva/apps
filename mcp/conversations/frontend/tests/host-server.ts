@@ -18,6 +18,8 @@ const responseFrames=new Map<string,any>();
 const resolved=new Set<string>();
 const workerRows=new Map<string,any[]>();const workerSteps=new Map<string,any[]>();let agentWork:any=null;
 let room=false;let deliveryStatus="delivered";
+const defaultDisplay={message_status:true,activity:{display:"detailed",icon:"tool",label:"none",after_reply:"hidden",expandable:true}};
+let displaySettings:any=defaultDisplay;
 const streams = new Set<ReadableStreamDefaultController>();
 const activityStreams = new Set<ReadableStreamDefaultController>();
 const activitySnapshot = () => `event: stream\ndata: ${JSON.stringify({type:"stream",snapshot:true,chat_id:"",frames:activeConversations.map(chat_id=>({type:"stream",chat_id,response_progress:{phase:"thinking"}}))})}\n\n`;
@@ -32,7 +34,8 @@ Bun.serve({port:5292,hostname:"127.0.0.1",async fetch(req){
  const url=new URL(req.url);
  if(url.pathname==="/__app-card-test")return new Response(appCardHTML.replace('<script type="module"', '<script>window.APP_CARD_TEST={projectId:"project",installId:7,agentId:41}</script><script type="module"'),{headers:{"Content-Type":"text/html","Set-Cookie":"host_session=fixture; SameSite=Lax; Path=/"}});
  if(url.pathname.startsWith("/__card-assets/")){const file=cardAssets.get(url.pathname);return file?new Response(file,{headers:{"Content-Type":"text/javascript"}}):new Response("missing",{status:404});}
- if(url.pathname==="/reset" && req.method==="POST"){rows.clear();panelRows=[];panelOlderRows=[];activeConversations=[];unreadConversations.clear();activityRows.clear();headingRows.clear();replyModels.clear();responseFrames.clear();workerRows.clear();workerSteps.clear();agentWork=null;resolved.clear();calls.length=0;room=false;deliveryStatus="delivered";return Response.json({ok:true});}
+ if(url.pathname==="/reset" && req.method==="POST"){rows.clear();panelRows=[];panelOlderRows=[];activeConversations=[];unreadConversations.clear();activityRows.clear();headingRows.clear();replyModels.clear();responseFrames.clear();workerRows.clear();workerSteps.clear();agentWork=null;resolved.clear();calls.length=0;room=false;deliveryStatus="delivered";displaySettings=defaultDisplay;return Response.json({ok:true});}
+ if(url.pathname==="/seed-display" && req.method==="POST"){const seed=await req.json();displaySettings={...defaultDisplay,...seed,activity:{...defaultDisplay.activity,...seed.activity}};return Response.json({ok:true});}
  if(url.pathname==="/seed-panel" && req.method==="POST"){const seed=await req.json();panelRows=Array.isArray(seed)?seed:seed.current;panelOlderRows=Array.isArray(seed)?[]:seed.older;return Response.json({ok:true});}
  if(url.pathname==="/seed-activity" && req.method==="POST"){activeConversations=await req.json();publishActivity();return Response.json({ok:true});}
  // An agent reply that records a model lands in an open conversation.
@@ -132,6 +135,7 @@ Bun.serve({port:5292,hostname:"127.0.0.1",async fetch(req){
  if(path==="/workers/activity"){const steps=[...(workerSteps.get(url.searchParams.get("thread_id")||"")??[])].reverse();const detail=url.searchParams.get("detail")==="1";return Response.json({steps:detail?steps:steps.map(({arguments:_a,result:_r,...rest}:any)=>rest),next_cursor:"",projection:"content"});}
  if(path==="/agent-work")return agentWork?Response.json(agentWork):new Response("not found",{status:404});
  if(path==="/activity-summary")return Response.json({active_conversation_ids:activeConversations});
+ if(path==="/display-settings")return Response.json(displaySettings);
  if(path==="/agents")return Response.json([{id:41,name:"Assistant",status:"running",attached:true},{id:42,name:"Scheduling assistant",status:"running",attached:true}]);
  if(path==="/unread-summary")return Response.json([...unreadConversations].map(([conversation_id,unread])=>({conversation_id,unread,latest_id:101})));
  if(path==="/chats"&&(req.method==="PATCH"||req.method==="DELETE")){

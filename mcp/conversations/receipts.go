@@ -221,13 +221,7 @@ func (a *App) publishReceipt(conversationID string, r MessageReceipt) {
 
 // messageStatusEnabled reads the install's message_status setting (on by
 // default). Off hides the status line in every client; times are still kept.
-func (a *App) messageStatusEnabled(r *http.Request) bool {
-	ctx := a.appCtx(r)
-	if ctx == nil {
-		return true
-	}
-	return strings.TrimSpace(strings.ToLower(ctx.Config().Get("message_status"))) != "false"
-}
+func (a *App) messageStatusEnabled(r *http.Request) bool { return a.displaySettings(r).MessageStatus }
 
 // GET /receipts?chat_id= → {enabled, items}
 func (a *App) handleReceipts(w http.ResponseWriter, r *http.Request) {
