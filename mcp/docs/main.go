@@ -147,7 +147,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "docs_render",
-			Description: "Render a Markdown or HTML/CSS template into a PDF in Storage.",
+			Description: "Render a Markdown or HTML/CSS template into a PDF in Storage. Also records a readable document (document_id) with the PDF's text, and returns the signature fields placed by data-sign-field markers in HTML templates.",
 			InputSchema: schemaObject(map[string]any{
 				"template_id":   map[string]any{"type": "integer"},
 				"template_slug": map[string]any{"type": "string"},
@@ -189,6 +189,38 @@ func (a *App) MCPTools() []sdk.Tool {
 			Description: "Replay one render. Args: render_id.",
 			InputSchema: schemaObject(map[string]any{"render_id": map[string]any{"type": "integer"}}, []string{"render_id"}),
 			HandlerCtx:  a.toolGetRenderCtx,
+		},
+		{
+			Name:        "docs_get_document",
+			Description: "Read a document's text, page by page. Use this to answer what a contract, agreement or other PDF says; never open the PDF in a browser. Pass document_id, render_id or the Storage file_id of the PDF. Optional page (one page only) and include_content (the merged template source for rendered documents).",
+			InputSchema: schemaObject(map[string]any{
+				"document_id":     map[string]any{"type": "integer"},
+				"render_id":       map[string]any{"type": "integer"},
+				"file_id":         map[string]any{"type": "integer"},
+				"page":            map[string]any{"type": "integer"},
+				"include_content": map[string]any{"type": "boolean"},
+			}, nil),
+			HandlerCtx: a.toolGetDocumentCtx,
+		},
+		{
+			Name:        "docs_import_pdf",
+			Description: "Register an existing Storage PDF (one Docs did not render, such as an uploaded agreement) as a readable document: extracts its text per page. Idempotent per file. Args: file_id, title?.",
+			InputSchema: schemaObject(map[string]any{
+				"file_id": map[string]any{"type": "integer"},
+				"title":   map[string]any{"type": "string"},
+			}, []string{"file_id"}),
+			HandlerCtx: a.toolImportPDFCtx,
+		},
+		{
+			Name:        "docs_list_documents",
+			Description: "List or search documents (rendered and imported). q searches titles, file names and the full text, and returns the first matching page with a snippet. Args: q?, kind? (rendered|imported), limit?, offset?.",
+			InputSchema: schemaObject(map[string]any{
+				"q":      map[string]any{"type": "string"},
+				"kind":   map[string]any{"type": "string", "enum": []string{"rendered", "imported"}},
+				"limit":  map[string]any{"type": "integer"},
+				"offset": map[string]any{"type": "integer"},
+			}, nil),
+			HandlerCtx: a.toolListDocumentsCtx,
 		},
 	}
 }

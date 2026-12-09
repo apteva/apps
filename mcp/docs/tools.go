@@ -199,7 +199,7 @@ func (a *App) renderDocument(ctx *sdk.AppCtx, args map[string]any, actor string)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot template revision: %w", err)
 	}
-	body, rendererVersion, err := renderTemplateToPDF(ctx, t, data, pageSize, &warnings)
+	body, rendererVersion, fields, err := renderTemplateDocument(ctx, t, data, pageSize, &warnings)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +243,7 @@ func (a *App) renderDocument(ctx *sdk.AppCtx, args map[string]any, actor string)
 	// Audit row. The storage write cannot be rolled back, so surface a
 	// precise partial-success error if audit persistence fails.
 	dataJSON, _ := json.Marshal(data)
-	renderID, auditErr := insertRender(ctx.AppDB(), &Render{
+	renderRow := &Render{
 		TemplateID:         t.ID,
 		TemplateSlug:       t.Slug,
 		OutputFileID:       strconv.FormatInt(uploaded.ID, 10),
@@ -255,13 +255,27 @@ func (a *App) renderDocument(ctx *sdk.AppCtx, args map[string]any, actor string)
 		TemplateRevisionID: revision.ID,
 		SourceHash:         revision.SourceHash,
 		RendererVersion:    rendererVersion,
-	})
+	}
+	renderID, auditErr := insertRender(ctx.AppDB(), renderRow)
 	if auditErr != nil {
 		ctx.Logger().Error("docs audit insert failed", "file_id", uploaded.ID, "err", auditErr)
 		return nil, fmt.Errorf("PDF uploaded as storage file %d but audit recording failed: %w", uploaded.ID, auditErr)
 	}
+	renderRow.ID = renderID
+	renderRow.OutputFileID = strconv.FormatInt(uploaded.ID, 10)
+	documentID := int64(0)
+	if doc, docErr := recordRenderedDocument(ctx.AppDB(), t, renderRow, data, mergedSource(t, data), body, uploaded.SHA256, fields); docErr != nil {
+		// The PDF and audit row exist; the document can still be built
+		// later from the render (docs_get_document {render_id}).
+		ctx.Logger().Error("docs document insert failed", "render_id", renderID, "err", docErr)
+		warnings = append(warnings, "document text not recorded: "+docErr.Error())
+	} else {
+		documentID = doc.ID
+	}
 
 	return map[string]any{
+		"document_id":          documentID,
+		"fields":               fields,
 		"file_id":              uploaded.ID,
 		"url":                  uploaded.URL,
 		"name":                 uploaded.Name,
@@ -339,7 +353,7 @@ func (a *App) previewDocument(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		return nil, err
 	}
 	warnings := []string{}
-	pdf, rendererVersion, err := renderTemplateToPDF(ctx, t, data, pageSize, &warnings)
+	pdf, rendererVersion, fields, err := renderTemplateDocument(ctx, t, data, pageSize, &warnings)
 	if err != nil {
 		return nil, err
 	}
@@ -350,6 +364,7 @@ func (a *App) previewDocument(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		"content_type":     "application/pdf",
 		"size_bytes":       len(pdf),
 		"base64":           base64.StdEncoding.EncodeToString(pdf),
+		"fields":           fields,
 		"warnings":         warnings,
 		"page_size":        pageSize,
 		"renderer_version": rendererVersion,
@@ -359,20 +374,31 @@ func (a *App) previewDocument(ctx *sdk.AppCtx, args map[string]any) (any, error)
 // renderTemplateToPDF wraps renderPDF with the install's page-size
 // config. Pulled out for testability — preview uses the same path.
 func renderTemplateToPDF(ctx *sdk.AppCtx, t *Template, data map[string]any, pageSize string, warnings *[]string) ([]byte, string, error) {
+	pdf, version, _, err := renderTemplateDocument(ctx, t, data, pageSize, warnings)
+	return pdf, version, err
+}
+
+// renderTemplateDocument renders like renderTemplateToPDF and also
+// returns the signature markers an HTML template placed (Markdown
+// templates have none).
+func renderTemplateDocument(ctx *sdk.AppCtx, t *Template, data map[string]any, pageSize string, warnings *[]string) ([]byte, string, []SignField, error) {
 	if t == nil {
-		return nil, "", errors.New("template required")
+		return nil, "", nil, errors.New("template required")
 	}
 	if t.SourceFormat == "html" {
 		settings, err := parseDocumentSettings(t.SettingsJSON)
 		if err != nil {
-			return nil, "", err
+			return nil, "", nil, err
 		}
-		pdf, err := renderHTMLToPDF(context.Background(), t.Body, t.Stylesheet, data, settings, htmlRenderOptions{
+		pdf, fields, err := renderHTMLDocument(context.Background(), t.Body, t.Stylesheet, data, settings, htmlRenderOptions{
 			PageSize:      pageSize,
 			ImageResolver: imageResolverFor(ctx),
 			Timeout:       time.Duration(configIntDefault(ctx.Config().Get("html_render_timeout_seconds"), 25)) * time.Second,
 		})
-		return pdf, htmlRendererVersion, err
+		if fields == nil {
+			fields = []SignField{}
+		}
+		return pdf, htmlRendererVersion, fields, err
 	}
 	pdf, err := renderPDF(t.Body, data, RenderOptions{
 		PageSize:      pageSize,
@@ -383,7 +409,19 @@ func renderTemplateToPDF(ctx *sdk.AppCtx, t *Template, data map[string]any, page
 			}
 		},
 	})
-	return pdf, "maroto-v2", err
+	return pdf, "maroto-v2", []SignField{}, err
+}
+
+// mergedSource returns the template source with data substituted: the
+// readable content a rendered document was printed from.
+func mergedSource(t *Template, data map[string]any) string {
+	var out string
+	if t.SourceFormat == "html" {
+		out, _ = mergeHTMLTemplate(t.Body, data)
+	} else {
+		out, _ = mergeTemplate(t.Body, data)
+	}
+	return out
 }
 
 // imageResolverFor binds an imageResolver to this install's storage
