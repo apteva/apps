@@ -50,31 +50,39 @@ type htmlRenderOptions struct {
 var cssURLPattern = regexp.MustCompile(`(?is)url\((.*?)\)`)
 
 func renderHTMLToPDF(ctx context.Context, body, stylesheet string, data map[string]any, settings DocumentSettings, opts htmlRenderOptions) ([]byte, error) {
+	pdf, _, err := renderHTMLDocument(ctx, body, stylesheet, data, settings, opts)
+	return pdf, err
+}
+
+// renderHTMLDocument prints the template like renderHTMLToPDF and also
+// reports where every signature marker (an element with a
+// data-sign-field attribute) landed on the printed pages.
+func renderHTMLDocument(ctx context.Context, body, stylesheet string, data map[string]any, settings DocumentSettings, opts htmlRenderOptions) ([]byte, []SignField, error) {
 	if strings.TrimSpace(body) == "" {
-		return nil, errors.New("HTML template body empty")
+		return nil, nil, errors.New("HTML template body empty")
 	}
 	if data == nil {
 		data = map[string]any{}
 	}
 	merged, err := mergeHTMLTemplate(body, data)
 	if err != nil {
-		return nil, fmt.Errorf("HTML template substitution: %w", err)
+		return nil, nil, fmt.Errorf("HTML template substitution: %w", err)
 	}
 	cleanBody, err := sanitizeHTMLFragment(merged, opts.ImageResolver)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cleanBody, err = populatePageMarkers(cleanBody)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cleanCSS, err := sanitizeCSS(stylesheet, opts.ImageResolver)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	pageSize, err := resolveHTMLPageSize(settings, opts.PageSize)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	width, height := paperDimensions(pageSize)
 	if settings.Landscape {
@@ -94,7 +102,7 @@ func renderHTMLToPDF(ctx context.Context, body, stylesheet string, data map[stri
 	})
 	chromePath, err := findChromeExecutable()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = 25 * time.Second
@@ -104,12 +112,12 @@ func renderHTMLToPDF(ctx context.Context, body, stylesheet string, data map[stri
 
 	profileDir, err := os.MkdirTemp("", "apteva-docs-chrome-*")
 	if err != nil {
-		return nil, fmt.Errorf("create Chrome profile: %w", err)
+		return nil, nil, fmt.Errorf("create Chrome profile: %w", err)
 	}
 	defer os.RemoveAll(profileDir)
 	execPath, launchEnv, err := prepareChromeLaunch(chromePath, profileDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	allocatorOptions := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
 	allocatorOptions = append(allocatorOptions,
@@ -142,6 +150,12 @@ func renderHTMLToPDF(ctx context.Context, body, stylesheet string, data map[stri
 	}
 	dataURL := "data:text/html;base64," + base64.StdEncoding.EncodeToString([]byte(pageHTML))
 	var pdf []byte
+	var fields []SignField
+	geometryPx := markerGeometry{
+		PaperWidth: width * 96, PaperHeight: height * 96,
+		ContentWidth: (width - marginLeft - marginRight) * 96, ContentHeight: (height - marginTop - marginBottom) * 96,
+		MarginTop: marginTop * 96, MarginLeft: marginLeft * 96,
+	}
 	err = chromedp.Run(browserCtx,
 		network.Enable(),
 		network.SetBlockedURLs().WithURLPatterns([]*network.BlockPattern{
@@ -157,6 +171,11 @@ func renderHTMLToPDF(ctx context.Context, body, stylesheet string, data map[stri
 		chromedp.WaitReady("body", chromedp.ByQuery),
 		chromedp.ActionFunc(waitForDocumentResources),
 		chromedp.ActionFunc(validateDocumentOverflow),
+		chromedp.ActionFunc(func(actionCtx context.Context) error {
+			var markerErr error
+			fields, markerErr = collectSignFields(actionCtx, settings.LayoutMode == "flow", geometryPx)
+			return markerErr
+		}),
 		chromedp.ActionFunc(func(actionCtx context.Context) error {
 			var printErr error
 			pdf, _, printErr = cdppage.PrintToPDF().
@@ -177,14 +196,14 @@ func renderHTMLToPDF(ctx context.Context, body, stylesheet string, data map[stri
 	)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, fmt.Errorf("HTML render exceeded %s", opts.Timeout)
+			return nil, nil, fmt.Errorf("HTML render exceeded %s", opts.Timeout)
 		}
-		return nil, fmt.Errorf("Chromium PDF render: %w", err)
+		return nil, nil, fmt.Errorf("Chromium PDF render: %w", err)
 	}
 	if len(pdf) < 5 || !bytes.HasPrefix(pdf, []byte("%PDF-")) {
-		return nil, errors.New("Chromium returned an invalid PDF")
+		return nil, nil, errors.New("Chromium returned an invalid PDF")
 	}
-	return pdf, nil
+	return pdf, fields, nil
 }
 
 type printGeometry struct {

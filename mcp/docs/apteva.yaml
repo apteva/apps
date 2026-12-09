@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: docs
 display_name: Documents
-version: 0.4.3
+version: 0.5.0
 description: |
   Generate client-facing documents from Markdown or authored HTML/CSS and
   store them in storage. Templates live in this app's DB; agents call
@@ -18,6 +18,14 @@ description: |
   renders keep working even if the template is later edited or
   deleted, because the output is a stable storage file_id, not a
   derivation pointer.
+
+  Every PDF Docs knows is also a readable document: each render keeps
+  its text per page, the merged template source and the positions of
+  any data-sign-field signature markers, and existing Storage PDFs
+  (uploaded agreements) can be registered with docs_import_pdf. Agents
+  read a contract with docs_get_document and search all of them with
+  docs_list_documents, without opening a PDF. The Signatures app uses
+  this to read agreements and to place signature fields from markers.
 
 author: Apteva
 icon: /ui/icon.svg
@@ -66,11 +74,15 @@ provides:
     - { name: docs_update_template, description: "Update an authorized template, including HTML/CSS and document settings." }
     - { name: docs_delete_template, description: "Remove an authorized template. Past renders keep working. Args - id." }
 
-    - { name: docs_render,          description: "Render an authorized template into Storage. Args - template_id OR template_slug, data, output_name?, output_folder?, page_size? (A4|letter|legal). Returns file metadata, render_id, and warnings." }
+    - { name: docs_render,          description: "Render an authorized template into Storage. Args - template_id OR template_slug, data, output_name?, output_folder?, page_size? (A4|letter|legal). Returns file metadata, render_id, document_id (the readable text record), signature fields from data-sign-field markers, and warnings." }
     - { name: docs_preview,         description: "Preview an authorized template without persisting. Inline body previews require broad docs.render permission. Args - template_id/template_slug or body, data, page_size?." }
 
     - { name: docs_list_renders,    description: "List authorized audit summaries. Filter by template_id, since (RFC3339), limit, offset. Data snapshots are returned only by docs_get_render." }
     - { name: docs_get_render,      description: "Fetch one authorized render including its data snapshot. Args - render_id." }
+
+    - { name: docs_get_document,    description: "Read a document's text page by page — the way to answer what a contract or other PDF says; never open the PDF in a browser. Args - document_id, render_id OR file_id (Storage PDF), page?, include_content?." }
+    - { name: docs_import_pdf,      description: "Register an existing Storage PDF Docs did not render (an uploaded agreement) as a readable document; extracts its text per page. Idempotent per file. Requires broad docs.write. Args - file_id, title?." }
+    - { name: docs_list_documents,  description: "List or full-text search documents (rendered + imported); returns the first matching page and a snippet. Args - q?, kind? (rendered|imported), limit?, offset?." }
 
   ui_panels:
     - slot: project.page

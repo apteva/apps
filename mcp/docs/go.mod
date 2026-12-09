@@ -6,6 +6,7 @@ require (
 	github.com/apteva/app-sdk v0.43.0
 	github.com/chromedp/cdproto v0.0.0-20260321001828-e3e3800016bc
 	github.com/chromedp/chromedp v0.15.1
+	github.com/digitorus/pdf v0.1.2
 	github.com/johnfercher/maroto/v2 v2.4.0
 	github.com/yuin/goldmark v1.7.8
 	golang.org/x/net v0.51.0
