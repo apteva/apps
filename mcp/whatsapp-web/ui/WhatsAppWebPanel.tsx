@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 const API = "/api/apps/whatsapp-web";
 
@@ -19,6 +19,7 @@ interface Account {
   platform?: string;
   qr_event?: string;
   has_qr: boolean;
+  qr_version: number;
   last_error?: string;
 }
 
@@ -33,47 +34,84 @@ interface MessageRow {
   occurred_at: string;
 }
 
-export default function WhatsAppWebPanel({}: NativePanelProps) {
-  const [account, setAccount] = useState<Account>({ status: "loading", connected: false, logged_in: false, has_qr: false });
+type Phase = "loading" | "connected" | "pairing" | "connecting" | "offline" | "unpaired";
+
+const EMPTY: Account = { status: "loading", connected: false, logged_in: false, has_qr: false, qr_version: 0 };
+
+function phaseOf(a: Account): Phase {
+  if (a.status === "loading") return "loading";
+  if (a.connected && a.logged_in) return "connected";
+  if (a.has_qr) return "pairing";
+  if (a.status === "connecting" || a.status === "pairing") return "connecting";
+  if (a.jid) return "offline";
+  return "unpaired";
+}
+
+export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
+  const [account, setAccount] = useState<Account>(EMPTY);
   const [messages, setMessages] = useState<MessageRow[]>([]);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const alive = useRef(true);
 
-  const qrSrc = useMemo(() => `${API}/qr.png?t=${Date.now()}`, [account.has_qr, account.qr_event]);
+  const url = useCallback(
+    (path: string) => {
+      const sep = path.includes("?") ? "&" : "?";
+      return projectId ? `${API}${path}${sep}project_id=${encodeURIComponent(projectId)}` : `${API}${path}`;
+    },
+    [projectId],
+  );
 
   const load = useCallback(async () => {
     try {
       const [statusRes, msgRes] = await Promise.all([
-        fetch(`${API}/status`, { credentials: "same-origin" }),
-        fetch(`${API}/messages?limit=30`, { credentials: "same-origin" }),
+        fetch(url("/status"), { credentials: "same-origin" }),
+        fetch(url("/messages?limit=50"), { credentials: "same-origin" }),
       ]);
+      if (!alive.current) return;
       if (statusRes.ok) {
         const data = await statusRes.json();
-        setAccount(data.account ?? data);
+        setAccount({ ...EMPTY, ...(data.account ?? data) });
       }
       if (msgRes.ok) {
         const data = await msgRes.json();
         setMessages(data.messages ?? []);
       }
     } catch (e) {
-      setError((e as Error).message);
+      if (alive.current) setError((e as Error).message);
     }
+  }, [url]);
+
+  const phase = phaseOf(account);
+  const fastPoll = phase === "pairing" || phase === "connecting" || phase === "loading";
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
   }, []);
 
   useEffect(() => {
     load();
-    const id = window.setInterval(load, account.has_qr || account.status === "connecting" || account.status === "pairing" ? 2500 : 8000);
+    const id = window.setInterval(load, fastPoll ? 2000 : 8000);
     return () => window.clearInterval(id);
-  }, [load, account.has_qr, account.status]);
+  }, [load, fastPoll]);
 
   const post = async (path: string, label: string) => {
     setBusy(label);
     setError("");
     try {
-      const res = await fetch(`${API}${path}`, { method: "POST", credentials: "same-origin" });
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      setAccount(data.account ?? data);
+      const res = await fetch(url(path), { method: "POST", credentials: "same-origin" });
+      const text = await res.text();
+      let data: any = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = { error: text };
+      }
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.account) setAccount({ ...EMPTY, ...data.account });
       await load();
     } catch (e) {
       setError((e as Error).message);
@@ -82,96 +120,126 @@ export default function WhatsAppWebPanel({}: NativePanelProps) {
     }
   };
 
-  const connected = account.connected && account.logged_in;
-  const name = account.business_name || account.push_name || account.phone || "Not paired";
+  const logout = () => {
+    const who = account.business_name || account.push_name || account.phone || "this account";
+    if (!window.confirm(`Unlink ${who}? The device is removed from WhatsApp and you will need to scan a new QR code to reconnect.`)) return;
+    post("/logout", "logout");
+  };
+
+  const name = account.business_name || account.push_name || account.phone || "No account linked";
+  const btn = "px-3 py-1.5 text-xs border border-border rounded hover:bg-bg-input disabled:opacity-50";
 
   return (
     <div className="min-h-full bg-bg text-text">
-      <div className="border-b border-border px-4 py-3">
-        <div className="flex flex-wrap items-center gap-3">
-          <h2 className="text-lg font-semibold">WhatsApp Web</h2>
-          <StatusBadge account={account} />
-          <div className="ml-auto flex gap-2">
-            <button className="rounded border border-border px-3 py-1.5 text-sm hover:bg-bg-muted disabled:opacity-50" disabled={!!busy || connected} onClick={() => post("/connect", "connect")}>
-              Connect
+      <div className="px-4 py-3 border-b border-border flex flex-wrap items-center gap-2">
+        <h2 className="text-sm font-semibold">WhatsApp Web</h2>
+        <StatusBadge phase={phase} />
+        <div className="ml-auto flex flex-wrap gap-2">
+          {phase === "pairing" || phase === "connecting" ? (
+            <button className={btn} disabled={!!busy} onClick={() => post("/disconnect", "cancel")}>
+              Cancel
             </button>
-            <button className="rounded border border-border px-3 py-1.5 text-sm hover:bg-bg-muted disabled:opacity-50" disabled={!!busy || !account.logged_in} onClick={() => post("/disconnect", "disconnect")}>
+          ) : null}
+          {phase === "unpaired" || phase === "offline" ? (
+            <button className="px-3 py-1.5 text-xs bg-accent text-bg rounded disabled:opacity-50" disabled={!!busy} onClick={() => post("/connect", "connect")}>
+              {busy === "connect" ? "Starting…" : phase === "offline" ? "Reconnect" : "Link a phone"}
+            </button>
+          ) : null}
+          {phase === "connected" ? (
+            <button className={btn} disabled={!!busy} onClick={() => post("/disconnect", "disconnect")}>
               Disconnect
             </button>
-            <button className="rounded border border-red-900/60 px-3 py-1.5 text-sm text-red-300 hover:bg-red-950/40 disabled:opacity-50" disabled={!!busy || !account.logged_in} onClick={() => post("/logout", "logout")}>
-              Log out
+          ) : null}
+          {account.jid ? (
+            <button className="px-3 py-1.5 text-xs border border-red text-red rounded hover:bg-red/10 disabled:opacity-50" disabled={!!busy} onClick={logout}>
+              {busy === "logout" ? "Unlinking…" : "Unlink"}
             </button>
-          </div>
+          ) : null}
         </div>
-        {error ? <div className="mt-2 text-sm text-red-300">{error}</div> : null}
-        {account.last_error ? <div className="mt-2 text-sm text-red-300">{account.last_error}</div> : null}
       </div>
 
-      <div className="grid gap-6 p-4 lg:grid-cols-[360px_1fr]">
+      {error || account.last_error ? (
+        <div className="mx-4 mt-3 rounded border border-error/30 bg-error/10 px-3 py-2 text-xs text-error">
+          {error || account.last_error}
+        </div>
+      ) : null}
+
+      <div className="p-4 grid grid-cols-1 lg:grid-cols-3 gap-5">
         <section className="space-y-4">
-          <div>
-            <div className="text-xs uppercase tracking-wide text-text-dim">Linked account</div>
-            <div className="mt-1 text-base font-medium">{name}</div>
-            <dl className="mt-3 grid grid-cols-[110px_1fr] gap-y-2 text-sm">
-              <dt className="text-text-dim">Phone</dt>
-              <dd>{account.phone || "-"}</dd>
-              <dt className="text-text-dim">JID</dt>
-              <dd className="break-all">{account.jid || "-"}</dd>
-              <dt className="text-text-dim">Platform</dt>
-              <dd>{account.platform || "-"}</dd>
-              <dt className="text-text-dim">QR</dt>
-              <dd>{account.qr_event || (account.has_qr ? "ready" : "-")}</dd>
-            </dl>
+          <div className="rounded border border-border bg-bg-card p-3">
+            <div className="text-xs uppercase tracking-wide text-text-dim font-medium mb-2">Linked account</div>
+            <div className="text-sm font-semibold truncate">{name}</div>
+            {account.jid ? (
+              <dl className="mt-3 space-y-1.5 text-xs">
+                <Row label="Phone" value={account.phone} />
+                <Row label="Name" value={account.push_name} />
+                {account.business_name ? <Row label="Business" value={account.business_name} /> : null}
+                <Row label="Platform" value={account.platform} />
+              </dl>
+            ) : (
+              <p className="mt-1 text-xs text-text-muted">Link a WhatsApp or WhatsApp Business phone to send and receive messages.</p>
+            )}
           </div>
 
-          {account.has_qr ? (
-            <div>
-              <div className="mb-2 text-xs uppercase tracking-wide text-text-dim">Pairing QR</div>
-              <div className="inline-block rounded bg-white p-3">
-                <img src={qrSrc} alt="WhatsApp pairing QR code" className="h-72 w-72" />
+          {phase === "pairing" ? (
+            <div className="rounded border border-border bg-bg-card p-3">
+              <div className="text-xs uppercase tracking-wide text-text-dim font-medium mb-2">Scan with your phone</div>
+              <div className="flex justify-center">
+                <div className="rounded bg-white p-3">
+                  <img
+                    key={account.qr_version}
+                    src={url(`/qr.png?v=${account.qr_version}`)}
+                    alt="WhatsApp pairing QR code"
+                    className="h-56 w-56"
+                  />
+                </div>
               </div>
+              <ol className="mt-3 space-y-1 text-xs text-text-muted list-decimal list-inside">
+                <li>Open WhatsApp on the phone.</li>
+                <li>Go to Settings, then Linked devices.</li>
+                <li>Tap Link a device and scan this code.</li>
+              </ol>
+              <p className="mt-2 text-xs text-text-dim">The code refreshes automatically.</p>
             </div>
           ) : null}
 
-          <div className="text-sm text-text-dim">
-            Connect a WhatsApp or WhatsApp Business app account through Linked Devices. This is not the official WhatsApp Business Platform API.
-          </div>
+          {phase === "connecting" ? (
+            <div className="rounded border border-border bg-bg-card p-3 text-xs text-text-muted">Connecting to WhatsApp…</div>
+          ) : null}
+
+          <p className="text-xs text-text-dim">
+            Uses WhatsApp's Linked devices feature, not the official WhatsApp Business Platform API. Only one-to-one chats are recorded; groups and status updates are ignored.
+          </p>
         </section>
 
-        <section>
-          <div className="mb-3 flex items-center gap-3">
-            <h3 className="font-semibold">Recent messages</h3>
-            <button className="ml-auto rounded border border-border px-3 py-1.5 text-sm hover:bg-bg-muted" onClick={load}>Refresh</button>
+        <section className="lg:col-span-2 min-w-0">
+          <div className="mb-2 flex items-center gap-2">
+            <h3 className="text-sm font-semibold">Recent messages</h3>
+            <span className="text-xs text-text-dim">{messages.length ? `${messages.length} shown` : ""}</span>
+            <button className={`ml-auto ${btn}`} onClick={load}>
+              Refresh
+            </button>
           </div>
-          <div className="overflow-hidden border-y border-border">
-            <table className="w-full text-left text-sm">
-              <thead className="text-xs uppercase tracking-wide text-text-dim">
-                <tr>
-                  <th className="px-3 py-2">Time</th>
-                  <th className="px-3 py-2">Dir</th>
-                  <th className="px-3 py-2">From / To</th>
-                  <th className="px-3 py-2">Body</th>
-                  <th className="px-3 py-2">Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {messages.map((m) => (
-                  <tr key={m.id} className="border-t border-border">
-                    <td className="whitespace-nowrap px-3 py-2 text-text-dim">{formatTime(m.occurred_at)}</td>
-                    <td className="px-3 py-2">{m.direction}</td>
-                    <td className="px-3 py-2">
-                      <div>{m.from || "-"}</div>
-                      <div className="text-text-dim">{m.to || "-"}</div>
-                    </td>
-                    <td className="max-w-xl px-3 py-2">{m.body_text || "(non-text message)"}</td>
-                    <td className="px-3 py-2"><span className="rounded bg-bg-muted px-2 py-0.5">{m.status || "-"}</span></td>
-                  </tr>
-                ))}
-                {!messages.length ? (
-                  <tr><td className="px-3 py-8 text-center text-text-dim" colSpan={5}>No messages observed yet.</td></tr>
-                ) : null}
-              </tbody>
-            </table>
+          <div className="rounded border border-border divide-y divide-border">
+            {messages.map((m) => (
+              <div key={m.id} className="flex items-start gap-3 px-3 py-2">
+                <DirectionIcon direction={m.direction} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="font-medium truncate">{m.direction === "in" ? m.from || "Unknown" : m.to || "Unknown"}</span>
+                    <span className="text-text-dim">{m.direction === "in" ? "received" : "sent"}</span>
+                    <span className="ml-auto shrink-0 text-text-dim">{formatTime(m.occurred_at)}</span>
+                  </div>
+                  <div className="mt-0.5 text-sm break-words whitespace-pre-wrap">{m.body_text}</div>
+                </div>
+                {m.direction === "out" ? <DeliveryStatus status={m.status} /> : null}
+              </div>
+            ))}
+            {!messages.length ? (
+              <div className="px-3 py-8 text-center text-xs text-text-muted">
+                {phase === "connected" ? "No messages yet. New one-to-one messages appear here." : "No messages yet."}
+              </div>
+            ) : null}
           </div>
         </section>
       </div>
@@ -179,11 +247,44 @@ export default function WhatsAppWebPanel({}: NativePanelProps) {
   );
 }
 
-function StatusBadge({ account }: { account: Account }) {
-  const ok = account.connected && account.logged_in;
-  const cls = ok ? "bg-emerald-950 text-emerald-300" : account.has_qr ? "bg-blue-950 text-blue-300" : "bg-bg-muted text-text-dim";
-  const label = ok ? "connected" : account.has_qr ? "pairing" : account.status || "offline";
-  return <span className={`rounded px-2 py-1 text-xs font-medium ${cls}`}>{label}</span>;
+function Row({ label, value }: { label: string; value?: string }) {
+  return (
+    <div className="flex gap-2">
+      <dt className="w-20 shrink-0 text-text-dim">{label}</dt>
+      <dd className="min-w-0 break-all">{value || "-"}</dd>
+    </div>
+  );
+}
+
+function StatusBadge({ phase }: { phase: Phase }) {
+  const map: Record<Phase, [string, string]> = {
+    loading: ["Loading", "bg-bg-input text-text-dim"],
+    connected: ["Connected", "bg-green/10 text-green"],
+    pairing: ["Waiting for scan", "bg-yellow-500/10 text-yellow"],
+    connecting: ["Connecting", "bg-yellow-500/10 text-yellow"],
+    offline: ["Offline", "bg-red/10 text-red"],
+    unpaired: ["Not linked", "bg-bg-input text-text-muted"],
+  };
+  const [label, cls] = map[phase];
+  return <span className={`rounded px-2 py-0.5 text-xs font-medium ${cls}`}>{label}</span>;
+}
+
+function DirectionIcon({ direction }: { direction: "in" | "out" }) {
+  // Arrow into the tray for received, out of it for sent.
+  const d = direction === "in" ? "M12 4v10m0 0l-4-4m4 4l4-4M5 19h14" : "M12 15V5m0 0L8 9m4-4l4 4M5 19h14";
+  return (
+    <span className="mt-0.5 shrink-0 text-text-dim" title={direction === "in" ? "Received" : "Sent"}>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d={d} />
+      </svg>
+    </span>
+  );
+}
+
+function DeliveryStatus({ status }: { status: string }) {
+  const label = status === "played" ? "Played" : status === "read" ? "Read" : status === "delivered" ? "Delivered" : "Sent";
+  const cls = status === "read" || status === "played" ? "text-accent" : "text-text-dim";
+  return <span className={`mt-0.5 shrink-0 text-xs ${cls}`}>{label}</span>;
 }
 
 function formatTime(value: string) {
