@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: proposals
 display_name: Proposals
-version: 0.3.1
+version: 0.3.2
 description: Build interactive client proposals with selectable scope, live pricing, private links, and recorded decisions.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/proposals
@@ -47,8 +47,8 @@ provides:
     - {name: proposals_preview, description: Validate and price a draft selection without publishing., requires: proposals.read, resource_from: 'proposal/{arg.proposal_id}'}
     - {name: proposals_publish, description: Publish the draft and supersede any open revision., requires: proposals.publish, resource_from: 'proposal/{arg.proposal_id}'}
     - {name: proposals_withdraw, description: Close the currently published proposal., requires: proposals.publish, resource_from: 'proposal/{arg.proposal_id}'}
-    - {name: proposals_link_create, description: Get or rotate the private link for a published proposal., requires: proposals.share, resource_from: 'proposal/{arg.proposal_id}'}
-    - {name: proposals_send, description: Send a real proposal email through Messaging., requires: proposals.share, resource_from: 'proposal/{arg.proposal_id}'}
+    - {name: proposals_link_create, description: Get or rotate the private link for the published revision (revision_id optional)., requires: proposals.share, resource_from: 'proposal/{arg.proposal_id}'}
+    - {name: proposals_send, description: Send a real proposal email through Messaging for the published revision (revision_id optional)., requires: proposals.share, resource_from: 'proposal/{arg.proposal_id}'}
     - {name: proposals_crm_lookup, description: Read an opportunity to populate a draft., requires: proposals.edit}
     - {name: proposals_crm_sync, description: Set the linked deal value from the accepted quote., requires: proposals.sync_crm, resource_from: 'proposal/{arg.proposal_id}'}
     - {name: proposals_acceptance_get, description: Read the accepted selection and frozen price., requires: proposals.read, resource_from: 'proposal/{arg.proposal_id}'}
@@ -75,7 +75,7 @@ provides:
     - {slot: project.page, label: Proposals, icon: file-text, entry: /ui/ProposalsPanel.mjs}
 runtime:
   kind: source
-  source: {repo: github.com/apteva/apps, ref: proposals/v0.3.1, entry: mcp/proposals}
+  source: {repo: github.com/apteva/apps, ref: proposals/v0.3.2, entry: mcp/proposals}
   port: 8080
   health_check: /health
   storage:

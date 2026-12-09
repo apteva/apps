@@ -198,6 +198,9 @@ func (s store) withdraw(ctx context.Context, project string, id, revisionID int6
 	}
 	defer tx.Rollback()
 	r, err := scanRevision(tx.QueryRowContext(ctx, revisionSelect+" WHERE p.project_id = ? AND p.id = ? AND r.id = ?", project, id, revisionID))
+	if errors.Is(err, errNotFound) {
+		err = s.revisionMissing(ctx, tx, project, id, revisionID)
+	}
 	if err != nil {
 		return detail{}, err
 	}
@@ -222,12 +225,27 @@ func (s store) link(ctx context.Context, project string, id, revisionID int64, r
 		return revision{}, "", err
 	}
 	defer tx.Rollback()
-	r, err := scanRevision(tx.QueryRowContext(ctx, revisionSelect+" WHERE p.project_id = ? AND p.id = ? AND r.id = ?", project, id, revisionID))
+	var r revision
+	if revisionID == 0 {
+		// No revision named: share the proposal's open revision. Publishing
+		// supersedes the previous one, so there is at most one.
+		r, err = scanRevision(tx.QueryRowContext(ctx, revisionSelect+" WHERE p.project_id = ? AND p.id = ? AND r.state = 'published'", project, id))
+		if errors.Is(err, errNotFound) {
+			if err = s.revisionMissing(ctx, tx, project, id, 0); err == nil {
+				err = invalid(fmt.Sprintf("proposal %d has no published revision to share; publish a draft first", id))
+			}
+		}
+	} else {
+		r, err = scanRevision(tx.QueryRowContext(ctx, revisionSelect+" WHERE p.project_id = ? AND p.id = ? AND r.id = ?", project, id, revisionID))
+		if errors.Is(err, errNotFound) {
+			err = s.revisionMissing(ctx, tx, project, id, revisionID)
+		}
+	}
 	if err != nil {
 		return r, "", err
 	}
 	if r.stateAt(time.Now().Unix()) != "published" {
-		return r, "", errConflict
+		return r, "", invalid(fmt.Sprintf("revision %d of proposal %d is %s, not open; only the published revision can be shared", r.ID, id, r.stateAt(time.Now().Unix())))
 	}
 	if rotate {
 		r.nonce = newNonce()
@@ -240,6 +258,23 @@ func (s store) link(ctx context.Context, project string, id, revisionID int64, r
 
 type queryRow interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// revisionMissing explains a revision lookup that found nothing: the
+// proposal itself is missing (errNotFound), or the revision is not one of
+// its revisions. With revisionID 0 it returns nil when the proposal exists.
+func (s store) revisionMissing(ctx context.Context, q queryRow, project string, id, revisionID int64) error {
+	var exists bool
+	if err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM proposals WHERE id = ? AND project_id = ?)", id, project).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return errNotFound
+	}
+	if revisionID == 0 {
+		return nil
+	}
+	return invalid(fmt.Sprintf("revision %d is not a revision of proposal %d; read proposal %d with proposals_get for its revision IDs", revisionID, id, id))
 }
 
 func (s store) offer(ctx context.Context, q queryRow, project, token string) (revision, error) {
