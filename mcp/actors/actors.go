@@ -69,6 +69,9 @@ type actorBrowser struct {
 	Persist      bool                `json:"persist,omitempty"`
 	Viewport     map[string]any      `json:"viewport,omitempty"`
 	Environment  map[string]any      `json:"environment,omitempty"`
+	// DeviceWaitSeconds caps how long a Mobile open waits for a phone another
+	// session holds (0 to 300; 0 fails at once). Unset uses the default.
+	DeviceWaitSeconds any `json:"device_wait_seconds,omitempty"`
 }
 
 type actorLimits struct {
@@ -466,6 +469,9 @@ func validateActorDefinition(def actorDefinition) error {
 		if len(country) != 2 || country[0] < 'A' || country[0] > 'Z' || country[1] < 'A' || country[1] > 'Z' {
 			return errors.New("definition.browser.proxy_country must be a two-letter uppercase country code")
 		}
+	}
+	if err := validateDeviceWaitSeconds(def.Browser); err != nil {
+		return err
 	}
 	if len(def.Browser.Viewport) > 0 {
 		for _, dimension := range []string{"width", "height"} {

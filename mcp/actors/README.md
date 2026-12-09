@@ -535,6 +535,17 @@ device until its existing lease expires. Mobile itself also owns device leases
 across other callers. Run details show the resolved device and normal queue and
 execution timing. Closing a session preserves device app data.
 
+When another caller (an agent using Computer, a Mobile test run) holds the
+phone, the open step waits for it (Actors 0.15.0 with Computer 0.19.0+): up to
+`browser.device_wait_seconds` (0 to 300; 0 fails at once), default 120 s, and
+never past the run's remaining time minus 30 s. The run's progress shows that it
+is waiting for the phone. If the phone stays busy the run fails with
+`mobile_device_busy: phone <device> is in use by another session (waited N s)`;
+nothing was opened, so `actors_run_retry` is safe. Other Computer startup
+results (for example `mobile_authorization_required`) fail with their own code
+and message. Older Computer releases don't wait: Actors opens once more without
+the wait and fails at once if the phone is busy.
+
 ### Native screen steps (v0.5.0)
 
 Native steps act on accessibility elements of the foreground app instead of

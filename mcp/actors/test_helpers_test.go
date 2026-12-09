@@ -54,6 +54,7 @@ type fakePlatform struct {
 	scrollY               int
 	selectorRedirectURL   string
 	openBackendOverride   string
+	openErrors            []error
 	proxyModeOverride     string
 	proxyCountryOverride  string
 	mediaSOM              bool
@@ -102,6 +103,12 @@ func (p *fakePlatform) CallAppResult(app, tool string, in map[string]any, out an
 			p.mu.Unlock()
 			return err
 		}
+	}
+	if app == "computer" && tool == "browser_open" && len(p.openErrors) > 0 {
+		err := p.openErrors[0]
+		p.openErrors = p.openErrors[1:]
+		p.mu.Unlock()
+		return err
 	}
 	if app == "computer" && tool == "browser_open" && p.failNavigationURL != "" && in["url"] == p.failNavigationURL && p.failNavigateRemaining > 0 {
 		p.failNavigateRemaining--
