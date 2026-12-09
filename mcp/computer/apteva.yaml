@@ -2,8 +2,14 @@ schema: apteva-app/v1
 
 name: computer
 display_name: Computer
-version: 0.19.0
+version: 0.20.0
 description: |
+  v0.20.0 lines up callers waiting for the same busy phone: an open with
+  wait_seconds and an exact device joins that phone's waiting list, and only
+  the oldest waiter asks Mobile for it, across projects on a global install.
+  An open without wait_seconds is refused with mobile_device_busy
+  (waiting_callers) while others are in line; a wait that ends in line reports
+  queue_position. Callers see only their own place, never who is ahead.
   v0.19.0 waits for a busy phone instead of failing: a Mobile open refused
   because another session holds the phone returns error_code
   mobile_device_busy (retryable, retry_after_ms), and browser_session
@@ -149,7 +155,7 @@ provides:
         and calling project. Mobile leases accept timeout=30..3600 seconds
         (default 900) and renew during use. A phone held by another session
         fails with error_code=mobile_device_busy; pass wait_seconds (0..300)
-        to wait for it. Consult returned capabilities.
+        to wait for it in line (oldest waiter first). Consult returned capabilities.
         For browser targets, open a fresh session, inspect it, close it, or switch
         its tabs. For ordinary browsing, pass only action=open plus url or
         context_id/context_name, for example
@@ -644,7 +650,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.19.0
+    ref: computer/v0.20.0
     entry: mcp/computer
   port: 8080
   health_check: /health

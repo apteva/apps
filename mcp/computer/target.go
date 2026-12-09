@@ -255,6 +255,12 @@ func mobileStartupResponse(err error) (map[string]any, bool) {
 	}
 	if failure.Code == mobile.DeviceBusyCode {
 		out["waited_seconds"] = failure.WaitedSeconds
+		if failure.QueuePosition > 0 {
+			out["queue_position"] = failure.QueuePosition
+		}
+		if failure.WaitingCallers > 0 {
+			out["waiting_callers"] = failure.WaitingCallers
+		}
 	}
 	return out, true
 }

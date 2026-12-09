@@ -411,3 +411,31 @@ func TestMobileOpenRejectsWaitSecondsOutOfRange(t *testing.T) {
 		t.Fatal("out-of-range wait reached Mobile")
 	}
 }
+
+func TestMobileOpenWithoutWaitRefusedWhileOthersAreInLine(t *testing.T) {
+	app, ctx, p := mobileTestApp(t)
+	q := newDeviceQueue(ctx)
+	if _, err := q.Join(context.Background(), "iphone-test"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := app.toolBrowserSession(ctx, map[string]any{"action": "open", "backend": "mobile", "device_id": "iphone-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := out.(map[string]any)
+	if result["error_code"] != mobile.DeviceBusyCode || result["waiting_callers"] != 1 || result["session_id"] != nil {
+		t.Fatalf("line-jump result: %+v", result)
+	}
+	if len(p.calls) != 0 {
+		t.Fatal("Mobile was asked ahead of the line")
+	}
+}
+
+func TestMobileWaitingOpenLeavesTheLineAfterOpening(t *testing.T) {
+	app, ctx, p := mobileTestApp(t)
+	p.busyOpens = 1
+	openMobileTest(t, app, ctx, map[string]any{"action": "open", "backend": "mobile", "device_id": "iphone-test", "wait_seconds": 30})
+	if n, err := newDeviceQueue(ctx).Waiting(context.Background(), "iphone-test"); err != nil || n != 0 {
+		t.Fatalf("ticket left behind: waiting=%d err=%v", n, err)
+	}
+}
