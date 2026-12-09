@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: conversations
 display_name: Conversations
-version: 0.44.4
+version: 0.45.0
 description: |
   One conversation system for dashboard chat and the inbox
   (approvals, reports, alerts, questions, and forms). Inbox items are messages — an
@@ -81,6 +81,11 @@ config_schema:
     default: "14"
     label: Idle conversation thread days
     description: Days without messages before a conversation's agent thread is asked whether it still has timed work and, if not, stopped. The conversation and its history stay; the next message restarts the thread. 0 disables idle stopping. Deleted conversations always stop their threads.
+  - name: message_status
+    type: toggle
+    default: "true"
+    label: Show message status
+    description: Under a person's latest message, show whether each agent has it yet (Sent, Delivered, or Read with the time the agent started on it). Each person can still hide it under Display, and embedded widgets have their own setting. Turning it off hides it everywhere; the times are still recorded.
 
 provides:
   publishes:
@@ -240,6 +245,10 @@ provides:
             type: boolean
             title: Show tool execution time
             default: false
+          show_message_status:
+            type: boolean
+            title: Show message status (sent, delivered, read)
+            default: true
           empty_message:
             type: string
             title: Empty conversation text
@@ -303,6 +312,10 @@ provides:
             type: boolean
             title: Show tool execution time
             default: false
+          show_message_status:
+            type: boolean
+            title: Show message status (sent, delivered, read)
+            default: true
     - name: inbox-overview
       label: Inbox
       description: Approvals, alerts, reports, questions, and forms from agents.
@@ -338,22 +351,9 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: conversations/v0.44.4, entry: mcp/conversations }
+  source: { repo: github.com/apteva/apps, ref: conversations/v0.45.0, entry: mcp/conversations }
   port: 8080
   health_check: /health
-  artifacts:
-    linux-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.44.4/conversations-v0.44.4-linux-amd64.tar.gz
-      sha256: a74bd9f97bcb2243b498bcd490f7513abfdec6f5e33f700a06debe0a5e43607a
-    linux-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.44.4/conversations-v0.44.4-linux-arm64.tar.gz
-      sha256: 19e02cb0a676e7a63574433e6af91a23b20b4605adf958816d1b8a2e6e36cab8
-    darwin-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.44.4/conversations-v0.44.4-darwin-arm64.tar.gz
-      sha256: 865e7802686d2d4deeeb7e4e09ad7f3b0d556712efe63d51e48ca94cae9428d4
-    darwin-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.44.4/conversations-v0.44.4-darwin-amd64.tar.gz
-      sha256: 9acf5a8bedd461878a6ce5eff52f30461b7e7790403b64c635c0f8ac1c5370a2
 db:
   driver: sqlite
   path: /data/conversations.db

@@ -509,6 +509,14 @@
  height:24px;min-height:24px;max-height:24px;padding:0 4px;field-sizing:fixed;overflow-y:auto;
 }
 
+/* Sent, delivered and read under a person's message. Earlier messages show
+ * it on hover or focus, inside the gap below them, so nothing moves. */
+.apteva-conversations .chat-message-entry {position:relative}
+.apteva-conversations .chat-message-status {margin:4px 2px 0;text-align:right;font-size:11px;line-height:16px;color:var(--color-text-muted,#aaa);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.apteva-conversations .chat-message-status-earlier {position:absolute;top:100%;right:0;left:0;margin:0 2px;opacity:0;pointer-events:none;transition:opacity 120ms}
+.apteva-conversations .chat-message-entry:hover > .chat-message-status-earlier,
+.apteva-conversations .chat-message-entry:focus-within > .chat-message-status-earlier {opacity:1}
+
 /* User attachments belong above their text, on the same side of the chat. */
 .apteva-conversations .chat-message-attachments {display:flex;flex-wrap:wrap;gap:8px;max-width:100%;align-items:flex-end}
 .apteva-conversations .chat-message-user > .chat-message-attachments {align-self:flex-end;justify-content:flex-end}

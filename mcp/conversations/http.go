@@ -39,6 +39,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Method: "GET", Pattern: "/agent-work", Handler: a.handleAgentWork},
 		{Method: "POST", Pattern: "/workers/stop", Handler: a.handleStopWorker},
 		{Pattern: "/deliveries", Handler: a.handleDeliveryStatus},
+		{Method: "GET", Pattern: "/receipts", Handler: a.handleReceipts},
 		{Method: "GET", Pattern: "/stream", Handler: a.handleStream},
 		{Method: "GET", Pattern: "/inbox", Handler: a.handleInbox},
 		{Method: "POST", Pattern: "/message-action", Handler: a.handleMessageAction},

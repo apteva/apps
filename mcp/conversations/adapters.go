@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	sdk "github.com/apteva/app-sdk"
 )
@@ -364,6 +365,12 @@ func (a *App) appendAndDeliver(app *sdk.AppCtx, conv *Conversation, msg *Message
 	if err != nil {
 		return stored, inserted, err
 	}
+	if inserted && stored.Role == "agent" && stored.AgentID > 0 && a.streamer != nil {
+		// The agent answering in this conversation has read what it answers.
+		if after, ok := a.streamer.repliedTo(conv.ID, stored.AgentID); ok {
+			a.markRead(conv.ID, stored.AgentID, after, time.Now(), true)
+		}
+	}
 	if inserted {
 		for _, target := range targets {
 			if strings.HasPrefix(target, "agent-inbound:") && stored.QueueBehavior == "queue" && stored.QueueState == "queued" {
@@ -701,6 +708,8 @@ func (a *App) attemptDelivery(app *sdk.AppCtx, target string, conv *Conversation
 	stopLease()
 	if finishErr := a.store.FinishDelivery(msg.ID, target, claim, err); finishErr != nil && app != nil {
 		app.Logger().Warn("delivery completion persistence failed", "message", msg.ID, "target", target, "err", finishErr)
+	} else if finishErr == nil {
+		a.publishReceiptFor(conv.ID, msg.ID, target)
 	}
 	a.deliveryFinished(conv.ID, target)
 }

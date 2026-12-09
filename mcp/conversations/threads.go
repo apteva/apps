@@ -165,6 +165,7 @@ func conversationThreadDirective(conv *Conversation) string {
 		" When nothing is pending, wait for the next message with pace clear_wake=true." +
 		" When you promised a follow-up, are running a job, or are watching a condition for this conversation, set the wake that matters with pace sleep (at most 24h)." +
 		" Never leave a turn without a timing decision." +
+		wakeWordingRule +
 		" Keep main informed with send id=main: when you finish a task or reach a decision here, send one or two sentences with the outcome and conversation_id=" + conv.ID + "." +
 		" Hand standing instructions that affect the agent beyond this conversation to main the same way, then confirm here." +
 		" Standing duties in the agent instructions above (schedules, recurring reports, inbox checks, monitoring) belong to main, which already runs them." +

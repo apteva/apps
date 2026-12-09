@@ -97,7 +97,8 @@ export interface WorkspaceRailProps {
 }
 
 import { agentAvatarMode, showsAgentAvatar, ConversationIdentity, type AgentAvatarMode } from "./agentAppearance";
-import type { Conversation, Message, StreamFrame, InboxPage, InboxItem, UnreadEntry, AgentInfo, ChangePage, MessageDelivery, ToolActivity, ConversationWorker, ActivityHeading } from "./types";
+import { mergeMessageReceipts, messageStatusLine } from "./messageStatus";
+import type { Conversation, Message, StreamFrame, InboxPage, InboxItem, UnreadEntry, AgentInfo, ChangePage, MessageDelivery, MessageReceipt, ToolActivity, ConversationWorker, ActivityHeading } from "./types";
 import { ConversationActivityIndicator, ConversationUnreadIndicator, shouldShowConversationUnreadIndicator, useConversationActivity } from "./conversationActivity";
 export type { Conversation, Message } from "./types";
 
@@ -1150,6 +1151,9 @@ function useConversationTransport(conversationID: string, projectId: string) {
     }
     return changed ? [...map.values()] : current;
   });
+  const [receipts, setReceipts] = useState<MessageReceipt[]>([]);
+  const [receiptsEnabled, setReceiptsEnabled] = useState(false);
+  const mergeReceipts = (incoming: MessageReceipt[]) => setReceipts(current => mergeMessageReceipts(current, incoming));
   const [headings, setHeadings] = useState<ActivityHeading[]>([]);
   const mergeHeadings = (incoming: ActivityHeading[]) => setHeadings(current => {
     const map = new Map(current.map(item => [item.id,item]));
@@ -1229,8 +1233,8 @@ function useConversationTransport(conversationID: string, projectId: string) {
   }, [conversationID, projectId, mergeMessages]);
   useEffect(() => {
     generationRef.current++;
-    let cancelled = false, loading = false, initialized = false, cursor = 0, workersAvailable = true, headingsAvailable = true;
-    setMessages([]); setActivities([]); setHeadings([]); setWorkers([]); setProgresses([]); setBubbles([]); setConnected(false); setHistoryError(""); setHasOlder(false);
+    let cancelled = false, loading = false, initialized = false, cursor = 0, workersAvailable = true, headingsAvailable = true, receiptsAvailable = true;
+    setMessages([]); setActivities([]); setHeadings([]); setWorkers([]); setReceipts([]); setReceiptsEnabled(false); setProgresses([]); setBubbles([]); setConnected(false); setHistoryError(""); setHasOlder(false);
     streamRef.current.clear(); settledRef.current.clear(); beforeRef.current = 0;lastUserIdRef.current=0;
     messagesRef.current=[];
     let paintHandle: number | undefined;
@@ -1252,6 +1256,11 @@ function useConversationTransport(conversationID: string, projectId: string) {
         setProgresses([]);
         for (const current of frame.frames ?? []) applyFrame(current);
         publishBubbles();
+        return;
+      }
+      // Receipts say how far a person's message got; nothing about the response.
+      if (frame.receipt) {
+        mergeReceipts([frame.receipt]);
         return;
       }
       // Worker frames say nothing about the response itself.
@@ -1352,6 +1361,13 @@ function useConversationTransport(conversationID: string, projectId: string) {
             if (!cancelled && Array.isArray(rows)) mergeHeadings(rows);
           } catch { headingsAvailable = false; }
         }
+        // Receipts are optional: older app servers have none.
+        if (receiptsAvailable) {
+          try {
+            const page = await conversationsClient.receipts(conversationID);
+            if (!cancelled && page && Array.isArray(page.items)) { setReceiptsEnabled(page.enabled !== false); mergeReceipts(page.items); }
+          } catch { receiptsAvailable = false; }
+        }
         // Workers are optional: older app servers and visitors have none.
         if (workersAvailable) {
           try {
@@ -1380,7 +1396,7 @@ function useConversationTransport(conversationID: string, projectId: string) {
     }, 5000);
     return () => { cancelled=true; generationRef.current++; window.clearInterval(poll); if (paintHandle!==undefined) window.cancelAnimationFrame(paintHandle); es.close(); };
   }, [conversationID, projectId, mergeMessages, publishBubbles]);
-  return { messages, activities, headings, workers, progresses, beginResponse, bubbles, bubble:bubbles.find(b=>!b.done) ?? null, connected, mergeMessages, hasOlder, loadOlder, historyError };
+  return { messages, activities, headings, workers, receipts, receiptsEnabled, progresses, beginResponse, bubbles, bubble:bubbles.find(b=>!b.done) ?? null, connected, mergeMessages, hasOlder, loadOlder, historyError };
 }
 
 // Refresh every loaded page so deleted/archived rows cannot linger behind page one.
@@ -1433,6 +1449,8 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
   onContextCleared?: (context: import("./pageContext").PageContext) => void;
   showToolCompletion?: boolean;
   showToolDuration?: boolean;
+  /** Sent, delivered and read under people's messages. On unless the install turns it off. */
+  showMessageStatus?: boolean;
   /** @deprecated Start helper groups with every helper's row shown. Live groups show them already. */
   showHelperSteps?: boolean;
   onOpenDetails?: () => void;
@@ -1454,6 +1472,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
   onContextCleared,
   showToolCompletion = false,
   showToolDuration = false,
+  showMessageStatus = true,
   showHelperSteps = false,
   onOpenDetails,
   leadingAction,
@@ -1463,10 +1482,10 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
 }, ref) => {
   useConversationHost(host);
   useCardConversation(conversation.project_id,conversation.id);
-  const { t } = useConversationLocalization();
+  const { t, dateTime } = useConversationLocalization();
   const toolVisualRegistry = useToolVisualRegistry();
   const { conversationsClient, legacyDrafts, replySuggestions, apiGet, apiPost, apiPatch, apiDelete } = useConversationAPI();
-  const { messages, activities: storedActivities, headings, workers, progresses, beginResponse, bubble, bubbles, connected, mergeMessages, hasOlder, loadOlder, historyError } = useConversationTransport(conversation.id, conversation.project_id);
+  const { messages, activities: storedActivities, headings, workers, receipts, receiptsEnabled, progresses, beginResponse, bubble, bubbles, connected, mergeMessages, hasOlder, loadOlder, historyError } = useConversationTransport(conversation.id, conversation.project_id);
   const helperDetail = useHelperDetail();
   const openHelper = helperDetail.open;
   const hostPage = useHostPageContext();
@@ -1765,6 +1784,12 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
         ? [{id:`live-heading-${p.run_id}`,agentId:p.agent_id ?? 0,threadId:p.thread_id ?? "",requestId:`live:${p.run_id}`,title:p.activity_title!,status:"running",startedAt:p.sourceAt,live:true}]
         : [])];
     const visibleMessages = voiceTranscriptMessages(messages.filter(message => message.queue_state !== "cancelled" && (archived || message.queue_state !== "queued")));
+    // Sent, delivered and read: always under the person's latest message,
+    // on hover or focus under earlier ones.
+    const statusShown = showMessageStatus && receiptsEnabled && !archived;
+    const latestUserMessageId = statusShown ? visibleMessages.reduce((id, m) => m.role === "user" && m.id > id ? m.id : id, 0) : 0;
+    const receiptAgentName = (id: number) => agentNames[id] || (id === conversation.lead_agent_id ? conversation.lead_agent_name : undefined) || t("common.agent");
+    const statusNow = Date.now();
     // A spawn row whose thread is linked to this conversation shows as a
     // worker card. Nested workers render inside their parent's card.
     const workerBySpawn = new Map<string, ConversationWorker>();
@@ -1891,11 +1916,16 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
           </div>;
         }
         const message = item.message;
-        return <div key={item.key}>
+        return <div key={item.key} className="chat-message-entry">
           <fieldset disabled={archived} className="min-w-0">
             <MessageRow message={message} agentName={message.role === "agent" ? agentName(message.agent_id) : undefined} onAction={onAction} />
           </fieldset>
           {message.role === "agent" && turnWork(message.metadata) && <div className="mt-1"><TurnWorkFooter work={turnWork(message.metadata)!} /></div>}
+          {statusShown && message.role === "user" && (() => {
+            if (deliveries.some(d => d.message_id === message.id && ["failed", "ambiguous"].includes(d.status))) return null;
+            const line = messageStatusLine(receipts.filter(r => r.message_id === message.id), receiptAgentName, {t, dateTime}, statusNow);
+            return line && <p className={`chat-message-status ${message.id === latestUserMessageId ? "" : "chat-message-status-earlier"}`} data-state={line.state} title={line.title}>{line.text}</p>;
+          })()}
           {deliveries.filter(d => d.message_id === message.id && ["failed", "ambiguous"].includes(d.status)).map(d => (
             <div key={d.id} role="status" className={`mt-2 text-xs text-error ${message.role === "user" ? "text-right" : ""}`}>
               <span>{t(d.status === "ambiguous" ? "chat.deliveryUnconfirmed" : "chat.deliveryFailed")}</span>
@@ -1927,6 +1957,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
     conversation.lead_agent_id, conversation.lead_agent_name, deliveries, expandedToolGroups,
     hasOlder, loadOlder, messages, onAction, progresses, retryDelivery, showAgentNames,
     showToolCompletion, showToolDuration, showHelperSteps, t, toggleToolGroup, toolVisualRegistry, workers, openHelper,
+    receipts, receiptsEnabled, showMessageStatus, dateTime,
   ]);
   const openWorker = helperDetail.openId === null ? undefined : workers.find(worker => worker.id === helperDetail.openId);
   const openWorkerParent = openWorker ? workers.filter(worker => worker.agent_id === openWorker.agent_id && worker.thread_id === openWorker.parent_thread_id).sort((a, b) => b.id - a.id)[0] : undefined;
@@ -2376,13 +2407,15 @@ const TOOL_DISPLAY_STORAGE_KEY = "conversations:tool-display:v1";
 interface ToolDisplayPreferences {
   showCompletion: boolean;
   showDuration: boolean;
+  /** Sent, delivered and read; on unless this person turned it off. */
+  showMessageStatus: boolean;
 }
 function readToolDisplayPreferences(): ToolDisplayPreferences {
-  const defaults = { showCompletion: false, showDuration: false };
+  const defaults = { showCompletion: false, showDuration: false, showMessageStatus: true };
   try {
     const saved = JSON.parse(window.localStorage.getItem(TOOL_DISPLAY_STORAGE_KEY) || "null");
     if (!saved || typeof saved !== "object") return defaults;
-    return { showCompletion: saved.showCompletion === true, showDuration: saved.showDuration === true };
+    return { showCompletion: saved.showCompletion === true, showDuration: saved.showDuration === true, showMessageStatus: saved.showMessageStatus !== false };
   } catch { return defaults; }
 }
 
@@ -2766,12 +2799,13 @@ const [inboxAttention,setInboxAttention]=useState<Record<string,number>>({});
               archived={showArchived}
               showToolCompletion={toolDisplay.showCompletion}
               showToolDuration={toolDisplay.showDuration}
+              showMessageStatus={toolDisplay.showMessageStatus}
               leadingAction={isMobile && <button ref={mobileBackRef} type="button" onClick={() => setMobileDetail(false)} className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded text-text-muted hover:bg-bg-input hover:text-text" aria-label={t(tab === "inbox" ? "panel.backToInbox" : "panel.backToChats")}><Glyph d={GLYPH_BACK} size={18} /></button>}
               headerActions={<details className="relative">
-                <summary role="button" className={`flex cursor-pointer list-none items-center rounded text-xs text-text-muted hover:bg-bg-input hover:text-text ${isMobile ? "h-11 w-11 justify-center border border-border" : "border border-border px-2 py-1.5"}`} aria-label={isMobile ? t("panel.conversationOptions") : undefined}>{isMobile ? <Glyph d={GLYPH_MORE} size={16} /> : t("chat.toolDisplay")}</summary>
+                <summary role="button" className={`flex cursor-pointer list-none items-center rounded text-xs text-text-muted hover:bg-bg-input hover:text-text ${isMobile ? "h-11 w-11 justify-center border border-border" : "border border-border px-2 py-1.5"}`} aria-label={isMobile ? t("panel.conversationOptions") : undefined}>{isMobile ? <Glyph d={GLYPH_MORE} size={16} /> : t("chat.display")}</summary>
                 <div className="absolute right-0 top-full z-40 mt-1 min-w-52 rounded-md border border-border bg-bg-card p-3 shadow-lg">
                   {isMobile && <button type="button" onClick={event => { event.currentTarget.closest("details")!.open = false; openDetails(); }} className="mb-3 block w-full rounded py-1 text-left text-xs text-text hover:bg-bg-input">{WorkspaceRail ? t("panel.workspace") : t("common.details")}</button>}
-                  {isMobile && <p className="mb-2 text-xs font-medium text-text-muted">{t("chat.toolDisplay")}</p>}
+                  {isMobile && <p className="mb-2 text-xs font-medium text-text-muted">{t("chat.display")}</p>}
                   <label className="flex cursor-pointer items-center gap-2 text-xs text-text">
                     <input type="checkbox" checked={toolDisplay.showCompletion} onChange={event => setToolDisplay(current => ({...current, showCompletion: event.target.checked}))} />
                     {t("chat.showToolCompletion")}
@@ -2779,6 +2813,10 @@ const [inboxAttention,setInboxAttention]=useState<Record<string,number>>({});
                   <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-text">
                     <input type="checkbox" checked={toolDisplay.showDuration} onChange={event => setToolDisplay(current => ({...current, showDuration: event.target.checked}))} />
                     {t("chat.showToolDuration")}
+                  </label>
+                  <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-text">
+                    <input type="checkbox" checked={toolDisplay.showMessageStatus} onChange={event => setToolDisplay(current => ({...current, showMessageStatus: event.target.checked}))} />
+                    {t("chat.showMessageStatus")}
                   </label>
                 </div>
               </details>}

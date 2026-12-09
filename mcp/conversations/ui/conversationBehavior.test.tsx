@@ -936,3 +936,42 @@ test("pending non-blocking widget remains accessible after final reply without k
  await act(async()=>FakeEvents.instances[0].listeners.get("stream")!({data:JSON.stringify({chat_id:"a",agent_id:41,thread_id:"chat-a",response_progress:{phase:"continuing",run_id:"optional-work",revision:1,after_message_id:1,started_at:user.created_at}})}));
  expect(element.querySelector('[aria-label="Thinking"]')).toBeNull();expect(element.querySelector("[data-response-waiting]")).toBeNull();expect(element.querySelector("[data-component-id=tone]")).not.toBeNull();
 });
+
+test("people's messages show sent, delivered and read, earlier ones on hover, and update live",async()=>{
+ const at=(s:number)=>`2026-09-05T00:00:0${s}Z`;
+ const receipts={enabled:true,items:[
+  {message_id:1,agent_id:41,state:"read",sent_at:at(0),delivered_at:at(1),read_at:at(2)},
+  {message_id:2,agent_id:41,state:"delivered",sent_at:at(3),delivered_at:at(4)},
+ ]};
+ fetcher=(url)=>url.includes("/receipts")?json(receipts):(url.includes("/deliveries")||url.includes("/activity"))?json([]):json({messages:[message(1),message(2)],cursor:2,before:1,has_more:false});
+ await render();
+ let lines=[...element.querySelectorAll(".chat-message-status")];
+ expect(lines.map(line=>line.textContent)).toEqual([expect.stringMatching(/^Read .*12:00 AM$/),"Delivered"]);
+ expect(lines[0]!.className).toContain("chat-message-status-earlier");
+ expect(lines[1]!.className).not.toContain("chat-message-status-earlier");
+ expect(lines[1]!.getAttribute("title")).toMatch(/^Sent .* · Delivered /);
+ // A receipt frame is a done frame: it changes the line, never a bubble.
+ const events=FakeEvents.instances[0]!;
+ await act(async()=>events.listeners.get("stream")?.({data:JSON.stringify({chat_id:"a",agent_id:41,thread_id:"",call_id:"receipt",text:"",done:true,receipt:{...receipts.items[1],state:"read",read_at:at(5)}})}));
+ lines=[...element.querySelectorAll(".chat-message-status")];
+ expect(lines[1]!.textContent).toMatch(/^Read .*12:00 AM$/);
+ expect(element.querySelectorAll(".chat-message-status")).toHaveLength(2);
+});
+
+test("message status stays hidden when the install, the person or a failed delivery says so",async()=>{
+ const sent={message_id:1,agent_id:41,state:"sent",sent_at:"2026-09-05T00:00:00Z"};
+ let enabled=false;let deliveries:unknown[]=[];
+ fetcher=(url)=>url.includes("/receipts")?json({enabled,items:[sent]}):url.includes("/deliveries")?json(deliveries):url.includes("/activity")?json([]):json({messages:[message(1)],cursor:1,before:1,has_more:false});
+ await render();
+ expect(element.querySelector(".chat-message-status")).toBeNull();
+ enabled=true;
+ await act(async()=>root.render(<ConversationChat key="b" conversation={conv("a")} archived={false} showMessageStatus={false} onActed={()=>{}} onRemoved={()=>{}}/>));await settle();
+ expect(element.querySelector(".chat-message-status")).toBeNull();
+ deliveries=[{id:9,message_id:1,status:"failed",target:"agent-inbound:41",attempts:3}];
+ await act(async()=>root.render(<ConversationChat key="c" conversation={conv("a")} archived={false} onActed={()=>{}} onRemoved={()=>{}}/>));await settle();
+ expect(element.textContent).toContain("Message could not be delivered.");
+ expect(element.querySelector(".chat-message-status")).toBeNull();
+ deliveries=[];
+ await act(async()=>root.render(<ConversationChat key="d" conversation={conv("a")} archived={false} onActed={()=>{}} onRemoved={()=>{}}/>));await settle();
+ expect(element.querySelector(".chat-message-status")?.textContent).toBe("Sent");
+});

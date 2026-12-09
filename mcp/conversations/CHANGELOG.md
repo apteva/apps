@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.45.0 — 2026-12-09
+
+People can see how far their message got. Under a person's latest message a small line reads **Sent**, **Delivered** or **Read** with the time the agent started on it, like the status line in messaging apps. It is on by default.
+
+- **Three states.** Sent: the message is stored. Delivered: the platform accepted its event for the agent. Read: the agent's thread started working on it, taken from the platform's lifecycle callback for the message's event (`event.active`, else `event.settled`) or, failing that, the agent's reply in the conversation. Older read times carry their day ("yesterday 9:05 PM", "Sat 9:05 PM").
+- **Where it shows.** Always under the person's latest message. Earlier messages show theirs on hover or focus, inside the gap below them, so nothing moves. The line's tooltip lists every time ("Sent 8:33:24 · Delivered 8:33:25 · Read 8:33:25"). With two agents both are named ("Read by Ada 7:51 · Delivered to Max"); with three or more they are counted ("Read by 2 of 3"). A failed or unconfirmed delivery keeps its own error and Retry instead.
+- **Turning it off.** The install's new **Show message status** setting hides it everywhere (times are still recorded). Each viewer can hide it under the panel's **Display** menu, which replaces the "Tool display" button and keeps both tool options. The agent-conversations widgets have `show_message_status`, and React hosts can pass `showMessageStatus={false}`. EN/FR/ES strings.
+- **API.** `GET /receipts?chat_id=` returns `{enabled, items}`. Changes arrive live as `receipt` stream frames, sent as done frames with `call_id: "receipt"` so older clients drop them.
+- **Data.** Migration 024 adds `deliveries.read_at` and fills it for earlier messages from each agent's first later reply, so existing chats do not all read "Delivered" after the upgrade.
+- **Fix: lifecycle callbacks no longer retry forever.** The platform reports every event Conversations sends to an agent (claimed, active, settled) back to the app. Conversations accepted only approval results and returned an error for everything else, so the platform retried each message's `event.claimed` callback indefinitely (thousands of attempts per message) and that message's later callbacks waited behind it. All Conversations events are now acknowledged; a local backlog of 336 callbacks cleared within two minutes of the upgrade.
+- **Agents keep their wake times to themselves.** Main and chat threads are told to say what they will check and when ("I'll check the run again at 14:30") but never to mention their wakes or pace timers ("my wake is set for 14:31", "I'll wake at 9:00"); asked what is scheduled, they name the work and its time. The skill says the same.
+- **Tests.** Go tests cover sent/delivered/read through lifecycle callbacks, read times that never move, other Conversations events being acknowledged, the reply fallback (and that a previous turn's reply does not read a queued message), failed deliveries never reading, and the install setting. UI tests cover each state, naming and counting, the hover-only earlier lines, live receipt frames, the stepping-back guard, and the three ways to hide it.
+
 ## 0.44.4 — 2026-12-07
 
 During a timed wait, the call reads as finished and only the wait is live. In 0.44.3 the call's own text pulsed during the wait, which made it look as if the call were still running, though it had returned and only the work it started was still going.

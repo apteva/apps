@@ -9,10 +9,13 @@ import (
 
 // Lifecycle is execution telemetry, not proof that the approved business action
 // succeeded. The receipt table accepts duplicate/out-of-order callbacks safely.
-func (a *App) handleApprovalLifecycle(_ *sdk.AppCtx, event sdk.Event) error {
+func (a *App) handleAgentEventLifecycle(_ *sdk.AppCtx, event sdk.Event) error {
 	life, err := sdk.DecodeAgentEventLifecycle(event)
 	if err != nil {
 		return err
+	}
+	if a.conversationEventLifecycle(life) {
+		return nil
 	}
 	if strings.HasPrefix(life.SourceEventID, "conversation:component:") {
 		parts := strings.Split(life.SourceEventID, ":")

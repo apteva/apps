@@ -207,7 +207,7 @@ func (a *App) Workers() []sdk.Worker {
 	}
 }
 func (a *App) EventHandlers() []sdk.EventHandler {
-	return []sdk.EventHandler{{Event: sdk.AgentEventLifecycleEvent, Handler: a.handleApprovalLifecycle}}
+	return []sdk.EventHandler{{Event: sdk.AgentEventLifecycleEvent, Handler: a.handleAgentEventLifecycle}}
 }
 
 // sendKindMessage is send's default kind: an ordinary chat reply. Alerts and

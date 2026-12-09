@@ -1,5 +1,5 @@
 import { defineAppExtension, type AppHandle, type SubscribeOptions } from "@apteva/web-sdk";
-import type { Attachment, AgentInfo, ChangePage, Conversation, ConversationPage, InboxPage, Message, MessageDelivery, ToolActivity, StreamFrame, UnreadEntry, ConversationWorker, WorkerActivityPage, AgentWork, ActivityHeading } from "./types";
+import type { Attachment, AgentInfo, ChangePage, Conversation, ConversationPage, InboxPage, Message, MessageDelivery, MessageReceipts, ToolActivity, StreamFrame, UnreadEntry, ConversationWorker, WorkerActivityPage, AgentWork, ActivityHeading } from "./types";
 
 export interface CreateConversation {
   title?: string;
@@ -134,6 +134,7 @@ export class ConversationsClient {
     this.app.post<{message:Message;result_delivery_status:string}>("/message-action",{message_id:messageId,component_id:componentId,action_id:actionId,values},init);
   dismiss = (messageId: number, init?: RequestInit) => this.app.post("/message-dismiss", { message_id: messageId }, init);
   deliveries = (id: string, init?: RequestInit) => this.app.get<MessageDelivery[]>(query("/deliveries", { chat_id: id }), init);
+  receipts = (id: string, init?: RequestInit) => this.app.get<MessageReceipts>(query("/receipts", { chat_id: id }), init);
   retryDelivery = (id: number, init?: RequestInit) => this.app.post("/delivery-failures", { id }, init);
 
   subscribe = (id: string, handlers: ConversationSubscription) => {

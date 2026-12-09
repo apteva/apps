@@ -111,9 +111,18 @@ func mainReplyContract(conv *Conversation) string {
 		" Use this conversation for reports, alerts, approvals and questions about work requested here."+
 		helperRules+
 		" If you do spawn for this request, first tell the person here why, how many helpers, what each covers and what they"+
-		" will and will not change, and give each spawn a short _reason naming its part: it titles the helper in this conversation.",
+		" will and will not change, and give each spawn a short _reason naming its part: it titles the helper in this conversation."+
+		wakeWordingRule,
 		conv.Title, conv.ID, conv.ID) + createdByAgentNote(conv)
 }
+
+// wakeWordingRule keeps the agent's timers out of what people read. Prod H
+// Sites main ended a reply with "My wake is still set for 14:31 UTC."
+// (2026-12-07). Saying when it will check again is fine; its wake is not.
+const wakeWordingRule = " Before you wait to come back to something, tell the person what you will check and when, in plain words:" +
+	" \"I'll check the run again at 14:30\". Your wakes and pace timers themselves are internal: never mention them in a message" +
+	" (not \"my wake is set for 14:31\", \"I'll wake at 9:00\" or \"sleeping until tomorrow\")." +
+	" Asked what is scheduled, name the work and its time, not your wake."
 
 // helperRules: when the thread answering a conversation may start helpers.
 // Core tells agents to hand independent units to helper threads. For a

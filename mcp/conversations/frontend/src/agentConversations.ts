@@ -10,6 +10,8 @@ export interface AgentConversationWidgetSettings {
   show_new_conversation?: boolean;
   show_tool_completion?: boolean;
   show_tool_duration?: boolean;
+  /** Sent, delivered and read under people's messages; on unless false. */
+  show_message_status?: boolean;
   /** Presentation-only empty transcript text; never persisted as a message. */
   empty_message?: string;
   /** Presentation-only welcome text; never persisted as a message. */
@@ -89,6 +91,10 @@ export function showToolCompletion(settings?: AgentConversationWidgetSettings): 
 
 export function showToolDuration(settings?: AgentConversationWidgetSettings): boolean {
   return settings?.show_tool_duration === true;
+}
+
+export function showMessageStatus(settings?: AgentConversationWidgetSettings): boolean {
+  return settings?.show_message_status !== false;
 }
 
 export function fixedAgentConversationInput(instanceId: number, projectId: string, title: string) {

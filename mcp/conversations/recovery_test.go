@@ -383,7 +383,7 @@ func TestApprovalLifecycleIsIdempotentAndMonotonic(t *testing.T) {
 		return sdk.Event{Event: sdk.AgentEventLifecycleEvent, DeliveryID: fmt.Sprint(sequence), Data: map[string]any{"source_event_id": fmt.Sprintf("conversation:approval:%d:result", m.ID), "execution_id": "execution", "sequence": sequence, "type": state}}
 	}
 	for _, e := range []sdk.Event{event(1, sdk.AgentEventActive), event(1, sdk.AgentEventActive), event(2, sdk.AgentEventSettled), event(1, sdk.AgentEventActive)} {
-		if err := a.handleApprovalLifecycle(ctx, e); err != nil {
+		if err := a.handleAgentEventLifecycle(ctx, e); err != nil {
 			t.Fatal(err)
 		}
 	}

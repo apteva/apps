@@ -32,6 +32,8 @@ export interface ChatProps extends ChatConfiguration {
   showNewConversation?: boolean;
   showToolCompletion?: boolean;
   showToolDuration?: boolean;
+  /** Sent, delivered and read under people's messages. Default true. */
+  showMessageStatus?: boolean;
   showPageContext?: boolean;
   welcomeText?: string;
   suggestions?: ComposerSuggestion[];
@@ -44,35 +46,35 @@ function Surface({ conversations, children, className, pageContext, componentRen
     <ConversationLocaleRegion className={className}><CardWorkspaceProvider storageKey={conversations.storageKey}>{appComponentLoader?<InstalledAppComponentProvider loader={appComponentLoader}>{content}</InstalledAppComponentProvider>:content}</CardWorkspaceProvider></ConversationLocaleRegion>
   </ConversationsProvider></PageContextProvider.Provider>;
 }
-export const ConversationChat = forwardRef<ConversationComposerHandle, ChatProps>(function ConversationChat({ host, conversations, agentId, showNewConversation = true, showToolCompletion = false, showToolDuration = false, showPageContext = true, agentAvatars = "hidden", welcomeText, suggestions, contextLabel, className, onContextCleared, ...localization }: ChatProps, ref) {
+export const ConversationChat = forwardRef<ConversationComposerHandle, ChatProps>(function ConversationChat({ host, conversations, agentId, showNewConversation = true, showToolCompletion = false, showToolDuration = false, showMessageStatus = true, showPageContext = true, agentAvatars = "hidden", welcomeText, suggestions, contextLabel, className, onContextCleared, ...localization }: ChatProps, ref) {
   return <Surface conversations={conversations} className={className} {...localization}><AgentWidget host={host} composerRef={ref} onContextCleared={onContextCleared}
     appName="conversations" projectId={conversations.projectId} installId={conversations.installId ?? 0}
-    instanceId={agentId} widgetSettings={{agent_avatars:agentAvatars,display_mode:"single",show_new_conversation:showNewConversation,show_page_context:showPageContext,show_tool_completion:showToolCompletion,show_tool_duration:showToolDuration,welcome_text:welcomeText,suggestions,context_label:contextLabel,composer_layout:localization.composer?.layout}}
+    instanceId={agentId} widgetSettings={{agent_avatars:agentAvatars,display_mode:"single",show_new_conversation:showNewConversation,show_page_context:showPageContext,show_tool_completion:showToolCompletion,show_tool_duration:showToolDuration,show_message_status:showMessageStatus,welcome_text:welcomeText,suggestions,context_label:contextLabel,composer_layout:localization.composer?.layout}}
   /></Surface>;
 });
-export const AgentConversations = forwardRef<ConversationComposerHandle, ChatProps>(function AgentConversations({ host, conversations, agentId, showNewConversation = true, showToolCompletion = false, showToolDuration = false, showPageContext = true, agentAvatars = "hidden", welcomeText, suggestions, contextLabel, className, onContextCleared, ...localization }: ChatProps, ref) {
+export const AgentConversations = forwardRef<ConversationComposerHandle, ChatProps>(function AgentConversations({ host, conversations, agentId, showNewConversation = true, showToolCompletion = false, showToolDuration = false, showMessageStatus = true, showPageContext = true, agentAvatars = "hidden", welcomeText, suggestions, contextLabel, className, onContextCleared, ...localization }: ChatProps, ref) {
   return <Surface conversations={conversations} className={className} {...localization}><AgentWidget host={host} composerRef={ref} onContextCleared={onContextCleared}
     appName="conversations" projectId={conversations.projectId} installId={conversations.installId ?? 0}
-    instanceId={agentId} widgetSettings={{agent_avatars:agentAvatars,display_mode:"browser",show_new_conversation:showNewConversation,show_page_context:showPageContext,show_tool_completion:showToolCompletion,show_tool_duration:showToolDuration,welcome_text:welcomeText,suggestions,context_label:contextLabel,composer_layout:localization.composer?.layout}}
+    instanceId={agentId} widgetSettings={{agent_avatars:agentAvatars,display_mode:"browser",show_new_conversation:showNewConversation,show_page_context:showPageContext,show_tool_completion:showToolCompletion,show_tool_duration:showToolDuration,show_message_status:showMessageStatus,welcome_text:welcomeText,suggestions,context_label:contextLabel,composer_layout:localization.composer?.layout}}
   /></Surface>;
 });
 /** Every agent's conversations in one surface; new conversations pick their agents. */
-export const ProjectConversations = forwardRef<ConversationComposerHandle, Omit<ChatProps, "agentId">>(function ProjectConversations({ host, conversations, showNewConversation = true, showToolCompletion = false, showToolDuration = false, showPageContext = true, agentAvatars = "threads", welcomeText, suggestions, contextLabel, className, onContextCleared, ...localization }, ref) {
+export const ProjectConversations = forwardRef<ConversationComposerHandle, Omit<ChatProps, "agentId">>(function ProjectConversations({ host, conversations, showNewConversation = true, showToolCompletion = false, showToolDuration = false, showMessageStatus = true, showPageContext = true, agentAvatars = "threads", welcomeText, suggestions, contextLabel, className, onContextCleared, ...localization }, ref) {
   return <Surface conversations={conversations} className={className} {...localization}><ProjectWidget host={host} composerRef={ref} onContextCleared={onContextCleared}
     appName="conversations" projectId={conversations.projectId} installId={conversations.installId ?? 0}
-    widgetSettings={{agent_avatars:agentAvatars,show_new_conversation:showNewConversation,show_page_context:showPageContext,show_tool_completion:showToolCompletion,show_tool_duration:showToolDuration,welcome_text:welcomeText,suggestions,context_label:contextLabel,composer_layout:localization.composer?.layout}}
+    widgetSettings={{agent_avatars:agentAvatars,show_new_conversation:showNewConversation,show_page_context:showPageContext,show_tool_completion:showToolCompletion,show_tool_duration:showToolDuration,show_message_status:showMessageStatus,welcome_text:welcomeText,suggestions,context_label:contextLabel,composer_layout:localization.composer?.layout}}
   /></Surface>;
 });
 export const ConversationThread = forwardRef<ConversationComposerHandle, ChatConfiguration & {
   host?: ConversationHost; conversations: ConversationsClient; conversation: Conversation; onChanged?: () => void;
-  showToolCompletion?: boolean; showToolDuration?: boolean; showPageContext?: boolean; agentAvatars?: AgentAvatarMode;
+  showToolCompletion?: boolean; showToolDuration?: boolean; showMessageStatus?: boolean; showPageContext?: boolean; agentAvatars?: AgentAvatarMode;
   welcomeText?: string; suggestions?: ComposerSuggestion[]; contextLabel?: string;
-}>(function ConversationThread({ host, conversations, conversation, onChanged = () => {}, showToolCompletion = false, showToolDuration = false, showPageContext = true, agentAvatars = "hidden", welcomeText, suggestions, contextLabel, onContextCleared, ...localization }, ref) {
+}>(function ConversationThread({ host, conversations, conversation, onChanged = () => {}, showToolCompletion = false, showToolDuration = false, showMessageStatus = true, showPageContext = true, agentAvatars = "hidden", welcomeText, suggestions, contextLabel, onContextCleared, ...localization }, ref) {
   if (conversation.project_id !== conversations.projectId) throw new Error("Conversation project does not match the host scope");
   return <Surface conversations={conversations} {...localization}><Thread host={host} ref={ref} key={conversation.id} conversation={conversation}
     archived={Boolean(conversation.archived_at)} onActed={onChanged} onRemoved={onChanged}
     agentAvatars={agentAvatars} showPageContext={showPageContext} welcomeText={welcomeText} suggestions={suggestions} contextLabel={contextLabel} onContextCleared={onContextCleared}
-    showToolCompletion={showToolCompletion} showToolDuration={showToolDuration}/></Surface>;
+    showToolCompletion={showToolCompletion} showToolDuration={showToolDuration} showMessageStatus={showMessageStatus}/></Surface>;
 });
 
 import { useEffect, useState } from "react";

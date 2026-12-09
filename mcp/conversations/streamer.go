@@ -44,6 +44,7 @@ type StreamFrame struct {
 	Activity        *ToolActivity       `json:"tool_activity,omitempty"`
 	ActivityHeading *ActivityHeading    `json:"activity_heading,omitempty"`
 	Worker          *ConversationWorker `json:"worker,omitempty"`
+	Receipt         *MessageReceipt     `json:"receipt,omitempty"`
 	AfterMessageID  int64               `json:"after_message_id,omitempty"`
 	Type            string              `json:"type"` // always "stream"
 	ConversationID  string              `json:"chat_id"`

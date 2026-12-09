@@ -803,7 +803,12 @@ func TestSoftBreakIsDurableIdempotentAndDoesNotStopTheAgent(t *testing.T) {
 	mountedCtx = ctx
 	conv := mkConversation(t, app, 41)
 	var streamFrames []StreamFrame
-	app.streamer.onFrame = func(frame StreamFrame) { streamFrames = append(streamFrames, frame) }
+	app.streamer.onFrame = func(frame StreamFrame) {
+		// Receipts report the soft break's delivery; they own no response.
+		if frame.Receipt == nil {
+			streamFrames = append(streamFrames, frame)
+		}
+	}
 	if err := app.store.AddAgentParticipant(conv.ID, 43); err != nil {
 		t.Fatal(err)
 	}

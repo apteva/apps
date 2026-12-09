@@ -114,8 +114,21 @@ export interface ResponseProgress {
  /** phase "waiting": the thread paced on a timer before its final reply and checks again at this time. */
  wake_at?: string;
 }
+/** One agent's progress on a person's message: sent, delivered (the platform
+ * accepted it for the agent), read (the agent's thread started on it). */
+export interface MessageReceipt {
+  message_id: number;
+  agent_id: number;
+  state: "sent" | "delivered" | "read" | "failed" | "unconfirmed";
+  sent_at: string;
+  delivered_at?: string;
+  read_at?: string;
+}
+export interface MessageReceipts { enabled: boolean; items: MessageReceipt[] }
+
 export interface StreamFrame {
  snapshot?: boolean;
+ receipt?: MessageReceipt;
  frames?: StreamFrame[];
  response_progress?: ResponseProgress;
 

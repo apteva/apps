@@ -422,6 +422,20 @@ func (s *streamer) settleTrackedEvent(agent int64, thread, raw string) {
 	s.finishResponse(chat, agent, messageID)
 }
 
+// repliedTo reports the person's message the agent's open response in the
+// conversation answers, when an agent message posted now proves the agent
+// read it: the response is not still waiting for Core's receipt. Without
+// telemetry this is how messages get read at all.
+func (s *streamer) repliedTo(chat string, agent int64) (int64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.responses[responseProgressKey(chat, agent)]
+	if p == nil || p.AfterMessageID <= 0 || p.helperReport || s.awaitingReceiptLocked(p) {
+		return 0, false
+	}
+	return p.AfterMessageID, true
+}
+
 // mainResponseChat returns the conversation whose open response main owns for
 // agent, and whether Core has received that message. Only receipt-gated
 // responses, and turns main starts by reading a report from a helper it
