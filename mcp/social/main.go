@@ -51,7 +51,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: social
 display_name: Social
-version: 0.24.18
+version: 0.24.19
 description: |
   Schedule and publish posts to your social accounts (X, Facebook,
   Instagram, LinkedIn, TikTok, YouTube, Reddit, Pinterest, Threads).
@@ -264,7 +264,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: social/v0.24.18
+    ref: social/v0.24.19
     entry: mcp/social
   port: 8080
   health_check: /health
@@ -7389,7 +7389,11 @@ func (a *App) getFacebookAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResul
 	}
 	// Followers come from the Page itself, so they are recorded even when
 	// Page Insights is unavailable.
-	out.Followers = a.getFacebookPageFollowers(ctx, connID, pageID)
+	followers, pageFound := a.getFacebookPageFollowers(ctx, connID, pageID)
+	out.Followers = followers
+	if pageFound {
+		out.Available = appendUnique(out.Available, "followers")
+	}
 	since, until := query.dates()
 	series := insightSeries{}
 	var raw json.RawMessage
@@ -7422,13 +7426,17 @@ func (a *App) getFacebookAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResul
 		out.Raw, _ = json.Marshal(map[string]any{"skipped": skipped})
 	}
 	if len(series) == 0 {
-		if out.Followers == 0 {
+		why := strings.Join(skipped, "; ")
+		if why == "" {
+			why = "Meta returned no Page Insights data; the login probably lacks the read_insights permission (reconnect after it is granted)."
+		}
+		if !pageFound {
 			out.Status = "failed"
-			out.Error = "facebook page insights unavailable: " + strings.Join(skipped, "; ")
+			out.Error = "facebook page insights unavailable: " + why
 			return out
 		}
 		out.Status = "ok"
-		out.Reason = "Facebook Page Insights unavailable; followers only. " + strings.Join(skipped, "; ")
+		out.Reason = "Facebook Page Insights unavailable; followers only. " + why
 		return out
 	}
 	out.Status = "ok"
@@ -7474,7 +7482,10 @@ func (a *App) getInstagramAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResu
 	}
 	// Account totals need only instagram_basic; record them even when
 	// insights are not permitted.
-	followers, following, mediaCount := a.getInstagramAccountTotals(ctx, connID, instagramAccountID)
+	followers, following, mediaCount, accountFound := a.getInstagramAccountTotals(ctx, connID, instagramAccountID)
+	if accountFound {
+		out.Available = appendUnique(out.Available, "followers")
+	}
 	out.Followers = followers
 	out.Following = following
 	out.TotalVideos = mediaCount
@@ -7492,7 +7503,7 @@ func (a *App) getInstagramAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResu
 		err = upstreamError(res)
 	}
 	if err != nil {
-		if out.Followers == 0 {
+		if !accountFound {
 			out.Status, out.Error = "failed", err.Error()
 			return out
 		}
@@ -7507,45 +7518,47 @@ func (a *App) getInstagramAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResu
 	return out
 }
 
-func (a *App) getFacebookPageFollowers(ctx *sdk.AppCtx, connID int64, pageID string) int64 {
+// getFacebookPageFollowers reports whether the Page was found, so a real
+// count of 0 is not mistaken for a failed lookup.
+func (a *App) getFacebookPageFollowers(ctx *sdk.AppCtx, connID int64, pageID string) (int64, bool) {
 	res, err := ctx.PlatformAPI().ExecuteIntegrationTool(connID, "list_pages", map[string]any{
 		"fields": "id,name,fan_count,followers_count",
 		"limit":  100,
 	})
 	if err != nil || res == nil || !res.Success {
-		return 0
+		return 0, false
 	}
 	var resp struct {
 		Data []map[string]any `json:"data"`
 	}
 	if json.Unmarshal(res.Data, &resp) != nil {
-		return 0
+		return 0, false
 	}
 	for _, page := range resp.Data {
 		if toString(page["id"]) != pageID {
 			continue
 		}
 		if n := insightValueToInt64(page["followers_count"]); n > 0 {
-			return n
+			return n, true
 		}
-		return insightValueToInt64(page["fan_count"])
+		return insightValueToInt64(page["fan_count"]), true
 	}
-	return 0
+	return 0, false
 }
 
-func (a *App) getInstagramAccountTotals(ctx *sdk.AppCtx, connID int64, instagramAccountID string) (int64, int64, int64) {
+func (a *App) getInstagramAccountTotals(ctx *sdk.AppCtx, connID int64, instagramAccountID string) (int64, int64, int64, bool) {
 	res, err := ctx.PlatformAPI().ExecuteIntegrationTool(connID, "list_pages", map[string]any{
 		"fields": "id,name,instagram_business_account{id,username,followers_count,follows_count,media_count}",
 		"limit":  100,
 	})
 	if err != nil || res == nil || !res.Success {
-		return 0, 0, 0
+		return 0, 0, 0, false
 	}
 	var resp struct {
 		Data []map[string]any `json:"data"`
 	}
 	if json.Unmarshal(res.Data, &resp) != nil {
-		return 0, 0, 0
+		return 0, 0, 0, false
 	}
 	for _, page := range resp.Data {
 		ig, _ := page["instagram_business_account"].(map[string]any)
@@ -7554,9 +7567,9 @@ func (a *App) getInstagramAccountTotals(ctx *sdk.AppCtx, connID int64, instagram
 		}
 		return insightValueToInt64(ig["followers_count"]),
 			insightValueToInt64(ig["follows_count"]),
-			insightValueToInt64(ig["media_count"])
+			insightValueToInt64(ig["media_count"]), true
 	}
-	return 0, 0, 0
+	return 0, 0, 0, false
 }
 
 func (a *App) getTikTokAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResult, connID int64) accountMetricsResult {
