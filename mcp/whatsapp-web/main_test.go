@@ -59,7 +59,7 @@ func countMessages(t *testing.T, ctx *sdk.AppCtx) int {
 
 func TestManifestIsProjectScoped(t *testing.T) {
 	m := (&App{}).Manifest()
-	if m.Version != "0.4.0" {
+	if m.Version != "0.4.1" {
 		t.Fatalf("version=%q", m.Version)
 	}
 	if len(m.Scopes) != 1 || m.Scopes[0] != "project" {
@@ -588,5 +588,77 @@ func TestThreadIDFor(t *testing.T) {
 		if got := threadIDFor(in); got != want {
 			t.Errorf("threadIDFor(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestNamesAndMentionsResolvedFromContacts(t *testing.T) {
+	app, ctx, rec := newTestApp(t)
+	own := types.NewJID("34648257793", types.DefaultUserServer)
+	client := newSavedClient(t, own)
+	client.Store.LID = types.NewJID("49160464122020", types.HiddenUserServer)
+	client.Store.PushName = "Marco"
+	app.client = client
+	bg := context.Background()
+	lorenzo := types.NewJID("33615100517", types.DefaultUserServer)
+	if _, _, err := client.Store.Contacts.PutPushName(bg, lorenzo, "Lorenzo"); err != nil {
+		t.Fatal(err)
+	}
+	thibautLID := types.NewJID("11122233344455", types.HiddenUserServer)
+	thibautPN := types.NewJID("33700000002", types.DefaultUserServer)
+	if err := client.Store.LIDs.PutLIDMapping(bg, thibautLID, thibautPN); err != nil {
+		t.Fatal(err)
+	}
+	strangerLID := types.NewJID("99988877766655", types.HiddenUserServer)
+	strangerPN := types.NewJID("447700900999", types.DefaultUserServer)
+	if err := client.Store.LIDs.PutLIDMapping(bg, strangerLID, strangerPN); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Store.Contacts.PutContactName(bg, thibautPN, "Thibaut", "Thibaut Leroy"); err != nil {
+		t.Fatal(err)
+	}
+
+	group := types.NewJID("120363425085980570", types.GroupServer)
+	app.setGroupName(group, "Agents IA")
+	// History-style rows: no sender name stored.
+	now := time.Now().UTC()
+	_, err := ctx.AppDB().Exec(
+		`INSERT INTO messages (project_id, direction, from_addr, to_addr, chat_jid, chat_type, thread_id, message_id, body_text, mentions_me, occurred_at) VALUES
+		 ('project-1', 'in', '+33615100517', ?, ?, 'group', ?, 'old', '@49160464122020 old ping', 1, ?),
+		 ('project-1', 'in', '+33615100517', ?, ?, 'group', ?, 'new', '@49160464122020 @11122233344455 @99988877766655 @123456789012 mail a@123456789 ok', 1, ?)`,
+		group.String(), group.String(), group.String(), now.Add(-30*24*time.Hour).Format(time.RFC3339),
+		group.String(), group.String(), group.String(), now.Add(-time.Hour).Format(time.RFC3339),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := app.recentMessages(messageFilter{Chat: group.String()})
+	if len(msgs) != 2 {
+		t.Fatalf("got %d", len(msgs))
+	}
+	if msgs[0].SenderName != "Lorenzo" {
+		t.Fatalf("sender name = %q, want Lorenzo from the contact store", msgs[0].SenderName)
+	}
+	want := "@Marco @Thibaut Leroy @+447700900999 @123456789012 mail a@123456789 ok"
+	if msgs[0].BodyText != want {
+		t.Fatalf("body = %q\nwant  %q", msgs[0].BodyText, want)
+	}
+	chats := app.listChats(chatFilter{})
+	if len(chats) != 1 || chats[0].Mentions != 1 || chats[0].LastSender != "Lorenzo" || !strings.HasPrefix(chats[0].LastBody, "@Marco ") {
+		t.Fatalf("chat = %+v (mentions should count only the last 7 days)", chats)
+	}
+
+	// Live group message: event carries resolved names too.
+	evt := groupMessage(group, lorenzo, types.EmptyJID, "live1", "@49160464122020 check this", "49160464122020@lid")
+	evt.Info.PushName = ""
+	app.handleWAEvent(client, evt)
+	evts := rec.EventsByTopic("group_message.received")
+	if len(evts) != 1 {
+		t.Fatalf("events = %d", len(evts))
+	}
+	data, _ := json.Marshal(evts[0].Data)
+	var got map[string]any
+	_ = json.Unmarshal(data, &got)
+	if got["body_text"] != "@Marco check this" || got["sender_name"] != "Lorenzo" || got["mentions_me"] != true {
+		t.Fatalf("event = %v", got)
 	}
 }

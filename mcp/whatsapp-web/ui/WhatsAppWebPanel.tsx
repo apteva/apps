@@ -33,7 +33,7 @@ interface Chat {
   last_sender?: string;
   last_at: string;
   messages: number;
-  mentions?: number;
+  mentions?: number; // mentions of the account in the last 7 days
 }
 
 interface MessageRow {
@@ -296,7 +296,11 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 text-xs">
                       <span className="font-medium truncate">{c.name}</span>
-                      {c.mentions ? <span className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 text-accent">@{c.mentions}</span> : null}
+                      {c.mentions ? (
+                        <span className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 text-accent" title={`You were mentioned ${c.mentions} time${c.mentions === 1 ? "" : "s"} in the last 7 days`}>
+                          @you{c.mentions > 1 ? ` ×${c.mentions}` : ""}
+                        </span>
+                      ) : null}
                       <span className="ml-auto shrink-0 text-text-dim">{shortTime(c.last_at)}</span>
                     </div>
                     <div className="mt-0.5 text-xs text-text-muted truncate">

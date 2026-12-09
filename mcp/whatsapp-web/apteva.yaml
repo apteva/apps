@@ -2,11 +2,16 @@ schema: apteva-app/v1
 
 name: whatsapp-web
 display_name: WhatsApp Web
-version: 0.4.0
+version: 0.4.1
 description: |
   WhatsApp linked-device provider for WhatsApp and WhatsApp Business app
   accounts. Uses WhatsApp Web multi-device pairing, not the official
-  WhatsApp Business Platform API. v0.4.0 imports the chat history the
+  WhatsApp Business Platform API. v0.4.1 shows names instead of
+  numbers: senders and @mentions (including mentions by WhatsApp's
+  internal LID) resolve from the synced contacts, in the panel, the
+  tools and events; the chat list counts only mentions of you from
+  the last 7 days.
+  v0.4.0 imports the chat history the
   phone sends after linking (without firing message events), groups
   messages into conversations (one thread per contact or group),
   names chats from the synced address book, adds whatsapp_web_chats,
@@ -24,8 +29,8 @@ description: |
   receipt status from moving backwards, and is project-scoped (one
   linked device per install).
 author: Apteva
-homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.4.0/mcp/whatsapp-web
-icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.4.0/mcp/whatsapp-web/ui/icon.svg
+homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.4.1/mcp/whatsapp-web
+icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.4.1/mcp/whatsapp-web/ui/icon.svg
 tags: [whatsapp, messaging, whatsapp-web]
 
 scopes: [project]
@@ -73,6 +78,7 @@ provides:
         to: string
         body_text: string
         message_id: string
+        sender_name: string
     - name: group_message.received
       description: A message was posted in a WhatsApp group the linked account is in.
       payload:
@@ -96,7 +102,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: whatsapp-web/v0.4.0
+    ref: whatsapp-web/v0.4.1
     entry: mcp/whatsapp-web
   port: 8080
   health_check: /health
