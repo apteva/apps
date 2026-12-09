@@ -1,9 +1,9 @@
 module github.com/apteva/apps/mcp/whatsapp-web
 
-go 1.25.0
+go 1.25.1
 
 require (
-	github.com/apteva/app-sdk v0.31.0
+	github.com/apteva/app-sdk v0.128.0
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	go.mau.fi/whatsmeow v0.0.0-20260604205742-c6a4b703e48f
 	google.golang.org/protobuf v1.36.11
