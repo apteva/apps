@@ -81,7 +81,7 @@ func dbCreateContext(db *sql.DB, in contextCreateInput) (*ComputerContext, error
 		boolInt(in.AutoCreated), in.MetadataJSON, now, now, encodeJSON(in.Target), in.ProjectID,
 	)
 	if err != nil {
-		return nil, err
+		return nil, contextWriteError(err, in.Backend, in.Name)
 	}
 	return dbGetContext(db, in.ID)
 }
@@ -95,9 +95,11 @@ func dbGetContext(db *sql.DB, id string) (*ComputerContext, error) {
 	return c, err
 }
 
-func dbGetContextByName(db *sql.DB, backend, name string) (*ComputerContext, error) {
-	row := db.QueryRow(`SELECT `+contextCols+` FROM computer_contexts WHERE backend = ? AND name = ?`,
-		normalizeBackend(backend), strings.TrimSpace(name))
+// Name lookups and lists are scoped to one project in SQL: names are unique
+// per project, so an install-wide lookup could return another project's row.
+func dbGetContextByName(db *sql.DB, projectID, backend, name string) (*ComputerContext, error) {
+	row := db.QueryRow(`SELECT `+contextCols+` FROM computer_contexts WHERE project_id = ? AND backend = ? AND name = ?`,
+		projectID, normalizeBackend(backend), strings.TrimSpace(name))
 	c, err := scanComputerContext(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errContextNotFound
@@ -105,9 +107,9 @@ func dbGetContextByName(db *sql.DB, backend, name string) (*ComputerContext, err
 	return c, err
 }
 
-func dbGetContextsByName(db *sql.DB, name string) ([]*ComputerContext, error) {
-	rows, err := db.Query(`SELECT `+contextCols+` FROM computer_contexts WHERE name = ? ORDER BY updated_at DESC`,
-		strings.TrimSpace(name))
+func dbGetContextsByName(db *sql.DB, projectID, name string) ([]*ComputerContext, error) {
+	rows, err := db.Query(`SELECT `+contextCols+` FROM computer_contexts WHERE project_id = ? AND name = ? ORDER BY updated_at DESC`,
+		projectID, strings.TrimSpace(name))
 	if err != nil {
 		return nil, err
 	}
@@ -133,9 +135,9 @@ func dbGetContextByProviderID(db *sql.DB, backend, providerID string) (*Computer
 	return c, err
 }
 
-func dbListContexts(db *sql.DB, backend string) ([]*ComputerContext, error) {
-	q := `SELECT ` + contextCols + ` FROM computer_contexts WHERE 1=1`
-	args := []any{}
+func dbListContexts(db *sql.DB, projectID, backend string) ([]*ComputerContext, error) {
+	q := `SELECT ` + contextCols + ` FROM computer_contexts WHERE project_id = ?`
+	args := []any{projectID}
 	if backend != "" {
 		q += ` AND backend = ?`
 		args = append(args, normalizeBackend(backend))
@@ -178,7 +180,8 @@ func dbUpdateContext(db *sql.DB, id string, fields map[string]any) (*ComputerCon
 		args = append(args, nowUTC(), id)
 		_, err := db.Exec(`UPDATE computer_contexts SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
 		if err != nil {
-			return nil, err
+			name, _ := fields["name"].(string)
+			return nil, contextWriteError(err, "", name)
 		}
 	}
 	return dbGetContext(db, id)
@@ -202,6 +205,28 @@ func dbTouchContext(db *sql.DB, id string) {
 	}
 	_, _ = db.Exec(`UPDATE computer_contexts SET last_used_at = ?, updated_at = ? WHERE id = ?`,
 		nowUTC(), nowUTC(), id)
+}
+
+var (
+	errContextNameTaken     = errors.New("context_name_taken: a saved context with this backend and name already exists in this project; pick another name or reuse it by context_id")
+	errProviderContextTaken = errors.New("provider_context_in_use: this provider context id is already linked to a saved context; reopen that context or use a new provider context")
+)
+
+// contextWriteError turns unique-index failures into errors that never
+// describe the conflicting row: the provider-id index is install-wide, so
+// the other row may belong to another project.
+func contextWriteError(err error, backend, name string) error {
+	msg := err.Error()
+	if !strings.Contains(msg, "UNIQUE constraint failed") {
+		return err
+	}
+	if strings.Contains(msg, "provider_context_id") {
+		return errProviderContextTaken
+	}
+	if strings.Contains(msg, ".name") {
+		return errContextNameTaken
+	}
+	return err
 }
 
 func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }

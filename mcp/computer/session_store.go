@@ -141,14 +141,19 @@ func dbListSessions(db *sql.DB, limit int) ([]*ComputerSession, error) {
 }
 
 func dbListSessionsPage(db *sql.DB, limit, offset int) ([]*ComputerSession, error) {
-	return dbListSessionsPageFiltered(db, limit, offset, false)
+	return dbListSessionsPageFiltered(db, limit, offset, false, nil)
 }
 
-func dbListEndedSessionsPage(db *sql.DB, limit, offset int) ([]*ComputerSession, error) {
-	return dbListSessionsPageFiltered(db, limit, offset, true)
+// Project pages filter in SQL so LIMIT/OFFSET count only the caller's rows.
+func dbListProjectSessionsPage(db *sql.DB, projectID string, limit, offset int) ([]*ComputerSession, error) {
+	return dbListSessionsPageFiltered(db, limit, offset, false, &projectID)
 }
 
-func dbListSessionsPageFiltered(db *sql.DB, limit, offset int, endedOnly bool) ([]*ComputerSession, error) {
+func dbListProjectEndedSessionsPage(db *sql.DB, projectID string, limit, offset int) ([]*ComputerSession, error) {
+	return dbListSessionsPageFiltered(db, limit, offset, true, &projectID)
+}
+
+func dbListSessionsPageFiltered(db *sql.DB, limit, offset int, endedOnly bool, projectID *string) ([]*ComputerSession, error) {
 	if offset < 0 {
 		return nil, errors.New("history offset must not be negative")
 	}
@@ -162,10 +167,20 @@ func dbListSessionsPageFiltered(db *sql.DB, limit, offset int, endedOnly bool) (
 	if limit <= 0 || limit > maxLimit {
 		limit = 100
 	}
-	where := ""
+	conds := []string{}
+	args := []any{}
 	if endedOnly {
-		where = "WHERE status <> 'active'"
+		conds = append(conds, "status <> 'active'")
 	}
+	if projectID != nil {
+		conds = append(conds, "project_id = ?")
+		args = append(args, *projectID)
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = "WHERE " + strings.Join(conds, " AND ")
+	}
+	args = append(args, limit, offset)
 	rows, err := db.Query(`
 		SELECT id, backend, backend_session_id, app_context_id, context_name,
 		       initial_url, current_url, width, height, status, close_reason,
@@ -176,7 +191,7 @@ func dbListSessionsPageFiltered(db *sql.DB, limit, offset int, endedOnly bool) (
 		FROM computer_sessions
 		`+where+`
 		ORDER BY opened_at DESC, id DESC
-		LIMIT ? OFFSET ?`, limit, offset)
+		LIMIT ? OFFSET ?`, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -424,7 +424,7 @@ func putRecordingHistory(t *testing.T, ctx *sdk.AppCtx, id, backend string, clos
 	row := &ComputerSession{
 		ID: id, Backend: backend, BackendSessionID: providerID,
 		Status: "closed", CloseReason: "explicit_close", RecordingStatus: recordingStatus,
-		OpenedAt: openedAt, ClosedAt: &closed, UpdatedAt: closed,
+		OpenedAt: openedAt, ClosedAt: &closed, UpdatedAt: closed, ProjectID: ctx.CurrentProject(),
 	}
 	if err := dbPutSession(ctx.AppDB(), row); err != nil {
 		t.Fatalf("put recording history: %v", err)
