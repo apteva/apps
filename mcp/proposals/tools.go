@@ -48,9 +48,12 @@ type operation struct {
 }
 
 var (
-	idSchema      = map[string]any{"type": "integer", "minimum": 1}
-	textSchema    = map[string]any{"type": "string"}
-	contentSchema = objectSchema(map[string]any{
+	idSchema   = map[string]any{"type": "integer", "minimum": 1}
+	textSchema = map[string]any{"type": "string"}
+	// openRevisionSchema is an optional revision for sharing tools; omitted,
+	// the proposal's published revision is used.
+	openRevisionSchema = map[string]any{"type": "integer", "minimum": 1, "description": "Optional. Defaults to the proposal's published revision."}
+	contentSchema      = objectSchema(map[string]any{
 		"title": textSchema, "sender": textSchema, "client_name": textSchema, "client_email": textSchema,
 		"overview": textSchema, "terms": textSchema, "currency": textSchema, "validity_days": idSchema,
 		"language":       map[string]any{"type": "string", "enum": []string{"en", "fr"}, "default": "en", "description": "Client-facing language. Translate the proposal content separately; this sets interface labels, dates, and number formatting."},
@@ -95,10 +98,10 @@ var operations = append([]operation{
 		properties: map[string]any{"revision_id": idSchema, "version": idSchema}, required: []string{"revision_id", "version"}},
 	{name: "withdraw", description: "Close an open revision to client responses.", permission: "publish", record: true,
 		properties: map[string]any{"revision_id": idSchema}, required: []string{"revision_id"}},
-	{name: "link_create", description: "Return a private client URL. Rotate only to revoke the previous link.", permission: "share", record: true,
-		properties: map[string]any{"revision_id": idSchema, "rotate": map[string]any{"type": "boolean"}}, required: []string{"revision_id"}},
-	{name: "send", description: "REAL EXTERNAL SEND: email the published proposal to its saved recipient. Omit reminder_key for the invitation. Use a distinct stable key for each intentional reminder.", permission: "share", record: true,
-		properties: map[string]any{"revision_id": idSchema, "reminder_key": textSchema}, required: []string{"revision_id"}},
+	{name: "link_create", description: "Return a private client URL for the proposal's published revision. revision_id is optional and defaults to the published one. Rotate only to revoke the previous link.", permission: "share", record: true,
+		properties: map[string]any{"revision_id": openRevisionSchema, "rotate": map[string]any{"type": "boolean"}}},
+	{name: "send", description: "REAL EXTERNAL SEND: email the published proposal to its saved recipient. revision_id is optional and defaults to the published one. Omit reminder_key for the invitation. Use a distinct stable key for each intentional reminder.", permission: "share", record: true,
+		properties: map[string]any{"revision_id": openRevisionSchema, "reminder_key": textSchema}},
 	{name: "crm_lookup", description: "Read CRM opportunity title, client details, and currency for populating a draft.", permission: "edit", readOnly: true,
 		properties: map[string]any{"opportunity_id": idSchema}, required: []string{"opportunity_id"}},
 	{name: "crm_sync", description: "Explicitly write the accepted total and currency to the linked CRM opportunity.", permission: "sync_crm", record: true},
@@ -181,6 +184,12 @@ func (a *App) execute(ctx context.Context, op operation, in input) (any, error) 
 	}
 	s := a.store
 	switch op.name {
+	case "update_draft", "publish", "withdraw", "preview":
+		if in.RevisionID <= 0 {
+			return nil, invalid(fmt.Sprintf("revision_id is required for %s; read proposal %d with proposals_get for its revision IDs", op.name, in.ProposalID))
+		}
+	}
+	switch op.name {
 	case "list":
 		limit := in.Limit
 		if limit < 1 || limit > 100 {
@@ -254,6 +263,7 @@ func (a *App) execute(ctx context.Context, op operation, in input) (any, error) 
 				return map[string]any{"selection": choices, "total_minor": total, "currency": r.Content.Currency}, nil
 			}
 		}
+		return nil, s.revisionMissing(ctx, s.db, a.project, in.ProposalID, in.RevisionID)
 	}
 	return a.executeBacklog(ctx, op, in)
 }
