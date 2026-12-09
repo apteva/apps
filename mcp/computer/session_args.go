@@ -42,7 +42,7 @@ var browserSessionSupportedArguments = map[string]struct{}{
 	"url": {}, "context_id": {}, "context_name": {}, "provider_context_id": {},
 	"auto_create_context": {}, "persist": {}, "timeout": {}, "proxy_mode": {},
 	"proxy_profile": {}, "proxy_country": {}, "proxy_sticky": {}, "environment": {},
-	"environment_override": {}, "viewport": {}, "extraction_only": {}, "diagnostics": {},
+	"environment_override": {}, "viewport": {}, "extraction_only": {}, "diagnostics": {}, "wait_seconds": {},
 
 	// Accepted compatibility aliases are intentionally not advertised in the
 	// public schema, but remain supported for existing programmatic clients.
@@ -132,6 +132,10 @@ func normalizeBrowserSessionArgsWithDiagnostics(args map[string]any) (map[string
 	if _, ok := out["timeout"]; ok && intArg(out, "timeout") <= 0 {
 		delete(out, "timeout")
 		diagnostics.ignore("timeout")
+	}
+	if _, ok := out["wait_seconds"]; ok && intArg(out, "wait_seconds") == 0 {
+		delete(out, "wait_seconds")
+		diagnostics.ignore("wait_seconds")
 	}
 	if value, ok := out["auto_create_context"].(bool); ok && !value {
 		delete(out, "auto_create_context")
@@ -282,7 +286,7 @@ func filterBrowserSessionArgumentsForAction(args map[string]any, diagnostics *se
 	}
 	for _, key := range []string{
 		"target", "device_id", "backend", "presentation_mode", "url", "context_id", "context_name", "provider_context_id", "provider_context",
-		"auto_create_context", "persist", "timeout", "proxy", "proxy_mode", "proxy_profile", "proxy_country", "proxy_sticky",
+		"auto_create_context", "persist", "timeout", "wait_seconds", "proxy", "proxy_mode", "proxy_profile", "proxy_country", "proxy_sticky",
 		"environment", "environment_override", "viewport", "user_agent", "backend_session_id", "provider_session_id", "region", "backend_url", "initial_url", "proxy_url",
 		"solve_captchas", "use_proxy", "block_ads", "solve_captcha", "proxy_enabled", "browser_project_id",
 	} {

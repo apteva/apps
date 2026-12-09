@@ -89,7 +89,11 @@ seconds (30..3600, default 900), not the cloud browser wall-clock limit.
 Computer retries only explicit runner-preparation responses for a bounded startup
 window. A result with success=false and error_code=mobile_starting has no session
 handle; retry open after retry_after_ms. needs_user_action means an operator must
-complete the reported phone authorization or setup step before retrying. The
+complete the reported phone authorization or setup step before retrying.
+error_code=mobile_device_busy means another session holds the phone; no session
+was opened and retrying is safe. Retry after retry_after_ms, or open with
+wait_seconds (up to 300) to have Computer wait for the phone. If your own earlier
+Computer session may still hold it, close that session instead of waiting. The
 Enable UI Automation switch and the separate per-session XCTest passcode prompt
 are distinct. Never request or enter the device passcode for the operator.
 Transport failures and input actions are never automatically replayed.

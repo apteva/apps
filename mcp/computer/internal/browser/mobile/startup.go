@@ -3,12 +3,36 @@ package mobile
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 )
 
 const defaultStartupWindow = 18 * time.Second
 const defaultStartupRetryDelay = time.Second
+
+// MaxOpenWaitSeconds caps how long an open may wait for a busy phone.
+const MaxOpenWaitSeconds = 300
+
+// DeviceBusyCode is returned when another session holds the phone.
+const DeviceBusyCode = "mobile_device_busy"
+
+const defaultBusyRetryDelay = 3 * time.Second
+const busyRetryAfterMS = 5000
+
+// busyMarkers match Mobile's refusals when another session holds the phone.
+// Mobile's error code does not survive the app-to-app MCP call, so the
+// messages are matched; "device_busy" also covers a code-prefixed message.
+// Each of these refusals happens before Mobile records a session, so
+// retrying the open cannot leave a stray lease on the phone.
+var busyMarkers = []string{
+	"device_busy",
+	"device already has an exclusive session",
+	"device already has a reserved lease",
+	"another mobile process has reserved this device",
+	"all matching devices are busy",
+}
 
 // StartupError separates safe-to-retry preparation from a phone or Xcode
 // authorization gate. It is only used while opening a lease, never for input.
@@ -21,6 +45,8 @@ type StartupError struct {
 	Message            string
 	NextStep           string
 	Cause              error
+	// WaitedSeconds is how long the open waited for a busy phone.
+	WaitedSeconds int
 }
 
 func (e *StartupError) Error() string { return e.Message }
@@ -31,6 +57,11 @@ func classifyStartup(err error) *StartupError {
 		return nil
 	}
 	message := strings.ToLower(err.Error())
+	for _, marker := range busyMarkers {
+		if strings.Contains(message, marker) {
+			return &StartupError{Code: DeviceBusyCode, Status: "busy", Retryable: true, RetryAfterMS: busyRetryAfterMS, Message: "The phone is in use by another session; no Computer session has been opened.", NextStep: fmt.Sprintf("Retry browser_session(action=open) after retry_after_ms, or pass wait_seconds (up to %d) so Computer waits for the phone to free up.", MaxOpenWaitSeconds), Cause: err}
+		}
+	}
 	switch {
 	case strings.Contains(message, "timed out while enabling automation mode"), strings.Contains(message, "enter iphone passcode"), strings.Contains(message, "passcode for xctest"), strings.Contains(message, "unlock the device"), strings.Contains(message, "unlock the iphone"):
 		return &StartupError{Code: "mobile_authorization_required", Status: "needs_user_action", UserActionRequired: true, Message: "Mobile needs authorization on the iPhone before Computer can open a session.", NextStep: "Keep the iPhone unlocked and complete any XCTest / Enable UI Automation passcode prompt directly on the phone, then retry browser_session(action=open).", Cause: err}
@@ -44,26 +75,31 @@ func classifyStartup(err error) *StartupError {
 	return nil
 }
 
-// openLease only retries the explicit preparation response. A transport error
-// can mean a lease was created with a lost reply; never replay that request.
-func (c *Computer) openLease(args map[string]any, out any) error {
-	window, delay := c.startupWindow, c.startupRetryDelay
+// openLease only retries explicit refusals: preparation within the startup
+// window, and a busy phone within the caller's wait. A transport error can
+// mean a lease was created with a lost reply; never replay that request.
+// The windows only decide whether to start another attempt, so an attempt
+// in flight is never cut off by them.
+func (c *Computer) openLease(args map[string]any, out any, wait time.Duration) error {
+	window, delay, busyDelay := c.startupWindow, c.startupRetryDelay, c.busyRetryDelay
 	if window <= 0 {
 		window = defaultStartupWindow
 	}
 	if delay <= 0 {
 		delay = defaultStartupRetryDelay
 	}
-	parent := c.ctx()
-	ctx, cancel := context.WithTimeout(parent, window)
-	defer cancel()
+	if busyDelay <= 0 {
+		busyDelay = defaultBusyRetryDelay
+	}
+	ctx := c.ctx()
+	start := time.Now()
 	for {
 		err := c.invoke(ctx, "mobile_session", args, out)
 		if err == nil {
 			return nil
 		}
-		if parent.Err() != nil {
-			return parent.Err()
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		failure := classifyStartup(err)
 		if failure == nil {
@@ -72,22 +108,31 @@ func (c *Computer) openLease(args map[string]any, out any) error {
 		if !failure.Retryable {
 			return failure
 		}
-		timer := time.NewTimer(delay)
+		next, limit, elapsed := delay, window, time.Since(start)
+		if failure.Code == DeviceBusyCode {
+			if wait <= 0 {
+				return failure
+			}
+			// Jitter keeps callers waiting on the same phone out of lockstep.
+			next, limit = busyDelay+rand.N(busyDelay/2+1), wait
+			// Make one last attempt right at the end of the wait.
+			if remaining := wait - elapsed; remaining > 0 && next > remaining {
+				next = remaining
+			}
+		}
+		if elapsed+next > limit {
+			if failure.Code == DeviceBusyCode {
+				failure.WaitedSeconds = int(elapsed.Round(time.Second) / time.Second)
+				failure.Message = fmt.Sprintf("The phone stayed in use by another session for %d s; no Computer session has been opened.", failure.WaitedSeconds)
+			}
+			return failure
+		}
+		timer := time.NewTimer(next)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			if parent.Err() != nil {
-				return parent.Err()
-			}
-			return failure
+			return ctx.Err()
 		case <-timer.C:
-			// Avoid dispatching another open after the known-safe preparation window.
-			if ctx.Err() != nil {
-				if parent.Err() != nil {
-					return parent.Err()
-				}
-				return failure
-			}
 		}
 	}
 }

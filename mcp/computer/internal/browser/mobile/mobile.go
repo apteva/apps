@@ -42,6 +42,7 @@ type Computer struct {
 	ttl               int
 	startupWindow     time.Duration
 	startupRetryDelay time.Duration
+	busyRetryDelay    time.Duration
 	closed            bool
 }
 
@@ -77,6 +78,9 @@ func (c *Computer) OpenSession(opts api.OpenOptions) error {
 	if c.ttl < 30 || c.ttl > 3600 {
 		return errors.New("mobile: timeout must be between 30 and 3600 seconds")
 	}
+	if opts.WaitSeconds < 0 || opts.WaitSeconds > MaxOpenWaitSeconds {
+		return fmt.Errorf("mobile: wait_seconds must be between 0 and %d", MaxOpenWaitSeconds)
+	}
 	args := map[string]any{"action": "open", "ttl_seconds": c.ttl, "mode": "screen"}
 	if c.target.DeviceID != "" {
 		args["device_id"] = c.target.DeviceID
@@ -93,7 +97,7 @@ func (c *Computer) OpenSession(opts api.OpenOptions) error {
 	var result struct {
 		Session lease `json:"session"`
 	}
-	if err := c.openLease(args, &result); err != nil {
+	if err := c.openLease(args, &result, time.Duration(opts.WaitSeconds)*time.Second); err != nil {
 		return err
 	}
 	c.lease = result.Session
