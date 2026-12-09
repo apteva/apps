@@ -34,6 +34,10 @@ func (a *App) handlePasswordResetRequest(w http.ResponseWriter, r *http.Request)
 		httpErr(w, 503, "recovery unavailable")
 		return
 	}
+	// Deliver now instead of on the next one-minute worker tick. The signal
+	// is sent whether or not a job was queued, so known and unknown
+	// addresses behave the same, and it never blocks the reply.
+	a.recovery.wake()
 	// Always return the same response so this endpoint cannot enumerate users.
 	httpStatus(w, http.StatusAccepted, map[string]any{"ok": true})
 }
@@ -125,6 +129,10 @@ func (a *App) handleEmailVerificationResend(w http.ResponseWriter, r *http.Reque
 		httpErr(w, 503, "recovery unavailable")
 		return
 	}
+	// Deliver now instead of on the next one-minute worker tick. The signal
+	// is sent whether or not a job was queued, so known and unknown
+	// addresses behave the same, and it never blocks the reply.
+	a.recovery.wake()
 	httpStatus(w, http.StatusAccepted, map[string]any{"ok": true})
 }
 

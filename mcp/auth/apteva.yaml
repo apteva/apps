@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: auth
 display_name: Auth
-version: 0.16.0
+version: 0.16.1
 description: |
   Organization-scoped first-party authentication with EdDSA access tokens,
   atomic refresh rotation, revocation, email verification and password reset,
@@ -19,6 +19,8 @@ description: |
   is restored from a snapshot.
   v0.16.0 lets each organization send verification and password-reset email
   from its own address (policy_overrides from_email and from_name).
+  v0.16.1 sends verification-resend and password-reset email right away
+  instead of on the next one-minute delivery run.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/auth
 icon: /ui/icon.svg
@@ -173,7 +175,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: auth/v0.16.0
+    ref: auth/v0.16.1
     entry: mcp/auth
   port: 8080
   health_check: /health
