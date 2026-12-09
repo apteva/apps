@@ -51,7 +51,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: social
 display_name: Social
-version: 0.24.17
+version: 0.24.18
 description: |
   Schedule and publish posts to your social accounts (X, Facebook,
   Instagram, LinkedIn, TikTok, YouTube, Reddit, Pinterest, Threads).
@@ -264,7 +264,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: social/v0.24.17
+    ref: social/v0.24.18
     entry: mcp/social
   port: 8080
   health_check: /health
@@ -6967,6 +6967,9 @@ type accountMetricsResult struct {
 	PostRows        []analyticsPostRow         `json:"post_rows,omitempty"`
 	Comparison      *analyticsPeriodComparison `json:"period_comparison,omitempty"`
 	VideoViews      int64                      `json:"video_views"`
+	// Lifetime holds running totals across all public posts (TikTok),
+	// for providers that report no per-day account numbers.
+	Lifetime        map[string]int64           `json:"lifetime,omitempty"`
 	PinClicks       int64                      `json:"pin_clicks"`
 	OutboundClicks  int64                      `json:"outbound_clicks"`
 	Available       []string                   `json:"available"`
@@ -7586,6 +7589,11 @@ func (a *App) getTikTokAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResult,
 	out.TotalLikes = u.LikesCount
 	out.TotalVideos = u.VideoCount
 	out.Raw = sanitizeRawJSON(res.Data)
+	if totals, err := tiktokVideoTotals(ctx, connID); err != nil {
+		out.Reason = "TikTok video totals unavailable: " + err.Error()
+	} else {
+		out.Lifetime = totals
+	}
 	return out
 }
 
@@ -8200,6 +8208,9 @@ func (a *App) persistAccountMetrics(ctx *sdk.AppCtx, pid string, res accountMetr
 				}
 			}
 		}
+	}
+	if err := persistLifetimeDeltas(tx, pid, profileID, res, pointScope, now); err != nil {
+		return err
 	}
 	res.UpdatedAt = now
 	res.ProfileID = profileID
