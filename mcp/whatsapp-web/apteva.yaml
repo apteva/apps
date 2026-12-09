@@ -2,17 +2,23 @@ schema: apteva-app/v1
 
 name: whatsapp-web
 display_name: WhatsApp Web
-version: 0.1.0
+version: 0.2.0
 description: |
   WhatsApp linked-device provider for WhatsApp and WhatsApp Business app
   accounts. Uses WhatsApp Web multi-device pairing, not the official
-  WhatsApp Business Platform API.
+  WhatsApp Business Platform API. v0.2.0 updates the WhatsApp client
+  library (WhatsApp rejected the old one as outdated), fixes panel pairing (the
+  connection no longer ends with the HTTP request, the QR refreshes),
+  resolves phone numbers for LID contacts, stores only one-to-one
+  messages, checks recipients are on WhatsApp before sending, keeps
+  receipt status from moving backwards, and is project-scoped (one
+  linked device per install).
 author: Apteva
-homepage: https://github.com/apteva/apps/tree/main/mcp/whatsapp-web
-icon: https://raw.githubusercontent.com/apteva/apps/main/mcp/whatsapp-web/icon.svg
+homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.2.0/mcp/whatsapp-web
+icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.2.0/mcp/whatsapp-web/icon.svg
 tags: [whatsapp, messaging, whatsapp-web]
 
-scopes: [project, global]
+scopes: [project]
 min_apteva_version: "0.10.0"
 
 requires:
@@ -25,13 +31,13 @@ provides:
   http_routes:
     - prefix: /
   mcp_tools:
-    - { name: whatsapp_web_connect,        description: "Start WhatsApp Web linked-device pairing. Returns status; scan the QR from the panel or /qr.png." }
+    - { name: whatsapp_web_connect,        description: "Start WhatsApp Web linked-device pairing. Returns status; scan the QR from the WhatsApp Web panel." }
     - { name: whatsapp_web_status,         description: "Read connection, QR, and sender status." }
-    - { name: whatsapp_web_disconnect,     description: "Disconnect the current WhatsApp Web socket without deleting pairing state." }
+    - { name: whatsapp_web_disconnect,     description: "Disconnect the WhatsApp Web socket (or cancel pairing) without deleting pairing state." }
     - { name: whatsapp_web_logout,         description: "Log out/unpair the linked WhatsApp device and remove local session state." }
-    - { name: whatsapp_web_messages,       description: "List recent locally-observed WhatsApp Web messages. Args: limit?." }
+    - { name: whatsapp_web_messages,       description: "List recent locally-observed one-to-one WhatsApp messages. Args: limit?." }
     - { name: list_whatsapp_senders,       description: "Provider-compatible sender list for Messaging. Returns the linked WhatsApp account when paired." }
-    - { name: send_whatsapp,               description: "Provider-compatible WhatsApp send. Args: To, Body, From?." }
+    - { name: send_whatsapp,               description: "Provider-compatible WhatsApp text send. Args: To (international format), Body, From?. Fails if the number is not on WhatsApp." }
   ui_panels:
     - slot: project.page
       label: WhatsApp Web
@@ -67,7 +73,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: whatsapp-web/v0.2.0
     entry: mcp/whatsapp-web
   port: 8080
   health_check: /health
