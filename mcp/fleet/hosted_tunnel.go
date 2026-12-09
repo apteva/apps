@@ -90,6 +90,9 @@ func (a *App) internalTenantBaseURL(ctx *sdk.AppCtx, t *Tenant) (string, error) 
 	if t == nil {
 		return "", errors.New("tenant required")
 	}
+	if t.UsesSSHTunnel() {
+		return a.sshTunnelBaseURL(t)
+	}
 	if t.Kind != KindLocal {
 		return strings.TrimRight(t.BaseURL, "/"), nil
 	}

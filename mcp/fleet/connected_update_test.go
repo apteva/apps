@@ -161,7 +161,7 @@ func TestConnectedUpdateSurvivesLostResponseAndFleetRestart(t *testing.T) {
 
 func TestConnectedUpdateRefusesInsecureEndpoints(t *testing.T) {
 	for _, base := range []string{"http://example.test", "https://user:pass@example.test", "https://example.test?key=abc", "https://example.test/#fragment"} {
-		if _, err := connectedUpdateURL(&Tenant{BaseURL: base}); err == nil {
+		if _, err := (&App{}).connectedUpdateURL(&Tenant{BaseURL: base}); err == nil {
 			t.Errorf("accepted insecure or ambiguous endpoint %q", base)
 		}
 	}

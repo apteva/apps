@@ -79,6 +79,37 @@ type Tenant struct {
 	// the parent route available while the remote listener and DNS are checked.
 	IngressMode  string `json:"ingress_mode"`
 	IngressError string `json:"ingress_error,omitempty"`
+
+	// Transport says how Fleet reaches a remote tenant: url (BaseURL over
+	// the network) or ssh_tunnel (Fleet's own SSH tunnel to RemotePort on
+	// the server's loopback; BaseURL stays empty). The SSH private key is
+	// never loaded into this struct.
+	Transport  string `json:"transport"`
+	SSHHost    string `json:"ssh_host,omitempty"`
+	SSHPort    int    `json:"ssh_port,omitempty"`
+	SSHUser    string `json:"ssh_user,omitempty"`
+	SSHHostKey string `json:"ssh_host_key,omitempty"`
+	RemotePort int    `json:"remote_port,omitempty"`
+
+	// Management labels who runs the server; ClientRef ties it to a client.
+	Management string `json:"management"`
+	ClientRef  string `json:"client_ref,omitempty"`
+}
+
+const (
+	TransportURL       = "url"
+	TransportSSHTunnel = "ssh_tunnel"
+
+	ManagementFleet          = "fleet_managed"
+	ManagementClientServerUs = "client_server_managed_by_us"
+	ManagementClient         = "client_managed"
+)
+
+// UsesSSHTunnel reports whether Fleet reaches this tenant through its own
+// SSH tunnel. Such tenants are always kind=remote with InstanceID 0, so
+// hosted process, ingress and reconcile code never sees them.
+func (t *Tenant) UsesSSHTunnel() bool {
+	return t != nil && t.Kind == KindRemote && t.Transport == TransportSSHTunnel
 }
 
 // IsHosted returns true when this tenant runs on a remote instance
@@ -192,6 +223,12 @@ func (s *store) insertInitialized(t *Tenant, apiKeyEnc, setupTokenEnc []byte, op
 	if t.IngressMode == "" {
 		t.IngressMode = IngressParent
 	}
+	if t.Transport == "" {
+		t.Transport = TransportURL
+	}
+	if t.Management == "" && t.Kind == KindLocal {
+		t.Management = ManagementFleet
+	}
 	var stTok any
 	if len(setupTokenEnc) > 0 {
 		stTok = setupTokenEnc
@@ -202,11 +239,12 @@ func (s *store) insertInitialized(t *Tenant, apiKeyEnc, setupTokenEnc []byte, op
 	}
 	defer tx.Rollback()
 	_, err = tx.Exec(`
-		INSERT INTO fleet_tenants (id, slug, kind, base_url, config_dir, api_key_enc, setup_token_enc, owner_email, owner_user_id, current_version, target_version, status, last_seen_at, last_health, created_at, updated_at, instance_id, ingress_mode, ingress_error)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO fleet_tenants (id, slug, kind, base_url, config_dir, api_key_enc, setup_token_enc, owner_email, owner_user_id, current_version, target_version, status, last_seen_at, last_health, created_at, updated_at, instance_id, ingress_mode, ingress_error, transport, ssh_host, ssh_port, ssh_user, ssh_host_key, remote_port, management, client_ref)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, t.ID, t.Slug, t.Kind, t.BaseURL, nullStr(t.ConfigDir), apiKeyEnc, stTok, t.OwnerEmail, nullStr(t.OwnerUserID),
 		nullStr(t.CurrentVersion), nullStr(t.TargetVersion), t.Status,
-		nil, nil, t.CreatedAt, t.UpdatedAt, t.InstanceID, t.IngressMode, nullStr(t.IngressError))
+		nil, nil, t.CreatedAt, t.UpdatedAt, t.InstanceID, t.IngressMode, nullStr(t.IngressError),
+		t.Transport, t.SSHHost, t.SSHPort, t.SSHUser, t.SSHHostKey, t.RemotePort, t.Management, t.ClientRef)
 	if err != nil {
 		return err
 	}
@@ -260,7 +298,7 @@ func (s *store) attachAPIKey(id string, apiKeyEnc []byte) error {
 
 func (s *store) get(id string) (*Tenant, []byte, error) {
 	row := s.db.QueryRow(`
-		SELECT id, slug, kind, base_url, config_dir, api_key_enc, owner_email, owner_user_id, current_version, target_version, status, last_seen_at, last_health, created_at, updated_at, domain, domain_record_id, domain_attached_at, respawn_attempts, last_respawn_at, instance_id, COALESCE(ingress_mode, 'parent'), COALESCE(ingress_error, '')
+		SELECT id, slug, kind, base_url, config_dir, api_key_enc, owner_email, owner_user_id, current_version, target_version, status, last_seen_at, last_health, created_at, updated_at, domain, domain_record_id, domain_attached_at, respawn_attempts, last_respawn_at, instance_id, COALESCE(ingress_mode, 'parent'), COALESCE(ingress_error, ''), transport, ssh_host, ssh_port, ssh_user, ssh_host_key, remote_port, management, client_ref
 		FROM fleet_tenants WHERE id = ?
 	`, id)
 	return scanTenant(row)
@@ -268,7 +306,7 @@ func (s *store) get(id string) (*Tenant, []byte, error) {
 
 func (s *store) getBySlug(slug string) (*Tenant, []byte, error) {
 	row := s.db.QueryRow(`
-		SELECT id, slug, kind, base_url, config_dir, api_key_enc, owner_email, owner_user_id, current_version, target_version, status, last_seen_at, last_health, created_at, updated_at, domain, domain_record_id, domain_attached_at, respawn_attempts, last_respawn_at, instance_id, COALESCE(ingress_mode, 'parent'), COALESCE(ingress_error, '')
+		SELECT id, slug, kind, base_url, config_dir, api_key_enc, owner_email, owner_user_id, current_version, target_version, status, last_seen_at, last_health, created_at, updated_at, domain, domain_record_id, domain_attached_at, respawn_attempts, last_respawn_at, instance_id, COALESCE(ingress_mode, 'parent'), COALESCE(ingress_error, ''), transport, ssh_host, ssh_port, ssh_user, ssh_host_key, remote_port, management, client_ref
 		FROM fleet_tenants WHERE slug = ?
 	`, slug)
 	return scanTenant(row)
@@ -277,15 +315,18 @@ func (s *store) getBySlug(slug string) (*Tenant, []byte, error) {
 func (s *store) list(filter map[string]string) ([]*Tenant, error) {
 	q := strings.Builder{}
 	// api_key_enc is intentionally elided from list results.
-	q.WriteString(`SELECT id, slug, kind, base_url, config_dir, X'00' AS api_key_enc, owner_email, owner_user_id, current_version, target_version, status, last_seen_at, last_health, created_at, updated_at, domain, domain_record_id, domain_attached_at, respawn_attempts, last_respawn_at, instance_id, COALESCE(ingress_mode, 'parent'), COALESCE(ingress_error, '') FROM fleet_tenants WHERE 1=1`)
+	q.WriteString(`SELECT id, slug, kind, base_url, config_dir, X'00' AS api_key_enc, owner_email, owner_user_id, current_version, target_version, status, last_seen_at, last_health, created_at, updated_at, domain, domain_record_id, domain_attached_at, respawn_attempts, last_respawn_at, instance_id, COALESCE(ingress_mode, 'parent'), COALESCE(ingress_error, ''), transport, ssh_host, ssh_port, ssh_user, ssh_host_key, remote_port, management, client_ref FROM fleet_tenants WHERE 1=1`)
 	args := []any{}
 	cols := map[string]string{
 		"status":      "status",
 		"owner_email": "owner_email",
 		"version":     "current_version",
 		"kind":        "kind",
+		"transport":   "transport",
+		"management":  "management",
+		"client_ref":  "client_ref",
 	}
-	for _, k := range []string{"status", "owner_email", "version", "kind"} {
+	for _, k := range []string{"status", "owner_email", "version", "kind", "transport", "management", "client_ref"} {
 		v := filter[k]
 		if v == "" {
 			continue
@@ -443,6 +484,8 @@ func scanTenant(r rowScanner) (*Tenant, []byte, error) {
 		&lastSeen, &lastHealthRaw, &t.CreatedAt, &t.UpdatedAt,
 		&domain, &domainRec, &domainAt, &t.RespawnAttempts, &lastRespawn,
 		&t.InstanceID, &t.IngressMode, &t.IngressError,
+		&t.Transport, &t.SSHHost, &t.SSHPort, &t.SSHUser, &t.SSHHostKey, &t.RemotePort,
+		&t.Management, &t.ClientRef,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

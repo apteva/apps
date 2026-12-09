@@ -49,6 +49,8 @@ type App struct {
 	hostedTunnelMu     sync.Mutex
 	hostedTunnels      map[hostedTunnelKey]int
 	dirtyTunnels       map[hostedTunnelKey]bool
+	sshTunnelOnce      sync.Once
+	sshTunnelSet       *sshTunnels
 	startupRetryDelays []time.Duration
 	runtimeMu          sync.Mutex
 	runtimeReady       map[int64]time.Time
@@ -114,6 +116,7 @@ func (a *App) OnUnmount(ctx *sdk.AppCtx) error {
 	for _, key := range keys {
 		a.closeHostedTunnel(ctx, key.InstanceID, key.TargetPort)
 	}
+	a.tunnels().closeAll()
 	return nil
 }
 
@@ -127,6 +130,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 	// and /tenants/<id>/update can all share one ServeMux pattern.
 	return []sdk.Route{
 		{Method: http.MethodGet, Pattern: "/tenants", Handler: fleetAuthenticated(a.httpList)},
+		{Method: http.MethodGet, Pattern: "/grant-resources/tenants", Handler: fleetAuthenticated(a.httpGrantTenants)},
 		{Pattern: "/tenants/", Handler: fleetAuthenticated(a.httpTenantItem)},
 		{Pattern: "/maintenance", Handler: fleetAuthenticated(a.httpMaintenance)},
 		{Pattern: "/dns/", Handler: a.httpDelegatedDNS, NoAuth: true},
@@ -173,7 +177,7 @@ func (a *App) httpTenantItem(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) MCPTools() []sdk.Tool {
-	return stampCallerActors(a.mcpTools())
+	return stampCallerActors(a.guardConnectedServers(a.mcpTools()))
 }
 
 func (a *App) mcpTools() []sdk.Tool {
@@ -258,22 +262,83 @@ func (a *App) mcpTools() []sdk.Tool {
 		},
 		{
 			Name:        "tenant_connect",
-			Description: "Register an existing apteva-server as a tenant. Verifies base_url + api_key against /api/health before persisting. Args: base_url, api_key, owner_email, slug?.",
+			Description: "Register an existing apteva-server as a tenant. Either base_url (reached over the network) or ssh_registration_id + expected_host_key (reached only through Fleet's SSH tunnel; run tenant_ssh_prepare first). Verifies api_key against /api/health before persisting. Args: base_url? | ssh_registration_id + expected_host_key, api_key, owner_email, slug?, management? (client_server_managed_by_us|client_managed), client_ref?.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"base_url":    map[string]any{"type": "string"},
-					"api_key":     map[string]any{"type": "string"},
-					"owner_email": map[string]any{"type": "string"},
-					"slug":        map[string]any{"type": "string"},
+					"base_url":            map[string]any{"type": "string"},
+					"ssh_registration_id": map[string]any{"type": "string", "description": "From tenant_ssh_prepare."},
+					"expected_host_key":   map[string]any{"type": "string", "description": "The server's SHA256 host key fingerprint(s), as printed by ssh-keygen -lf."},
+					"api_key":             map[string]any{"type": "string"},
+					"owner_email":         map[string]any{"type": "string"},
+					"slug":                map[string]any{"type": "string"},
+					"management":          map[string]any{"type": "string", "enum": []string{ManagementClientServerUs, ManagementClient}},
+					"client_ref":          map[string]any{"type": "string"},
 				},
-				"required": []string{"base_url", "api_key", "owner_email"},
+				"required": []string{"api_key", "owner_email"},
 			},
 			Handler: a.toolConnect,
 		},
 		{
+			Name:        "tenant_ssh_prepare",
+			Description: "Start connecting a server whose API is private. Fleet generates an SSH key and returns the restricted authorized_keys line (port forwarding to 127.0.0.1:remote_port only, no shell) plus setup commands for a nologin account. Args: ssh_host, ssh_port? (22), ssh_user? (apteva-tunnel), remote_port? (5280).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ssh_host":    map[string]any{"type": "string"},
+					"ssh_port":    map[string]any{"type": "integer"},
+					"ssh_user":    map[string]any{"type": "string"},
+					"remote_port": map[string]any{"type": "integer"},
+				},
+				"required": []string{"ssh_host"},
+			},
+			Handler: a.toolSSHPrepare,
+		},
+		{
+			Name:        "tenant_ssh_update",
+			Description: "Change an SSH tenant's pinned host key or SSH address after checking the new settings work. The only way to clear a host key mismatch. Args: tenant_id, expected_host_key?, ssh_host?, ssh_port?.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tenant_id":         map[string]any{"type": "string"},
+					"expected_host_key": map[string]any{"type": "string"},
+					"ssh_host":          map[string]any{"type": "string"},
+					"ssh_port":          map[string]any{"type": "integer"},
+				},
+				"required": []string{"tenant_id"},
+			},
+			Handler: a.toolSSHUpdate,
+		},
+		{
+			Name:        "tenant_ssh_rotate_key",
+			Description: "Replace Fleet's SSH key for a tenant. First call returns the new authorized_keys line; after installing it, call again with confirm=true to switch and get the command that removes the old line. Args: tenant_id, confirm?.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tenant_id": map[string]any{"type": "string"},
+					"confirm":   map[string]any{"type": "boolean"},
+				},
+				"required": []string{"tenant_id"},
+			},
+			Handler: a.toolSSHRotateKey,
+		},
+		{
+			Name:        "tenant_set_management",
+			Description: "Label who manages a tenant's server. client_managed tenants refuse updates and platform calls; app calls stay allowed. Args: tenant_id, management (fleet_managed|client_server_managed_by_us|client_managed), client_ref?.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tenant_id":  map[string]any{"type": "string"},
+					"management": map[string]any{"type": "string", "enum": []string{ManagementFleet, ManagementClientServerUs, ManagementClient}},
+					"client_ref": map[string]any{"type": "string"},
+				},
+				"required": []string{"tenant_id", "management"},
+			},
+			Handler: a.toolSetManagement,
+		},
+		{
 			Name:        "tenant_list",
-			Description: "List managed tenants. Args: status?, owner_email?, version?, kind?.",
+			Description: "List tenants. Agents see only tenants their grants cover. Args: status?, owner_email?, version?, kind?, transport? (url|ssh_tunnel), management?, client_ref?.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -281,9 +346,12 @@ func (a *App) mcpTools() []sdk.Tool {
 					"owner_email": map[string]any{"type": "string"},
 					"version":     map[string]any{"type": "string"},
 					"kind":        map[string]any{"type": "string"},
+					"transport":   map[string]any{"type": "string"},
+					"management":  map[string]any{"type": "string"},
+					"client_ref":  map[string]any{"type": "string"},
 				},
 			},
-			Handler: a.toolList,
+			HandlerCtx: a.toolListCtx,
 		},
 		{
 			Name:        "tenant_get",

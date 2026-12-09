@@ -872,6 +872,9 @@ func (a *App) registerRouteForTenantHost(ctx *sdk.AppCtx, t *Tenant, hostname, c
 	if t == nil || hostname == "" || ctx == nil || ctx.PlatformAPI() == nil {
 		return errors.New("tenant, hostname, and platform ingress are required")
 	}
+	if err := refuseForSSHTenant(t, "route hostnames to"); err != nil {
+		return err
+	}
 	port, _ := portFromBaseURL(t.BaseURL)
 	if port == 0 {
 		_ = a.store.recordEvent(t.ID, "route.register_skipped", actor,

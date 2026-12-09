@@ -97,6 +97,18 @@ func (a *App) probeOnceLocked(ctx context.Context, app *sdk.AppCtx, t *Tenant) {
 	} else {
 		baseURL, baseErr = a.internalTenantBaseURL(app, t)
 	}
+	if baseErr != nil && t.UsesSSHTunnel() && isSSHTunnelError(baseErr) {
+		// The SSH leg failed, so nothing is known about Apteva itself.
+		// Report it apart from "unhealthy" and let the tunnel back off.
+		mismatch := errors.Is(baseErr, errSSHHostKeyMismatch)
+		body, _ := json.Marshal(map[string]any{"status": "tunnel_error", "error": baseErr.Error(), "host_key_mismatch": mismatch})
+		if mismatch && !lastHealthHostKeyMismatch(t) {
+			_ = a.store.recordEvent(t.ID, "ssh_host_key_mismatch", "worker:health_poller", map[string]any{"ssh_host": t.SSHHost, "error": baseErr.Error()})
+		}
+		_ = a.store.updateHealth(t.ID, false, "", body)
+		a.bumpFailures(app, t)
+		return
+	}
 	if baseErr != nil {
 		_ = a.store.updateHealth(t.ID, false, "", []byte(fmt.Sprintf(`{"error":%q}`, baseErr.Error())))
 		a.bumpFailures(app, t)
@@ -250,4 +262,13 @@ func probeHealth(ctx context.Context, baseURL, apiKey string) (bool, string, []b
 		return false, "", body, nil
 	}
 	return true, healthVersion(body), body, nil
+}
+
+func lastHealthHostKeyMismatch(t *Tenant) bool {
+	m, ok := t.LastHealth.(map[string]any)
+	if !ok {
+		return false
+	}
+	v, _ := m["host_key_mismatch"].(bool)
+	return v
 }

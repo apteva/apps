@@ -374,8 +374,28 @@ func (a *App) toolConnect(_ *sdk.AppCtx, args map[string]any) (any, error) {
 	apiKey := getStr(args, "api_key")
 	owner := getStr(args, "owner_email")
 	slug := getStr(args, "slug")
-	if baseURL == "" || apiKey == "" || owner == "" {
-		return nil, errors.New("base_url, api_key, owner_email are required")
+	management := strings.TrimSpace(getStr(args, "management"))
+	viaSSH := strings.TrimSpace(getStr(args, "ssh_registration_id")) != ""
+	if management == "" && viaSSH {
+		// Only an operator with root on the server can install the tunnel
+		// account, so an SSH tenant is ours to manage unless labelled otherwise.
+		management = ManagementClientServerUs
+	}
+	if management != "" && (management == ManagementFleet || !validManagement(management)) {
+		return nil, errors.New("management must be client_server_managed_by_us or client_managed for a connected server")
+	}
+	clientRef := strings.TrimSpace(getStr(args, "client_ref"))
+	if len(clientRef) > 200 {
+		return nil, errors.New("client_ref is limited to 200 characters")
+	}
+	if viaSSH && baseURL != "" {
+		return nil, errors.New("pass either base_url or ssh_registration_id, not both")
+	}
+	if apiKey == "" || owner == "" || (baseURL == "" && !viaSSH) {
+		return nil, errors.New("api_key, owner_email and base_url (or ssh_registration_id + expected_host_key) are required")
+	}
+	if viaSSH {
+		return a.connectViaSSH(args, apiKey, owner, slug, management, clientRef)
 	}
 	if slug == "" {
 		slug = deriveSlug(baseURL)
@@ -409,13 +429,16 @@ func (a *App) toolConnect(_ *sdk.AppCtx, args map[string]any) (any, error) {
 		OwnerEmail:     owner,
 		CurrentVersion: version,
 		Status:         StatusActive,
+		Transport:      TransportURL,
+		Management:     management,
+		ClientRef:      clientRef,
 	}
 	if err := a.store.insert(t, enc, nil); err != nil {
 		return nil, err
 	}
 	_ = a.store.updateHealth(t.ID, true, version, body)
-	_ = a.store.recordEvent(t.ID, "connected", actorOf(args), map[string]any{"slug": slug})
-	return map[string]any{"tenant_id": t.ID, "slug": t.Slug, "status": t.Status}, nil
+	_ = a.store.recordEvent(t.ID, "connected", actorOf(args), map[string]any{"slug": slug, "transport": TransportURL, "management": management, "client_ref": clientRef})
+	return map[string]any{"tenant_id": t.ID, "slug": t.Slug, "status": t.Status, "transport": TransportURL, "management": management, "client_ref": clientRef}, nil
 }
 
 // -- tenant_list / get ---------------------------------------------------
@@ -426,6 +449,9 @@ func (a *App) toolList(_ *sdk.AppCtx, args map[string]any) (any, error) {
 		"owner_email": getStr(args, "owner_email"),
 		"version":     getStr(args, "version"),
 		"kind":        getStr(args, "kind"),
+		"transport":   getStr(args, "transport"),
+		"management":  getStr(args, "management"),
+		"client_ref":  getStr(args, "client_ref"),
 	}
 	list, err := a.store.list(filter)
 	if err != nil {
@@ -461,6 +487,9 @@ func (a *App) toolGet(_ *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, err
 	}
 	out["hosts"] = hosts
+	if t.UsesSSHTunnel() {
+		out["ssh_tunnel"] = a.tunnels().status(t.ID)
+	}
 	return out, nil
 }
 
@@ -836,10 +865,28 @@ func (a *App) toolDelete(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 			a2aResult = a2aPairResult{Status: "unpaired"}
 		}
 	}
+	removeKey := ""
+	if t.UsesSSHTunnel() {
+		a.tunnels().close(t.ID)
+		if current, _, err := a.store.sshKeys(t.ID); err == nil && len(current) > 0 {
+			if priv, err := a.keys.open(current); err == nil {
+				if pub, err := publicKeyFromPrivate(priv); err == nil {
+					removeKey = sshRemoveKeyCommand(t.SSHUser, pub)
+				}
+			}
+		}
+	}
 	if err := a.store.hardDelete(t.ID); err != nil {
 		return nil, err
 	}
-	return map[string]any{"tenant_id": t.ID, "status": StatusDeleted, "a2a": a2aResult}, nil
+	out := map[string]any{"tenant_id": t.ID, "status": StatusDeleted, "a2a": a2aResult}
+	if t.UsesSSHTunnel() {
+		out["note"] = "Disconnected only: Fleet closed its SSH tunnel and forgot the tenant. The server was not touched."
+		if removeKey != "" {
+			out["remove_key_command"] = removeKey
+		}
+	}
+	return out, nil
 }
 
 // -- HTTP routes ---------------------------------------------------------
@@ -855,6 +902,9 @@ func (a *App) httpList(w http.ResponseWriter, r *http.Request) {
 		"owner_email": r.URL.Query().Get("owner_email"),
 		"version":     r.URL.Query().Get("version"),
 		"kind":        r.URL.Query().Get("kind"),
+		"transport":   r.URL.Query().Get("transport"),
+		"management":  r.URL.Query().Get("management"),
+		"client_ref":  r.URL.Query().Get("client_ref"),
 	})
 	if err != nil {
 		writeJSONErr(w, http.StatusInternalServerError, err)
