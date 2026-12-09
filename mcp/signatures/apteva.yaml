@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: signatures
 display_name: Signatures
-version: 0.5.0
+version: 0.6.0
 description: |
   Send PDFs for electronic signature. Create an envelope from a Storage
   file, add recipients who sign together or in order, share secure
@@ -15,6 +15,15 @@ description: |
   invalidates it. Use a configured AATL certificate for automatic trust,
   or the per-install self-signed seal. Messaging is optional and is used
   only for invitations and reminders.
+
+  Every envelope's agreement is readable: signatures_envelopes_read
+  returns its text page by page, so an agent answers questions about
+  dates, amounts and clauses without opening the PDF. With the Documents
+  app installed (optional), each envelope links to a Docs document — the
+  rendered template or the imported PDF — and envelopes can be created
+  straight from a Docs template, with signature fields placed from the
+  template's data-sign-field markers instead of coordinates. Without
+  Docs, Signatures extracts the text itself.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/signatures
@@ -37,6 +46,10 @@ requires:
     - name: messaging
       optional: true
       reason: Sends signing invitations, reminders, and completion notices.
+    - name: docs
+      version: ">=0.5.0"
+      optional: true
+      reason: Stores each agreement as a readable document and renders envelopes from templates with signature markers.
 
 provides:
   http_routes:
@@ -63,9 +76,11 @@ provides:
       description: Void envelopes and manage signing settings.
 
   mcp_tools:
-    - { name: signatures_envelopes_create, description: "Create a draft envelope from a PDF in Storage. Args: source_file_id, title, sender_name?, message?, expires_at?, layout? (saved layout slug: places recipients and fields automatically), recipients? ([{name, email?}] naming the layout roles in order).", requires: signatures.send }
+    - { name: signatures_envelopes_create, description: "Create a draft envelope. From a Storage PDF - source_file_id, title, layout? (saved layout slug), recipients? ([{name, email?}] naming the layout roles in order). Or from a Docs template - template (slug), data, recipients ([{name, email?, signing_order?, role?}], recipients[i] = signer i+1 of the template's data-sign-field markers), title?, output_folder?, output_name?. Common - sender_name?, message?, expires_at?. The envelope is linked to a readable Docs document when Docs is installed.", requires: signatures.send }
     - { name: signatures_envelopes_update, description: "Update a draft envelope. Args: envelope_id and any of title, sender_name, message, expires_at.", requires: signatures.send, resource_from: "envelope/{arg.envelope_id?}" }
-    - { name: signatures_envelopes_get, description: "Get one envelope with recipients and fields. Args: envelope_id.", requires: signatures.read, resource_from: "envelope/{arg.envelope_id?}" }
+    - { name: signatures_envelopes_get, description: "Get one envelope's details - status, recipients, fields, docs_document_id. Not the document's text; use signatures_envelopes_read for that. Args: envelope_id.", requires: signatures.read, resource_from: "envelope/{arg.envelope_id?}" }
+    - { name: signatures_envelopes_read, description: "Read what an envelope's agreement says - its text page by page. Use it for any question about terms (start dates, revenue share, amounts, parties, clauses); never open the PDF in a browser. Args: envelope_id, page?, copy? (original|signed).", requires: signatures.read, resource_from: "envelope/{arg.envelope_id?}" }
+    - { name: signatures_envelopes_link_document, description: "Link an envelope to its readable Docs document. Without document_id the source PDF is registered with Docs; a given document_id must be for the exact same PDF bytes. Any envelope status. Args: envelope_id, document_id?.", requires: signatures.send, resource_from: "envelope/{arg.envelope_id?}" }
     - { name: signatures_envelopes_list, description: "List envelopes. Args: status?, limit?.", requires: signatures.read }
     - { name: signatures_recipients_set, description: "Replace a draft envelope's recipients. Args: envelope_id, recipients[] (name, email?, role, signing_order). Recipients sharing a signing_order sign at the same time, like DocuSign; distinct orders run 1, 2, 3…", requires: signatures.send, resource_from: "envelope/{arg.envelope_id?}" }
     - { name: signatures_fields_set, description: "Replace a draft envelope's PDF fields. Args: envelope_id, fields[].", requires: signatures.send, resource_from: "envelope/{arg.envelope_id?}" }

@@ -57,6 +57,19 @@ func (a *App) handleEnvelopeItem(w http.ResponseWriter, r *http.Request) {
 	if len(parts) > 1 {
 		action = parts[1]
 	}
+	if r.Method == http.MethodGet && action == "text" {
+		args := map[string]any{"envelope_id": id, "copy": r.URL.Query().Get("copy")}
+		if page, _ := strconv.Atoi(r.URL.Query().Get("page")); page > 0 {
+			args["page"] = page
+		}
+		out, err := a.toolEnvelopeRead(ctx, args)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
 	if r.Method == http.MethodGet && action == "" {
 		detail, err := getEnvelopeDetail(ctx.AppDB(), ctx.CurrentProject(), id, true)
 		if err != nil {
@@ -92,6 +105,8 @@ func (a *App) handleEnvelopeItem(w http.ResponseWriter, r *http.Request) {
 		out, err = a.toolEnvelopeVoid(ctx, args)
 	case r.Method == http.MethodPost && action == "finalize":
 		out, err = a.toolEnvelopeFinalize(ctx, args)
+	case r.Method == http.MethodPost && action == "document":
+		out, err = a.toolEnvelopeLinkDocument(ctx, args)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
