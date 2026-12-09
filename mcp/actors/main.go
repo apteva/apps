@@ -79,6 +79,12 @@ type browserSession struct {
 	Width             int                 `json:"width"`
 	Height            int                 `json:"height"`
 	Proxy             browserProxyState   `json:"proxy"`
+	// Startup failure fields: Computer reports a phone that could not be
+	// opened as a normal result with no session_id.
+	ErrorCode     string `json:"error_code,omitempty"`
+	Error         string `json:"error,omitempty"`
+	NextStep      string `json:"next_step,omitempty"`
+	WaitedSeconds int    `json:"waited_seconds,omitempty"`
 }
 
 type browserProxyState struct {
@@ -206,19 +212,30 @@ func (a *App) openBrowser(callCtx context.Context, ctx *sdk.AppCtx, target strin
 		requestedBackend = b
 		openArgs["backend"] = b
 	}
-	for _, key := range []string{"device_id", "target", "viewport", "environment", "context_id", "persist", "timeout", "extraction_only", "proxy", "proxy_mode", "proxy_profile", "proxy_country", "proxy_sticky"} {
+	for _, key := range []string{"device_id", "target", "viewport", "environment", "context_id", "persist", "timeout", "extraction_only", "proxy", "proxy_mode", "proxy_profile", "proxy_country", "proxy_sticky", "wait_seconds"} {
 		if v, ok := args[key]; ok {
 			openArgs[key] = v
 		}
 	}
 	var out browserSession
-	if err := sdk.CallAppResultContext(callCtx, ctx.PlatformAPI(), "computer", "browser_open", withProjectID(ctx, openArgs), &out); err != nil {
+	err := sdk.CallAppResultContext(callCtx, ctx.PlatformAPI(), "computer", "browser_open", withProjectID(ctx, openArgs), &out)
+	if err != nil && rejectedWaitSeconds(err, openArgs) {
+		// Computer before 0.19.0 rejects wait_seconds before touching the
+		// phone, so opening again without it is safe; it just won't wait.
+		delete(openArgs, "wait_seconds")
+		out = browserSession{}
+		err = sdk.CallAppResultContext(callCtx, ctx.PlatformAPI(), "computer", "browser_open", withProjectID(ctx, openArgs), &out)
+	}
+	if err != nil {
 		if requestedBackend == "" {
 			return nil, fmt.Errorf("computer.browser_open using Computer's configured default failed: %w; configure Computer's default backend and provider binding", err)
 		}
 		return nil, fmt.Errorf("computer.browser_open: %w", err)
 	}
 	if out.SessionID == "" {
+		if out.ErrorCode != "" {
+			return nil, browserOpenFailure(out, openArgs)
+		}
 		return nil, errors.New("computer.browser_open returned empty session_id")
 	}
 	out.Backend = strings.ToLower(strings.TrimSpace(out.Backend))

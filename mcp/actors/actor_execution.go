@@ -1217,6 +1217,10 @@ func (e *actorExecution) gotoURLMode(target string, readOnly bool) error {
 		openURL := target
 		if mobile {
 			openURL = ""
+			if wait := mobileDeviceWait(e.definition.Browser, e.deadline); wait > 0 {
+				args["wait_seconds"] = wait
+				e.persistProgress(fmt.Sprintf("opening phone; waiting for phone up to %d s if another session is using it", wait))
+			}
 		}
 		session, err := e.app.openBrowser(e.workerCtx, e.ctx, openURL, args)
 		if err != nil {
