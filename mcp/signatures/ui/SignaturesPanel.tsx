@@ -451,6 +451,8 @@ export default function SignaturesPanel({ projectId }: NativePanelProps) {
                 />
               )}
 
+              <DocumentText key={`text-${detail.id}`} request={request} envelope={detail} />
+
               <Card title="Recipients">
                 <div className="divide-y divide-border">{(detail.recipients || []).map((recipient) => <div key={recipient.id} className="py-2 flex items-center gap-3 text-sm"><span className="w-6 text-text-muted">{recipient.signing_order}</span><span>{recipient.name}</span><span className="text-text-muted">{recipient.role}</span><Status value={recipient.status} /></div>)}</div>
               </Card>
@@ -463,6 +465,63 @@ export default function SignaturesPanel({ projectId }: NativePanelProps) {
         </section>
       </main>
     </div>
+  );
+}
+
+// ─── Document text ──────────────────────────────────────────────────
+
+type EnvelopeText = {
+  source: "docs" | "signatures";
+  docs_document_id?: number;
+  page_count: number;
+  pages: Array<{ page: number; text: string }>;
+  note?: string;
+};
+
+function DocumentText({ request, envelope }: { request: (path: string, options?: RequestInit) => Promise<any>; envelope: Envelope }) {
+  const [text, setText] = useState<EnvelopeText | null>(null);
+  const [copy, setCopy] = useState<"original" | "signed">("original");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const load = async (which: "original" | "signed") => {
+    setLoading(true);
+    setError("");
+    try {
+      setText(await request(`/envelopes/${envelope.id}/text?copy=${which}`));
+      setCopy(which);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
+  const right = (
+    <span className="flex gap-2">
+      <Secondary onClick={() => load("original")} disabled={loading}>{text && copy === "original" ? "Reload" : "Show text"}</Secondary>
+      {envelope.completed_file_id && <Secondary onClick={() => load("signed")} disabled={loading}>Signed copy</Secondary>}
+    </span>
+  );
+  return (
+    <Card title="Document text" right={right}>
+      {error && <p className="text-xs text-text-muted">{error}</p>}
+      {!text && !error && <p className="text-xs text-text-muted">{loading ? "Reading the document…" : "The agreement's words, page by page, as agents read them."}</p>}
+      {text && (
+        <div className="grid gap-3">
+          <p className="text-xs text-text-dim">
+            {copy === "signed" ? "Signed copy" : "Original"} · {text.page_count} page{text.page_count === 1 ? "" : "s"} · {text.source === "docs" ? `Documents app, document ${text.docs_document_id}` : "read by Signatures"}
+          </p>
+          {text.note && <p className="text-xs text-text-muted">{text.note}</p>}
+          <div className="grid gap-3 overflow-auto max-h-96">
+            {text.pages.map((page) => (
+              <div key={page.page} className="border border-border rounded p-3">
+                <p className="text-xs text-text-dim mb-2">Page {page.page}</p>
+                <p className="text-sm whitespace-pre-wrap">{page.text || "(no text on this page)"}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </Card>
   );
 }
 

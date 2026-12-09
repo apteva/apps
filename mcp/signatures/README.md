@@ -66,6 +66,33 @@ recipients and fields already placed, ready to send. Save a layout with
 it under **New envelope → Layout**. Positions are normalized page coordinates,
 so a layout fits any PDF rendered from the same template.
 
+## Reading agreements and Docs templates (v0.6)
+
+Every envelope's agreement is readable as text. `signatures_envelopes_read
+{envelope_id, page?, copy?}` returns the document page by page, so an agent
+answers "when does the revenue share start?" with one call — it should never
+open the PDF in a browser. `signatures_envelopes_get` is details only.
+
+The Documents app (`docs` ≥ 0.5.0, optional) is the document store:
+
+- Creating an envelope from a Storage PDF registers it with Docs
+  (`docs_import_pdf`) and stores `docs_document_id` on the envelope.
+- `signatures_envelopes_create {template, data, recipients}` renders a Docs
+  template and places a field for every `data-sign-field` marker in it, with
+  `recipients[i]` as signer `i+1`, so no coordinates are needed:
+
+  ```html
+  <span data-sign-field="signature" data-sign-role="2" data-sign-label="Creator signature"></span>
+  ```
+
+- `signatures_envelopes_link_document {envelope_id, document_id?}` links an
+  existing envelope (any status). A given document must be for the exact same
+  PDF bytes (sha256), so the text an agent reads is the text being signed.
+
+Without Docs, Signatures extracts the text itself and caches it in
+`envelope_texts`. Scanned PDFs without a text layer return a note instead of
+text. The panel shows the same text under **Document text**.
+
 ## Digital seal (v0.3)
 
 After the last recipient finishes, the stamped document and its completion

@@ -102,7 +102,8 @@ func getEnvelope(db *sql.DB, projectID string, id int64) (*Envelope, error) {
 		SELECT id, public_id, project_id, source_file_id, source_name, source_sha256,
 		       COALESCE(completed_file_id, 0), COALESCE(completed_sha256, ''), COALESCE(audit_file_id, 0),
 		       title, sender_name, message, status, delivery_mode, expires_at,
-		       COALESCE(sent_at, ''), COALESCE(completed_at, ''), terminal_reason, created_at, updated_at
+		       COALESCE(sent_at, ''), COALESCE(completed_at, ''), terminal_reason, created_at, updated_at,
+		       docs_document_id, docs_render_id
 		FROM envelopes WHERE id = ? AND project_id = ?`, id, projectID)
 	env, err := scanEnvelope(row)
 	if err != nil || env == nil {
@@ -127,7 +128,8 @@ func scanEnvelope(s scanner) (*Envelope, error) {
 	err := s.Scan(&env.ID, &env.PublicID, &env.ProjectID, &env.SourceFileID, &env.SourceName, &env.SourceSHA256,
 		&env.CompletedFileID, &env.CompletedSHA256, &env.AuditFileID, &env.Title, &env.SenderName,
 		&env.Message, &env.Status, &env.DeliveryMode, &env.ExpiresAt, &env.SentAt,
-		&env.CompletedAt, &env.TerminalReason, &env.CreatedAt, &env.UpdatedAt)
+		&env.CompletedAt, &env.TerminalReason, &env.CreatedAt, &env.UpdatedAt,
+		&env.DocsDocumentID, &env.DocsRenderID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -172,7 +174,8 @@ func listEnvelopes(db *sql.DB, projectID, status string, limit int) ([]Envelope,
 		SELECT id, public_id, project_id, source_file_id, source_name, source_sha256,
 		       COALESCE(completed_file_id, 0), COALESCE(completed_sha256, ''), COALESCE(audit_file_id, 0),
 		       title, sender_name, message, status, delivery_mode, expires_at,
-		       COALESCE(sent_at, ''), COALESCE(completed_at, ''), terminal_reason, created_at, updated_at
+		       COALESCE(sent_at, ''), COALESCE(completed_at, ''), terminal_reason, created_at, updated_at,
+		       docs_document_id, docs_render_id
 		FROM envelopes WHERE `+where+` ORDER BY updated_at DESC, id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err

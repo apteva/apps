@@ -11,7 +11,7 @@ func TestManifestAndRuntimeToolsMatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse manifest: %v", err)
 	}
-	if m.Name != "signatures" || m.Version != "0.5.0" {
+	if m.Name != "signatures" || m.Version != "0.6.0" {
 		t.Fatalf("unexpected identity: %s %s", m.Name, m.Version)
 	}
 	if len(m.Scopes) != 1 || m.Scopes[0] != "project" {
@@ -56,6 +56,10 @@ func TestOnlyStorageIsRequired(t *testing.T) {
 			foundMessaging = true
 			if !dep.Optional {
 				t.Error("messaging must be optional")
+			}
+		case "docs":
+			if !dep.Optional {
+				t.Error("docs must be optional: envelopes from uploaded PDFs work without it")
 			}
 		default:
 			t.Errorf("unexpected app dependency %q", dep.Name)

@@ -23,6 +23,11 @@ type Envelope struct {
 	TerminalReason  string `json:"terminal_reason,omitempty"`
 	CreatedAt       string `json:"created_at"`
 	UpdatedAt       string `json:"updated_at"`
+	// DocsDocumentID links the envelope to the Docs app's readable
+	// document for its source PDF; DocsRenderID is set when the PDF was
+	// rendered from a Docs template by signatures_envelopes_create.
+	DocsDocumentID int64 `json:"docs_document_id,omitempty"`
+	DocsRenderID   int64 `json:"docs_render_id,omitempty"`
 }
 
 type Recipient struct {
