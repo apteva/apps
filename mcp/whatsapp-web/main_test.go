@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -54,7 +55,7 @@ func countMessages(t *testing.T, ctx *sdk.AppCtx) int {
 
 func TestManifestIsProjectScoped(t *testing.T) {
 	m := (&App{}).Manifest()
-	if m.Version != "0.2.1" {
+	if m.Version != "0.3.0" {
 		t.Fatalf("version=%q", m.Version)
 	}
 	if len(m.Scopes) != 1 || m.Scopes[0] != "project" {
@@ -138,7 +139,7 @@ func TestInboundDirectMessageAddressing(t *testing.T) {
 	alt := types.NewJID("447700900123", types.DefaultUserServer)
 	app.handleWAEvent(client, inbound(lid, lid, alt, "m2", "from lid"))
 
-	msgs := app.recentMessages(10)
+	msgs := app.recentMessages(messageFilter{Limit: 10})
 	if len(msgs) != 2 {
 		t.Fatalf("got %d messages", len(msgs))
 	}
@@ -158,19 +159,18 @@ func TestInboundDirectMessageAddressing(t *testing.T) {
 	_ = ctx
 }
 
-func TestInboundSkipsGroupsStatusAndDuplicates(t *testing.T) {
+func TestInboundSkipsStatusAndDuplicates(t *testing.T) {
 	app, ctx, rec := newTestApp(t)
 	own := types.NewJID("33600000001", types.DefaultUserServer)
 	client, _ := newTestClient(t, &own)
 	app.client = client
 	pn := types.NewJID("14155550123", types.DefaultUserServer)
 
-	group := inbound(types.NewJID("120363000000000000", types.GroupServer), pn, types.EmptyJID, "g1", "group chat")
-	group.Info.IsGroup = true
-	app.handleWAEvent(client, group)
 	app.handleWAEvent(client, inbound(types.StatusBroadcastJID, pn, types.EmptyJID, "s1", "status update"))
+	app.handleWAEvent(client, inbound(types.NewJID("123", types.BroadcastServer), pn, types.EmptyJID, "b1", "broadcast list"))
+	app.handleWAEvent(client, inbound(types.NewJID("456", types.NewsletterServer), pn, types.EmptyJID, "n1", "channel post"))
 	if n := countMessages(t, ctx); n != 0 {
-		t.Fatalf("stored %d group/status messages", n)
+		t.Fatalf("stored %d status/broadcast/channel messages", n)
 	}
 
 	dm := inbound(pn, pn, types.EmptyJID, "d1", "hello")
@@ -181,6 +181,119 @@ func TestInboundSkipsGroupsStatusAndDuplicates(t *testing.T) {
 	}
 	if n := len(rec.EventsByTopic("message.received")); n != 1 {
 		t.Fatalf("redelivered message announced %d times", n)
+	}
+}
+
+func groupMessage(group, sender, senderAlt types.JID, id, text string, mentions ...string) *events.Message {
+	evt := inbound(group, sender, senderAlt, id, "")
+	evt.Info.IsGroup = true
+	evt.Info.PushName = "Alice"
+	evt.Message = &waProto.Message{ExtendedTextMessage: &waProto.ExtendedTextMessage{
+		Text:        goproto.String(text),
+		ContextInfo: &waProto.ContextInfo{MentionedJID: mentions},
+	}}
+	return evt
+}
+
+func TestGroupMessagesStoredAndAnnouncedSeparately(t *testing.T) {
+	app, ctx, rec := newTestApp(t)
+	own := types.NewJID("33600000001", types.DefaultUserServer)
+	client, _ := newTestClient(t, &own)
+	client.Store.LID = types.NewJID("555000111", types.HiddenUserServer)
+	app.client = client
+	group := types.NewJID("120363000000000001", types.GroupServer)
+	app.setGroupName(group, "Sales team")
+
+	lid := types.NewJID("987654321", types.HiddenUserServer)
+	alt := types.NewJID("447700900123", types.DefaultUserServer)
+	app.handleWAEvent(client, groupMessage(group, lid, alt, "g1", "morning all"))
+	app.handleWAEvent(client, groupMessage(group, lid, alt, "g2", "@you can you check?", "555000111@lid"))
+	app.handleWAEvent(client, groupMessage(group, lid, alt, "g2", "@you can you check?", "555000111@lid")) // redelivery
+
+	if n := len(rec.EventsByTopic("message.received")); n != 0 {
+		t.Fatalf("group chatter announced as direct message %d times", n)
+	}
+	evts := rec.EventsByTopic("group_message.received")
+	if len(evts) != 2 {
+		t.Fatalf("group_message.received emitted %d times", len(evts))
+	}
+	data, _ := json.Marshal(evts[1].Data)
+	var got map[string]any
+	_ = json.Unmarshal(data, &got)
+	if got["group_jid"] != group.String() || got["group_name"] != "Sales team" || got["from"] != "+447700900123" ||
+		got["sender_name"] != "Alice" || got["mentions_me"] != true {
+		t.Fatalf("event payload = %v", got)
+	}
+
+	msgs := app.recentMessages(messageFilter{Limit: 10, ChatType: "group"})
+	if len(msgs) != 2 {
+		t.Fatalf("group filter returned %d", len(msgs))
+	}
+	m := msgs[0]
+	if m.ChatType != "group" || m.ChatName != "Sales team" || m.ChatJID != group.String() || m.To != group.String() || !m.MentionsMe {
+		t.Fatalf("stored group message = %+v", m)
+	}
+	if n := countMessages(t, ctx); n != 2 {
+		t.Fatalf("stored %d rows", n)
+	}
+}
+
+func TestMessageFilters(t *testing.T) {
+	app, ctx, _ := newTestApp(t)
+	_, err := ctx.AppDB().Exec(
+		`INSERT INTO messages (project_id, direction, from_addr, to_addr, chat_jid, chat_type, message_id, body_text, occurred_at) VALUES
+			('project-1', 'in',  '+14155550111', '+999', '111@s.whatsapp.net', 'direct', 'd1', 'dm from 111', '2026-12-09T10:00:00Z'),
+			('project-1', 'out', '+999', '+14155550111', '111@s.whatsapp.net', 'direct', 'd2', 'dm to 111',   '2026-12-09T10:01:00Z'),
+			('project-1', 'in',  '+14155550222', '+999', '222@s.whatsapp.net', 'direct', 'd3', 'dm from 222', '2026-12-09T10:02:00Z'),
+			('project-1', 'in',  '+14155550111', '1203@g.us', '1203@g.us',     'group',  'g1', 'in group',    '2026-12-09T10:03:00Z')`,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := func(f messageFilter) string {
+		var out []string
+		for _, m := range app.recentMessages(f) {
+			out = append(out, m.MessageID)
+		}
+		return strings.Join(out, ",")
+	}
+	if got := ids(messageFilter{ChatType: "direct"}); got != "d3,d2,d1" {
+		t.Fatalf("direct = %s", got)
+	}
+	if got := ids(messageFilter{Chat: "+14155550111"}); got != "d2,d1" {
+		t.Fatalf("chat +14155550111 = %s (group message from the same person must not appear)", got)
+	}
+	if got := ids(messageFilter{Chat: "1203@g.us"}); got != "g1" {
+		t.Fatalf("chat group = %s", got)
+	}
+	if got := ids(messageFilter{Chat: "nonsense"}); got != "" {
+		t.Fatalf("bad chat = %s", got)
+	}
+}
+
+func TestParseGroupJID(t *testing.T) {
+	for in, want := range map[string]bool{
+		"120363000000000001@g.us":          true,
+		"whatsapp:120363000000000001@g.us": true,
+		"group:120363000000000001@g.us":    true,
+		"+33612345678":                     false,
+		"33612345678@s.whatsapp.net":       false,
+		"@g.us":                            false,
+	} {
+		if _, ok := parseGroupJID(in); ok != want {
+			t.Errorf("parseGroupJID(%q) = %v, want %v", in, ok, want)
+		}
+	}
+}
+
+func TestSendToGroupNeedsConnection(t *testing.T) {
+	app, ctx, _ := newTestApp(t)
+	_, err := app.toolSendWhatsApp(ctx, map[string]any{"To": "120363000000000001@g.us", "Body": "hi"})
+	if err == nil || err.Error() != "WhatsApp Web is not connected" {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := app.toolGroups(ctx, nil); err == nil {
+		t.Fatal("listing groups while disconnected should fail")
 	}
 }
 

@@ -6,6 +6,9 @@
 //
 // One sidecar holds exactly one linked device, so the app is project-scoped:
 // every row it writes belongs to the install's project.
+//
+// One-to-one chats and groups are stored. Status updates (stories), broadcast
+// lists and channels are not: they are not conversations an agent answers.
 package main
 
 import (
@@ -18,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,6 +73,9 @@ type App struct {
 	qrEvent    string
 	status     string
 	lastErr    string
+
+	groupMu    sync.Mutex
+	groupNames map[string]string // group JID -> subject
 }
 
 func main() { sdk.Run(&App{}) }
@@ -133,6 +140,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/qr.png", Handler: a.handleQRPNG},
 		{Pattern: "/messages", Handler: a.handleMessages},
 		{Pattern: "/senders", Handler: a.handleSenders},
+		{Pattern: "/groups", Handler: a.handleGroups},
 	}
 }
 
@@ -164,9 +172,19 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "whatsapp_web_messages",
-			Description: "List recent locally-observed one-to-one WhatsApp messages. Args: limit? (default 50, max 200).",
-			InputSchema: schemaObject(map[string]any{"limit": map[string]any{"type": "integer"}}, nil),
-			Handler:     a.toolMessages,
+			Description: "List recent WhatsApp messages (one-to-one and group). Args: limit? (default 50, max 200), chat_type? (direct|group), chat? (a group JID like 1203...@g.us or a phone number, to read one conversation).",
+			InputSchema: schemaObject(map[string]any{
+				"limit":     map[string]any{"type": "integer"},
+				"chat_type": map[string]any{"type": "string", "enum": []string{"direct", "group"}},
+				"chat":      map[string]any{"type": "string"},
+			}, nil),
+			Handler: a.toolMessages,
+		},
+		{
+			Name:        "whatsapp_web_groups",
+			Description: "List the WhatsApp groups the linked account is in: jid (use it as To in send_whatsapp), name, participant count, whether only admins can post, and whether the linked account is an admin.",
+			InputSchema: schemaObject(map[string]any{}, nil),
+			Handler:     a.toolGroups,
 		},
 		{
 			Name:        "list_whatsapp_senders",
@@ -176,7 +194,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "send_whatsapp",
-			Description: "Provider-compatible WhatsApp text send. Args: To (required, international format e.g. +33612345678), Body (required), From? (must match the linked account if given). Fails if the number is not on WhatsApp.",
+			Description: "Provider-compatible WhatsApp text send. Args: To (required: a phone number in international format e.g. +33612345678, or a group JID from whatsapp_web_groups e.g. 120363...@g.us), Body (required), From? (must match the linked account if given). Fails if the number is not on WhatsApp or the account cannot post in the group.",
 			InputSchema: schemaObject(map[string]any{
 				"To":   map[string]any{"type": "string"},
 				"Body": map[string]any{"type": "string"},
@@ -364,6 +382,10 @@ func (a *App) handleWAEvent(client *whatsmeow.Client, evt any) {
 		a.persistWAEvent(client, v)
 	case *events.Receipt:
 		a.persistReceipt(v)
+	case *events.GroupInfo:
+		if v.Name != nil {
+			a.setGroupName(v.JID, v.Name.Name)
+		}
 	}
 }
 
@@ -487,11 +509,81 @@ func (a *App) markAccountDisconnected(client *whatsmeow.Client, reason, status s
 
 // ─── Messages ──────────────────────────────────────────────────────────
 
-// isDirectChat reports whether a chat is a one-to-one conversation. Groups,
-// status updates (status@broadcast), broadcast lists and channels are not
-// stored: this app is a 1:1 messaging provider.
-func isDirectChat(jid types.JID) bool {
-	return jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer
+// chatKind classifies a chat: "direct" for one-to-one chats, "group" for
+// groups, "" for everything that is not stored (status updates on
+// status@broadcast, broadcast lists, channels/newsletters).
+func chatKind(jid types.JID) string {
+	switch jid.Server {
+	case types.DefaultUserServer, types.HiddenUserServer:
+		return "direct"
+	case types.GroupServer:
+		return "group"
+	}
+	return ""
+}
+
+func (a *App) cachedGroupName(jid types.JID) (string, bool) {
+	a.groupMu.Lock()
+	defer a.groupMu.Unlock()
+	name, ok := a.groupNames[jid.String()]
+	return name, ok
+}
+
+func (a *App) setGroupName(jid types.JID, name string) {
+	a.groupMu.Lock()
+	defer a.groupMu.Unlock()
+	if a.groupNames == nil {
+		a.groupNames = map[string]string{}
+	}
+	a.groupNames[jid.String()] = name
+}
+
+// groupName returns a group's subject, asking WhatsApp once per group and
+// caching the answer. Name changes arrive as GroupInfo events.
+func (a *App) groupName(client *whatsmeow.Client, jid types.JID) string {
+	if name, ok := a.cachedGroupName(jid); ok {
+		return name
+	}
+	if client == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), checkTimeout)
+	defer cancel()
+	info, err := client.GetGroupInfo(ctx, jid)
+	if err != nil || info == nil {
+		return ""
+	}
+	a.setGroupName(jid, info.Name)
+	return info.Name
+}
+
+// mentionsAccount reports whether a message @mentions the linked account,
+// whether WhatsApp addressed it by phone number or by LID.
+func mentionsAccount(client *whatsmeow.Client, msg *waProto.Message) bool {
+	if client == nil || client.Store == nil || client.Store.ID == nil || msg == nil {
+		return false
+	}
+	own := map[string]bool{client.Store.ID.ToNonAD().String(): true}
+	if !client.Store.LID.IsEmpty() {
+		own[client.Store.LID.ToNonAD().String()] = true
+	}
+	var ci *waProto.ContextInfo
+	switch {
+	case msg.GetExtendedTextMessage() != nil:
+		ci = msg.GetExtendedTextMessage().GetContextInfo()
+	case msg.GetImageMessage() != nil:
+		ci = msg.GetImageMessage().GetContextInfo()
+	case msg.GetVideoMessage() != nil:
+		ci = msg.GetVideoMessage().GetContextInfo()
+	case msg.GetDocumentMessage() != nil:
+		ci = msg.GetDocumentMessage().GetContextInfo()
+	}
+	for _, m := range ci.GetMentionedJID() {
+		if jid, err := types.ParseJID(m); err == nil && own[jid.ToNonAD().String()] {
+			return true
+		}
+	}
+	return false
 }
 
 // resolvePhone turns a JID into an E.164 phone. Newer WhatsApp traffic
@@ -524,7 +616,8 @@ func (a *App) persistWAEvent(client *whatsmeow.Client, evt *events.Message) {
 	if db == nil || evt == nil || evt.Message == nil {
 		return
 	}
-	if evt.Info.IsGroup || !isDirectChat(evt.Info.Chat) {
+	kind := chatKind(evt.Info.Chat)
+	if kind == "" {
 		return
 	}
 	body, ok := messageText(evt.Message)
@@ -536,12 +629,22 @@ func (a *App) persistWAEvent(client *whatsmeow.Client, evt *events.Message) {
 	direction, status := "in", "received"
 	from := resolvePhone(client, evt.Info.Sender, evt.Info.SenderAlt)
 	to := self
+	chatName := ""
+	senderName := evt.Info.PushName
+	if kind == "group" {
+		to = evt.Info.Chat.String()
+		chatName = a.groupName(client, evt.Info.Chat)
+	}
 	if evt.Info.IsFromMe {
 		// Sent from the phone (or another linked device).
 		direction, status = "out", "sent"
 		from = self
-		to = resolvePhone(client, evt.Info.Chat, evt.Info.RecipientAlt)
+		senderName = ""
+		if kind == "direct" {
+			to = resolvePhone(client, evt.Info.Chat, evt.Info.RecipientAlt)
+		}
 	}
+	mentionsMe := kind == "group" && !evt.Info.IsFromMe && mentionsAccount(client, evt.Message)
 	raw, _ := json.Marshal(evt.RawMessage)
 	occurred := evt.Info.Timestamp
 	if occurred.IsZero() {
@@ -549,9 +652,11 @@ func (a *App) persistWAEvent(client *whatsmeow.Client, evt *events.Message) {
 	}
 	res, err := db.Exec(
 		`INSERT OR IGNORE INTO messages
-			(project_id, direction, from_addr, to_addr, chat_jid, sender_jid, message_id, body_text, status, raw_json, occurred_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(project_id, direction, from_addr, to_addr, chat_jid, sender_jid, message_id, body_text, status, raw_json, occurred_at,
+			 chat_type, chat_name, sender_name, mentions_me)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		pid, direction, from, to, evt.Info.Chat.String(), evt.Info.Sender.String(), string(evt.Info.ID), body, status, string(raw), occurred.UTC().Format(time.RFC3339),
+		kind, chatName, senderName, boolInt(mentionsMe),
 	)
 	if err != nil {
 		return
@@ -561,11 +666,29 @@ func (a *App) persistWAEvent(client *whatsmeow.Client, evt *events.Message) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return
 	}
-	if direction == "in" {
-		a.ctx.EmitWithProject("message.received", pid, map[string]any{
-			"from": from, "to": to, "body_text": body, "message_id": string(evt.Info.ID),
-		})
+	if direction != "in" {
+		return
 	}
+	if kind == "group" {
+		// Its own topic, so listeners for direct messages never mistake group
+		// chatter for someone writing to the account.
+		a.ctx.EmitWithProject("group_message.received", pid, map[string]any{
+			"group_jid": evt.Info.Chat.String(), "group_name": chatName,
+			"from": from, "sender_name": senderName,
+			"body_text": body, "message_id": string(evt.Info.ID), "mentions_me": mentionsMe,
+		})
+		return
+	}
+	a.ctx.EmitWithProject("message.received", pid, map[string]any{
+		"from": from, "to": to, "body_text": body, "message_id": string(evt.Info.ID),
+	})
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // statusRankSQL ranks message statuses so a late receipt never moves a
@@ -615,9 +738,13 @@ func (a *App) sendText(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 	if body == "" {
 		return nil, errors.New("Body required")
 	}
-	toPhone := normalizePhone(toRaw)
-	if toPhone == "" {
-		return nil, fmt.Errorf("invalid WhatsApp number %q: use international format, e.g. +33612345678", toRaw)
+	groupJID, isGroup := parseGroupJID(toRaw)
+	toPhone := ""
+	if !isGroup {
+		toPhone = normalizePhone(toRaw)
+		if toPhone == "" {
+			return nil, fmt.Errorf("invalid WhatsApp number %q: use international format, e.g. +33612345678, or a group JID from whatsapp_web_groups", toRaw)
+		}
 	}
 
 	acc := a.accountSnapshot()
@@ -637,18 +764,28 @@ func (a *App) sendText(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 		return nil, errors.New("WhatsApp Web client not ready")
 	}
 
-	checkCtx, cancelCheck := context.WithTimeout(context.Background(), checkTimeout)
-	found, err := client.IsOnWhatsApp(checkCtx, []string{toPhone})
-	cancelCheck()
-	if err != nil {
-		return nil, fmt.Errorf("check %s on WhatsApp: %w", toPhone, err)
-	}
-	if len(found) == 0 || !found[0].IsIn {
-		return nil, fmt.Errorf("%s is not on WhatsApp", toPhone)
-	}
-	jid := found[0].JID
-	if jid.IsEmpty() {
-		jid = types.NewJID(strings.TrimPrefix(toPhone, "+"), types.DefaultUserServer)
+	var jid types.JID
+	chatType, chatName, toAddr := "direct", "", toPhone
+	if isGroup {
+		info, err := a.checkGroupPostable(client, groupJID)
+		if err != nil {
+			return nil, err
+		}
+		jid, chatType, chatName, toAddr = groupJID, "group", info.Name, groupJID.String()
+	} else {
+		checkCtx, cancelCheck := context.WithTimeout(context.Background(), checkTimeout)
+		found, err := client.IsOnWhatsApp(checkCtx, []string{toPhone})
+		cancelCheck()
+		if err != nil {
+			return nil, fmt.Errorf("check %s on WhatsApp: %w", toPhone, err)
+		}
+		if len(found) == 0 || !found[0].IsIn {
+			return nil, fmt.Errorf("%s is not on WhatsApp", toPhone)
+		}
+		jid = found[0].JID
+		if jid.IsEmpty() {
+			jid = types.NewJID(strings.TrimPrefix(toPhone, "+"), types.DefaultUserServer)
+		}
 	}
 
 	sendCtx, cancelSend := context.WithTimeout(context.Background(), sendTimeout)
@@ -665,26 +802,108 @@ func (a *App) sendText(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 	if db := a.db(); db != nil {
 		_, _ = db.Exec(
 			`INSERT OR IGNORE INTO messages
-				(project_id, direction, from_addr, to_addr, chat_jid, sender_jid, message_id, body_text, status, raw_json, occurred_at)
-			 VALUES (?, 'out', ?, ?, ?, ?, ?, ?, 'sent', '{}', ?)`,
-			pid, acc.Phone, toPhone, jid.String(), acc.JID, string(resp.ID), body, sentAt.UTC().Format(time.RFC3339),
+				(project_id, direction, from_addr, to_addr, chat_jid, sender_jid, message_id, body_text, status, raw_json, occurred_at, chat_type, chat_name)
+			 VALUES (?, 'out', ?, ?, ?, ?, ?, ?, 'sent', '{}', ?, ?, ?)`,
+			pid, acc.Phone, toAddr, jid.String(), acc.JID, string(resp.ID), body, sentAt.UTC().Format(time.RFC3339), chatType, chatName,
 		)
 	}
 	if a.ctx != nil {
-		a.ctx.EmitWithProject("message.sent", pid, map[string]any{
-			"from": acc.Phone, "to": toPhone, "body_text": body, "message_id": string(resp.ID),
-		})
+		payload := map[string]any{
+			"from": acc.Phone, "to": toAddr, "body_text": body, "message_id": string(resp.ID), "chat_type": chatType,
+		}
+		if chatType == "group" {
+			payload["group_name"] = chatName
+		}
+		a.ctx.EmitWithProject("message.sent", pid, payload)
 	}
-	return map[string]any{
+	out := map[string]any{
 		"sid":         string(resp.ID),
 		"id":          string(resp.ID),
 		"from":        acc.Phone,
-		"to":          toPhone,
+		"to":          toAddr,
+		"chat_type":   chatType,
 		"status":      "sent",
 		"timestamp":   sentAt.UTC().Format(time.RFC3339),
 		"provider":    "whatsapp-web",
 		"session_jid": acc.JID,
-	}, nil
+	}
+	if chatType == "group" {
+		out["group_name"] = chatName
+	}
+	return out, nil
+}
+
+// checkGroupPostable confirms the linked account is in the group and may post
+// there (announcement groups only accept admins).
+func (a *App) checkGroupPostable(client *whatsmeow.Client, jid types.JID) (*types.GroupInfo, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), checkTimeout)
+	defer cancel()
+	info, err := client.GetGroupInfo(ctx, jid)
+	if err != nil || info == nil {
+		return nil, fmt.Errorf("group %s not found, or the linked account is not a member: %v", jid, err)
+	}
+	a.setGroupName(jid, info.Name)
+	if info.IsAnnounce && !isGroupAdmin(client, info) {
+		return nil, fmt.Errorf("only admins can post in %q", info.Name)
+	}
+	return info, nil
+}
+
+func isGroupAdmin(client *whatsmeow.Client, info *types.GroupInfo) bool {
+	if client == nil || client.Store == nil || client.Store.ID == nil || info == nil {
+		return false
+	}
+	own := client.Store.ID.ToNonAD().User
+	lid := client.Store.LID.ToNonAD().User
+	for _, p := range info.Participants {
+		if !p.IsAdmin && !p.IsSuperAdmin {
+			continue
+		}
+		if p.JID.User == own || (lid != "" && p.JID.User == lid) || p.PhoneNumber.User == own || (lid != "" && p.LID.User == lid) {
+			return true
+		}
+	}
+	return false
+}
+
+type groupRow struct {
+	JID          string `json:"jid"`
+	Name         string `json:"name"`
+	Participants int    `json:"participants"`
+	AdminsOnly   bool   `json:"admins_only"`
+	IsAdmin      bool   `json:"is_admin"`
+}
+
+func (a *App) listGroups() ([]groupRow, error) {
+	acc := a.accountSnapshot()
+	if !acc.Connected || !acc.LoggedIn {
+		return nil, errors.New("WhatsApp Web is not connected")
+	}
+	a.mu.Lock()
+	client := a.client
+	a.mu.Unlock()
+	if client == nil {
+		return nil, errors.New("WhatsApp Web client not ready")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sendTimeout)
+	defer cancel()
+	groups, err := client.GetJoinedGroups(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list groups: %w", err)
+	}
+	out := make([]groupRow, 0, len(groups))
+	for _, g := range groups {
+		if g == nil {
+			continue
+		}
+		a.setGroupName(g.JID, g.Name)
+		out = append(out, groupRow{
+			JID: g.JID.String(), Name: g.Name, Participants: len(g.Participants),
+			AdminsOnly: g.IsAnnounce, IsAdmin: isGroupAdmin(client, g),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
+	return out, nil
 }
 
 func (a *App) listSenders() map[string]any {
@@ -803,7 +1022,19 @@ func (a *App) toolLogout(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 }
 
 func (a *App) toolMessages(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	return map[string]any{"messages": a.recentMessages(intArg(args, "limit", 50))}, nil
+	return map[string]any{"messages": a.recentMessages(messageFilter{
+		Limit:    intArg(args, "limit", 50),
+		ChatType: strArg(args, "chat_type"),
+		Chat:     strArg(args, "chat"),
+	})}, nil
+}
+
+func (a *App) toolGroups(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	groups, err := a.listGroups()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"groups": groups}, nil
 }
 
 func (a *App) toolListWhatsAppSenders(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -872,33 +1103,72 @@ func (a *App) handleQRPNG(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	writeJSON(w, http.StatusOK, map[string]any{"messages": a.recentMessages(limit)})
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	writeJSON(w, http.StatusOK, map[string]any{"messages": a.recentMessages(messageFilter{
+		Limit: limit, ChatType: q.Get("chat_type"), Chat: q.Get("chat"),
+	})})
+}
+
+func (a *App) handleGroups(w http.ResponseWriter, r *http.Request) {
+	groups, err := a.listGroups()
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"groups": groups})
 }
 
 func (a *App) handleSenders(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.listSenders())
 }
 
-func (a *App) recentMessages(limit int) []messageRow {
+type messageFilter struct {
+	Limit    int
+	ChatType string // "", "direct" or "group"
+	Chat     string // group JID or phone number
+}
+
+func (a *App) recentMessages(f messageFilter) []messageRow {
 	out := []messageRow{}
 	db := a.db()
 	if db == nil {
 		return out
 	}
+	limit := f.Limit
 	if limit <= 0 {
 		limit = 50
 	}
 	if limit > 200 {
 		limit = 200
 	}
+	where := []string{"project_id = ?"}
+	args := []any{a.projectID()}
+	switch f.ChatType {
+	case "direct", "group":
+		where = append(where, "chat_type = ?")
+		args = append(args, f.ChatType)
+	}
+	if chat := strings.TrimSpace(f.Chat); chat != "" {
+		if g, ok := parseGroupJID(chat); ok {
+			where = append(where, "chat_jid = ?")
+			args = append(args, g.String())
+		} else if p := normalizePhone(chat); p != "" {
+			where = append(where, "chat_type = 'direct' AND ((direction = 'in' AND from_addr = ?) OR (direction = 'out' AND to_addr = ?))")
+			args = append(args, p, p)
+		} else {
+			return out
+		}
+	}
+	args = append(args, limit)
 	rows, err := db.Query(
-		`SELECT id, direction, from_addr, to_addr, message_id, body_text, status, occurred_at
+		`SELECT id, direction, from_addr, to_addr, chat_jid, chat_type, chat_name, sender_name, mentions_me,
+		        message_id, body_text, status, occurred_at
 		   FROM messages
-		  WHERE project_id = ?
+		  WHERE `+strings.Join(where, " AND ")+`
 		  ORDER BY occurred_at DESC, id DESC
 		  LIMIT ?`,
-		a.projectID(), limit,
+		args...,
 	)
 	if err != nil {
 		return out
@@ -906,9 +1176,12 @@ func (a *App) recentMessages(limit int) []messageRow {
 	defer rows.Close()
 	for rows.Next() {
 		var m messageRow
-		if err := rows.Scan(&m.ID, &m.Direction, &m.From, &m.To, &m.MessageID, &m.BodyText, &m.Status, &m.OccurredAt); err != nil {
+		var mentions int
+		if err := rows.Scan(&m.ID, &m.Direction, &m.From, &m.To, &m.ChatJID, &m.ChatType, &m.ChatName, &m.SenderName, &mentions,
+			&m.MessageID, &m.BodyText, &m.Status, &m.OccurredAt); err != nil {
 			continue
 		}
+		m.MentionsMe = mentions == 1
 		out = append(out, m)
 	}
 	return out
@@ -936,6 +1209,11 @@ type messageRow struct {
 	Direction  string `json:"direction"`
 	From       string `json:"from"`
 	To         string `json:"to"`
+	ChatJID    string `json:"chat_jid"`
+	ChatType   string `json:"chat_type"`
+	ChatName   string `json:"chat_name,omitempty"`
+	SenderName string `json:"sender_name,omitempty"`
+	MentionsMe bool   `json:"mentions_me,omitempty"`
 	MessageID  string `json:"message_id"`
 	BodyText   string `json:"body_text"`
 	Status     string `json:"status"`
@@ -1023,6 +1301,22 @@ func phoneFromJID(jid types.JID) string {
 		}
 	}
 	return "+" + jid.User
+}
+
+// parseGroupJID accepts a group JID ("120363…@g.us", optionally prefixed with
+// "whatsapp:" or "group:").
+func parseGroupJID(raw string) (types.JID, bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "whatsapp:")
+	s = strings.TrimPrefix(s, "group:")
+	if !strings.HasSuffix(s, "@"+types.GroupServer) {
+		return types.EmptyJID, false
+	}
+	jid, err := types.ParseJID(s)
+	if err != nil || jid.User == "" {
+		return types.EmptyJID, false
+	}
+	return jid, true
 }
 
 // normalizePhone returns an E.164 number ("+" and 8–15 digits, no leading
