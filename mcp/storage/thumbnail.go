@@ -68,7 +68,7 @@ func (a *App) httpThumbnail(w http.ResponseWriter, r *http.Request, id int64) {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	file, err := scanFile(globalCtx.AppDB().QueryRowContext(r.Context(),
+	file, err := scanFile(globalCtx.AppReadDB().QueryRowContext(r.Context(),
 		"SELECT "+fileSelectColumns+" FROM files WHERE id = ? AND project_id = ? AND deleted_at IS NULL", id, pid), false)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, "could not read file metadata")

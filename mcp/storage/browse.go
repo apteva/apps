@@ -91,7 +91,9 @@ func (a *App) httpBrowse(w http.ResponseWriter, r *http.Request) {
 		limit = 25
 	}
 	offset, _ := strconv.Atoi(q.Get("offset"))
-	page, err := browseFolder(r.Context(), globalCtx.AppDB(), pid, folder, limit, max(0, offset), q.Get("sort") == "name_desc")
+	// Read pool: a deep page of a large folder sorts the whole folder, and
+	// on the single writer connection that held up every upload meanwhile.
+	page, err := browseFolder(r.Context(), globalCtx.AppReadDB(), pid, folder, limit, max(0, offset), q.Get("sort") == "name_desc")
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return

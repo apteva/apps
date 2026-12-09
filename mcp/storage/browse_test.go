@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -14,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"time"
 )
 
 func TestDashboardBrowsePaginatesFoldersAndFiles(t *testing.T) {
@@ -167,5 +170,64 @@ func TestPosterCreatesSmallJPEGWhenFFmpegIsAvailable(t *testing.T) {
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(poster))
 	if err != nil || cfg.Width != 96 || cfg.Height != 48 {
 		t.Fatalf("poster dimensions %+v (%v)", cfg, err)
+	}
+}
+
+// A deep page of a large folder sorts the whole folder. It must run on the
+// read pool so it never holds the single writer connection uploads need.
+func TestDashboardBrowseDoesNotNeedTheWriter(t *testing.T) {
+	ctx := newTestCtx(t)
+	writer := ctx.AppDB()
+	if _, err := writer.Exec("INSERT INTO files(project_id,name,folder,storage_key) VALUES('test-proj','a.jpg','/pics/','k1')"); err != nil {
+		t.Fatal(err)
+	}
+	// A separate read pool with the same schema stands in for production's.
+	reader, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "read.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	rows, err := writer.Query("SELECT sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema []string
+	for rows.Next() {
+		var stmt string
+		_ = rows.Scan(&stmt)
+		schema = append(schema, stmt)
+	}
+	rows.Close()
+	for _, stmt := range append(schema, "INSERT INTO files(project_id,name,folder,storage_key) VALUES('test-proj','a.jpg','/pics/','k1')") {
+		if _, err := reader.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	defer ctx.SetAppReadDBForTest(reader)()
+
+	// Take the writer's only connection, as a long upload commit would.
+	writer.SetMaxOpenConns(1)
+	held, err := writer.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodGet, "/browse?folder=/pics/", nil)
+		req.Header.Set("X-User-ID", "1")
+		rec := httptest.NewRecorder()
+		(&App{}).httpBrowse(rec, req)
+		done <- rec
+	}()
+	select {
+	case rec := <-done:
+		var page browsePage
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &page) != nil || page.TotalFiles != 1 {
+			t.Fatalf("browse: %d %s", rec.Code, rec.Body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("browse waited for the writer connection")
 	}
 }
