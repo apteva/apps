@@ -31,6 +31,7 @@ import (
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -141,6 +142,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/messages", Handler: a.handleMessages},
 		{Pattern: "/senders", Handler: a.handleSenders},
 		{Pattern: "/groups", Handler: a.handleGroups},
+		{Pattern: "/chats", Handler: a.handleChats},
 	}
 }
 
@@ -172,13 +174,24 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "whatsapp_web_messages",
-			Description: "List recent WhatsApp messages (one-to-one and group). Args: limit? (default 50, max 200), chat_type? (direct|group), chat? (a group JID like 1203...@g.us or a phone number, to read one conversation).",
+			Description: "List recent WhatsApp messages (one-to-one and group), newest first. Args: limit? (default 50, max 200), chat_type? (direct|group), chat? (one conversation: a thread_id from whatsapp_web_chats, a group JID like 1203...@g.us, or a phone number), before? (message id, to page further back).",
 			InputSchema: schemaObject(map[string]any{
 				"limit":     map[string]any{"type": "integer"},
 				"chat_type": map[string]any{"type": "string", "enum": []string{"direct", "group"}},
 				"chat":      map[string]any{"type": "string"},
+				"before":    map[string]any{"type": "integer"},
 			}, nil),
 			Handler: a.toolMessages,
+		},
+		{
+			Name:        "whatsapp_web_chats",
+			Description: "List WhatsApp conversations (one-to-one and group), most recent first, with name, last message and message count. Includes chat history imported when the phone was linked. Pass a chat's thread_id as chat to whatsapp_web_messages to read it. Args: limit? (default 100, max 500), chat_type? (direct|group), query? (name or number contains).",
+			InputSchema: schemaObject(map[string]any{
+				"limit":     map[string]any{"type": "integer"},
+				"chat_type": map[string]any{"type": "string", "enum": []string{"direct", "group"}},
+				"query":     map[string]any{"type": "string"},
+			}, nil),
+			Handler: a.toolChats,
 		},
 		{
 			Name:        "whatsapp_web_groups",
@@ -385,7 +398,18 @@ func (a *App) handleWAEvent(client *whatsmeow.Client, evt any) {
 	case *events.GroupInfo:
 		if v.Name != nil {
 			a.setGroupName(v.JID, v.Name.Name)
+			if db := a.db(); db != nil {
+				setChatName(db, a.projectID(), v.JID.String(), "group", v.JID.String(), v.Name.Name, "group")
+			}
 		}
+	case *events.HistorySync:
+		a.importHistory(client, v)
+	case *events.Contact:
+		if v.Action != nil {
+			a.updateContactName(client, v.JID, firstNonEmpty(v.Action.GetFullName(), v.Action.GetFirstName()), "contact")
+		}
+	case *events.PushName:
+		a.updateContactName(client, v.JID, v.NewPushName, "push")
 	}
 }
 
@@ -611,77 +635,305 @@ func resolvePhone(client *whatsmeow.Client, jid, alt types.JID) string {
 	return jid.ToNonAD().String()
 }
 
-func (a *App) persistWAEvent(client *whatsmeow.Client, evt *events.Message) {
-	db := a.db()
-	if db == nil || evt == nil || evt.Message == nil {
-		return
+// execer is *sql.DB or *sql.Tx.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+// storedMessage is one message row as it is written.
+type storedMessage struct {
+	Kind, ThreadID, ChatJID, ChatName      string
+	Direction, Status, From, To            string
+	SenderJID, SenderName, MessageID, Body string
+	Raw                                    string
+	MentionsMe                             bool
+	OccurredAt                             time.Time
+}
+
+// buildMessage turns a WhatsApp message into a row, or ok=false for traffic
+// that is not stored. groupName supplies the group subject (a network lookup
+// for live messages, the conversation name for history).
+func buildMessage(client *whatsmeow.Client, evt *events.Message, groupName func(types.JID) string) (*storedMessage, bool) {
+	if evt == nil || evt.Message == nil {
+		return nil, false
 	}
 	kind := chatKind(evt.Info.Chat)
 	if kind == "" {
-		return
+		return nil, false
 	}
 	body, ok := messageText(evt.Message)
 	if !ok {
-		return // reactions, edits, deletes, poll votes, key shares, …
+		return nil, false // reactions, edits, deletes, poll votes, key shares, …
 	}
-	pid := a.projectID()
 	self := phoneFromJID(accountJID(client))
-	direction, status := "in", "received"
-	from := resolvePhone(client, evt.Info.Sender, evt.Info.SenderAlt)
-	to := self
-	chatName := ""
-	senderName := evt.Info.PushName
+	m := &storedMessage{
+		Kind: kind, ChatJID: evt.Info.Chat.String(), Direction: "in", Status: "received",
+		From: resolvePhone(client, evt.Info.Sender, evt.Info.SenderAlt), To: self,
+		SenderJID: evt.Info.Sender.String(), SenderName: evt.Info.PushName,
+		MessageID: string(evt.Info.ID), Body: body, Raw: "{}", OccurredAt: evt.Info.Timestamp,
+	}
 	if kind == "group" {
-		to = evt.Info.Chat.String()
-		chatName = a.groupName(client, evt.Info.Chat)
+		m.To = m.ChatJID
+		if groupName != nil {
+			m.ChatName = groupName(evt.Info.Chat)
+		}
 	}
 	if evt.Info.IsFromMe {
 		// Sent from the phone (or another linked device).
-		direction, status = "out", "sent"
-		from = self
-		senderName = ""
+		m.Direction, m.Status, m.From, m.SenderName = "out", "sent", self, ""
 		if kind == "direct" {
-			to = resolvePhone(client, evt.Info.Chat, evt.Info.RecipientAlt)
+			m.To = resolvePhone(client, evt.Info.Chat, evt.Info.RecipientAlt)
 		}
 	}
-	mentionsMe := kind == "group" && !evt.Info.IsFromMe && mentionsAccount(client, evt.Message)
-	raw, _ := json.Marshal(evt.RawMessage)
-	occurred := evt.Info.Timestamp
-	if occurred.IsZero() {
-		occurred = time.Now()
+	m.MentionsMe = kind == "group" && !evt.Info.IsFromMe && mentionsAccount(client, evt.Message)
+	switch {
+	case kind == "group":
+		m.ThreadID = m.ChatJID
+	case m.Direction == "in":
+		m.ThreadID = m.From
+	default:
+		m.ThreadID = m.To
 	}
-	res, err := db.Exec(
+	if m.OccurredAt.IsZero() {
+		m.OccurredAt = time.Now()
+	}
+	return m, true
+}
+
+func insertMessage(x execer, pid string, m *storedMessage) bool {
+	res, err := x.Exec(
 		`INSERT OR IGNORE INTO messages
 			(project_id, direction, from_addr, to_addr, chat_jid, sender_jid, message_id, body_text, status, raw_json, occurred_at,
-			 chat_type, chat_name, sender_name, mentions_me)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		pid, direction, from, to, evt.Info.Chat.String(), evt.Info.Sender.String(), string(evt.Info.ID), body, status, string(raw), occurred.UTC().Format(time.RFC3339),
-		kind, chatName, senderName, boolInt(mentionsMe),
+			 chat_type, chat_name, sender_name, mentions_me, thread_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		pid, m.Direction, m.From, m.To, m.ChatJID, m.SenderJID, m.MessageID, m.Body, m.Status, m.Raw, m.OccurredAt.UTC().Format(time.RFC3339),
+		m.Kind, m.ChatName, m.SenderName, boolInt(m.MentionsMe), m.ThreadID,
 	)
 	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+// Name sources, strongest first. A weaker source never replaces a stronger one.
+var nameRank = map[string]int{"": 0, "push": 1, "history": 2, "group": 3, "contact": 3}
+
+// setChatName records a thread's display name. Address-book names and group
+// subjects win over WhatsApp profile (push) names.
+func setChatName(x execer, pid, threadID, kind, chatJID, name, source string) {
+	name = strings.TrimSpace(name)
+	if threadID == "" {
 		return
+	}
+	_, _ = x.Exec(
+		`INSERT INTO chats (project_id, thread_id, chat_type, chat_jid, name, name_source, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(project_id, thread_id) DO UPDATE SET
+		   chat_jid = CASE WHEN excluded.chat_jid <> '' THEN excluded.chat_jid ELSE chats.chat_jid END,
+		   name = CASE WHEN excluded.name <> '' AND ? >= (CASE chats.name_source WHEN 'contact' THEN 3 WHEN 'group' THEN 3 WHEN 'history' THEN 2 WHEN 'push' THEN 1 ELSE 0 END)
+		               THEN excluded.name ELSE chats.name END,
+		   name_source = CASE WHEN excluded.name <> '' AND ? >= (CASE chats.name_source WHEN 'contact' THEN 3 WHEN 'group' THEN 3 WHEN 'history' THEN 2 WHEN 'push' THEN 1 ELSE 0 END)
+		               THEN excluded.name_source ELSE chats.name_source END,
+		   updated_at = CURRENT_TIMESTAMP`,
+		pid, threadID, kind, chatJID, name, source, nameRank[source], nameRank[source],
+	)
+}
+
+// contactName returns the address-book (or business, or profile) name
+// WhatsApp synced for a contact, trying the phone JID and the LID.
+func contactName(client *whatsmeow.Client, jids ...types.JID) (string, string) {
+	if client == nil || client.Store == nil || client.Store.Contacts == nil {
+		return "", ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, jid := range jids {
+		if jid.IsEmpty() {
+			continue
+		}
+		info, err := client.Store.Contacts.GetContact(ctx, jid.ToNonAD())
+		if err != nil || !info.Found {
+			continue
+		}
+		if n := firstNonEmpty(info.FullName, info.FirstName, info.BusinessName); n != "" {
+			return n, "contact"
+		}
+		if info.PushName != "" {
+			return info.PushName, "push"
+		}
+	}
+	return "", ""
+}
+
+// nameDirectThread names a one-to-one thread from the contact store, falling
+// back to the sender's profile name on the message.
+func (a *App) nameDirectThread(x execer, client *whatsmeow.Client, pid string, m *storedMessage, chat, alt types.JID) {
+	var jids []types.JID
+	if p := normalizePhone(m.ThreadID); p != "" {
+		jids = append(jids, types.NewJID(strings.TrimPrefix(p, "+"), types.DefaultUserServer))
+	}
+	jids = append(jids, chat, alt)
+	if name, src := contactName(client, jids...); name != "" {
+		setChatName(x, pid, m.ThreadID, "direct", m.ChatJID, name, src)
+		return
+	}
+	if m.Direction == "in" && m.SenderName != "" {
+		setChatName(x, pid, m.ThreadID, "direct", m.ChatJID, m.SenderName, "push")
+		return
+	}
+	setChatName(x, pid, m.ThreadID, "direct", m.ChatJID, "", "")
+}
+
+func (a *App) persistWAEvent(client *whatsmeow.Client, evt *events.Message) {
+	db := a.db()
+	if db == nil {
+		return
+	}
+	m, ok := buildMessage(client, evt, func(j types.JID) string { return a.groupName(client, j) })
+	if !ok {
+		return
+	}
+	pid := a.projectID()
+	raw, _ := json.Marshal(evt.RawMessage)
+	m.Raw = string(raw)
+	inserted := insertMessage(db, pid, m)
+	if m.Kind == "group" {
+		setChatName(db, pid, m.ThreadID, "group", m.ChatJID, m.ChatName, "group")
+	} else {
+		alt := evt.Info.SenderAlt
+		if evt.Info.IsFromMe {
+			alt = evt.Info.RecipientAlt
+		}
+		a.nameDirectThread(db, client, pid, m, evt.Info.Chat, alt)
 	}
 	// A redelivered message hits the unique index and inserts nothing: do
 	// not announce it twice.
-	if n, _ := res.RowsAffected(); n == 0 {
+	if !inserted || m.Direction != "in" {
 		return
 	}
-	if direction != "in" {
-		return
-	}
-	if kind == "group" {
+	if m.Kind == "group" {
 		// Its own topic, so listeners for direct messages never mistake group
 		// chatter for someone writing to the account.
 		a.ctx.EmitWithProject("group_message.received", pid, map[string]any{
-			"group_jid": evt.Info.Chat.String(), "group_name": chatName,
-			"from": from, "sender_name": senderName,
-			"body_text": body, "message_id": string(evt.Info.ID), "mentions_me": mentionsMe,
+			"group_jid": m.ChatJID, "group_name": m.ChatName,
+			"from": m.From, "sender_name": m.SenderName,
+			"body_text": m.Body, "message_id": m.MessageID, "mentions_me": m.MentionsMe,
 		})
 		return
 	}
 	a.ctx.EmitWithProject("message.received", pid, map[string]any{
-		"from": from, "to": to, "body_text": body, "message_id": string(evt.Info.ID),
+		"from": m.From, "to": m.To, "body_text": m.Body, "message_id": m.MessageID,
 	})
+}
+
+func historyStatus(s waWeb.WebMessageInfo_Status) string {
+	switch s {
+	case waWeb.WebMessageInfo_PLAYED:
+		return "played"
+	case waWeb.WebMessageInfo_READ:
+		return "read"
+	case waWeb.WebMessageInfo_DELIVERY_ACK:
+		return "delivered"
+	}
+	return "sent"
+}
+
+// importHistory stores the chat history the phone sends after pairing. These
+// are past messages: nothing is announced, so agents never answer old chats.
+func (a *App) importHistory(client *whatsmeow.Client, evt *events.HistorySync) {
+	db := a.db()
+	if db == nil || evt == nil || evt.Data == nil {
+		return
+	}
+	pid := a.projectID()
+	tx, err := db.Begin()
+	if err != nil {
+		return
+	}
+	imported := 0
+	for _, conv := range evt.Data.GetConversations() {
+		chat, err := types.ParseJID(conv.GetID())
+		if err != nil {
+			continue
+		}
+		kind := chatKind(chat)
+		if kind == "" {
+			continue
+		}
+		convName := firstNonEmpty(conv.GetName(), conv.GetDisplayName())
+		if kind == "group" && convName != "" {
+			a.setGroupName(chat, convName)
+		}
+		named := false
+		for _, hm := range conv.GetMessages() {
+			web := hm.GetMessage()
+			if web == nil {
+				continue
+			}
+			msgEvt, err := client.ParseWebMessage(chat, web)
+			if err != nil {
+				continue
+			}
+			m, ok := buildMessage(client, msgEvt, func(types.JID) string { return convName })
+			if !ok {
+				continue
+			}
+			if m.Direction == "out" {
+				m.Status = historyStatus(web.GetStatus())
+			}
+			if insertMessage(tx, pid, m) {
+				imported++
+			}
+			if named {
+				continue
+			}
+			named = true
+			if kind == "group" {
+				setChatName(tx, pid, m.ThreadID, "group", m.ChatJID, convName, "group")
+				continue
+			}
+			alt, _ := types.ParseJID(firstNonEmpty(conv.GetPnJID(), conv.GetLidJID()))
+			a.nameDirectThread(tx, client, pid, m, chat, alt)
+			if convName != "" {
+				setChatName(tx, pid, m.ThreadID, "direct", m.ChatJID, convName, "history")
+			}
+		}
+	}
+	for _, pn := range evt.Data.GetPushnames() {
+		jid, err := types.ParseJID(pn.GetID())
+		if err != nil || pn.GetPushname() == "" {
+			continue
+		}
+		if p := resolvePhone(client, jid, types.EmptyJID); p != "" {
+			_, _ = tx.Exec(`UPDATE chats SET name = ?, name_source = 'push', updated_at = CURRENT_TIMESTAMP
+			                 WHERE project_id = ? AND thread_id = ? AND name = ''`, pn.GetPushname(), pid, p)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return
+	}
+	if a.ctx != nil && imported > 0 {
+		a.ctx.Logger().Info("whatsapp-web imported history", "messages", imported, "sync_type", evt.Data.GetSyncType().String())
+	}
+}
+
+// updateContactName applies an address-book name change synced from the phone.
+func (a *App) updateContactName(client *whatsmeow.Client, jid types.JID, name, source string) {
+	db := a.db()
+	if db == nil || name == "" {
+		return
+	}
+	p := resolvePhone(client, jid, types.EmptyJID)
+	if normalizePhone(p) == "" {
+		return
+	}
+	var exists int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM chats WHERE project_id = ? AND thread_id = ?`, a.projectID(), p).Scan(&exists)
+	if exists == 0 {
+		return
+	}
+	setChatName(db, a.projectID(), p, "direct", "", name, source)
 }
 
 func boolInt(b bool) int {
@@ -802,10 +1054,17 @@ func (a *App) sendText(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 	if db := a.db(); db != nil {
 		_, _ = db.Exec(
 			`INSERT OR IGNORE INTO messages
-				(project_id, direction, from_addr, to_addr, chat_jid, sender_jid, message_id, body_text, status, raw_json, occurred_at, chat_type, chat_name)
-			 VALUES (?, 'out', ?, ?, ?, ?, ?, ?, 'sent', '{}', ?, ?, ?)`,
-			pid, acc.Phone, toAddr, jid.String(), acc.JID, string(resp.ID), body, sentAt.UTC().Format(time.RFC3339), chatType, chatName,
+				(project_id, direction, from_addr, to_addr, chat_jid, sender_jid, message_id, body_text, status, raw_json, occurred_at, chat_type, chat_name, thread_id)
+			 VALUES (?, 'out', ?, ?, ?, ?, ?, ?, 'sent', '{}', ?, ?, ?, ?)`,
+			pid, acc.Phone, toAddr, jid.String(), acc.JID, string(resp.ID), body, sentAt.UTC().Format(time.RFC3339), chatType, chatName, toAddr,
 		)
+		if chatType == "group" {
+			setChatName(db, pid, toAddr, "group", jid.String(), chatName, "group")
+		} else if name, src := contactName(client, jid); name != "" {
+			setChatName(db, pid, toAddr, "direct", jid.String(), name, src)
+		} else {
+			setChatName(db, pid, toAddr, "direct", jid.String(), "", "")
+		}
 	}
 	if a.ctx != nil {
 		payload := map[string]any{
@@ -1026,6 +1285,13 @@ func (a *App) toolMessages(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		Limit:    intArg(args, "limit", 50),
 		ChatType: strArg(args, "chat_type"),
 		Chat:     strArg(args, "chat"),
+		Before:   int64(intArg(args, "before", 0)),
+	})}, nil
+}
+
+func (a *App) toolChats(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return map[string]any{"chats": a.listChats(chatFilter{
+		Limit: intArg(args, "limit", 100), ChatType: strArg(args, "chat_type"), Query: strArg(args, "query"),
 	})}, nil
 }
 
@@ -1105,8 +1371,17 @@ func (a *App) handleQRPNG(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleMessages(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
+	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
 	writeJSON(w, http.StatusOK, map[string]any{"messages": a.recentMessages(messageFilter{
-		Limit: limit, ChatType: q.Get("chat_type"), Chat: q.Get("chat"),
+		Limit: limit, ChatType: q.Get("chat_type"), Chat: q.Get("chat"), Before: before,
+	})})
+}
+
+func (a *App) handleChats(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	writeJSON(w, http.StatusOK, map[string]any{"chats": a.listChats(chatFilter{
+		Limit: limit, ChatType: q.Get("chat_type"), Query: q.Get("q"),
 	})})
 }
 
@@ -1126,7 +1401,106 @@ func (a *App) handleSenders(w http.ResponseWriter, r *http.Request) {
 type messageFilter struct {
 	Limit    int
 	ChatType string // "", "direct" or "group"
-	Chat     string // group JID or phone number
+	Chat     string // thread: group JID, phone number, or thread_id from whatsapp_web_chats
+	Before   int64  // only messages with a smaller id (paging back through a thread)
+}
+
+// threadIDFor maps what a caller passes as "chat" to a thread_id.
+func threadIDFor(chat string) string {
+	chat = strings.TrimSpace(chat)
+	if g, ok := parseGroupJID(chat); ok {
+		return g.String()
+	}
+	if p := normalizePhone(chat); p != "" {
+		return p
+	}
+	if jid, err := types.ParseJID(chat); err == nil && jid.Server == types.HiddenUserServer && jid.User != "" {
+		return jid.ToNonAD().String() // a contact WhatsApp never gave a phone for
+	}
+	return ""
+}
+
+type chatRow struct {
+	ThreadID      string `json:"thread_id"`
+	ChatType      string `json:"chat_type"`
+	ChatJID       string `json:"chat_jid"`
+	Name          string `json:"name"`
+	LastBody      string `json:"last_body"`
+	LastDirection string `json:"last_direction"`
+	LastSender    string `json:"last_sender,omitempty"`
+	LastAt        string `json:"last_at"`
+	Messages      int    `json:"messages"`
+	Mentions      int    `json:"mentions,omitempty"`
+}
+
+type chatFilter struct {
+	Limit    int
+	ChatType string
+	Query    string
+}
+
+// listChats returns conversations, newest activity first, with their last
+// message. SQLite returns the bare columns of the MAX(occurred_at) row.
+func (a *App) listChats(f chatFilter) []chatRow {
+	out := []chatRow{}
+	db := a.db()
+	if db == nil {
+		return out
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	where := []string{"m.project_id = ?", "m.thread_id <> ''"}
+	args := []any{a.projectID()}
+	switch f.ChatType {
+	case "direct", "group":
+		where = append(where, "m.chat_type = ?")
+		args = append(args, f.ChatType)
+	}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		like := "%" + strings.ToLower(q) + "%"
+		where = append(where, "(lower(COALESCE(c.name, '')) LIKE ? OR lower(m.thread_id) LIKE ? OR lower(m.chat_name) LIKE ?)")
+		args = append(args, like, like, like)
+	}
+	args = append(args, limit)
+	rows, err := db.Query(
+		`SELECT m.thread_id, m.chat_type, m.chat_jid, COALESCE(NULLIF(c.name, ''), NULLIF(m.chat_name, ''), ''),
+		        MAX(m.occurred_at), m.body_text, m.direction, CASE WHEN m.sender_name <> '' THEN m.sender_name ELSE m.from_addr END,
+		        COUNT(*), SUM(m.mentions_me)
+		   FROM messages m
+		   LEFT JOIN chats c ON c.project_id = m.project_id AND c.thread_id = m.thread_id
+		  WHERE `+strings.Join(where, " AND ")+`
+		  GROUP BY m.thread_id
+		  ORDER BY MAX(m.occurred_at) DESC
+		  LIMIT ?`,
+		args...,
+	)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c chatRow
+		if err := rows.Scan(&c.ThreadID, &c.ChatType, &c.ChatJID, &c.Name, &c.LastAt, &c.LastBody, &c.LastDirection, &c.LastSender, &c.Messages, &c.Mentions); err != nil {
+			continue
+		}
+		if c.Name == "" {
+			if c.ChatType == "group" {
+				c.Name = "Group"
+			} else {
+				c.Name = c.ThreadID
+			}
+		}
+		if c.ChatType != "group" || c.LastDirection == "out" {
+			c.LastSender = ""
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 func (a *App) recentMessages(f messageFilter) []messageRow {
@@ -1150,20 +1524,21 @@ func (a *App) recentMessages(f messageFilter) []messageRow {
 		args = append(args, f.ChatType)
 	}
 	if chat := strings.TrimSpace(f.Chat); chat != "" {
-		if g, ok := parseGroupJID(chat); ok {
-			where = append(where, "chat_jid = ?")
-			args = append(args, g.String())
-		} else if p := normalizePhone(chat); p != "" {
-			where = append(where, "chat_type = 'direct' AND ((direction = 'in' AND from_addr = ?) OR (direction = 'out' AND to_addr = ?))")
-			args = append(args, p, p)
-		} else {
+		thread := threadIDFor(chat)
+		if thread == "" {
 			return out
 		}
+		where = append(where, "thread_id = ?")
+		args = append(args, thread)
+	}
+	if f.Before > 0 {
+		where = append(where, "id < ?")
+		args = append(args, f.Before)
 	}
 	args = append(args, limit)
 	rows, err := db.Query(
 		`SELECT id, direction, from_addr, to_addr, chat_jid, chat_type, chat_name, sender_name, mentions_me,
-		        message_id, body_text, status, occurred_at
+		        message_id, body_text, status, occurred_at, thread_id
 		   FROM messages
 		  WHERE `+strings.Join(where, " AND ")+`
 		  ORDER BY occurred_at DESC, id DESC
@@ -1178,7 +1553,7 @@ func (a *App) recentMessages(f messageFilter) []messageRow {
 		var m messageRow
 		var mentions int
 		if err := rows.Scan(&m.ID, &m.Direction, &m.From, &m.To, &m.ChatJID, &m.ChatType, &m.ChatName, &m.SenderName, &mentions,
-			&m.MessageID, &m.BodyText, &m.Status, &m.OccurredAt); err != nil {
+			&m.MessageID, &m.BodyText, &m.Status, &m.OccurredAt, &m.ThreadID); err != nil {
 			continue
 		}
 		m.MentionsMe = mentions == 1
@@ -1210,6 +1585,7 @@ type messageRow struct {
 	From       string `json:"from"`
 	To         string `json:"to"`
 	ChatJID    string `json:"chat_jid"`
+	ThreadID   string `json:"thread_id"`
 	ChatType   string `json:"chat_type"`
 	ChatName   string `json:"chat_name,omitempty"`
 	SenderName string `json:"sender_name,omitempty"`

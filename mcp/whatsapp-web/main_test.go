@@ -15,6 +15,10 @@ import (
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
 	waAdv "go.mau.fi/whatsmeow/proto/waAdv"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	"go.mau.fi/whatsmeow/proto/waSyncAction"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -55,7 +59,7 @@ func countMessages(t *testing.T, ctx *sdk.AppCtx) int {
 
 func TestManifestIsProjectScoped(t *testing.T) {
 	m := (&App{}).Manifest()
-	if m.Version != "0.3.0" {
+	if m.Version != "0.4.0" {
 		t.Fatalf("version=%q", m.Version)
 	}
 	if len(m.Scopes) != 1 || m.Scopes[0] != "project" {
@@ -241,11 +245,11 @@ func TestGroupMessagesStoredAndAnnouncedSeparately(t *testing.T) {
 func TestMessageFilters(t *testing.T) {
 	app, ctx, _ := newTestApp(t)
 	_, err := ctx.AppDB().Exec(
-		`INSERT INTO messages (project_id, direction, from_addr, to_addr, chat_jid, chat_type, message_id, body_text, occurred_at) VALUES
-			('project-1', 'in',  '+14155550111', '+999', '111@s.whatsapp.net', 'direct', 'd1', 'dm from 111', '2026-12-09T10:00:00Z'),
-			('project-1', 'out', '+999', '+14155550111', '111@s.whatsapp.net', 'direct', 'd2', 'dm to 111',   '2026-12-09T10:01:00Z'),
-			('project-1', 'in',  '+14155550222', '+999', '222@s.whatsapp.net', 'direct', 'd3', 'dm from 222', '2026-12-09T10:02:00Z'),
-			('project-1', 'in',  '+14155550111', '1203@g.us', '1203@g.us',     'group',  'g1', 'in group',    '2026-12-09T10:03:00Z')`,
+		`INSERT INTO messages (project_id, direction, from_addr, to_addr, chat_jid, chat_type, message_id, body_text, occurred_at, thread_id) VALUES
+			('project-1', 'in',  '+14155550111', '+999', '111@s.whatsapp.net', 'direct', 'd1', 'dm from 111', '2026-12-09T10:00:00Z', '+14155550111'),
+			('project-1', 'out', '+999', '+14155550111', '111@s.whatsapp.net', 'direct', 'd2', 'dm to 111',   '2026-12-09T10:01:00Z', '+14155550111'),
+			('project-1', 'in',  '+14155550222', '+999', '222@s.whatsapp.net', 'direct', 'd3', 'dm from 222', '2026-12-09T10:02:00Z', '+14155550222'),
+			('project-1', 'in',  '+14155550111', '1203@g.us', '1203@g.us',     'group',  'g1', 'in group',    '2026-12-09T10:03:00Z', '1203@g.us')`,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -435,5 +439,154 @@ func TestMessagesHTTPListsOnlyThisProject(t *testing.T) {
 	}
 	if strings.Index(body, "second") > strings.Index(body, "first") {
 		t.Fatalf("messages not newest first: %s", body)
+	}
+}
+
+// newSavedClient is a test client whose device row exists, so the contact
+// store (keyed to the device) accepts writes.
+func newSavedClient(t *testing.T, own types.JID) *whatsmeow.Client {
+	t.Helper()
+	client, _ := newTestClient(t, &own)
+	client.Store.Account = &waAdv.ADVSignedDeviceIdentity{Details: []byte{1}, AccountSignature: make([]byte, 64), AccountSignatureKey: make([]byte, 32), DeviceSignature: make([]byte, 64)}
+	if err := client.Store.Save(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func webMsg(chat string, fromMe bool, id, text string, ts int64, participant string) *waHistorySync.HistorySyncMsg {
+	key := &waCommon.MessageKey{RemoteJID: goproto.String(chat), FromMe: goproto.Bool(fromMe), ID: goproto.String(id)}
+	if participant != "" {
+		key.Participant = goproto.String(participant)
+	}
+	w := &waWeb.WebMessageInfo{
+		Key:              key,
+		Message:          &waProto.Message{Conversation: goproto.String(text)},
+		MessageTimestamp: goproto.Uint64(uint64(ts)),
+	}
+	if fromMe {
+		w.Status = waWeb.WebMessageInfo_READ.Enum()
+	} else {
+		w.PushName = goproto.String("Bob (profile)")
+	}
+	return &waHistorySync.HistorySyncMsg{Message: w}
+}
+
+func TestHistoryImportBuildsThreadsWithoutEvents(t *testing.T) {
+	app, ctx, rec := newTestApp(t)
+	own := types.NewJID("33600000001", types.DefaultUserServer)
+	client := newSavedClient(t, own)
+	app.client = client
+	bob := types.NewJID("14155550123", types.DefaultUserServer)
+	// sqlstore takes (first, full), whatever the interface names them.
+	if err := client.Store.Contacts.PutContactName(context.Background(), bob, "Bob", "Bob Martin"); err != nil {
+		t.Fatal(err)
+	}
+
+	data := &waHistorySync.HistorySync{
+		SyncType: waHistorySync.HistorySync_INITIAL_BOOTSTRAP.Enum(),
+		Conversations: []*waHistorySync.Conversation{
+			{
+				ID: goproto.String(bob.String()),
+				Messages: []*waHistorySync.HistorySyncMsg{
+					webMsg(bob.String(), false, "h1", "are we still on?", 1765270000, ""),
+					webMsg(bob.String(), true, "h2", "yes, 10am", 1765270100, ""),
+				},
+			},
+			{
+				ID:   goproto.String("120363000000000009@g.us"),
+				Name: goproto.String("Family"),
+				Messages: []*waHistorySync.HistorySyncMsg{
+					webMsg("120363000000000009@g.us", false, "h3", "dinner sunday", 1765280000, "447700900123@s.whatsapp.net"),
+				},
+			},
+			{
+				ID:       goproto.String("status@broadcast"),
+				Messages: []*waHistorySync.HistorySyncMsg{webMsg("status@broadcast", false, "s1", "story", 1765280001, "447700900123@s.whatsapp.net")},
+			},
+		},
+	}
+	app.handleWAEvent(client, &events.HistorySync{Data: data})
+	app.handleWAEvent(client, &events.HistorySync{Data: data}) // the phone can resend a chunk
+
+	if n := countMessages(t, ctx); n != 3 {
+		t.Fatalf("stored %d messages, want 3 (status skipped, resend ignored)", n)
+	}
+	if n := len(rec.Events()); n != 0 {
+		t.Fatalf("history import emitted %d events; old chats must not trigger agents", n)
+	}
+
+	chats := app.listChats(chatFilter{})
+	if len(chats) != 2 {
+		t.Fatalf("chats = %+v", chats)
+	}
+	if c := chats[0]; c.ThreadID != "120363000000000009@g.us" || c.Name != "Family" || c.ChatType != "group" || c.LastBody != "dinner sunday" {
+		t.Fatalf("newest chat = %+v", c)
+	}
+	if c := chats[1]; c.ThreadID != "+14155550123" || c.Name != "Bob Martin" || c.LastBody != "yes, 10am" || c.LastDirection != "out" || c.Messages != 2 {
+		t.Fatalf("direct chat = %+v (address-book name should beat the profile name)", c)
+	}
+	thread := app.recentMessages(messageFilter{Chat: chats[1].ThreadID})
+	if len(thread) != 2 || thread[0].MessageID != "h2" || thread[0].Status != "read" || thread[1].From != "+14155550123" {
+		t.Fatalf("thread = %+v", thread)
+	}
+	if got := app.listChats(chatFilter{Query: "bob"}); len(got) != 1 || got[0].ThreadID != "+14155550123" {
+		t.Fatalf("search bob = %+v", got)
+	}
+	if got := app.listChats(chatFilter{ChatType: "group"}); len(got) != 1 {
+		t.Fatalf("group filter = %+v", got)
+	}
+}
+
+func TestSamePersonByLIDAndPhoneIsOneThread(t *testing.T) {
+	app, _, _ := newTestApp(t)
+	own := types.NewJID("33600000001", types.DefaultUserServer)
+	client := newSavedClient(t, own)
+	app.client = client
+	lid := types.NewJID("987654321", types.HiddenUserServer)
+	pn := types.NewJID("447700900123", types.DefaultUserServer)
+
+	in := inbound(lid, lid, pn, "l1", "hi from lid")
+	in.Info.PushName = "Alice"
+	app.handleWAEvent(client, in)
+	out := inbound(pn, own, types.EmptyJID, "p1", "hi back")
+	out.Info.IsFromMe = true
+	app.handleWAEvent(client, out)
+
+	chats := app.listChats(chatFilter{})
+	if len(chats) != 1 || chats[0].ThreadID != "+447700900123" || chats[0].Messages != 2 || chats[0].Name != "Alice" {
+		t.Fatalf("chats = %+v", chats)
+	}
+}
+
+func TestContactSyncRenamesThread(t *testing.T) {
+	app, _, _ := newTestApp(t)
+	own := types.NewJID("33600000001", types.DefaultUserServer)
+	client := newSavedClient(t, own)
+	app.client = client
+	pn := types.NewJID("447700900123", types.DefaultUserServer)
+	in := inbound(pn, pn, types.EmptyJID, "c1", "hello")
+	in.Info.PushName = "al"
+	app.handleWAEvent(client, in)
+
+	app.handleWAEvent(client, &events.Contact{JID: pn, Action: &waSyncAction.ContactAction{FullName: goproto.String("Alice Smith")}})
+	app.handleWAEvent(client, &events.PushName{JID: pn, NewPushName: "al2"}) // weaker: must not win
+	if c := app.listChats(chatFilter{}); len(c) != 1 || c[0].Name != "Alice Smith" {
+		t.Fatalf("chats = %+v", c)
+	}
+}
+
+func TestThreadIDFor(t *testing.T) {
+	for in, want := range map[string]string{
+		"+33 6 12 34 56 78":          "+33612345678",
+		"whatsapp:+33612345678":      "+33612345678",
+		"120363000000000001@g.us":    "120363000000000001@g.us",
+		"987654321@lid":              "987654321@lid",
+		"33612345678@s.whatsapp.net": "+33612345678",
+		"nonsense":                   "",
+	} {
+		if got := threadIDFor(in); got != want {
+			t.Errorf("threadIDFor(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

@@ -23,12 +23,25 @@ interface Account {
   last_error?: string;
 }
 
+interface Chat {
+  thread_id: string;
+  chat_type: "direct" | "group";
+  chat_jid: string;
+  name: string;
+  last_body: string;
+  last_direction: "in" | "out";
+  last_sender?: string;
+  last_at: string;
+  messages: number;
+  mentions?: number;
+}
+
 interface MessageRow {
   id: number;
   direction: "in" | "out";
   from: string;
   to: string;
-  chat_jid?: string;
+  thread_id: string;
   chat_type?: "direct" | "group";
   chat_name?: string;
   sender_name?: string;
@@ -44,6 +57,7 @@ type Filter = "" | "direct" | "group";
 type Phase = "loading" | "connected" | "pairing" | "connecting" | "offline" | "unpaired";
 
 const EMPTY: Account = { status: "loading", connected: false, logged_in: false, has_qr: false, qr_version: 0 };
+const PAGE = 60;
 
 function phaseOf(a: Account): Phase {
   if (a.status === "loading") return "loading";
@@ -54,13 +68,25 @@ function phaseOf(a: Account): Phase {
   return "unpaired";
 }
 
+async function getJSON(u: string) {
+  const res = await fetch(u, { credentials: "same-origin" });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
 export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
   const [account, setAccount] = useState<Account>(EMPTY);
-  const [messages, setMessages] = useState<MessageRow[]>([]);
-  const [busy, setBusy] = useState("");
+  const [chats, setChats] = useState<Chat[]>([]);
+  const [selected, setSelected] = useState("");
+  const [thread, setThread] = useState<MessageRow[]>([]);
+  const [hasOlder, setHasOlder] = useState(false);
   const [filter, setFilter] = useState<Filter>("");
+  const [query, setQuery] = useState("");
+  const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const alive = useRef(true);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottom = useRef(true);
 
   const url = useCallback(
     (path: string) => {
@@ -70,25 +96,66 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
     [projectId],
   );
 
-  const load = useCallback(async () => {
+  const loadStatus = useCallback(async () => {
     try {
-      const [statusRes, msgRes] = await Promise.all([
-        fetch(url("/status"), { credentials: "same-origin" }),
-        fetch(url(`/messages?limit=50${filter ? `&chat_type=${filter}` : ""}`), { credentials: "same-origin" }),
-      ]);
-      if (!alive.current) return;
-      if (statusRes.ok) {
-        const data = await statusRes.json();
-        setAccount({ ...EMPTY, ...(data.account ?? data) });
-      }
-      if (msgRes.ok) {
-        const data = await msgRes.json();
-        setMessages(data.messages ?? []);
-      }
+      const data = await getJSON(url("/status"));
+      if (alive.current) setAccount({ ...EMPTY, ...(data.account ?? data) });
     } catch (e) {
       if (alive.current) setError((e as Error).message);
     }
-  }, [url, filter]);
+  }, [url]);
+
+  const loadChats = useCallback(async () => {
+    try {
+      const params = new URLSearchParams({ limit: "300" });
+      if (filter) params.set("chat_type", filter);
+      if (query.trim()) params.set("q", query.trim());
+      const data = await getJSON(url(`/chats?${params}`));
+      if (!alive.current) return;
+      const list: Chat[] = data.chats ?? [];
+      setChats(list);
+      setSelected((cur) => (cur && list.some((c) => c.thread_id === cur) ? cur : list[0]?.thread_id ?? ""));
+    } catch (e) {
+      if (alive.current) setError((e as Error).message);
+    }
+  }, [url, filter, query]);
+
+  // Newest page of the open thread; older pages are kept when refreshing.
+  const loadThread = useCallback(async () => {
+    if (!selected) {
+      setThread([]);
+      return;
+    }
+    try {
+      const data = await getJSON(url(`/messages?chat=${encodeURIComponent(selected)}&limit=${PAGE}`));
+      if (!alive.current) return;
+      const newest: MessageRow[] = (data.messages ?? []).slice().reverse();
+      setThread((cur) => {
+        if (!cur.length || cur[0].thread_id !== selected) {
+          setHasOlder(newest.length === PAGE);
+          return newest;
+        }
+        const seen = new Set(newest.map((m) => m.id));
+        const older = cur.filter((m) => !seen.has(m.id) && m.id < (newest[0]?.id ?? Infinity));
+        return [...older, ...newest];
+      });
+    } catch (e) {
+      if (alive.current) setError((e as Error).message);
+    }
+  }, [url, selected]);
+
+  const loadOlder = async () => {
+    if (!thread.length) return;
+    stickToBottom.current = false;
+    try {
+      const data = await getJSON(url(`/messages?chat=${encodeURIComponent(selected)}&limit=${PAGE}&before=${thread[0].id}`));
+      const older: MessageRow[] = (data.messages ?? []).slice().reverse();
+      setHasOlder(older.length === PAGE);
+      setThread((cur) => [...older, ...cur]);
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
 
   const phase = phaseOf(account);
   const fastPoll = phase === "pairing" || phase === "connecting" || phase === "loading";
@@ -101,10 +168,28 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
   }, []);
 
   useEffect(() => {
-    load();
-    const id = window.setInterval(load, fastPoll ? 2000 : 8000);
+    loadStatus();
+    const id = window.setInterval(loadStatus, fastPoll ? 2000 : 10000);
     return () => window.clearInterval(id);
-  }, [load, fastPoll]);
+  }, [loadStatus, fastPoll]);
+
+  useEffect(() => {
+    loadChats();
+    const id = window.setInterval(loadChats, 8000);
+    return () => window.clearInterval(id);
+  }, [loadChats]);
+
+  useEffect(() => {
+    stickToBottom.current = true;
+    setThread([]);
+    loadThread();
+    const id = window.setInterval(loadThread, 5000);
+    return () => window.clearInterval(id);
+  }, [loadThread]);
+
+  useEffect(() => {
+    if (stickToBottom.current) bottomRef.current?.scrollIntoView({ block: "end" });
+  }, [thread]);
 
   const post = async (path: string, label: string) => {
     setBusy(label);
@@ -120,7 +205,7 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
       }
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       if (data.account) setAccount({ ...EMPTY, ...data.account });
-      await load();
+      await loadStatus();
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -136,12 +221,16 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
 
   const name = account.business_name || account.push_name || account.phone || "No account linked";
   const btn = "px-3 py-1.5 text-xs border border-border rounded hover:bg-bg-input disabled:opacity-50";
+  const current = chats.find((c) => c.thread_id === selected);
+  const showSetup = phase !== "connected" && !chats.length;
+  const paneHeight = { height: "calc(100vh - 140px)", minHeight: "420px" };
 
   return (
     <div className="min-h-full bg-bg text-text">
       <div className="px-4 py-3 border-b border-border flex flex-wrap items-center gap-2">
         <h2 className="text-sm font-semibold">WhatsApp Web</h2>
         <StatusBadge phase={phase} />
+        {account.jid ? <span className="text-xs text-text-muted truncate">{name}{account.phone && name !== account.phone ? ` · ${account.phone}` : ""}</span> : null}
         <div className="ml-auto flex flex-wrap gap-2">
           {phase === "pairing" || phase === "connecting" ? (
             <button className={btn} disabled={!!busy} onClick={() => post("/disconnect", "cancel")}>
@@ -167,123 +256,161 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
       </div>
 
       {error || account.last_error ? (
-        <div className="mx-4 mt-3 rounded border border-error/30 bg-error/10 px-3 py-2 text-xs text-error">
-          {error || account.last_error}
-        </div>
+        <div className="mx-4 mt-3 rounded border border-error/30 bg-error/10 px-3 py-2 text-xs text-error">{error || account.last_error}</div>
       ) : null}
 
-      <div className="p-4 grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <section className="space-y-4">
-          <div className="rounded border border-border bg-bg-card p-3">
-            <div className="text-xs uppercase tracking-wide text-text-dim font-medium mb-2">Linked account</div>
-            <div className="text-sm font-semibold truncate">{name}</div>
-            {account.jid ? (
-              <dl className="mt-3 space-y-1.5 text-xs">
-                <Row label="Phone" value={account.phone} />
-                <Row label="Name" value={account.push_name} />
-                {account.business_name ? <Row label="Business" value={account.business_name} /> : null}
-                <Row label="Platform" value={account.platform} />
-              </dl>
-            ) : (
-              <p className="mt-1 text-xs text-text-muted">Link a WhatsApp or WhatsApp Business phone to send and receive messages.</p>
-            )}
-          </div>
-
-          {phase === "pairing" ? (
-            <div className="rounded border border-border bg-bg-card p-3">
-              <div className="text-xs uppercase tracking-wide text-text-dim font-medium mb-2">Scan with your phone</div>
-              <div className="flex justify-center">
-                <div className="rounded bg-white p-3">
-                  <img
-                    key={account.qr_version}
-                    src={url(`/qr.png?v=${account.qr_version}`)}
-                    alt="WhatsApp pairing QR code"
-                    className="h-56 w-56"
-                  />
-                </div>
+      {phase === "pairing" || phase === "connecting" || showSetup ? (
+        <div className="p-4 grid grid-cols-1 lg:grid-cols-3 gap-5">
+          <SetupCard phase={phase} account={account} qrSrc={url(`/qr.png?v=${account.qr_version}`)} />
+        </div>
+      ) : (
+        <div className="p-4 grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <section className="flex flex-col rounded border border-border min-w-0" style={paneHeight}>
+            <div className="p-2 space-y-2 border-b border-border">
+              <input
+                className="w-full rounded border border-border bg-bg-input px-2 py-1.5 text-xs"
+                placeholder="Search chats"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              <div className="flex rounded border border-border text-xs">
+                {([["", "All"], ["direct", "Direct"], ["group", "Groups"]] as [Filter, string][]).map(([value, label]) => (
+                  <button
+                    key={label}
+                    className={`flex-1 px-2 py-1 ${filter === value ? "bg-bg-input text-text" : "text-text-muted hover:bg-bg-hover"}`}
+                    onClick={() => setFilter(value)}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
-              <ol className="mt-3 space-y-1 text-xs text-text-muted list-decimal list-inside">
-                <li>Open WhatsApp on the phone.</li>
-                <li>Go to Settings, then Linked devices.</li>
-                <li>Tap Link a device and scan this code.</li>
-              </ol>
-              <p className="mt-2 text-xs text-text-dim">The code refreshes automatically.</p>
             </div>
-          ) : null}
-
-          {phase === "connecting" ? (
-            <div className="rounded border border-border bg-bg-card p-3 text-xs text-text-muted">Connecting to WhatsApp…</div>
-          ) : null}
-
-          <p className="text-xs text-text-dim">
-            Uses WhatsApp's Linked devices feature, not the official WhatsApp Business Platform API. One-to-one chats and groups are recorded; status updates, broadcast lists and channels are ignored.
-          </p>
-        </section>
-
-        <section className="lg:col-span-2 min-w-0">
-          <div className="mb-2 flex items-center gap-2">
-            <h3 className="text-sm font-semibold">Recent messages</h3>
-            <div className="flex rounded border border-border text-xs">
-              {([["", "All"], ["direct", "Direct"], ["group", "Groups"]] as [Filter, string][]).map(([value, label]) => (
+            <div className="flex-1 overflow-y-auto divide-y divide-border">
+              {chats.map((c) => (
                 <button
-                  key={label}
-                  className={`px-2 py-1 ${filter === value ? "bg-bg-input text-text" : "text-text-muted hover:bg-bg-hover"}`}
-                  onClick={() => setFilter(value)}
+                  key={c.thread_id}
+                  className={`w-full text-left px-3 py-2 flex items-start gap-2 ${c.thread_id === selected ? "bg-bg-input" : "hover:bg-bg-hover"}`}
+                  onClick={() => setSelected(c.thread_id)}
                 >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <button className={`ml-auto ${btn}`} onClick={load}>
-              Refresh
-            </button>
-          </div>
-          <div className="rounded border border-border divide-y divide-border">
-            {messages.map((m) => {
-              const isGroup = m.chat_type === "group";
-              const peer = m.direction === "in" ? m.from : m.to;
-              const title = isGroup ? m.chat_name || "Group" : (m.direction === "in" && m.sender_name ? m.sender_name : peer) || "Unknown";
-              const detail = isGroup
-                ? m.direction === "in"
-                  ? m.sender_name ? `${m.sender_name} · ${m.from}` : m.from
-                  : "You"
-                : m.direction === "in" && m.sender_name
-                  ? peer
-                  : "";
-              return (
-                <div key={m.id} className="flex items-start gap-3 px-3 py-2">
-                  {isGroup ? <GroupIcon /> : <DirectionIcon direction={m.direction} />}
+                  <ChatIcon group={c.chat_type === "group"} />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 text-xs">
-                      <span className="font-medium truncate">{title}</span>
-                      {detail ? <span className="truncate text-text-dim">{detail}</span> : null}
-                      {m.mentions_me ? <span className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 text-accent">Mentions you</span> : null}
-                      <span className="ml-auto shrink-0 text-text-dim">{formatTime(m.occurred_at)}</span>
+                      <span className="font-medium truncate">{c.name}</span>
+                      {c.mentions ? <span className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 text-accent">@{c.mentions}</span> : null}
+                      <span className="ml-auto shrink-0 text-text-dim">{shortTime(c.last_at)}</span>
                     </div>
-                    <div className="mt-0.5 text-sm break-words whitespace-pre-wrap">{m.body_text}</div>
+                    <div className="mt-0.5 text-xs text-text-muted truncate">
+                      {c.last_direction === "out" ? "You: " : c.last_sender ? `${c.last_sender}: ` : ""}
+                      {c.last_body}
+                    </div>
                   </div>
-                  {m.direction === "out" ? <DeliveryStatus status={m.status} /> : null}
+                </button>
+              ))}
+              {!chats.length ? (
+                <div className="px-3 py-8 text-center text-xs text-text-muted">
+                  {query || filter ? "No chats match." : "No chats yet. New messages appear here; history arrives when a phone is linked."}
                 </div>
-              );
-            })}
-            {!messages.length ? (
-              <div className="px-3 py-8 text-center text-xs text-text-muted">
-                {phase === "connected" ? "No messages yet. New one-to-one messages appear here." : "No messages yet."}
-              </div>
-            ) : null}
-          </div>
-        </section>
-      </div>
+              ) : null}
+            </div>
+          </section>
+
+          <section className="lg:col-span-2 flex flex-col rounded border border-border min-w-0" style={paneHeight}>
+            {current ? (
+              <>
+                <div className="px-3 py-2 border-b border-border flex items-center gap-2">
+                  <ChatIcon group={current.chat_type === "group"} />
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold truncate">{current.name}</div>
+                    <div className="text-xs text-text-dim truncate">
+                      {current.chat_type === "group" ? `Group · ${current.chat_jid}` : current.thread_id}
+                    </div>
+                  </div>
+                  <span className="ml-auto text-xs text-text-dim">{current.messages} messages</span>
+                </div>
+                <div
+                  className="flex-1 overflow-y-auto px-3 py-3 space-y-2"
+                  onScroll={(e) => {
+                    const el = e.currentTarget;
+                    stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+                  }}
+                >
+                  {hasOlder ? (
+                    <div className="text-center">
+                      <button className={btn} onClick={loadOlder}>
+                        Load older messages
+                      </button>
+                    </div>
+                  ) : null}
+                  {thread.map((m, i) => {
+                    const prev = thread[i - 1];
+                    const newDay = !prev || dayKey(prev.occurred_at) !== dayKey(m.occurred_at);
+                    const out = m.direction === "out";
+                    const showSender = current.chat_type === "group" && !out && (!prev || prev.from !== m.from || prev.direction !== m.direction || newDay);
+                    return (
+                      <div key={m.id}>
+                        {newDay ? <div className="my-2 text-center text-xs text-text-dim">{dayLabel(m.occurred_at)}</div> : null}
+                        <div className={`flex ${out ? "justify-end" : "justify-start"}`}>
+                          <div className={`max-w-xl rounded px-3 py-2 ${out ? "bg-accent/10" : "bg-bg-card"} ${m.mentions_me ? "border border-accent" : ""}`}>
+                            {showSender ? (
+                              <div className="mb-0.5 text-xs font-medium text-accent truncate">
+                                {m.sender_name || m.from}
+                                {m.sender_name ? <span className="ml-1 font-normal text-text-dim">{m.from}</span> : null}
+                              </div>
+                            ) : null}
+                            <div className="text-sm break-words whitespace-pre-wrap">{m.body_text}</div>
+                            <div className="mt-0.5 flex justify-end gap-2 text-xs text-text-dim">
+                              <span>{clock(m.occurred_at)}</span>
+                              {out ? <span className={m.status === "read" || m.status === "played" ? "text-accent" : ""}>{statusLabel(m.status)}</span> : null}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <div ref={bottomRef} />
+                </div>
+              </>
+            ) : (
+              <div className="m-auto text-xs text-text-muted">Select a chat.</div>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   );
 }
 
-function Row({ label, value }: { label: string; value?: string }) {
+function SetupCard({ phase, account, qrSrc }: { phase: Phase; account: Account; qrSrc: string }) {
   return (
-    <div className="flex gap-2">
-      <dt className="w-20 shrink-0 text-text-dim">{label}</dt>
-      <dd className="min-w-0 break-all">{value || "-"}</dd>
-    </div>
+    <section className="space-y-4">
+      {phase === "pairing" ? (
+        <div className="rounded border border-border bg-bg-card p-3">
+          <div className="text-xs uppercase tracking-wide text-text-dim font-medium mb-2">Scan with your phone</div>
+          <div className="flex justify-center">
+            <div className="rounded bg-white p-3">
+              <img key={account.qr_version} src={qrSrc} alt="WhatsApp pairing QR code" className="h-56 w-56" />
+            </div>
+          </div>
+          <ol className="mt-3 space-y-1 text-xs text-text-muted list-decimal list-inside">
+            <li>Open WhatsApp on the phone.</li>
+            <li>Go to Settings, then Linked devices.</li>
+            <li>Tap Link a device and scan this code.</li>
+          </ol>
+          <p className="mt-2 text-xs text-text-dim">The code refreshes automatically. Recent chat history is imported after linking.</p>
+        </div>
+      ) : phase === "connecting" ? (
+        <div className="rounded border border-border bg-bg-card p-3 text-xs text-text-muted">Connecting to WhatsApp…</div>
+      ) : (
+        <div className="rounded border border-border bg-bg-card p-3">
+          <div className="text-xs uppercase tracking-wide text-text-dim font-medium mb-2">Linked account</div>
+          <div className="text-sm font-semibold">{account.phone || "No account linked"}</div>
+          <p className="mt-1 text-xs text-text-muted">Link a WhatsApp or WhatsApp Business phone to see its chats and send and receive messages.</p>
+        </div>
+      )}
+      <p className="text-xs text-text-dim">
+        Uses WhatsApp's Linked devices feature, not the official WhatsApp Business Platform API. One-to-one chats and groups are recorded; status updates, broadcast lists and channels are ignored.
+      </p>
+    </section>
   );
 }
 
@@ -300,40 +427,55 @@ function StatusBadge({ phase }: { phase: Phase }) {
   return <span className={`rounded px-2 py-0.5 text-xs font-medium ${cls}`}>{label}</span>;
 }
 
-function DirectionIcon({ direction }: { direction: "in" | "out" }) {
-  // Arrow into the tray for received, out of it for sent.
-  const d = direction === "in" ? "M12 4v10m0 0l-4-4m4 4l4-4M5 19h14" : "M12 15V5m0 0L8 9m4-4l4 4M5 19h14";
+function ChatIcon({ group }: { group: boolean }) {
   return (
-    <span className="mt-0.5 shrink-0 text-text-dim" title={direction === "in" ? "Received" : "Sent"}>
+    <span className="mt-0.5 shrink-0 text-text-dim" title={group ? "Group" : "Direct chat"}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-        <path d={d} />
+        {group ? (
+          <>
+            <circle cx="9" cy="8" r="3" />
+            <path d="M3.5 19c.6-3.3 2.5-5 5.5-5s4.9 1.7 5.5 5" />
+            <circle cx="17.5" cy="7" r="1.75" />
+            <path d="M15.7 12.4c.6-.3 1.3-.4 2-.4 2.1 0 3.4 1.2 3.8 3.6" />
+          </>
+        ) : (
+          <>
+            <circle cx="12" cy="8" r="3.5" />
+            <path d="M5 20c.8-3.6 3.3-5.5 7-5.5s6.2 1.9 7 5.5" />
+          </>
+        )}
       </svg>
     </span>
   );
 }
 
-function GroupIcon() {
-  return (
-    <span className="mt-0.5 shrink-0 text-text-dim" title="Group">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-        <circle cx="9" cy="8" r="3" />
-        <path d="M3.5 19c.6-3.3 2.5-5 5.5-5s4.9 1.7 5.5 5" />
-        <circle cx="17.5" cy="7" r="1.75" />
-        <path d="M15.7 12.4c.6-.3 1.3-.4 2-.4 2.1 0 3.4 1.2 3.8 3.6" />
-      </svg>
-    </span>
-  );
+function statusLabel(s: string) {
+  return s === "played" ? "Played" : s === "read" ? "Read" : s === "delivered" ? "Delivered" : "Sent";
 }
 
-function DeliveryStatus({ status }: { status: string }) {
-  const label = status === "played" ? "Played" : status === "read" ? "Read" : status === "delivered" ? "Delivered" : "Sent";
-  const cls = status === "read" || status === "played" ? "text-accent" : "text-text-dim";
-  return <span className={`mt-0.5 shrink-0 text-xs ${cls}`}>{label}</span>;
+function dayKey(v: string) {
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? v : d.toDateString();
 }
 
-function formatTime(value: string) {
-  if (!value) return "-";
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return value;
-  return d.toLocaleString();
+function dayLabel(v: string) {
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return v;
+  const today = new Date();
+  const yesterday = new Date(today.getTime() - 86400000);
+  if (d.toDateString() === today.toDateString()) return "Today";
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year: d.getFullYear() === today.getFullYear() ? undefined : "numeric" });
+}
+
+function clock(v: string) {
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+}
+
+function shortTime(v: string) {
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return "";
+  if (d.toDateString() === new Date().toDateString()) return clock(v);
+  return d.toLocaleDateString(undefined, { day: "numeric", month: "short" });
 }
