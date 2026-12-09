@@ -20,7 +20,7 @@ func lockDevice(dir, identity string) (*os.File, error) {
 	}
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
-		return nil, problem("device_unavailable", "another Mobile process has reserved this device")
+		return nil, problem("device_busy", "another Mobile process has reserved this device")
 	}
 	return f, nil
 }

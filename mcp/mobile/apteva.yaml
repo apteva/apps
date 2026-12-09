@@ -1,8 +1,9 @@
 schema: apteva-app/v1
 name: mobile
 display_name: Mobile
-version: 0.13.0
+version: 0.13.1
 description: |
+  v0.13.1 answers device_busy (HTTP 409) when another session holds the phone, so callers can wait and retry; device_unavailable now means missing, not allowed, offline or failing.
   v0.13.0 can be installed globally and share its phones between projects: device_projects_json lists which projects may use each phone, and each project sees only its own sessions, runs and recordings. Project installs work as before.
   v0.12.3 reuses Mobile's Chrome tab for repeated Android navigation.
   v0.12.2 can be deployed onto Instances machines through the native backend (the unused storage mount is gone from the manifest).
@@ -115,7 +116,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: mobile/v0.13.0
+    ref: mobile/v0.13.1
     entry: mcp/mobile
   port: 8080
   health_check: /health

@@ -444,8 +444,8 @@ text) to override the built-in steps without waiting for a release.
 ```
 
 Tests reserve their own device session, so close an interactive session first.
-Tests fail promptly with `device_unavailable` when the phone is busy; there is
-no unbounded device queue. Limits: 8 concurrent/pending runs per runner, 50 steps,
+Tests fail promptly with `device_busy` when another session holds the phone;
+there is no unbounded device queue. Limits: 8 concurrent/pending runs per runner, 50 steps,
 10 minutes per test, 30 seconds per text wait or `wait` step, 5 minutes per
 `wait_for_app`, 12 MiB per PNG, 4 MiB per UI source. `record` films the run;
 see Recording and export.
@@ -456,7 +456,7 @@ exposure varies. Use Appium browser mode/element actions for structured web
 flows, and inspect screenshots to assess visual layout. Test plans execute
 deterministically; exploratory AI reasoning belongs to the calling agent.
 
-Reports distinguish `assertion_failed`, `device_unavailable`, infrastructure
+Reports distinguish `assertion_failed`, `device_busy`, `device_unavailable`, infrastructure
 errors, cancellation, timeout and restart interruption. Each executed step
 captures a screenshot where possible. A screenshot-capture failure fails the
 run rather than reporting a complete pass without evidence. Reports retain

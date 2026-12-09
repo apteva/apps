@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.13.1 — 2026-12-09
+
+- Opening a phone that another session holds now fails with `device_busy`
+  (HTTP 409) instead of `device_unavailable`. This covers a named phone with
+  an active session or reserved lease, a phone locked by another Mobile
+  process on the same host, and a selector whose matching phones are all
+  busy. Test runs that cannot get their phone report `failure_kind:
+  device_busy`.
+- `device_unavailable` keeps meaning the phone is missing, not allowed for
+  this project, offline or failing, so callers can wait and retry on
+  `device_busy` only. On a shared install a phone a project may not use still
+  answers like a missing one, even while another project holds it.
+- Callers that do not know `device_busy` still see a failed call with the
+  same HTTP status, as before.
+
 ## 0.13.0 — 2026-12-09
 
 - Mobile can be installed globally, so one install (and one set of phones)

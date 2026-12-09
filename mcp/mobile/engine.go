@@ -356,12 +356,12 @@ func (e *engine) open(ctx context.Context, pid string, args map[string]any) (Ses
 		if err == nil {
 			return s, nil
 		}
-		if str(args, "device_id") != "" || errorCode(err) != "device_unavailable" {
+		if code := errorCode(err); str(args, "device_id") != "" || (code != "device_busy" && code != "device_unavailable") {
 			return Session{}, err
 		}
 	}
 	if selected != nil {
-		return Session{}, problem("device_unavailable", "all matching devices are busy")
+		return Session{}, problem("device_busy", "all matching devices are busy")
 	}
 	return Session{}, problem("device_unavailable", "no matching device; inspect mobile_devices for setup diagnostics")
 }
@@ -379,7 +379,7 @@ func (e *engine) openDevice(ctx context.Context, pid string, d Device, mode stri
 				return Session{}, err
 			}
 		} else {
-			return Session{}, problem("device_unavailable", "device already has an exclusive session")
+			return Session{}, problem("device_busy", "device already has an exclusive session")
 		}
 	}
 	f, err := lockDevice(e.drivers.cfg.LockDir, e.lockIdentity(d))
@@ -390,7 +390,7 @@ func (e *engine) openDevice(ctx context.Context, pid string, d Device, mode stri
 	_, err = e.db.Exec(`INSERT INTO mobile_sessions (`+sessionColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?)`, s.ID, pid, d.ID, jsonText(d), mode, s.Status, "", s.CreatedAt, s.ExpiresAt, "")
 	if err != nil {
 		unlockDevice(f)
-		return Session{}, problem("device_unavailable", "device already has a reserved lease; wait for cleanup or inspect session history")
+		return Session{}, problem("device_busy", "device already has a reserved lease; wait for cleanup or inspect session history")
 	}
 	g.file = f
 	g.sessionID = s.ID
