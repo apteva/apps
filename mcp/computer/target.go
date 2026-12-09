@@ -68,8 +68,20 @@ func parseSessionTarget(backend string, args map[string]any) (*api.SessionTarget
 	}
 	return &t, nil
 }
+
+// callerProject is the project a call runs in; "" means no project.
+func callerProject(ctx *sdk.AppCtx) string {
+	if ctx == nil {
+		return ""
+	}
+	return ctx.CurrentProject()
+}
+
+// Rows belong to exactly one project, and "" is its own bucket rather than
+// "every project". A global install serves several projects from one
+// database, so a row is visible only to calls made in the row's project.
 func contextVisible(ctx *sdk.AppCtx, c *ComputerContext) bool {
-	return c != nil && (c.ProjectID == "" || (ctx != nil && ctx.CurrentProject() != "" && c.ProjectID == ctx.CurrentProject()))
+	return c != nil && projectVisible(ctx, c.ProjectID)
 }
 func visibleContexts(ctx *sdk.AppCtx, rows []*ComputerContext) []*ComputerContext {
 	out := make([]*ComputerContext, 0, len(rows))
@@ -200,7 +212,7 @@ func validateBackendAction(comp backends.Computer, args map[string]any) error {
 func encodeJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 func projectVisible(ctx *sdk.AppCtx, projectID string) bool {
-	return projectID == "" || (ctx != nil && ctx.CurrentProject() == projectID)
+	return projectID == callerProject(ctx)
 }
 func (a *App) scopedSessions(ctx *sdk.AppCtx, rows []sessionInfo) []sessionInfo {
 	out := make([]sessionInfo, 0, len(rows))

@@ -67,8 +67,16 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: computer
 display_name: Computer
-version: 0.20.0
+version: 0.21.0
 description: |
+  v0.21.0 keeps each project's contexts and sessions to itself in a global
+  install. Every new context and session records its project; a call sees only
+  rows from its own project, and a call without a project sees only rows
+  without one. Another project's ids answer "not found". Context names are
+  unique per project, so two projects can each have "Facebook"; provider
+  context ids stay unique across the install. A project-scoped install claims
+  its older empty-project rows at startup so they stay with that project if
+  the install later moves to global.
   v0.20.0 lines up callers waiting for the same busy phone: an open with
   wait_seconds and an exact device joins that phone's waiting list, and only
   the oldest waiter asks Mobile for it, across projects on a global install.
@@ -363,7 +371,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.20.0
+    ref: computer/v0.21.0
     entry: mcp/computer
   port: 8080
   health_check: /health
@@ -645,6 +653,9 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	}
 	a.reg = &registry{m: map[string]*session{}}
 	globalCtx = ctx
+	if err := claimUnscopedRows(ctx); err != nil {
+		return fmt.Errorf("claim rows for install project: %w", err)
+	}
 	if err := recoverLegacyProviderLeases(ctx); err != nil {
 		return fmt.Errorf("recover provider leases: %w", err)
 	}
@@ -1135,7 +1146,7 @@ func (a *App) toolContextList(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := dbListContexts(db, backend)
+	rows, err := dbListContexts(db, callerProject(ctx), backend)
 	if err != nil {
 		return nil, err
 	}
@@ -1146,7 +1157,7 @@ func (a *App) toolContextList(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		"requested_backend": requestedBackend,
 	}
 	if requestedBackend != "" && requestedBackend != "all" {
-		allRows, err := dbListContexts(db, "")
+		allRows, err := dbListContexts(db, callerProject(ctx), "")
 		if err != nil {
 			return nil, err
 		}
@@ -1177,9 +1188,9 @@ func (a *App) toolContextGet(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 		}
 		backend := strings.TrimSpace(stringArg(args, "backend"))
 		if backend != "" {
-			rec, err = dbGetContextByName(db, backend, name)
+			rec, err = dbGetContextByName(db, callerProject(ctx), backend, name)
 		} else {
-			matches, matchErr := dbGetContextsByName(db, name)
+			matches, matchErr := dbGetContextsByName(db, callerProject(ctx), name)
 			if matchErr != nil {
 				return nil, matchErr
 			}
@@ -1411,9 +1422,11 @@ func (a *App) createContextRecord(ctx *sdk.AppCtx, args map[string]any) (*Comput
 	if err != nil {
 		return nil, err
 	}
-	projectID := ""
+	// Every new row belongs to the caller's project; "" only for calls made
+	// without one, which can then see only other no-project rows.
+	projectID := callerProject(ctx)
 	if backend == "mobile" {
-		if ctx == nil || ctx.CurrentProject() == "" {
+		if projectID == "" {
 			return nil, errors.New("mobile contexts require a project-scoped caller")
 		}
 		if target.DeviceID == "" {
@@ -1422,7 +1435,6 @@ func (a *App) createContextRecord(ctx *sdk.AppCtx, args map[string]any) (*Comput
 		if stringArg(args, "provider_context_id") != "" || !boolArgDefault(args, "persist_default", true) {
 			return nil, errors.New("mobile contexts reuse device data and do not support browser profiles or persist_default=false")
 		}
-		projectID = ctx.CurrentProject()
 	}
 	providerID := stringArg(args, "provider_context_id")
 	persistDefault := boolArgDefault(args, "persist_default", true)
@@ -1614,6 +1626,9 @@ func (a *App) toolBrowserDownload(callCtx context.Context, app *sdk.AppCtx, args
 	}
 	if action != "list" && action != "wait" && action != "get" {
 		return nil, fmt.Errorf("invalid_download_request: unsupported action %q", action)
+	}
+	if err := a.authorizeSessionProject(app, sessionID); err != nil {
+		return nil, err
 	}
 	owner, valid := sessionOwnerFromCaller(callCtx, app)
 	if !valid {
@@ -1853,7 +1868,7 @@ func (a *App) resolveSessionContext(ctx *sdk.AppCtx, backend string, args map[st
 		}
 	}
 	if rec == nil && contextName != "" {
-		rec, err = dbGetContextByName(db, backend, contextName)
+		rec, err = dbGetContextByName(db, callerProject(ctx), backend, contextName)
 		if err != nil && !errors.Is(err, errContextNotFound) {
 			return out, fmt.Errorf("get context %q/%q: %w", backend, contextName, err)
 		}
@@ -1861,7 +1876,7 @@ func (a *App) resolveSessionContext(ctx *sdk.AppCtx, backend string, args map[st
 			rec = nil
 		}
 		if rec == nil && !explicitBackend {
-			matches, matchErr := dbGetContextsByName(db, contextName)
+			matches, matchErr := dbGetContextsByName(db, callerProject(ctx), contextName)
 			if matchErr != nil {
 				return out, fmt.Errorf("get context %q: %w", contextName, matchErr)
 			}
@@ -2170,9 +2185,7 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		_ = comp.Close()
 		return nil, errors.New("computer session history is unavailable")
 	}
-	if backend == "mobile" {
-		sess.projectID = ctx.CurrentProject()
-	}
+	sess.projectID = ctx.CurrentProject()
 	if err := storeProviderLease(ctx, id, comp, cfg); err != nil {
 		_ = comp.Close()
 		return nil, err
@@ -2325,7 +2338,7 @@ func (a *App) listUISessionsPage(ctx *sdk.AppCtx, limit, offset int) ([]sessionI
 	if ctx == nil || ctx.AppDB() == nil {
 		return active, nil
 	}
-	history, err := dbListSessionsPage(ctx.AppDB(), limit, offset)
+	history, err := dbListProjectSessionsPage(ctx.AppDB(), callerProject(ctx), limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -6957,7 +6970,7 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"sessions": []sessionInfo{}, "has_more": false})
 			return
 		}
-		history, err := dbListEndedSessionsPage(ctx.AppDB(), limit+1, offset)
+		history, err := dbListProjectEndedSessionsPage(ctx.AppDB(), callerProject(ctx), limit+1, offset)
 		if err != nil {
 			httpErr(w, http.StatusInternalServerError, err.Error())
 			return

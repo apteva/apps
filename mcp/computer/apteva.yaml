@@ -2,8 +2,16 @@ schema: apteva-app/v1
 
 name: computer
 display_name: Computer
-version: 0.20.0
+version: 0.21.0
 description: |
+  v0.21.0 keeps each project's contexts and sessions to itself in a global
+  install. Every new context and session records its project; a call sees only
+  rows from its own project, and a call without a project sees only rows
+  without one. Another project's ids answer "not found". Context names are
+  unique per project, so two projects can each have "Facebook"; provider
+  context ids stay unique across the install. A project-scoped install claims
+  its older empty-project rows at startup so they stay with that project if
+  the install later moves to global.
   v0.20.0 lines up callers waiting for the same busy phone: an open with
   wait_seconds and an exact device joins that phone's waiting list, and only
   the oldest waiter asks Mobile for it, across projects on a global install.
@@ -650,7 +658,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.20.0
+    ref: computer/v0.21.0
     entry: mcp/computer
   port: 8080
   health_check: /health

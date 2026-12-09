@@ -66,7 +66,7 @@ func (a *App) handleWorkflowConstraints(w http.ResponseWriter, r *http.Request) 
 		httpErr(w, 400, err.Error())
 		return
 	}
-	if _, err := dbGetContext(ctx.AppDB(), record.ContextID); err != nil {
+	if rec, err := dbGetContext(ctx.AppDB(), record.ContextID); err != nil || !contextVisible(ctx, rec) {
 		httpErr(w, 400, "unknown saved browser context")
 		return
 	}
