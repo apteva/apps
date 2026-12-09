@@ -190,12 +190,12 @@ func (a *App) toolTenantAppCallContext(parent context.Context, appCtx *sdk.AppCt
 	if err != nil {
 		return nil, err
 	}
-	_ = a.store.recordEvent(tenantID, "remote_call", actorOf(args), map[string]any{
+	_ = a.store.recordEvent(tenantID, "remote_call", actorOf(args), withCallAudit(t, map[string]any{
 		"app":        appName,
 		"tool":       tool,
 		"install_id": installID,
 		"project_id": projectID,
-	})
+	}))
 	return result, nil
 }
 
@@ -218,6 +218,9 @@ func (a *App) toolTenantPlatformCall(appCtx *sdk.AppCtx, args map[string]any) (a
 	if err != nil {
 		return nil, err
 	}
+	if err := refuseForClientManaged(t, "make platform calls on"); err != nil {
+		return nil, err
+	}
 	var result any
 	baseURL, err := a.internalTenantBaseURL(appCtx, t)
 	if err != nil {
@@ -226,12 +229,12 @@ func (a *App) toolTenantPlatformCall(appCtx *sdk.AppCtx, args map[string]any) (a
 	if err := tenantJSON(context.Background(), baseURL, key, method, path, body, &result); err != nil {
 		return nil, err
 	}
-	_ = a.store.recordEvent(tenantID, "platform_call", actorOf(args), map[string]any{
+	_ = a.store.recordEvent(tenantID, "platform_call", actorOf(args), withCallAudit(t, map[string]any{
 		"resource": resource,
 		"action":   action,
 		"method":   method,
 		"path":     pathForAudit(path),
-	})
+	}))
 	return map[string]any{
 		"tenant_id": tenantID,
 		"resource":  resource,

@@ -78,7 +78,20 @@ func (s *store) connectedUpdate(id string) (*connectedUpdate, error) {
 	return &op, err
 }
 
-func connectedUpdateURL(t *Tenant) (string, error) {
+// connectedUpdateURL is the base Fleet sends update requests to. A URL tenant
+// must be reachable over verified HTTPS. An SSH tenant uses Fleet's tunnel:
+// the request travels inside the SSH connection to the server's loopback.
+func (a *App) connectedUpdateURL(t *Tenant) (string, error) {
+	if err := refuseForClientManaged(t, "update"); err != nil {
+		return "", err
+	}
+	if t.UsesSSHTunnel() {
+		base, err := a.sshTunnelBaseURL(t)
+		if err != nil {
+			return "", fmt.Errorf("cannot open the tenant's SSH tunnel: %w", err)
+		}
+		return base, nil
+	}
 	base, err := url.Parse(t.BaseURL)
 	if err != nil || base.Scheme != "https" || base.Hostname() == "" || base.User != nil ||
 		base.RawQuery != "" || base.ForceQuery || base.Fragment != "" || base.Opaque != "" {
@@ -100,7 +113,7 @@ func connectedRequest(ctx context.Context, method, target, token string, body []
 	}
 	resp, err := connectedHTTP.Do(req)
 	if err != nil {
-		return 0, errors.New("cannot reach the tenant over verified HTTPS")
+		return 0, errors.New("cannot reach the tenant's updater")
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -152,7 +165,7 @@ func (a *App) httpConnectedUpdate(w http.ResponseWriter, r *http.Request, id str
 		writeJSONErr(w, http.StatusInternalServerError, errors.New("cannot read Fleet update state"))
 		return
 	}
-	base, urlErr := connectedUpdateURL(t)
+	base, urlErr := a.connectedUpdateURL(t)
 	if r.Method == http.MethodGet {
 		view := map[string]any{"configured": op != nil, "current_version": t.CurrentVersion}
 		if op != nil && op.RequestID != "" {
@@ -347,7 +360,7 @@ func (a *App) reconcileConnectedUpdate(ctx context.Context, id string) error {
 			WHERE tenant_id=? AND request_id=? AND done=0 AND notice<>?`, message, id, op.RequestID, message)
 		return err
 	}
-	base, err := connectedUpdateURL(t)
+	base, err := a.connectedUpdateURL(t)
 	if err != nil {
 		return notice(err.Error())
 	}
