@@ -112,6 +112,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	a.status = statusDisconnected
 	a.mu.Unlock()
 	ctx.Logger().Info("whatsapp-web mounted")
+	go a.backfillMediaFromRaw()
 	go a.autoConnectExisting()
 	return nil
 }
@@ -145,6 +146,8 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/groups", Handler: a.handleGroups},
 		{Pattern: "/chats", Handler: a.handleChats},
 		{Pattern: "/send", Handler: a.handleSend},
+		{Pattern: "/send-media", Handler: a.handleSendMedia},
+		{Pattern: "/media", Handler: a.handleMedia},
 	}
 }
 
@@ -209,13 +212,26 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "send_whatsapp",
-			Description: "Provider-compatible WhatsApp text send. Args: To (required: a phone number in international format e.g. +33612345678, or a group JID from whatsapp_web_groups e.g. 120363...@g.us, or a thread_id from whatsapp_web_chats), Body (required), From? (must match the linked account if given). Fails if the number is not on WhatsApp or the account cannot post in the group.",
+			Description: "Provider-compatible WhatsApp send, text or file. Args: To (required: a phone number in international format e.g. +33612345678, or a group JID from whatsapp_web_groups e.g. 120363...@g.us, or a thread_id from whatsapp_web_chats), Body (the text, or the caption of a file; required unless a file is given), MediaUrl? (http(s) URL of a file to send, Twilio-style), media_base64? (file content instead of a URL), filename?, mime_type?, From? (must match the linked account if given). JPEG/PNG go as photos, MP4 as video, OGG/MP3/M4A as audio, anything else as a document; up to 100 MB. Fails if the number is not on WhatsApp or the account cannot post in the group.",
 			InputSchema: schemaObject(map[string]any{
-				"To":   map[string]any{"type": "string"},
-				"Body": map[string]any{"type": "string"},
-				"From": map[string]any{"type": "string"},
-			}, []string{"To", "Body"}),
+				"To":           map[string]any{"type": "string"},
+				"Body":         map[string]any{"type": "string"},
+				"MediaUrl":     map[string]any{"type": "string"},
+				"media_base64": map[string]any{"type": "string"},
+				"filename":     map[string]any{"type": "string"},
+				"mime_type":    map[string]any{"type": "string"},
+				"From":         map[string]any{"type": "string"},
+			}, []string{"To"}),
 			Handler: a.toolSendWhatsApp,
+		},
+		{
+			Name:        "whatsapp_web_media",
+			Description: "Download the attachment of a WhatsApp message (photo, video, voice note, document, sticker) as base64, up to 10 MB. Messages from whatsapp_web_messages carry a media object when they have one. Args: id (the message's id) or message_id (its WhatsApp id). Old files WhatsApp has expired are requested again from the phone, which must be online.",
+			InputSchema: schemaObject(map[string]any{
+				"id":         map[string]any{"type": "integer"},
+				"message_id": map[string]any{"type": "string"},
+			}, nil),
+			Handler: a.toolMedia,
 		},
 	}
 }
@@ -404,6 +420,8 @@ func (a *App) handleWAEvent(client *whatsmeow.Client, evt any) {
 				setChatName(db, a.projectID(), v.JID.String(), "group", v.JID.String(), v.Name.Name, "group")
 			}
 		}
+	case *events.MediaRetry:
+		a.handleMediaRetry(v)
 	case *events.HistorySync:
 		a.importHistory(client, v)
 	case *events.Contact:
@@ -649,6 +667,7 @@ type storedMessage struct {
 	SenderJID, SenderName, MessageID, Body string
 	Raw                                    string
 	MentionsMe                             bool
+	Media                                  *mediaInfo
 	OccurredAt                             time.Time
 }
 
@@ -688,6 +707,7 @@ func buildMessage(client *whatsmeow.Client, evt *events.Message, groupName func(
 		}
 	}
 	m.MentionsMe = kind == "group" && !evt.Info.IsFromMe && mentionsAccount(client, evt.Message)
+	m.Media = mediaOf(evt.Message)
 	switch {
 	case kind == "group":
 		m.ThreadID = m.ChatJID
@@ -703,18 +723,27 @@ func buildMessage(client *whatsmeow.Client, evt *events.Message, groupName func(
 }
 
 func insertMessage(x execer, pid string, m *storedMessage) bool {
+	mi := mediaInfo{Proto: []byte{}}
+	if m.Media != nil {
+		mi = *m.Media
+	}
 	res, err := x.Exec(
 		`INSERT OR IGNORE INTO messages
 			(project_id, direction, from_addr, to_addr, chat_jid, sender_jid, message_id, body_text, status, raw_json, occurred_at,
-			 chat_type, chat_name, sender_name, mentions_me, thread_id)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 chat_type, chat_name, sender_name, mentions_me, thread_id,
+			 media_type, media_mime, media_name, media_size, media_proto)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		pid, m.Direction, m.From, m.To, m.ChatJID, m.SenderJID, m.MessageID, m.Body, m.Status, m.Raw, m.OccurredAt.UTC().Format(time.RFC3339),
 		m.Kind, m.ChatName, m.SenderName, boolInt(m.MentionsMe), m.ThreadID,
+		mi.Type, mi.Mime, mi.Name, mi.Size, mi.Proto,
 	)
 	if err != nil {
 		return false
 	}
 	n, _ := res.RowsAffected()
+	if n == 0 {
+		fillMedia(x, pid, m)
+	}
 	return n > 0
 }
 
@@ -916,11 +945,13 @@ func (a *App) persistWAEvent(client *whatsmeow.Client, evt *events.Message) {
 			"group_jid": m.ChatJID, "group_name": m.ChatName,
 			"from": m.From, "sender_name": m.SenderName,
 			"body_text": m.Body, "message_id": m.MessageID, "mentions_me": m.MentionsMe,
+			"media_type": mediaField(m.Media, "type"), "media_mime": mediaField(m.Media, "mime"), "media_name": mediaField(m.Media, "name"),
 		})
 		return
 	}
 	a.ctx.EmitWithProject("message.received", pid, map[string]any{
 		"from": m.From, "to": m.To, "body_text": m.Body, "message_id": m.MessageID, "sender_name": m.SenderName,
+		"media_type": mediaField(m.Media, "type"), "media_mime": mediaField(m.Media, "mime"), "media_name": mediaField(m.Media, "name"),
 	})
 }
 
@@ -1084,8 +1115,12 @@ func (a *App) sendText(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 	if toRaw == "" {
 		return nil, errors.New("To required")
 	}
-	if body == "" {
-		return nil, errors.New("Body required")
+	mediaData, mediaMime, mediaName, err := mediaFromArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	if body == "" && mediaData == nil {
+		return nil, errors.New("Body required (or a file: MediaUrl / media_base64)")
 	}
 	groupJID, isGroup := parseGroupJID(toRaw)
 	toPhone := ""
@@ -1152,11 +1187,26 @@ func (a *App) sendText(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 		}
 	}
 
+	outMsg := &waProto.Message{Conversation: goproto.String(body)}
+	var media *mediaInfo
+	if mediaData != nil {
+		upCtx, cancelUp := context.WithTimeout(context.Background(), mediaDownloadLimit)
+		outMsg, err = outgoingMedia(upCtx, client, mediaData, mediaMime, mediaName, body)
+		cancelUp()
+		if err != nil {
+			return nil, err
+		}
+		media = mediaOf(outMsg)
+		body, _ = messageText(outMsg)
+	}
 	sendCtx, cancelSend := context.WithTimeout(context.Background(), sendTimeout)
-	resp, err := client.SendMessage(sendCtx, jid, &waProto.Message{Conversation: goproto.String(body)})
+	resp, err := client.SendMessage(sendCtx, jid, outMsg)
 	cancelSend()
 	if err != nil {
 		return nil, err
+	}
+	if media != nil {
+		a.cacheMedia(a.projectID(), string(resp.ID), mediaData)
 	}
 	pid := a.projectID()
 	sentAt := resp.Timestamp
@@ -1164,12 +1214,11 @@ func (a *App) sendText(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 		sentAt = time.Now()
 	}
 	if db := a.db(); db != nil {
-		_, _ = db.Exec(
-			`INSERT OR IGNORE INTO messages
-				(project_id, direction, from_addr, to_addr, chat_jid, sender_jid, message_id, body_text, status, raw_json, occurred_at, chat_type, chat_name, thread_id)
-			 VALUES (?, 'out', ?, ?, ?, ?, ?, ?, 'sent', '{}', ?, ?, ?, ?)`,
-			pid, acc.Phone, toAddr, jid.String(), acc.JID, string(resp.ID), body, sentAt.UTC().Format(time.RFC3339), chatType, chatName, toAddr,
-		)
+		insertMessage(db, pid, &storedMessage{
+			Kind: chatType, ThreadID: toAddr, ChatJID: jid.String(), ChatName: chatName,
+			Direction: "out", Status: "sent", From: acc.Phone, To: toAddr, SenderJID: acc.JID,
+			MessageID: string(resp.ID), Body: body, Raw: "{}", OccurredAt: sentAt, Media: media,
+		})
 		if chatType == "group" {
 			setChatName(db, pid, toAddr, "group", jid.String(), chatName, "group")
 		} else if name, src := contactName(client, jid); name != "" {
@@ -1181,6 +1230,7 @@ func (a *App) sendText(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 	if a.ctx != nil {
 		payload := map[string]any{
 			"from": acc.Phone, "to": toAddr, "body_text": body, "message_id": string(resp.ID), "chat_type": chatType,
+			"media_type": mediaField(media, "type"), "media_mime": mediaField(media, "mime"), "media_name": mediaField(media, "name"),
 		}
 		if chatType == "group" {
 			payload["group_name"] = chatName
@@ -1200,6 +1250,9 @@ func (a *App) sendText(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 	}
 	if chatType == "group" {
 		out["group_name"] = chatName
+	}
+	if media != nil {
+		out["media_type"], out["media_mime"], out["media_name"], out["media_size"] = media.Type, media.Mime, media.Name, media.Size
 	}
 	return out, nil
 }
@@ -1685,7 +1738,8 @@ func (a *App) recentMessages(f messageFilter) []messageRow {
 	args = append(args, limit)
 	rows, err := db.Query(
 		`SELECT id, direction, from_addr, to_addr, chat_jid, chat_type, chat_name, sender_name, mentions_me,
-		        message_id, body_text, status, occurred_at, thread_id
+		        message_id, body_text, status, occurred_at, thread_id,
+		        media_type, media_mime, media_name, media_size, media_proto
 		   FROM messages
 		  WHERE `+strings.Join(where, " AND ")+`
 		  ORDER BY occurred_at DESC, id DESC
@@ -1700,9 +1754,21 @@ func (a *App) recentMessages(f messageFilter) []messageRow {
 	for rows.Next() {
 		var m messageRow
 		var mentions int
+		var mi mediaInfo
 		if err := rows.Scan(&m.ID, &m.Direction, &m.From, &m.To, &m.ChatJID, &m.ChatType, &m.ChatName, &m.SenderName, &mentions,
-			&m.MessageID, &m.BodyText, &m.Status, &m.OccurredAt, &m.ThreadID); err != nil {
+			&m.MessageID, &m.BodyText, &m.Status, &m.OccurredAt, &m.ThreadID,
+			&mi.Type, &mi.Mime, &mi.Name, &mi.Size, &mi.Proto); err != nil {
 			continue
+		}
+		if mi.Type != "" {
+			m.Media = &mediaRow{
+				Type: mi.Type, Mime: mi.Mime, Name: mi.Name, Size: mi.Size,
+				URL:   "/media?id=" + strconv.FormatInt(m.ID, 10),
+				Thumb: len(thumbnailOf(mi.Type, mi.Proto)) > 0,
+			}
+			if !mediaPlaceholder(m.BodyText, &mi) {
+				m.Media.Caption = names.mentions(m.BodyText)
+			}
 		}
 		m.MentionsMe = mentions == 1
 		if m.Direction == "in" {
@@ -1734,20 +1800,21 @@ type accountInfo struct {
 }
 
 type messageRow struct {
-	ID         int64  `json:"id"`
-	Direction  string `json:"direction"`
-	From       string `json:"from"`
-	To         string `json:"to"`
-	ChatJID    string `json:"chat_jid"`
-	ThreadID   string `json:"thread_id"`
-	ChatType   string `json:"chat_type"`
-	ChatName   string `json:"chat_name,omitempty"`
-	SenderName string `json:"sender_name,omitempty"`
-	MentionsMe bool   `json:"mentions_me,omitempty"`
-	MessageID  string `json:"message_id"`
-	BodyText   string `json:"body_text"`
-	Status     string `json:"status"`
-	OccurredAt string `json:"occurred_at"`
+	ID         int64     `json:"id"`
+	Direction  string    `json:"direction"`
+	From       string    `json:"from"`
+	To         string    `json:"to"`
+	ChatJID    string    `json:"chat_jid"`
+	ThreadID   string    `json:"thread_id"`
+	ChatType   string    `json:"chat_type"`
+	ChatName   string    `json:"chat_name,omitempty"`
+	SenderName string    `json:"sender_name,omitempty"`
+	MentionsMe bool      `json:"mentions_me,omitempty"`
+	MessageID  string    `json:"message_id"`
+	BodyText   string    `json:"body_text"`
+	Status     string    `json:"status"`
+	OccurredAt string    `json:"occurred_at"`
+	Media      *mediaRow `json:"media,omitempty"`
 }
 
 // messageText returns a displayable body for user-visible messages and
@@ -1962,4 +2029,17 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeError(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]any{"error": msg})
+}
+
+func mediaField(m *mediaInfo, field string) string {
+	if m == nil {
+		return ""
+	}
+	switch field {
+	case "type":
+		return m.Type
+	case "mime":
+		return m.Mime
+	}
+	return m.Name
 }
