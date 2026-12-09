@@ -50,7 +50,7 @@ func (a *App) configPresets() ([]Preset, error) {
 
 // prepareRecordCall resolves presets here so a remote runner never needs the
 // project's configuration.
-func (a *App) prepareRecordCall(tool string, args map[string]any) (map[string]any, any, error) {
+func (a *App) prepareRecordCall(pid, tool string, args map[string]any) (map[string]any, any, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -66,10 +66,10 @@ func (a *App) prepareRecordCall(tool string, args map[string]any) (map[string]an
 		if rid == "" {
 			return nil, nil, problem("invalid_argument", "recording_id is required")
 		}
-		if _, err := a.ctx.AppDB().Exec(`DELETE FROM mobile_recording_uploads WHERE recording_id=? AND project_id=? AND status<>'uploading'`, rid, a.project); err != nil {
+		if _, err := a.ctx.AppDB().Exec(`DELETE FROM mobile_recording_uploads WHERE recording_id=? AND project_id=? AND status<>'uploading'`, rid, pid); err != nil {
 			return nil, nil, err
 		}
-		go a.uploadPending(context.Background(), rid)
+		go a.uploadPending(context.Background(), pid, rid)
 		return nil, map[string]any{"recording_id": rid, "upload": uploadState{Status: "queued"}}, nil
 	case tool == "mobile_record_export":
 		out := merge(args, nil)
@@ -100,12 +100,12 @@ func (a *App) prepareRecordCall(tool string, args map[string]any) (map[string]an
 	return args, nil, nil
 }
 
-func (a *App) recordingURL(rid string) string {
-	return "/api/apps/mobile/api/recordings/" + url.PathEscape(rid) + "/file?project_id=" + url.QueryEscape(a.project)
+func (a *App) recordingURL(pid, rid string) string {
+	return "/api/apps/mobile/api/recordings/" + url.PathEscape(rid) + "/file?project_id=" + url.QueryEscape(pid)
 }
 
 // decorateRecordings adds the download URL and storage upload state.
-func (a *App) decorateRecordings(result any) any {
+func (a *App) decorateRecordings(pid string, result any) any {
 	var out map[string]any
 	if decodeMap(result, &out) != nil {
 		return result
@@ -120,9 +120,9 @@ func (a *App) decorateRecordings(result any) any {
 			return v
 		}
 		if str(m, "status") == "ready" {
-			m["file_url"] = a.recordingURL(rid)
+			m["file_url"] = a.recordingURL(pid, rid)
 		}
-		if st, ok := a.uploadState(rid); ok {
+		if st, ok := a.uploadState(pid, rid); ok {
 			m["upload"] = st
 		}
 		return m
@@ -138,17 +138,17 @@ func (a *App) decorateRecordings(result any) any {
 	return out
 }
 
-func (a *App) uploadState(rid string) (uploadState, bool) {
+func (a *App) uploadState(pid, rid string) (uploadState, bool) {
 	var st uploadState
-	err := a.ctx.AppDB().QueryRow(`SELECT status,storage_file_id,attempts,error FROM mobile_recording_uploads WHERE recording_id=? AND project_id=?`, rid, a.project).Scan(&st.Status, &st.StorageFileID, &st.Attempts, &st.Error)
+	err := a.ctx.AppDB().QueryRow(`SELECT status,storage_file_id,attempts,error FROM mobile_recording_uploads WHERE recording_id=? AND project_id=?`, rid, pid).Scan(&st.Status, &st.StorageFileID, &st.Attempts, &st.Error)
 	return st, err == nil
 }
 
 // openRecording returns the full recording bytes from the local engine or
 // the remote runner.
-func (a *App) openRecording(ctx context.Context, rid string) (io.ReadCloser, error) {
+func (a *App) openRecording(ctx context.Context, pid, rid string) (io.ReadCloser, error) {
 	if a.local != nil {
-		p, _, err := a.local.RecordingFile(a.project, rid)
+		p, _, err := a.local.RecordingFile(pid, rid)
 		if err != nil {
 			return nil, err
 		}
@@ -158,7 +158,7 @@ func (a *App) openRecording(ctx context.Context, rid string) (io.ReadCloser, err
 	if !ok {
 		return nil, errors.New("recording reader is unavailable")
 	}
-	res, err := r.stream(ctx, a.project, rid, "")
+	res, err := r.stream(ctx, pid, rid, "")
 	if err != nil {
 		return nil, err
 	}
@@ -170,9 +170,19 @@ func (a *App) handleRecording(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET required", 405)
 		return
 	}
-	if err := a.requestProject(r); err != nil {
+	pid, err := a.requestProject(r)
+	if err != nil {
 		writeFailure(w, err)
 		return
+	}
+	if a.global {
+		// A shared install only serves a project's recordings while that
+		// project's allow-list setting parses; the recording itself is
+		// already looked up within the project.
+		if _, err := a.devicePolicy(); err != nil {
+			writeFailure(w, err)
+			return
+		}
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/recordings/")
 	rid, tail, _ := strings.Cut(rest, "/")
@@ -185,7 +195,7 @@ func (a *App) handleRecording(w http.ResponseWriter, r *http.Request) {
 		disposition = "attachment"
 	}
 	if a.local != nil {
-		p, rec, err := a.local.RecordingFile(a.project, rid)
+		p, rec, err := a.local.RecordingFile(pid, rid)
 		if err != nil {
 			writeFailure(w, err)
 			return
@@ -210,7 +220,7 @@ func (a *App) handleRecording(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, errors.New("recording reader is unavailable"))
 		return
 	}
-	res, err := rem.stream(r.Context(), a.project, rid, r.Header.Get("Range"))
+	res, err := rem.stream(r.Context(), pid, rid, r.Header.Get("Range"))
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -244,19 +254,25 @@ func (a *App) recordingUploadWorker(ctx context.Context, _ *sdk.AppCtx) error {
 	if a.executor == nil || a.ctx == nil || a.ctx.PlatformAPI() == nil {
 		return nil
 	}
-	a.uploadPending(ctx, "")
+	for _, pid := range a.projects() {
+		a.uploadPending(ctx, pid, "")
+	}
 	return nil
 }
 
-// uploadPending copies finished recordings into Storage. Only one pass runs
-// at a time; only is restricted to one recording when set.
-func (a *App) uploadPending(ctx context.Context, only string) {
+// uploadPending copies one project's finished recordings into Storage. Only
+// one pass runs at a time; only is restricted to one recording when set.
+func (a *App) uploadPending(ctx context.Context, pid, only string) {
 	if !a.uploadMu.TryLock() {
 		return
 	}
 	defer a.uploadMu.Unlock()
+	ctx, ok := a.workerContext(ctx, pid)
+	if !ok {
+		return
+	}
 	args := map[string]any{"action": "list", "status": "ready", "limit": 50}
-	v, err := a.executor.Execute(ctx, a.project, "mobile_record", args)
+	v, err := a.executor.Execute(ctx, pid, "mobile_record", args)
 	if err != nil {
 		return
 	}
@@ -271,7 +287,7 @@ func (a *App) uploadPending(ctx context.Context, only string) {
 		if only != "" && rec.ID != only || done >= 3 {
 			continue
 		}
-		st, exists := a.uploadState(rec.ID)
+		st, exists := a.uploadState(pid, rec.ID)
 		if exists {
 			wait := time.Duration(1<<st.Attempts) * time.Minute
 			var updated int64
@@ -281,37 +297,37 @@ func (a *App) uploadPending(ctx context.Context, only string) {
 			}
 		}
 		done++
-		a.setUpload(rec.ID, uploadState{Status: "uploading", Attempts: st.Attempts})
-		fileID, err := a.uploadRecording(ctx, rec)
+		a.setUpload(pid, rec.ID, uploadState{Status: "uploading", Attempts: st.Attempts})
+		fileID, err := a.uploadRecording(ctx, pid, rec)
 		if err != nil {
-			a.setUpload(rec.ID, uploadState{Status: "failed", Attempts: st.Attempts + 1, Error: err.Error()})
+			a.setUpload(pid, rec.ID, uploadState{Status: "failed", Attempts: st.Attempts + 1, Error: err.Error()})
 			continue
 		}
-		a.setUpload(rec.ID, uploadState{Status: "uploaded", StorageFileID: fileID, Attempts: st.Attempts + 1})
-		a.ctx.EmitWithProject("mobile.recording.uploaded", a.project, map[string]any{"recording_id": rec.ID, "storage_file_id": fileID, "kind": rec.Kind, "preset": rec.Preset})
+		a.setUpload(pid, rec.ID, uploadState{Status: "uploaded", StorageFileID: fileID, Attempts: st.Attempts + 1})
+		a.ctx.EmitWithProject("mobile.recording.uploaded", pid, map[string]any{"recording_id": rec.ID, "storage_file_id": fileID, "kind": rec.Kind, "preset": rec.Preset})
 	}
 }
 
-func (a *App) setUpload(rid string, st uploadState) {
+func (a *App) setUpload(pid, rid string, st uploadState) {
 	_, _ = a.ctx.AppDB().Exec(`INSERT INTO mobile_recording_uploads(recording_id,project_id,status,storage_file_id,attempts,error,updated_at) VALUES (?,?,?,?,?,?,?)
 		ON CONFLICT(recording_id) DO UPDATE SET status=excluded.status,storage_file_id=excluded.storage_file_id,attempts=excluded.attempts,error=excluded.error,updated_at=excluded.updated_at`,
-		rid, a.project, st.Status, st.StorageFileID, st.Attempts, st.Error, time.Now().Unix())
+		rid, pid, st.Status, st.StorageFileID, st.Attempts, st.Error, time.Now().Unix())
 }
 
 // uploadRecording streams one file to Storage in 1 MiB parts, the same
 // bounded-memory protocol other apps use for large renders.
-func (a *App) uploadRecording(ctx context.Context, rec Recording) (int64, error) {
+func (a *App) uploadRecording(ctx context.Context, pid string, rec Recording) (int64, error) {
 	if rec.SizeBytes <= 0 {
 		return 0, errors.New("recording size is unknown")
 	}
-	body, err := a.openRecording(ctx, rec.ID)
+	body, err := a.openRecording(ctx, pid, rec.ID)
 	if err != nil {
 		return 0, err
 	}
 	defer body.Close()
 	api := a.ctx.PlatformAPI()
 	call := func(tool string, args map[string]any, out any) error {
-		args["_project_id"] = a.project
+		args["_project_id"] = pid
 		return sdk.CallAppResultContext(ctx, api, "storage", tool, args, out)
 	}
 	folder := "/.mobile/recordings/"

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.13.0 — 2026-12-09
+
+- Mobile can be installed globally, so one install (and one set of phones)
+  serves several projects. Each call runs in the calling project: sessions,
+  test runs, recordings, artifacts, events and password references stay
+  separate per project, as they already were inside the runner.
+- New `device_projects_json` setting (global installs only) lists which
+  projects may use each phone, or `"*"` for all. It fails closed: when empty,
+  no project gets a phone. A project sees only its allowed phones; any other
+  phone answers exactly like a missing one. A phone another project is using
+  shows as busy, without that project's session.
+- On a global install, changing host setup (`mobile_setup` actions other than
+  status) needs a project allowed on every phone.
+- A global install sends each project's allowed phones to a remote runner.
+  Runners must be 0.13.0 or later for a global install; an older runner is
+  refused with a clear error instead of ignoring the limit. Project installs
+  send nothing new and keep working with older runners.
+- Project installs behave exactly as before: same project checks, same
+  phones, no new setting to fill in.
+
 ## 0.12.3 — 2026-12-04
 
 - Repeated `navigate` actions reuse Mobile's Chrome tab on Android. ADB and
