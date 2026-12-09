@@ -59,7 +59,7 @@ func countMessages(t *testing.T, ctx *sdk.AppCtx) int {
 
 func TestManifestIsProjectScoped(t *testing.T) {
 	m := (&App{}).Manifest()
-	if m.Version != "0.4.2" {
+	if m.Version != "0.5.0" {
 		t.Fatalf("version=%q", m.Version)
 	}
 	if len(m.Scopes) != 1 || m.Scopes[0] != "project" {

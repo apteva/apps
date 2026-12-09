@@ -50,7 +50,20 @@ interface MessageRow {
   body_text: string;
   status: string;
   occurred_at: string;
+  media?: Media;
 }
+
+interface Media {
+  type: "image" | "video" | "audio" | "document" | "sticker";
+  mime?: string;
+  name?: string;
+  size?: number;
+  caption?: string;
+  url: string; // app route, e.g. /media?id=12
+  thumb?: boolean;
+}
+
+const MAX_UPLOAD = 100 * 1024 * 1024;
 
 type Filter = "" | "direct" | "group";
 
@@ -87,6 +100,8 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const fileInput = useRef<HTMLInputElement | null>(null);
   const alive = useRef(true);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const stickToBottom = useRef(true);
@@ -160,18 +175,37 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
     }
   };
 
+  const pickFile = (f: File | null | undefined) => {
+    if (!f) return;
+    if (f.size > MAX_UPLOAD) {
+      setSendError(`${f.name} is ${formatSize(f.size)}; the limit is 100 MB.`);
+      return;
+    }
+    setSendError("");
+    setFile(f);
+  };
+
   const send = async () => {
     const body = draft.trim();
-    if (!body || !selected || sending) return;
+    if ((!body && !file) || !selected || sending) return;
     setSending(true);
     setSendError("");
     try {
-      const res = await fetch(url("/send"), {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ to: selected, body }),
-      });
+      let res: Response;
+      if (file) {
+        const form = new FormData();
+        form.set("to", selected);
+        form.set("caption", body);
+        form.set("file", file, file.name);
+        res = await fetch(url("/send-media"), { method: "POST", credentials: "same-origin", body: form });
+      } else {
+        res = await fetch(url("/send"), {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ to: selected, body }),
+        });
+      }
       const text = await res.text();
       let data: any = {};
       try {
@@ -182,6 +216,7 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       if (!alive.current) return;
       setDraft("");
+      setFile(null);
       stickToBottom.current = true;
       await loadThread();
       loadChats();
@@ -217,6 +252,7 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
   useEffect(() => {
     stickToBottom.current = true;
     setDraft("");
+    setFile(null);
     setSendError("");
     setThread([]);
     loadThread();
@@ -398,7 +434,20 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
                                 {m.sender_name ? <span className="ml-1 font-normal text-text-dim">{m.from}</span> : null}
                               </div>
                             ) : null}
-                            <div className="text-sm break-words whitespace-pre-wrap">{m.body_text}</div>
+                            {m.media ? (
+                              <MediaView
+                                media={m.media}
+                                src={url(m.media.url)}
+                                onLoad={() => {
+                                  if (stickToBottom.current) bottomRef.current?.scrollIntoView({ block: "end" });
+                                }}
+                              />
+                            ) : null}
+                            {m.media ? (
+                              m.media.caption ? <div className="mt-1 text-sm break-words whitespace-pre-wrap">{m.media.caption}</div> : null
+                            ) : (
+                              <div className="text-sm break-words whitespace-pre-wrap">{m.body_text}</div>
+                            )}
                             <div className="mt-0.5 flex justify-end gap-2 text-xs text-text-dim">
                               <span>{clock(m.occurred_at)}</span>
                               {out ? <span className={m.status === "read" || m.status === "played" ? "text-accent" : ""}>{statusLabel(m.status)}</span> : null}
@@ -416,17 +465,63 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
                     e.preventDefault();
                     send();
                   }}
+                  onDragOver={(e) => {
+                    if (account.connected) e.preventDefault();
+                  }}
+                  onDrop={(e) => {
+                    if (!account.connected) return;
+                    e.preventDefault();
+                    pickFile(e.dataTransfer.files?.[0]);
+                  }}
                 >
+                  {file ? (
+                    <div className="mb-2 flex items-center gap-2 rounded border border-border bg-bg-card px-2 py-1 text-xs">
+                      <FileIcon />
+                      <span className="truncate">{file.name}</span>
+                      <span className="shrink-0 text-text-dim">{formatSize(file.size)}</span>
+                      <button type="button" className="ml-auto shrink-0 text-text-dim hover:text-text" onClick={() => setFile(null)} aria-label="Remove attachment">
+                        Remove
+                      </button>
+                    </div>
+                  ) : null}
                   {sendError ? <div className="mb-2 rounded border border-error/30 bg-error/10 px-2 py-1 text-xs text-red">{sendError}</div> : null}
                   <div className="flex items-end gap-2">
+                    <input
+                      ref={fileInput}
+                      type="file"
+                      className="hidden"
+                      onChange={(e) => {
+                        pickFile(e.target.files?.[0]);
+                        e.target.value = "";
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className={btn}
+                      title="Attach a file"
+                      aria-label="Attach a file"
+                      disabled={!account.connected || sending}
+                      onClick={() => fileInput.current?.click()}
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M21 11.5 12.6 19.9a5.5 5.5 0 0 1-7.8-7.8l8.5-8.5a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.5a1.8 1.8 0 0 1-2.6-2.6l7.8-7.8" />
+                      </svg>
+                    </button>
                     <textarea
                       className="flex-1 min-w-0 resize-none rounded border border-border bg-bg-input px-3 py-2 text-sm text-text"
                       rows={Math.min(5, Math.max(1, draft.split("\n").length))}
-                      placeholder={account.connected ? "Write a message" : "Connect WhatsApp to reply"}
+                      placeholder={account.connected ? (file ? "Add a caption" : "Write a message") : "Connect WhatsApp to reply"}
                       aria-label="Message"
                       value={draft}
                       disabled={!account.connected || sending}
                       onChange={(e) => setDraft(e.target.value)}
+                      onPaste={(e) => {
+                        const f = Array.from(e.clipboardData?.files ?? [])[0];
+                        if (f) {
+                          e.preventDefault();
+                          pickFile(f);
+                        }
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                           e.preventDefault();
@@ -434,11 +529,11 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
                         }
                       }}
                     />
-                    <button type="submit" className={btn} disabled={!account.connected || sending || !draft.trim()}>
+                    <button type="submit" className={btn} disabled={!account.connected || sending || (!draft.trim() && !file)}>
                       {sending ? "Sending…" : "Send"}
                     </button>
                   </div>
-                  <div className="mt-1 text-xs text-text-dim">Enter to send, Shift+Enter for a new line.</div>
+                  <div className="mt-1 text-xs text-text-dim">Enter to send, Shift+Enter for a new line. Attach, drop or paste a file (up to 100 MB).</div>
                 </form>
               </>
             ) : (
@@ -496,6 +591,86 @@ function StatusBadge({ phase }: { phase: Phase }) {
   };
   const [label, cls] = map[phase];
   return <span className={`rounded px-2 py-0.5 text-xs font-medium ${cls}`}>{label}</span>;
+}
+
+function MediaView({ media, src, onLoad }: { media: Media; src: string; onLoad?: () => void }) {
+  const [failed, setFailed] = useState("");
+  const thumb = media.thumb ? `${src}&thumb=1` : undefined;
+  const download = `${src}&download=1`;
+  // Media errors come back as JSON; fetch the message so the bubble can say why.
+  const explain = async () => {
+    try {
+      const res = await fetch(src, { credentials: "same-origin" });
+      const data = await res.json().catch(() => ({}));
+      setFailed(data.error || `HTTP ${res.status}`);
+    } catch (e) {
+      setFailed((e as Error).message);
+    }
+  };
+  if (failed) {
+    return (
+      <div className="flex items-center gap-2 text-xs text-text-muted">
+        <FileIcon />
+        <span>
+          {media.name || media.type} unavailable: {failed}
+        </span>
+      </div>
+    );
+  }
+  if (media.type === "image" || media.type === "sticker") {
+    return (
+      <a href={src} target="_blank" rel="noreferrer" className="block">
+        <img
+          src={src}
+          alt={media.caption || media.type}
+          loading="lazy"
+          className={media.type === "sticker" ? "h-32 w-32 object-contain" : "max-h-72 rounded"}
+          style={{ maxWidth: "100%" }}
+          onLoad={onLoad}
+          onError={explain}
+        />
+      </a>
+    );
+  }
+  if (media.type === "video") {
+    return <video controls preload="none" poster={thumb} src={src} className="max-h-72 rounded" style={{ maxWidth: "100%" }} onError={explain} />;
+  }
+  if (media.type === "audio") {
+    return <audio controls preload="none" src={src} onError={explain} />;
+  }
+  return (
+    <a href={download} className="flex items-center gap-3 rounded border border-border bg-bg px-3 py-2 hover:bg-bg-hover" download={media.name || undefined}>
+      <FileIcon />
+      <span className="min-w-0">
+        <span className="block truncate text-sm">{media.name || "Document"}</span>
+        <span className="block text-xs text-text-dim">
+          {[extLabel(media), media.size ? formatSize(media.size) : ""].filter(Boolean).join(" · ")}
+        </span>
+      </span>
+      <span className="ml-auto shrink-0 text-xs text-accent">Download</span>
+    </a>
+  );
+}
+
+function FileIcon() {
+  return (
+    <svg className="shrink-0 text-text-dim" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+      <path d="M14 3v5h5" />
+    </svg>
+  );
+}
+
+function extLabel(m: Media) {
+  const ext = (m.name || "").split(".").pop();
+  if (ext && ext !== m.name) return ext.toUpperCase();
+  return (m.mime || "").split("/").pop()?.toUpperCase() || "";
+}
+
+function formatSize(n: number) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function ChatIcon({ group }: { group: boolean }) {

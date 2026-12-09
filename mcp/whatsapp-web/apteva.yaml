@@ -2,11 +2,18 @@ schema: apteva-app/v1
 
 name: whatsapp-web
 display_name: WhatsApp Web
-version: 0.4.2
+version: 0.5.0
 description: |
   WhatsApp linked-device provider for WhatsApp and WhatsApp Business app
   accounts. Uses WhatsApp Web multi-device pairing, not the official
-  WhatsApp Business Platform API. v0.4.2 adds a reply box to the
+  WhatsApp Business Platform API. v0.5.0 adds files: photos, videos,
+  voice notes, documents and stickers show in the chat view (downloaded
+  from WhatsApp on first view and cached; expired files are requested
+  again from the phone), the panel can attach, drop or paste a file,
+  send_whatsapp takes MediaUrl or media_base64, and whatsapp_web_media
+  returns an attachment to agents. Attachments of history imported by
+  earlier versions need one relink to become viewable.
+  v0.4.2 adds a reply box to the
   panel's chat view, and replies (panel or send_whatsapp) reach
   contacts WhatsApp only identifies by LID.
   v0.4.1 shows names instead of
@@ -32,8 +39,8 @@ description: |
   receipt status from moving backwards, and is project-scoped (one
   linked device per install).
 author: Apteva
-homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.4.2/mcp/whatsapp-web
-icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.4.2/mcp/whatsapp-web/ui/icon.svg
+homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.5.0/mcp/whatsapp-web
+icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.5.0/mcp/whatsapp-web/ui/icon.svg
 tags: [whatsapp, messaging, whatsapp-web]
 
 scopes: [project]
@@ -57,7 +64,8 @@ provides:
     - { name: whatsapp_web_messages,       description: "List recent WhatsApp messages, one-to-one and group. Args: limit?, chat_type? (direct|group), chat? (thread_id, group JID or phone), before?." }
     - { name: whatsapp_web_groups,         description: "List the groups the linked account is in (jid, name, participants, admins_only, is_admin)." }
     - { name: list_whatsapp_senders,       description: "Provider-compatible sender list for Messaging. Returns the linked WhatsApp account when paired." }
-    - { name: send_whatsapp,               description: "Provider-compatible WhatsApp text send. Args: To (international phone, group JID, or a thread_id from whatsapp_web_chats), Body, From?. Fails if the number is not on WhatsApp or the account cannot post in the group." }
+    - { name: send_whatsapp,               description: "Provider-compatible WhatsApp send, text or file. Args: To (international phone, group JID, or a thread_id from whatsapp_web_chats), Body (text or caption), MediaUrl? / media_base64? + filename?, mime_type?, From?. Fails if the number is not on WhatsApp or the account cannot post in the group." }
+    - { name: whatsapp_web_media,          description: "Download a message's attachment (photo, video, voice note, document, sticker) as base64, up to 10 MB. Args: id or message_id." }
   ui_panels:
     - slot: project.page
       label: WhatsApp Web
@@ -82,6 +90,9 @@ provides:
         body_text: string
         message_id: string
         sender_name: string
+        media_type: string
+        media_mime: string
+        media_name: string
     - name: group_message.received
       description: A message was posted in a WhatsApp group the linked account is in.
       payload:
@@ -92,6 +103,9 @@ provides:
         body_text: string
         message_id: string
         mentions_me: boolean
+        media_type: string
+        media_mime: string
+        media_name: string
     - name: message.sent
       description: A WhatsApp message was sent (to a phone number, or a group JID when chat_type is group).
       payload:
@@ -100,12 +114,15 @@ provides:
         body_text: string
         message_id: string
         chat_type: string
+        media_type: string
+        media_mime: string
+        media_name: string
 
 runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: whatsapp-web/v0.4.2
+    ref: whatsapp-web/v0.5.0
     entry: mcp/whatsapp-web
   port: 8080
   health_check: /health
