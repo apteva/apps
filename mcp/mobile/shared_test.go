@@ -69,7 +69,7 @@ func TestSharedPhoneBetweenProjects(t *testing.T) {
 	if d := devicesFrom(t, v); len(d) != 1 || d[0].State != "busy" {
 		t.Fatalf("p2 devices: %+v", d)
 	}
-	if _, err = app.call(bg, "p2", "mobile_session", map[string]any{"action": "open", "device_id": "android:phone"}); errorCode(err) != "device_unavailable" {
+	if _, err = app.call(bg, "p2", "mobile_session", map[string]any{"action": "open", "device_id": "android:phone"}); errorCode(err) != "device_busy" {
 		t.Fatalf("p2 open while busy: %v", err)
 	}
 	v, _ = app.call(bg, "p2", "mobile_session", map[string]any{"action": "list"})
@@ -296,4 +296,38 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// Busy is reported only to projects allowed on the phone; any other project
+// still gets the missing-phone answer, so busy never reveals a hidden phone.
+func TestBusyPhoneCodes(t *testing.T) {
+	app, _, _ := sharedApp(t, `{"android:phone":["p1","p2"]}`, nil)
+	bg := context.Background()
+	if _, err := app.call(bg, "p1", "mobile_session", map[string]any{"action": "open", "device_id": "android:phone"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.call(bg, "p2", "mobile_session", map[string]any{"action": "open"}); errorCode(err) != "device_busy" {
+		t.Fatalf("selector open with the only phone busy: %v", err)
+	}
+	if _, err := app.call(bg, "p2", "mobile_session", map[string]any{"action": "open", "device_id": "android:nope"}); errorCode(err) != "device_unavailable" {
+		t.Fatalf("missing phone: %v", err)
+	}
+	_, hidden := app.call(bg, "p3", "mobile_session", map[string]any{"action": "open", "device_id": "android:phone"})
+	if errorCode(hidden) != "device_unavailable" || !strings.Contains(hidden.Error(), "no matching device") {
+		t.Fatalf("a disallowed busy phone must look missing: %v", hidden)
+	}
+	w := httptest.NewRecorder()
+	writeFailure(w, problem("device_busy", "device already has an exclusive session"))
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), `"code":"device_busy"`) {
+		t.Fatalf("HTTP mapping: %d %s", w.Code, w.Body.String())
+	}
+	// The code crosses the remote runner boundary unchanged.
+	e, _ := fixture(t)
+	_ = openFixture(t, e, "a")
+	server := httptest.NewServer(runnerHandler(e, testToken))
+	defer server.Close()
+	client, _ := newRemote(server.URL, testToken)
+	if _, err := client.Execute(bg, "b", "mobile_session", map[string]any{"action": "open", "device_id": "android:phone"}); errorCode(err) != "device_busy" {
+		t.Fatalf("runner busy code: %v", err)
+	}
 }

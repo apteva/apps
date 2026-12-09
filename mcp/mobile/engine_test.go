@@ -141,7 +141,7 @@ func submit(t *testing.T, e *engine, steps []Step) string {
 func TestExclusiveLeaseAndProjectIsolation(t *testing.T) {
 	e, _ := fixture(t)
 	s := openFixture(t, e, "a")
-	if _, err := e.open(context.Background(), "b", map[string]any{"device_id": "android:phone"}); errorCode(err) != "device_unavailable" {
+	if _, err := e.open(context.Background(), "b", map[string]any{"device_id": "android:phone"}); errorCode(err) != "device_busy" {
 		t.Fatalf("duplicate lease: %v", err)
 	}
 	for _, tool := range []string{"mobile_observe", "mobile_action", "mobile_app", "mobile_stream"} {
@@ -171,7 +171,7 @@ func TestFileLockAcrossIndependentEngines(t *testing.T) {
 	}
 	defer other.Shutdown()
 	other.backend = &fakeBackend{}
-	if _, err = other.open(context.Background(), "a", map[string]any{"device_id": "android:phone"}); errorCode(err) != "device_unavailable" {
+	if _, err = other.open(context.Background(), "a", map[string]any{"device_id": "android:phone"}); errorCode(err) != "device_busy" {
 		t.Fatalf("separate engine acquired leased hardware: %v", err)
 	}
 }
@@ -355,7 +355,7 @@ func TestDeviceBusyHasDistinctFailure(t *testing.T) {
 	e, _ := fixture(t)
 	_ = openFixture(t, e, "p")
 	r := waitRun(t, e, "p", submit(t, e, []Step{{Action: "screenshot"}}))
-	if r.FailureKind != "device_unavailable" {
+	if r.FailureKind != "device_busy" {
 		t.Fatalf("report: %+v", r)
 	}
 }
