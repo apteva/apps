@@ -28,11 +28,18 @@ interface MessageRow {
   direction: "in" | "out";
   from: string;
   to: string;
+  chat_jid?: string;
+  chat_type?: "direct" | "group";
+  chat_name?: string;
+  sender_name?: string;
+  mentions_me?: boolean;
   message_id: string;
   body_text: string;
   status: string;
   occurred_at: string;
 }
+
+type Filter = "" | "direct" | "group";
 
 type Phase = "loading" | "connected" | "pairing" | "connecting" | "offline" | "unpaired";
 
@@ -51,6 +58,7 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
   const [account, setAccount] = useState<Account>(EMPTY);
   const [messages, setMessages] = useState<MessageRow[]>([]);
   const [busy, setBusy] = useState("");
+  const [filter, setFilter] = useState<Filter>("");
   const [error, setError] = useState("");
   const alive = useRef(true);
 
@@ -66,7 +74,7 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
     try {
       const [statusRes, msgRes] = await Promise.all([
         fetch(url("/status"), { credentials: "same-origin" }),
-        fetch(url("/messages?limit=50"), { credentials: "same-origin" }),
+        fetch(url(`/messages?limit=50${filter ? `&chat_type=${filter}` : ""}`), { credentials: "same-origin" }),
       ]);
       if (!alive.current) return;
       if (statusRes.ok) {
@@ -80,7 +88,7 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
     } catch (e) {
       if (alive.current) setError((e as Error).message);
     }
-  }, [url]);
+  }, [url, filter]);
 
   const phase = phaseOf(account);
   const fastPoll = phase === "pairing" || phase === "connecting" || phase === "loading";
@@ -208,33 +216,56 @@ export default function WhatsAppWebPanel({ projectId }: NativePanelProps) {
           ) : null}
 
           <p className="text-xs text-text-dim">
-            Uses WhatsApp's Linked devices feature, not the official WhatsApp Business Platform API. Only one-to-one chats are recorded; groups and status updates are ignored.
+            Uses WhatsApp's Linked devices feature, not the official WhatsApp Business Platform API. One-to-one chats and groups are recorded; status updates, broadcast lists and channels are ignored.
           </p>
         </section>
 
         <section className="lg:col-span-2 min-w-0">
           <div className="mb-2 flex items-center gap-2">
             <h3 className="text-sm font-semibold">Recent messages</h3>
-            <span className="text-xs text-text-dim">{messages.length ? `${messages.length} shown` : ""}</span>
+            <div className="flex rounded border border-border text-xs">
+              {([["", "All"], ["direct", "Direct"], ["group", "Groups"]] as [Filter, string][]).map(([value, label]) => (
+                <button
+                  key={label}
+                  className={`px-2 py-1 ${filter === value ? "bg-bg-input text-text" : "text-text-muted hover:bg-bg-hover"}`}
+                  onClick={() => setFilter(value)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <button className={`ml-auto ${btn}`} onClick={load}>
               Refresh
             </button>
           </div>
           <div className="rounded border border-border divide-y divide-border">
-            {messages.map((m) => (
-              <div key={m.id} className="flex items-start gap-3 px-3 py-2">
-                <DirectionIcon direction={m.direction} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 text-xs">
-                    <span className="font-medium truncate">{m.direction === "in" ? m.from || "Unknown" : m.to || "Unknown"}</span>
-                    <span className="text-text-dim">{m.direction === "in" ? "received" : "sent"}</span>
-                    <span className="ml-auto shrink-0 text-text-dim">{formatTime(m.occurred_at)}</span>
+            {messages.map((m) => {
+              const isGroup = m.chat_type === "group";
+              const peer = m.direction === "in" ? m.from : m.to;
+              const title = isGroup ? m.chat_name || "Group" : (m.direction === "in" && m.sender_name ? m.sender_name : peer) || "Unknown";
+              const detail = isGroup
+                ? m.direction === "in"
+                  ? m.sender_name ? `${m.sender_name} · ${m.from}` : m.from
+                  : "You"
+                : m.direction === "in" && m.sender_name
+                  ? peer
+                  : "";
+              return (
+                <div key={m.id} className="flex items-start gap-3 px-3 py-2">
+                  {isGroup ? <GroupIcon /> : <DirectionIcon direction={m.direction} />}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="font-medium truncate">{title}</span>
+                      {detail ? <span className="truncate text-text-dim">{detail}</span> : null}
+                      {m.mentions_me ? <span className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 text-accent">Mentions you</span> : null}
+                      <span className="ml-auto shrink-0 text-text-dim">{formatTime(m.occurred_at)}</span>
+                    </div>
+                    <div className="mt-0.5 text-sm break-words whitespace-pre-wrap">{m.body_text}</div>
                   </div>
-                  <div className="mt-0.5 text-sm break-words whitespace-pre-wrap">{m.body_text}</div>
+                  {m.direction === "out" ? <DeliveryStatus status={m.status} /> : null}
                 </div>
-                {m.direction === "out" ? <DeliveryStatus status={m.status} /> : null}
-              </div>
-            ))}
+              );
+            })}
             {!messages.length ? (
               <div className="px-3 py-8 text-center text-xs text-text-muted">
                 {phase === "connected" ? "No messages yet. New one-to-one messages appear here." : "No messages yet."}
@@ -276,6 +307,19 @@ function DirectionIcon({ direction }: { direction: "in" | "out" }) {
     <span className="mt-0.5 shrink-0 text-text-dim" title={direction === "in" ? "Received" : "Sent"}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <path d={d} />
+      </svg>
+    </span>
+  );
+}
+
+function GroupIcon() {
+  return (
+    <span className="mt-0.5 shrink-0 text-text-dim" title="Group">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="9" cy="8" r="3" />
+        <path d="M3.5 19c.6-3.3 2.5-5 5.5-5s4.9 1.7 5.5 5" />
+        <circle cx="17.5" cy="7" r="1.75" />
+        <path d="M15.7 12.4c.6-.3 1.3-.4 2-.4 2.1 0 3.4 1.2 3.8 3.6" />
       </svg>
     </span>
   );

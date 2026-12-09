@@ -2,21 +2,25 @@ schema: apteva-app/v1
 
 name: whatsapp-web
 display_name: WhatsApp Web
-version: 0.2.1
+version: 0.3.0
 description: |
   WhatsApp linked-device provider for WhatsApp and WhatsApp Business app
   accounts. Uses WhatsApp Web multi-device pairing, not the official
-  WhatsApp Business Platform API. v0.2.1 switches to the standard
+  WhatsApp Business Platform API. v0.3.0 adds groups: group messages
+  are stored with the group name and sender, announced on their own
+  group_message.received topic (with mentions_me), listed by
+  whatsapp_web_groups, and send_whatsapp accepts a group JID. Status
+  updates, broadcast lists and channels are still ignored.
+  v0.2.1 switches to the standard
   Apteva outline app icon. v0.2.0 updates the WhatsApp client
   library (WhatsApp rejected the old one as outdated), fixes panel pairing (the
   connection no longer ends with the HTTP request, the QR refreshes),
-  resolves phone numbers for LID contacts, stores only one-to-one
-  messages, checks recipients are on WhatsApp before sending, keeps
+  resolves phone numbers for LID contacts, checks recipients are on WhatsApp before sending, keeps
   receipt status from moving backwards, and is project-scoped (one
   linked device per install).
 author: Apteva
-homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.2.1/mcp/whatsapp-web
-icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.2.1/mcp/whatsapp-web/ui/icon.svg
+homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.3.0/mcp/whatsapp-web
+icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.3.0/mcp/whatsapp-web/ui/icon.svg
 tags: [whatsapp, messaging, whatsapp-web]
 
 scopes: [project]
@@ -36,9 +40,10 @@ provides:
     - { name: whatsapp_web_status,         description: "Read connection, QR, and sender status." }
     - { name: whatsapp_web_disconnect,     description: "Disconnect the WhatsApp Web socket (or cancel pairing) without deleting pairing state." }
     - { name: whatsapp_web_logout,         description: "Log out/unpair the linked WhatsApp device and remove local session state." }
-    - { name: whatsapp_web_messages,       description: "List recent locally-observed one-to-one WhatsApp messages. Args: limit?." }
+    - { name: whatsapp_web_messages,       description: "List recent WhatsApp messages, one-to-one and group. Args: limit?, chat_type? (direct|group), chat? (group JID or phone)." }
+    - { name: whatsapp_web_groups,         description: "List the groups the linked account is in (jid, name, participants, admins_only, is_admin)." }
     - { name: list_whatsapp_senders,       description: "Provider-compatible sender list for Messaging. Returns the linked WhatsApp account when paired." }
-    - { name: send_whatsapp,               description: "Provider-compatible WhatsApp text send. Args: To (international format), Body, From?. Fails if the number is not on WhatsApp." }
+    - { name: send_whatsapp,               description: "Provider-compatible WhatsApp text send. Args: To (international phone or group JID), Body, From?. Fails if the number is not on WhatsApp or the account cannot post in the group." }
   ui_panels:
     - slot: project.page
       label: WhatsApp Web
@@ -56,25 +61,36 @@ provides:
         phone: string
         jid: string
     - name: message.received
-      description: A WhatsApp message was received.
+      description: A one-to-one WhatsApp message was received.
       payload:
         from: string
         to: string
         body_text: string
         message_id: string
+    - name: group_message.received
+      description: A message was posted in a WhatsApp group the linked account is in.
+      payload:
+        group_jid: string
+        group_name: string
+        from: string
+        sender_name: string
+        body_text: string
+        message_id: string
+        mentions_me: boolean
     - name: message.sent
-      description: A WhatsApp message was sent.
+      description: A WhatsApp message was sent (to a phone number, or a group JID when chat_type is group).
       payload:
         from: string
         to: string
         body_text: string
         message_id: string
+        chat_type: string
 
 runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: whatsapp-web/v0.2.1
+    ref: whatsapp-web/v0.3.0
     entry: mcp/whatsapp-web
   port: 8080
   health_check: /health
