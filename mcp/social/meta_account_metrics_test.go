@@ -78,3 +78,48 @@ func TestInstagramFollowersSurviveMissingInsightsPermission(t *testing.T) {
 		t.Fatalf("%+v", out)
 	}
 }
+
+func TestFacebookEmptyInsightsSayWhy(t *testing.T) {
+	pf := funcPlatform{recordingPlatform: newRecordingPlatform()}
+	pf.answer = func(tool string, input map[string]any) *sdk.ExecuteResult {
+		if tool == "list_pages" {
+			return okJSON(`{"data":[{"id":"p1","followers_count":3168}]}`)
+		}
+		return okJSON(`{"data":[]}`)
+	}
+	ctx := newSocialCtx(t, pf)
+	out := (&App{}).getFacebookAccountMetrics(ctx, accountMetricsResult{Platform: "facebook"}, 14, "p1", testPageCreds, "day", analyticsQuery{RangeDays: 7})
+	if out.Status != "ok" || out.Followers != 3168 || !strings.Contains(out.Reason, "returned no Page Insights data") || !strings.Contains(out.Reason, "read_insights") {
+		t.Fatalf("%+v", out)
+	}
+}
+
+func TestFacebookMissingPageStillFails(t *testing.T) {
+	pf := funcPlatform{recordingPlatform: newRecordingPlatform()}
+	pf.answer = func(tool string, input map[string]any) *sdk.ExecuteResult {
+		if tool == "list_pages" {
+			return okJSON(`{"data":[{"id":"other","followers_count":5}]}`)
+		}
+		return okJSON(`{"data":[]}`)
+	}
+	ctx := newSocialCtx(t, pf)
+	out := (&App{}).getFacebookAccountMetrics(ctx, accountMetricsResult{Platform: "facebook"}, 14, "p1", testPageCreds, "day", analyticsQuery{RangeDays: 7})
+	if out.Status != "failed" {
+		t.Fatalf("a Page the login cannot see must fail: %+v", out)
+	}
+}
+
+func TestInstagramZeroFollowersIsACount(t *testing.T) {
+	pf := funcPlatform{recordingPlatform: newRecordingPlatform()}
+	pf.answer = func(tool string, input map[string]any) *sdk.ExecuteResult {
+		if tool == "list_pages" {
+			return okJSON(`{"data":[{"id":"p1","instagram_business_account":{"id":"ig1","followers_count":0,"media_count":4}}]}`)
+		}
+		return metaError(10, "(#10) Application does not have permission for this action")
+	}
+	ctx := newSocialCtx(t, pf)
+	out := (&App{}).getInstagramAccountMetrics(ctx, accountMetricsResult{Platform: "instagram"}, 14, "ig1", testPageCreds, "day", analyticsQuery{RangeDays: 7})
+	if out.Status != "ok" || out.Followers != 0 || !accountMetricKnown(out, "followers") {
+		t.Fatalf("0 followers should be a stored count, not a failure: %+v", out)
+	}
+}
