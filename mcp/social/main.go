@@ -51,7 +51,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: social
 display_name: Social
-version: 0.24.16
+version: 0.24.17
 description: |
   Schedule and publish posts to your social accounts (X, Facebook,
   Instagram, LinkedIn, TikTok, YouTube, Reddit, Pinterest, Threads).
@@ -264,7 +264,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: social/v0.24.16
+    ref: social/v0.24.17
     entry: mcp/social
   port: 8080
   health_check: /health
@@ -7384,49 +7384,74 @@ func (a *App) getFacebookAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResul
 	if period == "" {
 		period = "day"
 	}
+	// Followers come from the Page itself, so they are recorded even when
+	// Page Insights is unavailable.
+	out.Followers = a.getFacebookPageFollowers(ctx, connID, pageID)
 	since, until := query.dates()
 	series := insightSeries{}
 	var raw json.RawMessage
 	var skipped []string
-	for _, metric := range []string{"page_impressions", "page_impressions_unique", "page_post_engagements"} {
+	for _, metric := range facebookPageInsightMetrics {
 		res, err := ctx.PlatformAPI().ExecuteIntegrationTool(connID, "get_page_insights", map[string]any{
 			"pageId":       pageID,
-			"metric":       metric,
+			"metric":       metric.name,
 			"period":       period,
 			"since":        since,
 			"until":        until,
 			"access_token": token,
 		})
+		if err == nil && (res == nil || !res.Success) {
+			err = upstreamError(res)
+		}
 		if err != nil {
-			skipped = append(skipped, metric+": "+err.Error())
+			skipped = append(skipped, metric.name+": "+err.Error())
 			continue
 		}
-		if res == nil || !res.Success {
-			skipped = append(skipped, metric+": "+upstreamError(res).Error())
-			continue
+		for name, points := range parseInsightSeries(res.Data) {
+			if name == metric.name {
+				name = metric.as
+			}
+			series[name] = append(series[name], points...)
 		}
-		mergeInsightSeries(series, parseInsightSeries(res.Data))
 		raw = res.Data
 	}
+	if len(skipped) > 0 {
+		out.Raw, _ = json.Marshal(map[string]any{"skipped": skipped})
+	}
 	if len(series) == 0 {
-		out.Status = "unsupported"
-		out.Reason = "facebook page insights unavailable for this page/API version"
-		if len(skipped) > 0 {
-			out.Raw, _ = json.Marshal(map[string]any{"skipped": skipped})
+		if out.Followers == 0 {
+			out.Status = "failed"
+			out.Error = "facebook page insights unavailable: " + strings.Join(skipped, "; ")
+			return out
 		}
+		out.Status = "ok"
+		out.Reason = "Facebook Page Insights unavailable; followers only. " + strings.Join(skipped, "; ")
 		return out
 	}
 	out.Status = "ok"
 	if len(skipped) > 0 {
-		out.Reason = "some Facebook metrics were unavailable for this page/API version"
+		out.Reason = "Some Facebook metrics were unavailable: " + strings.Join(skipped, "; ")
 	}
-	out.Followers = a.getFacebookPageFollowers(ctx, connID, pageID)
-	out.Impressions = latestInsight(series, "page_impressions")
-	out.Reach = latestInsight(series, "page_impressions_unique")
+	for _, point := range series["views"] {
+		out.Views += point.Value
+	}
+	out.Reach = latestInsight(series, "reach")
 	out.Engagements = latestInsight(series, "page_post_engagements")
 	out.Insights = series
-	out.Raw = sanitizeRawJSON(raw)
+	if out.Raw == nil {
+		out.Raw = sanitizeRawJSON(raw)
+	}
 	return out
+}
+
+// facebookPageInsightMetrics are the Page Insights metrics Social reads,
+// stored under Social's own names. page_impressions and
+// page_impressions_unique were removed by Meta; page_media_view and
+// page_total_media_view_unique replace them.
+var facebookPageInsightMetrics = []struct{ name, as string }{
+	{"page_media_view", "views"},
+	{"page_total_media_view_unique", "reach"},
+	{"page_post_engagements", "page_post_engagements"},
 }
 
 func (a *App) getInstagramAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResult, connID int64, instagramAccountID, pageCreds, period string, query analyticsQuery) accountMetricsResult {
@@ -7444,6 +7469,12 @@ func (a *App) getInstagramAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResu
 	if period == "" {
 		period = "day"
 	}
+	// Account totals need only instagram_basic; record them even when
+	// insights are not permitted.
+	followers, following, mediaCount := a.getInstagramAccountTotals(ctx, connID, instagramAccountID)
+	out.Followers = followers
+	out.Following = following
+	out.TotalVideos = mediaCount
 	since, until := query.dates()
 	res, err := ctx.PlatformAPI().ExecuteIntegrationTool(connID, "get_account_insights", map[string]any{
 		"instagramAccountId": instagramAccountID,
@@ -7454,20 +7485,19 @@ func (a *App) getInstagramAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResu
 		"until":              until,
 		"access_token":       token,
 	})
-	if err != nil {
-		out.Status, out.Error = "failed", err.Error()
-		return out
+	if err == nil && (res == nil || !res.Success) {
+		err = upstreamError(res)
 	}
-	if res == nil || !res.Success {
-		out.Status, out.Error = "failed", upstreamError(res).Error()
+	if err != nil {
+		if out.Followers == 0 {
+			out.Status, out.Error = "failed", err.Error()
+			return out
+		}
+		out.Status, out.Reason = "ok", "Instagram insights unavailable; followers only. "+err.Error()
 		return out
 	}
 	series := parseInsightSeries(res.Data)
 	out.Status = "ok"
-	followers, following, mediaCount := a.getInstagramAccountTotals(ctx, connID, instagramAccountID)
-	out.Followers = followers
-	out.Following = following
-	out.TotalVideos = mediaCount
 	out.Reach = latestInsight(series, "reach")
 	out.Insights = series
 	out.Raw = sanitizeRawJSON(res.Data)
