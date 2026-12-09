@@ -14,8 +14,8 @@ description: |
   receipt status from moving backwards, and is project-scoped (one
   linked device per install).
 author: Apteva
-homepage: https://github.com/apteva/apps/tree/main/mcp/whatsapp-web
-icon: https://raw.githubusercontent.com/apteva/apps/main/mcp/whatsapp-web/icon.svg
+homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.2.0/mcp/whatsapp-web
+icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.2.0/mcp/whatsapp-web/icon.svg
 tags: [whatsapp, messaging, whatsapp-web]
 
 scopes: [project]
@@ -73,7 +73,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: whatsapp-web/v0.2.0
     entry: mcp/whatsapp-web
   port: 8080
   health_check: /health
