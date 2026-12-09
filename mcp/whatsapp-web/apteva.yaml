@@ -2,11 +2,12 @@ schema: apteva-app/v1
 
 name: whatsapp-web
 display_name: WhatsApp Web
-version: 0.2.0
+version: 0.2.1
 description: |
   WhatsApp linked-device provider for WhatsApp and WhatsApp Business app
   accounts. Uses WhatsApp Web multi-device pairing, not the official
-  WhatsApp Business Platform API. v0.2.0 updates the WhatsApp client
+  WhatsApp Business Platform API. v0.2.1 switches to the standard
+  Apteva outline app icon. v0.2.0 updates the WhatsApp client
   library (WhatsApp rejected the old one as outdated), fixes panel pairing (the
   connection no longer ends with the HTTP request, the QR refreshes),
   resolves phone numbers for LID contacts, stores only one-to-one
@@ -14,8 +15,8 @@ description: |
   receipt status from moving backwards, and is project-scoped (one
   linked device per install).
 author: Apteva
-homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.2.0/mcp/whatsapp-web
-icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.2.0/mcp/whatsapp-web/icon.svg
+homepage: https://github.com/apteva/apps/tree/whatsapp-web/v0.2.1/mcp/whatsapp-web
+icon: https://raw.githubusercontent.com/apteva/apps/whatsapp-web/v0.2.1/mcp/whatsapp-web/ui/icon.svg
 tags: [whatsapp, messaging, whatsapp-web]
 
 scopes: [project]
@@ -73,7 +74,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: whatsapp-web/v0.2.0
+    ref: whatsapp-web/v0.2.1
     entry: mcp/whatsapp-web
   port: 8080
   health_check: /health
