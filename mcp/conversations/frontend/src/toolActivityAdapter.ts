@@ -5,15 +5,22 @@ import type { ActivityHeading, ToolActivity as StoredActivity } from "./types";
 import type { TimelineHeading, ToolActivity } from "./toolActivityModel";
 import { buildToolVisualRegistry } from "./toolVisuals";
 import { toolSources } from "./toolSources";
+import { liveIconCandidates, mergeToolSources, usableToolIcons } from "./liveToolSources";
 
 export const toolVisualRegistry = buildToolVisualRegistry([...toolSources], [], []);
+// Installed apps fill in apps released after this bundle. Names apply at
+// once; their icons only after this page has loaded them (see liveToolSources).
 export function useToolVisualRegistry() {
   const { conversationsClient } = useConversationAPI();
   const [registry, setRegistry] = useState(toolVisualRegistry);
   useEffect(() => {
     let active = true;
-    conversationsClient.toolVisuals().then(({ integrations }) => {
-      if (active && integrations?.length) setRegistry(buildToolVisualRegistry([...toolSources], integrations.map(i => ({app_slug:i.slug, app_name:i.name, logo:i.logo})), []));
+    conversationsClient.toolVisuals().then(async ({ integrations = [], apps = [] }) => {
+      if (!active || (!integrations.length && !apps.length)) return;
+      const connections = integrations.map(i => ({app_slug:i.slug, app_name:i.name, logo:i.logo}));
+      setRegistry(buildToolVisualRegistry(mergeToolSources(toolSources, apps), connections, []));
+      const usable = await usableToolIcons(liveIconCandidates(toolSources, apps));
+      if (active && usable.size) setRegistry(buildToolVisualRegistry(mergeToolSources(toolSources, apps, usable), connections, []));
     }).catch(() => {});
     return () => { active = false; };
   }, [conversationsClient]);

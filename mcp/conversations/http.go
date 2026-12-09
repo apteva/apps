@@ -127,29 +127,6 @@ func (a *App) handleAttachmentReference(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, map[string]any{"attachment": item, "content_base64": base64.StdEncoding.EncodeToString(resolved.Data)})
 }
 
-// handleToolVisuals exposes project-scoped integration logos for the shared
-// tool activity renderer. The static registry remains the client fallback.
-func (a *App) handleToolVisuals(w http.ResponseWriter, r *http.Request) {
-	projectID := requestProject(r)
-	ctx := a.appCtx(r)
-	if ctx == nil {
-		writeJSON(w, map[string]any{"integrations": []any{}})
-		return
-	}
-	apps := ctx.RuntimeAPI()
-	if apps == nil {
-		writeJSON(w, map[string]any{"integrations": []any{}})
-		return
-	}
-	integrations, err := apps.ListRuntimeCatalogIntegrations()
-	if err != nil {
-		writeJSON(w, map[string]any{"integrations": []any{}})
-		return
-	}
-	_ = projectID // catalog integrations are globally defined; access is scoped by the app handle.
-	writeJSON(w, map[string]any{"integrations": integrations})
-}
-
 // requestUser resolves the delegated platform user, when present. The
 // platform proxy stamps subject headers; standalone runs may omit them.
 func requestUser(r *http.Request) int64 {

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.47.0 — 2026-12-09
+
+Tool rows show the name and icon of apps released after this bundle. Until now an app newer than the Conversations release (Proposals, Operations, Places, Strategies and 7 others) showed a generic wrench and "Apteva tool", because tool-row icons came only from the app list built into the bundle. Conversations now also asks the platform which apps are installed in the project.
+
+- **Installed apps.** `GET /tool-visuals` returns `apps` (name, display name, icon, icon style) for signed-in platform users, from the platform's runtime catalog. It uses the existing `platform.runtime_catalog.read` permission, so no reinstall is needed. The list is kept for a minute per project; a failed call returns `apps: []`, keeps `integrations`, and is retried by the next panel.
+- **Visitors of exported chats** get `apps: []`: the list would name every app installed in the project, and its icon URLs need a platform session.
+- **Icons.** The live name always wins. Apps in the built-in list keep their inline icon. A missing icon is filled with the live one only after the page has loaded it the way the icon is drawn (same-origin credentials, an image back), so hosts without a platform session keep the glyph instead of a letter or an empty box.
+- An older sidecar response without `apps` renders exactly as before.
+
 ## 0.46.0 — 2026-12-09
 
 Chats for people who only need to know the agent is working can show its work as one small bubble instead of a row per step. While the agent works, a single gray bubble with the current tool's icon and three dots replaces its tool calls, headings, helpers, waits and the Thinking row. It is an option, not the default: every chat shows each step until an install, a conversation, a widget or a viewer chooses compact.

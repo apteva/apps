@@ -1,6 +1,6 @@
 // Pure source resolution from dashboard/src/components/chat/toolVisuals.ts.
 // Metadata is supplied by Conversations, without dashboard-only API calls.
-interface InstalledAppRow {name:string;display_name?:string;install_id?:number;icon?:string;icon_style?:"image"|"monochrome";surfaces?:{mcp_tool_names?:string[]}}
+export interface InstalledAppRow {name:string;display_name?:string;install_id?:number;icon?:string;icon_style?:"image"|"monochrome";surfaces?:{mcp_tool_names?:string[]}}
 interface ConnectionInfo {app_slug?:string;app_name?:string;name?:string;logo?:string}
 interface MCPServer {id?:number;name:string;description?:string;allowed_tools?:string[]}
 export type ToolGlyph =

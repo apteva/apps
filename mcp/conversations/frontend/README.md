@@ -164,7 +164,7 @@ explicit `agent_ids`, and only the required actions:
 - Chat: `chat.read`, `chat.create`, `message.read`, `message.send`, `stream.read`,
   `chat.seen`, `delivery.read`.
 - Optional owner operations: `chat.update`, `chat.delete`, `delivery.retry`.
-- Optional integration logos: `tool_visuals.read` for `GET /tool-visuals`.
+- Optional integration logos: `tool_visuals.read` for `GET /tool-visuals` (no installed-app list for application users).
 - Own inbox and cards: `inbox.read`, `inbox.dismiss`, `approval.act`.
 
 Integration-logo metadata requires the exact `tool_visuals.read` action in the
@@ -172,6 +172,13 @@ issuer policy, alongside the usual explicit `agent_ids`. Chat/message read
 permissions do not imply this action. Requests without it remain forbidden;
 the frontend retains its static icon registry if metadata is unavailable.
 This action grants visual metadata only, not chat access or tool execution.
+
+For signed-in platform users, `GET /tool-visuals` also lists the project's
+installed apps (`apps`: name, display name, icon, icon style), so apps released
+after this bundle still get their name and icon on tool rows. Application
+users get an empty list. The built-in list keeps its inline icons; a live icon
+only fills a gap, and only after the page has loaded it with the same request
+the CSS mask makes, so hosts without a platform session keep the glyph.
 
 External subjects are isolated by project, issuer app/install, organization and
 subject type/ID. Migration 010 creates the app-local identity map; negative local

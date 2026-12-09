@@ -1,6 +1,7 @@
 import { defineAppExtension, type AppHandle, type SubscribeOptions } from "@apteva/web-sdk";
 import type { Attachment, AgentInfo, ChangePage, Conversation, ConversationPage, InboxPage, Message, MessageDelivery, MessageReceipts, ToolActivity, StreamFrame, UnreadEntry, ConversationWorker, WorkerActivityPage, AgentWork, ActivityHeading } from "./types";
 import type { DisplaySettings } from "./compactActivityModel";
+import type { LiveToolApp } from "./liveToolSources";
 
 export interface CreateConversation {
   title?: string;
@@ -125,7 +126,8 @@ export class ConversationsClient {
   agentWork = (id: string, init?: RequestInit) => this.app.get<AgentWork>(query("/agent-work", { chat_id: id }), init);
   stopWorker = (id: string, workerId: number, init?: RequestInit) =>
     this.app.post<{ workers: ConversationWorker[]; parent_notified: boolean }>("/workers/stop", { chat_id: id, worker_id: workerId }, init);
-  toolVisuals = (init?: RequestInit) => this.app.get<{ integrations: Array<{slug:string;name:string;logo?:string}> }>("/tool-visuals", init);
+  // apps is absent from older sidecars and empty for visitors of exported chats.
+  toolVisuals = (init?: RequestInit) => this.app.get<{ integrations?: Array<{slug:string;name:string;logo?:string}>; apps?: LiveToolApp[] }>("/tool-visuals", init);
   agents = (init?: RequestInit) => this.app.get<AgentInfo[]>("/agents", init);
   inbox = (options: { agent_id?: number; cursor?: string; limit?: number; project_id?: string } = {}, init?: RequestInit) =>
     this.app.get<InboxPage>(query("/inbox", { page: 1, scope: this.global ? "global" : undefined, ...options }), init);

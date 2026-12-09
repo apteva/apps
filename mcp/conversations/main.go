@@ -54,6 +54,8 @@ type App struct {
 	// workers watches agents' spawned threads while any is linked to a
 	// conversation and unfinished.
 	workers *workerWatches
+	// toolVisualCache keeps each project's installed apps for tool icons.
+	toolVisualCache toolVisualAppsCache
 }
 
 func main() { sdk.Run(&App{asyncDelivery: true}) }
