@@ -77,6 +77,42 @@ func (j *eventJournal) fetch(pid, boot string, since int64, limit int) map[strin
 	return map[string]any{"boot": j.boot, "last_seq": last, "events": out}
 }
 
+// fetchAll is fetch for a shared (global) install: every project's events,
+// each carrying its project ("" for phone events), so the sidecar can route
+// them. Only a shared install asks for it.
+func (j *eventJournal) fetchAll(boot string, since int64, limit int) map[string]any {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	type routed struct {
+		Seq       int64          `json:"seq"`
+		ProjectID string         `json:"project_id"`
+		Topic     string         `json:"topic"`
+		Data      map[string]any `json:"data"`
+	}
+	if since < 0 {
+		return map[string]any{"boot": j.boot, "last_seq": j.seq, "events": []routed{}}
+	}
+	if boot != j.boot {
+		since = 0
+	}
+	out := []routed{}
+	last := since
+	for _, ev := range j.events {
+		if ev.Seq <= since {
+			continue
+		}
+		if len(out) >= limit {
+			break
+		}
+		last = ev.Seq
+		out = append(out, routed{Seq: ev.Seq, ProjectID: ev.ProjectID, Topic: ev.Topic, Data: ev.Data})
+	}
+	if len(out) < limit {
+		last = j.seq
+	}
+	return map[string]any{"boot": j.boot, "last_seq": last, "events": out}
+}
+
 func itoa(n int64) string {
 	b := [20]byte{}
 	i := len(b)
@@ -171,7 +207,12 @@ func (a *App) eventsWorker(ctx context.Context, app *sdk.AppCtx) error {
 	if !a.cursor.started && a.local == nil {
 		since = -1 // a remote runner's backlog predates this sidecar
 	}
-	v, err := a.executor.Execute(ctx, a.project, "mobile_events_fetch", map[string]any{"boot": a.cursor.boot, "since": float64(since), "limit": 500})
+	pid, fetch := a.project, map[string]any{"boot": a.cursor.boot, "since": float64(since), "limit": 500}
+	if a.global {
+		// One cursor over every project's events; each event names its own.
+		pid, fetch["all_projects"] = sharedEventsProject, true
+	}
+	v, err := a.executor.Execute(ctx, pid, "mobile_events_fetch", fetch)
 	if err != nil {
 		return nil // runner unreachable; try again next tick
 	}
@@ -179,8 +220,9 @@ func (a *App) eventsWorker(ctx context.Context, app *sdk.AppCtx) error {
 		Boot    string `json:"boot"`
 		LastSeq int64  `json:"last_seq"`
 		Events  []struct {
-			Topic string         `json:"topic"`
-			Data  map[string]any `json:"data"`
+			ProjectID string         `json:"project_id"`
+			Topic     string         `json:"topic"`
+			Data      map[string]any `json:"data"`
 		} `json:"events"`
 	}
 	if err = decodeMap(v, &out); err != nil {
@@ -191,8 +233,43 @@ func (a *App) eventsWorker(ctx context.Context, app *sdk.AppCtx) error {
 		if ev.Topic == "mobile.action.performed" && !actions {
 			continue
 		}
-		app.EmitWithProject(ev.Topic, a.project, ev.Data)
+		if !a.global {
+			app.EmitWithProject(ev.Topic, a.project, ev.Data)
+			continue
+		}
+		for _, target := range a.eventProjects(ev.ProjectID, str(ev.Data, "device_id")) {
+			app.EmitWithProject(ev.Topic, target, ev.Data)
+		}
 	}
 	a.cursor.boot, a.cursor.seq, a.cursor.started = out.Boot, out.LastSeq, true
 	return nil
+}
+
+// sharedEventsProject is the placeholder project a shared install sends with
+// its all-projects event fetch; the engine requires a non-empty project.
+const sharedEventsProject = "_mobile_shared"
+
+// eventProjects routes one journal event on a shared install: a project's
+// own event goes to that project; a phone event (online/offline) goes to the
+// known projects allowed on that phone.
+func (a *App) eventProjects(pid, deviceID string) []string {
+	if pid != "" {
+		return []string{pid}
+	}
+	policy, err := a.devicePolicy()
+	if err != nil || deviceID == "" {
+		return nil
+	}
+	allowed, all := policy.projectsFor(deviceID)
+	ok := map[string]bool{}
+	for _, p := range allowed {
+		ok[p] = true
+	}
+	out := []string{}
+	for _, p := range a.projects() {
+		if all || ok[p] {
+			out = append(out, p)
+		}
+	}
+	return out
 }

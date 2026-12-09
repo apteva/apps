@@ -57,6 +57,11 @@ type App struct {
 	executor Executor
 	local    *engine
 	project  string
+	// global: installed without a project, shared by every project that
+	// device_projects_json allows on a phone (see shared.go).
+	global   bool
+	knownMu  sync.Mutex
+	known    map[string]bool
 	ctx      *sdk.AppCtx
 	uploadMu sync.Mutex
 	cursor   eventCursor
@@ -80,12 +85,19 @@ func (a *App) Manifest() sdk.Manifest {
 	return *m
 }
 func (a *App) OnMount(ctx *sdk.AppCtx) error {
-	if ctx.AppDB() == nil || ctx.CurrentProject() == "" {
-		return errors.New("Mobile requires a database and a project-scoped installation")
+	if ctx.AppDB() == nil {
+		return errors.New("Mobile requires a database")
 	}
 	a.ctx = ctx
 	a.project = ctx.CurrentProject()
+	a.global = a.project == ""
 	cfg := ctx.Config()
+	if a.global {
+		// Fail at mount on a malformed allow-list rather than on every call.
+		if _, err := parseDeviceProjects(cfg.Get("device_projects_json")); err != nil {
+			return err
+		}
+	}
 	if raw := cfg.Get("runner_url"); raw != "" {
 		client, err := newRemote(raw, cfg.Get("runner_token"))
 		if err != nil {
@@ -120,26 +132,36 @@ func (a *App) Workers() []sdk.Worker {
 		if a.executor == nil {
 			return nil
 		}
-		rows, err := app.AppDB().Query(`SELECT run_id FROM mobile_notifications WHERE project_id=? AND notified=0 LIMIT 100`, a.project)
+		query, args := `SELECT run_id,project_id FROM mobile_notifications WHERE project_id=? AND notified=0 LIMIT 100`, []any{a.project}
+		if a.global {
+			query, args = `SELECT run_id,project_id FROM mobile_notifications WHERE notified=0 LIMIT 100`, nil
+		}
+		rows, err := app.AppDB().Query(query, args...)
 		if err != nil {
 			return err
 		}
-		ids := []string{}
+		type pending struct{ run, project string }
+		ids := []pending{}
 		for rows.Next() {
-			var id string
-			if err = rows.Scan(&id); err != nil {
+			var p pending
+			if err = rows.Scan(&p.run, &p.project); err != nil {
 				rows.Close()
 				return err
 			}
-			ids = append(ids, id)
+			ids = append(ids, p)
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
 			return err
 		}
-		for _, rid := range ids {
-			v, err := a.executor.Execute(ctx, a.project, "mobile_test_get", map[string]any{"run_id": rid})
+		for _, p := range ids {
+			rid := p.run
+			scoped, ok := a.workerContext(ctx, p.project)
+			if !ok {
+				continue
+			}
+			v, err := a.executor.Execute(scoped, p.project, "mobile_test_get", map[string]any{"run_id": rid})
 			if err != nil {
 				continue
 			}
@@ -152,17 +174,21 @@ func (a *App) Workers() []sdk.Worker {
 			if _, err = app.AppDB().Exec(`UPDATE mobile_notifications SET notified=1 WHERE run_id=?`, rid); err != nil {
 				return err
 			}
-			app.EmitWithProject("mobile.test.completed", a.project, map[string]any{"run_id": rid, "status": out.Run.Status, "failure_kind": out.Run.FailureKind})
+			app.EmitWithProject("mobile.test.completed", p.project, map[string]any{"run_id": rid, "status": out.Run.Status, "failure_kind": out.Run.FailureKind})
 		}
 		return nil
 	}}, {Name: "recording_uploads", Schedule: "@every 15s", Run: a.recordingUploadWorker}, {Name: "events", Schedule: "@every 2s", Run: a.eventsWorker}}
 }
 
-func (a *App) call(ctx context.Context, tool string, args map[string]any) (any, error) {
+func (a *App) call(ctx context.Context, pid, tool string, args map[string]any) (any, error) {
 	if a.executor == nil {
 		return nil, errors.New("Mobile is not mounted")
 	}
-	args, early, err := a.prepareRecordCall(tool, args)
+	ctx, err := a.scope(ctx, pid)
+	if err != nil {
+		return nil, err
+	}
+	args, early, err := a.prepareRecordCall(pid, tool, args)
 	if err != nil || early != nil {
 		return early, err
 	}
@@ -171,16 +197,16 @@ func (a *App) call(ctx context.Context, tool string, args map[string]any) (any, 
 		if a.ctx != nil {
 			get = a.ctx.Config().Get
 		}
-		if args, err = resolveSecureText(args, a.project, get, time.Now()); err != nil {
+		if args, err = resolveSecureText(args, pid, get, time.Now()); err != nil {
 			return nil, err
 		}
 	}
-	result, err := a.executor.Execute(ctx, a.project, tool, args)
+	result, err := a.executor.Execute(ctx, pid, tool, args)
 	if err != nil {
 		return nil, err
 	}
 	if tool == "mobile_record" || tool == "mobile_record_export" {
-		result = a.decorateRecordings(result)
+		result = a.decorateRecordings(pid, result)
 	}
 	if tool == "mobile_test_run" {
 		var out struct {
@@ -189,7 +215,7 @@ func (a *App) call(ctx context.Context, tool string, args map[string]any) (any, 
 		if err := decodeMap(result, &out); err != nil {
 			return nil, err
 		}
-		_, err = a.ctx.AppDB().Exec(`INSERT OR IGNORE INTO mobile_notifications(run_id,project_id) VALUES (?,?)`, out.RunID, a.project)
+		_, err = a.ctx.AppDB().Exec(`INSERT OR IGNORE INTO mobile_notifications(run_id,project_id) VALUES (?,?)`, out.RunID, pid)
 		if err != nil {
 			return nil, err
 		}
@@ -202,9 +228,9 @@ func (a *App) call(ctx context.Context, tool string, args map[string]any) (any, 
 		sid := url.PathEscape(str(args, "session_id"))
 		if details["mode"] == "video" {
 			// WebSocket through the platform's app proxy; ws(s):// + host + url.
-			details["url"] = "/api/apps/mobile/api/stream/" + sid + "?token=" + url.QueryEscape(str(details, "token")) + "&project_id=" + url.QueryEscape(a.project)
+			details["url"] = "/api/apps/mobile/api/stream/" + sid + "?token=" + url.QueryEscape(str(details, "token")) + "&project_id=" + url.QueryEscape(pid)
 		} else {
-			details["screenshot_url"] = "/api/apps/mobile/api/screen/" + sid + "?project_id=" + url.QueryEscape(a.project)
+			details["screenshot_url"] = "/api/apps/mobile/api/screen/" + sid + "?project_id=" + url.QueryEscape(pid)
 		}
 		result = details
 	}
@@ -265,10 +291,11 @@ func (a *App) MCPTools() []sdk.Tool {
 	for _, def := range definitions {
 		name := def.name
 		tools = append(tools, sdk.Tool{Name: name, Description: def.description, InputSchema: def.input, HandlerCtx: func(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
-			if app.CurrentProject() != a.project {
-				return nil, problem("forbidden", "project does not match this Mobile installation")
+			pid, err := a.toolProject(ctx, app)
+			if err != nil {
+				return nil, err
 			}
-			v, err := a.call(ctx, name, args)
+			v, err := a.call(ctx, pid, name, args)
 			if err != nil {
 				return nil, err
 			}
@@ -303,15 +330,6 @@ func (a *App) HTTPRoutes() []sdk.Route {
 	}
 	return routes
 }
-func (a *App) requestProject(r *http.Request) error {
-	if a.project == "" {
-		return errors.New("Mobile is not mounted")
-	}
-	if pid := r.URL.Query().Get("project_id"); pid != "" && pid != a.project {
-		return problem("forbidden", "project does not match this Mobile installation")
-	}
-	return nil
-}
 func sameOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -329,7 +347,8 @@ func (a *App) handleCall(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, problem("forbidden", "cross-origin requests are not allowed"))
 		return
 	}
-	if err := a.requestProject(r); err != nil {
+	pid, err := a.requestProject(r)
+	if err != nil {
 		writeFailure(w, err)
 		return
 	}
@@ -341,12 +360,16 @@ func (a *App) handleCall(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, problem("invalid_argument", "invalid JSON request"))
 		return
 	}
+	if internalTool(req.Tool) {
+		writeFailure(w, problem("forbidden", "unknown tool"))
+		return
+	}
 	if req.Tool == "mobile_stream" && req.Args != nil && str(req.Args, "owner") == "" {
 		if who := viewerIdentity(r); who != "" {
 			req.Args["owner"] = who
 		}
 	}
-	result, err := a.call(r.Context(), req.Tool, req.Args)
+	result, err := a.call(r.Context(), pid, req.Tool, req.Args)
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -358,12 +381,13 @@ func (a *App) handleScreen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET required", 405)
 		return
 	}
-	if err := a.requestProject(r); err != nil {
+	pid, err := a.requestProject(r)
+	if err != nil {
 		writeFailure(w, err)
 		return
 	}
 	sid := strings.TrimPrefix(r.URL.Path, "/api/screen/")
-	v, err := a.call(r.Context(), "mobile_observe", map[string]any{"session_id": sid})
+	v, err := a.call(r.Context(), pid, "mobile_observe", map[string]any{"session_id": sid})
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -385,7 +409,8 @@ func (a *App) handleArtifact(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET required", 405)
 		return
 	}
-	if err := a.requestProject(r); err != nil {
+	pid, err := a.requestProject(r)
+	if err != nil {
 		writeFailure(w, err)
 		return
 	}
@@ -397,7 +422,7 @@ func (a *App) handleArtifact(w http.ResponseWriter, r *http.Request) {
 		writeFailure(w, errors.New("artifact reader is unavailable"))
 		return
 	}
-	b, err := reader.Evidence(r.Context(), a.project, aid)
+	b, err := reader.Evidence(r.Context(), pid, aid)
 	if err != nil {
 		writeFailure(w, err)
 		return

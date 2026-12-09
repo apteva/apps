@@ -550,8 +550,8 @@ func TestFinishedRecordingsUploadToStorage(t *testing.T) {
 	pf := &storagePlatform{}
 	ctx := tk.NewAppCtx(t, "apteva.yaml", tk.WithProjectID("p"), tk.WithPlatform(pf))
 	app := &App{executor: e, local: e, project: "p", ctx: ctx}
-	app.uploadPending(context.Background(), "")
-	st, ok := app.uploadState(rec.ID)
+	app.uploadPending(context.Background(), "p", "")
+	st, ok := app.uploadState("p", rec.ID)
 	if !ok || st.Status != "uploaded" || st.StorageFileID != 77 {
 		t.Fatalf("upload state: %+v %v", st, ok)
 	}
@@ -562,13 +562,13 @@ func TestFinishedRecordingsUploadToStorage(t *testing.T) {
 	if int64(total) != rec.SizeBytes || pf.init["folder"] != "/.mobile/recordings/" || pf.project != "p" {
 		t.Fatalf("uploaded %d/%d to %v (%s)", total, rec.SizeBytes, pf.init["folder"], pf.project)
 	}
-	decorated := app.decorateRecordings(map[string]any{"recording": rec}).(map[string]any)["recording"].(map[string]any)
+	decorated := app.decorateRecordings("p", map[string]any{"recording": rec}).(map[string]any)["recording"].(map[string]any)
 	if decorated["file_url"] == nil || decorated["upload"].(uploadState).StorageFileID != 77 {
 		t.Fatalf("decorated: %+v", decorated)
 	}
 	// A second pass must not upload again.
 	pf.parts = nil
-	app.uploadPending(context.Background(), "")
+	app.uploadPending(context.Background(), "p", "")
 	if len(pf.parts) != 0 {
 		t.Fatal("recording uploaded twice")
 	}
@@ -577,15 +577,15 @@ func TestFinishedRecordingsUploadToStorage(t *testing.T) {
 func TestConfigPresetsAndCustomExports(t *testing.T) {
 	ctx := tk.NewAppCtx(t, "apteva.yaml", tk.WithProjectID("p"), tk.WithConfig(map[string]string{"export_presets_json": `[{"name":"tv_landscape","container":"mp4","video_codec":"h264","sizes":{"tv":{"w":1080,"h":1920}},"orientations":["landscape"],"max_fps":30,"audio":"aac"}]`}))
 	app := &App{project: "p", ctx: ctx}
-	args, early, err := app.prepareRecordCall("mobile_record_export", map[string]any{"recording_id": "r", "preset": "tv_landscape", "preset_definition": map[string]any{"name": "injected"}})
+	args, early, err := app.prepareRecordCall("p", "mobile_record_export", map[string]any{"recording_id": "r", "preset": "tv_landscape", "preset_definition": map[string]any{"name": "injected"}})
 	if err != nil || early != nil || args["preset_definition"].(Preset).Name != "tv_landscape" {
 		t.Fatalf("config preset: %+v %v", args, err)
 	}
-	_, list, err := app.prepareRecordCall("mobile_record", map[string]any{"action": "presets"})
+	_, list, err := app.prepareRecordCall("p", "mobile_record", map[string]any{"action": "presets"})
 	if err != nil || len(list.(map[string]any)["presets"].([]Preset)) != len(builtinPresets())+1 {
 		t.Fatalf("presets: %v %v", list, err)
 	}
-	if _, _, err := app.prepareRecordCall("mobile_record_export", map[string]any{"recording_id": "r", "custom": map[string]any{"name": "bad", "container": "avi"}}); errorCode(err) != "invalid_argument" {
+	if _, _, err := app.prepareRecordCall("p", "mobile_record_export", map[string]any{"recording_id": "r", "custom": map[string]any{"name": "bad", "container": "avi"}}); errorCode(err) != "invalid_argument" {
 		t.Fatalf("custom preset validation: %v", err)
 	}
 }

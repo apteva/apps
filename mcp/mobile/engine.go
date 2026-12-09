@@ -326,7 +326,13 @@ func (e *engine) open(ctx context.Context, pid string, args map[string]any) (Ses
 		return Session{}, err
 	}
 	var selected *Device
+	access := deviceAccessFrom(ctx)
 	for _, d := range devices {
+		// A phone this project may not use is treated exactly like a missing
+		// one, so a shared install does not reveal other projects' phones.
+		if !access.allows(d) {
+			continue
+		}
 		if str(args, "device_id") != "" {
 			if d.ID != str(args, "device_id") {
 				continue
@@ -503,6 +509,9 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 		if limit < 1 || limit > 1000 {
 			limit = 500
 		}
+		if boolean(args, "all_projects") {
+			return e.events.fetchAll(str(args, "boot"), int64(since), limit), nil
+		}
 		return e.events.fetch(pid, str(args, "boot"), int64(since), limit), nil
 	case "mobile_power":
 		return e.withSession(ctx, pid, str(args, "session_id"), func(ctx context.Context, s Session) (any, error) {
@@ -512,14 +521,23 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 			return e.drivers.powerSettings(ctx, s, args)
 		})
 	case "mobile_setup":
+		// Team selection and Xcode change the host for every project; on a
+		// shared install only a project allowed on every phone may do them.
+		if access := deviceAccessFrom(ctx); access != nil && !access.all && str(args, "action") != "" && str(args, "action") != "status" {
+			return nil, problem("forbidden", "on a shared Mobile install, only a project allowed on every phone may change host setup")
+		}
 		return e.drivers.iosSetup(ctx, args)
 	case "mobile_devices":
 		devices, hints, err := e.drivers.devices(ctx)
 		if err != nil {
 			return nil, err
 		}
+		access := deviceAccessFrom(ctx)
 		out := []Device{}
 		for _, d := range devices {
+			if !access.allows(d) {
+				continue
+			}
 			if str(args, "platform") != "" && d.Platform != str(args, "platform") {
 				continue
 			}
@@ -542,7 +560,7 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 				listed[d.ID] = true
 			}
 			for _, s := range paused {
-				if listed[s.DeviceID] || (str(args, "platform") != "" && s.Device.Platform != str(args, "platform")) {
+				if listed[s.DeviceID] || !access.allows(s.Device) || (str(args, "platform") != "" && s.Device.Platform != str(args, "platform")) {
 					continue
 				}
 				d := s.Device
@@ -699,7 +717,7 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 		}
 		return map[string]any{"recording": r}, nil
 	case "mobile_test_run":
-		return e.startTest(pid, args)
+		return e.startTest(deviceAccessFrom(ctx), pid, args)
 	case "mobile_test_get":
 		return e.testGet(pid, str(args, "run_id"))
 	case "mobile_test_cancel":
@@ -772,8 +790,11 @@ func (e *engine) runRecording(rid string) string {
 	_ = e.db.QueryRow(`SELECT id FROM mobile_recordings WHERE run_id=? AND kind='capture' ORDER BY created_at LIMIT 1`, rid).Scan(&id)
 	return id
 }
-func (e *engine) startTest(pid string, args map[string]any) (any, error) {
+func (e *engine) startTest(access *deviceAccess, pid string, args map[string]any) (any, error) {
 	device, err := requireString(args, "device_id")
+	if err == nil && !access.allowsID(device) {
+		return nil, problem("device_unavailable", "no matching device; inspect mobile_devices for setup diagnostics")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -846,7 +867,7 @@ func (e *engine) startTest(pid string, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(e.ctx, 10*time.Minute)
+	ctx, cancel := context.WithTimeout(withDeviceAccess(e.ctx, access), 10*time.Minute)
 	e.runs[r.ID] = cancel
 	e.wg.Add(1)
 	go func() {

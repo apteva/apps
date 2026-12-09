@@ -89,8 +89,19 @@ func (r *remote) request(ctx context.Context, method, path string, body any) ([]
 	return b, nil
 }
 func (r *remote) Execute(ctx context.Context, pid, tool string, args map[string]any) (any, error) {
-	b, err := r.request(ctx, "POST", "/v1/call", map[string]any{"protocol": protocol, "project_id": pid, "tool": tool, "args": args})
+	body := map[string]any{"protocol": protocol, "project_id": pid, "tool": tool, "args": args}
+	// Only a shared install sends the phone allow-list. A runner older than
+	// 0.13.0 rejects the unknown field, so a shared install fails closed
+	// instead of letting the old runner ignore the restriction.
+	access := deviceAccessFrom(ctx)
+	if access != nil {
+		body["allowed_devices"] = access.list()
+	}
+	b, err := r.request(ctx, "POST", "/v1/call", body)
 	if err != nil {
+		if access != nil && errorCode(err) == "invalid_argument" && strings.Contains(err.Error(), "invalid runner request") {
+			return nil, problem("invalid_configuration", "the Mobile runner is too old for a shared Mobile install; upgrade the runner to Mobile 0.13.0 or later")
+		}
 		return nil, err
 	}
 	var v any
@@ -161,6 +172,8 @@ func runnerHandler(e *engine, token string) http.Handler {
 			ProjectID string         `json:"project_id"`
 			Tool      string         `json:"tool"`
 			Args      map[string]any `json:"args"`
+			// Sent only by a shared (global) install; absent means unrestricted.
+			AllowedDevices *[]string `json:"allowed_devices,omitempty"`
 		}
 		if readJSON(w, r, &req) != nil {
 			writeFailure(w, problem("invalid_argument", "invalid runner request"))
@@ -170,7 +183,11 @@ func runnerHandler(e *engine, token string) http.Handler {
 			writeFailure(w, problem("invalid_argument", "unsupported protocol"))
 			return
 		}
-		v, err := e.Execute(r.Context(), req.ProjectID, req.Tool, req.Args)
+		ctx := r.Context()
+		if req.AllowedDevices != nil {
+			ctx = withDeviceAccess(ctx, accessFromList(*req.AllowedDevices))
+		}
+		v, err := e.Execute(ctx, req.ProjectID, req.Tool, req.Args)
 		if err != nil {
 			writeFailure(w, err)
 			return

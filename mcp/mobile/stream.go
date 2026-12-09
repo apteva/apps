@@ -992,7 +992,8 @@ func (st *liveStream) recordInput(action string, args map[string]any) {
 // handleStream serves a viewer from the local engine, or relays it to the
 // remote runner, which owns the phone and the stream.
 func (a *App) handleStream(w http.ResponseWriter, r *http.Request) {
-	if err := a.requestProject(r); err != nil {
+	pid, err := a.requestProject(r)
+	if err != nil {
 		writeFailure(w, err)
 		return
 	}
@@ -1000,7 +1001,7 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request) {
 	token := r.URL.Query().Get("token")
 	who := viewerIdentity(r)
 	if a.local != nil {
-		a.local.streams.serveViewer(w, r, a.project, sid, token, who)
+		a.local.streams.serveViewer(w, r, pid, sid, token, who)
 		return
 	}
 	rem, ok := a.executor.(*remote)
@@ -1013,7 +1014,7 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := strings.Replace(strings.Replace(rem.base, "https://", "wss://", 1), "http://", "ws://", 1) +
-		"/v1/stream/" + sid + "?token=" + url.QueryEscape(token) + "&project_id=" + url.QueryEscape(a.project) + "&viewer=" + url.QueryEscape(who)
+		"/v1/stream/" + sid + "?token=" + url.QueryEscape(token) + "&project_id=" + url.QueryEscape(pid) + "&viewer=" + url.QueryEscape(who)
 	header := http.Header{"Authorization": {"Bearer " + rem.token}}
 	upstream, res, err := (&websocket.Dialer{HandshakeTimeout: 30 * time.Second}).DialContext(r.Context(), target, header)
 	if err != nil {
