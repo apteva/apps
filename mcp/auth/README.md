@@ -1,8 +1,8 @@
-# Auth v0.16.0
+# Auth v0.16.1
 
 First-party authentication for Apteva SaaS applications. Each project install
 contains separate organizations, users, clients, signing keys, roles and
-permissions. v0.16.0 adds a per-organization email sender. v0.15.0 supports snapshot restore: a runtime restored from a
+permissions. v0.16.1 delivers recovery email immediately. v0.16.0 adds a per-organization email sender. v0.15.0 supports snapshot restore: a runtime restored from a
 snapshot keeps its organizations, users, sessions and signing keys under the new
 project (see below). v0.14.0 hardens client IP handling, audit attribution, email
 verification provenance, access-token lifetime and signing-key storage, and adds
@@ -14,6 +14,22 @@ platform credentials and a renewal
 endpoint for unified Web SDK sessions. Upgrading from v0.11.x adds no database
 migration and preserves existing Auth sessions. Configure explicit role bindings
 and platform policies before enabling delegated access.
+
+## v0.16.1 immediate recovery delivery
+
+Verification-resend and password-reset requests still only queue a job and
+reply at once, but they now wake a background run that delivers the job right
+away instead of waiting up to a minute for the `recovery-delivery` worker. The
+wake-up is sent whether or not a job was queued, so known and unknown addresses
+behave the same, and requests that arrive while a run is in progress collapse
+into one more run. The one-minute worker is unchanged and still handles
+retries (every 5 minutes, at most 5 attempts) and jobs left over from a
+restart.
+
+A job that used up its 5 attempts no longer blocks the address: a new request
+resets it instead of being ignored until the 7-day cleanup. A job that still
+has attempts left keeps its retry schedule. Signup with verification required
+sends its first email during the request, as before. No migration.
 
 ## v0.16.0 per-organization email sender
 
@@ -202,7 +218,8 @@ registered account.
 Public reset/resend requests write a durable queue containing user/client
 references, not raw tokens. The worker attempts up to 20 jobs per minute, leases
 jobs atomically, retries failures up to five times at five-minute intervals,
-and expires jobs after seven days. Mail-provider latency is outside the public
+and expires jobs after seven days. Since v0.16.1 a queued request is also
+delivered immediately by a background run. Mail-provider latency is outside the public
 request. Tokens are generated at delivery time, stored only as hashes, scoped
 to organization/client, and never placed in audit records. Failed delivery
 invalidates its generated credential.

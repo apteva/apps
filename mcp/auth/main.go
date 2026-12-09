@@ -43,7 +43,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: auth
 display_name: Auth
-version: 0.16.0
+version: 0.16.1
 description: |
   Organization-scoped first-party authentication with EdDSA access tokens,
   atomic refresh rotation, revocation, email verification and password reset,
@@ -61,6 +61,8 @@ description: |
   is restored from a snapshot.
   v0.16.0 lets each organization send verification and password-reset email
   from its own address (policy_overrides from_email and from_name).
+  v0.16.1 sends verification-resend and password-reset email right away
+  instead of on the next one-minute delivery run.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/auth
 icon: /ui/icon.svg
@@ -215,7 +217,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: auth/v0.16.0
+    ref: auth/v0.16.1
     entry: mcp/auth
   port: 8080
   health_check: /health
@@ -307,7 +309,9 @@ upgrade_policy: auto-patch
 
 // ─── App boilerplate ──────────────────────────────────────────────────
 
-type App struct{}
+type App struct {
+	recovery recoveryRunner
+}
 
 func (a *App) Manifest() sdk.Manifest {
 	m, err := sdk.ParseManifest([]byte(manifestYAML))
@@ -370,12 +374,16 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 			return fmt.Errorf("encrypt signing keys: %w", err)
 		}
 	}
+	a.recovery.start(ctx, a.deliverRecoveryJobs)
 	ctx.Logger().Info("auth mounted",
 		"scope_project_id", pid)
 	return nil
 }
 
-func (a *App) OnUnmount(*sdk.AppCtx) error    { return nil }
+func (a *App) OnUnmount(*sdk.AppCtx) error {
+	a.recovery.stop()
+	return nil
+}
 func (a *App) Channels() []sdk.ChannelFactory { return nil }
 func (a *App) Workers() []sdk.Worker {
 	return []sdk.Worker{{Name: "auth-maintenance", Schedule: "@every 1h", Run: a.maintenance}, {Name: "recovery-delivery", Schedule: "@every 1m", Run: a.deliverRecoveryJobs}}
