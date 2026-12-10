@@ -15,8 +15,8 @@ import (
 
 var (
 	computeTargetName  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
-	errComputePending  = errors.New("Compute invocation is pending reconciliation")
 	errComputeExecuted = errors.New("Compute invocation ended")
+	errComputeRefused  = errors.New("Compute did not accept the request")
 )
 
 const computeTimeout = 180 // worker execution, excluding time in the queue
@@ -108,24 +108,23 @@ type computeRequest struct {
 	usageID, installID, jobID, created int64
 	target, key                        string
 	input                              json.RawMessage
-	cancel                             bool
+	uncertain                          bool // a submission failed and may still arrive
 	notPrivate                         bool // Compute ignored the private flag
 }
 
-// computeInput holds a prompt in memory until Compute has accepted it.
-type computeInput struct {
-	data    json.RawMessage
-	created int64
-}
-
-const computeSubmitWindow = 2 * time.Minute
+var (
+	// computeRetryWindow limits how long a connected customer waits while
+	// Compute cannot be reached.
+	computeRetryWindow = 2 * time.Minute
+	// computeLease protects a live request from recovery by another process.
+	computeLease = time.Minute
+)
 
 type computeJob struct {
-	ID        int64           `json:"id"`
-	Status    string          `json:"status"`
-	Result    json.RawMessage `json:"result"`
-	CanCancel bool            `json:"can_cancel"`
-	Private   bool            `json:"private"`
+	ID      int64           `json:"id"`
+	Status  string          `json:"status"`
+	Result  json.RawMessage `json:"result"`
+	Private bool            `json:"private"`
 	// ResultAvailable is set for private jobs, whose replies Compute keeps in
 	// memory for a limited time.
 	ResultAvailable *bool `json:"result_available"`
@@ -180,61 +179,78 @@ func (adm *gatewayAdmission) invokeCompute(ctx context.Context, route providerAt
 		return nil, err
 	}
 	adm.app.computeActive.Store(r.usageID, true)
-	adm.app.computeInputs.Store(r.usageID, computeInput{data: r.input, created: r.created})
-	_, err = app.AppDB().Exec(`INSERT INTO compute_requests(usage_id,install_id,target,submit_key,input_json,created_at,next_check,prior_attempts) VALUES(?,?,?,?,X'',?,?,?)`, r.usageID, r.installID, r.target, r.key, r.created, r.created+15, attempts)
+	_, err = app.AppDB().Exec(`INSERT INTO compute_requests(usage_id,install_id,target,submit_key,input_json,created_at,next_check,prior_attempts) VALUES(?,?,?,?,X'',?,?,?)`,
+		r.usageID, r.installID, r.target, r.key, r.created, time.Now().Add(computeLease).Unix(), attempts)
 	if err != nil {
-		adm.app.computeInputs.Delete(r.usageID)
 		return nil, err
 	}
-	adm.app.computeRates.Store(r.usageID, adm.rate)
 	delay := 200 * time.Millisecond
+	renewed, reached := time.Now(), time.Now()
 	for {
-		result, done, err := r.step(ctx, app)
-		if done || r.jobID != 0 {
-			adm.app.computeInputs.Delete(r.usageID)
+		// Nobody is waiting any more: never submit, and never bill.
+		if ctx.Err() != nil {
+			r.cancelJob(app)
+			return nil, fmt.Errorf("%w: %w", errComputeExecuted, ctx.Err())
 		}
+		result, done, err := r.step(ctx, app)
 		adm.app.checkComputePrivacy(app, &r)
 		if done {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("%w: %w", errComputeExecuted, ctx.Err())
+			}
+			if errors.Is(err, errComputeRefused) {
+				// Another route may be a Compute target too.
+				if _, dbErr := app.AppDB().Exec(`DELETE FROM compute_requests WHERE usage_id=?`, r.usageID); dbErr != nil {
+					return nil, computeFailure(codeUnavailable, "Compute did not accept the request")
+				}
+			}
 			return result, err
 		}
-		if err == nil && ctx.Err() == nil {
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-			case <-timer.C:
+		if err == nil {
+			reached = time.Now()
+		} else if time.Since(reached) > computeRetryWindow {
+			r.cancelJob(app)
+			return nil, computeFailure(codeUnknown, "Compute outcome could not be confirmed")
+		}
+		if time.Since(renewed) > computeLease/4 {
+			if _, err := app.AppDB().Exec(`UPDATE compute_requests SET next_check=? WHERE usage_id=?`, time.Now().Add(computeLease).Unix(), r.usageID); err == nil {
+				renewed = time.Now()
 			}
 		}
-		if ctx.Err() != nil {
-			_, cancelErr := app.AppDB().Exec(`UPDATE compute_requests SET cancel_requested=1,next_check=0 WHERE usage_id=?`, r.usageID)
-			if cancelErr != nil {
-				app.Logger().Warn("Could not record cancellation intent", "usage_id", r.usageID, "error", cancelErr)
-			}
-			return nil, fmt.Errorf("%w: %w", errComputePending, ctx.Err())
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", errComputePending, providerError(503, "Compute result is pending"))
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+		case <-timer.C:
 		}
 		delay = min(2*time.Second, 2*delay)
 	}
 }
 
-// One durable transition. A transport failure can mean the remote call succeeded.
-// Reuse the same submit key until Compute returns an ID; subsequently only read that ID.
+// cancelJob asks Compute once to stop a job nobody is waiting for. Compute
+// refuses when the job has finished or its worker cannot be interrupted.
+func (r *computeRequest) cancelJob(app *sdk.AppCtx) {
+	if r.jobID == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(sdk.WithAppInstallation(context.Background(), r.installID), 8*time.Second)
+	defer cancel()
+	var ack map[string]any
+	if err := sdk.CallAppResultContext(ctx, app.PlatformAPI(), "compute", "compute_cancel", map[string]any{"id": r.jobID}, &ack); err != nil {
+		app.Logger().Info("Compute job was not cancelled", "usage_id", r.usageID, "error", storedError(err).Code)
+	}
+}
+
+// step makes one call to Compute. A transport failure can mean the call
+// succeeded, so every submission reuses one key until Compute returns a job
+// ID; after that the job is only read.
 func (r *computeRequest) step(ctx context.Context, app *sdk.AppCtx) (*chatResult, bool, error) {
-	age := time.Since(time.Unix(r.created, 0))
-	if (r.jobID == 0 && age > computeSubmitWindow) || age > 26*time.Hour {
-		return nil, true, computeFailure(codeUnknown, "Compute outcome could not be confirmed before the reconciliation deadline")
-	}
-	if r.jobID == 0 && len(r.input) == 0 {
-		// A restart lost the prompt, which is never saved. Compute may already
-		// hold the job, so wait out the deadline and report it unconfirmed.
-		return nil, false, nil
-	}
-	callCtx, cancel := context.WithTimeout(sdk.WithAppInstallation(ctx, r.installID), 8*time.Second)
+	// A customer who leaves mid-call must not hide the job ID needed to cancel.
+	callCtx, cancel := context.WithTimeout(sdk.WithAppInstallation(context.WithoutCancel(ctx), r.installID), 8*time.Second)
 	defer cancel()
 	var reply struct {
-		Job *computeJob `json:"job"`
+		Job      *computeJob `json:"job"`
+		Accepted *bool       `json:"accepted"`
 	}
 	tool := "compute_get"
 	args := map[string]any{"id": r.jobID}
@@ -244,15 +260,24 @@ func (r *computeRequest) step(ctx context.Context, app *sdk.AppCtx) (*chatResult
 	}
 	err := sdk.CallAppResultContext(callCtx, app.PlatformAPI(), "compute", tool, args, &reply)
 	if err != nil {
+		r.uncertain = r.uncertain || r.jobID == 0
 		return nil, false, err
 	}
+	if r.jobID == 0 && reply.Accepted != nil && !*reply.Accepted {
+		if r.uncertain {
+			return nil, false, errComputeRefused
+		}
+		return nil, true, fmt.Errorf("%w: %w", errComputeRefused, providerError(http.StatusServiceUnavailable, "Compute has no room for this request"))
+	}
 	if reply.Job == nil || reply.Job.ID <= 0 || (r.jobID != 0 && reply.Job.ID != r.jobID) {
+		r.uncertain = r.uncertain || r.jobID == 0
 		return nil, false, errors.New("Compute did not return the expected job")
 	}
 	job := reply.Job
 	if r.jobID == 0 {
+		// The ID is saved only so a restarted gateway can cancel the job.
 		if _, err := app.AppDB().Exec(`UPDATE compute_requests SET job_id=? WHERE usage_id=?`, job.ID, r.usageID); err != nil {
-			return nil, false, err
+			app.Logger().Warn("Could not save the Compute job ID", "usage_id", r.usageID, "error", err)
 		}
 		r.jobID = job.ID
 		r.notPrivate = !job.Private
@@ -260,12 +285,6 @@ func (r *computeRequest) step(ctx context.Context, app *sdk.AppCtx) (*chatResult
 	}
 	switch job.Status {
 	case "queued", "running", "cancelling":
-		if r.cancel && job.CanCancel && job.Status != "cancelling" {
-			var ack map[string]any
-			if err := sdk.CallAppResultContext(callCtx, app.PlatformAPI(), "compute", "compute_cancel", map[string]any{"id": r.jobID}, &ack); err != nil {
-				return nil, false, err
-			}
-		}
 		return nil, false, nil
 	case "ok":
 		if job.ResultAvailable != nil && !*job.ResultAvailable {
@@ -333,13 +352,9 @@ func computeFailure(code, msg string) error {
 	return fmt.Errorf("%w: %w", errComputeExecuted, typedErr{status: http.StatusBadGateway, typ: "provider_error", msg: msg, recordAs: code})
 }
 
+// recoverCompute closes requests that a restart interrupted. Their customers
+// are gone, so each one fails unbilled.
 func (a *App) recoverCompute(ctx context.Context, app *sdk.AppCtx) error {
-	a.computeInputs.Range(func(id, saved any) bool {
-		if time.Since(time.Unix(saved.(computeInput).created, 0)) > computeSubmitWindow {
-			a.computeInputs.Delete(id)
-		}
-		return true
-	})
 	db := app.AppDB()
 	rows, err := db.Query(`SELECT usage_id FROM compute_requests WHERE next_check<=? ORDER BY next_check,usage_id LIMIT 32`, time.Now().Unix())
 	if err != nil {
@@ -363,27 +378,23 @@ func (a *App) recoverCompute(ctx context.Context, app *sdk.AppCtx) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, busy := a.computeActive.LoadOrStore(id, true); busy {
-			if _, err := db.Exec(`UPDATE compute_requests SET next_check=? WHERE usage_id=? AND next_check<=?`, time.Now().Add(15*time.Second).Unix(), id, time.Now().Unix()); err != nil {
-				return err
-			}
+		if _, live := a.computeActive.Load(id); live {
 			continue
 		}
-		err := a.reconcileCompute(ctx, app, id)
-		a.computeActive.Delete(id)
-		if err != nil {
-			app.Logger().Warn("Compute reconciliation deferred", "usage_id", id, "error", storedError(err).Code)
+		if err := a.closeInterruptedCompute(app, id); err != nil {
+			app.Logger().Warn("Could not close an interrupted Compute request", "usage_id", id, "error", storedError(err).Code)
 		}
 	}
 	return nil
 }
 
-func (a *App) reconcileCompute(ctx context.Context, app *sdk.AppCtx, id int64) error {
+func (a *App) closeInterruptedCompute(app *sdk.AppCtx, id int64) error {
 	db := app.AppDB()
 	r := computeRequest{usageID: id}
 	var prior []byte
+	now := time.Now()
 	err := db.QueryRow(`UPDATE compute_requests SET next_check=? WHERE usage_id=? AND next_check<=?
-        RETURNING install_id,job_id,created_at,target,submit_key,cancel_requested,prior_attempts`, time.Now().Add(15*time.Second).Unix(), id, time.Now().Unix()).Scan(&r.installID, &r.jobID, &r.created, &r.target, &r.key, &r.cancel, &prior)
+		RETURNING install_id,job_id,created_at,target,prior_attempts`, now.Add(computeLease).Unix(), id, now.Unix()).Scan(&r.installID, &r.jobID, &r.created, &r.target, &prior)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -394,18 +405,8 @@ func (a *App) reconcileCompute(ctx context.Context, app *sdk.AppCtx, id int64) e
 	if err != nil {
 		return err
 	}
-	if saved, ok := a.computeInputs.Load(id); ok && r.jobID == 0 {
-		r.input = saved.(computeInput).data
-	}
 	scoped := app.WithProject(ev.ProjectID)
-	result, done, stepErr := r.step(ctx, scoped)
-	if done || r.jobID != 0 {
-		a.computeInputs.Delete(id)
-	}
-	a.checkComputePrivacy(scoped, &r)
-	if !done {
-		return stepErr
-	}
+	r.cancelJob(scoped)
 	route := providerAttempt{Provider: "compute", Model: "compute/" + r.target}
 	adm := gatewayAdmission{
 		app: a, appCtx: scoped, reservation: ev, start: time.Unix(r.created, 0),
@@ -413,22 +414,13 @@ func (a *App) reconcileCompute(ctx context.Context, app *sdk.AppCtx, id int64) e
 		req:   gatewayRequest{Model: ev.RequestedModel, Endpoint: ev.Endpoint, RequestID: ev.RequestID, EstimatedInput: ev.RequestTokens},
 	}
 	if err := json.Unmarshal(prior, &adm.attemptDetails); err != nil {
+		adm.attemptDetails = nil
+	}
+	failure := computeFailure(codeUnknown, "The gateway restarted before this request finished")
+	adm.attemptDetails = append(adm.attemptDetails, storedError(failure).addTo(map[string]any{"provider": "compute", "model": route.Model, "status": "failed"}))
+	adm.failedAttempts = len(adm.attemptDetails)
+	if _, err := adm.complete(route, nil, failure); !errors.Is(err, errComputeExecuted) {
 		return err
 	}
-	if charge, ok := a.computeRates.Load(id); ok {
-		adm.rate, _ = charge.(*rateCharge)
-	}
-	adm.failedAttempts = len(adm.attemptDetails)
-	detail := map[string]any{"provider": "compute", "model": route.Model, "status": "completed"}
-	if stepErr != nil {
-		detail["status"] = "failed"
-		storedError(stepErr).addTo(detail)
-		adm.failedAttempts++
-	}
-	adm.attemptDetails = append(adm.attemptDetails, detail)
-	_, err = adm.complete(route, result, stepErr)
-	if stepErr != nil && errors.Is(err, stepErr) {
-		return nil
-	}
-	return err
+	return nil
 }

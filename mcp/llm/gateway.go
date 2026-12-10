@@ -365,9 +365,6 @@ func (adm *gatewayAdmission) run(body map[string]any, call attemptFunc) (*chatRe
 			return result, used, nil
 		}
 		lastErr = err
-		if errors.Is(err, errComputePending) {
-			return nil, used, err
-		}
 		failed := storedError(err)
 		adm.failedRequestID = failedRequestID(callResult)
 		if adm.streamStarted {
@@ -472,7 +469,6 @@ func (adm *gatewayAdmission) complete(used providerAttempt, result *chatResult, 
 		return nil, err
 	}
 	adm.rate.Settle(ev.RequestTokens + ev.ResponseTokens)
-	adm.app.computeRates.Delete(ev.ID)
 	if asyncSettlement && ev.AdmissionJSON != "{}" && ev.AdmissionJSON != "" {
 		if outboxID := outboxIDForUsage(db, ev.ID); outboxID > 0 {
 			go func() { _, _ = deliverOutbox(ctx, outboxID) }()

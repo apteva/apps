@@ -305,24 +305,39 @@ func TestCodexFailureStoresOnlyCodes(t *testing.T) {
 }
 
 func TestComputePromptIsNeverSaved(t *testing.T) {
+	previous := computeRetryWindow
+	computeRetryWindow = time.Second
+	t.Cleanup(func() { computeRetryWindow = previous })
 	body := fmt.Sprintf(`{"model":"qwen-35b","messages":[{"role":"user","content":%q}]}`, secretText)
 	for _, tc := range []struct {
 		name    string
-		restart bool
 		reply   func(call int, tool string) (map[string]any, error)
 		submits int
 		status  string
 	}{
-		{"success", false, func(int, string) (map[string]any, error) { return workerReply("ok"), nil }, 1, "completed"},
-		{"failure", false, func(int, string) (map[string]any, error) { return workerReply("failed"), nil }, 1, "failed"},
-		{"submit fails without a restart", false, func(call int, _ string) (map[string]any, error) {
+		{"success", func(int, string) (map[string]any, error) { return workerReply("ok"), nil }, 1, "completed"},
+		{"failure", func(int, string) (map[string]any, error) { return workerReply("failed"), nil }, 1, "failed"},
+		{"submit fails once", func(call int, _ string) (map[string]any, error) {
 			if call == 1 {
 				return nil, errors.New("bad input " + secretText)
 			}
 			return workerReply("ok"), nil
 		}, 2, "completed"},
-		{"submit keeps failing", false, func(int, string) (map[string]any, error) { return nil, errors.New("bad input " + secretText) }, 2, "failed"},
-		{"restart before job id", true, func(int, string) (map[string]any, error) { return nil, errors.New("bad input " + secretText) }, 1, "failed"},
+		{"poll fails once", func(call int, _ string) (map[string]any, error) {
+			switch call {
+			case 1:
+				return workerReply("running"), nil
+			case 2:
+				return nil, errors.New("bad input " + secretText)
+			}
+			return workerReply("ok"), nil
+		}, 1, "completed"},
+		{"cancel fails", func(call int, tool string) (map[string]any, error) {
+			if call == 1 {
+				return workerReply("running"), nil
+			}
+			return nil, errors.New("bad input " + secretText)
+		}, 1, "failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls, submits := 0, 0
@@ -338,48 +353,11 @@ func TestComputePromptIsNeverSaved(t *testing.T) {
 			}}
 			f, logs := onDisk(t, newComputeFixture(t, p))
 			f.do(http.MethodPost, "/v1/chat/completions", body)
-			assertNoText(t, f, logs)
-			app := f.app
-			if tc.restart {
-				app = &App{}
-				if err := app.OnMount(f.ctx); err != nil {
-					t.Fatal(err)
-				}
-			}
-			recoverNow := func(shift int) {
-				if _, err := f.ctx.AppDB().Exec(`UPDATE compute_requests SET next_check=0,created_at=created_at-?`, shift); err != nil {
-					t.Fatal(err)
-				}
-				if err := app.recoverCompute(t.Context(), f.ctx); err != nil {
-					t.Fatal(err)
-				}
-			}
-			recoverNow(0)
-			recoverNow(180)
 			if got := f.lastEvent().Status; got != tc.status || submits != tc.submits {
 				t.Errorf("status=%s submits=%d", got, submits)
 			}
-			held := 0
-			app.computeInputs.Range(func(any, any) bool { held++; return true })
-			if held != 0 {
-				t.Errorf("%d prompts still in memory", held)
-			}
 			assertNoText(t, f, logs)
 		})
-	}
-}
-
-func TestAbandonedComputePromptLeavesMemory(t *testing.T) {
-	f := newComputeFixture(t, &modelComputePlatform{})
-	f.app.computeInputs.Store(int64(1), computeInput{created: time.Now().Add(-3 * time.Minute).Unix()})
-	f.app.computeInputs.Store(int64(2), computeInput{created: time.Now().Unix()})
-	if err := f.app.recoverCompute(t.Context(), f.ctx); err != nil {
-		t.Fatal(err)
-	}
-	_, old := f.app.computeInputs.Load(int64(1))
-	_, fresh := f.app.computeInputs.Load(int64(2))
-	if old || !fresh {
-		t.Fatalf("old=%v fresh=%v", old, fresh)
 	}
 }
 

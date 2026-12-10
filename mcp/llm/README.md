@@ -46,6 +46,6 @@ Prompts, replies and provider error text are never written to the database, even
 
 Every Compute job is sent as private, so Compute keeps its prompt and reply in memory only. This needs Compute 0.8.0 or later: upgrade Compute before LLM Gateway. If an older Compute accepts a job, the gateway stops sending it prompts until the gateway restarts, but that first job has already been saved. If Compute no longer holds the reply of a finished job, the request fails with `unknown`.
 
-A prompt for a Compute worker stays in memory until Compute accepts the job. If the gateway restarts first, the request fails after two minutes instead of being sent again. Compute may still run the job.
+While the customer is connected, the gateway retries an unreachable Compute for up to two minutes with the same key. If Compute refuses a job for lack of memory, the gateway tries the next route. If the customer disconnects or the gateway restarts, the request is closed as failed, is never sent again and is not billed. The gateway asks Compute to cancel the job, but a job that is already running may finish.
 
 Version 0.9.0 removes error text saved by earlier versions and rewrites the database file once. Backups made before the upgrade keep the old text.
