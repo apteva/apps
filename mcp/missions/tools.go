@@ -156,6 +156,12 @@ func (a *App) mission(ctx context.Context, app *sdk.AppCtx, args map[string]any)
 	if !member {
 		return nil, 0, false, fmt.Errorf("you are not on mission %d: only its lead, its judge and agents labelled %s can act on it", m.ID, m.Label)
 	}
+	// Bring usage up to date, so the budget line in the reply is current.
+	if err := a.pass(ctx, app, m.ProjectID, m.ID, refreshAfter); err == nil {
+		if fresh, err := a.store.Get(m.ProjectID, m.ID); err == nil {
+			m = fresh
+		}
+	}
 	return m, agentID, judge, nil
 }
 

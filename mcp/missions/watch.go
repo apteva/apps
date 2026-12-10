@@ -99,15 +99,35 @@ func (a *App) watch(ctx context.Context, app *sdk.AppCtx) {
 			return
 		}
 		scoped := app.WithProject(m.ProjectID)
-		// Read it whole: the list carries neither percent nor budget.
-		m, err := a.store.Get(m.ProjectID, m.ID)
-		if err != nil {
-			continue
-		}
-		if err := a.watchOne(ctx, scoped, m, time.Now().UTC()); err != nil {
+		if err := a.pass(ctx, scoped, m.ProjectID, m.ID, 0); err != nil {
 			app.Logger().Warn("mission watch", "mission", m.ID, "error", err.Error())
 		}
 	}
+}
+
+// refreshAfter is how old the last usage pass may be before a tool call
+// triggers a new one. The minute-by-minute watch is too coarse for a team
+// that finishes in a minute: agents must see current numbers when they ask.
+const refreshAfter = 10 * time.Second
+
+// pass runs one watch pass on a mission unless one ran less than minAge ago.
+func (a *App) pass(ctx context.Context, app *sdk.AppCtx, projectID string, id int64, minAge time.Duration) error {
+	a.watching.Lock()
+	defer a.watching.Unlock()
+	// Read it whole and inside the lock: the list carries neither percent
+	// nor budget, and another pass may just have moved the scan time.
+	m, err := a.store.Get(projectID, id)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if minAge > 0 {
+		last, err := time.Parse(time.RFC3339, m.SpendScannedAt)
+		if !open(m) || (err == nil && now.Sub(last) < minAge) {
+			return nil
+		}
+	}
+	return a.watchOne(ctx, app, m, now)
 }
 
 func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now time.Time) error {

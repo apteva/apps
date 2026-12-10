@@ -804,3 +804,26 @@ func TestPaceRemindsOncePerWindowAndNeverStops(t *testing.T) {
 		}
 	}
 }
+
+func TestAToolCallBringsUsageUpToDate(t *testing.T) {
+	f := newFixture(t)
+	id := f.startMission(map[string]any{"budget_tokens": 1000})
+	// The last pass was a while ago and the team has used tokens since.
+	past := time.Now().UTC().Add(-30 * time.Second)
+	if _, err := f.app.store.db.Exec(`UPDATE missions SET spend_scanned_at=? WHERE id=?`, past.Format(time.RFC3339), id); err != nil {
+		t.Fatal(err)
+	}
+	f.p.use(lead, 400, 0, 200, past.Add(10*time.Second))
+	out := f.must(lead, "mission_report", map[string]any{"mission_id": id, "kind": "milestone", "text": "Half way"})
+	if line, _ := out["budget"].(string); !strings.Contains(line, "600 of 1000 tokens used (60%)") {
+		t.Fatalf("budget line was not refreshed: %q", line)
+	}
+	if f.p.sentTo(lead, "60% of the budget is used") != 1 {
+		t.Fatalf("the half-way message did not go out on the refresh: %+v", f.p.sent)
+	}
+	// A second call straight after does not count the same calls again.
+	out = f.must(lead, "mission_get", map[string]any{"mission_id": id})
+	if used := out["budget"].(map[string]any)["tokens_used"]; used != float64(600) {
+		t.Fatalf("tokens after a second call = %v", used)
+	}
+}

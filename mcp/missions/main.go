@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"errors"
+	"sync"
 
 	sdk "github.com/apteva/app-sdk"
 	_ "modernc.org/sqlite"
@@ -20,6 +21,8 @@ const appVersion = "0.2.0"
 type App struct {
 	ctx   *sdk.AppCtx
 	store *store
+	// watching serialises usage passes, so no model call is counted twice.
+	watching sync.Mutex
 }
 
 func main() { sdk.Run(&App{}) }
