@@ -111,6 +111,14 @@ type computeRequest struct {
 	cancel                             bool
 }
 
+// computeInput holds a prompt in memory until Compute has accepted it.
+type computeInput struct {
+	data    json.RawMessage
+	created int64
+}
+
+const computeSubmitWindow = 2 * time.Minute
+
 type computeJob struct {
 	ID        int64           `json:"id"`
 	Status    string          `json:"status"`
@@ -164,14 +172,19 @@ func (adm *gatewayAdmission) invokeCompute(ctx context.Context, route providerAt
 		return nil, err
 	}
 	adm.app.computeActive.Store(r.usageID, true)
-	_, err = app.AppDB().Exec(`INSERT INTO compute_requests(usage_id,install_id,target,submit_key,input_json,created_at,next_check,prior_attempts) VALUES(?,?,?,?,?,?,?,?)`, r.usageID, r.installID, r.target, r.key, r.input, r.created, r.created+15, attempts)
+	adm.app.computeInputs.Store(r.usageID, computeInput{data: r.input, created: r.created})
+	_, err = app.AppDB().Exec(`INSERT INTO compute_requests(usage_id,install_id,target,submit_key,input_json,created_at,next_check,prior_attempts) VALUES(?,?,?,?,X'',?,?,?)`, r.usageID, r.installID, r.target, r.key, r.created, r.created+15, attempts)
 	if err != nil {
+		adm.app.computeInputs.Delete(r.usageID)
 		return nil, err
 	}
 	adm.app.computeRates.Store(r.usageID, adm.rate)
 	delay := 200 * time.Millisecond
 	for {
 		result, done, err := r.step(ctx, app)
+		if done || r.jobID != 0 {
+			adm.app.computeInputs.Delete(r.usageID)
+		}
 		if done {
 			return result, err
 		}
@@ -198,11 +211,16 @@ func (adm *gatewayAdmission) invokeCompute(ctx context.Context, route providerAt
 }
 
 // One durable transition. A transport failure can mean the remote call succeeded.
-// Reuse the saved submit key until Compute returns an ID; subsequently only read that ID.
+// Reuse the same submit key until Compute returns an ID; subsequently only read that ID.
 func (r *computeRequest) step(ctx context.Context, app *sdk.AppCtx) (*chatResult, bool, error) {
 	age := time.Since(time.Unix(r.created, 0))
-	if (r.jobID == 0 && age > 2*time.Minute) || age > 26*time.Hour {
-		return nil, true, computeFailure("Compute outcome could not be confirmed before the reconciliation deadline")
+	if (r.jobID == 0 && age > computeSubmitWindow) || age > 26*time.Hour {
+		return nil, true, computeFailure(codeUnknown, "Compute outcome could not be confirmed before the reconciliation deadline")
+	}
+	if r.jobID == 0 && len(r.input) == 0 {
+		// A restart lost the prompt, which is never saved. Compute may already
+		// hold the job, so wait out the deadline and report it unconfirmed.
+		return nil, false, nil
 	}
 	callCtx, cancel := context.WithTimeout(sdk.WithAppInstallation(ctx, r.installID), 8*time.Second)
 	defer cancel()
@@ -224,7 +242,7 @@ func (r *computeRequest) step(ctx context.Context, app *sdk.AppCtx) (*chatResult
 	}
 	job := reply.Job
 	if r.jobID == 0 {
-		if _, err := app.AppDB().Exec(`UPDATE compute_requests SET job_id=?,input_json=X'' WHERE usage_id=?`, job.ID, r.usageID); err != nil {
+		if _, err := app.AppDB().Exec(`UPDATE compute_requests SET job_id=? WHERE usage_id=?`, job.ID, r.usageID); err != nil {
 			return nil, false, err
 		}
 		r.jobID = job.ID
@@ -241,7 +259,7 @@ func (r *computeRequest) step(ctx context.Context, app *sdk.AppCtx) (*chatResult
 		return nil, false, nil
 	case "ok":
 		if len(job.Result) > 256<<10 || validateChatCompletion(job.Result) != nil {
-			return nil, true, computeFailure("Compute worker returned an invalid chat completion")
+			return nil, true, computeFailure(codeInvalidResponse, "Compute worker returned an invalid chat completion")
 		}
 		meter := parseProviderMetering(job.Result)
 		result := &chatResult{
@@ -271,17 +289,30 @@ func (r *computeRequest) step(ctx context.Context, app *sdk.AppCtx) (*chatResult
 		}
 		return result, true, nil
 	case "failed", "cancelled", "outcome_unknown", "submission_unknown":
-		return nil, true, computeFailure("Compute job " + job.Status)
+		code := codeProviderError
+		switch job.Status {
+		case "cancelled":
+			code = codeCancelled
+		case "outcome_unknown", "submission_unknown":
+			code = codeUnknown
+		}
+		return nil, true, computeFailure(code, "Compute job "+job.Status)
 	default:
 		return nil, false, errors.New("unrecognized Compute job status")
 	}
 }
 
-func computeFailure(msg string) error {
-	return fmt.Errorf("%w: %w", errComputeExecuted, providerError(502, msg))
+func computeFailure(code, msg string) error {
+	return fmt.Errorf("%w: %w", errComputeExecuted, typedErr{status: http.StatusBadGateway, typ: "provider_error", msg: msg, recordAs: code})
 }
 
 func (a *App) recoverCompute(ctx context.Context, app *sdk.AppCtx) error {
+	a.computeInputs.Range(func(id, saved any) bool {
+		if time.Since(time.Unix(saved.(computeInput).created, 0)) > computeSubmitWindow {
+			a.computeInputs.Delete(id)
+		}
+		return true
+	})
 	db := app.AppDB()
 	rows, err := db.Query(`SELECT usage_id FROM compute_requests WHERE next_check<=? ORDER BY next_check,usage_id LIMIT 32`, time.Now().Unix())
 	if err != nil {
@@ -314,7 +345,7 @@ func (a *App) recoverCompute(ctx context.Context, app *sdk.AppCtx) error {
 		err := a.reconcileCompute(ctx, app, id)
 		a.computeActive.Delete(id)
 		if err != nil {
-			app.Logger().Warn("Compute reconciliation deferred", "usage_id", id, "error", err)
+			app.Logger().Warn("Compute reconciliation deferred", "usage_id", id, "error", storedError(err).Code)
 		}
 	}
 	return nil
@@ -325,7 +356,7 @@ func (a *App) reconcileCompute(ctx context.Context, app *sdk.AppCtx, id int64) e
 	r := computeRequest{usageID: id}
 	var prior []byte
 	err := db.QueryRow(`UPDATE compute_requests SET next_check=? WHERE usage_id=? AND next_check<=?
-        RETURNING install_id,job_id,created_at,target,submit_key,input_json,cancel_requested,prior_attempts`, time.Now().Add(15*time.Second).Unix(), id, time.Now().Unix()).Scan(&r.installID, &r.jobID, &r.created, &r.target, &r.key, &r.input, &r.cancel, &prior)
+        RETURNING install_id,job_id,created_at,target,submit_key,cancel_requested,prior_attempts`, time.Now().Add(15*time.Second).Unix(), id, time.Now().Unix()).Scan(&r.installID, &r.jobID, &r.created, &r.target, &r.key, &r.cancel, &prior)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -336,8 +367,14 @@ func (a *App) reconcileCompute(ctx context.Context, app *sdk.AppCtx, id int64) e
 	if err != nil {
 		return err
 	}
+	if saved, ok := a.computeInputs.Load(id); ok && r.jobID == 0 {
+		r.input = saved.(computeInput).data
+	}
 	scoped := app.WithProject(ev.ProjectID)
 	result, done, stepErr := r.step(ctx, scoped)
+	if done || r.jobID != 0 {
+		a.computeInputs.Delete(id)
+	}
 	if !done {
 		return stepErr
 	}
@@ -357,7 +394,7 @@ func (a *App) reconcileCompute(ctx context.Context, app *sdk.AppCtx, id int64) e
 	detail := map[string]any{"provider": "compute", "model": route.Model, "status": "completed"}
 	if stepErr != nil {
 		detail["status"] = "failed"
-		detail["error"] = stepErr.Error()
+		storedError(stepErr).addTo(detail)
 		adm.failedAttempts++
 	}
 	adm.attemptDetails = append(adm.attemptDetails, detail)

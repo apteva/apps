@@ -174,7 +174,7 @@ func (a *App) streamChatAttempt(reqCtx context.Context, appCtx *sdk.AppCtx, cfg 
 func emitBufferedChat(raw []byte, emit chunkEmitter) error {
 	var response map[string]any
 	if err := json.Unmarshal(raw, &response); err != nil {
-		return providerError(http.StatusBadGateway, "provider returned an invalid chat response")
+		return invalidResponse("provider returned an invalid chat response")
 	}
 	id := firstNonEmpty(strAny(response["id"]), "chatcmpl_"+randomSuffix(12))
 	model := strAny(response["model"])
@@ -184,7 +184,7 @@ func emitBufferedChat(raw []byte, emit chunkEmitter) error {
 	}
 	choices, _ := response["choices"].([]any)
 	if len(choices) == 0 {
-		return providerError(http.StatusBadGateway, "provider response contains no completion choices")
+		return invalidResponse("provider response contains no completion choices")
 	}
 	choice, _ := choices[0].(map[string]any)
 	message, _ := choice["message"].(map[string]any)
@@ -323,11 +323,11 @@ func (a *App) streamOpenAICompatible(reqCtx context.Context, cfg *ProviderConfig
 		dec := json.NewDecoder(strings.NewReader(data))
 		dec.UseNumber()
 		if err := dec.Decode(&chunk); err != nil {
-			return false, providerError(http.StatusBadGateway, "provider sent a malformed stream chunk")
+			return false, invalidResponse("provider sent a malformed stream chunk")
 		}
 		if errObj, ok := chunk["error"]; ok && errObj != nil {
 			b, _ := json.Marshal(errObj)
-			return false, providerError(http.StatusBadGateway, string(b))
+			return false, reportedError(string(b))
 		}
 		sawChunk = true
 		if usage, ok := chunk["usage"]; ok && usage != nil {
@@ -353,7 +353,7 @@ func (a *App) streamOpenAICompatible(reqCtx context.Context, cfg *ProviderConfig
 		return res, readErr
 	}
 	if !sawChunk {
-		return res, providerError(http.StatusBadGateway, "provider stream ended without any data")
+		return res, invalidResponse("provider stream ended without any data")
 	}
 	return res, nil
 }
@@ -428,7 +428,7 @@ func (a *App) streamAnthropic(reqCtx context.Context, cfg *ProviderConfig, apiKe
 		dec := json.NewDecoder(strings.NewReader(ev.Data))
 		dec.UseNumber()
 		if err := dec.Decode(&payload); err != nil {
-			return false, providerError(http.StatusBadGateway, "provider sent a malformed stream event")
+			return false, invalidResponse("provider sent a malformed stream event")
 		}
 		typ := firstNonEmpty(strAny(payload["type"]), ev.Event)
 		switch typ {
@@ -487,7 +487,7 @@ func (a *App) streamAnthropic(reqCtx context.Context, cfg *ProviderConfig, apiKe
 			return false, emit(chunk(map[string]any{}, finish))
 		case "error":
 			b, _ := json.Marshal(payload["error"])
-			return false, providerError(http.StatusBadGateway, string(b))
+			return false, reportedError(string(b))
 		}
 		return true, nil
 	})
@@ -502,7 +502,7 @@ func (a *App) streamAnthropic(reqCtx context.Context, cfg *ProviderConfig, apiKe
 		return res, readErr
 	}
 	if !sawMessage {
-		return res, providerError(http.StatusBadGateway, "provider stream ended without any data")
+		return res, invalidResponse("provider stream ended without any data")
 	}
 	return res, nil
 }

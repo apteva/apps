@@ -29,7 +29,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: llm
 display_name: LLM Gateway
-version: 0.8.0
+version: 0.9.0
 min_apteva_version: "0.100.13"
 description: Generic OpenAI-compatible text, image, audio, and embedding access with streaming, per-minute limits, admission hooks, and provider-cost metering for Apteva-hosted apps and agents.
 author: Apteva
@@ -166,7 +166,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: llm/v0.8.0
+    ref: llm/v0.9.0
     entry: mcp/llm
   port: 8080
   health_check: /health
@@ -205,11 +205,12 @@ const (
 	imageTokenEstimate   = 1024
 )
 
-const appVersion = "0.8.0"
+const appVersion = "0.9.0"
 
 type App struct {
 	computeActive sync.Map
 	computeRates  sync.Map
+	computeInputs sync.Map // usage id -> computeInput, until Compute has the job
 	httpClient    *http.Client
 	limiter       *rateLimiter
 }
@@ -230,6 +231,9 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	}
 	if err := ensureGatewaySchema(ctx.AppDB()); err != nil {
 		return fmt.Errorf("repair llm schema: %w", err)
+	}
+	if err := scrubStoredText(ctx.AppDB()); err != nil {
+		return fmt.Errorf("remove stored text: %w", err)
 	}
 	if err := maintainGatewayDB(ctx.AppDB()); err != nil {
 		return fmt.Errorf("maintain llm db: %w", err)
@@ -466,8 +470,17 @@ func (a *App) Workers() []sdk.Worker {
 		{Name: "compute-recovery", Schedule: "@every 10s", Run: a.recoverCompute},
 		{Name: "model-sync-initial", Run: run},
 		{Name: "model-sync-refresh", Schedule: "@every 6h", Run: run},
-		{Name: "gateway-maintenance", Schedule: "@every 24h", Run: func(_ context.Context, app *sdk.AppCtx) error {
-			return maintainGatewayDB(app.AppDB())
+		{Name: "gateway-maintenance", Schedule: "@every 24h", Run: func(ctx context.Context, app *sdk.AppCtx) error {
+			if err := maintainGatewayDB(app.AppDB()); err != nil {
+				return err
+			}
+			if err := scrubStoredText(app.AppDB()); err != nil {
+				return err
+			}
+			return compactStoredText(ctx, app.AppDB())
+		}},
+		{Name: "stored-text-cleanup", Run: func(ctx context.Context, app *sdk.AppCtx) error {
+			return compactStoredText(ctx, app.AppDB())
 		}},
 		{Name: "settlement-outbox", Schedule: "@every 15s", Run: func(_ context.Context, app *sdk.AppCtx) error {
 			if _, err := sweepStaleReservations(app.AppDB()); err != nil {
@@ -1301,13 +1314,13 @@ func (a *App) callEmbeddings(ctx context.Context, cfg *ProviderConfig, apiKey st
 		Error json.RawMessage   `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &response); err != nil {
-		return result, providerError(http.StatusBadGateway, "provider returned malformed embedding JSON")
+		return result, invalidResponse("provider returned malformed embedding JSON")
 	}
 	if len(response.Error) > 0 && string(response.Error) != "null" {
-		return result, providerError(http.StatusBadGateway, "provider returned an embedding error payload with a successful HTTP status")
+		return result, reportedError("provider returned an embedding error payload with a successful HTTP status")
 	}
 	if len(response.Data) == 0 {
-		return result, providerError(http.StatusBadGateway, "provider response contains no embeddings")
+		return result, invalidResponse("provider response contains no embeddings")
 	}
 	return result, nil
 }
@@ -1379,13 +1392,13 @@ func validateChatCompletion(raw []byte) error {
 		Error   json.RawMessage   `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &response); err != nil {
-		return providerError(http.StatusBadGateway, "provider returned malformed JSON")
+		return invalidResponse("provider returned malformed JSON")
 	}
 	if len(response.Error) > 0 && string(response.Error) != "null" {
-		return providerError(http.StatusBadGateway, "provider returned an error payload with a successful HTTP status")
+		return reportedError("provider returned an error payload with a successful HTTP status")
 	}
 	if len(response.Choices) == 0 {
-		return providerError(http.StatusBadGateway, "provider response contains no completion choices")
+		return invalidResponse("provider response contains no completion choices")
 	}
 	return nil
 }
@@ -1416,7 +1429,7 @@ func (a *App) callOpenAICodexIntegration(reqCtx context.Context, appCtx *sdk.App
 		return nil, err
 	}
 	if executed == nil {
-		return nil, providerError(http.StatusBadGateway, "OpenAI Codex integration returned no result")
+		return nil, invalidResponse("OpenAI Codex integration returned no result")
 	}
 	status := executed.Status
 	if status == 0 {
@@ -3859,11 +3872,14 @@ func usageEventPayload(ev *UsageEvent, extra map[string]any) map[string]any {
 }
 
 type typedErr struct {
-	status  int
-	typ     string
-	code    string
-	msg     string
-	headers map[string]string
+	status int
+	typ    string
+	code   string
+	msg    string
+	// recordAs is the storedError code, for failures whose status alone does
+	// not say what happened. Callers never see it.
+	recordAs string
+	headers  map[string]string
 }
 
 // writeGatewayError writes an OpenAI-style error, including any response
@@ -3901,6 +3917,16 @@ func providerError(status int, msg string) error {
 		msg = http.StatusText(status)
 	}
 	return typedErr{status: status, typ: "provider_error", msg: msg}
+}
+
+// invalidResponse reports a provider reply the gateway could not use.
+func invalidResponse(msg string) error {
+	return typedErr{status: http.StatusBadGateway, typ: "provider_error", msg: msg, recordAs: codeInvalidResponse}
+}
+
+// reportedError is a provider error that did not come as an HTTP status.
+func reportedError(msg string) error {
+	return typedErr{status: http.StatusBadGateway, typ: "provider_error", msg: msg, recordAs: codeProviderError}
 }
 
 func errorStatus(err error) (int, string) {

@@ -108,8 +108,8 @@ func TestPublicModelHidesProviderErrors(t *testing.T) {
 		t.Fatalf("generic message missing: %s", rec.Body.String())
 	}
 	failed := f.events.EventsByTopic("llm.request.failed")
-	if len(failed) == 0 || !strings.Contains(fmt.Sprint(failed[len(failed)-1].Data), "deployed") {
-		t.Fatalf("llm.request.failed should keep the raw error: %v", failed)
+	if len(failed) == 0 || !strings.Contains(fmt.Sprint(failed[len(failed)-1].Data), "invalid_request") {
+		t.Fatalf("llm.request.failed should carry the error code: %v", failed)
 	}
 	if ev := f.lastEvent(); ev.Status != "failed" || ev.Model != "openai/fast-b" {
 		t.Fatalf("usage = %+v", ev)
