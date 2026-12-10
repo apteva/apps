@@ -140,9 +140,9 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 		if parseErr != nil {
 			since, _ = time.Parse(time.RFC3339, m.CreatedAt)
 		}
-		// A second of overlap is not re-read: the next pass starts where
-		// this one ended.
-		found, err := spendSince(ctx, reader, m, team, since.Add(time.Second), now)
+		// The next pass starts just after this one ended, so no call is
+		// read twice or skipped.
+		found, err := spendSince(ctx, reader, m, team, since.Add(time.Nanosecond), now)
 		if err != nil {
 			return fmt.Errorf("read spend: %w", err)
 		}
@@ -151,7 +151,7 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 		if !latest.IsZero() {
 			activity = latest.UTC().Format(time.RFC3339)
 		}
-		if err := a.store.RecordSpend(m.ID, spent, found.Priced > 0, found.Unpriced > 0, now.Format(time.RFC3339), activity); err != nil {
+		if err := a.store.RecordSpend(m.ID, spent, found.Priced > 0, found.Unpriced > 0, now.Format(time.RFC3339Nano), activity); err != nil {
 			return err
 		}
 		if err := a.store.recordUsage(m.ID, found.Usage); err != nil {
@@ -237,13 +237,14 @@ func (a *App) hold(app *sdk.AppCtx, m *Mission, reason, text string) error {
 func (a *App) budgetWatch(app *sdk.AppCtx, m *Mission, b *Budget, now time.Time) (bool, error) {
 	marks, notified := b.marks, b.paceNotified
 	if b.Measured {
-		for bit, at := range []int{50, 80, 100} {
+		thresholds := []int{50, 80, 100}
+		for bit, at := range thresholds {
 			if b.UsedPercent < at || marks&(1<<bit) != 0 {
 				continue
 			}
 			marks |= 1 << bit
-			if b.UsedPercent >= 100 && at < 100 {
-				continue // the message for the total covers the earlier ones
+			if bit+1 < len(thresholds) && b.UsedPercent >= thresholds[bit+1] {
+				continue // the message for the higher mark covers this one
 			}
 			text := fmt.Sprintf("%d%% of the budget is used and the mission is %d%% done. %s", b.UsedPercent, m.Percent, b.Line)
 			if at == 100 {
