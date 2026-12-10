@@ -94,6 +94,9 @@ func (a *App) advanceRunPodDirect(app *sdk.AppCtx, job invocation) error {
 		return nil
 	}
 
+	if job.missingInput() {
+		return finishInvocation(app, job, statusFailed, "The private input is no longer in memory.", nil)
+	}
 	operation := cmp.Or(job.operation, runpodDirectOperation)
 	var input map[string]any
 	if err := json.Unmarshal([]byte(job.input), &input); err != nil || input == nil {

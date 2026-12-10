@@ -27,7 +27,7 @@ type providerJob struct {
 
 func (a *App) advanceRunPod(app *sdk.AppCtx, id int64, submitClaim bool) error {
 	db := app.AppDB()
-	job, err := loadInvocation(db, id)
+	job, err := a.invocation(db, id)
 	if err != nil || !activeJob(job.status) {
 		return err
 	}
@@ -50,7 +50,7 @@ func (a *App) advanceRunPod(app *sdk.AppCtx, id int64, submitClaim bool) error {
 			if err != nil || !submitClaim {
 				return err
 			}
-			job, err = loadInvocation(db, id)
+			job, err = a.invocation(db, id)
 			if err != nil {
 				return err
 			}
@@ -107,7 +107,7 @@ func (a *App) submitRunPod(app *sdk.AppCtx, job invocation) error {
 	}
 	// Recheck after resolving the bound connection. Cancellation during the
 	// actual call stays pending until Compute has an ID or knows it is unknown.
-	current, err := loadInvocation(db, job.id)
+	current, err := a.invocation(db, job.id)
 	if err != nil {
 		return err
 	}
@@ -116,6 +116,9 @@ func (a *App) submitRunPod(app *sdk.AppCtx, job invocation) error {
 	}
 	if time.Now().UnixMilli() >= current.queueDeadline {
 		return finishInvocation(app, current, statusFailed, "Job expired before RunPod accepted it.", nil)
+	}
+	if current.missingInput() {
+		return finishInvocation(app, current, statusFailed, "The private input is no longer in memory.", nil)
 	}
 	started, err := changed(db.Exec(`UPDATE compute_jobs SET phase='submitting',updated_at=?
 		WHERE id=? AND status='running' AND phase='preparing_submission'`, timestamp(), current.id))
@@ -141,6 +144,7 @@ func (a *App) submitRunPod(app *sdk.AppCtx, job invocation) error {
 	if err := recordRunPodID(db, current.id, out.ID); err != nil {
 		return err
 	}
+	current.memory.sent(current.id)
 	current.upstreamID = out.ID
 	switch out.Status {
 	case "COMPLETED", "FAILED", "TIMED_OUT", "CANCELLED":

@@ -40,6 +40,17 @@ A bound caller submits through `compute_submit`:
 
 To move a workload, replace the target's configuration and keep its name and input contract. New jobs use the updated destination. Existing jobs and idempotent retries use the stored route. Use a fresh key for a new invocation after changing a target. Shell executor slots and invocation target slots are independent.
 
+### Private jobs
+
+Add `"private": true` to an invoke submission to keep its input and result out of Compute's database, events, logs, and dashboard. Compute saves only the status, timing, and routing. Require Compute 0.8.0 or later, because older releases ignore the flag.
+
+- The submitting app reads the result through `compute_submit` or `compute_get` for 10 minutes after the job succeeds. Private jobs also report `result_available`. An `ok` job with `result_available: false` finished, and its result is gone.
+- A restart loses everything in memory. Unsent jobs fail and sent jobs are never resent. A RunPod queue job with a saved ID keeps running. After a restart, a private job's idempotency key is refused.
+- Compute holds up to 64 MiB for private jobs and refuses new ones above that.
+- `owner_ref`, `idempotency_key`, and `resource_class` are still saved. Keep private text out of them.
+
+This covers Compute only. Workers and RunPod keep whatever their own configuration keeps, and RunPod queue endpoints hold inputs and results on RunPod's servers. RunPod calls also pass through Apteva Server, which can save up to 500 characters of a failed provider response in its integration usage records.
+
 ### RunPod Serverless
 
 Bind a project-scoped RunPod integration connection to Compute's **RunPod Serverless** role. Use the existing queue-based endpoint ID and its Apteva connection ID.

@@ -20,7 +20,7 @@ const phaseWorkerSent = "http_request_sent"
 
 func (a *App) advanceWorkerInvocation(app *sdk.AppCtx, id int64) error {
 	db := app.AppDB()
-	job, err := loadInvocation(db, id)
+	job, err := a.invocation(db, id)
 	if err != nil || !activeJob(job.status) {
 		return err
 	}
@@ -35,6 +35,9 @@ func (a *App) advanceWorkerInvocation(app *sdk.AppCtx, id int64) error {
 	}
 	if job.phase != phasePreparing {
 		return nil
+	}
+	if job.missingInput() {
+		return finishInvocation(app, job, statusFailed, "The private input is no longer in memory.", nil)
 	}
 	return a.runWorkerInvocation(app, job)
 }

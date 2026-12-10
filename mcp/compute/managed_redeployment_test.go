@@ -260,6 +260,7 @@ func TestManagedTargetNameReuseMigrationPreservesInvocationLinks(t *testing.T) {
 	}
 
 	applyComputeMigration(t, db, "007_managed_target_name_reuse.sql")
+	applyComputeMigration(t, db, "008_private_jobs.sql")
 	var targetID, fkEnabled int
 	var endpoint, result string
 	if err := db.QueryRow(`SELECT i.managed_target_id,t.provider_id,i.result_json

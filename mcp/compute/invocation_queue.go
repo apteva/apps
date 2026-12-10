@@ -21,6 +21,8 @@ type invocation struct {
 	executor, origin, path, credentialRef, invocationID string
 	instancesInstallID, instanceID                      int64
 	targetPort                                          int
+	private                                             bool
+	memory                                              *privateJobs
 }
 
 // Every target shares a concurrency limit across its configured destinations.
@@ -43,6 +45,7 @@ func (a *App) dispatchInvocations(ctx context.Context, app *sdk.AppCtx) error {
 	if ctx.Err() != nil || a.lifecycle.Err() != nil {
 		return nil
 	}
+	a.private.sweep(time.Now())
 	now := time.Now().UnixMilli()
 	var candidates []invocationCandidate
 	for _, executor := range []string{runpodExecutor, runpodDirectExecutor, httpExecutor, instancesExecutor} {
@@ -146,12 +149,24 @@ func loadInvocation(db *sql.DB, id int64) (invocation, error) {
 	job := invocation{id: id}
 	err := db.QueryRow(`SELECT j.project_id,j.status,j.phase,j.timeout_s,i.connection_id,i.endpoint_id,i.upstream_id,
 		i.input_json,i.queue_deadline_ms,i.upstream_expiry_ms,i.failures,i.stop_reason,j.executor,i.worker_origin,i.worker_path,i.credential_ref,
-        i.instances_install_id,i.instance_id,i.target_port,i.invocation_id,i.operation
+        i.instances_install_id,i.instance_id,i.target_port,i.invocation_id,i.operation,j.private
 		FROM compute_invocations i JOIN compute_jobs j ON j.id=i.job_id WHERE j.id=?`, id).Scan(&job.project, &job.status, &job.phase, &job.timeout,
 		&job.connectionID, &job.endpoint, &job.upstreamID, &job.input, &job.queueDeadline, &job.expiry, &job.failures, &job.stopReason, &job.executor, &job.origin, &job.path, &job.credentialRef,
-		&job.instancesInstallID, &job.instanceID, &job.targetPort, &job.invocationID, &job.operation)
+		&job.instancesInstallID, &job.instanceID, &job.targetPort, &job.invocationID, &job.operation, &job.private)
 	return job, err
 }
+
+// invocation loads a job along with any input held only in memory.
+func (a *App) invocation(db *sql.DB, id int64) (invocation, error) {
+	job, err := loadInvocation(db, id)
+	if err == nil && job.private {
+		job.memory = a.private
+		job.input = a.private.input(id)
+	}
+	return job, err
+}
+
+func (job invocation) missingInput() bool { return job.private && job.input == "" }
 
 func claimInvocation(db *sql.DB, job invocation, now int64) (bool, error) {
 	tx, err := db.Begin()
@@ -193,12 +208,22 @@ func finishInvocation(app *sdk.AppCtx, job invocation, status, message string, r
 			status, message, result = statusCancelled, "", nil
 		}
 	}
+	if job.private {
+		// Keep the result before the job reads as finished. Only memory holds it.
+		if status == statusOK {
+			job.memory.finish(job.id, result)
+		} else {
+			job.memory.drop(job.id)
+		}
+		result = nil
+	}
 	now := timestamp()
 	updated, err := changed(tx.Exec(`UPDATE compute_jobs SET status=?,phase='',completed_at=?,updated_at=?,error=?,
 		cancelled_at=CASE WHEN ?='cancelled' THEN COALESCE(cancelled_at,?) ELSE cancelled_at END,
 		progress_pct=CASE WHEN ?='ok' THEN 100 ELSE 0 END WHERE id=? AND status IN ('queued','running','cancelling')`,
 		status, now, now, message, status, now, status, job.id))
 	if err != nil || !updated {
+		job.memory.drop(job.id)
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE compute_invocations SET input_json='',result_json=?,provider_http_status=?,provider_request_id=? WHERE job_id=?`, string(result), job.providerHTTPStatus, job.providerRequestID, job.id); err != nil {

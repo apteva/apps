@@ -43,6 +43,8 @@ type ComputeJob struct {
 	OwnerRef           string          `json:"owner_ref,omitempty"`
 	Priority           int             `json:"priority"`
 	ResourceClass      string          `json:"resource_class"`
+	Private            bool            `json:"private,omitempty"`
+	ResultAvailable    *bool           `json:"result_available,omitempty"`
 	Pool               string          `json:"pool,omitempty"`
 	HostID             *int64          `json:"host_id,omitempty"`
 	Executor           string          `json:"executor"`
@@ -88,7 +90,7 @@ type jobResult struct {
 
 const jobColumns = `id, project_id, owner_app, owner_ref, priority, resource_class, pool, host_id, executor, kind,
 	timeout_s, status, attempt, progress_pct, error, exit_code, queued_at, started_at, completed_at, updated_at,
-	cancelled_at, owner_install_id, workload_name, workload_id, finish_status, output_truncated, target, phase`
+	cancelled_at, owner_install_id, workload_name, workload_id, finish_status, output_truncated, target, phase, private`
 
 func submitJob(ctx *sdk.AppCtx, project string, owner *sdk.Caller, args map[string]any) (*ComputeJob, bool, error) {
 	if !configBool(ctx, "local_enabled", true) {
@@ -198,16 +200,7 @@ func queryJobs(db *sql.DB, tail string, args ...any) ([]*ComputeJob, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	jobs := make([]*ComputeJob, 0)
-	for rows.Next() {
-		job, err := scanJob(rows)
-		if err != nil {
-			return nil, err
-		}
-		jobs = append(jobs, job)
-	}
-	return jobs, rows.Err()
+	return scanJobs(rows)
 }
 
 func claimNextJob(db *sql.DB, limit int) (*ComputeJob, error) {
@@ -392,7 +385,7 @@ func scanJob(row scanner) (*ComputeJob, error) {
 	err := row.Scan(&job.ID, &job.ProjectID, &job.OwnerApp, &job.OwnerRef, &job.Priority, &job.ResourceClass, &job.Pool,
 		&job.HostID, &job.Executor, &job.Kind, &job.TimeoutSeconds, &job.Status, &job.Attempt, &job.ProgressPct, &job.Error,
 		&job.ExitCode, &job.QueuedAt, &started, &completed, &job.UpdatedAt, &cancelled, &job.ownerInstallID,
-		&job.workloadName, &job.workloadID, &job.finishStatus, &job.OutputTruncated, &job.Target, &job.Phase, &job.Output, &result, &job.ProviderHTTPStatus, &job.ProviderRequestID)
+		&job.workloadName, &job.workloadID, &job.finishStatus, &job.OutputTruncated, &job.Target, &job.Phase, &job.Private, &job.Output, &result, &job.ProviderHTTPStatus, &job.ProviderRequestID)
 	if err != nil {
 		return nil, err
 	}

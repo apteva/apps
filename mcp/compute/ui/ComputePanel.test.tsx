@@ -110,6 +110,18 @@ test("shows RunPod routing and structured output in job detail", async () => {
   expect(container.querySelector("pre")?.textContent).toContain('"text": "hello"');
 });
 
+test("explains why a private job shows no result", async () => {
+  const invocation = { ...completed, target: "text-inference", executor: "http", output: undefined, private: true };
+  globalThis.fetch = (async (input: string) => input.includes("/summary")
+    ? json({ counts: { ok: 1 }, pending: [], running: [], recent: [invocation], enabled: true })
+    : json({ job: invocation })) as typeof fetch;
+  await open();
+  await click("Recent runs");
+  await click("#9");
+  expect(container.querySelector("aside")?.textContent).toContain("This job is private.");
+  expect(container.querySelector("pre")).toBeNull();
+});
+
 for (const [executor, label] of [["http", "HTTP worker"], ["instances", "Instances"]]) {
   test(`shows ${label} routing and active cancellation availability`, async () => {
     const invocation = { ...queued, target: "document-render", executor, status: "running", phase: "http_request_sent", can_cancel: false };

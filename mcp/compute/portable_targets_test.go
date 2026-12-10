@@ -301,6 +301,7 @@ func TestUpgradeFrom030ResumesAcceptedRunPodJob(t *testing.T) {
 	applyComputeMigration(t, db, "005_managed_targets.sql")
 	applyComputeMigration(t, db, "006_direct_invocations.sql")
 	applyComputeMigration(t, db, "007_managed_target_name_reuse.sql")
+	applyComputeMigration(t, db, "008_private_jobs.sql")
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		verifyWorkerRequest(t, r, "/render/", "")
 		_, _ = io.WriteString(w, portableResult)

@@ -9,6 +9,7 @@ type Job = {
   executor?: string;
   phase?: string;
   result?: unknown;
+  private?: boolean;
   owner_app?: string;
   owner_ref?: string;
   resource_class: string;
@@ -244,7 +245,7 @@ function Detail({ projectId, installId, appName, id, knownStatus, revision, clos
       {job.status === "running" && job.phase === "http_request_sent" && <p className="compute-meta">This worker has no cancellation operation.</p>}
       <h3>{job.target ? "Result" : "Output"}</h3>
       {job.output_truncated && <p className="compute-meta">{job.output ? "Captured output was truncated." : "Captured output is unavailable."}</p>}
-      {job.result !== undefined ? <pre tabIndex={0}>{JSON.stringify(job.result, null, 2)}</pre> : job.output ? <pre tabIndex={0}>{job.output}</pre> : !job.output_truncated && <p className="compute-meta">{["queued", "running", "cancelling"].includes(job.status) ? "Results appear after the job finishes." : "No result captured."}</p>}
+      {job.private ? <p className="compute-meta">This job is private. Its result is available only to the app that submitted it.</p> : job.result !== undefined ? <pre tabIndex={0}>{JSON.stringify(job.result, null, 2)}</pre> : job.output ? <pre tabIndex={0}>{job.output}</pre> : !job.output_truncated && <p className="compute-meta">{["queued", "running", "cancelling"].includes(job.status) ? "Results appear after the job finishes." : "No result captured."}</p>}
     </>}
   </aside>;
 }
