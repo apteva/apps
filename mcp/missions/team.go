@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -139,7 +140,7 @@ func (a *App) brief(m *Mission, checks []Check) string {
 	if len(m.Approvals) > 0 {
 		b.WriteString("\nAsk the operator with mission_report (kind question) and wait before: " + strings.Join(m.Approvals, "; ") + ".")
 	}
-	fmt.Fprintf(&b, "\nYou run the mission and the team does the work: split the outcome into its parts and create an agent for each part that is real work of its own, within the team limit. A team member is a separate agent created with the platform's agent tools and carrying the label %s; the label is how the team is seen, paused and stopped together, and mission_get lists the team the platform reports. Give each agent the Missions tools so it can submit its own evidence. Do not do the parts yourself in threads, and never report a thread as an agent. If you cannot create agents, report a blocker at once.", m.Label)
+	fmt.Fprintf(&b, "\nYou run the mission and the team does the work: split the outcome into its parts and create an agent for each part that is real work of its own, within the team limit. A team member is a separate agent created with the platform's agent tools and carrying the label %s; the label is how the team is seen, paused and stopped together, and mission_get lists the team the platform reports. %s Do not do the parts yourself in threads, and never report a thread as an agent. If you cannot create agents, report a blocker at once.", m.Label, attachHint())
 	b.WriteString(" Coordinate with the tools you have. Report milestones and blockers with mission_report, submit evidence with mission_check, and call mission_finish when every check is at 100.")
 	if m.JudgeAgentID == m.LeadAgentID {
 		b.WriteString(" You also judge the checks: set each check's percent with mission_check and a one-sentence reason.")
@@ -147,4 +148,13 @@ func (a *App) brief(m *Mission, checks []Check) string {
 		fmt.Fprintf(&b, " Agent %d judges the checks; only its percentages count.", m.JudgeAgentID)
 	}
 	return b.String()
+}
+
+// attachHint tells the lead how its agents get the Missions tools. The
+// platform gives every app its install id; without it the hint stays general.
+func attachHint() string {
+	if id := strings.TrimSpace(os.Getenv("APTEVA_INSTALL_ID")); id != "" && id != "0" {
+		return "Attach this Missions app (app install " + id + ") to every agent when you create it, so each one can read the mission and submit evidence for its own part with mission_check; an agent without it cannot report here."
+	}
+	return "Attach the Missions app to every agent when you create it, so each one can read the mission and submit evidence for its own part with mission_check; an agent without it cannot report here."
 }

@@ -15,7 +15,8 @@ A mission is a bounded piece of work: an outcome, a few checks that say when it 
 - A team member is a separate agent, created with the platform's agent tools and carrying the label the mission gave you. The label is how the team is seen, paused and stopped together, and `mission_get` lists the team the platform reports.
 - Do not do the parts yourself in threads or sub-tasks to save the step of building a team, and never report a thread as an agent. Your own work is planning, briefing, checking what comes back, and reporting.
 - If you cannot create agents, say so with a blocker at once instead of working around it.
-- Give each agent you create the Missions tools, so it can submit evidence for its part itself.
+- Attach the Missions app to every agent when you create it; the start message gives its install id. An agent without it cannot read the mission or submit evidence, and its work will end up somewhere you do not see.
+- Tell each agent which check its part serves and to submit its result there with `mission_check`.
 - Coordinate with the tools you have been given.
 - Report with `mission_report`: a milestone when something real is finished, a blocker when you are stuck, a question when the operator must decide. Ask before any action the mission lists as needing approval, and wait for the answer.
 - Submit evidence for a check with `mission_check` as soon as you have it: what was done and where it can be verified.
