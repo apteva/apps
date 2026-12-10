@@ -21,6 +21,8 @@ type invokeRequest struct {
 	Priority      int            `json:"priority"`
 	OwnerRef      string         `json:"owner_ref"`
 	ResourceClass string         `json:"resource_class"`
+
+	private *privateJobs // set only for private jobs
 }
 
 func parseInvoke(app *sdk.AppCtx, args map[string]any) (invokeRequest, string, int, error) {
@@ -38,6 +40,11 @@ func parseInvoke(app *sdk.AppCtx, args map[string]any) (invokeRequest, string, i
 		}
 	}
 	req.Input = input
+	if raw, present := args["private"]; present {
+		if _, ok := raw.(bool); !ok {
+			return req, "", 0, errors.New("private must be true or false")
+		}
+	}
 	if raw, present := args["timeout_s"]; present {
 		req.Timeout = int(intArg(raw, 0))
 	}
@@ -76,6 +83,9 @@ func (a *App) toolInvoke(callCtx context.Context, app *sdk.AppCtx, owner *sdk.Ca
 	if err != nil {
 		return nil, err
 	}
+	if args["private"] == true {
+		req.private = a.private
+	}
 	encoded, err := json.Marshal(req)
 	if err != nil || len(encoded) > 256<<10 {
 		return nil, errors.New("invoke input exceeds 256 KiB or contains invalid JSON")
@@ -89,6 +99,9 @@ func (a *App) toolInvoke(callCtx context.Context, app *sdk.AppCtx, owner *sdk.Ca
 	}
 	hash := sha256.Sum256(encoded)
 	fingerprint := hex.EncodeToString(hash[:])
+	if req.private != nil {
+		fingerprint = req.private.fingerprint(encoded)
+	}
 	job, err := findInvokeReplay(app.AppDB(), owner, key, fingerprint)
 	if err != nil {
 		return nil, err
@@ -141,7 +154,7 @@ func (a *App) toolInvoke(callCtx context.Context, app *sdk.AppCtx, owner *sdk.Ca
 			return nil, err
 		}
 	}
-	return map[string]any{"job_id": job.ID, "status": job.Status, "job": job}, nil
+	return map[string]any{"job_id": job.ID, "status": job.Status, "job": a.private.attach(job)}, nil
 }
 
 func activeJob(status string) bool {
@@ -202,9 +215,9 @@ func insertInvocation(app *sdk.AppCtx, owner *sdk.Caller, target invokeTarget, r
 	var id int64
 	now := timestamp()
 	err = tx.QueryRow(`INSERT INTO compute_jobs (project_id,owner_app,owner_install_id,owner_ref,submit_key,priority,resource_class,
-		executor,kind,command,timeout_s,target,phase,queued_at,updated_at) VALUES (?,?,?,?,?,?,?,?,'invoke','',?,?,'waiting',?,?)
+		executor,kind,command,timeout_s,target,phase,private,queued_at,updated_at) VALUES (?,?,?,?,?,?,?,?,'invoke','',?,?,'waiting',?,?,?)
 		ON CONFLICT(project_id,owner_install_id,submit_key) WHERE submit_key!='' DO NOTHING RETURNING id`,
-		owner.ProjectID, owner.AppName, owner.AppInstallID, req.OwnerRef, key, req.Priority, req.ResourceClass, target.Executor, req.Timeout, target.Name, now, now).Scan(&id)
+		owner.ProjectID, owner.AppName, owner.AppInstallID, req.OwnerRef, key, req.Priority, req.ResourceClass, target.Executor, req.Timeout, target.Name, req.private != nil, now, now).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) && key != "" {
 		return nil, nil
 	}
@@ -215,15 +228,24 @@ func insertInvocation(app *sdk.AppCtx, owner *sdk.Caller, target invokeTarget, r
 	if err != nil {
 		return nil, err
 	}
+	stored := string(input)
+	if req.private != nil {
+		// The job is visible once the transaction commits, so hold its input first.
+		if err := req.private.add(id, stored); err != nil {
+			return nil, err
+		}
+		stored = ""
+	}
 	_, err = tx.Exec(`INSERT INTO compute_invocations(job_id,connection_id,endpoint_id,in_flight_limit,request_hash,input_json,queue_deadline_ms,
 		worker_origin,worker_path,credential_ref,instances_install_id,instance_id,target_port,invocation_id,managed_target_id,operation)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,0),?)`, id, target.ConnectionID, target.EndpointID, target.InFlightLimit, fingerprint, string(input),
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,0),?)`, id, target.ConnectionID, target.EndpointID, target.InFlightLimit, fingerprint, stored,
 		time.Now().Add(time.Duration(target.QueueTimeout)*time.Second).UnixMilli(), target.Origin, target.Path, target.CredentialRef,
 		target.InstancesInstallID, target.InstanceID, target.TargetPort, rand.Text(), target.ManagedID, target.Operation)
-	if err != nil {
-		return nil, err
+	if err == nil {
+		err = tx.Commit()
 	}
-	if err := tx.Commit(); err != nil {
+	if err != nil {
+		req.private.drop(id)
 		return nil, err
 	}
 	return getJob(db, owner.ProjectID, id, owner.AppInstallID, false)

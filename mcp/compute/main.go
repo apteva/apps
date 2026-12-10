@@ -22,6 +22,7 @@ type App struct {
 	mu             sync.Mutex
 	runs           map[int64]context.CancelFunc
 	remoteRuns     map[int64]string
+	private        *privateJobs
 	managedRunning bool
 	lifecycle      context.Context
 	stop           context.CancelFunc
@@ -43,14 +44,18 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	if err := markInterrupted(ctx.AppDB(), 0); err != nil {
 		return err
 	}
+	if err := failUnsentPrivate(ctx); err != nil {
+		return err
+	}
 	a.ctx = ctx
+	a.private = newPrivateJobs()
 	a.runs = make(map[int64]context.CancelFunc)
 	a.remoteRuns = make(map[int64]string)
 	a.lifecycle, a.stop = context.WithCancel(context.Background())
 	return nil
 }
 
-func (a *App) OnUnmount(*sdk.AppCtx) error {
+func (a *App) OnUnmount(ctx *sdk.AppCtx) error {
 	a.mu.Lock()
 	a.stop()
 	a.mu.Unlock()
@@ -60,7 +65,9 @@ func (a *App) OnUnmount(*sdk.AppCtx) error {
 	defer timer.Stop()
 	select {
 	case <-done:
-		return nil
+		// A private input cannot outlive this process. Settle it now so that
+		// an older release never finds the job queued.
+		return failUnsentPrivate(ctx)
 	case <-timer.C:
 		return errors.New("Compute is still cleaning up jobs; cleanup will resume on restart")
 	}
@@ -99,7 +106,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "compute_submit", Description: "Queue a local shell job or invoke a configured execution target.", Exposure: sdk.ToolExposureAppOnly,
 			InputSchema: schemaObject(map[string]any{"command": text, "kind": text, "timeout_s": integer, "priority": map[string]any{},
 				"owner_ref": text, "resource_class": text, "idempotency_key": text, "cwd": text, "env": map[string]any{"type": "object", "additionalProperties": text},
-				"target": text, "input": map[string]any{"type": "object"}, "wait_ms": integer}), HandlerCtx: a.toolSubmit},
+				"target": text, "input": map[string]any{"type": "object"}, "wait_ms": integer, "private": map[string]any{"type": "boolean"}}), HandlerCtx: a.toolSubmit},
 		{Name: "compute_get", Description: "Read a job and its captured output.", Exposure: sdk.ToolExposureAppOnly, InputSchema: id, HandlerCtx: a.toolGet},
 		{Name: "compute_list", Description: "List your jobs. Args: status?, owner_app?, resource_class?, pool?, host_id?, before_id?, limit?.", Exposure: sdk.ToolExposureAppOnly,
 			InputSchema: schemaObject(map[string]any{"status": text, "owner_app": text, "resource_class": text, "pool": text, "host_id": integer, "before_id": integer, "limit": integer}), HandlerCtx: a.toolList},
@@ -125,6 +132,9 @@ func (a *App) toolSubmit(callCtx context.Context, app *sdk.AppCtx, args map[stri
 	}
 	if strArg(args, "kind") == "invoke" {
 		return a.toolInvoke(callCtx, app, owner, args)
+	}
+	if private, present := args["private"]; present && private != false {
+		return nil, errors.New("private is available only for invoke jobs")
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -157,7 +167,7 @@ func (a *App) toolGet(callCtx context.Context, app *sdk.AppCtx, args map[string]
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"found": true, "job": job}, nil
+	return map[string]any{"found": true, "job": a.private.attach(job)}, nil
 }
 
 func (a *App) toolList(callCtx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
@@ -202,6 +212,7 @@ func (a *App) cancelJob(project string, id, owner int64) (*ComputeJob, error) {
 		return job, err
 	}
 	if changed && job.Status == statusCancelled {
+		a.private.drop(id)
 		emitJob(a.ctx, "cancelled", job)
 	}
 	if job.Status == statusCancelling {

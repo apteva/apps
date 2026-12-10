@@ -90,7 +90,7 @@ func await[T any](t *testing.T, test func() (T, bool)) T {
 func TestManifestAndHTTPAccess(t *testing.T) {
 	a, _, _ := newTestApp(t, nil, nil)
 	m := a.Manifest()
-	if m.Version != "0.7.1" || m.Runtime.Source == nil || m.Runtime.Source.Ref != "compute/v0.7.1" || m.Runtime.ActivationStrategy != "exclusive" || m.Runtime.DatabaseUpgrade != "backward_compatible" || len(m.Provides.UIPanels) != 1 || len(m.Requires.Apps) != 1 {
+	if m.Version != "0.8.0" || m.Runtime.Source == nil || m.Runtime.Source.Ref != "compute/v0.8.0" || m.Runtime.ActivationStrategy != "exclusive" || m.Runtime.DatabaseUpgrade != "backward_compatible" || len(m.Provides.UIPanels) != 1 || len(m.Requires.Apps) != 1 {
 		t.Fatalf("invalid release wiring: %+v", m)
 	}
 	for _, tool := range m.Provides.MCPTools {
@@ -404,7 +404,7 @@ func TestMigrationScrubsAndPreservesLegacyHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, filename := range []string{"migrations/001_init.sql", "migrations/002_isolated_execution.sql", "migrations/003_runpod.sql", "migrations/004_worker_routes.sql", "migrations/005_managed_targets.sql", "migrations/006_direct_invocations.sql", "migrations/007_managed_target_name_reuse.sql"} {
+	for _, filename := range []string{"migrations/001_init.sql", "migrations/002_isolated_execution.sql", "migrations/003_runpod.sql", "migrations/004_worker_routes.sql", "migrations/005_managed_targets.sql", "migrations/006_direct_invocations.sql", "migrations/007_managed_target_name_reuse.sql", "migrations/008_private_jobs.sql"} {
 		data, err := os.ReadFile(filename)
 		if err != nil {
 			t.Fatal(err)
