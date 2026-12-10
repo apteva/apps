@@ -1,0 +1,81 @@
+schema: apteva-app/v1
+
+name: missions
+display_name: Missions
+version: 0.2.0
+description: Bounded work for a team of agents. A mission has an outcome, checks that say when it is done, limits on spend and time, a lead agent and a judge. The app keeps the record, watches the limits, and shows the team working; the agents do the work with whatever tools they have.
+author: Apteva
+homepage: https://github.com/apteva/apps/tree/main/mcp/missions
+icon: /ui/icon.svg
+icon_style: monochrome
+tags: [agents, orchestration, missions, teams, budgets]
+
+scopes: [project]
+min_apteva_version: "0.100.44"
+
+requires:
+  permissions:
+    - db.write.app
+    - platform.instances.read
+    - platform.instances.write
+    - platform.telemetry.observe
+
+provides:
+  http_routes:
+    - prefix: /
+  mcp_tools:
+    - { name: mission_start,  description: "Start a mission: an outcome, the checks that say when it is done, limits, a lead and a judge." }
+    - { name: mission_get,    description: "Read a mission: state, checks with their percent, spend against limits, and the team." }
+    - { name: mission_report, description: "Record a milestone or a blocker, or ask the operator a question." }
+    - { name: mission_check,  description: "Submit evidence for a check, or as the judge set how far the check is met." }
+    - { name: mission_finish, description: "Propose that the mission is complete. Accepted only when every check is fully met." }
+  ui_panels:
+    - slot: project.page
+      label: Missions
+      icon: flag
+      entry: /ui/MissionsPanel.mjs
+      suggested: true
+  ui_components:
+    - name: mission-progress
+      label: Mission progress
+      description: The project's running missions with percent done and budget used.
+      entry: /ui/MissionWidget.mjs
+      slots: [dashboard.home]
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
+  workers:
+    - name: mission-watch
+      schedule: "@every 1m"
+  skills:
+    - name: running-a-mission
+      command: /missions
+      body_file: skills/running-a-mission.md
+      description: |
+        How to lead, work on and judge a mission: build a team within the
+        limits, label it, report milestones, submit evidence, judge checks
+        honestly, and stop when told.
+      metadata:
+        category: orchestration
+        icon: flag
+
+runtime:
+  kind: source
+  source: { repo: github.com/apteva/apps, ref: missions/v0.2.0, entry: mcp/missions }
+  port: 8080
+  health_check: /health
+  resources:
+    cpu: 0.05
+    memory: 64
+    cpu_limit: 1
+    memory_limit: 256
+  storage:
+    - name: data
+      mount_path: /data
+
+db:
+  driver: sqlite
+  path: /data/missions.db
+  migrations: migrations/
+
+upgrade_policy: auto-patch

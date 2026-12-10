@@ -1,0 +1,277 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	sdk "github.com/apteva/app-sdk"
+)
+
+// The watch runs once a minute. For each open mission it adds up what the
+// team has spent since the last pass, notes when the team last acted, and
+// holds the mission to its limits. It never plans or assigns work.
+
+const spendPageLimit = 500
+
+// spend is what one pass over the team's model calls found.
+type spend struct {
+	Total    float64
+	Priced   int // calls that reported a cost
+	Unpriced int // calls that reported none
+	Latest   time.Time
+	Usage    usagePass
+}
+
+// spendSince sums the model cost the team's agents reported after since.
+// Some models report no cost per call; those calls are counted apart so the
+// mission never shows unmeasured spend as zero.
+func spendSince(ctx context.Context, reader sdk.TelemetryClient, m *Mission, team []Member, since, until time.Time) (spend, error) {
+	out := spend{Usage: usagePass{ByAgent: map[int64]*AgentUsage{}, ByHour: map[string]*AgentUsage{}}}
+	for _, member := range team {
+		if member.Missing {
+			continue
+		}
+		query := sdk.TelemetryQuery{ProjectID: m.ProjectID, AgentID: member.ID, Events: []string{"llm.done"}, Since: since, Until: until, Limit: spendPageLimit}
+		for page := 0; page < 20; page++ {
+			result, err := reader.QueryTelemetry(ctx, query)
+			if err != nil {
+				return out, err
+			}
+			for _, event := range result.Events {
+				var data struct {
+					Cost   *float64 `json:"cost_usd"`
+					In     float64  `json:"tokens_in"`
+					Out    float64  `json:"tokens_out"`
+					Cached float64  `json:"tokens_cached"`
+				}
+				_ = json.Unmarshal(event.Data, &data)
+				cost := 0.0
+				if data.Cost != nil && *data.Cost > 0 {
+					cost = *data.Cost
+					out.Total += cost
+					out.Priced++
+				} else {
+					out.Unpriced++
+				}
+				// Cached input is context sent again, not new work: it is
+				// kept apart and does not count against a token budget.
+				fresh := data.In - data.Cached
+				if fresh < 0 {
+					fresh = 0
+				}
+				hour := event.Time.UTC().Format(hourLayout)
+				for _, slot := range []*AgentUsage{usageSlot(out.Usage.ByAgent, member.ID), usageSlot(out.Usage.ByHour, hour)} {
+					slot.Tokens += int64(fresh + data.Out)
+					slot.Cached += int64(data.Cached)
+					slot.CostUSD += cost
+					slot.Calls++
+				}
+				if event.Time.After(out.Latest) {
+					out.Latest = event.Time
+				}
+			}
+			if result.NextCursor == "" || len(result.Events) == 0 {
+				break
+			}
+			query.Cursor = result.NextCursor
+		}
+	}
+	return out, nil
+}
+
+func usageSlot[K comparable](into map[K]*AgentUsage, key K) *AgentUsage {
+	if into[key] == nil {
+		into[key] = &AgentUsage{}
+	}
+	return into[key]
+}
+
+func (a *App) watch(ctx context.Context, app *sdk.AppCtx) {
+	missions, err := a.store.Active()
+	if err != nil {
+		app.Logger().Warn("mission watch: list", "error", err.Error())
+		return
+	}
+	for _, m := range missions {
+		if ctx.Err() != nil {
+			return
+		}
+		scoped := app.WithProject(m.ProjectID)
+		if err := a.pass(ctx, scoped, m.ProjectID, m.ID, 0); err != nil {
+			app.Logger().Warn("mission watch", "mission", m.ID, "error", err.Error())
+		}
+	}
+}
+
+// refreshAfter is how old the last usage pass may be before a tool call
+// triggers a new one. The minute-by-minute watch is too coarse for a team
+// that finishes in a minute: agents must see current numbers when they ask.
+const refreshAfter = 10 * time.Second
+
+// pass runs one watch pass on a mission unless one ran less than minAge ago.
+func (a *App) pass(ctx context.Context, app *sdk.AppCtx, projectID string, id int64, minAge time.Duration) error {
+	a.watching.Lock()
+	defer a.watching.Unlock()
+	// Read it whole and inside the lock: the list carries neither percent
+	// nor budget, and another pass may just have moved the scan time.
+	m, err := a.store.Get(projectID, id)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if minAge > 0 {
+		last, err := time.Parse(time.RFC3339, m.SpendScannedAt)
+		if !open(m) || (err == nil && now.Sub(last) < minAge) {
+			return nil
+		}
+	}
+	return a.watchOne(ctx, app, m, now)
+}
+
+func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now time.Time) error {
+	team, err := a.team(app, m)
+	if err != nil {
+		return err
+	}
+	if reader := app.TelemetryAPI(); reader != nil {
+		since, parseErr := time.Parse(time.RFC3339, m.SpendScannedAt)
+		if parseErr != nil {
+			since, _ = time.Parse(time.RFC3339, m.CreatedAt)
+		}
+		// The next pass starts just after this one ended, so no call is
+		// read twice or skipped.
+		found, err := spendSince(ctx, reader, m, team, since.Add(time.Nanosecond), now)
+		if err != nil {
+			return fmt.Errorf("read spend: %w", err)
+		}
+		spent, latest := found.Total, found.Latest
+		activity := ""
+		if !latest.IsZero() {
+			activity = latest.UTC().Format(time.RFC3339)
+		}
+		if err := a.store.RecordSpend(m.ID, spent, found.Priced > 0, found.Unpriced > 0, now.Format(time.RFC3339Nano), activity); err != nil {
+			return err
+		}
+		if err := a.store.recordUsage(m.ID, found.Usage); err != nil {
+			return err
+		}
+		if found.Unpriced > 0 && !m.SpendUnpriced {
+			m.SpendUnpriced = true
+			if m.BudgetUSD > 0 {
+				_ = a.store.AddEvent(m, "notice", 0, "The team's model reports no cost per call, so spend in dollars is not measured. Tokens are counted; set a token budget to follow this mission.", false)
+			}
+		}
+		if !latest.IsZero() && m.StallNudges > 0 {
+			_ = a.store.SetStallNudges(m.ID, 0)
+			m.StallNudges = 0
+		}
+		m.SpentUSD += spent
+		m.SpendKnown = m.SpendKnown || found.Priced > 0
+		if activity > m.LastActivityAt {
+			m.LastActivityAt = activity
+		}
+	}
+	if m.Status != statusRunning {
+		return nil
+	}
+	budget, err := a.store.budget(m, now)
+	if err != nil {
+		return err
+	}
+	m.Budget = budget
+	if held, err := a.budgetWatch(app, m, budget, now); held || err != nil {
+		return err
+	}
+	if at, err := time.Parse(time.RFC3339, m.DeadlineAt); err == nil && !now.Before(at) {
+		return a.hold(app, m, "deadline", "The time limit has passed.")
+	}
+	if m.MaxAgents > 0 {
+		count := 0
+		for _, member := range team {
+			if member.Role == "member" {
+				count++
+			}
+		}
+		if count > m.MaxAgents {
+			return a.hold(app, m, "team size", fmt.Sprintf("The team has %d agents; the mission allows %d.", count, m.MaxAgents))
+		}
+	}
+	last, err := time.Parse(time.RFC3339, m.LastActivityAt)
+	if err != nil || m.StallMinutes <= 0 {
+		return nil
+	}
+	quiet := now.Sub(last)
+	window := time.Duration(m.StallMinutes) * time.Minute
+	switch {
+	case quiet >= 2*window && m.StallNudges >= 1:
+		return a.hold(app, m, "stalled", fmt.Sprintf("No activity for %d minutes, also after a reminder to the lead.", int(quiet.Minutes())))
+	case quiet >= window && m.StallNudges == 0:
+		if err := a.store.SetStallNudges(m.ID, 1); err != nil {
+			return err
+		}
+		_ = a.store.AddEvent(m, "nudge", 0, fmt.Sprintf("No activity for %d minutes; the lead was reminded.", int(quiet.Minutes())), false)
+		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("nothing has happened for %d minutes and the mission stands at %d%%. Read it with mission_get and continue, or report a blocker with mission_report.", int(quiet.Minutes()), m.Percent))
+	}
+	return nil
+}
+
+// hold stops a running mission at a limit and hands the decision to the
+// operator.
+func (a *App) hold(app *sdk.AppCtx, m *Mission, reason, text string) error {
+	if err := a.store.SetStatus(m.ID, statusWaiting, reason); err != nil {
+		return err
+	}
+	m.Status, m.WaitingReason = statusWaiting, reason
+	if err := a.store.AddEvent(m, "limit", 0, text+" The mission is waiting for the operator.", false); err != nil {
+		return err
+	}
+	a.tell(app, m, m.LeadAgentID, fmt.Sprintf("%s Pause every agent carrying the label %s now and start nothing new until the operator resumes the mission.", text, m.Label))
+	return nil
+}
+
+// budgetWatch keeps the lead aware of the budget: one message at half, at
+// four fifths and at the total, and one per window when the pace is used
+// up. It holds the mission only when the operator asked for a hard stop.
+func (a *App) budgetWatch(app *sdk.AppCtx, m *Mission, b *Budget, now time.Time) (bool, error) {
+	marks, notified := b.marks, b.paceNotified
+	if b.Measured {
+		thresholds := []int{50, 80, 100}
+		for bit, at := range thresholds {
+			if b.UsedPercent < at || marks&(1<<bit) != 0 {
+				continue
+			}
+			marks |= 1 << bit
+			if bit+1 < len(thresholds) && b.UsedPercent >= thresholds[bit+1] {
+				continue // the message for the higher mark covers this one
+			}
+			text := fmt.Sprintf("%d%% of the budget is used and the mission is %d%% done. %s", b.UsedPercent, m.Percent, b.Line)
+			if at == 100 {
+				if b.HardStop {
+					if err := a.store.setBudgetMarks(m.ID, marks, notified); err != nil {
+						return false, err
+					}
+					return true, a.hold(app, m, "budget", "The budget is used up. "+b.Line)
+				}
+				text = "the budget is used up and the mission is " + fmt.Sprintf("%d%%", m.Percent) + " done. It keeps running. Report with mission_report what is left, how much more it needs and why, and cut whatever is not essential. " + b.Line
+				_ = a.store.AddEvent(m, "budget", 0, "The mission is over its budget. "+b.Line, false)
+			} else {
+				_ = a.store.AddEvent(m, "budget", 0, fmt.Sprintf("%d%% of the budget is used at %d%% done.", b.UsedPercent, m.Percent), false)
+			}
+			a.tell(app, m, m.LeadAgentID, text)
+		}
+	}
+	if b.PaceOver && notified != b.paceKey(now) {
+		notified = b.paceKey(now)
+		_ = a.store.AddEvent(m, "budget", 0, "The pace is used up: "+b.paceText()+".", false)
+		a.tell(app, m, m.LeadAgentID, "the pace for this "+b.PaceWindow+" is used up ("+b.paceText()+"). The mission keeps running; slow the team down until the next "+b.PaceWindow+": keep fewer agents active and wait longer between steps.")
+	}
+	if marks != b.marks || notified != b.paceNotified {
+		if err := a.store.setBudgetMarks(m.ID, marks, notified); err != nil {
+			return false, err
+		}
+		b.marks, b.paceNotified = marks, notified
+	}
+	return false, nil
+}
