@@ -14,6 +14,7 @@ interface Mission {
   budget_usd: number;
   spent_usd: number;
   spend_known: boolean;
+  spend_unpriced?: boolean;
   percent: number;
 }
 
@@ -67,7 +68,7 @@ export default function MissionWidget(props: HostProps) {
             <Bar value={mission.percent} tone="bg-green" />
             <div className="flex justify-between text-xs text-text-dim">
               <span>{mission.percent}% done</span>
-              <span>{used === null ? (mission.spend_known ? `$${mission.spent_usd.toFixed(2)} spent` : "Spend not measured") : `${used}% of budget`}</span>
+              <span>{used === null ? (mission.spend_known ? `$${mission.spent_usd.toFixed(2)} spent` : (mission.spend_unpriced ? "Spend not measured" : "No spend yet")) : `${used}% of budget`}</span>
             </div>
           </div>
         );

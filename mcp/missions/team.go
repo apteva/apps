@@ -139,7 +139,7 @@ func (a *App) brief(m *Mission, checks []Check) string {
 	if len(m.Approvals) > 0 {
 		b.WriteString("\nAsk the operator with mission_report (kind question) and wait before: " + strings.Join(m.Approvals, "; ") + ".")
 	}
-	fmt.Fprintf(&b, "\nGive every agent you create for this mission the label %s so the team can be seen, paused and stopped together.", m.Label)
+	fmt.Fprintf(&b, "\nA team member is a separate agent created with the platform's agent tools and carrying the label %s; the label is how the team is seen, paused and stopped together, and mission_get lists the team the platform reports. A thread or sub-task inside yourself is your own work: use one freely, but never report it as an agent. If the mission needs agents and you cannot create them, report a blocker.", m.Label)
 	b.WriteString(" Coordinate with the tools you have. Report milestones and blockers with mission_report, submit evidence with mission_check, and call mission_finish when every check is at 100.")
 	if m.JudgeAgentID == m.LeadAgentID {
 		b.WriteString(" You also judge the checks: set each check's percent with mission_check and a one-sentence reason.")

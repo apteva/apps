@@ -22,6 +22,7 @@ interface Mission {
   keep_team: boolean;
   spent_usd: number;
   spend_known: boolean;
+  spend_unpriced?: boolean;
   last_activity_at?: string;
   report?: string;
   label: string;
@@ -168,12 +169,19 @@ function budgetPercent(mission: Mission): number | null {
 }
 
 function SpendLine({ mission }: { mission: Mission }) {
-  if (!mission.spend_known) return <span className="text-text-dim">Spend not measured yet</span>;
+  if (!mission.spend_known) {
+    if (!mission.spend_unpriced) return <span className="text-text-dim">No spend recorded yet</span>;
+    return (
+      <span className="text-warn">
+        {mission.budget_usd > 0 ? "Spend not measured: the model reports no cost, so the budget cannot be enforced" : "Spend not measured: the model reports no cost"}
+      </span>
+    );
+  }
   const used = budgetPercent(mission);
   if (used === null) return <span>{money(mission.spent_usd)} spent, no budget set</span>;
   return (
     <span>
-      {money(mission.spent_usd)} of {money(mission.budget_usd)} ({used}% of budget)
+      {money(mission.spent_usd)} of {money(mission.budget_usd)} ({used}% of budget){mission.spend_unpriced ? ", some calls unpriced" : ""}
     </span>
   );
 }
@@ -200,7 +208,7 @@ function MissionRow({ mission, onOpen }: { mission: Mission; onOpen: () => void 
         <div>
           <div className="mb-1 flex justify-between text-xs text-text-muted">
             <span>Budget used</span>
-            <span>{used === null ? (mission.spend_known ? money(mission.spent_usd) : "n/a") : `${used}%`}</span>
+            <span>{used === null ? (mission.spend_known ? money(mission.spent_usd) : mission.spend_unpriced ? "not measured" : "n/a") : `${used}%`}</span>
           </div>
           <Bar value={used === null ? 0 : used} tone={used !== null && used >= 100 ? "bg-error" : "bg-accent"} />
         </div>

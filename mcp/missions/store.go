@@ -47,13 +47,16 @@ type Mission struct {
 	StallMinutes   int      `json:"stall_minutes"`
 	SpentUSD       float64  `json:"spent_usd"`
 	SpendKnown     bool     `json:"spend_known"`
-	SpendScannedAt string   `json:"-"`
-	LastActivityAt string   `json:"last_activity_at,omitempty"`
-	StallNudges    int      `json:"-"`
-	Report         string   `json:"report,omitempty"`
-	CreatedAt      string   `json:"created_at"`
-	UpdatedAt      string   `json:"updated_at"`
-	FinishedAt     string   `json:"finished_at,omitempty"`
+	// SpendUnpriced: the team made model calls that reported no cost, so
+	// spend is incomplete and a budget cannot be enforced on it.
+	SpendUnpriced  bool   `json:"spend_unpriced"`
+	SpendScannedAt string `json:"-"`
+	LastActivityAt string `json:"last_activity_at,omitempty"`
+	StallNudges    int    `json:"-"`
+	Report         string `json:"report,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+	FinishedAt     string `json:"finished_at,omitempty"`
 
 	Label   string `json:"label"`
 	Percent int    `json:"percent"`
@@ -217,16 +220,16 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 	return mission, true, err
 }
 
-const missionColumns = `id,project_id,title,outcome,status,waiting_reason,lead_agent_id,judge_agent_id,created_by_agent,budget_usd,deadline_at,max_agents,approvals_json,keep_team,stall_minutes,spent_usd,spend_known,spend_scanned_at,last_activity_at,stall_nudges,report,created_at,updated_at,finished_at`
+const missionColumns = `id,project_id,title,outcome,status,waiting_reason,lead_agent_id,judge_agent_id,created_by_agent,budget_usd,deadline_at,max_agents,approvals_json,keep_team,stall_minutes,spent_usd,spend_known,spend_unpriced,spend_scanned_at,last_activity_at,stall_nudges,report,created_at,updated_at,finished_at`
 
 type rowScanner interface{ Scan(...any) error }
 
 func scanMission(row rowScanner) (*Mission, error) {
 	var m Mission
 	var approvals string
-	var keep, known int
+	var keep, known, unpriced int
 	if err := row.Scan(&m.ID, &m.ProjectID, &m.Title, &m.Outcome, &m.Status, &m.WaitingReason, &m.LeadAgentID, &m.JudgeAgentID, &m.CreatedByAgent,
-		&m.BudgetUSD, &m.DeadlineAt, &m.MaxAgents, &approvals, &keep, &m.StallMinutes, &m.SpentUSD, &known, &m.SpendScannedAt, &m.LastActivityAt,
+		&m.BudgetUSD, &m.DeadlineAt, &m.MaxAgents, &approvals, &keep, &m.StallMinutes, &m.SpentUSD, &known, &unpriced, &m.SpendScannedAt, &m.LastActivityAt,
 		&m.StallNudges, &m.Report, &m.CreatedAt, &m.UpdatedAt, &m.FinishedAt); err != nil {
 		return nil, err
 	}
@@ -234,7 +237,7 @@ func scanMission(row rowScanner) (*Mission, error) {
 	if m.Approvals == nil {
 		m.Approvals = []string{}
 	}
-	m.KeepTeam, m.SpendKnown = keep == 1, known == 1
+	m.KeepTeam, m.SpendKnown, m.SpendUnpriced = keep == 1, known == 1, unpriced == 1
 	m.Label = missionLabel(m.ID)
 	return &m, nil
 }
@@ -463,9 +466,11 @@ func (s *store) SetLimits(id int64, budget float64, deadline string) error {
 	return err
 }
 
-func (s *store) RecordSpend(id int64, add float64, scannedAt, lastActivity string) error {
-	_, err := s.db.Exec(`UPDATE missions SET spent_usd=spent_usd+?,spend_known=1,spend_scanned_at=?,
-		last_activity_at=CASE WHEN ?>last_activity_at THEN ? ELSE last_activity_at END WHERE id=?`, add, scannedAt, lastActivity, lastActivity, id)
+// RecordSpend adds one watch pass. priced says the pass saw model calls that
+// carried a cost; unpriced says it saw calls that carried none.
+func (s *store) RecordSpend(id int64, add float64, priced, unpriced bool, scannedAt, lastActivity string) error {
+	_, err := s.db.Exec(`UPDATE missions SET spent_usd=spent_usd+?,spend_known=MAX(spend_known,?),spend_unpriced=MAX(spend_unpriced,?),spend_scanned_at=?,
+		last_activity_at=CASE WHEN ?>last_activity_at THEN ? ELSE last_activity_at END WHERE id=?`, add, b2i(priced), b2i(unpriced), scannedAt, lastActivity, lastActivity, id)
 	return err
 }
 
@@ -497,4 +502,11 @@ func (s *store) ActiveFor(projectID string, agentID int64) ([]*Mission, error) {
 		out = append(out, mission)
 	}
 	return out, rows.Err()
+}
+
+func b2i(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }

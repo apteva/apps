@@ -600,3 +600,60 @@ func TestOperatorPageRoutes(t *testing.T) {
 		t.Fatalf("agents: %d %v", code, out)
 	}
 }
+
+func TestSpendIsNotMeasuredWhenTheModelReportsNoCost(t *testing.T) {
+	f := newFixture(t)
+	id := f.startMission(map[string]any{"budget_usd": 1})
+	now := time.Now().UTC()
+	f.p.mu.Lock()
+	f.p.costs = append(f.p.costs, sdk.TelemetryStreamEvent{AgentID: lead, Type: "llm.done", Time: now.Add(5 * time.Second), Data: json.RawMessage(`{"model":"free","tokens_in":10}`)})
+	f.p.mu.Unlock()
+	for _, after := range []time.Duration{time.Minute, 2 * time.Minute} {
+		if err := f.app.watchOne(context.Background(), f.ctx, f.mission(id), now.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := f.mission(id)
+	if m.SpendKnown || !m.SpendUnpriced || m.SpentUSD != 0 || m.Status != statusRunning {
+		t.Fatalf("unpriced calls: %+v", m)
+	}
+	events, _ := f.app.store.Events(id, 0)
+	notices := 0
+	for _, event := range events {
+		if event.Kind == "notice" && strings.Contains(event.Body, "budget cannot be enforced") {
+			notices++
+		}
+	}
+	if notices != 1 {
+		t.Fatalf("notices = %d, want exactly 1", notices)
+	}
+	// A later priced call makes spend known; the unpriced mark stays.
+	f.p.spend(lead, 0.2, now.Add(150*time.Second))
+	if err := f.app.watchOne(context.Background(), f.ctx, f.mission(id), now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if m = f.mission(id); !m.SpendKnown || !m.SpendUnpriced || m.SpentUSD < 0.19 {
+		t.Fatalf("after a priced call: %+v", m)
+	}
+}
+
+func TestASeparateJudgeCannotSupplyItsOwnEvidence(t *testing.T) {
+	f := newFixture(t)
+	id := f.startMission(nil)
+	if f.p.sentTo(lead, "never report it as an agent") != 1 || f.p.sentTo(judge, "verified yourself") != 1 {
+		t.Fatalf("briefs lack the team and judging rules: %+v", f.p.sent)
+	}
+	f.must(judge, "mission_check", map[string]any{"mission_id": id, "check": 1, "evidence": "The lead told me it is done"})
+	if _, err := f.call(judge, "mission_check", map[string]any{"mission_id": id, "check": 1, "percent": 100, "reason": "Accepted"}); err == nil || !strings.Contains(err.Error(), "judge's own evidence") {
+		t.Fatalf("judge accepted its own evidence: %v", err)
+	}
+	// Below 100 the judge may still score, and team evidence unlocks 100.
+	f.must(judge, "mission_check", map[string]any{"mission_id": id, "check": 1, "percent": 50, "reason": "Unverified"})
+	f.must(lead, "mission_check", map[string]any{"mission_id": id, "check": 1, "evidence": "Live at /pricing"})
+	f.must(judge, "mission_check", map[string]any{"mission_id": id, "check": 1, "percent": 100, "reason": "Loaded the page"})
+
+	// When the lead is also the judge, its own evidence counts.
+	out := f.must(helper, "mission_start", map[string]any{"outcome": "Solo", "lead_agent_id": lead, "checks": []any{map[string]any{"statement": "Done"}}})
+	solo := int64(out["mission"].(map[string]any)["id"].(float64))
+	f.must(lead, "mission_check", map[string]any{"mission_id": solo, "check": 1, "evidence": "Did it", "percent": 100, "reason": "Verified"})
+}

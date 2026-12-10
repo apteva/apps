@@ -75,7 +75,7 @@ func (a *App) start(app *sdk.AppCtx, in CreateInput) (*Mission, bool, error) {
 	// what its work on the mission begins from.
 	a.tell(app, mission, mission.LeadAgentID, a.brief(mission, checks))
 	if mission.JudgeAgentID != mission.LeadAgentID {
-		a.tell(app, mission, mission.JudgeAgentID, "you are the judge. You will be told when a check has evidence; set its percent with mission_check and a one-sentence reason. Read the mission with mission_get.")
+		a.tell(app, mission, mission.JudgeAgentID, "you are the judge. You will be told when a check has evidence; set its percent with mission_check and a one-sentence reason. Read the mission with mission_get. Give 100 only for what you verified yourself; when you cannot verify a claim, score what is proven and say what is missing. The team list in mission_get is what the platform reports: an agent that is not on it does not exist for this mission.")
 	}
 	return mission, true, nil
 }
@@ -136,8 +136,20 @@ func (a *App) verdict(app *sdk.AppCtx, m *Mission, check *Check, actor int64, op
 	if reason == "" {
 		return errors.New("reason is required: one sentence on why the check stands at this percent")
 	}
-	if percent == 100 && len(check.Evidence) == 0 {
-		return fmt.Errorf("check %d has no evidence; submit evidence before setting it to 100", check.Position)
+	if percent == 100 {
+		// A separate judge cannot supply the evidence it then accepts.
+		independent := 0
+		for _, item := range check.Evidence {
+			if operator || m.JudgeAgentID == m.LeadAgentID || item.AgentID != m.JudgeAgentID {
+				independent++
+			}
+		}
+		if len(check.Evidence) == 0 {
+			return fmt.Errorf("check %d has no evidence; submit evidence before setting it to 100", check.Position)
+		}
+		if independent == 0 {
+			return fmt.Errorf("check %d only has the judge's own evidence; it needs evidence from the team before it can be 100", check.Position)
+		}
 	}
 	if err := a.store.SetVerdict(check.ID, percent, reason, actor, operator); err != nil {
 		return err

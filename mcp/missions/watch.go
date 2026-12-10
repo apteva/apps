@@ -15,11 +15,19 @@ import (
 
 const spendPageLimit = 500
 
-// spendSince sums the model cost the team's agents reported after since, and
-// returns the time of their latest model call.
-func spendSince(ctx context.Context, reader sdk.TelemetryClient, m *Mission, team []Member, since, until time.Time) (float64, time.Time, error) {
-	var total float64
-	var latest time.Time
+// spend is what one pass over the team's model calls found.
+type spend struct {
+	Total    float64
+	Priced   int // calls that reported a cost
+	Unpriced int // calls that reported none
+	Latest   time.Time
+}
+
+// spendSince sums the model cost the team's agents reported after since.
+// Some models report no cost per call; those calls are counted apart so the
+// mission never shows unmeasured spend as zero.
+func spendSince(ctx context.Context, reader sdk.TelemetryClient, m *Mission, team []Member, since, until time.Time) (spend, error) {
+	var out spend
 	for _, member := range team {
 		if member.Missing {
 			continue
@@ -28,16 +36,21 @@ func spendSince(ctx context.Context, reader sdk.TelemetryClient, m *Mission, tea
 		for page := 0; page < 20; page++ {
 			result, err := reader.QueryTelemetry(ctx, query)
 			if err != nil {
-				return 0, latest, err
+				return out, err
 			}
 			for _, event := range result.Events {
 				var data struct {
-					Cost float64 `json:"cost_usd"`
+					Cost *float64 `json:"cost_usd"`
 				}
 				_ = json.Unmarshal(event.Data, &data)
-				total += data.Cost
-				if event.Time.After(latest) {
-					latest = event.Time
+				if data.Cost != nil && *data.Cost > 0 {
+					out.Total += *data.Cost
+					out.Priced++
+				} else {
+					out.Unpriced++
+				}
+				if event.Time.After(out.Latest) {
+					out.Latest = event.Time
 				}
 			}
 			if result.NextCursor == "" || len(result.Events) == 0 {
@@ -46,7 +59,7 @@ func spendSince(ctx context.Context, reader sdk.TelemetryClient, m *Mission, tea
 			query.Cursor = result.NextCursor
 		}
 	}
-	return total, latest, nil
+	return out, nil
 }
 
 func (a *App) watch(ctx context.Context, app *sdk.AppCtx) {
@@ -78,23 +91,30 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 		}
 		// A second of overlap is not re-read: the next pass starts where
 		// this one ended.
-		spent, latest, err := spendSince(ctx, reader, m, team, since.Add(time.Second), now)
+		found, err := spendSince(ctx, reader, m, team, since.Add(time.Second), now)
 		if err != nil {
 			return fmt.Errorf("read spend: %w", err)
 		}
+		spent, latest := found.Total, found.Latest
 		activity := ""
 		if !latest.IsZero() {
 			activity = latest.UTC().Format(time.RFC3339)
 		}
-		if err := a.store.RecordSpend(m.ID, spent, now.Format(time.RFC3339), activity); err != nil {
+		if err := a.store.RecordSpend(m.ID, spent, found.Priced > 0, found.Unpriced > 0, now.Format(time.RFC3339), activity); err != nil {
 			return err
+		}
+		if found.Unpriced > 0 && !m.SpendUnpriced {
+			m.SpendUnpriced = true
+			if m.BudgetUSD > 0 {
+				_ = a.store.AddEvent(m, "notice", 0, "The team's model reports no cost per call, so spend is not measured and the budget cannot be enforced.", false)
+			}
 		}
 		if !latest.IsZero() && m.StallNudges > 0 {
 			_ = a.store.SetStallNudges(m.ID, 0)
 			m.StallNudges = 0
 		}
 		m.SpentUSD += spent
-		m.SpendKnown = true
+		m.SpendKnown = m.SpendKnown || found.Priced > 0
 		if activity > m.LastActivityAt {
 			m.LastActivityAt = activity
 		}
