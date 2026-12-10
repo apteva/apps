@@ -51,7 +51,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: social
 display_name: Social
-version: 0.24.21
+version: 0.24.22
 description: |
   Schedule and publish posts to your social accounts (X, Facebook,
   Instagram, LinkedIn, TikTok, YouTube, Reddit, Pinterest, Threads).
@@ -264,7 +264,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: social/v0.24.21
+    ref: social/v0.24.22
     entry: mcp/social
   port: 8080
   health_check: /health
@@ -7527,6 +7527,7 @@ func (a *App) getInstagramAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResu
 	}
 	out.Insights = series
 	out.Raw = sanitizeRawJSON(res.Data)
+	addInstagramDaily(ctx, &out, connID, instagramAccountID, token, query, time.Now())
 	return out
 }
 
