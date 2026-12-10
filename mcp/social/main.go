@@ -51,7 +51,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: social
 display_name: Social
-version: 0.24.23
+version: 0.24.24
 description: |
   Schedule and publish posts to your social accounts (X, Facebook,
   Instagram, LinkedIn, TikTok, YouTube, Reddit, Pinterest, Threads).
@@ -226,7 +226,7 @@ provides:
           show_followers: { type: boolean, title: Show followers, default: true }
           show_views: { type: boolean, title: Show views, default: true }
           show_impressions: { type: boolean, title: Show impressions, default: true }
-          show_interactions: { type: boolean, title: Show interactions, default: true }
+          show_interactions: { type: boolean, title: Show interactions, description: 'Likes, comments and shares, or the platform total where it does not split them.', default: true }
       settings_ui:
         steps:
           - { id: display, title: Display, fields: [max_accounts, ranking_metric, show_summary, show_trends, show_accounts, show_filters] }
@@ -264,7 +264,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: social/v0.24.23
+    ref: social/v0.24.24
     entry: mcp/social
   port: 8080
   health_check: /health
