@@ -476,6 +476,37 @@ func TestPrivateArgumentsAndOwnership(t *testing.T) {
 	}
 }
 
+func TestInvokePrivateKind(t *testing.T) {
+	for _, executor := range privateExecutors {
+		h := newPrivateHarness(t, executor)
+		args := privateArgs("job")
+		delete(args, "private")
+		args["kind"] = "invoke_private"
+		data, err := h.a.toolSubmit(sdk.WithCaller(t.Context(), testOwner), h.app, args)
+		if err != nil || data.(map[string]any)["accepted"] != true {
+			t.Fatalf("%s: %v %v", executor, data, err)
+		}
+		job := data.(map[string]any)["job"].(*ComputeJob)
+		waitStatus(t, h.app, job.ID, statusOK)
+		if got := h.fetch(t, job.ID); !got.Private || got.Kind != "invoke" || string(got.Result) != privateReply {
+			t.Fatalf("%s: %+v", executor, got)
+		}
+		// Both spellings are the same request.
+		if again := submitInvoke(t, h.a, h.app, privateArgs("job")); again.ID != job.ID {
+			t.Fatalf("%s: duplicate job %+v", executor, again)
+		}
+		if hits := h.found(t, job.ID); len(hits) != 0 {
+			t.Fatalf("%s: private text leaked: %v", executor, hits)
+		}
+		for _, value := range []any{false, nil, "true"} {
+			args["private"] = value
+			if _, err := h.a.toolSubmit(sdk.WithCaller(t.Context(), testOwner), h.app, args); err == nil {
+				t.Fatalf("%s: accepted invoke_private with private=%v", executor, value)
+			}
+		}
+	}
+}
+
 func TestPrivateMemoryLimitAndExpiry(t *testing.T) {
 	h := newPrivateHarness(t, httpExecutor)
 	p := h.a.private
@@ -488,8 +519,13 @@ func TestPrivateMemoryLimitAndExpiry(t *testing.T) {
 	p.mu.Lock()
 	p.used += privateMemoryLimit - privateReplyLimit
 	p.mu.Unlock()
-	if _, err := h.a.toolSubmit(sdk.WithCaller(t.Context(), testOwner), h.app, privateArgs("full")); err != errPrivateMemory {
-		t.Fatalf("admitted past the limit: %v", err)
+	data, err := h.a.toolSubmit(sdk.WithCaller(t.Context(), testOwner), h.app, privateArgs("full"))
+	if err != nil || data.(map[string]any)["accepted"] != false || data.(map[string]any)["code"] != "private_memory_full" {
+		t.Fatalf("a full memory must be a clear refusal: %v %v", data, err)
+	}
+	// A key that already has a job is never reported as refused.
+	if again := submitInvoke(t, h.a, h.app, privateArgs("first")); again.ID != job.ID {
+		t.Fatalf("retry of an accepted job: %+v", again)
 	}
 	var jobs int
 	if err := h.app.AppDB().QueryRow(`SELECT COUNT(*) FROM compute_jobs`).Scan(&jobs); err != nil || jobs != 1 {
@@ -506,6 +542,9 @@ func TestPrivateMemoryLimitAndExpiry(t *testing.T) {
 	if p.used != 0 || len(p.jobs) != 0 {
 		t.Fatalf("an expired reply kept its memory: %d", p.used)
 	}
+	// The refused key works once there is room.
+	retry := submitInvoke(t, h.a, h.app, privateArgs("full"))
+	waitStatus(t, h.app, retry.ID, statusOK)
 }
 
 func TestPrivateTextIsRefusedByTheDatabase(t *testing.T) {

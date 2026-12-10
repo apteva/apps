@@ -78,12 +78,12 @@ func verifyRunPodBinding(app *sdk.AppCtx, project string, id int64) error {
 	return errors.New("target requires a bound RunPod connection in the same project")
 }
 
-func (a *App) toolInvoke(callCtx context.Context, app *sdk.AppCtx, owner *sdk.Caller, args map[string]any) (any, error) {
+func (a *App) toolInvoke(callCtx context.Context, app *sdk.AppCtx, owner *sdk.Caller, args map[string]any, private bool) (any, error) {
 	req, key, waitMS, err := parseInvoke(app, args)
 	if err != nil {
 		return nil, err
 	}
-	if args["private"] == true {
+	if private {
 		req.private = a.private
 	}
 	encoded, err := json.Marshal(req)
@@ -133,6 +133,11 @@ func (a *App) toolInvoke(callCtx context.Context, app *sdk.AppCtx, owner *sdk.Ca
 			emitJob(app, "queued", job)
 		}
 		a.mu.Unlock()
+		if errors.Is(err, errPrivateMemory) {
+			// The insert rolled back and no job holds this key, so the caller
+			// can safely go elsewhere.
+			return map[string]any{"accepted": false, "code": "private_memory_full", "message": err.Error()}, nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -154,7 +159,7 @@ func (a *App) toolInvoke(callCtx context.Context, app *sdk.AppCtx, owner *sdk.Ca
 			return nil, err
 		}
 	}
-	return map[string]any{"job_id": job.ID, "status": job.Status, "job": a.private.attach(job)}, nil
+	return map[string]any{"accepted": true, "job_id": job.ID, "status": job.Status, "job": a.private.attach(job)}, nil
 }
 
 func activeJob(status string) bool {
