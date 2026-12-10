@@ -77,6 +77,9 @@ func accountMetricKnown(res accountMetricsResult, name string) bool {
 		// Known only from a complete count; any other state stays unavailable.
 		return res.SupportersState == "available" && res.supporters != nil && res.supporters.Complete
 	}
+	if name == "followers" && res.followersKnown {
+		return true
+	}
 	for _, available := range res.Available {
 		if available == name {
 			return true

@@ -123,3 +123,37 @@ func TestInstagramZeroFollowersIsACount(t *testing.T) {
 		t.Fatalf("0 followers should be a stored count, not a failure: %+v", out)
 	}
 }
+
+// Marking followers as known must not hide the other totals in the report.
+func TestMetaReportKeepsEveryTotal(t *testing.T) {
+	pf := funcPlatform{recordingPlatform: newRecordingPlatform()}
+	pf.answer = func(tool string, input map[string]any) *sdk.ExecuteResult {
+		if tool == "list_pages" {
+			return okJSON(`{"data":[{"id":"p1","followers_count":0,"instagram_business_account":{"id":"ig1","followers_count":0,"media_count":4}}]}`)
+		}
+		metric, _ := input["metric"].(string)
+		return okJSON(`{"data":[{"name":"` + metric + `","period":"day","values":[{"value":40,"end_time":"2026-12-09T08:00:00+0000"}]}]}`)
+	}
+	ctx := newSocialCtx(t, pf)
+	check := func(out accountMetricsResult, want map[string]float64) {
+		t.Helper()
+		decorateAccountReport(&out, 14, "native", "", "x", analyticsQuery{RangeDays: 7})
+		body, err := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range want {
+			if got[name] != value {
+				t.Fatalf("%s: %s = %v, want %v", out.Platform, name, got[name], value)
+			}
+		}
+	}
+	check((&App{}).getFacebookAccountMetrics(ctx, accountMetricsResult{Platform: "facebook"}, 14, "p1", testPageCreds, "day", analyticsQuery{RangeDays: 7}),
+		map[string]float64{"followers": 0, "views": 40, "reach": 40, "engagements": 40})
+	check((&App{}).getInstagramAccountMetrics(ctx, accountMetricsResult{Platform: "instagram"}, 14, "ig1", testPageCreds, "day", analyticsQuery{RangeDays: 7}),
+		map[string]float64{"followers": 0, "reach": 40, "total_videos": 4})
+}
