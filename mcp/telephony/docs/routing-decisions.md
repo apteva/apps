@@ -243,7 +243,9 @@ installation scoping follow the existing call APIs. Streams are bounded and
 coalesced, with five-second heartbeats and a twenty-second lease. Online sessions
 and Telephony permissions are checked on each wake/heartbeat; delegated issuer
 sessions are revalidated by the gateway on lease reconnect. No credentials enter
-stream URLs. Access revocation closes the stream and prompts an authorized list
+stream URLs. `?view=live`, on the call list and on the stream, limits both to calls
+in progress and those that ended in the last ten minutes; without it they cover
+the latest 100 calls. Access revocation closes the stream and prompts an authorized list
 refresh; recreate the watcher after logging in again to restore push.
 
 This reduces scheduling and detection waits; it does not change microphone,

@@ -1203,6 +1203,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
 
   useEffect(() => {
     const watcher = telephony.watchCalls(receiveCalls, {
+      view: "history",
       onFailure: sample => {
         setLoading(false);
         if(sample.operation==="callback"){setStatus("Call UI callback failed; server read succeeded.");return;}
@@ -1893,7 +1894,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
               <div>
                 <div className="mb-2 text-xs font-medium text-text-muted">Directive</div>
                 <div className="max-h-48 overflow-auto rounded border border-border bg-bg-muted/40 p-3 text-sm leading-6 whitespace-pre-wrap">
-                  {selected.directive || "-"}
+                  {(detailCall?.id === selected.id && detailCall.directive) || "-"}
                 </div>
               </div>
 

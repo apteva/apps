@@ -4061,7 +4061,7 @@ func (a *App) handleListCalls(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"calls": a.callsPanelForRequest(r, detail, phoneUserFrom(r) == nil)})
 		return
 	}
-	model, checked, err := a.phoneCallRead(r, project, 100, false)
+	model, checked, err := a.phoneCallRead(r, project, callReadLimit(r), false)
 	if err != nil {
 		http.Error(w, "call state unavailable", http.StatusInternalServerError)
 		return
@@ -4470,7 +4470,7 @@ func callsPanelPublic(rows []callRow, includeDiagnostics ...bool) []map[string]a
 			"id": r.ID, "thread_id": r.ThreadID, "carrier_sid": r.CarrierSID,
 			"carrier_leg_id": r.CarrierLegID, "carrier_session_id": r.CarrierSessionID,
 			"direction": r.Direction, "to_number": r.ToNumber, "from_number": r.FromNumber,
-			"directive": r.Directive, "voice": r.Voice, "status": r.Status,
+			"voice": r.Voice, "status": r.Status,
 			"max_duration_sec": r.MaxDurationSec, "duration_started_at": r.DurationStartedAt, "connected_deadline_at": r.ConnectedDeadlineAt,
 			"carrier_status": r.Status, "media_status": r.MediaStatus,
 			"media_error_message": r.MediaErrorMessage,
@@ -4506,6 +4506,10 @@ func callsPanelPublic(rows []callRow, includeDiagnostics ...bool) []map[string]a
 			"routing_waiting": r.RoutingFlowVersionID != "" && r.RoutingDestinationID == "" && !ringHasBrowser(r.RingOffers),
 			"ring_offers":     r.RingOffers,
 		})
+		// Lists do not load it.
+		if r.Directive != "" {
+			out[len(out)-1]["directive"] = r.Directive
+		}
 	}
 	return out
 }

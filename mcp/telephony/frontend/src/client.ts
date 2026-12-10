@@ -205,7 +205,11 @@ export function isIncomingBrowserCall(call: Pick<Call, "direction" | "status" | 
 export interface WatchCallFailure extends RequestDiagnostic {
   trigger:"poll"|"push";fetchMs:number;operation:"call_list"|"callback";callback?:"onCalls";error:unknown;
 }
+/** live: calls in progress and those that ended in the last few minutes. history: the latest calls, up to 100. */
+export type CallView="live"|"history";
 export interface WatchCallsOptions {
+  /** Which calls the callback receives. Default live; a call log needs history. */
+  view?:CallView;
   intervalMs?:number;
   push?:boolean;
   /** Coalesced, best-effort health snapshots while an incoming browser offer is observed. */
@@ -275,8 +279,12 @@ export class TelephonyClient {
     return `/user${path}${path.includes("?") ? "&" : "?"}auth_provider=${encodeURIComponent(this.options.authProvider)}`;
   }
 
-  async listCalls(signal?: AbortSignal,requestID=`tel-${diagnosticID()}`): Promise<Call[]> {
-    const result = await this.get<{ calls: Call[] }>(this.path("/calls"), { signal,headers:{"X-Request-ID":requestID} });
+  /** The latest calls, up to 100, finished ones included. */
+  listCalls(signal?: AbortSignal,requestID?:string): Promise<Call[]> {return this.readCalls("history",signal,requestID);}
+  /** Calls in progress, and those that ended in the last few minutes. Use this to refresh live screens. */
+  listLiveCalls(signal?: AbortSignal,requestID?:string): Promise<Call[]> {return this.readCalls("live",signal,requestID);}
+  private async readCalls(view:CallView,signal?: AbortSignal,requestID=`tel-${diagnosticID()}`): Promise<Call[]> {
+    const result = await this.get<{ calls: Call[] }>(this.path(view==="live"?"/calls?view=live":"/calls"), { signal,headers:{"X-Request-ID":requestID} });
     if (!Array.isArray(result?.calls) || result.calls.some(c => !c || typeof c.id !== "string" || typeof c.status !== "string" || (c.ring_offers != null && (!Array.isArray(c.ring_offers) || c.ring_offers.some(o=>!o || typeof o.id!=="string" || typeof o.kind!=="string" || typeof o.destination_id!=="string"))))) {
       throw new TelephonyInvalidResponseError(requestID);
     }
@@ -299,7 +307,7 @@ export class TelephonyClient {
   /** Push is a hint to refetch through the same authorized handle. Coalesce
    * bursts, never overlap requests, and retain periodic/reconnect recovery. */
   watchCalls(onCalls:(calls:Call[])=>unknown,options:WatchCallsOptions={}):{close():void;getDiagnostics():Readonly<CallWatchDiagnostics>} {
-    const interval=options.intervalMs??2000,timeout=options.requestTimeoutMs??10000;
+    const interval=options.intervalMs??2000,timeout=options.requestTimeoutMs??10000,view=options.view??"live";
     if(!Number.isFinite(interval)||interval<100)throw Error("Call watch interval must be at least 100 ms");
     if(!Number.isFinite(timeout)||timeout<100||timeout>60000)throw Error("Call request timeout must be 100–60000 ms");
     const controller=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined,stream:{close():void}|undefined;
@@ -333,7 +341,7 @@ export class TelephonyClient {
       let calls:Call[]|undefined;
       // Only the HTTP operation and response validation belong to this catch.
       let rejectRead:(()=>void)|undefined;
-      try{calls=await Promise.race([this.listCalls(read.signal,requestID),new Promise<never>((_,reject)=>{rejectRead=()=>reject(read.signal.reason);read.signal.addEventListener("abort",rejectRead,{once:true});if(read.signal.aborted)rejectRead();})]);}
+      try{calls=await Promise.race([this.readCalls(view,read.signal,requestID),new Promise<never>((_,reject)=>{rejectRead=()=>reject(read.signal.reason);read.signal.addEventListener("abort",rejectRead,{once:true});if(read.signal.aborted)rejectRead();})]);}
       catch(error){
         lastPush=-Infinity;appliedState=undefined;
         if(!controller.signal.aborted){const failure=requestDiagnostic(error,read.signal);failure.clientRequestId??=requestID;failure.requestId??=requestID;update({last_failure:failure,consecutive_list_failures:diagnostic.consecutive_list_failures+1,last_request_id:failure.requestId??requestID});
@@ -358,7 +366,7 @@ export class TelephonyClient {
     update({});void refresh("poll");
     if(!controller.signal.aborted&&options.push!==false&&typeof this.app.subscribe==="function"){
       try{
-        const q=new URLSearchParams({browser_tab_id:this.browserTabId,browser_session_id:this.browserSessionId,request_id:`tel-${diagnosticID()}`});
+        const q=new URLSearchParams({browser_tab_id:this.browserTabId,browser_session_id:this.browserSessionId,request_id:`tel-${diagnosticID()}`,...(view==="live"?{view}:{})});
         stream=this.subscribe<{type?:string;state?:string;request_id?:string;reason?:string}>(this.path(`/calls/events?${q}`),event=>{
           if(controller.signal.aborted)return;
           if(event.type==="stream.open"){update({last_request_id:event.request_id});return;}

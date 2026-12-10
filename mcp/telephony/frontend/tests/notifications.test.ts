@@ -130,3 +130,16 @@ test("returning to an older fingerprint during a read still reconciles",async()=
   release();await until(()=>seen===4);expect(f.peak).toBe(1);
  }finally{watch.close();}
 });
+
+test("watchers read live calls unless they ask for history",async()=>{
+ const views=async(view?:"live"|"history")=>{
+  const f=fixture("company login");let seen=0;const watch=f.client.watchCalls(()=>seen++,{intervalMs:10000,...(view?{view}:{})});
+  try{await until(()=>seen===1&&f.controllers.length===1);}finally{watch.close();}
+  return f.requests.map(r=>[r.url.pathname.endsWith("/calls/events")?"stream":"list",r.url.searchParams.get("view")]).sort();
+ };
+ expect(await views()).toEqual([["list","live"],["stream","live"]]);
+ expect(await views("live")).toEqual([["list","live"],["stream","live"]]);
+ expect(await views("history")).toEqual([["list",null],["stream",null]]);
+ const f=fixture("company login");await f.client.listCalls();await f.client.listLiveCalls();
+ expect(f.requests.map(r=>r.url.searchParams.get("view"))).toEqual([null,"live"]);
+});
