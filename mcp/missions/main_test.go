@@ -640,7 +640,7 @@ func TestSpendIsNotMeasuredWhenTheModelReportsNoCost(t *testing.T) {
 func TestASeparateJudgeCannotSupplyItsOwnEvidence(t *testing.T) {
 	f := newFixture(t)
 	id := f.startMission(nil)
-	if f.p.sentTo(lead, "never report it as an agent") != 1 || f.p.sentTo(judge, "verified yourself") != 1 {
+	if f.p.sentTo(lead, "never report a thread as an agent") != 1 || f.p.sentTo(judge, "verified yourself") != 1 {
 		t.Fatalf("briefs lack the team and judging rules: %+v", f.p.sent)
 	}
 	f.must(judge, "mission_check", map[string]any{"mission_id": id, "check": 1, "evidence": "The lead told me it is done"})

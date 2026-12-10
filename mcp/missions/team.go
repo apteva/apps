@@ -120,7 +120,7 @@ func limitsText(m *Mission) string {
 		parts = append(parts, "finish by "+m.DeadlineAt)
 	}
 	if m.MaxAgents > 0 {
-		parts = append(parts, fmt.Sprintf("at most %d agents on the team", m.MaxAgents))
+		parts = append(parts, fmt.Sprintf("at most %d agents created for the team (you and the judge are not counted)", m.MaxAgents))
 	}
 	if len(parts) == 0 {
 		return "No limits were set."
@@ -139,7 +139,7 @@ func (a *App) brief(m *Mission, checks []Check) string {
 	if len(m.Approvals) > 0 {
 		b.WriteString("\nAsk the operator with mission_report (kind question) and wait before: " + strings.Join(m.Approvals, "; ") + ".")
 	}
-	fmt.Fprintf(&b, "\nA team member is a separate agent created with the platform's agent tools and carrying the label %s; the label is how the team is seen, paused and stopped together, and mission_get lists the team the platform reports. A thread or sub-task inside yourself is your own work: use one freely, but never report it as an agent. If the mission needs agents and you cannot create them, report a blocker.", m.Label)
+	fmt.Fprintf(&b, "\nYou run the mission and the team does the work: split the outcome into its parts and create an agent for each part that is real work of its own, within the team limit. A team member is a separate agent created with the platform's agent tools and carrying the label %s; the label is how the team is seen, paused and stopped together, and mission_get lists the team the platform reports. Give each agent the Missions tools so it can submit its own evidence. Do not do the parts yourself in threads, and never report a thread as an agent. If you cannot create agents, report a blocker at once.", m.Label)
 	b.WriteString(" Coordinate with the tools you have. Report milestones and blockers with mission_report, submit evidence with mission_check, and call mission_finish when every check is at 100.")
 	if m.JudgeAgentID == m.LeadAgentID {
 		b.WriteString(" You also judge the checks: set each check's percent with mission_check and a one-sentence reason.")

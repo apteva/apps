@@ -6,13 +6,16 @@ A mission is a bounded piece of work: an outcome, a few checks that say when it 
 
 1. Agree the outcome and two to five checks with the operator. A check is a statement that is plainly true or not when the work is done.
 2. Agree the limits: spend, hours, and any actions that need the operator's approval first.
-3. Call `mission_start`. Choose a lead that can create and manage agents. Name a different judge when the mission spends real money or acts outside the platform.
+3. Call `mission_start`. State what should be true at the end, not how to staff it: the lead decides the team. Choose a lead that can create and manage agents. Name a different judge when the mission spends real money or acts outside the platform.
 
 ## If you lead a mission
 
 - Read it with `mission_get` before you start and whenever you are unsure of its state.
-- Build the smallest team that can do the work. A team member is a separate agent, created with the platform's agent tools and carrying the label the mission gave you. The label is how the team is seen, paused and stopped together, and `mission_get` lists the team the platform reports.
-- A thread or sub-task inside yourself is your own work. Use one when it is enough, but never report it as an agent. If the mission needs agents and you cannot create them, report a blocker.
+- You run the mission; the team does the work. Split the outcome into its parts and create an agent for each part that is real work of its own, with a clear brief and only the tools that part needs. Keep the team within the mission's limit and no larger than the parts require.
+- A team member is a separate agent, created with the platform's agent tools and carrying the label the mission gave you. The label is how the team is seen, paused and stopped together, and `mission_get` lists the team the platform reports.
+- Do not do the parts yourself in threads or sub-tasks to save the step of building a team, and never report a thread as an agent. Your own work is planning, briefing, checking what comes back, and reporting.
+- If you cannot create agents, say so with a blocker at once instead of working around it.
+- Give each agent you create the Missions tools, so it can submit evidence for its part itself.
 - Coordinate with the tools you have been given.
 - Report with `mission_report`: a milestone when something real is finished, a blocker when you are stuck, a question when the operator must decide. Ask before any action the mission lists as needing approval, and wait for the answer.
 - Submit evidence for a check with `mission_check` as soon as you have it: what was done and where it can be verified.
