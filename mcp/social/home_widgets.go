@@ -287,7 +287,7 @@ func (a *App) handlePerformanceWidget(w http.ResponseWriter, r *http.Request) {
 		acct.Metrics["followers"] = followers
 		points, err := globalCtx.AppDB().Query(`SELECT metric,period,point_time,value FROM social_metric_points
 			WHERE project_id=? AND social_account_id=? AND scope=? AND status='ok' AND dimensions_key=''
-			AND ((period='day' AND metric IN ('views','impressions','page_impressions','likes','comments','shares') AND date(point_time)>=date(?) AND date(point_time)<date(?))
+			AND ((period='day' AND metric IN ('views','impressions','page_impressions','likes','comments','shares','engagements','page_post_engagements') AND date(point_time)>=date(?) AND date(point_time)<date(?))
 			OR id=(SELECT id FROM social_metric_points WHERE project_id=? AND social_account_id=? AND scope=? AND status='ok' AND dimensions_key='' AND metric='_refresh' ORDER BY datetime(point_time) DESC,id DESC LIMIT 1))
 			ORDER BY datetime(created_at) DESC,datetime(point_time) DESC,id DESC`, scope.projectID, acct.ID, pointScope, previous.Format("2006-01-02"), today.Format("2006-01-02"), scope.projectID, acct.ID, pointScope)
 		if err != nil {
@@ -328,14 +328,7 @@ func (a *App) handlePerformanceWidget(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		acct.daily["interactions"] = map[string]int64{}
-		for day, likes := range acct.daily["likes"] {
-			comments, c := acct.daily["comments"][day]
-			shares, s := acct.daily["shares"][day]
-			if c && s {
-				acct.daily["interactions"][day] = likes + comments + shares
-			}
-		}
+		acct.daily["interactions"] = widgetInteractions(acct.daily)
 		for _, name := range widgetMetricNames[1:] {
 			acct.Metrics[name] = summarizeWidgetMetric([]widgetAccount{*acct}, name, start, today, previous)
 		}
@@ -379,12 +372,34 @@ func writePerformanceSummary(w http.ResponseWriter, accounts []widgetAccount, wi
 	writeJSON(w, map[string]any{"accounts": accounts, "metrics": metrics, "days": window.Days, "start_date": start.Format("2006-01-02"), "end_date": today.AddDate(0, 0, -1).Format("2006-01-02"), "updated_at": updated})
 }
 
+// widgetInteractions is each day's likes, comments and shares. A platform that
+// never splits them (Facebook Pages, Pinterest) counts its own engagement
+// total instead. The choice is per account, so its line never mixes the two.
+func widgetInteractions(daily map[string]map[string]int64) map[string]int64 {
+	out := map[string]int64{}
+	for day, likes := range daily["likes"] {
+		comments, c := daily["comments"][day]
+		shares, s := daily["shares"][day]
+		if c && s {
+			out[day] = likes + comments + shares
+		}
+	}
+	if len(out) == 0 {
+		for day, total := range daily["engagements"] {
+			out[day] = total
+		}
+	}
+	return out
+}
+
 func widgetDailyMetric(name string) string {
 	switch name {
 	case "views", "likes", "comments", "shares":
 		return name
 	case "impressions", "page_impressions":
 		return "impressions"
+	case "engagements", "page_post_engagements":
+		return "engagements"
 	default:
 		return ""
 	}
