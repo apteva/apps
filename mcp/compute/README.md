@@ -42,11 +42,13 @@ To move a workload, replace the target's configuration and keep its name and inp
 
 ### Private jobs
 
-Add `"private": true` to an invoke submission to keep its input and result out of Compute's database, events, logs, and dashboard. Compute saves only the status, timing, and routing. Require Compute 0.8.0 or later, because older releases ignore the flag.
+Submit with `"kind": "invoke_private"` to keep a job's input and result out of Compute's database, events, logs, and dashboard. Compute saves only the status, timing, and routing. Compute releases before 0.8.1 reject this kind without saving anything.
+
+Adding `"private": true` to an `invoke` submission does the same, but releases before 0.8.0 ignore the flag and save the text.
 
 - The submitting app reads the result through `compute_submit` or `compute_get` for 10 minutes after the job succeeds. Private jobs also report `result_available`. An `ok` job with `result_available: false` finished, and its result is gone.
 - A restart loses everything in memory. Unsent jobs fail and sent jobs are never resent. A RunPod queue job with a saved ID keeps running. After a restart, a private job's idempotency key is refused.
-- Compute holds up to 64 MiB for private jobs and refuses new ones above that.
+- Compute holds up to 64 MiB for private jobs and refuses new ones above that. The refusal is a normal result, `{"accepted": false, "code": "private_memory_full"}`, and means that this submission created no job. Accepted invoke submissions return `accepted: true`. If an earlier attempt with the same key ended in a network error, that attempt may still arrive.
 - `owner_ref`, `idempotency_key`, and `resource_class` are still saved. Keep private text out of them.
 
 This covers Compute only. Workers and RunPod keep whatever their own configuration keeps, and RunPod queue endpoints hold inputs and results on RunPod's servers. RunPod calls also pass through Apteva Server, which can save up to 500 characters of a failed provider response in its integration usage records.

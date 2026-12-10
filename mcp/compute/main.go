@@ -130,8 +130,15 @@ func (a *App) toolSubmit(callCtx context.Context, app *sdk.AppCtx, args map[stri
 	if err != nil {
 		return nil, err
 	}
-	if strArg(args, "kind") == "invoke" {
-		return a.toolInvoke(callCtx, app, owner, args)
+	switch strArg(args, "kind") {
+	case "invoke":
+		return a.toolInvoke(callCtx, app, owner, args, args["private"] == true)
+	case "invoke_private":
+		// Releases that would save the text reject this kind before saving anything.
+		if private, present := args["private"]; present && private != true {
+			return nil, errors.New("invoke_private jobs are always private")
+		}
+		return a.toolInvoke(callCtx, app, owner, args, true)
 	}
 	if private, present := args["private"]; present && private != false {
 		return nil, errors.New("private is available only for invoke jobs")
