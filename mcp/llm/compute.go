@@ -109,6 +109,7 @@ type computeRequest struct {
 	target, key                        string
 	input                              json.RawMessage
 	cancel                             bool
+	notPrivate                         bool // Compute ignored the private flag
 }
 
 // computeInput holds a prompt in memory until Compute has accepted it.
@@ -124,6 +125,10 @@ type computeJob struct {
 	Status    string          `json:"status"`
 	Result    json.RawMessage `json:"result"`
 	CanCancel bool            `json:"can_cancel"`
+	Private   bool            `json:"private"`
+	// ResultAvailable is set for private jobs, whose replies Compute keeps in
+	// memory for a limited time.
+	ResultAvailable *bool `json:"result_available"`
 }
 
 func (adm *gatewayAdmission) invokeCompute(ctx context.Context, route providerAttempt, input map[string]any) (*chatResult, error) {
@@ -131,6 +136,9 @@ func (adm *gatewayAdmission) invokeCompute(ctx context.Context, route providerAt
 	binding := app.IntegrationFor("compute")
 	if binding == nil || binding.InstallID <= 0 {
 		return nil, providerError(503, "Compute installation is not bound")
+	}
+	if _, saves := adm.app.computeNotPrivate.Load(binding.InstallID); saves {
+		return nil, providerError(503, computeTooOldMsg)
 	}
 	delete(input, "request_id")
 	delete(input, "stream_options")
@@ -185,6 +193,7 @@ func (adm *gatewayAdmission) invokeCompute(ctx context.Context, route providerAt
 		if done || r.jobID != 0 {
 			adm.app.computeInputs.Delete(r.usageID)
 		}
+		adm.app.checkComputePrivacy(app, &r)
 		if done {
 			return result, err
 		}
@@ -231,7 +240,7 @@ func (r *computeRequest) step(ctx context.Context, app *sdk.AppCtx) (*chatResult
 	args := map[string]any{"id": r.jobID}
 	if r.jobID == 0 {
 		tool = "compute_submit"
-		args = map[string]any{"kind": "invoke", "target": r.target, "input": r.input, "idempotency_key": r.key, "wait_ms": 1000, "timeout_s": computeTimeout}
+		args = map[string]any{"kind": "invoke", "target": r.target, "input": r.input, "idempotency_key": r.key, "wait_ms": 1000, "timeout_s": computeTimeout, "private": true}
 	}
 	err := sdk.CallAppResultContext(callCtx, app.PlatformAPI(), "compute", tool, args, &reply)
 	if err != nil {
@@ -246,6 +255,7 @@ func (r *computeRequest) step(ctx context.Context, app *sdk.AppCtx) (*chatResult
 			return nil, false, err
 		}
 		r.jobID = job.ID
+		r.notPrivate = !job.Private
 		r.input = nil
 	}
 	switch job.Status {
@@ -258,6 +268,9 @@ func (r *computeRequest) step(ctx context.Context, app *sdk.AppCtx) (*chatResult
 		}
 		return nil, false, nil
 	case "ok":
+		if job.ResultAvailable != nil && !*job.ResultAvailable {
+			return nil, true, computeFailure(codeUnknown, "Compute finished, but the reply is no longer available")
+		}
 		if len(job.Result) > 256<<10 || validateChatCompletion(job.Result) != nil {
 			return nil, true, computeFailure(codeInvalidResponse, "Compute worker returned an invalid chat completion")
 		}
@@ -299,6 +312,20 @@ func (r *computeRequest) step(ctx context.Context, app *sdk.AppCtx) (*chatResult
 		return nil, true, computeFailure(code, "Compute job "+job.Status)
 	default:
 		return nil, false, errors.New("unrecognized Compute job status")
+	}
+}
+
+const computeTooOldMsg = "Compute 0.8.0 or later is required; upgrade Compute, then restart LLM Gateway"
+
+// checkComputePrivacy stops sending prompts to a Compute installation that
+// ignored the private flag. Only the reply to a submission shows this, so the
+// first prompt has already been saved there. A restart clears the stop.
+func (a *App) checkComputePrivacy(app *sdk.AppCtx, r *computeRequest) {
+	if !r.notPrivate {
+		return
+	}
+	if _, known := a.computeNotPrivate.LoadOrStore(r.installID, true); !known {
+		app.Logger().Error("Compute saves prompts and replies; no more requests will be sent to it. "+computeTooOldMsg, "compute_install_id", r.installID)
 	}
 }
 
@@ -375,6 +402,7 @@ func (a *App) reconcileCompute(ctx context.Context, app *sdk.AppCtx, id int64) e
 	if done || r.jobID != 0 {
 		a.computeInputs.Delete(id)
 	}
+	a.checkComputePrivacy(scoped, &r)
 	if !done {
 		return stepErr
 	}
