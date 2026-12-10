@@ -44,7 +44,7 @@ func (p *modelComputePlatform) CallAppResultContext(_ context.Context, app, tool
 	return json.Unmarshal(raw, out)
 }
 func workerReply(status string) map[string]any {
-	return map[string]any{"job": map[string]any{"id": 91, "status": status, "can_cancel": status == "queued", "result": json.RawMessage(workerCompletion)}}
+	return map[string]any{"job": map[string]any{"id": 91, "status": status, "can_cancel": status == "queued", "private": true, "result": json.RawMessage(workerCompletion)}}
 }
 func newComputeFixture(t *testing.T, platform *modelComputePlatform) *gatewayFixture {
 	t.Helper()
@@ -66,7 +66,7 @@ func newComputeFixture(t *testing.T, platform *modelComputePlatform) *gatewayFix
 func TestComputeModelEntryPoints(t *testing.T) {
 	calls := 0
 	p := &modelComputePlatform{call: func(tool string, args map[string]any) (map[string]any, error) {
-		if tool != "compute_submit" || args["kind"] != "invoke" || args["target"] != "qwen-35b-chat" {
+		if tool != "compute_submit" || args["kind"] != "invoke" || args["private"] != true || args["target"] != "qwen-35b-chat" {
 			t.Fatalf("unexpected call %s %v", tool, args)
 		}
 		var input map[string]any
@@ -248,5 +248,73 @@ func TestComputeDisconnectReconcilesCancellation(t *testing.T) {
 	}
 	if !cancelled || f.lastEvent().Status != "failed" {
 		t.Fatal("cancellation was not reconciled")
+	}
+}
+
+func TestComputeMissingReplyIsUnknown(t *testing.T) {
+	for _, viaGet := range []bool{false, true} {
+		submits := 0
+		p := &modelComputePlatform{call: func(tool string, args map[string]any) (map[string]any, error) {
+			if tool == "compute_submit" {
+				submits++
+				if args["private"] != true {
+					t.Error("submission is not private")
+				}
+				if viaGet {
+					return workerReply("running"), nil
+				}
+			}
+			reply := workerReply("ok")
+			job := reply["job"].(map[string]any)
+			delete(job, "result")
+			job["result_available"] = false
+			return reply, nil
+		}}
+		f := newComputeFixture(t, p)
+		if _, err := dbPublicModelUpsert(f.ctx.AppDB(), "proj-test", map[string]any{"name": "qwen-35b", "routes": []any{map[string]any{"model": "compute/first"}, map[string]any{"model": "compute/second"}}}); err != nil {
+			t.Fatal(err)
+		}
+		w := f.do(http.MethodPost, "/v1/chat/completions", computeChat)
+		ev := f.lastEvent()
+		if w.Code != 502 || submits != 1 || ev.Status != "failed" || ev.ResponseTokens != 0 || !strings.Contains(string(ev.UsageDetails), `"error":"unknown"`) {
+			t.Fatalf("viaGet=%v submits=%d response=%d %s event=%+v", viaGet, submits, w.Code, w.Body, ev)
+		}
+	}
+}
+
+func TestOldComputeGetsNoMorePrompts(t *testing.T) {
+	submits, old := 0, true
+	p := &modelComputePlatform{call: func(tool string, _ map[string]any) (map[string]any, error) {
+		if tool == "compute_submit" {
+			submits++
+		}
+		reply := workerReply("ok")
+		if old {
+			delete(reply["job"].(map[string]any), "private")
+		}
+		return reply, nil
+	}}
+	f := newComputeFixture(t, p)
+	if w := f.do(http.MethodPost, "/v1/chat/completions", computeChat); w.Code != 200 {
+		t.Fatalf("first request: %d %s", w.Code, w.Body)
+	}
+	for range 2 {
+		w := f.do(http.MethodPost, "/v1/chat/completions", computeChat)
+		if w.Code == 200 || submits != 1 || f.lastEvent().Status != "failed" {
+			t.Fatalf("submits=%d response=%d %s", submits, w.Code, w.Body)
+		}
+	}
+	old = false
+	f.app = &App{}
+	if err := f.app.OnMount(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if w := f.do(http.MethodPost, "/v1/chat/completions", computeChat); w.Code != 200 {
+			t.Fatalf("after restart: %d %s", w.Code, w.Body)
+		}
+	}
+	if submits != 3 {
+		t.Fatalf("submits=%d", submits)
 	}
 }

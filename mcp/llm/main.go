@@ -29,7 +29,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: llm
 display_name: LLM Gateway
-version: 0.9.0
+version: 0.9.1
 min_apteva_version: "0.100.13"
 description: Generic OpenAI-compatible text, image, audio, and embedding access with streaming, per-minute limits, admission hooks, and provider-cost metering for Apteva-hosted apps and agents.
 author: Apteva
@@ -52,7 +52,7 @@ requires:
       compatible_app_names: [compute]
       required: false
       label: Compute model workers
-      hint: Bind Compute to deploy and serve text model workers. Managed deployments require Compute 0.7.1 or later.
+      hint: Bind Compute to deploy and serve text model workers. Requires Compute 0.8.0 or later.
     - role: anthropic_provider
       kind: integration
       compatible_slugs: [anthropic-api]
@@ -166,7 +166,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: llm/v0.9.0
+    ref: llm/v0.9.1
     entry: mcp/llm
   port: 8080
   health_check: /health
@@ -205,14 +205,15 @@ const (
 	imageTokenEstimate   = 1024
 )
 
-const appVersion = "0.9.0"
+const appVersion = "0.9.1"
 
 type App struct {
-	computeActive sync.Map
-	computeRates  sync.Map
-	computeInputs sync.Map // usage id -> computeInput, until Compute has the job
-	httpClient    *http.Client
-	limiter       *rateLimiter
+	computeActive     sync.Map
+	computeRates      sync.Map
+	computeNotPrivate sync.Map // Compute install id -> true when it saves prompts
+	computeInputs     sync.Map // usage id -> computeInput, until Compute has the job
+	httpClient        *http.Client
+	limiter           *rateLimiter
 }
 
 var globalCtx *sdk.AppCtx

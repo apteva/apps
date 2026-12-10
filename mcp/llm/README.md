@@ -2,7 +2,7 @@
 
 ## Deploy a text worker from LLM Gateway
 
-Bind Compute 0.7.1 or later under **Compute model workers**. In the project's Compute managed target policy, authorize the `llm` app, the integration connection, the worker image, GPU pool and serving operation. For direct RunPod chat, use a digest-pinned image that starts its own chat server and an approved `chat_completion` operation. Compute owns the RunPod credentials.
+Bind Compute 0.8.0 or later under **Compute model workers**. In the project's Compute managed target policy, authorize the `llm` app, the integration connection, the worker image, GPU pool and serving operation. For direct RunPod chat, use a digest-pinned image that starts its own chat server and an approved `chat_completion` operation. Compute owns the RunPod credentials.
 
 In **Deployments**, enter the target name and its Compute specification, then select **Apply deployment**. LLM gives the target to Compute with `allowed_apps: ["llm"]` and `zero_idle_cost: true`. Compute validates the project policy and worker settings. Include approved artifacts and non-secret settings in the spec if the image needs them. Status polling reads Compute's management state and leaves a dormant worker asleep.
 
@@ -43,6 +43,8 @@ For an HTTP or Instances target serving llama.cpp, set Compute's worker path to 
 ## What is stored
 
 Prompts, replies and provider error text are never written to the database, events or logs. A failed request records an error code and, when the provider sent one, its HTTP status. The codes are `provider_error`, `rate_limited`, `timeout`, `cancelled`, `auth_failed`, `invalid_request`, `invalid_response`, `unavailable` and `unknown`. Callers still receive the original error, except through a public model name.
+
+Every Compute job is sent as private, so Compute keeps its prompt and reply in memory only. This needs Compute 0.8.0 or later: upgrade Compute before LLM Gateway. If an older Compute accepts a job, the gateway stops sending it prompts until the gateway restarts, but that first job has already been saved. If Compute no longer holds the reply of a finished job, the request fails with `unknown`.
 
 A prompt for a Compute worker stays in memory until Compute accepts the job. If the gateway restarts first, the request fails after two minutes instead of being sent again. Compute may still run the job.
 
