@@ -58,8 +58,9 @@ type Mission struct {
 	UpdatedAt      string `json:"updated_at"`
 	FinishedAt     string `json:"finished_at,omitempty"`
 
-	Label   string `json:"label"`
-	Percent int    `json:"percent"`
+	Label   string  `json:"label"`
+	Percent int     `json:"percent"`
+	Budget  *Budget `json:"budget,omitempty"`
 }
 
 type Check struct {
@@ -107,6 +108,7 @@ type CreateInput struct {
 	JudgeAgentID   int64
 	CreatedByAgent int64
 	BudgetUSD      float64
+	Budget         BudgetInput
 	Hours          float64
 	MaxAgents      int
 	Approvals      []string
@@ -169,6 +171,9 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 	if in.BudgetUSD < 0 || in.Hours < 0 || in.MaxAgents < 0 {
 		return nil, false, errors.New("limits cannot be negative")
 	}
+	if err := in.Budget.clean(); err != nil {
+		return nil, false, err
+	}
 	if in.StallMinutes <= 0 {
 		in.StallMinutes = defaultStallMins
 	}
@@ -216,6 +221,9 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
+	if err := s.saveBudget(id, in.Budget); err != nil {
+		return nil, false, err
+	}
 	mission, err := s.Get(in.ProjectID, id)
 	return mission, true, err
 }
@@ -250,7 +258,10 @@ func (s *store) Get(projectID string, id int64) (*Mission, error) {
 	if err != nil {
 		return nil, err
 	}
-	mission.Percent, err = s.percent(id)
+	if mission.Percent, err = s.percent(id); err != nil {
+		return nil, err
+	}
+	mission.Budget, err = s.budget(mission, time.Now())
 	return mission, err
 }
 
@@ -286,6 +297,9 @@ func (s *store) List(projectID string, statuses []string, limit int) ([]*Mission
 	}
 	for _, mission := range out {
 		if mission.Percent, err = s.percent(mission.ID); err != nil {
+			return nil, err
+		}
+		if mission.Budget, err = s.budget(mission, time.Now()); err != nil {
 			return nil, err
 		}
 	}

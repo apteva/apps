@@ -409,7 +409,7 @@ func TestQuestionWaitsForTheOperator(t *testing.T) {
 
 func TestWatchHoldsTheMissionAtItsBudget(t *testing.T) {
 	f := newFixture(t)
-	id := f.startMission(map[string]any{"budget_usd": 1})
+	id := f.startMission(map[string]any{"budget_usd": 1, "hard_stop": true})
 	f.addWorker(id)
 	now := time.Now().UTC()
 	f.p.spend(lead, 0.30, now.Add(10*time.Second))
@@ -620,7 +620,7 @@ func TestSpendIsNotMeasuredWhenTheModelReportsNoCost(t *testing.T) {
 	events, _ := f.app.store.Events(id, 0)
 	notices := 0
 	for _, event := range events {
-		if event.Kind == "notice" && strings.Contains(event.Body, "budget cannot be enforced") {
+		if event.Kind == "notice" && strings.Contains(event.Body, "set a token budget") {
 			notices++
 		}
 	}
@@ -656,4 +656,151 @@ func TestASeparateJudgeCannotSupplyItsOwnEvidence(t *testing.T) {
 	out := f.must(helper, "mission_start", map[string]any{"outcome": "Solo", "lead_agent_id": lead, "checks": []any{map[string]any{"statement": "Done"}}})
 	solo := int64(out["mission"].(map[string]any)["id"].(float64))
 	f.must(lead, "mission_check", map[string]any{"mission_id": solo, "check": 1, "evidence": "Did it", "percent": 100, "reason": "Verified"})
+}
+
+func (p *platform) use(agentID int64, in, cached, out int, at time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	data, _ := json.Marshal(map[string]any{"model": "plan", "tokens_in": in, "tokens_cached": cached, "tokens_out": out})
+	p.costs = append(p.costs, sdk.TelemetryStreamEvent{AgentID: agentID, Type: "llm.done", Time: at, Data: data})
+}
+
+func TestTokenBudgetKeepsTheTeamAwareWithoutStopping(t *testing.T) {
+	f := newFixture(t)
+	id := f.startMission(map[string]any{"budget_tokens": 1000})
+	if f.p.sentTo(lead, "1000 tokens in total") != 1 || f.p.sentTo(lead, "Nothing stops the mission at the budget") != 1 {
+		t.Fatalf("the lead was not given the budget: %+v", f.p.sent)
+	}
+	f.addWorker(id)
+	start := time.Now().UTC()
+	pass := func(after time.Duration) *Mission {
+		t.Helper()
+		if err := f.app.watchOne(context.Background(), f.ctx, f.mission(id), start.Add(after)); err != nil {
+			t.Fatal(err)
+		}
+		return f.mission(id)
+	}
+	// 300 in, of which 100 cached, plus 100 out: 300 tokens count.
+	f.p.use(lead, 300, 100, 100, start.Add(10*time.Second))
+	m := pass(time.Minute)
+	if m.Budget.TokensUsed != 300 || m.Budget.TokensCached != 100 || m.Budget.UsedPercent != 30 || m.Budget.Over {
+		t.Fatalf("after the first calls: %+v", m.Budget)
+	}
+	if f.p.sentTo(lead, "of the budget is used") != 0 {
+		t.Fatal("told about the budget too early")
+	}
+	// Every reply carries the budget line, with the caller's own use.
+	out := f.must(lead, "mission_report", map[string]any{"mission_id": id, "kind": "milestone", "text": "Plan made"})
+	line, _ := out["budget"].(string)
+	if !strings.Contains(line, "300 of 1000 tokens used (30%)") || !strings.Contains(line, "You have used 300 tokens") {
+		t.Fatalf("budget line = %q", line)
+	}
+	f.p.use(worker, 250, 0, 50, start.Add(70*time.Second))
+	pass(2 * time.Minute)
+	pass(3 * time.Minute)
+	if f.p.sentTo(lead, "60% of the budget is used") != 1 {
+		t.Fatalf("half-way message: %+v", f.p.sent)
+	}
+	f.p.use(worker, 500, 0, 100, start.Add(190*time.Second))
+	m = pass(4 * time.Minute)
+	pass(5 * time.Minute)
+	// 1200 of 1000: over, told once, and still running.
+	if m.Status != statusRunning || !m.Budget.Over || m.Budget.UsedPercent != 120 {
+		t.Fatalf("over budget: %s %+v", m.Status, m.Budget)
+	}
+	if f.p.sentTo(lead, "the budget is used up") != 1 || f.p.sentTo(lead, "It keeps running") != 1 {
+		t.Fatalf("over-budget message: %+v", f.p.sent)
+	}
+	got := f.must(lead, "mission_get", map[string]any{"mission_id": id})
+	for _, row := range got["team"].([]any) {
+		member := row.(map[string]any)
+		if member["id"] == float64(worker) && member["tokens"] != float64(900) {
+			t.Fatalf("worker usage = %v", member["tokens"])
+		}
+	}
+	if !strings.Contains(got["budget"].(map[string]any)["line"].(string), "over its budget") {
+		t.Fatalf("budget block: %v", got["budget"])
+	}
+	// Raising the budget brings the mission back under it, and the marks
+	// are told about again when the new budget reaches them.
+	raised := int64(2000)
+	if err := f.app.control(f.ctx, f.mission(id), "limits", controlBody{BudgetTokens: &raised}); err != nil {
+		t.Fatal(err)
+	}
+	if m = f.mission(id); m.Budget.Over || m.Budget.UsedPercent != 60 {
+		t.Fatalf("after raising: %+v", m.Budget)
+	}
+	f.p.use(worker, 500, 0, 0, start.Add(310*time.Second))
+	pass(6 * time.Minute)
+	if f.p.sentTo(lead, "85% of the budget is used") != 1 {
+		t.Fatalf("no message at four fifths of the raised budget: %+v", f.p.sent)
+	}
+}
+
+func TestHardStopHoldsATokenBudget(t *testing.T) {
+	f := newFixture(t)
+	id := f.startMission(map[string]any{"budget_tokens": 100, "hard_stop": true})
+	start := time.Now().UTC()
+	f.p.use(lead, 150, 0, 0, start.Add(5*time.Second))
+	if err := f.app.watchOne(context.Background(), f.ctx, f.mission(id), start.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if m := f.mission(id); m.Status != statusWaiting || m.WaitingReason != "budget" {
+		t.Fatalf("hard stop: %+v", m)
+	}
+	if err := f.app.control(f.ctx, f.mission(id), "resume", controlBody{}); err == nil {
+		t.Fatal("resumed over a hard budget")
+	}
+}
+
+func TestPaceRemindsOncePerWindowAndNeverStops(t *testing.T) {
+	f := newFixture(t)
+	id := f.startMission(map[string]any{"pace_amount": 500, "pace_window": "hour"})
+	if f.p.sentTo(lead, "about 500 tokens per hour") != 1 {
+		t.Fatalf("pace not in the start message: %+v", f.p.sent)
+	}
+	// Start at the top of an hour so the windows are known.
+	hour := time.Now().UTC().Truncate(time.Hour).Add(time.Hour)
+	if _, err := f.app.store.db.Exec(`UPDATE missions SET spend_scanned_at=?,last_activity_at=?,created_at=? WHERE id=?`,
+		hour.Format(time.RFC3339), hour.Format(time.RFC3339), hour.Format(time.RFC3339), id); err != nil {
+		t.Fatal(err)
+	}
+	pass := func(at time.Time) *Mission {
+		t.Helper()
+		if err := f.app.watchOne(context.Background(), f.ctx, f.mission(id), at); err != nil {
+			t.Fatal(err)
+		}
+		return f.mission(id)
+	}
+	f.p.use(lead, 300, 0, 0, hour.Add(2*time.Minute))
+	pass(hour.Add(3 * time.Minute))
+	if f.p.sentTo(lead, "the pace for this hour is used up") != 0 {
+		t.Fatal("reminded under the pace")
+	}
+	f.p.use(lead, 300, 0, 0, hour.Add(4*time.Minute))
+	m := pass(hour.Add(5 * time.Minute))
+	pass(hour.Add(6 * time.Minute))
+	if f.p.sentTo(lead, "the pace for this hour is used up") != 1 || m.Status != statusRunning {
+		t.Fatalf("pace reminder: status %s, %+v", m.Status, f.p.sent)
+	}
+	// The next hour starts empty, and is reminded about separately.
+	next := hour.Add(time.Hour)
+	if b, _ := f.app.store.budget(f.mission(id), next.Add(time.Minute)); b.PaceOver || b.PaceUsed != 0 {
+		t.Fatalf("new window: %+v", b)
+	}
+	f.p.use(lead, 700, 0, 0, next.Add(2*time.Minute))
+	pass(next.Add(3 * time.Minute))
+	if f.p.sentTo(lead, "the pace for this hour is used up") != 2 {
+		t.Fatalf("reminders = %d, want 2", f.p.sentTo(lead, "the pace for this hour is used up"))
+	}
+	for name, args := range map[string]map[string]any{
+		"unit":   {"pace_amount": 1, "pace_unit": "credits"},
+		"window": {"pace_amount": 1, "pace_window": "week"},
+		"tokens": {"budget_tokens": -5},
+	} {
+		args["outcome"], args["lead_agent_id"], args["checks"] = "x", lead, []any{map[string]any{"statement": "x"}}
+		if _, err := f.call(helper, "mission_start", args); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
 }

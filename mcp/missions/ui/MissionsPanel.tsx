@@ -27,8 +27,30 @@ interface Mission {
   report?: string;
   label: string;
   percent: number;
+  budget?: Budget;
   created_at: string;
   finished_at?: string;
+}
+
+interface Budget {
+  budget_tokens: number;
+  tokens_used: number;
+  tokens_cached: number;
+  budget_usd: number;
+  spent_usd: number;
+  spend_known: boolean;
+  used_percent: number;
+  measured: boolean;
+  over: boolean;
+  hard_stop: boolean;
+  pace_amount: number;
+  pace_unit?: string;
+  pace_window?: string;
+  pace_used: number;
+  pace_over: boolean;
+  projected_tokens?: number;
+  projected_usd?: number;
+  line: string;
 }
 
 interface Evidence {
@@ -58,6 +80,8 @@ interface Member {
   created_by?: number;
   paused?: boolean;
   missing?: boolean;
+  tokens?: number;
+  cost_usd?: number;
 }
 
 interface MissionEvent {
@@ -140,6 +164,16 @@ function money(value: number): string {
   return `$${value.toFixed(2)}`;
 }
 
+function tokens(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (value >= 10_000) return `${Math.floor(value / 1000)}k`;
+  return String(Math.round(value));
+}
+
+function paceAmount(budget: Budget, value: number): string {
+  return budget.pace_unit === "usd" ? money(value) : `${tokens(value)} tokens`;
+}
+
 function when(value?: string): string {
   if (!value) return "";
   const date = new Date(value);
@@ -164,8 +198,33 @@ function StatusPill({ status }: { status: string }) {
 }
 
 function budgetPercent(mission: Mission): number | null {
+  if (mission.budget?.measured) return mission.budget.used_percent;
   if (!mission.spend_known || mission.budget_usd <= 0) return null;
   return Math.round((mission.spent_usd / mission.budget_usd) * 100);
+}
+
+// BudgetBar shows how much of the budget is used, with a mark for how far
+// the mission is done: spend ahead of the mark is spend ahead of progress.
+function BudgetBar({ used, done }: { used: number; done: number }) {
+  const width = Math.max(0, Math.min(100, used));
+  return (
+    <div className="relative h-2 w-full rounded bg-bg-input">
+      <div className={`h-full rounded ${used >= 100 ? "bg-warn" : "bg-accent"}`} style={{ width: `${width}%` }} />
+      <div className="absolute -top-1 h-4 w-0.5 bg-green" style={{ left: `${Math.max(0, Math.min(100, done))}%` }} title="Percent done" />
+    </div>
+  );
+}
+
+function UsageLine({ mission }: { mission: Mission }) {
+  const budget = mission.budget;
+  if (!budget) return <SpendLine mission={mission} />;
+  const parts: string[] = [];
+  if (budget.budget_tokens > 0) parts.push(`${tokens(budget.tokens_used)} of ${tokens(budget.budget_tokens)} tokens`);
+  else if (budget.tokens_used > 0) parts.push(`${tokens(budget.tokens_used)} tokens`);
+  if (budget.spend_known && budget.budget_usd > 0) parts.push(`${money(budget.spent_usd)} of ${money(budget.budget_usd)}`);
+  else if (budget.spend_known && budget.spent_usd > 0) parts.push(money(budget.spent_usd));
+  if (parts.length === 0) return <span className="text-text-dim">No usage recorded yet</span>;
+  return <span>{parts.join(", ")}</span>;
 }
 
 function SpendLine({ mission }: { mission: Mission }) {
@@ -207,10 +266,10 @@ function MissionRow({ mission, onOpen }: { mission: Mission; onOpen: () => void 
         </div>
         <div>
           <div className="mb-1 flex justify-between text-xs text-text-muted">
-            <span>Budget used</span>
-            <span>{used === null ? (mission.spend_known ? money(mission.spent_usd) : mission.spend_unpriced ? "not measured" : "n/a") : `${used}%`}</span>
+            <span>{mission.budget?.over ? "Over budget" : "Budget used"}</span>
+            <span>{used === null ? (mission.budget && mission.budget.tokens_used > 0 ? `${tokens(mission.budget.tokens_used)} tokens` : "no budget") : `${used}%`}</span>
           </div>
-          <Bar value={used === null ? 0 : used} tone={used !== null && used >= 100 ? "bg-error" : "bg-accent"} />
+          <BudgetBar used={used === null ? 0 : used} done={mission.percent} />
         </div>
       </div>
     </button>
@@ -224,6 +283,11 @@ function NewMission({ props, onCreated, onCancel }: { props: HostProps; onCreate
   const [lead, setLead] = useState(0);
   const [judge, setJudge] = useState(0);
   const [budget, setBudget] = useState("");
+  const [budgetTokens, setBudgetTokens] = useState("");
+  const [paceAmount, setPaceAmount] = useState("");
+  const [paceUnit, setPaceUnit] = useState("tokens");
+  const [paceWindow, setPaceWindow] = useState("hour");
+  const [hardStop, setHardStop] = useState(false);
   const [hours, setHours] = useState("");
   const [maxAgents, setMaxAgents] = useState("");
   const [approvals, setApprovals] = useState("");
@@ -247,6 +311,11 @@ function NewMission({ props, onCreated, onCancel }: { props: HostProps; onCreate
         lead_agent_id: lead,
         judge_agent_id: judge || lead,
         budget_usd: Number(budget) || 0,
+        budget_tokens: Math.round((Number(budgetTokens) || 0) * 1_000_000),
+        pace_amount: paceUnit === "tokens" ? Math.round((Number(paceAmount) || 0) * 1_000_000) : Number(paceAmount) || 0,
+        pace_unit: paceUnit,
+        pace_window: paceWindow,
+        hard_stop: hardStop,
         hours: Number(hours) || 0,
         max_agents: Number(maxAgents) || 0,
         approvals: approvals.split("\n").map((line) => line.trim()).filter(Boolean),
@@ -315,11 +384,40 @@ function NewMission({ props, onCreated, onCancel }: { props: HostProps; onCreate
           <p className="mt-1 text-xs text-text-dim">Only the judge's percentages count.</p>
         </div>
       </div>
-      <div className="grid grid-cols-3 gap-4">
-        <div>
-          <label className={label}>Budget (USD)</label>
-          <input className={field} inputMode="decimal" value={budget} onChange={(event) => setBudget(event.target.value)} placeholder="No limit" />
+      <div>
+        <div className="grid grid-cols-3 gap-4">
+          <div>
+            <label className={label}>Budget (million tokens)</label>
+            <input className={field} inputMode="decimal" value={budgetTokens} onChange={(event) => setBudgetTokens(event.target.value)} placeholder="None" />
+          </div>
+          <div>
+            <label className={label}>Budget (USD)</label>
+            <input className={field} inputMode="decimal" value={budget} onChange={(event) => setBudget(event.target.value)} placeholder="None" />
+          </div>
+          <div>
+            <label className={label}>Pace</label>
+            <div className="flex gap-1">
+              <input className={field} inputMode="decimal" value={paceAmount} onChange={(event) => setPaceAmount(event.target.value)} placeholder="None" />
+              <select className={field} value={paceUnit} onChange={(event) => setPaceUnit(event.target.value)}>
+                <option value="tokens">M tokens</option>
+                <option value="usd">USD</option>
+              </select>
+              <select className={field} value={paceWindow} onChange={(event) => setPaceWindow(event.target.value)}>
+                <option value="hour">per hour</option>
+                <option value="day">per day</option>
+              </select>
+            </div>
+          </div>
         </div>
+        <p className="mt-1 text-xs text-text-dim">
+          The team is told the budget and where it stands, and manages it. Tokens are counted on every model; dollars only where the model reports a cost.
+        </p>
+        <label className="mt-2 flex items-center gap-2 text-sm text-text">
+          <input type="checkbox" checked={hardStop} onChange={(event) => setHardStop(event.target.checked)} />
+          Stop the mission when the total budget is used up
+        </label>
+      </div>
+      <div className="grid grid-cols-2 gap-4">
         <div>
           <label className={label}>Time limit (hours)</label>
           <input className={field} inputMode="decimal" value={hours} onChange={(event) => setHours(event.target.value)} placeholder="No limit" />
@@ -361,6 +459,7 @@ function TeamTree({ team }: { team: Member[] }) {
       <div key={member.id} className="flex items-center gap-2 py-1.5 text-sm" style={{ paddingLeft: depth * 20 }}>
         <span className={`h-2 w-2 shrink-0 rounded-full ${state === "running" ? "bg-green" : "bg-text-dim"}`} />
         <span className="min-w-0 flex-1 truncate text-text">{member.name}</span>
+        <span className="w-24 text-right text-xs text-text-dim">{member.tokens ? `${tokens(member.tokens)} tokens` : ""}</span>
         <span className="text-xs text-text-dim">{member.role}</span>
         <span className="w-20 text-right text-xs text-text-muted">{state}</span>
       </div>,
@@ -428,6 +527,20 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
     }
   };
 
+  const inTokens = (bundle?.mission.budget?.budget_tokens || 0) > 0;
+  const raiseBudget = (
+    <>
+      <input className="w-40 rounded border border-border bg-bg-input px-3 py-1.5 text-sm text-text" inputMode="decimal" value={budget} onChange={(event) => setBudget(event.target.value)} placeholder={inTokens ? "New budget (M tokens)" : "New budget (USD)"} />
+      <button
+        type="button"
+        disabled={busy || !(Number(budget) > 0)}
+        className="rounded border border-border px-3 py-1.5 text-xs text-text hover:bg-bg-hover disabled:opacity-50"
+        onClick={() => act("limits", inTokens ? { budget_tokens: Math.round(Number(budget) * 1_000_000) } : { budget_usd: Number(budget) }).then(() => setBudget(""))}
+      >
+        Set budget
+      </button>
+    </>
+  );
   if (!bundle) {
     return <div className="p-6 text-sm text-text-dim">{error || "Loading mission"}</div>;
   }
@@ -469,14 +582,7 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
             </div>
           ) : (
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              {mission.waiting_reason === "budget" && (
-                <>
-                  <input className="w-32 rounded border border-border bg-bg-input px-3 py-1.5 text-sm text-text" inputMode="decimal" value={budget} onChange={(event) => setBudget(event.target.value)} placeholder="New budget" />
-                  <button type="button" disabled={busy || !(Number(budget) > 0)} className={button} onClick={() => act("limits", { budget_usd: Number(budget) }).then(() => setBudget(""))}>
-                    Set budget
-                  </button>
-                </>
-              )}
+              {mission.waiting_reason === "budget" && raiseBudget}
               {mission.waiting_reason === "deadline" && (
                 <button type="button" disabled={busy} className={button} onClick={() => act("limits", { add_hours: 2 })}>
                   Add 2 hours
@@ -501,12 +607,22 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
           </div>
           <div>
             <div className="mb-1 flex items-baseline justify-between">
-              <span className="text-xs text-text-muted">Spend</span>
+              <span className="text-xs text-text-muted">{mission.budget?.over ? "Over budget" : "Budget"}</span>
               <span className="text-sm text-text">
-                <SpendLine mission={mission} />
+                <UsageLine mission={mission} />
               </span>
             </div>
-            <Bar value={budgetPercent(mission) ?? 0} tone={(budgetPercent(mission) ?? 0) >= 100 ? "bg-error" : "bg-accent"} />
+            <BudgetBar used={budgetPercent(mission) ?? 0} done={mission.percent} />
+            {mission.budget && mission.budget.pace_amount > 0 && (
+              <div className={`mt-1 text-xs ${mission.budget.pace_over ? "text-warn" : "text-text-dim"}`}>
+                {mission.budget.pace_window === "day" ? "Today" : "This hour"}: {paceAmount(mission.budget, mission.budget.pace_used)} of {paceAmount(mission.budget, mission.budget.pace_amount)}
+              </div>
+            )}
+            {mission.budget && (mission.budget.projected_tokens || 0) > 0 && isOpen && (
+              <div className="mt-1 text-xs text-text-dim">
+                At this rate: about {tokens(mission.budget.projected_tokens || 0)} tokens{mission.budget.projected_usd ? `, ${money(mission.budget.projected_usd)}` : ""} by the end
+              </div>
+            )}
           </div>
         </div>
         <div className="mt-4">
@@ -530,6 +646,7 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
                 Resume
               </button>
             )}
+            {mission.budget?.over && mission.status !== "waiting" && raiseBudget}
             <button type="button" disabled={busy} className={button} onClick={() => window.confirm("Stop this mission? The team will be asked to stop.") && act("stop")}>
               Stop
             </button>

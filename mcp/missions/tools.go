@@ -34,7 +34,12 @@ func (a *App) tools() []sdk.Tool {
 						"statement": map[string]any{"type": "string"},
 						"weight":    map[string]any{"type": "number", "description": "Share of the mission this check stands for. Default 1."},
 					})},
-				"budget_usd":      map[string]any{"type": "number", "description": "Spend limit for the whole team. 0 or omitted means none."},
+				"budget_usd":      map[string]any{"type": "number", "description": "Budget in dollars for the whole team. Only measured on models that report a cost. 0 or omitted means none."},
+				"budget_tokens":   map[string]any{"type": "integer", "description": "Budget in tokens for the whole team (input plus output; cached input is not counted). Works on every model, including subscriptions. 0 or omitted means none."},
+				"pace_amount":     map[string]any{"type": "number", "description": "How much the team should use per pace window at most, to run at a moderate pace. 0 or omitted means no pace."},
+				"pace_unit":       map[string]any{"type": "string", "enum": []string{"tokens", "usd"}, "description": "Default tokens."},
+				"pace_window":     map[string]any{"type": "string", "enum": []string{"hour", "day"}, "description": "Default hour."},
+				"hard_stop":       map[string]any{"type": "boolean", "description": "Stop the mission and wait for the operator when the total budget is used up. Default false: the budget is a target the team manages, and the mission keeps running."},
 				"hours":           map[string]any{"type": "number", "description": "Time limit from now. 0 or omitted means none."},
 				"max_agents":      map[string]any{"type": "integer", "description": "Largest team the lead may build. 0 or omitted means no limit from the mission."},
 				"approvals":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Actions the team must ask the operator about first."},
@@ -169,6 +174,12 @@ func (a *App) toolStart(ctx context.Context, app *sdk.AppCtx, args map[string]an
 		_ = decode(raw, &in.Approvals)
 	}
 	in.BudgetUSD, _ = num(args, "budget_usd")
+	if value, ok := num(args, "budget_tokens"); ok {
+		in.Budget.BudgetTokens = int64(value)
+	}
+	in.Budget.PaceAmount, _ = num(args, "pace_amount")
+	in.Budget.PaceUnit, in.Budget.PaceWindow = str(args, "pace_unit"), str(args, "pace_window")
+	in.Budget.HardStop, _ = args["hard_stop"].(bool)
 	in.Hours, _ = num(args, "hours")
 	if value, ok := num(args, "max_agents"); ok {
 		in.MaxAgents = int(value)
@@ -191,7 +202,7 @@ func (a *App) toolStart(ctx context.Context, app *sdk.AppCtx, args map[string]an
 	if mission.LeadAgentID == agentID {
 		next = fmt.Sprintf("You lead this mission. Label every agent you create for it with %s.", mission.Label)
 	}
-	return map[string]any{"mission": mission, "created": created, "next": next}, nil
+	return map[string]any{"mission": mission, "created": created, "next": next, "budget": mission.Budget.Line}, nil
 }
 
 func (a *App) toolGet(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
@@ -211,7 +222,7 @@ func (a *App) toolReport(ctx context.Context, app *sdk.AppCtx, args map[string]a
 	if err := a.report(app, m, agentID, kind, str(args, "text")); err != nil {
 		return nil, err
 	}
-	out := map[string]any{"mission_id": m.ID, "recorded": kind}
+	out := map[string]any{"mission_id": m.ID, "recorded": kind, "budget": a.budgetLine(m, agentID)}
 	if kind == "question" {
 		out["next"] = "The mission is waiting for the operator. The answer arrives as an event; do not act on the question until then."
 	}
@@ -257,7 +268,7 @@ func (a *App) toolCheck(ctx context.Context, app *sdk.AppCtx, args map[string]an
 		return nil, err
 	}
 	check, _ = a.store.FindCheck(m.ID, check.Position)
-	out := map[string]any{"mission_id": m.ID, "mission_percent": fresh.Percent, "check": check}
+	out := map[string]any{"mission_id": m.ID, "mission_percent": fresh.Percent, "check": check, "budget": a.budgetLine(fresh, agentID)}
 	if fresh.Percent == 100 {
 		out["next"] = "Every check is at 100. The lead can call mission_finish."
 	}
@@ -275,7 +286,22 @@ func (a *App) toolFinish(ctx context.Context, app *sdk.AppCtx, args map[string]a
 	if err := a.finish(app, m, agentID, str(args, "summary")); err != nil {
 		return nil, err
 	}
-	return map[string]any{"mission_id": m.ID, "status": statusDone}, nil
+	return map[string]any{"mission_id": m.ID, "status": statusDone, "budget": a.budgetLine(m, agentID)}, nil
+}
+
+// budgetLine is the sentence every reply carries, with the caller's own use.
+func (a *App) budgetLine(m *Mission, agentID int64) string {
+	fresh, err := a.store.Get(m.ProjectID, m.ID)
+	if err != nil || fresh.Budget == nil {
+		return ""
+	}
+	line := fresh.Budget.Line
+	if usage, err := a.store.usageByAgent(m.ID); err == nil {
+		if mine, ok := usage[agentID]; ok && mine.Tokens > 0 {
+			line += " You have used " + count(mine.Tokens) + " tokens of it."
+		}
+	}
+	return line
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {

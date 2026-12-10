@@ -16,7 +16,9 @@ type Bundle struct {
 	Mission *Mission `json:"mission"`
 	Checks  []Check  `json:"checks"`
 	Team    []Member `json:"team"`
-	Events  []Event  `json:"events"`
+	// Budget is where the mission stands against its targets.
+	Budget *Budget `json:"budget,omitempty"`
+	Events []Event `json:"events"`
 	// TeamError is set when the platform could not list the agents.
 	TeamError string `json:"team_error,omitempty"`
 }
@@ -34,10 +36,16 @@ func (a *App) bundle(app *sdk.AppCtx, m *Mission) (*Bundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := &Bundle{Mission: m, Checks: checks, Events: events, Team: []Member{}}
+	out := &Bundle{Mission: m, Checks: checks, Events: events, Team: []Member{}, Budget: m.Budget}
 	if team, err := a.team(app, m); err != nil {
 		out.TeamError = err.Error()
 	} else {
+		usage, _ := a.store.usageByAgent(m.ID)
+		for i := range team {
+			if use, ok := usage[team[i].ID]; ok {
+				team[i].Tokens, team[i].CostUSD = use.Tokens, use.CostUSD
+			}
+		}
 		out.Team = team
 	}
 	return out, nil
@@ -323,8 +331,48 @@ func (a *App) control(app *sdk.AppCtx, m *Mission, action string, body controlBo
 			return err
 		}
 		m.BudgetUSD, m.DeadlineAt = budget, deadline
-		_ = a.store.AddEvent(m, "limit", 0, "Operator changed the limits. "+limitsText(m), false)
-		a.tell(app, m, m.LeadAgentID, "the operator changed the limits. "+limitsText(m))
+		in := BudgetInput{PaceUnit: body.PaceUnit, PaceWindow: body.PaceWindow}
+		if m.Budget != nil {
+			in.BudgetTokens, in.PaceAmount, in.HardStop = m.Budget.BudgetTokens, m.Budget.PaceAmount, m.Budget.HardStop
+			if in.PaceUnit == "" {
+				in.PaceUnit = m.Budget.PaceUnit
+			}
+			if in.PaceWindow == "" {
+				in.PaceWindow = m.Budget.PaceWindow
+			}
+		}
+		if body.BudgetTokens != nil {
+			in.BudgetTokens = *body.BudgetTokens
+		}
+		if body.PaceAmount != nil {
+			in.PaceAmount = *body.PaceAmount
+		}
+		if body.HardStop != nil {
+			in.HardStop = *body.HardStop
+		}
+		if err := in.clean(); err != nil {
+			return err
+		}
+		if err := a.store.saveBudget(m.ID, in); err != nil {
+			return err
+		}
+		// A raised budget is told about again when its marks are reached.
+		fresh, err := a.store.budget(m, time.Now())
+		if err != nil {
+			return err
+		}
+		marks := 0
+		for bit, at := range []int{50, 80, 100} {
+			if fresh.Measured && fresh.UsedPercent >= at {
+				marks |= 1 << bit
+			}
+		}
+		if err := a.store.setBudgetMarks(m.ID, marks, fresh.paceNotified); err != nil {
+			return err
+		}
+		m.Budget = fresh
+		_ = a.store.AddEvent(m, "limit", 0, "Operator changed the limits. "+limitsText(m)+" "+m.Budget.Line, false)
+		a.tell(app, m, m.LeadAgentID, "the operator changed the limits. "+limitsText(m)+" "+m.Budget.Line)
 	case "stop":
 		return a.end(app, m, statusFailed, 0, strings.TrimSpace("Stopped by the operator. "+body.Text))
 	case "cancel":
@@ -336,18 +384,23 @@ func (a *App) control(app *sdk.AppCtx, m *Mission, action string, body controlBo
 }
 
 type controlBody struct {
-	Text      string   `json:"text"`
-	BudgetUSD *float64 `json:"budget_usd"`
-	AddHours  float64  `json:"add_hours"`
-	Check     int      `json:"check"`
-	Percent   *int     `json:"percent"`
-	Reason    string   `json:"reason"`
+	Text         string   `json:"text"`
+	BudgetUSD    *float64 `json:"budget_usd"`
+	BudgetTokens *int64   `json:"budget_tokens"`
+	PaceAmount   *float64 `json:"pace_amount"`
+	PaceUnit     string   `json:"pace_unit"`
+	PaceWindow   string   `json:"pace_window"`
+	HardStop     *bool    `json:"hard_stop"`
+	AddHours     float64  `json:"add_hours"`
+	Check        int      `json:"check"`
+	Percent      *int     `json:"percent"`
+	Reason       string   `json:"reason"`
 }
 
 // overLimit says why a mission cannot run, if a limit is already reached.
 func (a *App) overLimit(m *Mission) error {
-	if m.BudgetUSD > 0 && m.SpendKnown && m.SpentUSD >= m.BudgetUSD {
-		return fmt.Errorf("the budget of %s is used up (%s spent); raise it before resuming", money(m.BudgetUSD), money(m.SpentUSD))
+	if m.Budget != nil && m.Budget.HardStop && m.Budget.Over {
+		return errors.New("the budget is used up; raise it before resuming")
 	}
 	if at, err := time.Parse(time.RFC3339, m.DeadlineAt); err == nil && !time.Now().UTC().Before(at) {
 		return errors.New("the deadline has passed; add time before resuming")

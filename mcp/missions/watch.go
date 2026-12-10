@@ -21,13 +21,14 @@ type spend struct {
 	Priced   int // calls that reported a cost
 	Unpriced int // calls that reported none
 	Latest   time.Time
+	Usage    usagePass
 }
 
 // spendSince sums the model cost the team's agents reported after since.
 // Some models report no cost per call; those calls are counted apart so the
 // mission never shows unmeasured spend as zero.
 func spendSince(ctx context.Context, reader sdk.TelemetryClient, m *Mission, team []Member, since, until time.Time) (spend, error) {
-	var out spend
+	out := spend{Usage: usagePass{ByAgent: map[int64]*AgentUsage{}, ByHour: map[string]*AgentUsage{}}}
 	for _, member := range team {
 		if member.Missing {
 			continue
@@ -40,14 +41,32 @@ func spendSince(ctx context.Context, reader sdk.TelemetryClient, m *Mission, tea
 			}
 			for _, event := range result.Events {
 				var data struct {
-					Cost *float64 `json:"cost_usd"`
+					Cost   *float64 `json:"cost_usd"`
+					In     float64  `json:"tokens_in"`
+					Out    float64  `json:"tokens_out"`
+					Cached float64  `json:"tokens_cached"`
 				}
 				_ = json.Unmarshal(event.Data, &data)
+				cost := 0.0
 				if data.Cost != nil && *data.Cost > 0 {
-					out.Total += *data.Cost
+					cost = *data.Cost
+					out.Total += cost
 					out.Priced++
 				} else {
 					out.Unpriced++
+				}
+				// Cached input is context sent again, not new work: it is
+				// kept apart and does not count against a token budget.
+				fresh := data.In - data.Cached
+				if fresh < 0 {
+					fresh = 0
+				}
+				hour := event.Time.UTC().Format(hourLayout)
+				for _, slot := range []*AgentUsage{usageSlot(out.Usage.ByAgent, member.ID), usageSlot(out.Usage.ByHour, hour)} {
+					slot.Tokens += int64(fresh + data.Out)
+					slot.Cached += int64(data.Cached)
+					slot.CostUSD += cost
+					slot.Calls++
 				}
 				if event.Time.After(out.Latest) {
 					out.Latest = event.Time
@@ -62,6 +81,13 @@ func spendSince(ctx context.Context, reader sdk.TelemetryClient, m *Mission, tea
 	return out, nil
 }
 
+func usageSlot[K comparable](into map[K]*AgentUsage, key K) *AgentUsage {
+	if into[key] == nil {
+		into[key] = &AgentUsage{}
+	}
+	return into[key]
+}
+
 func (a *App) watch(ctx context.Context, app *sdk.AppCtx) {
 	missions, err := a.store.Active()
 	if err != nil {
@@ -73,6 +99,11 @@ func (a *App) watch(ctx context.Context, app *sdk.AppCtx) {
 			return
 		}
 		scoped := app.WithProject(m.ProjectID)
+		// Read it whole: the list carries neither percent nor budget.
+		m, err := a.store.Get(m.ProjectID, m.ID)
+		if err != nil {
+			continue
+		}
 		if err := a.watchOne(ctx, scoped, m, time.Now().UTC()); err != nil {
 			app.Logger().Warn("mission watch", "mission", m.ID, "error", err.Error())
 		}
@@ -103,10 +134,13 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 		if err := a.store.RecordSpend(m.ID, spent, found.Priced > 0, found.Unpriced > 0, now.Format(time.RFC3339), activity); err != nil {
 			return err
 		}
+		if err := a.store.recordUsage(m.ID, found.Usage); err != nil {
+			return err
+		}
 		if found.Unpriced > 0 && !m.SpendUnpriced {
 			m.SpendUnpriced = true
 			if m.BudgetUSD > 0 {
-				_ = a.store.AddEvent(m, "notice", 0, "The team's model reports no cost per call, so spend is not measured and the budget cannot be enforced.", false)
+				_ = a.store.AddEvent(m, "notice", 0, "The team's model reports no cost per call, so spend in dollars is not measured. Tokens are counted; set a token budget to follow this mission.", false)
 			}
 		}
 		if !latest.IsZero() && m.StallNudges > 0 {
@@ -122,8 +156,13 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 	if m.Status != statusRunning {
 		return nil
 	}
-	if m.BudgetUSD > 0 && m.SpendKnown && m.SpentUSD >= m.BudgetUSD {
-		return a.hold(app, m, "budget", fmt.Sprintf("The budget of %s is used up (%s spent).", money(m.BudgetUSD), money(m.SpentUSD)))
+	budget, err := a.store.budget(m, now)
+	if err != nil {
+		return err
+	}
+	m.Budget = budget
+	if held, err := a.budgetWatch(app, m, budget, now); held || err != nil {
+		return err
 	}
 	if at, err := time.Parse(time.RFC3339, m.DeadlineAt); err == nil && !now.Before(at) {
 		return a.hold(app, m, "deadline", "The time limit has passed.")
@@ -170,4 +209,48 @@ func (a *App) hold(app *sdk.AppCtx, m *Mission, reason, text string) error {
 	}
 	a.tell(app, m, m.LeadAgentID, fmt.Sprintf("%s Pause every agent carrying the label %s now and start nothing new until the operator resumes the mission.", text, m.Label))
 	return nil
+}
+
+// budgetWatch keeps the lead aware of the budget: one message at half, at
+// four fifths and at the total, and one per window when the pace is used
+// up. It holds the mission only when the operator asked for a hard stop.
+func (a *App) budgetWatch(app *sdk.AppCtx, m *Mission, b *Budget, now time.Time) (bool, error) {
+	marks, notified := b.marks, b.paceNotified
+	if b.Measured {
+		for bit, at := range []int{50, 80, 100} {
+			if b.UsedPercent < at || marks&(1<<bit) != 0 {
+				continue
+			}
+			marks |= 1 << bit
+			if b.UsedPercent >= 100 && at < 100 {
+				continue // the message for the total covers the earlier ones
+			}
+			text := fmt.Sprintf("%d%% of the budget is used and the mission is %d%% done. %s", b.UsedPercent, m.Percent, b.Line)
+			if at == 100 {
+				if b.HardStop {
+					if err := a.store.setBudgetMarks(m.ID, marks, notified); err != nil {
+						return false, err
+					}
+					return true, a.hold(app, m, "budget", "The budget is used up. "+b.Line)
+				}
+				text = "the budget is used up and the mission is " + fmt.Sprintf("%d%%", m.Percent) + " done. It keeps running. Report with mission_report what is left, how much more it needs and why, and cut whatever is not essential. " + b.Line
+				_ = a.store.AddEvent(m, "budget", 0, "The mission is over its budget. "+b.Line, false)
+			} else {
+				_ = a.store.AddEvent(m, "budget", 0, fmt.Sprintf("%d%% of the budget is used at %d%% done.", b.UsedPercent, m.Percent), false)
+			}
+			a.tell(app, m, m.LeadAgentID, text)
+		}
+	}
+	if b.PaceOver && notified != b.paceKey(now) {
+		notified = b.paceKey(now)
+		_ = a.store.AddEvent(m, "budget", 0, "The pace is used up: "+b.paceText()+".", false)
+		a.tell(app, m, m.LeadAgentID, "the pace for this "+b.PaceWindow+" is used up ("+b.paceText()+"). The mission keeps running; slow the team down until the next "+b.PaceWindow+": keep fewer agents active and wait longer between steps.")
+	}
+	if marks != b.marks || notified != b.paceNotified {
+		if err := a.store.setBudgetMarks(m.ID, marks, notified); err != nil {
+			return false, err
+		}
+		b.marks, b.paceNotified = marks, notified
+	}
+	return false, nil
 }

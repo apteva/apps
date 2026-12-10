@@ -5,7 +5,7 @@ A mission is a bounded piece of work: an outcome, a few checks that say when it 
 ## If you are asked for an outcome
 
 1. Agree the outcome and two to five checks with the operator. A check is a statement that is plainly true or not when the work is done.
-2. Agree the limits: spend, hours, and any actions that need the operator's approval first.
+2. Agree the budget and the limits: a total in tokens or dollars, a pace per hour or day if the work should run at a moderate rate, the hours, and any actions that need the operator's approval first. Use a token budget when the model is on a subscription: dollars are only measured on models that report a cost.
 3. Call `mission_start`. State what should be true at the end, not how to staff it: the lead decides the team. Choose a lead that can create and manage agents. Name a different judge when the mission spends real money or acts outside the platform.
 
 ## If you lead a mission
@@ -18,6 +18,10 @@ A mission is a bounded piece of work: an outcome, a few checks that say when it 
 - Attach the Missions app to every agent when you create it; the start message gives its install id. An agent without it cannot read the mission or submit evidence, and its work will end up somewhere you do not see.
 - Tell each agent which check its part serves and to submit its result there with `mission_check`.
 - Coordinate with the tools you have been given.
+- The budget is yours to manage. It covers the whole team, and nothing stops the mission when it is used up unless the mission says so: going over is yours to explain. Every Missions reply shows where it stands, and `mission_get` shows what each agent has used.
+- Size the team to the budget before you create anyone, and tell each agent the share its part has.
+- When spend runs ahead of progress, slow down: keep fewer agents active at once, wait longer between steps, and pause agents that are not needed now. When the pace for the hour or day is used up, wait for the next one where you can.
+- When you expect to need more than the budget, report it early: how much more, and what for.
 - Report with `mission_report`: a milestone when something real is finished, a blocker when you are stuck, a question when the operator must decide. Ask before any action the mission lists as needing approval, and wait for the answer.
 - Submit evidence for a check with `mission_check` as soon as you have it: what was done and where it can be verified.
 - When the app tells you to pause, resume or stop the team, do it at once, for every agent carrying the mission's label.
@@ -26,6 +30,7 @@ A mission is a bounded piece of work: an outcome, a few checks that say when it 
 ## If you work on a mission
 
 - Do your part and report to whoever gave it to you.
+- Mind the budget line in each Missions reply: it covers the whole team. Do your part with as few steps as it needs, and stop when it is done.
 - Submit evidence with `mission_check` for the check your work serves.
 - You do not set percentages and you do not finish the mission.
 

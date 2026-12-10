@@ -16,6 +16,7 @@ interface Mission {
   spend_known: boolean;
   spend_unpriced?: boolean;
   percent: number;
+  budget?: { measured: boolean; used_percent: number; tokens_used: number; over: boolean };
 }
 
 const statusLabel: Record<string, string> = { running: "Running", waiting: "Waiting for you", paused: "Paused" };
@@ -58,7 +59,7 @@ export default function MissionWidget(props: HostProps) {
       {error && <div className="text-xs text-error">{error}</div>}
       {missions !== null && missions.length === 0 && !error && <div className="text-xs text-text-dim">No mission is running.</div>}
       {(missions || []).map((mission) => {
-        const used = mission.spend_known && mission.budget_usd > 0 ? Math.round((mission.spent_usd / mission.budget_usd) * 100) : null;
+        const used = mission.budget?.measured ? mission.budget.used_percent : mission.spend_known && mission.budget_usd > 0 ? Math.round((mission.spent_usd / mission.budget_usd) * 100) : null;
         return (
           <div key={mission.id} className="space-y-1.5">
             <div className="flex items-baseline gap-2">

@@ -91,6 +91,11 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 				LeadAgentID  int64        `json:"lead_agent_id"`
 				JudgeAgentID int64        `json:"judge_agent_id"`
 				BudgetUSD    float64      `json:"budget_usd"`
+				BudgetTokens int64        `json:"budget_tokens"`
+				PaceAmount   float64      `json:"pace_amount"`
+				PaceUnit     string       `json:"pace_unit"`
+				PaceWindow   string       `json:"pace_window"`
+				HardStop     bool         `json:"hard_stop"`
 				Hours        float64      `json:"hours"`
 				MaxAgents    int          `json:"max_agents"`
 				Approvals    []string     `json:"approvals"`
@@ -102,6 +107,7 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 			}
 			in := CreateInput{ProjectID: projectID, Title: body.Title, Outcome: body.Outcome, Checks: body.Checks,
 				LeadAgentID: body.LeadAgentID, JudgeAgentID: body.JudgeAgentID, BudgetUSD: body.BudgetUSD, Hours: body.Hours,
+				Budget:    BudgetInput{BudgetTokens: body.BudgetTokens, PaceAmount: body.PaceAmount, PaceUnit: body.PaceUnit, PaceWindow: body.PaceWindow, HardStop: body.HardStop},
 				MaxAgents: body.MaxAgents, Approvals: body.Approvals, KeepTeam: body.KeepTeam == nil || *body.KeepTeam}
 			mission, _, err := a.start(app, in)
 			if err != nil {

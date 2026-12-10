@@ -21,6 +21,9 @@ type Member struct {
 	CreatedBy int64  `json:"created_by,omitempty"`
 	Paused    bool   `json:"paused,omitempty"`
 	Missing   bool   `json:"missing,omitempty"`
+	// Tokens and CostUSD are what the agent used on this mission.
+	Tokens  int64   `json:"tokens,omitempty"`
+	CostUSD float64 `json:"cost_usd,omitempty"`
 }
 
 func (a *App) team(app *sdk.AppCtx, m *Mission) ([]Member, error) {
@@ -114,9 +117,6 @@ func money(value float64) string {
 
 func limitsText(m *Mission) string {
 	parts := []string{}
-	if m.BudgetUSD > 0 {
-		parts = append(parts, "spend at most "+money(m.BudgetUSD))
-	}
 	if m.DeadlineAt != "" {
 		parts = append(parts, "finish by "+m.DeadlineAt)
 	}
@@ -137,6 +137,11 @@ func (a *App) brief(m *Mission, checks []Check) string {
 		fmt.Fprintf(&b, "\n  %d. %s", check.Position, check.Statement)
 	}
 	b.WriteString("\n" + limitsText(m))
+	if m.Budget != nil {
+		if targets := budgetTargets(m.Budget); targets != "" {
+			b.WriteString("\n" + targets)
+		}
+	}
 	if len(m.Approvals) > 0 {
 		b.WriteString("\nAsk the operator with mission_report (kind question) and wait before: " + strings.Join(m.Approvals, "; ") + ".")
 	}
