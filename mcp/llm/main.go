@@ -29,7 +29,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: llm
 display_name: LLM Gateway
-version: 0.9.1
+version: 0.9.2
 min_apteva_version: "0.100.13"
 description: Generic OpenAI-compatible text, image, audio, and embedding access with streaming, per-minute limits, admission hooks, and provider-cost metering for Apteva-hosted apps and agents.
 author: Apteva
@@ -166,7 +166,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: llm/v0.9.1
+    ref: llm/v0.9.2
     entry: mcp/llm
   port: 8080
   health_check: /health
@@ -205,13 +205,11 @@ const (
 	imageTokenEstimate   = 1024
 )
 
-const appVersion = "0.9.1"
+const appVersion = "0.9.2"
 
 type App struct {
 	computeActive     sync.Map
-	computeRates      sync.Map
 	computeNotPrivate sync.Map // Compute install id -> true when it saves prompts
-	computeInputs     sync.Map // usage id -> computeInput, until Compute has the job
 	httpClient        *http.Client
 	limiter           *rateLimiter
 }
@@ -1359,9 +1357,6 @@ func (a *App) executeChatContext(reqCtx context.Context, ctx *sdk.AppCtx, ident 
 		}
 		return res, err
 	})
-	if errors.Is(callErr, errComputePending) {
-		return nil, adm.clientError(callErr)
-	}
 	if _, err := adm.complete(used, result, callErr); err != nil {
 		return nil, err
 	}

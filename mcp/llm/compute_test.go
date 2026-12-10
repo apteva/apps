@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	sdk "github.com/apteva/app-sdk"
 	tk "github.com/apteva/app-sdk/testkit"
@@ -29,12 +31,15 @@ func (*modelComputePlatform) CallAppBatchContext(context.Context, string, []sdk.
 func (p *modelComputePlatform) WhoAmI() (*sdk.InstallIdentity, error) {
 	return &sdk.InstallIdentity{Bindings: map[string]any{"compute": float64(42)}}, nil
 }
-func (p *modelComputePlatform) CallAppResultContext(_ context.Context, app, tool string, input map[string]any, out any) error {
+func (p *modelComputePlatform) CallAppResultContext(ctx context.Context, app, tool string, input map[string]any, out any) error {
 	if app != "compute" || input["_project_id"] != "proj-test" {
 		return errors.New("wrong app or project")
 	}
 	reply, err := p.call(tool, input)
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil { // the reply to an abandoned call is lost
 		return err
 	}
 	raw, err := json.Marshal(reply)
@@ -44,7 +49,7 @@ func (p *modelComputePlatform) CallAppResultContext(_ context.Context, app, tool
 	return json.Unmarshal(raw, out)
 }
 func workerReply(status string) map[string]any {
-	return map[string]any{"job": map[string]any{"id": 91, "status": status, "can_cancel": status == "queued", "private": true, "result": json.RawMessage(workerCompletion)}}
+	return map[string]any{"job": map[string]any{"id": 91, "status": status, "private": true, "result": json.RawMessage(workerCompletion)}}
 }
 func newComputeFixture(t *testing.T, platform *modelComputePlatform) *gatewayFixture {
 	t.Helper()
@@ -102,88 +107,210 @@ func TestComputeModelEntryPoints(t *testing.T) {
 	}
 }
 
-func TestComputeRestartReconcilesOriginalJob(t *testing.T) {
-	for _, loseSubmit := range []bool{false, true} {
-		name := "known_job"
-		if loseSubmit {
-			name = "lost_submit_reply"
+// hookComputeBilling puts the fixture's token behind a billing app and
+// returns a reader for the queued settlements.
+func hookComputeBilling(t *testing.T, f *gatewayFixture) func() []map[string]any {
+	t.Helper()
+	installHooks(t, func(_, _ string, _ map[string]any) (any, error) {
+		return map[string]any{"allow": true, "admission_ref": "approved"}, nil
+	})
+	if _, err := f.ctx.AppDB().Exec(`UPDATE api_tokens SET admission_json='{"app":"billing","authorize_tool":"authorize","settle_tool":"settle"}'`); err != nil {
+		t.Fatal(err)
+	}
+	return func() []map[string]any {
+		t.Helper()
+		rows, err := f.ctx.AppDB().Query(`SELECT payload_json FROM admission_outbox`)
+		if err != nil {
+			t.Fatal(err)
 		}
-		t.Run(name, func(t *testing.T) {
-			var key string
-			submits, gets := 0, 0
-			p := &modelComputePlatform{}
-			p.call = func(tool string, args map[string]any) (map[string]any, error) {
-				if tool == "compute_submit" {
-					submits++
-					if key == "" {
-						key = args["idempotency_key"].(string)
-					} else if key != args["idempotency_key"] {
-						t.Fatal("replayed with a new key")
-					}
-					if loseSubmit && submits == 1 {
-						return nil, errors.New("connection lost after acceptance")
-					}
-					return workerReply("running"), nil
-				}
-				if tool != "compute_get" || args["id"] != int64(91) {
-					t.Fatalf("unexpected %s %v", tool, args)
-				}
-				gets++
-				if !loseSubmit && gets == 1 {
-					return nil, errors.New("poll interrupted")
+		defer rows.Close()
+		var out []map[string]any
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, payload)
+		}
+		return out
+	}
+}
+
+func assertUnbilled(t *testing.T, f *gatewayFixture, settlements []map[string]any, code string) {
+	t.Helper()
+	var open int
+	if err := f.ctx.AppDB().QueryRow(`SELECT COUNT(*) FROM compute_requests`).Scan(&open); err != nil {
+		t.Fatal(err)
+	}
+	ev := f.lastEvent()
+	if open != 0 || ev.Status != "failed" || ev.ResponseTokens != 0 || !strings.Contains(string(ev.UsageDetails), `"error":"`+code+`"`) {
+		t.Fatalf("open=%d event=%+v details=%s", open, ev, ev.UsageDetails)
+	}
+	if len(settlements) != 1 || settlements[0]["status"] != "failed" || settlements[0]["quantity"] != float64(0) || settlements[0]["output_tokens"] != float64(0) {
+		t.Fatalf("settlements = %v", settlements)
+	}
+}
+
+func TestComputeRetriesWhileCustomerWaits(t *testing.T) {
+	var keys []any
+	gets := 0
+	p := &modelComputePlatform{call: func(tool string, args map[string]any) (map[string]any, error) {
+		if tool == "compute_submit" {
+			keys = append(keys, args["idempotency_key"])
+			if len(keys) == 1 {
+				return nil, errors.New("connection lost after acceptance")
+			}
+			return workerReply("running"), nil
+		}
+		if gets++; gets == 1 {
+			return nil, errors.New("poll interrupted")
+		}
+		return workerReply("ok"), nil
+	}}
+	f := newComputeFixture(t, p)
+	settlements := hookComputeBilling(t, f)
+	w := f.do(http.MethodPost, "/v1/chat/completions", computeChat)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "hello") {
+		t.Fatalf("response=%d %s", w.Code, w.Body)
+	}
+	if len(keys) != 2 || keys[0] != keys[1] || gets != 2 {
+		t.Fatalf("keys=%v gets=%d", keys, gets)
+	}
+	if got := settlements(); len(got) != 1 || got[0]["status"] != "completed" || got[0]["quantity"] != float64(1) {
+		t.Fatalf("settlements = %v", got)
+	}
+}
+
+func TestComputeGivesUpWhenUnreachable(t *testing.T) {
+	previous := computeRetryWindow
+	computeRetryWindow = 300 * time.Millisecond
+	t.Cleanup(func() { computeRetryWindow = previous })
+	p := &modelComputePlatform{call: func(string, map[string]any) (map[string]any, error) { return nil, errors.New("down") }}
+	f := newComputeFixture(t, p)
+	settlements := hookComputeBilling(t, f)
+	if w := f.do(http.MethodPost, "/v1/chat/completions", computeChat); w.Code != 502 {
+		t.Fatalf("response=%d %s", w.Code, w.Body)
+	}
+	assertUnbilled(t, f, settlements(), codeUnknown)
+}
+
+func TestComputeRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lostFirst bool
+		targets   []string
+		status    int
+	}{
+		{"tries the next route at once", false, []string{"first", "second"}, 200},
+		{"waits when an earlier try may still arrive", true, []string{"first", "first", "first"}, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var targets []string
+			p := &modelComputePlatform{call: func(_ string, args map[string]any) (map[string]any, error) {
+				targets = append(targets, args["target"].(string))
+				refusal := map[string]any{"accepted": false, "code": "private_memory_full"}
+				switch {
+				case tc.lostFirst && len(targets) == 1:
+					return nil, errors.New("connection lost")
+				case tc.lostFirst && len(targets) == 2, args["target"] == "first" && !tc.lostFirst:
+					return refusal, nil
 				}
 				return workerReply("ok"), nil
-			}
+			}}
 			f := newComputeFixture(t, p)
-			// Include a real admission reservation and transactional settlement outbox.
-			installHooks(t, func(_, tool string, _ map[string]any) (any, error) {
-				return map[string]any{"allow": true, "admission_ref": "approved"}, nil
-			})
-			_, err := f.ctx.AppDB().Exec(`UPDATE api_tokens SET admission_json='{"app":"billing","authorize_tool":"authorize","settle_tool":"settle"}'`)
-			if err != nil {
+			if _, err := dbPublicModelUpsert(f.ctx.AppDB(), "proj-test", map[string]any{"name": "qwen-35b", "routes": []any{map[string]any{"model": "compute/first"}, map[string]any{"model": "compute/second"}}}); err != nil {
 				t.Fatal(err)
 			}
 			w := f.do(http.MethodPost, "/v1/chat/completions", computeChat)
-			if w.Code == 200 || f.lastEvent().Status != "reserved" {
-				t.Fatalf("premature settlement: %d %s", w.Code, w.Body.String())
-			}
-			restarted := &App{}
-			if err := restarted.OnMount(f.ctx); err != nil {
-				t.Fatal(err)
-			}
-			for pass := range 3 {
-				if loseSubmit && pass == 1 {
-					// The prompt went with the old process: nothing is resubmitted
-					// and the request stays open until the deadline.
-					if f.lastEvent().Status != "reserved" {
-						t.Fatal("request was closed before the deadline")
-					}
-					if _, err := f.ctx.AppDB().Exec(`UPDATE compute_requests SET created_at=created_at-180`); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if _, err := f.ctx.AppDB().Exec(`UPDATE compute_requests SET next_check=0`); err != nil {
-					t.Fatal(err)
-				}
-				if err := restarted.recoverCompute(t.Context(), f.ctx); err != nil {
-					t.Fatal(err)
-				}
-			}
-			ev := f.lastEvent()
-			var outbox, pending int
-			if err := f.ctx.AppDB().QueryRow(`SELECT (SELECT COUNT(*) FROM admission_outbox),(SELECT COUNT(*) FROM compute_requests)`).Scan(&outbox, &pending); err != nil {
-				t.Fatal(err)
-			}
-			if loseSubmit {
-				if ev.Status != "failed" || ev.ResponseTokens != 0 || submits != 1 || outbox != 1 || pending != 0 || !strings.Contains(string(ev.UsageDetails), `"error":"unknown"`) {
-					t.Fatalf("submission calls=%d outbox=%d pending=%d ev=%+v", submits, outbox, pending, ev)
-				}
-				return
-			}
-			if ev.Status != "completed" || ev.ResponseTokens != 2 || ev.RequestTokens != 7 || submits != 1 || outbox != 1 || pending != 0 {
-				t.Fatalf("submission calls=%d outbox=%d pending=%d ev=%+v", submits, outbox, pending, ev)
+			if w.Code != tc.status || strings.Join(targets, ",") != strings.Join(tc.targets, ",") {
+				t.Fatalf("targets=%v response=%d %s", targets, w.Code, w.Body)
 			}
 		})
+	}
+	t.Run("only route fails at once", func(t *testing.T) {
+		calls := 0
+		f := newComputeFixture(t, &modelComputePlatform{call: func(string, map[string]any) (map[string]any, error) {
+			calls++
+			return map[string]any{"accepted": false, "code": "private_memory_full"}, nil
+		}})
+		settlements := hookComputeBilling(t, f)
+		if w := f.do(http.MethodPost, "/v1/chat/completions", computeChat); w.Code != 502 || calls != 1 {
+			t.Fatalf("calls=%d response=%d %s", calls, w.Code, w.Body)
+		}
+		assertUnbilled(t, f, settlements(), codeUnavailable)
+	})
+}
+
+func TestComputeRestartClosesRequestUnbilled(t *testing.T) {
+	for _, jobID := range []int64{0, 91} {
+		var tools []string
+		p := &modelComputePlatform{call: func(tool string, args map[string]any) (map[string]any, error) {
+			tools = append(tools, tool)
+			if tool == "compute_submit" {
+				panic("gateway stopped")
+			}
+			return nil, errors.New("the request has already started")
+		}}
+		f := newComputeFixture(t, p)
+		settlements := hookComputeBilling(t, f)
+		func() { // the gateway dies while the request is in flight
+			defer func() { _ = recover() }()
+			f.do(http.MethodPost, "/v1/chat/completions", computeChat)
+		}()
+		if _, err := f.ctx.AppDB().Exec(`UPDATE compute_requests SET job_id=?`, jobID); err != nil {
+			t.Fatal(err)
+		}
+		restarted := &App{}
+		if err := restarted.OnMount(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		// The old process may still be running: wait until its lease ends.
+		if err := restarted.recoverCompute(t.Context(), f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if f.lastEvent().Status != "reserved" {
+			t.Fatal("closed a request another process may be serving")
+		}
+		if _, err := f.ctx.AppDB().Exec(`UPDATE compute_requests SET next_check=0`); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := restarted.recoverCompute(t.Context(), f.ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := "compute_submit"
+		if jobID != 0 {
+			want += ",compute_cancel"
+		}
+		if got := strings.Join(tools, ","); got != want {
+			t.Fatalf("calls = %s, want %s", got, want)
+		}
+		assertUnbilled(t, f, settlements(), codeUnknown)
+	}
+}
+
+func TestComputeRecoveryLeavesLiveRequests(t *testing.T) {
+	var f *gatewayFixture
+	p := &modelComputePlatform{call: func(tool string, _ map[string]any) (map[string]any, error) {
+		if tool == "compute_submit" {
+			if _, err := f.ctx.AppDB().Exec(`UPDATE compute_requests SET next_check=0`); err != nil {
+				t.Error(err)
+			}
+			if err := f.app.recoverCompute(t.Context(), f.ctx); err != nil {
+				t.Error(err)
+			}
+			return workerReply("running"), nil
+		}
+		return workerReply("ok"), nil
+	}}
+	f = newComputeFixture(t, p)
+	if w := f.do(http.MethodPost, "/v1/chat/completions", computeChat); w.Code != 200 || f.lastEvent().Status != "completed" {
+		t.Fatalf("response=%d %s", w.Code, w.Body)
 	}
 }
 
@@ -207,47 +334,49 @@ func TestComputeUnknownOutcomeSuppressesFailover(t *testing.T) {
 	}
 }
 
-func TestComputeDisconnectReconcilesCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	cancelled := false
-	p := &modelComputePlatform{call: func(tool string, _ map[string]any) (map[string]any, error) {
-		switch tool {
-		case "compute_submit":
-			cancel()
-			return workerReply("queued"), nil
-		case "compute_cancel":
-			cancelled = true
-			return map[string]any{"cancellation_requested": true}, nil
-		case "compute_get":
-			if cancelled {
-				return workerReply("cancelled"), nil
+func TestComputeDisconnectIsNotBilled(t *testing.T) {
+	for _, tc := range []struct {
+		name, leaveDuring, status string
+		fail                      bool
+		want                      string
+	}{
+		{"while submitting", "compute_submit", "queued", false, "compute_submit,compute_cancel"},
+		{"while a submission fails", "compute_submit", "", true, "compute_submit"},
+		{"while the job runs", "compute_get", "running", false, "compute_submit,compute_get,compute_cancel"},
+		{"as the reply arrives", "compute_get", "ok", false, "compute_submit,compute_get"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var tools []string
+			p := &modelComputePlatform{call: func(tool string, _ map[string]any) (map[string]any, error) {
+				tools = append(tools, tool)
+				if tool == "compute_cancel" {
+					return map[string]any{"cancellation_requested": true}, nil
+				}
+				if tool != tc.leaveDuring {
+					return workerReply("running"), nil
+				}
+				cancel()
+				if tc.fail {
+					return nil, errors.New("connection lost")
+				}
+				return workerReply(tc.status), nil
+			}}
+			f := newComputeFixture(t, p)
+			settlements := hookComputeBilling(t, f)
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(computeChat))
+			req.Header.Set("Authorization", "Bearer "+f.token)
+			f.app.handleV1(httptest.NewRecorder(), req)
+			if got := strings.Join(tools, ","); got != tc.want {
+				t.Fatalf("calls = %s, want %s", got, tc.want)
 			}
-			return workerReply("queued"), nil
-		default:
-			t.Fatalf("unexpected tool %s", tool)
-			return nil, nil
-		}
-	}}
-	f := newComputeFixture(t, p)
-	var body map[string]any
-	if err := json.Unmarshal([]byte(computeChat), &body); err != nil {
-		t.Fatal(err)
-	}
-	_, err := f.app.executeChatContext(ctx, f.ctx, &TokenIdentity{ProjectID: "proj-test", SubjectType: "tenant", SubjectID: "acme"}, body)
-	if !errors.Is(err, context.Canceled) || f.lastEvent().Status != "reserved" {
-		t.Fatalf("disconnect: %v", err)
-	}
-	for range 2 {
-		if _, err := f.ctx.AppDB().Exec(`UPDATE compute_requests SET next_check=0`); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.app.recoverCompute(t.Context(), f.ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if !cancelled || f.lastEvent().Status != "failed" {
-		t.Fatal("cancellation was not reconciled")
+			assertUnbilled(t, f, settlements(), codeCancelled)
+			before := len(tools)
+			if err := f.app.recoverCompute(t.Context(), f.ctx); err != nil || len(tools) != before {
+				t.Fatalf("background work after the customer left: %v %v", tools, err)
+			}
+		})
 	}
 }
 
