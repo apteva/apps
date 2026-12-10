@@ -39,3 +39,11 @@ Set `context_window` to the worker's configured context length. The optional `wo
 Chat Completions, non-streaming Responses, and `llm_chat_complete` share this route. The worker receives an OpenAI-compatible chat request and returns a completed chat response with `choices` and preferably `usage.prompt_tokens` and `usage.completion_tokens`. Compute's structured input and inline result each have a 256 KiB limit. Gateway reservations, policies, and settlements apply to Compute requests.
 
 For an HTTP or Instances target serving llama.cpp, set Compute's worker path to `/v1/chat/completions`. These executor types require a Compute build with portable target support. Compute v0.3.1 supports a queue-based RunPod target whose handler accepts the chat payload and returns the completion as its output. Managed RunPod load-balancing endpoints use Compute's direct mode. Switching a target's executor preserves the client's model name.
+
+## What is stored
+
+Prompts, replies and provider error text are never written to the database, events or logs. A failed request records an error code and, when the provider sent one, its HTTP status. The codes are `provider_error`, `rate_limited`, `timeout`, `cancelled`, `auth_failed`, `invalid_request`, `invalid_response`, `unavailable` and `unknown`. Callers still receive the original error, except through a public model name.
+
+A prompt for a Compute worker stays in memory until Compute accepts the job. If the gateway restarts first, the request fails after two minutes instead of being sent again. Compute may still run the job.
+
+Version 0.9.0 removes error text saved by earlier versions and rewrites the database file once. Backups made before the upgrade keep the old text.

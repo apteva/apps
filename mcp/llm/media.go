@@ -259,7 +259,7 @@ func (a *App) handleV1Images(ctx *sdk.AppCtx, ident *TokenIdentity, w http.Respo
 			}
 			_ = json.Unmarshal(res.Body, &out)
 			if len(out.Data) == 0 {
-				return res, providerError(http.StatusBadGateway, "provider response contains no images")
+				return res, invalidResponse("provider response contains no images")
 			}
 			res.Units = map[string]any{"images": len(out.Data), "images_requested": requested}
 			if size := strArg(body, "size"); size != "" {

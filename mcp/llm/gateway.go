@@ -59,6 +59,8 @@ type gatewayAdmission struct {
 	streamStarted  bool
 	attemptDetails []any
 	failedAttempts int
+	// failedRequestID is the provider's id for the last failed route.
+	failedRequestID string
 }
 
 type reservationMeta struct {
@@ -325,7 +327,7 @@ func (adm *gatewayAdmission) run(body map[string]any, call attemptFunc) (*chatRe
 			if err := ensureModelSupportsRequest(ctx.AppDB(), ident.ProjectID, attempt.Provider, attempt.Model, body); err != nil {
 				lastErr = err
 				adm.failedAttempts++
-				adm.attemptDetails = append(adm.attemptDetails, map[string]any{"provider": attempt.Provider, "model": attempt.Model, "status": "skipped", "error": err.Error()})
+				adm.attemptDetails = append(adm.attemptDetails, storedError(err).addTo(map[string]any{"provider": attempt.Provider, "model": attempt.Model, "status": "skipped"}))
 				continue
 			}
 		}
@@ -366,19 +368,25 @@ func (adm *gatewayAdmission) run(body map[string]any, call attemptFunc) (*chatRe
 		if errors.Is(err, errComputePending) {
 			return nil, used, err
 		}
+		failed := storedError(err)
+		adm.failedRequestID = failedRequestID(callResult)
 		if adm.streamStarted {
-			adm.attemptDetails = append(adm.attemptDetails, map[string]any{"provider": attempt.Provider, "model": attempt.Model, "status": "interrupted", "error": err.Error()})
+			adm.attemptDetails = append(adm.attemptDetails, failed.addTo(map[string]any{"provider": attempt.Provider, "model": attempt.Model, "status": "interrupted"}))
 			return callResult, used, err
 		}
 		adm.failedAttempts++
-		adm.attemptDetails = append(adm.attemptDetails, map[string]any{"provider": attempt.Provider, "model": attempt.Model, "status": "failed", "error": err.Error()})
+		detail := failed.addTo(map[string]any{"provider": attempt.Provider, "model": attempt.Model, "status": "failed"})
+		if adm.failedRequestID != "" {
+			detail["provider_request_id"] = adm.failedRequestID
+		}
+		adm.attemptDetails = append(adm.attemptDetails, detail)
 		retryable := isRetryableProviderError(err) && !errors.Is(err, errComputeExecuted)
-		ctx.EmitWithProject("llm.provider.failed", ident.ProjectID, map[string]any{
+		ctx.EmitWithProject("llm.provider.failed", ident.ProjectID, failed.addTo(map[string]any{
 			"request_id": adm.req.RequestID, "provider": attempt.Provider, "model": attempt.Model,
 			"subject_type": ident.SubjectType, "subject_id": ident.SubjectID, "endpoint": adm.req.Endpoint,
-			"error": err.Error(), "retryable": retryable, "failover": retryable && i+1 < len(adm.attempts),
-		})
-		_ = dbAudit(ctx.AppDB(), ident, "provider.failed", attempt.Provider, attempt.Model, "error", err.Error(), map[string]any{"request_id": adm.req.RequestID, "retryable": retryable, "endpoint": adm.req.Endpoint})
+			"provider_request_id": adm.failedRequestID, "retryable": retryable, "failover": retryable && i+1 < len(adm.attempts),
+		}))
+		_ = dbAudit(ctx.AppDB(), ident, "provider.failed", attempt.Provider, attempt.Model, "error", failed.Code, map[string]any{"request_id": adm.req.RequestID, "provider_request_id": adm.failedRequestID, "http_status": failed.HTTPStatus, "retryable": retryable, "endpoint": adm.req.Endpoint})
 		if !retryable {
 			break
 		}
@@ -435,7 +443,7 @@ func (adm *gatewayAdmission) complete(used providerAttempt, result *chatResult, 
 		if result != nil && adm.streamStarted && output > 0 {
 			partial = true
 			extra["partial"] = true
-			extra["error"] = truncate(callErr.Error(), 500)
+			storedError(callErr).addTo(extra)
 		} else {
 			status = "failed"
 			output = 0
@@ -443,7 +451,7 @@ func (adm *gatewayAdmission) complete(used providerAttempt, result *chatResult, 
 				input = adm.req.EstimatedInput
 			}
 			cost, currency, costReported = 0, "", false
-			providerRequestID = ""
+			providerRequestID = adm.failedRequestID
 			details = nil
 		}
 	} else if result != nil && result.ClientDisconnected {
@@ -475,8 +483,9 @@ func (adm *gatewayAdmission) complete(used providerAttempt, result *chatResult, 
 		payloadExtra["operation"] = strings.SplitN(adm.req.Endpoint, ".", 2)[0]
 	}
 	if status == "failed" {
-		payloadExtra["error"] = callErr.Error()
-		_ = dbAudit(db, ident, "request.failed", used.Provider, used.Model, "error", callErr.Error(), map[string]any{"request_id": adm.req.RequestID, "usage_event_id": ev.ID, "endpoint": adm.req.Endpoint})
+		failed := storedError(callErr)
+		failed.addTo(payloadExtra)
+		_ = dbAudit(db, ident, "request.failed", used.Provider, used.Model, "error", failed.Code, map[string]any{"request_id": adm.req.RequestID, "provider_request_id": ev.ProviderRequestID, "http_status": failed.HTTPStatus, "usage_event_id": ev.ID, "endpoint": adm.req.Endpoint})
 		payload := usageEventPayload(ev, payloadExtra)
 		ctx.EmitWithProject("llm.usage.recorded", ident.ProjectID, payload)
 		ctx.EmitWithProject("llm.request.failed", ident.ProjectID, payload)
@@ -497,8 +506,8 @@ func (adm *gatewayAdmission) complete(used providerAttempt, result *chatResult, 
 
 // Public model names hide which provider serves a request. Responses carry
 // the public name back, and provider failures become generic errors. The
-// provider, its model id, and the raw error stay in usage records, audit
-// logs, and events, which callers of the public name never see.
+// provider, its model id, and an error code (see storedError) stay in usage
+// records, audit logs, and events, which callers of the public name never see.
 
 const (
 	defaultInputEstimateMargin = 1.25

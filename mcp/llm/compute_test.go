@@ -151,7 +151,17 @@ func TestComputeRestartReconcilesOriginalJob(t *testing.T) {
 			if err := restarted.OnMount(f.ctx); err != nil {
 				t.Fatal(err)
 			}
-			for range 3 {
+			for pass := range 3 {
+				if loseSubmit && pass == 1 {
+					// The prompt went with the old process: nothing is resubmitted
+					// and the request stays open until the deadline.
+					if f.lastEvent().Status != "reserved" {
+						t.Fatal("request was closed before the deadline")
+					}
+					if _, err := f.ctx.AppDB().Exec(`UPDATE compute_requests SET created_at=created_at-180`); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if _, err := f.ctx.AppDB().Exec(`UPDATE compute_requests SET next_check=0`); err != nil {
 					t.Fatal(err)
 				}
@@ -164,11 +174,13 @@ func TestComputeRestartReconcilesOriginalJob(t *testing.T) {
 			if err := f.ctx.AppDB().QueryRow(`SELECT (SELECT COUNT(*) FROM admission_outbox),(SELECT COUNT(*) FROM compute_requests)`).Scan(&outbox, &pending); err != nil {
 				t.Fatal(err)
 			}
-			wantSubmits := 1
 			if loseSubmit {
-				wantSubmits = 2
+				if ev.Status != "failed" || ev.ResponseTokens != 0 || submits != 1 || outbox != 1 || pending != 0 || !strings.Contains(string(ev.UsageDetails), `"error":"unknown"`) {
+					t.Fatalf("submission calls=%d outbox=%d pending=%d ev=%+v", submits, outbox, pending, ev)
+				}
+				return
 			}
-			if ev.Status != "completed" || ev.ResponseTokens != 2 || ev.RequestTokens != 7 || submits != wantSubmits || outbox != 1 || pending != 0 {
+			if ev.Status != "completed" || ev.ResponseTokens != 2 || ev.RequestTokens != 7 || submits != 1 || outbox != 1 || pending != 0 {
 				t.Fatalf("submission calls=%d outbox=%d pending=%d ev=%+v", submits, outbox, pending, ev)
 			}
 		})
