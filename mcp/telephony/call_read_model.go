@@ -8,11 +8,43 @@ import (
 	"time"
 )
 
+// callReadLive, as the limit, reads the live view instead of recent history:
+// every call still going, plus calls that just ended so that a screen showing
+// one learns how it ended. Its cost does not grow with the project's history.
+const callReadLive = -1
+const callReadLiveEnded = 10 * time.Minute
+
+// callReadLimit is what an HTTP list or stream asks for.
+func callReadLimit(r *http.Request) int {
+	if r.URL.Query().Get("view") == "live" {
+		return callReadLive
+	}
+	return 100
+}
+
+// Reads of particular calls. The plus keeps SQLite, which has no statistics to
+// go by, from using a project_id index and so reading the project's history.
+const (
+	callReadRows   = `SELECT ` + callListColumns + ` FROM calls WHERE +project_id=? AND id IN (`
+	callReadOwners = `SELECT call_id,principal,destination_id FROM telephony_call_owners WHERE +project_id=? AND call_id IN (`
+	callReadRuns   = `SELECT DISTINCT call_id FROM call_ring_runs WHERE +project_id=? AND call_id IN (`
+)
+
+// Few calls are live, so this starts from those and leaves permissions to
+// filterPhoneCalls. CROSS JOIN keeps SQLite from walking history in order.
+const liveCalls = `(SELECT id AS live_id FROM calls INDEXED BY idx_calls_live_lifecycle WHERE project_id=? AND status NOT IN ('completed','failed','no-answer','busy','canceled')
+ UNION SELECT id FROM calls INDEXED BY idx_calls_ended WHERE project_id=? AND ended_at<>'' AND ended_at>=?) CROSS JOIN calls ON id=live_id`
+
+func liveCallsArgs(project string, now time.Time, rest ...any) []any {
+	return append([]any{project, project, now.Add(-callReadLiveEnded).UTC().Format(time.RFC3339)}, rest...)
+}
+
 // Read models deliberately exclude diagnostics, media credentials, signaling
-// payloads and preparation state. Detail and mutation paths keep full rows.
+// payloads, preparation state and AI directives, which can be most of a list's
+// size. Detail and mutation paths keep full rows.
 const callListColumns = `id,thread_id,COALESCE(direction,'outbound'),COALESCE(carrier_slug,'twilio'),
  COALESCE(carrier_sid,''),COALESCE(carrier_leg_id,''),COALESCE(carrier_session_id,''),COALESCE(ingress_path,''),
- to_number,from_number,directive,voice,status,placed_at,COALESCE(answered_at,''),COALESCE(ended_at,''),project_id,
+ to_number,from_number,voice,status,placed_at,COALESCE(answered_at,''),COALESCE(ended_at,''),project_id,
  COALESCE(error_message,''),COALESCE(recording_mode,'off'),COALESCE(termination_cause,''),COALESCE(termination_code,''),
  COALESCE(termination_initiator,''),COALESCE(media_status,'idle'),COALESCE(media_error_message,''),
  COALESCE(media_connected_at,''),COALESCE(media_disconnected_at,''),COALESCE(media_close_code,0),COALESCE(media_close_reason,''),
@@ -33,7 +65,7 @@ func scanCallList(s rowScanner, hint bool) (callRow, error) {
 		return r, err
 	}
 	err := s.Scan(&r.ID, &r.ThreadID, &r.Direction, &r.CarrierSlug, &r.CarrierSID, &r.CarrierLegID, &r.CarrierSessionID, &r.IngressPath,
-		&r.ToNumber, &r.FromNumber, &r.Directive, &r.Voice, &r.Status, &r.PlacedAt, &r.AnsweredAt, &r.EndedAt, &r.ProjectID, &r.ErrorMessage,
+		&r.ToNumber, &r.FromNumber, &r.Voice, &r.Status, &r.PlacedAt, &r.AnsweredAt, &r.EndedAt, &r.ProjectID, &r.ErrorMessage,
 		&r.RecordingMode, &r.TerminationCause, &r.TerminationCode, &r.TerminationInitiator, &r.MediaStatus, &r.MediaErrorMessage,
 		&r.MediaConnectedAt, &r.MediaDisconnectedAt, &r.MediaCloseCode, &r.MediaCloseReason, &r.MediaCloseLeg, &r.PeerKind, &r.RoutingFlowID,
 		&r.RoutingFlowVersionID, &r.RoutingDestinationID, &r.AnsweredBy, &r.TerminationReason, &r.HandlingReason, &r.RoutingResolution,
@@ -128,7 +160,7 @@ func (a *App) loadPhoneReadPermissions(project string, calls []callRow, p *phone
 		}
 		return rows.Err()
 	}
-	if err := read(`SELECT call_id,principal,destination_id FROM telephony_call_owners WHERE project_id=? AND call_id IN (`+in+`)`, args, func(s *sql.Rows) error {
+	if err := read(callReadOwners+in+`)`, args, func(s *sql.Rows) error {
 		var id string
 		var o phoneReadOwner
 		err := s.Scan(&id, &o.principal, &o.destination)
@@ -138,7 +170,7 @@ func (a *App) loadPhoneReadPermissions(project string, calls []callRow, p *phone
 	}); err != nil {
 		return nil, err
 	}
-	if err := read(`SELECT DISTINCT call_id FROM call_ring_runs WHERE project_id=? AND call_id IN (`+in+`)`, args, func(s *sql.Rows) error {
+	if err := read(callReadRuns+in+`)`, args, func(s *sql.Rows) error {
 		var id string
 		err := s.Scan(&id)
 		m.runs[id] = true
@@ -339,20 +371,28 @@ func (a *App) loadPhoneCallRead(r *http.Request, project string, limit int, hint
 	if hint {
 		columns = callHintColumns
 	}
+	live := limit == callReadLive
+	from, now := `calls`, time.Now()
+	if live {
+		from = liveCalls
+	}
 	var beforeAt, beforeID string
-	for len(model.rows) < limit {
+	for live || len(model.rows) < limit {
 		where := `project_id=? AND ingress_path<>'ring_group'`
 		args := []any{project}
-		if p != nil {
+		if p != nil && !live {
 			candidates, candidateArgs := phoneCallCandidates(p, project)
 			where = `id IN (` + candidates + `) AND ` + where
 			args = append(candidateArgs, project)
+		}
+		if live {
+			args = liveCallsArgs(project, now, args...)
 		}
 		if beforeID != "" {
 			where += ` AND (placed_at,id)<(?,?)`
 			args = append(args, beforeAt, beforeID)
 		}
-		rows, err := a.db().db.Query(`SELECT `+columns+` FROM calls WHERE `+where+` ORDER BY placed_at DESC,id DESC LIMIT 200`, args...)
+		rows, err := a.db().db.Query(`SELECT `+columns+` FROM `+from+` WHERE `+where+` ORDER BY placed_at DESC,id DESC LIMIT 200`, args...)
 		if err != nil {
 			return model, err
 		}
@@ -419,7 +459,7 @@ func (a *App) loadPhoneCallRead(r *http.Request, project string, limit int, hint
 			break
 		}
 	}
-	if len(model.rows) > limit {
+	if !live && len(model.rows) > limit {
 		model.rows = model.rows[:limit]
 	}
 	model.permissions = selectedReadPermissions(model.permissions, model.rows)
@@ -463,7 +503,7 @@ func (a *App) upgradePhoneCallRead(r *http.Request, project string, base callRea
 		}
 	}
 	if len(ids) > 0 {
-		rows, err := a.db().db.Query(`SELECT `+callListColumns+` FROM calls WHERE project_id=? AND id IN (`+phonePlaceholders(len(ids))+`) ORDER BY placed_at DESC,id DESC`, args...)
+		rows, err := a.db().db.Query(callReadRows+phonePlaceholders(len(ids))+`) ORDER BY placed_at DESC,id DESC`, args...)
 		if err != nil {
 			return model, err
 		}

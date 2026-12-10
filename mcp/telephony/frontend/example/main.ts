@@ -72,7 +72,7 @@ try {
   }
   async function refresh() { renderCalls(await client.listCalls()); }
   const unsubscribe = phone.subscribe(render);
-  const watch = client.watchCalls(renderCalls, { intervalMs: 750, onError: error => notice(String(error)) });
+  const watch = client.watchCalls(renderCalls, { intervalMs: 750, view: "history", onError: error => notice(String(error)) });
   const letters = ["", "ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ", "", "+", ""];
   for (const [i, digit] of [..."123456789*0#"].entries()) {
     const button = document.createElement("button"); button.type = "button";

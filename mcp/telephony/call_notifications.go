@@ -66,7 +66,7 @@ func (h *callChangeHub) notify(project string) {
 // Fingerprint only the visible call/offer state. Unrelated users' changes never
 // produce events, and hints carry no call data or global sequence counters.
 func (a *App) callNotificationSnapshot(r *http.Request, project string) ([32]byte, error) {
-	model, _, err := a.phoneCallRead(r, project, 100, true)
+	model, _, err := a.phoneCallRead(r, project, callReadLimit(r), true)
 	if err != nil {
 		return [32]byte{}, err
 	}

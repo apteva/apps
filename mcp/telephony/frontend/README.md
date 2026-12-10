@@ -243,6 +243,13 @@ const watcher = telephony.watchCalls(renderCalls, {
 watcher.close();
 ```
 
+`watchCalls()` delivers live calls: every call in progress, and calls that ended
+in the last ten minutes. A call missing from the list has not necessarily ended,
+so wait for its final status. Pass `view: "history"` for a call log, which
+receives the latest 100 calls on every refresh. A host with its own polling
+should use `listLiveCalls()`; `listCalls()` remains the call log. Lists leave out
+each call's AI `directive`; `getCall(id)` includes it.
+
 One list request runs at a time; bursts coalesce into one follow-up refresh.
 Reconnects use the current SDK credentials and refetch authorized state. No token
 is placed in a stream URL. Missing streaming support in older servers or host SDK
