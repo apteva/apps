@@ -51,7 +51,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: social
 display_name: Social
-version: 0.24.20
+version: 0.24.21
 description: |
   Schedule and publish posts to your social accounts (X, Facebook,
   Instagram, LinkedIn, TikTok, YouTube, Reddit, Pinterest, Threads).
@@ -264,7 +264,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: social/v0.24.20
+    ref: social/v0.24.21
     entry: mcp/social
   port: 8080
   health_check: /health
@@ -7009,9 +7009,10 @@ type accountMetricsResult struct {
 	HistorySource       string                `json:"history_source,omitempty"`
 	UpdatedAt           string                `json:"updated_at,omitempty"`
 	Raw                 json.RawMessage       `json:"raw,omitempty"`
-	// followersKnown marks a followers count of 0 as real. Available must stay
-	// nil here: setting it stops decorateAccountReport finding the other metrics.
-	followersKnown bool
+	// known lists metrics the provider reported, so a 0 is shown and stored as
+	// 0. Available must stay nil here: setting it stops decorateAccountReport
+	// finding the other metrics.
+	known []string
 }
 
 type insightPoint struct {
@@ -7395,7 +7396,7 @@ func (a *App) getFacebookAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResul
 	followers, pageFound := a.getFacebookPageFollowers(ctx, connID, pageID)
 	out.Followers = followers
 	if pageFound {
-		out.followersKnown = true
+		out.known = append(out.known, "followers")
 	}
 	since, until := query.dates()
 	series := insightSeries{}
@@ -7451,6 +7452,11 @@ func (a *App) getFacebookAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResul
 	}
 	out.Reach = latestInsight(series, "reach")
 	out.Engagements = latestInsight(series, "page_post_engagements")
+	for metric, name := range map[string]string{"views": "views", "reach": "reach", "page_post_engagements": "engagements"} {
+		if len(series[metric]) > 0 {
+			out.known = append(out.known, name)
+		}
+	}
 	out.Insights = series
 	if out.Raw == nil {
 		out.Raw = sanitizeRawJSON(raw)
@@ -7487,7 +7493,7 @@ func (a *App) getInstagramAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResu
 	// insights are not permitted.
 	followers, following, mediaCount, accountFound := a.getInstagramAccountTotals(ctx, connID, instagramAccountID)
 	if accountFound {
-		out.followersKnown = true
+		out.known = append(out.known, "followers")
 	}
 	out.Followers = followers
 	out.Following = following
@@ -7516,6 +7522,9 @@ func (a *App) getInstagramAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResu
 	series := parseInsightSeries(res.Data)
 	out.Status = "ok"
 	out.Reach = latestInsight(series, "reach")
+	if len(series["reach"]) > 0 {
+		out.known = append(out.known, "reach")
+	}
 	out.Insights = series
 	out.Raw = sanitizeRawJSON(res.Data)
 	return out
