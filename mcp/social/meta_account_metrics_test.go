@@ -157,3 +157,49 @@ func TestMetaReportKeepsEveryTotal(t *testing.T) {
 	check((&App{}).getInstagramAccountMetrics(ctx, accountMetricsResult{Platform: "instagram"}, 14, "ig1", testPageCreds, "day", analyticsQuery{RangeDays: 7}),
 		map[string]float64{"followers": 0, "reach": 40, "total_videos": 4})
 }
+
+func metaReportJSON(t *testing.T, out accountMetricsResult) map[string]any {
+	t.Helper()
+	decorateAccountReport(&out, 14, "native", "", "x", analyticsQuery{RangeDays: 7})
+	body, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// A day Meta reports as 0 shows 0; a metric Meta did not report stays null.
+func TestMetaReportShowsRealZeros(t *testing.T) {
+	for _, reported := range []bool{true, false} {
+		pf := funcPlatform{recordingPlatform: newRecordingPlatform()}
+		pf.answer = func(tool string, input map[string]any) *sdk.ExecuteResult {
+			if tool == "list_pages" {
+				return okJSON(`{"data":[{"id":"p1","followers_count":7,"instagram_business_account":{"id":"ig1","followers_count":7}}]}`)
+			}
+			if !reported {
+				return okJSON(`{"data":[]}`)
+			}
+			metric, _ := input["metric"].(string)
+			return okJSON(`{"data":[{"name":"` + metric + `","period":"day","values":[{"value":0,"end_time":"2026-12-09T08:00:00+0000"}]}]}`)
+		}
+		ctx := newSocialCtx(t, pf)
+		fb := metaReportJSON(t, (&App{}).getFacebookAccountMetrics(ctx, accountMetricsResult{Platform: "facebook"}, 14, "p1", testPageCreds, "day", analyticsQuery{RangeDays: 7}))
+		ig := metaReportJSON(t, (&App{}).getInstagramAccountMetrics(ctx, accountMetricsResult{Platform: "instagram"}, 14, "ig1", testPageCreds, "day", analyticsQuery{RangeDays: 7}))
+		var want any
+		if reported {
+			want = float64(0)
+		}
+		for _, name := range []string{"views", "reach", "engagements"} {
+			if fb[name] != want {
+				t.Fatalf("reported=%v facebook %s = %v, want %v", reported, name, fb[name], want)
+			}
+		}
+		if ig["reach"] != want || ig["engagements"] != nil {
+			t.Fatalf("reported=%v instagram reach=%v engagements=%v", reported, ig["reach"], ig["engagements"])
+		}
+	}
+}
