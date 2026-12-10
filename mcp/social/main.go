@@ -51,7 +51,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: social
 display_name: Social
-version: 0.24.22
+version: 0.24.23
 description: |
   Schedule and publish posts to your social accounts (X, Facebook,
   Instagram, LinkedIn, TikTok, YouTube, Reddit, Pinterest, Threads).
@@ -264,7 +264,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: social/v0.24.22
+    ref: social/v0.24.23
     entry: mcp/social
   port: 8080
   health_check: /health
@@ -7398,7 +7398,7 @@ func (a *App) getFacebookAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResul
 	if pageFound {
 		out.known = append(out.known, "followers")
 	}
-	since, until := query.dates()
+	since, until := facebookInsightRange(query, time.Now())
 	series := insightSeries{}
 	var raw json.RawMessage
 	var skipped []string
@@ -7421,6 +7421,9 @@ func (a *App) getFacebookAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResul
 		for name, points := range parseInsightSeries(res.Data) {
 			if name == metric.name {
 				name = metric.as
+			}
+			if period == "day" {
+				points = facebookInsightDays(points)
 			}
 			series[name] = append(series[name], points...)
 		}
@@ -7460,6 +7463,31 @@ func (a *App) getFacebookAccountMetrics(ctx *sdk.AppCtx, out accountMetricsResul
 	out.Insights = series
 	if out.Raw == nil {
 		out.Raw = sanitizeRawJSON(raw)
+	}
+	return out
+}
+
+// facebookInsightRange is the range to ask Page Insights for. until is
+// exclusive, so it is the day after the last one wanted, but never past
+// today: the day in progress would read as a drop.
+func facebookInsightRange(query analyticsQuery, now time.Time) (since, until string) {
+	since, until = query.dates()
+	today := now.UTC().Format("2006-01-02")
+	if end, err := time.Parse("2006-01-02", until); err == nil && until < today {
+		until = end.AddDate(0, 0, 1).Format("2006-01-02")
+	}
+	return since, until
+}
+
+// facebookInsightDays dates each point by the day it covers. Facebook stamps
+// a day with the moment it ends, which falls on the next date.
+func facebookInsightDays(points []insightPoint) []insightPoint {
+	out := make([]insightPoint, len(points))
+	for i, point := range points {
+		if end, ok := parseMetricPointTime(point.Time); ok {
+			point.Time = end.UTC().AddDate(0, 0, -1).Format("2006-01-02T15:04:05-0700")
+		}
+		out[i] = point
 	}
 	return out
 }
