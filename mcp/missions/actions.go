@@ -1,0 +1,344 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	sdk "github.com/apteva/app-sdk"
+)
+
+// The operations below are shared by the agent tools and the operator's page.
+// actor is the calling agent, or 0 for the operator.
+
+type Bundle struct {
+	Mission *Mission `json:"mission"`
+	Checks  []Check  `json:"checks"`
+	Team    []Member `json:"team"`
+	Events  []Event  `json:"events"`
+	// TeamError is set when the platform could not list the agents.
+	TeamError string `json:"team_error,omitempty"`
+}
+
+func open(m *Mission) bool {
+	return m.Status == statusRunning || m.Status == statusPaused || m.Status == statusWaiting
+}
+
+func (a *App) bundle(app *sdk.AppCtx, m *Mission) (*Bundle, error) {
+	checks, err := a.store.Checks(m.ID)
+	if err != nil {
+		return nil, err
+	}
+	events, err := a.store.Events(m.ID, 0)
+	if err != nil {
+		return nil, err
+	}
+	out := &Bundle{Mission: m, Checks: checks, Events: events, Team: []Member{}}
+	if team, err := a.team(app, m); err != nil {
+		out.TeamError = err.Error()
+	} else {
+		out.Team = team
+	}
+	return out, nil
+}
+
+func (a *App) start(app *sdk.AppCtx, in CreateInput) (*Mission, bool, error) {
+	agents, err := sdk.ListAgentsVia(app.PlatformAPI(), in.ProjectID)
+	if err != nil {
+		return nil, false, fmt.Errorf("list agents: %w", err)
+	}
+	// The agent starting the mission is known by its call, even when the
+	// directory does not list it (the Helper is never listed).
+	known := map[int64]bool{in.CreatedByAgent: in.CreatedByAgent > 0}
+	for _, agent := range agents {
+		known[agent.ID] = true
+	}
+	if in.JudgeAgentID <= 0 {
+		in.JudgeAgentID = in.LeadAgentID
+	}
+	if !known[in.LeadAgentID] {
+		return nil, false, fmt.Errorf("lead agent %d is not an agent in this project", in.LeadAgentID)
+	}
+	if !known[in.JudgeAgentID] {
+		return nil, false, fmt.Errorf("judge agent %d is not an agent in this project", in.JudgeAgentID)
+	}
+	mission, created, err := a.store.Create(in)
+	if err != nil || !created {
+		return mission, created, err
+	}
+	checks, err := a.store.Checks(mission.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	// The lead is told even when it started the mission itself: the event is
+	// what its work on the mission begins from.
+	a.tell(app, mission, mission.LeadAgentID, a.brief(mission, checks))
+	if mission.JudgeAgentID != mission.LeadAgentID {
+		a.tell(app, mission, mission.JudgeAgentID, "you are the judge. You will be told when a check has evidence; set its percent with mission_check and a one-sentence reason. Read the mission with mission_get.")
+	}
+	return mission, true, nil
+}
+
+func (a *App) report(app *sdk.AppCtx, m *Mission, actor int64, kind, text string) error {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return errors.New("text is required")
+	}
+	if !open(m) {
+		return fmt.Errorf("mission %d is %s; nothing more can be reported", m.ID, m.Status)
+	}
+	switch kind {
+	case "milestone", "blocker":
+		if err := a.store.AddEvent(m, kind, actor, text, false); err != nil {
+			return err
+		}
+	case "question":
+		if err := a.store.AddEvent(m, kind, actor, text, true); err != nil {
+			return err
+		}
+		if m.Status == statusRunning {
+			if err := a.store.SetStatus(m.ID, statusWaiting, "question"); err != nil {
+				return err
+			}
+		}
+	default:
+		return errors.New("kind must be milestone, blocker or question")
+	}
+	return a.store.Touch(m.ID)
+}
+
+func (a *App) evidence(app *sdk.AppCtx, m *Mission, check *Check, actor int64, text string) error {
+	if !open(m) {
+		return fmt.Errorf("mission %d is %s", m.ID, m.Status)
+	}
+	if err := a.store.AddEvidence(m.ID, check.ID, actor, text); err != nil {
+		return err
+	}
+	if err := a.store.AddEvent(m, "evidence", actor, fmt.Sprintf("Check %d: %s", check.Position, text), false); err != nil {
+		return err
+	}
+	_ = a.store.Touch(m.ID)
+	if actor != m.JudgeAgentID {
+		a.tell(app, m, m.JudgeAgentID, fmt.Sprintf("check %d (%q) has new evidence. Read it with mission_get and set the check's percent with mission_check.", check.Position, check.Statement))
+	}
+	return nil
+}
+
+func (a *App) verdict(app *sdk.AppCtx, m *Mission, check *Check, actor int64, operator bool, percent int, reason string) error {
+	if !open(m) {
+		return fmt.Errorf("mission %d is %s", m.ID, m.Status)
+	}
+	if percent < 0 || percent > 100 {
+		return errors.New("percent must be between 0 and 100")
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return errors.New("reason is required: one sentence on why the check stands at this percent")
+	}
+	if percent == 100 && len(check.Evidence) == 0 {
+		return fmt.Errorf("check %d has no evidence; submit evidence before setting it to 100", check.Position)
+	}
+	if err := a.store.SetVerdict(check.ID, percent, reason, actor, operator); err != nil {
+		return err
+	}
+	who := "Judge"
+	if operator {
+		who = "Operator"
+	}
+	if err := a.store.AddEvent(m, "verdict", actor, fmt.Sprintf("%s set check %d to %d%%: %s", who, check.Position, percent, reason), false); err != nil {
+		return err
+	}
+	_ = a.store.Touch(m.ID)
+	if actor != m.LeadAgentID {
+		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("check %d is now at %d%%: %s", check.Position, percent, reason))
+	}
+	return nil
+}
+
+// finish accepts completion only when every check is fully met.
+func (a *App) finish(app *sdk.AppCtx, m *Mission, actor int64, summary string) error {
+	if !open(m) {
+		return fmt.Errorf("mission %d is already %s", m.ID, m.Status)
+	}
+	checks, err := a.store.Checks(m.ID)
+	if err != nil {
+		return err
+	}
+	unmet := []string{}
+	for _, check := range checks {
+		if check.Percent < 100 {
+			unmet = append(unmet, fmt.Sprintf("%d (%d%%)", check.Position, check.Percent))
+		}
+	}
+	if len(unmet) > 0 {
+		return fmt.Errorf("not finished: check(s) %s are below 100. Submit evidence and have the judge set them", strings.Join(unmet, ", "))
+	}
+	return a.end(app, m, statusDone, actor, summary)
+}
+
+func (a *App) end(app *sdk.AppCtx, m *Mission, status string, actor int64, summary string) error {
+	if err := a.store.SetStatus(m.ID, status, ""); err != nil {
+		return err
+	}
+	_ = a.store.CloseQuestions(m.ID)
+	m.Status = status
+	if err := a.store.AddEvent(m, "finished", actor, strings.TrimSpace(summary), false); err != nil {
+		return err
+	}
+	if report, err := a.buildReport(m, summary); err == nil {
+		_ = a.store.SetReport(m.ID, report)
+	}
+	what := "stop"
+	if !m.KeepTeam {
+		what = "stop and delete"
+	}
+	a.tell(app, m, m.LeadAgentID, fmt.Sprintf("the mission is %s. Now %s every agent carrying the label %s that you created for it, and start no further work on it.", status, what, m.Label))
+	return nil
+}
+
+func (a *App) buildReport(m *Mission, summary string) (string, error) {
+	checks, err := a.store.Checks(m.ID)
+	if err != nil {
+		return "", err
+	}
+	events, err := a.store.Events(m.ID, 200)
+	if err != nil {
+		return "", err
+	}
+	percent, _ := a.store.percent(m.ID)
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\n\nOutcome: %s\n\nResult: %s at %d%%.", m.Title, m.Outcome, m.Status, percent)
+	if m.SpendKnown {
+		fmt.Fprintf(&b, " Spend: %s", money(m.SpentUSD))
+		if m.BudgetUSD > 0 {
+			fmt.Fprintf(&b, " of %s", money(m.BudgetUSD))
+		}
+		b.WriteString(".")
+	}
+	if summary = strings.TrimSpace(summary); summary != "" {
+		b.WriteString("\n\n" + summary)
+	}
+	b.WriteString("\n\n## Checks\n")
+	for _, check := range checks {
+		fmt.Fprintf(&b, "\n%d. %s: %d%%", check.Position, check.Statement, check.Percent)
+		if check.Reason != "" {
+			b.WriteString(". " + check.Reason)
+		}
+		for _, e := range check.Evidence {
+			b.WriteString("\n   - " + e.Body)
+		}
+	}
+	milestones := []string{}
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind == "milestone" {
+			milestones = append(milestones, events[i].Body)
+		}
+	}
+	if len(milestones) > 0 {
+		b.WriteString("\n\n## Milestones\n")
+		for _, line := range milestones {
+			b.WriteString("\n- " + line)
+		}
+	}
+	return b.String(), nil
+}
+
+// control is the operator's set of actions on a mission.
+func (a *App) control(app *sdk.AppCtx, m *Mission, action string, body controlBody) error {
+	if !open(m) {
+		return fmt.Errorf("mission %d is %s", m.ID, m.Status)
+	}
+	switch action {
+	case "pause":
+		if m.Status == statusPaused {
+			return nil
+		}
+		if err := a.store.SetStatus(m.ID, statusPaused, ""); err != nil {
+			return err
+		}
+		_ = a.store.AddEvent(m, "status", 0, "Paused by the operator", false)
+		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("the operator paused the mission. Pause every agent carrying the label %s now and start nothing new until you are told to resume.", m.Label))
+	case "resume":
+		questions, err := a.store.OpenQuestions(m.ID)
+		if err != nil {
+			return err
+		}
+		if questions > 0 {
+			return errors.New("answer the open question before resuming")
+		}
+		if err := a.overLimit(m); err != nil {
+			return err
+		}
+		if err := a.store.SetStatus(m.ID, statusRunning, ""); err != nil {
+			return err
+		}
+		_ = a.store.Touch(m.ID)
+		_ = a.store.AddEvent(m, "status", 0, "Resumed by the operator", false)
+		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("the operator resumed the mission. Resume every agent carrying the label %s and continue.", m.Label))
+	case "answer":
+		answer := strings.TrimSpace(body.Text)
+		if answer == "" {
+			return errors.New("text is required")
+		}
+		if err := a.store.CloseQuestions(m.ID); err != nil {
+			return err
+		}
+		_ = a.store.AddEvent(m, "answer", 0, answer, false)
+		if m.Status == statusWaiting && m.WaitingReason == "question" {
+			if err := a.store.SetStatus(m.ID, statusRunning, ""); err != nil {
+				return err
+			}
+		}
+		_ = a.store.Touch(m.ID)
+		a.tell(app, m, m.LeadAgentID, "the operator answered: "+answer)
+	case "limits":
+		budget, deadline := m.BudgetUSD, m.DeadlineAt
+		if body.BudgetUSD != nil {
+			if *body.BudgetUSD < 0 {
+				return errors.New("budget cannot be negative")
+			}
+			budget = *body.BudgetUSD
+		}
+		if body.AddHours > 0 {
+			base := time.Now().UTC()
+			if at, err := time.Parse(time.RFC3339, m.DeadlineAt); err == nil && at.After(base) {
+				base = at
+			}
+			deadline = base.Add(time.Duration(body.AddHours * float64(time.Hour))).Format(time.RFC3339)
+		}
+		if err := a.store.SetLimits(m.ID, budget, deadline); err != nil {
+			return err
+		}
+		m.BudgetUSD, m.DeadlineAt = budget, deadline
+		_ = a.store.AddEvent(m, "limit", 0, "Operator changed the limits. "+limitsText(m), false)
+		a.tell(app, m, m.LeadAgentID, "the operator changed the limits. "+limitsText(m))
+	case "stop":
+		return a.end(app, m, statusFailed, 0, strings.TrimSpace("Stopped by the operator. "+body.Text))
+	case "cancel":
+		return a.end(app, m, statusCancelled, 0, strings.TrimSpace("Cancelled by the operator. "+body.Text))
+	default:
+		return errors.New("action must be pause, resume, answer, limits, stop or cancel")
+	}
+	return nil
+}
+
+type controlBody struct {
+	Text      string   `json:"text"`
+	BudgetUSD *float64 `json:"budget_usd"`
+	AddHours  float64  `json:"add_hours"`
+	Check     int      `json:"check"`
+	Percent   *int     `json:"percent"`
+	Reason    string   `json:"reason"`
+}
+
+// overLimit says why a mission cannot run, if a limit is already reached.
+func (a *App) overLimit(m *Mission) error {
+	if m.BudgetUSD > 0 && m.SpendKnown && m.SpentUSD >= m.BudgetUSD {
+		return fmt.Errorf("the budget of %s is used up (%s spent); raise it before resuming", money(m.BudgetUSD), money(m.SpentUSD))
+	}
+	if at, err := time.Parse(time.RFC3339, m.DeadlineAt); err == nil && !time.Now().UTC().Before(at) {
+		return errors.New("the deadline has passed; add time before resuming")
+	}
+	return nil
+}

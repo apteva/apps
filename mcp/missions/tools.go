@@ -1,0 +1,285 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+
+	sdk "github.com/apteva/app-sdk"
+)
+
+func object(required []string, properties map[string]any) map[string]any {
+	schema := map[string]any{"type": "object", "properties": properties}
+	if len(required) > 0 {
+		schema["required"] = required
+	}
+	return schema
+}
+
+func (a *App) tools() []sdk.Tool {
+	wake := map[string]any{"io.apteva/wakeOnResult": "always"}
+	id := map[string]any{"type": "integer", "description": "Mission id. May be omitted when you lead or judge exactly one open mission."}
+	return []sdk.Tool{
+		{
+			Name:        "mission_start",
+			Description: "Start a mission once the operator has agreed an outcome, the checks that say when it is done, and the limits. The lead builds and runs the team; the judge decides how far each check is met. The lead defaults to you and the judge defaults to the lead. Reuse a stable idempotency_key on retries.",
+			InputSchema: object([]string{"outcome", "checks"}, map[string]any{
+				"outcome": map[string]any{"type": "string", "description": "What should be true at the end, in the operator's words."},
+				"title":   map[string]any{"type": "string", "description": "Short name shown in lists."},
+				"checks": map[string]any{"type": "array", "minItems": 1, "maxItems": maxChecks, "description": "Two to five statements that are plainly true when the mission is done.",
+					"items": object([]string{"statement"}, map[string]any{
+						"statement": map[string]any{"type": "string"},
+						"weight":    map[string]any{"type": "number", "description": "Share of the mission this check stands for. Default 1."},
+					})},
+				"budget_usd":      map[string]any{"type": "number", "description": "Spend limit for the whole team. 0 or omitted means none."},
+				"hours":           map[string]any{"type": "number", "description": "Time limit from now. 0 or omitted means none."},
+				"max_agents":      map[string]any{"type": "integer", "description": "Largest team the lead may build. 0 or omitted means no limit from the mission."},
+				"approvals":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Actions the team must ask the operator about first."},
+				"lead_agent_id":   map[string]any{"type": "integer", "description": "The agent that runs the mission. It must be able to create and manage agents if it needs a team."},
+				"judge_agent_id":  map[string]any{"type": "integer", "description": "The agent whose percentages count. Name a different agent from the lead when the mission spends real money or acts outside the platform."},
+				"keep_team":       map[string]any{"type": "boolean", "description": "Keep the team's agents after the mission ends (default true). False asks the lead to delete them."},
+				"idempotency_key": map[string]any{"type": "string"},
+			}), Meta: wake, HandlerCtx: a.toolStart,
+		},
+		{
+			Name:        "mission_get",
+			Description: "Read a mission: its state, each check with evidence and percent, spend against the limits, open questions, recent history and the team. Call it before acting on a mission and whenever you are unsure where it stands.",
+			InputSchema: object(nil, map[string]any{"mission_id": id}), HandlerCtx: a.toolGet,
+		},
+		{
+			Name:        "mission_report",
+			Description: "Record progress on a mission. kind milestone: something real is finished. kind blocker: you are stuck and say why. kind question: the operator must decide or approve; the mission waits for the answer, which arrives as an event.",
+			InputSchema: object([]string{"kind", "text"}, map[string]any{
+				"mission_id": id,
+				"kind":       map[string]any{"type": "string", "enum": []string{"milestone", "blocker", "question"}},
+				"text":       map[string]any{"type": "string"},
+			}), Meta: wake, HandlerCtx: a.toolReport,
+		},
+		{
+			Name:        "mission_check",
+			Description: "Work on one check. Any team member passes evidence: what was done and where it can be verified. The judge also passes percent (0 to 100) with a one-sentence reason; 100 means fully met and requires evidence on the check. Only the judge's percent is accepted.",
+			InputSchema: object([]string{"check"}, map[string]any{
+				"mission_id": id,
+				"check":      map[string]any{"type": "integer", "description": "The check's number, as mission_get lists it."},
+				"evidence":   map[string]any{"type": "string"},
+				"percent":    map[string]any{"type": "integer", "minimum": 0, "maximum": 100},
+				"reason":     map[string]any{"type": "string", "description": "Required with percent."},
+			}), Meta: wake, HandlerCtx: a.toolCheck,
+		},
+		{
+			Name:        "mission_finish",
+			Description: "Propose that the mission is complete. Accepted only when every check is at 100; otherwise the reply lists the checks that are not. On success the team is asked to stop.",
+			InputSchema: object(nil, map[string]any{
+				"mission_id": id,
+				"summary":    map[string]any{"type": "string", "description": "What was delivered, for the final report."},
+			}), Meta: wake, HandlerCtx: a.toolFinish,
+		},
+	}
+}
+
+func str(args map[string]any, key string) string {
+	value, _ := args[key].(string)
+	return strings.TrimSpace(value)
+}
+
+func num(args map[string]any, key string) (float64, bool) {
+	switch value := args[key].(type) {
+	case float64:
+		return value, true
+	case int:
+		return float64(value), true
+	case int64:
+		return float64(value), true
+	case json.Number:
+		parsed, err := value.Float64()
+		return parsed, err == nil
+	}
+	return 0, false
+}
+
+func decode(value any, out any) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func caller(ctx context.Context, app *sdk.AppCtx) (int64, string, error) {
+	c := sdk.CallerFrom(ctx)
+	if c == nil || c.AgentID <= 0 {
+		return 0, "", errors.New("trusted agent context required")
+	}
+	projectID := strings.TrimSpace(c.ProjectID)
+	if projectID == "" && app != nil {
+		projectID = strings.TrimSpace(app.CurrentProject())
+	}
+	if projectID == "" {
+		return 0, "", errors.New("trusted project context required")
+	}
+	return c.AgentID, projectID, nil
+}
+
+// mission resolves the mission a tool call is about and checks that the
+// caller belongs to it.
+func (a *App) mission(ctx context.Context, app *sdk.AppCtx, args map[string]any) (*Mission, int64, bool, error) {
+	agentID, projectID, err := caller(ctx, app)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	var m *Mission
+	if raw, ok := num(args, "mission_id"); ok && raw > 0 {
+		if m, err = a.store.Get(projectID, int64(raw)); err != nil {
+			return nil, 0, false, err
+		}
+	} else {
+		mine, err := a.store.ActiveFor(projectID, agentID)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if len(mine) != 1 {
+			return nil, 0, false, fmt.Errorf("pass mission_id: you lead or judge %d open missions", len(mine))
+		}
+		if m, err = a.store.Get(projectID, mine[0].ID); err != nil {
+			return nil, 0, false, err
+		}
+	}
+	member, judge := a.onTeam(app, m, agentID)
+	if !member {
+		return nil, 0, false, fmt.Errorf("you are not on mission %d: only its lead, its judge and agents labelled %s can act on it", m.ID, m.Label)
+	}
+	return m, agentID, judge, nil
+}
+
+func (a *App) toolStart(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+	agentID, projectID, err := caller(ctx, app)
+	if err != nil {
+		return nil, err
+	}
+	in := CreateInput{ProjectID: projectID, CreatedByAgent: agentID, Title: str(args, "title"), Outcome: str(args, "outcome"), KeepTeam: true, IdempotencyKey: str(args, "idempotency_key")}
+	if raw, ok := args["checks"]; ok {
+		if err := decode(raw, &in.Checks); err != nil {
+			return nil, errors.New(`checks must be a list of {"statement": "..."}`)
+		}
+	}
+	if raw, ok := args["approvals"]; ok {
+		_ = decode(raw, &in.Approvals)
+	}
+	in.BudgetUSD, _ = num(args, "budget_usd")
+	in.Hours, _ = num(args, "hours")
+	if value, ok := num(args, "max_agents"); ok {
+		in.MaxAgents = int(value)
+	}
+	in.LeadAgentID = agentID
+	if value, ok := num(args, "lead_agent_id"); ok && value > 0 {
+		in.LeadAgentID = int64(value)
+	}
+	if value, ok := num(args, "judge_agent_id"); ok && value > 0 {
+		in.JudgeAgentID = int64(value)
+	}
+	if keep, ok := args["keep_team"].(bool); ok {
+		in.KeepTeam = keep
+	}
+	mission, created, err := a.start(app, in)
+	if err != nil {
+		return nil, err
+	}
+	next := fmt.Sprintf("The lead (agent %d) has been briefed.", mission.LeadAgentID)
+	if mission.LeadAgentID == agentID {
+		next = fmt.Sprintf("You lead this mission. Label every agent you create for it with %s.", mission.Label)
+	}
+	return map[string]any{"mission": mission, "created": created, "next": next}, nil
+}
+
+func (a *App) toolGet(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+	m, _, _, err := a.mission(ctx, app, args)
+	if err != nil {
+		return nil, err
+	}
+	return a.bundle(app, m)
+}
+
+func (a *App) toolReport(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+	m, agentID, _, err := a.mission(ctx, app, args)
+	if err != nil {
+		return nil, err
+	}
+	kind := str(args, "kind")
+	if err := a.report(app, m, agentID, kind, str(args, "text")); err != nil {
+		return nil, err
+	}
+	out := map[string]any{"mission_id": m.ID, "recorded": kind}
+	if kind == "question" {
+		out["next"] = "The mission is waiting for the operator. The answer arrives as an event; do not act on the question until then."
+	}
+	return out, nil
+}
+
+func (a *App) toolCheck(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+	m, agentID, judge, err := a.mission(ctx, app, args)
+	if err != nil {
+		return nil, err
+	}
+	position, ok := num(args, "check")
+	if !ok {
+		return nil, errors.New("check is required: the check's number")
+	}
+	check, err := a.store.FindCheck(m.ID, int(position))
+	if err != nil {
+		return nil, err
+	}
+	evidence := str(args, "evidence")
+	percent, hasPercent := num(args, "percent")
+	if evidence == "" && !hasPercent {
+		return nil, errors.New("pass evidence, or as the judge pass percent with a reason")
+	}
+	if hasPercent && !judge {
+		return nil, fmt.Errorf("only the judge (agent %d) sets a check's percent; submit evidence instead", m.JudgeAgentID)
+	}
+	if evidence != "" {
+		if err := a.evidence(app, m, check, agentID, evidence); err != nil {
+			return nil, err
+		}
+		if check, err = a.store.FindCheck(m.ID, check.Position); err != nil {
+			return nil, err
+		}
+	}
+	if hasPercent {
+		if err := a.verdict(app, m, check, agentID, false, int(percent), str(args, "reason")); err != nil {
+			return nil, err
+		}
+	}
+	fresh, err := a.store.Get(m.ProjectID, m.ID)
+	if err != nil {
+		return nil, err
+	}
+	check, _ = a.store.FindCheck(m.ID, check.Position)
+	out := map[string]any{"mission_id": m.ID, "mission_percent": fresh.Percent, "check": check}
+	if fresh.Percent == 100 {
+		out["next"] = "Every check is at 100. The lead can call mission_finish."
+	}
+	return out, nil
+}
+
+func (a *App) toolFinish(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+	m, agentID, _, err := a.mission(ctx, app, args)
+	if err != nil {
+		return nil, err
+	}
+	if agentID != m.LeadAgentID && agentID != m.JudgeAgentID {
+		return nil, fmt.Errorf("only the lead (agent %d) or the judge finishes the mission", m.LeadAgentID)
+	}
+	if err := a.finish(app, m, agentID, str(args, "summary")); err != nil {
+		return nil, err
+	}
+	return map[string]any{"mission_id": m.ID, "status": statusDone}, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
