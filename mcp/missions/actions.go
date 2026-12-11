@@ -181,6 +181,15 @@ func (a *App) finish(app *sdk.AppCtx, m *Mission, actor int64, summary string) e
 	if !open(m) {
 		return fmt.Errorf("mission %d is already %s", m.ID, m.Status)
 	}
+	// A mission that is held is the operator's to release.
+	switch {
+	case m.Status == statusPaused:
+		return fmt.Errorf("mission %d is paused by the operator; it can be finished once the operator resumes it", m.ID)
+	case m.Status == statusWaiting && m.WaitingReason == "question":
+		return fmt.Errorf("mission %d is waiting for the operator's answer; it can be finished once that arrives", m.ID)
+	case m.Status == statusWaiting:
+		return fmt.Errorf("mission %d is waiting for the operator (%s); it can be finished once the operator resumes it", m.ID, m.WaitingReason)
+	}
 	checks, err := a.store.Checks(m.ID)
 	if err != nil {
 		return err
@@ -373,6 +382,11 @@ func (a *App) control(app *sdk.AppCtx, m *Mission, action string, body controlBo
 		m.Budget = fresh
 		_ = a.store.AddEvent(m, "limit", 0, "Operator changed the limits. "+limitsText(m)+" "+m.Budget.Line, false)
 		a.tell(app, m, m.LeadAgentID, "the operator changed the limits. "+limitsText(m)+" "+m.Budget.Line)
+		// A hard stop the mission is already past holds now, not at the
+		// next watch pass.
+		if m.Status == statusRunning && m.Budget.HardStop && m.Budget.Over {
+			return a.hold(app, m, "budget", "The budget is used up. "+m.Budget.Line)
+		}
 	case "stop":
 		return a.end(app, m, statusFailed, 0, strings.TrimSpace("Stopped by the operator. "+body.Text))
 	case "cancel":

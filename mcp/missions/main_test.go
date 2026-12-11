@@ -753,6 +753,102 @@ func TestHardStopHoldsATokenBudget(t *testing.T) {
 	}
 }
 
+// The hard stop used to be skipped when the message for a used-up budget had
+// already been sent, so switching it on late never stopped anything.
+func TestHardStopHoldsAMissionAlreadyOverItsBudget(t *testing.T) {
+	yes, low := true, int64(100)
+	for name, change := range map[string]controlBody{
+		"switched on": {HardStop: &yes},
+		"budget cut":  {HardStop: &yes, BudgetTokens: &low},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			budget := 100
+			if change.BudgetTokens != nil {
+				budget = 10000
+			}
+			id := f.startMission(map[string]any{"budget_tokens": budget})
+			start := time.Now().UTC()
+			f.p.use(lead, 150, 0, 0, start.Add(5*time.Second))
+			if err := f.app.watchOne(context.Background(), f.ctx, f.mission(id), start.Add(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if m := f.mission(id); m.Status != statusRunning {
+				t.Fatalf("before the hard stop: %s", m.Status)
+			}
+			if err := f.app.control(f.ctx, f.mission(id), "limits", change); err != nil {
+				t.Fatal(err)
+			}
+			if m := f.mission(id); m.Status != statusWaiting || m.WaitingReason != "budget" {
+				t.Fatalf("the hard stop did not hold: %s %s", m.Status, m.WaitingReason)
+			}
+			// Raising the budget lets it run, and the stop holds again.
+			more := int64(300)
+			if err := f.app.control(f.ctx, f.mission(id), "limits", controlBody{BudgetTokens: &more}); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.app.control(f.ctx, f.mission(id), "resume", controlBody{}); err != nil {
+				t.Fatal(err)
+			}
+			f.p.use(lead, 500, 0, 0, start.Add(65*time.Second))
+			if err := f.app.watchOne(context.Background(), f.ctx, f.mission(id), start.Add(2*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if m := f.mission(id); m.Status != statusWaiting || m.WaitingReason != "budget" {
+				t.Fatalf("the hard stop did not hold again: %s %s", m.Status, m.WaitingReason)
+			}
+		})
+	}
+}
+
+// A mission saved as already told about its used-up budget must still stop.
+func TestHardStopIgnoresMessagesAlreadySent(t *testing.T) {
+	f := newFixture(t)
+	id := f.startMission(map[string]any{"budget_tokens": 100, "hard_stop": true})
+	if err := f.app.store.setBudgetMarks(id, 7, ""); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UTC()
+	f.p.use(lead, 150, 0, 0, start.Add(5*time.Second))
+	if err := f.app.watchOne(context.Background(), f.ctx, f.mission(id), start.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if m := f.mission(id); m.Status != statusWaiting || m.WaitingReason != "budget" {
+		t.Fatalf("hard stop: %s %s", m.Status, m.WaitingReason)
+	}
+}
+
+// A lead once finished a mission that was held at its hard stop.
+func TestAHeldMissionCannotBeFinished(t *testing.T) {
+	for _, held := range []struct{ status, reason string }{
+		{statusPaused, ""}, {statusWaiting, "question"}, {statusWaiting, "budget"}, {statusWaiting, "deadline"},
+	} {
+		f := newFixture(t)
+		id := f.startMission(nil)
+		checks, err := f.app.store.Checks(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, check := range checks {
+			if err := f.app.store.SetVerdict(check.ID, 100, "met", judge, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.app.store.SetStatus(id, held.status, held.reason); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.app.finish(f.ctx, f.mission(id), lead, "done"); err == nil {
+			t.Errorf("finished a mission that is %s %s", held.status, held.reason)
+		}
+		if err := f.app.store.SetStatus(id, statusRunning, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.app.finish(f.ctx, f.mission(id), lead, "done"); err != nil {
+			t.Errorf("after the hold: %v", err)
+		}
+	}
+}
+
 func TestPaceRemindsOncePerWindowAndNeverStops(t *testing.T) {
 	f := newFixture(t)
 	id := f.startMission(map[string]any{"pace_amount": 500, "pace_window": "hour"})

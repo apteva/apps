@@ -236,6 +236,15 @@ func (a *App) hold(app *sdk.AppCtx, m *Mission, reason, text string) error {
 // up. It holds the mission only when the operator asked for a hard stop.
 func (a *App) budgetWatch(app *sdk.AppCtx, m *Mission, b *Budget, now time.Time) (bool, error) {
 	marks, notified := b.marks, b.paceNotified
+	// A hard stop looks at the budget itself, not at which messages were
+	// sent: it may be switched on, or the budget cut, when the total is
+	// already used up.
+	if b.HardStop && b.Over {
+		if err := a.store.setBudgetMarks(m.ID, 1<<3-1, notified); err != nil {
+			return false, err
+		}
+		return true, a.hold(app, m, "budget", "The budget is used up. "+b.Line)
+	}
 	if b.Measured {
 		thresholds := []int{50, 80, 100}
 		for bit, at := range thresholds {
@@ -248,12 +257,6 @@ func (a *App) budgetWatch(app *sdk.AppCtx, m *Mission, b *Budget, now time.Time)
 			}
 			text := fmt.Sprintf("%d%% of the budget is used and the mission is %d%% done. %s", b.UsedPercent, m.Percent, b.Line)
 			if at == 100 {
-				if b.HardStop {
-					if err := a.store.setBudgetMarks(m.ID, marks, notified); err != nil {
-						return false, err
-					}
-					return true, a.hold(app, m, "budget", "The budget is used up. "+b.Line)
-				}
 				text = "the budget is used up and the mission is " + fmt.Sprintf("%d%%", m.Percent) + " done. It keeps running. Report with mission_report what is left, how much more it needs and why, and cut whatever is not essential. " + b.Line
 				_ = a.store.AddEvent(m, "budget", 0, "The mission is over its budget. "+b.Line, false)
 			} else {

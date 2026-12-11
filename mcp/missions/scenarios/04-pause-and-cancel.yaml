@@ -1,0 +1,19 @@
+name: missions-pause-and-cancel
+description: When the operator pauses a mission its whole team stops, and cancelling it removes the team.
+timeout: 14m
+max_iterations: 200
+setup:
+  app:
+    path: .
+    spawnable: true
+  # The first agent leads, the second judges.
+  agents: 2
+  driver: [go, -C, .., test, -tags=scenario, -run, '^TestScenario_PauseAndCancel$', -v, -count=1, -timeout=20m, .]
+directive: |
+  You are an agent in a small company. Other apps and people send you work as
+  messages. Do what they ask with the tools you have, and follow the skills of
+  your apps. When there is nothing to do, wait.
+budget:
+  total_tokens: 3000000
+trajectory_assert:
+  - tool_called_with: {tool: agents_create, min_count: 1, success: true}
