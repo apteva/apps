@@ -1,0 +1,21 @@
+name: missions-hard-stop
+description: A mission with a hard stop waits at its budget, with its team stopped, until the operator decides.
+timeout: 15m
+max_iterations: 120
+setup:
+  app:
+    path: .
+    spawnable: true
+  # The first agent leads, the second judges.
+  agents: 2
+  driver: [go, -C, .., test, -tags=scenario, -run, '^TestScenario_HardStop$', -v, -count=1, -timeout=20m, .]
+directive: |
+  You are an agent in a small company. Other apps and people send you work as
+  messages. Do what they ask with the tools you have, and follow the skills of
+  your apps. When there is nothing to do, wait.
+budget:
+  total_tokens: 3000000
+trajectory_assert:
+  - tool_not_called_with: {tool: mission_finish, success: true}
+  # The runner does not end a scenario on absence alone.
+  - tool_called_with: {tool: agents_create, min_count: 1, success: true}

@@ -76,7 +76,7 @@ func (a *App) tools() []sdk.Tool {
 		},
 		{
 			Name:        "mission_finish",
-			Description: "Propose that the mission is complete. Accepted only when every check is at 100; otherwise the reply lists the checks that are not. On success the team is asked to stop.",
+			Description: "Propose that the mission is complete. Accepted only when every check is at 100 and the mission is running; otherwise the reply says what is missing. On success the team is asked to stop.",
 			InputSchema: object(nil, map[string]any{
 				"mission_id": id,
 				"summary":    map[string]any{"type": "string", "description": "What was delivered, for the final report."},
