@@ -25,11 +25,15 @@ func (e *forwardSetupError) Error() string { return e.Message }
 
 const forwardCallerIDRefused = "caller_id_refused"
 
-// carrierRefusedDial reports whether the carrier answered a dial request with
-// a definite refusal, so no call exists. A timeout or a transport error is
-// not one: the carrier may have placed the call, and dialing again could ring
-// the same phone twice.
-func carrierRefusedDial(err error) bool {
+// dialedNothing reports whether a failed dial certainly placed no call: the
+// carrier refused the request, or the request was never sent. A timeout or a
+// transport error is neither: the carrier may have placed the call, and
+// dialing again could ring the same phone twice.
+func dialedNothing(err error) bool {
+	var unsent *notDialedError
+	if errors.As(err, &unsent) {
+		return true
+	}
 	status := carrierErrorStatus(err)
 	return status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
 }
@@ -39,7 +43,7 @@ func carrierRefusedDial(err error) bool {
 // it failed unanswered with a SIP 403, or with no SIP code within moments of
 // being placed. A phone that rang and was declined is not a refusal. It is
 // meant for a leg whose dial request returned (status ringing): a failure of
-// the request itself is judged by carrierRefusedDial.
+// the request itself is judged by dialedNothing.
 func forwardRefusedAfterDial(child *callRow) bool {
 	if child.Status != "failed" || child.AnsweredAt != "" {
 		return false
@@ -240,26 +244,36 @@ func (a *App) placeForwardLeg(ctx *sdk.AppCtx, parent *callRow, leg forwardLeg) 
 	}
 	child := callRow{ID: childID, ThreadID: "external-" + childID, Direction: "outbound", AgentID: 0, CarrierSlug: parent.CarrierSlug, CarrierConnectionID: parent.CarrierConnectionID, CallbackSecret: newSecret(), ToNumber: to, FromNumber: from, IngressPath: "ring_group", Status: "initiated", PlacedAt: now.Format(time.RFC3339), ProjectID: parent.ProjectID, StateExpiresAt: leg.Deadline.Format(time.RFC3339), DeadlineAt: parent.DeadlineAt, MaxDurationSec: maxDuration, MediaRecoveryTimeoutSec: parent.MediaRecoveryTimeoutSec, DurationStartedAt: parent.DurationStartedAt, ConnectedDeadlineAt: parent.ConnectedDeadlineAt, PeerKind: peerKindExternal, RecordingMode: recordingModeOff, RecordingChannels: "dual", RecordingStorageMode: recordingStorageCopy, IdempotencyKey: key}
 	child.AudioBridgeURL = a.peerLoopbackURL(&child)
+	if leg.OfferID != "" {
+		// Before the dial: a request that hangs, or a restart in the middle
+		// of it, must not let a later queue round dial the number again.
+		a.useQueueForward(parent.ID, leg.OfferID)
+	}
 	if err = a.placeOutboundLeg(ctx, carrier, &child, timeout, maxDuration, nil); err != nil {
-		if from != line && carrierRefusedDial(err) {
-			// The carrier refused the caller's number, so no call exists.
-			// Free the offer's slot and ring again, this time showing the
-			// company number. Any other error may have placed a call: the
-			// leg stays attached so a late provider ID is hung up.
+		if leg.OfferID != "" {
+			placed, e := a.db().findCall(childID)
+			if dialedNothing(err) || (e == nil && placed == nil) {
+				a.returnQueueForward(parent.ID, leg.OfferID)
+			}
+		}
+		if from != line && dialedNothing(err) {
+			// The call could not be placed with the caller's number and no
+			// call exists. Free the offer's slot and ring again, this time
+			// showing the company number. Any other error may have placed a
+			// call: the leg stays attached so a late provider ID is hung up.
 			if _, e := ctx.AppDB().Exec(`UPDATE call_legs SET status='finished',offer_id='',transfer_id='',error_message=?,ended_at=? WHERE id=?`, forwardCallerIDRefused, ringTime(time.Now()), childID); e != nil {
 				return e
 			}
-			ctx.Logger().Warn("carrier refused the caller's number; ringing with the company number", "call", parent.ID, "destination", leg.DestinationID, "err", err)
+			ctx.Logger().Warn("not placed with the caller's number; ringing with the company number", "call", parent.ID, "destination", leg.DestinationID, "err", err)
 			return a.placeForwardLeg(ctx, parent, leg)
 		}
-		_, _ = ctx.AppDB().Exec(`UPDATE call_legs SET status='failed',error_message=? WHERE id=?`, err.Error(), childID)
+		// A leg the carrier already reported answered keeps its status: the
+		// caller may be connected to it.
+		_, _ = ctx.AppDB().Exec(`UPDATE call_legs SET status='failed',error_message=? WHERE id=? AND status='placing'`, err.Error(), childID)
 		if leg.OfferID != "" {
 			_, _ = ctx.AppDB().Exec(`UPDATE call_offers SET status='failed',last_error=? WHERE id=? AND status='offered'`, err.Error(), leg.OfferID)
 		}
 		return err
-	}
-	if leg.OfferID != "" {
-		a.queueForwardRang(parent.ID, leg.OfferID)
 	}
 	_, err = ctx.AppDB().Exec(`UPDATE call_legs SET status='ringing',provider_call_id=? WHERE id=? AND status='placing'`, child.CarrierSID, childID)
 	return err
@@ -363,6 +377,17 @@ func (a *App) hangUpOutsideLeg(ctx *sdk.AppCtx, child *callRow) error {
 	return err
 }
 
+// hangUpFailedLeg ends the carrier's side of an outside call that failed here:
+// a dial request can fail although the carrier placed the call.
+func (a *App) hangUpFailedLeg(ctx *sdk.AppCtx, child *callRow) {
+	if child.Status != "failed" || child.CarrierSID == "" {
+		return
+	}
+	if err := a.hangUpOutsideLeg(ctx, child); err != nil {
+		ctx.Logger().Warn("hang up outside leg", "leg", child.ID, "err", err)
+	}
+}
+
 // reconcileTransferLeg moves a transfer's outside leg along: it connects the
 // caller when the leg is answered, ends the transfer when the leg fails, and
 // hangs up whichever side is left when the other ends.
@@ -386,8 +411,9 @@ func (a *App) reconcileTransferLeg(ctx *sdk.AppCtx, childID, parentID, transferI
 	ringing := status == transferRinging
 	connected := status == transferAnswered && answeredLeg == childID
 	// A leg this process failed to place or already canceled is over, even
-	// while its transfer still rings.
-	local := legStatus == "failed" || legStatus == "cancel_pending"
+	// while its transfer still rings. One that has the caller is not: its end
+	// must end the caller's call too.
+	local := !connected && (legStatus == "failed" || legStatus == "cancel_pending")
 	over := local || parent == nil || isTerminalStatus(parent.Status) || (!ringing && !connected)
 	placed, placedErr := time.Parse(time.RFC3339Nano, started)
 	stale := placedErr != nil || time.Since(placed) > forwardLateIDWait
@@ -418,6 +444,13 @@ func (a *App) reconcileTransferLeg(ctx *sdk.AppCtx, childID, parentID, transferI
 			if err = a.db().updateStatus(child.ID, "canceled", "the transfer ended"); err != nil {
 				return err
 			}
+			if legStatus == "placing" && child.CarrierSID != "" {
+				// A SIP dial may have started its dialog between the hang-up
+				// and the status above; from here on it sees the status.
+				if err = a.hangUpOutsideLeg(ctx, child); err != nil {
+					ctx.Logger().Warn("hang up outside leg", "leg", childID, "err", err)
+				}
+			}
 		}
 		next := "canceled"
 		if child.CarrierSID == "" && !stale {
@@ -428,7 +461,9 @@ func (a *App) reconcileTransferLeg(ctx *sdk.AppCtx, childID, parentID, transferI
 	}
 	if isTerminalStatus(child.Status) {
 		if connected {
-			// The person at the outside number hung up.
+			// The person at the outside number hung up, or the dial request
+			// failed after the carrier had connected the call.
+			a.hangUpFailedLeg(ctx, child)
 			if _, message := a.hangupCall(ctx, parent.ID, 0, parent.ProjectID, hangupActor{Initiator: terminationByTelephony, Action: "answered_leg_ended", Path: "ring_leg"}); message != "" {
 				return errors.New(message)
 			}

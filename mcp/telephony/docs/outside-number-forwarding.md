@@ -193,8 +193,9 @@ Two ways, which can be combined:
   the waiting audio. If nobody there takes the call, the wait carries on and
   advisers are offered the caller as before. The ring starts on the queue's
   next round after `after_seconds`, so it can be a few seconds later. A round
-  that could not ring the number (it was busy, or the call could not be
-  placed) does not use the caller's forward: up to three rounds try.
+  that certainly did not ring the number (it was busy, or the carrier refused
+  the call) does not use the caller's forward: up to three rounds try. A dial
+  request that got no answer from the carrier may have rung it, so that does.
 
   While one caller rings at the outside number, the queue's advisers keep
   being offered to the other callers.

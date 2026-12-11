@@ -548,8 +548,8 @@ const queueForwardGroup = "forward_"
 // queueForwardDue reports whether this round rings the queue step's outside
 // number: the caller has waited long enough, the number is free and it has
 // not rung for this visit to the queue yet. The visit's one forward is used
-// when the number rings (see queueForwardRang); a round that could not ring
-// it leaves the forward for a later round, a few times at most.
+// when the number is dialed (see useQueueForward); a round that could not
+// dial it leaves the forward for a later round, a few times at most.
 func (a *App) queueForwardDue(d decisionRecord, q queueNodeConfig) bool {
 	if q.Forward == nil {
 		return false
@@ -585,13 +585,23 @@ func (a *App) queueForwardDue(d decisionRecord, q queueNodeConfig) bool {
 	return n == 1
 }
 
-// queueForwardRang records that a queue step's outside number rang for the
-// caller, which uses this visit's one forward. Offers of anything else than a
-// queue forward change nothing.
-func (a *App) queueForwardRang(callID, offerID string) {
-	_, _ = a.db().db.Exec(`UPDATE call_queue_entries SET forwarded_at=? WHERE call_id=? AND forwarded_at='' AND status IN ('waiting','offering')
+// useQueueForward records that a queue step's outside number is being dialed
+// for the caller, which uses this visit's one forward. Offers of anything else
+// than a queue forward change nothing.
+func (a *App) useQueueForward(callID, offerID string) {
+	a.setQueueForward(callID, offerID, ringTime(time.Now()))
+}
+
+// returnQueueForward gives the visit its forward back: the dial certainly
+// placed no call.
+func (a *App) returnQueueForward(callID, offerID string) {
+	a.setQueueForward(callID, offerID, "")
+}
+
+func (a *App) setQueueForward(callID, offerID, at string) {
+	_, _ = a.db().db.Exec(`UPDATE call_queue_entries SET forwarded_at=? WHERE call_id=? AND (forwarded_at='' OR ?='') AND status IN ('waiting','offering')
 		AND EXISTS(SELECT 1 FROM call_offers o WHERE o.id=? AND substr(o.ring_group_id,1,?)=? AND NOT EXISTS(SELECT 1 FROM ring_groups g WHERE g.id=o.ring_group_id))`,
-		ringTime(time.Now()), callID, offerID, len(queueForwardGroup), queueForwardGroup)
+		at, callID, at, offerID, len(queueForwardGroup), queueForwardGroup)
 }
 
 // queueForwardPlan offers a queued caller to the queue step's outside number.

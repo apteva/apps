@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -11,26 +13,31 @@ import (
 	"github.com/gobwas/ws/wsutil"
 )
 
-// unsureDialPlatform fails a dial without a carrier answer, as a request that
-// timed out does, or holds it until released.
+// unsureDialPlatform fails a dial, without a carrier answer as a request that
+// timed out does, or with a refusal. It can hold the dial until released.
 type unsureDialPlatform struct {
 	ringTestPlatform
 	timeout bool
+	refuse  bool
 	entered chan struct{}
 	release chan struct{}
 }
 
 func (p *unsureDialPlatform) ExecuteIntegrationTool(id int64, tool string, input map[string]any) (*sdk.ExecuteResult, error) {
-	if tool == "dial_call" && p.timeout {
+	dial := tool == "dial_call" || tool == "make_call"
+	if dial && p.release != nil {
+		close(p.entered)
+		<-p.release
+	}
+	if dial && (p.timeout || p.refuse) {
 		p.mu.Lock()
 		p.dialCount++
 		p.integrationCalls = append(p.integrationCalls, integrationCall{Tool: tool, Input: input})
 		p.mu.Unlock()
+		if p.refuse {
+			return &sdk.ExecuteResult{Success: false, Status: 422, Data: json.RawMessage(`{"message":"refused"}`)}, nil
+		}
 		return nil, context.DeadlineExceeded
-	}
-	if tool == "dial_call" && p.release != nil {
-		close(p.entered)
-		<-p.release
 	}
 	return p.ringTestPlatform.ExecuteIntegrationTool(id, tool, input)
 }
@@ -186,8 +193,17 @@ func TestForwardAcceptKeyHoldsTheOfferOpen(t *testing.T) {
 	if status, _ := forwardOfferState(t, db, parent.ID, "d0"); status != "offered" {
 		t.Fatalf("offer %s while the person listens", status)
 	}
-	if fresh, _ := db.findCall(child.ID); app.forwardScreeningOverdue(fresh) {
+	// However long ago the phone was picked up, a running screening is not
+	// overdue; a leg that nothing screens is.
+	fresh, _ := db.findCall(child.ID)
+	fresh.AnsweredAt = ringTime(time.Now().Add(-2 * forwardScreenStartWait))
+	if app.forwardScreeningOverdue(fresh) {
 		t.Fatal("a running screening counted as overdue")
+	}
+	unscreened := *fresh
+	unscreened.ID = "leg_unscreened"
+	if !app.forwardScreeningOverdue(&unscreened) {
+		t.Fatal("a leg nothing screens never counts as overdue")
 	}
 	app.noteLegDigit(child.ID, "1")
 	forwardWait(t, "the caller to be connected", 3*time.Second, func() bool {
@@ -251,10 +267,11 @@ func TestTransferAcceptKeyHoldsTheTransferOpen(t *testing.T) {
 	}
 }
 
-// A transfer that ends while its outside call is still being placed leaves no
-// call ringing: the call is hung up as soon as the carrier names it.
-func TestTransferEndedWhileDialingHangsUpTheCall(t *testing.T) {
-	platform := &unsureDialPlatform{entered: make(chan struct{}), release: make(chan struct{})}
+// dialingTransfer starts a transfer to an outside number and returns while the
+// platform holds its dial request.
+func dialingTransfer(t *testing.T, platform *unsureDialPlatform, id string) (*App, *sdk.AppCtx, callRow, *callTransfer, string) {
+	t.Helper()
+	platform.entered, platform.release = make(chan struct{}), make(chan struct{})
 	ctx := tk.NewAppCtx(t, "apteva.yaml", tk.WithProjectID("project-a"), tk.WithPlatform(platform), tk.WithConfig(map[string]string{"ai_transfer_targets": "mobile"}))
 	previous := globalCtx
 	globalCtx = ctx
@@ -268,7 +285,7 @@ func TestTransferEndedWhileDialingHangsUpTheCall(t *testing.T) {
 	if err := app.db().insertRoute(route); err != nil {
 		t.Fatal(err)
 	}
-	ai := outsideTransferAICall(t, app, "ai-dialing")
+	ai := outsideTransferAICall(t, app, id)
 	tr, err := app.startTransfer(ctx, transferRequest{CallID: ai.ID, ProjectID: "project-a", Source: transferSourceAI, TargetID: "mobile", AgentID: 7})
 	if err != nil {
 		t.Fatal(err)
@@ -282,18 +299,25 @@ func TestTransferEndedWhileDialingHangsUpTheCall(t *testing.T) {
 	if err = app.db().db.QueryRow(`SELECT id FROM call_legs WHERE transfer_id=?`, tr.ID).Scan(&leg); err != nil {
 		t.Fatal(err)
 	}
+	return app, ctx, ai, tr, leg
+}
+
+// A transfer that ends while its outside call is still being placed leaves no
+// call ringing: the call is hung up as soon as the carrier names it.
+func TestTransferEndedWhileDialingHangsUpTheCall(t *testing.T) {
+	platform := &unsureDialPlatform{}
+	app, ctx, _, tr, leg := dialingTransfer(t, platform, "ai-dialing")
 	// The transfer is canceled before the carrier answered the dial request.
 	if !app.finishTransfer(ctx, tr, transferCanceled, "canceled") {
 		t.Fatal("transfer not canceled")
 	}
-	if err = app.runRingLegTick(context.Background(), ctx); err != nil {
+	if err := app.runRingLegTick(context.Background(), ctx); err != nil {
 		t.Fatal(err)
 	}
 	if status, _, _ := forwardLegStatus(t, app.db(), leg); status != "cancel_pending" {
 		t.Fatalf("leg %s while its dial request is out", status)
 	}
-	// A leg that waits for its provider ID is left out of the work batch.
-	if err = app.runRingLegTick(context.Background(), ctx); err != nil {
+	if err := app.runRingLegTick(context.Background(), ctx); err != nil {
 		t.Fatal(err)
 	}
 	if hangups := platform.calls("hangup_call"); len(hangups) != 0 {
@@ -304,7 +328,7 @@ func TestTransferEndedWhileDialingHangsUpTheCall(t *testing.T) {
 		child, _ := app.db().findCall(leg)
 		return child != nil && child.CarrierSID != ""
 	})
-	if err = app.runRingLegTick(context.Background(), ctx); err != nil {
+	if err := app.runRingLegTick(context.Background(), ctx); err != nil {
 		t.Fatal(err)
 	}
 	hangups := platform.calls("hangup_call")
@@ -313,6 +337,71 @@ func TestTransferEndedWhileDialingHangsUpTheCall(t *testing.T) {
 	}
 	if status, _, _ := forwardLegStatus(t, app.db(), leg); status != "canceled" {
 		t.Fatalf("leg %s after the call was ended", status)
+	}
+}
+
+// The outside phone answers while the dial request is still out, and the
+// request then fails. The caller was connected to that phone: their call ends
+// instead of being left silent, and so does the outside call.
+func TestTransferAnsweredBeforeItsDialFailsEndsTheCall(t *testing.T) {
+	platform := &unsureDialPlatform{timeout: true}
+	app, ctx, ai, tr, leg := dialingTransfer(t, platform, "ai-early")
+	if err := app.db().updateCarrierIdentity(leg, "telnyx-early", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.db().updateStatus(leg, "in-progress", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.runRingLegTick(context.Background(), ctx); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := transferTestStatus(t, app, ai.ID); status != transferAnswered {
+		t.Fatalf("transfer %s after the phone answered", status)
+	}
+	<-tr.done
+	close(platform.release)
+	forwardWait(t, "the dial request to fail", 3*time.Second, func() bool {
+		child, _ := app.db().findCall(leg)
+		return child != nil && child.Status == "failed"
+	})
+	if err := app.runRingLegTick(context.Background(), ctx); err != nil {
+		t.Fatal(err)
+	}
+	if caller, _ := app.db().findCall(ai.ID); !isTerminalStatus(caller.Status) {
+		t.Fatalf("caller left on a silent call: %s", caller.Status)
+	}
+	ended := false
+	for _, c := range platform.calls("hangup_call") {
+		ended = ended || c.Input["call_control_id"] == "telnyx-early"
+	}
+	if !ended {
+		t.Fatal("outside call left open")
+	}
+	if status, _, _ := forwardLegStatus(t, app.db(), leg); status != "finished" {
+		t.Fatalf("leg %s after the call ended", status)
+	}
+}
+
+// Only a dial that certainly placed no call may be tried again.
+func TestForwardKnowsWhenNothingWasDialed(t *testing.T) {
+	g := &sipGateway{cfg: directSIPTestConfig()}
+	g.cfg.SRTPMode = sipSRTPRequired
+	trunk := g.startSIPOutbound(&callRow{ID: "leg_trunk", Direction: "outbound", CarrierSlug: "telnyx"}, didwwSIPSettings{secure: false}, 30, 60)
+	for name, tc := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"refused":             {fmt.Errorf("telnyx dial_call failed: %w", &carrierHTTPError{status: 422}), true},
+		"trunk never sent it": {trunk, true},
+		"request timeout":     {&carrierHTTPError{status: 408}, false},
+		"rate limited":        {&carrierHTTPError{status: 429}, false},
+		"carrier error":       {&carrierHTTPError{status: 502}, false},
+		"no answer":           {context.DeadlineExceeded, false},
+		"INVITE not answered": {errors.New("Outbound SIP INVITE: connection reset"), false},
+	} {
+		if tc.err == nil || dialedNothing(tc.err) != tc.want {
+			t.Errorf("%s: %v counted as dialed nothing: %v", name, tc.err, !tc.want)
+		}
 	}
 }
 
@@ -335,6 +424,10 @@ func TestTransferLegWithoutACallIsClosed(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+	// Legs that wait for their provider ID never crowd out the others.
+	for i := 0; i < 100; i++ {
+		insert(fmt.Sprintf("leg_crowd_%03d", i), "cancel_pending", time.Minute, true)
 	}
 	insert("leg_nocall", "failed", time.Second, false)
 	insert("leg_waiting", "cancel_pending", time.Minute, true)
@@ -391,41 +484,40 @@ func (f *queueTestFixture) forwardRound(t *testing.T, callID string) ringOffer {
 	return offers[0]
 }
 
-// A round that could not ring the outside number leaves the visit's forward
-// for a later round, a few times at most. Once the number has rung the
-// forward is used.
+func (f *queueTestFixture) forwardedAt(t *testing.T, callID string) string {
+	t.Helper()
+	var at string
+	if err := f.db.db.QueryRow(`SELECT forwarded_at FROM call_queue_entries WHERE call_id=?`, callID).Scan(&at); err != nil {
+		t.Fatal(err)
+	}
+	return at
+}
+
+// ringForward lets the ring worker dial a forward round's number.
+func (f *queueTestFixture) ringForward(t *testing.T, platform sdk.PlatformClient, callID string, d decisionRecord) {
+	t.Helper()
+	ctx := sdk.NewAppCtxForTest(&sdk.Manifest{}, f.db.db, sdk.Config{}, platform, nil).WithProject("p1")
+	if err := f.a.tickRingRun(ctx, "ring_"+callID+"_"+d.NodeID, callID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A round whose dial the carrier refused leaves the visit's forward for a
+// later round, a few times at most. A dial that rings uses it.
 func TestQueueForwardIsUsedOnlyWhenTheNumberRings(t *testing.T) {
 	f, q := queueForwardFixture(t, nil)
-	forwarded := func() string {
-		var at string
-		_ = f.db.db.QueryRow(`SELECT forwarded_at FROM call_queue_entries WHERE call_id='c1'`).Scan(&at)
-		return at
-	}
-	fail := func(offer ringOffer, node string) {
-		t.Helper()
-		// The number could not be rung: the offer fails and the round ends.
-		for _, statement := range []string{`UPDATE call_ring_runs SET status='exhausted' WHERE call_id='c1'`, `UPDATE call_offers SET status='failed',last_error='dial failed' WHERE call_id='c1' AND status='offered'`} {
-			if _, err := f.db.db.Exec(statement); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := f.a.finishRingRun(f.ctx, "ring_c1_"+node, "c1", node); err != nil {
-			t.Fatal(err)
-		}
-	}
-	offer := f.forwardRound(t, "c1")
-	if forwarded() != "" {
-		t.Fatal("forward used before the number rang")
-	}
-	fail(offer, "q")
-	// The next rounds try again; the third failure is the last.
-	for attempt := 2; attempt <= queueForwardAttempts; attempt++ {
+	refused := &unsureDialPlatform{refuse: true}
+	for attempt := 1; attempt <= queueForwardAttempts; attempt++ {
 		d := f.decision(t, "c1", "pending")
-		offer = f.forwardRound(t, "c1")
-		if forwarded() != "" {
-			t.Fatal("forward used before the number rang")
+		f.forwardRound(t, "c1")
+		f.ringForward(t, refused, "c1", d) // dials, and the carrier refuses
+		if dials := len(refused.calls("make_call")); dials != attempt {
+			t.Fatalf("round %d dialed %d times", attempt, dials)
 		}
-		fail(offer, d.NodeID)
+		if f.forwardedAt(t, "c1") != "" {
+			t.Fatal("forward used by a number that never rang")
+		}
+		f.ringForward(t, refused, "c1", d) // back to the queue
 	}
 	if f.a.queueForwardDue(f.decision(t, "c1", "pending"), q) {
 		t.Fatalf("forward tried more than %d times", queueForwardAttempts)
@@ -436,15 +528,10 @@ func TestQueueForwardIsUsedOnlyWhenTheNumberRings(t *testing.T) {
 	if _, err := f.db.db.Exec(`UPDATE call_queue_entries SET entered_at=? WHERE call_id='c2'`, ringTime(time.Now().Add(-31*time.Second))); err != nil {
 		t.Fatal(err)
 	}
-	offer = f.forwardRound(t, "c2")
-	ring := sdk.NewAppCtxForTest(&sdk.Manifest{}, f.db.db, sdk.Config{}, &ringTestPlatform{}, nil).WithProject("p1")
-	caller, _ := f.db.findCall("c2")
-	if err := f.a.startRingLeg(ring, caller, offer); err != nil {
-		t.Fatal(err)
-	}
-	var at string
-	_ = f.db.db.QueryRow(`SELECT forwarded_at FROM call_queue_entries WHERE call_id='c2'`).Scan(&at)
-	if at == "" {
+	d2 := f.decision(t, "c2", "pending")
+	f.forwardRound(t, "c2")
+	f.ringForward(t, &ringTestPlatform{}, "c2", d2)
+	if f.forwardedAt(t, "c2") == "" {
 		t.Fatal("forward not used once the number rang")
 	}
 	// An offer to one of the queue's own advisers uses nothing.
@@ -457,10 +544,45 @@ func TestQueueForwardIsUsedOnlyWhenTheNumberRings(t *testing.T) {
 	if err != nil || len(advisers) != 1 || advisers[0].DestinationID != "alice" {
 		t.Fatalf("adviser offer: %+v %v", advisers, err)
 	}
-	f.a.queueForwardRang("c3", advisers[0].ID)
-	_ = f.db.db.QueryRow(`SELECT forwarded_at FROM call_queue_entries WHERE call_id='c3'`).Scan(&at)
-	if at != "" {
+	f.a.useQueueForward("c3", advisers[0].ID)
+	if f.forwardedAt(t, "c3") != "" {
 		t.Fatal("an adviser offer used the forward")
+	}
+}
+
+// A queue forward whose dial got no answer from the carrier may have rung the
+// phone: it is used, from the moment the request goes out, and no later round
+// dials that number again.
+func TestQueueForwardUnsureDialIsNotTriedAgain(t *testing.T) {
+	f, q := queueForwardFixture(t, nil)
+	platform := &unsureDialPlatform{timeout: true, entered: make(chan struct{}), release: make(chan struct{})}
+	d := f.decision(t, "c1", "pending")
+	f.forwardRound(t, "c1")
+	ctx := sdk.NewAppCtxForTest(&sdk.Manifest{}, f.db.db, sdk.Config{}, platform, nil).WithProject("p1")
+	dialed := make(chan error, 1)
+	go func() { dialed <- f.a.tickRingRun(ctx, "ring_c1_"+d.NodeID, "c1") }()
+	select {
+	case <-platform.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("outside call not dialed")
+	}
+	if f.forwardedAt(t, "c1") == "" {
+		t.Fatal("forward still free while its dial request is out")
+	}
+	close(platform.release)
+	if err := <-dialed; err != nil {
+		t.Fatal(err)
+	}
+	if f.forwardedAt(t, "c1") == "" {
+		t.Fatal("forward given back after a dial that may have rung")
+	}
+	platform.release = nil
+	f.ringForward(t, platform, "c1", d) // back to the queue
+	if f.a.queueForwardDue(f.decision(t, "c1", "pending"), q) {
+		t.Fatal("a number that may have rung is dialed again")
+	}
+	if dials := platform.calls("make_call"); len(dials) != 1 {
+		t.Fatalf("dialed %d times", len(dials))
 	}
 }
 

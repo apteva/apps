@@ -22,10 +22,10 @@ func (c *sipOutboundCarrier) ControlFeatures() carrierControlFeatures {
 }
 func (c *sipOutboundCarrier) Place(_ *sdk.AppCtx, req carrierPlaceRequest) (*carrierPlaceResult, error) {
 	if _, err := genericOutboundSIPSettings(c.provider, c.fields); err != nil {
-		return nil, err
+		return nil, &notDialedError{err}
 	}
 	if !validE164(req.To) || !validE164(req.From) || req.CallID == "" {
-		return nil, errors.New("outbound SIP requires E.164 caller ID, destination and call ID")
+		return nil, &notDialedError{errors.New("outbound SIP requires E.164 caller ID, destination and call ID")}
 	}
 	if req.MachineDetection != "" && req.MachineDetection != machineDetectionOff {
 		return nil, errors.New("direct SIP does not support provider answering machine detection; select off or programmable transport")
@@ -36,20 +36,27 @@ func (c *sipOutboundCarrier) Place(_ *sdk.AppCtx, req carrierPlaceRequest) (*car
 func (c *sipOutboundCarrier) StartPlacedCall(ctx *sdk.AppCtx, row *callRow) error {
 	settings, err := genericOutboundSIPSettings(c.provider, c.fields)
 	if err != nil {
-		return err
+		return &notDialedError{err}
 	}
 	if err = c.app.ensureSIPGateway(ctx); err != nil {
-		return fmt.Errorf("prepare outbound SIP gateway: %w", err)
+		return &notDialedError{fmt.Errorf("prepare outbound SIP gateway: %w", err)}
 	}
 	g := c.app.directSIPGateway()
 	if g == nil {
-		return errors.New("outbound SIP gateway unavailable")
+		return &notDialedError{errors.New("outbound SIP gateway unavailable")}
 	}
 	return g.startSIPOutbound(row, settings, c.timeoutSec, c.maxDurationSec)
 }
 func (c *sipOutboundCarrier) Hangup(_ *sdk.AppCtx, row *callRow) error {
 	return hangupOutboundSIP(c.app, row)
 }
+
+// notDialedError is an outbound call that failed before anything was sent to
+// the carrier, so no call exists.
+type notDialedError struct{ err error }
+
+func (e *notDialedError) Error() string { return e.err.Error() }
+func (e *notDialedError) Unwrap() error { return e.err }
 
 // errOutboundSIPGone is a hang-up of an outbound SIP call that has no dialog
 // left: it already ended.

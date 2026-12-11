@@ -513,8 +513,8 @@ func TestQueueForwardsToOutsideNumberAfterWait(t *testing.T) {
 	if err != nil || len(offers) != 1 || offers[0].DestinationID != "mobile" || offers[0].Kind != "pstn" {
 		t.Fatalf("offers: %+v %v", offers, err)
 	}
-	// The mobile rings: that uses this visit's one forward.
-	f.a.queueForwardRang("c1", offers[0].ID)
+	// The mobile is dialed: that uses this visit's one forward.
+	f.a.useQueueForward("c1", offers[0].ID)
 	if f.a.queueForwardDue(d, q) {
 		t.Fatal("a second forward in the same visit")
 	}
