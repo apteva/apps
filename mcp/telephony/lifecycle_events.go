@@ -781,6 +781,7 @@ func (a *App) toolCallGet(_ context.Context, ctx *sdk.AppCtx, args map[string]an
 	}
 	public := reconciliationCallPublic(*call)
 	public["peer_kind"] = call.PeerKind
+	a.attachForwarded(projectID, []callRow{*call}, []map[string]any{public})
 	public["routing_flow_id"] = call.RoutingFlowID
 	var signaling map[string][]string
 	if json.Unmarshal([]byte(call.CarrierSignalingJSON), &signaling) == nil && len(signaling) > 0 {

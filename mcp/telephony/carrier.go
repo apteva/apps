@@ -440,6 +440,13 @@ func (c *telnyxCarrier) Place(ctx *sdk.AppCtx, req carrierPlaceRequest) (*carrie
 	}
 	applyTelnyxMediaProfile(input)
 	applyTelnyxMachineDetection(input, req)
+	if link := c.fields["link_to"]; link != "" {
+		// A forward that shows the caller's own number: Telnyx accepts a
+		// number it does not own on a call tied to the inbound call. The
+		// audio still goes through Telephony, so Telnyx bridges nothing.
+		input["link_to"] = link
+		input["bridge_intent"] = true
+	}
 	if req.RecordingMode == recordingModeAlways {
 		input["record"] = "record-from-answer"
 		input["record_channels"] = telnyxRecordingChannels(req.RecordingChannels)

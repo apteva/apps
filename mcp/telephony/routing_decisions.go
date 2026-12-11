@@ -37,6 +37,9 @@ type decisionResponse struct {
 	ReservationID string `json:"reservation_id,omitempty"`
 	RingTimeout   int    `json:"ring_timeout_seconds,omitempty"`
 	RetryAfterSec int    `json:"retry_after_seconds,omitempty"`
+	// forward marks a queue round that rings the step's outside number. Only
+	// Telephony sets it; a routing function cannot.
+	forward bool
 }
 type decisionRecord struct {
 	ID              string          `json:"decision_id"`
@@ -469,6 +472,10 @@ func (a *App) decisionPlan(row *callRow, d decisionRecord, response decisionResp
 	if n.Type == "queue" {
 		q, _, _ := parseQueueNode(n)
 		queueID = q.QueueID
+		if response.forward && q.Forward != nil {
+			p, e := a.queueForwardPlan(row, d, ex, raw, q)
+			return p, destinationCapacity{}, e
+		}
 		if q.Selection == "ring_group" {
 			p, e := a.queueRingGroupPlan(row, d, ex, raw, q)
 			return p, destinationCapacity{}, e
@@ -708,7 +715,13 @@ func (a *App) invokeDecision(rpcCtx context.Context, ctx *sdk.AppCtx, d decision
 		return decisionResponse{}, "invalid_config", time.Time{}
 	}
 	if n.Type == "queue" {
-		if q, _, _ := parseQueueNode(n); q.Selection == "ring_group" {
+		q, _, _ := parseQueueNode(n)
+		if a.queueForwardDue(d, q) {
+			// No destination_id: that names a browser adviser whose capacity is
+			// reserved. The outside number comes from the queue step.
+			return decisionResponse{DecisionID: d.ID, Action: "offer", forward: true}, "", time.Now()
+		}
+		if q.Selection == "ring_group" {
 			response, reason := a.localQueueRingDecision(d, ex, q)
 			return response, reason, time.Now()
 		}

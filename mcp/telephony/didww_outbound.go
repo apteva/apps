@@ -273,6 +273,11 @@ func (g *sipGateway) startSIPOutbound(row *callRow, settings didwwSIPSettings, t
 	if row.CarrierSlug == "telnyx" && settings.anchorUsername != "" {
 		headers = append(headers, sip.NewHeader("X-Telnyx-Username", settings.anchorUsername))
 	}
+	if diverted := g.app.forwardDiversion(row); diverted != "" {
+		// A forward that shows the caller's own number names the number the
+		// caller dialed, which the carrier checks against the account.
+		headers = append(headers, sip.NewHeader("Diversion", "<sip:"+diverted+"@"+settings.host+">;reason=unconditional"))
+	}
 	dialog, err := g.outboundDialogs.Invite(inviteCtx, recipient, body, headers...)
 	if err != nil {
 		cancel()

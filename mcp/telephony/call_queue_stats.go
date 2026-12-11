@@ -12,6 +12,7 @@ type queueStats struct {
 	Name              string  `json:"name"`
 	Entered           int     `json:"entered"`
 	Connected         int     `json:"connected"`
+	Forwarded         int     `json:"forwarded"` // of connected: answered by an outside number
 	Abandoned         int     `json:"abandoned"`
 	TimedOut          int     `json:"timed_out"`
 	Callback          int     `json:"callback"`
@@ -65,15 +66,25 @@ func (a *App) queueStatistics(project, queueID, fromRaw, toRaw string) (map[stri
 	if queueID != "" && len(order) == 0 {
 		return nil, errors.New("unknown queue")
 	}
-	rows, err := a.db().db.Query(`SELECT queue_id,status,entered_at,connected_at,ended_at FROM call_queue_entries WHERE project_id=? AND entered_at>=? AND entered_at<?`, project, ringTime(from), ringTime(to))
+	outside := map[string]bool{}
+	destinations, err := a.listRoutingDestinations(project)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range destinations {
+		if d.Kind == "pstn" || d.Kind == "sip" {
+			outside[d.ID] = true
+		}
+	}
+	rows, err := a.db().db.Query(`SELECT queue_id,status,entered_at,connected_at,ended_at,destination_id FROM call_queue_entries WHERE project_id=? AND entered_at>=? AND entered_at<?`, project, ringTime(from), ringTime(to))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	now := time.Now()
 	for rows.Next() {
-		var q, status, entered, connected, ended string
-		if err := rows.Scan(&q, &status, &entered, &connected, &ended); err != nil {
+		var q, status, entered, connected, ended, destination string
+		if err := rows.Scan(&q, &status, &entered, &connected, &ended, &destination); err != nil {
 			return nil, err
 		}
 		s := byID[q]
@@ -93,6 +104,9 @@ func (a *App) queueStatistics(project, queueID, fromRaw, toRaw string) (map[stri
 		case "connected":
 			w := wait(connected)
 			s.Connected++
+			if outside[destination] {
+				s.Forwarded++
+			}
 			s.sumAnswered += w
 			s.MaxWaitAnswered = max(s.MaxWaitAnswered, int(w))
 			if w <= 30 {

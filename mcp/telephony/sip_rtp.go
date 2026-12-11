@@ -1061,6 +1061,8 @@ func (a *App) bridgeSIPMedia(session sipBridgeSession) (handedOver bool) {
 		defer cancel()
 		media.finishEarlyReceiver()
 		buffer := make([]byte, 4096)
+		var lastKeyEvent uint32
+		var haveKeyEvent bool
 		for {
 			_ = media.conn.SetReadDeadline(time.Now().Add(time.Second))
 			n, source, err := media.readPacket(buffer)
@@ -1102,6 +1104,13 @@ func (a *App) bridgeSIPMedia(session sipBridgeSession) (handedOver bool) {
 					jitter.control(packet.SequenceNumber)
 				}
 				a.observeAICaller(row, true, time.Now().UTC(), policyGeneration)
+				// One key per telephone event: its end packets repeat.
+				if len(packet.Payload) >= 4 && packet.Payload[1]&0x80 != 0 && (!haveKeyEvent || packet.Timestamp != lastKeyEvent) {
+					if d := int(packet.Payload[0]); d < 16 {
+						lastKeyEvent, haveKeyEvent = packet.Timestamp, true
+						a.noteLegDigit(row.ID, string("0123456789*#ABCD"[d]))
+					}
+				}
 				continue
 			}
 			if mode := media.remoteMode.Load(); mode == 2 || mode == 3 {

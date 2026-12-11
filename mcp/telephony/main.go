@@ -49,7 +49,7 @@ const manifestYAML = `schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.35.0
+version: 0.36.0
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -195,8 +195,8 @@ provides:
     - { name: telephony_pending_calls, description: "List pending inbound calls for the calling agent." }
     - { name: telephony_hangup,       description: "End an active call. Args: call_id." }
     - { name: telephony_send_dtmf,    description: "Press keypad keys (DTMF) on a connected call. Args: call_id, digits, idempotency_key?." }
-    - { name: telephony_transfer_call, description: "Transfer the current AI call to an adviser destination or ring group: browsers ring while the caller hears hold music. Waits for the outcome; on no answer the call returns to the AI or is ended. Args: call_id, target_id, note?, timeout_seconds?, if_no_answer? (return|hangup)." }
-    - { name: telephony_transfer_targets, description: "List the adviser destinations and ring groups the calling AI may transfer to." }
+    - { name: telephony_transfer_call, description: "Transfer the current AI call to an adviser destination, a ring group or an allowed outside number: the target rings while the caller hears hold music. Waits for the outcome; on no answer the call returns to the AI or is ended. Args: call_id, target_id, note?, timeout_seconds?, if_no_answer? (return|hangup)." }
+    - { name: telephony_transfer_targets, description: "List the adviser destinations, ring groups and outside numbers the calling AI may transfer to." }
     - { name: telephony_active_calls, description: "List ongoing calls with thread IDs and durations." }
     - { name: telephony_calls_list, description: "List calls updated since a cursor or timestamp for event reconciliation." }
     - { name: telephony_live_occupancy, description: "Read a complete project-scoped snapshot of active human call ownership; optionally filter by direction." }
@@ -212,6 +212,9 @@ provides:
     - { name: telephony_recording_settings_get, description: "Get the project's recording and durable-storage policy." }
     - { name: telephony_recording_settings_set, description: "Set recording policy for future calls. Args: default_mode?, channels?, storage_mode?, storage_format?, retention_days?, max_file_bytes?." }
     - { name: telephony_outbound_transport, description: "Read or configure outbound account/number transport for new calls, including automatic SIP setup. Platform principal only; SIP credentials are write-only." }
+    - { name: telephony_forwarding_rules_get, description: "Read the project's rules for forwarding calls to outside numbers: allowed countries and premium-rate blocking." }
+    - { name: telephony_forwarding_rules_set, description: "Set the project's rules for forwarding calls to outside numbers. Args: allowed_country_codes? (calling codes such as [\"33\",\"32\"]; empty = the countries of the project's own numbers; [\"*\"] = any country), block_premium? (boolean)." }
+    - { name: telephony_forwarding_usage, description: "Per outside number in a period: outside calls placed, answered, and talk seconds. Args: from?, to? (RFC 3339; default the last 24 hours)." }
     - { name: telephony_outbound_settings_get, description: "Get outbound call defaults: answering machine detection mode and action." }
     - { name: telephony_outbound_settings_set, description: "Set outbound call defaults for future calls. Args: machine_detection? (off|detect|premium), machine_detection_action? (notify|hangup), default_timeout_sec? (0 keeps built-in defaults)." }
     - { name: telephony_recordings_list, description: "List call recordings. Agents see recordings of their own calls; platform callers see the whole project. Args: call_id?, limit?." }
@@ -516,7 +519,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.35.0
+    ref: telephony/v0.36.0
     entry: mcp/telephony
   port: 8080
   health_check: /health
@@ -573,7 +576,7 @@ config_schema:
   - { name: sip_rtp_port_min, type: text, default: "20000", label: "First RTP UDP port" }
   - { name: sip_rtp_port_max, type: text, default: "20199", label: "Last RTP UDP port" }
   - { name: sip_srtp, type: select, default: "preferred", label: "Media encryption", options: [required, preferred, disabled] }
-  - { name: ai_transfer_targets, type: text, label: "AI transfer targets", description: "Comma-separated browser destination and ring group IDs an AI may transfer calls to with telephony_transfer_call. Empty allows every enabled browser destination and ring group in the project." }
+  - { name: ai_transfer_targets, type: text, label: "AI transfer targets", description: "Comma-separated destination and ring group IDs an AI may transfer calls to with telephony_transfer_call. Empty allows every enabled browser destination and ring group in the project. An outside number (telephone or SIP destination) is allowed only when its ID is listed here." }
   - { name: max_call_listeners, type: text, default: "4", label: "Maximum listeners per call", description: "Independent listening/coaching sessions, limited to 1–16. Requires explicit listening/coaching access." }
   - { name: sip_max_sessions, type: text, default: "100", label: "Maximum SIP sessions" }
   - { name: sip_allow_insecure_signaling, type: toggle, default: "false", label: "Allow UDP or TCP signaling" }
@@ -601,8 +604,10 @@ type App struct {
 	// Call transfers that are ringing, the calls whose caller audio to the AI
 	// is parked, and direct SIP bridges that may hand over to a new peer.
 	transfers          transferRegistry
-	parkedCalls        sync.Map // call ID → struct{}
-	sipBridgeHandovers sync.Map // call ID → *sipBridgeHandover
+	legDigits          legDigitHub // keys pressed on outside legs that are being screened
+	ringAudio          sync.Map    // call ID → true while carrier-played music covers an outside ring
+	parkedCalls        sync.Map    // call ID → struct{}
+	sipBridgeHandovers sync.Map    // call ID → *sipBridgeHandover
 	// Call id → lifecycleFacts of a hang-up or reject in flight.
 	terminationRequests sync.Map
 	mediaBridges        carrierBridgeRegistry
@@ -1120,13 +1125,13 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name: "telephony_transfer_call",
-			Description: "Transfer the current call to a human adviser: their browsers ring while the caller hears hold music, and you hear nothing. " +
-				"Tell the caller you are transferring them before you call this. It waits until the transfer ends: when an adviser answers they have the call and your part is over; " +
+			Description: "Transfer the current call to a human: an adviser's browser, a ring group or an allowed outside number rings while the caller hears hold music, and you hear nothing. " +
+				"Tell the caller you are transferring them before you call this. It waits until the transfer ends: when someone answers they have the call and your part is over; " +
 				"when nobody answers you are back with the caller, or the call is ended if if_no_answer is hangup. " +
 				"Args: call_id (required), target_id (required; from telephony_transfer_targets), note (optional, shown to the adviser), timeout_seconds (optional, 10-90, default 30), if_no_answer (optional: return or hangup, default return).",
 			InputSchema: schemaObject(map[string]any{
 				"call_id":         map[string]any{"type": "string", "description": "The current call's id."},
-				"target_id":       map[string]any{"type": "string", "description": "Adviser destination or ring group id from telephony_transfer_targets."},
+				"target_id":       map[string]any{"type": "string", "description": "Adviser destination, ring group or outside number id from telephony_transfer_targets."},
 				"note":            map[string]any{"type": "string", "description": "Short context for the adviser, e.g. the caller's name and what they need. At most 500 characters."},
 				"timeout_seconds": map[string]any{"type": "integer", "description": "How long the advisers' browsers ring, 10-90 seconds. Default 30."},
 				"if_no_answer":    map[string]any{"type": "string", "enum": []string{"return", "hangup"}, "description": "return (default): you get the caller back. hangup: the call is ended."},
@@ -1135,7 +1140,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "telephony_transfer_targets",
-			Description: "List the advisers and ring groups you may transfer a call to with telephony_transfer_call.",
+			Description: "List the advisers, ring groups and outside numbers you may transfer a call to with telephony_transfer_call. An outside number has kind outside_number.",
 			InputSchema: schemaObject(map[string]any{}, nil),
 			HandlerCtx:  a.toolTransferTargets,
 		},
@@ -1244,6 +1249,31 @@ func (a *App) MCPTools() []sdk.Tool {
 				"username": map[string]any{"type": "string"}, "password": map[string]any{"type": "string"},
 			}, []string{"carrier_connection_id"}),
 			HandlerCtx: a.toolOutboundTransport,
+		},
+		{
+			Name:        "telephony_forwarding_rules_get",
+			Description: "Read the project's rules for forwarding calls to outside numbers (telephone and SIP destinations): allowed_country_codes, block_premium, and effective_country_codes (what the rules allow right now).",
+			InputSchema: schemaObject(map[string]any{}, nil),
+			HandlerCtx:  a.toolForwardingRulesGet,
+		},
+		{
+			Name: "telephony_forwarding_rules_set",
+			Description: "Set the project's rules for forwarding calls to outside numbers. Every forward is checked against them before a second call is placed. " +
+				"Args: allowed_country_codes (calling codes without the plus sign, e.g. [\"33\",\"32\"]; an empty list allows the countries of the project's own numbers; [\"*\"] allows any country), block_premium (refuse known premium-rate and satellite ranges; default true). Omitted arguments keep their value.",
+			InputSchema: schemaObject(map[string]any{
+				"allowed_country_codes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Country calling codes without the plus sign. Empty: the countries of the project's own numbers. [\"*\"]: any country."},
+				"block_premium":         map[string]any{"type": "boolean", "description": "Refuse known premium-rate and satellite ranges."},
+			}, nil),
+			HandlerCtx: a.toolForwardingRulesSet,
+		},
+		{
+			Name:        "telephony_forwarding_usage",
+			Description: "What each outside number took in a period: rings (outside calls placed to it), answered, and seconds of talk time. Args: from, to (RFC 3339; default the last 24 hours, at most 93 days).",
+			InputSchema: schemaObject(map[string]any{
+				"from": map[string]any{"type": "string", "description": "Start of the period, RFC 3339."},
+				"to":   map[string]any{"type": "string", "description": "End of the period, RFC 3339."},
+			}, nil),
+			HandlerCtx: a.toolForwardingUsage,
 		},
 		{
 			Name:        "telephony_outbound_settings_get",
@@ -2891,6 +2921,7 @@ func (a *App) answerInboundCarrierCall(ctx *sdk.AppCtx, row *callRow, requests .
 		// the already-answered leg; issuing answer_call twice is rejected by the
 		// carrier and leaves the browser stuck in "answering".
 		if carrierAnswerObserved(row) {
+			a.stopCarrierRingAudio(ctx, row)
 			if err := a.stopTelnyxQueueAudio(ctx, row); err != nil {
 				return err
 			}
@@ -3779,6 +3810,7 @@ func (a *App) handleTelnyxInbound(w http.ResponseWriter, r *http.Request) {
 			case "call.dtmf.received":
 				if validDTMFDigits(event.Data.Payload.Digit) {
 					a.observeAICaller(row, true, time.Now().UTC())
+					a.noteLegDigit(row.ID, strings.TrimSpace(event.Data.Payload.Digit))
 				}
 				if queued, err := a.telnyxQueueDigit(ctx, row, strings.TrimSpace(event.Data.Payload.Digit)); queued && err != nil {
 					ctx.Logger().Warn("queue callback key", "call", row.ID, "err", err)
@@ -4516,6 +4548,9 @@ func callsPanelPublic(rows []callRow, includeDiagnostics ...bool) []map[string]a
 
 func (a *App) callsPanelForRequest(r *http.Request, rows []callRow, diagnostics bool) []map[string]any {
 	out := callsPanelPublic(rows, diagnostics)
+	if len(rows) > 0 {
+		a.attachForwarded(rows[0].ProjectID, rows, out)
+	}
 	for i := range rows {
 		supported, reason := a.listenerCapability(&rows[i])
 		out[i]["listen_supported"] = supported

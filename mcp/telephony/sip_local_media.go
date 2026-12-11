@@ -438,6 +438,13 @@ func (s *sipSession) runLocalPlan(appCtx *sdk.AppCtx, plan *inboundRoutingPlan, 
 		prompt += plan.Prompt
 	}
 	interactive := prompt != "" || plan.TerminalType == "dtmf_menu" || plan.TerminalType == "voicemail"
+	if !interactive && row.CarrierAnsweredAt != "" {
+		// An answered caller hears music or ringing, not silence, while an
+		// outside phone rings.
+		if kind := forwardCallerAudio(plan); kind != "" {
+			return s.playRingAudio(appCtx, plan, ctx, kind)
+		}
+	}
 	if interactive {
 		s.local.mu.Lock()
 		digits, cfg := s.local.digits, s.local.config

@@ -9,7 +9,7 @@ interface LiveCall {
   phase: "ringing" | "queued" | "in_progress" | "on_hold";
   number: string;
   remote: string;
-  answered_by: "person" | "ai" | "";
+  answered_by: "person" | "ai" | "outside_number" | "";
   handler: string;
   started_at: string;
   answered_at?: string;

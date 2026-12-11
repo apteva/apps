@@ -529,6 +529,72 @@ func (a *App) queueRingGroupPlan(row *callRow, d decisionRecord, ex routingExecu
 	return p, nil
 }
 
+// queueForwardDue reports whether this round rings the queue step's outside
+// number: the caller has waited long enough, the number is free and this
+// visit to the queue has not been forwarded yet. A true result consumes the
+// visit's one forward.
+func (a *App) queueForwardDue(d decisionRecord, q queueNodeConfig) bool {
+	if q.Forward == nil {
+		return false
+	}
+	entry, err := a.activeQueueEntry(d.CallID)
+	if err != nil || entry == nil || entry.QueueID != q.QueueID {
+		return false
+	}
+	entered, err := time.Parse(time.RFC3339Nano, entry.EnteredAt)
+	if err != nil || time.Since(entered) < time.Duration(q.Forward.AfterSeconds)*time.Second {
+		return false
+	}
+	dest, err := a.findRoutingDestination(d.ProjectID, q.Forward.DestinationID)
+	if err != nil || dest == nil || !dest.Enabled {
+		return false
+	}
+	if limit := forwardSettingsOf(dest.ConfigJSON).CallLimit; limit > 0 {
+		tx, err := a.db().db.Begin()
+		if err != nil {
+			return false
+		}
+		busy, err := forwardBusyTx(tx, d.ProjectID, dest.ID, d.CallID, time.Now())
+		tx.Rollback()
+		if err != nil || busy >= limit {
+			return false // busy now; a later round tries again
+		}
+	}
+	res, err := a.db().db.Exec(`UPDATE call_queue_entries SET forwarded_at=? WHERE id=? AND forwarded_at='' AND status IN ('waiting','offering')`, ringTime(time.Now()), entry.ID)
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n == 1
+}
+
+// queueForwardPlan offers a queued caller to the queue step's outside number.
+// The caller stays in the queue: a ring that ends without an answer returns
+// to the queue step for the next round.
+func (a *App) queueForwardPlan(row *callRow, d decisionRecord, ex routingExecutionContext, raw string, q queueNodeConfig) (*inboundRoutingPlan, error) {
+	dest, ok := ex.Definition.Destinations[q.Forward.DestinationID]
+	live, err := a.findRoutingDestination(row.ProjectID, q.Forward.DestinationID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || !dest.Enabled || live == nil || !live.Enabled || (dest.Kind != "pstn" && dest.Kind != "sip") {
+		return nil, errors.New("forward destination unavailable")
+	}
+	var config map[string]any
+	if err := json.Unmarshal([]byte(dest.ConfigJSON), &config); err != nil {
+		return nil, err
+	}
+	expanded, _ := json.Marshal(expandRoutingValue(config, routingTemplateVariables(&ex.Route)))
+	dest.ConfigJSON = string(expanded)
+	timeout := q.Forward.RingSeconds
+	group := ringGroupRow{ID: "forward_" + dest.ID, ProjectID: row.ProjectID, Name: "Queue forward", Strategy: "sequential", TimeoutSec: timeout, Enabled: true, Members: []ringGroupMemberRow{{DestinationID: dest.ID, TimeoutSec: timeout, Enabled: true}}}
+	p := &inboundRoutingPlan{FlowID: row.RoutingFlowID, VersionID: d.VersionID, NodeID: d.NodeID, TerminalType: "ring_group", RingGroupID: group.ID, AnswerMode: answerModeAgent, TimeoutSec: 600, ContextJSON: raw, OverflowNodeID: d.NodeID, QueueID: q.QueueID, GroupDestinations: map[string]routingDestinationRow{dest.ID: dest}}
+	p.Group = &group
+	base, _ := decisionRuntimeNode(d.NodeID)
+	p.Trace = []routingTraceStep{{NodeID: base, NodeType: "queue", Outcome: "forwarded"}}
+	return p, nil
+}
+
 // queueNextPlan is the queue step's next routing round, or its timeout branch
 // once the caller's wait is over.
 func (a *App) queueNextPlan(row *callRow, d decisionRecord, ex routingExecutionContext, n routingNode, delay time.Duration) (*inboundRoutingPlan, bool, error) {

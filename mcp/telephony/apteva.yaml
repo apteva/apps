@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.35.0
+version: 0.36.0
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -148,8 +148,8 @@ provides:
     - { name: telephony_pending_calls, description: "List pending inbound calls for the calling agent." }
     - { name: telephony_hangup,       description: "End an active call. Args: call_id." }
     - { name: telephony_send_dtmf,    description: "Press keypad keys (DTMF) on a connected call. Args: call_id, digits, idempotency_key?." }
-    - { name: telephony_transfer_call, description: "Transfer the current AI call to an adviser destination or ring group: browsers ring while the caller hears hold music. Waits for the outcome; on no answer the call returns to the AI or is ended. Args: call_id, target_id, note?, timeout_seconds?, if_no_answer? (return|hangup)." }
-    - { name: telephony_transfer_targets, description: "List the adviser destinations and ring groups the calling AI may transfer to." }
+    - { name: telephony_transfer_call, description: "Transfer the current AI call to an adviser destination, a ring group or an allowed outside number: the target rings while the caller hears hold music. Waits for the outcome; on no answer the call returns to the AI or is ended. Args: call_id, target_id, note?, timeout_seconds?, if_no_answer? (return|hangup)." }
+    - { name: telephony_transfer_targets, description: "List the adviser destinations, ring groups and outside numbers the calling AI may transfer to." }
     - { name: telephony_active_calls, description: "List ongoing calls with thread IDs and durations." }
     - { name: telephony_calls_list, description: "List calls updated since a cursor or timestamp for event reconciliation." }
     - { name: telephony_live_occupancy, description: "Read a complete project-scoped snapshot of active human call ownership; optionally filter by direction." }
@@ -165,6 +165,9 @@ provides:
     - { name: telephony_recording_settings_get, description: "Get the project's recording and durable-storage policy." }
     - { name: telephony_recording_settings_set, description: "Set recording policy for future calls. Args: default_mode?, channels?, storage_mode?, storage_format?, retention_days?, max_file_bytes?." }
     - { name: telephony_outbound_transport, description: "Read or configure outbound account/number transport for new calls, including automatic SIP setup. Platform principal only; SIP credentials are write-only." }
+    - { name: telephony_forwarding_rules_get, description: "Read the project's rules for forwarding calls to outside numbers: allowed countries and premium-rate blocking." }
+    - { name: telephony_forwarding_rules_set, description: "Set the project's rules for forwarding calls to outside numbers. Args: allowed_country_codes? (calling codes such as [\"33\",\"32\"]; empty = the countries of the project's own numbers; [\"*\"] = any country), block_premium? (boolean)." }
+    - { name: telephony_forwarding_usage, description: "Per outside number in a period: outside calls placed, answered, and talk seconds. Args: from?, to? (RFC 3339; default the last 24 hours)." }
     - { name: telephony_outbound_settings_get, description: "Get outbound call defaults: answering machine detection mode and action." }
     - { name: telephony_outbound_settings_set, description: "Set outbound call defaults for future calls. Args: machine_detection? (off|detect|premium), machine_detection_action? (notify|hangup), default_timeout_sec? (0 keeps built-in defaults)." }
     - { name: telephony_recordings_list, description: "List call recordings. Agents see recordings of their own calls; platform callers see the whole project. Args: call_id?, limit?." }
@@ -469,7 +472,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.35.0
+    ref: telephony/v0.36.0
     entry: mcp/telephony
   port: 8080
   health_check: /health
@@ -526,7 +529,7 @@ config_schema:
   - { name: sip_rtp_port_min, type: text, default: "20000", label: "First RTP UDP port" }
   - { name: sip_rtp_port_max, type: text, default: "20199", label: "Last RTP UDP port" }
   - { name: sip_srtp, type: select, default: "preferred", label: "Media encryption", options: [required, preferred, disabled] }
-  - { name: ai_transfer_targets, type: text, label: "AI transfer targets", description: "Comma-separated browser destination and ring group IDs an AI may transfer calls to with telephony_transfer_call. Empty allows every enabled browser destination and ring group in the project." }
+  - { name: ai_transfer_targets, type: text, label: "AI transfer targets", description: "Comma-separated destination and ring group IDs an AI may transfer calls to with telephony_transfer_call. Empty allows every enabled browser destination and ring group in the project. An outside number (telephone or SIP destination) is allowed only when its ID is listed here." }
   - { name: max_call_listeners, type: text, default: "4", label: "Maximum listeners per call", description: "Independent listening/coaching sessions, limited to 1–16. Requires explicit listening/coaching access." }
   - { name: sip_max_sessions, type: text, default: "100", label: "Maximum SIP sessions" }
   - { name: sip_allow_insecure_signaling, type: toggle, default: "false", label: "Allow UDP or TCP signaling" }

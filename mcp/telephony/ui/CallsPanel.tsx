@@ -24,11 +24,12 @@ import CallStatistics from "./CallStatistics";
 import SIPMediaDialog from "./SIPMediaDialog";
 import OutboundTransportDialog from "./OutboundTransportDialog";
 import { usePanelSoftphone } from "./use-panel-softphone";
-import { callTerminationLabel, isIncomingBrowserCall, type Call as TelephonyCall, type CallTransfer, type TransferTarget } from "../frontend/src/client";
+import { callTerminationLabel, isIncomingBrowserCall, type Call as TelephonyCall, type CallForward, type CallTransfer, type TransferTarget } from "../frontend/src/client";
 
 import type { HeadlessCallListener, ListenerSnapshot } from "../frontend/src/listener";
 
 import { QueuesSection, QueueStepConfiguration, queueStepDefaults, type CallQueue } from "./CallQueues";
+import { OutsideNumbersSection } from "./OutsideNumbers";
 
 const API = "/api/apps/telephony";
 
@@ -169,6 +170,7 @@ interface Call {
   ringOffers: RingOffer[];
   /** Set while a transfer of this connected call rings. */
   transfer?: CallTransfer;
+  forwardedTo?: CallForward;
   answerable?: boolean;
   id: string;
   threadId: string;
@@ -310,6 +312,7 @@ function normalizeCall(row: RawCall): Call {
     routingWaiting: Boolean((row as RawCall & {routing_waiting?:boolean}).routing_waiting),
     ringOffers: (row as RawCall & {ring_offers?:RingOffer[]}).ring_offers || [],
     transfer: (row as RawCall & {transfer?:CallTransfer}).transfer ?? undefined,
+    forwardedTo: (row as RawCall & {forwarded_to?:CallForward}).forwarded_to ?? undefined,
     answerable: (row as RawCall & {answerable?:boolean}).answerable,
     peerKind: row.peer_kind ?? row.PeerKind ?? "realtime",
     terminationCause: row.termination_cause ?? row.TerminationCause ?? "",
@@ -1459,7 +1462,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
             : <>
               <label className="text-xs flex flex-col gap-1">Transfer to
                 <select className="min-h-11 border border-border bg-bg rounded p-2" value={transferTarget} onChange={e=>setTransferTarget(e.target.value)}>
-                  {transferTargets.map(t=><option key={t.id} value={t.id}>{t.name || t.id}{t.kind === "ring_group" ? " (group)" : ""}</option>)}
+                  {transferTargets.map(t=><option key={t.id} value={t.id}>{t.name || t.id}{t.kind === "ring_group" ? " (group)" : t.kind === "outside_number" ? " (outside number)" : ""}</option>)}
                 </select>
               </label>
               <label className="text-xs flex flex-col gap-1 flex-1" style={{ minWidth: "10rem" }}>Note for your colleague
@@ -1618,6 +1621,9 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
                       ) : null}
                       {call.answeredBy && call.answeredBy !== "human" ? (
                         <div className="mt-1 truncate text-xs text-text-dim">Answered by {call.answeredBy}</div>
+                      ) : null}
+                      {call.forwardedTo ? (
+                        <div className="mt-1 truncate text-xs text-text-dim">Forwarded to {call.forwardedTo.name || call.forwardedTo.destination_id}</div>
                       ) : null}
                     </div>
                     <div className="min-w-0">
@@ -3811,10 +3817,12 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
           {destinationForm.kind === "pstn" ? <Field label="Telephone (E.164)" value={destinationForm.target} onChange={(target) => setDestinationForm({ ...destinationForm, target })} /> : null}
           {destinationForm.kind === "sip" ? <Field label="SIP URI" value={destinationForm.target} onChange={(target) => setDestinationForm({ ...destinationForm, target })} /> : null}
           {destinationForm.kind === "ai" ? <label className="block"><span className="mb-1 block text-xs text-text-muted">AI directive</span><textarea rows={3} value={destinationForm.directive} onChange={(event) => setDestinationForm({ ...destinationForm, directive: event.target.value })} className="w-full rounded border border-border bg-bg px-2 py-1 text-xs" /></label> : null}
-          {destinationForm.kind === "pstn" ? <p className="rounded border border-warning/30 bg-warning/5 p-2 text-xs text-warning">External numbers create a second billable carrier leg.</p> : null}
+          {destinationForm.kind === "pstn" || destinationForm.kind === "sip" ? <p className="rounded border border-warning/30 bg-warning/5 p-2 text-xs text-warning">A forwarded call is two carrier calls for as long as it lasts. Set its options under Outside numbers below.</p> : null}
           <button type="button" onClick={saveDestination} disabled={busy} className="h-9 w-full rounded bg-accent text-sm font-medium text-bg disabled:opacity-50">Create destination</button>
           <div className="space-y-1 pt-1">{snapshot.destinations.map((item) => <div key={item.id} className="flex items-center justify-between gap-2 rounded bg-bg-muted/40 px-2 py-1 text-xs"><span className="truncate">{item.name}</span><span className="shrink-0 capitalize text-text-dim">{item.kind}</span></div>)}</div>
         </section>
+
+        <OutsideNumbersSection api={api} destinations={snapshot.destinations} onChanged={() => void load(selectedId)} />
 
         <section className="rounded border border-border p-3 space-y-2">
           <h3 className="text-sm font-semibold">New ring group</h3>

@@ -4,6 +4,10 @@ A connected call can ring advisers' browsers and move to whoever answers. The
 carrier leg never changes: no SIP REFER, no carrier transfer and no second
 call. Telephony moves the call between its own peers.
 
+Since 0.36.0 a transfer can also ring an **outside number**. That places a
+second call to the number and joins it to the caller's call: see
+[To an outside number](#to-an-outside-number).
+
 There are two ways to start a transfer:
 
 - **AI to adviser.** The call's AI calls `telephony_transfer_call`.
@@ -14,9 +18,11 @@ There are two ways to start a transfer:
 
 A transfer is aimed at a target:
 
-- a **browser destination**, or
+- a **browser destination**,
 - a **ring group**. A ring group rings all of its enabled browser members at
-  once, whatever its own strategy.
+  once, whatever its own strategy, or
+- an **outside number** (a `pstn` or `sip` destination), when it is named as
+  an allowed target.
 
 The adviser who started the transfer is never offered their own transfer.
 
@@ -32,8 +38,9 @@ Example group grant:
 { "id": "sales-team", "role": "user", "destinations": ["sales"], "transfer_targets": ["support", "team-ring-group"] }
 ```
 
-Each entry in `transfer_targets` must be a browser destination or ring group in
-the project. Policy writes that name anything else are refused.
+Each entry in `transfer_targets` must be a browser destination, a ring group or
+an outside number in the project. Policy writes that name anything else are
+refused.
 `GET /softphone/access` reports the user's `transfer_targets`.
 
 ## While it rings
@@ -72,6 +79,38 @@ get `offer_expired`.
 
 AI transfers need a Telnyx call or an inbound direct SIP call. Other carriers
 return `transfer_unsupported`.
+
+## To an outside number
+
+An outside number is offered as a target only where it is named:
+
+| Who transfers | Allowed when |
+|---|---|
+| AI | Its ID is in `ai_transfer_targets`. An empty list allows browsers and ring groups only. |
+| Application user | Its ID is in their `transfer_targets`. |
+| Operator | Always. |
+
+`telephony_transfer_targets` and `GET /softphone/transfer-targets` list it with
+`kind: "outside_number"`.
+
+What happens:
+
+1. The project's forwarding rules are checked. A refused number returns
+   `target_unavailable` with the reason, and nothing is dialed.
+2. The caller is put on hold and the outside number rings.
+3. When it answers (and presses 1, if the number asks for it), the call becomes
+   an outside call: `peer_kind` changes to `external`, the adviser or AI
+   leaves it, and nobody in the project owns it. The adviser's browser
+   receives `call.transferred`.
+4. When nobody answers, the call returns to whoever transferred it, as for
+   any transfer.
+5. When the person at the outside number hangs up, the caller's call ends.
+
+It needs a Telnyx call or an inbound direct SIP call, from an AI or from an
+adviser. Other carriers return `transfer_unsupported`.
+
+The outside number's options and the rules are described in
+[outside-number-forwarding.md](outside-number-forwarding.md).
 
 ## When nobody answers
 

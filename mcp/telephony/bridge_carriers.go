@@ -421,6 +421,7 @@ func (a *App) handleJSONMediaStream(w http.ResponseWriter, r *http.Request, cfg 
 			case "dtmf":
 				if f.DTMF != nil && validDTMFDigits(f.DTMF.Digit) {
 					a.observeAICaller(row, true, time.Now().UTC(), bridge.generation)
+					a.noteLegDigit(callID, f.DTMF.Digit)
 				}
 			case "mark":
 				if f.Mark == nil {
