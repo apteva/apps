@@ -61,7 +61,7 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: missions/v0.2.0, entry: mcp/missions }
+  source: { repo: github.com/apteva/apps, ref: missions/v0.2.1, entry: mcp/missions }
   port: 8080
   health_check: /health
   resources:
