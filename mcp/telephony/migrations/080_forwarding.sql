@@ -24,8 +24,10 @@ CREATE INDEX IF NOT EXISTS idx_call_legs_transfer ON call_legs(transfer_id) WHER
 -- Usage per outside number over a period.
 CREATE INDEX IF NOT EXISTS idx_call_legs_started ON call_legs(project_id, started_at);
 
--- A queue step can ring an outside number once after a set wait.
+-- A queue step can ring an outside number once after a set wait. forwarded_at
+-- is when that number rang; forward_attempts counts the rounds that tried.
 ALTER TABLE call_queue_entries ADD COLUMN forwarded_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE call_queue_entries ADD COLUMN forward_attempts INTEGER NOT NULL DEFAULT 0;
 
 -- An outside number can be the target of a transfer.
 ALTER TABLE call_transfers ADD COLUMN leg_id TEXT NOT NULL DEFAULT '';

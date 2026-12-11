@@ -48,6 +48,8 @@ Full description: [outside-number-forwarding.md](outside-number-forwarding.md).
   by an AI agent.
 - An answered caller on a direct SIP line heard silence while an outside
   number rang.
+- Hanging up a ring-group call to an outside number that the carrier had
+  already ended was tried again on every pass. It now counts as done.
 
 ## Upgrade notes
 
@@ -82,7 +84,10 @@ Full description: [outside-number-forwarding.md](outside-number-forwarding.md).
 
 Automated tests cover the rules, the options, the queue forward, both kinds of
 transfer, the reports and the recording of a forwarded direct SIP call (both
-sides on one recording) with simulated carriers. No call was placed on a real
+sides on one recording) with simulated carriers. They also cover the awkward
+endings: a dial request the carrier never answered, a transfer canceled while
+its outside call is being dialed, a phone picked up as the ring time ends, and
+a forward that could not ring. No call was placed on a real
 carrier for this release: the caller's number on Telnyx, the `Diversion`
 header, key presses from real phones and the bridge handover of an adviser's
 call are still to be checked on a real line.

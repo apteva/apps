@@ -100,11 +100,7 @@ func (a *App) reconcileRingLeg(ctx *sdk.AppCtx, childID, parentID, offerID strin
 			var finished string
 			_ = ctx.AppDB().QueryRow(`SELECT status FROM call_legs WHERE id=?`, childID).Scan(&finished)
 			if finished != "canceled" && finished != "finished" {
-				carrier, err := a.carrierForRow(ctx, nil, child)
-				if err != nil {
-					return err
-				}
-				if err = carrier.Hangup(ctx, child); err != nil {
+				if err = a.hangUpOutsideLeg(ctx, child); err != nil {
 					return err
 				}
 			}
@@ -122,10 +118,10 @@ func (a *App) reconcileRingLeg(ctx *sdk.AppCtx, childID, parentID, offerID strin
 		return err
 	}
 	if isTerminalStatus(child.Status) {
-		if offerStatus == "offered" && child.Status == "failed" && child.AnsweredAt == "" {
-			var shown string
-			_ = ctx.AppDB().QueryRow(`SELECT shown_number FROM call_legs WHERE id=?`, childID).Scan(&shown)
-			if line, _ := forwardNumbers(parent); shown != "" && shown != line {
+		if offerStatus == "offered" && forwardRefusedAfterDial(child) {
+			var shown, legStatus string
+			_ = ctx.AppDB().QueryRow(`SELECT shown_number,status FROM call_legs WHERE id=?`, childID).Scan(&shown, &legStatus)
+			if line, _ := forwardNumbers(parent); legStatus == "ringing" && shown != "" && shown != line {
 				// The carrier refused the caller's number after the request was
 				// accepted. Free the offer; the next tick rings with ours.
 				_, err = ctx.AppDB().Exec(`UPDATE call_legs SET status='finished',offer_id='',error_message=?,ended_at=? WHERE id=?`, forwardCallerIDRefused, ringTime(time.Now()), childID)
@@ -151,7 +147,7 @@ func (a *App) reconcileRingLeg(ctx *sdk.AppCtx, childID, parentID, offerID strin
 		if a.forwardNeedsScreening(childID) {
 			// The leg's audio socket plays the announcement and waits for the
 			// accept key. This is the backstop for a socket that never came.
-			if answered, e := time.Parse(time.RFC3339Nano, child.AnsweredAt); e == nil && time.Since(answered) > forwardAcceptWait+60*time.Second {
+			if a.forwardScreeningOverdue(child) {
 				return a.endForwardLeg(ctx, childID, "not_accepted")
 			}
 			return nil
@@ -324,10 +320,13 @@ func (a *App) handleRingPeerSocket(w http.ResponseWriter, r *http.Request, row *
 					}
 					if !screened && (current.Status == "answered" || current.Status == "in-progress") {
 						// Once per leg: the announcement and the accept key,
-						// when the outside number asks for them.
-						screened = true
-						if a.forwardNeedsScreening(row.ID) {
-							go a.runForwardScreening(done, writer, row.ID)
+						// when the outside number asks for them. A read that
+						// failed is tried again on the next pass.
+						if needed, err := a.forwardScreeningState(row.ID); err == nil {
+							screened = true
+							if needed {
+								go a.runForwardScreening(done, writer, row.ID)
+							}
 						}
 					}
 				}
@@ -429,7 +428,10 @@ func (a *App) runForwardScreening(done <-chan struct{}, writer *websocketWriterP
 		return
 	}
 	ctx := globalCtx.WithProject(parent.ProjectID)
-	if !a.screenForwardLeg(done, writer, child, parent, settings) {
+	a.forwardScreens.Store(childID, struct{}{})
+	defer a.forwardScreens.Delete(childID)
+	hold := func(until time.Time) { a.holdForwardLeg(childID, until) }
+	if !a.screenForwardLeg(done, writer, child, parent, settings, hold) {
 		if err := a.endForwardLeg(ctx, childID, "not_accepted"); err != nil {
 			ctx.Logger().Warn("end unaccepted outside leg", "call", parentID, "leg", childID, "err", err)
 		}

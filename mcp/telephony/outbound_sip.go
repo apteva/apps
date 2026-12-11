@@ -50,6 +50,11 @@ func (c *sipOutboundCarrier) StartPlacedCall(ctx *sdk.AppCtx, row *callRow) erro
 func (c *sipOutboundCarrier) Hangup(_ *sdk.AppCtx, row *callRow) error {
 	return hangupOutboundSIP(c.app, row)
 }
+
+// errOutboundSIPGone is a hang-up of an outbound SIP call that has no dialog
+// left: it already ended.
+var errOutboundSIPGone = errors.New("outbound SIP dialog is no longer active")
+
 func hangupOutboundSIP(a *App, row *callRow) error {
 	if row == nil {
 		return errors.New("outbound SIP call missing")
@@ -67,7 +72,7 @@ func hangupOutboundSIP(a *App, row *callRow) error {
 			cancel()
 			return nil
 		}
-		return errors.New("outbound SIP dialog is no longer active")
+		return errOutboundSIPGone
 	}
 	s.finish("local", nil)
 	return nil

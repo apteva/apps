@@ -83,8 +83,13 @@ With `accept_key`, an answer alone does not take the caller:
 2. The person there hears the announcement, twice. Without one, they hear "You
    have a call from *line*. Press 1 to take the call."
 3. They press **1**: the caller is connected.
-4. No press within 20 seconds: the outside call is ended and the caller moves
-   on, as if nobody had answered.
+4. No press within 20 seconds of the end of the message: the outside call is
+   ended and the caller moves on, as if nobody had answered.
+
+The ring time does not cut this short. Once the outside phone is picked up,
+the ring offer or the transfer stays open for the whole message and the wait
+for the key, even when its own ring time ends meanwhile. One play of the
+message is limited to 45 seconds.
 
 Use it when the outside phone has a voicemail, which would otherwise take the
 call, or when the phone is shared.
@@ -98,7 +103,8 @@ accept key is announced by two short tones, and a number with an
 With `concurrent_call_limit`, a number that is ringing or talking on that many
 calls is skipped: a ring group rings its next member, and a queue tries again
 on a later round. The check and the ring happen in one step, so two callers
-cannot both take the last free place.
+cannot both take the last free place; the one who came second keeps their
+forward for a later round.
 
 ## Forwarding rules
 
@@ -140,7 +146,10 @@ phone sees who is calling. It depends on the line:
 | Twilio, DIDWW and others | Not available: the company number is shown. |
 
 When the carrier refuses the caller's number, the same phone rings once more
-with the company number. The forward does not fail on a refused number.
+with the company number. The forward does not fail on a refused number. Only a
+clear refusal is retried: a dial request that got no answer from the carrier
+may have placed a call, so it is never dialed a second time, and a call that
+turns up for it later is hung up.
 
 A caller with a hidden number, and every transfer of an outbound call, shows
 the company number.
@@ -183,7 +192,12 @@ Two ways, which can be combined:
   The outside number rings once per caller. The caller keeps their place and
   the waiting audio. If nobody there takes the call, the wait carries on and
   advisers are offered the caller as before. The ring starts on the queue's
-  next round after `after_seconds`, so it can be a few seconds later.
+  next round after `after_seconds`, so it can be a few seconds later. A round
+  that could not ring the number (it was busy, or the call could not be
+  placed) does not use the caller's forward: up to three rounds try.
+
+  While one caller rings at the outside number, the queue's advisers keep
+  being offered to the other callers.
 
 See [call-queues.md](call-queues.md).
 
@@ -192,7 +206,9 @@ See [call-queues.md](call-queues.md).
 An AI or an adviser can transfer a connected call to an outside number. The
 caller is on hold while it rings. When the outside number answers (and accepts,
 with `accept_key`), it has the call and the AI or adviser leaves it. When
-nobody answers, the call returns to whoever transferred it.
+nobody answers, the call returns to whoever transferred it. A transfer that is
+canceled, or whose caller hangs up, ends the outside call too, including one
+that was still being dialed.
 
 An outside number must be **named** as a target:
 

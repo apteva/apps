@@ -154,7 +154,9 @@ their place and the queue's waiting audio. If nobody there takes the call, the
 wait carries on and advisers are offered the caller as before. The ring starts
 on the queue's next round after `after_seconds`, so it can be a few seconds
 later. A number that is busy with its `concurrent_call_limit` is tried again
-on a later round.
+on a later round, and a round that could not place the call does not use the
+caller's forward (up to three rounds try). While one caller rings at the
+outside number, the queue's advisers keep being offered to the other callers.
 
 It works with both selection modes. The outside number's own options (press 1
 to accept, the number shown, calls at once) and the project's forwarding rules

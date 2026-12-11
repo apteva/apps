@@ -605,6 +605,7 @@ type App struct {
 	// is parked, and direct SIP bridges that may hand over to a new peer.
 	transfers          transferRegistry
 	legDigits          legDigitHub // keys pressed on outside legs that are being screened
+	forwardScreens     sync.Map    // outside legs whose screening is running, by leg ID
 	ringAudio          sync.Map    // call ID → true while carrier-played music covers an outside ring
 	parkedCalls        sync.Map    // call ID → struct{}
 	sipBridgeHandovers sync.Map    // call ID → *sipBridgeHandover

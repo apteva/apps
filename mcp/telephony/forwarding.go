@@ -431,7 +431,7 @@ func (a *App) attachForwarded(project string, rows []callRow, out []map[string]a
 		return
 	}
 	result, err := a.db().db.Query(`SELECT l.call_id,l.destination_id,COALESCE(d.name,''),COALESCE(d.kind,l.kind),l.started_at,l.answered_at,l.ended_at,l.shown_number,l.transfer_id
-		FROM call_legs l LEFT JOIN routing_destinations d ON d.id=l.destination_id AND d.project_id=l.project_id
+		FROM call_legs l INDEXED BY idx_call_legs_call LEFT JOIN routing_destinations d ON d.id=l.destination_id AND d.project_id=l.project_id
 		WHERE l.project_id=? AND l.call_id IN (`+phonePlaceholders(len(ids)-1)+`) AND l.answered_at<>'' ORDER BY l.answered_at`, ids...)
 	if err != nil {
 		return

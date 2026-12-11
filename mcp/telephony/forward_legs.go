@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
@@ -23,6 +24,33 @@ type forwardSetupError struct{ Message string }
 func (e *forwardSetupError) Error() string { return e.Message }
 
 const forwardCallerIDRefused = "caller_id_refused"
+
+// carrierRefusedDial reports whether the carrier answered a dial request with
+// a definite refusal, so no call exists. A timeout or a transport error is
+// not one: the carrier may have placed the call, and dialing again could ring
+// the same phone twice.
+func carrierRefusedDial(err error) bool {
+	status := carrierErrorStatus(err)
+	return status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
+}
+
+// forwardRefusedAfterDial reports whether an outside leg that showed the
+// caller's number was refused by the carrier after the request was accepted:
+// it failed unanswered with a SIP 403, or with no SIP code within moments of
+// being placed. A phone that rang and was declined is not a refusal. It is
+// meant for a leg whose dial request returned (status ringing): a failure of
+// the request itself is judged by carrierRefusedDial.
+func forwardRefusedAfterDial(child *callRow) bool {
+	if child.Status != "failed" || child.AnsweredAt != "" {
+		return false
+	}
+	if child.TerminationCode != "" {
+		return child.TerminationCode == "403"
+	}
+	started, err := time.Parse(time.RFC3339Nano, child.PlacedAt)
+	ended, e := time.Parse(time.RFC3339Nano, firstNonEmpty(child.EndedAt, child.UpdatedAt))
+	return err == nil && e == nil && ended.Sub(started) < 5*time.Second
+}
 
 // forwardNumbers returns the company number of a call and the number of the
 // person on its other end.
@@ -186,7 +214,7 @@ func (a *App) placeForwardLeg(ctx *sdk.AppCtx, parent *callRow, leg forwardLeg) 
 	if leg.TransferID != "" {
 		res, err = ctx.AppDB().Exec(`INSERT OR IGNORE INTO call_legs(id,call_id,project_id,destination_id,provider,direction,kind,status,started_at,transfer_id,shown_number) SELECT ?,?,?,?,?, 'outbound',?,'placing',?,?,?
 			WHERE EXISTS(SELECT 1 FROM call_transfers t JOIN calls c ON c.id=t.call_id WHERE t.id=? AND t.status='ringing' AND c.status IN ('answered','in-progress'))
-			AND NOT EXISTS(SELECT 1 FROM call_legs WHERE transfer_id=? AND status NOT IN ('finished','canceled'))`,
+			AND NOT EXISTS(SELECT 1 FROM call_legs WHERE transfer_id<>'' AND transfer_id=? AND status NOT IN ('finished','canceled'))`,
 			childID, parent.ID, parent.ProjectID, leg.DestinationID, parent.CarrierSlug, leg.Kind, ringTime(now), leg.TransferID, from, leg.TransferID, leg.TransferID)
 	} else {
 		res, err = ctx.AppDB().Exec(`INSERT OR IGNORE INTO call_legs(id,call_id,project_id,destination_id,provider,direction,kind,status,started_at,offer_id,shown_number) SELECT ?,?,?,?,?, 'outbound',?,'placing',?,?,? WHERE EXISTS(SELECT 1 FROM call_offers o JOIN calls c ON c.id=o.call_id WHERE o.id=? AND o.status='offered' AND o.expires_at>? AND c.status='pending')`,
@@ -213,9 +241,11 @@ func (a *App) placeForwardLeg(ctx *sdk.AppCtx, parent *callRow, leg forwardLeg) 
 	child := callRow{ID: childID, ThreadID: "external-" + childID, Direction: "outbound", AgentID: 0, CarrierSlug: parent.CarrierSlug, CarrierConnectionID: parent.CarrierConnectionID, CallbackSecret: newSecret(), ToNumber: to, FromNumber: from, IngressPath: "ring_group", Status: "initiated", PlacedAt: now.Format(time.RFC3339), ProjectID: parent.ProjectID, StateExpiresAt: leg.Deadline.Format(time.RFC3339), DeadlineAt: parent.DeadlineAt, MaxDurationSec: maxDuration, MediaRecoveryTimeoutSec: parent.MediaRecoveryTimeoutSec, DurationStartedAt: parent.DurationStartedAt, ConnectedDeadlineAt: parent.ConnectedDeadlineAt, PeerKind: peerKindExternal, RecordingMode: recordingModeOff, RecordingChannels: "dual", RecordingStorageMode: recordingStorageCopy, IdempotencyKey: key}
 	child.AudioBridgeURL = a.peerLoopbackURL(&child)
 	if err = a.placeOutboundLeg(ctx, carrier, &child, timeout, maxDuration, nil); err != nil {
-		if from != line {
-			// The carrier refused the caller's number. Free the offer's
-			// slot and ring again, this time showing the company number.
+		if from != line && carrierRefusedDial(err) {
+			// The carrier refused the caller's number, so no call exists.
+			// Free the offer's slot and ring again, this time showing the
+			// company number. Any other error may have placed a call: the
+			// leg stays attached so a late provider ID is hung up.
 			if _, e := ctx.AppDB().Exec(`UPDATE call_legs SET status='finished',offer_id='',transfer_id='',error_message=?,ended_at=? WHERE id=?`, forwardCallerIDRefused, ringTime(time.Now()), childID); e != nil {
 				return e
 			}
@@ -227,6 +257,9 @@ func (a *App) placeForwardLeg(ctx *sdk.AppCtx, parent *callRow, leg forwardLeg) 
 			_, _ = ctx.AppDB().Exec(`UPDATE call_offers SET status='failed',last_error=? WHERE id=? AND status='offered'`, err.Error(), leg.OfferID)
 		}
 		return err
+	}
+	if leg.OfferID != "" {
+		a.queueForwardRang(parent.ID, leg.OfferID)
 	}
 	_, err = ctx.AppDB().Exec(`UPDATE call_legs SET status='ringing',provider_call_id=? WHERE id=? AND status='placing'`, child.CarrierSID, childID)
 	return err
@@ -272,10 +305,20 @@ func (a *App) forwardDiversion(child *callRow) string {
 	return line
 }
 
+// forwardLateIDWait is how long a canceled outside leg waits for the provider
+// ID of a dial request that had not returned when the leg was canceled. Past
+// it no carrier is still ringing the request.
+const forwardLateIDWait = 10 * time.Minute
+
 // runTransferLegTick follows the outside legs of transfers. It reads nothing
-// while no transfer rings and none is connected to an outside number.
+// while no transfer rings and none is connected to an outside number. A
+// canceled leg without a provider ID has nothing to hang up until that ID
+// arrives, so it stays out of the bounded batch until then.
 func (a *App) runTransferLegTick(ctx *sdk.AppCtx) error {
-	rows, err := ctx.AppDB().Query(`SELECT id,call_id,transfer_id FROM call_legs INDEXED BY idx_call_legs_active WHERE project_id=? AND status NOT IN ('finished','canceled') AND transfer_id<>'' ORDER BY started_at LIMIT 100`, ctx.CurrentProject())
+	rows, err := ctx.AppDB().Query(`SELECT l.id,l.call_id,l.transfer_id FROM call_legs l INDEXED BY idx_call_legs_active LEFT JOIN calls child ON child.id=l.id
+		WHERE l.project_id=? AND l.status NOT IN ('finished','canceled') AND l.transfer_id<>''
+		AND (l.status<>'cancel_pending' OR COALESCE(child.carrier_sid,'')<>'' OR l.started_at<?)
+		ORDER BY l.started_at LIMIT 100`, ctx.CurrentProject(), ringTime(time.Now().Add(-forwardLateIDWait)))
 	if err != nil {
 		return err
 	}
@@ -302,32 +345,72 @@ func (a *App) runTransferLegTick(ctx *sdk.AppCtx) error {
 	return nil
 }
 
+// hangUpOutsideLeg ends an outside call at the carrier. A carrier that no
+// longer knows the call has nothing left to end.
+func (a *App) hangUpOutsideLeg(ctx *sdk.AppCtx, child *callRow) error {
+	carrier, err := a.carrierForRow(ctx, nil, child)
+	if err != nil {
+		return err
+	}
+	err = carrier.Hangup(ctx, child)
+	if errors.Is(err, errOutboundSIPGone) {
+		return nil
+	}
+	switch carrierErrorStatus(err) {
+	case http.StatusNotFound, http.StatusGone, http.StatusUnprocessableEntity:
+		return nil
+	}
+	return err
+}
+
 // reconcileTransferLeg moves a transfer's outside leg along: it connects the
 // caller when the leg is answered, ends the transfer when the leg fails, and
 // hangs up whichever side is left when the other ends.
 func (a *App) reconcileTransferLeg(ctx *sdk.AppCtx, childID, parentID, transferID string) error {
 	parent, err := a.db().findCall(parentID)
-	if err != nil || parent == nil {
+	if err != nil {
 		return err
 	}
 	child, err := a.db().findCall(childID)
-	if err != nil || child == nil {
-		return err // nil child: placement in flight; never retry an ambiguous dial
+	if err != nil {
+		return err
+	}
+	var legStatus, shown, started string
+	if err = ctx.AppDB().QueryRow(`SELECT status,shown_number,started_at FROM call_legs WHERE id=?`, childID).Scan(&legStatus, &shown, &started); err != nil {
+		return err
 	}
 	var status, answeredLeg string
-	if err = ctx.AppDB().QueryRow(`SELECT status,leg_id FROM call_transfers WHERE id=?`, transferID).Scan(&status, &answeredLeg); err != nil {
+	if err = ctx.AppDB().QueryRow(`SELECT status,leg_id FROM call_transfers WHERE id=?`, transferID).Scan(&status, &answeredLeg); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	ringing := status == transferRinging
 	connected := status == transferAnswered && answeredLeg == childID
-	if isTerminalStatus(parent.Status) || (!ringing && !connected) {
-		// The caller left, or the transfer ended another way.
-		if child.CarrierSID != "" && !isTerminalStatus(child.Status) {
-			carrier, err := a.carrierForRow(ctx, nil, child)
-			if err != nil {
-				return err
-			}
-			if err = carrier.Hangup(ctx, child); err != nil {
+	// A leg this process failed to place or already canceled is over, even
+	// while its transfer still rings.
+	local := legStatus == "failed" || legStatus == "cancel_pending"
+	over := local || parent == nil || isTerminalStatus(parent.Status) || (!ringing && !connected)
+	placed, placedErr := time.Parse(time.RFC3339Nano, started)
+	stale := placedErr != nil || time.Since(placed) > forwardLateIDWait
+	if legStatus == "failed" && ringing {
+		if t := a.transfers.find(transferID); t != nil {
+			a.finishTransfer(ctx, t, transferFailed, "the outside number could not be called")
+		}
+	}
+	if child == nil {
+		// No call exists for this leg: its placement failed before one was
+		// created, or it is being placed and creates the call in a moment.
+		if legStatus == "failed" || (over && stale) {
+			_, err = ctx.AppDB().Exec(`UPDATE call_legs SET status='canceled',ended_at=? WHERE id=?`, ringTime(time.Now()), childID)
+		}
+		return err
+	}
+	if over {
+		// The caller left, the transfer ended another way, or the dial
+		// failed here. A carrier that reported the end has nothing to hang
+		// up. A dial request that has not returned has no provider ID yet:
+		// the leg waits as cancel_pending and is hung up when the ID arrives.
+		if child.CarrierSID != "" && (local || !isTerminalStatus(child.Status)) {
+			if err = a.hangUpOutsideLeg(ctx, child); err != nil {
 				return err
 			}
 		}
@@ -336,7 +419,11 @@ func (a *App) reconcileTransferLeg(ctx *sdk.AppCtx, childID, parentID, transferI
 				return err
 			}
 		}
-		_, err = ctx.AppDB().Exec(`UPDATE call_legs SET status='canceled',ended_at=? WHERE id=?`, ringTime(time.Now()), childID)
+		next := "canceled"
+		if child.CarrierSID == "" && !stale {
+			next = "cancel_pending"
+		}
+		_, err = ctx.AppDB().Exec(`UPDATE call_legs SET status=?,ended_at=? WHERE id=?`, next, ringTime(time.Now()), childID)
 		return err
 	}
 	if isTerminalStatus(child.Status) {
@@ -348,20 +435,24 @@ func (a *App) reconcileTransferLeg(ctx *sdk.AppCtx, childID, parentID, transferI
 			_, err = ctx.AppDB().Exec(`UPDATE call_legs SET status='finished',ended_at=? WHERE id=?`, ringTime(time.Now()), childID)
 			return err
 		}
-		var shown string
-		_ = ctx.AppDB().QueryRow(`SELECT shown_number FROM call_legs WHERE id=?`, childID).Scan(&shown)
+		if legStatus == "placing" {
+			return nil // the dial request is still returning; it settles the leg
+		}
 		line, _ := forwardNumbers(parent)
 		t := a.transfers.find(transferID)
-		if child.Status == "failed" && child.AnsweredAt == "" && shown != "" && shown != line && t != nil {
+		if legStatus == "ringing" && shown != "" && shown != line && t != nil && forwardRefusedAfterDial(child) {
 			// The carrier refused the caller's number: ring again with ours.
 			if _, err = ctx.AppDB().Exec(`UPDATE call_legs SET status='finished',transfer_id='',error_message=?,ended_at=? WHERE id=?`, forwardCallerIDRefused, ringTime(time.Now()), childID); err != nil {
 				return err
 			}
 			dest, err := a.findRoutingDestination(parent.ProjectID, t.TargetID)
-			if err != nil || dest == nil {
-				return err
+			if err == nil && dest != nil {
+				err = a.placeForwardLeg(ctx, parent, forwardLeg{TransferID: transferID, DestinationID: dest.ID, Kind: dest.Kind, ConfigJSON: dest.ConfigJSON, Deadline: t.expiry()})
 			}
-			return a.placeForwardLeg(ctx, parent, forwardLeg{TransferID: transferID, DestinationID: dest.ID, Kind: dest.Kind, ConfigJSON: dest.ConfigJSON, Deadline: t.ExpiresAt})
+			if err != nil || dest == nil {
+				a.finishTransfer(ctx, t, transferFailed, "the outside number could not be called")
+			}
+			return err
 		}
 		if _, err = ctx.AppDB().Exec(`UPDATE call_legs SET status='finished',ended_at=? WHERE id=?`, ringTime(time.Now()), childID); err != nil {
 			return err
@@ -375,7 +466,7 @@ func (a *App) reconcileTransferLeg(ctx *sdk.AppCtx, childID, parentID, transferI
 		return nil
 	}
 	if a.forwardNeedsScreening(childID) {
-		if answered, e := time.Parse(time.RFC3339Nano, child.AnsweredAt); e == nil && time.Since(answered) > forwardAcceptWait+60*time.Second {
+		if a.forwardScreeningOverdue(child) {
 			return a.endForwardLeg(ctx, childID, "not_accepted")
 		}
 		return nil

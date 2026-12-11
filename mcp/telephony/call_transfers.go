@@ -102,6 +102,22 @@ func (t *callTransfer) rings(destination string) bool {
 	return false
 }
 
+// expiry is when a transfer nobody answered ends.
+func (t *callTransfer) expiry() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ExpiresAt
+}
+
+// extend keeps a ringing transfer open until at least the given time.
+func (t *callTransfer) extend(until time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.finished && until.After(t.ExpiresAt) {
+		t.ExpiresAt = until
+	}
+}
+
 func (t *callTransfer) isFinished() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -546,7 +562,7 @@ func (a *App) startTransfer(ctx *sdk.AppCtx, req transferRequest) (*callTransfer
 // A call that cannot be placed ends the transfer at once, so the caller
 // returns to whoever transferred them.
 func (a *App) ringTransferLeg(ctx *sdk.AppCtx, t *callTransfer, row *callRow, dest routingDestinationRow) {
-	err := a.placeForwardLeg(ctx, row, forwardLeg{TransferID: t.ID, DestinationID: dest.ID, Kind: dest.Kind, ConfigJSON: dest.ConfigJSON, Deadline: t.ExpiresAt})
+	err := a.placeForwardLeg(ctx, row, forwardLeg{TransferID: t.ID, DestinationID: dest.ID, Kind: dest.Kind, ConfigJSON: dest.ConfigJSON, Deadline: t.expiry()})
 	if err != nil {
 		ctx.Logger().Warn("transfer to outside number failed", "call", t.CallID, "destination", dest.ID, "err", err)
 		a.finishTransfer(ctx, t, transferFailed, "the outside number could not be called")
@@ -1070,7 +1086,7 @@ func (a *App) runCallTransfers(_ context.Context, ctx *sdk.AppCtx) error {
 			a.finishTransfer(project, t, transferAbandoned, "the call ended while the transfer rang")
 		case t.restored:
 			a.finishTransfer(project, t, transferFailed, "telephony restarted while the transfer rang")
-		case !now.Before(t.ExpiresAt):
+		case !now.Before(t.expiry()):
 			a.finishTransfer(project, t, transferNoAnswer, "nobody answered")
 		}
 	}
@@ -1184,8 +1200,9 @@ func (a *App) validTransferTargetID(project, id string) error {
 // offers are the browser offers a ringing transfer makes, one per destination.
 func (t *callTransfer) offers() []ringOffer {
 	out := make([]ringOffer, 0, len(t.Destinations))
+	expires := ringTime(t.expiry())
 	for _, d := range t.Destinations {
-		out = append(out, ringOffer{ID: t.ID, DestinationID: d, Name: t.TargetName, Kind: "browser", ExpiresAt: ringTime(t.ExpiresAt)})
+		out = append(out, ringOffer{ID: t.ID, DestinationID: d, Name: t.TargetName, Kind: "browser", ExpiresAt: expires})
 	}
 	return out
 }

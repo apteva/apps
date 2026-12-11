@@ -67,11 +67,66 @@ func (a *App) noteLegDigit(callID, digit string) {
 	}
 }
 
-// forwardNeedsScreening reports whether an answered outside leg still waits
+// forwardScreeningState reports whether an answered outside leg still waits
 // for its announcement or its accept key.
-func (a *App) forwardNeedsScreening(childID string) bool {
+func (a *App) forwardScreeningState(childID string) (bool, error) {
 	settings, _, _, _, accepted, err := a.forwardLegOf(childID)
-	return err == nil && settings.screens() && accepted == ""
+	return err == nil && settings.screens() && accepted == "", err
+}
+
+// forwardNeedsScreening is forwardScreeningState for the paths that connect
+// the caller. A leg whose settings cannot be read counts as still waiting, so
+// a caller is never connected ahead of the accept key.
+func (a *App) forwardNeedsScreening(childID string) bool {
+	needed, err := a.forwardScreeningState(childID)
+	return needed || err != nil
+}
+
+// forwardScreenStartWait is how long an answered outside leg may wait for the
+// audio socket that screens it.
+const forwardScreenStartWait = 30 * time.Second
+
+// forwardScreeningOverdue reports whether an answered outside leg that waits
+// for its accept key should be given up: no audio socket came to screen it.
+// A screening that is running ends the leg itself.
+func (a *App) forwardScreeningOverdue(child *callRow) bool {
+	if _, running := a.forwardScreens.Load(child.ID); running {
+		return false
+	}
+	answered, err := time.Parse(time.RFC3339Nano, child.AnsweredAt)
+	return err == nil && time.Since(answered) > forwardScreenStartWait
+}
+
+// holdForwardLeg keeps the ring offer or the transfer of an answered outside
+// leg open until the given time. The ring time keeps running after the phone
+// is picked up, and must not end while the person there is listening to the
+// announcement or reaching for the key.
+func (a *App) holdForwardLeg(childID string, until time.Time) {
+	var offer, transfer string
+	if err := a.db().db.QueryRow(`SELECT offer_id,transfer_id FROM call_legs WHERE id=?`, childID).Scan(&offer, &transfer); err != nil {
+		return
+	}
+	at := ringTime(until)
+	if transfer != "" {
+		if t := a.transfers.find(transfer); t != nil {
+			t.extend(until)
+		}
+		_, _ = a.db().db.Exec(`UPDATE call_transfers SET expires_at=? WHERE id=? AND status=? AND expires_at<?`, at, transfer, transferRinging, at)
+		return
+	}
+	if offer == "" {
+		return
+	}
+	res, err := a.db().db.Exec(`UPDATE call_offers SET expires_at=? WHERE id=? AND status='offered' AND expires_at<?`, at, offer, at)
+	if err != nil {
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return
+	}
+	// The run and the waiting call end no sooner than the offer they carry.
+	_, _ = a.db().db.Exec(`UPDATE call_ring_runs SET deadline_at=? WHERE id=(SELECT run_id FROM call_offers WHERE id=?) AND status='ringing' AND deadline_at<?`, at, offer, at)
+	_, _ = a.db().db.Exec(`UPDATE calls SET state_expires_at=? WHERE id=(SELECT call_id FROM call_offers WHERE id=?) AND status='pending' AND state_expires_at<>'' AND state_expires_at<?`, until.UTC().Format(time.RFC3339), offer, at)
 }
 
 const forwardFrameBytes = 960 // 20 ms of 24 kHz 16-bit audio
@@ -111,17 +166,62 @@ func forwardTone(hz float64, toneMS, gapMS, count int) []int16 {
 	return out
 }
 
+const (
+	// forwardPromptWait is how long the announcement may take to render.
+	// Past it the person hears the tones instead.
+	forwardPromptWait = 12 * time.Second
+	// forwardPromptMaxSeconds is the longest one play of the announcement.
+	forwardPromptMaxSeconds = 45
+	// forwardHoldMargin is how long the offer or transfer outlives the
+	// screening, so a key pressed at the last moment still takes the call.
+	forwardHoldMargin = 5 * time.Second
+)
+
 // screenForwardLeg plays the announcement on an answered outside leg and,
 // when the destination asks for it, waits for the accept key. It returns true
-// when the caller may be connected.
-func (a *App) screenForwardLeg(done <-chan struct{}, writer *websocketWriterPump, child *callRow, parent *callRow, settings forwardSettings) bool {
+// when the caller may be connected. hold is told how long the leg's offer or
+// transfer must stay open for the screening to finish.
+func (a *App) screenForwardLeg(done <-chan struct{}, writer *websocketWriterPump, child *callRow, parent *callRow, settings forwardSettings, hold func(time.Time)) bool {
 	var appCtx *sdk.AppCtx
 	if globalCtx != nil {
 		appCtx = globalCtx.WithProject(parent.ProjectID)
 	}
 	digits := a.legDigits.subscribe(child.ID)
 	defer a.legDigits.unsubscribe(child.ID, digits)
-	ctx, cancel := context.WithTimeout(context.Background(), forwardAcceptWait+30*time.Second)
+	stopped := make(chan struct{})
+	defer close(stopped)
+	hold(time.Now().Add(forwardPromptWait + forwardAcceptWait + forwardHoldMargin))
+	render, stopRender := context.WithTimeout(context.Background(), forwardPromptWait)
+	go func() {
+		select {
+		case <-done:
+			stopRender()
+		case <-stopped:
+		}
+	}()
+	prompt := a.forwardPrompt(render, appCtx, parent, settings)
+	stopRender()
+	if len(prompt) > 24000*forwardPromptMaxSeconds {
+		prompt = prompt[:24000*forwardPromptMaxSeconds]
+	}
+	frames := make([]byte, 0, len(prompt)*2)
+	for _, sample := range prompt {
+		frames = binary.LittleEndian.AppendUint16(frames, uint16(sample))
+	}
+	// The announcement plays twice when a key is expected, so someone who
+	// picked up mid-sentence hears it whole.
+	plays := 1
+	if settings.AcceptKey {
+		plays = 2
+	}
+	// The time the screening needs: every play, the pause between plays, and
+	// the wait for the key after the last one.
+	budget := time.Duration(len(prompt))*time.Second/24000*time.Duration(plays) + time.Duration(plays-1)*time.Second + 3*time.Second
+	if settings.AcceptKey {
+		budget += forwardAcceptWait
+	}
+	hold(time.Now().Add(budget + forwardHoldMargin))
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	go func() {
 		select {
@@ -130,24 +230,19 @@ func (a *App) screenForwardLeg(done <-chan struct{}, writer *websocketWriterPump
 		case <-ctx.Done():
 		}
 	}()
-	prompt := a.forwardPrompt(ctx, appCtx, parent, settings)
-	frames := make([]byte, 0, len(prompt)*2)
-	for _, sample := range prompt {
-		frames = binary.LittleEndian.AppendUint16(frames, uint16(sample))
-	}
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
-	// The announcement plays twice when a key is expected, so someone who
-	// picked up mid-sentence hears it whole.
-	plays := 1
-	if settings.AcceptKey {
-		plays = 2
-	}
 	offset, played, pause := 0, 0, 0
 	var deadline <-chan time.Time
 	if len(frames) == 0 {
 		if !settings.AcceptKey {
-			return true
+			// Nothing to play. A leg whose socket closed meanwhile is gone.
+			select {
+			case <-done:
+				return false
+			default:
+				return true
+			}
 		}
 		deadline = time.After(forwardAcceptWait)
 	}

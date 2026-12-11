@@ -506,15 +506,17 @@ func TestQueueForwardsToOutsideNumberAfterWait(t *testing.T) {
 	if reason != "" || response.Action != "offer" || !response.forward || response.DestinationID != "" {
 		t.Fatalf("round after the wait: %+v %q", response, reason)
 	}
-	if f.a.queueForwardDue(d, q) {
-		t.Fatal("a second forward in the same visit")
-	}
 	if err = f.a.completeDecision(d, response, ""); err != nil {
 		t.Fatal(err)
 	}
 	offers, err := f.db.activeRingOffers("c1", "p1")
 	if err != nil || len(offers) != 1 || offers[0].DestinationID != "mobile" || offers[0].Kind != "pstn" {
 		t.Fatalf("offers: %+v %v", offers, err)
+	}
+	// The mobile rings: that uses this visit's one forward.
+	f.a.queueForwardRang("c1", offers[0].ID)
+	if f.a.queueForwardDue(d, q) {
+		t.Fatal("a second forward in the same visit")
 	}
 	if e := f.entry(t, "c1"); e.Status != "offering" {
 		t.Fatalf("entry while the mobile rings: %+v", e)
