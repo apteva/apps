@@ -161,7 +161,13 @@ func (g *sipGateway) startDIDWWOutbound(row *callRow, settings didwwSIPSettings,
 	return g.startSIPOutbound(row, settings, timeoutSec, maxDurationSec)
 }
 
-func (g *sipGateway) startSIPOutbound(row *callRow, settings didwwSIPSettings, timeoutSec, maxDurationSec int) error {
+func (g *sipGateway) startSIPOutbound(row *callRow, settings didwwSIPSettings, timeoutSec, maxDurationSec int) (err error) {
+	invited := false
+	defer func() {
+		if err != nil && !invited {
+			err = &notDialedError{err}
+		}
+	}()
 	if row == nil || row.ID == "" || row.Direction != "outbound" || (row.CarrierSlug != "didww" && row.CarrierSlug != "telnyx" && row.CarrierSlug != "twilio") {
 		return errors.New("invalid outbound SIP call")
 	}
@@ -273,6 +279,12 @@ func (g *sipGateway) startSIPOutbound(row *callRow, settings didwwSIPSettings, t
 	if row.CarrierSlug == "telnyx" && settings.anchorUsername != "" {
 		headers = append(headers, sip.NewHeader("X-Telnyx-Username", settings.anchorUsername))
 	}
+	if diverted := g.app.forwardDiversion(row); diverted != "" {
+		// A forward that shows the caller's own number names the number the
+		// caller dialed, which the carrier checks against the account.
+		headers = append(headers, sip.NewHeader("Diversion", "<sip:"+diverted+"@"+settings.host+">;reason=unconditional"))
+	}
+	invited = true
 	dialog, err := g.outboundDialogs.Invite(inviteCtx, recipient, body, headers...)
 	if err != nil {
 		cancel()

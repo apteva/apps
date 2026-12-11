@@ -20,14 +20,14 @@ export function callTerminationLabel(termination: CallTermination | undefined, l
 }
 
 export interface CallTermination { reason?: string; cause?: string; code?: string; initiator?: string }
-/** A transfer of a connected call to advisers' browsers. */
+/** A transfer of a connected call to advisers' browsers or to an outside number. */
 export interface CallTransfer {
   id: string;
   call_id: string;
   status: "ringing" | "answered" | "no_answer" | "canceled" | "failed" | "abandoned";
   /** ai: the call's AI transferred it; adviser or operator: from the softphone. */
   source: "ai" | "adviser" | "operator";
-  target: { kind: "destination" | "ring_group"; id: string; name: string };
+  target: { kind: "destination" | "ring_group" | "outside_number"; id: string; name: string };
   from: { kind: string; agent_id?: number; subject_id?: string };
   note?: string;
   /** What happens when nobody answers: return to whoever transferred, or hang up (AI only). */
@@ -38,8 +38,33 @@ export interface CallTransfer {
   reason?: string;
   answered_destination_id?: string;
 }
-/** A browser destination or ring group the caller may transfer calls to. */
-export interface TransferTarget { id: string; kind: "destination" | "ring_group"; name: string }
+/** A browser destination, ring group or outside number the caller may transfer calls to. */
+export interface TransferTarget { id: string; kind: "destination" | "ring_group" | "outside_number"; name: string }
+/** The outside number (a telephone or SIP address outside the project) that answered a call. */
+export interface CallForward {
+  destination_id: string;
+  name: string;
+  kind: "pstn" | "sip";
+  /** The number the outside phone was shown: the company's or the caller's. */
+  shown_number?: string;
+  answered_at?: string;
+  /** Seconds the outside phone rang before it was answered. */
+  ring_seconds?: number;
+  ended_at?: string;
+  /** Present when a transfer, not the call flow, sent the call there. */
+  transfer_id?: string;
+}
+/** Who has, or had, a call: an adviser in a browser, an AI agent or an outside number. */
+export type CallHandler = "adviser" | "ai" | "outside_number" | "";
+
+/** Who answered a call. Empty while it rings or when nobody did. */
+export function callHandler(call: Pick<Call, "peer_kind" | "answered_at" | "forwarded_to" | "call_classification">): CallHandler {
+  if (call.forwarded_to || call.call_classification === "forwarded") return "outside_number";
+  if (!call.answered_at) return "";
+  if (call.peer_kind === "external") return "outside_number";
+  if (call.peer_kind === "human") return "adviser";
+  return call.peer_kind === "realtime" ? "ai" : "";
+}
 export interface Call {
   id: string;
   status: string;
@@ -65,7 +90,10 @@ export interface Call {
   to_number: string;
   routing_waiting?: boolean;
   ring_offers?: Array<{ id: string; destination_id: string; kind: string }>;
+  /** Includes `forwarded`: an inbound call that an outside number answered. */
   call_classification?: string;
+  /** Present when an outside number answered the call. */
+  forwarded_to?: CallForward;
   callback_opportunity_id?: string;
   routing_resolution?: string;
   hold_state?: "active" | "starting" | "held" | "stopping" | "unknown" | "ended";
@@ -542,14 +570,16 @@ export class TelephonyClient {
     return this.post(this.path(`/calls/${callID(id)}/resume`), {});
   }
 
-  /** Destinations and ring groups this user may transfer calls to (call.transfer). */
+  /** Destinations, ring groups and outside numbers this user may transfer calls to (call.transfer). */
   async transferTargets(signal?: AbortSignal): Promise<TransferTarget[]> {
     const value = await this.get<{ targets?: TransferTarget[] }>(this.path("/softphone/transfer-targets"), signal ? { signal } : undefined);
     return Array.isArray(value?.targets) ? value.targets : [];
   }
 
-  /** Rings the target's browsers while the caller is on hold. The call stays
-   * yours until someone answers; when nobody does, it comes back to you. */
+  /** Rings the target's browsers, or the outside number, while the caller is on
+   * hold. The call stays yours until someone answers; when nobody does, it
+   * comes back to you. An outside number that answers takes the call out of
+   * the project: you leave it. */
   async transfer(id: string, request: { target_id: string; note?: string; timeout_seconds?: number }): Promise<CallTransfer> {
     return (await this.post<{ transfer: CallTransfer }>(this.path(`/softphone/transfer/${callID(id)}`), request)).transfer;
   }

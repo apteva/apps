@@ -21,6 +21,7 @@ export interface QueueStatsRow {
   queue_id: string; name: string; entered: number; connected: number; abandoned: number; timed_out: number; callback: number; full: number; left: number;
   waiting_now: number; answered_within_30s: number; avg_wait_answered_seconds: number; max_wait_answered_seconds: number; avg_wait_abandoned_seconds: number;
   service_level_30s: number; answer_rate: number;
+  forwarded?: number; // of connected: answered by an outside number
 }
 
 type MusicChoice = "project" | "off" | "url" | "file";
@@ -195,7 +196,7 @@ export function QueuesSection({ api, onChanged }: { api: (path: string) => strin
               </ol>
             ) : null}
             {s && s.entered > 0 ? (
-              <p className="text-xs text-text-muted">Last 24h: {s.entered} entered · {s.connected} answered · {s.abandoned} hung up · {s.timed_out} timed out{s.full ? ` · ${s.full} turned away` : ""} · average wait {formatWait(s.avg_wait_answered_seconds)} · {formatPercent(s.service_level_30s)} answered within 30s</p>
+              <p className="text-xs text-text-muted">Last 24h: {s.entered} entered · {s.connected} answered{s.forwarded ? ` (${s.forwarded} by an outside number)` : ""} · {s.abandoned} hung up · {s.timed_out} timed out{s.full ? ` · ${s.full} turned away` : ""} · average wait {formatWait(s.avg_wait_answered_seconds)} · {formatPercent(s.service_level_30s)} answered within 30s</p>
             ) : null}
             {waiting.length ? <button type="button" onClick={() => void wake(q.id)} className="h-7 rounded border border-border px-2 text-xs">Check for a free adviser now</button> : null}
           </div>
@@ -277,6 +278,12 @@ export function QueueStepConfiguration({ node, nodes, queues, destinations, grou
     </label>
   );
   const ids = (decision.destination_ids || []) as string[];
+  const forward = (config.forward && typeof config.forward === "object" ? config.forward : null) as { destination_id?: string; after_seconds?: number; ring_seconds?: number } | null;
+  const outside = destinations.filter((d) => d.enabled && (d.kind === "pstn" || d.kind === "sip"));
+  const setForward = (patch: Record<string, unknown> | null) => {
+    if (!patch) { const next = { ...config }; delete next.forward; update({ config: next }); return; }
+    setConfig("forward", { destination_id: "", after_seconds: 60, ring_seconds: 20, ...(forward || {}), ...patch });
+  };
   return (
     <>
       <label className="block"><span className="mb-1 block text-xs text-text-muted">Queue</span>
@@ -316,6 +323,19 @@ export function QueueStepConfiguration({ node, nodes, queues, destinations, grou
           {"0123456789*#".split("").map((d) => <option key={d} value={d}>{d}</option>)}
         </select>
       </label>
+      <label className="block"><span className="mb-1 block text-xs text-text-muted">After a wait, also ring an outside number (optional)</span>
+        <select value={forward?.destination_id || ""} onChange={(event) => setForward(event.target.value ? { destination_id: event.target.value } : null)} className="h-8 w-full rounded border border-border bg-bg px-2 text-xs">
+          <option value="">No</option>
+          {outside.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+        </select>
+      </label>
+      {forward ? (
+        <>
+          <label className="block"><span className="mb-1 block text-xs text-text-muted">Ring it after waiting (5–1800 seconds)</span><input type="number" min="5" max="1800" value={String(forward.after_seconds ?? 60)} onChange={(event) => setForward({ after_seconds: Number(event.target.value) })} className="h-8 w-full rounded border border-border bg-bg px-2 text-xs" /></label>
+          <label className="block"><span className="mb-1 block text-xs text-text-muted">Ring it for (5–120 seconds)</span><input type="number" min="5" max="120" value={String(forward.ring_seconds ?? 20)} onChange={(event) => setForward({ ring_seconds: Number(event.target.value) })} className="h-8 w-full rounded border border-border bg-bg px-2 text-xs" /></label>
+          <p className="text-xs text-text-dim md:col-span-2">The outside number rings once per caller. The caller keeps their place and the waiting audio; if nobody there takes the call, the wait carries on.</p>
+        </>
+      ) : null}
       <Next label="When the wait runs out" branch="timeout" />
       <Next label="When the queue is full or closed" branch="full" />
       {digit ? <Next label={`When the caller presses ${digit}`} branch="callback" /> : null}

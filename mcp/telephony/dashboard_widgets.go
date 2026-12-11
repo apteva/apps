@@ -73,7 +73,7 @@ type liveWidgetCall struct {
 	Phase       string `json:"phase"` // ringing | queued | in_progress | on_hold
 	Number      string `json:"number"`
 	Remote      string `json:"remote"`
-	AnsweredBy  string `json:"answered_by"` // person | ai | ""
+	AnsweredBy  string `json:"answered_by"` // person | ai | outside_number | ""
 	Handler     string `json:"handler"`
 	StartedAt   string `json:"started_at"`
 	AnsweredAt  string `json:"answered_at,omitempty"`
@@ -181,6 +181,10 @@ func (a *App) liveCallsWidget(ctx context.Context, project, direction, number st
 			if c.owner == "" && destName == "" {
 				c.Handler = "Person"
 			}
+		case answered && peer == peerKindExternal:
+			// An outside number has the call: nobody in the project.
+			c.AnsweredBy = "outside_number"
+			c.Handler = firstNonEmpty(destName, "Outside number")
 		case answered:
 			c.AnsweredBy = "ai"
 			c.Handler = "AI agent"

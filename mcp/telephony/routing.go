@@ -885,6 +885,8 @@ func (a *App) validateFlowForRoute(project string, def routingDefinition, route 
 			if destination.Kind == "pstn" || destination.Kind == "sip" {
 				if !capabilities.ExternalDestinations {
 					errs = append(errs, "external ring destinations are not supported on this carrier route")
+				} else {
+					errs = append(errs, a.validateForwardForRoute(project, destination, route)...)
 				}
 			}
 			if destination.Kind == "voicemail" && route.InboundTransport == inboundTransportSIPDirect {
@@ -1085,6 +1087,11 @@ func (a *App) saveRoutingDestination(project, id, name, kind string, config any,
 	if err != nil {
 		return nil, err
 	}
+	if enabled {
+		if err = a.checkForwardTarget(project, kind, raw, ""); err != nil {
+			return nil, err
+		}
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	flag := 0
 	if enabled {
@@ -1137,6 +1144,11 @@ func validateRoutingDestination(project, id, name, kind string, config any) (str
 	}
 	if _, err := destinationAIContext(kind, string(raw)); err != nil {
 		return "", err
+	}
+	if _, present, err := readForwardSettings(string(raw)); err != nil {
+		return "", err
+	} else if present && kind != "pstn" && kind != "sip" {
+		return "", errors.New("forward settings are only supported for telephone and SIP destinations")
 	}
 	switch kind {
 	case "agent", "ai":
@@ -2187,6 +2199,7 @@ func (a *App) executeTelnyxRoutingPlan(ctx *sdk.AppCtx, row *callRow, route *rou
 		}
 		return a.ensureTelnyxQueueAudio(ctx, row, plan)
 	}
+	a.stopCarrierRingAudio(ctx, row)
 	if err := a.stopTelnyxQueueAudio(ctx, row); err != nil {
 		return err
 	}
@@ -2483,6 +2496,10 @@ func (a *App) handleRouting(w http.ResponseWriter, r *http.Request) {
 	path := strings.Trim(strings.TrimPrefix(r.URL.Path, "/routing/"), "/")
 	if path == "queues" || strings.HasPrefix(path, "queues/") {
 		a.handleQueueRouting(w, r, project, path)
+		return
+	}
+	if path == "forwarding" || strings.HasPrefix(path, "forwarding/") {
+		a.handleForwardingRouting(w, r, project, path)
 		return
 	}
 	if r.Method == http.MethodGet && path == "decisions" {
@@ -3040,6 +3057,11 @@ func (a *App) snapshotRoutingReferences(project string, def *routingDefinition) 
 			}
 			for _, id := range cfg.Destinations {
 				if e = add(id); e != nil {
+					return e
+				}
+			}
+			if q.Forward != nil {
+				if e = add(q.Forward.DestinationID); e != nil {
 					return e
 				}
 			}

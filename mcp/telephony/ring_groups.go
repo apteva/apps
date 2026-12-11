@@ -197,6 +197,23 @@ func advanceRingRunTx(tx *sql.Tx, runID string, now time.Time) error {
 				return err
 			}
 		}
+		// An outside number can limit how many calls it takes at once.
+		if limit := forwardSettingsOf(o.ConfigJSON).CallLimit; limit > 0 {
+			var project string
+			if e = tx.QueryRow(`SELECT project_id FROM calls WHERE id=?`, callID).Scan(&project); e != nil {
+				return e
+			}
+			busy, e := forwardBusyTx(tx, project, o.DestinationID, callID, now)
+			if e != nil {
+				return e
+			}
+			if busy >= limit {
+				if _, e = tx.Exec(`UPDATE call_offers SET status='failed',last_error='capacity_unavailable' WHERE id=?`, o.ID); e != nil {
+					return e
+				}
+				continue
+			}
+		}
 		activated++
 		if _, err = tx.Exec(`UPDATE call_offers SET status='offered',offered_at=?,expires_at=?,next_attempt_at=? WHERE id=? AND status='queued'`, ringTime(now), ringTime(until), ringTime(now), o.ID); err != nil {
 			return err
@@ -510,6 +527,7 @@ func (a *App) tickRingRun(ctx *sdk.AppCtx, runID, callID string) error {
 		return err
 	}
 	a.startOfferedRingLegs(ctx, parent, offers)
+	a.startCarrierRingAudio(ctx, parent, offers)
 	for _, offer := range offers {
 		if offer.Kind == "ai" {
 			row, err := a.db().findCall(callID)
@@ -558,9 +576,11 @@ func (a *App) finishRingRun(ctx *sdk.AppCtx, runID, callID, overflow string) err
 		return err
 	}
 	if row.Status != "pending" {
+		a.ringAudio.Delete(callID)
 		_, err = ctx.AppDB().Exec(`UPDATE call_ring_runs SET status='canceled' WHERE id=? AND status='exhausted'`, runID)
 		return err
 	}
+	a.stopCarrierRingAudio(ctx, row)
 	// failThrough ends the run on the flow's failure path. Used when there is
 	// no overflow, and when the overflow cannot make progress (see below), so
 	// the caller is not left holding until the run deadline.

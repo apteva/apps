@@ -143,7 +143,8 @@ func (s *outboundSIPSession) handleInfo(req *sip.Request, tx sip.ServerTransacti
 		reply(481, "Call Does Not Exist")
 		return
 	}
-	if _, code, text := parseSIPInfoDigit(req); code != 0 {
+	digit, code, text := parseSIPInfoDigit(req)
+	if code != 0 {
 		reply(code, text)
 		return
 	}
@@ -152,6 +153,7 @@ func (s *outboundSIPSession) handleInfo(req *sip.Request, tx sip.ServerTransacti
 		return
 	}
 	s.remoteSeq.Store(req.CSeq().SeqNo)
+	s.gateway.app.noteLegDigit(s.callID, digit)
 	s.diagnostics.event("sip_info_dtmf", "carrier", "", 200)
 	reply(200, "OK")
 }

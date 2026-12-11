@@ -73,6 +73,7 @@ Callers already waiting stay until they are served or time out.
 | `ring_group_id` | The ring group, for `selection: ring_group`. |
 | `retry_seconds` | For a ring group: how long to wait before trying again when every member is busy (1–30, default 5). |
 | `callback_digit` | A keypad key that leaves the queue through the `callback` branch. |
+| `forward` | Optional. Rings an outside number once after a set wait, while the caller stays queued: `{"destination_id": "duty-mobile", "after_seconds": 120, "ring_seconds": 20}`. See [Ringing an outside number](#ringing-an-outside-number). |
 | `priority` | 0–9. Higher-priority callers in the same queue are served first. Use it to put one number or IVR branch ahead of another. |
 
 | Branch | Taken when |
@@ -132,6 +133,34 @@ It answers as on a decision step:
 
 There is no function. A round offers the call to the group when at least one
 enabled member has free capacity, and otherwise waits `retry_seconds`.
+
+## Ringing an outside number
+
+A queue can send callers to a telephone outside the project in two ways. Both
+can be used on the same step.
+
+- **When the wait runs out:** point the `timeout` branch at a `destination`
+  step for the outside number.
+- **After a set wait, while still queued:** add `forward` to the queue step.
+
+| `forward` field | Meaning |
+|---|---|
+| `destination_id` | An enabled outside number (a `pstn` or `sip` destination). |
+| `after_seconds` | Ring it once the caller has waited this long (5–1800). |
+| `ring_seconds` | How long it rings (5–120, default 20). |
+
+With `forward`, the outside number rings once per caller. The caller keeps
+their place and the queue's waiting audio. If nobody there takes the call, the
+wait carries on and advisers are offered the caller as before. The ring starts
+on the queue's next round after `after_seconds`, so it can be a few seconds
+later. A number that is busy with its `concurrent_call_limit` is tried again
+on a later round, and a call the carrier refused does not use the caller's
+forward (up to three rounds try). While one caller rings at the
+outside number, the queue's advisers keep being offered to the other callers.
+
+It works with both selection modes. The outside number's own options (press 1
+to accept, the number shown, calls at once) and the project's forwarding rules
+apply: see [outside-number-forwarding.md](outside-number-forwarding.md).
 
 ## Waking the queues
 
@@ -196,7 +225,9 @@ events above replace them.
   `entered`, `connected`, `abandoned`, `timed_out`, `callback`, `full`, `left`,
   `waiting_now`, `answered_within_30s`, `avg_wait_answered_seconds`,
   `max_wait_answered_seconds`, `avg_wait_abandoned_seconds`, `answer_rate` and
-  `service_level_30s` (percentages of the callers who finished waiting).
+  `service_level_30s` (percentages of the callers who finished waiting), and
+  `forwarded` (of the `connected` callers, how many an outside number
+  answered).
 
 ## Limits
 

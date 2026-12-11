@@ -39,6 +39,10 @@ const (
 	transferSourceAdviser  = "adviser"
 	transferSourceOperator = "operator"
 
+	// transferTargetOutside is a transfer to an outside number: Telephony
+	// places a second call and connects the caller to whoever answers it.
+	transferTargetOutside = "outside_number"
+
 	transferRinging   = "ringing"
 	transferAnswered  = "answered"
 	transferNoAnswer  = "no_answer"
@@ -96,6 +100,22 @@ func (t *callTransfer) rings(destination string) bool {
 		}
 	}
 	return false
+}
+
+// expiry is when a transfer nobody answered ends.
+func (t *callTransfer) expiry() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ExpiresAt
+}
+
+// extend keeps a ringing transfer open until at least the given time.
+func (t *callTransfer) extend(until time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.finished && until.After(t.ExpiresAt) {
+		t.ExpiresAt = until
+	}
 }
 
 func (t *callTransfer) isFinished() bool {
@@ -172,6 +192,18 @@ func (r *transferRegistry) remove(t *callTransfer) {
 	}
 }
 
+// find returns the ringing transfer with this ID, or nil.
+func (r *transferRegistry) find(id string) *callTransfer {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, t := range r.byCall {
+		if t.ID == id {
+			return t
+		}
+	}
+	return nil
+}
+
 func (r *transferRegistry) all() []*callTransfer {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -212,6 +244,8 @@ type transferTarget struct {
 	Kind         string   `json:"kind"`
 	Name         string   `json:"name"`
 	Destinations []string `json:"-"`
+	// Outside is the outside number of an outside_number target.
+	Outside *routingDestinationRow `json:"-"`
 }
 
 func (a *App) resolveTransferTarget(project, id string) (*transferTarget, error) {
@@ -224,8 +258,11 @@ func (a *App) resolveTransferTarget(project, id string) (*transferTarget, error)
 		return nil, err
 	}
 	if d != nil {
+		if (d.Kind == "pstn" || d.Kind == "sip") && d.Enabled {
+			return &transferTarget{ID: d.ID, Kind: transferTargetOutside, Name: d.Name, Outside: d}, nil
+		}
 		if d.Kind != "browser" || !d.Enabled {
-			return nil, transferRefused(409, "target_unavailable", "the transfer target must be an enabled browser destination or ring group")
+			return nil, transferRefused(409, "target_unavailable", "the transfer target must be an enabled browser destination, outside number or ring group")
 		}
 		return &transferTarget{ID: d.ID, Kind: "destination", Name: d.Name, Destinations: []string{d.ID}}, nil
 	}
@@ -266,8 +303,10 @@ func (a *App) resolveTransferTarget(project, id string) (*transferTarget, error)
 	return target, nil
 }
 
-// transferTargets lists the targets allowed reports true for.
-func (a *App) transferTargets(project string, allowed func(string) bool) ([]transferTarget, error) {
+// transferTargets lists the targets allowed reports true for. An outside
+// number is listed only when outside names it: a list that allows everything
+// never includes a number that costs a second call.
+func (a *App) transferTargets(project string, allowed, outside func(string) bool) ([]transferTarget, error) {
 	destinations, err := a.listRoutingDestinations(project)
 	if err != nil {
 		return nil, err
@@ -276,6 +315,9 @@ func (a *App) transferTargets(project string, allowed func(string) bool) ([]tran
 	for _, d := range destinations {
 		if d.Kind == "browser" && d.Enabled && allowed(d.ID) {
 			out = append(out, transferTarget{ID: d.ID, Kind: "destination", Name: d.Name})
+		}
+		if (d.Kind == "pstn" || d.Kind == "sip") && d.Enabled && outside(d.ID) {
+			out = append(out, transferTarget{ID: d.ID, Kind: transferTargetOutside, Name: d.Name})
 		}
 	}
 	groups, err := a.listRingGroups(project)
@@ -315,8 +357,27 @@ func aiTransferAllowed(ctx *sdk.AppCtx, project string) func(string) bool {
 	return func(id string) bool { return allowed[id] }
 }
 
-// aiTransferSupported reports whether an AI call's bridge can be handed to a
-// browser: a Telnyx media stream or an inbound direct SIP call.
+// aiTransferListed reports the IDs ai_transfer_targets names. Outside numbers
+// must be named: the empty list allows browsers and ring groups only.
+func aiTransferListed(ctx *sdk.AppCtx, project string) func(string) bool {
+	raw := ""
+	if ctx == nil {
+		ctx = globalCtx
+	}
+	if ctx != nil {
+		raw = strings.TrimSpace(ctx.WithProject(project).Config()["ai_transfer_targets"])
+	}
+	listed := map[string]bool{}
+	for _, id := range strings.Split(raw, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			listed[id] = true
+		}
+	}
+	return func(id string) bool { return listed[id] }
+}
+
+// aiTransferSupported reports whether a call's bridge can be handed to
+// another peer: a Telnyx media stream or an inbound direct SIP call.
 func (a *App) aiTransferSupported(row *callRow) bool {
 	if a.callUsesDirectSIP(row) {
 		return row.Direction == "inbound"
@@ -373,7 +434,7 @@ func (a *App) startTransfer(ctx *sdk.AppCtx, req transferRequest) (*callTransfer
 		return nil, transferRefused(409, "call_not_connected", "only a connected call can be transferred")
 	}
 	var fromPrincipal, fromDestination string
-	var allowed func(string) bool
+	var allowed, outsideAllowed func(string) bool
 	switch req.Source {
 	case transferSourceAI:
 		if row.PeerKind != peerKindRealtime || row.AgentID != req.AgentID {
@@ -386,6 +447,7 @@ func (a *App) startTransfer(ctx *sdk.AppCtx, req transferRequest) (*callTransfer
 			return nil, transferRefused(501, "transfer_unsupported", "this call's carrier cannot hand an AI call to a browser")
 		}
 		allowed = aiTransferAllowed(ctx, row.ProjectID)
+		outsideAllowed = aiTransferListed(ctx, row.ProjectID)
 	case transferSourceAdviser, transferSourceOperator:
 		if row.PeerKind != peerKindHuman {
 			return nil, transferRefused(409, "not_softphone_call", "only a softphone call can be transferred from the softphone")
@@ -404,6 +466,7 @@ func (a *App) startTransfer(ctx *sdk.AppCtx, req transferRequest) (*callTransfer
 		} else {
 			allowed = func(string) bool { return true }
 		}
+		outsideAllowed = allowed
 	default:
 		return nil, errors.New("unknown transfer source")
 	}
@@ -413,6 +476,22 @@ func (a *App) startTransfer(ctx *sdk.AppCtx, req transferRequest) (*callTransfer
 	target, err := a.resolveTransferTarget(row.ProjectID, req.TargetID)
 	if err != nil {
 		return nil, err
+	}
+	if target.Outside != nil {
+		if !outsideAllowed(target.ID) {
+			return nil, transferRefused(403, "target_not_allowed", "an outside number must be named in the allowed transfer targets")
+		}
+		if !a.aiTransferSupported(row) {
+			return nil, transferRefused(501, "transfer_unsupported", "this call's carrier cannot move a connected call to an outside number")
+		}
+		line, _ := forwardNumbers(row)
+		if err := a.checkForwardTarget(row.ProjectID, target.Outside.Kind, target.Outside.ConfigJSON, line); err != nil {
+			var refused *forwardRefusal
+			if errors.As(err, &refused) {
+				return nil, transferRefused(409, "target_unavailable", refused.Message)
+			}
+			return nil, err
+		}
 	}
 	now := time.Now().UTC()
 	t := &callTransfer{
@@ -472,8 +551,107 @@ func (a *App) startTransfer(ctx *sdk.AppCtx, req transferRequest) (*callTransfer
 	if ctx != nil {
 		music := ctx.WithProject(row.ProjectID)
 		go a.startTransferMusic(music, t)
+		if target.Outside != nil {
+			go a.ringTransferLeg(music, t, row, *target.Outside)
+		}
 	}
 	return t, nil
+}
+
+// ringTransferLeg places the outside call of a transfer to an outside number.
+// A call that cannot be placed ends the transfer at once, so the caller
+// returns to whoever transferred them.
+func (a *App) ringTransferLeg(ctx *sdk.AppCtx, t *callTransfer, row *callRow, dest routingDestinationRow) {
+	err := a.placeForwardLeg(ctx, row, forwardLeg{TransferID: t.ID, DestinationID: dest.ID, Kind: dest.Kind, ConfigJSON: dest.ConfigJSON, Deadline: t.expiry()})
+	if err != nil {
+		ctx.Logger().Warn("transfer to outside number failed", "call", t.CallID, "destination", dest.ID, "err", err)
+		a.finishTransfer(ctx, t, transferFailed, "the outside number could not be called")
+	}
+}
+
+// answerTransferLeg moves a transferred call to the outside leg that answered
+// it. The call's carrier bridge is then restarted with the outside leg as its
+// peer, as for an AI call that an adviser answers.
+func (a *App) answerTransferLeg(ctx *sdk.AppCtx, transferID, childID string) error {
+	t := a.transfers.find(transferID)
+	if t == nil {
+		return nil
+	}
+	unlock := a.softphones.lockClaim(t.CallID)
+	row, err := a.db().findCall(t.CallID)
+	if err != nil || row == nil {
+		unlock()
+		return err
+	}
+	var destination string
+	if err = a.db().db.QueryRow(`SELECT destination_id FROM call_legs WHERE id=? AND transfer_id=?`, childID, transferID).Scan(&destination); err != nil {
+		unlock()
+		return err
+	}
+	now := ringTime(time.Now())
+	db := a.db()
+	tx, err := db.db.Begin()
+	if err != nil {
+		unlock()
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE call_transfers SET status='answered',answered_destination_id=?,leg_id=?,ended_at=? WHERE id=? AND status='ringing'`, destination, childID, now, t.ID)
+	if err != nil {
+		unlock()
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		unlock()
+		return nil
+	}
+	res, err = tx.Exec(`UPDATE calls SET peer_kind=?,audio_bridge_url=?,thread_id='external-'||id,directive='',voice='',hold_state='active',routing_destination_id=?,updated_at=? WHERE id=? AND peer_kind IN (?,?) AND status IN ('answered','in-progress')`,
+		peerKindExternal, a.peerLoopbackURL(row), destination, now, row.ID, peerKindRealtime, peerKindHuman)
+	if err != nil {
+		unlock()
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		unlock()
+		return transferRefused(409, "call_changed", "the call changed while the transfer rang")
+	}
+	// Nobody in the project owns the call any more.
+	for _, query := range []string{`DELETE FROM telephony_call_owners WHERE call_id=?`, `DELETE FROM phone_capacity WHERE call_id=?`, `DELETE FROM telephony_auto_answer_reservations WHERE call_id=?`} {
+		if _, err = tx.Exec(query, row.ID); err != nil {
+			unlock()
+			return err
+		}
+	}
+	if _, err = tx.Exec(`UPDATE call_legs SET status='connected',answered_at=CASE WHEN answered_at='' THEN ? ELSE answered_at END WHERE id=?`, now, childID); err != nil {
+		unlock()
+		return err
+	}
+	current, err := scanCall(tx.QueryRow(`SELECT `+callSelectColumns+` FROM calls WHERE id = ?`, row.ID))
+	if err != nil {
+		unlock()
+		return err
+	}
+	t.mu.Lock()
+	t.Status, t.EndedAt, t.AnsweredDestinationID = transferAnswered, now, destination
+	t.mu.Unlock()
+	if err = enqueueTransferEventTx(tx, current, t, "call.transfer_answered"); err != nil {
+		unlock()
+		return err
+	}
+	if err = db.commitCall(tx, row.ID); err != nil {
+		unlock()
+		return err
+	}
+	if hub := a.softphones.lookup(row.ID); hub != nil && t.Source != transferSourceAI {
+		hub.setHeld(false)
+		if browser := hub.browserWriter(); browser != nil {
+			_ = browser.Write(ws.OpText, softphoneEventDetail("call.transferred", row.ID, t.ID))
+		}
+	}
+	unlock()
+	a.endTransfer(t, transferAnswered, "", now)
+	a.completeAnsweredTransfer(ctx, t)
+	return nil
 }
 
 // parkCall makes the AI on the call hear silence instead of the caller, or
@@ -822,7 +1000,7 @@ func (a *App) completeAnsweredTransfer(ctx *sdk.AppCtx, t *callTransfer) {
 	if err != nil || row == nil {
 		return
 	}
-	if t.Source == transferSourceAI && !isTerminalStatus(row.Status) {
+	if (t.Source == transferSourceAI || t.TargetKind == transferTargetOutside) && !isTerminalStatus(row.Status) {
 		switch {
 		case a.callUsesDirectSIP(row):
 			if !a.requestSIPBridgeHandover(row.ID) {
@@ -908,7 +1086,7 @@ func (a *App) runCallTransfers(_ context.Context, ctx *sdk.AppCtx) error {
 			a.finishTransfer(project, t, transferAbandoned, "the call ended while the transfer rang")
 		case t.restored:
 			a.finishTransfer(project, t, transferFailed, "telephony restarted while the transfer rang")
-		case !now.Before(t.ExpiresAt):
+		case !now.Before(t.expiry()):
 			a.finishTransfer(project, t, transferNoAnswer, "nobody answered")
 		}
 	}
@@ -1004,15 +1182,15 @@ func (a *App) validTransferTargetID(project, id string) error {
 		return err
 	}
 	if d != nil {
-		if d.Kind != "browser" {
-			return errors.New("transfer targets must be browser destinations or ring groups")
+		if d.Kind != "browser" && d.Kind != "pstn" && d.Kind != "sip" {
+			return errors.New("transfer targets must be browser destinations, outside numbers or ring groups")
 		}
 		return nil
 	}
 	var found int
 	err = a.db().db.QueryRow(`SELECT 1 FROM ring_groups WHERE id=? AND project_id=?`, id, project).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
-		return errors.New("transfer target must be a browser destination or ring group in this project")
+		return errors.New("transfer target must be a browser destination, outside number or ring group in this project")
 	}
 	return err
 }
@@ -1022,8 +1200,9 @@ func (a *App) validTransferTargetID(project, id string) error {
 // offers are the browser offers a ringing transfer makes, one per destination.
 func (t *callTransfer) offers() []ringOffer {
 	out := make([]ringOffer, 0, len(t.Destinations))
+	expires := ringTime(t.expiry())
 	for _, d := range t.Destinations {
-		out = append(out, ringOffer{ID: t.ID, DestinationID: d, Name: t.TargetName, Kind: "browser", ExpiresAt: ringTime(t.ExpiresAt)})
+		out = append(out, ringOffer{ID: t.ID, DestinationID: d, Name: t.TargetName, Kind: "browser", ExpiresAt: expires})
 	}
 	return out
 }
@@ -1112,7 +1291,7 @@ func (a *App) handleSoftphoneTransfer(w http.ResponseWriter, r *http.Request) {
 			grants := p.TransferTargets
 			allowed = func(id string) bool { return grants[id] }
 		}
-		targets, err := a.transferTargets(project, allowed)
+		targets, err := a.transferTargets(project, allowed, allowed)
 		if err != nil {
 			http.Error(w, "transfer targets unavailable", http.StatusServiceUnavailable)
 			return
@@ -1271,7 +1450,7 @@ func (a *App) toolTransferTargets(callerCtx context.Context, ctx *sdk.AppCtx, _ 
 		return nil, errors.New("could not determine calling agent id")
 	}
 	project := currentProject(ctx)
-	targets, err := a.transferTargets(project, aiTransferAllowed(ctx, project))
+	targets, err := a.transferTargets(project, aiTransferAllowed(ctx, project), aiTransferListed(ctx, project))
 	if err != nil {
 		return nil, err
 	}

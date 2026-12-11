@@ -240,7 +240,7 @@ func TestLocalSIPRecordingFailureNeverPlayable(t *testing.T) {
 
 func TestSIPExternalOfferRetainsProgrammableAccountAfterSwitch(t *testing.T) {
 	a, db, ctx, p := externalRingFixture(t, "simultaneous")
-	route := routeRow{ID: "sip-external-route", ProjectID: "p1", CarrierSlug: "telnyx", CarrierConnectionID: 10, PhoneNumber: "+12025550100", Enabled: true, InboundTransport: inboundTransportProgrammable, PreviousVoiceURL: `{"application_id":"new-program"}`}
+	route := routeRow{ID: "sip-external-route", ProjectID: "p1", CarrierSlug: "telnyx", CarrierConnectionID: 10, PhoneNumber: "+12025550199", Enabled: true, InboundTransport: inboundTransportProgrammable, PreviousVoiceURL: `{"application_id":"new-program"}`}
 	if err := db.insertRoute(route); err != nil {
 		t.Fatal(err)
 	}

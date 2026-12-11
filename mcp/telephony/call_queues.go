@@ -222,6 +222,16 @@ type queueNodeConfig struct {
 	CallbackDigit string          `json:"callback_digit,omitempty"`
 	Priority      int             `json:"priority,omitempty"`
 	RetrySeconds  int             `json:"retry_seconds,omitempty"`
+	// Forward rings an outside number once after the caller has waited a set
+	// time. The caller keeps their place and the waiting audio; when the
+	// outside number does not take the call, the queue carries on.
+	Forward *queueForward `json:"forward,omitempty"`
+}
+
+type queueForward struct {
+	DestinationID string `json:"destination_id"`
+	AfterSeconds  int    `json:"after_seconds"`
+	RingSeconds   int    `json:"ring_seconds,omitempty"`
 }
 
 // parseQueueNode returns the step's settings and the decision policy its
@@ -251,6 +261,20 @@ func parseQueueNode(n routingNode) (queueNodeConfig, decisionConfig, error) {
 	}
 	if q.RetrySeconds == 0 {
 		q.RetrySeconds = queueDefaultRetry
+	}
+	if q.Forward != nil {
+		q.Forward.DestinationID = strings.TrimSpace(q.Forward.DestinationID)
+		if q.Forward.RingSeconds == 0 {
+			q.Forward.RingSeconds = 20
+		}
+		switch {
+		case !routingIDPattern.MatchString(q.Forward.DestinationID):
+			return q, decisionConfig{}, errors.New("forward requires destination_id")
+		case q.Forward.AfterSeconds < 5 || q.Forward.AfterSeconds > queueMaxWaitLimit:
+			return q, decisionConfig{}, fmt.Errorf("forward.after_seconds must be between 5 and %d", queueMaxWaitLimit)
+		case q.Forward.RingSeconds < 5 || q.Forward.RingSeconds > 120:
+			return q, decisionConfig{}, errors.New("forward.ring_seconds must be between 5 and 120")
+		}
 	}
 	switch {
 	case !routingIDPattern.MatchString(q.QueueID):
@@ -397,6 +421,17 @@ func (a *App) validateQueueNodeReferences(project string, node routingNode) []st
 	} else if queue == nil || !queue.Enabled {
 		errs = append(errs, fmt.Sprintf("queue step %q references an unavailable queue", node.ID))
 	}
+	if q.Forward != nil {
+		d, e := a.findRoutingDestination(project, q.Forward.DestinationID)
+		switch {
+		case e != nil:
+			errs = append(errs, e.Error())
+		case d == nil || !d.Enabled:
+			errs = append(errs, fmt.Sprintf("queue step %q forwards to an unavailable destination", node.ID))
+		case d.Kind != "pstn" && d.Kind != "sip":
+			errs = append(errs, fmt.Sprintf("queue step %q can only forward to a telephone or SIP destination", node.ID))
+		}
+	}
 	if q.Selection == "decision" {
 		for _, id := range cfg.Destinations {
 			d, e := a.findRoutingDestination(project, id)
@@ -445,15 +480,25 @@ func (a *App) validateQueueNodeReferences(project string, node routingNode) []st
 // callers.
 func (a *App) validateQueueForRoute(project string, node routingNode, route *routeRow, _ localMediaSettings) []string {
 	q, _, err := parseQueueNode(node)
-	if err != nil || q.Selection != "ring_group" {
+	if err != nil {
 		return nil
 	}
 	capabilities := inboundCapabilities(route)
+	errs := []string{}
+	if q.Forward != nil {
+		if !capabilities.ExternalDestinations {
+			errs = append(errs, "external ring destinations are not supported on this carrier route")
+		} else if dest, _ := a.findRoutingDestination(project, q.Forward.DestinationID); dest != nil {
+			errs = append(errs, a.validateForwardForRoute(project, dest, route)...)
+		}
+	}
+	if q.Selection != "ring_group" {
+		return errs
+	}
 	groups, err := a.listRingGroups(project)
 	if err != nil {
-		return []string{err.Error()}
+		return append(errs, err.Error())
 	}
-	errs := []string{}
 	for _, group := range groups {
 		if group.ID != q.RingGroupID {
 			continue

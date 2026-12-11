@@ -147,6 +147,11 @@ another account is healthy.
   Telnyx external ring-leg adapters use their programmable outbound APIs; DIDWW
   uses its outbound SIP trunk.
   A switched route retains the provider context captured for the existing call.
+  An already answered caller hears hold music or a ringing tone while the
+  outside phone rings, and a Telnyx line with an outbound SIP trunk can show
+  the caller's own number there (the outside call carries a `Diversion` header
+  naming the line): see
+  [outside-number-forwarding.md](outside-number-forwarding.md).
 - Recording is local because the provider Voice API is bypassed. The existing
   project recording policy selects mono/dual WAV, private Storage import,
   retention and deletion. Disk writes use a bounded nonblocking queue; omitted

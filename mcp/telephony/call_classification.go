@@ -36,6 +36,10 @@ func callClassification(call callRow) string {
 		if call.PeerKind == peerKindRealtime {
 			return "ai_handled"
 		}
+		// An outside number answered: a person, but nobody in the project.
+		if call.PeerKind == peerKindExternal && call.Direction == "inbound" {
+			return "forwarded"
+		}
 		return "connected"
 	}
 	if !isTerminalStatus(call.Status) {

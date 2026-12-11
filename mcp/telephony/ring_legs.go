@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -19,95 +18,17 @@ const peerKindExternal = "external"
 // Outbound legs use the existing carrier adapters and the same 24kHz PCM
 // bridge as browser calls. Only the claimed leg is connected to the caller.
 func (a *App) startRingLeg(ctx *sdk.AppCtx, parent *callRow, offer ringOffer) error {
-	var config map[string]any
-	if err := json.Unmarshal([]byte(offer.ConfigJSON), &config); err != nil {
-		return err
-	}
-	to := routingConfigString(config, "phone_number")
-	if offer.Kind == "sip" {
-		to = routingConfigString(config, "uri")
-	}
-	if offer.Kind == "pstn" && !validE164(to) {
-		return errors.New("invalid ring destination phone number")
-	}
-	if offer.Kind == "sip" && !validRingSIPURI(to) {
-		return errors.New("invalid ring destination SIP URI")
-	}
-	// Use the inbound number's provider and owned caller ID. A team member cannot
-	// substitute another project's integration or an arbitrary caller ID.
-	fields := map[string]string{}
-	if parent.CarrierSlug == "didww" {
-		credentials, err := ctx.PlatformAPI().GetConnectionCredentials(parent.CarrierConnectionID)
-		if err != nil || credentials == nil || credentials.Slug != parent.CarrierSlug {
-			return firstError(err, errors.New("outbound SIP credentials unavailable"))
-		}
-		fields = credentials.Fields
-	}
-	if parent.CarrierSlug == "telnyx" {
-		route, err := a.db().findRoute(parent.RouteID)
-		if a.callUsesDirectSIP(parent) {
-			var raw string
-			e := a.db().db.QueryRow(`SELECT context_json FROM call_route_executions WHERE call_id=? AND project_id=?`, parent.ID, parent.ProjectID).Scan(&raw)
-			if e != nil && !errors.Is(e, sql.ErrNoRows) {
-				return e
-			}
-			if raw != "" {
-				var snapshot routingExecutionContext
-				if json.Unmarshal([]byte(raw), &snapshot) != nil || snapshot.Route.ID != parent.RouteID || snapshot.Route.CarrierConnectionID != parent.CarrierConnectionID || snapshot.Route.CarrierSlug != parent.CarrierSlug {
-					return errors.New("ring route snapshot unavailable")
-				}
-				route = &snapshot.Route
-				err = nil
-			}
-		}
-		if err != nil || route == nil {
-			return firstError(err, errors.New("ring route unavailable"))
-		}
-		var saved telnyxRouteConfig
-		if err = json.Unmarshal([]byte(route.PreviousVoiceURL), &saved); err != nil {
-			return err
-		}
-		fields["connection_id"] = saved.ApplicationID
-		if a.callUsesDirectSIP(parent) && fields["connection_id"] == "" {
-			var sipConfig directSIPProviderConfig
-			if json.Unmarshal([]byte(route.TransportConfig), &sipConfig) != nil || sipConfig.PreviousConnectionID == "" {
-				return errors.New("SIP route needs a programmable outbound application for external destinations")
-			}
-			fields["connection_id"] = sipConfig.PreviousConnectionID
-		}
-	}
-	carrier, err := a.carrierForSlug(parent.CarrierSlug, parent.CarrierConnectionID, fields)
-	if err != nil {
-		return err
-	}
-	now := time.Now().UTC()
 	expires, err := time.Parse(time.RFC3339Nano, offer.ExpiresAt)
 	if err != nil {
 		return err
 	}
-	timeout := int(time.Until(expires).Seconds())
-	if timeout < 1 {
-		return nil
-	}
-	childID := "leg_" + newCallID()
-	// Insert once before the provider request. A lost response/restart does not
-	// make another paid call: callbacks correlate through this durable child ID.
-	res, err := ctx.AppDB().Exec(`INSERT OR IGNORE INTO call_legs(id,call_id,project_id,destination_id,provider,direction,kind,status,started_at,offer_id) SELECT ?,?,?,?,?, 'outbound',?,'placing',?,? WHERE EXISTS(SELECT 1 FROM call_offers o JOIN calls c ON c.id=o.call_id WHERE o.id=? AND o.status='offered' AND o.expires_at>? AND c.status='pending')`, childID, parent.ID, parent.ProjectID, offer.DestinationID, parent.CarrierSlug, offer.Kind, ringTime(now), offer.ID, offer.ID, ringTime(now))
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil || n == 0 {
-		return err
-	}
-	child := callRow{ID: childID, ThreadID: "external-" + childID, Direction: "outbound", AgentID: 0, CarrierSlug: parent.CarrierSlug, CarrierConnectionID: parent.CarrierConnectionID, CallbackSecret: newSecret(), ToNumber: to, FromNumber: parent.ToNumber, IngressPath: "ring_group", Status: "initiated", PlacedAt: now.Format(time.RFC3339), ProjectID: parent.ProjectID, StateExpiresAt: expires.Format(time.RFC3339), DeadlineAt: parent.DeadlineAt, MaxDurationSec: parent.MaxDurationSec, MediaRecoveryTimeoutSec: parent.MediaRecoveryTimeoutSec, DurationStartedAt: parent.DurationStartedAt, ConnectedDeadlineAt: parent.ConnectedDeadlineAt, PeerKind: peerKindExternal, RecordingMode: recordingModeOff, RecordingChannels: "dual", RecordingStorageMode: recordingStorageCopy, IdempotencyKey: "ring:" + offer.ID}
-	child.AudioBridgeURL = a.peerLoopbackURL(&child)
-	if err = a.placeOutboundLeg(ctx, carrier, &child, timeout, parent.MaxDurationSec, nil); err != nil {
-		_, _ = ctx.AppDB().Exec(`UPDATE call_legs SET status='failed',error_message=? WHERE id=?`, err.Error(), childID)
+	err = a.placeForwardLeg(ctx, parent, forwardLeg{OfferID: offer.ID, DestinationID: offer.DestinationID, Kind: offer.Kind, ConfigJSON: offer.ConfigJSON, Deadline: expires})
+	var refused *forwardRefusal
+	var setup *forwardSetupError
+	if errors.As(err, &refused) || errors.As(err, &setup) {
+		// Nothing will ring: move on now instead of at the ring timeout.
 		_, _ = ctx.AppDB().Exec(`UPDATE call_offers SET status='failed',last_error=? WHERE id=? AND status='offered'`, err.Error(), offer.ID)
-		return err
 	}
-	_, err = ctx.AppDB().Exec(`UPDATE call_legs SET status='ringing',provider_call_id=? WHERE id=? AND status='placing'`, child.CarrierSID, childID)
 	return err
 }
 
@@ -155,7 +76,7 @@ func (a *App) runRingLegTick(_ context.Context, ctx *sdk.AppCtx) error {
 			ctx.Logger().Warn("reconcile ring leg", "call", l.parent, "leg", l.id, "err", err)
 		}
 	}
-	return nil
+	return a.runTransferLegTick(ctx)
 }
 
 func (a *App) reconcileRingLeg(ctx *sdk.AppCtx, childID, parentID, offerID string) error {
@@ -179,11 +100,7 @@ func (a *App) reconcileRingLeg(ctx *sdk.AppCtx, childID, parentID, offerID strin
 			var finished string
 			_ = ctx.AppDB().QueryRow(`SELECT status FROM call_legs WHERE id=?`, childID).Scan(&finished)
 			if finished != "canceled" && finished != "finished" {
-				carrier, err := a.carrierForRow(ctx, nil, child)
-				if err != nil {
-					return err
-				}
-				if err = carrier.Hangup(ctx, child); err != nil {
+				if err = a.hangUpOutsideLeg(ctx, child); err != nil {
 					return err
 				}
 			}
@@ -201,11 +118,22 @@ func (a *App) reconcileRingLeg(ctx *sdk.AppCtx, childID, parentID, offerID strin
 		return err
 	}
 	if isTerminalStatus(child.Status) {
+		if offerStatus == "offered" && forwardRefusedAfterDial(child) {
+			var shown, legStatus string
+			_ = ctx.AppDB().QueryRow(`SELECT shown_number,status FROM call_legs WHERE id=?`, childID).Scan(&shown, &legStatus)
+			if line, _ := forwardNumbers(parent); legStatus == "ringing" && shown != "" && shown != line {
+				// The carrier refused the caller's number after the request was
+				// accepted. Free the offer; the next tick rings with ours.
+				_, err = ctx.AppDB().Exec(`UPDATE call_legs SET status='finished',offer_id='',error_message=?,ended_at=? WHERE id=?`, forwardCallerIDRefused, ringTime(time.Now()), childID)
+				return err
+			}
+		}
 		_, err = ctx.AppDB().Exec(`UPDATE call_offers SET status='failed',last_error=? WHERE id=? AND status='offered'`, child.Status, offerID)
 		if err != nil {
 			return err
 		}
 		if offerStatus == "claimed" && !isTerminalStatus(parent.Status) {
+			a.hangUpFailedLeg(ctx, child)
 			if _, message := a.hangupCall(ctx, parent.ID, 0, parent.ProjectID, hangupActor{Initiator: terminationByTelephony, Action: "answered_leg_ended", Path: "ring_leg"}); message != "" {
 				return errors.New(message)
 			}
@@ -217,6 +145,14 @@ func (a *App) reconcileRingLeg(ctx *sdk.AppCtx, childID, parentID, offerID strin
 		return nil
 	}
 	if offerStatus == "offered" {
+		if a.forwardNeedsScreening(childID) {
+			// The leg's audio socket plays the announcement and waits for the
+			// accept key. This is the backstop for a socket that never came.
+			if a.forwardScreeningOverdue(child) {
+				return a.endForwardLeg(ctx, childID, "not_accepted")
+			}
+			return nil
+		}
 		grouped, won, err := a.db().claimRingOffer(parentID, parent.ProjectID, destination, "external", 0)
 		if err != nil {
 			return err
@@ -238,6 +174,7 @@ func (a *App) reconcileRingLeg(ctx *sdk.AppCtx, childID, parentID, offerID strin
 		if _, err = ctx.AppDB().Exec(`UPDATE calls SET audio_bridge_url=?,thread_id=? WHERE id=? AND status='answering'`, parent.AudioBridgeURL, parent.ThreadID, parent.ID); err != nil {
 			return err
 		}
+		a.stopCarrierRingAudio(ctx, parent)
 		if err = a.answerInboundCarrierCall(ctx, parent); err != nil {
 			return err
 		}
@@ -288,8 +225,7 @@ func (a *App) handleRingPeerSocket(w http.ResponseWriter, r *http.Request, row *
 	}
 	parentID := row.ID
 	childSide := false
-	var offerID string
-	err := a.db().db.QueryRow(`SELECT call_id,offer_id FROM call_legs WHERE id=? AND offer_id<>''`, row.ID).Scan(&parentID, &offerID)
+	err := a.db().db.QueryRow(`SELECT call_id FROM call_legs WHERE id=?`, row.ID).Scan(&parentID)
 	if err == nil {
 		childSide = true
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -325,12 +261,8 @@ func (a *App) handleRingPeerSocket(w http.ResponseWriter, r *http.Request, row *
 		if err != nil || parent == nil || isTerminalStatus(parent.Status) {
 			return false
 		}
-		if childSide {
-			var status string
-			_ = a.db().db.QueryRow(`SELECT status FROM call_offers WHERE id=?`, offerID).Scan(&status)
-			if status != "claimed" {
-				return false
-			}
+		if childSide && a.forwardLegState(row.ID) != "claimed" {
+			return false
 		}
 		if parent.PeerKind != peerKindExternal || (parent.Status != "answered" && parent.Status != "in-progress") {
 			return false
@@ -371,6 +303,7 @@ func (a *App) handleRingPeerSocket(w http.ResponseWriter, r *http.Request, row *
 	go func() {
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
+		screened := false
 		for {
 			select {
 			case <-done:
@@ -382,11 +315,20 @@ func (a *App) handleRingPeerSocket(w http.ResponseWriter, r *http.Request, row *
 					return
 				}
 				if childSide {
-					var status string
-					_ = a.db().db.QueryRow(`SELECT status FROM call_offers WHERE id=?`, offerID).Scan(&status)
-					if status != "offered" && status != "claimed" {
+					if a.forwardLegState(row.ID) == "ended" {
 						_ = conn.Close()
 						return
+					}
+					if !screened && (current.Status == "answered" || current.Status == "in-progress") {
+						// Once per leg: the announcement and the accept key,
+						// when the outside number asks for them. A read that
+						// failed is tried again on the next pass.
+						if needed, err := a.forwardScreeningState(row.ID); err == nil {
+							screened = true
+							if needed {
+								go a.runForwardScreening(done, writer, row.ID)
+							}
+						}
 					}
 				}
 				if attach() {
@@ -438,6 +380,108 @@ func (a *App) claimAnsweredRingLeg(childID string) error {
 	if err != nil {
 		return err
 	}
+	if a.forwardNeedsScreening(childID) {
+		return nil // claimed once the person there has accepted the call
+	}
 	_, _, err = a.db().claimRingOffer(parent, child.ProjectID, destination, "external", 0)
+	return err
+}
+
+// forwardLegState is where an outside leg stands for its offer or transfer:
+// offered while it rings, claimed once it has the caller, ended otherwise.
+func (a *App) forwardLegState(childID string) string {
+	var offer, transfer string
+	if err := a.db().db.QueryRow(`SELECT offer_id,transfer_id FROM call_legs WHERE id=?`, childID).Scan(&offer, &transfer); err != nil {
+		return "ended"
+	}
+	var status string
+	if transfer != "" {
+		var leg string
+		_ = a.db().db.QueryRow(`SELECT status,leg_id FROM call_transfers WHERE id=?`, transfer).Scan(&status, &leg)
+		switch {
+		case status == transferRinging:
+			return "offered"
+		case status == transferAnswered && leg == childID:
+			return "claimed"
+		}
+		return "ended"
+	}
+	_ = a.db().db.QueryRow(`SELECT status FROM call_offers WHERE id=?`, offer).Scan(&status)
+	if status == "offered" || status == "claimed" {
+		return status
+	}
+	return "ended"
+}
+
+// runForwardScreening runs an answered outside leg's announcement and accept
+// key, then connects the caller or ends the leg.
+func (a *App) runForwardScreening(done <-chan struct{}, writer *websocketWriterPump, childID string) {
+	settings, parentID, _, _, _, err := a.forwardLegOf(childID)
+	if err != nil || globalCtx == nil {
+		return
+	}
+	child, err := a.db().findCall(childID)
+	if err != nil || child == nil {
+		return
+	}
+	parent, err := a.db().findCall(parentID)
+	if err != nil || parent == nil {
+		return
+	}
+	ctx := globalCtx.WithProject(parent.ProjectID)
+	a.forwardScreens.Store(childID, struct{}{})
+	defer a.forwardScreens.Delete(childID)
+	hold := func(until time.Time) { a.holdForwardLeg(childID, until) }
+	if !a.screenForwardLeg(done, writer, child, parent, settings, hold) {
+		if err := a.endForwardLeg(ctx, childID, "not_accepted"); err != nil {
+			ctx.Logger().Warn("end unaccepted outside leg", "call", parentID, "leg", childID, "err", err)
+		}
+		return
+	}
+	if !a.markForwardAccepted(childID) {
+		return
+	}
+	if err := a.forwardLegAccepted(ctx, childID); err != nil {
+		ctx.Logger().Warn("connect accepted outside leg", "call", parentID, "leg", childID, "err", err)
+	}
+}
+
+// forwardLegAccepted connects the caller to an outside leg that passed its
+// screening: the ring offer is claimed, or the transfer is answered.
+func (a *App) forwardLegAccepted(ctx *sdk.AppCtx, childID string) error {
+	var parentID, offer, transfer string
+	if err := a.db().db.QueryRow(`SELECT call_id,offer_id,transfer_id FROM call_legs WHERE id=?`, childID).Scan(&parentID, &offer, &transfer); err != nil {
+		return err
+	}
+	if transfer != "" {
+		return a.answerTransferLeg(ctx, transfer, childID)
+	}
+	if err := a.claimAnsweredRingLeg(childID); err != nil {
+		return err
+	}
+	return a.reconcileRingLeg(ctx, childID, parentID, offer)
+}
+
+// endForwardLeg hangs up an outside leg nobody accepted and lets the caller
+// move on: the ring offer fails, or the transfer ends as not answered.
+func (a *App) endForwardLeg(ctx *sdk.AppCtx, childID, reason string) error {
+	var offer, transfer string
+	if err := a.db().db.QueryRow(`SELECT offer_id,transfer_id FROM call_legs WHERE id=?`, childID).Scan(&offer, &transfer); err != nil {
+		return err
+	}
+	if child, err := a.db().findCall(childID); err == nil && child != nil && !isTerminalStatus(child.Status) && child.CarrierSID != "" {
+		if carrier, err := a.carrierForRow(ctx, nil, child); err == nil {
+			if err = carrier.Hangup(ctx, child); err != nil {
+				ctx.Logger().Warn("hang up outside leg", "leg", childID, "err", err)
+			}
+		}
+	}
+	if transfer != "" {
+		if t := a.transfers.find(transfer); t != nil {
+			a.finishTransfer(ctx, t, transferNoAnswer, "the outside number did not take the call")
+		}
+		return nil
+	}
+	_, err := ctx.AppDB().Exec(`UPDATE call_offers SET status='failed',last_error=? WHERE id=? AND status='offered'`, reason, offer)
 	return err
 }
