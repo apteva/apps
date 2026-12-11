@@ -12,8 +12,12 @@
 # <app>-v<version>-<os>-<arch>.tar.gz holding only:
 #   bin                     the sidecar (CGO off, trimmed, stripped)
 #   src/mcp/<app>/          apteva.yaml, the migrations folder, skill body
-#                           files, every /ui/ file the manifest names and
-#                           the icon
+#                           files, and every built file under ui/: the
+#                           panels, surfaces and icon the manifest names, plus
+#                           files fetched by URL such as an embeddable chat
+#                           (ui/frontend.json and the hashed files it lists)
+#                           or an audio worklet. .ts/.tsx sources and tests
+#                           stay out.
 # plus SHA256SUMS and artifacts.yaml (the block for runtime.artifacts).
 #
 # --write-manifest inserts that block into mcp/<app>/apteva.yaml. Commit it as
@@ -102,6 +106,16 @@ if ls "$APP_DIR"/ui/*.tsx >/dev/null 2>&1; then
     die "the committed UI bundles are stale; commit the rebuilt files and run again"
   fi
 fi
+# An embeddable frontend is built on its own (frontend/build-app.ts writes
+# ui/frontend.json and ui/frontend/*); it must be the committed build too.
+if [ -f "$APP_DIR/frontend/build-app.ts" ]; then
+  echo "==> rebuilding $APP embeddable frontend to check the committed bundle"
+  (cd "$APP_DIR/frontend" && bun run build-app.ts >/dev/null)
+  if [ -n "$(git status --porcelain -- "$APP_REL")" ]; then
+    git status --short -- "$APP_REL" >&2
+    die "the committed frontend bundle is stale; commit the rebuilt files and run again"
+  fi
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/package-$APP.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -115,6 +129,31 @@ REQUIRED=("apteva.yaml")
 while IFS= read -r f; do [ -n "$f" ] && REQUIRED+=("$f"); done < <(fact file)
 MIGRATIONS="$(fact dir)"
 for f in "${REQUIRED[@]}"; do [ -f "$TREE/$f" ] || die "$APP_REL/$f is named by the manifest but not committed"; done
+# The app serves its whole ui/ folder, so the package carries every built file
+# in it, not only the ones the manifest names: Conversations' chat loads
+# ui/frontend.json and the hashed files it lists, and its voice loads
+# ui/realtime-capture-worklet.js. Without them a packaged install is blank.
+if [ -d "$TREE/ui" ]; then
+  while IFS= read -r f; do
+    case " ${REQUIRED[*]} " in *" $f "*) ;; *) REQUIRED+=("$f") ;; esac
+  done < <(cd "$TREE" && find ui -type f ! -name '*.ts' ! -name '*.tsx' ! -name '*.test.*' | LC_ALL=C sort)
+fi
+if [ -f "$TREE/ui/frontend.json" ]; then
+  bun -e '
+    const [path, version, tree] = process.argv.slice(1);
+    const f = JSON.parse(await Bun.file(path).text());
+    if (f.version !== version) throw new Error(`ui/frontend.json is version ${f.version}, not ${version}`);
+    for (const key of ["client", "ui", "styles"]) {
+      const entry = f[key];
+      if (!entry) continue;
+      if (typeof entry.path !== "string" || !entry.path.startsWith("/ui/") || entry.path.includes("..")) throw new Error(`ui/frontend.json ${key}.path is invalid`);
+      const file = Bun.file(tree + entry.path);
+      if (!(await file.exists())) throw new Error(`ui/frontend.json lists ${entry.path}, which is not committed`);
+      const sum = new Bun.CryptoHasher("sha256").update(await file.arrayBuffer()).digest("hex");
+      if (entry.sha256 && entry.sha256 !== sum) throw new Error(`${entry.path} does not match its sha256 in ui/frontend.json`);
+    }
+  ' "$TREE/ui/frontend.json" "$VERSION" "$TREE" || die "ui/frontend.json does not match this release"
+fi
 [ -z "$MIGRATIONS" ] || [ -d "$TREE/$MIGRATIONS" ] || die "$APP_REL/$MIGRATIONS is not committed"
 
 rm -rf "$OUT"; mkdir -p "$OUT"
