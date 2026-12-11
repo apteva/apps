@@ -81,7 +81,8 @@ Full description: [outside-number-forwarding.md](outside-number-forwarding.md).
 ## Verification
 
 Automated tests cover the rules, the options, the queue forward, both kinds of
-transfer and the reports with simulated carriers. No call was placed on a real
+transfer, the reports and the recording of a forwarded direct SIP call (both
+sides on one recording) with simulated carriers. No call was placed on a real
 carrier for this release: the caller's number on Telnyx, the `Diversion`
 header, key presses from real phones and the bridge handover of an adviser's
 call are still to be checked on a real line.

@@ -28,8 +28,13 @@ The caller's call never leaves Telephony, so:
 - the call stays in the call log, the live view and the statistics;
 - two carrier calls are open for as long as the forwarded call lasts.
 
-Recording follows the caller's call, as for any other call. The outside call
-has no recording of its own.
+Recording follows the caller's call, as for any other call: a line that
+records its calls records a forwarded one too, as one recording with the
+caller and the person at the outside number on it (one channel each on a
+dual-channel line). It is listed, played and exported like every other
+recording. The outside call has no recording of its own, and a forward does
+not announce the recording to the person who answers: say it in the number's
+`announcement` where that is required.
 
 ## An outside number
 
