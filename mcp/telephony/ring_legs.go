@@ -255,6 +255,9 @@ func (a *App) handleRingPeerSocket(w http.ResponseWriter, r *http.Request, row *
 	var attachMu sync.Mutex
 	done := make(chan struct{})
 	defer close(done)
+	var retryAt time.Time
+	// Never block every early-media frame on SQL. Probe immediately, then
+	// at most once per 60ms until the caller and the winning leg are ready.
 	attach := func() bool {
 		attachMu.Lock()
 		defer attachMu.Unlock()
@@ -264,21 +267,19 @@ func (a *App) handleRingPeerSocket(w http.ResponseWriter, r *http.Request, row *
 		if attached {
 			return true
 		}
-		parent, err := a.db().findCall(parentID)
-		if err != nil || parent == nil || isTerminalStatus(parent.Status) {
+		if time.Now().Before(retryAt) {
 			return false
 		}
-		if childSide && a.forwardLegState(row.ID) != "claimed" {
-			return false
-		}
-		if parent.PeerKind != peerKindExternal || (parent.Status != "answered" && parent.Status != "in-progress") {
+		direction, status, ok := a.forwardAttachment(parentID, row.ID, childSide)
+		if !ok {
+			retryAt = time.Now().Add(60 * time.Millisecond)
 			return false
 		}
 		// Attach under the registry lock so a concurrent dropIfEmpty cannot
 		// orphan the hub between lookup and attachment.
 		var old *websocketWriterPump
 		hub = a.softphones.attach(parentID, func(h *softphoneHub) {
-			h.setCallState(parent.Direction, parent.Status)
+			h.setCallState(direction, status)
 			if childSide {
 				old = h.setBrowser(writer)
 			} else {
@@ -317,7 +318,12 @@ func (a *App) handleRingPeerSocket(w http.ResponseWriter, r *http.Request, row *
 			case <-done:
 				return
 			case <-ticker.C:
-				current, err := a.db().findCall(row.ID)
+				var current string
+				err := a.db().db.QueryRow("SELECT status FROM calls WHERE id=?", row.ID).Scan(&current)
+				if errors.Is(err, sql.ErrNoRows) {
+					_ = conn.Close()
+					return
+				}
 				state := ""
 				if err == nil && childSide {
 					state = a.forwardLegState(row.ID)
@@ -334,12 +340,12 @@ func (a *App) handleRingPeerSocket(w http.ResponseWriter, r *http.Request, row *
 					continue
 				}
 				failures = 0
-				if current == nil || isTerminalStatus(current.Status) || state == "ended" {
+				if isTerminalStatus(current) || state == "ended" {
 					_ = conn.Close()
 					return
 				}
 				if childSide {
-					if !screened && (current.Status == "answered" || current.Status == "in-progress") {
+					if !screened && (current == "answered" || current == "in-progress") {
 						// Once per leg: the announcement and the accept key,
 						// when the outside number asks for them. A read that
 						// failed is tried again on the next pass.
@@ -405,6 +411,25 @@ func (a *App) claimAnsweredRingLeg(childID string) error {
 	}
 	_, _, err = a.db().claimRingOffer(parent, child.ProjectID, destination, "external", 0)
 	return err
+}
+
+// Read just the fields needed to connect. Check child ownership and
+// parent state in the same SQLite snapshot, including the winning leg ID.
+func (a *App) forwardAttachment(parentID, socketID string, child bool) (string, string, bool) {
+	var direction, status string
+	query := `SELECT p.direction,p.status FROM calls p WHERE p.id=? AND p.peer_kind='external' AND p.status IN ('answered','in-progress')`
+	args := []any{parentID}
+	if child {
+		query += ` AND EXISTS (SELECT 1 FROM call_legs l
+            LEFT JOIN call_offers o ON o.id=l.offer_id
+            LEFT JOIN call_transfers t ON t.id=l.transfer_id
+            WHERE l.id=? AND l.call_id=p.id AND l.project_id=p.project_id
+              AND ((l.transfer_id='' AND o.status='claimed') OR
+                   (l.transfer_id<>'' AND t.status='answered' AND t.leg_id=l.id)))`
+		args = append(args, socketID)
+	}
+	err := a.db().db.QueryRow(query, args...).Scan(&direction, &status)
+	return direction, status, err == nil
 }
 
 // forwardLegState is where an outside leg stands for its offer or transfer:

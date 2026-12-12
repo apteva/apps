@@ -662,9 +662,20 @@ func (a *App) callQueuesPublic(project string) ([]map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// queueWaiting returns entries grouped by queue. Slice the same
+	// backing array once instead of rescanning every caller for each queue.
+	byQueue := make(map[string][]queueEntryPublic)
+	for start := 0; start < len(waiting); {
+		end := start + 1
+		for end < len(waiting) && waiting[end].QueueID == waiting[start].QueueID {
+			end++
+		}
+		byQueue[waiting[start].QueueID] = waiting[start:end]
+		start = end
+	}
 	out := make([]map[string]any, 0, len(queues))
 	for _, q := range queues {
-		out = append(out, callQueuePublic(q, waiting))
+		out = append(out, callQueuePublic(q, byQueue[q.ID]))
 	}
 	return out, nil
 }
@@ -758,7 +769,16 @@ func (a *App) handleQueueRouting(w http.ResponseWriter, r *http.Request, project
 		writeJSON(w, map[string]any{"snapshot_at": ringTime(time.Now()), "entries": waiting})
 	case r.Method == http.MethodGet && path == "queues/stats":
 		q := r.URL.Query()
-		stats, err := a.queueStatistics(project, q.Get("queue_id"), q.Get("from"), q.Get("to"))
+		load := func() (map[string]any, error) {
+			return a.queueStatistics(project, q.Get("queue_id"), q.Get("from"), q.Get("to"))
+		}
+		var stats map[string]any
+		var err error
+		if q.Get("snapshot") == "1" && q.Get("queue_id") == "" && q.Get("from") == "" && q.Get("to") == "" {
+			stats, err = a.queueReports.read(r.Context(), project, load)
+		} else {
+			stats, err = load()
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

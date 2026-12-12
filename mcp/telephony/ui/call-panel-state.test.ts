@@ -16,3 +16,9 @@ test("recording polling stops after a missed call or blocked import but follows 
   expect(needsRecordingRefresh(answered,[{storage_status:"failed",retry_blocked:true}])).toBe(false);
   expect(needsRecordingRefresh(answered,[{storage_status:"stored"}])).toBe(false);
 });
+test("completed calls age into history without leaving an expired offer", () => {
+  const offer = {id:"long",status:"pending",placedAt:"2026-01-01T10:00:00Z"};
+  const done = {...offer,status:"completed"};
+  expect(panelCalls([],panelCalls([done],[offer]))).toEqual([done]);
+  expect(panelCalls([],[offer])).toEqual([]);
+});

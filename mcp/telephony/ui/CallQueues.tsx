@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { pollQueueResource } from "./queue-refresh";
+import { useEffect, useMemo, useState } from "react";
 
 // Call queues: shared waiting lines that flows from several numbers and keypad
 // branches send callers to. This module holds the queue settings form, the
@@ -117,25 +118,46 @@ export function QueuesSection({ api, onChanged }: { api: (path: string) => strin
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const load = useCallback(async () => {
-    try {
-      const [q, live, st] = await Promise.all([
-        fetch(api("/routing/queues"), { credentials: "same-origin" }),
-        fetch(api("/routing/queues/live"), { credentials: "same-origin" }),
-        fetch(api("/routing/queues/stats"), { credentials: "same-origin" }),
-      ]);
-      if (!q.ok) throw new Error(await q.text());
-      setQueues(((await q.json()) as { queues: CallQueue[] }).queues || []);
-      if (live.ok) setEntries(((await live.json()) as { entries: QueueEntry[] }).entries || []);
-      if (st.ok) setStats(((await st.json()) as { queues: QueueStatsRow[] }).queues || []);
-    } catch (error) { setStatus((error as Error).message || "Could not load queues"); }
-  }, [api]);
-
+  const [revision, setRevision] = useState(0);
+  const [stale, setStale] = useState<Record<string,boolean>>({});
   useEffect(() => {
-    void load();
-    const timer = window.setInterval(() => void load(), 5000);
-    return () => window.clearInterval(timer);
-  }, [load]);
+    function watch<T>(path:string, delay:number, apply:(data:T)=>void) {
+      return pollQueueResource(async signal => {
+        const deadline = AbortSignal.timeout(15000);
+        try {
+          const url = api("/routing/queues"+path);
+          const snapshot = path === "/stats" ? (url.includes("?") ? "&" : "?")+"snapshot=1" : "";
+          const res = await fetch(url+snapshot, {
+            credentials:"same-origin", signal:AbortSignal.any([signal, deadline]),
+          });
+          if (!res.ok) throw new Error(String(res.status));
+          const data = await res.json() as T;
+          if (signal.aborted) return;
+          apply(data);
+          setStale(old => old[path] ? {...old,[path]:false} : old);
+        } catch {
+          if (!signal.aborted) setStale(old => ({...old,[path]:true}));
+        }
+      },delay);
+    }
+    const stop = [
+      watch<{queues:CallQueue[]}>("",60000,data=>setQueues(data.queues || [])),
+      watch<{entries:QueueEntry[]}>("/live",5000,data=>setEntries(data.entries || [])),
+      watch<{queues:QueueStatsRow[]}>("/stats",60000,data=>setStats(data.queues || [])),
+    ];
+    return () => stop.forEach(cancel => cancel());
+  }, [api, revision]);
+
+  const byQueue = useMemo(() => {
+    const groups = new Map<string, QueueEntry[]>();
+    for (const entry of entries) {
+      const group = groups.get(entry.queue_id);
+      if (group) group.push(entry);
+      else groups.set(entry.queue_id, [entry]);
+    }
+    return groups;
+  }, [entries]);
+  const totals = useMemo(() => new Map(stats.map(row => [row.queue_id,row])), [stats]);
 
   const set = <K extends keyof QueueForm>(key: K, value: QueueForm[K]) => setForm((current) => ({ ...current, [key]: value }));
   const save = async () => {
@@ -148,7 +170,7 @@ export function QueuesSection({ api, onChanged }: { api: (path: string) => strin
       if (!res.ok) throw new Error((await res.text()).trim());
       setStatus(form.id ? "Queue saved" : "Queue created");
       setEditing(false); setForm(blankForm);
-      await load(); onChanged?.();
+      setRevision(n => n+1); onChanged?.();
     } catch (error) { setStatus((error as Error).message || "Could not save queue"); } finally { setBusy(false); }
   };
   const wake = async (queueId: string) => {
@@ -166,10 +188,11 @@ export function QueuesSection({ api, onChanged }: { api: (path: string) => strin
         <button type="button" onClick={() => { setForm(blankForm); setEditing(!editing || Boolean(form.id)); }} className="h-8 rounded border border-border px-2 text-xs">{editing && !form.id ? "Close" : "New"}</button>
       </div>
       {status ? <p className="text-xs text-text-muted" role="status">{status}</p> : null}
-      {queues.length === 0 && !editing ? <p className="text-xs text-text-muted">No queues yet. Create one, then add a Queue step to a flow.</p> : null}
+      {Object.values(stale).some(Boolean) ? <p role="alert" className="text-xs text-warn">Some queue data could not be refreshed and may be out of date.</p> : null}
+      {queues.length === 0 && !editing && !stale[""] ? <p className="text-xs text-text-muted">No queues yet. Create one, then add a Queue step to a flow.</p> : null}
       {queues.map((q) => {
-        const waiting = entries.filter((e) => e.queue_id === q.id);
-        const s = stats.find((row) => row.queue_id === q.id);
+        const waiting = byQueue.get(q.id) ?? [];
+        const s = totals.get(q.id);
         return (
           <div key={q.id} className="rounded border border-border p-2 space-y-2">
             <div className="flex items-center gap-2">
