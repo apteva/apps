@@ -42,6 +42,14 @@ func (s *store) recordMessageActivity(tx *sql.Tx, c *Conversation, m *Message, t
 		// only the public fields for activity, never the preview or title.
 		topic := conversationEventTopic(m)
 		id, data := conversationNotification(c, m, topic, recipients)
+		// Recover the original invocation even if the delivery worker restarted.
+		var trace string
+		if err := tx.QueryRow("SELECT activity_trace FROM messages WHERE id=?", m.ID).Scan(&trace); err != nil {
+			return err
+		}
+		if trace != "" {
+			data["trace_id"] = trace
+		}
 		return s.stageActivity(tx, c, topic, id, data, "Agent replied")
 	}
 	raw, inbound := strings.CutPrefix(target, "agent-inbound:")

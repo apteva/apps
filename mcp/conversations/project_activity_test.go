@@ -65,8 +65,9 @@ func TestProjectActivityChatRoundTrip(t *testing.T) {
 	bindTelegramForTest(t, a, c, "12345", []int64{12345})
 	postUserMessage(t, a, c, "PRIVATE request")
 	thread := conversationThreadID(c.ID)
-	for _, phase := range []string{"acknowledgement", "progress", "final", "final"} {
-		if _, err := a.toolSend(callerCtx(41, thread), ctx, map[string]any{
+	for n, phase := range []string{"acknowledgement", "progress", "final", "final"} {
+		call := sdk.WithActivityTrace(callerCtx(41, thread), fmt.Sprintf("invoke-%d", n))
+		if _, err := a.toolSend(call, ctx, map[string]any{
 			"conversation_id": c.ID, "phase": phase, "text": "PRIVATE " + phase, "idempotency_key": "turn-" + phase,
 		}); err != nil {
 			t.Fatal(err)
@@ -75,6 +76,9 @@ func TestProjectActivityChatRoundTrip(t *testing.T) {
 	got := projectedConversations(t, a, p)
 	if len(got) != 2 || got[0].Type != "conversation.routed" || got[1].Type != "conversation.outbound" {
 		t.Fatalf("expected exactly one route and one reply: %+v", got)
+	}
+	if got[0].Metadata.TraceID != "" || got[1].Metadata.TraceID != "invoke-2" {
+		t.Fatal("reply must retain the first committed send trace, never a retry", got[0].Metadata.TraceID, got[1].Metadata.TraceID)
 	}
 	for i, e := range got {
 		if e.AgentID != 41 || e.Metadata.Conversation.ConversationID != c.ID ||

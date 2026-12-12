@@ -3,8 +3,8 @@ import { ProjectConversationsWidget as Widget, type ProjectConversationsWidgetPr
 import { DashboardConversations } from "./dashboard";
 import { PageContextProvider } from "../frontend/src/context";
 
-/** Home tiles stretch to their row, so give the chat the agent page's fixed height. */
-export default function ProjectConversationsWidget(props: ProjectConversationsWidgetProps) {
+type HomeWidgetProps = ProjectConversationsWidgetProps & { widgetRows?: number };
+export default function ProjectConversationsWidget(props: HomeWidgetProps) {
   if (!props.projectId) return <p>{createConversationLocalization(props).t("host.selectProject")}</p>;
   const settings = props.widgetSettings;
   const widgetSettings = {
@@ -15,7 +15,12 @@ export default function ProjectConversationsWidget(props: ProjectConversationsWi
 
   return (
     <PageContextProvider.Provider value={props.pageContext}>
-      <div className="h-full min-w-0" style={{ height: "clamp(460px, 65vh, 640px)" }}>
+      {/* Keep history out of the grid's intrinsic size. Auto rows get a readable
+          minimum, while manually sized rows use exactly the space available. */}
+      <div
+        className="min-w-0"
+        style={{ height: "100%", contain: "size", minHeight: props.widgetRows ? 0 : "clamp(460px, 65vh, 640px)" }}
+      >
         <DashboardConversations
           projectId={props.projectId}
           installId={props.installId}

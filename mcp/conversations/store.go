@@ -72,6 +72,8 @@ type Message struct {
 	// Only trusted tool handlers set this. Provider call IDs can be reused;
 	// the store scopes automatic retry identity to the input and payload.
 	toolCallID string
+	// Private delivery metadata. Never part of the transcript or retry identity.
+	activityTrace string
 	// generatedBy is the model that produced an agent message. It is stored
 	// in its own column, outside the retry fingerprint: a retried send must
 	// not become "a different request" because a later call used another
@@ -962,7 +964,7 @@ func (s *store) AppendMessageWithDeliveries(m *Message, targets []string) (*Mess
 		return nil, false, err
 	}
 	id, _ := res.LastInsertId()
-	if _, err := tx.Exec(`UPDATE messages SET request_hash=?,generated_by=? WHERE id=?`, requestHash, generatedBy, id); err != nil {
+	if _, err := tx.Exec(`UPDATE messages SET request_hash=?,generated_by=?,activity_trace=? WHERE id=?`, requestHash, generatedBy, m.activityTrace, id); err != nil {
 		return nil, false, err
 	}
 	if _, err := tx.Exec(`UPDATE conversations SET updated_at=CURRENT_TIMESTAMP WHERE id=?`, m.ConversationID); err != nil {

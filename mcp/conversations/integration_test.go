@@ -56,6 +56,11 @@ func mcpOKAsThread(t *testing.T, sc *tk.Sidecar, tool string, args map[string]an
 
 func mcpCallAsThread(t *testing.T, sc *tk.Sidecar, tool string, args map[string]any, agentID int64, threadID string) (string, bool) {
 	t.Helper()
+	return mcpCallWithTrace(t, sc, tool, args, agentID, threadID, "")
+}
+
+func mcpCallWithTrace(t *testing.T, sc *tk.Sidecar, tool string, args map[string]any, agentID int64, threadID, trace string) (string, bool) {
+	t.Helper()
 	payload, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": tool, "arguments": args},
@@ -66,6 +71,10 @@ func mcpCallAsThread(t *testing.T, sc *tk.Sidecar, tool string, args map[string]
 	if agentID != 0 {
 		req.Header.Set("X-Apteva-Caller-Agent", strconv.FormatInt(agentID, 10))
 		req.Header.Set("X-Apteva-Caller-Thread", threadID)
+		if trace != "" {
+			req.Header.Set(sdk.HeaderActivityTrace, trace)
+			req.Header.Set("X-Apteva-Tool-Call-ID", "reused-provider-id")
+		}
 		req.Header.Set("X-Apteva-Project-ID", itProject)
 	}
 	resp, err := http.DefaultClient.Do(req)
@@ -638,6 +647,9 @@ func TestSidecar_ConversationActivityRoundTrip(t *testing.T) {
 		t.Helper()
 		select {
 		case e := <-signals:
+			if kind == "conversation.outbound" && e.Metadata.TraceID != "trace-for-send" {
+				t.Fatalf("outbound trace %q", e.Metadata.TraceID)
+			}
 			if e.Type != kind || e.AgentID != 41 || e.Metadata.Conversation.ConversationID != c.ID {
 				t.Fatalf("expected %s, got %+v", kind, e)
 			}
@@ -646,6 +658,8 @@ func TestSidecar_ConversationActivityRoundTrip(t *testing.T) {
 		}
 	}
 	expect("conversation.routed")
-	sc.MCPAs("send", map[string]any{"conversation_id": c.ID, "text": "PRIVATE answer"}, 41, "main", itProject)
+	if result, ok := mcpCallWithTrace(t, sc, "send", map[string]any{"conversation_id": c.ID, "text": "PRIVATE answer"}, 41, "main", "trace-for-send"); !ok {
+		t.Fatal(result)
+	}
 	expect("conversation.outbound")
 }

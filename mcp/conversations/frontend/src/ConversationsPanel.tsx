@@ -1436,7 +1436,7 @@ function useConversationTransport(conversationID: string, projectId: string) {
 }
 
 // Refresh every loaded page so deleted/archived rows cannot linger behind page one.
-async function refreshConversationPage(path:string, conversations:ConversationsClient, count=100, selectedId="") {
+export async function refreshConversationPage(path:string, conversations:ConversationsClient, count=100, selectedId="") {
  const { apiGet } = conversations; const projectId=conversations.projectId;
  const out:Conversation[]=[];let cursor="",nextCursor="";
  do {
@@ -1454,21 +1454,17 @@ export async function refreshConversationList(path:string, conversations:Convers
  return (await refreshConversationPage(path,conversations,count,selectedId)).rows;
 }
 
-export function MoreConversations({path,projectId,rows,cursor,onRows,onCursor}: {path:string;projectId:string;rows:Conversation[];cursor?:string;onRows:(rows:Conversation[])=>void;onCursor?:(cursor:string)=>void}) {
+export function MoreConversations({path,projectId,rows,cursor,onRows,onCursor}: {path:string;projectId:string;rows:Conversation[];cursor:string;onRows:(rows:Conversation[])=>void;onCursor:(cursor:string)=>void}) {
  const { t } = useConversationLocalization();
- const { conversationsClient, apiGet, apiPost, apiPatch, apiDelete } = useConversationAPI();
+ const { apiGet } = useConversationAPI();
  const [busy,setBusy]=useState(false),[error,setError]=useState("");
- const [exhausted,setExhausted]=useState(false);
  const scopeRef=useRef("");scopeRef.current=projectId+":"+path;
- const more=async()=>{if(busy||!rows.length)return;const scope=scopeRef.current;setBusy(true);setExhausted(false);try{
-  const last=rows.at(-1)!;
-  const requestCursor=cursor ?? btoa(JSON.stringify({updated:last.updated_at,id:last.id})).replace(/=+$/g,"").replace(/\+/g,"-").replace(/\//g,"_");
-  const page=await apiGet<{conversations:Conversation[];next_cursor:string}>(`${path}${path.includes("?")?"&":"?"}page=1&cursor=${encodeURIComponent(requestCursor)}`,projectId);
+ const more=async()=>{if(busy||!cursor)return;const scope=scopeRef.current;setBusy(true);try{
+  const page=await apiGet<{conversations:Conversation[];next_cursor:string}>(`${path}${path.includes("?")?"&":"?"}page=1&cursor=${encodeURIComponent(cursor)}`,projectId);
   if(scope!==scopeRef.current)return;
-  if(!page.conversations.length && !onCursor){setExhausted(true);setError("");return;}
-  onRows([...rows,...page.conversations.filter(c=>!rows.some(old=>old.id===c.id))]);onCursor?.(page.next_cursor && page.next_cursor!==requestCursor ? page.next_cursor : "");setError("");
+  onRows([...rows,...page.conversations.filter(c=>!rows.some(old=>old.id===c.id))]);onCursor(page.next_cursor && page.next_cursor!==cursor ? page.next_cursor : "");setError("");
  }catch(err){setError(String(err));}finally{setBusy(false)}};
- return <div className="p-2 text-center text-xs"><button type="button" disabled={busy||!rows.length} className="text-accent" onClick={more}>{busy?t("common.loading"):t("chat.loadEarlier")}</button>{(error||exhausted)&&<p role="status">{error || t("chat.noEarlierStatus")}</p>}</div>;
+ return <div className="p-2 text-center text-xs"><button type="button" disabled={busy||!cursor} className="text-accent" onClick={more}>{busy?t("common.loading"):t("chat.loadEarlier")}</button>{error&&<p role="status">{error}</p>}</div>;
 }
 
 export const ConversationChat = forwardRef<ConversationComposerHandle, {

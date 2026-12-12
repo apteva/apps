@@ -679,7 +679,8 @@ func (a *App) toolSend(ctx context.Context, app *sdk.AppCtx, args map[string]any
 		ConversationID: conv.ID, Role: "agent", Content: text,
 		AgentID: from.AgentID, ThreadID: from.ThreadID,
 		ClientID: clientID, toolCallID: from.ToolCallID, Phase: phase,
-		Components: components, Attachments: attachments, Metadata: mentionMeta,
+		activityTrace: sdk.ActivityTrace(ctx),
+		Components:    components, Attachments: attachments, Metadata: mentionMeta,
 	})
 	if err != nil {
 		return nil, err

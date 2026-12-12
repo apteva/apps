@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.50.0 — 2026-12-12
+
+Correlate outbound replies with their originating tool calls. The project widget supports compact, equal-height dashboard layouts. Conversation lists now offer earlier chats only when the server returns another page.
+
 ## 0.49.0 — 2026-12-12
 
 The read-only overview export counts open operator conversations and their

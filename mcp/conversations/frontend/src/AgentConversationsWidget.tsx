@@ -1,3 +1,4 @@
+import type { ConversationPage } from "./types";
 import { ThreadActionRow } from "./threadActions";
 import { DetailsDialog, NewConversationDialog } from "./ConversationsPanel";
 import { agentAvatarMode, showsAgentAvatar, ConversationIdentity } from "./agentAppearance";
@@ -12,7 +13,7 @@ import { ConversationActivityIndicator, ConversationUnreadIndicator, shouldShowC
 import {
   ConversationChat,
   MoreConversations,
-  refreshConversationList,
+  refreshConversationPage,
   type Conversation,
 } from "./ConversationsPanel";
 import {
@@ -137,6 +138,7 @@ function ConversationBrowser({
   const avatarMode = agentAvatarMode(widgetSettings?.agent_avatars, allAgents ? "threads" : "hidden");
   const appearanceAgents = useAgentDirectory(projectId, agentId, showsAgentAvatar(avatarMode, "threads"));
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [nextCursor, setNextCursor] = useState("");
   const [unread, setUnread] = useState<Map<string, UnreadEntry>>(new Map());
   const [selectedId, setSelectedId] = useState("");
   const [archived, setArchived] = useState(false);
@@ -169,7 +171,7 @@ function ConversationBrowser({
     wasDetailRef.current = showingDetail;
   }, [stacked, detailOpen]);
 
-  useEffect(()=>{setConversations([]);setSelectedId("");setDetailOpen(false);},[projectId,instanceId,archived]);
+  useEffect(()=>{setConversations([]);setNextCursor("");setSelectedId("");setDetailOpen(false);},[projectId,instanceId,archived]);
   const listStateRef=useRef({scope:"",count:0,selected:""});
   const listScope=`${projectId}:${agentId ?? "all"}:${archived}`;
   listStateRef.current=listStateRef.current.scope===listScope ? {scope:listScope,count:conversations.length,selected:selectedId} : {scope:listScope,count:0,selected:""};
@@ -177,15 +179,18 @@ function ConversationBrowser({
     if (!validScope || !projectId) return;
     const snapshot={...listStateRef.current};
     try {
-      const [rows, unreadRows] = await Promise.all([
-        refreshConversationList(conversationListPath(archived,agentId),conversationsClient,snapshot.count,snapshot.selected),
+      const [page, unreadRows] = await Promise.all([
+        refreshConversationPage(conversationListPath(archived,agentId),conversationsClient,snapshot.count,snapshot.selected),
         apiGet<UnreadEntry[]>(unreadSummaryPath(agentId), projectId),
       ]);
       if(snapshot.scope!==listStateRef.current.scope)return;
-      const scoped = rows.filter((conversation) =>
+      const scoped = page.rows.filter((conversation) =>
         !conversation.project_id || conversation.project_id === projectId,
       );
-      if(listStateRef.current.count<=Math.max(100,snapshot.count))setConversations(scoped);
+      if (listStateRef.current.count <= Math.max(100, snapshot.count)) {
+        setConversations(scoped);
+        setNextCursor(page.nextCursor);
+      }
       setUnread(new Map(unreadRows.map((entry) => [entry.conversation_id, entry])));
       setSelectedId((current) =>
         (scoped.some(row=>row.id===current) ? current : scoped[0]?.id) || "",
@@ -322,7 +327,8 @@ function ConversationBrowser({
             </p>
           ) : (
             <ul className="m-0 list-none divide-y divide-border p-0">
-              <li><MoreConversations path={conversationListPath(archived,agentId)} projectId={projectId} rows={conversations} onRows={setConversations}/></li>
+              {nextCursor && <li><MoreConversations path={conversationListPath(archived,agentId)} projectId={projectId}
+                rows={conversations} cursor={nextCursor} onRows={setConversations} onCursor={setNextCursor}/></li>}
               {conversations.map((conversation) => {
                 const unreadCount = unread.get(conversation.id)?.unread ?? 0;
                 return (
@@ -454,6 +460,7 @@ function SingleConversation({
   const activeHistory = useConversationActivity(projectId, instanceId, historyOpen && validAgent);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [history, setHistory] = useState<Conversation[]>([]);
+  const [historyCursor, setHistoryCursor] = useState("");
   const [historyUnread,setHistoryUnread]=useState<Map<string,UnreadEntry>>(new Map());
   const [error, setError] = useState("");
 
@@ -483,6 +490,7 @@ function SingleConversation({
   useEffect(() => {
     setHistoryOpen(false);
     setHistory([]);
+    setHistoryCursor("");
     setAgentName("");
     void loadLatest();
     if (projectId && validAgent) {
@@ -579,8 +587,8 @@ function SingleConversation({
     setHistoryLoading(true);
     setError("");
     try {
-      const [rows,unreadRows] = await Promise.all([apiGet<Conversation[]>(singleConversationListPath(instanceId, 50), projectId),apiGet<UnreadEntry[]>(appendAgentScope("/unread-summary",instanceId),projectId)]);
-      if (generation === historyGeneration.current) {setHistory(rows);setHistoryUnread(new Map(unreadRows.map(row=>[row.conversation_id,row])))};
+      const [page,unreadRows] = await Promise.all([apiGet<ConversationPage>(singleConversationListPath(instanceId, 50) + "&page=1", projectId),apiGet<UnreadEntry[]>(appendAgentScope("/unread-summary",instanceId),projectId)]);
+      if (generation === historyGeneration.current) {setHistory(page.conversations);setHistoryCursor(page.next_cursor);setHistoryUnread(new Map(unreadRows.map(row=>[row.conversation_id,row])))};
     } catch (historyError) {
       if (generation === historyGeneration.current) {
         setError(historyError instanceof Error ? historyError.message : String(historyError));
@@ -711,7 +719,8 @@ function SingleConversation({
                 <p className="p-5 text-center text-xs text-text-muted">{t("chat.noEarlier")}</p>
               ) : (
                 <ul className="divide-y divide-border">
-                  <li><MoreConversations path={singleConversationListPath(instanceId,50)} projectId={projectId} rows={history} onRows={setHistory}/></li>
+                  {historyCursor && <li><MoreConversations path={singleConversationListPath(instanceId,50)} projectId={projectId}
+                    rows={history} cursor={historyCursor} onRows={setHistory} onCursor={setHistoryCursor}/></li>}
                   {history.map((conversation) => (
                     <li key={conversation.id}>
                       <ThreadActionRow conversation={conversation} unread={(historyUnread.get(conversation.id)?.unread??0)>0} latestId={historyUnread.get(conversation.id)?.latest_id} enabled={widgetSettings?.thread_context_menu!==false} onChanged={(updated,removed,read)=>void historyChanged(conversation,updated,removed,read)} renderDetails={close=><DetailsDialog open conversation={conversation} agents={appearanceAgents} onClose={close} onChanged={()=>void historyChanged(conversation)} onRemoved={()=>{close();void historyChanged(conversation,undefined,true)}}/>}>

@@ -14,6 +14,7 @@ for (const host of ["dashboard","external"]) {
   await page.goto(`/?host=${host}&surface=project`);
   await expect(row(page,"Billing follow-up")).toContainText("Assistant");
   await expect(row(page,"Calendar sync")).toContainText("Scheduling assistant");
+  await expect(page.getByRole("button", {name:"Load earlier conversations"})).toHaveCount(0);
   const requests=await listRequests(request);
   expect(requests.length).toBeGreaterThan(0);
   for(const call of requests)expect(call.query.agent_id).toBeUndefined();
@@ -71,7 +72,28 @@ test("dashboard: project widget links to the full Conversations page and uses Ho
  await expect(page.getByRole("link",{name:"Open in Conversations"})).toHaveAttribute("href","/apps/conversations/page");
  await row(page,"Billing follow-up").click();
  await expect(page.locator(".chat-composer-box")).toHaveAttribute("data-layout","compact");
- // A fixed height keeps the chat usable whatever the neighbouring Home widgets measure.
- const height=await page.locator("[data-conversations-layout]").evaluate(el=>el.getBoundingClientRect().height);
- expect(height).toBeGreaterThanOrEqual(458);expect(height).toBeLessThanOrEqual(642);
+ // The thread must follow the dashboard's row, even beyond the standalone minimum.
+ const layout=page.locator("[data-conversations-layout]");
+ const host=page.locator("main > div").first();
+ for(const height of [900,560]){
+  await host.evaluate((el,h)=>{el.style.flex="none";el.style.height=h+"px";},height);
+  await expect.poll(()=>layout.evaluate(el=>el.clientHeight)).toBe(height-2);
+  expect(await host.evaluate(el=>el.scrollHeight-el.clientHeight)).toBe(0);
+  const composer=await page.locator(".chat-composer-box").boundingBox();
+  const tile=await layout.boundingBox();
+  const gap=tile!.y+tile!.height-composer!.y-composer!.height;
+  expect(gap).toBeGreaterThanOrEqual(0);
+  expect(gap).toBeLessThan(64);
+ }
+});
+
+test("project history follows the server cursor until the last page", async ({page,request}) => {
+  await request.post("/reset");
+  const current = Array.from({length:100}, (_,i) => ({...chats[0], id:"current-"+i, title:"Recent "+i}));
+  await request.post("/seed-panel",{data:{current,older:[chats[1]]}});
+  await page.goto("/?host=dashboard&surface=project");
+  const more = page.getByRole("button",{name:"Load earlier conversations"});
+  await more.click();
+  await expect(row(page,"Calendar sync")).toBeVisible();
+  await expect(more).toHaveCount(0);
 });
