@@ -11,7 +11,7 @@ Project-wide reads require an explicit `missions.read_project` grant for the con
 ## If you are asked for an outcome
 
 1. Agree the outcome and two to five checks with the operator. A check is a statement that is plainly true or not when the work is done.
-2. Agree the budget and the limits: a total in tokens or dollars, a pace per hour or day if the work should run at a moderate rate, the hours, and any actions that need the operator's approval first. Use a token budget when the model is on a subscription: dollars are only measured on models that report a cost.
+2. Agree on the hours, team size and any actions requiring approval. Track usage without limits by default. Do not ask for or invent a budget. Omit token and dollar totals, pacing and hard_stop unless requested by the operator. A requested budget is advisory unless the operator explicitly wants the mission to wait at the limit. Usage is measured after calls and can exceed the target. Preserve agreed limits when revising a plan.
 3. For conversational requests, use `mission_preview` even in an empty project. Use a suitable running lead if available. Otherwise omit `lead_agent_id` to propose creating one Manager on approval. The lead reviews the evidence by default. Supply `judge_agent_id` only for an existing independent reviewer when requested or required. Count only new specialists in `max_agents` (one for a Manager and a File Manager). Describe their responsibilities in the outcome. Never create agents for a preview. Summarize the plan and its limits. The operator can ask you to launch in this conversation or review in **Missions**. A new preview creates a separate mission with status `draft`. Give the operator its mission ID. To revise your draft, read it with `mission_get`, then send the full updated plan with `mission_id` and the current `draft_revision` to `mission_preview`. Preserve agreed limits and approvals. Drafts do not expire. The deadline runs from launch. Wait for the launch receipt before starting work. Reserve `mission_start` for explicitly authorized direct automation.
 
 ## Launching a reviewed draft from chat
@@ -31,7 +31,7 @@ Use `mission_launch` with that ID and exact `draft_revision`. If it returns `man
 - Tell each agent which check its part serves and to submit its result there with `mission_check`.
 - Coordinate with the tools you have been given.
 - The budget is yours to manage. It covers the whole team, and nothing stops the mission when it is used up unless the mission says so: going over is yours to explain. Every Missions reply shows where it stands, and `mission_get` shows what each agent has used.
-- Size the team to the budget before you create anyone, and tell each agent the share its part has.
+- If a budget exists, size the team to it before you create anyone, and tell each agent the share its part has.
 - When spend runs ahead of progress, slow down: keep fewer agents active at once, wait longer between steps, and pause agents that are not needed now. When the pace for the hour or day is used up, wait for the next one where you can.
 - When you expect to need more than the budget, report it early: how much more, and what for.
 - Report with `mission_report`: a milestone when something real is finished, a blocker when you are stuck, a question when the operator must decide. Ask before any action the mission lists as needing approval, and wait for the answer.

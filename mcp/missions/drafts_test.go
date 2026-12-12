@@ -52,7 +52,7 @@ func TestReviewBeforeMissionLaunch(t *testing.T) {
 	if err != nil || m.Status != statusRunning || m.Hours != 1 || m.DraftRevision != "" {
 		t.Fatal("did not transition original draft")
 	}
-	for k, v := range map[string]any{"max_agents": 0, "hours": 0, "budget_tokens": 0, "judge_agent_id": -1, "lead_agent_id": int64(8000)} {
+	for k, v := range map[string]any{"max_agents": 0, "hours": 0, "budget_tokens": -1, "judge_agent_id": -1, "lead_agent_id": int64(8000)} {
 		before := args[k]
 		args[k] = v
 		if _, err := f.call(helper, "mission_preview", args); err == nil {

@@ -25,10 +25,10 @@ func validateDraft(in *CreateInput) error {
 			return errors.New("provide valid checks and weights")
 		}
 	}
-	if in.MaxAgents < 1 || in.Hours <= 0 || in.Hours > 8760 || in.BudgetUSD < 0 || in.BudgetUSD == 0 && in.Budget.BudgetTokens <= 0 {
-		return errors.New("set a specialist limit of at least one, a deadline within a year and a token or spending budget")
+	if in.MaxAgents < 1 || in.Hours <= 0 || in.Hours > 8760 || in.BudgetUSD < 0 {
+		return errors.New("set a specialist limit of at least one, a deadline within a year and a nonnegative spending budget if provided")
 	}
-	if err := in.Budget.clean(); err != nil {
+	if err := in.Budget.clean(in.BudgetUSD); err != nil {
 		return err
 	}
 	return nil

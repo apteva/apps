@@ -26,7 +26,7 @@ func (a *App) tools() []sdk.Tool {
 	tools := []sdk.Tool{
 		{
 			Name:        "mission_start",
-			Description: "Create a new running mission for explicit direct automation only. For saved drafts use mission_launch after operator approval. Start once the operator has agreed an outcome, the checks that say when it is done, and the limits. The lead builds and runs the team; the judge decides how far each check is met. The lead defaults to you and the judge defaults to the lead. Reuse a stable idempotency_key on retries.",
+			Description: "Create a new running mission for explicit direct automation only. For saved drafts use mission_launch after operator approval. Start once the operator has agreed an outcome, the checks that say when it is done, and the limits. Omit budgets, pace and hard_stop unless the operator requests them. The lead builds and runs the team; the judge decides how far each check is met. The lead defaults to you and the judge defaults to the lead. Reuse a stable idempotency_key on retries.",
 			InputSchema: object([]string{"outcome", "checks"}, map[string]any{
 				"outcome": map[string]any{"type": "string", "description": "What should be true at the end, in the operator's words."},
 				"title":   map[string]any{"type": "string", "description": "Short name shown in lists."},
@@ -40,7 +40,7 @@ func (a *App) tools() []sdk.Tool {
 				"pace_amount":     map[string]any{"type": "number", "description": "How much the team should use per pace window at most, to run at a moderate pace. 0 or omitted means no pace."},
 				"pace_unit":       map[string]any{"type": "string", "enum": []string{"tokens", "usd"}, "description": "Default tokens."},
 				"pace_window":     map[string]any{"type": "string", "enum": []string{"hour", "day"}, "description": "Default hour."},
-				"hard_stop":       map[string]any{"type": "boolean", "description": "Stop the mission and wait for the operator when the total budget is used up. Default false: the budget is a target the team manages, and the mission keeps running."},
+				"hard_stop":       map[string]any{"type": "boolean", "description": "Only when explicitly requested, put the mission in Waiting after measured usage reaches a total. Does not interrupt agent calls. Defaults to false."},
 				"hours":           map[string]any{"type": "number", "description": "Time limit from now. 0 or omitted means none."},
 				"max_agents":      map[string]any{"type": "integer", "description": "Largest team the lead may build. 0 or omitted means no limit from the mission."},
 				"approvals":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Actions the team must ask the operator about first."},
@@ -86,12 +86,11 @@ func (a *App) tools() []sdk.Tool {
 	}
 	preview := tools[0]
 	preview.Name = "mission_preview"
-	preview.Description = "Save a draft mission. Omit mission_id and draft_revision for a new plan. To replace your draft, use mission_get then pass its mission_id and draft_revision with the full revised plan. Supply outcome, checks, max_agents, hours and a token or USD budget. Works in empty projects. Omit lead_agent_id to propose a new Manager. Omit judge_agent_id for lead review. No agents or work start until the operator explicitly asks to launch. Use mission_launch for that request."
+	preview.Description = "Save a draft mission. Omit mission_id and draft_revision for a new plan. To replace your draft, use mission_get then pass its mission_id and draft_revision with the full revised plan. Supply outcome, checks, max_agents and hours. Track usage without limits by default. Omit budgets, pace and hard_stop unless the operator requests them. Preserve agreed limits on revisions. Works in empty projects. Omit lead_agent_id to propose a new Manager. Omit judge_agent_id for lead review. No agents or work start until the operator explicitly asks to launch. Use mission_launch for that request."
 	preview.HandlerCtx = a.toolPreview
 	preview.Meta = nil
 	preview.InputSchema = maps.Clone(tools[0].InputSchema)
 	preview.InputSchema["required"] = []string{"outcome", "checks", "hours", "max_agents"}
-	preview.InputSchema["anyOf"] = []any{map[string]any{"required": []string{"budget_tokens"}}, map[string]any{"required": []string{"budget_usd"}}}
 	props := maps.Clone(preview.InputSchema["properties"].(map[string]any))
 	delete(props, "idempotency_key")
 	props["mission_id"] = map[string]any{"type": "integer", "minimum": 1, "description": "Only for revising your existing draft."}
@@ -346,13 +345,13 @@ func missionInput(args map[string]any, projectID string, agentID int64) (CreateI
 			return CreateInput{}, errors.New("approvals must be a list of actions")
 		}
 	}
-	in.BudgetUSD, _ = num(args, "budget_usd")
-	if value, ok := num(args, "budget_tokens"); ok {
-		in.Budget.BudgetTokens = int64(value)
+	// Optional limits must not turn into unlimited usage on a parse error.
+	for key, dst := range map[string]any{"budget_usd": &in.BudgetUSD, "budget_tokens": &in.Budget.BudgetTokens, "pace_amount": &in.Budget.PaceAmount, "hard_stop": &in.Budget.HardStop} {
+		if raw, present := args[key]; present && (raw == nil || decode(raw, dst) != nil) {
+			return CreateInput{}, fmt.Errorf("invalid %s", key)
+		}
 	}
-	in.Budget.PaceAmount, _ = num(args, "pace_amount")
 	in.Budget.PaceUnit, in.Budget.PaceWindow = str(args, "pace_unit"), str(args, "pace_window")
-	in.Budget.HardStop, _ = args["hard_stop"].(bool)
 	in.Hours, _ = num(args, "hours")
 	if value, ok := num(args, "max_agents"); ok {
 		in.MaxAgents = int(value)

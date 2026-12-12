@@ -315,23 +315,31 @@ func (a *App) control(app *sdk.AppCtx, m *Mission, action string, body controlBo
 		}
 		_ = a.store.Touch(m.ID)
 		_ = a.store.AddEvent(m, "status", 0, "Resumed by the operator", false)
-		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("the operator resumed the mission. Resume every agent carrying the label %s and continue.", m.Label))
+		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("the operator resumed the mission. Read mission_get for updated limits and operator answers. Resume every agent carrying the label %s and continue.", m.Label))
 	case "answer":
 		answer := strings.TrimSpace(body.Text)
 		if answer == "" {
 			return errors.New("text is required")
 		}
+		resumeOnAnswer := m.Status == statusWaiting && m.WaitingReason == "question"
+		if resumeOnAnswer {
+			if err := a.overLimit(m); err != nil {
+				return err
+			}
+		}
 		if err := a.store.CloseQuestions(m.ID); err != nil {
 			return err
 		}
 		_ = a.store.AddEvent(m, "answer", 0, answer, false)
-		if m.Status == statusWaiting && m.WaitingReason == "question" {
+		if resumeOnAnswer {
 			if err := a.store.SetStatus(m.ID, statusRunning, ""); err != nil {
 				return err
 			}
 		}
 		_ = a.store.Touch(m.ID)
-		a.tell(app, m, m.LeadAgentID, "the operator answered: "+answer)
+		if m.Status == statusRunning || resumeOnAnswer {
+			a.tell(app, m, m.LeadAgentID, "the operator answered: "+answer)
+		}
 	case "limits":
 		budget, deadline := m.BudgetUSD, m.DeadlineAt
 		if body.BudgetUSD != nil {
@@ -347,10 +355,6 @@ func (a *App) control(app *sdk.AppCtx, m *Mission, action string, body controlBo
 			}
 			deadline = base.Add(time.Duration(body.AddHours * float64(time.Hour))).Format(time.RFC3339)
 		}
-		if err := a.store.SetLimits(m.ID, budget, deadline); err != nil {
-			return err
-		}
-		m.BudgetUSD, m.DeadlineAt = budget, deadline
 		in := BudgetInput{PaceUnit: body.PaceUnit, PaceWindow: body.PaceWindow}
 		if m.Budget != nil {
 			in.BudgetTokens, in.PaceAmount, in.HardStop = m.Budget.BudgetTokens, m.Budget.PaceAmount, m.Budget.HardStop
@@ -370,9 +374,13 @@ func (a *App) control(app *sdk.AppCtx, m *Mission, action string, body controlBo
 		if body.HardStop != nil {
 			in.HardStop = *body.HardStop
 		}
-		if err := in.clean(); err != nil {
+		if err := in.clean(budget); err != nil {
 			return err
 		}
+		if err := a.store.SetLimits(m.ID, budget, deadline); err != nil {
+			return err
+		}
+		m.BudgetUSD, m.DeadlineAt = budget, deadline
 		if err := a.store.saveBudget(m.ID, in); err != nil {
 			return err
 		}
@@ -392,11 +400,13 @@ func (a *App) control(app *sdk.AppCtx, m *Mission, action string, body controlBo
 		}
 		m.Budget = fresh
 		_ = a.store.AddEvent(m, "limit", 0, "Operator changed the limits. "+limitsText(m)+" "+m.Budget.Line, false)
-		a.tell(app, m, m.LeadAgentID, "the operator changed the limits. "+limitsText(m)+" "+m.Budget.Line)
 		// A hard stop the mission is already past holds now, not at the
 		// next watch pass.
 		if m.Status == statusRunning && m.Budget.HardStop && m.Budget.Over {
 			return a.hold(app, m, "budget", "The budget is used up. "+m.Budget.Line)
+		}
+		if m.Status == statusRunning {
+			a.tell(app, m, m.LeadAgentID, "the operator changed the limits. "+limitsText(m)+" "+m.Budget.Line)
 		}
 	case "stop":
 		return a.end(app, m, statusFailed, 0, strings.TrimSpace("Stopped by the operator. "+body.Text))
@@ -425,7 +435,7 @@ type controlBody struct {
 // overLimit says why a mission cannot run, if a limit is already reached.
 func (a *App) overLimit(m *Mission) error {
 	if m.Budget != nil && m.Budget.HardStop && m.Budget.Over {
-		return errors.New("the budget is used up; raise it before resuming")
+		return errors.New("the budget is used up; raise or remove the limit before resuming")
 	}
 	if at, err := time.Parse(time.RFC3339, m.DeadlineAt); err == nil && !time.Now().UTC().Before(at) {
 		return errors.New("the deadline has passed; add time before resuming")
