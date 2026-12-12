@@ -15,6 +15,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"net/http"
@@ -26,142 +27,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const manifestYAML = `schema: apteva-app/v1
-name: a2a
-display_name: Agent to Agent
-version: 0.6.9
-description: |
-  Agent-to-agent communication within and between Apteva installations.
-  Automatically generates Agent Cards for attached local agents, discovers
-  configured nodes and public Agent Cards, and maps standard A2A messages and tasks into the
-  existing durable local task ledger and live agent threads.
-author: Apteva
-homepage: https://github.com/apteva/apps/tree/main/mcp/a2a
-icon: /ui/icon.svg
-icon_style: monochrome
-tags: [agents, a2a, communication, collaboration]
-scopes: [project, global]
-min_apteva_version: "0.10.0"
-requires:
-  permissions:
-    - db.write.app
-    - platform.instances.read
-    - platform.instances.write
-    - platform.threads.write
-provides:
-  http_routes:
-    - { prefix: /tasks }
-    - { prefix: /overview }
-    - { prefix: /network }
-    - { prefix: /access }
-    - { prefix: /connections }
-    - { prefix: /directory, no_auth: true }
-    - { prefix: /agent-cards, no_auth: true }
-    - { prefix: /agents, no_auth: true }
-  mcp_tools:
-    - { name: agents_discover, description: "Discover local, connected, or directly supplied public Agent Card agents; every returned address can be messaged immediately." }
-    - { name: agent_get,      description: "Optionally inspect the full Agent Card for an address returned by agents_discover." }
-    - { name: agent_send,  description: "Send a one-way message to another agent, or add a message to an existing task." }
-    - name: agent_ask
-      description: "Ask another agent to do something. Returns a normal result immediately with accepted=true, task_id, status, pending, started, and reply_expected. When pending=true, the task has started: immediately report that handoff and task_id to the requester, then wait for correlated progress or terminal task events; do not poll. accepted/delivered means the request was handed off, not that the work is complete. The recipient main thread owns dispatch: it handles small requests directly or assigns larger work to a suitable focused worker, never an arbitrary idle thread."
-      async_result:
-        id_field: task_id
-        notify:
-          target: caller
-          mode: stream
-          events: [task.updated, task.completed, task.failed, task.canceled]
-          terminal_events: [task.completed, task.failed, task.canceled]
-          match: { task_id: "$result.task_id" }
-          expires_after: 24h
-    - { name: agent_reply, description: "Reply to a task another agent sent you: completed, input_required, failed, or working. A delegated worker must first claim the original task with working, then report the terminal result on that same task." }
-    - { name: agent_tasks, description: "List your agent-to-agent tasks (sent and received)." }
-    - { name: node_info,   description: "Read this installation's A2A node identity.", exposure: app_only }
-    - { name: peer_upsert, description: "Create or reconcile an app-managed A2A peer.", exposure: app_only }
-    - { name: peer_remove, description: "Remove an A2A peer managed by the calling app.", exposure: app_only }
-  publishes:
-    - { name: task.created, description: "An agent-to-agent task was created." }
-    - { name: task.updated, description: "An agent-to-agent task changed status." }
-    - { name: task.completed, description: "An agent-to-agent task completed." }
-    - { name: task.failed, description: "An agent-to-agent task failed." }
-    - { name: task.canceled, description: "An agent-to-agent task was canceled." }
-  workers:
-    - { name: remote-task-sync, schedule: "@every 5s" }
-  ui_panels:
-    - slot: project.page
-      label: Agent to Agent
-      icon: arrow-left-right
-      entry: /ui/A2APanel.mjs
-  skills:
-    - name: using-a2a
-      command: /a2a
-      body_file: skills/using-a2a.md
-      description: |
-        Dispatch incoming A2A work from the recipient's main thread: handle
-        small requests directly, or assign larger work to a suitable focused
-        worker and report through the original task.
-      metadata:
-        category: collaboration
-        icon: arrow-left-right
-runtime:
-  kind: source
-  source: { repo: github.com/apteva/apps, ref: a2a/v0.6.9, entry: mcp/a2a }
-  port: 8080
-  health_check: /health
-db:
-  driver: sqlite
-  path: /data/a2a.db
-  migrations: migrations/
-config_schema:
-  - name: peers_json
-    label: A2A peers (operator managed)
-    type: password
-    description: Backwards-compatible desired-state JSON for operator-managed peers. Automation uses the private peer registry operations.
-    required: false
-  - name: public_url
-    label: A2A public URL override
-    type: text
-    description: Optional externally reachable base URL; defaults to the platform public URL.
-    required: false
-  - name: node_name
-    label: A2A node name
-    type: text
-    description: Operator-facing name for this A2A installation.
-    default: Apteva
-    required: false
-  - name: allow_loopback_public_agents
-    label: Allow loopback public agents (development only)
-    type: text
-    default: "false"
-    description: Explicitly allow local Agent Card test servers. Keep disabled on production installations.
-    required: false
-  - name: peer_timeout_seconds
-    label: Peer timeout seconds
-    type: text
-    default: "8"
-    required: false
-  - name: card_cache_seconds
-    label: Agent Card cache seconds
-    type: text
-    default: "300"
-    required: false
-  - name: rate_limit_per_minute
-    label: A2A messages per minute
-    type: text
-    default: "12"
-    required: false
-  - name: max_open_tasks
-    label: Maximum open tasks per agent pair
-    type: text
-    default: "25"
-    required: false
-  - name: task_timeout_seconds
-    label: Unanswered task timeout seconds
-    type: text
-    default: "600"
-    description: Local asks are failed after this period without a reply or progress update. Set a larger value for long-running work.
-    required: false
-upgrade_policy: auto-patch
-`
+//go:embed apteva.yaml
+var manifestYAML []byte
 
 const (
 	// defaultRateLimitPerMinute caps deliveries per (from, to) agent
@@ -180,7 +47,7 @@ type App struct {
 func main() { sdk.Run(&App{}) }
 
 func (a *App) Manifest() sdk.Manifest {
-	m, err := sdk.ParseManifest([]byte(manifestYAML))
+	m, err := sdk.ParseManifest(manifestYAML)
 	if err != nil {
 		panic("invalid embedded manifest: " + err.Error())
 	}
@@ -272,10 +139,13 @@ func (a *App) MCPTools() []sdk.Tool {
 				"request was handed off, not that the work is complete; later progress or terminal task events use task_id. The " +
 				"recipient's main thread owns dispatch: it should handle a small, self-contained request directly, or reuse a suitable " +
 				"worker / spawn a focused worker for larger work. Do not route A2A work to an arbitrary idle thread. Pass the actionable " +
-				"address from agents_discover; local ids and exact local names also work.",
+				"address from agents_discover; local ids and exact local names also work. " +
+				"Use intent=delegation when assigning work to another agent. Supply parent_task_id when acting on an incoming ask.",
 			InputSchema: schemaObject(map[string]any{
-				"to":      map[string]any{"type": "string", "description": "Actionable address returned by agents_discover, local agent id, or exact local name."},
-				"message": map[string]any{"type": "string", "description": "Complete, self-contained request: objective, constraints, and what a good answer looks like."},
+				"to":             map[string]any{"type": "string", "description": "Actionable address returned by agents_discover, local agent id, or exact local name."},
+				"intent":         map[string]any{"type": "string", "enum": []string{"consultation", "delegation"}, "description": "Default consultation. Use delegation to assign ownership of work to another agent."},
+				"parent_task_id": map[string]any{"type": "string", "description": "Optional open incoming ask that prompted this request. Reply separately on that original task."},
+				"message":        map[string]any{"type": "string", "description": "Complete, self-contained request: objective, constraints, and what a good answer looks like."},
 			}, []string{"to", "message"}),
 			HandlerCtx: a.toolAsk,
 		},
@@ -344,10 +214,11 @@ func (a *App) MCPTools() []sdk.Tool {
 // --- caller / target resolution --------------------------------------------
 
 type callIdentity struct {
-	AgentID   int64
-	AgentName string
-	ThreadID  string
-	ProjectID string
+	agentProject string
+	AgentID      int64
+	AgentName    string
+	ThreadID     string
+	ProjectID    string
 }
 
 // identify resolves who is calling. Agent identity is mandatory —
@@ -363,6 +234,7 @@ func identify(ctx context.Context, app *sdk.AppCtx) (*callIdentity, error) {
 	}
 	if agent, err := app.PlatformAPI().GetAgent(caller.AgentID); err == nil && agent != nil {
 		id.AgentName = agent.Name
+		id.agentProject = agent.ProjectID
 		if id.ProjectID == "" {
 			id.ProjectID = agent.ProjectID
 		}
@@ -702,7 +574,7 @@ func (a *App) toolSend(ctx context.Context, app *sdk.AppCtx, args map[string]any
 		if err := checkLimits(app, from, 0, false); err != nil {
 			return nil, err
 		}
-		return a.startRemoteTask(ctx, app, from, remote, message, true)
+		return a.startRemoteTask(ctx, app, from, remote, message, true, "", askLink{})
 	}
 	target, err := resolveTarget(app, from, stringArg(args, "to"))
 	if err != nil {
@@ -732,12 +604,13 @@ func (a *App) toolSend(ctx context.Context, app *sdk.AppCtx, args map[string]any
 	if err != nil {
 		return nil, err
 	}
+	task.unverifiedProject = from.agentProject != task.ProjectID || target.ProjectID != task.ProjectID
 	if err := deliver(app, target.ID, formatMessageEvent(task, message)); err != nil {
-		_ = setTaskStatus(app.AppDB(), from.ProjectID, task.ID, "failed")
-		return nil, fmt.Errorf("agent %d could not be reached: %w", target.ID, err)
+		return nil, errors.Join(fmt.Errorf("agent %d could not be reached: %w", target.ID, err), recordDeliveryFailure(app, task, from.AgentID, target.ID, true))
 	}
-	_ = recordMessage(app.AppDB(), task.ID, from.AgentID, target.ID, message, "completed")
-	emitTask(app, "task.created", task)
+	if err := recordLeg(app, task, task.initialLeg(), from.AgentID, target.ID, message); err != nil {
+		return nil, fmt.Errorf("task %d was delivered but could not be recorded: %w", task.ID, err)
+	}
 	note := "one-way message delivered; no reply is expected"
 	if !peerReachable(app, from, target.ID) {
 		note = "one-way message delivered; the target has no Agent to Agent tools attached and cannot reply"
@@ -759,13 +632,17 @@ func (a *App) toolAsk(ctx context.Context, app *sdk.AppCtx, args map[string]any)
 	if message == "" {
 		return nil, errors.New("message required")
 	}
+	link, err := resolveAskLink(app.AppDB(), from, args)
+	if err != nil {
+		return nil, err
+	}
 	if remote, remoteErr := resolveRemoteAddress(app, stringArg(args, "to")); remoteErr != nil {
 		return nil, remoteErr
 	} else if remote != nil {
 		if err := checkLimits(app, from, 0, true); err != nil {
 			return nil, err
 		}
-		return a.startRemoteTask(ctx, app, from, remote, message, false)
+		return a.startRemoteTask(ctx, app, from, remote, message, false, "", link)
 	}
 	target, err := resolveTarget(app, from, stringArg(args, "to"))
 	if err != nil {
@@ -787,6 +664,7 @@ func (a *App) toolAsk(ctx context.Context, app *sdk.AppCtx, args map[string]any)
 	task, err := createTask(app.AppDB(), &Task{
 		ProjectID:     from.ProjectID,
 		Kind:          "ask",
+		askLink:       link,
 		Status:        "submitted",
 		FromAgentID:   from.AgentID,
 		FromAgentName: from.AgentName,
@@ -797,12 +675,13 @@ func (a *App) toolAsk(ctx context.Context, app *sdk.AppCtx, args map[string]any)
 	if err != nil {
 		return nil, err
 	}
+	task.unverifiedProject = from.agentProject != task.ProjectID || target.ProjectID != task.ProjectID
 	if err := deliver(app, target.ID, formatAskEvent(task, message)); err != nil {
-		_ = setTaskStatus(app.AppDB(), from.ProjectID, task.ID, "failed")
-		return nil, fmt.Errorf("agent %d could not be reached: %w", target.ID, err)
+		return nil, errors.Join(fmt.Errorf("agent %d could not be reached: %w", target.ID, err), recordDeliveryFailure(app, task, from.AgentID, target.ID, true))
 	}
-	_ = recordMessage(app.AppDB(), task.ID, from.AgentID, target.ID, message, "submitted")
-	emitTask(app, "task.created", task)
+	if err := recordLeg(app, task, task.initialLeg(), from.AgentID, target.ID, message); err != nil {
+		return nil, fmt.Errorf("task %d was delivered but could not be recorded: %w", task.ID, err)
+	}
 	return asyncAskResult(app, task, map[string]any{"id": target.ID, "name": target.Name}, ""), nil
 }
 
@@ -830,10 +709,7 @@ func (a *App) sendFollowUp(ctx context.Context, app *sdk.AppCtx, from *callIdent
 		if from.AgentID != task.ToAgentID {
 			return nil, fmt.Errorf("you are not a participant of task %d", taskID)
 		}
-		if err := recordMessage(app.AppDB(), task.ID, from.AgentID, 0, message, task.Status); err != nil {
-			return nil, err
-		}
-		if err := touchTask(app.AppDB(), from.ProjectID, task.ID, task.Status); err != nil {
+		if err := recordLeg(app, task, "follow_up", from.AgentID, 0, message); err != nil {
 			return nil, err
 		}
 		return map[string]any{
@@ -862,22 +738,11 @@ func (a *App) sendFollowUp(ctx context.Context, app *sdk.AppCtx, from *callIdent
 			return nil, fmt.Errorf("agent %d is not accepting task follow-ups from %s", toID, from.AgentName)
 		}
 	}
-	statusAfter := task.Status
-	if from.AgentID == task.FromAgentID && task.Status == "input_required" {
-		statusAfter = "working"
-		if err := setTaskStatus(app.AppDB(), from.ProjectID, task.ID, statusAfter); err != nil {
-			return nil, err
-		}
-		task.Status = statusAfter
-		emitTask(app, "task.updated", task, message)
-	}
+	task.verifyLocalProject(app, from, toID)
 	if err := deliverToParticipant(app, task, toID, formatFollowUpEvent(task, from, message)); err != nil {
-		return nil, fmt.Errorf("agent %d could not be reached: %w", toID, err)
+		return nil, errors.Join(fmt.Errorf("agent %d could not be reached: %w", toID, err), recordDeliveryFailure(app, task, from.AgentID, toID, false))
 	}
-	if err := recordMessage(app.AppDB(), task.ID, from.AgentID, toID, message, statusAfter); err != nil {
-		return nil, err
-	}
-	if err := touchTask(app.AppDB(), from.ProjectID, task.ID, statusAfter); err != nil {
+	if err := recordLeg(app, task, "follow_up", from.AgentID, toID, message); err != nil {
 		return nil, err
 	}
 	return map[string]any{
@@ -927,10 +792,11 @@ func (a *App) toolReply(ctx context.Context, app *sdk.AppCtx, args map[string]an
 			_ = setTaskResponderThread(app.AppDB(), from.ProjectID, task.ID, from.ThreadID)
 		}
 		task.Status = status
-		if _, err := saveReply(app.AppDB(), task, from.AgentID, 0, message, "", nil); err != nil {
+		saved, err := saveReply(app.AppDB(), task, from.AgentID, 0, message, "", nil)
+		if err != nil {
 			return nil, err
 		}
-		emitTask(app, "task.updated", task, message)
+		saved.publish(app)
 		return map[string]any{
 			"task_id": task.ID, "status": status, "delivered": true,
 			"note": "reply recorded; the remote requester can retrieve it through the A2A task",
@@ -975,16 +841,17 @@ func (a *App) toolReply(ctx context.Context, app *sdk.AppCtx, args map[string]an
 		}
 	}
 	task.Status = status
+	task.verifyLocalProject(app, from, deliverTo)
 	replyEvent := requesterReplyEvent(app, task, deliverTo, formatReplyEvent(task, from, message))
-	deliveryID, err := saveReply(app.AppDB(), task, from.AgentID, deliverTo, message, replyEvent, nil)
+	saved, err := saveReply(app.AppDB(), task, from.AgentID, deliverTo, message, replyEvent, nil)
 	if err != nil {
 		return nil, err
 	}
 	delivered := true
-	if deliveryID > 0 {
-		delivered = deliverPending(app, deliveryID) == nil
+	if saved.deliveryID > 0 {
+		delivered = deliverPending(app, saved.deliveryID) == nil
 	}
-	emitTask(app, "task.updated", task, message)
+	saved.publish(app)
 	if !delivered {
 		return map[string]any{"task_id": task.ID, "status": status, "delivered": false, "pending_delivery": true, "note": "reply saved; delivery will retry automatically"}, nil
 	}

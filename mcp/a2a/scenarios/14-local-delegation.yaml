@@ -1,0 +1,74 @@
+name: a2a-local-delegation
+description: A asks B, B delegates to C, C answers B and B answers A on the original task.
+timeout: 180s
+settle_for: 5s
+max_iterations: 32
+setup:
+  mode: autonomous
+  app:
+    path: ./
+  topology:
+    nodes:
+      - id: main
+        primary: true
+        agents:
+          - id: coordinator
+            name: Coordinator
+            directive: |
+              Wait for the incoming A2A request. Delegate the work once with
+              agent_ask to "Producer", intent "delegation", parent_task_id
+              set to the incoming task ID, and message "Return the marker".
+              Wait for the completed child task event. Then use agent_reply
+              once on the original incoming task with status completed and
+              the exact marker returned by Producer. Do not send progress
+              messages, poll or create workers.
+          - id: producer
+            name: Producer
+            directive: |
+              Wait for the request from Coordinator. Call agent_reply once on
+              its task with status completed and exact message PRODUCER_OK.
+              Do not send progress messages or initiate any tasks.
+directive: |
+  Ask Coordinator once via agent_ask to delegate the marker request to
+  Producer and report the result. Wait for the completed event, report
+  the returned marker, then stop. Do not poll or send other A2A messages.
+outcome_assert:
+  - http: GET /api/apps/a2a/tasks
+    node: main
+    expect_count_at: tasks
+    expect_count: 2
+  - http: GET /api/apps/a2a/tasks
+    node: main
+    expect_item_at: tasks
+    expect_item: { direction: local, status: completed, intent: delegation }
+trajectory_assert:
+  - tool_called_with:
+      node: main
+      agent: primary
+      tool: agent_ask
+      success: true
+      count: 1
+  - tool_called_with:
+      node: main
+      agent: coordinator
+      tool: agent_ask
+      args: { intent: delegation }
+      success: true
+      count: 1
+  - tool_called_with:
+      node: main
+      agent: producer
+      tool: agent_reply
+      args: { status: completed, message: PRODUCER_OK }
+      success: true
+      count: 1
+  - tool_called_with:
+      node: main
+      agent: coordinator
+      tool: agent_reply
+      args: { status: completed, message: PRODUCER_OK }
+      success: true
+      count: 1
+budget:
+  total_tokens: 120000
+  cost_usd: 1.00

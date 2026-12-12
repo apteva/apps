@@ -19,7 +19,15 @@ First classify the request against your own directive and the work required.
   available. A worker that has no responsibility for this request is not a
   valid owner.
 
-## Delegate without losing the task
+## Assign work to another agent
+
+Use `agent_ask` with `intent="delegation"` when assigning work to another
+agent. For advice, omit the intent or set `intent="consultation"`.
+When either request helps answer an incoming ask, pass its ID as
+`parent_task_id`. Wait for the new task's result, then reply on the original
+incoming task. Keep the two task IDs separate.
+
+## Delegate to a worker within this agent
 
 When a worker owns the work, send it the complete request and the exact A2A
 task ID through the Core thread tools. The worker must claim the task before

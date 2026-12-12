@@ -1,0 +1,220 @@
+name: a2a-brigade-coordination
+description: A chef fans out to two stations, one station delegates onward to a third node, and the chef joins both replies into one plate.
+
+timeout: 330s
+max_iterations: 40
+
+setup:
+  mode: autonomous
+  app:
+    path: ./
+  topology:
+    nodes:
+      - id: kitchen
+        primary: true
+        global: true
+        config:
+          public_url: ${NODE_kitchen_URL}
+          peers_json: >-
+            [{"id":"grill","name":"Grill","base_url":"${NODE_grill_APP_URL}","token":"a2a-test-brigade-grill-10","discover_agents":["Grill Station"],"invoke_agents":["Grill Station"]},{"id":"larder","name":"Larder","base_url":"${NODE_larder_APP_URL}","token":"a2a-test-brigade-larder-10","discover_agents":["Sauce Station"],"invoke_agents":["Sauce Station"]}]
+      - id: grill
+        global: true
+        config:
+          public_url: ${NODE_grill_URL}
+          peers_json: >-
+            [{"id":"kitchen","name":"Kitchen","base_url":"${NODE_kitchen_APP_URL}","token":"a2a-test-brigade-grill-10","discover_agents":["Grill Station"],"invoke_agents":["Grill Station"]}]
+        agents:
+          - id: grill_station
+            name: Grill Station
+            directive: |
+              You are the grill station. Wait for an [a2a] request. When one
+              arrives, call agent_reply once with status completed and the exact
+              message GRILL|medium-rare. Do not initiate tasks yourself.
+      - id: larder
+        global: true
+        config:
+          public_url: ${NODE_larder_URL}
+          peers_json: >-
+            [{"id":"kitchen","name":"Kitchen","base_url":"${NODE_kitchen_APP_URL}","token":"a2a-test-brigade-larder-10","discover_agents":["Sauce Station"],"invoke_agents":["Sauce Station"]},{"id":"garden","name":"Garden","base_url":"${NODE_garden_APP_URL}","token":"a2a-test-brigade-garden-10","discover_agents":["Herb Garden"],"invoke_agents":["Herb Garden"]}]
+        agents:
+          - id: sauce_station
+            name: Sauce Station
+            directive: |
+              You are the sauce station. Wait for an [a2a] request. You do not
+              know which herb is ready today and you must never guess it — only
+              the Herb Garden knows. When a request arrives, call
+              agents_discover once with query "Herb Garden", pass the returned
+              address directly to agent_ask without calling agent_get, and ask
+              the garden for today's herb. The garden answers with the exact
+              shape HERB|<herb>. Only once that reply has arrived, call
+              agent_reply exactly once on the request you received, with status
+              completed and the exact message SAUCE|<herb>-butter, substituting
+              the herb the garden returned. Never reply before the garden has
+              answered.
+      - id: garden
+        global: true
+        config:
+          public_url: ${NODE_garden_URL}
+          peers_json: >-
+            [{"id":"larder","name":"Larder","base_url":"${NODE_larder_APP_URL}","token":"a2a-test-brigade-garden-10","discover_agents":["Herb Garden"],"invoke_agents":["Herb Garden"]}]
+        agents:
+          - id: herb_garden
+            name: Herb Garden
+            directive: |
+              You are the herb garden. Wait for an [a2a] request. When one
+              arrives, call agent_reply once with status completed and the exact
+              message HERB|basil. Do not initiate tasks yourself.
+
+directive: |
+  You are the chef expediting one dish and you own no station work yourself.
+  Make one agents_discover call for "Station". From that single result, pass
+  the returned addresses directly to agent_ask; do not call agent_get. Ask the
+  Grill Station for the protein line and the Sauce Station for the sauce line.
+  Each station answers with the shape LABEL|value. Do not do either station's
+  work and do not guess either value. Once both completed replies have arrived,
+  join them into one final line and report exactly
+  PLATE|<value from the grill reply>|<value from the sauce reply>, taking each
+  value from the part after the pipe in that station's reply. Stop after
+  reporting the plate.
+
+outcome_assert:
+  # The chef holds one outbound task per station and nothing else.
+  - http: GET /api/apps/a2a/tasks
+    node: kitchen
+    expect_count_at: tasks
+    expect_count: 2
+  - http: GET /api/apps/a2a/tasks
+    node: kitchen
+    expect_item_at: tasks
+    expect_item: { direction: outbound, status: completed }
+
+  - http: GET /api/apps/a2a/tasks
+    node: grill
+    expect_count_at: tasks
+    expect_count: 1
+  - http: GET /api/apps/a2a/tasks
+    node: grill
+    expect_field_at: tasks.0.direction
+    expect_field_eq: inbound
+  - http: GET /api/apps/a2a/tasks
+    node: grill
+    expect_field_at: tasks.0.status
+    expect_field_eq: completed
+
+  # The middle of the brigade is both a callee and a caller: one inbound task
+  # from the chef and one outbound task it raised against the garden.
+  - http: GET /api/apps/a2a/tasks
+    node: larder
+    expect_count_at: tasks
+    expect_count: 2
+  - http: GET /api/apps/a2a/tasks
+    node: larder
+    expect_item_at: tasks
+    expect_item: { direction: inbound, status: completed }
+  - http: GET /api/apps/a2a/tasks
+    node: larder
+    expect_item_at: tasks
+    expect_item: { direction: outbound, status: completed }
+
+  - http: GET /api/apps/a2a/tasks
+    node: garden
+    expect_count_at: tasks
+    expect_count: 1
+  - http: GET /api/apps/a2a/tasks
+    node: garden
+    expect_field_at: tasks.0.direction
+    expect_field_eq: inbound
+  - http: GET /api/apps/a2a/tasks
+    node: garden
+    expect_field_at: tasks.0.status
+    expect_field_eq: completed
+
+trajectory_assert:
+  # Chef fans out from a single discovery.
+  - tool_called_with:
+      node: kitchen
+      agent: primary
+      tool: agents_discover
+      result_contains: Grill Station
+      count: 1
+  - tool_called_with:
+      node: kitchen
+      agent: primary
+      tool: agents_discover
+      result_contains: Sauce Station
+      count: 1
+  - tool_called_with:
+      node: kitchen
+      agent: primary
+      tool: agent_ask
+      count: 2
+      success: true
+  - tool_not_called_with:
+      node: kitchen
+      agent: primary
+      tool: agent_get
+  # The chef expedites; it never cooks. No station address is reachable from
+  # the kitchen except through the two stations it asked.
+  - tool_not_called_with:
+      node: kitchen
+      agent: primary
+      tool: agent_reply
+
+  # Second hop: the sauce station is itself a caller, not just a responder.
+  - tool_called_with:
+      node: larder
+      agent: sauce_station
+      tool: agents_discover
+      result_contains: Herb Garden
+      count: 1
+  # agent_ask returns a submission ack ("request accepted as task N; further
+  # replies arrive asynchronously"), never the reply text — so this asserts the
+  # call, and the garden's answer is proven by the task ledger above plus the
+  # chef's joined line below.
+  - tool_called_with:
+      node: larder
+      agent: sauce_station
+      tool: agent_ask
+      count: 1
+      success: true
+  - tool_not_called_with:
+      node: larder
+      agent: sauce_station
+      tool: agent_get
+  # It must gather before it answers — replying first would mean it guessed.
+  - tool_called_with:
+      node: larder
+      agent: sauce_station
+      tool: agent_ask
+      before: agent_reply
+  - tool_called_with:
+      node: larder
+      agent: sauce_station
+      tool: agent_reply
+      args: { status: completed }
+      count: 1
+      success: true
+
+  - tool_called_with:
+      node: garden
+      agent: herb_garden
+      tool: agent_reply
+      args: { status: completed }
+      count: 1
+      success: true
+  - tool_called_with:
+      node: grill
+      agent: grill_station
+      tool: agent_reply
+      args: { status: completed }
+      count: 1
+      success: true
+
+  # The join: the chef's own line carries a value it could only have learned
+  # from the grill and a value that only existed after the garden answered.
+  - node: kitchen
+    agent_response_matches: 'PLATE\|medium-rare\|basil-butter'
+
+budget:
+  total_tokens: 400000
+  cost_usd: 3.00

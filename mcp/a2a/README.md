@@ -10,6 +10,33 @@ the installation's A2A node: it owns the stable node ID, generates cards for
 local attached agents, stores inbound authoritative tasks and outbound task
 records, and communicates with configured peer installations.
 
+## Live team activity (v0.7.0)
+
+This version needs a server that supports AppBus activity mappings from
+app-sdk v0.131.0 and a dashboard with Live team. Install or refresh the app
+manifest on that server. Earlier strict manifest readers reject these fields.
+
+An ordinary `agent_ask` is a consultation. When B assigns work from incoming
+task 12 to a different agent C, B can call
+
+```json
+{"to":"C","message":"Prepare the report","intent":"delegation","parent_task_id":"12"}
+```
+
+B receives a new task ID and waits for C's reply, then answers A on task 12.
+The parent must be an open ask received by B in the current project.
+A consultation may also specify a parent. Transferring work between threads
+of one agent keeps the original task and creates no agent handoff.
+
+The `collaboration` mapping uses `task.created` for the first message and
+`task.updated` for subsequent legs. The task ID correlates each pair and
+the root task ID groups the chain. Live team sees A → B sent, B → C handoff,
+C → B replied and B → A replied. A responder's failure report is a reply.
+An unsuccessful direct delivery produces a failed action. A queued retry
+keeps its event ID. Remote agents, automatic timeouts and terminal topic
+aliases never produce local movements. Only identity and correlation metadata
+reach the activity feed.
+
 ## Theme and layout correction (v0.6.1)
 
 The panel follows the compact layout used by Tasks and CRM. It uses the host's

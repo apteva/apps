@@ -66,70 +66,82 @@ func requesterReplyEvent(app *sdk.AppCtx, task *Task, toAgentID int64, event str
 	return event
 }
 
-// emitTask publishes the task lifecycle to the app-event bus. The event
-// outbox is separate from a2a_deliveries: the task ledger remains authoritative
-// while publication is retried independently with a stable event ID.
-func emitTask(app *sdk.AppCtx, topic string, task *Task, message ...string) {
-	if app == nil || task == nil {
-		return
-	}
-	body := ""
-	if len(message) > 0 {
-		body = message[0]
-	}
-	payload := taskEventPayload(task, body)
+// Publish exactly the rows committed with the message. Retries reuse their
+// payloads, even when the task has progressed since the original call.
+type committedLeg struct {
+	deliveryID int64
+	rows       []int64
+	topic      string
+	project    string
+	payload    map[string]any
+}
 
-	// A test harness or older server without EventBusAPI keeps the existing
-	// best-effort UI event behavior.
+func (c *committedLeg) publish(app *sdk.AppCtx) {
 	if app.EventBusAPI() == nil {
-		app.EmitWithProject(topic, task.ProjectID, payload)
+		app.EmitWithProject(c.topic, c.project, c.payload)
 		return
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		app.Logger().Warn("a2a task event marshal failed", "task", task.ID, "topic", topic, "err", err)
-		return
-	}
-	eventID := stableTaskEventID(topic, raw)
-	var rowID int64
-	err = app.AppDB().QueryRow(`SELECT id FROM a2a_event_outbox WHERE event_id=?`, eventID).Scan(&rowID)
-	if err == sql.ErrNoRows {
-		result, insertErr := app.AppDB().Exec(`INSERT INTO a2a_event_outbox(project_id,event_id,topic,payload_json,next_attempt,created_at) VALUES(?,?,?,?,?,?)`,
-			task.ProjectID, eventID, topic, string(raw), "", nowUTC())
-		if insertErr != nil {
-			app.Logger().Warn("a2a task event queue failed", "task", task.ID, "topic", topic, "err", insertErr)
-			return
-		}
-		rowID, _ = result.LastInsertId()
-	} else if err != nil {
-		app.Logger().Warn("a2a task event lookup failed", "task", task.ID, "topic", topic, "err", err)
-		return
-	}
-	publishTaskEventRow(context.Background(), app, rowID)
-
-	// A terminal topic closes the server subscription. Keep task.updated as the
-	// progress/input event and publish the exact terminal topic as well.
-	if topic == "task.updated" {
-		for _, terminal := range taskTerminalTopics(task.Status) {
-			emitTaskTopic(app, terminal, task, payload)
-		}
+	for _, id := range c.rows {
+		publishTaskEventRow(context.Background(), app, id)
 	}
 }
 
-func taskEventPayload(task *Task, message string) map[string]any {
-	payload := map[string]any{
-		"id":         task.ID,
-		"task_id":    task.ID,
-		"kind":       task.Kind,
-		"status":     task.Status,
-		"from":       task.FromAgentID,
-		"to":         task.ToAgentID,
-		"updated_at": task.UpdatedAt,
+// task_id identifies the exchange. message_id distinguishes identical bodies
+// sent in the same second. from/to remain the original task participants.
+func queueLeg(tx *sql.Tx, task *Task, leg string, from, to, messageID int64, body string, notify bool) (*committedLeg, error) {
+	topic := "task.updated"
+	switch leg {
+	case "ask", "message", "delegation":
+		topic = "task.created"
 	}
-	if strings.TrimSpace(message) != "" {
-		payload["message"] = message
+	local := !task.unverifiedProject && task.Direction == "local" && task.ProjectID != "" && from > 0 && to > 0 && from != to &&
+		((from == task.FromAgentID && to == task.ToAgentID) || (from == task.ToAgentID && to == task.FromAgentID))
+	data := map[string]any{
+		"id": task.ID, "task_id": task.ID, "kind": task.Kind, "status": task.Status,
+		"from": task.FromAgentID, "to": task.ToAgentID, "updated_at": task.UpdatedAt,
+		"leg": leg, "local": local, "root_task_id": task.rootID(),
 	}
-	return payload
+	if from > 0 {
+		data["message_from"] = from
+	}
+	if to > 0 {
+		data["message_to"] = to
+	}
+	if task.ParentTaskID > 0 {
+		data["parent_task_id"] = task.ParentTaskID
+	}
+	if messageID > 0 {
+		data["message_id"] = messageID
+	} else {
+		data["attempt_id"] = randomID("attempt_")
+	}
+	if strings.TrimSpace(body) != "" {
+		data["message"] = body
+	}
+	topics := []string{topic}
+	// Follow-ups have their own direct delivery. Never echo those to the
+	// requester's async subscription or reopen a terminal exchange.
+	if notify {
+		data["notification"] = "requester"
+		topics = append(topics, taskTerminalTopics(task.Status)...)
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	c := &committedLeg{topic: topic, project: task.ProjectID, payload: data}
+	for _, name := range topics {
+		result, err := tx.Exec(`INSERT INTO a2a_event_outbox(project_id,event_id,topic,payload_json,next_attempt,created_at) VALUES(?,?,?,?,?,?)`, task.ProjectID, stableTaskEventID(name, raw), name, string(raw), "", nowUTC())
+		if err != nil {
+			return nil, err
+		}
+		id, err := result.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
+		c.rows = append(c.rows, id)
+	}
+	return c, nil
 }
 
 func taskTerminalTopics(status string) []string {
@@ -143,48 +155,6 @@ func taskTerminalTopics(status string) []string {
 	default:
 		return nil
 	}
-}
-
-// queueTaskEventsTx is called by saveReply while the task lifecycle and reply
-// message are still in one transaction. emitTask remains idempotent and will
-// publish these rows after commit.
-func queueTaskEventsTx(tx *sql.Tx, task *Task, message string) error {
-	payload, err := json.Marshal(taskEventPayload(task, message))
-	if err != nil {
-		return err
-	}
-	topics := []string{"task.updated"}
-	topics = append(topics, taskTerminalTopics(task.Status)...)
-	for _, topic := range topics {
-		eventID := stableTaskEventID(topic, payload)
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO a2a_event_outbox(project_id,event_id,topic,payload_json,next_attempt,created_at) VALUES(?,?,?,?,?,?)`,
-			task.ProjectID, eventID, topic, string(payload), "", nowUTC()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func emitTaskTopic(app *sdk.AppCtx, topic string, task *Task, payload map[string]any) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-	eventID := stableTaskEventID(topic, raw)
-	var rowID int64
-	err = app.AppDB().QueryRow(`SELECT id FROM a2a_event_outbox WHERE event_id=?`, eventID).Scan(&rowID)
-	if err == sql.ErrNoRows {
-		result, insertErr := app.AppDB().Exec(`INSERT INTO a2a_event_outbox(project_id,event_id,topic,payload_json,next_attempt,created_at) VALUES(?,?,?,?,?,?)`,
-			task.ProjectID, eventID, topic, string(raw), "", nowUTC())
-		if insertErr != nil {
-			app.Logger().Warn("a2a terminal event queue failed", "task", task.ID, "topic", topic, "err", insertErr)
-			return
-		}
-		rowID, _ = result.LastInsertId()
-	} else if err != nil {
-		return
-	}
-	publishTaskEventRow(context.Background(), app, rowID)
 }
 
 func stableTaskEventID(topic string, payload []byte) string {
@@ -201,8 +171,10 @@ func publishTaskEventRow(ctx context.Context, app *sdk.AppCtx, rowID int64) {
 	if err := app.AppDB().QueryRowContext(ctx, `SELECT project_id,event_id,topic,payload_json,published FROM a2a_event_outbox WHERE id=?`, rowID).Scan(&project, &eventID, &topic, &payload, &published); err != nil || published != 0 {
 		return
 	}
-	var data any
-	if json.Unmarshal([]byte(payload), &data) != nil {
+	var data map[string]any
+	decoder := json.NewDecoder(strings.NewReader(payload))
+	decoder.UseNumber()
+	if decoder.Decode(&data) != nil {
 		return
 	}
 	if err := app.EventBusAPI().PublishAppEvent(project, eventID, topic, data); err != nil {

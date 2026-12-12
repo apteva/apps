@@ -179,15 +179,15 @@ func applyRemoteResult(app *sdk.AppCtx, task *Task, name string, response a2aTas
 	task.Status = status
 	identity := &callIdentity{AgentName: name, ProjectID: task.ProjectID}
 	replyEvent := requesterReplyEvent(app, task, task.FromAgentID, formatReplyEvent(task, identity, message))
-	id, err := saveReply(app.AppDB(), task, 0, task.FromAgentID, message, replyEvent, response.Artifacts)
+	saved, err := saveReply(app.AppDB(), task, 0, task.FromAgentID, message, replyEvent, response.Artifacts)
 	if err != nil {
 		return fmt.Errorf("persist remote reply: %w", err)
 	}
-	if id > 0 {
-		if err := deliverPending(app, id); err != nil {
+	if saved.deliveryID > 0 {
+		if err := deliverPending(app, saved.deliveryID); err != nil {
 			app.Logger().Warn("remote reply queued for retry", "task", task.ID, "err", err)
 		}
 	}
-	emitTask(app, "task.updated", task, message)
+	saved.publish(app)
 	return nil
 }
