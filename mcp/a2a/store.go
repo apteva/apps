@@ -11,6 +11,8 @@ import (
 // Task is one agent-to-agent exchange: local, authoritative inbound,
 // or outbound tracking. Statuses follow the A2A protocol lifecycle.
 type Task struct {
+	askLink
+	unverifiedProject bool       // per-call, never serialized or reused across reads
 	Artifacts         storedJSON `json:"artifacts,omitempty"`
 	ID                int64      `json:"id"`
 	ProjectID         string     `json:"project_id,omitempty"`
@@ -30,6 +32,7 @@ type Task struct {
 	RemoteTaskID      string     `json:"remote_task_id,omitempty"`
 	RemoteContextID   string     `json:"remote_context_id,omitempty"`
 	LastSyncedAt      string     `json:"last_synced_at,omitempty"`
+	Overdue           bool       `json:"overdue,omitempty"`
 	CreatedAt         string     `json:"created_at"`
 	UpdatedAt         string     `json:"updated_at"`
 }
@@ -55,12 +58,12 @@ func createTask(db *sql.DB, t *Task) (*Task, error) {
 			(project_id, kind, status, from_agent_id, from_agent_name, from_thread_id,
 			 to_agent_id, to_agent_name, direction, peer_id, remote_card_id,
 			 protocol_task_id, protocol_context_id, remote_task_id, remote_context_id,
-			 last_synced_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			 last_synced_at, created_at, updated_at, intent, parent_task_id, root_task_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.ProjectID, t.Kind, t.Status, t.FromAgentID, t.FromAgentName, t.FromThreadID,
 		t.ToAgentID, t.ToAgentName, t.Direction, t.PeerID, t.RemoteCardID,
 		t.ProtocolTaskID, t.ProtocolContextID, t.RemoteTaskID, t.RemoteContextID,
-		t.LastSyncedAt, now, now)
+		t.LastSyncedAt, now, now, t.Intent, t.ParentTaskID, t.RootTaskID)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +76,7 @@ func getTask(db *sql.DB, projectID string, id int64) (*Task, error) {
 		SELECT id, project_id, kind, status, from_agent_id, from_agent_name, from_thread_id,
 		       to_agent_id, to_agent_name, COALESCE(to_thread_id,''), direction, peer_id,
 		       remote_card_id, protocol_task_id, protocol_context_id, remote_task_id,
-		       remote_context_id, last_synced_at, artifacts_json, created_at, updated_at
+		       remote_context_id, last_synced_at, artifacts_json, created_at, updated_at, intent, parent_task_id, root_task_id
 		FROM a2a_tasks
 		WHERE id = ? AND project_id = ?`,
 		id, projectID)
@@ -81,7 +84,7 @@ func getTask(db *sql.DB, projectID string, id int64) (*Task, error) {
 	err := row.Scan(&t.ID, &t.ProjectID, &t.Kind, &t.Status, &t.FromAgentID, &t.FromAgentName,
 		&t.FromThreadID, &t.ToAgentID, &t.ToAgentName, &t.ToThreadID, &t.Direction, &t.PeerID,
 		&t.RemoteCardID, &t.ProtocolTaskID, &t.ProtocolContextID, &t.RemoteTaskID,
-		&t.RemoteContextID, &t.LastSyncedAt, &t.Artifacts, &t.CreatedAt, &t.UpdatedAt)
+		&t.RemoteContextID, &t.LastSyncedAt, &t.Artifacts, &t.CreatedAt, &t.UpdatedAt, &t.Intent, &t.ParentTaskID, &t.RootTaskID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -98,20 +101,6 @@ func setTaskResponderThread(db *sql.DB, projectID string, id int64, threadID str
 		`UPDATE a2a_tasks SET to_thread_id = ? WHERE id = ? AND project_id = ? AND COALESCE(to_thread_id,'') = ''`,
 		threadID, id, projectID)
 	return err
-}
-
-func setTaskStatus(db *sql.DB, projectID string, id int64, status string) error {
-	res, err := db.Exec(
-		`UPDATE a2a_tasks SET status = ?, updated_at = ? WHERE id = ? AND project_id = ?`,
-		status, nowUTC(), id, projectID)
-	if err != nil {
-		return err
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
 }
 
 func setRemoteTaskCorrelation(db *sql.DB, projectID string, id int64, remoteTaskID, remoteContextID string) error {
@@ -133,13 +122,13 @@ func getTaskByProtocolID(db *sql.DB, protocolTaskID string) (*Task, error) {
 		SELECT id, project_id, kind, status, from_agent_id, from_agent_name, from_thread_id,
 		       to_agent_id, to_agent_name, COALESCE(to_thread_id,''), direction, peer_id,
 		       remote_card_id, protocol_task_id, protocol_context_id, remote_task_id,
-		       remote_context_id, last_synced_at, artifacts_json, created_at, updated_at
+		       remote_context_id, last_synced_at, artifacts_json, created_at, updated_at, intent, parent_task_id, root_task_id
 		FROM a2a_tasks WHERE protocol_task_id = ?`, protocolTaskID)
 	var t Task
 	err := row.Scan(&t.ID, &t.ProjectID, &t.Kind, &t.Status, &t.FromAgentID, &t.FromAgentName,
 		&t.FromThreadID, &t.ToAgentID, &t.ToAgentName, &t.ToThreadID, &t.Direction, &t.PeerID,
 		&t.RemoteCardID, &t.ProtocolTaskID, &t.ProtocolContextID, &t.RemoteTaskID,
-		&t.RemoteContextID, &t.LastSyncedAt, &t.Artifacts, &t.CreatedAt, &t.UpdatedAt)
+		&t.RemoteContextID, &t.LastSyncedAt, &t.Artifacts, &t.CreatedAt, &t.UpdatedAt, &t.Intent, &t.ParentTaskID, &t.RootTaskID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -151,11 +140,21 @@ func listOpenOutboundTasks(db *sql.DB, projectID string, limit int) ([]*Task, er
 }
 
 func recordMessage(db *sql.DB, taskID, fromAgentID, toAgentID int64, body, statusAfter string) error {
-	_, err := db.Exec(`
+	_, err := insertMessage(db, taskID, fromAgentID, toAgentID, body, statusAfter)
+	return err
+}
+
+func insertMessage(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, taskID, fromAgentID, toAgentID int64, body, statusAfter string) (int64, error) {
+	res, err := db.Exec(`
 		INSERT INTO a2a_messages (task_id, from_agent_id, to_agent_id, body, status_after, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		taskID, fromAgentID, toAgentID, body, statusAfter, nowUTC())
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
 }
 
 // deliveriesInWindow counts messages from one agent to another within
@@ -283,7 +282,7 @@ func listTasks(db *sql.DB, projectID string, f taskFilter) ([]*Task, error) {
 		SELECT id, project_id, kind, status, from_agent_id, from_agent_name, from_thread_id,
 		       to_agent_id, to_agent_name, COALESCE(to_thread_id,''), direction, peer_id,
 		       remote_card_id, protocol_task_id, protocol_context_id, remote_task_id,
-		       remote_context_id, last_synced_at, artifacts_json, created_at, updated_at
+		       remote_context_id, last_synced_at, artifacts_json, created_at, updated_at, intent, parent_task_id, root_task_id
 		FROM a2a_tasks
 		WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY `+order+`
@@ -298,7 +297,7 @@ func listTasks(db *sql.DB, projectID string, f taskFilter) ([]*Task, error) {
 		if err := rows.Scan(&t.ID, &t.ProjectID, &t.Kind, &t.Status, &t.FromAgentID, &t.FromAgentName,
 			&t.FromThreadID, &t.ToAgentID, &t.ToAgentName, &t.ToThreadID, &t.Direction, &t.PeerID,
 			&t.RemoteCardID, &t.ProtocolTaskID, &t.ProtocolContextID, &t.RemoteTaskID,
-			&t.RemoteContextID, &t.LastSyncedAt, &t.Artifacts, &t.CreatedAt, &t.UpdatedAt); err != nil {
+			&t.RemoteContextID, &t.LastSyncedAt, &t.Artifacts, &t.CreatedAt, &t.UpdatedAt, &t.Intent, &t.ParentTaskID, &t.RootTaskID); err != nil {
 			return nil, err
 		}
 		out = append(out, &t)

@@ -318,6 +318,10 @@ func (a *App) handleAgentProtocol(w http.ResponseWriter, r *http.Request) {
 	case "tasks/get", "GetTask":
 		var params taskIDParams
 		_ = json.Unmarshal(request.Params, &params)
+		if !peerAllows(peer, "invoke", profile, agent) {
+			writeRPCError(w, request.ID, http.StatusForbidden, -32050, "peer may not inspect tasks for this agent")
+			return
+		}
 		task, getErr := getTaskByProtocolID(app.AppDB(), params.ID)
 		if getErr != nil || task == nil || task.PeerID != peer.ID || task.RemoteCardID != profile.CardID {
 			writeRPCError(w, request.ID, http.StatusNotFound, -32001, "task not found")
@@ -328,6 +332,10 @@ func (a *App) handleAgentProtocol(w http.ResponseWriter, r *http.Request) {
 	case "tasks/cancel", "CancelTask":
 		var params taskIDParams
 		_ = json.Unmarshal(request.Params, &params)
+		if !peerAllows(peer, "invoke", profile, agent) {
+			writeRPCError(w, request.ID, http.StatusForbidden, -32050, "peer may not cancel tasks for this agent")
+			return
+		}
 		task, getErr := getTaskByProtocolID(app.AppDB(), params.ID)
 		if getErr != nil || task == nil || task.PeerID != peer.ID || task.RemoteCardID != profile.CardID {
 			writeRPCError(w, request.ID, http.StatusNotFound, -32001, "task not found")
@@ -337,9 +345,16 @@ func (a *App) handleAgentProtocol(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, request.ID, http.StatusConflict, -32002, "task is not cancelable")
 			return
 		}
-		_ = setTaskStatus(app.AppDB(), task.ProjectID, task.ID, "canceled")
 		task.Status = "canceled"
-		_ = deliverToParticipant(app, task, task.ToAgentID, formatRemoteCancelEvent(task, peer.Name))
+		saved, err := saveReply(app.AppDB(), task, 0, task.ToAgentID, "Canceled by remote requester", formatRemoteCancelEvent(task, peer.Name), nil)
+		if err != nil {
+			writeRPCError(w, request.ID, http.StatusConflict, -32002, "could not cancel task")
+			return
+		}
+		if err := deliverPending(app, saved.deliveryID); err != nil {
+			app.Logger().Warn("remote cancellation queued for retry", "task", task.ID, "err", err)
+		}
+		saved.publish(app)
 		messages, _ := listMessages(app.AppDB(), task.ID)
 		writeRPC(w, request.ID, taskWire(task, messages))
 	default:
@@ -372,15 +387,13 @@ func (a *App) receiveRemoteMessage(app *sdk.AppCtx, peer *peerConfig, agent *sdk
 		if !openStatuses[task.Status] {
 			return a2aTaskWire{}, errors.New("task is terminal; start a new exchange")
 		}
-		if task.Status == "input_required" {
-			_ = setTaskStatus(app.AppDB(), task.ProjectID, task.ID, "working")
-			task.Status = "working"
-		}
 		remote := &callIdentity{AgentName: peer.Name, ProjectID: task.ProjectID}
 		if err := deliverToParticipant(app, task, task.ToAgentID, formatFollowUpEvent(task, remote, message)); err != nil {
+			return a2aTaskWire{}, errors.Join(err, recordDeliveryFailure(app, task, 0, task.ToAgentID, false))
+		}
+		if err := recordLeg(app, task, "follow_up", 0, task.ToAgentID, message); err != nil {
 			return a2aTaskWire{}, err
 		}
-		_ = recordMessage(app.AppDB(), task.ID, 0, task.ToAgentID, message, task.Status)
 		messages, _ := listMessages(app.AppDB(), task.ID)
 		return taskWire(task, messages), nil
 	}
@@ -409,11 +422,12 @@ func (a *App) receiveRemoteMessage(app *sdk.AppCtx, peer *peerConfig, agent *sdk
 		event = formatMessageEvent(task, message)
 	}
 	if err := deliver(app, agent.ID, event); err != nil {
-		_ = setTaskStatus(app.AppDB(), task.ProjectID, task.ID, "failed")
+		return a2aTaskWire{}, errors.Join(err, recordDeliveryFailure(app, task, 0, agent.ID, true))
+	}
+	if err := recordLeg(app, task, task.initialLeg(), 0, agent.ID, message); err != nil {
 		return a2aTaskWire{}, err
 	}
-	_ = recordMessage(app.AppDB(), task.ID, 0, agent.ID, message, status)
-	emitTask(app, "task.created", task)
+
 	messages, _ := listMessages(app.AppDB(), task.ID)
 	return taskWire(task, messages), nil
 }
@@ -517,10 +531,7 @@ func configDuration(app *sdk.AppCtx, key string, fallbackSeconds int) time.Durat
 	return time.Duration(configInt(app, key, fallbackSeconds)) * time.Second
 }
 
-func (a *App) startRemoteTask(ctx context.Context, app *sdk.AppCtx, from *callIdentity, remote *remoteAgent, message string, oneWay bool) (map[string]any, error) {
-	return a.startRemoteTaskInContext(ctx, app, from, remote, message, oneWay, "")
-}
-func (a *App) startRemoteTaskInContext(ctx context.Context, app *sdk.AppCtx, from *callIdentity, remote *remoteAgent, message string, oneWay bool, contextID string) (map[string]any, error) {
+func (a *App) startRemoteTask(ctx context.Context, app *sdk.AppCtx, from *callIdentity, remote *remoteAgent, message string, oneWay bool, contextID string, link askLink) (map[string]any, error) {
 	peer, err := findPeer(app, remote.PeerID)
 	if err != nil {
 		return nil, err
@@ -536,7 +547,7 @@ func (a *App) startRemoteTaskInContext(ctx context.Context, app *sdk.AppCtx, fro
 		kind = "message"
 	}
 	task, err := createTask(app.AppDB(), &Task{
-		ProjectID: from.ProjectID, Kind: kind, Status: status, Direction: "outbound",
+		ProjectID: from.ProjectID, Kind: kind, Status: status, Direction: "outbound", askLink: link,
 		FromAgentID: from.AgentID, FromAgentName: from.AgentName, FromThreadID: from.ThreadID,
 		ToAgentName: remote.Name, PeerID: peer.ID, RemoteCardID: remote.CardID,
 	})
@@ -549,10 +560,12 @@ func (a *App) startRemoteTaskInContext(ctx context.Context, app *sdk.AppCtx, fro
 	}
 	response, immediate, err := a.sendRemoteMessage(ctx, app, peer, remote.EndpointURL, request)
 	if err != nil {
-		_ = setTaskStatus(app.AppDB(), from.ProjectID, task.ID, "failed")
-		return nil, fmt.Errorf("remote agent %q could not be reached: %w", remote.Name, err)
+		return nil, errors.Join(fmt.Errorf("remote agent %q could not be reached: %w", remote.Name, err), recordDeliveryFailure(app, task, from.AgentID, 0, true))
 	}
-	if err := recordMessage(app.AppDB(), task.ID, from.AgentID, 0, message, status); err != nil {
+	if immediate == nil && response.ID == "" {
+		return nil, errors.Join(errors.New("remote agent returned no task id"), recordDeliveryFailure(app, task, from.AgentID, 0, true))
+	}
+	if err := recordLeg(app, task, task.initialLeg(), from.AgentID, 0, message); err != nil {
 		return nil, err
 	}
 	if immediate != nil {
@@ -564,20 +577,13 @@ func (a *App) startRemoteTaskInContext(ctx context.Context, app *sdk.AppCtx, fro
 			return nil, err
 		}
 		task.Status = "completed"
-		if _, err := saveReply(app.AppDB(), task, 0, from.AgentID, reply, "", nil); err != nil {
+		saved, err := saveReply(app.AppDB(), task, 0, from.AgentID, reply, "", nil)
+		if err != nil {
 			return nil, err
 		}
-		emitTask(app, "task.created", task)
-		emitTask(app, "task.updated", task)
-		return map[string]any{
-			"task_id": task.ID, "delivered": true, "status": "completed", "reply": reply,
-			"to":   map[string]any{"address": "a2a:" + remote.Ref, "name": remote.Name, "peer": peer.Name},
-			"note": "the public agent replied synchronously; the exchange is complete",
-		}, nil
-	}
-	if response.ID == "" {
-		_ = setTaskStatus(app.AppDB(), from.ProjectID, task.ID, "failed")
-		return nil, errors.New("remote agent returned no task id")
+
+		saved.publish(app)
+		return asyncAskResult(app, task, map[string]any{"address": "a2a:" + remote.Ref, "name": remote.Name, "peer": peer.Name}, reply), nil
 	}
 	if err := setRemoteTaskCorrelation(app.AppDB(), from.ProjectID, task.ID, response.ID, response.ContextID); err != nil {
 		return nil, err
@@ -587,20 +593,15 @@ func (a *App) startRemoteTaskInContext(ctx context.Context, app *sdk.AppCtx, fro
 			return nil, err
 		}
 	}
-	emitTask(app, "task.created", task)
-	note := "message accepted by remote agent; no reply is expected"
-	if !oneWay {
-		if openStatuses[task.Status] {
-			note = fmt.Sprintf("request accepted as task %d; further replies arrive asynchronously", task.ID)
-		} else {
-			note = "remote task finished; the result is recorded in the task ledger"
-		}
+
+	if oneWay {
+		return map[string]any{
+			"task_id": task.ID, "delivered": true, "status": task.Status,
+			"to":   map[string]any{"address": "a2a:" + remote.Ref, "name": remote.Name, "peer": peer.Name},
+			"note": "message accepted by remote agent; no reply is expected",
+		}, nil
 	}
-	return map[string]any{
-		"task_id": task.ID, "delivered": true, "status": task.Status,
-		"to":   map[string]any{"address": "a2a:" + remote.Ref, "name": remote.Name, "peer": peer.Name},
-		"note": note,
-	}, nil
+	return asyncAskResult(app, task, map[string]any{"address": "a2a:" + remote.Ref, "name": remote.Name, "peer": peer.Name}, ""), nil
 }
 
 func resolveRemoteAddress(app *sdk.AppCtx, raw string) (*remoteAgent, error) {
@@ -638,25 +639,26 @@ func (a *App) continueRemoteTask(ctx context.Context, app *sdk.AppCtx, task *Tas
 		if err := checkLimits(app, from, 0, true); err != nil {
 			return nil, err
 		}
-		return a.startRemoteTaskInContext(ctx, app, from, remote, message, false, task.RemoteContextID)
+		return a.startRemoteTask(ctx, app, from, remote, message, false, task.RemoteContextID, askLink{})
 	}
 	if err := checkLimits(app, &callIdentity{AgentID: task.FromAgentID, ProjectID: task.ProjectID}, 0, false); err != nil {
 		return nil, err
 	}
 	params := remoteMessageParams(peer, message, task.RemoteContextID, task.RemoteTaskID)
 	response, immediate, err := a.sendRemoteMessage(ctx, app, peer, remote.EndpointURL, params)
-	if err != nil {
-		return nil, err
+	if err == nil && immediate == nil && response.ID == "" {
+		err = errors.New("remote agent returned no task id")
 	}
-	if err := recordMessage(app.AppDB(), task.ID, task.FromAgentID, 0, message, task.Status); err != nil {
+	if err != nil {
+		return nil, errors.Join(err, recordDeliveryFailure(app, task, task.FromAgentID, 0, false))
+	}
+	if err := recordLeg(app, task, "follow_up", task.FromAgentID, 0, message); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"task_id": task.ID, "delivered": true, "note": "follow-up delivered to the remote A2A task"}
 	if immediate != nil {
 		response = a2aTaskWire{ID: task.RemoteTaskID, ContextID: immediate.ContextID, Status: a2aTaskStatus{State: "completed", Message: immediate}}
 		result["reply"] = extractA2AText(*immediate)
-	} else if response.ID == "" {
-		return nil, errors.New("remote agent returned no task id")
 	}
 	if response.ContextID == "" {
 		response.ContextID = task.RemoteContextID
@@ -673,7 +675,6 @@ func (a *App) continueRemoteTask(ctx context.Context, app *sdk.AppCtx, task *Tas
 		if err := setTaskSyncState(app.AppDB(), task.ProjectID, task.ID, task.Status); err != nil {
 			return nil, err
 		}
-		emitTask(app, "task.updated", task)
 	} else if err := applyRemoteResult(app, task, remote.Name, response); err != nil {
 		return nil, err
 	}
@@ -698,10 +699,12 @@ func (a *App) cancelRemoteTask(ctx context.Context, app *sdk.AppCtx, task *Task,
 	if err := a.callRemoteRPC(ctx, app, peer, remote.EndpointURL, "tasks/cancel", taskIDParams{ID: task.RemoteTaskID}, &response); err != nil {
 		return nil, err
 	}
-	_ = setTaskSyncState(app.AppDB(), task.ProjectID, task.ID, "canceled")
-	_ = recordMessage(app.AppDB(), task.ID, task.FromAgentID, 0, message, "canceled")
 	task.Status = "canceled"
-	emitTask(app, "task.updated", task)
+	saved, err := saveReply(app.AppDB(), task, task.FromAgentID, 0, message, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	saved.publish(app)
 	return map[string]any{"task_id": task.ID, "status": "canceled", "delivered": true}, nil
 }
 

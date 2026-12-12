@@ -153,6 +153,23 @@ func TestAskDeliversAndReplyRoutesToAskingThread(t *testing.T) {
 	res := resultMap(t)(app.toolAsk(callerCtx(41, "th-9"), ctx, map[string]any{
 		"to": "42", "message": "Summarize this week's leads.",
 	}))
+	if res["accepted"] != true || res["pending"] != true || res["started"] != true || res["reply_expected"] != true {
+		t.Fatalf("ask handoff result = %#v, want accepted pending reply_expected", res)
+	}
+	if res["next_action"] != "report_started_then_wait_for_events" {
+		t.Fatalf("ask next action = %#v", res["next_action"])
+	}
+	handoff, ok := res["handoff"].(map[string]any)
+	if !ok || handoff["state"] != "started" || !strings.Contains(fmt.Sprint(handoff["instruction"]), "requester") {
+		t.Fatalf("ask handoff guidance = %#v", res["handoff"])
+	}
+	if res["status"] != "submitted" || res["delivery_status"] != "delivered" {
+		t.Fatalf("ask handoff state = %#v", res)
+	}
+	updates, ok := res["updates"].(map[string]any)
+	if !ok || updates["id_field"] != "task_id" {
+		t.Fatalf("ask update correlation = %#v", res["updates"])
+	}
 	taskID := res["task_id"].(int64)
 	ev := platform.lastEvent(t)
 	if ev.AgentID != 42 {
@@ -194,6 +211,48 @@ func TestAskDeliversAndReplyRoutesToAskingThread(t *testing.T) {
 	task, _ = getTask(ctx.AppDB(), testProject, taskID)
 	if task.Status != "completed" {
 		t.Fatalf("task status = %s, want completed", task.Status)
+	}
+}
+
+func TestAsyncAskResultCompletedIsNormalGenericResult(t *testing.T) {
+	result := asyncAskResult(nil, &Task{ID: 12, Kind: "ask", Status: "completed"}, map[string]any{"id": int64(42)}, "done")
+	if result["accepted"] != true || result["pending"] != false || result["started"] != false || result["reply_expected"] != false {
+		t.Fatalf("completed result = %#v", result)
+	}
+	if result["reply"] != "done" || result["delivery_status"] != "delivered" {
+		t.Fatalf("completed result fields = %#v", result)
+	}
+	if strings.Contains(strings.ToLower(fmt.Sprint(result)), "conversation") {
+		t.Fatalf("completed result contains conversation-specific wording: %#v", result)
+	}
+}
+
+func TestAskContractExplainsRecipientDispatch(t *testing.T) {
+	app := &App{}
+	var ask, reply string
+	for _, tool := range app.MCPTools() {
+		switch tool.Name {
+		case "agent_ask":
+			ask = tool.Description
+		case "agent_reply":
+			reply = tool.Description
+		}
+	}
+	for _, want := range []string{"normal result immediately", "accepted=true", "reply_expected", "started", "pending=true", "report that handoff", "do not poll", "recipient's main thread owns dispatch", "focused worker", "arbitrary idle"} {
+		if !strings.Contains(ask, want) {
+			t.Fatalf("agent_ask description missing %q: %s", want, ask)
+		}
+	}
+	for _, want := range []string{"claim responder-thread ownership", "same task"} {
+		if !strings.Contains(reply, want) {
+			t.Fatalf("agent_reply description missing %q: %s", want, reply)
+		}
+	}
+	event := formatAskEvent(&Task{ID: 7, FromAgentID: 41, FromAgentName: "Requester"}, "Do the bounded check")
+	for _, want := range []string{"recipient's main dispatcher", "spawn one focused worker", "arbitrary idle", "agent_reply(task_id=\"7\", status=\"working\"", "same task"} {
+		if !strings.Contains(event, want) {
+			t.Fatalf("A2A request event missing %q: %s", want, event)
+		}
 	}
 }
 
@@ -434,6 +493,29 @@ func TestManifestMatchesYAML(t *testing.T) {
 	embeddedPerms := fmt.Sprint(embeddedM.Requires.Permissions)
 	if filePerms != embeddedPerms {
 		t.Fatalf("permission drift: apteva.yaml %s vs embedded %s", filePerms, embeddedPerms)
+	}
+}
+
+func TestAgentAskDeclaresAsyncTaskNotifications(t *testing.T) {
+	manifest := (&App{}).Manifest()
+	var ask *sdk.MCPToolSpec
+	for i := range manifest.Provides.MCPTools {
+		if manifest.Provides.MCPTools[i].Name == "agent_ask" {
+			ask = &manifest.Provides.MCPTools[i]
+			break
+		}
+	}
+	if ask == nil || ask.AsyncResult == nil || ask.AsyncResult.Notify == nil {
+		t.Fatal("agent_ask is missing async result metadata")
+	}
+	if ask.AsyncResult.IDField != "task_id" {
+		t.Fatalf("async id field = %q, want task_id", ask.AsyncResult.IDField)
+	}
+	if ask.AsyncResult.Notify.Mode != "stream" {
+		t.Fatalf("async mode = %q, want stream", ask.AsyncResult.Notify.Mode)
+	}
+	if len(ask.AsyncResult.Notify.Events) == 0 {
+		t.Fatalf("async result metadata has no event topics: %#v", ask.AsyncResult.Notify)
 	}
 }
 

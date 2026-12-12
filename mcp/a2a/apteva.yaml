@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: a2a
 display_name: Agent to Agent
-version: 0.6.2
+version: 0.7.0
 description: |
   Agent-to-agent communication within and between Apteva installations.
   Automatically generates Agent Cards for attached local agents, discovers
@@ -25,10 +25,12 @@ requires:
     - platform.threads.write
 
 provides:
+  activity_view: activity
   http_routes:
     - { prefix: /tasks }
     - { prefix: /overview }
     - { prefix: /network }
+    - { prefix: /access }
     - { prefix: /connections }
     - { prefix: /directory, no_auth: true }
     - { prefix: /agent-cards, no_auth: true }
@@ -37,15 +39,52 @@ provides:
     - { name: agents_discover, description: "Discover local, connected, or directly supplied public Agent Card agents; every returned address can be messaged immediately." }
     - { name: agent_get,      description: "Optionally inspect the full Agent Card for an address returned by agents_discover." }
     - { name: agent_send,  description: "Send a one-way message to another agent, or add a message to an existing task." }
-    - { name: agent_ask,   description: "Ask another agent to do something; the reply arrives later as an [a2a] event." }
-    - { name: agent_reply, description: "Reply to a task another agent sent you: completed, input_required, failed, or working." }
+    - name: agent_ask
+      description: "Ask another agent to do something. Returns a normal result immediately with accepted=true, task_id, status, pending, started, and reply_expected. When pending=true, the task has started: immediately report that handoff and task_id to the requester, then wait for correlated progress or terminal task events; do not poll. accepted/delivered means the request was handed off, not that the work is complete. The recipient main thread owns dispatch: it handles small requests directly or assigns larger work to a suitable focused worker, never an arbitrary idle thread. Use intent=delegation to assign work to another agent and parent_task_id to link an incoming ask."
+      async_result:
+        id_field: task_id
+        notify:
+          target: caller
+          mode: stream
+          events: [task.updated, task.completed, task.failed, task.canceled]
+          terminal_events: [task.completed, task.failed, task.canceled]
+          match: { task_id: "$result.task_id", notification: requester }
+          expires_after: 24h
+    - { name: agent_reply, description: "Reply to a task another agent sent you: completed, input_required, failed, or working. A delegated worker must first claim the original task with working, then report the terminal result on that same task." }
     - { name: agent_tasks, description: "List your agent-to-agent tasks (sent and received)." }
     - { name: node_info,   description: "Read this installation's A2A node identity.", exposure: app_only }
     - { name: peer_upsert, description: "Create or reconcile an app-managed A2A peer.", exposure: app_only }
     - { name: peer_remove, description: "Remove an A2A peer managed by the calling app.", exposure: app_only }
   publishes:
-    - { name: task.created, description: "An agent-to-agent task was created." }
-    - { name: task.updated, description: "An agent-to-agent task changed status." }
+    - name: task.created
+      description: An agent-to-agent task was created.
+      activity:
+        contract: collaboration
+        version: 1
+        when: {local: "true"}
+        action_field: leg
+        actions: {message: sent, ask: sent, delegation: handoff}
+        fields:
+          sender_agent_id: message_from
+          recipient_agent_id: message_to
+          correlation_id: task_id
+          trace_id: root_task_id
+    - name: task.updated
+      description: An agent-to-agent task progressed or a message was exchanged.
+      activity:
+        contract: collaboration
+        version: 1
+        when: {local: "true"}
+        action_field: leg
+        actions: {reply: replied, follow_up: sent, cancellation: sent, delivery_failed: failed}
+        fields:
+          sender_agent_id: message_from
+          recipient_agent_id: message_to
+          correlation_id: task_id
+          trace_id: root_task_id
+    - { name: task.completed, description: "An agent-to-agent task completed." }
+    - { name: task.failed, description: "An agent-to-agent task failed." }
+    - { name: task.canceled, description: "An agent-to-agent task was canceled." }
   workers:
     - { name: remote-task-sync, schedule: "@every 5s" }
   ui_panels:
@@ -53,10 +92,21 @@ provides:
       label: Agent to Agent
       icon: arrow-left-right
       entry: /ui/A2APanel.mjs
+  skills:
+    - name: using-a2a
+      command: /a2a
+      body_file: skills/using-a2a.md
+      description: |
+        Dispatch incoming A2A work from the recipient's main thread: handle
+        small requests directly, or assign larger work to a suitable focused
+        worker and report through the original task.
+      metadata:
+        category: collaboration
+        icon: arrow-left-right
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: a2a/v0.6.2, entry: mcp/a2a }
+  source: { repo: github.com/apteva/apps, ref: a2a/v0.7.0, entry: mcp/a2a }
   port: 8080
   health_check: /health
 
@@ -107,6 +157,12 @@ config_schema:
     label: Maximum open tasks per agent pair
     type: text
     default: "25"
+    required: false
+  - name: task_timeout_seconds
+    label: Unanswered task timeout seconds
+    type: text
+    default: "600"
+    description: Local asks are failed after this period without a reply or progress update. Set a larger value for long-running work.
     required: false
 
 upgrade_policy: auto-patch
