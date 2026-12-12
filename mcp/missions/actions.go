@@ -61,6 +61,10 @@ func (a *App) start(app *sdk.AppCtx, in CreateInput) (*Mission, bool, error) {
 	known := map[int64]bool{in.CreatedByAgent: in.CreatedByAgent > 0}
 	for _, agent := range agents {
 		known[agent.ID] = true
+		// Helpers may lead their own missions but are not project activity agents.
+		if agent.ID == in.LeadAgentID && agent.ProjectID == in.ProjectID {
+			in.activityLead = agent.ID
+		}
 	}
 	if in.JudgeAgentID <= 0 {
 		in.JudgeAgentID = in.LeadAgentID

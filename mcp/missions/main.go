@@ -16,13 +16,14 @@ var manifestYAML []byte
 //go:embed skills/running-a-mission.md
 var missionSkillBody string
 
-const appVersion = "0.2.1"
+const appVersion = "0.3.0"
 
 type App struct {
 	ctx   *sdk.AppCtx
 	store *store
 	// watching serialises usage passes, so no model call is counted twice.
-	watching sync.Mutex
+	watching   sync.Mutex
+	stopEvents func()
 }
 
 func main() { sdk.Run(&App{}) }
@@ -47,11 +48,17 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	}
 	a.ctx = ctx
 	a.store = &store{db: ctx.AppDB()}
+	a.stopEvents = a.store.startPublisher(ctx)
 	ctx.Logger().Info("missions mounted", "version", appVersion)
 	return nil
 }
 
-func (a *App) OnUnmount(*sdk.AppCtx) error { return nil }
+func (a *App) OnUnmount(*sdk.AppCtx) error {
+	if a.stopEvents != nil {
+		a.stopEvents()
+	}
+	return nil
+}
 
 func (a *App) HTTPRoutes() []sdk.Route {
 	return []sdk.Route{
