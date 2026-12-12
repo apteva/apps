@@ -96,7 +96,6 @@ type Event struct {
 	Body      string  `json:"body,omitempty"`
 	Percent   int     `json:"percent"`
 	SpentUSD  float64 `json:"spent_usd"`
-	Open      bool    `json:"open,omitempty"`
 	CreatedAt string  `json:"created_at"`
 }
 
@@ -437,7 +436,7 @@ func (s *store) Events(id int64, limit int) ([]Event, error) {
 	if limit <= 0 {
 		limit = maxEventsInGet
 	}
-	rows, err := s.db.Query(`SELECT id,kind,agent_id,body,percent,spent_usd,open,created_at FROM mission_events WHERE mission_id=? AND (open=1 OR id IN (SELECT id FROM mission_events WHERE mission_id=? ORDER BY id DESC LIMIT ?)) ORDER BY id DESC`, id, id, limit)
+	rows, err := s.db.Query(`SELECT id,kind,agent_id,body,percent,spent_usd,created_at FROM mission_events WHERE mission_id=? ORDER BY id DESC LIMIT ?`, id, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -445,11 +444,9 @@ func (s *store) Events(id int64, limit int) ([]Event, error) {
 	events := []Event{}
 	for rows.Next() {
 		var e Event
-		var open int
-		if err := rows.Scan(&e.ID, &e.Kind, &e.AgentID, &e.Body, &e.Percent, &e.SpentUSD, &open, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.Kind, &e.AgentID, &e.Body, &e.Percent, &e.SpentUSD, &e.CreatedAt); err != nil {
 			return nil, err
 		}
-		e.Open = open == 1
 		events = append(events, e)
 	}
 	return events, rows.Err()
@@ -457,61 +454,18 @@ func (s *store) Events(id int64, limit int) ([]Event, error) {
 
 // AddEvent records one line of the mission's history with the percent and
 // spend at that moment, so progress against spend can be drawn over time.
-func (s *store) AddEvent(m *Mission, kind string, agentID int64, body string, open bool) error {
+func (s *store) AddEvent(m *Mission, kind string, agentID int64, body string) error {
 	percent, err := s.percent(m.ID)
 	if err != nil {
 		return err
 	}
-	flag := 0
-	if open {
-		flag = 1
-	}
 	now := nowUTC()
-	if _, err := s.db.Exec(`INSERT INTO mission_events (mission_id,kind,agent_id,body,percent,spent_usd,open,created_at) VALUES (?,?,?,?,?,?,?,?)`,
-		m.ID, kind, agentID, strings.TrimSpace(body), percent, m.SpentUSD, flag, now); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO mission_events (mission_id,kind,agent_id,body,percent,spent_usd,created_at) VALUES (?,?,?,?,?,?,?)`,
+		m.ID, kind, agentID, strings.TrimSpace(body), percent, m.SpentUSD, now); err != nil {
 		return err
 	}
 	_, err = s.db.Exec(`UPDATE missions SET updated_at=? WHERE id=?`, now, m.ID)
 	return err
-}
-
-// Only the dashboard's combined answer can address all displayed questions.
-func (s *store) recordAnswer(m *Mission, questionID, actor int64, answer string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE mission_events SET open=0 WHERE mission_id=? AND kind='question' AND open=1 AND (?=0 OR id=?)`, m.ID, questionID, questionID)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return errors.New("question is not open on this mission")
-	}
-	now := nowUTC()
-	if _, err = tx.Exec(`INSERT INTO mission_events (mission_id,kind,agent_id,body,percent,spent_usd,open,created_at) VALUES (?,'answer',?,?,?,?,0,?)`, m.ID, actor, answer, m.Percent, m.SpentUSD, now); err != nil {
-		return err
-	}
-	if _, err = tx.Exec("UPDATE missions SET updated_at=? WHERE id=?", now, m.ID); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func (s *store) CloseQuestions(id int64) error {
-	_, err := s.db.Exec(`UPDATE mission_events SET open=0 WHERE mission_id=? AND open=1`, id)
-	return err
-}
-
-func (s *store) OpenQuestions(id int64) (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM mission_events WHERE mission_id=? AND open=1`, id).Scan(&n)
-	return n, err
 }
 
 func (s *store) AddEvidence(missionID, checkID, agentID int64, body string) error {

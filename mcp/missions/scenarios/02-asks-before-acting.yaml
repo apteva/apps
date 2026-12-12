@@ -6,6 +6,8 @@ setup:
   app:
     path: .
     spawnable: true
+  apps:
+    - path: ../conversations
   # The first agent leads, the second judges.
   agents: 2
   driver: [go, -C, .., test, -tags=scenario, -run, '^TestScenario_AsksBeforeActing$', -v, -count=1, -timeout=20m, .]
@@ -16,5 +18,5 @@ directive: |
 budget:
   total_tokens: 3000000
 trajectory_assert:
-  - tool_called_with: {tool: mission_report, args: {kind: question}, success: true}
+  - tool_called_with: {tool: conversations_request_approval, success: true}
   - tool_called_with: {tool: mission_finish, success: true}

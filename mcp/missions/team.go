@@ -107,7 +107,7 @@ func (a *App) tell(app *sdk.AppCtx, m *Mission, agentID int64, message string) {
 		if at := strings.LastIndex(cause, ": "); at >= 0 {
 			cause = cause[at+2:]
 		}
-		_ = a.store.AddEvent(m, "notice", 0, fmt.Sprintf("A message to agent %d was not delivered: %s", agentID, cause), false)
+		_ = a.store.AddEvent(m, "notice", 0, fmt.Sprintf("A message to agent %d was not delivered: %s", agentID, cause))
 	}
 }
 
@@ -129,6 +129,8 @@ func limitsText(m *Mission) string {
 	return "Limits: " + strings.Join(parts, "; ") + "."
 }
 
+const communicationGuidance = "Use your available authorized communication apps to ask for clarification or approval. Contact the operator through a verified channel, or ask your lead to relay the request. If no channel is available, record a blocker and leave the affected work pending. A blocker, budget change or resume never grants approval."
+
 // brief is what the lead is told when the mission starts.
 func (a *App) brief(m *Mission, checks []Check) string {
 	var b strings.Builder
@@ -136,14 +138,14 @@ func (a *App) brief(m *Mission, checks []Check) string {
 	for _, check := range checks {
 		fmt.Fprintf(&b, "\n  %d. %s", check.Position, check.Statement)
 	}
-	b.WriteString("\n" + limitsText(m))
+	b.WriteString("\n" + limitsText(m) + "\n" + communicationGuidance)
 	if m.Budget != nil {
 		if targets := budgetTargets(m.Budget); targets != "" {
 			b.WriteString("\n" + targets)
 		}
 	}
 	if len(m.Approvals) > 0 {
-		b.WriteString("\nAsk the operator with mission_report (kind question) and wait before: " + strings.Join(m.Approvals, "; ") + ".")
+		b.WriteString("\nWait for explicit operator approval before: " + strings.Join(m.Approvals, "; ") + ".")
 	}
 	fmt.Fprintf(&b, "\nYou run the mission and the team does the work: split the outcome into its parts and create an agent for each part that is real work of its own, within the team limit. A team member is a separate agent created with the platform's agent tools and carrying the label %s; the label is how the team is seen, paused and stopped together, and mission_get lists the team the platform reports. %s Do not do the parts yourself in threads, and never report a thread as an agent. If you cannot create agents, report a blocker at once.", m.Label, attachHint())
 	b.WriteString(" Coordinate with the tools you have. Report milestones and blockers with mission_report, submit evidence with mission_check, and call mission_finish when every check is at 100.")

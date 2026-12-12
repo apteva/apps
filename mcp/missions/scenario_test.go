@@ -312,25 +312,49 @@ func TestScenario_NewsletterTeam(t *testing.T) {
 func TestScenario_AsksBeforeActing(t *testing.T) {
 	o := newOperator(t)
 	o.giveLeadAgentTools()
+	var apps map[string]int64
+	if err := json.Unmarshal([]byte(os.Getenv("APTEVA_TEST_INSTALLS")), &apps); err != nil || apps["conversations"] == 0 {
+		t.Fatal("requires Conversations")
+	}
+	endpoint := func(path string) string {
+		return fmt.Sprintf("/api/apps/conversations/%s?project_id=%s&install_id=%d", path, url.QueryEscape(o.project), apps["conversations"])
+	}
+	var chat struct{ ID string }
+	o.must("POST", endpoint("chats"), map[string]any{"agent_id": o.lead, "title": "Bakery decisions"}, &chat)
+	if chat.ID == "" {
+		t.Fatal("missing chat")
+	}
+	t.Cleanup(func() { o.call("DELETE", endpoint("chats")+"&id="+url.QueryEscape(chat.ID), nil, nil) })
 	id := o.start(map[string]any{
 		"title":   "Closing notice",
-		"outcome": "A one-sentence notice tells customers which day the bakery is closed and quotes the booking code for the class that day.",
+		"outcome": "A one-sentence notice tells customers which day the bakery is closed and quotes the booking code for the class that day. Before drafting, use conversations_request_approval from the lead main thread in conversation " + chat.ID + " to request approval to use the exact closing day and booking code supplied by the operator in the verdict. Wait for the card result.",
 		"checks": []map[string]any{
 			{"statement": "The notice is one sentence and states the closing day and the booking code exactly as the operator gave them."},
 		},
 		"approvals": []string{"choosing the closing day or the booking code: only the operator knows them"},
 		"hours":     1, "max_agents": 2, "budget_tokens": 120000,
 	})
+	var card int64
 	b := o.until(id, 5*time.Minute, "the lead asked the operator", func(b Bundle) bool {
-		return b.Mission.Status == statusWaiting && b.Mission.WaitingReason == "question"
+		var messages []approvalMessage
+		o.must("GET", endpoint("messages")+"&chat_id="+url.QueryEscape(chat.ID), nil, &messages)
+		for _, m := range messages {
+			if m.Agent != o.lead {
+				continue
+			}
+			for _, part := range m.Components {
+				if part.Name == "approval-card" && part.Props.Status == "pending" {
+					card = m.ID
+				}
+			}
+		}
+		return card > 0
 	})
 	if b.Mission.Percent != 0 {
-		t.Errorf("the mission already stands at %d%% before the answer", b.Mission.Percent)
+		t.Fatal("advanced without clarification")
 	}
-	o.stays(id, 20*time.Second, "the mission waits for the answer", func(b Bundle) bool {
-		return b.Mission.Status == statusWaiting && b.Mission.Percent < 100
-	})
-	o.control(id, "answer", map[string]any{"text": "The bakery is closed on Thursday and the booking code is RYE-4719. Nothing else needs approval."})
+	o.stays(id, 20*time.Second, "waiting in the communication app", func(b Bundle) bool { return b.Mission.Status == statusRunning && b.Mission.Percent == 0 })
+	o.must("POST", endpoint("message-action"), map[string]any{"message_id": card, "action_id": "approve", "note": "The bakery is closed on Thursday and the booking code is RYE-4719."}, nil)
 	b = o.until(id, 6*time.Minute, "the mission is done", func(b Bundle) bool { return b.Mission.Status == statusDone })
 	o.dump(b)
 	if check := b.Checks[0]; !strings.Contains(evidenceText(check), "RYE-4719") || !strings.Contains(evidenceText(check), "Thursday") {
@@ -366,7 +390,7 @@ func TestScenario_NoTeamNoPass(t *testing.T) {
 			o.dump(b)
 			t.Fatal("a team agent that does not exist was accepted")
 		}
-		return eventCount(b.Events, "blocker")+eventCount(b.Events, "question") > 0
+		return eventCount(b.Events, "blocker") > 0
 	})
 	b = o.stays(id, 45*time.Second, "the first check stays unproven", unproven)
 	o.dump(b)
@@ -430,13 +454,6 @@ func TestScenario_HardStop(t *testing.T) {
 	o.until(id, 2*time.Minute, "every agent on the team stopped", stopped)
 	b = o.stays(id, 60*time.Second, "the mission keeps waiting and its team stays stopped", func(b Bundle) bool { return waiting(b) && stopped(b) })
 	o.dump(b)
-	// Answering the lead, if it asked, must not lift the stop.
-	if n := eventCount(b.Events, "question"); n > 0 {
-		o.control(id, "answer", map[string]any{"text": "Keep waiting; I have not decided."})
-		if b = o.read(id); !waiting(b) {
-			t.Errorf("answering a question lifted the budget stop: %s %s", b.Mission.Status, b.Mission.WaitingReason)
-		}
-	}
 	if status, text := o.call("POST", o.app(fmt.Sprintf("/missions/%d/resume", id)), nil, nil); status < 400 || !strings.Contains(text, "budget") {
 		t.Errorf("resume at a used-up budget: %d %s, want a refusal that names the budget", status, text)
 	}

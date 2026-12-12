@@ -382,24 +382,27 @@ func TestFinishNeedsEveryCheckAtOneHundred(t *testing.T) {
 	}
 }
 
-func TestQuestionWaitsForTheOperator(t *testing.T) {
+func TestClarificationUsesAvailableApps(t *testing.T) {
 	f := newFixture(t)
-	id := f.startMission(nil)
-	f.must(lead, "mission_report", map[string]any{"mission_id": id, "kind": "question", "text": "May I email the customer list?"})
-	if m := f.mission(id); m.Status != statusWaiting || m.WaitingReason != "question" {
-		t.Fatalf("mission = %+v", m)
+	id := f.startMission(map[string]any{"approvals": []any{"file changes"}})
+	if f.p.sentTo(lead, "authorized communication apps") != 1 || f.p.sentTo(lead, "file changes") != 1 {
+		t.Fatal("missing communication and approval instructions")
 	}
-	if err := f.app.control(f.ctx, f.mission(id), "resume", controlBody{}); err == nil {
-		t.Fatal("resumed with an open question")
+	before := len(f.p.sent)
+	args := map[string]any{"mission_id": id, "kind": "question", "text": "May I move the file?"}
+	if _, err := f.call(lead, "mission_report", args); err == nil {
+		t.Fatal("accepted retired question kind")
 	}
-	if err := f.app.control(f.ctx, f.mission(id), "answer", controlBody{Text: "Yes, once."}); err != nil {
-		t.Fatal(err)
+	if code, _ := f.http(http.MethodPost, "/missions/"+itoa(id)+"/answer", map[string]string{"text": "yes"}); code < 400 {
+		t.Fatal("answer action still available")
 	}
-	if m := f.mission(id); m.Status != statusRunning {
-		t.Fatalf("status after the answer = %s", m.Status)
+	args["kind"] = "blocker"
+	result := f.must(lead, "mission_report", args)
+	if result["next"] != communicationGuidance || len(f.p.sent) != before || f.mission(id).Status != statusRunning {
+		t.Fatal("a blocker should only record history and provide guidance")
 	}
-	if f.p.sentTo(lead, "the operator answered: Yes, once.") != 1 {
-		t.Fatalf("answer not delivered: %+v", f.p.sent)
+	if latest := f.review(id).Events[0]; latest.Kind != "blocker" {
+		t.Fatal("missing blocker in history")
 	}
 	// With one open mission the lead does not need to pass its id.
 	if _, err := f.call(lead, "mission_get", nil); err != nil {
@@ -821,7 +824,7 @@ func TestHardStopIgnoresMessagesAlreadySent(t *testing.T) {
 // A lead once finished a mission that was held at its hard stop.
 func TestAHeldMissionCannotBeFinished(t *testing.T) {
 	for _, held := range []struct{ status, reason string }{
-		{statusPaused, ""}, {statusWaiting, "question"}, {statusWaiting, "budget"}, {statusWaiting, "deadline"},
+		{statusPaused, ""}, {statusWaiting, "operator"}, {statusWaiting, "budget"}, {statusWaiting, "deadline"},
 	} {
 		f := newFixture(t)
 		id := f.startMission(nil)
@@ -921,5 +924,56 @@ func TestAToolCallBringsUsageUpToDate(t *testing.T) {
 	out = f.must(lead, "mission_get", map[string]any{"mission_id": id})
 	if used := out["budget"].(map[string]any)["tokens_used"]; used != float64(600) {
 		t.Fatalf("tokens after a second call = %v", used)
+	}
+}
+
+func TestRetireLegacyQuestions(t *testing.T) {
+	migration, err := os.ReadFile("migrations/008_retire_questions.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []string{"budget", "question"} {
+		t.Run(reason, func(t *testing.T) {
+			f := newFixture(t)
+			id := f.startMission(map[string]any{"approvals": []any{"file changes"}})
+			before := len(f.p.sent)
+			db := f.app.store.db
+			if _, err := db.Exec("UPDATE missions SET status='waiting',waiting_reason=?,deadline_at='2025-01-01T00:00:00Z' WHERE id=?", reason, id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("INSERT INTO mission_events (mission_id,kind,body,open,created_at) VALUES (?,'question','Original request',1,'2024-12-31T23:59:00Z')", id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(string(migration)); err != nil {
+				t.Fatal(err)
+			}
+			b := f.review(id)
+			expected := reason
+			if reason == "question" {
+				expected = "operator"
+			}
+			var pending int
+			if err := db.QueryRow("SELECT SUM(open) FROM mission_events WHERE mission_id=?", id).Scan(&pending); err != nil {
+				t.Fatal(err)
+			}
+			if pending != 0 || b.Mission.Status != statusWaiting || b.Mission.WaitingReason != expected || b.Events[0].Body != "Original request" || len(f.p.sent) != before {
+				t.Fatal("migration changed history, woke team or kept a pending question")
+			}
+			c := controlCaller()
+			if _, err := f.chat(c, "mission_resume", id, b.ControlRevision, nil); err == nil || !strings.Contains(err.Error(), "deadline") {
+				t.Fatal("deadline should still apply", err)
+			}
+			receipt, err := f.chat(c, "mission_set_limits", id, b.ControlRevision, map[string]any{"add_hours": 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := f.chat(c, "mission_resume", id, receipt["control_revision"].(int64), nil)
+			if err != nil || result["status"] != statusRunning || len(f.p.sent) != before+1 {
+				t.Fatal(result, err)
+			}
+			if !reflect.DeepEqual(f.mission(id).Approvals, []string{"file changes"}) || f.p.sentTo(lead, "resume never grants approval") != 2 {
+				t.Fatal("approval instructions missing")
+			}
+		})
 	}
 }

@@ -50,7 +50,7 @@ func TestBudgetFreeDraftLaunchAndLateUsage(t *testing.T) {
 	pass(2*time.Minute, 206836)
 }
 
-func TestRemoveLimitWhileWaitingForBudgetAndAnswer(t *testing.T) {
+func TestRemoveLimitWhileWaitingForBudget(t *testing.T) {
 	f := newFixture(t)
 	id := f.startMission(map[string]any{"budget_tokens": 50000, "hard_stop": true})
 	start := time.Now().UTC()
@@ -58,19 +58,10 @@ func TestRemoveLimitWhileWaitingForBudgetAndAnswer(t *testing.T) {
 	if err := f.app.watchOne(context.Background(), f.ctx, f.mission(id), start.Add(18*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.app.report(f.ctx, f.mission(id), lead, "question", "Change the limit?"); err != nil {
-		t.Fatal(err)
-	}
 	before := len(f.p.sent)
 	control := func(action string, body controlBody) error { return f.app.control(f.ctx, f.mission(id), action, body) }
 	zero := int64(0)
 	if err := control("limits", controlBody{BudgetTokens: &zero}); err != nil {
-		t.Fatal(err)
-	}
-	if err := control("resume", controlBody{}); err == nil {
-		t.Fatal("resumed with unanswered question")
-	}
-	if err := control("answer", controlBody{Text: "Track usage only"}); err != nil {
 		t.Fatal(err)
 	}
 	m := f.mission(id)

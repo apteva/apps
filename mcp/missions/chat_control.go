@@ -39,7 +39,7 @@ func (a *App) controlTools() []sdk.Tool {
 			"add_hours":     map[string]any{"type": "number", "exclusiveMinimum": 0, "maximum": 8760, "description": "Extend the current deadline, or from now if expired."},
 			"max_agents":    map[string]any{"type": "integer", "minimum": 1, "description": "Maximum number of specialists, excluding lead and judge."},
 		}),
-		makeTool("mission_resume", "resume", "Resume an existing paused or waiting mission. If questions are open, ask the operator to answer them in Missions first. Never start a replacement mission.", nil),
+		makeTool("mission_resume", "resume", "Resume an existing paused or waiting mission. Resuming does not approve any gated action. Never start a replacement mission.", nil),
 	}
 }
 
@@ -102,11 +102,7 @@ func (a *App) chatControl(ctx context.Context, app *sdk.AppCtx, name, action str
 	if err != nil {
 		return nil, err
 	}
-	questions, err := a.store.OpenQuestions(m.ID)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"mission_id": m.ID, "action": action, "status": fresh.Status, "waiting_reason": fresh.WaitingReason, "open_questions": questions, "control_revision": revision, "budget": fresh.Budget, "deadline_at": fresh.DeadlineAt, "max_agents": fresh.MaxAgents}, nil
+	return map[string]any{"mission_id": m.ID, "action": action, "status": fresh.Status, "waiting_reason": fresh.WaitingReason, "control_revision": revision, "budget": fresh.Budget, "deadline_at": fresh.DeadlineAt, "max_agents": fresh.MaxAgents}, nil
 }
 
 // Event IDs order changes even when multiple actions share a timestamp.
