@@ -26,7 +26,7 @@ func (a *App) tools() []sdk.Tool {
 	tools := []sdk.Tool{
 		{
 			Name:        "mission_start",
-			Description: "Start a mission once the operator has agreed an outcome, the checks that say when it is done, and the limits. The lead builds and runs the team; the judge decides how far each check is met. The lead defaults to you and the judge defaults to the lead. Reuse a stable idempotency_key on retries.",
+			Description: "Create a new running mission for explicit direct automation only. Existing drafts require operator launch in Missions. Start once the operator has agreed an outcome, the checks that say when it is done, and the limits. The lead builds and runs the team; the judge decides how far each check is met. The lead defaults to you and the judge defaults to the lead. Reuse a stable idempotency_key on retries.",
 			InputSchema: object([]string{"outcome", "checks"}, map[string]any{
 				"outcome": map[string]any{"type": "string", "description": "What should be true at the end, in the operator's words."},
 				"title":   map[string]any{"type": "string", "description": "Short name shown in lists."},
@@ -86,16 +86,20 @@ func (a *App) tools() []sdk.Tool {
 	}
 	preview := tools[0]
 	preview.Name = "mission_preview"
-	preview.Description = "Save or revise your proposed team mission for review. Supply outcome, checks, explicit lead and different reviewer, max_agents, hours and a token or USD budget. No work starts. Ask the operator to review and launch from Mission progress."
+	preview.Description = "Save a draft mission. Omit mission_id and draft_revision for a new plan. To replace your draft, use mission_get then pass its mission_id and draft_revision with the full revised plan. Supply outcome, checks, max_agents, hours and a token or USD budget. Works in empty projects. Omit lead_agent_id to propose a new Manager. Omit judge_agent_id for lead review. No agents or work start until operator approval in Missions."
 	preview.HandlerCtx = a.toolPreview
 	preview.Meta = nil
 	preview.InputSchema = maps.Clone(tools[0].InputSchema)
-	preview.InputSchema["required"] = []string{"outcome", "checks", "lead_agent_id", "judge_agent_id", "hours", "max_agents"}
+	preview.InputSchema["required"] = []string{"outcome", "checks", "hours", "max_agents"}
 	preview.InputSchema["anyOf"] = []any{map[string]any{"required": []string{"budget_tokens"}}, map[string]any{"required": []string{"budget_usd"}}}
 	props := maps.Clone(preview.InputSchema["properties"].(map[string]any))
 	delete(props, "idempotency_key")
+	props["mission_id"] = map[string]any{"type": "integer", "minimum": 1, "description": "Only for revising your existing draft."}
+	props["draft_revision"] = map[string]any{"type": "string", "description": "Current draft_revision from mission_get. Required with mission_id."}
 	props["hours"] = map[string]any{"type": "number", "exclusiveMinimum": 0, "maximum": 8760}
-	props["max_agents"] = map[string]any{"type": "integer", "minimum": 2}
+	props["max_agents"] = map[string]any{"type": "integer", "minimum": 1, "description": "Maximum new specialists, excluding the lead and reviewer. Use 1 for a Manager with one specialist."}
+	props["lead_agent_id"] = map[string]any{"type": "integer", "minimum": 1, "description": "Existing running project lead. Omit to propose creating one Manager at launch."}
+	props["judge_agent_id"] = map[string]any{"type": "integer", "minimum": 1, "description": "Optional existing running reviewer. Defaults to the lead."}
 	preview.InputSchema["properties"] = props
 	return append(tools, preview, a.listTool())
 }
@@ -167,6 +171,12 @@ func (a *App) mission(ctx context.Context, app *sdk.AppCtx, args map[string]any)
 			return nil, 0, false, err
 		}
 	}
+	if m.Status == statusDraft {
+		if agentID != m.CreatedByAgent {
+			return nil, 0, false, errors.New("only the author can access this draft without project read access")
+		}
+		return m, agentID, false, nil
+	}
 	member, judge := a.onTeam(app, m, agentID)
 	if !member {
 		return nil, 0, false, fmt.Errorf("you are not on mission %d: only its lead, its judge and agents labelled %s can act on it", m.ID, m.Label)
@@ -181,6 +191,11 @@ func (a *App) mission(ctx context.Context, app *sdk.AppCtx, args map[string]any)
 }
 
 func (a *App) toolStart(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+	for _, key := range []string{"mission_id", "draft_revision", "status"} {
+		if _, ok := args[key]; ok {
+			return nil, errors.New("use mission_preview for drafts and ask the operator to launch them in Missions")
+		}
+	}
 	agentID, projectID, err := caller(ctx, app)
 	if err != nil {
 		return nil, err

@@ -11,6 +11,7 @@ import (
 )
 
 const (
+	statusDraft     = "draft"
 	statusRunning   = "running"
 	statusPaused    = "paused"
 	statusWaiting   = "waiting"
@@ -35,6 +36,11 @@ type Mission struct {
 	Title          string   `json:"title"`
 	Outcome        string   `json:"outcome"`
 	Status         string   `json:"status"`
+	DraftRevision  string   `json:"draft_revision,omitempty"`
+	Hours          float64  `json:"hours,omitempty"`
+	LeadName       string   `json:"lead_name,omitempty"`
+	JudgeName      string   `json:"judge_name,omitempty"`
+	Checks         []Check  `json:"checks,omitempty"`
 	WaitingReason  string   `json:"waiting_reason,omitempty"`
 	LeadAgentID    int64    `json:"lead_agent_id"`
 	JudgeAgentID   int64    `json:"judge_agent_id"`
@@ -100,24 +106,23 @@ type CheckInput struct {
 }
 
 type CreateInput struct {
-	activityLead     int64
-	activityTrace    string
-	proposalRevision string
-	ProjectID        string
-	Title            string
-	Outcome          string
-	Checks           []CheckInput
-	LeadAgentID      int64
-	JudgeAgentID     int64
-	CreatedByAgent   int64
-	BudgetUSD        float64
-	Budget           BudgetInput
-	Hours            float64
-	MaxAgents        int
-	Approvals        []string
-	KeepTeam         bool
-	StallMinutes     int
-	IdempotencyKey   string
+	activityLead   int64
+	activityTrace  string
+	ProjectID      string
+	Title          string
+	Outcome        string
+	Checks         []CheckInput
+	LeadAgentID    int64
+	JudgeAgentID   int64
+	CreatedByAgent int64
+	BudgetUSD      float64
+	Budget         BudgetInput
+	Hours          float64
+	MaxAgents      int
+	Approvals      []string
+	KeepTeam       bool
+	StallMinutes   int
+	IdempotencyKey string
 }
 
 type store struct {
@@ -184,7 +189,7 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 		in.StallMinutes = defaultStallMins
 	}
 	in.IdempotencyKey = strings.TrimSpace(in.IdempotencyKey)
-	if in.IdempotencyKey != "" && in.proposalRevision == "" {
+	if in.IdempotencyKey != "" {
 		var id int64
 		err := s.db.QueryRow(`SELECT id FROM missions WHERE project_id=? AND idempotency_key=?`, in.ProjectID, in.IdempotencyKey).Scan(&id)
 		if err == nil {
@@ -207,16 +212,6 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 		return nil, false, err
 	}
 	defer tx.Rollback()
-	// Consume exactly the operator-reviewed version in the same transaction.
-	if in.proposalRevision != "" {
-		r, err := tx.Exec("DELETE FROM mission_proposals WHERE project_id=? AND author=? AND revision=? AND created_at>=?", in.ProjectID, in.CreatedByAgent, in.proposalRevision, time.Now().Add(-24*time.Hour).Unix())
-		if err != nil {
-			return nil, false, err
-		}
-		if n, _ := r.RowsAffected(); n != 1 {
-			return nil, false, errStaleProposal
-		}
-	}
 	res, err := tx.Exec(`INSERT INTO missions (project_id,title,outcome,lead_agent_id,judge_agent_id,created_by_agent,
 		budget_usd,deadline_at,max_agents,approvals_json,keep_team,stall_minutes,spend_scanned_at,last_activity_at,idempotency_key,created_at,updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -226,23 +221,13 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 		return nil, false, err
 	}
 	id, _ := res.LastInsertId()
-	for i, check := range checks {
-		if _, err := tx.Exec(`INSERT INTO mission_checks (mission_id,position,statement,weight) VALUES (?,?,?,?)`, id, i+1, check.Statement, check.Weight); err != nil {
-			return nil, false, err
-		}
-	}
-	if _, err := tx.Exec(`INSERT INTO mission_events (mission_id,kind,agent_id,body,created_at) VALUES (?,?,?,?,?)`, id, "started", in.CreatedByAgent, in.Outcome, now); err != nil {
+	if err := writePlan(tx, id, checks, in.Budget); err != nil {
 		return nil, false, err
 	}
-	if err := writeBudget(tx, id, in.Budget); err != nil {
+	if err := queueEvent(tx, "mission.created", missionEvent{MissionID: id, Lead: in.activityLead, Trace: in.activityTrace}); err != nil {
 		return nil, false, err
 	}
-	for _, topic := range []string{"mission.created", "mission.assigned"} {
-		if err := queueEvent(tx, topic, missionEvent{MissionID: id, Lead: in.activityLead, Trace: in.activityTrace}); err != nil {
-			return nil, false, err
-		}
-	}
-	if err := queueEvent(tx, "mission.state_changed", missionEvent{MissionID: id, To: statusRunning}); err != nil {
+	if err := recordStart(tx, id, in.CreatedByAgent, in.Outcome, in.activityLead, in.activityTrace, now, ""); err != nil {
 		return nil, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -253,7 +238,29 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 	return mission, true, err
 }
 
-const missionColumns = `id,project_id,title,outcome,status,waiting_reason,lead_agent_id,judge_agent_id,created_by_agent,budget_usd,deadline_at,max_agents,approvals_json,keep_team,stall_minutes,spent_usd,spend_known,spend_unpriced,spend_scanned_at,last_activity_at,stall_nudges,report,created_at,updated_at,finished_at`
+func writePlan(tx *sql.Tx, id int64, checks []CheckInput, budget BudgetInput) error {
+	for i, check := range checks {
+		if check.Weight == 0 {
+			check.Weight = 1
+		}
+		if _, err := tx.Exec(`INSERT INTO mission_checks (mission_id,position,statement,weight) VALUES (?,?,?,?)`, id, i+1, strings.TrimSpace(check.Statement), check.Weight); err != nil {
+			return err
+		}
+	}
+	return writeBudget(tx, id, budget)
+}
+
+func recordStart(tx *sql.Tx, id, author int64, outcome string, lead int64, trace, now, from string) error {
+	if _, err := tx.Exec(`INSERT INTO mission_events (mission_id,kind,agent_id,body,created_at) VALUES (?,?,?,?,?)`, id, "started", author, outcome, now); err != nil {
+		return err
+	}
+	if err := queueEvent(tx, "mission.assigned", missionEvent{MissionID: id, Lead: lead, Trace: trace}); err != nil {
+		return err
+	}
+	return queueEvent(tx, "mission.state_changed", missionEvent{MissionID: id, From: from, To: statusRunning})
+}
+
+const missionColumns = `id,project_id,title,outcome,status,waiting_reason,lead_agent_id,judge_agent_id,created_by_agent,budget_usd,deadline_at,max_agents,approvals_json,keep_team,stall_minutes,spent_usd,spend_known,spend_unpriced,spend_scanned_at,last_activity_at,stall_nudges,report,created_at,updated_at,finished_at,draft_revision,hours,lead_name,judge_name`
 
 type rowScanner interface{ Scan(...any) error }
 
@@ -263,7 +270,7 @@ func scanMission(row rowScanner) (*Mission, error) {
 	var keep, known, unpriced int
 	if err := row.Scan(&m.ID, &m.ProjectID, &m.Title, &m.Outcome, &m.Status, &m.WaitingReason, &m.LeadAgentID, &m.JudgeAgentID, &m.CreatedByAgent,
 		&m.BudgetUSD, &m.DeadlineAt, &m.MaxAgents, &approvals, &keep, &m.StallMinutes, &m.SpentUSD, &known, &unpriced, &m.SpendScannedAt, &m.LastActivityAt,
-		&m.StallNudges, &m.Report, &m.CreatedAt, &m.UpdatedAt, &m.FinishedAt); err != nil {
+		&m.StallNudges, &m.Report, &m.CreatedAt, &m.UpdatedAt, &m.FinishedAt, &m.DraftRevision, &m.Hours, &m.LeadName, &m.JudgeName); err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(approvals), &m.Approvals)
@@ -302,7 +309,7 @@ func (s *store) List(projectID string, statuses []string, limit int) ([]*Mission
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	query += ` ORDER BY CASE status WHEN 'waiting' THEN 0 WHEN 'running' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, updated_at DESC LIMIT ?`
+	query += ` ORDER BY CASE status WHEN 'waiting' THEN 0 WHEN 'running' THEN 1 WHEN 'draft' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END, updated_at DESC LIMIT ?`
 	rows, err := s.db.Query(query, append(args, limit)...)
 	if err != nil {
 		return nil, err
@@ -321,6 +328,11 @@ func (s *store) List(projectID string, statuses []string, limit int) ([]*Mission
 		return nil, err
 	}
 	for _, mission := range out {
+		if mission.Status == statusDraft {
+			if mission.Checks, err = s.Checks(mission.ID); err != nil {
+				return nil, err
+			}
+		}
 		if mission.Percent, err = s.percent(mission.ID); err != nil {
 			return nil, err
 		}

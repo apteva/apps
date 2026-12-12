@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { DraftReview, type Draft } from "./DraftReview";
+import { type JSX, useCallback, useEffect, useMemo, useState } from "react";
 
 interface HostProps {
   appName: string;
@@ -276,22 +277,22 @@ function MissionRow({ mission, onOpen }: { mission: Mission; onOpen: () => void 
   );
 }
 
-function NewMission({ props, onCreated, onCancel }: { props: HostProps; onCreated: (id: number) => void; onCancel: () => void }) {
+function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; draft?: Draft; onCreated: (id?: number) => void; onCancel: () => void }) {
   const [agents, setAgents] = useState<Agent[]>([]);
-  const [outcome, setOutcome] = useState("");
-  const [checks, setChecks] = useState<string[]>(["", ""]);
-  const [lead, setLead] = useState(0);
-  const [judge, setJudge] = useState(0);
-  const [budget, setBudget] = useState("");
-  const [budgetTokens, setBudgetTokens] = useState("");
-  const [paceAmount, setPaceAmount] = useState("");
-  const [paceUnit, setPaceUnit] = useState("tokens");
-  const [paceWindow, setPaceWindow] = useState("hour");
-  const [hardStop, setHardStop] = useState(false);
-  const [hours, setHours] = useState("");
-  const [maxAgents, setMaxAgents] = useState("");
-  const [approvals, setApprovals] = useState("");
-  const [keepTeam, setKeepTeam] = useState(true);
+  const [outcome, setOutcome] = useState(draft?.outcome ?? "");
+  const [checks, setChecks] = useState<string[]>(draft?.checks.map(c => c.statement) ?? ["", ""]);
+  const [lead, setLead] = useState(draft?.lead_agent_id ?? 0);
+  const [judge, setJudge] = useState(draft && draft.judge_agent_id !== draft.lead_agent_id ? draft.judge_agent_id : 0);
+  const [budget, setBudget] = useState(String(draft?.budget_usd || ""));
+  const [budgetTokens, setBudgetTokens] = useState(draft?.budget.budget_tokens ? String(draft.budget.budget_tokens / 1_000_000) : "");
+  const [paceAmount, setPaceAmount] = useState(draft?.budget.pace_amount ? String(draft.budget.pace_amount / (draft.budget.pace_unit === "tokens" ? 1_000_000 : 1)) : "");
+  const [paceUnit, setPaceUnit] = useState(draft?.budget.pace_unit || "tokens");
+  const [paceWindow, setPaceWindow] = useState(draft?.budget.pace_window || "hour");
+  const [hardStop, setHardStop] = useState(draft?.budget.hard_stop ?? false);
+  const [hours, setHours] = useState(String(draft?.hours ?? ""));
+  const [maxAgents, setMaxAgents] = useState(String(draft?.max_agents ?? ""));
+  const [approvals, setApprovals] = useState(draft?.approvals.join("\n") ?? "");
+  const [keepTeam, setKeepTeam] = useState(draft?.keep_team ?? true);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -301,13 +302,17 @@ function NewMission({ props, onCreated, onCancel }: { props: HostProps; onCreate
       .catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)));
   }, [props.installId, props.projectId]);
 
-  const submit = async () => {
+  const submit = async (saveDraft: boolean) => {
     setSaving(true);
     setError("");
     try {
       const data = await request<{ mission: Mission }>(api(props, "/missions"), {
+        status: saveDraft ? "draft" : "running",
+        mission_id: draft?.id,
+        draft_revision: draft?.draft_revision,
+        title: draft?.title === draft?.outcome ? undefined : draft?.title,
         outcome,
-        checks: checks.filter((line) => line.trim()).map((statement) => ({ statement })),
+        checks: checks.map((statement, i) => ({ statement, weight: draft?.checks[i]?.weight ?? 1 })).filter(c => c.statement.trim()),
         lead_agent_id: lead,
         judge_agent_id: judge || lead,
         budget_usd: Number(budget) || 0,
@@ -321,7 +326,7 @@ function NewMission({ props, onCreated, onCancel }: { props: HostProps; onCreate
         approvals: approvals.split("\n").map((line) => line.trim()).filter(Boolean),
         keep_team: keepTeam,
       });
-      onCreated(data.mission.id);
+      onCreated(saveDraft ? undefined : data.mission.id);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -333,7 +338,7 @@ function NewMission({ props, onCreated, onCancel }: { props: HostProps; onCreate
   const label = "mb-1 block text-xs font-medium text-text-muted";
   return (
     <div className="mx-auto w-full max-w-2xl space-y-4 p-6">
-      <h2 className="text-lg font-semibold text-text">New mission</h2>
+      <h2 className="text-lg font-semibold text-text">{draft ? `Edit mission #${draft.id}` : "New mission"}</h2>
       {error && <div className="rounded border border-error/30 bg-error/10 p-3 text-xs text-error">{error}</div>}
       <div>
         <label className={label}>Outcome</label>
@@ -362,7 +367,7 @@ function NewMission({ props, onCreated, onCancel }: { props: HostProps; onCreate
         <div>
           <label className={label}>Lead</label>
           <select className={field} value={lead} onChange={(event) => setLead(Number(event.target.value))}>
-            <option value={0}>Choose an agent</option>
+            <option value={0}>Create Manager at launch</option>
             {agents.map((agent) => (
               <option key={agent.id} value={agent.id}>
                 {agent.name} ({agent.status})
@@ -423,7 +428,7 @@ function NewMission({ props, onCreated, onCancel }: { props: HostProps; onCreate
           <input className={field} inputMode="decimal" value={hours} onChange={(event) => setHours(event.target.value)} placeholder="No limit" />
         </div>
         <div>
-          <label className={label}>Largest team</label>
+          <label className={label}>Maximum new specialists</label>
           <input className={field} inputMode="numeric" value={maxAgents} onChange={(event) => setMaxAgents(event.target.value)} placeholder="No limit" />
         </div>
       </div>
@@ -435,10 +440,14 @@ function NewMission({ props, onCreated, onCancel }: { props: HostProps; onCreate
         <input type="checkbox" checked={keepTeam} onChange={(event) => setKeepTeam(event.target.checked)} />
         Keep the team's agents after the mission ends
       </label>
-      <div className="flex gap-2">
-        <button type="button" disabled={saving || !outcome.trim() || !lead} onClick={submit} className="rounded bg-accent px-4 py-2 text-sm font-medium text-bg disabled:opacity-50">
-          {saving ? "Starting" : "Start mission"}
+      <p className="text-xs text-text-dim">Drafts need a check, a budget, a time limit and a specialist limit. Saving starts no work.</p>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" disabled={saving || !outcome.trim()} onClick={() => submit(true)} className="rounded bg-accent px-4 py-2 text-sm font-medium text-bg disabled:opacity-50">
+          Save draft
         </button>
+        {!draft && !!lead && <button type="button" disabled={saving || !outcome.trim()} onClick={() => submit(false)} className="rounded border border-border px-4 py-2 text-sm text-text">
+          Start mission
+        </button>}
         <button type="button" onClick={onCancel} className="rounded border border-border px-4 py-2 text-sm text-text-muted hover:bg-bg-hover">
           Cancel
         </button>
@@ -749,13 +758,19 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
 }
 
 export default function MissionsPanel(props: HostProps) {
-  const [missions, setMissions] = useState<Mission[] | null>(null);
+  return <ProjectMissions key={props.installId + ":" + props.projectId} {...props} />;
+}
+
+function ProjectMissions(props: HostProps) {
+  const [missions, setMissions] = useState<(Mission | Draft)[] | null>(null);
+  const drafts = (missions || []).filter((m): m is Draft => m.status === "draft");
+  const launched = (missions || []).filter((m): m is Mission => m.status !== "draft");
   const [error, setError] = useState("");
-  const [view, setView] = useState<{ kind: "list" } | { kind: "new" } | { kind: "detail"; id: number }>({ kind: "list" });
+  const [view, setView] = useState<{ kind: "list" } | { kind: "new"; draft?: Draft } | { kind: "detail"; id: number }>({ kind: "list" });
 
   const load = useCallback(async () => {
     try {
-      const data = await request<{ missions: Mission[] }>(api(props, "/missions"));
+      const data = await request<{ missions: (Mission | Draft)[] }>(api(props, "/missions"));
       setMissions(data.missions || []);
       setError("");
     } catch (reason) {
@@ -773,7 +788,7 @@ export default function MissionsPanel(props: HostProps) {
   if (view.kind === "new") {
     return (
       <div className="h-full overflow-y-auto bg-bg">
-        <NewMission props={props} onCancel={() => setView({ kind: "list" })} onCreated={(id) => setView({ kind: "detail", id })} />
+        <NewMission props={props} draft={view.draft} onCancel={() => setView({ kind: "list" })} onCreated={(id) => setView(id ? { kind: "detail", id } : { kind: "list" })} />
       </div>
     );
   }
@@ -784,25 +799,26 @@ export default function MissionsPanel(props: HostProps) {
       </div>
     );
   }
-  const openMissions = (missions || []).filter((mission) => ["running", "paused", "waiting"].includes(mission.status));
-  const past = (missions || []).filter((mission) => !openMissions.includes(mission));
+  const openMissions = launched.filter((mission) => ["running", "paused", "waiting"].includes(mission.status));
+  const past = launched.filter((mission) => !openMissions.includes(mission));
   return (
     <div className="h-full overflow-y-auto bg-bg">
       <div className="mx-auto w-full max-w-5xl space-y-4 p-6">
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
             <h2 className="text-lg font-semibold text-text">Missions</h2>
-            <p className="text-xs text-text-dim">Bounded work for a team of agents, with checks, limits and a judge.</p>
+            <p className="text-xs text-text-dim">Review drafts, launch teams and track results.</p>
           </div>
           <button type="button" onClick={() => setView({ kind: "new" })} className="rounded bg-accent px-4 py-2 text-sm font-medium text-bg">
             New mission
           </button>
         </div>
         {error && <div className="rounded border border-error/30 bg-error/10 p-3 text-xs text-error">{error}</div>}
+        <DraftReview key={props.installId + ":" + props.projectId} scope={props} onChange={load} drafts={drafts} onEdit={(draft) => setView({ kind: "new", draft })} />
         {missions === null && !error && <div className="p-6 text-sm text-text-dim">Loading missions</div>}
         {missions !== null && missions.length === 0 && (
           <div className="rounded border border-dashed border-border p-8 text-center text-sm text-text-dim">
-            No missions yet. Start one here, or ask an agent that has the Missions tools.
+            Create a draft here or ask Helper in Conversations. Review it before starting any agents.
           </div>
         )}
         {openMissions.length > 0 && (

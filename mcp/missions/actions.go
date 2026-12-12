@@ -37,6 +37,9 @@ func (a *App) bundle(app *sdk.AppCtx, m *Mission) (*Bundle, error) {
 		return nil, err
 	}
 	out := &Bundle{Mission: m, Checks: checks, Events: events, Team: []Member{}, Budget: m.Budget}
+	if m.Status == statusDraft {
+		return out, nil
+	}
 	if team, err := a.team(app, m); err != nil {
 		out.TeamError = err.Error()
 	} else {
@@ -79,9 +82,13 @@ func (a *App) start(app *sdk.AppCtx, in CreateInput) (*Mission, bool, error) {
 	if err != nil || !created {
 		return mission, created, err
 	}
+	return mission, true, a.briefTeam(app, mission)
+}
+
+func (a *App) briefTeam(app *sdk.AppCtx, mission *Mission) error {
 	checks, err := a.store.Checks(mission.ID)
 	if err != nil {
-		return nil, false, err
+		return err
 	}
 	// The lead is told even when it started the mission itself: the event is
 	// what its work on the mission begins from.
@@ -89,7 +96,7 @@ func (a *App) start(app *sdk.AppCtx, in CreateInput) (*Mission, bool, error) {
 	if mission.JudgeAgentID != mission.LeadAgentID {
 		a.tell(app, mission, mission.JudgeAgentID, "you are the judge. You will be told when a check has evidence; set its percent with mission_check and a one-sentence reason. Read the mission with mission_get. Give 100 only for what you verified yourself; when you cannot verify a claim, score what is proven and say what is missing. The team list in mission_get is what the platform reports: an agent that is not on it does not exist for this mission.")
 	}
-	return mission, true, nil
+	return nil
 }
 
 func (a *App) report(app *sdk.AppCtx, m *Mission, actor int64, kind, text string) error {
