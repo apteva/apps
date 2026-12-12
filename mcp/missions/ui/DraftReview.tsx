@@ -76,7 +76,9 @@ export function DraftReview({ scope, drafts, onChange, onEdit }: {
           <p>
             {p.budget_usd > 0 && "$" + p.budget_usd + " measured spend · "}
             {p.budget.budget_tokens > 0 && p.budget.budget_tokens.toLocaleString() + " tokens · "}
-            {p.budget.hard_stop ? "Stop on measured limit" : "Budget target only"}
+            {p.budget_usd > 0 || p.budget.budget_tokens > 0
+              ? p.budget.hard_stop ? "Wait at measured limit · Calls can exceed it" : "Advisory budget"
+              : "Usage tracked · No budget limit"}
           </p>
           {p.budget.pace_amount > 0 && (
             <p>

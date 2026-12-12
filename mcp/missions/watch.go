@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -24,22 +25,68 @@ type spend struct {
 	Usage    usagePass
 }
 
-// spendSince sums the model cost the team's agents reported after since.
+// A tool can trigger a scan before its model call has reached telemetry.
+// Revisit the last minute, but never replay calls from before an upgrade.
+type usageWindow struct {
+	Since time.Time
+	Seen  map[string]time.Time
+}
+
+func (s *store) usageWindow(id int64, cursor time.Time) (usageWindow, error) {
+	window := usageWindow{Since: cursor, Seen: map[string]time.Time{}}
+	var raw string
+	err := s.db.QueryRow("SELECT usage_window FROM mission_budgets WHERE mission_id=?", id).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return window, nil
+	}
+	if err == nil && raw != "" {
+		err = json.Unmarshal([]byte(raw), &window)
+	}
+	return window, err
+}
+
+func (w *usageWindow) advance(now time.Time) {
+	if cutoff := now.Add(-time.Minute); cutoff.After(w.Since) {
+		w.Since = cutoff
+	}
+	for id, at := range w.Seen {
+		if !at.After(w.Since) {
+			delete(w.Seen, id)
+		}
+	}
+}
+
+// spendSince sums previously unseen calls in the scan window.
 // Some models report no cost per call; those calls are counted apart so the
 // mission never shows unmeasured spend as zero.
-func spendSince(ctx context.Context, reader sdk.TelemetryClient, m *Mission, team []Member, since, until time.Time) (spend, error) {
+func spendSince(ctx context.Context, reader sdk.TelemetryClient, m *Mission, team []Member, window usageWindow, cursor, until time.Time) (spend, error) {
 	out := spend{Usage: usagePass{ByAgent: map[int64]*AgentUsage{}, ByHour: map[string]*AgentUsage{}}}
 	for _, member := range team {
 		if member.Missing {
 			continue
 		}
-		query := sdk.TelemetryQuery{ProjectID: m.ProjectID, AgentID: member.ID, Events: []string{"llm.done"}, Since: since, Until: until, Limit: spendPageLimit}
+		query := sdk.TelemetryQuery{ProjectID: m.ProjectID, AgentID: member.ID, Events: []string{"llm.done"}, Since: window.Since.Add(time.Nanosecond), Until: until, Limit: spendPageLimit}
 		for page := 0; page < 20; page++ {
 			result, err := reader.QueryTelemetry(ctx, query)
 			if err != nil {
 				return out, err
 			}
 			for _, event := range result.Events {
+				if !event.Time.After(window.Since) || event.Time.After(until) {
+					continue
+				}
+				if event.ID == "" {
+					// Legacy events without an ID cannot be deduplicated.
+					if !event.Time.After(cursor) {
+						continue
+					}
+				} else {
+					key := fmt.Sprintf("%d/%s", member.ID, event.ID)
+					if _, seen := window.Seen[key]; seen {
+						continue
+					}
+					window.Seen[key] = event.Time
+				}
 				var data struct {
 					Cost   *float64 `json:"cost_usd"`
 					In     float64  `json:"tokens_in"`
@@ -140,9 +187,11 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 		if parseErr != nil {
 			since, _ = time.Parse(time.RFC3339, m.CreatedAt)
 		}
-		// The next pass starts just after this one ended, so no call is
-		// read twice or skipped.
-		found, err := spendSince(ctx, reader, m, team, since.Add(time.Nanosecond), now)
+		window, err := a.store.usageWindow(m.ID, since)
+		if err != nil {
+			return err
+		}
+		found, err := spendSince(ctx, reader, m, team, window, since, now)
 		if err != nil {
 			return fmt.Errorf("read spend: %w", err)
 		}
@@ -151,10 +200,8 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 		if !latest.IsZero() {
 			activity = latest.UTC().Format(time.RFC3339)
 		}
-		if err := a.store.RecordSpend(m.ID, spent, found.Priced > 0, found.Unpriced > 0, now.Format(time.RFC3339Nano), activity); err != nil {
-			return err
-		}
-		if err := a.store.recordUsage(m.ID, found.Usage); err != nil {
+		window.advance(now)
+		if err := a.store.recordUsage(m.ID, found, now, activity, window); err != nil {
 			return err
 		}
 		if found.Unpriced > 0 && !m.SpendUnpriced {

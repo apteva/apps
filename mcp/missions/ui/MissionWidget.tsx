@@ -41,7 +41,7 @@ export default function MissionWidget(props: HostProps) {
         "Prepare a new mission draft" +
         " in this project. " +
         (outcome.trim() ? "Outcome: " + outcome.trim() : "") +
-        " Ask for missing checks, approvals, team and budget limits, and deadline. Use mission_preview even if no agents exist. Propose a Manager at launch if needed. The lead reviews by default. Wait for my approval in Missions.",
+        " Ask for missing checks, approvals, team size and deadline. Track usage without a budget, pace or hard stop unless I request one. Use mission_preview even if no agents exist. Propose a Manager at launch if needed. The lead reviews by default. Wait for my approval in Missions.",
     });
   const [missions, setMissions] = useState<(Mission | Draft)[] | null>(null);
   const drafts = (missions || []).filter((m): m is Draft => m.status === "draft");
@@ -132,11 +132,13 @@ export default function MissionWidget(props: HostProps) {
               <span>{mission.percent}% done</span>
               <span>
                 {used === null
-                  ? mission.spend_known
-                    ? `$${mission.spent_usd.toFixed(2)} spent`
-                    : mission.spend_unpriced
-                      ? "Spend not measured"
-                      : "No spend yet"
+                  ? mission.budget?.tokens_used
+                    ? mission.budget.tokens_used.toLocaleString() + " tokens"
+                    : mission.spend_known
+                      ? `$${mission.spent_usd.toFixed(2)} spent`
+                      : mission.spend_unpriced
+                        ? "Spend not measured"
+                        : "No spend yet"
                   : `${used}% of budget`}
               </span>
             </div>

@@ -267,10 +267,10 @@ function MissionRow({ mission, onOpen }: { mission: Mission; onOpen: () => void 
         </div>
         <div>
           <div className="mb-1 flex justify-between text-xs text-text-muted">
-            <span>{mission.budget?.over ? "Over budget" : "Budget used"}</span>
+            <span>{mission.budget?.over ? "Over budget" : used === null ? "Usage" : "Budget used"}</span>
             <span>{used === null ? (mission.budget && mission.budget.tokens_used > 0 ? `${tokens(mission.budget.tokens_used)} tokens` : "no budget") : `${used}%`}</span>
           </div>
-          <BudgetBar used={used === null ? 0 : used} done={mission.percent} />
+          {used !== null && <BudgetBar used={used} done={mission.percent} />}
         </div>
       </div>
     </button>
@@ -288,6 +288,8 @@ function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; d
   const [paceAmount, setPaceAmount] = useState(draft?.budget.pace_amount ? String(draft.budget.pace_amount / (draft.budget.pace_unit === "tokens" ? 1_000_000 : 1)) : "");
   const [paceUnit, setPaceUnit] = useState(draft?.budget.pace_unit || "tokens");
   const [paceWindow, setPaceWindow] = useState(draft?.budget.pace_window || "hour");
+  const tokenTotal = Math.round(Number(budgetTokens) * 1_000_000);
+  const hasBudget = Number(budget) > 0 || tokenTotal > 0;
   const [hardStop, setHardStop] = useState(draft?.budget.hard_stop ?? false);
   const [hours, setHours] = useState(String(draft?.hours ?? ""));
   const [maxAgents, setMaxAgents] = useState(String(draft?.max_agents ?? ""));
@@ -306,6 +308,10 @@ function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; d
     setSaving(true);
     setError("");
     try {
+      if ([budget, budgetTokens, paceAmount].some(value => !Number.isFinite(Number(value)) || Number(value) < 0) ||
+          (Number(budgetTokens) > 0 && tokenTotal < 1)) {
+        throw new Error("Enter valid budget amounts or leave them blank.");
+      }
       const data = await request<{ mission: Mission }>(api(props, "/missions"), {
         status: saveDraft ? "draft" : "running",
         mission_id: draft?.id,
@@ -316,11 +322,11 @@ function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; d
         lead_agent_id: lead,
         judge_agent_id: judge || lead,
         budget_usd: Number(budget) || 0,
-        budget_tokens: Math.round((Number(budgetTokens) || 0) * 1_000_000),
+        budget_tokens: tokenTotal,
         pace_amount: paceUnit === "tokens" ? Math.round((Number(paceAmount) || 0) * 1_000_000) : Number(paceAmount) || 0,
         pace_unit: paceUnit,
         pace_window: paceWindow,
-        hard_stop: hardStop,
+        hard_stop: hasBudget && hardStop,
         hours: Number(hours) || 0,
         max_agents: Number(maxAgents) || 0,
         approvals: approvals.split("\n").map((line) => line.trim()).filter(Boolean),
@@ -415,11 +421,11 @@ function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; d
           </div>
         </div>
         <p className="mt-1 text-xs text-text-dim">
-          The team is told the budget and where it stands, and manages it. Tokens are counted on every model; dollars only where the model reports a cost.
+          Budgets and pacing are optional. Leave blank to track usage only. Dollar costs depend on the model. Calls can exceed the limit before usage is reported.
         </p>
         <label className="mt-2 flex items-center gap-2 text-sm text-text">
-          <input type="checkbox" checked={hardStop} onChange={(event) => setHardStop(event.target.checked)} />
-          Stop the mission when the total budget is used up
+          <input type="checkbox" checked={hasBudget && hardStop} disabled={!hasBudget} onChange={(event) => setHardStop(event.target.checked)} />
+          Wait for approval when measured usage reaches a budget
         </label>
       </div>
       <div className="grid grid-cols-2 gap-4">
@@ -440,7 +446,7 @@ function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; d
         <input type="checkbox" checked={keepTeam} onChange={(event) => setKeepTeam(event.target.checked)} />
         Keep the team's agents after the mission ends
       </label>
-      <p className="text-xs text-text-dim">Drafts need a check, a budget, a time limit and a specialist limit. Saving starts no work.</p>
+      <p className="text-xs text-text-dim">Drafts need a check, a time limit and a specialist limit. Saving starts no work.</p>
       <div className="flex flex-wrap gap-2">
         <button type="button" disabled={saving || !outcome.trim()} onClick={() => submit(true)} className="rounded bg-accent px-4 py-2 text-sm font-medium text-bg disabled:opacity-50">
           Save draft
@@ -536,20 +542,6 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
     }
   };
 
-  const inTokens = (bundle?.mission.budget?.budget_tokens || 0) > 0;
-  const raiseBudget = (
-    <>
-      <input className="w-40 rounded border border-border bg-bg-input px-3 py-1.5 text-sm text-text" inputMode="decimal" value={budget} onChange={(event) => setBudget(event.target.value)} placeholder={inTokens ? "New budget (M tokens)" : "New budget (USD)"} />
-      <button
-        type="button"
-        disabled={busy || !(Number(budget) > 0)}
-        className="rounded border border-border px-3 py-1.5 text-xs text-text hover:bg-bg-hover disabled:opacity-50"
-        onClick={() => act("limits", inTokens ? { budget_tokens: Math.round(Number(budget) * 1_000_000) } : { budget_usd: Number(budget) }).then(() => setBudget(""))}
-      >
-        Set budget
-      </button>
-    </>
-  );
   if (!bundle) {
     return <div className="p-6 text-sm text-text-dim">{error || "Loading mission"}</div>;
   }
@@ -557,6 +549,39 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
   const isOpen = ["running", "paused", "waiting"].includes(mission.status);
   const questions = events.filter((event) => event.open);
   const button = "rounded border border-border px-3 py-1.5 text-xs text-text hover:bg-bg-hover disabled:opacity-50";
+  const budgetHeld = mission.budget?.hard_stop && mission.budget.over;
+  const expired = !!mission.deadline_at && Date.parse(mission.deadline_at) <= Date.now();
+  const waitingMessage = budgetHeld ? waitingText.budget
+    : expired ? waitingText.deadline
+    : mission.waiting_reason === "budget" || mission.waiting_reason === "deadline"
+      ? questions.length ? "Answer the open question before resuming." : "Limits updated. Resume when ready."
+      : waitingText[mission.waiting_reason || ""] || "The mission is waiting for you.";
+  const inTokens = (mission.budget?.budget_tokens || 0) > 0;
+  const hasLimit = inTokens || mission.budget_usd > 0;
+  const newTotal = inTokens ? Math.round(Number(budget) * 1_000_000) : Number(budget);
+  const budgetControls = hasLimit && (
+    <>
+      {mission.budget?.over && (
+        <>
+          <input className="w-44 rounded border border-border bg-bg-input px-3 py-1.5 text-sm text-text" inputMode="decimal" value={budget} onChange={(event) => setBudget(event.target.value)} placeholder={inTokens ? "New total (M tokens)" : "New total (USD)"} />
+          <button type="button" disabled={busy || !Number.isFinite(newTotal) || newTotal <= 0} className={button}
+            onClick={() => act("limits", inTokens ? { budget_tokens: newTotal } : { budget_usd: newTotal }).then(() => setBudget(""))}>
+            Set budget
+          </button>
+        </>
+      )}
+      {inTokens && (
+        <button type="button" disabled={busy} className={button} onClick={() => act("limits", { budget_tokens: 0 }).then(() => setBudget(""))}>
+          Remove token limit
+        </button>
+      )}
+      {mission.budget_usd > 0 && (
+        <button type="button" disabled={busy} className={button} onClick={() => act("limits", { budget_usd: 0 }).then(() => setBudget(""))}>
+          Remove USD limit
+        </button>
+      )}
+    </>
+  );
   const card = "rounded border border-border bg-bg-card p-4";
   const heading = "mb-3 text-xs font-semibold uppercase tracking-wide text-text-muted";
 
@@ -576,30 +601,33 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
 
       {mission.status === "waiting" && (
         <div className="rounded border border-warn/30 bg-warn/10 p-4">
-          <div className="text-sm font-medium text-warn">{waitingText[mission.waiting_reason || ""] || "The mission is waiting for you."}</div>
+          <div className="text-sm font-medium text-warn">{waitingMessage}</div>
           {questions.map((question) => (
             <p key={question.id} className="mt-2 text-sm text-text">
               {question.body}
             </p>
           ))}
-          {mission.waiting_reason === "question" ? (
+          {questions.length > 0 && (
             <div className="mt-3 flex gap-2">
               <input className="flex-1 rounded border border-border bg-bg-input px-3 py-2 text-sm text-text" value={answer} onChange={(event) => setAnswer(event.target.value)} placeholder="Your answer" />
-              <button type="button" disabled={busy || !answer.trim()} className={button} onClick={() => act("answer", { text: answer }).then(() => setAnswer(""))}>
-                Send answer
+              <button type="button" disabled={busy || !answer.trim() || (mission.waiting_reason === "question" && (budgetHeld || expired))} className={button} onClick={() => act("answer", { text: answer }).then(() => setAnswer(""))}>
+                {mission.waiting_reason === "question" ? "Send answer" : "Save answer"}
               </button>
             </div>
-          ) : (
+          )}
+          {(mission.waiting_reason !== "question" || budgetHeld || expired) && (
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              {mission.waiting_reason === "budget" && raiseBudget}
-              {mission.waiting_reason === "deadline" && (
+              {budgetControls}
+              {expired && (
                 <button type="button" disabled={busy} className={button} onClick={() => act("limits", { add_hours: 2 })}>
                   Add 2 hours
                 </button>
               )}
-              <button type="button" disabled={busy} className={button} onClick={() => act("resume")}>
-                Resume
-              </button>
+              {mission.waiting_reason !== "question" && (
+                <button type="button" disabled={busy || questions.length > 0 || budgetHeld || expired} className={button} onClick={() => act("resume")}>
+                  Resume
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -616,12 +644,12 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
           </div>
           <div>
             <div className="mb-1 flex items-baseline justify-between">
-              <span className="text-xs text-text-muted">{mission.budget?.over ? "Over budget" : "Budget"}</span>
+              <span className="text-xs text-text-muted">{mission.budget?.over ? "Over budget" : hasLimit ? "Budget" : "Usage · No limit"}</span>
               <span className="text-sm text-text">
                 <UsageLine mission={mission} />
               </span>
             </div>
-            <BudgetBar used={budgetPercent(mission) ?? 0} done={mission.percent} />
+            {hasLimit && <BudgetBar used={budgetPercent(mission) ?? 0} done={mission.percent} />}
             {mission.budget && mission.budget.pace_amount > 0 && (
               <div className={`mt-1 text-xs ${mission.budget.pace_over ? "text-warn" : "text-text-dim"}`}>
                 {mission.budget.pace_window === "day" ? "Today" : "This hour"}: {paceAmount(mission.budget, mission.budget.pace_used)} of {paceAmount(mission.budget, mission.budget.pace_amount)}
@@ -651,11 +679,14 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
               </button>
             )}
             {mission.status === "paused" && (
-              <button type="button" disabled={busy} className={button} onClick={() => act("resume")}>
+              <button type="button" disabled={busy || questions.length > 0 || budgetHeld || expired} className={button} onClick={() => act("resume")}>
                 Resume
               </button>
             )}
-            {mission.budget?.over && mission.status !== "waiting" && raiseBudget}
+            {mission.status !== "waiting" && budgetControls}
+            {mission.status === "paused" && expired && (
+              <button type="button" disabled={busy} className={button} onClick={() => act("limits", { add_hours: 2 })}>Add 2 hours</button>
+            )}
             <button type="button" disabled={busy} className={button} onClick={() => window.confirm("Stop this mission? The team will be asked to stop.") && act("stop")}>
               Stop
             </button>

@@ -2,8 +2,8 @@ schema: apteva-app/v1
 
 name: missions
 display_name: Missions
-version: 0.6.0
-description: Draft missions with Helper, review checks and limits, then launch a team. The lead can verify the work or use an independent reviewer.
+version: 0.7.0
+description: Plan and launch missions with Helper in chat. Track team progress and usage, set optional budgets and let the lead or an independent reviewer verify results.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/missions
 icon: /ui/icon.svg
@@ -24,6 +24,8 @@ provides:
   permissions:
     - name: missions.read_project
       description: "Allow this agent to list and inspect all missions in this project from a conversation. Requires an explicit grant. Does not allow edits."
+    - name: missions.launch
+      description: "Launch a reviewed draft from an operator conversation. Grant only to a trusted operator Helper. Separate from project read access."
   activity_view: progress
   exports:
     - id: overview
@@ -64,13 +66,14 @@ provides:
   http_routes:
     - prefix: /
   mcp_tools:
-    - { name: mission_start,  description: "Start a mission: an outcome, the checks that say when it is done, limits, a lead and a judge." }
+    - { name: mission_start,  description: "Start a mission: an outcome, the checks that say when it is done, a lead and a judge. Track usage without budget limits unless requested." }
     - { name: mission_get,    description: "Read a mission: state, checks with their percent, spend against limits, and the team." }
     - { name: mission_report, description: "Record a milestone or a blocker, or ask the operator a question." }
     - { name: mission_check,  description: "Submit evidence for a check, or as the judge set how far the check is met." }
     - { name: mission_finish, description: "Propose that the mission is complete. Accepted only when every check is fully met." }
-    - { name: mission_preview, description: "Create a draft or revise it by mission ID and draft_revision, even in an empty project. Omit the lead to propose a Manager at launch. The lead reviews by default. Only the operator can launch this draft in Missions." }
+    - { name: mission_preview, description: "Create a draft or revise it by mission ID and draft_revision, even in an empty project. Omit the lead to propose a Manager at launch. The lead reviews by default. Omit budgets, pace and hard_stop unless the operator requests them. Wait for operator approval before using mission_launch." }
     - { name: mission_list, description: "List all project missions across teams. Filter by status or list open missions. Requires a conversation with a project read grant." }
+    - { name: mission_launch, description: "Launch a saved mission by ID and reviewed draft_revision on explicit operator instruction in chat. Uses the existing draft and team limits." }
   ui_panels:
     - slot: project.page
       label: Missions
@@ -81,7 +84,7 @@ provides:
     - name: mission-progress
       refresh_topics: [mission.draft_updated, mission.created, mission.assigned, mission.progress, mission.state_changed]
       label: Mission progress
-      description: The project's running missions with percent done and budget used.
+      description: The project's running missions with progress, usage and optional budgets.
       entry: /ui/MissionWidget.mjs
       slots: [dashboard.home]
       visibility: project
@@ -104,7 +107,7 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: missions/v0.6.0, entry: mcp/missions }
+  source: { repo: github.com/apteva/apps, ref: missions/v0.7.0, entry: mcp/missions }
   port: 8080
   health_check: /health
   resources:

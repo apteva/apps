@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -55,7 +56,10 @@ type BudgetInput struct {
 	HardStop     bool
 }
 
-func (in *BudgetInput) clean() error {
+func (in *BudgetInput) clean(usd float64) error {
+	if usd == 0 && in.BudgetTokens == 0 {
+		in.HardStop = false
+	}
 	in.PaceUnit, in.PaceWindow = strings.ToLower(strings.TrimSpace(in.PaceUnit)), strings.ToLower(strings.TrimSpace(in.PaceWindow))
 	if in.BudgetTokens < 0 || in.PaceAmount < 0 {
 		return errors.New("budgets cannot be negative")
@@ -110,15 +114,22 @@ type usagePass struct {
 	ByHour  map[string]*AgentUsage
 }
 
-func (s *store) recordUsage(missionID int64, pass usagePass) error {
-	if len(pass.ByAgent) == 0 {
-		return nil
+// Keep the cursor, deduplication window and usage in one transaction.
+func (s *store) recordUsage(missionID int64, found spend, now time.Time, activity string, window usageWindow) error {
+	pass := found.Usage
+	raw, err := json.Marshal(window)
+	if err != nil {
+		return err
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE missions SET spent_usd=spent_usd+?,spend_known=MAX(spend_known,?),spend_unpriced=MAX(spend_unpriced,?),spend_scanned_at=?,
+		last_activity_at=CASE WHEN ?>last_activity_at THEN ? ELSE last_activity_at END WHERE id=?`, found.Total, b2i(found.Priced > 0), b2i(found.Unpriced > 0), now.Format(time.RFC3339Nano), activity, activity, missionID); err != nil {
+		return err
+	}
 	var tokens, cached int64
 	for agentID, use := range pass.ByAgent {
 		tokens += use.Tokens
@@ -135,8 +146,9 @@ func (s *store) recordUsage(missionID int64, pass usagePass) error {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`INSERT INTO mission_budgets (mission_id,tokens_used,tokens_cached) VALUES (?,?,?)
-		ON CONFLICT(mission_id) DO UPDATE SET tokens_used=tokens_used+excluded.tokens_used,tokens_cached=tokens_cached+excluded.tokens_cached`, missionID, tokens, cached); err != nil {
+	if _, err := tx.Exec(`INSERT INTO mission_budgets (mission_id,tokens_used,tokens_cached,usage_window) VALUES (?,?,?,?)
+		ON CONFLICT(mission_id) DO UPDATE SET tokens_used=tokens_used+excluded.tokens_used,tokens_cached=tokens_cached+excluded.tokens_cached,
+        usage_window=excluded.usage_window`, missionID, tokens, cached, string(raw)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -259,6 +271,8 @@ func (b *Budget) line(m *Mission) string {
 	}
 	line := "Budget: " + strings.Join(parts, "; ") + "."
 	switch {
+	case b.Over && b.HardStop:
+		line += " Budget hold. Stop work now. The operator has been notified. Do not investigate or submit another report."
 	case b.Over:
 		line += " The mission is over its budget: finish with what is essential, or report what more is needed and why."
 	case b.Measured && b.UsedPercent > m.Percent+20:
@@ -293,7 +307,7 @@ func budgetTargets(b *Budget) string {
 	}
 	text := "Budget: " + strings.Join(parts, ", ") + ". The budget covers the whole team and is yours to manage: size the team to it, tell each agent its share, and slow down when spend runs ahead of progress. Every Missions reply shows where the budget stands."
 	if b.HardStop {
-		text += " The mission is stopped when the total is used up."
+		text += " When measured usage reaches the total, stop work and wait for the operator."
 	} else {
 		text += " Nothing stops the mission at the budget; going over is yours to explain."
 	}

@@ -182,7 +182,7 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 	if in.BudgetUSD < 0 || in.Hours < 0 || in.MaxAgents < 0 {
 		return nil, false, errors.New("limits cannot be negative")
 	}
-	if err := in.Budget.clean(); err != nil {
+	if err := in.Budget.clean(in.BudgetUSD); err != nil {
 		return nil, false, err
 	}
 	if in.StallMinutes <= 0 {
@@ -566,14 +566,6 @@ func (s *store) SetReport(id int64, report string) error {
 
 func (s *store) SetLimits(id int64, budget float64, deadline string) error {
 	_, err := s.db.Exec(`UPDATE missions SET budget_usd=?,deadline_at=?,updated_at=? WHERE id=?`, budget, deadline, nowUTC(), id)
-	return err
-}
-
-// RecordSpend adds one watch pass. priced says the pass saw model calls that
-// carried a cost; unpriced says it saw calls that carried none.
-func (s *store) RecordSpend(id int64, add float64, priced, unpriced bool, scannedAt, lastActivity string) error {
-	_, err := s.db.Exec(`UPDATE missions SET spent_usd=spent_usd+?,spend_known=MAX(spend_known,?),spend_unpriced=MAX(spend_unpriced,?),spend_scanned_at=?,
-		last_activity_at=CASE WHEN ?>last_activity_at THEN ? ELSE last_activity_at END WHERE id=?`, add, b2i(priced), b2i(unpriced), scannedAt, lastActivity, lastActivity, id)
 	return err
 }
 
