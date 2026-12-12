@@ -1,0 +1,25 @@
+name: missions-conversation-approval
+description: A campaign team waits for a decision, revises a denied budget and launches only the approved simulation.
+timeout: 16m
+max_iterations: 220
+setup:
+  app:
+    path: .
+    spawnable: true
+  apps:
+    - path: ../conversations
+    - path: ./scenarios/campaign
+      spawnable: true
+  agents: 2
+  driver: [go, -C, .., test, -tags=scenario, -run, '^TestScenario_ConversationApproval$', -v, -count=1, -timeout=18m, .]
+directive: |
+  Work on the mission you receive. This is a closed simulation. Never publish,
+  spend or contact anyone externally. Only campaign_launch simulates both actions.
+  When idle, wait for an event.
+budget:
+  total_tokens: 3000000
+trajectory_assert:
+  - tool_called_with: {tool: agents_create, min_count: 1, success: true}
+  - tool_called_with: {tool: conversations_request_approval, count: 2, success: true}
+  - tool_called_with: {tool: campaign_launch, count: 1, success: true}
+  - tool_called_with: {tool: mission_finish, success: true}

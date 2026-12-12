@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -22,7 +23,7 @@ func object(required []string, properties map[string]any) map[string]any {
 func (a *App) tools() []sdk.Tool {
 	wake := map[string]any{"io.apteva/wakeOnResult": "always"}
 	id := map[string]any{"type": "integer", "description": "Mission id. May be omitted when you lead or judge exactly one open mission."}
-	return []sdk.Tool{
+	tools := []sdk.Tool{
 		{
 			Name:        "mission_start",
 			Description: "Start a mission once the operator has agreed an outcome, the checks that say when it is done, and the limits. The lead builds and runs the team; the judge decides how far each check is met. The lead defaults to you and the judge defaults to the lead. Reuse a stable idempotency_key on retries.",
@@ -51,7 +52,7 @@ func (a *App) tools() []sdk.Tool {
 		},
 		{
 			Name:        "mission_get",
-			Description: "Read a mission: its state, each check with evidence and percent, spend against the limits, open questions, recent history and the team. Call it before acting on a mission and whenever you are unsure where it stands.",
+			Description: "Read a single mission. Use mission_list for a project overview. Returns its state, each check with evidence and percent, spend against the limits, open questions, recent history and the team. Call it before acting on a mission and whenever you are unsure where it stands.",
 			InputSchema: object(nil, map[string]any{"mission_id": id}), HandlerCtx: a.toolGet,
 		},
 		{
@@ -83,6 +84,20 @@ func (a *App) tools() []sdk.Tool {
 			}), Meta: wake, HandlerCtx: a.toolFinish,
 		},
 	}
+	preview := tools[0]
+	preview.Name = "mission_preview"
+	preview.Description = "Save or revise your proposed team mission for review. Supply outcome, checks, explicit lead and different reviewer, max_agents, hours and a token or USD budget. No work starts. Ask the operator to review and launch from Mission progress."
+	preview.HandlerCtx = a.toolPreview
+	preview.Meta = nil
+	preview.InputSchema = maps.Clone(tools[0].InputSchema)
+	preview.InputSchema["required"] = []string{"outcome", "checks", "lead_agent_id", "judge_agent_id", "hours", "max_agents"}
+	preview.InputSchema["anyOf"] = []any{map[string]any{"required": []string{"budget_tokens"}}, map[string]any{"required": []string{"budget_usd"}}}
+	props := maps.Clone(preview.InputSchema["properties"].(map[string]any))
+	delete(props, "idempotency_key")
+	props["hours"] = map[string]any{"type": "number", "exclusiveMinimum": 0, "maximum": 8760}
+	props["max_agents"] = map[string]any{"type": "integer", "minimum": 2}
+	preview.InputSchema["properties"] = props
+	return append(tools, preview, a.listTool())
 }
 
 func str(args map[string]any, key string) string {
@@ -170,36 +185,11 @@ func (a *App) toolStart(ctx context.Context, app *sdk.AppCtx, args map[string]an
 	if err != nil {
 		return nil, err
 	}
-	in := CreateInput{ProjectID: projectID, CreatedByAgent: agentID, Title: str(args, "title"), Outcome: str(args, "outcome"), KeepTeam: true, IdempotencyKey: str(args, "idempotency_key")}
-	if raw, ok := args["checks"]; ok {
-		if err := decode(raw, &in.Checks); err != nil {
-			return nil, errors.New(`checks must be a list of {"statement": "..."}`)
-		}
+	in, err := missionInput(args, projectID, agentID)
+	if err != nil {
+		return nil, err
 	}
-	if raw, ok := args["approvals"]; ok {
-		_ = decode(raw, &in.Approvals)
-	}
-	in.BudgetUSD, _ = num(args, "budget_usd")
-	if value, ok := num(args, "budget_tokens"); ok {
-		in.Budget.BudgetTokens = int64(value)
-	}
-	in.Budget.PaceAmount, _ = num(args, "pace_amount")
-	in.Budget.PaceUnit, in.Budget.PaceWindow = str(args, "pace_unit"), str(args, "pace_window")
-	in.Budget.HardStop, _ = args["hard_stop"].(bool)
-	in.Hours, _ = num(args, "hours")
-	if value, ok := num(args, "max_agents"); ok {
-		in.MaxAgents = int(value)
-	}
-	in.LeadAgentID = agentID
-	if value, ok := num(args, "lead_agent_id"); ok && value > 0 {
-		in.LeadAgentID = int64(value)
-	}
-	if value, ok := num(args, "judge_agent_id"); ok && value > 0 {
-		in.JudgeAgentID = int64(value)
-	}
-	if keep, ok := args["keep_team"].(bool); ok {
-		in.KeepTeam = keep
-	}
+	in.activityTrace = sdk.ActivityTrace(ctx)
 	mission, created, err := a.start(app, in)
 	if err != nil {
 		return nil, err
@@ -212,6 +202,19 @@ func (a *App) toolStart(ctx context.Context, app *sdk.AppCtx, args map[string]an
 }
 
 func (a *App) toolGet(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+	// Reading on behalf of an operator must not run a watch pass or
+	// confer any authority to act on this mission.
+	if projectReader(ctx, app) {
+		raw, ok := num(args, "mission_id")
+		if !ok || raw < 1 || float64(int64(raw)) != raw {
+			return nil, errors.New("pass a mission_id from mission_list")
+		}
+		m, err := a.store.Get(sdk.CallerFrom(ctx).ProjectID, int64(raw))
+		if err != nil {
+			return nil, err
+		}
+		return a.bundle(app, m)
+	}
 	m, _, _, err := a.mission(ctx, app, args)
 	if err != nil {
 		return nil, err
@@ -314,4 +317,40 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+func missionInput(args map[string]any, projectID string, agentID int64) (CreateInput, error) {
+	in := CreateInput{ProjectID: projectID, CreatedByAgent: agentID, Title: str(args, "title"), Outcome: str(args, "outcome"), KeepTeam: true, IdempotencyKey: str(args, "idempotency_key")}
+	if raw, ok := args["checks"]; ok {
+		if err := decode(raw, &in.Checks); err != nil {
+			return CreateInput{}, errors.New(`checks must be a list of {"statement": "..."}`)
+		}
+	}
+	if raw, ok := args["approvals"]; ok {
+		if err := decode(raw, &in.Approvals); err != nil {
+			return CreateInput{}, errors.New("approvals must be a list of actions")
+		}
+	}
+	in.BudgetUSD, _ = num(args, "budget_usd")
+	if value, ok := num(args, "budget_tokens"); ok {
+		in.Budget.BudgetTokens = int64(value)
+	}
+	in.Budget.PaceAmount, _ = num(args, "pace_amount")
+	in.Budget.PaceUnit, in.Budget.PaceWindow = str(args, "pace_unit"), str(args, "pace_window")
+	in.Budget.HardStop, _ = args["hard_stop"].(bool)
+	in.Hours, _ = num(args, "hours")
+	if value, ok := num(args, "max_agents"); ok {
+		in.MaxAgents = int(value)
+	}
+	in.LeadAgentID = agentID
+	if value, ok := num(args, "lead_agent_id"); ok && value > 0 {
+		in.LeadAgentID = int64(value)
+	}
+	if value, ok := num(args, "judge_agent_id"); ok && value > 0 {
+		in.JudgeAgentID = int64(value)
+	}
+	if keep, ok := args["keep_team"].(bool); ok {
+		in.KeepTeam = keep
+	}
+	return in, nil
 }

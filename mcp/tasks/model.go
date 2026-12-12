@@ -102,6 +102,7 @@ type TaskInput struct {
 }
 
 type TaskEvent struct {
+	Trace     string         `json:"trace_id,omitempty"`
 	ID        string         `json:"id"`
 	TaskID    string         `json:"task_id"`
 	AgentID   int64          `json:"agent_id"`
@@ -114,6 +115,7 @@ type TaskEvent struct {
 }
 
 type CreateTaskInput struct {
+	activityTrace           string
 	ScheduleInitiallyPaused bool
 	AgentID                 int64
 	ProjectID               string

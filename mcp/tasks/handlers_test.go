@@ -1609,7 +1609,7 @@ func TestConcurrentSchedulerTicksClaimOneRedispatch(t *testing.T) {
 func TestManifestAndToolContract(t *testing.T) {
 	app := &App{}
 	manifest := app.Manifest()
-	if manifest.Name != "tasks" || manifest.Version != "3.7.0" || manifest.MinAptevaVersion != "0.40.6" || manifest.Icon != "/ui/icon.svg" || manifest.IconStyle != "monochrome" || len(manifest.Provides.UIComponents) != 3 || len(manifest.Provides.UISurfaces) != 1 || len(manifest.Provides.Skills) != 1 {
+	if manifest.Name != "tasks" || manifest.Version != "3.8.0" || manifest.MinAptevaVersion != "0.100.44" || manifest.Icon != "/ui/icon.svg" || manifest.IconStyle != "monochrome" || len(manifest.Provides.UIComponents) != 3 || len(manifest.Provides.UISurfaces) != 1 || len(manifest.Provides.Skills) != 1 {
 		t.Fatalf("manifest surfaces incomplete: %+v", manifest.Provides)
 	}
 	overview := manifest.Provides.UIComponents[0]
@@ -1979,4 +1979,29 @@ func TestSchedulerPreservesActiveRunDespiteOldProgress(t *testing.T) {
 		t.Fatalf("unexpected replacement or terminal notice: %+v", platform.events)
 	}
 
+}
+
+func TestTaskActivityAndOverviewScope(t *testing.T) {
+	a, _, _ := newTestApp(t)
+	for state, action := range map[string]string{"queued": "assigned", "running": "started", "waiting": "blocked", "blocked": "blocked", "completed": "completed", "failed": "failed", "cancelled": "cancelled", "draft": "reopened"} {
+		raw, _ := json.Marshal(TaskEvent{TaskID: "test-1", AgentID: 7, ToState: state, Data: map[string]any{"title": "private"}})
+		row, err := a.Manifest().Provides.ProjectActivity("tasks", "task.state_changed", raw)
+		if err != nil || row == nil || row.Metadata.Task.Action != action || row.AgentID != 7 {
+			t.Fatalf("%s: %+v %v", state, row, err)
+		}
+	}
+	req := httptest.NewRequest("GET", "/exports/overview?project_id=project-a", nil)
+	req.Header.Set("X-Apteva-Project-ID", "project-a")
+	req.Header.Set("X-User-ID", "7")
+	if _, err := a.readOverviewExport(req); !errors.Is(err, sdk.ErrExportAccessDenied) {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Apteva-Operator-ID", "7")
+	if _, err := a.readOverviewExport(req); err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Apteva-Project-ID", "project-b")
+	if _, err := a.readOverviewExport(req); !errors.Is(err, sdk.ErrExportAccessDenied) {
+		t.Fatal(err)
+	}
 }

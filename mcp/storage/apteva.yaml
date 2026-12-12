@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: storage
 display_name: Storage
-version: 0.16.0
+version: 0.17.0
 description: |
   File storage for Apteva agents and human teams. Read images, PDF pages,
   DOCX body text and UTF-8 text into agent context with files_read. Upload bytes,
@@ -70,6 +70,14 @@ provides:
       permissions: [files.read]
       changes_on: [file.added, file.updated, file.deleted]
   publishes:
+    - name: import.request
+      description: Outbound file import request lifecycle without URLs or content.
+      activity:
+        contract: external
+        version: 1
+        action_field: phase
+        actions: {started: started, completed: completed, failed: failed}
+        fields: {service: service, request_id: request_id, status_code: status_code, trace_id: trace_id}
     - name: file.added
       description: A file was added, or an upload reused an existing file.
     - name: file.updated
@@ -217,7 +225,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: storage/v0.16.0
+    ref: storage/v0.17.0
     entry: mcp/storage
   port: 8080
   health_check: /health

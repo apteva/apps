@@ -1,5 +1,9 @@
 # Tasks changelog
 
+## 3.8.0 — 2026-12-12
+
+Publish project task counts through the overview export and map task creation and state changes to activity on AppBus.
+
 ## 3.5.3 — 2026-09-10
 
 - Subscribe directly to the project app bus in the Tasks page, widgets, task details, and chat cards; accept every task event and filter by project and install.

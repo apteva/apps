@@ -1,4 +1,4 @@
-# Storage 0.16.0
+# Storage 0.17.0
 
 Storage provides project-scoped file metadata, virtual folders, uploads, search,
 and sharing. Bytes live on disk or in a bound S3-compatible bucket. The Go
@@ -17,6 +17,10 @@ receipt. Completion replay retries stale cleanup; failed releases are logged
 and queued for repair. Startup, periodic sweeps, and new upload admission
 reconcile reservations against completion receipts and cleanup jobs without
 changing saved files or genuine unfinished uploads.
+
+## Version 0.17.0
+
+URL imports publish start and completion or failure events on AppBus. Each request carries a correlation ID. Events omit URLs, file contents and credentials.
 
 ## Version 0.16.0
 
