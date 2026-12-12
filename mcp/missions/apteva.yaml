@@ -2,8 +2,8 @@ schema: apteva-app/v1
 
 name: missions
 display_name: Missions
-version: 0.6.0
-description: Draft missions with Helper, review checks and limits, then launch a team. The lead can verify the work or use an independent reviewer.
+version: 0.7.0
+description: Plan and launch missions with Helper in chat. Track team progress and usage, set optional budgets and let the lead or an independent reviewer verify results.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/missions
 icon: /ui/icon.svg
@@ -107,7 +107,7 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: missions/v0.6.0, entry: mcp/missions }
+  source: { repo: github.com/apteva/apps, ref: missions/v0.7.0, entry: mcp/missions }
   port: 8080
   health_check: /health
   resources:
