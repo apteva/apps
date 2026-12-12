@@ -71,6 +71,7 @@ func (a *App) OnUnmount(*sdk.AppCtx) error { return nil }
 
 func (a *App) HTTPRoutes() []sdk.Route {
 	return []sdk.Route{
+		a.overviewExportRoute(),
 		{Pattern: "/delivery-health", Handler: a.handleDeliveryHealth},
 		{Pattern: "/mobile/summary", Handler: a.handleMobileSummary},
 		{Pattern: "/tasks", Handler: a.handleTasks},

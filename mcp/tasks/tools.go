@@ -252,7 +252,7 @@ func (a *App) toolCreate(ctx context.Context, app *sdk.AppCtx, args map[string]a
 	if isOperator {
 		operatorID = operator.SubjectID
 	}
-	task, created, err := a.store.Create(CreateTaskInput{AgentID: agentID, ProjectID: projectID, Title: title, Description: stringArg(args, "description"), ExpectedOutcome: stringArg(args, "expected_outcome"), Inputs: inputs, SuggestedAgentID: suggestedID, CreatedByOperatorID: operatorID, State: state, CreatedByThreadID: createdByThread, AssignedThreadID: assigned, IdempotencyKey: stringArg(args, "idempotency_key"), OperationKey: stringArg(args, "operation_key"), Schedule: schedule})
+	task, created, err := a.store.Create(CreateTaskInput{activityTrace: sdk.ActivityTrace(ctx), AgentID: agentID, ProjectID: projectID, Title: title, Description: stringArg(args, "description"), ExpectedOutcome: stringArg(args, "expected_outcome"), Inputs: inputs, SuggestedAgentID: suggestedID, CreatedByOperatorID: operatorID, State: state, CreatedByThreadID: createdByThread, AssignedThreadID: assigned, IdempotencyKey: stringArg(args, "idempotency_key"), OperationKey: stringArg(args, "operation_key"), Schedule: schedule})
 	if err != nil {
 		return nil, err
 	}

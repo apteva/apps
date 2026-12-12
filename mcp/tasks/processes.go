@@ -91,7 +91,7 @@ func (a *App) toolProcessTask(ctx context.Context, app *sdk.AppCtx, args map[str
 		if err != nil {
 			return nil, err
 		}
-		task, _, err := a.store.Create(CreateTaskInput{AgentID: agentID, ProjectID: project, Title: stringArg(args, "title"), Description: stringArg(args, "description"), AssignedThreadID: assigned, IdempotencyKey: fmt.Sprintf("processes:%d:%s:%s", c.AppInstallID, project, key), Schedule: schedule, ScheduleInitiallyPaused: schedule != nil})
+		task, _, err := a.store.Create(CreateTaskInput{activityTrace: sdk.ActivityTrace(ctx), AgentID: agentID, ProjectID: project, Title: stringArg(args, "title"), Description: stringArg(args, "description"), AssignedThreadID: assigned, IdempotencyKey: fmt.Sprintf("processes:%d:%s:%s", c.AppInstallID, project, key), Schedule: schedule, ScheduleInitiallyPaused: schedule != nil})
 		if err != nil {
 			return nil, err
 		}

@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: tasks
 display_name: Tasks
-version: 3.7.0
+version: 3.8.0
 description: Durable work, progress, schedules, occurrences, and thread assignment for Apteva agents.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/tasks
@@ -11,7 +11,7 @@ icon_style: monochrome
 tags: [productivity, agents, scheduling, automation]
 
 scopes: [project, global]
-min_apteva_version: "0.40.6"
+min_apteva_version: "0.100.44"
 
 requires:
   permissions:
@@ -21,6 +21,28 @@ requires:
     - platform.threads.write
 
 provides:
+  activity_view: tasks
+  exports:
+    - id: overview
+      contract: apteva.summary/v1
+      label: Project tasks
+      endpoint: /exports/overview
+      changes_on: [task.created, task.state_changed, task.updated]
+  publishes:
+    - name: task.created
+      activity:
+        contract: task
+        version: 1
+        action: created
+        fields: {task_id: task_id, agent_id: agent_id, trace_id: trace_id}
+    - name: task.state_changed
+      activity:
+        contract: task
+        version: 1
+        action_field: to_state
+        actions: {queued: assigned, running: started, waiting: blocked, blocked: blocked, completed: completed, failed: failed, cancelled: cancelled, draft: reopened}
+        fields: {task_id: task_id, agent_id: agent_id}
+    - name: task.updated
   http_routes:
     - prefix: /
   mcp_tools:
@@ -117,7 +139,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: tasks/v3.7.0
+    ref: tasks/v3.8.0
     entry: mcp/tasks
   image: ghcr.io/apteva/app-tasks:0.3.0
   port: 8080

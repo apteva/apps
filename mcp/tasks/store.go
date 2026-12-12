@@ -276,7 +276,7 @@ func (s *taskStore) createTx(tx *sql.Tx, input CreateTaskInput, now time.Time, e
 	if err != nil {
 		return nil, false, err
 	}
-	event, err := insertEvent(tx, TaskEvent{TaskID: id, AgentID: input.AgentID, EventType: "created",
+	event, err := insertEvent(tx, TaskEvent{Trace: input.activityTrace, TaskID: id, AgentID: input.AgentID, EventType: "created",
 		ThreadID: input.CreatedByThreadID, ToState: input.State, Data: map[string]any{
 			"title": input.Title, "assigned_thread_id": input.AssignedThreadID,
 			"schedule_kind": scheduleKind, "next_run_at": nextRun,
