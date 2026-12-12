@@ -463,19 +463,8 @@ func (a *App) runRecordingTick(workerCtx context.Context, ctx *sdk.AppCtx) error
 		time.Now().UTC().Format(time.RFC3339), projectID, time.Now().UTC().Add(-15*time.Minute).Format(time.RFC3339)); err != nil {
 		return err
 	}
-	recording, err := a.db().claimRecordingImport(projectID)
-	if err != nil {
+	if err := a.drainRecordings(workerCtx, ctx); err != nil {
 		return err
-	}
-	if recording != nil {
-		if err := a.importRecording(workerCtx, ctx, recording); err != nil {
-			if errors.Is(err, errRecordingStorageUnbound) {
-				a.db().markRecordingProviderOnly(recording.ID, recording.ImportStartedAt)
-			} else {
-				a.db().failRecordingImport(recording.ID, err, recording.ImportStartedAt)
-				ctx.Logger().Warn("recording import", "recording", recording.ID, "call", recording.CallID, "err", err)
-			}
-		}
 	}
 	if err := a.reconcileProviderRecording(ctx); err != nil {
 		ctx.Logger().Warn("recording reconciliation", "err", err)
@@ -563,6 +552,7 @@ func (a *App) importRecording(workerCtx context.Context, ctx *sdk.AppCtx, record
 	if !storageBound {
 		return errRecordingStorageUnbound
 	}
+	recordingStage(importCtx, "reading", "", "")
 	path, size, err := a.downloadProviderRecording(importCtx, ctx, recording, fields)
 	if err != nil {
 		return err
@@ -586,6 +576,7 @@ func (a *App) importRecording(workerCtx context.Context, ctx *sdk.AppCtx, record
 	}
 	uploadRow := *recording
 	uploadRow.Format = storedFormat
+	recordingStage(importCtx, "uploading", "", "")
 	file, err := storageClient.upload(importCtx, recording.ProjectID, &uploadRow, storedPath)
 	if err != nil {
 		return err
@@ -918,6 +909,24 @@ func (a *App) handleRecordings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.Trim(strings.TrimPrefix(r.URL.Path, "/recordings/"), "/")
+	if path == "queue" {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", 405)
+			return
+		}
+		if phoneUserFrom(r) != nil {
+			http.Error(w, "operator required", 403)
+			return
+		}
+		snapshot, err := a.recordingQueue(r.Context(), projectID)
+		if err != nil {
+			http.Error(w, "load recording queue", 500)
+			return
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		writeJSON(w, snapshot)
+		return
+	}
 	if path == "" {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1009,6 +1018,22 @@ func (a *App) serveRecordingContent(w http.ResponseWriter, r *http.Request, ctx 
 	r = r.WithContext(context.WithValue(playbackCtx, playbackDownloadContextKey{}, settings.MaxFileBytes))
 	key := fmt.Sprintf("%s:%s:%d:%s:%s:%d", recording.ProjectID, recording.ID, recording.StorageFileID, recording.CompletedAt, variant, settings.MaxFileBytes)
 	file, err := cachedRecording(r.Context(), key, resourceRecordingBuild(r.Context(), ctx, func() (string, error) {
+		if variant != recordingVariantOriginal && recording.StorageStatus == "stored" && recording.StorageFileID > 0 && recordingPlaybackFormat(recording) == "mp3" {
+			pcmKey := fmt.Sprintf("%s:%s:%d:%s:pcm:%d:%d", recording.ProjectID, recording.ID, recording.StorageFileID, recording.CompletedAt, settings.MaxFileBytes, recording.Channels)
+			pcm, err := cachedAudio(r.Context(), pcmKey, true, func() (string, error) {
+				compressed, _, err := newRecordingStorageClient().download(r.Context(), recording.ProjectID, recording.StorageFileID, "mp3")
+				if err != nil {
+					return "", err
+				}
+				defer os.Remove(compressed)
+				return decodeRecordingMP3(r.Context(), compressed, recording.Channels)
+			})
+			if err != nil {
+				return "", err
+			}
+			defer pcm.Close()
+			return buildRecordingVariant(pcm.Name(), variant, r.Context())
+		}
 		var path string
 		var err error
 		if recording.StorageFileID > 0 && recording.StorageStatus == "stored" {

@@ -1,3 +1,4 @@
+import RecordingQueue from "./RecordingQueue";
 import { panelCalls, needsRecordingRefresh } from "./call-panel-state";
 import AutoAnswerSettings,{AutoAnswerAvailability} from "./AutoAnswerSettings";
 import type {NetworkPolicyView} from "../frontend/src/network-policy";
@@ -1009,6 +1010,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
   const [loading, setLoading] = useState(false);
   const [ending, setEnding] = useState("");
   const [now, setNow] = useState(() => Date.now());
+  const [queueOpen, setQueueOpen] = useState(false);
   const [recordingSettings, setRecordingSettings] = useState<RecordingSettings | null>(null);
   const [recordingRows, setRecordings] = useState<Recording[]>([]);
   const recordings = useMemo(() => recordingRows.filter(r => r.call_id === selectedId), [recordingRows, selectedId]);
@@ -1582,6 +1584,8 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
             <option value="wav">Store WAV · lossless</option>
           </select>
         ) : null}
+        {recordingSettings && <button type="button" className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-muted"
+          aria-expanded={queueOpen} aria-controls="recording-queue" onClick={()=>setQueueOpen(open=>!open)}>Recording queue</button>}
         <NetworkCheckControl phone={phone} state={phoneState}/>
         <button
           type="button"
@@ -1593,6 +1597,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
         </button>
       </header>
 
+      {recordingSettings && queueOpen && <RecordingQueue key={withProject("/recordings/queue")} url={withProject("/recordings/queue")} />}
       {ringing.length > 0 ? (
         <div className="shrink-0 border-b border-border px-4 py-2 space-y-2">
           {ringing.map((call) => (

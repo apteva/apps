@@ -91,43 +91,47 @@ func prepareRTCOpusBundle(root, platform string, metadata []byte, assets fs.FS) 
 	if err := json.Unmarshal(metadata, &manifest); err != nil || manifest.Schema != "telephony-opus/v1" || manifest.Version != "1.5.2" {
 		return "", "", errors.New("invalid bundled Opus manifest")
 	}
+	filename := "libopus.so.0"
+	if strings.HasPrefix(platform, "darwin-") {
+		filename = "libopus.0.dylib"
+	}
+	return prepareCodecBundle(root, platform, manifest, assets, "opus", filename, rtcOpusLicense)
+}
+
+func prepareCodecBundle(root, platform string, manifest rtcOpusBundle, assets fs.FS, codec, filename string, license []byte) (string, string, error) {
 	entry, ok := manifest.Libraries[platform]
 	if !ok || filepath.Base(entry.Asset) != entry.Asset || entry.Bytes <= 0 || entry.Bytes > 8<<20 {
-		return "", "", errors.New("no supported bundled Opus library")
+		return "", "", errors.New("no supported bundled " + codec + " library")
 	}
-	compressed, err := fs.ReadFile(assets, "native/opus/assets/"+entry.Asset)
+	compressed, err := fs.ReadFile(assets, "native/"+codec+"/assets/"+entry.Asset)
 	if err != nil || !rtcOpusDigest(compressed, entry.CompressedSHA256) {
-		return "", "", errors.New("bundled Opus archive verification failed")
+		return "", "", errors.New("bundled " + codec + " archive verification failed")
 	}
 	z, err := gzip.NewReader(bytes.NewReader(compressed))
 	if err != nil {
-		return "", "", errors.New("invalid bundled Opus archive")
+		return "", "", errors.New("invalid bundled " + codec + " archive")
 	}
 	defer z.Close()
 	library, err := io.ReadAll(io.LimitReader(z, entry.Bytes+1))
 	if err != nil || int64(len(library)) != entry.Bytes || !rtcOpusDigest(library, entry.SHA256) {
-		return "", "", errors.New("bundled Opus library verification failed")
+		return "", "", errors.New("bundled " + codec + " library verification failed")
 	}
 	// Content-addressed, versioned app cache. Refuse links before any writes.
 	root, err = rtcOpusPrivateRoot(root)
 	if err != nil {
 		return "", "", err
 	}
-	dir := filepath.Join(root, "opus-"+manifest.Version, entry.SHA256)
+	dir := filepath.Join(root, codec+"-"+manifest.Version, entry.SHA256)
 	if err := rtcOpusPrivateDir(dir); err != nil {
 		return "", "", err
 	}
-	if err := rtcOpusInstallNotice(dir); err != nil {
+	if err := installCodecNotice(dir, license); err != nil {
 		return "", "", err
-	}
-	filename := "libopus.so.0"
-	if strings.HasPrefix(platform, "darwin-") {
-		filename = "libopus.0.dylib"
 	}
 	path := filepath.Join(dir, filename)
 	if info, err := os.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() {
-			return "", "", errors.New("bundled Opus cache is not a regular file")
+			return "", "", errors.New("bundled " + codec + " cache is not a regular file")
 		}
 		var cached []byte
 		if info.Size() == entry.Bytes {
@@ -139,7 +143,7 @@ func prepareRTCOpusBundle(root, platform string, metadata []byte, assets fs.FS) 
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", "", err
 	}
-	f, err := os.CreateTemp(dir, ".opus-")
+	f, err := os.CreateTemp(dir, ".codec-")
 	if err != nil {
 		return "", "", err
 	}
@@ -228,15 +232,15 @@ func rtcOpusPrivateRoot(root string) (string, error) {
 	return root, nil
 }
 
-func rtcOpusInstallNotice(dir string) error {
+func installCodecNotice(dir string, license []byte) error {
 	path := filepath.Join(dir, "COPYING")
 	if info, err := os.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() {
-			return errors.New("invalid Opus license cache")
+			return errors.New("invalid codec license cache")
 		}
-		if info.Size() == int64(len(rtcOpusLicense)) {
-			data, err := rtcOpusReadCache(path, int64(len(rtcOpusLicense)))
-			if err == nil && bytes.Equal(data, rtcOpusLicense) {
+		if info.Size() == int64(len(license)) {
+			data, err := rtcOpusReadCache(path, int64(len(license)))
+			if err == nil && bytes.Equal(data, license) {
 				return nil
 			}
 		}
@@ -248,7 +252,7 @@ func rtcOpusInstallNotice(dir string) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if _, err = f.Write(rtcOpusLicense); err == nil {
+	if _, err = f.Write(license); err == nil {
 		err = f.Chmod(0400)
 	}
 	closeErr := f.Close()

@@ -49,7 +49,7 @@ const manifestYAML = `schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.37.0
+version: 0.38.0
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -480,7 +480,7 @@ runtime:
     traffic_classes: [sip_media, webrtc_media]
     defaults:
       workloads:
-        recording_import: {concurrency: 1, queue: 8, weight: 2}
+        recording_import: {concurrency: 2, queue: 8, weight: 2}
         recording_playback: {concurrency: 1, queue: 8, weight: 2}
         maintenance: {concurrency: 1, queue: 8, weight: 1}
         diagnostics: {concurrency: 4, queue: 16, weight: 4}
@@ -519,7 +519,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.37.0
+    ref: telephony/v0.38.0
     entry: mcp/telephony
   port: 8080
   health_check: /health
@@ -593,6 +593,7 @@ type App struct {
 	legacyAdmission    atomic.Uint32
 	legacyWork         atomic.Int64
 	recordingWriters   atomic.Int64
+	recordingPipeline  recordingPipeline
 	legacyLifecycleMu  sync.Mutex
 	legacyDeployment   string
 	legacyGeneration   int64
@@ -838,8 +839,8 @@ func (a *App) Workers() []sdk.Worker {
 			Run:      a.runLifecycleTick,
 		},
 		{
-			Name:     "recording-import",
-			Workload: "recording_import",
+			Name: "recording-import",
+			// Each claim takes its own recording_import workload permit.
 			Schedule: "@every 5s",
 			Run:      a.runRecordingTick,
 		},
