@@ -143,3 +143,14 @@ test("watchers read live calls unless they ask for history",async()=>{
  const f=fixture("company login");await f.client.listCalls();await f.client.listLiveCalls();
  expect(f.requests.map(r=>r.url.searchParams.get("view"))).toEqual([null,"live"]);
 });
+
+test("a history snapshot never clears a live offer's network check guard", async () => {
+  const f = fixture();
+  await f.client.listLiveCalls();
+  expect(f.client.networkChecksAllowed).toBe(false);
+  f.setState("completed");
+  await f.client.listHistorySnapshot();
+  expect(f.client.networkChecksAllowed).toBe(false);
+  await f.client.listLiveCalls();
+  expect(f.client.networkChecksAllowed).toBe(true);
+});

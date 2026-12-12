@@ -998,9 +998,8 @@ function useInboundRingtone(active:boolean,reportAttempt:()=>((stage:NativeRingt
 
 function CallsView({ projectId, installId, visible = true, showCalls }: NativePanelProps & {visible?:boolean; showCalls?:()=>void}) {
   const layout = usePanelWidth();
-  const [liveCalls, setLiveCalls] = useState<Call[]>([]);
-  const [history, setHistory] = useState<Call[]>([]);
-  const calls = useMemo(() => panelCalls(liveCalls, history), [liveCalls, history]);
+  const [calls, setCalls] = useState<Call[]>([]);
+  const latestLive = useRef<Call[]>([]);
   const liveRevision = useRef(0);
   const [callsLoaded, setCallsLoaded] = useState(false);
   const [callsError, setCallsError] = useState("");
@@ -1152,7 +1151,9 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
   const receiveCalls = useCallback((raw: TelephonyCall[]) => {
     const list = raw.map(call => normalizeCall(call as RawCall));
     liveRevision.current++;
-    setLiveCalls(list);
+    latestLive.current = list;
+    // Keep completed calls as they age out of the ten-minute live window.
+    setCalls(previous => panelCalls(list, previous));
     setCallsLoaded(true);
     setCallsError("");
 
@@ -1165,13 +1166,17 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
     setLoading(true);
     try {
       const revision = liveRevision.current;
-      const recent = telephony.listCalls(request.signal).then(list => {
-        if (!request.signal.aborted) setHistory(list.map(call => normalizeCall(call as RawCall)));
+      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(10000)]);
+      const recent = telephony.listHistorySnapshot(signal).then(list => {
+        if (!signal.aborted) setCalls(panelCalls(latestLive.current, list.map(call => normalizeCall(call as RawCall))));
       }).catch(() => {
-        if (!request.signal.aborted) { setHistory([]); setStatus("Recent history unavailable. Refresh to retry."); }
+        if (!request.signal.aborted) {
+          setCalls(panelCalls(latestLive.current, []));
+          setStatus("Recent history unavailable. Refresh to retry.");
+        }
       });
       if (!historyOnly) {
-        const live = await telephony.listLiveCalls(request.signal);
+        const live = await telephony.listLiveCalls(signal);
         if (!request.signal.aborted && revision === liveRevision.current) receiveCalls(live);
       }
       await recent;
@@ -1247,6 +1252,13 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
       onFailure: sample => {
         setLoading(false);
         if(sample.operation==="callback"){setStatus("Call UI callback failed; server read succeeded.");return;}
+        if (sample.status === 401 || sample.status === 403) {
+          callsRequest.current?.abort();
+          latestLive.current = [];
+          setCalls([]);
+          setCallsLoaded(false);
+          setSelectedId("");
+        }
         const response = sample.category==="http" ? `HTTP ${sample.status}` : sample.category.replaceAll("_"," ");
         setCallsError(`Call refresh failed (${response}, ${Math.round(sample.fetchMs)} ms, ${sample.trigger}): ${(sample.error as Error).message || "request failed"}`);
       },

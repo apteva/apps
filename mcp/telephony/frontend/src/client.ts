@@ -309,16 +309,20 @@ export class TelephonyClient {
 
   /** The latest calls, up to 100, finished ones included. */
   listCalls(signal?: AbortSignal,requestID?:string): Promise<Call[]> {return this.readCalls("history",signal,requestID);}
+  /** Read history beside a live watcher without changing its incoming-call guard. */
+  listHistorySnapshot(signal?:AbortSignal):Promise<Call[]> { return this.readCalls("history",signal,undefined,false); }
   /** Calls in progress, and those that ended in the last few minutes. Use this to refresh live screens. */
   listLiveCalls(signal?: AbortSignal,requestID?:string): Promise<Call[]> {return this.readCalls("live",signal,requestID);}
-  private async readCalls(view:CallView,signal?: AbortSignal,requestID=`tel-${diagnosticID()}`): Promise<Call[]> {
+  private async readCalls(view:CallView,signal?: AbortSignal,requestID=`tel-${diagnosticID()}`,observeIncoming=true): Promise<Call[]> {
     const result = await this.get<{ calls: Call[] }>(this.path(view==="live"?"/calls?view=live":"/calls"), { signal,headers:{"X-Request-ID":requestID} });
     if (!Array.isArray(result?.calls) || result.calls.some(c => !c || typeof c.id !== "string" || typeof c.status !== "string" || (c.ring_offers != null && (!Array.isArray(c.ring_offers) || c.ring_offers.some(o=>!o || typeof o.id!=="string" || typeof o.kind!=="string" || typeof o.destination_id!=="string"))))) {
       throw new TelephonyInvalidResponseError(requestID);
     }
     signal?.throwIfAborted();
-    this.incomingPending=result.calls.some(isIncomingBrowserCall);
- if(this.incomingPending)this.cancelNetworkChecks();
+    if (observeIncoming) {
+      this.incomingPending=result.calls.some(isIncomingBrowserCall);
+      if(this.incomingPending)this.cancelNetworkChecks();
+    }
     return result.calls;
   }
 

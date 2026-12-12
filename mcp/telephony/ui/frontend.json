@@ -3,7 +3,7 @@
   "app": "telephony",
   "version": "0.37.0",
   "client": {
-    "path": "/ui/frontend/client-40ceed759e57695a.mjs",
-    "sha256": "40ceed759e57695a01251aa7c081150799fdf3db5ca689b70f4520ef1a5464f8"
+    "path": "/ui/frontend/client-bb340066c6890ee0.mjs",
+    "sha256": "bb340066c6890ee09defa2579f8978aa3d3702976bef81ecf94a622ba106e88c"
   }
 }
