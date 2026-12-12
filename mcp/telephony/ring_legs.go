@@ -39,7 +39,7 @@ func validRingSIPURI(uri string) bool {
 	return (strings.HasPrefix(uri, "sip:") || strings.HasPrefix(uri, "sips:")) && strings.Contains(uri, "@")
 }
 
-func (a *App) runRingLegTick(_ context.Context, ctx *sdk.AppCtx) error {
+func (a *App) runRingLegTick(work context.Context, ctx *sdk.AppCtx) error {
 	if ctx.CurrentProject() == "" {
 		return nil
 	}
@@ -49,10 +49,14 @@ func (a *App) runRingLegTick(_ context.Context, ctx *sdk.AppCtx) error {
 	// were already canceled. Reconcile those terminal legs too so the offer
 	// fails promptly instead of waiting for a phone that is no longer ringing.
 	// A canceled leg without a provider ID has nothing left to reconcile until
-	// its late callback supplies that ID. Exclude it from the bounded work batch
+	// its late callback supplies that ID. Exclude it from the work list
 	// so uncertain requests cannot starve newly answered calls. An in-flight
 	// placement is likewise picked up once its child call record exists.
-	rows, err := ctx.AppDB().Query(`SELECT l.id,l.call_id,l.offer_id FROM (SELECT id FROM call_legs INDEXED BY idx_call_legs_active WHERE project_id=? AND status NOT IN ('finished','canceled') UNION SELECT legs.id FROM call_offers offers INDEXED BY idx_call_offers_call_active CROSS JOIN call_legs legs WHERE offers.project_id=? AND offers.status='offered' AND legs.offer_id=offers.id AND legs.offer_id<>'') candidates JOIN call_legs l ON l.id=candidates.id JOIN calls child ON child.id=l.id JOIN call_offers o ON o.id=l.offer_id WHERE l.project_id=? AND (l.status<>'cancel_pending' OR child.carrier_sid<>'' OR o.status='offered') ORDER BY COALESCE(NULLIF(child.answered_at,''),'9999'),l.started_at LIMIT 100`, ctx.CurrentProject(), ctx.CurrentProject(), ctx.CurrentProject())
+	rows, err := ctx.AppDB().Query(`SELECT l.id,l.call_id,l.offer_id FROM (SELECT id FROM call_legs INDEXED BY idx_call_legs_active WHERE project_id=? AND status NOT IN ('finished','canceled') UNION SELECT legs.id FROM call_offers offers INDEXED BY idx_call_offers_call_active CROSS JOIN call_legs legs WHERE offers.project_id=? AND offers.status='offered' AND legs.offer_id=offers.id AND legs.offer_id<>'') candidates JOIN call_legs l ON l.id=candidates.id JOIN calls child ON child.id=l.id JOIN call_offers o ON o.id=l.offer_id
+        JOIN calls parent ON parent.id=l.call_id
+        WHERE l.project_id=?
+        AND NOT (l.status='connected' AND o.status='claimed' AND parent.status IN ('answered','in-progress')
+            AND child.status IN ('answered','in-progress')) AND (l.status<>'cancel_pending' OR child.carrier_sid<>'' OR o.status='offered') ORDER BY COALESCE(NULLIF(child.answered_at,''),'9999'),l.started_at,l.id`, ctx.CurrentProject(), ctx.CurrentProject(), ctx.CurrentProject())
 	if err != nil {
 		return err
 	}
@@ -72,6 +76,9 @@ func (a *App) runRingLegTick(_ context.Context, ctx *sdk.AppCtx) error {
 		return err
 	}
 	for _, l := range legs {
+		if err := work.Err(); err != nil {
+			return err
+		}
 		if err := a.reconcileRingLeg(ctx, l.id, l.parent, l.offer); err != nil {
 			ctx.Logger().Warn("reconcile ring leg", "call", l.parent, "leg", l.id, "err", err)
 		}
@@ -304,21 +311,34 @@ func (a *App) handleRingPeerSocket(w http.ResponseWriter, r *http.Request, row *
 		ticker := time.NewTicker(250 * time.Millisecond)
 		defer ticker.Stop()
 		screened := false
+		failures := 0
 		for {
 			select {
 			case <-done:
 				return
 			case <-ticker.C:
 				current, err := a.db().findCall(row.ID)
-				if err != nil || current == nil || isTerminalStatus(current.Status) {
+				state := ""
+				if err == nil && childSide {
+					state = a.forwardLegState(row.ID)
+				}
+				if err != nil || state == "unknown" {
+					// A read error is not a hangup. Allow two short retries,
+					// without granting a new attachment on uncertain state.
+					failures++
+					if failures >= 3 {
+						_ = conn.Close()
+						return
+					}
+					ticker.Reset(100 * time.Millisecond)
+					continue
+				}
+				failures = 0
+				if current == nil || isTerminalStatus(current.Status) || state == "ended" {
 					_ = conn.Close()
 					return
 				}
 				if childSide {
-					if a.forwardLegState(row.ID) == "ended" {
-						_ = conn.Close()
-						return
-					}
 					if !screened && (current.Status == "answered" || current.Status == "in-progress") {
 						// Once per leg: the announcement and the accept key,
 						// when the outside number asks for them. A read that
@@ -390,27 +410,20 @@ func (a *App) claimAnsweredRingLeg(childID string) error {
 // forwardLegState is where an outside leg stands for its offer or transfer:
 // offered while it rings, claimed once it has the caller, ended otherwise.
 func (a *App) forwardLegState(childID string) string {
-	var offer, transfer string
-	if err := a.db().db.QueryRow(`SELECT offer_id,transfer_id FROM call_legs WHERE id=?`, childID).Scan(&offer, &transfer); err != nil {
+	var state string
+	err := a.db().db.QueryRow(`SELECT CASE
+        WHEN l.transfer_id<>'' THEN CASE WHEN t.status='ringing' THEN 'offered'
+            WHEN t.status='answered' AND t.leg_id=l.id THEN 'claimed' ELSE 'ended' END
+        WHEN o.status IN ('offered','claimed') THEN o.status ELSE 'ended' END
+        FROM call_legs l LEFT JOIN call_transfers t ON t.id=l.transfer_id
+        LEFT JOIN call_offers o ON o.id=l.offer_id WHERE l.id=?`, childID).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
 		return "ended"
 	}
-	var status string
-	if transfer != "" {
-		var leg string
-		_ = a.db().db.QueryRow(`SELECT status,leg_id FROM call_transfers WHERE id=?`, transfer).Scan(&status, &leg)
-		switch {
-		case status == transferRinging:
-			return "offered"
-		case status == transferAnswered && leg == childID:
-			return "claimed"
-		}
-		return "ended"
+	if err != nil {
+		return "unknown"
 	}
-	_ = a.db().db.QueryRow(`SELECT status FROM call_offers WHERE id=?`, offer).Scan(&status)
-	if status == "offered" || status == "claimed" {
-		return status
-	}
-	return "ended"
+	return state
 }
 
 // runForwardScreening runs an answered outside leg's announcement and accept

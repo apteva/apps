@@ -321,3 +321,31 @@ test("pickup evidence distinguishes receipt from unconfirmed display and rington
  await expect(inspector.getByText("No retained evidence",{exact:true}).first()).toBeVisible();
  await expect(inspector.getByText(/Receipt ACKs confirm receipt only/)).toBeVisible();
 });
+
+test("live calls survive 100 newer calls and recordings stay with their selected call", async ({page}) => {
+  await fixture(page);
+  const old = {id:"ongoing",status:"in-progress",to_number:"+15550000000",placed_at:"2026-01-01T10:00:00Z"};
+  const history = Array.from({length:100}, (_,i)=>({
+    id:"recent-"+i,status:"completed",to_number:"+1555111"+String(i).padStart(4,"0"),placed_at:"2026-01-01T11:00:00Z"
+  }));
+  await page.route("**/calls?**", route=>{
+    const params=new URL(route.request().url()).searchParams;
+    return route.fulfill({json:{calls:params.get("view")==="live"?[old]:history}});
+  });
+  let release!:()=>void;
+  const wait = new Promise<void>(resolve=>{release=resolve});
+  await page.route("**/recordings/?**",async route=>{
+    const id=new URL(route.request().url()).searchParams.get("call_id");
+    if(id==="recent-0")await wait;
+    await route.fulfill({json:{recordings:[{id:"rec-"+id,call_id:id,storage_status:"stored",provider_recording_id:"provider-"+id}]}});
+  });
+  await page.goto("/");
+  await expect(page.getByText("1 active / 100 recent",{exact:true})).toBeVisible();
+  await page.getByRole("button",{name:/in-progress.*15550000000/}).click();
+  await expect(page.getByText("provider-ongoing",{exact:true})).toBeVisible();
+  await page.getByRole("button",{name:/completed.*15551110000/}).click();
+  await expect(page.getByText("provider-ongoing",{exact:true})).toHaveCount(0);
+  await expect(page.getByRole("button",{name:"Delete",exact:true})).toHaveCount(0);
+  release();
+  await expect(page.getByText("provider-recent-0",{exact:true})).toBeVisible();
+});

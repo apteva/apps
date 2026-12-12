@@ -327,12 +327,17 @@ const forwardLateIDWait = 10 * time.Minute
 // runTransferLegTick follows the outside legs of transfers. It reads nothing
 // while no transfer rings and none is connected to an outside number. A
 // canceled leg without a provider ID has nothing to hang up until that ID
-// arrives, so it stays out of the bounded batch until then.
+// arrives, so it stays out of the work list until then.
 func (a *App) runTransferLegTick(ctx *sdk.AppCtx) error {
 	rows, err := ctx.AppDB().Query(`SELECT l.id,l.call_id,l.transfer_id FROM call_legs l INDEXED BY idx_call_legs_active LEFT JOIN calls child ON child.id=l.id
+        LEFT JOIN calls parent ON parent.id=l.call_id
+        LEFT JOIN call_transfers tr ON tr.id=l.transfer_id
 		WHERE l.project_id=? AND l.status NOT IN ('finished','canceled') AND l.transfer_id<>''
-		AND (l.status<>'cancel_pending' OR COALESCE(child.carrier_sid,'')<>'' OR l.started_at<?)
-		ORDER BY l.started_at LIMIT 100`, ctx.CurrentProject(), ringTime(time.Now().Add(-forwardLateIDWait)))
+		AND NOT (l.status='connected' AND COALESCE(tr.status,'')='answered' AND tr.leg_id=l.id
+            AND COALESCE(parent.status,'') IN ('answered','in-progress')
+            AND COALESCE(child.status,'') IN ('answered','in-progress'))
+        AND (l.status<>'cancel_pending' OR COALESCE(child.carrier_sid,'')<>'' OR l.started_at<?)
+		ORDER BY l.started_at,l.id`, ctx.CurrentProject(), ringTime(time.Now().Add(-forwardLateIDWait)))
 	if err != nil {
 		return err
 	}
