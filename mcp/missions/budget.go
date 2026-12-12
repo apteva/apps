@@ -88,10 +88,6 @@ type AgentUsage struct {
 	Calls   int64   `json:"calls"`
 }
 
-func (s *store) saveBudget(missionID int64, in BudgetInput) error {
-	return writeBudget(s.db, missionID, in)
-}
-
 func writeBudget(db interface {
 	Exec(string, ...any) (sql.Result, error)
 }, missionID int64, in BudgetInput) error {

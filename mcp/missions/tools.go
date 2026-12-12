@@ -52,7 +52,7 @@ func (a *App) tools() []sdk.Tool {
 		},
 		{
 			Name:        "mission_get",
-			Description: "Read a single mission. Use mission_list for a project overview. Returns its state, each check with evidence and percent, spend against the limits, open questions, recent history and the team. Call it before acting on a mission and whenever you are unsure where it stands.",
+			Description: "Read a single mission with the control_revision needed for mission_set_limits, mission_answer and mission_resume. Use mission_list for a project overview. Returns its state, each check with evidence and percent, spend against the limits, open questions, recent history and the team. Call it before acting on a mission and whenever you are unsure where it stands.",
 			InputSchema: object(nil, map[string]any{"mission_id": id}), HandlerCtx: a.toolGet,
 		},
 		{
@@ -100,7 +100,8 @@ func (a *App) tools() []sdk.Tool {
 	props["lead_agent_id"] = map[string]any{"type": "integer", "minimum": 1, "description": "Existing running project lead. Omit to propose creating one Manager at launch."}
 	props["judge_agent_id"] = map[string]any{"type": "integer", "minimum": 1, "description": "Optional existing running reviewer. Defaults to the lead."}
 	preview.InputSchema["properties"] = props
-	return append(tools, preview, a.listTool(), a.launchTool())
+	tools = append(tools, preview, a.listTool(), a.launchTool())
+	return append(tools, a.controlTools()...)
 }
 
 func str(args map[string]any, key string) string {
@@ -223,6 +224,8 @@ func (a *App) toolGet(ctx context.Context, app *sdk.AppCtx, args map[string]any)
 		if !ok || raw < 1 || float64(int64(raw)) != raw {
 			return nil, errors.New("pass a mission_id from mission_list")
 		}
+		a.watching.Lock()
+		defer a.watching.Unlock()
 		m, err := a.store.Get(sdk.CallerFrom(ctx).ProjectID, int64(raw))
 		if err != nil {
 			return nil, err
