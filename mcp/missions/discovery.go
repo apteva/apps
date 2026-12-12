@@ -14,13 +14,17 @@ const projectRead = "missions.read_project"
 // The gateway supplies both the caller and the grants for this installation.
 // Neither a thread name nor absence from the agent directory proves identity.
 func projectReader(ctx context.Context, app *sdk.AppCtx) bool {
+	return conversationGrant(ctx, app, projectRead)
+}
+
+func conversationGrant(ctx context.Context, app *sdk.AppCtx, permission string) bool {
 	c := sdk.CallerFrom(ctx)
-	if c == nil || app == nil || c.AgentID <= 0 || c.AppInstallID != 0 || c.ProjectID == "" || c.ProjectID != app.CurrentProject() || c.ThreadRole != "conversation" || c.ThreadID == "" {
+	if c == nil || app == nil || c.AgentID <= 0 || c.AppInstallID != 0 || c.SubjectID != "" || c.SubjectType != "" || c.ThreadID == "main" || c.ProjectID == "" || c.ProjectID != app.CurrentProject() || c.ThreadRole != "conversation" || c.ThreadID == "" {
 		return false
 	}
 	for _, g := range c.Grants {
-		if g.Permission == projectRead && g.Effect == "allow" && g.Resource == "*" {
-			return c.Allows(projectRead, "*")
+		if g.Permission == permission && g.Effect == "allow" && g.Resource == "*" {
+			return c.Allows(permission, "*")
 		}
 	}
 	return false

@@ -24,6 +24,8 @@ provides:
   permissions:
     - name: missions.read_project
       description: "Allow this agent to list and inspect all missions in this project from a conversation. Requires an explicit grant. Does not allow edits."
+    - name: missions.launch
+      description: "Launch a reviewed draft from an operator conversation. Grant only to a trusted operator Helper. Separate from project read access."
   activity_view: progress
   exports:
     - id: overview
@@ -69,8 +71,9 @@ provides:
     - { name: mission_report, description: "Record a milestone or a blocker, or ask the operator a question." }
     - { name: mission_check,  description: "Submit evidence for a check, or as the judge set how far the check is met." }
     - { name: mission_finish, description: "Propose that the mission is complete. Accepted only when every check is fully met." }
-    - { name: mission_preview, description: "Create a draft or revise it by mission ID and draft_revision, even in an empty project. Omit the lead to propose a Manager at launch. The lead reviews by default. Only the operator can launch this draft in Missions." }
+    - { name: mission_preview, description: "Create a draft or revise it by mission ID and draft_revision, even in an empty project. Omit the lead to propose a Manager at launch. The lead reviews by default. Wait for operator approval before using mission_launch." }
     - { name: mission_list, description: "List all project missions across teams. Filter by status or list open missions. Requires a conversation with a project read grant." }
+    - { name: mission_launch, description: "Launch a saved mission by ID and reviewed draft_revision on explicit operator instruction in chat. Uses the existing draft and team limits." }
   ui_panels:
     - slot: project.page
       label: Missions

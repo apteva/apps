@@ -1,3 +1,5 @@
+import managerPolicy from "./manager.json";
+
 export interface MissionScope {
   appName: string;
   installId: number;
@@ -53,9 +55,9 @@ async function createManager(scope: MissionScope, revision: string) {
     bound_app_install_ids: a2a ? [scope.installId, a2a.install_id] : [scope.installId],
     capabilities: [{
       name: "apteva-server",
-      allowed_tools: ["agents_list", "agents_get", "agents_create", "agents_start", "apps_list", "agents_send_event"],
+      allowed_tools: managerPolicy.tools,
     }],
-    directive: "Wait for a mission brief. Read mission_get before acting. Follow the running-a-mission skill. Work only in this project. Create only the approved specialists, label them as instructed and attach Missions, A2A if available, and only the apps needed for their roles. Delegate via agent_ask or agents_send_event. Verify evidence against the checks and respect the designated reviewer. Obey spending, time and team limits. Ask before changing or sharing files, spending money, deleting data or taking external actions. Report blockers with mission_report.",
+    directive: managerPolicy.directive,
   });
   if (manager.status === "stopped") throw Error(manager.warning || "Start the existing Manager in Agents, then retry this draft.");
   if (!Number.isSafeInteger(manager.id) || manager.id <= 0 || manager.project_id !== scope.projectId)

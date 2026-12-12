@@ -110,7 +110,7 @@ func (a *App) toolPreview(ctx context.Context, app *sdk.AppCtx, args map[string]
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"mission": saved, "launched": false, "next": "Open Missions to review and launch. No agents were created. To revise, pass this mission ID and draft_revision."}, nil
+	return map[string]any{"mission": saved, "launched": false, "next": "No agents were created. Show the plan and limits. Wait for explicit approval. When the operator asks to launch in chat, use mission_launch with the exact mission_id and draft_revision. To revise, use mission_preview."}, nil
 }
 
 func (a *App) saveDraft(ctx context.Context, app *sdk.AppCtx, missionID int64, revision string, in CreateInput) (*Mission, error) {
@@ -222,26 +222,24 @@ func (a *App) reviewDraft(w http.ResponseWriter, r *http.Request, app *sdk.AppCt
 		http.Error(w, errStaleDraft.Error(), 409)
 		return
 	}
-	if action != "discard" {
-		if action == "prepare" && (m.LeadAgentID != 0 || input.ManagerID != 0) || action == "launch" && m.LeadAgentID == 0 && input.ManagerID <= 0 {
+	if action == "prepare" {
+		if m.LeadAgentID != 0 || input.ManagerID != 0 {
 			http.Error(w, "invalid manager selection", 400)
 			return
 		}
-		lead, judge := m.LeadName, m.JudgeName
-		if err := resolveDraftTeam(app, m, input.ManagerID); err != nil {
+		if err := checkDraftTeam(app, m, 0); err != nil {
 			fail(w, err)
 			return
 		}
-		if lead != m.LeadName || judge != m.JudgeName {
-			http.Error(w, "team changed, revise the draft", 409)
-			return
-		}
-		if action == "prepare" {
-			writeJSON(w, 200, map[string]string{"revision": m.DraftRevision})
-			return
-		}
+		writeJSON(w, 200, map[string]string{"revision": m.DraftRevision})
+		return
 	}
-	m, err := a.store.transitionDraft(r.Context(), m, action == "launch")
+	var err error
+	if action == "launch" {
+		m, err = a.launchDraft(r.Context(), app, m, input.ManagerID)
+	} else {
+		m, err = a.store.transitionDraft(r.Context(), m, false)
+	}
 	if errors.Is(err, errStaleDraft) {
 		http.Error(w, err.Error(), 409)
 		return
@@ -250,13 +248,37 @@ func (a *App) reviewDraft(w http.ResponseWriter, r *http.Request, app *sdk.AppCt
 		fail(w, err)
 		return
 	}
-	if action == "launch" {
-		if err = a.briefTeam(app, m); err != nil {
-			fail(w, err)
-			return
-		}
-	}
 	writeJSON(w, 200, map[string]any{"mission": m})
+}
+
+func checkDraftTeam(app *sdk.AppCtx, m *Mission, managerID int64) error {
+	lead, judge := m.LeadName, m.JudgeName
+	if err := resolveDraftTeam(app, m, managerID); err != nil {
+		return err
+	}
+	if lead != m.LeadName || judge != m.JudgeName {
+		return errors.New("team changed, revise the draft")
+	}
+	return nil
+}
+
+// Both operator surfaces validate the team again immediately before the
+// same compare-and-swap. Only the winning transition sends briefings.
+func (a *App) launchDraft(ctx context.Context, app *sdk.AppCtx, m *Mission, managerID int64) (*Mission, error) {
+	if m.LeadAgentID == 0 && managerID <= 0 {
+		return nil, errors.New("create the approved Manager before launch")
+	}
+	if err := checkDraftTeam(app, m, managerID); err != nil {
+		return nil, err
+	}
+	launched, err := a.store.transitionDraft(ctx, m, true)
+	if err != nil {
+		return nil, err
+	}
+	if err = a.briefTeam(app, launched); err != nil {
+		return nil, err
+	}
+	return launched, nil
 }
 
 // Compare and transition in one transaction. Only its winner may brief agents.

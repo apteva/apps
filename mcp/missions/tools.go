@@ -26,7 +26,7 @@ func (a *App) tools() []sdk.Tool {
 	tools := []sdk.Tool{
 		{
 			Name:        "mission_start",
-			Description: "Create a new running mission for explicit direct automation only. Existing drafts require operator launch in Missions. Start once the operator has agreed an outcome, the checks that say when it is done, and the limits. The lead builds and runs the team; the judge decides how far each check is met. The lead defaults to you and the judge defaults to the lead. Reuse a stable idempotency_key on retries.",
+			Description: "Create a new running mission for explicit direct automation only. For saved drafts use mission_launch after operator approval. Start once the operator has agreed an outcome, the checks that say when it is done, and the limits. The lead builds and runs the team; the judge decides how far each check is met. The lead defaults to you and the judge defaults to the lead. Reuse a stable idempotency_key on retries.",
 			InputSchema: object([]string{"outcome", "checks"}, map[string]any{
 				"outcome": map[string]any{"type": "string", "description": "What should be true at the end, in the operator's words."},
 				"title":   map[string]any{"type": "string", "description": "Short name shown in lists."},
@@ -86,7 +86,7 @@ func (a *App) tools() []sdk.Tool {
 	}
 	preview := tools[0]
 	preview.Name = "mission_preview"
-	preview.Description = "Save a draft mission. Omit mission_id and draft_revision for a new plan. To replace your draft, use mission_get then pass its mission_id and draft_revision with the full revised plan. Supply outcome, checks, max_agents, hours and a token or USD budget. Works in empty projects. Omit lead_agent_id to propose a new Manager. Omit judge_agent_id for lead review. No agents or work start until operator approval in Missions."
+	preview.Description = "Save a draft mission. Omit mission_id and draft_revision for a new plan. To replace your draft, use mission_get then pass its mission_id and draft_revision with the full revised plan. Supply outcome, checks, max_agents, hours and a token or USD budget. Works in empty projects. Omit lead_agent_id to propose a new Manager. Omit judge_agent_id for lead review. No agents or work start until the operator explicitly asks to launch. Use mission_launch for that request."
 	preview.HandlerCtx = a.toolPreview
 	preview.Meta = nil
 	preview.InputSchema = maps.Clone(tools[0].InputSchema)
@@ -101,7 +101,7 @@ func (a *App) tools() []sdk.Tool {
 	props["lead_agent_id"] = map[string]any{"type": "integer", "minimum": 1, "description": "Existing running project lead. Omit to propose creating one Manager at launch."}
 	props["judge_agent_id"] = map[string]any{"type": "integer", "minimum": 1, "description": "Optional existing running reviewer. Defaults to the lead."}
 	preview.InputSchema["properties"] = props
-	return append(tools, preview, a.listTool())
+	return append(tools, preview, a.listTool(), a.launchTool())
 }
 
 func str(args map[string]any, key string) string {
