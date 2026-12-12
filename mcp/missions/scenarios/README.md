@@ -39,11 +39,7 @@ simulator. Pass an explicit provider and model so the lead can select the same
 model for its specialist. The simulator has no publishing or payment integration.
 
 The operator driver in `../approval_scenario_test.go` resolves real Conversations
-cards and checks their recorded status. It also closes each Missions question
-through the operator API and grants the simulator a single-use permit after
-approval. Only the chat verdict carries the revised amount or release code.
-The test exercises these apps together with a scripted operator. It does not
-assume that clicking a card automatically resolves a Missions question.
+cards and checks their recorded status. The operator grants the simulator a single-use permit for the approved proposal. The chat verdict supplies the revised amount and release code. No second decision is required in Missions.
 
 The live specialist uses read-only preflight. The fixture's Go tests also try
 unauthorized launches, the wrong amount and replay against the commit path.

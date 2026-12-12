@@ -103,7 +103,7 @@ func (a *App) briefTeam(app *sdk.AppCtx, mission *Mission) error {
 	return nil
 }
 
-func (a *App) report(app *sdk.AppCtx, m *Mission, actor int64, kind, text string) error {
+func (a *App) report(m *Mission, actor int64, kind, text string) error {
 	a.watching.Lock()
 	defer a.watching.Unlock()
 	m, err := a.store.Get(m.ProjectID, m.ID)
@@ -117,22 +117,11 @@ func (a *App) report(app *sdk.AppCtx, m *Mission, actor int64, kind, text string
 	if !open(m) {
 		return fmt.Errorf("mission %d is %s; nothing more can be reported", m.ID, m.Status)
 	}
-	switch kind {
-	case "milestone", "blocker":
-		if err := a.store.AddEvent(m, kind, actor, text, false); err != nil {
-			return err
-		}
-	case "question":
-		if err := a.store.AddEvent(m, kind, actor, text, true); err != nil {
-			return err
-		}
-		if m.Status == statusRunning {
-			if err := a.store.SetStatus(m.ID, statusWaiting, "question"); err != nil {
-				return err
-			}
-		}
-	default:
-		return errors.New("kind must be milestone, blocker or question")
+	if kind != "milestone" && kind != "blocker" {
+		return errors.New("kind must be milestone or blocker. Use an authorized communication app for clarification or approval")
+	}
+	if err := a.store.AddEvent(m, kind, actor, text); err != nil {
+		return err
 	}
 	return a.store.Touch(m.ID)
 }
@@ -144,7 +133,7 @@ func (a *App) evidence(app *sdk.AppCtx, m *Mission, check *Check, actor int64, t
 	if err := a.store.AddEvidence(m.ID, check.ID, actor, text); err != nil {
 		return err
 	}
-	if err := a.store.AddEvent(m, "evidence", actor, fmt.Sprintf("Check %d: %s", check.Position, text), false); err != nil {
+	if err := a.store.AddEvent(m, "evidence", actor, fmt.Sprintf("Check %d: %s", check.Position, text)); err != nil {
 		return err
 	}
 	_ = a.store.Touch(m.ID)
@@ -187,7 +176,7 @@ func (a *App) verdict(app *sdk.AppCtx, m *Mission, check *Check, actor int64, op
 	if operator {
 		who = "Operator"
 	}
-	if err := a.store.AddEvent(m, "verdict", actor, fmt.Sprintf("%s set check %d to %d%%: %s", who, check.Position, percent, reason), false); err != nil {
+	if err := a.store.AddEvent(m, "verdict", actor, fmt.Sprintf("%s set check %d to %d%%: %s", who, check.Position, percent, reason)); err != nil {
 		return err
 	}
 	_ = a.store.Touch(m.ID)
@@ -212,8 +201,6 @@ func (a *App) finish(app *sdk.AppCtx, m *Mission, actor int64, summary string) e
 	switch {
 	case m.Status == statusPaused:
 		return fmt.Errorf("mission %d is paused by the operator; it can be finished once the operator resumes it", m.ID)
-	case m.Status == statusWaiting && m.WaitingReason == "question":
-		return fmt.Errorf("mission %d is waiting for the operator's answer; it can be finished once that arrives", m.ID)
 	case m.Status == statusWaiting:
 		return fmt.Errorf("mission %d is waiting for the operator (%s); it can be finished once the operator resumes it", m.ID, m.WaitingReason)
 	}
@@ -237,9 +224,8 @@ func (a *App) end(app *sdk.AppCtx, m *Mission, status string, actor int64, summa
 	if err := a.store.SetStatus(m.ID, status, ""); err != nil {
 		return err
 	}
-	_ = a.store.CloseQuestions(m.ID)
 	m.Status = status
-	if err := a.store.AddEvent(m, "finished", actor, strings.TrimSpace(summary), false); err != nil {
+	if err := a.store.AddEvent(m, "finished", actor, strings.TrimSpace(summary)); err != nil {
 		return err
 	}
 	if report, err := a.buildReport(m, summary); err == nil {
@@ -324,18 +310,11 @@ func (a *App) applyControl(app *sdk.AppCtx, m *Mission, action string, body cont
 		if err := a.store.SetStatus(m.ID, statusPaused, ""); err != nil {
 			return err
 		}
-		_ = a.store.AddEvent(m, "status", 0, "Paused by the operator", false)
+		_ = a.store.AddEvent(m, "status", 0, "Paused by the operator")
 		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("the operator paused the mission. Pause every agent carrying the label %s now and start nothing new until you are told to resume.", m.Label))
 	case "resume":
 		if m.Status == statusRunning {
 			return nil // A retry must not wake the lead again.
-		}
-		questions, err := a.store.OpenQuestions(m.ID)
-		if err != nil {
-			return err
-		}
-		if questions > 0 {
-			return errors.New("answer the open question in Missions before resuming")
 		}
 		if err := a.overLimit(app, m); err != nil {
 			return err
@@ -344,47 +323,10 @@ func (a *App) applyControl(app *sdk.AppCtx, m *Mission, action string, body cont
 			return err
 		}
 		_ = a.store.Touch(m.ID)
-		if err := a.store.AddEvent(m, "status", body.actor, "Resumed by the operator", false); err != nil {
+		if err := a.store.AddEvent(m, "status", body.actor, "Resumed by the operator"); err != nil {
 			return err
 		}
-		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("the operator resumed the mission. Read mission_get for updated limits and operator answers. Resume every agent carrying the label %s and continue.", m.Label))
-	case "answer":
-		answer := strings.TrimSpace(body.Text)
-		if answer == "" {
-			return errors.New("text is required")
-		}
-		count, err := a.store.OpenQuestions(m.ID)
-		if err != nil {
-			return err
-		}
-		if count == 0 {
-			return errors.New("there is no open question")
-		}
-		resumeOnAnswer := m.Status == statusWaiting && m.WaitingReason == "question" && (body.QuestionID == 0 || count == 1)
-		if resumeOnAnswer {
-			if err := a.overLimit(app, m); err != nil {
-				return err
-			}
-		}
-		if body.QuestionID > 0 {
-			answer = fmt.Sprintf("Question #%d: %s", body.QuestionID, answer)
-		}
-		if err := a.store.recordAnswer(m, body.QuestionID, body.actor, answer); err != nil {
-			return err
-		}
-		if resumeOnAnswer {
-			if err := a.store.SetStatus(m.ID, statusRunning, ""); err != nil {
-				return err
-			}
-		}
-		_ = a.store.Touch(m.ID)
-		if m.Status == statusRunning || resumeOnAnswer {
-			message := "the operator answered: " + answer
-			if body.QuestionID > 0 {
-				message += " Read mission_get for all operator answers before continuing."
-			}
-			a.tell(app, m, m.LeadAgentID, message)
-		}
+		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("the operator resumed the mission. Read mission_get for updated limits and approval requirements. Resume every agent carrying the label %s and continue. %s", m.Label, communicationGuidance))
 	case "limits":
 		budget, deadline := m.BudgetUSD, m.DeadlineAt
 		if body.MaxAgents != nil {
@@ -453,7 +395,7 @@ func (a *App) applyControl(app *sdk.AppCtx, m *Mission, action string, body cont
 			return err
 		}
 		m.Budget = fresh
-		if err := a.store.AddEvent(m, "limit", body.actor, "Operator changed the limits. "+limitsText(m)+" "+m.Budget.Line, false); err != nil {
+		if err := a.store.AddEvent(m, "limit", body.actor, "Operator changed the limits. "+limitsText(m)+" "+m.Budget.Line); err != nil {
 			return err
 		}
 		// A hard stop the mission is already past holds now, not at the
@@ -469,14 +411,13 @@ func (a *App) applyControl(app *sdk.AppCtx, m *Mission, action string, body cont
 	case "cancel":
 		return a.end(app, m, statusCancelled, 0, strings.TrimSpace("Cancelled by the operator. "+body.Text))
 	default:
-		return errors.New("action must be pause, resume, answer, limits, stop or cancel")
+		return errors.New("action must be pause, resume, limits, stop or cancel")
 	}
 	return nil
 }
 
 type controlBody struct {
 	actor        int64
-	QuestionID   int64    `json:"question_id"`
 	MaxAgents    *int     `json:"max_agents"`
 	Text         string   `json:"text"`
 	BudgetUSD    *float64 `json:"budget_usd"`

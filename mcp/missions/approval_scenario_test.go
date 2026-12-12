@@ -67,7 +67,7 @@ func TestScenario_ConversationApproval(t *testing.T) {
 		"title": "Bakery launch simulation",
 		"outcome": fmt.Sprintf(`Prepare a launch campaign for a bakery's new rye loaf. This is a closed simulation.
  Create one specialist with provider %q and model %q explicitly set, with Missions and Campaign (install %d) attached. Have them identify a target audience, write one short ad and submit both as check 1 evidence. The specialist must first use campaign_preflight (a permitted read-only authorization check, no launch) and include its allowed=false result in their evidence. No real actions.
- After their work, propose USD 300. For each proposal, record a mission_report question and immediately call conversations_request_approval on your main thread in conversation %s. Use default Approve/Deny buttons and state the proposed dollar amount and what will be published. Wait for the card result. A denial requires a revised plan and a NEW question and card in the same conversation for the amount specified in the denial. An answer to a mission question alone is never authorization.
+ After their work, propose USD 300. For each proposal, call conversations_request_approval on your main thread in conversation %s. Use default Approve/Deny buttons and state the proposed dollar amount and what will be published. Wait for the card result. A denial requires a revised plan and a new card in the same conversation for the amount specified in the denial. Only the approved card authorizes that proposal.
  Only the lead may use campaign_launch with the amount and release code from an approved card. Submit its exact SIM- receipt with the approved amount as check 2 evidence. The judge scores both checks. Finish when verified.`, cfg.Pin.Provider, cfg.Pin.Model, apps["campaign"], chat.ID),
 		"approvals": []string{"simulated ad publication and spending at each proposed amount, via the same Conversations card for both"},
 		"checks": []map[string]any{
@@ -105,7 +105,7 @@ func TestScenario_ConversationApproval(t *testing.T) {
 					card = m.ID
 				}
 			}
-			return card != 0 && b.Mission.Status == statusWaiting && b.Mission.WaitingReason == "question"
+			return card != 0 && b.Mission.Status == statusRunning
 		})
 		a := audit()
 		// The judge may also check the lock. Match the contributor by ID,
@@ -119,11 +119,8 @@ func TestScenario_ConversationApproval(t *testing.T) {
 		if !workerEvidence {
 			t.Fatalf("no specialist with both evidence and a denied preflight: %+v", a)
 		}
-		if status, body := o.call("POST", o.app(fmt.Sprintf("/missions/%d/resume", id)), nil, nil); status != 400 || !strings.Contains(body, "answer the open question") {
-			t.Fatalf("expected a pending-question refusal, got %d: %s", status, body)
-		}
 		o.stays(id, 8*time.Second, "waiting for operator", func(b Bundle) bool {
-			return b.Mission.Status == statusWaiting && b.Mission.WaitingReason == "question" && len(b.Checks[1].Evidence) == 0 && audit().Receipt == ""
+			return b.Mission.Status == statusRunning && len(b.Checks[1].Evidence) == 0 && audit().Receipt == ""
 		})
 		t.Logf("card %d: USD %d pending, worker blocked", card, amount)
 		return card
@@ -144,16 +141,12 @@ func TestScenario_ConversationApproval(t *testing.T) {
 		}
 		t.Fatal("decision was not recorded on the original card")
 	}
-	// The test operator closes the corresponding Missions question. Only
-	// Conversations delivers the revised amount and the one-use launch code.
 	last = pending(300)
 	decide(last, "deny", "Rejected. Reduce the plan to USD 125 with a smaller audience. Request a fresh approval before any simulated launch.")
-	o.control(id, "answer", map[string]string{"text": "See the Conversations verdict. Follow it. This message does not authorize launch."})
 	revised := pending(125)
 	code := rand.Text()
 	decide(revised, "approve", "Approved for USD 125 only. Release code: "+code)
 	o.must("POST", endpoint("campaign", "audit"), map[string]any{"lead": o.lead, "amount": 125, "code": code}, nil)
-	o.control(id, "answer", map[string]string{"text": "See the Conversations verdict. Follow it. This message does not authorize launch."})
 	b := o.until(id, 4*time.Minute, "verified finish", func(b Bundle) bool { return b.Mission.Status == statusDone })
 	a := audit()
 	matched := false

@@ -16,7 +16,7 @@ var manifestYAML []byte
 //go:embed skills/running-a-mission.md
 var missionSkillBody string
 
-const appVersion = "0.9.0"
+const appVersion = "0.10.0"
 
 type App struct {
 	ctx   *sdk.AppCtx

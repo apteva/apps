@@ -92,7 +92,6 @@ interface MissionEvent {
   body?: string;
   percent: number;
   spent_usd: number;
-  open?: boolean;
   created_at: string;
 }
 
@@ -129,7 +128,7 @@ const statusLabel: Record<string, string> = {
 };
 
 const waitingText: Record<string, string> = {
-  question: "The team asked a question.",
+  operator: "Review the previous request in history before resuming. Use a connected app for clarification.",
   budget: "The budget is used up.",
   deadline: "The time limit has passed.",
   stalled: "The team stopped making progress.",
@@ -510,7 +509,6 @@ function History({ events }: { events: MissionEvent[] }) {
 function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: () => void }) {
   const [bundle, setBundle] = useState<Bundle | null>(null);
   const [error, setError] = useState("");
-  const [answer, setAnswer] = useState("");
   const [budget, setBudget] = useState("");
   const [busy, setBusy] = useState(false);
   const [overrule, setOverrule] = useState<{ check: number; percent: string; reason: string } | null>(null);
@@ -547,14 +545,13 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
   }
   const { mission, checks, team, events } = bundle;
   const isOpen = ["running", "paused", "waiting"].includes(mission.status);
-  const questions = events.filter((event) => event.open);
   const button = "rounded border border-border px-3 py-1.5 text-xs text-text hover:bg-bg-hover disabled:opacity-50";
   const budgetHeld = mission.budget?.hard_stop && mission.budget.over;
   const expired = !!mission.deadline_at && Date.parse(mission.deadline_at) <= Date.now();
   const waitingMessage = budgetHeld ? waitingText.budget
     : expired ? waitingText.deadline
     : mission.waiting_reason === "budget" || mission.waiting_reason === "deadline"
-      ? questions.length ? "Answer the open question before resuming." : "Limits updated. Resume when ready."
+      ? "Limits updated. Resume when ready."
       : waitingText[mission.waiting_reason || ""] || "The mission is waiting for you.";
   const inTokens = (mission.budget?.budget_tokens || 0) > 0;
   const hasLimit = inTokens || mission.budget_usd > 0;
@@ -602,34 +599,17 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
       {mission.status === "waiting" && (
         <div className="rounded border border-warn/30 bg-warn/10 p-4">
           <div className="text-sm font-medium text-warn">{waitingMessage}</div>
-          {questions.map((question) => (
-            <p key={question.id} className="mt-2 text-sm text-text">
-              {question.body}
-            </p>
-          ))}
-          {questions.length > 0 && (
-            <div className="mt-3 flex gap-2">
-              <input className="flex-1 rounded border border-border bg-bg-input px-3 py-2 text-sm text-text" value={answer} onChange={(event) => setAnswer(event.target.value)} placeholder="Your answer" />
-              <button type="button" disabled={busy || !answer.trim() || (mission.waiting_reason === "question" && (budgetHeld || expired))} className={button} onClick={() => act("answer", { text: answer }).then(() => setAnswer(""))}>
-                {mission.waiting_reason === "question" ? "Send answer" : "Save answer"}
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {budgetControls}
+            {expired && (
+              <button type="button" disabled={busy} className={button} onClick={() => act("limits", { add_hours: 2 })}>
+                Add 2 hours
               </button>
-            </div>
-          )}
-          {(mission.waiting_reason !== "question" || budgetHeld || expired) && (
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              {budgetControls}
-              {expired && (
-                <button type="button" disabled={busy} className={button} onClick={() => act("limits", { add_hours: 2 })}>
-                  Add 2 hours
-                </button>
-              )}
-              {mission.waiting_reason !== "question" && (
-                <button type="button" disabled={busy || questions.length > 0 || budgetHeld || expired} className={button} onClick={() => act("resume")}>
-                  Resume
-                </button>
-              )}
-            </div>
-          )}
+            )}
+            <button type="button" disabled={busy || budgetHeld || expired} className={button} onClick={() => act("resume")}>
+              Resume
+            </button>
+          </div>
         </div>
       )}
 
@@ -679,7 +659,7 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
               </button>
             )}
             {mission.status === "paused" && (
-              <button type="button" disabled={busy || questions.length > 0 || budgetHeld || expired} className={button} onClick={() => act("resume")}>
+              <button type="button" disabled={busy || budgetHeld || expired} className={button} onClick={() => act("resume")}>
                 Resume
               </button>
             )}

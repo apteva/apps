@@ -52,15 +52,15 @@ func (a *App) tools() []sdk.Tool {
 		},
 		{
 			Name:        "mission_get",
-			Description: "Read a single mission with the control_revision needed for mission_set_limits and mission_resume. Use mission_list for a project overview. Returns its state, each check with evidence and percent, spend against the limits, open questions, recent history and the team. Call it before acting on a mission and whenever you are unsure where it stands.",
+			Description: "Read a single mission with the control_revision needed for mission_set_limits and mission_resume. Use mission_list for a project overview. Returns its state, each check with evidence and percent, spend against the limits, recent history and the team. Call it before acting on a mission and whenever you are unsure where it stands.",
 			InputSchema: object(nil, map[string]any{"mission_id": id}), HandlerCtx: a.toolGet,
 		},
 		{
 			Name:        "mission_report",
-			Description: "Record progress on a mission. kind milestone: something real is finished. kind blocker: you are stuck and say why. kind question: the operator must decide or approve; the mission waits for the answer, which arrives as an event.",
+			Description: "Record a completed milestone or a blocker in mission history. This does not send a message or pause the mission. " + communicationGuidance,
 			InputSchema: object([]string{"kind", "text"}, map[string]any{
 				"mission_id": id,
-				"kind":       map[string]any{"type": "string", "enum": []string{"milestone", "blocker", "question"}},
+				"kind":       map[string]any{"type": "string", "enum": []string{"milestone", "blocker"}},
 				"text":       map[string]any{"type": "string"},
 			}), Meta: wake, HandlerCtx: a.toolReport,
 		},
@@ -245,12 +245,12 @@ func (a *App) toolReport(ctx context.Context, app *sdk.AppCtx, args map[string]a
 		return nil, err
 	}
 	kind := str(args, "kind")
-	if err := a.report(app, m, agentID, kind, str(args, "text")); err != nil {
+	if err := a.report(m, agentID, kind, str(args, "text")); err != nil {
 		return nil, err
 	}
 	out := map[string]any{"mission_id": m.ID, "recorded": kind, "budget": a.budgetLine(m, agentID)}
-	if kind == "question" {
-		out["next"] = "The mission is waiting for the operator. The answer arrives as an event; do not act on the question until then."
+	if kind == "blocker" {
+		out["next"] = communicationGuidance
 	}
 	return out, nil
 }

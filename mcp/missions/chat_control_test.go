@@ -49,14 +49,15 @@ func TestChatControlsWaitingBudget(t *testing.T) {
 	if err := f.app.watchOne(context.Background(), f.ctx, f.mission(id), start.Add(18*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.app.report(f.ctx, f.mission(id), lead, "question", "Change the limit?"); err != nil {
+	// Simulate the blocker after the old budget hold in Mission Lab.
+	if err := f.app.report(f.mission(id), lead, "blocker", "Budget exhausted"); err != nil {
 		t.Fatal(err)
 	}
 	b := f.review(id)
 	before := len(f.p.sent)
 	c := controlCaller()
 	if _, err := f.chat(c, "mission_resume", id, b.ControlRevision, nil); err == nil {
-		t.Fatal("resumed with a question")
+		t.Fatal("resumed over budget")
 	}
 	changed, err := f.chat(c, "mission_set_limits", id, b.ControlRevision, map[string]any{"budget_tokens": 0})
 	if err != nil {
@@ -67,22 +68,14 @@ func TestChatControlsWaitingBudget(t *testing.T) {
 		t.Fatal(changed)
 	}
 	rev := changed["control_revision"].(int64)
-	if changed["open_questions"] != 1 || changed["status"] != statusWaiting {
-		t.Fatal("changing limits cleared the question")
-	}
-	if _, err := f.chat(c, "mission_resume", id, rev, nil); err == nil || !strings.Contains(err.Error(), "in Missions") {
-		t.Fatal("resume did not direct the operator to Missions", err)
+	if _, present := changed["open_questions"]; present || changed["status"] != statusWaiting {
+		t.Fatal("unexpected question workflow or automatic resume")
 	}
 	for _, tool := range []string{"mission_set_limits", "mission_resume"} {
 		if _, err := f.chat(c, tool, id, rev, map[string]any{"question_id": b.Events[0].ID, "text": "yes"}); err == nil {
 			t.Fatal("accepted an answer via", tool)
 		}
 	}
-	code, _ := f.http("POST", "/missions/"+itoa(id)+"/answer", map[string]any{"text": "Remove the token limit only"})
-	if code != 200 || len(f.p.sent) != before {
-		t.Fatal("operator answer must leave the budget hold in place", code)
-	}
-	rev = f.review(id).ControlRevision
 	result, err := f.chat(c, "mission_resume", id, rev, nil)
 	if err != nil || result["status"] != statusRunning || len(f.p.sent) != before+1 {
 		t.Fatal(result, err)
@@ -91,8 +84,8 @@ func TestChatControlsWaitingBudget(t *testing.T) {
 		t.Fatal("replayed resume")
 	}
 	events := f.review(id).Events
-	if events[0].AgentID != helper || events[1].AgentID != 0 || events[2].AgentID != helper {
-		t.Fatal("expected Helper resume, operator answer and Helper limit change")
+	if events[0].AgentID != helper || events[1].AgentID != helper || events[2].Kind != "blocker" {
+		t.Fatal("expected Helper resume and limit change after the blocker")
 	}
 }
 

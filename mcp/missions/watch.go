@@ -217,7 +217,7 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 		if found.Unpriced > 0 && !m.SpendUnpriced {
 			m.SpendUnpriced = true
 			if m.BudgetUSD > 0 {
-				_ = a.store.AddEvent(m, "notice", 0, "The team's model reports no cost per call, so spend in dollars is not measured. Tokens are counted; set a token budget to follow this mission.", false)
+				_ = a.store.AddEvent(m, "notice", 0, "The team's model reports no cost per call, so spend in dollars is not measured. Tokens are counted; set a token budget to follow this mission.")
 			}
 		}
 		if !latest.IsZero() && m.StallNudges > 0 {
@@ -263,7 +263,7 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 		if err := a.store.SetStallNudges(m.ID, 1); err != nil {
 			return err
 		}
-		_ = a.store.AddEvent(m, "nudge", 0, fmt.Sprintf("No activity for %d minutes; the lead was reminded.", int(quiet.Minutes())), false)
+		_ = a.store.AddEvent(m, "nudge", 0, fmt.Sprintf("No activity for %d minutes; the lead was reminded.", int(quiet.Minutes())))
 		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("nothing has happened for %d minutes and the mission stands at %d%%. Read it with mission_get and continue, or report a blocker with mission_report.", int(quiet.Minutes()), m.Percent))
 	}
 	return nil
@@ -276,7 +276,7 @@ func (a *App) hold(app *sdk.AppCtx, m *Mission, reason, text string) error {
 		return err
 	}
 	m.Status, m.WaitingReason = statusWaiting, reason
-	if err := a.store.AddEvent(m, "limit", 0, text+" The mission is waiting for the operator.", false); err != nil {
+	if err := a.store.AddEvent(m, "limit", 0, text+" The mission is waiting for the operator."); err != nil {
 		return err
 	}
 	a.tell(app, m, m.LeadAgentID, fmt.Sprintf("%s Pause every agent carrying the label %s now and start nothing new until the operator resumes the mission.", text, m.Label))
@@ -310,16 +310,16 @@ func (a *App) budgetWatch(app *sdk.AppCtx, m *Mission, b *Budget, now time.Time)
 			text := fmt.Sprintf("%d%% of the budget is used and the mission is %d%% done. %s", b.UsedPercent, m.Percent, b.Line)
 			if at == 100 {
 				text = "the budget is used up and the mission is " + fmt.Sprintf("%d%%", m.Percent) + " done. It keeps running. Report with mission_report what is left, how much more it needs and why, and cut whatever is not essential. " + b.Line
-				_ = a.store.AddEvent(m, "budget", 0, "The mission is over its budget. "+b.Line, false)
+				_ = a.store.AddEvent(m, "budget", 0, "The mission is over its budget. "+b.Line)
 			} else {
-				_ = a.store.AddEvent(m, "budget", 0, fmt.Sprintf("%d%% of the budget is used at %d%% done.", b.UsedPercent, m.Percent), false)
+				_ = a.store.AddEvent(m, "budget", 0, fmt.Sprintf("%d%% of the budget is used at %d%% done.", b.UsedPercent, m.Percent))
 			}
 			a.tell(app, m, m.LeadAgentID, text)
 		}
 	}
 	if b.PaceOver && notified != b.paceKey(now) {
 		notified = b.paceKey(now)
-		_ = a.store.AddEvent(m, "budget", 0, "The pace is used up: "+b.paceText()+".", false)
+		_ = a.store.AddEvent(m, "budget", 0, "The pace is used up: "+b.paceText()+".")
 		a.tell(app, m, m.LeadAgentID, "the pace for this "+b.PaceWindow+" is used up ("+b.paceText()+"). The mission keeps running; slow the team down until the next "+b.PaceWindow+": keep fewer agents active and wait longer between steps.")
 	}
 	if marks != b.marks || notified != b.paceNotified {
