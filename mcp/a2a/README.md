@@ -10,6 +10,12 @@ the installation's A2A node: it owns the stable node ID, generates cards for
 local attached agents, stores inbound authoritative tasks and outbound task
 records, and communicates with configured peer installations.
 
+## Project overview (v0.8.0)
+
+The authenticated overview export counts active exchanges, requests waiting
+for input and completed exchanges. Counts follow the existing task ledger.
+The export omits participants, correlations and message content.
+
 ## Live team activity (v0.7.0)
 
 This version needs a server that supports AppBus activity mappings from

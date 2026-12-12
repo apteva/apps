@@ -78,6 +78,7 @@ func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 
 func (a *App) HTTPRoutes() []sdk.Route {
 	return []sdk.Route{
+		a.overviewExportRoute(),
 		{Pattern: "/tasks", Handler: a.handlePanelTasks},
 		{Pattern: "/tasks/", Handler: a.handleTaskItem},
 		{Pattern: "/overview", Handler: a.handleOverview},

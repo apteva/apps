@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: storage
 display_name: Storage
-version: 0.15.2
+version: 0.16.0
 description: |
   File storage for Apteva agents and human teams. Read images, PDF pages,
   DOCX body text and UTF-8 text into agent context with files_read. Upload bytes,
@@ -23,7 +23,7 @@ icon_style: monochrome
 tags: [storage, files, cdn, upload]
 
 scopes: [project, global]
-min_apteva_version: "0.10.0"
+min_apteva_version: "0.100.44"
 
 requires:
   permissions:
@@ -61,6 +61,21 @@ requires:
       hint: "Bind an S3 / R2 / B2 / Hetzner / Scaleway / Vultr Object Storage connection to host blobs in the cloud. Without this, files live on local disk."
 
 provides:
+  activity_view: files
+  exports:
+    - id: overview
+      contract: apteva.summary/v1
+      label: Project files
+      endpoint: /exports/overview
+      permissions: [files.read]
+      changes_on: [file.added, file.updated, file.deleted]
+  publishes:
+    - name: file.added
+      description: A file was added, or an upload reused an existing file.
+    - name: file.updated
+      description: A file's metadata or location changed.
+    - name: file.deleted
+      description: A file was removed or marked deleted.
   http_routes:
     - prefix: /
     - prefix: /public/files/
@@ -202,7 +217,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: storage/v0.15.2
+    ref: storage/v0.16.0
     entry: mcp/storage
   port: 8080
   health_check: /health

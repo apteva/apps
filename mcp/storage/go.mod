@@ -3,7 +3,7 @@ module github.com/apteva/apps/mcp/storage
 go 1.26.8
 
 require (
-	github.com/apteva/app-sdk v0.128.0
+	github.com/apteva/app-sdk v0.131.0
 	github.com/google/uuid v1.6.0
 	github.com/klippa-app/go-pdfium v1.19.2
 	github.com/minio/minio-go/v7 v7.1.0
