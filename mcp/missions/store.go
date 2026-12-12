@@ -437,7 +437,7 @@ func (s *store) Events(id int64, limit int) ([]Event, error) {
 	if limit <= 0 {
 		limit = maxEventsInGet
 	}
-	rows, err := s.db.Query(`SELECT id,kind,agent_id,body,percent,spent_usd,open,created_at FROM mission_events WHERE mission_id=? ORDER BY id DESC LIMIT ?`, id, limit)
+	rows, err := s.db.Query(`SELECT id,kind,agent_id,body,percent,spent_usd,open,created_at FROM mission_events WHERE mission_id=? AND (open=1 OR id IN (SELECT id FROM mission_events WHERE mission_id=? ORDER BY id DESC LIMIT ?)) ORDER BY id DESC`, id, id, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -473,6 +473,34 @@ func (s *store) AddEvent(m *Mission, kind string, agentID int64, body string, op
 	}
 	_, err = s.db.Exec(`UPDATE missions SET updated_at=? WHERE id=?`, now, m.ID)
 	return err
+}
+
+// Only the dashboard's combined answer can address all displayed questions.
+func (s *store) recordAnswer(m *Mission, questionID, actor int64, answer string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE mission_events SET open=0 WHERE mission_id=? AND kind='question' AND open=1 AND (?=0 OR id=?)`, m.ID, questionID, questionID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return errors.New("question is not open on this mission")
+	}
+	now := nowUTC()
+	if _, err = tx.Exec(`INSERT INTO mission_events (mission_id,kind,agent_id,body,percent,spent_usd,open,created_at) VALUES (?,'answer',?,?,?,?,0,?)`, m.ID, actor, answer, m.Percent, m.SpentUSD, now); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("UPDATE missions SET updated_at=? WHERE id=?", now, m.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *store) CloseQuestions(id int64) error {
@@ -564,9 +592,19 @@ func (s *store) SetReport(id int64, report string) error {
 	return err
 }
 
-func (s *store) SetLimits(id int64, budget float64, deadline string) error {
-	_, err := s.db.Exec(`UPDATE missions SET budget_usd=?,deadline_at=?,updated_at=? WHERE id=?`, budget, deadline, nowUTC(), id)
-	return err
+func (s *store) SetLimits(m *Mission, in BudgetInput) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`UPDATE missions SET budget_usd=?,deadline_at=?,max_agents=?,updated_at=? WHERE id=?`, m.BudgetUSD, m.DeadlineAt, m.MaxAgents, nowUTC(), m.ID); err != nil {
+		return err
+	}
+	if err = writeBudget(tx, m.ID, in); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *store) Touch(id int64) error {

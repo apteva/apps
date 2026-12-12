@@ -177,6 +177,16 @@ func (a *App) pass(ctx context.Context, app *sdk.AppCtx, projectID string, id in
 	return a.watchOne(ctx, app, m, now)
 }
 
+func specialistCount(team []Member) int {
+	count := 0
+	for _, member := range team {
+		if member.Role == "member" {
+			count++
+		}
+	}
+	return count
+}
+
 func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now time.Time) error {
 	team, err := a.team(app, m)
 	if err != nil {
@@ -235,12 +245,7 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 		return a.hold(app, m, "deadline", "The time limit has passed.")
 	}
 	if m.MaxAgents > 0 {
-		count := 0
-		for _, member := range team {
-			if member.Role == "member" {
-				count++
-			}
-		}
+		count := specialistCount(team)
 		if count > m.MaxAgents {
 			return a.hold(app, m, "team size", fmt.Sprintf("The team has %d agents; the mission allows %d.", count, m.MaxAgents))
 		}

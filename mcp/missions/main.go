@@ -16,12 +16,12 @@ var manifestYAML []byte
 //go:embed skills/running-a-mission.md
 var missionSkillBody string
 
-const appVersion = "0.7.0"
+const appVersion = "0.8.0"
 
 type App struct {
 	ctx   *sdk.AppCtx
 	store *store
-	// watching serialises usage passes, so no model call is counted twice.
+	// Serialize usage passes, operator controls and changes to mission holds.
 	watching   sync.Mutex
 	stopEvents func()
 }
