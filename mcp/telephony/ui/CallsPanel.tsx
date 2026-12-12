@@ -1221,10 +1221,25 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
     return () => { callsRequest.current?.abort(); callsRequest.current = null; recordingsRequest.current?.abort(); };
   }, [loadCalls, loadRecordingSettings]);
 
+  const clockInterval = !visible || !calls.length ? 0
+    : calls.some(call => !TERMINAL_STATUSES.has(call.status)) ? 1000 : 60000;
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+    if (!clockInterval) return;
+    let timer: number | undefined;
+    const sync = () => {
+      window.clearInterval(timer);
+      if (!document.hidden) {
+        setNow(Date.now());
+        timer = window.setInterval(() => setNow(Date.now()), clockInterval);
+      }
+    };
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      window.clearInterval(timer);
+    };
+  }, [clockInterval]);
 
   useEffect(() => {
     const watcher = telephony.watchCalls(receiveCalls, {
@@ -1256,10 +1271,10 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
   useEffect(() => { void loadRecordings(selected?.id ?? ""); }, [selected?.id, loadRecordings]);
 
   useEffect(() => {
-    if (!selected?.id || !needsRecordingRefresh(selected, recordings)) return;
-    const timer = window.setInterval(() => void loadRecordings(selected.id), 5000);
+    if (!visible || !selected?.id || !needsRecordingRefresh(selected, recordings)) return;
+    const timer = window.setInterval(() => { if (!document.hidden) void loadRecordings(selected.id); }, 5000);
     return () => window.clearInterval(timer);
-  }, [selected?.id, selected?.recordingMode, selected?.status, selected?.answeredAt, recordings, loadRecordings]);
+  }, [visible, selected?.id, selected?.recordingMode, selected?.status, selected?.answeredAt, recordings, loadRecordings]);
 
   const activeCount = useMemo(
     () => calls.filter((call) => LIVE_STATUSES.has(call.status)).length,

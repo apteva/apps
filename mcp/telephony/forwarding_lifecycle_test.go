@@ -691,3 +691,32 @@ func TestTransferCleanupBehindConnectedCalls(t *testing.T) {
 		t.Fatal("missing leg should end")
 	}
 }
+
+func TestForwardAttachmentRequiresWinningLeg(t *testing.T) {
+	a, _, _ := outsideTransferFixture(t, nil)
+	outsideTransferAICall(t, a, "parent")
+	db := a.db().db
+	exec := func(query string) {
+		t.Helper()
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("UPDATE calls SET peer_kind='external' WHERE id='parent'")
+	exec("INSERT INTO call_transfers(id,call_id,project_id,source,status,target_kind,target_id,started_at,expires_at,leg_id) VALUES('tr','parent','project-a','ai','ringing','outside_number','mobile','','','')")
+	exec("INSERT INTO call_legs(id,call_id,project_id,direction,kind,status,started_at,transfer_id) VALUES('child','parent','project-a','outbound','pstn','ringing','','tr')")
+	check := func(want bool) {
+		t.Helper()
+		_, _, ok := a.forwardAttachment("parent", "child", true)
+		if ok != want {
+			t.Fatalf("attachment = %v, want %v", ok, want)
+		}
+	}
+	check(false)
+	exec("UPDATE call_transfers SET status='answered', leg_id='other'")
+	check(false)
+	exec("UPDATE call_transfers SET leg_id='child'")
+	check(true)
+	exec("UPDATE calls SET status='completed' WHERE id='parent'")
+	check(false)
+}

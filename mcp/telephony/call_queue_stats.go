@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"time"
 )
 
@@ -67,16 +69,31 @@ func (a *App) queueStatistics(project, queueID, fromRaw, toRaw string) (map[stri
 		return nil, errors.New("unknown queue")
 	}
 	outside := map[string]bool{}
-	destinations, err := a.listRoutingDestinations(project)
+	// No destination config, caller identity or historical calls are needed.
+	numbers, err := a.db().db.Query("SELECT id FROM routing_destinations WHERE project_id=? AND kind IN ('pstn','sip')", project)
 	if err != nil {
 		return nil, err
 	}
-	for _, d := range destinations {
-		if d.Kind == "pstn" || d.Kind == "sip" {
-			outside[d.ID] = true
+	for numbers.Next() {
+		var id string
+		if err := numbers.Scan(&id); err != nil {
+			numbers.Close()
+			return nil, err
 		}
+		outside[id] = true
 	}
-	rows, err := a.db().db.Query(`SELECT queue_id,status,entered_at,connected_at,ended_at,destination_id FROM call_queue_entries WHERE project_id=? AND entered_at>=? AND entered_at<?`, project, ringTime(from), ringTime(to))
+	err = numbers.Err()
+	numbers.Close()
+	if err != nil {
+		return nil, err
+	}
+	query := `SELECT queue_id,status,entered_at,connected_at,ended_at,destination_id FROM call_queue_entries WHERE project_id=? AND entered_at>=? AND entered_at<?`
+	args := []any{project, ringTime(from), ringTime(to)}
+	if queueID != "" {
+		query += " AND queue_id=?"
+		args = append(args, queueID)
+	}
+	rows, err := a.db().db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -91,8 +108,8 @@ func (a *App) queueStatistics(project, queueID, fromRaw, toRaw string) (map[stri
 		if s == nil {
 			continue
 		}
-		start, _ := time.Parse(time.RFC3339Nano, entered)
 		wait := func(end string) float64 {
+			start, _ := time.Parse(time.RFC3339Nano, entered)
 			at, err := time.Parse(time.RFC3339Nano, end)
 			if err != nil {
 				at = now
@@ -146,3 +163,58 @@ func (a *App) queueStatistics(project, queueID, fromRaw, toRaw string) (map[stri
 }
 
 func round1(v float64) float64 { return float64(int(v*10+0.5)) / 10 }
+
+// Administrative panels may share the same 24-hour snapshot. Keep live
+// callers and exact/custom reports on their own uncached paths.
+type queueReportCache struct {
+	mu      sync.Mutex
+	entries map[string]*queueReport
+}
+type queueReport struct {
+	ready   chan struct{}
+	result  map[string]any
+	err     error
+	expires time.Time
+}
+
+func (c *queueReportCache) read(ctx context.Context, project string, load func() (map[string]any, error)) (map[string]any, error) {
+	c.mu.Lock()
+	if entry := c.entries[project]; entry != nil && (entry.expires.IsZero() || time.Now().Before(entry.expires)) {
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-entry.ready:
+			return entry.result, entry.err
+		}
+	}
+	if c.entries == nil {
+		c.entries = make(map[string]*queueReport)
+	}
+	if len(c.entries) >= 64 {
+		for key, entry := range c.entries {
+			if !entry.expires.IsZero() {
+				delete(c.entries, key)
+				break
+			}
+		}
+		if len(c.entries) >= 64 {
+			c.mu.Unlock()
+			return load()
+		}
+	}
+	entry := &queueReport{ready: make(chan struct{})}
+	c.entries[project] = entry
+	c.mu.Unlock()
+
+	entry.result, entry.err = load()
+	c.mu.Lock()
+	if entry.err != nil {
+		delete(c.entries, project)
+	} else {
+		entry.expires = time.Now().Add(30 * time.Second)
+	}
+	close(entry.ready)
+	c.mu.Unlock()
+	return entry.result, entry.err
+}
