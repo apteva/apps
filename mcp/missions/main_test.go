@@ -833,20 +833,19 @@ func TestAHeldMissionCannotBeFinished(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, check := range checks {
-			if err := f.app.store.SetVerdict(check.ID, 100, "met", judge, false); err != nil {
-				t.Fatal(err)
-			}
+			f.must(lead, "mission_check", map[string]any{"mission_id": id, "check": check.Position, "evidence": "verified"})
+			f.must(judge, "mission_check", map[string]any{"mission_id": id, "check": check.Position, "percent": 100, "reason": "met"})
 		}
 		if err := f.app.store.SetStatus(id, held.status, held.reason); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.app.finish(f.ctx, f.mission(id), lead, "done"); err == nil {
+		if _, err := f.call(lead, "mission_finish", map[string]any{"mission_id": id, "summary": "done"}); err == nil {
 			t.Errorf("finished a mission that is %s %s", held.status, held.reason)
 		}
 		if err := f.app.store.SetStatus(id, statusRunning, ""); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.app.finish(f.ctx, f.mission(id), lead, "done"); err != nil {
+		if _, err := f.call(lead, "mission_finish", map[string]any{"mission_id": id, "summary": "done"}); err != nil {
 			t.Errorf("after the hold: %v", err)
 		}
 	}

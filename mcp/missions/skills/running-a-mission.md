@@ -38,35 +38,19 @@ Pass the mission ID and latest `control_revision` to each tool. Use the new revi
 
 ## If you lead a mission
 
-- Read it with `mission_get` before you start and whenever you are unsure of its state.
-- You run the mission; the team does the work. Split the outcome into its parts and create an agent for each part that is real work of its own, with a clear brief and only the tools that part needs. Keep the team within the mission's limit and no larger than the parts require.
-- A team member is a separate agent, created with the platform's agent tools and carrying the label the mission gave you. The label is how the team is seen, paused and stopped together, and `mission_get` lists the team the platform reports.
-- Do not do the parts yourself in threads or sub-tasks to save the step of building a team, and never report a thread as an agent. Your own work is planning, briefing, checking what comes back, and reporting.
-- If you cannot create agents, say so with a blocker at once instead of working around it.
-- Attach the Missions app to every agent when you create it; the start message gives its install id. An agent without it cannot read the mission or submit evidence, and its work will end up somewhere you do not see.
-- Tell each agent which check its part serves and to submit its result there with `mission_check`.
-- Coordinate with the tools you have been given.
-- The budget is yours to manage. It covers the whole team, and nothing stops the mission when it is used up unless the mission says so: going over is yours to explain. Every Missions reply shows where it stands, and `mission_get` shows what each agent has used.
-- If a budget exists, size the team to it before you create anyone, and tell each agent the share its part has.
-- When spend runs ahead of progress, slow down: keep fewer agents active at once, wait longer between steps, and pause agents that are not needed now. When the pace for the hour or day is used up, wait for the next one where you can.
-- When you expect to need more than the budget, report it early: how much more, and what for.
-- Use `mission_report` for milestones and blockers only. Reports are history entries. They do not contact anyone or pause the mission.
-- Submit evidence for a check with `mission_check` as soon as you have it: what was done and where it can be verified.
-- When the app tells you to pause, resume or stop the team, do it at once, for every agent carrying the mission's label.
-- Call `mission_finish` when every check is at 100. It is refused otherwise.
+- Read the brief and use `mission_get` for current assignments, limits or missing details. Wait for results instead of polling.
+- Reuse assigned agents. Create only approved missing specialists, within the team limit. Attach Missions, the specified mission label and only the tools they need. Give each a single brief with its checks, approvals and budget. Never pass a thread off as a team member.
+- Respect limits and pace. Report a blocker once if you cannot delegate or expect to exceed a limit. Follow pause, resume and stop requests for the labelled team.
+- Skip milestones that repeat evidence. When you also review, verify the results and go straight to `mission_finish`. With a separate reviewer, wait for their scores.
+- Include the operator's result in the final summary. Success ends mission work. Leave retained agents available.
 
 ## If you work on a mission
 
-- Do your part and report to whoever gave it to you.
-- Mind the budget line in each Missions reply: it covers the whole team. Do your part with as few steps as it needs, and stop when it is done.
-- Submit evidence with `mission_check` for the check your work serves.
-- You do not set percentages and you do not finish the mission.
+- Send the requested result through the assigned channel. Group related evidence in one `mission_check` call with `mission_id` and `checks: [{check, evidence}]`. Say what was done and where to verify it. This alerts the reviewer once.
+- Stop when your assignment is done. Only the reviewer scores checks. Only the lead or reviewer can finish.
 
 ## If you judge a mission
 
-- You are told when a check has new evidence. Read the evidence and verify it where you can.
-- Give 100 only for what you verified yourself. When you cannot verify a claim, score what is proven and say what is missing.
-- The team in `mission_get` is what the platform reports. An agent that is not on it does not exist for this mission.
-- Your own notes are not evidence: a check needs evidence from the team before it can be 100.
-- Set the check's percent with `mission_check` and give the reason in one sentence. 100 means fully met and requires evidence; be exact below that, not generous.
-- Judge what was asked, not the effort spent.
+- Verify results against the checks and the actual team in `mission_get`. A separate reviewer needs team evidence to award 100%.
+- For partial progress use `mission_check` with `checks: [{check, percent, reason}]`. Explain what remains.
+- When all checks pass, call `mission_finish` once with a summary and `checks: [{check, reason}]` for remaining checks. Each defaults to 100%. Reuse recorded evidence. If you also lead, include `evidence` for any check missing proof. Never approve unverified results.

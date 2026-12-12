@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: missions
 display_name: Missions
-version: 0.10.0
+version: 0.11.0
 description: Plan and launch missions with Helper in chat. Change limits and resume work from the same conversation. Track progress and usage with optional budgets.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/missions
@@ -71,8 +71,8 @@ provides:
     - { name: mission_start,  description: "Start a mission: an outcome, the checks that say when it is done, a lead and a judge. Track usage without budget limits unless requested." }
     - { name: mission_get,    description: "Read a mission: state, checks with their percent, spend against limits, and the team." }
     - { name: mission_report, description: "Record a milestone or blocker. Use available communication apps for clarification and approvals." }
-    - { name: mission_check,  description: "Submit evidence for a check, or as the judge set how far the check is met." }
-    - { name: mission_finish, description: "Propose that the mission is complete. Accepted only when every check is fully met." }
+    - { name: mission_check,  description: "Submit related evidence or scores together using checks. Only the reviewer may score." }
+    - { name: mission_finish, description: "Finish verified work. The reviewer can include all remaining checks in one call." }
     - { name: mission_preview, description: "Create a draft or revise it by mission ID and draft_revision, even in an empty project. Omit the lead to propose a Manager at launch. The lead reviews by default. Omit budgets, pace and hard_stop unless the operator requests them. Wait for operator approval before using mission_launch." }
     - { name: mission_list, description: "List all project missions across teams. Filter by status or list open missions. Requires a conversation with a project read grant." }
     - { name: mission_launch, description: "Launch a saved mission by ID and reviewed draft_revision on explicit operator instruction in chat. Uses the existing draft and team limits." }
@@ -111,7 +111,7 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: missions/v0.10.0, entry: mcp/missions }
+  source: { repo: github.com/apteva/apps, ref: missions/v0.11.0, entry: mcp/missions }
   port: 8080
   health_check: /health
   resources:
