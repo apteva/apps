@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: missions
 display_name: Missions
-version: 0.2.1
+version: 0.3.0
 description: Bounded work for a team of agents. A mission has an outcome, checks that say when it is done, limits on spend and time, a lead agent and a judge. The app keeps the record, watches the limits, and shows the team working; the agents do the work with whatever tools they have.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/missions
@@ -21,6 +21,35 @@ requires:
     - platform.telemetry.observe
 
 provides:
+  activity_view: progress
+  publishes:
+    - name: mission.created
+      activity:
+        contract: mission
+        version: 1
+        action: created
+        fields: {mission_id: mission_id, agent_id: lead_agent_id}
+    - name: mission.assigned
+      activity:
+        contract: mission
+        version: 1
+        action: assigned
+        fields: {mission_id: mission_id, agent_id: lead_agent_id}
+    - name: mission.progress
+      activity:
+        contract: mission
+        version: 1
+        action: progress
+        fields: {mission_id: mission_id}
+        snapshot: {revision: revision, title: public_title, completed: percent, total: 100}
+    - name: mission.state_changed
+      activity:
+        contract: mission
+        version: 1
+        action_field: to_state
+        actions: {running: started, waiting: blocked, paused: blocked, done: completed, failed: failed, cancelled: cancelled}
+        fields: {mission_id: mission_id}
+        snapshot: {revision: revision, title: featured.title, completed: featured.percent, total: 100}
   http_routes:
     - prefix: /
   mcp_tools:
@@ -61,7 +90,7 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: missions/v0.2.1, entry: mcp/missions }
+  source: { repo: github.com/apteva/apps, ref: missions/v0.3.0, entry: mcp/missions }
   port: 8080
   health_check: /health
   resources:

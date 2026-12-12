@@ -100,6 +100,7 @@ type CheckInput struct {
 }
 
 type CreateInput struct {
+	activityLead   int64
 	ProjectID      string
 	Title          string
 	Outcome        string
@@ -117,7 +118,10 @@ type CreateInput struct {
 	IdempotencyKey string
 }
 
-type store struct{ db *sql.DB }
+type store struct {
+	db   *sql.DB
+	wake chan struct{}
+}
 
 func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
 
@@ -218,12 +222,21 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 	if _, err := tx.Exec(`INSERT INTO mission_events (mission_id,kind,agent_id,body,created_at) VALUES (?,?,?,?,?)`, id, "started", in.CreatedByAgent, in.Outcome, now); err != nil {
 		return nil, false, err
 	}
+	if err := writeBudget(tx, id, in.Budget); err != nil {
+		return nil, false, err
+	}
+	for _, topic := range []string{"mission.created", "mission.assigned"} {
+		if err := queueEvent(tx, topic, missionEvent{MissionID: id, Lead: in.activityLead}); err != nil {
+			return nil, false, err
+		}
+	}
+	if err := queueEvent(tx, "mission.state_changed", missionEvent{MissionID: id, To: statusRunning}); err != nil {
+		return nil, false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, false, err
 	}
-	if err := s.saveBudget(id, in.Budget); err != nil {
-		return nil, false, err
-	}
+	s.notifyPublisher()
 	mission, err := s.Get(in.ProjectID, id)
 	return mission, true, err
 }
@@ -327,8 +340,12 @@ func (s *store) Active() ([]*Mission, error) {
 // percent is the weighted average of the checks, rounded down so a mission
 // reads 100 only when every check is at 100.
 func (s *store) percent(id int64) (int, error) {
+	return weightedPercent(s.db, id)
+}
+
+func weightedPercent(db interface{ QueryRow(string, ...any) *sql.Row }, id int64) (int, error) {
 	var weighted, total sql.NullFloat64
-	if err := s.db.QueryRow(`SELECT SUM(percent*weight), SUM(weight) FROM mission_checks WHERE mission_id=?`, id).Scan(&weighted, &total); err != nil {
+	if err := db.QueryRow(`SELECT SUM(percent*weight), SUM(weight) FROM mission_checks WHERE mission_id=?`, id).Scan(&weighted, &total); err != nil {
 		return 0, err
 	}
 	if !total.Valid || total.Float64 <= 0 {
@@ -451,23 +468,71 @@ func (s *store) AddEvidence(missionID, checkID, agentID int64, body string) erro
 }
 
 func (s *store) SetVerdict(checkID int64, percent int, reason string, agentID int64, operator bool) error {
-	flag := 0
-	if operator {
-		flag = 1
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
 	}
-	_, err := s.db.Exec(`UPDATE mission_checks SET percent=?,reason=?,judged_by=?,judged_by_operator=?,judged_at=? WHERE id=?`,
-		percent, strings.TrimSpace(reason), agentID, flag, nowUTC(), checkID)
-	return err
+	defer tx.Rollback()
+	var id int64
+	if err := tx.QueryRow(`SELECT mission_id FROM mission_checks WHERE id=?`, checkID).Scan(&id); err != nil {
+		return err
+	}
+	before, err := weightedPercent(tx, id)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`UPDATE mission_checks SET percent=?,reason=?,judged_by=?,judged_by_operator=?,judged_at=? WHERE id=?`,
+		percent, strings.TrimSpace(reason), agentID, b2i(operator), nowUTC(), checkID); err != nil {
+		return err
+	}
+	after, err := weightedPercent(tx, id)
+	if err != nil {
+		return err
+	}
+	if before != after {
+		if err := queueEvent(tx, "mission.progress", missionEvent{MissionID: id, Percent: &after}); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if before != after {
+		s.notifyPublisher()
+	}
+	return nil
 }
 
 func (s *store) SetStatus(id int64, status, reason string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var previous string
+	if err := tx.QueryRow("SELECT status FROM missions WHERE id=?", id).Scan(&previous); err != nil {
+		return err
+	}
 	finished := ""
 	if status == statusDone || status == statusFailed || status == statusCancelled {
 		finished = nowUTC()
 	}
-	_, err := s.db.Exec(`UPDATE missions SET status=?,waiting_reason=?,finished_at=CASE WHEN ?!='' THEN ? ELSE finished_at END,updated_at=? WHERE id=?`,
-		status, reason, finished, finished, nowUTC(), id)
-	return err
+	if _, err = tx.Exec(`UPDATE missions SET status=?,waiting_reason=?,finished_at=CASE WHEN ?!='' THEN ? ELSE finished_at END,updated_at=? WHERE id=?`,
+		status, reason, finished, finished, nowUTC(), id); err != nil {
+		return err
+	}
+	if previous != status {
+		if err := queueEvent(tx, "mission.state_changed", missionEvent{MissionID: id, From: previous, To: status}); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if previous != status {
+		s.notifyPublisher()
+	}
+	return nil
 }
 
 func (s *store) SetReport(id int64, report string) error {

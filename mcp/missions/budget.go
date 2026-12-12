@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -84,7 +85,13 @@ type AgentUsage struct {
 }
 
 func (s *store) saveBudget(missionID int64, in BudgetInput) error {
-	_, err := s.db.Exec(`INSERT INTO mission_budgets (mission_id,budget_tokens,pace_amount,pace_unit,pace_window,hard_stop) VALUES (?,?,?,?,?,?)
+	return writeBudget(s.db, missionID, in)
+}
+
+func writeBudget(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, missionID int64, in BudgetInput) error {
+	_, err := db.Exec(`INSERT INTO mission_budgets (mission_id,budget_tokens,pace_amount,pace_unit,pace_window,hard_stop) VALUES (?,?,?,?,?,?)
 		ON CONFLICT(mission_id) DO UPDATE SET budget_tokens=excluded.budget_tokens,pace_amount=excluded.pace_amount,
 		pace_unit=excluded.pace_unit,pace_window=excluded.pace_window,hard_stop=excluded.hard_stop`,
 		missionID, in.BudgetTokens, in.PaceAmount, in.PaceUnit, in.PaceWindow, b2i(in.HardStop))
