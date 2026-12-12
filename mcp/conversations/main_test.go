@@ -304,7 +304,7 @@ func boundConversationCaller(t *testing.T, app *App, conv *Conversation, agentID
 		t.Fatalf("bind conversation thread: %v", err)
 	}
 	if agentID == conv.LeadAgentID {
-		if err := app.store.SetConversationThread(conv.ID, threadID); err != nil {
+		if err := app.store.SetConversationThread(conv.ID, agentID, threadID); err != nil {
 			t.Fatalf("record lead conversation thread: %v", err)
 		}
 		conv.ThreadID = threadID

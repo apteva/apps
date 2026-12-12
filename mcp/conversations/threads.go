@@ -295,7 +295,7 @@ func (a *App) ensureConversationThreadForAgent(
 				cacheThreadProfile(cacheKey, wantHash)
 				_ = a.store.RecordAgentThread(conv.ID, agentID, threadID, wantHash, wantHash, "")
 				if agentID == conv.LeadAgentID && conv.ThreadID != threadID {
-					if err := a.store.SetConversationThread(conv.ID, threadID); err == nil {
+					if err := a.store.SetConversationThread(conv.ID, agentID, threadID); err == nil {
 						conv.ThreadID = threadID
 					}
 				}
@@ -339,7 +339,7 @@ func (a *App) ensureConversationThreadForAgent(
 	_ = a.store.RecordAgentThread(conv.ID, agentID, threadID, wantHash, appliedHash, lastError)
 
 	if agentID == conv.LeadAgentID && conv.ThreadID != threadID {
-		if err := a.store.SetConversationThread(conv.ID, threadID); err == nil {
+		if err := a.store.SetConversationThread(conv.ID, agentID, threadID); err == nil {
 			conv.ThreadID = threadID
 		}
 	}

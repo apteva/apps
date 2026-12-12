@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -103,6 +104,7 @@ func TestAppendPublishesPrivateRecipientScopedNotification(t *testing.T) {
 	if err != nil || !inserted {
 		t.Fatalf("append = message=%+v inserted=%v err=%v", msg, inserted, err)
 	}
+	flushConversationEvents(t, app)
 	event := notificationEvent(t, platform.appEvents, "conversation.message.created")
 	if event.ProjectID != testProject {
 		t.Fatalf("project_id = %q, want %q", event.ProjectID, testProject)
@@ -162,10 +164,12 @@ func TestAppendNotificationRetryUsesStableEventID(t *testing.T) {
 	if err != nil || inserted || second.ID != first.ID {
 		t.Fatalf("retry = message=%+v inserted=%v err=%v", second, inserted, err)
 	}
-	if len(platform.appEvents) != 2 {
-		t.Fatalf("published events = %+v, want two idempotent attempts", platform.appEvents)
+	flushConversationEvents(t, app)
+	if len(platform.appEvents) != 1 {
+		t.Fatalf("published events = %+v, want one durable notification", platform.appEvents)
 	}
-	if platform.appEvents[0].EventID != platform.appEvents[1].EventID || platform.appEvents[0].Topic != platform.appEvents[1].Topic {
+	want := fmt.Sprintf("conversation:%s:message:%d:conversation.message.created", conv.ID, first.ID)
+	if platform.appEvents[0].EventID != want {
 		t.Fatalf("retry changed event identity: %+v", platform.appEvents)
 	}
 }

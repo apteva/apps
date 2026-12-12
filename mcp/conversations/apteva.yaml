@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: conversations
 display_name: Conversations
-version: 0.47.0
+version: 0.48.0
 description: |
   One conversation system for dashboard chat and the inbox
   (approvals, reports, alerts, questions, and forms). Inbox items are messages — an
@@ -29,6 +29,8 @@ description: |
   reports, is answered by its main thread; other
   conversations keep their own self-pacing threads, report outcomes to main,
   stop when deleted, and sleep after a quiet period until the next message.
+  Live team shows confirmed routes, final replies, lead transfers and closures
+  for operator chats. Activity contains only opaque IDs and fixed status labels.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/conversations
 icon: /ui/icon.svg
@@ -36,7 +38,7 @@ icon_style: monochrome
 tags: [chat, inbox, channels, approvals, notifications]
 
 scopes: [global]
-min_apteva_version: "0.40.6"
+min_apteva_version: "0.100.44"
 
 requires:
   permissions:
@@ -117,9 +119,21 @@ config_schema:
     description: While the agent works, tapping the bubble opens the detailed steps below it.
 
 provides:
+  activity_view: conversation
   publishes:
     - name: conversation.message.created
       description: A durable message was added to a Conversations transcript.
+      activity:
+        contract: conversation
+        version: 1
+        when:
+          role: agent
+          activity_visible: "true"
+        action: outbound
+        fields:
+          conversation_id: conversation_id
+          agent_id: agent_id
+        snapshot: {revision: revision, title: public_title, items: status_items}
       notification:
         id: conversation-message-created
         name: New conversation message
@@ -134,6 +148,43 @@ provides:
         filters:
           - { field: conversation_id, label: Conversation ID }
           - { field: agent_id, label: Agent ID }
+    - name: conversation.message.routed
+      description: An agent acknowledged a conversation message.
+      activity:
+        contract: conversation
+        version: 1
+        when:
+          activity_visible: "true"
+        action: routed
+        fields:
+          conversation_id: conversation_id
+          agent_id: recipient_agent_id
+        snapshot: {revision: revision, title: public_title, items: status_items}
+    - name: conversation.escalated
+      description: An operator transferred the lead to another participant.
+      activity:
+        contract: conversation
+        version: 1
+        when:
+          activity_visible: "true"
+        action: escalated
+        fields:
+          conversation_id: conversation_id
+          agent_id: agent_id
+          previous_agent_id: previous_agent_id
+        snapshot: {revision: revision, title: public_title, items: status_items}
+    - name: conversation.closed
+      description: An active conversation was archived.
+      activity:
+        contract: conversation
+        version: 1
+        when:
+          activity_visible: "true"
+        action: closed
+        fields:
+          conversation_id: conversation_id
+          agent_id: agent_id
+        snapshot: {revision: revision, title: public_title, items: status_items}
     - name: conversation.approval.created
       description: An approval card was added to a Conversations transcript.
       notification:
@@ -428,22 +479,9 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: conversations/v0.47.0, entry: mcp/conversations }
+  source: { repo: github.com/apteva/apps, ref: conversations/v0.48.0, entry: mcp/conversations }
   port: 8080
   health_check: /health
-  artifacts:
-    linux-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.47.0/conversations-v0.47.0-linux-amd64.tar.gz
-      sha256: 4e4c3bd03dec7668e8c7a30511b26d1adc9b75c256afe98da419699defd82ba6
-    linux-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.47.0/conversations-v0.47.0-linux-arm64.tar.gz
-      sha256: 4d7b74e25810cc51ed1a1473cc9c84b6a5cad7021c4fbabb3b77a214c448c911
-    darwin-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.47.0/conversations-v0.47.0-darwin-arm64.tar.gz
-      sha256: b2f4629b887b40475abca9cacce44dbb7fb671bbf34f91e61fd6d6bf19991a4a
-    darwin-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.47.0/conversations-v0.47.0-darwin-amd64.tar.gz
-      sha256: 5140e7b01c807756ba2f81121b2e6bc8dbf594ccbd996a87a7f701bf386912c2
 db:
   driver: sqlite
   path: /data/conversations.db

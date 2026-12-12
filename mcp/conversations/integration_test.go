@@ -391,8 +391,8 @@ func TestSidecar_PersistedConversationThreadCannotCrossOrManageGlobally(t *testi
 func TestSidecar_AlertWithoutConversationTeachesFlow(t *testing.T) {
 	sc := tk.SpawnSidecar(t, ".", tk.WithProjectID(itProject))
 	msg := mcpErr(t, sc, "alert", map[string]any{"text": "orphan"}, 41)
-	if !strings.Contains(msg, "conversations_create") {
-		t.Fatalf("error = %q, want the list/create teaching error", msg)
+	if !strings.Contains(msg, "conversation_id or topic required") || !strings.Contains(msg, "reuse or create") {
+		t.Fatalf("error = %q, want guidance on addressing a conversation or topic", msg)
 	}
 }
 
@@ -582,4 +582,70 @@ func TestSidecar_TelegramPublicOnboardingWebhookAndOutboundFlow(t *testing.T) {
 	if len(fixture.sent) != 1 || fixture.sent[0]["chat_id"] != "12345" || fixture.sent[0]["text"] != "real sidecar outbound" || fixture.sent[0]["parse_mode"] != "HTML" {
 		t.Fatalf("Telegram outbound = %+v", fixture.sent)
 	}
+}
+
+// Exercise the executable's asynchronous delivery and SDK outbox workers.
+func TestSidecar_ConversationActivityRoundTrip(t *testing.T) {
+	manifest := (&App{}).Manifest()
+	signals := make(chan *sdk.ProjectedActivity, 8)
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/apps/callback/agents":
+			_, _ = w.Write([]byte(`[{"id":41,"name":"Test","status":"running","project_id":"test-proj","attached_to_caller":true}]`))
+		case "/api/apps/callback/agents/41/event":
+			var receipt sdk.AgentEventReceipt
+			if err := json.NewDecoder(r.Body).Decode(&receipt); err != nil || receipt.SourceEventID == "" || receipt.ThreadID != "main" {
+				t.Errorf("unexpected tracked event: %+v %v", receipt, err)
+				w.WriteHeader(400)
+				return
+			}
+			receipt.Accepted = true
+			_ = json.NewEncoder(w).Encode(receipt)
+		case "/api/app-events/internal/emit":
+			var event struct {
+				Project string          `json:"project_id"`
+				Topic   string          `json:"topic"`
+				Data    json.RawMessage `json:"data"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&event); err != nil || event.Project != itProject {
+				t.Errorf("invalid event scope: %q, %v", event.Project, err)
+				w.WriteHeader(400)
+				return
+			}
+			e, err := manifest.Provides.ProjectActivity(manifest.Name, event.Topic, event.Data)
+			if err != nil {
+				t.Error(err)
+			}
+			if e != nil {
+				signals <- e
+			}
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(gateway.Close)
+	sc := tk.SpawnSidecar(t, ".", tk.WithProjectID(itProject), tk.WithEnv("APTEVA_GATEWAY_URL", gateway.URL))
+	var c Conversation
+	if r := itHTTP(sc, "POST", "/chats", map[string]any{"agent_id": 41}, &c); r.Status != 200 {
+		t.Fatal(r.Status)
+	}
+	if r := itHTTP(sc, "POST", "/messages?chat_id="+c.ID, map[string]any{"content": "PRIVATE request"}, nil); r.Status != 200 {
+		t.Fatal(r.Status)
+	}
+	expect := func(kind string) {
+		t.Helper()
+		select {
+		case e := <-signals:
+			if e.Type != kind || e.AgentID != 41 || e.Metadata.Conversation.ConversationID != c.ID {
+				t.Fatalf("expected %s, got %+v", kind, e)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", kind)
+		}
+	}
+	expect("conversation.routed")
+	sc.MCPAs("send", map[string]any{"conversation_id": c.ID, "text": "PRIVATE answer"}, 41, "main", itProject)
+	expect("conversation.outbound")
 }

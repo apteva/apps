@@ -50,9 +50,10 @@ func inboxClientID(installID int64, key string) string {
 }
 
 type deliveryClaim struct {
-	Token      string
-	Generation int
-	Attempts   int
+	Token               string
+	Generation          int
+	Attempts            int
+	PreviouslyDelivered bool
 }
 
 func (s *store) ClaimDelivery(messageID int64, target string) (*deliveryClaim, error) {
@@ -62,13 +63,14 @@ func (s *store) ClaimDelivery(messageID int64, target string) (*deliveryClaim, e
 	err := s.db.QueryRow(`UPDATE deliveries SET status='processing',lease_token=?,lease_until=?,updated_at=CURRENT_TIMESTAMP
  WHERE message_id=? AND target=? AND status='pending' AND julianday(next_attempt_at)<=julianday('now')
  AND (target NOT LIKE 'telegram:%' OR NOT EXISTS(SELECT 1 FROM deliveries prior WHERE prior.target=deliveries.target AND prior.message_id<deliveries.message_id AND prior.status IN ('pending','processing','ambiguous')))
- RETURNING generation,attempts`, token, now+120, messageID, target).Scan(&c.Generation, &c.Attempts)
+ RETURNING generation,attempts,delivered_at IS NOT NULL`, token, now+120, messageID, target).Scan(&c.Generation, &c.Attempts, &c.PreviouslyDelivered)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return c, err
 }
-func (s *store) FinishDelivery(messageID int64, target string, c *deliveryClaim, deliveryErr error) error {
+
+func (s *store) FinishDelivery(messageID int64, target string, c *deliveryClaim, deliveryErr error, onFirstDelivery func(*sql.Tx) error) error {
 	status, lastError := "delivered", ""
 	if deliveryErr != nil {
 		status = "pending"
@@ -85,13 +87,33 @@ func (s *store) FinishDelivery(messageID int64, target string, c *deliveryClaim,
 		status = "ambiguous"
 	}
 	delay := time.Duration(1<<min(c.Attempts+1, 8)) * time.Second
-	_, err := s.db.Exec(`UPDATE deliveries SET status=CASE WHEN ?='ambiguous' THEN 'ambiguous' WHEN generation!=? THEN 'pending' ELSE ? END,
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var persisted string
+	err = tx.QueryRow(`UPDATE deliveries SET status=CASE WHEN ?='ambiguous' THEN 'ambiguous' WHEN generation!=? THEN 'pending' ELSE ? END,
  attempts=CASE WHEN generation!=? THEN 0 ELSE attempts+1 END,last_error=?,lease_token='',lease_until=0,
- delivered_at=CASE WHEN ?='delivered' THEN CURRENT_TIMESTAMP ELSE delivered_at END,
+ delivered_at=CASE WHEN generation=? AND ?='delivered' THEN CURRENT_TIMESTAMP ELSE delivered_at END,
  next_attempt_at=CASE WHEN generation!=? THEN CURRENT_TIMESTAMP ELSE ? END,updated_at=CURRENT_TIMESTAMP
- WHERE message_id=? AND target=? AND lease_token=? AND status='processing'`, status, c.Generation, status, c.Generation, lastError, status, c.Generation, time.Now().UTC().Add(delay).Format(time.RFC3339Nano), messageID, target, c.Token)
-	return err
+ WHERE message_id=? AND target=? AND lease_token=? AND status='processing' RETURNING status`, status, c.Generation, status, c.Generation, lastError, c.Generation, status, c.Generation, time.Now().UTC().Add(delay).Format(time.RFC3339Nano), messageID, target, c.Token).Scan(&persisted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // revoked or expired claim
+	}
+	if err != nil {
+		return err
+	}
+	// A successful adapter call is insufficient: a newer generation may
+	// have requeued the row while the adapter was running.
+	if persisted == "delivered" && !c.PreviouslyDelivered && onFirstDelivery != nil {
+		if err := onFirstDelivery(tx); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
+
 func (s *store) RecoverExpiredDeliveries() error {
 	_, err := s.db.Exec(`UPDATE deliveries SET status=CASE WHEN target LIKE 'telegram:%' THEN 'ambiguous' ELSE 'pending' END,
  last_error='Previous delivery lease expired; provider acceptance is unknown',lease_token='',lease_until=0,next_attempt_at=CURRENT_TIMESTAMP

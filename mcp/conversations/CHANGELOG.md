@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.48.0 — 2026-12-12
+
+Live team shows a movement from Conversations to the receiving agent after delivery is confirmed, then one movement back for the final reply. Retries and copies sent through other channels keep the same reply identity.
+
+- Assign an existing participant as the new lead with `PATCH /chats?id=<conversation_id>` and `{"lead_agent_id":43}`. Future messages go to that agent by default. Existing deliveries and approval callbacks keep their destinations.
+- Archiving an active conversation records one closure. Reopening it allows a later closure.
+- Project activity for operator chats contains opaque IDs and fixed status labels. Visitor chats, internal notes, typing, streaming and intermediate progress stay out of Live team. Recipient notifications retain their chat links.
+- Migration 026 persists snapshot revisions per project. SDK v0.131.0 delivers the events through the transactional outbox.
+
+**Compatibility**
+
+Requires an activity-enabled Apteva server with app-sdk v0.131.0 or later. The manifest sets a minimum of Apteva v0.100.44. Apteva v0.100.43 rejects the activity fields. On older servers keep [Conversations v0.47.0](https://github.com/apteva/apps/releases/tag/conversations/v0.47.0) until the server is upgraded.
+
 ## 0.47.0 — 2026-12-09
 
 Tool rows show the name and icon of apps released after this bundle. Until now an app newer than the Conversations release (Proposals, Operations, Places, Strategies and 7 others) showed a generic wrench and "Apteva tool", because tool-row icons came only from the app list built into the bundle. Conversations now also asks the platform which apps are installed in the project.

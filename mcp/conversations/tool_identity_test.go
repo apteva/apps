@@ -46,7 +46,7 @@ func TestReusedToolCallIDAcrossMessagesAndInbox(t *testing.T) {
 		}
 		seen[id] = true
 		// Reconstruct the store wrapper, so suppression cannot rely on RAM.
-		a.store = newStore(a.store.db)
+		a.store = newStore(app)
 		retry, err := step.tool(call, app, step.args)
 		if err != nil || retry.(map[string]any)["message_id"] != id || retry.(map[string]any)["duplicate_suppressed"] != true {
 			t.Fatalf("step %d retry=%v err=%v", i, retry, err)

@@ -72,7 +72,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	if ctx.AppDB() == nil {
 		return errors.New("conversations requires a db block")
 	}
-	a.store = newStore(ctx.AppDB())
+	a.store = newStore(ctx)
 	if err := a.recoverVoiceSessions(ctx); err != nil {
 		ctx.Logger().Warn("voice session recovery incomplete", "err", err)
 	}

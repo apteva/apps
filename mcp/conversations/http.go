@@ -521,16 +521,18 @@ func (a *App) handleCreateChat(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleUpdateChat(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	var body struct {
+		LeadAgentID     *int64  `json:"lead_agent_id"`
 		Title           *string `json:"title"`
 		Archived        *bool   `json:"archived"`
 		Directive       *string `json:"directive"`
 		ActivityDisplay *string `json:"activity_display"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil || id == "" {
-		http.Error(w, "id and a title or archived field required", http.StatusBadRequest)
+		http.Error(w, "id and a conversation update required", http.StatusBadRequest)
 		return
 	}
-	if _, err := a.authorizeConversation(r, id); err != nil {
+	current, err := a.authorizeConversation(r, id)
+	if err != nil {
 		http.Error(w, "conversation not found", http.StatusNotFound)
 		return
 	}
@@ -539,7 +541,34 @@ func (a *App) handleUpdateChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var conv *Conversation
-	var err error
+	if body.LeadAgentID != nil {
+		if delegatedFrom(r) != nil || current.OwnerUserID != 0 && current.OwnerUserID != requestUser(r) {
+			http.Error(w, "only the conversation owner can transfer the lead", http.StatusForbidden)
+			return
+		}
+		if *body.LeadAgentID <= 0 || body.Title != nil || body.Archived != nil || body.Directive != nil || body.ActivityDisplay != nil {
+			http.Error(w, "send a positive lead_agent_id on its own", http.StatusBadRequest)
+			return
+		}
+		agents, err := sdk.ListAgentsVia(a.appCtx(r).PlatformAPI(), current.ProjectID)
+		if err != nil {
+			http.Error(w, "agent directory unavailable", http.StatusBadGateway)
+			return
+		}
+		for _, agent := range agents {
+			if agent.ID == *body.LeadAgentID && agent.ProjectID == current.ProjectID {
+				updated, err := a.store.TransferLead(id, agent.ID)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusConflict)
+					return
+				}
+				writeJSON(w, chatListEntry{Conversation: *updated, LeadAgentName: agent.Name})
+				return
+			}
+		}
+		http.Error(w, "lead agent not found in conversation project", http.StatusNotFound)
+		return
+	}
 	if body.Title != nil {
 		title := strings.TrimSpace(*body.Title)
 		if title == "" {
@@ -576,7 +605,7 @@ func (a *App) handleUpdateChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if conv == nil {
-		http.Error(w, "title, archived, directive or activity_display field required", http.StatusBadRequest)
+		http.Error(w, "title, archived, lead_agent_id, directive or activity_display field required", http.StatusBadRequest)
 		return
 	}
 	// Archive/unarchive callers already have the conversation identity and do
@@ -590,8 +619,7 @@ func (a *App) handleUpdateChat(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleParticipants manages the agent roster of one conversation.
-// The lead agent is fixed: removing it would orphan message forwarding,
-// so that returns 400 (dashboard parity — the lead has no remove link).
+// Transfer the lead before removing its participant row.
 func (a *App) handleParticipants(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	if id == "" {

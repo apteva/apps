@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"fmt"
 	sdk "github.com/apteva/app-sdk"
 	"net/http/httptest"
@@ -115,11 +116,13 @@ func TestOldLeaseCannotCompleteNewGeneration(t *testing.T) {
 	if _, err := a.store.UpdateMessageComponents(m.ID, []Component{reportCard("new", "new", "", nil)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.store.FinishDelivery(m.ID, "web:conv", claim, nil); err != nil {
+	if err := a.store.FinishDelivery(m.ID, "web:conv", claim, nil, func(*sql.Tx) error {
+		return fmt.Errorf("a superseded claim cannot publish activity")
+	}); err != nil {
 		t.Fatal(err)
 	}
 	d, _ := a.store.DeliveryFor(m.ID, "web:conv")
-	if d.Status != "pending" {
+	if d.Status != "pending" || d.DeliveredAt != nil {
 		t.Fatalf("new version lost: %+v", d)
 	}
 }
@@ -294,7 +297,7 @@ func TestAmbiguousDeliveryRemainsBlockedAcrossMutations(t *testing.T) {
 		t.Fatalf("claim %v", err)
 	}
 	a.store.db.Exec(`UPDATE messages SET content='new' WHERE id=?`, m.ID)
-	if err = a.store.FinishDelivery(m.ID, "telegram:route", claim, &ambiguousDeliveryError{fmt.Errorf("lost response")}); err != nil {
+	if err = a.store.FinishDelivery(m.ID, "telegram:route", claim, &ambiguousDeliveryError{fmt.Errorf("lost response")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	a.store.db.Exec(`UPDATE messages SET content='newer' WHERE id=?`, m.ID)

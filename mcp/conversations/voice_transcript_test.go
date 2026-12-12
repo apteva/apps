@@ -33,7 +33,7 @@ func transcriptEvent(session voiceSession, serial int, role, text, id, status st
 // Replay the 13 live checkpoints and 12 shutdown updates observed in the real
 // GPT Live session. They represent six segments, never 25 independent turns.
 func TestVoiceTranscriptCapturedSessionRevisions(t *testing.T) {
-	a, _, platform := newTestEnv(t)
+	a, ctx, platform := newTestEnv(t)
 	chat := mkConversation(t, a, 41)
 	session := transcriptSession(t, a, chat.ID)
 	stream, release := a.hub.subscribeConversation(chat.ID)
@@ -99,7 +99,7 @@ func TestVoiceTranscriptCapturedSessionRevisions(t *testing.T) {
 			<-stream
 		}
 	}
-	page, err := newStore(a.store.db).MessagePage(chat.ID, 0, 100)
+	page, err := newStore(ctx).MessagePage(chat.ID, 0, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +216,7 @@ func TestVoiceTranscriptConcurrentCheckpoints(t *testing.T) {
 }
 
 func TestVoiceTranscriptTimedFragmentsSurvivePersistence(t *testing.T) {
-	a, _, _ := newTestEnv(t)
+	a, ctx, _ := newTestEnv(t)
 	chat := mkConversation(t, a, 41)
 	session := transcriptSession(t, a, chat.ID)
 	event := transcriptEvent(session, 1, "assistant", "Farine, lait, Oui.", "recipe", "application_grouped", 30600, 35000)
@@ -232,7 +232,7 @@ func TestVoiceTranscriptTimedFragmentsSurvivePersistence(t *testing.T) {
 	if err := a.ingestVoiceEvent(event); err != nil {
 		t.Fatal(err)
 	}
-	page, err := newStore(a.store.db).MessagePage(chat.ID, 0, 100)
+	page, err := newStore(ctx).MessagePage(chat.ID, 0, 100)
 	if err != nil {
 		t.Fatal(err)
 	}

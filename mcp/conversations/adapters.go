@@ -383,12 +383,12 @@ func (a *App) appendAndDeliver(app *sdk.AppCtx, conv *Conversation, msg *Message
 			a.dispatchOrQueue(app, target, conv, stored)
 		}
 	}
-	// Publish after the message and its delivery ledger are durable. Calling
-	// this for duplicate appends is intentional: the stable event ID lets the
-	// server acknowledge a retry without creating a second notification. The
-	// existing Conversations hub and transports are dispatched first so a slow
-	// notification gateway cannot delay live chat updates.
-	a.publishConversationEvent(app, conv, stored)
+	// The confirmed web:conv delivery owns the single created event for
+	// visible replies, including retry and recovery. All other notifications
+	// retain their original publication path and stable IDs.
+	if !outboundActivity(conv, stored) {
+		a.publishConversationEvent(app, conv, stored)
+	}
 	return stored, inserted, nil
 }
 
@@ -502,7 +502,11 @@ func conversationPreview(content string) string {
 	return string(runes[:maxPreviewRunes-1]) + "…"
 }
 
-func (a *App) notificationRecipients(conv *Conversation) ([]int64, error) {
+type recipientQuerier interface {
+	Query(string, ...any) (*sql.Rows, error)
+}
+
+func notificationRecipients(db recipientQuerier, conv *Conversation) ([]int64, error) {
 	if conv == nil {
 		return nil, errors.New("conversation required")
 	}
@@ -515,7 +519,7 @@ func (a *App) notificationRecipients(conv *Conversation) ([]int64, error) {
 		}
 	}
 	appendUser(conv.OwnerUserID)
-	rows, err := a.store.db.Query(`SELECT DISTINCT user_id FROM participants WHERE conversation_id=? AND user_id>0 ORDER BY user_id`, conv.ID)
+	rows, err := db.Query(`SELECT DISTINCT user_id FROM participants WHERE conversation_id=? AND user_id>0 ORDER BY user_id`, conv.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -558,11 +562,20 @@ func (a *App) publishConversationEvent(app *sdk.AppCtx, conv *Conversation, msg 
 	if bus == nil {
 		return
 	}
-	recipients, err := a.notificationRecipients(conv)
+	recipients, err := notificationRecipients(a.store.db, conv)
 	if err != nil {
 		app.Logger().Warn("conversation notification recipients unavailable", "message", msg.ID, "err", err)
 		return
 	}
+	eventID, data := conversationNotification(conv, msg, topic, recipients)
+	if err := bus.PublishAppEvent(conv.ProjectID, eventID, topic, data); err != nil {
+		// The transcript remains authoritative. A later retry with the same
+		// durable message ID is safe because the server deduplicates eventID.
+		app.Logger().Warn("conversation notification publication failed", "message", msg.ID, "topic", topic, "err", err)
+	}
+}
+
+func conversationNotification(conv *Conversation, msg *Message, topic string, recipients []int64) (string, map[string]any) {
 	data := map[string]any{
 		"alert_label":        conversationAlertLabel(msg.Severity),
 		"conversation_id":    conv.ID,
@@ -577,11 +590,7 @@ func (a *App) publishConversationEvent(app *sdk.AppCtx, conv *Conversation, msg 
 		"severity":           msg.Severity,
 	}
 	eventID := fmt.Sprintf("conversation:%s:message:%d:%s", conv.ID, msg.ID, topic)
-	if err := bus.PublishAppEvent(conv.ProjectID, eventID, topic, data); err != nil {
-		// The transcript remains authoritative. A later retry with the same
-		// durable message ID is safe because the server deduplicates eventID.
-		app.Logger().Warn("conversation notification publication failed", "message", msg.ID, "topic", topic, "err", err)
-	}
+	return eventID, data
 }
 
 // deliveryTargets uses resource scopes: private rows go only to their owner
@@ -706,7 +715,10 @@ func (a *App) attemptDelivery(app *sdk.AppCtx, target string, conv *Conversation
 		err = a.adapters.dispatch(app, target, conv, current)
 	}
 	stopLease()
-	if finishErr := a.store.FinishDelivery(msg.ID, target, claim, err); finishErr != nil && app != nil {
+	onDelivery := func(tx *sql.Tx) error {
+		return a.store.recordMessageActivity(tx, conv, current, target)
+	}
+	if finishErr := a.store.FinishDelivery(msg.ID, target, claim, err, onDelivery); finishErr != nil && app != nil {
 		app.Logger().Warn("delivery completion persistence failed", "message", msg.ID, "target", target, "err", finishErr)
 	} else if finishErr == nil {
 		a.publishReceiptFor(conv.ID, msg.ID, target)

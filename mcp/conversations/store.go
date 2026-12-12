@@ -121,9 +121,14 @@ type Attachment struct {
 	Ref        string `json:"ref,omitempty"`
 }
 
-type store struct{ db *sql.DB }
+type store struct {
+	db     *sql.DB
+	outbox *sdk.EventOutbox
+}
 
-func newStore(db *sql.DB) *store { return &store{db: db} }
+func newStore(ctx *sdk.AppCtx) *store {
+	return &store{db: ctx.AppDB(), outbox: ctx.EventOutbox()}
+}
 
 func newConversationID() string {
 	buf := make([]byte, 12)
@@ -658,20 +663,72 @@ func (s *store) UpdateConversationActivityDisplay(id, mode string) (*Conversatio
 }
 
 func (s *store) SetConversationArchived(id string, archived bool) (*Conversation, error) {
-	expr := "CURRENT_TIMESTAMP"
-	if !archived {
-		expr = "NULL"
-	}
-	res, err := s.db.Exec(`
-		UPDATE conversations SET archived_at = `+expr+`, updated_at = CURRENT_TIMESTAMP
-		WHERE id = ?`, id)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, fmt.Errorf("conversation not found")
+	defer tx.Rollback()
+	result, err := tx.Exec(`UPDATE conversations
+		SET archived_at=CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END, updated_at=CURRENT_TIMESTAMP
+		WHERE id=? AND (archived_at IS NOT NULL) != ?`, archived, id, archived)
+	if err != nil {
+		return nil, err
 	}
-	return s.getConversationAny(id)
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	conv, err := scanConversation(tx.QueryRow(`SELECT `+conversationCols+` FROM conversations WHERE id=?`, id))
+	if err != nil {
+		return nil, err
+	}
+	if archived && changed == 1 && activityConversation(conv) {
+		if err := s.stageActivity(tx, conv, "conversation.closed", "", map[string]any{
+			"agent_id": conv.LeadAgentID,
+		}, "Conversation closed"); err != nil {
+			return nil, err
+		}
+	}
+	return conv, tx.Commit()
+}
+
+// TransferLead changes the default destination of future messages. Existing
+// deliveries, thread ownership and approval callbacks stay with their agents.
+func (s *store) TransferLead(id string, agentID int64) (*Conversation, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	conv, err := scanConversation(tx.QueryRow(`SELECT `+conversationCols+` FROM conversations WHERE id=? AND archived_at IS NULL`, id))
+	if err != nil {
+		return nil, err
+	}
+	if !activityConversation(conv) || agentID <= 0 {
+		return nil, fmt.Errorf("transfer requires an active operator conversation and a lead agent")
+	}
+	if conv.LeadAgentID == agentID {
+		return conv, nil
+	}
+	previous := conv.LeadAgentID
+	conv, err = scanConversation(tx.QueryRow(`UPDATE conversations SET lead_agent_id=?2, main_routing=1,
+		thread_id=COALESCE((SELECT thread_id FROM conversation_agent_threads WHERE conversation_id=?1 AND agent_id=?2),''),
+		updated_at=CURRENT_TIMESTAMP
+		WHERE id=?1 AND EXISTS(SELECT 1 FROM participants WHERE conversation_id=?1 AND agent_id=?2)
+		AND NOT EXISTS(SELECT 1 FROM conversation_voice_sessions WHERE conversation_id=?1 AND status IN ('starting','active'))
+		RETURNING `+conversationCols, id, agentID))
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("transfer requires an existing participant and no active voice session")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := s.stageActivity(tx, conv, "conversation.escalated", "", map[string]any{
+		"previous_agent_id": previous, "agent_id": agentID,
+	}, "Conversation transferred"); err != nil {
+		return nil, err
+	}
+	return conv, tx.Commit()
 }
 
 func (s *store) ListArchivedForUser(projectID string, userID int64, limit int) ([]Conversation, error) {
@@ -1249,10 +1306,9 @@ func parseSQLiteTime(raw string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("unparseable time %q", raw)
 }
 
-// SetConversationThread records the spawned core thread for a
-// conversation. Written once on first successful spawn; the id is
-// deterministic, so a rewrite with the same value is harmless.
-func (s *store) SetConversationThread(conversationID, threadID string) error {
-	_, err := s.db.Exec(`UPDATE conversations SET thread_id = ? WHERE id = ?`, threadID, conversationID)
+// SetConversationThread only caches the current lead's thread. A response
+// from the previous lead can finish after a transfer.
+func (s *store) SetConversationThread(conversationID string, agentID int64, threadID string) error {
+	_, err := s.db.Exec(`UPDATE conversations SET thread_id = ? WHERE id = ? AND lead_agent_id = ?`, threadID, conversationID, agentID)
 	return err
 }

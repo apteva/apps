@@ -62,6 +62,30 @@ transaction as switching the route. Undelivered messages for the old Telegram
 route are cancelled; other surfaces retain the old transcript. A durable command
 receipt makes a retried `/new` return the same replacement conversation.
 
+## Live team activity
+
+Operator chats expose opaque conversation and agent IDs and fixed status labels
+to project observers. This includes owner-scoped dashboard chats. Only the
+notification uses the title, preview, recipients and chat link. Visitor chats,
+internal notes, agent hops, inbox cards and intermediate progress stay out of
+the activity feed.
+
+The first acknowledged user delivery to each agent creates
+`conversation.message.routed`. The first confirmed `web:conv` delivery of a
+final agent reply queues the existing `conversation.message.created` event
+once for all channels. This confirms availability in the dashboard transcript,
+without implying anyone has read the reply. The SDK outbox commits these
+events with the delivery ledger. A persistent per-project revision orders
+snapshots across conversations in this installation.
+
+To transfer the default route, send `PATCH /chats?id=<conversation_id>` with
+`{"lead_agent_id":43}` as the only update. For an owned chat only the owner
+can transfer it. The destination must already participate in the chat and
+belong to the same project. A change emits `conversation.escalated`. Existing
+message destinations and approval callbacks stay with their original agents.
+Archiving an active conversation emits `conversation.closed` once. Reopening
+permits a later close. Deleting a conversation does not report a close.
+
 ## Message and delivery contracts
 
 `messages` stores content, typed cards, attachments, metadata, authorship and a

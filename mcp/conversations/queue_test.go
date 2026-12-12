@@ -223,7 +223,7 @@ func TestDeliveryConfirmationReleasesAfterFastTurn(t *testing.T) {
 	if got := queueStateOf(t, app, second.ID); got != "queued" {
 		t.Fatalf("second row released while the first delivery was in flight: %s", got)
 	}
-	if err := app.store.FinishDelivery(first.ID, "agent-inbound:41", claim, nil); err != nil {
+	if err := app.store.FinishDelivery(first.ID, "agent-inbound:41", claim, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	app.deliveryFinished(conv.ID, "agent-inbound:41")
