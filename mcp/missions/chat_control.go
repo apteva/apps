@@ -5,24 +5,23 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"strings"
 
 	sdk "github.com/apteva/app-sdk"
 )
 
 const controlPermission = "missions.control"
 
-// Expose only the three operator actions supported in chat. The schema also
+// Expose only the operator actions supported in chat. The schema also
 // acts as the allowlist when the caller bypasses client-side validation.
 func (a *App) controlTools() []sdk.Tool {
 	common := map[string]any{
 		"mission_id":       map[string]any{"type": "integer", "minimum": 1},
 		"control_revision": map[string]any{"type": "integer", "minimum": 1, "description": "Use control_revision from the latest mission_get or previous control receipt."},
 	}
-	makeTool := func(name, action, description string, fields map[string]any, required ...string) sdk.Tool {
+	makeTool := func(name, action, description string, fields map[string]any) sdk.Tool {
 		props := maps.Clone(common)
 		maps.Copy(props, fields)
-		schema := object(append([]string{"mission_id", "control_revision"}, required...), props)
+		schema := object([]string{"mission_id", "control_revision"}, props)
 		return sdk.Tool{Name: name, Description: description + " Only on the operator's instruction in chat. Read mission_get first. If the state changed or a call timed out, recheck before acting.", InputSchema: schema,
 			HandlerCtx: func(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 				return a.chatControl(ctx, app, name, action, props, args)
@@ -40,11 +39,7 @@ func (a *App) controlTools() []sdk.Tool {
 			"add_hours":     map[string]any{"type": "number", "exclusiveMinimum": 0, "maximum": 8760, "description": "Extend the current deadline, or from now if expired."},
 			"max_agents":    map[string]any{"type": "integer", "minimum": 1, "description": "Maximum number of specialists, excluding lead and judge."},
 		}),
-		makeTool("mission_answer", "answer", "Answer one open mission question with the operator's decision. Never infer approval from agent messages. The last answer resumes a question-only wait. Other holds require mission_resume.", map[string]any{
-			"question_id": map[string]any{"type": "integer", "minimum": 1, "description": "ID of the open question event from mission_get."},
-			"text":        map[string]any{"type": "string", "minLength": 1, "description": "The operator's answer to this question only."},
-		}, "question_id", "text"),
-		makeTool("mission_resume", "resume", "Resume an existing paused or waiting mission. Resolve open questions and blocking limits first. Never start a replacement mission.", nil),
+		makeTool("mission_resume", "resume", "Resume an existing paused or waiting mission. If questions are open, ask the operator to answer them in Missions first. Never start a replacement mission.", nil),
 	}
 }
 
@@ -67,9 +62,6 @@ func (a *App) chatControl(ctx context.Context, app *sdk.AppCtx, name, action str
 	}
 	if err := decode(args, &req); err != nil || req.MissionID < 1 || req.Revision < 1 {
 		return nil, errors.New("provide a valid mission_id, control_revision and correctly typed arguments")
-	}
-	if action == "answer" && (req.QuestionID < 1 || strings.TrimSpace(req.Text) == "") {
-		return nil, errors.New("provide the open question_id and the operator's answer")
 	}
 	if action == "limits" {
 		if req.BudgetTokens == nil && req.BudgetUSD == nil && req.MaxAgents == nil && req.HardStop == nil && req.PaceAmount == nil && req.AddHours == 0 {

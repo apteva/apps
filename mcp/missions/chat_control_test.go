@@ -66,11 +66,23 @@ func TestChatControlsWaitingBudget(t *testing.T) {
 	if after.HardStop || after.TokensUsed != 62215 || after.BudgetTokens != 0 || changed["max_agents"] != 1 || changed["deadline_at"] != b.Mission.DeadlineAt {
 		t.Fatal(changed)
 	}
-	answered, err := f.chat(c, "mission_answer", id, changed["control_revision"].(int64), map[string]any{"question_id": b.Events[0].ID, "text": "Remove the token limit only"})
-	if err != nil || answered["status"] != statusWaiting || answered["open_questions"] != 0 || len(f.p.sent) != before {
-		t.Fatal(answered, err)
+	rev := changed["control_revision"].(int64)
+	if changed["open_questions"] != 1 || changed["status"] != statusWaiting {
+		t.Fatal("changing limits cleared the question")
 	}
-	rev := answered["control_revision"].(int64)
+	if _, err := f.chat(c, "mission_resume", id, rev, nil); err == nil || !strings.Contains(err.Error(), "in Missions") {
+		t.Fatal("resume did not direct the operator to Missions", err)
+	}
+	for _, tool := range []string{"mission_set_limits", "mission_resume"} {
+		if _, err := f.chat(c, tool, id, rev, map[string]any{"question_id": b.Events[0].ID, "text": "yes"}); err == nil {
+			t.Fatal("accepted an answer via", tool)
+		}
+	}
+	code, _ := f.http("POST", "/missions/"+itoa(id)+"/answer", map[string]any{"text": "Remove the token limit only"})
+	if code != 200 || len(f.p.sent) != before {
+		t.Fatal("operator answer must leave the budget hold in place", code)
+	}
+	rev = f.review(id).ControlRevision
 	result, err := f.chat(c, "mission_resume", id, rev, nil)
 	if err != nil || result["status"] != statusRunning || len(f.p.sent) != before+1 {
 		t.Fatal(result, err)
@@ -78,39 +90,9 @@ func TestChatControlsWaitingBudget(t *testing.T) {
 	if _, err = f.chat(c, "mission_resume", id, rev, nil); err == nil || len(f.p.sent) != before+1 {
 		t.Fatal("replayed resume")
 	}
-	for _, event := range f.review(id).Events[:3] {
-		if event.AgentID != helper {
-			t.Fatal("missing caller attribution")
-		}
-	}
-}
-
-func TestChatAnswerTargetsOneOpenQuestion(t *testing.T) {
-	f := newFixture(t)
-	id := f.startMission(nil)
-	for _, q := range []string{"Move file?", "Share file?"} {
-		if err := f.app.report(f.ctx, f.mission(id), lead, "question", q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	b := f.review(id)
-	answer := func(rev, q int64) (map[string]any, error) {
-		return f.chat(controlCaller(), "mission_answer", id, rev, map[string]any{"question_id": q, "text": "No"})
-	}
-	if _, err := answer(b.ControlRevision, b.Events[2].ID); err == nil {
-		t.Fatal("answered a nonquestion")
-	}
-	first, err := answer(b.ControlRevision, b.Events[1].ID)
-	if err != nil || first["open_questions"] != 1 || first["status"] != statusWaiting {
-		t.Fatal(first, err)
-	}
-	rev := first["control_revision"].(int64)
-	if _, err = answer(rev, b.Events[1].ID); err == nil {
-		t.Fatal("answered twice")
-	}
-	last, err := answer(rev, b.Events[0].ID)
-	if err != nil || last["open_questions"] != 0 || last["status"] != statusRunning {
-		t.Fatal(last, err)
+	events := f.review(id).Events
+	if events[0].AgentID != helper || events[1].AgentID != 0 || events[2].AgentID != helper {
+		t.Fatal("expected Helper resume, operator answer and Helper limit change")
 	}
 }
 
@@ -133,7 +115,7 @@ func TestChatControlScopeAndLimits(t *testing.T) {
 	} {
 		c := controlCaller()
 		change(c)
-		for _, tool := range []string{"mission_answer", "mission_set_limits", "mission_resume"} {
+		for _, tool := range []string{"mission_set_limits", "mission_resume"} {
 			if _, err := f.chat(c, tool, id, b.ControlRevision, nil); err == nil || !strings.Contains(err.Error(), "missions.control") {
 				t.Fatal("unexpected access", tool, err)
 			}
