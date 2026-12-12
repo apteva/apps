@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -73,6 +74,7 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		switch r.Method {
 		case http.MethodGet:
+			w.Header().Set("Cache-Control", "no-store")
 			var statuses []string
 			if raw := strings.TrimSpace(r.URL.Query().Get("status")); raw != "" {
 				statuses = cleanStrings(strings.Split(raw, ","))
@@ -82,9 +84,15 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 				fail(w, err)
 				return
 			}
+			if !draftOperator(r, projectID) {
+				missions = slices.DeleteFunc(missions, func(m *Mission) bool { return m.Status == statusDraft })
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"missions": missions})
 		case http.MethodPost:
 			var body struct {
+				Status       string       `json:"status"`
+				MissionID    int64        `json:"mission_id"`
+				Revision     string       `json:"draft_revision"`
 				Title        string       `json:"title"`
 				Outcome      string       `json:"outcome"`
 				Checks       []CheckInput `json:"checks"`
@@ -109,6 +117,23 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 				LeadAgentID: body.LeadAgentID, JudgeAgentID: body.JudgeAgentID, BudgetUSD: body.BudgetUSD, Hours: body.Hours,
 				Budget:    BudgetInput{BudgetTokens: body.BudgetTokens, PaceAmount: body.PaceAmount, PaceUnit: body.PaceUnit, PaceWindow: body.PaceWindow, HardStop: body.HardStop},
 				MaxAgents: body.MaxAgents, Approvals: body.Approvals, KeepTeam: body.KeepTeam == nil || *body.KeepTeam}
+			if body.Status == statusDraft {
+				if !draftOperator(r, projectID) {
+					http.Error(w, "operator required", 403)
+					return
+				}
+				m, err := a.saveDraft(r.Context(), app, body.MissionID, body.Revision, in)
+				if err != nil {
+					fail(w, err)
+					return
+				}
+				writeJSON(w, 200, map[string]any{"mission": m})
+				return
+			}
+			if body.Status != "" && body.Status != statusRunning || body.MissionID != 0 || body.Revision != "" {
+				fail(w, errors.New("invalid mission creation request"))
+				return
+			}
 			mission, _, err := a.start(app, in)
 			if err != nil {
 				fail(w, err)
@@ -131,6 +156,13 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if mission.Status == statusDraft {
+		w.Header().Set("Cache-Control", "no-store")
+		if !draftOperator(r, projectID) {
+			http.Error(w, "operator required", 403)
+			return
+		}
+	}
 	if len(parts) == 1 {
 		if r.Method != http.MethodGet {
 			http.Error(w, "GET only", http.StatusMethodNotAllowed)
@@ -146,6 +178,10 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if parts[1] == "launch" || parts[1] == "prepare" || parts[1] == "discard" {
+		a.reviewDraft(w, r, app, mission, parts[1])
 		return
 	}
 	var body controlBody

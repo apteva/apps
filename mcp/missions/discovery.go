@@ -31,7 +31,7 @@ func (a *App) listTool() sdk.Tool {
 		Name:        "mission_list",
 		Description: "List missions in this project, including missions led by other agents. Use for questions about what missions exist. Requires an explicit project read grant in a conversation. Omit status for all states. Pass next_before_id back as before_id for the next page.",
 		InputSchema: object(nil, map[string]any{
-			"status":    map[string]any{"type": "string", "enum": []string{"all", "open", statusRunning, statusPaused, statusWaiting, statusDone, statusFailed, statusCancelled}, "description": "Open includes running, paused and waiting."},
+			"status":    map[string]any{"type": "string", "enum": []string{"all", "open", statusDraft, statusRunning, statusPaused, statusWaiting, statusDone, statusFailed, statusCancelled}, "description": "Use draft for unlaunched plans. Open includes running, paused and waiting."},
 			"before_id": map[string]any{"type": "integer", "minimum": 1},
 		}),
 		HandlerCtx: a.toolList,
@@ -64,7 +64,7 @@ func (a *App) toolList(ctx context.Context, app *sdk.AppCtx, args map[string]any
 		case "all":
 		case "open":
 			query += " AND status IN ('running','paused','waiting')"
-		case statusRunning, statusPaused, statusWaiting, statusDone, statusFailed, statusCancelled:
+		case statusDraft, statusRunning, statusPaused, statusWaiting, statusDone, statusFailed, statusCancelled:
 			query += " AND status=?"
 			values = append(values, raw)
 		default:
