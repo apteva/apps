@@ -647,3 +647,47 @@ func (p *goneCallPlatform) ExecuteIntegrationTool(id int64, tool string, input m
 	}
 	return p.ringTestPlatform.ExecuteIntegrationTool(id, tool, input)
 }
+
+func TestTransferCleanupBehindConnectedCalls(t *testing.T) {
+	a, ctx, _ := outsideTransferFixture(t, nil)
+	db := a.db()
+	exec := func(q string, args ...any) {
+		if _, e := db.db.Exec(q, args...); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for i := range 101 {
+		parent := fmt.Sprint("parent", i)
+		id := fmt.Sprint("child", i)
+		tr := fmt.Sprint("transfer", i)
+		at := ringTime(time.Now().Add(time.Duration(i-200) * time.Second))
+		outsideTransferAICall(t, a, parent)
+		status := "connected"
+		if i == 100 {
+			status = "failed"
+		} else {
+			c := testCall(id, "in-progress")
+			c.CarrierSlug = "telnyx"
+			c.PeerKind = peerKindExternal
+			if err := db.insertCall(c); err != nil {
+				t.Fatal(err)
+			}
+			exec("INSERT INTO call_transfers(id,call_id,project_id,source,status,target_kind,target_id,started_at,expires_at,leg_id) VALUES(?,?,'project-a','ai','answered','outside_number','mobile',?,?,?)", tr, parent, at, at, id)
+		}
+		exec("INSERT INTO call_legs(id,call_id,project_id,destination_id,provider,direction,kind,status,started_at,transfer_id) VALUES(?,?,'project-a','mobile','telnyx','outbound','pstn',?,?,?)", id, parent, status, at, tr)
+	}
+
+	if err := a.runTransferLegTick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := db.db.QueryRow("SELECT status FROM call_legs WHERE id='child100'").Scan(&status); err != nil || status != "canceled" {
+		t.Fatalf("101st leg cleanup: %q, %v", status, err)
+	}
+	if a.forwardLegState("child0") != "claimed" {
+		t.Fatal("connected transfer lost")
+	}
+	if a.forwardLegState("missing") != "ended" {
+		t.Fatal("missing leg should end")
+	}
+}

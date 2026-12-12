@@ -1,9 +1,10 @@
+import { panelCalls, needsRecordingRefresh } from "./call-panel-state";
 import AutoAnswerSettings,{AutoAnswerAvailability} from "./AutoAnswerSettings";
 import type {NetworkPolicyView} from "../frontend/src/network-policy";
 import NetworkSettings,{NetworkCheckControl} from "./NetworkSettings";
 import TurnSettings,{type TURNPolicyView} from "./TurnSettings";
 import RecordingPlayer from "./RecordingPlayer";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   MicrophoneTestSession,
   type MicrophoneAppliedSettings,
@@ -997,7 +998,10 @@ function useInboundRingtone(active:boolean,reportAttempt:()=>((stage:NativeRingt
 
 function CallsView({ projectId, installId, visible = true, showCalls }: NativePanelProps & {visible?:boolean; showCalls?:()=>void}) {
   const layout = usePanelWidth();
-  const [calls, setCalls] = useState<Call[]>([]);
+  const [liveCalls, setLiveCalls] = useState<Call[]>([]);
+  const [history, setHistory] = useState<Call[]>([]);
+  const calls = useMemo(() => panelCalls(liveCalls, history), [liveCalls, history]);
+  const liveRevision = useRef(0);
   const [callsLoaded, setCallsLoaded] = useState(false);
   const [callsError, setCallsError] = useState("");
   const [selectedId, setSelectedId] = useState("");
@@ -1007,7 +1011,13 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
   const [ending, setEnding] = useState("");
   const [now, setNow] = useState(() => Date.now());
   const [recordingSettings, setRecordingSettings] = useState<RecordingSettings | null>(null);
-  const [recordings, setRecordings] = useState<Recording[]>([]);
+  const [recordingRows, setRecordings] = useState<Recording[]>([]);
+  const recordings = useMemo(() => recordingRows.filter(r => r.call_id === selectedId), [recordingRows, selectedId]);
+  const selection = useRef({id:selectedId});
+  useLayoutEffect(() => {
+    selection.current = {id:selectedId};
+    return () => { selection.current = {id:""}; };
+  }, [selectedId]);
   const [recordingBusy, setRecordingBusy] = useState("");
 
   // ─── softphone ───────────────────────────────────────────────────
@@ -1141,20 +1151,30 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
 
   const receiveCalls = useCallback((raw: TelephonyCall[]) => {
     const list = raw.map(call => normalizeCall(call as RawCall));
-    setCalls(list);
+    liveRevision.current++;
+    setLiveCalls(list);
     setCallsLoaded(true);
     setCallsError("");
-    setSelectedId(current => current && list.some(c => c.id === current) ? current : "");
+
     setLoading(false);
   }, []);
 
-  const loadCalls = useCallback(async () => {
+  const loadCalls = useCallback(async (historyOnly = false) => {
     if (callsRequest.current) return;
     const request = new AbortController(); callsRequest.current = request;
     setLoading(true);
     try {
-      const list = await telephony.listCalls(request.signal);
-      if (!request.signal.aborted) receiveCalls(list);
+      const revision = liveRevision.current;
+      const recent = telephony.listCalls(request.signal).then(list => {
+        if (!request.signal.aborted) setHistory(list.map(call => normalizeCall(call as RawCall)));
+      }).catch(() => {
+        if (!request.signal.aborted) { setHistory([]); setStatus("Recent history unavailable. Refresh to retry."); }
+      });
+      if (!historyOnly) {
+        const live = await telephony.listLiveCalls(request.signal);
+        if (!request.signal.aborted && revision === liveRevision.current) receiveCalls(live);
+      }
+      await recent;
     } catch (e) {
       if (!request.signal.aborted) setCallsError((e as Error).message || "Load failed");
     } finally {
@@ -1174,7 +1194,8 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
   }, [withProject]);
 
   const loadRecordings = useCallback(async (callId: string) => {
-    if(recordingsRequest.current && recordingsCall.current===callId)return;
+    if (callId && selection.current.id !== callId) return;
+    if(recordingsRequest.current && !recordingsRequest.current.signal.aborted && recordingsCall.current===callId)return;
     recordingsRequest.current?.abort(); recordingsCall.current=callId;
     const request = new AbortController(); recordingsRequest.current = request;
     if (!callId) {
@@ -1186,7 +1207,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
       const res = await fetch(withProject(path), { credentials: "same-origin", signal:request.signal });
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json() as { recordings?: Recording[] };
-      if (!request.signal.aborted) setRecordings(data.recordings ?? []);
+      if (!request.signal.aborted && selection.current.id === callId) setRecordings(data.recordings ?? []);
     } catch (e) {
       if (request.signal.aborted) return;
       setRecordings([]);
@@ -1195,6 +1216,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
   }, [withProject]);
 
   useEffect(() => {
+    void loadCalls(true);
     void loadRecordingSettings();
     return () => { callsRequest.current?.abort(); callsRequest.current = null; recordingsRequest.current?.abort(); };
   }, [loadCalls, loadRecordingSettings]);
@@ -1206,7 +1228,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
 
   useEffect(() => {
     const watcher = telephony.watchCalls(receiveCalls, {
-      view: "history",
+      view: "live",
       onFailure: sample => {
         setLoading(false);
         if(sample.operation==="callback"){setStatus("Call UI callback failed; server read succeeded.");return;}
@@ -1230,15 +1252,14 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
     const controller=new AbortController();
     void fetch(withProject(`/calls?call_id=${encodeURIComponent(selected.id)}`),{credentials:"same-origin",signal:controller.signal}).then(r=>{if(!r.ok)throw new Error("Details unavailable");return r.json();}).then(data=>{if(!controller.signal.aborted && data.calls?.[0])setDetailCall(normalizeCall(data.calls[0]));}).catch(()=>{});
     return()=>controller.abort();
-  },[selected?.id,withProject]);
+  },[selected?.id,selected?.status,withProject]);
   useEffect(() => { void loadRecordings(selected?.id ?? ""); }, [selected?.id, loadRecordings]);
 
   useEffect(() => {
-    if (!selected?.id || selected.recordingMode !== "always") return;
-    if (TERMINAL_STATUSES.has(selected.status) && recordings.length > 0 && recordings.every(r => ["stored","absent","deleted"].includes(r.storage_status))) return;
+    if (!selected?.id || !needsRecordingRefresh(selected, recordings)) return;
     const timer = window.setInterval(() => void loadRecordings(selected.id), 5000);
     return () => window.clearInterval(timer);
-  }, [selected?.id, selected?.recordingMode, selected?.status, recordings, loadRecordings]);
+  }, [selected?.id, selected?.recordingMode, selected?.status, selected?.answeredAt, recordings, loadRecordings]);
 
   const activeCount = useMemo(
     () => calls.filter((call) => LIVE_STATUSES.has(call.status)).length,
@@ -1417,9 +1438,11 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
   };
 
   const recordingAction = async (recording: Recording, action: "retry" | "delete") => {
+    const target = selection.current;
+    if (!selected || target.id !== recording.call_id || selected.id !== recording.call_id) return;
     if (action === "delete") {
       const location = recording.storage_file_id > 0 ? "Storage and the carrier" : "the carrier";
-      if (!window.confirm(`Delete this recording from ${location}?`)) return;
+      if (!window.confirm(`Delete recording ${recording.id} for call ${selected.id} (${selected.fromNumber} → ${selected.toNumber}, ${selected.placedAt}) from ${location}?`)) return;
     }
     setRecordingBusy(recording.id);
     try {
@@ -1428,10 +1451,13 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
         credentials: "same-origin",
       });
       if (!res.ok) throw new Error(await res.text());
+      if (selection.current !== target) return;
+      recordingsRequest.current?.abort();
       await loadRecordings(recording.call_id);
+      if (selection.current !== target) return;
       setStatus(action === "delete" ? "Recording deleted" : "Storage copy queued");
     } catch (e) {
-      setStatus((e as Error).message || `Recording ${action} failed`);
+      if (selection.current === target) setStatus((e as Error).message || `Recording ${action} failed`);
     } finally {
       setRecordingBusy("");
     }
@@ -1532,7 +1558,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
         <NetworkCheckControl phone={phone} state={phoneState}/>
         <button
           type="button"
-          onClick={loadCalls}
+          onClick={() => void loadCalls()}
           disabled={loading}
           className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-muted disabled:opacity-50"
         >
@@ -1886,9 +1912,9 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
                         <div className="mt-1 truncate font-mono text-xs text-text-dim">{recording.provider_recording_id}</div>
                       </div>
                       {recording.storage_status === "failed" || recording.storage_status === "provider_only" ? (
-                        <button type="button" disabled={recordingBusy === recording.id} onClick={() => void recordingAction(recording, "retry")} className="h-8 px-3 rounded border border-border text-xs disabled:opacity-50">{recording.storage_status === "provider_only" ? "Copy to Storage" : "Retry"}</button>
+                        <button type="button" disabled={Boolean(recordingBusy)} onClick={() => void recordingAction(recording, "retry")} className="h-8 px-3 rounded border border-border text-xs disabled:opacity-50">{recording.storage_status === "provider_only" ? "Copy to Storage" : "Retry"}</button>
                       ) : null}
-                      <button type="button" disabled={recordingBusy === recording.id} onClick={() => void recordingAction(recording, "delete")} className="h-8 px-3 rounded border border-error/40 text-error text-xs disabled:opacity-50">Delete</button>
+                      <button type="button" disabled={Boolean(recordingBusy)} onClick={() => void recordingAction(recording, "delete")} className="h-8 px-3 rounded border border-error/40 text-error text-xs disabled:opacity-50">Delete</button>
                     </div>
                     <RecordingPlayer recording={recording} />
                     {recording.last_error ? <div className="mt-2 text-xs text-error whitespace-pre-wrap">{recording.last_error}</div> : null}
@@ -3640,12 +3666,13 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
   const [memberSettings,setMemberSettings]=useState<Record<string,{timeout_sec?:number;priority?:number}>>({});
 
   const api = useCallback((path: string) => `${API}${path}${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`, [projectId]);
-  const load = useCallback(async (preferred = "") => {
+  const load = useCallback(async (preferred = "", resourcesOnly = false) => {
     try {
       const res = await fetch(api("/routing/snapshot"), { credentials: "same-origin" });
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json() as RoutingSnapshot;
       setSnapshot(data);
+      if (resourcesOnly) return;
       const id = preferred || selectedId || data.flows.find((flow) => !flow.generated)?.id || data.flows[0]?.id || "";
       if (id) {
         const flow = data.flows.find((item) => item.id === id);
@@ -3727,14 +3754,14 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
     if (kind === "pstn") config = { phone_number: destinationForm.target };
     if (kind === "sip") config = { uri: destinationForm.target };
     setBusy(true);
-    try { await postJSON(api("/routing/destinations/save"), { name: destinationForm.name, kind, config, enabled: true }); setStatus("Destination created"); await load(selectedId); }
+    try { await postJSON(api("/routing/destinations/save"), { name: destinationForm.name, kind, config, enabled: true }); setStatus("Destination created"); await load(selectedId, true); }
     catch (error) { setStatus((error as Error).message || "Could not create destination"); } finally { setBusy(false); }
   };
   const saveGroup = async () => {
     setBusy(true);
     try {
       await postJSON(api("/routing/ring-groups/save"), { name: groupForm.name, strategy: groupForm.strategy, timeout_sec: groupForm.timeout_sec, members: groupForm.members.map((destination_id) => ({ destination_id, enabled: true,...memberSettings[destination_id] })) });
-      setStatus("Ring group created"); await load(selectedId);
+      setStatus("Ring group created"); await load(selectedId, true);
     } catch (error) { setStatus((error as Error).message || "Could not create ring group"); } finally { setBusy(false); }
   };
 
@@ -3806,7 +3833,7 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
           <button type="button" onClick={assign} disabled={busy || !selected?.published_version_id || !routeIds.length} className="mt-2 h-9 w-full rounded border border-border text-sm disabled:opacity-50">Assign to {routeIds.length || 0} selected</button>
         </section>
 
-        <QueuesSection api={api} onChanged={() => void load(selectedId)} />
+        <QueuesSection api={api} onChanged={() => void load(selectedId, true)} />
 
         <section className="rounded border border-border p-3 space-y-2">
           <h3 className="text-sm font-semibold">New destination</h3>
@@ -3822,7 +3849,7 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
           <div className="space-y-1 pt-1">{snapshot.destinations.map((item) => <div key={item.id} className="flex items-center justify-between gap-2 rounded bg-bg-muted/40 px-2 py-1 text-xs"><span className="truncate">{item.name}</span><span className="shrink-0 capitalize text-text-dim">{item.kind}</span></div>)}</div>
         </section>
 
-        <OutsideNumbersSection api={api} destinations={snapshot.destinations} onChanged={() => void load(selectedId)} />
+        <OutsideNumbersSection api={api} destinations={snapshot.destinations} onChanged={() => void load(selectedId, true)} />
 
         <section className="rounded border border-border p-3 space-y-2">
           <h3 className="text-sm font-semibold">New ring group</h3>
