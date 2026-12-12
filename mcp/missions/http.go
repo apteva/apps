@@ -192,16 +192,11 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 	action := parts[1]
 	if action == "verdict" {
 		// The operator overrules the judge on one check.
-		check, err := a.store.FindCheck(mission.ID, body.Check)
-		if err != nil {
-			fail(w, err)
-			return
-		}
 		if body.Percent == nil {
 			fail(w, errors.New("percent is required"))
 			return
 		}
-		err = a.verdict(app, mission, check, 0, true, *body.Percent, body.Reason)
+		err = a.reviewChecks(app, mission, 0, []checkUpdate{{Position: body.Check, Percent: body.Percent, Reason: body.Reason}}, nil)
 		if err != nil {
 			fail(w, err)
 			return

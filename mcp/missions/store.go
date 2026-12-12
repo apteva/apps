@@ -468,53 +468,24 @@ func (s *store) AddEvent(m *Mission, kind string, agentID int64, body string) er
 	return err
 }
 
-func (s *store) AddEvidence(missionID, checkID, agentID int64, body string) error {
-	_, err := s.db.Exec(`INSERT INTO mission_evidence (mission_id,check_id,agent_id,body,created_at) VALUES (?,?,?,?,?)`, missionID, checkID, agentID, strings.TrimSpace(body), nowUTC())
-	return err
-}
-
-func (s *store) SetVerdict(checkID int64, percent int, reason string, agentID int64, operator bool) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var id int64
-	if err := tx.QueryRow(`SELECT mission_id FROM mission_checks WHERE id=?`, checkID).Scan(&id); err != nil {
-		return err
-	}
-	before, err := weightedPercent(tx, id)
-	if err != nil {
-		return err
-	}
-	if _, err = tx.Exec(`UPDATE mission_checks SET percent=?,reason=?,judged_by=?,judged_by_operator=?,judged_at=? WHERE id=?`,
-		percent, strings.TrimSpace(reason), agentID, b2i(operator), nowUTC(), checkID); err != nil {
-		return err
-	}
-	after, err := weightedPercent(tx, id)
-	if err != nil {
-		return err
-	}
-	if before != after {
-		if err := queueEvent(tx, "mission.progress", missionEvent{MissionID: id, Percent: &after}); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if before != after {
-		s.notifyPublisher()
-	}
-	return nil
-}
-
 func (s *store) SetStatus(id int64, status, reason string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := setStatus(tx, id, status, reason); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notifyPublisher()
+	return nil
+}
+
+func setStatus(tx *sql.Tx, id int64, status, reason string) error {
+	var err error
 	var previous string
 	if err := tx.QueryRow("SELECT status FROM missions WHERE id=?", id).Scan(&previous); err != nil {
 		return err
@@ -531,12 +502,6 @@ func (s *store) SetStatus(id int64, status, reason string) error {
 		if err := queueEvent(tx, "mission.state_changed", missionEvent{MissionID: id, From: previous, To: status}); err != nil {
 			return err
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if previous != status {
-		s.notifyPublisher()
 	}
 	return nil
 }

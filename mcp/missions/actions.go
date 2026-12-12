@@ -98,7 +98,7 @@ func (a *App) briefTeam(app *sdk.AppCtx, mission *Mission) error {
 	// what its work on the mission begins from.
 	a.tell(app, mission, mission.LeadAgentID, a.brief(mission, checks))
 	if mission.JudgeAgentID != mission.LeadAgentID {
-		a.tell(app, mission, mission.JudgeAgentID, "you are the judge. You will be told when a check has evidence; set its percent with mission_check and a one-sentence reason. Read the mission with mission_get. Give 100 only for what you verified yourself; when you cannot verify a claim, score what is proven and say what is missing. The team list in mission_get is what the platform reports: an agent that is not on it does not exist for this mission.")
+		a.tell(app, mission, mission.JudgeAgentID, "you are the judge. Review related checks together. Score them in one mission_check checks array with a short reason each, or use mission_finish with checks for final scores. Reuse existing evidence. Read the mission with mission_get. Give 100 only for what you verified yourself; when you cannot verify a claim, score what is proven and say what is missing. The team list in mission_get is what the platform reports: an agent that is not on it does not exist for this mission.")
 	}
 	return nil
 }
@@ -126,100 +126,6 @@ func (a *App) report(m *Mission, actor int64, kind, text string) error {
 	return a.store.Touch(m.ID)
 }
 
-func (a *App) evidence(app *sdk.AppCtx, m *Mission, check *Check, actor int64, text string) error {
-	if !open(m) {
-		return fmt.Errorf("mission %d is %s", m.ID, m.Status)
-	}
-	if err := a.store.AddEvidence(m.ID, check.ID, actor, text); err != nil {
-		return err
-	}
-	if err := a.store.AddEvent(m, "evidence", actor, fmt.Sprintf("Check %d: %s", check.Position, text)); err != nil {
-		return err
-	}
-	_ = a.store.Touch(m.ID)
-	if actor != m.JudgeAgentID {
-		a.tell(app, m, m.JudgeAgentID, fmt.Sprintf("check %d (%q) has new evidence. Read it with mission_get and set the check's percent with mission_check.", check.Position, check.Statement))
-	}
-	return nil
-}
-
-func (a *App) verdict(app *sdk.AppCtx, m *Mission, check *Check, actor int64, operator bool, percent int, reason string) error {
-	if !open(m) {
-		return fmt.Errorf("mission %d is %s", m.ID, m.Status)
-	}
-	if percent < 0 || percent > 100 {
-		return errors.New("percent must be between 0 and 100")
-	}
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		return errors.New("reason is required: one sentence on why the check stands at this percent")
-	}
-	if percent == 100 {
-		// A separate judge cannot supply the evidence it then accepts.
-		independent := 0
-		for _, item := range check.Evidence {
-			if operator || m.JudgeAgentID == m.LeadAgentID || item.AgentID != m.JudgeAgentID {
-				independent++
-			}
-		}
-		if len(check.Evidence) == 0 {
-			return fmt.Errorf("check %d has no evidence; submit evidence before setting it to 100", check.Position)
-		}
-		if independent == 0 {
-			return fmt.Errorf("check %d only has the judge's own evidence; it needs evidence from the team before it can be 100", check.Position)
-		}
-	}
-	if err := a.store.SetVerdict(check.ID, percent, reason, actor, operator); err != nil {
-		return err
-	}
-	who := "Judge"
-	if operator {
-		who = "Operator"
-	}
-	if err := a.store.AddEvent(m, "verdict", actor, fmt.Sprintf("%s set check %d to %d%%: %s", who, check.Position, percent, reason)); err != nil {
-		return err
-	}
-	_ = a.store.Touch(m.ID)
-	if actor != m.LeadAgentID {
-		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("check %d is now at %d%%: %s", check.Position, percent, reason))
-	}
-	return nil
-}
-
-// finish accepts completion only when every check is fully met.
-func (a *App) finish(app *sdk.AppCtx, m *Mission, actor int64, summary string) error {
-	a.watching.Lock()
-	defer a.watching.Unlock()
-	m, err := a.store.Get(m.ProjectID, m.ID)
-	if err != nil {
-		return err
-	}
-	if !open(m) {
-		return fmt.Errorf("mission %d is already %s", m.ID, m.Status)
-	}
-	// A mission that is held is the operator's to release.
-	switch {
-	case m.Status == statusPaused:
-		return fmt.Errorf("mission %d is paused by the operator; it can be finished once the operator resumes it", m.ID)
-	case m.Status == statusWaiting:
-		return fmt.Errorf("mission %d is waiting for the operator (%s); it can be finished once the operator resumes it", m.ID, m.WaitingReason)
-	}
-	checks, err := a.store.Checks(m.ID)
-	if err != nil {
-		return err
-	}
-	unmet := []string{}
-	for _, check := range checks {
-		if check.Percent < 100 {
-			unmet = append(unmet, fmt.Sprintf("%d (%d%%)", check.Position, check.Percent))
-		}
-	}
-	if len(unmet) > 0 {
-		return fmt.Errorf("not finished: check(s) %s are below 100. Submit evidence and have the judge set them", strings.Join(unmet, ", "))
-	}
-	return a.end(app, m, statusDone, actor, summary)
-}
-
 func (a *App) end(app *sdk.AppCtx, m *Mission, status string, actor int64, summary string) error {
 	if err := a.store.SetStatus(m.ID, status, ""); err != nil {
 		return err
@@ -228,15 +134,27 @@ func (a *App) end(app *sdk.AppCtx, m *Mission, status string, actor int64, summa
 	if err := a.store.AddEvent(m, "finished", actor, strings.TrimSpace(summary)); err != nil {
 		return err
 	}
+	a.afterEnd(app, m, actor, summary)
+	return nil
+}
+
+func (a *App) afterEnd(app *sdk.AppCtx, m *Mission, actor int64, summary string) {
 	if report, err := a.buildReport(m, summary); err == nil {
 		_ = a.store.SetReport(m.ID, report)
+	}
+	// A lead finishing retained work already has the result. No cleanup
+	// request or extra inference is needed. Still inform a separate lead.
+	if m.Status == statusDone && m.KeepTeam {
+		if actor != m.LeadAgentID {
+			a.tell(app, m, m.LeadAgentID, "the mission is complete. End mission work and leave the team available.")
+		}
+		return
 	}
 	what := "stop"
 	if !m.KeepTeam {
 		what = "stop and delete"
 	}
-	a.tell(app, m, m.LeadAgentID, fmt.Sprintf("the mission is %s. Now %s every agent carrying the label %s that you created for it, and start no further work on it.", status, what, m.Label))
-	return nil
+	a.tell(app, m, m.LeadAgentID, fmt.Sprintf("the mission is %s. Now %s every agent carrying the label %s that you created for it, and start no further work on it.", m.Status, what, m.Label))
 }
 
 func (a *App) buildReport(m *Mission, summary string) (string, error) {

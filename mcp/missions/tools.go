@@ -23,6 +23,14 @@ func object(required []string, properties map[string]any) map[string]any {
 func (a *App) tools() []sdk.Tool {
 	wake := map[string]any{"io.apteva/wakeOnResult": "always"}
 	id := map[string]any{"type": "integer", "description": "Mission id. May be omitted when you lead or judge exactly one open mission."}
+	checkFields := map[string]any{
+		"check":    map[string]any{"type": "integer", "minimum": 1, "description": "Check number from the brief."},
+		"evidence": map[string]any{"type": "string", "description": "What was done and where to verify it."},
+		"percent":  map[string]any{"type": "integer", "minimum": 0, "maximum": 100},
+		"reason":   map[string]any{"type": "string", "description": "One sentence, required for scoring."},
+	}
+	checkBatch := map[string]any{"type": "array", "minItems": 1, "maxItems": maxChecks, "items": object([]string{"check"}, maps.Clone(checkFields))}
+	checkFields["checks"], checkFields["mission_id"] = checkBatch, id
 	tools := []sdk.Tool{
 		{
 			Name:        "mission_start",
@@ -66,22 +74,17 @@ func (a *App) tools() []sdk.Tool {
 		},
 		{
 			Name:        "mission_check",
-			Description: "Work on one check. Any team member passes evidence: what was done and where it can be verified. The judge also passes percent (0 to 100) with a one-sentence reason; 100 means fully met and requires evidence on the check. Only the judge's percent is accepted.",
-			InputSchema: object([]string{"check"}, map[string]any{
-				"mission_id": id,
-				"check":      map[string]any{"type": "integer", "description": "The check's number, as mission_get lists it."},
-				"evidence":   map[string]any{"type": "string"},
-				"percent":    map[string]any{"type": "integer", "minimum": 0, "maximum": 100},
-				"reason":     map[string]any{"type": "string", "description": "Required with percent."},
-			}), Meta: wake, HandlerCtx: a.toolCheck,
+			Description: "Submit all ready evidence in one checks array. The judge may score with percent and reason using existing evidence. For one check the same fields work at top level. A lead who also judges can use mission_finish directly.",
+			InputSchema: object(nil, checkFields), Meta: wake, HandlerCtx: a.toolCheck,
 		},
 		{
 			Name:        "mission_finish",
-			Description: "Propose that the mission is complete. Accepted only when every check is at 100 and the mission is running; otherwise the reply says what is missing. On success the team is asked to stop.",
+			Description: "Finish when every check is verified at 100%. The judge can include all remaining checks here in one call. Give check number and reason for each, adding evidence only where missing. Percent defaults to 100. A separate judge needs team evidence.",
 			InputSchema: object(nil, map[string]any{
 				"mission_id": id,
 				"summary":    map[string]any{"type": "string", "description": "What was delivered, for the final report."},
-			}), Meta: wake, HandlerCtx: a.toolFinish,
+				"checks":     checkBatch,
+			}), Meta: map[string]any{"io.apteva/wakeOnResult": "on_error"}, HandlerCtx: a.toolFinish,
 		},
 	}
 	preview := tools[0]
@@ -256,45 +259,31 @@ func (a *App) toolReport(ctx context.Context, app *sdk.AppCtx, args map[string]a
 }
 
 func (a *App) toolCheck(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
-	m, agentID, judge, err := a.mission(ctx, app, args)
+	m, agentID, _, err := a.mission(ctx, app, args)
 	if err != nil {
 		return nil, err
 	}
-	position, ok := num(args, "check")
-	if !ok {
-		return nil, errors.New("check is required: the check's number")
-	}
-	check, err := a.store.FindCheck(m.ID, int(position))
+	updates, err := parseUpdates(args, false)
 	if err != nil {
 		return nil, err
 	}
-	evidence := str(args, "evidence")
-	percent, hasPercent := num(args, "percent")
-	if evidence == "" && !hasPercent {
-		return nil, errors.New("pass evidence, or as the judge pass percent with a reason")
-	}
-	if hasPercent && !judge {
-		return nil, fmt.Errorf("only the judge (agent %d) sets a check's percent; submit evidence instead", m.JudgeAgentID)
-	}
-	if evidence != "" {
-		if err := a.evidence(app, m, check, agentID, evidence); err != nil {
-			return nil, err
-		}
-		if check, err = a.store.FindCheck(m.ID, check.Position); err != nil {
-			return nil, err
-		}
-	}
-	if hasPercent {
-		if err := a.verdict(app, m, check, agentID, false, int(percent), str(args, "reason")); err != nil {
-			return nil, err
-		}
+	if err = a.reviewChecks(app, m, agentID, updates, nil); err != nil {
+		return nil, err
 	}
 	fresh, err := a.store.Get(m.ProjectID, m.ID)
 	if err != nil {
 		return nil, err
 	}
-	check, _ = a.store.FindCheck(m.ID, check.Position)
-	out := map[string]any{"mission_id": m.ID, "mission_percent": fresh.Percent, "check": check, "budget": a.budgetLine(fresh, agentID)}
+	out := map[string]any{"mission_id": m.ID, "mission_percent": fresh.Percent, "budget": a.budgetLine(fresh, agentID)}
+	if _, batch := args["checks"]; !batch {
+		check, err := a.store.FindCheck(m.ID, updates[0].Position)
+		if err != nil {
+			return nil, err
+		}
+		out["check"] = check
+	} else {
+		out["updated"] = len(updates)
+	}
 	if fresh.Percent == 100 {
 		out["next"] = "Every check is at 100. The lead can call mission_finish."
 	}
@@ -309,7 +298,12 @@ func (a *App) toolFinish(ctx context.Context, app *sdk.AppCtx, args map[string]a
 	if agentID != m.LeadAgentID && agentID != m.JudgeAgentID {
 		return nil, fmt.Errorf("only the lead (agent %d) or the judge finishes the mission", m.LeadAgentID)
 	}
-	if err := a.finish(app, m, agentID, str(args, "summary")); err != nil {
+	updates, err := parseUpdates(args, true)
+	if err != nil {
+		return nil, err
+	}
+	summary := str(args, "summary")
+	if err := a.reviewChecks(app, m, agentID, updates, &summary); err != nil {
 		return nil, err
 	}
 	return map[string]any{"mission_id": m.ID, "status": statusDone, "budget": a.budgetLine(m, agentID)}, nil

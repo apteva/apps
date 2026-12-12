@@ -147,12 +147,15 @@ func (a *App) brief(m *Mission, checks []Check) string {
 	if len(m.Approvals) > 0 {
 		b.WriteString("\nWait for explicit operator approval before: " + strings.Join(m.Approvals, "; ") + ".")
 	}
-	fmt.Fprintf(&b, "\nYou run the mission and the team does the work: split the outcome into its parts and create an agent for each part that is real work of its own, within the team limit. A team member is a separate agent created with the platform's agent tools and carrying the label %s; the label is how the team is seen, paused and stopped together, and mission_get lists the team the platform reports. %s Do not do the parts yourself in threads, and never report a thread as an agent. If you cannot create agents, report a blocker at once.", m.Label, attachHint())
-	b.WriteString(" Coordinate with the tools you have. Report milestones and blockers with mission_report, submit evidence with mission_check, and call mission_finish when every check is at 100.")
+	fmt.Fprintf(&b, "\nDelegate real work to approved agents labelled %s. Reuse assigned members. Create only missing specialists within the limit. Use mission_get to verify the team and never report a thread as an agent. %s", m.Label, attachHint())
+	b.WriteString(" Send one clear brief per assignment. Collect related evidence in a single mission_check checks array. Report blockers once. Skip routine milestones and polling.")
 	if m.JudgeAgentID == m.LeadAgentID {
-		b.WriteString(" You also judge the checks. Verify the team's evidence before setting each check's percent with mission_check and a one-sentence reason. Only give 100 for verified results.")
+		b.WriteString(" Verify the team's evidence. When all checks pass, call mission_finish once with summary and checks [{check, reason, evidence?}]. Reuse recorded evidence. Add evidence only where missing. No separate scoring call needed.")
 	} else {
-		fmt.Fprintf(&b, " Agent %d judges the checks; only its percentages count.", m.JudgeAgentID)
+		fmt.Fprintf(&b, " Agent %d reviews the evidence. Finish only after every check reaches 100%%.", m.JudgeAgentID)
+	}
+	if m.KeepTeam {
+		b.WriteString(" After success, leave the team available and end mission work.")
 	}
 	return b.String()
 }
@@ -161,7 +164,7 @@ func (a *App) brief(m *Mission, checks []Check) string {
 // platform gives every app its install id; without it the hint stays general.
 func attachHint() string {
 	if id := strings.TrimSpace(os.Getenv("APTEVA_INSTALL_ID")); id != "" && id != "0" {
-		return "Attach this Missions app (app install " + id + ") to every agent when you create it, so each one can read the mission and submit evidence for its own part with mission_check; an agent without it cannot report here."
+		return "Attach this Missions app (app install " + id + ") to each new member."
 	}
-	return "Attach the Missions app to every agent when you create it, so each one can read the mission and submit evidence for its own part with mission_check; an agent without it cannot report here."
+	return "Attach the Missions app to each new member."
 }
