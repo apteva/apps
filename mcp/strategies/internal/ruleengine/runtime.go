@@ -111,7 +111,7 @@ func (c context) action(rule string, a Action) ([]sim.Command, error) {
 		if price <= 0 || !finite(price) {
 			return nil, ErrUnavailable
 		}
-		protection := &sim.Protection{StopPct: a.StopPct, TargetPct: a.TargetPct, TrailActivationPct: a.TrailActivationPct, TrailDistancePct: a.TrailDistancePct}
+		protection := &sim.Protection{RewardRisk: a.RewardRisk, StopPct: a.StopPct, TargetPct: a.TargetPct, TrailActivationPct: a.TrailActivationPct, TrailDistancePct: a.TrailDistancePct}
 		direction := 1.0
 		if a.Side == "sell" {
 			direction = -1

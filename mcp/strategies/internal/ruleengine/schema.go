@@ -70,6 +70,7 @@ type Rule struct {
 }
 
 type Action struct {
+	RewardRisk         float64         `json:"reward_risk,omitempty"`
 	Kind               string          `json:"kind"` // enter, flatten, cancel, set, target
 	Symbol             string          `json:"symbol,omitempty"`
 	Weight             *Expr           `json:"weight,omitempty"`
@@ -531,6 +532,9 @@ func Validate(p *Program) error {
 					if !finite(v) || v < 0 || v >= 1 {
 						return errors.New("protection fractions must be in [0,1)")
 					}
+				}
+				if !finite(a.RewardRisk) || a.RewardRisk < 0 || a.RewardRisk > 0 && (a.Stop == nil && a.StopPct == 0 || a.Target != nil || a.TargetPct != 0) {
+					return errors.New("reward_risk needs one stop and no other target")
 				}
 				if a.Stop != nil && a.StopPct > 0 || a.Target != nil && a.TargetPct > 0 || a.TrailActivationPct > 0 && a.TrailDistancePct == 0 {
 					return errors.New("conflicting or incomplete protection")

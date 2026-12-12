@@ -1,3 +1,7 @@
+# Trading v0.21.0
+
+Dedicated paper futures accounts, contract margin, short positions, partial fills, linked stops and targets, expiry, explicit rolls, and timestamped flow input. See [Paper futures](PAPER_CONTRACTS.md).
+
 # Trading v0.20.0
 
 Apps that automate trading can read the account state they need instead of

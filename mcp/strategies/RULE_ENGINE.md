@@ -251,6 +251,10 @@ trees, triggers, repeat/reset policies, enter/target actions, protection and
 sizing, and named windows/schedules. The advanced JSON editor exposes the same
 program.
 
+## Paper contracts
+
+Use `strategy_contract_assign` for a single-symbol intraday program with up to 1,500 historical bars and only bar.close rules. Supported actions include set, flatten and enter at market with optional protection. A positive `reward_risk` on enter requires a stop and replaces the explicit target. Each fill sets a target at the chosen multiple of its own stop distance. A stale snapshot cannot commit a decision twice. Numeric features belong to the current close. The worker evaluates the newest available close and does not replay missed signals. Read `strategy_contract_list` to see the last bar and any evaluation failures. See [Trading paper futures](../trading/PAPER_CONTRACTS.md) for feed formats, sizing and limitations.
+
 ## Live assignments
 
 A live assignment evaluates each newly closed bar of the program timeframe. It

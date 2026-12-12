@@ -96,3 +96,16 @@ func TestDefaultSpotStillRejectsShortFill(t *testing.T) {
 		t.Fatal("cash portfolio silently enabled shorting")
 	}
 }
+
+func TestRewardRiskUsesFill(t *testing.T) {
+	for _, side := range []string{"buy", "sell"} {
+		stop, exit := 98., 104.
+		if side == "sell" {
+			stop, exit = 102, 96
+		}
+		e := protectedRun(t, contractConfig(), protectedTape(100, exit), Order{Symbol: "TEST", Side: side, Qty: 1, Protection: &Protection{StopPrice: stop, RewardRisk: 2}})
+		if e.State.Cash != 1040 || len(e.State.Positions) != 0 {
+			t.Fatal(side, e.State)
+		}
+	}
+}

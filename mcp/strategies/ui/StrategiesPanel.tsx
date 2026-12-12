@@ -1,3 +1,4 @@
+import { ContractAssignments } from "./ContractAssignments";
 import { RuleProgramEditor } from "./RuleProgramEditor";
 import { ValidationControls } from "./ValidationControls";
 // StrategiesPanel — native React panel for the trading app. Styled with
@@ -737,7 +738,7 @@ function pnlClass(n: number | undefined): string {
 
 // ─── Main ──────────────────────────────────────────────────────────
 
-type TabId = "strategies" | "backtests";
+type TabId = "strategies" | "backtests" | "futures";
 
 export default function StrategiesPanel(props: NativePanelProps) { return <StrategiesPanelInstance key={`${props.projectId}:${props.installId}`} {...props} />; }
 function StrategiesPanelInstance({ projectId, installId }: NativePanelProps) {
@@ -823,8 +824,8 @@ function StrategiesPanelInstance({ projectId, installId }: NativePanelProps) {
         <button className="text-xs text-text-dim hover:text-accent" onClick={async () => { setBusy(true); try { await api("POST", "/legacy/import"); await loadPortfolios(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); } }}>Import legacy research</button>
       </header>
 
-      <nav className="flex border-b border-border px-3 text-xs">
-        {(["strategies","backtests"] as TabId[]).map((id) => {
+      <nav className="flex overflow-x-auto border-b border-border px-3 text-xs">
+        {(["strategies","backtests","futures"] as TabId[]).map((id) => {
           const active = id === tab;
           return (
             <button
@@ -843,6 +844,7 @@ function StrategiesPanelInstance({ projectId, installId }: NativePanelProps) {
       {error && <ErrorBar text={error} onDismiss={() => setError(null)} />}
 
       <div className="flex-1 overflow-auto p-4">
+        {tab === "futures" && <ContractAssignments api={api} />}
         {tab === "strategies" && (
           <StrategiesTab portfolio={selected} api={api} projectId={projectId} setError={setError} />
         )}

@@ -1,3 +1,7 @@
+# Strategies v0.5.0
+
+Pin closed-bar programs to Trading paper futures accounts. Supports short entries, per-bar numeric features, trailing stops and fill-relative reward multiples. Requires Trading 0.21.0. See [Paper futures](../trading/PAPER_CONTRACTS.md).
+
 # Strategies v0.4.2
 
 - **Live strategies widget**: it called the Trading app's route when the

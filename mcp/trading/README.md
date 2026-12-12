@@ -1,6 +1,8 @@
 # Trading
 
-Trading v0.16 owns portfolio management and execution. Humans, project agents,
+Dedicated paper futures accounts, contract margin, short positions, partial fills, linked stops and targets, expiry, explicit rolls, and timestamped flow input. See [Paper futures](PAPER_CONTRACTS.md).
+
+Trading owns portfolio management and execution. Humans, project agents,
 and connected apps use the same order and risk pipeline. Agents do not need
 Strategies to place trades or inspect performance.
 

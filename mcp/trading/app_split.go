@@ -23,7 +23,7 @@ func requireStrategiesCaller(call context.Context) error {
 }
 
 func (a *App) MCPTools() []sdk.Tool {
-	out := a.paperDeskTools()
+	out := append(a.paperDeskTools(), contractTools()...)
 	for _, tool := range a.executionTools() {
 		if isResearchTool(tool.Name) && tool.Name != "backtest_market_step" {
 			continue
@@ -61,7 +61,7 @@ func (a *App) MCPTools() []sdk.Tool {
 }
 
 func (a *App) HTTPRoutes() []sdk.Route {
-	out := []sdk.Route{}
+	out := []sdk.Route{{Pattern: "/contract-books", Handler: contractHTTP}}
 	for _, route := range a.legacyHTTPRoutes() {
 		if strings.HasPrefix(route.Pattern, "/strategies") || strings.HasPrefix(route.Pattern, "/backtests") || strings.HasPrefix(route.Pattern, "/validations") {
 			continue

@@ -1,7 +1,9 @@
 # Strategies
 
-Strategies v0.1 owns automated strategies and research. It is a project-scoped
-Apteva app with its own database and a required integration with Trading >=0.16.
+Pin closed-bar programs to Trading paper futures accounts. Supports short entries, per-bar numeric features, trailing stops and fill-relative reward multiples. Requires Trading 0.21.0. See [Paper futures](../trading/PAPER_CONTRACTS.md).
+
+Strategies owns automated strategies and research. It is a project-scoped
+Apteva app with its own database and a required integration with Trading >=0.21.
 
 - Versioned `trading-rules/1` strategy programs: one engine for backtests, validation and live assignments, from single-instrument trade rules to 500-symbol long/short books.
 - `strategy_pairs_build`: distance-method pairs selection (Gatev, Goetzmann & Rouwenhorst 2006) compiled into a rule program with overlapping monthly portfolios.
@@ -29,9 +31,7 @@ Exact order submissions are persisted before the cross-app call and retried
 with a stable key. Trading namespaces those keys by the authenticated caller
 installation and records the originating strategy/version and decision.
 
-Allocation strategies can be assigned for automated execution. Generic rule
-programs retain v0.15's research-only restriction; splitting apps does not add
-protected live execution or establish that a strategy is profitable.
+Standard assignments support long-only market rules. The separate contract scheduler runs protected single-symbol intraday rules on isolated paper accounts.
 
 Agent replay uses isolated Strategies environments and replay-only order
 intents. The normal strategy worker is disabled in those environments.

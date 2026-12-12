@@ -132,6 +132,7 @@ func (a *App) Workers() []sdk.Worker {
 		}
 	}
 	return []sdk.Worker{
+		{Name: "contract_feed", Schedule: "@every 60s", Run: pollContractBooks},
 		{Name: "alpaca_streams", Run: startAlpacaStreams},
 		{Name: "reference_data_bootstrap", Run: syncReferenceData},
 		{Name: "reference_data_sync", Schedule: "@every 6h", Run: syncReferenceData},

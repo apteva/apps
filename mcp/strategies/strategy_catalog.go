@@ -144,7 +144,7 @@ func strategyCatalog(symbols []string) map[string]any {
 
 func ruleEngineCatalog() map[string]any {
 	return map[string]any{
-		"version": rules.Version, "execution": []string{"event_backtest", "live"}, "live_assignment_supported": true,
+		"version": rules.Version, "execution": []string{"event_backtest", "live", "contract_paper"}, "live_assignment_supported": true,
 		"documentation": "RULE_ENGINE.md",
 		"capabilities":  []string{"1–500 symbols per program", "per-symbol rules (for_each)", "cross-sectional ranking", "target portfolios (long/short, legs, caps, turnover band)", "pairs and spreads", "OHLC expressions", "multiple timeframes", "SMA/EMA/RSI/ATR/volatility/correlation/beta", "nested series", "persistent state", "reset latches", "session windows", "fixed stop risk", "spot shorts with borrow and Reg T margin (simulator)", "linear contracts", "OCO", "protective exits", "activated trailing stops"},
 		"authoring": map[string]any{
@@ -160,8 +160,9 @@ func ruleEngineCatalog() map[string]any {
 			"actions":        "enter (symbol, side=buy|sell, order_type=market|limit|stop, price, sizing), flatten (no symbol outside for_each = whole book), cancel, set, target (weight expression per symbol, or a weights map {symbol: expression}, + construct).",
 			"target":         "weight is a signed score per symbol; weights instead maps named symbols to their own expressions (others 0). construct.normalize: legs (longs to (gross+net)/2, shorts to (gross−net)/2; default), gross (sum |w| = gross), none. gross default 1, net default 0, max_position, max_gross ≤ 2, min_trade_pct (percent of equity). Symbols without data keep their position. One target action per program; not combined with enter.",
 			"sizing":         "{mode:fixed_risk|quantity|notional|equity_pct,amount:number}; fixed_risk requires a stop. equity_pct is a fraction in (0,1].",
-			"protection":     "stop/target are absolute-price expressions; stop_pct/target_pct and trail_activation_pct/trail_distance_pct are fractions.",
+			"protection":     "reward_risk is a positive multiple of fill-to-stop distance instead of a target. stop/target are absolute-price expressions; stop_pct/target_pct and trail_activation_pct/trail_distance_pct are fractions.",
 			"shorts":         "Backtests: pass simulation.shorts {enabled:true, initial_margin:0.5, maintenance_margin:0.3, borrow_bps_annual:25, symbol_borrow_bps, unshortable}. Proceeds go to cash; borrow accrues; maintenance breaches force covers. No dividend events: use total_return adjusted bars for shorts.",
+			"contract_paper": "Use strategy_contract_assign for a dedicated Trading simulation book. One symbol per book, closed bars, feature fields, long or short market entries, fixed-risk sizing, stops, targets, reward_risk multiples from actual fills, trails and flatten. External streams or delayed 5m futures candles. No broker path.",
 			"live":           "Live assignments evaluate each newly closed bar with the portfolio's cash, positions and marks. Supported: bar.close rules, set, flatten, target (long weights) and market entries. Not yet live: shorts, protective stops/targets/trails, limit/stop entries, features, quote/fill/clock triggers.",
 		},
 		"mcp_workflow":        []string{"strategy_catalog: discover presets and syntax", "strategy_validate: validate a definition without saving", "strategy_create: save it", "strategy_backtest_create: portfolio_id, strategy_id, start_at/end_at (captured history at the program timeframe) or inputs (a complete sourced tape), optional simulation", "backtest_control: run, then poll until completed; inspect summary.metrics", "strategy_scorecard_update / strategy_scorecard_evaluate: judge results against fixed thresholds", "validation_create/control/report: chronological holdouts, walk-forward, cost and stress scenarios", "strategy_evaluate: preview what the program would do now", "strategy_assign: run it live on a Trading portfolio"},

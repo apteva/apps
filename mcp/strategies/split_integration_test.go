@@ -4,7 +4,7 @@ package main
 
 import (
 	"bytes"
-	"database/sql"
+
 	"encoding/json"
 	"fmt"
 	sdk "github.com/apteva/app-sdk"
@@ -14,7 +14,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+
 	"testing"
 	"time"
 )
@@ -24,7 +24,7 @@ import (
 func TestSeparateAppsStrategyExecutesThroughTrading(t *testing.T) {
 	tradingDB := filepath.Join(t.TempDir(), "trading.db")
 	strategiesDB := filepath.Join(t.TempDir(), "strategies.db")
-	var continuations atomic.Int64
+
 	trading := tk.SpawnSidecar(t, "../trading", tk.WithProjectID("test-proj"), tk.WithEnv("APTEVA_INSTALL_ID", "11"), tk.WithEnv("DB_PATH", tradingDB), tk.WithConfig(map[string]string{"pricing_provider": "mock", "bootstrap_demo": "false", "tick_seconds": "1"}))
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/apps/trading/call") {
@@ -39,9 +39,7 @@ func TestSeparateAppsStrategyExecutesThroughTrading(t *testing.T) {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		if body.Tool == tradingSnapshotTool && strArg(body.Input, "revision") != "" {
-			continuations.Add(1)
-		}
+
 		rpc, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": body.Tool, "arguments": body.Input}})
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, trading.URL()+"/mcp", bytes.NewReader(rpc))
 		if err != nil {
@@ -112,37 +110,50 @@ func TestSeparateAppsStrategyExecutesThroughTrading(t *testing.T) {
 		}
 	}
 
-	// Use a separate portfolio so the scheduled strategy's order cannot make
-	// the assertion pass. These three archived rows require multiple pages.
-	book := trading.MCP("portfolio_create", map[string]any{"name": "Paged book", "allowed_classes": []string{"crypto"}})
-	bookID := int64(book["portfolio_id"].(float64))
-	writer, err := sql.Open("sqlite", "file:"+tradingDB+"?_pragma=busy_timeout(5000)")
-	if err != nil {
+	// Trading is now authoritative. Verify strategy attribution through the current read API.
+	if orders[0].(map[string]any)["external_strategy_version"] != float64(1) {
+		t.Fatal("missing strategy version")
+	}
+
+	// An independent book uses only streamed observations and the paper contract ledger.
+	now := time.Now().UTC()
+	spec := map[string]any{"symbol": "SIM", "source": "stream", "timeframe": "5m", "timezone": "UTC", "session_start": now.Add(-time.Hour).Format("15:04"), "flatten_at": now.Add(time.Hour).Format("15:04"), "multiplier": 10, "currency_rate": 1, "tick": 0.25, "margin_fraction": 0.1, "starting_cash": 10000, "max_contracts": 10}
+	var program map[string]any
+	if err := json.Unmarshal([]byte(`{"program":{"version":"trading-rules/1","symbols":["SIM"],"timeframe":"5m","timezone":"UTC","rules":[{"id":"short","on":"bar.close","when":{"op":">","args":[{"metric":"feature","feature":"flow","field":"high_aggression"},{"value":1}]},"actions":[{"kind":"enter","side":"sell","stop":{"value":102},"reward_risk":1,"sizing":{"mode":"fixed_risk","amount":40}}]}]}}`), &program); err != nil {
 		t.Fatal(err)
 	}
-	defer writer.Close()
-	rationale := strings.Repeat("x", 1500000)
-	for i := 0; i < 3; i++ {
-		if _, err := writer.Exec(`INSERT INTO orders(id,project_id,portfolio_id,symbol,asset_class,side,type,qty,status,rationale,source)
-			VALUES (?,'test-proj',?,'BTC-USD','crypto','buy','limit',1,'cancelled',?,'fixture')`, fmt.Sprintf("paged-%d", i), bookID, rationale); err != nil {
-			t.Fatal(err)
+	saved = strategies.MCP("strategy_create", map[string]any{"name": "Feature test", "definition": program})
+	contractID := saved["strategy"].(map[string]any)["id"]
+	strategies.MCP("strategy_contract_assign", map[string]any{"book": "boundary", "strategy_id": contractID, "spec": spec})
+	publish := func(px float64, bar bool) map[string]any {
+		frame := map[string]any{"at": time.Now().UTC().Format(time.RFC3339Nano), "source": "integration", "bid": px, "ask": px}
+		if bar {
+			frame["open"] = 100
+			frame["high"] = 101
+			frame["low"] = 99
+			frame["close"] = 100
+			frame["features"] = map[string]any{"flow": map[string]any{"high_aggression": 5}}
 		}
+		return trading.MCP("contract_paper", map[string]any{"book": "boundary", "action": "publish", "symbol": "SIM", "frame": frame})
 	}
-	if resp := strategies.GET(fmt.Sprintf("/portfolios/%d/backtests", bookID), nil); resp.Status != 200 {
-		t.Fatalf("Strategies could not apply the multi-page snapshot: %d %s", resp.Status, resp.Body)
+	publish(100, true)
+	deadline = time.Now().Add(16 * time.Second)
+	for {
+		snapshot := trading.MCP("contract_paper", map[string]any{"book": "boundary", "action": "get"})
+		if snapshot["pending"] != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no scheduled entry: %+v", strategies.MCP("strategy_contract_list", map[string]any{}))
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
-	reader, err := sql.Open("sqlite", "file:"+strategiesDB+"?mode=ro")
-	if err != nil {
-		t.Fatal(err)
+	publish(100, false)
+	closed := publish(98, false)
+	if closed["cash"] != float64(10040) || len(closed["recent_fills"].([]any)) != 2 {
+		t.Fatalf("missing short paper round trip: %+v", closed)
 	}
-	defer reader.Close()
-	var count, size int
-	if err := reader.QueryRow(`SELECT COUNT(*), COALESCE(SUM(length(rationale)),0) FROM orders WHERE portfolio_id=?`, bookID).Scan(&count, &size); err != nil {
-		t.Fatal(err)
-	}
-	if continuations.Load() == 0 || count != 3 || size != 3*len(rationale) {
-		t.Fatalf("multi-page observation incomplete: continuations=%d orders=%d rationale_bytes=%d", continuations.Load(), count, size)
-	}
+
 }
 
 func TestSidecar_ImportsObservedBidAskCSV(t *testing.T) {

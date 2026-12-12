@@ -8,6 +8,7 @@ import (
 // Protection is frozen with the entry command. Percent values are fractions
 // (0.005 means 0.5%); absolute prices permit signal-candle and indicator stops.
 type Protection struct {
+	RewardRisk         float64 `json:"reward_risk,omitempty"`
 	StopPrice          float64 `json:"stop_price,omitempty"`
 	StopPct            float64 `json:"stop_pct,omitempty"`
 	TargetPrice        float64 `json:"target_price,omitempty"`
@@ -25,7 +26,7 @@ func validProtection(p *Protection) bool {
 			return false
 		}
 	}
-	return p.StopPct < 1 && p.TargetPct < 1 && p.TrailDistancePct < 1 && !(p.StopPrice > 0 && p.StopPct > 0) && !(p.TargetPrice > 0 && p.TargetPct > 0) && (p.TrailActivationPct == 0 || p.TrailDistancePct > 0)
+	return finite(p.RewardRisk) && p.RewardRisk >= 0 && (p.RewardRisk == 0 || (p.StopPrice+p.StopPct > 0 && p.TargetPrice+p.TargetPct == 0)) && p.StopPct < 1 && p.TargetPct < 1 && p.TrailDistancePct < 1 && !(p.StopPrice > 0 && p.StopPct > 0) && !(p.TargetPrice > 0 && p.TargetPct > 0) && (p.TrailActivationPct == 0 || p.TrailDistancePct > 0)
 }
 
 func (e *Engine) protectFill(entry *Order, qty, price float64) {
@@ -43,6 +44,9 @@ func (e *Engine) protectFill(entry *Order, qty, price float64) {
 	}
 	if p.TargetPct > 0 {
 		target = price * (1 + direction*p.TargetPct)
+	}
+	if p.RewardRisk > 0 {
+		target = price + (price-stop)*p.RewardRisk
 	}
 	group := fmt.Sprintf("protect/%s/%d", entry.ID, e.State.Sequence)
 	for _, typ := range []string{"stop", "limit"} {

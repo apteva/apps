@@ -1,3 +1,4 @@
+import { ContractBooks } from "./ContractBooks";
 // TradingPanel — native React panel for the trading app. Styled with
 // the dashboard's Tailwind theme tokens (bg-bg, text-text, border-border,
 // text-accent, …) so it matches CRM / Messaging / Storage / Finance.
@@ -977,7 +978,7 @@ function pnlClass(n: number | undefined): string {
 
 // ─── Main ──────────────────────────────────────────────────────────
 
-type TabId = "portfolios" | "trade" | "positions" | "risk" | "agents" | "brokers" | "journal";
+type TabId = "portfolios" | "trade" | "positions" | "risk" | "agents" | "brokers" | "journal" | "futures";
 
 export default function TradingPanel(props: NativePanelProps) { return <TradingPanelInstance key={`${props.projectId}:${props.installId}`} {...props} />; }
 function TradingPanelInstance({ projectId, installId }: NativePanelProps) {
@@ -1069,8 +1070,8 @@ function TradingPanelInstance({ projectId, installId }: NativePanelProps) {
         >Desk <Icon.ExternalLink /></a>
       </header>
 
-      <nav className="flex border-b border-border px-3 text-xs">
-        {(["portfolios","trade","positions","risk","agents","brokers","journal"] as TabId[]).map((id) => {
+      <nav className="flex overflow-x-auto border-b border-border px-3 text-xs">
+        {(["portfolios","trade","positions","risk","agents","brokers","journal","futures"] as TabId[]).map((id) => {
           const active = id === tab;
           return (
             <button
@@ -1089,6 +1090,7 @@ function TradingPanelInstance({ projectId, installId }: NativePanelProps) {
       {error && <ErrorBar text={error} onDismiss={() => setError(null)} />}
 
       <div className="flex-1 overflow-auto p-4">
+        {tab === "futures" && <ContractBooks api={api} />}
         {tab === "portfolios" && (
           <PortfoliosTab
             portfolios={portfolios} selectedId={selectedId} onSelect={setSelectedId}

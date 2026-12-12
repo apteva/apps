@@ -65,7 +65,11 @@ func validateStrategyDefinition(raw map[string]any) (*StrategyDefinition, []stri
 	}
 	var warnings []string
 	if err := liveSupport(def); err != nil {
-		warnings = append(warnings, "Backtest only: "+err.Error())
+		if checkPaperProgram(def.Program) == nil {
+			warnings = append(warnings, "Use strategy_contract_assign for paper contracts or backtest. Standard assignment unavailable: "+err.Error())
+		} else {
+			warnings = append(warnings, "Backtest only: "+err.Error())
+		}
 	}
 	return def, warnings, nil
 }
