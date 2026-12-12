@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	_ "embed"
@@ -1040,7 +1041,27 @@ func (a *App) toolFromURLCtx(c context.Context, ctx *sdk.AppCtx, args map[string
 	req.Header.Set("Accept", "*/*")
 	client := importClient(ctx)
 	defer client.CloseIdleConnections()
+	// One logical import request, including redirects and reading the response.
+	// Neither the URL nor credentials belong on AppBus.
+	requestID := rand.Text()
+	status := 0
+	phase := "failed"
+	emit := func(state string) {
+		if ctx == nil || pid == "" {
+			return
+		}
+		data := map[string]any{"phase": state, "service": "file-import", "request_id": requestID, "status_code": status}
+		if trace := sdk.ActivityTrace(c); trace != "" {
+			data["trace_id"] = trace
+		}
+		ctx.EmitWithProject("import.request", pid, data)
+	}
+	emit("started")
+	defer func() { emit(phase) }()
 	resp, err := client.Do(req)
+	if resp != nil {
+		status = resp.StatusCode
+	}
 	if err != nil {
 		return nil, fmt.Errorf("fetch: %w", err)
 	}
@@ -1057,6 +1078,7 @@ func (a *App) toolFromURLCtx(c context.Context, ctx *sdk.AppCtx, args map[string
 	if err != nil {
 		return nil, err
 	}
+	phase = "completed"
 	emitFileEvent(ctx, "file.added", f, existed)
 	return map[string]any{"id": f.ID, "url": absoluteContentURL(ctx, f), "sha256": f.SHA256, "was_existing": existed}, nil
 }
