@@ -104,9 +104,11 @@ func encodeRecordingMP3(ctx context.Context, path string, expectedChannels ...in
 		}
 	}()
 	limit := recordingDownloadLimit(ctx)
+	recordingStage(ctx, "encoding", dest.Name(), "")
 	err = convertRecordingMP3InWorker(ctx, path, dest.Name(), channels, limit)
 	if errors.Is(err, errRecordingMP3WorkerUnavailable) {
 		log.Printf("recording conversion runs in the Telephony process: %v", err)
+		recordingStage(ctx, "encoding", dest.Name(), "wasm")
 		_, err = convertRecordingMP3(ctx, path, dest.Name(), channels, limit)
 	}
 	if err != nil {
@@ -129,8 +131,83 @@ func recordingMP3BatchSamples(sampleRate int) int {
 	return 1152
 }
 
-// convertRecordingMP3 writes the MP3 for a PCM16 WAV into an existing file.
+type mp3Encoder struct {
+	output      []byte
+	encode      func([]byte) (int32, error)
+	finish, tag func() (int32, error)
+	close       func()
+}
+
+func portableMP3Encoder(ctx context.Context, info wavPCMInfo) (encoder *mp3Encoder, err error) {
+	recordingMP3Runtime.Do(initRecordingMP3)
+	if recordingMP3Runtime.err != nil {
+		return nil, recordingMP3Runtime.err
+	}
+	module, err := recordingMP3Runtime.runtime.InstantiateModule(ctx, recordingMP3Runtime.compiled, wazero.NewModuleConfig().WithName("").WithStartFunctions("_initialize"))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if encoder == nil {
+			module.Close(context.Background())
+		}
+	}()
+	call := func(name string, args ...uint64) (int32, error) {
+		result, err := module.ExportedFunction(name).Call(ctx, args...)
+		if err != nil {
+			return 0, err
+		}
+		n := int32(result[0])
+		if n < 0 {
+			return 0, fmt.Errorf("MP3 encoder %s failed (%d)", name, n)
+		}
+		return n, nil
+	}
+	if _, err = call("start", uint64(info.SampleRate), uint64(info.Channels)); err != nil {
+		return nil, err
+	}
+	in, err := call("input_ptr")
+	if err != nil {
+		return nil, err
+	}
+	out, err := call("output_ptr")
+	if err != nil {
+		return nil, err
+	}
+
+	encoder = &mp3Encoder{close: func() { module.Close(context.Background()) }}
+	invoke := func(name string, args ...uint64) (int32, error) {
+		n, err := call(name, args...)
+		if err != nil {
+			return 0, err
+		}
+		data, ok := module.Memory().Read(uint32(out), uint32(n))
+		if !ok {
+			return 0, errors.New("invalid MP3 output")
+		}
+		encoder.output = data
+		return n, nil
+	}
+	encoder.encode = func(pcm []byte) (int32, error) {
+		if !module.Memory().Write(uint32(in), pcm) {
+			return 0, errors.New("invalid MP3 input")
+		}
+		return invoke("encode", uint64(len(pcm)/(info.Channels*2)), uint64(info.Channels))
+	}
+	encoder.finish = func() (int32, error) { return invoke("finish") }
+	encoder.tag = func() (int32, error) { return invoke("tag") }
+	return encoder, nil
+}
+
+type mp3Factory func(wavPCMInfo) (*mp3Encoder, error)
+
 func convertRecordingMP3(ctx context.Context, sourcePath, destPath string, expectedChannels int, limit int64) (int64, error) {
+	return convertMP3With(ctx, sourcePath, destPath, expectedChannels, limit, nil)
+}
+
+// Native code is only enabled inside the isolated worker. If loading or
+// initialization fails, use WASM before writing any bytes.
+func convertMP3With(ctx context.Context, sourcePath, destPath string, expectedChannels int, limit int64, factory mp3Factory) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -153,37 +230,19 @@ func convertRecordingMP3(ctx context.Context, sourcePath, destPath string, expec
 	if info.DataOffset+info.DataSize > stat.Size() {
 		return 0, io.ErrUnexpectedEOF
 	}
-	recordingMP3Runtime.Do(initRecordingMP3)
-	if recordingMP3Runtime.err != nil {
-		return 0, recordingMP3Runtime.err
+
+	var encoder *mp3Encoder
+	if factory != nil {
+		encoder, err = factory(info)
 	}
-	module, err := recordingMP3Runtime.runtime.InstantiateModule(ctx, recordingMP3Runtime.compiled, wazero.NewModuleConfig().WithName("").WithStartFunctions("_initialize"))
+	native := encoder != nil && err == nil
+	if !native {
+		encoder, err = portableMP3Encoder(ctx, info)
+	}
 	if err != nil {
 		return 0, err
 	}
-	defer module.Close(context.Background())
-	call := func(name string, args ...uint64) (int32, error) {
-		result, err := module.ExportedFunction(name).Call(ctx, args...)
-		if err != nil {
-			return 0, err
-		}
-		n := int32(result[0])
-		if n < 0 {
-			return 0, fmt.Errorf("MP3 encoder %s failed (%d)", name, n)
-		}
-		return n, nil
-	}
-	if _, err = call("start", uint64(info.SampleRate), uint64(info.Channels)); err != nil {
-		return 0, err
-	}
-	in, err := call("input_ptr")
-	if err != nil {
-		return 0, err
-	}
-	out, err := call("output_ptr")
-	if err != nil {
-		return 0, err
-	}
+	defer encoder.close()
 	dest, err := os.OpenFile(destPath, os.O_WRONLY|os.O_TRUNC, 0)
 	if err != nil {
 		return 0, err
@@ -191,21 +250,21 @@ func convertRecordingMP3(ctx context.Context, sourcePath, destPath string, expec
 	defer dest.Close()
 	var written int64
 	write := func(n int32) error {
-		if n > 65536 {
+		if n < 0 || n > 65536 || int(n) > len(encoder.output) {
 			return errors.New("MP3 encoder output exceeds buffer")
 		}
 		written += int64(n)
 		if written > limit {
 			return &recordingSizeLimitError{limit}
 		}
-		data, ok := module.Memory().Read(uint32(out), uint32(n))
-		if !ok {
-			return errors.New("invalid MP3 output")
-		}
-		_, err := dest.Write(data)
+		_, err := dest.Write(encoder.output[:n])
 		return err
 	}
-	buffer := make([]byte, recordingMP3BatchSamples(info.SampleRate)*info.Channels*2)
+	batch := recordingMP3BatchSamples(info.SampleRate)
+	if native {
+		batch *= 8
+	}
+	buffer := make([]byte, batch*info.Channels*2)
 	for remaining := info.DataSize; remaining > 0; {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -214,10 +273,7 @@ func convertRecordingMP3(ctx context.Context, sourcePath, destPath string, expec
 		if _, err := io.ReadFull(source, buffer[:n]); err != nil {
 			return 0, err
 		}
-		if !module.Memory().Write(uint32(in), buffer[:n]) {
-			return 0, errors.New("invalid MP3 input")
-		}
-		produced, err := call("encode", uint64(n/int64(info.Channels*2)), uint64(info.Channels))
+		produced, err := encoder.encode(buffer[:n])
 		if err != nil {
 			return 0, err
 		}
@@ -227,7 +283,7 @@ func convertRecordingMP3(ctx context.Context, sourcePath, destPath string, expec
 		remaining -= n
 		runtime.Gosched()
 	}
-	n, err := call("finish")
+	n, err := encoder.finish()
 	if err != nil {
 		return 0, err
 	}
@@ -235,7 +291,7 @@ func convertRecordingMP3(ctx context.Context, sourcePath, destPath string, expec
 		return 0, err
 	}
 	// Replace the reserved first frame with LAME's final duration/seek/delay tag.
-	n, err = call("tag")
+	n, err = encoder.tag()
 	if err != nil {
 		return 0, err
 	}

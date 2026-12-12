@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -157,7 +158,13 @@ func TestRecordingMP3DefaultsAndImport(t *testing.T) {
 					t.Fatal(err)
 				}
 				fixture := newRecordingStorageFixture(t)
-				server := httptest.NewServer(fixture)
+				var downloads atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/content") {
+						downloads.Add(1)
+					}
+					fixture.ServeHTTP(w, r)
+				}))
 				defer server.Close()
 				t.Setenv("APTEVA_GATEWAY_URL", server.URL)
 				t.Setenv("APTEVA_OUTBOUND_TOKEN", "test")
@@ -190,6 +197,12 @@ func TestRecordingMP3DefaultsAndImport(t *testing.T) {
 				}
 				clearPlaybackForRecording(t, stored.ID)
 				defer clearPlaybackForRecording(t, stored.ID)
+				before := downloads.Load()
+				defer func() {
+					if format == "mp3" && downloads.Load()-before != 1 {
+						t.Errorf("track changes fetched MP3 %d times", downloads.Load()-before)
+					}
+				}()
 				for _, variant := range []string{"original", "mix", "caller", "agent"} {
 					req := httptest.NewRequest("GET", "/?variant="+variant, nil)
 					req.Header.Set("Range", "bytes=0-43")

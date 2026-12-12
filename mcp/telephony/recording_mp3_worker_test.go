@@ -56,7 +56,7 @@ func recordingWorkerDest(t *testing.T) string {
 func TestRecordingMP3WorkerMatchesInProcessAtLowPriority(t *testing.T) {
 	source := writeMP3TestWAV(t, 2, 24000, 3)
 	dest := recordingWorkerDest(t)
-	result, err := runRecordingMP3Worker(t.Context(), recordingMP3WorkerRequest{Source: source, Dest: dest, Channels: 2, Limit: maxProviderRecordingBytes})
+	result, err := runRecordingMP3Worker(t.Context(), recordingMP3WorkerRequest{Portable: true, Source: source, Dest: dest, Channels: 2, Limit: maxProviderRecordingBytes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestRecordingMP3WorkerMatchesInProcessAtLowPriority(t *testing.T) {
 		}
 	}
 	inline := recordingWorkerDest(t)
-	if _, err := convertRecordingMP3(t.Context(), source, inline, 2, maxProviderRecordingBytes); err != nil {
+	if _, err := convertMP3With(t.Context(), source, inline, 2, maxProviderRecordingBytes, func(wavPCMInfo) (*mp3Encoder, error) { return nil, errors.New("native unavailable") }); err != nil {
 		t.Fatal(err)
 	}
 	a, _ := os.ReadFile(dest)
@@ -175,5 +175,17 @@ func TestRecordingMP3WorkerExitsWhenParentGoes(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		cmd.Process.Kill()
 		t.Fatal("worker outlived its parent")
+	}
+}
+
+func TestRecordingMP3RoundTripBundledNative(t *testing.T) {
+	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") || (runtime.GOARCH != "arm64" && runtime.GOARCH != "amd64") {
+		t.Skip("portable only")
+	}
+	source := writeMP3TestWAV(t, 2, 24000, 2)
+	dest := recordingWorkerDest(t)
+	result, err := runRecordingMP3Worker(t.Context(), recordingMP3WorkerRequest{Source: source, Dest: dest, Channels: 2, Limit: maxProviderRecordingBytes})
+	if err != nil || result.Encoder != "native" || !result.OK || result.PriorityError != "" {
+		t.Fatal(result, err)
 	}
 }

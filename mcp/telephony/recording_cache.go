@@ -14,6 +14,7 @@ type recordingCacheEntry struct {
 	expires         time.Time
 	readers         int
 	temporary       bool
+	decoded         bool
 	expirationTimer *time.Timer
 }
 
@@ -25,6 +26,11 @@ var playbackCache = struct {
 }{entries: map[string]*recordingCacheEntry{}, pending: map[string]chan struct{}{}, slots: make(chan struct{}, 2)}
 
 const playbackCacheBytes int64 = 256 << 20
+
+// Shared source for track switches. Two hours of 24kHz stereo PCM fit
+// without replacing the final-track cache or duplicating the original.
+const decodedCacheBytes int64 = 768 << 20
+const decodedCacheTTL = 2 * time.Minute
 const playbackCacheEntries = 128
 const playbackCacheTTL = 10 * time.Minute
 
@@ -32,7 +38,7 @@ const playbackCacheTTL = 10 * time.Minute
 // Large files hold a permit until the last reader closes. At most two jobs can
 // each retain a source and output: WAV work up to 2 GiB/job, MP3 decoding
 // up to 2 GiB PCM plus 1 GiB mono output (6 GiB total for two jobs), in
-// addition to the 256 MiB reusable cache. Durable originals are never cache files.
+// addition to 256 MiB rendered and 768 MiB decoded caches. Durable originals are never cache files.
 type recordingPlaybackFile struct {
 	*os.File
 	once    sync.Once
@@ -58,7 +64,7 @@ func removeRecordingCacheEntry(key string, e *recordingCacheEntry) {
 	}
 	delete(playbackCache.entries, key)
 	_ = os.Remove(e.path)
-	if e.temporary {
+	if e.temporary && !e.decoded {
 		<-playbackCache.slots
 	}
 }
@@ -86,6 +92,16 @@ func expireRecordingCacheEntry(key string, e *recordingCacheEntry) {
 	}
 }
 func cachedRecording(ctx context.Context, key string, fetch func() (string, error)) (*recordingPlaybackFile, error) {
+	return cachedAudio(ctx, key, false, fetch)
+}
+
+// A decoded source is opened only inside a variant build that already
+// holds a disk permit. Acquiring a second permit could deadlock two tracks.
+func cachedAudio(ctx context.Context, key string, decoded bool, fetch func() (string, error)) (*recordingPlaybackFile, error) {
+	budget, ttl, limit := playbackCacheBytes, playbackCacheTTL, min(recordingDownloadLimit(ctx), maxRecordingFileBytes)
+	if decoded {
+		budget, ttl, limit = decodedCacheBytes, decodedCacheTTL, maxDecodedRecordingBytes+44
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -118,12 +134,14 @@ func cachedRecording(ctx context.Context, key string, fetch func() (string, erro
 		playbackCache.pending[key] = done
 		playbackCache.Unlock()
 		defer func() { playbackCache.Lock(); delete(playbackCache.pending, key); close(done); playbackCache.Unlock() }()
-		select {
-		case playbackCache.slots <- struct{}{}:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		if !decoded {
+			select {
+			case playbackCache.slots <- struct{}{}:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
-		held := true
+		held := !decoded
 		defer func() {
 			if held {
 				<-playbackCache.slots
@@ -151,39 +169,39 @@ func cachedRecording(ctx context.Context, key string, fetch func() (string, erro
 			_ = os.Remove(path)
 			return nil, err
 		}
-		if info.Size() > min(recordingDownloadLimit(ctx), maxRecordingFileBytes) {
+		if info.Size() > limit {
 			_ = os.Remove(path)
-			return nil, &recordingSizeLimitError{min(recordingDownloadLimit(ctx), maxRecordingFileBytes)}
+			return nil, &recordingSizeLimitError{limit}
 		}
-		e := &recordingCacheEntry{path: path, size: info.Size(), expires: time.Now().Add(playbackCacheTTL)}
+		e := &recordingCacheEntry{path: path, size: info.Size(), decoded: decoded, expires: time.Now().Add(ttl)}
 		playbackCache.Lock()
 		var size int64
 		count := 0
 		for _, entry := range playbackCache.entries {
-			if !entry.temporary {
+			if entry.decoded == decoded && !entry.temporary {
 				size += entry.size
 				count++
 			}
 		}
 		for k, entry := range playbackCache.entries {
-			if size+e.size <= playbackCacheBytes && count < playbackCacheEntries {
+			if size+e.size <= budget && count < playbackCacheEntries {
 				break
 			}
-			if entry.temporary || entry.readers > 0 {
+			if entry.decoded != decoded || entry.temporary || entry.readers > 0 {
 				continue
 			}
 			removeRecordingCacheEntry(k, entry)
 			size -= entry.size
 			count--
 		}
-		e.temporary = size+e.size > playbackCacheBytes || count >= playbackCacheEntries
+		e.temporary = size+e.size > budget || count >= playbackCacheEntries
 		playbackCache.entries[key] = e
 		result, err := openRecordingCacheEntry(key, e)
 		if e.temporary {
 			held = false
 		} // transferred to the entry, released by last close
 		if !e.temporary && err == nil {
-			e.expirationTimer = time.AfterFunc(playbackCacheTTL, func() { expireRecordingCacheEntry(key, e) })
+			e.expirationTimer = time.AfterFunc(ttl, func() { expireRecordingCacheEntry(key, e) })
 		}
 		playbackCache.Unlock()
 		return result, err

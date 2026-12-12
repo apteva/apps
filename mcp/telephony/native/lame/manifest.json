@@ -1,0 +1,44 @@
+{
+  "schema": "telephony-lame/v1",
+  "version": "3.100",
+  "source_url": "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz",
+  "source_sha256": "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e",
+  "libraries": {
+    "linux-amd64-gnu": {
+      "asset": "linux-amd64-gnu.gz",
+      "sha256": "bc19bc1914458436b93cc104b9bed1dfc4d487d2703d6fa15c5c8cf955d6621c",
+      "compressed_sha256": "e5f669e96c3c454bbe2674c48e98641ec23b6d89b8f67eebf97d1595dac86d5d",
+      "bytes": 272008
+    },
+    "linux-arm64-gnu": {
+      "asset": "linux-arm64-gnu.gz",
+      "sha256": "42bcfc2631ad9e8d3698f2002268fa90ff13eabb1c72bf7344a3ace629742b8a",
+      "compressed_sha256": "d3132c7e6955ca15463069906c399979e3e8cb119e0b5057d7f44132dee9d1f2",
+      "bytes": 245072
+    },
+    "linux-amd64-musl": {
+      "asset": "linux-amd64-musl.gz",
+      "sha256": "2b21c1527aefa877cd23c6fedb15961b86807b6dd0f4bb00224994cd66455afd",
+      "compressed_sha256": "2ed73dcc3ad16f469170e3fd71eddc135c5c22ee48780ac3c3ffa08a48ab8337",
+      "bytes": 273776
+    },
+    "linux-arm64-musl": {
+      "asset": "linux-arm64-musl.gz",
+      "sha256": "725e86541626bb7ef0cb8f55df99391cafff0ca02e29b1ebcf2eb32c738dba1e",
+      "compressed_sha256": "02c031ce7ccc57426022618921377f501675fec28b747d149dffb56b0fb189f4",
+      "bytes": 247256
+    },
+    "darwin-amd64": {
+      "asset": "darwin-amd64.gz",
+      "sha256": "50f0173053d7bb45e671ea77889d58086211e5085b1c952e280aa68d564979bd",
+      "compressed_sha256": "39d93e74ea2c9954185a17d574b524dbb555243cb2a4edfd8160be04383044d1",
+      "bytes": 238184
+    },
+    "darwin-arm64": {
+      "asset": "darwin-arm64.gz",
+      "sha256": "98aa7d1c5e44412b78c8840a29b3ba01f5a5497fc4bb58a6863f7d97d727a029",
+      "compressed_sha256": "1eb11059b73b95568ddfe80f6c794e9cdfb6723ece3bed18fdc5484af258c68d",
+      "bytes": 256432
+    }
+  }
+}

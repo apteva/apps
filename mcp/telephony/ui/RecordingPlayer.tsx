@@ -1,6 +1,7 @@
 import {useState} from "react";
 
 export interface RecordingPlayback {
+  storage_format?: string;
   playback_url?: string;
   playback_source?: "storage" | "provider" | "local";
   playback_urls?: Partial<Record<"mix" | "caller" | "agent" | "original",string>>;
@@ -9,11 +10,13 @@ export interface RecordingPlayback {
 export default function RecordingPlayer({ recording }: { recording: RecordingPlayback }) {
   const variants = recording.playback_urls ?? (recording.playback_url ? { mix: recording.playback_url } : {});
   const available = (["mix", "caller", "agent", "original"] as const).filter((variant) => Boolean(variants[variant]));
-  const [variant, setVariant] = useState<(typeof available)[number]>(available[0] ?? "mix");
-  const url = variants[variant] ?? recording.playback_url;
+  const [choice, setVariant] = useState<(typeof available)[number]>();
+  const direct = recording.playback_source === "storage" && recording.storage_format === "mp3" && variants.original;
+  const variant = choice ?? (direct ? "original" : available[0] ?? "mix");
+  const url = variants[variant];
  const [playbackError,setPlaybackError]=useState("");
   if (!url) return null;
-  const labels = { mix: "Balanced", caller: "Caller", agent: "Agent", original: "Original" };
+  const labels = { mix: "Balanced", caller: "Caller", agent: "Agent", original: direct ? "Original MP3" : "Original" };
   return (
     <div className="mt-3 space-y-2">
       {available.length > 1 ? (

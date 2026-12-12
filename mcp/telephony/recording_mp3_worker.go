@@ -33,13 +33,16 @@ const (
 var errRecordingMP3WorkerUnavailable = errors.New("recording conversion process could not start")
 
 type recordingMP3WorkerRequest struct {
-	Source   string `json:"source"`
-	Dest     string `json:"dest"`
-	Channels int    `json:"channels,omitempty"`
-	Limit    int64  `json:"limit"`
+	CacheRoot string `json:"cache_root,omitempty"`
+	Portable  bool   `json:"portable,omitempty"`
+	Source    string `json:"source"`
+	Dest      string `json:"dest"`
+	Channels  int    `json:"channels,omitempty"`
+	Limit     int64  `json:"limit"`
 }
 
 type recordingMP3WorkerResult struct {
+	Encoder       string `json:"encoder,omitempty"`
 	OK            bool   `json:"ok,omitempty"`
 	Size          int64  `json:"size,omitempty"`
 	Error         string `json:"error,omitempty"`
@@ -69,7 +72,21 @@ func recordingMP3WorkerMain(stdin io.Reader, stdout io.Writer) int {
 		io.Copy(io.Discard, io.MultiReader(decoder.Buffered(), stdin))
 		os.Exit(recordingMP3WorkerOrphaned)
 	}()
-	size, err := convertRecordingMP3(context.Background(), request.Source, request.Dest, request.Channels, request.Limit)
+	if request.CacheRoot != "" {
+		rtcOpusCache.root = request.CacheRoot
+	}
+	result.Encoder = "wasm"
+	var factory mp3Factory
+	if !request.Portable {
+		factory = func(info wavPCMInfo) (*mp3Encoder, error) {
+			enc, err := nativeMP3Encoder(info)
+			if err == nil {
+				result.Encoder = "native"
+			}
+			return enc, err
+		}
+	}
+	size, err := convertMP3With(context.Background(), request.Source, request.Dest, request.Channels, request.Limit, factory)
 	var limitErr *recordingSizeLimitError
 	switch {
 	case errors.As(err, &limitErr):
@@ -115,6 +132,7 @@ func runRecordingMP3Worker(ctx context.Context, request recordingMP3WorkerReques
 	if err != nil {
 		return result, fmt.Errorf("%w: %v", errRecordingMP3WorkerUnavailable, err)
 	}
+	request.CacheRoot = rtcOpusCacheRoot()
 	cmd := newRecordingMP3WorkerCommand(ctx, executable)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -151,6 +169,7 @@ func convertRecordingMP3InWorker(ctx context.Context, source, dest string, chann
 	if err != nil {
 		return err
 	}
+	recordingStage(ctx, "encoding", dest, result.Encoder)
 	if result.PriorityError != "" || result.NiceKnown && result.Nice < recordingMP3WorkerNice {
 		log.Printf("recording conversion process kept priority: nice=%d err=%s", result.Nice, result.PriorityError)
 	}

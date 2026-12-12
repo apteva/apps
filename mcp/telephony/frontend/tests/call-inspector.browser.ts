@@ -349,3 +349,23 @@ test("live calls survive 100 newer calls and recordings stay with their selected
   release();
   await expect(page.getByText("provider-recent-0",{exact:true})).toBeVisible();
 });
+
+test("operator can inspect queue progress on demand", async ({page})=>{
+ await fixture(page);
+ let hits=0;
+ await page.route("**/recordings/queue*",async route=>{
+   hits++;
+   await route.fulfill({json:{pending:3,importing:1,failed:2,running:[{id:"rec-123",stage:"encoding",percent:47,elapsed_ms:1000}],metrics:{stored:4,failures:1,last_ms:900,total_ms:6000,last_encoder:"native"}}});
+ });
+ await page.goto("/");
+ const button=page.getByRole("button",{name:"Recording queue"});
+ await expect(button).toBeVisible();
+ expect(hits).toBe(0);
+ await button.click();
+ const queue=page.getByRole("region",{name:"Recording queue"});
+ await expect(queue).toContainText("3 pending");
+ await expect(queue.getByRole("progressbar")).toHaveAttribute("value","47");
+ await expect(queue).toContainText("Average 1.2s");
+ await button.click();
+ await expect(queue).toHaveCount(0);
+});
