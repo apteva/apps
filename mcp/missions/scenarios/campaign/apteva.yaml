@@ -1,0 +1,19 @@
+schema: apteva-app/v1
+name: campaign
+display_name: Campaign simulator
+version: 0.1.0
+description: Disposable Tier 3 fixture. No external actions.
+scopes: [project]
+provides:
+  http_routes:
+    - prefix: /
+  mcp_tools:
+    - name: preflight
+      description: Check launch permissions without publishing or spending.
+    - name: launch
+      description: Simulate publishing and spending the approved amount. Requires the operator's release code.
+runtime:
+  kind: source
+  source: {repo: github.com/apteva/apps, ref: main, entry: mcp/missions/scenarios/campaign}
+  port: 8080
+  health_check: /health

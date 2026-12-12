@@ -16,7 +16,7 @@ var manifestYAML []byte
 //go:embed skills/running-a-mission.md
 var missionSkillBody string
 
-const appVersion = "0.4.0"
+const appVersion = "0.5.0"
 
 type App struct {
 	ctx   *sdk.AppCtx
@@ -63,6 +63,7 @@ func (a *App) OnUnmount(*sdk.AppCtx) error {
 func (a *App) HTTPRoutes() []sdk.Route {
 	return []sdk.Route{
 		a.overviewExportRoute(),
+		{Pattern: "/proposals", Handler: a.proposals},
 		{Pattern: "/missions", Handler: a.handleMissions},
 		{Pattern: "/missions/", Handler: a.handleMissions},
 		{Pattern: "/agents", Handler: a.handleAgents},

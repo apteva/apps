@@ -211,7 +211,7 @@ func TestManifestMatchesRuntime(t *testing.T) {
 	if len(runtime.Requires.Apps) != 0 {
 		t.Fatalf("Missions must not require another app: %+v", runtime.Requires.Apps)
 	}
-	want := []string{"mission_start", "mission_get", "mission_report", "mission_check", "mission_finish"}
+	want := []string{"mission_start", "mission_get", "mission_report", "mission_check", "mission_finish", "mission_preview", "mission_list"}
 	var declared, served []string
 	for _, tool := range runtime.Provides.MCPTools {
 		declared = append(declared, tool.Name)

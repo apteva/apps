@@ -100,22 +100,24 @@ type CheckInput struct {
 }
 
 type CreateInput struct {
-	activityLead   int64
-	ProjectID      string
-	Title          string
-	Outcome        string
-	Checks         []CheckInput
-	LeadAgentID    int64
-	JudgeAgentID   int64
-	CreatedByAgent int64
-	BudgetUSD      float64
-	Budget         BudgetInput
-	Hours          float64
-	MaxAgents      int
-	Approvals      []string
-	KeepTeam       bool
-	StallMinutes   int
-	IdempotencyKey string
+	activityLead     int64
+	activityTrace    string
+	proposalRevision string
+	ProjectID        string
+	Title            string
+	Outcome          string
+	Checks           []CheckInput
+	LeadAgentID      int64
+	JudgeAgentID     int64
+	CreatedByAgent   int64
+	BudgetUSD        float64
+	Budget           BudgetInput
+	Hours            float64
+	MaxAgents        int
+	Approvals        []string
+	KeepTeam         bool
+	StallMinutes     int
+	IdempotencyKey   string
 }
 
 type store struct {
@@ -182,7 +184,7 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 		in.StallMinutes = defaultStallMins
 	}
 	in.IdempotencyKey = strings.TrimSpace(in.IdempotencyKey)
-	if in.IdempotencyKey != "" {
+	if in.IdempotencyKey != "" && in.proposalRevision == "" {
 		var id int64
 		err := s.db.QueryRow(`SELECT id FROM missions WHERE project_id=? AND idempotency_key=?`, in.ProjectID, in.IdempotencyKey).Scan(&id)
 		if err == nil {
@@ -205,6 +207,16 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 		return nil, false, err
 	}
 	defer tx.Rollback()
+	// Consume exactly the operator-reviewed version in the same transaction.
+	if in.proposalRevision != "" {
+		r, err := tx.Exec("DELETE FROM mission_proposals WHERE project_id=? AND author=? AND revision=? AND created_at>=?", in.ProjectID, in.CreatedByAgent, in.proposalRevision, time.Now().Add(-24*time.Hour).Unix())
+		if err != nil {
+			return nil, false, err
+		}
+		if n, _ := r.RowsAffected(); n != 1 {
+			return nil, false, errStaleProposal
+		}
+	}
 	res, err := tx.Exec(`INSERT INTO missions (project_id,title,outcome,lead_agent_id,judge_agent_id,created_by_agent,
 		budget_usd,deadline_at,max_agents,approvals_json,keep_team,stall_minutes,spend_scanned_at,last_activity_at,idempotency_key,created_at,updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -226,7 +238,7 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 		return nil, false, err
 	}
 	for _, topic := range []string{"mission.created", "mission.assigned"} {
-		if err := queueEvent(tx, topic, missionEvent{MissionID: id, Lead: in.activityLead}); err != nil {
+		if err := queueEvent(tx, topic, missionEvent{MissionID: id, Lead: in.activityLead, Trace: in.activityTrace}); err != nil {
 			return nil, false, err
 		}
 	}

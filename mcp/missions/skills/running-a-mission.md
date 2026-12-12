@@ -2,11 +2,17 @@
 
 A mission is a bounded piece of work: an outcome, a few checks that say when it is done, limits on spend and time, a lead and a judge. The Missions app keeps the record and watches the limits. You do the work with the tools you have.
 
+## Finding missions
+
+Use `mission_list` to answer project-wide questions. Omit the status to see every state or pass `open` for running, paused and waiting missions. Follow `next_before_id` using `before_id`. Use `mission_get` with a returned ID for details. An empty list means no missions match. A permissions error tells you nothing about the number of missions.
+
+Project-wide reads require an explicit `missions.read_project` grant for the conversation agent on this installation. The grant does not change who can report, judge or finish work.
+
 ## If you are asked for an outcome
 
 1. Agree the outcome and two to five checks with the operator. A check is a statement that is plainly true or not when the work is done.
 2. Agree the budget and the limits: a total in tokens or dollars, a pace per hour or day if the work should run at a moderate rate, the hours, and any actions that need the operator's approval first. Use a token budget when the model is on a subscription: dollars are only measured on models that report a cost.
-3. Call `mission_start`. State what should be true at the end, not how to staff it: the lead decides the team. Choose a lead that can create and manage agents. Name a different judge when the mission spends real money or acts outside the platform.
+3. For conversational requests, use `mission_preview` with the project lead and a separate reviewer. Summarize the plan and direct the operator to **Mission progress** to launch. Repeating the preview replaces the draft. Wait for the launch receipt before starting work. Reserve `mission_start` for explicitly authorized direct automation.
 
 ## If you lead a mission
 

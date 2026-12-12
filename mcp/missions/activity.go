@@ -12,6 +12,7 @@ import (
 // Only allow public fields onto AppBus. Even the user-provided title can
 // include private instructions, so identify missions by their numeric ID.
 type missionEvent struct {
+	Trace     string       `json:"trace_id,omitempty"`
 	MissionID int64        `json:"mission_id"`
 	Lead      int64        `json:"lead_agent_id,omitempty"`
 	From      string       `json:"from_state,omitempty"`
