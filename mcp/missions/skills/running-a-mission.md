@@ -27,7 +27,7 @@ Use `mission_get` for the intended project mission. Acting requires both `missio
 Pass the mission ID and latest `control_revision` to each tool. Use the new revision from each receipt. After a stale revision or uncertain response, read the mission again and check what already happened. Never blindly repeat a deadline extension.
 
 1. Use `mission_set_limits` for the changes requested. Set `budget_tokens` to zero to remove a token limit. Omit unchanged settings. A new total includes prior usage. Use `add_hours` only for an authorized extension.
-2. Use `mission_answer` with the open question event ID as `question_id` and the operator's answer as `text`. Never treat permission to resume as approval of an unrelated action. Answering the last question resumes a question-only wait.
+2. If the team has an open question, direct the operator to answer it in Missions. Never treat permission to resume as approval of an action.
 3. When asked to continue, use `mission_resume` if still waiting or paused and all blockers are resolved. Report the resulting state. Do not launch or create another mission.
 
 ## If you lead a mission

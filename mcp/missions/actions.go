@@ -335,7 +335,7 @@ func (a *App) applyControl(app *sdk.AppCtx, m *Mission, action string, body cont
 			return err
 		}
 		if questions > 0 {
-			return errors.New("answer the open question before resuming")
+			return errors.New("answer the open question in Missions before resuming")
 		}
 		if err := a.overLimit(app, m); err != nil {
 			return err

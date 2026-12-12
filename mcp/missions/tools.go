@@ -52,7 +52,7 @@ func (a *App) tools() []sdk.Tool {
 		},
 		{
 			Name:        "mission_get",
-			Description: "Read a single mission with the control_revision needed for mission_set_limits, mission_answer and mission_resume. Use mission_list for a project overview. Returns its state, each check with evidence and percent, spend against the limits, open questions, recent history and the team. Call it before acting on a mission and whenever you are unsure where it stands.",
+			Description: "Read a single mission with the control_revision needed for mission_set_limits and mission_resume. Use mission_list for a project overview. Returns its state, each check with evidence and percent, spend against the limits, open questions, recent history and the team. Call it before acting on a mission and whenever you are unsure where it stands.",
 			InputSchema: object(nil, map[string]any{"mission_id": id}), HandlerCtx: a.toolGet,
 		},
 		{
