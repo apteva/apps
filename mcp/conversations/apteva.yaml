@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: conversations
 display_name: Conversations
-version: 0.48.0
+version: 0.49.0
 description: |
   One conversation system for dashboard chat and the inbox
   (approvals, reports, alerts, questions, and forms). Inbox items are messages — an
@@ -120,6 +120,12 @@ config_schema:
 
 provides:
   activity_view: conversation
+  exports:
+    - id: overview
+      contract: apteva.summary/v1
+      label: Conversations
+      endpoint: /exports/overview
+      changes_on: [conversation.message.created, conversation.message.routed, conversation.escalated, conversation.closed]
   publishes:
     - name: conversation.message.created
       description: A durable message was added to a Conversations transcript.
@@ -479,22 +485,9 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: conversations/v0.48.0, entry: mcp/conversations }
+  source: { repo: github.com/apteva/apps, ref: conversations/v0.49.0, entry: mcp/conversations }
   port: 8080
   health_check: /health
-  artifacts:
-    linux-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.48.0/conversations-v0.48.0-linux-amd64.tar.gz
-      sha256: 2f29b0b54f5fe4e9107745eda3621e8ddbfd0947b71c892ce66332159010a88d
-    linux-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.48.0/conversations-v0.48.0-linux-arm64.tar.gz
-      sha256: f8486432858a7ebdc6bab1399fe30b07fe93b23e70a89de390d8995f6b1c9f33
-    darwin-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.48.0/conversations-v0.48.0-darwin-arm64.tar.gz
-      sha256: 0f1097c938e79ea3a3aa51283aac8dca721ad08409a7245232f48f8dd8d97b55
-    darwin-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.48.0/conversations-v0.48.0-darwin-amd64.tar.gz
-      sha256: d18c33908bb94233013ae84c764da96425779c5c9385d98d916de443cbdeccbc
 db:
   driver: sqlite
   path: /data/conversations.db

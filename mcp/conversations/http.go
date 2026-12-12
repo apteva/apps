@@ -20,6 +20,7 @@ import (
 
 func (a *App) HTTPRoutes() []sdk.Route {
 	routes := []sdk.Route{
+		a.overviewExportRoute(),
 		{Method: "GET", Pattern: "/operator-context", Handler: a.handleOperatorContext},
 		{Pattern: "/chats", Handler: a.handleChats},
 		{Pattern: "/participants", Handler: a.handleParticipants},

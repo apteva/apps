@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.49.0 — 2026-12-12
+
+The read-only overview export counts open operator conversations and their
+lead agents in the current project. It excludes visitor chats and transcript
+content. Each operator sees only their own, shared and participating chats.
+Bound apps receive only the project inbox counts. Existing routing, replies,
+transfers, closures, notifications and compatibility snapshots are unchanged.
+
 ## 0.48.0 — 2026-12-12
 
 Live team shows a movement from Conversations to the receiving agent after delivery is confirmed, then one movement back for the final reply. Retries and copies sent through other channels keep the same reply identity.
