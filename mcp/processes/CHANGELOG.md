@@ -2,6 +2,12 @@
 
 Per-release notes, moved out of the README and the agent skill. Release docs: `docs-release-*.md`.
 
+## Live workflow activity and progress (0.35.0)
+
+The existing run and step events now drive workflow activity. The read-only
+overview export shows required steps for a selected run in the current project.
+See `docs-release-0.35.0.md`.
+
 ## Grouped assignments and clear definition errors (0.34.0)
 
 The project Assignments tab has rows of one height and groups assignments of

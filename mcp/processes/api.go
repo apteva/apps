@@ -553,7 +553,12 @@ func (a *App) executeResponse(project, actor, action string, args map[string]any
 	}
 }
 func (a *App) HTTPRoutes() []sdk.Route {
-	return []sdk.Route{{Pattern: "/overview", Handler: a.handleHTTP}, {Pattern: "/processes", Handler: a.handleHTTP}, {Pattern: "/processes/", Handler: a.handleHTTP}}
+	return []sdk.Route{
+		a.overviewExportRoute(),
+		{Pattern: "/overview", Handler: a.handleHTTP},
+		{Pattern: "/processes", Handler: a.handleHTTP},
+		{Pattern: "/processes/", Handler: a.handleHTTP},
+	}
 }
 func (a *App) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	project := strings.TrimSpace(r.Header.Get("X-Apteva-Project-ID"))
