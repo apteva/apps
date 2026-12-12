@@ -157,6 +157,7 @@ func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 
 func (a *App) HTTPRoutes() []sdk.Route {
 	return []sdk.Route{
+		a.overviewExportRoute(),
 		// /files/* dispatches in-handler by method + path tail.
 		{Pattern: "/files", Handler: a.handleFilesCollection},
 		{Pattern: "/files/", Handler: a.handleFilesItem},

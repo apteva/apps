@@ -16,7 +16,7 @@ func TestEmbeddedManifest_Valid(t *testing.T) {
 	if m.Version == "" {
 		t.Error("version empty")
 	}
-	if m.Version != "0.15.2" {
+	if m.Version != "0.16.0" {
 		t.Errorf("version=%q", m.Version)
 	}
 	if m.DB == nil || m.DB.Migrations == "" {
@@ -63,6 +63,26 @@ func TestNativeFilesSurface_ValidAndMatchesManifest(t *testing.T) {
 	descriptor := (&App{}).Manifest().Provides.UISurfaces[0]
 	if err := sdk.ValidateNativeSurfaceForDescriptor(surface, descriptor); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestManifest_DeclaresFilesViewAndEvents(t *testing.T) {
+	provides := (&App{}).Manifest().Provides
+	if provides.ActivityView != "files" {
+		t.Errorf("activity view = %q, want files", provides.ActivityView)
+	}
+	remaining := map[string]bool{"file.added": true, "file.updated": true, "file.deleted": true}
+	for _, event := range provides.Publishes {
+		if !remaining[event.Name] {
+			t.Errorf("unexpected or repeated published topic %q", event.Name)
+		}
+		delete(remaining, event.Name)
+		if event.Description == "" || event.Activity != nil {
+			t.Errorf("topic %q must have a description and no activity projection", event.Name)
+		}
+	}
+	if len(remaining) != 0 {
+		t.Errorf("missing published topics: %v", remaining)
 	}
 }
 

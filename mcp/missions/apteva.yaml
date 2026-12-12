@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: missions
 display_name: Missions
-version: 0.3.0
+version: 0.4.0
 description: Bounded work for a team of agents. A mission has an outcome, checks that say when it is done, limits on spend and time, a lead agent and a judge. The app keeps the record, watches the limits, and shows the team working; the agents do the work with whatever tools they have.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/missions
@@ -22,6 +22,12 @@ requires:
 
 provides:
   activity_view: progress
+  exports:
+    - id: overview
+      contract: apteva.summary/v1
+      label: Mission progress
+      endpoint: /exports/overview
+      changes_on: [mission.created, mission.assigned, mission.progress, mission.state_changed]
   publishes:
     - name: mission.created
       activity:
@@ -90,7 +96,7 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: missions/v0.3.0, entry: mcp/missions }
+  source: { repo: github.com/apteva/apps, ref: missions/v0.4.0, entry: mcp/missions }
   port: 8080
   health_check: /health
   resources:

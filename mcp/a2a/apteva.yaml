@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: a2a
 display_name: Agent to Agent
-version: 0.7.0
+version: 0.8.0
 description: |
   Agent-to-agent communication within and between Apteva installations.
   Automatically generates Agent Cards for attached local agents, discovers
@@ -15,7 +15,7 @@ icon_style: monochrome
 tags: [agents, a2a, communication, collaboration]
 
 scopes: [project, global]
-min_apteva_version: "0.10.0"
+min_apteva_version: "0.100.44"
 
 requires:
   permissions:
@@ -27,6 +27,7 @@ requires:
 provides:
   activity_view: activity
   http_routes:
+    - { prefix: /exports/overview, method: GET }
     - { prefix: /tasks }
     - { prefix: /overview }
     - { prefix: /network }
@@ -55,6 +56,12 @@ provides:
     - { name: node_info,   description: "Read this installation's A2A node identity.", exposure: app_only }
     - { name: peer_upsert, description: "Create or reconcile an app-managed A2A peer.", exposure: app_only }
     - { name: peer_remove, description: "Remove an A2A peer managed by the calling app.", exposure: app_only }
+  exports:
+    - id: overview
+      contract: apteva.summary/v1
+      label: Agent exchanges
+      endpoint: /exports/overview
+      changes_on: [task.created, task.updated, task.completed, task.failed, task.canceled]
   publishes:
     - name: task.created
       description: An agent-to-agent task was created.
@@ -106,7 +113,7 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: a2a/v0.7.0, entry: mcp/a2a }
+  source: { repo: github.com/apteva/apps, ref: a2a/v0.8.0, entry: mcp/a2a }
   port: 8080
   health_check: /health
 

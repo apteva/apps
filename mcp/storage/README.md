@@ -1,8 +1,8 @@
-# Storage 0.15.2
+# Storage 0.16.0
 
 Storage provides project-scoped file metadata, virtual folders, uploads, search,
 and sharing. Bytes live on disk or in a bound S3-compatible bucket. The Go
-sidecar uses app-sdk v0.128.0 and requires Go 1.26.8 or newer. The React
+sidecar uses app-sdk v0.131.0 and requires Go 1.26.8 or newer. The React
 panel, file card, and native mobile surface share the HTTP API.
 
 Direct multipart completions expose `checksum_status=pending` while a durable
@@ -17,6 +17,14 @@ receipt. Completion replay retries stale cleanup; failed releases are logged
 and queued for repair. Startup, periodic sweeps, and new upload admission
 reconcile reservations against completion receipts and cleanup jobs without
 changing saved files or genuine unfinished uploads.
+
+## Version 0.16.0
+
+Storage declares the files view and the three existing file change events.
+The authenticated app summary returns live logical file count and total bytes
+for the selected project, excluding folder placeholders and deleted files.
+The export uses the same project access as the operator browser. Agent tools
+continue to enforce their per-folder grants separately.
 
 ## Version 0.15.2
 
