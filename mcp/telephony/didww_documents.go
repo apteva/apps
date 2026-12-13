@@ -69,7 +69,7 @@ func encryptDIDWWDocument(data []byte, publicKeys []string) ([]byte, string, err
 }
 
 func (a *App) didwwProofCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.didwwResourceProvider(ctx)
+	provider, err := a.didwwResourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}

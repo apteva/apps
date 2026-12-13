@@ -369,3 +369,103 @@ test("operator can inspect queue progress on demand", async ({page})=>{
  await button.click();
  await expect(queue).toHaveCount(0);
 });
+
+test("number quotes, review and compliance stay on the selected carrier account", async ({page}) => {
+  await fixture(page);
+  const calls: {path:string; body:Record<string, unknown>}[] = [];
+  const accounts = [
+    {carrier_connection_id:37, provider:"twilio", is_default:true},
+    {carrier_connection_id:147, provider:"telnyx"},
+    {carrier_connection_id:148, provider:"telnyx"},
+  ];
+  await page.route("**/numbers/**", async route => {
+    const path = new URL(route.request().url()).pathname.split("/numbers/")[1];
+    const body = route.request().postDataJSON();
+    calls.push({path,body});
+    const account = accounts.find(a => a.carrier_connection_id === body.carrier_connection_id);
+    const offer = {...account, phone_number:"+12025550147", number_type:"local", country:"US",
+      monthly_price:"1.00", currency:"USD", purchase_ready:true, confirmation_token:"quote-147", features:["voice","sms"]};
+    const responses: Record<string,unknown> = {
+      accounts:{accounts}, connected:{numbers:[]}, agents:{agents:[]},
+      search:{...account, supported:true, offers:[offer]},
+      "addresses/list":{addresses:[]}, "regulatory/bundles/list":{profiles:[],provider:account?.provider},
+      purchase:{provider:"telnyx", phone_number:offer.phone_number, purchased:true},
+    };
+    await route.fulfill({json:responses[path] ?? {}});
+  });
+  await page.goto("/");
+  const tab = (name:string) => page.getByRole("navigation",{name:"Telephony views"}).getByRole("button",{name,exact:true});
+  await tab("Numbers").click();
+  const select = page.getByLabel("Carrier account");
+  await expect(select).toHaveValue("37");
+  await select.selectOption("147");
+  await page.getByLabel("Countries",{exact:true}).fill("US");
+  await page.getByRole("combobox",{name:"Features",exact:true}).selectOption("voice,sms");
+  await page.getByRole("button",{name:"Search",exact:true}).click();
+  await page.getByRole("button",{name:"Review",exact:true}).click();
+  await expect(page.getByText(/Confirm purchase of .*telnyx #147/)).toBeVisible();
+  expect(calls.find(c=>c.path==="search")?.body).toMatchObject({carrier_connection_id:147,features:["voice","sms"],countries:["US"]});
+  await expect.poll(()=>calls.filter(c=>c.path.endsWith("/list")).length).toBe(2);
+  expect(calls.filter(c=>c.path.endsWith("/list")).every(c=>c.body.carrier_connection_id===147)).toBeTruthy();
+  await select.selectOption("148");
+  await expect(page.getByRole("button",{name:"Confirm purchase"})).toHaveCount(0);
+  await expect(page.getByRole("button",{name:"Review",exact:true})).toHaveCount(0);
+  expect(calls.some(c=>c.path==="purchase")).toBeFalsy();
+  await tab("Addresses").click();
+  await expect(select).toHaveValue("148");
+  await expect.poll(()=>calls.filter(c=>c.path==="addresses/list").at(-1)?.body.carrier_connection_id).toBe(148);
+  await tab("Compliance").click();
+  await expect.poll(()=>calls.filter(c=>c.path==="regulatory/bundles/list").at(-1)?.body.carrier_connection_id).toBe(148);
+  await select.selectOption("147");
+  await tab("Numbers").click();
+  await page.getByLabel("Countries",{exact:true}).fill("US");
+  await page.getByRole("button",{name:"Search",exact:true}).click();
+  await page.getByRole("button",{name:"Review",exact:true}).click();
+  await page.getByRole("button",{name:"Confirm purchase",exact:true}).click();
+  await expect.poll(()=>calls.filter(c=>c.path==="purchase").map(c=>c.body)).toEqual([{confirmation_token:"quote-147"}]);
+});
+
+test("late search results cannot replace a different account's quotes", async ({page}) => {
+  await fixture(page);
+  const accounts = [147,148].map(id=>({provider:"telnyx",carrier_connection_id:id,is_default:id===147}));
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/numbers/accounts*", route => route.fulfill({json:{accounts}}));
+  await page.route("**/numbers/search*", async route => {
+    const id = route.request().postDataJSON().carrier_connection_id;
+    if (id === 147) await pending;
+    const account = {provider:"telnyx",carrier_connection_id:id};
+    await route.fulfill({json:{...account,supported:true,offers:[{...account,
+      country:"US",phone_number:"+12025550"+id,number_type:"local",purchase_ready:true}]}});
+  });
+  await page.goto("/");
+  await page.getByRole("button",{name:"Numbers",exact:true}).click();
+  const search = page.getByRole("button",{name:"Search",exact:true});
+  const started = page.waitForRequest("**/numbers/search*");
+  await search.click();
+  await started;
+  await page.getByLabel("Carrier account").selectOption("148");
+  await search.click();
+  await expect(page.getByText("+12025550148",{exact:true})).toBeVisible();
+  const finished = page.waitForResponse("**/numbers/search*");
+  release();
+  await (await finished).finished();
+  await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+  await expect(page.getByText("+12025550148",{exact:true})).toBeVisible();
+  await expect(page.getByText("+12025550147",{exact:true})).toHaveCount(0);
+});
+
+test("one bound account keeps direct voice search without a selector", async ({page}) => {
+  await fixture(page);
+  await page.route("**/numbers/accounts*", route => route.fulfill({json:{accounts:[
+    {provider:"twilio",carrier_connection_id:37,is_default:true},
+  ]}}));
+  await page.goto("/");
+  await page.getByRole("button",{name:"Numbers",exact:true}).click();
+  const search = page.getByRole("button",{name:"Search",exact:true});
+  await expect(search).toBeEnabled();
+  await expect(page.getByLabel("Carrier account")).toHaveCount(0);
+  const request = page.waitForRequest("**/numbers/search*");
+  await search.click();
+  expect((await request).postDataJSON()).toMatchObject({carrier_connection_id:37,features:["voice"]});
+});
