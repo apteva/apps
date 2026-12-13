@@ -9,8 +9,8 @@ import (
 	sdk "github.com/apteva/app-sdk"
 )
 
-func (a *App) didwwResourceProvider(ctx *sdk.AppCtx) (*numberProvider, error) {
-	provider, err := a.numberProviderFor(ctx)
+func (a *App) didwwResourceProvider(ctx *sdk.AppCtx, args map[string]any) (*numberProvider, error) {
+	provider, err := a.numberProviderForArgs(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -29,7 +29,7 @@ func didwwAddressCountryID(ctx *sdk.AppCtx, connID int64, country string) (strin
 }
 
 func (a *App) didwwAddressesList(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.didwwResourceProvider(ctx)
+	provider, err := a.didwwResourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +79,7 @@ func (a *App) didwwAddressesList(ctx *sdk.AppCtx, args map[string]any) (map[stri
 }
 
 func (a *App) didwwRequirements(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.didwwResourceProvider(ctx)
+	provider, err := a.didwwResourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +125,7 @@ func (a *App) didwwRequirements(ctx *sdk.AppCtx, args map[string]any) (map[strin
 }
 
 func (a *App) didwwAddressCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.didwwResourceProvider(ctx)
+	provider, err := a.didwwResourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +209,7 @@ func didwwIdentityProfile(identity map[string]any) map[string]any {
 }
 
 func (a *App) didwwIdentitiesList(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.didwwResourceProvider(ctx)
+	provider, err := a.didwwResourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +251,7 @@ func (a *App) didwwIdentitiesList(ctx *sdk.AppCtx, args map[string]any) (map[str
 }
 
 func (a *App) didwwIdentityCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.didwwResourceProvider(ctx)
+	provider, err := a.didwwResourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +293,7 @@ func (a *App) didwwIdentityCreate(ctx *sdk.AppCtx, args map[string]any) (map[str
 }
 
 func (a *App) didwwIdentityGet(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.didwwResourceProvider(ctx)
+	provider, err := a.didwwResourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +335,7 @@ func normalizeDIDWWVerification(item map[string]any) map[string]any {
 }
 
 func (a *App) didwwAddressVerificationsList(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.didwwResourceProvider(ctx)
+	provider, err := a.didwwResourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +368,7 @@ func (a *App) didwwAddressVerificationsList(ctx *sdk.AppCtx, args map[string]any
 }
 
 func (a *App) didwwAddressVerificationGet(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.didwwResourceProvider(ctx)
+	provider, err := a.didwwResourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -390,7 +390,7 @@ func (a *App) didwwAddressVerificationGet(ctx *sdk.AppCtx, args map[string]any) 
 }
 
 func (a *App) didwwAddressVerificationCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.didwwResourceProvider(ctx)
+	provider, err := a.didwwResourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}

@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.38.0
+version: 0.38.1
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -175,26 +175,26 @@ provides:
     - { name: telephony_recording_retry_import, description: "Retry copying a provider recording into Storage. Args: recording_id." }
     - { name: telephony_recording_delete, description: "Delete a recording from Storage and the carrier. Args: recording_id." }
     - { name: telephony_numbers_connected, description: "List all numbers owned by the bound carrier, including purchased numbers without a route, with Telephony routing and outbound status." }
-    - { name: telephony_numbers_search, description: "Search and compare carrier phone-number inventory and pricing. Args: country? or countries?, number_type?, features?, area_code?, pattern?, limit?. Returns short-lived confirmation tokens for purchase-ready offers." }
+    - { name: telephony_numbers_search, description: "Search and compare carrier phone-number inventory and pricing. Args: carrier_connection_id?, country? or countries?, number_type?, features?, area_code?, pattern?, limit?. Returns short-lived confirmation tokens for purchase-ready offers." }
     - { name: telephony_numbers_purchase, description: "Purchase a quoted phone number after explicit user confirmation. This spends real money. Args: confirmation_token, address_id?, compliance_id?." }
-    - { name: telephony_addresses_list, description: "List provider addresses. Args: country?, customer_name?, limit?." }
-    - { name: telephony_address_create, description: "Create and validate a provider address. Args: customer_name, street, city, region, postal_code, country, street_secondary?, friendly_name?, auto_correct?." }
-    - { name: telephony_identities_list, description: "List provider regulatory identities. Args: identity_type?, limit?." }
-    - { name: telephony_identity_create, description: "Create a provider regulatory identity. DIDWW supports personal and business identities." }
-    - { name: telephony_identity_get, description: "Get one provider regulatory identity. Args: identity_id." }
-    - { name: telephony_regulatory_requirements, description: "Discover current provider requirements. Args: country, number_type, end_user_type." }
-    - { name: telephony_regulatory_bundles_list, description: "List regulatory bundles. Args: country?, number_type?, end_user_type?, status?, friendly_name?, limit?." }
-    - { name: telephony_regulatory_bundle_create, description: "Create a draft regulatory bundle. Args: friendly_name, email, regulation_sid? or country+number_type+end_user_type." }
-    - { name: telephony_regulatory_bundle_get, description: "Get a bundle with its regulation and assigned items. Args: bundle_sid." }
-    - { name: telephony_regulatory_bundle_item_create, description: "Create and assign an end user or document. Args: bundle_sid, kind, friendly_name, type, attributes, file?, file_name?." }
-    - { name: telephony_regulatory_bundle_evaluate, description: "Evaluate bundle compliance. Args: bundle_sid." }
-    - { name: telephony_regulatory_bundle_submit, description: "Evaluate and submit a compliant bundle for review. Args: bundle_sid." }
-    - { name: telephony_compliance_profiles_list, description: "List provider compliance profiles. Args: country?, number_type?, status?, friendly_name?, limit?." }
-    - { name: telephony_compliance_profile_create, description: "Create a provider compliance profile. Args depend on the bound provider." }
-    - { name: telephony_compliance_profile_get, description: "Get a compliance profile and its requirements. Args: compliance_id." }
-    - { name: telephony_compliance_requirement_set, description: "Set a compliance requirement value or document. Args: compliance_id plus provider requirement fields." }
-    - { name: telephony_compliance_profile_evaluate, description: "Evaluate compliance-profile completeness. Args: compliance_id." }
-    - { name: telephony_compliance_profile_submit, description: "Submit a complete compliance profile for review. Args: compliance_id." }
+    - { name: telephony_addresses_list, description: "List provider addresses. Args: carrier_connection_id?, country?, customer_name?, limit?." }
+    - { name: telephony_address_create, description: "Create and validate a provider address. Args: carrier_connection_id?, customer_name, street, city, region, postal_code, country, street_secondary?, friendly_name?, auto_correct?." }
+    - { name: telephony_identities_list, description: "List provider regulatory identities. Args: carrier_connection_id?, identity_type?, limit?." }
+    - { name: telephony_identity_create, description: "Create a provider regulatory identity. Optional carrier_connection_id selects the account. DIDWW supports personal and business identities." }
+    - { name: telephony_identity_get, description: "Get one provider regulatory identity. Args: carrier_connection_id?, identity_id." }
+    - { name: telephony_regulatory_requirements, description: "Discover current provider requirements. Args: carrier_connection_id?, country, number_type, end_user_type." }
+    - { name: telephony_regulatory_bundles_list, description: "List regulatory bundles. Args: carrier_connection_id?, country?, number_type?, end_user_type?, status?, friendly_name?, limit?." }
+    - { name: telephony_regulatory_bundle_create, description: "Create a draft regulatory bundle. Args: carrier_connection_id?, friendly_name, email, regulation_sid? or country+number_type+end_user_type." }
+    - { name: telephony_regulatory_bundle_get, description: "Get a bundle with its regulation and assigned items. Args: carrier_connection_id?, bundle_sid." }
+    - { name: telephony_regulatory_bundle_item_create, description: "Create and assign an end user or document. Args: carrier_connection_id?, bundle_sid, kind, friendly_name, type, attributes, file?, file_name?." }
+    - { name: telephony_regulatory_bundle_evaluate, description: "Evaluate bundle compliance. Args: carrier_connection_id?, bundle_sid." }
+    - { name: telephony_regulatory_bundle_submit, description: "Evaluate and submit a compliant bundle for review. Args: carrier_connection_id?, bundle_sid." }
+    - { name: telephony_compliance_profiles_list, description: "List provider compliance profiles. Args: carrier_connection_id?, country?, number_type?, status?, friendly_name?, limit?." }
+    - { name: telephony_compliance_profile_create, description: "Create a provider compliance profile. Optional carrier_connection_id selects the account. Other args depend on the provider." }
+    - { name: telephony_compliance_profile_get, description: "Get a compliance profile and its requirements. Args: carrier_connection_id?, compliance_id." }
+    - { name: telephony_compliance_requirement_set, description: "Set a compliance requirement value or document. Args: carrier_connection_id?, compliance_id plus provider requirement fields." }
+    - { name: telephony_compliance_profile_evaluate, description: "Evaluate compliance-profile completeness. Args: carrier_connection_id?, compliance_id." }
+    - { name: telephony_compliance_profile_submit, description: "Submit a complete compliance profile for review. Args: carrier_connection_id?, compliance_id." }
   publishes:
     - { name: telephony.account.issue, description: "Carrier account operation reported a normalized issue; durable and deduplicated.", payload: { event_id: string, issue_id: string, revision: integer, provider: string, carrier_connection_id: integer, reason: string, severity: string, affected_operations: array, message: string, source: string, call_id: string, occurred_at: string } }
     - { name: telephony.account.recovered, description: "An affected carrier operation recovered; does not imply all account operations are healthy.", payload: { event_id: string, issue_id: string, revision: integer, provider: string, carrier_connection_id: integer, reason: string, severity: string, affected_operations: array, message: string, source: string, call_id: string, occurred_at: string } }
@@ -472,7 +472,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.38.0
+    ref: telephony/v0.38.1
     entry: mcp/telephony
   port: 8080
   health_check: /health

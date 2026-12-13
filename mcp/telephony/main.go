@@ -49,7 +49,7 @@ const manifestYAML = `schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.38.0
+version: 0.38.1
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -222,26 +222,26 @@ provides:
     - { name: telephony_recording_retry_import, description: "Retry copying a provider recording into Storage. Args: recording_id." }
     - { name: telephony_recording_delete, description: "Delete a recording from Storage and the carrier. Args: recording_id." }
     - { name: telephony_numbers_connected, description: "List all numbers owned by the bound carrier, including purchased numbers without a route, with Telephony routing and outbound status." }
-    - { name: telephony_numbers_search, description: "Search and compare carrier phone-number inventory and pricing. Args: country? or countries?, number_type?, features?, area_code?, pattern?, limit?. Returns short-lived confirmation tokens for purchase-ready offers." }
+    - { name: telephony_numbers_search, description: "Search and compare carrier phone-number inventory and pricing. Args: carrier_connection_id?, country? or countries?, number_type?, features?, area_code?, pattern?, limit?. Returns short-lived confirmation tokens for purchase-ready offers." }
     - { name: telephony_numbers_purchase, description: "Purchase a quoted phone number after explicit user confirmation. This spends real money. Args: confirmation_token, address_id?, compliance_id?." }
-    - { name: telephony_addresses_list, description: "List provider addresses. Args: country?, customer_name?, limit?." }
-    - { name: telephony_address_create, description: "Create and validate a provider address. Args: customer_name, street, city, region, postal_code, country, street_secondary?, friendly_name?, auto_correct?." }
-    - { name: telephony_identities_list, description: "List provider regulatory identities. Args: identity_type?, limit?." }
-    - { name: telephony_identity_create, description: "Create a provider regulatory identity. DIDWW supports personal and business identities." }
-    - { name: telephony_identity_get, description: "Get one provider regulatory identity. Args: identity_id." }
-    - { name: telephony_regulatory_requirements, description: "Discover current provider requirements. Args: country, number_type, end_user_type." }
-    - { name: telephony_regulatory_bundles_list, description: "List regulatory bundles. Args: country?, number_type?, end_user_type?, status?, friendly_name?, limit?." }
-    - { name: telephony_regulatory_bundle_create, description: "Create a draft regulatory bundle. Args: friendly_name, email, regulation_sid? or country+number_type+end_user_type." }
-    - { name: telephony_regulatory_bundle_get, description: "Get a bundle with its regulation and assigned items. Args: bundle_sid." }
-    - { name: telephony_regulatory_bundle_item_create, description: "Create and assign an end user or document. Args: bundle_sid, kind, friendly_name, type, attributes, file?, file_name?." }
-    - { name: telephony_regulatory_bundle_evaluate, description: "Evaluate bundle compliance. Args: bundle_sid." }
-    - { name: telephony_regulatory_bundle_submit, description: "Evaluate and submit a compliant bundle for review. Args: bundle_sid." }
-    - { name: telephony_compliance_profiles_list, description: "List provider compliance profiles. Args: country?, number_type?, status?, friendly_name?, limit?." }
-    - { name: telephony_compliance_profile_create, description: "Create a provider compliance profile. Args depend on the bound provider." }
-    - { name: telephony_compliance_profile_get, description: "Get a compliance profile and its requirements. Args: compliance_id." }
-    - { name: telephony_compliance_requirement_set, description: "Set a compliance requirement value or document. Args: compliance_id plus provider requirement fields." }
-    - { name: telephony_compliance_profile_evaluate, description: "Evaluate compliance-profile completeness. Args: compliance_id." }
-    - { name: telephony_compliance_profile_submit, description: "Submit a complete compliance profile for review. Args: compliance_id." }
+    - { name: telephony_addresses_list, description: "List provider addresses. Args: carrier_connection_id?, country?, customer_name?, limit?." }
+    - { name: telephony_address_create, description: "Create and validate a provider address. Args: carrier_connection_id?, customer_name, street, city, region, postal_code, country, street_secondary?, friendly_name?, auto_correct?." }
+    - { name: telephony_identities_list, description: "List provider regulatory identities. Args: carrier_connection_id?, identity_type?, limit?." }
+    - { name: telephony_identity_create, description: "Create a provider regulatory identity. Optional carrier_connection_id selects the account. DIDWW supports personal and business identities." }
+    - { name: telephony_identity_get, description: "Get one provider regulatory identity. Args: carrier_connection_id?, identity_id." }
+    - { name: telephony_regulatory_requirements, description: "Discover current provider requirements. Args: carrier_connection_id?, country, number_type, end_user_type." }
+    - { name: telephony_regulatory_bundles_list, description: "List regulatory bundles. Args: carrier_connection_id?, country?, number_type?, end_user_type?, status?, friendly_name?, limit?." }
+    - { name: telephony_regulatory_bundle_create, description: "Create a draft regulatory bundle. Args: carrier_connection_id?, friendly_name, email, regulation_sid? or country+number_type+end_user_type." }
+    - { name: telephony_regulatory_bundle_get, description: "Get a bundle with its regulation and assigned items. Args: carrier_connection_id?, bundle_sid." }
+    - { name: telephony_regulatory_bundle_item_create, description: "Create and assign an end user or document. Args: carrier_connection_id?, bundle_sid, kind, friendly_name, type, attributes, file?, file_name?." }
+    - { name: telephony_regulatory_bundle_evaluate, description: "Evaluate bundle compliance. Args: carrier_connection_id?, bundle_sid." }
+    - { name: telephony_regulatory_bundle_submit, description: "Evaluate and submit a compliant bundle for review. Args: carrier_connection_id?, bundle_sid." }
+    - { name: telephony_compliance_profiles_list, description: "List provider compliance profiles. Args: carrier_connection_id?, country?, number_type?, status?, friendly_name?, limit?." }
+    - { name: telephony_compliance_profile_create, description: "Create a provider compliance profile. Optional carrier_connection_id selects the account. Other args depend on the provider." }
+    - { name: telephony_compliance_profile_get, description: "Get a compliance profile and its requirements. Args: carrier_connection_id?, compliance_id." }
+    - { name: telephony_compliance_requirement_set, description: "Set a compliance requirement value or document. Args: carrier_connection_id?, compliance_id plus provider requirement fields." }
+    - { name: telephony_compliance_profile_evaluate, description: "Evaluate compliance-profile completeness. Args: carrier_connection_id?, compliance_id." }
+    - { name: telephony_compliance_profile_submit, description: "Submit a complete compliance profile for review. Args: carrier_connection_id?, compliance_id." }
   publishes:
     - { name: telephony.account.issue, description: "Carrier account operation reported a normalized issue; durable and deduplicated.", payload: { event_id: string, issue_id: string, revision: integer, provider: string, carrier_connection_id: integer, reason: string, severity: string, affected_operations: array, message: string, source: string, call_id: string, occurred_at: string } }
     - { name: telephony.account.recovered, description: "An affected carrier operation recovered; does not imply all account operations are healthy.", payload: { event_id: string, issue_id: string, revision: integer, provider: string, carrier_connection_id: integer, reason: string, severity: string, affected_operations: array, message: string, source: string, call_id: string, occurred_at: string } }
@@ -519,7 +519,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.38.0
+    ref: telephony/v0.38.1
     entry: mcp/telephony
   port: 8080
   health_check: /health
@@ -1330,10 +1330,10 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name: "telephony_numbers_search",
-			Description: "Search and compare voice-capable phone numbers through the bound carrier without purchasing anything. " +
+			Description: "Search and compare phone numbers through a selected carrier account without purchasing anything. " +
 				"Supports one country or up to 30 countries and returns normalized monthly, setup, and inbound prices where the provider exposes them. " +
 				"Purchase-ready offers include a short-lived confirmation_token; show the exact quote to the user and obtain explicit confirmation before calling telephony_numbers_purchase.",
-			InputSchema: schemaObject(map[string]any{
+			InputSchema: numberAccountSchema(map[string]any{
 				"country":     map[string]any{"type": "string", "description": "One ISO alpha-2 country code, e.g. EE."},
 				"countries":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Up to 30 ISO alpha-2 country codes for comparison."},
 				"number_type": map[string]any{"type": "string", "enum": []string{"any", "local", "mobile", "national", "toll_free"}, "default": "local"},
@@ -1347,7 +1347,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name: "telephony_numbers_purchase",
 			Description: "Purchase one phone number from an unexpired telephony_numbers_search quote. THIS SPENDS REAL MONEY. " +
-				"Present the provider, number, recurring price, setup price, inbound rate, currency, and regulatory requirement to the user; call only after explicit confirmation. " +
+				"Present the provider, carrier connection ID, number, recurring price, setup price, inbound rate, currency, and regulatory requirement to the user; call only after explicit confirmation. " +
 				"For regulated numbers, provide the required address_id and compliance_id. Provider resources are validated before spending. Successful retries with the same token are idempotent; never automatically retry an in-progress or failed purchase.",
 			InputSchema: schemaObject(map[string]any{
 				"confirmation_token": map[string]any{"type": "string", "description": "Short-lived token returned with a purchase-ready search offer."},
@@ -1361,7 +1361,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name:        "telephony_addresses_list",
 			Description: "List addresses in the bound carrier account. Args: country?, customer_name?, limit?. Address data comes directly from the provider and is not stored by Telephony.",
-			InputSchema: schemaObject(map[string]any{
+			InputSchema: numberAccountSchema(map[string]any{
 				"country":       map[string]any{"type": "string", "description": "Optional ISO alpha-2 address country."},
 				"identity_id":   map[string]any{"type": "string", "description": "Optional DIDWW identity filter."},
 				"customer_name": map[string]any{"type": "string"},
@@ -1372,7 +1372,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name:        "telephony_address_create",
 			Description: "Create and validate an address in the bound carrier account. This transmits personal or business address data to the provider.",
-			InputSchema: schemaObject(map[string]any{
+			InputSchema: numberAccountSchema(map[string]any{
 				"customer_name":    map[string]any{"type": "string"},
 				"business_name":    map[string]any{"type": "string"},
 				"first_name":       map[string]any{"type": "string"},
@@ -1393,7 +1393,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name:        "telephony_identities_list",
 			Description: "List provider regulatory identities. This is currently implemented for DIDWW and returns identity IDs used when creating address verification.",
-			InputSchema: schemaObject(map[string]any{
+			InputSchema: numberAccountSchema(map[string]any{
 				"identity_type": map[string]any{"type": "string", "enum": []string{"personal", "business"}},
 				"limit":         map[string]any{"type": "integer", "minimum": 1, "maximum": 1000, "default": 50},
 			}, nil),
@@ -1402,7 +1402,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name:        "telephony_identity_create",
 			Description: "Create a DIDWW personal or business regulatory identity. This sends identity data to the bound carrier and does not purchase a number.",
-			InputSchema: schemaObject(map[string]any{
+			InputSchema: numberAccountSchema(map[string]any{
 				"identity_type": map[string]any{"type": "string", "enum": []string{"personal", "business"}},
 				"country":       map[string]any{"type": "string", "description": "ISO alpha-2 country code."}, "country_id": map[string]any{"type": "string"},
 				"first_name": map[string]any{"type": "string"}, "last_name": map[string]any{"type": "string"}, "phone_number": map[string]any{"type": "string"},
@@ -1415,13 +1415,13 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name:        "telephony_identity_get",
 			Description: "Get one DIDWW regulatory identity by identity_id.",
-			InputSchema: schemaObject(map[string]any{"identity_id": map[string]any{"type": "string"}}, []string{"identity_id"}),
+			InputSchema: numberAccountSchema(map[string]any{"identity_id": map[string]any{"type": "string"}}, []string{"identity_id"}),
 			HandlerCtx:  a.toolIdentityGet,
 		},
 		{
 			Name:        "telephony_regulatory_requirements",
 			Description: "Read current provider requirements before creating a compliance profile. Args: country, number_type, end_user_type?. Use the returned dynamic fields exactly; never infer or hardcode regulatory requirements.",
-			InputSchema: schemaObject(map[string]any{
+			InputSchema: numberAccountSchema(map[string]any{
 				"country":       map[string]any{"type": "string"},
 				"number_type":   map[string]any{"type": "string", "enum": []string{"local", "mobile", "national", "toll_free"}},
 				"end_user_type": map[string]any{"type": "string", "enum": []string{"individual", "business"}},
@@ -1431,7 +1431,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name:        "telephony_regulatory_bundles_list",
 			Description: "Legacy alias for listing provider compliance profiles and their approval state.",
-			InputSchema: schemaObject(map[string]any{
+			InputSchema: numberAccountSchema(map[string]any{
 				"country":       map[string]any{"type": "string"},
 				"number_type":   map[string]any{"type": "string", "enum": []string{"local", "mobile", "national", "toll_free"}},
 				"end_user_type": map[string]any{"type": "string", "enum": []string{"individual", "business"}},
@@ -1444,7 +1444,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name:        "telephony_regulatory_bundle_create",
 			Description: "Legacy alias for creating a provider compliance profile. First call telephony_regulatory_requirements.",
-			InputSchema: schemaObject(map[string]any{
+			InputSchema: numberAccountSchema(map[string]any{
 				"friendly_name":   map[string]any{"type": "string"},
 				"email":           map[string]any{"type": "string"},
 				"regulation_sid":  map[string]any{"type": "string"},
@@ -1458,13 +1458,13 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name:        "telephony_regulatory_bundle_get",
 			Description: "Legacy alias for getting a provider compliance profile.",
-			InputSchema: schemaObject(map[string]any{"compliance_id": map[string]any{"type": "string"}, "bundle_sid": map[string]any{"type": "string"}}, nil),
+			InputSchema: numberAccountSchema(map[string]any{"compliance_id": map[string]any{"type": "string"}, "bundle_sid": map[string]any{"type": "string"}}, nil),
 			HandlerCtx:  a.toolRegulatoryBundleGet,
 		},
 		{
 			Name:        "telephony_regulatory_bundle_item_create",
 			Description: "Legacy alias for setting a compliance requirement. Twilio accepts end-user/document objects; Telnyx accepts requirement_id plus field_value or file.",
-			InputSchema: schemaObject(map[string]any{
+			InputSchema: numberAccountSchema(map[string]any{
 				"bundle_sid":          map[string]any{"type": "string"},
 				"compliance_id":       map[string]any{"type": "string"},
 				"requirement_id":      map[string]any{"type": "string"},
@@ -1489,30 +1489,30 @@ func (a *App) MCPTools() []sdk.Tool {
 		{
 			Name:        "telephony_regulatory_bundle_evaluate",
 			Description: "Legacy alias for evaluating provider compliance-profile completeness.",
-			InputSchema: schemaObject(map[string]any{"compliance_id": map[string]any{"type": "string"}, "bundle_sid": map[string]any{"type": "string"}}, nil),
+			InputSchema: numberAccountSchema(map[string]any{"compliance_id": map[string]any{"type": "string"}, "bundle_sid": map[string]any{"type": "string"}}, nil),
 			HandlerCtx:  a.toolRegulatoryBundleEvaluate,
 		},
 		{
 			Name:        "telephony_regulatory_bundle_submit",
 			Description: "Legacy alias for submitting a complete provider compliance profile for review.",
-			InputSchema: schemaObject(map[string]any{"compliance_id": map[string]any{"type": "string"}, "bundle_sid": map[string]any{"type": "string"}}, nil),
+			InputSchema: numberAccountSchema(map[string]any{"compliance_id": map[string]any{"type": "string"}, "bundle_sid": map[string]any{"type": "string"}}, nil),
 			HandlerCtx:  a.toolRegulatoryBundleSubmit,
 		},
 		{
 			Name: "telephony_compliance_profiles_list", Description: "List provider compliance profiles. Twilio profiles are regulatory bundles; Telnyx profiles are requirement groups.",
-			InputSchema: schemaObject(map[string]any{"country": map[string]any{"type": "string"}, "number_type": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "friendly_name": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"}}, nil), HandlerCtx: a.toolRegulatoryBundlesList,
+			InputSchema: numberAccountSchema(map[string]any{"country": map[string]any{"type": "string"}, "number_type": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "friendly_name": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer"}}, nil), HandlerCtx: a.toolRegulatoryBundlesList,
 		},
 		{
 			Name: "telephony_compliance_profile_create", Description: "Create a provider compliance profile after discovering current requirements.",
-			InputSchema: schemaObject(map[string]any{"country": map[string]any{"type": "string"}, "country_id": map[string]any{"type": "string"}, "number_type": map[string]any{"type": "string"}, "friendly_name": map[string]any{"type": "string"}, "end_user_type": map[string]any{"type": "string"}, "identity_type": map[string]any{"type": "string", "enum": []string{"personal", "business"}}, "company_name": map[string]any{"type": "string"}, "email": map[string]any{"type": "string"}, "contact_email": map[string]any{"type": "string"}, "regulation_sid": map[string]any{"type": "string"}}, nil), HandlerCtx: a.toolRegulatoryBundleCreate,
+			InputSchema: numberAccountSchema(map[string]any{"country": map[string]any{"type": "string"}, "country_id": map[string]any{"type": "string"}, "number_type": map[string]any{"type": "string"}, "friendly_name": map[string]any{"type": "string"}, "end_user_type": map[string]any{"type": "string"}, "identity_type": map[string]any{"type": "string", "enum": []string{"personal", "business"}}, "company_name": map[string]any{"type": "string"}, "email": map[string]any{"type": "string"}, "contact_email": map[string]any{"type": "string"}, "regulation_sid": map[string]any{"type": "string"}}, nil), HandlerCtx: a.toolRegulatoryBundleCreate,
 		},
 		{
 			Name: "telephony_compliance_profile_get", Description: "Get a provider compliance profile and its current requirements.",
-			InputSchema: schemaObject(map[string]any{"compliance_id": map[string]any{"type": "string"}, "resource_kind": map[string]any{"type": "string", "enum": []string{"identity", "verification"}}}, []string{"compliance_id"}), HandlerCtx: a.toolRegulatoryBundleGet,
+			InputSchema: numberAccountSchema(map[string]any{"compliance_id": map[string]any{"type": "string"}, "resource_kind": map[string]any{"type": "string", "enum": []string{"identity", "verification"}}}, []string{"compliance_id"}), HandlerCtx: a.toolRegulatoryBundleGet,
 		},
 		{
 			Name: "telephony_compliance_requirement_set", Description: "Set one compliance requirement value or upload and assign its document.",
-			InputSchema: schemaObject(map[string]any{
+			InputSchema: numberAccountSchema(map[string]any{
 				"compliance_id": map[string]any{"type": "string"}, "requirement_id": map[string]any{"type": "string"},
 				"address_id":          map[string]any{"type": "string", "description": "DIDWW regulatory address ID."},
 				"did_id":              map[string]any{"type": "string", "description": "Allocated DIDWW DID ID."},
@@ -1529,11 +1529,11 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name: "telephony_compliance_profile_evaluate", Description: "Evaluate whether a provider compliance profile is complete and usable for ordering.",
-			InputSchema: schemaObject(map[string]any{"compliance_id": map[string]any{"type": "string"}, "resource_kind": map[string]any{"type": "string", "enum": []string{"identity", "verification"}}}, []string{"compliance_id"}), HandlerCtx: a.toolRegulatoryBundleEvaluate,
+			InputSchema: numberAccountSchema(map[string]any{"compliance_id": map[string]any{"type": "string"}, "resource_kind": map[string]any{"type": "string", "enum": []string{"identity", "verification"}}}, []string{"compliance_id"}), HandlerCtx: a.toolRegulatoryBundleEvaluate,
 		},
 		{
 			Name: "telephony_compliance_profile_submit", Description: "Submit a complete provider compliance profile for optional provider review or pre-approval.",
-			InputSchema: schemaObject(map[string]any{"compliance_id": map[string]any{"type": "string"}, "resource_kind": map[string]any{"type": "string", "enum": []string{"identity", "verification"}}}, []string{"compliance_id"}), HandlerCtx: a.toolRegulatoryBundleSubmit,
+			InputSchema: numberAccountSchema(map[string]any{"compliance_id": map[string]any{"type": "string"}, "resource_kind": map[string]any{"type": "string", "enum": []string{"identity", "verification"}}}, []string{"compliance_id"}), HandlerCtx: a.toolRegulatoryBundleSubmit,
 		},
 	}
 	for i := range tools {

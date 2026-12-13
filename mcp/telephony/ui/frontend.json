@@ -1,9 +1,9 @@
 {
   "schema": "apteva-app-frontend/v1",
   "app": "telephony",
-  "version": "0.38.0",
+  "version": "0.38.1",
   "client": {
-    "path": "/ui/frontend/client-faed5f9e173ff1dd.mjs",
-    "sha256": "faed5f9e173ff1dd48b35868bb5243775be8e1940360ef76842e6144143c9a0b"
+    "path": "/ui/frontend/client-098b097f2ee371f6.mjs",
+    "sha256": "098b097f2ee371f6ab0e829190dc6ffecce6602e9676a0e4fba577916422b61b"
   }
 }

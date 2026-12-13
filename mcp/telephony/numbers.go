@@ -30,6 +30,7 @@ type numberOffer struct {
 	ConfirmationToken          string   `json:"confirmation_token,omitempty"`
 	ExpiresAt                  string   `json:"expires_at,omitempty"`
 	Provider                   string   `json:"provider"`
+	CarrierConnectionID        int64    `json:"carrier_connection_id"`
 	PhoneNumber                string   `json:"phone_number"`
 	Country                    string   `json:"country"`
 	NumberType                 string   `json:"number_type"`
@@ -107,6 +108,46 @@ func (a *App) numberProviderFor(ctx *sdk.AppCtx) (*numberProvider, error) {
 		return nil, errors.New("no carrier bound")
 	}
 	return a.numberProviderForBinding(ctx, bound)
+}
+
+// A missing selection keeps the installation default. An explicit selection
+// must match a carrier binding before we ask for credentials.
+func (a *App) numberProviderForArgs(ctx *sdk.AppCtx, args map[string]any) (*numberProvider, error) {
+	raw, present := args["carrier_connection_id"]
+	if !present {
+		return a.numberProviderFor(ctx)
+	}
+	var id int64
+	switch v := raw.(type) {
+	case int64:
+		id = v
+	case int:
+		id = int64(v)
+	case float64:
+		if v > 0 && v < 1<<53 && float64(int64(v)) == v {
+			id = int64(v)
+		}
+	case json.Number:
+		id, _ = v.Int64()
+	}
+	return a.numberProviderByID(ctx, id)
+}
+
+func (a *App) numberProviderByID(ctx *sdk.AppCtx, id int64) (*numberProvider, error) {
+	if id <= 0 || id >= 1<<53 {
+		return nil, errors.New("carrier_connection_id must be a positive safe integer")
+	}
+	for _, bound := range ctx.IntegrationsFor("carrier") {
+		if bound != nil && bound.ConnectionID == id {
+			return a.numberProviderForBinding(ctx, bound)
+		}
+	}
+	return nil, errors.New("carrier_connection_id is not bound to this installation")
+}
+
+func numberAccountSchema(props map[string]any, required []string) map[string]any {
+	props["carrier_connection_id"] = map[string]any{"type": "integer", "minimum": 1, "description": "Carrier account from telephony_numbers_connected provider_statuses. Omit for the default account."}
+	return schemaObject(props, required)
 }
 
 func (a *App) numberProviderForBinding(ctx *sdk.AppCtx, bound *sdk.BoundIntegration) (*numberProvider, error) {
@@ -227,12 +268,13 @@ func (a *App) searchNumberInventory(ctx *sdk.AppCtx, args map[string]any) (map[s
 	if projectID == "" {
 		return nil, errors.New("project context required for number search")
 	}
-	provider, err := a.numberProviderFor(ctx)
+	provider, err := a.numberProviderForArgs(ctx, args)
 	if err != nil {
 		return nil, err
 	}
 	base := map[string]any{
 		"provider":               provider.Slug,
+		"carrier_connection_id":  provider.ConnID,
 		"supported":              provider.Search,
 		"purchase_supported":     provider.Purchase,
 		"supported_number_types": provider.Types,
@@ -268,6 +310,7 @@ func (a *App) searchNumberInventory(ctx *sdk.AppCtx, args map[string]any) (map[s
 		}
 		for i := range offers {
 			offers[i].Provider = provider.Slug
+			offers[i].CarrierConnectionID = provider.ConnID
 			offers[i].Country = country
 			if offers[i].PurchaseBlocker != "" {
 				// Provider-specific enrichment already found a safety or
@@ -851,20 +894,35 @@ func (a *App) purchaseNumber(ctx *sdk.AppCtx, token, addressID, complianceID str
 	if intent == nil {
 		return nil, errors.New("confirmation token not found")
 	}
-	if intent.Status == "succeeded" {
+	switch intent.Status {
+	case "succeeded":
 		return numberPurchaseResult(intent, true), nil
+	case "quoted":
+		if time.Now().UTC().After(intent.ExpiresAt) {
+			_ = dbNumberPurchaseIntentStatus(ctx.AppDB(), token, "expired", nil, "confirmation token expired")
+			return nil, errors.New("confirmation token expired; search for the number again")
+		}
+	case "pending":
+		if intent.Provider != "didww" {
+			return nil, errors.New("number purchase intent is pending")
+		}
+	case "purchasing", "unknown":
+		// Only reconcile inventory for ambiguous outcomes, even after quote expiry.
+	default:
+		return nil, fmt.Errorf("number purchase intent is %s", intent.Status)
 	}
-	if intent.Status == "pending" && intent.Provider == "didww" {
+	// Never redirect a quote or a pending order to a new default account.
+	provider, err := a.numberProviderByID(ctx, intent.CarrierConnectionID)
+	if err != nil {
+		return nil, err
+	}
+	if provider.Slug != intent.Provider {
+		return nil, errors.New("carrier changed since quote; verify the original carrier account before retrying")
+	}
+	if intent.Status == "pending" {
 		return a.reconcileDIDWWOrder(ctx, intent)
 	}
 	if intent.Status == "purchasing" || intent.Status == "unknown" {
-		provider, err := a.numberProviderFor(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if provider.ConnID != intent.CarrierConnectionID || provider.Slug != intent.Provider {
-			return nil, errors.New("carrier changed; reconcile the original carrier account before retrying")
-		}
 		owned, err := listOwnedCarrierNumbers(ctx, provider)
 		if err != nil {
 			return nil, fmt.Errorf("purchase outcome unknown; could not reconcile inventory: %w", err)
@@ -886,20 +944,6 @@ func (a *App) purchaseNumber(ctx *sdk.AppCtx, token, addressID, complianceID str
 			return nil, errors.New("purchase outcome stayed unknown past the reconciliation window and the carrier never listed the number; search for the number again")
 		}
 		return nil, errors.New("purchase outcome remains unknown; the carrier has not listed the number yet. Retry this same confirmation token to reconcile without buying again")
-	}
-	if intent.Status != "quoted" {
-		return nil, fmt.Errorf("number purchase intent is %s", intent.Status)
-	}
-	if time.Now().UTC().After(intent.ExpiresAt) {
-		_ = dbNumberPurchaseIntentStatus(ctx.AppDB(), token, "expired", nil, "confirmation token expired")
-		return nil, errors.New("confirmation token expired; search for the number again")
-	}
-	provider, err := a.numberProviderFor(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if provider.ConnID != intent.CarrierConnectionID || provider.Slug != intent.Provider {
-		return nil, errors.New("the bound carrier changed after this quote; search again")
 	}
 	if intent.Provider == "telnyx" && complianceID == "" {
 		plan, planErr := inspectTelnyxCompliancePlan(ctx, intent.CarrierConnectionID,
@@ -1110,7 +1154,7 @@ func didwwOrderState(raw json.RawMessage) (string, string) {
 func didwwPendingPurchaseResult(intent *numberPurchaseIntent, orderID, status string) map[string]any {
 	result := map[string]any{
 		"purchased": false, "order_pending": true, "order_id": orderID, "order_status": status,
-		"idempotent_replay": true, "provider": intent.Provider, "phone_number": intent.PhoneNumber,
+		"idempotent_replay": true, "provider": intent.Provider, "carrier_connection_id": intent.CarrierConnectionID, "phone_number": intent.PhoneNumber,
 		"country": intent.Country, "number_type": intent.NumberType, "provider_group_id": intent.ProviderGroupID,
 		"provider_sku_id": intent.ProviderSKUID,
 		"message":         "DIDWW accepted the order; wait for completion and retry the same confirmation token to reconcile it.",
@@ -1161,7 +1205,7 @@ func numberPurchaseResult(intent *numberPurchaseIntent, replay bool) map[string]
 	}
 	result := map[string]any{
 		"purchased": true, "idempotent_replay": replay,
-		"provider": intent.Provider, "phone_number": intent.PhoneNumber,
+		"provider": intent.Provider, "carrier_connection_id": intent.CarrierConnectionID, "phone_number": intent.PhoneNumber,
 		"country": intent.Country, "number_type": intent.NumberType,
 		"monthly_price": intent.MonthlyPrice, "upfront_price": intent.UpfrontPrice,
 		"inbound_price": intent.InboundPrice, "currency": intent.Currency,
@@ -1262,6 +1306,13 @@ func (a *App) handleNumbers(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			result, err = a.setInboundRouteEnabled(route, true)
 		}
+	case "/numbers/accounts":
+		// List choices without querying or refreshing carrier inventories.
+		accounts := []map[string]any{}
+		for _, b := range ctx.IntegrationsFor("carrier") {
+			accounts = append(accounts, map[string]any{"provider": b.AppSlug, "carrier_connection_id": b.ConnectionID, "is_default": b.IsDefault})
+		}
+		result = map[string]any{"accounts": accounts}
 	case "/numbers/connected":
 		result, err = a.connectedNumbers(ctx, inventoryFreshContext(r.Context(), boolArg(body, "fresh", false)))
 	case "/numbers/outbound-profile":

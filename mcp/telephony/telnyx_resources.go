@@ -10,8 +10,8 @@ import (
 	sdk "github.com/apteva/app-sdk"
 )
 
-func (a *App) telnyxNumberProvider(ctx *sdk.AppCtx) (*numberProvider, error) {
-	provider, err := a.numberProviderFor(ctx)
+func (a *App) telnyxNumberProvider(ctx *sdk.AppCtx, args map[string]any) (*numberProvider, error) {
+	provider, err := a.numberProviderForArgs(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +228,7 @@ func normalizeTelnyxProfile(raw map[string]any) map[string]any {
 }
 
 func (a *App) telnyxAddressesList(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.telnyxNumberProvider(ctx)
+	provider, err := a.telnyxNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +259,7 @@ func (a *App) telnyxAddressesList(ctx *sdk.AppCtx, args map[string]any) (map[str
 }
 
 func (a *App) telnyxAddressCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.telnyxNumberProvider(ctx)
+	provider, err := a.telnyxNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -309,7 +309,7 @@ func (a *App) telnyxAddressCreate(ctx *sdk.AppCtx, args map[string]any) (map[str
 }
 
 func (a *App) telnyxRegulatoryRequirements(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.telnyxNumberProvider(ctx)
+	provider, err := a.telnyxNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -341,7 +341,7 @@ func (a *App) telnyxRegulatoryRequirements(ctx *sdk.AppCtx, args map[string]any)
 }
 
 func (a *App) telnyxProfilesList(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.telnyxNumberProvider(ctx)
+	provider, err := a.telnyxNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -375,7 +375,7 @@ func (a *App) telnyxProfilesList(ctx *sdk.AppCtx, args map[string]any) (map[stri
 }
 
 func (a *App) telnyxProfileCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.telnyxNumberProvider(ctx)
+	provider, err := a.telnyxNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -428,7 +428,7 @@ func (a *App) telnyxProfile(ctx *sdk.AppCtx, provider *numberProvider, id string
 }
 
 func (a *App) telnyxProfileGet(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.telnyxNumberProvider(ctx)
+	provider, err := a.telnyxNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -466,7 +466,7 @@ func telnyxDocumentBase64(value string) (string, error) {
 }
 
 func (a *App) telnyxRequirementSet(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.telnyxNumberProvider(ctx)
+	provider, err := a.telnyxNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -569,7 +569,7 @@ func telnyxProfileEvaluation(profile map[string]any) map[string]any {
 }
 
 func (a *App) telnyxProfileEvaluate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.telnyxNumberProvider(ctx)
+	provider, err := a.telnyxNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -588,7 +588,7 @@ func (a *App) telnyxProfileEvaluate(ctx *sdk.AppCtx, args map[string]any) (map[s
 }
 
 func (a *App) telnyxProfileSubmit(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.telnyxNumberProvider(ctx)
+	provider, err := a.telnyxNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}

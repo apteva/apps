@@ -80,8 +80,8 @@ func resourceArgs(args map[string]any) map[string]any {
 	return out
 }
 
-func (a *App) resourceProvider(ctx *sdk.AppCtx) (*numberProvider, error) {
-	provider, err := a.numberProviderFor(ctx)
+func (a *App) resourceProvider(ctx *sdk.AppCtx, args map[string]any) (*numberProvider, error) {
+	provider, err := a.numberProviderForArgs(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +92,7 @@ func (a *App) resourceProvider(ctx *sdk.AppCtx) (*numberProvider, error) {
 }
 
 func (a *App) addressesList(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.resourceProvider(ctx)
+	provider, err := a.resourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +106,7 @@ func (a *App) addressesList(ctx *sdk.AppCtx, args map[string]any) (map[string]an
 }
 
 func (a *App) addressCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.resourceProvider(ctx)
+	provider, err := a.resourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +120,7 @@ func (a *App) addressCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]an
 }
 
 func (a *App) regulatoryRequirements(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.resourceProvider(ctx)
+	provider, err := a.resourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +134,7 @@ func (a *App) regulatoryRequirements(ctx *sdk.AppCtx, args map[string]any) (map[
 }
 
 func (a *App) complianceProfilesList(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.resourceProvider(ctx)
+	provider, err := a.resourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +169,7 @@ func (a *App) complianceProfilesList(ctx *sdk.AppCtx, args map[string]any) (map[
 }
 
 func (a *App) complianceProfileCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.resourceProvider(ctx)
+	provider, err := a.resourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +209,7 @@ func (a *App) complianceProfileCreate(ctx *sdk.AppCtx, args map[string]any) (map
 }
 
 func (a *App) complianceProfileGet(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.resourceProvider(ctx)
+	provider, err := a.resourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +219,7 @@ func (a *App) complianceProfileGet(ctx *sdk.AppCtx, args map[string]any) (map[st
 	}
 	if provider.Slug == "didww" {
 		if strings.EqualFold(strArg(args, "resource_kind", ""), "identity") {
-			return a.didwwIdentityGet(ctx, map[string]any{"identity_id": firstNonEmpty(strArg(args, "identity_id", ""), strArg(args, "compliance_id", ""))})
+			return a.didwwIdentityGet(ctx, map[string]any{"carrier_connection_id": provider.ConnID, "identity_id": firstNonEmpty(strArg(args, "identity_id", ""), strArg(args, "compliance_id", ""))})
 		}
 		return a.didwwAddressVerificationGet(ctx, args)
 	}
@@ -227,7 +227,7 @@ func (a *App) complianceProfileGet(ctx *sdk.AppCtx, args map[string]any) (map[st
 }
 
 func (a *App) complianceRequirementSet(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.resourceProvider(ctx)
+	provider, err := a.resourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +245,7 @@ func (a *App) complianceRequirementSet(ctx *sdk.AppCtx, args map[string]any) (ma
 }
 
 func (a *App) complianceProfileEvaluate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.resourceProvider(ctx)
+	provider, err := a.resourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +255,7 @@ func (a *App) complianceProfileEvaluate(ctx *sdk.AppCtx, args map[string]any) (m
 	}
 	if provider.Slug == "didww" {
 		if strings.EqualFold(strArg(args, "resource_kind", ""), "identity") {
-			return a.didwwIdentityGet(ctx, map[string]any{"identity_id": firstNonEmpty(strArg(args, "identity_id", ""), strArg(args, "compliance_id", ""))})
+			return a.didwwIdentityGet(ctx, map[string]any{"carrier_connection_id": provider.ConnID, "identity_id": firstNonEmpty(strArg(args, "identity_id", ""), strArg(args, "compliance_id", ""))})
 		}
 		return a.didwwAddressVerificationGet(ctx, args)
 	}
@@ -263,7 +263,7 @@ func (a *App) complianceProfileEvaluate(ctx *sdk.AppCtx, args map[string]any) (m
 }
 
 func (a *App) complianceProfileSubmit(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.resourceProvider(ctx)
+	provider, err := a.resourceProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -297,8 +297,8 @@ func validTwilioSID(value, prefix string) bool {
 	return true
 }
 
-func (a *App) twilioNumberProvider(ctx *sdk.AppCtx) (*numberProvider, error) {
-	provider, err := a.numberProviderFor(ctx)
+func (a *App) twilioNumberProvider(ctx *sdk.AppCtx, args map[string]any) (*numberProvider, error) {
+	provider, err := a.numberProviderForArgs(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +368,7 @@ func twilioNumberType(value string) (string, error) {
 }
 
 func (a *App) twilioAddressesList(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.twilioNumberProvider(ctx)
+	provider, err := a.twilioNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -401,7 +401,7 @@ func (a *App) twilioAddressesList(ctx *sdk.AppCtx, args map[string]any) (map[str
 }
 
 func (a *App) twilioAddressCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.twilioNumberProvider(ctx)
+	provider, err := a.twilioNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -440,7 +440,7 @@ func (a *App) twilioAddressCreate(ctx *sdk.AppCtx, args map[string]any) (map[str
 }
 
 func (a *App) twilioRegulatoryRequirements(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.twilioNumberProvider(ctx)
+	provider, err := a.twilioNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -474,7 +474,7 @@ func (a *App) twilioRegulatoryRequirements(ctx *sdk.AppCtx, args map[string]any)
 }
 
 func (a *App) twilioBundlesList(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.twilioNumberProvider(ctx)
+	provider, err := a.twilioNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -515,7 +515,7 @@ func (a *App) twilioBundlesList(ctx *sdk.AppCtx, args map[string]any) (map[strin
 }
 
 func (a *App) twilioBundleCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.twilioNumberProvider(ctx)
+	provider, err := a.twilioNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -566,7 +566,7 @@ func (a *App) twilioBundleCreate(ctx *sdk.AppCtx, args map[string]any) (map[stri
 }
 
 func (a *App) twilioBundleGet(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.twilioNumberProvider(ctx)
+	provider, err := a.twilioNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -606,7 +606,7 @@ func (a *App) twilioBundleGet(ctx *sdk.AppCtx, args map[string]any) (map[string]
 }
 
 func (a *App) twilioBundleItemCreate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.twilioNumberProvider(ctx)
+	provider, err := a.twilioNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -671,7 +671,7 @@ func (a *App) twilioBundleItemCreate(ctx *sdk.AppCtx, args map[string]any) (map[
 }
 
 func (a *App) twilioBundleEvaluate(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.twilioNumberProvider(ctx)
+	provider, err := a.twilioNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -691,7 +691,7 @@ func (a *App) twilioBundleEvaluate(ctx *sdk.AppCtx, args map[string]any) (map[st
 }
 
 func (a *App) twilioBundleSubmit(ctx *sdk.AppCtx, args map[string]any) (map[string]any, error) {
-	provider, err := a.twilioNumberProvider(ctx)
+	provider, err := a.twilioNumberProvider(ctx, args)
 	if err != nil {
 		return nil, err
 	}

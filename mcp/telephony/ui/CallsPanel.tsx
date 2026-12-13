@@ -1992,6 +1992,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
 }
 
 interface NumberOffer {
+  carrier_connection_id: number;
   confirmation_token?: string;
   expires_at?: string;
   provider: string;
@@ -2021,6 +2022,7 @@ interface NumberOffer {
 }
 
 interface NumberSearchResponse {
+  carrier_connection_id: number;
   provider: string;
   supported: boolean;
   purchase_supported: boolean;
@@ -2188,7 +2190,70 @@ function healthClass(value: string): string {
   return "border-border bg-bg-muted text-text-muted";
 }
 
-function NumbersView({ projectId }: NativePanelProps) {
+interface NumberAccount {
+  carrier_connection_id: number;
+  provider: string;
+  is_default: boolean;
+}
+
+interface AccountChoice {
+  accounts: NumberAccount[];
+  connection: number;
+  choose: (connection: number) => void;
+}
+
+function AccountSelector({accounts, connection, choose, disabled}: AccountChoice & {disabled?: boolean}) {
+  if (accounts.length < 2) return null;
+  return <label>
+    <span className="block text-xs text-text-muted mb-1">Carrier account</span>
+    <select value={connection} disabled={disabled} onChange={event => choose(Number(event.target.value))}
+      className="h-9 rounded border border-border bg-bg px-2 text-sm disabled:opacity-50">
+      {accounts.map(account => <option key={account.carrier_connection_id} value={account.carrier_connection_id}>
+        {account.provider || "Carrier"} · #{account.carrier_connection_id}{account.is_default ? " (default)" : ""}
+      </option>)}
+    </select>
+  </label>;
+}
+
+type ResourceProps = NativePanelProps & {connection: number};
+
+function NumberWorkspace({view, ...host}: NativePanelProps & {view:"numbers"|"addresses"|"bundles"}) {
+  const [accounts, setAccounts] = useState<NumberAccount[]>([]);
+  const [chosen, choose] = useState<number>();
+  const [error, setError] = useState("");
+  const [attempt, retry] = useState(0);
+  useEffect(() => {
+    let current = true;
+    const query = host.projectId ? `?project_id=${encodeURIComponent(host.projectId)}` : "";
+    setError("");
+    void postJSON<{accounts:NumberAccount[]}>(`${API}/numbers/accounts${query}`, {}).then(data => {
+      if (!current) return;
+      if (!data.accounts?.length) throw new Error("No carrier accounts available");
+      setAccounts(data.accounts);
+    }).catch(e => { if (current) setError(e.message || "Could not load carrier accounts"); });
+    return () => { current = false; };
+  }, [host.projectId, attempt]);
+  const message = error
+    ? <div className="p-4 text-sm" role="alert">{error} <button className="underline" onClick={()=>retry(n=>n+1)}>Retry</button></div>
+    : !accounts.length ? <p className="p-4 text-sm">Loading carrier accounts…</p> : null;
+  const connection = chosen ?? (accounts.find(a => a.is_default) ?? accounts[0])?.carrier_connection_id ?? 0;
+  const choice = {accounts, connection, choose};
+  // Keep the connected-number and transport controls independent of account discovery.
+  if (view === "numbers") return <>
+    {message}
+    <div className="min-h-0 flex-1"><NumbersView {...host} {...choice}/></div>
+  </>;
+  if (message) return message;
+  const Resource = view === "addresses" ? AddressesView : BundlesView;
+  return <>
+    {accounts.length > 1 && <div className="shrink-0 border-b border-border px-4 py-2"><AccountSelector {...choice}/></div>}
+    <div className="min-h-0 flex-1"><Resource key={connection} {...host} connection={connection}/></div>
+  </>;
+}
+
+function NumbersView({ projectId, connection, accounts, choose }: NativePanelProps & AccountChoice) {
+  const [features, setFeatures] = useState("voice");
+  const request = useRef(0);
  const [sipSettings,setSipSettings]=useState<{route:string;label:string}|null>(null);
   const connectedRequestRef = useRef(0);
   const [connectedNumbers, setConnectedNumbers] = useState<ConnectedNumber[]>([]);
@@ -2275,7 +2340,12 @@ function NumbersView({ projectId }: NativePanelProps) {
     }
   }, [endpoint]);
 
-  useEffect(() => {
+  useEffect(() => { void loadConnected(); }, [loadConnected]);
+
+  const resetSearch = () => {
+    request.current++;
+    setLoading(false);
+    setResourcesLoading(false);
     setOffers([]);
     setProvider("");
     setSupportedTypes([]);
@@ -2286,8 +2356,7 @@ function NumbersView({ projectId }: NativePanelProps) {
     setAddresses([]);
     setBundles([]);
     setPurchaseResult("");
-    void loadConnected();
-  }, [loadConnected]);
+  };
 
   const search = async () => {
     const values = countries
@@ -2298,15 +2367,17 @@ function NumbersView({ projectId }: NativePanelProps) {
       setStatus("Enter at least one country code");
       return;
     }
+    resetSearch();
+    const id = request.current;
     setLoading(true);
-    setSelected(null);
-    setAddressSid("");
-    setBundleSid("");
-    setPurchaseResult("");
     try {
       const data = await postJSON<NumberSearchResponse>(endpoint("/numbers/search"), {
-        countries: values, number_type: numberType, features: ["voice"], limit: 10,
+        countries: values, number_type: numberType, features: features.split(","), limit: 10, carrier_connection_id: connection,
       });
+      if (id !== request.current) return;
+      if (data.carrier_connection_id !== connection || data.offers?.some(o => o.carrier_connection_id !== connection)) {
+        throw new Error("Carrier account changed. Please search again.");
+      }
       setProvider(data.provider || "");
       setSupportedTypes(data.supported_number_types ?? []);
       setOffers(data.offers ?? []);
@@ -2314,15 +2385,18 @@ function NumbersView({ projectId }: NativePanelProps) {
         ? `${data.offer_count ?? data.offers?.length ?? 0} offers`
         : data.reason || "Number search is not supported by this carrier");
     } catch (e) {
+      if (id !== request.current) return;
       setOffers([]);
       setStatus((e as Error).message || "Search failed");
     } finally {
-      setLoading(false);
+      if (id === request.current) setLoading(false);
     }
   };
 
   const review = async (offer: NumberOffer) => {
+    const id = ++request.current;
     setSelected(offer);
+    setPurchaseResult("");
     setAddressSid("");
     setBundleSid(offer.recommended_compliance_id ?? "");
     setAddresses([]);
@@ -2331,20 +2405,23 @@ function NumbersView({ projectId }: NativePanelProps) {
     setResourcesLoading(true);
     try {
       const [addressData, profileData] = await Promise.all([
-        postJSON<{ addresses?: ProviderAddress[] }>(endpoint("/numbers/addresses/list"), { limit: 200 }),
+        postJSON<{ addresses?: ProviderAddress[] }>(endpoint("/numbers/addresses/list"), { limit: 200, carrier_connection_id: offer.carrier_connection_id }),
         postJSON<{ profiles?: RegulatoryBundle[]; bundles?: RegulatoryBundle[] }>(endpoint("/numbers/regulatory/bundles/list"), {
+          carrier_connection_id: offer.carrier_connection_id,
           country: offer.country,
           number_type: offer.number_type,
           status: offer.provider === "twilio" ? "twilio-approved" : "approved",
           limit: 200,
         }),
       ]);
+      if (id !== request.current) return;
       setAddresses(addressData.addresses ?? []);
       setBundles(profileData.profiles ?? profileData.bundles ?? []);
     } catch (e) {
+      if (id !== request.current) return;
       setPurchaseResult((e as Error).message || "Could not load provider compliance resources");
     } finally {
-      setResourcesLoading(false);
+      if (id === request.current) setResourcesLoading(false);
     }
   };
 
@@ -2352,12 +2429,16 @@ function NumbersView({ projectId }: NativePanelProps) {
     if (!selected?.confirmation_token) return;
     setPurchasing(true);
     try {
-      const data = await postJSON<Record<string, string>>(endpoint("/numbers/purchase"), {
+      const data = await postJSON<{phone_number?:string; provider?:string; order_pending?:boolean}>(endpoint("/numbers/purchase"), {
         confirmation_token: selected.confirmation_token,
         ...(addressSid.trim() ? { address_id: addressSid.trim() } : {}),
         ...(bundleSid.trim() ? { compliance_id: bundleSid.trim() } : {}),
       });
-      setPurchaseResult(`${data.phone_number || selected.phone_number || selected.friendly_name || "DIDWW number"} purchased through ${data.provider || selected.provider}`);
+      if (data.order_pending) {
+        setPurchaseResult("Order pending. Check this order again using the same quote.");
+        return;
+      }
+      setPurchaseResult(`${data.phone_number || selected.phone_number || selected.friendly_name || "DIDWW number"} purchased through ${data.provider || selected.provider} #${selected.carrier_connection_id}`);
       setSelected(null);
       setStatus("Purchase completed");
       await loadConnected();
@@ -2548,7 +2629,7 @@ function NumbersView({ projectId }: NativePanelProps) {
             </div>
           ) : connectedNumbers.length === 0 ? (
             <div className="flex items-center justify-center px-6 text-center text-sm text-text-muted" style={{ minHeight: "10rem" }}>
-              No phone numbers found in the bound carrier account.
+              No phone numbers found on connected accounts.
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -2739,6 +2820,17 @@ function NumbersView({ projectId }: NativePanelProps) {
           <header className="border-b border-border px-4 py-3">
             <h2 className="mb-3 text-sm font-semibold">Find a number</h2>
             <div className="flex flex-wrap items-end gap-3">
+              <AccountSelector connection={connection} accounts={accounts} disabled={purchasing}
+                choose={next => { resetSearch(); choose(next); }}/>
+              <label>
+                <span className="block text-xs text-text-muted mb-1">Features</span>
+                <select value={features} disabled={purchasing} onChange={event => { resetSearch(); setFeatures(event.target.value); }}
+                  className="h-9 rounded border border-border bg-bg px-2 text-sm">
+                  <option value="voice">Voice</option>
+                  <option value="voice,sms">Voice + SMS</option>
+                  <option value="sms">SMS</option>
+                </select>
+              </label>
               <label className="flex-1" style={{ minWidth: "12rem", maxWidth: "28rem" }}>
                 <span className="block text-xs text-text-muted mb-1">Countries</span>
                 <input
@@ -2765,13 +2857,13 @@ function NumbersView({ projectId }: NativePanelProps) {
               <button
                 type="button"
                 onClick={search}
-                disabled={loading}
+                disabled={!connection || loading || purchasing}
                 className="h-9 px-4 rounded bg-accent text-bg text-sm font-medium disabled:opacity-50"
               >
                 {loading ? "Searching..." : "Search"}
               </button>
               <div className="text-right text-xs text-text-muted" style={{ minWidth: "10rem" }}>
-                <div>{provider ? `Carrier: ${provider}` : ""}</div>
+                <div>{provider ? `Carrier: ${provider} · #${connection}` : ""}</div>
                 <div className="truncate">{status}</div>
               </div>
             </div>
@@ -2787,7 +2879,7 @@ function NumbersView({ projectId }: NativePanelProps) {
           ) : null}
           {offers.length === 0 ? (
             <div className="flex items-center justify-center px-6 text-center text-sm text-text-muted" style={{ minHeight: "14rem" }}>
-              {status || "Search the bound carrier's live number inventory."}
+              {status || "Search the selected account’s live number inventory."}
             </div>
           ) : (
             <div className="overflow-x-auto">
@@ -2826,7 +2918,7 @@ function NumbersView({ projectId }: NativePanelProps) {
                     <button
                       type="button"
                       onClick={() => review(offer)}
-                      disabled={!offer.purchase_ready}
+                      disabled={!offer.purchase_ready || purchasing}
                       title={offer.purchase_blocker || "Review purchase"}
                       className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-muted disabled:opacity-40"
                     >
@@ -2843,7 +2935,7 @@ function NumbersView({ projectId }: NativePanelProps) {
       {selected ? (
         <section className="shrink-0 border-t border-border bg-bg-muted/40 px-4 py-3 flex flex-wrap items-center gap-4">
           <div className="min-w-0 flex-1">
-            <div className="text-sm font-semibold">Confirm purchase of {selected.phone_number || selected.friendly_name || "DIDWW number"}</div>
+            <div className="text-sm font-semibold">Confirm purchase of {selected.phone_number || selected.friendly_name || "DIDWW number"} · {selected.provider} #{selected.carrier_connection_id}</div>
             <div className="mt-1 text-xs text-text-muted">
               {money(selected.monthly_price, selected.currency, "/month")}
               {selected.upfront_price ? ` + ${money(selected.upfront_price, selected.currency)} setup` : ""}
@@ -2891,7 +2983,7 @@ function NumbersView({ projectId }: NativePanelProps) {
           </div>
           <button
             type="button"
-            onClick={() => setSelected(null)}
+            onClick={() => { request.current++; setResourcesLoading(false); setSelected(null); }}
             disabled={purchasing}
             className="h-9 px-4 rounded border border-border text-sm disabled:opacity-50"
           >
@@ -2900,7 +2992,7 @@ function NumbersView({ projectId }: NativePanelProps) {
           <button
             type="button"
             onClick={purchase}
-            disabled={purchasing || Boolean(
+            disabled={purchasing || resourcesLoading || Boolean(
               selected.provider === "twilio" &&
               ((selected.address_requirement && selected.address_requirement !== "none" && !/^AD[0-9a-fA-F]{32}$/.test(addressSid.trim())) ||
               (bundleSid.trim() && !/^BU[0-9a-fA-F]{32}$/.test(bundleSid.trim()))) ||
@@ -2918,7 +3010,13 @@ function NumbersView({ projectId }: NativePanelProps) {
   );
 }
 
-function AddressesView({ projectId }: NativePanelProps) {
+function useAccountRequest(connection: number) {
+  return useCallback(<T,>(url: string, body: Record<string, unknown>) =>
+    postJSON<T>(url, {...body, carrier_connection_id: connection}), [connection]);
+}
+
+function AddressesView({ projectId, connection }: ResourceProps) {
+  const postAccount = useAccountRequest(connection);
   const layout = usePanelWidth();
   const [addresses, setAddresses] = useState<ProviderAddress[]>([]);
   const [status, setStatus] = useState("");
@@ -2933,20 +3031,20 @@ function AddressesView({ projectId }: NativePanelProps) {
   }, [projectId]);
   const load = useCallback(async () => {
     try {
-      const data = await postJSON<{ addresses?: ProviderAddress[] }>(endpoint("/numbers/addresses/list"), { limit: 500 });
+      const data = await postAccount<{ addresses?: ProviderAddress[] }>(endpoint("/numbers/addresses/list"), { limit: 500 });
       setAddresses(data.addresses ?? []);
       setStatus(`${data.addresses?.length ?? 0} addresses`);
     } catch (e) {
       setStatus((e as Error).message || "Could not load addresses");
     }
-  }, [endpoint]);
+  }, [endpoint, postAccount]);
   useEffect(() => { void load(); }, [load]);
 
   const create = async (event: React.FormEvent) => {
     event.preventDefault();
     setSaving(true);
     try {
-      await postJSON(endpoint("/numbers/addresses/create"), { ...form, auto_correct: true });
+      await postAccount(endpoint("/numbers/addresses/create"), { ...form, auto_correct: true });
       setForm({ ...form, customer_name: "", friendly_name: "", street: "", street_secondary: "", city: "", region: "", postal_code: "", identity_id: "" });
       setStatus("Address created");
       await load();
@@ -3016,7 +3114,8 @@ interface BundleDetails {
   items?: Array<Record<string, unknown>>;
 }
 
-function BundlesView({ projectId }: NativePanelProps) {
+function BundlesView({ projectId, connection }: ResourceProps) {
+  const postAccount = useAccountRequest(connection);
   const layout = usePanelWidth();
   const [bundles, setBundles] = useState<RegulatoryBundle[]>([]);
   const [provider, setProvider] = useState("");
@@ -3039,7 +3138,7 @@ function BundlesView({ projectId }: NativePanelProps) {
   }, [projectId]);
   const load = useCallback(async () => {
     try {
-      const data = await postJSON<{ provider?: string; profiles?: RegulatoryBundle[]; bundles?: RegulatoryBundle[] }>(endpoint("/numbers/regulatory/bundles/list"), { limit: 500 });
+      const data = await postAccount<{ provider?: string; profiles?: RegulatoryBundle[]; bundles?: RegulatoryBundle[] }>(endpoint("/numbers/regulatory/bundles/list"), { limit: 500 });
       const profiles = data.profiles ?? data.bundles ?? [];
       setProvider(data.provider ?? "");
       setBundles(profiles);
@@ -3047,13 +3146,13 @@ function BundlesView({ projectId }: NativePanelProps) {
     } catch (e) {
       setStatus((e as Error).message || "Could not load bundles");
     }
-  }, [endpoint]);
+  }, [endpoint, postAccount]);
   useEffect(() => { void load(); }, [load]);
 
   const inspect = async (bundleSid: string, resourceKind: RegulatoryBundle["resource_kind"] = "verification", preserveResult = false) => {
     setBusy(true);
     try {
-      const data = await postJSON<BundleDetails>(endpoint("/numbers/regulatory/bundles/get"), { compliance_id: bundleSid, ...(resourceKind ? { resource_kind: resourceKind } : {}) });
+      const data = await postAccount<BundleDetails>(endpoint("/numbers/regulatory/bundles/get"), { compliance_id: bundleSid, ...(resourceKind ? { resource_kind: resourceKind } : {}) });
       setSelected(data);
       if (!preserveResult) setResult(null);
     } catch (e) {
@@ -3065,7 +3164,7 @@ function BundlesView({ projectId }: NativePanelProps) {
   const discover = async () => {
     setBusy(true);
     try {
-      const data = await postJSON(endpoint("/numbers/regulatory/requirements"), bundleForm);
+      const data = await postAccount(endpoint("/numbers/regulatory/requirements"), bundleForm);
       setRequirements(data);
       setStatus("Requirements loaded");
     } catch (e) {
@@ -3081,7 +3180,7 @@ function BundlesView({ projectId }: NativePanelProps) {
       const didww = provider === "didww";
       let data: { bundle?: RegulatoryBundle };
       if (didww) {
-        await postJSON<{ profile?: RegulatoryBundle; identity?: Record<string, unknown> }>(endpoint("/numbers/identities/create"), {
+        await postAccount<{ profile?: RegulatoryBundle; identity?: Record<string, unknown> }>(endpoint("/numbers/identities/create"), {
           identity_type: bundleForm.end_user_type === "business" ? "business" : "personal",
           country: bundleForm.country,
           company_name: bundleForm.friendly_name,
@@ -3091,7 +3190,7 @@ function BundlesView({ projectId }: NativePanelProps) {
         });
         data = {};
       } else {
-        data = await postJSON<{ bundle?: RegulatoryBundle }>(endpoint("/numbers/regulatory/bundles/create"), bundleForm);
+        data = await postAccount<{ bundle?: RegulatoryBundle }>(endpoint("/numbers/regulatory/bundles/create"), bundleForm);
       }
       setStatus(didww ? "DIDWW identity created; add the required proofs and regulatory address" : "Compliance profile created");
       await load();
@@ -3124,7 +3223,7 @@ function BundlesView({ projectId }: NativePanelProps) {
         body.file = await readAsDataURL(itemFile);
         body.file_name = itemFile.name;
       }
-      const data = await postJSON(endpoint("/numbers/regulatory/bundles/items/create"), body);
+      const data = await postAccount(endpoint("/numbers/regulatory/bundles/items/create"), body);
       setResult(data);
       setStatus("Compliance requirement assigned");
       setItemFile(null);
@@ -3145,7 +3244,7 @@ function BundlesView({ projectId }: NativePanelProps) {
     if (itemFile && itemFile.size > 5 * 1024 * 1024) { setStatus("Document must be at most 5 MB"); return; }
     setBusy(true);
     try {
-      const data = await postJSON(endpoint("/numbers/regulatory/bundles/items/create"), {
+      const data = await postAccount(endpoint("/numbers/regulatory/bundles/items/create"), {
         kind: "document", [proofForm.entity === "identity" ? "identity_id" : "address_id"]: entityID,
         proof_type_id: proofForm.proof_type_id.trim(),
         ...(itemFile ? { file: await readAsDataURL(itemFile), file_name: itemFile.name } : { file_ids: proofForm.file_ids.split(/[\s,]+/).filter(Boolean) }),
@@ -3166,7 +3265,7 @@ function BundlesView({ projectId }: NativePanelProps) {
     }
     setBusy(true);
     try {
-      await postJSON(endpoint("/numbers/regulatory/bundles/items/create"), {
+      await postAccount(endpoint("/numbers/regulatory/bundles/items/create"), {
         address_id: verificationForm.address_id.trim(),
         did_ids: didIDs,
         service_description: verificationForm.service_description.trim() || "French voice number",
@@ -3185,7 +3284,7 @@ function BundlesView({ projectId }: NativePanelProps) {
     if (!bundleSid || selected?.bundle?.resource_kind === "identity") return;
     setBusy(true);
     try {
-      const data = await postJSON(endpoint(`/numbers/regulatory/bundles/${action}`), { compliance_id: bundleSid });
+      const data = await postAccount(endpoint(`/numbers/regulatory/bundles/${action}`), { compliance_id: bundleSid });
       setResult(data);
       setStatus(action === "submit" ? "Submission processed" : "Evaluation complete");
       await inspect(bundleSid, selected?.bundle?.resource_kind, true);
@@ -3969,9 +4068,8 @@ export default function CallsPanel(props: NativePanelProps) {
         {view === "statistics" ? <CallStatistics key={`${props.projectId}:${props.installId}`} {...props}/> : null}
         {view === "audio-health" ? <AudioHealthView key={`${props.projectId}:${props.installId}`} {...props} /> : null}
         {view === "routing" ? <RoutingView {...props} onOpenNumbers={() => setView("numbers")} /> : null}
-        {view === "numbers" ? <NumbersView key={props.projectId} {...props} /> : null}
-        {view === "addresses" ? <AddressesView {...props} /> : null}
-        {view === "bundles" ? <BundlesView {...props} /> : null}
+        {view === "numbers" || view === "addresses" || view === "bundles"
+          ? <NumberWorkspace key={`${props.projectId}:${props.installId}`} {...props} view={view}/> : null}
       </div>
     </div>
   );
