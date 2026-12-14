@@ -172,6 +172,12 @@ func TestSIPRouteAccountScopeAndOutboundApplication(t *testing.T) {
 	}
 	state, _ := json.Marshal(directSIPProviderConfig{Provider: "telnyx", PreviousConnectionID: "program"})
 	r := &routeRow{InboundTransport: inboundTransportSIPDirect, TransportConfig: string(state), PreviousVoiceURL: `{"application_id":"old"}`}
+	// Match the application used by working forwards when the restored
+	// connection and the saved Call Control application disagree.
+	if got := telnyxRouteApplicationID(r, "fallback"); got != "old" {
+		t.Fatalf("saved application=%s", got)
+	}
+	r.PreviousVoiceURL = ""
 	if got := telnyxRouteApplicationID(r, "fallback"); got != "program" {
 		t.Fatalf("outbound app=%s", got)
 	}

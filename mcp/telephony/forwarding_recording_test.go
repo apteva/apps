@@ -47,6 +47,12 @@ func TestForwardedDirectSIPCallIsRecorded(t *testing.T) {
 		row, _ := db.findCall(parent.ID)
 		return row != nil && row.Status == "answered" && row.PeerKind == peerKindExternal
 	})
+	// CRM consumers track the incoming call, not the outgoing leg.
+	var answers int
+	if err := db.db.QueryRow(`SELECT count(*) FROM call_events WHERE call_id=? AND topic='call.answered'
+		AND json_extract(payload_json,'$.call_id')=? AND json_extract(payload_json,'$.status')='answered'`, parent.ID, parent.ID).Scan(&answers); err != nil || answers != 1 {
+		t.Fatalf("incoming answer events = %d, err = %v", answers, err)
+	}
 	if _, err := db.db.Exec(`UPDATE calls SET ingress_path=? WHERE id=?`, inboundTransportSIPDirect, parent.ID); err != nil {
 		t.Fatal(err)
 	}

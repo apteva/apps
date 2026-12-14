@@ -668,7 +668,7 @@ func (a *App) validateForwardForRoute(project string, dest *routingDestinationRo
 	}
 	if route.CarrierSlug == "telnyx" {
 		if _, err := telnyxForwardConnection(route); err != nil {
-			errs = append(errs, fmt.Sprintf("%s cannot call outside numbers yet: the line needs a Telnyx programmable voice application for outgoing calls", route.PhoneNumber))
+			errs = append(errs, fmt.Sprintf("%s cannot call outside numbers yet: %s", route.PhoneNumber, err))
 		}
 	}
 	settings, _, err := readForwardSettings(dest.ConfigJSON)

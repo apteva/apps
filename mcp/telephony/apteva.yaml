@@ -164,6 +164,7 @@ provides:
     - { name: telephony_call_events_list, description: "List durable lifecycle events for one call." }
     - { name: telephony_recording_settings_get, description: "Get the project's recording and durable-storage policy." }
     - { name: telephony_recording_settings_set, description: "Set recording policy for future calls. Args: default_mode?, channels?, storage_mode?, storage_format?, retention_days?, max_file_bytes?." }
+    - { name: telephony_routes_external_forwarding, description: "Inspect or provision outbound-only forwarding on a Telnyx SIP route. Platform only. Args: route_id, apply?, profile_id?." }
     - { name: telephony_outbound_transport, description: "Read or configure outbound account/number transport for new calls, including automatic SIP setup. Platform principal only; SIP credentials are write-only." }
     - { name: telephony_forwarding_rules_get, description: "Read the project's rules for forwarding calls to outside numbers: allowed countries and premium-rate blocking." }
     - { name: telephony_forwarding_rules_set, description: "Set the project's rules for forwarding calls to outside numbers. Args: allowed_country_codes? (calling codes such as [\"33\",\"32\"]; empty = the countries of the project's own numbers; [\"*\"] = any country), block_premium? (boolean)." }

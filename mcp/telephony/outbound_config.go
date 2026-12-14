@@ -71,7 +71,7 @@ func (a *App) telnyxOutboundReadinessWithLoader(ctx *sdk.AppCtx, connectionID in
 	}
 	if !validProviderResourceID(view.ApplicationID) {
 		view.Status = outboundSetupRequired
-		view.Message = "The selected number has no Call Control application for outbound calls. Configure carrier routing, then refresh."
+		view.Message = "The selected number has no Call Control application for outbound calls. For a Telnyx SIP line, open Numbers and choose Configure external forwarding."
 		return view, nil
 	}
 
@@ -127,7 +127,7 @@ func (a *App) telnyxOutboundReadinessWithLoader(ctx *sdk.AppCtx, connectionID in
 func telnyxApplicationReadError(id string, err error) error {
 	switch carrierErrorStatus(err) {
 	case 404:
-		return &carrierMessageError{message: fmt.Sprintf("Telnyx Call Control application %s no longer exists. Apply carrier routing to this number again.", id), err: err}
+		return &carrierMessageError{message: fmt.Sprintf("Telnyx Call Control application %s no longer exists. For a SIP line, open Numbers and choose Configure external forwarding. For other lines, reapply carrier routing.", id), err: err}
 	case 429:
 		return &carrierMessageError{message: "Telnyx rate-limited the Call Control application check, so outbound calling is not verified yet. Refresh in a moment.", err: err}
 	}
@@ -271,15 +271,35 @@ func (a *App) ensureOutboundReady(ctx *sdk.AppCtx, provider string, connectionID
 
 func telnyxRouteApplicationID(route *routeRow, fallback string) string {
 	if route != nil {
-		if route.InboundTransport == inboundTransportSIPDirect {
-			var sipConfig directSIPProviderConfig
-			if json.Unmarshal([]byte(route.TransportConfig), &sipConfig) == nil && validProviderResourceID(sipConfig.PreviousConnectionID) {
-				return sipConfig.PreviousConnectionID
-			}
+		var saved telnyxRouteConfig
+		if json.Unmarshal([]byte(route.PreviousVoiceURL), &saved) != nil {
+			saved = telnyxRouteConfig{}
 		}
-		var config telnyxRouteConfig
-		if json.Unmarshal([]byte(route.PreviousVoiceURL), &config) == nil && validProviderResourceID(config.ApplicationID) {
-			return config.ApplicationID
+		if route.InboundTransport == inboundTransportSIPDirect {
+			// Preserve the application used by existing forwards. A previous
+			// connection may be a trunk, and the live assignment always is.
+			var sip directSIPProviderConfig
+			if json.Unmarshal([]byte(route.TransportConfig), &sip) != nil {
+				sip = directSIPProviderConfig{}
+			}
+			usable := func(id string) bool {
+				return validProviderResourceID(id) && strings.TrimSpace(id) != strings.TrimSpace(sip.FQDNConnectionID)
+			}
+			if id := route.OutboundApplicationID; id != "" {
+				if usable(id) {
+					return strings.TrimSpace(id)
+				}
+				return ""
+			}
+			for _, id := range []string{saved.ApplicationID, sip.PreviousConnectionID} {
+				if usable(id) {
+					return strings.TrimSpace(id)
+				}
+			}
+			return ""
+		}
+		if validProviderResourceID(saved.ApplicationID) {
+			return saved.ApplicationID
 		}
 	}
 	if validProviderResourceID(fallback) {

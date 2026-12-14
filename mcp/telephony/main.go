@@ -211,6 +211,7 @@ provides:
     - { name: telephony_call_events_list, description: "List durable lifecycle events for one call." }
     - { name: telephony_recording_settings_get, description: "Get the project's recording and durable-storage policy." }
     - { name: telephony_recording_settings_set, description: "Set recording policy for future calls. Args: default_mode?, channels?, storage_mode?, storage_format?, retention_days?, max_file_bytes?." }
+    - { name: telephony_routes_external_forwarding, description: "Inspect or provision outbound-only forwarding on a Telnyx SIP route. Platform only. Args: route_id, apply?, profile_id?." }
     - { name: telephony_outbound_transport, description: "Read or configure outbound account/number transport for new calls, including automatic SIP setup. Platform principal only; SIP credentials are write-only." }
     - { name: telephony_forwarding_rules_get, description: "Read the project's rules for forwarding calls to outside numbers: allowed countries and premium-rate blocking." }
     - { name: telephony_forwarding_rules_set, description: "Set the project's rules for forwarding calls to outside numbers. Args: allowed_country_codes? (calling codes such as [\"33\",\"32\"]; empty = the countries of the project's own numbers; [\"*\"] = any country), block_premium? (boolean)." }
@@ -1228,6 +1229,12 @@ func (a *App) MCPTools() []sdk.Tool {
 				"max_file_bytes": map[string]any{"type": "integer", "minimum": 1 << 20, "maximum": maxRecordingFileBytes, "description": "Import and playback file-size ceiling, default 1 GiB. Does not stop or truncate recording capture."},
 			}, nil),
 			HandlerCtx: a.toolRecordingSettingsSet,
+		},
+		{
+			Name:        "telephony_routes_external_forwarding",
+			Description: "Check external forwarding for an existing Telnyx SIP route. Set apply=true to provision an outbound Call Control application without changing incoming routing. Select an enabled profile_id if several are available. Platform only.",
+			InputSchema: schemaObject(map[string]any{"route_id": map[string]any{"type": "string"}, "profile_id": map[string]any{"type": "string"}, "apply": map[string]any{"type": "boolean", "default": false}}, []string{"route_id"}),
+			HandlerCtx:  a.toolExternalForwarding,
 		},
 		{
 			Name:        "telephony_outbound_transport",
@@ -3688,6 +3695,16 @@ func (a *App) handleTelnyxInbound(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid Telnyx webhook", http.StatusBadRequest)
 		return
 	}
+	// Outbound legs supply a per-call status URL. Signed application-level
+	// events must never be treated as new inbound calls on this SIP line.
+	if r.URL.Query().Get("outbound_only") == "1" {
+		if route.OutboundApplicationID == "" || event.Data.Payload.ConnectionID != route.OutboundApplicationID {
+			http.Error(w, "outbound application does not match route", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	var config telnyxRouteConfig
 	if json.Unmarshal([]byte(route.PreviousVoiceURL), &config) != nil || config.ApplicationID == "" ||
 		(event.Data.Payload.ConnectionID != "" && event.Data.Payload.ConnectionID != config.ApplicationID) ||
@@ -4448,6 +4465,7 @@ func routePublic(a *App, r routeRow) map[string]any {
 		"flow_id":                   r.FlowID,
 		"published_flow_version_id": r.PublishedFlowVersionID,
 		"routing_variables":         routingVariablesPublic(r.RoutingVariablesJSON),
+		"outbound_application_id":   r.OutboundApplicationID,
 		"inbound_sip_auth":          directSIPRouteAuthStatus(r),
 		"created_at":                r.CreatedAt,
 		"updated_at":                r.UpdatedAt,
@@ -4968,6 +4986,7 @@ type routeRow struct {
 	FlowID                 string
 	PublishedFlowVersionID string
 	RoutingVariablesJSON   string
+	OutboundApplicationID  string
 	RoutingTerminalType    string
 	RoutingNodeID          string
 	RoutingPrompt          string
@@ -5557,14 +5576,14 @@ func (c *callsDB) insertRoute(r routeRow) error {
 	         agent_id, enabled, hold_prompt, timeout_sec, answer_mode, auto_directive, auto_voice,
 	         auto_greeting, secret, previous_voice_url, previous_status_callback, created_at, updated_at,
 	         recording_mode, inbound_transport, transport_config, flow_id, published_flow_version_id,
-	         routing_variables_json)
-	        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	         routing_variables_json, outbound_application_id)
+	        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.ID, r.ProjectID, r.CarrierSlug, r.CarrierConnectionID, r.PhoneNumber, r.PhoneNumberSID,
 		r.AgentID, enabled, r.HoldPrompt, r.TimeoutSec, firstNonEmpty(r.AnswerMode, answerModeAgent),
 		r.AutoDirective, r.AutoVoice, r.AutoGreeting, r.Secret, r.PreviousVoiceURL, r.PreviousStatusCallback,
 		r.CreatedAt, r.UpdatedAt, firstNonEmpty(r.RecordingMode, recordingModeInherit),
 		firstNonEmpty(r.InboundTransport, inboundTransportProgrammable), r.TransportConfig,
-		r.FlowID, r.PublishedFlowVersionID, firstNonEmpty(r.RoutingVariablesJSON, "{}"),
+		r.FlowID, r.PublishedFlowVersionID, firstNonEmpty(r.RoutingVariablesJSON, "{}"), r.OutboundApplicationID,
 	)
 	return err
 }
@@ -5577,7 +5596,7 @@ func (c *callsDB) findRoute(id string) (*routeRow, error) {
 	        COALESCE(previous_voice_url,''), COALESCE(previous_status_callback,''), created_at, updated_at,
 	        COALESCE(recording_mode,'inherit'), COALESCE(inbound_transport,'programmable_websocket'),
 	        COALESCE(transport_config,''), COALESCE(flow_id,''), COALESCE(published_flow_version_id,''),
-	        COALESCE(routing_variables_json,'{}')
+	        COALESCE(routing_variables_json,'{}'),outbound_application_id
 	        FROM inbound_routes WHERE id = ?`, id)
 	var r routeRow
 	var enabled int
@@ -5586,7 +5605,7 @@ func (c *callsDB) findRoute(id string) (*routeRow, error) {
 		&r.AnswerMode, &r.AutoDirective, &r.AutoVoice, &r.AutoGreeting, &r.Secret,
 		&r.PreviousVoiceURL, &r.PreviousStatusCallback, &r.CreatedAt, &r.UpdatedAt, &r.RecordingMode,
 		&r.InboundTransport, &r.TransportConfig, &r.FlowID, &r.PublishedFlowVersionID,
-		&r.RoutingVariablesJSON); err != nil {
+		&r.RoutingVariablesJSON, &r.OutboundApplicationID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -5628,7 +5647,7 @@ func (c *callsDB) queryRoutes(where string, args ...any) ([]routeRow, error) {
 	        COALESCE(previous_voice_url,''), COALESCE(previous_status_callback,''), created_at, updated_at,
 	        COALESCE(recording_mode,'inherit'), COALESCE(inbound_transport,'programmable_websocket'),
 	        COALESCE(transport_config,''), COALESCE(flow_id,''), COALESCE(published_flow_version_id,''),
-	        COALESCE(routing_variables_json,'{}')
+	        COALESCE(routing_variables_json,'{}'),outbound_application_id
 	        FROM inbound_routes WHERE `+where+` ORDER BY created_at DESC`, args...)
 	if err != nil {
 		return nil, err
@@ -5643,7 +5662,7 @@ func (c *callsDB) queryRoutes(where string, args ...any) ([]routeRow, error) {
 			&r.AnswerMode, &r.AutoDirective, &r.AutoVoice, &r.AutoGreeting, &r.Secret,
 			&r.PreviousVoiceURL, &r.PreviousStatusCallback, &r.CreatedAt, &r.UpdatedAt, &r.RecordingMode,
 			&r.InboundTransport, &r.TransportConfig, &r.FlowID, &r.PublishedFlowVersionID,
-			&r.RoutingVariablesJSON); err != nil {
+			&r.RoutingVariablesJSON, &r.OutboundApplicationID); err != nil {
 			return nil, err
 		}
 		r.Enabled = enabled != 0

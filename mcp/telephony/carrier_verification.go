@@ -337,7 +337,11 @@ func (a *App) cachedConnectedNumbers(ctx *sdk.AppCtx, project string, p *numberP
 		}
 		key := programmableVerificationKey(p.Slug, "")
 		if p.Slug == "telnyx" {
-			key = programmableVerificationKey(p.Slug, firstNonEmpty(p.Fields["connection_id"], telnyxRouteApplicationID(route, n.ConnectionID)))
+			application := telnyxRouteApplicationID(route, n.ConnectionID)
+			if route == nil || route.InboundTransport != inboundTransportSIPDirect || application == "" {
+				application = firstNonEmpty(p.Fields["connection_id"], application)
+			}
+			key = programmableVerificationKey(p.Slug, application)
 		}
 		if v.Transport == inboundTransportSIPDirect && v.Config != nil {
 			key = sipVerificationKey(*v.Config)
@@ -352,6 +356,9 @@ func (a *App) cachedConnectedNumbers(ctx *sdk.AppCtx, project string, p *numberP
 				view.RouteStatus = "enabled"
 			}
 			view.Route = &connectedRouteView{ID: route.ID, Enabled: route.Enabled, AgentID: route.AgentID, Transport: route.InboundTransport, AnswerMode: route.AnswerMode, RecordingMode: route.RecordingMode}
+			if p.Slug == "telnyx" && route.InboundTransport == inboundTransportSIPDirect {
+				view.Route.ExternalForwardingApplication = telnyxRouteApplicationID(route, "")
+			}
 		}
 		if readyErr == nil {
 			view.Outbound = ready
