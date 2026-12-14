@@ -159,6 +159,11 @@ func dbCreateWorkflow(db *sql.DB, pid string, w *Workflow) (*Workflow, error) {
 	return dbGetWorkflow(db, pid, id, "")
 }
 
+var (
+	errVersionConflict = errors.New("workflow has changed, compare the latest version before saving")
+	errActiveRuns      = errors.New("workflow has active runs, wait for them to finish before deleting")
+)
+
 // dbUpdateWorkflow merges patch fields. Source-affecting changes
 // bump version and set source_hash; non-source changes keep version.
 func dbUpdateWorkflow(db *sql.DB, pid string, id int64, patch map[string]any, newSourceHash string) (*Workflow, error) {
@@ -178,6 +183,13 @@ func dbUpdateWorkflowResolved(db *sql.DB, pid string, id int64, patch map[string
 		return nil, errors.New("workflow not found")
 	}
 
+	expected, err := optIntArg(patch, "expected_version")
+	if err != nil {
+		return nil, err
+	}
+	if expected != nil && *expected != cur.Version {
+		return nil, errVersionConflict
+	}
 	sets := []string{}
 	args := []any{}
 
@@ -234,18 +246,33 @@ func dbUpdateWorkflowResolved(db *sql.DB, pid string, id int64, patch map[string
 		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(q, args...); err != nil {
+	if expected != nil {
+		q += " AND version = ?"
+		args = append(args, *expected)
+	}
+	res, err := tx.Exec(q, args...)
+	if err != nil {
 		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, errVersionConflict
 	}
 	if newSourceHash != "" {
 		if err := txSnapshotVersion(tx, pid, id, resolved); err != nil {
 			return nil, err
 		}
 	}
+	// Return the revision actually written, even if another editor saves immediately.
+	updated, err := scanWorkflow(tx.QueryRow(`SELECT `+wfColumns+` FROM workflows WHERE id=? AND project_id=?`, id, pid))
+	if err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return dbGetWorkflow(db, pid, id, "")
+	return updated, nil
 }
 
 const wfColumns = `id, project_id, name, version, source_kind,
@@ -349,6 +376,13 @@ func dbDeleteWorkflow(db *sql.DB, pid string, id int64) error {
 	if exists == 0 {
 		return nil
 	}
+	var active bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE workflow_id=? AND status IN ('pending','running','cancelling'))`, id).Scan(&active); err != nil {
+		return err
+	}
+	if active {
+		return errActiveRuns
+	}
 	for _, q := range []string{
 		`DELETE FROM workflow_stages WHERE workflow_id = ?`,
 		`DELETE FROM workflow_versions WHERE workflow_id = ?`,
@@ -400,15 +434,20 @@ func dbInsertRun(db *sql.DB, pid string, r *Run) (int64, error) {
 			project_id, workflow_id, workflow_name, workflow_version,
 			trigger_kind, input_json, status, current_step_id,
 			started_at, stage, stage_vars_json
-		 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE EXISTS (SELECT 1 FROM workflows WHERE id=? AND project_id=? AND name=? AND status='active')`,
 		pid, r.WorkflowID, r.WorkflowName, r.WorkflowVersion,
 		r.TriggerKind, nullStr(r.InputJSON), r.Status, nullStr(r.CurrentStepID),
-		r.StartedAt, nullStr(r.Stage), nullStr(r.StageVarsJSON))
+		r.StartedAt, nullStr(r.Stage), nullStr(r.StageVarsJSON), r.WorkflowID, pid, r.WorkflowName)
 	if err != nil {
 		return 0, err
 	}
-	id, _ := res.LastInsertId()
-	return id, nil
+	if n, err := res.RowsAffected(); err != nil {
+		return 0, err
+	} else if n == 0 {
+		return 0, errors.New("workflow is missing or disabled")
+	}
+	return res.LastInsertId()
 }
 
 func dbUpdateRunState(db *sql.DB, pid string, id int64, status, currentStep, errStr string, finished bool) error {
@@ -421,8 +460,19 @@ func dbUpdateRunState(db *sql.DB, pid string, id int64, status, currentStep, err
 	}
 	q += ` WHERE id = ? AND project_id = ?`
 	args = append(args, id, pid)
-	_, err := db.Exec(q, args...)
-	return err
+	if !finished {
+		q += " AND status = 'running'"
+	}
+	res, err := db.Exec(q, args...)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return errors.New("run missing or no longer running")
+	}
+	return nil
 }
 
 const runColumns = `id, project_id, workflow_id, workflow_name, workflow_version,
@@ -522,11 +572,12 @@ func dbListStepExecutions(db *sql.DB, runID int64) ([]*StepExecution, error) {
 		s := &StepExecution{}
 		if err := rows.Scan(&s.ID, &s.RunID, &s.StepID, &s.StepKind, &s.Attempt,
 			&s.StartedAt, &s.FinishedAt, &s.DurationMS, &s.Status,
-			&s.InputJSON, &s.OutputJSON, &s.Error); err == nil {
-			out = append(out, s)
+			&s.InputJSON, &s.OutputJSON, &s.Error); err != nil {
+			return nil, err
 		}
+		out = append(out, s)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // ─── Boot-time sweeper ─────────────────────────────────────────────
@@ -541,7 +592,7 @@ func dbSweepStuckRuns(db *sql.DB) error {
 		`UPDATE workflow_runs SET status = 'failed',
 			error = COALESCE(error,'') || 'sidecar restarted with run in flight',
 			finished_at = ?, duration_ms = CAST((julianday(?) - julianday(started_at)) * 86400000 AS INTEGER)
-		 WHERE status IN ('pending','running')`,
+		 WHERE status IN ('pending','running','cancelling')`,
 		now, now)
 	return err
 }

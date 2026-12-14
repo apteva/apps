@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -55,7 +56,7 @@ func ensureVersionSnapshot(ctx *sdk.AppCtx, pid string, wf *Workflow, version in
 	if v, err := dbGetVersion(db, wf.ID, version); err != nil || v != nil {
 		return err
 	}
-	bytes, err := resolveWorkflowSource(ctx, wf)
+	bytes, err := resolveWorkflowSource(context.Background(), ctx.WithProject(pid), wf)
 	if err != nil {
 		return fmt.Errorf("workflow %q: resolve repo source for version %d: %w", wf.Name, version, err)
 	}
@@ -196,6 +197,7 @@ func (a *App) toolStageSet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	ctx = ctx.WithProject(pid)
 	name := strings.TrimSpace(strArg(args, "stage"))
 	if err := validateStageName(name); err != nil {
 		return nil, err
@@ -255,6 +257,7 @@ func (a *App) toolStageDelete(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if err != nil {
 		return nil, err
 	}
+	ctx = ctx.WithProject(pid)
 	name := strings.TrimSpace(strArg(args, "stage"))
 	if err := validateStageName(name); err != nil {
 		return nil, err
@@ -309,6 +312,7 @@ func (a *App) toolStagePromoteMany(ctx *sdk.AppCtx, args map[string]any) (any, e
 	if err != nil {
 		return nil, err
 	}
+	ctx = ctx.WithProject(pid)
 	name := strings.TrimSpace(strArg(args, "stage"))
 	if err := validateStageName(name); err != nil {
 		return nil, err
@@ -385,6 +389,7 @@ func (a *App) toolStageRollback(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	if err != nil {
 		return nil, err
 	}
+	ctx = ctx.WithProject(pid)
 	name := strings.TrimSpace(strArg(args, "stage"))
 	if err := validateStageName(name); err != nil {
 		return nil, err

@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -13,13 +13,19 @@ import (
 	sdk "github.com/apteva/app-sdk"
 )
 
+const (
+	maxStepVisits = 1024
+	runTimeout    = 15 * time.Minute
+)
+
 // runOptions controls one synchronous run. fromStep skips ahead in
 // the step list (used by replay); skipped steps are recorded with
 // status="skipped" rather than re-executed, which keeps the
 // per-run audit trail complete.
 type runOptions struct {
-	fromStep    string // skip step ids until reaching this one (empty = start at first step)
-	triggerKind string
+	priorOutputs map[string]any
+	fromStep     string // skip step ids until reaching this one (empty = start at first step)
+	triggerKind  string
 	// stage, when set, marks a staged run: the workflow passed in
 	// already carries the stage's frozen version; the stage name and
 	// vars are recorded on the run and exposed as {{ stage.* }}.
@@ -48,12 +54,19 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 		return nil, fmt.Errorf("workflow %q is %s", w.Name, w.Status)
 	}
 
+	if pid == "" || w.ProjectID != "" && w.ProjectID != pid {
+		return nil, errors.New("workflow project mismatch")
+	}
+	app = app.WithProject(pid)
+	ctx, stop := context.WithTimeout(ctx, runTimeout)
+	defer stop()
+
 	// Event lanes share Workflow pointers across concurrent deliveries.
 	// Keep the parsed definition on a per-run copy to avoid racing on
 	// w.Definition, and resolve repo-backed sources before parsing.
 	runWorkflow := *w
 	if runWorkflow.Definition == nil {
-		source, err := resolveWorkflowSource(app, &runWorkflow)
+		source, err := resolveWorkflowSource(ctx, app, &runWorkflow)
 		if err != nil {
 			return nil, fmt.Errorf("resolve definition: %w", err)
 		}
@@ -78,7 +91,13 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 	}
 	defer func() { <-sem }()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	inputJSON := mustJSON(input)
+	if input != nil && inputJSON == "" {
+		return nil, errors.New("input is not valid JSON")
+	}
 	now := time.Now().UTC()
 
 	// Insert the run row up-front so observers see "running" while
@@ -111,11 +130,13 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 		return nil, fmt.Errorf("insert run: %w", err)
 	}
 	runCtx, cancelRun := context.WithCancel(ctx)
-	registerActiveRun(runID, cancelRun)
-	defer func() {
-		unregisterActiveRun(runID)
-		cancelRun()
-	}()
+	defer cancelRun()
+	key := runKey{db: app.AppDB(), id: runID, project: pid}
+	activeRunsMu.Lock()
+	activeRuns[key] = cancelRun
+	activeRunsMu.Unlock()
+	unregister := sync.OnceFunc(func() { unregisterActiveRun(key) })
+	defer unregister()
 
 	tctx := TemplateContext{
 		Input: input,
@@ -125,55 +146,62 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 		Stage: stageCtx,
 	}
 
+	for id, output := range opts.priorOutputs {
+		tctx.Steps[id] = output
+	}
+
 	// Walk the steps. The next-index logic supports goto / on_error
 	// jumps without recursion — keeps stack depth bounded regardless
 	// of workflow size.
+	finalStatus, finalErr := "completed", ""
 	idx := 0
 	if opts.fromStep != "" {
-		if i := w.Definition.stepIndex(opts.fromStep); i >= 0 {
-			// Record the steps we're skipping so the audit trail
-			// shows what was bypassed.
-			for j := 0; j < i; j++ {
-				_, _ = dbInsertStepExecution(app.AppDB(), runID, &StepExecution{
-					StepID:    w.Definition.Steps[j].ID,
-					StepKind:  w.Definition.Steps[j].Kind,
-					Attempt:   1,
-					StartedAt: time.Now().UTC().Format(time.RFC3339Nano),
-					Status:    "skipped",
-				})
+		idx = w.Definition.stepIndex(opts.fromStep)
+		for _, step := range w.Definition.Steps[:idx] {
+			if runCtx.Err() != nil {
+				break
 			}
-			idx = i
+			if _, err := dbInsertStepExecution(app.AppDB(), runID, &StepExecution{
+				StepID: step.ID, StepKind: step.Kind, Attempt: 1,
+				StartedAt: time.Now().UTC().Format(time.RFC3339Nano), Status: "skipped",
+			}); err != nil {
+				finalStatus, finalErr = "failed", "record skipped step: "+err.Error()
+				break
+			}
 		}
 	}
 
-	finalStatus := "completed"
-	finalErr := ""
-
-	for idx < len(w.Definition.Steps) {
+	for visits := 0; finalStatus == "completed" && idx < len(w.Definition.Steps); visits++ {
+		if visits >= maxStepVisits {
+			finalStatus = "failed"
+			finalErr = fmt.Sprintf("workflow exceeded %d step visits, check for a cycle", maxStepVisits)
+			break
+		}
 		if runCtx.Err() != nil {
-			finalStatus = "cancelled"
-			finalErr = runCtx.Err().Error()
 			break
 		}
 		step := &w.Definition.Steps[idx]
-		_ = dbUpdateRunState(app.AppDB(), pid, runID, "running", step.ID, "", false)
+		if err := dbUpdateRunState(app.AppDB(), pid, runID, "running", step.ID, "", false); err != nil {
+			finalStatus, finalErr = "failed", err.Error()
+			break
+		}
 		emitStepLifecycle(app, "workflow.step.started", runID, w, step, 1, "running", "")
 
 		// Branches don't consume retry budget and don't go through
 		// runStep — they decide control flow only.
 		if step.Kind == "branch" {
+			started := time.Now()
 			next, branchErr := runBranchStep(w, step, tctx, idx)
-			recordBranch(app, runID, step, branchErr, next)
-			completedStatus := "ok"
-			completedErr := ""
+			result := stepResult{Status: "ok", Output: map[string]any{"taken": next.idx, "exit": next.exit, "fail": next.fail}}
 			if branchErr != nil {
-				completedStatus = "error"
-				completedErr = branchErr.Error()
+				result.Status, result.Error = "error", branchErr.Error()
 			}
-			emitStepLifecycle(app, "workflow.step.completed", runID, w, step, 1, completedStatus, completedErr)
-			if branchErr != nil {
-				finalStatus = "failed"
-				finalErr = branchErr.Error()
+			if err := recordStep(app, runID, step, 1, nil, result, started); err != nil {
+				result.Status, result.Error = "error", err.Error()
+			}
+			emitStepLifecycle(app, "workflow.step.completed", runID, w, step, 1, result.Status, result.Error)
+			if result.Status == "error" {
+				finalStatus, finalErr = "failed", result.Error
 				break
 			}
 			if next.exit {
@@ -187,70 +215,74 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 			continue
 		}
 
-		// Render input against the template context now (after any
-		// prior step's output has been added to tctx.Steps).
+		started := time.Now()
 		rendered, err := Render(step.Input, tctx)
-		if err != nil {
-			recordError(app, runID, step, "render input: "+err.Error())
-			finalStatus = "failed"
-			finalErr = "step " + step.ID + ": render input: " + err.Error()
-			break
+		field := "input"
+		if err == nil && step.Kind == "emit" && rendered == nil {
+			rendered, err = Render(step.Data, tctx)
 		}
-		// A function step's stage is templated like its input; the
-		// resolved name travels on a per-run copy of the step.
-		if step.Kind == "function" && step.FunctionStage != "" {
-			resolved, err := renderFunctionStage(step.FunctionStage, tctx)
-			if err != nil {
-				recordError(app, runID, step, "render stage: "+err.Error())
-				finalStatus = "failed"
-				finalErr = "step " + step.ID + ": render stage: " + err.Error()
-				break
-			}
+		if err == nil && step.Kind == "function" && step.FunctionStage != "" {
+			field = "stage"
 			copied := *step
-			copied.FunctionStage = resolved
+			copied.FunctionStage, err = renderFunctionStage(step.FunctionStage, tctx)
 			step = &copied
 		}
+		if err != nil {
+			msg := "render " + field + ": " + err.Error()
+			if traceErr := recordStep(app, runID, step, 1, nil, stepResult{Status: "error", Error: msg}, started); traceErr != nil {
+				msg += ", " + traceErr.Error()
+			}
+			emitStepLifecycle(app, "workflow.step.completed", runID, w, step, 1, "error", msg)
+			finalStatus, finalErr = "failed", "step "+step.ID+": "+msg
+			break
+		}
 
-		// Retry loop with exponential backoff. backoff_seconds
-		// defaults to 0 (immediate retry) — same as functions /
-		// jobs use a real default; here we keep it lightweight
-		// because most workflow retries should be cheap.
 		max, backoff := retryConfig(step)
+		delay := time.Duration(min(backoff, int(runTimeout/time.Second))) * time.Second
 		var res stepResult
 		var lastAttempt int
+	attempts:
 		for attempt := 1; attempt <= max+1; attempt++ {
+			if runCtx.Err() != nil {
+				break
+			}
 			lastAttempt = attempt
+			started := time.Now()
 			res = runStep(runCtx, app, step, rendered)
-			recordStep(app, runID, step, attempt, rendered, res)
-			if res.Status == "ok" || runCtx.Err() != nil {
+			if err := recordStep(app, runID, step, attempt, rendered, res, started); err != nil {
+				finalStatus, finalErr = "failed", err.Error()
+				res.Status, res.Error = "error", finalErr
 				break
 			}
-			if attempt > max {
+			if res.Status == "ok" || res.noRetry || runCtx.Err() != nil || attempt > max {
 				break
-			}
-			delay := time.Duration(backoff) * time.Second
-			for i := 1; i < attempt; i++ {
-				delay *= 2
 			}
 			if delay > 0 {
 				select {
-				case <-time.After(delay):
 				case <-runCtx.Done():
+					break attempts
+				case <-time.After(delay):
 				}
+				delay = min(delay*2, runTimeout)
 			}
+		}
+		if lastAttempt == 0 {
+			lastAttempt = 1
+			res = stepResult{Status: "cancelled", Error: runCtx.Err().Error()}
 		}
 		emitStepLifecycle(app, "workflow.step.completed", runID, w, step, lastAttempt, res.Status, res.Error)
 		if runCtx.Err() != nil {
-			finalStatus = "cancelled"
-			finalErr = runCtx.Err().Error()
 			break
 		}
 
+		if finalStatus == "failed" {
+			break
+		}
 		if res.Status != "ok" {
 			// step.OnError tells us where to jump (or whether to fail
 			// the run with a custom message).
 			if step.OnError != nil {
-				next, branchErr := jumpTo(w, step.OnError, idx)
+				next, branchErr := jumpTo(w, step.OnError)
 				if branchErr != nil {
 					finalStatus = "failed"
 					finalErr = "step " + step.ID + ": " + branchErr.Error()
@@ -279,20 +311,31 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 		idx++
 	}
 
+	// Close cancellation admission before deciding on the terminal state.
+	unregister()
+	switch runCtx.Err() {
+	case context.Canceled:
+		finalStatus, finalErr = "cancelled", context.Canceled.Error()
+	case context.DeadlineExceeded:
+		finalStatus, finalErr = "failed", "workflow deadline exceeded"
+	}
 	if err := dbUpdateRunState(app.AppDB(), pid, runID, finalStatus, "", finalErr, true); err != nil {
-		app.Logger().Warn("update run state", "run_id", runID, "err", err)
+		return nil, fmt.Errorf("finish run: %w", err)
 	}
 	out, err := dbGetRun(app.AppDB(), pid, runID)
 	if err != nil {
-		app.Logger().Warn("read final run", "run_id", runID, "err", err)
+		return nil, fmt.Errorf("read final run: %w", err)
 	}
-	if out != nil {
-		out.Steps, _ = dbListStepExecutions(app.AppDB(), runID)
+	if out == nil {
+		return nil, errors.New("finished run no longer exists")
+	}
+	out.Steps, err = dbListStepExecutions(app.AppDB(), runID)
+	if err != nil {
+		return nil, fmt.Errorf("read final trace: %w", err)
 	}
 
 	// Lifecycle event for dashboard / downstream workflows.
-	// duration computed locally so the emit doesn't depend on the
-	// just-read row (which can be nil if the DB write raced).
+	// Use elapsed time for the event independently of SQLite timestamp precision.
 	durationMS := time.Since(now).Milliseconds()
 	finished := map[string]any{
 		"run_id":      runID,
@@ -324,8 +367,7 @@ type branchOutcome struct {
 
 // runBranchStep evaluates a branch's `when`. Truthy → fall through
 // to the next step (idx+1). Falsy → take the `else` (jump / end /
-// fail). Defaults to "advance" if else is unset, so a branch with
-// only `when` becomes an effective skip-on-falsy.
+// fail). An absent else advances normally.
 func runBranchStep(w *Workflow, step *StepDef, ctx TemplateContext, idx int) (branchOutcome, error) {
 	matched, err := EvalCondition(step.When, ctx)
 	if err != nil {
@@ -337,13 +379,13 @@ func runBranchStep(w *Workflow, step *StepDef, ctx TemplateContext, idx int) (br
 	if step.Else == nil {
 		return branchOutcome{idx: idx + 1}, nil
 	}
-	return jumpTo(w, step.Else, idx)
+	return jumpTo(w, step.Else)
 }
 
 // jumpTo resolves a Goto into a concrete advance/exit. Errors only
 // when the target step doesn't exist (caught at validation time
 // usually, but we re-check defensively).
-func jumpTo(w *Workflow, g *Goto, fromIdx int) (branchOutcome, error) {
+func jumpTo(w *Workflow, g *Goto) (branchOutcome, error) {
 	if g.End {
 		return branchOutcome{exit: true, fail: false, message: g.Message}, nil
 	}
@@ -351,7 +393,7 @@ func jumpTo(w *Workflow, g *Goto, fromIdx int) (branchOutcome, error) {
 		return branchOutcome{exit: true, fail: true, message: g.Message}, nil
 	}
 	if g.StepID == "" {
-		return branchOutcome{idx: fromIdx + 1}, nil
+		return branchOutcome{}, errors.New("missing transition target")
 	}
 	target := w.Definition.stepIndex(g.StepID)
 	if target < 0 {
@@ -362,58 +404,25 @@ func jumpTo(w *Workflow, g *Goto, fromIdx int) (branchOutcome, error) {
 
 // ─── Step recorders ────────────────────────────────────────────────
 
-// recordStep writes a workflow_step_executions row. Best-effort —
-// DB failures get logged via the AppCtx logger, never bubble up
-// since they shouldn't take the whole run down.
-func recordStep(app *sdk.AppCtx, runID int64, step *StepDef, attempt int, input any, res stepResult) {
+// Stop before further side effects if the audit trail cannot be persisted.
+func recordStep(app *sdk.AppCtx, runID int64, step *StepDef, attempt int, input any, res stepResult, started time.Time) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	exec := &StepExecution{
 		StepID:     step.ID,
 		StepKind:   step.Kind,
 		Attempt:    attempt,
-		StartedAt:  now,
+		StartedAt:  started.UTC().Format(time.RFC3339Nano),
 		FinishedAt: now,
+		DurationMS: time.Since(started).Milliseconds(),
 		Status:     res.Status,
 		InputJSON:  mustJSON(input),
 		OutputJSON: mustJSON(res.Output),
 		Error:      res.Error,
 	}
 	if _, err := dbInsertStepExecution(app.AppDB(), runID, exec); err != nil {
-		app.Logger().Warn("record step", "step_id", step.ID, "err", err)
+		return fmt.Errorf("record step %q: %w", step.ID, err)
 	}
-}
-
-func recordBranch(app *sdk.AppCtx, runID int64, step *StepDef, branchErr error, out branchOutcome) {
-	status := "ok"
-	errStr := ""
-	if branchErr != nil {
-		status = "error"
-		errStr = branchErr.Error()
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, _ = dbInsertStepExecution(app.AppDB(), runID, &StepExecution{
-		StepID:     step.ID,
-		StepKind:   "branch",
-		Attempt:    1,
-		StartedAt:  now,
-		FinishedAt: now,
-		Status:     status,
-		OutputJSON: mustJSON(map[string]any{"taken": out.idx, "exit": out.exit, "fail": out.fail}),
-		Error:      errStr,
-	})
-}
-
-func recordError(app *sdk.AppCtx, runID int64, step *StepDef, msg string) {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, _ = dbInsertStepExecution(app.AppDB(), runID, &StepExecution{
-		StepID:     step.ID,
-		StepKind:   step.Kind,
-		Attempt:    1,
-		StartedAt:  now,
-		FinishedAt: now,
-		Status:     "error",
-		Error:      msg,
-	})
+	return nil
 }
 
 // emitStepLifecycle publishes workflow.step.started /
@@ -503,11 +512,17 @@ func sensitiveWorkflowEnv(key string) bool {
 
 const wfDefaultConcur = 8
 
+type runKey struct {
+	db      *sql.DB
+	id      int64
+	project string
+}
+
 var (
 	wfSemsMu     sync.Mutex
 	wfSems       = map[int64]chan struct{}{}
 	activeRunsMu sync.Mutex
-	activeRuns   = map[int64]context.CancelFunc{}
+	activeRuns   = map[runKey]context.CancelFunc{}
 )
 
 func semForWorkflow(id int64) chan struct{} {
@@ -521,103 +536,49 @@ func semForWorkflow(id int64) chan struct{} {
 	return s
 }
 
-func registerActiveRun(id int64, cancel context.CancelFunc) {
+func unregisterActiveRun(key runKey) {
 	activeRunsMu.Lock()
-	activeRuns[id] = cancel
+	delete(activeRuns, key)
 	activeRunsMu.Unlock()
-}
-
-func unregisterActiveRun(id int64) {
-	activeRunsMu.Lock()
-	delete(activeRuns, id)
-	activeRunsMu.Unlock()
-}
-
-func cancelActiveRun(id int64) bool {
-	activeRunsMu.Lock()
-	cancel := activeRuns[id]
-	activeRunsMu.Unlock()
-	if cancel == nil {
-		return false
-	}
-	cancel()
-	return true
 }
 
 // ─── Source resolution (inline / repo) ─────────────────────────────
 
-// resolveWorkflowSource returns the workflow body bytes — inline
-// from the row or fetched from the code app via CallAppResult.
-// Cached in-memory by source_hash, same pattern as functions.
-func resolveWorkflowSource(app *sdk.AppCtx, w *Workflow) ([]byte, error) {
+// Use the validated snapshot. Only pre-snapshot workflows need a live
+// repository read, and only bytes matching their saved hash may run.
+func resolveWorkflowSource(ctx context.Context, app *sdk.AppCtx, w *Workflow) ([]byte, error) {
 	if w.SourceKind == "inline" {
 		return []byte(w.Source), nil
 	}
 	if w.RepoID == nil || w.RepoPath == "" {
 		return nil, errors.New("repo source missing repo_id or repo_path")
 	}
-	if cached, ok := wfSourceCache.get(*w.RepoID, w.RepoPath, w.SourceHash); ok {
-		return cached, nil
+	if app == nil {
+		return nil, errors.New("repo source requires app context")
 	}
-	if app == nil || app.PlatformAPI() == nil {
+	if v, err := dbGetVersion(app.AppDB(), w.ID, w.Version); err != nil {
+		return nil, err
+	} else if v != nil {
+		if hashSource([]byte(v.Source)) != w.SourceHash {
+			return nil, errors.New("source snapshot does not match workflow")
+		}
+		return []byte(v.Source), nil
+	}
+	if app.PlatformAPI() == nil {
 		return nil, errors.New("repo source requires PlatformAPI")
 	}
 	var resp struct {
 		Content string `json:"content"`
 	}
-	if err := app.PlatformAPI().CallAppResult("code", "code_read_file", map[string]any{
+	if err := sdk.CallAppResultContext(ctx, app.PlatformAPI(), "code", "code_read_file", map[string]any{
 		"repo_id": *w.RepoID,
 		"path":    w.RepoPath,
 	}, &resp); err != nil {
 		return nil, err
 	}
 	bytes := []byte(resp.Content)
-	if w.SourceHash != "" {
-		wfSourceCache.put(*w.RepoID, w.RepoPath, w.SourceHash, bytes)
+	if hashSource(bytes) != w.SourceHash {
+		return nil, errors.New("repository source has changed, update the workflow first")
 	}
 	return bytes, nil
-}
-
-type wfRepoCache struct {
-	mu sync.RWMutex
-	m  map[wfRepoKey]wfRepoEntry
-}
-type wfRepoKey struct {
-	repoID int64
-	path   string
-}
-type wfRepoEntry struct {
-	hash  string
-	bytes []byte
-}
-
-func (c *wfRepoCache) get(repoID int64, path, hash string) ([]byte, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	e, ok := c.m[wfRepoKey{repoID, path}]
-	if !ok || e.hash != hash {
-		return nil, false
-	}
-	return e.bytes, true
-}
-func (c *wfRepoCache) put(repoID int64, path, hash string, bytes []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.m == nil {
-		c.m = map[wfRepoKey]wfRepoEntry{}
-	}
-	c.m[wfRepoKey{repoID, path}] = wfRepoEntry{hash, bytes}
-}
-
-var wfSourceCache = &wfRepoCache{}
-
-// jsonOK formats an object's JSON for the audit log without
-// erroring — fallback to empty string. Used by the runner when
-// stuffing output into TemplateContext.
-func jsonOK(v any) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return ""
-	}
-	return string(b)
 }

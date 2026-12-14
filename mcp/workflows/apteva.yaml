@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: workflows
 display_name: Workflows
-version: 0.5.2
+version: 0.5.3
 description: |
   Deterministic, on-demand pipelines. A workflow is a YAML/JSON
   graph of steps (http, function, app, integration, emit, branch).
@@ -43,7 +43,7 @@ provides:
     - name: workflows_create
       description: "Create a workflow. Args: name, source (YAML/JSON inline) OR (repo_id+repo_path), trigger?, status?."
     - name: workflows_update
-      description: "Update a workflow's source, trigger, or status."
+      description: "Update source, trigger or status. Optional expected_version rejects stale edits."
     - name: workflows_delete
       description: "Delete a workflow and cascade-drop its runs."
     - name: workflows_list
@@ -57,9 +57,9 @@ provides:
     - name: workflows_run_status
       description: "Full run + step trace. Args: run_id."
     - name: workflows_replay
-      description: "Re-run a workflow against the same input. Args: run_id, from_step? (skip ahead to this step id)."
+      description: "Replay the original version with recorded input. Optional from_step requires a complete linear trace up to that step."
     - name: workflows_cancel
-      description: "Cancel an in-flight run. Args: run_id."
+      description: "Request cancellation by run_id. Check workflows_run_status for the terminal state."
     - name: workflows_stage_set
       description: "Create or update a named stage. Args: workflow, stage, version? (required to create), vars?, filter? ({when?, source_install_id?}), status? (active|paused), expected_rev?."
     - name: workflows_stage_list
@@ -89,7 +89,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: workflows/v0.5.3
     entry: mcp/workflows
   port: 8080
   health_check: /subscriber/health

@@ -605,20 +605,24 @@ type eventSubscriberStatus struct {
 	Lanes              []eventSubscriberLaneStatus `json:"lanes"`
 }
 
-func (m *eventTrigger) Status() eventSubscriberStatus {
+func (m *eventTrigger) Status() eventSubscriberStatus { return m.projectStatus("") }
+
+func (m *eventTrigger) projectStatus(pid string) eventSubscriberStatus {
 	m.mu.Lock()
 	status := eventSubscriberStatus{
 		Configured:         m.configured,
 		MissingConfig:      append([]string(nil), m.missingConfig...),
 		LastReconcileAt:    m.lastReconcileAt,
 		LastReconcileError: m.lastReconcileError,
-		LaneCount:          len(m.lanes),
 		Lanes:              make([]eventSubscriberLaneStatus, 0, len(m.lanes)),
 	}
 	lanes := make([]*eventLane, 0, len(m.lanes))
 	for _, ln := range m.lanes {
-		lanes = append(lanes, ln)
+		if pid == "" || ln.key.projectID == pid {
+			lanes = append(lanes, ln)
+		}
 	}
+	status.LaneCount = len(lanes)
 	m.mu.Unlock()
 
 	allConnected := true
@@ -659,7 +663,12 @@ func (m *eventTrigger) Status() eventSubscriberStatus {
 	return status
 }
 
-func (a *App) handleSubscriberStatus(w http.ResponseWriter, _ *http.Request) {
+func (a *App) handleSubscriberStatus(w http.ResponseWriter, r *http.Request) {
+	pid, err := resolveProjectFromRequest(r)
+	if err != nil {
+		httpErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if globalEventTrigger == nil {
 		httpJSON(w, eventSubscriberStatus{
 			Healthy: false,
@@ -668,7 +677,7 @@ func (a *App) handleSubscriberStatus(w http.ResponseWriter, _ *http.Request) {
 		})
 		return
 	}
-	httpJSON(w, globalEventTrigger.Status())
+	httpJSON(w, globalEventTrigger.projectStatus(pid))
 }
 
 func (a *App) handleSubscriberHealth(w http.ResponseWriter, _ *http.Request) {
@@ -684,7 +693,8 @@ func (a *App) handleSubscriberHealth(w http.ResponseWriter, _ *http.Request) {
 	if !status.Healthy {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
-	_ = json.NewEncoder(w).Encode(status)
+	// Supervisor probes are unauthenticated. Keep project details in /subscriber/status.
+	_ = json.NewEncoder(w).Encode(map[string]any{"healthy": status.Healthy, "state": status.State})
 }
 
 // topicMatches: exact match, "*" wildcard for "every topic", or

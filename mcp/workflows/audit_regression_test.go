@@ -135,15 +135,14 @@ steps:
 }
 
 func TestRepoBackedWorkflowResolvesSourceBeforeRun(t *testing.T) {
-	platform := &stubPlatform{results: map[string]any{
-		"code:code_read_file": map[string]any{
-			"content": `name: repo-backed
+	const source = `name: repo-backed
 steps:
   - id: ack
     kind: emit
     topic: ack
-`,
-		},
+`
+	platform := &stubPlatform{results: map[string]any{
+		"code:code_read_file": map[string]any{"content": source},
 	}}
 	ctx := newRunCtx(t, platform)
 	repoID := int64(99123)
@@ -152,7 +151,7 @@ steps:
 		SourceKind:  "repo",
 		RepoID:      &repoID,
 		RepoPath:    "automations/repo-backed.yaml",
-		SourceHash:  "repo-backed-test-" + time.Now().UTC().Format(time.RFC3339Nano),
+		SourceHash:  hashSource([]byte(source)),
 		TriggerKind: "manual",
 		Status:      "active",
 	})

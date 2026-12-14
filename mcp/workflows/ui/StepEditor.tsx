@@ -39,18 +39,21 @@ function stripKindFields(s: StepDef, next: StepDef["kind"]): void {
   const prevSet = new Set(KIND_FIELDS[prev]);
   const nextSet = new Set(KIND_FIELDS[next]);
   for (const f of prevSet) {
-    if (!nextSet.has(f)) delete (s as Record<string, unknown>)[f as string];
+    if (!nextSet.has(f)) delete s[f];
   }
   // Branch is the one kind that doesn't accept `input` — its
   // expression goes in `when`. Strip it so the generic Input field's
   // absence isn't confusing on a saved branch step.
   if (next === "branch") {
-    delete (s as Record<string, unknown>).input;
+    delete s.input;
+    delete s.on_error;
+    delete s.retry;
   }
 }
 
 export interface StepEditorProps {
   step: StepDef;
+  targets: string[];
   projectId: string;
   onPatch: (next: StepDef) => void;
   onDelete?: () => void;
@@ -87,7 +90,7 @@ interface JSONSchema {
   items?: JSONSchema;
 }
 
-export function StepEditor({ step, projectId, onPatch, onDelete }: StepEditorProps) {
+export function StepEditor({ step, targets, projectId, onPatch, onDelete }: StepEditorProps) {
   const patch = (mutate: (s: StepDef) => void) => {
     // Clone shallowly + apply mutator. Avoids accidental shared
     // refs between parent and child state — the parent does the
@@ -166,7 +169,7 @@ export function StepEditor({ step, projectId, onPatch, onDelete }: StepEditorPro
         <EmitFields step={step} patch={patch} />
       )}
       {step.kind === "branch" && (
-        <BranchFields step={step} patch={patch} />
+        <BranchFields step={step} targets={targets} patch={patch} />
       )}
 
       {/* Common: input (skipped for branch — it has its own when —
@@ -184,11 +187,10 @@ export function StepEditor({ step, projectId, onPatch, onDelete }: StepEditorPro
         </Field>
       )}
 
-      {/* Common: retry */}
-      <RetryFields step={step} patch={patch} />
-
-      {/* Common: on_error */}
-      <OnErrorFields step={step} patch={patch} />
+      {step.kind !== "branch" && <>
+        <RetryFields step={step} patch={patch} />
+        <OnErrorFields step={step} targets={targets} patch={patch} />
+      </>}
     </div>
   );
 }
@@ -727,7 +729,7 @@ function EmitFields({ step, patch }: { step: StepDef; patch: (mutator: (s: StepD
           className={fieldClass}
         />
       </Field>
-      <Field label="Data" hint="Falls back to the step's input when omitted.">
+      <Field label="Data" hint="Used when Input is empty. Supports templates.">
         <JSONField
           value={step.data}
           onChange={(v) => patch((s) => (s.data = v))}
@@ -737,10 +739,24 @@ function EmitFields({ step, patch }: { step: StepDef; patch: (mutator: (s: StepD
   );
 }
 
-function BranchFields({ step, patch }: { step: StepDef; patch: (mutator: (s: StepDef) => void) => void }) {
+function JumpTarget({ targets, value, onChange }: {
+  targets: string[];
+  value?: string;
+  onChange: (id: string) => void;
+}) {
+  return (
+    <select aria-label="Target step" value={value || ""} onChange={e => onChange(e.target.value)}
+      className={fieldClass + " font-mono"} required>
+      <option value="" disabled>Choose a step</option>
+      {value && !targets.includes(value) && <option disabled value={value}>Missing step {value}</option>}
+      {targets.map(id => <option key={id} value={id}>{id}</option>)}
+    </select>
+  );
+}
+
+function BranchFields({ step, targets, patch }: { step: StepDef; targets: string[]; patch: (mutator: (s: StepDef) => void) => void }) {
   const goto = step.else;
-  const elseKind: "goto" | "end" | "fail" =
-    goto?.fail ? "fail" : goto?.end ? "end" : "goto";
+  const elseKind = !goto ? "none" : goto.fail ? "fail" : goto.end ? "end" : "goto";
   return (
     <>
       <Field label="When" hint={`Examples: "input.x > 0", "steps.lookup.found == true", "input.a or input.b". Use and/or to combine checks.`}>
@@ -754,13 +770,14 @@ function BranchFields({ step, patch }: { step: StepDef; patch: (mutator: (s: Ste
       </Field>
       <div className="px-4 mb-2 text-xs uppercase tracking-wide text-text-dim">Else (when false)</div>
       <div className="px-4 mb-3 flex gap-1">
-        {(["goto", "end", "fail"] as const).map((k) => (
+        {(["none", "goto", "end", "fail"] as const).map((k) => (
           <button
             key={k}
             type="button"
             onClick={() =>
               patch((s) => {
-                if (k === "goto") s.else = { goto: s.else?.goto || "" };
+                if (k === "none") s.else = undefined;
+                else if (k === "goto") s.else = { goto: s.else?.goto || "" };
                 else if (k === "end") s.else = { end: true };
                 else s.else = { fail: true, message: s.else?.message };
               })
@@ -778,13 +795,7 @@ function BranchFields({ step, patch }: { step: StepDef; patch: (mutator: (s: Ste
       </div>
       {elseKind === "goto" && (
         <Field label="Goto step id">
-          <input
-            type="text"
-            value={goto?.goto || ""}
-            onChange={(e) => patch((s) => { if (s.else) s.else.goto = e.target.value; })}
-            placeholder="step_id"
-            className={fieldClass + " font-mono"}
-          />
+          <JumpTarget targets={targets} value={goto?.goto} onChange={id => patch(s => { s.else = { goto: id }; })} />
         </Field>
       )}
       {elseKind === "fail" && (
@@ -843,7 +854,7 @@ function RetryFields({ step, patch }: { step: StepDef; patch: (mutator: (s: Step
   );
 }
 
-function OnErrorFields({ step, patch }: { step: StepDef; patch: (mutator: (s: StepDef) => void) => void }) {
+function OnErrorFields({ step, targets, patch }: { step: StepDef; targets: string[]; patch: (mutator: (s: StepDef) => void) => void }) {
   const goto = step.on_error;
   const kind: "none" | "goto" | "end" | "fail" =
     !goto ? "none" : goto.fail ? "fail" : goto.end ? "end" : "goto";
@@ -875,13 +886,7 @@ function OnErrorFields({ step, patch }: { step: StepDef; patch: (mutator: (s: St
         ))}
       </div>
       {kind === "goto" && (
-        <input
-          type="text"
-          value={goto?.goto || ""}
-          onChange={(e) => patch((s) => { if (s.on_error) s.on_error.goto = e.target.value; })}
-          placeholder="step_id"
-          className={fieldClass + " font-mono"}
-        />
+        <JumpTarget targets={targets} value={goto?.goto} onChange={id => patch(s => { s.on_error = { goto: id }; })} />
       )}
       {kind === "fail" && (
         <input
@@ -971,14 +976,22 @@ function JSONField({
     <textarea
       key={text} // remount on external change so user input doesn't fight derived value
       defaultValue={text}
+      onChange={e => {
+        const value = e.currentTarget.value.trim();
+        try {
+          if (value) JSON.parse(value);
+          e.currentTarget.setCustomValidity("");
+        } catch {
+          e.currentTarget.setCustomValidity("Invalid JSON");
+        }
+      }}
       onBlur={(e) => {
         const t = e.target.value.trim();
         if (t === "") return onChange(undefined);
         try {
           onChange(JSON.parse(t));
         } catch {
-          // Keep last valid value; do not propagate broken JSON.
-          // Surfacing the error inline is a nice-to-have for v0.2.
+          // Keep the draft in the textarea until corrected.
         }
       }}
       className={fieldClass + " font-mono min-h-[80px]"}

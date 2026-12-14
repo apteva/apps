@@ -19,9 +19,10 @@ import (
 // invocation. Output is JSON-serialisable; the runner stuffs it
 // into TemplateContext.Steps for downstream lookups.
 type stepResult struct {
-	Status string // ok | error | timeout | skipped
-	Output any
-	Error  string
+	Status  string // ok | error | timeout | skipped
+	noRetry bool   // a successful upstream request must not be repeated on a local read failure
+	Output  any
+	Error   string
 }
 
 // stepHTTPClient is the dispatch client for kind=http steps. Same
@@ -35,15 +36,21 @@ func setStepHTTPClient(c *http.Client) { stepHTTPClient = c }
 // already been templated; per-kind executors only worry about
 // shape, not substitution.
 func runStep(ctx context.Context, app *sdk.AppCtx, step *StepDef, renderedInput any) stepResult {
+	if err := ctx.Err(); err != nil {
+		return stepResult{Status: "cancelled", Error: err.Error()}
+	}
 	switch step.Kind {
 	case "http":
-		return runHTTPStep(ctx, step, renderedInput)
+		if app == nil {
+			return runHTTPStep(ctx, step, renderedInput)
+		}
+		return runHTTPStepForProject(ctx, step, renderedInput, app.CurrentProject())
 	case "function":
-		return runFunctionStep(app, step, renderedInput)
+		return runFunctionStep(ctx, app, step, renderedInput)
 	case "app":
-		return runAppStep(app, step, renderedInput)
+		return runAppStep(ctx, app, step, renderedInput)
 	case "integration":
-		return runIntegrationStep(app, step, renderedInput)
+		return runIntegrationStep(ctx, app, step, renderedInput)
 	case "emit":
 		return runEmitStep(app, step, renderedInput)
 	case "branch":
@@ -58,6 +65,10 @@ func runStep(ctx context.Context, app *sdk.AppCtx, step *StepDef, renderedInput 
 // ─── http ──────────────────────────────────────────────────────────
 
 func runHTTPStep(ctx context.Context, step *StepDef, input any) stepResult {
+	return runHTTPStepForProject(ctx, step, input, "")
+}
+
+func runHTTPStepForProject(ctx context.Context, step *StepDef, input any, pid string) stepResult {
 	appRelative := step.URL == ""
 	url, err := resolveHTTPURL(step)
 	if err != nil {
@@ -85,6 +96,11 @@ func runHTTPStep(ctx context.Context, step *StepDef, input any) stepResult {
 	if err != nil {
 		return stepResult{Status: "error", Error: err.Error()}
 	}
+	if appRelative && pid != "" {
+		q := req.URL.Query()
+		q.Set("project_id", pid)
+		req.URL.RawQuery = q.Encode()
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -102,7 +118,15 @@ func runHTTPStep(ctx context.Context, step *StepDef, input any) stepResult {
 		return stepResult{Status: "error", Error: err.Error()}
 	}
 	defer resp.Body.Close()
-	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	const maxResponse = 256 * 1024
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err != nil || len(respBytes) > maxResponse {
+		msg := "HTTP response exceeds 256 KiB"
+		if err != nil {
+			msg = "read HTTP response: " + err.Error()
+		}
+		return stepResult{Status: "error", Error: msg, noRetry: resp.StatusCode/100 == 2}
+	}
 
 	out := map[string]any{
 		"status_code": resp.StatusCode,
@@ -147,7 +171,7 @@ func resolveHTTPURL(step *StepDef) (string, error) {
 // via PlatformAPI.CallAppResult. Output shape matches what
 // functions returns: {invocation_id, status, duration_ms,
 // exit_code, response, stderr?, error?}.
-func runFunctionStep(app *sdk.AppCtx, step *StepDef, input any) stepResult {
+func runFunctionStep(ctx context.Context, app *sdk.AppCtx, step *StepDef, input any) stepResult {
 	if app == nil || app.PlatformAPI() == nil {
 		return stepResult{Status: "error", Error: "function step requires PlatformAPI"}
 	}
@@ -159,7 +183,7 @@ func runFunctionStep(app *sdk.AppCtx, step *StepDef, input any) stepResult {
 		args["stage"] = step.FunctionStage
 	}
 	var out map[string]any
-	if err := app.PlatformAPI().CallAppResult("functions", "functions_invoke", args, &out); err != nil {
+	if err := sdk.CallAppResultContext(ctx, app.PlatformAPI(), "functions", "functions_invoke", args, &out); err != nil {
 		return stepResult{Status: "error", Error: err.Error()}
 	}
 	status, _ := out["status"].(string)
@@ -178,7 +202,7 @@ func runFunctionStep(app *sdk.AppCtx, step *StepDef, input any) stepResult {
 // runAppStep is the general-purpose "call any sibling app's MCP
 // tool" step. Uses CallAppResult so the inner JSON-RPC envelope is
 // stripped and the tool's natural shape becomes the step output.
-func runAppStep(app *sdk.AppCtx, step *StepDef, input any) stepResult {
+func runAppStep(ctx context.Context, app *sdk.AppCtx, step *StepDef, input any) stepResult {
 	if app == nil || app.PlatformAPI() == nil {
 		return stepResult{Status: "error", Error: "app step requires PlatformAPI"}
 	}
@@ -188,8 +212,11 @@ func runAppStep(app *sdk.AppCtx, step *StepDef, input any) stepResult {
 	} else if input != nil {
 		args["input"] = input
 	}
+	if _, exists := args["_project_id"]; exists {
+		return stepResult{Status: "error", Error: "_project_id is managed by the workflow"}
+	}
 	var out any
-	if err := app.PlatformAPI().CallAppResult(step.App, step.Tool, args, &out); err != nil {
+	if err := sdk.CallAppResultContext(ctx, app.PlatformAPI(), step.App, step.Tool, args, &out); err != nil {
 		return stepResult{Status: "error", Error: err.Error()}
 	}
 	return stepResult{Status: "ok", Output: out}
@@ -207,7 +234,7 @@ func runAppStep(app *sdk.AppCtx, step *StepDef, input any) stepResult {
 // The integration tool's natural response shape becomes the step
 // output — same ergonomics as runAppStep, just a different platform
 // API underneath.
-func runIntegrationStep(app *sdk.AppCtx, step *StepDef, input any) stepResult {
+func runIntegrationStep(ctx context.Context, app *sdk.AppCtx, step *StepDef, input any) stepResult {
 	if app == nil || app.PlatformAPI() == nil {
 		return stepResult{Status: "error", Error: "integration step requires PlatformAPI"}
 	}
@@ -223,7 +250,7 @@ func runIntegrationStep(app *sdk.AppCtx, step *StepDef, input any) stepResult {
 	} else if input != nil {
 		args["input"] = input
 	}
-	res, err := app.PlatformAPI().ExecuteIntegrationTool(step.ConnectionID, step.Tool, args)
+	res, err := sdk.ExecuteIntegrationToolContext(ctx, app.PlatformAPI(), step.ConnectionID, step.Tool, args)
 	if err != nil {
 		return stepResult{Status: "error", Error: err.Error()}
 	}
@@ -253,14 +280,8 @@ func runEmitStep(app *sdk.AppCtx, step *StepDef, input any) stepResult {
 	if app == nil {
 		return stepResult{Status: "error", Error: "emit step needs AppCtx"}
 	}
-	// data resolution: input wins over step.Data when both are set,
-	// matching how http/app/function consume input as the payload.
-	data := input
-	if data == nil {
-		data = step.Data
-	}
-	app.Emit(step.Topic, data)
-	return stepResult{Status: "ok", Output: map[string]any{"topic": step.Topic, "data": data}}
+	app.Emit(step.Topic, input)
+	return stepResult{Status: "ok", Output: map[string]any{"topic": step.Topic, "data": input}}
 }
 
 // renderFunctionStage resolves a function step's stage template. An
