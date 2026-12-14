@@ -18,6 +18,8 @@ type releaseTestsPlatform struct {
 	queued int
 }
 
+func (p *releaseTestsPlatform) ListIngressRoutes() ([]sdk.IngressRoute, error) { return nil, nil }
+
 func (p *releaseTestsPlatform) WhoAmI() (*sdk.InstallIdentity, error) {
 	return &sdk.InstallIdentity{}, nil
 }

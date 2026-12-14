@@ -38,6 +38,21 @@ func (a *App) setIntent(d *Deployment, state string, releaseID int64) error {
 	_, err := globalCtx.AppDB().Exec(`INSERT INTO deployment_intents(deployment_id,environment_id,desired_state,release_id) VALUES(?,?,?,?) ON CONFLICT(deployment_id,environment_id) DO UPDATE SET desired_state=excluded.desired_state,release_id=excluded.release_id,generation=generation+1`, d.ID, d.EnvironmentID, state, releaseID)
 	return err
 }
+
+// Only fall back to an intent during the first launch, when the environment
+// has no promoted release yet. A candidate never displaces a current build.
+func currentOrIntendedRelease(d *Deployment) (int64, error) {
+	if d.CurrentReleaseID != nil {
+		return *d.CurrentReleaseID, nil
+	}
+	var id int64
+	err := globalCtx.AppDB().QueryRow(`SELECT release_id FROM deployment_intents WHERE deployment_id=? AND environment_id=? AND desired_state='running'`, d.ID, d.EnvironmentID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
 func (a *App) recoveryAllowed(d *Deployment, id int64) bool {
 	fresh, err := a.refreshDeployment(d)
 	if err != nil || fresh.ArchivedAt != "" {
@@ -89,6 +104,7 @@ func (a *App) stopDeployment(d *Deployment) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	a.resetAutoRestart(d.ID, d.EnvironmentID)
 	_, err = globalCtx.AppDB().Exec(`UPDATE builds SET release_requested=0 WHERE deployment_id=? AND COALESCE(environment_id,0)=?`, d.ID, d.EnvironmentID)
 	if err != nil {
 		return nil, err
@@ -103,6 +119,19 @@ func (a *App) stopDeployment(d *Deployment) (any, error) {
 	}
 	return map[string]any{"stopped": true}, err
 }
+
+// Do not signal a previously stopped orphan after a successful recovery.
+func (a *App) retirePreviousIfRunning(id int64) {
+	var previous int64
+	err := globalCtx.AppDB().QueryRow(`SELECT r.id FROM release_runtime rr
+		JOIN releases r ON r.id=rr.previous_release_id
+		JOIN releases current ON current.id=rr.release_id
+		WHERE rr.release_id=? AND current.status='live' AND r.status IN ('live','starting')`, id).Scan(&previous)
+	if err == nil && previous > 0 {
+		go a.retirePreviousRelease(id)
+	}
+}
+
 func (a *App) retirePreviousRelease(id int64) {
 	rel, err := dbGetRelease(globalCtx.AppDB(), id)
 	if err != nil || rel == nil || rel.Status != "live" {
@@ -119,7 +148,7 @@ func (a *App) retirePreviousRelease(id int64) {
 		return
 	}
 	old, err := dbGetRelease(globalCtx.AppDB(), previous)
-	if err != nil || old == nil {
+	if err != nil || old == nil || old.DeploymentID != rel.DeploymentID || old.EnvironmentID != rel.EnvironmentID || (old.Status != "live" && old.Status != "starting") {
 		return
 	}
 	if err = a.stopReleaseAuthoritative(old, 5*time.Second); err != nil {

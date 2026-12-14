@@ -4,10 +4,11 @@ go 1.25.1
 
 require (
 	github.com/andybalholm/brotli v1.1.1
-	github.com/apteva/app-sdk v0.115.1
+	github.com/apteva/app-sdk v0.131.1
 	github.com/ggpslop/go-pkcs12 v0.3.0
 	go.mozilla.org/pkcs7 v0.10.0
 	golang.org/x/crypto v0.54.0
+	golang.org/x/net v0.56.0
 	gopkg.in/yaml.v3 v3.0.1
 	howett.net/plist v1.0.1
 	modernc.org/sqlite v1.50.0

@@ -46,6 +46,9 @@ var manifestYAML string
 // ─── App ───────────────────────────────────────────────────────────
 
 type App struct {
+	publicMu         sync.RWMutex
+	publicResults    map[publicCheckKey]publicHealthResult
+	publicChecking   atomic.Bool
 	retentionQueued  atomic.Bool
 	retentionCacheMu sync.Mutex
 	retentionCache   retentionSummary
@@ -89,6 +92,7 @@ type App struct {
 }
 
 type autoRestartInfo struct {
+	inFlight bool
 	Attempts int
 	LastAt   time.Time
 	Paused   bool // hit the cap; operator must intervene
@@ -217,8 +221,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 
 	// Watchdog promotes slow-bind "starting" releases and demotes
 	// "live" releases whose port owner changed (cross-instance port
-	// theft). Tick interval is 60s; pidOwnsPort is a no-op true on
-	// non-Linux, so this is harmless on dev hosts.
+	// theft). Tick interval is 60s.
 	a.watchdogStop = make(chan struct{})
 	go a.runWatchdog(a.watchdogStop)
 	return nil
@@ -235,10 +238,6 @@ func (a *App) OnUnmount(*sdk.AppCtx) error {
 	// this sidecar exits, so they outlive an app upgrade; the next
 	// OnMount re-adopts them via reconcileReleases. Killing them here
 	// would take every deployment down on every upgrade.
-	//
-	// Caveat: "static" framework releases run in-process (no child
-	// process), so they genuinely die with the sidecar and need a
-	// re-release to come back — reconcileReleases marks those stopped.
 	if a.watchdogStop != nil {
 		close(a.watchdogStop)
 	}
@@ -247,6 +246,8 @@ func (a *App) OnUnmount(*sdk.AppCtx) error {
 func (a *App) Channels() []sdk.ChannelFactory { return nil }
 func (a *App) Workers() []sdk.Worker {
 	return []sdk.Worker{
+		{Name: "public_health", Schedule: "@every 1m", Run: func(ctx context.Context, _ *sdk.AppCtx) error { return a.checkPublicHealth(ctx, publicTransport) }},
+		{Name: "service_recovery", Schedule: "@every 5s", Run: func(ctx context.Context, _ *sdk.AppCtx) error { return a.retryRecoveries(ctx) }},
 		{Name: "ingress_sync", Schedule: "@every 15s", Run: func(ctx context.Context, _ *sdk.AppCtx) error { return a.reconcileIngress(ctx) }},
 		{
 			Name: "mobile_release_sync", Schedule: "@every 1m",
@@ -282,7 +283,9 @@ func (a *App) reconcileReleases() error {
 				"stopped_at": nowUTC(),
 				"error":      "supervisor restarted; process did not survive",
 			})
-			_ = dbReleasePortLease(globalCtx.AppDB(), r.Port)
+			if r.Status == "starting" {
+				a.restorePreviousIntent(&r)
+			}
 			_ = dbAppendReleaseEvent(globalCtx.AppDB(), r.ID, "stop", `{"reason":"orphan_not_alive"}`)
 			// Cascade: a domain attached to this orphaned release still
 			// has a route entry. Pre-v0.10.0 this was the *exact* shape
@@ -290,6 +293,7 @@ func (a *App) reconcileReleases() error {
 			// the orphan's death and pointed the domain at a port that
 			// another instance later bound.
 			a.cascadeUnregisterRouteForRelease(&r)
+			_ = releaseOwnedPort(globalCtx.AppDB(), r.ID, r.Port)
 			recovered, recoverErr := a.recoverBootOrphan(&r)
 			if recoverErr != nil {
 				globalCtx.Logger().Warn("boot orphan recovery failed",
@@ -334,11 +338,17 @@ func (a *App) recoverBootOrphan(rel *Release) (*Release, error) {
 	if rel == nil {
 		return nil, errors.New("release required")
 	}
+	// Re-read the recorded pointer and build, including for a cross-environment
+	// promotion. The source environment need not even exist any more.
+	rel, err := dbGetRelease(globalCtx.AppDB(), rel.ID)
+	if err != nil || rel == nil {
+		return nil, err
+	}
 	d, err := a.deploymentForRelease(rel)
 	if err != nil {
 		return nil, err
 	}
-	if d == nil || !a.recoveryAllowed(d, rel.ID) {
+	if rel.Provider != "" || d == nil || d.CurrentReleaseID == nil || *d.CurrentReleaseID != rel.ID || !a.recoveryAllowed(d, rel.ID) {
 		// A stale row can still say "live" after a newer release became
 		// current. Never let it roll the environment back during boot.
 		return nil, nil
@@ -346,27 +356,11 @@ func (a *App) recoverBootOrphan(rel *Release) (*Release, error) {
 
 	_ = dbAppendReleaseEvent(globalCtx.AppDB(), rel.ID, "boot_recovery_attempted",
 		fmt.Sprintf(`{"build_id":%d}`, rel.BuildID))
-	b, err := dbGetBuild(globalCtx.AppDB(), rel.BuildID)
+	b, err := recoveryBuild(rel)
 	if err != nil {
 		a.recordBootRecoveryFailure(rel, err)
 		return nil, err
 	}
-	if b == nil || b.DeploymentID != rel.DeploymentID || b.EnvironmentID != rel.EnvironmentID {
-		err := fmt.Errorf("build %d does not belong to release environment", rel.BuildID)
-		a.recordBootRecoveryFailure(rel, err)
-		return nil, err
-	}
-	if b.Status != "succeeded" {
-		err := fmt.Errorf("build %d not succeeded (status=%s)", b.ID, b.Status)
-		a.recordBootRecoveryFailure(rel, err)
-		return nil, err
-	}
-	if !buildArtifactAvailable(b) {
-		err := fmt.Errorf("build %d artifact unavailable", b.ID)
-		a.recordBootRecoveryFailure(rel, err)
-		return nil, err
-	}
-
 	emit("deploy.boot_recovery_attempted", map[string]any{
 		"deployment_id": rel.DeploymentID, "environment_id": rel.EnvironmentID,
 		"release_id": rel.ID, "build_id": b.ID,
@@ -387,7 +381,33 @@ func (a *App) recoverBootOrphan(rel *Release) (*Release, error) {
 	return recovered, nil
 }
 
+func recoveryBuild(rel *Release) (*Build, error) {
+	b, err := dbGetBuild(globalCtx.AppDB(), rel.BuildID)
+	if err != nil {
+		return nil, err
+	}
+	if b == nil || b.DeploymentID != rel.DeploymentID || b.ID != rel.BuildID {
+		return nil, fmt.Errorf("build %d does not belong to deployment %d", rel.BuildID, rel.DeploymentID)
+	}
+	if b.Status != "succeeded" {
+		return nil, fmt.Errorf("build %d not succeeded (status=%s)", b.ID, b.Status)
+	}
+	if !buildArtifactAvailable(b) {
+		return nil, fmt.Errorf("build %d artifact unavailable", b.ID)
+	}
+	return b, nil
+}
+
 func (a *App) recordBootRecoveryFailure(rel *Release, cause error) {
+	// Legacy releases may predate deployment_intents. Never overwrite a stop.
+	_, _ = globalCtx.AppDB().Exec(`INSERT OR IGNORE INTO deployment_intents(deployment_id,environment_id,desired_state,release_id) VALUES(?,?,'running',?)`, rel.DeploymentID, rel.EnvironmentID, rel.ID)
+	a.recordRecoveryError(rel, cause)
+	a.autoRestartMu.Lock()
+	if a.autoRestartState == nil {
+		a.autoRestartState = map[int64]autoRestartInfo{}
+	}
+	a.autoRestartState[autoRestartStateKey(rel.DeploymentID, rel.EnvironmentID)] = autoRestartInfo{LastAt: time.Now().UTC()}
+	a.autoRestartMu.Unlock()
 	_ = dbAppendReleaseEvent(globalCtx.AppDB(), rel.ID, "boot_recovery_failed",
 		fmt.Sprintf(`{"build_id":%d,"error":%q}`, rel.BuildID, cause.Error()))
 	emit("deploy.boot_recovery_failed", map[string]any{
@@ -903,11 +923,14 @@ func (a *App) runServiceReleaseWith(d *Deployment, b *Build, override *testsOver
 	if d.CurrentReleaseID != nil {
 		previousID = *d.CurrentReleaseID
 	}
+	if d.RecoveryReleaseID == 0 {
+		a.resetAutoRestart(d.ID, d.EnvironmentID)
+	}
 	started := false
 	defer func() {
 		if !started {
 			a.restorePreviousIntent(rel)
-			if previousID > 0 && a.watchdogStop != nil {
+			if previousID > 0 && d.RecoveryReleaseID == 0 && a.watchdogStop != nil {
 				go a.autoRestart(d.ID, d.EnvironmentID, "replacement_failed")
 			}
 		}
@@ -1022,7 +1045,15 @@ func (a *App) markCrashed(releaseID int64, cause error) {
 	rel, _ := dbGetRelease(globalCtx.AppDB(), releaseID)
 	if rel != nil {
 		a.restorePreviousIntent(rel)
-		_ = releaseOwnedPort(globalCtx.AppDB(), rel.ID, rel.Port)
+		// If a replacement died before readiness, the stopped release is
+		// still current and must carry the actual failure for health polling.
+		if rel.LastHealthAt == "" {
+			if d, err := a.deploymentForRelease(rel); err == nil && d != nil && d.CurrentReleaseID != nil && *d.CurrentReleaseID != rel.ID && a.recoveryAllowed(d, *d.CurrentReleaseID) {
+				if old, err := dbGetRelease(globalCtx.AppDB(), *d.CurrentReleaseID); err == nil && old != nil && old.BuildID == rel.BuildID {
+					a.recordRecoveryError(old, cause)
+				}
+			}
+		}
 		_ = dbAppendReleaseEvent(globalCtx.AppDB(), releaseID, "crash", fmt.Sprintf(`{"error":%q}`, cause.Error()))
 		payload := a.crashEventPayload(rel, "process_exit")
 		payload["error"] = cause.Error()
@@ -1031,6 +1062,7 @@ func (a *App) markCrashed(releaseID int64, cause error) {
 		// in the routes-app DB pointing at a now-freed port — the next
 		// allocator pick lands on it and the wrong site is served.
 		a.cascadeUnregisterRouteForRelease(rel)
+		_ = releaseOwnedPort(globalCtx.AppDB(), rel.ID, rel.Port)
 		// Try to bring the deployment back up; autoRestart respects
 		// its own backoff + cap so a crash-loop can't stampede the
 		// supervisor.
@@ -1106,12 +1138,12 @@ func (a *App) markStopped(releaseID int64) {
 	})
 	rel, _ := dbGetRelease(globalCtx.AppDB(), releaseID)
 	if rel != nil {
-		_ = releaseOwnedPort(globalCtx.AppDB(), rel.ID, rel.Port)
 		_ = dbAppendReleaseEvent(globalCtx.AppDB(), releaseID, "stop", "{}")
 		emit("deploy.release.stopped", map[string]any{
 			"deployment_id": rel.DeploymentID, "release_id": releaseID,
 		})
 		a.cascadeUnregisterRouteForRelease(rel)
+		_ = releaseOwnedPort(globalCtx.AppDB(), rel.ID, rel.Port)
 	}
 	a.registry.Delete(releaseID)
 }
@@ -1130,66 +1162,7 @@ func (a *App) cascadeUnregisterRouteForRelease(rel *Release) {
 	if d == nil || d.Domain == "" || d.CurrentReleaseID == nil || *d.CurrentReleaseID != rel.ID {
 		return
 	}
-	unregisterRouteForDeployment(globalCtx, a, d.Domain)
-}
-
-// sweepPhantomRoutes runs once on boot. It asks the routes app for
-// every route owned by this install + owner_kind=deploy, then drops
-// any whose hostname doesn't match a deployment with a live release
-// in our DB. Catches:
-//
-//   - The marcoschwartz.com class of stale block (release destroyed
-//     but the route never got cleaned by pre-v0.10.0 code).
-//   - Routes that survived an OS-level migration / data restore
-//     where the deploy DB came back but the routes DB was newer.
-//   - Routes for deployments that were destroyed via deploy_destroy
-//     before the cascade-cleanup code existed.
-//
-// Returns the count of routes dropped. Routes whose owner_kind
-// isn't "deploy" — or whose owner_install_id is some other
-// install's — are not touched.
-func (a *App) sweepPhantomRoutes(ctx *sdk.AppCtx) int {
-	if ctx == nil || ctx.PlatformAPI() == nil {
-		return 0
-	}
-	routes, err := ctx.PlatformAPI().ListIngressRoutes()
-	if err != nil {
-		return 0
-	}
-	// Live set: deployments under this install whose domain is set AND
-	// whose current release is still alive. The route is only legitimate
-	// when both halves hold.
-	liveDomains := map[string]bool{}
-	if globalCtx != nil && globalCtx.AppDB() != nil {
-		ds, _ := dbListDeploymentsWithDomain(globalCtx.AppDB())
-		for _, d := range ds {
-			if d.CurrentReleaseID == nil {
-				continue
-			}
-			rel, _ := dbGetRelease(globalCtx.AppDB(), *d.CurrentReleaseID)
-			if rel == nil {
-				continue
-			}
-			if rel.Status == "live" || rel.Status == "starting" {
-				liveDomains[d.Domain] = true
-			}
-		}
-	}
-	dropped := 0
-	for _, r := range routes {
-		if r.OwnerKind != "deploy" {
-			continue
-		}
-		if liveDomains[r.Hostname] {
-			continue
-		}
-		if err := ctx.PlatformAPI().UnexposeIngress(r.Hostname); err != nil {
-			continue
-		}
-		emit("deploy.route.phantom_dropped", map[string]any{"hostname": r.Hostname})
-		dropped++
-	}
-	return dropped
+	a.unregisterDeployment(globalCtx, d)
 }
 
 // probeReady waits up to timeout for `pid` to be the process holding
@@ -1292,15 +1265,13 @@ func (a *App) promoteToLive(releaseID int64, pid, port int) {
 		"deployment_id": rel.DeploymentID, "environment_id": rel.EnvironmentID, "release_id": releaseID, "port": port, "pid": pid,
 	})
 
+	d.CurrentReleaseID = &releaseID
 	if d.Domain != "" {
 		if err := registerRouteForDeployment(globalCtx, a, d); err != nil {
 			return
 		}
 	}
-	var previous int64
-	if globalCtx.AppDB().QueryRow(`SELECT previous_release_id FROM release_runtime WHERE release_id=?`, releaseID).Scan(&previous) == nil && previous > 0 {
-		go a.retirePreviousRelease(releaseID)
-	}
+	a.retirePreviousIfRunning(releaseID)
 }
 
 // runWatchdog re-checks pidOwnsPort for every release in the
@@ -1381,11 +1352,11 @@ func (a *App) markPortOwnerChanged(rel *Release) {
 		"stopped_at": nowUTC(),
 		"error":      fmt.Sprintf("port owner changed: pid %d no longer holds :%d", rel.PID, rel.Port),
 	})
-	_ = releaseOwnedPort(globalCtx.AppDB(), rel.ID, rel.Port)
 	_ = dbAppendReleaseEvent(globalCtx.AppDB(), rel.ID, "crash", `{"reason":"port_owner_changed"}`)
 	emit("deploy.release.crashed", a.crashEventPayload(rel, "port_owner_changed"))
 	a.registry.Delete(rel.ID)
 	a.cascadeUnregisterRouteForRelease(rel)
+	_ = releaseOwnedPort(globalCtx.AppDB(), rel.ID, rel.Port)
 	// Try to bring the deployment back up. Async so the caller (the
 	// watchdog tick) returns immediately; auto-restart respects its
 	// own backoff/cap so a tight loop on the watchdog can't pile up
@@ -1395,141 +1366,120 @@ func (a *App) markPortOwnerChanged(rel *Release) {
 
 // ─── Auto-restart ─────────────────────────────────────────────────
 //
-// When a release flips to crashed (supervisor cmd.Wait error OR
-// watchdog port-owner-changed), try to bring the deployment back up
-// by spawning a new release from the last succeeded build.
-//
-// Capped at autoRestartMaxAttempts within autoRestartWindow to keep
-// a broken release from looping forever. Backoff is exponential:
-// 5s, 30s, 5min between attempts. After the cap the deployment is
-// "paused" — only an operator-driven action (deploy_release /
-// tenant_start) clears the state.
-//
-// Each successful promoteToLive clears the counter so a deployment
-// that genuinely recovers gets a fresh budget on its next crash.
+// A worker revisits durable running intents, including failures from a prior
+// supervisor. Never retry a starting candidate, a retired release or a stop.
+const autoRestartMaxAttempts = 3
 
-const (
-	autoRestartMaxAttempts = 3
-	autoRestartWindow      = 10 * time.Minute
-)
+func (a *App) retryRecoveries(ctx context.Context) error {
+	rows, err := globalCtx.AppDB().Query(`SELECT i.deployment_id,i.environment_id FROM deployment_intents i
+		JOIN releases r ON r.id=i.release_id AND r.deployment_id=i.deployment_id AND COALESCE(r.environment_id,0)=i.environment_id
+		WHERE i.desired_state='running' AND r.provider='' AND r.status IN ('stopped','crashed','failed')`)
+	if err != nil {
+		return err
+	}
+	var pending [][2]int64
+	for rows.Next() {
+		var pair [2]int64
+		if err := rows.Scan(&pair[0], &pair[1]); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, pair)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, pair := range pending {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		a.autoRestart(pair[0], pair[1], "recovery_retry")
+	}
+	return nil
+}
 
-var autoRestartBackoff = []time.Duration{5 * time.Second, 30 * time.Second, 5 * time.Minute}
+func (a *App) recordRecoveryError(rel *Release, cause error) {
+	_, _ = globalCtx.AppDB().Exec(`UPDATE releases SET error=? WHERE id=? AND status IN ('stopped','crashed','failed')`, "recovery failed: "+cause.Error(), rel.ID)
+}
 
-// autoRestart attempts to bring a deployment back up after a crash.
-// Returns silently when:
-//   - the cap is hit (state stays Paused; cleared by operator action)
-//   - backoff window hasn't elapsed since the last attempt
-//   - the deployment isn't restartable (no succeeded build, deleted,
-//     or the operator explicitly stopped it)
-//
-// Fires runRelease against the last succeeded build. Promotion to
-// "live" by the normal probe path then resets the counter.
 func (a *App) autoRestart(deploymentID, environmentID int64, reason string) {
 	if globalCtx == nil || globalCtx.AppDB() == nil {
 		return
 	}
-	stateKey := autoRestartStateKey(deploymentID, environmentID)
+	d, err := a.refreshDeployment(&Deployment{ID: deploymentID, EnvironmentID: environmentID})
+	if err != nil {
+		return
+	}
+	id, err := currentOrIntendedRelease(d)
+	if err != nil || id == 0 || !a.recoveryAllowed(d, id) {
+		return
+	}
+	rel, err := dbGetRelease(globalCtx.AppDB(), id)
+	if err != nil || rel == nil || rel.DeploymentID != deploymentID || rel.EnvironmentID != environmentID || rel.Provider != "" ||
+		(rel.Status != "stopped" && rel.Status != "crashed" && rel.Status != "failed") {
+		return
+	}
+
+	key := autoRestartStateKey(deploymentID, environmentID)
 	a.autoRestartMu.Lock()
 	if a.autoRestartState == nil {
 		a.autoRestartState = map[int64]autoRestartInfo{}
 	}
-	st := a.autoRestartState[stateKey]
-	if st.Paused {
+	st := a.autoRestartState[key]
+	if st.Paused || st.inFlight {
 		a.autoRestartMu.Unlock()
 		return
 	}
 	if st.Attempts >= autoRestartMaxAttempts {
 		st.Paused = true
-		a.autoRestartState[stateKey] = st
+		a.autoRestartState[key] = st
 		a.autoRestartMu.Unlock()
-		_ = dbAppendReleaseEvent(globalCtx.AppDB(), 0, "auto_restart_paused", fmt.Sprintf(`{"deployment_id":%d,"attempts":%d}`, deploymentID, st.Attempts))
-		emit("deploy.auto_restart_paused", map[string]any{
-			"deployment_id": deploymentID, "environment_id": environmentID, "attempts": st.Attempts,
-			"reason": "max_attempts_reached",
-		})
+		_ = dbAppendReleaseEvent(globalCtx.AppDB(), rel.ID, "auto_restart_paused", mustJSON(st))
+		emit("deploy.auto_restart_paused", map[string]any{"deployment_id": deploymentID, "environment_id": environmentID, "attempts": st.Attempts, "reason": rel.Error})
 		return
 	}
-	// Backoff: pick the delay for THIS attempt by attempt count.
-	delay := autoRestartBackoff[st.Attempts]
-	if !st.LastAt.IsZero() && time.Since(st.LastAt) < delay {
-		// Re-fire the trigger after the remaining backoff. Without
-		// this re-schedule, a single crash burst would only get one
-		// restart try.
-		remaining := delay - time.Since(st.LastAt)
+	if !st.LastAt.IsZero() && time.Since(st.LastAt) < (5*time.Second<<st.Attempts) {
 		a.autoRestartMu.Unlock()
-		go func() {
-			time.Sleep(remaining)
-			a.autoRestart(deploymentID, environmentID, reason+"+backoff")
-		}()
 		return
 	}
 	st.Attempts++
 	st.LastAt = time.Now().UTC()
-	a.autoRestartState[stateKey] = st
+	st.inFlight = true
+	a.autoRestartState[key] = st
 	a.autoRestartMu.Unlock()
+	defer func() {
+		a.autoRestartMu.Lock()
+		defer a.autoRestartMu.Unlock()
+		if a.autoRestartState[key].LastAt == st.LastAt {
+			st.inFlight = false
+			a.autoRestartState[key] = st
+		}
+	}()
 
-	// Find the deployment + last succeeded build. project_id from
-	// the deployment row; auto-restart doesn't have a project
-	// context of its own.
-	d, err := dbGetDeploymentByID(globalCtx.AppDB(), deploymentID)
-	if err != nil || d == nil {
-		return
+	emit("deploy.auto_restart_attempted", map[string]any{"deployment_id": deploymentID, "environment_id": environmentID, "build_id": rel.BuildID, "attempt": st.Attempts, "reason": reason})
+	b, err := recoveryBuild(rel)
+	if err == nil && d.CurrentReleaseID == nil && b.EnvironmentID != rel.EnvironmentID {
+		err = errors.New("cross-environment build has no previously promoted release")
 	}
-	if environmentID > 0 {
-		env, err := dbGetEnvironment(globalCtx.AppDB(), environmentID)
-		if err != nil || env == nil {
-			return
+	if err == nil {
+		d = a.releaseConfiguration(d, rel.ID)
+		d.RecoveryReleaseID = rel.ID
+		if d.CurrentReleaseID == nil {
+			// A first launch has not passed readiness yet. Recheck all policies.
+			_, err = a.runRelease(d, b)
+		} else {
+			_, err = a.runServiceRelease(d, b)
 		}
-		d = effectiveDeploymentForEnvironment(d, env)
 	}
-	if d.ArchivedAt != "" {
-		return
+	if err != nil && a.recoveryAllowed(d, rel.ID) {
+		a.recordRecoveryError(rel, err)
+		payload := map[string]any{"deployment_id": deploymentID, "environment_id": environmentID, "attempt": st.Attempts, "error": err.Error()}
+		_ = dbAppendReleaseEvent(globalCtx.AppDB(), rel.ID, "auto_restart_failed", mustJSON(payload))
+		emit("deploy.auto_restart_failed", payload)
 	}
-	recoveryID := int64(0)
-	if d.CurrentReleaseID != nil {
-		recoveryID = *d.CurrentReleaseID
-	}
-	var intended int64
-	var desired string
-	if err := globalCtx.AppDB().QueryRow(`SELECT desired_state,release_id FROM deployment_intents WHERE deployment_id=? AND environment_id=?`, deploymentID, environmentID).Scan(&desired, &intended); err == nil {
-		if desired != "running" {
-			return
-		}
-		recoveryID = intended
-	}
-	rel, err := dbGetRelease(globalCtx.AppDB(), recoveryID)
-	if err != nil || rel == nil || rel.Status == "live" {
-		return
-	}
-	lastBuild, err := dbGetBuild(globalCtx.AppDB(), rel.BuildID)
-	if err != nil || lastBuild == nil || lastBuild.Status != "succeeded" || !buildArtifactAvailable(lastBuild) {
-		return
-	}
-	if !a.recoveryAllowed(d, recoveryID) {
-		return
-	}
-	d = a.releaseConfiguration(d, recoveryID)
-	d.RecoveryReleaseID = recoveryID
-	emit("deploy.auto_restart_attempted", map[string]any{
-		"deployment_id": deploymentID, "environment_id": environmentID, "build_id": lastBuild.ID,
-		"attempt": st.Attempts, "reason": reason,
-	})
-	_, err = a.runRelease(d, lastBuild)
-	if err != nil {
-		_ = dbAppendReleaseEvent(globalCtx.AppDB(), 0, "auto_restart_failed",
-			fmt.Sprintf(`{"deployment_id":%d,"error":%q,"attempt":%d}`, deploymentID, err.Error(), st.Attempts))
-		emit("deploy.auto_restart_failed", map[string]any{
-			"deployment_id": deploymentID, "environment_id": environmentID, "attempt": st.Attempts, "error": err.Error(),
-		})
-	}
-	// Success/failure of runRelease doesn't reset Attempts here —
-	// only promoteToLive does, since "spawn succeeded but release
-	// crashes 10s later" is still failure from auto-restart's POV.
 }
 
-// resetAutoRestart clears the counter for a deployment. Called from
-// promoteToLive when a release reaches live, signalling the
-// deployment is healthy again.
 func (a *App) resetAutoRestart(deploymentID, environmentID int64) {
 	a.autoRestartMu.Lock()
 	defer a.autoRestartMu.Unlock()
@@ -1600,6 +1550,9 @@ func (a *App) deploymentForRelease(rel *Release) (*Deployment, error) {
 	if err != nil || env == nil {
 		return nil, err
 	}
+	if env.DeploymentID != d.ID {
+		return nil, errors.New("release environment belongs to another deployment")
+	}
 	return effectiveDeploymentForEnvironment(d, env), nil
 }
 
@@ -1615,6 +1568,22 @@ func (a *App) allocatePort(hint int, releaseID int64) (int, error) {
 	}
 	listening := systemListeningPorts()
 	targeted := routesTargetedPorts(globalCtx, a)
+	if globalCtx.PlatformAPI() != nil {
+		a.ingressMu.Lock()
+		inv, lookupErr := readIngress(globalCtx)
+		if lookupErr == nil {
+			a.removeStaleRoutes(globalCtx, inv)
+			for _, r := range inv.routes {
+				if port, ok := parseLoopbackPort(r.Target); ok {
+					targeted[port] = true
+				}
+			}
+		}
+		a.ingressMu.Unlock()
+		if lookupErr != nil {
+			return 0, fmt.Errorf("cannot verify ingress port ownership: %w", lookupErr)
+		}
+	}
 
 	// hintConflict spells out exactly why a port can't be taken —
 	// silent fallback was the bug we're fixing here. Operators set

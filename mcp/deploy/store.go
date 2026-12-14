@@ -272,7 +272,7 @@ func dbListDeploymentsWithDomain(db *sql.DB) ([]Deployment, error) {
 		       e.framework, e.build_cmd, e.build_backend, e.build_backend_config_json,
 		       e.start_cmd, e.port_hint, e.env_json, e.target_config_json, e.domain,
 		       e.domain_record_id, COALESCE(e.domain_attached_at,''),
-		       e.current_release_id, COALESCE(e.archived_at,''), e.created_at, e.updated_at,
+		       e.current_release_id, COALESCE(e.archived_at,d.archived_at,''), e.created_at, e.updated_at,
 		       e.id, e.name
 		  FROM deployment_environments e
 		  JOIN deployments d ON d.id = e.deployment_id

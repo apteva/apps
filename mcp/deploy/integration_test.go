@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -36,6 +37,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "hello deploy from port %s\n", port)
+		fmt.Fprint(w, os.Getenv("DEPLOY_FIXTURE_MODE"))
 	})
 	_ = http.ListenAndServe(":"+port, mux)
 }
@@ -60,6 +62,17 @@ func writeFixture(t *testing.T) string {
 	return dir
 }
 
+// Sidecars must see a real ingress inventory before allocating a port.
+// Keep the integration tests independent of the developer's local server.
+func testIngressGateway(t *testing.T) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/apps/callback/ingress/routes", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"routes":[]}`) })
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
 func spawnDeploySidecar(t *testing.T) *tk.Sidecar {
 	t.Helper()
 	return spawnDeploySidecarWithState(t, t.TempDir(), 9300, 9399)
@@ -67,7 +80,7 @@ func spawnDeploySidecar(t *testing.T) *tk.Sidecar {
 
 func spawnDeploySidecarWithState(t *testing.T, dataDir string, portStart, portEnd int) *tk.Sidecar {
 	t.Helper()
-	return tk.SpawnSidecar(t, ".",
+	return tk.SpawnSidecar(t, ".", tk.WithEnv("APTEVA_GATEWAY_URL", testIngressGateway(t)),
 		tk.WithProjectID("test-proj"),
 		tk.WithEnv("DEPLOY_DATA_DIR", dataDir),
 		tk.WithEnv("DB_PATH", filepath.Join(dataDir, "app.db")),
@@ -188,14 +201,17 @@ func TestSidecar_RecoversDeadReleaseAfterRestart(t *testing.T) {
 	src := writeFixture(t)
 	sc := spawnDeploySidecarWithState(t, stateDir, 9500, 9599)
 	out := sc.MCP("deploy_init", map[string]any{
-		"name": "recovery-fixture", "source_kind": "local",
+		"name": "recovery-fixture", "source_kind": "local", "env_json": `{"DEPLOY_FIXTURE_MODE":"production"}`,
 		"source_ref": src, "framework": "go",
 	})
 	dep := out["deployment"].(map[string]any)
 	depID := int64(dep["id"].(float64))
 
-	out = sc.MCP("deploy_build", map[string]any{"id": depID, "release": true})
-	out = awaitBuildResult(t, sc, depID, out, true)
+	sc.MCP("deploy_env_create", map[string]any{"id": depID, "environment": "staging", "env_json": `{"DEPLOY_FIXTURE_MODE":"staging"}`})
+	out = sc.MCP("deploy_build", map[string]any{"id": depID, "environment": "staging"})
+	out = awaitEnvironmentBuild(t, sc, depID, out, false, "staging")
+	stageBuild := out["build"].(map[string]any)
+	out = sc.MCP("deploy_promote", map[string]any{"id": depID, "source_environment": "staging", "target_environment": "production", "build_id": stageBuild["id"]})
 	liveBuild := out["build"].(map[string]any)
 	liveRelease := out["release"].(map[string]any)
 	liveBuildID := int64(liveBuild["id"].(float64))
@@ -249,7 +265,7 @@ func TestSidecar_RecoversDeadReleaseAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recovered release unreachable: %v", err)
 	}
-	if !contains(body, "hello deploy") {
+	if !contains(body, "hello deploy") || !contains(body, "production") {
 		t.Fatalf("unexpected recovered response: %q", body)
 	}
 
@@ -315,7 +331,7 @@ func TestSidecar_FullFlow_Node(t *testing.T) {
 	// process leaking past its sidecar's shutdown can't poison this
 	// run with a stale 9300-bound listener.
 	dataDir := writableTempDir(t)
-	sc := tk.SpawnSidecar(t, ".",
+	sc := tk.SpawnSidecar(t, ".", tk.WithEnv("APTEVA_GATEWAY_URL", testIngressGateway(t)),
 		tk.WithProjectID("test-proj"),
 		tk.WithEnv("DEPLOY_DATA_DIR", dataDir),
 		tk.WithConfig(map[string]string{
@@ -526,6 +542,11 @@ var execLookPath = func(name string) (string, error) {
 // Build submission is asynchronous. Observe the durable record and its matching release.
 func awaitBuildResult(t *testing.T, sc *tk.Sidecar, deploymentID int64, out map[string]any, release bool) map[string]any {
 	t.Helper()
+	return awaitEnvironmentBuild(t, sc, deploymentID, out, release, "production")
+}
+
+func awaitEnvironmentBuild(t *testing.T, sc *tk.Sidecar, deploymentID int64, out map[string]any, release bool, env string) map[string]any {
+	t.Helper()
 	build, ok := out["build"].(map[string]any)
 	if !ok {
 		t.Fatalf("no build in submission: %v", out)
@@ -533,7 +554,7 @@ func awaitBuildResult(t *testing.T, sc *tk.Sidecar, deploymentID int64, out map[
 	id := build["id"].(float64)
 	deadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
-		status := sc.MCP("deploy_status", map[string]any{"id": deploymentID})
+		status := sc.MCP("deploy_status", map[string]any{"id": deploymentID, "environment": env})
 		if builds, ok := status["builds"].([]any); ok {
 			for _, item := range builds {
 				b, ok := item.(map[string]any)
@@ -554,6 +575,6 @@ func awaitBuildResult(t *testing.T, sc *tk.Sidecar, deploymentID int64, out map[
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatalf("build %v did not finish/release: %v", id, sc.MCP("deploy_status", map[string]any{"id": deploymentID}))
+	t.Fatalf("build %v did not finish/release: %v", id, sc.MCP("deploy_status", map[string]any{"id": deploymentID, "environment": env}))
 	return out
 }

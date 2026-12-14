@@ -276,6 +276,8 @@ type sourceTestsPlatform struct {
 	sentSource any
 }
 
+func (p *sourceTestsPlatform) ListIngressRoutes() ([]sdk.IngressRoute, error) { return nil, nil }
+
 func (p *sourceTestsPlatform) WhoAmI() (*sdk.InstallIdentity, error) {
 	return &sdk.InstallIdentity{}, nil
 }

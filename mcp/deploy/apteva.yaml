@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: deploy
 display_name: Deploy
-version: 0.33.0
+version: 0.34.0
 description: |
   Build and release services, mobile apps, and arbitrary artifacts from Code
   or local sources using local and external build backends. Generic command
@@ -11,6 +11,10 @@ description: |
 
   Supports source kinds {code, local} and frameworks
   {go, node, bun, static, blank, android, ios, macos, command}.
+  v0.34.0 recovers promoted builds with the target environment's saved
+  settings, retries failed recovery with bounded backoff, and reports
+  unexpected stops. Deploy updates domain aliases together and checks
+  public HTTPS endpoints for routing, status and content failures.
   v0.33.0 records each build's source before build commands run: a source
   digest computed like Workspaces, lockfile hashes per package folder and the
   Code snapshot, or a kept tar.gz for local sources (deploy_build_source).
@@ -252,6 +256,10 @@ provides:
       icon: rocket
       entry: /ui/DeployPanel.mjs
   workers:
+    - name: public_health
+      schedule: "@every 1m"
+    - name: service_recovery
+      schedule: "@every 5s"
     - name: ingress_sync
       schedule: "@every 15s"
     - name: mobile_release_sync
@@ -263,7 +271,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: deploy/v0.33.0
+    ref: deploy/v0.34.0
     entry: mcp/deploy
   port: 8080
   health_check: /health

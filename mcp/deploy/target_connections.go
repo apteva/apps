@@ -8,6 +8,9 @@ import (
 )
 
 type genericTargetConfig struct {
+	PublicHealth  publicHealthConfig    `json:"public_health,omitzero"`
+	DomainAliases []string              `json:"domain_aliases,omitempty"`
+	DisableWWW    bool                  `json:"disable_www,omitempty"`
 	TestsGate     *testsReleaseGate     `json:"tests_gate,omitempty"`
 	Connections   map[string]int64      `json:"connections,omitempty"`
 	Pipeline      *commandPipeline      `json:"pipeline,omitempty"`
@@ -118,6 +121,17 @@ func validateBuildDestination(d *Deployment, b *Build) error {
 }
 
 func validateGenericTarget(t genericTargetConfig) error {
+	if err := t.PublicHealth.validate(); err != nil {
+		return err
+	}
+	if len(t.DomainAliases) > 32 {
+		return errors.New("too many domain aliases")
+	}
+	for _, host := range t.DomainAliases {
+		if !validPublicHost(canonicalHost(host)) {
+			return fmt.Errorf("invalid domain alias %q", host)
+		}
+	}
 	if err := t.TestsGate.validate(); err != nil {
 		return err
 	}

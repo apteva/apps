@@ -3,16 +3,17 @@ package main
 import (
 	"context"
 	"errors"
-	sdk "github.com/apteva/app-sdk"
+	"slices"
 	"time"
+
+	sdk "github.com/apteva/app-sdk"
 )
 
+// Caller holds ingressMu across the entire hostname set.
 func (a *App) queueIngress(ctx *sdk.AppCtx, hostname, project, target string, releaseID int64) error {
 	if ctx == nil || ctx.AppDB() == nil || ctx.PlatformAPI() == nil {
 		return errors.New("ingress platform unavailable")
 	}
-	a.ingressMu.Lock()
-	defer a.ingressMu.Unlock()
 	_, err := ctx.AppDB().Exec(`INSERT INTO ingress_work(hostname,project_id,release_id,target,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(hostname) DO UPDATE SET project_id=excluded.project_id,release_id=excluded.release_id,target=excluded.target,last_error='',applied_at='',updated_at=excluded.updated_at`, hostname, project, releaseID, target, nowUTC())
 	if err != nil {
 		return err
@@ -38,7 +39,7 @@ func (a *App) applyIngress(ctx *sdk.AppCtx, hostname, project, target string, re
 				d = effectiveDeploymentForEnvironment(d, env)
 			}
 		}
-		if lookupErr != nil || d == nil || d.CurrentReleaseID == nil || *d.CurrentReleaseID != releaseID || d.Domain != hostname {
+		if lookupErr != nil || d == nil || d.CurrentReleaseID == nil || *d.CurrentReleaseID != releaseID || d.ProjectID != project || !slices.Contains(deploymentHosts(d), hostname) || target != releaseTarget(rel) {
 			return errors.New("ingress target was superseded")
 		}
 		if !pidOwnsPort(rel.PID, rel.Port) {
@@ -60,44 +61,27 @@ func (a *App) applyIngress(ctx *sdk.AppCtx, hostname, project, target string, re
 func (a *App) reconcileIngress(ctx context.Context) error {
 	a.ingressMu.Lock()
 	defer a.ingressMu.Unlock()
-	db := globalCtx.AppDB()
-	rows, err := db.Query(`SELECT hostname,project_id,target,release_id FROM ingress_work WHERE applied_at='' ORDER BY updated_at LIMIT 100`)
+	inv, err := readIngress(globalCtx)
 	if err != nil {
 		return err
 	}
-	type item struct {
-		host, project, target string
-		id                    int64
-	}
-	var work []item
-	for rows.Next() {
-		var i item
-		if err = rows.Scan(&i.host, &i.project, &i.target, &i.id); err != nil {
-			rows.Close()
+	a.removeStaleRoutes(globalCtx, inv)
+	var failures []error
+	for i := range inv.deployments {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		work = append(work, i)
-	}
-	rows.Close()
-	var first error
-	for _, i := range work {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err = a.applyIngress(globalCtx, i.host, i.project, i.target, i.id); err != nil {
-			if first == nil {
-				first = err
-			}
+		d := &inv.deployments[i]
+		if d.ArchivedAt != "" || d.CurrentReleaseID == nil {
 			continue
 		}
-		if i.id > 0 {
-			var previous int64
-			if db.QueryRow(`SELECT previous_release_id FROM release_runtime WHERE release_id=?`, i.id).Scan(&previous) == nil && previous > 0 {
-				go a.retirePreviousRelease(i.id)
-			}
+		if err := a.publishRoutes(globalCtx, inv, d, true); err != nil {
+			failures = append(failures, err)
+			continue
 		}
+		a.retirePreviousIfRunning(*d.CurrentReleaseID)
 	}
-	return first
+	return errors.Join(failures...)
 }
 func (a *App) restorePreviousIntent(rel *Release) {
 	if rel == nil {

@@ -175,7 +175,7 @@ test("artifact targets show channel publication separately from availability", a
     if(path.endsWith("/deployments/3"))return Response.json({deployment:artifact,builds:[],releases:[release],current_release:null,environments:[{id:1,name:"production"}]});
     return Response.json({});
   }});
-  const browser=await chromium.launch({headless:true});
+  const browser=await chromium.launch({headless:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE});
   try {
     const page=await browser.newPage();await page.goto(server.url.href);
     await page.getByText("Package",{exact:true}).click();
@@ -187,3 +187,36 @@ test("artifact targets show channel publication separately from availability", a
     expect(await page.getByRole("button",{name:"+ Attach domain",exact:true}).count()).toBe(0);
   } finally {await browser.close();server.stop(true);}
 });
+
+test("health shows each failing public hostname in the selected environment", async () => {
+  const unhealthy = ["example.com", "www.example.com", "stage.example.com"].map((domain, i) => ({
+    deployment_id: 1, release_id: i === 2 ? 11 : 10,
+    environment: i === 2 ? "staging" : "production",
+    domain, status: "public_unhealthy", reason: "Content signature missing",
+    unhealthy_for_s: 30, auto_restart: {Attempts: 0, Paused: false},
+  }));
+  const server = Bun.serve({hostname:"127.0.0.1",port:0,fetch(req) {
+    const path = new URL(req.url).pathname;
+    if (path === "/") return new Response('<div id="root"></div><script type="module" src="/host.js"></script>',{headers:{"content-type":"text/html"}});
+    if (path === "/host.js") return new Response(bundle,{headers:{"content-type":"text/javascript"}});
+    if (path.endsWith("/health")) return Response.json({unhealthy});
+    if (path.endsWith("/deployments")) return Response.json({deployments:[deployment(1)]});
+    if (path.endsWith("/deployments/1")) return Response.json({deployment:deployment(1),builds:[],releases:[],environments:[{id:1,name:"production"},{id:2,name:"staging"}]});
+    return Response.json({});
+  }});
+  const browser = await chromium.launch({headless:true,executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE});
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.goto(server.url.href);
+    await page.locator("aside li").filter({hasText:"Alpha"}).click();
+    await page.getByText(/^www\.example\.com failed its public check/).waitFor();
+    expect(await page.getByText(/Content signature missing/).count()).toBe(2);
+    await page.getByLabel("Environment", {exact:true}).selectOption("staging");
+    await page.getByText(/^stage\.example\.com failed its public check/).waitFor();
+    expect(await page.getByText(/Content signature missing/).count()).toBe(1);
+  } finally {
+    await browser.close();
+    server.stop(true);
+  }
+}, 20000);

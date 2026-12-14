@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/apteva/app-sdk"
 	tk "github.com/apteva/app-sdk/testkit"
@@ -311,4 +314,139 @@ func hasReleaseEvent(t *testing.T, ctx *sdk.AppCtx, releaseID int64, kind string
 		t.Fatal(err)
 	}
 	return count > 0
+}
+
+func TestPromotedStagingBuildRecoversWithProductionConfig(t *testing.T) {
+	a, ctx, d, prod, _ := auditApp(t)
+	db := ctx.AppDB()
+	if err := dbUpdateEnvironment(db, prod.ID, map[string]any{"env_json": `{"MODE":"production"}`, "start_cmd": "prod-start"}); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := dbCreateEnvironment(db, d.ID, CreateEnvironmentInput{Name: "staging", EnvJSON: `{"MODE":"staging"}`, StartCmd: "stage-start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := createBootRecoveryBuild(t, ctx, a.dataDir, d.ID, stage.ID, "promoted")
+	out, err := a.toolPromote(ctx, map[string]any{"_project_id": "p1", "name": d.Name, "source_environment": "staging", "target_environment": "production"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := out.(map[string]any)["release"].(*Release)
+	a.promoteToLive(r.ID, r.PID, r.Port)
+	createBootRecoveryBuild(t, ctx, a.dataDir, d.ID, stage.ID, "unapproved")
+	// The production release's frozen configuration wins over pending edits.
+	if err := dbUpdateEnvironment(db, prod.ID, map[string]any{"start_cmd": "pending-edit"}); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &bootRecoveryRuntime{adoptErr: errors.New("supervisor restarted")}
+	next := &App{dataDir: a.dataDir, runtime: restarted, registry: NewSupervisorRegistry(), portRangeStart: r.Port, portRangeEnd: r.Port}
+	if err := next.reconcileReleases(); err != nil {
+		t.Fatal(err)
+	}
+	starts := restarted.started()
+	if len(starts) != 1 || starts[0].EnvironmentID != prod.ID || starts[0].ArtifactDir != b.ArtifactPath || starts[0].Env["MODE"] != "production" || starts[0].StartCmd != "prod-start" {
+		t.Fatalf("recovered %+v", starts)
+	}
+	fresh, _ := dbGetEnvironment(db, prod.ID)
+	if fresh.CurrentReleaseID == nil || *fresh.CurrentReleaseID != r.ID {
+		t.Fatalf("premature promotion: %+v", fresh)
+	}
+}
+
+func TestRecoveryRejectsForeignDeploymentBuild(t *testing.T) {
+	a, ctx, d, e, rt := auditApp(t)
+	other, err := dbCreateDeployment(ctx.AppDB(), "p2", CreateDeploymentInput{Name: "foreign", SourceKind: "local", SourceRef: "/other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := createBootRecoveryBuild(t, ctx, a.dataDir, other.ID, 0, "foreign")
+	rel := createBootRecoveryRelease(t, ctx, d.ID, e.ID, b.ID, a.portRangeStart)
+	if _, err := a.recoverBootOrphan(rel); err == nil || len(rt.started()) != 0 {
+		t.Fatalf("foreign build accepted: %v", err)
+	}
+}
+
+func healthJSON(t *testing.T, a *App, ctx *sdk.AppCtx, project string) string {
+	t.Helper()
+	v, err := a.toolHealth(ctx, map[string]any{"_project_id": project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mustJSON(v.(map[string]any)["unhealthy"])
+}
+
+func TestRecoveryHealthBackoffAndStop(t *testing.T) {
+	a, ctx, d, e, rt := auditApp(t)
+	b := createBootRecoveryBuild(t, ctx, a.dataDir, d.ID, e.ID, "released")
+	rel := createBootRecoveryRelease(t, ctx, d.ID, e.ID, b.ID, a.portRangeStart)
+	rt.adoptErr = errors.New("gone")
+	rt.startErr = errors.New("exec failed")
+	if err := a.reconcileReleases(); err != nil {
+		t.Fatal(err)
+	}
+	if got := healthJSON(t, a, ctx, "p1"); !strings.Contains(got, `"status":"stopped"`) || !strings.Contains(got, "exec failed") {
+		t.Fatal(got)
+	}
+	key := autoRestartStateKey(d.ID, e.ID)
+	tick := func() {
+		t.Helper()
+		if err := a.retryRecoveries(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < autoRestartMaxAttempts; i++ {
+		tick()
+		if n := len(rt.started()); n != i+1 {
+			t.Fatalf("premature retry %d", n)
+		}
+		st := a.autoRestartState[key]
+		st.LastAt = time.Now().Add(-(5 * time.Second << i))
+		a.autoRestartState[key] = st
+		tick()
+	}
+	tick()
+	if got := healthJSON(t, a, ctx, "p1"); !strings.Contains(got, "auto_restart_paused") || !strings.Contains(got, "exec failed") || len(rt.started()) != 4 {
+		t.Fatal(got, len(rt.started()))
+	}
+	if err := a.setIntent(effectiveDeploymentForEnvironment(d, e), "stopped", 0); err != nil {
+		t.Fatal(err)
+	}
+	a.resetAutoRestart(d.ID, e.ID)
+	tick()
+	if got := healthJSON(t, a, ctx, "p1"); got != "[]" || len(rt.started()) != 4 {
+		t.Fatalf("operator stop for %d ignored: %s", rel.ID, got)
+	}
+}
+
+func TestRetryRecoversStoppedPromotedReleaseAfterUpgrade(t *testing.T) {
+	a, ctx, d, prod, rt := auditApp(t)
+	db := ctx.AppDB()
+	stage, err := dbCreateEnvironment(db, d.ID, CreateEnvironmentInput{Name: "staging"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := createBootRecoveryBuild(t, ctx, a.dataDir, d.ID, stage.ID, "previous")
+	orphan := createBootRecoveryRelease(t, ctx, d.ID, prod.ID, b.ID, a.portRangeStart)
+	if err := a.setIntent(effectiveDeploymentForEnvironment(d, prod), "running", orphan.ID); err != nil {
+		t.Fatal(err)
+	}
+	a.markStopped(orphan.ID)
+	createBootRecoveryBuild(t, ctx, a.dataDir, d.ID, prod.ID, "never released")
+	for range 2 {
+		if err := a.retryRecoveries(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	starts := rt.started()
+	if len(starts) != 1 || starts[0].ArtifactDir != b.ArtifactPath || starts[0].EnvironmentID != prod.ID {
+		t.Fatalf("starts %+v", starts)
+	}
+	r, err := dbGetRelease(db, starts[0].ReleaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.promoteToLive(r.ID, r.PID, r.Port)
+	if got := healthJSON(t, a, ctx, "p1"); got != "[]" {
+		t.Fatal(got)
+	}
 }
