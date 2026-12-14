@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -562,7 +563,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name: "deploy_health", Handler: a.toolHealth,
-			Description: "Health snapshot for this project's deployments plus build-artifact retention status. Returns deployments whose current release is crashed/failed, or stuck in starting, or auto-restart paused. Includes how long each has been unhealthy and the auto-restart attempt count. Designed for a jobs cron / alert worker to poll on a tight interval: an empty `unhealthy` list means releases are fine. Args: (none, project_id from context).",
+			Description: "Health snapshot for this project's deployments plus build-artifact retention status. Returns deployments whose current release is unexpectedly stopped, crashed, failed, stuck starting, paused or publicly unhealthy. Includes how long each has been unhealthy and the auto-restart attempt count. Designed for a jobs cron / alert worker to poll on a tight interval: an empty `unhealthy` list means releases are fine. Args: (none, project_id from context).",
 			InputSchema: map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -1459,15 +1460,8 @@ func (a *App) toolListRoutes(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	return map[string]any{"routes": out, "count": len(out)}, nil
 }
 
-// toolHealth returns a snapshot of unhealthy deployments for polling
-// alert sinks (jobs cron, watchman). A deployment is unhealthy if
-// any of: current_release is crashed/failed, current release is
-// stuck in starting > 2min, or auto-restart is paused.
-//
-// Returns an empty `unhealthy` list when everything is fine — the
-// caller's alert rule is "len(unhealthy) > 0 → page". Designed to be
-// cheap to poll: a single dbListDeployments + one dbGetRelease per
-// deployment.
+// toolHealth includes the latest asynchronous public checks. No outbound
+// request runs on the panel or alert sink's polling path.
 func (a *App) toolHealth(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	pid, err := resolveProjectFromArgs(args)
 	if err != nil {
@@ -1483,13 +1477,17 @@ func (a *App) toolHealth(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		Environment   string          `json:"environment,omitempty"`
 		Name          string          `json:"name"`
 		Domain        string          `json:"domain,omitempty"`
-		Status        string          `json:"status"` // crashed | failed | starting_stuck | auto_restart_paused
+		Status        string          `json:"status"`
 		ReleaseID     int64           `json:"release_id,omitempty"`
 		Reason        string          `json:"reason,omitempty"`
 		UnhealthyForS int             `json:"unhealthy_for_s"` // seconds since the bad state began
 		AutoRestart   autoRestartInfo `json:"auto_restart"`
 	}
 	out := []unhealthyEntry{}
+	checks := []publicHealthResult{}
+	a.publicMu.RLock()
+	public := a.publicResults
+	a.publicMu.RUnlock()
 	now := time.Now().UTC()
 	for _, d := range deps {
 		envs, err := dbListEnvironments(ctx.AppDB(), d.ID, false)
@@ -1503,25 +1501,44 @@ func (a *App) toolHealth(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 			a.autoRestartMu.Lock()
 			ar := a.autoRestartState[autoRestartStateKey(d.ID, env.ID)]
 			a.autoRestartMu.Unlock()
-			if ar.Paused {
-				out = append(out, unhealthyEntry{
-					DeploymentID: d.ID, EnvironmentID: env.ID, Environment: env.Name,
-					Name: d.Name, Domain: effective.Domain,
-					Status: "auto_restart_paused", Reason: "max attempts reached",
-					AutoRestart: ar,
-				})
+			id, err := currentOrIntendedRelease(effective)
+			if err != nil {
+				return nil, err
+			}
+			if id == 0 {
 				continue
 			}
-			if effective.CurrentReleaseID == nil {
-				continue // no release ever → not unhealthy, just unbooted
+			rel, err := dbGetRelease(ctx.AppDB(), id)
+			if err != nil {
+				return nil, err
 			}
-			rel, _ := dbGetRelease(ctx.AppDB(), *effective.CurrentReleaseID)
-			if rel == nil {
+			if rel == nil || rel.DeploymentID != d.ID || rel.EnvironmentID != env.ID {
 				continue
+			}
+			if rel.Status == "stopped" || ar.Paused {
+				var desired string
+				err := ctx.AppDB().QueryRow(`SELECT desired_state FROM deployment_intents WHERE deployment_id=? AND environment_id=?`, d.ID, env.ID).Scan(&desired)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return nil, err
+				}
+				if desired != "running" {
+					continue
+				}
 			}
 			var entry *unhealthyEntry
 			switch rel.Status {
-			case "crashed", "failed":
+			case "live":
+				for _, host := range deploymentHosts(effective) {
+					result, ok := public[publicCheckKey{rel.ID, host}]
+					if !ok || result.ReleaseID != rel.ID {
+						continue
+					}
+					checks = append(checks, result)
+					if result.Reason != "" {
+						out = append(out, unhealthyEntry{DeploymentID: d.ID, EnvironmentID: env.ID, Environment: env.Name, Name: d.Name, Domain: host, Status: "public_unhealthy", ReleaseID: rel.ID, Reason: result.Reason, UnhealthyForS: int(now.Sub(result.Since).Seconds()), AutoRestart: ar})
+					}
+				}
+			case "crashed", "failed", "stopped":
 				since := 0
 				if t, err := time.Parse(time.RFC3339, rel.StoppedAt); err == nil {
 					since = int(now.Sub(t).Seconds())
@@ -1532,6 +1549,10 @@ func (a *App) toolHealth(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 					Status: rel.Status, ReleaseID: rel.ID,
 					Reason: rel.Error, UnhealthyForS: since,
 					AutoRestart: ar,
+				}
+				if ar.Paused {
+					entry.Status = "auto_restart_paused"
+					entry.Reason = "max attempts reached: " + rel.Error
 				}
 			case "starting":
 				startedAt, _ := time.Parse(time.RFC3339, rel.StartedAt)
@@ -1582,8 +1603,9 @@ func (a *App) toolHealth(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		})
 	}
 	return map[string]any{
-		"unhealthy": out,
-		"count":     len(out),
+		"unhealthy":     out,
+		"public_checks": checks,
+		"count":         len(out),
 		"cloud_builds": map[string]any{
 			"active": activeCloudBuilds,
 			"count":  len(activeCloudBuilds),

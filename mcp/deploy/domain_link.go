@@ -452,7 +452,7 @@ func (a *App) detachDomain(ctx *sdk.AppCtx, d *Deployment) error {
 	}
 	// Drop the route entry so apteva-server stops proxying to a
 	// deployment the user just severed from its domain.
-	unregisterRouteForDeployment(ctx, a, d.Domain)
+	a.unregisterDeployment(ctx, d)
 	emit("deploy.domain.detached", map[string]any{
 		"deployment_id": d.ID, "fqdn": d.Domain,
 	})
@@ -650,20 +650,47 @@ func registerRouteForDeployment(ctx *sdk.AppCtx, app *App, d *Deployment) error 
 	if d == nil || d.Domain == "" || d.CurrentReleaseID == nil {
 		return nil
 	}
+	app.ingressMu.Lock()
+	defer app.ingressMu.Unlock()
+	inv, err := readIngress(ctx)
+	if err != nil {
+		return err
+	}
+	return app.publishRoutes(ctx, inv, d, false)
+}
+
+func (app *App) publishRoutes(ctx *sdk.AppCtx, inv *ingressInventory, d *Deployment, onlyChanges bool) error {
 	rel, err := dbGetRelease(ctx.AppDB(), *d.CurrentReleaseID)
-	if err != nil {
+	if err != nil || rel == nil || rel.Status != "live" {
 		return err
 	}
-	if rel == nil || rel.Status != "live" {
-		return nil
+	if rel.DeploymentID != d.ID || rel.EnvironmentID != d.EnvironmentID {
+		return errors.New("release does not belong to route owner")
 	}
-	err = app.queueIngress(ctx, d.Domain, d.ProjectID, fmt.Sprintf("http://127.0.0.1:%d", rel.Port), rel.ID)
-	if err != nil {
-		emit("deploy.route.register_failed", map[string]any{"deployment_id": d.ID, "fqdn": d.Domain, "error": err.Error()})
-		return err
+	var failures []error
+	for _, host := range deploymentHosts(d) {
+		err := inv.checkOwner(host, d)
+		if err == nil {
+			target := releaseTarget(rel)
+			if observed := inv.routes[host].Target; onlyChanges && observed != "" && observed != target {
+				emit("deploy.route.mismatch", map[string]any{"deployment_id": d.ID, "environment_id": d.EnvironmentID, "release_id": rel.ID, "hostname": host, "expected": target, "actual": observed})
+			}
+			if onlyChanges && inv.routes[host].Target == target {
+				var applied string
+				if ctx.AppDB().QueryRow(`SELECT applied_at FROM ingress_work WHERE hostname=? AND release_id=? AND target=?`, host, rel.ID, target).Scan(&applied) == nil && applied != "" {
+					continue
+				}
+			}
+			err = app.queueIngress(ctx, host, d.ProjectID, target, rel.ID)
+		}
+		if err != nil {
+			failures = append(failures, err)
+			emit("deploy.route.register_failed", map[string]any{"deployment_id": d.ID, "fqdn": host, "error": err.Error()})
+			continue
+		}
+		emit("deploy.route.registered", map[string]any{"deployment_id": d.ID, "fqdn": host, "port": rel.Port})
 	}
-	emit("deploy.route.registered", map[string]any{"deployment_id": d.ID, "fqdn": d.Domain, "port": rel.Port})
-	return nil
+	return errors.Join(failures...)
 }
 func unregisterRouteForDeployment(ctx *sdk.AppCtx, app *App, fqdn string) {
 	if fqdn == "" || ctx == nil || app == nil {

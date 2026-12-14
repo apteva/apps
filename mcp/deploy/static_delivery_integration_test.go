@@ -16,11 +16,11 @@ import (
 )
 
 func TestSidecar_StaticDeliveryBuildReleaseTransitionDestroy(t *testing.T) {
-	src, dataDir := writableTempDir(t), t.TempDir()
+	src, dataDir := writableTempDir(t), writableTempDir(t)
 	oldAsset := strings.Repeat("console.log('old released chunk');\n", 500)
 	mkFile(t, filepath.Join(src, "index.html"), "old HTML")
 	mkFile(t, filepath.Join(src, "assets", "app-1234abcd.js"), oldAsset)
-	sc := tk.SpawnSidecar(t, ".", tk.WithProjectID("static-delivery-test"),
+	sc := tk.SpawnSidecar(t, ".", tk.WithEnv("APTEVA_GATEWAY_URL", testIngressGateway(t)), tk.WithProjectID("static-delivery-test"),
 		tk.WithEnv("DEPLOY_DATA_DIR", dataDir),
 		tk.WithConfig(map[string]string{"port_range_start": "9600", "port_range_end": "9699"}))
 	out := sc.MCP("deploy_init", map[string]any{"name": "static-delivery", "source_kind": "local", "source_ref": src, "framework": "static"})
@@ -54,7 +54,7 @@ func TestSidecar_StaticDeliveryBuildReleaseTransitionDestroy(t *testing.T) {
 	}
 	mkFile(t, filepath.Join(src, "assets", "app-9876dcba.js"), "new chunk")
 	_, port := buildRelease()
-	if err := os.RemoveAll(firstPath); err != nil {
+	if err := removeArtifactTree(firstPath); err != nil {
 		t.Fatal(err)
 	}
 	base := "http://127.0.0.1:" + strconv.Itoa(port)

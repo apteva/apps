@@ -528,7 +528,8 @@ interface UnhealthyEntry {
   deployment_id: number;
   name: string;
   domain?: string;
-  status: "crashed" | "failed" | "starting_stuck" | "auto_restart_paused";
+  environment?: string;
+  status: "crashed" | "failed" | "stopped" | "starting_stuck" | "auto_restart_paused" | "public_unhealthy";
   release_id?: number;
   reason?: string;
   unhealthy_for_s: number;
@@ -710,7 +711,7 @@ export default function DeployPanel({ projectId, installId }: NativePanelProps) 
   const [meta, setMeta] = useState<MetaInfo | null>(null);
   const [showAttachDomain, setShowAttachDomain] = useState(false);
   const [showEditConfig, setShowEditConfig] = useState(false);
-  const [health, setHealth] = useState<Record<number, UnhealthyEntry>>({});
+  const [health, setHealth] = useState<Record<number, UnhealthyEntry[]>>({});
   const [mobileChannel, setMobileChannel] = useState("internal");
   const [submitForReview, setSubmitForReview] = useState(false);
   const [mobileSigning, setMobileSigning] = useState<MobileSigningSetup | null>(null);
@@ -879,6 +880,9 @@ export default function DeployPanel({ projectId, installId }: NativePanelProps) 
         ev.topic === "deploy.release.live" ||
         ev.topic === "deploy.release.stopped" ||
         ev.topic === "deploy.release.failed" ||
+        ev.topic === "deploy.boot_recovery_failed" ||
+        ev.topic === "deploy.public_health.failed" ||
+        ev.topic === "deploy.public_health.recovered" ||
         ev.topic === "deploy.auto_restart_paused" ||
         ev.topic === "deploy.auto_restart_attempted" ||
         ev.topic === "deploy.auto_restart_failed" ||
@@ -889,14 +893,12 @@ export default function DeployPanel({ projectId, installId }: NativePanelProps) 
     }
   });
 
-  // Health snapshot poll. Unhealthy = crashed/failed/starting_stuck/
-  // auto_restart_paused. Cheap (~one query per deployment) so a 15s
-  // tick is fine; events bump it sooner when state actually changes.
+  // Public checks run on the server. Poll the latest snapshot between events.
   const loadHealth = useCallback(async () => {
     try {
       const r = await api<{ unhealthy?: UnhealthyEntry[] }>("GET", "/health");
-      const byID: Record<number, UnhealthyEntry> = {};
-      (r.unhealthy || []).forEach((u) => { byID[u.deployment_id] = u; });
+      const byID: Record<number, UnhealthyEntry[]> = {};
+      (r.unhealthy || []).forEach((u) => { (byID[u.deployment_id] ??= []).push(u); });
       setHealth(byID);
     } catch {
       // Backend may be on an older version without /api/health. Surface
@@ -1359,17 +1361,13 @@ export default function DeployPanel({ projectId, installId }: NativePanelProps) 
                     {health[d.id] ? (
                       <span
                         className={`text-[10px] px-1 py-0.5 rounded ${
-                          health[d.id].status === "auto_restart_paused"
+                          health[d.id].some(u => u.status === "auto_restart_paused")
                             ? "bg-yellow/20 text-yellow"
                             : "bg-red/20 text-red"
                         }`}
-                        title={
-                          health[d.id].status === "auto_restart_paused"
-                            ? `Auto-restart paused after ${health[d.id].auto_restart.Attempts} attempts`
-                            : `${health[d.id].status}${health[d.id].reason ? `: ${health[d.id].reason}` : ""}`
-                        }
+                        title={health[d.id].map(u => [u.environment, u.domain, u.status, u.reason].filter(Boolean).join(" · ")).join("\n")}
                       >
-                        {health[d.id].status === "auto_restart_paused" ? "paused" : "!"}
+                        {health[d.id].some(u => u.status === "auto_restart_paused") ? "paused" : "!"}
                       </span>
                     ) : d.current_release_id ? (
                       <span className="text-[10px] px-1 py-0.5 rounded bg-green/15 text-green">live</span>
@@ -1542,13 +1540,14 @@ export default function DeployPanel({ projectId, installId }: NativePanelProps) 
                 className="px-2 py-1 text-xs border border-red text-red/70 rounded hover:bg-red/10"
               >Destroy</button>
             </header>
-            {health[detail.deployment.id] && (
+            {health[detail.deployment.id]?.filter(u => !u.environment || u.environment === environment).map(u => (
               <UnhealthyBar
-                entry={health[detail.deployment.id]}
+                key={`${u.release_id}-${u.domain}`}
+                entry={u}
                 onRestart={handleRestart}
                 busy={busy}
               />
-            )}
+            ))}
             {mobile && (
               <section className="px-4 py-2 border-b border-border flex items-center gap-3 text-xs flex-wrap">
                 <span className="text-text-dim uppercase">{detail.deployment.target_kind} signing</span>
@@ -3708,8 +3707,10 @@ function UnhealthyBar({
     ? "bg-yellow/10 border-yellow/40 text-yellow"
     : "bg-red/10 border-red/40 text-red";
   const label =
-    entry.status === "auto_restart_paused"
-      ? `Auto-restart paused after ${entry.auto_restart.Attempts} attempt${entry.auto_restart.Attempts === 1 ? "" : "s"}. Fix the config and restart manually to clear.`
+    entry.status === "public_unhealthy"
+      ? `${entry.domain} failed its public check. ${entry.reason || ""}`
+      : entry.status === "auto_restart_paused"
+      ? `Auto-restart paused after ${entry.auto_restart.Attempts} attempt${entry.auto_restart.Attempts === 1 ? "" : "s"}. ${entry.reason || ''} Check the cause before restarting.`
       : entry.status === "starting_stuck"
         ? `Release stuck in "starting" for ${formatDurationSeconds(entry.unhealthy_for_s)} — pid never owned the port.`
         : `Release ${entry.status}${entry.reason ? `: ${entry.reason}` : ""} (${formatDurationSeconds(entry.unhealthy_for_s)} ago).`;
@@ -3722,12 +3723,12 @@ function UnhealthyBar({
           attempts: {entry.auto_restart.Attempts}
         </span>
       )}
-      <button
+      {entry.status !== "public_unhealthy" && <button
         type="button"
         onClick={onRestart}
         disabled={busy}
         className="px-2 py-0.5 text-[11px] border border-current rounded hover:bg-current/10 disabled:opacity-40"
-      >Restart now</button>
+      >Restart now</button>}
     </div>
   );
 }

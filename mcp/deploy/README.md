@@ -551,6 +551,66 @@ trusted code should use this runtime; environment filtering is not OS isolation.
 Container/user isolation and hard CPU/memory/disk quotas require a separate
 runtime. `DockerRuntime` and `SSHRuntime` are not implemented.
 
+### Recovery and health checks
+
+A build promoted from staging retains its source environment. After a
+supervisor restart, Deploy checks the current release and running intent,
+verifies the build belongs to the deployment, and starts that artifact with
+the saved production configuration. Readiness must pass before the new
+release takes traffic. A newer build alone cannot change the recovery target.
+
+After a failed boot recovery, the worker retries up to three times with
+minimum delays of 5, 10 and 20 seconds. It checks every five seconds.
+A stop cancels recovery. A new operator release or five minutes of stable
+service clears the retry counter. The counter resets on supervisor restart.
+The running intent and last failure survive in the database. Poll
+`deploy_health` or `GET /api/health` for unexpected stops, paused retries
+and the failure reason.
+
+### Public domains and aliases
+
+Deploy manages ingress for the primary domain and adds `www` for a
+registrable apex such as `example.co.uk`. Subdomains such as
+`api.example.co.uk` get no implicit alias. Point each alias's DNS at the
+ingress server. The automatic alias feature manages routes and leaves
+registrar records unchanged. If another service owns `www`, set
+`disable_www` to true on the apex environment.
+
+Merge these optional fields into the environment's `target_config_json`
+using Edit config or `deploy_env_update`.
+
+```json
+{
+  "domain_aliases": ["docs.example.co.uk"],
+  "public_health": {
+    "path": "/ready",
+    "expected_codes": [200],
+    "content_signature": "example-service-ready"
+  }
+}
+```
+
+All aliases switch to the new port before the old process retires. Deploy
+checks for route drift every 15 seconds and emits `deploy.route.mismatch`
+when repairing a changed target. Conflicting claims block the affected
+route. Allocation checks platform ingress and skips ports that remain
+routed after cleanup. If the inventory is unavailable, allocation fails
+and reports the error.
+
+Once a minute, Deploy checks each live hostname over HTTPS from the
+supervisor host. The default path is `/` and any 2xx response passes.
+Redirects must stay on HTTPS within the deployment's hostnames. An
+explicitly expected redirect code is checked directly. Use a unique literal
+signature in the first 1 MiB of the response to detect a different application
+returning the same status code. Set `public_health.disabled` to true for a
+private site. Ingress ownership checks still apply.
+
+The health response includes `public_checks` with timestamps and reports
+failures as `public_unhealthy`. The panel displays each affected hostname
+for the selected environment. Alert subscribers can listen for
+`deploy.public_health.failed` and `deploy.public_health.recovered`. Public
+probe failures alone do not restart a healthy process.
+
 ## Operation contracts
 
 Local HTTP/MCP build submission returns a pending build immediately. Observe
