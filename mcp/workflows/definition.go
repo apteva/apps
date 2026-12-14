@@ -173,6 +173,9 @@ func (d *WorkflowDef) Validate() error {
 	if d.Trigger.Kind == "schedule" && strings.TrimSpace(d.Trigger.Cron) == "" {
 		return errors.New("schedule trigger.cron required")
 	}
+	if len(d.Steps) > maxStepVisits {
+		return fmt.Errorf("workflow exceeds %d steps", maxStepVisits)
+	}
 	if len(d.Steps) == 0 {
 		return errors.New("workflow has no steps")
 	}
@@ -190,6 +193,9 @@ func (d *WorkflowDef) Validate() error {
 		if !validKinds[s.Kind] {
 			return fmt.Errorf("step %q: kind %q must be http|function|app|integration|emit|branch", s.ID, s.Kind)
 		}
+		if s.Else != nil && s.Kind != "branch" {
+			return fmt.Errorf("step %q: else requires a branch", s.ID)
+		}
 		if err := validateKind(s); err != nil {
 			return fmt.Errorf("step %q: %w", s.ID, err)
 		}
@@ -198,7 +204,22 @@ func (d *WorkflowDef) Validate() error {
 	for i := range d.Steps {
 		s := &d.Steps[i]
 		for _, g := range []*Goto{s.Else, s.OnError} {
-			if g == nil || g.StepID == "" {
+			if g == nil {
+				continue
+			}
+			actions := 0
+			for _, selected := range []bool{g.End, g.Fail, g.StepID != ""} {
+				if selected {
+					actions++
+				}
+			}
+			if actions != 1 {
+				return fmt.Errorf("step %q: choose exactly one of goto, end or fail", s.ID)
+			}
+			if g.StepID == s.ID {
+				return fmt.Errorf("step %q: cannot jump to itself", s.ID)
+			}
+			if g.StepID == "" {
 				continue
 			}
 			if !seen[g.StepID] {
@@ -245,6 +266,15 @@ func validateKind(s *StepDef) error {
 	case "branch":
 		if s.When == "" {
 			return errors.New("branch step needs when")
+		}
+		atoms, _, err := parseConditionExpression(splitConditionTokens(strings.TrimSpace(s.When)))
+		if err != nil {
+			return err
+		}
+		for _, atom := range atoms {
+			if err := validateConditionAtom(atom, false); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

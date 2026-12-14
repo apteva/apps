@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strconv"
@@ -31,7 +32,7 @@ func resolveProjectFromRequest(r *http.Request) (string, error) {
 	if env := strings.TrimSpace(os.Getenv("APTEVA_PROJECT_ID")); env != "" {
 		return env, nil
 	}
-	if v := r.URL.Query().Get("project_id"); v != "" {
+	if v := strings.TrimSpace(r.URL.Query().Get("project_id")); v != "" {
 		return v, nil
 	}
 	return "", errors.New("project_id required in query string when install scope=global")
@@ -175,6 +176,10 @@ func (a *App) handleHTTPUpdateWorkflow(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	wf, err := updateAndRehashWorkflow(globalCtx, pid, id, patch)
+	if errors.Is(err, errVersionConflict) {
+		httpErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -191,6 +196,10 @@ func (a *App) handleHTTPDeleteWorkflow(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	if err := dbDeleteWorkflow(globalCtx.AppDB(), pid, id); err != nil {
+		if errors.Is(err, errActiveRuns) {
+			httpErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -242,8 +251,7 @@ func (a *App) handleHTTPRunByName(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusNotFound, "workflow not found")
 		return
 	}
-	input := decodeBody(r)
-	a.runAndWrite(w, r, wf, input, "http")
+	a.runAndWrite(w, r, wf)
 }
 
 // handleHTTPWorkflowStages returns a workflow's stages plus its
@@ -252,6 +260,15 @@ func (a *App) handleHTTPWorkflowStages(w http.ResponseWriter, r *http.Request, i
 	pid, err := resolveProjectFromRequest(r)
 	if err != nil {
 		httpErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	wf, err := dbGetWorkflow(globalCtx.AppDB(), pid, id, "")
+	if err != nil {
+		httpErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if wf == nil {
+		httpErr(w, http.StatusNotFound, "workflow not found")
 		return
 	}
 	stages, err := dbListStages(globalCtx.AppDB(), pid, id, "")
@@ -301,13 +318,22 @@ func (a *App) handleHTTPRunByID(w http.ResponseWriter, r *http.Request, id int64
 		httpErr(w, http.StatusNotFound, "workflow not found")
 		return
 	}
-	input := decodeBody(r)
-	a.runAndWrite(w, r, wf, input, "http")
+	a.runAndWrite(w, r, wf)
 }
 
-func (a *App) runAndWrite(w http.ResponseWriter, r *http.Request, wf *Workflow, input any, trigger string) {
-	pid, _ := resolveProjectFromRequest(r)
-	runWf, opts, err := resolveRunTarget(globalCtx.AppDB(), wf, r.URL.Query().Get("stage"), trigger)
+func (a *App) runAndWrite(w http.ResponseWriter, r *http.Request, wf *Workflow) {
+	input, err := decodeBody(w, r)
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httpErr(w, http.StatusRequestEntityTooLarge, "workflow input exceeds 1 MiB")
+		} else {
+			httpErr(w, http.StatusBadRequest, "cannot read workflow input")
+		}
+		return
+	}
+	pid := wf.ProjectID
+	runWf, opts, err := resolveRunTarget(globalCtx.AppDB(), wf, r.URL.Query().Get("stage"), "http")
 	if err != nil {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -317,6 +343,7 @@ func (a *App) runAndWrite(w http.ResponseWriter, r *http.Request, wf *Workflow, 
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Apteva-Workflow-Run", strconv.FormatInt(run.ID, 10))
 	w.Header().Set("X-Apteva-Workflow-Status", run.Status)
 	if run.Status != "completed" {
@@ -358,7 +385,10 @@ func (a *App) handleHTTPRunItem(w http.ResponseWriter, r *http.Request) {
 				FromStep string `json:"from_step"`
 			}
 			if r.Body != nil {
-				_ = json.NewDecoder(r.Body).Decode(&body)
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+					httpErr(w, http.StatusBadRequest, "invalid replay request")
+					return
+				}
 			}
 			run, err := replayWorkflowRun(r.Context(), globalCtx.WithProject(pid), pid, id, body.FromStep)
 			if err != nil {
@@ -378,7 +408,7 @@ func (a *App) handleHTTPRunItem(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			globalCtx.WithProject(pid).Emit("workflow.run.cancelled", map[string]any{"run_id": id})
-			httpJSON(w, map[string]any{"cancelled": true, "cancellation_requested": requested, "run_id": id})
+			httpJSON(w, map[string]any{"status": "cancelling", "cancellation_requested": requested, "run_id": id})
 			return
 		default:
 			httpErr(w, http.StatusNotFound, "not found")
@@ -405,43 +435,20 @@ func (a *App) handleHTTPRunItem(w http.ResponseWriter, r *http.Request) {
 // decodeBody reads the request body as JSON; falls back to wrapping
 // non-JSON in {"raw":"<text>"} so workflows can still see it.
 // Same shape as functions/handlers.go.
-func decodeBody(r *http.Request) any {
+func decodeBody(w http.ResponseWriter, r *http.Request) (any, error) {
 	if r.Body == nil {
-		return nil
+		return nil, nil
 	}
 	defer r.Body.Close()
-	const maxBody = 1 << 20
-	buf := make([]byte, maxBody+1)
-	n, _ := readAll(r.Body, buf)
-	if n == 0 {
-		return nil
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil || len(body) == 0 {
+		return nil, err
 	}
-	if n > maxBody {
-		n = maxBody
-	}
-	body := buf[:n]
 	var parsed any
 	if json.Unmarshal(body, &parsed) == nil {
-		return parsed
+		return parsed, nil
 	}
-	return map[string]any{"raw": string(body)}
-}
-
-func readAll(r interface {
-	Read(p []byte) (int, error)
-}, buf []byte) (int, error) {
-	total := 0
-	for total < len(buf) {
-		n, err := r.Read(buf[total:])
-		total += n
-		if err != nil {
-			return total, err
-		}
-		if n == 0 {
-			return total, nil
-		}
-	}
-	return total, nil
+	return map[string]any{"raw": string(body)}, nil
 }
 
 // ─── MCP tool handlers ─────────────────────────────────────────────
@@ -456,7 +463,7 @@ func (a *App) toolCreate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, err
 	}
 	if ctx != nil {
-		ctx.Emit("workflow.created", map[string]any{"id": wf.ID, "name": wf.Name})
+		ctx.WithProject(pid).Emit("workflow.created", map[string]any{"id": wf.ID, "name": wf.Name})
 	}
 	kickEventTrigger()
 	return map[string]any{"workflow": wf}, nil
@@ -476,7 +483,7 @@ func (a *App) toolUpdate(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, err
 	}
 	if ctx != nil {
-		ctx.Emit("workflow.updated", map[string]any{"id": wf.ID, "name": wf.Name})
+		ctx.WithProject(pid).Emit("workflow.updated", map[string]any{"id": wf.ID, "name": wf.Name})
 	}
 	kickEventTrigger()
 	return map[string]any{"workflow": wf}, nil
@@ -495,7 +502,7 @@ func (a *App) toolDelete(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, err
 	}
 	if ctx != nil {
-		ctx.Emit("workflow.deleted", map[string]any{"id": id})
+		ctx.WithProject(pid).Emit("workflow.deleted", map[string]any{"id": id})
 	}
 	kickEventTrigger()
 	return map[string]any{"deleted": true, "id": id}, nil
@@ -552,6 +559,9 @@ func (a *App) toolGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 }
 
 func (a *App) toolRun(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return a.toolRunContext(context.Background(), ctx, args)
+}
+func (a *App) toolRunContext(parent context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	pid, err := resolveProjectFromArgs(args)
 	if err != nil {
 		return nil, err
@@ -567,7 +577,7 @@ func (a *App) toolRun(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	run, err := RunWorkflow(context.Background(), ctx, pid, runWf, args["input"], opts)
+	run, err := RunWorkflow(parent, ctx, pid, runWf, args["input"], opts)
 	if err != nil {
 		return nil, err
 	}
@@ -615,6 +625,9 @@ func (a *App) toolRunStatus(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 }
 
 func (a *App) toolReplay(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return a.toolReplayContext(context.Background(), ctx, args)
+}
+func (a *App) toolReplayContext(parent context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	pid, err := resolveProjectFromArgs(args)
 	if err != nil {
 		return nil, err
@@ -623,7 +636,7 @@ func (a *App) toolReplay(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if id == 0 {
 		return nil, errors.New("run_id required")
 	}
-	run, err := replayWorkflowRun(context.Background(), ctx, pid, id, strArg(args, "from_step"))
+	run, err := replayWorkflowRun(parent, ctx, pid, id, strArg(args, "from_step"))
 	if err != nil {
 		return nil, err
 	}
@@ -646,35 +659,87 @@ func replayWorkflowRun(runCtx context.Context, ctx *sdk.AppCtx, pid string, id i
 		return nil, errors.New("workflow no longer exists")
 	}
 
+	switch prev.Status {
+	case "completed", "failed", "cancelled":
+	default:
+		return nil, errors.New("cannot replay an active run")
+	}
 	var input any
-	if prev.InputJSON != "" {
-		_ = json.Unmarshal([]byte(prev.InputJSON), &input)
+	// At the legacy byte cap even syntactically valid JSON (e.g. a
+	// shortened number) cannot be distinguished from truncated data.
+	if len(prev.InputJSON) >= maxInputJSON || prev.InputJSON != "" && json.Unmarshal([]byte(prev.InputJSON), &input) != nil {
+		return nil, errors.New("cannot replay incomplete input, submit a new run with the full input")
+	}
+	v, err := dbGetVersion(dbFor(ctx), wf.ID, prev.WorkflowVersion)
+	if err != nil {
+		return nil, err
+	}
+	if v == nil || hashSource([]byte(v.Source)) != v.SourceHash {
+		return nil, fmt.Errorf("cannot replay: original version %d unavailable or inconsistent", prev.WorkflowVersion)
+	}
+	if wf, err = stagedWorkflow(wf, v); err != nil {
+		return nil, err
 	}
 	opts := runOptions{triggerKind: "manual", fromStep: fromStep}
-	// A staged run replays on the exact version and stage vars it
-	// originally ran with, regardless of where the stage points now.
 	if prev.Stage != "" {
-		v, err := dbGetVersion(dbFor(ctx), wf.ID, prev.WorkflowVersion)
+		var vars map[string]any
+		if json.Unmarshal([]byte(prev.StageVarsJSON), &vars) != nil || vars == nil {
+			return nil, errors.New("cannot replay incomplete stage variables")
+		}
+		opts.stage = &runStage{Name: prev.Stage, Vars: vars}
+	}
+	if fromStep != "" {
+		opts.priorOutputs, err = replayPrefix(dbFor(ctx), id, wf.Definition, fromStep)
 		if err != nil {
 			return nil, err
 		}
-		if v == nil {
-			return nil, fmt.Errorf("version %d of workflow %q no longer exists", prev.WorkflowVersion, wf.Name)
-		}
-		if wf, err = stagedWorkflow(wf, v); err != nil {
-			return nil, err
-		}
-		vars := map[string]any{}
-		if prev.StageVarsJSON != "" {
-			_ = json.Unmarshal([]byte(prev.StageVarsJSON), &vars)
-		}
-		opts.stage = &runStage{Name: prev.Stage, Vars: vars}
 	}
 	run, err := RunWorkflow(runCtx, ctx, pid, wf, input, opts)
 	if err != nil {
 		return nil, err
 	}
 	return run, nil
+}
+
+// Only a complete, unambiguous prefix can be restored from legacy traces.
+// Reject branch jumps, repeated visits and truncated outputs before starting.
+func replayPrefix(db *sql.DB, id int64, def *WorkflowDef, target string) (map[string]any, error) {
+	idx := def.stepIndex(target)
+	if idx < 0 {
+		return nil, fmt.Errorf("from_step %q not found", target)
+	}
+	rows, err := dbListStepExecutions(db, id)
+	if err != nil {
+		return nil, err
+	}
+	visits := 0
+	for _, row := range rows {
+		if row.StepID == target && row.Attempt == 1 {
+			visits++
+		}
+	}
+	if visits != 1 {
+		return nil, fmt.Errorf("cannot safely replay step %q with %d recorded visits", target, visits)
+	}
+	outputs := map[string]any{}
+	next := 0
+	for _, row := range rows {
+		if next == idx && row.StepID == target && row.Status != "skipped" && row.Attempt == 1 {
+			return outputs, nil
+		}
+		if next >= idx || row.StepID != def.Steps[next].ID || row.StepKind != def.Steps[next].Kind || row.Status != "ok" || row.Attempt != 1 {
+			return nil, errors.New("cannot safely restore a non-linear or incomplete trace, replay from the beginning")
+		}
+		if row.StepKind != "branch" {
+			var out any
+			if len(row.OutputJSON) >= maxOutputJSON || json.Unmarshal([]byte(row.OutputJSON), &out) != nil {
+				return nil, fmt.Errorf("cannot replay: incomplete output for step %q", row.StepID)
+			}
+			outputs[row.StepID] = out
+		}
+		next++
+	}
+	return nil, errors.New("cannot replay from a step missing from the original trace")
 }
 
 func (a *App) toolCancel(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -691,9 +756,9 @@ func (a *App) toolCancel(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, err
 	}
 	if ctx != nil {
-		ctx.Emit("workflow.run.cancelled", map[string]any{"run_id": id})
+		ctx.WithProject(pid).Emit("workflow.run.cancelled", map[string]any{"run_id": id})
 	}
-	return map[string]any{"cancelled": true, "cancellation_requested": requested, "run_id": id}, nil
+	return map[string]any{"status": "cancelling", "cancellation_requested": requested, "run_id": id}, nil
 }
 
 func requestRunCancellation(db *sql.DB, pid string, id int64) (bool, error) {
@@ -708,11 +773,17 @@ func requestRunCancellation(db *sql.DB, pid string, id int64) (bool, error) {
 	case "completed", "failed", "cancelled":
 		return false, fmt.Errorf("run is already %s", run.Status)
 	}
-	requested := cancelActiveRun(id)
-	if err := dbUpdateRunState(db, pid, id, "cancelled", "", "cancelled by user", true); err != nil {
-		return false, err
+	key := runKey{db: db, id: id, project: pid}
+	activeRunsMu.Lock()
+	defer activeRunsMu.Unlock()
+	cancel := activeRuns[key]
+	if cancel == nil {
+		return false, errors.New("run is no longer active")
 	}
-	return requested, nil
+	// The runner cannot finalize until we release the registry lock.
+	cancel()
+	_, err = db.Exec(`UPDATE workflow_runs SET status='cancelling' WHERE id=? AND project_id=? AND status='running'`, id, pid)
+	return true, err
 }
 
 // ─── Shared create / update plumbing ───────────────────────────────
@@ -739,7 +810,7 @@ func buildAndCreateWorkflow(ctx *sdk.AppCtx, pid string, args map[string]any) (*
 		}
 	}
 
-	bytes, err := preCreateResolveSource(ctx, wf)
+	bytes, err := preCreateResolveSource(ctx.WithProject(pid), wf)
 	if err != nil {
 		return nil, err
 	}
@@ -801,7 +872,7 @@ func updateAndRehashWorkflow(ctx *sdk.AppCtx, pid string, id int64, patch map[st
 		if v, ok := patch["repo_path"].(string); ok {
 			merged.RepoPath = v
 		}
-		bytes, err := preCreateResolveSource(ctx, &merged)
+		bytes, err := preCreateResolveSource(ctx.WithProject(pid), &merged)
 		if err != nil {
 			return nil, err
 		}

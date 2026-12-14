@@ -204,6 +204,7 @@ function fmtDuration(ms: number): string {
 
 function statusClass(s: string): string {
   switch (s) {
+    case "cancelling":
     case "running":
       return "bg-accent/15 text-accent";
     case "completed":
@@ -227,7 +228,11 @@ function statusClass(s: string): string {
 
 // ─── Panel root ────────────────────────────────────────────────────
 
-export default function WorkflowsPanel({ projectId, installId }: NativePanelProps) {
+export default function WorkflowsPanel(props: NativePanelProps) {
+  return <ProjectPanel key={JSON.stringify([props.projectId, props.installId])} {...props} />;
+}
+
+function ProjectPanel({ projectId, installId }: NativePanelProps) {
   const [workflows, setWorkflows] = useState<Workflow[]>([]);
   const [filter, setFilter] = useState<string>("");
   const [selectedID, setSelectedID] = useState<number | null>(null);
@@ -235,6 +240,7 @@ export default function WorkflowsPanel({ projectId, installId }: NativePanelProp
   const [runs, setRuns] = useState<Run[]>([]);
   const [stages, setStages] = useState<Stage[]>([]);
   const [runStageFilter, setRunStageFilter] = useState<string>("");
+  const [actionError, setActionError] = useState("");
   const [activeRun, setActiveRun] = useState<Run | null>(null);
   const [err, setErr] = useState<string>("");
   const [showRunModal, setShowRunModal] = useState(false);
@@ -257,10 +263,19 @@ export default function WorkflowsPanel({ projectId, installId }: NativePanelProp
       const res = await fetch(`${API}${path}?${qs(extra)}`, {
         method,
         credentials: "same-origin",
-        headers: body ? { "Content-Type": "application/json" } : {},
-        body: body ? JSON.stringify(body) : undefined,
+        headers: body !== undefined ? { "Content-Type": "application/json" } : {},
+        body: body !== undefined ? JSON.stringify(body) : undefined,
       });
-      if (!res.ok) throw new Error(`${res.status}: ${await res.text().catch(() => "")}`);
+      if (!res.ok) {
+        const text = await res.text().catch(() => "");
+        let error = text;
+        try {
+          const value = JSON.parse(text);
+          if (value.run?.id && ["failed", "cancelled"].includes(value.run.status)) return value as T;
+          error = value.error || text;
+        } catch { /* Non-JSON gateway error. */ }
+        throw new Error(String(res.status) + ": " + error);
+      }
       return res.json() as Promise<T>;
     },
     [qs],
@@ -282,21 +297,24 @@ export default function WorkflowsPanel({ projectId, installId }: NativePanelProp
     }
   }, [apiCall, filter]);
 
+  const detailRequest = useRef(0);
+  const openID = useRef<number | null>(null);
   const loadDetail = useCallback(
     async (id: number) => {
+      if (openID.current !== id) return;
+      const request = ++detailRequest.current;
       try {
-        const wf = await apiCall<{ workflow: Workflow }>("GET", `/workflows/${id}`);
-        const rs = await apiCall<{ runs: Run[] }>(
-          "GET",
-          `/workflows/${id}/runs`,
-          undefined,
-          runStageFilter ? { stage: runStageFilter } : {},
-        );
-        setSelectedWf(wf.workflow);
+        const [wf, rs] = await Promise.all([
+          apiCall<{ workflow: Workflow }>("GET", `/workflows/${id}`),
+          apiCall<{ runs: Run[] }>("GET", `/workflows/${id}/runs`, undefined,
+            runStageFilter ? { stage: runStageFilter } : {}),
+        ]);
+        if (request !== detailRequest.current) return;
+        setSelectedWf(prev => prev?.id === id && prev.version > wf.workflow.version ? prev : wf.workflow);
         setRuns(rs.runs || []);
       } catch (e) {
-        setSelectedWf(null);
-        setErr((e as Error).message);
+        // Keep the editor mounted during a transient refresh failure.
+        if (request === detailRequest.current) setErr((e as Error).message);
       }
     },
     [apiCall, runStageFilter],
@@ -371,6 +389,7 @@ export default function WorkflowsPanel({ projectId, installId }: NativePanelProp
   // Live updates: lifecycle events refresh the list + the open
   // detail view. Step events update the graph overlay in place.
   useAppEvents<Record<string, unknown>>("workflows", projectId, (ev) => {
+    if (ev.topic === "workflow.run.finished" && Number(ev.data.workflow_id) !== selectedID) return;
     if (
       ev.topic === "workflow.created" ||
       ev.topic === "workflow.updated" ||
@@ -379,7 +398,7 @@ export default function WorkflowsPanel({ projectId, installId }: NativePanelProp
       ev.topic === "workflow.run.cancelled" ||
       ev.topic === "workflow.stage.changed"
     ) {
-      loadWorkflows();
+      if (!ev.topic.startsWith("workflow.run.")) loadWorkflows();
       if (selectedID) loadDetail(selectedID);
       // A finished run clears the live overlay (final per-step
       // statuses come back via the run row).
@@ -407,35 +426,49 @@ export default function WorkflowsPanel({ projectId, installId }: NativePanelProp
   // ─── Actions ─────────────────────────────────────────────────────
 
   const select = (id: number) => {
+    openID.current = id;
     setSelectedID(id);
     if (runStageFilter) setRunStageFilter("");
     else loadDetail(id);
   };
   const closeDetail = () => {
+    openID.current = null;
+    detailRequest.current++;
+    setLiveStatuses({});
+    setActionError("");
     setSelectedID(null);
     setSelectedWf(null);
     setRuns([]);
     setRunStageFilter("");
   };
 
-  const replayRun = async (runID: number) => {
+  const cancelRun = async (id: number) => {
+    setActionError("");
     try {
-      await apiCall<{ run: Run }>("POST", `/runs/${runID}/replay`, {});
+      await apiCall("POST", `/runs/${id}/cancel`);
       if (selectedID) await loadDetail(selectedID);
     } catch (e) {
-      setErr((e as Error).message);
+      setActionError((e as Error).message);
+    }
+  };
+
+  const replayRun = async (runID: number) => {
+    setActionError("");
+    try {
+      const { run } = await apiCall<{ run: Run }>("POST", `/runs/${runID}/replay`, {});
+      if (run.status !== "completed" && openID.current === selectedID) setActiveRun(run);
+      if (selectedID) await loadDetail(selectedID);
+    } catch (e) {
+      setActionError((e as Error).message);
     }
   };
 
   const runWith = async (input: unknown) => {
     if (!selectedWf) return;
-    try {
-      await apiCall<{ run: Run }>("POST", `/workflows/${selectedWf.id}/run`, input);
-      setShowRunModal(false);
-      await loadDetail(selectedWf.id);
-    } catch (e) {
-      setErr((e as Error).message);
-    }
+    const { run } = await apiCall<{ run: Run }>("POST", `/workflows/${selectedWf.id}/run`, input);
+    if (run.status !== "completed" && openID.current === selectedID) setActiveRun(run);
+    if (openID.current === selectedID) setShowRunModal(false);
+    await loadDetail(selectedWf.id);
   };
 
   const createWorkflow = async (name: string, source: string) => {
@@ -599,6 +632,7 @@ export default function WorkflowsPanel({ projectId, installId }: NativePanelProp
 
       {selectedWf && (
         <WorkflowDetail
+          key={selectedWf.id}
           wf={selectedWf}
           runs={runs}
           stages={stagesByWorkflow[selectedWf.id] || []}
@@ -610,11 +644,20 @@ export default function WorkflowsPanel({ projectId, installId }: NativePanelProp
           onRun={() => setShowRunModal(true)}
           onOpenRun={loadRunSteps}
           onReplay={replayRun}
-          onSave={async (yaml) => {
-            await apiCall<{ workflow: Workflow }>("PATCH", `/workflows/${selectedWf.id}`, {
-              source: yaml,
-            });
-            await loadDetail(selectedWf.id);
+          actionError={actionError}
+          onCancel={cancelRun}
+          onSave={async (source, expected_version) => {
+            const id = selectedWf.id;
+            try {
+              const { workflow } = await apiCall<{ workflow: Workflow }>("PATCH", `/workflows/${id}`, {
+                source, expected_version,
+              });
+              setSelectedWf(prev => prev?.id === id && prev.version <= workflow.version ? workflow : prev);
+              return workflow;
+            } catch (error) {
+              if ((error as Error).message.startsWith("409:")) await loadDetail(id);
+              throw error;
+            }
           }}
         />
       )}
@@ -861,7 +904,7 @@ function starterYAML(
       : kind === "http"
       ? "  kind: http\n"
       : kind === "event"
-      ? `  kind: event\n  source: ${source || "tables"}\n  topic: ${topic || "row.inserted"}\n` +
+      ? `  kind: event\n  source: ${JSON.stringify(source || "tables")}\n  topic: ${JSON.stringify(topic || "row.inserted")}\n` +
         (when.trim() ? `  when: ${JSON.stringify(when.trim())}\n` : "")
       : "  kind: manual\n";
   return (
@@ -906,8 +949,11 @@ function WorkflowDetail({
   onRun,
   onOpenRun,
   onReplay,
+  onCancel,
   onSave,
+  actionError,
 }: {
+  actionError: string;
   wf: Workflow;
   runs: Run[];
   stages: Stage[];
@@ -919,11 +965,10 @@ function WorkflowDetail({
   onRun: () => void;
   onOpenRun: (runID: number) => void;
   onReplay: (runID: number) => void;
-  onSave: (yaml: string) => Promise<void>;
+  onCancel: (runID: number) => void;
+  onSave: (yaml: string, version: number) => Promise<Workflow>;
 }) {
-  // Parse the source once on mount; subsequent edits live in `def`
-  // until saved. parse errors block editing — the user gets a
-  // visible warning in the toolbar.
+  // Keep the latest remote version separate from the editable draft.
   const initial = useMemo(() => safeParseYAML(wf.source), [wf.source, wf.id, wf.version]);
   const [def, setDef] = useState<WorkflowDef | null>(initial.def);
   const [parseErr, setParseErr] = useState<string | null>(initial.err);
@@ -933,14 +978,35 @@ function WorkflowDetail({
   const [tab, setTab] = useState<"graph" | "yaml">("graph");
   const [selectedStepID, setSelectedStepID] = useState<string | null>(null);
   const [yamlText, setYamlText] = useState(wf.source);
-  // Reset state when the workflow changes (different row opened).
+  const [invalidJSON, setInvalidJSON] = useState(false);
+  const [baseVersion, setBaseVersion] = useState(wf.version);
+  const [comparing, setComparing] = useState(false);
+  const conflict = dirty && wf.version !== baseVersion && !saving;
+  const close = () => {
+    if (!saving && (!dirty || window.confirm("Discard your unsaved workflow changes?"))) onClose();
+  };
+
   useEffect(() => {
+    if (dirty || saving) return;
+    setInvalidJSON(false);
     setDef(initial.def);
     setParseErr(initial.err);
     setYamlText(wf.source);
-    setDirty(false);
+    setBaseVersion(wf.version);
     setSelectedStepID(null);
-  }, [wf.id, initial.def, initial.err, wf.source]);
+    setComparing(false);
+    setSaveErr("");
+  }, [dirty, saving, initial, wf.source, wf.version]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
 
   // ─── State mutators ──────────────────────────────────────────────
 
@@ -949,6 +1015,7 @@ function WorkflowDetail({
     const idx = def.steps.findIndex((s) => s.id === selectedStepID);
     if (idx < 0) return;
     const steps = def.steps.slice();
+    if (steps[idx].kind !== next.kind) setInvalidJSON(false);
     steps[idx] = next;
     const newDef = { ...def, steps };
     setDef(newDef);
@@ -960,6 +1027,8 @@ function WorkflowDetail({
   };
 
   const deleteStep = () => {
+    if (invalidJSON && !window.confirm("Delete the step and discard its invalid JSON?")) return;
+    setInvalidJSON(false);
     if (!def || !selectedStepID) return;
     const newDef = { ...def, steps: def.steps.filter((s) => s.id !== selectedStepID) };
     setDef(newDef);
@@ -994,12 +1063,12 @@ function WorkflowDetail({
   };
 
   const save = async () => {
-    if (!def) return;
+    if (!def || invalidJSON || conflict || saving) return;
     setSaving(true);
     setSaveErr("");
     try {
-      const yaml = tab === "yaml" ? yamlText : stringifyYAML(def);
-      await onSave(yaml);
+      const saved = await onSave(yamlText, baseVersion);
+      setBaseVersion(saved.version);
       setDirty(false);
     } catch (e) {
       setSaveErr((e as Error).message);
@@ -1013,7 +1082,7 @@ function WorkflowDetail({
     : null;
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center" onClick={onClose}>
+    <div className="fixed inset-0 z-40 flex items-center justify-center" onClick={close}>
       <div className="absolute inset-0 bg-bg/80 backdrop-blur-sm" />
       <div
         className="relative bg-bg-card border border-border rounded-lg shadow-lg w-[95vw] h-[92vh] flex flex-col"
@@ -1027,14 +1096,14 @@ function WorkflowDetail({
           <span className="text-text-dim text-xs">trigger: {wf.trigger_kind}</span>
 
           <div className="ml-auto flex items-center gap-1 border border-border rounded">
-            <TabButton active={tab === "graph"} onClick={() => setTab("graph")}>Edit</TabButton>
-            <TabButton active={tab === "yaml"} onClick={() => setTab("yaml")}>YAML</TabButton>
+            <TabButton active={tab === "graph"} onClick={() => { if (!parseErr) setTab("graph"); }}>Edit</TabButton>
+            <TabButton active={tab === "yaml"} onClick={() => { if (!invalidJSON) setTab("yaml"); }}>YAML</TabButton>
           </div>
 
           <button
             type="button"
             onClick={addStep}
-            disabled={!def}
+            disabled={!def || !!parseErr || invalidJSON || saving}
             className="px-2 py-1 text-xs border border-border rounded text-text-muted hover:bg-bg-input disabled:opacity-50"
           >
             + Step
@@ -1051,22 +1120,62 @@ function WorkflowDetail({
           <button
             type="button"
             onClick={save}
-            disabled={!dirty || !!parseErr || saving}
+            disabled={!dirty || !!parseErr || invalidJSON || conflict || saving}
             className="px-3 py-1 text-sm bg-accent text-bg rounded font-bold disabled:opacity-50"
           >
             {saving ? "Saving…" : dirty ? "Save" : "Saved"}
           </button>
-          <button onClick={onClose} className="text-text-muted hover:text-text text-xl leading-none ml-2">×</button>
+          <button onClick={close} disabled={saving} aria-label="Close workflow" className="text-text-muted hover:text-text text-xl leading-none ml-2">×</button>
         </header>
 
-        {(parseErr || saveErr) && (
+        {conflict && (
+          <section role="alert" className="border-b border-border bg-bg-input px-4 py-3 text-sm">
+            <div className="flex items-center gap-3 flex-wrap">
+              <strong>Version {wf.version} was saved while you edited v{baseVersion}. Your draft is intact.</strong>
+              <button className="text-accent" onClick={() => setComparing(!comparing)}>
+                {comparing ? "Hide comparison" : "Compare versions"}
+              </button>
+            </div>
+            {comparing && (
+              <>
+                <div className="grid grid-cols-2 gap-3 my-2">
+                  {[["Your draft", yamlText], [`Latest saved v${wf.version}`, wf.source]].map(([label, text]) => (
+                    <div className="min-w-0" key={label}>
+                      <div className="mb-1 text-text-muted">{label}</div>
+                      <pre className="max-h-40 overflow-auto bg-bg-card p-2 text-xs">{text}</pre>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex gap-4">
+                  <button className="text-accent" onClick={() => {
+                    setBaseVersion(wf.version);
+                    setSaveErr("");
+                    setComparing(false);
+                  }}>Keep draft for next save</button>
+                  <button onClick={() => {
+                    if (window.confirm("Discard your draft and load the saved version?")) setDirty(false);
+                  }}>Discard draft and reload</button>
+                </div>
+              </>
+            )}
+          </section>
+        )}
+
+        {actionError && <p role="alert" className="text-red text-xs px-4 py-2">{actionError}</p>}
+        {!conflict && (parseErr || saveErr) && (
           <div className="px-4 py-1.5 bg-red/10 border-b border-red/30 text-red text-xs">
             {parseErr ? `YAML parse: ${parseErr}` : saveErr}
           </div>
         )}
 
         {/* Body: graph (left) + side panel (right). YAML tab takes the full width. */}
-        <div className="flex-1 flex min-h-0">
+        {invalidJSON && <div role="alert" className="px-4 py-2 text-red text-xs">Correct the invalid JSON before saving or switching steps.</div>}
+        <fieldset disabled={saving} className="flex-1 flex min-w-0 min-h-0"
+          onChange={event => {
+            if (tab !== "graph") return;
+            if (event.target instanceof HTMLTextAreaElement) setDirty(true);
+            setInvalidJSON(!!event.currentTarget.querySelector("textarea:invalid"));
+          }}>
           {tab === "graph" ? (
             <>
               <div className="flex-1 min-w-0 border-r border-border">
@@ -1075,7 +1184,7 @@ function WorkflowDetail({
                     def={def}
                     statuses={liveStatuses}
                     selectedID={selectedStepID}
-                    onSelect={setSelectedStepID}
+                    onSelect={(id) => { if (!invalidJSON) setSelectedStepID(id); }}
                   />
                 ) : (
                   <div className="p-6 text-text-muted text-sm">
@@ -1087,6 +1196,7 @@ function WorkflowDetail({
                 {selectedStep ? (
                   <StepEditor
                     step={selectedStep}
+                    targets={def?.steps.filter(s => s.id !== selectedStep.id).map(s => s.id) || []}
                     projectId={projectId}
                     onPatch={patchStep}
                     onDelete={deleteStep}
@@ -1100,6 +1210,7 @@ function WorkflowDetail({
                     onStageFilter={onRunStageFilter}
                     onOpenRun={onOpenRun}
                     onReplay={onReplay}
+                    onCancel={onCancel}
                   />
                 )}
               </aside>
@@ -1112,7 +1223,7 @@ function WorkflowDetail({
               spellCheck={false}
             />
           )}
-        </div>
+        </fieldset>
       </div>
     </div>
   );
@@ -1214,6 +1325,7 @@ function RunsList({
   onStageFilter,
   onOpenRun,
   onReplay,
+  onCancel,
 }: {
   runs: Run[];
   headVersion: number;
@@ -1222,6 +1334,7 @@ function RunsList({
   onStageFilter: (stage: string) => void;
   onOpenRun: (runID: number) => void;
   onReplay: (runID: number) => void;
+  onCancel: (runID: number) => void;
 }) {
   return (
     <div className="p-4">
@@ -1275,13 +1388,16 @@ function RunsList({
                 >
                   Trace
                 </button>
-                <button
+                {["running", "pending", "cancelling"].includes(r.status) ? (
+                  <button type="button" className="text-red text-xs" disabled={r.status === "cancelling"}
+                    onClick={() => onCancel(r.id)}>{r.status === "cancelling" ? "Cancelling…" : "Cancel run"}</button>
+                ) : <button
                   type="button"
                   onClick={() => onReplay(r.id)}
                   className="text-text-muted text-xs hover:text-text"
                 >
                   Replay
-                </button>
+                </button>}
               </div>
             </li>
           ))}
@@ -1300,6 +1416,10 @@ function safeParseYAML(src: string): { def: WorkflowDef | null; err: string | nu
     if (!parsed || typeof parsed !== "object") return { def: null, err: "source must be an object" };
     const def = parsed as WorkflowDef;
     if (!Array.isArray(def.steps)) return { def: null, err: "missing steps array" };
+    if (def.steps.some(step => !step || typeof step !== "object" ||
+        typeof step.id !== "string" || typeof step.kind !== "string")) {
+      return { def: null, err: "Each step needs a text id and kind." };
+    }
     return { def, err: null };
   } catch (e) {
     return { def: null, err: (e as Error).message };
@@ -1445,7 +1565,7 @@ function RunInputModal({
 }: {
   wf: Workflow;
   onClose: () => void;
-  onRun: (input: unknown) => void;
+  onRun: (input: unknown) => Promise<void>;
 }) {
   const [text, setText] = useState("{}");
   const [busy, setBusy] = useState(false);
@@ -1462,6 +1582,8 @@ function RunInputModal({
     setBusy(true);
     try {
       await onRun(parsed);
+    } catch (error) {
+      setErr((error as Error).message);
     } finally {
       setBusy(false);
     }
@@ -1474,7 +1596,7 @@ function RunInputModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between">
-          <div className="text-text font-medium">Run {wf.name}</div>
+          <div className="text-text font-medium">Run {wf.name} · Head v{wf.version}</div>
           <button onClick={onClose} className="text-text-muted hover:text-text">
             ×
           </button>
@@ -1492,7 +1614,7 @@ function RunInputModal({
         {err && <div className="text-red text-xs">{err}</div>}
         <div className="flex gap-2 justify-end mt-1">
           <button type="button" onClick={onClose} className="px-3 py-1.5 text-sm text-text-muted">
-            Cancel
+            {busy ? "Hide while running" : "Cancel"}
           </button>
           <button
             type="button"

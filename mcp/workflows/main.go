@@ -28,7 +28,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: workflows
 display_name: Workflows
-version: 0.5.2
+version: 0.5.3
 description: |
   Deterministic, on-demand pipelines. A workflow is a YAML/JSON
   graph of typed steps (http, function, app, integration, emit,
@@ -53,7 +53,7 @@ provides:
     - name: workflows_create
       description: Create a workflow from inline source or a code-app repo path.
     - name: workflows_update
-      description: Update a workflow's source, trigger, or status.
+      description: Update source, trigger or status. Optional expected_version rejects stale edits.
     - name: workflows_delete
       description: Delete a workflow and cascade-drop its runs.
     - name: workflows_list
@@ -98,7 +98,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: workflows/v0.5.3
     entry: mcp/workflows
   port: 8080
   health_check: /subscriber/health
@@ -206,17 +206,18 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "workflows_update",
-			Description: "Update a workflow. Args: id (or name), and any field from create.",
+			Description: "Update a workflow. Optional expected_version rejects stale edits.",
 			InputSchema: schemaObject(map[string]any{
-				"id":           map[string]any{"type": "integer"},
-				"name":         map[string]any{"type": "string"},
-				"source":       map[string]any{"type": "string"},
-				"source_kind":  map[string]any{"type": "string"},
-				"repo_id":      map[string]any{"type": "integer"},
-				"repo_path":    map[string]any{"type": "string"},
-				"trigger_kind": map[string]any{"type": "string"},
-				"trigger_json": map[string]any{"type": "string"},
-				"status":       map[string]any{"type": "string"},
+				"expected_version": map[string]any{"type": "integer", "minimum": 1},
+				"id":               map[string]any{"type": "integer"},
+				"name":             map[string]any{"type": "string"},
+				"source":           map[string]any{"type": "string"},
+				"source_kind":      map[string]any{"type": "string"},
+				"repo_id":          map[string]any{"type": "integer"},
+				"repo_path":        map[string]any{"type": "string"},
+				"trigger_kind":     map[string]any{"type": "string"},
+				"trigger_json":     map[string]any{"type": "string"},
+				"status":           map[string]any{"type": "string"},
 			}, nil),
 			Handler: a.toolUpdate,
 		},
@@ -258,7 +259,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"input": map[string]any{"description": "Trigger payload, available as {{ input.* }} in steps."},
 				"stage": map[string]any{"type": "string", "description": "Stage name; the run uses the stage's version and exposes {{ stage.name }} / {{ stage.vars.* }}."},
 			}, nil),
-			Handler: a.toolRun,
+			HandlerCtx: a.toolRunContext,
 		},
 		{
 			Name:        "workflows_runs",
@@ -281,16 +282,16 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "workflows_replay",
-			Description: "Re-run a past run with the same input. Args: run_id, from_step? (skip ahead to this step id).",
+			Description: "Replay the original version with recorded input. Optional from_step requires a complete linear trace up to that step.",
 			InputSchema: schemaObject(map[string]any{
 				"run_id":    map[string]any{"type": "integer"},
 				"from_step": map[string]any{"type": "string"},
 			}, []string{"run_id"}),
-			Handler: a.toolReplay,
+			HandlerCtx: a.toolReplayContext,
 		},
 		{
 			Name:        "workflows_cancel",
-			Description: "Cancel an in-flight run. Args: run_id.",
+			Description: "Request cancellation by run_id. Check workflows_run_status for the terminal state.",
 			InputSchema: schemaObject(map[string]any{
 				"run_id": map[string]any{"type": "integer"},
 			}, []string{"run_id"}),
@@ -374,7 +375,7 @@ func resolveProjectFromArgs(args map[string]any) (string, error) {
 		return env, nil
 	}
 	if raw, has := args["_project_id"]; has {
-		if v, ok := raw.(string); ok {
+		if v, ok := raw.(string); ok && strings.TrimSpace(v) != "" {
 			return v, nil
 		}
 	}

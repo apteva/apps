@@ -6,6 +6,46 @@ triggered manually, over HTTP (`/wf/<name>`), or by another app's event
 stream. Every run records a per-step trace you can inspect and replay.
 See [`examples/`](examples/) for ready-to-deploy definitions.
 
+## Execution and editing safeguards (0.5.3)
+
+- A run has a 15-minute deadline and at most 1,024 step visits. Each visit
+  allows up to 10 retries. A supplied `else` or `on_error` must select exactly
+  one of `goto`, `end` or `fail`. Direct self-jumps are invalid. Longer cycles
+  stop at the visit limit or deadline.
+- Cancellation stops retries and requests cancellation of in-flight calls.
+  Check `workflows_run_status` for the terminal state. An external operation
+  may already have taken effect. Deleting a workflow with a pending, running
+  or cancelling run returns a conflict. Wait for the run to finish first.
+- The runner stops on a failed trace write. HTTP triggers reject inputs over
+  1 MiB. HTTP steps report incomplete responses and bodies over 256 KiB as
+  errors. A local response read failure after a successful HTTP status does
+  not retry the request.
+- Repository workflows execute their frozen source. Update the workflow
+  with its repository path to adopt changes. Older definitions without a
+  snapshot require a matching source hash.
+- Replay requires the original version and complete recorded input.
+  Partial replay restores prior outputs only for a complete, unambiguous
+  sequence of successful steps. At the legacy storage limits of 16 KiB
+  for input and 64 KiB for step output, completeness cannot be verified.
+  If replay is refused, review the trace before supplying fresh input.
+  Repeating a run can repeat external actions.
+- The editor keeps local drafts during refresh and warns before discard.
+  Compare a conflicting revision before choosing which source to keep.
+  For programmatic edits, pass `expected_version` to `workflows_update` or
+  `PATCH /workflows/<id>`. Stale HTTP saves return 409.
+
+### Verification
+
+Run the following from the apps repository with Go, Bun and Chrome installed.
+The browser test serves the built panel against simulated project responses.
+
+```sh
+(cd mcp/workflows && GOWORK=off go test -race -cover ./... && GOWORK=off go vet ./...)
+bun install --frozen-lockfile
+bun run scripts/build-panels.ts --app workflows
+bun run mcp/workflows/tests/panel.browser.ts
+```
+
 ## Stages (0.5.0)
 
 Keep **one** workflow per job and release it through named stages

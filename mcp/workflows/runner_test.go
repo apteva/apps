@@ -16,6 +16,7 @@ import (
 // method on PlatformClient — only the ones the tests exercise.
 type stubPlatform struct {
 	tk.BasePlatformClient
+	sdk.AppContextClient
 	calls []stubCall
 	// Per-(app,tool) override map; if absent we return a default
 	// shape so most tests don't need to wire anything.
@@ -35,6 +36,20 @@ type integrationStubCall struct {
 	connID int64
 	tool   string
 	input  map[string]any
+}
+
+func (s *stubPlatform) CallAppResultContext(ctx context.Context, app, tool string, input map[string]any, out any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.CallAppResult(app, tool, input, out)
+}
+
+func (s *stubPlatform) ExecuteIntegrationToolContext(ctx context.Context, id int64, tool string, input map[string]any) (*sdk.ExecuteResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.ExecuteIntegrationTool(id, tool, input)
 }
 
 func (s *stubPlatform) CallAppResult(app, tool string, input map[string]any, out any) error {
