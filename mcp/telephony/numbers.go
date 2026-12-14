@@ -1315,6 +1315,12 @@ func (a *App) handleNumbers(w http.ResponseWriter, r *http.Request) {
 		result = map[string]any{"accounts": accounts}
 	case "/numbers/connected":
 		result, err = a.connectedNumbers(ctx, inventoryFreshContext(r.Context(), boolArg(body, "fresh", false)))
+	case "/numbers/external-forwarding":
+		if phoneUserFrom(r) != nil || requirePlatformPolicyCaller(r.Context()) != nil {
+			http.Error(w, "operator required", 403)
+			return
+		}
+		result, err = a.externalForwarding(ctx, body)
 	case "/numbers/outbound-profile":
 		result, err = a.configureNumberOutboundProfile(ctx,
 			strings.TrimSpace(strArg(body, "phone_number", "")),

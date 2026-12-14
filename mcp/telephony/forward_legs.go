@@ -93,23 +93,14 @@ func (a *App) forwardRoute(parent *callRow) (*routeRow, error) {
 // are placed through. A direct SIP line needs a programmable application next
 // to its SIP connection.
 func telnyxForwardConnection(route *routeRow) (string, error) {
-	var saved telnyxRouteConfig
-	if route.PreviousVoiceURL != "" {
-		if err := json.Unmarshal([]byte(route.PreviousVoiceURL), &saved); err != nil {
-			return "", err
-		}
+	id := telnyxRouteApplicationID(route, "")
+	if id == "" && route.InboundTransport == inboundTransportSIPDirect {
+		return "", &forwardSetupError{Message: "open Numbers and choose Configure external forwarding for this Telnyx SIP line"}
 	}
-	if saved.ApplicationID != "" {
-		return saved.ApplicationID, nil
+	if id == "" && route.PreviousVoiceURL != "" && !json.Valid([]byte(route.PreviousVoiceURL)) {
+		return "", errors.New("invalid saved Telnyx application configuration")
 	}
-	if route.InboundTransport == inboundTransportSIPDirect {
-		var sipConfig directSIPProviderConfig
-		if json.Unmarshal([]byte(route.TransportConfig), &sipConfig) != nil || sipConfig.PreviousConnectionID == "" {
-			return "", &forwardSetupError{Message: "SIP route needs a programmable outbound application for external destinations"}
-		}
-		return sipConfig.PreviousConnectionID, nil
-	}
-	return "", nil
+	return id, nil
 }
 
 // forwardCarrier picks how an outside call is placed and which number it

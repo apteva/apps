@@ -235,6 +235,27 @@ uses on every line:
 
 A failed check stops the publish with the reason in words.
 
+### Existing Telnyx SIP numbers
+
+In **Numbers**, choose **Configure external forwarding** on an enabled direct SIP
+line. Check the outbound voice profile and its destination permissions before
+selecting **Enable forwarding**. For a line with a saved application, use
+**Check external forwarding** to verify it on the number's carrier account.
+
+Platform operators can also use `telephony_routes_external_forwarding` or
+`POST /numbers/external-forwarding` in the route's project. Send
+`{"route_id":"<id>"}` to inspect readiness and enabled profiles. To apply,
+send `{"route_id":"<id>","apply":true,"profile_id":"<profile>"}`. The profile
+can be omitted when only one is enabled.
+
+Setup reuses a working application or provisions a separate Call Control
+application with a signed webhook and stores its ID in `outbound_application_id`.
+The SIP connection, incoming assignment and routing snapshots for calls already
+in progress stay unchanged. No restart is required to configure a line.
+After a timeout, retry with the same profile. Telephony looks up the application
+by route name and verifies the webhook and profile before saving it. If creation
+remains uncertain, check the named application in Telnyx before retrying.
+
 ## Reports
 
 - **Call payloads** carry `forwarded_to` when an outside number answered:

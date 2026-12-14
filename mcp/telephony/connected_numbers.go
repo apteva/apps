@@ -41,15 +41,16 @@ type ownedNumber struct {
 }
 
 type connectedRouteView struct {
-	ID                  string `json:"id"`
-	AgentID             int64  `json:"agent_id"`
-	AgentName           string `json:"agent_name,omitempty"`
-	Enabled             bool   `json:"enabled"`
-	AnswerMode          string `json:"answer_mode"`
-	Voice               string `json:"voice,omitempty"`
-	RecordingMode       string `json:"recording_mode"`
-	Transport           string `json:"inbound_transport"`
-	TransportConfigured bool   `json:"transport_configured"`
+	ID                            string `json:"id"`
+	AgentID                       int64  `json:"agent_id"`
+	AgentName                     string `json:"agent_name,omitempty"`
+	Enabled                       bool   `json:"enabled"`
+	AnswerMode                    string `json:"answer_mode"`
+	Voice                         string `json:"voice,omitempty"`
+	RecordingMode                 string `json:"recording_mode"`
+	Transport                     string `json:"inbound_transport"`
+	TransportConfigured           bool   `json:"transport_configured"`
+	ExternalForwardingApplication string `json:"external_forwarding_application,omitempty"`
 }
 
 type connectedNumberView struct {
@@ -198,9 +199,7 @@ func (a *App) resolveTelnyxApplicationID(
 	creds *sdk.ConnectionCredentials,
 	from string,
 ) (string, error) {
-	if validProviderResourceID(creds.Fields["connection_id"]) {
-		return strings.TrimSpace(creds.Fields["connection_id"]), nil
-	}
+	accountID := strings.TrimSpace(creds.Fields["connection_id"])
 	applicationID := ""
 	routes, err := a.db().listRoutesForProjectConnection(projectID, bound.ConnectionID)
 	if err != nil {
@@ -210,12 +209,24 @@ func (a *App) resolveTelnyxApplicationID(
 		if compactPhoneNumber(route.PhoneNumber) != compactPhoneNumber(from) {
 			continue
 		}
+		if route.InboundTransport == inboundTransportSIPDirect {
+			if id := telnyxRouteApplicationID(&route, ""); id != "" {
+				return id, nil
+			}
+			if validProviderResourceID(accountID) {
+				return accountID, nil
+			}
+			return "", errors.New("open Numbers and choose Configure external forwarding for this Telnyx SIP line")
+		}
 		if id := telnyxRouteApplicationID(&route, ""); id != "" {
 			applicationID = id
 			break
 		}
 	}
 
+	if validProviderResourceID(accountID) {
+		return accountID, nil
+	}
 	if applicationID == "" {
 		// Selection has just verified ownership (or its bounded outage
 		// evidence). Reuse that snapshot to resolve the associated application
@@ -1093,6 +1104,9 @@ func (a *App) connectedNumberView(ctx *sdk.AppCtx, provider string, number owned
 		Transport:           firstNonEmpty(route.InboundTransport, inboundTransportProgrammable),
 		TransportConfigured: route.TransportConfig != "",
 	}
+	if provider == "telnyx" && route.InboundTransport == inboundTransportSIPDirect {
+		view.Route.ExternalForwardingApplication = telnyxRouteApplicationID(route, "")
+	}
 	if !route.Enabled {
 		view.RouteStatus = "disabled"
 		view.VoiceWebhookStatus = webhookDisabled
@@ -1368,7 +1382,7 @@ func (c *callsDB) listRoutesForProjectConnection(project string, connectionID in
 	        COALESCE(auto_greeting,''), secret,
 	        COALESCE(previous_voice_url,''), COALESCE(previous_status_callback,''), created_at, updated_at,
 	        COALESCE(recording_mode,'inherit'), COALESCE(inbound_transport,'programmable_websocket'),
-	        COALESCE(transport_config,'')
+	        COALESCE(transport_config,''),outbound_application_id
 	        FROM inbound_routes
 	        WHERE project_id = ? AND carrier_connection_id = ?
 	        ORDER BY enabled DESC, updated_at DESC`, project, connectionID)
@@ -1384,7 +1398,7 @@ func (c *callsDB) listRoutesForProjectConnection(project string, connectionID in
 			&route.PhoneNumberSID, &route.AgentID, &enabled, &route.HoldPrompt, &route.TimeoutSec,
 			&route.AnswerMode, &route.AutoDirective, &route.AutoVoice, &route.AutoGreeting, &route.Secret,
 			&route.PreviousVoiceURL, &route.PreviousStatusCallback, &route.CreatedAt, &route.UpdatedAt, &route.RecordingMode,
-			&route.InboundTransport, &route.TransportConfig); err != nil {
+			&route.InboundTransport, &route.TransportConfig, &route.OutboundApplicationID); err != nil {
 			return nil, err
 		}
 		route.Enabled = enabled != 0

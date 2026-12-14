@@ -1,3 +1,4 @@
+import ExternalForwarding from "./ExternalForwarding";
 import RecordingQueue from "./RecordingQueue";
 import { panelCalls, needsRecordingRefresh } from "./call-panel-state";
 import AutoAnswerSettings,{AutoAnswerAvailability} from "./AutoAnswerSettings";
@@ -2034,6 +2035,7 @@ interface NumberSearchResponse {
 }
 
 interface ConnectedRoute {
+  external_forwarding_application?: string;
   id: string;
   agent_id: number;
   agent_name?: string;
@@ -2659,6 +2661,11 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                         {number.outbound_number_enabled ? "Disable outbound" : "Enable outbound"}
                       </button>
                       {(number.provider==="telnyx"||number.provider==="twilio")?<button type="button" className="mt-1 rounded border border-border px-2 py-1 text-xs" onClick={()=>setOutboundTransportDialog({provider:number.provider,connection:number.carrier_connection_id,number:number.phone_number})}>Outbound · {number.outbound_transport?.transport==="sip_direct"?"SIP":"Voice API"}</button>:null}
+                      {number.provider === "telnyx" && number.route?.enabled && number.route.inbound_transport === "sip_direct" &&
+                        <ExternalForwarding key={number.route.id} route={number.route.id}
+                          configured={Boolean(number.route.external_forwarding_application)}
+                          request={body => postJSON(endpoint("/numbers/external-forwarding"),body)}
+                          refresh={()=>loadConnected(true)}/>}
                       {number.outbound_disabled_reason ? <div className="text-xs text-warning">Outbound disabled by policy</div> : null}
 
                       <div className="truncate font-mono text-xs text-text-dim" title={number.provider_number_id}>{compactId(number.provider_number_id || "")}</div>

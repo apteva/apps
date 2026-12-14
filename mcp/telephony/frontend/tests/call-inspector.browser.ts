@@ -469,3 +469,34 @@ test("one bound account keeps direct voice search without a selector", async ({p
   await search.click();
   expect((await request).postDataJSON()).toMatchObject({carrier_connection_id:37,features:["voice"]});
 });
+
+test("SIP external forwarding checks first and never submits a transport change",async({page})=>{
+  await fixture(page);
+  const actions:Record<string,unknown>[]=[];
+  const unexpected:string[]=[];
+  await page.route("**/numbers/**",async route=>{
+    const path=new URL(route.request().url()).pathname.split("/numbers/")[1];
+    const account={carrier_connection_id:147,provider:"telnyx",is_default:true};
+    const number={...account,phone_number:"+33189313431",voice_webhook_status:"sip_direct",status_callback_status:"not_applicable",route_status:"enabled",route:{id:"sip-line",agent_id:7,answer_mode:"human_browser",enabled:true,inbound_transport:"sip_direct",transport_configured:true},outbound:{status:"setup_required",profiles:[]}};
+    if(path==="accounts")return route.fulfill({json:{accounts:[account]}});
+    if(path==="connected")return route.fulfill({json:{numbers:[number]}});
+    if(path==="agents")return route.fulfill({json:{agents:[]}});
+    if(path==="external-forwarding"){
+      const body=route.request().postDataJSON();
+      actions.push(body);
+      return route.fulfill({json:{ready:body.apply,profiles:[{id:"one",name:"Local"},{id:"two",name:"Business"}]}});
+    }
+    unexpected.push(path);
+    await route.fulfill({status:400});
+  });
+  await page.goto("/");
+  await page.getByRole("button",{name:"Numbers",exact:true}).click();
+  await page.getByRole("button",{name:"Configure external forwarding"}).click();
+  const apply=page.getByRole("button",{name:"Enable forwarding",exact:true});
+  await expect(apply).toBeDisabled();
+  await page.getByRole("combobox",{name:"Outbound voice profile"}).selectOption("two");
+  await apply.click();
+  await expect(page.getByRole("status").filter({hasText:"External forwarding ready"})).toBeVisible();
+  expect(actions).toEqual([{route_id:"sip-line",apply:false},{route_id:"sip-line",apply:true,profile_id:"two"}]);
+  expect(unexpected).toEqual([]);
+});
