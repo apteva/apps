@@ -340,6 +340,21 @@ func TestPublicationAudienceMigrationPreservesLegacyRecords(t *testing.T) {
 	if count != 0 {
 		t.Fatal("ambiguous identity silently chosen")
 	}
+	for _, file := range files {
+		if file.Name() < "014" {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("migrations", file.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(string(b)); err != nil {
+			t.Fatal(file.Name(), err)
+		}
+	}
+	if err = db.QueryRow("SELECT count(*) FROM review_issues WHERE kind='duplicate'").Scan(&count); err != nil || count != 2 {
+		t.Fatal("legacy duplicates not queued", count, err)
+	}
 	p, err := postByID(db, "p", "post1")
 	if err != nil {
 		t.Fatal(err)

@@ -13,8 +13,10 @@ import (
 	sdk "github.com/apteva/app-sdk"
 )
 
-// A post owns one destination outcome shared by one or more assets.
+// A post owns one destination outcome shared by zero or more assets.
 type Publication struct {
+	DestinationID string      `json:"destination_id"`
+	Details       PostDetails `json:"details"`
 	PublicationAudience
 	RecordedAudiences    []PublicationAudience `json:"recorded_audiences"`
 	HistoricallyVerified bool                  `json:"historically_verified"`
@@ -40,14 +42,17 @@ type Publication struct {
 	LegacyTargetID       string                `json:"legacy_target_id"`
 }
 
-const postColumns = `id,brand_id,title,destination,account_ref,audience,status,planned_at,actual_at,external_post_id,external_url,evidence_source,failure_details,legacy_target_id,audience_type,access_policy,group_scope,group_ids_json,group_labels_json,publisher_ref_json,observed_at,revision,created_at`
+const postColumns = `id,brand_id,title,destination,account_ref,audience,status,planned_at,actual_at,external_post_id,external_url,evidence_source,failure_details,legacy_target_id,audience_type,access_policy,group_scope,group_ids_json,group_labels_json,publisher_ref_json,observed_at,revision,created_at,destination_id,details`
 
 func scanPost(rows *sql.Rows, prefix ...any) (Publication, error) {
 	var p Publication
-	var ids, labels, publisher string
-	err := rows.Scan(append(prefix, &p.ID, &p.BrandID, &p.Title, &p.Destination, &p.AccountRef, &p.Audience, &p.Status, &p.PlannedAt, &p.ActualAt, &p.ExternalPostID, &p.ExternalURL, &p.EvidenceSource, &p.FailureDetails, &p.LegacyTargetID, &p.AudienceType, &p.AccessPolicy, &p.GroupScope, &ids, &labels, &publisher, &p.ObservedAt, &p.Revision, &p.CreatedAt)...)
+	var ids, labels, publisher, details string
+	err := rows.Scan(append(prefix, &p.ID, &p.BrandID, &p.Title, &p.Destination, &p.AccountRef, &p.Audience, &p.Status, &p.PlannedAt, &p.ActualAt, &p.ExternalPostID, &p.ExternalURL, &p.EvidenceSource, &p.FailureDetails, &p.LegacyTargetID, &p.AudienceType, &p.AccessPolicy, &p.GroupScope, &ids, &labels, &publisher, &p.ObservedAt, &p.Revision, &p.CreatedAt, &p.DestinationID, &details)...)
 	p.AssetIDs = []string{}
 	if err != nil {
+		return p, err
+	}
+	if err = json.Unmarshal([]byte(details), &p.Details); err != nil {
 		return p, err
 	}
 	if err = json.Unmarshal([]byte(ids), &p.GroupIDs); err != nil {
@@ -199,6 +204,7 @@ func (a *App) postsList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		q += ` AND p.brand_id=?`
 		values = append(values, id)
 	}
+	q, values = inventoryFilters(q, values, args)
 	predicate, bindings := f.predicate("p")
 	q += predicate
 	values = append(values, bindings...)
@@ -272,7 +278,14 @@ func (a *App) postsGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, err
 	}
 	history, err := publicationHistory(ctx.AppDB(), pid, p.ID)
-	return map[string]any{"post": p, "history": history}, err
+	if err != nil {
+		return nil, err
+	}
+	var last string
+	if err = ctx.AppDB().QueryRow(`SELECT coalesce(max(last_seen),'') FROM sync_seen WHERE project_id=? AND post_id=?`, pid, p.ID).Scan(&last); err != nil {
+		return nil, err
+	}
+	return map[string]any{"post": p, "history": history, "last_seen": last}, nil
 }
 
 func assetIDsArg(v any) ([]string, error) {
@@ -308,9 +321,7 @@ func assetIDsArg(v any) ([]string, error) {
 }
 
 func validatePostAssets(db publicationDB, pid, brandID string, ids []string) error {
-	if len(ids) == 0 {
-		return errors.New("a post needs at least one asset")
-	}
+
 	for _, id := range ids {
 		var assetBrand string
 		err := db.QueryRow(`SELECT s.brand_id FROM assets a JOIN sessions s ON s.id=a.session_id AND s.project_id=a.project_id WHERE a.project_id=? AND a.id=?`, pid, id).Scan(&assetBrand)
@@ -345,6 +356,33 @@ func (a *App) postsRecord(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
+	if status := str(args, "status"); legacyState(status) != status {
+		args["status"], args["stage"] = legacyState(status), status
+	}
+	result, err := writePost(tx, pid, args, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	if result["unchanged"] != true {
+		p := result["post"].(Publication)
+		ctx.EmitWithProject("content-catalog.publication.observed", pid, map[string]any{"post_id": p.ID, "asset_ids": p.AssetIDs, "status": p.Status})
+	}
+	return result, nil
+}
+
+// Imports share the same identity, validation, audit and revision checks as manual edits.
+func writePost(tx *sql.Tx, pid string, args map[string]any, incoming *PostDetails) (map[string]any, error) {
+	var err error
+	if d := str(args, "destination_id"); d != "" {
+		var platform, ref string
+		if err = tx.QueryRow(`SELECT platform,account_ref FROM destinations WHERE project_id=? AND id=? AND archived=0`, pid, d).Scan(&platform, &ref); err != nil {
+			return nil, errors.New("destination missing or archived")
+		}
+		args["destination"], args["account_ref"] = platform, ref
+	}
 	id := str(args, "post_id")
 	reconciled := false
 	// Acquire the SQLite writer lock before identity lookup, guards and validation.
@@ -429,7 +467,11 @@ func (a *App) postsRecord(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	}
 	ids := p.AssetIDs
 	if raw, ok := args["asset_ids"]; ok {
-		ids, err = assetIDsArg(raw)
+		if jsonText(raw) == "[]" {
+			ids = []string{}
+		} else {
+			ids, err = assetIDsArg(raw)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -439,16 +481,25 @@ func (a *App) postsRecord(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	}
 	if creating {
 		if len(ids) == 0 {
-			return nil, errors.New("asset_ids required")
-		}
-		if err = tx.QueryRow(`SELECT s.brand_id FROM assets a JOIN sessions s ON s.id=a.session_id AND s.project_id=a.project_id WHERE a.project_id=? AND a.id=?`, pid, ids[0]).Scan(&p.BrandID); err != nil {
+			p.BrandID = str(args, "brand_id")
+			var n int
+			if tx.QueryRow(`SELECT 1 FROM brands WHERE project_id=? AND id=?`, pid, p.BrandID).Scan(&n) != nil {
+				return nil, errors.New("brand_id required without assets")
+			}
+		} else if err = tx.QueryRow(`SELECT s.brand_id FROM assets a JOIN sessions s ON s.id=a.session_id AND s.project_id=a.project_id WHERE a.project_id=? AND a.id=?`, pid, ids[0]).Scan(&p.BrandID); err != nil {
 			return nil, errors.New("first asset not found")
 		}
+	}
+	if brand := str(args, "brand_id"); brand != "" && brand != p.BrandID {
+		return nil, errors.New("brand mismatch")
+	}
+	if !creating && len(ids) == 0 && len(previous.AssetIDs) > 0 && args["expected_revision"] == nil {
+		return nil, errors.New("removing all assets requires expected_revision")
 	}
 	if err = validatePostAssets(tx, pid, p.BrandID, ids); err != nil {
 		return nil, err
 	}
-	if oneOf(p.Status, "planned", "scheduled", "submitted") {
+	if incoming == nil && oneOf(p.Status, "planned", "scheduled", "submitted") {
 		for _, assetID := range ids {
 			var state, parent, role string
 			if err = tx.QueryRow(`SELECT a.lifecycle,s.lifecycle,a.role FROM assets a JOIN sessions s ON s.id=a.session_id AND s.project_id=a.project_id WHERE a.project_id=? AND a.id=?`, pid, assetID).Scan(&state, &parent, &role); err != nil {
@@ -460,12 +511,15 @@ func (a *App) postsRecord(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		}
 	}
 	p.AssetIDs = append([]string{}, ids...)
+	if err = prepareDetails(tx, pid, &p, args, incoming, creating); err != nil {
+		return nil, err
+	}
 	if !creating {
 		var verified int
 		if err = tx.QueryRow(`SELECT COUNT(*) FROM posts p WHERE p.project_id=? AND p.id=? AND (p.status='verified_published' OR EXISTS(SELECT 1 FROM post_events e WHERE e.project_id=p.project_id AND e.post_id=p.id AND e.status='verified_published'))`, pid, id).Scan(&verified); err != nil {
 			return nil, err
 		}
-		if verified > 0 && (!sameAssetSet(ids, previous.AssetIDs) || (previous.AccountRef != "" && p.AccountRef != previous.AccountRef) || (previous.ExternalPostID != "" && p.ExternalPostID != previous.ExternalPostID)) {
+		if verified > 0 && ((!sameAssetSet(ids, previous.AssetIDs) && !(len(previous.AssetIDs) == 0 && args["expected_revision"] != nil && str(args, "evidence_source") != "")) || (previous.AccountRef != "" && p.AccountRef != previous.AccountRef) || (previous.ExternalPostID != "" && p.ExternalPostID != previous.ExternalPostID)) {
 			return nil, errors.New("assets and external identity on a historically verified post cannot be changed")
 		}
 		// Repeated imports with the exact saved outcome are a truthful no-op even
@@ -554,10 +608,12 @@ func (a *App) postsRecord(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = tx.Commit(); err != nil {
+	if _, err = tx.Exec(`UPDATE posts SET destination_id=?,details=? WHERE project_id=? AND id=?`, p.DestinationID, jsonText(p.Details), pid, id); err != nil {
 		return nil, err
 	}
-	ctx.EmitWithProject("content-catalog.publication.observed", pid, map[string]any{"post_id": id, "asset_ids": ids, "status": p.Status})
+	if err = postIssues(tx, pid, p); err != nil {
+		return nil, err
+	}
 	return map[string]any{"post_id": id, "publication_id": id, "status": p.Status, "revision": p.Revision, "post": p, "unchanged": false, "reconciled": reconciled}, nil
 }
 

@@ -1,5 +1,102 @@
 # Content Catalog
 
+## Version 0.7.0 — Publication inventory and distribution
+
+Use **Publications** to record text posts, imported history and ordered assets.
+A publication belongs to one brand and one destination. A channel or board
+within the account is stored as `details.subdestination_id`. Each Social target
+has its own outcome, even when the parent reports partial delivery. Open
+**Needs attention** to review media, missing dates, unmapped accounts, identity
+conflicts and incomplete scans. Assigning assets requires the post revision.
+
+Storage remains the required file service. Upgrading keeps existing IDs, asset
+relationships, verified audiences, event snapshots and legacy tables. Migration
+016 groups existing destinations by platform and account reference. Canonical
+`social:<install>:account:<account>` references can be mapped to the same
+destination. Ambiguous identities remain separate and enter review. No account
+starts syncing during migration.
+
+### Configure Social
+
+1. Bind the optional Social role in the app settings. The integration uses
+   project-scoped calls to a specific bound installation. The tested version
+   is Social 0.24.24.
+2. In **Integrations**, choose a brand for each account and save. An existing
+   profile mapping can suggest a brand. Confirm shared Storage only if both
+   apps use the same installation and media project for these files.
+3. Choose automatic sync for an initial full import, overlapping recent scans
+   every 15 minutes and full scans every 1,440 minutes. Both intervals are
+   configurable. To preview first, leave automatic sync off, save the mapping
+   and use **Import history**. Date ranges use an inclusive start and exclusive
+   end. Drafts are optional. **Sync history** shows progress and cancellation.
+4. A worker checks for due runs every 30 seconds. Each pass handles up to eight
+   100-post pages per run. It persists offset checkpoints, checks pagination
+   consistency and rotates outstanding delivery checks. A failed scan leaves
+   previously committed evidence in place. Pause sync to retain the inventory.
+
+Social calls are limited to `account_list`, `profile_list`, `post_list`,
+`account_history_status` and `post_delivery_inspect`. Catalog never publishes,
+retries delivery, backfills a provider account or fetches external media.
+Run provider backfills in Social. The stored inventory, provider history scope
+and provider observation time are independent. Delivery and upload timestamps
+never substitute for a missing publication date. A reported success remains
+provider-reported until a separate verification. Missing records trigger
+review and cannot delete Catalog history.
+
+### External import contract
+
+All tools below use the `content_catalog_` prefix. Create a destination with
+`destinations_create` using a stable account reference, platform, name and
+brand ID. Start a run with `sync_start`, supplying its destination, mode
+(`full`, `historical`, `recent`, `refresh` or `preview`) and optional expected
+record count. Submit up to 200 rows per `posts_bulk_upsert` call.
+
+```json
+{
+  "destination_id": "<destination>",
+  "sync_run_id": "<run>",
+  "idempotency_key": "page-1",
+  "checkpoint": "next-page",
+  "publications": [{
+    "external_post_id": "987654",
+    "title": "Product demonstration",
+    "status": "published",
+    "published_at": "2026-11-28T15:00:00Z",
+    "observed_at": "2026-12-01T10:00:00Z",
+    "audience": {"visibility": "restricted", "groups": ["premium"]},
+    "assets": [{"storage_installation_id": 25, "storage_file_id": 4501, "role": "main"}],
+    "offers": [{"offer_type": "individual_purchase", "price_minor": 1299, "currency": "USD", "status": "active"}]
+  }]
+}
+```
+
+Use a stable `source_key` for provisional rows and include it when the native
+ID arrives. Supply RFC3339 timestamps. Omitted fields survive updates. An
+empty string clears optional text, empty arrays clear lists and a supplied
+audience replaces the policy. Keep credentials and signed URLs out of metadata.
+Rows with older observations, ambiguous identities or revision conflicts
+return item errors. Review the counts and results. Retry the identical batch
+with the same key after a lost response. Use a new key for corrected rows.
+Preview retains counts and receipts only. Read `sync_list`, then use
+`sync_complete`, `sync_fail` or `sync_cancel`. A partial run needs a fresh
+scan for complete coverage. A link review pins membership while allowing
+delivery updates. Manually edited and historically verified evidence is protected.
+
+Use `distribution_summary` for grouped counts and `distribution_matrix` for
+a cursor page of assets and up to 40 destination columns. The basic matrix
+includes direct derivatives and previews. Only declare
+`coverage: {"scope":"all","complete":true}` at completion for an exhaustive
+external full run with an explicit expected count. Confirmed absence requires
+matching counts, a mapped brand, no unresolved media or conflicting evidence,
+and a full inventory less than 24 hours old. Social provider history alone
+cannot prove lifetime absence.
+
+Run `CATALOG_SCALE=1 go test ./...` to include the 10,000-record external
+import and the 100,000-asset, 100,000-publication query fixture. Run
+`bun test ui` in this directory and `bun run scripts/build-panels.ts --app content-catalog`
+at the apps repository root after changing the panel.
+
+
 ## Version 0.6.14 — Declared tool arguments
 
 Every Catalog tool now declares its arguments as named schema properties,
@@ -429,7 +526,7 @@ move/deletion, or Media mutation is involved.
 
 ## Boundaries
 
-Cloud hosting remains an explicit request for an approved video. Bunny Stream is the first provider. A session may override its brand video-host collection through the session create/update MCP tools. The `content_catalog_hosting_link_existing` MCP tool backfills an existing Bunny video by GUID, verifies it through `get_video`, and records its library, collection, duration, ready status, and source evidence. It never calls `fetch_video`. A linked existing video blocks a later hosting request for the same asset. Media's source checksum can corroborate the Storage asset record; Bunny supplies no cryptographic proof that its video matches those bytes. The backfill action has no UI control. Catalog does not automatically host based on size, discover Media derivatives, sync Social or Patreon results, or publish externally. A human or external workflow records post evidence through the UI or MCP tool.
+Cloud hosting remains an explicit request for an approved video. Bunny Stream is the first provider. A session may override its brand video-host collection through the session create/update MCP tools. The `content_catalog_hosting_link_existing` MCP tool backfills an existing Bunny video by GUID, verifies it through `get_video`, and records its library, collection, duration, ready status, and source evidence. It never calls `fetch_video`. A linked existing video blocks a later hosting request for the same asset. Media's source checksum can corroborate the Storage asset record; Bunny supplies no cryptographic proof that its video matches those bytes. The backfill action has no UI control. Catalog does not automatically host based on size, discover Media derivatives or publish externally. Version 0.7 adds optional Social sync. A human or external workflow records post evidence through the UI or MCP tool.
 
 Run checks from this directory with `GOWORK=off go test ./...` and `GOWORK=off go build ./...`. Build the panel from the `apps` repo with `bun run scripts/build-panels.ts --app content-catalog`.
 
