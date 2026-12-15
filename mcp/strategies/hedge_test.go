@@ -80,3 +80,12 @@ func TestAllocationTemplate(t *testing.T) {
 		t.Fatal(err, spec)
 	}
 }
+
+func TestRotationTemplate(t *testing.T) {
+	r := map[string]any{"benchmark": "ETHUSDT", "volume_weight": -.25, "average_days": float64(4), "max_markets": float64(3), "target_vol_pct": 90.5, "squeeze_pct": 8.3}
+	args := map[string]any{"symbols": []string{"ETHUSDT", "SOLUSDT", "ADAUSDT"}, "spec": map[string]any{"policy": "rank", "ranking": map[string]any{"rotation": r}}}
+	spec, err := hedgeTemplate(args)
+	if err != nil || !reflect.DeepEqual(spec["ranking"].(map[string]any)["rotation"], r) || len(spec["groups"].([]any)) != 3 {
+		t.Fatal(spec, err)
+	}
+}

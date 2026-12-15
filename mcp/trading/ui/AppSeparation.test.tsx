@@ -56,7 +56,7 @@ for(const [name,Component] of [["Trading",Trading],["Strategies",Strategies]] as
  })
 }
 
-for (const mode of ["rank","mix"]) test("Strategies submits paper portfolios with "+mode,async()=>{
+for (const mode of ["rank","mix","rotation"]) test("Strategies submits paper portfolios with "+mode,async()=>{
  const writes:{url:string,body:any}[]=[];
  const previous=globalThis.FormData;
  Object.assign(globalThis,{FormData:window.FormData});
@@ -75,6 +75,12 @@ for (const mode of ["rank","mix"]) test("Strategies submits paper portfolios wit
   input("book").value="daily";
   input("symbols").value=Array.from({length:93},(_,i)=>"ASSET"+i+"USDT").join(", ");
   if(mode==="rank") input("momentum_weight").value="0.5";
+  else if(mode==="rotation"){
+    input("volume_weight").value="0.35";
+    input("rotationBenchmark").value="asset5usdt";
+    input("squeeze_pct").value="12";
+    input("squeeze_bars").value="4";
+  }
   else input("minStrategyReturn").value="0";
   await act(async()=>input("filtered").click());
   input("min_return_pct").value="-10";
@@ -89,6 +95,10 @@ for (const mode of ["rank","mix"]) test("Strategies submits paper portfolios wit
   if(mode==="rank"){
     expect(spec.ranking.momentum_weight).toBe(.5);
     expect(spec.ranking.funding_weight).toBe(-1);
+  }else if(mode==="rotation"){
+    expect(spec.ranking.rotation).toMatchObject({benchmark:"ASSET5USDT",volume_weight:.35,squeeze_pct:12,squeeze_bars:4});
+    expect(spec.ranking.long_count).toBe(3);
+    expect(spec.ranking.momentum_weight).toBe(1);
   }else{
     expect(spec.allocation.method).toBe("inverse_vol");
     expect(spec.allocation.min_strategy_return_pct).toBe(0);
@@ -118,6 +128,10 @@ for(const [name,Component] of [["Trading",Trading],["Strategies",Strategies]] as
   await act(async()=>{tab.click();await new Promise(resolve=>setTimeout(resolve,10))});
   expect(node.textContent).toContain("Closed trades / year");
   expect(node.textContent).toContain("Annualized return");
+  if(data.state.rotation_decision){
+   expect(node.textContent).toContain("Adjust and copy rotation");
+   expect(node.textContent).toContain("sized down for volatility");
+  }
   if(data.state.allocation_decision){
    expect(node.textContent).toContain("Strategy allocation");
    expect(node.textContent).toContain("Reversion");

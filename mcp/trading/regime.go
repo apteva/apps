@@ -75,6 +75,10 @@ func (s hedgeSpec) checkRegime() error {
 }
 func (s hedgeSpec) window() int {
 	w := s.signalWindow()
+	if s.Cross != nil && s.Cross.Rotation != nil {
+		r := s.Cross.Rotation
+		w = max(max(w, 1+6*r.Switch)+6*(max(1, r.Average)-1), r.Bars+1)
+	}
 	if s.Regime != nil {
 		w = max(w, s.Regime.Days*6+1)
 	}

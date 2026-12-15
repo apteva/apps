@@ -25,3 +25,7 @@ The general event simulator also accepts contract.funding for configured linear 
 ```json
 {"id":"settle-1","type":"contract.funding","symbol":"EXAMPLEPERP","source":"example","event_time":"2025-01-01T08:00:00Z","available_at":"2025-01-01T08:00:00Z","data":{"mark":100,"rate":0.0001}}
 ```
+
+### Configurable rotation
+
+Select **Hedges → New multi-leg strategy → Ranked rotation**. Set the market list, scoring weights, exposure switch, target averaging and optional concentration, volatility and short protection controls. Adjust and copy a book in either app to rerun it without changing its prior record. A copied book defaults to a backtest. The strategy_hedge tool accepts the same settings inside spec.ranking.rotation. Trading validates and executes the submitted rule. Strategies runs block Monte Carlo on the resulting daily returns and saves the report on that exact history. See the [complete parameter guide](../trading/RANKING.md#adjustable-rotation).

@@ -3,6 +3,15 @@ import { RiskReport, type API, type Report } from "./PathReport";
 
 type Summary = { book: string; mode: string; status: string; equity: number };
 type State = Summary & {
+  rotation_decision?: {
+    at: string;
+    eligible: number;
+    benchmark_pct?: number;
+    target_long: number;
+    target_short: number;
+    vol_reductions: number;
+  };
+  short_blocks?: Record<string, boolean>;
   allocation_decision?: {
     at: string;
     observations: number;
@@ -32,6 +41,7 @@ type State = Summary & {
   rank_scores?: Record<string, number>;
   spec: {
     policy?: string;
+    ranking?: Record<string, any>;
     allocation?: { method: string; risk_days: number };
     capital: number;
     groups: {
@@ -104,6 +114,76 @@ const ranking: typeof fields = [
   ["short_min_bps", "Min short funding · bp, 0 off", 0],
   ["delay_bars", "Fill delay · 4h bars", 1],
 ];
+// Form defaults only. Every parameter is copied into the submitted paper spec.
+const rotationFields: typeof fields = [
+  ["volume_weight", "Relative volume weight", 0.75],
+  ["volume_days", "Recent volume days", 3],
+  ["base_days", "Base volume days", 28],
+  ["average_days", "Average targets · days", 3],
+  ["liquidity_days", "Liquidity days", 7],
+  ["max_markets", "Most liquid markets · 0 all", 0],
+  ["risk_days", "Volatility lookback · days", 0],
+  ["target_vol_pct", "Annual vol limit per asset (%)", 0],
+  ["squeeze_bars", "Short check · 4h bars", 0],
+  ["squeeze_pct", "Block short after rise (%)", 0],
+  ["switch_days", "Benchmark days", 28],
+  ["switch_pct", "Return threshold (%)", 0],
+  ["above_long_pct", "Long % above threshold", 75],
+  ["below_long_pct", "Long % otherwise", 25],
+];
+const rotationRanks: typeof fields = ranking.map(([k, label, v]) => [
+  k,
+  k === "min_daily_quote" ? "Min daily volume · USDT" : label,
+  k === "long_count" || k === "short_count"
+    ? 3
+    : k === "momentum_weight"
+      ? 1
+      : v,
+]);
+function rotationSettings(d: FormData) {
+  return {
+    ...numbers(d, rotationFields),
+    benchmark: String(d.get("rotationBenchmark") || "")
+      .trim()
+      .toUpperCase(),
+  };
+}
+function RotationInputs({ settings }: { settings?: Record<string, any> }) {
+  return (
+    <fieldset className="space-y-3 border border-border p-3 rounded">
+      <legend>Market rotation and risk controls</legend>
+      <p>
+        Rank recent volume relative to the longer base. Average daily targets
+        before rebalancing. The benchmark controls the long budget and the rest
+        goes short.
+      </p>
+      <label className="block">
+        Benchmark perpetual
+        <input
+          className={field}
+          name="rotationBenchmark"
+          defaultValue={settings ? settings.benchmark || "" : "BTCUSDT"}
+        />
+      </label>
+      <Numbers
+        rows={rotationFields.map(([k, label, v]) => [
+          k,
+          label,
+          settings ? (settings[k] ?? 0) : v,
+        ])}
+      />
+      <p>
+        Set both volatility inputs to zero to disable scaling. Set both short
+        check inputs to zero to disable protection. A triggered short closes at
+        the following four-hour mark. Prices can move before the fill.
+      </p>
+      <p>
+        For slot-based budgets, clear the benchmark and set the benchmark days,
+        threshold and both long percentages to zero.
+      </p>
+    </fieldset>
+  );
+}
 const sharedRanking: typeof fields = ranking
   .filter(
     ([k]) =>
@@ -329,6 +409,7 @@ export function HedgeBooks({
   const [version, refresh] = useState(0);
   const [forward, setForward] = useState(false);
   const [filtered, setFiltered] = useState(false);
+  const [rotation, setRotation] = useState(false);
   const [mix, setMix] = useState(false);
   const [ranked, setRanked] = useState(false);
   const [custom, setCustom] = useState(false);
@@ -424,7 +505,7 @@ export function HedgeBooks({
                   d,
                   mix ? portfolioFields : ranked ? rankFields : fields,
                 ),
-                policy: mix ? "rank" : d.get("policy"),
+                policy: mix || rotation ? "rank" : d.get("policy"),
               };
               const args: Record<string, unknown> = {
                 book: String(d.get("book")).trim(),
@@ -487,6 +568,7 @@ export function HedgeBooks({
               } else if (ranked)
                 spec.ranking = {
                   ...numbers(d, ranking),
+                  ...(rotation ? { rotation: rotationSettings(d) } : {}),
                   trend_filter: d.has("trend_filter"),
                   exit_on_reversal: d.has("exit_on_reversal"),
                 };
@@ -533,12 +615,18 @@ export function HedgeBooks({
                   name="policy"
                   onChange={(e) => {
                     setMix(e.target.value === "mix");
-                    setRanked(["rank", "mix"].includes(e.target.value));
+                    setRotation(e.target.value === "rotation");
+                    setRanked(
+                      ["rank", "mix", "rotation"].includes(e.target.value),
+                    );
                   }}
                 >
                   <option value="funding">Rank trailing funding</option>
                   <option value="static">Hold fixed basket</option>
                   <option value="rank">Cross-sectional perpetuals</option>
+                  <option value="rotation">
+                    Ranked rotation · volume and risk
+                  </option>
                   <option value="mix">Multi-strategy perpetuals</option>
                 </select>
               </label>
@@ -634,9 +722,12 @@ export function HedgeBooks({
                   move independently.
                 </p>
                 <Numbers
-                  key={String(mix)}
-                  rows={mix ? sharedRanking : ranking}
+                  key={rotation ? "rotation" : String(mix)}
+                  rows={
+                    mix ? sharedRanking : rotation ? rotationRanks : ranking
+                  }
                 />
+                {rotation && <RotationInputs />}
                 {mix ? (
                   <PortfolioInputs />
                 ) : (
@@ -870,6 +961,39 @@ export function HedgeBooks({
                   </div>
                 ))}
               </div>
+              {b.rotation_decision && (
+                <div className="space-y-1 p-3 border rounded border-border">
+                  <strong>
+                    Market rotation · {b.rotation_decision.eligible} eligible
+                  </strong>
+                  <p>
+                    {b.rotation_decision.at.slice(0, 16).replace("T", " ")} UTC
+                    · target long{" "}
+                    {amount(b.rotation_decision.target_long * 100)}% · short{" "}
+                    {amount(b.rotation_decision.target_short * 100)}%
+                  </p>
+                  <p>
+                    {b.spec.ranking?.rotation?.benchmark && (
+                      <>
+                        {b.spec.ranking.rotation.benchmark} return{" "}
+                        {b.rotation_decision.benchmark_pct == null
+                          ? "unavailable"
+                          : amount(b.rotation_decision.benchmark_pct) +
+                            "%"}{" "}
+                        ·{" "}
+                      </>
+                    )}
+                    {b.rotation_decision.vol_reductions} sized down for
+                    volatility
+                  </p>
+                  <p>
+                    Shorts blocked at latest close ·{" "}
+                    {Object.keys(b.short_blocks || {})
+                      .map((k) => k.replace(/^perp:/, ""))
+                      .join(", ") || "none"}
+                  </p>
+                </div>
+              )}
               {b.allocation_decision && (
                 <section className="border border-border rounded p-3 space-y-2">
                   <h3 className="font-semibold">
@@ -990,6 +1114,121 @@ export function HedgeBooks({
               {JSON.stringify(b.spec, null, 2)}
             </pre>
           </details>
+          {b.spec.ranking?.rotation && (
+            <details key={b.book} className="border border-border rounded p-3">
+              <summary className="text-accent">
+                Adjust and copy rotation
+              </summary>
+              <form
+                className="mt-3 space-y-3"
+                onSubmit={(ev) => {
+                  ev.preventDefault();
+                  const data = new FormData(ev.currentTarget);
+                  const book = String(data.get("copyName")).trim();
+                  if (!book || book === b.book) {
+                    fail("Use a new book name");
+                    return;
+                  }
+                  const forwardCopy = data.has("copyForward");
+                  let groups;
+                  try {
+                    groups = JSON.parse(String(data.get("copyGroups")));
+                  } catch {
+                    fail("Enter valid market groups as JSON");
+                    return;
+                  }
+                  const spec = {
+                    ...b.spec,
+                    ...numbers(data, rankFields),
+                    groups,
+                    top: groups?.length,
+                    ranking: {
+                      ...b.spec.ranking,
+                      ...numbers(data, ranking),
+                      rotation: rotationSettings(data),
+                    },
+                  };
+                  send(forwardCopy ? "start" : "backtest", {
+                    book,
+                    spec,
+                    ...(!forwardCopy
+                      ? {
+                          start: data.get("copyStart"),
+                          end: data.get("copyEnd"),
+                        }
+                      : {}),
+                  });
+                }}
+              >
+                <p>
+                  Copy these settings to a separate paper book. The original
+                  book and its history stay unchanged.
+                </p>
+                <label className="block">
+                  New book name
+                  <input
+                    className={field}
+                    name="copyName"
+                    required
+                    maxLength={60}
+                  />
+                </label>
+                <Numbers
+                  rows={rankFields.map(([k, label, v]) => [
+                    k,
+                    label,
+                    (b.spec as Record<string, any>)[k] ?? v,
+                  ])}
+                />
+                <Numbers
+                  rows={rotationRanks.map(([k, label, v]) => [
+                    k,
+                    label,
+                    b.spec.ranking?.[k] ?? v,
+                  ])}
+                />
+                <RotationInputs settings={b.spec.ranking.rotation} />
+                <details>
+                  <summary>Edit market groups ({b.spec.groups.length})</summary>
+                  <textarea
+                    name="copyGroups"
+                    className={field}
+                    rows={8}
+                    defaultValue={JSON.stringify(b.spec.groups, null, 2)}
+                  />
+                </details>
+                <div className="grid gap-3 grid-cols-2">
+                  <label>
+                    Start UTC
+                    <input
+                      type="date"
+                      name="copyStart"
+                      className={field}
+                      defaultValue={b.start.slice(0, 10)}
+                    />
+                  </label>
+                  <label>
+                    End UTC (exclusive)
+                    <input
+                      type="date"
+                      name="copyEnd"
+                      className={field}
+                      defaultValue={
+                        b.mode === "history" ? b.last.slice(0, 10) : end
+                      }
+                    />
+                  </label>
+                </div>
+                <label className="flex gap-2">
+                  <input type="checkbox" name="copyForward" />
+                  Start forward paper instead of testing those dates
+                </label>
+                <button className={button} disabled={pending}>
+                  Create separate paper book
+                </button>
+              </form>
+            </details>
+          )}
           {research && b.status === "completed" && (
             <form
               className="space-y-3 border-t border-border pt-4"

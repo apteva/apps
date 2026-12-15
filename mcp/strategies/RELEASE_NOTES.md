@@ -1,3 +1,7 @@
+## 0.10.0
+
+Build and adjust ranked rotation strategies for paper history, forward simulation and Monte Carlo. Requires Trading 0.26.0 or later.
+
 # Strategies v0.9.0
 
 Combine up to eight ranking strategies with fixed budgets or dynamic inverse-volatility weights, then run Monte Carlo on the combined paper account. Requires Trading 0.25.0 or later. [Allocation guide](../trading/ALLOCATION.md)

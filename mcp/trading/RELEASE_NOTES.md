@@ -1,3 +1,7 @@
+## 0.26.0
+
+Execute configurable relative volume ranks, benchmark-based side budgets, rolling targets, liquidity selection, volatility limits and delayed short exits. Inspect decisions and copy settings into a separate paper book.
+
 # Trading v0.25.0
 
 Net multiple independent strategy targets in one isolated paper account. See the latest budget weights, risk estimates and gross target. [Allocation guide](../trading/ALLOCATION.md)

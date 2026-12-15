@@ -131,6 +131,8 @@ type hedgeFill struct {
 	Cost       float64 `json:"cost"`
 }
 type hedgeEvent struct {
+	Rotation *rotationDecision   `json:"rotation_decision,omitempty"`
+	Guards   map[string]bool     `json:"short_blocks,omitempty"`
 	Decision *allocationDecision `json:"allocation_decision,omitempty"`
 	Regime   *regimeState        `json:"regime,omitempty"`
 	Ranks    map[string]float64  `json:"rank_scores,omitempty"`
@@ -146,6 +148,8 @@ type hedgeEvent struct {
 	Scores   map[string]float64  `json:"score_bps,omitempty"`
 }
 type hedgeBook struct {
+	Rotation    *rotationDecision   `json:"rotation_decision,omitempty"`
+	Guards      map[string]bool     `json:"short_blocks,omitempty"`
 	Tracks      []sleeveTrack       `json:"sleeve_history,omitempty"`
 	Decision    *allocationDecision `json:"allocation_decision,omitempty"`
 	Regime      *regimeState        `json:"regime,omitempty"`
@@ -405,10 +409,22 @@ func (b *hedgeBook) step(f hedgeFrame, scores map[string]float64, end bool) (hed
 			b.Pending = b.contracts()
 			b.Weights = nil
 		}
-		if len(stale) > 0 && (!due || b.Pending == nil) {
+		guardExit := false
+		for k := range b.Guards {
+			if due && b.Pending[k] < 0 {
+				delete(b.Pending, k)
+			}
+			if b.Qty[k] < 0 {
+				guardExit = true
+			}
+		}
+		if guardExit {
+			e.Reason = "short protection"
+		}
+		if (len(stale) > 0 || guardExit) && (!due || b.Pending == nil) {
 			kept := map[string]float64{}
 			for k, v := range b.Qty {
-				if f.Marks[k] > 0 {
+				if f.Marks[k] > 0 && !(v < 0 && b.Guards[k]) {
 					kept[k] = v
 				}
 			}

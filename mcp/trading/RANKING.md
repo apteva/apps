@@ -56,3 +56,28 @@ Choose 2–120 days and at least one threshold. Limits are inclusive percentage 
 * `off_scale` multiplies gross exposure outside the limits, from zero to less than one. The default is zero. Each change in scale triggers a new basket decision, overriding the normal cadence and size tolerance. A transition back to full exposure can therefore happen between scheduled rebalances. Decisions take effect after the normal delay. Funding settles on the old holdings before execution. Inspect the decision time, reason, readings and target multiplier under Hedges or in the event stream.
 
 Forward ranked books start evaluating at the first midnight UTC on or after the first observation. Use currently available symbols for forward pricing. Retired symbols can have historical archives without any current quote. Starting a new book can change the phase of a multi-day schedule.
+
+## Adjustable rotation
+
+In Strategies open **Hedges → New multi-leg strategy → Ranked rotation**. Select the dates, symbols and budget. On either dashboard open the resulting book and choose **Adjust and copy rotation** to change the inputs. Use a unique book name. The copy has separate cash and history. Copies default to historical testing. Check forward paper explicitly to begin a new forward book. The two apps use the same Trading ranking and execution code for both modes.
+
+The following object is an example of `spec.ranking.rotation` for a single ranked strategy. The market list, long and short counts, funding and momentum weights, fee rates, gross cap and fill delay are supplied separately as above. These settings are independent of any particular universe. They do not apply to multi-strategy allocation books.
+
+```json
+{
+  "volume_weight": 0.75, "volume_days": 3, "base_days": 28,
+  "average_days": 3, "liquidity_days": 7, "max_markets": 0,
+  "benchmark": "ETHUSDT", "switch_days": 28, "switch_pct": 0,
+  "above_long_pct": 75, "below_long_pct": 25,
+  "risk_days": 14, "target_vol_pct": 100,
+  "squeeze_bars": 6, "squeeze_pct": 20
+}
+```
+
+* Add the weighted percentile of recent quote volume divided by total base-window quote volume. The windows end at the same completed midnight close. The recent window must be shorter than the base, up to 120 days. Zero volume weight disables this signal.
+* Require average daily quote volume over 1–90 liquidity days, default seven. With a positive market cap, keep that many of the most liquid qualifying names before ranking. Set max_markets to zero for all. The benchmark can sit outside this subset but must be a perpetual in the book.
+* A benchmark return strictly above the threshold selects above_long_pct, otherwise below_long_pct. The remaining percentage goes short. Missing benchmark coverage at the current decision targets cash. To retain slot-based sizing omit the benchmark and set all switch and side percentages to zero.
+* At each scheduled decision, average 1–30 daily baskets, including the current close. Reconstruct previous baskets using their own histories, including before the start of the book. Each observation uses the same eligibility, signal and sizing logic. Removed names can roll off over the averaging window. With a positive market cap or volatility limit, recheck current eligibility after averaging. Apply the current regime scale and leave unused exposure in cash.
+* To limit each asset's contribution during volatile markets set risk_days (2–90) and target_vol_pct (up to 1000). Multiply its net weight by the smaller of one and the limit divided by its annualized sample deviation of daily returns, using 365.25 days. The combined portfolio has no guaranteed volatility level. Set both to zero to disable.
+* At each four-hour close compare the price to the lowest of the preceding squeeze_bars closes (1–180). A rise of at least squeeze_pct cancels queued shorts and targets an exit for existing shorts at the next observation. This check is independent of normal rebalance timing. The rolling check can unblock a market as the low expires. Set both to zero to disable. Gaps and intrabar moves can still cause losses.
+* The state and event stream include rotation_decision with the last eligible count, benchmark move, long and short target fractions, and number of volatility reductions. short_blocks lists the instruments currently blocked. Targets can differ from marked positions before delayed fills.
