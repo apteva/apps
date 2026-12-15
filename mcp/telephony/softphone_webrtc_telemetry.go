@@ -172,7 +172,9 @@ func mergeBoundedRTPEvidence[T any](a, b []T, limit int) []T {
 
 func canonicalRTCIP(s string) string {
 	if a, e := netip.ParseAddr(s); e == nil {
-		return a.Unmap().String()
+		// Scoped IPv6 candidates include a local interface name. Keep the
+		// zone on the ICE candidate, but report a portable IP in diagnostics.
+		return a.WithZone("").Unmap().String()
 	}
 	return ""
 }

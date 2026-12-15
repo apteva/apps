@@ -61,7 +61,7 @@ func (a *App) latestQueueEntry(callID string) (*queueEntryRow, error) {
 	return latestQueueEntryIn(a.db().db, callID)
 }
 
-func latestQueueEntryIn(db *sql.DB, callID string) (*queueEntryRow, error) {
+func latestQueueEntryIn(db interface{ QueryRow(string, ...any) *sql.Row }, callID string) (*queueEntryRow, error) {
 	e, err := scanQueueEntry(db.QueryRow(`SELECT `+queueEntryColumns+` FROM call_queue_entries WHERE call_id=? ORDER BY entered_at DESC,id DESC LIMIT 1`, callID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

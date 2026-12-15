@@ -1,5 +1,7 @@
 # Generic routing decisions
 
+For named branches, internal rules, queue and transfer checks, see [Routing policies](routing-policies.md). This page covers **Adviser selection**.
+
 Telephony owns offers, capacity, answering and audio. A bound Functions app owns
 business selection, such as availability, quotas, customer priority and repeat
 caller rules. No consuming app or function name is hard-coded.

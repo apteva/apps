@@ -500,3 +500,79 @@ test("SIP external forwarding checks first and never submits a transport change"
   expect(actions).toEqual([{route_id:"sip-line",apply:false},{route_id:"sip-line",apply:true,profile_id:"two"}]);
   expect(unexpected).toEqual([]);
 });
+
+test("advanced flows save named decisions, nested rules and queue and transfer checks", async ({ page }) => {
+  await fixture(page);
+  const draft = { entry: "end", nodes: [{ id: "end", type: "hangup", label: "Finish" }] };
+  const flow = { id: "flow", name: "Support", draft };
+  let saved: any;
+  await page.route("**/routing/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/snapshot"))
+      return route.fulfill({
+        json: {
+          flows: [flow],
+          routes: [{ id: "route", phone_number: "+12025550129", enabled: true, flow_id: flow.id }],
+          node_types: ["branch", "decision", "queue", "hangup"],
+          queues: [],
+          ring_groups: [],
+          destinations: [
+            {
+              id: "mobile",
+              name: "Duty mobile",
+              kind: "pstn",
+              enabled: true,
+              config: { phone_number: "+12025550123" },
+            },
+          ],
+        },
+      });
+    if (path.endsWith("/flows/save")) {
+      saved = route.request().postDataJSON().draft;
+      return route.fulfill({ json: { ...flow, draft: saved } });
+    }
+    await route.fulfill({ json: {} });
+  });
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await button("Routing").click();
+  await button("Advanced flows").click();
+  await button("Decision").click();
+  await page.getByLabel("Rule value").fill("+33");
+  await button("+ Condition").click();
+  await page.getByLabel("Rule field").last().selectOption("weekday");
+  await page.getByLabel("Rule value").last().fill("mon");
+  await page.getByLabel("New outcome").fill("priority");
+  await button("Add outcome").click();
+  await page.getByRole("combobox", { name: "priority", exact: true }).selectOption("end");
+  await page.getByRole("combobox", { name: "If no rule matches" }).selectOption("$function");
+  await page.getByLabel("Function ID", { exact: true }).fill("45");
+  await page.getByLabel("Check transfers from this flow").check();
+  await button("Queue").click();
+  await page.getByLabel("After a wait, also ring an outside number").selectOption("mobile");
+  await page.getByLabel("Decide before forwarding").check();
+  await page.getByLabel("Decide before each queue round").check();
+  await button("Save draft").click();
+  await expect.poll(() => saved?.nodes.length).toBe(3);
+  expect(saved.nodes[1]).toMatchObject({
+    type: "branch",
+    config: {
+      function_id: 45,
+      rules: [
+        {
+          when: {
+            all: [
+              { field: "caller", op: "prefix", value: "+33" },
+              { field: "weekday", op: "eq", value: "mon" },
+            ],
+          },
+          outcome: "yes",
+        },
+      ],
+    },
+    branches: { priority: "end" },
+  });
+  expect(saved.nodes[2].config.forward.policy.rules[0].outcome).toBe("allow");
+  expect(saved.nodes[2].config.round_policy.rules[0].outcome).toBe("continue");
+  expect(saved.transfer_policy.rules[0].outcome).toBe("allow");
+});

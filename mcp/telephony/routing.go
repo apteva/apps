@@ -22,10 +22,11 @@ import (
 // version and only ever execute that immutable snapshot; the mutable draft is
 // management state and can never change a call already in progress.
 type routingDefinition struct {
-	Entry        string                           `json:"entry"`
-	Nodes        []routingNode                    `json:"nodes"`
-	Destinations map[string]routingDestinationRow `json:"destinations"`
-	Groups       map[string]ringGroupRow          `json:"groups,omitempty"`
+	TransferPolicy map[string]any                   `json:"transfer_policy,omitempty"`
+	Entry          string                           `json:"entry"`
+	Nodes          []routingNode                    `json:"nodes"`
+	Destinations   map[string]routingDestinationRow `json:"destinations"`
+	Groups         map[string]ringGroupRow          `json:"groups,omitempty"`
 }
 
 type routingNode struct {
@@ -70,11 +71,18 @@ type ringGroupMemberRow struct {
 }
 
 type routingSimulationContext struct {
-	Caller    string                      `json:"caller,omitempty"`
-	Called    string                      `json:"called,omitempty"`
-	At        string                      `json:"at,omitempty"`
-	Digits    map[string]string           `json:"digits,omitempty"`
-	Decisions map[string]decisionResponse `json:"decisions,omitempty"`
+	Target            map[string]any              `json:"target,omitempty"`
+	DestinationKinds  map[string]string           `json:"-"`
+	Outcomes          map[string]string           `json:"outcomes,omitempty"`
+	Number            map[string]any              `json:"number,omitempty"`
+	QueueInfo         map[string]any              `json:"queue,omitempty"`
+	PreviousOffers    []map[string]any            `json:"previous_offers,omitempty"`
+	PreviousDecisions []map[string]any            `json:"previous_decisions,omitempty"`
+	Caller            string                      `json:"caller,omitempty"`
+	Called            string                      `json:"called,omitempty"`
+	At                string                      `json:"at,omitempty"`
+	Digits            map[string]string           `json:"digits,omitempty"`
+	Decisions         map[string]decisionResponse `json:"decisions,omitempty"`
 	// Queues mocks a queue step's outcome for simulation: timeout, full or
 	// callback. Without a mock the simulation stops at the queue.
 	Queues            map[string]string `json:"queues,omitempty"`
@@ -87,11 +95,12 @@ type routingSimulationContext struct {
 const routingTimeoutSelection = "__timeout__"
 
 type routingTraceStep struct {
-	NodeID   string `json:"node_id"`
-	NodeType string `json:"node_type"`
-	Label    string `json:"label,omitempty"`
-	Outcome  string `json:"outcome"`
-	Next     string `json:"next,omitempty"`
+	Policies []policyResult `json:"policies,omitempty"`
+	NodeID   string         `json:"node_id"`
+	NodeType string         `json:"node_type"`
+	Label    string         `json:"label,omitempty"`
+	Outcome  string         `json:"outcome"`
+	Next     string         `json:"next,omitempty"`
 }
 
 type routingSimulation struct {
@@ -133,6 +142,7 @@ var routingVariableKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,63
 var routingTemplatePattern = regexp.MustCompile(`\{\{\s*number\.([A-Za-z][A-Za-z0-9_.-]{0,127})\s*\}\}`)
 
 var supportedRoutingNodes = map[string]bool{
+	"branch":       true,
 	"decision":     true,
 	"announcement": true,
 	"schedule":     true,
@@ -168,6 +178,11 @@ func parseRoutingDefinition(raw string) (routingDefinition, error) {
 
 func validateRoutingDefinition(def routingDefinition) []string {
 	errs := []string{}
+	if def.TransferPolicy != nil {
+		if _, err := parsePolicy(def.TransferPolicy, transferPolicyOptions); err != nil {
+			errs = append(errs, "transfer policy: "+err.Error())
+		}
+	}
 	if len(def.Nodes) == 0 {
 		return []string{"flow must contain at least one node"}
 	}
@@ -190,7 +205,7 @@ func validateRoutingDefinition(def routingDefinition) []string {
 		if !supportedRoutingNodes[node.Type] {
 			errs = append(errs, fmt.Sprintf("node %q has unsupported type %q", node.ID, node.Type))
 		}
-		if node.Type == "decision" {
+		if node.Type == "decision" || node.Type == "branch" {
 			if _, err := parseDecisionConfig(node); err != nil {
 				errs = append(errs, fmt.Sprintf("decision node %s: %v", node.ID, err))
 			}
@@ -345,6 +360,24 @@ func uniqueStrings(values []string) []string {
 	return out
 }
 
+// Draft flows do not yet have the destination snapshots used in live calls.
+func (a *App) simulateRoutingDraft(project string, def routingDefinition, input routingSimulationContext) routingSimulation {
+	input.DestinationKinds = map[string]string{}
+	for _, node := range def.Nodes {
+		if node.Type != "queue" || input.Queues[node.ID] != "round" {
+			continue
+		}
+		q, _, err := parseQueueNode(node)
+		if err != nil || q.forwardPolicy() == nil {
+			continue
+		}
+		if dest, err := a.findRoutingDestination(project, q.Forward.DestinationID); err == nil && dest != nil {
+			input.DestinationKinds[dest.ID] = dest.Kind
+		}
+	}
+	return simulateRoutingDefinition(def, input)
+}
+
 func simulateRoutingDefinition(def routingDefinition, input routingSimulationContext) routingSimulation {
 	if errs := validateRoutingDefinition(def); len(errs) > 0 {
 		return routingSimulation{Valid: false, Errors: errs}
@@ -360,12 +393,35 @@ func simulateRoutingDefinition(def routingDefinition, input routingSimulationCon
 		}
 	}
 	result := routingSimulation{Valid: true}
+	// A target in the simulator requests an isolated transfer check. No call
+	// is put on hold and no transfer or destination grant is exercised.
+	if !input.StopAtInteraction && input.Target != nil && def.TransferPolicy != nil {
+		p, err := parsePolicy(def.TransferPolicy, transferPolicyOptions)
+		if err != nil {
+			return routingSimulation{Errors: []string{err.Error()}}
+		}
+		r := input.simulatePolicy(p, "", "before_transfer", at, transferPolicyOptions, "deny")
+		result.Trace = []routingTraceStep{{NodeID: "before_transfer", NodeType: "transfer_policy", Outcome: r.Outcome, Policies: []policyResult{r}}}
+		return result
+	}
 	current := firstNonEmpty(input.StartNode, def.Entry)
 	for steps := 0; steps <= len(def.Nodes); steps++ {
 		node := nodes[current]
 		trace := routingTraceStep{NodeID: node.ID, NodeType: node.Type, Label: node.Label}
 		next := node.Next
 		switch node.Type {
+		case "branch":
+			if input.StopAtInteraction {
+				// All transports already know how to wait for a durable decision.
+				trace.Outcome = "decision_pending"
+				result.TerminalNodeID, result.TerminalType = node.ID, "decision"
+			} else {
+				p, _ := branchPolicy(node)
+				res := input.simulatePolicy(p, node.ID, "branch", at, node.Branches, "fallback")
+				trace.Policies = []policyResult{res}
+				trace.Outcome, next = res.Outcome, node.Branches[res.Outcome]
+				input.PreviousDecisions = append(input.PreviousDecisions, map[string]any{"status": "accepted", "result": map[string]any{"outcome": res.Outcome}})
+			}
 		case "decision":
 			if mock, ok := input.Decisions[node.ID]; ok && !input.StopAtInteraction {
 				cfg, _ := parseDecisionConfig(node)
@@ -405,9 +461,17 @@ func simulateRoutingDefinition(def routingDefinition, input routingSimulationCon
 				result.QueueFullID = q.QueueID
 			case mock == "timeout":
 				trace.Outcome, next = "timeout", node.Branches["timeout"]
+			case mock == "round" && !input.StopAtInteraction:
+				if q.Forward != nil && input.DestinationKinds == nil {
+					input.DestinationKinds = map[string]string{}
+					for id, dest := range def.Destinations {
+						input.DestinationKinds[id] = dest.Kind
+					}
+				}
+				next = simulateQueuePolicies(q, node, input, at, &trace, &result)
 			case mock != "" && mock != "wait":
 				result.Valid = false
-				result.Errors = []string{"invalid mock queue outcome for node " + node.ID + " (use wait, timeout, full or callback)"}
+				result.Errors = []string{"invalid mock queue outcome for node " + node.ID + " (use wait, round, timeout, full or callback)"}
 				return result
 			default:
 				trace.Outcome = "waiting"
@@ -833,7 +897,7 @@ func (a *App) validateFlowForRoute(project string, def routingDefinition, route 
 				errs = append(errs, "direct SIP announcements require a speech integration or a prerecorded prompt")
 			}
 		}
-		if node.Type == "decision" && !capabilities.Decisions {
+		if (node.Type == "decision" || node.Type == "branch") && !capabilities.Decisions {
 			errs = append(errs, fmt.Sprintf("%s %s routes do not support routing decisions", route.CarrierSlug, route.InboundTransport))
 		}
 		if node.Type == "queue" {
@@ -1815,7 +1879,9 @@ func (a *App) routingPlanForCall(row *callRow, digits map[string]string) (*route
 		}
 		version := &routingFlowVersionRow{ID: row.RoutingFlowVersionID, FlowID: row.RoutingFlowID}
 		plan, err = a.resolveRoutingDefinitionFor(row.ID, route, row.FromNumber, input, version, execution.Definition, base)
-		if err == nil && (plan.TerminalType == "decision" || plan.TerminalType == "queue") {
+		// Restore a round suffix only when replaying the same step. A keypad
+		// selection can move to a different decision or queue.
+		if err == nil && plan.NodeID == base && (plan.TerminalType == "decision" || plan.TerminalType == "queue") {
 			plan.NodeID = current
 			if selected, e := a.acceptedDecisionPlan(row, current); e != nil {
 				return nil, nil, e
@@ -2580,7 +2646,7 @@ func (a *App) handleRouting(w http.ResponseWriter, r *http.Request) {
 			}
 			def, _ = parseRoutingDefinition(flow.DraftJSON)
 		}
-		result := simulateRoutingDefinition(def, body.Context)
+		result := a.simulateRoutingDraft(project, def, body.Context)
 		result.Errors = uniqueStrings(append(result.Errors, a.validateRoutingReferences(project, def)...))
 		result.Valid = len(result.Errors) == 0
 		writeJSON(w, result)
@@ -2684,7 +2750,7 @@ func (a *App) routingSnapshot(w http.ResponseWriter, project string) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{"flows": flowOut, "destinations": destinationOut, "ring_groups": groupOut, "routes": routeOut, "queues": queues, "node_types": []string{"announcement", "schedule", "caller_match", "dtmf_menu", "destination", "ring_group", "queue", "voicemail", "reject", "hangup"}, "destination_kinds": []string{"browser", "agent", "ai", "pstn", "sip", "voicemail"}})
+	writeJSON(w, map[string]any{"flows": flowOut, "destinations": destinationOut, "ring_groups": groupOut, "routes": routeOut, "queues": queues, "node_types": []string{"branch", "decision", "announcement", "schedule", "caller_match", "dtmf_menu", "destination", "ring_group", "queue", "voicemail", "reject", "hangup"}, "destination_kinds": []string{"browser", "agent", "ai", "pstn", "sip", "voicemail"}})
 }
 
 func (a *App) listRoutesForProject(project string) ([]routeRow, error) {
@@ -2976,7 +3042,13 @@ func (a *App) toolFlowsSimulate(_ context.Context, ctx *sdk.AppCtx, args map[str
 		return mcpError(err.Error()), nil
 	}
 	input := routingSimulationContext{Caller: strArg(args, "caller", ""), Called: strArg(args, "called", "")}
-	return simulateRoutingDefinition(def, input), nil
+	if value, ok := args["context"]; ok {
+		raw, err := json.Marshal(value)
+		if err != nil || json.Unmarshal(raw, &input) != nil {
+			return mcpError("invalid simulation context"), nil
+		}
+	}
+	return a.simulateRoutingDraft(currentProject(ctx), def, input), nil
 }
 
 // All configured strategies execute from durable offers, with bounded waits.
@@ -3060,8 +3132,8 @@ func (a *App) snapshotRoutingReferences(project string, def *routingDefinition) 
 					return e
 				}
 			}
-			if q.Forward != nil {
-				if e = add(q.Forward.DestinationID); e != nil {
+			for _, id := range q.Forward.ids() {
+				if e = add(id); e != nil {
 					return e
 				}
 			}

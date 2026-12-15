@@ -1,3 +1,4 @@
+import { PolicyToggle, PathsEditor } from "./RoutingPolicy";
 import { pollQueueResource } from "./queue-refresh";
 import { useEffect, useMemo, useState } from "react";
 
@@ -288,20 +289,20 @@ export function QueueStepConfiguration({ node, nodes, queues, destinations, grou
   const setDecision = (key: string, value: unknown) => setConfig("decision", { ...decision, [key]: value });
   const setBranch = (key: string, value: string) => {
     const branches = { ...(node.branches || {}) };
-    if (value === "" && key === "callback") delete branches[key]; else branches[key] = value;
+    if (value === "" && (key === "callback" || key==="exit")) delete branches[key]; else branches[key] = value;
     update({ branches });
   };
   const options = nodes.filter((item) => item.id !== node.id);
   const Next = ({ label, branch }: { label: string; branch: string }) => (
     <label className="block"><span className="mb-1 block text-xs text-text-muted">{label}</span>
       <select value={node.branches?.[branch] || ""} onChange={(event) => setBranch(branch, event.target.value)} className="h-8 w-full rounded border border-border bg-bg px-2 text-xs">
-        <option value="">{branch === "full" ? "Same as timeout" : "Select next step"}</option>
+        <option value="">{branch === "full" ? "Same as timeout" : branch==="exit" ? "No exit outcome" : "Select next step"}</option>
         {options.map((item) => <option key={item.id} value={item.id}>{item.label || item.id}</option>)}
       </select>
     </label>
   );
   const ids = (decision.destination_ids || []) as string[];
-  const forward = (config.forward && typeof config.forward === "object" ? config.forward : null) as { destination_id?: string; after_seconds?: number; ring_seconds?: number } | null;
+  const forward = (config.forward && typeof config.forward === "object" ? config.forward : null) as { policy?:Record<string,unknown>; targets?:Record<string,string>; destination_id?: string; after_seconds?: number; ring_seconds?: number } | null;
   const outside = destinations.filter((d) => d.enabled && (d.kind === "pstn" || d.kind === "sip"));
   const setForward = (patch: Record<string, unknown> | null) => {
     if (!patch) { const next = { ...config }; delete next.forward; update({ config: next }); return; }
@@ -346,6 +347,10 @@ export function QueueStepConfiguration({ node, nodes, queues, destinations, grou
           {"0123456789*#".split("").map((d) => <option key={d} value={d}>{d}</option>)}
         </select>
       </label>
+      <PolicyToggle title="Decide before each queue round" value={config.round_policy} choices={["continue","wait",...(node.branches?.exit?["exit"]:[])]}
+        fallback="On error, wait for the next round. Continue runs normal selection and forwarding."
+        update={round_policy=>{const branches={...node.branches};if(!round_policy)delete branches.exit;update({config:{...config,round_policy},branches})}}/>
+      {!!config.round_policy&&<Next label="Optional exit step" branch="exit"/>}
       <label className="block"><span className="mb-1 block text-xs text-text-muted">After a wait, also ring an outside number (optional)</span>
         <select value={forward?.destination_id || ""} onChange={(event) => setForward(event.target.value ? { destination_id: event.target.value } : null)} className="h-8 w-full rounded border border-border bg-bg px-2 text-xs">
           <option value="">No</option>
@@ -356,6 +361,13 @@ export function QueueStepConfiguration({ node, nodes, queues, destinations, grou
         <>
           <label className="block"><span className="mb-1 block text-xs text-text-muted">Ring it after waiting (5–1800 seconds)</span><input type="number" min="5" max="1800" value={String(forward.after_seconds ?? 60)} onChange={(event) => setForward({ after_seconds: Number(event.target.value) })} className="h-8 w-full rounded border border-border bg-bg px-2 text-xs" /></label>
           <label className="block"><span className="mb-1 block text-xs text-text-muted">Ring it for (5–120 seconds)</span><input type="number" min="5" max="120" value={String(forward.ring_seconds ?? 20)} onChange={(event) => setForward({ ring_seconds: Number(event.target.value) })} className="h-8 w-full rounded border border-border bg-bg px-2 text-xs" /></label>
+          <PolicyToggle title="Decide before forwarding" value={forward.policy} choices={["allow","deny","defer",...Object.keys(forward.targets??{})]}
+            update={policy=>setForward(policy?{policy}:{policy:undefined,targets:undefined})}
+            fallback="Deny or an error skips this forward for the visit. Defer checks again next round. Both keep the caller eligible for advisers."/>
+          {forward.policy&&<div className="space-y-2 md:col-span-2">
+            <h4 className="text-xs font-semibold">Other outcomes and outside numbers</h4>
+            <PathsEditor paths={forward.targets??{}} choices={outside} reserved={["allow","deny","defer"]} placeholder="Select outside number" update={targets=>setForward({targets})}/>
+          </div>}
           <p className="text-xs text-text-dim md:col-span-2">The outside number rings once per caller. The caller keeps their place and the waiting audio; if nobody there takes the call, the wait carries on.</p>
         </>
       ) : null}

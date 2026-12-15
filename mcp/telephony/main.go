@@ -49,7 +49,7 @@ const manifestYAML = `schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.38.2
+version: 0.39.0
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -174,7 +174,7 @@ provides:
     - { name: telephony_flows_update, description: "Update a routing-flow draft." }
     - { name: telephony_flows_validate, description: "Validate a routing-flow draft." }
     - { name: telephony_flows_publish, description: "Publish an immutable routing-flow version." }
-    - { name: telephony_flows_simulate, description: "Simulate a routing flow without placing a call." }
+    - { name: telephony_flows_simulate, description: "Simulate a flow with optional context for keypad choices, line variables, queue rounds, transfer targets and mock Function outcomes. No calls or Functions run." }
     - { name: telephony_destinations_get, exposure: app_only, requires: telephony.destinations.read, description: "Read a delegated browser destination." }
     - { name: telephony_destinations_upsert, exposure: app_only, requires: telephony.destinations.write, description: "Create or revise a delegated browser destination idempotently." }
     - { name: telephony_grants_get, exposure: app_only, requires: telephony.grants.read, description: "Read a delegated phone-resource grant." }
@@ -520,7 +520,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.38.2
+    ref: telephony/v0.39.0
     entry: mcp/telephony
   port: 8080
   health_check: /health
@@ -1071,7 +1071,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "telephony_flows_update", Description: "Update a routing-flow draft without affecting its published version.", InputSchema: schemaObject(map[string]any{"flow_id": map[string]any{"type": "string"}, "name": map[string]any{"type": "string"}, "description": map[string]any{"type": "string"}, "definition": map[string]any{"type": "object"}}, []string{"flow_id", "definition"}), HandlerCtx: a.toolFlowsUpdate},
 		{Name: "telephony_flows_validate", Description: "Validate a routing-flow draft and its project references.", InputSchema: schemaObject(map[string]any{"flow_id": map[string]any{"type": "string"}}, []string{"flow_id"}), HandlerCtx: a.toolFlowsValidate},
 		{Name: "telephony_flows_publish", Description: "Validate and publish an immutable routing-flow version.", InputSchema: schemaObject(map[string]any{"flow_id": map[string]any{"type": "string"}}, []string{"flow_id"}), HandlerCtx: a.toolFlowsPublish},
-		{Name: "telephony_flows_simulate", Description: "Simulate a draft routing flow without placing a call.", InputSchema: schemaObject(map[string]any{"flow_id": map[string]any{"type": "string"}, "caller": map[string]any{"type": "string"}, "called": map[string]any{"type": "string"}}, []string{"flow_id"}), HandlerCtx: a.toolFlowsSimulate},
+		{Name: "telephony_flows_simulate", Description: "Simulate routing without calling Functions. Supply context with caller, called, number, digits, at, outcomes, queues or queue data.", InputSchema: schemaObject(map[string]any{"context": map[string]any{"type": "object"}, "flow_id": map[string]any{"type": "string"}, "caller": map[string]any{"type": "string"}, "called": map[string]any{"type": "string"}}, []string{"flow_id"}), HandlerCtx: a.toolFlowsSimulate},
 		{Name: "telephony_access_policy_get", Description: "Platform only: agents, bound apps and application users are refused. Read the project's communication access policy (identity providers, users, groups, delegations) and its revision.", InputSchema: schemaObject(map[string]any{}, nil), HandlerCtx: a.toolAccessPolicyGet},
 		{Name: "telephony_access_policy_set", Description: "Platform only: agents, bound apps and application users are refused. Replace the project's communication access policy, as PUT /access/policy does, with the same validation. Pass revision 0 for the first policy, otherwise the revision from telephony_access_policy_get; a stale revision is refused with 'policy revision changed'. Unknown fields are refused. Omitted delegations are kept. Browser destinations named in grants must already exist. issuer_install_id, subject_id and organization_id may be numbers. An apteva-auth provider without url uses that Auth install's /me through the platform gateway.", InputSchema: schemaObject(map[string]any{"revision": map[string]any{"type": "integer", "minimum": 0}, "providers": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "users": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "groups": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}, "delegations": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}}, []string{"revision"}), HandlerCtx: a.toolAccessPolicySet},
 		{Name: "telephony_destinations_create", Description: "Create a browser, agent, AI, PSTN, SIP, or voicemail routing destination.", InputSchema: schemaObject(map[string]any{"name": map[string]any{"type": "string"}, "kind": map[string]any{"type": "string", "enum": []string{"browser", "agent", "ai", "pstn", "sip", "voicemail"}}, "config": map[string]any{"type": "object"}}, []string{"name", "kind"}), HandlerCtx: a.toolDestinationsCreate},

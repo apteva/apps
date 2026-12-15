@@ -31,6 +31,10 @@ type decisionConfig struct {
 	CallbackOnAI    bool           `json:"callback_on_ai,omitempty"`
 }
 type decisionResponse struct {
+	// These are populated only by the dispatcher. They are never decoded from an adviser response.
+	policies      []policyResult
+	branch        string
+	forwardTarget string
 	DecisionID    string `json:"decision_id"`
 	Action        string `json:"action"`
 	DestinationID string `json:"destination_id,omitempty"`
@@ -88,6 +92,15 @@ func scanDecision(s interface{ Scan(...any) error }) (decisionRecord, error) {
 }
 func parseDecisionConfig(n routingNode) (decisionConfig, error) {
 	c := decisionConfig{TimeoutMS: 2000, RingTimeout: 20, MaxAttempts: 1, TotalWaitSec: 300, RetryDelaySec: 2}
+	if n.Type == "branch" {
+		p, err := branchPolicy(n)
+		if err != nil {
+			return c, err
+		}
+		c.TimeoutMS = p.TimeoutMS
+		c.Variables = p.Variables
+		return c, nil
+	}
 	raw, e := json.Marshal(n.Config)
 	if e != nil {
 		return c, e
@@ -131,7 +144,7 @@ func decisionTargetAllowed(n routingNode, id string) bool {
 func decisionNode(ex routingExecutionContext, id string) (routingNode, error) {
 	id, _ = decisionRuntimeNode(id)
 	for _, n := range ex.Definition.Nodes {
-		if n.ID == id && (n.Type == "decision" || n.Type == "queue") {
+		if n.ID == id && (n.Type == "decision" || n.Type == "branch" || n.Type == "queue") {
 			return n, nil
 		}
 	}
@@ -337,7 +350,7 @@ func enqueueDecisionTx(tx *sql.Tx, callID, project string, plan *inboundRoutingP
 		}
 	}
 	decisionOrder, offerOrder := ` ORDER BY created_at,id`, ` ORDER BY offered_at,id`
-	if queueID != "" {
+	if queueID != "" || n.Type == "branch" {
 		// A long wait makes many rounds; send the recent ones.
 		decisionOrder, offerOrder = ` ORDER BY created_at DESC,id DESC LIMIT 20`, ` ORDER BY offered_at DESC,id DESC LIMIT 20`
 	}
@@ -381,7 +394,7 @@ func enqueueDecisionTx(tx *sql.Tx, callID, project string, plan *inboundRoutingP
 	if e != nil {
 		return e
 	}
-	if queueID != "" {
+	if queueID != "" || n.Type == "branch" {
 		for i, j := 0, len(previous)-1; i < j; i, j = i+1, j-1 {
 			previous[i], previous[j] = previous[j], previous[i]
 		}
@@ -413,6 +426,11 @@ func enqueueDecisionTx(tx *sql.Tx, callID, project string, plan *inboundRoutingP
 		deadline = totalDeadline
 	}
 	attempt := len(previous) + 1
+	if n.Type == "branch" && len(previous) == 20 {
+		if e = tx.QueryRow(`SELECT COUNT(*)+1 FROM routing_decisions WHERE call_id=?`, callID).Scan(&attempt); e != nil {
+			return e
+		}
+	}
 	if queueID != "" {
 		deadline, totalDeadline = queueDeadline, queueDeadline
 		if e = tx.QueryRow(`SELECT COUNT(*)+1 FROM routing_decisions WHERE call_id=?`, callID).Scan(&attempt); e != nil {
@@ -420,7 +438,20 @@ func enqueueDecisionTx(tx *sql.Tx, callID, project string, plan *inboundRoutingP
 		}
 	}
 	id := "decision_" + callID + "_" + plan.NodeID
-	request, _ := json.Marshal(map[string]any{"schema_version": 2, "decision_id": id, "attempt": attempt, "node_attempt": nodeAttempt, "project_id": project, "call_id": callID, "flow_version_id": plan.VersionID, "node_id": base, "caller": from, "called": to, "digits": ex.Digits, "variables": cfg.Variables, "previous_decisions": previous, "previous_offers": outcomes, "deadline_at": deadline, "total_deadline_at": totalDeadline})
+	requestFields := map[string]any{"schema_version": 2, "decision_id": id, "attempt": attempt, "node_attempt": nodeAttempt, "project_id": project, "call_id": callID, "flow_version_id": plan.VersionID, "node_id": base, "caller": from, "called": to, "digits": ex.Digits, "variables": cfg.Variables, "previous_decisions": previous, "previous_offers": outcomes, "deadline_at": deadline, "total_deadline_at": totalDeadline}
+	if n.Type == "branch" {
+		requestFields["event"] = "branch"
+		requestFields["number"] = routingTemplateVariables(&ex.Route)["number"]
+		// After a queue exit the next step can still use the final waiting time.
+		entry, err := latestQueueEntryIn(tx, callID)
+		if err != nil {
+			return err
+		}
+		if entry != nil {
+			requestFields["queue"] = policyQueueHistory(entry)
+		}
+	}
+	request, _ := json.Marshal(requestFields)
 	res, e := tx.Exec(`INSERT OR IGNORE INTO routing_decisions(id,call_id,project_id,flow_version_id,node_id,request_json,created_at,deadline_at,not_before,queue_id) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, callID, project, plan.VersionID, plan.NodeID, string(request), ringTime(now), deadline, plan.DecisionNotBefore, queueID)
 	if e != nil {
 		return e
@@ -464,6 +495,14 @@ func (a *App) decisionPlan(row *callRow, d decisionRecord, response decisionResp
 	if e != nil {
 		return nil, destinationCapacity{}, e
 	}
+	if response.branch != "" {
+		target := n.Branches[response.branch]
+		if target == "" || (n.Type != "branch" && (n.Type != "queue" || response.branch != "exit")) {
+			return nil, destinationCapacity{}, errors.New("invalid policy branch")
+		}
+		p, err := a.resolveRoutingDefinitionFor(row.ID, &ex.Route, row.FromNumber, ex.Digits, &routingFlowVersionRow{ID: d.VersionID, FlowID: row.RoutingFlowID}, ex.Definition, target)
+		return p, destinationCapacity{}, err
+	}
 	if response.Action != "offer" {
 		p, e := a.resolveRoutingDefinitionFor(row.ID, &ex.Route, row.FromNumber, ex.Digits, &routingFlowVersionRow{ID: d.VersionID, FlowID: row.RoutingFlowID}, ex.Definition, decisionFallbackNode(n))
 		return p, destinationCapacity{}, e
@@ -473,6 +512,13 @@ func (a *App) decisionPlan(row *callRow, d decisionRecord, response decisionResp
 		q, _, _ := parseQueueNode(n)
 		queueID = q.QueueID
 		if response.forward && q.Forward != nil {
+			if response.forwardTarget != "" {
+				id := q.Forward.Targets[response.forwardTarget]
+				if id == "" {
+					return nil, destinationCapacity{}, errors.New("unknown queue forward target")
+				}
+				q.Forward.DestinationID = id
+			}
 			p, e := a.queueForwardPlan(row, d, ex, raw, q)
 			return p, destinationCapacity{}, e
 		}
@@ -697,7 +743,7 @@ func (a *App) dispatchDecision(workerCtx context.Context, ctx *sdk.AppCtx, d dec
 	return nil
 }
 
-func (a *App) invokeDecision(rpcCtx context.Context, ctx *sdk.AppCtx, d decisionRecord) (decisionResponse, string, time.Time) {
+func (a *App) invokeDecision(rpcCtx context.Context, ctx *sdk.AppCtx, d decisionRecord) (response decisionResponse, reason string, receivedAt time.Time) {
 	var raw string
 	if e := ctx.AppDB().QueryRowContext(rpcCtx, `SELECT context_json FROM call_route_executions WHERE call_id=?`, d.CallID).Scan(&raw); e != nil {
 		return decisionResponse{}, "context_unavailable", time.Time{}
@@ -710,13 +756,41 @@ func (a *App) invokeDecision(rpcCtx context.Context, ctx *sdk.AppCtx, d decision
 	if e != nil {
 		return decisionResponse{}, "context_unavailable", time.Time{}
 	}
-	cfg, e := nodeDecisionConfig(n)
-	if e != nil {
-		return decisionResponse{}, "invalid_config", time.Time{}
+	if n.Type == "branch" {
+		p, err := branchPolicy(n)
+		if err != nil {
+			return decisionResponse{}, "invalid_config", time.Time{}
+		}
+		r := p.evaluate(rpcCtx, ctx, "branch", p.fields(d.Request, "branch", time.Now()), n.Branches, "fallback", "")
+		return decisionResponse{DecisionID: d.ID, Action: "branch", branch: r.Outcome, policies: []policyResult{r}}, "", time.Now()
 	}
+	var cfg decisionConfig
 	if n.Type == "queue" {
-		q, _, _ := parseQueueNode(n)
-		if a.queueForwardDue(d, q) {
+		var q queueNodeConfig
+		q, cfg, e = parseQueueNode(n)
+		if e != nil {
+			return decisionResponse{}, "invalid_config", time.Time{}
+		}
+		if q.roundPolicy != nil || q.forwardPolicy() != nil {
+			result, handled := a.queuePolicies(rpcCtx, ctx, d, ex, q)
+			if handled {
+				return result, "", time.Now()
+			}
+			defer func() { response.policies = result.policies }()
+			if q.Selection == "decision" {
+				// Additional rules must not extend the adviser's own RPC budget.
+				var cancel context.CancelFunc
+				rpcCtx, cancel = context.WithTimeout(rpcCtx, time.Duration(cfg.TimeoutMS)*time.Millisecond)
+				defer cancel()
+				deadline, _ := rpcCtx.Deadline()
+				var request map[string]any
+				if json.Unmarshal(d.Request, &request) != nil || request == nil {
+					return decisionResponse{}, "context_unavailable", time.Time{}
+				}
+				request["deadline_at"] = ringTime(deadline)
+				d.Request, _ = json.Marshal(request)
+			}
+		} else if a.queueForwardDue(d, q) {
 			// No destination_id: that names a browser adviser whose capacity is
 			// reserved. The outside number comes from the queue step.
 			return decisionResponse{DecisionID: d.ID, Action: "offer", forward: true}, "", time.Now()
@@ -724,6 +798,11 @@ func (a *App) invokeDecision(rpcCtx context.Context, ctx *sdk.AppCtx, d decision
 		if q.Selection == "ring_group" {
 			response, reason := a.localQueueRingDecision(d, ex, q)
 			return response, reason, time.Now()
+		}
+	} else {
+		cfg, e = parseDecisionConfig(n)
+		if e != nil {
+			return decisionResponse{}, "invalid_config", time.Time{}
 		}
 	}
 	var out struct {
@@ -733,14 +812,17 @@ func (a *App) invokeDecision(rpcCtx context.Context, ctx *sdk.AppCtx, d decision
 	if e = sdk.CallAppResultContext(rpcCtx, ctx.PlatformAPI(), "functions", "functions_invoke", functionInvokeInput(cfg.FunctionID, cfg.FunctionStage, d.Request), &out); e != nil {
 		return decisionResponse{}, "function_failed", time.Time{}
 	}
-	receivedAt := time.Now()
+	receivedAt = time.Now()
+	if rpcCtx.Err() != nil {
+		return decisionResponse{}, "timed_out", receivedAt
+	}
 	// Keep receipt evidence even if the timeout worker commits before this result.
 	ctx.Logger().Info("routing decision response received", "decision_id", d.ID, "call_id", d.CallID,
 		"project_id", d.ProjectID, "response_received_at", ringTime(receivedAt), "deadline_at", d.DeadlineAt)
 	if out.Status != "ok" {
 		return decisionResponse{}, "function_failed", receivedAt
 	}
-	response, reason := decodeDecisionResponse(d.ID, out.Response)
+	response, reason = decodeDecisionResponse(d.ID, out.Response)
 	return response, reason, receivedAt
 }
 func decodeDecisionResponse(id, raw string) (decisionResponse, string) {
@@ -981,6 +1063,26 @@ var errDecisionExpired = errors.New("routing decision expired before commit")
 
 func (a *App) finishDecisionTx(tx *sql.Tx, d decisionRecord, response decisionResponse, status, reason string, plan *inboundRoutingPlan) error {
 	result, _ := json.Marshal(response)
+	if len(response.policies) > 0 {
+		if status == "timed_out" || status == "canceled" {
+			response.branch = ""
+		}
+		result, _ = json.Marshal(struct {
+			decisionResponse
+			Outcome  string         `json:"outcome,omitempty"`
+			Policies []policyResult `json:"policies"`
+		}{response, response.branch, response.policies})
+		if d.QueueID != "" && status != "canceled" && status != "timed_out" {
+			for _, r := range response.policies {
+				if r.Event == "before_forward" && r.Outcome == "deny" {
+					// Suppress further attempts for this visit without claiming a dial.
+					if _, err := tx.Exec(`UPDATE call_queue_entries SET forward_attempts=? WHERE call_id=? AND queue_id=? AND status IN ('waiting','offering') AND forwarded_at=''`, queueForwardAttempts, d.CallID, d.QueueID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
 	raw, _ := json.Marshal(plan)
 	now := ringTime(time.Now())
 	// Result precedes offers in the same transaction, including their journal triggers.
@@ -1154,6 +1256,14 @@ func decisionEventTx(tx *sql.Tx, id, kind, key, dest, at string, identity json.R
 	}
 	topic := "telephony.routing." + kind
 	payload := map[string]any{"schema_version": 2, "event_id": eventID, "revision": revision, "topic": topic, "occurred_at": at, "project_id": project, "call_id": call, "decision_id": id, "attempt": requestInfo.Attempt, "node_attempt": requestInfo.NodeAttempt, "reason": reason, "reservation_id": response.ReservationID, "destination_id": firstNonEmpty(dest, response.DestinationID)}
+	if response.Action == "branch" {
+		var selection struct {
+			Outcome string `json:"outcome"`
+		}
+		if json.Unmarshal([]byte(result), &selection) == nil && selection.Outcome != "" {
+			payload["outcome"] = selection.Outcome
+		}
+	}
 	if strings.HasPrefix(kind, "offer.") {
 		payload["offer_id"] = key
 	}

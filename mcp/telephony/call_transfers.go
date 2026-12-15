@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -395,6 +396,10 @@ type transferRequest struct {
 }
 
 func (a *App) startTransfer(ctx *sdk.AppCtx, req transferRequest) (*callTransfer, error) {
+	return a.checkedTransfer(ctx, req, nil, "")
+}
+
+func (a *App) checkedTransfer(ctx *sdk.AppCtx, req transferRequest, approved *transferTarget, version string) (*callTransfer, error) {
 	if req.Timeout == 0 {
 		req.Timeout = transferDefaultTimeout
 	}
@@ -492,6 +497,27 @@ func (a *App) startTransfer(ctx *sdk.AppCtx, req transferRequest) (*callTransfer
 			}
 			return nil, err
 		}
+	}
+	if approved != nil {
+		if row.RoutingFlowVersionID != version || !reflect.DeepEqual(target, approved) {
+			return nil, transferRefused(409, "target_changed", "transfer target changed while awaiting approval")
+		}
+	} else if ex, e := a.transferPolicy(row); e != nil {
+		return nil, e
+	} else if ex != nil {
+		// Never wait on business logic with a call claim or media lock held.
+		// Repeat ownership, state, grant and carrier checks before placing on hold.
+		release := acquireRoutingCall("transfer-policy:"+row.ID, false)
+		if release == nil {
+			return nil, transferRefused(409, "transfer_in_progress", "transfer decision in progress")
+		}
+		defer release()
+		locked = false
+		unlock()
+		if e = a.checkTransferPolicy(ctx, row, target, req.Source, ex); e != nil {
+			return nil, e
+		}
+		return a.checkedTransfer(ctx, req, target, row.RoutingFlowVersionID)
 	}
 	now := time.Now().UTC()
 	t := &callTransfer{
