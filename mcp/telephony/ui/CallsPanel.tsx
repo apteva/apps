@@ -1,3 +1,4 @@
+import { BranchEditor, PolicyToggle, newBranch } from "./RoutingPolicy";
 import ExternalForwarding from "./ExternalForwarding";
 import RecordingQueue from "./RecordingQueue";
 import { panelCalls, needsRecordingRefresh } from "./call-panel-state";
@@ -3478,7 +3479,7 @@ interface RoutingNode {
   config?: Record<string, unknown>;
 }
 
-interface RoutingDraft { entry: string; nodes: RoutingNode[] }
+interface RoutingDraft { entry: string; nodes: RoutingNode[]; transfer_policy?: Record<string,unknown> }
 interface RoutingFlow {
   id: string;
   name: string;
@@ -3499,11 +3500,11 @@ interface RingMember { destination_id: string; enabled: boolean; position?: numb
 interface RoutingGroup { id: string; name: string; strategy: string; timeout_sec: number; members: RingMember[]; enabled: boolean }
 interface RoutingRoute { id: string; phone_number: string; carrier?: string; recording_mode?: string; flow_id?: string; published_flow_version_id?: string; routing_variables?: Record<string, unknown>; enabled: boolean }
 interface RoutingSnapshot { flows: RoutingFlow[]; destinations: RoutingDestination[]; ring_groups: RoutingGroup[]; routes: RoutingRoute[]; node_types: string[]; queues?: CallQueue[] }
-interface RoutingSimulation { valid: boolean; errors?: string[]; trace?: Array<{ node_id: string; node_type: string; label?: string; outcome: string; next?: string }>; destination_id?: string; ring_group_id?: string; terminal_type?: string }
+interface RoutingSimulation { valid: boolean; errors?: string[]; trace?: Array<{ node_id: string; node_type: string; label?: string; outcome: string; next?: string; policies?: Array<{ event: string; source: string; outcome: string; rule?: number; reason?: string }> }>; destination_id?: string; ring_group_id?: string; terminal_type?: string }
 interface RoutingBulkValidation { valid: boolean; errors?: string[]; numbers: Array<{ route_id: string; phone_number?: string; carrier?: string; valid: boolean; errors?: string[] }> }
 
 const NODE_LABELS: Record<string, string> = {
-  decision: "Routing decision", announcement: "Announcement", schedule: "Business hours", caller_match: "Caller rule",
+  branch: "Decision", decision: "Adviser selection", announcement: "Announcement", schedule: "Business hours", caller_match: "Caller rule",
   dtmf_menu: "Keypad menu", destination: "Destination", ring_group: "Ring group", queue: "Queue",
   voicemail: "Voicemail", reject: "Reject", hangup: "Hang up",
 };
@@ -3792,6 +3793,7 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
   const [simulation, setSimulation] = useState<RoutingSimulation | null>(null);
   const [caller, setCaller] = useState("+33600000000");
   const [mockDecisions, setMockDecisions] = useState("{}");
+  const [policyContext,setPolicyContext]=useState("{}");
   const [mockQueues, setMockQueues] = useState("{}");
   const [traceCallId, setTraceCallId] = useState("");
   const [decisionTrace, setDecisionTrace] = useState<unknown>(null);
@@ -3855,7 +3857,7 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
   const simulate = async () => {
     setBusy(true);
     try {
-      const result = await postJSON<RoutingSimulation>(api("/routing/flows/simulate"), { id: selectedId, draft, context: { caller, decisions: JSON.parse(mockDecisions), queues: JSON.parse(mockQueues) } });
+      const result = await postJSON<RoutingSimulation>(api("/routing/flows/simulate"), { id: selectedId, draft, context: { ...JSON.parse(policyContext), caller, decisions: JSON.parse(mockDecisions), queues: JSON.parse(mockQueues) } });
       setSimulation(result); setStatus(result.valid ? "Simulation completed" : (result.errors || []).join(" · "));
     } catch (error) { setStatus((error as Error).message || "Simulation failed"); } finally { setBusy(false); }
   };
@@ -3874,6 +3876,7 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
     const node: RoutingNode = { id, type, label: NODE_LABELS[type] || type, config: {} };
     if (type === "destination" && snapshot.destinations[0]) node.config = { destination_id: snapshot.destinations[0].id };
     if (type === "ring_group" && snapshot.ring_groups[0]) node.config = { ring_group_id: snapshot.ring_groups[0].id };
+    if (type === "branch") Object.assign(node,newBranch());
     if (type === "decision") { node.config = { function_id: 0, timeout_ms: 2000, ring_timeout_seconds: 20, max_attempts: 1, total_wait_seconds: 300, function_retry_limit: 0, retry_delay_seconds: 2, allow_repeat: false, callback_on_ai: false, destination_ids: [] }; node.branches = { fallback: "" }; }
     if (type === "queue") { const defaults = queueStepDefaults(snapshot.queues || []); node.config = defaults.config; node.branches = defaults.branches; }
     if (type === "announcement") node.config = { text: "Welcome. Please wait while we connect you." };
@@ -3939,7 +3942,7 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
               <div key={node.id} className={`rounded border p-3 ${draft.entry === node.id ? "border-accent/60 bg-accent/5" : "border-border bg-bg-muted/20"}`}>
                 <div className="flex items-center gap-2">
                   <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-border text-xs">{index + 1}</span>
-                  <select value={node.type} onChange={(event) => updateNode(node.id, { type: event.target.value, config: {}, branches: {} })} className="h-8 rounded border border-border bg-bg px-2 text-xs">{(snapshot.node_types.length ? snapshot.node_types : Object.keys(NODE_LABELS)).map((type) => <option key={type} value={type}>{NODE_LABELS[type] || type}</option>)}</select>
+                  <select value={node.type} onChange={(event) => updateNode(node.id, { type: event.target.value, next:undefined, ...(event.target.value==="branch"?newBranch():{config:{},branches:{}}) })} className="h-8 rounded border border-border bg-bg px-2 text-xs">{(snapshot.node_types.length ? snapshot.node_types : Object.keys(NODE_LABELS)).map((type) => <option key={type} value={type}>{NODE_LABELS[type] || type}</option>)}</select>
                   <input value={node.label || ""} onChange={(event) => updateNode(node.id, { label: event.target.value })} className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-2 text-sm" placeholder="Step label" />
                   <button type="button" onClick={() => setDraft((current) => ({ ...current, entry: node.id }))} className="h-8 rounded border border-border px-2 text-xs">{draft.entry === node.id ? "Entry" : "Set entry"}</button>
                   <button type="button" onClick={() => removeNode(node.id)} className="h-8 rounded border border-danger/30 px-2 text-xs text-danger">Remove</button>
@@ -3948,11 +3951,16 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
               </div>
             ))}
           </div>
+          <div className="mt-3"><PolicyToggle title="Check transfers from this flow" value={draft.transfer_policy}
+            choices={["allow","deny"]} update={transfer_policy=>setDraft(current=>({...current,transfer_policy}))}
+            fallback="If approval fails, the current conversation continues."/></div>
           {simulation ? (
             <section className={`mt-4 rounded border p-3 ${simulation.valid ? "border-success/30 bg-success/5" : "border-danger/30 bg-danger/5"}`}>
               <div className="flex items-center justify-between"><h3 className="text-sm font-semibold">Simulation trace</h3><span className="text-xs">{simulation.valid ? "Valid path" : "Needs attention"}</span></div>
               {simulation.errors?.length ? <ul className="mt-2 list-disc pl-5 text-xs text-danger">{simulation.errors.map((error) => <li key={error}>{error}</li>)}</ul> : null}
               <div className="mt-3 flex flex-wrap items-center gap-1">{simulation.trace?.map((step, index) => <div key={`${step.node_id}-${index}`} className="flex items-center gap-1"><span className="rounded border border-border bg-bg px-2 py-1 text-xs">{step.label || step.node_id} <span className="text-text-dim">· {step.outcome}</span></span>{index < (simulation.trace?.length || 0) - 1 ? <span className="text-text-dim">→</span> : null}</div>)}</div>
+              {simulation.trace?.flatMap((step,i)=>step.policies?.map((check,j)=><div className="mt-1 text-xs text-text-muted" key={i+"-"+j}>{step.label || step.node_id} · {check.event} · {check.rule ? "Rule "+check.rule : check.source} → {check.outcome}{check.reason ? " ("+check.reason+")":""}</div>)??[])}
+              {simulation.destination_id&&<div className="mt-1 text-xs">Destination · {simulation.destination_id}</div>}
             </section>
           ) : null}
         </section>
@@ -3962,7 +3970,12 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
         <section className="rounded border border-border p-3">
           <h3 className="text-sm font-semibold">Test and assign</h3>
           <Field label="Simulated caller" value={caller} onChange={setCaller} />
-          {draft.nodes.some(n=>n.type==="queue") ? <label className="block mt-2"><span className="text-xs text-text-muted">Mock queue outcomes by node ID (JSON)</span><textarea aria-label="Mock queue outcomes" className="w-full rounded border border-border bg-bg p-2 text-xs font-mono" rows={3} value={mockQueues} onChange={e=>setMockQueues(e.target.value)}/><span className="text-xs text-text-dim">Use wait, timeout, full or callback. Without a mock the path stops at the queue.</span></label> : null}
+          {(!!draft.transfer_policy||draft.nodes.some(n=>n.type==="branch"||n.type==="queue"))&&<label className="block mt-2 text-xs">
+            Decision test inputs (JSON)
+            <textarea className="mt-1 h-20 w-full rounded border border-border bg-bg p-2 font-mono" value={policyContext} onChange={event=>setPolicyContext(event.target.value)} />
+            <span className="text-text-muted">Rules run locally. Mock Functions with <code>{'{"outcomes":{"branch_1":"yes"}}'}</code>. Use “round” in queue outcomes and supply queue.waiting_seconds to test forwarding. {draft.transfer_policy&&<>Test transfers separately with <code>{'{"target":{"id":"support"},"outcomes":{"before_transfer":"allow"}}'}</code>.</>}</span>
+          </label>}
+          {draft.nodes.some(n=>n.type==="queue") ? <label className="block mt-2"><span className="text-xs text-text-muted">Mock queue outcomes by node ID (JSON)</span><textarea aria-label="Mock queue outcomes" className="w-full rounded border border-border bg-bg p-2 text-xs font-mono" rows={3} value={mockQueues} onChange={e=>setMockQueues(e.target.value)}/><span className="text-xs text-text-dim">Use wait, round, timeout, full or callback. Without a mock the path stops at the queue.</span></label> : null}
           {draft.nodes.some(n=>n.type==="decision") ? <label className="block mt-2"><span className="text-xs text-text-muted">Mock decisions by node ID (JSON)</span><textarea aria-label="Mock decisions" className="w-full rounded border border-border bg-bg p-2 text-xs font-mono" rows={4} value={mockDecisions} onChange={e=>setMockDecisions(e.target.value)}/><span className="text-xs text-text-dim">No function runs during simulation. An omitted decision follows its fallback.</span></label> : null}
           <Field label="Call ID for decision trace" value={traceCallId} onChange={setTraceCallId}/>
           <button className="h-9 border border-border rounded px-2 text-xs" disabled={!traceCallId || busy} onClick={async()=>{try{const response=await fetch(api("/routing/decisions")+(projectId?"&":"?")+"call_id="+encodeURIComponent(traceCallId),{credentials:"same-origin"});if(!response.ok)throw new Error(await response.text());setDecisionTrace(await response.json());}catch(e){setStatus((e as Error).message);}}}>Load decision trace</button>
@@ -4011,6 +4024,7 @@ function NodeConfiguration({ node, nodes, destinations, groups, queues, update }
   const NextSelect = ({ label = "Then", value = node.next || "", onChange = (next: string) => update({ next }) }: { label?: string; value?: string; onChange?: (value: string) => void }) => <label className="block"><span className="mb-1 block text-xs text-text-muted">{label}</span><select value={value} onChange={(event) => onChange(event.target.value)} className="h-8 w-full rounded border border-border bg-bg px-2 text-xs"><option value="">Select next step</option>{options.map((item) => <option key={item.id} value={item.id}>{item.label || item.id}</option>)}</select></label>;
   return (
     <div className="mt-3 grid gap-3 md:grid-cols-2">
+      {node.type==="branch"&&<BranchEditor config={node.config??{}} branches={node.branches??{fallback:""}} choices={options.map(item=>({id:item.id,name:item.label||item.id}))} update={update}/>}
       {node.type === "decision" ? <><Field label="Function ID (bound Functions app, active version)" type="number" value={String(node.config?.function_id || "")} onChange={v=>setConfig("function_id",Number(v))}/><Field label="Decision deadline (100–5000 ms)" type="number" value={String(node.config?.timeout_ms ?? 2000)} onChange={v=>setConfig("timeout_ms",Number(v))}/><Field label="Maximum ring time (5–60 seconds)" type="number" value={String(node.config?.ring_timeout_seconds ?? 20)} onChange={v=>setConfig("ring_timeout_seconds",Number(v))}/><NextSelect label="Final fallback when routing ends" value={node.branches?.fallback || ""} onChange={v=>setBranch("fallback",v)}/><label className="block md:col-span-2"><span className="text-xs text-text-muted">Variables sent to the function (JSON object)</span><textarea key={node.id} defaultValue={JSON.stringify(node.config?.variables || {},null,2)} rows={3} className="w-full rounded border border-border bg-bg p-2 text-xs font-mono" onBlur={e=>{try{const value=JSON.parse(e.target.value);if(!value||Array.isArray(value)||typeof value!=="object")throw new Error("Enter a JSON object");setConfig("variables",value);e.target.setCustomValidity("");}catch{e.target.setCustomValidity("Enter a valid JSON object");e.target.reportValidity();}}}/></label><div className="md:col-span-2"><span className="text-xs text-text-muted">Permitted individual destinations</span>{destinations.filter(d=>d.enabled && d.kind==="browser" && d.config.capacity).map(d=><label key={d.id} className="flex items-center gap-2 text-xs py-1"><input type="checkbox" checked={((node.config?.destination_ids || []) as string[]).includes(d.id)} onChange={e=>{const ids=(node.config?.destination_ids || []) as string[];setConfig("destination_ids",e.target.checked?[...ids,d.id]:ids.filter(id=>id!==d.id));}}/>{d.name}</label>)}</div></> : null}
       {node.type === "decision" ? <><Field label="Maximum decision attempts (1–100)" type="number" value={String(node.config?.max_attempts ?? 1)} onChange={v=>setConfig("max_attempts",Number(v))}/><Field label="Total wait ceiling (5–1800 seconds)" type="number" value={String(node.config?.total_wait_seconds ?? 300)} onChange={v=>setConfig("total_wait_seconds",Number(v))}/><Field label="Function error retries (0–5)" type="number" value={String(node.config?.function_retry_limit ?? 0)} onChange={v=>setConfig("function_retry_limit",Number(v))}/><Field label="Retry delay (1–30 seconds)" type="number" value={String(node.config?.retry_delay_seconds ?? 2)} onChange={v=>setConfig("retry_delay_seconds",Number(v))}/><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={Boolean(node.config?.allow_repeat)} onChange={e=>setConfig("allow_repeat",e.target.checked)}/>Allow the same adviser again</label><label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={Boolean(node.config?.callback_on_ai)} onChange={e=>setConfig("callback_on_ai",e.target.checked)}/>Create callback opportunity after AI handling</label></> : null}
       {node.type === "queue" ? <QueueStepConfiguration node={node} nodes={nodes} queues={queues} destinations={destinations} groups={groups} update={update} /> : null}
@@ -4022,7 +4036,7 @@ function NodeConfiguration({ node, nodes, destinations, groups, queues, update }
       {node.type === "caller_match" ? <><Field label="Caller prefixes (comma separated)" value={Array.isArray(node.config?.prefixes) ? (node.config?.prefixes as string[]).join(", ") : ""} onChange={(value) => setConfig("prefixes", value.split(",").map((item) => item.trim()).filter(Boolean))} /><span /><NextSelect label="Match" value={node.branches?.match || ""} onChange={(value) => setBranch("match", value)} /><NextSelect label="Otherwise" value={node.branches?.default || ""} onChange={(value) => setBranch("default", value)} /></> : null}
       {node.type === "ring_group" || (node.type === "destination" && ["pstn","sip"].includes(destinations.find(d=>d.id===node.config?.destination_id)?.kind||"")) ? <NextSelect label="If no one answers (empty ends the call)" value={node.branches?.no_answer || node.next || ""} onChange={value=>setBranch("no_answer",value)} /> : null}
       {node.type === "announcement" ? <NextSelect /> : null}
-      {!(["decision", "queue", "announcement", "schedule", "caller_match", "dtmf_menu", "destination", "ring_group", "voicemail", "reject", "hangup"].includes(node.type)) ? <NextSelect /> : null}
+      {!(["branch", "decision", "queue", "announcement", "schedule", "caller_match", "dtmf_menu", "destination", "ring_group", "voicemail", "reject", "hangup"].includes(node.type)) ? <NextSelect /> : null}
     </div>
   );
 }

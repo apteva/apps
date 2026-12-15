@@ -215,6 +215,9 @@ func (a *App) listCallQueues(project string) ([]callQueueRow, error) {
 // ─── Queue flow step ───────────────────────────────────────────────────────
 
 type queueNodeConfig struct {
+	RoundPolicy   map[string]any `json:"round_policy,omitempty"`
+	roundPolicy   *routingPolicy
+	exit          string
 	QueueID       string          `json:"queue_id"`
 	Selection     string          `json:"selection"`
 	Decision      json.RawMessage `json:"decision,omitempty"`
@@ -229,6 +232,9 @@ type queueNodeConfig struct {
 }
 
 type queueForward struct {
+	Policy        map[string]any    `json:"policy,omitempty"`
+	Targets       map[string]string `json:"targets,omitempty"`
+	policy        *routingPolicy
 	DestinationID string `json:"destination_id"`
 	AfterSeconds  int    `json:"after_seconds"`
 	RingSeconds   int    `json:"ring_seconds,omitempty"`
@@ -249,6 +255,9 @@ func parseQueueNode(n routingNode) (queueNodeConfig, decisionConfig, error) {
 	}
 	if len(raw) > 16384 {
 		return q, decisionConfig{}, errors.New("queue step configuration exceeds 16 KiB")
+	}
+	if err := q.parsePolicies(n); err != nil {
+		return q, decisionConfig{}, err
 	}
 	q.QueueID = strings.TrimSpace(q.QueueID)
 	q.Selection = strings.TrimSpace(q.Selection)
@@ -295,6 +304,9 @@ func parseQueueNode(n routingNode) (queueNodeConfig, decisionConfig, error) {
 		return q, decisionConfig{}, errors.New("a callback branch needs callback_digit")
 	}
 	for key := range n.Branches {
+		if key == "exit" && q.roundPolicy != nil && q.exit != "" {
+			continue
+		}
 		if key != "timeout" && key != "full" && key != "callback" {
 			return q, decisionConfig{}, fmt.Errorf("unknown queue branch %q (use timeout, full or callback)", key)
 		}
@@ -341,8 +353,8 @@ func parseQueueNode(n routingNode) (queueNodeConfig, decisionConfig, error) {
 // nodeDecisionConfig is the decision policy of a decision or queue node.
 func nodeDecisionConfig(n routingNode) (decisionConfig, error) {
 	if n.Type == "queue" {
-		_, c, err := parseQueueNode(n)
-		return c, err
+		q, c, err := parseQueueNode(n)
+		return q.roundBudget(c), err
 	}
 	return parseDecisionConfig(n)
 }
@@ -421,8 +433,8 @@ func (a *App) validateQueueNodeReferences(project string, node routingNode) []st
 	} else if queue == nil || !queue.Enabled {
 		errs = append(errs, fmt.Sprintf("queue step %q references an unavailable queue", node.ID))
 	}
-	if q.Forward != nil {
-		d, e := a.findRoutingDestination(project, q.Forward.DestinationID)
+	for _, id := range q.Forward.ids() {
+		d, e := a.findRoutingDestination(project, id)
 		switch {
 		case e != nil:
 			errs = append(errs, e.Error())
@@ -485,10 +497,10 @@ func (a *App) validateQueueForRoute(project string, node routingNode, route *rou
 	}
 	capabilities := inboundCapabilities(route)
 	errs := []string{}
-	if q.Forward != nil {
+	for _, id := range q.Forward.ids() {
 		if !capabilities.ExternalDestinations {
 			errs = append(errs, "external ring destinations are not supported on this carrier route")
-		} else if dest, _ := a.findRoutingDestination(project, q.Forward.DestinationID); dest != nil {
+		} else if dest, _ := a.findRoutingDestination(project, id); dest != nil {
 			errs = append(errs, a.validateForwardForRoute(project, dest, route)...)
 		}
 	}

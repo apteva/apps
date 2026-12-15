@@ -1,5 +1,7 @@
 # Call queues
 
+See [Routing policies](routing-policies.md) to check each queue round or choose an outside number with local rules or a Function.
+
 A call queue keeps callers on the line when no adviser is free. They hear
 music and messages. As soon as an adviser can take a call, the caller who has
 waited longest is connected. The adviser is chosen by the project's routing
