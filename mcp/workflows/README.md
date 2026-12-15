@@ -6,6 +6,39 @@ triggered manually, over HTTP (`/wf/<name>`), or by another app's event
 stream. Every run records a per-step trace you can inspect and replay.
 See [`examples/`](examples/) for ready-to-deploy definitions.
 
+## Home widgets (0.6.0)
+
+Add **Workflow overview** and **Workflow runs** from the Home widget picker.
+Both support half and full width on a project Home and on All projects.
+Each All projects widget has its own project selector.
+
+**Workflow overview** shows the current active workflow count and 24 hours
+of executions grouped by start time. Success rate is completed runs divided
+by completed plus failed runs. It stays blank (—) until one finishes.
+The chart includes cancellations and groups pending and cancelling runs
+with running ones.
+
+**Workflow runs** pins up to 10 active runs above the next scheduled calls
+and eight recent results. Select **Watch live** or a run row for its steps,
+attempts, durations and errors. The arrow opens the workflow editor.
+The preview uses the run's saved version and stops at unresolved branches
+or error handlers. Detail follows the latest 100 attempts. Home omits
+execution inputs, outputs, source and stage variables. Keep sensitive data
+out of step error messages.
+
+**Up next** lists up to ten pending Jobs schedules targeting the
+`workflows_run` tool in `workflows`. Each row uses the job name, the
+scheduler's next dispatch in local time, and a retry label when applicable.
+Name the job after the workflow for easy identification. Jobs hides tool
+inputs and HTTP destinations, so generic HTTP schedules cannot be matched.
+Paused jobs are omitted. Missing Jobs access or an incomplete scan is
+reported independently. Scans are limited to 2,000 pending jobs and the 64 soonest target lookups per
+project, with a five-second deadline across projects.
+
+While visible, Home refreshes the overview and schedules every 30 seconds,
+the feed every five seconds and a watched run every two seconds until it
+finishes. Workflow events also refresh the activity views where available.
+
 ## Execution and editing safeguards (0.5.3)
 
 - A run has a 15-minute deadline and at most 1,024 step visits. Each visit

@@ -14,6 +14,7 @@
 package main
 
 import (
+	_ "embed"
 	"errors"
 	"net/http"
 	"os"
@@ -25,104 +26,8 @@ import (
 
 // ─── Embedded manifest. ────────────────────────────────────────────
 
-const manifestYAML = `schema: apteva-app/v1
-name: workflows
-display_name: Workflows
-version: 0.5.3
-description: |
-  Deterministic, on-demand pipelines. A workflow is a YAML/JSON
-  graph of typed steps (http, function, app, integration, emit,
-  branch) with event triggers, goto-style branching and retry.
-author: Apteva
-icon: /ui/icon.svg
-icon_style: monochrome
-scopes: [project, global]
-min_apteva_version: "0.18.0"
-requires:
-  permissions:
-    - db.write.app
-    - net.egress
-    - platform.apps.call
-    - platform.connections.execute
-  dynamic_app_calls: true
-  dynamic_integration_access: true
-provides:
-  http_routes:
-    - prefix: /
-  mcp_tools:
-    - name: workflows_create
-      description: Create a workflow from inline source or a code-app repo path.
-    - name: workflows_update
-      description: Update source, trigger or status. Optional expected_version rejects stale edits.
-    - name: workflows_delete
-      description: Delete a workflow and cascade-drop its runs.
-    - name: workflows_list
-      description: List workflows in the project.
-    - name: workflows_get
-      description: Fetch one workflow by id or name.
-    - name: workflows_run
-      description: Synchronously execute a workflow with an input payload.
-    - name: workflows_runs
-      description: Recent runs for a workflow.
-    - name: workflows_run_status
-      description: Full run + step trace.
-    - name: workflows_replay
-      description: Re-run a past run, optionally skipping ahead to a specific step.
-    - name: workflows_cancel
-      description: Cancel an in-flight run.
-    - name: workflows_stage_set
-      description: Create or update a named stage (version pointer, vars, filter, status).
-    - name: workflows_stage_list
-      description: List stages, optionally for one workflow or one stage name.
-    - name: workflows_stage_delete
-      description: Delete a stage from a workflow.
-    - name: workflows_stage_promote_many
-      description: Point one stage at given versions across many workflows, all-or-nothing.
-    - name: workflows_stage_rollback
-      description: Move a stage back to its previous version across workflows, all-or-nothing.
-  publishes:
-    - { name: workflow.created, description: "A workflow was created." }
-    - { name: workflow.updated, description: "A workflow was updated." }
-    - { name: workflow.deleted, description: "A workflow was deleted." }
-    - { name: workflow.step.started, description: "A workflow step started." }
-    - { name: workflow.step.completed, description: "A workflow step completed." }
-    - { name: workflow.run.finished, description: "A workflow run reached a terminal state." }
-    - { name: workflow.run.cancelled, description: "Cancellation was requested for a workflow run." }
-    - { name: workflow.stage.changed, description: "A workflow stage was set, promoted, rolled back or deleted." }
-  ui_panels:
-    - slot: project.page
-      label: Workflows
-      icon: git-branch
-      entry: /ui/WorkflowsPanel.mjs
-runtime:
-  kind: source
-  source:
-    repo: github.com/apteva/apps
-    ref: workflows/v0.5.3
-    entry: mcp/workflows
-  port: 8080
-  health_check: /subscriber/health
-  resources:
-    cpu: 0.1
-    memory: 96
-    cpu_limit: 1
-    memory_limit: 256
-  storage:
-    - name: data
-      mount_path: /data
-  env:
-    APTEVA_GATEWAY_URL: { from: platform }
-    APTEVA_APP_TOKEN:   { from: platform }
-    APTEVA_INSTALL_ID:  { from: platform }
-    APTEVA_PROJECT_ID:  { from: platform }
-    APTEVA_APP_CONFIG:  { from: platform }
-db:
-  driver: sqlite
-  path: /data/workflows.db
-  migrations: migrations/
-config_schema: []
-upgrade_policy: auto-patch
-`
+//go:embed apteva.yaml
+var manifestYAML string
 
 type App struct{}
 
@@ -169,6 +74,7 @@ func (a *App) Workers() []sdk.Worker             { return nil }
 
 func (a *App) HTTPRoutes() []sdk.Route {
 	return []sdk.Route{
+		{Method: http.MethodGet, Pattern: "/widgets/", Handler: a.handleWidget},
 		{Pattern: "/workflows", Handler: a.handleHTTPWorkflowsCollection},
 		{Pattern: "/workflows/", Handler: a.handleHTTPWorkflowItem},
 		// Auto-routed trigger. /wf/<name> on the sidecar becomes

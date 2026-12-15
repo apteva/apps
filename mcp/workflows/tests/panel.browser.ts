@@ -33,7 +33,7 @@ const button = (p: Page, name: string) =>
   p.getByRole("button", { name, exact: true });
 const refresh = (p: Page) => p.evaluate(() => window.refreshWorkflow!());
 
-async function openEditor() {
+async function openEditor(fromHome = false) {
   const page = await browser.newPage();
   page.setDefaultTimeout(4000);
   page.on("pageerror", (e) => errors.push(e));
@@ -100,15 +100,19 @@ async function openEditor() {
         return json({}, 404);
     }
   });
-  await page.goto("http://workflows.test/");
-  await page.locator("tbody tr").click();
+  await page.goto(
+    "http://workflows.test/" +
+      (fromHome ? "?project_id=demo&install_id=2&workflow_id=1" : ""),
+  );
+  if (!fromHome) await page.locator("tbody tr").click();
   await button(page, "YAML").waitFor();
   return page;
 }
 
 try {
-  const a = await openEditor(),
+  const a = await openEditor(true),
     b = await openEditor();
+  console.log("PASS workflow editor link from Home");
   await button(a, "Cancel run").click();
   await expect(button(a, "Cancelling…")).toBeDisabled();
   await expect(button(a, "Replay")).toHaveCount(0);
