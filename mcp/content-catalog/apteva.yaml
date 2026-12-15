@@ -1,10 +1,11 @@
 schema: apteva-app/v1
 name: content-catalog
 display_name: Content Catalog
-version: 0.6.14
+version: 0.7.0
 description: |
   Coordinate brands, production sessions, Storage assets, Media derivatives,
-  optional Gigs, cloud hosting, and shared platform posts.
+  optional Gigs, cloud hosting, and publication history. Import stored Social
+  posts automatically and compare distribution across destinations.
   Catalog assets can also carry generic purpose roles, output categories, favorites, tags, and one Patreon intent
   (unset, free, or paid) for filtering and coordination; labels never publish
   externally or modify Media.
@@ -24,6 +25,13 @@ requires:
     - platform.apps.call
     - platform.connections.execute
   integrations:
+    - role: social
+      kind: app
+      mode: multiple
+      compatible_app_names: [social]
+      required: false
+      label: Social
+      hint: Read stored publication history for mapped accounts. Automatic sync requires opt-in.
     - role: storage
       kind: app
       compatible_app_names: [storage]
@@ -81,7 +89,7 @@ provides:
     - { name: content_catalog_asset_publications_record, description: "Create or update one asset's platform status with explicit evidence. Does not publish externally." }
     - { name: content_catalog_posts_list, description: "List shared posts with platform/account/audience/group filters and pagination." }
     - { name: content_catalog_posts_get, description: "Get a post and its member asset IDs." }
-    - { name: content_catalog_posts_record, description: "Record shared publication outcomes with provider-neutral audiences, account/native-ID reconciliation, optional unknown publication dates and audit. Does not publish externally." }
+    - { name: content_catalog_posts_record, description: "Record independent or shared publication outcomes with provider-neutral audiences, account/native-ID reconciliation, optional unknown publication dates and audit. Does not publish externally." }
     - { name: content_catalog_hosting_request, description: "REAL EXTERNAL HOSTING: persist an explicit upload request, wait for a verified checksum and resume after eligibility and destination checks. Supports an optional video title; otherwise uses Media title or session and filename. Creates/reuses a session collection if needed. Never publishes to Social or Patreon." }
     - { name: content_catalog_hosting_cancel, description: "Cancel a checksum-waiting hosting intent before upload. Cannot cancel a transfer already started." }
     - { name: content_catalog_hosting_check, description: "Read provider readiness and verify delivery: master hash, destination identity and hash-bound duration. Returns a durable delivery receipt (pending, verified or failed). Never uploads." }
@@ -94,7 +102,27 @@ provides:
     - { name: content_catalog_sessions_restore, description: "Revision-checked reversible Catalog lifecycle operation; preserves files and IDs." }
     - { name: content_catalog_assets_eligibility, description: "Read lifecycle eligibility for explicit asset or Storage file IDs; archived sessions block their assets." }
     - { name: content_catalog_lifecycle_history, description: "Read lifecycle eligibility/audit history." }
+    - { name: content_catalog_destinations_list, description: "List publishing accounts, brand mappings, sync health and coverage." }
+    - { name: content_catalog_destinations_create, description: "Create an external destination with stable account_ref and brand_id." }
+    - { name: content_catalog_destinations_update, description: "Edit destination settings, map additional brands, archive or pause automatic import." }
+    - { name: content_catalog_integrations_discover, description: "Discover bound Social installations, profiles and active or disconnected accounts." }
+    - { name: content_catalog_integrations_map, description: "Map a Social account to a brand. Supply current expected_revision for a prior mapping. Only set storage_install_id to confirm shared Storage scope." }
+    - { name: content_catalog_integrations_sync, description: "Queue a read-only Social scan. Modes full, recent, historical or preview. Optional RFC3339 from/to and drafts." }
+    - { name: content_catalog_sync_start, description: "Start external full, historical, recent, refresh or preview import. Pass expected target count for exhaustive inventory." }
+    - { name: content_catalog_posts_bulk_upsert, description: "Apply up to 200 rows per batch. Supply external_post_id or stable source_key per row. Retry identical payloads with the same key." }
+    - { name: content_catalog_sync_list, description: "Read sync progress, coverage, errors and checkpoints." }
+    - { name: content_catalog_sync_checkpoint, description: "Save an opaque external pagination checkpoint." }
+    - { name: content_catalog_sync_complete, description: "Complete an external run. Only declare coverage.complete and scope all for an exhaustive full inventory." }
+    - { name: content_catalog_sync_fail, description: "Close failed external import without deleting evidence." }
+    - { name: content_catalog_sync_cancel, description: "Stop an active import while retaining committed records." }
+    - { name: content_catalog_posts_link_assets, description: "Replace ordered confirmed asset IDs after review. Empty list unlinks unverified records." }
+    - { name: content_catalog_distribution_matrix, description: "View per-asset destination evidence and gaps. Unknown coverage never counts as unpublished." }
+    - { name: content_catalog_distribution_summary, description: "Aggregate by brand, destination, platform, audience or status." }
+    - { name: content_catalog_reconciliation_list, description: "List unresolved import, identity and media issues." }
+    - { name: content_catalog_reconciliation_resolve, description: "Record resolution with revision guard." }
+    - { name: content_catalog_reconciliation_dismiss, description: "Dismiss an issue without confirming publication absence." }
   workers:
+    - { name: publication-sync, schedule: "@every 30s" }
     - { name: hosting-progress, schedule: "@every 15s" }
   ui_panels:
     - slot: project.page
@@ -112,7 +140,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: content-catalog/v0.6.14
+    ref: content-catalog/v0.7.0
     entry: mcp/content-catalog
   port: 8080
   health_check: /health

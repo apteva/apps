@@ -236,8 +236,12 @@ func postRecordSchema(single bool) map[string]any {
 	for _, key := range []string{"post_id", "publication_id", "asset_id", "title", "audience", "status", "planned_at", "actual_at", "external_post_id", "external_url", "evidence_source", "failure_details"} {
 		props[key] = map[string]any{"type": "string"}
 	}
+	for _, key := range strings.Fields("brand_id destination_id content_type body stage subdestination_id") {
+		props[key] = map[string]any{"type": "string"}
+	}
+	props["offers"] = map[string]any{"type": "array", "items": map[string]any{"type": "object"}}
 	props["actual_at"] = map[string]any{"type": "string", "description": "Original publication time, RFC3339; omit or empty when unknown. Never substitute upload or observation time"}
-	props["asset_ids"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 100}
+	props["asset_ids"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 0, "maxItems": 100}
 	return s
 }
 func publicationHistory(db publicationDB, pid, id string) ([]map[string]any, error) {
@@ -339,7 +343,7 @@ func postListSchema(single bool) map[string]any {
 	}
 	s = publicationAudienceSchema(s, true)
 	props := s["properties"].(map[string]any)
-	for _, key := range []string{"asset_id", "session_id", "brand_id", "status", "cursor", "external_post_id"} {
+	for _, key := range []string{"asset_id", "session_id", "brand_id", "status", "cursor", "external_post_id", "destination_id", "query", "stage", "content_type", "association", "verification", "source", "from", "to", "purchase", "subdestination_id"} {
 		props[key] = map[string]any{"type": "string"}
 	}
 	props["limit"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "Page size; follow next_cursor with the same filters"}

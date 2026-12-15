@@ -11,6 +11,12 @@ import (
 // (hosting_check and hosting_link_existing), so name verbs are insufficient.
 func catalogReadOnlyTools() map[string]bool {
 	return map[string]bool{
+		"content_catalog_destinations_list":       true,
+		"content_catalog_integrations_discover":   true,
+		"content_catalog_sync_list":               true,
+		"content_catalog_distribution_matrix":     true,
+		"content_catalog_distribution_summary":    true,
+		"content_catalog_reconciliation_list":     true,
 		"content_catalog_overview":                true,
 		"content_catalog_search":                  true,
 		"content_catalog_brands_list":             true,
