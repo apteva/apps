@@ -3,7 +3,21 @@ import { RiskReport, type API, type Report } from "./PathReport";
 
 type Summary = { book: string; mode: string; status: string; equity: number };
 type State = Summary & {
+  regime?: {
+    at: string;
+    reason: string;
+    scale: number;
+    return_pct?: number;
+    daily_vol_pct?: number;
+    breadth_pct?: number;
+    markets?: number;
+  };
+  closed_trades?: number;
+  stale_penalty?: number;
+  stale_exits?: number;
+  rank_scores?: Record<string, number>;
   spec: {
+    policy?: string;
     capital: number;
     groups: {
       name: string;
@@ -55,6 +69,33 @@ const fields: [string, string, number][] = [
   ["initial_margin", "Initial margin", 0.2],
   ["maintenance_margin", "Maintenance", 0.08],
 ];
+const rankFields: typeof fields = fields
+  .filter(([name]) => !["top", "min_bps"].includes(name))
+  .map(([k, label, value]) => [
+    k,
+    label,
+    k === "band_bps" ? 0 : k === "slippage_bps" ? 9 : value,
+  ]);
+const ranking: typeof fields = [
+  ["long_count", "Long slots", 6],
+  ["short_count", "Short slots", 6],
+  ["funding_weight", "Funding weight", -1],
+  ["momentum_weight", "Momentum weight", 0],
+  ["momentum_days", "Momentum days", 14],
+  ["history_days", "History days", 28],
+  ["min_daily_quote", "7d avg volume · USDT", 10000000],
+  ["rebalance_days", "Rebalance days", 1],
+  ["volatility_days", "Inverse vol days · 0 off", 0],
+  ["short_min_bps", "Min short funding · bp, 0 off", 0],
+  ["delay_bars", "Fill delay · 4h bars", 1],
+];
+const regimeBounds = [
+  ["min_return_pct", "Min benchmark return %"],
+  ["max_return_pct", "Max benchmark return %"],
+  ["max_daily_vol_pct", "Max daily volatility %"],
+  ["min_breadth_pct", "Min rising markets %"],
+  ["max_breadth_pct", "Max rising markets %"],
+] as const;
 const simulation: [string, string, number][] = [
   ["paths", "Paths", 10000],
   ["block", "Block days", 14],
@@ -99,8 +140,14 @@ export function HedgeBooks({
   const [pending, wait] = useState(false);
   const [version, refresh] = useState(0);
   const [forward, setForward] = useState(false);
+  const [filtered, setFiltered] = useState(false);
+  const [ranked, setRanked] = useState(false);
   const [custom, setCustom] = useState(false);
   const b = detail?.state;
+  const years =
+    b && b.mode === "history" && b.status === "completed"
+      ? (Date.parse(b.last) - Date.parse(b.start)) / (365.25 * 86400000)
+      : 0;
   useEffect(() => {
     let ok = true;
     let timer: ReturnType<typeof setTimeout>;
@@ -184,7 +231,7 @@ export function HedgeBooks({
               e.preventDefault();
               const d = new FormData(e.currentTarget);
               const spec: Record<string, unknown> = {
-                ...numbers(d, fields),
+                ...numbers(d, ranked ? rankFields : fields),
                 policy: d.get("policy"),
               };
               const args: Record<string, unknown> = {
@@ -195,7 +242,39 @@ export function HedgeBooks({
                 args.start = d.get("start");
                 args.end = d.get("end");
               }
-              if (custom) {
+              if (filtered) {
+                const filter: Record<string, unknown> = {
+                  days: Number(d.get("regimeDays")),
+                  off_scale: Number(d.get("offScale")),
+                };
+                for (const [k] of regimeBounds)
+                  if (d.get(k) !== "") filter[k] = Number(d.get(k));
+                if (
+                  filter.min_return_pct != null ||
+                  filter.max_return_pct != null ||
+                  filter.max_daily_vol_pct != null
+                )
+                  filter.benchmark = String(d.get("benchmark"))
+                    .trim()
+                    .toUpperCase();
+                if (
+                  filter.min_breadth_pct != null ||
+                  filter.max_breadth_pct != null
+                )
+                  filter.min_markets = Number(d.get("minMarkets"));
+                if (!("benchmark" in filter) && !("min_markets" in filter)) {
+                  fail("Enter at least one regime threshold.");
+                  return;
+                }
+                spec.regime = filter;
+              }
+              if (ranked)
+                spec.ranking = {
+                  ...numbers(d, ranking),
+                  trend_filter: d.has("trend_filter"),
+                  exit_on_reversal: d.has("exit_on_reversal"),
+                };
+              if (custom && !ranked) {
                 try {
                   spec.groups = JSON.parse(String(d.get("groups")));
                 } catch {
@@ -233,9 +312,14 @@ export function HedgeBooks({
               </label>
               <label>
                 Signal
-                <select className={field} name="policy">
+                <select
+                  className={field}
+                  name="policy"
+                  onChange={(e) => setRanked(e.target.value === "rank")}
+                >
                   <option value="funding">Rank trailing funding</option>
                   <option value="static">Hold fixed basket</option>
+                  <option value="rank">Cross-sectional perpetuals</option>
                 </select>
               </label>
             </div>
@@ -264,15 +348,17 @@ export function HedgeBooks({
                 </label>
               </div>
             )}
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={custom}
-                onChange={(e) => setCustom(e.target.checked)}
-              />
-              Custom ratios and multipliers
-            </label>
-            {custom ? (
+            {!ranked && (
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={custom}
+                  onChange={(e) => setCustom(e.target.checked)}
+                />
+                Custom ratios and multipliers
+              </label>
+            )}
+            {custom && !ranked ? (
               <label className="block">
                 Leg groups (JSON)
                 <textarea
@@ -299,20 +385,136 @@ export function HedgeBooks({
               </label>
             ) : (
               <label className="block">
-                Matched long spot and short perpetual · one pair per symbol
+                {ranked
+                  ? "USDT perpetual symbols · up to 100, separated by commas or spaces"
+                  : "Matched long spot and short perpetual · one pair per symbol"}
                 <input
                   className={field}
                   name="symbols"
-                  defaultValue="BTCUSDT"
+                  defaultValue={
+                    ranked
+                      ? "BTCUSDT ETHUSDT SOLUSDT BNBUSDT XRPUSDT ADAUSDT DOGEUSDT LINKUSDT DOTUSDT AVAXUSDT LTCUSDT BCHUSDT UNIUSDT AAVEUSDT TRXUSDT XLMUSDT"
+                      : "BTCUSDT"
+                  }
+                  key={String(ranked)}
                   required
                 />
               </label>
             )}
-            <Numbers rows={fields} />
+            <Numbers key={String(ranked)} rows={ranked ? rankFields : fields} />
+            {ranked && (
+              <>
+                <p>
+                  Higher scores go long and lower scores go short. Use a
+                  negative funding weight to buy low funding and a positive
+                  momentum weight to favor recent winners. Different markets can
+                  move independently.
+                </p>
+                <Numbers rows={ranking} />
+                <label className="flex gap-2">
+                  <input name="trend_filter" type="checkbox" />
+                  Require price trend to agree on rebalance days
+                </label>
+                <label className="flex gap-2">
+                  <input name="exit_on_reversal" type="checkbox" />
+                  Exit against-trend positions between rebalances
+                </label>
+                <p>
+                  If historical prices stop, the book closes the position at the
+                  last mark and charges a 10% penalty. Forward books wait for
+                  missing held prices.
+                </p>
+              </>
+            )}
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                name="filtered"
+                checked={filtered}
+                onChange={(e) => setFiltered(e.target.checked)}
+              />
+              Filter exposure by market regime
+            </label>
+            {filtered && (
+              <fieldset className="border border-border rounded p-3 space-y-3">
+                <legend>Market regime</legend>
+                <p>
+                  Use a perpetual in this book as the benchmark. Leave unused
+                  limits blank. Breadth measures the share of markets with a
+                  positive return.
+                </p>
+                <div className="grid gap-3 grid-cols-2 md:grid-cols-3">
+                  <label>
+                    Benchmark
+                    <input
+                      className={field}
+                      name="benchmark"
+                      defaultValue="BTCUSDT"
+                    />
+                  </label>
+                  <label>
+                    Lookback days
+                    <input
+                      className={field}
+                      name="regimeDays"
+                      type="number"
+                      min={2}
+                      max={120}
+                      required
+                      defaultValue={14}
+                    />
+                  </label>
+                  <label>
+                    Minimum markets for breadth
+                    <input
+                      className={field}
+                      name="minMarkets"
+                      type="number"
+                      min={1}
+                      max={100}
+                      required
+                      defaultValue={1}
+                    />
+                  </label>
+                  {regimeBounds.map(([k, label]) => (
+                    <label key={k}>
+                      {label}
+                      <input
+                        className={field}
+                        name={k}
+                        type="number"
+                        step="any"
+                        placeholder="Off"
+                      />
+                    </label>
+                  ))}
+                  <label>
+                    Exposure multiplier outside limits
+                    <input
+                      name="offScale"
+                      className={field}
+                      type="number"
+                      min={0}
+                      max={0.9999}
+                      step="any"
+                      required
+                      defaultValue={0}
+                    />
+                  </label>
+                </div>
+                <p>
+                  All limits must pass for full sizing. Zero closes the book’s
+                  positions on the next eligible fill. Missing inputs force a
+                  cash target.
+                </p>
+              </fieldset>
+            )}
             <p className="text-text-muted">
-              Daily targets fill at the next 4h close. Open slots stay in cash.
-              Funding can reverse. Margin checks use sampled prices and can miss
-              intrabar losses.
+              {ranked
+                ? "UTC midnight signals fill after the chosen delay."
+                : "Daily targets fill at the next 4h close."}{" "}
+              Open slots stay in cash. Funding can reverse. Margin checks use
+              sampled prices and can miss intrabar losses.
             </p>
             <button className={button} disabled={pending}>
               {forward ? "Start forward paper book" : "Queue backtest"}
@@ -402,6 +604,28 @@ export function HedgeBooks({
                   "Net funding": amount(b.funding),
                   "Price P&L": amount(b.price_pnl),
                   "Fees + slippage": amount(b.fees + b.slippage),
+                  ...(b.spec.policy === "rank"
+                    ? {
+                        "Closed trades": b.closed_trades ?? 0,
+                        ...(years > 0
+                          ? {
+                              "Annualized return":
+                                amount(
+                                  100 *
+                                    (Math.pow(
+                                      b.equity / b.spec.capital,
+                                      1 / years,
+                                    ) -
+                                      1),
+                                ) + "%",
+                              "Closed trades / year": amount(
+                                (b.closed_trades ?? 0) / years,
+                              ),
+                            }
+                          : {}),
+                        "Stale exit penalties": amount(b.stale_penalty ?? 0),
+                      }
+                    : {}),
                   "Free cash": amount(b.free_cash),
                   "Initial / maintenance":
                     amount(b.margin) + " / " + amount(b.maintenance),
@@ -414,15 +638,47 @@ export function HedgeBooks({
                   </div>
                 ))}
               </div>
+              {b.regime && (
+                <section className="border border-border rounded p-3 space-y-1">
+                  <h3 className="font-semibold">
+                    Market regime · {b.regime.reason}
+                  </h3>
+                  <p>
+                    Target exposure multiplier {amount(b.regime.scale)}× ·{" "}
+                    {b.regime.at.slice(0, 16).replace("T", " ")} UTC
+                  </p>
+                  {b.regime.return_pct != null && (
+                    <p>
+                      Benchmark return {amount(b.regime.return_pct)}% · daily
+                      volatility {amount(b.regime.daily_vol_pct ?? 0)}%
+                    </p>
+                  )}
+                  {b.regime.breadth_pct != null && (
+                    <p>
+                      Rising markets {amount(b.regime.breadth_pct)}% across{" "}
+                      {b.regime.markets} markets
+                    </p>
+                  )}
+                </section>
+              )}
               <p>
                 {b.payment_count} payments · {b.rebalances} basket fills ·{" "}
                 {b.fills} leg fills · {b.rejections} rejected baskets
               </p>
-              <div className="space-y-3">
+              <details open={b.spec.policy !== "rank"} className="space-y-3">
+                <summary>
+                  Markets and positions ({b.spec.groups.length})
+                </summary>
                 {b.spec.groups.map((g) => (
                   <div key={g.name} className="border-t border-border pt-2">
-                    <strong>{g.name}</strong> · Trailing funding{" "}
-                    {amount(b.score_bps?.[g.name] ?? 0)} bp{" "}
+                    <strong>{g.name}</strong> ·{" "}
+                    {b.spec.policy === "rank"
+                      ? b.rank_scores?.[g.name] == null
+                        ? "Ineligible"
+                        : "Score " + amount(b.rank_scores[g.name])
+                      : "Trailing funding " +
+                        amount(b.score_bps?.[g.name] ?? 0) +
+                        " bp"}{" "}
                     {b.base_imbalance?.[g.name] != null &&
                       " · Net base " + b.base_imbalance[g.name].toPrecision(4)}
                     {g.legs.map((l) => {
@@ -435,14 +691,14 @@ export function HedgeBooks({
                           <span>{key}</span>
                           <span>
                             {+(b.positions[key] || 0).toPrecision(8)} units ·
-                            mark {b.marks[key]}
+                            mark {b.marks?.[key] ?? "—"}
                           </span>
                         </div>
                       );
                     })}
                   </div>
                 ))}
-              </div>
+              </details>
             </>
           )}
           <details>

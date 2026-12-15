@@ -1,3 +1,7 @@
+# Trading v0.24.0
+
+Run ranked paper portfolios across up to 100 perpetuals. Apply benchmark trend, volatility and market breadth limits to paper baskets. Inspect the active sizing decision, costs, closed trades and linked Monte Carlo results. [Paper portfolio guide](../trading/RANKING.md)
+
 # Trading v0.23.0
 
 Add isolated multi-leg books with public spot, perpetual and settlement history, coordinated paper fills, margin checks, funding attribution and linked Monte Carlo reports. [Hedges guide](HEDGES.md)

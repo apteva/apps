@@ -55,3 +55,63 @@ for(const [name,Component] of [["Trading",Trading],["Strategies",Strategies]] as
   expect(writes).toEqual([])
  })
 }
+
+test("Strategies submits independent ranked perpetuals to the paper history endpoint",async()=>{
+ const writes:{url:string,body:any}[]=[];
+ const previous=globalThis.FormData;
+ Object.assign(globalThis,{FormData:window.FormData});
+ try{
+  globalThis.fetch=(async(input,init)=>{
+   if(init?.method==="POST")writes.push({url:String(input),body:JSON.parse(String(init.body))});
+   return new Response(JSON.stringify({portfolios:[],strategies:[],books:[]}),{headers:{"Content-Type":"application/json"}})
+  }) as typeof fetch;
+  const node=document.createElement("div");document.body.append(node);root=createRoot(node);
+  await act(async()=>root.render(<Strategies projectId="paper" installId={1}/>));
+  const tab=Array.from(node.querySelectorAll("nav button")).find(b=>b.textContent==="hedges") as HTMLButtonElement;
+  await act(async()=>{tab.click();await new Promise(resolve=>setTimeout(resolve,10))});
+  const select=node.querySelector('select[name="policy"]') as HTMLSelectElement;
+  await act(async()=>{select.value="rank";select.dispatchEvent(new window.Event("change",{bubbles:true}) as any)});
+  const input=(key:string)=>node.querySelector('input[name="'+key+'"]') as HTMLInputElement;
+  input("book").value="daily";
+  input("symbols").value=Array.from({length:93},(_,i)=>"ASSET"+i+"USDT").join(", ");
+  input("momentum_weight").value="0.5";
+  await act(async()=>input("filtered").click());
+  input("min_return_pct").value="-10";
+  input("offScale").value="0";
+  await act(async()=>select.form!.dispatchEvent(new window.Event("submit",{bubbles:true,cancelable:true}) as any));
+  expect(writes.length).toBe(1);
+  expect(writes[0].url).toContain("/hedge-books");
+  expect(writes[0].body.action).toBe("backtest");
+  expect(writes[0].body.symbols.length).toBe(93);
+  expect(writes[0].body.spec.ranking.momentum_weight).toBe(.5);
+  expect(writes[0].body.spec.ranking.funding_weight).toBe(-1);
+  expect(writes[0].body.spec.top).toBeUndefined();
+  expect(writes[0].body.spec.regime).toEqual({days:14,benchmark:"BTCUSDT",min_return_pct:-10,off_scale:0});
+ }finally{globalThis.FormData=previous}
+});
+
+for(const [name,Component] of [["Trading",Trading],["Strategies",Strategies]] as const) {
+ test(name+" displays ranked book performance and paper risk", async()=>{
+  const data=process.env.RANK_DASHBOARD_FILE?await Bun.file(process.env.RANK_DASHBOARD_FILE).json():{
+   state:{book:"ranked",status:"completed",mode:"history",start:"2025-01-01",last:"2026-01-01",equity:10100,price_pnl:10,fees:10,slippage:5,funding:105,max_drawdown_pct:2,free_cash:10100,margin:0,maintenance:0,spec:{policy:"rank",capital:10000,groups:[{name:"BTCUSDT",legs:[{symbol:"BTCUSDT",kind:"perp",ratio:1}]}]},positions:{},marks:{},rank_scores:{BTCUSDT:1},closed_trades:120}
+  };
+  globalThis.fetch=(async(input,init)=>{
+   const u=new URL(String(input),"http://localhost");
+   if(init?.method==="POST")throw Error("unexpected write");
+   return new Response(JSON.stringify(u.pathname.endsWith("/hedge-books")?(u.searchParams.get("book")?data:{books:[data.state]}):{portfolios:[],strategies:[]}),{headers:{"Content-Type":"application/json"}})
+  }) as typeof fetch;
+  const node=document.createElement("div");document.body.append(node);root=createRoot(node);
+  await act(async()=>root.render(<Component projectId="paper" installId={1}/>));
+  const tab=Array.from(node.querySelectorAll("nav button")).find(b=>b.textContent==="hedges") as HTMLButtonElement;
+  await act(async()=>{tab.click();await new Promise(resolve=>setTimeout(resolve,10))});
+  expect(node.textContent).toContain("Closed trades / year");
+  expect(node.textContent).toContain("Annualized return");
+  expect(node.textContent).toContain("Score ");
+  if(data.state.regime) expect(node.textContent).toContain(data.state.regime.reason);
+  if(data.report){
+   expect(node.textContent).toContain((100*data.report.results.gain_50).toFixed(2)+"%");
+   expect(node.textContent).toContain("Markets and positions (93)");
+   expect(node.querySelector('svg[aria-label^="Equity return band"]')).toBeTruthy();
+  }
+ })
+}

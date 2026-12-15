@@ -30,18 +30,20 @@ type hedgeGroup struct {
 	Legs    []hedgeLeg `json:"legs"`
 }
 type hedgeSpec struct {
-	Capital     float64      `json:"capital"`
-	Gross       float64      `json:"gross"`
-	Groups      []hedgeGroup `json:"groups"`
-	Policy      string       `json:"policy"`
-	Top         int          `json:"top"`
-	Days        int          `json:"lookback_days"`
-	MinBps      float64      `json:"min_bps"`
-	Band        float64      `json:"band_bps"`
-	Initial     float64      `json:"initial_margin"`
-	Maintenance float64      `json:"maintenance_margin"`
-	Fee         float64      `json:"fee_bps"`
-	Slip        float64      `json:"slippage_bps"`
+	Regime      *regimeConfig `json:"regime,omitempty"`
+	Cross       *crossConfig  `json:"ranking,omitempty"`
+	Capital     float64       `json:"capital"`
+	Gross       float64       `json:"gross"`
+	Groups      []hedgeGroup  `json:"groups"`
+	Policy      string        `json:"policy"`
+	Top         int           `json:"top"`
+	Days        int           `json:"lookback_days"`
+	MinBps      float64       `json:"min_bps"`
+	Band        float64       `json:"band_bps"`
+	Initial     float64       `json:"initial_margin"`
+	Maintenance float64       `json:"maintenance_margin"`
+	Fee         float64       `json:"fee_bps"`
+	Slip        float64       `json:"slippage_bps"`
 }
 
 var hedgeName = regexp.MustCompile("^[A-Za-z0-9_.-]{1,60}$")
@@ -60,14 +62,20 @@ func (s *hedgeSpec) validate() error {
 	if s.Maintenance == 0 {
 		s.Maintenance = .08
 	}
-	if s.Policy != "static" && s.Policy != "funding" || s.Capital < 1 || s.Capital > 1e10 || s.Gross <= 0 || s.Gross > 1 || s.Top < 1 || s.Top > len(s.Groups) || s.Days < 1 || s.Days > 90 || s.Initial > 1 || s.Maintenance <= 0 || s.Maintenance >= s.Initial || s.Fee < 0 || s.Slip < 0 || s.Slip+s.Fee > 500 || s.Band < 0 || s.Band > 10000 || math.Abs(s.MinBps) > 10000 {
+	if err := s.checkRegime(); err != nil {
+		return err
+	}
+	if err := s.checkCross(); err != nil {
+		return err
+	}
+	if s.Policy != "rank" && s.Policy != "static" && s.Policy != "funding" || s.Capital < 1 || s.Capital > 1e10 || s.Gross <= 0 || s.Gross > 1 || s.Top < 1 || s.Top > len(s.Groups) || s.Days < 1 || s.Days > 90 || s.Initial > 1 || s.Maintenance <= 0 || s.Maintenance >= s.Initial || s.Fee < 0 || s.Slip < 0 || s.Slip+s.Fee > 500 || s.Band < 0 || s.Band > 10000 || math.Abs(s.MinBps) > 10000 {
 		return errors.New("invalid policy, exposure, cost, ranking or margin settings")
 	}
 	used := map[string]bool{}
 	names := map[string]bool{}
 	for i := range s.Groups {
 		g := &s.Groups[i]
-		if !hedgeName.MatchString(g.Name) || names[g.Name] || g.Step < 1e-10 || g.Step > 1e6 || len(g.Legs) < 2 {
+		if !hedgeName.MatchString(g.Name) || names[g.Name] || g.Step < 1e-10 || g.Step > 1e6 || s.Cross == nil && len(g.Legs) < 2 {
 			return errors.New("groups require unique names, a base lot and at least two legs")
 		}
 		names[g.Name] = true
@@ -94,7 +102,7 @@ func (s *hedgeSpec) validate() error {
 			return errors.New("require a perpetual leg and zero base imbalance for neutral groups")
 		}
 	}
-	if len(used) > 32 {
+	if s.Cross == nil && len(used) > 32 {
 		return errors.New("maximum 32 legs per book")
 	}
 	return nil
@@ -107,6 +115,7 @@ type hedgeRate struct {
 	Proxy bool      `json:"proxy,omitempty"`
 }
 type hedgeFrame struct {
+	Quote   map[string]float64     `json:"quote_volume,omitempty"`
 	At      time.Time              `json:"at"`
 	Marks   map[string]float64     `json:"marks"`
 	Funding map[string][]hedgeRate `json:"funding,omitempty"`
@@ -118,6 +127,9 @@ type hedgeFill struct {
 	Cost       float64 `json:"cost"`
 }
 type hedgeEvent struct {
+	Regime   *regimeState       `json:"regime,omitempty"`
+	Ranks    map[string]float64 `json:"rank_scores,omitempty"`
+	Penalty  float64            `json:"stale_penalty,omitempty"`
 	Frame    hedgeFrame         `json:"frame"`
 	Equity   float64            `json:"equity"`
 	Funding  float64            `json:"funding"`
@@ -129,6 +141,13 @@ type hedgeEvent struct {
 	Scores   map[string]float64 `json:"score_bps,omitempty"`
 }
 type hedgeBook struct {
+	Regime      *regimeState       `json:"regime,omitempty"`
+	Ranks       map[string]float64 `json:"rank_scores,omitempty"`
+	Weights     map[string]float64 `json:"weights"`
+	Due         time.Time          `json:"due"`
+	Penalty     float64            `json:"stale_penalty,omitempty"`
+	Forced      int                `json:"stale_exits,omitempty"`
+	Trades      int                `json:"closed_trades,omitempty"`
 	Source      string             `json:"source"`
 	CloseAfter  time.Time          `json:"close_after"`
 	Model       string             `json:"model"`
@@ -233,6 +252,11 @@ func (b *hedgeBook) execute(target map[string]float64, e *hedgeEvent, force bool
 			return
 		}
 	}
+	for k, q := range b.Qty {
+		if q != 0 && target[k]*q <= 0 {
+			b.Trades++
+		}
+	}
 	b.Qty = target
 	b.Fees += fee
 	b.Slippage += slip
@@ -263,8 +287,8 @@ func (b *hedgeBook) plan(scores map[string]float64) map[string]float64 {
 		for _, l := range g.Legs {
 			unit += math.Abs(l.Ratio) * b.Marks[l.key()]
 		}
-		lots := math.Floor(b.Equity*s.Gross/float64(s.Top)/unit/g.Step) * g.Step
-		keep := lots > 0
+		lots := math.Floor(b.Equity*s.Gross*b.scale()/float64(s.Top)/unit/g.Step) * g.Step
+		keep := lots > 0 && (b.Regime == nil || !b.Regime.Changed)
 		for _, l := range g.Legs {
 			want := lots * l.Ratio / l.Multiplier
 			if math.Abs(b.Qty[l.key()]-want) > math.Abs(want)*s.Band/10000 || b.Qty[l.key()] == 0 {
@@ -289,12 +313,24 @@ func (b *hedgeBook) step(f hedgeFrame, scores map[string]float64, end bool) (hed
 	if b.Status != "active" && b.Status != "closing" || !b.Last.IsZero() && !f.At.Equal(b.Last.Add(hedgeInterval)) || f.At.Unix()%14400 != 0 {
 		return e, errors.New("expected next 4h observation on active book")
 	}
+	var stale []string
 	price := 0.
 	n, proxy := 0, 0
 	for _, g := range b.Spec.Groups {
 		for _, l := range g.Legs {
 			k := l.key()
 			px := f.Marks[k]
+			if b.Spec.Cross != nil && px == 0 {
+				if b.Qty[k] == 0 {
+					continue
+				}
+				if b.Mode != "history" {
+					return e, fmt.Errorf("missing active mark for %s", k)
+				}
+				px = b.Marks[k]
+				stale = append(stale, k)
+				e.Penalty += .10 * math.Abs(b.Qty[k]*l.Multiplier) * px
+			}
 			if !finite(px) || px <= 0 {
 				return e, fmt.Errorf("missing price for %s", k)
 			}
@@ -319,7 +355,26 @@ func (b *hedgeBook) step(f hedgeFrame, scores map[string]float64, end bool) (hed
 		}
 	}
 	b.Last = f.At
-	b.Marks = f.Marks
+	if len(stale) > 0 {
+		// Keep the frame immutable. Mark disappearing historical instruments at the
+		// last close with an explicit 10% loss plus ordinary closing costs.
+		marks := make(map[string]float64, len(f.Marks)+len(stale))
+		for k, v := range f.Marks {
+			marks[k] = v
+		}
+		for _, k := range stale {
+			marks[k] = b.Marks[k]
+			delete(b.Weights, k)
+			delete(b.Pending, k)
+		}
+		b.Marks = marks
+		b.Penalty += e.Penalty
+		b.Equity -= e.Penalty
+		b.Forced += len(stale)
+		e.Reason = "missing historical mark, adverse exit"
+	} else {
+		b.Marks = f.Marks
+	}
 	b.Payments += n
 	b.Proxy += proxy
 	b.PricePnL += price
@@ -336,8 +391,23 @@ func (b *hedgeBook) step(f hedgeFrame, scores map[string]float64, end bool) (hed
 		}
 		b.execute(map[string]float64{}, &e, true)
 		b.Pending = nil
+		b.Weights = nil
 	} else {
-		if b.Pending != nil {
+		due := !f.At.Before(b.Due)
+		if due && b.Weights != nil {
+			b.Pending = b.contracts()
+			b.Weights = nil
+		}
+		if len(stale) > 0 && (!due || b.Pending == nil) {
+			kept := map[string]float64{}
+			for k, v := range b.Qty {
+				if f.Marks[k] > 0 {
+					kept[k] = v
+				}
+			}
+			b.execute(kept, &e, true)
+		}
+		if due && b.Pending != nil {
 			b.execute(b.Pending, &e, false)
 			b.Pending = nil
 		}

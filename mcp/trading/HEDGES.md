@@ -1,6 +1,8 @@
 # Paper hedge books
 
-Trading 0.23.0 and Strategies 0.7.0 each have a **Hedges** tab. Create the book and run simulations in Strategies. Inspect funding, execution costs, open inventory, imbalance, margin and the latest Monte Carlo report in either app. These accounts have no broker identifier, live mode, or conversion to an execution portfolio.
+See [ranked portfolios and market regimes](../trading/RANKING.md) for cross-sectional selection and optional exposure filters across all paper basket policies.
+
+Trading 0.24.0 and Strategies 0.8.0 each have a **Hedges** tab. Create the book and run simulations in Strategies. Inspect funding, execution costs, open inventory, imbalance, margin and the latest Monte Carlo report in either app. These accounts have no broker identifier, live mode, or conversion to an execution portfolio.
 
 ## Public pricing and execution
 

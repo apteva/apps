@@ -1,3 +1,7 @@
+# Strategies v0.8.0
+
+Build ranked long and short portfolios, choose market regime filters and simulate daily net returns. Requires Trading 0.24.0 or later. [Paper portfolio guide](../trading/RANKING.md)
+
 # Strategies v0.7.0
 
 Build matched or custom paper baskets, test trailing funding, simulate linked net returns and send the report to Trading 0.23.0. Rule tapes now support explicit signed funding settlements. [Hedges guide](HEDGES.md)

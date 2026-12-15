@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -39,5 +40,31 @@ func TestHedgeTemplateAndDistribution(t *testing.T) {
 	x.Equity[1] = 0
 	if _, err = x.paths(context.Background(), c); err == nil {
 		t.Fatal("bankrupt path accepted")
+	}
+}
+
+func TestRankTemplate(t *testing.T) {
+	symbols := make([]string, 93)
+	for i := range symbols {
+		symbols[i] = fmt.Sprintf("asset%dusdt", i)
+	}
+	args := map[string]any{"symbols": symbols, "spec": map[string]any{"policy": "rank", "ranking": map[string]any{"long_count": 6, "short_count": 6, "funding_weight": -1}}}
+	s, e := hedgeTemplate(args)
+	if e != nil {
+		t.Fatal(e)
+	}
+	g := s["groups"].([]any)
+	legs := g[0].(map[string]any)["legs"].([]any)
+	if len(g) != 93 || len(legs) != 1 || legs[0].(map[string]any)["kind"] != "perp" || legs[0].(map[string]any)["symbol"] != "ASSET0USDT" {
+		t.Fatal("rank expansion")
+	}
+	args["symbols"] = make([]string, 101)
+	if _, e = hedgeTemplate(args); e == nil {
+		t.Fatal("unbounded rank")
+	}
+	args["symbols"] = symbols
+	args["spec"] = map[string]any{"policy": "funding"}
+	if _, e = hedgeTemplate(args); e == nil {
+		t.Fatal("matched basket limit bypassed")
 	}
 }

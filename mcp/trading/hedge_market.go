@@ -123,7 +123,10 @@ func (h hedgeFeed) load(ctx context.Context, s hedgeSpec, start, end time.Time) 
 	}
 	frames := make([]hedgeFrame, 0, 1+int(end.Sub(start)/hedgeInterval))
 	for t := start; !t.After(end); t = t.Add(hedgeInterval) {
-		frames = append(frames, hedgeFrame{t, map[string]float64{}, map[string][]hedgeRate{}})
+		frames = append(frames, hedgeFrame{At: t, Marks: map[string]float64{}, Funding: map[string][]hedgeRate{}})
+	}
+	if s.Cross != nil {
+		return frames, h.ranked(ctx, s, frames)
 	}
 	for _, g := range s.Groups {
 		for _, l := range g.Legs {

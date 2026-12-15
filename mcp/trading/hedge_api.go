@@ -53,8 +53,12 @@ func hedgeAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 			for _, g := range s.Groups {
 				legs += len(g.Legs)
 			}
-			if (int(end.Sub(start)/hedgeInterval)+6*s.Days)*legs > 150000 {
-				return nil, errors.New("reduce history or basket to 150000 leg observations")
+			limit := 150000
+			if s.Cross != nil {
+				limit = 700000
+			}
+			if (int(end.Sub(start)/hedgeInterval)+s.window())*legs > limit {
+				return nil, errors.New("reduce history or basket to 150000 leg observations (700000 for ranking)")
 			}
 			b.Start = start
 			b.End = end
@@ -103,6 +107,8 @@ func hedgeAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 			return nil, errors.New("select active forward paper book")
 		}
 		b.Pending = nil
+		b.Weights = nil
+		b.Due = time.Time{}
 		b.Status = "closing"
 		b.CloseAfter = time.Now().UTC()
 		if b.Exposure == 0 {
@@ -135,7 +141,7 @@ func hedgeTool(internal bool) sdk.Tool {
 	if internal {
 		name = "hedge_sync"
 	}
-	tool := sdk.Tool{Name: name, Description: "Paper-only coordinated spot/perpetual books. market (spec, UTC start/end up to seven days), list, get, events (after Unix seconds), series, backtest (start, end exclusive), start, pause, resume, retry. Spec includes capital, gross, policy static or funding, groups with named legs, margin, costs and signal settings.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: func(call context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+	tool := sdk.Tool{Name: name, Description: "Paper-only coordinated spot/perpetual books. Optional spec.regime supports benchmark return, volatility and breadth bounds with off_scale. market (spec, UTC start/end up to seven days), list, get, events (after Unix seconds), series, backtest (start, end exclusive), start, pause, resume, retry. Spec includes capital, gross, policy static, funding or rank (ranking settings and up to 100 one-unit perpetual groups), groups with named legs, margin, costs and signal settings.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: func(call context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 		if internal {
 			if e := requireStrategiesCaller(call); e != nil {
 				return nil, e

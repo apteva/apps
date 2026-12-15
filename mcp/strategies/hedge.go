@@ -29,14 +29,23 @@ func hedgeTemplate(args map[string]any) (map[string]any, error) {
 		}
 		return spec, nil
 	}
+	ranked := spec["policy"] == "rank"
+	limit := 16
+	if ranked {
+		limit = 100
+	}
 	var symbols []string
 	raw, err = json.Marshal(args["symbols"])
-	if err != nil || json.Unmarshal(raw, &symbols) != nil || len(symbols) < 1 || len(symbols) > 16 {
-		return nil, errors.New("choose 1–16 spot and perpetual symbols")
+	if err != nil || json.Unmarshal(raw, &symbols) != nil || len(symbols) < 1 || len(symbols) > limit {
+		return nil, errors.New("choose 1–16 matched symbols or up to 100 for rank")
 	}
 	groups := []any{}
 	for _, sym := range symbols {
 		sym = strings.ToUpper(strings.TrimSpace(sym))
+		if ranked {
+			groups = append(groups, map[string]any{"name": sym, "step": 1e-6, "legs": []any{map[string]any{"kind": "perp", "symbol": sym, "ratio": 1}}})
+			continue
+		}
 		groups = append(groups, map[string]any{"name": sym, "neutral": true, "step": 0.000001, "legs": []any{
 			map[string]any{"kind": "spot", "symbol": sym, "ratio": 1}, map[string]any{"kind": "perp", "symbol": sym, "ratio": -1},
 		}})
@@ -88,7 +97,7 @@ func (data *hedgeSeries) paths(call context.Context, c pathConfig) (*pathReport,
 		return nil, err
 	}
 	r.Unit = "days"
-	r.Warnings = append(r.Warnings, "Linked daily spot, derivatives, funding and trading costs in USDT. Resampling does not rerun fills or maintenance checks.")
+	r.Warnings = append(r.Warnings, "Linked daily positions, funding and trading costs in USDT. Resampling does not rerun fills or maintenance checks.")
 	r.Engine = sim.Hash([]string{r.Engine, s.Model})
 	r.ID = sim.Hash([]any{r.Schema, r.Hash, r.Engine, r.Config, r.Results})
 	return r, nil
@@ -171,7 +180,7 @@ func hedgeTool() sdk.Tool {
 	props["config"] = map[string]any{"type": "object"}
 	props["after"] = map[string]any{"type": "integer"}
 	props["symbols"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
-	return sdk.Tool{Name: "strategy_hedge", Description: "Paper only. Backtest (UTC start and exclusive end) or start an isolated book. Supply symbols like BTCUSDT or explicit spec.groups. Spec requires capital and gross (0–1). Policy funding or static, top, lookback_days, min_bps, band_bps, fee_bps, slippage_bps. Actions market (at most seven days), list, get, events, series, simulate (block config), retry, pause, resume.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: hedgeAction}
+	return sdk.Tool{Name: "strategy_hedge", Description: "Paper only. Optional spec.regime {days, benchmark, min_return_pct, max_return_pct, max_daily_vol_pct, min_breadth_pct, max_breadth_pct, min_markets, off_scale} filters any paper basket. Backtest (UTC start and exclusive end) or start an isolated book. Supply symbols like BTCUSDT or explicit spec.groups. Spec requires capital and gross (0–1). Policy rank uses up to 100 perpetual symbols with spec.ranking {long_count, short_count, funding_weight, momentum_weight, momentum_days, history_days, min_daily_quote, rebalance_days, volatility_days, trend_filter, exit_on_reversal, short_min_bps, delay_bars}. Negative funding weight favors low funding for longs. For matched pairs use policy funding or static, top, lookback_days, min_bps, band_bps, fee_bps, slippage_bps. Actions market (at most seven days), list, get, events, series, simulate (block config), retry, pause, resume.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: hedgeAction}
 }
 func hedgeHTTP(w http.ResponseWriter, r *http.Request) {
 	pid, e := resolveProjectFromRequest(r)

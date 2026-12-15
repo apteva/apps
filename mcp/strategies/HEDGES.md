@@ -1,5 +1,7 @@
 # Funded multi-leg strategies
 
+See [ranked portfolios and market regimes](../trading/RANKING.md) for cross-sectional selection and optional exposure filters across all paper basket policies.
+
 Choose **Hedges** to test a basket on public spot, perpetual and funding data. Use the same settings for a separate, explicitly started forward paper account. See [Trading's model, risks and group format](../trading/HEDGES.md). The regular spot and single-futures assignments are unchanged.
 
 Example for strategy_hedge

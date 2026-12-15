@@ -71,7 +71,7 @@ func hedgeDigest(v any) string {
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 func (b *hedgeBook) advance(frames []hedgeFrame, first time.Time) ([]hedgeEvent, error) {
-	window := b.Spec.Days * 6
+	window := b.Spec.window()
 	if len(frames) < window || !frames[window-1].At.Equal(first) {
 		return nil, errors.New("incomplete signal warmup")
 	}
@@ -81,12 +81,26 @@ func (b *hedgeBook) advance(frames []hedgeFrame, first time.Time) ([]hedgeEvent,
 	var events []hedgeEvent
 	for i := window - 1; i < len(frames); i++ {
 		f := frames[i]
-		var scores map[string]float64
-		if f.At.Hour() == 0 || b.Last.IsZero() {
-			scores = hedgeScores(b.Spec, frames[i-window+1:i+1])
-		}
+		var e hedgeEvent
+		var err error
+		history := frames[i-window+1 : i+1]
 		pause := b.Status == "closing"
-		e, err := b.step(f, scores, b.Mode == "history" && f.At.Equal(b.End))
+		end := b.Mode == "history" && f.At.Equal(b.End)
+		if b.Spec.Cross != nil {
+			e, err = b.crossStep(history, end, func() []crossAsset { return b.Spec.features(history) })
+		} else {
+			var scores map[string]float64
+			if f.At.Hour() == 0 || b.Last.IsZero() {
+				scores = hedgeScores(b.Spec, history[len(history)-6*b.Spec.Days:])
+			}
+			e, err = b.step(f, nil, end)
+			if err == nil && scores != nil && b.Status == "active" {
+				b.observeRegime(history, &e, nil)
+				b.Scores = scores
+				e.Scores = scores
+				b.Pending = b.plan(scores)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -115,7 +129,7 @@ func hedgeRefresh(ctx context.Context, db *sql.DB, pid string, b *hedgeBook, h h
 			end = first.Add(7 * 24 * time.Hour)
 		}
 	}
-	window := time.Duration(b.Spec.Days*6-1) * hedgeInterval
+	window := time.Duration(b.Spec.window()-1) * hedgeInterval
 	frames, err := h.load(ctx, b.Spec, first.Add(-window), end)
 	if err != nil {
 		b.Error = err.Error()
@@ -133,7 +147,18 @@ func hedgeRefresh(ctx context.Context, db *sql.DB, pid string, b *hedgeBook, h h
 	b.Retry = time.Time{}
 	events, err := b.advance(frames, first)
 	if err != nil {
-		return err
+		// Never save a partial advance. Surface feed problems in the dashboard.
+		prior, readErr := readHedge(db, pid, b.Book)
+		if readErr != nil || prior.Revision != b.Revision {
+			return err
+		}
+		prior.Error = err.Error()
+		if prior.Mode == "history" {
+			prior.Status = "failed"
+		} else {
+			prior.Retry = now.Add(5 * time.Minute)
+		}
+		return saveHedge(db, pid, prior, nil)
 	}
 	return saveHedge(db, pid, b, events)
 }

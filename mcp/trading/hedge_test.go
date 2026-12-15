@@ -16,7 +16,7 @@ func demoHedge() hedgeSpec {
 	return hedgeSpec{Capital: 10000, Gross: 1, Policy: "funding", Days: 1, Groups: []hedgeGroup{{"base", .000001, true, []hedgeLeg{{"BTCUSDT", "spot", 1, 1}, {"BTCUSDT", "perp", -1, 1}}}}}
 }
 func sampleHedge(at time.Time, price float64) hedgeFrame {
-	return hedgeFrame{at, map[string]float64{"spot:BTCUSDT": price, "perp:BTCUSDT": price}, map[string][]hedgeRate{"perp:BTCUSDT": {{at, .001, price, false}}}}
+	return hedgeFrame{nil, at, map[string]float64{"spot:BTCUSDT": price, "perp:BTCUSDT": price}, map[string][]hedgeRate{"perp:BTCUSDT": {{at, .001, price, false}}}}
 }
 func TestHedgeMatchedFundingAndMargin(t *testing.T) {
 	s := demoHedge()
