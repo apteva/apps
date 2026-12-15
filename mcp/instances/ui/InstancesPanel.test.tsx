@@ -3,7 +3,7 @@ import {Window} from "happy-dom";
 import React, {act} from "react";
 import type {Root} from "react-dom/client";
 let createRoot:typeof import("react-dom/client").createRoot;
-import {CleanupCommandDialog, CreateDialog, InstanceCard, HostOnboardingDialog, ObjectStorageSection, PublicSSHDialog, presenceText, publicSSHCommand} from "./InstancesPanel";
+import InstancesPanel, {CleanupCommandDialog, CreateDialog, InstanceCard, HostOnboardingDialog, ObjectStorageSection, PublicSSHDialog, presenceText, publicSSHCommand} from "./InstancesPanel";
 import {normalizeArchitecture} from "./catalog-state";
 
 const win = new Window({url:"http://localhost"});
@@ -342,4 +342,45 @@ test("removing a machine shows its cleanup command", async () => {
  await render(<CleanupCommandDialog name="Studio" command="sudo sh cleanup" onClose={()=>{}}/>);
  expect(container.textContent).toContain('Studio was removed');
  expect(container.textContent).toContain('sudo sh cleanup');
+});
+
+
+test("runtime storage shows live byte and package thresholds and recovers on refresh", async () => {
+  const snapshot = {
+    used_bytes: 0, max_bytes: 2147483648, package_count: 103, max_packages: 128,
+    sealed_count: 101, incomplete_count: 2, disk_available_bytes: 4294967296 as number | null, reserve_bytes: 268435456,
+  };
+  const urls: string[] = [];
+  globalThis.fetch = (async (input: any) => {
+    const url = String(input);
+    if (!url.includes("instances-artifact-store")) return response({ instances: [] });
+    urls.push(url);
+    return response(snapshot);
+  }) as unknown as typeof fetch;
+  await render(<InstancesPanel appName="instances" installId={40} projectId="demo" />);
+  const button = (label: string) => Array.from(container.querySelectorAll("button")).find(b => b.textContent?.startsWith(label))!;
+  expect(urls[0]).toContain("install_id=40");
+  expect(urls[0]).toContain("project_id=demo");
+  expect(button("Runtime storage").querySelector('[aria-label="Storage warning"]')).toBeTruthy();
+  await act(async () => button("Runtime storage").click());
+  expect(container.textContent).toContain("0 B / 2 GiB");
+  expect(container.textContent).toContain("103 / 128");
+  expect(container.textContent).toContain("Approaching limit");
+  expect(container.textContent).toContain("Incomplete uploads2");
+  snapshot.package_count = 2;
+  snapshot.used_bytes = Math.ceil(0.95 * snapshot.max_bytes);
+  snapshot.disk_available_bytes = null;
+  await act(async () => button("Refresh").click());
+  expect(container.textContent).toContain("Almost full");
+  expect(container.textContent).toContain("Disk space could not be checked");
+  snapshot.used_bytes = snapshot.max_bytes * 2;
+  snapshot.disk_available_bytes = 0;
+  await act(async () => button("Refresh").click());
+  expect(container.textContent).toContain("Limit reached");
+  expect(container.textContent).toContain("reached its reserve");
+  expect(container.querySelector('[aria-label="Package storage"]')?.getAttribute("aria-valuenow")).toBe("100");
+  snapshot.used_bytes = 0;
+  snapshot.disk_available_bytes = 4294967296;
+  await act(async () => button("Refresh").click());
+  expect(button("Runtime storage").querySelector('[aria-label="Storage warning"]')).toBeNull();
 });

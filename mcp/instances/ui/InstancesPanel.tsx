@@ -1,3 +1,4 @@
+import { RuntimeStorage, storageWarning, useRuntimeStorage } from "./RuntimeStorage";
 import {MonitoringHistory, type MonitoringStatus} from "./MonitoringHistory";
 import { normalizeArchitecture } from "./catalog-state";
 // InstancesPanel — install-settings admin view for the instances app.
@@ -334,8 +335,8 @@ function ProgressBar({
 }
 
 export default function InstancesPanel({ projectId, installId }: NativePanelProps) {
-  const [view, setView] = useState<"compute" | "object-storage" | "volumes">("compute");
-  const [objectStorageRefresh, setObjectStorageRefresh] = useState(0);
+  const [view, setView] = useState<"compute" | "object-storage" | "volumes" | "runtime">("compute");
+  const [storageRefresh, setStorageRefresh] = useState(0);
   const [instances, setInstances] = useState<Instance[] | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -357,6 +358,8 @@ export default function InstancesPanel({ projectId, installId }: NativePanelProp
     [projectId, installId],
   );
 
+  const store = useRuntimeStorage(`${API}/instances-artifact-store?${withParams()}`, storageRefresh);
+  const warning = storageWarning(store);
   const load = useCallback(async () => {
     try {
       const r = await fetch(`${API}/instances?${withParams()}`, { credentials: "same-origin" });
@@ -432,7 +435,7 @@ export default function InstancesPanel({ projectId, installId }: NativePanelProp
         <span className="hidden md:inline text-xs text-text-muted">
           Provision compute, block volumes, and object storage across bound cloud providers.
         </span>
-        <div className="flex items-center gap-1 ml-2">
+        <div className="flex flex-wrap items-center gap-1 ml-2">
           <button type="button" onClick={() => setView("compute")}
             className={`px-2 py-1 text-xs rounded ${view === "compute" ? "bg-bg-input text-text" : "text-text-muted hover:text-text"}`}>
             Compute
@@ -442,6 +445,10 @@ export default function InstancesPanel({ projectId, installId }: NativePanelProp
             Object storage
           </button>
           <button type="button" className="px-2 py-1 text-xs rounded" onClick={() => setView("volumes")}>Volumes</button>
+          <button type="button" onClick={() => setView("runtime")}
+            className={`px-2 py-1 text-xs rounded ${view === "runtime" ? "bg-bg-input text-text" : "text-text-muted hover:text-text"}`}>
+            Runtime storage{warning && <span className={`ml-1 ${warning}`} aria-label="Storage warning">●</span>}
+          </button>
         </div>
         <span className="flex-1" />
         {view === "compute" && remoteCount > 0 && (
@@ -467,7 +474,7 @@ export default function InstancesPanel({ projectId, installId }: NativePanelProp
         {view === "compute" && <button type="button" onClick={() => setOnboarding("new")} className="px-2 py-0.5 text-xs border border-accent text-accent rounded">+ Add your server</button>}
         <button
           type="button"
-          onClick={() => view !== "compute" ? setObjectStorageRefresh((value) => value + 1) : load()}
+          onClick={() => view !== "compute" ? setStorageRefresh((value) => value + 1) : load()}
           disabled={busy}
           className="px-2 py-0.5 text-xs border border-border rounded hover:bg-bg-input disabled:opacity-50"
         >Refresh</button>
@@ -476,8 +483,8 @@ export default function InstancesPanel({ projectId, installId }: NativePanelProp
       {error && <div role="alert" className="relative z-50 px-4 py-2 bg-bg text-red text-xs border-b border-border">{error}<button className="ml-3" onClick={() => setError("")}>Dismiss</button></div>}
 
       <main className="flex-1 overflow-auto p-3 space-y-2">
-        {view === "volumes" ? (<GlobalVolumes withParams={withParams} instances={instances || []} refresh={objectStorageRefresh} />) : view === "object-storage" ? (
-          <ObjectStorageSection withParams={withParams} setError={setError} refresh={objectStorageRefresh} />
+        {view === "runtime" ? <RuntimeStorage store={store} /> : view === "volumes" ? (<GlobalVolumes withParams={withParams} instances={instances || []} refresh={storageRefresh} />) : view === "object-storage" ? (
+          <ObjectStorageSection withParams={withParams} setError={setError} refresh={storageRefresh} />
         ) : instances === null ? (
           <div className="p-6 text-text-muted text-sm">Loading…</div>
         ) : instances.length === 0 ? (

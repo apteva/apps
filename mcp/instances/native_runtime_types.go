@@ -16,7 +16,7 @@ import (
 
 const nativeContract = "apteva.runtime-backend/v1"
 const nativePrefix = "/_apteva/runtime/backends/native"
-const nativeArtifactBudget int64 = 512 << 20
+const nativeMaxArtifact int64 = 512 << 20
 const nativeMaxFile int64 = 256 << 20
 
 type nativeAppCaps struct {

@@ -33,7 +33,36 @@ Protected staging endpoints:
 - `POST /artifacts/:id/seal`: verify every file and make the package immutable.
 - `DELETE /artifacts/:id`: discard staging only after its deployments are deleted.
 
-Staging has a shared 512 MiB reservation budget and at most 128 artifacts. Paths
+Each Instances installation shares a native package store across managed apps
+and machines. Upgrading to 0.22.1 preserves its packages and deployment records.
+The store accepts up to 128 packages, each up to 512 MiB. The server maintains
+its own separate cache.
+
+| Instances setting (bytes) | Default | Environment override |
+| --- | ---: | --- |
+| `native_artifact_store_max_bytes` | 2147483648 (2 GiB) | `APTEVA_NATIVE_ARTIFACT_STORE_MAX_BYTES` |
+| `native_artifact_store_reserve_bytes` | 268435456 (256 MiB) | `APTEVA_NATIVE_ARTIFACT_STORE_RESERVE_BYTES` |
+
+Use positive decimal integers. Environment variables take precedence at startup.
+The largest useful store is 64 GiB (128 × 512 MiB). Lowering the limit keeps
+existing packages usable and blocks new registrations that would exceed it.
+Registration reserves all declared file bytes, including incomplete uploads.
+Admission also checks free space on the package disk after outstanding uploads
+and the disk reserve. Each file upload rechecks room for its temporary file.
+
+Open **Instances → Runtime storage** to see registered bytes, sealed and incomplete
+packages, disk space and reserve. The panel warns at 80% and 95% of either
+limit. Authenticated `GET /api/instances-artifact-store` provides live totals.
+Backend `describe` includes the same values in `artifact_store`. Disk space is
+null when unavailable. No packages or deployments are automatically removed.
+
+Capacity errors return HTTP 507 with a JSON code of `artifact_store_full`,
+`artifact_count_limit` or `artifact_disk_space_low` and usage details.
+An unavailable disk check returns 503 (`artifact_disk_check_failed`).
+Oversized files or packages return 413 (`artifact_too_large`). Re-registering
+identical metadata is safe even when the store is full.
+
+Paths
 must be relative, regular files; traversal and reserved internal filenames are
 rejected. This dedicated streaming path does not raise the existing 16 MiB MCP
 file-transfer limit. The release digest is the executable SHA-256; each additional file has its own

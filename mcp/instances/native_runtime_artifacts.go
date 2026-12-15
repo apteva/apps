@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 func (b *nativeBackend) artifactDir(id string) string { return filepath.Join(b.root, "artifacts", id) }
@@ -42,8 +43,11 @@ func validateNativeArtifact(a nativeArtifact) (int64, error) {
 	found := false
 	seen := map[string]bool{}
 	for _, f := range a.Files {
-		if !nativeFilePath(f.Path) || seen[f.Path] || !nativeDigest(f.SHA256) || f.Size < 0 || f.Size > nativeMaxFile {
+		if !nativeFilePath(f.Path) || seen[f.Path] || !nativeDigest(f.SHA256) || f.Size < 0 {
 			return 0, errors.New("invalid artifact file metadata")
+		}
+		if f.Size > nativeMaxFile {
+			return 0, &artifactProblem{Status: http.StatusRequestEntityTooLarge, Code: "artifact_too_large", Message: "Package file exceeds 256 MiB", Required: f.Size, Limit: nativeMaxFile}
 		}
 		seen[f.Path] = true
 		size += f.Size
@@ -51,12 +55,17 @@ func validateNativeArtifact(a nativeArtifact) (int64, error) {
 			found = f.Size >= 64
 		}
 	}
-	if !found || size > nativeArtifactBudget {
-		return 0, errors.New("artifact missing executable or exceeds size limit")
+	if size > nativeMaxArtifact {
+		return 0, &artifactProblem{Status: http.StatusRequestEntityTooLarge, Code: "artifact_too_large", Message: "Package exceeds 512 MiB", Required: size, Limit: nativeMaxArtifact}
+	}
+	if !found {
+		return 0, errors.New("artifact missing executable")
 	}
 	return size, nil
 }
 func (b *nativeBackend) registerArtifact(a nativeArtifact) error {
+	b.artifactMu.Lock()
+	defer b.artifactMu.Unlock()
 	size, e := validateNativeArtifact(a)
 	if e != nil {
 		return e
@@ -78,21 +87,48 @@ func (b *nativeBackend) registerArtifact(a nativeArtifact) error {
 	if !errors.Is(e, sql.ErrNoRows) {
 		return e
 	}
-	var used, count int64
-	if e = tx.QueryRow(`SELECT COALESCE(sum(bytes),0),count(*) FROM native_artifacts`).Scan(&used, &count); e != nil {
+	store, e := b.artifactStore(tx)
+	if e != nil {
 		return e
 	}
-	if used+size > nativeArtifactBudget || count >= 128 {
-		return errors.New("artifact staging budget exhausted")
+	if size > store.MaxBytes-store.Used {
+		return store.problem("artifact_store_full", "Native package storage limit exceeded", size)
 	}
-	if e = os.MkdirAll(b.artifactDir(a.ID), 0700); e != nil {
+	if store.Count >= nativeMaxArtifacts {
+		return store.problem("artifact_count_limit", "Native package count limit reached", size)
+	}
+	var outstanding int64
+	if store.Incomplete > 0 {
+		outstanding, e = b.outstandingArtifactBytes(tx)
+		if e != nil {
+			return e
+		}
+	}
+	if e = store.checkDisk(size, outstanding); e != nil {
 		return e
 	}
 	_, e = tx.Exec(`INSERT INTO native_artifacts(id,metadata,fingerprint,bytes) VALUES(?,?,?,?)`, a.ID, nativeJSON(a), fingerprint, size)
 	if e != nil {
 		return e
 	}
-	return tx.Commit()
+	// Only undo a directory created by this request, and only if still empty.
+	dir := b.artifactDir(a.ID)
+	if e = os.MkdirAll(filepath.Dir(dir), 0700); e != nil {
+		return e
+	}
+	mkdirErr := os.Mkdir(dir, 0700)
+	if mkdirErr != nil {
+		if !errors.Is(mkdirErr, os.ErrExist) {
+			return mkdirErr
+		}
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			return errors.New("invalid package staging directory")
+		}
+	}
+	if e = tx.Commit(); e != nil && mkdirErr == nil {
+		_ = os.Remove(dir)
+	}
+	return e
 }
 func checkNativeFile(root *os.Root, f nativeArtifactFile) error {
 	file, e := root.Open(f.Path)
@@ -143,10 +179,19 @@ func (b *nativeBackend) sealArtifact(a nativeArtifact) error {
 	return e
 }
 func (b *nativeBackend) artifactHTTP(w http.ResponseWriter, r *http.Request, tail string) {
-	// Serialized against seal/PUT so no caller can alter a sealed artifact.
-	b.artifactMu.Lock()
-	defer b.artifactMu.Unlock()
-	fail := func(e error) { http.Error(w, e.Error(), http.StatusBadRequest) }
+	fail := func(e error) {
+		if errors.Is(e, syscall.ENOSPC) {
+			e = &artifactProblem{Status: http.StatusInsufficientStorage, Code: "artifact_disk_space_low", Message: "Disk filled during package staging"}
+		}
+		var problem *artifactProblem
+		if errors.As(e, &problem) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(problem.Status)
+			writeNative(w, problem)
+			return
+		}
+		http.Error(w, e.Error(), http.StatusBadRequest)
+	}
 	if tail == "" {
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST required", 405)
@@ -164,6 +209,9 @@ func (b *nativeBackend) artifactHTTP(w http.ResponseWriter, r *http.Request, tai
 		writeNative(w, a)
 		return
 	}
+	// Serialize mutations against registration and sealing.
+	b.artifactMu.Lock()
+	defer b.artifactMu.Unlock()
 	parts := strings.SplitN(tail, "/", 2)
 	if len(parts) == 1 && r.Method == http.MethodDelete {
 		id := parts[0]
@@ -215,7 +263,10 @@ func (b *nativeBackend) artifactHTTP(w http.ResponseWriter, r *http.Request, tai
 		return
 	}
 	var sealed int
-	b.db.QueryRow(`SELECT sealed FROM native_artifacts WHERE id=?`, a.ID).Scan(&sealed)
+	if e = b.db.QueryRow(`SELECT sealed FROM native_artifacts WHERE id=?`, a.ID).Scan(&sealed); e != nil {
+		fail(e)
+		return
+	}
 	if sealed != 0 {
 		http.Error(w, "sealed artifact is immutable", 409)
 		return
@@ -230,6 +281,16 @@ func (b *nativeBackend) artifactHTTP(w http.ResponseWriter, r *http.Request, tai
 	}
 	if f == nil {
 		fail(errors.New("undeclared artifact file"))
+		return
+	}
+	// Even a retry needs room for a complete temporary file before rename.
+	store, e := b.artifactStore(b.db)
+	if e != nil {
+		fail(e)
+		return
+	}
+	if e = store.checkDisk(f.Size, 0); e != nil {
+		fail(e)
 		return
 	}
 	root, e := os.OpenRoot(b.artifactDir(a.ID))
@@ -253,6 +314,10 @@ func (b *nativeBackend) artifactHTTP(w http.ResponseWriter, r *http.Request, tai
 	n, e := io.Copy(io.MultiWriter(file, h), http.MaxBytesReader(w, r.Body, f.Size+1))
 	syncErr := file.Sync()
 	closeErr := file.Close()
+	if errors.Is(e, syscall.ENOSPC) || errors.Is(syncErr, syscall.ENOSPC) || errors.Is(closeErr, syscall.ENOSPC) {
+		fail(store.problem("artifact_disk_space_low", "Disk filled during package upload", f.Size))
+		return
+	}
 	if e != nil || syncErr != nil || closeErr != nil || n != f.Size || hex.EncodeToString(h.Sum(nil)) != f.SHA256 {
 		fail(errors.New("artifact file checksum or size mismatch"))
 		return

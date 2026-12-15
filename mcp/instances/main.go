@@ -42,7 +42,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: instances
 display_name: Instances
-version: 0.22.0
+version: 0.22.1
 description: |
   Compute-host inventory for Apteva. Manages local machine + VPS
   instances through a generic provider binding. Compatible provider
@@ -84,6 +84,16 @@ requires:
         physical hardware and installs Linux after delivery; macOS hosts have a
         mandatory 24-hour minimum allocation before Destroy is enabled.
 config_schema:
+  - name: native_artifact_store_max_bytes
+    label: Native package storage limit (bytes)
+    type: text
+    default: "2147483648"
+    description: "Shared by all native deployments. Default 2 GiB, maximum 64 GiB. Lowering this limit preserves existing packages. Applies after restart."
+  - name: native_artifact_store_reserve_bytes
+    label: Free disk space to keep for other uses (bytes)
+    type: text
+    default: "268435456"
+    description: "Space to leave free on the Instances package disk. Default 256 MiB. Applies after restart."
   - name: native_snapshot_max_archive_bytes
     label: Native snapshot archive limit (bytes)
     type: text
@@ -361,7 +371,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: instances/v0.22.0
+    ref: instances/v0.22.1
     entry: mcp/instances
   port: 8080
   health_check: /health
@@ -471,6 +481,7 @@ func main() { sdk.Run(&App{}) }
 func (a *App) HTTPRoutes() []sdk.Route {
 	return []sdk.Route{
 		{Pattern: nativePrefix + "/", Handler: a.handleNativeRuntime},
+		{Pattern: artifactStorePath, Handler: a.handleArtifactStore},
 		{Pattern: proxyPrefix + "/", Handler: a.handleProxyAdapter},
 		{Pattern: "/api/instances-register", Handler: a.httpRegister},
 		{Pattern: "/api/instances-summary", Handler: a.handleWidgetSummary},

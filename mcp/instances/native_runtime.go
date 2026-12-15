@@ -54,6 +54,9 @@ type nativeBackend struct {
 	stateEpoch      string
 	stateMetadata   map[string]nativeMetadataCache
 	stateDiskFree   func(string) (int64, error)
+
+	artifactLimits   nativeArtifactLimits
+	artifactDiskFree func(string) (int64, error)
 }
 
 var nativeManagersMu sync.Mutex
@@ -77,9 +80,14 @@ func nativeFor(ctx *sdk.AppCtx) (*nativeBackend, error) {
 	if e != nil {
 		return nil, e
 	}
+	artifactLimits, e := loadNativeArtifactLimits(ctx.Config())
+	if e != nil {
+		return nil, e
+	}
 	life, cancel := context.WithCancel(context.Background())
 	b := &nativeBackend{appCtx: ctx, db: ctx.AppDB(), root: root, installID: id, projectID: os.Getenv("APTEVA_PROJECT_ID"), transport: nativeSSH{inspections: newNativeInspectionPool(life)}, tunnels: newTunnelRegistry(dialInstanceLoopback), ctx: life, cancel: cancel, locks: map[string]*sync.Mutex{}, jobs: map[string]context.CancelFunc{}}
 	b.stateLimits, b.stateTimeout = limits, timeout
+	b.artifactLimits = artifactLimits
 	b.stateEpoch = nativeHash(strconv.FormatInt(time.Now().UnixNano(), 10))
 	nativeManagers[ctx.AppDB()] = b
 	return b, nil
@@ -753,7 +761,11 @@ func (a *App) handleNativeRuntime(w http.ResponseWriter, r *http.Request) {
 func (b *nativeBackend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	tail := strings.TrimPrefix(r.URL.Path, nativePrefix+"/")
 	if tail == "describe" && r.Method == http.MethodGet {
-		writeNative(w, nativeCapabilitiesFor(b.snapshotLimits(), b.snapshotTimeout()))
+		caps := nativeCapabilitiesFor(b.snapshotLimits(), b.snapshotTimeout()).(map[string]any)
+		if store, err := b.artifactStore(b.db); err == nil {
+			caps["artifact_store"] = store
+		}
+		writeNative(w, caps)
 		return
 	}
 	if tail == "targets" {
