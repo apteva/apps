@@ -30,20 +30,21 @@ type hedgeGroup struct {
 	Legs    []hedgeLeg `json:"legs"`
 }
 type hedgeSpec struct {
-	Regime      *regimeConfig `json:"regime,omitempty"`
-	Cross       *crossConfig  `json:"ranking,omitempty"`
-	Capital     float64       `json:"capital"`
-	Gross       float64       `json:"gross"`
-	Groups      []hedgeGroup  `json:"groups"`
-	Policy      string        `json:"policy"`
-	Top         int           `json:"top"`
-	Days        int           `json:"lookback_days"`
-	MinBps      float64       `json:"min_bps"`
-	Band        float64       `json:"band_bps"`
-	Initial     float64       `json:"initial_margin"`
-	Maintenance float64       `json:"maintenance_margin"`
-	Fee         float64       `json:"fee_bps"`
-	Slip        float64       `json:"slippage_bps"`
+	Allocation  *allocationConfig `json:"allocation,omitempty"`
+	Regime      *regimeConfig     `json:"regime,omitempty"`
+	Cross       *crossConfig      `json:"ranking,omitempty"`
+	Capital     float64           `json:"capital"`
+	Gross       float64           `json:"gross"`
+	Groups      []hedgeGroup      `json:"groups"`
+	Policy      string            `json:"policy"`
+	Top         int               `json:"top"`
+	Days        int               `json:"lookback_days"`
+	MinBps      float64           `json:"min_bps"`
+	Band        float64           `json:"band_bps"`
+	Initial     float64           `json:"initial_margin"`
+	Maintenance float64           `json:"maintenance_margin"`
+	Fee         float64           `json:"fee_bps"`
+	Slip        float64           `json:"slippage_bps"`
 }
 
 var hedgeName = regexp.MustCompile("^[A-Za-z0-9_.-]{1,60}$")
@@ -63,6 +64,9 @@ func (s *hedgeSpec) validate() error {
 		s.Maintenance = .08
 	}
 	if err := s.checkRegime(); err != nil {
+		return err
+	}
+	if err := s.checkAllocation(); err != nil {
 		return err
 	}
 	if err := s.checkCross(); err != nil {
@@ -127,62 +131,65 @@ type hedgeFill struct {
 	Cost       float64 `json:"cost"`
 }
 type hedgeEvent struct {
-	Regime   *regimeState       `json:"regime,omitempty"`
-	Ranks    map[string]float64 `json:"rank_scores,omitempty"`
-	Penalty  float64            `json:"stale_penalty,omitempty"`
-	Frame    hedgeFrame         `json:"frame"`
-	Equity   float64            `json:"equity"`
-	Funding  float64            `json:"funding"`
-	Payments map[string]float64 `json:"payments,omitempty"`
-	Margin   float64            `json:"margin"`
-	Cash     float64            `json:"free_cash"`
-	Fills    []hedgeFill        `json:"fills,omitempty"`
-	Reason   string             `json:"reason,omitempty"`
-	Scores   map[string]float64 `json:"score_bps,omitempty"`
+	Decision *allocationDecision `json:"allocation_decision,omitempty"`
+	Regime   *regimeState        `json:"regime,omitempty"`
+	Ranks    map[string]float64  `json:"rank_scores,omitempty"`
+	Penalty  float64             `json:"stale_penalty,omitempty"`
+	Frame    hedgeFrame          `json:"frame"`
+	Equity   float64             `json:"equity"`
+	Funding  float64             `json:"funding"`
+	Payments map[string]float64  `json:"payments,omitempty"`
+	Margin   float64             `json:"margin"`
+	Cash     float64             `json:"free_cash"`
+	Fills    []hedgeFill         `json:"fills,omitempty"`
+	Reason   string              `json:"reason,omitempty"`
+	Scores   map[string]float64  `json:"score_bps,omitempty"`
 }
 type hedgeBook struct {
-	Regime      *regimeState       `json:"regime,omitempty"`
-	Ranks       map[string]float64 `json:"rank_scores,omitempty"`
-	Weights     map[string]float64 `json:"weights"`
-	Due         time.Time          `json:"due"`
-	Penalty     float64            `json:"stale_penalty,omitempty"`
-	Forced      int                `json:"stale_exits,omitempty"`
-	Trades      int                `json:"closed_trades,omitempty"`
-	Source      string             `json:"source"`
-	CloseAfter  time.Time          `json:"close_after"`
-	Model       string             `json:"model"`
-	Book        string             `json:"book"`
-	Spec        hedgeSpec          `json:"spec"`
-	Status      string             `json:"status"`
-	Start       time.Time          `json:"start"`
-	End         time.Time          `json:"end,omitempty"`
-	Mode        string             `json:"mode"`
-	Last        time.Time          `json:"last"`
-	Revision    int64              `json:"revision"`
-	Hash        string             `json:"sha256"`
-	Error       string             `json:"feed_error,omitempty"`
-	Retry       time.Time          `json:"retry_after"`
-	Equity      float64            `json:"equity"`
-	PricePnL    float64            `json:"price_pnl"`
-	Funding     float64            `json:"funding"`
-	Payments    int                `json:"payment_count"`
-	Proxy       int                `json:"proxy_marks"`
-	Fees        float64            `json:"fees"`
-	Slippage    float64            `json:"slippage"`
-	Peak        float64            `json:"peak"`
-	DD          float64            `json:"max_drawdown_pct"`
-	Margin      float64            `json:"margin"`
-	Maintenance float64            `json:"maintenance"`
-	Free        float64            `json:"free_cash"`
-	Exposure    float64            `json:"gross_notional"`
-	Delta       map[string]float64 `json:"base_imbalance"`
-	Qty         map[string]float64 `json:"positions"`
-	Marks       map[string]float64 `json:"marks"`
-	Pending     map[string]float64 `json:"pending"`
-	Fills       int                `json:"fills"`
-	Rebalances  int                `json:"rebalances"`
-	Rejections  int                `json:"rejections"`
-	Scores      map[string]float64 `json:"score_bps"`
+	Tracks      []sleeveTrack       `json:"sleeve_history,omitempty"`
+	Decision    *allocationDecision `json:"allocation_decision,omitempty"`
+	Regime      *regimeState        `json:"regime,omitempty"`
+	Ranks       map[string]float64  `json:"rank_scores,omitempty"`
+	Weights     map[string]float64  `json:"weights"`
+	Due         time.Time           `json:"due"`
+	Penalty     float64             `json:"stale_penalty,omitempty"`
+	Forced      int                 `json:"stale_exits,omitempty"`
+	Trades      int                 `json:"closed_trades,omitempty"`
+	Source      string              `json:"source"`
+	CloseAfter  time.Time           `json:"close_after"`
+	Model       string              `json:"model"`
+	Book        string              `json:"book"`
+	Spec        hedgeSpec           `json:"spec"`
+	Status      string              `json:"status"`
+	Start       time.Time           `json:"start"`
+	End         time.Time           `json:"end,omitempty"`
+	Mode        string              `json:"mode"`
+	Last        time.Time           `json:"last"`
+	Revision    int64               `json:"revision"`
+	Hash        string              `json:"sha256"`
+	Error       string              `json:"feed_error,omitempty"`
+	Retry       time.Time           `json:"retry_after"`
+	Equity      float64             `json:"equity"`
+	PricePnL    float64             `json:"price_pnl"`
+	Funding     float64             `json:"funding"`
+	Payments    int                 `json:"payment_count"`
+	Proxy       int                 `json:"proxy_marks"`
+	Fees        float64             `json:"fees"`
+	Slippage    float64             `json:"slippage"`
+	Peak        float64             `json:"peak"`
+	DD          float64             `json:"max_drawdown_pct"`
+	Margin      float64             `json:"margin"`
+	Maintenance float64             `json:"maintenance"`
+	Free        float64             `json:"free_cash"`
+	Exposure    float64             `json:"gross_notional"`
+	Delta       map[string]float64  `json:"base_imbalance"`
+	Qty         map[string]float64  `json:"positions"`
+	Marks       map[string]float64  `json:"marks"`
+	Pending     map[string]float64  `json:"pending"`
+	Fills       int                 `json:"fills"`
+	Rebalances  int                 `json:"rebalances"`
+	Rejections  int                 `json:"rejections"`
+	Scores      map[string]float64  `json:"score_bps"`
 }
 
 func newHedge(id string, s hedgeSpec, start time.Time) *hedgeBook {

@@ -68,3 +68,15 @@ func TestRankTemplate(t *testing.T) {
 		t.Fatal("matched basket limit bypassed")
 	}
 }
+
+func TestAllocationTemplate(t *testing.T) {
+	a := map[string]any{"method": "inverse_vol", "risk_days": float64(30), "min_strategy_return_pct": float64(0), "sleeves": []any{
+		map[string]any{"name": "first", "momentum_weight": float64(1)},
+		map[string]any{"name": "second", "momentum_weight": float64(-1)},
+	}}
+	args := map[string]any{"symbols": []string{"BTCUSDT", "ETHUSDT"}, "spec": map[string]any{"policy": "rank", "allocation": a}}
+	spec, err := hedgeTemplate(args)
+	if err != nil || !reflect.DeepEqual(spec["allocation"], a) || len(spec["groups"].([]any)) != 2 {
+		t.Fatal(err, spec)
+	}
+}

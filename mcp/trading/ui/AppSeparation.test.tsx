@@ -56,7 +56,7 @@ for(const [name,Component] of [["Trading",Trading],["Strategies",Strategies]] as
  })
 }
 
-test("Strategies submits independent ranked perpetuals to the paper history endpoint",async()=>{
+for (const mode of ["rank","mix"]) test("Strategies submits paper portfolios with "+mode,async()=>{
  const writes:{url:string,body:any}[]=[];
  const previous=globalThis.FormData;
  Object.assign(globalThis,{FormData:window.FormData});
@@ -70,11 +70,12 @@ test("Strategies submits independent ranked perpetuals to the paper history endp
   const tab=Array.from(node.querySelectorAll("nav button")).find(b=>b.textContent==="hedges") as HTMLButtonElement;
   await act(async()=>{tab.click();await new Promise(resolve=>setTimeout(resolve,10))});
   const select=node.querySelector('select[name="policy"]') as HTMLSelectElement;
-  await act(async()=>{select.value="rank";select.dispatchEvent(new window.Event("change",{bubbles:true}) as any)});
+  await act(async()=>{select.value=mode;select.dispatchEvent(new window.Event("change",{bubbles:true}) as any)});
   const input=(key:string)=>node.querySelector('input[name="'+key+'"]') as HTMLInputElement;
   input("book").value="daily";
   input("symbols").value=Array.from({length:93},(_,i)=>"ASSET"+i+"USDT").join(", ");
-  input("momentum_weight").value="0.5";
+  if(mode==="rank") input("momentum_weight").value="0.5";
+  else input("minStrategyReturn").value="0";
   await act(async()=>input("filtered").click());
   input("min_return_pct").value="-10";
   input("offScale").value="0";
@@ -83,8 +84,19 @@ test("Strategies submits independent ranked perpetuals to the paper history endp
   expect(writes[0].url).toContain("/hedge-books");
   expect(writes[0].body.action).toBe("backtest");
   expect(writes[0].body.symbols.length).toBe(93);
-  expect(writes[0].body.spec.ranking.momentum_weight).toBe(.5);
-  expect(writes[0].body.spec.ranking.funding_weight).toBe(-1);
+  const spec=writes[0].body.spec;
+  expect(spec.policy).toBe("rank");
+  if(mode==="rank"){
+    expect(spec.ranking.momentum_weight).toBe(.5);
+    expect(spec.ranking.funding_weight).toBe(-1);
+  }else{
+    expect(spec.allocation.method).toBe("inverse_vol");
+    expect(spec.allocation.min_strategy_return_pct).toBe(0);
+    expect(spec.allocation.sleeves.map((x:any)=>x.direction)).toEqual(["any","trend","reversal"]);
+    expect(spec.allocation.sleeves[2].momentum_weight).toBe(-1);
+    expect(spec.ranking.funding_weight).toBeUndefined();
+    expect(spec.band_bps).toBeUndefined();
+  }
   expect(writes[0].body.spec.top).toBeUndefined();
   expect(writes[0].body.spec.regime).toEqual({days:14,benchmark:"BTCUSDT",min_return_pct:-10,off_scale:0});
  }finally{globalThis.FormData=previous}
@@ -106,7 +118,11 @@ for(const [name,Component] of [["Trading",Trading],["Strategies",Strategies]] as
   await act(async()=>{tab.click();await new Promise(resolve=>setTimeout(resolve,10))});
   expect(node.textContent).toContain("Closed trades / year");
   expect(node.textContent).toContain("Annualized return");
-  expect(node.textContent).toContain("Score ");
+  if(data.state.allocation_decision){
+   expect(node.textContent).toContain("Strategy allocation");
+   expect(node.textContent).toContain("Reversion");
+   expect(node.textContent).toContain("target after netting");
+  }else expect(node.textContent).toContain("Score ");
   if(data.state.regime) expect(node.textContent).toContain(data.state.regime.reason);
   if(data.report){
    expect(node.textContent).toContain((100*data.report.results.gain_50).toFixed(2)+"%");

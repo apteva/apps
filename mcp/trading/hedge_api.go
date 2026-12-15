@@ -120,6 +120,9 @@ func hedgeAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 		}
 		b.Start = time.Now().UTC().Truncate(hedgeInterval).Add(hedgeInterval)
 		b.Last = time.Time{}
+		b.Tracks = nil
+		b.Decision = nil
+		b.Regime = nil
 		b.Status = "active"
 		b.CloseAfter = time.Time{}
 		b.Retry = time.Time{}
@@ -141,7 +144,7 @@ func hedgeTool(internal bool) sdk.Tool {
 	if internal {
 		name = "hedge_sync"
 	}
-	tool := sdk.Tool{Name: name, Description: "Paper-only coordinated spot/perpetual books. Optional spec.regime supports benchmark return, volatility and breadth bounds with off_scale. market (spec, UTC start/end up to seven days), list, get, events (after Unix seconds), series, backtest (start, end exclusive), start, pause, resume, retry. Spec includes capital, gross, policy static, funding or rank (ranking settings and up to 100 one-unit perpetual groups), groups with named legs, margin, costs and signal settings.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: func(call context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+	tool := sdk.Tool{Name: name, Description: "Paper-only coordinated spot/perpetual books. Rank portfolios accept spec.allocation {method: fixed or inverse_vol, risk_days, max_weight, target_vol_pct, min_strategy_return_pct, sleeves: [{name, budget, funding_weight, momentum_weight, momentum_days, direction: any, trend or reversal}]}. Put shared sizing and timing in ranking and signals only in sleeves. Optional spec.regime supports benchmark return, volatility and breadth bounds with off_scale. market (spec, UTC start/end up to seven days), list, get, events (after Unix seconds), series, backtest (start, end exclusive), start, pause, resume, retry. Spec includes capital, gross, policy static, funding or rank (ranking settings and up to 100 one-unit perpetual groups), groups with named legs, margin, costs and signal settings.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: func(call context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 		if internal {
 			if e := requireStrategiesCaller(call); e != nil {
 				return nil, e

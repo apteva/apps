@@ -3,6 +3,20 @@ import { RiskReport, type API, type Report } from "./PathReport";
 
 type Summary = { book: string; mode: string; status: string; equity: number };
 type State = Summary & {
+  allocation_decision?: {
+    at: string;
+    observations: number;
+    annual_vol_pct: number;
+    risk_scale: number;
+    target_gross: number;
+    shares: {
+      name: string;
+      weight: number;
+      annual_vol_pct: number;
+      return_pct: number;
+      excluded?: boolean;
+    }[];
+  };
   regime?: {
     at: string;
     reason: string;
@@ -18,6 +32,7 @@ type State = Summary & {
   rank_scores?: Record<string, number>;
   spec: {
     policy?: string;
+    allocation?: { method: string; risk_days: number };
     capital: number;
     groups: {
       name: string;
@@ -89,6 +104,179 @@ const ranking: typeof fields = [
   ["short_min_bps", "Min short funding · bp, 0 off", 0],
   ["delay_bars", "Fill delay · 4h bars", 1],
 ];
+const sharedRanking: typeof fields = ranking
+  .filter(
+    ([k]) =>
+      ![
+        "funding_weight",
+        "momentum_weight",
+        "momentum_days",
+        "short_min_bps",
+      ].includes(k),
+  )
+  .map(([k, label, v]) => [
+    k,
+    label,
+    k === "rebalance_days" ? 3 : k === "volatility_days" ? 14 : v,
+  ]);
+const riskFields: typeof fields = [
+  ["risk_days", "Risk window · days", 30],
+  ["max_weight", "Max strategy fraction", 0.5],
+  ["target_vol_pct", "Annual risk target % · 0 off", 20],
+];
+const portfolioFields = rankFields.filter(([k]) => k !== "band_bps");
+const initialSleeves = [
+  { name: "Carry", funding: -1, momentum: 0.5, days: 14, direction: "any" },
+  { name: "Trend", funding: 0, momentum: 1, days: 28, direction: "trend" },
+  {
+    name: "Reversion",
+    funding: 0,
+    momentum: -1,
+    days: 3,
+    direction: "reversal",
+  },
+];
+function PortfolioInputs() {
+  const [count, setCount] = useState(3);
+  return (
+    <fieldset className="space-y-3 border border-border rounded p-3">
+      <legend>Strategy allocation</legend>
+      <p>
+        Each strategy ranks the same eligible markets. Opposing targets cancel
+        before fees and fills. Budgets set relative weights until the risk
+        window is full.
+      </p>
+      <div className="grid gap-3 md:grid-cols-2">
+        <label>
+          Weighting
+          <select className={field} name="method">
+            <option value="inverse_vol">Inverse volatility</option>
+            <option value="fixed">Fixed budgets</option>
+          </select>
+        </label>
+        <label>
+          Strategies
+          <select
+            className={field}
+            name="count"
+            value={count}
+            onChange={(e) => setCount(Number(e.target.value))}
+          >
+            {[2, 3, 4, 5, 6, 7, 8].map((n) => (
+              <option key={n}>{n}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <Numbers rows={riskFields} />
+      <label className="block">
+        Minimum strategy return over risk window (%)
+        <input
+          type="number"
+          step="any"
+          min={-100}
+          name="minStrategyReturn"
+          placeholder="Off"
+          className={field}
+        />
+      </label>
+      <p>
+        Below this threshold a strategy receives zero weight until it recovers.
+        Budget above the remaining caps stays in cash.
+      </p>
+      {Array.from({ length: count }, (_, i) => {
+        const a = initialSleeves[i] ?? {
+          name: "Signal" + (i + 1),
+          funding: 0,
+          momentum: 1,
+          days: 7,
+          direction: "any",
+        };
+        return (
+          <fieldset
+            key={i}
+            className="grid grid-cols-2 md:grid-cols-3 gap-3 border-t border-border pt-3"
+          >
+            <legend>Strategy {i + 1}</legend>
+            <label>
+              Name
+              <input
+                name={"name" + i}
+                required
+                maxLength={60}
+                defaultValue={a.name}
+                className={field}
+              />
+            </label>
+            <label>
+              Relative budget
+              <input
+                name={"budget" + i}
+                type="number"
+                step="any"
+                min={0.000001}
+                defaultValue={1}
+                required
+                className={field}
+              />
+            </label>
+            <label>
+              Price direction
+              <select
+                name={"direction" + i}
+                className={field}
+                defaultValue={a.direction}
+              >
+                <option value="any">Either</option>
+                <option value="trend">Follow trend</option>
+                <option value="reversal">Against trend</option>
+              </select>
+            </label>
+            <label>
+              Funding weight
+              <input
+                type="number"
+                step="any"
+                required
+                className={field}
+                name={"funding" + i}
+                defaultValue={a.funding}
+              />
+            </label>
+            <label>
+              Momentum weight
+              <input
+                type="number"
+                step="any"
+                required
+                className={field}
+                name={"momentum" + i}
+                defaultValue={a.momentum}
+              />
+            </label>
+            <label>
+              Momentum days
+              <input
+                type="number"
+                min={1}
+                max={90}
+                required
+                className={field}
+                name={"days" + i}
+                defaultValue={a.days}
+              />
+            </label>
+          </fieldset>
+        );
+      })}
+      <p>
+        Risk estimates use completed daily returns of separate paper strategies.
+        The annual risk target can reduce exposure. It cannot guarantee a
+        volatility limit.
+      </p>
+    </fieldset>
+  );
+}
 const regimeBounds = [
   ["min_return_pct", "Min benchmark return %"],
   ["max_return_pct", "Max benchmark return %"],
@@ -141,6 +329,7 @@ export function HedgeBooks({
   const [version, refresh] = useState(0);
   const [forward, setForward] = useState(false);
   const [filtered, setFiltered] = useState(false);
+  const [mix, setMix] = useState(false);
   const [ranked, setRanked] = useState(false);
   const [custom, setCustom] = useState(false);
   const b = detail?.state;
@@ -231,8 +420,11 @@ export function HedgeBooks({
               e.preventDefault();
               const d = new FormData(e.currentTarget);
               const spec: Record<string, unknown> = {
-                ...numbers(d, ranked ? rankFields : fields),
-                policy: d.get("policy"),
+                ...numbers(
+                  d,
+                  mix ? portfolioFields : ranked ? rankFields : fields,
+                ),
+                policy: mix ? "rank" : d.get("policy"),
               };
               const args: Record<string, unknown> = {
                 book: String(d.get("book")).trim(),
@@ -268,7 +460,31 @@ export function HedgeBooks({
                 }
                 spec.regime = filter;
               }
-              if (ranked)
+              if (mix) {
+                spec.ranking = numbers(d, sharedRanking);
+                spec.allocation = {
+                  method: d.get("method"),
+                  ...numbers(d, riskFields),
+                  ...(d.get("minStrategyReturn") !== ""
+                    ? {
+                        min_strategy_return_pct: Number(
+                          d.get("minStrategyReturn"),
+                        ),
+                      }
+                    : {}),
+                  sleeves: Array.from(
+                    { length: Number(d.get("count")) },
+                    (_, i) => ({
+                      name: String(d.get("name" + i)).trim(),
+                      budget: Number(d.get("budget" + i)),
+                      funding_weight: Number(d.get("funding" + i)),
+                      momentum_weight: Number(d.get("momentum" + i)),
+                      momentum_days: Number(d.get("days" + i)),
+                      direction: d.get("direction" + i),
+                    }),
+                  ),
+                };
+              } else if (ranked)
                 spec.ranking = {
                   ...numbers(d, ranking),
                   trend_filter: d.has("trend_filter"),
@@ -315,11 +531,15 @@ export function HedgeBooks({
                 <select
                   className={field}
                   name="policy"
-                  onChange={(e) => setRanked(e.target.value === "rank")}
+                  onChange={(e) => {
+                    setMix(e.target.value === "mix");
+                    setRanked(["rank", "mix"].includes(e.target.value));
+                  }}
                 >
                   <option value="funding">Rank trailing funding</option>
                   <option value="static">Hold fixed basket</option>
                   <option value="rank">Cross-sectional perpetuals</option>
+                  <option value="mix">Multi-strategy perpetuals</option>
                 </select>
               </label>
             </div>
@@ -401,7 +621,10 @@ export function HedgeBooks({
                 />
               </label>
             )}
-            <Numbers key={String(ranked)} rows={ranked ? rankFields : fields} />
+            <Numbers
+              key={mix ? "mix" : String(ranked)}
+              rows={mix ? portfolioFields : ranked ? rankFields : fields}
+            />
             {ranked && (
               <>
                 <p>
@@ -410,15 +633,24 @@ export function HedgeBooks({
                   momentum weight to favor recent winners. Different markets can
                   move independently.
                 </p>
-                <Numbers rows={ranking} />
-                <label className="flex gap-2">
-                  <input name="trend_filter" type="checkbox" />
-                  Require price trend to agree on rebalance days
-                </label>
-                <label className="flex gap-2">
-                  <input name="exit_on_reversal" type="checkbox" />
-                  Exit against-trend positions between rebalances
-                </label>
+                <Numbers
+                  key={String(mix)}
+                  rows={mix ? sharedRanking : ranking}
+                />
+                {mix ? (
+                  <PortfolioInputs />
+                ) : (
+                  <>
+                    <label className="flex gap-2">
+                      <input name="trend_filter" type="checkbox" />
+                      Require price trend to agree on rebalance days
+                    </label>
+                    <label className="flex gap-2">
+                      <input name="exit_on_reversal" type="checkbox" />
+                      Exit against-trend positions between rebalances
+                    </label>
+                  </>
+                )}
                 <p>
                   If historical prices stop, the book closes the position at the
                   last mark and charges a 10% penalty. Forward books wait for
@@ -638,6 +870,55 @@ export function HedgeBooks({
                   </div>
                 ))}
               </div>
+              {b.allocation_decision && (
+                <section className="border border-border rounded p-3 space-y-2">
+                  <h3 className="font-semibold">
+                    Strategy allocation ·{" "}
+                    {b.spec.allocation?.method === "inverse_vol"
+                      ? "Inverse volatility"
+                      : "Fixed budgets"}
+                  </h3>
+                  <p>
+                    {b.allocation_decision.at.slice(0, 10)} UTC ·{" "}
+                    {b.allocation_decision.observations} /{" "}
+                    {b.spec.allocation?.risk_days} risk days ·{" "}
+                    {amount(100 * b.allocation_decision.target_gross)}% gross
+                    target after netting and filters
+                  </p>
+                  <table className="w-full text-left tabular-nums">
+                    <thead>
+                      <tr>
+                        <th>Strategy</th>
+                        <th>Weight</th>
+                        <th>Window return</th>
+                        <th>Annual volatility</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {b.allocation_decision.shares.map((x) => (
+                        <tr key={x.name}>
+                          <td className="break-all">
+                            {x.name}
+                            {x.excluded ? " · paused" : ""}
+                          </td>
+                          <td>{amount(100 * x.weight)}%</td>
+                          <td>{amount(x.return_pct)}%</td>
+                          <td>
+                            {b.allocation_decision!.observations < 2
+                              ? "—"
+                              : amount(x.annual_vol_pct) + "%"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <p>
+                    Estimated mix volatility{" "}
+                    {amount(b.allocation_decision.annual_vol_pct)}% · risk
+                    multiplier {amount(b.allocation_decision.risk_scale)}×
+                  </p>
+                </section>
+              )}
               {b.regime && (
                 <section className="border border-border rounded p-3 space-y-1">
                   <h3 className="font-semibold">
@@ -672,13 +953,15 @@ export function HedgeBooks({
                 {b.spec.groups.map((g) => (
                   <div key={g.name} className="border-t border-border pt-2">
                     <strong>{g.name}</strong> ·{" "}
-                    {b.spec.policy === "rank"
-                      ? b.rank_scores?.[g.name] == null
-                        ? "Ineligible"
-                        : "Score " + amount(b.rank_scores[g.name])
-                      : "Trailing funding " +
-                        amount(b.score_bps?.[g.name] ?? 0) +
-                        " bp"}{" "}
+                    {b.spec.allocation
+                      ? "Combined target"
+                      : b.spec.policy === "rank"
+                        ? b.rank_scores?.[g.name] == null
+                          ? "Ineligible"
+                          : "Score " + amount(b.rank_scores[g.name])
+                        : "Trailing funding " +
+                          amount(b.score_bps?.[g.name] ?? 0) +
+                          " bp"}{" "}
                     {b.base_imbalance?.[g.name] != null &&
                       " · Net base " + b.base_imbalance[g.name].toPrecision(4)}
                     {g.legs.map((l) => {

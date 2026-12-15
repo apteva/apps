@@ -1,3 +1,7 @@
+# Strategies v0.9.0
+
+Combine up to eight ranking strategies with fixed budgets or dynamic inverse-volatility weights, then run Monte Carlo on the combined paper account. Requires Trading 0.25.0 or later. [Allocation guide](../trading/ALLOCATION.md)
+
 # Strategies v0.8.0
 
 Build ranked long and short portfolios, choose market regime filters and simulate daily net returns. Requires Trading 0.24.0 or later. [Paper portfolio guide](../trading/RANKING.md)

@@ -10,6 +10,7 @@ import (
 // Independent linear perpetuals. Higher scores are long candidates.
 // The weights mix centered cross-sectional percentiles, not raw returns.
 type crossConfig struct {
+	Reversal   bool    `json:"reversal_filter,omitempty"`
 	Long       int     `json:"long_count"`
 	Short      int     `json:"short_count"`
 	Funding    float64 `json:"funding_weight"`
@@ -56,7 +57,7 @@ func (s hedgeSpec) checkCross() error {
 		c.Delay = 1
 	}
 	n := len(s.Groups)
-	if n > 100 || c.Long < 0 || c.Short < 0 || c.Long > n || c.Short > n || c.Long+c.Short < 1 || c.Long+c.Short > n || c.History < 1 || c.History > 120 || c.SignalDays < 1 || c.SignalDays > 90 || c.VolDays < 0 || c.VolDays == 1 || c.VolDays > 90 || c.Every < 1 || c.Every > 90 || c.Volume < 0 || c.Volume > 1e14 || c.Delay < 1 || c.Delay > 5 || math.Abs(c.Threshold) > 10000 || math.Abs(c.Funding)+math.Abs(c.Momentum) > 100 || c.Funding == 0 && c.Momentum == 0 || s.Top != n || s.MinBps != 0 {
+	if n > 100 || c.Long < 0 || c.Short < 0 || c.Long > n || c.Short > n || c.Long+c.Short < 1 || c.Long+c.Short > n || c.History < 1 || c.History > 120 || c.SignalDays < 1 || c.SignalDays > 90 || c.VolDays < 0 || c.VolDays == 1 || c.VolDays > 90 || c.Every < 1 || c.Every > 90 || c.Volume < 0 || c.Volume > 1e14 || c.Delay < 1 || c.Delay > 5 || math.Abs(c.Threshold) > 10000 || math.Abs(c.Funding)+math.Abs(c.Momentum) > 100 || c.Trend && c.Reversal || s.Allocation == nil && c.Funding == 0 && c.Momentum == 0 || s.Top != n || s.MinBps != 0 {
 		return errors.New("invalid rank settings: use 1–100 distinct markets, valid slot counts, signal weights and windows, and 1–5 bars of delay")
 	}
 	for _, g := range s.Groups {
@@ -155,7 +156,7 @@ func (b *hedgeBook) rank(xs []crossAsset, e *hedgeEvent) {
 				sum += x.weight
 			}
 			for _, x := range a {
-				if c.Trend && dir*x.momentum <= 0 || dir < 0 && c.Threshold != 0 && x.carry*10000 < c.Threshold {
+				if c.Trend && dir*x.momentum <= 0 || c.Reversal && dir*x.momentum >= 0 || dir < 0 && c.Threshold != 0 && x.carry*10000 < c.Threshold {
 					continue
 				}
 				t[x.key] = dir * b.Spec.Gross * b.scale() * float64(len(a)) / float64(c.Long+c.Short) * x.weight / sum
@@ -167,18 +168,24 @@ func (b *hedgeBook) rank(xs []crossAsset, e *hedgeEvent) {
 	b.Weights = t
 	b.Due = b.Last.Add(time.Duration(c.Delay) * hedgeInterval)
 }
+func (b *hedgeBook) rankDue(at time.Time) bool {
+	anchor := b.Start.Truncate(24 * time.Hour)
+	if anchor.Before(b.Start) {
+		anchor = anchor.Add(24 * time.Hour)
+	}
+	return int(at.Sub(anchor)/(24*time.Hour))%b.Spec.Cross.Every == 0
+}
 func (b *hedgeBook) crossStep(window []hedgeFrame, end bool, features func() []crossAsset) (hedgeEvent, error) {
+	if b.Spec.Allocation != nil {
+		return b.mixStep(window, end, features)
+	}
 	f := window[len(window)-1]
 	e, err := b.step(f, nil, end)
 	if err != nil || b.Status != "active" || f.At.Hour() != 0 {
 		return e, err
 	}
 	c := b.Spec.Cross
-	anchor := b.Start.Truncate(24 * time.Hour)
-	if anchor.Before(b.Start) {
-		anchor = anchor.Add(24 * time.Hour)
-	}
-	due := int(f.At.Sub(anchor)/(24*time.Hour))%c.Every == 0
+	due := b.rankDue(f.At)
 	if !due && !c.Exit && b.Spec.Regime == nil {
 		return e, nil
 	}

@@ -1,3 +1,7 @@
+# Trading v0.25.0
+
+Net multiple independent strategy targets in one isolated paper account. See the latest budget weights, risk estimates and gross target. [Allocation guide](../trading/ALLOCATION.md)
+
 # Trading v0.24.0
 
 Run ranked paper portfolios across up to 100 perpetuals. Apply benchmark trend, volatility and market breadth limits to paper baskets. Inspect the active sizing decision, costs, closed trades and linked Monte Carlo results. [Paper portfolio guide](../trading/RANKING.md)
