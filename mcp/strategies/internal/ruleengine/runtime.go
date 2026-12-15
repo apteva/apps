@@ -278,6 +278,9 @@ func ValidateTape(program *Program, inputs []sim.Input) error {
 		if in.Type == "order.intent" || in.Type == "order.cancel_intent" {
 			return errors.New("rule tapes cannot contain external order intents")
 		}
+		if in.Type == "contract.funding" && !allowed[in.Symbol] {
+			return errors.New("funding settlement outside program universe")
+		}
 		if len(in.Type) > 7 && in.Type[:7] == "market." {
 			if !allowed[in.Symbol] || in.Source == "" {
 				return errors.New("rule market events require the program symbol and an explicit data source")

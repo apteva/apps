@@ -187,7 +187,7 @@ func (s *pathStats) report() map[string]any {
 	for j := 0; float64(j) < tail; j++ {
 		es -= s.end[j] * math.Min(1, tail-float64(j)) / tail
 	}
-	return map[string]any{"fan": fan, "return_pct": dist, "max_drawdown_pct": pathDist(s.dd), "longest_loss_streak": pathDist(s.worstStreak), "longest_underwater": pathDist(s.recovery), "ending_underwater": float64(s.unrecovered) / n, "loss": float64(s.loss) / n, "ruin": float64(len(s.ruinAt)) / n, "first_ruin_step": pathDist(s.ruinAt), "breach": float64(s.breach) / n, "var95_pct": -pathQ(s.end, .05), "es95_pct": es}
+	return map[string]any{"gain_50": float64(len(s.end)-sort.SearchFloat64s(s.end, 50)) / n, "fan": fan, "return_pct": dist, "max_drawdown_pct": pathDist(s.dd), "longest_loss_streak": pathDist(s.worstStreak), "longest_underwater": pathDist(s.recovery), "ending_underwater": float64(s.unrecovered) / n, "loss": float64(s.loss) / n, "ruin": float64(len(s.ruinAt)) / n, "first_ruin_step": pathDist(s.ruinAt), "breach": float64(s.breach) / n, "var95_pct": -pathQ(s.end, .05), "es95_pct": es}
 }
 func compoundPath(indices []int, x []float64, scale float64, additive bool) []float64 {
 	y := make([]float64, len(indices)+1)

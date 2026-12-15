@@ -320,7 +320,7 @@ replay. Synthetic outcomes are **not historical returns or profitability evidenc
 Current boundaries are explicit: at most 500 symbols per program, no implicit
 pyramiding, same-day windows, a bounded expression catalog, fixed FX conversion,
 no dividend events (use total-return adjusted bars for shorts), and no
-financing charges or automatic margin liquidation on linear contracts. Live
+automatic margin liquidation on linear contracts. Financing requires [explicit funding events](HEDGES.md). Live
 execution has the limits listed under Live assignments. A 500-symbol ×
 2,500-bar daily cross-sectional backtest runs in about 17 s on an M-series
 laptop; the input tape itself is most of its ~1.8 GB heap

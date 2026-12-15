@@ -80,6 +80,11 @@ func pathLoad(db *sql.DB, pid string, id int64) (*pathSource, error) {
 }
 func (s *pathSource) day(t time.Time) string { return t.In(s.loc).Format("2006-01-02") }
 func (s *pathSource) trades(db *sql.DB) ([]float64, error) {
+	for _, in := range s.rec.Inputs {
+		if in.Type == "contract.funding" {
+			return nil, errors.New("choose block sampling to retain financing in net returns")
+		}
+	}
 	rows, err := db.Query("SELECT output_json FROM backtest_simulation_outputs WHERE run_id=? AND json_extract(output_json,'$.type')='fill' ORDER BY sequence", s.run.ID)
 	if err != nil {
 		return nil, err

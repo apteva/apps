@@ -1,3 +1,7 @@
+# Strategies v0.7.0
+
+Build matched or custom paper baskets, test trailing funding, simulate linked net returns and send the report to Trading 0.23.0. Rule tapes now support explicit signed funding settlements. [Hedges guide](HEDGES.md)
+
 # Strategies v0.6.0
 
 - Run seeded trade permutations, trade and session bootstraps, joint or independent asset paths, exposure sensitivity and randomized rule replays. Pair session paths with a baseline on common dates.

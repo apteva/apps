@@ -70,7 +70,7 @@ func (a *App) Workers() []sdk.Worker {
 
 func (a *App) MCPTools() []sdk.Tool {
 	out := []sdk.Tool{}
-	tools := append(a.researchTools(), pathTool(),
+	tools := append(a.researchTools(), pathTool(), hedgeTool(),
 		sdk.Tool{Name: "strategy_contract_assign", Description: "Create a paper-only contract assignment using book (unique ID), strategy_id and spec. Spec requires symbol, timeframe, timezone, session_start, flatten_at, multiplier, currency_rate, margin_fraction, starting_cash, tick, max_contracts and source stream or yahoo_delayed. Optional fee_per_side, slippage_ticks, expiry.", InputSchema: schemaObject(map[string]any{"book": map[string]any{"type": "string"}, "strategy_id": map[string]any{"type": "integer"}, "spec": map[string]any{"type": "object"}}, []string{"book", "strategy_id", "spec"}), Handler: contractAssign},
 		sdk.Tool{Name: "strategy_contract_list", Description: "Read contract paper status, cash, positions and assignment errors.", InputSchema: schemaObject(nil, nil), Handler: contractList})
 	for _, tool := range tools {
@@ -218,6 +218,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 
 	return []sdk.Route{
 		{Pattern: "/simulations", Handler: pathHTTP},
+		{Pattern: "/hedge-books", Handler: hedgeHTTP},
 		{Pattern: "/contract-books", Handler: contractRoutes},
 		{Pattern: "/portfolios", Handler: a.handleResearchPortfolios},
 		{Pattern: "/portfolios/", Handler: a.handleResearchPortfolio},

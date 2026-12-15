@@ -191,7 +191,7 @@ func enableSimulation(db *sql.DB, project string, id int64, options *sim.Config,
 // Describe the actual tape rather than implying millisecond market resolution.
 func simulationExecutionNotes(spec simulationSpec, inputs []sim.Input) string {
 	if spec.DecisionMode != "agent" && spec.DecisionMode != "recorded_orders" {
-		note := "Rules execute on captured completed candles, clock and quote events. Protective orders require subsequent observed quotes; no intrabar price path is invented. Linked OCO groups model atomic venue cancellation. Linear contracts use explicit multiplier, fixed currency conversion and margin; financing and automatic margin liquidation are not modeled."
+		note := "Rules execute on captured completed candles, clock and quote events. Protective orders require subsequent observed quotes; no intrabar price path is invented. Linked OCO groups model atomic venue cancellation. Linear contracts use explicit multiplier, fixed currency conversion and margin; funding requires explicit contract.funding events. Automatic margin liquidation requires a dedicated hedge book."
 		if spec.Config.Shorts != nil && spec.Config.Shorts.Enabled {
 			note += " Spot shorts pay borrow and Reg T margin; the simulator has no dividend events, so short results assume total-return adjusted prices."
 			if spec.AdjustmentMode != "" && spec.AdjustmentMode != "total_return" {

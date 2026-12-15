@@ -1,3 +1,7 @@
+# Trading v0.23.0
+
+Add isolated multi-leg books with public spot, perpetual and settlement history, coordinated paper fills, margin checks, funding attribution and linked Monte Carlo reports. [Hedges guide](HEDGES.md)
+
 # Trading v0.22.0
 
 - Inspect the latest paper Monte Carlo report on Portfolios and browse risk charts under Risk. Includes percentile bands, P&L and drawdown histograms, threshold breaches and paired baseline results.

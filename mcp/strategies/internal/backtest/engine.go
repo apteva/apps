@@ -129,6 +129,7 @@ type State struct {
 	Sequence       uint64                        `json:"sequence"`
 	OrderSequence  uint64                        `json:"order_sequence"`
 	Cash           float64                       `json:"cash"`
+	FundingPnL     float64                       `json:"funding_pnl,omitempty"`
 	RealizedPnL    float64                       `json:"realized_pnl"`
 	Fees           float64                       `json:"fees"`
 	Turnover       float64                       `json:"turnover"`
@@ -227,12 +228,22 @@ func New(config Config, inputs []Input, state *State, strategy Strategy) (*Engin
 	tape := append([]Input(nil), inputs...)
 	seen := map[string]bool{}
 	quoteTimes := map[string]bool{}
+	settlements := map[string]bool{}
 	for i := range tape {
 		in := &tape[i]
 		if in.ID == "" || seen[in.ID] || in.Type == "" || in.EventTime.IsZero() || in.AvailableAt.Before(in.EventTime) {
 			return nil, errors.New("inputs require unique IDs, a type, and availability at or after event time")
 		}
 		seen[in.ID] = true
+		if in.Type == "contract.funding" {
+			key := in.Symbol + "/" + in.EventTime.UTC().Format(time.RFC3339Nano)
+			_, ok := config.Contracts[in.Symbol]
+			_, hasRate := in.Data["rate"]
+			if settlements[key] || !ok || !hasRate || in.Source == "" || !in.EventTime.Equal(in.AvailableAt) || in.Data["mark"] <= 0 || math.Abs(in.Data["rate"]) > 1 {
+				return nil, errors.New("funding needs a unique synchronous contract settlement, source, mark and signed fractional rate")
+			}
+			settlements[key] = true
+		}
 		if in.Type == "market.quote" {
 			key := in.Symbol + "/" + in.AvailableAt.UTC().Format(time.RFC3339Nano)
 			if quoteTimes[key] {
@@ -304,6 +315,9 @@ func SortInputs(tape []Input) {
 }
 
 func inputPriority(kind string) int {
+	if kind == "contract.funding" {
+		return -1
+	}
 	if strings.HasPrefix(kind, "feature.") {
 		return 0
 	}
@@ -442,6 +456,18 @@ func (e *Engine) Advance() ([]Output, error) {
 		in := e.Inputs[s.Cursor]
 		s.Cursor++
 		e.record("input", in)
+		if in.Type == "contract.funding" {
+			// Pay on pre-fill inventory, once, before same-time signals and orders.
+			amount := -s.Positions[in.Symbol].Qty * e.multiplier(in.Symbol) * in.Data["mark"] * in.Data["rate"]
+			if !finite(amount) || !finite(s.Cash+amount) {
+				return nil, errors.New("funding overflow")
+			}
+			s.Cash += amount
+			s.FundingPnL += amount
+			s.RealizedPnL += amount
+			e.record("contract.settled", map[string]any{"symbol": in.Symbol, "amount": amount, "input_id": in.ID})
+			continue
+		}
 		if strings.HasPrefix(in.Type, "feature.") {
 			s.Features[in.Symbol+"/"+strings.TrimPrefix(in.Type, "feature.")] = in.Data
 		}
@@ -811,6 +837,9 @@ func (e *Engine) Metrics() map[string]float64 {
 	ret := (equity/e.Config.StartingCash - 1) * 100
 	br := (benchmark/e.Config.StartingCash - 1) * 100
 	m := map[string]float64{"equity": equity, "cash": s.Cash, "margin_used": e.marginUsed(), "available_margin": equity - e.marginUsed(), "open_pnl": open, "realized_pnl": s.RealizedPnL, "total_pnl": equity - e.Config.StartingCash, "fees": s.Fees, "return_pct": ret, "benchmark_equity": benchmark, "benchmark_return_pct": br, "excess_return_pct": ret - br, "max_drawdown_pct": s.MaxDrawdownPct, "turnover_pct": s.Turnover / e.Config.StartingCash * 100, "exposure": exposure / math.Max(equity, 1e-12) * 100}
+	if s.FundingPnL != 0 {
+		m["funding_pnl"] = s.FundingPnL
+	}
 	e.shortMetrics(m)
 	return m
 }

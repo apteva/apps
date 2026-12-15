@@ -2,6 +2,7 @@
   "description": "Every Trading tool and order_place field Strategies depends on. Strategies' tests fail if it calls a Trading tool or forwards an order field not listed here; Trading's tests fail if Trading stops providing one. Change both apps together.",
   "app_only_tools": [
     "contract_sync",
+    "hedge_sync",
     "paper_risk_publish",
     "backtest_market_step",
     "fills_feed",

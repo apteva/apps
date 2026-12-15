@@ -17,6 +17,7 @@ type Results = {
   fan: number[][];
   return_pct: D;
   max_drawdown_pct: D;
+  gain_50?: number;
   loss: number;
   breach: number;
   ruin: number;
@@ -62,7 +63,7 @@ export type Report = {
 const pct = (x: number) => x.toFixed(2) + "%";
 const freq = (x: number) =>
   x === 0 ? "0 observed" : x < 0.0001 ? "<0.01%" : pct(100 * x);
-const money = (x: number) =>
+const dollars = (x: number) =>
   x.toLocaleString("en-US", {
     style: "currency",
     currency: "USD",
@@ -190,6 +191,7 @@ export function RiskReport({
   r: Report;
   compact?: boolean;
 }) {
+  const money = r.unit === "days" && !r.source_backtest_id ? (x: number) => x.toFixed(2) + " USDT" : dollars;
   const d = r.results,
     c = r.config,
     b = r.baseline;
@@ -220,6 +222,7 @@ export function RiskReport({
           </div>
         ))}
       </div>
+      {d.gain_50!=null && <p>Gain of 50% or more at horizon · {freq(d.gain_50)}</p>}
       <div className="text-amber-500">{r.assessment}</div>
       {!compact && (
         <>
@@ -274,7 +277,7 @@ export function RiskReport({
             </div>
           )}
           <div className="text-text-muted">
-            Run #{r.source_backtest_id} · {r.start.slice(0, 10)} –{" "}
+            {r.source_backtest_id ? "Run #"+r.source_backtest_id : "Paper hedge"} · {r.start.slice(0, 10)} –{" "}
             {r.end.slice(0, 10)} · {money(r.capital)} · seed {c.seed} · block{" "}
             {c.block}
           </div>
