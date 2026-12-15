@@ -16,14 +16,15 @@ var manifestYAML []byte
 //go:embed skills/running-a-mission.md
 var missionSkillBody string
 
-const appVersion = "0.11.0"
+const appVersion = "0.12.0"
 
 type App struct {
 	ctx   *sdk.AppCtx
 	store *store
 	// Serialize usage passes, operator controls and changes to mission holds.
-	watching   sync.Mutex
-	stopEvents func()
+	subscriptions sync.Mutex
+	watching      sync.Mutex
+	stopEvents    func()
 }
 
 func main() { sdk.Run(&App{}) }
@@ -66,6 +67,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/missions", Handler: a.handleMissions},
 		{Pattern: "/missions/", Handler: a.handleMissions},
 		{Pattern: "/agents", Handler: a.handleAgents},
+		{Pattern: "/review-sources", Handler: a.eventSources},
 	}
 }
 
@@ -78,5 +80,7 @@ func (a *App) Workers() []sdk.Worker {
 	}}
 }
 
-func (a *App) Channels() []sdk.ChannelFactory    { return nil }
-func (a *App) EventHandlers() []sdk.EventHandler { return nil }
+func (a *App) Channels() []sdk.ChannelFactory { return nil }
+func (a *App) EventHandlers() []sdk.EventHandler {
+	return []sdk.EventHandler{{Event: sdk.AppBusDeliveryEvent, Handler: a.businessEvent}}
+}

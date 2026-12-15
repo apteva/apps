@@ -2,8 +2,8 @@ schema: apteva-app/v1
 
 name: missions
 display_name: Missions
-version: 0.11.0
-description: Plan and launch missions with Helper in chat. Change limits and resume work from the same conversation. Track progress and usage with optional budgets.
+version: 0.12.0
+description: Deliver finite outcomes or maintain ongoing objectives. Track verified progress, health, reviews and usage. Reopen completed work or start a linked follow-up.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/missions
 icon: /ui/icon.svg
@@ -16,6 +16,7 @@ min_apteva_version: "0.100.44"
 requires:
   permissions:
     - db.write.app
+    - platform.events.subscribe
     - platform.instances.read
     - platform.instances.write
     - platform.telemetry.observe
@@ -27,15 +28,37 @@ provides:
     - name: missions.launch
       description: "Launch a reviewed draft from an operator conversation. Grant only to a trusted operator Helper. Separate from project read access."
     - name: missions.control
-      description: "Change limits and resume existing missions in an operator conversation. Requires missions.read_project. Grant only to a trusted operator Helper."
+      description: "Manage limits, request reviews, resume and confirm changes to existing missions in an operator conversation. Reopening also requires launch permission. Requires missions.read_project. Grant only to a trusted operator Helper."
   activity_view: progress
   exports:
     - id: overview
       contract: apteva.summary/v1
       label: Mission progress
       endpoint: /exports/overview
-      changes_on: [mission.created, mission.draft_updated, mission.assigned, mission.progress, mission.state_changed]
+      changes_on: [mission.created, mission.draft_updated, mission.assigned, mission.progress, mission.state_changed, mission.reviewed, mission.health_changed, mission.review_overdue, mission.reopened, mission.amended, mission.ended, mission.recovered, mission.review_requested, mission.review_escalated, mission.review_recovery_started, mission.review_recovery_attempted, mission.review_recovered, mission.review_recovery_changed]
   publishes:
+    - name: mission.review_recovery_started
+    - name: mission.review_recovery_attempted
+    - name: mission.review_recovered
+    - name: mission.review_recovery_changed
+    - name: mission.review_requested
+    - name: mission.reviewed
+    - name: mission.health_changed
+    - name: mission.review_escalated
+      notification:
+        id: missed_review
+        name: Missed mission reviews
+        audience: project
+        title: "Mission #{mission_id} needs a review"
+        body: "Check lead availability and source access. Request a fresh review or reassign the mission."
+        link: "?mission={mission_id}"
+        group_by: mission_id
+        defaults: {in_app: true}
+    - name: mission.review_overdue
+    - name: mission.reopened
+    - name: mission.recovered
+    - name: mission.ended
+    - name: mission.amended
     - name: mission.draft_updated
       description: An existing mission draft was revised.
     - name: mission.created
@@ -64,20 +87,25 @@ provides:
         action_field: to_state
         actions: {running: started, waiting: blocked, paused: blocked, done: completed, failed: failed, cancelled: cancelled}
         fields: {mission_id: mission_id}
-        snapshot: {revision: revision, title: featured.title, completed: featured.percent, total: 100}
+        snapshot: {revision: revision, clear: featured.clear, title: featured.title, completed: featured.percent, total: 100}
   http_routes:
     - prefix: /
   mcp_tools:
-    - { name: mission_start,  description: "Start a mission: an outcome, the checks that say when it is done, a lead and a judge. Track usage without budget limits unless requested." }
+    - { name: mission_start,  description: "Start finite work with checks or continuous oversight with objectives. Track usage without budget limits unless requested." }
     - { name: mission_get,    description: "Read a mission: state, checks with their percent, spend against limits, and the team." }
     - { name: mission_report, description: "Record a milestone or blocker. Use available communication apps for clarification and approvals." }
     - { name: mission_check,  description: "Submit related evidence or scores together using checks. Only the reviewer may score." }
     - { name: mission_finish, description: "Finish verified work. The reviewer can include all remaining checks in one call." }
-    - { name: mission_preview, description: "Create a draft or revise it by mission ID and draft_revision, even in an empty project. Omit the lead to propose a Manager at launch. The lead reviews by default. Omit budgets, pace and hard_stop unless the operator requests them. Wait for operator approval before using mission_launch." }
+    - { name: mission_preview, description: "Draft finite work with checks or continuous work with objectives. Revise by mission ID and draft_revision. Omit the lead to propose a Manager at launch. The lead reviews by default. Omit budgets, pace and hard_stop unless the operator requests them. Wait for operator approval before using mission_launch." }
     - { name: mission_list, description: "List all project missions across teams. Filter by status or list open missions. Requires a conversation with a project read grant." }
     - { name: mission_launch, description: "Launch a saved mission by ID and reviewed draft_revision on explicit operator instruction in chat. Uses the existing draft and team limits." }
     - { name: mission_set_limits, description: "Change or remove mission budgets, adjust pacing and team size, or extend a deadline from operator chat." }
     - { name: mission_resume, description: "Resume an existing paused or waiting mission after resolving its blockers." }
+    - { name: mission_review, description: "Assess an ongoing responsibility or verify a pending assessment." }
+    - { name: mission_commitments, description: "List your upcoming reviews before setting pace." }
+    - { name: mission_review_now, description: "Request a fresh assessment from operator chat." }
+    - { name: mission_change_preview, description: "Preview reopening, amending, reassigning or ending oversight." }
+    - { name: mission_change_apply, description: "Apply the exact confirmed change in operator chat." }
   ui_panels:
     - slot: project.page
       label: Missions
@@ -86,7 +114,7 @@ provides:
       suggested: true
   ui_components:
     - name: mission-progress
-      refresh_topics: [mission.draft_updated, mission.created, mission.assigned, mission.progress, mission.state_changed]
+      refresh_topics: [mission.draft_updated, mission.created, mission.assigned, mission.progress, mission.state_changed, mission.reviewed, mission.health_changed, mission.review_overdue, mission.reopened, mission.amended, mission.ended, mission.recovered, mission.review_requested, mission.review_escalated, mission.review_recovery_started, mission.review_recovery_attempted, mission.review_recovered, mission.review_recovery_changed]
       label: Mission progress
       description: The project's running missions with progress, usage and optional budgets.
       entry: /ui/MissionWidget.mjs
@@ -111,7 +139,7 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: missions/v0.11.0, entry: mcp/missions }
+  source: { repo: github.com/apteva/apps, ref: missions/v0.12.0, entry: mcp/missions }
   port: 8080
   health_check: /health
   resources:

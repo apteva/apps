@@ -50,9 +50,16 @@ func parseUpdates(args map[string]any, finishing bool) ([]checkUpdate, error) {
 func (a *App) reviewChecks(app *sdk.AppCtx, m *Mission, actor int64, updates []checkUpdate, summary *string) error {
 	a.watching.Lock()
 	defer a.watching.Unlock()
+	round, revision := m.Round, m.Revision
 	m, err := a.store.Get(m.ProjectID, m.ID)
 	if err != nil {
 		return err
+	}
+	if m.Round != round || m.Revision != revision {
+		return errors.New("mission changed, read it again")
+	}
+	if m.Mode == continuous {
+		return errors.New("use mission_review for continuous work, only the operator may end it")
 	}
 	if !open(m) {
 		return fmt.Errorf("mission %d is already %s", m.ID, m.Status)

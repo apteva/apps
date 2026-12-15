@@ -34,7 +34,7 @@ func (a *App) tools() []sdk.Tool {
 	tools := []sdk.Tool{
 		{
 			Name:        "mission_start",
-			Description: "Create a new running mission for explicit direct automation only. For saved drafts use mission_launch after operator approval. Start once the operator has agreed an outcome, the checks that say when it is done, and the limits. Omit budgets, pace and hard_stop unless the operator requests them. The lead builds and runs the team; the judge decides how far each check is met. The lead defaults to you and the judge defaults to the lead. Reuse a stable idempotency_key on retries.",
+			Description: "Create a new running mission for explicit direct automation only. For saved drafts use mission_launch after operator approval. Start once the operator has agreed an outcome, finite checks or continuous objectives, and the limits. Omit budgets, pace and hard_stop unless the operator requests them. The lead builds and runs the team; the judge decides how far each check is met. The lead defaults to you and the judge defaults to the lead. Reuse a stable idempotency_key on retries.",
 			InputSchema: object([]string{"outcome", "checks"}, map[string]any{
 				"outcome": map[string]any{"type": "string", "description": "What should be true at the end, in the operator's words."},
 				"title":   map[string]any{"type": "string", "description": "Short name shown in lists."},
@@ -87,13 +87,20 @@ func (a *App) tools() []sdk.Tool {
 			}), Meta: map[string]any{"io.apteva/wakeOnResult": "on_error"}, HandlerCtx: a.toolFinish,
 		},
 	}
+	addPlanSchema(tools[0].InputSchema)
+	for i := range tools {
+		switch tools[i].Name {
+		case "mission_check", "mission_finish", "mission_report":
+			tools[i].InputSchema["properties"].(map[string]any)["round"] = map[string]any{"type": "integer", "description": "Required on reopened missions."}
+		}
+	}
 	preview := tools[0]
 	preview.Name = "mission_preview"
-	preview.Description = "Save a draft mission. Omit mission_id and draft_revision for a new plan. To replace your draft, use mission_get then pass its mission_id and draft_revision with the full revised plan. Supply outcome, checks, max_agents and hours. Track usage without limits by default. Omit budgets, pace and hard_stop unless the operator requests them. Preserve agreed limits on revisions. Works in empty projects. Omit lead_agent_id to propose a new Manager. Omit judge_agent_id for lead review. No agents or work start until the operator explicitly asks to launch. Use mission_launch for that request."
+	preview.Description = "Save a draft mission. Omit mission_id and draft_revision for a new plan. To replace your draft, use mission_get then pass its mission_id and draft_revision with the full revised plan. Supply outcome and max_agents. Finite requires checks and hours. Continuous requires objectives and allows no deadline. Track usage without limits by default. Omit budgets, pace and hard_stop unless the operator requests them. Preserve agreed limits on revisions. Works in empty projects. Omit lead_agent_id to propose a new Manager. Omit judge_agent_id for lead review. No agents or work start until the operator explicitly asks to launch. Use mission_launch for that request."
 	preview.HandlerCtx = a.toolPreview
 	preview.Meta = nil
 	preview.InputSchema = maps.Clone(tools[0].InputSchema)
-	preview.InputSchema["required"] = []string{"outcome", "checks", "hours", "max_agents"}
+	preview.InputSchema["required"] = []string{"outcome", "max_agents"}
 	props := maps.Clone(preview.InputSchema["properties"].(map[string]any))
 	delete(props, "idempotency_key")
 	props["mission_id"] = map[string]any{"type": "integer", "minimum": 1, "description": "Only for revising your existing draft."}
@@ -104,7 +111,7 @@ func (a *App) tools() []sdk.Tool {
 	props["judge_agent_id"] = map[string]any{"type": "integer", "minimum": 1, "description": "Optional existing running reviewer. Defaults to the lead."}
 	preview.InputSchema["properties"] = props
 	tools = append(tools, preview, a.listTool(), a.launchTool())
-	return append(tools, a.controlTools()...)
+	return append(append(tools, a.controlTools()...), a.ongoingTools()...)
 }
 
 func str(args map[string]any, key string) string {
@@ -247,6 +254,9 @@ func (a *App) toolReport(ctx context.Context, app *sdk.AppCtx, args map[string]a
 	if err != nil {
 		return nil, err
 	}
+	if err := requireRound(m, args); err != nil {
+		return nil, err
+	}
 	kind := str(args, "kind")
 	if err := a.report(m, agentID, kind, str(args, "text")); err != nil {
 		return nil, err
@@ -261,6 +271,9 @@ func (a *App) toolReport(ctx context.Context, app *sdk.AppCtx, args map[string]a
 func (a *App) toolCheck(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	m, agentID, _, err := a.mission(ctx, app, args)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireRound(m, args); err != nil {
 		return nil, err
 	}
 	updates, err := parseUpdates(args, false)
@@ -293,6 +306,9 @@ func (a *App) toolCheck(ctx context.Context, app *sdk.AppCtx, args map[string]an
 func (a *App) toolFinish(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	m, agentID, _, err := a.mission(ctx, app, args)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireRound(m, args); err != nil {
 		return nil, err
 	}
 	if agentID != m.LeadAgentID && agentID != m.JudgeAgentID {
@@ -332,6 +348,10 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 
 func missionInput(args map[string]any, projectID string, agentID int64) (CreateInput, error) {
 	in := CreateInput{ProjectID: projectID, CreatedByAgent: agentID, Title: str(args, "title"), Outcome: str(args, "outcome"), KeepTeam: true, IdempotencyKey: str(args, "idempotency_key")}
+	in.Mode = str(args, "mode")
+	if err := decode(args, &in.Plan); err != nil {
+		return in, err
+	}
 	if raw, ok := args["checks"]; ok {
 		if err := decode(raw, &in.Checks); err != nil {
 			return CreateInput{}, errors.New(`checks must be a list of {"statement": "..."}`)

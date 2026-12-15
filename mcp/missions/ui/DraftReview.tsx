@@ -1,7 +1,8 @@
+import { PeriodSummary, Objectives, type Plan } from "./Oversight";
 import { useState } from "react";
 import { reviewDraft, type MissionScope } from "./launch";
 
-export interface Draft {
+export interface Draft extends Plan {
   id: number;
   created_by_agent?: number;
   status: "draft";
@@ -62,24 +63,27 @@ export function DraftReview({ scope, drafts, onChange, onEdit }: {
           {p.lead_agent_id === 0 && (
             <p>Launch creates one Manager in cautious mode with Missions, A2A if available, and permission to list apps, inspect agents, create and start specialists and send them messages. Manager can assign project apps to specialists.</p>
           )}
-          <ol className="space-y-1 list-decimal pl-4">
+          {!!p.predecessor_mission_id && <p>Follow-up to #{p.predecessor_mission_id}</p>}
+          {!!p.parent_mission_id && <p>Initiative for #{p.parent_mission_id}</p>}
+          {p.mode==="continuous" ? <><strong>Continuous oversight</strong><p>Automatic review recovery {p.review_policy?.auto_recovery === false ? "off" : "on"}</p><Objectives m={p}/></> : <ol className="space-y-1 list-decimal pl-4">
             {p.checks.map((c, i) => (
               <li key={i}>
                 {c.statement}
                 {c.weight !== 1 && " · weight " + c.weight}
               </li>
             ))}
-          </ol>
+          </ol>}
           <p>
-            Up to {p.max_agents} new {p.max_agents === 1 ? "specialist" : "specialists"} · {p.hours} {p.hours === 1 ? "hour" : "hours"} from launch · {p.keep_team ? "Keep team" : "Request team cleanup"}
+            Up to {p.max_agents} new {p.max_agents === 1 ? "specialist" : "specialists"} · {p.hours ? p.hours+" h from launch" : "No deadline"} · {p.keep_team ? "Keep team" : "Request team cleanup"}
           </p>
           <p>
             {p.budget_usd > 0 && "$" + p.budget_usd + " measured spend · "}
             {p.budget.budget_tokens > 0 && p.budget.budget_tokens.toLocaleString() + " tokens · "}
             {p.budget_usd > 0 || p.budget.budget_tokens > 0
               ? p.budget.hard_stop ? "Wait at measured limit · Calls can exceed it" : "Advisory budget"
-              : "Usage tracked · No budget limit"}
+              : p.recurring_budget?"Usage tracked":"Usage tracked · No budget limit"}
           </p>
+          <PeriodSummary cap={p.recurring_budget}/>
           {p.budget.pace_amount > 0 && (
             <p>
               {p.budget.pace_amount} {p.budget.pace_unit} per {p.budget.pace_window}

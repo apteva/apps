@@ -1,3 +1,4 @@
+import { RecoverySwitch, PeriodSettings, PeriodEditor, PeriodSummary, type Recurring, type Usage, Changes, Health, ObjectiveEditor, Reviews, type Ledger, type Link, type Objective, type Plan, type Policy } from "./Oversight";
 import { DraftReview, type Draft } from "./DraftReview";
 import { type JSX, useCallback, useEffect, useMemo, useState } from "react";
 
@@ -8,7 +9,7 @@ interface HostProps {
   eventRevision?: number;
 }
 
-interface Mission {
+interface Mission extends Plan {
   id: number;
   title: string;
   outcome: string;
@@ -34,6 +35,7 @@ interface Mission {
 }
 
 interface Budget {
+ recurring?:Usage;
   budget_tokens: number;
   tokens_used: number;
   tokens_cached: number;
@@ -95,7 +97,7 @@ interface MissionEvent {
   created_at: string;
 }
 
-interface Bundle {
+interface Bundle extends Ledger {
   mission: Mission;
   checks: Check[];
   team: Member[];
@@ -130,6 +132,7 @@ const statusLabel: Record<string, string> = {
 const waitingText: Record<string, string> = {
   operator: "Review the previous request in history before resuming. Use a connected app for clarification.",
   budget: "The budget is used up.",
+ recurring_budget: "Recurring budget reached. Check the current window before resuming.",
   deadline: "The time limit has passed.",
   stalled: "The team stopped making progress.",
   "team size": "The team is larger than the mission allows.",
@@ -205,12 +208,12 @@ function budgetPercent(mission: Mission): number | null {
 
 // BudgetBar shows how much of the budget is used, with a mark for how far
 // the mission is done: spend ahead of the mark is spend ahead of progress.
-function BudgetBar({ used, done }: { used: number; done: number }) {
+function BudgetBar({ used, done }: { used: number; done?: number }) {
   const width = Math.max(0, Math.min(100, used));
   return (
     <div className="relative h-2 w-full rounded bg-bg-input">
       <div className={`h-full rounded ${used >= 100 ? "bg-warn" : "bg-accent"}`} style={{ width: `${width}%` }} />
-      <div className="absolute -top-1 h-4 w-0.5 bg-green" style={{ left: `${Math.max(0, Math.min(100, done))}%` }} title="Percent done" />
+      {done !== undefined && <div className="absolute -top-1 h-4 w-0.5 bg-green" style={{ left: `${Math.max(0, Math.min(100, done))}%` }} title="Percent done" />}
     </div>
   );
 }
@@ -237,7 +240,7 @@ function SpendLine({ mission }: { mission: Mission }) {
     );
   }
   const used = budgetPercent(mission);
-  if (used === null) return <span>{money(mission.spent_usd)} spent, no budget set</span>;
+  if (used === null) return <span>{money(mission.spent_usd)} spent, no lifetime budget set</span>;
   return (
     <span>
       {money(mission.spent_usd)} of {money(mission.budget_usd)} ({used}% of budget){mission.spend_unpriced ? ", some calls unpriced" : ""}
@@ -257,29 +260,37 @@ function MissionRow({ mission, onOpen }: { mission: Mission; onOpen: () => void 
         <StatusPill status={mission.status} />
       </div>
       <div className="mt-3 grid grid-cols-2 gap-4">
-        <div>
+        {mission.mode==="continuous" ? <Health m={mission}/> : <div>
           <div className="mb-1 flex justify-between text-xs text-text-muted">
             <span>Done</span>
             <span>{mission.percent}%</span>
           </div>
           <Bar value={mission.percent} tone="bg-green" />
-        </div>
+        </div>}
         <div>
           <div className="mb-1 flex justify-between text-xs text-text-muted">
             <span>{mission.budget?.over ? "Over budget" : used === null ? "Usage" : "Budget used"}</span>
-            <span>{used === null ? (mission.budget && mission.budget.tokens_used > 0 ? `${tokens(mission.budget.tokens_used)} tokens` : "no budget") : `${used}%`}</span>
+            <span>{used === null ? (mission.budget && mission.budget.tokens_used > 0 ? `${tokens(mission.budget.tokens_used)} tokens` : "no usage yet") : `${used}%`}</span>
           </div>
-          {used !== null && <BudgetBar used={used} done={mission.percent} />}
+          <PeriodSummary cap={mission.recurring_budget} usage={mission.budget?.recurring}/>
+          {used !== null && <BudgetBar used={used} done={mission.mode==="continuous" ? undefined : mission.percent} />}
         </div>
       </div>
     </button>
   );
 }
 
-function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; draft?: Draft; onCreated: (id?: number) => void; onCancel: () => void }) {
+function NewMission({ props, draft, link, onCreated, onCancel }: { props: HostProps; draft?: Draft; link?: Link; onCreated: (id?: number) => void; onCancel: () => void }) {
   const [agents, setAgents] = useState<Agent[]>([]);
+  const parent = link?.parent_mission_id ?? draft?.parent_mission_id;
+  const predecessor = link?.predecessor_mission_id ?? draft?.predecessor_mission_id;
+  const [ongoing, setOngoing] = useState(draft?.mode === "continuous");
+  const [items,set] = useState<Objective[]>(draft?.objectives || [{statement:""}]);
+  const [cap,update] = useState<Recurring|undefined>(draft?.recurring_budget);
+  const [policy,setPolicy] = useState<Policy>(draft?.review_policy || {});
+  const [interval,setInterval] = useState(draft?.max_interval_minutes || 0);
   const [outcome, setOutcome] = useState(draft?.outcome ?? "");
-  const [checks, setChecks] = useState<string[]>(draft?.checks.map(c => c.statement) ?? ["", ""]);
+  const [checks, setChecks] = useState<string[]>(draft?.checks?.map(c => c.statement) ?? ["", ""]);
   const [lead, setLead] = useState(draft?.lead_agent_id ?? 0);
   const [judge, setJudge] = useState(draft && draft.judge_agent_id !== draft.lead_agent_id ? draft.judge_agent_id : 0);
   const [budget, setBudget] = useState(String(draft?.budget_usd || ""));
@@ -317,7 +328,13 @@ function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; d
         draft_revision: draft?.draft_revision,
         title: draft?.title === draft?.outcome ? undefined : draft?.title,
         outcome,
-        checks: checks.map((statement, i) => ({ statement, weight: draft?.checks[i]?.weight ?? 1 })).filter(c => c.statement.trim()),
+        parent_mission_id: parent, predecessor_mission_id: predecessor,
+        mode: ongoing ? "continuous" : "finite",
+        objectives: ongoing ? items : undefined,
+        recurring_budget:cap,
+        review_policy: ongoing ? policy : undefined,
+        max_interval_minutes: ongoing ? interval : undefined,
+        checks: ongoing ? undefined : checks.map((statement, i) => ({ statement, weight: draft?.checks?.[i]?.weight ?? 1 })).filter(c => c.statement.trim()),
         lead_agent_id: lead,
         judge_agent_id: judge || lead,
         budget_usd: Number(budget) || 0,
@@ -346,10 +363,16 @@ function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; d
       <h2 className="text-lg font-semibold text-text">{draft ? `Edit mission #${draft.id}` : "New mission"}</h2>
       {error && <div className="rounded border border-error/30 bg-error/10 p-3 text-xs text-error">{error}</div>}
       <div>
+        {!!parent && <p>Initiative for mission #{parent}</p>}
+        {!!predecessor && <p>Follow-up to mission #{predecessor}</p>}
+        {!parent && <select className={field+" mb-3"} value={ongoing?"continuous":"finite"} onChange={e=>setOngoing(e.target.value==="continuous")}>
+          <option value="finite">Finite · deliver an outcome</option>
+          <option value="continuous">Continuous · maintain an outcome</option>
+        </select>}
         <label className={label}>Outcome</label>
-        <textarea className={field} rows={3} value={outcome} onChange={(event) => setOutcome(event.target.value)} placeholder="What should be true at the end" />
+        <textarea className={field} rows={3} value={outcome} onChange={(event) => setOutcome(event.target.value)} placeholder={ongoing?"What should the lead maintain?":"What should be true at the end?"} />
       </div>
-      <div>
+      {ongoing ? <ObjectiveEditor sourcesURL={api(props,"/review-sources")} {...{items,set,interval,setInterval,policy,setPolicy}}/> : <div>
         <label className={label}>Done when</label>
         <div className="space-y-2">
           {checks.map((value, index) => (
@@ -367,7 +390,7 @@ function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; d
             Add a check
           </button>
         )}
-      </div>
+      </div>}
       <div className="grid grid-cols-2 gap-4">
         <div>
           <label className={label}>Lead</label>
@@ -391,7 +414,7 @@ function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; d
               </option>
             ))}
           </select>
-          <p className="mt-1 text-xs text-text-dim">Only the judge's percentages count.</p>
+          <p className="mt-1 text-xs text-text-dim">{ongoing?"A separate reviewer must verify each assessment.":"Only the judge’s percentages count."}</p>
         </div>
       </div>
       <div>
@@ -438,6 +461,7 @@ function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; d
         </div>
       </div>
       <div>
+        <PeriodEditor {...{cap,update}}/>
         <label className={label}>Ask me before (one per line)</label>
         <textarea className={field} rows={2} value={approvals} onChange={(event) => setApprovals(event.target.value)} placeholder="Sending email to customers" />
       </div>
@@ -445,7 +469,7 @@ function NewMission({ props, draft, onCreated, onCancel }: { props: HostProps; d
         <input type="checkbox" checked={keepTeam} onChange={(event) => setKeepTeam(event.target.checked)} />
         Keep the team's agents after the mission ends
       </label>
-      <p className="text-xs text-text-dim">Drafts need a check, a time limit and a specialist limit. Saving starts no work.</p>
+      <p className="text-xs text-text-dim">{ongoing?"Set objectives and a specialist limit. Time limits are optional.":"Drafts need a check, a time limit and a specialist limit."} Saving starts no work.</p>
       <div className="flex flex-wrap gap-2">
         <button type="button" disabled={saving || !outcome.trim()} onClick={() => submit(true)} className="rounded bg-accent px-4 py-2 text-sm font-medium text-bg disabled:opacity-50">
           Save draft
@@ -506,7 +530,7 @@ function History({ events }: { events: MissionEvent[] }) {
   );
 }
 
-function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: () => void }) {
+function Detail({ props, id, onBack, follow }: { follow: (link:Link)=>void; props: HostProps; id: number; onBack: () => void }) {
   const [bundle, setBundle] = useState<Bundle | null>(null);
   const [error, setError] = useState("");
   const [budget, setBudget] = useState("");
@@ -528,10 +552,10 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
     return () => clearInterval(timer);
   }, [load, props.eventRevision]);
 
-  const act = async (action: string, body?: unknown) => {
+  const act = async (action: string, body?: Record<string, unknown>) => {
     setBusy(true);
     try {
-      setBundle(await request<Bundle>(api(props, `/missions/${id}/${action}`), body ?? {}));
+      setBundle(await request<Bundle>(api(props, `/missions/${id}/${action}`), {...(body ?? {}),round:bundle?.mission.round}));
       setError("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -546,11 +570,13 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
   const { mission, checks, team, events } = bundle;
   const isOpen = ["running", "paused", "waiting"].includes(mission.status);
   const button = "rounded border border-border px-3 py-1.5 text-xs text-text hover:bg-bg-hover disabled:opacity-50";
-  const budgetHeld = mission.budget?.hard_stop && mission.budget.over;
+  const periodHeld = mission.budget?.recurring?.hard_stop && mission.budget.recurring.over;
+  const budgetHeld = periodHeld || (mission.budget?.hard_stop && mission.budget.over);
   const expired = !!mission.deadline_at && Date.parse(mission.deadline_at) <= Date.now();
-  const waitingMessage = budgetHeld ? waitingText.budget
+  const waitingMessage = periodHeld ? waitingText.recurring_budget
+    : budgetHeld ? waitingText.budget
     : expired ? waitingText.deadline
-    : mission.waiting_reason === "budget" || mission.waiting_reason === "deadline"
+    : ["budget", "recurring_budget", "deadline"].includes(mission.waiting_reason || "")
       ? "Limits updated. Resume when ready."
       : waitingText[mission.waiting_reason || ""] || "The mission is waiting for you.";
   const inTokens = (mission.budget?.budget_tokens || 0) > 0;
@@ -615,21 +641,23 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
 
       <div className={card}>
         <div className="grid grid-cols-2 gap-6">
-          <div>
+          {mission.mode==="continuous" ? <Health m={mission}/> : <div>
             <div className="mb-1 flex items-baseline justify-between">
               <span className="text-xs text-text-muted">Done</span>
               <span className="text-lg font-semibold text-text">{mission.percent}%</span>
             </div>
             <Bar value={mission.percent} tone="bg-green" />
-          </div>
+          </div>}
           <div>
             <div className="mb-1 flex items-baseline justify-between">
-              <span className="text-xs text-text-muted">{mission.budget?.over ? "Over budget" : hasLimit ? "Budget" : "Usage · No limit"}</span>
+              <span className="text-xs text-text-muted">{mission.budget?.over ? "Over budget" : hasLimit || mission.recurring_budget ? "Budget" : "Usage · No limit"}</span>
               <span className="text-sm text-text">
                 <UsageLine mission={mission} />
               </span>
             </div>
-            {hasLimit && <BudgetBar used={budgetPercent(mission) ?? 0} done={mission.percent} />}
+            <PeriodSummary cap={mission.recurring_budget} usage={mission.budget?.recurring}/>
+            {isOpen && <PeriodSettings key={JSON.stringify(mission.recurring_budget)} m={mission} busy={busy} save={cap=>act("limits",{recurring_budget:cap})}/>}
+            {hasLimit && <BudgetBar used={budgetPercent(mission) ?? 0} done={mission.mode==="continuous" ? undefined : mission.percent} />}
             {mission.budget && mission.budget.pace_amount > 0 && (
               <div className={`mt-1 text-xs ${mission.budget.pace_over ? "text-warn" : "text-text-dim"}`}>
                 {mission.budget.pace_window === "day" ? "Today" : "This hour"}: {paceAmount(mission.budget, mission.budget.pace_used)} of {paceAmount(mission.budget, mission.budget.pace_amount)}
@@ -643,7 +671,15 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
           </div>
         </div>
         <div className="mt-4">
-          <History events={events} />
+          {mission.mode!=="continuous" && <History events={events} />}
+          {bundle.related?.map(r=><p key={r.id} className="mb-1 text-xs text-text-dim">Linked mission #{r.id} · {r.status}</p>)}
+          {isOpen && mission.mode === "continuous" && (
+            <div className="mb-3">
+              <RecoverySwitch policy={mission.review_policy} disabled={busy}
+                onChange={(auto_recovery) => act("recovery", { auto_recovery })} />
+            </div>
+          )}
+          <Changes sourcesURL={api(props,"/review-sources")} key={String(mission.agreement_revision) + ":" + String(mission.review_policy?.auto_recovery)} m={mission} checks={checks} history={bundle.history} follow={follow} reload={load} post={(path,body)=>request(api(props,`/missions/${id}/${path}`),body)}/>
         </div>
         <div className="mt-3 flex flex-wrap gap-x-6 gap-y-1 text-xs text-text-dim">
           <span>Team label: {mission.label}</span>
@@ -679,7 +715,8 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <div className={card}>
-          <h3 className={heading}>Checks</h3>
+          {bundle.subscription_pending && <p className="text-warn">Business event connection pending. Scheduled reviews continue while Missions retries.</p>}
+          {mission.mode==="continuous" ? <Reviews m={mission} trends={bundle.trends} reviews={bundle.reviews}/> : <> <h3 className={heading}>Checks</h3>
           <div className="space-y-4">
             {checks.map((check) => (
               <div key={check.id}>
@@ -711,7 +748,7 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
                         type="button"
                         disabled={busy || overrule.percent === "" || !overrule.reason.trim()}
                         className={button}
-                        onClick={() => act("verdict", { check: check.position, percent: Number(overrule.percent), reason: overrule.reason }).then(() => setOverrule(null))}
+                        onClick={() => act("verdict", { round: mission.round, check: check.position, percent: Number(overrule.percent), reason: overrule.reason }).then(() => setOverrule(null))}
                       >
                         Save
                       </button>
@@ -726,7 +763,7 @@ function Detail({ props, id, onBack }: { props: HostProps; id: number; onBack: (
                   ))}
               </div>
             ))}
-          </div>
+          </div></>}
         </div>
 
         <div className={card}>
@@ -777,7 +814,10 @@ function ProjectMissions(props: HostProps) {
   const drafts = (missions || []).filter((m): m is Draft => m.status === "draft");
   const launched = (missions || []).filter((m): m is Mission => m.status !== "draft");
   const [error, setError] = useState("");
-  const [view, setView] = useState<{ kind: "list" } | { kind: "new"; draft?: Draft } | { kind: "detail"; id: number }>({ kind: "list" });
+  const [view, setView] = useState<{ kind: "list" } | { kind: "new"; draft?: Draft; link?:Link } | { kind: "detail"; id: number }>(() => {
+    const id = Number(new URLSearchParams(window.location.search).get("mission"));
+    return id > 0 && Number.isSafeInteger(id) ? { kind: "detail", id } : { kind: "list" };
+  });
 
   const load = useCallback(async () => {
     try {
@@ -799,14 +839,14 @@ function ProjectMissions(props: HostProps) {
   if (view.kind === "new") {
     return (
       <div className="h-full overflow-y-auto bg-bg">
-        <NewMission props={props} draft={view.draft} onCancel={() => setView({ kind: "list" })} onCreated={(id) => setView(id ? { kind: "detail", id } : { kind: "list" })} />
+        <NewMission props={props} draft={view.draft} link={view.link} onCancel={() => setView({ kind: "list" })} onCreated={(id) => setView(id ? { kind: "detail", id } : { kind: "list" })} />
       </div>
     );
   }
   if (view.kind === "detail") {
     return (
       <div className="h-full overflow-y-auto bg-bg">
-        <Detail props={props} id={view.id} onBack={() => setView({ kind: "list" })} />
+        <Detail follow={link=>setView({kind:"new",link})} props={props} id={view.id} onBack={() => setView({ kind: "list" })} />
       </div>
     );
   }

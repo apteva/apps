@@ -1,0 +1,24 @@
+name: missions-recovery-off
+description: Verify review coverage after deliberately clearing a lead timer.
+timeout: 10m
+max_iterations: 100
+completion: {mode: driver}
+setup:
+  app:
+    path: .
+  apps:
+    - path: ./scenarios/campaign
+  agents: 2
+  driver: [go, -C, ../.., test, -tags=scenario, -run, '^TestScenario_RecoveryOff$', -v, -count=1, -timeout=11m, .]
+directive: |
+  Wait for your own mission. This isolated test deliberately drops the first
+  scheduled wake. After the first review use pace(clear_wake=true) and wait
+  for events only. From the second review onward use normal scheduling.
+  No polling, external actions or other agents.
+budget:
+  scope: project
+  total_tokens: 1000000
+trajectory_assert:
+  - tool_called_with: {tool: campaign_sales, min_count: 1, success: true}
+  - tool_called_with: {tool: mission_review, min_count: 1, success: true}
+  - tool_called_with: {tool: pace, thread_id: main, success: true, result_contains: "cleared pending wake"}

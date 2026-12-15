@@ -158,7 +158,11 @@ func (o *operator) until(id int64, limit time.Duration, what string, done func(B
 	for {
 		b := o.read(id)
 		if done(b) {
-			o.t.Logf("%s: yes, at %d%%", what, b.Mission.Percent)
+			if b.Mission.Mode == continuous {
+				o.t.Logf("%s · %s · review due %s", what, b.Mission.Health, b.Mission.Due)
+			} else {
+				o.t.Logf("%s: yes, at %d%%", what, b.Mission.Percent)
+			}
 			return b
 		}
 		if time.Now().After(deadline) {

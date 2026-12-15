@@ -90,6 +90,8 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"missions": missions})
 		case http.MethodPost:
 			var body struct {
+				Plan
+				Mode         string       `json:"mode"`
 				Status       string       `json:"status"`
 				MissionID    int64        `json:"mission_id"`
 				Revision     string       `json:"draft_revision"`
@@ -113,7 +115,7 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 				fail(w, errors.New("invalid JSON"))
 				return
 			}
-			in := CreateInput{ProjectID: projectID, Title: body.Title, Outcome: body.Outcome, Checks: body.Checks,
+			in := CreateInput{Plan: body.Plan, Mode: body.Mode, ProjectID: projectID, Title: body.Title, Outcome: body.Outcome, Checks: body.Checks,
 				LeadAgentID: body.LeadAgentID, JudgeAgentID: body.JudgeAgentID, BudgetUSD: body.BudgetUSD, Hours: body.Hours,
 				Budget:    BudgetInput{BudgetTokens: body.BudgetTokens, PaceAmount: body.PaceAmount, PaceUnit: body.PaceUnit, PaceWindow: body.PaceWindow, HardStop: body.HardStop},
 				MaxAgents: body.MaxAgents, Approvals: body.Approvals, KeepTeam: body.KeepTeam == nil || *body.KeepTeam}
@@ -184,6 +186,30 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 		a.reviewDraft(w, r, app, mission, parts[1])
 		return
 	}
+	if parts[1] == "change-preview" || parts[1] == "change-apply" || parts[1] == "review-now" {
+		if !draftOperator(r, projectID) {
+			http.Error(w, "operator required", 403)
+			return
+		}
+		var input Change
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&input) != nil {
+			http.Error(w, "invalid change", 400)
+			return
+		}
+		input.ID = id
+		input.actor = "operator/" + r.Header.Get("X-User-ID")
+		out, err := a.operatorChange(app, projectID, parts[1], input)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, out)
+		return
+	}
+	if parts[1] == "recovery" && !draftOperator(r, projectID) {
+		http.Error(w, "operator required", http.StatusForbidden)
+		return
+	}
 	var body controlBody
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		fail(w, errors.New("invalid JSON"))
@@ -191,6 +217,10 @@ func (a *App) handleMissions(w http.ResponseWriter, r *http.Request) {
 	}
 	action := parts[1]
 	if action == "verdict" {
+		if mission.Round > 1 && body.Round != mission.Round {
+			fail(w, errors.New("stale round"))
+			return
+		}
 		// The operator overrules the judge on one check.
 		if body.Percent == nil {
 			fail(w, errors.New("percent is required"))

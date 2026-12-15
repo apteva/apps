@@ -17,7 +17,10 @@ import (
 var errStaleDraft = errors.New("draft changed or no longer available")
 
 func validateDraft(in *CreateInput) error {
-	if strings.TrimSpace(in.Outcome) == "" || len(in.Checks) == 0 || len(in.Checks) > maxChecks {
+	if err := in.normalizePlan(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(in.Outcome) == "" || len(in.Checks) == 0 && in.Mode != continuous || len(in.Checks) > maxChecks {
 		return errors.New("provide an outcome and verifiable checks")
 	}
 	for _, c := range in.Checks {
@@ -25,7 +28,7 @@ func validateDraft(in *CreateInput) error {
 			return errors.New("provide valid checks and weights")
 		}
 	}
-	if in.MaxAgents < 1 || in.Hours <= 0 || in.Hours > 8760 || in.BudgetUSD < 0 {
+	if in.MaxAgents < 1 || in.Hours < 0 || in.Hours == 0 && in.Mode != continuous || in.Hours > 8760 || in.BudgetUSD < 0 {
 		return errors.New("set a specialist limit of at least one, a deadline within a year and a nonnegative spending budget if provided")
 	}
 	if err := in.Budget.clean(in.BudgetUSD); err != nil {
@@ -182,6 +185,9 @@ func (s *store) saveDraft(ctx context.Context, m *Mission, in CreateInput) (*Mis
 			return nil, err
 		}
 	}
+	if err = savePlan(tx, m.ID, in, false); err != nil {
+		return nil, err
+	}
 	if err = writePlan(tx, m.ID, in.Checks, in.Budget); err != nil {
 		return nil, err
 	}
@@ -294,7 +300,26 @@ func (s *store) transitionDraft(ctx context.Context, m *Mission, launch bool) (*
 	status, finished, deadline, started := statusCancelled, now, "", ""
 	if launch {
 		status, finished, started = statusRunning, "", now
-		deadline = t.Add(time.Duration(m.Hours * float64(time.Hour))).Format(time.RFC3339)
+		if m.Hours > 0 {
+			deadline = t.Add(time.Duration(m.Hours * float64(time.Hour))).Format(time.RFC3339)
+		}
+		if m.Mode == continuous {
+			if _, err = tx.Exec("UPDATE missions SET review_due=? WHERE id=?", now, m.ID); err != nil {
+				return nil, err
+			}
+		}
+		if m.Predecessor > 0 {
+			var ok int
+			if tx.QueryRow("SELECT 1 FROM missions WHERE id=? AND project_id=? AND status IN ('done','cancelled','failed')", m.Predecessor, m.ProjectID).Scan(&ok) != nil {
+				return nil, errors.New("predecessor is no longer closed")
+			}
+		}
+		if m.Parent > 0 {
+			var ok int
+			if tx.QueryRow("SELECT 1 FROM missions WHERE id=? AND project_id=? AND status='running' AND mode='continuous'", m.Parent, m.ProjectID).Scan(&ok) != nil {
+				return nil, errors.New("parent is not active")
+			}
+		}
 	}
 	res, err := tx.Exec(`UPDATE missions SET status=?,draft_revision='',lead_agent_id=?,judge_agent_id=?,deadline_at=?,
 		updated_at=?,last_activity_at=?,spend_scanned_at=?,finished_at=?,lead_name='',judge_name=''

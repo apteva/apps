@@ -31,6 +31,15 @@ const (
 var errNotFound = errors.New("mission not found")
 
 type Mission struct {
+	Plan
+	ReviewState
+	Mode           string   `json:"mode"`
+	Round          int      `json:"round"`
+	Revision       int      `json:"agreement_revision"`
+	Health         string   `json:"health,omitempty"`
+	Due            string   `json:"next_review_at,omitempty"`
+	Freshness      string   `json:"freshness,omitempty"`
+	Notice         int      `json:"review_notice,omitempty"`
 	ID             int64    `json:"id"`
 	ProjectID      string   `json:"project_id"`
 	Title          string   `json:"title"`
@@ -105,6 +114,8 @@ type CheckInput struct {
 }
 
 type CreateInput struct {
+	Plan
+	Mode           string
 	activityLead   int64
 	activityTrace  string
 	ProjectID      string
@@ -144,6 +155,9 @@ func cleanStrings(values []string) []string {
 }
 
 func (s *store) Create(in CreateInput) (*Mission, bool, error) {
+	if err := in.normalizePlan(); err != nil {
+		return nil, false, err
+	}
 	in.Outcome = strings.TrimSpace(in.Outcome)
 	in.Title = strings.TrimSpace(in.Title)
 	if in.Outcome == "" {
@@ -166,7 +180,7 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 		}
 		checks = append(checks, check)
 	}
-	if len(checks) == 0 {
+	if len(checks) == 0 && in.Mode != continuous {
 		return nil, false, errors.New("at least one check is required: a statement that is plainly true when the mission is done")
 	}
 	if len(checks) > maxChecks {
@@ -220,6 +234,9 @@ func (s *store) Create(in CreateInput) (*Mission, bool, error) {
 		return nil, false, err
 	}
 	id, _ := res.LastInsertId()
+	if err := savePlan(tx, id, in, true); err != nil {
+		return nil, false, err
+	}
 	if err := writePlan(tx, id, checks, in.Budget); err != nil {
 		return nil, false, err
 	}
@@ -256,22 +273,32 @@ func recordStart(tx *sql.Tx, id, author int64, outcome string, lead int64, trace
 	if err := queueEvent(tx, "mission.assigned", missionEvent{MissionID: id, Lead: lead, Trace: trace}); err != nil {
 		return err
 	}
+	if err := syncTargets(tx, id); err != nil {
+		return err
+	}
 	return queueEvent(tx, "mission.state_changed", missionEvent{MissionID: id, From: from, To: statusRunning})
 }
 
-const missionColumns = `id,project_id,title,outcome,status,waiting_reason,lead_agent_id,judge_agent_id,created_by_agent,budget_usd,deadline_at,max_agents,approvals_json,keep_team,stall_minutes,spent_usd,spend_known,spend_unpriced,spend_scanned_at,last_activity_at,stall_nudges,report,created_at,updated_at,finished_at,draft_revision,hours,lead_name,judge_name`
+const missionColumns = `id,project_id,title,outcome,status,waiting_reason,lead_agent_id,judge_agent_id,created_by_agent,budget_usd,deadline_at,max_agents,approvals_json,keep_team,stall_minutes,spent_usd,spend_known,spend_unpriced,spend_scanned_at,last_activity_at,stall_nudges,report,created_at,updated_at,finished_at,draft_revision,hours,lead_name,judge_name,mode,round,agreement_revision,plan,review_state,review_due,review_notice`
 
 type rowScanner interface{ Scan(...any) error }
 
 func scanMission(row rowScanner) (*Mission, error) {
 	var m Mission
-	var approvals string
+	var approvals, plan, state string
 	var keep, known, unpriced int
 	if err := row.Scan(&m.ID, &m.ProjectID, &m.Title, &m.Outcome, &m.Status, &m.WaitingReason, &m.LeadAgentID, &m.JudgeAgentID, &m.CreatedByAgent,
 		&m.BudgetUSD, &m.DeadlineAt, &m.MaxAgents, &approvals, &keep, &m.StallMinutes, &m.SpentUSD, &known, &unpriced, &m.SpendScannedAt, &m.LastActivityAt,
-		&m.StallNudges, &m.Report, &m.CreatedAt, &m.UpdatedAt, &m.FinishedAt, &m.DraftRevision, &m.Hours, &m.LeadName, &m.JudgeName); err != nil {
+		&m.StallNudges, &m.Report, &m.CreatedAt, &m.UpdatedAt, &m.FinishedAt, &m.DraftRevision, &m.Hours, &m.LeadName, &m.JudgeName, &m.Mode, &m.Round, &m.Revision, &plan, &state, &m.Due, &m.Notice); err != nil {
 		return nil, err
 	}
+	if err := json.Unmarshal([]byte(plan), &m.Plan); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(state), &m.ReviewState); err != nil {
+		return nil, err
+	}
+	m.refreshHealth(time.Now())
 	_ = json.Unmarshal([]byte(approvals), &m.Approvals)
 	if m.Approvals == nil {
 		m.Approvals = []string{}
@@ -499,6 +526,16 @@ func setStatus(tx *sql.Tx, id int64, status, reason string) error {
 		return err
 	}
 	if previous != status {
+		due := ""
+		if status == statusRunning {
+			due = nowUTC()
+		}
+		if _, err = tx.Exec("UPDATE missions SET review_due=?,review_notice=0,last_request_at='',review_state=json_set(json_remove(review_state,'$.pending_review','$.pending_event','$.review_recovery'),'$.needs_baseline',json(CASE WHEN ?='running' THEN 'true' ELSE 'false' END)) WHERE id=? AND mode='continuous'", due, status, id); err != nil {
+			return err
+		}
+		if err := syncTargets(tx, id); err != nil {
+			return err
+		}
 		if err := queueEvent(tx, "mission.state_changed", missionEvent{MissionID: id, From: previous, To: status}); err != nil {
 			return err
 		}
@@ -517,7 +554,11 @@ func (s *store) SetLimits(m *Mission, in BudgetInput) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`UPDATE missions SET budget_usd=?,deadline_at=?,max_agents=?,updated_at=? WHERE id=?`, m.BudgetUSD, m.DeadlineAt, m.MaxAgents, nowUTC(), m.ID); err != nil {
+	plan, err := json.Marshal(m.Plan)
+	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`UPDATE missions SET budget_usd=?,deadline_at=?,max_agents=?,updated_at=?,plan=? WHERE id=?`, m.BudgetUSD, m.DeadlineAt, m.MaxAgents, nowUTC(), string(plan), m.ID); err != nil {
 		return err
 	}
 	if err = writeBudget(tx, m.ID, in); err != nil {

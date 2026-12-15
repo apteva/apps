@@ -1,0 +1,21 @@
+name: missions-lifecycle
+description: Reopen a delivery, launch its linked oversight, amend the target, complete a child and hand over responsibility.
+timeout: 26m
+max_iterations: 225
+setup:
+  app:
+    path: .
+    spawnable: true
+  apps:
+    - path: ./scenarios/campaign
+  agents: 2
+  driver: [go, -C, .., test, -tags=scenario, -run, '^TestScenario_MissionLifecycle$', -v, -count=1, -timeout=27m, .]
+directive: |
+  Wait for mission briefs and follow them. This is a closed local simulation. Work on the specific mission ID in each brief.
+  Never spend, publish or contact anyone externally. Do not poll.
+budget:
+  total_tokens: 2200000
+trajectory_assert:
+  - tool_called_with: {tool: mission_finish, min_count: 3, success: true}
+  - tool_called_with: {tool: mission_review, min_count: 3, success: true}
+  - tool_called_with: {tool: campaign_sales, min_count: 5, success: true}

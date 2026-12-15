@@ -30,14 +30,15 @@ func (a *App) controlTools() []sdk.Tool {
 	}
 	return []sdk.Tool{
 		makeTool("mission_set_limits", "limits", "Change only requested limits on an open mission. Zero removes a budget or pace. Omitted values stay unchanged. Does not resume a held mission.", map[string]any{
-			"budget_tokens": map[string]any{"type": "integer", "minimum": 0, "description": "Total tokens for the team, not additional tokens. Zero removes this limit."},
-			"budget_usd":    map[string]any{"type": "number", "minimum": 0, "description": "Total measured USD. Zero removes this limit."},
-			"hard_stop":     map[string]any{"type": "boolean", "description": "Wait at measured totals. Only enable if requested."},
-			"pace_amount":   map[string]any{"type": "number", "minimum": 0},
-			"pace_unit":     map[string]any{"type": "string", "enum": []string{"tokens", "usd"}},
-			"pace_window":   map[string]any{"type": "string", "enum": []string{"hour", "day"}},
-			"add_hours":     map[string]any{"type": "number", "exclusiveMinimum": 0, "maximum": 8760, "description": "Extend the current deadline, or from now if expired."},
-			"max_agents":    map[string]any{"type": "integer", "minimum": 1, "description": "Maximum number of specialists, excluding lead and judge."},
+			"recurring_budget": recurringSchema(),
+			"budget_tokens":    map[string]any{"type": "integer", "minimum": 0, "description": "Total tokens for the team, not additional tokens. Zero removes this limit."},
+			"budget_usd":       map[string]any{"type": "number", "minimum": 0, "description": "Total measured USD. Zero removes this limit."},
+			"hard_stop":        map[string]any{"type": "boolean", "description": "Wait at measured totals. Only enable if requested."},
+			"pace_amount":      map[string]any{"type": "number", "minimum": 0},
+			"pace_unit":        map[string]any{"type": "string", "enum": []string{"tokens", "usd"}},
+			"pace_window":      map[string]any{"type": "string", "enum": []string{"hour", "day"}},
+			"add_hours":        map[string]any{"type": "number", "exclusiveMinimum": 0, "maximum": 8760, "description": "Extend the current deadline, or from now if expired."},
+			"max_agents":       map[string]any{"type": "integer", "minimum": 1, "description": "Maximum number of specialists, excluding lead and judge."},
 		}),
 		makeTool("mission_resume", "resume", "Resume an existing paused or waiting mission. Resuming does not approve any gated action. Never start a replacement mission.", nil),
 	}
@@ -64,7 +65,7 @@ func (a *App) chatControl(ctx context.Context, app *sdk.AppCtx, name, action str
 		return nil, errors.New("provide a valid mission_id, control_revision and correctly typed arguments")
 	}
 	if action == "limits" {
-		if req.BudgetTokens == nil && req.BudgetUSD == nil && req.MaxAgents == nil && req.HardStop == nil && req.PaceAmount == nil && req.AddHours == 0 {
+		if req.Recurring == nil && req.BudgetTokens == nil && req.BudgetUSD == nil && req.MaxAgents == nil && req.HardStop == nil && req.PaceAmount == nil && req.AddHours == 0 {
 			return nil, errors.New("provide at least one limit to change")
 		}
 		if _, ok := args["add_hours"]; ok && req.AddHours <= 0 {

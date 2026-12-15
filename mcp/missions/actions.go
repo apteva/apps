@@ -12,11 +12,20 @@ import (
 // The operations below are shared by the agent tools and the operator's page.
 // actor is the calling agent, or 0 for the operator.
 
+type Relation struct {
+	ID     int64  `json:"id"`
+	Status string `json:"status"`
+}
 type Bundle struct {
-	ControlRevision int64    `json:"control_revision,omitempty"`
-	Mission         *Mission `json:"mission"`
-	Checks          []Check  `json:"checks"`
-	Team            []Member `json:"team"`
+	SubscriptionPending bool         `json:"subscription_pending,omitempty"`
+	Trends              []Trend      `json:"trends,omitempty"`
+	Related             []Relation   `json:"related,omitempty"`
+	Reviews             []Assessment `json:"reviews,omitempty"`
+	Changes             []History    `json:"history,omitempty"`
+	ControlRevision     int64        `json:"control_revision,omitempty"`
+	Mission             *Mission     `json:"mission"`
+	Checks              []Check      `json:"checks"`
+	Team                []Member     `json:"team"`
 	// Budget is where the mission stands against its targets.
 	Budget *Budget `json:"budget,omitempty"`
 	Events []Event `json:"events"`
@@ -38,6 +47,9 @@ func (a *App) bundle(app *sdk.AppCtx, m *Mission) (*Bundle, error) {
 		return nil, err
 	}
 	out := &Bundle{Mission: m, Checks: checks, Events: events, Team: []Member{}, Budget: m.Budget}
+	if err := a.store.history(out); err != nil {
+		return nil, err
+	}
 	if open(m) && len(events) > 0 {
 		out.ControlRevision = events[0].ID
 	}
@@ -90,6 +102,9 @@ func (a *App) start(app *sdk.AppCtx, in CreateInput) (*Mission, bool, error) {
 }
 
 func (a *App) briefTeam(app *sdk.AppCtx, mission *Mission) error {
+	if mission.Mode == continuous {
+		a.flushSubscriptions(app)
+	}
 	checks, err := a.store.Checks(mission.ID)
 	if err != nil {
 		return err
@@ -97,18 +112,28 @@ func (a *App) briefTeam(app *sdk.AppCtx, mission *Mission) error {
 	// The lead is told even when it started the mission itself: the event is
 	// what its work on the mission begins from.
 	a.tell(app, mission, mission.LeadAgentID, a.brief(mission, checks))
+	if mission.Mode == continuous {
+		if mission.JudgeAgentID != mission.LeadAgentID {
+			a.tell(app, mission, mission.JudgeAgentID, "You review ongoing observations. Use mission_get and mission_review to verify or reject each pending review. Never finish this mission.")
+		}
+		return nil
+	}
 	if mission.JudgeAgentID != mission.LeadAgentID {
-		a.tell(app, mission, mission.JudgeAgentID, "you are the judge. Review related checks together. Score them in one mission_check checks array with a short reason each, or use mission_finish with checks for final scores. Reuse existing evidence. Read the mission with mission_get. Give 100 only for what you verified yourself; when you cannot verify a claim, score what is proven and say what is missing. The team list in mission_get is what the platform reports: an agent that is not on it does not exist for this mission.")
+		a.tell(app, mission, mission.JudgeAgentID, "you are the judge. For reopened work, include the current round from mission_get on every write. Review related checks together. Score them in one mission_check checks array with a short reason each, or use mission_finish with checks for final scores. Reuse existing evidence. Read the mission with mission_get. Give 100 only for what you verified yourself; when you cannot verify a claim, score what is proven and say what is missing. The team list in mission_get is what the platform reports: an agent that is not on it does not exist for this mission.")
 	}
 	return nil
 }
 
 func (a *App) report(m *Mission, actor int64, kind, text string) error {
+	round, revision := m.Round, m.Revision
 	a.watching.Lock()
 	defer a.watching.Unlock()
 	m, err := a.store.Get(m.ProjectID, m.ID)
 	if err != nil {
 		return err
+	}
+	if m.Round != round || m.Revision != revision {
+		return errors.New("mission changed")
 	}
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -168,7 +193,11 @@ func (a *App) buildReport(m *Mission, summary string) (string, error) {
 	}
 	percent, _ := a.store.percent(m.ID)
 	var b strings.Builder
-	fmt.Fprintf(&b, "# %s\n\nOutcome: %s\n\nResult: %s at %d%%.", m.Title, m.Outcome, m.Status, percent)
+	if m.Mode == continuous {
+		fmt.Fprintf(&b, "# %s\n\n%s\n\n%s · Last health %s", m.Title, m.Outcome, m.Status, m.Health)
+	} else {
+		fmt.Fprintf(&b, "# %s\n\nOutcome: %s\n\nResult: %s at %d%%.", m.Title, m.Outcome, m.Status, percent)
+	}
 	if m.SpendKnown {
 		fmt.Fprintf(&b, " Spend: %s", money(m.SpentUSD))
 		if m.BudgetUSD > 0 {
@@ -179,7 +208,9 @@ func (a *App) buildReport(m *Mission, summary string) (string, error) {
 	if summary = strings.TrimSpace(summary); summary != "" {
 		b.WriteString("\n\n" + summary)
 	}
-	b.WriteString("\n\n## Checks\n")
+	if len(checks) > 0 {
+		b.WriteString("\n\n## Checks\n")
+	}
 	for _, check := range checks {
 		fmt.Fprintf(&b, "\n%d. %s: %d%%", check.Position, check.Statement, check.Percent)
 		if check.Reason != "" {
@@ -212,6 +243,9 @@ func (a *App) control(app *sdk.AppCtx, m *Mission, action string, body controlBo
 	if err != nil {
 		return err
 	}
+	if m.Round != fresh.Round || fresh.Round > 1 && body.Round != fresh.Round {
+		return errors.New("stale round")
+	}
 	return a.applyControl(app, fresh, action, body)
 }
 
@@ -220,7 +254,12 @@ func (a *App) applyControl(app *sdk.AppCtx, m *Mission, action string, body cont
 	if !open(m) {
 		return fmt.Errorf("mission %d is %s", m.ID, m.Status)
 	}
+	if m.Mode == continuous {
+		defer a.flushSubscriptions(app)
+	}
 	switch action {
+	case "recovery":
+		return a.store.setRecovery(m, body.AutoRecovery)
 	case "pause":
 		if m.Status == statusPaused {
 			return nil
@@ -244,8 +283,25 @@ func (a *App) applyControl(app *sdk.AppCtx, m *Mission, action string, body cont
 		if err := a.store.AddEvent(m, "status", body.actor, "Resumed by the operator"); err != nil {
 			return err
 		}
+		if m.Mode == continuous {
+			a.tell(app, m, m.LeadAgentID, "Operator resumed oversight. Recheck all limits before resuming the team. "+continuousBrief)
+			return nil
+		}
 		a.tell(app, m, m.LeadAgentID, fmt.Sprintf("the operator resumed the mission. Read mission_get for updated limits and approval requirements. Resume every agent carrying the label %s and continue. %s", m.Label, communicationGuidance))
 	case "limits":
+		if body.Recurring != nil {
+			if body.Recurring.Period == "off" {
+				if body.Recurring.Tokens != 0 || body.Recurring.USD != 0 || body.Recurring.HardStop {
+					return errors.New("off cannot include limits")
+				}
+				m.Recurring = nil
+			} else {
+				if err := body.Recurring.validate(); err != nil {
+					return err
+				}
+				m.Recurring = body.Recurring
+			}
+		}
 		budget, deadline := m.BudgetUSD, m.DeadlineAt
 		if body.MaxAgents != nil {
 			if *body.MaxAgents < 1 {
@@ -318,6 +374,9 @@ func (a *App) applyControl(app *sdk.AppCtx, m *Mission, action string, body cont
 		}
 		// A hard stop the mission is already past holds now, not at the
 		// next watch pass.
+		if m.Status == statusRunning && m.Budget.periodHold() {
+			return a.hold(app, m, "recurring_budget", m.Budget.Period.text())
+		}
 		if m.Status == statusRunning && m.Budget.HardStop && m.Budget.Over {
 			return a.hold(app, m, "budget", "The budget is used up. "+m.Budget.Line)
 		}
@@ -335,6 +394,9 @@ func (a *App) applyControl(app *sdk.AppCtx, m *Mission, action string, body cont
 }
 
 type controlBody struct {
+	AutoRecovery *bool            `json:"auto_recovery"`
+	Recurring    *RecurringBudget `json:"recurring_budget"`
+	Round        int              `json:"round"`
 	actor        int64
 	MaxAgents    *int     `json:"max_agents"`
 	Text         string   `json:"text"`
@@ -352,6 +414,9 @@ type controlBody struct {
 
 // overLimit says why a mission cannot run, if a limit is already reached.
 func (a *App) overLimit(app *sdk.AppCtx, m *Mission) error {
+	if m.Budget.periodHold() {
+		return errors.New("recurring compute budget exhausted, wait for the next window or raise the limit before resuming")
+	}
 	if m.Budget != nil && m.Budget.HardStop && m.Budget.Over {
 		return errors.New("the budget is used up; raise or remove the limit before resuming")
 	}

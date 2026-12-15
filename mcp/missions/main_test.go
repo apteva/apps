@@ -31,10 +31,11 @@ const (
 // telemetry.
 type platform struct {
 	tk.BasePlatformClient
-	mu     sync.Mutex
-	agents []sdk.PlatformAgent
-	sent   []sentEvent
-	costs  []sdk.TelemetryStreamEvent
+	mu      sync.Mutex
+	agents  []sdk.PlatformAgent
+	sent    []sentEvent
+	sendErr error
+	costs   []sdk.TelemetryStreamEvent
 }
 
 type sentEvent struct {
@@ -51,6 +52,9 @@ func (p *platform) ListAgents(string) ([]sdk.PlatformAgent, error) {
 func (p *platform) SendEvent(agentID int64, message string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.sendErr != nil {
+		return p.sendErr
+	}
 	p.sent = append(p.sent, sentEvent{agentID, message})
 	return nil
 }
@@ -211,7 +215,7 @@ func TestManifestMatchesRuntime(t *testing.T) {
 	if len(runtime.Requires.Apps) != 0 {
 		t.Fatalf("Missions must not require another app: %+v", runtime.Requires.Apps)
 	}
-	want := []string{"mission_start", "mission_get", "mission_report", "mission_check", "mission_finish", "mission_preview", "mission_list", "mission_launch", "mission_set_limits", "mission_resume"}
+	want := []string{"mission_start", "mission_get", "mission_report", "mission_check", "mission_finish", "mission_preview", "mission_list", "mission_launch", "mission_set_limits", "mission_resume", "mission_review", "mission_commitments", "mission_review_now", "mission_change_preview", "mission_change_apply"}
 	var declared, served []string
 	for _, tool := range runtime.Provides.MCPTools {
 		declared = append(declared, tool.Name)

@@ -1,0 +1,21 @@
+name: missions-shared-lead
+description: One lead manages two review commitments. An independent reviewer verifies a zero denominator.
+timeout: 14m
+max_iterations: 100
+setup:
+  app:
+    path: .
+    spawnable: true
+  apps:
+    - path: ./scenarios/campaign
+  agents: 2
+  driver: [go, -C, .., test, -tags=scenario, -run, '^TestScenario_SharedLead$', -v, -count=1, -timeout=15m, .]
+directive: |
+  Wait for a mission brief. Work only on that mission. This is a closed simulation.
+  Never spend, publish or contact anyone externally. Do not poll.
+budget:
+  total_tokens: 1200000
+trajectory_assert:
+  - tool_called_with: {tool: campaign_sales, min_count: 3, success: true}
+  - tool_called_with: {tool: mission_review, min_count: 3, success: true}
+  - tool_called_with: {tool: mission_commitments, success: true}
