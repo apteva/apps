@@ -2,8 +2,10 @@ schema: apteva-app/v1
 
 name: workflows
 display_name: Workflows
-version: 0.5.3
+version: 0.6.0
 description: |
+  Home widgets show 24-hour activity, live step progress, recent results
+  and upcoming Workflows tool calls scheduled by Jobs.
   Deterministic, on-demand pipelines. A workflow is a YAML/JSON
   graph of steps (http, function, app, integration, emit, branch).
   Triggered manually, through HTTP, or by another app's event stream;
@@ -23,6 +25,10 @@ scopes: [project, global]
 min_apteva_version: "0.18.0"
 
 requires:
+  apps:
+    - name: jobs
+      optional: true
+      reason: Show upcoming workflow schedules on Home.
   permissions:
     - db.write.app
     - net.egress
@@ -84,12 +90,33 @@ provides:
       label: Workflows
       icon: git-branch
       entry: /ui/WorkflowsPanel.mjs
+  ui_components:
+    - name: workflow-overview
+      label: Workflow overview
+      description: Active workflows, executions, success rate and hourly activity over the last 24 hours.
+      entry: /ui/WorkflowOverviewWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      suggested: true
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
+    - name: workflow-runs
+      label: Workflow runs
+      description: Watch live steps, see upcoming Jobs schedules and inspect recent workflow results.
+      entry: /ui/WorkflowRunsWidget.mjs
+      slots: [dashboard.home]
+      dashboard_scopes: [project, global]
+      suggested: true
+      visibility: project
+      supported_sizes: [half, full]
+      default_size: half
 
 runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: workflows/v0.5.3
+    ref: workflows/v0.6.0
     entry: mcp/workflows
   port: 8080
   health_check: /subscriber/health

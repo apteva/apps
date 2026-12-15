@@ -431,6 +431,15 @@ function ProjectPanel({ projectId, installId }: NativePanelProps) {
     if (runStageFilter) setRunStageFilter("");
     else loadDetail(id);
   };
+  // Home links are scoped to the same project and installation.
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search);
+    const id = Number(q.get("workflow_id"));
+    if (q.get("project_id") !== projectId || !Number.isSafeInteger(id) || id < 1) return;
+    if (q.has("install_id") && q.get("install_id") !== String(installId)) return;
+    select(id);
+  }, []); // ProjectPanel remounts on project or installation change.
+
   const closeDetail = () => {
     openID.current = null;
     detailRequest.current++;
