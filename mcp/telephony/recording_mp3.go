@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	_ "embed"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -231,6 +232,18 @@ func convertMP3With(ctx context.Context, sourcePath, destPath string, expectedCh
 		return 0, io.ErrUnexpectedEOF
 	}
 
+	// Estimate both tracks independently. Rewind for the streaming pass shared
+	// by native LAME and the portable encoder. Never sum the two channels.
+	var gains []float64
+	if info.Channels == 2 {
+		gains, err = recordingChannelGains(source, info, ctx)
+		if err != nil {
+			return 0, err
+		}
+		if _, err = source.Seek(info.DataOffset, io.SeekStart); err != nil {
+			return 0, err
+		}
+	}
 	var encoder *mp3Encoder
 	if factory != nil {
 		encoder, err = factory(info)
@@ -272,6 +285,15 @@ func convertMP3With(ctx context.Context, sourcePath, destPath string, expectedCh
 		n := min(int64(len(buffer)), remaining)
 		if _, err := io.ReadFull(source, buffer[:n]); err != nil {
 			return 0, err
+		}
+		if gains != nil {
+			if n%4 != 0 {
+				return 0, io.ErrUnexpectedEOF
+			}
+			for i := 0; i < int(n); i += 2 {
+				sample := int16(binary.LittleEndian.Uint16(buffer[i:]))
+				binary.LittleEndian.PutUint16(buffer[i:], uint16(compressRecordingSample(float64(sample)*gains[(i/2)%2])))
+			}
 		}
 		produced, err := encoder.encode(buffer[:n])
 		if err != nil {

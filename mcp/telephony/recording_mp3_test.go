@@ -452,3 +452,55 @@ func TestRecordingMP3ImportConversionFailureRetainsOriginal(t *testing.T) {
 		t.Fatal("failed conversion leaked files or permits")
 	}
 }
+
+func TestRecordingMP3StoredLevels(t *testing.T) {
+	f := writeMP3TestWAV(t, 2, 24000, 3)
+	buf, e := os.ReadFile(f)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for i := 46; i < len(buf); i += 4 {
+		binary.LittleEndian.PutUint16(buf[i:], uint16(int16(binary.LittleEndian.Uint16(buf[i:]))/8))
+	}
+	if e = os.WriteFile(f, buf, 0600); e != nil {
+		t.Fatal(e)
+	}
+	enc, _, e := prepareRecordingStorage(t.Context(), f, "wav", "mp3", 2)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer os.Remove(enc)
+	dec, e := decodeRecordingMP3(t.Context(), enc, 2)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer os.Remove(dec)
+	for i, path := range []string{f, dec} {
+		file, e := os.Open(path)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer file.Close()
+		info, e := inspectPCM16WAV(file)
+		if e != nil || info.Channels != 2 {
+			t.Fatal(e, info)
+		}
+		var a, b float64
+		if e = forEachWAVFrame(file, info, func(s []int16) error {
+			a += float64(s[0]) * float64(s[0])
+			b += float64(s[1]) * float64(s[1])
+			return nil
+		}); e != nil {
+			t.Fatal(e)
+		}
+		gains, e := recordingChannelGains(file, info)
+		if e != nil {
+			t.Fatal(e)
+		}
+		gap := 10 * math.Log10(a/b)
+		if math.IsNaN(gap) || (i == 0 && gap < 17) || (i == 1 && math.Abs(gap) > 1) {
+			t.Fatalf("stage %d gap %.2f", i, gap)
+		}
+		t.Logf("stage=%d channels=%d gap=%.2fdB variant correction=%.2fdB", i, info.Channels, 10*math.Log10(a/b), 20*math.Log10(gains[1]/gains[0]))
+	}
+}

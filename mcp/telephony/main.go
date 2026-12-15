@@ -49,7 +49,7 @@ const manifestYAML = `schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.39.0
+version: 0.40.0
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -283,6 +283,7 @@ provides:
     - { name: telephony.routing.offer.offered, description: "Durable correlated routing outcome: offer.offered.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.offer.declined, description: "Durable correlated routing outcome: offer.declined.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.offer.acknowledged, description: "Durable correlated routing outcome: offer.acknowledged.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
+    - { name: telephony.routing.offer.answer_refused, description: "An offered call could not be claimed.", payload: { event_id: string, revision: integer, call_id: string, reason: string, automatic: boolean, occurred_at: string } }
     - { name: telephony.routing.offer.claimed, description: "Durable correlated routing outcome: offer.claimed.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.offer.answerer, description: "Durable correlated routing outcome: offer.answerer.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
     - { name: telephony.routing.offer.failed, description: "Durable correlated routing outcome: offer.failed.", payload: { event_id: string, revision: integer, call_id: string, decision_id: string, reservation_id: string, destination_id: string, answering_identity: object, occurred_at: string } }
@@ -520,7 +521,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.39.0
+    ref: telephony/v0.40.0
     entry: mcp/telephony
   port: 8080
   health_check: /health
@@ -536,6 +537,7 @@ config_schema:
   - { name: softphone_webrtc_enabled, type: boolean, default: false, label: "Enable optional WebRTC softphone", description: "Enable browser Opus/RTP media. The built-in panel prefers WebRTC when available; embedded clients choose their transport. Requires reachable ICE/UDP or configured TURN." }
   - { name: softphone_webrtc_path_recovery, type: boolean, default: false, label: "Restart a stalled WebRTC audio path", description: "When a browser reports its audio path disconnected for 3 seconds, try an ICE restart on the existing connection. If signaling does not answer and audio has stopped, reconnect at once instead of waiting. Applies to new browser connections." }
   - { name: softphone_webrtc_handover, type: boolean, default: false, label: "Keep audio during a signaling reconnect", description: "When signaling drops while WebRTC audio is still flowing, keep the current audio until a replacement connection is ready, for up to 20 seconds. Revocation, takeover, lease expiry and hangup still stop it at once. Applies to new browser connections." }
+  - { name: recording_balance_history, type: boolean, default: false, label: "Balance older stereo MP3s overnight", description: "Save a separate balanced copy of older Telephony stereo MP3s while idle, one every five minutes from 01:00 to 05:00 UTC. Keeps originals and uses additional private Storage." }
   - { name: softphone_webrtc_standby, type: boolean, default: true, label: "Connect audio while a call rings", description: "A browser that is offered a call opens its WebRTC audio connection while the call rings, so answering only claims the call. The connection carries nothing until this browser answers; the caller is connected only once its microphone is attached. Turn off to connect after answering instead." }
   - { name: softphone_webrtc_receive_estimator, type: select, options: ["fixed", "distribution"], default: "distribution", label: "WebRTC receive delay estimator", description: "Optional bounded delay-distribution adaptation (60–100 ms) for new browser and coaching receive sessions. Timeline recovery is automatic in both modes. Existing 320 ms rejection and 250 ms downstream age limits remain." }
   - { name: softphone_webrtc_encoder_input_rate, type: select, options: ["48000", "24000"], default: "48000", label: "WebRTC Opus encoder input rate", description: "48000 preserves existing conversion. Optional 24000 encodes native Opus directly from PCM. Portable fallback retains 48000. Applies to new call, listening and coaching media connections; RTP clock stays 48000." }
@@ -643,6 +645,7 @@ type App struct {
 	installID           int64
 	sip                 sipRuntimeHolder
 	autoAnswerMu        sync.Mutex
+	autoPickups         sync.Map // autoPickupKey to call ID
 	pickupTimings       sync.Map // call ID → *pickupTiming
 	softphoneStandbys   softphoneStandbyRegistry
 	softphones          softphoneRegistry
@@ -828,6 +831,7 @@ func (a *App) Workers() []sdk.Worker {
 		{Name: "call-transfers", Schedule: "@every 1s", Run: a.runCallTransfers},
 		{Name: "call-queues", Schedule: "@every 5s", Run: a.runQueueSweep},
 		{Name: "routing-reconciliation", Schedule: "@every 30s", Run: a.runRoutingReconciliation},
+		{Workload: "recording_import", Name: "recording-balance-history", Schedule: "@every 5m", Run: a.runRecordingBalance},
 		{Workload: "maintenance", Name: "historical-housekeeping", Schedule: "@every 1m", Run: a.runHousekeeping},
 		{
 			Name:     "call-auto-answer",

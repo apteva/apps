@@ -3,7 +3,7 @@ import type {SoftphoneAudioOptions} from "./softphone-audio";
 import { measureAudioSetup } from "./audio-setup";
 import type { MediaSessionEvent } from "../frontend/src/media-lease";
 
-export interface PreparedAudioDevices { stream: MediaStream; context: AudioContext }
+export interface PreparedAudioDevices { stream: MediaStream; context: AudioContext; workletReady?: boolean }
 export const AUDIO_PREFLIGHT_TIMEOUT_MS = 10000;
 
 /** Own devices until one transport takes them. Start playback permission in
@@ -14,15 +14,16 @@ export class AudioPreparation {
   private stream?: MediaStream;
   private cancelled = false;
   private completed = false;
+  private workletReady = false;
   private cancelWait?: () => void;
 
   constructor(constraints: MediaTrackConstraints, contextOptions: AudioContextOptions,
-              emit?: (event: MediaSessionEvent) => void) {
-    this.ready = this.prepare(constraints, contextOptions, emit);
+              emit?: (event: MediaSessionEvent) => void, load?: (context: AudioContext) => Promise<void>) {
+    this.ready = this.prepare(constraints, contextOptions, emit, load);
   }
 
   private async prepare(constraints: MediaTrackConstraints, options: AudioContextOptions,
-                        emit?: (event: MediaSessionEvent) => void): Promise<void> {
+                        emit?: (event: MediaSessionEvent) => void, load?: (context: AudioContext) => Promise<void>): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       try { this.context = new AudioContext(options); }
@@ -38,13 +39,14 @@ export class AudioPreparation {
         if (!stream.getAudioTracks().some(track => track.readyState === "live")) throw Error("Microphone is unavailable");
       });
       await Promise.race([
-        Promise.all([playback, microphone]),
+        Promise.all([playback, microphone, load?.(context)]),
         new Promise<never>((_, reject) => {
           this.cancelWait = () => reject(Error("Audio preparation cancelled"));
           timer = setTimeout(() => reject(Error("Microphone or playback setup timed out. Check browser permissions and try again.")), AUDIO_PREFLIGHT_TIMEOUT_MS);
         }),
       ]);
       if (this.cancelled || context.state !== "running") throw Error("Browser audio is paused. Click Answer again to enable audio.");
+      this.workletReady = Boolean(load);
       this.completed = true;
     } catch (error) { this.cancel(); throw error; }
     finally { clearTimeout(timer); this.cancelWait = undefined; }
@@ -61,7 +63,7 @@ export class AudioPreparation {
   take(): PreparedAudioDevices {
     if (!this.completed || this.cancelled || !this.stream || !this.context) throw Error("Audio preparation is unavailable");
     if (!this.stream.getAudioTracks().some(track => track.readyState === "live")) throw Error("Microphone disconnected before audio setup. Select a microphone and try again.");
-    const devices = {stream:this.stream, context:this.context};
+    const devices = {stream:this.stream, context:this.context, workletReady:this.workletReady};
     this.stream = undefined; this.context = undefined;
     return devices;
   }

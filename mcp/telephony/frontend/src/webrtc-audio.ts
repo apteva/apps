@@ -349,9 +349,9 @@ export class WebRTCAudioConnection implements AudioConnection {
     context.onstatechange=()=>{this.runtime.context(context.state);this.updateLiveState();};
     this.runtime.context(context.state);if(context.state!=="running")await measureAudioSetup("audio_context", event=>this.recordSessionEvent(event), ()=>context.resume());this.guard(generation);
     if(options.outputDeviceId && "setSinkId" in context) await (context as AudioContext & {setSinkId(id:string):Promise<void>}).setSinkId(options.outputDeviceId);
-    await measureAudioSetup("audio_worklet", event=>this.recordSessionEvent(event), ()=>context.audioWorklet.addModule(this.workletURL!));this.guard(generation);
+    if(!prepared?.workletReady)await measureAudioSetup("audio_worklet", event=>this.recordSessionEvent(event), ()=>context.audioWorklet.addModule(this.workletURL!));this.guard(generation);
     this.diagnostics.audioContextRate=context.sampleRate;
-    this.capture=new AudioWorkletNode(context,"softphone-capture",{outputChannelCount:[1],processorOptions:{nativeOutput:true,inputGainDB:options.inputGainDB,highpassFilter:options.highpassFilter}});
+    this.capture=new AudioWorkletNode(context,"softphone-capture",{outputChannelCount:[1],processorOptions:{nativeOutput:true,speechLeveling:options.speechLeveling!==false&&!options.autoGainControl,inputGainDB:options.inputGainDB,highpassFilter:options.highpassFilter}});
     this.destination=context.createMediaStreamDestination();
     // Keep the processed mono signal mono. A stereo destination with a silent
     // second channel halves its level when the native encoder downmixes it.
@@ -359,6 +359,7 @@ export class WebRTCAudioConnection implements AudioConnection {
     context.createMediaStreamSource(stream).connect(this.capture).connect(this.destination);
     this.capture.port.onmessage=e=>{if(e.data?.type==="capture.stats") {
       const db=(v:number)=>v>0?20*Math.log10(v):null;
+      this.diagnostics.micAutomaticGainDb=e.data.automatic_gain_db;this.diagnostics.micSpeechActive=e.data.speech_active;
       this.diagnostics.micActiveRmsDbfs=db(e.data.active_rms);this.diagnostics.micPeakDbfs=db(e.data.pre_peak);
       this.diagnostics.micPostPeakDbfs=db(e.data.post_peak);this.diagnostics.micLimiterReductionDb=e.data.limiter_reduction_db??0;
       let speaker=0;if(this.speakerMeter){const samples=new Float32Array(this.speakerMeter.fftSize);this.speakerMeter.getFloatTimeDomainData(samples);speaker=Math.sqrt(samples.reduce((n,v)=>n+v*v,0)/samples.length);}

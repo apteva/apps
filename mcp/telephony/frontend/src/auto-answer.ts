@@ -14,11 +14,12 @@ const defaultLeaseMs=30000;
 /** A check-in that may work if repeated: no response, a timeout, or a server-side failure. */
 export function transientCheckInFailure(error:unknown):boolean{const status=(error as {status?:number}|undefined)?.status;return status===undefined||status===408||status===429||status>=500;}
 const message=(error:unknown)=>error instanceof Error?error.message:String(error);
-interface Host {busy():boolean;prepare():Promise<void>;releasePreparation():void;warning?(windowMs:number,signal:AbortSignal):Promise<void>;answer(id:string,dest:string,session:string,warningCompleted:boolean):Promise<void>;changed(value:AutoAnswerSnapshot):void}
+interface Host {watchUpdate?(calls:Call[]):void;busy():boolean;prepare():Promise<void>;releasePreparation():void;warning?(windowMs:number,signal:AbortSignal):Promise<void>;answer(id:string,dest:string,session:string,warningCompleted:boolean):Promise<void>;changed(value:AutoAnswerSnapshot):void}
 /** The shared softphone owns pickup. The server only coordinates identity-bound offers. */
 export class AutomaticAnswer {
  private readonly session=crypto.randomUUID();private generation=0;private disposed=false;
  private state:AutoAnswerSnapshot={available:false,designated:false,state:"off"};
+ private answeringId?:string;private releaseAfterAnswer=false;
  private attempt?:AbortController;private expiry?:ReturnType<typeof setTimeout>;private pendingCallId?:string;
  private heartbeat?:ReturnType<typeof setTimeout>;private recovery?:ReturnType<typeof setTimeout>;private leaseUntil=0;private readonly timing:AutoAnswerTiming;private countdown?:ReturnType<typeof setTimeout>;private watcher?:{close():void};
  private handledOffers=new Set<string>();
@@ -27,6 +28,9 @@ export class AutomaticAnswer {
  private update(patch:Partial<AutoAnswerSnapshot>){this.state={...this.state,...patch};this.host.changed({...this.state});}
  async setAvailable(available:boolean,takeover=false):Promise<void>{
   if(this.disposed)throw Error("Softphone has been disposed");
+  // The host can report itself busy synchronously from the answering notification.
+  // Keep the reservation until the answer settles, then honor the availability change.
+  if(this.answeringId&&!available){this.releaseAfterAnswer=true;return;}
   if(this.host.busy()&&available)throw Error("Finish the current call before enabling automatic answering");
   const gen=++this.generation;clearTimeout(this.heartbeat);clearTimeout(this.recovery);this.recovery=undefined;this.watcher?.close();this.watcher=undefined;
   // Only a pending pick-up needs cancelling; otherwise a background recovery would briefly report "off".
@@ -41,7 +45,7 @@ export class AutomaticAnswer {
    if(!result.designated)throw Object.assign(Error("Another browser is available for this adviser. Choose Use this browser to move automatic answering here."),{code:"moved_to_another_browser"});
    this.leaseUntil=sent+(result.lease_ms??defaultLeaseMs);
    this.update({available:true,designated:true,state:"available",code:undefined});this.scheduleHeartbeat(gen);
-   if(this.watch)this.watcher=this.client.watchCalls(calls=>this.observe(calls),{onError:e=>this.update({detail:String(e)})});
+   if(this.watch)this.watcher=this.client.watchCalls(calls=>this.host.watchUpdate?this.host.watchUpdate(calls):this.observe(calls),{onError:e=>this.update({detail:String(e)})});
    this.consider();
   }catch(error){
    if(gen===this.generation){this.host.releasePreparation();this.block(prepared?this.failureCode(error):"prepare_failed",error);}
@@ -92,6 +96,7 @@ export class AutomaticAnswer {
  }
  /** Cancels this offer's automatic action; it remains manually answerable. */
  cancel(id=this.state.callId??this.pendingCallId,code="pickup_canceled"){
+  if(this.answeringId&&!this.disposed)return;
   this.attempt?.abort();this.attempt=undefined;
   clearTimeout(this.countdown);clearTimeout(this.expiry);this.countdown=undefined;this.expiry=undefined;this.answerNowAction=undefined;
   for(const callId of new Set([id,this.state.callId].filter((v):v is string=>Boolean(v)))){
@@ -116,7 +121,7 @@ export class AutomaticAnswer {
    const admitted=performance.now(),ttl=result.offer_ttl_ms??Infinity;
    const current=()=>!attempt.signal.aborted&&gen===this.generation&&!this.disposed&&this.state.available&&this.state.designated&&stillOffered()&&!this.host.busy()&&this.state.callId===call.id&&performance.now()-admitted<ttl;
    const warning=result.effective.warning_tone,windowMs=warning?.enabled?(warning.window_ms||1000):0;
-   this.update({callId:call.id,offerId,eventCallId:call.id,source:result.effective.source,offerReceivedAt:received,warningStartedAt:undefined,warningCompletedAt:undefined,detail:undefined,code:undefined,manualAnswerAvailable:true,state:windowMs?"warning":result.effective.delay_ms?"countdown":"answering",answerAt:Date.now()+Math.max(result.effective.delay_ms,windowMs)});
+   this.update({callId:call.id,offerId,eventCallId:call.id,source:result.effective.source,offerReceivedAt:received,warningStartedAt:undefined,warningCompletedAt:undefined,detail:undefined,code:undefined,manualAnswerAvailable:true,state:windowMs?"warning":result.effective.delay_ms?"countdown":"available",answerAt:Date.now()+Math.max(result.effective.delay_ms,windowMs)});
    if(Number.isFinite(ttl))this.expiry=setTimeout(()=>{if(this.state.callId===call.id)this.cancel(call.id,"offer_expired")},Math.max(0,ttl));
    let warningCompleted=false;
    if(windowMs){
@@ -141,9 +146,17 @@ export class AutomaticAnswer {
     this.answerNowAction=undefined;
     if(!current()){this.cancel(call.id,this.host.busy()?"another_call_started":performance.now()-admitted>=ttl?"offer_expired":"offer_withdrawn");return;}
     clearTimeout(this.expiry);this.expiry=undefined;
+    this.answeringId=call.id;
     this.update({state:"answering",answerAt:undefined,answerStartedAt:Date.now(),code:"answer_started"});
     void this.host.answer(call.id,result.destination_id??"",this.session,warningCompleted).then(()=>{if(gen===this.generation){this.reserved.delete(call.id);this.attempt=undefined;this.update({callId:undefined,state:"available",code:"answer_connected"});}}).catch(error=>{
-     this.cancel(call.id,"answer_failed");if(gen===this.generation)this.update({detail:error instanceof Error?error.message:String(error)});
+     this.answeringId=undefined;
+     if(gen!==this.generation)return;
+     const code=(error as {code?:string})?.code;
+     this.cancel(call.id,code?.startsWith("auto_answer_")?code:"answer_failed");
+     this.update({detail:message(error)});
+    }).finally(()=>{
+     this.answeringId=undefined;
+     if(this.releaseAfterAnswer&&!this.disposed){this.releaseAfterAnswer=false;void this.setAvailable(false).catch(error=>this.update({detail:message(error)}));}
     });
    };
    if(attempt.signal.aborted)return;

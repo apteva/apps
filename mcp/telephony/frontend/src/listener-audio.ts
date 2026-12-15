@@ -213,7 +213,7 @@ export function createListenerWebSocketAudio(app: AppHandle, options: ListenerPl
             current,adopt:value=>{mic=value;value.getAudioTracks().forEach(t=>{t.onended=()=>stopTalking();});},
           });
           if(!stream||!current())return;
-          capture=new AudioWorkletNode(context,"softphone-capture",{numberOfInputs:1,outputChannelCount:[1],processorOptions:{inputGainDB:options.inputGainDB??0,highpassFilter:options.highpassFilter!==false}});
+          capture=new AudioWorkletNode(context,"softphone-capture",{numberOfInputs:1,outputChannelCount:[1],processorOptions:{speechLeveling:false,inputGainDB:options.inputGainDB??0,highpassFilter:options.highpassFilter!==false}});
           micSource=context.createMediaStreamSource(stream);silent=context.createGain();silent.gain.value=0;micSource.connect(capture).connect(silent).connect(context.destination);
           captureChannel=new MessageChannel();let sequence=0;const resampler=new PreviewResampler();
           captureChannel.port1.onmessage=({data})=>{

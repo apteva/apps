@@ -1441,8 +1441,14 @@ func (a *App) softphoneAnswer(w http.ResponseWriter, r *http.Request, project, c
 	}
 	var decidedAt time.Time
 	var decision, destination string
+	var automatic bool
 	defer func() {
 		if decision != "" {
+			if decision != "claimed" {
+				if err := a.recordPickupRefusal(callID, project, decision, automatic); err != nil {
+					logSoftphone("answer refusal audit failed", "call", callID, "err", err)
+				}
+			}
 			logSoftphone("softphone answer claim decision",
 				"request_id", telemetryRequestID(r), "call_id", callID, "destination_id", destination,
 				"received_at", ringTime(receivedAt), "decided_at", ringTime(decidedAt), "outcome", decision)
@@ -1466,7 +1472,14 @@ func (a *App) softphoneAnswer(w http.ResponseWriter, r *http.Request, project, c
 	// with policy and reservation changes. A manual pick-up needs no such
 	// guard: the per-call lock stops a double claim and capacity is enforced
 	// inside the claim's transaction, so pick-ups no longer wait on each other.
-	if request.AutoAnswerSession != "" {
+	automatic = request.AutoAnswerSession != ""
+	if automatic {
+		key := autoPickupKey{project, autoAnswerOwner(r), request.AutoAnswerSession}
+		if _, loaded := a.autoPickups.LoadOrStore(key, strings.Trim(callID, "/")); loaded {
+			writeJSONStatus(w, 409, map[string]any{"code": "auto_answer_in_progress"})
+			return
+		}
+		defer a.autoPickups.Delete(key)
 		a.autoAnswerMu.Lock()
 		defer a.autoAnswerMu.Unlock()
 	}
@@ -1476,7 +1489,7 @@ func (a *App) softphoneAnswer(w http.ResponseWriter, r *http.Request, project, c
 		return
 	}
 	recordDecision := func(outcome string) {
-		if request.AutoAnswerSession == "" && !request.Rejoin {
+		if !request.Rejoin {
 			decision, destination, decidedAt = outcome, request.DestinationID, time.Now()
 		}
 	}
@@ -1526,7 +1539,8 @@ func (a *App) softphoneAnswer(w http.ResponseWriter, r *http.Request, project, c
 		return
 	}
 	if request.AutoAnswerSession != "" && (request.Rejoin || row.Status != "pending") {
-		http.Error(w, "automatic pickup requires a pending offer", 409)
+		recordDecision("auto_answer_not_pending")
+		writeJSONStatus(w, 409, map[string]any{"code": "auto_answer_not_pending", "message": "automatic pickup requires a pending offer"})
 		return
 	}
 	offers, err := a.db().activeRingOffers(callID, project)
@@ -1588,11 +1602,7 @@ func (a *App) softphoneAnswer(w http.ResponseWriter, r *http.Request, project, c
 
 	if request.AutoAnswerSession != "" {
 		if err := a.validateAutoAnswer(r, row, request.AutoAnswerSession, request.DestinationID, request.AutoAnswerWarningCompleted); err != nil {
-			if err.Error() == "auto_answer_warning_required" {
-				writeJSONStatus(w, 409, map[string]any{"code": "auto_answer_warning_required"})
-				return
-			}
-			http.Error(w, err.Error(), 409)
+			refuseAutomaticPickup(w, err, recordDecision)
 			return
 		}
 	}

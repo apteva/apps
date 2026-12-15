@@ -3,9 +3,9 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { DEFAULT_SOFTPHONE_AUDIO_OPTIONS, microphoneConstraints, playbackBufferOptions } from "./softphone-audio";
 
-function processors() {
+function processors(rate=24000) {
   const ctors: Record<string, any> = {};
-  const context = vm.createContext({ sampleRate: 24000, currentTime: 0,
+  const context = vm.createContext({ sampleRate: rate, currentTime: 0,
     AudioWorkletProcessor: class { port = { messages: [] as any[], postMessage(x: any) { this.messages.push(x); } }; },
     registerProcessor(name: string, ctor: any) { ctors[name] = ctor; },
   });
@@ -77,4 +77,32 @@ test("playback options support safe A/B profiles and reject invalid bounds", () 
 test("live reserve adaptation has a generic fallback and stays within the hard cap",()=>{
  expect(playbackBufferOptions({playbackMaxMs:280,playbackAdaptive:false})).toEqual({initialTargetMs:60,minTargetMs:60,maxTargetMs:280,hardMaxMs:320,adaptiveReserve:false});
  expect(()=>playbackBufferOptions({playbackAdaptive:"yes" as any})).toThrow();
+});
+
+for(const rate of [24000,48000])test(`speech leveling at ${rate} Hz with zero trim, noise, silence, peaks and mute`,()=>{
+ const C=processors(rate)["softphone-capture"];
+ function measure(level:number,kind="voice",enabled=true){
+  const p=new C({processorOptions:{inputGainDB:0,nativeOutput:true,speechLeveling:enabled}});
+  let seed=17,sum=0,peak=0,count=0;
+  for(let i=0;i<rate*2;i++){
+   const t=i/rate,x=2*Math.PI*180*t;
+   seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+   const sample=level*(kind==="noise" ? seed/2147483648-1 : kind==="hum"? Math.sin(x) :
+     (0.8+0.4*Math.sin(t*23))*(Math.sin(x)+0.65*Math.sin(3*x+1)+0.41*Math.sin(7*x+1)));
+   const y=p.filterAndLimit(sample);
+   if(i>=rate){sum+=y*y;count++}peak=Math.max(peak,Math.abs(y));
+  }
+  expect(p.levelGain).toBeLessThanOrEqual(10**0.9);
+  p.port.onmessage({data:{type:"muted",value:true}});
+  expect(p.levelGain).toBe(1);
+  expect(p.delay.every((v:number)=>v===0)).toBe(true);
+  return {rms:Math.sqrt(sum/count),peak};
+ }
+ for(const level of [0.018,0.045,0.12]){
+  const db=20*Math.log10(measure(level).rms);
+  expect(db).toBeGreaterThan(-26);expect(db).toBeLessThan(-20);
+ }
+ for(const kind of ["noise","hum"])expect(measure(0.018,kind).rms).toBeCloseTo(measure(0.018,kind,false).rms,5);
+ expect(measure(0).rms).toBe(0);
+ expect(measure(1).peak).toBeLessThanOrEqual(10**(-3/20)+1e-6);
 });

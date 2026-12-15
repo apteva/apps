@@ -203,6 +203,10 @@ func compressRecordingSample(value float64) int16 {
 }
 
 func buildRecordingVariant(sourcePath, variant string, contexts ...context.Context) (string, error) {
+	return renderRecordingVariant(sourcePath, variant, false, contexts...)
+}
+
+func renderRecordingVariant(sourcePath, variant string, balanced bool, contexts ...context.Context) (string, error) {
 	variant, err := normalizedRecordingVariant(variant)
 	if err != nil {
 		return "", err
@@ -222,9 +226,16 @@ func buildRecordingVariant(sourcePath, variant string, contexts ...context.Conte
 	if (variant == recordingVariantCaller || variant == recordingVariantAgent) && info.Channels < 2 {
 		return "", fmt.Errorf("%s channel is unavailable in a mono recording", variant)
 	}
-	gains, err := recordingChannelGains(source, info, contexts...)
-	if err != nil {
-		return "", err
+	gains := make([]float64, info.Channels)
+	if balanced {
+		for i := range gains {
+			gains[i] = 1
+		}
+	} else {
+		gains, err = recordingChannelGains(source, info, contexts...)
+		if err != nil {
+			return "", err
+		}
 	}
 	tmp, err := newRecordingTemporaryFile("apteva-telephony-playback-*.wav")
 	if err != nil {

@@ -1,5 +1,5 @@
 import type { MediaSessionEvent } from "./media-lease";
-import { SoftphoneSession, MicrophoneTestSession, DEFAULT_SOFTPHONE_AUDIO_OPTIONS, microphoneConstraints, type SoftphoneAudioOptions, type SoftphoneCallbacks } from "../../ui/softphone-audio";
+import { loadAudioWorklet, SoftphoneSession, MicrophoneTestSession, DEFAULT_SOFTPHONE_AUDIO_OPTIONS, microphoneConstraints, type SoftphoneAudioOptions, type SoftphoneCallbacks } from "../../ui/softphone-audio";
 import type { AppHandle } from "@apteva/web-sdk";
 import { embeddedAudioModules, loadAudioModules, type AudioModules } from "./audio-assets";
 import { selectableAudio, WebRTCAudioConnection } from "./webrtc-audio";
@@ -122,9 +122,18 @@ export function createBrowserAudio(app?: AppHandle): AudioRuntime {
       cancelPreparation();
       const pending = new AudioPreparation(microphoneConstraints(options),
         options.mediaTransport === "webrtc" || options.mediaTransport === "auto"
-          ? {latencyHint:"interactive"} : {sampleRate:24000,latencyHint:"interactive"}, emit);
+          ? {latencyHint:"interactive"} : {sampleRate:24000,latencyHint:"interactive"}, emit, async context => {
+          // Register the verified worklet while the microphone opens. The
+          // context transfers once, whether the transport is fresh or parked.
+          const rtc = options.mediaTransport === "webrtc" || options.mediaTransport === "auto";
+          const modules = await measureAudioSetup("audio_assets_prepare", emit, () =>
+            app ? loadAudioModules(app, rtc) : Promise.resolve(embeddedAudioModules(rtc)));
+          try {
+            await measureAudioSetup("audio_worklet", emit, () => loadAudioWorklet(context, modules.urls[0]));
+          } finally { modules.dispose(); }
+        });
       preparation = pending;
-      try { await Promise.all([pending.ready, prepareAudioAssets(app, options, emit)]); }
+      try { await pending.ready; }
       catch (error) { pending.cancel(); if (preparation === pending) preparation = undefined; throw error; }
     },
     cancelPreparation,
