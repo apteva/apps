@@ -173,8 +173,12 @@ func TestAutoAnswerPlacementRechecksOfferPolicyAndSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	w = phoneTestRequest(a, &alice, "POST", "/softphone/answer/"+row.ID, map[string]any{"destination_id": "sales", "auto_answer_session": autoAnswerTestSession})
-	if w.Code != 409 {
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "auto_answer_reservation_expired") {
 		t.Fatalf("expired session ignored %d %s", w.Code, w.Body)
+	}
+	var count int
+	if err := a.db().db.QueryRow("SELECT count(*) FROM call_events WHERE call_id=? AND topic='telephony.routing.offer.answer_refused' AND json_extract(payload_json,'$.reason') IN ('auto_answer_reservation_expired','auto_answer_disabled')", row.ID).Scan(&count); err != nil || count != 2 {
+		t.Fatal(count, err)
 	}
 	autoAnswerTestAvailable(t, a, &alice, autoAnswerTestSession)
 	w = phoneTestRequest(a, &alice, "POST", "/softphone/answer/"+row.ID, map[string]any{"destination_id": "sales", "auto_answer_session": autoAnswerTestSession})
@@ -321,5 +325,46 @@ func TestAutoAnswerWarningBounds(t *testing.T) {
 		if err := p.validate(); err != nil {
 			t.Fatal(ms, err)
 		}
+	}
+}
+
+func TestAutoAnswerReleaseDuringClaim(t *testing.T) {
+	a := autoAnswerTestSetup(t)
+	alice := phoneTestIdentity("alice")
+	row := phoneTestRingOfferCall(t, a, "release-race")
+	autoAnswerTestPolicy(t, a, map[string]any{"scope": "project", "policy": map[string]any{"mode": "automatic"}})
+	autoAnswerTestAvailable(t, a, &alice, autoAnswerTestSession)
+	if w := autoAnswerTestOffer(a, &alice, autoAnswerTestSession, row.ID); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	var principal string
+	if err := a.db().db.QueryRow("SELECT principal FROM telephony_auto_answer_sessions WHERE session_id=?", autoAnswerTestSession).Scan(&principal); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	a.autoAnswerMu.Lock()
+	go func() {
+		done <- phoneTestRequest(a, &alice, "POST", "/softphone/answer/"+row.ID, map[string]any{"destination_id": "sales", "auto_answer_session": autoAnswerTestSession})
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for !a.protectingPickup(row.ProjectID, principal, autoAnswerTestSession, row.ID) {
+		if time.Now().After(deadline) {
+			a.autoAnswerMu.Unlock()
+			t.Fatal("pickup never started")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for _, path := range []string{"session", "offer"} {
+		w := phoneTestRequest(a, &alice, "POST", "/softphone/auto-answer-"+path, map[string]any{"session_id": autoAnswerTestSession, "available": false, "cancel": true, "call_id": row.ID})
+		if !strings.Contains(w.Body.String(), "answer_in_progress") {
+			t.Errorf("%s %s", path, w.Body)
+		}
+	}
+	a.autoAnswerMu.Unlock()
+	if w := <-done; w.Code != 200 {
+		t.Fatalf("pickup %d %s", w.Code, w.Body)
+	}
+	if a.protectingPickup(row.ProjectID, principal, autoAnswerTestSession, row.ID) {
+		t.Fatal("claim leaked")
 	}
 }

@@ -1,6 +1,7 @@
 import {useState} from "react";
 
 export interface RecordingPlayback {
+  levels_balanced?: boolean;
   storage_format?: string;
   playback_url?: string;
   playback_source?: "storage" | "provider" | "local";
@@ -12,7 +13,7 @@ export default function RecordingPlayer({ recording }: { recording: RecordingPla
   const available = (["mix", "caller", "agent", "original"] as const).filter((variant) => Boolean(variants[variant]));
   const [choice, setVariant] = useState<(typeof available)[number]>();
   const direct = recording.playback_source === "storage" && recording.storage_format === "mp3" && variants.original;
-  const variant = choice ?? (direct ? "original" : available[0] ?? "mix");
+  const variant = choice ?? (recording.levels_balanced && variants.mix ? "mix" : direct ? "original" : available[0] ?? "mix");
   const url = variants[variant];
  const [playbackError,setPlaybackError]=useState("");
   if (!url) return null;
@@ -42,7 +43,7 @@ export default function RecordingPlayer({ recording }: { recording: RecordingPla
         <span className="text-xs text-text-dim">{recording.playback_source === "storage" ? "Storage" : recording.playback_source === "local" ? "Local recording" : "Carrier"}</span>
       </div>
       {playbackError ? <p role="status" className="text-xs text-warn">{playbackError}</p> : null}
-      {variant==="mix" ? <p className="text-xs text-text-dim">Uses the original channels if balanced playback cannot be generated.</p> : null}
+      {variant==="mix" && !recording.levels_balanced ? <p className="text-xs text-text-dim">Uses the original channels if balanced playback cannot be generated.</p> : null}
     </div>
   );
 }

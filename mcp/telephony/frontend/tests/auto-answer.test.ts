@@ -47,3 +47,24 @@ test('blocked warning preserves manual answering and exposes a structured failur
 test('a withdrawn handled offer replay cannot play another cue',async()=>{
  const f=warningFixture();try{await f.auto.setAvailable(true);f.auto.observe([call()]);await until(()=>Boolean(f.signal));f.auto.observe([]);f.finishWarning();await Bun.sleep(5);f.auto.observe([call()]);await Bun.sleep(5);expect(f.sequence.filter(v=>v==='warning')).toHaveLength(1);expect(f.answers).toHaveLength(0)}finally{f.auto.dispose()}
 });
+
+for(const fail of [false,true])test(`availability release from answering observer waits for ${fail?"refusal":"connection"}`,async()=>{
+ const requests:any[]=[],states:AutoAnswerSnapshot[]=[];
+ const client={autoAnswerSession:async(v:any)=>{requests.push(v);return {designated:v.available}},autoAnswerOffer:async(v:any)=>{requests.push(v);return {eligible:true,destination_id:"sales",effective:{mode:"automatic",delay_ms:0}}}} as unknown as TelephonyClient;
+ let finish!:()=>void;
+ const wait=new Promise<void>(resolve=>{finish=resolve});
+ const auto=new AutomaticAnswer(client,{busy:()=>false,prepare:async()=>{},releasePreparation(){},async answer(){await wait;if(fail)throw Object.assign(Error("expired"),{code:"auto_answer_reservation_expired"})},changed:s=>{
+  states.push(s);
+  if(s.state==="answering"){void auto.setAvailable(false);auto.cancel();}
+ }},false);
+ try{
+  await auto.setAvailable(true);auto.observe([call()]);
+  await until(()=>states.some(s=>s.state==="answering"));
+  expect(requests.some(r=>r.cancel||r.available===false)).toBe(false);
+  finish();
+  await until(()=>requests.some(r=>r.available===false));
+  expect(states.some(s=>s.code===(fail?"auto_answer_reservation_expired":"answer_connected"))).toBe(true);
+  expect(requests.filter(r=>r.cancel)).toHaveLength(fail?1:0);
+  expect(states.at(-1)?.state).toBe("off");
+ }finally{auto.dispose()}
+});

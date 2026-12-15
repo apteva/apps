@@ -828,3 +828,11 @@ test("a rejected manual claim stops pending audio preparation", async () => {
   expect(f.phone.getSnapshot().busy).toBe(false);
   f.phone.dispose();
 });
+
+test("automatic pickup refusals are distinct from offer expiry",async()=>{
+ const f=fixture();
+ f.setResponse(async()=>Response.json({code:"auto_answer_reservation_expired",message:"automatic answer reservation expired"},{status:409}));
+ await expect(f.client.answer("call-1",{auto_answer_session:"session"},"tel-auto-claim")).rejects.toMatchObject({
+  code:"auto_answer_reservation_expired",status:409,requestId:"tel-auto-claim",clientRequestId:"tel-auto-claim",
+ });
+});

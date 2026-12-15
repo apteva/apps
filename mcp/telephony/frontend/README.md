@@ -130,7 +130,7 @@ this Telephony change does not alter the SDK's own module-loading policy.
 - The media socket pushes `call.status` frames (status, answered and ended
   times, `termination`, `answered_by`), so phases update without polling.
 - Active-call reconciliation polls every two seconds without overlapping reads.
-  Pass `pollIntervalMs: 0` and feed `observeCall()` if the host already watches
+  Pass `pollIntervalMs: 0` and feed full snapshots to `observeCalls()` if the host already watches
   calls. `watchCalls()` is an optional cancellable watcher for incoming calls.
 
 Worker and worklet source are embedded in the hashed client bundle. Same-origin
@@ -336,7 +336,7 @@ is attached, as before. If the connection is not ready or was lost, the answer
 connects as it always did. Answering skips the WebRTC setup, which was most
 of the time between the click and live audio.
 
-The softphone only learns about offered calls from `observeCalls()`. A host
+The built-in automatic answer watcher feeds `observeCalls()` while available. A host
 that watches calls itself must pass it the whole call list on every update;
 calling only `observeCall()` for the current call never opens a connection.
 Such a host also creates the softphone with `pollIntervalMs: 0`. Otherwise

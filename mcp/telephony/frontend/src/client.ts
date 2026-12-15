@@ -449,6 +449,10 @@ export class TelephonyClient {
       const init = requestID ? { headers: { "X-Request-ID": requestID } } : undefined;
       return this.session(await this.mediaPost(this.path(`/softphone/answer/${callID(id)}`), request, init), id, "media", started);
     } catch (error) {
+      const refusal=conflictBody(error);
+      if(refusal?.code?.startsWith("auto_answer_")){
+        throw Object.assign(new Error(refusal.message || refusal.code),{...requestDiagnostic(error),code:refusal.code,status:409});
+      }
       // Other 409 responses retain their original error.
       if (conflictBody(error)?.code === "offer_expired") {
         const diagnostic = requestDiagnostic(error);

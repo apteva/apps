@@ -172,7 +172,7 @@ function controller(answer:(body:any)=>Record<string,unknown>,standby:()=>Respon
  const client=sdk.use(telephonyExtension,{projectId:"p1",installId:42});
  const runtime:AudioRuntime={async preflight(){},create(cb){return fakeConnection(created,cb,opening);}};
  const phone=client.createSoftphone({audioRuntime:runtime,pollIntervalMs:0,mediaTransport:"auto",...softphone});
- return {phone,standbys,answers,created};
+ return {phone,standbys,answers,created,client};
 }
 
 describe("the softphone while a call rings",()=>{
@@ -303,4 +303,18 @@ describe("the softphone while a call rings",()=>{
   expect(c.standbys).toHaveLength(1);
   c.phone.dispose();
  });
+});
+
+test("the built-in availability watcher prepares and withdraws WebRTC without a host watcher",async()=>{
+ const c=controller(()=>({}),undefined,{pollIntervalMs:1000,mediaTransport:"webrtc"});
+ let notify!:(calls:Call[])=>void;
+ Object.assign(c.client,{watchCalls:(cb:typeof notify)=>{notify=cb;return {close(){}}},autoAnswerSession:async()=>({designated:true}),autoAnswerOffer:async()=>({eligible:false})});
+ try{
+  await c.phone.setAutoAnswerAvailable(true);
+  notify([offered()]);await settle();
+  expect(c.standbys).toHaveLength(1);
+  expect(c.answers).toHaveLength(0);
+  notify([]);await settle();
+  expect(c.created[0].stopped).toBe(true);
+ }finally{c.phone.dispose()}
 });

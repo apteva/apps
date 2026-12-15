@@ -199,7 +199,7 @@ export function createListenerRTC(app:AppHandle, options:ListenerPlaybackOptions
      if(!current()||!uplinkOutput)return;
      // The microphone enters the uplink only after coach.started: the server
      // drops audio captured before it accepted this press.
-     capture=new AudioWorkletNode(context,"softphone-capture",{outputChannelCount:[1],processorOptions:{nativeOutput:true,inputGainDB:audioOptions.inputGainDB,highpassFilter:audioOptions.highpassFilter}});
+     capture=new AudioWorkletNode(context,"softphone-capture",{outputChannelCount:[1],processorOptions:{speechLeveling:false,nativeOutput:true,inputGainDB:audioOptions.inputGainDB,highpassFilter:audioOptions.highpassFilter}});
      micSource=context.createMediaStreamSource(stream);micSource.connect(capture).connect(uplinkOutput);
      talking=true;callbacks.onTalking?.(true);
     }catch(error){if(current()){stopTalking();throw error;}}

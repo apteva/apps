@@ -143,9 +143,10 @@ export class HeadlessSoftphone {
     this.interval = options.pollIntervalMs ?? 2000;
     if (!Number.isFinite(this.interval) || (this.interval !== 0 && this.interval < 100)) throw new Error("Call poll interval must be 0 or at least 100 ms");
     this.autoAnswer=new AutomaticAnswer(client,{
+      watchUpdate:calls=>this.observeCalls(calls),
       busy:()=>this.disposed||this.snapshot.busy||Boolean(this.session)||Boolean(this.hangingUp),
       prepare:async()=>{this.cancelNetworkCheck();await this.runtime.preflight(this.audioOptions);this.autoPrepared=true;},
-      releasePreparation:()=>{this.runtime.cancelPreparation?.();this.autoPrepared=false;},
+      releasePreparation:()=>{if(this.options.pollIntervalMs!==0&&!this.standby?.claiming)this.dropStandby();this.runtime.cancelPreparation?.();this.autoPrepared=false;},
       ...(this.runtime.playAutoAnswerWarning?{warning:async(windowMs:number,signal:AbortSignal)=>{
         signal.throwIfAborted();
         const cancel=()=>{this.runtime.cancelPreparation?.();this.autoPrepared=false;};

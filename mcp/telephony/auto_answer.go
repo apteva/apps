@@ -144,6 +144,10 @@ func (a *App) handleAutoAnswer(w http.ResponseWriter, r *http.Request, project s
 		a.autoAnswerCheckIn(w, r, project, principal, args.SessionID, args.Available, args.WarningSupported, args.Takeover)
 		return
 	}
+	if args.Cancel && r.URL.Path == "/softphone/auto-answer-offer" && args.CallID != "" && a.protectingPickup(project, principal, args.SessionID, args.CallID) {
+		writeJSON(w, map[string]any{"canceled": false, "answer_in_progress": true})
+		return
+	}
 	a.autoAnswerMu.Lock()
 	defer a.autoAnswerMu.Unlock()
 	switch r.URL.Path {
@@ -445,6 +449,10 @@ func (a *App) autoAnswerCheckIn(w http.ResponseWriter, r *http.Request, project,
 		log.Print(line)
 	}
 	if !available {
+		if a.protectingPickup(project, principal, session, "") {
+			writeJSON(w, map[string]any{"designated": true, "answer_in_progress": true})
+			return
+		}
 		if _, err := a.db().db.Exec(`DELETE FROM telephony_auto_answer_sessions WHERE project_id=? AND principal=? AND session_id=?`, project, principal, session); err != nil {
 			logLine("failed", "release_session", err)
 			http.Error(w, "session unavailable", 503)
@@ -535,8 +543,11 @@ func (a *App) validateAutoAnswer(r *http.Request, row *callRow, session, dest st
 	var storedDest string
 	var warningSupported bool
 	err := a.db().db.QueryRow(`SELECT r.expires_at,r.destination_id,s.warning_supported FROM telephony_auto_answer_reservations r JOIN telephony_auto_answer_sessions s ON s.project_id=r.project_id AND s.principal=r.principal AND s.session_id=r.session_id WHERE r.project_id=? AND r.principal=? AND r.session_id=? AND r.call_id=? AND s.expires_at>?`, row.ProjectID, principal, session, row.ID, time.Now().UnixMilli()).Scan(&expiry, &storedDest, &warningSupported)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	if err != nil || expiry <= time.Now().UnixMilli() || storedDest != dest {
-		return errors.New("automatic answer reservation expired")
+		return errAutoReservationExpired
 	}
 	e, err := a.effectiveAutoAnswer(row.ProjectID, principal, row.RouteID, dest)
 	if err != nil {
@@ -546,7 +557,7 @@ func (a *App) validateAutoAnswer(r *http.Request, row *callRow, session, dest st
 		return errors.New("auto_answer_warning_required")
 	}
 	if e.Mode != "automatic" {
-		return errors.New("automatic answering is now disabled")
+		return errAutoDisabled
 	}
 	log.Printf("auto_answer attempt at=%s call=%s project=%s principal_hash=%s source=%s delay_ms=%d", ringTime(time.Now()), row.ID, row.ProjectID, phoneHash(principal)[:12], e.Source, e.DelayMS)
 	// Existing owner/capacity checks run immediately afterward in the normal answer path.

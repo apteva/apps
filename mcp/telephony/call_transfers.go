@@ -1390,11 +1390,7 @@ func (a *App) softphoneAnswerTransfer(w http.ResponseWriter, r *http.Request, ro
 	}
 	if autoAnswerSession != "" {
 		if err := a.validateAutoAnswer(r, row, autoAnswerSession, dest, warningCompleted); err != nil {
-			if err.Error() == "auto_answer_warning_required" {
-				writeJSONStatus(w, 409, map[string]any{"code": "auto_answer_warning_required"})
-				return
-			}
-			http.Error(w, err.Error(), 409)
+			refuseAutomaticPickup(w, err, record)
 			return
 		}
 	}

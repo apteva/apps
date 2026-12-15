@@ -215,6 +215,8 @@ type recordingRow struct {
 	DurationMS          int64
 	SizeBytes           int64
 	StorageFileID       int64
+	LevelVersion        int
+	BalancedFileID      int64
 	StorageStatus       string
 	ImportAttempts      int
 	ImportStartedAt     string
@@ -234,7 +236,7 @@ const recordingSelectColumns = `id, call_id, project_id, provider, carrier_conne
     provider_recording_id, provider_status, channels, track, format, duration_ms,
     size_bytes, storage_file_id, storage_status, import_attempts, import_started_at,
     next_attempt_at, last_error, provider_deleted_at, retention_expires_at,
-    created_at, completed_at, stored_at, deleted_at, import_blocked_reason, import_limit_bytes, storage_format, source_size_bytes`
+    created_at, completed_at, stored_at, deleted_at, import_blocked_reason, import_limit_bytes, storage_format, source_size_bytes, level_version, balanced_file_id`
 
 func scanRecording(row rowScanner) (*recordingRow, error) {
 	var recording recordingRow
@@ -244,7 +246,7 @@ func scanRecording(row rowScanner) (*recordingRow, error) {
 		&recording.SizeBytes, &recording.StorageFileID, &recording.StorageStatus,
 		&recording.ImportAttempts, &recording.ImportStartedAt, &recording.NextAttemptAt,
 		&recording.LastError, &recording.ProviderDeletedAt, &recording.RetentionExpiresAt,
-		&recording.CreatedAt, &recording.CompletedAt, &recording.StoredAt, &recording.DeletedAt, &recording.ImportBlockedReason, &recording.ImportLimitBytes, &recording.StorageFormat, &recording.SourceSizeBytes)
+		&recording.CreatedAt, &recording.CompletedAt, &recording.StoredAt, &recording.DeletedAt, &recording.ImportBlockedReason, &recording.ImportLimitBytes, &recording.StorageFormat, &recording.SourceSizeBytes, &recording.LevelVersion, &recording.BalancedFileID)
 	return &recording, err
 }
 
@@ -586,9 +588,13 @@ func (a *App) importRecording(workerCtx context.Context, ctx *sdk.AppCtx, record
 		return fmt.Errorf("downloaded %d bytes but Storage retained %d", size, file.SizeBytes)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	result, err := ctx.AppDB().Exec(`UPDATE recordings SET storage_file_id = ?, size_bytes = ?,
+	levelVersion := 0
+	if recording.Format == "wav" && recording.Channels == 2 && storedFormat == "mp3" {
+		levelVersion = 1
+	}
+	result, err := ctx.AppDB().Exec(`UPDATE recordings SET storage_file_id = ?, size_bytes = ?, level_version=?,
         storage_status = 'stored', stored_at = ?, import_started_at = '', next_attempt_at = '',
-        last_error = '', import_blocked_reason='', storage_format=?, source_size_bytes=? WHERE id = ? AND deleted_at='' AND storage_status='importing' AND import_started_at=?`, file.ID, file.SizeBytes, now, storedFormat, sourceSize, recording.ID, recording.ImportStartedAt)
+        last_error = '', import_blocked_reason='', storage_format=?, source_size_bytes=? WHERE id = ? AND deleted_at='' AND storage_status='importing' AND import_started_at=?`, file.ID, file.SizeBytes, levelVersion, now, storedFormat, sourceSize, recording.ID, recording.ImportStartedAt)
 	if err != nil {
 		a.queueOrphanRecordingFile(ctx, file.ID)
 		return err
@@ -598,6 +604,7 @@ func (a *App) importRecording(workerCtx context.Context, ctx *sdk.AppCtx, record
 		return errors.New("recording import claim expired or recording was deleted")
 	}
 	recording.SourceSizeBytes = sourceSize
+	recording.LevelVersion = levelVersion
 	recording.StorageFormat = storedFormat
 	recording.StorageFileID = file.ID
 	recording.SizeBytes = file.SizeBytes
@@ -742,7 +749,7 @@ func recordingPublic(recording recordingRow) map[string]any {
 		"provider_recording_id": recording.ProviderRecordingID, "provider_status": recording.ProviderStatus,
 		"channels": recording.Channels, "track": recording.Track, "format": recordingPlaybackFormat(&recording), "source_format": recording.Format, "storage_format": recording.StorageFormat,
 		"duration_ms": recording.DurationMS, "size_bytes": recording.SizeBytes, "source_size_bytes": recording.SourceSizeBytes,
-		"storage_file_id": recording.StorageFileID, "storage_status": recording.StorageStatus,
+		"levels_balanced": recording.LevelVersion > 0, "storage_file_id": recording.StorageFileID, "storage_status": recording.StorageStatus,
 		"import_attempts": recording.ImportAttempts, "last_error": recording.LastError, "retry_blocked": recording.ImportBlockedReason != "", "import_blocked_reason": recording.ImportBlockedReason, "storage_state_label": recordingStorageLabel(recording), "recorded_locally": recording.Provider == localRecordingProvider && recording.ProviderStatus == "completed" && recording.ProviderDeletedAt == "",
 		"provider_deleted": recording.ProviderDeletedAt != "", "retention_expires_at": recording.RetentionExpiresAt,
 		"created_at": recording.CreatedAt, "completed_at": recording.CompletedAt, "stored_at": recording.StoredAt,
@@ -1003,9 +1010,14 @@ func (a *App) serveRecordingContent(w http.ResponseWriter, r *http.Request, ctx 
 			return
 		}
 	}
-	if variant == recordingVariantOriginal && recording.StorageFileID > 0 && recording.StorageStatus == "stored" {
+	direct := r.URL.Query().Get("variant") == "" && recording.LevelVersion > 0
+	if (direct || variant == recordingVariantOriginal) && recording.StorageFileID > 0 && recording.StorageStatus == "stored" {
+		fileID := recording.StorageFileID
+		if direct && recording.BalancedFileID > 0 {
+			fileID = recording.BalancedFileID
+		}
 		w.Header().Set("Cache-Control", "private, no-store")
-		http.Redirect(w, r, storagePlaybackURL(recording.ProjectID, recording.StorageFileID), http.StatusTemporaryRedirect)
+		http.Redirect(w, r, storagePlaybackURL(recording.ProjectID, fileID), http.StatusTemporaryRedirect)
 		return
 	}
 	settings, err := a.db().recordingSettings(recording.ProjectID)
@@ -1032,7 +1044,7 @@ func (a *App) serveRecordingContent(w http.ResponseWriter, r *http.Request, ctx 
 				return "", err
 			}
 			defer pcm.Close()
-			return buildRecordingVariant(pcm.Name(), variant, r.Context())
+			return renderRecordingVariant(pcm.Name(), variant, recording.LevelVersion > 0 && recording.BalancedFileID == 0, r.Context())
 		}
 		var path string
 		var err error

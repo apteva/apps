@@ -634,10 +634,11 @@ function AudioProcessingSettings({
   const [deviceError,setDeviceError] = useState("");
   const refreshDevices = async () => {try {setDevices(await navigator.mediaDevices.enumerateDevices());setDeviceError("");} catch {setDeviceError("Device list unavailable. Check microphone permission.");}};
   useEffect(()=>{void refreshDevices(); navigator.mediaDevices?.addEventListener?.("devicechange",refreshDevices); return ()=>navigator.mediaDevices?.removeEventListener?.("devicechange",refreshDevices);},[]);
-  const options: { key: "echoCancellation" | "noiseSuppression" | "autoGainControl" | "highpassFilter"; label: string }[] = [
+  const options: { key: "echoCancellation" | "noiseSuppression" | "autoGainControl" | "speechLeveling" | "highpassFilter"; label: string }[] = [
     { key: "echoCancellation", label: "Echo cancellation" },
     { key: "noiseSuppression", label: "Noise suppression" },
-    { key: "autoGainControl", label: "Automatic gain" },
+    { key: "autoGainControl", label: "Browser automatic gain" },
+    { key: "speechLeveling", label: "Speech leveling" },
     { key: "highpassFilter", label: "Voice high-pass filter" },
   ];
   return (
@@ -659,8 +660,8 @@ function AudioProcessingSettings({
           <label key={option.key} className="flex items-center gap-2 text-xs text-text-muted">
             <input
               type="checkbox"
-              checked={value[option.key]}
-              disabled={disabled}
+              checked={option.key === "speechLeveling" ? value.speechLeveling !== false && !value.autoGainControl : value[option.key]}
+              disabled={disabled || (option.key === "speechLeveling" && value.autoGainControl)}
               onChange={(event) => onChange({ ...value, [option.key]: event.target.checked })}
             />
             {option.label}

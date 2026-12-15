@@ -22,7 +22,7 @@ const SAMPLE_RATE = 24_000;
 const JITTER_TARGET_MS = 60;
 const MAX_RECONNECT_MS = 30_000;
 
-async function loadAudioWorklet(context: AudioContext, url: string): Promise<void> {
+export async function loadAudioWorklet(context: AudioContext, url: string): Promise<void> {
   try { await context.audioWorklet.addModule(url); }
   catch (cause) {
     throw new Error("Telephony audio processor could not load. Check the site's Content Security Policy and reload after any Telephony update.", { cause });
@@ -138,6 +138,7 @@ export interface SoftphoneAudioOptions {
   echoCancellation: boolean;
   noiseSuppression: boolean;
   autoGainControl: boolean;
+  speechLeveling?: boolean;
   inputGainDB: number;
   /** Initial playback cushion in ms (40–280). Default 60. Applied on start/reconnect. */
   playbackTargetMs?: number;
@@ -234,6 +235,8 @@ export interface SoftphoneDiagnostics {
   noiseSuppression: boolean | null;
   autoGainControl: boolean | null;
   micActiveRmsDbfs: number | null;
+  micAutomaticGainDb?: number;
+  micSpeechActive?: boolean;
   micPeakDbfs: number | null;
   micPostPeakDbfs: number | null;
   micInputGainDb: number;
@@ -247,6 +250,7 @@ export const DEFAULT_SOFTPHONE_AUDIO_OPTIONS: SoftphoneAudioOptions = {
   echoCancellation: true,
   noiseSuppression: false,
   autoGainControl: false,
+  speechLeveling: true,
   inputGainDB: 0,
   highpassFilter: true,
 };
@@ -384,7 +388,7 @@ export class MicrophoneTestSession {
       const contextRate = this.ctx.sampleRate;
       const source = this.ctx.createMediaStreamSource(this.stream);
       this.capture = new AudioWorkletNode(this.ctx, "softphone-capture", {
-        processorOptions: { inputGainDB: options.inputGainDB, highpassFilter: options.highpassFilter },
+        processorOptions: { speechLeveling: options.speechLeveling !== false && !options.autoGainControl, inputGainDB: options.inputGainDB, highpassFilter: options.highpassFilter },
       });
       // Keep the capture branch renderable without monitoring the microphone.
       this.sink = this.ctx.createGain();
@@ -557,12 +561,12 @@ export class SoftphoneSession {
       this.runtimeTelemetry.context(this.ctx.state);
       this.ensureOpen();
       if (options.outputDeviceId && "setSinkId" in this.ctx) { await (this.ctx as AudioContext & {setSinkId(id:string):Promise<void>}).setSinkId(options.outputDeviceId); this.ensureOpen(); }
-      await measureAudioSetup("audio_worklet", event => this.recordSessionEvent(event), () => loadAudioWorklet(this.ctx!, workletURL));
+      if (!prepared?.workletReady) await measureAudioSetup("audio_worklet", event => this.recordSessionEvent(event), () => loadAudioWorklet(this.ctx!, workletURL));
       this.ensureOpen();
       this.diagnostics.audioContextRate = this.ctx.sampleRate;
       const source = this.ctx.createMediaStreamSource(this.stream);
       this.capture = new AudioWorkletNode(this.ctx, "softphone-capture", {
-        processorOptions: { inputGainDB: options.inputGainDB, highpassFilter: options.highpassFilter },
+        processorOptions: { speechLeveling: options.speechLeveling !== false && !options.autoGainControl, inputGainDB: options.inputGainDB, highpassFilter: options.highpassFilter },
       });
       this.playback = new AudioWorkletNode(this.ctx, "softphone-playback", {
         numberOfInputs: 0, outputChannelCount: [1],
@@ -624,6 +628,7 @@ export class SoftphoneSession {
       this.diagnostics = {
         ...this.diagnostics, micActiveRmsDbfs: dbfs(stats.active_rms ?? 0),
         micPeakDbfs: dbfs(stats.pre_peak ?? 0), micPostPeakDbfs: dbfs(stats.post_peak ?? 0),
+        micAutomaticGainDb: stats.automatic_gain_db, micSpeechActive: stats.speech_active,
         micInputGainDb: stats.input_gain_db ?? this.diagnostics.micInputGainDb,
         micLimiterReductionDb: stats.limiter_reduction_db ?? 0,
       };

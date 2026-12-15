@@ -9,6 +9,10 @@ class SoftphoneCaptureProcessor extends AudioWorkletProcessor {
     this.nativeOutput = config.nativeOutput === true;
     this.inputGain = 10 ** ((config.inputGainDB ?? 0) / 20);
     this.inputGainDB = config.inputGainDB ?? 0;
+    this.leveling = config.speechLeveling !== false;
+    this.rise = 1 - Math.exp(-1 / (sampleRate * 0.045));
+    this.fall = 1 - Math.exp(-1 / (sampleRate * 0.009));
+    this.resetLeveler();
     this.highpass = config.highpassFilter !== false;
     this.ceiling = 10 ** (-3 / 20);
     this.lookaheadSamples = Math.max(1, Math.round(sampleRate * 0.005));
@@ -46,12 +50,61 @@ class SoftphoneCaptureProcessor extends AudioWorkletProcessor {
         // DSP history unless the user actually changes mute state.
         if (muted === this.muted) return;
         this.muted = muted;
+        this.resetLeveler();
         this.buffer.fill(0); this.filled = 0;
         this.delay.fill(0); this.delayOffset = 0; this.peakHead = this.peakTail = this.sampleIndex = 0;
         this.hpX = this.hpY = 0; this.limiterGain = 1;
         this.activeSquares = this.activeSamples = this.prePeak = this.postPeak = this.maxReductionDB = 0;
       }
     };
+  }
+
+  resetLeveler() {
+    this.levelSamples = this.squares = this.crossings = this.previous = this.framePeak = 0;
+    this.noiseRms = 0.001;
+    this.speechPower = this.previousRms = this.modulation = 0;
+    this.speech = false;
+    this.hold = 0;
+    this.levelGain = this.levelTarget = 1;
+  }
+
+  // Reuse the 20 ms capture cadence without buffering another frame. Reject
+  // low energy, steady hum and broadband noise. Learn gain only during speech.
+  level(sample) {
+    this.squares += sample * sample;
+    this.framePeak = Math.max(this.framePeak, Math.abs(sample));
+    if ((sample > 0) !== (this.previous > 0)) this.crossings++;
+    this.previous = sample;
+    if (++this.levelSamples === FRAME_SAMPLES) {
+      const power = this.squares / FRAME_SAMPLES;
+      const rms = Math.sqrt(power);
+      const aboveFloor = rms > Math.max(0.004, this.noiseRms * 3);
+      if (this.previousRms && Math.abs(rms - this.previousRms) > 0.12 * this.previousRms) this.modulation = 12;
+      else if (this.modulation) this.modulation--;
+      const voiced = this.crossings >= 3 && this.crossings <= 120 && this.framePeak > rms * 1.55 && this.framePeak < rms * 7;
+      this.speech = aboveFloor && voiced && this.modulation > 0;
+      if (this.speech) {
+        this.hold = 4;
+        // Follow louder speech faster than quiet syllables. Leave the manual
+        // trim independent so a host's 0 dB trim still gets speech leveling.
+        const weight = !this.speechPower ? 1 : power > this.speechPower ? 0.22 : 0.045;
+        this.speechPower += weight * (power - this.speechPower);
+        this.levelTarget = Math.min(7.94328235, Math.max(0.5, 0.094 / Math.sqrt(this.speechPower)));
+      } else if (this.hold && rms > Math.max(0.0025, this.noiseRms * 2)) {
+        // Keep consonants between voiced frames at the same level. Quiet
+        // pauses still close the gate immediately.
+        this.hold--;
+      } else {
+        this.hold = 0;
+        this.levelTarget = 1;
+        const floor = Math.min(0.003, rms);
+        this.noiseRms += (floor < this.noiseRms ? 0.3 : 0.04) * (floor - this.noiseRms);
+      }
+      this.previousRms = rms;
+      this.levelSamples = this.squares = this.crossings = this.framePeak = 0;
+    }
+    this.levelGain += (this.levelTarget - this.levelGain) * (this.levelTarget > this.levelGain ? this.rise : this.fall);
+    return sample * this.levelGain;
   }
 
   filterAndLimit(value) {
@@ -62,6 +115,7 @@ class SoftphoneCaptureProcessor extends AudioWorkletProcessor {
       this.hpX = value;
       this.hpY = filtered;
     }
+    if (this.leveling) filtered = this.level(filtered);
     filtered *= this.inputGain;
     this.delay[this.delayOffset] = filtered;
     const length=this.peakValues.length, index=this.sampleIndex++, amplitude=Math.abs(filtered);
@@ -93,6 +147,7 @@ class SoftphoneCaptureProcessor extends AudioWorkletProcessor {
     const activeRms = this.activeSamples > 0 ? Math.sqrt(this.activeSquares / this.activeSamples) : 0;
     this.port.postMessage({
       type: "capture.stats", active_rms: activeRms, pre_peak: this.prePeak, post_peak: this.postPeak,
+      automatic_gain_db: 20 * Math.log10(this.levelGain), speech_active: this.speech,
       input_gain_db: this.inputGainDB, limiter_reduction_db: this.maxReductionDB,
     });
     this.activeSquares = this.activeSamples = this.prePeak = this.postPeak = this.maxReductionDB = 0;

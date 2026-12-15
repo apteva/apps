@@ -5,19 +5,21 @@ import {DEFAULT_SOFTPHONE_AUDIO_OPTIONS} from "../../ui/softphone-audio";
 const restore:Array<()=>void>=[];
 afterEach(()=>{while(restore.length)restore.pop()!();});
 function replace(name:string,value:unknown){const old=Object.getOwnPropertyDescriptor(globalThis,name);Object.defineProperty(globalThis,name,{value,configurable:true});restore.push(()=>{if(old)Object.defineProperty(globalThis,name,old);else Reflect.deleteProperty(globalThis,name);});}
-function fixture(){
+function fixture(failWorklet=false){
+ let loads=0;
  let opens=0,stops=0,activation=true,resumes=0,closes=0;
  const track={readyState:"live",stop(){stops++;this.readyState="ended";},getSettings:()=>({sampleRate:48000,channelCount:1})};
  const stream={getTracks:()=>[track],getAudioTracks:()=>[track]} as unknown as MediaStream;
  let microphone=()=>Promise.resolve(stream),resume=()=>Promise.resolve();
  class Context{
   state="suspended";sampleRate=48000;
-  audioWorklet={addModule:async()=>{throw Error("worklet fixture failure");}};
+  audioWorklet={addModule:async()=>{loads++;if(failWorklet)throw Error("worklet fixture failure");}};
+  createMediaStreamSource(){throw Error("graph fixture failure");}
   resume(){resumes++;if(!activation)throw Error("playback activation lost");return resume().then(()=>{this.state="running";});}
   async close(){closes++;this.state="closed";}
  }
  replace("AudioContext",Context);replace("navigator",{mediaDevices:{getUserMedia:()=>{opens++;return microphone();}}});
- return {stream,track,releaseActivation(){activation=false;},setMicrophone(fn:typeof microphone){microphone=fn;},setResume(fn:typeof resume){resume=fn;},get opens(){return opens;},get stops(){return stops;},get resumes(){return resumes;},get closes(){return closes;}};
+ return {stream,track,get loads(){return loads},releaseActivation(){activation=false;},setMicrophone(fn:typeof microphone){microphone=fn;},setResume(fn:typeof resume){resume=fn;},get opens(){return opens;},get stops(){return stops;},get resumes(){return resumes;},get closes(){return closes;}};
 }
 function fastTimeout(){const original=setTimeout;const timer=spyOn(globalThis,"setTimeout").mockImplementation(((fn:any,ms:number,...args:any[])=>original(fn,ms===AUDIO_PREFLIGHT_TIMEOUT_MS?5:ms,...args)) as typeof setTimeout);restore.push(()=>timer.mockRestore());}
 
@@ -49,12 +51,13 @@ test("permission denial closes playback preparation and does not retain devices"
 });
 for(const transport of ["webrtc","websocket"] as const){
  test(`${transport} adopts preflight devices after HTTP without reopening or requesting playback activation`,async()=>{
-  const f=fixture();replace("RTCPeerConnection",class {});
+  const f=fixture();replace("RTCPeerConnection",class {});replace("AudioWorkletNode",class {constructor(){throw Error("graph fixture failure")}});
   const runtime=createBrowserAudio();const options={...DEFAULT_SOFTPHONE_AUDIO_OPTIONS,mediaTransport:transport};
   await runtime.preflight(options);expect(f.stops).toBe(0);f.releaseActivation();
   f.setMicrophone(()=>Promise.reject(Error("A second microphone open must never occur")));
   const connection=runtime.create({});
-  await expect(connection.start("ws://fixture/media",options)).rejects.toThrow(transport==="webrtc"?"worklet fixture failure":"audio processor could not load");
+  await expect(connection.start("ws://fixture/media",options)).rejects.toThrow("graph fixture failure");
+  expect(f.loads).toBe(1);
   connection.stop();runtime.cancelPreparation?.();
   expect(f.opens).toBe(1);expect(f.resumes).toBe(1);expect(f.stops).toBe(1);expect(f.closes).toBe(1);
  });
@@ -69,4 +72,20 @@ test("failed answer request can dispose preparation and the next attempt gets fr
 test("a microphone disconnected during the answer request is never handed to media",async()=>{
  const f=fixture(),p=new AudioPreparation({},{});await p.ready;f.track.readyState="ended";
  expect(()=>p.take()).toThrow("Microphone disconnected");p.cancel();expect(f.closes).toBe(1);
+});
+
+test("a failed worklet closes devices before media attaches",async()=>{
+ const f=fixture(true),runtime=createBrowserAudio();
+ await expect(runtime.preflight(DEFAULT_SOFTPHONE_AUDIO_OPTIONS)).rejects.toThrow("audio processor could not load");
+ expect(f.stops).toBe(1);expect(f.closes).toBe(1);
+});
+
+test("worklet registration overlaps a pending device request",async()=>{
+ const f=fixture(),runtime=createBrowserAudio();
+ let resolve!:(stream:MediaStream)=>void;
+ f.setMicrophone(()=>new Promise(r=>resolve=r));
+ const pending=runtime.preflight(DEFAULT_SOFTPHONE_AUDIO_OPTIONS);
+ await Bun.sleep(0);expect(f.loads).toBe(1);
+ resolve(f.stream);await pending;
+ runtime.cancelPreparation?.();
 });
