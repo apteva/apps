@@ -1,4 +1,4 @@
-package main
+package ruleengine
 
 import (
 	"errors"
@@ -6,26 +6,6 @@ import (
 	"sort"
 	"time"
 )
-
-// Independent linear perpetuals. Higher scores are long candidates.
-// The weights mix centered cross-sectional percentiles, not raw returns.
-type crossConfig struct {
-	Rotation   *rotationConfig `json:"rotation,omitempty"`
-	Reversal   bool            `json:"reversal_filter,omitempty"`
-	Long       int             `json:"long_count"`
-	Short      int             `json:"short_count"`
-	Funding    float64         `json:"funding_weight"`
-	Momentum   float64         `json:"momentum_weight"`
-	SignalDays int             `json:"momentum_days"`
-	History    int             `json:"history_days"`
-	Volume     float64         `json:"min_daily_quote"`
-	Every      int             `json:"rebalance_days"`
-	VolDays    int             `json:"volatility_days"`
-	Trend      bool            `json:"trend_filter"`
-	Threshold  float64         `json:"short_min_bps,omitempty"`
-	Exit       bool            `json:"exit_on_reversal"`
-	Delay      int             `json:"delay_bars"`
-}
 
 func (s hedgeSpec) signalWindow() int {
 	if s.Cross == nil {
@@ -62,7 +42,7 @@ func (s hedgeSpec) checkCross() error {
 		c.Delay = 1
 	}
 	n := len(s.Groups)
-	if n > 100 || c.Long < 0 || c.Short < 0 || c.Long > n || c.Short > n || c.Long+c.Short < 1 || c.Long+c.Short > n || c.History < 1 || c.History > 120 || c.SignalDays < 1 || c.SignalDays > 90 || c.VolDays < 0 || c.VolDays == 1 || c.VolDays > 90 || c.Every < 1 || c.Every > 90 || c.Volume < 0 || c.Volume > 1e14 || c.Delay < 1 || c.Delay > 5 || math.Abs(c.Threshold) > 10000 || math.Abs(c.Funding)+math.Abs(c.Momentum) > 100 || c.Trend && c.Reversal || s.Allocation == nil && c.Funding == 0 && c.Momentum == 0 && (c.Rotation == nil || c.Rotation.VolumeWeight == 0) || s.Top != n || s.MinBps != 0 {
+	if n > 100 || c.Long < 0 || c.Short < 0 || c.Long > n || c.Short > n || c.Long+c.Short < 1 || c.Long+c.Short > n || c.History < 1 || c.History > 120 || c.SignalDays < 1 || c.SignalDays > 90 || c.VolDays < 0 || c.VolDays == 1 || c.VolDays > 90 || c.Every < 1 || c.Every > 90 || c.Volume < 0 || c.Volume > 1e14 || c.Delay < 1 || c.Delay > 5 || math.Abs(c.Threshold) > 10000 || math.Abs(c.Funding)+math.Abs(c.Momentum) > 100 || c.Trend && c.Reversal || s.Allocation == nil && len(c.Score) == 0 && c.Funding == 0 && c.Momentum == 0 && (c.Rotation == nil || c.Rotation.VolumeWeight == 0) || s.Top != n || s.MinBps != 0 {
 		return errors.New("invalid rank settings: use 1–100 distinct markets, valid slot counts, signal weights and windows, and 1–5 bars of delay")
 	}
 	for _, g := range s.Groups {
@@ -70,7 +50,21 @@ func (s hedgeSpec) checkCross() error {
 			return errors.New("rank groups require one unit perpetual each")
 		}
 	}
-	return s.checkRotation()
+	if err := s.checkRotation(); err != nil {
+		return err
+	}
+	if len(c.Score) > 0 {
+		syms := make([]string, 0, len(s.Groups))
+		for _, g := range s.Groups {
+			syms = append(syms, g.Legs[0].key())
+		}
+		p, err := portfolioProgram(s, syms)
+		if err != nil {
+			return err
+		}
+		return Validate(p)
+	}
+	return nil
 }
 
 type crossAsset struct {
@@ -149,40 +143,18 @@ markets:
 	}
 	return out
 }
-func percentiles(xs []crossAsset, weight float64, value func(crossAsset) float64) {
-	if weight == 0 || len(xs) < 2 {
-		return
-	}
-	ix := make([]int, len(xs))
-	for i := range ix {
-		ix[i] = i
-	}
-	sort.Slice(ix, func(i, j int) bool { return value(xs[ix[i]]) < value(xs[ix[j]]) })
-	for lo := 0; lo < len(ix); {
-		hi := lo + 1
-		for hi < len(ix) && value(xs[ix[hi]]) == value(xs[ix[lo]]) {
-			hi++
-		}
-		for _, i := range ix[lo:hi] {
-			xs[i].score += weight * float64(lo+hi-len(ix)) / float64(len(ix)-1)
-		}
-		lo = hi
-	}
-}
 
 // Reserve a slot's cash when its trend or funding condition fails.
 // Use opposite ends of one stable ordering so tied ranks cannot overlap.
-func (b *hedgeBook) rank(xs []crossAsset, e *hedgeEvent) {
+func (b *hedgeBook) rank(xs []crossAsset, e *hedgeEvent) error {
 	c := b.Spec.Cross
-	b.rankSides(xs, e, float64(c.Long)/float64(c.Long+c.Short))
+	return b.rankSides(xs, e, float64(c.Long)/float64(c.Long+c.Short))
 }
-func (b *hedgeBook) rankSides(xs []crossAsset, e *hedgeEvent, long float64) {
+func (b *hedgeBook) rankSides(xs []crossAsset, e *hedgeEvent, long float64) error {
 	c := b.Spec.Cross
-	if r := c.Rotation; r != nil {
-		percentiles(xs, r.VolumeWeight, func(x crossAsset) float64 { return x.relative })
+	if err := b.scoreAssets(xs); err != nil {
+		return err
 	}
-	percentiles(xs, c.Funding, func(x crossAsset) float64 { return math.Round(x.carry * 1e10) })
-	percentiles(xs, c.Momentum, func(x crossAsset) float64 { return x.momentum })
 	sort.SliceStable(xs, func(i, j int) bool { return xs[i].score > xs[j].score })
 	scores := map[string]float64{}
 	for _, x := range xs {
@@ -213,6 +185,7 @@ func (b *hedgeBook) rankSides(xs []crossAsset, e *hedgeEvent, long float64) {
 	}
 	b.Weights = t
 	b.Due = b.Last.Add(time.Duration(c.Delay) * hedgeInterval)
+	return nil
 }
 func (b *hedgeBook) rankDue(at time.Time) bool {
 	anchor := b.Start.Truncate(24 * time.Hour)
@@ -226,7 +199,7 @@ func (b *hedgeBook) crossStep(window []hedgeFrame, end bool, features func() []c
 		return b.mixStep(window, end, features)
 	}
 	f := window[len(window)-1]
-	e, err := b.step(f, nil, end)
+	e, err := b.step(f, end)
 	if err != nil || b.Status != "active" {
 		return e, err
 	}
@@ -243,9 +216,9 @@ func (b *hedgeBook) crossStep(window []hedgeFrame, end bool, features func() []c
 	changed := b.observeRegime(window, &e, xs)
 	if due || changed {
 		if c.Rotation != nil {
-			b.rotate(window, xs, &e)
+			err = b.rotate(window, xs, &e)
 		} else {
-			b.rank(xs, &e)
+			err = b.rank(xs, &e)
 		}
 	} else if c.Exit {
 		// Off-cycle exits only reduce exposure. No additions until the next rebalance.
@@ -260,26 +233,5 @@ func (b *hedgeBook) crossStep(window []hedgeFrame, end bool, features func() []c
 			b.Due = f.At.Add(time.Duration(c.Delay) * hedgeInterval)
 		}
 	}
-	return e, nil
-}
-
-// The signal fixes weights. Convert to contracts only at the delayed fill.
-func (b *hedgeBook) contracts() map[string]float64 {
-	t := map[string]float64{}
-	for _, g := range b.Spec.Groups {
-		l := g.Legs[0]
-		k := l.key()
-		w := b.Weights[k]
-		if w == 0 || b.Marks[k] <= 0 {
-			continue
-		}
-		q := math.Copysign(math.Floor(math.Abs(w)*b.Equity/b.Marks[k]/g.Step)*g.Step/l.Multiplier, w)
-		if (b.Regime == nil || !b.Regime.Changed) && q*b.Qty[k] > 0 && math.Abs(q-b.Qty[k]) <= math.Abs(q)*b.Spec.Band/10000 {
-			q = b.Qty[k]
-		}
-		if q != 0 {
-			t[k] = q
-		}
-	}
-	return t
+	return e, err
 }

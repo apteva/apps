@@ -1,3 +1,7 @@
+## 0.11.0
+
+The rule engine now runs paired baskets, ranked portfolios, regime filters, rotation and multi-strategy allocations. Set a custom ranking expression in Hedges. The scheduled worker picks up existing paper books in place. Requires Trading 0.27.0 or later. [Paper migration guide](HEDGES.md)
+
 ## 0.10.0
 
 Build and adjust ranked rotation strategies for paper history, forward simulation and Monte Carlo. Requires Trading 0.26.0 or later.

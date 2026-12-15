@@ -1,4 +1,4 @@
-package main
+package ruleengine
 
 import (
 	"errors"
@@ -7,51 +7,6 @@ import (
 	"slices"
 	"time"
 )
-
-// A strategy is an independent ranking of the common eligible markets.
-// Budgets determine fixed proportions or relative inverse-volatility weights.
-type sleeveSpec struct {
-	Name      string  `json:"name"`
-	Budget    float64 `json:"budget"`
-	Funding   float64 `json:"funding_weight"`
-	Momentum  float64 `json:"momentum_weight"`
-	Days      int     `json:"momentum_days"`
-	Direction string  `json:"direction,omitempty"`
-}
-type allocationConfig struct {
-	Floor   *float64     `json:"min_strategy_return_pct,omitempty"`
-	Method  string       `json:"method"`
-	Window  int          `json:"risk_days"`
-	Cap     float64      `json:"max_weight"`
-	Target  float64      `json:"target_vol_pct,omitempty"`
-	Sleeves []sleeveSpec `json:"sleeves"`
-}
-type sleeveShare struct {
-	Return   float64 `json:"return_pct"`
-	Excluded bool    `json:"excluded,omitempty"`
-	Name     string  `json:"name"`
-	Weight   float64 `json:"weight"`
-	Vol      float64 `json:"annual_vol_pct"`
-}
-type allocationDecision struct {
-	At           time.Time     `json:"at"`
-	Observations int           `json:"observations"`
-	Vol          float64       `json:"annual_vol_pct"`
-	Scale        float64       `json:"risk_scale"`
-	NetGross     float64       `json:"target_gross"`
-	Shares       []sleeveShare `json:"shares"`
-}
-
-// Only the minimum accounting state is persisted for each standalone paper
-// simulation. The public marks, settlement clock and lot settings are shared.
-type sleeveTrack struct {
-	Equity   float64            `json:"equity"`
-	Midnight float64            `json:"midnight"`
-	Returns  []float64          `json:"daily_returns"`
-	Qty      map[string]float64 `json:"positions"`
-	Weights  map[string]float64 `json:"pending_weights"`
-	Due      time.Time          `json:"due"`
-}
 
 func (s hedgeSpec) checkAllocation() error {
 	a := s.Allocation
@@ -178,7 +133,7 @@ func (a allocationConfig) decide(at time.Time, tracks []sleeveTrack) *allocation
 func (b *hedgeBook) mixStep(fs []hedgeFrame, end bool, features func() []crossAsset) (hedgeEvent, error) {
 	f := fs[len(fs)-1]
 	prior, marks := b.Last, b.Marks
-	e, err := b.step(f, nil, end)
+	e, err := b.step(f, end)
 	if err != nil || b.Status != "active" {
 		return e, err
 	}
@@ -215,7 +170,7 @@ func (b *hedgeBook) mixStep(fs []hedgeFrame, end bool, features func() []crossAs
 		s.Regime = nil
 		s.Gross = 1
 		shadow := hedgeBook{Spec: s, Status: "active", Mode: b.Mode, Last: prior, Marks: marks, Qty: t.Qty, Weights: t.Weights, Due: t.Due, Equity: t.Equity}
-		if _, err := shadow.step(f, nil, false); err != nil {
+		if _, err := shadow.step(f, false); err != nil {
 			return e, fmt.Errorf("sleeve %s: %w", v.Name, err)
 		}
 		if shadow.Status != "active" || shadow.Equity <= 0 || shadow.Rejections != 0 {
@@ -236,7 +191,9 @@ func (b *hedgeBook) mixStep(fs []hedgeFrame, end bool, features func() []crossAs
 			for j, x := range assets {
 				assets[j].momentum = f.Marks[x.key]/old.Marks[x.key] - 1
 			}
-			shadow.rank(assets, &hedgeEvent{})
+			if err := shadow.rank(assets, &hedgeEvent{}); err != nil {
+				return e, err
+			}
 			signals = append(signals, shadow.Weights)
 		}
 		t.Equity = shadow.Equity

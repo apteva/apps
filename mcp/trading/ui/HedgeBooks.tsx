@@ -148,6 +148,42 @@ function rotationSettings(d: FormData) {
       .toUpperCase(),
   };
 }
+function ScoreInput({ value }: { value?: unknown }) {
+  return (
+    <details>
+      <summary>Custom ranking expression</summary>
+      <p className="my-2 text-text-muted">
+        Optional JSON rule. Replaces funding, momentum and volume weights.
+        Leave blank to use the weights above.
+      </p>
+      <textarea
+        name="scoreExpr"
+        aria-label="Custom ranking expression"
+        className={field}
+        rows={4}
+        defaultValue={value ? JSON.stringify(value, null, 2) : ""}
+        placeholder='{"metric":"feature","feature":"portfolio","field":"momentum"}'
+      />
+    </details>
+  );
+}
+
+function applyScore(data: FormData, rank: Record<string, any>) {
+  const text = String(data.get("scoreExpr") ?? "").trim();
+  delete rank.score_expr;
+  if (!text) return true;
+  try {
+    const expr = JSON.parse(text);
+    if (!expr || typeof expr !== "object" || Array.isArray(expr)) return false;
+    rank.score_expr = expr;
+    rank.funding_weight = rank.momentum_weight = 0;
+    if (rank.rotation) rank.rotation.volume_weight = 0;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function RotationInputs({ settings }: { settings?: Record<string, any> }) {
   return (
     <fieldset className="space-y-3 border border-border p-3 rounded">
@@ -476,6 +512,10 @@ export function HedgeBooks({
             Binance spot and USDT perpetuals · 4h observations · No broker
             access
           </p>
+          <p className="text-text-muted">
+            Strategies evaluates rules. Trading provides prices and executes
+            paper targets. Keep both apps running.
+          </p>
         </div>
         <button
           className={button}
@@ -572,6 +612,10 @@ export function HedgeBooks({
                   trend_filter: d.has("trend_filter"),
                   exit_on_reversal: d.has("exit_on_reversal"),
                 };
+              if (ranked && !mix && !applyScore(d, spec.ranking as Record<string, any>)) {
+                fail("Enter a JSON object for the ranking expression");
+                return;
+              }
               if (custom && !ranked) {
                 try {
                   spec.groups = JSON.parse(String(d.get("groups")));
@@ -728,6 +772,7 @@ export function HedgeBooks({
                   }
                 />
                 {rotation && <RotationInputs />}
+                {!mix && <ScoreInput />}
                 {mix ? (
                   <PortfolioInputs />
                 ) : (
@@ -1114,7 +1159,7 @@ export function HedgeBooks({
               {JSON.stringify(b.spec, null, 2)}
             </pre>
           </details>
-          {b.spec.ranking?.rotation && (
+          {research && b.spec.ranking?.rotation && (
             <details key={b.book} className="border border-border rounded p-3">
               <summary className="text-accent">
                 Adjust and copy rotation
@@ -1148,6 +1193,10 @@ export function HedgeBooks({
                       rotation: rotationSettings(data),
                     },
                   };
+                  if (!applyScore(data, spec.ranking)) {
+                    fail("Enter a JSON object for the ranking expression");
+                    return;
+                  }
                   send(forwardCopy ? "start" : "backtest", {
                     book,
                     spec,
@@ -1188,6 +1237,7 @@ export function HedgeBooks({
                   ])}
                 />
                 <RotationInputs settings={b.spec.ranking.rotation} />
+                <ScoreInput value={b.spec.ranking.score_expr} />
                 <details>
                   <summary>Edit market groups ({b.spec.groups.length})</summary>
                   <textarea

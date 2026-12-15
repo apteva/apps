@@ -445,6 +445,13 @@ func (c context) target(rule string, a Action) ([]sim.Command, error) {
 			expr = &e
 		}
 		w, err := x.eval(*expr, 0)
+		if c.targetValues != nil {
+			if err != nil || !finite(w) {
+				return nil, fmt.Errorf("unavailable portfolio target for %s: %v", symbol, err)
+			}
+			c.targetValues[symbol] = w
+			continue
+		}
 		if errors.Is(err, ErrUnavailable) || s.Quotes[symbol].Price <= 0 {
 			held++
 			continue
@@ -461,6 +468,9 @@ func (c context) target(rule string, a Action) ([]sim.Command, error) {
 		}
 		weights[symbol] = w
 		used = append(used, symbol)
+	}
+	if c.targetValues != nil {
+		return nil, nil
 	}
 	long, short := 0.0, 0.0
 	for _, w := range weights {

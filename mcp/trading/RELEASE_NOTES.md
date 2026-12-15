@@ -1,3 +1,7 @@
+## 0.27.0
+
+Trading supplies verified observations, executes paper targets and owns the ledger. Strategies 0.11.0 evaluates portfolio rules. Upgrade Trading first, then upgrade Strategies in the same project. Existing active books resume automatically from the saved checkpoint. Keep both apps running. [Paper migration guide](HEDGES.md)
+
 ## 0.26.0
 
 Execute configurable relative volume ranks, benchmark-based side budgets, rolling targets, liquidity selection, volatility limits and delayed short exits. Inspect decisions and copy settings into a separate paper book.

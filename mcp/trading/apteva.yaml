@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: trading
 display_name: Trading
-version: 0.26.0
+version: 0.27.0
 description: Portfolio management and paper or broker-backed trade execution for humans, agents and connected apps.
   Owns balances, positions, orders, fills, performance, market data, broker connections and enforced portfolio risk
   limits. Automated strategies and research are provided by the separate Strategies app.
@@ -110,11 +110,11 @@ provides:
     requires: trading.read
     description: Inspect portfolio Monte Carlo results without executing trades.
   - name: hedge_paper
-    description: Manage paper baskets and ranked perpetual portfolios with adjustable market rotation, short protection, risk allocation and regime filters.
+    description: Manage paper execution and market data for Strategies portfolio rules.
     requires: trading.admin
   - name: hedge_sync
     exposure: app_only
-    description: Run historical and forward hedge books for Strategies and receive simulations.
+    description: Exchange versioned market data and targets with Strategies and verify paper execution.
     requires: trading.admin
   - name: contract_paper
     description: Manage dedicated paper futures books, publish contract data and build feature tapes.
@@ -448,7 +448,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: trading/v0.26.0
+    ref: trading/v0.27.0
     entry: mcp/trading
   port: 8080
   health_check: /health

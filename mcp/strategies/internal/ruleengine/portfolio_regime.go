@@ -1,34 +1,10 @@
-package main
+package ruleengine
 
 import (
 	"errors"
 	"math"
 	"strings"
-	"time"
 )
-
-// All thresholds are percentages. Nil disables a bound and zero is a valid bound.
-type regimeConfig struct {
-	Days       int      `json:"days"`
-	Benchmark  string   `json:"benchmark,omitempty"`
-	MinReturn  *float64 `json:"min_return_pct,omitempty"`
-	MaxReturn  *float64 `json:"max_return_pct,omitempty"`
-	MaxVol     *float64 `json:"max_daily_vol_pct,omitempty"`
-	MinBreadth *float64 `json:"min_breadth_pct,omitempty"`
-	MaxBreadth *float64 `json:"max_breadth_pct,omitempty"`
-	MinMarkets int      `json:"min_markets,omitempty"`
-	Off        float64  `json:"off_scale"`
-}
-type regimeState struct {
-	Changed bool      `json:"changed,omitempty"`
-	At      time.Time `json:"at"`
-	Scale   float64   `json:"scale"`
-	Reason  string    `json:"reason"`
-	Return  *float64  `json:"return_pct,omitempty"`
-	Vol     *float64  `json:"daily_vol_pct,omitempty"`
-	Breadth *float64  `json:"breadth_pct,omitempty"`
-	Markets int       `json:"markets,omitempty"`
-}
 
 func (r regimeConfig) usesBreadth() bool { return r.MinBreadth != nil || r.MaxBreadth != nil }
 func (r regimeConfig) usesBenchmark() bool {

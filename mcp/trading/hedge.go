@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"regexp"
-	"sort"
 	"time"
 )
 
@@ -50,7 +49,7 @@ type hedgeSpec struct {
 var hedgeName = regexp.MustCompile("^[A-Za-z0-9_.-]{1,60}$")
 var hedgeMarket = regexp.MustCompile("^[A-Z0-9]{2,18}USDT$")
 
-func (s *hedgeSpec) validate() error {
+func (s *hedgeSpec) validateExecution() error {
 	if s.Top == 0 {
 		s.Top = len(s.Groups)
 	}
@@ -63,17 +62,11 @@ func (s *hedgeSpec) validate() error {
 	if s.Maintenance == 0 {
 		s.Maintenance = .08
 	}
-	if err := s.checkRegime(); err != nil {
-		return err
-	}
-	if err := s.checkAllocation(); err != nil {
-		return err
-	}
-	if err := s.checkCross(); err != nil {
-		return err
-	}
 	if s.Policy != "rank" && s.Policy != "static" && s.Policy != "funding" || s.Capital < 1 || s.Capital > 1e10 || s.Gross <= 0 || s.Gross > 1 || s.Top < 1 || s.Top > len(s.Groups) || s.Days < 1 || s.Days > 90 || s.Initial > 1 || s.Maintenance <= 0 || s.Maintenance >= s.Initial || s.Fee < 0 || s.Slip < 0 || s.Slip+s.Fee > 500 || s.Band < 0 || s.Band > 10000 || math.Abs(s.MinBps) > 10000 {
 		return errors.New("invalid policy, exposure, cost, ranking or margin settings")
+	}
+	if (s.Policy == "rank") != (s.Cross != nil) || len(s.Groups) > 100 {
+		return errors.New("invalid execution universe")
 	}
 	used := map[string]bool{}
 	names := map[string]bool{}
@@ -81,6 +74,9 @@ func (s *hedgeSpec) validate() error {
 		g := &s.Groups[i]
 		if !hedgeName.MatchString(g.Name) || names[g.Name] || g.Step < 1e-10 || g.Step > 1e6 || s.Cross == nil && len(g.Legs) < 2 {
 			return errors.New("groups require unique names, a base lot and at least two legs")
+		}
+		if s.Cross != nil && (len(g.Legs) != 1 || g.Neutral || g.Legs[0].Kind != "perp" || g.Legs[0].Ratio != 1) {
+			return errors.New("ranked execution needs a linear perpetual per group")
 		}
 		names[g.Name] = true
 		sum := 0.
@@ -281,45 +277,30 @@ func (b *hedgeBook) execute(target map[string]float64, e *hedgeEvent, force bool
 
 // Build a target from information at the decision close only. Carry is
 // the signed trailing funding received per group unit, in basis points.
-func (b *hedgeBook) plan(scores map[string]float64) map[string]float64 {
-	s := b.Spec
-	var choices []hedgeGroup
-	for _, g := range s.Groups {
-		if s.Policy == "static" || scores[g.Name] > s.MinBps {
-			choices = append(choices, g)
-		}
-	}
-	if s.Policy == "funding" {
-		sort.SliceStable(choices, func(i, j int) bool { return scores[choices[i].Name] > scores[choices[j].Name] })
-	}
+// The signal fixes weights. Convert to contracts only at the delayed fill.
+func (b *hedgeBook) contracts() map[string]float64 {
 	t := map[string]float64{}
-	for _, g := range choices[:min(len(choices), s.Top)] {
-		unit := 0.
-		for _, l := range g.Legs {
-			unit += math.Abs(l.Ratio) * b.Marks[l.key()]
+	for _, g := range b.Spec.Groups {
+		l := g.Legs[0]
+		k := l.key()
+		w := b.Weights[k]
+		if w == 0 || b.Marks[k] <= 0 {
+			continue
 		}
-		lots := math.Floor(b.Equity*s.Gross*b.scale()/float64(s.Top)/unit/g.Step) * g.Step
-		keep := lots > 0 && (b.Regime == nil || !b.Regime.Changed)
-		for _, l := range g.Legs {
-			want := lots * l.Ratio / l.Multiplier
-			if math.Abs(b.Qty[l.key()]-want) > math.Abs(want)*s.Band/10000 || b.Qty[l.key()] == 0 {
-				keep = false
-			}
+		q := math.Copysign(math.Floor(math.Abs(w)*b.Equity/b.Marks[k]/g.Step)*g.Step/l.Multiplier, w)
+		if (b.Regime == nil || !b.Regime.Changed) && q*b.Qty[k] > 0 && math.Abs(q-b.Qty[k]) <= math.Abs(q)*b.Spec.Band/10000 {
+			q = b.Qty[k]
 		}
-		for _, l := range g.Legs {
-			if keep {
-				t[l.key()] = b.Qty[l.key()]
-			} else if lots > 0 {
-				t[l.key()] = lots * l.Ratio / l.Multiplier
-			}
+		if q != 0 {
+			t[k] = q
 		}
 	}
 	return t
 }
 
 // Mark old positions, settle funding, check maintenance, fill previous
-// decisions together, then compute the next daily target.
-func (b *hedgeBook) step(f hedgeFrame, scores map[string]float64, end bool) (hedgeEvent, error) {
+// targets together. Only Strategies decides what to hold next.
+func (b *hedgeBook) step(f hedgeFrame, end bool) (hedgeEvent, error) {
 	e := hedgeEvent{Frame: f, Payments: map[string]float64{}}
 	if b.Status != "active" && b.Status != "closing" || !b.Last.IsZero() && !f.At.Equal(b.Last.Add(hedgeInterval)) || f.At.Unix()%14400 != 0 {
 		return e, errors.New("expected next 4h observation on active book")
@@ -435,11 +416,7 @@ func (b *hedgeBook) step(f hedgeFrame, scores map[string]float64, end bool) (hed
 			b.Pending = nil
 		}
 		b.snapshot()
-		if scores != nil && b.Status == "active" {
-			b.Scores = scores
-			e.Scores = scores
-			b.Pending = b.plan(scores)
-		}
+
 	}
 	b.snapshot()
 	e.Equity = b.Equity

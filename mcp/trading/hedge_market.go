@@ -142,25 +142,6 @@ func (h hedgeFeed) load(ctx context.Context, s hedgeSpec, start, end time.Time) 
 	}
 	return frames, nil
 }
-func hedgeScores(s hedgeSpec, frames []hedgeFrame) map[string]float64 {
-	scores := map[string]float64{}
-	for _, g := range s.Groups {
-		var gross, earned float64
-		for _, l := range g.Legs {
-			if l.Kind != "perp" {
-				continue
-			}
-			gross += math.Abs(l.Ratio)
-			for _, f := range frames {
-				for _, r := range f.Funding[l.key()] {
-					earned -= r.Rate * l.Ratio
-				}
-			}
-		}
-		scores[g.Name] = 10000 * earned / gross
-	}
-	return scores
-}
 
 // A small public capture for inspecting the real signed rates and mark proxies
 // without opening an account. Match the same UTC boundaries as the book.
@@ -169,7 +150,7 @@ func hedgeMarketWindow(ctx context.Context, args map[string]any) (any, error) {
 	if e := decodeContract(args["spec"], &s); e != nil {
 		return nil, e
 	}
-	if e := s.validate(); e != nil {
+	if e := s.validateExecution(); e != nil {
 		return nil, e
 	}
 	start, e := time.Parse(time.DateOnly, strArg(args, "start"))

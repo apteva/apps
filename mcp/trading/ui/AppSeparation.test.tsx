@@ -56,7 +56,7 @@ for(const [name,Component] of [["Trading",Trading],["Strategies",Strategies]] as
  })
 }
 
-for (const mode of ["rank","mix","rotation"]) test("Strategies submits paper portfolios with "+mode,async()=>{
+for (const mode of ["rank","mix","rotation","expression"]) test("Strategies submits paper portfolios with "+mode,async()=>{
  const writes:{url:string,body:any}[]=[];
  const previous=globalThis.FormData;
  Object.assign(globalThis,{FormData:window.FormData});
@@ -70,7 +70,7 @@ for (const mode of ["rank","mix","rotation"]) test("Strategies submits paper por
   const tab=Array.from(node.querySelectorAll("nav button")).find(b=>b.textContent==="hedges") as HTMLButtonElement;
   await act(async()=>{tab.click();await new Promise(resolve=>setTimeout(resolve,10))});
   const select=node.querySelector('select[name="policy"]') as HTMLSelectElement;
-  await act(async()=>{select.value=mode;select.dispatchEvent(new window.Event("change",{bubbles:true}) as any)});
+  await act(async()=>{select.value=mode==="expression"?"rank":mode;select.dispatchEvent(new window.Event("change",{bubbles:true}) as any)});
   const input=(key:string)=>node.querySelector('input[name="'+key+'"]') as HTMLInputElement;
   input("book").value="daily";
   input("symbols").value=Array.from({length:93},(_,i)=>"ASSET"+i+"USDT").join(", ");
@@ -81,6 +81,7 @@ for (const mode of ["rank","mix","rotation"]) test("Strategies submits paper por
     input("squeeze_pct").value="12";
     input("squeeze_bars").value="4";
   }
+  else if(mode==="expression") (node.querySelector('textarea[name="scoreExpr"]') as HTMLTextAreaElement).value=JSON.stringify({metric:"feature",feature:"portfolio",field:"momentum"});
   else input("minStrategyReturn").value="0";
   await act(async()=>input("filtered").click());
   input("min_return_pct").value="-10";
@@ -99,6 +100,8 @@ for (const mode of ["rank","mix","rotation"]) test("Strategies submits paper por
     expect(spec.ranking.rotation).toMatchObject({benchmark:"ASSET5USDT",volume_weight:.35,squeeze_pct:12,squeeze_bars:4});
     expect(spec.ranking.long_count).toBe(3);
     expect(spec.ranking.momentum_weight).toBe(1);
+  }else if(mode==="expression"){
+    expect(spec.ranking).toMatchObject({momentum_weight:0,funding_weight:0,score_expr:{metric:"feature",feature:"portfolio",field:"momentum"}});
   }else{
     expect(spec.allocation.method).toBe("inverse_vol");
     expect(spec.allocation.min_strategy_return_pct).toBe(0);
@@ -129,7 +132,7 @@ for(const [name,Component] of [["Trading",Trading],["Strategies",Strategies]] as
   expect(node.textContent).toContain("Closed trades / year");
   expect(node.textContent).toContain("Annualized return");
   if(data.state.rotation_decision){
-   expect(node.textContent).toContain("Adjust and copy rotation");
+   expect(node.textContent?.includes("Adjust and copy rotation")).toBe(name==="Strategies");
    expect(node.textContent).toContain("sized down for volatility");
   }
   if(data.state.allocation_decision){

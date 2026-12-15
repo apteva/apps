@@ -1,5 +1,7 @@
 # Multi-strategy paper portfolios
 
+Strategies computes the sleeve signals, risk budgets and net targets. Trading handles pricing, execution and accounting.
+
 In **Strategies → Hedges**, select **Multi-strategy perpetuals**. Provide two to eight independently named ranking strategies. Choose historical dates or start a separate forward paper account. The same account appears under **Trading → Hedges**, including its last target, portfolio risk estimate and strategy weights. After a historical test finishes, run the linked Monte Carlo simulation in Strategies. The paper engine has no broker or order routing path.
 
 Example for the Strategies tool `strategy_hedge`

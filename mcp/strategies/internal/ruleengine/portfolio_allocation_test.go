@@ -1,4 +1,4 @@
-package main
+package ruleengine
 
 import (
 	"encoding/json"

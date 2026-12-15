@@ -81,3 +81,14 @@ The following object is an example of `spec.ranking.rotation` for a single ranke
 * To limit each asset's contribution during volatile markets set risk_days (2–90) and target_vol_pct (up to 1000). Multiply its net weight by the smaller of one and the limit divided by its annualized sample deviation of daily returns, using 365.25 days. The combined portfolio has no guaranteed volatility level. Set both to zero to disable.
 * At each four-hour close compare the price to the lowest of the preceding squeeze_bars closes (1–180). A rise of at least squeeze_pct cancels queued shorts and targets an exit for existing shorts at the next observation. This check is independent of normal rebalance timing. The rolling check can unblock a market as the low expires. Set both to zero to disable. Gaps and intrabar moves can still cause losses.
 * The state and event stream include rotation_decision with the last eligible count, benchmark move, long and short target fractions, and number of volatility reductions. short_blocks lists the instruments currently blocked. Targets can differ from marked positions before delayed fills.
+
+
+## Custom scoring in Strategies 0.11.0
+
+In a single ranked book, **Custom ranking expression** accepts a bounded rule expression. The form clears all three scoring weights when you supply an expression. In the API, set funding, momentum and any rotation volume weight to zero and put the expression in `spec.ranking.score_expr`. Higher values rank first.
+
+```json
+{"op":"cs_points","args":[{"metric":"feature","feature":"portfolio","field":"momentum"}]}
+```
+
+`cs_points` counts markets with a lower value and subtracts the number with a higher value. Ties have equal scores. Other portfolio fields are `funding_rate`, `quote_total`, `relative_volume` and `annual_vol_pct`. Configure rotation windows when using relative volume or annual volatility. Multi-strategy allocations use the scoring weights of each sleeve. Selection, risk controls and delayed fills still apply.

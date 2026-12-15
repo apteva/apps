@@ -12,6 +12,13 @@ import (
 
 func hedgeAction(db *sql.DB, pid string, args map[string]any, internal bool) (any, error) {
 	id, action := strArg(args, "book"), strArg(args, "action")
+	switch action {
+	case "paper_next", "paper_read", "paper_targets", "paper_error":
+		if !internal {
+			return nil, errors.New("authenticated Strategies app required")
+		}
+		return paperExchange(db, pid, args)
+	}
 	if action == "list" {
 		rows, e := db.Query("SELECT book,status, json_extract(state,'$.mode'),json_extract(state,'$.equity') FROM hedge_books WHERE project=? ORDER BY rowid DESC LIMIT 200", pid)
 		if e != nil {
@@ -37,7 +44,7 @@ func hedgeAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 		if err := decodeContract(args["spec"], &s); err != nil {
 			return nil, err
 		}
-		if err := s.validate(); err != nil {
+		if err := s.validateExecution(); err != nil {
 			return nil, err
 		}
 		now := time.Now().UTC()
@@ -49,16 +56,8 @@ func hedgeAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 			if e != nil || e2 != nil || start.Year() < 2019 || end.Sub(start) < 48*time.Hour || end.After(now.Add(-5*time.Minute)) || end.Sub(start) > 2200*24*time.Hour {
 				return nil, errors.New("use UTC dates with 2–2200 complete days, end exclusive")
 			}
-			legs := 0
-			for _, g := range s.Groups {
-				legs += len(g.Legs)
-			}
-			limit := 150000
-			if s.Cross != nil {
-				limit = 700000
-			}
-			if (int(end.Sub(start)/hedgeInterval)+s.window())*legs > limit {
-				return nil, errors.New("reduce history or basket to 150000 leg observations (700000 for ranking)")
+			if err := paperCapacity(s, start, end, max(1, int(int64Arg(args, "window", 1)))); err != nil {
+				return nil, err
 			}
 			b.Start = start
 			b.End = end
@@ -143,8 +142,15 @@ func hedgeTool(internal bool) sdk.Tool {
 	props["report"] = map[string]any{"type": "object"}
 	if internal {
 		name = "hedge_sync"
+		for _, k := range []string{"revision", "window"} {
+			props[k] = map[string]any{"type": "integer"}
+		}
+		for _, k := range []string{"data", "message"} {
+			props[k] = map[string]any{"type": "string"}
+		}
+		props["final"] = map[string]any{"type": "boolean"}
 	}
-	tool := sdk.Tool{Name: name, Description: "Paper-only coordinated spot/perpetual books. Single rank books accept ranking.rotation {volume_weight, volume_days, base_days, liquidity_days, max_markets, average_days, benchmark, switch_days, switch_pct, above_long_pct, below_long_pct, risk_days, target_vol_pct, squeeze_bars, squeeze_pct}. Rank portfolios accept spec.allocation {method: fixed or inverse_vol, risk_days, max_weight, target_vol_pct, min_strategy_return_pct, sleeves: [{name, budget, funding_weight, momentum_weight, momentum_days, direction: any, trend or reversal}]}. Put shared sizing and timing in ranking and signals only in sleeves. Optional spec.regime supports benchmark return, volatility and breadth bounds with off_scale. market (spec, UTC start/end up to seven days), list, get, events (after Unix seconds), series, backtest (start, end exclusive), start, pause, resume, retry. Spec includes capital, gross, policy static, funding or rank (ranking settings and up to 100 one-unit perpetual groups), groups with named legs, margin, costs and signal settings.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: func(call context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+	tool := sdk.Tool{Name: name, Description: "Paper market data, execution and accounting only. Strategies must be installed and running to evaluate paper portfolios. Use strategy_hedge to validate strategy settings. market (spec, UTC start/end up to seven days), list, get, events (after Unix seconds), series, backtest (start, end exclusive), start, pause, resume, retry. Spec includes capital, gross, policy static, funding or rank (ranking settings and up to 100 one-unit perpetual groups), groups with named legs, margin, costs and signal settings.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: func(call context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 		if internal {
 			if e := requireStrategiesCaller(call); e != nil {
 				return nil, e

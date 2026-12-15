@@ -1,4 +1,4 @@
-package main
+package ruleengine
 
 import (
 	"errors"
@@ -7,34 +7,6 @@ import (
 	"strings"
 	"time"
 )
-
-// Optional extensions to a ranked book. All windows use completed observations.
-type rotationConfig struct {
-	VolumeWeight float64 `json:"volume_weight"`
-	Fast         int     `json:"volume_days"`
-	Slow         int     `json:"base_days"`
-	Liquidity    int     `json:"liquidity_days"`
-	Limit        int     `json:"max_markets"`
-	Average      int     `json:"average_days"`
-	Benchmark    string  `json:"benchmark,omitempty"`
-	Switch       int     `json:"switch_days"`
-	Threshold    float64 `json:"switch_pct"`
-	Above        float64 `json:"above_long_pct"`
-	Below        float64 `json:"below_long_pct"`
-	Risk         int     `json:"risk_days"`
-	Target       float64 `json:"target_vol_pct"`
-	Bars         int     `json:"squeeze_bars"`
-	Jump         float64 `json:"squeeze_pct"`
-}
-
-type rotationDecision struct {
-	At       time.Time `json:"at"`
-	Eligible int       `json:"eligible"`
-	Return   *float64  `json:"benchmark_pct,omitempty"`
-	Long     float64   `json:"target_long"`
-	Short    float64   `json:"target_short"`
-	Reduced  int       `json:"vol_reductions"`
-}
 
 func (s hedgeSpec) checkRotation() error {
 	c := s.Cross
@@ -80,7 +52,7 @@ func (s hedgeSpec) checkRotation() error {
 
 // Reconstruct each daily basket from its own trailing window. This also seeds
 // the first decision of a forward book and survives worker restarts.
-func (b *hedgeBook) rotate(fs []hedgeFrame, xs []crossAsset, e *hedgeEvent) {
+func (b *hedgeBook) rotate(fs []hedgeFrame, xs []crossAsset, e *hedgeEvent) error {
 	c := b.Spec.Cross
 	r := c.Rotation
 	b.Ranks = nil
@@ -118,8 +90,10 @@ func (b *hedgeBook) rotate(fs []hedgeFrame, xs []crossAsset, e *hedgeEvent) {
 				side = r.Above / 100
 			}
 		}
-		tmp := hedgeBook{Spec: b.Spec}
-		tmp.rankSides(a, &hedgeEvent{}, side)
+		tmp := hedgeBook{Spec: b.Spec, Last: sub[len(sub)-1].At}
+		if err := tmp.rankSides(a, &hedgeEvent{}, side); err != nil {
+			return err
+		}
 		if age == 0 {
 			b.Ranks = tmp.Ranks
 			e.Ranks = b.Ranks
@@ -156,6 +130,7 @@ func (b *hedgeBook) rotate(fs []hedgeFrame, xs []crossAsset, e *hedgeEvent) {
 	e.Rotation = d
 	b.Weights = weights
 	b.Due = b.Last.Add(time.Duration(c.Delay) * hedgeInterval)
+	return nil
 }
 
 // Signal on a completed close only. Cancel queued shorts and flatten open

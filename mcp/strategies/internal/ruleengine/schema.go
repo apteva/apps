@@ -163,7 +163,7 @@ func ProgramSymbols(p *Program) []string {
 
 func csOp(op string) bool {
 	switch op {
-	case "cs_rank", "cs_zscore", "cs_demean", "cs_count", "top", "bottom", "quantile":
+	case "cs_rank", "cs_points", "cs_zscore", "cs_demean", "cs_count", "top", "bottom", "quantile":
 		return true
 	}
 	return false
@@ -323,7 +323,7 @@ func Validate(p *Program) error {
 		if e.Op != "" {
 			n := 2
 			switch e.Op {
-			case "not", "abs", "sign", "log", "exp", "sqrt", "cs_rank", "cs_zscore", "cs_demean", "cs_count":
+			case "not", "abs", "sign", "log", "exp", "sqrt", "cs_rank", "cs_points", "cs_zscore", "cs_demean", "cs_count":
 				n = 1
 			case "clamp", "if":
 				n = 3

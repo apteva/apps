@@ -59,7 +59,7 @@ func (a *App) Workers() []sdk.Worker {
 			tickEvery = fmt.Sprintf("@every %ds", n)
 		}
 	}
-	return []sdk.Worker{{Name: "contract_tick", Schedule: tickEvery, Run: contractsTick}, {Name: "strategy_tick", Schedule: tickEvery, Run: func(call context.Context, ctx *sdk.AppCtx) error {
+	return []sdk.Worker{{Name: "portfolio_tick", Schedule: "@every 10s", Run: portfolioTick}, {Name: "contract_tick", Schedule: tickEvery, Run: contractsTick}, {Name: "strategy_tick", Schedule: tickEvery, Run: func(call context.Context, ctx *sdk.AppCtx) error {
 		if sdk.CurrentEnvironmentID() != "" {
 			return nil
 		}

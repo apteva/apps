@@ -250,15 +250,18 @@ func (r *Runtime) observe(p *Program, symbol string, in sim.Input) (map[string]b
 }
 
 type context struct {
-	program *Program
-	runtime *Runtime // variables and fired triggers
-	series  map[string]*Runtime
-	symbol  string
-	memo    map[*Expr]map[string]float64
-	state   *sim.State
-	config  sim.Config
-	lag     int
-	cutoff  time.Time
+	// A non-nil destination captures rule target values for portfolio construction.
+	targetValues map[string]float64
+	points       map[*Expr]map[string]float64
+	program      *Program
+	runtime      *Runtime // variables and fired triggers
+	series       map[string]*Runtime
+	symbol       string
+	memo         map[*Expr]map[string]float64
+	state        *sim.State
+	config       sim.Config
+	lag          int
+	cutoff       time.Time
 }
 
 // bars returns the candle state of the current symbol.
@@ -315,6 +318,14 @@ func (c context) crossSection(arg *Expr) (map[string]float64, []string, error) {
 }
 
 func (c context) crossSectional(e Expr) (float64, error) {
+	if e.Op == "cs_points" {
+		if m, ok := c.points[&e.Args[0]]; ok {
+			if v, present := m[c.symbol]; present {
+				return v, nil
+			}
+			return 0, ErrUnavailable
+		}
+	}
 	values, order, err := c.crossSection(&e.Args[0])
 	if err != nil {
 		return 0, err
@@ -340,6 +351,24 @@ func (c context) crossSectional(e Expr) (float64, error) {
 		}
 	}
 	switch e.Op {
+	case "cs_points":
+		// Count strictly lower values minus strictly higher ones. Ties share
+		// the midrank. Keep the integer numerator for deterministic blends.
+		m := make(map[string]float64, n)
+		for lo := 0; lo < n; {
+			hi := lo + 1
+			for hi < n && values[order[hi]] == values[order[lo]] {
+				hi++
+			}
+			for _, k := range order[lo:hi] {
+				m[k] = float64(lo + hi - n)
+			}
+			lo = hi
+		}
+		if c.points != nil {
+			c.points[&e.Args[0]] = m
+		}
+		return m[c.symbol], nil
 	case "cs_rank":
 		if n == 1 {
 			return 0.5, nil

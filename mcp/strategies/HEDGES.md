@@ -1,5 +1,14 @@
 # Funded multi-leg strategies
 
+## Existing paper books
+
+Upgrade Trading to 0.27.0 first and Strategies to 0.11.0 in the same project. Keep both running. Strategies discovers active and queued books by their existing identifiers. There is no import or new starting balance. A paused book stays paused. Inspect the same book under Hedges in either app.
+
+Strategies computes the warmup and evaluates rules, rankings, filters, allocation and exit conditions. Trading supplies the observations and checks the resulting targets against its own market snapshot. Strategies forecasts execution using the same execution code as Trading so that later decisions can account for fills. Only Trading commits positions, funding, fees and balances. Neither app can route these paper targets to a broker.
+
+If either service stops before commit, the last saved revision remains authoritative. Restart both to continue. A failed historical book can be retried after correcting a feed problem. Forward books catch up in batches of up to a week. A digest mismatch blocks the entire update. Check that the releases are compatible before retrying.
+
+
 See [multi-strategy allocation](../trading/ALLOCATION.md) for combined portfolios and [ranked portfolios and market regimes](../trading/RANKING.md) for cross-sectional selection and optional exposure filters across all paper basket policies.
 
 Choose **Hedges** to test a basket on public spot, perpetual and funding data. Use the same settings for a separate, explicitly started forward paper account. See [Trading's model, risks and group format](../trading/HEDGES.md). The regular spot and single-futures assignments are unchanged.
