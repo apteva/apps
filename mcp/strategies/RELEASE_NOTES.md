@@ -1,3 +1,9 @@
+# Strategies v0.6.0
+
+- Run seeded trade permutations, trade and session bootstraps, joint or independent asset paths, exposure sensitivity and randomized rule replays. Pair session paths with a baseline on common dates.
+- Inspect tail losses, drawdowns, losing streaks, time below peak and equity floor breaches. Save paper-only evidence on scorecards and publish it to Trading 0.22.0 or later.
+- See [Simulations](SIMULATIONS.md) for UI, API, model assumptions and limits.
+
 # Strategies v0.5.0
 
 Pin closed-bar programs to Trading paper futures accounts. Supports short entries, per-bar numeric features, trailing stops and fill-relative reward multiples. Requires Trading 0.21.0. See [Paper futures](../trading/PAPER_CONTRACTS.md).

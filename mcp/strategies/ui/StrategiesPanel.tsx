@@ -1,3 +1,5 @@
+import {PathControls} from "./PathControls";
+import {RiskReport,type Report as PaperReport} from "../../trading/ui/PathReport";
 import { ContractAssignments } from "./ContractAssignments";
 import { RuleProgramEditor } from "./RuleProgramEditor";
 import { ValidationControls } from "./ValidationControls";
@@ -1141,6 +1143,7 @@ function StrategiesTab({ portfolio, api, projectId, setError }: {
   const [ruleSimulation,setRuleSimulation]=useState("{}");
   const draftDefinition=useMemo(()=>{try{return JSON.parse(definitionText)}catch{return null}},[definitionText]);
   const [scorecard, setScorecard] = useState<StrategyScorecardPolicy | null>(null);
+  const [riskEvidence, setRiskEvidence] = useState<PaperReport[]>([]);
   const [scorecardHistory, setScorecardHistory] = useState<StrategyScorecardEvaluation[]>([]);
   const [busy, setBusy] = useState(false);
 
@@ -1167,8 +1170,8 @@ function StrategiesTab({ portfolio, api, projectId, setError }: {
   const loadScorecard = useCallback(async () => {
     if (!portfolio || !selectedId) { setScorecard(null); setScorecardHistory([]); return; }
     try {
-      const out = await api<{ policy: StrategyScorecardPolicy; evaluations: StrategyScorecardEvaluation[] }>("GET", `/strategies/${selectedId}/scorecard`, { portfolio_id: String(portfolio.id) });
-      setScorecard(out.policy); setScorecardHistory(out.evaluations || []);
+      const out = await api<{ policy: StrategyScorecardPolicy; evaluations: StrategyScorecardEvaluation[]; simulation_reports?:PaperReport[] }>("GET", `/strategies/${selectedId}/scorecard`, { portfolio_id: String(portfolio.id) });
+      setRiskEvidence(out.simulation_reports || []); setScorecard(out.policy); setScorecardHistory(out.evaluations || []);
     } catch (e) { setError((e as Error).message); }
   }, [portfolio?.id, selectedId, api, setError]);
   useEffect(() => { loadScorecard(); }, [loadScorecard]);
@@ -1438,7 +1441,8 @@ function StrategiesTab({ portfolio, api, projectId, setError }: {
             <div className="grid grid-cols-3 gap-3 text-xs"><label>Required passing runs<input type="number" min="1" value={scorecard.min_completed_runs} onChange={(e) => setScorecard({ ...scorecard, min_completed_runs: Number(e.target.value) })} className={`${inputClass} mt-1`} /></label><label className="flex items-center gap-2 mt-5"><input type="checkbox" checked={scorecard.require_out_of_sample} onChange={(e) => setScorecard({ ...scorecard, require_out_of_sample: e.target.checked })} />Require out-of-sample</label><label className="flex items-center gap-2 mt-5"><input type="checkbox" checked={scorecard.enforcement_enabled} onChange={(e) => setScorecard({ ...scorecard, enforcement_enabled: e.target.checked })} />Enforce paper/live gate</label></div>
             <button disabled={busy} onClick={saveScorecard} className="px-3 py-1.5 rounded bg-accent text-bg text-xs font-semibold">Save scorecard</button>
             <div className="flex flex-wrap gap-2 border-t border-border pt-3">{(["research", "paper_candidate", "paper", "live_candidate", "live"] as const).map((stage) => <button key={stage} disabled={busy || stage === scorecard.promotion_stage} onClick={() => changePromotion(stage)} className="px-2 py-1 rounded border border-border text-xs disabled:opacity-40">{stage.replaceAll("_", " ")}</button>)}<button disabled={busy} onClick={() => changePromotion("suspended")} className="px-2 py-1 rounded border border-red/40 text-red text-xs">Suspend</button></div>
-            <div className="grid gap-1">{scorecardHistory.slice(0, 5).map((entry) => { const current = entry.policy_hash === scorecard.policy_hash; return <div key={entry.id} className="flex justify-between text-xs border-t border-border pt-1"><span>run #{entry.backtest_run_id} · {entry.evaluation_scope} · v{entry.strategy_version}</span><span className={!current ? "text-text-dim" : entry.passed ? "text-green" : "text-red"}>{entry.verdict}{current ? "" : " · superseded"}</span></div>; })}</div>
+            <div className="grid gap-1">{riskEvidence.filter(r=>r.strategy_version===selected?.version).slice(0,1).map(r=><details key={r.id}><summary className="text-xs cursor-pointer">Paper readiness · {r.assessment}</summary><RiskReport r={r}/></details>)}
+            {scorecardHistory.slice(0, 5).map((entry) => { const current = entry.policy_hash === scorecard.policy_hash; return <div key={entry.id} className="flex justify-between text-xs border-t border-border pt-1"><span>run #{entry.backtest_run_id} · {entry.evaluation_scope} · v{entry.strategy_version}</span><span className={!current ? "text-text-dim" : entry.passed ? "text-green" : "text-red"}>{entry.verdict}{current ? "" : " · superseded"}</span></div>; })}</div>
           </div>}
         </Section>
       </div>
@@ -1875,6 +1879,7 @@ function BacktestsTab({ portfolio, api, projectId, setError }: {
                 <>
                   {selectedRun.summary?.engine_version && !selectedRun.summary?.agent_replay_only && !selectedRun.summary?.validation_suite_id && <SimulationControls run={selectedRun} api={api} onChange={load} setError={setError} />}
                   <BacktestRunDetail run={selectedRun} events={events} liveEvents={liveEvents} performance={performance} busy={busy} onAction={action} />
+ {selectedRun.status === "completed" && !!selectedRun.strategy_id && selectedRun.summary?.engine_version && <PathControls key={"paths"+selectedRun.id} source={selectedRun} runs={runs} api={api}/>}
  {selectedRun.summary?.engine_version && !selectedRun.summary?.agent_replay_only && <ValidationControls key={selectedRun.id} sourceId={selectedRun.id} agent={selectedRun.run_kind === "agent"} api={api} setError={setError} />}
                 </>
               ) : (

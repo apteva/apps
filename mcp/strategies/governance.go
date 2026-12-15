@@ -508,7 +508,11 @@ func (a *App) toolStrategyScorecardGet(ctx *sdk.AppCtx, args map[string]any) (an
 		return nil, err
 	}
 	policy.Criteria = sortedCriteria(policy.Criteria)
-	return map[string]any{"policy": policy, "evaluations": evaluations}, nil
+	reports, err := pathList(ctx.AppDB(), pid, 0, portfolioID, strategyID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"policy": policy, "evaluations": evaluations, "simulation_reports": reports}, nil
 }
 
 func (a *App) toolStrategyScorecardUpdate(ctx *sdk.AppCtx, args map[string]any) (any, error) {

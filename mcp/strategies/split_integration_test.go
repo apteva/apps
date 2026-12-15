@@ -115,6 +115,42 @@ func TestSeparateAppsStrategyExecutesThroughTrading(t *testing.T) {
 		t.Fatal("missing strategy version")
 	}
 
+	// A simulation report travels to Trading but cannot change the paper account.
+	var tape []any
+	for j := 0; j < 7; j++ {
+		at := time.Date(2026, 1, 5+j, 0, 0, 0, 0, time.UTC)
+		price := 100 + float64(j)
+		tape = append(tape, ruleQuote(fmt.Sprintf("q%d", j), "BTC-USD", at, price), ruleBar(fmt.Sprintf("b%d", j), "BTC-USD", "1d", at, price, price+1, price, price+1))
+	}
+	bt := strategies.MCP("strategy_backtest_create", map[string]any{"portfolio_id": id, "strategy_id": sid, "starting_cash": 100000, "inputs": tape})["backtest"].(map[string]any)
+	runID := bt["id"]
+	strategies.MCP("backtest_control", map[string]any{"backtest_id": runID, "action": "run"})
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		bt = strategies.MCP("backtest_control", map[string]any{"backtest_id": runID, "action": "status"})["backtest"].(map[string]any)
+		if bt["status"] == "completed" {
+			break
+		}
+		if bt["status"] == "failed" || time.Now().After(deadline) {
+			t.Fatal(bt["error"], bt["status"])
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	reqBody := map[string]any{"action": "run", "source_backtest_id": runID, "config": map[string]any{"method": "block", "block": 2, "paths": 1000}}
+	for k := 0; k < 2; k++ {
+		result := strategies.MCP("strategy_simulations", reqBody)
+		if result["published"] != true {
+			t.Fatal("paper report was not delivered", result["warning"])
+		}
+	}
+	reports := trading.MCP("paper_risk_reports", map[string]any{"portfolio_id": id})["reports"].([]any)
+	if len(reports) != 1 || reports[0].(map[string]any)["source_backtest_id"] != runID {
+		t.Fatal("missing or duplicate report")
+	}
+	if trading.MCP("account_summary", map[string]any{"portfolio_id": id})["cash"] != authoritative["cash"] {
+		t.Fatal("simulation changed cash")
+	}
+
 	// An independent book uses only streamed observations and the paper contract ledger.
 	now := time.Now().UTC()
 	spec := map[string]any{"symbol": "SIM", "source": "stream", "timeframe": "5m", "timezone": "UTC", "session_start": now.Add(-time.Hour).Format("15:04"), "flatten_at": now.Add(time.Hour).Format("15:04"), "multiplier": 10, "currency_rate": 1, "tick": 0.25, "margin_fraction": 0.1, "starting_cash": 10000, "max_contracts": 10}

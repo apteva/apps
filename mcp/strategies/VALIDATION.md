@@ -22,8 +22,7 @@ are independent uniform additional fees of 0–10 bps, slippage of 0–25 bps, a
 latency of 0–1,500 ms. The captured engine's configured latency jitter also
 applies. These frequencies are conditional on the dataset, execution bounds,
 and decision maker; they are not estimates of future market failure probability.
-Return/trade bootstrapping and calibrated joint market/news scenario generators
-are not included.
+[Simulations](SIMULATIONS.md) adds trade, portfolio and session resampling and randomized strategy replays. Joint market and news path generation remains outside these models.
 
 ## Window boundaries and fitting
 

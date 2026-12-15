@@ -1,3 +1,8 @@
+# Trading v0.22.0
+
+- Inspect the latest paper Monte Carlo report on Portfolios and browse risk charts under Risk. Includes percentile bands, P&L and drawdown histograms, threshold breaches and paired baseline results.
+- Only an authenticated Strategies install can publish a paper report. Use paper_risk_reports or GET /paper-risk?portfolio_id=ID to read the latest 20 for a simulation portfolio. No changes to order execution or permissions.
+
 # Trading v0.21.0
 
 Dedicated paper futures accounts, contract margin, short positions, partial fills, linked stops and targets, expiry, explicit rolls, and timestamped flow input. See [Paper futures](PAPER_CONTRACTS.md).

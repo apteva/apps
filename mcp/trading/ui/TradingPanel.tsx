@@ -1,3 +1,4 @@
+import {PaperRisk} from "./PathReport";
 import { ContractBooks } from "./ContractBooks";
 // TradingPanel — native React panel for the trading app. Styled with
 // the dashboard's Tailwind theme tokens (bg-bg, text-text, border-border,
@@ -1091,6 +1092,7 @@ function TradingPanelInstance({ projectId, installId }: NativePanelProps) {
 
       <div className="flex-1 overflow-auto p-4">
         {tab === "futures" && <ContractBooks api={api} />}
+        {selected?.execution_environment === "simulation" && (tab==="risk"||tab==="portfolios") && <PaperRisk key={selected.id} api={api} portfolio={selected.id} compact={tab==="portfolios"}/>}
         {tab === "portfolios" && (
           <PortfoliosTab
             portfolios={portfolios} selectedId={selectedId} onSelect={setSelectedId}
