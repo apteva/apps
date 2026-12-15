@@ -36,6 +36,7 @@ func (a *App) listTool() sdk.Tool {
 		Description: "List missions in this project, including missions led by other agents. Use for questions about what missions exist. Requires an explicit project read grant in a conversation. Omit status for all states. Pass next_before_id back as before_id for the next page.",
 		InputSchema: object(nil, map[string]any{
 			"status":    map[string]any{"type": "string", "enum": []string{"all", "open", statusDraft, statusRunning, statusPaused, statusWaiting, statusDone, statusFailed, statusCancelled}, "description": "Use draft for unlaunched plans. Open includes running, paused and waiting."},
+			"mode":      options("finite", "continuous"),
 			"before_id": map[string]any{"type": "integer", "minimum": 1},
 		}),
 		HandlerCtx: a.toolList,
@@ -43,13 +44,22 @@ func (a *App) listTool() sdk.Tool {
 }
 
 type missionSummary struct {
-	ID      int64  `json:"id"`
-	Title   string `json:"title"`
-	Status  string `json:"status"`
-	Lead    int64  `json:"lead_agent_id"`
-	Judge   int64  `json:"judge_agent_id"`
-	Percent int    `json:"percent"`
-	Updated string `json:"updated_at"`
+	Parent      int64  `json:"parent_mission_id,omitempty"`
+	Predecessor int64  `json:"predecessor_mission_id,omitempty"`
+	Revision    int    `json:"agreement_revision"`
+	VerifiedAt  string `json:"verified_at,omitempty"`
+	Mode        string `json:"mode"`
+	Health      string `json:"health,omitempty"`
+	Due         string `json:"next_review_at,omitempty"`
+	Freshness   string `json:"freshness,omitempty"`
+	Round       int    `json:"round"`
+	ID          int64  `json:"id"`
+	Title       string `json:"title"`
+	Status      string `json:"status"`
+	Lead        int64  `json:"lead_agent_id"`
+	Judge       int64  `json:"judge_agent_id"`
+	Percent     int    `json:"percent"`
+	Updated     string `json:"updated_at"`
 }
 type missionPage struct {
 	Missions     []missionSummary `json:"missions"`
@@ -61,8 +71,15 @@ func (a *App) toolList(ctx context.Context, app *sdk.AppCtx, args map[string]any
 		return nil, errors.New("listing all missions requires an explicit missions.read_project grant for this agent in a conversation")
 	}
 	project := sdk.CallerFrom(ctx).ProjectID
-	query := "SELECT id,title,status,lead_agent_id,judge_agent_id,updated_at FROM missions WHERE project_id=?"
+	query := "SELECT " + missionColumns + " FROM missions WHERE project_id=?"
 	values := []any{project}
+	if mode, ok := args["mode"]; ok {
+		if mode != "finite" && mode != continuous {
+			return nil, errors.New("invalid mission mode")
+		}
+		query += " AND mode=?"
+		values = append(values, mode)
+	}
 	if raw, ok := args["status"]; ok {
 		switch raw {
 		case "all":
@@ -95,11 +112,11 @@ func (a *App) toolList(ctx context.Context, app *sdk.AppCtx, args map[string]any
 			page.NextBeforeID = page.Missions[size-1].ID
 			break
 		}
-		var m missionSummary
-		if err := rows.Scan(&m.ID, &m.Title, &m.Status, &m.Lead, &m.Judge, &m.Updated); err != nil {
+		v, err := scanMission(rows)
+		if err != nil {
 			return nil, err
 		}
-		page.Missions = append(page.Missions, m)
+		page.Missions = append(page.Missions, missionSummary{Parent: v.Parent, Predecessor: v.Predecessor, Revision: v.Revision, VerifiedAt: v.VerifiedAt, ID: v.ID, Title: v.Title, Status: v.Status, Lead: v.LeadAgentID, Judge: v.JudgeAgentID, Updated: v.UpdatedAt, Mode: v.Mode, Health: v.Health, Due: v.Due, Freshness: v.Freshness, Round: v.Round})
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -109,6 +126,9 @@ func (a *App) toolList(ctx context.Context, app *sdk.AppCtx, args map[string]any
 	}
 	for i := range page.Missions {
 		m := &page.Missions[i]
+		if m.Mode == continuous {
+			continue
+		}
 		if m.Percent, err = a.store.percent(m.ID); err != nil {
 			return nil, fmt.Errorf("read mission progress: %w", err)
 		}

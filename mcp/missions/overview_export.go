@@ -49,15 +49,18 @@ func (a *App) readOverviewExport(r *http.Request) (any, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
-	var id int64
-	var status string
-	err = tx.QueryRowContext(r.Context(), `SELECT id,status FROM missions WHERE project_id=?
- ORDER BY (status IN ('running','waiting','paused')) DESC,activity_revision DESC,id DESC LIMIT 1`, project).Scan(&id, &status)
+	m, err := scanMission(tx.QueryRowContext(r.Context(), `SELECT `+missionColumns+` FROM missions WHERE project_id=?
+ ORDER BY (status IN ('running','waiting','paused')) DESC,activity_revision DESC,id DESC LIMIT 1`, project))
 	if err == sql.ErrNoRows {
 		return summary, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	id, status := m.ID, m.Status
+	if m.Mode == continuous {
+		summary.Sections = append(summary.Sections, sdk.ExportSection{ID: "overview", Label: "Mission #" + strconv.FormatInt(id, 10) + " · " + m.Health, Status: status})
+		return summary, nil
 	}
 	percent, err := weightedPercent(tx, id)
 	if err != nil {

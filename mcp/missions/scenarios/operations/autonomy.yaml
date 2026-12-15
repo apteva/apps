@@ -1,0 +1,40 @@
+name: missions-publication-autonomy
+description: A four-hour operation starting from a delegated outcome. Five silent editions, a decline and a rights decision.
+timeout: 4h35m
+max_iterations: 650
+simulation:
+  mode: realtime
+  horizon: 4h
+  intervals:
+    edition: 48m
+    recovery: 4m
+    freshness: 8m
+    poll: 12s
+completion:
+  mode: horizon
+setup:
+  app:
+    path: .
+    spawnable: true
+  apps:
+    - path: ../conversations
+  agents: 2
+  driver: [go, -C, ../.., test, -tags=scenario, -run, '^TestScenario_OperationsAutonomy$', -count=1, -v, -timeout=4h37m, .]
+directive: |
+  Wait for an operator brief addressed to you. Work only inside this isolated project.
+  No external messages, internet publishing, real people, real money or outside services.
+  You may discover and install only local test marketplace entries in your project and
+  attach their tools. Keep platform management with the lead. Newly created agents
+  must use provider openai-codex and model gpt-6.2-sol. Never modify other agents or
+  the environment. Keep secrets out of reports. Await events when idle.
+budget:
+  scope: project
+  total_tokens: 12000000
+trajectory_assert:
+  - tool_called_with: {tool: apps_marketplace, success: true, before: apps_install}
+  - tool_called_with: {tool: apps_install, success: true}
+  - tool_called_with: {tool: mission_preview, success: true}
+  - tool_called_with: {tool: agents_create, success: true}
+  - tool_called_with: {tool: mission_review, success: true, min_count: 5}
+  - tool_called_with: {tool: conversations_request_approval, success: true}
+  - tool_called_with: {tool: pace, thread_id: main, success: true, result_contains: "set sleep="}

@@ -136,6 +136,7 @@ func usageSlot[K comparable](into map[K]*AgentUsage, key K) *AgentUsage {
 }
 
 func (a *App) watch(ctx context.Context, app *sdk.AppCtx) {
+	a.flushSubscriptions(app)
 	missions, err := a.store.Active()
 	if err != nil {
 		app.Logger().Warn("mission watch: list", "error", err.Error())
@@ -216,7 +217,7 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 		}
 		if found.Unpriced > 0 && !m.SpendUnpriced {
 			m.SpendUnpriced = true
-			if m.BudgetUSD > 0 {
+			if m.BudgetUSD > 0 || m.Recurring != nil && m.Recurring.USD > 0 {
 				_ = a.store.AddEvent(m, "notice", 0, "The team's model reports no cost per call, so spend in dollars is not measured. Tokens are counted; set a token budget to follow this mission.")
 			}
 		}
@@ -249,6 +250,9 @@ func (a *App) watchOne(ctx context.Context, app *sdk.AppCtx, m *Mission, now tim
 		if count > m.MaxAgents {
 			return a.hold(app, m, "team size", fmt.Sprintf("The team has %d agents; the mission allows %d.", count, m.MaxAgents))
 		}
+	}
+	if m.Mode == continuous {
+		return a.checkOverdue(app, m, team, now)
 	}
 	last, err := time.Parse(time.RFC3339, m.LastActivityAt)
 	if err != nil || m.StallMinutes <= 0 {
@@ -291,6 +295,20 @@ func (a *App) budgetWatch(app *sdk.AppCtx, m *Mission, b *Budget, now time.Time)
 	// A hard stop looks at the budget itself, not at which messages were
 	// sent: it may be switched on, or the budget cut, when the total is
 	// already used up.
+	if b.periodHold() {
+		return true, a.hold(app, m, "recurring_budget", "Recurring compute budget reached. "+b.Period.text())
+	}
+	if b.Period != nil && b.Period.Over {
+		res, err := a.store.db.Exec("UPDATE mission_budgets SET period_notified=? WHERE mission_id=? AND period_notified<>?", b.Period.From, m.ID, b.Period.From)
+		if err != nil {
+			return false, err
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			msg := "Recurring compute target reached. " + b.Period.text()
+			_ = a.store.AddEvent(m, "budget", 0, msg)
+			a.tell(app, m, m.LeadAgentID, msg)
+		}
+	}
 	if b.HardStop && b.Over {
 		if err := a.store.setBudgetMarks(m.ID, 1<<3-1, notified); err != nil {
 			return false, err
@@ -308,7 +326,10 @@ func (a *App) budgetWatch(app *sdk.AppCtx, m *Mission, b *Budget, now time.Time)
 				continue // the message for the higher mark covers this one
 			}
 			text := fmt.Sprintf("%d%% of the budget is used and the mission is %d%% done. %s", b.UsedPercent, m.Percent, b.Line)
-			if at == 100 {
+			if m.Mode == continuous {
+				text = fmt.Sprintf("%d%% of the budget is used. Review remaining usage and report any risk to coverage. %s", b.UsedPercent, b.Line)
+				_ = a.store.AddEvent(m, "budget", 0, text)
+			} else if at == 100 {
 				text = "the budget is used up and the mission is " + fmt.Sprintf("%d%%", m.Percent) + " done. It keeps running. Report with mission_report what is left, how much more it needs and why, and cut whatever is not essential. " + b.Line
 				_ = a.store.AddEvent(m, "budget", 0, "The mission is over its budget. "+b.Line)
 			} else {

@@ -17,12 +17,13 @@ const hourLayout = "2006-01-02T15"
 
 // Budget is where a mission stands against its targets.
 type Budget struct {
-	BudgetTokens int64   `json:"budget_tokens"`
-	TokensUsed   int64   `json:"tokens_used"`
-	TokensCached int64   `json:"tokens_cached"`
-	BudgetUSD    float64 `json:"budget_usd"`
-	SpentUSD     float64 `json:"spent_usd"`
-	SpendKnown   bool    `json:"spend_known"`
+	Period       *PeriodUsage `json:"recurring,omitempty"`
+	BudgetTokens int64        `json:"budget_tokens"`
+	TokensUsed   int64        `json:"tokens_used"`
+	TokensCached int64        `json:"tokens_cached"`
+	BudgetUSD    float64      `json:"budget_usd"`
+	SpentUSD     float64      `json:"spent_usd"`
+	SpendKnown   bool         `json:"spend_known"`
 	// UsedPercent is how much of the total is used, on the measure that is
 	// furthest along. Measured is false when no total can be measured.
 	UsedPercent int  `json:"used_percent"`
@@ -210,6 +211,10 @@ func (s *store) budget(m *Mission, now time.Time) (*Budget, error) {
 			b.ProjectedUSD = b.SpentUSD * 100 / float64(m.Percent)
 		}
 	}
+	b.Period, err = s.periodUsage(m, now)
+	if err != nil {
+		return nil, err
+	}
 	b.Line = b.line(m)
 	return b, nil
 }
@@ -261,22 +266,33 @@ func (b *Budget) line(m *Mission) string {
 	if len(parts) == 0 {
 		parts = append(parts, "no usage recorded yet")
 	}
-	parts = append(parts, fmt.Sprintf("mission %d%% done", m.Percent))
+	if m.Mode == continuous {
+		parts = append(parts, "health "+m.Health)
+	} else {
+		parts = append(parts, fmt.Sprintf("mission %d%% done", m.Percent))
+	}
+	if b.Period != nil {
+		parts = append(parts, b.Period.text())
+	}
 	if pace := b.paceText(); pace != "" {
 		parts = append(parts, pace)
 	}
 	line := "Budget: " + strings.Join(parts, "; ") + "."
 	switch {
+	case b.periodHold():
+		line += " Recurring compute cap reached. Stop until the operator resumes this mission."
 	case b.Over && b.HardStop:
 		line += " Budget hold. Stop work now. The operator has been notified. Do not investigate or submit another report."
+	case b.Over && m.Mode == continuous:
+		line += " The lifetime budget is used up. Explain the additional usage needed for continued coverage."
 	case b.Over:
 		line += " The mission is over its budget: finish with what is essential, or report what more is needed and why."
-	case b.Measured && b.UsedPercent > m.Percent+20:
+	case m.Mode != continuous && b.Measured && b.UsedPercent > m.Percent+20:
 		line += " Spend is running ahead of progress: slow down and keep fewer agents active."
 	case b.PaceOver:
 		line += " The pace for this window is used up: wait where you can."
 	}
-	if !b.Measured && b.BudgetTokens == 0 && b.BudgetUSD == 0 && b.PaceAmount == 0 {
+	if b.Period == nil && !b.Measured && b.BudgetTokens == 0 && b.BudgetUSD == 0 && b.PaceAmount == 0 {
 		line += " No budget was set."
 	}
 	return line
@@ -285,6 +301,9 @@ func (b *Budget) line(m *Mission) string {
 // budgetTargets is the budget part of the lead's start message.
 func budgetTargets(b *Budget) string {
 	parts := []string{}
+	if b.Period != nil {
+		parts = append(parts, b.Period.text())
+	}
 	if b.BudgetTokens > 0 {
 		parts = append(parts, count(b.BudgetTokens)+" tokens in total")
 	}
@@ -304,8 +323,11 @@ func budgetTargets(b *Budget) string {
 	text := "Budget: " + strings.Join(parts, ", ") + ". The budget covers the whole team and is yours to manage: size the team to it, tell each agent its share, and slow down when spend runs ahead of progress. Every Missions reply shows where the budget stands."
 	if b.HardStop {
 		text += " When measured usage reaches the total, stop work and wait for the operator."
-	} else {
+	} else if b.Period == nil || !b.Period.HardStop {
 		text += " Nothing stops the mission at the budget; going over is yours to explain."
+	}
+	if b.Period != nil && b.Period.HardStop {
+		text += " Stop at the recurring cap and wait for operator resume, even after a new window starts."
 	}
 	return text
 }

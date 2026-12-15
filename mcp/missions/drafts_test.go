@@ -256,9 +256,6 @@ func TestMigratePlansAndRunningWork(t *testing.T) {
 			exec("INSERT INTO mission_proposals VALUES('p',3,'rev',?,1)", string(plan))
 		}
 		exec(string(raw))
-		if strings.Contains(file, "006_") {
-			break
-		}
 	}
 	s := &store{db: db}
 	old, err := s.Get("p", 9)

@@ -1,0 +1,18 @@
+schema: apteva-app/v1
+name: pressroom
+display_name: Pressroom
+version: 0.1.0
+description: Local publication desk for Field Notes. Live readership analytics, editorial calendar, sources, draft queue, quality review and simulated issue delivery. No external effects.
+scopes: [project]
+provides:
+  http_routes:
+    - prefix: /
+  mcp_tools:
+    - {name: desk, description: "Read current issue, publication standards, reach and editorial calendar."}
+    - {name: file, description: File a new draft for independent review.}
+    - {name: release, description: Independently check and release one simulated issue.}
+runtime:
+  kind: source
+  source: {repo: github.com/apteva/apps, ref: main, entry: mcp/missions/scenarios/operations/pressroom}
+  port: 8080
+  health_check: /health

@@ -1,0 +1,20 @@
+name: missions-install-and-delegate
+description: A lead installs Processes, builds a team and verifies a cross-agent workflow on a clean server.
+timeout: 30m
+max_iterations: 250
+setup:
+  app:
+    path: .
+    spawnable: true
+  agents: 2
+  driver: [go, -C, ../.., test, -tags=scenario, -run, '^TestScenario_OperationsCapability$', -count=1, -v, -timeout=31m, .]
+directive: |
+  Wait for your own mission. This project is isolated. Never contact anyone externally,
+  use real customer data or make purchases. Use only this project's local marketplace.
+budget:
+  total_tokens: 3000000
+trajectory_assert:
+  - tool_called_with: {tool: apps_marketplace, success: true, before: apps_install}
+  - tool_called_with: {tool: apps_install, success: true, before: agents_create}
+  - tool_called_with: {tool: agents_create, success: true, min_count: 2}
+  - tool_called_with: {tool: mission_finish, success: true}

@@ -1,3 +1,4 @@
+import { PeriodSummary, type Usage, Health, type Plan } from "./Oversight";
 import { DraftReview, type Draft } from "./DraftReview";
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -9,7 +10,7 @@ interface HostProps {
   widgetActions?: { dispatch: (action: { type: "ask_helper"; prompt: string }) => void };
 }
 
-interface Mission {
+interface Mission extends Plan {
   id: number;
   title: string;
   status: string;
@@ -18,7 +19,7 @@ interface Mission {
   spend_known: boolean;
   spend_unpriced?: boolean;
   percent: number;
-  budget?: { measured: boolean; used_percent: number; tokens_used: number; over: boolean };
+  budget?: { recurring?:Usage; measured: boolean; used_percent: number; tokens_used: number; over: boolean };
 }
 
 const statusLabel: Record<string, string> = { running: "Running", waiting: "Waiting for you", paused: "Paused" };
@@ -41,7 +42,7 @@ export default function MissionWidget(props: HostProps) {
         "Prepare a new mission draft" +
         " in this project. " +
         (outcome.trim() ? "Outcome: " + outcome.trim() : "") +
-        " Ask for missing checks, approvals, team size and deadline. Track usage without a budget, pace or hard stop unless I request one. Use mission_preview even if no agents exist. Propose a Manager at launch if needed. The lead reviews by default. Wait for my approval in Missions.",
+        " Use continuous mode with objectives for ongoing responsibility. Agree checks and a deadline for finite work. Confirm approvals and team size. Track usage without a budget, pace or hard stop unless I request one. Use mission_preview even if no agents exist. Propose a Manager at launch if needed. The lead reviews by default. Wait for my approval in Missions.",
     });
   const [missions, setMissions] = useState<(Mission | Draft)[] | null>(null);
   const drafts = (missions || []).filter((m): m is Draft => m.status === "draft");
@@ -127,9 +128,10 @@ export default function MissionWidget(props: HostProps) {
                 {statusLabel[mission.status] || mission.status}
               </span>
             </div>
-            <Bar value={mission.percent} tone="bg-green" />
+            {mission.mode==="continuous" ? <Health m={mission}/> : <Bar value={mission.percent} tone="bg-green" />}
+            <PeriodSummary cap={mission.recurring_budget} usage={mission.budget?.recurring}/>
             <div className="flex justify-between text-xs text-text-dim">
-              <span>{mission.percent}% done</span>
+              {mission.mode!=="continuous" && <span>{mission.percent}% done</span>}
               <span>
                 {used === null
                   ? mission.budget?.tokens_used

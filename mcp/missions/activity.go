@@ -12,6 +12,7 @@ import (
 // Only allow public fields onto AppBus. Even the user-provided title can
 // include private instructions, so identify missions by their numeric ID.
 type missionEvent struct {
+	Health    string       `json:"health,omitempty"`
 	Trace     string       `json:"trace_id,omitempty"`
 	MissionID int64        `json:"mission_id"`
 	Lead      int64        `json:"lead_agent_id,omitempty"`
@@ -24,14 +25,15 @@ type missionEvent struct {
 }
 
 type missionCard struct {
+	Clear   bool   `json:"clear"`
 	Title   string `json:"title"`
 	Percent int    `json:"percent"`
 }
 
 func queueEvent(tx *sql.Tx, topic string, e missionEvent) error {
-	var project string
+	var project, missionMode string
 	id := e.MissionID
-	if err := tx.QueryRow("SELECT project_id FROM missions WHERE id=?", id).Scan(&project); err != nil {
+	if err := tx.QueryRow("SELECT project_id,mode FROM missions WHERE id=?", id).Scan(&project, &missionMode); err != nil {
 		return err
 	}
 	if topic == "mission.state_changed" {
@@ -45,7 +47,11 @@ func queueEvent(tx *sql.Tx, topic string, e missionEvent) error {
 		e.Title = fmt.Sprintf("Mission #%d", id)
 	}
 	if topic == "mission.state_changed" {
-		e.Featured = &missionCard{e.Title, *e.Percent}
+		e.Featured = &missionCard{Title: e.Title, Percent: *e.Percent}
+		if missionMode == continuous {
+			e.Percent = nil
+		}
+		featured := id
 		// A terminal transition still describes the closing mission. The shared
 		// card returns to the most recently active remaining mission, if any.
 		if e.To == statusDone || e.To == statusFailed || e.To == statusCancelled {
@@ -53,14 +59,22 @@ func queueEvent(tx *sql.Tx, topic string, e missionEvent) error {
 			err := tx.QueryRow(`SELECT id FROM missions WHERE project_id=? AND status IN ('running','waiting','paused')
  ORDER BY activity_revision DESC,id DESC LIMIT 1`, project).Scan(&other)
 			if err == nil {
+				featured = other
 				value, err := weightedPercent(tx, other)
 				if err != nil {
 					return err
 				}
-				e.Featured = &missionCard{fmt.Sprintf("Mission #%d", other), value}
+				e.Featured = &missionCard{Title: fmt.Sprintf("Mission #%d", other), Percent: value}
 			} else if err != sql.ErrNoRows {
 				return err
 			}
+		}
+		var mode string
+		if err := tx.QueryRow("SELECT mode FROM missions WHERE id=?", featured).Scan(&mode); err != nil {
+			return err
+		}
+		if mode == continuous {
+			e.Featured = &missionCard{Clear: true}
 		}
 	}
 	raw, err := json.Marshal(e)
@@ -74,6 +88,9 @@ func queueEvent(tx *sql.Tx, topic string, e missionEvent) error {
 	revision, err := res.LastInsertId()
 	if err != nil {
 		return err
+	}
+	if topic != "mission.progress" && topic != "mission.state_changed" && topic != "mission.created" && topic != "mission.draft_updated" {
+		return nil
 	}
 	_, err = tx.Exec("UPDATE missions SET activity_revision=? WHERE id=?", revision, id)
 	return err

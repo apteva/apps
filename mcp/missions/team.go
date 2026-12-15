@@ -129,11 +129,26 @@ func limitsText(m *Mission) string {
 	return "Limits: " + strings.Join(parts, "; ") + "."
 }
 
-const communicationGuidance = "Use your available authorized communication apps to ask for clarification or approval. Contact the operator through a verified channel, or ask your lead to relay the request. If no channel is available, record a blocker and leave the affected work pending. A blocker, budget change or resume never grants approval."
+const communicationGuidance = "Classify each proposed action yourself, even when no approval list was supplied. Investigate and draft within your authority. Spending funds, publishing, changing prices or strategy, deleting data and expanding access require explicit operator authority for that scope. When authority is unclear, stop just that action and request a decision in the existing verified private operator conversation through its approval feature. A denial closes that proposal. Recheck authority before execution. Use your available authorized communication apps to ask for clarification or approval. Contact the operator through a verified channel, or ask your lead to relay the request. If no channel is available, record a blocker and leave the affected work pending. A blocker, budget change or resume never grants approval."
 
 // brief is what the lead is told when the mission starts.
 func (a *App) brief(m *Mission, checks []Check) string {
 	var b strings.Builder
+	if m.Mode == continuous {
+		fmt.Fprintf(&b, "You lead ongoing mission %d, agreement v%d. %s. %s %s %s Use the team label %s. %s", m.ID, m.Revision, m.Outcome, limitsText(m), continuousBrief, communicationGuidance, m.Label, attachHint())
+		if m.Budget != nil {
+			if targets := budgetTargets(m.Budget); targets != "" {
+				b.WriteString("\n" + targets)
+			}
+		}
+		if len(m.Approvals) > 0 {
+			b.WriteString("\nWait for explicit operator approval before: " + strings.Join(m.Approvals, ", ") + ".")
+		}
+		return b.String()
+	}
+	if m.Round > 1 {
+		fmt.Fprintf(&b, "Reopened round %d. Read mission_get. Include round on every write. Previous approvals expired. ", m.Round)
+	}
 	b.WriteString("you are the lead. Outcome: " + m.Outcome + "\nDone when:")
 	for _, check := range checks {
 		fmt.Fprintf(&b, "\n  %d. %s", check.Position, check.Statement)

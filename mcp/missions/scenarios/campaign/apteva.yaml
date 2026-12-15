@@ -5,9 +5,19 @@ version: 0.1.0
 description: Disposable Tier 3 fixture. No external actions.
 scopes: [project]
 provides:
+  publishes:
+    - name: sales.changed
+      description: Inventory simulator changed the current weekly order total.
+      payload: {signal: string}
   http_routes:
     - prefix: /
   mcp_tools:
+    - name: offer
+      description: Read the local media offer.
+    - name: sales
+      description: Read simulated weekly sales.
+    - name: verify_receipt
+      description: Independently verify a simulated launch receipt against the approved actor and amount.
     - name: preflight
       description: Check launch permissions without publishing or spending.
     - name: launch
