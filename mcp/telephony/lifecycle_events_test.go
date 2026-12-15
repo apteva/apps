@@ -140,6 +140,7 @@ func TestLifecycleManifestDeclarationsMatchDisk(t *testing.T) {
 		"telephony.routing.offer.offered",
 		"telephony.routing.offer.declined",
 		"telephony.routing.offer.acknowledged",
+		"telephony.routing.offer.answer_refused",
 		"telephony.routing.offer.claimed",
 		"telephony.routing.offer.answerer",
 		"telephony.routing.offer.failed",
