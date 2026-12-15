@@ -162,6 +162,22 @@ func TestRTCSelectedMediaEndpointPrivateAndScoped(t *testing.T) {
 
 // Exercises the actual optional backbone: signaling, ICE, DTLS, SRTP, Opus and
 // Telephony's paced sender. A busy telemetry snapshot cannot stop RTP delivery.
+func TestRTCSelectedPathReportsIPv6WithoutInterfaceNames(t *testing.T) {
+	pair := &webrtc.ICECandidatePair{
+		Local:  &webrtc.ICECandidate{Address: "fe80::1%en0", Port: 11000, Protocol: webrtc.ICEProtocolUDP, Typ: webrtc.ICECandidateTypeHost},
+		Remote: &webrtc.ICECandidate{Address: "fe80::2%en0", Port: 12000, Typ: webrtc.ICECandidateTypePrflx},
+	}
+	var d rtcSendTelemetry
+	var event audioNetworkEvent
+	d.selectedPath(pair, audioNetworkEvent{}, "", func(e audioNetworkEvent) { event = e })
+	if path := event.MediaPath; path == nil || path.LocalIP != "fe80::1" || path.RemoteIP != "fe80::2" || path.RemotePort != 12000 {
+		t.Fatalf("unexpected media endpoint: %+v", path)
+	}
+	if pair.Local.Address != "fe80::1%en0" || pair.Remote.Address != "fe80::2%en0" {
+		t.Fatal("telemetry changed the selected ICE pair")
+	}
+}
+
 func TestRTCBackbonePacketEvidenceMatchesWireWithBusyTelemetry(t *testing.T) {
 	ready := make(chan *rtcHubConn, 1)
 	setupErr := make(chan error, 1)

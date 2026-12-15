@@ -8,6 +8,10 @@ Queues can check each round and decide whether to forward to an outside number, 
 
 Simulation evaluates local rules and accepts mock Function results. The trace shows which rule or fallback applied. See [Routing policies](routing-policies.md) for examples and the Function contract.
 
+## WebRTC diagnostics
+
+Selected media endpoints now report IPv6 addresses without local interface names. The ICE transport keeps the full scoped address for sending and receiving audio.
+
 ## Compatibility
 
 All new checks are optional. Existing adviser decisions appear as **Adviser selection** and retain their original configuration. A keypad choice that moves to a decision or queue now uses the destination step's ID. Active calls retain their original flow version when a new flow is published.
