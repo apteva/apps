@@ -922,3 +922,52 @@ func TestQualificationReadsPublicSourceBeforeOpeningBrowser(t *testing.T) {
 		t.Fatalf("source provenance missing: %+v", evidence)
 	}
 }
+
+func TestQualificationKeepsSuppliedWebsiteWhenSourceIsADirectory(t *testing.T) {
+	directory := "https://directory.example/members/agrilab"
+	for _, test := range []struct {
+		name, source, sourceURL, finalURL  string
+		wantStart, wantWebsite, wantDomain string
+	}{
+		{"import with directory source", "import", directory, "", "https://agrilab.example/", "https://agrilab.example/", "agrilab.example"},
+		{"import that redirects", "import", "", "https://agrilab-group.example/", "https://agrilab.example/", "https://agrilab.example/", "agrilab.example"},
+		{"web search with directory source", "web_search", directory, "", "https://agrilab.example/", "https://agrilab.example", "agrilab.example"},
+		{"web search follows redirect", "web_search", "", "https://agrilab-group.example/", "https://agrilab.example/", "https://agrilab-group.example", "agrilab-group.example"},
+		{"web search hit on own site", "web_search", "https://agrilab.example/contact", "", "https://agrilab.example/contact", "https://agrilab.example", "agrilab.example"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			site := map[string]any{"url": "https://agrilab.example/", "status": 200, "text": "Agrilab soil sensors. Email hello@agrilab.example"}
+			if test.finalURL != "" {
+				site["final_url"] = test.finalURL
+			}
+			platform := &platformStub{extractPages: map[string]any{
+				"https://agrilab.example/":        site,
+				"https://agrilab.example/contact": map[string]any{"url": "https://agrilab.example/contact", "status": 200, "text": "Contact Agrilab. Email hello@agrilab.example"},
+				directory:                         map[string]any{"url": directory, "status": 200, "text": "Directory members: Agrilab. Email info@directory.example"},
+			}}
+			ctx := newTestContext(t, platform)
+			profile, err := createProfile(ctx.AppDB(), ctx.CurrentProject(), map[string]any{"name": "Supplied website"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			candidate, _, err := insertCandidate(ctx.AppDB(), ctx.CurrentProject(), candidateInput{ProfileID: profile.ID, CompanyName: "Agrilab", CompanyDomain: "agrilab.example", Website: "https://agrilab.example/", Source: test.source, SourceURL: test.sourceURL}, profile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := qualifyCandidate(ctx, candidate.ID, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprint(platform.calls[0].Input["url"]); got != test.wantStart {
+				t.Fatalf("started from %q, want %q", got, test.wantStart)
+			}
+			got := result["candidate"].(*Candidate)
+			if got.Website != test.wantWebsite || got.CompanyDomain != test.wantDomain {
+				t.Fatalf("website=%q domain=%q, want %q %q", got.Website, got.CompanyDomain, test.wantWebsite, test.wantDomain)
+			}
+			if got.SourceURL != test.sourceURL {
+				t.Fatalf("source_url=%q, want %q", got.SourceURL, test.sourceURL)
+			}
+		})
+	}
+}
