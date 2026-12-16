@@ -264,6 +264,34 @@ recreate the watcher after renewed login to restore push. `close()` or abort sto
 subscriptions, timers and late callback delivery.
 
 
+## Opt-in pickup speech buffer
+
+Starting with Telephony 0.40.1, a host can enable this on the built-in browser runtime. Leave the option out to keep the default behavior.
+
+```ts
+const phone = client.createSoftphone({
+  pickupSpeechBuffer: true,
+  onPickupSpeech(callId, stats) {
+    console.info("Pickup speech", callId, stats);
+  },
+});
+```
+
+Manual and automatic inbound answers can retain up to three seconds of local microphone samples. Preparing devices or opening WebRTC while ringing does not start retention. Automatic capture starts after any configured warning. A cold microphone cannot recover speech from before permission or before the device and worklet start. Use the normal `observeCalls` integration for ring-time WebRTC preparation.
+
+After media readiness the worklet sends the beginning first, skips quiet gaps and returns to live audio. A silent pickup adds no playback delay. Continuous speech and loud rooms can delay catch-up. Beyond capacity, the earliest samples take priority. Mute or call interruption clears the queue. There is no replay on reconnect or rejoin.
+
+The callback receives milliseconds for one pickup attempt. Session diagnostics also use the action `pickup_speech` with these field names as outcomes and the value in `duration_ms`.
+
+| Field | Meaning |
+| --- | --- |
+| `kept_ms` | Audio held at opening, up to 3000 ms |
+| `sent_ms` | Held audio released into the live capture path, before network delivery |
+| `discarded_ms` | Setup audio skipped as quiet, over capacity or canceled |
+| `catch_up_ms` | Render time from opening until the backlog cleared or was canceled |
+
+Immediate teardown can use the latest worklet checkpoint, taken about every 100 ms. No audio samples are included in diagnostics.
+
 ## Media session recovery
 
 Adviser reconnect obtains a fresh authorized `/softphone/attach` session for the

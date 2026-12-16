@@ -106,3 +106,62 @@ for(const rate of [24000,48000])test(`speech leveling at ${rate} Hz with zero tr
  expect(measure(0).rms).toBe(0);
  expect(measure(1).peak).toBeLessThanOrEqual(10**(-3/20)+1e-6);
 });
+
+function pickup(rate = 24000) {
+  const processor = new (processors(rate)["softphone-pickup"])();
+  function render(input:Float32Array) {
+    const out = new Float32Array(input.length);
+    for(let i=0;i<input.length;i+=128) {
+      processor.process([[input.subarray(i,i+128)]],[[out.subarray(i,i+128)]]);
+    }
+    return out;
+  }
+  return {render,control:(data:string)=>processor.port.onmessage({data}),stats:()=>processor.port.messages.at(-1)};
+}
+
+for (const rate of [24000,44100,48000]) for (const delay of [200,1500,3000]) {
+  test("pickup preserves exact sample order at "+rate+" Hz after "+delay+" ms",()=>{
+    const p=pickup(rate);
+    const signal=Float32Array.from({length:rate*delay/1000},(_,i)=>.1+.2*(i%997)/997);
+    expect(p.render(signal).some(Boolean)).toBeFalse();
+    p.control("open");
+    const live=new Float32Array(rate/10).fill(-.17);
+    const next=new Float32Array(signal.length+live.length+rate/10);
+    next.set(live);
+    const replay=p.render(next);
+    expect(replay.subarray(0,signal.length)).toEqual(signal);
+    expect(replay.subarray(signal.length,signal.length+live.length)).toEqual(live);
+    expect(p.stats()).toMatchObject({kept_ms:delay,sent_ms:delay,final:true});
+    expect(p.stats().catch_up_ms).toBeLessThan(delay+150);
+    expect(p.render(live)).toEqual(live);
+  });
+}
+
+test("silent pickup adds no delay and never emits a cue",()=>{
+  const p=pickup(), speech=new Float32Array(480).fill(.25);
+  expect(p.render(new Float32Array(72000)).some(Boolean)).toBeFalse();
+  p.control("open");
+  expect(p.stats()).toMatchObject({sent_ms:0,discarded_ms:3000,catch_up_ms:0,final:true});
+  expect(p.render(speech)).toEqual(speech);
+});
+
+test("pickup caps pending audio and keeps the beginning on overflow",()=>{
+  const p=pickup(), first=new Float32Array(72000).fill(.1);
+  p.render(first);
+  p.render(new Float32Array(24000).fill(.3));
+  p.control("open");
+  expect(p.stats()).toMatchObject({kept_ms:3000,discarded_ms:1000});
+  expect(p.render(new Float32Array(72000))).toEqual(first);
+});
+
+test("mute or cancellation purges held and draining audio permanently",()=>{
+  for (const draining of [false,true]) {
+    const p=pickup();
+    p.render(new Float32Array(24000).fill(.2));
+    if(draining){p.control("open");p.render(new Float32Array(2400));}
+    p.control("discard");
+    p.control("open");
+    expect(p.render(new Float32Array(48000)).some(Boolean)).toBeFalse();
+    expect(p.stats()).toMatchObject({final:true,sent_ms:draining?100:0});
+  }
+});

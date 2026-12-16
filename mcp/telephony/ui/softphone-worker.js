@@ -68,6 +68,13 @@ let audioClockSampleAt = 0;
 let audioClockSampleUncertainty = 0;
 let audioClockStale = false;
 let capturePaused = false;
+let pickupPending = false;
+function acknowledgePickup() {
+  if (pickupPending && microphoneReady && !muted && !capturePaused && audioClockOffset !== null) {
+    pickupPending = false;
+    postMessage({type:"pickup.ready"});
+  }
+}
 let refreshCredentials = false;
 let refreshID = 0;
 let lastRTTPing = null;
@@ -213,6 +220,7 @@ function capture(message) {
       audioClockSampleAt = now;
       audioClockSampleUncertainty = audioClockUncertainty = uncertainty;
       audioClockStale = false;
+      acknowledgePickup();
     }
     return;
   }
@@ -489,6 +497,13 @@ self.onmessage = (event) => {
       muted = Boolean(message.value);
       captureGateOpenedAt=monotonicEpochMS();
       resamplers.clear();
+      break;
+    case "pickup.open":
+      // Wait until the worker has applied the gate and has a render clock.
+      // Keep the normal capture age and socket backpressure checks intact.
+      pickupPending = true;
+      acknowledgePickup();
+      if (pickupPending) capturePort?.postMessage({type:"clock.probe", nonce:monotonicEpochMS()});
       break;
     case "microphone.ready":
       if (!message.value) resamplers.clear();

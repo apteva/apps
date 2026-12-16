@@ -37,6 +37,8 @@ func (h *softphoneHub) publishReadinessLocked() {
 		reason = "hold"
 	case h.peer == nil:
 		reason = "carrier_not_attached"
+	case h.sipPickup && (h.sipSender == nil || h.sipSender != h.sipMedia.Load()):
+		reason = "sip_starting"
 	}
 	if reason == "ready" {
 		h.attachmentEstablished = true
@@ -66,4 +68,21 @@ func (h *softphoneHub) publishReadinessLocked() {
 	if len(h.startup.Readiness) > 16 {
 		h.startup.Readiness = append([]mediaReadinessEvent(nil), h.startup.Readiness[len(h.startup.Readiness)-16:]...)
 	}
+}
+
+// A connected Core socket can precede recording and RTP pacer setup. Releasing
+// held speech then would let it age out of the live queue before its first read.
+func (h *softphoneHub) setSIPSender(media *sipRTPMedia, ready bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sipMedia.Load() != media {
+		return
+	}
+	if ready {
+		h.sipSender = media
+	} else {
+		h.sipMedia.CompareAndSwap(media, nil)
+		h.sipSender = nil
+	}
+	h.publishReadinessLocked()
 }
