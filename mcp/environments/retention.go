@@ -21,7 +21,7 @@ func (s *service) pruneHistory() error {
 	return s.pruneBefore(time.Now().UTC().AddDate(0, 0, -days))
 }
 func (s *service) pruneBefore(cutoff time.Time) error {
-	rows, err := s.db.db.Query(`SELECT id FROM environment_runs r WHERE status IN ('stopped','failed','expired') AND stopped_at < ? AND NOT EXISTS (SELECT 1 FROM environment_voice_calls c WHERE c.run_id=r.id AND c.status='running') ORDER BY stopped_at LIMIT 100`, cutoff.Format(time.RFC3339Nano))
+	rows, err := s.db.db.Query(`SELECT id FROM environment_runs r WHERE status IN ('stopped','failed','expired') AND stopped_at < ? AND NOT EXISTS (SELECT 1 FROM environment_voice_calls c WHERE c.run_id=r.id AND c.status='running') AND NOT EXISTS (SELECT 1 FROM environment_voice_operations o WHERE o.run_id=r.id AND o.status='active') ORDER BY stopped_at LIMIT 100`, cutoff.Format(time.RFC3339Nano))
 	if err != nil {
 		return err
 	}
@@ -59,7 +59,7 @@ func (s *service) pruneBefore(cutoff time.Time) error {
 		if err != nil {
 			return err
 		}
-		for _, table := range []string{"environment_voice_calls", "environment_web_fixture_events", "environment_web_fixtures", "environment_protocol_events", "environment_protocol_fixtures"} {
+		for _, table := range []string{"environment_run_shutdown", "environment_voice_operations", "environment_voice_calls", "environment_web_fixture_events", "environment_web_fixtures", "environment_protocol_events", "environment_protocol_fixtures"} {
 			if _, err = tx.Exec("DELETE FROM "+table+" WHERE run_id=?", id); err != nil {
 				break
 			}

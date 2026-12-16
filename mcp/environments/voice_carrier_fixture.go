@@ -461,7 +461,6 @@ func relayCallerToCarrier(ctx context.Context, caller *voiceSocket, media *carri
 	stopClose := context.AfterFunc(ctx, func() { caller.conn.Close(); media.conn.Close() })
 	defer stopClose()
 	incoming := make(chan voiceRelayEvent, 128)
-	go readVoiceAudio(ctx, caller, capture, incoming)
 
 	ticker := time.NewTicker(voiceFrameDuration)
 	defer ticker.Stop()
@@ -476,6 +475,10 @@ func relayCallerToCarrier(ctx context.Context, caller *voiceSocket, media *carri
 		reporter.report(voiceBridgeExit{Endpoint: voiceBridgeCaller, Operation: "playback_ready", Err: err})
 		return
 	}
+	// The WebSocket reader can answer a close frame, which prevents
+	// further writes. Announce readiness before reading queued audio.
+	go readVoiceAudio(ctx, caller, capture, incoming)
+
 	for {
 		input := (<-chan voiceRelayEvent)(incoming)
 		if sourceExit != nil || relay.queue.bytes >= maxVoiceRelayBuffer {
