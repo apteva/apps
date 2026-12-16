@@ -174,3 +174,35 @@ func crmLogActivity(ctx *sdk.AppCtx, pid string, contactID int64, kind, body, so
 	}
 	return nil
 }
+
+func crmInboundText(ctx *sdk.AppCtx, pid string, contact, conversation, activity int64) (string, error) {
+	for offset := 0; ; {
+		var page struct {
+			Total      int `json:"activity_total"`
+			Activities []struct {
+				ID           int64  `json:"id"`
+				Conversation int64  `json:"conversation_id"`
+				Contact      int64  `json:"contact_id"`
+				Kind         string `json:"kind"`
+				Body         string `json:"body"`
+			} `json:"activities"`
+		}
+		err := ctx.WithProject(pid).PlatformAPI().CallAppResult("crm", "contacts_get_conversation", map[string]any{
+			"id": contact, "conversation_id": conversation, "activity_limit": 100, "activity_offset": offset}, &page)
+		if err != nil {
+			return "", err
+		}
+		for _, a := range page.Activities {
+			if a.ID == activity && a.Conversation == conversation && a.Contact == contact {
+				switch a.Kind {
+				case "email_received", "sms_received", "whatsapp_received":
+					return a.Body, nil
+				}
+			}
+		}
+		offset += len(page.Activities)
+		if len(page.Activities) == 0 || offset >= page.Total {
+			return "", nil
+		}
+	}
+}

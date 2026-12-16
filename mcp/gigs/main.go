@@ -54,7 +54,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 func (a *App) OnUnmount(*sdk.AppCtx) error    { return nil }
 func (a *App) Channels() []sdk.ChannelFactory { return nil }
 func (a *App) Workers() []sdk.Worker {
-	return []sdk.Worker{{Name: "financial-sync", Schedule: "@every 1m", Run: runFinancialSync}, {
+	return []sdk.Worker{{Name: "media-deliveries", Schedule: "@every 1m", Run: syncMediaDeliveries}, {Name: "financial-sync", Schedule: "@every 1m", Run: runFinancialSync}, {
 		Name:     "lifecycle",
 		Schedule: "@every 5m",
 		Run: func(ctx context.Context, app *sdk.AppCtx) error {
@@ -71,12 +71,10 @@ func (a *App) EventHandlers() []sdk.EventHandler {
 		{Topic: "bill.voided", Handler: a.handleFinancialBillEvent},
 		{Topic: "bill.disputed", Handler: a.handleFinancialBillEvent},
 		{Topic: "bill.paid", Handler: a.handleFinancialBillEvent},
-		// Reply-based submissions: when a worker replies on the CRM
-		// thread we opened for their gig, we try to parse the message
-		// as a submission. Falls back to a "please open the link"
-		// reply when the result schema needs structured fields.
+		// Only process inbound replies that identify one active assignment
+		// and satisfy its result schema without additional form fields.
 		{
-			Topic:   "contact.message_received",
+			Topic:   "conversation.message.received",
 			Handler: a.handleContactMessageReceived,
 		},
 	}
@@ -110,6 +108,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/public-domains", Handler: a.handleHTTPPublicDomainsCollection},
 		{Pattern: "/public-domains/", Handler: a.handleHTTPPublicDomainItem},
 
+		{Pattern: "/media", Handler: a.handleMedia},
 		// Instructions.
 		{Pattern: "/instructions", Handler: a.handleHTTPInstructionsCollection},
 		{Pattern: "/instructions/", Handler: a.handleHTTPInstructionItem},

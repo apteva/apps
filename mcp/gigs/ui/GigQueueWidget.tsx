@@ -72,16 +72,20 @@ function baseURL(props: HostProps, statuses: string): string {
   if (props.projectId) query.set("project_id", props.projectId);
   query.set("status", statuses);
   query.set("limit", "50");
+  query.set("summary","true");
+  if (statuses.startsWith("reviewed")) query.set("sort","completed");
+  if (props.installId) query.set("install_id",String(props.installId));
   return `/api/apps/${encodeURIComponent(name)}/gigs?${query.toString()}`;
 }
 
-async function fetchGigs(props: HostProps, statuses: string): Promise<GigRow[]> {
+async function fetchGigs(props: HostProps, statuses: string): Promise<{items:GigRow[];total:number}> {
   const response = await fetch(baseURL(props, statuses), { credentials: "same-origin" });
   const body = await response.json().catch(() => ({}));
   if (!response.ok || (body && typeof body === "object" && "error" in body && body.error)) {
     throw new Error((body as { error?: string })?.error || response.statusText);
   }
-  return Array.isArray((body as { gigs?: GigRow[] }).gigs) ? (body as { gigs: GigRow[] }).gigs : [];
+  const items = Array.isArray(body.gigs) ? body.gigs : [];
+  return {items,total:body.total ?? items.length};
 }
 
 function deadlineState(row: GigRow): { label: string; tone: string } | null {
@@ -137,6 +141,7 @@ export default function GigQueueWidget(props: HostProps) {
   const primaryDate = settingsString(settings, "primary_date", "scheduled_for");
   const compact = props.widgetSize !== "full";
 
+  const [counts,setCounts]=useState({review:0,live:0});
   const [review, setReview] = useState<GigRow[]>([]);
   const [inflight, setInflight] = useState<GigRow[]>([]);
   const [recent, setRecent] = useState<GigRow[]>([]);
@@ -145,6 +150,7 @@ export default function GigQueueWidget(props: HostProps) {
 
   useEffect(() => {
     if (props.preview) {
+      setCounts({review:PREVIEW_ROWS.submitted.length,live:PREVIEW_ROWS.inflight.length});
       setReview(PREVIEW_ROWS.submitted);
       setInflight(PREVIEW_ROWS.inflight);
       setRecent(PREVIEW_ROWS.recent);
@@ -155,19 +161,15 @@ export default function GigQueueWidget(props: HostProps) {
     (async () => {
       try {
         const [submitted, live, done] = await Promise.all([
-          showReview ? fetchGigs(props, "submitted") : Promise.resolve([]),
-          showInflight ? fetchGigs(props, "offered,accepted") : Promise.resolve([]),
-          showRecent ? fetchGigs(props, "reviewed,cancelled,expired") : Promise.resolve([]),
+          showReview ? fetchGigs(props, "submitted") : Promise.resolve({items:[],total:0}),
+          showInflight ? fetchGigs(props, "offered,accepted") : Promise.resolve({items:[],total:0}),
+          showRecent ? fetchGigs(props, "reviewed,cancelled,expired") : Promise.resolve({items:[],total:0}),
         ]);
         if (cancelled) return;
-        setReview(submitted);
-        setInflight(live);
-        setRecent(
-          done
-            .slice()
-            .sort((a, b) => (b.completed_at || "").localeCompare(a.completed_at || ""))
-            .slice(0, recentLimit),
-        );
+        setReview(submitted.items);
+        setInflight(live.items);
+        setCounts({review:submitted.total,live:live.total});
+        setRecent(done.items.slice(0,recentLimit));
         setError("");
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
@@ -184,8 +186,8 @@ export default function GigQueueWidget(props: HostProps) {
   const urgent = useMemo(() => {
     const byUrgency = (a: GigRow, b: GigRow) =>
 		(a.due_at || a.deadline_at || "9999").localeCompare(b.due_at || b.deadline_at || "9999");
-    return [...review].concat([...inflight].sort(byUrgency)).slice(0, 3);
-  }, [review, inflight]);
+    return [...review,...[...inflight].sort(byUrgency),...recent].slice(0,3);
+  }, [review, inflight, recent]);
 
   const empty = loaded && !error && review.length === 0 && inflight.length === 0 && recent.length === 0;
 
@@ -198,8 +200,8 @@ export default function GigQueueWidget(props: HostProps) {
           <p className="mt-0.5 text-[10px] text-text-dim">Submissions awaiting review and deadlines at risk</p>
         </div>
         <div className="ml-auto flex items-center gap-1.5">
-          {showReview && <CountPill label="review" count={review.length} tone={review.length ? "info" : "default"} />}
-          {showInflight && <CountPill label="live" count={inflight.length} tone="default" />}
+          {showReview && <CountPill label="review" count={counts.review} tone={review.length ? "info" : "default"} />}
+          {showInflight && <CountPill label="live" count={counts.live} tone="default" />}
         </div>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-2">

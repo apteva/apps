@@ -18,6 +18,8 @@ import (
 // ─── Types ──────────────────────────────────────────────────────────
 
 type gig struct {
+	AcceptedSubmissionID int64               `json:"accepted_submission_id,omitempty"`
+	WorkerIDs            []int64             `json:"worker_ids,omitempty"`
 	ID                   int64               `json:"id"`
 	ProjectID            string              `json:"project_id"`
 	TemplateVersionID    int64               `json:"template_version_id,omitempty"`
@@ -71,6 +73,7 @@ type gigAssignmentView struct {
 	SubmittedAt        string      `json:"submitted_at,omitempty"`
 	CRMConversationID  int64       `json:"crm_conversation_id,omitempty"`
 	WorkerURL          string      `json:"worker_url,omitempty"`
+	AccessActive       bool        `json:"access_active"`
 	PublicBaseURL      string      `json:"public_base_url,omitempty"`
 	Worker             *worker     `json:"worker,omitempty"`
 	Submission         *submission `json:"submission,omitempty"`
@@ -79,6 +82,14 @@ type gigAssignmentView struct {
 	AccessExpiresAt    string      `json:"access_expires_at,omitempty"`
 	TokenExpiresAt     string      `json:"token_expires_at,omitempty"` // deprecated alias
 	AccessExpirySource string      `json:"access_expiry_source,omitempty"`
+}
+
+func activeWorkerAccess(unrevoked bool, expires string) bool {
+	if !unrevoked || expires == "" {
+		return unrevoked
+	}
+	deadline, err := parseStoredTime(expires)
+	return err == nil && time.Now().Before(deadline)
 }
 
 type submission struct {
@@ -1265,9 +1276,20 @@ func parseGigStatusFilter(statusFilter string) ([]string, error) {
 }
 
 func listGigSummaries(db *sql.DB, pid, statusFilter string, workerID, templateID int64, limit int) ([]*gig, error) {
+	page, err := queryGigPage(db, pid, statusFilter, workerID, templateID, limit, 0, "", "")
+	return page.Gigs, err
+}
+
+type gigPage struct {
+	Gigs  []*gig `json:"gigs"`
+	Total int    `json:"total"`
+}
+
+func queryGigPage(db *sql.DB, pid, statusFilter string, workerID, templateID int64, limit, offset int, search, sortBy string) (gigPage, error) {
+	page := gigPage{Gigs: []*gig{}}
 	statuses, err := parseGigStatusFilter(statusFilter)
 	if err != nil {
-		return nil, err
+		return page, err
 	}
 	marks := make([]string, 0, len(statuses))
 	args := []any{pid}
@@ -1275,11 +1297,14 @@ func listGigSummaries(db *sql.DB, pid, statusFilter string, workerID, templateID
 		marks = append(marks, "?")
 		args = append(args, status)
 	}
-	q := `SELECT g.id,g.project_id,COALESCE(g.template_version_id,0),g.created_by,g.title,
+	columns := `SELECT g.id,g.project_id,COALESCE(g.template_version_id,0),g.created_by,g.title,
 		COALESCE(g.scheduled_for,''),COALESCE(g.due_at,g.deadline_at,''),COALESCE(g.overdue_at,''),
 		COALESCE(g.access_expires_at,''),COALESCE(g.access_expiry_source,'none'),
 		COALESCE(g.priority,''),g.status,g.created_at,g.updated_at,
-		COALESCE(g.completed_at,'') FROM gigs g WHERE g.project_id=? AND g.status IN (` + strings.Join(marks, ",") + `)`
+		COALESCE(g.completed_at,''),
+ (SELECT json_group_array(DISTINCT worker_id) FROM gig_assignments a WHERE a.gig_id=g.id
+ AND a.status IN ('offered','accepted','submitted','reviewed')) `
+	q := `FROM gigs g WHERE g.project_id=? AND g.status IN (` + strings.Join(marks, ",") + `)`
 	if workerID > 0 {
 		q += ` AND EXISTS (SELECT 1 FROM gig_assignments a WHERE a.gig_id=g.id AND a.worker_id=?)`
 		args = append(args, workerID)
@@ -1291,26 +1316,47 @@ func listGigSummaries(db *sql.DB, pid, statusFilter string, workerID, templateID
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	q += ` ORDER BY CASE WHEN g.due_at IS NULL THEN 1 ELSE 0 END,g.due_at,g.created_at DESC LIMIT ?`
-	args = append(args, limit)
-	rows, err := db.Query(q, args...)
+	if text := strings.TrimSpace(search); text != "" {
+		q += ` AND (instr(lower(g.title),lower(?))>0 OR CAST(g.id AS TEXT)=?)`
+		args = append(args, text, strings.TrimPrefix(text, "#"))
+	}
+	if err := db.QueryRow("SELECT COUNT(*) "+q, args...).Scan(&page.Total); err != nil {
+		return page, err
+	}
+	switch sortBy {
+	case "completed":
+		q += ` ORDER BY g.completed_at DESC,g.id DESC`
+	case "newest":
+		q += ` ORDER BY g.created_at DESC,g.id DESC`
+	case "title":
+		q += ` ORDER BY g.title COLLATE NOCASE,g.id DESC`
+	default:
+		q += ` ORDER BY g.due_at IS NULL,g.due_at,g.created_at DESC,g.id DESC`
+	}
+	q += " LIMIT ? OFFSET ?"
+	args = append(args, limit, max(offset, 0))
+	rows, err := db.Query(columns+q, args...)
 	if err != nil {
-		return nil, err
+		return page, err
 	}
 	defer rows.Close()
-	out := make([]*gig, 0)
+
 	for rows.Next() {
 		item := &gig{}
+		var ids string
 		if err := rows.Scan(&item.ID, &item.ProjectID, &item.TemplateVersionID, &item.CreatedBy, &item.Title,
 			&item.ScheduledFor, &item.DueAt, &item.OverdueAt, &item.AccessExpiresAt, &item.AccessExpirySource,
-			&item.Priority, &item.Status, &item.CreatedAt, &item.UpdatedAt, &item.CompletedAt); err != nil {
-			return nil, err
+			&item.Priority, &item.Status, &item.CreatedAt, &item.UpdatedAt, &item.CompletedAt, &ids); err != nil {
+			return page, err
 		}
 		item.DeadlineAt = item.DueAt
 		item.Overdue = item.OverdueAt != ""
-		out = append(out, item)
+		if err := parseJSON(ids, &item.WorkerIDs); err != nil {
+			return page, err
+		}
+		page.Gigs = append(page.Gigs, item)
 	}
-	return out, rows.Err()
+	return page, rows.Err()
 }
 
 func (a *App) toolGigsCancel(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -1490,10 +1536,10 @@ func (a *App) toolGigsUpdateSchedule(ctx *sdk.AppCtx, args map[string]any) (any,
 			WHERE gig_id=? AND token_revoked_at IS NULL`, nullStr(normalizedAccess), normalizedSource, id); err != nil {
 			return nil, err
 		}
-	} else if dueSupplied && normalizedSource == "due" {
+	} else if dueSupplied && g.AccessExpirySource == "due" {
 		if _, err := tx.Exec(`UPDATE gig_assignments
-			SET token_expires_at=?
-			WHERE gig_id=? AND access_expiry_source='due' AND token_revoked_at IS NULL`, nullStr(normalizedAccess), id); err != nil {
+			SET token_expires_at=?,access_expiry_source=?
+			WHERE gig_id=? AND access_expiry_source='due' AND token_revoked_at IS NULL`, nullStr(normalizedAccess), normalizedSource, id); err != nil {
 			return nil, err
 		}
 	}
@@ -1700,6 +1746,7 @@ func (a *App) toolGigsAccept(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if g.Status != "submitted" {
 		return nil, fmt.Errorf("gig is %s, expected submitted", g.Status)
 	}
+	mediaID, storageID := mediaBindings(ctx)
 	tx, err := ctx.AppDB().Begin()
 	if err != nil {
 		return nil, err
@@ -1723,9 +1770,9 @@ func (a *App) toolGigsAccept(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	res, err := tx.Exec(
 		`UPDATE gigs SET status='reviewed', completed_at=CURRENT_TIMESTAMP,
 		    updated_at=CURRENT_TIMESTAMP,
-		    result_json=(SELECT payload_json FROM gig_submissions WHERE id=?)
+		    accepted_submission_id=?, rejection_reason=NULL, result_json=(SELECT payload_json FROM gig_submissions WHERE id=?)
 		 WHERE id=? AND status='submitted'`,
-		subID, id,
+		subID, subID, id,
 	)
 	if err != nil {
 		return nil, err
@@ -1764,6 +1811,13 @@ func (a *App) toolGigsAccept(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 		pid, id, strArg(args, "notes"),
 	); err != nil {
 		return nil, err
+	}
+	if mediaID > 0 && storageID > 0 {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO gig_media_deliveries(project_id,gig_id,submission_id,file_id,media_install_id,storage_install_id)
+ SELECT ?,?,?,j.value,?,? FROM gig_submissions s,json_each(s.attachment_file_ids_json) j
+ WHERE s.id=? AND j.type='integer' AND j.value>0`, pid, id, subID, mediaID, storageID, subID); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -1832,15 +1886,27 @@ func (a *App) toolGigsReject(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if err := tx.QueryRow(`SELECT status FROM gigs WHERE id=? AND project_id=?`, id, pid).Scan(&current); err != nil {
 		return nil, err
 	}
+	if !reopen {
+		var unrevoked bool
+		var expires string
+		if err := tx.QueryRow(`SELECT token_revoked_at IS NULL, COALESCE(token_expires_at,'') FROM gig_assignments WHERE id=?`, assignmentID).Scan(&unrevoked, &expires); err != nil {
+			return nil, err
+		}
+		if !activeWorkerAccess(unrevoked, expires) {
+			return nil, errors.New("worker access ended. Reopen the gig and assign the worker a new link instead")
+		}
+	}
 	if current != "submitted" {
 		return nil, errors.New("gig changed while being reviewed")
 	}
 	if workerID > 0 {
-		_, _ = tx.Exec(
+		if _, err := tx.Exec(
 			`UPDATE workers SET rejected_count = rejected_count + 1,
 			    updated_at=CURRENT_TIMESTAMP WHERE id=?`,
 			workerID,
-		)
+		); err != nil {
+			return nil, err
+		}
 	}
 	if assignmentID > 0 {
 		if reopen {
@@ -1848,32 +1914,27 @@ func (a *App) toolGigsReject(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 				SET status='rejected', token_revoked_at=CURRENT_TIMESTAMP WHERE id=?`, assignmentID)
 		} else {
 			_, err = tx.Exec(`UPDATE gig_assignments
-				SET status='accepted', submitted_at=NULL WHERE id=?`, assignmentID)
+				SET status='accepted', submitted_at=NULL, revision_feedback=? WHERE id=?`, reason, assignmentID)
 		}
 		if err != nil {
 			return nil, err
 		}
 	}
 	if reopen && assignmentMode == "first-come" {
-		if _, err := tx.Exec(`UPDATE gig_assignments SET status='offered', token_revoked_at=NULL
-			WHERE gig_id=? AND id<>? AND mode='first-come' AND status='withdrawn'
-			  AND (token_expires_at IS NULL OR datetime(token_expires_at)>datetime('now'))`, id, assignmentID); err != nil {
+		if _, err := tx.Exec(`UPDATE gig_assignments SET status='offered', token_revoked_at=NULL,withdrawn_by_submission=NULL
+ WHERE gig_id=? AND id<>? AND mode='first-come' AND status='withdrawn'
+ AND withdrawn_by_submission IN(SELECT id FROM gig_submissions WHERE assignment_id=?)
+			  AND (token_expires_at IS NULL OR datetime(token_expires_at)>datetime('now'))`, id, assignmentID, assignmentID); err != nil {
 			return nil, err
 		}
 	}
-	newStatus := "accepted"
-	if reopen {
-		if err := tx.QueryRow(`SELECT CASE
-			WHEN EXISTS (SELECT 1 FROM gig_assignments WHERE gig_id=? AND status='submitted') THEN 'submitted'
-			WHEN EXISTS (SELECT 1 FROM gig_assignments WHERE gig_id=? AND status='accepted') THEN 'accepted'
-			WHEN EXISTS (SELECT 1 FROM gig_assignments WHERE gig_id=? AND status='offered') THEN 'offered'
-			ELSE 'open' END`, id, id, id).Scan(&newStatus); err != nil {
-			return nil, err
-		}
+	newStatus, err := refreshReviewStatus(tx, id)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(
-		`UPDATE gigs SET status=?, rejection_reason=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND project_id=?`,
-		newStatus, reason, id, pid,
+		`UPDATE gigs SET rejection_reason=? WHERE id=? AND project_id=?`,
+		reason, id, pid,
 	); err != nil {
 		return nil, err
 	}
@@ -1887,7 +1948,11 @@ func (a *App) toolGigsReject(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	if err := syncContractFromGig(ctx.AppDB(), pid, id, "rejected"); err != nil {
+	milestone := "rejected"
+	if newStatus == "submitted" {
+		milestone = "submitted"
+	}
+	if err := syncContractFromGig(ctx.AppDB(), pid, id, milestone); err != nil {
 		ctx.Logger().Warn("sync contract milestone after gig rejection failed", "gig_id", id, "err", err.Error())
 	}
 	ctx.EmitWithProject("gig.rejected", pid, map[string]any{
@@ -1924,14 +1989,14 @@ func loadGig(ctx *sdk.AppCtx, pid string, id int64) (*gig, error) {
 		        derived_checklist_json, derived_variables_json,
 		        budget_cents, scheduled_for, COALESCE(due_at,deadline_at), overdue_at,
 		        access_expires_at, access_expiry_source, priority, status, result_json,
-		        rejection_reason, created_at, updated_at, completed_at
+		        rejection_reason, created_at, updated_at, completed_at, COALESCE(accepted_submission_id,0)
 		 FROM gigs WHERE project_id=? AND id=?`,
 		pid, id,
 	).Scan(
 		&g.ID, &tplVID, &g.CreatedBy, &g.Title, &vars,
 		&schema, &media, &checklist, &vars2,
 		&budget, &scheduledFor, &dueAt, &overdueAt, &accessExpiresAt, &accessSource, &priority, &g.Status, &result,
-		&rejection, &g.CreatedAt, &g.UpdatedAt, &completedAt,
+		&rejection, &g.CreatedAt, &g.UpdatedAt, &completedAt, &g.AcceptedSubmissionID,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -1996,7 +2061,8 @@ func loadGig(ctx *sdk.AppCtx, pid string, id int64) (*gig, error) {
 		`SELECT id, worker_id, status, offered_at, responded_at, submitted_at,
 		        crm_conversation_id, magic_token, COALESCE(mode,'direct'),
 		        COALESCE(notify_worker,0), COALESCE(token_expires_at,''), COALESCE(public_base_url,''),
-		        COALESCE(access_expiry_source,'none')
+		        COALESCE(access_expiry_source,'none'),
+		        token_revoked_at IS NULL
 		 FROM gig_assignments WHERE gig_id=? ORDER BY offered_at`,
 		id,
 	)
@@ -2006,14 +2072,17 @@ func loadGig(ctx *sdk.AppCtx, pid string, id int64) (*gig, error) {
 			var responded, submitted sql.NullString
 			var convID sql.NullInt64
 			var token string
-			if err := aRows.Scan(&v.ID, &v.WorkerID, &v.Status, &v.OfferedAt, &responded, &submitted, &convID, &token, &v.Mode, &v.NotifyWorker, &v.AccessExpiresAt, &v.PublicBaseURL, &v.AccessExpirySource); err != nil {
+			if err := aRows.Scan(&v.ID, &v.WorkerID, &v.Status, &v.OfferedAt, &responded, &submitted, &convID, &token, &v.Mode, &v.NotifyWorker, &v.AccessExpiresAt, &v.PublicBaseURL, &v.AccessExpirySource, &v.AccessActive); err != nil {
 				return nil, err
 			}
+			v.AccessActive = activeWorkerAccess(v.AccessActive, v.AccessExpiresAt)
 			v.TokenExpiresAt = v.AccessExpiresAt
 			v.RespondedAt = responded.String
 			v.SubmittedAt = submitted.String
 			v.CRMConversationID = convID.Int64
-			v.WorkerURL, _ = buildWorkerURL(ctx, token, v.PublicBaseURL)
+			if v.AccessActive {
+				v.WorkerURL, _ = buildWorkerURL(ctx, token, v.PublicBaseURL)
+			}
 			g.Assignments = append(g.Assignments, v)
 		}
 		if err := aRows.Err(); err != nil {
@@ -2024,33 +2093,31 @@ func loadGig(ctx *sdk.AppCtx, pid string, id int64) (*gig, error) {
 			return nil, err
 		}
 	}
-	if g.Result == nil {
-		var payload sql.NullString
-		if err := db.QueryRow(
-			`SELECT s.payload_json
-			 FROM gig_submissions s
-			 JOIN gig_assignments a ON a.id = s.assignment_id
-			 WHERE a.gig_id=?
-			 ORDER BY s.id DESC LIMIT 1`,
-			id,
-		).Scan(&payload); err == nil && payload.Valid {
-			_ = parseJSON(payload.String, &g.Result)
-		}
-	}
 	subs, err := loadSubmissions(db, id)
 	if err != nil {
 		return nil, err
 	}
 	g.Submissions = subs
-	if len(subs) > 0 {
-		sub := subs[0]
-		g.Submission = sub
+	for _, sub := range subs {
 		for i := range g.Assignments {
-			if g.Assignments[i].ID == sub.AssignmentID {
-				g.Assignments[i].Submission = sub
-				break
+			a := &g.Assignments[i]
+			if a.ID != sub.AssignmentID {
+				continue
+			}
+			if a.Submission == nil || sub.ID == g.AcceptedSubmissionID {
+				a.Submission = sub
+			}
+			if g.Status == "reviewed" {
+				if sub.ID == g.AcceptedSubmissionID {
+					g.Submission = sub
+				}
+			} else if g.Submission == nil && (g.Status != "submitted" || a.Status == "submitted") {
+				g.Submission = sub
 			}
 		}
+	}
+	if g.Submission != nil && (g.Result == nil || g.Status == "submitted") {
+		g.Result = g.Submission.Payload
 	}
 	return g, nil
 }
@@ -2102,17 +2169,21 @@ func loadAssignmentView(ctx *sdk.AppCtx, pid string, assignID int64) (*gigAssign
 		`SELECT id, gig_id, worker_id, status, offered_at, responded_at, submitted_at,
 		        crm_conversation_id, magic_token, COALESCE(mode,'direct'),
 		        COALESCE(notify_worker,0), COALESCE(token_expires_at,''), COALESCE(public_base_url,''),
-		        COALESCE(access_expiry_source,'none')
+		        COALESCE(access_expiry_source,'none'),
+		        token_revoked_at IS NULL
 		 FROM gig_assignments WHERE id=?`,
 		assignID,
-	).Scan(&v.ID, &v.GigID, &v.WorkerID, &v.Status, &v.OfferedAt, &responded, &submitted, &convID, &token, &v.Mode, &v.NotifyWorker, &v.AccessExpiresAt, &v.PublicBaseURL, &v.AccessExpirySource); err != nil {
+	).Scan(&v.ID, &v.GigID, &v.WorkerID, &v.Status, &v.OfferedAt, &responded, &submitted, &convID, &token, &v.Mode, &v.NotifyWorker, &v.AccessExpiresAt, &v.PublicBaseURL, &v.AccessExpirySource, &v.AccessActive); err != nil {
 		return nil, err
 	}
+	v.AccessActive = activeWorkerAccess(v.AccessActive, v.AccessExpiresAt)
 	v.TokenExpiresAt = v.AccessExpiresAt
 	v.RespondedAt = responded.String
 	v.SubmittedAt = submitted.String
 	v.CRMConversationID = convID.Int64
-	v.WorkerURL, _ = buildWorkerURL(ctx, token, v.PublicBaseURL)
+	if v.AccessActive {
+		v.WorkerURL, _ = buildWorkerURL(ctx, token, v.PublicBaseURL)
+	}
 	if wk, err := getWorker(ctx.AppDB(), pid, v.WorkerID); err == nil {
 		if c, _ := crmGetContact(ctx, pid, wk.ContactID); c != nil {
 			wk.Contact = c
@@ -2145,12 +2216,12 @@ func (a *App) handleHTTPGigsCollection(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		if r.URL.Query().Get("summary") == "true" {
-			items, err := listGigSummaries(ctx.AppDB(), pid, r.URL.Query().Get("status"), parseQueryInt(r, "worker_id"), parseQueryInt(r, "template_id"), parseQueryIntDefault(r, "limit", 50))
+			page, err := queryGigPage(ctx.AppDB(), pid, r.URL.Query().Get("status"), parseQueryInt(r, "worker_id"), parseQueryInt(r, "template_id"), parseQueryIntDefault(r, "limit", 50), parseQueryIntDefault(r, "offset", 0), r.URL.Query().Get("q"), r.URL.Query().Get("sort"))
 			if err != nil {
 				httpErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			httpJSON(w, map[string]any{"gigs": items})
+			httpJSON(w, page)
 			return
 		}
 		out, err := a.toolGigsListOpen(ctx, map[string]any{
