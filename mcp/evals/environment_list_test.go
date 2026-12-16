@@ -41,7 +41,7 @@ func (p *pagedEnvironmentPlatform) CallAppResult(app, tool string, input map[str
 func TestEnvironmentCatalogAndProxyRemainPaginated(t *testing.T) {
 	platform := &pagedEnvironmentPlatform{}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	app := &App{svc: svc}
 	catalog, err := svc.catalog()
 	if err != nil {

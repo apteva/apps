@@ -70,6 +70,19 @@ func (a *App) MCPTools() []sdk.Tool {
 func (a *App) toolSaveSuite(creating bool) sdk.ToolHandler {
 	return func(_ *sdk.AppCtx, args map[string]any) (any, error) {
 		var item Suite
+		if !creating {
+			current, err := a.svc.db.getSuite(str(args, "id"))
+			if err != nil {
+				return nil, err
+			}
+			if current == nil {
+				return nil, errors.New("Suite not found")
+			}
+			item = *current
+			if _, ok := args["continuous_targets"]; ok {
+				item.ContinuousTargets = nil
+			}
+		}
 		if err := decodeStrictArgs(args, &item); err != nil {
 			return nil, err
 		}
@@ -79,6 +92,17 @@ func (a *App) toolSaveSuite(creating bool) sdk.ToolHandler {
 func (a *App) toolSaveCase(creating bool) sdk.ToolHandler {
 	return func(_ *sdk.AppCtx, args map[string]any) (any, error) {
 		var item Case
+		if !creating {
+			current, err := a.svc.db.getCase(str(args, "id"))
+			if err != nil {
+				return nil, err
+			}
+			if current == nil {
+				return nil, errors.New("Case not found")
+			}
+			item = *current
+			resetCaseCollections(&item, args)
+		}
 		if err := decodeStrictArgs(args, &item); err != nil {
 			return nil, err
 		}
@@ -111,4 +135,16 @@ func (a *App) toolCompare(_ *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, errors.New("experiment not found")
 	}
 	return exp.Summary, nil
+}
+
+func resetCaseCollections(item *Case, args map[string]any) {
+	if _, ok := args["goals"]; ok {
+		item.Goals = nil
+	}
+	if _, ok := args["assertions"]; ok {
+		item.Assertions = nil
+	}
+	if _, ok := args["environment"]; ok {
+		item.Environment = nil
+	}
 }

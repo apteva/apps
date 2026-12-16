@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 interface NativePanelProps {
   installId: number;
@@ -346,6 +346,7 @@ interface TraceEvent {
 }
 
 interface EvalRun {
+  attempts?: Array<{ attempt: number; status: string; primary_error?: string; environment_run_id?: string; runtime_id?: string; cleanup?: { request_error?: string; [key: string]: unknown } }>;
   id: string;
   case_id: string;
   status: string;
@@ -391,6 +392,7 @@ interface DisplayGoal extends GoalVerdict {
 }
 
 interface TargetSummary {
+  scored: number;
   target_index: number;
   target: Target;
   runs: number;
@@ -402,6 +404,9 @@ interface TargetSummary {
 }
 
 interface Summary {
+  scored: number;
+  cancelled: number;
+  cancelling: number;
   total: number;
   queued: number;
   running: number;
@@ -443,30 +448,31 @@ interface Catalog {
 }
 
 const API = "/api/apps/evals/api";
-let installID = 0;
-let projectID = "";
-
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const url = new URL(API + path, window.location.origin);
-  if (installID) url.searchParams.set("install_id", String(installID));
-  if (projectID) url.searchParams.set("project_id", projectID);
-  const response = await fetch(url.pathname + url.search, {
-    ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-  });
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({ error: response.statusText }));
-    throw new Error(body.error || response.statusText);
+function client(installID: number, projectID: string) {
+  function appURL(path: string) {
+    const url = new URL(API + path, window.location.origin);
+    if (installID) url.searchParams.set("install_id", String(installID));
+    if (projectID) url.searchParams.set("project_id", projectID);
+    return url.pathname + url.search;
   }
-  return response.json();
+  async function request<T>(path: string, init?: RequestInit): Promise<T> {
+    const response = await fetch(appURL(path), {
+      ...init, headers: { "Content-Type": "application/json", ...init?.headers },
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || response.statusText || "Request failed");
+    }
+    return response.json();
+  }
+  return { request, appURL };
 }
-
-function appURL(path: string) {
-  const url = new URL(API + path, window.location.origin);
-  if (installID) url.searchParams.set("install_id", String(installID));
-  if (projectID) url.searchParams.set("project_id", projectID);
-  return url.pathname + url.search;
-}
+const Client = createContext(client(0, ""));
+const Actions = createContext({
+  refresh: () => {},
+  canRetry: false,
+  historyNotice: "",
+});
 
 const modelID = (model: Model) =>
   model.gateway_model || `${model.provider || ""}/${model.model_id || ""}`.replace(/^\//, "");
@@ -513,6 +519,7 @@ const scheduleLabel = (minutes?: number) => {
 };
 const scenarioCountLabel = (count: number) => `${count} ${count === 1 ? "scenario" : "scenarios"}`;
 const stageLabel = (stage?: string) => ({
+  cancelling: "Cancelling",
   starting: "Starting",
   preparing_environment: "Preparing environment",
   spawning_agent: "Spawning agent",
@@ -526,10 +533,16 @@ const stageLabel = (stage?: string) => ({
   invalid_simulation: "Invalid simulation",
   failed: "Failed",
 }[stage || ""] || "Running");
+const summaryScore = (summary?: Summary) => summary?.scored ? score(summary.average_score) : "—";
+const summaryRate = (summary?: Summary) => summary && summary.passed + summary.failed + summary.errors > 0 ? pct(summary.pass_rate) : "—";
 const experimentOutcome = (experiment: Experiment) => {
+  const summary = experiment.summary;
+  if (summary?.cancelling) return "Cancelling";
+  if (summary?.cancelled) return summary.cancelled === summary.total ? "Cancelled" : "Partly cancelled";
   if (experiment.status !== "completed") return experiment.status;
-  if (!experiment.summary) return "completed";
-  return experiment.summary.failed + experiment.summary.errors > 0 ? "fail" : "pass";
+  if (!summary || !summary.total) return "Unscored";
+  if (summary.errors && !summary.failed) return "error";
+  return summary.failed + summary.errors > 0 ? "fail" : "pass";
 };
 const suiteHealth = (suite: Suite, experiments: Experiment[]) => {
   if (!suite.enabled) return { label: "Paused", tone: "muted" };
@@ -537,6 +550,8 @@ const suiteHealth = (suite: Suite, experiments: Experiment[]) => {
     ? experiments.find((experiment) => experiment.trigger_type === "schedule")
     : experiments[0];
   if (!relevant) return { label: (suite.schedule_minutes || 0) > 0 ? "Waiting" : "Not run", tone: "muted" };
+  if (relevant.summary?.cancelled || relevant.summary?.cancelling) return { label: experimentOutcome(relevant), tone: "muted" };
+  if (relevant.summary?.errors && !relevant.summary.passed && !relevant.summary.failed) return { label: "Error", tone: "bad" };
   if (relevant.status === "queued" || relevant.status === "running") {
     return { label: relevant.status === "queued" ? "Queued" : "Running", tone: "active" };
   }
@@ -546,6 +561,12 @@ const suiteHealth = (suite: Suite, experiments: Experiment[]) => {
 };
 
 const styles = `
+.ev-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:12px 0}
+.ev-controls .ev-field{width:min(230px,100%);flex:1 1 160px;max-width:320px}
+.ev-controls .ev-muted{margin-right:auto}.ev-attempt{border-top:1px solid var(--color-border);padding:10px 0}
+.ev-attempt pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;max-height:230px;overflow:auto}
+.ev-drawer:focus{outline:none}.ev-drawer summary{cursor:pointer}.ev-setup>.ev-actions{margin:8px 0}
+
 .ev-shell,.ev-shell *{box-sizing:border-box}.ev-shell{height:100%;width:100%;overflow:auto;background:var(--color-bg);color:var(--color-text)}
 .ev-page{width:100%;min-width:0;padding:20px}.ev-toolbar{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:16px}
 .ev-title{margin:0;font-size:20px;line-height:1.2;font-weight:650}.ev-tabs{display:flex;gap:18px;margin-top:10px}.ev-tab{padding:0 0 6px;border-bottom:2px solid transparent;color:var(--color-text-dim);font-size:13px}.ev-tab[data-active=true]{border-color:var(--color-accent);color:var(--color-text)}
@@ -570,7 +591,18 @@ const styles = `
 .ev-live-stage{display:inline-flex;align-items:center;gap:7px;color:var(--color-accent);font-size:10px;font-weight:700;text-transform:uppercase}.ev-live-dot{width:7px;height:7px;border-radius:50%;background:var(--color-accent);animation:ev-live-pulse 1.25s ease-in-out infinite}.ev-live-call{border-bottom:1px solid var(--color-border);background:var(--color-bg-card)}.ev-live-call-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;border-bottom:1px solid var(--color-border)}.ev-live-turn{display:grid;grid-template-columns:86px minmax(0,1fr);gap:10px;padding:8px 12px;border-bottom:1px solid var(--color-border);font-size:11px;line-height:1.45}.ev-live-turn:last-child{border-bottom:0}.ev-live-speaker{color:var(--color-text-dim);font-size:9px;font-weight:700;text-transform:uppercase}.ev-live-waiting{padding:10px 12px;color:var(--color-text-dim);font-size:11px}@keyframes ev-live-pulse{0%,100%{opacity:.35;transform:scale(.78)}50%{opacity:1;transform:scale(1)}}@media(prefers-reduced-motion:reduce){.ev-live-dot{animation:none}}
 .ev-evaluation{border:1px solid var(--color-border);border-radius:6px;overflow:hidden}.ev-evaluation-head{padding:12px}.ev-evaluation-result{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:7px}.ev-evaluation-score{font-size:17px;font-variant-numeric:tabular-nums}.ev-evaluation-score[data-tone=good],.ev-goal-row[data-tone=good] .ev-goal-result{color:var(--color-success)}.ev-evaluation-score[data-tone=warn],.ev-goal-row[data-tone=warn] .ev-goal-result{color:#d89a2b}.ev-evaluation-score[data-tone=bad],.ev-goal-row[data-tone=bad] .ev-goal-result{color:var(--color-error)}.ev-evaluation-reason{font-size:12px;line-height:1.5}.ev-goal-list{border-top:1px solid var(--color-border)}.ev-goal-row{display:grid;grid-template-columns:7px minmax(0,1fr) auto auto;align-items:start;column-gap:9px;row-gap:3px;padding:9px 12px;border-bottom:1px solid var(--color-border)}.ev-goal-row:last-child{border-bottom:0}.ev-goal-dot{width:6px;height:6px;margin-top:5px;border-radius:50%;background:var(--color-text-dim)}.ev-goal-row[data-tone=good] .ev-goal-dot{background:var(--color-success)}.ev-goal-row[data-tone=warn] .ev-goal-dot{background:#d89a2b}.ev-goal-row[data-tone=bad] .ev-goal-dot{background:var(--color-error)}.ev-goal-row[data-tone=muted] .ev-goal-result{color:var(--color-text-dim)}.ev-goal-name{min-width:0;font-size:12px;font-weight:600;line-height:1.4}.ev-goal-result{font-size:10px;font-weight:700;text-transform:uppercase}.ev-goal-score{min-width:24px;text-align:right;font-size:12px;font-weight:650;font-variant-numeric:tabular-nums}.ev-goal-why{grid-column:2/-1;color:var(--color-text-dim);font-size:11px;line-height:1.4}
 @media(max-width:900px){.ev-workspace{grid-template-columns:1fr}.ev-run-list{max-height:300px;overflow:auto;border-right:0;border-bottom:1px solid var(--color-border)}.ev-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}.ev-eval-metrics,.ev-config{grid-template-columns:repeat(2,minmax(0,1fr))}.ev-metric:nth-child(3){border-right:0}.ev-metric:nth-child(n+4){border-top:1px solid var(--color-border)}.ev-eval-metrics .ev-metric:nth-child(2){border-right:0}.ev-eval-metrics .ev-metric:nth-child(3){border-top:1px solid var(--color-border);border-right:1px solid var(--color-border)}.ev-config-item:nth-child(2){border-right:0}.ev-config-item:nth-child(n+3){border-top:1px solid var(--color-border)}}
-@media(max-width:680px){.ev-page{padding:14px}.ev-toolbar{align-items:stretch;flex-direction:column}.ev-actions{display:grid;grid-template-columns:1fr 1fr}.ev-actions>*{width:100%}.ev-grid-2,.ev-task-fields,.ev-seed-fields{grid-template-columns:1fr}.ev-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.ev-plan-header,.ev-detail-header{align-items:flex-start;flex-direction:column}.ev-plan-header .ev-actions,.ev-detail-actions{display:flex;width:100%}.ev-detail-actions .ev-button,.ev-detail-actions .ev-primary{flex:1}.ev-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.ev-metric:nth-child(2n){border-right:0}.ev-metric:nth-child(n+3){border-top:1px solid var(--color-border)}.ev-config{grid-template-columns:1fr}.ev-config-item{border-right:0;border-top:1px solid var(--color-border)}.ev-config-item:first-child{border-top:0}.ev-target-grid,.ev-case-grid,.ev-history-grid{grid-template-columns:minmax(0,1fr) 78px}.ev-table-head{display:none}.ev-table-row>*:nth-child(n+3){display:none}.ev-scenario-top{align-items:flex-start;flex-direction:column}.ev-drawer-body{padding:16px}.ev-seed-head{grid-template-columns:1fr 32px}.ev-seed-head select:nth-child(2){grid-column:1/-1;grid-row:2}.ev-selected{align-items:flex-start;flex-direction:column}.ev-selected .ev-actions{display:flex;width:100%}}
+@media(max-width:680px){.ev-page{padding:14px}.ev-toolbar{align-items:stretch;flex-direction:column}.ev-actions{display:grid;grid-template-columns:1fr 1fr}.ev-actions>*{width:100%}.ev-grid-2,.ev-task-fields,.ev-seed-fields{grid-template-columns:1fr}.ev-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.ev-plan-header,.ev-detail-header{align-items:flex-start;flex-direction:column}.ev-plan-header .ev-actions,.ev-detail-actions{display:flex;width:100%}.ev-detail-actions .ev-button,.ev-detail-actions .ev-primary{flex:1}.ev-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.ev-metric:nth-child(2n){border-right:0}.ev-metric:nth-child(n+3){border-top:1px solid var(--color-border)}.ev-config{grid-template-columns:1fr}.ev-config-item{border-right:0;border-top:1px solid var(--color-border)}.ev-config-item:first-child{border-top:0}.ev-target-grid,.ev-case-grid,.ev-history-grid{grid-template-columns:minmax(0,1fr) 78px}.ev-table-head{display:none}.ev-table-row.ev-case-grid{grid-template-columns:minmax(0,1fr) auto auto}
+.ev-case-grid>:first-child{grid-column:1/3;grid-row:1}
+.ev-case-grid>:nth-child(2){grid-column:1;grid-row:2;color:var(--color-text-dim)}
+.ev-case-grid>:nth-child(3){grid-column:2;grid-row:2}
+.ev-case-grid>:nth-child(3)::before{content:"Repeat "}
+.ev-case-grid>:nth-child(4){grid-column:3;grid-row:2;text-align:right}
+.ev-case-grid>:nth-child(4)::before,.ev-history-grid>:nth-child(5)::before,.ev-target-grid>:nth-child(3)::before{content:"Score "}
+.ev-case-grid>:nth-child(5){grid-column:3;grid-row:1;justify-self:end}
+.ev-history-grid>:nth-child(3),.ev-target-grid>:nth-child(n+4){display:none}
+.ev-target-grid>:nth-child(3){grid-column:1;grid-row:2}
+.ev-detail{min-width:0}.ev-actions{flex-wrap:wrap}.ev-table-row{font-size:12px}
+.ev-scenario-top{align-items:flex-start;flex-direction:column}.ev-drawer-body{padding:16px}.ev-seed-head{grid-template-columns:1fr 32px}.ev-seed-head select:nth-child(2){grid-column:1/-1;grid-row:2}.ev-selected{align-items:flex-start;flex-direction:column}.ev-selected .ev-actions{display:flex;width:100%}}
 `;
 
 function Status({ value }: { value: string }) {
@@ -650,8 +682,30 @@ function Drawer({ title, onClose, children, footer }: {
   children: ReactNode;
   footer: ReactNode;
 }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useLayoutEffect(() => {
+    const panel = ref.current!;
+    const previous = document.activeElement as HTMLElement | null;
+    const controls = () => Array.from(panel.querySelectorAll<HTMLElement>("button, input, select, textarea, a[href], summary, [tabindex], audio[controls]"))
+      .filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && (!el.closest("details:not([open])") || el.tagName === "SUMMARY"));
+    (panel.querySelector<HTMLElement>(".ev-drawer-body input:not(:disabled), .ev-drawer-body textarea") || panel).focus();
+    function key(event: KeyboardEvent) {
+      if (event.key === "Escape") { event.preventDefault(); close.current(); }
+      if (event.key !== "Tab") return;
+      const items = controls();
+      const index = items.indexOf(document.activeElement as HTMLElement);
+      if (index < 0 || (event.shiftKey ? index === 0 : index === items.length - 1)) {
+        event.preventDefault();
+        (items[event.shiftKey ? items.length - 1 : 0] || panel).focus();
+      }
+    }
+    document.addEventListener("keydown", key);
+    return () => { document.removeEventListener("keydown", key); previous?.focus(); };
+  }, []);
   return <div className="ev-drawer-backdrop">
-    <div className="ev-drawer">
+    <div ref={ref} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} className="ev-drawer">
       <header className="ev-drawer-header"><span className="ev-drawer-title">{title}</span><button type="button" onClick={onClose} title="Close" className="ev-icon-button">×</button></header>
       <div className="ev-drawer-body">{children}</div>
       <footer className="ev-drawer-footer">{footer}</footer>
@@ -694,6 +748,7 @@ function SeedEditor({ app, seed, onChange, onRemove }: {
   onChange: (seed: SeedStep) => void;
   onRemove: () => void;
 }) {
+  const { request } = useContext(Client);
   const [tools, setTools] = useState<EnvironmentTool[]>([]);
   useEffect(() => {
     request<EnvironmentTool[]>(`/environment-tools/${app.install_id}`).then(setTools).catch(() => setTools([]));
@@ -724,6 +779,7 @@ function SeedEditor({ app, seed, onChange, onRemove }: {
 // Each picker retains only its current summary page. Selection by ID survives
 // paging, including saved suites whose environment is outside the first page.
 export function EnvironmentPicker({ value, onChange, placeholder = "Choose an environment" }: { value: string; onChange: (id: string) => void; placeholder?: string }) {
+  const { request } = useContext(Client);
   const [page, setPage] = useState<EnvironmentPage>({ items: [], next_cursor: null, has_more: false });
   const [cursors, setCursors] = useState<(string | null)[]>([null]);
   const [loading, setLoading] = useState(true);
@@ -759,6 +815,7 @@ function QuickRunBuilder({ catalog, onClose, onCreated }: {
   onClose: () => void;
   onCreated: (experiment: Experiment) => void;
 }) {
+  const { request } = useContext(Client);
   const [agent, setAgent] = useState<Agent | null>(null);
   const [mode, setMode] = useState<"text" | "voice">("text");
   const [name, setName] = useState("");
@@ -1054,6 +1111,7 @@ function PlanRunBuilder({ suites, catalog, initialSuiteID, onClose, onCreated }:
   onClose: () => void;
   onCreated: (experiment: Experiment) => void;
 }) {
+  const { request } = useContext(Client);
   const initialSuite = suites.find((item) => item.id === initialSuiteID) || suites[0];
   const [suiteID, setSuiteID] = useState(initialSuite?.id || "");
   const [targets, setTargets] = useState<Target[]>([]);
@@ -1061,7 +1119,11 @@ function PlanRunBuilder({ suites, catalog, initialSuiteID, onClose, onCreated }:
   const [draft, setDraft] = useState<TargetDraft>({ name: "", directive: "", mode: "autonomous", config: "{}" });
   const [draftModel, setDraftModel] = useState("");
   const [repetitions, setRepetitions] = useState(1);
-  const [judgeModel, setJudgeModel] = useState(initialSuite?.judge_model || "");
+  const [judgeModel, setJudgeModel] = useState("");
+  const chosenSuite = suites.find(item => item.id === suiteID);
+  const enabled = (chosenSuite?.cases || []).filter(item => item.enabled);
+  const missingJudge = (judgeModel === "deterministic" || !(judgeModel || chosenSuite?.judge_model))
+    && enabled.some(item => !item.assertions?.length);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -1088,16 +1150,18 @@ function PlanRunBuilder({ suites, catalog, initialSuiteID, onClose, onCreated }:
     }
   };
 
-  return <Drawer title="Run an eval" onClose={onClose} footer={<><button type="button" onClick={onClose} className="ev-button">Cancel</button><button type="button" disabled={busy || !suiteID || targets.length === 0} onClick={run} className="ev-primary">Run eval</button></>}>
+  return <Drawer title="Run an eval" onClose={onClose} footer={<><button type="button" onClick={onClose} className="ev-button">Cancel</button><button type="button" disabled={busy || !suiteID || targets.length === 0 || missingJudge || !enabled.length} onClick={run} className="ev-primary">Run eval</button></>}>
     <div className="ev-form">
       <div className="ev-grid-2">
-        <label><span className="ev-label">Eval</span><select value={suiteID} onChange={(event) => { setSuiteID(event.target.value); setJudgeModel(suites.find((item) => item.id === event.target.value)?.judge_model || ""); }} className="ev-field">{suites.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.cases?.length || 0} scenarios</option>)}</select></label>
+        <label><span className="ev-label">Eval</span><select value={suiteID} onChange={(event) => { setSuiteID(event.target.value); setJudgeModel(""); }} className="ev-field">{suites.map((item) => <option key={item.id} value={item.id}>{item.name} · {item.cases?.length || 0} scenarios</option>)}</select></label>
         <label><span className="ev-label">Repetitions</span><input type="number" min={1} max={20} value={repetitions} onChange={(event) => setRepetitions(Number(event.target.value))} className="ev-field" /></label>
       </div>
       <section><span className="ev-label">Existing agents</span><SearchSelect placeholder="Search agents" items={catalog.agents} label={(item) => `${item.name} · ${item.status}`} onSelect={setAgent} />{agent && <div className="ev-selected" style={{ marginTop: 8 }}><div><div className="ev-selected-name">{agent.name}</div><div className="ev-selected-meta">Add its default model, or compare another model</div></div><button type="button" onClick={() => addTarget()} className="ev-button">Add default</button></div>}{agent && <div style={{ marginTop: 8 }}><SearchSelect placeholder="Search models to compare" items={catalog.models} label={modelLabel} onSelect={addTarget} /></div>}</section>
       <section><span className="ev-label">Hidden on-demand setup</span><div className="ev-setup"><div className="ev-grid-2"><label><span className="ev-label">Setup name</span><input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} placeholder="Candidate A" className="ev-field" /></label><label><span className="ev-label">Model override</span><select value={draftModel} onChange={(event) => setDraftModel(event.target.value)} className="ev-field"><option value="">Platform default</option>{catalog.models.map((item) => <option key={modelID(item)} value={modelID(item)}>{modelLabel(item)}</option>)}</select></label></div><label style={{ display: "block", marginTop: 10 }}><span className="ev-label">Directive</span><textarea value={draft.directive} onChange={(event) => setDraft({ ...draft, directive: event.target.value })} placeholder="Complete role, goals, rules, and tool-use instructions" className="ev-field" /></label><div className="ev-grid-2" style={{ marginTop: 10 }}><label><span className="ev-label">Mode</span><select value={draft.mode || "autonomous"} onChange={(event) => setDraft({ ...draft, mode: event.target.value as TargetDraft["mode"] })} className="ev-field"><option value="autonomous">Autonomous</option><option value="cautious">Cautious</option><option value="learn">Learn</option></select></label><label><span className="ev-label">Config JSON</span><input value={draft.config || "{}"} onChange={(event) => setDraft({ ...draft, config: event.target.value })} className="ev-field" /></label></div><button type="button" disabled={!draft.name.trim() || !draft.directive.trim()} onClick={addDraftTarget} className="ev-button" style={{ marginTop: 10 }}>Add hidden setup</button></div></section>
       <section><span className="ev-label">Targets to compare</span><div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>{targets.map((item, index) => <span key={`${item.agent_id || item.draft?.name}-${item.model}-${index}`} className="ev-button">{targetDescription(item)}<button type="button" onClick={() => setTargets(targets.filter((_, targetIndex) => targetIndex !== index))} title="Remove" style={{ marginLeft: 7 }}>×</button></span>)}</div>{targets.length === 0 && <span className="ev-help">Add one or more existing agents or hidden setups.</span>}</section>
-      <label><span className="ev-label">Evaluation model</span><select value={judgeModel} onChange={(event) => setJudgeModel(event.target.value)} className="ev-field"><option value="">Deterministic checks only</option>{catalog.models.map((item) => <option key={modelID(item)} value={modelID(item)}>{modelLabel(item)}</option>)}</select></label>
+      <label><span className="ev-label">Evaluation model</span><select value={judgeModel} onChange={(event) => setJudgeModel(event.target.value)} className="ev-field"><option value="">Use eval setting · {chosenSuite?.judge_model || "Deterministic checks only"}</option><option value="deterministic">Deterministic checks only</option>{catalog.models.map((item) => <option key={modelID(item)} value={modelID(item)}>{modelLabel(item)}</option>)}</select></label>
+      {!enabled.length && <div role="alert">Add or enable a scenario before running this eval.</div>}
+      {missingJudge && <div role="alert">Select an evaluation model to grade scenarios without deterministic checks.</div>}
       {error && <div className="ev-error"><span>{error}</span></div>}
     </div>
   </Drawer>;
@@ -1109,6 +1173,7 @@ function PlanEditor({ initial, catalog, onClose, onSaved }: {
   onClose: () => void;
   onSaved: (suite: Suite) => void;
 }) {
+  const { request } = useContext(Client);
   const [item, setItem] = useState<Partial<Suite>>(initial || { name: "", description: "", environment_id: "", judge_model: "", schedule_minutes: 0, required_pass_rate: 1, enabled: true, continuous_targets: [] });
   const [agent, setAgent] = useState<Agent | null>(null);
   const [error, setError] = useState("");
@@ -1134,7 +1199,7 @@ function PlanEditor({ initial, catalog, onClose, onSaved }: {
 
   return <Drawer title={initial ? "Edit eval" : "New eval"} onClose={onClose} footer={<><button type="button" onClick={onClose} className="ev-button">Cancel</button><button type="button" disabled={busy || !item.name} onClick={save} className="ev-primary">Save eval</button></>}>
     <div className="ev-form">
-      <label><span className="ev-label">Name</span><input autoFocus value={item.name || ""} onChange={(event) => setItem({ ...item, name: event.target.value })} className="ev-field" /></label>
+      <label><span className="ev-label">Name</span><input value={item.name || ""} onChange={(event) => setItem({ ...item, name: event.target.value })} className="ev-field" /></label>
       <label><span className="ev-label">Description</span><textarea rows={3} value={item.description || ""} onChange={(event) => setItem({ ...item, description: event.target.value })} className="ev-field" /></label>
       <div className="ev-grid-2"><label><span className="ev-label">Environment</span><EnvironmentPicker value={item.environment_id || ""} onChange={id => setItem({ ...item, environment_id: id })} placeholder="Fresh isolated environment" /></label><label><span className="ev-label">Evaluation model</span><select value={item.judge_model || ""} onChange={(event) => setItem({ ...item, judge_model: event.target.value })} className="ev-field"><option value="">Deterministic checks only</option>{catalog.models.map((model) => <option key={modelID(model)} value={modelID(model)}>{modelLabel(model)}</option>)}</select></label></div>
       <div className="ev-divider"><div className="ev-grid-2"><label><span className="ev-label">Continuous schedule</span><select value={item.schedule_minutes || 0} onChange={(event) => setItem({ ...item, schedule_minutes: Number(event.target.value) })} className="ev-field"><option value={0}>Manual only</option><option value={60}>Hourly</option><option value={360}>Every 6 hours</option><option value={1440}>Daily</option><option value={10080}>Weekly</option></select></label><label><span className="ev-label">Required pass rate</span><input type="number" min={0} max={100} value={Math.round((item.required_pass_rate || 0) * 100)} onChange={(event) => setItem({ ...item, required_pass_rate: Number(event.target.value) / 100 })} className="ev-field" /></label></div>{(item.schedule_minutes || 0) > 0 && <div style={{ marginTop: 14 }}><span className="ev-label">Production targets</span><SearchSelect placeholder="Search agents" items={catalog.agents} label={(value) => value.name} onSelect={setAgent} />{agent && <div className="ev-selected" style={{ marginTop: 8 }}><div className="ev-selected-name">{agent.name}</div><button type="button" onClick={() => addTarget()} className="ev-button">Add default</button></div>}<div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>{targets.map((target, index) => <span key={index} className="ev-button">{targetDescription(target)}<button type="button" title="Remove" onClick={() => setItem({ ...item, continuous_targets: targets.filter((_, targetIndex) => targetIndex !== index) })} style={{ marginLeft: 7 }}>×</button></span>)}</div></div>}</div>
@@ -1144,6 +1209,40 @@ function PlanEditor({ initial, catalog, onClose, onSaved }: {
   </Drawer>;
 }
 
+function GoalEditor({ goals, change }: { goals: EvalCase["goals"]; change: (goals: EvalCase["goals"]) => void }) {
+  const update = (index: number, patch: Partial<WeightedGoal>) => change(goals.map((goal, i) =>
+    i === index ? { ...(typeof goal === "string" ? { text: goal } : goal), ...patch } : goal));
+  const move = (index: number, to: number) => {
+    const next = [...goals];
+    next.splice(to, 0, ...next.splice(index, 1));
+    change(next);
+  };
+  return <section className="ev-form">
+    <div className="ev-section-heading"><span className="ev-section-title">Success criteria</span>
+      <button type="button" className="ev-button" onClick={() => change([...goals, ""])}>Add criterion</button>
+    </div>
+    {goals.map((value, i) => {
+      const goal = typeof value === "string" ? { text: value } : value;
+      return <div className="ev-setup" key={i}>
+        <textarea className="ev-field" rows={2} placeholder="What should the agent accomplish?" aria-label={`Criterion ${i+1}`} value={goal.text} onChange={event => update(i, { text: event.target.value })} />
+        <div className="ev-actions">
+          <button type="button" className="ev-button" disabled={!i} onClick={() => move(i, i-1)}>Move up</button>
+          <button type="button" className="ev-button" disabled={i === goals.length-1} onClick={() => move(i, i+1)}>Move down</button>
+          <button type="button" className="ev-button" onClick={() => change(goals.filter((_, n) => n !== i))}>Remove</button>
+        </div>
+        <details open={!!(goal.weight || goal.category || goal.critical)}>
+          <summary>Scoring details</summary>
+          <div className="ev-grid-2">
+            <label>Weight<input className="ev-field" type="number" min={0} step="any" value={goal.weight ?? ""} placeholder="1" onChange={e => update(i, {weight: e.target.value ? Number(e.target.value) : undefined})} /></label>
+            <label>Category<input className="ev-field" value={goal.category || ""} onChange={e => update(i, {category: e.target.value})} /></label>
+          </div>
+          <label className="ev-check"><input type="checkbox" checked={!!goal.critical} onChange={e => update(i, {critical: e.target.checked})} /> Critical criterion</label>
+        </details>
+      </div>;
+    })}
+  </section>;
+}
+
 function ScenarioEditor({ suite, initial, catalog, onClose, onSaved }: {
   suite: Suite;
   initial?: EvalCase;
@@ -1151,11 +1250,14 @@ function ScenarioEditor({ suite, initial, catalog, onClose, onSaved }: {
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const { request } = useContext(Client);
   const defaultProvider = catalog.realtime_providers[0];
   const [item, setItem] = useState<Partial<EvalCase>>(initial || { suite_id: suite.id, name: "", prompt: "", mode: "text", goals: [""], assertions: [], timeout_seconds: 600, max_turns: 10, enabled: true });
   const [assertionRaw, setAssertionRaw] = useState(JSON.stringify(initial?.assertions || [], null, 2));
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
   const save = async () => {
+    setBusy(true);
     try {
       let assertions: Assertion[];
       try { assertions = JSON.parse(assertionRaw); } catch { throw new Error("Deterministic checks must be valid JSON"); }
@@ -1163,13 +1265,14 @@ function ScenarioEditor({ suite, initial, catalog, onClose, onSaved }: {
       onSaved();
       onClose();
     } catch (cause: any) {
+      setBusy(false);
       setError(cause.message);
     }
   };
 
-  return <Drawer title={initial ? "Edit scenario" : "New scenario"} onClose={onClose} footer={<><button type="button" onClick={onClose} className="ev-button">Cancel</button><button type="button" onClick={save} disabled={!item.name || !item.prompt || (item.mode === "voice" && catalog.realtime_providers.length === 0)} className="ev-primary">Save scenario</button></>}>
+  return <Drawer title={initial ? "Edit scenario" : "New scenario"} onClose={onClose} footer={<><button type="button" onClick={onClose} className="ev-button">Cancel</button><button type="button" onClick={save} disabled={busy || !item.name || !item.prompt || (item.mode === "voice" && catalog.realtime_providers.length === 0)} className="ev-primary">Save scenario</button></>}>
     <div className="ev-form">
-      <label><span className="ev-label">Scenario name</span><input autoFocus value={item.name || ""} onChange={(event) => setItem({ ...item, name: event.target.value })} className="ev-field" /></label>
+      <label><span className="ev-label">Scenario name</span><input value={item.name || ""} onChange={(event) => setItem({ ...item, name: event.target.value })} className="ev-field" /></label>
       <div><span className="ev-label">Scenario type</span><div className="ev-segment"><button type="button" data-active={(item.mode || "text") === "text"} onClick={() => setItem({ ...item, mode: "text", voice: undefined, timeout_seconds: 600 })}>Text task</button><button type="button" data-active={item.mode === "voice"} onClick={() => setItem({ ...item, mode: "voice", timeout_seconds: 90, voice: item.voice || { caller_goal: item.prompt || "", provider: defaultProvider?.name, caller_provider: defaultProvider?.name, voice: defaultProvider?.default_voice, caller_voice: defaultProvider?.default_voice, max_first_response_ms: 2000, audio_conditions: { preset: "clean", intensity: "moderate", codec: "none", seed: 42 } } })}>Voice call</button></div></div>
       <label><span className="ev-label">{item.mode === "voice" ? "What does the caller need?" : "Task to perform"}</span><textarea rows={5} value={item.prompt || ""} onChange={(event) => setItem({ ...item, prompt: event.target.value, voice: item.mode === "voice" ? { ...(item.voice || { caller_goal: "" }), caller_goal: event.target.value } : item.voice })} className="ev-field" /></label>
       {item.mode === "voice" && <div className="ev-setup">
@@ -1190,7 +1293,8 @@ function ScenarioEditor({ suite, initial, catalog, onClose, onSaved }: {
         </div>
         <details className="ev-advanced" style={{ marginTop: 12 }}><summary>Caller behavior</summary><div className="ev-advanced-body"><label><span className="ev-label">Caller persona</span><input value={item.voice?.caller_persona || ""} onChange={(event) => setItem({ ...item, voice: { ...(item.voice || { caller_goal: item.prompt || "" }), caller_persona: event.target.value } })} placeholder="A natural, concise customer" className="ev-field" /></label><label><span className="ev-label">Conversation behavior</span><textarea rows={3} value={item.voice?.caller_behavior || ""} onChange={(event) => setItem({ ...item, voice: { ...(item.voice || { caller_goal: item.prompt || "" }), caller_behavior: event.target.value } })} className="ev-field" /></label><label><span className="ev-label">Opening guidance</span><input value={item.voice?.greeting || ""} onChange={(event) => setItem({ ...item, voice: { ...(item.voice || { caller_goal: item.prompt || "" }), greeting: event.target.value } })} placeholder="First response only" className="ev-field" /></label></div></details>
       </div>}
-      <label><span className="ev-label">Success criteria</span><textarea rows={5} value={(item.goals || []).map(goalText).join("\n")} onChange={(event) => setItem({ ...item, goals: event.target.value.split("\n") })} placeholder="One requirement per line" className="ev-field" /></label>
+      <GoalEditor goals={item.goals || []} change={goals => setItem({ ...item, goals })} />
+      <label className="ev-check"><input type="checkbox" checked={item.rating_profile === "agentic-quality-v2"} onChange={e => setItem({...item, rating_profile: e.target.checked ? "agentic-quality-v2" : undefined})} /> Use Agentic Quality v2 for weighted scoring</label>
       <details className="ev-advanced"><summary>Deterministic checks and execution limits</summary><div className="ev-advanced-body"><label><span className="ev-label">Deterministic checks (JSON)</span><textarea rows={9} value={assertionRaw} onChange={(event) => setAssertionRaw(event.target.value)} spellCheck={false} className="ev-field" style={{ fontFamily: "monospace", fontSize: 11 }} /></label><div className="ev-grid-2">{item.mode !== "voice" && <label><span className="ev-label">Maximum turns</span><input type="number" min={1} max={100} value={item.max_turns || 10} onChange={(event) => setItem({ ...item, max_turns: Number(event.target.value) })} className="ev-field" /></label>}<label><span className="ev-label">Timeout seconds</span><input type="number" min={5} max={item.mode === "voice" ? 300 : 1800} value={item.timeout_seconds || (item.mode === "voice" ? 90 : 600)} onChange={(event) => setItem({ ...item, timeout_seconds: Number(event.target.value) })} className="ev-field" /></label></div></div></details>
       <label className="ev-check"><input type="checkbox" checked={item.enabled !== false} onChange={(event) => setItem({ ...item, enabled: event.target.checked })} /> Enabled</label>
       {error && <div className="ev-error"><span>{error}</span></div>}
@@ -1198,7 +1302,42 @@ function ScenarioEditor({ suite, initial, catalog, onClose, onSaved }: {
   </Drawer>;
 }
 
+function RunAction({ path, label, onDone }: { path: string; label: string; onDone?: () => void }) {
+  const { request } = useContext(Client);
+  const { refresh } = useContext(Actions);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function submit() {
+    setBusy(true);
+    setError("");
+    try {
+      await request(path, { method: "POST" });
+      refresh();
+      onDone?.();
+    } catch (cause: any) {
+      setError(cause.message);
+      setBusy(false);
+    }
+  }
+  return <div className="ev-actions">
+    {error && <span role="alert">{error}</span>}
+    <button className="ev-button" type="button" disabled={busy} onClick={submit}>{busy ? "Requested…" : label}</button>
+  </div>;
+}
+
+function RunState({ experiment }: { experiment: Experiment }) {
+  const summary = experiment.summary;
+  return <div className="ev-actions">
+    <Status value={experimentOutcome(experiment)} />
+    {!!summary?.cancelled && <span className="ev-muted">{summary.cancelled} of {summary.total} cancelled</span>}
+    {!!summary && !summary.cancelling && (summary.running + summary.queued > 0) &&
+      <RunAction key={experiment.id} label="Cancel experiment" path={`/experiments/${experiment.id}/cancel?compact=1`} />}
+  </div>;
+}
+
 function RunInspector({ run, onClose }: { run: EvalRun; onClose: () => void }) {
+  const { request, appURL } = useContext(Client);
+  const { canRetry } = useContext(Actions);
   const trace = run.execution?.trace || [];
   const goals = run.judge?.per_goal || [];
   const simulationChecks = (run.assertions || []).filter((result) => result.gating);
@@ -1206,26 +1345,40 @@ function RunInspector({ run, onClose }: { run: EvalRun; onClose: () => void }) {
   const audioConditions = run.voice_call?.metrics.audio_conditions;
   const configuredAudio = run.case.voice?.audio_conditions;
   const hasConditionedAudio = Boolean(run.voice_call?.delivered_caller_recording || audioConditions);
-  const [suggestions, setSuggestions] = useState(run.suggestions || []);
+  const [applied, setApplied] = useState<string[]>([]);
+  const suggestions = (run.suggestions || []).map(item => applied.includes(item.id) ? { ...item, status: "applied" } : item);
   const [error, setError] = useState("");
   const apply = async (id: string) => {
     try {
       await request(`/suggestions/${id}/apply`, { method: "POST" });
-      setSuggestions(suggestions.map((item) => item.id === id ? { ...item, status: "applied" } : item));
+      setApplied(previous => [...previous, id]);
     } catch (cause: any) {
       setError(cause.message);
     }
   };
-  return <Drawer title={`${run.case.name} · ${targetName(run.target)}`} onClose={onClose} footer={<button type="button" onClick={onClose} className="ev-button">Close</button>}>
+  return <Drawer title={`${run.case.name} · ${targetName(run.target)}`} onClose={onClose} footer={<>
+    {canRetry && ["error","fail","pass"].includes(run.status) && <RunAction path={`/runs/${run.id}/retry`} label="Retry run" onDone={onClose} />}
+    <button type="button" onClick={onClose} className="ev-button">Close</button>
+  </>}>
     <div className="ev-inspector-summary"><Metric label="Result" value={run.outcome || run.status} /><Metric label="Score" value={score(run.quality_score ?? run.overall_score)} /><Metric label="Turns" value={String(run.execution?.turns || 0)} /></div>
     {(run.error || error) && <div className="ev-error" style={{ marginTop: 16 }}><span>{run.error || error}</span></div>}
+    {!!run.attempts?.length && <section className="ev-inspector-section">
+      <h3 className="ev-section-title">Attempt history</h3>
+      {run.attempts.map(attempt => <div key={attempt.attempt} className="ev-attempt">
+        <strong>Attempt {attempt.attempt}</strong> · {attempt.status}
+        <div className="ev-muted">{[attempt.environment_run_id, attempt.runtime_id].filter(Boolean).join(" · ")}</div>
+        {attempt.primary_error && <div role="alert">{attempt.primary_error}</div>}
+        {attempt.cleanup?.request_error && <div role="alert">Cleanup failed · {attempt.cleanup.request_error}</div>}
+        {attempt.cleanup && <details><summary>Environment cleanup</summary><pre>{JSON.stringify(attempt.cleanup, null, 2)}</pre></details>}
+      </div>)}
+    </section>}
     {run.voice_call && <section className="ev-inspector-section">
       <div className="ev-section-heading"><div className="ev-section-title">Voice simulation</div><Status value={run.voice_call.validity?.status === "valid" ? "pass" : run.voice_call.validity?.status === "invalid" ? "error" : "unknown"} /></div>
       {run.voice_call.validity?.status === "invalid" && <div className="ev-error"><span>{run.voice_call.validity.reasons?.join("; ") || "The simulated conversation was invalid."}</span></div>}
       <div className="ev-inspector-summary"><Metric label="Duration" value={`${(run.voice_call.metrics.duration_ms / 1000).toFixed(1)}s`} /><Metric label="First response" value={run.voice_call.metrics.first_response_ms ? `${run.voice_call.metrics.first_response_ms}ms` : "-"} /><Metric label="End reason" value={run.voice_call.metrics.ended_by || "-"} /><Metric label="Receptionist audio" value={`${run.voice_call.metrics.receptionist_audio_seconds.toFixed(1)}s`} /><Metric label="Caller audio" value={`${run.voice_call.metrics.caller_audio_seconds.toFixed(1)}s`} /><Metric label="Audio errors" value={String(run.voice_call.metrics.realtime_errors)} /></div>
       {(audioConditions || configuredAudio) && <div className="ev-inspector-summary" style={{ marginTop: 10 }}><Metric label="Background" value={audioPresetLabel(audioConditions?.preset || configuredAudio?.preset)} /><Metric label="Noise level" value={audioConditions?.intensity || configuredAudio?.intensity || "-"} /><Metric label="Line quality" value={(audioConditions?.codec || configuredAudio?.codec || "none").replace("carrier_", "").replace("g711_mulaw", "8 kHz phone")} /><Metric label="Seed" value={String(audioConditions?.seed ?? configuredAudio?.seed ?? 42)} />{audioConditions?.target_snr_db != null && <Metric label="Target SNR" value={`${audioConditions.target_snr_db} dB`} />}</div>}
       <div className="ev-grid-2" style={{ marginTop: 10 }}><label><span className="ev-label">Receptionist recording</span><audio controls preload="none" src={appURL(`/runs/${run.id}/recordings/receptionist`)} style={{ width: "100%", height: 36 }} /></label><label><span className="ev-label">{hasConditionedAudio ? "Clean caller recording" : "Caller recording"}</span><audio controls preload="none" src={appURL(`/runs/${run.id}/recordings/caller`)} style={{ width: "100%", height: 36 }} /></label>{hasConditionedAudio && <label><span className="ev-label">Audio delivered to agent</span><audio controls preload="none" src={appURL(`/runs/${run.id}/recordings/caller-delivered`)} style={{ width: "100%", height: 36 }} /></label>}</div>
-      <div className="ev-result-list" style={{ marginTop: 10 }}>{run.voice_call.transcript.length === 0 ? <Empty title="No transcript recorded" /> : run.voice_call.transcript.map((turn, index) => <div className="ev-result-row" key={`${turn.at_ms}-${index}`}><div style={{ width: "100%" }}><div className="ev-trace-role">{turn.speaker} · {(turn.at_ms / 1000).toFixed(1)}s</div><div className="ev-trace-text">{turn.text}</div></div></div>)}</div>
+      <div className="ev-result-list" style={{ marginTop: 10 }}>{(run.voice_call.transcript || []).length === 0 ? <Empty title="No transcript recorded" /> : run.voice_call.transcript.map((turn, index) => <div className="ev-result-row" key={`${turn.at_ms}-${index}`}><div style={{ width: "100%" }}><div className="ev-trace-role">{turn.speaker} · {(turn.at_ms / 1000).toFixed(1)}s</div><div className="ev-trace-text">{turn.text}</div></div></div>)}</div>
     </section>}
     {simulationChecks.length > 0 && <section className="ev-inspector-section"><div className="ev-section-title" style={{ marginBottom: 8 }}>Simulation checks</div><div className="ev-result-list">{simulationChecks.map((result, index) => <div className="ev-result-row" key={index}><span style={{ color: result.passed ? "var(--color-success)" : "var(--color-error)" }}>{result.passed ? "✓" : "×"}</span><div><div style={{ fontSize: 12 }}>{result.name || `Check ${index + 1}`}</div><div className="ev-muted">{result.message}</div></div></div>)}</div></section>}
     <section className="ev-inspector-section"><div className="ev-section-title" style={{ marginBottom: 8 }}>Success checks</div>{successChecks.length ? <div className="ev-result-list">{successChecks.map((result, index) => <div className="ev-result-row" key={index}><span style={{ color: result.passed ? "var(--color-success)" : "var(--color-error)" }}>{result.passed ? "✓" : "×"}</span><div><div style={{ fontSize: 12 }}>{result.name || `Check ${index + 1}`}</div><div className="ev-muted">{result.message}</div></div></div>)}</div> : <div className="ev-muted">No deterministic success checks</div>}</section>
@@ -1261,9 +1414,9 @@ function RunDetail({ experiment, onInspect, liveVoiceCalls }: { experiment: Expe
   const summary = experiment.summary;
   const runs = experiment.runs || [];
   return <div className="ev-detail">
-    <header className="ev-detail-header"><div><h2 className="ev-detail-title">{experiment.name}</h2><div className="ev-detail-id">{experiment.trigger_type === "schedule" ? "Scheduled run" : "Manual run"} · {formatDate(experiment.created_at)}</div></div><Status value={experimentOutcome(experiment)} /></header>
-    <div className="ev-metrics"><Metric label="Pass rate" value={pct(summary?.pass_rate)} /><Metric label="Score" value={score(summary?.average_score)} /><Metric label="Passed" value={String(summary?.passed || 0)} /><Metric label="Failed" value={String(summary?.failed || 0)} /><Metric label="Invalid / error" value={String(summary?.errors || 0)} /><Metric label="In progress" value={String((summary?.queued || 0) + (summary?.running || 0))} /></div>
-    {summary?.targets?.length ? <section className="ev-section"><div className="ev-section-heading"><span className="ev-section-title">Targets</span></div><div className="ev-table"><div className="ev-table-head ev-target-grid"><span>Agent and model</span><span>Pass rate</span><span>Score</span><span>Tokens</span><span>Cost</span></div>{summary.targets.map((target) => <div className="ev-table-row ev-target-grid" key={target.target_index}><span className="ev-truncate"><strong>{targetName(target.target)}</strong> · {target.target.model || "default"}</span><span>{pct(target.pass_rate)}</span><span>{score(target.average_score)}</span><span>{Math.round(target.average_tokens).toLocaleString()}</span><span>${target.average_cost_usd.toFixed(4)}</span></div>)}</div></section> : null}
+    <header className="ev-detail-header"><div><h2 className="ev-detail-title">{experiment.name}</h2><div className="ev-detail-id">{experiment.trigger_type === "schedule" ? "Scheduled run" : "Manual run"} · {formatDate(experiment.created_at)}</div></div><RunState experiment={experiment} /></header>
+    <div className="ev-metrics"><Metric label="Pass rate" value={summaryRate(summary)} /><Metric label={`Score · ${summary?.scored || 0} scored`} value={summaryScore(summary)} /><Metric label="Passed" value={String(summary?.passed || 0)} /><Metric label="Failed" value={String(summary?.failed || 0)} /><Metric label="Invalid / error" value={String(summary?.errors || 0)} /><Metric label="In progress" value={String((summary?.queued || 0) + (summary?.running || 0))} /></div>
+    {summary?.targets?.length ? <section className="ev-section"><div className="ev-section-heading"><span className="ev-section-title">Targets</span></div><div className="ev-table"><div className="ev-table-head ev-target-grid"><span>Agent and model</span><span>Pass rate</span><span>Score</span><span>Tokens</span><span>Cost</span></div>{summary.targets.map((target) => <div className="ev-table-row ev-target-grid" key={target.target_index}><span className="ev-truncate"><strong>{targetName(target.target)}</strong> · {target.target.model || "default"}</span><span>{target.runs ? pct(target.pass_rate) : "—"}</span><span>{target.scored ? score(target.average_score) : "—"} <small className="ev-muted">({target.scored})</small></span><span>{Math.round(target.average_tokens).toLocaleString()}</span><span>${target.average_cost_usd.toFixed(4)}</span></div>)}</div></section> : null}
     <section className="ev-section"><div className="ev-section-heading"><span className="ev-section-title">Scenario results</span><span className="ev-muted">{runs.length} runs</span></div><RunRows runs={runs} onInspect={onInspect} liveVoiceCalls={liveVoiceCalls} /></section>
   </div>;
 }
@@ -1277,14 +1430,15 @@ function RunsView({ experiments, selected, detail, liveVoiceCalls, onSelect, onI
   onInspect: (run: EvalRun) => void;
   onQuickRun: () => void;
 }) {
-  if (experiments.length === 0) return <div className="ev-plan-list"><Empty title="No test runs yet" detail="Start with one production agent and one expected behavior." action={<button type="button" onClick={onQuickRun} className="ev-primary">Test an agent</button>} /></div>;
+  if (experiments.length === 0) return <div className="ev-plan-list"><Empty title="No matching runs" detail="Try changing the filters or start a new test." action={<button type="button" onClick={onQuickRun} className="ev-primary">Test an agent</button>} /></div>;
   return <div className="ev-workspace">
-    <aside className="ev-run-list"><div className="ev-pane-heading"><span>Recent runs</span><span>{experiments.length}</span></div>{experiments.map((experiment) => <button type="button" key={experiment.id} onClick={() => onSelect(experiment.id)} className="ev-run-row" data-active={selected === experiment.id}><span className="ev-run-name">{experiment.name}</span><span className="ev-run-meta"><Status value={experimentOutcome(experiment)} /><span className="ev-run-stat">{pct(experiment.summary?.pass_rate)} · {formatDate(experiment.created_at)}</span></span></button>)}</aside>
-    {detail ? <RunDetail experiment={detail} onInspect={onInspect} liveVoiceCalls={liveVoiceCalls} /> : <Empty title="Select a run" />}
+    <aside className="ev-run-list"><div className="ev-pane-heading"><span>Recent runs</span><span>{experiments.length}</span></div>{experiments.map((experiment) => <button type="button" key={experiment.id} onClick={() => onSelect(experiment.id)} className="ev-run-row" data-active={selected === experiment.id}><span className="ev-run-name">{experiment.name}</span><span className="ev-run-meta"><Status value={experimentOutcome(experiment)} /><span className="ev-run-stat">{summaryRate(experiment.summary)} · {formatDate(experiment.created_at)}</span></span></button>)}</aside>
+    {detail && detail.id === selected ? <RunDetail experiment={detail} onInspect={onInspect} liveVoiceCalls={liveVoiceCalls} /> : <Empty title="Select a run" />}
   </div>;
 }
 
-function EvalDetail({ suite, experiments, selectedExperiment, detail, catalog, liveVoiceCalls, onSelectExperiment, onEdit, onScenario, onRun, onInspect }: {
+function EvalDetail({ suite, heads, experiments, selectedExperiment, detail, catalog, liveVoiceCalls, onSelectExperiment, onEdit, onScenario, onRun, onInspect }: {
+  heads: Experiment[];
   suite: Suite;
   experiments: Experiment[];
   selectedExperiment: string;
@@ -1297,21 +1451,22 @@ function EvalDetail({ suite, experiments, selectedExperiment, detail, catalog, l
   onRun: (suite: Suite) => void;
   onInspect: (run: EvalRun) => void;
 }) {
-  const latest = experiments[0];
-  const selected = experiments.find((experiment) => experiment.id === selectedExperiment) || latest;
+  const { historyNotice } = useContext(Actions);
+  const latest = heads[0];
+  const selected = experiments.find((experiment) => experiment.id === selectedExperiment) || experiments[0];
   const selectedDetail = detail?.id === selected?.id ? detail : null;
   const environment = catalog.environments.find((item) => item.id === suite.environment_id);
   const targets = suite.continuous_targets?.length ? suite.continuous_targets : latest?.targets || [];
   const targetLabel = targets.length > 0
     ? targets.map(targetDescription).join(", ")
     : "Chosen when run";
-  const health = suiteHealth(suite, experiments);
+  const health = suiteHealth(suite, heads);
   return <div className="ev-detail">
     <header className="ev-detail-header">
       <div><h2 className="ev-detail-title">{suite.name}</h2><div className="ev-detail-id">{(suite.schedule_minutes || 0) > 0 ? `Continuous · ${scheduleLabel(suite.schedule_minutes)}` : "Manual eval"} · revision {suite.revision}</div></div>
-      <div className="ev-detail-actions"><span className="ev-status" data-tone={health.tone}>{health.label}</span><button type="button" onClick={() => onEdit(suite)} className="ev-button">Settings</button><button type="button" onClick={() => onRun(suite)} className="ev-primary">Run now</button></div>
+      <div className="ev-detail-actions"><span className="ev-status" data-tone={health.tone}>{health.label}</span><button type="button" onClick={() => onEdit(suite)} className="ev-button">Settings</button><button type="button" disabled={!suite.cases?.some(item => item.enabled)} onClick={() => onRun(suite)} className="ev-primary">Run now</button></div>
     </header>
-    <div className="ev-metrics ev-eval-metrics"><Metric label="Latest score" value={score(latest?.summary?.average_score)} /><Metric label="Latest pass rate" value={latest ? pct(latest.summary?.pass_rate) : "-"} /><Metric label="Last run" value={latest ? formatDate(latest.created_at) : "-"} /><Metric label="Next run" value={(suite.schedule_minutes || 0) > 0 && suite.next_run_at ? formatDate(suite.next_run_at) : "-"} /></div>
+    <div className="ev-metrics ev-eval-metrics"><Metric label="Latest score" value={summaryScore(latest?.summary)} /><Metric label="Latest pass rate" value={latest ? summaryRate(latest.summary) : "-"} /><Metric label="Last run" value={latest ? formatDate(latest.created_at) : "-"} /><Metric label="Next run" value={(suite.schedule_minutes || 0) > 0 && suite.next_run_at ? formatDate(suite.next_run_at) : "-"} /></div>
     <div className="ev-config">
       <div className="ev-config-item"><span className="ev-config-label">Environment</span><span className="ev-config-value">{environment?.name || suite.environment_id || "Fresh isolated environment"}</span></div>
       <div className="ev-config-item"><span className="ev-config-label">Schedule</span><span className="ev-config-value">{suite.enabled ? scheduleLabel(suite.schedule_minutes) : "Paused"}{(suite.schedule_minutes || 0) > 0 ? ` · ${Math.round(suite.required_pass_rate * 100)}% required` : ""}</span></div>
@@ -1320,25 +1475,26 @@ function EvalDetail({ suite, experiments, selectedExperiment, detail, catalog, l
     </div>
     <section className="ev-section">
       <div className="ev-section-heading"><span className="ev-section-title">Scenarios and goals</span><button type="button" onClick={() => onScenario(suite)} className="ev-button">Add scenario</button></div>
-      {suite.cases.length > 0 ? <div className="ev-table">{suite.cases.map((item) => <button type="button" key={item.id} onClick={() => onScenario(suite, item)} className="ev-scenario"><span className="ev-scenario-top"><span style={{ minWidth: 0 }}><span className="ev-scenario-name">{item.name}</span><span className="ev-scenario-prompt">{item.prompt}</span></span><span className="ev-muted">{item.mode === "voice" ? "Voice call · " : ""}{item.assertions.length} checks</span></span>{item.goals.length > 0 && <span className="ev-definition-list">{item.goals.map((goal, index) => <span className="ev-definition-goal" key={`${goalText(goal)}-${index}`}><span className="ev-definition-dot" aria-hidden="true" /><span>{goalText(goal)}</span></span>)}</span>}</button>)}</div> : <div className="ev-muted">No scenarios configured.</div>}
+      {(suite.cases || []).length > 0 ? <div className="ev-table">{suite.cases.map((item) => <button type="button" key={item.id} onClick={() => onScenario(suite, item)} className="ev-scenario"><span className="ev-scenario-top"><span style={{ minWidth: 0 }}><span className="ev-scenario-name">{item.name}</span><span className="ev-scenario-prompt">{item.prompt}</span></span><span className="ev-muted">{item.mode === "voice" ? "Voice call · " : ""}{(item.assertions || []).length} checks</span></span>{(item.goals || []).length > 0 && <span className="ev-definition-list">{item.goals.map((goal, index) => <span className="ev-definition-goal" key={`${goalText(goal)}-${index}`}><span className="ev-definition-dot" aria-hidden="true" /><span>{goalText(goal)}</span></span>)}</span>}</button>)}</div> : <div className="ev-muted">No scenarios configured.</div>}
     </section>
     <section className="ev-section">
-      <div className="ev-selected-run-head"><div><div className="ev-selected-run-title">{selected?.id === latest?.id ? "Latest run" : "Selected run"}</div>{selected && <div className="ev-selected-run-meta">{selected.trigger_type === "schedule" ? "Scheduled" : "Manual"} · {formatDate(selected.created_at)}</div>}</div>{selected && <Status value={experimentOutcome(selected)} />}</div>
-      {!selected ? <div className="ev-muted">This eval has not run yet.</div> : !selectedDetail ? <div className="ev-muted">Loading run results...</div> : <>
-        <div className="ev-inspector-summary" style={{ marginBottom: 10 }}><Metric label="Score" value={score(selectedDetail.summary?.average_score)} /><Metric label="Pass rate" value={pct(selectedDetail.summary?.pass_rate)} /><Metric label="Results" value={String(selectedDetail.runs?.length || 0)} /></div>
+      <div className="ev-selected-run-head"><div><div className="ev-selected-run-title">{selected?.id === latest?.id ? "Latest run" : "Selected run"}</div>{selected && <div className="ev-selected-run-meta">{selected.trigger_type === "schedule" ? "Scheduled" : "Manual"} · {formatDate(selected.created_at)}</div>}</div>{selected && <RunState experiment={selected} />}</div>
+      {historyNotice ? <div role="status">{historyNotice}</div> : !selected ? <div className="ev-muted">This eval has not run yet.</div> : !selectedDetail ? <div className="ev-muted">Loading run results...</div> : <>
+        <div className="ev-inspector-summary" style={{ marginBottom: 10 }}><Metric label="Score" value={summaryScore(selectedDetail.summary)} /><Metric label="Pass rate" value={summaryRate(selectedDetail.summary)} /><Metric label="Results" value={`${selectedDetail.summary?.scored || 0} scored of ${selectedDetail.runs?.length || 0}`} /></div>
         <RunRows runs={selectedDetail.runs || []} onInspect={onInspect} liveVoiceCalls={liveVoiceCalls} />
       </>}
     </section>
     <section className="ev-section">
       <div className="ev-section-heading"><span className="ev-section-title">Run history</span><span className="ev-muted">{experiments.length} runs</span></div>
-      {experiments.length > 0 ? <div className="ev-table"><div className="ev-table-head ev-history-grid"><span>Run</span><span>Result</span><span>Trigger</span><span>Pass rate</span><span>Score</span></div>{experiments.map((experiment) => <button type="button" key={experiment.id} onClick={() => onSelectExperiment(experiment.id)} className="ev-table-row ev-history-grid" data-active={selected?.id === experiment.id}><span><strong>{formatDate(experiment.created_at)}</strong><span className="ev-muted" style={{ display: "block", marginTop: 2 }}>{experiment.name}</span></span><Status value={experimentOutcome(experiment)} /><span>{experiment.trigger_type === "schedule" ? "Scheduled" : "Manual"}</span><span>{pct(experiment.summary?.pass_rate)}</span><span>{score(experiment.summary?.average_score)}</span></button>)}</div> : <div className="ev-muted">No run history yet.</div>}
+      {experiments.length > 0 ? <div className="ev-table"><div className="ev-table-head ev-history-grid"><span>Run</span><span>Result</span><span>Trigger</span><span>Pass rate</span><span>Score</span></div>{experiments.map((experiment) => <button type="button" key={experiment.id} onClick={() => onSelectExperiment(experiment.id)} className="ev-table-row ev-history-grid" data-active={selected?.id === experiment.id}><span><strong>{formatDate(experiment.created_at)}</strong><span className="ev-muted" style={{ display: "block", marginTop: 2 }}>{experiment.name}</span></span><Status value={experimentOutcome(experiment)} /><span>{experiment.trigger_type === "schedule" ? "Scheduled" : "Manual"}</span><span>{summaryRate(experiment.summary)}</span><span>{summaryScore(experiment.summary)}</span></button>)}</div> : <div className="ev-muted">{historyNotice || "No run history yet."}</div>}
     </section>
   </div>;
 }
 
-function EvalsView({ suites, experiments, selectedSuite, selectedExperiment, detail, catalog, liveVoiceCalls, onSelectSuite, onSelectExperiment, onNew, onEdit, onScenario, onRun, onInspect }: {
+function EvalsView({ suites, heads, experiments, selectedSuite, selectedExperiment, detail, catalog, liveVoiceCalls, onSelectSuite, onSelectExperiment, onNew, onEdit, onScenario, onRun, onInspect }: {
   suites: Suite[];
   experiments: Experiment[];
+  heads: Experiment[];
   selectedSuite: string;
   selectedExperiment: string;
   detail: Experiment | null;
@@ -1352,151 +1508,234 @@ function EvalsView({ suites, experiments, selectedSuite, selectedExperiment, det
   onRun: (suite: Suite) => void;
   onInspect: (run: EvalRun) => void;
 }) {
+  const bySuite = useMemo(() => {
+    const result = new Map<string, Experiment[]>();
+    for (const row of heads) {
+      if (!result.has(row.suite_id)) result.set(row.suite_id, []);
+      result.get(row.suite_id)!.push(row);
+    }
+    return result;
+  }, [heads]);
   if (suites.length === 0) return <div className="ev-plan-list"><Empty title="No evals yet" detail="An eval groups reusable scenarios and success criteria." action={<button type="button" onClick={onNew} className="ev-primary">New eval</button>} /></div>;
   const selected = suites.find((suite) => suite.id === selectedSuite) || suites[0];
   const selectedHistory = experiments.filter((experiment) => experiment.suite_id === selected.id);
   return <div className="ev-workspace">
     <aside className="ev-run-list"><div className="ev-pane-heading"><span>Evals</span><span>{suites.length}</span></div>{suites.map((suite) => {
-      const history = experiments.filter((experiment) => experiment.suite_id === suite.id);
+      const history = bySuite.get(suite.id) || [];
       const latest = history[0];
-      return <button type="button" key={suite.id} onClick={() => onSelectSuite(suite.id)} className="ev-eval-row" data-active={selected.id === suite.id}><span className="ev-eval-row-head"><span className="ev-eval-row-name">{suite.name}</span><EvalHealth suite={suite} experiments={history} /></span><span className="ev-eval-row-meta"><span>{scheduleLabel(suite.schedule_minutes)} · {scenarioCountLabel(suite.cases.length)}</span><span className="ev-eval-row-score">{latest ? score(latest.summary?.average_score) : "-"}</span></span></button>;
+      return <button type="button" key={suite.id} onClick={() => onSelectSuite(suite.id)} className="ev-eval-row" data-active={selected.id === suite.id}><span className="ev-eval-row-head"><span className="ev-eval-row-name">{suite.name}</span><EvalHealth suite={suite} experiments={history} /></span><span className="ev-eval-row-meta"><span>{scheduleLabel(suite.schedule_minutes)} · {scenarioCountLabel((suite.cases || []).length)}</span><span className="ev-eval-row-score">{latest ? summaryScore(latest.summary) : "-"}</span></span></button>;
     })}</aside>
-    <EvalDetail suite={selected} experiments={selectedHistory} selectedExperiment={selectedExperiment} detail={detail} catalog={catalog} liveVoiceCalls={liveVoiceCalls} onSelectExperiment={onSelectExperiment} onEdit={onEdit} onScenario={onScenario} onRun={onRun} onInspect={onInspect} />
+    <EvalDetail suite={selected} heads={bySuite.get(selected.id) || []} experiments={selectedHistory} selectedExperiment={selectedExperiment} detail={detail} catalog={catalog} liveVoiceCalls={liveVoiceCalls} onSelectExperiment={onSelectExperiment} onEdit={onEdit} onScenario={onScenario} onRun={onRun} onInspect={onInspect} />
   </div>;
 }
 
+const emptyCatalog: Catalog = { agents: [], models: [], environments: [], apps: [], connections: [], integrations: [], managed_mcps: [], snapshots: [], realtime_providers: [] };
+const pageSize = 25;
+
+// Coalesce repeated invalidations while a request is in flight. Data from a
+// previous key is never shown under a new selection, even before effect cleanup.
+function useResource<T>(path: string) {
+  const { request } = useContext(Client);
+  const [state, set] = useState<{ path: string; data?: T; error?: string }>({ path: "" });
+  const start = useRef(() => {});
+  const refresh = useCallback(() => start.current(), []);
+  useEffect(() => {
+    const controller = new AbortController();
+    let pending = false;
+    let again = false;
+    async function fetchData() {
+      if (!path || controller.signal.aborted) return;
+      if (pending) { again = true; return; }
+      pending = true;
+      do {
+        again = false;
+        try {
+          const data = await request<T>(path, { signal: controller.signal });
+          if (!controller.signal.aborted) set({ path, data });
+        } catch (error: any) {
+          if (!controller.signal.aborted) set(old => ({ path, data: old.path === path ? old.data : undefined, error: error.message }));
+        }
+      } while (again && !controller.signal.aborted);
+      pending = false;
+    }
+    start.current = fetchData;
+    fetchData();
+    return () => controller.abort();
+  }, [path, request]);
+  const update = useCallback((fn: (value: T) => T) => {
+    set(old => old.path === path && old.data ? { ...old, data: fn(old.data) } : old);
+  }, [path]);
+  return { ...(path && state.path === path ? state : {}), refresh, update };
+}
+
 export default function EvalsPanel(props: NativePanelProps) {
-  installID = props.installId;
-  projectID = props.projectId;
+  const api = useMemo(() => client(props.installId, props.projectId), [props.installId, props.projectId]);
+  return <Client.Provider value={api}><Panel key={props.installId + "/" + props.projectId} {...props} /></Client.Provider>;
+}
+
+function Panel(props: NativePanelProps) {
+  const { request } = useContext(Client);
   const [tab, setTab] = useState<"evals" | "runs">("evals");
-  const [suites, setSuites] = useState<Suite[]>([]);
-  const [experiments, setExperiments] = useState<Experiment[]>([]);
-  const [catalog, setCatalog] = useState<Catalog>({ agents: [], models: [], environments: [], apps: [], connections: [], integrations: [], managed_mcps: [], snapshots: [], realtime_providers: [] });
-  const [selectedSuite, setSelectedSuite] = useState("");
-  const [selectedExperiment, setSelectedExperiment] = useState("");
-  const [detail, setDetail] = useState<Experiment | null>(null);
+  const [suiteID, setSuiteID] = useState("");
+  const [chosenRun, setChosenRun] = useState("");
+  const [page, setPage] = useState(0);
+  const [filter, setFilter] = useState("");
+  const [query, setQuery] = useState("");
+  const [search, setSearch] = useState("");
   const [liveVoiceCalls, setLiveVoiceCalls] = useState<LiveVoiceCalls>({});
   const [quickRun, setQuickRun] = useState(false);
   const [planRun, setPlanRun] = useState<string | null>(null);
   const [planEditor, setPlanEditor] = useState<Suite | true | null>(null);
   const [scenarioEditor, setScenarioEditor] = useState<{ suite: Suite; item?: EvalCase } | null>(null);
-  const [inspected, setInspected] = useState<EvalRun | null>(null);
-  const [error, setError] = useState("");
-
-  const load = useCallback(async () => {
-    try {
-      const [suiteRows, experimentRows, catalogValue] = await Promise.all([
-        request<Suite[]>("/suites"),
-        request<Experiment[]>("/experiments"),
-        request<Catalog>("/catalog"),
-      ]);
-      setSuites(suiteRows);
-      setExperiments(experimentRows);
-      setCatalog(catalogValue);
-      setSelectedSuite((current) => suiteRows.some((suite) => suite.id === current) ? current : suiteRows[0]?.id || "");
-      setSelectedExperiment((current) => experimentRows.some((experiment) => experiment.id === current) ? current : experimentRows[0]?.id || "");
-      setError("");
-    } catch (cause: any) {
-      setError(cause.message);
+  const [inspectID, setInspectID] = useState("");
+  const definitions = useResource<Suite[]>("/suites");
+  const options = useResource<Catalog>("/catalog");
+  const suites = definitions.data || [];
+  const catalog = useMemo(() => {
+    const value = { ...emptyCatalog, ...options.data };
+    for (const key of Object.keys(emptyCatalog) as (keyof Catalog)[]) {
+      if (!Array.isArray(value[key])) Object.assign(value, { [key]: [] });
     }
-  }, []);
-
-  const refreshExperiments = useCallback(async () => {
-    try {
-      const rows = await request<Experiment[]>("/experiments");
-      setExperiments(rows);
-      setSelectedExperiment((current) => rows.some((experiment) => experiment.id === current) ? current : rows[0]?.id || "");
-      setError("");
-    } catch (cause: any) {
-      setError(cause.message);
-    }
-  }, []);
-
-  const refreshDetail = useCallback((id: string) => {
-    if (!id) return;
-    request<Experiment>(`/experiments/${id}`).then(setDetail).catch((cause) => setError(cause.message));
-  }, []);
+    return value;
+  }, [options.data]);
+  const selectedSuite = suites.find(item => item.id === suiteID)?.id || suites[0]?.id || "";
+  const heads = useResource<Experiment[]>(tab === "evals" && suites.length ? "/experiments?latest=1" : "");
+  const params = new URLSearchParams({ limit: String(pageSize + 1), offset: String(page * pageSize) });
+  if (tab === "evals") params.set("suite_id", selectedSuite);
+  else {
+    if (filter) params.set("suite_id", filter);
+    if (search) params.set("q", search);
+  }
+  const history = useResource<Experiment[]>(tab === "runs" || selectedSuite ? "/experiments?" + params : "");
+  const experiments = (history.data || []).slice(0, pageSize);
+  const selected = experiments.find(row => row.id === chosenRun) || experiments[0];
+  const selectedExperiment = selected?.id || "";
+  const current = useResource<Experiment>(selectedExperiment ? `/experiments/${selectedExperiment}?compact=1` : "");
+  const detail = current.data?.id === selectedExperiment ? current.data : null;
+  const inspector = useResource<EvalRun>(inspectID ? "/runs/" + inspectID : "");
+  const inspect = (run: EvalRun) => setInspectID(run.id);
+  const selectSuite = (id: string) => { setSuiteID(id); setPage(0); setChosenRun(""); };
+  const changeTab = (next: typeof tab) => { setTab(next); setPage(0); setChosenRun(""); };
+  const refresh = () => { heads.refresh(); history.refresh(); current.refresh(); };
+  const load = () => { definitions.refresh(); refresh(); };
 
   useEffect(() => {
-    load();
-    const timer = window.setInterval(load, 30000);
+    if (query.trim() === search) return;
+    const id = window.setTimeout(() => { setSearch(query.trim()); if (tab === "runs") setPage(0); }, 250);
+    return () => window.clearTimeout(id);
+  }, [query, search, tab]);
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      definitions.refresh();
+      heads.refresh();
+      history.refresh();
+      if (selected && (selected.status !== "completed" || detail?.status !== "completed")) current.refresh();
+      if (inspectID) inspector.refresh();
+    }, 30000);
     return () => window.clearInterval(timer);
-  }, [load]);
+  }, [selected?.status, detail?.status, inspectID]);
 
-  useAppEvents<{ experiment_id?: string }>("evals", props.projectId, (event) => {
+  // A stage change only invalidates one experiment. A new experiment can
+  // shift the page boundary, so only creation requires a fresh list.
+  const dirty = useRef(new Set<string>());
+  const timer = useRef<number | null>(null);
+  const flush = useRef(() => {});
+  const inFlight = useRef(false);
+  const schedule = () => {
+    if (timer.current == null && !inFlight.current) timer.current = window.setTimeout(() => flush.current(), 250);
+  };
+  useEffect(() => () => { if (timer.current != null) window.clearTimeout(timer.current); timer.current = null; dirty.current.clear(); }, []);
+  flush.current = async () => {
+    timer.current = null;
+    const ids = [...dirty.current];
+    dirty.current.clear();
+    if (ids.includes(selectedExperiment) || ids.includes("*")) {
+      current.refresh();
+      if (inspectID) inspector.refresh();
+    }
+    if (ids.includes("*") || ids.length > 4) {
+      heads.refresh(); history.refresh();
+      return;
+    }
+    inFlight.current = true;
+    try {
+      const updated = (await Promise.all(ids.map(id => request<Experiment[]>("/experiments?id=" + encodeURIComponent(id))))).flat();
+      const merge = (rows: Experiment[]) => rows.map(row => updated.find(item => item.id === row.id) || row);
+      history.update(merge);
+      heads.update(merge);
+    } catch {
+      history.refresh(); heads.refresh();
+    } finally {
+      inFlight.current = false;
+      if (dirty.current.size) schedule();
+    }
+  };
+  useAppEvents<{ experiment_id?: string }>("evals", props.projectId, event => {
     if (!event.topic.startsWith("eval.")) return;
-    refreshExperiments();
-    const experimentID = event.data?.experiment_id;
-    if (experimentID && experimentID === selectedExperiment) refreshDetail(experimentID);
+    dirty.current.add(event.topic === "eval.experiment.created" ? "*" : event.data?.experiment_id || "*");
+    schedule();
   });
-
-  useAppEvents<LiveVoiceCall>("environments", props.projectId, (event) => {
+  useAppEvents<LiveVoiceCall>("environments", props.projectId, event => {
     if (!event.topic.startsWith("environment.voice_call.")) return;
     const call = event.data;
     if (!call?.run_id || !call.call_id) return;
-    setLiveVoiceCalls((current) => ({ ...current, [call.run_id]: call }));
-  });
-
-  const selectedSuiteHistory = useMemo(
-    () => experiments.filter((experiment) => experiment.suite_id === selectedSuite),
-    [experiments, selectedSuite],
-  );
-  useEffect(() => {
-    if (!selectedSuite) return;
-    if (!selectedSuiteHistory.some((experiment) => experiment.id === selectedExperiment)) {
-      setSelectedExperiment(selectedSuiteHistory[0]?.id || "");
+    if (detail?.runs?.some(run => run.environment_run_id === call.run_id)) {
+      setLiveVoiceCalls(previous => ({ ...previous, [call.run_id]: call }));
     }
-  }, [selectedSuite, selectedExperiment, selectedSuiteHistory]);
-
-  const selectedSummary = experiments.find((item) => item.id === selectedExperiment);
-  useEffect(() => {
-    if (!selectedExperiment) { setDetail(null); return; }
-    setDetail((current) => current?.id === selectedExperiment ? current : null);
-    refreshDetail(selectedExperiment);
-  }, [selectedExperiment, selectedSummary?.status, selectedSummary?.summary?.queued, selectedSummary?.summary?.running, refreshDetail]);
-
-  const selectSuite = (id: string) => {
-    setSelectedSuite(id);
-    setSelectedExperiment(experiments.find((experiment) => experiment.suite_id === id)?.id || "");
-  };
-
-  const selectExperiment = (id: string) => {
-    const experiment = experiments.find((item) => item.id === id);
-    if (experiment) setSelectedSuite(experiment.suite_id);
-    setSelectedExperiment(id);
-  };
-
+  });
+  useEffect(() => { setLiveVoiceCalls({}); }, [selectedExperiment]);
   const created = (experiment: Experiment) => {
     setQuickRun(false);
     setPlanRun(null);
-    setTab("evals");
-    setSelectedSuite(experiment.suite_id);
-    setSelectedExperiment(experiment.id);
+    changeTab("evals");
+    setSuiteID(experiment.suite_id);
+    setChosenRun(experiment.id);
     load();
   };
-
-  const savedEval = (suite: Suite) => {
-    setSelectedSuite(suite.id);
-    setSelectedExperiment(experiments.find((experiment) => experiment.suite_id === suite.id)?.id || "");
-    load();
-  };
-
-  return <div className="ev-shell">
+  const savedEval = (suite: Suite) => { selectSuite(suite.id); load(); };
+  const resources = [
+    ["Catalog", options], ["Evals", definitions], ["Latest results", heads],
+    ["Run history", history], ["Run details", current],
+  ] as const;
+  const waiting = tab === "evals" ? !definitions.data : !history.data;
+  const historyNotice = history.error && !history.data ? "Run history unavailable" :
+    !history.data ? "Loading run history…" : current.error && !detail ? "Run details unavailable" : "";
+  const controls = <div className="ev-controls">
+    {tab === "runs" && <>
+      <input type="search" className="ev-field" aria-label="Search runs" placeholder="Search runs by name" value={query} onChange={event => setQuery(event.target.value)} />
+      <select className="ev-field" aria-label="Filter by eval" value={filter} onChange={event => { setFilter(event.target.value); setPage(0); }}>
+        <option value="">All evals</option>
+        {suites.map(suite => <option key={suite.id} value={suite.id}>{suite.name}</option>)}
+      </select>
+    </>}
+    <span className="ev-muted">{tab === "evals" ? "Eval history" : "Run history"} · Page {page + 1}</span>
+    <button className="ev-button" disabled={!page} onClick={() => setPage(page - 1)}>Previous</button>
+    <button className="ev-button" disabled={(history.data?.length || 0) <= pageSize} onClick={() => setPage(page + 1)}>Next</button>
+  </div>;
+  const canRetry = !!detail?.runs?.some(item => item.id === inspectID) && !detail.summary?.cancelled && !detail.summary?.cancelling;
+  return <Actions.Provider value={{refresh, canRetry, historyNotice}}><div className="ev-shell">
     <style>{styles}</style>
     <div className="ev-page">
       <header className="ev-toolbar">
-        <div><h1 className="ev-title">Evals</h1><nav className="ev-tabs"><button type="button" onClick={() => setTab("evals")} className="ev-tab" data-active={tab === "evals"}>Evals</button><button type="button" onClick={() => setTab("runs")} className="ev-tab" data-active={tab === "runs"}>All runs</button></nav></div>
+        <div><h1 className="ev-title">Evals</h1><nav className="ev-tabs"><button type="button" onClick={() => changeTab("evals")} className="ev-tab" data-active={tab === "evals"}>Evals</button><button type="button" onClick={() => changeTab("runs")} className="ev-tab" data-active={tab === "runs"}>All runs</button></nav></div>
         <div className="ev-actions"><button type="button" onClick={() => setQuickRun(true)} className="ev-button">Test an agent</button><button type="button" onClick={() => setPlanEditor(true)} className="ev-primary">New eval</button></div>
       </header>
-      {error && <div className="ev-error"><span>{error}</span><button type="button" onClick={() => setError("")} title="Dismiss" className="ev-icon-button">×</button></div>}
-      {tab === "evals"
-        ? <EvalsView suites={suites} experiments={experiments} selectedSuite={selectedSuite} selectedExperiment={selectedExperiment} detail={detail} catalog={catalog} liveVoiceCalls={liveVoiceCalls} onSelectSuite={selectSuite} onSelectExperiment={selectExperiment} onNew={() => setPlanEditor(true)} onEdit={setPlanEditor} onScenario={(suite, item) => setScenarioEditor({ suite, item })} onRun={(suite) => setPlanRun(suite.id)} onInspect={setInspected} />
-        : <RunsView experiments={experiments} selected={selectedExperiment} detail={detail} liveVoiceCalls={liveVoiceCalls} onSelect={selectExperiment} onInspect={setInspected} onQuickRun={() => setQuickRun(true)} />}
+      {resources.map(([label, resource]) => resource.error && <div key={label} role="alert" className="ev-error">
+        <span>{label} · {resource.error}</span><button className="ev-button" onClick={resource.refresh}>Retry</button>
+      </div>)}
+      {(tab === "runs" || page > 0 || (history.data?.length || 0) > pageSize) && controls}
+      {waiting ? <div role="status">{(tab === "evals" ? definitions.error : history.error) ? "Data unavailable" : "Loading…"}</div> : tab === "evals"
+        ? <EvalsView heads={heads.data || []} suites={suites} experiments={experiments} selectedSuite={selectedSuite} selectedExperiment={selectedExperiment} detail={detail} catalog={catalog} liveVoiceCalls={liveVoiceCalls} onSelectSuite={selectSuite} onSelectExperiment={setChosenRun} onNew={() => setPlanEditor(true)} onEdit={setPlanEditor} onScenario={(suite, item) => setScenarioEditor({ suite, item })} onRun={(suite) => setPlanRun(suite.id)} onInspect={inspect} />
+        : <RunsView experiments={experiments} selected={selectedExperiment} detail={detail} liveVoiceCalls={liveVoiceCalls} onSelect={setChosenRun} onInspect={inspect} onQuickRun={() => setQuickRun(true)} />}
     </div>
     {quickRun && <QuickRunBuilder catalog={catalog} onClose={() => setQuickRun(false)} onCreated={created} />}
     {planRun !== null && <PlanRunBuilder initialSuiteID={planRun} suites={suites} catalog={catalog} onClose={() => setPlanRun(null)} onCreated={created} />}
     {planEditor && <PlanEditor initial={planEditor === true ? undefined : planEditor} catalog={catalog} onClose={() => setPlanEditor(null)} onSaved={savedEval} />}
     {scenarioEditor && <ScenarioEditor suite={scenarioEditor.suite} initial={scenarioEditor.item} catalog={catalog} onClose={() => setScenarioEditor(null)} onSaved={load} />}
-    {inspected && <RunInspector run={inspected} onClose={() => setInspected(null)} />}
-  </div>;
+    {inspectID && (inspector.data
+      ? <RunInspector key={inspectID} run={inspector.data} onClose={() => setInspectID("")} />
+      : <Drawer title="Run details" onClose={() => setInspectID("")} footer={null}>
+          {inspector.error ? <div role="alert">{inspector.error} <button className="ev-button" onClick={inspector.refresh}>Retry</button></div> : "Loading evidence…"}
+        </Drawer>)}
+  </div></Actions.Provider>;
 }

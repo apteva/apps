@@ -21,7 +21,7 @@ type Suite struct {
 	NextRunAt         *time.Time `json:"next_run_at,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
-	Cases             []Case     `json:"cases,omitempty"`
+	Cases             []Case     `json:"cases"`
 }
 
 type Case struct {
@@ -311,6 +311,9 @@ type Suggestion struct {
 }
 
 type Summary struct {
+	Cancelled    int             `json:"cancelled"`
+	Cancelling   int             `json:"cancelling"`
+	Scored       int             `json:"scored"`
 	Total        int             `json:"total"`
 	Queued       int             `json:"queued"`
 	Running      int             `json:"running"`
@@ -323,6 +326,7 @@ type Summary struct {
 }
 
 type TargetSummary struct {
+	Scored        int     `json:"scored"`
 	TargetIndex   int     `json:"target_index"`
 	Target        Target  `json:"target"`
 	Runs          int     `json:"runs"`

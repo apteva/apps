@@ -164,5 +164,5 @@ var evalExperimentCreateSchema = strictObject(map[string]any{
 	"targets":         nonEmptyArraySchema(targetInputSchema),
 	"repetitions":     map[string]any{"type": "integer", "minimum": 1, "maximum": 20},
 	"baseline_target": map[string]any{"type": "integer", "minimum": 0},
-	"judge_model":     map[string]any{"type": "string", "description": "Qualified gateway_model from eval_catalog.models[].gateway_model. Bare model IDs are accepted only when unambiguous."},
+	"judge_model":     map[string]any{"type": "string", "description": "Omit to inherit the suite judge, use deterministic to disable judging, or choose a gateway_model from eval_catalog.models."},
 }, "suite_id", "targets")

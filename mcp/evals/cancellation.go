@@ -255,7 +255,11 @@ func (s *service) acceptVoiceCancellation(run *Run, call *EnvironmentVoiceCall) 
 // Resume persisted cancellation after a sidecar restart. This reads only ids
 // for pending work; idle workers do not decode every saved case or experiment.
 func (s *service) recoverCancellations() error {
-	rows, err := s.db.db.Query(`SELECT id,experiment_id,environment_run_id,simulation_attempt FROM eval_runs WHERE status='running' AND cancel_requested_at IS NOT NULL LIMIT 50`)
+	return s.recoverCancelledExperiment("")
+}
+
+func (s *service) recoverCancelledExperiment(experimentID string) error {
+	rows, err := s.db.db.Query(`SELECT id,experiment_id,environment_run_id,simulation_attempt FROM eval_runs WHERE status='running' AND cancel_requested_at IS NOT NULL AND (?='' OR experiment_id=?) LIMIT 50`, experimentID, experimentID)
 	if err != nil {
 		return err
 	}
@@ -291,6 +295,11 @@ func (s *service) recoverCancellations() error {
 		c := &evalRunControl{environment: run.EnvironmentRunID}
 		s.stopControlledEnvironment(c)
 		run.Status = "cancelled"
+		finished := time.Now().UTC()
+		run.FinishedAt = &finished
+		if len(c.cleanup) == 0 {
+			c.cleanup = json.RawMessage(`{"status":"unavailable","reason":"environment_run_id_not_recorded"}`)
+		}
 		if err := s.db.saveAttempt(&run, run.SimulationAttempt, c.runtime, c.cleanup); err != nil {
 			return err
 		}
@@ -302,4 +311,48 @@ func (s *service) recoverCancellations() error {
 		}
 	}
 	return nil
+}
+
+// runNext holds the single runner lock. A previously claimed row with no
+// local owner belongs to an interrupted dispatch. Never replay its side effects.
+func (s *service) recoverInterrupted() error {
+	for {
+		var id string
+		err := s.db.db.QueryRow(`SELECT id FROM eval_runs WHERE status='running' AND cancel_requested_at IS NULL LIMIT 1`).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		run, err := s.db.getRun(id)
+		if err != nil {
+			return err
+		}
+		if run == nil || run.Status != "running" || run.CancelRequestedAt != nil {
+			continue
+		}
+		c := &evalRunControl{environment: run.EnvironmentRunID}
+		s.stopControlledEnvironment(c)
+		if len(c.cleanup) == 0 {
+			c.cleanup = json.RawMessage(`{"status":"unavailable","reason":"environment_run_id_not_recorded"}`)
+		}
+		finished := time.Now().UTC()
+		run.FinishedAt = &finished
+		run.Error = "Runner interrupted during " + fallbackString(run.Stage, "execution") + ". Inspect cleanup before retrying."
+		run.Status, run.Stage, run.Outcome = "error", "interrupted", "invalid_harness"
+		if err := s.db.saveAttempt(run, run.SimulationAttempt, c.runtime, c.cleanup); err != nil {
+			return err
+		}
+		if err := s.db.finishRun(run); err != nil {
+			if errors.Is(err, errRunCancelled) {
+				continue
+			}
+			return err
+		}
+		if s.ctx != nil {
+			s.ctx.Emit("eval.run.failed", map[string]any{"experiment_id": run.ExperimentID, "run_id": run.ID, "error": run.Error})
+			s.emitExperimentCompleted(run.ExperimentID)
+		}
+	}
 }

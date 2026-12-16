@@ -1,5 +1,15 @@
 # Evals
 
+## Version 0.11.0
+
+- Requires Environments >=0.10.0 and LLM >=0.3.0. The source build pins app-sdk v0.131.1.
+- Suite and case updates through MCP or HTTP PATCH preserve omitted fields. PUT replaces the editable fields. The scenario editor keeps weight, category and critical flags with each criterion across edits and reordering.
+- Omit `judge_model` to inherit the suite judge. Set it to `deterministic` to disable judging for a single experiment. Each enabled case then needs a deterministic assertion. Voice cases default to 300 seconds when no timeout is supplied.
+- Terminal experiments retain the `completed` status for existing clients. Inspect `summary.cancelled` and `summary.cancelling` before interpreting results. The latter is a subset of running. Experiment and target averages use `scored` as the denominator. The panel displays an em dash when the sample is empty.
+- The panel provides searchable paged history, cancellation, retry and per-attempt cleanup details. The HTTP experiment list accepts `limit`, `offset`, `suite_id`, `q` (name), and `id`. The sidebar requests `latest=1` for the latest and latest scheduled experiment per suite. The detail route accepts `compact=1` for scenario rows. Load full evidence with `GET /api/runs/{id}`.
+- The scheduler reserves each interval independently of running evaluations. After a runner restart, interrupted attempts are stopped and recorded as unscored errors. Review cleanup before manually retrying. Cancelled experiments cannot be retried.
+- Migration 009 indexes history, repairs out-of-range voice timeouts and backfills token and cost totals from stored executions. The first upgrade reads existing executions once. It preserves original evidence.
+
 
 ## Active cancellation and attempt history
 
