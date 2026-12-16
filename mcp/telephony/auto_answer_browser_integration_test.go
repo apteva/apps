@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"github.com/gobwas/ws/wsutil"
 	"net/http"
 	"net/http/httptest"
@@ -17,14 +18,47 @@ import (
 	"time"
 )
 
-func TestAutoAnswerRealBrowserPickup(t *testing.T) {
+func TestPickupSpeechBrowser(t *testing.T) {
+	t.Run("fallback", func(t *testing.T) { runPickupBrowser(t, "auto", false, 1500) })
+	for _, transport := range []string{"websocket", "webrtc"} {
+		for _, manual := range []bool{false, true} {
+			for _, wait := range []int{200, 1500, 3000} {
+				t.Run(fmt.Sprintf("%s/manual=%t/%d", transport, manual, wait), func(t *testing.T) {
+					runPickupBrowser(t, transport, manual, wait)
+				})
+			}
+		}
+	}
+}
+
+func TestAutoAnswerRealBrowserPickup(t *testing.T) { runPickupBrowser(t, "", false, 0) }
+
+func runPickupBrowser(t *testing.T, transport string, manual bool, wait int) {
 	for _, scenario := range []struct {
 		delay   int
 		warning string
 	}{{0, ""}, {300, ""}, {0, "ok"}, {0, "cancel"}, {0, "blocked"}} {
 		delay := scenario.delay
+		if transport != "" && (delay != 0 || scenario.warning != "") {
+			continue
+		}
 		t.Run(strings.ReplaceAll(time.Duration(delay*int(time.Millisecond)).String()+"-"+scenario.warning, ".", "_"), func(t *testing.T) {
-			a := autoAnswerTestSetup(t)
+			var recorder *localCallRecorder
+			var recording string
+			var reference, heard []int16
+			if transport != "" {
+				_, recorder, recording = reviewH2Recorder(t, "pickup")
+				defer recorder.Close()
+				f := sipSpeechFixtures[1]
+				reference = loadSIPSpeech(t, f.id, f.hash, 24000)[:24000*2]
+			}
+			var a *App
+			if transport == "webrtc" {
+				a, _, _ = turnTestFixture(t)
+				phoneTestPolicy(t, a)
+			} else {
+				a = autoAnswerTestSetup(t)
+			}
 			a.installID = 42
 			phoneTestRingOfferCall(t, a, "auto-browser")
 			autoAnswerTestPolicy(t, a, map[string]any{"scope": "project", "policy": map[string]any{"mode": "automatic", "delay_ms": delay, "warning_tone": map[string]any{"enabled": scenario.warning != "", "window_ms": 1000}}})
@@ -51,6 +85,9 @@ func TestAutoAnswerRealBrowserPickup(t *testing.T) {
 					w.Header().Set("Content-Type", "text/html")
 					w.Write([]byte(`<button>Available</button><script type="module" src="/client.js"></script>`))
 					return
+				case "/speech":
+					w.Write(pcm16ToBytes(reference))
+					return
 				case "/client.js":
 					w.Header().Set("Content-Type", "text/javascript")
 					w.Write(source)
@@ -75,6 +112,7 @@ func TestAutoAnswerRealBrowserPickup(t *testing.T) {
 					r.Header.Set("X-Apteva-Project-ID", "project-a")
 					if strings.HasPrefix(r.URL.Path, "/softphone/answer/") {
 						answers.Add(1)
+						time.Sleep(time.Duration(wait) * time.Millisecond)
 						record := httptest.NewRecorder()
 						mux.ServeHTTP(record, r)
 						if record.Code == 200 { // A local fake carrier confirms answer, without any external call.
@@ -103,6 +141,12 @@ func TestAutoAnswerRealBrowserPickup(t *testing.T) {
 					data, op, err := wsutil.ReadServerData(peer)
 					if err != nil {
 						return
+					}
+					if recorder != nil && op == 2 {
+						data, _, _ = decodeMicrophoneSource(data)
+						pcm := bytesToPCM16(data)
+						heard = append(heard, pcm...)
+						recorder.Record(1, pcm)
 					}
 					if scenario.warning == "ok" && op == 2 {
 						microphoneFrames.Add(1)
@@ -139,7 +183,7 @@ func TestAutoAnswerRealBrowserPickup(t *testing.T) {
 			if err := os.WriteFile(capture, wav, 0600); err != nil {
 				t.Fatal(err)
 			}
-			run.Env = append(os.Environ(), "TELEPHONY_WARNING_CAPTURE="+capture, "TELEPHONY_AUTO_ANSWER_ORIGIN="+server.URL, "TELEPHONY_AUTO_WARNING_MODE="+scenario.warning)
+			run.Env = append(os.Environ(), "PICKUP_TRANSPORT="+transport, fmt.Sprintf("PICKUP_MANUAL=%t", manual), "TELEPHONY_WARNING_CAPTURE="+capture, "TELEPHONY_AUTO_ANSWER_ORIGIN="+server.URL, "TELEPHONY_AUTO_WARNING_MODE="+scenario.warning)
 			out, err := run.CombinedOutput()
 			if err != nil {
 				t.Fatalf("browser %v\n%s", err, out)
@@ -162,6 +206,22 @@ func TestAutoAnswerRealBrowserPickup(t *testing.T) {
 				t.Logf("warning=%s answers=0", scenario.warning)
 				return
 			}
+			if recorder != nil {
+				peer.Close()
+				<-done
+				recorder.Close()
+				wav, err := os.ReadFile(recording)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var recorded []int16
+				for i := 46; i+1 < len(wav); i += 4 {
+					recorded = append(recorded, int16(binary.LittleEndian.Uint16(wav[i:])))
+				}
+				for leg, samples := range map[string][]int16{"caller": heard, "recording": recorded} {
+					checkPickupPhrase(t, leg, reference, samples)
+				}
+			}
 			if answers.Load() != 1 || result.State.AudioState != "live" {
 				t.Fatalf("answers %d result %s", answers.Load(), out)
 			}
@@ -180,5 +240,29 @@ func TestAutoAnswerRealBrowserPickup(t *testing.T) {
 			}
 			t.Logf("real browser pickup delay=%d answers=%d audio=%s", delay, answers.Load(), result.State.AudioState)
 		})
+	}
+}
+
+// Compare ordered speech windows, including the first syllable. Allow the
+// native Opus codec to shift phase and the recorder to add initial silence.
+func checkPickupPhrase(t *testing.T, leg string, reference, samples []int16) {
+	t.Helper()
+	onset := speechOnset(samples, 24000) - speechOnset(reference, 24000)
+	for start := 1200; start+1440 < len(reference); start += 4800 {
+		best := 0.0
+		bestAt := 0
+		for i := max(0, onset+start-2400); i <= min(len(samples)-1440, onset+start+2400); i++ {
+			c, _ := speechSimilarity(reference[start:start+1440], samples[i:i+1440])
+			if c > best {
+				best = c
+				bestAt = i
+			}
+		}
+		if leg == "caller" {
+			t.Logf("phrase at %d offset %d score %.2f ref %.0f out %.0f", start/24, bestAt-start, best, speechRMS(reference[start:start+1440]), speechRMS(samples[bestAt:min(bestAt+1440, len(samples))]))
+		}
+		if best < 0.42 {
+			t.Errorf("%s missing speech at %d ms (best %.2f, onset %d, samples %d)", leg, start/24, best, onset, len(samples))
+		}
 	}
 }

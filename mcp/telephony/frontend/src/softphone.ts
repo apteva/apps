@@ -50,6 +50,9 @@ export interface SoftphoneSnapshot {
   readonly transferred?: boolean;
 }
 export interface SoftphoneOptions {
+  /** Opt-in inbound pickup only. Keeps up to three seconds after Answer. */
+  pickupSpeechBuffer?: boolean;
+  onPickupSpeech?: (callId: string, stats: import("../../ui/pickup-speech").PickupSpeechStats) => void;
  /** Idle-only network readiness checks. Enabled by the bundled panel, opt-in for existing hosts. */
  networkCheck?: boolean;
  onNetworkCheck?: (result:NetworkCheckResult)=>void;
@@ -423,6 +426,18 @@ export class HeadlessSoftphone {
       // Start device preparation in the click's activation window. A manual
       // claim reserves the offer while the operator grants access to audio.
       const preparation = prepared ? Promise.resolve([]) : prepare();
+      const incoming = this.observedOffers.get(id);
+      if (this.options.pickupSpeechBuffer === true && !request.rejoin && !this.snapshot.muted &&
+          incoming?.direction !== "outbound" && !incoming?.transfer) {
+        this.runtime.beginPickup?.(stats => {
+          if (this.current(generation)) {
+            for (const [outcome, duration_ms] of Object.entries(stats)) {
+              this.reportSessionEvent({timestamp:new Date().toISOString(), action:"pickup_speech", outcome, duration_ms});
+            }
+          }
+          try { this.options.onPickupSpeech?.(id, stats); } catch { /* observer isolation */ }
+        });
+      }
       if (manualPickup) claim = requestClaim();
       if (offerEvidence) void this.client.reportOfferEvent({
         ...offerEvidence, stage: "answer_attempted", occurred_at: clickedAt,
@@ -438,7 +453,7 @@ export class HeadlessSoftphone {
         setupEvents.push({timestamp:new Date().toISOString(),action:"audio_transport",outcome:ready?"standby_awaited":"standby_not_ready",duration_ms:waited});
       }
       this.autoPrepared=false;
-      this.automaticAnswerStartedAt=request.auto_answer_session?Date.now():undefined;
+      this.automaticAnswerStartedAt=request.auto_answer_session?Date.parse(clickedAt):undefined;
       if(this.automaticAnswerStartedAt){
         const offered=this.snapshot.autoAnswer?.offerReceivedAt;
         if(offered)setupEvents.push({timestamp:new Date(offered).toISOString(),action:"automatic_answer",outcome:"offer_received"});
@@ -677,6 +692,7 @@ export class HeadlessSoftphone {
 
   setMuted(muted: boolean): void {
     this.assertOpen();
+    if (muted) this.runtime.discardPickup?.();
     this.audio?.setMuted(muted);
     this.handover?.candidate?.setMuted(muted);
     this.update({ muted });
@@ -697,6 +713,7 @@ export class HeadlessSoftphone {
 
   /** Call completion is authoritative; transient media errors keep the call controls. */
   observeCall(call: Pick<Call, "id" | "status"> & Partial<Pick<Call, "direction" | "answered_at" | "ended_at" | "answered_by" | "termination" | "hold_state" | "recording_state" | "control_error" | "capabilities">> & { transfer?: CallTransfer | null }): void {
+    if (call.id === this.answeringCallId && isTerminalCall(call.status)) this.runtime.discardPickup?.();
     if (this.disposed || call.id !== this.session?.call_id) return;
     // Ringback depends on the call's direction, not on which method opened
     // it: a call placed by a backend and attached here is still outbound.

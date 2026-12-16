@@ -669,7 +669,6 @@ func pumpVoiceAudio(
 	stopClose := context.AfterFunc(ctx, func() { source.conn.Close(); destination.conn.Close() })
 	defer stopClose()
 	incoming := make(chan voiceRelayEvent, 128)
-	go readVoiceAudio(ctx, source, capture, incoming)
 
 	ticker := time.NewTicker(voiceFrameDuration)
 	defer ticker.Stop()
@@ -681,6 +680,10 @@ func pumpVoiceAudio(
 		reporter.report(voiceBridgeExit{Endpoint: sourceEndpoint, Operation: "playback_ready", Err: err})
 		return
 	}
+	// The WebSocket reader can answer a close frame, which prevents
+	// further writes. Announce readiness before reading queued audio.
+	go readVoiceAudio(ctx, source, capture, incoming)
+
 	for {
 		input := (<-chan voiceRelayEvent)(incoming)
 		if sourceExit != nil || relay.queue.bytes >= maxVoiceRelayBuffer {

@@ -69,6 +69,10 @@ func (s *service) getDefinition(id string) (*Definition, error) {
 }
 
 func (s *service) saveDefinition(d *Definition) (*Definition, error) {
+	return s.writeDefinition(d, false)
+}
+
+func (s *service) writeDefinition(d *Definition, update bool) (*Definition, error) {
 	d.ID = strings.TrimSpace(d.ID)
 	d.Name = strings.TrimSpace(d.Name)
 	if d.ID == "" {
@@ -86,7 +90,7 @@ func (s *service) saveDefinition(d *Definition) (*Definition, error) {
 	if err := validateSpec(d.Spec); err != nil {
 		return nil, err
 	}
-	if err := s.db.saveDefinition(d); err != nil {
+	if err := s.db.writeDefinition(d, update); err != nil {
 		return nil, err
 	}
 	return s.getDefinition(d.ID)
@@ -356,10 +360,6 @@ func (s *service) reconcile(context.Context) error {
 	if err != nil {
 		return err
 	}
-	live, err := s.liveMap()
-	if err != nil {
-		return err
-	}
 	defs, err := s.db.listDefinitionLifecycles()
 	if err != nil {
 		return err
@@ -369,6 +369,12 @@ func (s *service) reconcile(context.Context) error {
 		byID[defs[i].ID] = &defs[i]
 	}
 	runs, err := s.db.activeRuns("")
+	if err != nil {
+		return err
+	}
+	// Snapshot candidates first. A startup during ListRuntimes must wait
+	// for the next pass, rather than being expired against an older inventory.
+	live, err := s.liveMap()
 	if err != nil {
 		return err
 	}
@@ -396,7 +402,18 @@ func (s *service) reconcile(context.Context) error {
 			}
 			continue
 		}
-		if (r.Status == "starting" || r.Status == "running" || r.Status == "stopping") && live[r.RuntimeID] == nil {
+		if live[r.RuntimeID] == nil {
+			// A partial inventory is not proof of expiration. Only a
+			// confirmed missing runtime permits a replacement.
+			rt, lookupErr := s.runtime().GetRuntime(r.RuntimeID)
+			if lookupErr == nil && rt != nil {
+				live[r.RuntimeID] = rt
+			} else if !runtimeNotFound(lookupErr) {
+				s.ctx.Logger().Warn("runtime presence unknown", "run_id", r.ID, "err", lookupErr)
+				continue
+			}
+		}
+		if live[r.RuntimeID] == nil {
 			transitioned, transitionErr := s.db.transitionRun(r.ID, r.Status, "expired", "runtime no longer exists")
 			if transitionErr != nil {
 				return transitionErr
@@ -498,15 +515,15 @@ func (s *service) assert(runtimeID string, a Assertion) (AssertionResult, error)
 		if err := s.runtime().CallRuntimeAppResult(runtimeID, a.App, a.Tool, a.Input, &actual); err != nil {
 			return AssertionResult{}, err
 		}
-		got := jsonPath(actual, a.Path)
-		return AssertionResult{Passed: reflect.DeepEqual(got, a.Equals), Actual: got}, nil
+		got, found := jsonPathLookup(actual, a.Path)
+		return AssertionResult{Passed: found && reflect.DeepEqual(got, a.Equals), Actual: got}, nil
 	case "mcp_state":
 		var actual any
 		if err := s.runtime().CallRuntimeManagedMCPResult(runtimeID, a.MCP, a.Tool, a.Input, &actual); err != nil {
 			return AssertionResult{}, err
 		}
-		got := jsonPath(actual, a.Path)
-		return AssertionResult{Passed: reflect.DeepEqual(got, a.Equals), Actual: got}, nil
+		got, found := jsonPathLookup(actual, a.Path)
+		return AssertionResult{Passed: found && reflect.DeepEqual(got, a.Equals), Actual: got}, nil
 	case "mcp_tool_call":
 		if strings.TrimSpace(a.MCP) == "" {
 			return AssertionResult{}, errors.New("mcp required")
@@ -583,8 +600,8 @@ func (s *service) assert(runtimeID string, a Assertion) (AssertionResult, error)
 			}
 			return AssertionResult{}, err
 		}
-		got := jsonPath(x.State, a.Path)
-		return AssertionResult{Passed: reflect.DeepEqual(got, a.Equals), Actual: got}, nil
+		got, found := jsonPathLookup(x.State, a.Path)
+		return AssertionResult{Passed: found && reflect.DeepEqual(got, a.Equals), Actual: got}, nil
 	case "web_event":
 		run, err := s.db.getRun(runtimeID)
 		if err != nil || run == nil {
@@ -602,7 +619,7 @@ func (s *service) assert(runtimeID string, a Assertion) (AssertionResult, error)
 			if a.EventType != "" && event.Type != a.EventType {
 				continue
 			}
-			if a.Path != "" && !reflect.DeepEqual(jsonPath(event.Data, a.Path), a.Equals) {
+			if got, found := jsonPathLookup(event.Data, a.Path); a.Path != "" && (!found || !reflect.DeepEqual(got, a.Equals)) {
 				continue
 			}
 			n++
@@ -629,7 +646,7 @@ func (s *service) assert(runtimeID string, a Assertion) (AssertionResult, error)
 			if a.EventType != "" && event.Type != a.EventType {
 				continue
 			}
-			if a.Path != "" && !reflect.DeepEqual(jsonPath(event.Data, a.Path), a.Equals) {
+			if got, found := jsonPathLookup(event.Data, a.Path); a.Path != "" && (!found || !reflect.DeepEqual(got, a.Equals)) {
 				continue
 			}
 			count++
@@ -763,7 +780,16 @@ func jsonPathLookup(v any, path string) (any, bool) {
 }
 
 func runtimeNotFound(err error) bool {
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "not found")
+	if err == nil {
+		return false
+	}
+	// The SDK's platformHTTPError is private. Check its status, not an
+	// arbitrary "not found" in a gateway error body.
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	if _, status, ok := strings.Cut(msg, ": http "); ok {
+		return strings.HasPrefix(status, "404:")
+	}
+	return msg == "not found" || msg == "runtime not found"
 }
 func matchesMCPTool(name, mcp, tool string) bool {
 	if tool == "" {
@@ -780,12 +806,36 @@ func (s *service) updateDefinition(id string, args map[string]any) (*Definition,
 	if d == nil {
 		return nil, errors.New("environment not found")
 	}
-	if value, exists := args["spec"]; exists && value == nil {
-		return nil, errors.New("spec must be an object")
-	}
-	if err := decodeArgs(args, d); err != nil {
+	// Merge top-level spec fields as raw JSON, then decode into fresh
+	// storage. Unmarshalling into a populated slice reuses nested maps.
+	patch := struct {
+		Name         string                     `json:"name"`
+		Description  string                     `json:"description"`
+		DesiredState string                     `json:"desired_state"`
+		SpecVersion  int                        `json:"spec_version"`
+		Spec         map[string]json.RawMessage `json:"spec"`
+	}{Name: d.Name, Description: d.Description, DesiredState: d.DesiredState, SpecVersion: d.SpecVersion}
+	previous, err := json.Marshal(d.Spec)
+	if err != nil {
 		return nil, err
 	}
-	d.ID = id
-	return s.saveDefinition(d)
+	if err = json.Unmarshal(previous, &patch.Spec); err != nil {
+		return nil, err
+	}
+	if err = decodeArgs(args, &patch); err != nil {
+		return nil, err
+	}
+	if patch.Spec == nil {
+		return nil, errors.New("spec must be an object")
+	}
+	merged, err := json.Marshal(patch.Spec)
+	if err != nil {
+		return nil, err
+	}
+	var spec EnvironmentSpec
+	if err = json.Unmarshal(merged, &spec); err != nil {
+		return nil, err
+	}
+	d.Name, d.Description, d.DesiredState, d.SpecVersion, d.Spec = patch.Name, patch.Description, patch.DesiredState, patch.SpecVersion, spec
+	return s.writeDefinition(d, true)
 }

@@ -25,6 +25,7 @@ func (s *service) executeRun(ctx context.Context, run *Run) (err error) {
 			if cleanupErr := s.completeRunControl(run, attempt, control); cleanupErr != nil {
 				err = errors.Join(err, cleanupErr)
 			}
+			s.emitExperimentCompleted(run.ExperimentID)
 		}()
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("eval runner panic: %v", recovered)
@@ -36,7 +37,6 @@ func (s *service) executeRun(ctx context.Context, run *Run) (err error) {
 				cancelled = currentErr == nil && current != nil && (current.Status == "cancelled" || current.CancelRequestedAt != nil)
 			}
 			if cancelled {
-				s.emitExperimentCompleted(run.ExperimentID)
 				err = nil
 				return
 			}
@@ -45,7 +45,6 @@ func (s *service) executeRun(ctx context.Context, run *Run) (err error) {
 			run.FinishedAt = &finished
 			_ = s.db.finishRun(run)
 			s.ctx.Emit("eval.run.failed", map[string]any{"run_id": run.ID, "experiment_id": run.ExperimentID, "stage": run.Stage, "error": err.Error()})
-			s.emitExperimentCompleted(run.ExperimentID)
 		}
 	}()
 
@@ -192,15 +191,15 @@ func (s *service) executeRun(ctx context.Context, run *Run) (err error) {
 		run.Assertions = append(run.Assertions, result)
 	}
 
-	experiment, err := s.db.getExperiment(run.ExperimentID)
-	if err != nil || experiment == nil {
-		return errors.New("experiment disappeared")
+	var judgeModel string
+	if err := s.db.db.QueryRow("SELECT judge_model FROM eval_experiments WHERE id=?", run.ExperimentID).Scan(&judgeModel); err != nil {
+		return err
 	}
-	if experiment.JudgeModel != "" && len(run.CaseSnapshot.Goals) > 0 {
+	if judgeModel != "" && len(run.CaseSnapshot.Goals) > 0 {
 		if err = s.setRunStage(run, "judging"); err != nil {
 			return err
 		}
-		verdict, judgeErr := s.judge(ctx, experiment.JudgeModel, run)
+		verdict, judgeErr := s.judge(ctx, judgeModel, run)
 		if judgeErr != nil {
 			return fmt.Errorf("judge: %w", judgeErr)
 		}
@@ -228,7 +227,6 @@ func (s *service) executeRun(ctx context.Context, run *Run) (err error) {
 			return err
 		}
 		s.ctx.Emit("eval.run.failed", map[string]any{"run_id": run.ID, "experiment_id": run.ExperimentID, "stage": run.Stage, "error": run.Error})
-		s.emitExperimentCompleted(run.ExperimentID)
 		return nil
 	}
 
@@ -241,16 +239,6 @@ func (s *service) executeRun(ctx context.Context, run *Run) (err error) {
 		return err
 	}
 	s.ctx.Emit("eval.run.completed", map[string]any{"run_id": run.ID, "experiment_id": run.ExperimentID, "stage": run.Stage, "status": status, "outcome": outcome, "score": quality})
-	s.emitExperimentCompleted(run.ExperimentID)
-	if experiment.TriggerType == "schedule" {
-		updated, _ := s.db.getExperiment(run.ExperimentID)
-		if updated != nil && updated.Status == "completed" && updated.Summary != nil {
-			suite, _ := s.db.getSuite(updated.SuiteID)
-			if suite != nil && updated.Summary.PassRate < suite.RequiredPassRate {
-				s.ctx.Emit("eval.regression.detected", map[string]any{"suite_id": suite.ID, "experiment_id": updated.ID, "pass_rate": updated.Summary.PassRate, "required_pass_rate": suite.RequiredPassRate})
-			}
-		}
-	}
 	return nil
 }
 
@@ -381,13 +369,21 @@ func (s *service) setRunStage(run *Run, stage string) error {
 }
 
 func (s *service) emitExperimentCompleted(id string) {
-	experiment, err := s.db.getExperiment(id)
-	if err != nil || experiment == nil || experiment.Status != "completed" {
+	experiment, err := scanExperiment(s.db.db.QueryRow(experimentSelect+" WHERE id=? AND status='completed'", id))
+	if err != nil || experiment == nil {
 		return
 	}
-	s.ctx.Emit("eval.experiment.completed", map[string]any{
-		"experiment_id": experiment.ID, "suite_id": experiment.SuiteID, "summary": experiment.Summary,
-	})
+	if err := s.db.fillSummaries([]*Experiment{experiment}); err != nil {
+		return
+	}
+	sum := experiment.Summary
+	s.ctx.Emit("eval.experiment.completed", map[string]any{"experiment_id": id, "suite_id": experiment.SuiteID, "summary": sum})
+	if experiment.TriggerType == "schedule" && sum.Cancelled == 0 && sum.Passed+sum.Failed > 0 {
+		var threshold float64
+		if err := s.db.db.QueryRow("SELECT required_pass_rate FROM eval_suites WHERE id=?", experiment.SuiteID).Scan(&threshold); err == nil && sum.PassRate < threshold {
+			s.ctx.Emit("eval.regression.detected", map[string]any{"suite_id": experiment.SuiteID, "experiment_id": id, "pass_rate": sum.PassRate, "required_pass_rate": threshold})
+		}
+	}
 }
 
 func environmentTaskMessage(task string, fixtures []EnvironmentWebFixture) string {
@@ -733,7 +729,6 @@ func (s *service) finishInvalidSimulation(run *Run, issues []string) error {
 		"run_id": run.ID, "experiment_id": run.ExperimentID, "stage": run.Stage,
 		"error": run.Error, "issues": issues,
 	})
-	s.emitExperimentCompleted(run.ExperimentID)
 	return nil
 }
 

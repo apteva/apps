@@ -261,7 +261,8 @@ func TestSearchUsesComputerDOMParser(t *testing.T) {
 		t.Fatalf("engine=%v, want google", out["engine"])
 	}
 	calls := plat.callLog()
-	want := []string{"computer.browser_open", "computer.browser_extract", "computer.browser_extract", "computer.browser_close"}
+	// The live read finds nothing on this page, so search falls back to the HTML copy.
+	want := []string{"computer.browser_open", "computer.browser_extract", "computer.computer_use", "computer.browser_extract", "computer.browser_close"}
 	if !sameOrderedPrefix(calls, want) {
 		t.Fatalf("calls=%v want prefix %v", calls, want)
 	}
@@ -1323,6 +1324,12 @@ type fakePlatform struct {
 	openBackendOverride    string
 	proxyModeOverride      string
 	proxyCountryOverride   string
+	// liveAnchors are the organic result anchors read_element returns for a
+	// Google results page; liveFound overrides the reported match count.
+	liveAnchors []map[string]any
+	liveFound   int
+	// gotoTargets maps an opaque Google link to where the browser lands.
+	gotoTargets map[string]string
 }
 
 func newFakePlatform() *fakePlatform {
@@ -1553,6 +1560,26 @@ func (p *fakePlatform) respond(app, tool string, in map[string]any) map[string]a
 	case "computer.computer_use":
 		if in["action"] == "navigate" {
 			p.openURL = stringFromAny(in["url"])
+			if target, ok := p.gotoTargets[p.openURL]; ok {
+				p.openURL = target
+			}
+		}
+		if in["action"] == "read_element" {
+			out := map[string]any{"current_url": p.openURL, "count": 0}
+			selector := stringFromAny(in["selector"])
+			if strings.HasPrefix(selector, googleOrganicAnchorSelector) && strings.Contains(p.openURL, "google.com/search") {
+				elements := p.liveAnchors
+				if strings.HasSuffix(selector, " h3") {
+					elements = nil
+					for _, anchor := range p.liveAnchors {
+						elements = append(elements, map[string]any{"tag": "h3", "text": strings.SplitN(stringFromAny(anchor["text"]), "\n", 2)[0]})
+					}
+				}
+				out["count"] = maxInt(len(elements), p.liveFound)
+				out["elements"] = elements
+				out["elements_truncated"] = p.liveFound > len(elements)
+			}
+			return out
 		}
 		if in["action"] == "scroll" {
 			amount := intFromAny(in["amount"])

@@ -140,7 +140,7 @@ func TestPersistedCancellationRecoversAfterRunnerRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	platform := &cancellationPlatformStub{stopped: make(chan struct{}), stopCalls: make(chan string, 2)}
-	svc := &service{db: db, ctx: sdk.NewAppCtxForTest(nil, db.db, nil, platform, nil)}
+	svc := newService(sdk.NewAppCtxForTest(nil, db.db, nil, platform, nil), db)
 	if err := svc.recoverCancellations(); err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +173,8 @@ func TestFailedCleanupPreventsRetryAndRetainsOriginalEvidence(t *testing.T) {
 	run.EnvironmentRunID = "env"
 	p := &failedCleanupPlatform{cancellationPlatformStub: &cancellationPlatformStub{}}
 	control := &evalRunControl{environment: "env"}
-	svc := &service{db: db, ctx: sdk.NewAppCtxForTest(nil, db.db, nil, p, nil), controls: map[string]*evalRunControl{run.ID: control}}
+	svc := newService(sdk.NewAppCtxForTest(nil, db.db, nil, p, nil), db)
+	svc.controls = map[string]*evalRunControl{run.ID: control}
 	if err := svc.prepareRetry(run, []string{"original provider timeout"}); err == nil || !strings.Contains(err.Error(), "cleanup incomplete") {
 		t.Fatalf("cleanup failure allowed retry: %v", err)
 	}
@@ -193,7 +194,7 @@ func TestCancelUnownedRunnerPreservesTerminalAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	platform := &cancellationPlatformStub{stopped: make(chan struct{}), stopCalls: make(chan string, 2)}
-	svc := &service{db: db, ctx: sdk.NewAppCtxForTest(nil, db.db, nil, platform, nil)}
+	svc := newService(sdk.NewAppCtxForTest(nil, db.db, nil, platform, nil), db)
 	if err := svc.cancelExperiment(run.ExperimentID); err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +206,7 @@ func TestCancelUnownedRunnerPreservesTerminalAttempt(t *testing.T) {
 
 func TestDirectEnvironmentCancellationCannotBecomeSimulationRetry(t *testing.T) {
 	db, run := cancellationRun(t)
-	svc := &service{db: db}
+	svc := newService(nil, db)
 	call := &EnvironmentVoiceCall{Status: "cancelled", CancellationReason: "environment_stopped"}
 	if err := svc.acceptVoiceCancellation(run, call); !errors.Is(err, errRunCancelled) {
 		t.Fatalf("environment cancellation ignored: %v", err)

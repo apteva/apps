@@ -252,9 +252,11 @@ through Catalog/Orders rather than becoming part of worker compensation.
 
 ## Media and accepted uploads
 
-Use Gigs 0.7.0 and Media 0.17.2 or newer for automatic indexing of newly accepted audio, video and
-image uploads. Gigs queues the approved revision when Media is connected.
-Media verifies the project, Storage file and checksum before indexing it.
+Gigs 0.7.1 uses the existing `media_get`, `media_get_transcript` and
+`media_reindex` tools available in Media 0.17.1. Bind both apps to the same
+Storage installation. Gigs queues only newly approved audio, video and image
+uploads and checks the Storage file against any existing Media record.
+Pending deliveries from Gigs 0.7.0 continue through the same queue.
 The existing hidden folder stays hidden from general discovery. Gigs does
 not queue drafts, rejected revisions or historical approvals. Files remain
 in Storage and review can finish even when Media is unavailable.

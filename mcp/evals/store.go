@@ -32,13 +32,26 @@ func (s store) listSuites() ([]Suite, error) {
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
+	byID := make(map[string]*Suite, len(out))
 	for i := range out {
-		out[i].Cases, err = s.listCases(out[i].ID)
+		out[i].Cases = []Case{}
+		byID[out[i].ID] = &out[i]
+	}
+	cases, err := s.db.Query(caseSelect + " ORDER BY suite_id,created_at")
+	if err != nil {
+		return nil, err
+	}
+	defer cases.Close()
+	for cases.Next() {
+		c, err := scanCase(cases)
 		if err != nil {
 			return nil, err
 		}
+		if suite := byID[c.SuiteID]; suite != nil {
+			suite.Cases = append(suite.Cases, *c)
+		}
 	}
-	return out, nil
+	return out, cases.Err()
 }
 
 func (s store) getSuite(id string) (*Suite, error) {
@@ -59,10 +72,8 @@ func (s store) saveSuite(suite *Suite) error {
 	if suite.Revision <= 0 {
 		suite.Revision = 1
 	}
-	if suite.RequiredPassRate <= 0 {
-		suite.RequiredPassRate = 1
-	}
-	_, err := s.db.Exec(`INSERT INTO eval_suites(id,name,description,environment_id,judge_model,continuous_targets_json,schedule_minutes,required_pass_rate,enabled,revision,next_run_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,environment_id=excluded.environment_id,judge_model=excluded.judge_model,continuous_targets_json=excluded.continuous_targets_json,schedule_minutes=excluded.schedule_minutes,required_pass_rate=excluded.required_pass_rate,enabled=excluded.enabled,revision=eval_suites.revision+1,next_run_at=excluded.next_run_at,updated_at=excluded.updated_at`, suite.ID, suite.Name, suite.Description, suite.EnvironmentID, suite.JudgeModel, encodeJSON(suite.ContinuousTargets), suite.ScheduleMinutes, suite.RequiredPassRate, boolInt(suite.Enabled), suite.Revision, nullableTime(suite.NextRunAt), formatTime(suite.CreatedAt), formatTime(suite.UpdatedAt))
+
+	_, err := s.db.Exec(`INSERT INTO eval_suites(id,name,description,environment_id,judge_model,continuous_targets_json,schedule_minutes,required_pass_rate,enabled,revision,next_run_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,environment_id=excluded.environment_id,judge_model=excluded.judge_model,continuous_targets_json=excluded.continuous_targets_json,schedule_minutes=excluded.schedule_minutes,required_pass_rate=excluded.required_pass_rate,enabled=excluded.enabled,revision=eval_suites.revision+1,next_run_at=CASE WHEN eval_suites.schedule_minutes=excluded.schedule_minutes THEN eval_suites.next_run_at ELSE NULL END,updated_at=excluded.updated_at`, suite.ID, suite.Name, suite.Description, suite.EnvironmentID, suite.JudgeModel, encodeJSON(suite.ContinuousTargets), suite.ScheduleMinutes, suite.RequiredPassRate, boolInt(suite.Enabled), suite.Revision, nullableTime(suite.NextRunAt), formatTime(suite.CreatedAt), formatTime(suite.UpdatedAt))
 	return err
 }
 
@@ -102,8 +113,10 @@ func scanSuite(row interface{ Scan(...any) error }) (*Suite, error) {
 	return &suite, nil
 }
 
+const caseSelect = `SELECT id,suite_id,name,prompt,mode,voice_json,goals_json,assertions_json,environment_id,environment_json,rating_profile,weight,timeout_seconds,max_turns,enabled,revision,created_at,updated_at FROM eval_cases`
+
 func (s store) listCases(suiteID string) ([]Case, error) {
-	rows, err := s.db.Query(`SELECT id,suite_id,name,prompt,mode,voice_json,goals_json,assertions_json,environment_id,environment_json,rating_profile,weight,timeout_seconds,max_turns,enabled,revision,created_at,updated_at FROM eval_cases WHERE suite_id=? ORDER BY created_at`, suiteID)
+	rows, err := s.db.Query(caseSelect+` WHERE suite_id=? ORDER BY created_at`, suiteID)
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +133,7 @@ func (s store) listCases(suiteID string) ([]Case, error) {
 }
 
 func (s store) getCase(id string) (*Case, error) {
-	return scanCase(s.db.QueryRow(`SELECT id,suite_id,name,prompt,mode,voice_json,goals_json,assertions_json,environment_id,environment_json,rating_profile,weight,timeout_seconds,max_turns,enabled,revision,created_at,updated_at FROM eval_cases WHERE id=?`, id))
+	return scanCase(s.db.QueryRow(caseSelect+` WHERE id=?`, id))
 }
 
 func (s store) saveCase(item *Case) error {
@@ -134,6 +147,9 @@ func (s store) saveCase(item *Case) error {
 	}
 	if item.Weight <= 0 {
 		item.Weight = 1
+	}
+	if item.Mode == "voice" && item.TimeoutSeconds <= 0 {
+		item.TimeoutSeconds = 300
 	}
 	if item.TimeoutSeconds <= 0 {
 		item.TimeoutSeconds = 600
@@ -182,6 +198,12 @@ func scanCase(row interface{ Scan(...any) error }) (*Case, error) {
 	if err := json.Unmarshal([]byte(assertions), &item.Assertions); err != nil {
 		return nil, err
 	}
+	if item.Goals == nil {
+		item.Goals = []Goal{}
+	}
+	if item.Assertions == nil {
+		item.Assertions = []Assertion{}
+	}
 	if err := json.Unmarshal([]byte(environment), &item.Environment); err != nil {
 		return nil, err
 	}
@@ -224,46 +246,25 @@ func (s store) createExperiment(exp *Experiment, cases []Case) error {
 }
 
 func (s store) listExperiments(limit int) ([]Experiment, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 100
-	}
-	rows, err := s.db.Query(`SELECT id,suite_id,suite_revision,name,trigger_type,status,targets_json,repetitions,judge_model,baseline_target,created_at,started_at,finished_at,error FROM eval_experiments ORDER BY created_at DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []Experiment{}
-	for rows.Next() {
-		exp, err := scanExperiment(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *exp)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	for i := range out {
-		runs, err := s.listRuns(out[i].ID)
-		if err != nil {
-			return nil, err
-		}
-		out[i].Summary = summarize(runs, out[i].Targets)
-	}
-	return out, nil
+	return s.history(historyQuery{limit: limit})
 }
 
 func (s store) getExperiment(id string) (*Experiment, error) {
-	exp, err := scanExperiment(s.db.QueryRow(`SELECT id,suite_id,suite_revision,name,trigger_type,status,targets_json,repetitions,judge_model,baseline_target,created_at,started_at,finished_at,error FROM eval_experiments WHERE id=?`, id))
+	return s.experimentDetail(id, false)
+}
+
+func (s store) experimentDetail(id string, compact bool) (*Experiment, error) {
+	exp, err := scanExperiment(s.db.QueryRow(experimentSelect+" WHERE id=?", id))
 	if err != nil || exp == nil {
 		return exp, err
 	}
-	exp.Runs, err = s.listRuns(id)
+	exp.Runs, err = s.readRuns(id, compact)
 	if err == nil {
-		exp.Summary = summarize(exp.Runs, exp.Targets)
+		if compact {
+			err = s.fillSummaries([]*Experiment{exp})
+		} else {
+			exp.Summary = summarize(exp.Runs, exp.Targets)
+		}
 	}
 	return exp, err
 }
@@ -294,8 +295,14 @@ func scanExperiment(row interface{ Scan(...any) error }) (*Experiment, error) {
 	return &exp, nil
 }
 
-func (s store) listRuns(experimentID string) ([]Run, error) {
-	rows, err := s.db.Query(runSelect+` WHERE experiment_id=? ORDER BY created_at,target_index,repetition`, experimentID)
+func (s store) readRuns(experimentID string, compact bool) ([]Run, error) {
+	query := runSelect
+	if compact {
+		// The panel loads traces, attempts and suggestions only when an inspector opens.
+		query = `SELECT id,experiment_id,case_id,case_revision,target_index,repetition,simulation_attempt,status,stage,
+ json_object('name',json_extract(case_snapshot_json,'$.name'),'goals',json_extract(case_snapshot_json,'$.goals')),target_snapshot_json,environment_run_id,NULL,NULL,NULL,'[]',judge_json,outcome,correctness_score,judge_score,quality_score,overall_score,started_at,finished_at,error,created_at,cancel_requested_at FROM eval_runs`
+	}
+	rows, err := s.db.Query(query+` WHERE experiment_id=? ORDER BY created_at,target_index,repetition`, experimentID)
 	if err != nil {
 		return nil, err
 	}
@@ -313,6 +320,9 @@ func (s store) listRuns(experimentID string) ([]Run, error) {
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
+	}
+	if compact {
+		return out, nil
 	}
 	for i := range out {
 		out[i].Attempts, err = s.listAttempts(out[i].ID)
@@ -462,8 +472,10 @@ func (s store) updateRunProgress(id, stage, environmentRunID string) error {
 
 func (s store) finishRun(run *Run) error {
 	var executionJSON, collaboratorsJSON, voiceCallJSON, judgeJSON any
+	var metrics sdk.RuntimeAgentMetrics
 	if run.Execution != nil {
 		executionJSON = encodeJSON(run.Execution)
+		metrics = run.Execution.Metrics
 	}
 	if len(run.Collaborators) > 0 {
 		collaboratorsJSON = encodeJSON(run.Collaborators)
@@ -474,7 +486,7 @@ func (s store) finishRun(run *Run) error {
 	if run.VoiceCall != nil {
 		voiceCallJSON = encodeJSON(run.VoiceCall)
 	}
-	result, err := s.db.Exec(`UPDATE eval_runs SET status=?,stage=?,environment_run_id=?,execution_json=?,collaborator_executions_json=?,voice_call_json=?,assertions_json=?,judge_json=?,outcome=?,correctness_score=?,judge_score=?,quality_score=?,overall_score=?,finished_at=?,error=? WHERE id=? AND status!='cancelled' AND cancel_requested_at IS NULL`, run.Status, run.Stage, run.EnvironmentRunID, executionJSON, collaboratorsJSON, voiceCallJSON, encodeJSON(run.Assertions), judgeJSON, run.Outcome, nullableFloat(run.CorrectnessScore), nullableFloat(run.JudgeScore), nullableFloat(run.QualityScore), nullableFloat(run.OverallScore), nullableTime(run.FinishedAt), run.Error, run.ID)
+	result, err := s.db.Exec(`UPDATE eval_runs SET status=?,stage=?,environment_run_id=?,execution_json=?,cost_usd=?,tokens=?,collaborator_executions_json=?,voice_call_json=?,assertions_json=?,judge_json=?,outcome=?,correctness_score=?,judge_score=?,quality_score=?,overall_score=?,finished_at=?,error=? WHERE id=? AND status!='cancelled' AND cancel_requested_at IS NULL`, run.Status, run.Stage, run.EnvironmentRunID, executionJSON, metrics.CostUSD, metrics.TokensIn+metrics.TokensOut, collaboratorsJSON, voiceCallJSON, encodeJSON(run.Assertions), judgeJSON, run.Outcome, nullableFloat(run.CorrectnessScore), nullableFloat(run.JudgeScore), nullableFloat(run.QualityScore), nullableFloat(run.OverallScore), nullableTime(run.FinishedAt), run.Error, run.ID)
 	if err != nil {
 		return err
 	}
@@ -511,7 +523,7 @@ func (s store) retryInvalidSimulation(run *Run) (bool, error) {
 			stage='retrying_simulation',
 			simulation_attempt=simulation_attempt+1,
 			environment_run_id='',
-			execution_json=NULL,
+			execution_json=NULL,cost_usd=0,tokens=0,
 			collaborator_executions_json=NULL,
 			voice_call_json=NULL,
 			assertions_json='[]',
@@ -539,16 +551,9 @@ func (s store) retryInvalidSimulation(run *Run) (bool, error) {
 }
 
 func (s store) rollupExperiment(id string) error {
-	var queued, running, complete int
-	if err := s.db.QueryRow(`SELECT SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),SUM(CASE WHEN status='running' THEN 1 ELSE 0 END),SUM(CASE WHEN status IN ('pass','fail','error','cancelled') THEN 1 ELSE 0 END) FROM eval_runs WHERE experiment_id=?`, id).Scan(&queued, &running, &complete); err != nil {
-		return err
-	}
-	status := "running"
-	var finished any
-	if queued == 0 && running == 0 {
-		status, finished = "completed", formatTime(time.Now().UTC())
-	}
-	_, err := s.db.Exec(`UPDATE eval_experiments SET status=?,finished_at=COALESCE(?,finished_at) WHERE id=?`, status, finished, id)
+	// A single statement avoids overwriting a concurrent retry with a stale rollup.
+	_, err := s.db.Exec(`UPDATE eval_experiments SET status=CASE WHEN EXISTS(SELECT 1 FROM eval_runs WHERE experiment_id=? AND status IN ('queued','running')) THEN 'running' ELSE 'completed' END,
+ finished_at=CASE WHEN EXISTS(SELECT 1 FROM eval_runs WHERE experiment_id=? AND status IN ('queued','running')) THEN NULL ELSE COALESCE(finished_at,?) END WHERE id=?`, id, id, formatTime(time.Now().UTC()), id)
 	return err
 }
 
@@ -559,7 +564,7 @@ func (s store) cancelExperiment(id string) error {
 	}
 	defer tx.Rollback()
 	now := formatTime(time.Now().UTC())
-	if _, err = tx.Exec(`UPDATE eval_experiments SET cancel_requested_at=COALESCE(cancel_requested_at,?) WHERE id=?`, now, id); err != nil {
+	if _, err = tx.Exec(`UPDATE eval_experiments SET cancel_requested_at=COALESCE(cancel_requested_at,?) WHERE id=? AND status IN ('queued','running')`, now, id); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`UPDATE eval_runs SET cancel_requested_at=COALESCE(cancel_requested_at,?),status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,outcome=CASE WHEN status='queued' THEN 'cancelled' ELSE outcome END,stage=CASE WHEN status='queued' THEN 'cancelled' ELSE 'cancelling' END,finished_at=CASE WHEN status='queued' THEN COALESCE(finished_at,?) ELSE finished_at END WHERE experiment_id=? AND status IN ('queued','running')`, now, now, id); err != nil {
@@ -584,11 +589,20 @@ func (s store) retryRun(source *Run) (*Run, error) {
 	if cancelled.Valid {
 		return nil, errRunCancelled
 	}
+	if source.Status != "error" && source.Status != "pass" && source.Status != "fail" {
+		return nil, errors.New("only finished runs may be retried")
+	}
 	run := *source
 	run.ID = "run_" + token(12)
 	run.Status = "queued"
 	run.Stage = ""
-	run.Repetition++
+	if err := tx.QueryRow(`SELECT MAX(repetition)+1 FROM eval_runs WHERE experiment_id=? AND case_id=? AND target_index=?`, source.ExperimentID, source.CaseID, source.TargetIndex).Scan(&run.Repetition); err != nil {
+		return nil, err
+	}
+	run.SimulationAttempt = 0
+	run.VoiceCall = nil
+	run.Attempts = nil
+	run.Suggestions = nil
 	run.EnvironmentRunID, run.Execution, run.Judge, run.Error = "", nil, nil, ""
 	run.Collaborators = nil
 	run.Outcome = ""
@@ -675,71 +689,14 @@ func (s store) dueSuites(now time.Time) ([]Suite, error) {
 	return out, rows.Err()
 }
 
-func (s store) scheduleNext(suite Suite, now time.Time) error {
+func (s store) reserveSchedule(suite Suite, now time.Time) (bool, error) {
 	next := now.Add(time.Duration(suite.ScheduleMinutes) * time.Minute)
-	_, err := s.db.Exec(`UPDATE eval_suites SET next_run_at=? WHERE id=?`, formatTime(next), suite.ID)
-	return err
-}
-
-func summarize(runs []Run, targets []Target) *Summary {
-	summary := &Summary{Total: len(runs), Targets: make([]TargetSummary, len(targets))}
-	for i := range targets {
-		summary.Targets[i] = TargetSummary{TargetIndex: i, Target: targets[i]}
+	result, err := s.db.Exec(`UPDATE eval_suites SET next_run_at=? WHERE id=? AND revision=? AND enabled=1 AND schedule_minutes>0 AND (next_run_at IS NULL OR next_run_at<=?)`, formatTime(next), suite.ID, suite.Revision, formatTime(now))
+	if err != nil {
+		return false, err
 	}
-	var scoreTotal float64
-	var scored int
-	for _, run := range runs {
-		switch run.Status {
-		case "queued":
-			summary.Queued++
-		case "running":
-			summary.Running++
-		case "pass":
-			summary.Passed++
-		case "fail":
-			summary.Failed++
-		case "error":
-			summary.Errors++
-		}
-		if run.OverallScore != nil {
-			scoreTotal += *run.OverallScore
-			scored++
-		}
-		if run.TargetIndex < 0 || run.TargetIndex >= len(summary.Targets) {
-			continue
-		}
-		target := &summary.Targets[run.TargetIndex]
-		if run.Status == "pass" || run.Status == "fail" || run.Status == "error" {
-			target.Runs++
-		}
-		if run.Status == "pass" {
-			target.Passed++
-		}
-		if run.OverallScore != nil {
-			target.AverageScore += *run.OverallScore
-		}
-		if run.Execution != nil {
-			target.AverageCost += run.Execution.Metrics.CostUSD
-			target.AverageTokens += float64(run.Execution.Metrics.TokensIn + run.Execution.Metrics.TokensOut)
-		}
-	}
-	completed := summary.Passed + summary.Failed + summary.Errors
-	if completed > 0 {
-		summary.PassRate = float64(summary.Passed) / float64(completed)
-	}
-	if scored > 0 {
-		summary.AverageScore = scoreTotal / float64(scored)
-	}
-	for i := range summary.Targets {
-		target := &summary.Targets[i]
-		if target.Runs > 0 {
-			target.PassRate = float64(target.Passed) / float64(target.Runs)
-			target.AverageScore /= float64(target.Runs)
-			target.AverageCost /= float64(target.Runs)
-			target.AverageTokens /= float64(target.Runs)
-		}
-	}
-	return summary
+	n, err := result.RowsAffected()
+	return n == 1, err
 }
 
 func boolInt(value bool) int {

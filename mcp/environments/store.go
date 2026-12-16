@@ -88,7 +88,13 @@ func (s store) getDefinition(id string) (*Definition, error) {
 	return &d, nil
 }
 
+var errDefinitionExists = errors.New("environment already exists")
+
 func (s store) saveDefinition(d *Definition) error {
+	return s.writeDefinition(d, false)
+}
+
+func (s store) writeDefinition(d *Definition, update bool) error {
 	raw, err := rawSpec(d.Spec)
 	if err != nil {
 		return err
@@ -107,8 +113,28 @@ func (s store) saveDefinition(d *Definition) error {
 	if d.DesiredState == "" {
 		d.DesiredState = "stopped"
 	}
-	_, err = s.db.Exec(`INSERT INTO environment_definitions(id,name,description,desired_state,spec_version,spec_json,spec_digest,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,description=excluded.description,desired_state=excluded.desired_state,spec_version=excluded.spec_version,spec_json=excluded.spec_json,spec_digest=excluded.spec_digest,updated_at=excluded.updated_at,reconcile_status='healthy',reconcile_failures=0,reconcile_error='',reconcile_next_at=NULL,degraded_at=NULL`, d.ID, d.Name, d.Description, d.DesiredState, d.SpecVersion, raw, d.SpecDigest, d.CreatedAt.Format(time.RFC3339Nano), d.UpdatedAt.Format(time.RFC3339Nano))
-	return err
+	var result sql.Result
+	if update {
+		result, err = s.db.Exec(`UPDATE environment_definitions SET name=?,description=?,desired_state=?,spec_version=?,spec_json=?,spec_digest=?,updated_at=?,reconcile_status='healthy',reconcile_failures=0,reconcile_error='',reconcile_next_at=NULL,degraded_at=NULL WHERE id=?`,
+			d.Name, d.Description, d.DesiredState, d.SpecVersion, raw, d.SpecDigest, now.Format(time.RFC3339Nano), d.ID)
+	} else {
+		result, err = s.db.Exec(`INSERT INTO environment_definitions(id,name,description,desired_state,spec_version,spec_json,spec_digest,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
+			d.ID, d.Name, d.Description, d.DesiredState, d.SpecVersion, raw, d.SpecDigest, d.CreatedAt.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+	}
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		if update {
+			return errors.New("environment not found")
+		}
+		return errDefinitionExists
+	}
+	return nil
 }
 
 // backfillSpecDigests fills spec_digest for definitions written before 0.11.0,
@@ -168,7 +194,7 @@ func (s store) setReconcileFailure(id string, failures int, message, status stri
 	if degradedAt != nil {
 		degraded = degradedAt.UTC().Format(time.RFC3339Nano)
 	}
-	_, err := s.db.Exec(`UPDATE environment_definitions SET reconcile_status=?,reconcile_failures=?,reconcile_error=?,reconcile_next_at=?,degraded_at=? WHERE id=?`, status, failures, message, next, degraded, id)
+	_, err := s.db.Exec(`UPDATE environment_definitions SET reconcile_status=?,reconcile_failures=?,reconcile_error=?,reconcile_next_at=?,degraded_at=?,updated_at=? WHERE id=?`, status, failures, message, next, degraded, time.Now().UTC().Format(time.RFC3339Nano), id)
 	return err
 }
 
@@ -462,6 +488,10 @@ func (s store) listProtocolEvents(runID, fixtureID, callID string) ([]ProtocolFi
 		args = append(args, callID)
 	}
 	query += ` ORDER BY id`
+	return s.queryProtocolEvents(query, args...)
+}
+
+func (s store) queryProtocolEvents(query string, args ...any) ([]ProtocolFixtureEvent, error) {
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err

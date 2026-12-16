@@ -92,3 +92,18 @@ test('recurring real jitter keeps the learned cushion',()=>{
  expect(r.reserve_samples.filter((s:any)=>s.at_ms>20000).every((s:any)=>s.target_ms>=140)).toBe(true);
  expect(r.late_underruns).toBe(0);expect(r.dropped_ms).toBe(0);
 },30000);
+
+test("pickup waits for clock recovery and fresh playback passes the ordinary age limit",()=>{
+ const w=worker();
+ w.command({type:"clock.reset",paused:false});
+ w.setNow(13000);
+ w.command({type:"pickup.open"});
+ const ready=()=>w.messages.filter(m=>m.type==="pickup.ready");
+ expect(ready()).toHaveLength(0);
+ w.reply(13000,3000);
+ expect(ready()).toHaveLength(1);
+ w.frame(0);
+ expect(w.sent()).toBe(0);
+ w.frame(3000,2);
+ expect(w.sent()).toBe(1);
+});

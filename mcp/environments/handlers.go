@@ -41,6 +41,10 @@ func (a *App) handleEnvironments(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		saved, err := a.svc.saveDefinition(&d)
+		if errors.Is(err, errDefinitionExists) {
+			httpError(w, http.StatusConflict, err)
+			return
+		}
 		if err != nil {
 			httpError(w, 400, err)
 			return
@@ -189,9 +193,20 @@ func (a *App) handleRun(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	a.svc.decorateRun(run)
+	if len(parts) == 1 || (len(parts) == 2 && (parts[1] == "fixtures" || parts[1] == "protocol-fixtures" || (parts[1] == "inspect" && r.URL.Query().Get("view") == ""))) {
+		a.svc.decorateRun(run)
+	}
 	if len(parts) >= 2 && parts[1] == "voice-calls" {
 		if len(parts) == 2 && r.Method == http.MethodGet {
+			if r.URL.Query().Get("view") == "summary" {
+				page, err := a.svc.db.voiceSummaryPage(run.ID, r.URL.Query().Get("before"))
+				if err != nil {
+					httpError(w, 500, err)
+					return
+				}
+				writeJSON(w, 200, page)
+				return
+			}
 			calls, err := a.svc.db.listVoiceCalls(run.ID)
 			if err != nil {
 				httpError(w, http.StatusInternalServerError, err)
@@ -274,6 +289,20 @@ func (a *App) handleRun(w http.ResponseWriter, r *http.Request) {
 				http.NotFound(w, r)
 				return
 			}
+			if r.URL.Query().Has("after") {
+				after, err := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+				if err != nil || after < 0 {
+					httpError(w, 400, errors.New("invalid event cursor"))
+					return
+				}
+				events, err := a.svc.db.protocolWindow(run.ID, parts[2], after)
+				if err != nil {
+					httpError(w, 500, err)
+					return
+				}
+				writeJSON(w, 200, map[string]any{"events": events})
+				return
+			}
 			events, err := a.svc.db.listProtocolEvents(run.ID, parts[2], "")
 			if err != nil {
 				httpError(w, http.StatusInternalServerError, err)
@@ -290,19 +319,31 @@ func (a *App) handleRun(w http.ResponseWriter, r *http.Request) {
 			httpError(w, http.StatusMethodNotAllowed, errors.New("GET only"))
 			return
 		}
-		out, err := a.svc.inspectStoredRun(run)
-		if err != nil {
-			httpError(w, http.StatusInternalServerError, err)
+		view := r.URL.Query().Get("view")
+		var out map[string]any
+		switch view {
+		case "":
+			out, err = a.svc.inspectStoredRun(run)
+			if err != nil {
+				httpError(w, 500, err)
+				return
+			}
+		case "overview", "network", "activity":
+			out = a.svc.inspectLive(run)
+		default:
+			httpError(w, 400, errors.New("invalid inspection view"))
 			return
 		}
 		if out["runtime_state"] == "available" {
-			edge, edgeErr := a.svc.runtime().ListRuntimeEdgeCalls(run.RuntimeID)
-			if edgeErr != nil {
-				out["edge_error"] = edgeErr.Error()
-			} else {
-				out["edge_calls"] = edge
+			if view == "" || view == "network" {
+				edge, edgeErr := a.svc.runtime().ListRuntimeEdgeCalls(run.RuntimeID)
+				if edgeErr != nil {
+					out["edge_error"] = edgeErr.Error()
+				} else {
+					out["edge_calls"] = edge
+				}
 			}
-			if agent := strings.TrimSpace(r.URL.Query().Get("agent")); agent != "" {
+			if agent := strings.TrimSpace(r.URL.Query().Get("agent")); agent != "" && (view == "" || view == "activity") {
 				events, telemetryErr := a.svc.runtime().ListRuntimeAgentTelemetry(run.RuntimeID, agent, time.Time{}, 500)
 				if telemetryErr != nil {
 					out["telemetry_error"] = telemetryErr.Error()

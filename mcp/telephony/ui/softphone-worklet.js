@@ -650,3 +650,102 @@ class SoftphonePlaybackProcessor extends AudioWorkletProcessor {
 
 registerProcessor("softphone-capture", SoftphoneCaptureProcessor);
 registerProcessor("softphone-playback", SoftphonePlaybackProcessor);
+
+// Instantiated only at pickup, upstream of normal capture. Both transports
+// keep the live render clock, limiter and mute gates. Never burst into RTP.
+class PickupSpeechProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.queue = new Float32Array(3 * sampleRate);
+    this.head = this.size = this.kept = this.prefix = this.sent = this.dropped = this.elapsed = 0;
+    this.quiet = this.trailing = 0;
+    this.guard = Math.round(sampleRate * .015);
+    // About -52 dBFS peak before gain. Leave quiet consonants around
+    // pauses intact while allowing a low microphone noise floor.
+    this.floor = .0025;
+    this.open = this.done = false;
+    this.port.onmessage = ({data}) => {
+      if (this.done) return;
+      if (data === "discard") {
+        this.dropped += this.open ? this.prefix : this.size;
+        this.finish();
+      } else if (data === "open" && !this.open) {
+        this.open = true;
+        this.prefix = this.size;
+        this.trim(true);
+        if (!this.size) this.finish();
+        else this.report(false);
+      }
+    };
+  }
+  report(final) {
+    const ms = n => Math.round(n * 1000 / sampleRate);
+    this.port.postMessage({final, kept_ms:ms(this.kept), sent_ms:ms(this.sent),
+      discarded_ms:ms(this.dropped), catch_up_ms:ms(this.elapsed)});
+  }
+  finish() {
+    this.done = true;
+    this.queue.fill(0);
+    this.queue = null;
+    this.size = 0;
+    this.report(true);
+  }
+  // Remove near-silent runs, preserving margins around speech.
+  trim(initial) {
+    if (!initial && this.quiet < this.guard) return;
+    const q = this.queue;
+    let n = 0;
+    while (n < this.size && Math.abs(q[(this.head + n) % q.length]) < this.floor) n++;
+    if (n < this.size) n = Math.max(0, n - this.guard);
+    this.head = (this.head + n) % q.length;
+    this.size -= n;
+    this.dropped += Math.min(this.prefix, n);
+    this.prefix = Math.max(0, this.prefix - n);
+  }
+  process(inputs, outputs) {
+    const input = inputs[0]?.[0], out = outputs[0][0];
+    if (this.done) {
+      if (input) out.set(input);
+      return true;
+    }
+    const q = this.queue;
+    if (!this.open) {
+      out.fill(0);
+      if (input) {
+        for (let i = 0; i < input.length; i++) {
+          // Reserve capacity for words during longer setups. Preserve at
+          // least 60 ms between phrases and the edges of each pause.
+          this.trailing = Math.abs(input[i]) < this.floor ? this.trailing + 1 : 0;
+          if (this.size < q.length && this.trailing <= 4 * this.guard) q[this.size++] = input[i];
+          else this.dropped++;
+        }
+        this.kept = this.size;
+      }
+    } else {
+      this.trim(false);
+      if (!this.size) {
+        this.finish();
+        if (input) out.set(input);
+        return true;
+      }
+      for (let i = 0; i < out.length; i++) {
+        const sample = out[i] = q[this.head];
+        this.quiet = Math.abs(sample) < this.floor ? this.quiet + 1 : 0;
+        q[(this.head + this.size) % q.length] = input?.[i] ?? 0;
+        this.head = (this.head + 1) % q.length;
+      }
+      const sent = Math.min(out.length, this.prefix);
+      this.sent += sent;
+      this.prefix -= sent;
+      this.elapsed += out.length;
+    }
+    this.nextReport = (this.nextReport || 0) - out.length;
+    if (this.nextReport <= 0) {
+      this.nextReport = sampleRate / 10;
+      this.report(false);
+    }
+    return true;
+  }
+}
+
+registerProcessor("softphone-pickup", PickupSpeechProcessor);

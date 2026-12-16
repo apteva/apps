@@ -2,10 +2,10 @@ schema: apteva-app/v1
 
 name: gigs
 display_name: Gigs
-version: 0.7.0
+version: 0.7.1
 description: |
   Optional Media previews and timestamped transcripts for the instruction
-  library and approved work. Media 0.17.2 or newer can index accepted uploads.
+  library and approved work. Gigs uses Media’s standard API to index accepted uploads.
   Generic work marketplace and execution engine. Define standard offers,
   service packages, worker pay grades and effective rate cards; negotiate
   jobs into contracts and milestones; then dispatch immutable gigs to CRM
@@ -327,7 +327,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: gigs/v0.7.0
+    ref: gigs/v0.7.1
     entry: mcp/gigs
   port: 8080
   health_check: /health

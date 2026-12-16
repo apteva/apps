@@ -16,11 +16,16 @@ import (
 )
 
 type service struct {
-	ctx       *sdk.AppCtx
-	db        store
-	runnerMu  sync.Mutex
-	controlMu sync.Mutex
-	controls  map[string]*evalRunControl
+	ctx *sdk.AppCtx
+	db  store
+	*workerState
+}
+
+type workerState struct {
+	runnerMu    sync.Mutex
+	schedulerMu sync.Mutex
+	controlMu   sync.Mutex
+	controls    map[string]*evalRunControl
 }
 
 func (s *service) saveSuite(item *Suite, creating bool) (*Suite, error) {
@@ -93,6 +98,9 @@ func (s *service) saveCase(item *Case, creating bool) (*Case, error) {
 		if item.Voice.CallerGoal == "" {
 			item.Voice.CallerGoal = item.Prompt
 		}
+		if item.TimeoutSeconds == 0 {
+			item.TimeoutSeconds = 300
+		}
 		if item.TimeoutSeconds > 300 {
 			return nil, errors.New("voice timeout_seconds must be at most 300")
 		}
@@ -144,6 +152,9 @@ func (s *service) saveCase(item *Case, creating bool) (*Case, error) {
 	}
 	if creating {
 		item.Enabled = true
+	}
+	if item.Assertions == nil {
+		item.Assertions = []Assertion{}
 	}
 	if err := s.db.saveCase(item); err != nil {
 		return nil, err
@@ -297,8 +308,11 @@ func (s *service) createExperiment(suiteID, name, trigger string, targets []Targ
 	if name == "" {
 		name = suite.Name + " - " + time.Now().UTC().Format("2006-01-02 15:04")
 	}
-	if judgeModel == "" {
+	switch judgeModel {
+	case "":
 		judgeModel = suite.JudgeModel
+	case "deterministic":
+		judgeModel = ""
 	}
 	judgeModel, err = s.resolveJudgeModel(judgeModel)
 	if err != nil {
@@ -323,6 +337,9 @@ func (s *service) createExperiment(suiteID, name, trigger string, targets []Targ
 				return nil, fmt.Errorf("case %s: environment %s not found or inaccessible", item.ID, item.EnvironmentID)
 			}
 			validatedEnvironments[item.EnvironmentID] = true
+		}
+		if len(item.Assertions) == 0 && judgeModel == "" {
+			return nil, fmt.Errorf("case %q needs an evaluation model or a deterministic check", item.Name)
 		}
 		cases = append(cases, item)
 	}
@@ -487,25 +504,28 @@ func (s *service) createEnvironment(input map[string]any) (*EnvironmentDefinitio
 }
 
 func (s *service) schedule(ctx context.Context) error {
-	if !s.runnerMu.TryLock() {
+	if !s.schedulerMu.TryLock() {
 		return nil
 	}
-	defer s.runnerMu.Unlock()
+	defer s.schedulerMu.Unlock()
 	now := time.Now().UTC()
 	suites, err := s.db.dueSuites(now)
 	if err != nil {
 		return err
 	}
 	for _, suite := range suites {
-		if len(suite.ContinuousTargets) == 0 {
-			_ = s.db.scheduleNext(suite, now)
+		reserved, err := s.db.reserveSchedule(suite, now)
+		if err != nil {
+			return err
+		}
+		if !reserved || len(suite.ContinuousTargets) == 0 {
 			continue
 		}
 		_, createErr := s.createExperiment(suite.ID, suite.Name+" continuous", "schedule", suite.ContinuousTargets, 1, 0, suite.JudgeModel)
 		if createErr != nil {
 			s.ctx.Logger().Error("queue continuous eval", "suite_id", suite.ID, "error", createErr)
 		}
-		_ = s.db.scheduleNext(suite, now)
+
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -521,6 +541,9 @@ func (s *service) runNext(ctx context.Context) error {
 	if err := s.recoverCancellations(); err != nil {
 		return err
 	}
+	if err := s.recoverInterrupted(); err != nil {
+		return err
+	}
 	run, err := s.db.claimRun()
 	if err != nil || run == nil {
 		return err
@@ -532,49 +555,33 @@ func (s *service) runNext(ctx context.Context) error {
 }
 
 func (s *service) cancelExperiment(id string) error {
-	experiment, err := s.db.getExperiment(id)
+	experiment, err := scanExperiment(s.db.db.QueryRow(experimentSelect+" WHERE id=?", id))
 	if err != nil {
 		return err
 	}
 	if experiment == nil {
 		return errors.New("experiment not found")
 	}
+	if experiment.Status == "completed" {
+		return nil
+	}
 	if err := s.db.cancelExperiment(id); err != nil {
 		return err
 	}
-
-	for _, run := range experiment.Runs {
-		s.controlMu.Lock()
-		c := s.controls[run.ID]
-		s.controlMu.Unlock()
-		if c != nil {
+	// Queued rows are already terminal. Active workers observe the durable
+	// request even when cancellation races with registration.
+	s.controlMu.Lock()
+	for _, c := range s.controls {
+		if c.experiment == id {
 			c.notifyOnce.Do(func() { close(c.requested) })
-			continue
-		}
-		requested, err := s.db.cancellationRequested(run.ID)
-		if err != nil {
-			return err
-		}
-		if !requested || run.Status == "queued" {
-			continue
-		}
-		c = &evalRunControl{environment: run.EnvironmentRunID}
-		s.stopControlledEnvironment(c)
-		run.Status, run.Stage = "cancelled", "cancelled"
-		finished := time.Now().UTC()
-		run.FinishedAt = &finished
-		if len(c.cleanup) == 0 {
-			c.cleanup = json.RawMessage(`{"status":"unavailable","reason":"environment_run_id_not_recorded"}`)
-		}
-		if err := s.db.saveAttempt(&run, run.SimulationAttempt, c.runtime, c.cleanup); err != nil {
-			return err
-		}
-		if err := s.db.finishCancelled(run.ID); err != nil {
-			return err
 		}
 	}
-	if err := s.db.rollupExperiment(id); err != nil {
-		return err
+	s.controlMu.Unlock()
+	if s.runnerMu.TryLock() {
+		defer s.runnerMu.Unlock()
+		if err := s.recoverCancelledExperiment(id); err != nil {
+			return err
+		}
 	}
 	s.emitExperimentCompleted(id)
 	return nil

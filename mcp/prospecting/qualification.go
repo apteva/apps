@@ -221,10 +221,7 @@ func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPa
 		return nil, fmt.Errorf("load target profile: %w", err)
 	}
 	maxPages = clamp(maxPages, 1, 5)
-	startURL := defaultString(candidate.SourceURL, candidate.Website)
-	if candidate.Source == "google_places" {
-		startURL = candidate.Website
-	}
+	startURL := qualificationStartURL(candidate)
 	if startURL == "" {
 		return nil, errors.New("candidate needs a website or source_url for qualification")
 	}
@@ -343,6 +340,15 @@ func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPa
 		candidate.Location = original.Location
 		candidate.Website, candidate.CompanyDomain = original.Website, original.CompanyDomain
 		candidate.CompanyName = original.CompanyName
+	}
+	// Only a website this app discovered through web search may be replaced
+	// by the domain of the crawled page (a redirect to the company's current
+	// domain). A website the lead was created with is the operator's data.
+	if original.Source != "web_search" && original.Website != "" {
+		candidate.Website, candidate.CompanyDomain = original.Website, original.CompanyDomain
+		if candidate.CompanyDomain == "" {
+			_, candidate.CompanyDomain = normalizeWebsite(original.Website)
+		}
 	}
 	preserveOperatorFields(candidate, &original)
 	updated, err := saveCandidateQualification(ctx.AppDB(), pid, candidate)
@@ -516,6 +522,25 @@ func resolvePageLink(base, href string) string {
 		return ""
 	}
 	return baseURL.ResolveReference(parsed).String()
+}
+
+// qualificationStartURL picks the first page to read. A source_url on the
+// company's own site (the search hit) is the best entry point. A source_url on
+// another domain is a directory or listing that mentioned the company: it says
+// where the lead came from and must not stand in for the company's website.
+func qualificationStartURL(candidate *Candidate) string {
+	if candidate.Source == "google_places" || strings.TrimSpace(candidate.SourceURL) == "" {
+		return candidate.Website
+	}
+	if strings.TrimSpace(candidate.Website) == "" {
+		return candidate.SourceURL
+	}
+	_, siteDomain := normalizeWebsite(candidate.Website)
+	_, sourceDomain := normalizeWebsite(candidate.SourceURL)
+	if siteDomain != "" && sourceDomain != siteDomain {
+		return candidate.Website
+	}
+	return candidate.SourceURL
 }
 
 func applyDeterministicQualification(profile *TargetProfile, candidate *Candidate, pages []webExtractPage) {

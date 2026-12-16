@@ -960,7 +960,7 @@ func (a *App) bridgeSIPMedia(session sipBridgeSession) (handedOver bool) {
 	if row.PeerKind == peerKindHuman {
 		humanHub = a.softphones.hubFor(row.ID)
 		humanHub.sipMedia.Store(media)
-		defer humanHub.sipMedia.CompareAndSwap(media, nil)
+		defer humanHub.setSIPSender(media, false)
 		media.liveTimeline.Store(&humanHub.timeline)
 		humanHub.setCarrierForward(coreWriter)
 		defer humanHub.finishCarrierForward(coreWriter)
@@ -1213,6 +1213,9 @@ func (a *App) bridgeSIPMedia(session sipBridgeSession) (handedOver bool) {
 
 	if err := agentSession.ready(coreWriter, "rtp_transmitted"); err != nil {
 		return
+	}
+	if humanHub != nil {
+		humanHub.setSIPSender(media, true)
 	}
 	var nextFrame realtimeBridgeControl
 	var outputKey agentPlaybackKey

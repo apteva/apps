@@ -179,6 +179,7 @@ export class WebRTCAudioConnection implements AudioConnection {
   private deliveryDegraded=false;
   private ready=false;
   private answered=false;
+  private pickup?: PreparedAudioDevices["pickup"];
   private mediaPathReady?:boolean;
   private mediaRevision=0;
   private reportedLive=false;
@@ -334,7 +335,7 @@ export class WebRTCAudioConnection implements AudioConnection {
   private async buildGraph(generation:number,prepared?:PreparedAudioDevices):Promise<void> {
     const options=this.options!;
     // Adopt both resources before any await so cancellation closes both.
-    if(prepared){this.stream=prepared.stream;this.context=prepared.context;}
+    if(prepared){this.pickup=prepared.pickup;this.stream=prepared.stream;this.context=prepared.context;}
     const stream=prepared?.stream ?? await measureAudioSetup("microphone_device", event=>this.recordSessionEvent(event), ()=>navigator.mediaDevices.getUserMedia({audio:microphoneConstraints(options)}));
     if(!this.current(generation)){stream.getTracks().forEach(t=>t.stop());throw new Error("Audio session cancelled");}
     this.stream=stream;
@@ -356,7 +357,7 @@ export class WebRTCAudioConnection implements AudioConnection {
     // Keep the processed mono signal mono. A stereo destination with a silent
     // second channel halves its level when the native encoder downmixes it.
     this.destination.channelCount=1;
-    context.createMediaStreamSource(stream).connect(this.capture).connect(this.destination);
+    (this.pickup?.node ?? context.createMediaStreamSource(stream)).connect(this.capture).connect(this.destination);
     this.capture.port.onmessage=e=>{if(e.data?.type==="capture.stats") {
       const db=(v:number)=>v>0?20*Math.log10(v):null;
       this.diagnostics.micAutomaticGainDb=e.data.automatic_gain_db;this.diagnostics.micSpeechActive=e.data.speech_active;
@@ -430,6 +431,7 @@ export class WebRTCAudioConnection implements AudioConnection {
               if(!this.current(generation))return;
               this.recordSessionEvent({timestamp:new Date().toISOString(),action:"webrtc",outcome:pc.connectionState});
               if(pc.connectionState==="connected"){connected=true;clearTimeout(mediaTimer);if(!finished)this.recorder?.stage("media_connected");maybeReady();}
+              if (pc.connectionState === "disconnected" || pc.connectionState === "failed") this.pickup?.discard();
               if(finished&&!this.parked)this.watchMediaPath(generation,pc);
               if(pc.connectionState==="failed"||pc.connectionState==="closed"){
                 if(!finished)finish(new Error("WebRTC connection failed"));else this.disconnected(generation,"webrtc_"+pc.connectionState);
@@ -458,8 +460,8 @@ export class WebRTCAudioConnection implements AudioConnection {
         }
         if(value.type==="ready"){this.ready=true;if(!finished)this.recorder?.stage("ready");this.send({type:"media.capabilities",version:2,versions:[3],whisper:true});maybeReady();}
         if(value.type==="peer.connected"){this.peer=true;this.gate();maybeReady();}
-        if(value.type==="peer.disconnected"){this.peer=false;this.gate();this.updateLiveState();safe(()=>this.callbacks.onNotice?.("Carrier audio interrupted; the call remains connected."));}
-        if(value.type==="call.status"){this.answered=["answered","in-progress"].includes(value.status);maybeReady();safe(()=>this.callbacks.onCallStatus?.(value));}
+        if(value.type==="peer.disconnected"){this.pickup?.discard();this.peer=false;this.gate();this.updateLiveState();safe(()=>this.callbacks.onNotice?.("Carrier audio interrupted; the call remains connected."));}
+        if(value.type==="call.status"){if(value.hold_state&&value.hold_state!=="active")this.pickup?.discard();this.answered=["answered","in-progress"].includes(value.status);maybeReady();safe(()=>this.callbacks.onCallStatus?.(value));}
         if(value.type==="call.error"){if(!finished)finish(new Error(value.detail??"Carrier activation failed"));else if(!this.lost(new Error(value.detail??"Carrier activation failed"))){this.stop();safe(()=>this.callbacks.onState?.("error",value.detail));}}
         if(value.type==="call.ended" || value.type==="session.replaced" || value.type==="call.transferred"){
           if(!finished)finish(new Error(value.type));else if(!this.lost(new Error(value.type))){this.stop();safe(()=>this.callbacks.onState?.("ended",value.type));}
@@ -491,7 +493,9 @@ export class WebRTCAudioConnection implements AudioConnection {
   }
   private send(value:unknown){if(this.socket?.readyState===WebSocket.OPEN && this.socket.bufferedAmount<65536)try{this.socket.send(JSON.stringify(value));}catch{/* reconnect handles failure */}}
   private updateLiveState(){
-    const live=this.ready&&this.peer&&this.answered&&this.mediaPathReady!==false&&this.pc?.connectionState==="connected"&&this.context?.state==="running";
+    const live=this.ready&&this.peer&&this.answered&&(this.pickup ? this.mediaPathReady===true : this.mediaPathReady!==false)&&this.pc?.connectionState==="connected"&&this.context?.state==="running";
+    if (live && !this.muted) this.pickup?.open();
+    else if (this.reportedLive || this.muted) this.pickup?.discard();
     if(live===this.reportedLive)return;
     this.reportedLive=live;
     this.recordSessionEvent({timestamp:new Date().toISOString(),action:"media_path",outcome:live?"ready":"waiting"});
@@ -500,7 +504,7 @@ export class WebRTCAudioConnection implements AudioConnection {
   // Warm the authorized RTP capture path before answer. The server owns the
   // answer/hold gate, so opening the microphone does not wait another RTT for
   // peer.connected. Intentional mute still disables both capture and track.
-  private gate(){const open=!this.stopped&&!this.muted;this.capture?.port.postMessage({type:"muted",value:!open});this.destination?.stream.getAudioTracks().forEach(t=>t.enabled=open);}
+  private gate(){if(this.muted)this.pickup?.discard();const open=!this.stopped&&!this.muted;this.capture?.port.postMessage({type:"muted",value:!open});this.destination?.stream.getAudioTracks().forEach(t=>t.enabled=open);}
   private async statistics(generation:number){
     if(!this.current(generation)||!this.pc||this.sampling.has(this.pc))return;
     const pc=this.pc,started=performance.now();this.sampling.add(pc);
@@ -703,10 +707,16 @@ export class WebRTCAudioConnection implements AudioConnection {
       socket.onclose=socket.onmessage=socket.onerror=null;socket.close(1000,"client_shutdown");}
     this.ice?.stop();this.ice=undefined;this.playbackReceiver=undefined;this.uploadSender=undefined;const pc=this.pc;this.pc=undefined;if(pc){pc.onconnectionstatechange=pc.ontrack=null;pc.close();}
     if(this.remoteAudio){this.remoteAudio.pause();this.remoteAudio.srcObject=null;this.remoteAudio=undefined;}
-    this.stream?.getTracks().forEach(t=>{t.onended=null;t.stop();});this.stream=undefined;
+    const retry = this.pickup && !this.pickup.committed && !this.pickup.opened && !this.recovering;
+    if (this.pickup && this.capture) {
+      try { this.pickup.node.disconnect(this.capture); } catch { /* setup ended before connect */ }
+    }
+    if (!retry) this.pickup?.close();
+    this.pickup = undefined;
+    this.stream?.getTracks().forEach(t=>{t.onended=t.onmute=t.onunmute=null;if(!retry)t.stop();});this.stream=undefined;
     this.destination?.stream.getTracks().forEach(t=>t.stop());this.destination=undefined;
     this.capture?.disconnect();this.capture=undefined;this.whisper?.disconnect();this.whisper=undefined;this.whisperEpoch=null;this.whisperBase=null;this.whisperResampler=new PreviewResampler();
-    const context=this.context;this.context=undefined;if(context){context.onstatechange=null;void context.close().catch(()=>{});}this.speaker=undefined;this.speakerMeter=undefined;
+    const context=this.context;this.context=undefined;if(context){context.onstatechange=null;if(!retry)void context.close().catch(()=>{});}this.speaker=undefined;this.speakerMeter=undefined;
   }
   stop(){if(this.stopped)return;if(this.recovering){this.recordSessionEvent({timestamp:new Date().toISOString(),action:"reconnect",outcome:"cancelled",...this.recoveryContext});this.finishRecoveryRecord("cancelled");}this.stopped=true;this.recoveryRequest?.abort();++this.recoveryGeneration;clearTimeout(this.recoveryExpiry);clearTimeout(this.retry);this.cancelSetup?.();this.cleanup();}
 }

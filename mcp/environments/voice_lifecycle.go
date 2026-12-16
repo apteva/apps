@@ -339,7 +339,15 @@ func (s *service) inspectStoredRun(run *Run) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]any{"run": run, "runtime": nil, "runtime_state": "stopped", "shutdown": shutdown, "voice_calls": calls, "web_fixtures": run.WebFixtures}
+	out := s.inspectLive(run)
+	out["run"], out["shutdown"], out["voice_calls"], out["web_fixtures"] = run, shutdown, calls, run.WebFixtures
+	return out, nil
+}
+
+// Dashboard polls only need live inventory. Keep historical payloads out
+// of this path and retain the full response for existing HTTP/MCP callers.
+func (s *service) inspectLive(run *Run) map[string]any {
+	out := map[string]any{"runtime": nil, "runtime_state": "stopped"}
 	if run.Status == "starting" || run.Status == "running" || run.Status == "stopping" {
 		rt, lookupErr := s.runtime().GetRuntime(run.RuntimeID)
 		if lookupErr == nil {
@@ -350,7 +358,7 @@ func (s *service) inspectStoredRun(run *Run) (map[string]any, error) {
 			out["runtime_error"] = lookupErr.Error()
 		}
 	}
-	return out, nil
+	return out
 }
 
 func recordVoiceCleanupError(call *VoiceCall, err error) {
