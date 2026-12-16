@@ -1,9 +1,10 @@
+import { PickupSpeech, type PickupReporter } from "./pickup-speech";
 import {playPreparedWarning} from "./auto-answer-warning";
 import type {SoftphoneAudioOptions} from "./softphone-audio";
 import { measureAudioSetup } from "./audio-setup";
 import type { MediaSessionEvent } from "../frontend/src/media-lease";
 
-export interface PreparedAudioDevices { stream: MediaStream; context: AudioContext; workletReady?: boolean }
+export interface PreparedAudioDevices { stream: MediaStream; context: AudioContext; workletReady?: boolean; pickup?: PickupSpeech }
 export const AUDIO_PREFLIGHT_TIMEOUT_MS = 10000;
 
 /** Own devices until one transport takes them. Start playback permission in
@@ -60,16 +61,36 @@ export class AudioPreparation {
     if(!this.isReady())throw Error("Audio preparation is unavailable");
   }
 
+  private pickup?: PickupSpeech;
+  private pickupCancelled = false;
+
+  beginPickup(report: PickupReporter) {
+    const start = () => {
+      if (this.pickupCancelled || !this.isReady() || !this.context || !this.stream || this.pickup) return;
+      try { this.pickup = new PickupSpeech(this.context, this.stream, report); }
+      catch { /* Optional worklet unavailable. Preserve ordinary call audio. */ }
+    };
+    if (this.isReady()) start();
+    else void this.ready.then(start, () => {});
+  }
+
+  discardPickup() {
+    this.pickupCancelled = true;
+    this.pickup?.discard();
+  }
+
   take(): PreparedAudioDevices {
     if (!this.completed || this.cancelled || !this.stream || !this.context) throw Error("Audio preparation is unavailable");
     if (!this.stream.getAudioTracks().some(track => track.readyState === "live")) throw Error("Microphone disconnected before audio setup. Select a microphone and try again.");
-    const devices = {stream:this.stream, context:this.context, workletReady:this.workletReady};
+    const devices = {stream:this.stream, context:this.context, workletReady:this.workletReady, pickup:this.pickup};
+    this.pickup = undefined;
     this.stream = undefined; this.context = undefined;
     return devices;
   }
 
   cancel(): void {
     this.cancelled = true;
+    this.pickup?.close();
     this.cancelWait?.();
     this.stream?.getTracks().forEach(track => track.stop()); this.stream = undefined;
     const context = this.context; this.context = undefined;

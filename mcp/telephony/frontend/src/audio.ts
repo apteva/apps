@@ -68,6 +68,8 @@ export interface AudioConnection {
   stopRingback?(): void;
 }
 export interface AudioRuntime {
+  beginPickup?(report: import("../../ui/pickup-speech").PickupReporter): void;
+  discardPickup?(): void;
   preflight(options: SoftphoneAudioOptions, emit?: (event: MediaSessionEvent) => void): Promise<void>;
   /** Releases preparation not handed to a transport. */
   cancelPreparation?(): void;
@@ -112,11 +114,11 @@ function createWebSocketAudio(app: AppHandle | undefined, takePrepared: () => Pr
 export function createBrowserAudio(app?: AppHandle): AudioRuntime {
   let preparation: AudioPreparation | undefined;
   const cancelPreparation = () => { preparation?.cancel(); preparation = undefined; };
-  const takePrepared = () => {
+  const takeDevices = () => {
     if (!preparation) return undefined;
     const devices = preparation.take(); preparation = undefined; return devices;
   };
-  const websocket = createWebSocketAudio(app, takePrepared);
+
   return {
     async preflight(options, emit) {
       cancelPreparation();
@@ -137,6 +139,8 @@ export function createBrowserAudio(app?: AppHandle): AudioRuntime {
       catch (error) { pending.cancel(); if (preparation === pending) preparation = undefined; throw error; }
     },
     cancelPreparation,
+    beginPickup: report => preparation?.beginPickup(report),
+    discardPickup: () => preparation?.discardPickup(),
     isPrepared:()=>preparation?.isReady()??false,
     async playAutoAnswerWarning(options,windowMs,signal){
       if(!preparation)throw Error("Audio preparation is unavailable");
@@ -144,7 +148,17 @@ export function createBrowserAudio(app?: AppHandle): AudioRuntime {
     },
     prepare: (options, emit) => prepareAudioAssets(app, options, emit),
     create(callbacks) {
-      return selectableAudio(callbacks, () => websocket.create(callbacks), () => {
+      // Until selection succeeds, a failed RTC attempt may hand the same
+      // microphone to PCM. Never share it across connections or recovery.
+      let pending: PreparedAudioDevices | undefined;
+      const takePrepared = () => {
+        if (pending) return pending;
+        const devices = takeDevices();
+        if (devices?.pickup) pending = devices;
+        return devices;
+      };
+      const websocket = createWebSocketAudio(app, takePrepared);
+      const selected = selectableAudio(callbacks, () => websocket.create(callbacks), () => {
         const connection = new WebRTCAudioConnection(callbacks);
         let modules: AudioModules | undefined, stopped = false;
         return {
@@ -166,6 +180,28 @@ export function createBrowserAudio(app?: AppHandle): AudioRuntime {
           startRingback:country=>connection.startRingback(country), stopRingback:()=>connection.stopRingback(),
         };
       });
+      const release = () => {
+        const devices = pending;
+        pending = undefined;
+        devices?.pickup?.close();
+        devices?.stream.getTracks().forEach(track => track.stop());
+        if (devices) void devices.context.close().catch(() => {});
+      };
+      return {
+        ...selected,
+        async start(url, options) {
+          try {
+            await selected.start(url, options);
+            if (pending?.pickup) pending.pickup.committed = true;
+            pending = undefined;
+          } finally { release(); }
+        },
+        stop() { selected.stop(); release(); },
+        setMuted(value) {
+          if (value) pending?.pickup?.discard();
+          selected.setMuted(value);
+        },
+      };
     },
   };
 }

@@ -57,6 +57,28 @@ describe("a ring-time connection",()=>{
   expect(c.audio.standing()).toBe(false);
   c.audio.stop();
  });
+ test("promoted pickup needs explicit sender readiness and discards on path loss",async()=>{
+  const c=await parked();
+  const events:string[]=[];
+  const pickup={node:new AudioWorkletNode(new AudioContext(),"softphone-pickup"),
+    open:()=>events.push("open"), discard:()=>events.push("discard"),close:()=>events.push("close"),committed:true};
+  const started=c.audio.start("ws://telephony.test/ignored",options,"worklet.js",{
+    stream:await navigator.mediaDevices.getUserMedia({audio:true}),context:new AudioContext(),
+    workletReady:true,pickup:pickup as unknown as import("../../ui/pickup-speech").PickupSpeech});
+  await settle();
+  c.socket.receive({type:"ready"});
+  c.socket.receive({type:"peer.connected"});
+  c.socket.receive({type:"call.status",status:"answered"});
+  c.socket.receive({type:"media.not_ready",revision:1,reason:"sip_starting"});
+  await started;
+  expect(events).toEqual([]);
+  c.socket.receive({type:"media.ready",revision:2});
+  expect(events).toEqual(["open"]);
+  c.socket.receive({type:"peer.disconnected"});
+  expect(events).toContain("discard");
+  c.audio.stop();
+  expect(events.at(-1)).toBe("close");
+ });
  test("one that ends while waiting is simply gone, without recovery",async()=>{
   const c=await parked();
   c.socket.drop();await settle();
@@ -172,7 +194,7 @@ function controller(answer:(body:any)=>Record<string,unknown>,standby:()=>Respon
  const client=sdk.use(telephonyExtension,{projectId:"p1",installId:42});
  const runtime:AudioRuntime={async preflight(){},create(cb){return fakeConnection(created,cb,opening);}};
  const phone=client.createSoftphone({audioRuntime:runtime,pollIntervalMs:0,mediaTransport:"auto",...softphone});
- return {phone,standbys,answers,created,client};
+ return {phone,standbys,answers,created,client,runtime};
 }
 
 describe("the softphone while a call rings",()=>{
@@ -317,4 +339,42 @@ test("the built-in availability watcher prepares and withdraws WebRTC without a 
   notify([]);await settle();
   expect(c.created[0].stopped).toBe(true);
  }finally{c.phone.dispose()}
+});
+
+describe("pickup speech consent and lifetime",()=>{
+ for(const auto of [false,true]) test("starts only at "+(auto?"automatic":"manual")+" answer, before claim",async()=>{
+   const order:string[]=[];
+   const c=controller(()=>{order.push("claim");return {};},undefined,{pickupSpeechBuffer:true});
+   c.runtime.beginPickup=()=>{order.push("capture");};
+   c.phone.observeCalls([offered()]);
+   await settle();
+   expect(order).toEqual([]);
+   await c.phone.answer("call-1",auto?{auto_answer_session:"auto"}:{});
+   expect(order).toEqual(["capture","claim"]);
+   c.phone.dispose();
+ });
+ for(const mode of ["default","muted","rejoin","outbound","transfer"]) test("no buffer for "+mode,async()=>{
+   const c=controller(()=>({}),undefined,mode==="default"?{}:{pickupSpeechBuffer:true});
+   let captures=0;
+   c.runtime.beginPickup=()=>{captures++};
+   const call=offered();
+   if(mode==="outbound")call.direction="outbound";
+   if(mode==="transfer")call.transfer={status:"ringing"} as Call["transfer"];
+   c.phone.observeCalls([call]);
+   if(mode==="muted")c.phone.setMuted(true);
+   await c.phone.answer(call.id,{rejoin:mode==="rejoin"});
+   expect(captures).toBe(0);
+   c.phone.dispose();
+ });
+ test("mute during a pending pickup discards audio without rearming on unmute",async()=>{
+   const c=controller(()=>({}),undefined,{pickupSpeechBuffer:true});
+   const steps:string[]=[];
+   c.runtime.beginPickup=()=>{steps.push("start")};
+   c.runtime.discardPickup=()=>{steps.push("purge")};
+   const answer=c.phone.answer("call-1");
+   c.phone.setMuted(true);c.phone.setMuted(false);
+   await answer;
+   expect(steps).toEqual(["start","purge"]);
+   c.phone.dispose();
+ });
 });

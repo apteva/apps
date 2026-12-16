@@ -289,3 +289,25 @@ func TestSoftphoneAttachmentAfterReadyButMutedIsReconnection(t *testing.T) {
 		t.Fatal("muted established call mislabeled startup", h.startup)
 	}
 }
+
+func TestSoftphoneSIPPickupWaitsForCurrentSender(t *testing.T) {
+	w := &websocketWriterPump{requests: make(chan websocketWriteRequest, 8)}
+	h := &softphoneHub{browser: w, status: "answered", sipPickup: true}
+	media, old := &sipRTPMedia{}, &sipRTPMedia{}
+	h.sipMedia.Store(media)
+	h.setPeer(&websocketWriterPump{})
+	h.markReady(w)
+	h.setSIPSender(old, true)
+	if h.readinessReason != "sip_starting" || h.attachmentEstablished {
+		t.Fatal("released microphone before sender")
+	}
+	h.setSIPSender(media, true)
+	h.setSIPSender(old, false)
+	if h.readinessReason != "ready" || !h.attachmentEstablished || len(w.requests) != 2 {
+		t.Fatal("current sender not ready")
+	}
+	h.setSIPSender(media, false)
+	if h.readinessReason == "ready" {
+		t.Fatal("stale sender")
+	}
+}

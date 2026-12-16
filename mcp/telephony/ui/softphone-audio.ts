@@ -496,6 +496,8 @@ export class SoftphoneSession {
   private cancelWorkerStart?: () => void;
   private microphoneTransportReady = false;
   private sessionReady = false;
+  private pickup?: PreparedAudioDevices["pickup"];
+  private pickupRequested = false;
   private mediaPathReady?: boolean;
   private mediaRevision = 0;
   private callAnswered = false;
@@ -536,7 +538,7 @@ export class SoftphoneSession {
     this.runtimeTelemetry.tick();
     this.telemetryTimer = setInterval(() => this.runtimeTelemetry.tick(), 1000);
     try {
-      if (prepared) { this.stream = prepared.stream; this.ctx = prepared.context; }
+      if (prepared) { this.pickup = prepared.pickup; this.stream = prepared.stream; this.ctx = prepared.context; }
       this.stream = prepared?.stream ?? await measureAudioSetup("microphone_device", event => this.recordSessionEvent(event), () => navigator.mediaDevices.getUserMedia({ audio: microphoneConstraints(options) }));
       this.ensureOpen();
       const track = this.stream.getAudioTracks()[0];
@@ -564,7 +566,7 @@ export class SoftphoneSession {
       if (!prepared?.workletReady) await measureAudioSetup("audio_worklet", event => this.recordSessionEvent(event), () => loadAudioWorklet(this.ctx!, workletURL));
       this.ensureOpen();
       this.diagnostics.audioContextRate = this.ctx.sampleRate;
-      const source = this.ctx.createMediaStreamSource(this.stream);
+      const source = this.pickup?.node ?? this.ctx.createMediaStreamSource(this.stream);
       this.capture = new AudioWorkletNode(this.ctx, "softphone-capture", {
         processorOptions: { speechLeveling: options.speechLeveling !== false && !options.autoGainControl, inputGainDB: options.inputGainDB, highpassFilter: options.highpassFilter },
       });
@@ -589,6 +591,7 @@ export class SoftphoneSession {
       this.ctx.onstatechange = () => {
         if (this.closed) return;
         this.runtimeTelemetry.context(this.ctx?.state ?? "closed");
+        if (this.ctx?.state !== "running") this.pickup?.discard();
         this.worker?.postMessage({type:"clock.reset",paused:this.ctx?.state !== "running"});
         this.setPlaybackObservation(this.ctx?.state === "running" && this.microphoneTransportReady && !this.playbackHeld, "audio_context_paused");
         if (this.ctx?.state === "suspended" || (this.ctx?.state as string) === "interrupted") this.callbacks.onState?.("reconnecting", "Browser paused audio. Reconnect audio to continue.");
@@ -688,6 +691,8 @@ export class SoftphoneSession {
           this.mediaPathReady=undefined;this.mediaRevision=0;this.sessionReady=false;
           this.startRTTProbe();
           finish();
+        } else if (message?.type === "pickup.ready") {
+          if (!this.closed && !this.muted && this.mediaPathReady && this.microphoneTransportReady) this.pickup?.open();
         } else if (message?.type === "runtime.event") {
           this.recordSessionEvent(message.event);
         } else if (message?.type === "socket.message") {
@@ -706,12 +711,14 @@ export class SoftphoneSession {
         } else if (message?.type === "socket.close") {
           this.recordSessionEvent({timestamp:message.timestamp,action:"websocket",outcome:"closed",code:String(message.code),detail:message.reason,was_clean:message.wasClean});
           this.stopRTTProbe();
+          this.pickup?.discard();
           this.mediaSocketConnected = false;
           this.microphoneTransportReady = false;
           this.setPlaybackObservation(false, "transport_disconnected");
           if (this.opened && !this.closed) this.callbacks.onState?.("reconnecting", "Connection interrupted; retrying…");
           else finish(new Error("audio connection closed before it was ready"));
         } else if (message?.type === "socket.failed") {
+          this.pickup?.discard();
           this.mediaSocketConnected = false;
           finish(new Error(message.detail || "audio connection lost"));
           this.fail(message.detail || "audio connection lost",message.recoverable===true);
@@ -759,6 +766,7 @@ export class SoftphoneSession {
         if(!Number.isSafeInteger(event.revision)||event.revision<=this.mediaRevision)return;
         this.mediaRevision=event.revision;this.mediaPathReady=event.type==="media.ready";
         try { this.callbacks.onMediaReadiness?.(event); } catch { /* Observers cannot gate audio. */ }
+        if(!this.mediaPathReady && this.pickupRequested) this.pickup?.discard();
         if(!this.mediaPathReady&&this.callAnswered)this.callbacks.onState?.("reconnecting","Connecting carrier audio…");
         this.updateLiveState();
       } else if (parsed.type === "ready") {
@@ -779,6 +787,7 @@ export class SoftphoneSession {
       } else if (parsed.type === "call.status" && typeof parsed.call_id === "string" && typeof parsed.status === "string") {
         if ((parsed as SoftphoneCallStatus).hold_state) {
           this.playbackHeld = (parsed as SoftphoneCallStatus).hold_state !== "active";
+          if (this.playbackHeld) this.pickup?.discard();
           this.setPlaybackObservation(!this.playbackHeld && this.microphoneTransportReady && this.ctx?.state === "running", this.playbackHeld ? "hold" : "observation_resumed");
         }
         if ((parsed as SoftphoneCallStatus).hold_state && (parsed as SoftphoneCallStatus).hold_state !== "active") {
@@ -811,6 +820,7 @@ export class SoftphoneSession {
         else if (state === "flowing" && this.carrierDeliveryStalled) this.callbacks.onNotice?.("Caller audio delivery restored.");
         this.carrierDeliveryStalled = state === "stalled";
       } else if (parsed.type === "peer.disconnected") {
+        this.pickup?.discard();
         this.microphoneTransportReady = false;
         this.setPlaybackObservation(false, "carrier_disconnected");
         // Keep fresh capture flowing to the bounded server attachment reserve.
@@ -826,7 +836,15 @@ export class SoftphoneSession {
   }
 
   private updateLiveState(): void {
-    if(this.sessionReady&&this.callAnswered&&this.microphoneTransportReady&&this.mediaPathReady!==false&&this.ctx?.state==="running") this.callbacks.onState?.("live");
+    const ready = this.pickup ? this.mediaPathReady === true : this.mediaPathReady !== false;
+    if (this.sessionReady && this.callAnswered && this.microphoneTransportReady && ready && this.ctx?.state === "running") {
+      if (this.pickup && !this.pickupRequested) {
+        this.pickupRequested = true;
+        if (this.muted) this.pickup.discard();
+        else this.worker?.postMessage({type:"pickup.open"});
+      }
+      this.callbacks.onState?.("live");
+    }
   }
 
   private startRTTProbe(): void {
@@ -907,6 +925,7 @@ export class SoftphoneSession {
   }
 
   setMuted(muted: boolean): void {
+    if (muted) this.pickup?.discard();
     const changed = this.muted !== muted;
     this.muted = muted;
     this.worker?.postMessage({type:"muted",value:muted});
@@ -932,6 +951,9 @@ export class SoftphoneSession {
   }
 
   private teardown(): void {
+    this.pickup?.close();
+    this.pickup = undefined;
+    this.pickupRequested = false;
     this.runtimeTelemetry.stopEnvironment();
     this.transportSender.stop();
     this.setPlaybackObservation(false, "observation_ended");

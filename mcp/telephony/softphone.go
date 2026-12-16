@@ -51,6 +51,8 @@ import (
 // dropped to avoid replaying stale speech.
 type softphoneHub struct {
 	sipMedia                                                 atomic.Pointer[sipRTPMedia]
+	sipPickup                                                bool
+	sipSender                                                *sipRTPMedia
 	readinessBrowser                                         *websocketWriterPump
 	readinessReason                                          string
 	readinessRevision, readinessGeneration, bridgeGeneration uint64
@@ -877,6 +879,11 @@ func (a *App) handleSoftphoneMedia(w http.ResponseWriter, r *http.Request) {
 				_ = writer.Write(ws.OpText, softphoneEventDetail("call.error", callID, "SIP gateway stopped"))
 				return
 			}
+			// StartMedia launches the bridge asynchronously. Arm the readiness
+			// check before launching it and before marking this browser ready.
+			hub.mu.Lock()
+			hub.sipPickup = true
+			hub.mu.Unlock()
 			if err := gateway.StartMedia(row); err != nil {
 				_ = gateway.Hangup(row)
 				_ = writer.Write(ws.OpText, softphoneEventDetail("call.error", callID, "SIP audio could not start"))
