@@ -377,11 +377,6 @@ func (a *App) MCPTools() []sdk.Tool {
 			Handler:     a.toolGetDerivation("waveform"),
 		},
 		{
-			Name:        "media_index_gig_delivery",
-			Description: "Queue one accepted Gigs worker file in this project. Requires the exact Storage file_id and sha256.",
-			InputSchema: schemaObject(map[string]any{"file_id": map[string]any{"type": "string"}, "sha256": map[string]any{"type": "string"}}, []string{"file_id", "sha256"}),
-			Handler:     a.toolIndexGigDelivery,
-		}, {
 			Name: "media_reindex",
 			Description: "Queue one atomic re-probe + re-derive. Exact file IDs are fetched directly from Storage, so reindexing is independent of catalog position and inventory size. A queued response is asynchronous; wait for media.derived or poll media_get/media_get_keyframes instead of submitting a second force request while keyframes are still being generated. Pass file_id to re-index one row, " +
 				"or failed_only=true to retry every failed/unsupported row in the project. " +

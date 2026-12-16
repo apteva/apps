@@ -161,10 +161,6 @@ func resolvePendingIndexerFiles(
 			_ = markFailed(db, projectID, id, f.SHA256, "unsupported", "storage file is not a supported media type")
 			continue
 		}
-		if !matchesGigDelivery(db, projectID, f) {
-			_ = recordIndexerDiagnostic(db, projectID, id, "Could not verify the queued Gigs delivery against Storage")
-			continue
-		}
 		// This is the explicit, exact-ID queue. Discovery-only folder
 		// exclusions (including /.composer/) must not silently discard a
 		// valid media file after media_reindex reported queued:1.
