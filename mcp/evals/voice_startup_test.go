@@ -55,7 +55,7 @@ func TestVoiceRunnerSpawnsUnpausedWithoutManualResume(t *testing.T) {
 	run.CaseSnapshot.Mode = "voice"
 	run.CaseSnapshot.Voice = &VoiceCase{CallerGoal: "Synthetic local call"}
 	p := &voiceStartupPlatform{evalCampaignPlatformStub: &evalCampaignPlatformStub{t: t}}
-	svc := &service{db: db, ctx: sdk.NewAppCtxForTest(nil, db.db, nil, p, nil)}
+	svc := newService(sdk.NewAppCtxForTest(nil, db.db, nil, p, nil), db)
 	if err := svc.executeRun(context.Background(), run); err != nil {
 		t.Fatal(err)
 	}

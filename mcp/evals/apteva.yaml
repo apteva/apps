@@ -1,8 +1,8 @@
 schema: apteva-app/v1
 name: evals
 display_name: Evals
-version: 0.10.0
-description: Behavioral evaluation with unpaused voice targets, durable cancellation, and preserved attempt and cleanup evidence.
+version: 0.11.0
+description: Evaluate agents in isolated environments with weighted criteria, searchable run history, cancellation, retry controls and per-attempt evidence.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/evals
 icon: /ui/icon.svg
@@ -61,7 +61,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: evals/v0.10.0
+    ref: evals/v0.11.0
     entry: mcp/evals
   port: 8080
   health_check: /health

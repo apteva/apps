@@ -66,7 +66,23 @@ func (a *App) handleSuite(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, item)
-	case http.MethodPut, http.MethodPatch:
+	case http.MethodPatch:
+		var fields map[string]any
+		if !decodeBody(w, r, &fields) {
+			return
+		}
+		if fields == nil {
+			httpError(w, 400, errors.New("patch must be an object"))
+			return
+		}
+		fields["id"] = id
+		saved, err := a.toolSaveSuite(false)(a.svc.ctx, fields)
+		if err != nil {
+			httpError(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, saved)
+	case http.MethodPut:
 		var item Suite
 		if !decodeBody(w, r, &item) {
 			return
@@ -125,7 +141,23 @@ func (a *App) handleCase(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, item)
-	case http.MethodPut, http.MethodPatch:
+	case http.MethodPatch:
+		var fields map[string]any
+		if !decodeBody(w, r, &fields) {
+			return
+		}
+		if fields == nil {
+			httpError(w, 400, errors.New("patch must be an object"))
+			return
+		}
+		fields["id"] = id
+		saved, err := a.toolSaveCase(false)(a.svc.ctx, fields)
+		if err != nil {
+			httpError(w, 400, err)
+			return
+		}
+		writeJSON(w, 200, saved)
+	case http.MethodPut:
 		var item Case
 		if !decodeBody(w, r, &item) {
 			return
@@ -161,7 +193,9 @@ func (a *App) handleExperiments(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-		rows, err := a.svc.db.listExperiments(limit)
+		q := r.URL.Query()
+		offset, _ := strconv.Atoi(q.Get("offset"))
+		rows, err := a.svc.db.history(historyQuery{limit: limit, offset: offset, suite: q.Get("suite_id"), search: q.Get("q"), id: q.Get("id"), latest: q.Get("latest") == "1"})
 		if err != nil {
 			httpError(w, 500, err)
 			return
@@ -195,7 +229,11 @@ func (a *App) handleExperiment(w http.ResponseWriter, r *http.Request) {
 			httpError(w, 400, err)
 			return
 		}
-		item, _ := a.svc.db.getExperiment(id)
+		item, err := a.svc.db.experimentDetail(id, r.URL.Query().Get("compact") == "1")
+		if err != nil {
+			httpError(w, 500, err)
+			return
+		}
 		writeJSON(w, http.StatusAccepted, item)
 		return
 	}
@@ -216,7 +254,7 @@ func (a *App) handleExperiment(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	item, err := a.svc.db.getExperiment(id)
+	item, err := a.svc.db.experimentDetail(id, r.URL.Query().Get("compact") == "1")
 	if err != nil {
 		httpError(w, 500, err)
 		return

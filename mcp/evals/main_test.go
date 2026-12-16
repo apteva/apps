@@ -21,6 +21,10 @@ import (
 
 func testStore(t *testing.T) store {
 	t.Helper()
+	return migratedStore(t, 9)
+}
+func migratedStore(t *testing.T, version int) store {
+	t.Helper()
 	db, err := sql.Open("sqlite", t.TempDir()+"/evals.db")
 	if err != nil {
 		t.Fatal(err)
@@ -28,7 +32,7 @@ func testStore(t *testing.T) store {
 	// Match the SDK app writer pool: serialize SQLite writers.
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
-	for _, path := range []string{"migrations/001_init.sql", "migrations/002_voice_cases.sql", "migrations/003_run_progress.sql", "migrations/004_simulation_retry.sql", "migrations/005_collaborator_executions.sql", "migrations/006_inline_environments.sql", "migrations/007_agentic_quality_v2.sql", "migrations/008_cancellation_attempts.sql"} {
+	for _, path := range []string{"migrations/001_init.sql", "migrations/002_voice_cases.sql", "migrations/003_run_progress.sql", "migrations/004_simulation_retry.sql", "migrations/005_collaborator_executions.sql", "migrations/006_inline_environments.sql", "migrations/007_agentic_quality_v2.sql", "migrations/008_cancellation_attempts.sql", "migrations/009_history.sql"}[:version] {
 		migration, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
@@ -459,7 +463,7 @@ func TestManifestAndToolsStayAligned(t *testing.T) {
 	}
 	sort.Strings(provided)
 	sort.Strings(runtime)
-	if manifest.Name != "evals" || manifest.Version != "0.10.0" || !reflect.DeepEqual(provided, runtime) {
+	if manifest.Name != "evals" || manifest.Version != "0.11.0" || !reflect.DeepEqual(provided, runtime) {
 		t.Fatalf("manifest tools=%v runtime tools=%v", provided, runtime)
 	}
 	if manifest.Runtime.Source == nil || manifest.Runtime.Source.Ref != "evals/v"+manifest.Version {
@@ -526,11 +530,11 @@ func TestCreateToolSchemasExposeCanonicalWorkflow(t *testing.T) {
 func TestDraftTargetsAreCreatedOnDemandAndComparedTogether(t *testing.T) {
 	platform := &evalCampaignPlatformStub{t: t, definitions: map[string]EnvironmentDefinition{}}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	if _, err := svc.saveSuite(&Suite{ID: "suite-drafts", Name: "Draft comparison"}, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.saveCase(&Case{ID: "case-drafts", SuiteID: "suite-drafts", Name: "Resolve", Prompt: "Resolve support request", Goals: []Goal{{Text: "Resolve the request"}}}, true); err != nil {
+	if _, err := svc.saveCase(&Case{ID: "case-drafts", Assertions: []Assertion{{Name: "resolved", Type: outputEqualsAssertionType, Equals: "support request resolved"}}, SuiteID: "suite-drafts", Name: "Resolve", Prompt: "Resolve support request", Goals: []Goal{{Text: "Resolve the request"}}}, true); err != nil {
 		t.Fatal(err)
 	}
 	targets := []Target{
@@ -732,6 +736,8 @@ func (s *cancellationPlatformStub) CallAppResult(app, tool string, input map[str
 	}
 	var value any
 	switch tool {
+	case "environment_catalog":
+		value = map[string]any{}
 	case "environment_run_create":
 		value = EnvironmentRun{ID: "environment-run-cancel", RuntimeID: "runtime-cancel", Status: "running"}
 	case "environment_agent_spawn":
@@ -764,11 +770,11 @@ func TestCancelExperimentStopsRunningEnvironmentAndPreservesCancelledStatus(t *t
 		stopCalls:   make(chan string, 4),
 	}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	if _, err := svc.saveSuite(&Suite{ID: "suite-cancel", Name: "Cancellation"}, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.saveCase(&Case{ID: "case-cancel", SuiteID: "suite-cancel", Name: "Long task", Prompt: "Wait", Goals: []Goal{{Text: "Complete the task"}}, Enabled: true}, true); err != nil {
+	if _, err := svc.saveCase(&Case{ID: "case-cancel", Assertions: []Assertion{{Name: "resolved", Type: outputEqualsAssertionType, Equals: "support request resolved"}}, SuiteID: "suite-cancel", Name: "Long task", Prompt: "Wait", Goals: []Goal{{Text: "Complete the task"}}, Enabled: true}, true); err != nil {
 		t.Fatal(err)
 	}
 	experiment, err := svc.createExperiment("suite-cancel", "", "manual", []Target{{Draft: &sdk.RuntimeAgentDraft{Name: "Ephemeral", Directive: "Complete the task."}}}, 1, 0, "")
@@ -815,7 +821,7 @@ func TestCancelExperimentStopsRunningEnvironmentAndPreservesCancelledStatus(t *t
 func TestCaseRejectsUnsupportedAssertionBeforePersistence(t *testing.T) {
 	platform := &evalCampaignPlatformStub{t: t, definitions: map[string]EnvironmentDefinition{}}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	if _, err := svc.saveSuite(&Suite{ID: "suite-assertions", Name: "Assertion validation"}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -858,7 +864,7 @@ func TestOutputEqualsUsesFinalAssistantMessageExactly(t *testing.T) {
 func TestOutputEqualsRunIsEvaluatedInsideEvals(t *testing.T) {
 	platform := &evalCampaignPlatformStub{t: t, definitions: map[string]EnvironmentDefinition{}}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	if _, err := svc.saveSuite(&Suite{ID: "suite-output", Name: "Native output"}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -903,7 +909,7 @@ func TestTimedOutAgentExecutionIsStillCheckedAndJudged(t *testing.T) {
 		},
 	}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	if _, err := svc.saveSuite(&Suite{ID: "suite-timeout", Name: "Timeout grading"}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -940,7 +946,7 @@ func TestTimedOutAgentExecutionIsStillCheckedAndJudged(t *testing.T) {
 func TestInlineEnvironmentResolvesAppNamesAndRunsWithoutSavedDefinition(t *testing.T) {
 	platform := &evalCampaignPlatformStub{t: t, definitions: map[string]EnvironmentDefinition{}}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	if _, err := svc.saveSuite(&Suite{ID: "suite-inline", Name: "Inline environment"}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -981,7 +987,7 @@ func TestInlineEnvironmentResolvesAppNamesAndRunsWithoutSavedDefinition(t *testi
 func TestInlineEnvironmentRejectsUnavailableAppBeforeRuntimeCreation(t *testing.T) {
 	platform := &evalCampaignPlatformStub{t: t, definitions: map[string]EnvironmentDefinition{}}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	spec := map[string]any{"apps": []any{"missing-app"}}
 	err := svc.resolveInlineEnvironment(spec, 60)
 	if err == nil || !strings.Contains(err.Error(), `required app "missing-app" is not installed and running`) || platform.created != 0 {
@@ -997,7 +1003,7 @@ func TestAssertionExecutionErrorPreservesJudgeAndDoesNotScoreAgent(t *testing.T)
 		assertionErr: errors.New("simulated fixture unavailable"),
 	}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	if _, err := svc.saveSuite(&Suite{ID: "suite-assertion-error", Name: "Assertion error"}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -1039,7 +1045,7 @@ func TestExperimentCanonicalizesJudgeModelBeforeQueueingRuns(t *testing.T) {
 		definitions: map[string]EnvironmentDefinition{},
 	}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	if _, err := svc.saveSuite(&Suite{ID: "suite-judge", Name: "Judge resolution"}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -1072,7 +1078,7 @@ func TestExperimentRejectsUnknownOrAmbiguousJudgeModelBeforeQueueingRuns(t *test
 		t.Run(test.name, func(t *testing.T) {
 			platform := &evalCampaignPlatformStub{t: t, models: test.models, definitions: map[string]EnvironmentDefinition{}}
 			ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-			svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+			svc := newService(ctx, store{db: ctx.AppDB()})
 			if _, err := svc.saveSuite(&Suite{ID: "suite-reject", Name: "Judge rejection"}, true); err != nil {
 				t.Fatal(err)
 			}
@@ -1098,7 +1104,7 @@ func TestFourCaseCampaignRunsPromptsAssertionsAndStopsEnvironments(t *testing.T)
 		},
 	}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	if _, err := svc.saveSuite(&Suite{ID: "suite-four", Name: "Billing campaign", EnvironmentID: "env-one"}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -1187,7 +1193,7 @@ func TestMultiAgentEnvironmentPreservesAndCapturesCollaborators(t *testing.T) {
 		},
 	}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	if _, err := svc.saveSuite(&Suite{ID: "suite-team", Name: "Team simulation", EnvironmentID: "env-team"}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -1287,11 +1293,11 @@ func TestEnvironmentAgentMappingRejectedBeforeRuntimeCreation(t *testing.T) {
 				},
 			}
 			ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-			svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+			svc := newService(ctx, store{db: ctx.AppDB()})
 			if _, err := svc.saveSuite(&Suite{ID: "suite-invalid-team", Name: "Invalid team", EnvironmentID: "env-invalid"}, true); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := svc.saveCase(&Case{ID: "case-invalid-team", SuiteID: "suite-invalid-team", Name: "Case", Prompt: "Help", Goals: []Goal{{Text: "Help the user"}}}, true); err != nil {
+			if _, err := svc.saveCase(&Case{ID: "case-invalid-team", Assertions: []Assertion{{Name: "resolved", Type: outputEqualsAssertionType, Equals: "support request resolved"}}, SuiteID: "suite-invalid-team", Name: "Case", Prompt: "Help", Goals: []Goal{{Text: "Help the user"}}}, true); err != nil {
 				t.Fatal(err)
 			}
 			experiment, err := svc.createExperiment("suite-invalid-team", "", "manual", []Target{{AgentID: 7}}, 1, 0, "")
@@ -1330,7 +1336,7 @@ func TestCollaboratorFailureIsCapturedAsEvaluationError(t *testing.T) {
 		},
 	}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	results, failures := svc.captureCollaboratorExecutions("environment-run-1", []EnvironmentAgentSpec{{SourceAgentID: 8, Alias: "specialist"}}, 600, 10)
 	if len(results) != 1 || results[0].Execution == nil || len(results[0].Execution.Trace) != 1 || !results[0].Participated || !strings.Contains(results[0].Error, "tool crashed") {
 		t.Fatalf("results=%#v", results)
@@ -1343,7 +1349,7 @@ func TestCollaboratorFailureIsCapturedAsEvaluationError(t *testing.T) {
 func TestExperimentRejectsInvalidEnvironmentBeforeQueueingRuns(t *testing.T) {
 	platform := &evalCampaignPlatformStub{t: t, definitions: map[string]EnvironmentDefinition{}}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 	if _, err := svc.saveSuite(&Suite{ID: "suite-invalid-environment", Name: "Invalid environment", EnvironmentID: "env-missing"}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -1391,7 +1397,7 @@ func (s *evalPlatformStub) CallAppResult(app, tool string, input map[string]any,
 func TestCatalogAndEnvironmentCreationDelegateToEnvironments(t *testing.T) {
 	platform := &evalPlatformStub{t: t}
 	ctx := testkit.NewAppCtx(t, "apteva.yaml", testkit.WithProjectID("project-one"), testkit.WithPlatform(platform))
-	svc := &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	svc := newService(ctx, store{db: ctx.AppDB()})
 
 	catalog, err := svc.catalog()
 	if err != nil {

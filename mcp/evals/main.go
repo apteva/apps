@@ -31,7 +31,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	if ctx.RuntimeAPI() == nil {
 		return errors.New("runtime catalog API unavailable")
 	}
-	a.svc = &service{ctx: ctx, db: store{db: ctx.AppDB()}}
+	a.svc = newService(ctx, store{db: ctx.AppDB()})
 	ctx.Logger().Info("evals mounted", "project_id", ctx.CurrentProject())
 	return nil
 }
@@ -39,10 +39,19 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 func (a *App) OnUnmount(*sdk.AppCtx) error       { return nil }
 func (a *App) Channels() []sdk.ChannelFactory    { return nil }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
+func newService(ctx *sdk.AppCtx, db store) *service {
+	return &service{ctx: ctx, db: db, workerState: &workerState{}}
+}
+
+// Each SDK dispatch gets its own project context. Only coordination state is shared.
+func (s *service) scoped(app *sdk.AppCtx) *service {
+	return &service{ctx: app, db: s.db, workerState: s.workerState}
+}
+
 func (a *App) Workers() []sdk.Worker {
 	return []sdk.Worker{
-		{Name: "runner", Schedule: "@every 2s", Run: func(ctx context.Context, app *sdk.AppCtx) error { a.svc.ctx = app; return a.svc.runNext(ctx) }},
-		{Name: "scheduler", Schedule: "@every 1m", Run: func(ctx context.Context, app *sdk.AppCtx) error { a.svc.ctx = app; return a.svc.schedule(ctx) }},
+		{Name: "runner", Schedule: "@every 2s", Run: func(ctx context.Context, app *sdk.AppCtx) error { return a.svc.scoped(app).runNext(ctx) }},
+		{Name: "scheduler", Schedule: "@every 1m", Run: func(ctx context.Context, app *sdk.AppCtx) error { return a.svc.scoped(app).schedule(ctx) }},
 	}
 }
 func (a *App) HTTPRoutes() []sdk.Route {
