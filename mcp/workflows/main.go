@@ -74,6 +74,7 @@ func (a *App) Workers() []sdk.Worker             { return nil }
 
 func (a *App) HTTPRoutes() []sdk.Route {
 	return []sdk.Route{
+		a.overviewExportRoute(),
 		{Method: http.MethodGet, Pattern: "/widgets/", Handler: a.handleWidget},
 		{Pattern: "/workflows", Handler: a.handleHTTPWorkflowsCollection},
 		{Pattern: "/workflows/", Handler: a.handleHTTPWorkflowItem},

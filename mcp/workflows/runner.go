@@ -138,6 +138,13 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 	unregister := sync.OnceFunc(func() { unregisterActiveRun(key) })
 	defer unregister()
 
+	// Publish only after the row is visible and cancellation is registered.
+	startedEvent := map[string]any{"run_id": runID, "workflow_id": w.ID, "name": w.Name, "version": w.Version}
+	if opts.stage != nil {
+		startedEvent["stage"] = opts.stage.Name
+	}
+	app.Emit("workflow.run.started", startedEvent)
+
 	tctx := TemplateContext{
 		Input: input,
 		Steps: map[string]any{},
@@ -237,16 +244,19 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 			break
 		}
 
-		max, backoff := retryConfig(step)
+		maxRetries, backoff := retryConfig(step)
 		delay := time.Duration(min(backoff, int(runTimeout/time.Second))) * time.Second
 		var res stepResult
 		var lastAttempt int
 	attempts:
-		for attempt := 1; attempt <= max+1; attempt++ {
+		for attempt := 1; attempt <= maxRetries+1; attempt++ {
 			if runCtx.Err() != nil {
 				break
 			}
 			lastAttempt = attempt
+			if attempt > 1 {
+				emitStepLifecycle(app, "workflow.step.started", runID, w, step, attempt, "running", "")
+			}
 			started := time.Now()
 			res = runStep(runCtx, app, step, rendered)
 			if err := recordStep(app, runID, step, attempt, rendered, res, started); err != nil {
@@ -254,7 +264,7 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 				res.Status, res.Error = "error", finalErr
 				break
 			}
-			if res.Status == "ok" || res.noRetry || runCtx.Err() != nil || attempt > max {
+			if res.Status == "ok" || res.noRetry || runCtx.Err() != nil || attempt > maxRetries {
 				break
 			}
 			if delay > 0 {
@@ -266,11 +276,14 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 				delay = min(delay*2, runTimeout)
 			}
 		}
-		if lastAttempt == 0 {
-			lastAttempt = 1
-			res = stepResult{Status: "cancelled", Error: runCtx.Err().Error()}
+		// A provider may return an ordinary error when cancellation interrupts
+		// a call or its backoff. Do not project that interruption as step_failed.
+		if runCtx.Err() == context.Canceled && res.Status != "ok" {
+			res = stepResult{Status: "cancelled", Error: context.Canceled.Error()}
+		} else if lastAttempt == 0 {
+			res = stepResult{Status: "timeout", Error: context.DeadlineExceeded.Error()}
 		}
-		emitStepLifecycle(app, "workflow.step.completed", runID, w, step, lastAttempt, res.Status, res.Error)
+		emitStepLifecycle(app, "workflow.step.completed", runID, w, step, max(1, lastAttempt), res.Status, res.Error)
 		if runCtx.Err() != nil {
 			break
 		}
@@ -322,18 +335,6 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 	if err := dbUpdateRunState(app.AppDB(), pid, runID, finalStatus, "", finalErr, true); err != nil {
 		return nil, fmt.Errorf("finish run: %w", err)
 	}
-	out, err := dbGetRun(app.AppDB(), pid, runID)
-	if err != nil {
-		return nil, fmt.Errorf("read final run: %w", err)
-	}
-	if out == nil {
-		return nil, errors.New("finished run no longer exists")
-	}
-	out.Steps, err = dbListStepExecutions(app.AppDB(), runID)
-	if err != nil {
-		return nil, fmt.Errorf("read final trace: %w", err)
-	}
-
 	// Lifecycle event for dashboard / downstream workflows.
 	// Use elapsed time for the event independently of SQLite timestamp precision.
 	durationMS := time.Since(now).Milliseconds()
@@ -349,6 +350,19 @@ func RunWorkflow(ctx context.Context, app *sdk.AppCtx, pid string, w *Workflow, 
 		finished["version"] = w.Version
 	}
 	app.Emit("workflow.run.finished", finished)
+
+	out, err := dbGetRun(app.AppDB(), pid, runID)
+	if err != nil {
+		return nil, fmt.Errorf("read final run: %w", err)
+	}
+	if out == nil {
+		return nil, errors.New("finished run no longer exists")
+	}
+	out.Steps, err = dbListStepExecutions(app.AppDB(), runID)
+	if err != nil {
+		return nil, fmt.Errorf("read final trace: %w", err)
+	}
+
 	return out, nil
 }
 

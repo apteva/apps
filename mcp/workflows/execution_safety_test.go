@@ -141,6 +141,7 @@ func waitSignal(t *testing.T, ch <-chan struct{}) {
 }
 
 func TestCancelAndDeleteDuringProviderCall(t *testing.T) {
+	t.Setenv("APTEVA_APP_TOKEN", "test-token")
 	for _, step := range []string{"kind: function, name: send", "kind: app, app: tasks, tool: add", "kind: integration, connection_id: 7, tool: send"} {
 		t.Run(step, func(t *testing.T) {
 			p := &waitingPlatform{started: make(chan struct{}), stopped: make(chan struct{}), release: make(chan struct{})}
@@ -157,9 +158,19 @@ func TestCancelAndDeleteDuringProviderCall(t *testing.T) {
 			wf := createWF(t, app, "job", "name: job\nsteps:\n - {id: call, "+step+", retry: {max: 1}}\n - {id: next, kind: emit, topic: after}\n")
 			done := startTestRun(app, wf)
 			waitSignal(t, p.started)
+			checkRunning := func() {
+				t.Helper()
+				row := overviewRequest(t, 200, nil).Rows[0]
+				if !row.Running || row.RunID != "1" || row.CurrentStep != "call" {
+					t.Fatal(row)
+				}
+				assertWorkflowActivity(t, rec, "started, step_started call")
+			}
+			checkRunning()
 			serve("DELETE", "/workflows/1", "", 409)
 			serve("POST", "/runs/1/cancel", "", 200)
 			waitSignal(t, p.stopped)
+			checkRunning()
 			status := serve("GET", "/runs/1", "", 200)
 			if !strings.Contains(status, `"status":"cancelling"`) {
 				t.Fatal(status)
@@ -169,6 +180,10 @@ func TestCancelAndDeleteDuringProviderCall(t *testing.T) {
 			r := awaitTestRun(t, done)
 			if r.Status != "cancelled" || len(r.Steps) != 1 || len(rec.EventsByTopic("after")) != 0 {
 				t.Fatalf("run %+v", r)
+			}
+			assertWorkflowActivity(t, rec, "started, step_started call, cancelled")
+			if row := overviewRequest(t, 200, nil).Rows[0]; row.Running || row.RunID != "" || row.CurrentStep != "" {
+				t.Fatal(row)
 			}
 			serve("DELETE", "/workflows/1", "", 200)
 			serve("GET", "/runs/1", "", 404)
@@ -194,6 +209,7 @@ func TestMCPDeadlineStopsStep(t *testing.T) {
 	if r.Status != "failed" || !strings.Contains(r.Error, "deadline") || len(r.Steps) != 1 || r.Steps[0].DurationMS <= 0 || len(rec.EventsByTopic("after")) != 0 {
 		t.Fatalf("run %+v", r)
 	}
+	assertWorkflowActivity(t, rec, "started, step_started wait, step_failed wait, failed")
 }
 
 func TestMissingFinalRunReturnsError(t *testing.T) {
