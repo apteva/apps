@@ -2,6 +2,38 @@
 
 This directory contains the Environments sidecar and its dashboard panel.
 
+## Release 0.14.1
+
+The builder supports registry names and version constraints alongside project
+installs. The Apps tab lists the configured sources even while stopped.
+Save for next start leaves a live runtime alone. Save and restart asks for
+confirmation before discarding the current runtime. A failed start keeps the
+saved definition ID for retry. Retry stop preserves the requested stopped state.
+
+Seed steps can reuse an app. Step numbers are zero-based, matching `$ref`.
+Removing a referenced step requires updating its dependents first. Removing an
+unreferenced step renumbers subsequent references. Invalid JSON blocks saving.
+When adding a connection changes network or integration settings, the builder
+shows the change and offers to restore the previous settings.
+
+Create now rejects an existing ID (HTTP 409). Use PUT, PATCH or
+`environment_update` to change it. For state and event equality assertions a
+missing field fails even if the expected value is null. Explicit null still
+matches null. A missing runtime in a list must be confirmed by an individual
+lookup before the worker expires a run.
+
+The panel uses optional HTTP query parameters to keep polling small. Existing
+requests without them retain their full responses.
+
+- `GET /api/runs/{id}/inspect?view=overview` loads live runtime state only.
+  Use `view=network` for edge calls or `view=activity&agent={alias}` for telemetry.
+- `GET /api/runs/{id}/voice-calls?view=summary` returns up to 25 items. Pass
+  the returned `next` ID as `before` for the next page. Fetch the selected call
+  at `/api/runs/{id}/voice-calls/{call_id}` for transcript and metrics.
+- `GET /api/runs/{id}/protocol-fixtures/{fixture}?after=0` returns the latest
+  100 events in ascending order. Pass the last event ID as `after` to read
+  the next 100. The panel retains up to 200 recent events.
+
 ## Updates and lifecycle
 
 `environment_update`, HTTP PATCH, and HTTP PUT preserve omitted definition fields.
