@@ -149,7 +149,7 @@ func (a *App) MCPTools() []sdk.Tool {
 	tools := []sdk.Tool{
 		{
 			Name:        "web_search",
-			Description: "Browser-backed web search. Omit backend to use Computer's configured default; otherwise use local, browserbase, steel, browser-engine, or service. Args: query, limit?, engine? (google|duckduckgo, default google), backend?, viewport?, visit_top? bool. Returns normalized JSON results and browser requested_backend/effective_backend audit fields.",
+			Description: "Browser-backed web search. Omit backend to use Computer's configured default; otherwise use local, browserbase, steel, browser-engine, or service. Args: query, limit?, engine? (google|duckduckgo, default google), backend?, viewport?, visit_top? bool. Returns normalized JSON results and browser requested_backend/effective_backend audit fields. A result with url_exact=false carries the displayed site, not the exact page; partial=true means fewer results were returned than the page showed.",
 			InputSchema: schemaObject(map[string]any{
 				"query":     map[string]any{"type": "string"},
 				"limit":     map[string]any{"type": "integer"},
@@ -383,6 +383,9 @@ type searchResult struct {
 	Rank       int    `json:"rank"`
 	FetchedAt  string `json:"fetched_at"`
 	Confidence string `json:"confidence"`
+	// URLExact is set to false when the result link could not be resolved
+	// and URL is only the site the search engine displayed for it.
+	URLExact *bool `json:"url_exact,omitempty"`
 }
 
 type pageDoc struct {
@@ -513,7 +516,18 @@ func (a *App) toolSearch(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	resolution := googleResolutionReport{}
 	extractionAttempts := 0
 	var results []searchResult
+	var live *googleLiveReport
 	if engine == "google" && searchBlocked == "" {
+		// Read the organic results from the live page first: the HTML copy
+		// below is size-capped and Google puts megabytes before the results.
+		if read, readErr := a.readGoogleLiveResults(ctx, browser.SessionID, extracted.CurrentURL); readErr != nil {
+			ctx.Logger().Warn("google live result read failed; using HTML copy", "err", readErr.Error())
+		} else if len(read.candidates) > 0 {
+			liveResults, report, liveReport := a.resolveGoogleLiveResults(ctx, browser.SessionID, read, limit)
+			results, resolution, live = liveResults, report, &liveReport
+		}
+	}
+	if engine == "google" && searchBlocked == "" && len(results) == 0 {
 		// HTML preserves heading and ad-container identity. Fetch it separately
 		// so navigation URLs cannot consume the organic extraction budget.
 		// Never classify the context-free link list as organic results.
@@ -551,7 +565,7 @@ func (a *App) toolSearch(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 				break
 			}
 		}
-	} else {
+	} else if len(results) == 0 {
 		if extracted.Truncated && len(extracted.Links) == 0 {
 			linksOnly, retryErr := a.extractBrowserDOM(ctx, browser.SessionID, mapMerge(args, map[string]any{
 				"formats": []string{"links"}, "max_chars": 200000, "wait_ms": 1800,
@@ -563,7 +577,11 @@ func (a *App) toolSearch(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		results = parseSearchResults(engine, extracted, limit)
 	}
 	if searchBlocked == "" && len(results) == 0 && (hasVisibleSearchResultContent(extracted) || len(collectGoogleSearchCandidates(extracted)) > 0) {
-		err := fmt.Errorf("search_extraction_incomplete: visible search results were rendered but organic result links could not be extracted (DOM attempts=%d, redirects resolved=%d, failed=%d)", extractionAttempts, resolution.Resolved, resolution.Failed)
+		liveFound := 0
+		if live != nil {
+			liveFound = live.Found
+		}
+		err := fmt.Errorf("search_extraction_incomplete: visible search results were rendered but organic result links could not be extracted (live results found=%d, DOM attempts=%d, redirects resolved=%d, failed=%d)", liveFound, extractionAttempts, resolution.Resolved, resolution.Failed)
 		completeRun(ctx, runID, "failed", nil, err)
 		return nil, err
 	}
@@ -590,7 +608,17 @@ func (a *App) toolSearch(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if resolution.Attempted > 0 {
 		out["redirect_resolution"] = resolution
 	}
-	if engine == "google" {
+	if engine == "google" && live != nil && extractionAttempts == 0 {
+		expected := minInt(live.Found, limit)
+		out["search_extraction"] = map[string]any{
+			"method": "live_results", "found": live.Found, "returned": live.Returned,
+			"exact": live.Exact, "approximate": live.Approximate, "dropped": live.Dropped,
+		}
+		if live.Returned < expected {
+			out["partial"] = true
+			out["warning"] = fmt.Sprintf("partial results: %d organic results were on the page, %d returned", live.Found, live.Returned)
+		}
+	} else if engine == "google" {
 		out["search_extraction"] = map[string]any{"attempts": extractionAttempts, "organic_candidates": len(collectGoogleSearchCandidates(extracted)), "truncated": extracted.Truncated, "method": "result_headings"}
 	}
 	if searchBlocked != "" {
@@ -3006,12 +3034,15 @@ type googleSearchCandidate struct {
 	targetURL string
 	title     string
 	opaque    bool
+	// displayURL is the site root shown under the title, when known.
+	displayURL string
 }
 
 type googleResolutionReport struct {
 	Attempted int      `json:"attempted"`
 	Resolved  int      `json:"resolved"`
 	Failed    int      `json:"failed"`
+	Skipped   int      `json:"skipped,omitempty"`
 	Failures  []string `json:"failures,omitempty"`
 }
 
@@ -3394,6 +3425,7 @@ func searchResultsFromOutput(out any) []searchResult {
 					Rank:       intFromAny(r["rank"]),
 					FetchedAt:  stringFromAny(r["fetched_at"]),
 					Confidence: stringFromAny(r["confidence"]),
+					URLExact:   boolPointerFromAny(r["url_exact"]),
 				})
 			}
 		}
@@ -3404,6 +3436,13 @@ func searchResultsFromOutput(out any) []searchResult {
 }
 
 // ─── Storage and DB ───────────────────────────────────────────────
+
+func boolPointerFromAny(v any) *bool {
+	if b, ok := v.(bool); ok {
+		return &b
+	}
+	return nil
+}
 
 func recoverInterruptedRuns(ctx *sdk.AppCtx) error {
 	_, err := ctx.AppDB().Exec(
