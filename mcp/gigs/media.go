@@ -142,7 +142,8 @@ func sendMediaDelivery(ctx *sdk.AppCtx, d mediaDelivery) error {
 	if err != nil {
 		return err
 	}
-	if f.ID != d.fid || f.Source != "gigs-worker" || !strings.Contains(f.Folder, "/submissions/") {
+	folder := "/submissions/" + strconv.FormatInt(d.gid, 10)
+	if f.ID != d.fid || f.Source != "gigs-worker" || !strings.HasSuffix(strings.TrimRight(f.Folder, "/"), folder) {
 		return nil
 	}
 	if !strings.HasPrefix(f.ContentType, "audio/") && !strings.HasPrefix(f.ContentType, "video/") && !strings.HasPrefix(f.ContentType, "image/") {
@@ -151,13 +152,42 @@ func sendMediaDelivery(ctx *sdk.AppCtx, d mediaDelivery) error {
 	if f.SHA256 == "" {
 		return errors.New("Storage checksum pending")
 	}
-	var result struct {
-		Queued bool `json:"queued"`
+	// A repeated delivery may already be indexed. Reindexing it again would
+	// clear the existing probe and briefly hide its metadata.
+	fid := strconv.FormatInt(d.fid, 10)
+	args := map[string]any{"_project_id": d.pid, "file_id": fid}
+	var existing struct {
+		Found bool `json:"found"`
+		Media struct {
+			FileID    string `json:"file_id"`
+			ProjectID string `json:"project_id"`
+			SHA256    string `json:"source_sha256"`
+			Status    string `json:"probe_status"`
+		} `json:"media"`
 	}
-	if err := scoped.PlatformAPI().CallAppResult("media", "media_index_gig_delivery", map[string]any{"_project_id": d.pid, "file_id": strconv.FormatInt(d.fid, 10), "sha256": f.SHA256}, &result); err != nil {
+	if err := scoped.PlatformAPI().CallAppResult("media", "media_get", args, &existing); err != nil {
 		return err
 	}
-	if !result.Queued {
+	if existing.Found {
+		m := existing.Media
+		if m.FileID != fid || m.ProjectID != d.pid || (m.SHA256 != "" && m.SHA256 != f.SHA256) {
+			return errors.New("Media record does not match the Storage upload")
+		}
+		if m.SHA256 == f.SHA256 && m.Status == "ok" {
+			return nil
+		}
+	}
+	// The standard exact-file API accepts a string ID and returns a count.
+	// An in-flight job already owns the file, so a second request is unnecessary.
+	var result struct {
+		FileID   string `json:"file_id"`
+		Queued   int    `json:"queued"`
+		InFlight bool   `json:"in_flight"`
+	}
+	if err := scoped.PlatformAPI().CallAppResult("media", "media_reindex", args, &result); err != nil {
+		return err
+	}
+	if result.FileID != fid || (result.Queued != 1 && !result.InFlight) {
 		return errors.New("Media did not acknowledge the delivery")
 	}
 	return nil

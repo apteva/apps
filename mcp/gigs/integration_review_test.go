@@ -16,10 +16,12 @@ import (
 
 type reviewPlatform struct {
 	tk.BasePlatformClient
-	media    int64
-	indexed  []string
-	stale    bool
-	unmapped bool
+	media        int64
+	indexed      []string
+	stale        bool
+	unmapped     bool
+	probeStatus  string
+	reindexReply map[string]any
 }
 
 func (p *reviewPlatform) WhoAmI() (*sdk.InstallIdentity, error) {
@@ -34,10 +36,14 @@ func (p *reviewPlatform) CallAppResult(app, tool string, args map[string]any, ou
 	case "storage/files_get":
 		v = map[string]any{"found": true, "file": map[string]any{"id": args["id"], "sha256": hash, "name": "result.mp4", "content_type": "video/mp4", "source": "gigs-worker", "folder": "/.gigs/submissions/1/"}}
 	case "media/media_get":
+		if p.probeStatus == "missing" {
+			v = map[string]any{"found": false}
+			break
+		}
 		if p.stale {
 			hash = strings.Repeat("b", 64)
 		}
-		v = map[string]any{"found": true, "media": map[string]any{"file_id": args["file_id"], "project_id": "project-a", "source_sha256": hash, "url": "sensitiveURL", "description": "An interview", "duration_ms": 9000, "derivations": []any{map[string]any{"kind": "thumbnail", "storage_file_id": "88", "status": "ok"}}}}
+		v = map[string]any{"found": true, "media": map[string]any{"file_id": args["file_id"], "project_id": "project-a", "source_sha256": hash, "probe_status": p.probeStatus, "url": "sensitiveURL", "description": "An interview", "duration_ms": 9000, "derivations": []any{map[string]any{"kind": "thumbnail", "storage_file_id": "88", "status": "ok"}}}}
 	case "media/media_get_transcript":
 		basis := "source"
 		if p.unmapped {
@@ -47,9 +53,16 @@ func (p *reviewPlatform) CallAppResult(app, tool string, args map[string]any, ou
 			basis = "transcript_audio"
 		}
 		v = map[string]any{"found": true, "transcript": map[string]any{"file_id": args["file_id"], "project_id": "project-a", "source_sha256": hash, "text": "Hello", "timebase": basis, "segments": []map[string]any{{"start_ms": 2100, "text": "Hello", "words": []string{"Hello"}}}, "status": "ok", "language": "en"}}
-	case "media/media_index_gig_delivery":
-		p.indexed = append(p.indexed, args["file_id"].(string))
-		v = map[string]any{"queued": true}
+	case "media/media_reindex":
+		fid, ok := args["file_id"].(string)
+		if !ok || fid == "" || args["_project_id"] != "project-a" || len(args) != 2 {
+			return errors.New("expected only the project and one string file ID")
+		}
+		p.indexed = append(p.indexed, fid)
+		v = map[string]any{"queued": 1, "file_id": fid, "force": false}
+		if p.reindexReply != nil {
+			v = p.reindexReply
+		}
 	default:
 		v = map[string]any{}
 	}
@@ -140,10 +153,35 @@ func TestMediaPreviewAndDelivery(t *testing.T) {
 		t.Fatal("switched Media binding")
 	}
 	p.media = 7
+	p.probeStatus = "missing"
 	sync()
 	sync()
 	if strings.Join(p.indexed, ",") != "51" {
 		t.Fatalf("indexed files %v", p.indexed)
+	}
+}
+
+func TestStandardMediaReindex(t *testing.T) {
+	for _, tc := range []struct {
+		name, status        string
+		stale               bool
+		reply               map[string]any
+		wantCall, wantRetry bool
+	}{
+		{"already indexed", "ok", false, nil, false, false},
+		{"different checksum", "ok", true, nil, false, true},
+		{"in flight", "pending", false, map[string]any{"queued": 0, "in_flight": true, "file_id": "51"}, true, false},
+		{"not queued", "missing", false, map[string]any{"queued": 0, "file_id": "51"}, true, true},
+		{"different file", "missing", false, map[string]any{"queued": 1, "file_id": "52"}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &reviewPlatform{media: 7, probeStatus: tc.status, stale: tc.stale, reindexReply: tc.reply}
+			c, gid, _ := auditWorker(t, p)
+			err := sendMediaDelivery(c, mediaDelivery{pid: "project-a", gid: gid, fid: 51})
+			if (err != nil) != tc.wantRetry || (len(p.indexed) > 0) != tc.wantCall {
+				t.Fatalf("reindex calls %v, error %v", p.indexed, err)
+			}
+		})
 	}
 }
 
