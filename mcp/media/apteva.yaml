@@ -2,8 +2,10 @@ schema: apteva-app/v1
 
 name: media
 display_name: Media
-version: 0.17.1
+version: 0.17.2
 description: |
+  v0.17.2 verifies the Storage project, file and checksum when Gigs queues
+  an accepted delivery. Hidden folders stay outside automatic discovery.
   v0.17.1 saves an executor probe before thumbnails and keyframes, and holds one
   work lease per file, so renders no longer delay a file's duration for hours.
   Transcripts wait while their source is indexing and fail with
@@ -349,6 +351,8 @@ provides:
       description: Return the storage file_id (and signed URL) of the cached thumbnail. Generates on demand if missing.
     - name: media_get_waveform
       description: Same for the waveform PNG. Audio files only.
+    - name: media_index_gig_delivery
+      description: Queue an accepted Gigs worker submission by project, file_id and sha256. Files stay in Storage.
     - name: media_reindex
       description: Queue one atomic re-probe + re-derive for a file_id, or requeue all failed rows. Exact file IDs are fetched directly from Storage, so reindexing does not depend on catalog position or inventory size. A queued response is asynchronous; wait for media.derived or poll media_get/media_get_keyframes. Do not submit a second force request merely because keyframes are still being generated. Args — file_id and force?, or failed_only=true.
     - name: media_index_status
@@ -741,7 +745,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: media/v0.17.1
+    ref: media/v0.17.2
     entry: mcp/media
   port: 8080
   health_check: /health

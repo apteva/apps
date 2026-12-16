@@ -36,9 +36,9 @@ func TestEmbeddedManifest_Valid(t *testing.T) {
 	if m.Runtime.Source == nil || m.Runtime.Source.Ref != "media/v"+m.Version {
 		t.Errorf("runtime source must pin its immutable release tag, got %#v", m.Runtime.Source)
 	}
-	// Includes compact crop preview and explicit bounded evidence retrieval.
-	if len(m.Provides.MCPTools) != 37 {
-		t.Errorf("expected 37 MCP tools, got %d", len(m.Provides.MCPTools))
+	// Includes compact crop preview and the verified Gigs delivery queue.
+	if len(m.Provides.MCPTools) != 38 {
+		t.Errorf("expected 38 MCP tools, got %d", len(m.Provides.MCPTools))
 	}
 	if len(m.Provides.Workers) != 1 {
 		t.Errorf("expected 1 worker, got %d", len(m.Provides.Workers))

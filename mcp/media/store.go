@@ -1698,6 +1698,7 @@ func queueMediaReindex(db *sql.DB, projectID, fileID string, force bool) error {
 			probe_status='pending',
 			probe_error='',
 			force_probe=excluded.force_probe,
+			gig_delivery_sha256=NULL,
 			index_failures=0,
 			index_retry_at=NULL,
 			updated_at=excluded.updated_at`,
