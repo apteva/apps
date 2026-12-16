@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: prospecting
 display_name: Prospecting
-version: 0.4.4
+version: 0.4.5
 description: |
   A standalone lead workspace for Apteva. Seed companies manually or in bulk,
   organize them with target profiles, explore and update the catalog, record
@@ -15,6 +15,10 @@ description: |
   Optional Google Places integration adds business discovery with bounded
   paid API requests. Prospecting never runs campaigns, makes calls, or
   creates opportunities.
+
+  v0.4.5 keeps the website a lead was created with: qualification starts
+  from it when source_url points at another domain such as a directory, and
+  no longer replaces it with the crawled page's domain.
 
   v0.4.4 prioritizes restaurant entity emails tied to the current page
   over generic hotel reservation mailboxes published in shared footers.
@@ -144,7 +148,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: prospecting/v0.4.4
+    ref: prospecting/v0.4.5
     entry: mcp/prospecting
   port: 8080
   health_check: /health

@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.5
+
+- Start qualification from the lead's website when `source_url` is on another domain (a directory or listing), instead of crawling that page as the company site.
+- Keep the website and company domain a lead was created with (import, manual); only web-search leads still follow a redirect to a new domain.
+
 ## v0.4.4
 
 - Prioritize published Restaurant structured-data emails whose entity URL matches the extracted page, ahead of generic hotel reservation links in shared footers.
