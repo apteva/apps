@@ -30,6 +30,9 @@ type storageUploadInitResult struct {
 }
 
 type storageFileMetadata struct {
+	SHA256      string `json:"sha256"`
+	Source      string `json:"source"`
+	Folder      string `json:"folder"`
 	ID          int64  `json:"id"`
 	Name        string `json:"name"`
 	ContentType string `json:"content_type"`

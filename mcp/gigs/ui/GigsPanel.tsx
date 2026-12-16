@@ -4,8 +4,8 @@
 // proxy). Worker creation lives on the Workers tab and can either
 // promote an existing CRM contact or create/match one by channel.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import Financials from "./Financials";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import Financials, { money as formatMoneyMinor, minor } from "./Financials";
 
 interface NativePanelProps {
   appName: string;
@@ -148,6 +148,8 @@ interface Submission {
   submitted_at?: string;
 }
 interface Gig {
+  accepted_submission_id?: number;
+  worker_ids?: number[];
   id: number;
   title: string;
   status: GigStatus;
@@ -174,6 +176,7 @@ interface Gig {
     notify_worker?: boolean;
     submitted_at?: string;
     worker_url?: string;
+    access_active?: boolean;
     access_expires_at?: string;
     access_expiry_source?: "none" | "due" | "custom";
     submission?: Submission;
@@ -416,11 +419,9 @@ function Field({
   as = "input",
   className,
   ...props
-}: (
-  React.InputHTMLAttributes<HTMLInputElement> |
-  React.SelectHTMLAttributes<HTMLSelectElement> |
-  React.TextareaHTMLAttributes<HTMLTextAreaElement>
-) & { as?: "input" | "select" | "textarea" }) {
+}: (React.InputHTMLAttributes<HTMLInputElement> & {as?: "input"})
+  | (React.SelectHTMLAttributes<HTMLSelectElement> & {as: "select"})
+  | (React.TextareaHTMLAttributes<HTMLTextAreaElement> & {as: "textarea"})) {
   const cls = cx(
     "w-full rounded border border-border bg-bg-input px-3 py-2 text-sm text-text",
     "placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-accent/30 focus:border-accent/60",
@@ -501,6 +502,13 @@ type Tab = "queue" | "offers" | "rates" | "marketplace" | "templates" | "instruc
 export default function GigsPanel(props: NativePanelProps) {
   const { projectId } = props;
   const [tab, setTab] = useState<Tab>("queue");
+  const [media, setMedia] = useState(false);
+  useEffect(() => {
+    let current = true;
+    setMedia(false);
+    api<{connected:boolean}>("/media", projectId).then(d => { if(current) setMedia(d.connected); }).catch(() => {});
+    return () => {current=false};
+  }, [projectId,props.installId]);
   return (
     <div className="flex flex-col h-full bg-bg text-text">
       <nav className="flex gap-1 border-b border-border px-3 pt-3 overflow-x-auto shrink-0">
@@ -519,7 +527,8 @@ export default function GigsPanel(props: NativePanelProps) {
           </button>
         ))}
       </nav>
-      <div className="flex-1 overflow-auto">
+      <div className="flex-1 overflow-auto" key={`${projectId}:${props.installId}`}>
+        <MediaConnected.Provider value={media}>
         {tab === "queue"        && <QueueTab projectId={projectId} />}
         {tab === "offers"       && <OffersTab projectId={projectId} />}
         {tab === "rates"        && <RatesTab projectId={projectId} />}
@@ -528,6 +537,7 @@ export default function GigsPanel(props: NativePanelProps) {
         {tab === "instructions" && <InstructionsTab projectId={projectId} />}
         {tab === "workers"      && <WorkersTab projectId={projectId} />}
         {tab === "public-links" && <PublicLinksTab projectId={projectId} />}
+        </MediaConnected.Provider>
       </div>
     </div>
   );
@@ -535,6 +545,8 @@ export default function GigsPanel(props: NativePanelProps) {
 
 // ─── Queue ──────────────────────────────────────────────────────
 
+const MediaConnected = createContext(false);
+const WorkerNames = createContext<Record<number,string>>({});
 function QueueTab({ projectId }: { projectId: string }) {
   const [gigs, setGigs] = useState<Gig[] | null>(null);
   const [selected, setSelected] = useState<Gig | null>(null);
@@ -542,18 +554,47 @@ function QueueTab({ projectId }: { projectId: string }) {
   const [status, setStatus] = useState("open,offered,accepted,submitted");
   const [err, setErr] = useState<string | null>(null);
 
-  const reload = useCallback(async () => {
-    try {
-      const data = await api<{ gigs: Gig[] }>(`/gigs?summary=true&status=${encodeURIComponent(status)}`, projectId);
-      setGigs(data.gigs || []);
-    } catch (e) {
-      setErr((e as Error).message);
-    }
-  }, [projectId, status]);
-  useEffect(() => { reload(); }, [reload]);
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState("due");
+  const [worker, setWorker] = useState("");
+  const [workers, setWorkers] = useState<Worker[]>([]);
+  const names = useMemo(() => Object.fromEntries(workers.map(w => [w.id, w.contact ? contactName(w.contact) : `Worker #${w.id}`])), [workers]);
+  const [offset,setOffset] = useState(0);
+  const [total,setTotal] = useState(0);
+  const [refresh,reload] = useState(0);
+  const [loading,setLoading] = useState(true);
+  const limit = 30;
+  useEffect(() => {
+    const controller = new AbortController();
+    api<{workers:Worker[]}>("/workers?limit=200",projectId,{signal:controller.signal})
+      .then(d => setWorkers(d.workers || [])).catch(() => setWorkers([]));
+    return () => controller.abort();
+  }, [projectId]);
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = new URLSearchParams({summary:"true",status,q:query,sort,worker_id:worker,limit:String(limit),offset:String(offset)});
+    setLoading(true);
+    setErr(null);
+    const timer = setTimeout(async () => {
+      try {
+        const data = await api<{gigs:Gig[];total:number}>(`/gigs?${params}`, projectId, {signal:controller.signal});
+        if (controller.signal.aborted) return;
+        const count = data.total ?? data.gigs?.length ?? 0;
+        if (offset > 0 && offset >= count) {setOffset(Math.max(0,offset-limit));return}
+        setGigs(data.gigs || []);
+        setTotal(count);
+      } catch (e) {
+        if (!controller.signal.aborted) {setErr((e as Error).message);setGigs(null);setTotal(0)}
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+    }, query ? 200 : 0);
+    return () => {clearTimeout(timer);controller.abort()};
+  }, [projectId,status,query,sort,worker,offset,refresh]);
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[minmax(300px,380px)_1fr] h-full">
+    <WorkerNames.Provider value={names}>
+    <div className="grid grid-cols-1 lg:grid-cols-[minmax(300px,380px)_minmax(0,1fr)] h-full">
       <aside className={cx("border-r border-border overflow-auto bg-bg", (selected || adding) && "hidden lg:block")}>
         <div className="sticky top-0 z-10 bg-bg border-b border-border p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
@@ -566,7 +607,8 @@ function QueueTab({ projectId }: { projectId: string }) {
               <Icon name="plus" /> New gig
             </Button>
           </div>
-          <Field as="select" value={status} onChange={(e) => setStatus(e.target.value)}>
+          <Field type="search" aria-label="Search gigs" placeholder="Search title or gig number" value={query} onChange={e=>{setQuery(e.target.value);setOffset(0)}} />
+          <Field as="select" aria-label="Status" value={status} onChange={(e) => {setStatus(e.target.value);setOffset(0)}}>
             <option value="open,offered,accepted,submitted">Active + submitted</option>
             <option value="open">Open</option>
             <option value="offered,accepted">Assigned</option>
@@ -575,6 +617,24 @@ function QueueTab({ projectId }: { projectId: string }) {
             <option value="cancelled,expired">Closed without acceptance</option>
             <option value="open,offered,accepted,submitted,reviewed,cancelled,expired">All</option>
           </Field>
+          <div className="grid grid-cols-2 gap-2">
+            <Field as="select" aria-label="Worker" value={worker} onChange={e=>{setWorker(e.target.value);setOffset(0)}}>
+              <option value="">All workers</option>
+              {workers.map(w=><option key={w.id} value={w.id}>{names[w.id]}</option>)}
+            </Field>
+            <Field as="select" aria-label="Sort gigs" value={sort} onChange={e=>{setSort(e.target.value);setOffset(0)}}>
+              <option value="due">Due first</option><option value="newest">Newest</option>
+              <option value="completed">Recently closed</option><option value="title">Title A–Z</option>
+            </Field>
+          </div>
+          <div className="flex justify-between items-center text-xs text-text-muted" aria-live="polite">
+            <span>{loading ? "Loading…" : total ? `${offset+1}–${Math.min(offset+limit,total)} of ${total}` : "0 gigs"}</span>
+            <div className="flex gap-1">
+              {total>limit && <><Button disabled={loading || offset===0} size="xs" onClick={()=>setOffset(offset-limit)}>Previous</Button>
+              <Button disabled={loading || offset+limit>=total} size="xs" onClick={()=>setOffset(offset+limit)}>Next</Button></>}
+              <Button size="xs" disabled={loading} onClick={()=>reload(v=>v+1)}>Refresh</Button>
+            </div>
+          </div>
         </div>
         {err && <div className="m-3 p-3 rounded border border-red/30 bg-red/10 text-red text-sm">{err}</div>}
         {gigs?.length === 0 && <div className="p-6 text-text-muted text-sm">No gigs in this view.</div>}
@@ -588,6 +648,7 @@ function QueueTab({ projectId }: { projectId: string }) {
             }
           >
             <div className="text-sm truncate">{g.title}</div>
+            <div className="truncate text-xs text-text-muted">#{g.id} · {g.worker_ids?.map(id=>names[id] || `Worker #${id}`).join(", ") || "Unassigned"}</div>
             <div className="flex items-center gap-2 mt-1">
               <Pill tone={gigPillTone(g.status)}>{g.status}</Pill>
               {g.scheduled_for && <span className="text-xs text-text-muted">scheduled {formatDate(g.scheduled_for)}</span>}
@@ -608,15 +669,16 @@ function QueueTab({ projectId }: { projectId: string }) {
             onDone={(gig) => {
               setAdding(false);
               setSelected(gig);
-              reload();
+              reload(v=>v+1);
             }}
             onCancel={() => setAdding(false)}
           />
-        ) : selected ? <GigDetail gig={selected} projectId={projectId} onChange={reload} /> : (
+        ) : selected ? <GigDetail key={selected.id} gig={selected} projectId={projectId} onChange={()=>reload(v=>v+1)} /> : (
           <Panel className="p-6 text-sm text-text-muted">Pick a gig.</Panel>
         )}
       </section>
     </div>
+    </WorkerNames.Provider>
   );
 }
 
@@ -628,23 +690,27 @@ function GigDetail({ gig, projectId, onChange }: { gig: Gig; projectId: string; 
   const [actionErr, setActionErr] = useState<string | null>(null);
   const [cancelOpen, setCancelOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState("");
+  const names = useContext(WorkerNames);
+  const [retry,setRetry]=useState(0);
   useEffect(() => {
+    const controller = new AbortController();
     setActionErr(null);
-    api<{ gig: Gig }>(`/gigs/${gig.id}`, projectId).then((d) => setFull(d.gig)).catch((e) => {
-      setFull(gig);
-      setActionErr((e as Error).message);
-    });
-  }, [gig.id, projectId, gig]);
-  const g = full || gig;
-
+    api<{ gig: Gig }>(`/gigs/${gig.id}`, projectId,{signal:controller.signal}).then(d=>{
+      if(d.gig?.id!==gig.id) throw Error("Gig details did not match the selection.");
+      if(!controller.signal.aborted)setFull(d.gig);
+    }).catch(e=>{if(!controller.signal.aborted)setActionErr(e.message)});
+    return ()=>controller.abort();
+  }, [gig.id, projectId, retry]);
+  if(!full || full.id!==gig.id) return <Panel className="p-4">{actionErr ? <div role="alert">{actionErr} <Button onClick={()=>setRetry(v=>v+1)}>Retry</Button></div> : "Loading gig…"}</Panel>;
+  const g = full;
   const doAction = async (path: string, body: unknown) => {
     setBusy(true);
     setActionErr(null);
     try {
-      await api(`/gigs/${gig.id}/${path}`, projectId, { method: "POST", body: JSON.stringify(body || {}) });
+      const updated = await api<{gig?:Gig}>(`/gigs/${g.id}/${path}`, projectId, { method: "POST", body: JSON.stringify(body || {}) });
       onChange();
-      const d = await api<{ gig: Gig }>(`/gigs/${gig.id}`, projectId);
-      setFull(d.gig);
+      if(updated.gig?.id===g.id) setFull(updated.gig);
+      else {setFull(null);setRetry(v=>v+1)}
       return true;
     } catch (e) { setActionErr((e as Error).message); return false; } finally { setBusy(false); }
   };
@@ -691,7 +757,8 @@ function GigDetail({ gig, projectId, onChange }: { gig: Gig; projectId: string; 
         </Panel>
       )}
 
-      <Financials key={g.id} gigId={g.id} status={g.status} projectId={projectId} api={api} files={Array.from(new Set([...(g.submissions||[]),...(g.submission?[g.submission]:[]),...(g.assignments||[]).flatMap(a=>a.submission?[a.submission]:[])].flatMap(s=>s.attachment_file_ids||[]))).map(id=>({id,name:`Delivered file ${id}`}))} />
+      <SubmissionReview key={`${g.id}-${g.status}-${g.submission?.id}`} gig={g} projectId={projectId} busy={busy} onAction={doAction} />
+      <GigFinancials gig={g} projectId={projectId} />
 
       <div>
         <h3 className="text-sm font-semibold text-text-muted uppercase tracking-wide">Composition</h3>
@@ -703,6 +770,7 @@ function GigDetail({ gig, projectId, onChange }: { gig: Gig; projectId: string; 
                 <div className="font-medium text-text">{c.instruction_name || `Instruction ${i + 1}`}</div>
                 <div className="text-xs text-text-muted">{c.instruction_kind}{c.result_key ? ` -> ${c.result_key}` : ""}</div>
                 <div className="truncate text-text">{summariseBody(c.instruction_kind, c.rendered_body)}</div>
+                <MediaFiles projectId={projectId} body={c.rendered_body} />
               </div>
             </div>
           ))}
@@ -716,11 +784,11 @@ function GigDetail({ gig, projectId, onChange }: { gig: Gig; projectId: string; 
           {(g.assignments || []).map((a) => (
             <div key={a.id} className="p-3 text-sm flex items-center justify-between gap-3">
               <div>
-                Worker #{a.worker_id} <Pill tone={a.status === "submitted" ? "info" : "default"}>{a.status}</Pill>
+                {names[a.worker_id] || `Worker #${a.worker_id}`} <Pill tone={a.status === "submitted" ? "info" : "default"}>{a.status}</Pill>
                 {a.mode && <span className="ml-2 text-xs text-text-muted">{a.mode}</span>}
                 {a.submitted_at && <span className="ml-2 text-xs text-text-muted">submitted {formatDate(a.submitted_at)}</span>}
               </div>
-              {a.worker_url && (
+              {a.worker_url && ["offered","accepted","submitted"].includes(a.status) && (
                 <a className="text-accent text-xs underline" target="_blank" rel="noreferrer" href={a.worker_url}>worker link</a>
               )}
             </div>
@@ -740,7 +808,7 @@ function GigDetail({ gig, projectId, onChange }: { gig: Gig; projectId: string; 
                   mode,
                   notify_worker: notifyWorker,
                   public_domain_id: publicDomainId || undefined,
-                }).then(() => setAssigning(false))
+                }).then(saved => {if(saved)setAssigning(false)})
               }
             />
           ) : (
@@ -751,16 +819,14 @@ function GigDetail({ gig, projectId, onChange }: { gig: Gig; projectId: string; 
         </div>
       )}
 
-      <SubmissionReview gig={g} projectId={projectId} busy={busy} onAction={doAction} />
-
       <div className="flex gap-2">
         {(g.status === "open" || g.status === "offered" || g.status === "accepted") && (
           cancelOpen ? (
             <Panel className="w-full p-3 space-y-2">
-              <label className="block text-sm font-medium text-text">Cancel gig</label>
+              <label className="block text-sm font-medium text-text">Cancel “{g.title}” (#{g.id})?</label>
               <Field value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} placeholder="Reason (optional)" />
               <div className="flex gap-2">
-                <Button disabled={busy} tone="danger" onClick={() => doAction("cancel", { reason: cancelReason.trim() }).then(() => setCancelOpen(false))}>Confirm cancel</Button>
+                <Button disabled={busy} tone="danger" onClick={() => doAction("cancel", { reason: cancelReason.trim() }).then(saved => {if(saved)setCancelOpen(false)})}>Confirm cancel</Button>
                 <Button disabled={busy} tone="ghost" onClick={() => setCancelOpen(false)}>Keep gig</Button>
               </div>
             </Panel>
@@ -771,19 +837,34 @@ function GigDetail({ gig, projectId, onChange }: { gig: Gig; projectId: string; 
   );
 }
 
+function GigFinancials({gig,projectId}:{gig:Gig;projectId:string}) {
+  const [files,setFiles] = useState<StorageFile[]>([]);
+  const ids=gig.submissions?.find(s=>s.id===gig.accepted_submission_id)?.attachment_file_ids?.join(",") || "";
+  useEffect(()=>{
+    const controller=new AbortController();
+    setFiles([]);
+    if(ids)storageApi<{files:StorageFile[]}>(`/files?ids=${ids}`,projectId,{signal:controller.signal})
+      .then(d=>{if(!controller.signal.aborted)setFiles(d.files||[])})
+      .catch(()=>{if(!controller.signal.aborted)setFiles(ids.split(",").map(id=>({id:Number(id),name:`File #${id}`,folder:""})))});
+    return ()=>controller.abort();
+  },[ids,projectId]);
+  return <Financials gigId={gig.id} status={gig.status} projectId={projectId} api={api} files={files} />;
+}
+
 function SubmissionReview({
   gig, projectId, busy, onAction,
 }: {
   gig: Gig;
   projectId: string;
   busy: boolean;
-  onAction: (path: string, body: unknown) => Promise<void>;
+  onAction: (path: string, body: unknown) => Promise<boolean>;
 }) {
   const submissions = useMemo(() => {
     if (gig.submissions?.length) return gig.submissions;
     return gig.submission ? [gig.submission] : [];
   }, [gig.submissions, gig.submission]);
-  const [selectedSubmissionId, setSelectedSubmissionId] = useState<number | null>(null);
+  const names = useContext(WorkerNames);
+  const [selectedSubmissionId, setSelectedSubmissionId] = useState<number | null>(gig.accepted_submission_id ?? gig.submission?.id ?? null);
   useEffect(() => {
     if (!submissions.length) {
       setSelectedSubmissionId(null);
@@ -794,6 +875,9 @@ function SubmissionReview({
     }
   }, [submissions, selectedSubmissionId]);
   const submission = submissions.find((item) => item.id === selectedSubmissionId) || submissions[0];
+  const assignment = gig.assignments?.find(a=>a.id===submission?.assignment_id);
+  const accepted = submission?.id != null && gig.accepted_submission_id===submission.id;
+  const actionable = gig.status==="submitted" && assignment?.status==="submitted";
   const payload = submission?.payload || gig.result || {};
   const responses = useMemo(() => instructionResponsesFromPayload(payload), [payload]);
   const extraEntries = useMemo(
@@ -806,7 +890,7 @@ function SubmissionReview({
   const [fileErr, setFileErr] = useState<string | null>(null);
   const [acceptNotes, setAcceptNotes] = useState("");
   const [rejectReason, setRejectReason] = useState("");
-  const [reopen, setReopen] = useState(true);
+  useEffect(()=>{setRejectReason(""); setAcceptNotes("")},[submission?.id]);
 
   useEffect(() => {
     if (!fileKey) {
@@ -836,12 +920,12 @@ function SubmissionReview({
       <div className="p-3 bg-bg-subtle border-b border-border flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-sm font-semibold text-text-muted uppercase tracking-wide">
-            {gig.status === "reviewed" ? "Accepted submission" : "Submission"}
+            {accepted ? "Accepted submission" : "Submission"}
           </h3>
           <div className="mt-1 text-xs text-text-muted">
             {submission ? (
               <>
-                #{submission.id} from assignment #{submission.assignment_id}
+                #{submission.id} from {assignment ? names[assignment.worker_id] || `Worker #${assignment.worker_id}` : `assignment #${submission.assignment_id}`}
                 {submission.channel ? ` via ${submission.channel}` : ""}
                 {submission.submitted_at ? ` · ${formatDate(submission.submitted_at)}` : ""}
               </>
@@ -850,22 +934,32 @@ function SubmissionReview({
             )}
           </div>
         </div>
-        {gig.status === "submitted" && <Pill tone="info">awaiting review</Pill>}
-        {gig.status === "reviewed" && <Pill tone="success">accepted</Pill>}
+        {actionable && <Pill tone="info">awaiting review</Pill>}
+        {accepted && <Pill tone="success">accepted</Pill>}
+        {gig.status==="reviewed" && !gig.accepted_submission_id && <Pill tone="warn">Historical review · accepted revision unknown</Pill>}
+        {!accepted && !actionable && assignment && <Pill>History · {assignment.status}</Pill>}
       </div>
 
       {submissions.length > 1 && (
         <div className="flex gap-2 overflow-x-auto p-3 border-b border-border bg-bg">
-          {submissions.map((item) => (
-            <Button
-              key={item.id}
-              tone={item.id === submission?.id ? "primary" : "secondary"}
-              size="xs"
-              onClick={() => setSelectedSubmissionId(item.id)}
-            >
-              Submission #{item.id} · assignment #{item.assignment_id}
-            </Button>
-          ))}
+          {submissions.map((item) => {
+            const owner = gig.assignments?.find(a => a.id === item.assignment_id);
+            const label = owner ? names[owner.worker_id] || `Worker #${owner.worker_id}` : `Assignment #${item.assignment_id}`;
+            const pending = owner?.status === "submitted" && owner.submission?.id === item.id;
+            return (
+              <Button
+                key={item.id}
+                tone={item.id === submission?.id ? "primary" : "secondary"}
+                size="xs"
+                disabled={busy}
+                onClick={() => setSelectedSubmissionId(item.id)}
+              >
+                {label} · #{item.id}
+                {item.submitted_at && ` · ${formatDate(item.submitted_at)}`}
+                {item.id === gig.accepted_submission_id ? " · Accepted" : pending ? " · Pending" : ""}
+              </Button>
+            );
+          })}
         </div>
       )}
 
@@ -917,6 +1011,7 @@ function SubmissionReview({
                   <SubmissionFileLink key={id} id={id} meta={files[id]} projectId={projectId} />
                 ))}
               </div>
+              {accepted && submission.attachment_file_ids.map(id=><MediaPreview key={id} id={id} projectId={projectId}/>)}
               {fileErr && <div className="mt-2 text-xs text-yellow">Could not load file metadata: {fileErr}</div>}
             </div>
           ) : null}
@@ -939,14 +1034,14 @@ function SubmissionReview({
             <div className="text-sm text-text-muted">The worker submitted without notes, result fields, or files.</div>
           )}
 
-          {gig.status === "submitted" && (
+          {actionable && (
             <div className="pt-3 border-t border-border space-y-3">
               <Field
                 as="textarea"
                 value={acceptNotes}
                 onChange={(e) => setAcceptNotes(e.target.value)}
                 rows={2}
-                placeholder="Acceptance notes for CRM timeline"
+                placeholder="Acceptance notes (optional)"
               />
               <div className="flex flex-wrap gap-2">
                 <Button
@@ -963,18 +1058,13 @@ function SubmissionReview({
                   placeholder="Rejection reason"
                   className="min-w-[220px] flex-1"
                 />
-                <label className="flex items-center gap-2 text-sm text-text-muted">
-                  <input type="checkbox" checked={reopen} onChange={(e) => setReopen(e.target.checked)} />
-                  Reopen gig
-                </label>
-                <Button
-                  disabled={busy || !rejectReason.trim()}
-                  onClick={() => onAction("reject", { submission_id: submission?.id, reason: rejectReason.trim(), reopen })}
-                  tone="danger"
-                  size="md"
-                >
-                  Reject submission
-                </Button>
+                <p className="w-full text-xs text-text-muted">
+                  {assignment.access_active === false
+                    ? "This link has expired or been revoked. To request a revision, reopen the gig and assign a new link."
+                    : "Request changes to keep this worker and show feedback on their page. Reopening ends their access and keeps other pending submissions available."}
+                </p>
+                <Button disabled={busy || !rejectReason.trim() || assignment.access_active === false} onClick={()=>onAction("reject",{submission_id:submission.id,reason:rejectReason.trim(),reopen:false})}>Request changes</Button>
+                <Button disabled={busy || !rejectReason.trim()} tone="danger" onClick={()=>onAction("reject",{submission_id:submission.id,reason:rejectReason.trim(),reopen:true})}>Reject and reopen</Button>
               </div>
             </div>
           )}
@@ -1098,27 +1188,40 @@ function NewGigForm({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  useEffect(() => {
-    api<{ templates: Template[] }>("/templates?include_archived=false", projectId)
-      .then((d) => {
-        const active = (d.templates || []).filter((t) => t.current_version?.status === "active");
+  const [loadError,setLoadError]=useState("");
+  const [loading,setLoading]=useState(true);
+  const [retry,setRetry]=useState(0);
+  useEffect(()=>{
+    const controller=new AbortController();
+    const opts={signal:controller.signal};
+    setLoading(true);setLoadError("");
+    Promise.allSettled([
+      api<{templates:Template[]}>("/templates?include_archived=false",projectId,opts),
+      api<{instructions:Instruction[]}>("/instructions?include_archived=false",projectId,opts),
+      api<{offers:StandardOffer[]}>("/offers?status=active",projectId,opts)
+    ]).then(([t,i,o])=>{
+      if(controller.signal.aborted)return;
+      if(t.status==="fulfilled"){
+        const active=(t.value.templates||[]).filter(row=>row.current_version?.status==="active");
         setTemplates(active);
-        if (!templateId && active[0]) setTemplateId(String(active[0].id));
-      })
-      .catch(() => setTemplates([]));
-    api<{ instructions: Instruction[] }>("/instructions?include_archived=false", projectId)
-      .then((d) => setInstructions(d.instructions || []))
-      .catch(() => setInstructions([]));
-    api<{ offers: StandardOffer[] }>("/offers?status=active", projectId)
-      .then((d) => {
-        setOffers(d.offers || []);
-        if (!offerId && d.offers?.[0]) {
-          setOfferId(String(d.offers[0].id));
-          const first = d.offers[0].packages?.find((p) => p.active);
-          if (first) { setPackageId(String(first.id)); setQuantity(String(first.quantity || 1)); }
+        setTemplateId(id=>id||(active[0]?String(active[0].id):""));
+      }
+      if(i.status==="fulfilled")setInstructions(i.value.instructions||[]);
+      if(o.status==="fulfilled"){
+        const items=o.value.offers||[];
+        setOffers(items);
+        if(!offerId && items.length){
+          setOfferId(String(items[0].id));
+          const first=items[0].packages?.find(p=>p.active);
+          if(first){setPackageId(String(first.id));setQuantity(String(first.quantity||1))}
         }
-      }).catch(() => setOffers([]));
-  }, [projectId, templateId, offerId]);
+      }
+      const failed=[t,i,o].flatMap((response,index)=>response.status==="rejected"?[["templates","instructions","offers"][index]]:[]);
+      if(failed.length)setLoadError(`Could not load ${failed.join(", ")}.`);
+      setLoading(false);
+    });
+    return ()=>controller.abort();
+  },[projectId,retry]);
 
   const selectedTemplate = templates.find((t) => String(t.id) === templateId);
   const selectedOffer = offers.find((o) => String(o.id) === offerId);
@@ -1174,7 +1277,9 @@ function NewGigForm({
         <h2 className="text-lg font-semibold">Create gig</h2>
         <Button type="button" onClick={onCancel} tone="ghost">Cancel</Button>
       </div>
-      <Segmented
+      {loading && <p className="text-sm text-text-muted">Loading library…</p>}
+      {loadError && <p role="alert" className="text-sm text-red">{loadError} <Button type="button" onClick={()=>setRetry(v=>v+1)}>Retry</Button></p>}
+      <Segmented<typeof mode>
         value={mode}
         onChange={setMode}
         options={[
@@ -1677,18 +1782,6 @@ function renderPayloadValue(value: unknown, files: Record<number, StorageFile>, 
   );
 }
 
-function formatBytes(bytes?: number): string {
-  if (!bytes || bytes <= 0) return "";
-  const units = ["B", "KB", "MB", "GB"];
-  let value = bytes;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit += 1;
-  }
-  return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
-}
-
 function summariseBody(kind: string, body: Record<string, unknown>): string {
   const spec = asRecord(body.response);
   const note = asRecord(spec?.note);
@@ -1785,20 +1878,25 @@ function RatesTab({ projectId }: { projectId: string }) {
   const [scopeType,setScopeType]=useState<"grade"|"worker">("grade"); const [scopeId,setScopeId]=useState(""); const [templateId,setTemplateId]=useState(""); const [packageId,setPackageId]=useState(""); const [model,setModel]=useState("fixed"); const [amount,setAmount]=useState(""); const [currency,setCurrency]=useState("EUR"); const [unit,setUnit]=useState(""); const [busy,setBusy]=useState(false); const [err,setErr]=useState<string|null>(null);
   const [profileWorkerId,setProfileWorkerId]=useState(""); const [profileGradeId,setProfileGradeId]=useState("");
   const reload=useCallback(async()=>{try{const [g,r,w,t,o]=await Promise.all([api<{pay_grades:PayGrade[]}>("/pay-grades?include_inactive=true",projectId),api<{rates:RateCard[]}>("/rates?include_archived=true",projectId),api<{workers:Worker[]}>("/workers?include_contact=true",projectId),api<{templates:Template[]}>("/templates",projectId),api<{offers:StandardOffer[]}>("/offers",projectId)]);setGrades(g.pay_grades||[]);setRates(r.rates||[]);setWorkers(w.workers||[]);setTemplates(t.templates||[]);setOffers(o.offers||[]);}catch(e){setErr((e as Error).message);}},[projectId]); useEffect(()=>{reload();},[reload]);
-  const addGrade=async(e:React.FormEvent)=>{e.preventDefault();setBusy(true);setErr(null);try{await api("/pay-grades",projectId,{method:"POST",body:JSON.stringify({name:gradeName,rank:Number(gradeRank),default_pricing_model:gradeAmount?"fixed":undefined,default_amount_minor:gradeAmount?Number(gradeAmount):undefined,currency:gradeAmount?gradeCurrency:undefined})});setGradeName("");setGradeAmount("");await reload();}catch(e2){setErr((e2 as Error).message);}finally{setBusy(false);}};
-  const addRate=async(e:React.FormEvent)=>{e.preventDefault();setBusy(true);setErr(null);try{const body:Record<string,unknown>={pricing_model:model,amount_minor:Number(amount),currency,unit:unit||undefined,template_id:templateId?Number(templateId):undefined,offer_package_id:packageId?Number(packageId):undefined};body[scopeType==="grade"?"pay_grade_id":"worker_id"]=Number(scopeId);await api("/rates",projectId,{method:"POST",body:JSON.stringify(body)});setAmount("");await reload();}catch(e2){setErr((e2 as Error).message);}finally{setBusy(false);}};
+  const addGrade=async(e:React.FormEvent)=>{e.preventDefault();setBusy(true);setErr(null);try{await api("/pay-grades",projectId,{method:"POST",body:JSON.stringify({name:gradeName,rank:Number(gradeRank),default_pricing_model:gradeAmount?"fixed":undefined,default_amount_minor:gradeAmount?minor(gradeAmount,gradeCurrency):undefined,currency:gradeAmount?gradeCurrency:undefined})});setGradeName("");setGradeAmount("");await reload();}catch(e2){setErr((e2 as Error).message);}finally{setBusy(false);}};
+  const addRate=async(e:React.FormEvent)=>{e.preventDefault();setBusy(true);setErr(null);try{const body:Record<string,unknown>={pricing_model:model,amount_minor:minor(amount,currency),currency,unit:unit||undefined,template_id:templateId?Number(templateId):undefined,offer_package_id:packageId?Number(packageId):undefined};body[scopeType==="grade"?"pay_grade_id":"worker_id"]=Number(scopeId);await api("/rates",projectId,{method:"POST",body:JSON.stringify(body)});setAmount("");await reload();}catch(e2){setErr((e2 as Error).message);}finally{setBusy(false);}};
   const assignGrade=async(e:React.FormEvent)=>{e.preventDefault();setBusy(true);setErr(null);try{await api(`/workers/${profileWorkerId}/pay-grade`,projectId,{method:"PUT",body:JSON.stringify({pay_grade_id:Number(profileGradeId)})});setProfileWorkerId("");setProfileGradeId("");await reload();}catch(e2){setErr((e2 as Error).message);}finally{setBusy(false);}};
   const allPackages=offers.flatMap((o)=>(o.packages||[]).filter((p)=>p.active).map((p)=>({...p,offerName:o.name})));
-  return <div className="p-5 space-y-5"><div><h2 className="text-xl font-semibold">Pay grades and rate cards</h2><p className="text-sm text-text-muted">Worker commercial levels are separate from skill proficiency. Specific rates override general defaults.</p></div>{err&&<div className="text-red text-sm border border-red/30 bg-red/10 rounded p-3">{err}</div>}<Panel className="p-4"><form onSubmit={assignGrade} className="flex flex-wrap items-end gap-2"><div className="min-w-56 flex-1"><div className="text-xs text-text-muted mb-1">Worker</div><Field as="select" value={profileWorkerId} onChange={(e)=>setProfileWorkerId(e.target.value)} required><option value="">Select worker…</option>{workers.map((w)=><option key={w.id} value={w.id}>{contactName(w.contact||{id:w.contact_id})}{w.pay_profile?.pay_grade?` · ${w.pay_profile.pay_grade.name}`:" · no grade"}</option>)}</Field></div><div className="min-w-48 flex-1"><div className="text-xs text-text-muted mb-1">Commercial level</div><Field as="select" value={profileGradeId} onChange={(e)=>setProfileGradeId(e.target.value)} required><option value="">Select grade…</option>{grades.filter((g)=>g.active).map((g)=><option key={g.id} value={g.id}>{g.name}</option>)}</Field></div><Button disabled={busy||!profileWorkerId||!profileGradeId} tone="primary">Assign grade</Button></form></Panel><div className="grid grid-cols-1 xl:grid-cols-2 gap-4"><Panel className="p-4"><form onSubmit={addGrade} className="space-y-3"><h3 className="font-semibold">Add pay grade</h3><div className="grid grid-cols-2 gap-2"><Field value={gradeName} onChange={(e)=>setGradeName(e.target.value)} placeholder="Standard, Senior…" required/><Field type="number" value={gradeRank} onChange={(e)=>setGradeRank(e.target.value)} placeholder="Rank"/><Field type="number" min="0" value={gradeAmount} onChange={(e)=>setGradeAmount(e.target.value)} placeholder="General default (minor units)"/><Field value={gradeCurrency} onChange={(e)=>setGradeCurrency(e.target.value.toUpperCase())} maxLength={3}/></div><Button disabled={busy} tone="primary">Add grade</Button></form><div className="mt-4 divide-y divide-border">{grades.map((g)=><div key={g.id} className="py-2 flex justify-between"><div><span className="font-medium">L{g.rank} · {g.name}</span><div className="text-xs text-text-muted">/{g.slug}</div></div><span className="text-sm">{g.default_amount_minor?formatMoneyMinor(g.default_amount_minor,g.currency||"EUR"):"No general default"}</span></div>)}</div></Panel><Panel className="p-4"><form onSubmit={addRate} className="space-y-3"><h3 className="font-semibold">Add effective rate</h3><div className="grid grid-cols-2 gap-2"><Field as="select" value={scopeType} onChange={(e)=>{setScopeType(e.target.value as "grade"|"worker");setScopeId("");}}><option value="grade">Pay grade</option><option value="worker">Worker override</option></Field><Field as="select" value={scopeId} onChange={(e)=>setScopeId(e.target.value)} required><option value="">Select…</option>{scopeType==="grade"?grades.filter((g)=>g.active).map((g)=><option key={g.id} value={g.id}>{g.name}</option>):workers.map((w)=><option key={w.id} value={w.id}>{contactName(w.contact||{id:w.contact_id})}</option>)}</Field><Field as="select" value={templateId} onChange={(e)=>{setTemplateId(e.target.value);setPackageId("");}}><option value="">General / any template</option>{templates.map((t)=><option key={t.id} value={t.id}>{t.name}</option>)}</Field><Field as="select" value={packageId} onChange={(e)=>{setPackageId(e.target.value);setTemplateId("");}}><option value="">No package override</option>{allPackages.map((p)=><option key={p.id} value={p.id}>{p.offerName} · {p.name}</option>)}</Field><Field as="select" value={model} onChange={(e)=>setModel(e.target.value)}>{["fixed","hourly","per_unit","daily","milestone","recurring"].map((m)=><option key={m}>{m}</option>)}</Field><Field value={unit} onChange={(e)=>setUnit(e.target.value)} placeholder="Unit (optional)"/><Field type="number" min="0" value={amount} onChange={(e)=>setAmount(e.target.value)} placeholder="Amount in minor units" required/><Field value={currency} onChange={(e)=>setCurrency(e.target.value.toUpperCase())} maxLength={3} required/></div><Button disabled={busy} tone="primary">Set rate</Button></form></Panel></div><Panel className="overflow-hidden"><div className="p-3 border-b border-border font-semibold">Rate history</div><div className="divide-y divide-border">{rates.map((r)=><div key={r.id} className="p-3 grid grid-cols-[1fr_auto] gap-3"><div><span className="font-medium">{r.worker_id?`Worker #${r.worker_id}`:`Grade #${r.pay_grade_id}`}</span><div className="text-xs text-text-muted">{r.offer_package_id?`Package #${r.offer_package_id}`:r.template_id?`Template #${r.template_id}`:"General"} · {r.pricing_model}{r.unit?`/${r.unit}`:""} · {r.source}</div></div><div className="text-right"><div>{formatMoneyMinor(r.amount_minor,r.currency)}</div><Pill tone={r.status==="active"?"success":"default"}>{r.status}</Pill></div></div>)}</div></Panel></div>;
+  return <div className="p-5 space-y-5"><div><h2 className="text-xl font-semibold">Pay grades and rate cards</h2><p className="text-sm text-text-muted">Worker commercial levels are separate from skill proficiency. Specific rates override general defaults.</p></div>{err&&<div className="text-red text-sm border border-red/30 bg-red/10 rounded p-3">{err}</div>}<Panel className="p-4"><form onSubmit={assignGrade} className="flex flex-wrap items-end gap-2"><div className="min-w-56 flex-1"><div className="text-xs text-text-muted mb-1">Worker</div><Field as="select" value={profileWorkerId} onChange={(e)=>setProfileWorkerId(e.target.value)} required><option value="">Select worker…</option>{workers.map((w)=><option key={w.id} value={w.id}>{contactName(w.contact||{id:w.contact_id})}{w.pay_profile?.pay_grade?` · ${w.pay_profile.pay_grade.name}`:" · no grade"}</option>)}</Field></div><div className="min-w-48 flex-1"><div className="text-xs text-text-muted mb-1">Commercial level</div><Field as="select" value={profileGradeId} onChange={(e)=>setProfileGradeId(e.target.value)} required><option value="">Select grade…</option>{grades.filter((g)=>g.active).map((g)=><option key={g.id} value={g.id}>{g.name}</option>)}</Field></div><Button disabled={busy||!profileWorkerId||!profileGradeId} tone="primary">Assign grade</Button></form></Panel><div className="grid grid-cols-1 xl:grid-cols-2 gap-4"><Panel className="p-4"><form onSubmit={addGrade} className="space-y-3"><h3 className="font-semibold">Add pay grade</h3><div className="grid grid-cols-2 gap-2"><Field value={gradeName} onChange={(e)=>setGradeName(e.target.value)} placeholder="Standard, Senior…" required/><Field type="number" value={gradeRank} onChange={(e)=>setGradeRank(e.target.value)} placeholder="Rank"/><Field type="number" min="0" step="any" aria-label="Default fee" value={gradeAmount} onChange={(e)=>setGradeAmount(e.target.value)} placeholder={`Default fee (${gradeCurrency})`}/><Field value={gradeCurrency} onChange={(e)=>setGradeCurrency(e.target.value.toUpperCase())} maxLength={3}/></div><Button disabled={busy} tone="primary">Add grade</Button></form><div className="mt-4 divide-y divide-border">{grades.map((g)=><div key={g.id} className="py-2 flex justify-between"><div><span className="font-medium">L{g.rank} · {g.name}</span><div className="text-xs text-text-muted">/{g.slug}</div></div><span className="text-sm">{g.default_amount_minor?formatMoneyMinor(g.default_amount_minor,g.currency||"EUR"):"No general default"}</span></div>)}</div></Panel><Panel className="p-4"><form onSubmit={addRate} className="space-y-3"><h3 className="font-semibold">Add effective rate</h3><div className="grid grid-cols-2 gap-2"><Field as="select" value={scopeType} onChange={(e)=>{setScopeType(e.target.value as "grade"|"worker");setScopeId("");}}><option value="grade">Pay grade</option><option value="worker">Worker override</option></Field><Field as="select" value={scopeId} onChange={(e)=>setScopeId(e.target.value)} required><option value="">Select…</option>{scopeType==="grade"?grades.filter((g)=>g.active).map((g)=><option key={g.id} value={g.id}>{g.name}</option>):workers.map((w)=><option key={w.id} value={w.id}>{contactName(w.contact||{id:w.contact_id})}</option>)}</Field><Field as="select" value={templateId} onChange={(e)=>{setTemplateId(e.target.value);setPackageId("");}}><option value="">General / any template</option>{templates.map((t)=><option key={t.id} value={t.id}>{t.name}</option>)}</Field><Field as="select" value={packageId} onChange={(e)=>{setPackageId(e.target.value);setTemplateId("");}}><option value="">No package override</option>{allPackages.map((p)=><option key={p.id} value={p.id}>{p.offerName} · {p.name}</option>)}</Field><Field as="select" value={model} onChange={(e)=>setModel(e.target.value)}>{["fixed","hourly","per_unit","daily","milestone","recurring"].map((m)=><option key={m}>{m}</option>)}</Field><Field value={unit} onChange={(e)=>setUnit(e.target.value)} placeholder="Unit (optional)"/><Field type="number" min="0" step="any" aria-label="Rate amount" value={amount} onChange={(e)=>setAmount(e.target.value)} placeholder={`Amount (${currency})`} required/><Field value={currency} onChange={(e)=>setCurrency(e.target.value.toUpperCase())} maxLength={3} required/></div><Button disabled={busy} tone="primary">Set rate</Button></form></Panel></div><Panel className="overflow-hidden"><div className="p-3 border-b border-border font-semibold">Rate history</div><div className="divide-y divide-border">{rates.map((r)=><div key={r.id} className="p-3 grid grid-cols-[1fr_auto] gap-3"><div><span className="font-medium">{r.worker_id?`Worker #${r.worker_id}`:`Grade #${r.pay_grade_id}`}</span><div className="text-xs text-text-muted">{r.offer_package_id?`Package #${r.offer_package_id}`:r.template_id?`Template #${r.template_id}`:"General"} · {r.pricing_model}{r.unit?`/${r.unit}`:""} · {r.source}</div></div><div className="text-right"><div>{formatMoneyMinor(r.amount_minor,r.currency)}</div><Pill tone={r.status==="active"?"success":"default"}>{r.status}</Pill></div></div>)}</div></Panel></div>;
 }
 
 // ─── Marketplace ────────────────────────────────────────────────
 
+function currencyPreview(value:string,currency:string) {
+  try {return value ? formatMoneyMinor(minor(value,currency),currency) : "Unspecified"}
+  catch {return "Check precision"}
+}
+
 function MarketplaceTab({projectId}:{projectId:string}){
   const [jobs,setJobs]=useState<JobPost[]>([]);const [contracts,setContracts]=useState<ContractRecord[]>([]);const [title,setTitle]=useState("");const [description,setDescription]=useState("");const [budgetMin,setBudgetMin]=useState("");const [budgetMax,setBudgetMax]=useState("");const [currency,setCurrency]=useState("EUR");const [visibility,setVisibility]=useState("private");const [busy,setBusy]=useState(false);const [err,setErr]=useState<string|null>(null);
   const reload=useCallback(async()=>{try{const [j,c]=await Promise.all([api<{job_posts:JobPost[]}>("/job-posts",projectId),api<{contracts:ContractRecord[]}>("/contracts",projectId)]);setJobs(j.job_posts||[]);setContracts(c.contracts||[]);}catch(e){setErr((e as Error).message);}},[projectId]);useEffect(()=>{reload();},[reload]);
-  const create=async(e:React.FormEvent)=>{e.preventDefault();setBusy(true);setErr(null);try{await api("/job-posts",projectId,{method:"POST",body:JSON.stringify({title,description,budget_min_minor:budgetMin?Number(budgetMin):undefined,budget_max_minor:budgetMax?Number(budgetMax):undefined,currency:(budgetMin||budgetMax)?currency:undefined,visibility,publish:true,pricing_models:["fixed","hourly"]})});setTitle("");setDescription("");setBudgetMin("");setBudgetMax("");await reload();}catch(e2){setErr((e2 as Error).message);}finally{setBusy(false);}};
-  return <div className="p-5 space-y-5"><div><h2 className="text-xl font-semibold">Marketplace</h2><p className="text-sm text-text-muted">Demand-first job posts and accepted contracts. Provider proposals can be submitted through MCP or the HTTP API.</p></div>{err&&<div className="text-red text-sm border border-red/30 bg-red/10 rounded p-3">{err}</div>}<div className="grid grid-cols-1 xl:grid-cols-[380px_1fr] gap-4"><Panel className="p-4"><form onSubmit={create} className="space-y-2"><h3 className="font-semibold">Post a job</h3><Field value={title} onChange={(e)=>setTitle(e.target.value)} placeholder="Job title" required/><Field as="textarea" rows={4} value={description} onChange={(e)=>setDescription(e.target.value)} placeholder="Scope and deliverables"/><div className="grid grid-cols-3 gap-2"><Field type="number" min="0" value={budgetMin} onChange={(e)=>setBudgetMin(e.target.value)} placeholder="Min"/><Field type="number" min="0" value={budgetMax} onChange={(e)=>setBudgetMax(e.target.value)} placeholder="Max"/><Field value={currency} onChange={(e)=>setCurrency(e.target.value.toUpperCase())} maxLength={3}/></div><Field as="select" value={visibility} onChange={(e)=>setVisibility(e.target.value)}><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></Field><Button disabled={busy} tone="primary">Publish job</Button></form></Panel><Panel className="overflow-hidden"><div className="p-3 border-b border-border font-semibold">Job posts</div><div className="divide-y divide-border">{jobs.length===0&&<div className="p-4 text-sm text-text-muted">No job posts.</div>}{jobs.map((j)=><div key={j.id} className="p-3"><div className="flex justify-between gap-2"><span className="font-medium">{j.title}</span><Pill tone={j.status==="open"?"success":"default"}>{j.status}</Pill></div><div className="text-xs text-text-muted mt-1">{j.visibility}{j.budget_max_minor?` · ${formatMoneyMinor(j.budget_min_minor||0,j.currency||"EUR")}–${formatMoneyMinor(j.budget_max_minor,j.currency||"EUR")}`:""}</div></div>)}</div></Panel></div><Panel className="overflow-hidden"><div className="p-3 border-b border-border font-semibold">Contracts</div><div className="divide-y divide-border">{contracts.length===0&&<div className="p-4 text-sm text-text-muted">No contracts yet.</div>}{contracts.map((c)=><div key={c.id} className="p-3 flex justify-between gap-3"><div><div className="font-medium">{c.title}</div><div className="text-xs text-text-muted">{c.source_type} · {c.pricing_model} · worker {c.worker_id||"unassigned"} · {c.milestones?.length||0} milestones</div></div><div className="text-right"><Pill tone={c.status==="active"?"success":"default"}>{c.status}</Pill><div className="text-sm mt-1">{formatMoneyMinor(c.worker_amount_minor||0,c.currency)}</div></div></div>)}</div></Panel></div>;
+  const create=async(e:React.FormEvent)=>{e.preventDefault();setBusy(true);setErr(null);try{await api("/job-posts",projectId,{method:"POST",body:JSON.stringify({title,description,budget_min_minor:budgetMin?minor(budgetMin,currency):undefined,budget_max_minor:budgetMax?minor(budgetMax,currency):undefined,currency:(budgetMin||budgetMax)?currency:undefined,visibility,publish:true,pricing_models:["fixed","hourly"]})});setTitle("");setDescription("");setBudgetMin("");setBudgetMax("");await reload();}catch(e2){setErr((e2 as Error).message);}finally{setBusy(false);}};
+  return <div className="p-5 space-y-5"><div><h2 className="text-xl font-semibold">Marketplace</h2><p className="text-sm text-text-muted">Demand-first job posts and accepted contracts. Provider proposals can be submitted through MCP or the HTTP API.</p></div>{err&&<div className="text-red text-sm border border-red/30 bg-red/10 rounded p-3">{err}</div>}<div className="grid grid-cols-1 xl:grid-cols-[380px_1fr] gap-4"><Panel className="p-4"><form onSubmit={create} className="space-y-2"><h3 className="font-semibold">Post a job</h3><Field value={title} onChange={(e)=>setTitle(e.target.value)} placeholder="Job title" required/><Field as="textarea" rows={4} value={description} onChange={(e)=>setDescription(e.target.value)} placeholder="Scope and deliverables"/><div className="text-sm">Budget in {currency}</div><div className="grid grid-cols-3 gap-2"><Field type="number" min="0" step="any" aria-label="Minimum budget" value={budgetMin} onChange={(e)=>setBudgetMin(e.target.value)} placeholder="Min"/><Field type="number" min="0" step="any" aria-label="Maximum budget" value={budgetMax} onChange={(e)=>setBudgetMax(e.target.value)} placeholder="Max"/><Field value={currency} onChange={(e)=>setCurrency(e.target.value.toUpperCase())} maxLength={3}/></div><Field as="select" value={visibility} onChange={(e)=>setVisibility(e.target.value)}><option value="private">Private</option><option value="unlisted">Unlisted</option><option value="public">Public</option></Field>{(budgetMin||budgetMax) && <p className="text-xs text-text-muted">{currencyPreview(budgetMin,currency)} – {currencyPreview(budgetMax,currency)}</p>}<Button disabled={busy} tone="primary">Publish job</Button></form></Panel><Panel className="overflow-hidden"><div className="p-3 border-b border-border font-semibold">Job posts</div><div className="divide-y divide-border">{jobs.length===0&&<div className="p-4 text-sm text-text-muted">No job posts.</div>}{jobs.map((j)=><div key={j.id} className="p-3"><div className="flex justify-between gap-2"><span className="font-medium">{j.title}</span><Pill tone={j.status==="open"?"success":"default"}>{j.status}</Pill></div><div className="text-xs text-text-muted mt-1">{j.visibility}{j.budget_max_minor?` · ${formatMoneyMinor(j.budget_min_minor||0,j.currency||"EUR")}–${formatMoneyMinor(j.budget_max_minor,j.currency||"EUR")}`:""}</div></div>)}</div></Panel></div><Panel className="overflow-hidden"><div className="p-3 border-b border-border font-semibold">Contracts</div><div className="divide-y divide-border">{contracts.length===0&&<div className="p-4 text-sm text-text-muted">No contracts yet.</div>}{contracts.map((c)=><div key={c.id} className="p-3 flex justify-between gap-3"><div><div className="font-medium">{c.title}</div><div className="text-xs text-text-muted">{c.source_type} · {c.pricing_model} · worker {c.worker_id||"unassigned"} · {c.milestones?.length||0} milestones</div></div><div className="text-right"><Pill tone={c.status==="active"?"success":"default"}>{c.status}</Pill><div className="text-sm mt-1">{formatMoneyMinor(c.worker_amount_minor||0,c.currency)}</div></div></div>)}</div></Panel></div>;
 }
 
 // ─── Templates ──────────────────────────────────────────────────
@@ -2014,6 +2112,84 @@ function NewTemplateForm({ projectId, onDone }: { projectId: string; onDone: () 
 
 // ─── Instructions ───────────────────────────────────────────────
 
+type MediaDetails = {
+  connected: boolean;
+  storage_install_id: number;
+  file?: StorageFile;
+  pending?: boolean;
+  media?: { title?: string; description?: string; alt_text?: string; duration_ms?: number; width?: number; height?: number;
+    video_codec?: string; audio_codec?: string; transcript_status?: string; probe_status?: string;
+    thumbnail?: number; waveform?: number; is_image?: boolean; has_video?: boolean; has_audio?: boolean };
+  transcript?: { text?: string; language?: string; status: string;
+    segments?: Array<{start_ms:number; text:string; speaker?:string}> };
+  transcript_error?: string;
+};
+
+function timecode(ms:number) {
+  const seconds=Math.max(0,Math.floor(ms/1000));
+  return `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,"0")}`;
+}
+
+function MediaFiles({body,projectId}:{body:Record<string,unknown>;projectId:string}) {
+  const ids=new Set<number>();
+  collectFileIdsFromValue(body,ids);
+  return <>{Array.from(ids).map(id=><MediaPreview key={id} id={id} projectId={projectId}/>)}</>;
+}
+
+// Fetch details only on expansion, so a large instruction library stays lightweight.
+function MediaPreview({id,projectId}:{id:number;projectId:string}) {
+  const connected=useContext(MediaConnected);
+  const [open,setOpen]=useState(false);
+  const [data,setData]=useState<MediaDetails>();
+  const [error,setError]=useState("");
+  const [revision,refresh]=useState(0);
+  const player=useRef<HTMLMediaElement|null>(null);
+  useEffect(()=>{
+    if(!connected || !open)return;
+    const controller=new AbortController();
+    setError(""); setData(undefined);
+    api<MediaDetails>(`/media?file_id=${id}`,projectId,{signal:controller.signal})
+      .then(value=>{if(!controller.signal.aborted)setData(value)})
+      .catch(e=>{if(!controller.signal.aborted)setError(e.message)});
+    return ()=>controller.abort();
+  },[connected,open,id,projectId,revision]);
+  if(!connected)return null;
+  const url=(fid:number)=>`${STORAGE_API}/files/${fid}/content?project_id=${encodeURIComponent(projectId)}&install_id=${data?.storage_install_id}`;
+  const m=data?.media,t=data?.transcript;
+  const type=data?.file?.content_type?.split("/")[0];
+  const image=type==="image"||m?.is_image;
+  const video=type==="video"||m?.has_video;
+  const audio=type==="audio"||m?.has_audio;
+  const meta=[m?.duration_ms?timecode(m.duration_ms):"",m?.width&&m.height?`${m.width} × ${m.height}`:"",m?.video_codec,m?.audio_codec,formatBytes(data?.file?.size_bytes)].filter(Boolean);
+  return <div className="mt-2 min-w-0 text-xs">
+    <button type="button" className="text-accent font-medium py-1" aria-expanded={open} onClick={()=>setOpen(!open)}>
+      {open?"Hide media":"Media & transcript"} · #{id}
+    </button>
+    {open && <div className="rounded border border-border bg-bg p-3 space-y-2 break-words">
+      {error ? <p role="alert" className="text-red">{error}</p> : !data ? <p>Loading media…</p> : !data.connected ? <p>Media disconnected.</p> : <>
+        <a className="font-medium text-accent underline" href={url(id)} target="_blank" rel="noreferrer">{m?.title||data.file?.name||`File #${id}`}</a>
+        <p className="text-text-muted">{meta.join(" · ")}</p>
+        {image ? <img src={url(m?.thumbnail||id)} alt={m?.alt_text||data.file?.name||""} className="w-full max-h-60 rounded object-contain"/> :
+          video ? <video ref={el=>{player.current=el}} className="w-full max-h-72 rounded bg-black" controls playsInline preload="metadata" poster={m?.thumbnail?url(m.thumbnail):undefined} src={url(id)}/> :
+          audio ? <>{m?.waveform ? <img src={url(m.waveform)} alt="Audio waveform" className="w-full"/>:null}<audio ref={el=>{player.current=el}} className="w-full" controls preload="metadata" src={url(id)}/></>:null}
+        {m?.description && <p className="whitespace-pre-wrap">{m.description}</p>}
+        {!m ? <p>{data.pending?"Waiting for media metadata.":"No Media record yet."}</p> :
+          m.probe_status && m.probe_status!=="ok" ? <p>Indexing · {m.probe_status}</p> : null}
+        {(audio || video || t) && <>
+          <h4 className="font-semibold">Transcript {t?.language && `· ${t.language}`}</h4>
+          <div className="max-h-60 overflow-y-auto space-y-2 leading-relaxed">
+            {data.transcript_error || (Array.isArray(t?.segments) && t.segments.length ? t.segments.map((seg,i)=>
+              <p key={i}><button type="button" className="font-mono text-accent underline mr-2" onClick={()=>{if(player.current)player.current.currentTime=seg.start_ms/1000}}>{timecode(seg.start_ms)}</button>
+              {seg.speaker && <strong>{seg.speaker} </strong>}{seg.text}</p>) :
+              <p className="whitespace-pre-wrap">{t?.text || t?.status || m?.transcript_status || "No transcript available."}</p>)}
+          </div>
+        </>}
+      </>}
+      <Button type="button" size="xs" onClick={()=>refresh(v=>v+1)}>Refresh media</Button>
+    </div>}
+  </div>;
+}
+
 function InstructionsTab({ projectId }: { projectId: string }) {
   const [items, setItems] = useState<Instruction[] | null>(null);
   const [kind, setKind] = useState<string>("");
@@ -2075,7 +2251,7 @@ function InstructionsTab({ projectId }: { projectId: string }) {
             {list.map((i) => (
               <Panel key={i.id} className="p-3 flex items-start gap-2">
                 <span className="text-accent mt-0.5"><Icon name={kindIcon(i.kind)} /></span>
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <div className="text-sm truncate">{i.name}</div>
                   <div className="text-xs text-text-muted truncate">/{i.slug} · {i.kind}</div>
                   {i.current_version && (
@@ -2090,6 +2266,7 @@ function InstructionsTab({ projectId }: { projectId: string }) {
                       {summariseBody(i.kind, i.current_version.body)}
                     </div>
                   )}
+                  {i.current_version?.body && <MediaFiles body={i.current_version.body} projectId={projectId}/>}
                   <div className="mt-2 flex flex-wrap gap-1">
                     {ALL_KINDS.includes(i.kind) && (
                       <Button
@@ -2436,6 +2613,7 @@ function StorageFilePicker({
             </div>
             <Button type="button" onClick={() => onSelect(null)} size="xs">Clear</Button>
           </div>
+          <MediaPreview key={selected.id} id={selected.id} projectId={projectId}/>
           {kind === "image" && (
             <img
               src={selected.url || `${STORAGE_API}/files/${selected.id}/content?project_id=${encodeURIComponent(projectId)}`}
@@ -2638,7 +2816,7 @@ function storageParentFolder(folder: string): string {
   return parts.length ? `/${parts.join("/")}/` : "";
 }
 
-function formatBytes(n: number): string {
+function formatBytes(n = 0): string {
   if (!n) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
   let value = n;
@@ -3139,10 +3317,4 @@ function toDateTimeLocal(iso?: string): string {
   if (Number.isNaN(date.getTime())) return "";
   const offset = date.getTimezoneOffset() * 60_000;
   return new Date(date.getTime() - offset).toISOString().slice(0, 16);
-}
-
-function formatMoneyMinor(amountMinor: number, currency: string): string {
-  const amount = Number(amountMinor || 0) / 100;
-  try { return new Intl.NumberFormat(undefined, { style: "currency", currency: currency || "USD" }).format(amount); }
-  catch { return `${currency || ""} ${amount.toFixed(2)}`.trim(); }
 }

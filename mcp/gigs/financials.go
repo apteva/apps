@@ -571,7 +571,7 @@ func validateFinancialReferences(ctx *sdk.AppCtx, pid string, gid int64, v *fina
 	}
 
 	allowed := map[int64]bool{}
-	rows, e := ctx.AppDB().Query(`SELECT s.attachment_file_ids_json FROM gig_submissions s JOIN gig_assignments a ON a.id=s.assignment_id JOIN gigs g ON g.id=a.gig_id WHERE a.gig_id=? AND a.status='reviewed' AND s.payload_json=g.result_json`, gid)
+	rows, e := ctx.AppDB().Query(`SELECT s.attachment_file_ids_json FROM gig_submissions s JOIN gig_assignments a ON a.id=s.assignment_id JOIN gigs g ON g.id=a.gig_id WHERE a.gig_id=? AND a.status='reviewed' AND s.id=g.accepted_submission_id`, gid)
 	if e != nil {
 		return e
 	}

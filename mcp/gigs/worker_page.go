@@ -314,6 +314,13 @@ func workerPageHTML(token string) string {
         "</div>" +
 	        "<div class='summary'>" + escapeHTML(summaryText()) + "</div>";
       shell.appendChild(hero);
+      if (gig.revision_feedback) {
+        const feedback = document.createElement("section");
+        feedback.className = "offer";
+        feedback.innerHTML = "<h2>Changes requested</h2><div class='text'></div>";
+        feedback.lastElementChild.textContent = gig.revision_feedback;
+        shell.appendChild(feedback);
+      }
 
 	      if (gig.assignment_status === "offered") {
 	        shell.appendChild(renderOffer());
@@ -1137,11 +1144,12 @@ func workerPageHTML(token string) string {
 	      return d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 	    }
 	    function formatMoney(amountMinor, currency) {
-	      const amount = Number(amountMinor || 0) / 100;
-	      try { return new Intl.NumberFormat([], { style: "currency", currency: currency || "USD" }).format(amount); }
-	      catch (_) { return (currency || "") + " " + amount.toFixed(2); }
-	    }
-	    function publicWorkerURL(path) {
+	      try {
+          const formatter = new Intl.NumberFormat([], { style: "currency", currency });
+          return formatter.format(amountMinor / 10 ** formatter.resolvedOptions().maximumFractionDigits);
+        } catch { return String(amountMinor) + " " + currency + " minor units"; }
+      }
+      function publicWorkerURL(path) {
 	      const exp = Math.floor(Date.now() / 1000) + 86400;
 	      const url = new URL(API + path, window.location.origin);
           const selector = new URLSearchParams(window.location.search).get("install_id");
@@ -1340,6 +1348,7 @@ func jsString(s string) string {
 // ─── API: gig JSON, submit, upload ──────────────────────────────────
 
 type workerGigPayload struct {
+	RevisionFeedback   string              `json:"revision_feedback,omitempty"`
 	GigID              int64               `json:"gig_id"`
 	Title              string              `json:"title"`
 	ScheduledFor       string              `json:"scheduled_for,omitempty"`
@@ -1443,8 +1452,15 @@ func (a *App) handleWorkerGigJSON(w http.ResponseWriter, r *http.Request, token 
 		rendered = append(rendered, m)
 	}
 
+	var feedback string
+	if status == "accepted" {
+		if err := ctx.AppDB().QueryRow(`SELECT COALESCE(revision_feedback,'') FROM gig_assignments WHERE id=?`, assignID).Scan(&feedback); err != nil {
+			httpErr(w, 500, err.Error())
+			return
+		}
+	}
 	httpJSON(w, map[string]any{
-		"gig": workerGigPayload{
+		"gig": workerGigPayload{RevisionFeedback: feedback,
 			GigID:            g.ID,
 			Title:            g.Title,
 			ScheduledFor:     g.ScheduledFor,
@@ -1661,10 +1677,7 @@ func (a *App) handleWorkerDecline(w http.ResponseWriter, r *http.Request, token 
 		httpErr(w, http.StatusConflict, "this offer changed; reload the page")
 		return
 	}
-	if _, err = tx.Exec(`UPDATE gigs SET status=CASE
-		WHEN EXISTS (SELECT 1 FROM gig_assignments WHERE gig_id=? AND status='accepted') THEN 'accepted'
-		WHEN EXISTS (SELECT 1 FROM gig_assignments WHERE gig_id=? AND status='offered') THEN 'offered'
-		ELSE 'open' END, updated_at=CURRENT_TIMESTAMP WHERE id=? AND project_id=?`, gigID, gigID, gigID, pid); err != nil {
+	if _, err = refreshReviewStatus(tx, gigID); err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1768,14 +1781,12 @@ func (a *App) handleWorkerSubmit(w http.ResponseWriter, r *http.Request, token s
 		return
 	}
 	if mode == "first-come" {
-		var other int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM gig_submissions s
-			JOIN gig_assignments a ON a.id=s.assignment_id
-			WHERE a.gig_id=? AND a.id<>?`, gigID, assignID).Scan(&other); err != nil {
+		other, err := otherWorkerSubmitted(tx, gigID, assignID)
+		if err != nil {
 			httpErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if other > 0 {
+		if other {
 			httpErr(w, http.StatusConflict, "this first-come gig was already submitted by another worker")
 			return
 		}
@@ -1798,9 +1809,9 @@ func (a *App) handleWorkerSubmit(w http.ResponseWriter, r *http.Request, token s
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	res, err := tx.Exec(`UPDATE gig_assignments SET status='submitted', responded_at=COALESCE(responded_at,CURRENT_TIMESTAMP),
+	res, err := tx.Exec(`UPDATE gig_assignments SET status='submitted', revision_feedback=NULL, responded_at=COALESCE(responded_at,CURRENT_TIMESTAMP),
 		submitted_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('accepted','submitted')
-		AND token_revoked_at IS NULL`, assignID)
+		AND token_revoked_at IS NULL AND (token_expires_at IS NULL OR datetime(token_expires_at)>datetime('now'))`, assignID)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1819,8 +1830,8 @@ func (a *App) handleWorkerSubmit(w http.ResponseWriter, r *http.Request, token s
 		return
 	}
 	if mode == "first-come" {
-		if _, err := tx.Exec(`UPDATE gig_assignments SET status='withdrawn', token_revoked_at=CURRENT_TIMESTAMP
-			WHERE gig_id=? AND id<>? AND status IN ('offered','accepted')`, gigID, assignID); err != nil {
+		if _, err := tx.Exec(`UPDATE gig_assignments SET status='withdrawn', token_revoked_at=CURRENT_TIMESTAMP,withdrawn_by_submission=?
+ WHERE gig_id=? AND id<>? AND status IN ('offered','accepted')`, submissionID, gigID, assignID); err != nil {
 			httpErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -2314,10 +2325,9 @@ func validateSubmissionAttachments(db *sql.DB, assignmentID int64, ids []int64) 
 
 // ─── Inbound reply handler ──────────────────────────────────────────
 //
-// Subscribed to crm.contact.message_received. When a worker replies on
+// Subscribed to conversation.message.received. When a worker replies on
 // the conversation we opened for their assignment, parse the body and
-// (when possible) create a submission. Otherwise reply via CRM with a
-// "please open the link" nudge.
+// create a submission only for a matching, unambiguous inbound activity.
 
 func (a *App) handleContactMessageReceived(ctx *sdk.AppCtx, evt sdk.Event) error {
 	d := evt.Data
@@ -2333,33 +2343,36 @@ func (a *App) handleContactMessageReceived(ctx *sdk.AppCtx, evt sdk.Event) error
 	}
 	contactID := int64Cast(d["contact_id"])
 	convoID := int64Cast(d["conversation_id"])
-	body := strOf(d["body"])
-	if contactID == 0 || body == "" {
+	activityID := int64Cast(d["activity_id"])
+	if contactID <= 0 || convoID <= 0 || activityID <= 0 || boolArg(d, "is_auto_generated", false) || (evt.SourceApp != "" && evt.SourceApp != "crm") {
 		return nil
 	}
-
-	// Find an open assignment for this contact, optionally narrowed
-	// to the inbound conversation thread.
+	if evt.SourceInstallID > 0 {
+		bound, err := financeBinding(ctx, "contacts")
+		if err != nil {
+			return err
+		}
+		if bound != evt.SourceInstallID {
+			return nil
+		}
+	}
+	// Fail closed on ambiguous threads. The CRM event contains IDs, not the message text.
 	var assignID, gigID, workerID int64
 	var mode string
-	q := `SELECT a.id, a.gig_id, a.worker_id, COALESCE(a.mode,'direct')
-	      FROM gig_assignments a
-	      JOIN workers w ON w.id = a.worker_id
-	      JOIN gigs g ON g.id=a.gig_id
-	      WHERE w.contact_id=? AND w.project_id=? AND g.project_id=?
-	        AND a.status IN ('accepted','submitted')
-	        AND g.status IN ('accepted','submitted')
-	        AND a.token_revoked_at IS NULL
-	        AND (a.token_expires_at IS NULL OR datetime(a.token_expires_at)>datetime('now'))`
-	args := []any{contactID, pid, pid}
-	if convoID > 0 {
-		q += ` AND (a.crm_conversation_id=? OR a.crm_conversation_id IS NULL)`
-		args = append(args, convoID)
-	}
-	q += ` ORDER BY a.offered_at DESC LIMIT 1`
-	if err := ctx.AppDB().QueryRow(q, args...).Scan(&assignID, &gigID, &workerID, &mode); errors.Is(err, sql.ErrNoRows) {
+	q := `SELECT MIN(a.id),a.gig_id,a.worker_id,COALESCE(a.mode,'direct')
+ FROM gig_assignments a JOIN workers w ON w.id=a.worker_id JOIN gigs g ON g.id=a.gig_id
+ WHERE w.contact_id=? AND w.project_id=? AND g.project_id=? AND a.crm_conversation_id=?
+ AND a.status IN ('accepted','submitted') AND g.status IN ('accepted','submitted')
+ AND a.token_revoked_at IS NULL AND (a.token_expires_at IS NULL OR datetime(a.token_expires_at)>datetime('now'))
+ AND NOT EXISTS (SELECT 1 FROM gig_inbound_replies WHERE project_id=? AND activity_id=?)
+ HAVING COUNT(*)=1`
+	if err := ctx.AppDB().QueryRow(q, contactID, pid, pid, convoID, pid, activityID).Scan(&assignID, &gigID, &workerID, &mode); errors.Is(err, sql.ErrNoRows) {
 		return nil
 	} else if err != nil {
+		return err
+	}
+	body, err := crmInboundText(ctx, pid, contactID, convoID, activityID)
+	if err != nil || body == "" {
 		return err
 	}
 
@@ -2374,18 +2387,7 @@ func (a *App) handleContactMessageReceived(ctx *sdk.AppCtx, evt sdk.Event) error
 	_ = parseJSON(schemaJSON, &schema)
 	payload, ok := parseReplyToSubmission(schema, body, boolFromConfig(ctx, "lenient_inbound_parsing", true))
 	if !ok {
-		// Schema needs structured fields we couldn't extract — nudge
-		// the worker to open the link.
-		var token, publicBaseURL string
-		_ = ctx.AppDB().QueryRow(
-			`SELECT magic_token, COALESCE(public_base_url,'') FROM gig_assignments WHERE id=?`, assignID,
-		).Scan(&token, &publicBaseURL)
-		workerURL, err := buildWorkerURL(ctx, token, publicBaseURL)
-		if err != nil {
-			return err
-		}
-		nudge := "Thanks — to submit this, please open: " + workerURL
-		_, _ = crmSendMessage(ctx, pid, contactID, nudge, "", "")
+		// Do not turn unrelated correspondence into an outbound notification.
 		return nil
 	}
 	if err := validateSubmission(ctx.AppDB(), gigID, assignID, payload); err != nil {
@@ -2396,6 +2398,13 @@ func (a *App) handleContactMessageReceived(ctx *sdk.AppCtx, evt sdk.Event) error
 		return err
 	}
 	defer tx.Rollback()
+	claim, err := tx.Exec(`INSERT INTO gig_inbound_replies(project_id,activity_id) VALUES(?,?) ON CONFLICT DO NOTHING`, pid, activityID)
+	if err != nil {
+		return err
+	}
+	if n, err := claim.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
 	markedOverdue, err := markLateSubmissionOverdueTx(tx, pid, gigID)
 	if err != nil {
 		return err
@@ -2405,13 +2414,11 @@ func (a *App) handleContactMessageReceived(ctx *sdk.AppCtx, evt sdk.Event) error
 		return err
 	}
 	if mode == "first-come" {
-		var other int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM gig_submissions s
-			JOIN gig_assignments a ON a.id=s.assignment_id
-			WHERE a.gig_id=? AND a.id<>?`, gigID, assignID).Scan(&other); err != nil {
+		other, err := otherWorkerSubmitted(tx, gigID, assignID)
+		if err != nil {
 			return err
 		}
-		if other > 0 {
+		if other {
 			return nil
 		}
 	}
@@ -2427,8 +2434,8 @@ func (a *App) handleContactMessageReceived(ctx *sdk.AppCtx, evt sdk.Event) error
 		return err
 	}
 	res, err := tx.Exec(
-		`UPDATE gig_assignments SET status='submitted', responded_at=COALESCE(responded_at,CURRENT_TIMESTAMP), submitted_at=CURRENT_TIMESTAMP
-		 WHERE id=? AND status IN ('accepted','submitted') AND token_revoked_at IS NULL`,
+		`UPDATE gig_assignments SET status='submitted', revision_feedback=NULL, responded_at=COALESCE(responded_at,CURRENT_TIMESTAMP), submitted_at=CURRENT_TIMESTAMP
+		 WHERE id=? AND status IN ('accepted','submitted') AND token_revoked_at IS NULL AND (token_expires_at IS NULL OR datetime(token_expires_at)>datetime('now'))`,
 		assignID,
 	)
 	if err != nil {
@@ -2446,8 +2453,8 @@ func (a *App) handleContactMessageReceived(ctx *sdk.AppCtx, evt sdk.Event) error
 		return err
 	}
 	if mode == "first-come" {
-		if _, err := tx.Exec(`UPDATE gig_assignments SET status='withdrawn', token_revoked_at=CURRENT_TIMESTAMP
-			WHERE gig_id=? AND id<>? AND status IN ('offered','accepted')`, gigID, assignID); err != nil {
+		if _, err := tx.Exec(`UPDATE gig_assignments SET status='withdrawn', token_revoked_at=CURRENT_TIMESTAMP,withdrawn_by_submission=?
+ WHERE gig_id=? AND id<>? AND status IN ('offered','accepted')`, submissionID, gigID, assignID); err != nil {
 			return err
 		}
 	}

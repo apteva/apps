@@ -3,7 +3,7 @@ module github.com/apteva/apps/mcp/gigs
 go 1.25.1
 
 require (
-	github.com/apteva/app-sdk v0.77.0
+	github.com/apteva/app-sdk v0.131.1
 	github.com/google/uuid v1.6.0
 	github.com/yuin/goldmark v1.7.8
 	modernc.org/sqlite v1.50.0

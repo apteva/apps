@@ -1,4 +1,4 @@
-# Gigs (v0.5.2)
+# Gigs
 
 Gigs is a generic work marketplace and execution engine. Agents can define
 standard services and packages, know the usual customer offer and worker pay,
@@ -230,6 +230,10 @@ assignment and as a `gig_event`, and returns the gig to an earlier status
   logging go through `crm.contacts_send_message` / `contacts_log_activity`.
 - `storage` (required) — image/audio/video instruction media and worker submissions live
   under `/.gigs/` (configurable).
+- `media` (optional) — bind Media to the same Storage installation as Gigs.
+  The instruction library, file picker and gig details can then show previews,
+  duration, resolution, descriptions and available transcripts. Select a
+  timestamp to seek. Opening a preview never requests transcription.
 - `catalog` (required) — owns customer-facing products and immutable sell-side
   prices. Publishing an offer synchronizes its service product and package
   prices there.
@@ -245,6 +249,19 @@ assignment and as a `gig_event`, and returns the gig to an earlier status
 Gigs has no direct dependency on Checkout or Billing. Checkout is a payment
 entry point and Billing is the customer receivables ledger; both operate
 through Catalog/Orders rather than becoming part of worker compensation.
+
+## Media and accepted uploads
+
+Use Gigs 0.7.0 and Media 0.17.2 or newer for automatic indexing of newly accepted audio, video and
+image uploads. Gigs queues the approved revision when Media is connected.
+Media verifies the project, Storage file and checksum before indexing it.
+The existing hidden folder stays hidden from general discovery. Gigs does
+not queue drafts, rejected revisions or historical approvals. Files remain
+in Storage and review can finish even when Media is unavailable.
+
+Media's processing settings determine whether it generates descriptions and
+transcripts. The dashboard reads them on demand. They are never added to
+the public worker page.
 
 ## Public worker links
 
@@ -271,7 +288,11 @@ payload includes `gig_id`, `assignment_id`, `worker_id`, `submission_id`,
 `gig.reviewed` with `gig_id`, `worker_id`, and the accepted `submission_id`.
 
 Lightweight gigs (yes/no, short text) also accept thread replies via the
-`crm.contact.message_received` event handler.
+`conversation.message.received` event handler. A reply must identify one active
+assignment by contact and conversation. Replayed events are ignored.
+
+Request changes while the worker's link is active. If access has expired,
+reopen the gig and issue a new assignment with a valid access window.
 
 ## Local development
 
