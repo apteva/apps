@@ -3,7 +3,7 @@
 package main
 
 // Tier 3: the improvement loop against a real agent and real models. This is
-// the operator's half of scenarios/01-improvement-loop.yaml and runs only
+// the operator's half of scenarios/01-training-loop.yaml and runs only
 // under `apteva test`, which owns the server, the apps and the agent.
 //
 // The agent's directive names the four answers but not the shop's policy, so
@@ -222,7 +222,7 @@ func t3Env(name, fallback string) string {
 	return fallback
 }
 
-func TestScenario_ImprovementLoop(t *testing.T) {
+func TestScenario_TrainingLoop(t *testing.T) {
 	o := newT3Operator(t)
 	provider, model := t3Env("EVALS_T3_AGENT_PROVIDER", ""), t3Env("EVALS_T3_AGENT_MODEL", "")
 	proposer := t3Env("EVALS_T3_PROPOSER_MODEL", "kimi-k3.1-pro")
@@ -245,7 +245,7 @@ func TestScenario_ImprovementLoop(t *testing.T) {
 	}
 
 	var item Improvement
-	o.must("POST", o.evals("/improvements"), map[string]any{"suite_id": suite.ID, "agent_id": o.agent, "repetitions": repetitions,
+	o.must("POST", o.evals("/trainings"), map[string]any{"suite_id": suite.ID, "agent_id": o.agent, "repetitions": repetitions,
 		"proposer_model": proposer, "provider": provider, "model": model}, &item)
 	t.Logf("improvement %s started: agent provider=%q model=%q, proposer=%s, %d repetitions", item.ID, item.Provider, item.Model, item.ProposerModel, repetitions)
 
@@ -255,7 +255,7 @@ func TestScenario_ImprovementLoop(t *testing.T) {
 			t.Fatalf("the improvement was still %s after 70 minutes", item.Status)
 		}
 		time.Sleep(10 * time.Second)
-		o.must("GET", o.evals("/improvements/"+item.ID), nil, &item)
+		o.must("GET", o.evals("/trainings/"+item.ID), nil, &item)
 		if item.Status != last {
 			t.Logf("status: %s", item.Status)
 			last = item.Status
@@ -307,14 +307,14 @@ func TestScenario_ImprovementLoop(t *testing.T) {
 
 	// The operator approves. Cost and latency trade-offs are accepted
 	// explicitly when the gate asks for it, as the panel does.
-	o.must("POST", o.evals("/improvements/"+item.ID+"/promote"), map[string]any{"accept_tradeoffs": len(gate.NeedsAcceptance) > 0, "note": "Tier 3 approval"}, &item)
+	o.must("POST", o.evals("/trainings/"+item.ID+"/promote"), map[string]any{"accept_tradeoffs": len(gate.NeedsAcceptance) > 0, "note": "Tier 3 approval"}, &item)
 	if item.Status != improvementPromoted {
 		t.Fatalf("status after approval = %s", item.Status)
 	}
 	if got := o.directive(); got != strings.TrimSpace(item.CandidateDirective) {
 		t.Fatalf("the live agent does not carry the approved directive:\n%s", got)
 	}
-	o.must("POST", o.evals("/improvements/"+item.ID+"/rollback"), map[string]any{"note": "Tier 3 rollback"}, &item)
+	o.must("POST", o.evals("/trainings/"+item.ID+"/rollback"), map[string]any{"note": "Tier 3 rollback"}, &item)
 	if item.Status != improvementRolled {
 		t.Fatalf("status after rollback = %s", item.Status)
 	}

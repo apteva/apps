@@ -1,13 +1,13 @@
 # Evals
 
-## Improving an agent (0.12.0)
+## Training an agent (0.12.1)
 
 Evals can turn an agent's failures into a better directive and prove the change
 before it reaches the live agent.
 
 1. **Split the scenarios.** Mark about a third of an eval's scenarios `held_out`.
    The rest are the training scenarios.
-2. **Baseline.** `eval_improvement_start` (or *Improve an agent* in the panel)
+2. **Baseline.** `eval_training_start` (or *Train an agent* in the panel)
    runs the agent's current directive on the training scenarios.
 3. **Proposal.** A model reads the training results only: each failure (the
    task, the missed checks or goals, the final reply) and each task the agent
@@ -33,18 +33,18 @@ before it reaches the live agent.
    | `held_out_improved` | information | sets `generalizes` when held-out success also rose |
    | `held_out_looks` | information | counts how often this eval's held-out set has been used to decide |
 
-   A blocking failure ends the improvement as `blocked`. Otherwise it is `ready`.
+   A blocking failure ends the training round as `blocked`. Otherwise it is `ready`.
 6. **Approval.** Nothing is applied automatically. A person approves in the
-   panel (`POST /api/improvements/{id}/promote`, with `accept_tradeoffs` when a
+   panel (`POST /api/trainings/{id}/promote`, with `accept_tradeoffs` when a
    trade-off check failed). Evals then writes the directive with the ETag it
    read at the start, so an agent edited in the meantime is never overwritten.
    `rollback` restores the previous directive the same way. Promote, reject and
    roll back are HTTP routes for the panel and are deliberately not MCP tools:
-   an agent can start and read an improvement but cannot approve one.
+   an agent can start and read a training round but cannot approve one.
 
 Statuses: `baseline_running`, `proposing`, `comparing`, then `ready` or
 `blocked`; terminal `no_failures`, `promoted`, `rejected`, `rolled_back`,
-`cancelled`, `failed`. One improvement per agent and eval runs at a time.
+`cancelled`, `failed`. One training round per agent and eval runs at a time.
 
 Also new: `eval_compare` returns per-side statistics and a per-scenario
 regression list; experiments accept `case_filter` (`training`, `held_out`); run
@@ -56,12 +56,12 @@ it is used to decide, which `held_out_looks` makes visible.
 
 ### Tier 3 proof
 
-`scenarios/01-improvement-loop.yaml` runs the whole loop on a live agent with
+`scenarios/01-training-loop.yaml` runs the whole loop on a live agent with
 real models: a returns-desk agent that does not know the shop's policy, nine
 exact-answer scenarios (five training, four held out), approval and rollback.
 
 ```sh
-apteva test --provider opencode-go --model kimi-k3.1-pro scenarios/01-improvement-loop.yaml
+apteva test --provider opencode-go --model kimi-k3.1-pro scenarios/01-training-loop.yaml
 ```
 
 `EVALS_T3_AGENT_PROVIDER` / `EVALS_T3_AGENT_MODEL` run the eval agents on another

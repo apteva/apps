@@ -515,7 +515,7 @@ func (a *App) handleImprovements(w http.ResponseWriter, r *http.Request) {
 // on the HTTP API the panel uses. They are not agent tools: replacing a live
 // agent's directive needs a person.
 func (a *App) handleImprovement(w http.ResponseWriter, r *http.Request) {
-	parts := pathParts(r.URL.Path, "/api/improvements/")
+	parts := pathParts(r.URL.Path, "/api/trainings/")
 	if len(parts) == 0 || len(parts) > 2 {
 		http.NotFound(w, r)
 		return

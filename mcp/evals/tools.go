@@ -64,13 +64,13 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "eval_environment_list", Description: "List one page of saved environment summaries. Use environment_get on Environments for specifications.", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 200}, "cursor": map[string]any{"type": []string{"string", "null"}, "maxLength": 1024}}, "additionalProperties": false}, Handler: func(_ *sdk.AppCtx, args map[string]any) (any, error) { return a.svc.listEnvironments(args) }},
 		{Name: "eval_catalog", Description: "List agents, models, Environments, and supported assertion types.", InputSchema: objectSchema, Handler: func(*sdk.AppCtx, map[string]any) (any, error) { return a.svc.catalog() }},
 		{Name: "eval_suggestion_apply", Description: "Apply an accepted directive suggestion.", InputSchema: requiredSchema("id"), Handler: func(_ *sdk.AppCtx, args map[string]any) (any, error) { return a.svc.applySuggestion(str(args, "id")) }},
-		{Name: "eval_improvement_start", Description: "Start one improvement round for an agent on a suite that has both training and held-out cases. Evals runs the agent's current directive on the training cases, drafts a replacement directive from the failures (or tests candidate_directive if you supply one), then compares candidate and baseline on held-out cases. The live agent is not changed: a person approves or rejects the result in the Evals panel.", InputSchema: evalImprovementStartSchema, Handler: a.toolStartImprovement},
-		{Name: "eval_improvement_get", Description: "Get one improvement with its failures, candidate directive, scorecard and gate verdict.", InputSchema: requiredSchema("id"), Handler: a.toolGetImprovement},
-		{Name: "eval_improvement_list", Description: "List improvements, newest first, optionally for one suite.", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"suite_id": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 200}}, "additionalProperties": false}, Handler: func(_ *sdk.AppCtx, args map[string]any) (any, error) {
+		{Name: "eval_training_start", Description: "Start one training round for an agent on a suite that has both training and held-out cases. Evals runs the agent's current directive on the training cases, drafts a replacement directive from the failures (or tests candidate_directive if you supply one), then compares candidate and baseline on held-out cases. The live agent is not changed: a person approves or rejects the result in the Evals panel.", InputSchema: evalImprovementStartSchema, Handler: a.toolStartImprovement},
+		{Name: "eval_training_get", Description: "Get one training round with its failures, candidate directive, scorecard and gate verdict.", InputSchema: requiredSchema("id"), Handler: a.toolGetImprovement},
+		{Name: "eval_training_list", Description: "List training rounds, newest first, optionally for one suite.", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"suite_id": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 200}}, "additionalProperties": false}, Handler: func(_ *sdk.AppCtx, args map[string]any) (any, error) {
 			limit, _ := args["limit"].(float64)
 			return a.svc.db.listImprovements(str(args, "suite_id"), nil, int(limit))
 		}},
-		{Name: "eval_improvement_cancel", Description: "Stop a running improvement and its experiments. Does not affect the agent.", InputSchema: requiredSchema("id"), Handler: func(_ *sdk.AppCtx, args map[string]any) (any, error) { return a.svc.cancelImprovement(str(args, "id")) }},
+		{Name: "eval_training_cancel", Description: "Stop a running training round and its experiments. Does not affect the agent.", InputSchema: requiredSchema("id"), Handler: func(_ *sdk.AppCtx, args map[string]any) (any, error) { return a.svc.cancelImprovement(str(args, "id")) }},
 	}
 }
 
@@ -155,7 +155,7 @@ func (a *App) toolStartImprovement(_ *sdk.AppCtx, args map[string]any) (any, err
 func (a *App) toolGetImprovement(_ *sdk.AppCtx, args map[string]any) (any, error) {
 	item, err := a.svc.db.getImprovement(str(args, "id"))
 	if err == nil && item == nil {
-		err = errors.New("improvement not found")
+		err = errors.New("training round not found")
 	}
 	return item, err
 }
