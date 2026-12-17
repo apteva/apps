@@ -2,7 +2,7 @@ package main
 
 import "strings"
 
-const experimentSelect = `SELECT id,suite_id,suite_revision,name,trigger_type,status,targets_json,repetitions,judge_model,baseline_target,created_at,started_at,finished_at,error FROM eval_experiments`
+const experimentSelect = `SELECT id,suite_id,suite_revision,name,trigger_type,status,targets_json,repetitions,judge_model,baseline_target,case_filter,created_at,started_at,finished_at,error FROM eval_experiments`
 
 type historyQuery struct {
 	limit, offset     int
@@ -70,7 +70,7 @@ func (s store) history(q historyQuery) ([]Experiment, error) {
 
 type stats struct {
 	index, total, queued, running, passed, failed, errors, cancelled, cancelling, scored int
-	score, cost, tokens                                                                  float64
+	score, cost, tokens, duration, turns, toolCalls                                      float64
 }
 
 func newSummary(targets []Target) *Summary {
@@ -102,6 +102,9 @@ func (sum *Summary) add(g stats) {
 	t.AverageScore += g.score
 	t.AverageTokens += g.tokens
 	t.AverageCost += g.cost
+	t.AverageDurationMS += g.duration
+	t.AverageTurns += g.turns
+	t.AverageToolCalls += g.toolCalls
 }
 
 func (sum *Summary) finish() {
@@ -120,6 +123,9 @@ func (sum *Summary) finish() {
 			t.PassRate = float64(t.Passed) / float64(t.Runs)
 			t.AverageTokens /= float64(t.Runs)
 			t.AverageCost /= float64(t.Runs)
+			t.AverageDurationMS /= float64(t.Runs)
+			t.AverageTurns /= float64(t.Runs)
+			t.AverageToolCalls /= float64(t.Runs)
 		}
 	}
 }
@@ -153,7 +159,9 @@ func summarize(runs []Run, targets []Target) *Summary {
 			m := r.Execution.Metrics
 			g.cost = m.CostUSD
 			g.tokens = float64(m.TokensIn + m.TokensOut)
+			g.turns, g.toolCalls = float64(r.Execution.Turns), float64(m.ToolCalls)
 		}
+		g.duration = float64(runDurationMS(&r))
 		sum.add(g)
 	}
 	sum.finish()
@@ -172,7 +180,7 @@ func (s store) fillSummaries(exps []*Experiment) error {
 		ids[i] = e.ID
 	}
 	rows, err := s.db.Query(`SELECT experiment_id,target_index,count(*),sum(status='queued'),sum(status='running'),sum(status='pass'),sum(status='fail'),sum(status='error'),sum(status='cancelled'),sum(status='running' AND cancel_requested_at IS NOT NULL),
- count(overall_score),total(overall_score),total(cost_usd),total(tokens)
+ count(overall_score),total(overall_score),total(cost_usd),total(tokens),total(duration_ms),total(turns),total(tool_calls)
  FROM eval_runs WHERE experiment_id IN (?`+strings.Repeat(",?", len(ids)-1)+`) GROUP BY experiment_id,target_index`, ids...)
 	if err != nil {
 		return err
@@ -181,7 +189,7 @@ func (s store) fillSummaries(exps []*Experiment) error {
 	for rows.Next() {
 		var id string
 		var g stats
-		if err := rows.Scan(&id, &g.index, &g.total, &g.queued, &g.running, &g.passed, &g.failed, &g.errors, &g.cancelled, &g.cancelling, &g.scored, &g.score, &g.cost, &g.tokens); err != nil {
+		if err := rows.Scan(&id, &g.index, &g.total, &g.queued, &g.running, &g.passed, &g.failed, &g.errors, &g.cancelled, &g.cancelling, &g.scored, &g.score, &g.cost, &g.tokens, &g.duration, &g.turns, &g.toolCalls); err != nil {
 			return err
 		}
 		byID[id].add(g)

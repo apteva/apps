@@ -25,6 +25,7 @@ type workerState struct {
 	runnerMu    sync.Mutex
 	schedulerMu sync.Mutex
 	controlMu   sync.Mutex
+	improveMu   sync.Mutex
 	controls    map[string]*evalRunControl
 }
 
@@ -282,7 +283,24 @@ func evalAssertionTypes(environmentCatalog map[string]any) []string {
 	return result
 }
 
+// experimentOptions narrows an experiment to part of a suite.
+type experimentOptions struct {
+	// caseFilter is "", "training", "held_out" or "improvement".
+	caseFilter string
+	// skip leaves out case and target pairs that need no run.
+	skip func(Case, int) bool
+}
+
 func (s *service) createExperiment(suiteID, name, trigger string, targets []Target, repetitions, baseline int, judgeModel string) (*Experiment, error) {
+	return s.createExperimentWith(suiteID, name, trigger, targets, repetitions, baseline, judgeModel, experimentOptions{})
+}
+
+func (s *service) createExperimentWith(suiteID, name, trigger string, targets []Target, repetitions, baseline int, judgeModel string, options experimentOptions) (*Experiment, error) {
+	switch options.caseFilter {
+	case "", "training", "held_out", "improvement":
+	default:
+		return nil, errors.New("case_filter must be training or held_out")
+	}
 	suite, err := s.db.getSuite(strings.TrimSpace(suiteID))
 	if err != nil || suite == nil {
 		if err == nil {
@@ -325,6 +343,9 @@ func (s *service) createExperiment(suiteID, name, trigger string, targets []Targ
 		if !item.Enabled {
 			continue
 		}
+		if options.caseFilter == "training" && item.HeldOut || options.caseFilter == "held_out" && !item.HeldOut {
+			continue
+		}
 		if item.EnvironmentID == "" && len(item.Environment) == 0 {
 			item.EnvironmentID = suite.EnvironmentID
 		}
@@ -344,6 +365,9 @@ func (s *service) createExperiment(suiteID, name, trigger string, targets []Targ
 		cases = append(cases, item)
 	}
 	if len(cases) == 0 {
+		if options.caseFilter != "" {
+			return nil, fmt.Errorf("suite has no enabled %s cases", strings.ReplaceAll(options.caseFilter, "_", "-"))
+		}
 		return nil, errors.New("suite has no enabled cases")
 	}
 
@@ -383,14 +407,22 @@ func (s *service) createExperiment(suiteID, name, trigger string, targets []Targ
 				return nil, fmt.Errorf("target %d: agent not found", i)
 			}
 			targets[i].AgentName, targets[i].Directive, targets[i].DirectiveETag = agent.Name, agent.Directive, agent.DirectiveETag
+			if candidate := strings.TrimSpace(targets[i].CandidateDirective); candidate != "" {
+				// The judge and the stored snapshot must describe what actually ran.
+				targets[i].CandidateDirective, targets[i].Directive = candidate, candidate
+				targets[i].AgentName = agent.Name + " (candidate)"
+			}
+		}
+		if targets[i].Draft != nil && strings.TrimSpace(targets[i].CandidateDirective) != "" {
+			return nil, fmt.Errorf("target %d: candidate_directive applies to agent_id targets only", i)
 		}
 		if targets[i].Provider == "" && strings.Contains(targets[i].Model, "/") {
 			parts := strings.SplitN(targets[i].Model, "/", 2)
 			targets[i].Provider, targets[i].Model = parts[0], parts[1]
 		}
 	}
-	exp := &Experiment{ID: "exp_" + token(12), SuiteID: suite.ID, SuiteRevision: suite.Revision, Name: strings.TrimSpace(name), TriggerType: trigger, Status: "queued", Targets: targets, Repetitions: repetitions, JudgeModel: judgeModel, BaselineTarget: baseline, CreatedAt: time.Now().UTC()}
-	if err := s.db.createExperiment(exp, cases); err != nil {
+	exp := &Experiment{ID: "exp_" + token(12), SuiteID: suite.ID, SuiteRevision: suite.Revision, Name: strings.TrimSpace(name), TriggerType: trigger, Status: "queued", Targets: targets, Repetitions: repetitions, JudgeModel: judgeModel, BaselineTarget: baseline, CaseFilter: options.caseFilter, CreatedAt: time.Now().UTC()}
+	if err := s.db.createExperimentSkipping(exp, cases, options.skip); err != nil {
 		return nil, err
 	}
 	s.ctx.Emit("eval.experiment.created", map[string]any{"experiment_id": exp.ID, "suite_id": suite.ID, "trigger_type": trigger})

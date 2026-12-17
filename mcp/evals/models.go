@@ -43,9 +43,12 @@ type Case struct {
 	TimeoutSeconds int            `json:"timeout_seconds"`
 	MaxTurns       int            `json:"max_turns"`
 	Enabled        bool           `json:"enabled"`
-	Revision       int            `json:"revision"`
-	CreatedAt      time.Time      `json:"created_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
+	// HeldOut cases are excluded from the failures a change proposer reads and
+	// are the cases a candidate must not regress on before promotion.
+	HeldOut   bool      `json:"held_out"`
+	Revision  int       `json:"revision"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // Goal accepts both the historical string form and a weighted v2 object. The
@@ -150,6 +153,9 @@ type Target struct {
 	Model         string                 `json:"model,omitempty"`
 	Directive     string                 `json:"directive,omitempty"`
 	DirectiveETag string                 `json:"directive_etag,omitempty"`
+	// CandidateDirective runs an exact copy of agent_id with only its directive
+	// replaced. The live agent is never changed by an experiment.
+	CandidateDirective string `json:"candidate_directive,omitempty"`
 }
 
 type Experiment struct {
@@ -163,6 +169,7 @@ type Experiment struct {
 	Repetitions    int        `json:"repetitions"`
 	JudgeModel     string     `json:"judge_model,omitempty"`
 	BaselineTarget int        `json:"baseline_target"`
+	CaseFilter     string     `json:"case_filter,omitempty"`
 	CreatedAt      time.Time  `json:"created_at"`
 	StartedAt      *time.Time `json:"started_at,omitempty"`
 	FinishedAt     *time.Time `json:"finished_at,omitempty"`
@@ -335,6 +342,10 @@ type TargetSummary struct {
 	AverageScore  float64 `json:"average_score"`
 	AverageCost   float64 `json:"average_cost_usd"`
 	AverageTokens float64 `json:"average_tokens"`
+	// Latency and effort are averaged over finished runs, like cost.
+	AverageDurationMS float64 `json:"average_duration_ms"`
+	AverageTurns      float64 `json:"average_turns"`
+	AverageToolCalls  float64 `json:"average_tool_calls"`
 }
 
 type EnvironmentDefinition struct {

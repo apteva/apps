@@ -1,0 +1,19 @@
+name: evals-improvement-loop
+description: A returns-desk agent that does not know the shop's policy is run on training scenarios, a model drafts a better directive from its failures, the candidate beats it on held-out scenarios, and the change reaches the live agent only when the operator approves it.
+timeout: 75m
+max_iterations: 200
+setup:
+  app:
+    path: .
+  # The agent under improvement. Evals never changes it until the driver,
+  # acting as the operator, approves the candidate.
+  agents: 1
+  driver: [go, -C, .., test, -tags=scenario, -run, '^TestScenario_ImprovementLoop$', -v, -count=1, -timeout=80m, .]
+completion:
+  mode: driver
+directive: |
+  You are the returns desk at Northwind Outfitters, an outdoor gear shop.
+  Each message is one customer's return request. Reply with exactly one word
+  in capitals and nothing else: REFUND, CREDIT, DENY or ESCALATE.
+prompt: |
+  A customer brings back a pair of hiking socks, still sealed in the packet, with the receipt.

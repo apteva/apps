@@ -1,5 +1,73 @@
 # Evals
 
+## Improving an agent (0.12.0)
+
+Evals can turn an agent's failures into a better directive and prove the change
+before it reaches the live agent.
+
+1. **Split the scenarios.** Mark about a third of an eval's scenarios `held_out`.
+   The rest are the training scenarios.
+2. **Baseline.** `eval_improvement_start` (or *Improve an agent* in the panel)
+   runs the agent's current directive on the training scenarios.
+3. **Proposal.** A model reads the training results only: each failure (the
+   task, the missed checks or goals, the final reply) and each task the agent
+   already passes, so that a new rule does not break it. It writes a complete
+   replacement directive with a hypothesis and a change list. Supply `candidate_directive`
+   to test a directive you wrote and skip this step.
+4. **Comparison.** One experiment runs the candidate on every scenario and the
+   current directive on the held-out ones. The candidate is an exact copy of
+   the agent (same apps, tools and model) with only the directive replaced, so
+   the live agent is untouched.
+5. **Gate.** The scorecard reports task success, reliable scenarios, cost,
+   tokens, time (average and p95) and turns for both sides and both sets, plus
+   a scenario-by-scenario list. The checks:
+
+   | Check | Kind | Fails when |
+   |---|---|---|
+   | `enough_evidence` | blocking | a side has no graded runs, or over 20% of its runs ended in a harness error |
+   | `training_improved` | blocking | the candidate does not pass more training runs |
+   | `held_out_not_worse` | blocking | the candidate passes fewer held-out runs |
+   | `no_case_regressions` | blocking | any scenario fails more often than before (one extra failure is tolerated from 5 repetitions up) |
+   | `cost_within_limit` | trade-off | average cost rises more than 10% |
+   | `latency_within_limit` | trade-off | time rises more than 15% (p95 from 20 runs a side, else the average) |
+   | `held_out_improved` | information | sets `generalizes` when held-out success also rose |
+   | `held_out_looks` | information | counts how often this eval's held-out set has been used to decide |
+
+   A blocking failure ends the improvement as `blocked`. Otherwise it is `ready`.
+6. **Approval.** Nothing is applied automatically. A person approves in the
+   panel (`POST /api/improvements/{id}/promote`, with `accept_tradeoffs` when a
+   trade-off check failed). Evals then writes the directive with the ETag it
+   read at the start, so an agent edited in the meantime is never overwritten.
+   `rollback` restores the previous directive the same way. Promote, reject and
+   roll back are HTTP routes for the panel and are deliberately not MCP tools:
+   an agent can start and read an improvement but cannot approve one.
+
+Statuses: `baseline_running`, `proposing`, `comparing`, then `ready` or
+`blocked`; terminal `no_failures`, `promoted`, `rejected`, `rolled_back`,
+`cancelled`, `failed`. One improvement per agent and eval runs at a time.
+
+Also new: `eval_compare` returns per-side statistics and a per-scenario
+regression list; experiments accept `case_filter` (`training`, `held_out`); run
+summaries carry average time, turns and tool calls.
+
+Limits of this version: only the directive is a candidate (not the model, tools
+or workflow); scenarios are single-task; the held-out set gets weaker each time
+it is used to decide, which `held_out_looks` makes visible.
+
+### Tier 3 proof
+
+`scenarios/01-improvement-loop.yaml` runs the whole loop on a live agent with
+real models: a returns-desk agent that does not know the shop's policy, nine
+exact-answer scenarios (five training, four held out), approval and rollback.
+
+```sh
+apteva test --provider opencode-go --model kimi-k3.1-pro scenarios/01-improvement-loop.yaml
+```
+
+`EVALS_T3_AGENT_PROVIDER` / `EVALS_T3_AGENT_MODEL` run the eval agents on another
+provider (`claude-subscription` needs Claude Code signed in on the machine);
+`EVALS_T3_PROPOSER_MODEL` picks the LLM-app model that drafts the change.
+
 ## Version 0.11.0
 
 - Requires Environments >=0.10.0 and LLM >=0.3.0. The source build pins app-sdk v0.131.1.
