@@ -6,6 +6,26 @@ triggered manually, over HTTP (`/wf/<name>`), or by another app's event
 stream. Every run records a per-step trace you can inspect and replay.
 See [`examples/`](examples/) for ready-to-deploy definitions.
 
+## Live Team automation overview (0.7.0)
+
+Live Team reads `GET /exports/overview` through the authenticated app proxy.
+The `apteva.summary/v1` response includes the full count of enabled workflows
+in the selected project, including workflows that have never run. This requires
+an SDK and Server that support `activity_view: automation`.
+
+The overview lists live workflows first. Each row shows the newest active
+run and its saved version, including during cancellation. For idle workflows
+it prefers the active production stage, then the first active stage by name,
+then the latest version. The response fits within 1 MiB, with up to 200 rows
+and 200 steps per row. Long workflows keep the current step in view.
+
+Steps expose IDs, kinds, app slugs and integration connection IDs for icons.
+The overview and projected activity omit source, credentials, arguments,
+outputs and raw errors. AppBus publishes `workflow.run.started` once per run,
+`workflow.step.started` for each attempt, `workflow.step.completed` for the
+final outcome of each visited step and `workflow.run.finished` after the run
+stops. Live Team uses the actual step events to follow branches and retries.
+
 ## Home widgets (0.6.0)
 
 Add **Workflow overview** and **Workflow runs** from the Home widget picker.

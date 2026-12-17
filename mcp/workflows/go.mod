@@ -3,7 +3,7 @@ module github.com/apteva/apps/mcp/workflows
 go 1.25.1
 
 require (
-	github.com/apteva/app-sdk v0.131.1
+	github.com/apteva/app-sdk v0.132.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.50.0
 )

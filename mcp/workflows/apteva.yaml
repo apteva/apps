@@ -2,8 +2,10 @@ schema: apteva-app/v1
 
 name: workflows
 display_name: Workflows
-version: 0.6.0
+version: 0.7.0
 description: |
+  Live Team can discover enabled workflows and follow execution through
+  the automation overview and workflow activity events.
   Home widgets show 24-hour activity, live step progress, recent results
   and upcoming Workflows tool calls scheduled by Jobs.
   Deterministic, on-demand pipelines. A workflow is a YAML/JSON
@@ -43,6 +45,19 @@ requires:
   dynamic_integration_access: true
 
 provides:
+  activity_view: automation
+  exports:
+    - id: overview
+      contract: apteva.summary/v1
+      label: Enabled workflows
+      endpoint: /exports/overview
+      changes_on:
+        - workflow.created
+        - workflow.updated
+        - workflow.deleted
+        - workflow.stage.changed
+        - workflow.run.started
+        - workflow.run.finished
   http_routes:
     - prefix: /
   mcp_tools:
@@ -80,9 +95,36 @@ provides:
     - { name: workflow.created, description: "A workflow was created." }
     - { name: workflow.updated, description: "A workflow was updated." }
     - { name: workflow.deleted, description: "A workflow was deleted." }
-    - { name: workflow.step.started, description: "A workflow step started." }
-    - { name: workflow.step.completed, description: "A workflow step completed." }
-    - { name: workflow.run.finished, description: "A workflow run reached a terminal state." }
+    - name: workflow.run.started
+      description: A workflow run started.
+      activity:
+        contract: workflow
+        version: 1
+        action: started
+        fields: {workflow_id: workflow_id, run_id: run_id}
+    - name: workflow.step.started
+      description: A workflow step attempt started.
+      activity:
+        contract: workflow
+        version: 1
+        action: step_started
+        fields: {workflow_id: workflow_id, run_id: run_id, step_id: step_id}
+    - name: workflow.step.completed
+      description: A workflow step finished its last attempt.
+      activity:
+        contract: workflow
+        version: 1
+        action_field: status
+        actions: {ok: step_completed, error: step_failed, timeout: step_failed}
+        fields: {workflow_id: workflow_id, run_id: run_id, step_id: step_id}
+    - name: workflow.run.finished
+      description: A workflow run reached a terminal state.
+      activity:
+        contract: workflow
+        version: 1
+        action_field: status
+        actions: {completed: completed, failed: failed, cancelled: cancelled}
+        fields: {workflow_id: workflow_id, run_id: run_id}
     - { name: workflow.run.cancelled, description: "Cancellation was requested for a workflow run." }
     - { name: workflow.stage.changed, description: "A workflow stage was set, promoted, rolled back or deleted." }
   ui_panels:
@@ -116,7 +158,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: workflows/v0.6.0
+    ref: workflows/v0.7.0
     entry: mcp/workflows
   port: 8080
   health_check: /subscriber/health
