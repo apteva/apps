@@ -517,7 +517,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
       onDrop={(event) => {
         if (!event.dataTransfer.files.length) return;
         event.preventDefault();
-        transfers.add(Array.from(event.dataTransfer.files), folder);
+        transfers.addDropped(event.dataTransfer, folder);
         setShowTransfers(true);
       }}>
       <div className="flex items-center justify-between gap-4 flex-wrap">
