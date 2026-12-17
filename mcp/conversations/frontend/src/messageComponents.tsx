@@ -124,6 +124,17 @@ function InteractionCard({message,component,submit}:ConversationComponentProps) 
   {error&&<p role="alert" className="mt-2 text-xs text-error">{error}</p>}
  </CardShell>;
 }
+/** One installed app's card outside the transcript: the card of a workspace
+ * tab whose message is further up the history. Display cards only. */
+export function AppComponentView({message,index,projectId}:{message:Message;index:number;projectId?:string}) {
+ const renderers=useContext(Registry);const InstalledRenderer=useContext(AppRenderer);const {conversationsClient}=useConversationAPI();
+ const component=message.components?.[index];
+ if(!component||component.interaction||component.app==="conversations"||isReplySuggestion(component)||(component.version&&component.version!==1))return null;
+ const Renderer=renderers[`${component.app}/${component.name}`]??InstalledRenderer;
+ if(!Renderer)return null;
+ return <Renderer message={message} component={component} componentKey={`restored:${component.id??`${component.app}/${component.name}/${index}`}`} submit={async()=>message} projectId={projectId??conversationsClient.projectId}/>;
+}
+
 export function MessageComponents({message,onApprovalAction,onChanged,projectId}:{message:Message;onApprovalAction?:(id:number,action:string,note:string)=>Promise<void>;onChanged?:(message:Message)=>void;projectId?:string}) {
  const renderers=useContext(Registry);const InstalledRenderer=useContext(AppRenderer);const {apiPost,conversationsClient}=useConversationAPI();const {t}=useConversationLocalization();
  const components=(message.components??[]).filter(c=>!isReplySuggestion(c));

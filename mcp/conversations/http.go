@@ -47,6 +47,8 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Method: "POST", Pattern: "/message-action", Handler: a.handleMessageAction},
 		{Method: "POST", Pattern: "/message-dismiss", Handler: a.handleMessageDismiss},
 		{Method: "POST", Pattern: "/seen", Handler: a.handleSeen},
+		{Method: "GET", Pattern: "/workspace", Handler: a.handleWorkspace},
+		{Method: "POST", Pattern: "/workspace", Handler: a.handleWorkspace},
 		{Method: "GET", Pattern: "/unread-summary", Handler: a.handleUnreadSummary},
 		{Pattern: "/delivery-failures", Handler: a.handleDeliveryFailures},
 		{Pattern: "/telegram-connections", Handler: a.handleTelegramConnections},

@@ -208,7 +208,8 @@ func TestSendToolStaysSmall(t *testing.T) {
 			continue
 		}
 		schema, _ := json.Marshal(tool.InputSchema)
-		if len(tool.Description) > 1100 || len(tool.Description)+len(schema) > 4600 {
+		// 4800 since 0.51.0: components[].workspace added about 200 bytes.
+		if len(tool.Description) > 1100 || len(tool.Description)+len(schema) > 4800 {
 			t.Fatalf("send description=%d schema=%d bytes; move guidance to the skill", len(tool.Description), len(schema))
 		}
 		return

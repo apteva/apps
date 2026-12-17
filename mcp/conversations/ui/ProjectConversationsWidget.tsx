@@ -28,6 +28,7 @@ export default function ProjectConversationsWidget(props: HomeWidgetProps) {
           timeZone={props.timeZone}
           messages={props.messages}
           composer={{ ...props.composer, layout: props.composer?.layout ?? settings?.composer_layout ?? "compact" }}
+          agentViews={settings?.agent_views}
         >
           <div className="h-full min-h-0 min-w-0 overflow-hidden rounded-lg border border-border bg-bg">
             <Widget {...props} widgetSettings={widgetSettings} conversationsHref={props.conversationsHref ?? "/apps/conversations/page"} />

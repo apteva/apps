@@ -22,7 +22,7 @@ func TestDisplaySettingsReportInstallDefaults(t *testing.T) {
 	app, ctx, _ := newTestEnv(t)
 	mountedCtx = ctx
 	code, got := get(app)
-	want := DisplaySettings{MessageStatus: true, Activity: ActivitySettings{Display: "detailed", CompactActivity: CompactActivity{Icon: "tool", Label: "none", AfterReply: "hidden", Expandable: true}}}
+	want := DisplaySettings{MessageStatus: true, AgentViews: "operator", Activity: ActivitySettings{Display: "detailed", CompactActivity: CompactActivity{Icon: "tool", Label: "none", AfterReply: "hidden", Expandable: true}}}
 	if code != 200 || got != want {
 		t.Fatalf("defaults %d %+v", code, got)
 	}
@@ -37,7 +37,7 @@ func TestDisplaySettingsReportInstallDefaults(t *testing.T) {
 	}
 	defer other.OnUnmount(tuned)
 	code, got = get(other)
-	want = DisplaySettings{MessageStatus: false, Activity: ActivitySettings{Display: "auto", CompactActivity: CompactActivity{Icon: "agent", Label: "title", AfterReply: "steps", Expandable: false}}}
+	want = DisplaySettings{MessageStatus: false, AgentViews: "operator", Activity: ActivitySettings{Display: "auto", CompactActivity: CompactActivity{Icon: "agent", Label: "title", AfterReply: "steps", Expandable: false}}}
 	if code != 200 || got != want {
 		t.Fatalf("tuned %d %+v", code, got)
 	}

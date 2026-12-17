@@ -1,14 +1,14 @@
 {
   "schema": "apteva-app-frontend/v1",
   "app": "conversations",
-  "version": "0.50.0",
+  "version": "0.51.0",
   "client": {
-    "path": "/ui/frontend/client-00ad1661a7066896.mjs",
-    "sha256": "00ad1661a706689608a59377887498ba58267c4483c4529125ed5a3fbefef98d"
+    "path": "/ui/frontend/client-1f9c7b831ebd6378.mjs",
+    "sha256": "1f9c7b831ebd6378bb4ca050e7205704cc0c6d927a2ecfd17826e5cba0f227e6"
   },
   "ui": {
-    "path": "/ui/frontend/react-0280188b8852e0db.mjs",
-    "sha256": "0280188b8852e0db0dedb4a92cde0c63e906aac4f793411fc5317f22276c9b43",
+    "path": "/ui/frontend/react-61aed8c3adf722ff.mjs",
+    "sha256": "61aed8c3adf722ff7b216332c23c0fa3f4ab469522f27e16bc34e3e23cd0b7dc",
     "reactMajor": 19,
     "components": [
       "agent-conversations",
@@ -23,7 +23,7 @@
     ]
   },
   "styles": {
-    "path": "/ui/frontend/styles-fca544c56be51499.css",
-    "sha256": "fca544c56be51499cbe38695c61d2d5177011f112dbd329e52a453cdcfb54c2a"
+    "path": "/ui/frontend/styles-733fd5e78b8daeb2.css",
+    "sha256": "733fd5e78b8daeb2fe68190a53578c690711963696d6ade4edfc3af2bf69c0c5"
   }
 }

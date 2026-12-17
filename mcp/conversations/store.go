@@ -63,9 +63,19 @@ type Component struct {
 	ID          string                `json:"id,omitempty"`
 	Version     int                   `json:"version,omitempty"`
 	Interaction *ComponentInteraction `json:"interaction,omitempty"`
-	App         string                `json:"app"`
-	Name        string                `json:"name"`
-	Props       map[string]any        `json:"props"`
+	// Workspace is the agent's request to show this app view beside the chat.
+	// It is a hint: each reader's client decides, and their own choice wins.
+	Workspace *ComponentWorkspace `json:"workspace,omitempty"`
+	App       string              `json:"app"`
+	Name      string              `json:"name"`
+	Props     map[string]any      `json:"props"`
+}
+
+// ComponentWorkspace asks the host to open an app view as a workspace tab.
+type ComponentWorkspace struct {
+	Open  bool   `json:"open,omitempty"`
+	Focus bool   `json:"focus,omitempty"`
+	Title string `json:"title,omitempty"`
 }
 
 type Message struct {
@@ -783,6 +793,7 @@ func (s *store) DeleteConversation(id string) error {
 		`DELETE FROM messages WHERE conversation_id = ?`,
 		`DELETE FROM participants WHERE conversation_id = ?`,
 		`DELETE FROM read_marks WHERE conversation_id = ?`,
+		`DELETE FROM conversation_workspaces WHERE conversation_id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err

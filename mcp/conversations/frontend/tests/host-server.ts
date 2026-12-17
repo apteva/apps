@@ -16,6 +16,8 @@ const headingRows=new Map<string,any[]>();
 const replyModels=new Map<string,any>();
 const responseFrames=new Map<string,any>();
 const resolved=new Set<string>();
+// Saved app views per reader and conversation, as the sidecar keeps them.
+const workspaces=new Map<string,{revision:number,state:any}>();let savedViews=true;
 const workerRows=new Map<string,any[]>();const workerSteps=new Map<string,any[]>();let agentWork:any=null;
 let room=false;let deliveryStatus="delivered";
 const defaultDisplay={message_status:true,activity:{display:"detailed",icon:"tool",label:"none",after_reply:"hidden",expandable:true}};
@@ -32,9 +34,14 @@ const approval=(user:string)=>({id:92,conversation_id:`chat-${user}`,role:"agent
 const conversation=(user:string)=>({id:`chat-${user}`,project_id:"project",lead_agent_id:41,lead_agent_name:"Assistant",title:"Support chat",kind:room?"room":"direct",origin:"web",audience:"public",created_at:"",updated_at:""});
 Bun.serve({port:5292,hostname:"127.0.0.1",async fetch(req){
  const url=new URL(req.url);
+ // An installed Chrome asks for this by itself; it is not a call the app made.
+ if(url.pathname==="/favicon.ico")return new Response(null,{status:204});
  if(url.pathname==="/__app-card-test")return new Response(appCardHTML.replace('<script type="module"', '<script>window.APP_CARD_TEST={projectId:"project",installId:7,agentId:41}</script><script type="module"'),{headers:{"Content-Type":"text/html","Set-Cookie":"host_session=fixture; SameSite=Lax; Path=/"}});
  if(url.pathname.startsWith("/__card-assets/")){const file=cardAssets.get(url.pathname);return file?new Response(file,{headers:{"Content-Type":"text/javascript"}}):new Response("missing",{status:404});}
- if(url.pathname==="/reset" && req.method==="POST"){rows.clear();panelRows=[];panelOlderRows=[];activeConversations=[];unreadConversations.clear();activityRows.clear();headingRows.clear();replyModels.clear();responseFrames.clear();workerRows.clear();workerSteps.clear();agentWork=null;resolved.clear();calls.length=0;room=false;deliveryStatus="delivered";displaySettings=defaultDisplay;return Response.json({ok:true});}
+ if(url.pathname==="/reset" && req.method==="POST"){rows.clear();panelRows=[];panelOlderRows=[];activeConversations=[];unreadConversations.clear();activityRows.clear();headingRows.clear();replyModels.clear();responseFrames.clear();workerRows.clear();workerSteps.clear();agentWork=null;resolved.clear();calls.length=0;room=false;deliveryStatus="delivered";displaySettings=defaultDisplay;workspaces.clear();savedViews=true;return Response.json({ok:true});}
+ // An older sidecar has no saved views: the route is missing.
+ if(url.pathname==="/seed-workspace" && req.method==="POST"){const seed=await req.json();savedViews=seed.available!==false;if(seed.chat_id)workspaces.set(`${seed.user??"operator"}:${seed.chat_id}`,{revision:seed.revision??1,state:seed.state});return Response.json({ok:true});}
+ if(url.pathname==="/workspace-state")return Response.json(Object.fromEntries(workspaces));
  if(url.pathname==="/seed-display" && req.method==="POST"){const seed=await req.json();displaySettings={...defaultDisplay,...seed,activity:{...defaultDisplay.activity,...seed.activity}};return Response.json({ok:true});}
  if(url.pathname==="/seed-panel" && req.method==="POST"){const seed=await req.json();panelRows=Array.isArray(seed)?seed:seed.current;panelOlderRows=Array.isArray(seed)?[]:seed.older;return Response.json({ok:true});}
  if(url.pathname==="/seed-activity" && req.method==="POST"){activeConversations=await req.json();publishActivity();return Response.json({ok:true});}
@@ -169,6 +176,17 @@ Bun.serve({port:5292,hostname:"127.0.0.1",async fetch(req){
   const row={id,conversation_id:conversation(user).id,role:"user",content:body.content,attachments:(body.attachments??[]).map((a:any)=>uploaded.get(`${conversation(user).id}:${a.id}`)?.attachment??a),components:[],created_at:new Date().toISOString(),client_message_id:body.client_message_id,...(queued?{queue_state:"queued",queue_position:id,queue_behavior:"queue"}:{})};existing.push(row);rows.set(user,existing);return Response.json(row);
  }
  if(path==="/messages"||path==="/changes")return Response.json({messages:rows.get(user)??[],cursor:0,before:0,has_more:false});
+ if(path==="/workspace"){
+  if(!savedViews)return new Response("unknown",{status:404});
+  const body=req.method==="POST"?await req.json():null;if(body)calls.at(-1).body=body;
+  const chat=body?.chat_id??url.searchParams.get("chat_id")??"",key=`${user}:${chat}`;
+  const current=workspaces.get(key)??{revision:0,state:{tabs:[],active:"",mode:"side-panel",closed:[],seen:[]}};
+  const all=[...rows.values()].flat().filter(m=>m.conversation_id===chat);
+  const document=(saved:{revision:number,state:any})=>({revision:saved.revision,state:saved.state,messages:all.filter(m=>(saved.state.tabs??[]).some((tab:any)=>tab.message_id===m.id))});
+  if(!body)return Response.json(document(current));
+  if(body.revision!==current.revision)return Response.json(document(current),{status:409});
+  const next={revision:current.revision+1,state:body.state};workspaces.set(key,next);return Response.json(document(next));
+ }
  if(path==="/seen"){const body=await req.json();calls.at(-1).body=body;unreadConversations.delete(body.chat_id);return Response.json({ok:true});}
  if(path==="/deliveries")return Response.json([{id:1,message_id:1,status:deliveryStatus,target:"agent-inbound:41",last_error:"internal transport detail",attempts:1}]);
  if(path==="/delivery-failures") {deliveryStatus="delivered";return Response.json({ok:true});}

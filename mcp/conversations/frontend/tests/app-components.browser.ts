@@ -109,11 +109,11 @@ test("docking, floating, resizing and return preserve the mounted component and 
  await page.setViewportSize({width:1440,height:1000});let frames=0;page.on("request",r=>{if(new URL(r.url()).pathname.endsWith("/frame"))frames++});
  await page.goto("/__app-card-test");const card=page.locator('[data-live-resource="dispatch"]');
  await card.getByRole("button",{name:"Local count: 0"}).click();await card.frameLocator("iframe").getByRole("button",{name:"Frame control"}).click();
- await page.getByRole("button",{name:"Keep visible",exact:true}).click();const panel=page.getByRole("complementary",{name:"Pinned app view"});
+ await page.getByRole("button",{name:"Keep visible",exact:true}).click();const panel=page.getByRole("complementary",{name:"App views"});
  await expect(panel).toHaveAttribute("data-card-workspace","side-panel");
  const previous=await panel.boundingBox();await panel.getByRole("separator").press("ArrowLeft");expect((await panel.boundingBox())!.width).toBeGreaterThan(previous!.width);
  await panel.getByRole("button",{name:"Float view",exact:true}).click();await expect(panel).toHaveAttribute("data-card-workspace","floating");
- const start=await panel.locator("header span").boundingBox();await page.mouse.move(start!.x+8,start!.y+8);await page.mouse.down();await page.mouse.move(start!.x-60,start!.y-40);await page.mouse.up();
+ const start=await panel.locator("[data-view-actions]").boundingBox();await page.mouse.move(start!.x+8,start!.y+8);await page.mouse.down();await page.mouse.move(start!.x-60,start!.y-40);await page.mouse.up();
  const moved=await panel.boundingBox();expect(moved!.x).toBeGreaterThanOrEqual(0);
  await expect(card.getByRole("button",{name:"Local count: 1"})).toBeVisible();await expect(card.frameLocator("iframe").getByRole("button",{name:"Frame state retained"})).toBeVisible();
  await panel.getByRole("button",{name:"Minimize view",exact:true}).click();await expect(card).not.toBeVisible();await panel.getByRole("button",{name:"Show view",exact:true}).click();
@@ -149,7 +149,7 @@ test("switching conversations hides the old workspace and restores its view on r
  await request.post("/seed-panel",{data:[conv("chat-operator","Support chat"),conv("chat-other","Other chat")]});
  await page.route("**/api/apps/conversations/messages?*",route=>new URL(route.request().url()).searchParams.get("chat_id")==="chat-other"?route.fulfill({json:{messages:[],cursor:0,has_more:false,before:0}}):route.continue());
  await page.goto("/__app-card-test?surface=panel");await page.getByText("Support chat",{exact:true}).first().click();
- const workspace=page.getByRole("complementary",{name:"Pinned app view"});
+ const workspace=page.getByRole("complementary",{name:"App views"});
  await page.getByRole("button",{name:"Keep visible",exact:true}).click();await expect(workspace).toBeVisible();
  await page.getByText("Other chat",{exact:true}).first().click();await expect(workspace).toHaveCount(0);
  await page.getByText("Support chat",{exact:true}).first().click();await expect(workspace.locator('[data-live-resource="dispatch"]')).toBeVisible();
@@ -158,7 +158,7 @@ test("a long conversation scrolls independently while its panel and composer sta
  await request.post("/reset");await request.post("/append-message",{data:liveMessage()});await workspaceFixtures(page);
  for(let id=710;id<735;id++)await request.post("/append-message",{data:{...liveMessage(id),content:"A follow-up in the same conversation. ".repeat(8),components:[]}});
  await page.setViewportSize({width:1440,height:1000});await page.goto("/__app-card-test");await page.getByRole("button",{name:"Keep visible",exact:true}).click();
- const panel=page.getByRole("complementary",{name:"Pinned app view"});await page.getByRole("textbox").last().fill("Continue with the same view");
+ const panel=page.getByRole("complementary",{name:"App views"});await page.getByRole("textbox").last().fill("Continue with the same view");
  expect(await page.evaluate(()=>document.documentElement.scrollHeight)).toBeLessThanOrEqual(1001);
  const bounds=await panel.boundingBox();expect(bounds!.y).toBeGreaterThanOrEqual(0);expect(bounds!.y+bounds!.height).toBeLessThanOrEqual(1001);
  const composer=await page.getByRole("textbox").last().boundingBox();expect(composer!.y+composer!.height).toBeLessThanOrEqual(1001);

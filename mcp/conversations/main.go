@@ -1010,7 +1010,7 @@ func componentsArg(args map[string]any, key string) ([]Component, error) {
 	if err = json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("invalid components: %w", err)
 	}
-	for _, c := range out {
+	for i, c := range out {
 		if strings.TrimSpace(c.App) == "" || strings.TrimSpace(c.Name) == "" {
 			return nil, errors.New("each component requires app and name")
 		}
@@ -1022,6 +1022,7 @@ func componentsArg(args map[string]any, key string) ([]Component, error) {
 				return nil, errors.New("interactive components are message-owned and cannot share a resource view")
 			}
 		}
+		out[i].Workspace = cleanComponentWorkspace(c)
 	}
 	return out, nil
 }

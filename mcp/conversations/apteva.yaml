@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: conversations
 display_name: Conversations
-version: 0.50.0
+version: 0.51.0
 description: |
   One conversation system for dashboard chat and the inbox
   (approvals, reports, alerts, questions, and forms). Inbox items are messages — an
@@ -88,6 +88,12 @@ config_schema:
     default: "true"
     label: Show message status
     description: Under a person's latest message, show whether each agent has it yet (Sent, Delivered, or Read with the time the agent started on it). Each person can still hide it under Display, and embedded widgets have their own setting. Turning it off hides it everywhere; the times are still recorded.
+  - name: agent_views
+    type: select
+    options: [operator, all, off]
+    default: operator
+    label: Views opened by agents
+    description: An agent can ask to show an app view (a board, a document, a preview) in a tab beside the chat. Operator allows it in your team's chats only; all also allows it in public chats with visitors; off leaves every view in its message until the reader opens it. The reader's own choice always wins - a tab they closed stays closed.
   - name: activity_display
     type: select
     options: [detailed, compact, auto]
@@ -341,6 +347,11 @@ provides:
             title: Agent activity (install default, every step, or one compact bubble)
             enum: [default, detailed, compact]
             default: default
+          agent_views:
+            type: string
+            title: Views opened by agents (install default, allowed, or only when the reader opens them)
+            enum: [default, "on", "off"]
+            default: default
           compact_icon:
             type: string
             title: Compact bubble icon
@@ -432,6 +443,11 @@ provides:
             title: Agent activity (install default, every step, or one compact bubble)
             enum: [default, detailed, compact]
             default: default
+          agent_views:
+            type: string
+            title: Views opened by agents (install default, allowed, or only when the reader opens them)
+            enum: [default, "on", "off"]
+            default: default
           compact_icon:
             type: string
             title: Compact bubble icon
@@ -486,22 +502,9 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: conversations/v0.50.0, entry: mcp/conversations }
+  source: { repo: github.com/apteva/apps, ref: conversations/v0.51.0, entry: mcp/conversations }
   port: 8080
   health_check: /health
-  artifacts:
-    linux-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.50.0/conversations-v0.50.0-linux-amd64.tar.gz
-      sha256: 0046b6b5849671108b62d47a3d8d4eab6e5703fb2f1cbb38b335fc69929dd975
-    linux-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.50.0/conversations-v0.50.0-linux-arm64.tar.gz
-      sha256: 563aeda513baecf76d87c4ef4db75bc65633518e97fe45977b7818e063876f67
-    darwin-arm64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.50.0/conversations-v0.50.0-darwin-arm64.tar.gz
-      sha256: 1252a37e28d236a2201e6f2e01c2558195f366876912a52110d1f27de3603f59
-    darwin-amd64:
-      url: https://github.com/apteva/apps/releases/download/conversations%2Fv0.50.0/conversations-v0.50.0-darwin-amd64.tar.gz
-      sha256: b5fb674f893ffea9409b201d19a18a15f8e94e12c1e63f478baa0f4939171607
 db:
   driver: sqlite
   path: /data/conversations.db

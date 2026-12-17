@@ -20,6 +20,7 @@ export default function AgentConversationsWidget(props: AgentConversationsWidget
           timeZone={props.timeZone}
           messages={props.messages}
           composer={{ ...props.composer, layout: props.composer?.layout ?? props.widgetSettings?.composer_layout ?? "auto" }}
+          agentViews={props.widgetSettings?.agent_views}
         >
           <div className={frameClassName}><Widget {...props} /></div>
         </DashboardConversations>

@@ -12,8 +12,10 @@ export type { AgentAvatarMode } from "./agentAppearance";
 import type { AgentAvatarMode } from "./agentAppearance";
 import { InstalledAppComponentProvider, type AppComponentLoader } from "./appComponents";
 import { ConversationComponentProvider, type ConversationComponentRenderers } from "./messageComponents";
-import {CardWorkspaceProvider} from "./cardWorkspace";
-type ChatConfiguration = ConversationLocalization & {componentRenderers?:ConversationComponentRenderers;appComponentLoader?:AppComponentLoader;replySuggestions?:boolean;threadActions?:ThreadActionOptions|false;composer?:ComposerOptions;pageContext?:PageContext;onContextCleared?:(context:PageContext)=>void};
+import {CardWorkspaceProvider, type AgentViewsChoice} from "./cardWorkspace";
+type ChatConfiguration = ConversationLocalization & {
+  /** Views an agent asks to open beside the chat: "default" follows the install (operators only), "on" or "off" decides here. */
+  agentViews?:AgentViewsChoice;componentRenderers?:ConversationComponentRenderers;appComponentLoader?:AppComponentLoader;replySuggestions?:boolean;threadActions?:ThreadActionOptions|false;composer?:ComposerOptions;pageContext?:PageContext;onContextCleared?:(context:PageContext)=>void};
 import { ConversationLocalizationProvider, ConversationLocaleRegion, type ConversationLocalization } from "./i18n";
 export { ConversationLocalizationProvider } from "./i18n";
 export type { ConversationLocalization, ConversationMessages, ConversationMessage, ConversationMessageKey } from "./i18n";
@@ -46,10 +48,10 @@ export interface ChatProps extends ChatConfiguration {
   contextLabel?: string;
   className?: string;
 }
-function Surface({ conversations, children, className, pageContext, componentRenderers, appComponentLoader, ...localization }: ChatConfiguration & { conversations: ConversationsClient; children: ReactNode; className?: string }) {
+function Surface({ conversations, children, className, pageContext, componentRenderers, appComponentLoader, agentViews, ...localization }: ChatConfiguration & { conversations: ConversationsClient; children: ReactNode; className?: string }) {
   const content=<ConversationComponentProvider renderers={componentRenderers}>{children}</ConversationComponentProvider>;
   return <PageContextProvider.Provider value={pageContext}><ConversationsProvider conversations={conversations} {...localization} key={conversations.storageKey}>
-    <ConversationLocaleRegion className={className}><CardWorkspaceProvider storageKey={conversations.storageKey}>{appComponentLoader?<InstalledAppComponentProvider loader={appComponentLoader}>{content}</InstalledAppComponentProvider>:content}</CardWorkspaceProvider></ConversationLocaleRegion>
+    <ConversationLocaleRegion className={className}><CardWorkspaceProvider storageKey={conversations.storageKey} agentViews={agentViews}>{appComponentLoader?<InstalledAppComponentProvider loader={appComponentLoader}>{content}</InstalledAppComponentProvider>:content}</CardWorkspaceProvider></ConversationLocaleRegion>
   </ConversationsProvider></PageContextProvider.Provider>;
 }
 export const ConversationChat = forwardRef<ConversationComposerHandle, ChatProps>(function ConversationChat({ host, conversations, agentId, showNewConversation = true, showToolCompletion = false, showToolDuration = false, showMessageStatus = true, activityDisplay, compactActivity, showPageContext = true, agentAvatars = "hidden", welcomeText, suggestions, contextLabel, className, onContextCleared, ...localization }: ChatProps, ref) {
@@ -118,6 +120,7 @@ export { MessageComponents, ConversationComponentProvider } from "./messageCompo
 export { InstalledAppComponentProvider } from "./appComponents";
 export type { AppComponentLoader, InstalledComponentApp, AppCardModule } from "./appComponents";
 export {CardWorkspaceProvider,useCardPresentation} from "./cardWorkspace";
+export type {AgentViewsChoice} from "./cardWorkspace";
 export type {CardPresentation} from "./cardWorkspace";
 export type { ConversationComponentRenderer, ConversationComponentRenderers, ConversationComponentProps } from "./messageComponents";
 export type { CardComponent, ComponentInteraction, InteractionField, InteractionAction } from "./types";

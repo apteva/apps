@@ -25,6 +25,8 @@ export interface CardComponent {
   id?:string;
   version?:number;
   interaction?:ComponentInteraction;
+  /** The agent's request to show this app view beside the chat. A hint: the reader's choice wins. */
+  workspace?: {open?:boolean;focus?:boolean;title?:string};
   app: string;
   name: string;
   props: Record<string, unknown>;

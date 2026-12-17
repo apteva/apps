@@ -128,16 +128,56 @@ guidance. This release does not modify or release Computer. Computer's current
 session-only cards can already be pinned; its producer can add the resource
 declaration and returned locator above to support identity across prop changes.
 
+## Tabs and agent-opened views (0.51.0)
+
+Kept views are tabs beside the chat. Each tab can be closed or pinned; a view
+stays mounted while another tab is in front, so its local state, iframe and
+subscriptions survive switching. At most 8 tabs stay open per conversation;
+opening a ninth closes the oldest unpinned tab the agent opened.
+
+An agent can ask for a view to open as a tab by adding a hint to the component
+it sends with `conversations_send`:
+
+```json
+{"app": "computer", "name": "browser-view", "props": {"session_id": "s1"},
+ "resource": {"app_install_id": 19, "resource_type": "computer.browser_session", "resource_id": "s1"},
+ "workspace": {"open": true, "focus": true, "title": "Checkout test"}}
+```
+
+Producers change nothing: the hint belongs to the message, not to the card. It
+is a request, and the reader's choice wins:
+
+- A focus request is honoured unless the reader picked a tab by hand since
+  their last message. Then the view opens behind the tab in front, with a dot.
+- A tab the reader closed stays closed to the agent. The card in the transcript
+  opens it again in one click.
+- Agents cannot close, move or reorder tabs.
+- Question and form cards cannot be opened as tabs; the sidecar drops the hint.
+- Requests apply once, when their message first reaches the screen. Requests
+  on older pages of history are ignored.
+- Containers narrower than 960 px never open a view by themselves; the card
+  stays in its message until the reader opens it, then covers the surface.
+
+Who gets agent-opened views: the install setting `agent_views` (`operator` by
+default, `all` to include public chats, `off`), overridden per widget
+(`agent_views`: default, on, off) and per React surface (`agentViews`).
+
 ## Scope and restoration
 
-Views are scoped to the authenticated frontend instance, project, conversation
-and installation. Switching conversations hides the previous workspace and
-restores the selected reference for the newly selected conversation. The
-session preference stores only an opaque key and placement mode; authorized
-history must recreate the actual card after reload. Props, credentials and
-screenshots are not stored in preferences. App catalog changes discard pinned
-renderers and resolve declarations again.
+Views are scoped to the reader, project, conversation and installation.
+Switching conversations hides the previous workspace and restores the tabs of
+the newly selected conversation.
 
-The floating view stays inside the browser page; it is not an OS-level
-always-on-top window. Narrow containers use floating placement, with minimize
-and expand controls. Closing/returning inline never invokes a producer mutation.
+From 0.51.0 the sidecar saves each reader's open tabs per conversation
+(`GET /workspace?chat_id=`, `POST /workspace` with a revision). It stores
+opaque view keys, which message carries each card, the tab in front, pinned
+flags and the keys the reader closed. Props, credentials and screenshots are
+never stored; the authorized transcript recreates each card, and the route
+returns the messages behind open tabs so a tab comes back even when its message
+is further up the history. A save carries the revision it was based on and a
+stale one is refused, so the last complete save wins across devices; two open
+devices do not sync live. Deleting a conversation deletes its saved views.
+
+A panel running against a sidecar older than 0.51.0 keeps the tabs for the
+browser session only, and an older panel ignores the hint. App catalog changes
+discard mounted renderers and resolve declarations again.

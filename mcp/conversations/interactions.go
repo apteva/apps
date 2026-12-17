@@ -460,8 +460,12 @@ func componentsSchema() map[string]any {
 	resource := schemaObject(map[string]any{"app_install_id": map[string]any{"type": "integer"}, "resource_type": str, "resource_id": str},
 		[]string{"app_install_id", "resource_type", "resource_id"})
 	resource["description"] = "The producer's locator, copied unchanged."
+	// Kept tiny: send's schema has a size limit, the skill carries the rules.
+	flag := map[string]any{"type": "boolean"}
+	workspace := map[string]any{"type": "object", "description": "App view: open as a tab beside the chat; focus brings it forward.",
+		"properties": map[string]any{"open": flag, "focus": flag, "title": str}}
 	return map[string]any{"type": "array", "description": "Widgets: question-card/form-card with interaction, reply-suggestions props={items:[{id,text}]} on a final reply, or an app resource view.",
-		"items": schemaObject(map[string]any{"id": str, "app": str, "name": str, "resource": resource,
+		"items": schemaObject(map[string]any{"id": str, "app": str, "name": str, "resource": resource, "workspace": workspace,
 			"props": map[string]any{"type": "object", "description": "Display props such as title and body."}, "interaction": interaction},
 			[]string{"app", "name", "props"})}
 }

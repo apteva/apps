@@ -74,6 +74,13 @@ SDK declarations, canonical resource references and the optional injected
 `presentation` prop. The exported React surfaces include the same workspace.
 Native channels keep their own supported presentation.
 
+From 0.51.0 kept views are tabs, saved for each reader on the server, and an
+agent can ask for a view to open beside the chat (`components[].workspace`).
+Every surface takes `agentViews`: `"default"` follows the install setting
+(operator chats only), `"on"` and `"off"` decide for that surface.
+`useCardWorkspaceLayout()` reports how much room a docked view takes, so a host
+with its own side column can fold it while there is no room for both.
+
 ## Installed app message cards
 
 Dashboard chat, agent/project widgets and Inbox details resolve message cards

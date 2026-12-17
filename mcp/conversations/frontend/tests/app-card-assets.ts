@@ -34,8 +34,17 @@ export async function buildAppCardAssets(outdir:string) {
       return {path:args.path,external:true};
     });
   }};
+  // A UI-kit checkout without installed packages borrows this repo's copies.
+  const kit=join(workspace,"ui-kit")+"/";
+  const borrowed:import("bun").BunPlugin={name:"ui-kit-packages",setup(build){
+    build.onResolve({filter:/^[^./]/},args=>{
+      // React stays the page's single shared copy.
+      if(/^react(-dom)?(\/|$)/.test(args.path)||!args.importer.startsWith(kit)||existsSync(join(kit,"node_modules")))return undefined;
+      try{return {path:Bun.resolveSync(args.path,import.meta.dir)}}catch{return undefined}
+    });
+  }};
   for(const {entry,name,external} of entries){
-    const result=await Bun.build({entrypoints:[entry],target:"browser",format:"esm",external,plugins:[panels],define:{"process.env.NODE_ENV":'"production"'}});
+    const result=await Bun.build({entrypoints:[entry],target:"browser",format:"esm",external,plugins:[panels,borrowed],define:{"process.env.NODE_ENV":'"production"'}});
     if(!result.success)throw new AggregateError(result.logs,"App card test host build failed");
     // Bun keeps the original specifier for externals: point it at the served copy.
     files.set(`/__card-assets/${name}`,new Blob([(await result.outputs[0].text()).replace(/(["'])(?:\.\.\/)+ui\/([A-Za-z]+\.mjs)\1/g,'$1./ui/$2$1')],{type:"text/javascript"}));

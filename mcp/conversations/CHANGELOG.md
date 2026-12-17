@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.51.0 — 2026-12-17
+
+App views beside the chat are now tabs, and an agent can open one for you.
+
+- **Tabs.** Every view you keep beside a chat is a tab. Close or pin each one; a view keeps its state while another tab is in front. Arrow keys move between tabs, Delete closes the one in front. Up to 8 stay open per conversation.
+- **Agents can open a view.** `conversations_send` components accept `"workspace": {"open": true, "focus": true, "title": "Mounting plate"}`. The view opens beside the chat with no click. Your choice wins: if you picked a tab by hand since your last message, the new view opens behind it with a dot; a tab you closed stays closed and its card in the transcript reopens it; agents cannot close tabs. Question and form cards stay in the transcript.
+- **Saved per person.** Your open tabs, the one in front and the ones you closed are saved on the server for each conversation and come back after a reload or on another device. Only opaque view keys and message pointers are stored, never card content. Migration 028.
+- **The widget column stays.** When a docked view leaves too little room for the list, the chat and the widget column together, the column folds to the Details button and returns when the view closes. On wide screens both stay visible.
+- **Setting.** `Views opened by agents`: operator chats only (default), all chats, or off. Widgets and React surfaces can override it (`agent_views`, `agentViews`).
+- Small windows never open a view by themselves: the card stays in its message until you open it.
+- A tab keeps the name the agent gave it when later messages about the same resource give none.
+
+**Compatibility**
+
+An older panel ignores the hint. A new panel against an older sidecar keeps tabs for the browser session only. Requests on older pages of history are ignored. Two open devices do not sync live; the last complete save wins.
+
 ## 0.50.0 — 2026-12-12
 
 Correlate outbound replies with their originating tool calls. The project widget supports compact, equal-height dashboard layouts. Conversation lists now offer earlier chats only when the server returns another page.

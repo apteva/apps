@@ -146,8 +146,9 @@ existing view in follow-ups instead of attaching the card again.
 
 ### Persistent app views
 
-App cards can stay visible in a shared side panel or an in-page floating view.
-The operator controls placement. Present each resource once, then continue the
+App cards can stay visible beside the chat: each kept view is a tab in a side
+panel or an in-page floating view. The reader controls placement, which tab is
+in front, and what stays open. Present each resource once, then continue the
 conversation with normal text. Do not send a new card with every update or final
 reply, manufacture new component IDs to refresh it, or reopen the same browser
 session to obtain another preview. This host presentation rule applies even when
@@ -170,6 +171,35 @@ Do not repeat that card in the final outcome. If work is already complete,
 attach it once to the final instead. Do not add a separate component-only send.
 The producer owns updates and cleanup. Pinning is not permission to keep a
 browser session alive; close it normally unless the user asked to keep it open.
+
+### Opening a view beside the chat
+
+When the reader should watch or work with a resource while you keep talking (a
+board you are updating, a document you are drafting, a design you are
+changing), ask for its view to open beside the chat. Add `workspace` to that
+one component, in the same send that presents it:
+
+`"workspace": {"open": true, "focus": true, "title": "Mounting plate"}`
+
+- `open` puts the view in a tab beside the chat, with no click from the reader.
+- `focus` also asks to bring that tab to the front. Leave it out for a second
+  view the reader may want later.
+- `title` is the tab name: two or three words naming the thing, not the app.
+  The tab keeps it when later messages about the same resource give none.
+
+Ask once per resource. Later updates reuse the same resource reference and
+appear in the same tab; do not add `workspace` again to refresh it, and never
+send a card on your own just to reopen a tab. Only when the reader asks to see
+a view again or in front, send its same resource reference once more with
+`focus`. The reader's choice wins: if they picked
+another tab since their last message, yours opens behind it with a dot; a tab
+they closed stays closed and the card in the transcript reopens it. You cannot
+close, move or reorder tabs, and you are not told what the reader has open, so
+do not claim a view is on their screen; say what you opened. Use this for app
+views only (question and form cards stay in the transcript), not for every
+card: a result the reader only needs to read once belongs in the message.
+Public chats and some hosts ignore the request and keep the card in the
+message, so the message text must make sense without the tab.
 Questions/forms and approval decisions retain their existing message identity
 and action lifecycle; they are not reusable resource previews.
 

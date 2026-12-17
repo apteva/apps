@@ -1,6 +1,7 @@
 import { defineAppExtension, type AppHandle, type SubscribeOptions } from "@apteva/web-sdk";
 import type { Attachment, AgentInfo, ChangePage, Conversation, ConversationPage, InboxPage, Message, MessageDelivery, MessageReceipts, ToolActivity, StreamFrame, UnreadEntry, ConversationWorker, WorkerActivityPage, AgentWork, ActivityHeading } from "./types";
 import type { DisplaySettings } from "./compactActivityModel";
+import type { WorkspaceDocument, WorkspaceState } from "./cardWorkspaceModel";
 import type { LiveToolApp } from "./liveToolSources";
 
 export interface CreateConversation {
@@ -114,6 +115,10 @@ export class ConversationsClient {
   upload = (chat:string,id:string,name:string,content_base64:string) => this.app.post<Attachment>(query("/attachments",{chat_id:chat}),{id,name,content_base64});
   attachment = (chat:string,id:string) => this.app.get<{attachment:Attachment;content_base64:string}>(query("/attachments",{chat_id:chat,id}));
   attachmentReference = (chat:string,messageID:number,ref:string) => this.app.get<{attachment:Attachment;content_base64:string}>(query("/attachment-reference",{chat_id:chat,message_id:messageID,ref}));
+  /** This reader's app views kept beside the chat. Absent on sidecars before 0.51.0. */
+  workspace = (id: string, init?: RequestInit) => this.app.get<WorkspaceDocument>(query("/workspace", { chat_id: id }), init);
+  saveWorkspace = (id: string, revision: number, state: WorkspaceState, init?: RequestInit) =>
+    this.app.post<WorkspaceDocument>("/workspace", { chat_id: id, revision, state }, init);
   markSeen = (id: string, lastSeenId: number, init?: RequestInit) =>
     this.app.post("/seen", { chat_id: id, last_seen_id: lastSeenId }, init);
   unread = (agentId?: number, init?: RequestInit) =>

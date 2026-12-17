@@ -1,0 +1,22 @@
+name: conversations-agent-opened-workspace
+description: A real model opens app views beside the chat as tabs; Chromium checks that no click is needed, one tab per resource, the reader's tab choice, closed tabs, reloads, conversation scoping, small windows and the host's widget column.
+timeout: 14m
+max_iterations: 140
+setup:
+  app:
+    path: .
+  apps:
+    - path: ./testdata/view-fixture
+      spawnable: true
+  agents: 1
+  driver: ["go", "-C", "..", "test", "-tags=scenario", "-run", "^TestScenario_AgentOpenedWorkspace$", "-v", "-count=1", "-timeout=13m", "."]
+directive: |
+  You are a concise operations assistant. Follow the Conversations skill and
+  use View Fixture tools to open or advance existing live preview resources.
+  This is isolated local test work; do not contact external services.
+budget:
+  total_tokens: 1500000
+trajectory_assert:
+  - tool_called: view-fixture_open
+  - tool_called: view-fixture_advance
+  - tool_called: conversations_send

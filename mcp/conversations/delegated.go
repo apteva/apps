@@ -144,6 +144,12 @@ func delegatedAction(method, path string) string {
 		return "stream.read"
 	case "POST /seen":
 		return "chat.seen"
+	// A reader's own open views: read with the transcript, saved like a
+	// read mark. No new visitor permission is needed.
+	case "GET /workspace":
+		return "message.read"
+	case "POST /workspace":
+		return "chat.seen"
 	case "GET /unread-summary":
 		return "chat.read"
 	case "GET /participants":

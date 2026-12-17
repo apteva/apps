@@ -15,6 +15,8 @@ export interface AgentConversationWidgetSettings {
   show_message_status?: boolean;
   /** Agent activity: default follows the conversation, then the install. */
   activity_display?: ActivityDisplayChoice;
+  /** Views an agent asks to open beside the chat: default follows the install. */
+  agent_views?: "default" | "on" | "off";
   /** Compact bubble icon: the current tool, the agent's mark, or none. */
   compact_icon?: CompactActivityOptions["icon"];
   /** Compact bubble text: dots only, or the activity title. */

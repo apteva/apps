@@ -13,7 +13,7 @@ async function api(path:string,method="GET",body?:unknown){
  const r=await fetch(url,{method,headers:{Authorization:`Bearer ${env.APTEVA_TEST_SERVER_API_KEY}`,"Content-Type":"application/json"},...(body?{body:JSON.stringify(body)}:{})});
  if(!r.ok)throw Error(`Runner API ${method} ${url.pathname}: ${r.status}`);return r.json();
 }
-const dir=await mkdtemp(join(tmpdir(),"conversations-persistent-views-")),browser=await chromium.launch({headless:true});let chat="";
+const dir=await mkdtemp(join(tmpdir(),"conversations-persistent-views-")),browser=await chromium.launch({headless:true,...(env.PLAYWRIGHT_CHANNEL?{channel:env.PLAYWRIGHT_CHANNEL}:{})});let chat="";
 try{
  const conversation=await api("/api/apps/conversations/chats","POST",{agent_id:agentId,title:"Persistent live resource"});chat=conversation.id;
  const history=()=>api(`/api/apps/conversations/messages?chat_id=${chat}`);
@@ -35,12 +35,12 @@ try{
  await page.addInitScript(config=>(window as any).APP_CARD_TEST=config,{projectId,installId:installs.conversations,agentId});
  await page.route(`${base}/__card-assets/**`,async route=>{const file=assets.get(new URL(route.request().url()).pathname);if(!file)throw Error("Missing host asset");await route.fulfill({body:Buffer.from(await file.arrayBuffer()),contentType:"text/javascript"})});
  await page.route(`${base}/__persistent-test*`,route=>route.fulfill({body:appCardHTML,contentType:"text/html"}));
- await page.goto(`${base}/__persistent-test`);
+ await page.goto(`${base}/__persistent-test?agent_views=off`); // the reader places every view here; scenario 41 covers agent-opened ones
  const resource=page.locator('[data-live-resource="dispatch"]');await expect(resource.getByText("Value: 1",{exact:true})).toBeVisible();
  await resource.getByRole("button",{name:"Local count: 0",exact:true}).click();
  await resource.frameLocator("iframe").getByRole("button",{name:"Frame control",exact:true}).click();
  await page.getByRole("button",{name:"Keep visible",exact:true}).first().click();
- const panel=page.getByRole("complementary",{name:"Pinned app view"});await expect(panel).toHaveAttribute("data-card-workspace","side-panel");
+ const panel=page.getByRole("complementary",{name:"App views"});await expect(panel).toHaveAttribute("data-card-workspace","side-panel");
  await expect(panel.getByText("Layout: side-panel",{exact:true})).toBeVisible();
  const separator=panel.getByRole("separator");await separator.focus();await separator.press("ArrowLeft");
  rows=await send("Advance dispatch by one and tell me the result.","advance-one");
@@ -69,8 +69,8 @@ try{
  rows=await send("Also show me the existing inventory preview. Leave dispatch as it is.","second-resource");
  const inventory=page.locator('[data-live-resource="inventory"]');await expect(inventory).toBeVisible();
  await inventory.locator('xpath=ancestor::*[@data-card-reference]').getByRole("button",{name:"Keep visible",exact:true}).click();
- await expect(panel.getByRole("combobox",{name:"Switch pinned view"})).toBeVisible();
- await panel.getByRole("combobox").selectOption({label:"Dispatch refreshed"});await expect(panel.locator('[data-live-resource="dispatch"]')).toBeVisible();
+ await expect(panel.getByRole("tab")).toHaveCount(2);
+ await panel.getByRole("tab",{name:"Dispatch refreshed",exact:true}).click();await expect(panel.locator('[data-live-resource="dispatch"]')).toBeVisible();
  const composerBox=await page.getByRole("textbox").last().boundingBox();
  if(!composerBox||composerBox.y+composerBox.height>1001)throw Error("Pinned view pushed the conversation composer outside the viewport");
  const panelBox=await panel.boundingBox();

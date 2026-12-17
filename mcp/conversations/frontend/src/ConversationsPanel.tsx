@@ -4,7 +4,8 @@ import { useConversationHost, type ConversationHost } from "./hostUI";
 import { voiceTranscriptMessages } from "./voiceTranscript";
 import { ThreadActionRow } from "./threadActions";
 import { MessageComponents } from "./messageComponents";
-import {useCardConversation} from "./cardWorkspace";
+import {useAgentViewsChoice, useCardConversation, useCardWorkspaceLayout, WorkspaceRestoredCards} from "./cardWorkspace";
+import {agentViewsEnabled} from "./cardWorkspaceModel";
 export { ApprovalCard, ReportCard, AlertCard } from "./legacyCards";
 import { GLYPH_APPROVAL, GLYPH_INFO } from "./legacyCards";
 import { useComposerAttachments, type ComposerOptions } from "./composer";
@@ -1519,7 +1520,6 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
   onRemoved,
 }, ref) => {
   useConversationHost(host);
-  useCardConversation(conversation.project_id,conversation.id);
   const { t, dateTime } = useConversationLocalization();
   const toolVisualRegistry = useToolVisualRegistry();
   const { conversationsClient, legacyDrafts, replySuggestions, apiGet, apiPost, apiPatch, apiDelete } = useConversationAPI();
@@ -1569,6 +1569,12 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
     .sort((a,b)=>(a.queue_position||a.id)-(b.queue_position||b.id)||a.id-b.id), [archived, messages, conversation.id]);
 
   const displaySettings = useDisplaySettings(conversationsClient);
+  // Views an agent asks to open beside this chat: saved per reader, honoured
+  // for operators unless the install or the host says otherwise.
+  const agentViewsChoice = useAgentViewsChoice();
+  const agentViews = agentViewsEnabled({ choice: agentViewsChoice, install: displaySettings?.agent_views, audience: conversation.audience });
+  const liveCards = useMemo(() => ({ client: conversationsClient, messages, agentViews }), [conversationsClient, messages, agentViews]);
+  useCardConversation(conversation.project_id, conversation.id, false, liveCards);
   const activityMode = resolveActivityDisplay({ choice: activityDisplay, conversation: conversation.activity_display, install: displaySettings?.activity?.display, audience: conversation.audience });
   const compactKey = JSON.stringify(compactActivity ?? {});
   const compactOptions = useMemo(() => resolveCompactOptions(displaySettings?.activity, compactActivity), [displaySettings, compactKey]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2115,6 +2121,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
       onDelete={deleteConversation}
     />
     {helperDetail.place(helperDetailNode)}
+    <WorkspaceRestoredCards project={conversation.project_id} conversation={conversation.id} messages={messages} />
   </>);
 });
 
@@ -2500,6 +2507,9 @@ interface ToolDisplayPreferences {
   /** This person's agent activity choice; default follows each chat. */
   activityDisplay: ActivityDisplayChoice;
 }
+/** Width the list, the chat and the context column need side by side. */
+const CONTEXT_COLUMN_ROOM = 1040;
+
 function readToolDisplayPreferences(): ToolDisplayPreferences {
   const defaults: ToolDisplayPreferences = { showCompletion: false, showDuration: false, showMessageStatus: true, activityDisplay: "default" };
   try {
@@ -2543,7 +2553,13 @@ export default function ConversationsPanel({ host, projectId, instanceId, worksp
 const [inboxAttention,setInboxAttention]=useState<Record<string,number>>({});
   // Same breakpoint the dashboard chat page uses for its right-hand
   // context column.
-  const hasContextColumn = useMediaQuery("(min-width: 1024px)");
+  // An app view docked beside the chat takes the room first: when list, chat
+  // and this column no longer fit next to it, the column folds to the Details
+  // button and comes back when the view closes.
+  const wideEnough = useMediaQuery("(min-width: 1024px)");
+  const cardWorkspace = useCardWorkspaceLayout();
+  const foldedForViews = wideEnough && cardWorkspace.dockedWidth > 0 && cardWorkspace.boxWidth - cardWorkspace.dockedWidth < CONTEXT_COLUMN_ROOM;
+  const hasContextColumn = wideEnough && !foldedForViews;
   const isMobile = useMediaQuery("(max-width: 767px)");
   const helperHost = useMemo<HelperDetailHost>(() => ({
     columnVisible: hasContextColumn,
@@ -2973,7 +2989,7 @@ const [inboxAttention,setInboxAttention]=useState<Record<string,number>>({});
       )}
 
       {WorkspaceRail && !hasContextColumn && selected && workspaceOpen && (
-        <div className="fixed inset-0 z-[90] lg:hidden">
+        <div className={`fixed inset-0 z-[90] ${foldedForViews ? "" : "lg:hidden"}`} data-context-drawer={foldedForViews ? "views" : "narrow"}>
           <button
             type="button"
             className="absolute inset-0 bg-black/65"

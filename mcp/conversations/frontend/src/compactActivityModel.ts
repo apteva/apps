@@ -27,6 +27,8 @@ export interface CompactActivityOptions {
 
 /** GET /display-settings. */
 export interface DisplaySettings {
+  /** Who gets views an agent asks to open beside the chat. Absent before 0.51.0. */
+  agent_views?: "operator" | "all" | "off";
   message_status: boolean;
   activity: {
     display: InstallActivityDisplay;

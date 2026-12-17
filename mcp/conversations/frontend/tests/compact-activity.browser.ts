@@ -48,10 +48,13 @@ for (const host of ["dashboard","external"]) {
 }
 
 test("dashboard: the Display menu and the chat's details choose the activity display",async({page,request})=>{
+ // The Display menu belongs to the Conversations page, not to the chat widget.
  await request.post("/reset");
- await page.goto("/?host=dashboard");
- await expect(page.getByTitle("Live")).toBeVisible();
  const chat="chat-operator";
+ await request.post("/seed-panel",{data:[{id:chat,title:"Support chat",project_id:"project",lead_agent_id:41,kind:"direct",origin:"web",created_at:"",updated_at:""}]});
+ await page.setViewportSize({width:1280,height:900});
+ await page.goto("/?host=dashboard&surface=panel");await page.getByText("Support chat",{exact:true}).first().click();
+ await expect(page.getByTitle("Live")).toBeVisible();
  const at=(ms:number)=>new Date(Date.now()-60_000+ms).toISOString();
  await request.post("/append-message",{data:{id:10,conversation_id:chat,role:"user",content:"Check the news",components:[],created_at:at(0)}});
  await request.post("/emit",{data:{chat_id:chat,tool_activity:{id:900,chat_id:chat,agent_id:41,thread_id:chat,call_id:"n",name:"web_search",reason:"Searching the news",status:"running",started_at:at(500),ended_at:"",revision:1}}});

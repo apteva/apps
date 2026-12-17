@@ -34,6 +34,9 @@ type ActivitySettings struct {
 type DisplaySettings struct {
 	MessageStatus bool             `json:"message_status"`
 	Activity      ActivitySettings `json:"activity"`
+	// AgentViews: who gets views an agent asks to open beside the chat.
+	// operator (default) leaves visitors of public chats alone.
+	AgentViews string `json:"agent_views"` // operator | all | off
 }
 
 func oneOf(value, fallback string, allowed ...string) string {
@@ -53,6 +56,7 @@ func (a *App) displaySettings(r *http.Request) DisplaySettings {
 	}
 	return DisplaySettings{
 		MessageStatus: strings.TrimSpace(strings.ToLower(get("message_status"))) != "false",
+		AgentViews:    oneOf(get("agent_views"), "operator", "operator", "all", "off"),
 		Activity: ActivitySettings{
 			Display: oneOf(get("activity_display"), activityDetailed, activityDetailed, activityCompact, activityAuto),
 			CompactActivity: CompactActivity{

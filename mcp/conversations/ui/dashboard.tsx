@@ -6,7 +6,7 @@ import { AptevaClient } from "@apteva/web-sdk";
 import { conversationsExtension } from "../frontend/src/client";
 import { ConversationsProvider } from "../frontend/src/context";
 import { InstalledAppComponentProvider, type AppComponentLoader } from "../frontend/src/appComponents";
-import {CardWorkspaceProvider} from "../frontend/src/cardWorkspace";
+import {CardWorkspaceProvider, type AgentViewsChoice} from "../frontend/src/cardWorkspace";
 
 // Desktop already supplies the shared React/UI-kit import map and session.
 // Only execute renderer modules declared by an accessible installed app.
@@ -22,10 +22,10 @@ const appComponentLoader: AppComponentLoader = {
 };
 
 /** Dashboard supplies cookies and routing; shared components own behavior. */
-export function DashboardConversations({ projectId, installId, dashboardScope = "project", children, ...localization }: ConversationLocalization & { composer?:ComposerOptions; projectId?: string; installId?: number; dashboardScope?: "project" | "global"; children: ReactNode }) {
+export function DashboardConversations({ projectId, installId, dashboardScope = "project", agentViews, children, ...localization }: ConversationLocalization & { composer?:ComposerOptions; projectId?: string; installId?: number; dashboardScope?: "project" | "global"; agentViews?: AgentViewsChoice; children: ReactNode }) {
   const global = dashboardScope === "global";
   const conversations = useMemo(() => new AptevaClient({ baseURL: "" }).use(
     conversationsExtension({ storageKey: "dashboard", global }), { projectId: global ? undefined : projectId, installId },
   ), [global, projectId, installId]);
-  return <ConversationsProvider key={`${dashboardScope}:${projectId ?? ""}:${installId ?? ""}`} legacyDrafts conversations={conversations} {...localization}><ConversationLocaleRegion><style href={conversationStyleId} precedence="apteva-app">{conversationStyles}</style><CardWorkspaceProvider storageKey={conversations.storageKey}><InstalledAppComponentProvider loader={appComponentLoader}>{children}</InstalledAppComponentProvider></CardWorkspaceProvider></ConversationLocaleRegion></ConversationsProvider>;
+  return <ConversationsProvider key={`${dashboardScope}:${projectId ?? ""}:${installId ?? ""}`} legacyDrafts conversations={conversations} {...localization}><ConversationLocaleRegion><style href={conversationStyleId} precedence="apteva-app">{conversationStyles}</style><CardWorkspaceProvider storageKey={conversations.storageKey} agentViews={agentViews}><InstalledAppComponentProvider loader={appComponentLoader}>{children}</InstalledAppComponentProvider></CardWorkspaceProvider></ConversationLocaleRegion></ConversationsProvider>;
 }

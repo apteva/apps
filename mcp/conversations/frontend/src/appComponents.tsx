@@ -145,7 +145,10 @@ function InstalledAppCard({component, projectId, message, componentKey}: Convers
   if (!loaded || loadedIdentity !== identity || !viewKey) return <p role="status" className="p-3 text-sm text-text-muted">{t("component.loadingPreview")}</p>;
   const {Renderer, app} = loaded;
   const content=<CardBoundary key={identity} retry={runtime.retry}><AppCardContent Renderer={Renderer} component={component} app={app} projectId={projectId}/></CardBoundary>;
-  return <PersistentAppCard viewKey={viewKey} projectId={projectId!} conversationId={message.conversation_id} owner={`${message.id}:${componentKey??component.id??component.name}`} order={message.id} label={String(component.props.title??component.props.caption??loaded.spec.label??`${app.display_name??app.name}: ${component.name}`)}>{content}</PersistentAppCard>;
+  // The position in the stored message, so a saved tab can find its card again.
+  const index=Math.max(0,(message.components??[]).indexOf(component));
+  const request=component.workspace?.open?{focus:Boolean(component.workspace.focus)}:undefined;
+  return <PersistentAppCard viewKey={viewKey} projectId={projectId!} conversationId={message.conversation_id} owner={`${message.id}:${componentKey??component.id??component.name}`} order={message.id} source={{messageId:message.id,index}} request={request} named={Boolean(component.workspace?.title)} label={String(component.workspace?.title||(component.props.title??component.props.caption??loaded.spec.label??`${app.display_name??app.name}: ${component.name}`))}>{content}</PersistentAppCard>;
 }
 
 function AppCardContent({Renderer,component,app,projectId}:{Renderer:ComponentType<any>;component:ConversationComponentProps["component"];app:InstalledComponentApp;projectId?:string}) {
