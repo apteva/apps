@@ -16,7 +16,7 @@
 // the same-origin app endpoint. Never read the whole file before uploading.
 
 const STORAGE_API = "/api/apps/storage";
-const simpleUploadCap = 25 * 1024 * 1024;
+export const simpleUploadCap = 25 * 1024 * 1024;
 const defaultPartSize = 5 * 1024 * 1024;
 const defaultParallel = 4;
 const maxRetriesPerPart = 5;
@@ -92,7 +92,8 @@ async function uploadSimple(
 ): Promise<UploadedFile> {
   opts.onPhase?.("uploading");
   const fd = new FormData();
-  fd.append("file", file);
+  // A file from a chosen folder would otherwise send its relative path as name.
+  fd.append("file", file, file.name);
   fd.append("folder", opts.folder ?? "/");
   if (opts.visibility) fd.append("visibility", opts.visibility);
   if (opts.tags?.length) fd.append("tags", JSON.stringify(opts.tags));

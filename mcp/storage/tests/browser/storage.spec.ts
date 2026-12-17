@@ -64,7 +64,7 @@ test('a late root refresh cannot overwrite the newly opened folder',async({page}
 test('batch uploads continue after one failure and folder errors are visible',async({page})=>{
  let posts=0;
  await page.route('**/api/apps/storage/**',async route=>{if(new URL(route.request().url()).pathname.includes("/ui/"))return route.continue();const r=route.request(),u=new URL(r.url());if(r.method()==='POST'){posts++;return route.fulfill(posts===2?{json:row(2,'good.txt')}:{status:500,body:'write failed'})}return route.fulfill({json:browse()})});
- await page.goto('/');await (await openUploads(page)).locator('input[type=file]').setInputFiles([{name:'bad.txt',mimeType:'text/plain',buffer:Buffer.from('bad')},{name:'good.txt',mimeType:'text/plain',buffer:Buffer.from('good')}]);
+ await page.goto('/');await (await openUploads(page)).getByLabel('Choose files to upload').setInputFiles([{name:'bad.txt',mimeType:'text/plain',buffer:Buffer.from('bad')},{name:'good.txt',mimeType:'text/plain',buffer:Buffer.from('good')}]);
  await expect.poll(()=>posts).toBe(2);await expect(page.getByText(/write failed/)).toBeVisible();
  await page.getByRole('button',{name:'Hide',exact:true}).click();
  const dialog=page.waitForEvent('dialog');await page.getByPlaceholder(/folder/i).fill('new-folder');await page.getByRole('button',{name:'+ Folder',exact:true}).click();const d=await dialog;expect(d.message()).toContain('Create folder failed');await d.accept();await expect(page.getByPlaceholder(/folder/i)).toHaveValue('new-folder');
@@ -74,7 +74,7 @@ test('553 dropped files stay manageable while browsing another folder', async ({
  const filenames = Array.from({length:553}, (_, i) => `photo-${i + 1}.jpg`);
  const posted: string[] = [];
  let unblock: () => void = () => {};
- const waitForFirst = new Promise<void>(resolve => { unblock = resolve; });
+ const held = new Promise<void>(resolve => { unblock = resolve; });
  await page.route('**/api/apps/storage/**', async route => {
   const request = route.request();
   const url = new URL(request.url());
@@ -84,7 +84,7 @@ test('553 dropped files stay manageable while browsing another folder', async ({
    const filename = data.match(/filename="([^"]+)"/)?.[1] ?? '';
    expect(data).toMatch(/name="folder"\r\n\r\n\/\r\n/);
    posted.push(filename);
-   if (filename === 'photo-1.jpg') await waitForFirst;
+   await held;
    if (filename === 'photo-2.jpg' && posted.filter(name => name === filename).length === 1) {
     return route.fulfill({ status: 503, body: 'Temporary interruption' });
    }
@@ -104,8 +104,8 @@ test('553 dropped files stay manageable while browsing another folder', async ({
    element.dispatchEvent(new DragEvent('drop', {bubbles:true, cancelable:true, dataTransfer}));
   }, filenames);
   const uploads = page.getByRole('dialog', {name:'Uploads'});
-  await expect(uploads.getByRole('button', {name:'Queued 552', exact:true})).toBeVisible();
-  await uploads.getByRole('button', {name:'Queued 552', exact:true}).click();
+  await expect(uploads.getByRole('button', {name:'Queued 550', exact:true})).toBeVisible();
+  await uploads.getByRole('button', {name:'Queued 550', exact:true}).click();
   const list = uploads.getByRole('list', {name:'Files in transfer queue'});
   expect(await list.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
   await uploads.getByRole('button', {name:'Cancel photo-553.jpg', exact:true}).click();
@@ -301,7 +301,7 @@ test('shipped panel starts large uploads without reading the file first',async({
   }
   return route.fulfill({json:browse()});
  });
- await page.goto('/');await (await openUploads(page)).locator('input[type=file]').setInputFiles({name:'immediate.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(26*1024*1024)});
+ await page.goto('/');await (await openUploads(page)).getByLabel('Choose files to upload').setInputFiles({name:'immediate.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(26*1024*1024)});
  await expect.poll(()=>posts).toBe(1);await expect(page.getByText('Uploaded',{exact:true})).toBeVisible();
  await expect(page.getByText(/Preparing file/)).toHaveCount(0);
 });
@@ -392,7 +392,7 @@ test('small uploads show live progress, speed, and estimated time remaining',asy
   }
   (window as any).XMLHttpRequest=ProgressXHR;
  });
- await (await openUploads(page)).locator('input[type=file]').setInputFiles({name:'small.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4*1024**2)});
+ await (await openUploads(page)).getByLabel('Choose files to upload').setInputFiles({name:'small.bin',mimeType:'application/octet-stream',buffer:Buffer.alloc(4*1024**2)});
  await expect(page.getByText(/\/s · ~.* left/)).toBeVisible({timeout:3000});
  await expect(page.getByText('Uploaded',{exact:true})).toBeVisible({timeout:4000});
 });
@@ -406,7 +406,7 @@ test('real 2 GiB body streams directly to a cross-origin backend',async({page,re
  const start=Date.now();
  try{
   await page.evaluate(()=>{File.prototype.stream=function(){throw Error('whole-file read')};File.prototype.arrayBuffer=async function(){throw Error('whole-file read')};});
-  await (await openUploads(page)).locator('input[type=file]').setInputFiles(path);
+  await (await openUploads(page)).getByLabel('Choose files to upload').setInputFiles(path);
   await expect(page.getByText('Uploaded',{exact:true})).toBeVisible({timeout:100000});
  }finally{rmSync(directory,{recursive:true,force:true})}
  const elapsed=Date.now()-start;
@@ -476,7 +476,7 @@ for(const scenario of ['cors-denied','auto-cors','browser-denied','csp-unapprove
  try{
   await page.goto('/');
   await page.evaluate(()=>{File.prototype.stream=function(){throw Error('whole-file preparation')};File.prototype.arrayBuffer=async function(){throw Error('whole-file preparation')};});
-  await (await openUploads(page)).locator('input[type=file]').setInputFiles(path);
+  await (await openUploads(page)).getByLabel('Choose files to upload').setInputFiles(path);
   await expect(page.getByText('Uploaded',{exact:true})).toBeVisible({timeout:100000});
   await expect(page.getByText(/Preparing file/)).toHaveCount(0);
   const stats=await (await request.get(backend+'/__stats')).json();

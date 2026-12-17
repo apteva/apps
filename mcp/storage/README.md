@@ -1,4 +1,4 @@
-# Storage 0.17.0
+# Storage 0.18.0
 
 Storage provides project-scoped file metadata, virtual folders, uploads, search,
 and sharing. Bytes live on disk or in a bound S3-compatible bucket. The Go
@@ -17,6 +17,14 @@ receipt. Completion replay retries stale cleanup; failed releases are logged
 and queued for repair. Startup, periodic sweeps, and new upload admission
 reconcile reservations against completion receipts and cleanup jobs without
 changing saved files or genuine unfinished uploads.
+
+## Version 0.18.0
+
+- **Choose folder** in the upload dialog, or dropping folders on the panel,
+  uploads everything inside and keeps the subfolders. Choosing `Photos` while
+  in `/Clients/` stores `Photos/2026/a.jpg` in `/Clients/Photos/2026/`. Empty
+  folders and system files such as `.DS_Store` are left out.
+- Files up to 25 MiB upload three at a time. Larger files upload alone.
 
 ## Version 0.17.0
 
