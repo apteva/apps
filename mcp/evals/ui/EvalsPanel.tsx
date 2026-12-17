@@ -537,6 +537,18 @@ const Actions = createContext({
 const modelID = (model: Model) =>
   model.gateway_model || `${model.provider || ""}/${model.model_id || ""}`.replace(/^\//, "");
 const modelLabel = (model: Model) => model.display_name || modelID(model);
+const providerNames: Record<string, string> = { anthropic: "Anthropic", "opencode-go": "OpenCode Go", "openai-codex": "OpenAI Codex", openai: "OpenAI", google: "Google", fireworks: "Fireworks", venice: "Venice" };
+const providerLabel = (provider: string) => providerNames[provider] || provider || "Other";
+// The LLM app lists every model of every provider connection in the project,
+// so the options are grouped by the connection they come from.
+function ModelOptions({ models }: { models: Model[] }) {
+  const groups = new Map<string, Model[]>();
+  for (const model of models) {
+    const key = model.provider || "";
+    groups.set(key, [...(groups.get(key) || []), model]);
+  }
+  return <>{[...groups.entries()].map(([provider, items]) => <optgroup key={provider || "other"} label={providerLabel(provider)}>{items.map(item => <option key={modelID(item)} value={modelID(item)}>{modelLabel(item)}</option>)}</optgroup>)}</>;
+}
 const targetName = (target: Target) => target.agent_name || target.draft?.name || (target.agent_id ? String(target.agent_id) : "Hidden setup");
 const targetDescription = (target: Target) => `${targetName(target)} · ${target.model || "default"}`;
 const audioPresetOptions: { value: VoiceAudioConditions["preset"]; label: string }[] = [
@@ -1158,7 +1170,7 @@ function QuickRunBuilder({ catalog, onClose, onCreated }: {
       </section>
       <div className="ev-grid-2">
         <label><span className="ev-label">Eval name</span><input value={name} onChange={(event) => setName(event.target.value)} placeholder={agent ? `${agent.name} validation` : "Agent validation"} className="ev-field" /></label>
-        <label><span className="ev-label">Evaluation model</span><select value={judgeModel} onChange={(event) => setJudgeModel(event.target.value)} className="ev-field"><option value="">Choose a model</option>{catalog.models.map((item) => <option key={modelID(item)} value={modelID(item)}>{modelLabel(item)}</option>)}</select></label>
+        <label><span className="ev-label">Evaluation model</span><select value={judgeModel} onChange={(event) => setJudgeModel(event.target.value)} className="ev-field"><option value="">Choose a model</option><ModelOptions models={catalog.models} /></select></label>
       </div>
       <details className="ev-advanced"><summary>Execution limits</summary><div className="ev-advanced-body ev-grid-2">{mode === "text" && <label><span className="ev-label">Maximum turns</span><input type="number" min={1} max={100} value={maxTurns} onChange={(event) => setMaxTurns(Number(event.target.value))} className="ev-field" /></label>}<label><span className="ev-label">Timeout seconds</span><input type="number" min={5} max={mode === "voice" ? 300 : 1800} value={timeoutSeconds} onChange={(event) => setTimeoutSeconds(Number(event.target.value))} className="ev-field" /></label></div></details>
       {error && <div className="ev-error"><span>{error}</span></div>}
@@ -1219,9 +1231,9 @@ function PlanRunBuilder({ suites, catalog, initialSuiteID, onClose, onCreated }:
         <label><span className="ev-label">Repetitions</span><input type="number" min={1} max={20} value={repetitions} onChange={(event) => setRepetitions(Number(event.target.value))} className="ev-field" /></label>
       </div>
       <section><span className="ev-label">Existing agents</span><SearchSelect placeholder="Search agents" items={catalog.agents} label={(item) => `${item.name} · ${item.status}`} onSelect={setAgent} />{agent && <div className="ev-selected" style={{ marginTop: 8 }}><div><div className="ev-selected-name">{agent.name}</div><div className="ev-selected-meta">Add its default model, or compare another model</div></div><button type="button" onClick={() => addTarget()} className="ev-button">Add default</button></div>}{agent && <div style={{ marginTop: 8 }}><SearchSelect placeholder="Search models to compare" items={catalog.models} label={modelLabel} onSelect={addTarget} /></div>}</section>
-      <section><span className="ev-label">Hidden on-demand setup</span><div className="ev-setup"><div className="ev-grid-2"><label><span className="ev-label">Setup name</span><input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} placeholder="Candidate A" className="ev-field" /></label><label><span className="ev-label">Model override</span><select value={draftModel} onChange={(event) => setDraftModel(event.target.value)} className="ev-field"><option value="">Platform default</option>{catalog.models.map((item) => <option key={modelID(item)} value={modelID(item)}>{modelLabel(item)}</option>)}</select></label></div><label style={{ display: "block", marginTop: 10 }}><span className="ev-label">Directive</span><textarea value={draft.directive} onChange={(event) => setDraft({ ...draft, directive: event.target.value })} placeholder="Complete role, goals, rules, and tool-use instructions" className="ev-field" /></label><div className="ev-grid-2" style={{ marginTop: 10 }}><label><span className="ev-label">Mode</span><select value={draft.mode || "autonomous"} onChange={(event) => setDraft({ ...draft, mode: event.target.value as TargetDraft["mode"] })} className="ev-field"><option value="autonomous">Autonomous</option><option value="cautious">Cautious</option><option value="learn">Learn</option></select></label><label><span className="ev-label">Config JSON</span><input value={draft.config || "{}"} onChange={(event) => setDraft({ ...draft, config: event.target.value })} className="ev-field" /></label></div><button type="button" disabled={!draft.name.trim() || !draft.directive.trim()} onClick={addDraftTarget} className="ev-button" style={{ marginTop: 10 }}>Add hidden setup</button></div></section>
+      <section><span className="ev-label">Hidden on-demand setup</span><div className="ev-setup"><div className="ev-grid-2"><label><span className="ev-label">Setup name</span><input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} placeholder="Candidate A" className="ev-field" /></label><label><span className="ev-label">Model override</span><select value={draftModel} onChange={(event) => setDraftModel(event.target.value)} className="ev-field"><option value="">Platform default</option><ModelOptions models={catalog.models} /></select></label></div><label style={{ display: "block", marginTop: 10 }}><span className="ev-label">Directive</span><textarea value={draft.directive} onChange={(event) => setDraft({ ...draft, directive: event.target.value })} placeholder="Complete role, goals, rules, and tool-use instructions" className="ev-field" /></label><div className="ev-grid-2" style={{ marginTop: 10 }}><label><span className="ev-label">Mode</span><select value={draft.mode || "autonomous"} onChange={(event) => setDraft({ ...draft, mode: event.target.value as TargetDraft["mode"] })} className="ev-field"><option value="autonomous">Autonomous</option><option value="cautious">Cautious</option><option value="learn">Learn</option></select></label><label><span className="ev-label">Config JSON</span><input value={draft.config || "{}"} onChange={(event) => setDraft({ ...draft, config: event.target.value })} className="ev-field" /></label></div><button type="button" disabled={!draft.name.trim() || !draft.directive.trim()} onClick={addDraftTarget} className="ev-button" style={{ marginTop: 10 }}>Add hidden setup</button></div></section>
       <section><span className="ev-label">Targets to compare</span><div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>{targets.map((item, index) => <span key={`${item.agent_id || item.draft?.name}-${item.model}-${index}`} className="ev-button">{targetDescription(item)}<button type="button" onClick={() => setTargets(targets.filter((_, targetIndex) => targetIndex !== index))} title="Remove" style={{ marginLeft: 7 }}>×</button></span>)}</div>{targets.length === 0 && <span className="ev-help">Add one or more existing agents or hidden setups.</span>}</section>
-      <label><span className="ev-label">Evaluation model</span><select value={judgeModel} onChange={(event) => setJudgeModel(event.target.value)} className="ev-field"><option value="">Use eval setting · {chosenSuite?.judge_model || "Deterministic checks only"}</option><option value="deterministic">Deterministic checks only</option>{catalog.models.map((item) => <option key={modelID(item)} value={modelID(item)}>{modelLabel(item)}</option>)}</select></label>
+      <label><span className="ev-label">Evaluation model</span><select value={judgeModel} onChange={(event) => setJudgeModel(event.target.value)} className="ev-field"><option value="">Use eval setting · {chosenSuite?.judge_model || "Deterministic checks only"}</option><option value="deterministic">Deterministic checks only</option><ModelOptions models={catalog.models} /></select></label>
       {!enabled.length && <div role="alert">Add or enable a scenario before running this eval.</div>}
       {missingJudge && <div role="alert">Select an evaluation model to grade scenarios without deterministic checks.</div>}
       {error && <div className="ev-error"><span>{error}</span></div>}
@@ -1654,13 +1666,13 @@ function ImproveBuilder({ suites, catalog, onClose, onStarted }: {
       const body: Record<string, unknown> = { suite_id: suiteID, agent_id: agent!.id, repetitions };
       if (own) body.candidate_directive = directive;
       else if (proposer) body.proposer_model = proposer;
-      onStarted(await request<Improvement>("/improvements", { method: "POST", body: JSON.stringify(body) }));
+      onStarted(await request<Improvement>("/trainings", { method: "POST", body: JSON.stringify(body) }));
     } catch (cause: any) {
       setError(cause.message);
       setBusy(false);
     }
   };
-  return <Drawer title="Improve an agent" onClose={onClose} footer={<><button type="button" onClick={onClose} className="ev-button">Cancel</button><button type="button" disabled={busy || !suite || !agent || needsProposer || (own && !directive.trim())} onClick={start} className="ev-primary">Start</button></>}>
+  return <Drawer title="Train an agent" onClose={onClose} footer={<><button type="button" onClick={onClose} className="ev-button">Cancel</button><button type="button" disabled={busy || !suite || !agent || needsProposer || (own && !directive.trim())} onClick={start} className="ev-primary">Start</button></>}>
     <div className="ev-form">
       <div className="ev-note">Evals runs the agent on the training scenarios, drafts a better directive from what failed, then compares both directives on the held-out scenarios. The agent itself is not changed until you approve the result.</div>
       {usable.length === 0 ? <div role="alert">No eval has both training and held-out scenarios yet. Open a scenario and tick Held out for about a third of them.</div> : <>
@@ -1669,10 +1681,10 @@ function ImproveBuilder({ suites, catalog, onClose, onStarted }: {
           <label><span className="ev-label">Repetitions</span><input type="number" min={1} max={20} value={repetitions} onChange={(event) => setRepetitions(Math.max(1, Number(event.target.value) || 1))} className="ev-field" /><span className="ev-help">About {runs} runs in total. Use 5 or more to tell a real change from chance.</span></label>
         </div>
         <section><span className="ev-label">Agent</span>{agent ? <div className="ev-selected"><div><div className="ev-selected-name">{agent.name}</div><div className="ev-selected-meta">{agent.status}</div></div><button type="button" onClick={() => setAgent(null)} className="ev-button">Change</button></div> : <SearchSelect placeholder="Search agents" items={catalog.agents} label={(item) => `${item.name} · ${item.status}`} onSelect={setAgent} />}</section>
-        <div><span className="ev-label">Where the change comes from</span><div className="ev-segment"><button type="button" data-active={!own} onClick={() => setOwn(false)}>Draft it from failures</button><button type="button" data-active={own} onClick={() => setOwn(true)}>Test my own directive</button></div></div>
+        <div><span className="ev-label">New directive</span><div className="ev-segment"><button type="button" data-active={!own} onClick={() => setOwn(false)}>Write it for me</button><button type="button" data-active={own} onClick={() => setOwn(true)}>I&apos;ll write it</button></div></div>
         {own
           ? <label><span className="ev-label">Directive to test</span><textarea rows={10} value={directive} onChange={(event) => setDirective(event.target.value)} placeholder="The complete replacement directive" className="ev-field" /></label>
-          : <label><span className="ev-label">Model that drafts the change</span><select value={proposer} onChange={(event) => setProposer(event.target.value)} className="ev-field"><option value="">{suite?.judge_model ? `Use the eval's evaluation model · ${suite.judge_model}` : "Choose a model"}</option>{catalog.models.map(item => <option key={modelID(item)} value={modelID(item)}>{modelLabel(item)}</option>)}</select><span className="ev-help">It reads only the training scenarios, never the held-out ones. Pick a strong model.</span></label>}
+          : <label><span className="ev-label">Model that writes the new directive</span><select value={proposer} onChange={(event) => setProposer(event.target.value)} className="ev-field"><option value="">{suite?.judge_model ? `Use the eval's evaluation model · ${suite.judge_model}` : "Choose a model"}</option><ModelOptions models={catalog.models} /></select><span className="ev-help">It reads the scenarios the agent failed and writes a new directive. It never sees the held-out scenarios. Pick a strong model.</span></label>}
       </>}
       {error && <div className="ev-error"><span>{error}</span></div>}
     </div>
@@ -1709,7 +1721,7 @@ function ImprovementDetail({ item, suite, onChanged, onOpenRun }: { item: Improv
     setBusy(action);
     setError("");
     try {
-      await request(`/improvements/${item.id}/${action}`, { method: "POST", body: JSON.stringify(body || {}) });
+      await request(`/trainings/${item.id}/${action}`, { method: "POST", body: JSON.stringify(body || {}) });
       onChanged();
     } catch (cause: any) {
       setError(cause.message);
@@ -1762,10 +1774,10 @@ function ImproveView({ items, suites, selected, onSelect, onNew, onChanged, onOp
   onChanged: () => void;
   onOpenRun: (experimentID: string) => void;
 }) {
-  if (items.length === 0) return <div className="ev-plan-list"><Empty title="No improvements yet" detail="Run an agent on an eval, draft a better directive from what failed, and compare the two before anything changes." action={<button type="button" onClick={onNew} className="ev-primary">Improve an agent</button>} /></div>;
+  if (items.length === 0) return <div className="ev-plan-list"><Empty title="No training rounds yet" detail="Run an agent on an eval, have a model write a better directive from the scenarios it failed, and compare the two before anything changes." action={<button type="button" onClick={onNew} className="ev-primary">Train an agent</button>} /></div>;
   const current = items.find(item => item.id === selected) || items[0];
   return <div className="ev-workspace">
-    <aside className="ev-run-list"><div className="ev-pane-heading"><span>Improvements</span><button type="button" onClick={onNew} className="ev-button">New</button></div>{items.map(item => <button type="button" key={item.id} onClick={() => onSelect(item.id)} className="ev-eval-row" data-active={current.id === item.id}><span className="ev-eval-row-head"><span className="ev-eval-row-name">{item.agent_name || `Agent ${item.agent_id}`}</span><span className="ev-status" data-tone={improvementTone(item.status)}>{improvementLabel(item.status)}</span></span><span className="ev-eval-row-meta"><span className="ev-truncate">{suites.find(suite => suite.id === item.suite_id)?.name || item.suite_id}</span><span>{formatDate(item.created_at)}</span></span></button>)}</aside>
+    <aside className="ev-run-list"><div className="ev-pane-heading"><span>Training rounds</span><button type="button" onClick={onNew} className="ev-button">New</button></div>{items.map(item => <button type="button" key={item.id} onClick={() => onSelect(item.id)} className="ev-eval-row" data-active={current.id === item.id}><span className="ev-eval-row-head"><span className="ev-eval-row-name">{item.agent_name || `Agent ${item.agent_id}`}</span><span className="ev-status" data-tone={improvementTone(item.status)}>{improvementLabel(item.status)}</span></span><span className="ev-eval-row-meta"><span className="ev-truncate">{suites.find(suite => suite.id === item.suite_id)?.name || item.suite_id}</span><span>{formatDate(item.created_at)}</span></span></button>)}</aside>
     <ImprovementDetail key={current.id} item={current} suite={suites.find(suite => suite.id === current.suite_id)} onChanged={onChanged} onOpenRun={onOpenRun} />
   </div>;
 }
@@ -1856,7 +1868,7 @@ function Panel(props: NativePanelProps) {
   const current = useResource<Experiment>(selectedExperiment ? `/experiments/${selectedExperiment}?compact=1` : "");
   const detail = current.data?.id === selectedExperiment ? current.data : null;
   const inspector = useResource<EvalRun>(inspectID ? "/runs/" + inspectID : "");
-  const improvements = useResource<Improvement[]>(tab === "improve" ? "/improvements" : "");
+  const improvements = useResource<Improvement[]>(tab === "improve" ? "/trainings" : "");
   const improving = (improvements.data || []).some(item => improvementActive(item.status));
   useEffect(() => {
     if (!improving) return;
@@ -1923,7 +1935,7 @@ function Panel(props: NativePanelProps) {
   };
   useAppEvents<{ experiment_id?: string }>("evals", props.projectId, event => {
     if (!event.topic.startsWith("eval.")) return;
-    if (event.topic.startsWith("eval.improvement.")) { improvements.refresh(); return; }
+    if (event.topic.startsWith("eval.training.")) { improvements.refresh(); return; }
     dirty.current.add(event.topic === "eval.experiment.created" ? "*" : event.data?.experiment_id || "*");
     schedule();
   });
@@ -1947,7 +1959,7 @@ function Panel(props: NativePanelProps) {
   const savedEval = (suite: Suite) => { selectSuite(suite.id); load(); };
   const resources = [
     ["Catalog", options], ["Evals", definitions], ["Latest results", heads],
-    ["Run history", history], ["Run details", current], ["Improvements", improvements],
+    ["Run history", history], ["Run details", current], ["Training", improvements],
   ] as const;
   const waiting = tab === "evals" ? !definitions.data : tab === "improve" ? !improvements.data : !history.data;
   const historyNotice = history.error && !history.data ? "Run history unavailable" :
@@ -1969,7 +1981,7 @@ function Panel(props: NativePanelProps) {
     <style>{styles}</style>
     <div className="ev-page">
       <header className="ev-toolbar">
-        <div><h1 className="ev-title">Evals</h1><nav className="ev-tabs"><button type="button" onClick={() => changeTab("evals")} className="ev-tab" data-active={tab === "evals"}>Evals</button><button type="button" onClick={() => changeTab("runs")} className="ev-tab" data-active={tab === "runs"}>All runs</button><button type="button" onClick={() => changeTab("improve")} className="ev-tab" data-active={tab === "improve"}>Improve</button></nav></div>
+        <div><h1 className="ev-title">Evals</h1><nav className="ev-tabs"><button type="button" onClick={() => changeTab("evals")} className="ev-tab" data-active={tab === "evals"}>Evals</button><button type="button" onClick={() => changeTab("runs")} className="ev-tab" data-active={tab === "runs"}>All runs</button><button type="button" onClick={() => changeTab("improve")} className="ev-tab" data-active={tab === "improve"}>Training</button></nav></div>
         <div className="ev-actions"><button type="button" onClick={() => setQuickRun(true)} className="ev-button">Test an agent</button><button type="button" onClick={() => setPlanEditor(true)} className="ev-primary">New eval</button></div>
       </header>
       {resources.map(([label, resource]) => resource.error && <div key={label} role="alert" className="ev-error">

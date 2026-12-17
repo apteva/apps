@@ -52,7 +52,7 @@ func (a *App) Workers() []sdk.Worker {
 	return []sdk.Worker{
 		{Name: "runner", Schedule: "@every 2s", Run: func(ctx context.Context, app *sdk.AppCtx) error { return a.svc.scoped(app).runNext(ctx) }},
 		{Name: "scheduler", Schedule: "@every 1m", Run: func(ctx context.Context, app *sdk.AppCtx) error { return a.svc.scoped(app).schedule(ctx) }},
-		{Name: "improver", Schedule: "@every 5s", Run: func(ctx context.Context, app *sdk.AppCtx) error {
+		{Name: "trainer", Schedule: "@every 5s", Run: func(ctx context.Context, app *sdk.AppCtx) error {
 			return a.svc.scoped(app).advanceImprovements(ctx)
 		}},
 	}
@@ -66,7 +66,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/api/environments", Handler: a.handleEnvironments}, {Pattern: "/api/environments/", Handler: a.handleEnvironment}, {Pattern: "/api/environment-tools/", Handler: a.handleEnvironmentTools},
 		{Pattern: "/api/agent-capabilities/", Handler: a.handleAgentCapabilities},
 		{Pattern: "/api/suggestions/", Handler: a.handleSuggestion},
-		{Pattern: "/api/improvements", Handler: a.handleImprovements}, {Pattern: "/api/improvements/", Handler: a.handleImprovement},
+		{Pattern: "/api/trainings", Handler: a.handleImprovements}, {Pattern: "/api/trainings/", Handler: a.handleImprovement},
 	}
 }
 

@@ -130,7 +130,7 @@ test("global history and suite history have independent filters and page boundar
   expect(button("Next").disabled).toBe(true);
 });
 
-test("an improvement is applied only after the trade-off is accepted and approved", async () => {
+test("a training round is applied only after the trade-off is accepted and approved", async () => {
   const side = { runs: 3, scored: 3, passed: 1, errors: 0, pass_rate: 1 / 3, cases: 1, consistent_cases: 0, average_score: 33, average_cost_usd: 0.01, average_tokens: 900, average_duration_ms: 4200, p50_duration_ms: 4000, p95_duration_ms: 5000, average_turns: 1, average_tool_calls: 0 };
   const better = { ...side, passed: 3, pass_rate: 1, consistent_cases: 1 };
   const split = { baseline: side, candidate: better, pass_rate_change_points: 67, cost_change: 0.2 };
@@ -144,10 +144,10 @@ test("an improvement is applied only after the trade-off is accepted and approve
   };
   const posts: string[] = [];
   await mount((key, url, init) => {
-    if (key === "improvements") return [improvement];
+    if (key === "trainings") return [improvement];
     if (init?.method === "POST") { posts.push(url.pathname.split("/").slice(-2).join("/") + " " + init.body); return {}; }
   });
-  await click(button("Improve"));
+  await click(button("Training"));
   expect(document.body.textContent).toContain("Awaiting approval");
   expect(document.body.textContent).toContain("Over limit");
   expect(document.body.textContent).toContain("Late returns get store credit.");

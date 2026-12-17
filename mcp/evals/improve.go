@@ -313,7 +313,7 @@ func (s *service) startImprovement(input improvementInput) (*Improvement, error)
 		return nil, errors.New("suite not found")
 	}
 	if input.AgentID <= 0 {
-		return nil, errors.New("agent_id required: an improvement changes the directive of an existing agent")
+		return nil, errors.New("agent_id required: a training round changes the directive of an existing agent")
 	}
 	training, heldOut := 0, 0
 	for _, item := range suite.Cases {
@@ -358,18 +358,18 @@ func (s *service) startImprovement(input improvementInput) (*Improvement, error)
 	} else {
 		for _, item := range active {
 			if item.AgentID == input.AgentID {
-				return nil, fmt.Errorf("improvement %s is already running for this agent on this suite", item.ID)
+				return nil, fmt.Errorf("training round %s is already running for this agent on this suite", item.ID)
 			}
 		}
 	}
 
 	target := Target{AgentID: input.AgentID, Provider: strings.TrimSpace(input.Provider), Model: strings.TrimSpace(input.Model)}
-	item := &Improvement{ID: "imp_" + token(10), SuiteID: suite.ID, AgentID: input.AgentID, Status: improvementBaseline, CandidateDirective: candidate, Hypothesis: strings.TrimSpace(input.Hypothesis), Changes: []string{}, ProposerModel: proposer, JudgeModel: strings.TrimSpace(input.JudgeModel), Provider: target.Provider, Model: target.Model, Repetitions: input.Repetitions, Thresholds: input.Thresholds.withDefaults(input.Repetitions), Failures: []FailureEvidence{}, CreatedAt: time.Now().UTC()}
+	item := &Improvement{ID: "trn_" + token(10), SuiteID: suite.ID, AgentID: input.AgentID, Status: improvementBaseline, CandidateDirective: candidate, Hypothesis: strings.TrimSpace(input.Hypothesis), Changes: []string{}, ProposerModel: proposer, JudgeModel: strings.TrimSpace(input.JudgeModel), Provider: target.Provider, Model: target.Model, Repetitions: input.Repetitions, Thresholds: input.Thresholds.withDefaults(input.Repetitions), Failures: []FailureEvidence{}, CreatedAt: time.Now().UTC()}
 	item.UpdatedAt = item.CreatedAt
 	if candidate != "" {
 		item.CandidateSource = "manual"
 	}
-	baseline, err := s.createExperimentWith(suite.ID, suite.Name+" - improvement baseline", "improvement", []Target{target}, item.Repetitions, 0, item.JudgeModel, experimentOptions{caseFilter: "training"})
+	baseline, err := s.createExperimentWith(suite.ID, suite.Name+" - training baseline", "training", []Target{target}, item.Repetitions, 0, item.JudgeModel, experimentOptions{caseFilter: "training"})
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +389,7 @@ func (s *service) startImprovement(input improvementInput) (*Improvement, error)
 		_ = s.cancelExperiment(baseline.ID)
 		return nil, err
 	}
-	s.ctx.Emit("eval.improvement.started", map[string]any{"improvement_id": item.ID, "suite_id": suite.ID, "agent_id": item.AgentID})
+	s.ctx.Emit("eval.training.started", map[string]any{"training_id": item.ID, "suite_id": suite.ID, "agent_id": item.AgentID})
 	return s.db.getImprovement(item.ID)
 }
 
@@ -422,9 +422,9 @@ func (s *service) advanceImprovements(ctx context.Context) error {
 		}
 		item.Status, item.Error = improvementFailed, stepErr.Error()
 		if _, err := s.db.saveImprovement(item, from); err != nil {
-			s.ctx.Logger().Error("record failed improvement", "improvement_id", item.ID, "error", err)
+			s.ctx.Logger().Error("record failed training round", "training_id", item.ID, "error", err)
 		}
-		s.ctx.Emit("eval.improvement.failed", map[string]any{"improvement_id": item.ID, "suite_id": item.SuiteID, "agent_id": item.AgentID, "error": item.Error})
+		s.ctx.Emit("eval.training.failed", map[string]any{"training_id": item.ID, "suite_id": item.SuiteID, "agent_id": item.AgentID, "error": item.Error})
 	}
 	return nil
 }
@@ -488,13 +488,13 @@ func (s *service) advanceImprovement(item *Improvement) error {
 			// The baseline already ran the training cases. Here it only needs
 			// the held-out ones, side by side with the candidate.
 			skip := func(c Case, target int) bool { return target == 0 && !c.HeldOut }
-			comparison, err := s.createExperimentWith(suite.ID, suite.Name+" - improvement comparison", "improvement", targets, item.Repetitions, 0, judge, experimentOptions{caseFilter: "improvement", skip: skip})
+			comparison, err := s.createExperimentWith(suite.ID, suite.Name+" - training comparison", "training", targets, item.Repetitions, 0, judge, experimentOptions{caseFilter: "improvement", skip: skip})
 			if err != nil {
 				return fmt.Errorf("queue comparison: %w", err)
 			}
 			if comparison.Targets[0].DirectiveETag != item.BaseETag {
 				_ = s.cancelExperiment(comparison.ID)
-				return errors.New("the agent's directive changed while the improvement was running; start a new improvement from the current directive")
+				return errors.New("the agent's directive changed while the training round was running; start a new one from the current directive")
 			}
 			item.ComparisonExperimentID = comparison.ID
 		}
@@ -520,7 +520,7 @@ func (s *service) advanceImprovement(item *Improvement) error {
 		if err != nil || !saved {
 			return err
 		}
-		s.ctx.Emit("eval.improvement."+item.Status, map[string]any{"improvement_id": item.ID, "suite_id": item.SuiteID, "agent_id": item.AgentID, "generalizes": gate.Generalizes, "needs_acceptance": gate.NeedsAcceptance})
+		s.ctx.Emit("eval.training."+item.Status, map[string]any{"training_id": item.ID, "suite_id": item.SuiteID, "agent_id": item.AgentID, "generalizes": gate.Generalizes, "needs_acceptance": gate.NeedsAcceptance})
 	}
 	return nil
 }
@@ -1011,18 +1011,18 @@ func (s *service) promoteImprovement(id string, acceptTradeoffs bool, note strin
 		return nil, err
 	}
 	if item == nil {
-		return nil, errors.New("improvement not found")
+		return nil, errors.New("training round not found")
 	}
 	if item.Status != improvementReady {
-		return nil, fmt.Errorf("only an improvement that passed its gate can be promoted (status is %s)", item.Status)
+		return nil, fmt.Errorf("only a training round that passed its gate can be promoted (status is %s)", item.Status)
 	}
 	if item.Gate == nil || !item.Gate.Passed {
-		return nil, errors.New("improvement has no passing gate")
+		return nil, errors.New("training round has no passing gate")
 	}
 	if len(item.Gate.NeedsAcceptance) > 0 && !acceptTradeoffs {
 		return nil, fmt.Errorf("the candidate exceeds %s; promote with accept_tradeoffs to accept that", strings.Join(item.Gate.NeedsAcceptance, " and "))
 	}
-	updated, err := s.ctx.RuntimeAPI().UpdateAgentDirective(item.AgentID, sdk.AgentDirectiveUpdateRequest{Directive: item.CandidateDirective, ExpectedETag: item.BaseETag, Reason: "approved eval improvement " + item.ID})
+	updated, err := s.ctx.RuntimeAPI().UpdateAgentDirective(item.AgentID, sdk.AgentDirectiveUpdateRequest{Directive: item.CandidateDirective, ExpectedETag: item.BaseETag, Reason: "approved eval training " + item.ID})
 	if err != nil {
 		return nil, fmt.Errorf("the agent's directive was not changed: %w", err)
 	}
@@ -1034,7 +1034,7 @@ func (s *service) promoteImprovement(id string, acceptTradeoffs bool, note strin
 	if _, err := s.db.saveImprovement(item, improvementReady); err != nil {
 		return nil, err
 	}
-	s.ctx.Emit("eval.improvement.promoted", map[string]any{"improvement_id": item.ID, "suite_id": item.SuiteID, "agent_id": item.AgentID})
+	s.ctx.Emit("eval.training.promoted", map[string]any{"training_id": item.ID, "suite_id": item.SuiteID, "agent_id": item.AgentID})
 	return s.db.getImprovement(id)
 }
 
@@ -1044,10 +1044,10 @@ func (s *service) rejectImprovement(id, note string) (*Improvement, error) {
 		return nil, err
 	}
 	if item == nil {
-		return nil, errors.New("improvement not found")
+		return nil, errors.New("training round not found")
 	}
 	if item.Status != improvementReady && item.Status != improvementBlocked {
-		return nil, fmt.Errorf("only a compared improvement can be rejected (status is %s)", item.Status)
+		return nil, fmt.Errorf("only a compared training round can be rejected (status is %s)", item.Status)
 	}
 	from := item.Status
 	now := time.Now().UTC()
@@ -1066,12 +1066,12 @@ func (s *service) rollbackImprovement(id, note string) (*Improvement, error) {
 		return nil, err
 	}
 	if item == nil {
-		return nil, errors.New("improvement not found")
+		return nil, errors.New("training round not found")
 	}
 	if item.Status != improvementPromoted {
-		return nil, fmt.Errorf("only a promoted improvement can be rolled back (status is %s)", item.Status)
+		return nil, fmt.Errorf("only a promoted training round can be rolled back (status is %s)", item.Status)
 	}
-	if _, err := s.ctx.RuntimeAPI().UpdateAgentDirective(item.AgentID, sdk.AgentDirectiveUpdateRequest{Directive: item.BaseDirective, ExpectedETag: item.AppliedETag, Reason: "rolled back eval improvement " + item.ID}); err != nil {
+	if _, err := s.ctx.RuntimeAPI().UpdateAgentDirective(item.AgentID, sdk.AgentDirectiveUpdateRequest{Directive: item.BaseDirective, ExpectedETag: item.AppliedETag, Reason: "rolled back eval training " + item.ID}); err != nil {
 		return nil, fmt.Errorf("the agent's directive was not restored: %w", err)
 	}
 	now := time.Now().UTC()
@@ -1082,7 +1082,7 @@ func (s *service) rollbackImprovement(id, note string) (*Improvement, error) {
 	if _, err := s.db.saveImprovement(item, improvementPromoted); err != nil {
 		return nil, err
 	}
-	s.ctx.Emit("eval.improvement.rolled_back", map[string]any{"improvement_id": item.ID, "suite_id": item.SuiteID, "agent_id": item.AgentID})
+	s.ctx.Emit("eval.training.rolled_back", map[string]any{"training_id": item.ID, "suite_id": item.SuiteID, "agent_id": item.AgentID})
 	return s.db.getImprovement(id)
 }
 
@@ -1092,12 +1092,12 @@ func (s *service) cancelImprovement(id string) (*Improvement, error) {
 		return nil, err
 	}
 	if item == nil {
-		return nil, errors.New("improvement not found")
+		return nil, errors.New("training round not found")
 	}
 	switch item.Status {
 	case improvementBaseline, improvementProposing, improvementComparing:
 	default:
-		return nil, fmt.Errorf("improvement is not running (status is %s)", item.Status)
+		return nil, fmt.Errorf("training round is not running (status is %s)", item.Status)
 	}
 	from := item.Status
 	item.Status = improvementCancelled

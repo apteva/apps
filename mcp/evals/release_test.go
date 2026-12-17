@@ -104,12 +104,13 @@ func TestWorkersOverlapAndReserveSchedule(t *testing.T) {
 	a := App{svc: s}
 	workers := a.Workers()
 	ctx := s.ctx
-	done := make(chan error, 2)
+	done := make(chan error, len(workers))
 	for _, w := range workers {
 		go func() { done <- w.Run(context.Background(), ctx) }()
 	}
-	requireOK(t, <-done)
-	requireOK(t, <-done)
+	for range workers {
+		requireOK(t, <-done)
+	}
 	_, err := s.saveSuite(&Suite{ID: "suite", Name: "Scheduled", ScheduleMinutes: 60, ContinuousTargets: []Target{{AgentID: 7}}}, true)
 	requireOK(t, err)
 	_, err = s.saveCase(&Case{ID: "case", SuiteID: "suite", Name: "Test", Prompt: "Draft", Assertions: []Assertion{{Name: "answer", Type: outputEqualsAssertionType, Equals: "hello"}}}, true)
