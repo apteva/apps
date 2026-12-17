@@ -1,8 +1,8 @@
 schema: apteva-app/v1
 name: evals
 display_name: Evals
-version: 0.11.0
-description: Evaluate agents in isolated environments with weighted criteria, searchable run history, cancellation, retry controls and per-attempt evidence.
+version: 0.12.0
+description: Evaluate agents in isolated environments with weighted criteria, searchable run history and per-attempt evidence, and improve them, by drafting a better directive from failures, comparing it with the current one on held-out cases, and promoting it only on a person's approval.
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/evals
 icon: /ui/icon.svg
@@ -37,10 +37,14 @@ provides:
     - { name: eval_experiment_cancel, description: "Cancel queued tests immediately and request bounded finalization of active tests; inspect cancelling/cancelled progress and attempt evidence." }
     - { name: eval_run_get, description: "Inspect one run, including target and collaborator traces, metrics, assertions, and judge verdict." }
     - { name: eval_run_retry, description: "Queue a fresh retry of one run." }
-    - { name: eval_compare, description: "Compare target performance within an experiment." }
+    - { name: eval_compare, description: "Compare targets within an experiment: success, reliability, cost and latency per target, every case side by side, and the cases each target does worse on than the baseline." }
     - { name: eval_environment_list, description: "List one page of saved environment summaries with limit and cursor." }
     - { name: eval_catalog, description: "List available agents, models, Environments, and supported assertion types." }
     - { name: eval_suggestion_apply, description: "Apply an accepted directive suggestion with optimistic concurrency." }
+    - { name: eval_improvement_start, description: "Start one improvement round for an agent: run its directive on training cases, draft a better directive from the failures, and compare both on held-out cases. The live agent changes only when a person approves in the panel." }
+    - { name: eval_improvement_get, description: "Get an improvement with its failures, candidate directive, scorecard and gate verdict." }
+    - { name: eval_improvement_list, description: "List improvements, newest first." }
+    - { name: eval_improvement_cancel, description: "Stop a running improvement and its experiments." }
   publishes:
     - { name: eval.experiment.created, description: "An evaluation experiment was queued." }
     - { name: eval.run.started, description: "An individual evaluation run started." }
@@ -52,16 +56,23 @@ provides:
     - { name: eval.run.failed, description: "An individual evaluation run failed to execute." }
     - { name: eval.experiment.completed, description: "Every run in an evaluation experiment finished." }
     - { name: eval.regression.detected, description: "A continuous suite fell below its required pass rate." }
+    - { name: eval.improvement.started, description: "An improvement round began its baseline run." }
+    - { name: eval.improvement.ready, description: "A candidate directive passed its gate and awaits a person's decision." }
+    - { name: eval.improvement.blocked, description: "A candidate directive failed its gate and cannot be promoted." }
+    - { name: eval.improvement.failed, description: "An improvement round stopped on an error." }
+    - { name: eval.improvement.promoted, description: "A person approved a candidate and the agent's directive was replaced." }
+    - { name: eval.improvement.rolled_back, description: "A promoted directive was replaced by the one before it." }
   ui_panels:
     - { slot: project.page, label: "Evals", icon: flask-conical, entry: /ui/EvalsPanel.mjs }
   workers:
     - { name: runner, schedule: "@every 2s" }
     - { name: scheduler, schedule: "@every 1m" }
+    - { name: improver, schedule: "@every 5s" }
 runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: evals/v0.11.0
+    ref: evals/v0.12.0
     entry: mcp/evals
   port: 8080
   health_check: /health

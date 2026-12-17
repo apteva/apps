@@ -204,7 +204,7 @@ func (s *service) executeRun(ctx context.Context, run *Run) (err error) {
 			return fmt.Errorf("judge: %w", judgeErr)
 		}
 		run.Judge = verdict
-		if run.TargetSnapshot.AgentID > 0 && len(assertionErrors) == 0 && len(collaboratorErrors) == 0 && verdict.DirectiveSuggestion != nil && strings.TrimSpace(verdict.DirectiveSuggestion.Directive) != "" {
+		if run.TargetSnapshot.AgentID > 0 && run.TargetSnapshot.CandidateDirective == "" && len(assertionErrors) == 0 && len(collaboratorErrors) == 0 && verdict.DirectiveSuggestion != nil && strings.TrimSpace(verdict.DirectiveSuggestion.Directive) != "" {
 			suggestion := &Suggestion{ID: "suggest_" + token(10), RunID: run.ID, AgentID: run.TargetSnapshot.AgentID, Directive: verdict.DirectiveSuggestion.Directive, ExpectedETag: run.TargetSnapshot.DirectiveETag, Reason: verdict.DirectiveSuggestion.Reason, Status: "proposed", CreatedAt: time.Now().UTC()}
 			_ = s.db.saveSuggestion(suggestion)
 		}
@@ -352,6 +352,10 @@ func targetAgentSpec(target Target, mode string) map[string]any {
 		agent["draft"] = target.Draft
 	} else {
 		agent["source_agent_id"] = target.AgentID
+		if directive := strings.TrimSpace(target.CandidateDirective); directive != "" {
+			// Same agent, same apps and tools; only the directive differs.
+			agent["directive"] = directive
+		}
 	}
 	return agent
 }

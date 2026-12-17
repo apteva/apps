@@ -187,6 +187,16 @@ type experimentInput struct {
 	Repetitions    int      `json:"repetitions"`
 	BaselineTarget int      `json:"baseline_target"`
 	JudgeModel     string   `json:"judge_model"`
+	// CaseFilter limits the experiment to training or held_out cases.
+	CaseFilter string `json:"case_filter"`
+}
+
+func (a *App) createExperimentFromInput(input experimentInput) (*Experiment, error) {
+	filter := strings.TrimSpace(input.CaseFilter)
+	if filter != "" && filter != "training" && filter != "held_out" {
+		return nil, errors.New("case_filter must be training or held_out")
+	}
+	return a.svc.createExperimentWith(input.SuiteID, input.Name, "manual", input.Targets, input.Repetitions, input.BaselineTarget, input.JudgeModel, experimentOptions{caseFilter: filter})
 }
 
 func (a *App) handleExperiments(w http.ResponseWriter, r *http.Request) {
@@ -206,7 +216,7 @@ func (a *App) handleExperiments(w http.ResponseWriter, r *http.Request) {
 		if !decodeBody(w, r, &input) {
 			return
 		}
-		item, err := a.svc.createExperiment(input.SuiteID, input.Name, "manual", input.Targets, input.Repetitions, input.BaselineTarget, input.JudgeModel)
+		item, err := a.createExperimentFromInput(input)
 		if err != nil {
 			httpError(w, 400, err)
 			return
@@ -247,7 +257,12 @@ func (a *App) handleExperiment(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		writeJSON(w, 200, item.Summary)
+		comparison, err := a.svc.db.compareExperiment(item)
+		if err != nil {
+			httpError(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, comparison)
 		return
 	}
 	if len(parts) != 1 || r.Method != http.MethodGet {
@@ -468,4 +483,90 @@ func (a *App) handleEnvironment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, value)
+}
+
+func (a *App) handleImprovements(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		rows, err := a.svc.db.listImprovements(r.URL.Query().Get("suite_id"), nil, limit)
+		if err != nil {
+			httpError(w, 500, err)
+			return
+		}
+		writeJSON(w, 200, rows)
+	case http.MethodPost:
+		var input improvementInput
+		if !decodeBody(w, r, &input) {
+			return
+		}
+		item, err := a.svc.startImprovement(input)
+		if err != nil {
+			httpError(w, 400, err)
+			return
+		}
+		writeJSON(w, 201, item)
+	default:
+		httpError(w, 405, errors.New("GET or POST only"))
+	}
+}
+
+// Decisions on an improvement (promote, reject, roll back) exist only here,
+// on the HTTP API the panel uses. They are not agent tools: replacing a live
+// agent's directive needs a person.
+func (a *App) handleImprovement(w http.ResponseWriter, r *http.Request) {
+	parts := pathParts(r.URL.Path, "/api/improvements/")
+	if len(parts) == 0 || len(parts) > 2 {
+		http.NotFound(w, r)
+		return
+	}
+	id := parts[0]
+	if len(parts) == 1 {
+		if r.Method != http.MethodGet {
+			httpError(w, 405, errors.New("GET only"))
+			return
+		}
+		item, err := a.svc.db.getImprovement(id)
+		if err != nil {
+			httpError(w, 500, err)
+			return
+		}
+		if item == nil {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, 200, item)
+		return
+	}
+	if r.Method != http.MethodPost {
+		httpError(w, 405, errors.New("POST only"))
+		return
+	}
+	var input struct {
+		AcceptTradeoffs bool   `json:"accept_tradeoffs"`
+		Note            string `json:"note"`
+	}
+	if r.ContentLength != 0 && !decodeBody(w, r, &input) {
+		return
+	}
+	var item *Improvement
+	var err error
+	switch parts[1] {
+	case "promote":
+		item, err = a.svc.promoteImprovement(id, input.AcceptTradeoffs, input.Note)
+	case "reject":
+		item, err = a.svc.rejectImprovement(id, input.Note)
+	case "rollback":
+		item, err = a.svc.rollbackImprovement(id, input.Note)
+	case "cancel":
+		item, err = a.svc.cancelImprovement(id)
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		httpError(w, 409, err)
+		return
+	}
+	writeJSON(w, 200, item)
 }

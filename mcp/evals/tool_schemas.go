@@ -28,10 +28,11 @@ var draftAgentInputSchema = strictObject(map[string]any{
 }, "name", "directive")
 
 var targetInputSchema = strictObject(map[string]any{
-	"agent_id": map[string]any{"type": "integer", "minimum": 1},
-	"draft":    draftAgentInputSchema,
-	"provider": map[string]any{"type": "string"},
-	"model":    map[string]any{"type": "string"},
+	"agent_id":            map[string]any{"type": "integer", "minimum": 1},
+	"draft":               draftAgentInputSchema,
+	"provider":            map[string]any{"type": "string"},
+	"model":               map[string]any{"type": "string"},
+	"candidate_directive": map[string]any{"type": "string", "description": "With agent_id only: run a copy of that agent with this directive in place of its own. The live agent is not changed."},
 })
 
 func init() {
@@ -156,6 +157,7 @@ var evalCaseCreateSchema = strictObject(map[string]any{
 	"timeout_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 1800},
 	"max_turns":       map[string]any{"type": "integer", "minimum": 0, "maximum": 100},
 	"rating_profile":  map[string]any{"type": "string", "enum": []string{"agentic-quality-v2"}},
+	"held_out":        map[string]any{"type": "boolean", "description": "Held-out cases are hidden from the change proposer and decide whether a candidate directive may be promoted. Keep roughly a third of a suite held out."},
 }, "suite_id", "name", "prompt")
 
 var evalExperimentCreateSchema = strictObject(map[string]any{
@@ -165,4 +167,23 @@ var evalExperimentCreateSchema = strictObject(map[string]any{
 	"repetitions":     map[string]any{"type": "integer", "minimum": 1, "maximum": 20},
 	"baseline_target": map[string]any{"type": "integer", "minimum": 0},
 	"judge_model":     map[string]any{"type": "string", "description": "Omit to inherit the suite judge, use deterministic to disable judging, or choose a gateway_model from eval_catalog.models."},
+	"case_filter":     map[string]any{"type": "string", "enum": []string{"training", "held_out"}, "description": "Run only the training or only the held-out cases. Omit to run every enabled case."},
 }, "suite_id", "targets")
+
+var evalImprovementStartSchema = strictObject(map[string]any{
+	"suite_id":            map[string]any{"type": "string"},
+	"agent_id":            map[string]any{"type": "integer", "minimum": 1},
+	"repetitions":         map[string]any{"type": "integer", "minimum": 1, "maximum": 20, "description": "Runs per case and side. Defaults to 3; use 5 or more to tell a real change from run-to-run noise."},
+	"proposer_model":      map[string]any{"type": "string", "description": "gateway_model from eval_catalog.models that drafts the candidate directive. Defaults to the suite judge. Not used with candidate_directive."},
+	"judge_model":         map[string]any{"type": "string", "description": "Omit to inherit the suite judge, or use deterministic to grade by checks only."},
+	"provider":            map[string]any{"type": "string"},
+	"model":               map[string]any{"type": "string"},
+	"candidate_directive": map[string]any{"type": "string", "description": "Test this directive instead of asking a model to draft one."},
+	"hypothesis":          map[string]any{"type": "string"},
+	"thresholds": strictObject(map[string]any{
+		"allowed_case_drop":    map[string]any{"type": "integer", "minimum": 0},
+		"max_cost_increase":    map[string]any{"type": "number", "minimum": 0, "description": "Fraction: 0.10 allows +10%."},
+		"max_latency_increase": map[string]any{"type": "number", "minimum": 0},
+		"max_error_rate":       map[string]any{"type": "number", "minimum": 0, "maximum": 1},
+	}),
+}, "suite_id", "agent_id")

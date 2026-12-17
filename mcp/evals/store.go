@@ -113,7 +113,7 @@ func scanSuite(row interface{ Scan(...any) error }) (*Suite, error) {
 	return &suite, nil
 }
 
-const caseSelect = `SELECT id,suite_id,name,prompt,mode,voice_json,goals_json,assertions_json,environment_id,environment_json,rating_profile,weight,timeout_seconds,max_turns,enabled,revision,created_at,updated_at FROM eval_cases`
+const caseSelect = `SELECT id,suite_id,name,prompt,mode,voice_json,goals_json,assertions_json,environment_id,environment_json,rating_profile,weight,timeout_seconds,max_turns,enabled,held_out,revision,created_at,updated_at FROM eval_cases`
 
 func (s store) listCases(suiteID string) ([]Case, error) {
 	rows, err := s.db.Query(caseSelect+` WHERE suite_id=? ORDER BY created_at`, suiteID)
@@ -161,7 +161,7 @@ func (s store) saveCase(item *Case) error {
 	if item.Voice != nil {
 		voiceJSON = encodeJSON(item.Voice)
 	}
-	_, err := s.db.Exec(`INSERT INTO eval_cases(id,suite_id,name,prompt,mode,voice_json,goals_json,assertions_json,environment_id,environment_json,rating_profile,weight,timeout_seconds,max_turns,enabled,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET suite_id=excluded.suite_id,name=excluded.name,prompt=excluded.prompt,mode=excluded.mode,voice_json=excluded.voice_json,goals_json=excluded.goals_json,assertions_json=excluded.assertions_json,environment_id=excluded.environment_id,environment_json=excluded.environment_json,rating_profile=excluded.rating_profile,weight=excluded.weight,timeout_seconds=excluded.timeout_seconds,max_turns=excluded.max_turns,enabled=excluded.enabled,revision=eval_cases.revision+1,updated_at=excluded.updated_at`, item.ID, item.SuiteID, item.Name, item.Prompt, item.Mode, voiceJSON, encodeJSON(item.Goals), encodeJSON(item.Assertions), item.EnvironmentID, encodeJSON(item.Environment), item.RatingProfile, item.Weight, item.TimeoutSeconds, item.MaxTurns, boolInt(item.Enabled), item.Revision, formatTime(item.CreatedAt), formatTime(item.UpdatedAt))
+	_, err := s.db.Exec(`INSERT INTO eval_cases(id,suite_id,name,prompt,mode,voice_json,goals_json,assertions_json,environment_id,environment_json,rating_profile,weight,timeout_seconds,max_turns,enabled,held_out,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET suite_id=excluded.suite_id,name=excluded.name,prompt=excluded.prompt,mode=excluded.mode,voice_json=excluded.voice_json,goals_json=excluded.goals_json,assertions_json=excluded.assertions_json,environment_id=excluded.environment_id,environment_json=excluded.environment_json,rating_profile=excluded.rating_profile,weight=excluded.weight,timeout_seconds=excluded.timeout_seconds,max_turns=excluded.max_turns,enabled=excluded.enabled,held_out=excluded.held_out,revision=eval_cases.revision+1,updated_at=excluded.updated_at`, item.ID, item.SuiteID, item.Name, item.Prompt, item.Mode, voiceJSON, encodeJSON(item.Goals), encodeJSON(item.Assertions), item.EnvironmentID, encodeJSON(item.Environment), item.RatingProfile, item.Weight, item.TimeoutSeconds, item.MaxTurns, boolInt(item.Enabled), boolInt(item.HeldOut), item.Revision, formatTime(item.CreatedAt), formatTime(item.UpdatedAt))
 	if err == nil {
 		_, _ = s.db.Exec(`UPDATE eval_suites SET revision=revision+1,updated_at=? WHERE id=?`, formatTime(now), item.SuiteID)
 	}
@@ -184,8 +184,8 @@ func scanCase(row interface{ Scan(...any) error }) (*Case, error) {
 	var item Case
 	var goals, assertions, environment, created, updated string
 	var voice sql.NullString
-	var enabled int
-	err := row.Scan(&item.ID, &item.SuiteID, &item.Name, &item.Prompt, &item.Mode, &voice, &goals, &assertions, &item.EnvironmentID, &environment, &item.RatingProfile, &item.Weight, &item.TimeoutSeconds, &item.MaxTurns, &enabled, &item.Revision, &created, &updated)
+	var enabled, heldOut int
+	err := row.Scan(&item.ID, &item.SuiteID, &item.Name, &item.Prompt, &item.Mode, &voice, &goals, &assertions, &item.EnvironmentID, &environment, &item.RatingProfile, &item.Weight, &item.TimeoutSeconds, &item.MaxTurns, &enabled, &heldOut, &item.Revision, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -213,12 +213,18 @@ func scanCase(row interface{ Scan(...any) error }) (*Case, error) {
 			return nil, err
 		}
 	}
-	item.Enabled = enabled != 0
+	item.Enabled, item.HeldOut = enabled != 0, heldOut != 0
 	item.CreatedAt, item.UpdatedAt = parseTime(created), parseTime(updated)
 	return &item, nil
 }
 
+// createExperiment queues one run per case, target and repetition.
+// createExperimentSkipping leaves out the pairs for which skip returns true.
 func (s store) createExperiment(exp *Experiment, cases []Case) error {
+	return s.createExperimentSkipping(exp, cases, nil)
+}
+
+func (s store) createExperimentSkipping(exp *Experiment, cases []Case, skip func(Case, int) bool) error {
 	if len(cases) == 0 {
 		return errors.New("suite has no enabled cases")
 	}
@@ -227,13 +233,18 @@ func (s store) createExperiment(exp *Experiment, cases []Case) error {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.Exec(`INSERT INTO eval_experiments(id,suite_id,suite_revision,name,trigger_type,status,targets_json,repetitions,judge_model,baseline_target,created_at) VALUES(?,?,?,?,?,'queued',?,?,?,?,?)`, exp.ID, exp.SuiteID, exp.SuiteRevision, exp.Name, exp.TriggerType, encodeJSON(exp.Targets), exp.Repetitions, exp.JudgeModel, exp.BaselineTarget, formatTime(exp.CreatedAt))
+	_, err = tx.Exec(`INSERT INTO eval_experiments(id,suite_id,suite_revision,name,trigger_type,status,targets_json,repetitions,judge_model,baseline_target,case_filter,created_at) VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?)`, exp.ID, exp.SuiteID, exp.SuiteRevision, exp.Name, exp.TriggerType, encodeJSON(exp.Targets), exp.Repetitions, exp.JudgeModel, exp.BaselineTarget, exp.CaseFilter, formatTime(exp.CreatedAt))
 	if err != nil {
 		return err
 	}
+	queued := 0
 	for caseIndex := range cases {
 		for targetIndex, target := range exp.Targets {
+			if skip != nil && skip(cases[caseIndex], targetIndex) {
+				continue
+			}
 			for repetition := 1; repetition <= exp.Repetitions; repetition++ {
+				queued++
 				id := "run_" + token(12)
 				_, err = tx.Exec(`INSERT INTO eval_runs(id,experiment_id,case_id,case_revision,target_index,repetition,status,case_snapshot_json,target_snapshot_json,created_at) VALUES(?,?,?,?,?,?,'queued',?,?,?)`, id, exp.ID, cases[caseIndex].ID, cases[caseIndex].Revision, targetIndex, repetition, encodeJSON(cases[caseIndex]), encodeJSON(target), formatTime(exp.CreatedAt))
 				if err != nil {
@@ -241,6 +252,9 @@ func (s store) createExperiment(exp *Experiment, cases []Case) error {
 				}
 			}
 		}
+	}
+	if queued == 0 {
+		return errors.New("experiment has no runs to queue")
 	}
 	return tx.Commit()
 }
@@ -273,7 +287,7 @@ func scanExperiment(row interface{ Scan(...any) error }) (*Experiment, error) {
 	var exp Experiment
 	var targets, created string
 	var started, finished sql.NullString
-	err := row.Scan(&exp.ID, &exp.SuiteID, &exp.SuiteRevision, &exp.Name, &exp.TriggerType, &exp.Status, &targets, &exp.Repetitions, &exp.JudgeModel, &exp.BaselineTarget, &created, &started, &finished, &exp.Error)
+	err := row.Scan(&exp.ID, &exp.SuiteID, &exp.SuiteRevision, &exp.Name, &exp.TriggerType, &exp.Status, &targets, &exp.Repetitions, &exp.JudgeModel, &exp.BaselineTarget, &exp.CaseFilter, &created, &started, &finished, &exp.Error)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -473,9 +487,11 @@ func (s store) updateRunProgress(id, stage, environmentRunID string) error {
 func (s store) finishRun(run *Run) error {
 	var executionJSON, collaboratorsJSON, voiceCallJSON, judgeJSON any
 	var metrics sdk.RuntimeAgentMetrics
+	turns := 0
 	if run.Execution != nil {
 		executionJSON = encodeJSON(run.Execution)
 		metrics = run.Execution.Metrics
+		turns = run.Execution.Turns
 	}
 	if len(run.Collaborators) > 0 {
 		collaboratorsJSON = encodeJSON(run.Collaborators)
@@ -486,7 +502,7 @@ func (s store) finishRun(run *Run) error {
 	if run.VoiceCall != nil {
 		voiceCallJSON = encodeJSON(run.VoiceCall)
 	}
-	result, err := s.db.Exec(`UPDATE eval_runs SET status=?,stage=?,environment_run_id=?,execution_json=?,cost_usd=?,tokens=?,collaborator_executions_json=?,voice_call_json=?,assertions_json=?,judge_json=?,outcome=?,correctness_score=?,judge_score=?,quality_score=?,overall_score=?,finished_at=?,error=? WHERE id=? AND status!='cancelled' AND cancel_requested_at IS NULL`, run.Status, run.Stage, run.EnvironmentRunID, executionJSON, metrics.CostUSD, metrics.TokensIn+metrics.TokensOut, collaboratorsJSON, voiceCallJSON, encodeJSON(run.Assertions), judgeJSON, run.Outcome, nullableFloat(run.CorrectnessScore), nullableFloat(run.JudgeScore), nullableFloat(run.QualityScore), nullableFloat(run.OverallScore), nullableTime(run.FinishedAt), run.Error, run.ID)
+	result, err := s.db.Exec(`UPDATE eval_runs SET status=?,stage=?,environment_run_id=?,execution_json=?,cost_usd=?,tokens=?,duration_ms=?,turns=?,tool_calls=?,collaborator_executions_json=?,voice_call_json=?,assertions_json=?,judge_json=?,outcome=?,correctness_score=?,judge_score=?,quality_score=?,overall_score=?,finished_at=?,error=? WHERE id=? AND status!='cancelled' AND cancel_requested_at IS NULL`, run.Status, run.Stage, run.EnvironmentRunID, executionJSON, metrics.CostUSD, metrics.TokensIn+metrics.TokensOut, runDurationMS(run), turns, metrics.ToolCalls, collaboratorsJSON, voiceCallJSON, encodeJSON(run.Assertions), judgeJSON, run.Outcome, nullableFloat(run.CorrectnessScore), nullableFloat(run.JudgeScore), nullableFloat(run.QualityScore), nullableFloat(run.OverallScore), nullableTime(run.FinishedAt), run.Error, run.ID)
 	if err != nil {
 		return err
 	}
@@ -523,7 +539,7 @@ func (s store) retryInvalidSimulation(run *Run) (bool, error) {
 			stage='retrying_simulation',
 			simulation_attempt=simulation_attempt+1,
 			environment_run_id='',
-			execution_json=NULL,cost_usd=0,tokens=0,
+			execution_json=NULL,cost_usd=0,tokens=0,duration_ms=0,turns=0,tool_calls=0,
 			collaborator_executions_json=NULL,
 			voice_call_json=NULL,
 			assertions_json='[]',

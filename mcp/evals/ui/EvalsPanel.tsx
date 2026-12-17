@@ -220,6 +220,7 @@ interface EvalCase {
   timeout_seconds: number;
   max_turns: number;
   enabled: boolean;
+  held_out?: boolean;
   revision: number;
 }
 
@@ -401,6 +402,65 @@ interface TargetSummary {
   average_score: number;
   average_cost_usd: number;
   average_tokens: number;
+  average_duration_ms?: number;
+  average_turns?: number;
+}
+
+interface SideStats {
+  runs: number;
+  scored: number;
+  passed: number;
+  errors: number;
+  pass_rate: number;
+  cases: number;
+  consistent_cases: number;
+  average_score: number;
+  average_cost_usd: number;
+  average_tokens: number;
+  average_duration_ms: number;
+  p50_duration_ms: number;
+  p95_duration_ms: number;
+  average_turns: number;
+  average_tool_calls: number;
+}
+interface SplitScore {
+  baseline: SideStats;
+  candidate: SideStats;
+  pass_rate_change_points: number;
+  cost_change?: number;
+  tokens_change?: number;
+  latency_change?: number;
+  latency_p95_change?: number;
+}
+interface CaseSide { runs: number; scored: number; passed: number; errors: number; average_score: number }
+interface ScoreCase { case_id: string; name: string; held_out: boolean; baseline: CaseSide; candidate: CaseSide; change: string }
+interface Scorecard { training: SplitScore; held_out: SplitScore; cases: ScoreCase[]; regressions: ScoreCase[]; held_out_looks: number }
+interface GateCheck { name: string; passed: boolean; kind: "blocking" | "tradeoff" | "info"; detail: string }
+interface Gate { passed: boolean; needs_acceptance: string[]; generalizes: boolean; checks: GateCheck[] }
+interface FailureEvidence { case_id: string; case: string; task: string; runs: number; failed: number; failed_checks?: string[]; missed_goals?: string[]; final_replies?: string[] }
+interface Improvement {
+  id: string;
+  suite_id: string;
+  agent_id: number;
+  agent_name: string;
+  status: string;
+  base_directive: string;
+  candidate_directive: string;
+  candidate_source: string;
+  hypothesis: string;
+  changes: string[];
+  proposer_model?: string;
+  judge_model?: string;
+  repetitions: number;
+  baseline_experiment_id?: string;
+  comparison_experiment_id?: string;
+  failures: FailureEvidence[];
+  scorecard?: Scorecard;
+  gate?: Gate;
+  decision_note?: string;
+  error?: string;
+  created_at: string;
+  decided_at?: string;
 }
 
 interface Summary {
@@ -533,6 +593,7 @@ const stageLabel = (stage?: string) => ({
   invalid_simulation: "Invalid simulation",
   failed: "Failed",
 }[stage || ""] || "Running");
+const seconds = (ms?: number) => ms ? `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s` : "—";
 const summaryScore = (summary?: Summary) => summary?.scored ? score(summary.average_score) : "—";
 const summaryRate = (summary?: Summary) => summary && summary.passed + summary.failed + summary.errors > 0 ? pct(summary.pass_rate) : "—";
 const experimentOutcome = (experiment: Experiment) => {
@@ -578,7 +639,7 @@ const styles = `
 .ev-detail{min-width:0}.ev-detail-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:16px 18px;border-bottom:1px solid var(--color-border)}.ev-detail-title{margin:0;font-size:16px;font-weight:650}.ev-detail-id{margin-top:4px;color:var(--color-text-dim);font-size:11px}.ev-detail-actions{display:flex;align-items:center;gap:8px}.ev-status{font-size:11px;font-weight:700;text-transform:uppercase}.ev-status[data-tone=good]{color:var(--color-success)}.ev-status[data-tone=bad]{color:var(--color-error)}.ev-status[data-tone=active]{color:var(--color-accent)}.ev-status[data-tone=muted]{color:var(--color-text-dim)}
 .ev-metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));border-bottom:1px solid var(--color-border)}.ev-eval-metrics{grid-template-columns:repeat(4,minmax(0,1fr))}.ev-metric{min-width:0;padding:13px 18px;border-right:1px solid var(--color-border)}.ev-metric:last-child{border-right:0}.ev-metric-label{display:block;color:var(--color-text-dim);font-size:10px;font-weight:650;text-transform:uppercase}.ev-metric-value{display:block;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:18px;font-weight:650;font-variant-numeric:tabular-nums}.ev-section{padding:17px 18px;border-bottom:1px solid var(--color-border)}.ev-section:last-child{border-bottom:0}.ev-section-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:9px}.ev-section-title{font-size:11px;font-weight:650;text-transform:uppercase;color:var(--color-text-dim)}
 .ev-config{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-bottom:1px solid var(--color-border);background:var(--color-bg-card)}.ev-config-item{min-width:0;padding:11px 18px;border-right:1px solid var(--color-border)}.ev-config-item:last-child{border-right:0}.ev-config-label{display:block;color:var(--color-text-dim);font-size:9px;font-weight:650;text-transform:uppercase}.ev-config-value{display:block;margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}.ev-selected-run-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.ev-selected-run-title{font-size:13px;font-weight:650}.ev-selected-run-meta{margin-top:2px;color:var(--color-text-dim);font-size:11px}.ev-history-grid{display:grid;grid-template-columns:minmax(150px,1.2fr) 100px 88px 72px 78px;gap:12px;align-items:center}.ev-table-row[data-active=true]{background:var(--color-bg-hover)}
-.ev-table{border:1px solid var(--color-border);border-radius:5px;overflow:hidden}.ev-target-grid{display:grid;grid-template-columns:minmax(180px,1fr) 92px 82px 100px 90px;gap:12px;align-items:center}.ev-case-grid{display:grid;grid-template-columns:minmax(180px,1.3fr) minmax(160px,1fr) 66px 70px 78px;gap:12px;align-items:center}.ev-table-head{padding:8px 11px;border-bottom:1px solid var(--color-border);background:var(--color-bg-card);color:var(--color-text-dim);font-size:10px;font-weight:650;text-transform:uppercase}.ev-table-row{width:100%;padding:9px 11px;border-bottom:1px solid var(--color-border);font-size:12px;text-align:left}.ev-table-row:last-child{border-bottom:0}.ev-table-row:hover{background:var(--color-bg-hover)}.ev-case-result:last-child>.ev-table-row{border-bottom:0}.ev-case-result[data-has-goals=true]>.ev-table-row{border-bottom:1px solid var(--color-border)}.ev-inline-goals{border-bottom:1px solid var(--color-border);background:var(--color-bg-card)}.ev-case-result:last-child .ev-inline-goals{border-bottom:0}.ev-inline-goals-head{display:flex;align-items:center;justify-content:space-between;padding:7px 12px;color:var(--color-text-dim);font-size:9px;font-weight:650;text-transform:uppercase}.ev-truncate{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ev-table{border:1px solid var(--color-border);border-radius:5px;overflow:hidden}.ev-target-grid{display:grid;grid-template-columns:minmax(180px,1fr) 92px 82px 100px 90px 80px;gap:12px;align-items:center}.ev-case-grid{display:grid;grid-template-columns:minmax(180px,1.3fr) minmax(160px,1fr) 66px 70px 78px;gap:12px;align-items:center}.ev-table-head{padding:8px 11px;border-bottom:1px solid var(--color-border);background:var(--color-bg-card);color:var(--color-text-dim);font-size:10px;font-weight:650;text-transform:uppercase}.ev-table-row{width:100%;padding:9px 11px;border-bottom:1px solid var(--color-border);font-size:12px;text-align:left}.ev-table-row:last-child{border-bottom:0}.ev-table-row:hover{background:var(--color-bg-hover)}.ev-case-result:last-child>.ev-table-row{border-bottom:0}.ev-case-result[data-has-goals=true]>.ev-table-row{border-bottom:1px solid var(--color-border)}.ev-inline-goals{border-bottom:1px solid var(--color-border);background:var(--color-bg-card)}.ev-case-result:last-child .ev-inline-goals{border-bottom:0}.ev-inline-goals-head{display:flex;align-items:center;justify-content:space-between;padding:7px 12px;color:var(--color-text-dim);font-size:9px;font-weight:650;text-transform:uppercase}.ev-truncate{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ev-empty{display:flex;min-height:220px;align-items:center;justify-content:center;padding:32px;text-align:center;color:var(--color-text-dim);font-size:13px}.ev-empty strong{display:block;margin-bottom:6px;color:var(--color-text);font-size:14px}.ev-empty .ev-primary{margin-top:14px}
 .ev-plan-list{border:1px solid var(--color-border);border-radius:6px;overflow:hidden}.ev-plan{border-bottom:1px solid var(--color-border)}.ev-plan:last-child{border-bottom:0}.ev-plan-header{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:14px 16px}.ev-plan-name{font-size:14px;font-weight:650}.ev-plan-meta{margin-top:4px;color:var(--color-text-dim);font-size:11px}.ev-scenarios{border-top:1px solid var(--color-border);background:var(--color-bg-card)}.ev-scenario{display:block;width:100%;padding:10px 16px;border-bottom:1px solid var(--color-border);text-align:left}.ev-scenario:last-child{border-bottom:0}.ev-scenario:hover{background:var(--color-bg-hover)}.ev-scenario-top{display:flex;align-items:center;justify-content:space-between;gap:16px}.ev-scenario-name{display:block;font-size:12px;font-weight:600}.ev-scenario-prompt{display:block;max-width:760px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--color-text-dim);font-size:11px}.ev-definition-list{display:grid;gap:4px;margin-top:9px;padding-top:8px;border-top:1px solid color-mix(in srgb,var(--color-border) 70%,transparent)}.ev-definition-goal{display:grid;grid-template-columns:7px minmax(0,1fr);align-items:start;gap:8px;color:var(--color-text-dim);font-size:11px;line-height:1.4}.ev-definition-dot{width:5px;height:5px;margin-top:5px;border-radius:50%;background:var(--color-text-dim)}
 .ev-drawer-backdrop{position:fixed;inset:0;z-index:40;display:flex;justify-content:flex-end;background:rgba(0,0,0,.58)}.ev-drawer{display:flex;height:100%;width:min(760px,100%);flex-direction:column;border-left:1px solid var(--color-border);background:var(--color-bg);box-shadow:0 0 30px rgba(0,0,0,.35)}.ev-drawer-header{display:flex;height:56px;flex:none;align-items:center;justify-content:space-between;padding:0 20px;border-bottom:1px solid var(--color-border)}.ev-drawer-title{font-size:14px;font-weight:650}.ev-drawer-body{min-height:0;flex:1;overflow:auto;padding:20px}.ev-drawer-footer{display:flex;flex:none;justify-content:flex-end;gap:8px;padding:12px 20px;border-top:1px solid var(--color-border)}
@@ -589,6 +650,7 @@ const styles = `
 .ev-task-list{display:grid;gap:10px}.ev-task-card{padding:12px;border:1px solid var(--color-border);border-radius:6px;background:var(--color-bg-card)}.ev-task-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}.ev-task-number{font-size:11px;font-weight:700;text-transform:uppercase;color:var(--color-text-dim)}.ev-task-fields{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:10px}.ev-task-fields textarea{min-height:94px}.ev-seed-card{padding:10px;border:1px solid var(--color-border);border-radius:5px;background:var(--color-bg)}.ev-seed-head{display:grid;grid-template-columns:minmax(120px,.8fr) minmax(160px,1.2fr) 32px;gap:8px;align-items:center}.ev-seed-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:10px}.ev-seed-fields .ev-label{text-transform:none}
 .ev-inspector-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid var(--color-border);border-radius:6px;overflow:hidden}.ev-inspector-section{margin-top:20px}.ev-result-list{border:1px solid var(--color-border);border-radius:6px;overflow:hidden}.ev-result-row{display:flex;align-items:flex-start;gap:10px;padding:9px 11px;border-bottom:1px solid var(--color-border)}.ev-result-row:last-child{border-bottom:0}.ev-trace-role{margin-bottom:4px;color:var(--color-text-dim);font-size:9px;font-weight:650;text-transform:uppercase}.ev-trace-text{white-space:pre-wrap;font-size:12px;line-height:1.45}.ev-code{max-height:170px;overflow:auto;white-space:pre-wrap;padding:8px;border-radius:4px;background:var(--color-bg-card);font-family:monospace;font-size:10px}.ev-suggestion{padding:12px;border:1px solid var(--color-border);border-radius:6px}.ev-suggestion-actions{display:flex;justify-content:flex-end;margin-top:10px}
 .ev-live-stage{display:inline-flex;align-items:center;gap:7px;color:var(--color-accent);font-size:10px;font-weight:700;text-transform:uppercase}.ev-live-dot{width:7px;height:7px;border-radius:50%;background:var(--color-accent);animation:ev-live-pulse 1.25s ease-in-out infinite}.ev-live-call{border-bottom:1px solid var(--color-border);background:var(--color-bg-card)}.ev-live-call-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;border-bottom:1px solid var(--color-border)}.ev-live-turn{display:grid;grid-template-columns:86px minmax(0,1fr);gap:10px;padding:8px 12px;border-bottom:1px solid var(--color-border);font-size:11px;line-height:1.45}.ev-live-turn:last-child{border-bottom:0}.ev-live-speaker{color:var(--color-text-dim);font-size:9px;font-weight:700;text-transform:uppercase}.ev-live-waiting{padding:10px 12px;color:var(--color-text-dim);font-size:11px}@keyframes ev-live-pulse{0%,100%{opacity:.35;transform:scale(.78)}50%{opacity:1;transform:scale(1)}}@media(prefers-reduced-motion:reduce){.ev-live-dot{animation:none}}
+.ev-score-grid{display:grid;grid-template-columns:minmax(130px,1.3fr) repeat(4,minmax(0,1fr));gap:12px;align-items:center}.ev-score-grid>span:not(:first-child){font-variant-numeric:tabular-nums}.ev-score-case-grid{display:grid;grid-template-columns:minmax(160px,1.6fr) 90px 90px 90px 96px;gap:12px;align-items:center}.ev-check-row{display:grid;grid-template-columns:86px minmax(0,1fr);gap:12px;padding:9px 11px;border-bottom:1px solid var(--color-border);font-size:12px;line-height:1.45}.ev-check-row:last-child{border-bottom:0}.ev-check-name{font-weight:600}.ev-check-detail{display:block;color:var(--color-text-dim);font-size:11px}.ev-directives{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.ev-directive{max-height:320px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px;border:1px solid var(--color-border);border-radius:6px;background:var(--color-bg-card);font-size:12px;line-height:1.5}.ev-change-list{margin:8px 0 0;padding-left:18px;font-size:12px;line-height:1.5}.ev-note{padding:10px 12px;border:1px solid var(--color-border);border-radius:6px;background:var(--color-bg-card);font-size:12px;line-height:1.5}@media(max-width:680px){.ev-directives{grid-template-columns:1fr}.ev-score-grid{grid-template-columns:minmax(0,1.2fr) repeat(4,minmax(0,1fr));gap:6px;font-size:11px}.ev-score-case-grid{grid-template-columns:minmax(0,1fr) 70px 70px}.ev-score-case-grid>:nth-child(2),.ev-score-case-grid>:nth-child(5){display:none}}
 .ev-evaluation{border:1px solid var(--color-border);border-radius:6px;overflow:hidden}.ev-evaluation-head{padding:12px}.ev-evaluation-result{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:7px}.ev-evaluation-score{font-size:17px;font-variant-numeric:tabular-nums}.ev-evaluation-score[data-tone=good],.ev-goal-row[data-tone=good] .ev-goal-result{color:var(--color-success)}.ev-evaluation-score[data-tone=warn],.ev-goal-row[data-tone=warn] .ev-goal-result{color:#d89a2b}.ev-evaluation-score[data-tone=bad],.ev-goal-row[data-tone=bad] .ev-goal-result{color:var(--color-error)}.ev-evaluation-reason{font-size:12px;line-height:1.5}.ev-goal-list{border-top:1px solid var(--color-border)}.ev-goal-row{display:grid;grid-template-columns:7px minmax(0,1fr) auto auto;align-items:start;column-gap:9px;row-gap:3px;padding:9px 12px;border-bottom:1px solid var(--color-border)}.ev-goal-row:last-child{border-bottom:0}.ev-goal-dot{width:6px;height:6px;margin-top:5px;border-radius:50%;background:var(--color-text-dim)}.ev-goal-row[data-tone=good] .ev-goal-dot{background:var(--color-success)}.ev-goal-row[data-tone=warn] .ev-goal-dot{background:#d89a2b}.ev-goal-row[data-tone=bad] .ev-goal-dot{background:var(--color-error)}.ev-goal-row[data-tone=muted] .ev-goal-result{color:var(--color-text-dim)}.ev-goal-name{min-width:0;font-size:12px;font-weight:600;line-height:1.4}.ev-goal-result{font-size:10px;font-weight:700;text-transform:uppercase}.ev-goal-score{min-width:24px;text-align:right;font-size:12px;font-weight:650;font-variant-numeric:tabular-nums}.ev-goal-why{grid-column:2/-1;color:var(--color-text-dim);font-size:11px;line-height:1.4}
 @media(max-width:900px){.ev-workspace{grid-template-columns:1fr}.ev-run-list{max-height:300px;overflow:auto;border-right:0;border-bottom:1px solid var(--color-border)}.ev-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}.ev-eval-metrics,.ev-config{grid-template-columns:repeat(2,minmax(0,1fr))}.ev-metric:nth-child(3){border-right:0}.ev-metric:nth-child(n+4){border-top:1px solid var(--color-border)}.ev-eval-metrics .ev-metric:nth-child(2){border-right:0}.ev-eval-metrics .ev-metric:nth-child(3){border-top:1px solid var(--color-border);border-right:1px solid var(--color-border)}.ev-config-item:nth-child(2){border-right:0}.ev-config-item:nth-child(n+3){border-top:1px solid var(--color-border)}}
 @media(max-width:680px){.ev-page{padding:14px}.ev-toolbar{align-items:stretch;flex-direction:column}.ev-actions{display:grid;grid-template-columns:1fr 1fr}.ev-actions>*{width:100%}.ev-grid-2,.ev-task-fields,.ev-seed-fields{grid-template-columns:1fr}.ev-summary-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.ev-plan-header,.ev-detail-header{align-items:flex-start;flex-direction:column}.ev-plan-header .ev-actions,.ev-detail-actions{display:flex;width:100%}.ev-detail-actions .ev-button,.ev-detail-actions .ev-primary{flex:1}.ev-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.ev-metric:nth-child(2n){border-right:0}.ev-metric:nth-child(n+3){border-top:1px solid var(--color-border)}.ev-config{grid-template-columns:1fr}.ev-config-item{border-right:0;border-top:1px solid var(--color-border)}.ev-config-item:first-child{border-top:0}.ev-target-grid,.ev-case-grid,.ev-history-grid{grid-template-columns:minmax(0,1fr) 78px}.ev-table-head{display:none}.ev-table-row.ev-case-grid{grid-template-columns:minmax(0,1fr) auto auto}
@@ -1296,6 +1358,8 @@ function ScenarioEditor({ suite, initial, catalog, onClose, onSaved }: {
       <GoalEditor goals={item.goals || []} change={goals => setItem({ ...item, goals })} />
       <label className="ev-check"><input type="checkbox" checked={item.rating_profile === "agentic-quality-v2"} onChange={e => setItem({...item, rating_profile: e.target.checked ? "agentic-quality-v2" : undefined})} /> Use Agentic Quality v2 for weighted scoring</label>
       <details className="ev-advanced"><summary>Deterministic checks and execution limits</summary><div className="ev-advanced-body"><label><span className="ev-label">Deterministic checks (JSON)</span><textarea rows={9} value={assertionRaw} onChange={(event) => setAssertionRaw(event.target.value)} spellCheck={false} className="ev-field" style={{ fontFamily: "monospace", fontSize: 11 }} /></label><div className="ev-grid-2">{item.mode !== "voice" && <label><span className="ev-label">Maximum turns</span><input type="number" min={1} max={100} value={item.max_turns || 10} onChange={(event) => setItem({ ...item, max_turns: Number(event.target.value) })} className="ev-field" /></label>}<label><span className="ev-label">Timeout seconds</span><input type="number" min={5} max={item.mode === "voice" ? 300 : 1800} value={item.timeout_seconds || (item.mode === "voice" ? 90 : 600)} onChange={(event) => setItem({ ...item, timeout_seconds: Number(event.target.value) })} className="ev-field" /></label></div></div></details>
+      <label className="ev-check"><input type="checkbox" checked={!!item.held_out} onChange={(event) => setItem({ ...item, held_out: event.target.checked })} /> Held out</label>
+      <span className="ev-help" style={{ marginTop: -12 }}>Held-out scenarios are never shown to the model that drafts directive changes. They check that a change also works on scenarios it was not written from. Keep about a third of an eval held out.</span>
       <label className="ev-check"><input type="checkbox" checked={item.enabled !== false} onChange={(event) => setItem({ ...item, enabled: event.target.checked })} /> Enabled</label>
       {error && <div className="ev-error"><span>{error}</span></div>}
     </div>
@@ -1416,7 +1480,7 @@ function RunDetail({ experiment, onInspect, liveVoiceCalls }: { experiment: Expe
   return <div className="ev-detail">
     <header className="ev-detail-header"><div><h2 className="ev-detail-title">{experiment.name}</h2><div className="ev-detail-id">{experiment.trigger_type === "schedule" ? "Scheduled run" : "Manual run"} · {formatDate(experiment.created_at)}</div></div><RunState experiment={experiment} /></header>
     <div className="ev-metrics"><Metric label="Pass rate" value={summaryRate(summary)} /><Metric label={`Score · ${summary?.scored || 0} scored`} value={summaryScore(summary)} /><Metric label="Passed" value={String(summary?.passed || 0)} /><Metric label="Failed" value={String(summary?.failed || 0)} /><Metric label="Invalid / error" value={String(summary?.errors || 0)} /><Metric label="In progress" value={String((summary?.queued || 0) + (summary?.running || 0))} /></div>
-    {summary?.targets?.length ? <section className="ev-section"><div className="ev-section-heading"><span className="ev-section-title">Targets</span></div><div className="ev-table"><div className="ev-table-head ev-target-grid"><span>Agent and model</span><span>Pass rate</span><span>Score</span><span>Tokens</span><span>Cost</span></div>{summary.targets.map((target) => <div className="ev-table-row ev-target-grid" key={target.target_index}><span className="ev-truncate"><strong>{targetName(target.target)}</strong> · {target.target.model || "default"}</span><span>{target.runs ? pct(target.pass_rate) : "—"}</span><span>{target.scored ? score(target.average_score) : "—"} <small className="ev-muted">({target.scored})</small></span><span>{Math.round(target.average_tokens).toLocaleString()}</span><span>${target.average_cost_usd.toFixed(4)}</span></div>)}</div></section> : null}
+    {summary?.targets?.length ? <section className="ev-section"><div className="ev-section-heading"><span className="ev-section-title">Targets</span></div><div className="ev-table"><div className="ev-table-head ev-target-grid"><span>Agent and model</span><span>Pass rate</span><span>Score</span><span>Tokens</span><span>Cost</span><span>Time</span></div>{summary.targets.map((target) => <div className="ev-table-row ev-target-grid" key={target.target_index}><span className="ev-truncate"><strong>{targetName(target.target)}</strong> · {target.target.model || "default"}</span><span>{target.runs ? pct(target.pass_rate) : "—"}</span><span>{target.scored ? score(target.average_score) : "—"} <small className="ev-muted">({target.scored})</small></span><span>{Math.round(target.average_tokens).toLocaleString()}</span><span>${target.average_cost_usd.toFixed(4)}</span><span>{seconds(target.average_duration_ms)}</span></div>)}</div></section> : null}
     <section className="ev-section"><div className="ev-section-heading"><span className="ev-section-title">Scenario results</span><span className="ev-muted">{runs.length} runs</span></div><RunRows runs={runs} onInspect={onInspect} liveVoiceCalls={liveVoiceCalls} /></section>
   </div>;
 }
@@ -1475,7 +1539,7 @@ function EvalDetail({ suite, heads, experiments, selectedExperiment, detail, cat
     </div>
     <section className="ev-section">
       <div className="ev-section-heading"><span className="ev-section-title">Scenarios and goals</span><button type="button" onClick={() => onScenario(suite)} className="ev-button">Add scenario</button></div>
-      {(suite.cases || []).length > 0 ? <div className="ev-table">{suite.cases.map((item) => <button type="button" key={item.id} onClick={() => onScenario(suite, item)} className="ev-scenario"><span className="ev-scenario-top"><span style={{ minWidth: 0 }}><span className="ev-scenario-name">{item.name}</span><span className="ev-scenario-prompt">{item.prompt}</span></span><span className="ev-muted">{item.mode === "voice" ? "Voice call · " : ""}{(item.assertions || []).length} checks</span></span>{(item.goals || []).length > 0 && <span className="ev-definition-list">{item.goals.map((goal, index) => <span className="ev-definition-goal" key={`${goalText(goal)}-${index}`}><span className="ev-definition-dot" aria-hidden="true" /><span>{goalText(goal)}</span></span>)}</span>}</button>)}</div> : <div className="ev-muted">No scenarios configured.</div>}
+      {(suite.cases || []).length > 0 ? <div className="ev-table">{suite.cases.map((item) => <button type="button" key={item.id} onClick={() => onScenario(suite, item)} className="ev-scenario"><span className="ev-scenario-top"><span style={{ minWidth: 0 }}><span className="ev-scenario-name">{item.name}</span><span className="ev-scenario-prompt">{item.prompt}</span></span><span className="ev-muted">{item.held_out ? "Held out · " : ""}{item.mode === "voice" ? "Voice call · " : ""}{(item.assertions || []).length} checks</span></span>{(item.goals || []).length > 0 && <span className="ev-definition-list">{item.goals.map((goal, index) => <span className="ev-definition-goal" key={`${goalText(goal)}-${index}`}><span className="ev-definition-dot" aria-hidden="true" /><span>{goalText(goal)}</span></span>)}</span>}</button>)}</div> : <div className="ev-muted">No scenarios configured.</div>}
     </section>
     <section className="ev-section">
       <div className="ev-selected-run-head"><div><div className="ev-selected-run-title">{selected?.id === latest?.id ? "Latest run" : "Selected run"}</div>{selected && <div className="ev-selected-run-meta">{selected.trigger_type === "schedule" ? "Scheduled" : "Manual"} · {formatDate(selected.created_at)}</div>}</div>{selected && <RunState experiment={selected} />}</div>
@@ -1529,6 +1593,183 @@ function EvalsView({ suites, heads, experiments, selectedSuite, selectedExperime
   </div>;
 }
 
+const improvementActive = (status: string) => ["baseline_running", "proposing", "comparing"].includes(status);
+const improvementLabel = (status: string) => ({
+  baseline_running: "Running baseline",
+  proposing: "Drafting a change",
+  comparing: "Comparing",
+  ready: "Awaiting approval",
+  blocked: "Blocked",
+  no_failures: "Nothing to fix",
+  promoted: "Applied",
+  rejected: "Rejected",
+  rolled_back: "Rolled back",
+  cancelled: "Cancelled",
+  failed: "Failed",
+}[status] || status);
+const improvementTone = (status: string) =>
+  improvementActive(status) ? "active" : status === "ready" || status === "promoted" ? "good" : status === "blocked" || status === "failed" ? "bad" : "muted";
+const gateCheckLabel = (name: string) => ({
+  enough_evidence: "Enough graded runs",
+  training_improved: "Better on training scenarios",
+  held_out_not_worse: "No worse on held-out scenarios",
+  no_case_regressions: "No scenario got worse",
+  held_out_improved: "Better on held-out scenarios",
+  cost_within_limit: "Cost within limit",
+  latency_within_limit: "Speed within limit",
+  held_out_looks: "Held-out scenarios still fresh",
+}[name] || name);
+const hasSplit = (suite: Suite) => {
+  const enabled = (suite.cases || []).filter(item => item.enabled);
+  return enabled.some(item => item.held_out) && enabled.some(item => !item.held_out);
+};
+const changeText = (value?: number) => value == null ? "" : ` (${value >= 0 ? "+" : ""}${Math.round(value * 100)}%)`;
+
+function ImproveBuilder({ suites, catalog, onClose, onStarted }: {
+  suites: Suite[];
+  catalog: Catalog;
+  onClose: () => void;
+  onStarted: (item: Improvement) => void;
+}) {
+  const { request } = useContext(Client);
+  const usable = suites.filter(hasSplit);
+  const [suiteID, setSuiteID] = useState(usable[0]?.id || "");
+  const [agent, setAgent] = useState<Agent | null>(null);
+  const [repetitions, setRepetitions] = useState(3);
+  const [proposer, setProposer] = useState("");
+  const [own, setOwn] = useState(false);
+  const [directive, setDirective] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const suite = usable.find(item => item.id === suiteID);
+  const enabled = (suite?.cases || []).filter(item => item.enabled);
+  const heldOut = enabled.filter(item => item.held_out).length;
+  const training = enabled.length - heldOut;
+  const runs = training * repetitions + (training + 2 * heldOut) * repetitions;
+  const needsProposer = !own && !proposer && !suite?.judge_model;
+  const start = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const body: Record<string, unknown> = { suite_id: suiteID, agent_id: agent!.id, repetitions };
+      if (own) body.candidate_directive = directive;
+      else if (proposer) body.proposer_model = proposer;
+      onStarted(await request<Improvement>("/improvements", { method: "POST", body: JSON.stringify(body) }));
+    } catch (cause: any) {
+      setError(cause.message);
+      setBusy(false);
+    }
+  };
+  return <Drawer title="Improve an agent" onClose={onClose} footer={<><button type="button" onClick={onClose} className="ev-button">Cancel</button><button type="button" disabled={busy || !suite || !agent || needsProposer || (own && !directive.trim())} onClick={start} className="ev-primary">Start</button></>}>
+    <div className="ev-form">
+      <div className="ev-note">Evals runs the agent on the training scenarios, drafts a better directive from what failed, then compares both directives on the held-out scenarios. The agent itself is not changed until you approve the result.</div>
+      {usable.length === 0 ? <div role="alert">No eval has both training and held-out scenarios yet. Open a scenario and tick Held out for about a third of them.</div> : <>
+        <div className="ev-grid-2">
+          <label><span className="ev-label">Eval</span><select value={suiteID} onChange={(event) => setSuiteID(event.target.value)} className="ev-field">{usable.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select><span className="ev-help">{training} training · {heldOut} held out</span></label>
+          <label><span className="ev-label">Repetitions</span><input type="number" min={1} max={20} value={repetitions} onChange={(event) => setRepetitions(Math.max(1, Number(event.target.value) || 1))} className="ev-field" /><span className="ev-help">About {runs} runs in total. Use 5 or more to tell a real change from chance.</span></label>
+        </div>
+        <section><span className="ev-label">Agent</span>{agent ? <div className="ev-selected"><div><div className="ev-selected-name">{agent.name}</div><div className="ev-selected-meta">{agent.status}</div></div><button type="button" onClick={() => setAgent(null)} className="ev-button">Change</button></div> : <SearchSelect placeholder="Search agents" items={catalog.agents} label={(item) => `${item.name} · ${item.status}`} onSelect={setAgent} />}</section>
+        <div><span className="ev-label">Where the change comes from</span><div className="ev-segment"><button type="button" data-active={!own} onClick={() => setOwn(false)}>Draft it from failures</button><button type="button" data-active={own} onClick={() => setOwn(true)}>Test my own directive</button></div></div>
+        {own
+          ? <label><span className="ev-label">Directive to test</span><textarea rows={10} value={directive} onChange={(event) => setDirective(event.target.value)} placeholder="The complete replacement directive" className="ev-field" /></label>
+          : <label><span className="ev-label">Model that drafts the change</span><select value={proposer} onChange={(event) => setProposer(event.target.value)} className="ev-field"><option value="">{suite?.judge_model ? `Use the eval's evaluation model · ${suite.judge_model}` : "Choose a model"}</option>{catalog.models.map(item => <option key={modelID(item)} value={modelID(item)}>{modelLabel(item)}</option>)}</select><span className="ev-help">It reads only the training scenarios, never the held-out ones. Pick a strong model.</span></label>}
+      </>}
+      {error && <div className="ev-error"><span>{error}</span></div>}
+    </div>
+  </Drawer>;
+}
+
+function ScoreTable({ card }: { card: Scorecard }) {
+  const cells = (read: (side: SideStats) => string, changes?: [number | undefined, number | undefined]) => <>
+    <span>{read(card.training.baseline)}</span><span>{card.training.candidate.scored ? read(card.training.candidate) + changeText(changes?.[0]) : "—"}</span>
+    <span>{card.held_out.baseline.scored ? read(card.held_out.baseline) : "—"}</span><span>{card.held_out.candidate.scored ? read(card.held_out.candidate) + changeText(changes?.[1]) : "—"}</span>
+  </>;
+  const rows: [string, (side: SideStats) => string, [number | undefined, number | undefined]?][] = [
+    ["Task success", side => `${pct(side.pass_rate)} · ${side.passed} of ${side.scored}`],
+    ["Reliable scenarios", side => `${side.consistent_cases} of ${side.cases}`],
+    ["Average cost", side => `$${side.average_cost_usd.toFixed(4)}`, [card.training.cost_change, card.held_out.cost_change]],
+    ["Average tokens", side => Math.round(side.average_tokens).toLocaleString(), [card.training.tokens_change, card.held_out.tokens_change]],
+    ["Average time", side => seconds(side.average_duration_ms), [card.training.latency_change, card.held_out.latency_change]],
+    ["Slowest runs (p95)", side => seconds(side.p95_duration_ms), [card.training.latency_p95_change, card.held_out.latency_p95_change]],
+    ["Average turns", side => side.average_turns.toFixed(1)],
+    ["Runs lost to errors", side => String(side.errors)],
+  ];
+  return <div className="ev-table">
+    <div className="ev-table-head ev-score-grid"><span>Measure</span><span>Training · before</span><span>Training · after</span><span>Held out · before</span><span>Held out · after</span></div>
+    {rows.map(([label, read, changes]) => <div className="ev-table-row ev-score-grid" key={label}><span>{label}</span>{cells(read, changes)}</div>)}
+  </div>;
+}
+
+function ImprovementDetail({ item, suite, onChanged, onOpenRun }: { item: Improvement; suite?: Suite; onChanged: () => void; onOpenRun: (experimentID: string) => void }) {
+  const { request } = useContext(Client);
+  const [accept, setAccept] = useState(false);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const send = async (action: string, body?: unknown) => {
+    setBusy(action);
+    setError("");
+    try {
+      await request(`/improvements/${item.id}/${action}`, { method: "POST", body: JSON.stringify(body || {}) });
+      onChanged();
+    } catch (cause: any) {
+      setError(cause.message);
+    } finally {
+      setBusy("");
+    }
+  };
+  const gate = item.gate;
+  const needs = gate?.needs_acceptance || [];
+  const card = item.scorecard;
+  const changes = item.changes || [];
+  const failures = item.failures || [];
+  const tone = (check: GateCheck) => check.passed ? "good" : check.kind === "blocking" ? "bad" : check.kind === "tradeoff" ? "active" : "muted";
+  const verdict = (check: GateCheck) => check.passed ? "Passed" : check.kind === "blocking" ? "Failed" : check.kind === "tradeoff" ? "Over limit" : "Note";
+  return <div className="ev-detail">
+    <header className="ev-detail-header">
+      <div><h2 className="ev-detail-title">{item.agent_name || `Agent ${item.agent_id}`}</h2><div className="ev-detail-id">{suite?.name || item.suite_id} · {item.repetitions} {item.repetitions === 1 ? "repetition" : "repetitions"} · started {formatDate(item.created_at)}</div></div>
+      <div className="ev-detail-actions">
+        <span className="ev-status" data-tone={improvementTone(item.status)}>{improvementLabel(item.status)}</span>
+        {improvementActive(item.status) && <button type="button" disabled={!!busy} onClick={() => send("cancel")} className="ev-button">Cancel</button>}
+        {(item.status === "ready" || item.status === "blocked") && <button type="button" disabled={!!busy} onClick={() => send("reject")} className="ev-button">{item.status === "ready" ? "Reject" : "Dismiss"}</button>}
+        {item.status === "ready" && <button type="button" disabled={!!busy || (needs.length > 0 && !accept)} onClick={() => send("promote", { accept_tradeoffs: accept })} className="ev-primary">Approve and apply to agent</button>}
+        {item.status === "promoted" && <button type="button" disabled={!!busy} onClick={() => send("rollback")} className="ev-button">Roll back</button>}
+      </div>
+    </header>
+    {(error || item.error) && <div className="ev-section"><div className="ev-error" style={{ margin: 0 }}><span>{error || item.error}</span></div></div>}
+    {improvementActive(item.status) && <section className="ev-section"><LiveStage stage={item.status === "baseline_running" ? "agent_running" : item.status === "proposing" ? "judging" : "checking_results"} /><div className="ev-muted" style={{ marginTop: 6 }}>{item.status === "baseline_running" ? "The agent's current directive is running on the training scenarios." : item.status === "proposing" ? "A model is drafting a change from the training failures." : "The candidate is running on every scenario and the current directive on the held-out ones."}</div></section>}
+    {item.status === "no_failures" && <section className="ev-section"><div className="ev-note">The agent passed every training scenario, so there was nothing to draft a change from. Add harder scenarios, or test a directive of your own.</div></section>}
+    {item.status === "ready" && <section className="ev-section"><div className="ev-note">{gate?.generalizes ? "The candidate did better on the training scenarios and on held-out scenarios it was not written from." : "The candidate did better on the training scenarios and no worse on the held-out ones. The held-out scenarios did not show a gain of their own."} Nothing has changed on the agent yet.{needs.length > 0 && <label className="ev-check" style={{ marginTop: 10 }}><input type="checkbox" checked={accept} onChange={(event) => setAccept(event.target.checked)} /> Accept that it is {needs.map(name => name === "cost_within_limit" ? "more expensive" : "slower").join(" and ")} than the limit allows</label>}</div></section>}
+    {item.status === "promoted" && <section className="ev-section"><div className="ev-note">Applied to the agent{item.decided_at ? ` on ${formatDate(item.decided_at)}` : ""}. Roll back restores the directive it had before, unless it has been edited since.</div></section>}
+    {card && card.held_out.candidate.runs > 0 && <section className="ev-section"><div className="ev-section-heading"><span className="ev-section-title">Scorecard</span><span className="ev-actions">{item.baseline_experiment_id && <button type="button" onClick={() => onOpenRun(item.baseline_experiment_id!)} className="ev-button">Baseline runs</button>}{item.comparison_experiment_id && <button type="button" onClick={() => onOpenRun(item.comparison_experiment_id!)} className="ev-button">Comparison runs</button>}</span></div><ScoreTable card={card} /></section>}
+    {gate && <section className="ev-section"><div className="ev-section-heading"><span className="ev-section-title">Checks before promotion</span></div><div className="ev-table">{(gate.checks || []).map(check => <div className="ev-check-row" key={check.name}><span className="ev-status" data-tone={tone(check)}>{verdict(check)}</span><span><span className="ev-check-name">{gateCheckLabel(check.name)}</span><span className="ev-check-detail">{check.detail}</span></span></div>)}</div></section>}
+    {card && (card.cases || []).length > 0 && <section className="ev-section"><div className="ev-section-heading"><span className="ev-section-title">Scenario by scenario</span><span className="ev-muted">{(card.regressions || []).length} got worse</span></div><div className="ev-table"><div className="ev-table-head ev-score-case-grid"><span>Scenario</span><span>Set</span><span>Before</span><span>After</span><span>Change</span></div>{card.cases.map(entry => <div className="ev-table-row ev-score-case-grid" key={entry.case_id}><span className="ev-truncate">{entry.name}</span><span>{entry.held_out ? "Held out" : "Training"}</span><span>{entry.baseline.scored ? `${entry.baseline.passed} of ${entry.baseline.scored}` : "—"}</span><span>{entry.candidate.scored ? `${entry.candidate.passed} of ${entry.candidate.scored}` : "—"}</span><span className="ev-status" data-tone={entry.change === "improved" ? "good" : entry.change === "regressed" ? "bad" : "muted"}>{entry.change === "improved" ? "Better" : entry.change === "regressed" ? "Worse" : entry.change === "same" ? "Same" : "Not measured"}</span></div>)}</div></section>}
+    {item.candidate_directive && <section className="ev-section">
+      <div className="ev-section-heading"><span className="ev-section-title">Proposed change</span><span className="ev-muted">{item.candidate_source === "manual" ? "Written by hand" : `Drafted by ${item.proposer_model || "a model"}`}</span></div>
+      {item.hypothesis && <div style={{ fontSize: 12, lineHeight: 1.5 }}>{item.hypothesis}</div>}
+      {changes.length > 0 && <ul className="ev-change-list">{changes.map((change, index) => <li key={index}>{change}</li>)}</ul>}
+      <div className="ev-directives" style={{ marginTop: 12 }}><div><span className="ev-label">Current directive</span><div className="ev-directive">{item.base_directive}</div></div><div><span className="ev-label">Candidate directive</span><div className="ev-directive">{item.candidate_directive}</div></div></div>
+    </section>}
+    {failures.length > 0 && <section className="ev-section"><div className="ev-section-heading"><span className="ev-section-title">Training failures it was drafted from</span><span className="ev-muted">{failures.length}</span></div><div className="ev-table">{failures.map(failure => <div className="ev-check-row" key={failure.case_id}><span className="ev-muted">{failure.failed} of {failure.runs} failed</span><span><span className="ev-check-name">{failure.case}</span>{[...(failure.failed_checks || []), ...(failure.missed_goals || [])].map((line, index) => <span className="ev-check-detail" key={index}>{line}</span>)}</span></div>)}</div></section>}
+  </div>;
+}
+
+function ImproveView({ items, suites, selected, onSelect, onNew, onChanged, onOpenRun }: {
+  items: Improvement[];
+  suites: Suite[];
+  selected: string;
+  onSelect: (id: string) => void;
+  onNew: () => void;
+  onChanged: () => void;
+  onOpenRun: (experimentID: string) => void;
+}) {
+  if (items.length === 0) return <div className="ev-plan-list"><Empty title="No improvements yet" detail="Run an agent on an eval, draft a better directive from what failed, and compare the two before anything changes." action={<button type="button" onClick={onNew} className="ev-primary">Improve an agent</button>} /></div>;
+  const current = items.find(item => item.id === selected) || items[0];
+  return <div className="ev-workspace">
+    <aside className="ev-run-list"><div className="ev-pane-heading"><span>Improvements</span><button type="button" onClick={onNew} className="ev-button">New</button></div>{items.map(item => <button type="button" key={item.id} onClick={() => onSelect(item.id)} className="ev-eval-row" data-active={current.id === item.id}><span className="ev-eval-row-head"><span className="ev-eval-row-name">{item.agent_name || `Agent ${item.agent_id}`}</span><span className="ev-status" data-tone={improvementTone(item.status)}>{improvementLabel(item.status)}</span></span><span className="ev-eval-row-meta"><span className="ev-truncate">{suites.find(suite => suite.id === item.suite_id)?.name || item.suite_id}</span><span>{formatDate(item.created_at)}</span></span></button>)}</aside>
+    <ImprovementDetail key={current.id} item={current} suite={suites.find(suite => suite.id === current.suite_id)} onChanged={onChanged} onOpenRun={onOpenRun} />
+  </div>;
+}
+
 const emptyCatalog: Catalog = { agents: [], models: [], environments: [], apps: [], connections: [], integrations: [], managed_mcps: [], snapshots: [], realtime_providers: [] };
 const pageSize = 25;
 
@@ -1575,7 +1816,9 @@ export default function EvalsPanel(props: NativePanelProps) {
 
 function Panel(props: NativePanelProps) {
   const { request } = useContext(Client);
-  const [tab, setTab] = useState<"evals" | "runs">("evals");
+  const [tab, setTab] = useState<"evals" | "runs" | "improve">("evals");
+  const [improvementID, setImprovementID] = useState("");
+  const [improveBuilder, setImproveBuilder] = useState(false);
   const [suiteID, setSuiteID] = useState("");
   const [chosenRun, setChosenRun] = useState("");
   const [page, setPage] = useState(0);
@@ -1613,6 +1856,14 @@ function Panel(props: NativePanelProps) {
   const current = useResource<Experiment>(selectedExperiment ? `/experiments/${selectedExperiment}?compact=1` : "");
   const detail = current.data?.id === selectedExperiment ? current.data : null;
   const inspector = useResource<EvalRun>(inspectID ? "/runs/" + inspectID : "");
+  const improvements = useResource<Improvement[]>(tab === "improve" ? "/improvements" : "");
+  const improving = (improvements.data || []).some(item => improvementActive(item.status));
+  useEffect(() => {
+    if (!improving) return;
+    const id = window.setInterval(improvements.refresh, 5000);
+    return () => window.clearInterval(id);
+  }, [improving, improvements.refresh]);
+  const openRun = (experimentID: string) => { setTab("runs"); setPage(0); setFilter(""); setQuery(""); setSearch(""); setChosenRun(experimentID); };
   const inspect = (run: EvalRun) => setInspectID(run.id);
   const selectSuite = (id: string) => { setSuiteID(id); setPage(0); setChosenRun(""); };
   const changeTab = (next: typeof tab) => { setTab(next); setPage(0); setChosenRun(""); };
@@ -1672,6 +1923,7 @@ function Panel(props: NativePanelProps) {
   };
   useAppEvents<{ experiment_id?: string }>("evals", props.projectId, event => {
     if (!event.topic.startsWith("eval.")) return;
+    if (event.topic.startsWith("eval.improvement.")) { improvements.refresh(); return; }
     dirty.current.add(event.topic === "eval.experiment.created" ? "*" : event.data?.experiment_id || "*");
     schedule();
   });
@@ -1695,9 +1947,9 @@ function Panel(props: NativePanelProps) {
   const savedEval = (suite: Suite) => { selectSuite(suite.id); load(); };
   const resources = [
     ["Catalog", options], ["Evals", definitions], ["Latest results", heads],
-    ["Run history", history], ["Run details", current],
+    ["Run history", history], ["Run details", current], ["Improvements", improvements],
   ] as const;
-  const waiting = tab === "evals" ? !definitions.data : !history.data;
+  const waiting = tab === "evals" ? !definitions.data : tab === "improve" ? !improvements.data : !history.data;
   const historyNotice = history.error && !history.data ? "Run history unavailable" :
     !history.data ? "Loading run history…" : current.error && !detail ? "Run details unavailable" : "";
   const controls = <div className="ev-controls">
@@ -1717,20 +1969,23 @@ function Panel(props: NativePanelProps) {
     <style>{styles}</style>
     <div className="ev-page">
       <header className="ev-toolbar">
-        <div><h1 className="ev-title">Evals</h1><nav className="ev-tabs"><button type="button" onClick={() => changeTab("evals")} className="ev-tab" data-active={tab === "evals"}>Evals</button><button type="button" onClick={() => changeTab("runs")} className="ev-tab" data-active={tab === "runs"}>All runs</button></nav></div>
+        <div><h1 className="ev-title">Evals</h1><nav className="ev-tabs"><button type="button" onClick={() => changeTab("evals")} className="ev-tab" data-active={tab === "evals"}>Evals</button><button type="button" onClick={() => changeTab("runs")} className="ev-tab" data-active={tab === "runs"}>All runs</button><button type="button" onClick={() => changeTab("improve")} className="ev-tab" data-active={tab === "improve"}>Improve</button></nav></div>
         <div className="ev-actions"><button type="button" onClick={() => setQuickRun(true)} className="ev-button">Test an agent</button><button type="button" onClick={() => setPlanEditor(true)} className="ev-primary">New eval</button></div>
       </header>
       {resources.map(([label, resource]) => resource.error && <div key={label} role="alert" className="ev-error">
         <span>{label} · {resource.error}</span><button className="ev-button" onClick={resource.refresh}>Retry</button>
       </div>)}
-      {(tab === "runs" || page > 0 || (history.data?.length || 0) > pageSize) && controls}
-      {waiting ? <div role="status">{(tab === "evals" ? definitions.error : history.error) ? "Data unavailable" : "Loading…"}</div> : tab === "evals"
+      {tab !== "improve" && (tab === "runs" || page > 0 || (history.data?.length || 0) > pageSize) && controls}
+      {waiting ? <div role="status">{(tab === "evals" ? definitions.error : tab === "improve" ? improvements.error : history.error) ? "Data unavailable" : "Loading…"}</div> : tab === "improve"
+        ? <ImproveView items={improvements.data || []} suites={suites} selected={improvementID} onSelect={setImprovementID} onNew={() => setImproveBuilder(true)} onChanged={() => { improvements.refresh(); definitions.refresh(); }} onOpenRun={openRun} />
+        : tab === "evals"
         ? <EvalsView heads={heads.data || []} suites={suites} experiments={experiments} selectedSuite={selectedSuite} selectedExperiment={selectedExperiment} detail={detail} catalog={catalog} liveVoiceCalls={liveVoiceCalls} onSelectSuite={selectSuite} onSelectExperiment={setChosenRun} onNew={() => setPlanEditor(true)} onEdit={setPlanEditor} onScenario={(suite, item) => setScenarioEditor({ suite, item })} onRun={(suite) => setPlanRun(suite.id)} onInspect={inspect} />
         : <RunsView experiments={experiments} selected={selectedExperiment} detail={detail} liveVoiceCalls={liveVoiceCalls} onSelect={setChosenRun} onInspect={inspect} onQuickRun={() => setQuickRun(true)} />}
     </div>
     {quickRun && <QuickRunBuilder catalog={catalog} onClose={() => setQuickRun(false)} onCreated={created} />}
     {planRun !== null && <PlanRunBuilder initialSuiteID={planRun} suites={suites} catalog={catalog} onClose={() => setPlanRun(null)} onCreated={created} />}
     {planEditor && <PlanEditor initial={planEditor === true ? undefined : planEditor} catalog={catalog} onClose={() => setPlanEditor(null)} onSaved={savedEval} />}
+    {improveBuilder && <ImproveBuilder suites={suites} catalog={catalog} onClose={() => setImproveBuilder(false)} onStarted={(item) => { setImproveBuilder(false); setImprovementID(item.id); improvements.refresh(); }} />}
     {scenarioEditor && <ScenarioEditor suite={scenarioEditor.suite} initial={scenarioEditor.item} catalog={catalog} onClose={() => setScenarioEditor(null)} onSaved={load} />}
     {inspectID && (inspector.data
       ? <RunInspector key={inspectID} run={inspector.data} onClose={() => setInspectID("")} />

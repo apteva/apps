@@ -129,3 +129,33 @@ test("global history and suite history have independent filters and page boundar
   expect(pages.at(-1)?.searchParams.get("offset")).toBe("25");
   expect(button("Next").disabled).toBe(true);
 });
+
+test("an improvement is applied only after the trade-off is accepted and approved", async () => {
+  const side = { runs: 3, scored: 3, passed: 1, errors: 0, pass_rate: 1 / 3, cases: 1, consistent_cases: 0, average_score: 33, average_cost_usd: 0.01, average_tokens: 900, average_duration_ms: 4200, p50_duration_ms: 4000, p95_duration_ms: 5000, average_turns: 1, average_tool_calls: 0 };
+  const better = { ...side, passed: 3, pass_rate: 1, consistent_cases: 1 };
+  const split = { baseline: side, candidate: better, pass_rate_change_points: 67, cost_change: 0.2 };
+  const caseSide = { runs: 3, scored: 3, passed: 1, errors: 0, average_score: 33 };
+  const improvement = {
+    id: "i", suite_id: "s", agent_id: 7, agent_name: "Returns desk", status: "ready", repetitions: 3, created_at: "2026-01-01",
+    base_directive: "Answer briefly.", candidate_directive: "Answer briefly. Late returns get store credit.", candidate_source: "proposer",
+    hypothesis: "The policy for late returns was missing.", changes: ["Added the late-return rule"], failures: null,
+    scorecard: { training: split, held_out: split, cases: [{ case_id: "c", name: "Late return", held_out: true, baseline: caseSide, candidate: { ...caseSide, passed: 3 }, change: "improved" }], regressions: null, held_out_looks: 1 },
+    gate: { passed: true, generalizes: true, needs_acceptance: ["cost_within_limit"], checks: [{ name: "cost_within_limit", passed: false, kind: "tradeoff", detail: "Cost rose 20%, limit 10%" }] },
+  };
+  const posts: string[] = [];
+  await mount((key, url, init) => {
+    if (key === "improvements") return [improvement];
+    if (init?.method === "POST") { posts.push(url.pathname.split("/").slice(-2).join("/") + " " + init.body); return {}; }
+  });
+  await click(button("Improve"));
+  expect(document.body.textContent).toContain("Awaiting approval");
+  expect(document.body.textContent).toContain("Over limit");
+  expect(document.body.textContent).toContain("Late returns get store credit.");
+  const approve = button("Approve and apply to agent") as HTMLButtonElement;
+  expect(approve.disabled).toBe(true);
+  const accept = Array.from(document.querySelectorAll("label")).find(item => item.textContent?.includes("more expensive"))!.querySelector("input")!;
+  await click(accept);
+  expect(approve.disabled).toBe(false);
+  await click(approve);
+  expect(posts).toEqual(['i/promote {"accept_tradeoffs":true}']);
+});
