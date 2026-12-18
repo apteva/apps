@@ -99,6 +99,7 @@ interface Availability {
   presale_limit?: number;
   presale_note?: string;
   presale_ready_days?: number;
+  ready_within_minutes?: number;
   waiting?: number;
   reason?: string;
 }
@@ -436,7 +437,7 @@ export default function HostingPanel(_props: NativePanelProps) {
                     <div className="text-xs text-text-dim truncate">{t.profile_key} · {t.external_ref || t.slug}</div>
                     {t.status === "waiting_for_machine" && t.due_at && (
                       <div className={`text-xs ${new Date(t.due_at.replace(" ", "T") + (t.due_at.endsWith("Z") ? "" : "Z")) < new Date() ? "text-red" : "text-text-dim"}`}>
-                        Promised by {t.due_at.slice(0, 10)}
+                        Promised by {new Date(t.due_at.replace(" ", "T") + (t.due_at.endsWith("Z") ? "" : "Z")).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}
                       </div>
                     )}
                   </button>
@@ -705,7 +706,7 @@ export default function HostingPanel(_props: NativePanelProps) {
                         {av?.machines != null && <span className="text-text-dim"> {av.machines} free</span>}
                         {av?.presale_limit != null && <span className="text-text-dim"> · presale {av.presale ?? 0} of {av.presale_limit} left</span>}
                         {av?.presale_note && <div className="text-text-dim">{av.presale_note}</div>}
-                        {av?.presale_ready_days != null && <div className="text-text-dim">Promise: ready within {av.presale_ready_days} days</div>}
+                        {av?.ready_within_minutes != null && <div className="text-text-dim">Promise: ready within {promiseText(av.ready_within_minutes)}</div>}
                         {av?.waiting ? <span className="text-text-dim"> · {av.waiting} waiting</span> : null}
                         {av?.reason && <div className="text-text-dim">{av.reason}</div>}
                       </td>
@@ -726,4 +727,10 @@ export default function HostingPanel(_props: NativePanelProps) {
       )}
     </div>
   );
+}
+
+function promiseText(minutes: number): string {
+  if (minutes % 1440 === 0) return `${minutes / 1440} day${minutes === 1440 ? "" : "s"}`;
+  if (minutes % 60 === 0) return `${minutes / 60} hour${minutes === 60 ? "" : "s"}`;
+  return `${minutes} minute${minutes === 1 ? "" : "s"}`;
 }

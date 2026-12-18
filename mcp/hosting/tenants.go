@@ -339,9 +339,11 @@ func (a *App) createMachineTenant(ctx *sdk.AppCtx, t *Tenant, profile *Profile, 
 				}
 			}
 			t.Status = TenantWaitingForMachine
-			if profile.PresaleReadyDays != nil && *profile.PresaleReadyDays > 0 {
-				t.DueAt = sqlTime(now().Add(time.Duration(*profile.PresaleReadyDays) * 24 * time.Hour))
+			if mins := profile.readyWithinMinutes(); mins != nil {
+				t.DueAt = sqlTime(now().Add(time.Duration(*mins) * time.Minute))
 			}
+			// waiting_since: the order time, for waited_minutes once served.
+			t.Metadata = jsonRaw(mergeMaps(mapFromAny(t.Metadata), map[string]any{"waiting_since": sqlTime(now())}))
 		} else {
 			t.MachineID = machine.ID
 		}
@@ -378,7 +380,14 @@ func (a *App) createMachineTenant(ctx *sdk.AppCtx, t *Tenant, profile *Profile, 
 	if op != nil {
 		kickOperation(a, ctx, op.ID)
 	}
-	return dbTenantGet(db, t.ID)
+	created, err := dbTenantGet(db, t.ID)
+	if err == nil && created != nil && created.Status == TenantWaitingForMachine {
+		// The moment someone has to go and fetch a machine: alert now, not
+		// once the promise is broken.
+		ctx.Emit("hosting.tenant.waiting", map[string]any{"tenant_id": created.ID, "external_ref": created.ExternalRef, "profile": profile.Key,
+			"owner_email": created.OwnerEmail, "due_at": created.DueAt, "ready_within_minutes": profile.readyWithinMinutes()})
+	}
+	return created, err
 }
 
 // claimMachineTx picks the machine for a pool tenant: the caller's held
@@ -580,6 +589,11 @@ func (a *App) assignWaitingTenant(ctx *sdk.AppCtx, tenantID string) (bool, error
 	if _, err := tx.Exec(`UPDATE hosting_tenants SET machine_id=?, reservation_id=NULLIF(?, ''), status='provisioning', updated_at=CURRENT_TIMESTAMP WHERE id=?`, m.ID, t.ReservationID, t.ID); err != nil {
 		return false, err
 	}
+	// waited: the provision's hosting.tenant.active reports waited_minutes.
+	if err := dbTenantMergeMetadata(tx, t.ID, map[string]any{"waited": true}); err != nil {
+		return false, err
+	}
+	waited := waitedMinutes(t)
 	t.MachineID = m.ID
 	product, err := productForTx(tx, profile.ProductKey)
 	if err != nil {
@@ -593,10 +607,12 @@ func (a *App) assignWaitingTenant(ctx *sdk.AppCtx, tenantID string) (bool, error
 	if err != nil {
 		return false, err
 	}
-	_ = recordEvent(tx, t.ID, "machine.assigned", "worker", map[string]any{"machine_id": m.ID})
+	_ = recordEvent(tx, t.ID, "machine.assigned", "worker", map[string]any{"machine_id": m.ID, "waited_minutes": waited})
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
+	ctx.Emit("hosting.tenant.assigned", map[string]any{"tenant_id": t.ID, "external_ref": t.ExternalRef, "profile": profile.Key, "machine_id": m.ID,
+		"operation_id": op.ID, "due_at": t.DueAt, "waited_minutes": waited})
 	kickOperation(a, ctx, op.ID)
 	return true, nil
 }
@@ -1005,13 +1021,17 @@ type Availability struct {
 	Available *int   `json:"available,omitempty"`
 	// Machines and Presale split Available: free machines ready now, and
 	// orders still taken ahead of hardware (machine_pool only).
-	Machines         *int   `json:"machines,omitempty"`
-	Presale          *int   `json:"presale,omitempty"`
-	PresaleLimit     *int64 `json:"presale_limit,omitempty"`
-	PresaleNote      string `json:"presale_note,omitempty"`
-	PresaleReadyDays *int64 `json:"presale_ready_days,omitempty"`
-	Waiting          int    `json:"waiting,omitempty"`
-	Reason           string `json:"reason,omitempty"`
+	Machines            *int   `json:"machines,omitempty"`
+	Presale             *int   `json:"presale,omitempty"`
+	PresaleLimit        *int64 `json:"presale_limit,omitempty"`
+	PresaleNote         string `json:"presale_note,omitempty"`
+	PresaleReadyDays    *int64 `json:"presale_ready_days,omitempty"`
+	PresaleReadyMinutes *int64 `json:"presale_ready_minutes,omitempty"`
+	// ReadyWithinMinutes is the active promise in minutes, from either
+	// setting: what a site states to customers who would wait.
+	ReadyWithinMinutes *int64 `json:"ready_within_minutes,omitempty"`
+	Waiting            int    `json:"waiting,omitempty"`
+	Reason             string `json:"reason,omitempty"`
 }
 
 func availability(db *sql.DB, profile *Profile) (*Availability, error) {
@@ -1042,6 +1062,7 @@ func availability(db *sql.DB, profile *Profile) (*Availability, error) {
 		total := machines + presale
 		out.Available, out.Machines, out.Presale = &total, &machines, &presale
 		out.PresaleLimit, out.PresaleNote, out.PresaleReadyDays = profile.PresaleLimit, profile.PresaleNote, profile.PresaleReadyDays
+		out.PresaleReadyMinutes, out.ReadyWithinMinutes = profile.PresaleReadyMinutes, profile.readyWithinMinutes()
 		out.ForSale = total > 0
 		if !out.ForSale {
 			out.Reason = "no machine available"
@@ -1212,9 +1233,20 @@ func (a *App) alertStuckTenants(ctx *sdk.AppCtx) {
 			continue
 		}
 		msg := map[bool]string{true: "waiting past the promised date", false: "still " + s.status + " after " + stuckAfter(ctx).String()}[s.reason == "presale_due"]
+		s.due = isoTime(s.due)
 		_ = recordEvent(db, s.id, "tenant.stuck", "worker", map[string]any{"reason": s.reason, "due_at": s.due})
 		ctx.Logger().Info("hosting tenant stuck", "tenant_id", s.id, "reason", s.reason)
 		ctx.Emit("hosting.tenant.stuck", map[string]any{"tenant_id": s.id, "external_ref": s.ref, "profile": s.profile, "status": s.status,
 			"machine_id": s.machine, "reason": s.reason, "message": msg, "due_at": s.due, "since": s.since})
 	}
+}
+
+// waitedMinutes is how long a tenant has waited since its order, from
+// metadata waiting_since (0 when unknown).
+func waitedMinutes(t *Tenant) int64 {
+	since, ok := parseSQLTime(strArg(mapFromAny(t.Metadata), "waiting_since"))
+	if !ok {
+		return 0
+	}
+	return int64(now().Sub(since) / time.Minute)
 }

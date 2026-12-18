@@ -89,8 +89,10 @@ many orders it takes ahead of hardware:
 
 `hosting_availability` reports `available = machines + presale`: `machines`
 free now and not promised to anyone waiting in the pool, `presale` places
-left under the limit, plus `presale_limit` and `presale_note` (free text such
-as "ready within 10 days"; Hosting does not know when hardware arrives).
+left under the limit, plus `presale_limit`, `presale_note` (free text such
+as "ready within 2 hours"; Hosting does not know when hardware arrives) and
+`ready_within_minutes`, the active promise in minutes, so a site can build
+its own wording and stay in step with the number.
 
 `hosting_reservation_create` holds a free machine when there is one;
 otherwise it makes a presale hold (`presale: true`, no machine) while the
@@ -272,11 +274,21 @@ chat message. Nothing needs polling.
 | `hosting.tenant.degraded` / `hosting.tenant.recovered` | a rented phone is offline longer than `degraded_after_minutes`, or held by someone else; and when that is over |
 | `hosting.tenant.swapped` | `hosting_tenant_swap` moved a tenant to another phone (`from_device_ref`, `device_ref`) |
 | `hosting.tenant.handover_failed` | a phone could not be handed over on create or resume (`reason`: `phone_locked` or `lock_unknown`); `moved` says whether the tenant went to another phone (`to_machine_id`, `to_device_ref`) or the run failed (`not_moved_reason`) |
+| `hosting.tenant.waiting` | a paid order started waiting for a machine (none free): `tenant_id`, `external_ref`, `profile`, `owner_email`, `due_at`, `ready_within_minutes`. Sent once per order, never when a machine is free at once. The moment to fetch a machine |
+| `hosting.tenant.assigned` | a waiting order got a machine and its setup started (`machine_id`, `due_at`, `waited_minutes` since the order) |
 | `hosting.tenant.stuck` | once per situation: a waiting tenant past its `due_at` (`reason: presale_due`), or a tenant still provisioning, suspending, resuming or releasing after `stuck_after_minutes` (default 180; `reason: status:<status>`) |
 
-`presale_ready_days` on a pool profile is the promise made to customers who
-wait: a tenant that has to wait gets `due_at` = order time + that many days.
-The date is fixed at order time; changing the profile later does not move it.
+The promise made to customers who wait is set on a pool profile in minutes
+(`presale_ready_minutes`, for example 120) or in whole days
+(`presale_ready_days`). When both are set, minutes win; setting minutes to
+null brings the days back. A tenant that has to wait gets `due_at` = order
+time + the promise, in ISO 8601 UTC (`2026-12-18T14:32:00Z`) in every reply
+and event. The date is fixed at order time; changing the profile later does
+not move it. The check runs every minute, so `hosting.tenant.stuck` fires
+within about a minute of `due_at`. When a waiting order is served,
+`hosting.tenant.active` carries `waited_minutes` (order to ready).
+
+Promises run round the clock: there are no service hours.
 
 Erase failures name the missing piece in plain words (for example "device
 management re-enrollment not verified in the receipt", or "Mac unreachable
@@ -297,6 +309,17 @@ reinstall, swap phone, release, run log), machines (pools, phone pools,
 execution switch, add, inspect, validate, maintenance, quarantine, clean,
 remove, reviewed retry, resolve a stuck tenant)
 and profiles (with availability).
+
+## Upgrading to 2.7.0
+
+Migration 011 adds `presale_ready_minutes` to profiles (empty: existing
+profiles keep their days promise). New events `hosting.tenant.waiting` and
+`hosting.tenant.assigned`; `hosting.tenant.active` carries `waited_minutes`
+for an order that waited.
+
+`due_at` is now returned as ISO 8601 UTC (`2026-12-18T14:32:00Z`) instead of
+`2026-12-18 14:32:00`, in tenant replies and in `hosting.tenant.stuck`.
+Callers that parse it with a fixed layout must accept the new one.
 
 ## Upgrading to 2.6.0
 
