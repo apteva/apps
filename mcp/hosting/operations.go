@@ -326,8 +326,15 @@ func (a *App) finishOperation(ctx *sdk.AppCtx, op *Operation, token string) {
 		}
 	}
 	event := ""
+	var waited *int64
 	switch op.Kind {
 	case OpProvision, OpReinstall, OpResume:
+		if tenant != nil && op.Kind == OpProvision && boolFromAny(mapFromAny(tenant.Metadata)["waited"], false) {
+			// A waiting order is served: order to ready, reported once.
+			n := waitedMinutes(tenant)
+			waited = &n
+			_ = dbTenantMergeMetadata(tx, tenant.ID, map[string]any{"waited": false, "waited_minutes": n})
+		}
 		if tenant != nil {
 			_ = dbTenantSetStatus(tx, tenant.ID, TenantActive, "")
 			_ = dbTenantMergeMetadata(tx, tenant.ID, map[string]any{"access_granted": len(tenant.AccessKeys) > 0})
@@ -404,6 +411,9 @@ func (a *App) finishOperation(ctx *sdk.AppCtx, op *Operation, token string) {
 		payload := map[string]any{"operation_id": op.ID, "tenant_id": op.TenantID, "machine_id": op.MachineID, "external_ref": tenantRef(tenant)}
 		if machine.managed() {
 			payload["managed_by"], payload["device_ref"] = machine.ManagedBy, machine.DeviceRef
+		}
+		if waited != nil {
+			payload["waited_minutes"] = *waited
 		}
 		ctx.Emit(event, payload)
 	}

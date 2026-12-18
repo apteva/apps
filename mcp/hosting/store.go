@@ -62,6 +62,15 @@ const sqlTimeLayout = "2006-01-02 15:04:05"
 
 func sqlTime(t time.Time) string { return t.UTC().Format(sqlTimeLayout) }
 
+// isoTime turns a stored timestamp into ISO 8601 UTC with its zone
+// (2026-12-18T14:32:00Z) for replies and events; "" stays "".
+func isoTime(s string) string {
+	if t, ok := parseSQLTime(s); ok {
+		return t.UTC().Format(time.RFC3339)
+	}
+	return s
+}
+
 func parseSQLTime(s string) (time.Time, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -99,8 +108,11 @@ type Profile struct {
 	// PresaleReadyDays is the promise made to customers who wait: a waiting
 	// tenant's due_at is its order time plus this many days.
 	PresaleReadyDays *int64 `json:"presale_ready_days,omitempty"`
-	CreatedAt        string `json:"created_at"`
-	UpdatedAt        string `json:"updated_at"`
+	// PresaleReadyMinutes is the same promise in minutes. When set it wins
+	// over PresaleReadyDays.
+	PresaleReadyMinutes *int64 `json:"presale_ready_minutes,omitempty"`
+	CreatedAt           string `json:"created_at"`
+	UpdatedAt           string `json:"updated_at"`
 }
 
 // OnDemandSettings is the machine_on_demand part of a profile's settings.
@@ -147,18 +159,39 @@ func (s PhoneSettings) requireUnlocked() bool {
 	return s.RequireUnlockedHandover == nil || *s.RequireUnlockedHandover
 }
 
+// readyWithinMinutes is the active presale promise in minutes: the minutes
+// setting when set, otherwise the days setting; nil when there is none.
+func (p *Profile) readyWithinMinutes() *int64 {
+	if p == nil {
+		return nil
+	}
+	if p.PresaleReadyMinutes != nil && *p.PresaleReadyMinutes > 0 {
+		v := *p.PresaleReadyMinutes
+		return &v
+	}
+	if p.PresaleReadyDays != nil && *p.PresaleReadyDays > 0 {
+		v := *p.PresaleReadyDays * 24 * 60
+		return &v
+	}
+	return nil
+}
+
 func (p *Profile) isMachine() bool {
 	return p.Backend == BackendMachinePool || p.Backend == BackendMachineOnDemand
 }
 
-const profileSelect = `SELECT key, name, backend, product_key, COALESCE(pool_key,''), image, cpu, memory_mb, storage_mb, settings_json, status, metadata_json, presale_limit, presale_note, presale_ready_days, created_at, updated_at FROM hosting_profiles`
+const profileSelect = `SELECT key, name, backend, product_key, COALESCE(pool_key,''), image, cpu, memory_mb, storage_mb, settings_json, status, metadata_json, presale_limit, presale_note, presale_ready_days, presale_ready_minutes, created_at, updated_at FROM hosting_profiles`
 
 func scanProfile(row rowScanner) (*Profile, error) {
 	var p Profile
 	var settings, meta string
-	var presale, readyDays sql.NullInt64
-	if err := row.Scan(&p.Key, &p.Name, &p.Backend, &p.ProductKey, &p.PoolKey, &p.Image, &p.CPU, &p.MemoryMB, &p.StorageMB, &settings, &p.Status, &meta, &presale, &p.PresaleNote, &readyDays, &p.CreatedAt, &p.UpdatedAt); err != nil {
+	var presale, readyDays, readyMinutes sql.NullInt64
+	if err := row.Scan(&p.Key, &p.Name, &p.Backend, &p.ProductKey, &p.PoolKey, &p.Image, &p.CPU, &p.MemoryMB, &p.StorageMB, &settings, &p.Status, &meta, &presale, &p.PresaleNote, &readyDays, &readyMinutes, &p.CreatedAt, &p.UpdatedAt); err != nil {
 		return nil, err
+	}
+	if readyMinutes.Valid {
+		v := readyMinutes.Int64
+		p.PresaleReadyMinutes = &v
 	}
 	if readyDays.Valid {
 		v := readyDays.Int64
@@ -218,16 +251,16 @@ func dbProfileList(db *sql.DB, includeArchived bool) ([]*Profile, error) {
 
 func dbProfileUpsert(db *sql.DB, p *Profile) error {
 	_, err := db.Exec(`
-		INSERT INTO hosting_profiles (key, name, backend, product_key, pool_key, image, cpu, memory_mb, storage_mb, settings_json, status, metadata_json, presale_limit, presale_note, presale_ready_days)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO hosting_profiles (key, name, backend, product_key, pool_key, image, cpu, memory_mb, storage_mb, settings_json, status, metadata_json, presale_limit, presale_note, presale_ready_days, presale_ready_minutes)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(key) DO UPDATE SET
 			name=excluded.name, backend=excluded.backend, product_key=excluded.product_key, pool_key=excluded.pool_key,
 			image=excluded.image, cpu=excluded.cpu, memory_mb=excluded.memory_mb, storage_mb=excluded.storage_mb,
 			settings_json=excluded.settings_json, status=excluded.status, metadata_json=excluded.metadata_json,
 			presale_limit=excluded.presale_limit, presale_note=excluded.presale_note, presale_ready_days=excluded.presale_ready_days,
-			updated_at=CURRENT_TIMESTAMP`,
+			presale_ready_minutes=excluded.presale_ready_minutes, updated_at=CURRENT_TIMESTAMP`,
 		p.Key, p.Name, p.Backend, p.ProductKey, nullStr(p.PoolKey), p.Image, p.CPU, p.MemoryMB, p.StorageMB,
-		stringOrJSON(p.Settings, "{}"), firstNonEmpty(p.Status, "active"), stringOrJSON(p.Metadata, "{}"), p.PresaleLimit, p.PresaleNote, p.PresaleReadyDays)
+		stringOrJSON(p.Settings, "{}"), firstNonEmpty(p.Status, "active"), stringOrJSON(p.Metadata, "{}"), p.PresaleLimit, p.PresaleNote, p.PresaleReadyDays, p.PresaleReadyMinutes)
 	return err
 }
 
@@ -468,7 +501,8 @@ type Tenant struct {
 	Device     *TenantDevice `json:"device,omitempty"`
 	ReleasedAt string        `json:"released_at,omitempty"`
 	// DueAt is when a tenant that had to wait was promised its machine
-	// (order time + the profile's presale_ready_days).
+	// (order time + the profile's presale_ready_minutes, or days), in ISO
+	// 8601 UTC.
 	DueAt     string `json:"due_at,omitempty"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
@@ -526,6 +560,7 @@ func scanTenant(row rowScanner) (*Tenant, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(keys), &t.AccessKeys)
+	t.DueAt = isoTime(t.DueAt)
 	t.Metadata = json.RawMessage(meta)
 	md := mapFromAny(t.Metadata)
 	// A pool tenant's endpoint is read from its machine, so a moved tunnel

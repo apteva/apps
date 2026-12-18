@@ -322,6 +322,20 @@ func (a *App) toolProfileUpsert(ctx *sdk.AppCtx, args map[string]any) (any, erro
 			p.PresaleLimit = &n
 		}
 	}
+	if v, ok := args["presale_ready_minutes"]; ok {
+		// Wins over presale_ready_days. null removes it (days apply again);
+		// waiting tenants keep the due_at they got.
+		if v == nil || strFromAny(v) == "" {
+			p.PresaleReadyMinutes = nil
+		} else {
+			f, err := strconv.ParseFloat(strFromAny(v), 64)
+			if err != nil || f < 1 || f != float64(int64(f)) {
+				return nil, errors.New("presale_ready_minutes must be a whole number of minutes, 1 or more, or null to remove it")
+			}
+			n := int64(f)
+			p.PresaleReadyMinutes = &n
+		}
+	}
 	if v, ok := args["presale_ready_days"]; ok {
 		// null removes the promise; waiting tenants keep the due_at they got.
 		if v == nil || strFromAny(v) == "" {
@@ -355,8 +369,8 @@ func validateProfile(db *sql.DB, p *Profile) error {
 	if p.Status != "active" && p.Status != "archived" {
 		return errors.New("status must be active or archived")
 	}
-	if (p.PresaleLimit != nil || p.PresaleReadyDays != nil) && p.Backend != BackendMachinePool {
-		return errors.New("presale_limit and presale_ready_days are only for machine_pool profiles")
+	if (p.PresaleLimit != nil || p.PresaleReadyDays != nil || p.PresaleReadyMinutes != nil) && p.Backend != BackendMachinePool {
+		return errors.New("presale_limit, presale_ready_days and presale_ready_minutes are only for machine_pool profiles")
 	}
 	product, err := dbProductGet(db, p.ProductKey)
 	if err != nil {
