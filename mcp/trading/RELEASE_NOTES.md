@@ -1,3 +1,7 @@
+## 0.28.0
+
+Move selected paper hedge books across projects using a revision lock, staged import and verified activation. Preserve the full event ledger, open positions, pending targets and saved simulation reports. The dashboard identifies frozen, staged and delayed books. [Paper transfer guide](PAPER_TRANSFER.md)
+
 ## 0.27.0
 
 Trading supplies verified observations, executes paper targets and owns the ledger. Strategies 0.11.0 evaluates portfolio rules. Upgrade Trading first, then upgrade Strategies in the same project. Existing active books resume automatically from the saved checkpoint. Keep both apps running. [Paper migration guide](HEDGES.md)

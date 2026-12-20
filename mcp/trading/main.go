@@ -909,7 +909,16 @@ func httpErr(w http.ResponseWriter, status int, msg string) {
 
 // ─── main ──────────────────────────────────────────────────────────
 
-func main() { sdk.Run(&App{}) }
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "paper-transfer" {
+		if err := transferCLI(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	sdk.Run(&App{})
+}
 
 // Compile-time consistency: silences "imported and not used" on context
 // when builds drop the engine path.

@@ -471,7 +471,7 @@ export function HedgeBooks({
         const d = await api<Snapshot>("GET", "/hedge-books", { book: id });
         if (!ok) return;
         show(d);
-        if (["queued", "active", "closing"].includes(d.state.status))
+        if (["queued", "active", "closing", "staged"].includes(d.state.status))
           timer = setTimeout(load, d.state.status === "queued" ? 5000 : 60000);
       } catch (e) {
         if (ok) fail(String(e));
@@ -953,6 +953,16 @@ export function HedgeBooks({
                 </button>
               )}
           </div>
+          {b.mode === "forward" && b.status === "frozen" && (
+            <p role="status">Transfer locked. Positions and pending targets are preserved. This book cannot execute.</p>
+          )}
+          {b.mode === "forward" && b.status === "staged" && (
+            <p role="status">Transfer awaiting activation. Scheduling is disabled.</p>
+          )}
+          {b.mode === "forward" && b.status === "active" &&
+            Date.now() >= (b.last.startsWith("0001") ? Date.parse(b.start) : Date.parse(b.last) + 14400000) + 900000 && (
+              <p className="text-red-500" role="alert">Market update overdue by at least 15 minutes. Check both paper workers.</p>
+          )}
           {b.feed_error && (
             <p className="text-red-500" role="alert">
               {b.feed_error}

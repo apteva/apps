@@ -143,7 +143,7 @@ for(const [name,Component] of [["Trading",Trading],["Strategies",Strategies]] as
   if(data.state.regime) expect(node.textContent).toContain(data.state.regime.reason);
   if(data.report){
    expect(node.textContent).toContain((100*data.report.results.gain_50).toFixed(2)+"%");
-   expect(node.textContent).toContain("Markets and positions (93)");
+   expect(node.textContent).toContain(`Markets and positions (${data.state.spec.groups.length})`);
    expect(node.querySelector('svg[aria-label^="Equity return band"]')).toBeTruthy();
   }
  })

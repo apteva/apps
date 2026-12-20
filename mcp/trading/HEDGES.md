@@ -1,8 +1,12 @@
 # Paper hedge books
 
+[Paper transfer guide](PAPER_TRANSFER.md)
+
+Move selected paper hedge books across projects using a revision lock, staged import and verified activation. Preserve the full event ledger, open positions, pending targets and saved simulation reports. The dashboard identifies frozen, staged and delayed books.
+
 ## Existing paper books
 
-Upgrade Trading to 0.27.0 first and Strategies to 0.11.0 in the same project. Keep both running. Strategies discovers active and queued books by their existing identifiers. There is no import or new starting balance. A paused book stays paused. Inspect the same book under Hedges in either app.
+Upgrade Trading to 0.28.0 first and Strategies to 0.12.0 in the same project. Keep both running. Strategies discovers active and queued books by their existing identifiers. There is no import or new starting balance. A paused book stays paused. Inspect the same book under Hedges in either app.
 
 Strategies computes the warmup and evaluates rules, rankings, filters, allocation and exit conditions. Trading supplies the observations and checks the resulting targets against its own market snapshot. Strategies forecasts execution using the same execution code as Trading so that later decisions can account for fills. Only Trading commits positions, funding, fees and balances. Neither app can route these paper targets to a broker.
 
@@ -11,7 +15,7 @@ If either service stops before commit, the last saved revision remains authorita
 
 See [multi-strategy allocation](../trading/ALLOCATION.md) for combined portfolios and [ranked portfolios and market regimes](../trading/RANKING.md) for cross-sectional selection and optional exposure filters across all paper basket policies.
 
-Trading 0.27.0 and Strategies 0.11.0 each have a **Hedges** tab. Create the book and run simulations in Strategies. Inspect funding, execution costs, open inventory, imbalance, margin and the latest Monte Carlo report in either app. These accounts have no broker identifier, live mode, or conversion to an execution portfolio.
+Trading 0.28.0 and Strategies 0.12.0 each have a **Hedges** tab. Create the book and run simulations in Strategies. Inspect funding, execution costs, open inventory, imbalance, margin and the latest Monte Carlo report in either app. These accounts have no broker identifier, live mode, or conversion to an execution portfolio.
 
 ## Public pricing and execution
 

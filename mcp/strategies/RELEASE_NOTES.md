@@ -1,3 +1,7 @@
+## 0.12.0
+
+Check transferred rule programs, expected market coverage, pending targets and overdue observations with the read-only strategy_hedge health action. Requires Trading 0.28.0 or later. [Paper transfer guide](../trading/PAPER_TRANSFER.md)
+
 ## 0.11.0
 
 The rule engine now runs paired baskets, ranked portfolios, regime filters, rotation and multi-strategy allocations. Set a custom ranking expression in Hedges. The scheduled worker picks up existing paper books in place. Requires Trading 0.27.0 or later. [Paper migration guide](HEDGES.md)
