@@ -54,16 +54,16 @@ func (a *App) configuredCapabilities(ctx *sdk.AppCtx) Capabilities {
 	androidHost := configuredHostID(ctx, "android")
 	iosHost := configuredHostID(ctx, "ios")
 	out := probeCapabilities(ctx)
-	if androidHost > 0 {
-		caps, err := a.capabilitiesForHost(ctx, androidHost)
+	if androidHost != 0 {
+		caps, err := a.capabilitiesForHost(ctx, androidHost, "android")
 		if err != nil {
 			out.Android = unavailableRemoteCapability(err)
 		} else {
 			out.Android = caps.Android
 		}
 	}
-	if iosHost > 0 {
-		caps, err := a.capabilitiesForHost(ctx, iosHost)
+	if iosHost != 0 {
+		caps, err := a.capabilitiesForHost(ctx, iosHost, "ios")
 		if err != nil {
 			out.IOS = unavailableRemoteCapability(err)
 		} else {
@@ -74,14 +74,14 @@ func (a *App) configuredCapabilities(ctx *sdk.AppCtx) Capabilities {
 	return out
 }
 
-func (a *App) capabilitiesForHost(ctx *sdk.AppCtx, hostID int64) (Capabilities, error) {
+func (a *App) capabilitiesForHost(ctx *sdk.AppCtx, hostID int64, platform string) (Capabilities, error) {
 	if hostID < 0 {
 		return Capabilities{}, errors.New("host_id must be 0 (local) or a positive Instances id")
 	}
 	if hostID == 0 {
 		return probeCapabilities(ctx), nil
 	}
-	client, err := a.ensureRemoteWorker(ctx, hostID)
+	client, err := a.ensureRemoteWorker(ctx, hostID, platform)
 	if err != nil {
 		return Capabilities{}, err
 	}
@@ -89,7 +89,7 @@ func (a *App) capabilitiesForHost(ctx *sdk.AppCtx, hostID int64) (Capabilities, 
 }
 
 func (a *App) capabilityCheckForHost(ctx *sdk.AppCtx, platform string, hostID int64, needBuild, needStream bool) error {
-	caps, err := a.capabilitiesForHost(ctx, hostID)
+	caps, err := a.capabilitiesForHost(ctx, hostID, platform)
 	if err != nil {
 		return err
 	}
@@ -112,7 +112,7 @@ func (a *App) bootOnHost(ctx *sdk.AppCtx, platform, image, deviceType string, ho
 	}
 	a.bootMu.Lock()
 	defer a.bootMu.Unlock()
-	client, err := a.ensureRemoteWorker(ctx, hostID)
+	client, err := a.ensureRemoteWorker(ctx, hostID, platform)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +172,7 @@ func (a *App) shutdownSim(ctx *sdk.AppCtx, sim *Sim) error {
 	}
 	a.stopStream(sim.ID)
 	if sim.IsRemote() {
-		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID)
+		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 		if err != nil {
 			return err
 		}
@@ -201,7 +201,7 @@ func (a *App) shutdownSim(ctx *sdk.AppCtx, sim *Sim) error {
 
 func (a *App) screenshotSim(ctx *sdk.AppCtx, sim *Sim) ([]byte, error) {
 	if sim.IsRemote() {
-		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID)
+		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 		if err != nil {
 			return nil, err
 		}
@@ -215,7 +215,7 @@ func (a *App) screenshotSim(ctx *sdk.AppCtx, sim *Sim) ([]byte, error) {
 
 func (a *App) logsForSim(ctx *sdk.AppCtx, sim *Sim, lines int) (string, error) {
 	if sim.IsRemote() {
-		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID)
+		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 		if err != nil {
 			return "", err
 		}
@@ -232,7 +232,7 @@ func (a *App) inputForSim(ctx *sdk.AppCtx, sim *Sim, event inputEvent) error {
 		return err
 	}
 	if sim.IsRemote() {
-		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID)
+		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 		if err != nil {
 			return err
 		}
@@ -249,7 +249,7 @@ func (a *App) buildForSim(callCtx context.Context, ctx *sdk.AppCtx, sim *Sim, pa
 		}
 		return result, filepathBase(result.ArtifactPath), nil
 	}
-	client, err := a.ensureRemoteWorker(ctx, sim.InstanceID)
+	client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 	if err != nil {
 		return nil, "", err
 	}
@@ -270,7 +270,7 @@ func (a *App) installAndLaunchForSim(ctx *sdk.AppCtx, sim *Sim, result *buildRes
 	if !sim.IsRemote() {
 		return a.installAndLaunch(sim, result)
 	}
-	client, err := a.ensureRemoteWorker(ctx, sim.InstanceID)
+	client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 	if err != nil {
 		return err
 	}
@@ -287,7 +287,7 @@ func (a *App) installArtifactForSim(ctx *sdk.AppCtx, sim *Sim, artifactPath, art
 		if artifactID == "" {
 			return errors.New("artifact_id required for a remote simulator")
 		}
-		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID)
+		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 		if err != nil {
 			return err
 		}
@@ -305,7 +305,7 @@ func (a *App) installArtifactForSim(ctx *sdk.AppCtx, sim *Sim, artifactPath, art
 
 func (a *App) launchBundleForSim(ctx *sdk.AppCtx, sim *Sim, bundleID string) error {
 	if sim.IsRemote() {
-		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID)
+		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 		if err != nil {
 			return err
 		}
@@ -325,7 +325,7 @@ func filepathBase(value string) string {
 }
 
 func (a *App) refreshRemoteSim(ctx *sdk.AppCtx, sim *Sim) *Sim {
-	client, err := a.ensureRemoteWorker(ctx, sim.InstanceID)
+	client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 	if err != nil {
 		sim.Error = err.Error()
 		return sim

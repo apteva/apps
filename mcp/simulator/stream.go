@@ -86,7 +86,7 @@ func (a *App) runRemoteStreamSession(sim *Sim, browser *websocket.Conn) {
 	defer cancel()
 	endSession := a.beginStream(sim.ID, cancel)
 	defer endSession()
-	client, err := a.ensureRemoteWorker(a.appCtx.WithProject(sim.ProjectID), sim.InstanceID)
+	client, err := a.ensureRemoteWorker(a.appCtx.WithProject(sim.ProjectID), sim.InstanceID, sim.Platform)
 	if err != nil {
 		_ = browser.WriteJSON(map[string]any{"type": "error", "message": err.Error()})
 		return
