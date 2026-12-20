@@ -194,14 +194,14 @@ func androidTree(source, app string, width, height int) ([]androidNode, error) {
 				return nil, errors.New("unexpected foreground Android app")
 			}
 			n := androidNode{id: a["resource-id"], kind: a["class"], value: a["text"], desc: a["content-desc"], pkg: a["package"], enabled: a["enabled"] == "true", visible: a["visible-to-user"] != "false", password: a["password"] == "true", focused: a["focused"] == "true", clickable: a["clickable"] == "true", parent: -1}
-			// A displayed hint is a screen marker, but the field value is empty.
-			// Older dumps may expose only the hint, without Android's display flag.
+			// Some editors leave the hint flag set after input. Only hide text
+			// that matches a known hint. A false flag protects a literal match.
 			showing, known := a["showing-hint-text"]
-			if !n.password && androidEditableClass(n.kind) && (showing == "true" || (!known && a["hint"] != "" && a["hint"] == n.value)) {
-				n.hint = n.value
-				if n.hint == "" {
-					n.hint = a["hint"]
-				}
+			hint := a["hint"]
+			displayed := showing == "true" && (n.value == "" || n.value == hint)
+			legacy := !known && n.value == hint
+			if !n.password && androidEditableClass(n.kind) && hint != "" && (displayed || legacy) {
+				n.hint = hint
 				n.value = ""
 			}
 			n.multiline = a["multi-line"] == "true"

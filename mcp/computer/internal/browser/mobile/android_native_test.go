@@ -329,7 +329,10 @@ func TestAndroidHintValues(t *testing.T) {
 		{"literal hint", "EditText", `text="Search" hint="Search" showing-hint-text="false"`, "Search"},
 		{"no hint metadata", "EditText", `text="Search"`, "Search"},
 		{"label", "TextView", `text="Search" hint="Search"`, "Search"},
-		{"autocomplete", "AutoCompleteTextView", `text="Search" showing-hint-text="true"`, ""},
+		{"autocomplete", "AutoCompleteTextView", `text="Search" hint="Search" showing-hint-text="true"`, ""},
+		{"stale flag", "EditText", `text="A real draft…" hint="Share your thoughts…" showing-hint-text="true"`, "A real draft…"},
+		{"flag without hint", "EditText", `text="abc" showing-hint-text="true"`, "abc"},
+		{"empty hint", "EditText", `text="abc" hint="" showing-hint-text="true"`, "abc"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := strings.Replace(androidFixture("me"), `class="android.widget.EditText" text="Old bio"`, `class="android.widget.`+tc.kind+`" `+tc.attributes, 1)
@@ -341,8 +344,11 @@ func TestAndroidHintValues(t *testing.T) {
 			if err != nil || field.value != tc.want {
 				t.Fatalf("value=%q want=%q err=%v", field.value, tc.want, err)
 			}
-			if field.matches("Search", false) != (tc.want != "abc") {
+			if field.matches("Search", false) != (tc.want == "" || tc.want == "Search") {
 				t.Fatal("wrong visible hint match")
+			}
+			if tc.want != "" && field.hint != "" {
+				t.Fatal("nonempty field matched a hidden placeholder")
 			}
 			if tc.want != "" {
 				device := &fakeDevice{screens: []string{source}}

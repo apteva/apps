@@ -1,8 +1,12 @@
 schema: apteva-app/v1
 name: mobile
 display_name: Mobile
-version: 0.14.0
+version: 0.14.1
 description: |
+  v0.14.1 preserves real Android field text during replacement and clear
+  checks when an editor still reports a visible placeholder. Use Computer
+  0.22.2+ for the same check during native typing.
+
   v0.14.0 reports Android multiline fields so Computer 0.22.0+ can check
   before sending Enter. ADB text input now preserves space-only pieces.
 
@@ -121,7 +125,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: mobile/v0.14.0
+    ref: mobile/v0.14.1
     entry: mcp/mobile
   port: 8080
   health_check: /health

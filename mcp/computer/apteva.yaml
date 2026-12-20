@@ -2,8 +2,13 @@ schema: apteva-app/v1
 
 name: computer
 display_name: Computer
-version: 0.22.1
+version: 0.22.2
 description: |
+  v0.22.2 preserves real Android field text when an editor still reports
+  a visible placeholder after typing. A matching displayed hint still
+  counts as empty. Use Mobile 0.14.1+ for the same check during replacement
+  and clearing.
+
   v0.22.1 waits for Android editors to finish displaying typed text. Computer
   rereads only while the same focused field shows a matching prefix. It stops
   on unexpected changes and never resends input.
@@ -669,7 +674,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.22.1
+    ref: computer/v0.22.2
     entry: mcp/computer
   port: 8080
   health_check: /health

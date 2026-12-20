@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.1 — 2026-12-20
+
+- Android replacement and clear checks preserve nonempty text when the hint
+  is missing or differs from the text, even if Android reports a visible hint.
+
 ## 0.14.0 — 2026-12-20
 
 - Android UI source identifies multiline fields so Computer can check before sending Enter.
