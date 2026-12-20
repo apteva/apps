@@ -148,6 +148,12 @@ func (a *App) toolSimsList() sdk.Tool {
 				}
 				sims = filtered
 			}
+			// The worker may have shut down an idle device while disconnected.
+			for i := range sims {
+				if sims[i].IsRemote() && sims[i].Status == "booted" {
+					a.refreshSimStatus(&sims[i])
+				}
+			}
 			return map[string]any{"sims": sims}, nil
 		},
 	}
@@ -204,9 +210,14 @@ func (a *App) handleSimsBoot(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 // reusable simulator device exists, then boots it. Mirrors
 // bootAndroid's idempotent semantics — already-booted returns the
 // existing row.
-func (a *App) bootIOS(ctx *sdk.AppCtx, runtime, deviceType string) (*Sim, error) {
+func (a *App) bootIOS(ctx *sdk.AppCtx, runtime, deviceType string) (sim *Sim, err error) {
 	a.bootMu.Lock()
 	defer a.bootMu.Unlock()
+	defer func() {
+		if err == nil && sim != nil && sim.Status == "booted" {
+			a.idle.booted(sim.ID)
+		}
+	}()
 
 	cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -229,9 +240,14 @@ func (a *App) bootIOS(ctx *sdk.AppCtx, runtime, deviceType string) (*Sim, error)
 
 // bootAndroid: ensure an AVD exists, boot it, return the Sim row.
 // Reuses an already-booted sim for the same AVD if found.
-func (a *App) bootAndroid(ctx *sdk.AppCtx, image, deviceType string) (*Sim, error) {
+func (a *App) bootAndroid(ctx *sdk.AppCtx, image, deviceType string) (sim *Sim, err error) {
 	a.bootMu.Lock()
 	defer a.bootMu.Unlock()
+	defer func() {
+		if err == nil && sim != nil && sim.Status == "booted" {
+			a.idle.booted(sim.ID)
+		}
+	}()
 
 	// AVD creation legitimately takes longer than listing existing devices.
 	// The previous five-second parent context accidentally truncated

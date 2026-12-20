@@ -52,6 +52,7 @@ type App struct {
 	appCtx      *sdk.AppCtx
 	bootMu      sync.Mutex
 	iosInputs   idbPool
+	idle        idleTracker
 	streamMu    sync.Mutex
 	streams     map[string][]activeStream
 	runMu       sync.Mutex
@@ -109,6 +110,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		ctx.Logger().Warn("sim storage cleanup failed", "err", err)
 	}
 
+	a.startIdle(configuredIdlePolicy(ctx), a.shutdownIdleLocal)
 	ctx.Logger().Info("simulator mounted",
 		"scope_project_id", os.Getenv("APTEVA_PROJECT_ID"),
 		"data_dir", dataDir,
@@ -117,6 +119,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 }
 
 func (a *App) OnUnmount(*sdk.AppCtx) error {
+	a.idle.close()
 	a.stopAllStreams()
 	a.iosInputs.stop("")
 	if a.sup != nil {

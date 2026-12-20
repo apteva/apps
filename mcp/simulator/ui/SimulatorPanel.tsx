@@ -101,9 +101,16 @@ export default function SimulatorPanel({ projectId }: NativePanelProps) {
 
   useEffect(() => {
     loadCaps();
-    loadSims();
-    const t = setInterval(loadSims, 3000);
-    return () => clearInterval(t);
+    const refresh = () => {
+      if (!document.hidden) void loadSims();
+    };
+    refresh();
+    const t = setInterval(refresh, 3000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, [loadCaps, loadSims]);
 
   const boot = async (platform: string) => {
@@ -239,7 +246,9 @@ export default function SimulatorPanel({ projectId }: NativePanelProps) {
       : "Input is unavailable for this device.";
 
   useEffect(() => {
-    if (selectedSim?.status === "booted" && canStreamSelected && !streamUrl && !busy) {
+    if (selectedSim?.status === "shutdown" && streamUrl) {
+      setStreamUrl(null);
+    } else if (selectedSim?.status === "booted" && canStreamSelected && !streamUrl && !busy) {
       void openStream(selectedSim.id);
     }
   }, [selectedSim?.id, selectedSim?.status, canStreamSelected, streamUrl, busy, openStream]);

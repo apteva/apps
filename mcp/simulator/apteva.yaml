@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: simulator
 display_name: Apteva Simulator
-version: 0.1.29
+version: 0.1.30
 description: |
   iOS and Android simulators on demand. Boot a device, build a repo's
   source into a .apk or .app, install + launch on a headless emulator
@@ -45,6 +45,9 @@ description: |
 
   v0.1.29 reuses an IDB connection per iOS device for faster input. Older
   IDB clients can still run individual commands.
+
+  v0.1.30 shuts down idle devices on local and Instances runners, stops
+  their IDB companions, and pauses live streams in hidden tabs.
 
   Per-platform capability gating — Android works on Linux/macOS hosts
   with the Android SDK; iOS boot/view requires macOS with Xcode.
@@ -151,7 +154,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: simulator/v0.1.29
+    ref: simulator/v0.1.30
     entry: mcp/simulator
   port: 8090
   health_check: /health
@@ -239,6 +242,21 @@ config_schema:
     label: idb_companion binary path
     description: Override the autoresolved PATH lookup. Empty = use PATH.
     default: ""
+  - name: auto_shutdown_enabled
+    type: toggle
+    label: Shut down idle devices
+    description: Stop unused simulators and emulators while preserving apps and data. A passive live view does not keep a device awake.
+    default: "true"
+  - name: idle_timeout_minutes
+    type: text
+    label: Idle timeout in minutes
+    description: "1–1440 minutes after the last input or device operation. Builds and installs are protected until completion. Invalid values use 10."
+    default: "10"
+  - name: cleanup_idb_on_shutdown
+    type: toggle
+    label: Stop IDB companions on shutdown
+    description: Stop the per-device IDB companion after an iOS simulator shuts down.
+    default: "true"
   - name: max_concurrent_sims
     type: text
     label: Max simultaneous booted sims

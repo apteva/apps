@@ -29,12 +29,13 @@ import (
 const workerProtocolVersion = "1"
 
 type workerConfig struct {
-	Listen   string `json:"listen"`
-	Token    string `json:"token"`
-	DataDir  string `json:"data_dir"`
-	Version  string `json:"version"`
-	MaxSims  int    `json:"max_sims"`
-	LogLevel string `json:"log_level,omitempty"`
+	Idle     idlePolicy `json:"idle"`
+	Listen   string     `json:"listen"`
+	Token    string     `json:"token"`
+	DataDir  string     `json:"data_dir"`
+	Version  string     `json:"version"`
+	MaxSims  int        `json:"max_sims"`
+	LogLevel string     `json:"log_level,omitempty"`
 }
 
 type workerDevice struct {
@@ -50,8 +51,9 @@ type workerDevice struct {
 }
 
 type workerServer struct {
-	cfg workerConfig
-	app *App
+	cfg        workerConfig
+	configPath string
+	app        *App
 
 	mu      sync.Mutex
 	devices map[string]*workerDevice
@@ -105,14 +107,25 @@ func runWorker(configPath string) error {
 		runLocks:     map[string]*sync.Mutex{},
 	}
 	w := &workerServer{
-		cfg: cfg, app: app,
+		cfg: cfg, app: app, configPath: configPath,
 		devices: map[string]*workerDevice{},
 		procs:   map[string]*simProcess{},
 	}
 	if err := w.loadDevices(); err != nil {
 		return fmt.Errorf("load worker devices: %w", err)
 	}
+	if cfg.Idle.Minutes < 1 || cfg.Idle.Minutes > 1440 {
+		cfg.Idle = configuredIdlePolicy(nil)
+	}
+	for id, d := range w.devices {
+		if d.Status == "booted" {
+			app.idle.booted(id)
+		}
+	}
+	app.startIdle(cfg.Idle, w.shutdownIdle)
+	defer app.idle.close()
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/idle", w.auth(w.handleIdle))
 	mux.HandleFunc("/v1/health", w.auth(w.handleHealth))
 	mux.HandleFunc("/v1/capabilities", w.auth(w.handleCapabilities))
 	mux.HandleFunc("/v1/devices", w.auth(w.handleDevices))
@@ -147,9 +160,43 @@ func (w *workerServer) auth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (w *workerServer) handleHealth(rw http.ResponseWriter, _ *http.Request) {
+	var policy idlePolicy
+	if w.app != nil {
+		policy = w.app.idle.settings()
+	}
 	writeJSON(rw, http.StatusOK, map[string]any{
-		"ok": true, "protocol": workerProtocolVersion, "version": simulatorVersion,
+		"idle": policy,
+		"ok":   true, "protocol": workerProtocolVersion, "version": simulatorVersion,
 	})
+}
+
+// Apply changed settings without restarting a healthy worker or dropping
+// builds. Persist atomically so the policy survives a disconnected restart.
+func (w *workerServer) handleIdle(rw http.ResponseWriter, r *http.Request) {
+	var policy idlePolicy
+	if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 4096)).Decode(&policy); err != nil || policy.Minutes < 1 || policy.Minutes > 1440 {
+		writeErr(rw, http.StatusBadRequest, errors.New("invalid idle policy"))
+		return
+	}
+	t := &w.app.idle
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cfg := w.cfg
+	cfg.Idle = policy
+	body, err := json.Marshal(cfg)
+	tmp := w.configPath + ".tmp"
+	if err == nil {
+		err = os.WriteFile(tmp, body, 0600)
+	}
+	if err == nil {
+		err = os.Rename(tmp, w.configPath)
+	}
+	if err != nil {
+		writeErr(rw, http.StatusInternalServerError, err)
+		return
+	}
+	t.policy = policy
+	rw.WriteHeader(http.StatusNoContent)
 }
 
 func (w *workerServer) handleCapabilities(rw http.ResponseWriter, _ *http.Request) {
@@ -192,6 +239,8 @@ func (w *workerServer) handleBoot(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, http.StatusBadRequest, errBadPlatform)
 		return
 	}
+	w.app.bootMu.Lock()
+	defer w.app.bootMu.Unlock()
 	w.mu.Lock()
 	live := 0
 	for _, device := range w.devices {
@@ -199,6 +248,7 @@ func (w *workerServer) handleBoot(rw http.ResponseWriter, r *http.Request) {
 			device.DeviceType == req.DeviceType && device.Status == "booted" {
 			copy := *device
 			w.mu.Unlock()
+			w.app.idle.booted(copy.ID)
 			writeJSON(rw, http.StatusOK, map[string]any{"device": &copy})
 			return
 		}
@@ -224,6 +274,7 @@ func (w *workerServer) handleBoot(rw http.ResponseWriter, r *http.Request) {
 		writeErr(rw, http.StatusInternalServerError, err)
 		return
 	}
+	w.app.idle.booted(device.ID)
 	writeJSON(rw, http.StatusOK, map[string]any{"device": device})
 }
 
@@ -326,10 +377,15 @@ func (w *workerServer) bootAndroid(parent context.Context, image, deviceType str
 		releasePort()
 		_ = logFile.Close()
 		w.mu.Lock()
+		if w.procs[avd] != proc {
+			close(proc.stopCh)
+			w.mu.Unlock()
+			return
+		}
 		delete(w.procs, avd)
 		if current := w.devices[avd]; current != nil {
 			current.PID = 0
-			if cmdCtx.Err() != nil {
+			if cmdCtx.Err() != nil || current.Status == "shutdown" {
 				current.Status = "shutdown"
 			} else {
 				current.Status = "crashed"
@@ -379,11 +435,18 @@ func (w *workerServer) handleBuild(rw http.ResponseWriter, r *http.Request) {
 	}
 	w.mu.Lock()
 	device := w.devices[req.DeviceID]
+	valid := device != nil && device.Status == "booted" && device.Platform == req.Framework
 	w.mu.Unlock()
-	if device == nil || device.Status != "booted" || device.Platform != req.Framework {
+	if !valid {
 		writeErr(rw, http.StatusConflict, errors.New("device is not booted for requested platform"))
 		return
 	}
+	release, err := w.app.idle.begin(req.DeviceID)
+	if err != nil {
+		writeErr(rw, http.StatusConflict, err)
+		return
+	}
+	defer release()
 	srcDir := filepath.Join(os.TempDir(), "apteva-worker-src-"+randHex(8))
 	if err := os.MkdirAll(srcDir, 0o700); err != nil {
 		writeErr(rw, http.StatusInternalServerError, err)
@@ -459,10 +522,25 @@ func (w *workerServer) handleDevice(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sim := &Sim{ID: device.ID, BackendID: device.ID, Platform: device.Platform, Serial: device.Serial, DeviceType: device.DeviceType, Status: device.Status}
+	if action != "state" && action != "shutdown" && device.Status != "booted" {
+		writeErr(rw, http.StatusConflict, errNotBooted)
+		return
+	}
+	switch action {
+	case "install", "launch", "screenshot", "logs":
+		release, err := w.app.idle.begin(id)
+		if err != nil {
+			writeErr(rw, http.StatusConflict, err)
+			return
+		}
+		defer release()
+	}
 	switch action {
 	case "state":
 		w.mu.Lock()
-		w.refreshDeviceLocked(device)
+		current := w.devices[id]
+		w.refreshDeviceLocked(current)
+		*device = *current
 		_ = w.saveDevicesLocked()
 		w.mu.Unlock()
 		writeJSON(rw, http.StatusOK, map[string]any{"device": device})
@@ -471,7 +549,12 @@ func (w *workerServer) handleDevice(rw http.ResponseWriter, r *http.Request) {
 			writeErr(rw, http.StatusMethodNotAllowed, errBadMethod)
 			return
 		}
-		if err := w.shutdown(id); err != nil {
+		w.app.bootMu.Lock()
+		w.app.idle.claim(id, time.Now(), true)
+		err := w.shutdown(id)
+		w.app.idle.finish(id, err)
+		w.app.bootMu.Unlock()
+		if err != nil {
 			writeErr(rw, http.StatusInternalServerError, err)
 			return
 		}
@@ -590,6 +673,17 @@ func (w *workerServer) artifactPath(id, platform string) (string, error) {
 	return path, nil
 }
 
+func (w *workerServer) shutdownIdle(id string) error {
+	w.mu.Lock()
+	d := w.devices[id]
+	booted := d != nil && d.Status == "booted"
+	w.mu.Unlock()
+	if !booted {
+		return nil
+	}
+	return w.shutdown(id)
+}
+
 func (w *workerServer) shutdown(id string) error {
 	w.mu.Lock()
 	var device *workerDevice
@@ -604,14 +698,17 @@ func (w *workerServer) shutdown(id string) error {
 	}
 	w.app.stopStream(id)
 	if device.Platform == "ios" {
-		w.app.iosInputs.stop(id)
-		if err := shutdownIOSSim(id); err != nil {
+		if err := w.app.stopIOSDevice(id); err != nil {
 			return err
 		}
 	} else {
 		_ = shutdownAndroidSim(device.Serial)
 		if proc != nil && proc.Cmd != nil && proc.Cmd.Process != nil {
-			_ = syscall.Kill(-proc.Cmd.Process.Pid, syscall.SIGTERM)
+			select {
+			case <-proc.stopCh:
+			default:
+				androidShutdownReal(proc)
+			}
 		}
 	}
 	w.mu.Lock()
@@ -620,9 +717,9 @@ func (w *workerServer) shutdown(id string) error {
 		current.PID = 0
 		current.Error = ""
 	}
-	_ = w.saveDevicesLocked()
+	err := w.saveDevicesLocked()
 	w.mu.Unlock()
-	return nil
+	return err
 }
 
 func (w *workerServer) refreshDeviceLocked(device *workerDevice) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"time"
 
 	sdk "github.com/apteva/app-sdk"
 )
@@ -170,6 +171,18 @@ func (a *App) shutdownSim(ctx *sdk.AppCtx, sim *Sim) error {
 	if sim == nil {
 		return nil
 	}
+	if sim.IsRemote() {
+		return a.shutdownDevice(ctx, sim)
+	}
+	a.bootMu.Lock()
+	defer a.bootMu.Unlock()
+	a.idle.claim(sim.ID, time.Now(), true)
+	err := a.shutdownDevice(ctx, sim)
+	a.idle.finish(sim.ID, err)
+	return err
+}
+
+func (a *App) shutdownDevice(ctx *sdk.AppCtx, sim *Sim) error {
 	a.stopStream(sim.ID)
 	if sim.IsRemote() {
 		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
@@ -180,7 +193,7 @@ func (a *App) shutdownSim(ctx *sdk.AppCtx, sim *Sim) error {
 			return err
 		}
 	} else {
-		if p := a.sup.get(sim.ID); p != nil {
+		if p := a.sup.get(sim.ID); p != nil && sim.Platform == "android" {
 			a.sup.shutdownProcess(p)
 			a.sup.drop(sim.ID)
 		}
@@ -190,8 +203,10 @@ func (a *App) shutdownSim(ctx *sdk.AppCtx, sim *Sim) error {
 				_ = shutdownAndroidSim(sim.Serial)
 			}
 		case "ios":
-			a.iosInputs.stop(sim.NativeID())
-			_ = shutdownIOSSim(sim.NativeID())
+			if err := a.stopIOSDevice(sim.NativeID()); err != nil {
+				return err
+			}
+			a.sup.drop(sim.ID)
 		}
 	}
 	_ = dbUpdateSim(ctx.AppDB(), sim.ID, map[string]any{"status": "shutdown", "pid": 0})
@@ -201,6 +216,13 @@ func (a *App) shutdownSim(ctx *sdk.AppCtx, sim *Sim) error {
 }
 
 func (a *App) screenshotSim(ctx *sdk.AppCtx, sim *Sim) ([]byte, error) {
+	if !sim.IsRemote() {
+		release, err := a.idle.begin(sim.ID)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
 	if sim.IsRemote() {
 		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 		if err != nil {
@@ -215,6 +237,13 @@ func (a *App) screenshotSim(ctx *sdk.AppCtx, sim *Sim) ([]byte, error) {
 }
 
 func (a *App) logsForSim(ctx *sdk.AppCtx, sim *Sim, lines int) (string, error) {
+	if !sim.IsRemote() {
+		release, err := a.idle.begin(sim.ID)
+		if err != nil {
+			return "", err
+		}
+		defer release()
+	}
 	if sim.IsRemote() {
 		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 		if err != nil {
@@ -244,6 +273,11 @@ func (a *App) inputForSim(ctx *sdk.AppCtx, sim *Sim, event inputEvent) error {
 
 func (a *App) buildForSim(callCtx context.Context, ctx *sdk.AppCtx, sim *Sim, params buildParams) (*buildResult, string, error) {
 	if !sim.IsRemote() {
+		release, err := a.idle.begin(sim.ID)
+		if err != nil {
+			return nil, "", err
+		}
+		defer release()
 		result, err := a.runBuild(callCtx, ctx, params)
 		if err != nil {
 			return nil, "", err
@@ -269,6 +303,11 @@ func (a *App) buildForSim(callCtx context.Context, ctx *sdk.AppCtx, sim *Sim, pa
 
 func (a *App) installAndLaunchForSim(ctx *sdk.AppCtx, sim *Sim, result *buildResult, artifactID string) error {
 	if !sim.IsRemote() {
+		release, err := a.idle.begin(sim.ID)
+		if err != nil {
+			return err
+		}
+		defer release()
 		return a.installAndLaunch(sim, result)
 	}
 	client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
@@ -284,6 +323,13 @@ func (a *App) installAndLaunchForSim(ctx *sdk.AppCtx, sim *Sim, result *buildRes
 }
 
 func (a *App) installArtifactForSim(ctx *sdk.AppCtx, sim *Sim, artifactPath, artifactID string) error {
+	if !sim.IsRemote() {
+		release, err := a.idle.begin(sim.ID)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	if sim.IsRemote() {
 		if artifactID == "" {
 			return errors.New("artifact_id required for a remote simulator")
@@ -305,6 +351,13 @@ func (a *App) installArtifactForSim(ctx *sdk.AppCtx, sim *Sim, artifactPath, art
 }
 
 func (a *App) launchBundleForSim(ctx *sdk.AppCtx, sim *Sim, bundleID string) error {
+	if !sim.IsRemote() {
+		release, err := a.idle.begin(sim.ID)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	if sim.IsRemote() {
 		client, err := a.ensureRemoteWorker(ctx, sim.InstanceID, sim.Platform)
 		if err != nil {
@@ -340,6 +393,11 @@ func (a *App) refreshRemoteSim(ctx *sdk.AppCtx, sim *Sim) *Sim {
 		return sim
 	}
 	if out.Device.Status != "" && out.Device.Status != sim.Status {
+		if out.Device.Status == "shutdown" {
+			a.stopStream(sim.ID)
+			_ = dbDeleteStreamToken(ctx.AppDB(), sim.ID)
+			_ = dbStopActiveSimRuns(ctx.AppDB(), sim.ID)
+		}
 		_ = dbUpdateSim(ctx.AppDB(), sim.ID, map[string]any{"status": out.Device.Status, "pid": out.Device.PID, "serial": out.Device.Serial, "error": out.Device.Error})
 		sim.Status, sim.PID, sim.Serial, sim.Error = out.Device.Status, out.Device.PID, out.Device.Serial, out.Device.Error
 	}

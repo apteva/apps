@@ -151,7 +151,7 @@ func runIOSIDBRawStream(ctx context.Context, udid string, opts iosStreamOptions,
 		_ = cmd.Wait()
 	}()
 	// An attached IDB companion can stall without ever returning EOF.
-	watchdog := time.NewTimer(5 * time.Second)
+	watchdog := time.NewTimer(idbStartupTimeout)
 	defer watchdog.Stop()
 	for {
 		select {
