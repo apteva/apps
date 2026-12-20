@@ -255,7 +255,8 @@ share a runner between mutually trusted projects. Install the toolchain on
 the host, including Xcode for iOS. The host needs outbound HTTPS access to
 GitHub releases and your Apteva public URL.
 
-1. In Deploy settings, set `runner_instance_grants` to a comma-separated
+1. Bind the optional Instances dependency to the desired installation.
+   In Deploy settings, set `runner_instance_grants` to a comma-separated
    list of approved pairs such as `project-a:8,project-b:12`.
 2. Select `runner` as the environment's build backend. Set
    `build_backend_config_json` to `{"instance_id":8}`. Leave `runner_url`
@@ -268,6 +269,11 @@ GitHub releases and your Apteva public URL.
    the build itself. Deploy requires an Apple delivery ID before recording
    the upload. Check App Store Connect before retrying an ambiguous upload.
    Use this mode for macOS packages when Deploy runs on Linux.
+
+For a headless Mac, Deploy v0.35.1 uses an isolated keychain even when
+the SSH user has no default keychain. It verifies the profile against the
+team, bundle and certificate, then uses manual distribution signing for iOS.
+It cleans up its profile files and temporary keychain when the build ends.
 
 Deploy downloads the matching release asset on the host, verifies its
 SHA-256, and starts a loopback-only process in `~/.apteva/deploy-runners/`.
