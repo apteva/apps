@@ -472,3 +472,23 @@ func transferJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestAnsweredTransferKeepsOriginatingContext(t *testing.T) {
+	ctx := softphoneTestCtx(t)
+	app := &App{}
+	row := phoneTestCall(t, app, "transfer-origin", "in-progress")
+	changes, unsubscribe, err := app.callChanges.subscribe(row.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unsubscribe()
+	// The next installation has no such call. A worker launched before the
+	// switch must finish against its original database.
+	softphoneTestCtx(t)
+	app.completeAnsweredTransfer(ctx, &callTransfer{CallID: row.ID, Source: transferSourceAdviser})
+	select {
+	case <-changes:
+	default:
+		t.Fatal("missing completion notification for the original installation")
+	}
+}
