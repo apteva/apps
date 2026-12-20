@@ -32,6 +32,10 @@ at a space when possible. Each LF sends Enter only in a field that Android
 reports as multiline through Mobile 0.14.0+. After each piece or Enter,
 Computer checks focus, field identity and the entire typed prefix. A space
 reported in place of an LF is accepted for multiline editable fields.
+If the field still shows only a prefix, Computer checks it again every 300 ms
+for up to five seconds plus one second per 100 bytes in the piece. This time
+limit also covers the screen read. A changed field, lost focus, failed guard
+or unexpected text stops typing immediately.
 An interruption reports the last confirmed byte count. Inspect the field
 before retrying. Computer never replays input automatically.
 

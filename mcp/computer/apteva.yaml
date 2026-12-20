@@ -2,8 +2,12 @@ schema: apteva-app/v1
 
 name: computer
 display_name: Computer
-version: 0.22.0
+version: 0.22.1
 description: |
+  v0.22.1 waits for Android editors to finish displaying typed text. Computer
+  rereads only while the same focused field shows a matching prefix. It stops
+  on unexpected changes and never resends input.
+
   v0.22.0 types up to 3000 bytes of printable ASCII excluding percent on Android.
   Use Mobile 0.14.0+ for LF line breaks in multiline fields. Computer verifies
   the focused field and full draft after every piece and stops on any mismatch.
@@ -665,7 +669,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.22.0
+    ref: computer/v0.22.1
     entry: mcp/computer
   port: 8080
   health_check: /health

@@ -1,8 +1,10 @@
 package mobile
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Some Android editors expose a space for each line break. Only accept that
@@ -37,7 +39,33 @@ func nextAndroidPiece(remaining string) string {
 	return line[:256]
 }
 
-func (c *Computer) typeAndroidText(text string, verify func(string) error) error {
+// Android may return the old value or a partially rendered piece. Poll only
+// the guarded read, with a deadline that also bounds a slow UI source request.
+func (c *Computer) waitAndroidPiece(expected string, pieceBytes int, readField func() (androidNode, error)) bool {
+	timeout := 5*time.Second + time.Duration(pieceBytes)*time.Second/100
+	ctx, cancel := context.WithTimeout(c.ctx(), timeout)
+	defer cancel()
+	defer c.BindRequest(ctx)()
+	for ctx.Err() == nil {
+		field, err := readField()
+		if err != nil || ctx.Err() != nil {
+			return false
+		}
+		n := len(field.value)
+		if n > len(expected) || !field.matchesValue(expected[:n]) {
+			return false
+		}
+		if n == len(expected) {
+			return true
+		}
+		if c.sleep(300*time.Millisecond) != nil {
+			return false
+		}
+	}
+	return false
+}
+
+func (c *Computer) typeAndroidText(text string, readField func() (androidNode, error)) error {
 	// Only advance after readback. A failed dispatch may still have reached
 	// the device, so never retry or expose draft contents in an error.
 	for confirmed := 0; confirmed < len(text); {
@@ -54,10 +82,7 @@ func (c *Computer) typeAndroidText(text string, verify func(string) error) error
 		if err == nil {
 			err = c.invoke(c.ctx(), "mobile_action", args, &out)
 		}
-		if err == nil {
-			err = verify(text[:end])
-		}
-		if err != nil {
+		if err != nil || !c.waitAndroidPiece(text[:end], len(piece), readField) {
 			return fmt.Errorf("native typing was interrupted after %d of %d bytes; inspect before retrying", confirmed, len(text))
 		}
 		confirmed = end
