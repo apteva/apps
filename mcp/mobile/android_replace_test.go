@@ -178,6 +178,11 @@ func TestAndroidHintReplacementGuards(t *testing.T) {
 		name, attrs, value string
 	}{
 		{"displayed", `text="Search" hint="Search" showing-hint-text="true"`, ""},
+		{"empty text", `text="" hint="Search" showing-hint-text="true"`, ""},
+		{"stale flag", `text="A real draft…" hint="Share your thoughts…" showing-hint-text="true"`, "A real draft…"},
+		{"trailing space", `text="sample words " hint="Search" showing-hint-text="true"`, "sample words "},
+		{"flag without hint", `text="abc" showing-hint-text="true"`, "abc"},
+		{"empty hint", `text="abc" hint="" showing-hint-text="true"`, "abc"},
 		{"legacy dump", `text="Search" hint="Search"`, ""},
 		{"literal hint", `text="Search" hint="Search" showing-hint-text="false"`, "Search"},
 		{"other text", `text="abc" hint="Search"`, "abc"},
@@ -186,7 +191,7 @@ func TestAndroidHintReplacementGuards(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			source := `<hierarchy><node package="com.example" resource-id="bio" class="android.widget.EditText" enabled="true" focused="true" ` + tc.attrs + `/></hierarchy>`
 			for _, after := range []bool{false, true} {
-				for _, expected := range []string{"", "Search", "abc"} {
+				for _, expected := range []string{"", "Search", "abc", "sample words", tc.value} {
 					_, err := matchFocusedField(source, "com.example", "bio", expected, "android.widget.EditText", "", after)
 					if (err == nil) != (expected == tc.value) {
 						t.Fatalf("after=%t expected=%q actual=%q err=%v", after, expected, tc.value, err)

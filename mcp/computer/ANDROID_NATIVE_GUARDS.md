@@ -21,7 +21,9 @@ the actionable target's own enabled state is checked.
 
 With Mobile 0.13.2+, displayed Android hints still match screen markers and
 targets. Reads, value guards, typing and clear verification treat the field as
-empty. When Android explicitly reports that the hint is hidden, matching
+empty. If Android keeps reporting a visible hint after input, nonempty text
+remains a real value whenever the hint is missing or differs from the text.
+When Android explicitly reports that the hint is hidden, matching
 user-entered text remains a real value.
 
 ADB text replacement checks the focused package/resource/current value before

@@ -125,11 +125,11 @@ func resizedFrom(was, now box, window *box) bool {
 	return now.t < was.b && was.t < now.b
 }
 
-// Prefer Android's explicit flag so user-entered text identical to a hint
-// is preserved. Some uiautomator dumps only expose the hint string.
+// A stale hint flag must never hide other text. Older dumps omit the flag,
+// while an explicit false protects a literal value identical to the hint.
 func androidFieldValue(attrs map[string]string) string {
 	showing, known := attrs["showing-hint-text"]
-	if showing == "true" || (!known && attrs["hint"] != "" && attrs["hint"] == attrs["text"]) {
+	if hint := attrs["hint"]; hint != "" && attrs["text"] == hint && (showing == "true" || !known) {
 		return ""
 	}
 	return attrs["text"]

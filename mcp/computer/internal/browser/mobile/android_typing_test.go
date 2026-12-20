@@ -53,7 +53,9 @@ func runAndroidTyping(t *testing.T, text, mode string) ([]string, error) {
 			value = strings.ReplaceAll(value, "\n", "&#10;")
 			attrs := `text="` + value + `" multi-line="true"`
 			if value == "" {
-				attrs = `text="Share your thoughts…" showing-hint-text="true" multi-line="true"`
+				attrs = `text="Share your thoughts…" hint="Share your thoughts…" showing-hint-text="true" multi-line="true"`
+			} else if mode == "stale hint" {
+				attrs += ` hint="Share your thoughts…" showing-hint-text="true"`
 			}
 			source := strings.Replace(androidFixture("me"), `text="Old bio"`, attrs, 1)
 			if mode == "single line" || (mode == "lost multiline" && len(pieces) == 1) {
@@ -199,4 +201,16 @@ func TestAndroidTypingReadbackDeadline(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestAndroidTypingWithStaleHintFlag(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first := strings.Repeat("a", 216) + "sample words "
+		last := strings.Repeat("b", 177)
+		start := time.Now()
+		pieces, err := runAndroidTyping(t, first+last, "stale hint")
+		if err != nil || len(pieces) != 2 || pieces[0] != first || pieces[1] != last || time.Since(start) != 0 {
+			t.Fatalf("406-byte draft: err=%v writes=%d elapsed=%v", err, len(pieces), time.Since(start))
+		}
+	})
 }
