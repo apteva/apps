@@ -126,6 +126,7 @@ func runWorker(configPath string) error {
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 	}
+	defer app.iosInputs.stop("")
 	return server.ListenAndServe()
 }
 
@@ -603,6 +604,7 @@ func (w *workerServer) shutdown(id string) error {
 	}
 	w.app.stopStream(id)
 	if device.Platform == "ios" {
+		w.app.iosInputs.stop(id)
 		if err := shutdownIOSSim(id); err != nil {
 			return err
 		}

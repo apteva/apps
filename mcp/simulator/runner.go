@@ -190,6 +190,7 @@ func (a *App) shutdownSim(ctx *sdk.AppCtx, sim *Sim) error {
 				_ = shutdownAndroidSim(sim.Serial)
 			}
 		case "ios":
+			a.iosInputs.stop(sim.NativeID())
 			_ = shutdownIOSSim(sim.NativeID())
 		}
 	}
