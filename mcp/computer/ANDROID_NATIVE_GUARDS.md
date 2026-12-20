@@ -29,17 +29,22 @@ user-entered text remains a real value.
 ADB text replacement checks the focused package/resource/current value before
 clearing, then verifies the resulting text. `native_type` accepts printable
 ASCII except percent, up to 3000 bytes including LF line breaks. It starts
-only in an empty editable field. Each text piece is at most 256 bytes, split
+only in an empty editable field. Each text piece is at most 40 bytes, split
 at a space when possible. Each LF sends Enter only in a field that Android
 reports as multiline through Mobile 0.14.0+. After each piece or Enter,
-Computer checks focus, field identity and the entire typed prefix. A space
-reported in place of an LF is accepted for multiline editable fields.
-If the field still shows only a prefix, Computer checks it again every 300 ms
-for up to five seconds plus one second per 100 bytes in the piece. This time
-limit also covers the screen read. A changed field, lost focus, failed guard
-or unexpected text stops typing immediately.
-An interruption reports the last confirmed byte count. Inspect the field
-before retrying. Computer never replays input automatically.
+Computer waits one second and checks focus, field identity and the entire
+typed prefix. A space reported in place of an LF is accepted for multiline
+editable fields.
+If the field shows a matching prefix, Computer checks it again every 300 ms.
+Once part of the current piece has appeared and the prefix has stopped growing
+for 1.5 seconds, Computer can send just the missing suffix up to twice per
+piece. It never repeats Enter or a whole piece. A changed field, lost focus,
+failed guard, shorter prefix, unexpected text or transport error stops typing.
+The interruption count covers fully verified pieces. Inspect before retrying.
+
+Allow time for pacing and a screen read per piece. The Computer request limit
+for Android drafts over 256 bytes or with line breaks is ten minutes. Earlier
+caller deadlines still apply.
 
 `native_replace` accepts up to 4096
 bytes of any text without line breaks or control characters (tab allowed);

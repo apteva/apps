@@ -141,8 +141,11 @@ read before are returned). Text-entry and password fields are never read.
 
 On Android, `native_type` types up to 3000 bytes of printable ASCII (no
 percent) into an empty editable field. LF line breaks require a multiline
-field and Mobile 0.14.0+. Computer verifies the draft after each piece and
-each Enter. Inspect the field before retrying an interrupted action.
+field and Mobile 0.14.0+. Computer splits text into pieces of up to 40 bytes.
+Allow a second plus a screen read for each piece and each Enter.
+Computer verifies the draft after each write. If a partial piece
+stops growing for 1.5 seconds, it can send only the missing
+suffix up to twice. Inspect the field before retrying an interrupted action.
 `native_replace` sets any text up to 4096 bytes without line breaks or control
 characters (tab allowed); Unicode or text over 256 bytes needs Mobile 0.11.0+.
 After typing, Computer confirms the focused field is the one it typed into and

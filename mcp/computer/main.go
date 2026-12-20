@@ -67,8 +67,12 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: computer
 display_name: Computer
-version: 0.22.2
+version: 0.22.3
 description: |
+  v0.22.3 paces Android native_type in pieces of up to 40 bytes. When a
+  verified partial piece stops growing for 1.5 seconds, Computer can send
+  the missing suffix up to twice. It never repeats Enter or a whole piece.
+
   v0.22.2 preserves real Android field text when an editor still reports
   a visible placeholder after typing. A matching displayed hint still
   counts as empty. Use Mobile 0.14.1+ for the same check during replacement
@@ -387,7 +391,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.22.2
+    ref: computer/v0.22.3
     entry: mcp/computer
   port: 8080
   health_check: /health
@@ -2923,7 +2927,15 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 			"Open a new browser_session using context_id or context_name, then retry from a fresh screenshot.",
 			nil)
 	}
-	requestCtx, cancelRequest := context.WithTimeout(callCtx, 2*time.Minute)
+	timeout := 2 * time.Minute
+	// A 3000-byte Android draft needs at least 75 paced writes plus screen reads.
+	// Keep any earlier caller deadline, including the actor run limit.
+	if action == "native_type" && sess.backend == "mobile" {
+		if text := stringArg(args, "text"); len(text) > 256 || strings.Contains(text, "\n") {
+			timeout = 10 * time.Minute
+		}
+	}
+	requestCtx, cancelRequest := context.WithTimeout(callCtx, timeout)
 	defer cancelRequest()
 	if err := a.lockActiveSessionCaller(requestCtx, id, sess); err != nil {
 		return nil, err
