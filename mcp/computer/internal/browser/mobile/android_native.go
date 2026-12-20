@@ -537,8 +537,10 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 			return matchAndroidInList(nodes, required, target, opts.Container, tap, values, checked)
 		}
 		field, err := matchAndroidChecked(nodes, required, target, action == "native_tap_badged", tap, values, checked)
-		if err == nil && action == "native_type" && field.focused && !sameFocusedField(nodes, field, field.value) {
-			return androidNode{}, errors.New("native typing requires one focused editable field")
+		if err == nil && action == "native_type" && field.focused {
+			if _, ok := focusedAndroidField(nodes, field); !ok {
+				return androidNode{}, errors.New("native typing requires one focused editable field")
+			}
 		}
 		return field, err
 	}
@@ -637,25 +639,27 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 		}
 		markers = append(markers, marker)
 	}
-	verify := func(expected string) error {
+	unconfirmed := errors.New("native field value was not confirmed after input")
+	readField := func() (androidNode, error) {
 		source, err := c.nativeSource()
 		if err != nil {
-			return errors.New("native field value was not confirmed after input")
+			return androidNode{}, unconfirmed
 		}
 		nodes, err := androidTree(source, app, c.display.Width, c.display.Height)
 		if err != nil {
-			return errors.New("native field value was not confirmed after input")
+			return androidNode{}, unconfirmed
 		}
 		if _, err := matchAndroidChecked(nodes, markers, "", false, false, rest, opts.Checked); err != nil {
-			return fmt.Errorf("native screen changed after input; inspect before retrying: %w", err)
+			return androidNode{}, fmt.Errorf("native screen changed after input; inspect before retrying: %w", err)
 		}
-		if !sameFocusedField(nodes, focused, expected) {
-			return errors.New("native field value was not confirmed after input")
+		field, ok := focusedAndroidField(nodes, focused)
+		if !ok {
+			return androidNode{}, unconfirmed
 		}
-		return nil
+		return field, nil
 	}
 	if action == "native_type" {
-		return "", c.typeAndroidText(text, verify)
+		return "", c.typeAndroidText(text, readField)
 	}
 	args := map[string]any{
 		"session_id": c.lease.ID, "action": "text", "text": text, "replace": true,
@@ -666,7 +670,14 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 	if err = c.invoke(c.ctx(), "mobile_action", args, &out); err != nil {
 		return "", err
 	}
-	return "", verify(text)
+	field, err := readField()
+	if err != nil {
+		return "", err
+	}
+	if !field.matchesValue(text) {
+		return "", unconfirmed
+	}
+	return "", nil
 }
 
 // maxReplaceBytes matches Mobile's replacement limit.
@@ -724,23 +735,23 @@ func androidEditableClass(kind string) bool {
 		strings.HasSuffix(kind, "SearchView$SearchAutoComplete")
 }
 
-// sameFocusedField reports whether exactly one focused field holds text and
-// is the field typed into: same class, same resource ID when it has one, and
+// focusedAndroidField returns the sole focused field if it is the one we
+// typed into: same class, same resource ID when it has one, and
 // otherwise the same left and right edges with an overlapping vertical range
 // (the field may wrap the new text and grow up or down).
-func sameFocusedField(nodes []androidNode, was androidNode, text string) bool {
-	match := 0
+func focusedAndroidField(nodes []androidNode, was androidNode) (androidNode, bool) {
+	var field androidNode
 	for _, n := range nodes {
 		if !n.focused {
 			continue
 		}
-		match++
-		if match > 1 || n.password || !n.visible || !n.enabled || n.kind != was.kind || (was.multiline && !n.multiline) || !n.matchesValue(text) || !androidEditableClass(n.kind) {
-			return false
+		if field.focused || n.password || !n.visible || !n.enabled || n.kind != was.kind || (was.multiline && !n.multiline) || !androidEditableClass(n.kind) {
+			return androidNode{}, false
 		}
+		field = n
 		if was.id != "" {
 			if n.id != was.id {
-				return false
+				return androidNode{}, false
 			}
 			continue
 		}
@@ -751,13 +762,13 @@ func sameFocusedField(nodes []androidNode, was androidNode, text string) bool {
 			return v
 		}
 		if n.id != "" || abs(n.x-was.x) > 2 || abs((n.x+n.w)-(was.x+was.w)) > 2 {
-			return false
+			return androidNode{}, false
 		}
 		if !(n.y < was.y+was.h && was.y < n.y+n.h) {
-			return false
+			return androidNode{}, false
 		}
 	}
-	return match == 1
+	return field, field.focused
 }
 
 // androidScrollTo swipes inside one scrollable container until the target is

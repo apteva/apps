@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	sdk "github.com/apteva/app-sdk"
 )
@@ -17,17 +19,40 @@ func runAndroidTyping(t *testing.T, text, mode string) ([]string, error) {
 	var pieces []string
 	var typed string
 	taps, reads := 0, 0
-	c.call = func(_ context.Context, tool string, args map[string]any, out any) error {
+	var sent time.Time
+	var confirmed string
+	c.call = func(ctx context.Context, tool string, args map[string]any, out any) error {
 		switch tool {
 		case "mobile_observe":
 			reads++
 			value := typed
-			if mode == "flattened" {
+			if len(pieces) > 0 {
+				switch mode {
+				case "delayed":
+					elapsed := time.Since(sent)
+					if elapsed < 2*time.Second {
+						piece := pieces[len(pieces)-1]
+						visible := min(len(piece)-1, int(elapsed/(20*time.Millisecond)))
+						value = typed[:len(typed)-len(piece)+visible]
+					}
+				case "stalled":
+					value = typed[:len(typed)-1]
+				case "extra text":
+					value += "x"
+				case "blocked":
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			}
+			if value == typed {
+				confirmed = typed
+			}
+			if mode == "flattened" || mode == "delayed" {
 				value = strings.ReplaceAll(value, "\n", " ")
 			}
 			value = strings.ReplaceAll(value, "\n", "&#10;")
 			attrs := `text="` + value + `" multi-line="true"`
-			if typed == "" {
+			if value == "" {
 				attrs = `text="Share your thoughts…" showing-hint-text="true" multi-line="true"`
 			}
 			source := strings.Replace(androidFixture("me"), `text="Old bio"`, attrs, 1)
@@ -68,9 +93,10 @@ func runAndroidTyping(t *testing.T, text, mode string) ([]string, error) {
 			default:
 				t.Fatalf("unexpected action: %v", args)
 			}
-			if reads != len(pieces)+1 || taps != 1 {
+			if confirmed != typed || taps != 1 || reads < len(pieces)+1 {
 				t.Fatal("missing verification between writes or repeated tap")
 			}
+			sent = time.Now()
 			typed += pieces[len(pieces)-1]
 			if mode == "write error" && len(pieces) == 2 {
 				return errors.New("response lost")
@@ -81,7 +107,7 @@ func runAndroidTyping(t *testing.T, text, mode string) ([]string, error) {
 		return nil
 	}
 	_, err := c.NativeGuarded("native_type", "com.example", []string{"header", "Share your thoughts…"}, "bio", text, map[string]string{"header": "me", "bio": ""}, 0)
-	if err == nil && (reads != len(pieces)+2 || typed != text) {
+	if err == nil && (confirmed != text || typed != text) {
 		t.Fatalf("incomplete verification: reads=%d pieces=%d", reads, len(pieces))
 	}
 	if len(pieces) == 0 && taps != 0 {
@@ -110,14 +136,6 @@ func TestAndroidLongTyping(t *testing.T) {
 }
 
 func TestAndroidTypingStopsWithoutReplay(t *testing.T) {
-	for _, mode := range []string{"lost focus", "changed field", "wrong prefix", "lost guard", "read error", "write error"} {
-		t.Run(mode, func(t *testing.T) {
-			pieces, err := runAndroidTyping(t, strings.Repeat("a", 600), mode)
-			if err == nil || err.Error() != "native typing was interrupted after 256 of 600 bytes; inspect before retrying" || len(pieces) != 2 {
-				t.Fatalf("err=%v writes=%d", err, len(pieces))
-			}
-		})
-	}
 	for _, mode := range []string{"single line", "lost multiline"} {
 		pieces, err := runAndroidTyping(t, "one\ntwo", mode)
 		if err == nil || strings.Contains(strings.Join(pieces, ""), "\n") {
@@ -143,5 +161,42 @@ func TestAndroidMultilineValueGuards(t *testing.T) {
 	field.kind = "android.widget.TextView"
 	if field.matchesValue("one\n\ntwo") {
 		t.Fatal("account guard was relaxed")
+	}
+}
+
+func TestAndroidTypingWaitsForPrefix(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		first := strings.Repeat("a", 228) + " "
+		last := strings.Repeat("b", 176)
+		start := time.Now()
+		pieces, err := runAndroidTyping(t, first+"\n"+last, "delayed")
+		if err != nil || len(pieces) != 3 || pieces[0] != first || pieces[1] != "\n" || pieces[2] != last {
+			t.Fatalf("delayed 406-byte draft: %v, writes=%d", err, len(pieces))
+		}
+		// Seven 300ms waits for each of the three writes, including Enter.
+		if elapsed := time.Since(start); elapsed != 6300*time.Millisecond {
+			t.Fatalf("unexpected polling time %v", elapsed)
+		}
+	})
+}
+
+func TestAndroidTypingReadbackDeadline(t *testing.T) {
+	for _, mode := range []string{"stalled", "blocked", "extra text", "wrong prefix", "lost focus", "changed field", "lost guard", "read error", "write error"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				pieces, err := runAndroidTyping(t, strings.Repeat("a", 600), mode)
+				want, writes, elapsed := "native typing was interrupted after 256 of 600 bytes; inspect before retrying", 2, time.Duration(0)
+				if mode == "stalled" || mode == "blocked" {
+					want, writes, elapsed = "native typing was interrupted after 0 of 600 bytes; inspect before retrying", 1, 7560*time.Millisecond
+				}
+				if mode == "extra text" {
+					want, writes = "native typing was interrupted after 0 of 600 bytes; inspect before retrying", 1
+				}
+				if err == nil || err.Error() != want || len(pieces) != writes || time.Since(start) != elapsed {
+					t.Fatalf("err=%v writes=%d elapsed=%v", err, len(pieces), time.Since(start))
+				}
+			})
+		})
 	}
 }
