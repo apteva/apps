@@ -640,6 +640,7 @@ func (r *capsuleRunner) loadJobs() error {
 		}
 		job.ArtifactPath = filepath.Join(r.jobDir(entry.Name()), runnerArtifactFilename)
 		job.LogPath = filepath.Join(r.jobDir(entry.Name()), runnerLogFilename)
+		recoverAppleRunnerReceipt(&job)
 		if job.Response.Status == "queued" || job.Response.Status == "running" {
 			job.Response.Status = "failed"
 			job.Response.Error = "runner restarted while build was active"
@@ -775,7 +776,7 @@ func runnerAppleUpload(ctx context.Context, input runnerJobRequest, dist string,
 		return "", err
 	}
 	if delivery == "" {
-		return "", errors.New("Apple returned no delivery ID; check App Store Connect before retrying")
+		return "", errors.New(missingAppleReceipt)
 	}
 	return delivery, nil
 }

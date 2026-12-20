@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-var signingProfileID = regexp.MustCompile("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+var appleUUID = regexp.MustCompile("(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 func validateSigningProfile(decoded, certificate []byte, cfg *mobileTargetConfig) (string, error) {
 	var p struct {
@@ -20,7 +20,7 @@ func validateSigningProfile(decoded, certificate []byte, cfg *mobileTargetConfig
 		Certificates [][]byte       `plist:"DeveloperCertificates"`
 		Entitlements map[string]any `plist:"Entitlements"`
 	}
-	if _, err := plist.Unmarshal(decoded, &p); err != nil || !signingProfileID.MatchString(p.UUID) {
+	if _, err := plist.Unmarshal(decoded, &p); err != nil || !appleUUID.MatchString(p.UUID) {
 		return "", errors.New("invalid Apple provisioning profile UUID")
 	}
 	matched := false

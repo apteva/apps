@@ -1990,7 +1990,7 @@ func appleDeliveryID(out []byte) string {
 		}
 		var raw json.RawMessage
 		if json.NewDecoder(bytes.NewReader(current)).Decode(&raw) == nil {
-			if id := findJSONKeyString(raw, "delivery-id", "deliveryId", "deliveryUUID", "delivery-id-string"); id != "" && id != "<nil>" {
+			if id := findJSONKeyString(raw, "delivery-uuid", "delivery-id", "deliveryId", "deliveryUUID", "delivery-id-string"); id != "" && id != "<nil>" {
 				return id
 			}
 		}
