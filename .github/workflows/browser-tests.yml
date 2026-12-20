@@ -28,11 +28,20 @@ jobs:
       - if: matrix.app == 'computer'
         name: Enable Chromium's namespace sandbox
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: go test -race ./... -count=1
-      - run: go vet ./...
       - if: matrix.app == 'computer'
         uses: browser-actions/setup-chrome@v1
         id: chrome
+      - if: matrix.app == 'computer'
+        name: Use the configured browser for direct chromedp tests
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: |
+          # chromedp looks up chromium before google-chrome on Linux.
+          mkdir -p "$RUNNER_TEMP/browser-bin"
+          ln -s "$CHROME_BIN" "$RUNNER_TEMP/browser-bin/chromium"
+          echo "$RUNNER_TEMP/browser-bin" >> "$GITHUB_PATH"
+      - run: go test -race ./... -count=1
+      - run: go vet ./...
       - if: matrix.app == 'computer'
         run: RUN_BROWSER_TESTS=1 CHROME_BIN='${{ steps.chrome.outputs.chrome-path }}' go test -race -count=1 ./internal/browser/testbrowser
       - if: matrix.app == 'computer'
