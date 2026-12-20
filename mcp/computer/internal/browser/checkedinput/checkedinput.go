@@ -10,6 +10,7 @@ import (
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 
+	"github.com/apteva/apps/mcp/computer/internal/browser/api"
 	"github.com/apteva/apps/mcp/computer/internal/browser/domselector"
 )
 
@@ -118,8 +119,11 @@ func Set(ctx context.Context, target Target, req Request) (Result, error) {
       if (!saved || !saved.element || !saved.element.isConnected) return {__stale:true};
       el = saved.element;
     }
-    if (target.Selector) el = document.querySelector(target.Selector);
-    if (!el && target.HasPoint) el = document.elementFromPoint(target.X, target.Y);
+    if (target.Selector) {
+      try { el = document.querySelector(target.Selector); }
+      catch (_) { return null; }
+    }
+    if (!target.Selector && !el && target.HasPoint) el = document.elementFromPoint(target.X, target.Y);
     if (!el) return null;
     if (el.matches && el.matches('input[type="checkbox"],input[type="radio"],[role="checkbox"],[role="switch"],[aria-checked]')) return el;
     if (el.closest) return el.closest('input[type="checkbox"],input[type="radio"],[role="checkbox"],[role="switch"],[aria-checked]') || el;
@@ -133,25 +137,25 @@ func Set(ctx context.Context, target Target, req Request) (Result, error) {
     return null;
   }
   var el = resolveTarget();
-  if (!el) return {error:'set_checked: target not found'};
-  if (el.__stale) return {error:'set_checked: stale_target: target no longer identifies the same live DOM element'};
+  if (!el) return {before_input:true,error:'set_checked: target not found'};
+  if (el.__stale) return {before_input:true,error:'set_checked: stale_target: target no longer identifies the same live DOM element'};
   if (!visible(el)) {
     var visibleControl = el.querySelector && el.querySelector('input[type="checkbox"],input[type="radio"],[role="checkbox"],[role="switch"],[aria-checked]');
     if (visibleControl) el = visibleControl;
   }
   var previous = checkedState(el);
-  if (previous === null) return {error:'set_checked: target is not a checkbox, radio, switch, or aria-checked control'};
+  if (previous === null) return {before_input:true,error:'set_checked: target is not a checkbox, radio, switch, or aria-checked control'};
   var actualLabel = labelFor(el), actualRole = norm(el.getAttribute && (el.getAttribute('role') || el.getAttribute('type'))).toLowerCase();
-  if (target.ExpectedName && norm(target.ExpectedName).toLowerCase() !== actualLabel.toLowerCase()) return {error:'set_checked: target name changed from "' + norm(target.ExpectedName) + '" to "' + actualLabel + '"'};
-  if (target.ExpectedRole && norm(target.ExpectedRole).toLowerCase() !== actualRole) return {error:'set_checked: target role changed from "' + norm(target.ExpectedRole) + '" to "' + actualRole + '"'};
-  if (targetLoading(el)) return {error:'set_checked: target is loading'};
-  if (el.disabled || (el.matches && el.matches(':disabled')) || el.getAttribute('aria-disabled') === 'true' || (el.closest && el.closest('[inert]'))) return {error:'set_checked: target is disabled'};
+  if (target.ExpectedName && norm(target.ExpectedName).toLowerCase() !== actualLabel.toLowerCase()) return {before_input:true,error:'set_checked: target name changed from "' + norm(target.ExpectedName) + '" to "' + actualLabel + '"'};
+  if (target.ExpectedRole && norm(target.ExpectedRole).toLowerCase() !== actualRole) return {before_input:true,error:'set_checked: target role changed from "' + norm(target.ExpectedRole) + '" to "' + actualRole + '"'};
+  if (targetLoading(el)) return {before_input:true,error:'set_checked: target is loading'};
+  if (el.disabled || (el.matches && el.matches(':disabled')) || el.getAttribute('aria-disabled') === 'true' || (el.closest && el.closest('[inert]'))) return {before_input:true,error:'set_checked: target is disabled'};
   var changed = false;
   var actionDispatched = false;
   if (previous !== req.Checked) {
     // Native activation is also required for framework-controlled inputs:
     // assigning checked and dispatching change can leave the app state stale.
-    if (el.matches && el.matches('input[type="radio"]') && !req.Checked) return {error:'set_checked: select another radio option to clear this selection'};
+    if (el.matches && el.matches('input[type="radio"]') && !req.Checked) return {before_input:true,error:'set_checked: select another radio option to clear this selection'};
     eventClick(el);
     await new Promise(function(r) { setTimeout(r, 120); });
     changed = true;
@@ -178,13 +182,17 @@ func Set(ctx context.Context, target Target, req Request) (Result, error) {
 
 	var out struct {
 		Result
-		OK    bool   `json:"ok"`
-		Error string `json:"error,omitempty"`
+		OK          bool   `json:"ok"`
+		Error       string `json:"error,omitempty"`
+		BeforeInput bool   `json:"before_input"`
 	}
 	if err := cdputil.Run(ctx, chromedp.Evaluate(js, &out, func(p *runtime.EvaluateParams) *runtime.EvaluateParams {
 		return p.WithAwaitPromise(true)
 	})); err != nil {
 		return Result{}, err
+	}
+	if out.BeforeInput {
+		return out.Result, api.BeforeInput(errors.New(out.Error))
 	}
 	if out.Error != "" {
 		return out.Result, errors.New(out.Error)

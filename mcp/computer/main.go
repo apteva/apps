@@ -67,8 +67,14 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: computer
 display_name: Computer
-version: 0.22.3
+version: 0.23.0
 description: |
+  v0.23.0 distinguishes rejected browser inputs from uncertain outcomes.
+  Declare recovery_selector and recovery_text before input and use
+  verify_input to check a new visible result without replaying the action.
+  Local Chrome retries transient startup failures. Native dropdowns verify
+  the selected values on a unique matching replacement after a re-render.
+
   v0.22.3 paces Android native_type in pieces of up to 40 bytes. When a
   verified partial piece stops growing for 1.5 seconds, Computer can send
   the missing suffix up to twice. It never repeats Enter or a whole piece.
@@ -391,7 +397,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.22.3
+    ref: computer/v0.23.0
     entry: mcp/computer
   port: 8080
   health_check: /health
@@ -449,6 +455,7 @@ type session struct {
 	diagnostics          bool // page diagnostics recording was requested at open
 	navigationBlocked    bool
 	inputUncertain       bool
+	pendingReceipt       *inputReceipt
 	projectID            string
 	actionMu             sessionLock
 	preparedUpload       *preparedUpload
@@ -870,7 +877,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"For action=scroll, inspect returned scroll_regions BEFORE execution. If more than one region can move in the requested direction, target_id is REQUIRED: copy the intended returned ID, never guess scroll_document. Pass target_id for the intended region and optionally expected_name/expected_role. Scroll reports the region that actually moved, before/after offsets, moved, wrong_target, at_start/at_end, and newly revealed controls. amount is CSS pixels; use 200-500 for a small viewport move and omit amount for the 300px default. " +
 				"For explicitly read-only navigation, set read_only=true to allow one bounded Browserbase fresh-page retry on transient network failure. Never use it to replay or recover an uncertain write. Navigation failures return structured diagnostics and block subsequent writes until a successful read-only navigation or an explicit context reopen after inspection. " +
 				"Use action=navigate with url for direct navigation, action=back for browser history, and action=reload to refresh the current page. Do not emulate these with Control+L, Alt+ArrowLeft, or F5. " +
-				"Use action=batch for a consequential click followed by wait_for so the declared external outcome is verified without risking a duplicate retry. Consequential clicks always return a lightweight SoM delta and action_dispatched/outcome_verified fields; outcome_verified remains false until an explicit wait condition proves the result. For action=screenshot OMIT observation; use annotate and include_som. Use compact=true for iterative observations, and observation=som_delta only for NON-screenshot post-action refreshes; batch keeps observation=screenshot as its compatibility default. Semantic labels and target ids become stale after page-changing actions and must be refreshed before reuse. Actions: screenshot, batch, navigate, back, reload, click, double_click, type, key, scroll, wait, wait_for, wait_for_stable, upload_file, select_option, set_checked, set_text, set_temporal, read_element, video_frames. " +
+				"Use action=batch for a consequential click followed by wait_for so the declared external outcome is verified without risking a duplicate retry. Consequential clicks always return a lightweight SoM delta and action_dispatched/outcome_verified fields; outcome_verified remains false until an explicit wait condition proves the result. For action=screenshot OMIT observation; use annotate and include_som. Use compact=true for iterative observations, and observation=som_delta only for NON-screenshot post-action refreshes; batch keeps observation=screenshot as its compatibility default. Semantic labels and target ids become stale after page-changing actions and must be refreshed before reuse. Actions: screenshot, batch, navigate, back, reload, click, double_click, type, key, scroll, wait, wait_for, wait_for_stable, upload_file, select_option, set_checked, set_text, set_temporal, read_element, verify_input, video_frames. For uncertain writes, call verify_input with the returned recovery_id only when a success marker was declared before input. Never replay an uncertain write. " +
 				"Use action=read_element with selector to read an element's text, value, and visibility without changing the page (all=true returns up to 20 matches); sensitive inputs such as password fields never return a value. Page errors are read with browser_diagnostics on sessions opened with diagnostics=true. " +
 				"To see what a video on the page shows, use action=video_frames with at_seconds (exact times) or every_seconds: it copies frames from the page's <video> at those times and returns them as images, even when a popup covers the player. Describe the frames right away; they are not kept in history. If it reports ambiguous_video, pass video_index from the listed candidates. " +
 				"Scroll regions include bounded content_hints naming controls in each panel, including below the viewport; use those hints to choose which panel to scroll. Snapshots include checked (true/false), indeterminate for mixed checkboxes, and current_value for ordinary form fields including time inputs. Use these values to verify configuration without repeating input; password values are omitted. " +
@@ -890,7 +897,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"max_items":        map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "native_read_list: row limit (default 20)."},
 				"session_id":       map[string]any{"type": "string"},
 				"read_only":        map[string]any{"type": "boolean", "description": "Only for navigate: explicitly asserts this is a read-only GET. Browserbase may retry a transient network failure once in a fresh page in the same saved context. Never use for an uncertain Save, upload, submission or write; inspect instead."},
-				"action":           map[string]any{"type": "string", "enum": []string{"native_assert", "native_wait", "native_tap", "native_tap_badged", "native_tap_if_present", "native_type", "native_type_secure", "native_replace", "native_clear", "native_read", "native_read_list", "native_select", "native_scroll_to", "swipe", "home", "launch_app", "stop_app", "screenshot", "batch", "navigate", "back", "reload", "click", "double_click", "type", "key", "scroll", "wait", "wait_for", "wait_for_stable", "prepare_upload", "upload_file", "select_option", "set_checked", "set_text", "set_temporal", "read_element", "video_frames"}},
+				"action":           map[string]any{"type": "string", "enum": []string{"native_assert", "native_wait", "native_tap", "native_tap_badged", "native_tap_if_present", "native_type", "native_type_secure", "native_replace", "native_clear", "native_read", "native_read_list", "native_select", "native_scroll_to", "swipe", "home", "launch_app", "stop_app", "screenshot", "batch", "navigate", "back", "reload", "click", "double_click", "type", "key", "scroll", "wait", "wait_for", "wait_for_stable", "prepare_upload", "upload_file", "select_option", "set_checked", "set_text", "set_temporal", "read_element", "verify_input", "video_frames"}},
 				"steps": map[string]any{
 					"type": "array", "minItems": 1, "maxItems": 20,
 					"description": "For action=batch. Ordered click/double_click/scroll/wait/wait_for/wait_for_stable steps. A timed-out wait stops later steps but returns completed steps and the requested final observation. Batch defaults observation=screenshot for compatibility; use som_delta for a compact semantic refresh.",
@@ -902,6 +909,9 @@ func (a *App) MCPTools() []sdk.Tool {
 				"label":               map[string]any{"type": "integer", "minimum": 1, "description": "Positive Set-of-Mark target number shown as a colored badge in the latest screenshot. Prefer this over coordinate for click/double_click. Do not pass 0."},
 				"target_id":           map[string]any{"type": "string", "description": "Stable target id from som/som_delta, or semantic region id from scroll_regions. Prefer this over a mutable numeric label when available."},
 				"som_revision":        map[string]any{"type": "integer", "minimum": 1, "description": "Optional revision returned by som_delta. Rejects a label/target_id if a newer screenshot has replaced its target map."},
+				"recovery_selector":   map[string]any{"type": "string", "description": "Optional CSS selector for a unique success marker on the same tab and URL. Declare with recovery_text on the original browser input or individual batch step."},
+				"recovery_text":       map[string]any{"type": "string", "description": "Exact non-sensitive visible text proving this specific input succeeded. It must not already match before input."},
+				"recovery_id":         map[string]any{"type": "string", "description": "For verify_input only. Use the pending ID from recovery.arguments to verify the original result without sending input."},
 				"selector":            map[string]any{"type": "string", "description": "CSS selector for action=click, upload_file, select_option, set_checked, set_text, set_temporal, read_element, or video_frames (must match exactly one <video>). For upload_file it must match exactly one element; prefer a fresh label/target_id. For click this is a compatibility target for deterministic app flows; agents should keep using a fresh screenshot label when available."},
 				"at_seconds":          map[string]any{"type": "array", "items": map[string]any{"type": "number", "minimum": 0}, "minItems": 1, "maxItems": 24, "description": "For video_frames: exact times in seconds to copy frames from. Not with every_seconds."},
 				"every_seconds":       map[string]any{"type": "number", "minimum": 0.04, "description": "For video_frames: copy a frame every N seconds from start_seconds to end_seconds, capped by max_frames."},
@@ -2086,6 +2096,11 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 			return nil, err
 		}
 	}
+	if backend == "local" {
+		startupCtx, cancel := context.WithTimeout(callCtx, 90*time.Second)
+		defer cancel()
+		cfg.LocalStartupContext = startupCtx
+	}
 	comp, err := newBackend(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("backend %q open failed: %w", backend, err)
@@ -2944,6 +2959,15 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 	if bound, ok := sess.comp.(interface{ BindRequest(context.Context) func() }); ok {
 		defer bound.BindRequest(requestCtx)()
 	}
+	if action == "verify_input" {
+		return verifyInput(id, sess, args)
+	}
+	if rawArgPresent(args, "recovery_id") {
+		return nil, errors.New("recovery_id is only valid for verify_input")
+	}
+	if action == "batch" && (rawArgPresent(args, "recovery_selector") || rawArgPresent(args, "recovery_text")) {
+		return nil, errors.New("declare the recovery condition on the individual batch step")
+	}
 	if err := validateBackendAction(sess.comp, args); err != nil {
 		return nil, err
 	}
@@ -3319,6 +3343,13 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 			"Use local, Browserbase, Steel, or Browser Engine for wait_for, or use a bounded wait followed by a fresh observation.", nil)
 	}
 
+	receipt, receiptErr := prepareInputReceipt(sess, args)
+	if receiptErr != nil {
+		return nil, failedInput(id, sess, action, api.BeforeInput(receiptErr), nil, nil, 0)
+	}
+	if action == "navigate" || action == "back" || action == "reload" {
+		sess.pendingReceipt = nil
+	}
 	beforeURL := currentURL(sess.comp)
 	var downloadEvents backends.DownloadEventSource
 	var downloadCursor uint64
@@ -3375,7 +3406,7 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 		if out := a.navigationFailure(ctx, id, sess, action, err); out != nil {
 			return out, nil
 		}
-		if isSessionUnhealthyError(err) {
+		if !api.InputNotDispatched(err) && isSessionUnhealthyError(err) {
 			return nil, a.closeUnhealthySession(ctx, id, sess, action, err)
 		}
 		// A masked/controlled temporal field can reject or rewrite a value while
@@ -3423,6 +3454,12 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 		// into the same generic backend error as a missing native option.
 		if action == "select_option" {
 			if result := selectResultFor(sess.comp); result != nil && result.ErrorCode != "" {
+				if result.ErrorCode == "selection_unverified" {
+					failure := failedInput(id, sess, action, err, receipt, nil, 0)
+					failure.details["error_code"] = result.ErrorCode
+					mergeSelectResultPayload(failure.details, result)
+					return nil, failure
+				}
 				markSemanticSnapshotDirty(sess, action)
 				observationDelta, observeErr := refreshSemanticObservation(sess)
 				a.recordSessionNavigation(ctx, id, sess)
@@ -3447,6 +3484,10 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 					"error_code": result.ErrorCode,
 					"text":       "The requested option is not available in the resolved control. Inspect control_kind, menu_open, current_value, and visible_options before deciding whether to retry.",
 				}
+				if api.InputNotDispatched(err) {
+					out["action_dispatched"] = false
+					out["inspection_required"] = false
+				}
 				mergeSelectResultPayload(out, result)
 				mergeSemanticObservationPayload(out, sess, observationDelta)
 				if observeErr != nil {
@@ -3462,19 +3503,18 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 			emitEvent(ctx, "session.action", out)
 			return out, nil
 		}
-		if navigationMayWrite(action) && !strings.Contains(err.Error(), "click rejected:") {
-			sess.inputUncertain = true
+		if navigationMayWrite(action) {
+			if action != "upload_file" {
+				return nil, failedInput(id, sess, action, err, receipt, nil, 0)
+			}
+			if fileupload.Dispatched(sess.failedUploadPhase) != "false" {
+				sess.inputUncertain = true
+			}
 		}
 		if isActionTimeoutError(err) {
 			return nil, computerUseFailure("action_timeout", id, sess, action,
 				"browser action timed out",
 				"Take a fresh screenshot. If the page is frozen, close this session and reopen from context.",
-				err)
-		}
-		if strings.Contains(err.Error(), "click rejected:") {
-			return nil, computerUseFailure("unsafe_click_rejected", id, sess, action,
-				err.Error(),
-				"Take a fresh screenshot with include_som=true. Wait for loading=false, then click a current label or retry with expected_text exactly matching the intended accessible name.",
 				err)
 		}
 		return nil, computerUseFailure("backend_error", id, sess, action,
@@ -3870,6 +3910,10 @@ func (a *App) toolComputerUseBatchLocked(ctx *sdk.AppCtx, id string, sess *sessi
 				fmt.Sprintf("step %d: Set-of-Mark label %d is stale or absent", index+1, act.Label), "Take a fresh screenshot and rebuild the batch from current labels.", nil)
 		}
 
+		receipt, receiptErr := prepareInputReceipt(sess, step)
+		if receiptErr != nil {
+			return nil, failedInput(id, sess, action, api.BeforeInput(receiptErr), nil, completed, index+1)
+		}
 		var waitResult *backends.WaitResult
 		if action == "wait_for" || action == "wait_for_stable" {
 			observed, waitErr := executeSemanticWait(sess, act)
@@ -3890,14 +3934,10 @@ func (a *App) toolComputerUseBatchLocked(ctx *sdk.AppCtx, id string, sess *sessi
 				emitEvent(ctx, "session.action", out)
 				return out, nil
 			}
-			if navigationMayWrite(action) && !strings.Contains(err.Error(), "click rejected:") {
-				sess.inputUncertain = true
+			if navigationMayWrite(action) {
+				return nil, failedInput(id, sess, action, err, receipt, completed, index+1)
 			}
-			code := "batch_step_failed"
-			if strings.Contains(err.Error(), "click rejected:") {
-				code = "unsafe_click_rejected"
-			}
-			return nil, computerUseFailure(code, id, sess, "batch",
+			return nil, computerUseFailure("batch_step_failed", id, sess, "batch",
 				fmt.Sprintf("step %d (%s) failed after %d completed steps: %v", index+1, action, len(completed), err),
 				"No later steps were executed. Take a fresh screenshot and inspect the live target state before retrying.", err)
 		}
@@ -6335,7 +6375,7 @@ func computerUseFailure(code, id string, sess *session, action, message, recover
 		uploadParts = []string{"upload_phase=" + sess.failedUploadPhase, "site_upload_dispatched=" + dispatched}
 		switch dispatched {
 		case "false":
-			recover = "The file never reached the site. " + recover
+			recover = "The file never reached the site. Inspect the upload control before retrying."
 		case "unknown", "true":
 			recover = "The file may already have reached the site (site_upload_dispatched=" + dispatched + "). Do not upload again blindly: " + recover + " Then check the site for an existing draft or uploaded file, and retry upload_file only if there is none."
 		}

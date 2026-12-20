@@ -4,6 +4,7 @@
 package computer
 
 import (
+	"context"
 	"fmt"
 
 	api "github.com/apteva/apps/mcp/computer/internal/browser/api"
@@ -20,8 +21,9 @@ import (
 // agent-runtime decisions, made via browser_session.open's context_id /
 // session_id parameters at tool-call time, not at instance boot.
 type Config struct {
-	Target     api.SessionTarget `json:"target,omitempty"`
-	MobileCall mobile.Caller     `json:"-"`
+	LocalStartupContext context.Context   `json:"-"`
+	Target              api.SessionTarget `json:"target,omitempty"`
+	MobileCall          mobile.Caller     `json:"-"`
 	// MobileQueue lines up opens waiting for the same busy phone.
 	MobileQueue mobile.Queue `json:"-"`
 	Type        string       `json:"type"`                 // "browserbase", "steel", "browser-engine", "service", "local", "mobile"
@@ -151,7 +153,11 @@ func New(cfg Config) (Computer, error) {
 	case "service":
 		return service.New(cfg.URL, display)
 	case "local":
-		return local.NewWithOptions(display, local.Options{ProxyURL: cfg.ProxyURL})
+		request := cfg.LocalStartupContext
+		if request == nil {
+			request = context.Background()
+		}
+		return local.NewWithOptionsContext(request, display, local.Options{ProxyURL: cfg.ProxyURL})
 	default:
 		return nil, fmt.Errorf("unknown computer type: %s", cfg.Type)
 	}

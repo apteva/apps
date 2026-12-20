@@ -60,7 +60,11 @@ func navigationActionGuard(id string, sess *session, args map[string]any) map[st
 	if invalid {
 		code, reason = "invalid_navigation", "read_only must be a boolean and is supported only by action=navigate."
 	}
-	return map[string]any{"navigation_failure": true, "success": false, "failed": true, "error_code": code, "error": reason, "session_id": id, "action": action, "action_completed": false, "action_dispatched": false, "retryable": false, "coverage_incomplete": true, "inspection_required": true}
+	out := map[string]any{"navigation_failure": true, "success": false, "failed": true, "error_code": code, "error": reason, "session_id": id, "action": action, "action_completed": false, "action_dispatched": false, "retryable": false, "coverage_incomplete": true, "inspection_required": true}
+	if !invalid && sess.inputUncertain && sess.pendingReceipt != nil {
+		out["recovery"] = map[string]any{"arguments": sess.pendingReceipt.arguments(id), "next_step": "Verify the original success marker without repeating the input."}
+	}
+	return out
 }
 
 func (a *App) navigationFailure(ctx *sdk.AppCtx, id string, sess *session, action string, err error) map[string]any {

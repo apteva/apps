@@ -2,8 +2,14 @@ schema: apteva-app/v1
 
 name: computer
 display_name: Computer
-version: 0.22.3
+version: 0.23.0
 description: |
+  v0.23.0 distinguishes rejected browser inputs from uncertain outcomes.
+  Declare recovery_selector and recovery_text before input and use
+  verify_input to check a new visible result without replaying the action.
+  Local Chrome retries transient startup failures. Native dropdowns verify
+  the selected values on a unique matching replacement after a re-render.
+
   v0.22.3 paces Android native_type in pieces of up to 40 bytes. When a
   verified partial piece stops growing for 1.5 seconds, Computer can send
   the missing suffix up to twice. It never repeats Enter or a whole piece.
@@ -678,7 +684,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.22.3
+    ref: computer/v0.23.0
     entry: mcp/computer
   port: 8080
   health_check: /health

@@ -12,6 +12,7 @@ import (
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 
+	"github.com/apteva/apps/mcp/computer/internal/browser/api"
 	"github.com/apteva/apps/mcp/computer/internal/browser/domselector"
 	"github.com/apteva/apps/mcp/computer/internal/browser/keyinput"
 )
@@ -49,6 +50,7 @@ type SetResult struct {
 type setPreparation struct {
 	OK              bool   `json:"ok"`
 	Error           string `json:"error,omitempty"`
+	BeforeInput     bool   `json:"before_input"`
 	Kind            string `json:"kind"`
 	Selector        string `json:"selector,omitempty"`
 	Label           string `json:"label,omitempty"`
@@ -76,14 +78,14 @@ func Set(ctx context.Context, target Target, req SetRequest) (SetResult, error) 
 		mode = "replace"
 	}
 	if mode != "replace" && mode != "append" {
-		return SetResult{}, errors.New("set_text: mode must be replace or append")
+		return SetResult{}, api.BeforeInput(errors.New("set_text: mode must be replace or append"))
 	}
 	newlineMode := strings.ToLower(strings.TrimSpace(req.NewlineMode))
 	if newlineMode == "" {
 		newlineMode = "preserve"
 	}
 	if newlineMode != "preserve" && newlineMode != "compact" {
-		return SetResult{}, errors.New("set_text: newline_mode must be preserve or compact")
+		return SetResult{}, api.BeforeInput(errors.New("set_text: newline_mode must be preserve or compact"))
 	}
 	req.Mode = mode
 	req.NewlineMode = newlineMode
@@ -153,8 +155,11 @@ func Set(ctx context.Context, target Target, req SetRequest) (SetResult, error) 
       return saved && saved.element && saved.element.isConnected ? saved.element : null;
     }
     var el=null;
-    if (target.Selector) el=document.querySelector(target.Selector);
-    if (!el && target.HasPoint) el=document.elementFromPoint(target.X,target.Y);
+    if (target.Selector) {
+      try { el = document.querySelector(target.Selector); }
+      catch (_) { return null; }
+    }
+    if (!target.Selector && !el && target.HasPoint) el=document.elementFromPoint(target.X,target.Y);
     if (!el) return null;
     if (isTextTarget(el)) return el;
     return el.closest ? (el.closest('textarea,input:not([type="hidden"]),[contenteditable="true"],[contenteditable=""],[role="textbox"]')||el) : el;
@@ -168,11 +173,11 @@ func Set(ctx context.Context, target Target, req SetRequest) (SetResult, error) 
     return child.nodeType===Node.ELEMENT_NODE && (child.getAttribute('contenteditable')==='false' || !!child.querySelector('[contenteditable="false"]'));
   }
   var el=resolveTarget();
-  if(!el)return {error:'set_text: target not found'};
+  if(!el)return {before_input:true,error:'set_text: target not found'};
   var isNative=el.matches&&el.matches('input,textarea');
   var isContentEditable=!isNative&&(!!el.isContentEditable||(el.getAttribute&&el.getAttribute('role')==='textbox'));
-  if(!isNative&&!isContentEditable)return {error:'set_text: target is not a text input, textarea, contenteditable, or textbox'};
-  if(isNative&&(el.disabled||el.readOnly))return {error:'set_text: target is disabled or readonly'};
+  if(!isNative&&!isContentEditable)return {before_input:true,error:'set_text: target is not a text input, textarea, contenteditable, or textbox'};
+  if(isNative&&(el.disabled||el.readOnly))return {before_input:true,error:'set_text: target is disabled or readonly'};
   var previous=normalizeLines(isContentEditable?editableText(el):(el.value||''));
   var incoming=req.NewlineMode==='compact'?compactNewlines(req.Text):normalizeLines(req.Text);
   var requested=req.Mode==='append'?previous+incoming:incoming;
@@ -215,11 +220,14 @@ func Set(ctx context.Context, target Target, req SetRequest) (SetResult, error) 
 	if err := cdputil.Run(ctx, chromedp.Evaluate(prepareJS, &prepared)); err != nil {
 		return SetResult{}, err
 	}
+	if prepared.BeforeInput {
+		return SetResult{}, api.BeforeInput(errors.New(prepared.Error))
+	}
 	if prepared.Error != "" {
 		return SetResult{}, errors.New(prepared.Error)
 	}
 	if !prepared.OK {
-		return SetResult{}, errors.New("set_text failed to prepare target")
+		return SetResult{}, api.BeforeInput(errors.New("set_text failed to prepare target"))
 	}
 	if prepared.ContentEditable {
 		if err := insertRichText(ctx, prepared.TextToInsert); err != nil {

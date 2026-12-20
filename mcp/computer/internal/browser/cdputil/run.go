@@ -71,3 +71,16 @@ func Bind(browserCtx, requestCtx context.Context) func() {
 	requests.Store(c.Browser, requestCtx)
 	return func() { requests.Delete(c.Browser) }
 }
+
+// BoundRequest lets a new allocator observe the current request even when
+// the previous browser is torn down to change profile or proxy.
+func BoundRequest(browserCtx context.Context) context.Context {
+	if browserCtx != nil {
+		if c := chromedp.FromContext(browserCtx); c != nil && c.Browser != nil {
+			if value, ok := requests.Load(c.Browser); ok {
+				return value.(context.Context)
+			}
+		}
+	}
+	return context.Background()
+}

@@ -11,6 +11,7 @@ import (
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 
+	"github.com/apteva/apps/mcp/computer/internal/browser/api"
 	"github.com/apteva/apps/mcp/computer/internal/browser/domselector"
 )
 
@@ -75,7 +76,7 @@ type Result struct {
 
 func Set(ctx context.Context, target Target, req Request) (Result, error) {
 	if req.Value == "" {
-		return Result{}, errors.New("set_temporal requires value")
+		return Result{}, api.BeforeInput(errors.New("set_temporal requires value"))
 	}
 	targetJSON, _ := json.Marshal(target)
 	reqJSON, _ := json.Marshal(req)
@@ -122,7 +123,7 @@ func Set(ctx context.Context, target Target, req Request) (Result, error) {
       try { el = document.querySelector(target.Selector); }
       catch (e) { return {selectorError: String(e && e.message || e)}; }
     }
-    if (!el && target.HasPoint) el = document.elementFromPoint(target.X, target.Y);
+    if (!target.Selector && !el && target.HasPoint) el = document.elementFromPoint(target.X, target.Y);
     if (!el) return null;
     if (el.matches && el.matches('input,textarea,[contenteditable="true"],[role="textbox"]')) return el;
     if (el.closest) return el.closest('input,textarea,[contenteditable="true"],[role="textbox"]') || el;
@@ -255,11 +256,11 @@ func Set(ctx context.Context, target Target, req Request) (Result, error) {
 	  return out;
 	}
   var el = resolveTarget();
-  if (el && el.selectorError) return {error:'set_temporal: invalid selector: ' + el.selectorError};
-  if (!el) return {error:'set_temporal: target not found'};
+  if (el && el.selectorError) return {before_input:true,error:'set_temporal: invalid selector: ' + el.selectorError};
+  if (!el) return {before_input:true,error:'set_temporal: target not found'};
   var isEditable = el.matches && el.matches('input,textarea');
   var isContentEditable = !!el.isContentEditable || (el.getAttribute && el.getAttribute('role') === 'textbox');
-  if (!isEditable && !isContentEditable) return {error:'set_temporal: target is not an input, textarea, or editable textbox'};
+  if (!isEditable && !isContentEditable) return {before_input:true,error:'set_temporal: target is not an input, textarea, or editable textbox'};
   var previous = isContentEditable ? norm(el.textContent) : String(el.value || '');
   var label = labelFor(el);
   var placeholder = norm(el.getAttribute && el.getAttribute('placeholder'));
@@ -324,13 +325,17 @@ func Set(ctx context.Context, target Target, req Request) (Result, error) {
 
 	var out struct {
 		Result
-		OK    bool   `json:"ok"`
-		Error string `json:"error,omitempty"`
+		OK          bool   `json:"ok"`
+		Error       string `json:"error,omitempty"`
+		BeforeInput bool   `json:"before_input"`
 	}
 	if err := cdputil.Run(ctx, chromedp.Evaluate(js, &out, func(p *runtime.EvaluateParams) *runtime.EvaluateParams {
 		return p.WithAwaitPromise(true)
 	})); err != nil {
 		return Result{}, err
+	}
+	if out.BeforeInput {
+		return out.Result, api.BeforeInput(errors.New(out.Error))
 	}
 	if out.Error != "" {
 		if shouldUseTrustedTextFallback(out.Result) {

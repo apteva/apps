@@ -161,6 +161,12 @@ func capabilitiesFor(backend string, comp backends.Computer) api.Capabilities {
 	if _, ok := comp.(api.DOMExtractor); ok {
 		observations = append(observations, "dom")
 	}
+	if _, ok := comp.(api.ElementReader); ok {
+		actions = append(actions, "read_element")
+		if _, ok := comp.(api.TabController); ok {
+			actions = append(actions, "verify_input")
+		}
+	}
 	if _, ok := comp.(api.VideoFrameReader); ok {
 		actions = append(actions, "video_frames")
 	}
