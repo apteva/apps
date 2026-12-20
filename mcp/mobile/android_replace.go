@@ -125,6 +125,16 @@ func resizedFrom(was, now box, window *box) bool {
 	return now.t < was.b && was.t < now.b
 }
 
+// Prefer Android's explicit flag so user-entered text identical to a hint
+// is preserved. Some uiautomator dumps only expose the hint string.
+func androidFieldValue(attrs map[string]string) string {
+	showing, known := attrs["showing-hint-text"]
+	if showing == "true" || (!known && attrs["hint"] != "" && attrs["hint"] == attrs["text"]) {
+		return ""
+	}
+	return attrs["text"]
+}
+
 // matchFocusedField checks there is exactly one focused regular text field
 // in the foreground package with the expected ID, class and text, and returns
 // its bounds. With resized=false the box must equal bounds exactly. With
@@ -182,7 +192,7 @@ func matchFocusedField(source, pkg, resource, value, kind, bounds string, resize
 					now, ok := parseBox(a["bounds"])
 					boxOK = ok && resizedFrom(was, now, window)
 				}
-				if a["package"] != pkg || a["resource-id"] != resource || a["text"] != value || (kind != "" && a["class"] != kind) || !boxOK || a["password"] == "true" || a["enabled"] != "true" || a["visible-to-user"] == "false" || !editableClass(a["class"]) {
+				if a["package"] != pkg || a["resource-id"] != resource || androidFieldValue(a) != value || (kind != "" && a["class"] != kind) || !boxOK || a["password"] == "true" || a["enabled"] != "true" || a["visible-to-user"] == "false" || !editableClass(a["class"]) {
 					return "", problem("invalid_state", "focused Android field does not match the expected regular text field")
 				}
 				matches++

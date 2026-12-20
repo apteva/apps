@@ -132,7 +132,7 @@ func (c *Computer) NativeGuardedWithOptions(action, app string, required []strin
 }
 
 type androidNode struct {
-	id, kind, value, desc, pkg                     string
+	id, kind, value, hint, desc, pkg               string
 	x, y, w, h                                     int
 	enabled, visible, password, focused, clickable bool
 	checkable, checked, selected, scrollable       bool
@@ -146,7 +146,7 @@ func (n androidNode) matches(target string, badged bool) bool {
 	if target == "android.widget.EditText[password=true]" {
 		return n.password && n.kind == "android.widget.EditText"
 	}
-	for _, v := range []string{n.id, n.value, n.desc} {
+	for _, v := range []string{n.id, n.value, n.hint, n.desc} {
 		if v == target || (badged && strings.HasPrefix(v, target+", ")) {
 			return true
 		}
@@ -193,6 +193,16 @@ func androidTree(source, app string, width, height int) ([]androidNode, error) {
 				return nil, errors.New("unexpected foreground Android app")
 			}
 			n := androidNode{id: a["resource-id"], kind: a["class"], value: a["text"], desc: a["content-desc"], pkg: a["package"], enabled: a["enabled"] == "true", visible: a["visible-to-user"] != "false", password: a["password"] == "true", focused: a["focused"] == "true", clickable: a["clickable"] == "true", parent: -1}
+			// A displayed hint is a screen marker, but the field value is empty.
+			// Older dumps may expose only the hint, without Android's display flag.
+			showing, known := a["showing-hint-text"]
+			if !n.password && androidEditableClass(n.kind) && (showing == "true" || (!known && a["hint"] != "" && a["hint"] == n.value)) {
+				n.hint = n.value
+				if n.hint == "" {
+					n.hint = a["hint"]
+				}
+				n.value = ""
+			}
 			_, n.stateKnown = a["checkable"]
 			n.checkable, n.checked, n.selected, n.scrollable = a["checkable"] == "true", a["checked"] == "true", a["selected"] == "true", a["scrollable"] == "true"
 			x2, y2 := 0, 0
@@ -632,7 +642,7 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 	row, _, scoped := strings.Cut(target, " >> ")
 	markers := make([]string, 0, len(required))
 	for _, marker := range required {
-		if marker == target || (scoped && marker == strings.TrimSpace(row)) || (focused.value != "" && marker == focused.value) {
+		if marker == target || (scoped && marker == strings.TrimSpace(row)) || marker == focused.value || marker == focused.hint {
 			continue
 		}
 		markers = append(markers, marker)

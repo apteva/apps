@@ -24,6 +24,10 @@ public final class AptevaUiSource {
     out.append("<node");
     attr("package",n.getPackageName());attr("resource-id",n.getViewIdResourceName());attr("class",n.getClassName());
     attr("text",n.isPassword()?"":n.getText());attr("content-desc",n.isPassword()?"":n.getContentDescription());
+    if (!n.isPassword() && (n.isShowingHintText() || n.getHintText() != null)) {
+      attr("hint", n.getHintText());
+      attr("showing-hint-text", n.isShowingHintText());
+    }
     attr("clickable",n.isClickable());attr("enabled",n.isEnabled());attr("focused",n.isFocused());attr("password",n.isPassword());attr("visible-to-user",n.isVisibleToUser());
     attr("checkable",n.isCheckable());attr("checked",n.isChecked());attr("selected",n.isSelected());attr("scrollable",n.isScrollable());
     attr("bounds","["+r.left+","+r.top+"]["+r.right+","+r.bottom+"]");out.append('>');

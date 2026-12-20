@@ -66,8 +66,8 @@ func TestSelectionStateCapabilityIsADBOnly(t *testing.T) {
 
 // The collector runs on the device, so its output cannot be unit-tested here.
 // This guards that the shipped jar was rebuilt from the source that writes the
-// selection attributes (a stale jar would silently omit them).
-func TestAndroidSourceJarCarriesSelectionAttributes(t *testing.T) {
+// selection and hint attributes (a stale jar would silently omit them).
+func TestAndroidSourceJarCarriesUIAttributes(t *testing.T) {
 	z, err := zip.NewReader(bytes.NewReader(androidSourceJar), int64(len(androidSourceJar)))
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +81,7 @@ func TestAndroidSourceJarCarriesSelectionAttributes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"checkable", "checked", "selected", "scrollable"} {
+	for _, name := range []string{"checkable", "checked", "selected", "scrollable", "hint", "showing-hint-text", "getHintText"} {
 		// dex string data: ULEB128 length byte, then the bytes, then NUL.
 		if !bytes.Contains(dex, append(append([]byte{byte(len(name))}, name...), 0)) {
 			t.Fatalf("source.dex.jar lacks %q; rebuild with android-source/build.py", name)

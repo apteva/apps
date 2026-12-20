@@ -1,5 +1,5 @@
-github.com/apteva/app-sdk v0.128.0 h1:6lpF23IsZHy4N3n9fpwZ48ZFOA8jPgYCM/R8iq6dQK0=
-github.com/apteva/app-sdk v0.128.0/go.mod h1:Z49czKFBxCEHI/i5xWLOPQoGQd70l7Q09rYJoIQVdmY=
+github.com/apteva/app-sdk v0.132.0 h1:NBHpYglhwjnMlSVjqmFN2wMe8ieEuzvr9nj4KKwAh+o=
+github.com/apteva/app-sdk v0.132.0/go.mod h1:Z49czKFBxCEHI/i5xWLOPQoGQd70l7Q09rYJoIQVdmY=
 github.com/creack/pty v1.1.24 h1:bJrF4RRfyJnbTJqzRLHzcGaZK1NeM5kTC9jGgovnR1s=
 github.com/creack/pty v1.1.24/go.mod h1:08sCNb52WyoAwi2QDyzUCTgcvVFhUzewun7wtTfvcwE=
 github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=

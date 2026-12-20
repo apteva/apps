@@ -317,3 +317,82 @@ func TestAndroidSecureSelectorRequiresOnePasswordField(t *testing.T) {
 		t.Fatal("ambiguous password target accepted")
 	}
 }
+
+func TestAndroidHintValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, attributes, want string
+	}{
+		{"displayed hint", "EditText", `text="Search" hint="Search" showing-hint-text="true"`, ""},
+		{"hint without text", "EditText", `text="" hint="Search" showing-hint-text="true"`, ""},
+		{"hint only dump", "EditText", `text="Search" hint="Search"`, ""},
+		{"real input", "EditText", `text="abc" hint="Search"`, "abc"},
+		{"literal hint", "EditText", `text="Search" hint="Search" showing-hint-text="false"`, "Search"},
+		{"no hint metadata", "EditText", `text="Search"`, "Search"},
+		{"label", "TextView", `text="Search" hint="Search"`, "Search"},
+		{"autocomplete", "AutoCompleteTextView", `text="Search" showing-hint-text="true"`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := strings.Replace(androidFixture("me"), `class="android.widget.EditText" text="Old bio"`, `class="android.widget.`+tc.kind+`" `+tc.attributes, 1)
+			nodes, err := androidTree(source, "com.example", 100, 200)
+			if err != nil {
+				t.Fatal(err)
+			}
+			field, err := matchAndroid(nodes, []string{"header"}, "bio", false, false, nil)
+			if err != nil || field.value != tc.want {
+				t.Fatalf("value=%q want=%q err=%v", field.value, tc.want, err)
+			}
+			if field.matches("Search", false) != (tc.want != "abc") {
+				t.Fatal("wrong visible hint match")
+			}
+			if tc.want != "" {
+				device := &fakeDevice{screens: []string{source}}
+				_, err = device.computer(t).NativeGuarded("native_type", "com.example", []string{"header"}, "bio", "draft", nil, 0)
+				if err == nil || len(device.taps) != 0 {
+					t.Fatal("accepted a nonempty or noneditable field")
+				}
+			}
+		})
+	}
+}
+
+func TestAndroidTypeAndClearWithHint(t *testing.T) {
+	const hint = "Share your thoughts…"
+	const draft = "Test draft - not posted"
+	screen := func(value string, showing bool) string {
+		attrs := fmt.Sprintf(`text="%s" hint="%s" showing-hint-text="%t"`, value, hint, showing)
+		return strings.Replace(androidFixture("me"), `text="Old bio"`, attrs, 1)
+	}
+	empty, filled := screen(hint, true), screen(draft, false)
+	changed := &fakeDevice{screens: []string{empty, filled}}
+	_, err := changed.computer(t).NativeGuarded("native_type", "com.example", []string{"header"}, "bio", draft, nil, 0)
+	if err == nil || !strings.Contains(err.Error(), "changed after focus") || changed.reads != 2 {
+		t.Fatalf("field became nonempty on focus: reads=%d err=%v", changed.reads, err)
+	}
+	device := &fakeDevice{screens: []string{empty, empty, filled, filled, filled, empty}}
+	c := device.computer(t, "source", "replace_text")
+	call := c.call
+	var texts []string
+	c.call = func(ctx context.Context, tool string, args map[string]any, out any) error {
+		if tool == "mobile_action" && args["action"] == "text" {
+			texts = append(texts, args["text"].(string))
+			if args["text"] == "" && (args["replace"] != true || args["expected_current"] != draft) {
+				t.Fatalf("incorrect clear guard: %v", args)
+			}
+		}
+		return call(ctx, tool, args, out)
+	}
+	markers := []string{"header", hint}
+	guard := map[string]string{"bio": ""}
+	if _, err := c.NativeGuarded("native_type", "com.example", markers, "bio", draft, guard, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.NativeGuarded("native_clear", "com.example", []string{"header"}, "bio", "", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.NativeGuarded("native_wait", "com.example", markers, "", "", guard, 100); err != nil {
+		t.Fatal(err)
+	}
+	if len(texts) != 2 || texts[0] != draft || texts[1] != "" {
+		t.Fatalf("text actions=%q", texts)
+	}
+}
