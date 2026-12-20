@@ -98,6 +98,9 @@ func validateMobileCloudContract(d *Deployment, cloudCfg cloudBuildConfig) error
 		}
 	}
 	mode := resolvedCloudArtifactMode(cloudCfg, d)
+	if cloudCfg.InstanceID > 0 && mode == "store_upload" && (!isApplePlatform(d.TargetKind) || target.SmokeOnly) {
+		return errors.New("instance runner store_upload requires a signed Apple target")
+	}
 	switch d.TargetKind {
 	case "ios", "macos":
 		if !target.SmokeOnly && strings.TrimSpace(target.BundleID) == "" {

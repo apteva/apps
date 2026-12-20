@@ -589,7 +589,7 @@ function cloudExecutionLabel(raw: string, backend: string): string {
     const config = JSON.parse(raw || "{}");
     const versions = config.software_versions ?? {};
     const xcode = versions.xcode ?? config.xcode_version;
-    const runner = config.instance_type ??
+    const runner = (backend === "runner" && config.instance_id ? `Instance #${config.instance_id}` : config.instance_type) ??
       (config.machine_class
         ? config.machine_class
         : backend === "codemagic"
@@ -2360,7 +2360,7 @@ function CreateDeploymentDialog({
               className="w-full bg-bg-input border border-border rounded px-2 py-1 text-sm"
             >
               <option value="local">Local</option>
-              <option value="runner">Capsule runner</option>
+              <option value="runner">Runner (Instances or URL)</option>
               <option value="codemagic">Codemagic</option>
               <option value="github_actions">GitHub Actions</option>
               <option value="bitrise">Bitrise</option>
@@ -2370,7 +2370,7 @@ function CreateDeploymentDialog({
           {buildBackend !== "local" && (
             <div className="col-span-2">
               <label className="text-xs text-text-muted block mb-1">Build backend config (JSON)</label>
-              <p className="text-xs text-text-muted mb-1">Select a bound account with connection_id. The source recipe and signing identity follow the deployment.</p>
+              <p className="text-xs text-text-muted mb-1">{buildBackend === "runner" ? 'Use {"instance_id":8} for a host approved in Deploy settings, or set runner_url for an existing runner.' : "Select a bound account with connection_id. The source recipe and signing identity follow the deployment."}</p>
               <textarea
                 value={buildBackendConfig}
                 onChange={(e) => setBuildBackendConfig(e.target.value)}
@@ -3932,7 +3932,7 @@ function EditConfigDialog({
               className="w-full bg-bg-input border border-border rounded px-2 py-1 text-sm"
             >
               <option value="local">Local</option>
-              <option value="runner">Capsule runner</option>
+              <option value="runner">Runner (Instances or URL)</option>
               <option value="codemagic">Codemagic</option>
               <option value="github_actions">GitHub Actions</option>
               <option value="bitrise">Bitrise</option>
@@ -3942,7 +3942,7 @@ function EditConfigDialog({
           {buildBackend !== "local" && (
             <div className="col-span-2">
               <label className="text-xs text-text-muted block mb-1">Build backend config (JSON)</label>
-              <p className="text-xs text-text-muted mb-1">Select a bound account with connection_id. The source recipe and signing identity follow the deployment.</p>
+              <p className="text-xs text-text-muted mb-1">{buildBackend === "runner" ? 'Use {"instance_id":8} for a host approved in Deploy settings, or set runner_url for an existing runner.' : "Select a bound account with connection_id. The source recipe and signing identity follow the deployment."}</p>
               <textarea
                 value={buildBackendConfig}
                 onChange={(e) => setBuildBackendConfig(e.target.value)}

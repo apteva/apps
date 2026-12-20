@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: deploy
 display_name: Deploy
-version: 0.34.0
+version: 0.35.0
 description: |
   Build and release services, mobile apps, and arbitrary artifacts from Code
   or local sources using local and external build backends. Generic command
@@ -11,6 +11,8 @@ description: |
 
   Supports source kinds {code, local} and frameworks
   {go, node, bun, static, blank, android, ios, macos, command}.
+  v0.35.0 runs builds on approved macOS and Linux Instances through private
+  tunnels, installs verified runners and supports explicit Apple uploads.
   v0.34.0 recovers promoted builds with the target environment's saved
   settings, retries failed recovery with bounded backoff, and reports
   unexpected stops. Deploy updates domain aliases together and checks
@@ -100,6 +102,7 @@ requires:
     - platform.connections.execute
     - platform.connections.read_credentials
   apps:
+    - { name: instances, version: ">=0.21.2", optional: true, reason: "Run builds on an approved macOS or Linux machine over an Instances tunnel." }
     - { name: tests, version: ">=0.2.0", optional: true, reason: "Bind Tests v0.2.0 or newer to enforce environment test verdicts before release." }
   integrations:
     - role: code
@@ -271,7 +274,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: deploy/v0.34.0
+    ref: deploy/v0.35.0
     entry: mcp/deploy
   port: 8080
   health_check: /health
@@ -310,6 +313,11 @@ config_schema:
     default: "3"
     label: Retained rollback builds
     description: Number of most recent successful builds to keep per deployment in addition to any build referenced by the current/live release. Older unreferenced build artifacts are pruned automatically. Env DEPLOY_RETAIN_ROLLBACK_BUILDS overrides this.
+  - name: runner_instance_grants
+    type: text
+    default: ""
+    label: Approved project and runner pairs
+    description: Comma-separated project_id:instance_id pairs. Each project can run arbitrary build commands as the remote SSH user. Use dedicated trusted hosts.
   - name: runner_token
     type: secret
     default: ""

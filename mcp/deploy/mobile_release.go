@@ -704,21 +704,10 @@ func (a *App) publishIOSRelease(releaseID int64, b *Build, manifest artifactMani
 	if _, err := verifyMobileBinaryIdentity(primary, platform, mobileTargetConfig{BundleID: meta.BundleID, VersionName: meta.VersionName, BuildNumber: meta.BuildNumber}); err != nil {
 		return fmt.Errorf("verify %s package before upload: %w", platform, err)
 	}
-	tmp, err := os.MkdirTemp("", "apteva-appstore-upload-*")
+	deliveryID, err := uploadApplePackage(context.Background(), primary, issuerID, keyID, privateKey, logW)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmp)
-	keyPath := filepath.Join(tmp, "AuthKey_"+keyID+".p8")
-	if err := os.WriteFile(keyPath, []byte(privateKey), 0o600); err != nil {
-		return err
-	}
-	args := []string{"altool", "--upload-package", primary, "--api-key", keyID, "--api-issuer", issuerID, "--p8-file-path", keyPath, "--output-format", "json", "--show-progress"}
-	out, err := runCapturedCommand(30*time.Minute, "", mobileBuildEnv(nil), logW, "xcrun", args...)
-	if err != nil {
-		return fmt.Errorf("App Store upload: %w", err)
-	}
-	deliveryID := findJSONKeyString(out, "delivery-id", "deliveryId", "deliveryUUID")
 	if deliveryID == "" {
 		deliveryID = "uploaded-" + strconv.FormatInt(time.Now().Unix(), 10)
 	}
@@ -1792,8 +1781,14 @@ func googleReleaseNotes(notes map[string]string) []map[string]any {
 }
 
 func runCapturedCommand(timeout time.Duration, dir string, env []string, logW io.Writer, bin string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return runCapturedCommandContext(context.Background(), timeout, dir, env, logW, bin, args...)
+}
+func runCapturedCommandContext(parent context.Context, timeout time.Duration, dir string, env []string, logW io.Writer, bin string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var captured bytes.Buffer
 	fmt.Fprintf(logW, "+ %s %s\n", bin, strings.Join(redactCommandArgs(args), " "))
 	cmd := exec.Command(bin, args...)
@@ -1957,4 +1952,26 @@ func testFlightAssignmentExpired(rel *Release, phase mobileReleaseMeta) bool {
 	}
 	at, err := time.Parse(time.RFC3339, since)
 	return err == nil && appStoreNow().Sub(at) > testFlightAssignmentTimeout
+}
+
+func uploadApplePackage(ctx context.Context, primary, issuerID, keyID, privateKey string, logW io.Writer) (string, error) {
+	if runtime.GOOS != "darwin" || issuerID == "" || keyID == "" || privateKey == "" || strings.ContainsAny(keyID, "/\\") {
+		return "", errors.New("Apple upload requires a Mac and App Store Connect credentials")
+	}
+	tmp, err := os.MkdirTemp("", "apteva-appstore-upload-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	keyPath := filepath.Join(tmp, "AuthKey_"+keyID+".p8")
+	if err := os.WriteFile(keyPath, []byte(privateKey), 0o600); err != nil {
+		return "", err
+	}
+	args := []string{"altool", "--upload-package", primary, "--api-key", keyID, "--api-issuer", issuerID, "--p8-file-path", keyPath, "--output-format", "json", "--show-progress"}
+	out, err := runCapturedCommandContext(ctx, 30*time.Minute, "", mobileBuildEnv(nil), logW, "xcrun", args...)
+	if err != nil {
+		return "", fmt.Errorf("App Store upload: %w", err)
+	}
+	deliveryID := findJSONKeyString(out, "delivery-id", "deliveryId", "deliveryUUID")
+	return deliveryID, nil
 }

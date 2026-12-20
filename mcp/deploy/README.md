@@ -246,6 +246,41 @@ provider state of record.
 Build execution is selected per environment and snapshotted onto each
 build. Existing deployments default to `local`.
 
+### Run builds through Instances
+
+Deploy v0.35.0 supports managed capsule runners on macOS and Linux, on arm64
+and amd64. Use Instances v0.21.2 or newer and a dedicated non-root SSH account.
+Builds execute arbitrary project code with the account's permissions. Only
+share a runner between mutually trusted projects. Install the toolchain on
+the host, including Xcode for iOS. The host needs outbound HTTPS access to
+GitHub releases and your Apteva public URL.
+
+1. In Deploy settings, set `runner_instance_grants` to a comma-separated
+   list of approved pairs such as `project-a:8,project-b:12`.
+2. Select `runner` as the environment's build backend. Set
+   `build_backend_config_json` to `{"instance_id":8}`. Leave `runner_url`
+   and `runner_token_env` unset. Set `source_base_url` if needed.
+3. For an unsigned iOS check, use an Xcode project with a shared scheme and
+   set `target_config_json` to `{"scheme":"RunnerSmoke","smoke_only":true}`.
+   Build without releasing. The artifact includes the simulator app ZIP.
+4. For signed iOS builds the default is to return an IPA. Explicitly setting
+   `"artifact_mode":"store_upload"` uploads a signed Apple package during
+   the build itself. Deploy requires an Apple delivery ID before recording
+   the upload. Check App Store Connect before retrying an ambiguous upload.
+   Use this mode for macOS packages when Deploy runs on Linux.
+
+Deploy downloads the matching release asset on the host, verifies its
+SHA-256, and starts a loopback-only process in `~/.apteva/deploy-runners/`.
+It authenticates the runner through an Instances tunnel before sending
+credentials. Poll and cancel operations reopen the tunnel if necessary.
+The runner accepts one build at a time. Stop submitting work and let jobs
+finish before revoking a grant. Removing a grant blocks future access by
+that project. The installed binary and job cache remain on the host.
+
+For releases, update the manifest and `instanceRunnerVersion`, run
+`./build-runners.sh /tmp/deploy-assets`, commit `runners.sha256`, and attach
+the four binaries to the matching GitHub release before updating the registry.
+
 ### Git-independent capsule runner
 
 The `runner` backend sends a complete, signed source capsule directly to

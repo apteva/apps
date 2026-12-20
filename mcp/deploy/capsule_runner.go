@@ -78,7 +78,7 @@ func newCapsuleRunner(dataDir, token string, concurrency int) (*capsuleRunner, e
 func (r *capsuleRunner) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if req.URL.Path == "/health" && req.Method == http.MethodGet {
-		r.handleHealth(w)
+		r.handleHealth(w, req.URL.Query().Get("challenge"))
 		return
 	}
 	if !r.authorized(req) {
@@ -120,7 +120,7 @@ func (r *capsuleRunner) authorized(req *http.Request) bool {
 	return subtle.ConstantTimeCompare(actual[:], r.tokenHash[:]) == 1
 }
 
-func (r *capsuleRunner) handleHealth(w http.ResponseWriter) {
+func (r *capsuleRunner) handleHealth(w http.ResponseWriter, challenge string) {
 	r.mu.Lock()
 	active := 0
 	for _, job := range r.jobs {
@@ -133,6 +133,7 @@ func (r *capsuleRunner) handleHealth(w http.ResponseWriter) {
 	runnerWriteJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "protocol": runnerProtocolVersion, "os": runtime.GOOS,
 		"arch": runtime.GOARCH, "xcode": xcodeErr == nil,
+		"version": instanceRunnerVersion, "proof": runnerProof(r.tokenHash, challenge, instanceRunnerVersion),
 		"active_jobs": active, "capacity": cap(r.sem),
 	})
 }
@@ -385,6 +386,14 @@ func (r *capsuleRunner) runJob(ctx context.Context, job *runnerJob, input runner
 		r.finishJob(job.Response.ID, "failed", err)
 		return
 	}
+	if input.UploadApple {
+		delivery, err := runnerAppleUpload(ctx, input, distDir, logFile)
+		if err != nil {
+			r.finishJob(job.Response.ID, runnerTerminalStatus(ctx, "failed"), err)
+			return
+		}
+		r.updateJob(job.Response.ID, func(j *runnerJob) { j.Response.DeliveryID = delivery })
+	}
 	r.finishJob(job.Response.ID, "succeeded", nil)
 }
 
@@ -432,6 +441,12 @@ func (r *capsuleRunner) downloadSource(ctx context.Context, source runnerSource,
 }
 
 func validateRunnerJobRequest(input runnerJobRequest) error {
+	if input.UploadApple {
+		t, err := parseMobileTargetConfig(input.Build.TargetConfigJSON)
+		if err != nil || !isApplePlatform(input.Build.TargetKind) || t.SmokeOnly || t.BundleID == "" || t.BuildNumber == "" || t.VersionName == "" {
+			return errors.New("runner upload requires a signed Apple target with bundle, version and build number")
+		}
+	}
 	if input.Protocol != runnerProtocolVersion {
 		return fmt.Errorf("unsupported protocol %q", input.Protocol)
 	}
@@ -736,4 +751,31 @@ func runCapsuleRunner(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "Apteva capsule runner listening on %s data=%s\n", *listen, *dataDir)
 	return server.ListenAndServe()
+}
+
+func runnerAppleUpload(ctx context.Context, input runnerJobRequest, dist string, logW io.Writer) (string, error) {
+	target, err := parseMobileTargetConfig(input.Build.TargetConfigJSON)
+	if err != nil {
+		return "", err
+	}
+	manifest, err := readArtifactManifestFile(filepath.Join(dist, artifactManifestFilename))
+	if err != nil {
+		return "", err
+	}
+	primary, err := confinedDownloadArtifactPath(dist, manifest.Primary)
+	if err != nil {
+		return "", err
+	}
+	if _, err = verifyMobileBinaryIdentity(primary, input.Build.TargetKind, target); err != nil {
+		return "", fmt.Errorf("verify Apple package before upload: %w", err)
+	}
+	creds := input.Credentials.AppStore
+	delivery, err := uploadApplePackage(ctx, primary, creds["issuer_id"], creds["key_id"], normalizePEM(creds["private_key"]), logW)
+	if err != nil {
+		return "", err
+	}
+	if delivery == "" {
+		return "", errors.New("Apple returned no delivery ID; check App Store Connect before retrying")
+	}
+	return delivery, nil
 }
