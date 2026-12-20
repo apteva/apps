@@ -319,7 +319,7 @@ func buildAppleApp(kind, srcDir, artifactDir string, ov BuildOverrides, logW io.
 	profileUUID := ""
 	if len(ov.Credentials.IOSSigning) > 0 {
 		var cleanup func()
-		profileUUID, cleanup, err = prepareIOSSigningAssets(buildContext(ov), tmp, ov.Credentials.IOSSigning, kind)
+		profileUUID, cleanup, err = prepareIOSSigningAssets(buildContext(ov), tmp, ov.Credentials.IOSSigning, kind, &cfg)
 		if err != nil {
 			return "", err
 		}
@@ -335,7 +335,10 @@ func buildAppleApp(kind, srcDir, artifactDir string, ov BuildOverrides, logW io.
 	}
 	archivePath := filepath.Join(tmp, scheme+".xcarchive")
 	derivedPath := filepath.Join(tmp, "DerivedData")
-	authArgs := []string{"-allowProvisioningUpdates", "-authenticationKeyPath", keyPath, "-authenticationKeyID", keyID, "-authenticationKeyIssuerID", issuerID}
+	var authArgs []string
+	if profileUUID == "" || kind == "macos" {
+		authArgs = []string{"-allowProvisioningUpdates", "-authenticationKeyPath", keyPath, "-authenticationKeyID", keyID, "-authenticationKeyIssuerID", issuerID}
+	}
 	destination := "generic/platform=iOS"
 	if kind == "macos" {
 		destination = "generic/platform=macOS"
@@ -369,8 +372,12 @@ func buildAppleApp(kind, srcDir, artifactDir string, ov BuildOverrides, logW io.
 		return "", fmt.Errorf("xcodebuild archive: %w", err)
 	}
 
+	exportProfile := ""
+	if kind == "ios" {
+		exportProfile = profileUUID
+	}
 	exportOptions := filepath.Join(tmp, "ExportOptions.plist")
-	if err := os.WriteFile(exportOptions, []byte(exportOptionsPlist(cfg.TeamID)), 0o600); err != nil {
+	if err := os.WriteFile(exportOptions, []byte(exportOptionsPlist(cfg.TeamID, cfg.BundleID, exportProfile)), 0o600); err != nil {
 		return "", err
 	}
 	exportDir := filepath.Join(tmp, "export")
@@ -422,9 +429,9 @@ func stageAppleArtifact(kind, path, artifactDir string, cfg mobileTargetConfig, 
 	return primary, nil
 }
 
-func prepareIOSSigningAssets(ctx context.Context, tmp string, fields map[string]string, targetKind ...string) (string, func(), error) {
+func prepareIOSSigningAssets(ctx context.Context, tmp string, fields map[string]string, targetKind string, cfg *mobileTargetConfig) (string, func(), error) {
 	extension := ".mobileprovision"
-	if len(targetKind) > 0 && targetKind[0] == "macos" {
+	if targetKind == "macos" {
 		extension = ".provisionprofile"
 	}
 	unlock, lockErr := lockIOSSigningResources(ctx)
@@ -483,58 +490,26 @@ func prepareIOSSigningAssets(ctx context.Context, tmp string, fields map[string]
 	if err := os.WriteFile(profilePath, profile, 0o600); err != nil {
 		return "", cleanup, err
 	}
-	decodedProfile, err := exec.Command("security", "cms", "-D", "-i", profilePath).Output()
-	if err != nil {
-		return "", cleanup, errors.New("decode managed iOS provisioning profile")
-	}
-	var profileMetadata struct {
-		UUID string `plist:"UUID"`
-	}
-	if _, err := plist.Unmarshal(decodedProfile, &profileMetadata); err != nil || strings.TrimSpace(profileMetadata.UUID) == "" {
-		return "", cleanup, errors.New("managed iOS provisioning profile has no UUID")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", cleanup, err
-	}
-	profilesDir := filepath.Join(home, "Library", "MobileDevice", "Provisioning Profiles")
-	if err := os.MkdirAll(profilesDir, 0o700); err != nil {
-		return "", cleanup, err
-	}
-	installedProfile := filepath.Join(profilesDir, profileMetadata.UUID+extension)
-	previousProfile, previousErr := os.ReadFile(installedProfile)
-	if previousErr != nil && !os.IsNotExist(previousErr) {
-		return "", cleanup, previousErr
-	}
-	restoreProfile := func() {
-		if previousErr == nil {
-			_ = os.WriteFile(installedProfile, previousProfile, 0600)
-		} else {
-			_ = os.Remove(installedProfile)
-		}
-	}
-	if err := os.WriteFile(installedProfile, profile, 0o600); err != nil {
-		return "", cleanup, err
-	}
+	// A headless SSH account may have no default keychain. Use a fresh,
+	// unlocked keychain for both CMS decoding and identity import.
+	restoreProfile := func() {}
 	password, err := randomSigningSecret(24)
 	if err != nil {
-		restoreProfile()
 		return "", cleanup, err
 	}
-	pfx, err := pkcs12.Modern.Encode(privateKey, certificate, nil, password)
+	// Only this temporary import uses Apple's compatible PKCS#12 encoding.
+	// The signing vault and other platforms keep their existing formats.
+	pfx, err := pkcs12.LegacyDES.Encode(privateKey, certificate, nil, password)
 	if err != nil {
-		restoreProfile()
 		return "", cleanup, err
 	}
 	pfxPath := filepath.Join(tmp, "identity.p12")
 	keychainPath := filepath.Join(tmp, "build.keychain-db")
 	if err := os.WriteFile(pfxPath, pfx, 0o600); err != nil {
-		restoreProfile()
 		return "", cleanup, err
 	}
 	oldKeychains, listErr := exec.Command("security", "list-keychains", "-d", "user").Output()
 	if listErr != nil {
-		restoreProfile()
 		return "", cleanup, fmt.Errorf("read keychain search list: %w", listErr)
 	}
 	runSecurity := func(args ...string) error {
@@ -544,7 +519,6 @@ func prepareIOSSigningAssets(ctx context.Context, tmp string, fields map[string]
 		return nil
 	}
 	if err := runSecurity("create-keychain", "-p", password, keychainPath); err != nil {
-		restoreProfile()
 		return "", cleanup, err
 	}
 	cleanup = func() {
@@ -562,7 +536,34 @@ func prepareIOSSigningAssets(ctx context.Context, tmp string, fields map[string]
 		}
 		_ = exec.Command("security", "delete-keychain", keychainPath).Run()
 	}
+	if err := runSecurity("set-keychain-settings", "-lut", "7200", keychainPath); err != nil {
+		cleanup()
+		return "", func() {}, err
+	}
 	if err := runSecurity("unlock-keychain", "-p", password, keychainPath); err != nil {
+		cleanup()
+		return "", func() {}, err
+	}
+	decoded, err := exec.CommandContext(ctx, "security", "cms", "-D", "-k", keychainPath, "-i", profilePath).Output()
+	if err != nil {
+		cleanup()
+		if exit, ok := err.(*exec.ExitError); ok {
+			return "", func() {}, fmt.Errorf("decode managed Apple provisioning profile: %s", strings.TrimSpace(string(exit.Stderr)))
+		}
+		return "", func() {}, fmt.Errorf("decode managed Apple provisioning profile: %w", err)
+	}
+	uuid, err := validateSigningProfile(decoded, certificate.Raw, cfg)
+	if err != nil {
+		cleanup()
+		return "", func() {}, err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		cleanup()
+		return "", func() {}, err
+	}
+	restoreProfile, err = installSigningProfile(home, uuid+extension, profile)
+	if err != nil {
 		cleanup()
 		return "", func() {}, err
 	}
@@ -575,16 +576,17 @@ func prepareIOSSigningAssets(ctx context.Context, tmp string, fields map[string]
 		cleanup()
 		return "", func() {}, err
 	}
+	_ = os.Remove(pfxPath)
 	if err := runSecurity("set-key-partition-list", "-S", "apple-tool:,apple:", "-s", "-k", password, keychainPath); err != nil {
 		cleanup()
 		return "", func() {}, err
 	}
 	transferred = true
-	return profileMetadata.UUID, cleanup, nil
+	return uuid, cleanup, nil
 }
 
 func parseSecurityKeychainList(raw []byte) []string {
-	fields := strings.Fields(string(raw))
+	fields := strings.Split(string(raw), "\n")
 	out := make([]string, 0, len(fields))
 	for _, field := range fields {
 		field = strings.Trim(strings.TrimSpace(field), `"`)
@@ -807,7 +809,7 @@ func runMobileBuildCommand(parent context.Context, dir, bin string, args []strin
 	}
 	ctx, cancel := context.WithTimeout(parent, 45*time.Minute)
 	defer cancel()
-	fmt.Fprintf(logW, "+ %s %s (cwd=%s)\n", bin, strings.Join(args, " "), dir)
+	fmt.Fprintf(logW, "+ %s %s (cwd=%s)\n", bin, strings.Join(redactCommandArgs(args), " "), dir)
 	cmd := newBuildCommand(ctx, bin, args...)
 	cmd.Dir = dir
 	cmd.Stdout = logW
@@ -997,7 +999,11 @@ func discoverFirstIOSScheme(ctx context.Context, root, containerFlag, containerP
 	return schemes[0], nil
 }
 
-func exportOptionsPlist(teamID string) string {
+func exportOptionsPlist(teamID, bundleID, profileUUID string) string {
+	signing := "<key>signingStyle</key><string>automatic</string>"
+	if profileUUID != "" && bundleID != "" {
+		signing = "<key>signingStyle</key><string>manual</string>\n  <key>provisioningProfiles</key><dict><key>" + xmlEscape(bundleID) + "</key><string>" + xmlEscape(profileUUID) + "</string></dict>"
+	}
 	team := ""
 	if teamID != "" {
 		team = "\n  <key>teamID</key><string>" + xmlEscape(teamID) + "</string>"
@@ -1007,7 +1013,7 @@ func exportOptionsPlist(teamID string) string {
 <plist version="1.0"><dict>
   <key>method</key><string>app-store-connect</string>
   <key>destination</key><string>export</string>
-  <key>signingStyle</key><string>automatic</string>
+  ` + signing + `
   <key>manageAppVersionAndBuildNumber</key><false/>
   <key>uploadSymbols</key><true/>` + team + `
 </dict></plist>

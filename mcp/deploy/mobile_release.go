@@ -1823,7 +1823,7 @@ func runCapturedCommandContext(parent context.Context, timeout time.Duration, di
 func redactCommandArgs(args []string) []string {
 	out := append([]string{}, args...)
 	for i := range out {
-		if i > 0 && (out[i-1] == "--p8-file-path" || out[i-1] == "-authenticationKeyPath") {
+		if i > 0 && (out[i-1] == "--p8-file-path" || out[i-1] == "-authenticationKeyPath" || out[i-1] == "-authenticationKeyID" || out[i-1] == "-authenticationKeyIssuerID" || out[i-1] == "--api-key" || out[i-1] == "--api-issuer") {
 			out[i] = "<private-key>"
 		}
 	}
@@ -1967,11 +1967,33 @@ func uploadApplePackage(ctx context.Context, primary, issuerID, keyID, privateKe
 	if err := os.WriteFile(keyPath, []byte(privateKey), 0o600); err != nil {
 		return "", err
 	}
-	args := []string{"altool", "--upload-package", primary, "--api-key", keyID, "--api-issuer", issuerID, "--p8-file-path", keyPath, "--output-format", "json", "--show-progress"}
+	args := []string{"altool", "--upload-package", primary, "--api-key", keyID, "--api-issuer", issuerID, "--p8-file-path", keyPath, "--output-format", "json"}
 	out, err := runCapturedCommandContext(ctx, 30*time.Minute, "", mobileBuildEnv(nil), logW, "xcrun", args...)
 	if err != nil {
 		return "", fmt.Errorf("App Store upload: %w", err)
 	}
-	deliveryID := findJSONKeyString(out, "delivery-id", "deliveryId", "deliveryUUID")
+	deliveryID := appleDeliveryID(out)
 	return deliveryID, nil
+}
+
+// altool can write progress or diagnostic lines alongside its JSON result.
+func appleDeliveryID(out []byte) string {
+	for len(out) > 0 {
+		out = bytes.TrimSpace(out)
+		if len(out) == 0 {
+			break
+		}
+		current := out
+		_, out, _ = bytes.Cut(out, []byte("\n"))
+		if current[0] != '{' {
+			continue
+		}
+		var raw json.RawMessage
+		if json.NewDecoder(bytes.NewReader(current)).Decode(&raw) == nil {
+			if id := findJSONKeyString(raw, "delivery-id", "deliveryId", "deliveryUUID", "delivery-id-string"); id != "" && id != "<nil>" {
+				return id
+			}
+		}
+	}
+	return ""
 }
