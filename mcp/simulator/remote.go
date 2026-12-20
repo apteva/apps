@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,17 +20,18 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const simulatorVersion = "0.1.26"
+const simulatorVersion = "0.1.27"
 
 var remoteHostLocks sync.Map // map[int64]*sync.Mutex
 
 type instanceSummary struct {
-	ID            int64  `json:"id"`
-	Name          string `json:"name"`
-	Status        string `json:"status"`
-	Provider      string `json:"provider"`
-	Platform      string `json:"platform"`
-	ResourceClass string `json:"resource_class"`
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	Provider  string `json:"provider"`
+	Platform  string `json:"platform"`
+	Connected *bool  `json:"connected"`
+	SSHUser   string `json:"ssh_user"`
 }
 
 type remoteWorkerClient struct {
@@ -71,15 +70,24 @@ func hostIDArg(args map[string]any, key string) int64 {
 	case int64:
 		return n
 	case float64:
+		if n != float64(int64(n)) {
+			return -1
+		}
 		return int64(n)
 	case json.Number:
-		i, _ := n.Int64()
+		i, err := n.Int64()
+		if err != nil {
+			return -1
+		}
 		return i
 	case string:
-		i, _ := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64)
+		if err != nil {
+			return -1
+		}
 		return i
 	default:
-		return 0
+		return -1
 	}
 }
 
@@ -88,9 +96,13 @@ func configuredHostID(ctx *sdk.AppCtx, platform string) int64 {
 		return 0
 	}
 	key := platform + "_host_id"
-	id, _ := strconv.ParseInt(strings.TrimSpace(ctx.Config().Get(key)), 10, 64)
-	if id < 0 {
+	raw := strings.TrimSpace(ctx.Config().Get(key))
+	if raw == "" {
 		return 0
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return -1
 	}
 	return id
 }
@@ -123,7 +135,10 @@ func workerNamespace() string {
 	return safeWorkerName(value)
 }
 
-func (a *App) ensureRemoteWorker(ctx *sdk.AppCtx, instanceID int64) (*remoteWorkerClient, error) {
+func (a *App) ensureRemoteWorker(ctx *sdk.AppCtx, instanceID int64, platform string) (*remoteWorkerClient, error) {
+	if platform != "ios" && platform != "android" {
+		return nil, errBadPlatform
+	}
 	if instanceID <= 0 {
 		return nil, errors.New("remote runner requires a positive Instances host id")
 	}
@@ -136,8 +151,11 @@ func (a *App) ensureRemoteWorker(ctx *sdk.AppCtx, instanceID int64) (*remoteWork
 	if err != nil {
 		return nil, fmt.Errorf("runner_unavailable: Instances host %d: %w", instanceID, err)
 	}
-	if err := validateRemoteInstance(inst); err != nil {
+	if err := validateRemoteInstance(inst, ctx.Config().Get("allowed_external_host_ids")); err != nil {
 		return nil, fmt.Errorf("runner_unavailable: Instances host %d: %w", instanceID, err)
+	}
+	if platform == "ios" && strings.EqualFold(strings.TrimSpace(inst.Platform), "linux") {
+		return nil, errors.New("host_unsupported: iOS Simulator requires macOS")
 	}
 	if inst.Status != "ready" {
 		return nil, fmt.Errorf("runner_unavailable: Instances host %d is %s", instanceID, inst.Status)
@@ -160,13 +178,13 @@ func (a *App) ensureRemoteWorker(ctx *sdk.AppCtx, instanceID int64) (*remoteWork
 		}
 	}
 	client, err := a.openRemoteWorkerTunnel(ctx, host)
-	if err == nil {
-		if healthErr := client.health(context.Background()); healthErr == nil {
-			_ = a.recordRemoteHealth(ctx, host, client)
-			return client, nil
-		}
+	if err != nil {
+		return nil, fmt.Errorf("runner_unavailable: open worker tunnel: %w", err)
 	}
-	if err := a.bootstrapRemoteWorker(ctx, host); err != nil {
+	if healthErr := client.health(context.Background()); healthErr == nil {
+		return client, nil
+	}
+	if err := a.bootstrapRemoteWorker(ctx, host, inst); err != nil {
 		_ = dbUpsertSimulatorHost(ctx.AppDB(), SimulatorHost{
 			InstanceID: host.InstanceID, InstanceName: inst.Name, WorkerPort: host.WorkerPort,
 			WorkerToken: host.WorkerToken, Status: "error", Error: err.Error(),
@@ -179,28 +197,51 @@ func (a *App) ensureRemoteWorker(ctx *sdk.AppCtx, instanceID int64) (*remoteWork
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		if err := client.health(context.Background()); err == nil {
-			_ = a.recordRemoteHealth(ctx, host, client)
+		healthErr := client.health(context.Background())
+		if healthErr == nil {
+			if err := a.recordRemoteHealth(ctx, host, client); err != nil {
+				return nil, fmt.Errorf("runner_unavailable: read worker capabilities: %w", err)
+			}
 			return client, nil
 		}
 		if time.Now().After(deadline) {
-			return nil, errors.New("runner_unavailable: remote worker did not become healthy within 20s")
+			return nil, fmt.Errorf("runner_unavailable: remote worker did not become healthy within 20s: %w", healthErr)
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
 }
 
-func validateRemoteInstance(inst *instanceSummary) error {
-	if inst == nil {
-		return errors.New("instance is required")
+func validateRemoteInstance(inst *instanceSummary, allowlist string) error {
+	if inst == nil || inst.ID <= 0 {
+		return errors.New("positive remote instance ID required")
 	}
 	provider := strings.ToLower(strings.TrimSpace(inst.Provider))
-	if provider == "" || provider == "local" || provider == "external" {
-		return fmt.Errorf("provider-managed VPS required, got provider %q", inst.Provider)
-	}
 	platform := strings.ToLower(strings.TrimSpace(inst.Platform))
-	if platform != "" && platform != "linux" && platform != "macos" {
+	if provider == "" || provider == "local" {
+		return errors.New("remote instance required")
+	}
+	if platform != "macos" && platform != "linux" && (platform != "" || provider == "external") {
 		return fmt.Errorf("simulator runner does not support platform %q", inst.Platform)
+	}
+	if provider == "external" {
+		approved := false
+		for _, field := range strings.Split(allowlist, ",") {
+			id, err := strconv.ParseInt(strings.TrimSpace(field), 10, 64)
+			if err != nil || id <= 0 {
+				approved = false
+				break
+			}
+			approved = approved || id == inst.ID
+		}
+		if !approved {
+			return fmt.Errorf("external host %d requires explicit approval in allowed_external_host_ids", inst.ID)
+		}
+		if inst.Connected == nil || !*inst.Connected {
+			return errors.New("external host offline or missing presence information (requires Instances >=0.18.0)")
+		}
+		if inst.SSHUser == "" || inst.SSHUser == "root" {
+			return errors.New("external runner requires a dedicated non-root SSH account")
+		}
 	}
 	return nil
 }
@@ -229,84 +270,14 @@ func (a *App) openRemoteWorkerTunnel(ctx *sdk.AppCtx, host *SimulatorHost) (*rem
 	if err != nil {
 		return nil, err
 	}
-	if out.LocalPort <= 0 || (out.LocalHost != "" && out.LocalHost != "127.0.0.1" && out.LocalHost != "localhost") {
+	if out.LocalPort <= 0 || out.LocalPort > 65535 || (out.LocalHost != "" && out.LocalHost != "127.0.0.1" && out.LocalHost != "localhost") {
 		return nil, errors.New("Instances returned an invalid tunnel endpoint")
 	}
 	return &remoteWorkerClient{
 		instanceID: host.InstanceID, hostName: host.InstanceName, targetPort: host.WorkerPort,
 		baseURL: fmt.Sprintf("http://127.0.0.1:%d", out.LocalPort), token: host.WorkerToken,
-		http: &http.Client{Timeout: 25 * time.Minute},
+		http: &http.Client{Timeout: 25 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
-}
-
-func (a *App) bootstrapRemoteWorker(ctx *sdk.AppCtx, host *SimulatorHost) error {
-	home, err := runInstanceCommand(ctx, host.InstanceID, `printf '%s' "$HOME"`, 15)
-	if err != nil {
-		return fmt.Errorf("resolve remote home: %w", err)
-	}
-	home = strings.TrimSpace(home)
-	if home == "" || !strings.HasPrefix(home, "/") {
-		return fmt.Errorf("remote HOME is not absolute: %q", home)
-	}
-	base := filepath.Join(home, ".apteva", "simulator-workers", workerNamespace())
-	configPath := filepath.Join(base, "config.json")
-	binaryPath := strings.TrimSpace(ctx.Config().Get("remote_worker_binary_path"))
-	if binaryPath == "" {
-		binaryPath = filepath.Join(base, "bin", "simulator")
-	} else if !filepath.IsAbs(binaryPath) {
-		return errors.New("remote_worker_binary_path must be absolute")
-	}
-	cfg := workerConfig{
-		Listen: fmt.Sprintf("127.0.0.1:%d", host.WorkerPort), Token: host.WorkerToken,
-		DataDir: filepath.Join(base, "data"), Version: simulatorVersion,
-		MaxSims: configuredMaxSims(ctx),
-	}
-	body, _ := json.Marshal(cfg)
-	var uploaded struct {
-		BytesWritten int `json:"bytes_written"`
-	}
-	if err := ctx.PlatformAPI().CallAppResult("instances", "instance_upload_file", map[string]any{
-		"id": host.InstanceID, "path": configPath,
-		"content_b64": base64.StdEncoding.EncodeToString(body),
-	}, &uploaded); err != nil {
-		return fmt.Errorf("upload worker config: %w", err)
-	}
-	if uploaded.BytesWritten != len(body) {
-		return fmt.Errorf("worker config upload wrote %d of %d bytes", uploaded.BytesWritten, len(body))
-	}
-	moduleRef := strings.TrimSpace(ctx.Config().Get("remote_worker_module_ref"))
-	if moduleRef == "" {
-		moduleRef = "simulator/v" + simulatorVersion
-	}
-	if !validWorkerModuleRef(moduleRef) {
-		return errors.New("remote_worker_module_ref contains invalid characters")
-	}
-	install := ""
-	if strings.TrimSpace(ctx.Config().Get("remote_worker_binary_path")) == "" {
-		resolveRef := "worker_ref=" + shellQuote(moduleRef) + "; "
-		if strings.HasPrefix(moduleRef, "simulator/v") {
-			// App releases use simulator/vX.Y.Z tags, while Go's nested-module
-			// resolver expects mcp/simulator/vX.Y.Z. Resolve the app tag to its
-			// immutable commit, then give that commit to go install.
-			resolveRef = "command -v git >/dev/null 2>&1 || { echo 'Git is required to resolve the simulator release'; exit 127; }; " +
-				"worker_ref=$(git ls-remote https://github.com/apteva/apps.git " + shellQuote("refs/tags/"+moduleRef+"^{}") + " | awk 'NR == 1 { print $1 }'); " +
-				"[ -n \"$worker_ref\" ] || { echo 'Simulator worker release tag was not found'; exit 1; }; "
-		}
-		install = "command -v go >/dev/null 2>&1 || { echo 'Go is required to install simulator-worker'; exit 127; }; " + resolveRef +
-			"mkdir -p " + shellQuote(filepath.Dir(binaryPath)) + "; " +
-			"GOBIN=" + shellQuote(filepath.Dir(binaryPath)) + " go install github.com/apteva/apps/mcp/simulator@\"$worker_ref\"; "
-	}
-	command := "set -eu; chmod 600 " + shellQuote(configPath) + "; " + install +
-		"test -x " + shellQuote(binaryPath) + "; " +
-		"if [ -f " + shellQuote(filepath.Join(base, "worker.pid")) + "]; then " +
-		"oldpid=$(cat " + shellQuote(filepath.Join(base, "worker.pid")) + " 2>/dev/null || true); " +
-		"if [ -n \"$oldpid\" ] && kill -0 \"$oldpid\" 2>/dev/null; then kill \"$oldpid\" || true; sleep 1; fi; fi; " +
-		"mkdir -p " + shellQuote(filepath.Join(base, "data")) + "; " +
-		"nohup " + shellQuote(binaryPath) + " --worker " + shellQuote(configPath) +
-		" >" + shellQuote(filepath.Join(base, "worker.log")) + " 2>&1 </dev/null & " +
-		"echo $! >" + shellQuote(filepath.Join(base, "worker.pid"))
-	_, err = runInstanceCommand(ctx, host.InstanceID, command, 180)
-	return err
 }
 
 func configuredMaxSims(ctx *sdk.AppCtx) int {

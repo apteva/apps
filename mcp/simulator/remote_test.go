@@ -94,7 +94,7 @@ func TestResolvedHostIDExplicitZeroOverridesConfiguredSelection(t *testing.T) {
 
 func TestNegativeHostIDIsRejected(t *testing.T) {
 	app := &App{}
-	if _, err := app.capabilitiesForHost(nil, -1); err == nil {
+	if _, err := app.capabilitiesForHost(nil, -1, "ios"); err == nil {
 		t.Fatal("expected a negative host id to be rejected")
 	}
 }
@@ -112,13 +112,13 @@ func TestWorkerModuleRefValidation(t *testing.T) {
 	}
 }
 
-func TestRemoteInstanceMustBeProviderManaged(t *testing.T) {
-	mac := &instanceSummary{ID: 7, Provider: "scaleway", Platform: "macos", ResourceClass: "bare_metal"}
-	if err := validateRemoteInstance(mac); err != nil {
+func TestRemoteInstanceDefaultPolicy(t *testing.T) {
+	mac := &instanceSummary{ID: 7, Provider: "scaleway", Platform: "macos"}
+	if err := validateRemoteInstance(mac, ""); err != nil {
 		t.Fatalf("provider-managed Scaleway Mac rejected: %v", err)
 	}
-	linux := &instanceSummary{ID: 8, Provider: "hetzner", Platform: "linux", ResourceClass: "virtual"}
-	if err := validateRemoteInstance(linux); err != nil {
+	linux := &instanceSummary{ID: 8, Provider: "hetzner", Platform: "linux"}
+	if err := validateRemoteInstance(linux, ""); err != nil {
 		t.Fatalf("provider-managed Linux VPS rejected: %v", err)
 	}
 	for _, inst := range []*instanceSummary{
@@ -126,8 +126,49 @@ func TestRemoteInstanceMustBeProviderManaged(t *testing.T) {
 		{ID: 10, Provider: "local", Platform: "macos"},
 		{ID: 11, Provider: "scaleway", Platform: "windows"},
 	} {
-		if err := validateRemoteInstance(inst); err == nil {
+		if err := validateRemoteInstance(inst, ""); err == nil {
 			t.Fatalf("expected unmanaged/unsupported host to be rejected: %+v", inst)
+		}
+	}
+}
+
+func TestExternalRunnerPolicy(t *testing.T) {
+	online, offline := true, false
+	host := instanceSummary{ID: 8, Provider: "external", Platform: "macos", Connected: &online, SSHUser: "runner"}
+	for _, platform := range []string{"macos", "linux"} {
+		host.Platform = platform
+		if err := validateRemoteInstance(&host, "3, 8, 11"); err != nil {
+			t.Fatalf("%s: %v", platform, err)
+		}
+	}
+	for _, raw := range []string{"", "18", "8,0", "8,-1", "8,", "8,garbage", "8.0", "*", "8,9223372036854775808"} {
+		if err := validateRemoteInstance(&host, raw); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+	for _, mutate := range []func(*instanceSummary){
+		func(h *instanceSummary) { h.ID = 0 },
+		func(h *instanceSummary) { h.Platform = "" },
+		func(h *instanceSummary) { h.Platform = "windows" },
+		func(h *instanceSummary) { h.Connected = &offline },
+		func(h *instanceSummary) { h.Connected = nil },
+		func(h *instanceSummary) { h.SSHUser = "root" },
+		func(h *instanceSummary) { h.SSHUser = "" },
+		func(h *instanceSummary) { h.Provider = "local" },
+		func(h *instanceSummary) { h.Provider = "" },
+	} {
+		h := host
+		mutate(&h)
+		if err := validateRemoteInstance(&h, "8"); err == nil {
+			t.Errorf("accepted %+v", h)
+		}
+	}
+}
+
+func TestInvalidHostCannotSelectLocalOrTruncate(t *testing.T) {
+	for _, input := range []any{"eight", "8.2", 8.2, true, nil, json.Number("2.5"), "99999999999999999999999"} {
+		if got := resolvedHostID(nil, map[string]any{"host_id": input}, "ios"); got >= 0 {
+			t.Errorf("host_id=%v resolved to %d", input, got)
 		}
 	}
 }

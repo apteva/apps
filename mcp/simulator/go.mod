@@ -1,9 +1,9 @@
 module github.com/apteva/apps/mcp/simulator
 
-go 1.25.0
+go 1.25.1
 
 require (
-	github.com/apteva/app-sdk v0.43.0
+	github.com/apteva/app-sdk v0.132.0
 	github.com/gorilla/websocket v1.5.0
 	modernc.org/sqlite v1.50.0
 )

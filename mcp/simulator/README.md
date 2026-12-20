@@ -44,30 +44,84 @@ xcodebuild -downloadPlatform iOS
 
 ## Optional remote runners
 
-Install and bind the Instances app, then provision compute with
-`instance_create`. Simulator accepts provider-managed Instances only: Linux or
-macOS VPS/bare-metal resources created through a configured provider adapter.
-For iOS, select a ready `platform=macos` instance such as Scaleway Apple
-silicon. Arbitrary externally registered SSH hosts are not supported.
+Install Instances alongside Simulator. Keep `ios_host_id` and
+`android_host_id` at `0` for local execution. Select a ready provider-managed
+machine in either setting to run that platform remotely. A per-operation
+`host_id` overrides the selection, including an explicit `0` for local use.
 
-Choose that instance in Simulator's optional `ios_host_id` or
-`android_host_id` setting. A single operation can override the configured host
-with `host_id`; omit it to use the platform setting, and leave both unset for
-the original local behavior.
+### External Mac or Linux host
 
-Simulator bootstraps an authenticated, loopback-only worker on the selected
-host and reaches it through an Instances SSH tunnel. Device control, builds,
-artifacts, screenshots, logs, and live WebSockets stay on that runner. Public
-stream URLs still terminate at the Simulator app, which proxies the selected
-worker without exposing it publicly.
+1. Register the machine in Instances v0.18.0 or newer. Use direct SSH or
+   `reverse_tunnel` for a Mac behind a router. Leave public SSH off.
+2. Use a dedicated non-root SSH account. Confirm that Instances reports
+   `status=ready`, `connected=true` and the expected OS. For iOS, check
+   `xcodebuild -version` and `xcrun simctl list runtimes` as this account.
+   Android requires the SDK, emulator and a compatible system image.
+3. In the project's Simulator settings, enter the approved external IDs as a
+   comma-separated string. For example, to run iOS on external Mac #8 and
+   Android locally, use these values.
 
-By default the bootstrap resolves the immutable `simulator/v0.1.26` app release
-tag and uses the remote Go toolchain to install that exact commit. Set
-`remote_worker_binary_path` when the matching worker binary is already
-installed, or change `remote_worker_module_ref` to a Go revision for
-development. Remote iOS hosts still need
-Xcode and an installed Simulator runtime; remote Android hosts need the Android
-SDK/emulator and an appropriate system image.
+   ```yaml
+   ios_host_id: "8"
+   android_host_id: "0"
+   allowed_external_host_ids: "8"
+   remote_worker_binary_path: ""
+   remote_worker_module_ref: ""
+   ```
+
+4. Run `sims_capabilities` to provision the selected runner, then `sims_run`
+   with a trusted project. Use `sims_screenshot` and the returned stream URL
+   to verify the app. Shut down the simulator with `sims_shutdown`.
+
+An empty or malformed allowlist denies all external hosts. This check also
+applies to explicit overrides and previously saved devices. The Instances
+local row cannot serve as a remote runner. To revoke access, shut down active
+simulators and disconnect streams before removing the ID. Removing an ID
+blocks subsequent requests but does not stop existing processes.
+
+**Only approve hosts for trusted projects.** Xcode and Gradle run project
+build scripts with the SSH user's filesystem and network access. Keep
+credentials and personal files out of this account. The worker does not need
+sudo. Initial machine enrollment and installing SDKs may require an administrator.
+
+### Worker installation
+
+Simulator detects the OS and architecture over Instances, downloads the
+matching GitHub release binary using `net.egress`, verifies its pinned SHA-256,
+and uploads it compressed through Instances. The host needs `gzip` and
+`sha256sum` or `shasum`. Simulator checks the digest again before replacing
+the executable under `~/.apteva/simulator-workers/<install-id>/bin/`.
+A cached binary with a matching digest works offline. A missing release or
+a failed check stops provisioning.
+
+The worker listens on loopback. Simulator checks its bearer-authenticated
+health endpoint for the expected version and protocol over an Instances SSH
+tunnel. The Simulator and Instances sidecars must share access to the tunnel's
+loopback endpoint. Builds, artifacts, and devices stay on the runner.
+The Simulator app proxies the live WebSocket. iOS supports native JPEG
+streaming without IDB. Interactive input needs IDB and its companion.
+
+For offline setup, set `remote_worker_binary_path` to an absolute path to a
+matching executable. For development, a custom Go revision in
+`remote_worker_module_ref` requests a remote Go build. Legacy `simulator/v*`
+defaults select the current verified release. A preinstalled path takes precedence.
+
+### Publishing workers
+
+With Go 1.26.8, run these commands from `mcp/simulator` after updating
+`simulatorVersion` and the manifest version and source ref.
+
+```sh
+./build-workers.sh dist
+cp dist/workers.sha256 workers.sha256
+GOWORK=off go test -race ./...
+GOWORK=off go vet ./...
+```
+
+Commit the checksum file with the source. The Simulator workflow rebuilds
+all four targets and compares their digests on pull requests and release tags.
+A matching `simulator/vX.Y.Z` tag publishes the binaries and checksums to
+GitHub Releases. Verify the assets before advertising the update in the registry.
 
 ## MCP tools
 

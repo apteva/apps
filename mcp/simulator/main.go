@@ -23,6 +23,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"os"
@@ -34,144 +35,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// ─── Embedded manifest ─────────────────────────────────────────────
-//
-// Mirrors apteva.yaml at the app root. The on-disk file is what the
-// platform's source-installer registers with on first install; the
-// embedded copy here is what the running sidecar validates against
-// at boot via sdk.Run. Keep them in lockstep — manifest_test.go
-// catches drift in the tool list, but the rest is on us.
-
-const manifestYAML = `schema: apteva-app/v1
-name: simulator
-display_name: Apteva Simulator
-version: 0.1.26
-description: |
-  iOS and Android simulators on demand. Boot a device, build a repo's
-  source into an artifact, install + launch on a headless emulator or
-  Simulator, stream the screen back to the browser, relay touch + key
-  input. Called by the Code app on repos_dev_start for mobile repos;
-  usable standalone for any flow that produces a mobile artifact.
-author: Apteva
-icon: /ui/icon.svg
-icon_style: monochrome
-tags: [mobile, simulator, emulator, ios, android, dev]
-scopes: [project]
-min_apteva_version: "0.10.0"
-requires:
-  permissions:
-    - db.write.app
-    - platform.apps.call
-  apps:
-    - name: instances
-      version: ">=0.4.25"
-      optional: true
-      reason: optional provider-managed remote simulator compute, worker bootstrap, and SSH tunnels
-  binaries:
-    - name: adb
-      executables: [adb]
-      required: false
-      hint: "Required for Android boot, install, live view, and input. Install Android Platform Tools with sdkmanager platform-tools or brew install --cask android-platform-tools."
-      sources: {}
-    - name: android-emulator
-      executables: [emulator]
-      required: false
-      hint: "Required for Android boot. Install with sdkmanager emulator."
-      sources: {}
-    - name: android-command-line-tools
-      executables: [avdmanager]
-      required: false
-      hint: "Required for Android AVD creation. Install Android Command-line Tools with sdkmanager cmdline-tools;latest."
-      sources: {}
-    - name: android-build-tools
-      executables: [aapt]
-      required: false
-      hint: "Required to read APK package ids after build. Install Android Build Tools with sdkmanager build-tools;35.0.0 and add build-tools to PATH."
-      sources: {}
-    - name: java
-      executables: [java]
-      required: false
-      hint: "Required for Android Gradle builds. Install a JDK 17 or newer."
-      sources: {}
-    - name: gradle
-      executables: [gradle]
-      required: false
-      hint: "Optional when the Android repo includes ./gradlew; otherwise required for Android builds."
-      sources: {}
-    - name: idb
-      version: "1.1.7"
-      executables: [idb]
-      required: false
-      hint: "Optional for iOS clicks, swipes, keyboard input, and high-FPS streaming. Install with pipx install fb-idb; native simctl screenshot streaming works without it."
-      sources: {}
-    - name: idb-companion
-      version: "1.1.8"
-      executables: [idb_companion]
-      required: false
-      hint: "Optional companion for idb input and high-FPS streaming. Install with brew install idb-companion; native simctl screenshot streaming works without it."
-      sources: {}
-provides:
-  http_routes:
-    - prefix: /
-  mcp_tools:
-    - { name: sims_capabilities, description: "Report host-level support for android + ios." }
-    - { name: sims_list,         description: "List sims known to this project." }
-    - { name: sims_boot,         description: "Boot an emulator (android) or Simulator (ios). Auto-creates the device if none matches." }
-    - { name: sims_shutdown,     description: "Shut down a sim. Idempotent." }
-    - { name: sims_build,        description: "Build a repo source archive into an APK or .app bundle." }
-    - { name: sims_install,      description: "Install a previously-built artifact onto a booted sim." }
-    - { name: sims_launch,       description: "Launch an installed bundle on a booted sim." }
-    - { name: sims_run,          description: "Composite — boot, build, install, launch, mint stream URL." }
-    - { name: sims_input,        description: "Forward a tap/swipe/key/text event to a booted sim." }
-    - { name: sims_logs,         description: "Tail device console (logcat / idb log)." }
-    - { name: sims_screenshot,   description: "One-off PNG capture from a booted sim." }
-    - { name: sims_stream_url,   description: "Mint a short-lived WebSocket URL for live streaming + input." }
-  ui_panels:
-    - { slot: project.page, label: "Simulator", icon: smartphone, entry: /ui/SimulatorPanel.mjs }
-runtime:
-  kind: source
-  source:
-    repo: github.com/apteva/apps
-    ref: main
-    entry: mcp/simulator
-  port: 8090
-  health_check: /health
-db:
-  driver: sqlite
-  path: /data/simulator.db
-  migrations: migrations/
-config_schema:
-  - name: android_host_id
-    type: select_from_app
-    app: instances
-    discovery: { route: /api/instances, response_path: instances, value_field: id, label_field: name }
-    fallback: text
-    default: "0"
-    label: Android simulator host
-    description: "0 runs locally; a positive Instances id runs Android remotely."
-  - name: ios_host_id
-    type: select_from_app
-    app: instances
-    discovery: { route: /api/instances, response_path: instances, value_field: id, label_field: name }
-    fallback: text
-    default: "0"
-    label: iOS simulator host
-    description: "0 runs locally; a positive Instances id selects a provider-managed macOS host such as Scaleway Apple silicon."
-  - { name: android_image,         type: text, label: "Android system image",   description: "SDK Manager-style identifier used by auto-created AVDs.", default: "system-images;android-34;google_apis;x86_64" }
-  - { name: android_device_type,   type: text, label: "Android device profile", description: "avdmanager device profile name.", default: "pixel_6" }
-  - { name: emulator_extra_args,   type: text, label: "Extra emulator args",    description: "Appended verbatim to every emulator boot.", default: "-no-window -no-audio -no-snapshot-save" }
-  - { name: gradle_extra_args,     type: text, label: "Extra gradle args",      description: "Appended to every gradle build.", default: "" }
-  - { name: ios_runtime,           type: text, label: "Default iOS runtime",    description: "simctl runtime id (e.g. iOS-17-5). Empty = newest installed.", default: "" }
-  - { name: ios_device_type,       type: text, label: "Default iOS device",     description: "simctl device-type id.", default: "iPhone-15-Pro" }
-  - { name: xcodebuild_extra_args, type: text, label: "Extra xcodebuild args",  description: "Appended to every xcodebuild invocation.", default: "" }
-  - { name: build_env_allowlist,    type: text, label: "Build secret env allowlist", description: "Comma-separated sensitive environment variable names explicitly allowed in project build processes. APTEVA_* variables are always blocked.", default: "" }
-  - { name: idb_companion_path,    type: text, label: "idb_companion path",     description: "Override the PATH lookup. Empty = use PATH.", default: "" }
-  - { name: max_concurrent_sims,   type: text, label: "Max booted sims",        description: "Global cap across android + ios.", default: "2" }
-  - { name: stream_codec,          type: text, label: "Stream codec",           description: "h264 is the only supported value in v0.1.", default: "h264" }
-  - { name: remote_worker_binary_path, type: text, label: "Remote worker binary path", description: "Optional preinstalled simulator binary path on remote hosts. Empty installs from the app module with Go.", default: "" }
-  - { name: remote_worker_module_ref, type: text, label: "Remote worker module ref", description: "Immutable app release tag or Go revision used to install the remote worker when no binary path is configured.", default: "simulator/v0.1.26" }
-upgrade_policy: auto-patch
-`
+//go:embed apteva.yaml
+var manifestYAML []byte
 
 // ─── App ────────────────────────────────────────────────────────────
 
@@ -200,7 +65,7 @@ type activeStream struct {
 }
 
 func (a *App) Manifest() sdk.Manifest {
-	m, err := sdk.ParseManifest([]byte(manifestYAML))
+	m, err := sdk.ParseManifest(manifestYAML)
 	if err != nil {
 		panic("invalid embedded manifest: " + err.Error())
 	}
