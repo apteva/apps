@@ -20,7 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const simulatorVersion = "0.1.29"
+const simulatorVersion = "0.1.30"
 
 var remoteHostLocks sync.Map // map[int64]*sync.Mutex
 
@@ -35,6 +35,7 @@ type instanceSummary struct {
 }
 
 type remoteWorkerClient struct {
+	idle       idlePolicy
 	instanceID int64
 	hostName   string
 	targetPort int
@@ -182,7 +183,7 @@ func (a *App) ensureRemoteWorker(ctx *sdk.AppCtx, instanceID int64, platform str
 		return nil, fmt.Errorf("runner_unavailable: open worker tunnel: %w", err)
 	}
 	if healthErr := client.health(context.Background()); healthErr == nil {
-		return client, nil
+		return client, client.syncIdle(configuredIdlePolicy(ctx))
 	}
 	if err := a.bootstrapRemoteWorker(ctx, host, inst); err != nil {
 		_ = dbUpsertSimulatorHost(ctx.AppDB(), SimulatorHost{
@@ -344,9 +345,10 @@ func (c *remoteWorkerClient) health(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var out struct {
-		OK       bool   `json:"ok"`
-		Protocol string `json:"protocol"`
-		Version  string `json:"version"`
+		OK       bool       `json:"ok"`
+		Protocol string     `json:"protocol"`
+		Version  string     `json:"version"`
+		Idle     idlePolicy `json:"idle"`
 	}
 	if err := c.getJSON(ctx, "/v1/health", &out); err != nil {
 		return err
@@ -357,7 +359,17 @@ func (c *remoteWorkerClient) health(ctx context.Context) error {
 	if out.Version != simulatorVersion {
 		return fmt.Errorf("remote worker version %q, want %q", out.Version, simulatorVersion)
 	}
+	c.idle = out.Idle
 	return nil
+}
+
+func (c *remoteWorkerClient) syncIdle(policy idlePolicy) error {
+	if c.idle == policy {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return c.postJSON(ctx, "/v1/idle", policy, nil)
 }
 
 func (c *remoteWorkerClient) request(ctx context.Context, method, path string, input any) (*http.Response, error) {

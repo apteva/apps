@@ -111,6 +111,9 @@ func (a *App) toolSimsStreamURL() sdk.Tool {
 			if sim == nil || sim.Status != "booted" {
 				return nil, fmt.Errorf("sim %q not booted", simID)
 			}
+			if sim.IsRemote() && a.refreshSimStatus(sim).Status != "booted" {
+				return nil, errNotBooted
+			}
 			if err := a.capabilityCheckForHost(ctx, sim.Platform, sim.InstanceID, false, true); err != nil {
 				return nil, err
 			}

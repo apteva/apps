@@ -179,6 +179,36 @@ the panel without echoing typed text or command output.
 restarts it behind the same WebSocket, so Code and Simulator panels keep a
 continuous session without reconnecting.
 
+### Idle shutdown
+
+Simulator v0.1.30 shuts down idle iOS simulators and Android emulators
+without erasing the devices or their installed apps. Boot the same device
+to use it again. Save any in-memory work before leaving it unattended.
+
+| Install setting | Default | Behavior |
+|---|---|---|
+| `auto_shutdown_enabled` | `true` | Turn off for unattended workloads that need a continuously booted device. |
+| `idle_timeout_minutes` | `10` | Whole minutes from 1 through 1440. Invalid values use 10 minutes. |
+| `cleanup_idb_on_shutdown` | `true` | Stop the IDB CLI companion for this iOS device on manual and automatic shutdown. |
+
+Boot or reuse, input, screenshots, device logs, builds, installs and launches
+reset the timer. In-flight operations hold the device awake until completion.
+A passive live view, automatic reconnects and device status polling do not
+count as activity. The Simulator panel closes the live socket while the tab
+is hidden and reconnects when visible if the device is still running.
+
+Each host checks for idle devices every five seconds. The Instances worker
+uses its last synced settings even while disconnected. Changes sync on the
+next worker connection. On restart, recovered devices get a fresh timeout.
+The app updates the run status and revokes stream tokens when it observes
+remote shutdown. The worker refuses streams and commands for stopped devices.
+
+IDB cleanup checks the runner account, simulator UDID, executable and
+per-device socket before signaling a companion. Other simulators and
+standalone IDB servers are left running. Simulator also asks IDB to forget
+the device connection so the next boot can create a fresh socket. Cold IDB
+startup can take a few seconds after reboot.
+
 ### Persistent iOS input
 
 On the runner, Simulator starts `idb shell --no-prompt --udid <device>`

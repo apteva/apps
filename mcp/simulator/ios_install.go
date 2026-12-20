@@ -27,7 +27,9 @@ func installIOSApp(udid, appPath string) error {
 // pid (simctl prints "<bundle>: <pid>") on success — useful for log
 // predicate filtering, though we don't require it.
 func launchIOS(udid, bundleID string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	// After idle shutdown a cold simulator can take over 20s to return
+	// the launch receipt, even when the application is already running.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "xcrun", "simctl", "launch", udid, bundleID).CombinedOutput()
 	if err != nil {

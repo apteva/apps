@@ -20,6 +20,10 @@ import (
 
 const idbIdleTimeout = 30 * time.Second
 
+// Recreating a companion after device shutdown can exceed the normal
+// five-second command deadline. Only the initial probe/frame waits longer.
+const idbStartupTimeout = 15 * time.Second
+
 // One session per device, shared by live viewers and HTTP/tool input.
 // The pool lock is never held across device I/O.
 type idbPool struct {
@@ -181,7 +185,7 @@ func startIDBShell(ctx context.Context, udid string) (*idbShell, error) {
 	}
 	c := &idbShell{cmd: cmd, in: in, out: out, reader: bufio.NewReaderSize(out, 64<<10), done: make(chan struct{})}
 	go func() { _ = cmd.Wait(); close(c.done) }()
-	if err := c.command("describe --json", 5*time.Second, true); err != nil {
+	if err := c.command("describe --json", idbStartupTimeout, true); err != nil {
 		c.close()
 		return nil, err
 	}

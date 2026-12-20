@@ -152,7 +152,7 @@ export function DeviceFrame({
     };
 
     const connect = () => {
-      if (closed) return;
+      if (closed || document.hidden || wsRef.current) return;
       closeDecoder();
       setStatus(reconnectAttempt === 0 ? "connecting" : "reconnecting");
       setErrMsg("");
@@ -224,18 +224,30 @@ export function DeviceFrame({
       };
     };
 
-    connect();
+    const pause = () => {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      const socket = wsRef.current;
+      wsRef.current = null;
+      dragStart.current = null;
+      socket?.close();
+      closeDecoder();
+    };
+    const syncVisibility = () => {
+      if (document.hidden) {
+        pause();
+        setStatus("closed");
+      } else {
+        connect();
+      }
+    };
+    document.addEventListener("visibilitychange", syncVisibility);
+    syncVisibility();
 
     return () => {
       closed = true;
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      try {
-        wsRef.current?.close();
-      } catch {
-        /* noop */
-      }
-      wsRef.current = null;
-      closeDecoder();
+      document.removeEventListener("visibilitychange", syncVisibility);
+      pause();
     };
   }, [streamUrl]);
 

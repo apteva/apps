@@ -116,6 +116,9 @@ func (s *simSupervisor) reconcileOrphans(ctx *sdk.AppCtx) error {
 		}
 		alive := s.probeAlive(row)
 		if alive {
+			if row.Status == "booted" {
+				s.app.idle.booted(row.ID)
+			}
 			continue
 		}
 		_ = dbUpdateSim(ctx.AppDB(), row.ID, map[string]any{
@@ -147,7 +150,13 @@ func (s *simSupervisor) probeAlive(row Sim) bool {
 // android_/ios_ files; this just dispatches.
 func (s *simSupervisor) stopAll() {
 	for _, p := range s.snapshot() {
-		s.shutdownProcess(p)
+		if p.Platform == "ios" {
+			if err := s.app.stopIOSDevice(p.SimID); err != nil {
+				s.app.appCtx.Logger().Warn("shutdown iOS device", "err", err)
+			}
+		} else {
+			s.shutdownProcess(p)
+		}
 	}
 }
 

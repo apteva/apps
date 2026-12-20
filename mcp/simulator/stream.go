@@ -120,6 +120,11 @@ func (a *App) runStreamSession(sim *Sim, conn *websocket.Conn, opts iosStreamOpt
 	defer cancel()
 	endSession := a.beginStream(sim.ID, cancel)
 	defer endSession()
+	// Register the cancel function before checking the shutdown gate.
+	// A passive viewer must not hold an activity reference.
+	if !a.idle.canStream(sim.ID) {
+		return
+	}
 
 	var writeMu sync.Mutex
 	writeJSON := func(v any) error {
@@ -260,6 +265,11 @@ func (a *App) sendInput(sim *Sim, ev inputEvent) error {
 	if err := validateInputEvent(ev); err != nil {
 		return err
 	}
+	release, err := a.idle.begin(sim.ID)
+	if err != nil {
+		return err
+	}
+	defer release()
 	switch sim.Platform {
 	case "android":
 		return androidSendInput(sim.Serial, ev)

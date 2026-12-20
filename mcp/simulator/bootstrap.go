@@ -127,7 +127,7 @@ func (a *App) bootstrapRemoteWorker(ctx *sdk.AppCtx, host *SimulatorHost, inst *
 	}
 	cfg := workerConfig{
 		Listen: fmt.Sprintf("127.0.0.1:%d", host.WorkerPort), Token: host.WorkerToken,
-		DataDir: path.Join(base, "data"), Version: simulatorVersion, MaxSims: configuredMaxSims(ctx),
+		DataDir: path.Join(base, "data"), Version: simulatorVersion, MaxSims: configuredMaxSims(ctx), Idle: configuredIdlePolicy(ctx),
 	}
 	body, err := json.Marshal(cfg)
 	if err != nil {
