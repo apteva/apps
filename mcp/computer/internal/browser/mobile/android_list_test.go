@@ -232,7 +232,8 @@ func TestAndroidInputLimits(t *testing.T) {
 	}{
 		{"native_type", "hello", nil, true},
 		{"native_type", "Café", nil, false},
-		{"native_type", strings.Repeat("a", 257), nil, false},
+		{"native_type", strings.Repeat("a", 3000), nil, true},
+		{"native_type", strings.Repeat("a", 3001), nil, false},
 		{"native_replace", "Café ’ 💬", resizable, true},
 		{"native_replace", "Café", old, false},
 		{"native_replace", long, resizable, true},

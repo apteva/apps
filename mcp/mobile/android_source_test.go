@@ -81,10 +81,37 @@ func TestAndroidSourceJarCarriesUIAttributes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"checkable", "checked", "selected", "scrollable", "hint", "showing-hint-text", "getHintText"} {
+	for _, name := range []string{"checkable", "checked", "selected", "scrollable", "hint", "showing-hint-text", "getHintText", "multi-line", "isMultiLine"} {
 		// dex string data: ULEB128 length byte, then the bytes, then NUL.
 		if !bytes.Contains(dex, append(append([]byte{byte(len(name))}, name...), 0)) {
 			t.Fatalf("source.dex.jar lacks %q; rebuild with android-source/build.py", name)
 		}
+	}
+}
+
+func TestADBMultilineTypingActions(t *testing.T) {
+	d := newDrivers(runnerConfig{})
+	var commands []string
+	d.command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		commands = append(commands, args[len(args)-1])
+		return nil, nil
+	}
+	s := Session{ID: "test", Device: Device{Driver: "adb", UDID: "phone", Platform: "android"}}
+	for _, args := range []map[string]any{{"text": "a  b"}, {"text": "  "}, {"key": "enter"}} {
+		action := "text"
+		if args["key"] != nil {
+			action = "key"
+		}
+		if _, err := d.Action(context.Background(), s, action, args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, invalid := range []string{"", "a\nb", "50%", "café"} {
+		if _, err := d.Action(context.Background(), s, "text", map[string]any{"text": invalid}); err == nil {
+			t.Fatalf("accepted %q", invalid)
+		}
+	}
+	if len(commands) != 3 || !strings.Contains(commands[0], "'a%s%sb'") || !strings.Contains(commands[1], "'%s%s'") || !strings.Contains(commands[2], "'keyevent' '66'") {
+		t.Fatal(commands)
 	}
 }

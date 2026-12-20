@@ -45,7 +45,37 @@ func screenCoordinate(v any, templates bool) (int, error) {
 	}
 	return int(n), nil
 }
+
+// A saved context may not reveal its platform until it is resolved. Accept
+// either platform's input then, and recheck with the resolved device.
+func validateNativeType(text, platform string) error {
+	iosText := len(text) > 0 && len(text) <= 256 && !strings.ContainsAny(text, "\r\n\t\b")
+	if platform == "ios" {
+		if !iosText {
+			return errors.New("iOS native_type requires 1–256 bytes of single-line text")
+		}
+		return nil
+	}
+	if platform == "" && iosText {
+		return nil
+	}
+	if len(text) == 0 || len(text) > 3000 {
+		return errors.New("Android native_type requires 1–3000 bytes of printable ASCII excluding percent, with LF line breaks allowed")
+	}
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if b != '\n' && (b < 32 || b > 126 || b == '%') {
+			return errors.New("Android native_type accepts 1–3000 bytes of printable ASCII excluding percent and allows LF line breaks; use native_replace for single-line Unicode or percent")
+		}
+	}
+	return nil
+}
+
 func validateScreenStep(step actorStep, templates bool) error {
+	return validateScreenStepForPlatform(step, templates, "")
+}
+
+func validateScreenStepForPlatform(step actorStep, templates bool, platform string) error {
 	if len(step.NativeValues) > 12 {
 		return errors.New("at most 12 native value guards are supported")
 	}
@@ -93,8 +123,8 @@ func validateScreenStep(step actorStep, templates bool) error {
 		if step.Action == "native_type_private" && step.Mode != "" && (!keypadSecret || step.NativeTarget != "") {
 			return errors.New("private input mode must be keypad with screen markers and no native_target")
 		}
-		if step.Action == "native_type" && (step.Text == "" || len(step.Text) > 256 || strings.ContainsAny(step.Text, "\r\n\t\b")) {
-			return errors.New("native_type requires 1–256 bytes of single-line text")
+		if step.Action == "native_type" {
+			return validateNativeType(step.Text, platform)
 		}
 		if step.Action == "native_replace" && (step.Text == "" || len(step.Text) > maxNativeReplaceBytes || strings.ContainsAny(step.Text, "\r\n\t\b")) {
 			return fmt.Errorf("native_replace requires 1–%d bytes of single-line text", maxNativeReplaceBytes)
@@ -163,6 +193,14 @@ func validateMobileActor(def actorDefinition, templates bool) error {
 		}
 	}
 	for i, s := range def.Steps {
+		platform := def.SelectedPlatform
+		if s.Action == "native_type" {
+			resolved, err := actorBrowserPlatform(b)
+			if err != nil {
+				return err
+			}
+			platform = firstNonEmpty(resolved, platform)
+		}
 		if (s.Action == "goto" || s.Action == "open") && s.Optional {
 			return errors.New("Mobile session opening and capability checks cannot be optional")
 		}
@@ -181,7 +219,7 @@ func validateMobileActor(def actorDefinition, templates bool) error {
 		if s.OnceKey != "" && (s.Optional || strings.TrimSpace(s.OnceKey) == "" || len(s.OnceKey) > 200) {
 			return fmt.Errorf("steps[%d]: a once_key native_tap must not be optional and needs a key of 1–200 bytes", i)
 		}
-		if err := validateScreenStep(s, templates); err != nil {
+		if err := validateScreenStepForPlatform(s, templates, platform); err != nil {
 			return fmt.Errorf("steps[%d]: %w", i, err)
 		}
 	}
@@ -322,6 +360,11 @@ func validateMobileCapabilities(def actorDefinition, session *browserSession) er
 		return errors.New("Computer opened an unexpected Mobile device")
 	}
 	for _, s := range def.Steps {
+		if s.Action == "native_type" {
+			if err := validateNativeType(s.Text, session.Target.Platform); err != nil {
+				return err
+			}
+		}
 		if action := mobileComputerAction(s); action != "" && !hasCapability(c.Actions, action) {
 			return fmt.Errorf("Mobile does not support action %s", s.Action)
 		}
@@ -338,7 +381,11 @@ func (e *actorExecution) screenInteract(step actorStep) error {
 	if e.session == nil || e.session.Backend != "mobile" {
 		return errors.New("screen input requires an open Mobile session")
 	}
-	if err := validateScreenStep(step, false); err != nil {
+	platform := e.definition.SelectedPlatform
+	if e.session.Target != nil {
+		platform = firstNonEmpty(e.session.Target.Platform, platform)
+	}
+	if err := validateScreenStepForPlatform(step, false, platform); err != nil {
 		return err
 	}
 	if step.Action == "native_type_private" && step.Mode == "keypad" {

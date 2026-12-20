@@ -136,6 +136,7 @@ type androidNode struct {
 	x, y, w, h                                     int
 	enabled, visible, password, focused, clickable bool
 	checkable, checked, selected, scrollable       bool
+	multiline                                      bool
 	// stateKnown is false when the UI source predates selection state
 	// (Mobile < 0.8.0); a missing checked attribute must never read as false.
 	stateKnown bool
@@ -203,6 +204,7 @@ func androidTree(source, app string, width, height int) ([]androidNode, error) {
 				}
 				n.value = ""
 			}
+			n.multiline = a["multi-line"] == "true"
 			_, n.stateKnown = a["checkable"]
 			n.checkable, n.checked, n.selected, n.scrollable = a["checkable"] == "true", a["checked"] == "true", a["selected"] == "true", a["scrollable"] == "true"
 			x2, y2 := 0, 0
@@ -339,7 +341,7 @@ func matchAndroidChecked(nodes []androidNode, required []string, target string, 
 	}
 	for field, value := range values {
 		n, err := find(field, false, false)
-		if err != nil || n.password || n.value != value {
+		if err != nil || n.password || !n.matchesValue(value) {
 			return androidNode{}, errors.New("native field value guard did not match")
 		}
 	}
@@ -534,7 +536,11 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 		if inList {
 			return matchAndroidInList(nodes, required, target, opts.Container, tap, values, checked)
 		}
-		return matchAndroidChecked(nodes, required, target, action == "native_tap_badged", tap, values, checked)
+		field, err := matchAndroidChecked(nodes, required, target, action == "native_tap_badged", tap, values, checked)
+		if err == nil && action == "native_type" && field.focused && !sameFocusedField(nodes, field, field.value) {
+			return androidNode{}, errors.New("native typing requires one focused editable field")
+		}
+		return field, err
 	}
 	observe := func() (androidNode, error) { return observeWith(opts.Checked) }
 	if scrolling {
@@ -595,6 +601,10 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 	if typing && (!androidEditableClass(node.kind) || (action == "native_type" && node.value != "")) {
 		return "", errors.New("native input requires a regular editable field; use replacement for nonempty text")
 	}
+	multiline := action == "native_type" && strings.Contains(text, "\n")
+	if multiline && !node.multiline {
+		return "", errors.New("native_type with line breaks requires a confirmed multiline Android field (Mobile 0.14.0+)")
+	}
 	var out any
 	if err = c.invoke(c.ctx(), "mobile_action", map[string]any{"session_id": c.lease.ID, "action": "tap", "x": (float64(node.x) + float64(node.w)/2) / float64(c.display.Width), "y": (float64(node.y) + float64(node.h)/2) / float64(c.display.Height)}, &out); err != nil {
 		return "", err
@@ -603,20 +613,8 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 		return "", nil
 	}
 	focused, err := observe()
-	if err != nil || !focused.focused || focused.id != node.id || focused.kind != node.kind || focused.value != node.value {
+	if err != nil || !focused.focused || focused.password || (multiline && !focused.multiline) || focused.id != node.id || focused.kind != node.kind || focused.value != node.value {
 		return "", errors.New("native field changed after focus; no text sent")
-	}
-	args := map[string]any{"session_id": c.lease.ID, "action": "text", "text": text}
-	if action == "native_replace" || clearing {
-		args["replace"] = true
-		args["expected_package"] = app
-		args["expected_resource_id"] = node.id
-		args["expected_current"] = focused.value
-		args["expected_class"] = focused.kind
-		args["expected_bounds"] = fmt.Sprintf("[%d,%d][%d,%d]", focused.x, focused.y, focused.x+focused.w, focused.y+focused.h)
-	}
-	if err = c.invoke(c.ctx(), "mobile_action", args, &out); err != nil {
-		return "", err
 	}
 	// Confirm the text landed in the field that was typed into. Its selector
 	// may no longer match (a placeholder such as "Add a comment..." disappears
@@ -629,14 +627,6 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 			rest[field] = value
 		}
 	}
-	source, err := c.nativeSource()
-	if err != nil {
-		return "", errors.New("native field value was not confirmed after input")
-	}
-	nodes, err := androidTree(source, app, c.display.Width, c.display.Height)
-	if err != nil {
-		return "", errors.New("native field value was not confirmed after input")
-	}
 	// A marker naming the edited field itself (often its placeholder) is
 	// replaced by the focused-field check below.
 	row, _, scoped := strings.Cut(target, " >> ")
@@ -647,31 +637,51 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 		}
 		markers = append(markers, marker)
 	}
-	if _, err := matchAndroidChecked(nodes, markers, "", false, false, rest, nil); err != nil {
-		return "", fmt.Errorf("native screen changed after input; inspect before retrying: %w", err)
+	verify := func(expected string) error {
+		source, err := c.nativeSource()
+		if err != nil {
+			return errors.New("native field value was not confirmed after input")
+		}
+		nodes, err := androidTree(source, app, c.display.Width, c.display.Height)
+		if err != nil {
+			return errors.New("native field value was not confirmed after input")
+		}
+		if _, err := matchAndroidChecked(nodes, markers, "", false, false, rest, opts.Checked); err != nil {
+			return fmt.Errorf("native screen changed after input; inspect before retrying: %w", err)
+		}
+		if !sameFocusedField(nodes, focused, expected) {
+			return errors.New("native field value was not confirmed after input")
+		}
+		return nil
 	}
-	if !sameFocusedField(nodes, focused, text) {
-		return "", errors.New("native field value was not confirmed after input")
+	if action == "native_type" {
+		return "", c.typeAndroidText(text, verify)
 	}
-	return "", nil
+	args := map[string]any{
+		"session_id": c.lease.ID, "action": "text", "text": text, "replace": true,
+		"expected_package": app, "expected_resource_id": node.id,
+		"expected_current": focused.value, "expected_class": focused.kind,
+		"expected_bounds": fmt.Sprintf("[%d,%d][%d,%d]", focused.x, focused.y, focused.x+focused.w, focused.y+focused.h),
+	}
+	if err = c.invoke(c.ctx(), "mobile_action", args, &out); err != nil {
+		return "", err
+	}
+	return "", verify(text)
 }
 
 // maxReplaceBytes matches Mobile's replacement limit.
 const maxReplaceBytes = 4096
 
 // checkAndroidInput validates text for native_type, native_replace and
-// native_clear. ADB's built-in text input types only printable ASCII without
-// percent, so native_type keeps that 256-byte limit. Replacement sets the
-// field through Mobile's verified path, which accepts any text up to 4096
-// bytes except control characters (tab allowed); line breaks are rejected.
+// native_clear before any input is dispatched.
 func checkAndroidInput(action, text string, caps []string) error {
 	clearing := action == "native_clear"
 	if action == "native_type" {
-		if len(text) == 0 || len(text) > 256 {
-			return errors.New("native_type requires 1-256 bytes; use native_replace for longer or non-ASCII text")
+		if len(text) == 0 || len(text) > 3000 {
+			return errors.New("native_type requires 1-3000 bytes on Android")
 		}
-		if !plainASCII(text) {
-			return errors.New("native_type accepts printable ASCII excluding percent; use native_replace for other text")
+		if !plainASCII(strings.ReplaceAll(text, "\n", "")) {
+			return errors.New("native_type accepts printable ASCII excluding percent and allows LF line breaks; use native_replace for single-line Unicode or percent")
 		}
 		return nil
 	}
@@ -725,7 +735,7 @@ func sameFocusedField(nodes []androidNode, was androidNode, text string) bool {
 			continue
 		}
 		match++
-		if match > 1 || n.password || !n.visible || n.kind != was.kind || n.value != text || !androidEditableClass(n.kind) {
+		if match > 1 || n.password || !n.visible || !n.enabled || n.kind != was.kind || (was.multiline && !n.multiline) || !n.matchesValue(text) || !androidEditableClass(n.kind) {
 			return false
 		}
 		if was.id != "" {

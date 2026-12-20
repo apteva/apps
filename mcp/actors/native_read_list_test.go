@@ -176,7 +176,7 @@ func TestNativeReadListValidation(t *testing.T) {
 		"rows on another step": {"action": "native_read", "native_app": "com.example", "native_required": []string{"Results"}, "native_target": "x", "verified_field": "row", "native_rows": "items"},
 		"replace over 4096":    {"action": "native_replace", "native_app": "com.example", "native_required": []string{"Results"}, "native_target": "x", "text": strings.Repeat("é", 2049)},
 		"replace with newline": {"action": "native_replace", "native_app": "com.example", "native_required": []string{"Results"}, "native_target": "x", "text": "a\nb"},
-		"type over 256 bytes":  {"action": "native_type", "native_app": "com.example", "native_required": []string{"Results"}, "native_target": "x", "text": strings.Repeat("a", 257)},
+		"type over 3000 bytes": {"action": "native_type", "native_app": "com.example", "native_required": []string{"Results"}, "native_target": "x", "text": strings.Repeat("a", 3001)},
 		"list without a phone": nil,
 	}
 	for name, s := range bad {

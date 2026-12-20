@@ -1,8 +1,11 @@
 schema: apteva-app/v1
 name: mobile
 display_name: Mobile
-version: 0.13.2
+version: 0.14.0
 description: |
+  v0.14.0 reports Android multiline fields so Computer 0.22.0+ can check
+  before sending Enter. ADB text input now preserves space-only pieces.
+
   v0.13.2 reports displayed Android hints in UI source and verifies empty
   fields correctly when a placeholder reappears after clearing text.
   v0.13.1 answers device_busy (HTTP 409) when another session holds the phone, so callers can wait and retry; device_unavailable now means missing, not allowed, offline or failing.
@@ -118,7 +121,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: mobile/v0.13.2
+    ref: mobile/v0.14.0
     entry: mcp/mobile
   port: 8080
   health_check: /health
