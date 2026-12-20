@@ -54,6 +54,7 @@ type runnerCredentials struct {
 }
 
 type runnerJobRequest struct {
+	UploadApple    bool              `json:"upload_apple,omitempty"`
 	Protocol       string            `json:"protocol"`
 	IdempotencyKey string            `json:"idempotency_key"`
 	Source         runnerSource      `json:"source"`
@@ -70,6 +71,7 @@ type runnerJobResponse struct {
 	CreatedAt      string `json:"created_at,omitempty"`
 	StartedAt      string `json:"started_at,omitempty"`
 	FinishedAt     string `json:"finished_at,omitempty"`
+	DeliveryID     string `json:"delivery_id,omitempty"`
 	ArtifactReady  bool   `json:"artifact_ready,omitempty"`
 }
 
@@ -94,6 +96,7 @@ func (runnerBuildBackend) Submit(ctx context.Context, _ *sdk.BoundIntegration, c
 		return nil, err
 	}
 	request := runnerJobRequest{
+		UploadApple:    cfg.InstanceID > 0 && cfg.ArtifactMode == "store_upload",
 		Protocol:       runnerProtocolVersion,
 		IdempotencyKey: hex.EncodeToString(idempotencyHash[:]),
 		Source: runnerSource{
@@ -175,6 +178,12 @@ func validateRunnerBaseURL(raw string) error {
 }
 
 func runnerAuthToken(cfg cloudBuildConfig) (string, error) {
+	if cfg.InstanceID > 0 {
+		if cfg.instanceToken == "" {
+			return "", errors.New("instance runner is not connected")
+		}
+		return cfg.instanceToken, nil
+	}
 	name := strings.TrimSpace(cfg.RunnerTokenEnv)
 	if name == "" {
 		name = defaultRunnerTokenEnv
@@ -218,6 +227,9 @@ func runnerDoJSON(ctx context.Context, cfg cloudBuildConfig, method, endpoint st
 	client := &http.Client{
 		Timeout: 30 * time.Second,
 		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			if cfg.InstanceID > 0 {
+				return http.ErrUseLastResponse
+			}
 			if len(via) > 0 && next.URL.Host != via[0].URL.Host {
 				next.Header.Del("Authorization")
 			}

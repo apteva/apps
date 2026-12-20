@@ -78,8 +78,10 @@ type cloudBuildConfig struct {
 	SourceBaseURL       string            `json:"source_base_url,omitempty"`
 	SourceURLTTLSeconds int               `json:"source_url_ttl_seconds,omitempty"`
 	AdapterRepository   string            `json:"adapter_repository,omitempty"`
-	RunnerURL           string            `json:"runner_url,omitempty"`
-	RunnerTokenEnv      string            `json:"runner_token_env,omitempty"`
+	InstanceID          int64             `json:"instance_id,omitempty"`
+	instanceToken       string
+	RunnerURL           string `json:"runner_url,omitempty"`
+	RunnerTokenEnv      string `json:"runner_token_env,omitempty"`
 }
 
 type externalBuildJob struct {
@@ -158,6 +160,9 @@ func parseCloudBuildConfig(backend, raw string) (cloudBuildConfig, error) {
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return cfg, fmt.Errorf("build_backend_config_json: %w", err)
 	}
+	if cfg.InstanceID < 0 || (cfg.InstanceID > 0 && normalizeBuildBackend(backend) != buildBackendRunner) {
+		return cfg, errors.New("instance_id requires the runner backend and a positive host ID")
+	}
 	if cfg.ConnectionID < 0 {
 		return cfg, errors.New("connection_id must be positive")
 	}
@@ -226,6 +231,12 @@ func parseCloudBuildConfig(backend, raw string) (cloudBuildConfig, error) {
 	case buildBackendRunner:
 		if cfg.SourceMode != "bundle" {
 			return cfg, errors.New("runner backend requires source_mode=bundle")
+		}
+		if cfg.InstanceID > 0 {
+			if cfg.RunnerURL != "" || cfg.RunnerTokenEnv != "" || cfg.ConnectionID != 0 {
+				return cfg, errors.New("instance_id cannot be combined with runner_url, runner_token_env or connection_id")
+			}
+			break
 		}
 		if err := validateRunnerBaseURL(cfg.RunnerURL); err != nil {
 			return cfg, err
@@ -431,6 +442,12 @@ func (a *App) submitCloudBuildWithOptions(ctx context.Context, d *Deployment, re
 		return dbGetBuild(globalCtx.AppDB(), build.ID)
 	}
 	_ = appendCloudBuildLog(logPath, "submitting "+backendName+" build")
+	if cfg.InstanceID > 0 {
+		if err = a.connectInstanceRunner(ctx, &cfg, d.ProjectID, d.TargetKind); err != nil {
+			return a.failBuild(build, fmt.Sprintf("connect runner instance %d: %v", cfg.InstanceID, err)), nil
+		}
+		_ = appendCloudBuildLog(logPath, fmt.Sprintf("connected to Instances host %d through private tunnel", cfg.InstanceID))
+	}
 	job, err := backend.Submit(ctx, bound, cfg, d, build, capsule)
 	if err != nil {
 		_ = dbUpdateBuild(globalCtx.AppDB(), build.ID, map[string]any{"status": "running", "external_status": "submission_failed"})
@@ -519,6 +536,10 @@ func (a *App) syncCloudBuild(ctx context.Context, build *Build) error {
 		a.scheduleCloudBuildPoll(build, err)
 		return nil
 	}
+	if err = a.reconnectInstanceRunner(ctx, &cfg, build); err != nil {
+		a.scheduleCloudBuildPoll(build, err)
+		return nil
+	}
 	status, err := backend.Inspect(ctx, bound, cfg, build)
 	if err != nil {
 		_ = appendCloudBuildLog(build.LogPath, "status check failed: "+err.Error())
@@ -559,6 +580,9 @@ func (a *App) syncCloudBuild(ctx context.Context, build *Build) error {
 	}
 	if status.Status != build.ExternalStatus {
 		_ = appendCloudBuildLog(build.LogPath, "status="+status.Status)
+	}
+	if status.Status == "succeeded" || status.Status == "failed" || status.Status == "cancelled" {
+		saveInstanceLog(ctx, cfg, build)
 	}
 	switch status.Status {
 	case "queued", "pending", "requested", "waiting", "initializing", "preparing", "fetching", "testing", "in_progress", "building", "publishing", "finishing", "running":
@@ -726,6 +750,14 @@ func (a *App) finalizeCloudBuild(ctx context.Context, backend cloudBuildBackend,
 		if err != nil {
 			a.failBuild(build, err.Error())
 			return nil
+		}
+		if cfg.InstanceID > 0 {
+			var receipt runnerJobResponse
+			if json.Unmarshal(status.ProviderRaw, &receipt) != nil || receipt.ID != build.ExternalJobID || receipt.DeliveryID == "" {
+				a.failBuild(build, "runner did not return an Apple upload receipt")
+				return nil
+			}
+			manifest.ExternalID = receipt.DeliveryID
 		}
 		if pipeline != nil {
 			artifact, err := backend.Artifact(ctx, bound, cfg, build, status)
@@ -896,6 +928,9 @@ func (a *App) finishCloudCancellation(ctx context.Context, build *Build) error {
 	}
 	bound, err := cloudIntegrationForConfig(build.BuildBackend, cfg)
 	if err != nil {
+		return err
+	}
+	if err = a.reconnectInstanceRunner(ctx, &cfg, build); err != nil {
 		return err
 	}
 	if err = backend.Cancel(ctx, bound, cfg, build); err != nil {
@@ -1449,6 +1484,11 @@ func cloudBuildContractVariables(cfg cloudBuildConfig, d *Deployment, build *Bui
 }
 
 func resolvedCloudArtifactMode(cfg cloudBuildConfig, d *Deployment) string {
+	if cfg.InstanceID > 0 && d != nil && d.TargetKind == "ios" {
+		if t, e := parseMobileTargetConfig(d.TargetConfigJSON); e == nil && t.SmokeOnly && cfg.ArtifactMode != "store_upload" {
+			return "bundle"
+		}
+	}
 	if cfg.ArtifactMode != "" {
 		return cfg.ArtifactMode
 	}
@@ -1456,6 +1496,9 @@ func resolvedCloudArtifactMode(cfg cloudBuildConfig, d *Deployment) string {
 	// The Deploy service commonly runs on Linux, so let the macOS build runner
 	// upload it and track the resulting platform-specific build in ASC.
 	if d != nil && d.TargetKind == "macos" {
+		if cfg.InstanceID > 0 {
+			return "file"
+		}
 		return "store_upload"
 	}
 	if d != nil && isApplePlatform(d.TargetKind) && cfg.SourceMode == "bundle" {
