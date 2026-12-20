@@ -14,6 +14,7 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"net/url"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -21,19 +22,46 @@ import (
 	"time"
 )
 
-const (
-	iosIDBRawScale = 0.25
-	iosIDBRawFPS   = 12
-)
+type iosStreamOptions struct {
+	FPS, ScalePercent, JPEGQuality int
+}
+
+// Use the same validation for app settings and the private worker request.
+// Public stream URLs never override installation settings.
+func parseIOSStreamOptions(get func(string) string) iosStreamOptions {
+	number := func(name string, min, max, fallback int) int {
+		n, err := strconv.Atoi(strings.TrimSpace(get(name)))
+		if err != nil || n < min || n > max {
+			return fallback
+		}
+		return n
+	}
+	scale := number("ios_stream_scale_percent", 25, 100, 50)
+	if scale%25 != 0 {
+		scale = 50
+	}
+	return iosStreamOptions{
+		FPS:          number("ios_stream_fps", 1, 60, 30),
+		ScalePercent: scale,
+		JPEGQuality:  number("ios_stream_jpeg_quality", 40, 95, 80),
+	}
+}
+
+func (o iosStreamOptions) query() url.Values {
+	return url.Values{
+		"ios_stream_fps":           {strconv.Itoa(o.FPS)},
+		"ios_stream_scale_percent": {strconv.Itoa(o.ScalePercent)},
+		"ios_stream_jpeg_quality":  {strconv.Itoa(o.JPEGQuality)},
+	}
+}
 
 var iosDisplayRe = regexp.MustCompile(`(?s)Display class: 0.*?Default width: ([0-9]+).*?Default height: ([0-9]+).*?bytes per row\s+=\s+([0-9]+)`)
 
-func startIOSVideoStream(ctx context.Context, udid string) (*streamSource, error) {
-	_ = ctx
+func startIOSVideoStream(udid string, opts iosStreamOptions) (*streamSource, error) {
 	if _, err := exec.LookPath("idb"); err == nil {
 		return &streamSource{
 			Codec:     "jpeg",
-			FrameLoop: iosIDBRawStreamLoop(udid, iosIDBRawScale, iosIDBRawFPS),
+			FrameLoop: iosIDBRawStreamLoop(udid, opts),
 		}, nil
 	}
 	return &streamSource{
@@ -42,34 +70,59 @@ func startIOSVideoStream(ctx context.Context, udid string) (*streamSource, error
 	}, nil
 }
 
-func iosIDBRawStreamLoop(udid string, scale float64, fps int) func(context.Context, func([]byte) error) {
+func iosIDBRawStreamLoop(udid string, opts iosStreamOptions) func(context.Context, func([]byte) error) {
 	return func(ctx context.Context, write func([]byte) error) {
-		if err := runIOSIDBRawStream(ctx, udid, scale, fps, write); err != nil && ctx.Err() == nil {
-			iosScreenshotStreamLoop(udid, 200*time.Millisecond)(ctx, write)
+		// A cold boot can temporarily delay simctl or the IDB companion.
+		// Keep the socket live with screenshots and retry twice before
+		// settling on the fallback for a persistently broken installation.
+		fallback := iosScreenshotStreamLoop(udid, 200*time.Millisecond)
+		for _, delay := range []time.Duration{3 * time.Second, 10 * time.Second, 0} {
+			err := runIOSIDBRawStream(ctx, udid, opts, write)
+			if err == nil || ctx.Err() != nil {
+				return
+			}
+			if delay == 0 {
+				fallback(ctx, write)
+				return
+			}
+			untilRetry, cancel := context.WithTimeout(ctx, delay)
+			fallback(untilRetry, write)
+			cancel()
+			if ctx.Err() != nil {
+				return
+			}
 		}
 	}
 }
 
-func runIOSIDBRawStream(ctx context.Context, udid string, scale float64, fps int, write func([]byte) error) error {
-	width, height, _, err := iosFramebufferGeometry(ctx, udid)
+func runIOSIDBRawStream(ctx context.Context, udid string, opts iosStreamOptions, write func([]byte) error) error {
+	width, height, nativeStride, err := iosFramebufferGeometry(ctx, udid)
 	if err != nil {
 		return err
 	}
-	scaledW := int(float64(width) * scale)
-	scaledH := int(float64(height) * scale)
+	scaledW := width * opts.ScalePercent / 100
+	scaledH := height * opts.ScalePercent / 100
 	if scaledW <= 0 || scaledH <= 0 {
 		return fmt.Errorf("invalid scaled framebuffer size %dx%d", scaledW, scaledH)
 	}
 	rowStride := alignUp(scaledW*4, 64)
+	if opts.ScalePercent == 100 {
+		rowStride = nativeStride
+	}
+	if rowStride < scaledW*4 {
+		return fmt.Errorf("invalid framebuffer stride %d", rowStride)
+	}
 	frameSize := rowStride * scaledH
 
 	args := []string{"video-stream",
 		"--udid", udid,
 		"--format", "rbga",
-		"--fps", strconv.Itoa(fps),
-		"--scale-factor", strconv.FormatFloat(scale, 'f', 2, 64),
+		"--fps", strconv.Itoa(opts.FPS),
+		"--scale-factor", strconv.FormatFloat(float64(opts.ScalePercent)/100, 'f', 2, 64),
 	}
-	cmd := exec.CommandContext(ctx, "idb", args...)
+	streamCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	cmd := exec.CommandContext(streamCtx, "idb", args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -77,30 +130,74 @@ func runIOSIDBRawStream(ctx context.Context, udid string, scale float64, fps int
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+
+	// Keep draining IDB even when JPEG encoding or the tunnel is slow.
+	// At most one frame waits to be encoded. Never queue stale input feedback.
+	frames := make(chan []byte, 1)
+	free := make(chan []byte, 3)
+	for i := 0; i < cap(free); i++ {
+		free <- make([]byte, frameSize)
+	}
+	done := make(chan struct{})
+	var readErr error
+	go func() {
+		readErr = readIOSFrames(streamCtx, stdout, free, frames)
+		close(done)
+	}()
 	defer func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+		stop()
+		_ = stdout.Close()
+		<-done
 		_ = cmd.Wait()
 	}()
-
-	raw := make([]byte, frameSize)
+	// An attached IDB companion can stall without ever returning EOF.
+	watchdog := time.NewTimer(5 * time.Second)
+	defer watchdog.Stop()
 	for {
-		if _, err := io.ReadFull(stdout, raw); err != nil {
-			return err
-		}
-		jpg, err := bgraFrameToJPEG(raw, scaledW, scaledH, rowStride)
-		if err != nil {
-			return err
-		}
-		if err := write(jpg); err != nil {
-			return err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-watchdog.C:
+			return fmt.Errorf("idb video stream stalled")
+		case <-done:
+			return readErr
+		case raw := <-frames:
+			jpg, err := bgraFrameToJPEG(raw, scaledW, scaledH, rowStride, opts.JPEGQuality)
+			free <- raw
+			if err != nil {
+				return err
+			}
+			if err := write(jpg); err != nil {
+				return err
+			}
+			watchdog.Reset(5 * time.Second)
 		}
 	}
 }
 
+// Three buffers cover the reader, the pending frame and the encoder.
+func readIOSFrames(ctx context.Context, src io.Reader, free, frames chan []byte) error {
+	for {
+		var raw []byte
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case raw = <-free:
+		}
+		if _, err := io.ReadFull(src, raw); err != nil {
+			return err
+		}
+		select {
+		case stale := <-frames:
+			free <- stale
+		default:
+		}
+		frames <- raw
+	}
+}
+
 func iosFramebufferGeometry(ctx context.Context, udid string) (width, height, rowStride int, err error) {
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(probeCtx, "xcrun", "simctl", "io", udid, "enumerate").CombinedOutput()
 	if err != nil {
@@ -116,25 +213,21 @@ func iosFramebufferGeometry(ctx context.Context, udid string) (width, height, ro
 	return width, height, rowStride, nil
 }
 
-func bgraFrameToJPEG(raw []byte, width, height, rowStride int) ([]byte, error) {
-	if len(raw) < rowStride*height {
-		return nil, fmt.Errorf("short BGRA frame: got %d bytes, want %d", len(raw), rowStride*height)
+// The reader recycles raw only after encoding, so swap channels in place.
+// Preserve the padded IOSurface stride without allocating another image.
+func bgraFrameToJPEG(raw []byte, width, height, rowStride, quality int) ([]byte, error) {
+	if width <= 0 || height <= 0 || rowStride/4 < width || len(raw)/rowStride < height {
+		return nil, fmt.Errorf("invalid BGRA frame: %d bytes for %dx%d stride %d", len(raw), width, height, rowStride)
 	}
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	img := &image.RGBA{Pix: raw, Stride: rowStride, Rect: image.Rect(0, 0, width, height)}
 	for y := 0; y < height; y++ {
-		src := raw[y*rowStride:]
-		dst := img.Pix[y*img.Stride:]
-		for x := 0; x < width; x++ {
-			si := x * 4
-			di := x * 4
-			dst[di+0] = src[si+2]
-			dst[di+1] = src[si+1]
-			dst[di+2] = src[si+0]
-			dst[di+3] = 0xff
+		row := raw[y*rowStride : y*rowStride+width*4]
+		for x := 0; x < len(row); x += 4 {
+			row[x], row[x+2], row[x+3] = row[x+2], row[x], 0xff
 		}
 	}
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 65}); err != nil {
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

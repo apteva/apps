@@ -8,8 +8,8 @@ package main
 // text messages are input events routed to the platform input backend.
 //
 // Protocol (must match ui/components/DeviceFrame.tsx):
-//   server→client text:   {"type":"meta","platform","width","height","codec":"h264|png"}
-//   server→client binary:  one H.264 access unit or one PNG frame per message
+//   server→client text:   {"type":"meta","platform","width","height","codec":"h264|jpeg|png"}
+//   server→client binary:  one H.264 access unit or one JPEG/PNG frame per message
 //   client→server text:    {"type":"input","kind":"tap|swipe|key|text", ...}
 //
 // On-demand: the stream source is only spawned while a client is
@@ -77,7 +77,7 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request) {
 		a.runRemoteStreamSession(sim, conn)
 		return
 	}
-	a.runStreamSession(sim, conn)
+	a.runStreamSession(sim, conn, parseIOSStreamOptions(a.appCtx.Config().Get))
 }
 
 func (a *App) runRemoteStreamSession(sim *Sim, browser *websocket.Conn) {
@@ -91,7 +91,7 @@ func (a *App) runRemoteStreamSession(sim *Sim, browser *websocket.Conn) {
 		_ = browser.WriteJSON(map[string]any{"type": "error", "message": err.Error()})
 		return
 	}
-	worker, err := client.stream(ctx, sim.NativeID())
+	worker, err := client.stream(ctx, sim.NativeID(), parseIOSStreamOptions(a.appCtx.Config().Get))
 	if err != nil {
 		_ = browser.WriteJSON(map[string]any{"type": "error", "message": "runner_unavailable: " + err.Error()})
 		return
@@ -111,7 +111,7 @@ func (a *App) runRemoteStreamSession(sim *Sim, browser *websocket.Conn) {
 // runStreamSession owns one WebSocket's lifetime: spawn the stream
 // source, fan its access units to the socket, and pump inbound input
 // events. Returns when either side closes.
-func (a *App) runStreamSession(sim *Sim, conn *websocket.Conn) {
+func (a *App) runStreamSession(sim *Sim, conn *websocket.Conn, opts iosStreamOptions) {
 	defer conn.Close()
 	conn.SetReadLimit(64 << 10)
 
@@ -136,7 +136,7 @@ func (a *App) runStreamSession(sim *Sim, conn *websocket.Conn) {
 
 	// Spawn the platform stream source. H.264 sources expose stdout;
 	// screenshot sources push complete image frames directly.
-	source, err := startStreamSource(ctx, sim)
+	source, err := startStreamSource(ctx, sim, opts)
 	if err != nil {
 		_ = writeJSON(map[string]any{"type": "error", "message": err.Error()})
 		return
@@ -208,7 +208,7 @@ func (a *App) runH264StreamLoop(ctx context.Context, sim *Sim, source *streamSou
 			return
 		case <-time.After(200 * time.Millisecond):
 		}
-		next, err := startStreamSource(ctx, sim)
+		next, err := startAndroidStreamSource(ctx, sim)
 		if err != nil {
 			cancel()
 			return
@@ -272,18 +272,22 @@ type streamSource struct {
 
 // startStreamSource spawns or constructs the platform-specific source.
 // H.264 sources return Cmd+Stdout; screenshot sources return FrameLoop.
-func startStreamSource(ctx context.Context, sim *Sim) (*streamSource, error) {
+func startStreamSource(ctx context.Context, sim *Sim, opts iosStreamOptions) (*streamSource, error) {
 	switch sim.Platform {
 	case "android":
-		cmd, stdout, err := startAndroidScreenStream(ctx, sim.Serial)
-		if err != nil {
-			return nil, err
-		}
-		return &streamSource{Cmd: cmd, Stdout: stdout, Codec: "h264"}, nil
+		return startAndroidStreamSource(ctx, sim)
 	case "ios":
-		return startIOSVideoStream(ctx, sim.ID)
+		return startIOSVideoStream(sim.ID, opts)
 	}
 	return nil, errUnknownPlatform(sim.Platform)
+}
+
+func startAndroidStreamSource(ctx context.Context, sim *Sim) (*streamSource, error) {
+	cmd, stdout, err := startAndroidScreenStream(ctx, sim.Serial)
+	if err != nil {
+		return nil, err
+	}
+	return &streamSource{Cmd: cmd, Stdout: stdout, Codec: "h264"}, nil
 }
 
 // deviceDimensions returns best-effort pixel dimensions for the canvas

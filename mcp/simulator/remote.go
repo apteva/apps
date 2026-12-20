@@ -20,7 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const simulatorVersion = "0.1.27"
+const simulatorVersion = "0.1.28"
 
 var remoteHostLocks sync.Map // map[int64]*sync.Mutex
 
@@ -460,8 +460,8 @@ func (c *remoteWorkerClient) logs(ctx context.Context, backendID string, lines i
 	return out.Content, err
 }
 
-func (c *remoteWorkerClient) stream(ctx context.Context, backendID string) (*websocket.Conn, error) {
-	endpoint := strings.Replace(c.baseURL, "http://", "ws://", 1) + "/v1/devices/" + url.PathEscape(backendID) + "/stream"
+func (c *remoteWorkerClient) stream(ctx context.Context, backendID string, opts iosStreamOptions) (*websocket.Conn, error) {
+	endpoint := strings.Replace(c.baseURL, "http://", "ws://", 1) + "/v1/devices/" + url.PathEscape(backendID) + "/stream?" + opts.query().Encode()
 	header := http.Header{"Authorization": []string{"Bearer " + c.token}}
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
 	conn, resp, err := dialer.DialContext(ctx, endpoint, header)

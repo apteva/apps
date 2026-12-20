@@ -563,7 +563,7 @@ func (w *workerServer) handleDevice(rw http.ResponseWriter, r *http.Request) {
 		upgrader := websocket.Upgrader{ReadBufferSize: 4096, WriteBufferSize: 1 << 16, CheckOrigin: func(*http.Request) bool { return true }}
 		conn, err := upgrader.Upgrade(rw, r, nil)
 		if err == nil {
-			w.app.runStreamSession(sim, conn)
+			w.app.runStreamSession(sim, conn, parseIOSStreamOptions(r.URL.Query().Get))
 		}
 	default:
 		writeErr(rw, http.StatusNotFound, errBadPath)
