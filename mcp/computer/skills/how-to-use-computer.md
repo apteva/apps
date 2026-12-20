@@ -574,9 +574,28 @@ CDP does not expose raw HTTP/2 reset/GOAWAY frames.
 On `navigation_failed`, coverage is incomplete. Do not infer absence or create
 content. Inspect diagnostics and a screenshot. Subsequent writes are blocked
 until a successful explicit read-only navigation or an explicit context reopen
-after inspection. An uncertain upload, Save or input is never replayed; inspect
-its outcome and reopen explicitly before proceeding. `read_only` is an assertion
-about the workflow, never a way to acknowledge an uncertain write.
+after inspection. Never use `read_only` to acknowledge an uncertain write.
+
+Local Chrome can retry a transient initial connection failure twice before
+navigation. No startup retry repeats a page action. When a native dropdown is
+replaced during selection, Computer checks the live control and its selected
+values without firing another change event.
+
+If `action_dispatched=false` and `retryable=true`, inspect fresh targets and
+correct the rejected input. In a batch, check `failed_action_dispatched` and
+retry only the failed step. Never repeat earlier completed steps.
+
+For a browser input with a known, specific confirmation, declare both
+`recovery_selector` and `recovery_text` on the original action or click step.
+For example, use `"#round-result"` and `"Round 42 recorded"`. Use a unique
+selector and exact non-sensitive text that is absent before the action.
+If the outcome becomes uncertain, call `computer_use` with the returned
+`recovery.arguments` (`action="verify_input"`, session_id and recovery_id).
+This reads the same tab and URL. Only a new, visible, unique match clears
+the input block. Continue with the next step once verified. Never repeat
+the original action. Screenshots, reads and manual acknowledgements cannot
+clear the block. Without a verified result, inspect the outcome and reopen
+the context explicitly if needed. Uploads require separate inspection.
 
 When `upload_file` fails, the error says how far the file got:
 `upload_phase` (`staging`, `resolving`, `assigning`) and `site_upload_dispatched`.

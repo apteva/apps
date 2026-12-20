@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/apteva/apps/mcp/computer/internal/browser/api"
 	"github.com/apteva/apps/mcp/computer/internal/browser/cdputil"
 	"math"
 	"strings"
@@ -28,6 +29,11 @@ type result struct {
 }
 
 func Resolve(ctx context.Context, selector string) (Point, error) {
+	point, err := resolve(ctx, selector)
+	return point, api.BeforeInput(err)
+}
+
+func resolve(ctx context.Context, selector string) (Point, error) {
 	selector = strings.TrimSpace(selector)
 	if selector == "" {
 		return Point{}, fmt.Errorf("click selector is empty")

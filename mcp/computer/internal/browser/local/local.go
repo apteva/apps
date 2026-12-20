@@ -279,11 +279,16 @@ func New(display computer.DisplaySize) (*Computer, error) {
 // connections and only pays the relaunch cost when the agent
 // actually asks for a proxy.
 func NewWithOptions(display computer.DisplaySize, opts Options) (*Computer, error) {
+	return NewWithOptionsContext(context.Background(), display, opts)
+}
+
+// NewWithOptionsContext bounds startup without binding a live browser to the open request.
+func NewWithOptionsContext(request context.Context, display computer.DisplaySize, opts Options) (*Computer, error) {
 	c := &Computer{
 		display: display,
 		opts:    opts,
 	}
-	if err := c.launch(false, ""); err != nil {
+	if err := c.launch(request, false, ""); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -293,7 +298,13 @@ func NewWithOptions(display computer.DisplaySize, opts Options) (*Computer, erro
 // ProxyURL into the allocator; false launches direct. Caller is
 // responsible for c.Close()ing the previous context first when
 // relaunching — see relaunchIfProxyChanged.
-func (c *Computer) launch(useProxy bool, contextID string) error {
+func (c *Computer) launch(request context.Context, useProxy bool, contextID string) error {
+	return retryStartup(request, func() error {
+		return c.launchOnce(request, useProxy, contextID)
+	})
+}
+
+func (c *Computer) launchOnce(request context.Context, useProxy bool, contextID string) error {
 	display := c.display
 	// Mac and Windows always have a display; Linux needs DISPLAY set
 	headless := runtime.GOOS == "linux" && os.Getenv("DISPLAY") == ""
@@ -455,14 +466,23 @@ func (c *Computer) launch(useProxy bool, contextID string) error {
 		len(opts), os.Getenv("APTEVA_CHROME_NO_SANDBOX") == "1",
 		runtime.GOOS == "windows" && os.Getenv("APTEVA_CHROME_DEFAULT_WIN") != "0")
 
-	allocCtx, allocCancel := chromedp.NewExecAllocator(context.Background(), opts...)
+	lifetime, stopBrowser := context.WithCancel(context.Background())
+	allocCtx, release := chromedp.NewExecAllocator(lifetime, opts...)
+	allocCancel := func() { stopBrowser(); release() }
 	ctx, cancel := chromedp.NewContext(allocCtx)
 
-	// Verify Chrome launches by running a simple command
-	if err := chromedp.Run(ctx); err != nil {
+	// Stop a pending launch if the caller goes away. Detach the hook once
+	// connected so completion of the open request leaves the session alive.
+	stop := context.AfterFunc(request, stopBrowser)
+	err = chromedp.Run(ctx)
+	if !stop() || request.Err() != nil || err != nil {
+		stopBrowser()
 		cancel()
 		allocCancel()
-		return fmt.Errorf("local chrome: failed to start: %w (goos=%s)", err, runtime.GOOS)
+		if request.Err() != nil {
+			return request.Err()
+		}
+		return &handshakeError{fmt.Errorf("local chrome: failed to start: %w (goos=%s)", err, runtime.GOOS)}
 	}
 	downloadDir, err := os.MkdirTemp("", "apteva-computer-downloads-")
 	if err != nil {
@@ -634,7 +654,7 @@ func (c *Computer) installProxyAuthHandler(ctx context.Context, user, pass strin
 // at runtime, so this is the only way to honor an agent flip from
 // direct → proxy or proxy → direct mid-conversation. nil intent
 // (agent didn't specify) preserves whatever state we're in.
-func (c *Computer) relaunchIfProxyChanged(want *bool) error {
+func (c *Computer) relaunchIfProxyChanged(request context.Context, want *bool) error {
 	if want == nil {
 		return nil
 	}
@@ -653,7 +673,7 @@ func (c *Computer) relaunchIfProxyChanged(want *bool) error {
 	// otherwise toggling proxy mid-conversation would silently drop
 	// cookies / localStorage. The context is the agent's persistence
 	// surface; proxy is orthogonal.
-	return c.launch(*want, c.activeContextID)
+	return c.launch(request, *want, c.activeContextID)
 }
 
 // relaunchIfContextChanged tears down + relaunches Chrome with a
@@ -664,7 +684,7 @@ func (c *Computer) relaunchIfProxyChanged(want *bool) error {
 //
 // want is the agent-requested context_id ("" = ephemeral profile).
 // Returns nil if the active context already matches.
-func (c *Computer) relaunchIfContextChanged(want string) error {
+func (c *Computer) relaunchIfContextChanged(request context.Context, want string) error {
 	if want == c.activeContextID {
 		return nil
 	}
@@ -674,7 +694,7 @@ func (c *Computer) relaunchIfContextChanged(want string) error {
 	c.gracefulTeardownForRelaunch()
 	c.ctx, c.cancel, c.allocCtx, c.allocCancel = nil, nil, nil, nil
 	c.debugURL = ""
-	return c.launch(c.proxyActive, want)
+	return c.launch(request, c.proxyActive, want)
 }
 
 // DebugURL returns Chrome's DevTools frontend URL for the active page
@@ -713,7 +733,8 @@ func (c *Computer) OpenSession(opts computer.OpenOptions) error {
 	if err := validateContextID(opts.ContextID); err != nil {
 		return err
 	}
-	if err := c.relaunchIfContextChanged(opts.ContextID); err != nil {
+	request := cdputil.BoundRequest(c.ctx)
+	if err := c.relaunchIfContextChanged(request, opts.ContextID); err != nil {
 		return err
 	}
 	if opts.ExternalProxy != nil {
@@ -725,7 +746,7 @@ func (c *Computer) OpenSession(opts computer.OpenOptions) error {
 		enabled := true
 		opts.Proxy = &enabled
 	}
-	if err := c.relaunchIfProxyChanged(opts.Proxy); err != nil {
+	if err := c.relaunchIfProxyChanged(request, opts.Proxy); err != nil {
 		return err
 	}
 	c.environment = opts.Environment

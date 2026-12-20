@@ -87,6 +87,7 @@ func Click(ctx context.Context, x, y, clickCount int, options Options) (Target, 
 		clickCount = 1
 	}
 	var target Target
+	attempted := false
 	err := cdputil.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
 		result, exception, err := cdpruntime.Evaluate(inspectWorkflowScript(inspectScript(x, y, options.TargetID), options.WorkflowConstraints)).WithReturnByValue(true).Do(ctx)
 		if err != nil {
@@ -109,6 +110,7 @@ func Click(ctx context.Context, x, y, clickCount int, options Options) (Target, 
 			dispatchX, dispatchY = target.X, target.Y
 		}
 		button := input.Left
+		attempted = true
 		if err := input.DispatchMouseEvent(input.MousePressed, float64(dispatchX), float64(dispatchY)).
 			WithButton(button).WithClickCount(int64(clickCount)).Do(ctx); err != nil {
 			return err
@@ -116,6 +118,9 @@ func Click(ctx context.Context, x, y, clickCount int, options Options) (Target, 
 		return input.DispatchMouseEvent(input.MouseReleased, float64(dispatchX), float64(dispatchY)).
 			WithButton(button).WithClickCount(int64(clickCount)).Do(ctx)
 	}))
+	if !attempted {
+		err = computer.BeforeInput(err)
+	}
 	return target, err
 }
 

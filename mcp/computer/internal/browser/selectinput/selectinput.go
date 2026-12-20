@@ -10,6 +10,7 @@ import (
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
 
+	"github.com/apteva/apps/mcp/computer/internal/browser/api"
 	"github.com/apteva/apps/mcp/computer/internal/browser/domselector"
 )
 
@@ -63,7 +64,7 @@ func Select(ctx context.Context, target Target, req Request) (Result, error) {
 	switch req.Mode {
 	case "replace", "add", "remove", "toggle":
 	default:
-		return Result{}, errors.New("select_option: invalid mode")
+		return Result{}, api.BeforeInput(errors.New("select_option: invalid mode"))
 	}
 	if len(req.Texts) == 0 && req.Text != "" {
 		req.Texts = []string{req.Text}
@@ -72,7 +73,7 @@ func Select(ctx context.Context, target Target, req Request) (Result, error) {
 		req.Values = []string{req.Value}
 	}
 	if len(req.Texts) == 0 && len(req.Values) == 0 {
-		return Result{}, errors.New("select_option requires text/texts or value/values")
+		return Result{}, api.BeforeInput(errors.New("select_option requires text/texts or value/values"))
 	}
 	targetJSON, _ := json.Marshal(target)
 	reqJSON, _ := json.Marshal(req)
@@ -113,8 +114,11 @@ func Select(ctx context.Context, target Target, req Request) (Result, error) {
       return saved && saved.element && saved.element.isConnected ? saved.element : null;
     }
     var el = null;
-    if (target.Selector) el = document.querySelector(target.Selector);
-    if (!el && target.HasPoint) el = document.elementFromPoint(target.X, target.Y);
+    if (target.Selector) {
+      try { el = document.querySelector(target.Selector); }
+      catch (_) { return null; }
+    }
+    if (!target.Selector && !el && target.HasPoint) el = document.elementFromPoint(target.X, target.Y);
     if (!el) return null;
     if (el.matches && el.matches('select,[role="combobox"],[role="listbox"],[aria-haspopup="listbox"],[aria-haspopup="menu"]')) return el;
     if (el.closest) return el.closest('select,[role="combobox"],[role="listbox"],[aria-haspopup="listbox"],[aria-haspopup="menu"]') || el;
@@ -159,8 +163,43 @@ func Select(ctx context.Context, target Target, req Request) (Result, error) {
   function selectedOptionLabel(opt) {
     return optionText(opt) || String(opt.value || '');
   }
+  // Capture identity before input. A detached target may be re-read through
+  // a unique locator, never clicked again or resolved from old coordinates.
+  function replacementFor(sel) {
+    var id = sel.id, name = sel.name, multiple = sel.multiple, form = sel.form;
+    var label = sel.getAttribute('aria-label'), testID = sel.getAttribute('data-testid');
+    var locator = id ? '#' + CSS.escape(id) : target.Selector;
+    if (!locator && testID) locator = 'select[data-testid="' + CSS.escape(testID) + '"]';
+    if (!locator && name) locator = 'select[name="' + CSS.escape(name) + '"]';
+    if (!locator && label) locator = 'select[aria-label="' + CSS.escape(label) + '"]';
+    if (!locator) return null;
+    var initial = document.querySelectorAll(locator);
+    if (initial.length !== 1 || initial[0] !== sel) return null;
+    var formID = form && form.id;
+    return async function() {
+      // Frameworks may unmount and mount in separate render passes.
+      // Poll only an absent control. A conflicting match fails immediately.
+      var nodes = document.querySelectorAll(locator);
+      for (var i = 0; !nodes.length && i < 10; i++) {
+        await new Promise(function(resolve) { setTimeout(resolve, 50); });
+        nodes = document.querySelectorAll(locator);
+      }
+      var live = nodes.length === 1 ? nodes[0] : null;
+      if (!live || live.tagName !== 'SELECT' || live.id !== id || live.name !== name ||
+          live.multiple !== multiple || live.getAttribute('aria-label') !== label ||
+          live.getAttribute('data-testid') !== testID || !visible(live)) return null;
+      if (live.form !== form && !(formID && live.form && live.form.id === formID &&
+          document.querySelectorAll('#' + CSS.escape(formID)).length === 1)) return null;
+      return live;
+    };
+  }
+  function selection(options, byText) {
+    return JSON.stringify(options.filter(function(o){return o.selected;}).map(function(o){
+      return JSON.stringify([o.value, byText ? selectedOptionLabel(o) : '']);
+    }).sort());
+  }
   async function nativeSelect(sel) {
-    if(sel.disabled || sel.matches(':disabled')) return {error:'select_option: control is disabled'};
+    if(sel.disabled || sel.matches(':disabled')) return {before_input:true,error:'select_option: control is disabled'};
     var keys = requestKeys();
     var mode = lower(req.Mode || 'replace');
     var options = Array.prototype.slice.call(sel.options || []);
@@ -176,15 +215,16 @@ func Select(ctx context.Context, target Target, req Request) (Result, error) {
     }
 	var wanted = Math.max(keys.texts.length, keys.values.length);
     var matchError=matchingError(options,keys);
-    if(matchError==='ambiguous'||(!sel.multiple&&found.size>1))return {error:'select_option: ambiguous option; use a unique value',error_code:'option_ambiguous'};
+    if(matchError==='ambiguous'||(!sel.multiple&&found.size>1))return {before_input:true,error:'select_option: ambiguous option; use a unique value',error_code:'option_ambiguous'};
     if (matchError || matched.length === 0 || matched.length < wanted) {
-	  return {error: 'select_option: option not found', error_code:'native_select_option_unavailable',
+	  return {before_input:true,error: 'select_option: option not found', error_code:'native_select_option_unavailable',
 		kind:'native', control_kind:'native_select', mode:mode, selector:cssPath(sel),
 		requested_options:requested, previous_value:previous, current_value:previous,
 		menu_open:false, option_available:false, recoverable:false, options: options.map(function(o) {
         return {text: selectedOptionLabel(o), value: String(o.value || ''), selected: !!o.selected, visible: true};
       })};
     }
+    var replacement = replacementFor(sel);
     if (mode === 'replace' || (!sel.multiple && mode === 'add')) {
       for (var c = 0; c < options.length; c++) options[c].selected = false;
     }
@@ -199,11 +239,17 @@ func Select(ctx context.Context, target Target, req Request) (Result, error) {
       else if (mode === 'toggle') options[j].selected = !options[j].selected;
       else options[j].selected = true;
     }
-    var expected = options.filter(function(o){return o.selected;}).map(function(o){return o.index;}).join(',');
+    var expected = selection(options, keys.texts.length > 0);
     sel.dispatchEvent(new Event('input', {bubbles:true}));
     sel.dispatchEvent(new Event('change', {bubbles:true}));
     await new Promise(function(r){setTimeout(r,150);});
-    if (!sel.isConnected || expected !== Array.from(sel.options).filter(function(o){return o.selected;}).map(function(o){return o.index;}).join(',')) return {error:'select_option: selection reverted after reconciliation'};
+    if (!sel.isConnected) {
+      sel = replacement && await replacement();
+      if (!sel) return {error:'select_option: replacement control could not be uniquely verified'};
+    }
+    options = Array.from(sel.options);
+    if (expected !== selection(options, keys.texts.length > 0) || matchingError(options,keys))
+      return {error:'select_option: selection reverted after reconciliation'};
     return {
 	  ok: true, kind: 'native', control_kind:'native_select', selector:cssPath(sel),
 	  multiple: !!sel.multiple, mode: mode, requested_options:requested, matched: matched,
@@ -256,7 +302,7 @@ func Select(ctx context.Context, target Target, req Request) (Result, error) {
 	var requested = requestedOptions();
 	var kind = controlKind(control);
 	var selector = cssPath(control);
-    if(control.disabled||control.getAttribute('aria-disabled')==='true') return {error:'select_option: control is disabled'};
+    if(control.disabled||control.getAttribute('aria-disabled')==='true') return {before_input:true,error:'select_option: control is disabled'};
     var before=new Set(Array.from(document.querySelectorAll('[role="listbox"],[role="menu"],[role="tree"]')).filter(visible));
     popupRoot=resolvePopup(control,before);
     if (control.getAttribute && control.getAttribute('aria-expanded') !== 'true') {
@@ -342,7 +388,7 @@ func Select(ctx context.Context, target Target, req Request) (Result, error) {
   }
 
   var targetEl = resolveTarget();
-  if (!targetEl) return {error:'select_option: target not found'};
+  if (!targetEl) return {before_input:true,error:'select_option: target not found'};
   var result = targetEl.tagName && targetEl.tagName.toLowerCase() === 'select'
     ? await nativeSelect(targetEl)
     : await customSelect(targetEl);
@@ -352,8 +398,9 @@ func Select(ctx context.Context, target Target, req Request) (Result, error) {
 
 	var out struct {
 		Result
-		OK    bool   `json:"ok"`
-		Error string `json:"error,omitempty"`
+		OK          bool   `json:"ok"`
+		Error       string `json:"error,omitempty"`
+		BeforeInput bool   `json:"before_input"`
 	}
 	if err := cdputil.Run(ctx, chromedp.Evaluate(js, &out, func(p *runtime.EvaluateParams) *runtime.EvaluateParams {
 		return p.WithAwaitPromise(true)
@@ -363,6 +410,9 @@ func Select(ctx context.Context, target Target, req Request) (Result, error) {
 	if out.Error != "" {
 		if out.Result.ErrorMessage == "" {
 			out.Result.ErrorMessage = out.Error
+		}
+		if out.BeforeInput {
+			return out.Result, api.BeforeInput(errors.New(out.Error))
 		}
 		return out.Result, errors.New(out.Error)
 	}
