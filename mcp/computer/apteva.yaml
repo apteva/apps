@@ -2,8 +2,12 @@ schema: apteva-app/v1
 
 name: computer
 display_name: Computer
-version: 0.21.1
+version: 0.22.0
 description: |
+  v0.22.0 types up to 3000 bytes of printable ASCII excluding percent on Android.
+  Use Mobile 0.14.0+ for LF line breaks in multiline fields. Computer verifies
+  the focused field and full draft after every piece and stops on any mismatch.
+
   v0.21.1 treats displayed Android hints as empty field values for native input,
   reads and guards while keeping the hints available as visible markers and
   targets. Use Mobile 0.13.2 or later for hint collection and clear verification.
@@ -661,7 +665,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.21.1
+    ref: computer/v0.22.0
     entry: mcp/computer
   port: 8080
   health_check: /health

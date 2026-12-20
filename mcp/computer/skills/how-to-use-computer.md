@@ -139,7 +139,10 @@ reported, flagged `partial`, only when no later screen shows it whole.
 marker or `native_values` guard stopped matching on a later screen; the rows
 read before are returned). Text-entry and password fields are never read.
 
-`native_type` types printable ASCII (no percent) up to 256 bytes.
+On Android, `native_type` types up to 3000 bytes of printable ASCII (no
+percent) into an empty editable field. LF line breaks require a multiline
+field and Mobile 0.14.0+. Computer verifies the draft after each piece and
+each Enter. Inspect the field before retrying an interrupted action.
 `native_replace` sets any text up to 4096 bytes without line breaks or control
 characters (tab allowed); Unicode or text over 256 bytes needs Mobile 0.11.0+.
 After typing, Computer confirms the focused field is the one it typed into and

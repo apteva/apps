@@ -26,7 +26,16 @@ user-entered text remains a real value.
 
 ADB text replacement checks the focused package/resource/current value before
 clearing, then verifies the resulting text. `native_type` accepts printable
-ASCII except percent, up to 256 bytes. `native_replace` accepts up to 4096
+ASCII except percent, up to 3000 bytes including LF line breaks. It starts
+only in an empty editable field. Each text piece is at most 256 bytes, split
+at a space when possible. Each LF sends Enter only in a field that Android
+reports as multiline through Mobile 0.14.0+. After each piece or Enter,
+Computer checks focus, field identity and the entire typed prefix. A space
+reported in place of an LF is accepted for multiline editable fields.
+An interruption reports the last confirmed byte count. Inspect the field
+before retrying. Computer never replays input automatically.
+
+`native_replace` accepts up to 4096
 bytes of any text without line breaks or control characters (tab allowed);
 Unicode or text over 256 bytes needs Mobile 0.11.0+ (`replace_text_resizable`),
 which lets the field wrap and change height. After input, Computer confirms the

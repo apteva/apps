@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.0 — 2026-12-20
+
+- Android UI source identifies multiline fields so Computer can check before sending Enter.
+- ADB text input preserves pieces containing only spaces, including across chunk boundaries.
+
 ## 0.13.2 — 2026-12-20
 
 - Android UI source includes hint text and its display state for non-password fields.

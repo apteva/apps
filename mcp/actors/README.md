@@ -555,8 +555,12 @@ markers that must all be on screen before Computer acts:
 - `native_assert` and `native_wait` (`duration_ms`, 1–28000) only check markers.
 - `native_tap`, `native_tap_badged` and `native_tap_if_present` tap the exact
   `native_target`.
-- `native_type` enters 1–256 bytes of single-line `text` into
-  `native_target`. `native_replace` replaces the field's text with 1–4096
+- Android `native_type` enters 1–3000 bytes of printable ASCII excluding
+  percent into an empty `native_target` with Computer 0.22.0+. LF line breaks
+  require a multiline field and Mobile 0.14.0+. Computer verifies each piece
+  before continuing. Use stable screen markers in `native_required` and check
+  long drafts with `native_values`. iOS keeps its 1–256 byte single-line limit.
+- `native_replace` replaces the field's text with 1–4096
   bytes of single-line `text`; Unicode or text over 256 bytes needs
   Computer 0.17.0+ and Mobile 0.11.0+.
 - `native_select` (Android, Computer 0.15.0+) sets a checkable `native_target`

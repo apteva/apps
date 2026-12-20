@@ -655,9 +655,10 @@ func (d *drivers) adbAction(ctx context.Context, s Session, action string, args 
 			}
 			return d.adbReplaceText(ctx, s, args, text)
 		}
-		text, e := requireString(args, "text")
-		if e != nil {
-			return nil, e
+		// A slice of a longer draft can consist entirely of spaces.
+		text := str(args, "text")
+		if len(text) == 0 || len(text) > 8192 {
+			return nil, problem("invalid_argument", "ADB text requires 1-8192 bytes")
 		}
 		for _, r := range text {
 			if r < 32 || r > 126 || r == '%' {

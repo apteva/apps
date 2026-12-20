@@ -118,7 +118,7 @@ func TestNativeScreenValidation(t *testing.T) {
 	cases := map[string]map[string]any{
 		"missing markers":          privateNativeFixture(map[string]any{"action": "native_tap", "native_app": "ExampleApp", "native_target": "Next"}),
 		"missing target":           privateNativeFixture(map[string]any{"action": "native_tap", "native_app": "ExampleApp", "native_required": markers}),
-		"multi-line text":          privateNativeFixture(map[string]any{"action": "native_type", "native_app": "ExampleApp", "native_required": markers, "native_target": "Name", "text": "a\nb"}),
+		"carriage return":          privateNativeFixture(map[string]any{"action": "native_type", "native_app": "ExampleApp", "native_required": markers, "native_target": "Name", "text": "a\rb"}),
 		"literal secret":           privateNativeFixture(map[string]any{"action": "native_type_secret", "native_app": "ExampleApp", "native_required": markers, "native_target": "Password", "secret_ref": "ref", "text": "plain"}),
 		"screenshot while private": privateNativeFixture(map[string]any{"action": "screenshot"}),
 	}
@@ -144,5 +144,60 @@ func TestNativeScreenValidation(t *testing.T) {
 	raw := string(mustJSON(map[string]map[string]actorBrowserSecret{"p": {"ref": entry}}))
 	if _, err := resolveActorBrowserSecret(raw, "p", "ref", "ctx", "https://example.com/login", time.Now()); err == nil {
 		t.Fatal("native-bound secret resolved for a browser host")
+	}
+}
+
+func TestAndroidNativeTypeSaveAndRun(t *testing.T) {
+	draft := strings.Repeat("a", 1450) + "\n\n" + strings.Repeat("b", 1448)
+	for _, status := range []string{"completed", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			p := nativeFake()
+			base := p.readViewsResponse
+			p.readViewsResponse = func(tool string, in map[string]any) map[string]any {
+				out := base(tool, in)
+				switch tool {
+				case "computer.computer_context_get":
+					out["context"].(map[string]any)["target"].(map[string]any)["platform"] = "android"
+				case "computer.browser_open":
+					out["target"].(map[string]any)["platform"] = "android"
+				}
+				return out
+			}
+			if status == "failed" {
+				p.failAction = "native_type"
+			}
+			def := mobileFixture("ctx-phone", "",
+				map[string]any{"action": "open"},
+				map[string]any{"action": "native_type", "native_app": "com.example", "native_target": "body", "native_required": []string{"Post"}, "text": draft},
+				map[string]any{"action": "native_tap", "native_app": "com.example", "native_required": []string{"Post"}, "native_target": "Post"})
+			result := runOnce(t, p, def, 1)[0]
+			if result["status"] != status {
+				t.Fatalf("status=%v error=%v", result["status"], result["error"])
+			}
+			if calls := nativeCalls(p, "native_type"); len(calls) != 1 || calls[0]["text"] != draft {
+				t.Fatalf("draft changed or dispatched %d times", len(calls))
+			}
+			if taps := nativeCalls(p, "native_tap"); len(taps) != map[string]int{"completed": 1, "failed": 0}[status] {
+				t.Fatalf("unexpected subsequent taps: %d", len(taps))
+			}
+		})
+	}
+}
+
+func TestNativeTypePlatformLimits(t *testing.T) {
+	for _, draft := range []string{"", "a\tb", "a\rb", "a\x00b", "a\x7fb", "café", "50%", strings.Repeat("a", 3001)} {
+		if err := validateNativeType(draft, "android"); err == nil || !strings.Contains(err.Error(), "printable ASCII") {
+			t.Fatalf("invalid Android text of length %d: %v", len(draft), err)
+		}
+	}
+	for _, draft := range []string{"a\nb", strings.Repeat("a", 3000)} {
+		if validateNativeType(draft, "android") != nil || validateNativeType(draft, "ios") == nil {
+			t.Fatalf("Android-only text of length %d", len(draft))
+		}
+	}
+	for _, platform := range []string{"ios", ""} {
+		if err := validateNativeType("café 50%", platform); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

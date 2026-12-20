@@ -251,7 +251,11 @@ the whole list such as a profile. Page with `max_swipes` (0–10) and
 `direction`; bound with `max_items` (1–50, default 20); use `min_items` to fail
 on an empty or short list. A screen change while paging fails the step and
 saves nothing. `native_replace` now takes up to 4096 bytes of single-line
-Unicode (Computer 0.17.0, Mobile 0.11.0); `native_type` stays at 256 bytes.
+Unicode (Computer 0.17.0, Mobile 0.11.0). Android `native_type` accepts
+1–3000 bytes of printable ASCII excluding percent with Computer 0.22.0+.
+LF line breaks require a multiline field and Mobile 0.14.0+. Keep
+`native_required` markers stable and check the draft with `native_values`.
+Inspect interrupted input before retrying. iOS keeps its 256-byte single-line limit.
 
 Native sends and list entries (Actors 0.13.0): put `once_key:
 "{{request_id}}"` (optionally `once_scope`) on the `native_tap` that sends,
