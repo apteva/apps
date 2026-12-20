@@ -67,8 +67,11 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: computer
 display_name: Computer
-version: 0.21.0
+version: 0.21.1
 description: |
+  v0.21.1 treats displayed Android hints as empty field values for native input,
+  reads and guards while keeping the hints available as visible markers and
+  targets. Use Mobile 0.13.2 or later for hint collection and clear verification.
   v0.21.0 keeps each project's contexts and sessions to itself in a global
   install. Every new context and session records its project; a call sees only
   rows from its own project, and a call without a project sees only rows
@@ -371,7 +374,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.21.0
+    ref: computer/v0.21.1
     entry: mcp/computer
   port: 8080
   health_check: /health

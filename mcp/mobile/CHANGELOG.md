@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.2 — 2026-12-20
+
+- Android UI source includes hint text and its display state for non-password fields.
+- Replacement and clear checks treat a displayed hint as an empty value. A literal
+  value matching a hidden hint remains protected.
+
 ## 0.13.1 — 2026-12-09
 
 - Opening a phone that another session holds now fails with `device_busy`

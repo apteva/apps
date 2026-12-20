@@ -7,8 +7,9 @@ import (
 )
 
 func TestAndroidReplaceChecksFocusBeforeMutation(t *testing.T) {
-	for _, mode := range []string{"good", "clear", "wrong_app", "wrong_value", "password", "not_focused", "failed_readback", "unicode"} {
+	for _, mode := range []string{"good", "clear", "clear_to_hint", "wrong_app", "wrong_value", "password", "not_focused", "failed_readback", "unicode"} {
 		t.Run(mode, func(t *testing.T) {
+			clearing := mode == "clear" || mode == "clear_to_hint"
 			source := `<hierarchy><node package="com.example" enabled="true"><node package="com.example" resource-id="bio" class="android.widget.EditText" text="old" focused="true" enabled="true"/></node></hierarchy>`
 			switch mode {
 			case "wrong_app":
@@ -32,8 +33,12 @@ func TestAndroidReplaceChecksFocusBeforeMutation(t *testing.T) {
 				}
 				if strings.Contains(cmd, "'input'") {
 					mutations = append(mutations, cmd)
-					if mode == "clear" && strings.Contains(cmd, "'67'") {
-						source = strings.ReplaceAll(source, `text="old"`, `text=""`)
+					if clearing && strings.Contains(cmd, "'67'") {
+						attrs := `text=""`
+						if mode == "clear_to_hint" {
+							attrs = `text="Share your thoughts…" hint="Share your thoughts…" showing-hint-text="true"`
+						}
+						source = strings.ReplaceAll(source, `text="old"`, attrs)
 					}
 					if strings.Contains(cmd, "'text'") && mode != "failed_readback" {
 						source = strings.ReplaceAll(source, `text="old"`, `text="new"`)
@@ -42,17 +47,17 @@ func TestAndroidReplaceChecksFocusBeforeMutation(t *testing.T) {
 				return nil, nil
 			}
 			text := "new"
-			if mode == "clear" {
+			if clearing {
 				text = ""
 			}
 			if mode == "unicode" {
 				text = "new 💬"
 			}
 			_, err := d.Action(context.Background(), Session{ID: "s", Device: Device{Platform: "android", Driver: "adb", UDID: "phone"}}, "text", map[string]any{"replace": true, "text": text, "expected_package": "com.example", "expected_resource_id": "bio", "expected_current": "old"})
-			if (err == nil) != (mode == "good" || mode == "clear") {
+			if (err == nil) != (mode == "good" || clearing) {
 				t.Fatal(mode, err)
 			}
-			if mode == "clear" {
+			if clearing {
 				if len(mutations) != 2 {
 					t.Fatal(mutations)
 				}
@@ -165,5 +170,29 @@ func TestReplaceReturnsNewBoundsAfterFieldGrows(t *testing.T) {
 	}
 	if m, _ := out.(map[string]any); m["verified"] != true || m["bounds"] != "[40,1640][1040,1900]" {
 		t.Fatalf("result %v", out)
+	}
+}
+
+func TestAndroidHintReplacementGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name, attrs, value string
+	}{
+		{"displayed", `text="Search" hint="Search" showing-hint-text="true"`, ""},
+		{"legacy dump", `text="Search" hint="Search"`, ""},
+		{"literal hint", `text="Search" hint="Search" showing-hint-text="false"`, "Search"},
+		{"other text", `text="abc" hint="Search"`, "abc"},
+		{"unknown", `text="Search"`, "Search"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := `<hierarchy><node package="com.example" resource-id="bio" class="android.widget.EditText" enabled="true" focused="true" ` + tc.attrs + `/></hierarchy>`
+			for _, after := range []bool{false, true} {
+				for _, expected := range []string{"", "Search", "abc"} {
+					_, err := matchFocusedField(source, "com.example", "bio", expected, "android.widget.EditText", "", after)
+					if (err == nil) != (expected == tc.value) {
+						t.Fatalf("after=%t expected=%q actual=%q err=%v", after, expected, tc.value, err)
+					}
+				}
+			}
+		})
 	}
 }

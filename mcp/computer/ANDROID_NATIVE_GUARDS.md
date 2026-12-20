@@ -19,6 +19,11 @@ lie inside the list. `native_scroll_to` with `native_rows: "items"` resolves
 its target the same way. Disabled layout containers do not disable enabled Android children;
 the actionable target's own enabled state is checked.
 
+With Mobile 0.13.2+, displayed Android hints still match screen markers and
+targets. Reads, value guards, typing and clear verification treat the field as
+empty. When Android explicitly reports that the hint is hidden, matching
+user-entered text remains a real value.
+
 ADB text replacement checks the focused package/resource/current value before
 clearing, then verifies the resulting text. `native_type` accepts printable
 ASCII except percent, up to 256 bytes. `native_replace` accepts up to 4096
