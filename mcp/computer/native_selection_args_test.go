@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 
 	tk "github.com/apteva/app-sdk/testkit"
 	backends "github.com/apteva/apps/mcp/computer/internal/browser"
@@ -64,13 +66,13 @@ func TestComputerUseNativeSelectionArgs(t *testing.T) {
 	}
 
 	for name, extra := range map[string]map[string]any{
-		"checked not bool":         {"action": "native_assert", "native_checked": map[string]any{"x": "yes"}},
-		"checked not object":       {"action": "native_assert", "native_checked": []any{"x"}},
-		"container on typing":      {"action": "native_type", "native_target": "x", "text": "a", "native_container": "pages"},
-		"empty container on tap":   {"action": "native_tap", "native_target": "a >> b", "native_container": ""},
-		"swipes on tap":            {"action": "native_tap", "native_target": "a >> b", "native_container": "pages", "max_swipes": 2},
-		"rows on tap":              {"action": "native_tap", "native_target": "a >> b", "native_container": "pages", "native_rows": "items"},
-		"state not bool":           {"action": "native_select", "native_target": "x", "native_state": "true"},
+		"checked not bool":       {"action": "native_assert", "native_checked": map[string]any{"x": "yes"}},
+		"checked not object":     {"action": "native_assert", "native_checked": []any{"x"}},
+		"container on typing":    {"action": "native_type", "native_target": "x", "text": "a", "native_container": "pages"},
+		"empty container on tap": {"action": "native_tap", "native_target": "a >> b", "native_container": ""},
+		"swipes on tap":          {"action": "native_tap", "native_target": "a >> b", "native_container": "pages", "max_swipes": 2},
+		"rows on tap":            {"action": "native_tap", "native_target": "a >> b", "native_container": "pages", "native_rows": "items"},
+		"state not bool":         {"action": "native_select", "native_target": "x", "native_state": "true"},
 	} {
 		if _, err := app.toolComputerUse(ctx, base(extra)); err == nil {
 			t.Fatalf("%s: expected rejection", name)
@@ -128,6 +130,42 @@ func TestComputerUseNativeReadListArgs(t *testing.T) {
 	} {
 		if _, err := app.toolComputerUse(ctx, base(extra)); err == nil {
 			t.Fatalf("%s: expected rejection", name)
+		}
+	}
+}
+
+type pacedTypingComp struct {
+	*nativeSelectionComp
+	deadline time.Time
+}
+
+func (n *pacedTypingComp) BindRequest(ctx context.Context) func() {
+	n.deadline, _ = ctx.Deadline()
+	return func() {}
+}
+
+func TestNativeTypingRequestDeadline(t *testing.T) {
+	comp := &pacedTypingComp{nativeSelectionComp: &nativeSelectionComp{fakeComp: &fakeComp{}}}
+	app := appWithSession("br_mobile", comp, "mobile")
+	ctx := tk.NewAppCtx(t, "apteva.yaml")
+	for _, tc := range []struct {
+		text         string
+		caller, want time.Duration
+	}{
+		{strings.Repeat("a", 3000), time.Hour, 10 * time.Minute},
+		{"one\ntwo", time.Hour, 10 * time.Minute},
+		{"short", time.Hour, 2 * time.Minute},
+		{strings.Repeat("b", 406), 30 * time.Second, 30 * time.Second},
+	} {
+		start := time.Now()
+		parent, cancel := context.WithTimeout(t.Context(), tc.caller)
+		_, err := app.toolComputerUseCaller(parent, ctx, map[string]any{
+			"session_id": "br_mobile", "action": "native_type", "native_app": "com.example",
+			"native_required": []any{"Draft"}, "native_target": "body", "text": tc.text,
+		})
+		cancel()
+		if err != nil || comp.deadline.Before(start.Add(tc.want)) || comp.deadline.After(time.Now().Add(tc.want)) {
+			t.Fatalf("len=%d caller=%v deadline=%v err=%v", len(tc.text), tc.caller, comp.deadline.Sub(start), err)
 		}
 	}
 }
