@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: deploy
 display_name: Deploy
-version: 0.35.1
+version: 0.35.2
 description: |
   Build and release services, mobile apps, and arbitrary artifacts from Code
   or local sources using local and external build backends. Generic command
@@ -11,6 +11,8 @@ description: |
 
   Supports source kinds {code, local} and frameworks
   {go, node, bun, static, blank, android, ios, macos, command}.
+  v0.35.2 recognizes Xcode delivery UUIDs and can recover a verified
+  upload from a retained runner job without uploading the app again.
   v0.35.1 signs Apple builds on headless Macs with an isolated keychain,
   verifies the managed profile and uses it for the iOS archive and export.
   v0.35.0 runs builds on approved macOS and Linux Instances through private
@@ -181,6 +183,8 @@ provides:
       description: Archive a non-production environment.
     - name: deploy_build
       description: Build a service artifact, Android AAB, iOS IPA, or macOS PKG.
+    - name: deploy_reconcile_apple_upload
+      description: Verify and recover a missing Apple upload receipt without resubmitting the app.
     - name: deploy_candidate_digest
       read_only: true
       description: Resolve a build by id, digest or latest_succeeded and read its verified artifact SHA-256.
@@ -276,7 +280,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: deploy/v0.35.1
+    ref: deploy/v0.35.2
     entry: mcp/deploy
   port: 8080
   health_check: /health

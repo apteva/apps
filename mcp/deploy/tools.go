@@ -163,6 +163,11 @@ func (a *App) MCPTools() []sdk.Tool {
 			},
 		},
 		{
+			Name: "deploy_reconcile_apple_upload", Handler: a.toolReconcileAppleUpload,
+			Description: "Recover a missing Apple delivery receipt for an Instances build after App Store Connect validates the upload. Never resubmits or distributes a build.",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"build_id": map[string]any{"type": "integer"}}, "required": []string{"build_id"}},
+		},
+		{
 			Name: "deploy_candidate_digest", Handler: a.toolCandidateDigest,
 			Description: "Resolve a succeeded build and read its verified artifact SHA-256 for release tests. Args: build_id OR candidate_digest OR build:\"latest_succeeded\" (with name OR id, environment?). Returns {build_id, candidate_digest, source_digest?, source?}.",
 			InputSchema: map[string]any{

@@ -275,6 +275,13 @@ the SSH user has no default keychain. It verifies the profile against the
 team, bundle and certificate, then uses manual distribution signing for iOS.
 It cleans up its profile files and temporary keychain when the build ends.
 
+If a runner reported a missing delivery ID after a successful Apple upload,
+check App Store Connect first. For a build without a release request, run
+`deploy_reconcile_apple_upload` with its `build_id` while the runner still
+retains the job (24 hours). Deploy requires a validated Apple build with
+the same delivery UUID, app, platform, version and build number. It then
+retrieves the original artifact without uploading again or assigning testers.
+
 Deploy downloads the matching release asset on the host, verifies its
 SHA-256, and starts a loopback-only process in `~/.apteva/deploy-runners/`.
 It authenticates the runner through an Instances tunnel before sending
