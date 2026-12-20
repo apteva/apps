@@ -3,7 +3,7 @@
 set -euo pipefail
 out=${1:?pass an output directory}
 mkdir -p "$out"
-export GOWORK=off CGO_ENABLED=0
+export GOWORK=off CGO_ENABLED=0 GOTOOLCHAIN=go1.26.8
 : > "$out/workers.sha256"
 for target in darwin-arm64 darwin-amd64 linux-amd64 linux-arm64; do
   name=simulator-$target
