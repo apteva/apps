@@ -8,8 +8,9 @@ package main
 // text messages are input events routed to the platform input backend.
 //
 // Protocol (must match ui/components/DeviceFrame.tsx):
-//   server→client text:   {"type":"meta","platform","width","height","codec":"h264|png"}
-//   server→client binary:  one H.264 access unit or one PNG frame per message
+//   server→client text:   {"type":"meta","platform","width","height","codec":"h264|jpeg|png"}
+//   server→client text:   {"type":"input_error","message":"..."}
+//   server→client binary:  one H.264 access unit or one JPEG/PNG frame per message
 //   client→server text:    {"type":"input","kind":"tap|swipe|key|text", ...}
 //
 // On-demand: the stream source is only spawned while a client is
@@ -77,7 +78,7 @@ func (a *App) handleStream(w http.ResponseWriter, r *http.Request) {
 		a.runRemoteStreamSession(sim, conn)
 		return
 	}
-	a.runStreamSession(sim, conn)
+	a.runStreamSession(sim, conn, parseIOSStreamOptions(a.appCtx.Config().Get))
 }
 
 func (a *App) runRemoteStreamSession(sim *Sim, browser *websocket.Conn) {
@@ -91,7 +92,7 @@ func (a *App) runRemoteStreamSession(sim *Sim, browser *websocket.Conn) {
 		_ = browser.WriteJSON(map[string]any{"type": "error", "message": err.Error()})
 		return
 	}
-	worker, err := client.stream(ctx, sim.NativeID())
+	worker, err := client.stream(ctx, sim.NativeID(), parseIOSStreamOptions(a.appCtx.Config().Get))
 	if err != nil {
 		_ = browser.WriteJSON(map[string]any{"type": "error", "message": "runner_unavailable: " + err.Error()})
 		return
@@ -111,7 +112,7 @@ func (a *App) runRemoteStreamSession(sim *Sim, browser *websocket.Conn) {
 // runStreamSession owns one WebSocket's lifetime: spawn the stream
 // source, fan its access units to the socket, and pump inbound input
 // events. Returns when either side closes.
-func (a *App) runStreamSession(sim *Sim, conn *websocket.Conn) {
+func (a *App) runStreamSession(sim *Sim, conn *websocket.Conn, opts iosStreamOptions) {
 	defer conn.Close()
 	conn.SetReadLimit(64 << 10)
 
@@ -136,7 +137,7 @@ func (a *App) runStreamSession(sim *Sim, conn *websocket.Conn) {
 
 	// Spawn the platform stream source. H.264 sources expose stdout;
 	// screenshot sources push complete image frames directly.
-	source, err := startStreamSource(ctx, sim)
+	source, err := startStreamSource(ctx, sim, opts)
 	if err != nil {
 		_ = writeJSON(map[string]any{"type": "error", "message": err.Error()})
 		return
@@ -162,7 +163,14 @@ func (a *App) runStreamSession(sim *Sim, conn *websocket.Conn) {
 			if mt != websocket.TextMessage {
 				continue
 			}
-			a.handleInputMessage(sim, data)
+			if err := a.handleInputMessage(sim, data); err != nil {
+				// Device tool errors may contain typed text or command output.
+				if err := writeJSON(map[string]string{
+					"type": "input_error", "message": "Input failed. Check the device and its input tools.",
+				}); err != nil {
+					return
+				}
+			}
 		}
 	}()
 
@@ -208,7 +216,7 @@ func (a *App) runH264StreamLoop(ctx context.Context, sim *Sim, source *streamSou
 			return
 		case <-time.After(200 * time.Millisecond):
 		}
-		next, err := startStreamSource(ctx, sim)
+		next, err := startAndroidStreamSource(ctx, sim)
 		if err != nil {
 			cancel()
 			return
@@ -217,34 +225,20 @@ func (a *App) runH264StreamLoop(ctx context.Context, sim *Sim, source *streamSou
 	}
 }
 
-// handleInputMessage parses an inbound control message and routes it
-// to the platform input backend. Malformed messages are ignored.
-func (a *App) handleInputMessage(sim *Sim, data []byte) {
+// Ignore unrelated control messages. Use the same event shape and
+// validation as the HTTP input handler for all device commands.
+func (a *App) handleInputMessage(sim *Sim, data []byte) error {
 	if len(data) > 64<<10 {
-		return
+		return nil
 	}
 	var msg struct {
-		Type string  `json:"type"`
-		Kind string  `json:"kind"`
-		X    float64 `json:"x"`
-		Y    float64 `json:"y"`
-		X2   float64 `json:"x2"`
-		Y2   float64 `json:"y2"`
-		MS   int     `json:"ms"`
-		Key  string  `json:"key"`
-		Text string  `json:"text"`
+		Type string `json:"type"`
+		inputEvent
 	}
 	if err := json.Unmarshal(data, &msg); err != nil || msg.Type != "input" {
-		return
+		return nil
 	}
-	ev := inputEvent{
-		Kind: msg.Kind, X: msg.X, Y: msg.Y, X2: msg.X2, Y2: msg.Y2,
-		DurationMS: msg.MS, Key: msg.Key, Text: msg.Text,
-	}
-	if validateInputEvent(ev) != nil {
-		return
-	}
-	_ = a.sendInput(sim, ev)
+	return a.sendInput(sim, msg.inputEvent)
 }
 
 func (a *App) sendInput(sim *Sim, ev inputEvent) error {
@@ -272,18 +266,22 @@ type streamSource struct {
 
 // startStreamSource spawns or constructs the platform-specific source.
 // H.264 sources return Cmd+Stdout; screenshot sources return FrameLoop.
-func startStreamSource(ctx context.Context, sim *Sim) (*streamSource, error) {
+func startStreamSource(ctx context.Context, sim *Sim, opts iosStreamOptions) (*streamSource, error) {
 	switch sim.Platform {
 	case "android":
-		cmd, stdout, err := startAndroidScreenStream(ctx, sim.Serial)
-		if err != nil {
-			return nil, err
-		}
-		return &streamSource{Cmd: cmd, Stdout: stdout, Codec: "h264"}, nil
+		return startAndroidStreamSource(ctx, sim)
 	case "ios":
-		return startIOSVideoStream(ctx, sim.ID)
+		return startIOSVideoStream(sim.ID, opts)
 	}
 	return nil, errUnknownPlatform(sim.Platform)
+}
+
+func startAndroidStreamSource(ctx context.Context, sim *Sim) (*streamSource, error) {
+	cmd, stdout, err := startAndroidScreenStream(ctx, sim.Serial)
+	if err != nil {
+		return nil, err
+	}
+	return &streamSource{Cmd: cmd, Stdout: stdout, Codec: "h264"}, nil
 }
 
 // deviceDimensions returns best-effort pixel dimensions for the canvas

@@ -150,7 +150,7 @@ CodePanel "Run" → repos_dev_start (code)
       capability check → boot-if-needed → build → install → launch
       → mint stream token → return {sim_id, stream_url, …}
   code persists dev_runs row (runner=simulator, sim_id, stream_url)
-CodePanel renders <DeviceFrame streamUrl=…> (live H.264 + input)
+CodePanel renders <DeviceFrame streamUrl=…> (live video + input)
 repos_dev_stop → CallAppResult("simulator","sims_shutdown",…)
 ```
 
@@ -167,9 +167,39 @@ The browser (`ui/components/DeviceFrame.tsx`) draws to canvas and
 forwards pointer + keyboard as JSON control messages. Input also has
 discrete tool form (`sims_input`) for headless agent flows.
 
+Once the worker sends stream metadata, the panel uses the open WebSocket
+for taps, swipes, key presses and text. This reuses the authenticated
+Instances tunnel without repeating host and tunnel checks on each event.
+While connecting or reconnecting, or when the browser cannot queue a send,
+the panel uses the existing project-scoped HTTP input endpoint. A queued
+event is never replayed. The worker reports WebSocket input failures to
+the panel without echoing typed text or command output.
+
 `screenrecord` has a 180s hard cap per invocation. The sidecar reaps and
 restarts it behind the same WebSocket, so Code and Simulator panels keep a
 continuous session without reconnecting.
+
+### iOS live view settings
+
+With IDB and its companion installed on the runner, Simulator targets 30 FPS
+at half the native width and height. On an iPhone 15 Pro this produces
+589 × 1278 JPEG frames. One-off screenshots stay at 1179 × 2556.
+
+| Install setting | Default | Accepted values |
+|---|---:|---|
+| `ios_stream_fps` | 30 | 1–60 frames per second |
+| `ios_stream_scale_percent` | 50 | 25, 50, 75 or 100 percent per dimension |
+| `ios_stream_jpeg_quality` | 80 | 40–95 |
+
+Save settings and reconnect the viewer to apply them. Local and Instances
+runners use the same settings. Invalid values revert individually to their
+defaults. For a slower connection, try 12 FPS, 25% scale and quality 65.
+
+The worker drops stale frames before encoding when it falls behind. Delivered
+FPS depends on the device, encoder and connection. If IDB stalls or fails,
+Simulator streams native screenshots while it retries twice. Without IDB,
+or if both retries fail, screenshots continue at up to 5 FPS. Input requires
+a working IDB companion.
 
 ## Build and stream safety
 
@@ -212,7 +242,8 @@ GOWORK=off go test ./...        # store + annex-b framer + manifest + capability
 Panels (TSX → bundled .mjs):
 
 ```sh
-cd ../.. && bun run scripts/build-panels.ts
+bun test ui/components/deviceInput.test.ts
+cd ../.. && bun run scripts/build-panels.ts --app simulator
 ```
 
 ## Testing against a real device

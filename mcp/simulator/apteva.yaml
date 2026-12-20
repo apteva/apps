@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: simulator
 display_name: Apteva Simulator
-version: 0.1.27
+version: 0.1.28
 description: |
   iOS and Android simulators on demand. Boot a device, build a repo's
   source into a .apk or .app, install + launch on a headless emulator
@@ -37,6 +37,11 @@ description: |
 
   v0.1.27 adds explicitly approved external Mac and Linux runners through
   Instances and installs checksum-verified workers without a remote Go toolchain.
+
+  v0.1.28 targets 30 FPS at half the native width and height for iOS live
+  view. Frame rate, scale and JPEG quality are configurable on local and
+  Instances runners. The panel sends input over the live WebSocket and
+  falls back to HTTP while reconnecting.
 
   Per-platform capability gating — Android works on Linux/macOS hosts
   with the Android SDK; iOS boot/view requires macOS with Xcode.
@@ -143,7 +148,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: simulator/v0.1.27
+    ref: simulator/v0.1.28
     entry: mcp/simulator
   port: 8090
   health_check: /health
@@ -236,10 +241,26 @@ config_schema:
     label: Max simultaneous booted sims
     description: Global cap across android + ios. Sims and Simulator processes are RAM-hungry.
     default: "2"
+  - name: ios_stream_fps
+    type: text
+    label: iOS live view FPS
+    description: "Target frames per second with IDB (1–60)."
+    default: "30"
+  - name: ios_stream_scale_percent
+    type: select
+    options: ["25", "50", "75", "100"]
+    label: iOS live view scale (%)
+    description: "Percentage of native width and height with IDB. Higher values use more bandwidth."
+    default: "50"
+  - name: ios_stream_jpeg_quality
+    type: text
+    label: iOS live view JPEG quality
+    description: "JPEG quality with IDB (40–95). Higher values preserve more detail."
+    default: "80"
   - name: stream_codec
     type: text
     label: Stream codec
-    description: h264 is the only supported value in v0.1; placeholder for future codec switching.
+    description: Reserved for Android H.264 streams. iOS live view uses JPEG.
     default: "h264"
   - name: remote_worker_binary_path
     type: text
