@@ -71,7 +71,7 @@ Callers already waiting stay until they are served or time out.
 |---|---|
 | `queue_id` | The queue. Required. |
 | `selection` | `decision` (the routing function chooses) or `ring_group`. Defaults to `ring_group` when only `ring_group_id` is set. |
-| `decision` | The routing-function policy, as on a decision step: `function_id`, `destination_ids`, `timeout_ms` (100–5000, default 2000), `ring_timeout_seconds` (5–60, default 20), `retry_delay_seconds`, `function_stage`, `variables`. `allow_repeat` defaults to true: an adviser who was busy a minute ago can be offered again. |
+| `decision` | The routing-function policy, as on a [decision step](routing-decisions.md#dynamic-browser-lines), with `function_id`, `destination_ids` and/or `destination_prefixes`, `timeout_ms` (100–5000, default 2000), `ring_timeout_seconds` (5–60, default 20), `retry_delay_seconds`, `function_stage`, `variables`. `allow_repeat` defaults to true: an adviser who was busy a minute ago can be offered again. |
 | `ring_group_id` | The ring group, for `selection: ring_group`. |
 | `retry_seconds` | For a ring group: how long to wait before trying again when every member is busy (1–30, default 5). |
 | `callback_digit` | A keypad key that leaves the queue through the `callback` branch. |

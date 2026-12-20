@@ -62,6 +62,7 @@ type phonePolicy struct {
 	Groups    []phoneGroup        `json:"groups"`
 }
 type phonePrincipal struct {
+	supervision        []phoneResourceGrant
 	resourceActions    map[string]map[string]bool
 	legacyDestinations map[string]bool
 	legacyNumbers      map[string]bool
@@ -155,6 +156,13 @@ func phonePrincipalFromPolicy(project string, identity phoneIdentity, policy pho
 	found := false
 	for _, g := range policy.resourceGrants {
 		if g.Principal != identity || !g.Enabled || g.Deleted {
+			continue
+		}
+		if g.supervision() {
+			if delegatedSupervision(policy, g) {
+				p.supervision = append(p.supervision, g)
+				found = true
+			}
 			continue
 		}
 		found = true
@@ -294,7 +302,7 @@ func (a *App) applicationUserHTTP(next http.HandlerFunc) http.HandlerFunc {
 				}
 			}
 		}
-		if (action == "call.takeover" || action == "call.listen" || action == "call.coach") && !p.Supervisor {
+		if (action == "call.takeover" || action == "call.listen" || action == "call.coach") && !p.maySupervise(action) {
 			http.Error(w, "supervisor permission required", 403)
 			return
 		}
@@ -506,7 +514,7 @@ func (a *App) filterPhoneCalls(r *http.Request, rows []callRow) []callRow {
 	}
 	out := make([]callRow, 0, len(rows))
 	for _, row := range rows {
-		if !a.phoneCallAllowed(p, &row, true) && a.phoneOfferDestination(p, &row, "") == "" && a.transferDestinationFor(p, row.Transfer, "") == "" {
+		if !a.phoneCallAllowed(p, &row, true) && !(p.ListenScope && a.delegatedListen(p, &row, "call.listen")) && a.phoneOfferDestination(p, &row, "") == "" && a.transferDestinationFor(p, row.Transfer, "") == "" {
 			continue
 		}
 		offers := make([]ringOffer, 0)
@@ -1084,6 +1092,12 @@ func phoneCallCandidates(p *phonePrincipal, project string) (string, []any) {
 				args = append(args, number)
 			}
 		}
+	}
+	if len(p.supervision) > 0 && p.ListenScope {
+		// Only active calls are candidates. filterPhoneCalls verifies owner,
+		// organization and the exact grant before returning any row.
+		sources = append(sources, `SELECT id FROM calls WHERE project_id=? AND status IN ('answered','in-progress')`)
+		args = append(args, project)
 	}
 	return strings.Join(sources, " UNION "), args
 }

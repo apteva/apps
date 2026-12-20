@@ -7,10 +7,23 @@ import (
 	"sort"
 )
 
-func loadPhoneResourceGrants(q interface {
+type phoneGrantReader interface {
 	Query(string, ...any) (*sql.Rows, error)
-}, project string) ([]phoneResourceGrant, error) {
-	rows, err := q.Query(`SELECT id,principal_json,resource_kind,resource_id,actions_json FROM telephony_resource_grants WHERE project_id=? AND enabled=1 AND deleted=0`, project)
+}
+
+func loadPhoneResourceGrants(q phoneGrantReader, project string) ([]phoneResourceGrant, error) {
+	return loadPhoneResourceGrantsFor(q, project, nil)
+}
+
+// The reservation transaction checks one identity using resource_grants_principal.
+func loadPhoneResourceGrantsFor(q phoneGrantReader, project string, identity *phoneIdentity) ([]phoneResourceGrant, error) {
+	query := `SELECT id,principal_json,resource_kind,resource_id,actions_json,administrator_install_id FROM telephony_resource_grants WHERE project_id=? AND enabled=1 AND deleted=0`
+	args := []any{project}
+	if identity != nil {
+		query += " AND principal_json=?"
+		args = append(args, identity.key())
+	}
+	rows, err := q.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -19,7 +32,7 @@ func loadPhoneResourceGrants(q interface {
 	for rows.Next() {
 		var g phoneResourceGrant
 		var principal, actions string
-		if err = rows.Scan(&g.ID, &principal, &g.Resource.Kind, &g.Resource.ID, &actions); err != nil {
+		if err = rows.Scan(&g.ID, &principal, &g.Resource.Kind, &g.Resource.ID, &actions, &g.Administrator); err != nil {
 			return nil, err
 		}
 		if err = json.Unmarshal([]byte(principal), &g.Principal); err != nil {
@@ -35,8 +48,8 @@ func loadPhoneResourceGrants(q interface {
 }
 
 // Legacy policy remains additive, except that an explicit disabled user is
-// rejected before independent grants are considered. New grants never confer
-// supervision or replace the identity and ownership checks.
+// rejected before independent grants are considered. Supervision grants are
+// checked separately and never enter ordinary destination scopes.
 func (p *phonePrincipal) forAction(action string) *phonePrincipal {
 	if p == nil {
 		return nil

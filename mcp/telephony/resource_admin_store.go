@@ -41,7 +41,7 @@ func parsePhoneAdminMutation(operation string, args map[string]any) (phoneAdminM
 		for _, key := range []string{"name", "kind", "config", "enabled"} {
 			allowed[key] = true
 		}
-	case "grants_upsert":
+	case "grants_upsert", "supervision_upsert":
 		for _, key := range []string{"principal", "resource", "actions", "enabled"} {
 			allowed[key] = true
 		}
@@ -63,7 +63,7 @@ func parsePhoneAdminMutation(operation string, args map[string]any) (phoneAdminM
 	if m.Expected != nil && !boundedAdminID(*m.Expected) {
 		return m, adminError("invalid_argument", "invalid revision")
 	}
-	if operation != "grants_delete" {
+	if operation != "grants_delete" && operation != "supervision_delete" {
 		if _, ok := args["enabled"].(bool); !ok {
 			return m, adminError("invalid_argument", "enabled is required")
 		}
@@ -77,7 +77,7 @@ func parsePhoneAdminMutation(operation string, args map[string]any) (phoneAdminM
 		if m.Config == nil {
 			return m, adminError("invalid_argument", "destination config is required")
 		}
-	} else if operation == "grants_upsert" {
+	} else if operation == "grants_upsert" || operation == "supervision_upsert" {
 		if !m.Principal.valid() {
 			return m, adminError("unsupported_principal_type", "complete browser user principal required")
 		}
@@ -89,11 +89,20 @@ func parsePhoneAdminMutation(operation string, args map[string]any) (phoneAdminM
 		if len(m.Principal.OrganizationID) > 128 {
 			return m, adminError("invalid_argument", "invalid organization")
 		}
-		if (m.Resource.Kind != "destination" && m.Resource.Kind != "outbound_number") || !boundedAdminID(m.Resource.ID) {
+		if (m.Resource.Kind != "destination" && m.Resource.Kind != "outbound_number" && !(operation == "supervision_upsert" && m.Resource.Kind == "destination_prefix")) || !boundedAdminID(m.Resource.ID) {
 			return m, adminError("invalid_reference", "invalid phone resource")
 		}
 		var err error
-		m.Actions, err = normalizedAdminActions(m.Actions)
+		if operation == "supervision_upsert" {
+			if m.Resource.Kind == "outbound_number" || !containsString(m.Actions, "call.listen") || len(m.Actions) > 2 || len(m.Actions) == 2 && !containsString(m.Actions, "call.coach") {
+				return m, adminError("unsupported_action", "require call.listen with optional call.coach")
+			}
+			if len(m.Actions) == 2 {
+				m.Actions = []string{"call.listen", "call.coach"}
+			}
+		} else {
+			m.Actions, err = normalizedAdminActions(m.Actions)
+		}
 		if err != nil {
 			return m, err
 		}
@@ -126,11 +135,11 @@ func (a *App) mutatePhoneResource(c context.Context, app *sdk.AppCtx, operation 
 	if err != nil {
 		return nil, err
 	}
-	if operation == "grants_upsert" && !initialDelegation.grant(phoneResourceGrant{Principal: m.Principal, Resource: m.Resource, Actions: m.Actions}, false, caller.AppInstallID) {
+	if (operation == "grants_upsert" || operation == "supervision_upsert") && !initialDelegation.grant(phoneResourceGrant{Principal: m.Principal, Resource: m.Resource, Actions: m.Actions}, false, caller.AppInstallID) {
 		return nil, adminError("forbidden", "grant exceeds delegation")
 	}
 	resourceID := m.ID
-	if operation == "grants_upsert" {
+	if operation == "grants_upsert" || operation == "supervision_upsert" {
 		resourceID = m.Resource.ID
 	}
 	// Number ownership is checked through the same resolver used for outbound
@@ -139,7 +148,7 @@ func (a *App) mutatePhoneResource(c context.Context, app *sdk.AppCtx, operation 
 	if err = app.AppDB().QueryRowContext(c, `SELECT EXISTS(SELECT 1 FROM telephony_admin_receipts WHERE project_id=? AND administrator_install_id=? AND idempotency_key=?)`, caller.ProjectID, caller.AppInstallID, m.IdempotencyKey).Scan(&hasReceipt); err != nil {
 		return nil, err
 	}
-	if !hasReceipt && operation == "grants_upsert" && m.Resource.Kind == "outbound_number" {
+	if !hasReceipt && (operation == "grants_upsert" || operation == "supervision_upsert") && m.Resource.Kind == "outbound_number" {
 		if !validE164(m.Resource.ID) {
 			return nil, adminError("invalid_reference", "E.164 caller ID required")
 		}
@@ -184,6 +193,12 @@ func (a *App) mutatePhoneResource(c context.Context, app *sdk.AppCtx, operation 
 		if err != nil && !(errors.As(err, &domain) && domain.Code == "not_found") {
 			return nil, err
 		}
+		if existing != nil && existing.supervision() != (operation == "supervision_upsert" || operation == "supervision_delete") {
+			return nil, adminError("forbidden", "use the matching grant permission")
+		}
+		if existing != nil && existing.supervision() && !caller.Allows(supervisionWrite, existing.Resource.ID) {
+			return nil, adminError("forbidden", "supervision resource outside permission")
+		}
 		if existing != nil && !delegation.grant(*existing, true, caller.AppInstallID) {
 			return nil, adminError("forbidden", "grant is outside administrator ownership or delegation")
 		}
@@ -208,13 +223,13 @@ func (a *App) mutatePhoneResource(c context.Context, app *sdk.AppCtx, operation 
 		if !delegation.principal(capacity.Identity) {
 			return nil, adminError("forbidden", "destination authority outside delegation")
 		}
-	} else if operation == "grants_upsert" {
+	} else if operation == "grants_upsert" || operation == "supervision_upsert" {
 		proposed := phoneResourceGrant{Principal: m.Principal, Resource: m.Resource, Actions: m.Actions}
 		if !delegation.grant(proposed, false, caller.AppInstallID) {
 			return nil, adminError("forbidden", "grant exceeds delegated resources, authorities or actions")
 		}
 	}
-	if operation == "grants_delete" && existing == nil {
+	if (operation == "grants_delete" || operation == "supervision_delete") && existing == nil {
 		return nil, adminError("not_found", "grant not found")
 	}
 	var oldHash, resultJSON string
@@ -280,7 +295,7 @@ func (a *App) mutatePhoneResource(c context.Context, app *sdk.AppCtx, operation 
 		if !revisionMatches(m.Expected, previousRevision) {
 			return nil, adminError("revision_conflict", "grant revision changed")
 		}
-		if operation == "grants_delete" {
+		if operation == "grants_delete" || operation == "supervision_delete" {
 			if _, err = tx.Exec(`UPDATE telephony_resource_grants SET deleted=1,enabled=0,revision=?,updated_at=? WHERE project_id=? AND id=?`, revision, now, caller.ProjectID, m.ID); err != nil {
 				return nil, err
 			}
@@ -316,7 +331,7 @@ func (a *App) mutatePhoneResource(c context.Context, app *sdk.AppCtx, operation 
 				}
 				raw := mustAdminJSON(dest["config"])
 				capacity, _ := readDestinationCapacity(raw)
-				if capacity.Identity != m.Principal {
+				if operation == "supervision_upsert" && !samePhoneAuthority(capacity.Identity, m.Principal) || operation != "supervision_upsert" && capacity.Identity != m.Principal {
 					return nil, adminError("invalid_reference", "destination belongs to a different principal")
 				}
 			}
@@ -346,6 +361,9 @@ func (a *App) mutatePhoneResource(c context.Context, app *sdk.AppCtx, operation 
 	finishedAt = time.Now()
 	a.routingCommitted(caller.ProjectID)
 	a.revokeCallListeners(caller.ProjectID)
+	if m.Enabled && (operation == "destinations_upsert" || operation == "grants_upsert" && containsString(m.Actions, "call.answer")) {
+		a.wakeProjectQueuesAsync(caller.ProjectID, resourceID, "adviser_configured")
+	}
 	return result, nil
 }
 func mustAdminJSON(v any) string { raw, _ := json.Marshal(v); return string(raw) }

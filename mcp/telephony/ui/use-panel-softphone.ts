@@ -12,7 +12,8 @@ export function usePanelSoftphone(projectId: string, installId: number, options:
   const [state, setState] = useState<SoftphoneSnapshot>({ audioState: "idle", busy: false, muted: false, phase: "idle" });
   useEffect(() => {
     const controller = client.createSoftphone({
- networkCheck:true,
+      networkCheck:true,
+      allowScheduledNetworkCheck:()=>callbacks.current.allowScheduledNetworkCheck?.() ?? true,
  onNetworkCheck:value=>callbacks.current.onNetworkCheck?.(value),
       audio: callbacks.current.audio,
       mediaTransport: callbacks.current.mediaTransport,

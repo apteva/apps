@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.40.1
+version: 0.41.0
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -74,6 +74,7 @@ provides:
     - { name: telephony.destinations.read, description: "Read delegated phone destinations." }
     - { name: telephony.destinations.write, description: "Provision delegated browser destinations." }
     - { name: telephony.grants.read, description: "Read delegated phone-resource grants." }
+    - { name: telephony.supervision.write, description: "Manage delegated line and prefix listening and coaching grants." }
     - { name: telephony.grants.write, description: "Manage delegated ordinary call grants." }
   http_routes:
     - { prefix: /_apteva/runtime/app/ }
@@ -133,6 +134,8 @@ provides:
     - { name: telephony_grants_get, exposure: app_only, requires: telephony.grants.read, description: "Read a delegated phone-resource grant." }
     - { name: telephony_grants_list, exposure: app_only, requires: telephony.grants.read, description: "List scoped phone-resource grants." }
     - { name: telephony_grants_upsert, exposure: app_only, requires: telephony.grants.write, description: "Create or revise an ordinary call grant idempotently." }
+    - { name: telephony_supervision_upsert, exposure: app_only, requires: telephony.supervision.write, description: "Grant call.listen and optional call.coach on a delegated destination or destination_prefix. Use grants_get/list to read revisions." }
+    - { name: telephony_supervision_delete, exposure: app_only, requires: telephony.supervision.write, description: "Revoke a delegated supervision grant and disconnect listeners without remaining access." }
     - { name: telephony_grants_delete, exposure: app_only, requires: telephony.grants.write, description: "Revoke an independently managed phone-resource grant." }
     - { name: telephony_access_policy_get, description: "Read the communication access policy. Platform callers only." }
     - { name: telephony_access_policy_set, description: "Replace the communication access policy at its current revision. Platform callers only." }
@@ -474,7 +477,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.40.1
+    ref: telephony/v0.41.0
     entry: mcp/telephony
   port: 8080
   health_check: /health

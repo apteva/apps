@@ -250,7 +250,7 @@ func (a *App) selectedAIDestination(row *callRow) (kind, configJSON, nodeID stri
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", "", "", nil, err
 	}
-	if dest, ok := snapshot.Definition.Destinations[row.RoutingDestinationID]; ok {
+	if dest, ok := snapshot.callDestination(row.RoutingDestinationID); ok {
 		return dest.Kind, dest.ConfigJSON, nodeID, snapshot.Digits, nil
 	}
 	return "", "", "", nil, nil

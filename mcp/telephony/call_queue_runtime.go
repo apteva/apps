@@ -334,7 +334,7 @@ func (a *App) queueDecisionRequest(d decisionRecord) (json.RawMessage, string, e
 	info := map[string]any{"queue_id": entry.QueueID, "entry_id": entry.ID, "position": position, "waiting_callers": waiting,
 		"waiting_seconds": waited, "entered_at": entry.EnteredAt, "deadline_at": entry.DeadlineAt, "priority": entry.Priority, "offers": entry.Offers}
 	var freed, reason, wokenAt string
-	if err = a.db().db.QueryRow(`SELECT wake_destination_id,wake_reason,woken_at FROM call_queues WHERE id=? AND project_id=?`, entry.QueueID, entry.ProjectID).Scan(&freed, &reason, &wokenAt); err == nil && wokenAt != "" && wokenAt >= d.CreatedAt {
+	if err = a.db().db.QueryRow(`SELECT line_wake_id,line_wake_reason,line_wake_at FROM routing_decisions WHERE queue_id=? AND project_id=? AND id=?`, entry.QueueID, entry.ProjectID, d.ID).Scan(&freed, &reason, &wokenAt); err == nil && wokenAt != "" && wokenAt >= d.CreatedAt {
 		info["wake_reason"] = reason
 		if freed != "" {
 			info["freed_destination_id"] = freed

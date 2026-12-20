@@ -22,6 +22,7 @@ type decisionConfig struct {
 	TimeoutMS       int            `json:"timeout_ms"`
 	RingTimeout     int            `json:"ring_timeout_seconds"`
 	Destinations    []string       `json:"destination_ids"`
+	Prefixes        []string       `json:"destination_prefixes,omitempty"`
 	Variables       map[string]any `json:"variables,omitempty"`
 	MaxAttempts     int            `json:"max_attempts,omitempty"`
 	TotalWaitSec    int            `json:"total_wait_seconds,omitempty"`
@@ -108,14 +109,17 @@ func parseDecisionConfig(n routingNode) (decisionConfig, error) {
 	if e = json.Unmarshal(raw, &c); e != nil {
 		return c, e
 	}
-	if c.FunctionID <= 0 || c.TimeoutMS < 100 || c.TimeoutMS > 5000 || c.RingTimeout < 5 || c.RingTimeout > 60 || len(c.Destinations) == 0 || len(c.Destinations) > 100 || n.Branches["fallback"] == "" {
-		return c, errors.New("requires function_id, 1–100 destination_ids, fallback branch, timeout_ms 100–5000 and ring_timeout_seconds 5–60")
+	if c.FunctionID <= 0 || c.TimeoutMS < 100 || c.TimeoutMS > 5000 || c.RingTimeout < 5 || c.RingTimeout > 60 || len(c.Destinations)+len(c.Prefixes) == 0 || len(c.Destinations) > 100 || n.Branches["fallback"] == "" {
+		return c, errors.New("requires function_id, destination_ids (up to 100) or destination_prefixes, fallback branch, timeout_ms 100–5000 and ring_timeout_seconds 5–60")
 	}
 	if c.FunctionStage != "" && !functionStagePattern.MatchString(c.FunctionStage) {
 		return c, errors.New("function_stage must match ^[a-z0-9][a-z0-9-]{0,39}$")
 	}
 	if c.MaxAttempts < 1 || c.MaxAttempts > 100 || c.TotalWaitSec < 5 || c.TotalWaitSec > 1800 || c.FunctionRetries < 0 || c.FunctionRetries > 5 || c.RetryDelaySec < 1 || c.RetryDelaySec > 30 {
 		return c, errors.New("max_attempts must be 1–100, total_wait_seconds 5–1800, function_retry_limit 0–5 and retry_delay_seconds 1–30")
+	}
+	if err := validateLinePrefixes(c.Prefixes); err != nil {
+		return c, err
 	}
 	seen := map[string]bool{}
 	for _, id := range c.Destinations {
@@ -134,12 +138,7 @@ func decisionTargetAllowed(n routingNode, id string) bool {
 	if e != nil {
 		return false
 	}
-	for _, v := range c.Destinations {
-		if v == id {
-			return true
-		}
-	}
-	return false
+	return containsString(c.Destinations, id) || matchesLinePrefix(c.Prefixes, id)
 }
 func decisionNode(ex routingExecutionContext, id string) (routingNode, error) {
 	id, _ = decisionRuntimeNode(id)
@@ -530,16 +529,34 @@ func (a *App) decisionPlan(row *callRow, d decisionRecord, response decisionResp
 	if !decisionTargetAllowed(n, response.DestinationID) {
 		return nil, destinationCapacity{}, errors.New("destination_not_allowed")
 	}
-	dest, ok := ex.Definition.Destinations[response.DestinationID]
-	if !ok {
+	// Exact membership is local to this step. Another step can pin a line
+	// which this one intentionally resolves dynamically.
+	exact := containsString(cfg.Destinations, response.DestinationID)
+	dest, pinned := ex.Definition.Destinations[response.DestinationID]
+	if exact && !pinned {
 		return nil, destinationCapacity{}, errors.New("destination_not_pinned")
 	}
-	live, e := a.findRoutingDestination(row.ProjectID, dest.ID)
+	live, e := a.findRoutingDestination(row.ProjectID, response.DestinationID)
 	if e != nil {
 		return nil, destinationCapacity{}, e
 	}
 	if e = a.validateDecisionDestination(row.ProjectID, live); e != nil {
 		return nil, destinationCapacity{}, errors.New("destination_unavailable")
+	}
+	if !exact {
+		dest = *live
+	}
+	// Capture the line at offer time without changing any published pins.
+	if !exact || ex.AcceptedLine != nil {
+		ex.AcceptedLine = nil
+		if !exact {
+			ex.AcceptedLine = live
+		}
+		b, err := json.Marshal(ex)
+		if err != nil {
+			return nil, destinationCapacity{}, err
+		}
+		raw = string(b)
 	}
 	cap, e := readDestinationCapacity(dest.ConfigJSON)
 	if e != nil {

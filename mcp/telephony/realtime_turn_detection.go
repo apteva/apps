@@ -82,7 +82,7 @@ func (a *App) turnDetectionForNewSession(row *callRow) (*sdk.RealtimeTurnDetecti
 			if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
 				return nil, fmt.Errorf("invalid routing snapshot: %w", err)
 			}
-			if dest, ok := snapshot.Definition.Destinations[row.RoutingDestinationID]; ok {
+			if dest, ok := snapshot.callDestination(row.RoutingDestinationID); ok {
 				turn, err := destinationTurnDetection(dest.Kind, dest.ConfigJSON)
 				if err != nil || turn != nil {
 					return turn, err

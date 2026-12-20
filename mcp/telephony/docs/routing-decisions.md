@@ -267,3 +267,30 @@ answer claim lock and recheck current ownership before executing. Exhausting
 carrier retries records `routing_error`; ordinary routing exhaustion retains its
 routing classification. A process restart recovers pending actions and older
 active terminal announcements from persisted state.
+
+## Dynamic browser lines
+
+When creating or updating a flow via MCP, use the following as a decision's
+`config` or a queue's `config.decision`. Keep the normal fallback or queue
+timeout branch. Validate and publish once with `telephony_flows_validate`
+and `telephony_flows_publish`.
+
+```json
+{
+  "function_id": 42,
+  "destination_prefixes": ["desk-east-", "desk-west-"],
+  "timeout_ms": 2000, "ring_timeout_seconds": 20
+}
+```
+
+Supply at least one exact ID or prefix. Each list may contain up to 100 distinct
+entries. A prefix is a case-sensitive line ID of 2–127 characters ending in a
+hyphen. The selected ID needs a nonempty suffix. Exact IDs win within a step.
+Prefix memberships are resolved at offer time. The Function selects a concrete
+line, and Telephony checks its owner, capacity and answer permission. See
+[resource administration](resource-administration.md) for delegated provisioning.
+
+For a simulation, set `context.decisions.pick` to
+`{"action":"offer","destination_id":"desk-east-42"}` where `pick` is the node ID.
+For a queue also set `context.queues.pick` to `"round"`. This checks the
+selection rule without reserving the line or calling a Function.

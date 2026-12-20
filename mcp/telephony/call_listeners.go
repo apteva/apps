@@ -236,7 +236,7 @@ func (a *App) maxCallListeners() int {
 	return int(max(1, boundedBurstSetting(globalCtx.Config(), "max_call_listeners", 4, 16)))
 }
 func (a *App) phoneCanListen(p *phonePrincipal, row *callRow) bool {
-	return p == nil || (p.Supervisor && p.Listen && a.phoneCallAllowed(p, row, true))
+	return p == nil || (p.Supervisor && p.Listen && a.phoneCallAllowed(p, row, true)) || a.delegatedListen(p, row, "call.listen")
 }
 func (a *App) listenerCapability(row *callRow) (bool, string) {
 	if isTerminalStatus(row.Status) {
@@ -310,7 +310,7 @@ func (a *App) listenerSessionCheck(row *callRow, token string) (string, int64) {
 		return "policy_lookup_failed", expires
 	}
 	p, err := listenerPrincipal(row.ProjectID, identity, policy, coaching)
-	if err != nil || !a.phoneCanListen(p, row) || (coaching && !p.Coach) {
+	if err != nil || !a.phoneCanListen(p, row) || (coaching && !a.coachAuthorized(p, row)) {
 		return "access_revoked", expires
 	}
 	if providerJSON != "" {
@@ -1016,7 +1016,7 @@ func (a *App) revokeCallListeners(project string) {
 		var identity phoneIdentity
 		_ = json.Unmarshal([]byte(g.principal), &identity)
 		p, e := listenerPrincipal(project, identity, policy, g.coaching)
-		allowed := e == nil && a.phoneCanListen(p, row) && (!g.coaching || p.Coach)
+		allowed := e == nil && a.phoneCanListen(p, row) && (!g.coaching || a.coachAuthorized(p, row))
 		if allowed && g.provider != "" {
 			var provider phoneAuthProvider
 			allowed = json.Unmarshal([]byte(g.provider), &provider) == nil && phoneProviderStillAllows(*policy, provider, "call.listen") && (!g.coaching || phoneProviderStillAllows(*policy, provider, "call.coach"))

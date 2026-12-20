@@ -265,12 +265,14 @@ func callReadScope(r *http.Request, project string, limit int, hint bool) string
 		Hint                                               bool
 		Identity                                           phoneIdentity
 		Revision                                           int64
+		Supervision                                        []phoneResourceGrant
 		Supervisor, Listen, ListenScope, Coach, CoachScope bool
 		Destinations, Numbers                              []string
 	}{Project: project, Limit: limit, Hint: hint}
 	if p != nil {
 		scope.Identity = p.Identity
 		scope.Revision = p.Revision
+		scope.Supervision = p.supervision
 		scope.Supervisor = p.Supervisor
 		scope.Listen = p.Listen
 		scope.ListenScope = p.ListenScope
