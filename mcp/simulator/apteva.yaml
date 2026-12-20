@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: simulator
 display_name: Apteva Simulator
-version: 0.1.28
+version: 0.1.29
 description: |
   iOS and Android simulators on demand. Boot a device, build a repo's
   source into a .apk or .app, install + launch on a headless emulator
@@ -42,6 +42,9 @@ description: |
   view. Frame rate, scale and JPEG quality are configurable on local and
   Instances runners. The panel sends input over the live WebSocket and
   falls back to HTTP while reconnecting.
+
+  v0.1.29 reuses an IDB connection per iOS device for faster input. Older
+  IDB clients can still run individual commands.
 
   Per-platform capability gating — Android works on Linux/macOS hosts
   with the Android SDK; iOS boot/view requires macOS with Xcode.
@@ -148,7 +151,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: simulator/v0.1.28
+    ref: simulator/v0.1.29
     entry: mcp/simulator
   port: 8090
   health_check: /health

@@ -175,7 +175,19 @@ func (a *App) runStreamSession(sim *Sim, conn *websocket.Conn, opts iosStreamOpt
 	}()
 
 	if source.FrameLoop != nil {
+		// Start after video connects so two IDB clients don't race to spawn
+		// a companion on a freshly booted device. Never block frame delivery.
+		var warm func()
+		if sim.Platform == "ios" {
+			session, release := a.iosInputs.acquire(sim.ID)
+			defer release()
+			warm = session.warm
+		}
 		source.FrameLoop(ctx, func(frame []byte) error {
+			if warm != nil {
+				go warm()
+				warm = nil
+			}
 			if err := writeBinary(frame); err != nil {
 				cancel()
 				return err

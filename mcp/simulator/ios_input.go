@@ -1,81 +1,32 @@
 package main
 
-// iOS input injection via idb's UI commands. idb takes normalized-ish
-// point coordinates in the simulator's logical point space (not
-// pixels), so we scale our normalized 0..1 events by the device's
-// point dimensions from `simctl` / a cached probe.
-//
-//   idb ui tap   --udid <udid> <x> <y>
-//   idb ui swipe --udid <udid> <x1> <y1> <x2> <y2> --duration <s>
-//   idb ui key   --udid <udid> <keycode>        (HID usage codes)
-//   idb ui text  --udid <udid> "<text>"
-//
-// Hardware keys (Home) go through `idb ui button`. iOS has no Back /
-// Recents hardware key, so those logical keys are no-ops on iOS (the
-// panel hides them for ios).
+// UI coordinates are normalized against the simulator's logical point
+// dimensions. IDB reports these directly or as pixels plus a density.
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
-var (
-	iosSizeMu    sync.Mutex
-	iosSizeCache = map[string][2]int{}
-)
-
-// iosScreenPoints returns the device's logical point dimensions. We
-// derive them from a screenshot's pixel size divided by the device
-// scale… but that's heavy; v0.1 uses a coarse default keyed off the
-// device family and lets idb's own bounds clamp. A precise probe can
-// replace this without changing the protocol.
-func (a *App) iosScreenPoints(udid string) (int, int) {
-	iosSizeMu.Lock()
-	if v, ok := iosSizeCache[udid]; ok {
-		iosSizeMu.Unlock()
-		return v[0], v[1]
-	}
-	iosSizeMu.Unlock()
-
-	w, h := iosScreenPointsFromIDB(udid)
-	if w <= 0 || h <= 0 {
-		// idb describe can be temporarily unavailable while its companion
-		// starts. Use a device-family-aware fallback rather than treating
-		// every configurable simulator as an iPhone 15 Pro.
-		w, h = a.iosFallbackScreenPoints(udid)
-	}
-	iosSizeMu.Lock()
-	iosSizeCache[udid] = [2]int{w, h}
-	iosSizeMu.Unlock()
-	return w, h
+type idbDescription struct {
+	UDID   string `json:"udid"`
+	Screen struct {
+		Width        int     `json:"width"`
+		Height       int     `json:"height"`
+		WidthPoints  int     `json:"width_points"`
+		HeightPoints int     `json:"height_points"`
+		Density      float64 `json:"density"`
+	} `json:"screen_dimensions"`
 }
 
-func iosScreenPointsFromIDB(udid string) (int, int) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "idb", "describe", "--udid", udid, "--json").Output()
-	if err != nil {
-		return 0, 0
-	}
-	var description struct {
-		ScreenDimensions *struct {
-			Width        int     `json:"width"`
-			Height       int     `json:"height"`
-			WidthPoints  int     `json:"width_points"`
-			HeightPoints int     `json:"height_points"`
-			Density      float64 `json:"density"`
-		} `json:"screen_dimensions"`
-	}
-	if json.Unmarshal(out, &description) != nil || description.ScreenDimensions == nil {
-		return 0, 0
-	}
-	d := description.ScreenDimensions
+func (desc idbDescription) points() (int, int) {
+	d := desc.Screen
 	if d.WidthPoints > 0 && d.HeightPoints > 0 {
 		return d.WidthPoints, d.HeightPoints
 	}
@@ -103,57 +54,109 @@ func (a *App) iosFallbackScreenPoints(udid string) (int, int) {
 }
 
 func (a *App) iosSendInput(udid string, ev inputEvent) error {
-	w, h := a.iosScreenPoints(udid)
-	px := func(nx float64) int { return clampInt(int(nx*float64(w)), 0, w-1) }
-	py := func(ny float64) int { return clampInt(int(ny*float64(h)), 0, h-1) }
+	s, release := a.iosInputs.acquire(udid)
+	defer release()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.connect(); err != nil {
+		return err
+	}
+	var w, h int
+	if ev.Kind == "tap" || ev.Kind == "swipe" {
+		if s.shell != nil {
+			w, h = s.shell.device.points()
+		} else {
+			if s.fallbackSize[0] == 0 {
+				desc := describeIDB(s.ctx, udid)
+				s.fallbackSize[0], s.fallbackSize[1] = desc.points()
+			}
+			w, h = s.fallbackSize[0], s.fallbackSize[1]
+		}
+		if w <= 0 || h <= 0 {
+			w, h = a.iosFallbackScreenPoints(udid)
+		}
+	}
+	args, err := idbInputArgs(ev, w, h)
+	if err != nil || len(args) == 0 {
+		return err
+	}
+	timeout := 5 * time.Second
+	if ev.Kind == "swipe" {
+		timeout += time.Duration(ev.DurationMS) * time.Millisecond
+	}
 
+	// IDB shell reads exactly one line at a time. Multiline text is always
+	// passed as a literal argv value to the single-command client.
+	if s.shell == nil || strings.ContainsAny(ev.Text, "\r\n") {
+		return idbUI(s.ctx, udid, timeout, args)
+	}
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = shellQuote(arg)
+	}
+	err = s.shell.command("ui "+strings.Join(quoted, " "), timeout, false)
+	if err != nil {
+		// The event may already have reached the device. Reconnect only for
+		// the next command, never replay the current one.
+		s.reset()
+	}
+	return err
+}
+
+func idbInputArgs(ev inputEvent, w, h int) ([]string, error) {
+	px := func(nx float64) string { return itoa(clampInt(int(nx*float64(w)), 0, w-1)) }
+	py := func(ny float64) string { return itoa(clampInt(int(ny*float64(h)), 0, h-1)) }
 	switch ev.Kind {
 	case "tap":
-		return idbUI(udid, "tap", itoa(px(ev.X)), itoa(py(ev.Y)))
+		return []string{"tap", px(ev.X), py(ev.Y)}, nil
 	case "swipe":
-		dur := float64(ev.DurationMS) / 1000.0
+		dur := float64(ev.DurationMS) / 1000
 		if dur <= 0 {
 			dur = 0.2
 		}
-		return idbUI(udid, "swipe",
-			itoa(px(ev.X)), itoa(py(ev.Y)), itoa(px(ev.X2)), itoa(py(ev.Y2)),
-			"--duration", strconv.FormatFloat(dur, 'f', 2, 64))
+		return []string{"swipe", px(ev.X), py(ev.Y), px(ev.X2), py(ev.Y2), "--duration", strconv.FormatFloat(dur, 'f', 2, 64)}, nil
 	case "key":
-		return a.iosKey(udid, ev.Key)
+		switch strings.ToUpper(ev.Key) {
+		case "HOME":
+			return []string{"button", "HOME"}, nil
+		case "ENTER":
+			return []string{"key", "40"}, nil
+		case "DEL", "BACKSPACE":
+			return []string{"key", "42"}, nil
+		case "BACK", "APP_SWITCH", "RECENTS":
+			return nil, nil
+		}
+		return nil, fmt.Errorf("unknown ios key %q", ev.Key)
 	case "text":
 		if ev.Text == "" {
-			return nil
+			return nil, nil
 		}
-		return idbUI(udid, "text", ev.Text)
+		if strings.ContainsRune(ev.Text, 0) {
+			return nil, errors.New("idb text cannot contain NUL")
+		}
+		return []string{"text", "--", ev.Text}, nil
 	}
-	return fmt.Errorf("unknown input kind %q", ev.Kind)
+	return nil, fmt.Errorf("unknown input kind %q", ev.Kind)
 }
 
-// iosKey maps logical keys. HOME is a hardware button (idb ui button);
-// ENTER / DEL are HID usage codes via idb ui key. BACK / APP_SWITCH
-// have no iOS equivalent and are silently ignored.
-func (a *App) iosKey(udid, key string) error {
-	switch strings.ToUpper(key) {
-	case "HOME":
-		return idbUI(udid, "button", "HOME")
-	case "ENTER":
-		return idbUI(udid, "key", "40") // HID usage: Return
-	case "DEL", "BACKSPACE":
-		return idbUI(udid, "key", "42") // HID usage: Delete (Backspace)
-	case "BACK", "APP_SWITCH", "RECENTS":
-		return nil // no iOS hardware equivalent
-	}
-	return fmt.Errorf("unknown ios key %q", key)
-}
-
-func idbUI(udid string, args ...string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func describeIDB(parent context.Context, udid string) idbDescription {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	full := append([]string{"ui"}, args...)
-	full = append(full, "--udid", udid)
-	out, err := exec.CommandContext(ctx, "idb", full...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("idb ui %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	var d idbDescription
+	data, err := exec.CommandContext(ctx, "idb", "describe", "--udid", udid, "--json").Output()
+	if err != nil || json.Unmarshal(data, &d) != nil {
+		return idbDescription{}
+	}
+	return d
+}
+
+func idbUI(parent context.Context, udid string, timeout time.Duration, args []string) error {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	// Place the device selector before the "--" terminating text options.
+	full := append([]string{"ui", args[0], "--udid", udid}, args[1:]...)
+	if err := exec.CommandContext(ctx, "idb", full...).Run(); err != nil {
+		return fmt.Errorf("idb ui %s: %w", args[0], err)
 	}
 	return nil
 }

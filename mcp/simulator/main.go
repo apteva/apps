@@ -51,6 +51,7 @@ type App struct {
 	// reach the DB + platform client.
 	appCtx      *sdk.AppCtx
 	bootMu      sync.Mutex
+	iosInputs   idbPool
 	streamMu    sync.Mutex
 	streams     map[string][]activeStream
 	runMu       sync.Mutex
@@ -117,6 +118,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 
 func (a *App) OnUnmount(*sdk.AppCtx) error {
 	a.stopAllStreams()
+	a.iosInputs.stop("")
 	if a.sup != nil {
 		a.sup.stopAll()
 	}

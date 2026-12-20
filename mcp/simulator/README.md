@@ -179,6 +179,24 @@ the panel without echoing typed text or command output.
 restarts it behind the same WebSocket, so Code and Simulator panels keep a
 continuous session without reconnecting.
 
+### Persistent iOS input
+
+On the runner, Simulator starts `idb shell --no-prompt --udid <device>`
+after the first frame or on the first input. The shell keeps one gRPC client
+connected to the IDB companion. The worker checks the device ID and reads
+the screen dimensions before sending input. No additional port or runner
+installation is required.
+
+Viewers, HTTP requests and `sims_input` share the session for that device.
+Commands run one at a time. The worker closes the session on shutdown or
+after 30 seconds with no viewer or input request. If the shell fails during
+a command, the worker reports the error and reconnects on the next input.
+It never resends an event whose outcome is uncertain.
+
+If the shell probe fails before input, Simulator uses individual `idb ui`
+commands and can retry the probe after 30 seconds. Text containing line
+breaks always uses a single literal argument outside the shell protocol.
+
 ### iOS live view settings
 
 With IDB and its companion installed on the runner, Simulator targets 30 FPS

@@ -29,6 +29,7 @@ esac
 		t.Fatal(err)
 	}
 	app := &App{}
+	defer app.iosInputs.stop("")
 	sim := &Sim{ID: "test-input", Platform: "ios"}
 	finished := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +84,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := string(events), "ui text private-input --udid test-input\nui tap 100 600 --udid test-input\n"; got != want {
+	if got, want := string(events), "ui text --udid test-input -- private-input\nui tap --udid test-input 100 600\n"; got != want {
 		t.Fatalf("events %q, want %q", got, want)
 	}
 }
