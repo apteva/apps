@@ -62,7 +62,11 @@ func TestNativeSelectReconciliation(t *testing.T) {
 			if (err == nil) != tc.ok || api.InputNotDispatched(err) {
 				t.Fatalf("selection: %+v, %v", res, err)
 			}
-			if tc.ok && (len(res.Selected) != 2 || res.Selected[0] != "Large") {
+			want := "Small, Large"
+			if tc.name == "reordered" {
+				want = "Large, Small"
+			}
+			if tc.ok && (len(res.Selected) != 2 || res.CurrentValue != want) {
 				t.Fatalf("stale selected labels: %+v", res)
 			}
 			var n int
