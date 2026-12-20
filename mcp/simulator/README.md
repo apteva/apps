@@ -167,6 +167,14 @@ The browser (`ui/components/DeviceFrame.tsx`) draws to canvas and
 forwards pointer + keyboard as JSON control messages. Input also has
 discrete tool form (`sims_input`) for headless agent flows.
 
+Once the worker sends stream metadata, the panel uses the open WebSocket
+for taps, swipes, key presses and text. This reuses the authenticated
+Instances tunnel without repeating host and tunnel checks on each event.
+While connecting or reconnecting, or when the browser cannot queue a send,
+the panel uses the existing project-scoped HTTP input endpoint. A queued
+event is never replayed. The worker reports WebSocket input failures to
+the panel without echoing typed text or command output.
+
 `screenrecord` has a 180s hard cap per invocation. The sidecar reaps and
 restarts it behind the same WebSocket, so Code and Simulator panels keep a
 continuous session without reconnecting.
@@ -234,7 +242,8 @@ GOWORK=off go test ./...        # store + annex-b framer + manifest + capability
 Panels (TSX → bundled .mjs):
 
 ```sh
-cd ../.. && bun run scripts/build-panels.ts
+bun test ui/components/deviceInput.test.ts
+cd ../.. && bun run scripts/build-panels.ts --app simulator
 ```
 
 ## Testing against a real device

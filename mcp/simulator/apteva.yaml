@@ -40,7 +40,8 @@ description: |
 
   v0.1.28 targets 30 FPS at half the native width and height for iOS live
   view. Frame rate, scale and JPEG quality are configurable on local and
-  Instances runners.
+  Instances runners. The panel sends input over the live WebSocket and
+  falls back to HTTP while reconnecting.
 
   Per-platform capability gating — Android works on Linux/macOS hosts
   with the Android SDK; iOS boot/view requires macOS with Xcode.

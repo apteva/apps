@@ -9,6 +9,7 @@ package main
 //
 // Protocol (must match ui/components/DeviceFrame.tsx):
 //   server→client text:   {"type":"meta","platform","width","height","codec":"h264|jpeg|png"}
+//   server→client text:   {"type":"input_error","message":"..."}
 //   server→client binary:  one H.264 access unit or one JPEG/PNG frame per message
 //   client→server text:    {"type":"input","kind":"tap|swipe|key|text", ...}
 //
@@ -162,7 +163,14 @@ func (a *App) runStreamSession(sim *Sim, conn *websocket.Conn, opts iosStreamOpt
 			if mt != websocket.TextMessage {
 				continue
 			}
-			a.handleInputMessage(sim, data)
+			if err := a.handleInputMessage(sim, data); err != nil {
+				// Device tool errors may contain typed text or command output.
+				if err := writeJSON(map[string]string{
+					"type": "input_error", "message": "Input failed. Check the device and its input tools.",
+				}); err != nil {
+					return
+				}
+			}
 		}
 	}()
 
@@ -217,34 +225,20 @@ func (a *App) runH264StreamLoop(ctx context.Context, sim *Sim, source *streamSou
 	}
 }
 
-// handleInputMessage parses an inbound control message and routes it
-// to the platform input backend. Malformed messages are ignored.
-func (a *App) handleInputMessage(sim *Sim, data []byte) {
+// Ignore unrelated control messages. Use the same event shape and
+// validation as the HTTP input handler for all device commands.
+func (a *App) handleInputMessage(sim *Sim, data []byte) error {
 	if len(data) > 64<<10 {
-		return
+		return nil
 	}
 	var msg struct {
-		Type string  `json:"type"`
-		Kind string  `json:"kind"`
-		X    float64 `json:"x"`
-		Y    float64 `json:"y"`
-		X2   float64 `json:"x2"`
-		Y2   float64 `json:"y2"`
-		MS   int     `json:"ms"`
-		Key  string  `json:"key"`
-		Text string  `json:"text"`
+		Type string `json:"type"`
+		inputEvent
 	}
 	if err := json.Unmarshal(data, &msg); err != nil || msg.Type != "input" {
-		return
+		return nil
 	}
-	ev := inputEvent{
-		Kind: msg.Kind, X: msg.X, Y: msg.Y, X2: msg.X2, Y2: msg.Y2,
-		DurationMS: msg.MS, Key: msg.Key, Text: msg.Text,
-	}
-	if validateInputEvent(ev) != nil {
-		return
-	}
-	_ = a.sendInput(sim, ev)
+	return a.sendInput(sim, msg.inputEvent)
 }
 
 func (a *App) sendInput(sim *Sim, ev inputEvent) error {

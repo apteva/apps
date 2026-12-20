@@ -3,18 +3,19 @@
 // Protocol (must match simulator/stream.go):
 //   WS URL:  stream_url from sims_run (wss://…/api/apps/simulator/stream/<sim_id>?t=<token>)
 //   server→client:
-//     • first text frame: {"type":"meta","platform","width","height","codec":"h264"|"png"}
-//     • binary frames: H.264 Annex-B access units, or complete PNG images
+//     • first text frame: {"type":"meta","platform","width","height","codec":"h264"|"jpeg"|"png"}
+//     • binary frames: H.264 Annex-B access units, or complete JPEG/PNG images
 //   client→server (text JSON):
 //     • {"type":"input","kind":"tap","x":0.42,"y":0.31}      (x/y normalized 0..1)
 //     • {"type":"input","kind":"swipe","x":..,"y":..,"x2":..,"y2":..,"ms":300}
 //     • {"type":"input","kind":"key","key":"BACK"|"HOME"|"ENTER"|…}
 //     • {"type":"input","kind":"text","text":"hello"}
 //
-// Decode path: H.264 uses WebCodecs VideoDecoder. PNG screenshot
+// Decode path: H.264 uses WebCodecs VideoDecoder. JPEG and PNG screenshot
 // streams use createImageBitmap and do not need WebCodecs.
 
 import { useEffect, useRef, useState } from "react";
+import { sendDeviceInput, type DeviceInput } from "./deviceInput";
 
 interface MetaMsg {
   type: "meta";
@@ -24,7 +25,7 @@ interface MetaMsg {
   codec: string;
 }
 
-type InputKind = "tap" | "swipe" | "key" | "text";
+type StreamMessage = MetaMsg | { type: "input_error" | "error"; message: string };
 
 export function DeviceFrame({
   streamUrl,
@@ -72,7 +73,7 @@ export function DeviceFrame({
       frame.close();
     };
 
-    const drawImageFrame = async (data: Uint8Array) => {
+    const drawImageFrame = async (data: Uint8Array<ArrayBuffer>) => {
       if (!canvas || !ctx2d) return;
       try {
         const blob = new Blob([data], { type: streamCodec === "jpeg" ? "image/jpeg" : "image/png" });
@@ -160,10 +161,6 @@ export function DeviceFrame({
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
-      ws.onopen = () => {
-        reconnectAttempt = 0;
-        setStatus("live");
-      };
       ws.onclose = () => {
         if (closed || wsRef.current !== ws) return;
         wsRef.current = null;
@@ -182,8 +179,16 @@ export function DeviceFrame({
         if (wsRef.current !== ws) return;
         if (typeof ev.data === "string") {
           try {
-            const msg = JSON.parse(ev.data) as MetaMsg;
-            if (msg.type === "meta") {
+            const msg = JSON.parse(ev.data) as StreamMessage;
+            if (msg.type === "input_error") {
+              setInputNotice(msg.message);
+            } else if (msg.type === "error") {
+              setErrMsg(msg.message);
+              setStatus("error");
+            } else if (msg.type === "meta") {
+              // The browser socket can open before the remote worker is ready.
+              reconnectAttempt = 0;
+              setStatus("live");
               dims.current = { w: msg.width, h: msg.height };
               streamCodec = msg.codec || "h264";
               if (streamCodec === "h264" || streamCodec.startsWith("avc1.")) {
@@ -234,37 +239,17 @@ export function DeviceFrame({
     };
   }, [streamUrl]);
 
-  const sendInput = async (payload: Record<string, unknown>) => {
+  const sendInput = async (payload: DeviceInput) => {
     if (!inputAvailable) {
       setInputNotice(inputUnavailableReason);
       return;
     }
-    if (inputUrl) {
-      try {
-        const r = await fetch(inputUrl, {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        if (!r.ok) {
-          const msg = await r.json().catch(() => ({}));
-          throw new Error(msg.error || r.statusText);
-        }
-        setInputNotice("");
-        return;
-      } catch (e) {
-        setInputNotice("Input failed: " + (e as Error).message);
-        return;
-      }
+    setInputNotice("");
+    try {
+      await sendDeviceInput(status === "live" ? wsRef.current : null, inputUrl, payload);
+    } catch (error) {
+      setInputNotice("Input failed: " + (error as Error).message);
     }
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      setInputNotice("");
-      ws.send(JSON.stringify({ type: "input", ...payload }));
-      return;
-    }
-    setInputNotice("Input failed: stream connection is not open.");
   };
 
   const normXY = (e: React.PointerEvent) => {
