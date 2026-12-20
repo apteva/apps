@@ -773,7 +773,7 @@ func (a *App) stopTransferMusic(ctx *sdk.AppCtx, t *callTransfer) {
 	if !music || ctx == nil {
 		return
 	}
-	row, err := a.db().findCall(t.CallID)
+	row, err := (&callsDB{db: ctx.AppDB()}).findCall(t.CallID)
 	if err != nil || row == nil || isTerminalStatus(row.Status) {
 		return
 	}
@@ -877,7 +877,13 @@ func (a *App) finishTransfer(ctx *sdk.AppCtx, t *callTransfer, status, reason st
 
 // transferChanged tells call watchers and the call's browser about a change.
 func (a *App) transferChanged(ctx *sdk.AppCtx, callID string) {
-	row, err := a.db().findCall(callID)
+	var db *callsDB
+	if ctx != nil {
+		db = &callsDB{db: ctx.AppDB()}
+	} else {
+		db = a.db()
+	}
+	row, err := db.findCall(callID)
 	if err != nil || row == nil {
 		return
 	}
@@ -1022,7 +1028,7 @@ func (a *App) answerTransfer(row *callRow, p *phonePrincipal, t *callTransfer, d
 // carrier audio to the softphone for an AI call, stops the hold music and
 // ends the AI thread.
 func (a *App) completeAnsweredTransfer(ctx *sdk.AppCtx, t *callTransfer) {
-	row, err := a.db().findCall(t.CallID)
+	row, err := (&callsDB{db: ctx.AppDB()}).findCall(t.CallID)
 	if err != nil || row == nil {
 		return
 	}

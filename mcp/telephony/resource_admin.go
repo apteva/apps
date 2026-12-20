@@ -92,6 +92,8 @@ func (d phoneDelegation) principal(p phoneIdentity) bool {
 }
 func (d phoneDelegation) resource(r phoneResource) bool {
 	switch r.Kind {
+	case "destination_prefix":
+		return d.supervises(r)
 	case "destination":
 		return d.destination(r.ID)
 	case "outbound_number":
@@ -101,6 +103,13 @@ func (d phoneDelegation) resource(r phoneResource) bool {
 }
 func (d phoneDelegation) grant(g phoneResourceGrant, manage bool, caller int64) bool {
 	if !d.principal(g.Principal) || !d.resource(g.Resource) || (manage && !d.ManageOthers && g.Administrator != caller) {
+		return false
+	}
+	if g.supervision() {
+		if g.Principal.OrganizationID == "" || !d.supervises(g.Resource) || !containsString(g.Actions, "call.listen") {
+			return false
+		}
+	} else if g.Resource.Kind == "destination_prefix" {
 		return false
 	}
 	for _, action := range g.Actions {
@@ -121,7 +130,7 @@ func validatePhoneDelegations(p phonePolicy) error {
 		}
 		seen[d.AppInstallID] = true
 		for _, permission := range d.Permissions {
-			if !containsString(phoneAdminPermissions, permission) {
+			if permission != supervisionWrite && !containsString(phoneAdminPermissions, permission) {
 				return errors.New("unsupported administrative permission")
 			}
 		}
@@ -137,7 +146,15 @@ func validatePhoneDelegations(p phonePolicy) error {
 		}
 		for _, action := range d.Actions {
 			if !containsString(ordinaryPhoneActions, action) {
-				return errors.New("supervision delegation is unavailable in this release")
+				if !supervisionAction(action) || !containsString(d.Permissions, supervisionWrite) || len(d.DestinationPrefixes) == 0 {
+					return errors.New("supervision requires explicit write permission and destination prefixes")
+				}
+				if err := validateLinePrefixes(d.DestinationPrefixes); err != nil {
+					return err
+				}
+				if action == "call.coach" && !containsString(d.Actions, "call.listen") {
+					return errors.New("coaching requires listening")
+				}
 			}
 		}
 		for _, number := range d.OutboundNumbers {
@@ -184,7 +201,7 @@ func (a *App) resourceAdministrator(q adminQuery, c context.Context, app *sdk.Ap
 
 func (a *App) resourceAdminTools() []sdk.Tool {
 	var tools []sdk.Tool
-	for _, operation := range []string{"destinations_get", "destinations_upsert", "grants_get", "grants_list", "grants_upsert", "grants_delete"} {
+	for _, operation := range []string{"destinations_get", "destinations_upsert", "grants_get", "grants_list", "grants_upsert", "grants_delete", "supervision_upsert", "supervision_delete"} {
 		operation := operation
 		properties := map[string]any{
 			"id": map[string]any{"type": "string", "maxLength": 128}, "name": map[string]any{"type": "string"},
@@ -203,17 +220,25 @@ func (a *App) resourceAdminTools() []sdk.Tool {
 		if operation == "destinations_upsert" {
 			required = append(required, "name", "kind", "config", "enabled")
 		}
-		if operation == "grants_upsert" {
+		if operation == "grants_upsert" || operation == "supervision_upsert" {
 			required = append(required, "principal", "resource", "actions", "enabled")
 		}
-		tools = append(tools, sdk.Tool{Name: "telephony_" + operation, Exposure: sdk.ToolExposureAppOnly, Description: "Administer scoped Telephony browser resources. Requires operator delegation. Returns ok/data or ok/error.", InputSchema: schemaObject(properties, required), HandlerCtx: func(c context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+		description := "Administer scoped Telephony browser resources. Requires operator delegation. Returns ok/data or ok/error."
+		if operation == "supervision_upsert" {
+			description = "Grant call.listen with optional call.coach to an authorized principal. Use resource kind destination or destination_prefix and an ID within delegated prefixes. Create with expected_revision null, update with the current grant revision."
+			properties["resource"] = schemaObject(map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"destination", "destination_prefix"}}, "id": map[string]any{"type": "string"}}, []string{"kind", "id"})
+			properties["actions"] = map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"call.listen", "call.coach"}}, "minItems": 1, "maxItems": 2, "uniqueItems": true}
+		} else if operation == "supervision_delete" {
+			description = "Revoke a scoped supervision grant by grant ID and revision. Active listeners without remaining access are disconnected."
+		}
+		tools = append(tools, sdk.Tool{Name: "telephony_" + operation, Exposure: sdk.ToolExposureAppOnly, Description: description, InputSchema: schemaObject(properties, required), HandlerCtx: func(c context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 			return a.resourceAdmin(c, app, operation, args), nil
 		}})
 	}
 	return tools
 }
 func (a *App) resourceAdmin(c context.Context, app *sdk.AppCtx, operation string, args map[string]any) map[string]any {
-	if operation == "destinations_upsert" || operation == "grants_upsert" || operation == "grants_delete" {
+	if operation == "destinations_upsert" || operation == "grants_upsert" || operation == "grants_delete" || operation == "supervision_upsert" || operation == "supervision_delete" {
 		result, err := a.mutatePhoneResource(c, app, operation, args)
 		if err != nil {
 			return adminFailure(err)
@@ -303,7 +328,7 @@ func (a *App) readPhoneResources(c context.Context, app *sdk.AppCtx, operation s
 	}
 	if raw, ok := filters["resource"]; ok {
 		resource = &phoneResource{}
-		if decodeAdminValue(raw, resource) != nil || !boundedAdminID(resource.ID) || (resource.Kind != "destination" && resource.Kind != "outbound_number") {
+		if decodeAdminValue(raw, resource) != nil || !boundedAdminID(resource.ID) || (resource.Kind != "destination" && resource.Kind != "destination_prefix" && resource.Kind != "outbound_number") {
 			return nil, adminError("invalid_argument", "invalid resource filter")
 		}
 	}

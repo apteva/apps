@@ -82,10 +82,15 @@ func capacityInUseTx(tx *sql.Tx, callID, project string, c destinationCapacity) 
 func (a *App) capacityForIdentity(project string, identity phoneIdentity) (destinationCapacity, error) {
 	return capacityForIdentityQuery(a.db().db, project, identity)
 }
+
+const capacityBySubjectSQL = `SELECT config_json FROM routing_destinations WHERE project_id=? AND kind='browser' AND CASE WHEN json_valid(config_json) THEN json_extract(config_json,'$.capacity.identity.subject_id') END=?`
+
 func capacityForIdentityQuery(q interface {
 	Query(string, ...any) (*sql.Rows, error)
 }, project string, identity phoneIdentity) (destinationCapacity, error) {
-	rows, err := q.Query(`SELECT config_json FROM routing_destinations WHERE project_id=? AND kind='browser'`, project)
+	// Narrow by subject using the partial index. Compare the full namespaced
+	// identity below and preserve the strictest limit across all of its lines.
+	rows, err := q.Query(capacityBySubjectSQL, project, identity.SubjectID)
 	if err != nil {
 		return destinationCapacity{}, err
 	}
@@ -155,7 +160,7 @@ func validateDecisionTargetTx(tx *sql.Tx, project, dest string, identity phoneId
 	if e = json.Unmarshal([]byte(raw), &policy); e != nil {
 		return e
 	}
-	policy.resourceGrants, e = loadPhoneResourceGrants(tx, project)
+	policy.resourceGrants, e = loadPhoneResourceGrantsFor(tx, project, &identity)
 	if e != nil {
 		return e
 	}

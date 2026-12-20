@@ -443,7 +443,7 @@ func simulateRoutingDefinition(def routingDefinition, input routingSimulationCon
 				next = node.Branches["fallback"]
 			}
 		case "queue":
-			q, _, _ := parseQueueNode(node)
+			q, selection, _ := parseQueueNode(node)
 			digit := ""
 			if input.Digits != nil {
 				digit = strings.TrimSpace(input.Digits[node.ID])
@@ -469,6 +469,16 @@ func simulateRoutingDefinition(def routingDefinition, input routingSimulationCon
 					}
 				}
 				next = simulateQueuePolicies(q, node, input, at, &trace, &result)
+				if mock, ok := input.Decisions[node.ID]; ok && q.Selection == "decision" && trace.Outcome == "continue" && next == "" && mock.Action == "offer" {
+					if !decisionTargetAllowed(node, mock.DestinationID) || (mock.RingTimeout != 0 && (mock.RingTimeout < 5 || mock.RingTimeout > selection.RingTimeout)) {
+						result.Valid = false
+						result.Errors = []string{"invalid mock queue offer for node " + node.ID}
+						return result
+					}
+					trace.Outcome = "mock_offer"
+					result.DestinationID = mock.DestinationID
+					result.TerminalType = "destination"
+				}
 			case mock != "" && mock != "wait":
 				result.Valid = false
 				result.Errors = []string{"invalid mock queue outcome for node " + node.ID + " (use wait, round, timeout, full or callback)"}
@@ -3082,9 +3092,10 @@ func validateExecutableRingGroup(group ringGroupRow) error {
 }
 
 type routingExecutionContext struct {
-	Route      routeRow          `json:"route"`
-	Definition routingDefinition `json:"definition"`
-	Digits     map[string]string `json:"digits,omitempty"`
+	AcceptedLine *routingDestinationRow `json:"accepted_line,omitempty"`
+	Route        routeRow               `json:"route"`
+	Definition   routingDefinition      `json:"definition"`
+	Digits       map[string]string      `json:"digits,omitempty"`
 }
 
 func (a *App) snapshotRoutingReferences(project string, def *routingDefinition) error {

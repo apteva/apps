@@ -53,7 +53,7 @@ func (c *coachingState) targetVerified() bool {
 }
 
 func (a *App) phoneCanCoach(p *phonePrincipal, row *callRow) bool {
-	return a.phoneCanListen(p, row) && (p == nil || (p.Coach && p.ListenScope && p.CoachScope))
+	return a.phoneCanListen(p, row) && (p == nil || (a.coachAuthorized(p, row) && p.ListenScope && p.CoachScope))
 }
 
 func (a *App) coachingGrant(row *callRow, token string) (coachingGrant, error) {

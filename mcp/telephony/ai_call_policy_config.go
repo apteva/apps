@@ -112,7 +112,7 @@ func (a *App) aiPolicyForNewSession(ctx *sdk.AppCtx, row *callRow) (aiCallPolicy
 			if err = json.Unmarshal([]byte(raw), &snapshot); err != nil {
 				return base, err
 			}
-			if dest, ok := snapshot.Definition.Destinations[row.RoutingDestinationID]; ok {
+			if dest, ok := snapshot.callDestination(row.RoutingDestinationID); ok {
 				return destinationAICallPolicy(dest.Kind, dest.ConfigJSON, base)
 			}
 		}

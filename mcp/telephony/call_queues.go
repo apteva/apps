@@ -331,14 +331,17 @@ func parseQueueNode(n routingNode) (queueNodeConfig, decisionConfig, error) {
 	c := policy.decisionConfig
 	c.AllowRepeat = policy.AllowRepeat == nil || *policy.AllowRepeat
 	c.MaxAttempts, c.TotalWaitSec, c.FunctionRetries = queueAttemptLimit, queueMaxWaitLimit, queueAttemptLimit
-	if c.FunctionID <= 0 || c.TimeoutMS < 100 || c.TimeoutMS > 5000 || c.RingTimeout < 5 || c.RingTimeout > 60 || len(c.Destinations) == 0 || len(c.Destinations) > 100 {
-		return q, c, errors.New("decision requires function_id, 1–100 destination_ids, timeout_ms 100–5000 and ring_timeout_seconds 5–60")
+	if c.FunctionID <= 0 || c.TimeoutMS < 100 || c.TimeoutMS > 5000 || c.RingTimeout < 5 || c.RingTimeout > 60 || len(c.Destinations)+len(c.Prefixes) == 0 || len(c.Destinations) > 100 {
+		return q, c, errors.New("decision requires function_id, destination_ids (up to 100) or destination_prefixes, timeout_ms 100–5000 and ring_timeout_seconds 5–60")
 	}
 	if c.FunctionStage != "" && !functionStagePattern.MatchString(c.FunctionStage) {
 		return q, c, errors.New("function_stage must match ^[a-z0-9][a-z0-9-]{0,39}$")
 	}
 	if c.RetryDelaySec < 1 || c.RetryDelaySec > 30 {
 		return q, c, errors.New("retry_delay_seconds must be between 1 and 30")
+	}
+	if err := validateLinePrefixes(c.Prefixes); err != nil {
+		return q, c, err
 	}
 	seen := map[string]bool{}
 	for _, id := range c.Destinations {
@@ -563,13 +566,13 @@ func (a *App) wakeQueues(project, queueID, destinationID, reason string) (int, e
 	if n, _ := res.RowsAffected(); n == 0 && queueID != "" {
 		return 0, errors.New("unknown queue")
 	}
-	args = []any{project}
+	args = []any{destinationID, reason, now, project}
 	where = `project_id=? AND status='pending' AND queue_id<>''`
 	if queueID != "" {
 		where += ` AND queue_id=?`
 		args = append(args, queueID)
 	}
-	res, err = tx.Exec(`UPDATE routing_decisions SET not_before='' WHERE `+where, args...)
+	res, err = tx.Exec(`UPDATE routing_decisions SET not_before='',line_wake_id=?,line_wake_reason=?,line_wake_at=? WHERE `+where, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -586,6 +589,13 @@ func (a *App) wakeQueues(project, queueID, destinationID, reason string) (int, e
 // wakeProjectQueuesAsync is the automatic trigger: an adviser hung up or came
 // online. It never blocks the caller's path.
 func (a *App) wakeProjectQueuesAsync(project, destinationID, reason string) {
+	if destinationID != "" {
+		a.wakeAdviserLines(project, []string{destinationID}, reason)
+		return
+	}
+	a.wakeAdviserLines(project, nil, reason)
+}
+func (a *App) wakeAdviserLines(project string, lines []string, reason string) {
 	if project == "" || a == nil || a.db() == nil {
 		return
 	}
@@ -594,7 +604,19 @@ func (a *App) wakeProjectQueuesAsync(project, destinationID, reason string) {
 		return
 	}
 	go func() {
-		if _, err := a.wakeQueues(project, "", destinationID, reason); err != nil && globalCtx != nil {
+		var err error
+		if len(lines) > 0 {
+			if reason == "adviser_configured" {
+				dest, e := a.findRoutingDestination(project, lines[0])
+				if e != nil || a.validateDecisionDestination(project, dest) != nil {
+					return
+				}
+			}
+			_, err = a.wakeMatchingRounds(project, lines, reason)
+		} else {
+			_, err = a.wakeQueues(project, "", "", reason)
+		}
+		if err != nil && globalCtx != nil {
 			globalCtx.Logger().Warn("wake call queues", "project", project, "reason", reason, "err", err)
 		}
 	}()

@@ -31,7 +31,7 @@ shape. Replace sample installation and organization references with actual ones.
 ```
 
 `destination_ids` adds exact IDs alongside prefixes. Only browser destinations
-and user principals can be provisioned. Supervision actions cannot be delegated.
+and user principals can be provisioned. Supervision requires a separate explicit delegation described below.
 Missing rules deny service administration. Rules require both the calling app
 name and its verified installation ID in the current project. A delegated
 subject on a Functions call does not erase this service identity.
@@ -53,7 +53,9 @@ the appropriate provided permission, and operator delegation.
 | `telephony_grants_get` | Read a grant, including a tombstone |
 | `telephony_grants_list` | Filter by `principal`, `resource`, `include_deleted`, `limit`, `cursor` |
 | `telephony_grants_upsert` | Create, update or explicitly restore a grant |
-| `telephony_grants_delete` | Disable and tombstone a grant |
+| `telephony_grants_delete` | Disable and tombstone an ordinary grant |
+| `telephony_supervision_upsert` | Grant scoped listening and optional coaching |
+| `telephony_supervision_delete` | Revoke a supervision grant |
 
 New tools have `exposure: app_only`. Existing operator and authenticated agent
 contracts are preserved. The existing destination list includes a `destinations`
@@ -149,3 +151,28 @@ for separate first and warm read/write batches. Run with
 errors, SQLite pool wait, mutation transaction queue/residence time and memory.
 Read operations have no write transaction. These local process measurements do
 not substitute for a shared 2 vCPU / 4 GB host or Environments runtime test.
+
+## Scoped supervision from 0.41.0
+
+1. An operator reads the current policy with `telephony_access_policy_get` and updates it with `telephony_access_policy_set`, preserving existing providers, users, groups and delegation rules. Add `telephony.supervision.write` to the chosen delegation's permissions and grant the same service permission to the calling installation. Include `telephony.grants.read` for lookups.
+2. In that delegation allow `call.listen` and optionally `call.coach` in `actions`. Set `destination_prefixes` to the narrowest permitted families, for example `["desk-east-"]`. Configure the supervisor's Auth issuer, installation and organization in `authorities`. The online provider and browser scopes must allow the corresponding actions. Granting access does not create an Auth account.
+3. The app calls `telephony_supervision_upsert`. A prefix can be equal to or narrower than an allowed family. An exact `destination` must exist under an allowed prefix. Omit `call.coach` for listening only.
+
+```json
+{
+  "id": "east-supervisor-53",
+  "principal": {
+    "issuer_app": "auth", "issuer_install_id": "11", "subject_type": "user",
+    "subject_id": "53", "organization_id": "org-1"
+  },
+  "resource": {"kind": "destination_prefix", "id": "desk-east-"},
+  "actions": ["call.listen", "call.coach"],
+  "enabled": true, "expected_revision": null, "idempotency_key": "east-53-create"
+}
+```
+
+Use `telephony_grants_get` or `telephony_grants_list` to read the current revision.
+Pass the grant ID, `expected_revision` and a fresh `idempotency_key` to
+`telephony_supervision_delete` to revoke. Access follows the answering line
+and its current owner, including after a transfer. Independent qualifying grants
+remain effective. These grants confer no call takeover, dialing or recording rights.

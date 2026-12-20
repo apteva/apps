@@ -55,6 +55,8 @@ export interface SoftphoneOptions {
   onPickupSpeech?: (callId: string, stats: import("../../ui/pickup-speech").PickupSpeechStats) => void;
  /** Idle-only network readiness checks. Enabled by the bundled panel, opt-in for existing hosts. */
  networkCheck?: boolean;
+ /** Optional visibility gate for scheduled probes. Manual checks remain available. */
+ allowScheduledNetworkCheck?: () => boolean;
  onNetworkCheck?: (result:NetworkCheckResult)=>void;
   onAutoAnswer?: (value:AutoAnswerSnapshot)=>void;
   onMediaReadiness?: (event: SoftphoneMediaReadiness) => void;
@@ -173,7 +175,7 @@ export class HeadlessSoftphone {
   private scheduleNetworkCheck(delay=300000+Math.random()*60000){
     if(!this.options.networkCheck||this.disposed)return;
     clearTimeout(this.networkTimer);
-    this.networkTimer=setTimeout(()=>{if(!this.session&&!this.snapshot.busy&&(typeof document==="undefined"||document.visibilityState!=="hidden"))void this.checkNetwork().catch(()=>{});else this.scheduleNetworkCheck();},delay);
+    this.networkTimer=setTimeout(()=>{if(!this.session&&!this.snapshot.busy&&this.options.allowScheduledNetworkCheck?.()!==false&&(typeof document==="undefined"||document.visibilityState!=="hidden"))void this.checkNetwork().catch(()=>{});else this.scheduleNetworkCheck();},delay);
   }
   private cancelNetworkCheck(){if(this.snapshot.networkChecking)this.update({networkChecking:false});clearTimeout(this.networkTimer);this.networkRequest?.abort();this.networkRequest=undefined;this.client.cancelNetworkChecks();}
   /** Does not alter busy/call state; dial and answer synchronously cancel it. */

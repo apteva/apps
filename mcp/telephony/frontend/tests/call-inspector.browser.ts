@@ -548,12 +548,15 @@ test("advanced flows save named decisions, nested rules and queue and transfer c
   await page.getByRole("combobox", { name: "If no rule matches" }).selectOption("$function");
   await page.getByLabel("Function ID", { exact: true }).fill("45");
   await page.getByLabel("Check transfers from this flow").check();
+  await button("Adviser selection").click();
+  await page.getByLabel("Allowed destination prefixes").fill("desk-west-, desk-east-");
   await button("Queue").click();
+  await page.getByLabel("Allowed destination prefixes").last().fill("desk-north-");
   await page.getByLabel("After a wait, also ring an outside number").selectOption("mobile");
   await page.getByLabel("Decide before forwarding").check();
   await page.getByLabel("Decide before each queue round").check();
   await button("Save draft").click();
-  await expect.poll(() => saved?.nodes.length).toBe(3);
+  await expect.poll(() => saved?.nodes.length).toBe(4);
   expect(saved.nodes[1]).toMatchObject({
     type: "branch",
     config: {
@@ -572,7 +575,9 @@ test("advanced flows save named decisions, nested rules and queue and transfer c
     },
     branches: { priority: "end" },
   });
-  expect(saved.nodes[2].config.forward.policy.rules[0].outcome).toBe("allow");
-  expect(saved.nodes[2].config.round_policy.rules[0].outcome).toBe("continue");
+  expect(saved.nodes[2].config.destination_prefixes).toEqual(["desk-west-", "desk-east-"]);
+  expect(saved.nodes[3].config.decision.destination_prefixes).toEqual(["desk-north-"]);
+  expect(saved.nodes[3].config.forward.policy.rules[0].outcome).toBe("allow");
+  expect(saved.nodes[3].config.round_policy.rules[0].outcome).toBe("continue");
   expect(saved.transfer_policy.rules[0].outcome).toBe("allow");
 });
