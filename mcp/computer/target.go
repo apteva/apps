@@ -155,7 +155,7 @@ func capabilitiesFor(backend string, comp backends.Computer) api.Capabilities {
 		actions = append(actions, "navigate", "back", "reload", "wait_for", "wait_for_stable", "select_option", "batch")
 		observations = append(observations, "som", "url")
 	}
-	if backend == "local" || backend == "browserbase" {
+	if backend == "local" || backend == "remote" || backend == "browserbase" {
 		actions = append(actions, "prepare_upload", "upload_file", "set_checked", "set_temporal", "set_text")
 	}
 	if _, ok := comp.(api.DOMExtractor); ok {

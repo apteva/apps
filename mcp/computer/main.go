@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	_ "embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -50,6 +51,7 @@ import (
 	"github.com/apteva/apps/mcp/computer/internal/browser/mobile"
 	"github.com/apteva/apps/mcp/computer/internal/browser/presentation"
 	"github.com/apteva/apps/mcp/computer/internal/browser/providerhttp"
+	"github.com/apteva/apps/mcp/computer/internal/browser/remote"
 	"github.com/apteva/apps/mcp/computer/internal/browser/screenmask"
 	"github.com/apteva/apps/mcp/computer/internal/browser/selectinput"
 	"github.com/apteva/apps/mcp/computer/internal/browser/stability"
@@ -58,354 +60,10 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// ─── Manifest (also lives in apteva.yaml) ──────────────────────────
-// Embedded so a built sidecar binary still self-describes if loaded
-// without its source tree. Keep in sync with apteva.yaml — the
-// platform reads the on-disk yaml at install time. main_test.go
-// enforces drift on the load-bearing fields.
-
-const manifestYAML = `schema: apteva-app/v1
-name: computer
-display_name: Computer
-version: 0.23.0
-description: |
-  v0.23.0 distinguishes rejected browser inputs from uncertain outcomes.
-  Declare recovery_selector and recovery_text before input and use
-  verify_input to check a new visible result without replaying the action.
-  Local Chrome retries transient startup failures. Native dropdowns verify
-  the selected values on a unique matching replacement after a re-render.
-
-  v0.22.3 paces Android native_type in pieces of up to 40 bytes. When a
-  verified partial piece stops growing for 1.5 seconds, Computer can send
-  the missing suffix up to twice. It never repeats Enter or a whole piece.
-
-  v0.22.2 preserves real Android field text when an editor still reports
-  a visible placeholder after typing. A matching displayed hint still
-  counts as empty. Use Mobile 0.14.1+ for the same check during replacement
-  and clearing.
-
-  v0.22.1 waits for Android editors to finish displaying typed text. Computer
-  rereads only while the same focused field shows a matching prefix. It stops
-  on unexpected changes and never resends input.
-
-  v0.22.0 types up to 3000 bytes of printable ASCII excluding percent on Android.
-  Use Mobile 0.14.0+ for LF line breaks in multiline fields. Computer verifies
-  the focused field and full draft after every piece and stops on any mismatch.
-
-  v0.21.1 treats displayed Android hints as empty field values for native input,
-  reads and guards while keeping the hints available as visible markers and
-  targets. Use Mobile 0.13.2 or later for hint collection and clear verification.
-  v0.21.0 keeps each project's contexts and sessions to itself in a global
-  install. Every new context and session records its project; a call sees only
-  rows from its own project, and a call without a project sees only rows
-  without one. Another project's ids answer "not found". Context names are
-  unique per project, so two projects can each have "Facebook"; provider
-  context ids stay unique across the install. A project-scoped install claims
-  its older empty-project rows at startup so they stay with that project if
-  the install later moves to global.
-  v0.20.0 lines up callers waiting for the same busy phone: an open with
-  wait_seconds and an exact device joins that phone's waiting list, and only
-  the oldest waiter asks Mobile for it, across projects on a global install.
-  An open without wait_seconds is refused with mobile_device_busy
-  (waiting_callers) while others are in line; a wait that ends in line reports
-  queue_position. Callers see only their own place, never who is ahead.
-  v0.19.0 waits for a busy phone instead of failing: a Mobile open refused
-  because another session holds the phone returns error_code
-  mobile_device_busy (retryable, retry_after_ms), and browser_session
-  open takes wait_seconds (up to 300) to keep retrying until it frees up.
-  v0.18.1 reports a native_wait timeout when its deadline interrupts a screen
-  read. Android native input recognizes autocomplete and search fields
-  before typing and when verifying the result.
-  v0.18.0 lets native_tap and native_read take native_container on Android
-  (Mobile 0.8.0+, capability native_list_target): the target ITEM >> PART is
-  scoped to the one list entry containing ITEM, for lists such as a feed whose
-  entries are not clickable rows, so the same control repeated in every entry
-  (Comment, Like) can be told apart. ITEM must be in exactly one entry, PART
-  must be one enabled control inside it, and its centre must lie inside the
-  list; otherwise nothing is tapped. native_scroll_to with native_rows=items
-  resolves ITEM >> PART the same way, so it can swipe until one entry's
-  control is fully in view.
-  v0.17.1 fixes repeated text in native_read_list native_rows=text: screens
-  are joined where they overlap even when a line shows on only one of them
-  (a control scrolled out at the edge, a label loaded late), so a block seen
-  on two screens is read once.
-  v0.17.0 adds native_read_list (Android, Mobile 0.8.0+): reads the visible
-  text of one named scrollable list as rows (items, clickable) or one text,
-  optionally swiping 0-10 times, never tapping; guards are rechecked on every
-  screen and text-entry/password fields are skipped. native_replace accepts
-  up to 4096 bytes of Unicode without line breaks (needs Mobile 0.11.0+ for
-  Unicode or text over 256 bytes); native_type stays ASCII up to 256 bytes.
-  After typing, Computer confirms the focused field it typed into holds the
-  text, so placeholder-based targets verify once the placeholder is gone.
-  v0.16.2 labels each video_frames image ("Frame N at X.XX s") and marks it
-  to be kept across turns (MCP _meta io.apteva/label + io.apteva/retention
-  keep). Cores that support it keep the frames after the agent's next
-  action; older Cores ignore the hint. app-sdk v0.123.0.
-  v0.16.1 upload_file failures report how far the file got: upload_phase
-  (staging, resolving, assigning) and site_upload_dispatched (false, unknown,
-  true), with a recover hint to check for an existing draft before retrying
-  when the file may already have reached the site. Success returns
-  site_upload_dispatched true.
-  v0.16.0 adds computer_use action video_frames: copies frames from a page
-  <video> at exact times (at_seconds or every_seconds) and returns them as
-  images, even when a popup covers the player. Picks the playing video,
-  reports ambiguous_video with candidates, restores playback afterwards.
-  Waits out slow downloads, retries stalled jumps and lists any still
-  loading in retry_at_seconds; never labels a frame with the wrong time.
-  v0.15.0 adds Android selection with Mobile 0.8.0: row-scoped selectors
-  (ROW >> PART), native_checked guards, native_select (taps only when needed,
-  confirms the state) and native_scroll_to (swipes a list, never taps).
-  v0.14.0 adds read-only read_element (text, value, attributes; sensitive
-  fields withheld), a selector_text wait condition, opt-in page diagnostics
-  via browser_diagnostics (origin/path/status only), masked screenshots,
-  local profile purge on context delete, and fragment-tolerant navigate.
-  v0.13.0 adds guarded Android password entry through Mobile with image-free observation, explicit confirmation and a unique secure-field selector.
-  v0.12.0 exposes native iOS and Android screen guards with exact app,
-  marker, account-field and unique-target checks. Supports bounded native reads,
-  verified Android replacement/clearing, scoped repeated form controls and
-  strict handling of duplicated Compose buttons without input replay.
-  v0.11.0 adds structured scroll/screenshot recovery and opt-in bounded,
-  deduplicated observations, with a real DeepSeek view-handoff regression.
-  v0.10.0 adds persistent browser-view resources, install-scoped routing,
-  and responsive side-panel/floating views with inactive polling suspension.
-  v0.9.3 preserves explicit empty option values in the isolated browser test
-  selection adapter. Missing or null selections are rejected before dispatch;
-  text clearing and secret redaction retain their existing behavior.
-  v0.9.2 adds structured Browserbase navigation diagnostics and one bounded
-  fresh-page retry for explicitly read-only navigation. Exhausted reads and
-  uncertain input outcomes require inspection before further writes.
-  v0.9.0 adds optional, runtime-restricted local Chromium testing for Tests.
-  v0.8.0 adds physical Mobile sessions through the existing session tools.
-  Mobile startup retries preparation within a bounded window
-  and reports explicit user authorization/setup states without replaying input.
-  Browser and physical mobile sessions share browser_session, computer_use,
-  saved target contexts and explicit backend capabilities. Mobile contexts
-  reuse shared device data without isolated profiles or snapshot restore.
-  v0.7.100 fixes upload preparation on hosted workers without a user cache.
-  Staging defaults to the app's private data directory unless an operator
-  sets APTEVA_UPLOAD_STAGING_DIR. Standalone sessions use the OS user cache.
-  v0.7.99 stages large sources in private disk cache rather than memory-backed /tmp.
-  v0.7.98 stages and hashes session-bound uploads before destructive site changes.
-  Cloud uploads keep their size cap; explicit local sessions stream large files.
-  v0.7.97 supports bounded rendered DOM extraction up to a 5 MB serialized
-  response while retaining live form state, navigation and response limits.
-  v0.7.96 serializes live form values, selections and checked state in DOM
-  snapshots, including controls outside the viewport. It also preserves the
-  opt-in extraction lifecycle that skips automatic final
-  screenshots while preserving provider release, history and usage accounting.
-  Watch, steer, and replay hosted browser sessions. v0.7.94 preserves headers,
-  footers and sidebars when readability is disabled, and retains mailto and tel
-  links in rendered DOM extraction. Existing browser controls and media upload
-  behavior are preserved.
-author: Apteva
-homepage: https://github.com/apteva/apps/tree/main/mcp/computer
-icon: /ui/icon.svg
-icon_style: monochrome
-scopes: [project, global]
-requires:
-  permissions:
-    - db.write.app
-    - net.egress
-    - platform.connections.read_credentials
-    - platform.connections.execute
-    - platform.apps.call
-  apps:
-    - { name: mobile, version: ">=0.8.0", optional: true, reason: Physical device sessions through the Mobile app. }
-  integrations:
-    - role: browserbase
-      kind: integration
-      required: false
-      compatible_slugs: [browserbase]
-    - role: steel
-      kind: integration
-      required: false
-      compatible_slugs: [steel]
-    - role: browser-engine
-      kind: integration
-      required: false
-      compatible_slugs: [browser-engine]
-    - role: proxy-provider
-      kind: integration
-      mode: multiple
-      required: false
-      compatible_slugs: [dataimpulse, iproyal, proxy-cheap]
-provides:
-  http_routes:
-    - prefix: /
-  mcp_tools:
-    - { name: browser_test_capabilities, description: Inspect the isolated local browser testing protocol. }
-    - { name: browser_test_session, description: Manage an ephemeral restricted test browser. }
-    - { name: browser_test_step, description: Execute a browser test action or structured observation. }
-    - { name: browser_test_capture, description: Capture masked failure evidence for Tests. }
-    - name: browser_session
-      description: "Open a fresh app-owned browser session, inspect it, close it, or switch its tabs. For ordinary browsing, pass only action=open plus url or context_id/context_name, for example {\"action\":\"open\",\"url\":\"https://example.com\"}. Omit every other optional field unless the task explicitly requires that override; never populate optional fields with guessed or schema-default values. Computer ignores mechanically populated empty/default arguments and reports what it ignored. environment is an advanced QA/device-emulation override only, for a specifically requested user agent, locale, timezone, geolocation, scale, mobile, or touch profile. Never send environment for normal navigation, read-only audits, or saved-login contexts. Proxy overrides are also opt-in: omit proxy_mode and all proxy_* fields to use Computer settings. managed uses the selected browser backend's proxy, profile uses a safe configured profile returned by computer_proxy_profile_list, and direct explicitly disables proxies. Use presentation_mode=demo only for a requested user-facing walkthrough; fast is the default. Usually omit viewport to use Computer's default desktop viewport, 1600x800. session_id is the app-owned live br_* handle for status/close/computer_use only. Always use action=open for new browsing work. To continue saved login and browser state, open a new session with context_id or context_name; do not reuse a prior session_id. For tab control, call browser_session(action=tabs) to list open tabs, then browser_session(action=switch_tab, tab_id=...) or browser_session(action=close_tab, tab_id=...). Do not use keyboard shortcuts such as Ctrl+Tab, Ctrl+PageDown, or Ctrl+1-9 to switch browser tabs. Omitted timeout gives cloud sessions a 1800-second maximum lifetime. timeout terminates the entire cloud browser on wall-clock expiry even while it is active; omit it unless the user explicitly requested that exact provider lifetime. Never derive timeout from estimated task duration. Use computer_use timeout_ms for action waits. Prefer context_id from computer_context_list to reopen saved state; context_name works across backends when unique. For a NEW reusable context requested by the user, pass context_name with auto_create_context=true. For an EXISTING saved context, omit auto_create_context entirely, including false. Unknown saved context names/ids are rejected. Omitted names for new contexts are auto-generated. Sessions consume local or cloud resources. When browser work is complete and the user did not explicitly ask to keep the browser open, close it with browser_session(action=close, session_id=...). Closing is especially important for Browserbase/Steel sessions and persisted contexts because it releases provider resources and lets context state flush cleanly. Open, status, and close results include view, a stable browser-view resource reference with session_id props. Present it once: attach it in a progress message after opening for ongoing work, then reference the existing view in later progress and final replies. Explicit refreshes keep the same resource locator. Pinning does not extend browser lifetime; close normally to retain the final frame."
-    - name: computer_use
-      description: "Drive an app-owned browser session. Start with action=screenshot. Screenshots expose stable SoM target ids, a som_revision, safety state, semantic scroll_regions, date-field format metadata, and visible semantic calendar cells. Existing label and coordinate actions remain supported. Prefer target_id with som_revision across changing frames; optional expected_name and expected_role reject stale or contradictory targets. expected_text guards click identity. When dangerous=true, expected_effect and an identical confirm_consequence are required and checked against the live target before dispatch; omit both for ordinary clicks. For scroll, inspect returned scroll_regions before execution; target_id is required when multiple regions can move. Copy an observed ID, never guess scroll_document. For screenshot, omit observation and use annotate/include_som. Use compact=true for bounded, deduplicated iterative observations. Results report requested and actual regions, observed offsets, no/wrong movement, boundaries, and newly revealed controls. set_text preserves rich paragraph structure and uses scalar verification for native single-line inputs. set_temporal accepts ISO dates for native or confidently detected masked date fields and returns requested/actual values, format, and validity diagnostics. Prefer outcome-specific wait_for over page-wide wait_for_stable on dynamic sites. To verify navigation away from a known URL, use url_changed with the pre-action URL; url_equals is only for a known destination. Wait timeouts are structured observations, not failure of a prior action. Use batch with observation=som_delta for guarded action, outcome wait, and one lightweight semantic refresh without screenshot bytes. A click that starts a browser download may return downloads_started metadata; this does not mean the download completed. Use browser_download(action=wait), then browser_download(action=get)."
-    - name: browser_download
-      description: "List, wait for, or export files captured by an active browser session. After a click returns a dl_* id, wait for browser-confirmed completion before get. get exports the browser-captured bytes as a Core-managed blobref; it never refetches the URL and Computer never unzips or interprets the file. Actions: list, wait, get."
-    - name: computer_context_create
-      description: "Create or import an app-managed context. Mobile requires target.device_id (or device_id), binds the calling project, and reuses shared device data without isolated profiles or snapshots. Args: name, backend?, provider_context_id?, persist_default?, metadata?, auto_create_provider?."
-    - name: computer_context_list
-      description: "List app-managed browser contexts. Omit backend, or pass backend=all, to see every saved context across providers. Use backend=default/auto for the Computer app default provider. Only pass a concrete backend when the user explicitly wants that provider."
-    - name: computer_context_get
-      description: "Fetch one browser context by id, by backend+name, or by unique name across all backends when backend is omitted."
-    - name: computer_context_update
-      description: "Update browser context metadata/defaults. Args: id, name?, provider_context_id?, persist_default?, metadata?."
-    - name: computer_context_delete
-      description: "Delete or unlink an app-managed browser context. Args: id, delete_provider?, purge_profile? (local: also delete the Chrome profile folder)."
-    - name: computer_proxy_profile_list
-      description: "List safe proxy profiles available for agent-selected browser sessions. Returns profile ids, names, providers, countries, protocols, and sticky policies; never credentials or proxy URLs."
-    - name: browser_open
-      exposure: app_only
-      description: "Compatibility alias for browser_session(action=open). For ordinary browsing pass only url or context_id/context_name. Omit every advanced optional field and never synthesize defaults. environment is only for explicitly requested QA/device emulation, never normal navigation, audits, or saved login."
-    - name: browser_screenshot
-      description: "Capture a clean PNG of the session viewport. Args: session_id, annotate? (default false; set true for Set-of-Mark labels), include_som? (default false; returns structured SoM targets only when true). Returns screenshot_url, a stable app-owned URL that continues serving the clean final frame after the browser closes."
-    - name: browser_diagnostics
-      description: "Read page problems recorded for a session opened with browser_session(action=open, diagnostics=true): exception messages, a console error count, and failed requests or HTTP responses >= 400 (method, origin, path and status only). Args: session_id, since?, clear?."
-    - name: browser_extract
-      exposure: app_only
-      description: "Extract structured rendered DOM content from an app-owned browser session. Intended for bound apps such as Web; never agent-visible. Args: session_id, formats?, max_chars?, readability?, wait_ms?."
-    - name: browser_recording
-      description: "Retrieve recording metadata for active or historical app-owned sessions. Browserbase and Steel return app-owned HLS playback URLs; other backends return status=unsupported. Args: session_id."
-    - name: browser_close
-      exposure: app_only
-      description: "Close a session opened by this app and release browser/provider resources. Use this when finished unless the user explicitly wants the session left open. Returns view, a browser-view component reference containing only session_id. Compatibility alias for browser_session(action=close)."
-  ui_panels:
-    - slot: project.page
-      label: Browsers
-      icon: monitor
-      entry: /ui/ComputerPanel.mjs
-  ui_components:
-    - name: browser-session
-      entry: /ui/BrowserCard.mjs
-      slots: [chat.message_attachment]
-    - name: browser-view
-      entry: /ui/BrowserViewCard.mjs
-      slots: [chat.message_attachment]
-      resource_types: [computer.browser_session]
-    - name: browser-timeline
-      entry: /ui/TimelineCard.mjs
-      slots: [chat.message_attachment]
-    - name: browser-card
-      entry: /ui/BrowserViewCard.mjs
-      slots: [chat.message_attachment]
-    - name: screenshot-with-som
-      entry: /ui/ScreenshotCard.mjs
-      slots: [chat.message_attachment]
-    - name: live-view
-      entry: /ui/LiveCard.mjs
-      slots: [chat.message_attachment]
-    - name: navigation-timeline
-      entry: /ui/TimelineCard.mjs
-      slots: [chat.message_attachment]
-  publishes:
-    - name: session.opened
-      description: A browser session was opened or resumed by the Computer app.
-      payload:
-        session_id: string
-        backend: string
-        backend_session_id: string
-        app_context_id: string
-        context_name: string
-        context_id: string
-        persist: boolean
-        current_url: string
-    - name: session.closed
-      description: A browser session was explicitly closed.
-      payload:
-        session_id: string
-        backend: string
-        backend_session_id: string
-        recording_status: string
-        close_reason: string
-        app_context_id: string
-        context_name: string
-        persist: boolean
-    - name: session.reaped
-      description: A browser session was closed by the idle reaper.
-      payload:
-        session_id: string
-        backend: string
-        backend_session_id: string
-        recording_status: string
-        close_reason: string
-        idle_seconds: integer
-        app_context_id: string
-        context_name: string
-        persist: boolean
-    - name: session.action
-      description: A computer_use action completed successfully in a browser session.
-      payload:
-        session_id: string
-        backend: string
-        action: string
-        label: integer
-        coordinate: string
-        text_length: integer
-        key: string
-        current_url: string
-    - name: recording.ready
-      description: A hosted browser session recording became playable.
-      payload:
-        session_id: string
-        backend: string
-        backend_session_id: string
-        recording_status: string
-    - name: recording.failed
-      description: Hosted browser session recording retrieval failed.
-      payload:
-        session_id: string
-        backend: string
-        backend_session_id: string
-        recording_status: string
-        error: string
-    - name: context.created
-      description: An app-managed browser context was created or imported.
-      payload:
-        id: string
-        name: string
-        backend: string
-        provider_context_id: string
-        persist_default: boolean
-        auto_created: boolean
-    - name: context.updated
-      description: An app-managed browser context was updated.
-      payload:
-        id: string
-        name: string
-        backend: string
-        provider_context_id: string
-        persist_default: boolean
-        auto_created: boolean
-    - name: context.deleted
-      description: An app-managed browser context was deleted or unlinked.
-      payload:
-        id: string
-        name: string
-        backend: string
-        provider_context_id: string
-        provider_deleted: boolean
-    - name: settings.updated
-      description: Computer app provider settings were updated.
-      payload:
-        default_backend: string
-        lock_backend: boolean
-        default_proxy_mode: string
-        default_proxy_profile_id: string
-        lock_proxy_policy: boolean
-runtime:
-  kind: source
-  source:
-    repo: https://github.com/apteva/apps.git
-    ref: computer/v0.23.0
-    entry: mcp/computer
-  port: 8080
-  health_check: /health
-db:
-  driver: sqlite
-  path: /data/computer.db
-  migrations: migrations/
-`
+// Use the exact same pinned worker declaration for SDK calls and installation.
+//
+//go:embed apteva.yaml
+var manifestYAML string
 
 // newBackend is the factory the handlers use to construct a backend.
 // Swapped by tests to inject a fake Computer without booting real
@@ -503,7 +161,7 @@ const (
 )
 
 func effectiveSessionTimeout(backend string, requested int) int {
-	if backend == "local" || backend == "service" {
+	if backend == "local" || backend == "remote" || backend == "service" {
 		return 0
 	}
 	if requested == 0 {
@@ -652,6 +310,7 @@ type App struct {
 	installID         int64
 	browserTests      *testBrowserManager
 	providerCleanupMu sync.Mutex
+	reconnectMu       sync.Mutex
 	reg               *registry
 }
 
@@ -726,6 +385,13 @@ func (a *App) OnUnmount(ctx *sdk.AppCtx) error {
 	a.reg.mu.Unlock()
 	for id, s := range sessions {
 		s.actionMu.Lock()
+		// A healthy remote Chrome can survive a parent restart. The worker
+		// bounds this handoff with its own idle lease. Uncertain sessions close.
+		if s.backend == "remote" && !s.inputUncertain && !s.navigationBlocked && ctx != nil && ctx.AppDB() != nil && rememberRemote(ctx.AppDB(), id, s) == nil {
+			s.clearPreparedUpload()
+			s.actionMu.Unlock()
+			continue
+		}
 		if _, err := a.finalizeSession(ctx, id, s, "interrupted", "app_unmount", "session.closed"); err != nil && ctx != nil {
 			ctx.Logger().Warn("computer session shutdown failed", "session_id", id, "err", err.Error())
 		}
@@ -817,6 +483,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"Usually omit viewport to use Computer's default desktop viewport, 1600x800. Pass viewport when a specific resolution is needed, for example mobile/tablet testing or a site-specific requirement. " +
 				"session_id is the app-owned live br_* handle for status/close/computer_use and cannot reopen a closed session. " +
 				"Always use action=open for new browsing work. To continue saved login and browser state, open a new session with context_id or context_name; do not reuse a prior session_id. " +
+				"After a Computer restart, use action=reconnect with the previous remote session_id to rejoin a live worker tab. Inspect it before continuing. Never replay an input. " +
 				"For tab control, call action=tabs first, then action=switch_tab with tab_id or action=close_tab with tab_id. " +
 				"Do not use keyboard shortcuts such as Ctrl+Tab, Ctrl+PageDown, or Ctrl+1-9 to switch browser tabs. " +
 				"Omitted timeout gives cloud sessions a 1800-second maximum lifetime. timeout is not a page-load, action, or task timeout: it terminates the entire cloud browser on wall-clock expiry even while the agent is active. Omit timeout unless the user explicitly requests that exact provider session lifetime. Never derive timeout from estimated task duration; a task expected to take one minute still omits timeout. Use computer_use timeout_ms for action waits. Explicit timeout accepts 60-21600 seconds. Results expose effective timeout, session started/expires/age, provider status, and browser-observed locale/timezone. " +
@@ -827,10 +494,10 @@ func (a *App) MCPTools() []sdk.Tool {
 				"Returns {session_id, backend_session_id, backend, current_url, active_tab_id, tabs, context_id, debug_url, width, height, view}. " +
 				"When the user asks to see the browser while you work, send the returned view in a progress message immediately after open and before further browsing, even for a quick task. Do not wait until final. view is a stable browser-view resource reference with session_id props. Present it once: attach it in a progress message after opening for ongoing work, then reference the existing view in later progress and final replies. Explicit refreshes keep the same resource locator. Pinning does not extend browser lifetime; close normally to retain the final frame.",
 			InputSchema: strictSchemaObject(map[string]any{
-				"action":            map[string]any{"type": "string", "enum": []string{"open", "status", "close", "tabs", "switch_tab", "close_tab"}},
+				"action":            map[string]any{"type": "string", "enum": []string{"open", "status", "close", "tabs", "switch_tab", "close_tab", "reconnect"}},
 				"session_id":        map[string]any{"type": "string", "description": "App-owned live br_* session id for status/close/computer_use. It cannot reopen a closed session; start a fresh session with action=open."},
 				"tab_id":            map[string]any{"type": "string", "description": "Browser tab/page target id for switch_tab or close_tab."},
-				"backend":           map[string]any{"type": "string", "enum": []string{"local", "browserbase", "steel", "browser-engine", "service", "mobile"}, "description": "Optional provider override. Omit for normal browsing so Computer uses its configured default."},
+				"backend":           map[string]any{"type": "string", "enum": []string{"local", "remote", "browserbase", "steel", "browser-engine", "service", "mobile"}, "description": "Use remote for this installation’s private Chrome worker. Omit for normal browsing so Computer uses its configured default."},
 				"presentation_mode": map[string]any{"type": "string", "enum": []string{"fast", "demo"}, "description": "Opt-in recording presentation layer. fast preserves normal automation behavior (default); demo shows a non-interactive cursor/click pulse and structured-control cues on CDP backends, types short text character by character, and holds visible states. Presentation overlays never dispatch input events or replace agent actions."},
 				"url":               map[string]any{"type": "string"},
 				"context_id":        map[string]any{"type": "string", "description": "App-managed saved context id. Unknown ids return context_not_found. Import provider ids with computer_context_create or use the explicit provider_context_id compatibility argument."},
@@ -989,7 +656,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			Description: "Create or import an app-managed context. Mobile requires target.device_id (or device_id), binds the calling project, and reuses shared device data without isolated profiles or snapshots. Browserbase creates a provider Context immediately; local/browser-engine use the app id as provider id; Steel materializes the profile id on first persisted session.",
 			InputSchema: schemaObject(map[string]any{
 				"name":                 map[string]any{"type": "string"},
-				"backend":              map[string]any{"type": "string", "enum": []string{"local", "browserbase", "steel", "browser-engine", "mobile"}},
+				"backend":              map[string]any{"type": "string", "enum": []string{"local", "remote", "browserbase", "steel", "browser-engine", "mobile"}},
 				"provider_context_id":  map[string]any{"type": "string"},
 				"persist_default":      map[string]any{"type": "boolean"},
 				"metadata":             map[string]any{"type": "object"},
@@ -1003,7 +670,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			Name:        "computer_context_list",
 			Description: "List app-managed browser contexts. Omit backend, or pass backend=all, to see every saved context across providers. Use backend=default/auto for the Computer app default provider. Only pass a concrete backend when the user explicitly wants that provider.",
 			InputSchema: schemaObject(map[string]any{
-				"backend": map[string]any{"type": "string", "enum": []string{"all", "default", "auto", "local", "browserbase", "steel", "browser-engine", "mobile"}, "description": "Omit or use all to list all contexts. Use default/auto for the app default provider. Concrete providers filter and may hide contexts saved under another provider."},
+				"backend": map[string]any{"type": "string", "enum": []string{"all", "default", "auto", "local", "remote", "browserbase", "steel", "browser-engine", "mobile"}, "description": "Omit or use all to list all contexts. Use default/auto for the app default provider. Concrete providers filter and may hide contexts saved under another provider."},
 			}, nil),
 			Handler: a.toolContextList,
 		},
@@ -1012,7 +679,7 @@ func (a *App) MCPTools() []sdk.Tool {
 			Description: "Fetch one app-managed browser context by id, by backend+name, or by unique name across all backends when backend is omitted.",
 			InputSchema: schemaObject(map[string]any{
 				"id":      map[string]any{"type": "string"},
-				"backend": map[string]any{"type": "string", "enum": []string{"local", "browserbase", "steel", "browser-engine", "mobile"}},
+				"backend": map[string]any{"type": "string", "enum": []string{"local", "remote", "browserbase", "steel", "browser-engine", "mobile"}},
 				"name":    map[string]any{"type": "string"},
 			}, nil),
 			Handler: a.toolContextGet,
@@ -1057,7 +724,7 @@ func (a *App) MCPTools() []sdk.Tool {
 				"Returns {session_id, backend, current_url, width, height}. " +
 				"Session owned by this sidecar until browser_close or 30-minute idle reaper.",
 			InputSchema: schemaObject(map[string]any{
-				"backend":           map[string]any{"type": "string", "enum": []string{"local", "browserbase", "steel", "browser-engine", "service", "mobile"}, "description": "Optional provider override. Omit for normal browsing so Computer uses its configured default."},
+				"backend":           map[string]any{"type": "string", "enum": []string{"local", "remote", "browserbase", "steel", "browser-engine", "service", "mobile"}, "description": "Use remote for this installation’s private Chrome worker. Omit for normal browsing so Computer uses its configured default."},
 				"presentation_mode": map[string]any{"type": "string", "enum": []string{"fast", "demo"}, "description": "Opt-in recording presentation layer. fast preserves normal automation behavior (default); demo adds non-interactive visual cues and pacing without replacing agent actions."},
 				"url":               map[string]any{"type": "string"},
 				"context_id":        map[string]any{"type": "string"},
@@ -1330,8 +997,8 @@ func (a *App) toolContextDelete(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	}
 	purge := boolArgDefault(args, "purge_profile", false)
 	if purge {
-		if rec.Backend != "local" {
-			return nil, fmt.Errorf("purge_profile applies only to local contexts; %q profiles are held by the provider (use delete_provider for Browserbase)", rec.Backend)
+		if rec.Backend != "local" && rec.Backend != "remote" {
+			return nil, fmt.Errorf("purge_profile applies only to local and remote Chrome contexts; %q profiles are held by the provider (use delete_provider for Browserbase)", rec.Backend)
 		}
 		if sid := a.activeSessionForContext(rec.ID); sid != "" {
 			return nil, fmt.Errorf("context %s is in use by active session %s; close it before purging the profile", rec.ID, sid)
@@ -1348,9 +1015,16 @@ func (a *App) toolContextDelete(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	if purge {
 		// Purge before deleting the row so a failure leaves the context
 		// listed and the purge can be retried.
-		removed, err := localbrowser.PurgeContextProfile(rec.ProviderContextID)
+		var removed bool
+		if rec.Backend == "remote" {
+			purgeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			removed, err = remote.Purge(purgeCtx, ctx.WithProject(ctx.CurrentProject()).Components().Call, rec.ProviderContextID)
+		} else {
+			removed, err = localbrowser.PurgeContextProfile(rec.ProviderContextID)
+		}
 		if err != nil {
-			return nil, fmt.Errorf("purge local profile: %w", err)
+			return nil, fmt.Errorf("purge browser profile: %w", err)
 		}
 		profilePurged = removed
 	}
@@ -1477,7 +1151,7 @@ func (a *App) createContextRecord(ctx *sdk.AppCtx, args map[string]any) (*Comput
 		}
 		providerID = id
 	}
-	if providerID == "" && (backend == "local" || backend == "browser-engine") {
+	if providerID == "" && (backend == "local" || backend == "remote" || backend == "browser-engine") {
 		providerID = newContextID()
 	}
 
@@ -1538,11 +1212,17 @@ func (a *App) toolBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 	switch action {
 	case "open":
 		return decorate(a.openBrowserSessionContext(callCtx, ctx, args, false))
+	case "reconnect":
+		id := strings.TrimSpace(stringArg(args, "session_id"))
+		if id == "" {
+			return nil, errors.New("session_id required")
+		}
+		return decorate(a.reconnectRemote(callCtx, ctx, id))
 	case "resume":
 		if id := strings.TrimSpace(stringArg(args, "session_id")); id != "" {
 			sess, ok := a.reg.get(id)
 			if !ok {
-				return nil, fmt.Errorf("session_not_active: app session %s is no longer active; open a new browser session with context_id or context_name instead of resuming session_id", id)
+				return decorate(a.reconnectRemote(callCtx, ctx, id))
 			}
 			if err := a.lockActiveSession(id, sess); err != nil {
 				return nil, err
@@ -2087,6 +1767,15 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 
 	cfg := backendConfig(ctx, args, backend, width, height, environmentOptions)
 	cfg.Target = *target
+	if backend == "remote" {
+		if requestedBackendSessionID != "" || stringArg(args, "backend_url") != "" || stringArg(args, "proxy_url") != "" {
+			return nil, errors.New("remote Chrome uses the deployed browser component and accepts no endpoint, inline proxy or provider session ID")
+		}
+		if proxyPolicy.Managed != nil && *proxyPolicy.Managed && proxyPolicy.External == nil {
+			return nil, errors.New("remote Chrome requires direct routing or an external proxy profile")
+		}
+		cfg.RemoteCall = ctx.WithProject(ctx.CurrentProject()).Components().Call
+	}
 	if backend == "mobile" {
 		cfg.MobileCall = mobileCaller(ctx)
 		cfg.MobileQueue = newDeviceQueue(ctx)
@@ -2146,7 +1835,7 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		reporter, ok := comp.(backends.PageDiagnosticsReporter)
 		if !ok {
 			_ = comp.Close()
-			return nil, fmt.Errorf("backend_not_supported: backend %q does not record page diagnostics; omit diagnostics or use local, browserbase, steel, or browser-engine", backend)
+			return nil, fmt.Errorf("backend_not_supported: backend %q does not record page diagnostics; omit diagnostics or use local, remote, browserbase, steel, or browser-engine", backend)
 		}
 		reporter.EnablePageDiagnostics()
 	}
@@ -2250,6 +1939,15 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 	}
 	sess.actionMu.Lock()
 	defer sess.actionMu.Unlock()
+	if backend == "remote" {
+		if owner, valid := sessionOwnerFromCaller(callCtx, ctx); valid {
+			sess.owner = owner
+		}
+		if err := rememberRemote(ctx.AppDB(), id, sess); err != nil {
+			_, _ = a.finalizeSession(ctx, id, sess, "failed", "checkpoint_failed", "session.closed")
+			return nil, err
+		}
+	}
 	a.reg.put(id, sess)
 
 	if ctx != nil {
@@ -2280,6 +1978,9 @@ func (a *App) resolveBackend(ctx *sdk.AppCtx, args map[string]any) (string, erro
 		return "", fmt.Errorf("backend %q is not supported", requested)
 	}
 	if settings.LockBackend && requested != settings.DefaultBackend {
+		if requested == "remote" || settings.DefaultBackend == "remote" {
+			return "", errors.New("backend_locked: cannot switch between remote and other execution targets")
+		}
 		if ctx != nil {
 			ctx.Logger().Warn("computer provider override ignored",
 				"requested_backend", requested,
@@ -2959,6 +2660,25 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 	if bound, ok := sess.comp.(interface{ BindRequest(context.Context) func() }); ok {
 		defer bound.BindRequest(requestCtx)()
 	}
+	// Remove the checkpoint before any possible dispatch. A crash or
+	// uncertain response cannot turn a pending write into a resumable session.
+	checkpoint := sess.backend == "remote" && (navigationMayWrite(action) || action == "navigate" || action == "reload" || action == "back")
+	if checkpoint {
+		if err := forgetRemote(ctx.AppDB(), id); err != nil {
+			return nil, err
+		}
+	}
+	out, err := a.useLocked(ctx, args, id, action, sess)
+	if checkpoint {
+		if current, ok := a.reg.peek(id); ok && current == sess {
+			if snapErr := rememberRemote(ctx.AppDB(), id, sess); snapErr != nil {
+				ctx.Logger().Warn("remote restart checkpoint unavailable", "session_id", id)
+			}
+		}
+	}
+	return out, err
+}
+func (a *App) useLocked(ctx *sdk.AppCtx, args map[string]any, id, action string, sess *session) (any, error) {
 	if action == "verify_input" {
 		return verifyInput(id, sess, args)
 	}
@@ -3114,7 +2834,7 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 	if (action == "navigate" || action == "back" || action == "reload") && sess.backend == "service" {
 		return nil, computerUseFailure("backend_not_supported", id, sess, action,
 			fmt.Sprintf("backend %q does not expose verifiable navigation", sess.backend),
-			"Use local, Browserbase, Steel, or browser-engine for navigate, back, and reload.", nil)
+			"Use local, remote, Browserbase, Steel, or browser-engine for navigate, back, and reload.", nil)
 	}
 	if err := validateClickTargetArgs(action, args); err != nil {
 		return nil, computerUseFailure("invalid_target", id, sess, action,
@@ -3294,10 +3014,10 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 	var uploadMeta map[string]any
 	var uploadCleanup func()
 	if action == "upload_file" {
-		if sess.backend != "local" && sess.backend != "browserbase" {
+		if sess.backend != "local" && sess.backend != "remote" && sess.backend != "browserbase" {
 			return nil, computerUseFailure("backend_not_supported", id, sess, action,
 				fmt.Sprintf("backend %q does not support upload_file yet", sess.backend),
-				"Use local or Browserbase for file uploads, or ask the user to upload manually.",
+				"Use local, remote or Browserbase for file uploads, or ask the user to upload manually.",
 				nil)
 		}
 		files, meta, cleanup, err := sess.takeUpload(args)
@@ -3313,34 +3033,34 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 		defer uploadCleanup()
 	}
 	sess.failedUploadPhase = ""
-	if action == "select_option" && sess.backend != "local" && sess.backend != "browserbase" && sess.backend != "steel" && sess.backend != "browser-engine" {
+	if action == "select_option" && sess.backend != "local" && sess.backend != "remote" && sess.backend != "browserbase" && sess.backend != "steel" && sess.backend != "browser-engine" {
 		return nil, computerUseFailure("backend_not_supported", id, sess, action,
 			fmt.Sprintf("backend %q does not support select_option yet", sess.backend),
-			"Use local, Browserbase, Steel, or browser-engine for select_option, or use screenshot plus click/key fallback.",
+			"Use local, remote, Browserbase, Steel, or browser-engine for select_option, or use screenshot plus click/key fallback.",
 			nil)
 	}
-	if (action == "set_checked" || action == "set_temporal" || action == "set_text") && sess.backend != "local" && sess.backend != "browserbase" {
+	if (action == "set_checked" || action == "set_temporal" || action == "set_text") && sess.backend != "local" && sess.backend != "remote" && sess.backend != "browserbase" {
 		return nil, computerUseFailure("backend_not_supported", id, sess, action,
 			fmt.Sprintf("backend %q does not support %s yet", sess.backend, action),
 			"Use local or Browserbase for this DOM-targeted action, or use screenshot plus click/key/type fallback.",
 			nil)
 	}
-	if action == "click" && act.Selector != "" && sess.backend != "local" && sess.backend != "browserbase" && sess.backend != "steel" && sess.backend != "browser-engine" {
+	if action == "click" && act.Selector != "" && sess.backend != "local" && sess.backend != "remote" && sess.backend != "browserbase" && sess.backend != "steel" && sess.backend != "browser-engine" {
 		return nil, computerUseFailure("backend_not_supported", id, sess, action,
 			fmt.Sprintf("backend %q does not support selector-targeted click", sess.backend),
-			"Use local, Browserbase, Steel, or browser-engine for selector click; otherwise use a screenshot label or coordinate.",
+			"Use local, remote, Browserbase, Steel, or browser-engine for selector click; otherwise use a screenshot label or coordinate.",
 			nil)
 	}
 	if action == "wait_for_stable" && sess.backend == "service" {
 		return nil, computerUseFailure("backend_not_supported", id, sess, action,
 			fmt.Sprintf("backend %q does not expose DOM stability signals", sess.backend),
-			"Use local, Browserbase, Steel, or Browser Engine for wait_for_stable, or use a bounded wait followed by a fresh screenshot.",
+			"Use local, remote, Browserbase, Steel, or Browser Engine for wait_for_stable, or use a bounded wait followed by a fresh screenshot.",
 			nil)
 	}
 	if action == "wait_for" && sess.backend == "service" {
 		return nil, computerUseFailure("backend_not_supported", id, sess, action,
 			fmt.Sprintf("backend %q does not expose DOM outcome signals", sess.backend),
-			"Use local, Browserbase, Steel, or Browser Engine for wait_for, or use a bounded wait followed by a fresh observation.", nil)
+			"Use local, remote, Browserbase, Steel, or Browser Engine for wait_for, or use a bounded wait followed by a fresh observation.", nil)
 	}
 
 	receipt, receiptErr := prepareInputReceipt(sess, args)
@@ -4269,7 +3989,7 @@ func (a *App) computerUseReadElement(ctx *sdk.AppCtx, id string, sess *session, 
 	if !ok {
 		return nil, computerUseFailure("backend_not_supported", id, sess, action,
 			fmt.Sprintf("backend %q does not support read_element", sess.backend),
-			"Use local, Browserbase, Steel, or browser-engine for read_element, or use wait_for with a text condition.", nil)
+			"Use local, remote, Browserbase, Steel, or browser-engine for read_element, or use wait_for with a text condition.", nil)
 	}
 	selector := strings.TrimSpace(stringArg(args, "selector"))
 	if selector == "" {
@@ -5257,6 +4977,9 @@ func (a *App) finalizeSession(ctx *sdk.AppCtx, id string, s *session, status, cl
 	if s == nil {
 		return nil, fmt.Errorf("session %s is unavailable", id)
 	}
+	if s.backend == "remote" && ctx != nil && ctx.AppDB() != nil {
+		_ = forgetRemote(ctx.AppDB(), id)
+	}
 	a.providerCleanupMu.Lock()
 	defer a.providerCleanupMu.Unlock()
 	snapshotCtx, snapshotCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -5638,7 +5361,7 @@ func createProviderContext(ctx *sdk.AppCtx, backend string) (string, error) {
 	switch backend {
 	case "browserbase":
 		return createBrowserbaseContext(ctx)
-	case "local", "browser-engine":
+	case "local", "remote", "browser-engine":
 		return newContextID(), nil
 	case "steel":
 		// Steel creates a profile id from the first session opened with
@@ -5654,7 +5377,7 @@ func deleteProviderContext(ctx *sdk.AppCtx, backend, providerID string) error {
 	switch backend {
 	case "browserbase":
 		return deleteBrowserbaseContext(ctx, providerID)
-	case "local", "browser-engine", "steel":
+	case "local", "remote", "browser-engine", "steel":
 		return fmt.Errorf("provider deletion is not implemented for backend %q; delete without delete_provider to unlink the app row", backend)
 	default:
 		return fmt.Errorf("backend %q does not support managed contexts", backend)

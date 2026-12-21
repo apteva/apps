@@ -153,7 +153,7 @@ func attachWorkflowConstraint(ctx *sdk.AppCtx, sess *session, act *backends.Acti
 	if len(act.WorkflowConstraints) == 0 {
 		return nil
 	}
-	if sess.backend != "local" && sess.backend != "browserbase" {
+	if sess.backend != "local" && sess.backend != "remote" && sess.backend != "browserbase" {
 		return fmt.Errorf("workflow constraint requires a backend with live commit enforcement")
 	}
 	// Keyboard submit/activation must not bypass the guarded click path. Text
