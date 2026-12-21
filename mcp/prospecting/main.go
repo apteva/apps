@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	_ "embed"
 	"encoding/json"
@@ -93,7 +94,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		"summary":             sString(),
 		"source_url":          sString(),
 	}
-	return append([]sdk.Tool{
+	return configureTools(append([]sdk.Tool{
 		{Name: "prospecting_overview", Description: "Summarize target profiles, runs, candidate statuses, evidence, and exclusions. Args: none.", InputSchema: schemaObject(nil, nil), Handler: a.toolOverview},
 		{Name: "prospecting_capabilities", Description: "Report whether Google Places, optional Web discovery and CRM-backed outreach are currently connected. Args: none.", InputSchema: schemaObject(nil, nil), Handler: a.toolCapabilities},
 		{Name: "prospecting_profiles_create", Description: "Create a target profile. Args: name, description?, industries?, locations?, employee_min?, employee_max?, target_titles?, keywords?.", InputSchema: schemaObject(profileFields, []string{"name"}), Handler: a.toolProfilesCreate},
@@ -121,7 +122,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "prospecting_candidate_outreach_send", Description: "REAL EXTERNAL SEND through CRM and its bound Messaging app. Sends email, SMS, or WhatsApp and records the CRM conversation. Requires confirm=true. Args: id, channel, body? or template_id, subject?, conversation_id?, from?, template_vars?, idempotency_key?, confirm.", InputSchema: schemaObject(map[string]any{"id": sInteger(), "channel": sString(), "body": sString(), "subject": sString(), "conversation_id": sInteger(), "from": sString(), "template_id": sInteger(), "template_vars": map[string]any{"type": "object"}, "idempotency_key": sString(), "confirm": sBoolean()}, []string{"id", "channel", "confirm"}), Handler: a.toolCandidateOutreachSend},
 		{Name: "prospecting_exclusions_list", Description: "List exclusions. Args: kind? (domain|company|email|phone), limit?.", InputSchema: schemaObject(map[string]any{"kind": sString(), "limit": sInteger()}, nil), Handler: a.toolExclusionsList},
 		{Name: "prospecting_exclusions_remove", Description: "Remove one exclusion. Args: id.", InputSchema: schemaObject(map[string]any{"id": sInteger()}, []string{"id"}), Handler: a.toolExclusionsRemove},
-	}, a.pipelineTools()...)
+	}, a.pipelineTools()...))
 }
 
 func (a *App) toolOverview(ctx *sdk.AppCtx, _ map[string]any) (any, error) {
@@ -241,14 +242,25 @@ func (a *App) toolCandidatesResearch(ctx *sdk.AppCtx, args map[string]any) (any,
 }
 
 func (a *App) toolCandidatesQualify(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	return qualifyCandidate(ctx, int64Arg(args, "id"), intArg(args, "max_pages", 5))
+	opts, err := reviewArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	return qualifyCandidateContext(context.Background(), ctx, int64Arg(args, "id"), intArg(args, "max_pages", 5), opts, nil)
 }
 
 func (a *App) toolCandidatesQualifyBatch(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	return qualifyBatch(ctx, int64Arg(args, "profile_id"), stringArg(args, "status"), intArg(args, "limit", 10), intArg(args, "max_pages", 5), boolArg(args, "requalify", false))
+	opts, err := reviewArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	return qualifyBatch(ctx, int64Arg(args, "profile_id"), stringArg(args, "status"), intArg(args, "limit", 10), intArg(args, "max_pages", 5), boolArg(args, "requalify", false), opts)
 }
 
 func (a *App) toolCandidatesDefer(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	if _, ok := args["items"]; ok {
+		return decisionBatch(ctx, args, false)
+	}
 	candidate, err := setCandidateDecision(ctx.AppDB(), ctx.CurrentProject(), int64Arg(args, "id"), "deferred", stringArg(args, "reason"))
 	return map[string]any{"candidate": candidate}, err
 }
@@ -284,6 +296,14 @@ func (a *App) toolCandidatesPurgeRejected(ctx *sdk.AppCtx, args map[string]any) 
 }
 
 func (a *App) toolCandidatesAccept(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	if _, ok := args["items"]; ok {
+		return decisionBatch(ctx, args, true)
+	}
+	for _, k := range []string{"dossier", "ai_score", "dossier_field", "minimum_score"} {
+		if _, ok := args[k]; ok {
+			return acceptReviewed(ctx, args)
+		}
+	}
 	return acceptCandidate(ctx, int64Arg(args, "id"), args["list_ids"])
 }
 

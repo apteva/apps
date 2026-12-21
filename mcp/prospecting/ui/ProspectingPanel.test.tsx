@@ -41,3 +41,15 @@ test("Places connection and daily request budget can be saved in Settings", asyn
  expect(writes.at(-1)).toEqual({ path: "/settings", body: { places_connection_id: 31, daily_places_request_limit: 100 } });
  expect(text(renderer!.root)).not.toContain("api_key");
 });
+
+test("commercial review rotates approved queries and keeps CRM in review", async () => {
+ const writes = setup(); await mount(); await clickButton("Discover");
+ const commercial = renderer!.root.findAllByType("input").find(field => field.props.type === "checkbox" && text(field.parent!).includes("Prepare commercial review"));
+ expect(commercial).toBeDefined();
+ await act(async () => commercial!.props.onChange({ target: { checked: true } }));
+ expect(renderer!.root.findAllByType("select").find(s => s.props.value === "review")?.props.disabled).toBe(true);
+ const query = renderer!.root.findByType("textarea");
+ await act(async () => query.props.onChange({target:{value:"Repairs Austin\nRepairs Dallas"}}));
+ await clickButton("Start prospecting run");
+ expect(writes.find(w=>w.path==="/pipeline/runs")?.body).toMatchObject({qualification_mode:"commercial",qualify:true,crm_mode:"review",queries:["Repairs Austin","Repairs Dallas"],max_pages:3});
+});

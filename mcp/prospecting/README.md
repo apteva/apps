@@ -30,6 +30,69 @@ These integrations are optional. Qualification uses fixed rules and no AI model.
 Google Places requests can incur Google Cloud charges. CRM handoff does not
 send messages; outreach remains a separately confirmed action.
 
+## Commercial review
+
+Bind Web, Email Checker and CRM. Local email checks use DNS, no SMTP and no
+paid provider. Missing or inconclusive checks cannot authorize a reviewed write.
+
+The existing qualification tools and run worker accept
+`qualification_mode="commercial"` and an offer-specific `dossier_field` ending
+in `_dossier`. The worker requires review mode. Existing standard calls remain
+available. Example run arguments follow.
+
+```json
+{
+  "profile_id": 8, "source": "web", "qualification_mode": "commercial",
+  "crm_mode": "review", "dossier_field": "repair_dossier",
+  "queries": ["Austin upholstery repair request estimate photos contact email",
+              "Dallas furniture repair submit dimensions for quote contact email"],
+  "search_scope": "repairs:2026-12-21", "idempotency_key": "repairs:2026-12-21:1",
+  "target_leads": 6, "limit": 10, "max_candidates": 20,
+  "max_source_attempts": 60, "max_pages": 2, "compact": true
+}
+```
+
+Supply one `query` or up to ten ordered `queries`. Each query has a result
+limit of 1–20. The total candidate limit defaults to that same limit and
+can be raised explicitly to 100. Source attempts include Web fallback,
+Places, retries, source HTML and rendered page calls. Charges are reserved
+before requests. Provide remaining shared allowances from the campaign ledger.
+The existing project Places cap still applies. A search scope deduplicates
+normalized queries per project and provider across runs. Use a fresh scope
+for a newly authorized cycle. The scope also prevents resending an uncertain
+request after a crash. Saved results are processed without another search.
+For stock, pass up to 20 explicit `candidate_ids` from the target profile,
+omit search options and keep the run limit at least as large as the ID count.
+
+Use `compact=true` on reads. Run detail returns progress while running, then
+`candidates` and `other_items`. Use `summary_only=true` for counts. Fetch all
+pages using `next_offset` before changing candidate decisions. Full detail
+remains available by omitting `compact`.
+
+### Reviewed decisions
+
+After evaluating each opportunity, call `prospecting_candidates_accept` with
+`items` of `{id, run_id, ai_score, dossier}`, the offer's `dossier_field`,
+`minimum_score`, optional `list_ids` and `collect_public_business_phones`.
+Send up to 25 items. The AI supplies a personalized dossier for each lead.
+Include these fields in each dossier.
+
+- `date` (YYYY-MM-DD), `campaign_key`, `brand_key`, `offer_key`, `market`,
+  optional `market_key`, `country_code`, `language`, `industry` and `location`.
+- `observation`, `evidence` (reviewed URLs), `evidence_confidence` (medium
+  or high), `solution`, `expected_outcome`, `hook`, `discovery_question`
+  and `assumptions`.
+- `score_breakdown` as five integers for evidence, impact, feasibility,
+  service fit and reachability. Maximums are 25, 25, 20, 20 and 10
+  respectively. Their sum must equal `ai_score`.
+
+Prospecting supplies the contact facts, email check and provenance. It checks
+CRM relationships, verifies the saved fields and confirms requested list
+memberships. Inspect each result and retry only failed items. CRM writes
+can succeed before a later verification fails. For unsuitable leads use
+`prospecting_candidates_defer` with `items` of `{id, reason}`. The existing
+single-ID calls remain available.
+
 ## Local development
 
 ```sh

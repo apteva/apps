@@ -146,8 +146,8 @@ func TestManifestMakesExternalAppsOptional(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse manifest: %v", err)
 	}
-	if len(manifest.Requires.Apps) != 2 {
-		t.Fatalf("requires apps=%d, want Web and CRM", len(manifest.Requires.Apps))
+	if len(manifest.Requires.Apps) != 3 {
+		t.Fatalf("requires apps=%d, want Web, Email Checker and CRM", len(manifest.Requires.Apps))
 	}
 	for _, dependency := range manifest.Requires.Apps {
 		if !dependency.Optional {

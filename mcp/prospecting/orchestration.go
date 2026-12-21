@@ -205,7 +205,7 @@ func researchCandidate(ctx *sdk.AppCtx, id int64, question string) (map[string]a
 		queries = append(queries, candidate.CompanyName+" "+strings.Join(profile.TargetTitles, " OR "))
 	}
 
-	if _, err := ctx.AppDB().Exec(`UPDATE candidates SET status='researching',updated_at=? WHERE project_id=? AND id=?`, nowUTC(), pid, id); err != nil {
+	if _, err := ctx.AppDB().Exec(`UPDATE candidates SET status='researching',updated_at=? WHERE project_id=? AND id=? AND status NOT IN ('accepted','rejected','deferred')`, nowUTC(), pid, id); err != nil {
 		return nil, err
 	}
 	var out webResearchOutput
@@ -217,7 +217,7 @@ func researchCandidate(ctx *sdk.AppCtx, id int64, question string) (map[string]a
 		"snapshots":   false,
 		"store":       true,
 	}, &out); err != nil {
-		_, _ = ctx.AppDB().Exec(`UPDATE candidates SET status='ready',updated_at=? WHERE project_id=? AND id=?`, nowUTC(), pid, id)
+		_, _ = ctx.AppDB().Exec(`UPDATE candidates SET status='ready',updated_at=? WHERE project_id=? AND id=? AND status='researching'`, nowUTC(), pid, id)
 		return nil, fmt.Errorf("web research: %w", err)
 	}
 
@@ -473,8 +473,17 @@ func linkCandidateToCRMContext(c context.Context, ctx *sdk.AppCtx, id int64, lis
 	if existing, err := getHandoff(ctx.AppDB(), pid, id); err != nil {
 		return nil, err
 	} else if existing != nil {
-		candidate, _ := getCandidate(ctx.AppDB(), pid, id)
-		if markAccepted && candidate != nil && candidate.Status != "accepted" {
+		candidate, err := getCandidate(ctx.AppDB(), pid, id)
+		if err != nil {
+			return nil, err
+		}
+		if candidate == nil {
+			return nil, sql.ErrNoRows
+		}
+		if candidate.Status == "rejected" {
+			return nil, errors.New("rejected candidate must be restored before acceptance")
+		}
+		if markAccepted && candidate.Status != "accepted" {
 			now := nowUTC()
 			if _, err := ctx.AppDB().Exec(`UPDATE candidates SET status='accepted',accepted_at=COALESCE(accepted_at,?),updated_at=? WHERE project_id=? AND id=?`, now, now, pid, id); err != nil {
 				return nil, err

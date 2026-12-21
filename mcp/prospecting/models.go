@@ -47,6 +47,7 @@ type SearchRun struct {
 }
 
 type Candidate struct {
+	Commercial         *commercialReview  `json:"commercial,omitempty"`
 	EditRevision       int64              `json:"-"`
 	OperatorFields     []string           `json:"-"`
 	ID                 int64              `json:"id"`
@@ -510,5 +511,5 @@ func truncate(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return strings.TrimSpace(s[:max]) + "…"
+	return strings.TrimSpace(strings.ToValidUTF8(s[:max], "")) + "…"
 }

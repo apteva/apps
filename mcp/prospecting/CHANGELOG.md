@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.0
+
+- Prepare commercial evidence, local email checks and CRM context within the qualification crawl.
+- Rotate approved searches with saved progress, backoff, shared search scopes and source budgets.
+- Add compact reads and verified, AI-reviewed batch acceptance and deferral to the existing tools.
+- Show commercial evidence, review targets and provider errors in the panel. Discard stale lead details.
+
 ## v0.4.5
 
 - Start qualification from the lead's website when `source_url` is on another domain (a directory or listing), instead of crawling that page as the company site.

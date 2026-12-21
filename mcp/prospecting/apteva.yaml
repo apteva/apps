@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: prospecting
 display_name: Prospecting
-version: 0.4.5
+version: 0.5.0
 description: |
   A standalone lead workspace for Apteva. Seed companies manually or in bulk,
   organize them with target profiles, explore and update the catalog, record
@@ -15,6 +15,11 @@ description: |
   Optional Google Places integration adds business discovery with bounded
   paid API requests. Prospecting never runs campaigns, makes calls, or
   creates opportunities.
+
+  v0.5.0 adds commercial review. It collects first-party evidence and checks
+  local email routing and CRM relationships. Agents can review compact results,
+  submit scored dossiers in bulk, and defer leads in batches. Saved runs can
+  rotate approved queries within candidate and request limits.
 
   v0.4.5 keeps the website a lead was created with: qualification starts
   from it when source_url points at another domain such as a directory, and
@@ -67,6 +72,9 @@ requires:
       version: ">=0.2.11"
       optional: true
       reason: Optional browser-backed company discovery and enrichment. Manual seed, import, exploration, and export work without it.
+    - name: email-checker
+      optional: true
+      reason: Local syntax, routing and disposable email checks for commercial reviews.
     - name: crm
       optional: true
       reason: Optional duplicate-safe contact linking and explicitly confirmed one-to-one outreach through CRM and its Messaging binding. Prospecting retains its own working catalog without CRM.
@@ -81,8 +89,8 @@ provides:
   http_routes:
     - prefix: /
   mcp_tools:
-    - { name: prospecting_run, description: "Start a resumable discovery and qualification run. source: web or google_places. crm_mode: review or auto; auto writes matching prospects to CRM." }
-    - { name: prospecting_run_get, description: "Read saved run progress, prospect ids, failures and CRM contact ids. Args: id." }
+    - { name: prospecting_run, description: "Start a resumable discovery and qualification run. source: web or google_places. crm_mode: review or auto; auto writes matching prospects to CRM. Commercial mode requires review. Use queries, search_scope, target_leads, max_candidates and max_source_attempts for bounded rotation." }
+    - { name: prospecting_run_get, description: "Read saved run progress, prospect ids, failures and CRM contact ids. Args: id. compact=true includes cited review candidates after completion." }
     - { name: prospecting_run_list, description: "List pipeline runs for the current project." }
     - { name: prospecting_run_resume, description: "Resume an interrupted run or retry failed steps without repeating completed handoffs. Args: id." }
     - { name: prospecting_settings, description: "Read or update Places connection and daily request limit." }
@@ -103,12 +111,12 @@ provides:
     - { name: prospecting_candidates_get, description: "Get one candidate with evidence and optional CRM handoff state. Args: id." }
     - { name: prospecting_candidates_update, description: "Patch a candidate's company or person details and recalculate its explainable scores. Args: id and editable fields." }
     - { name: prospecting_candidates_research, description: "Research one candidate through Web and persist cited evidence. Args: id, question?." }
-    - { name: prospecting_candidates_qualify, description: "Deterministically qualify one candidate from first-party pages without AI. Args: id, max_pages? (1-5)." }
-    - { name: prospecting_candidates_qualify_batch, description: "Deterministically qualify a bounded candidate batch without AI. Args: profile_id?, status?, limit? (1-25), max_pages? (1-5)." }
-    - { name: prospecting_candidates_defer, description: "Defer a candidate without rejecting it. Args: id, reason?." }
+    - { name: prospecting_candidates_qualify, description: "Deterministically qualify one candidate from first-party pages without AI. Args: id, max_pages? (1-5). Optional qualification_mode=commercial and dossier_field." }
+    - { name: prospecting_candidates_qualify_batch, description: "Deterministically qualify a bounded candidate batch without AI. Args: profile_id?, status?, limit? (1-25), max_pages? (1-5). Optional qualification_mode=commercial and dossier_field." }
+    - { name: prospecting_candidates_defer, description: "Defer a candidate without rejecting it. Args: id, reason?. Or pass items [{id,reason}] for up to 25 candidates." }
     - { name: prospecting_candidates_reject, description: "Reject a candidate. Args: id, reason?, exclude_company? (default false)." }
     - { name: prospecting_candidates_purge_rejected, description: "PERMANENT DELETE: remove every rejected candidate and its Prospecting evidence from the current project. Requires confirm=true." }
-    - { name: prospecting_candidates_accept, description: "OPTIONAL REAL CRM WRITE: send a candidate to connected CRM and idempotently upsert it. Requires CRM plus email or phone. Args: id, list_ids?. Does not send a message or create an opportunity." }
+    - { name: prospecting_candidates_accept, description: "OPTIONAL REAL CRM WRITE: send a candidate to connected CRM and idempotently upsert it. Requires CRM plus email or phone. Args: id, list_ids?. Does not send a message or create an opportunity. For reviewed writes use items [{id,ai_score,dossier}], dossier_field, minimum_score and list_ids." }
     - { name: prospecting_candidate_outreach_start, description: "OPTIONAL REAL CRM WRITE: create or link the CRM contact so one-to-one outreach can begin while the lead stays in Prospecting's active queue. Requires email or phone. Does not send a message. Args: id, list_ids?." }
     - { name: prospecting_candidate_outreach_get, description: "Read the linked CRM contact's recent activities, conversations, opportunities, verified Messaging senders, and WhatsApp session/template state. Args: id. Read-only." }
     - { name: prospecting_candidate_outreach_send, description: "REAL EXTERNAL SEND through CRM and its bound Messaging app. Sends email, SMS, or WhatsApp and records the CRM conversation. Requires confirm=true. Args: id, channel, body? or template_id, subject?, conversation_id?, from?, template_vars?, idempotency_key?, confirm." }
@@ -148,7 +156,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: prospecting/v0.4.5
+    ref: prospecting/v0.5.0
     entry: mcp/prospecting
   port: 8080
   health_check: /health
