@@ -226,6 +226,10 @@ func (b *nativeBackend) stateHTTP(w http.ResponseWriter, r *http.Request, action
 		http.Error(w, "owned target unavailable", 409)
 		return
 	}
+	if d.Execution.Platform == macPlatform || i.Platform == "macos" {
+		http.Error(w, "macOS state transfer is unsupported", http.StatusNotImplemented)
+		return
+	}
 	transport, ok := b.transport.(nativeStateTransport)
 	if !ok {
 		http.Error(w, "state transport unavailable", 503)

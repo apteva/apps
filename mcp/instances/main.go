@@ -42,7 +42,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: instances
 display_name: Instances
-version: 0.22.1
+version: 0.23.0
 description: |
   Compute-host inventory for Apteva. Manages local machine + VPS
   instances through a generic provider binding. Compatible provider
@@ -178,7 +178,7 @@ provides:
     - { name: object_storage_list, description: "List object-storage resources tracked by Instances." }
     - { name: object_storage_rotate_credentials, description: "Rotate credentials and return the new secret once." }
     - { name: object_storage_destroy, description: "Permanently delete an object-storage resource with explicit confirmation." }
-    - { name: instance_register,     description: "Register an existing Linux (Ubuntu/Debian) or macOS machine; optionally configure baseline utilities, Docker (Linux), and language tools. Returns one enrollment command that detects the OS. Args: name, ssh_user, ssh_host? (direct), ssh_port?, connect? (direct|vpn|reverse_tunnel), platform?, public_ssh? (reverse_tunnel), setup?, tags_json?; or id to resume enrollment." }
+    - { name: instance_register,     description: "Register an existing Linux (Ubuntu/Debian) or macOS machine; optionally configure baseline utilities, Docker (Linux), language tools and app hosting (Linux or Apple silicon). Returns one enrollment command that detects the OS. Args: name, ssh_user, ssh_host? (direct), ssh_port?, connect? (direct|vpn|reverse_tunnel), platform?, public_ssh? (reverse_tunnel), setup?, tags_json?; or id to resume enrollment." }
     - { name: instance_get,          description: "Fetch one instance by id, including connect_mode, connected, last_seen_at and public_ssh (tunnel machines)." }
     - { name: instance_list,         description: "List instances with online status. Args: provider?, status?, connected? (filters)." }
     - { name: instance_destroy,      description: "Terminate a managed instance and remove its row, or forget an external host without modifying it (refused for local id 0 and Contabo); registered machines get a cleanup_command to run on them. Args: id." }
@@ -371,7 +371,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: instances/v0.22.1
+    ref: instances/v0.23.0
     entry: mcp/instances
   port: 8080
   health_check: /health

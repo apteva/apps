@@ -2262,14 +2262,14 @@ function GlobalVolumes({withParams, instances, refresh}: {withParams: () => stri
 export function HostSetupOptions({ value, onChange, disabled, platform = "linux" }: { value: SetupOptions; onChange: (value: SetupOptions) => void; disabled?: boolean; platform?: "linux" | "macos" }) {
   const mac = platform === "macos";
   const options = mac
-    ? ([['baseline', 'Keep awake, Command Line Tools and metrics'], ['runtimes', 'Node.js, npm, and Go (Homebrew)']] as const)
+    ? ([['baseline', 'Keep awake, Command Line Tools and metrics'], ['runtimes', 'Node.js, npm, and Go (Homebrew)'], ['apps', 'Run Apteva apps on this Mac (Apple silicon)']] as const)
     : ([['baseline', 'Common utilities and metrics'], ['docker', 'Docker engine'], ['runtimes', 'Node.js, npm, and Go'], ['apps', 'Run Apteva apps on this machine']] as const);
   return <fieldset className="space-y-2 border border-border rounded p-3" disabled={disabled}>
     <legend className="text-sm font-medium px-1">Configure this server</legend>
     {options.map(([key, label]) =>
       <label key={key} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={!!value[key]} onChange={event => onChange({ ...value, [key]: event.target.checked })} />{label}</label>)}
     <p className="text-xs text-text-dim">{mac
-      ? "Docker isn't set up on macOS. Language tools come from Homebrew, which needs a non-root administrator account: selecting software makes the SSH account an administrator with passwordless sudo. Existing installations are reused."
+      ? "App hosting uses launchd on Apple silicon and checks for FFmpeg and FFprobe. Setup grants the SSH management account passwordless sudo. Apps run under separate service accounts. For an existing Mac without sudo, apply setup, then run the updated connection command and retry."
       : "Automatic installation supports Ubuntu/Debian on AMD64 or ARM64 and needs root or passwordless sudo. Instances installs the selected software directly over SSH. Language tools use distribution packages; existing installations are reused. Running Apteva apps needs systemd; apps then deploy to this machine from the app's placement settings."}</p>
   </fieldset>;
 }
@@ -2322,7 +2322,7 @@ export function HostOnboardingDialog({ initial, withParams, onClose, onChange }:
   const register = async () => {
     setBusy(true); setError("");
     try {
-      const requested = platform === "macos" ? { ...setup, docker: false, apps: false } : setup;
+      const requested = platform === "macos" ? { ...setup, docker: false } : setup;
       const result = await post('instances-register', instance ? { id: instance.id } : { name, ssh_host: connect === "direct" ? host : undefined, ssh_user: user, ssh_port: port, connect, platform, setup: requested, ...(connect === "reverse_tunnel" && publicSSH ? { public_ssh: true } : {}) });
       setInstance(result.instance); setCommand(result.authorization.command); setPublicKey(result.authorization.public_key); setCopied(false); onChange();
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
@@ -2332,7 +2332,7 @@ export function HostOnboardingDialog({ initial, withParams, onClose, onChange }:
     setBusy(true); setError("");
     try {
       const retry = instance.status === "ready" || instance.status === "error";
-      const result = await post(`instances/${instance.id}/wait-ready`, { async: true, ...(retry ? { retry: true, setup } : {}), ...(hostKeys.trim() ? { expected_host_key: hostKeys.trim() } : {}) });
+      const result = await post(`instances/${instance.id}/wait-ready`, { async: true, ...(retry ? { retry: true, setup: instance.platform === "macos" ? { ...setup, docker: false } : setup } : {}), ...(hostKeys.trim() ? { expected_host_key: hostKeys.trim() } : {}) });
       setInstance(result.instance); onChange();
     } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   };

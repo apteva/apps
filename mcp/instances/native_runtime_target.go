@@ -16,7 +16,8 @@ import (
 
 type nativeTargetInfo struct {
 	sdk.RuntimeTargetInfo
-	StateAvailableBytes *int64 `json:"state_available_bytes,omitempty"`
+	Mac                 *macTargetDetails `json:"macos,omitempty"`
+	StateAvailableBytes *int64            `json:"state_available_bytes,omitempty"`
 }
 type nativeProbePathKey struct{}
 
@@ -35,6 +36,9 @@ func (b *nativeBackend) inspectTarget(r nativeRequest) (nativeTargetInfo, error)
 	}
 	if err := nativePublicEndpoints(opts); err != nil {
 		return out, err
+	}
+	if e := macPlacement(inst, r, opts); e != nil {
+		return out, e
 	}
 	if e := nativeFirewallValidation(inst, opts); e != nil {
 		return out, e
@@ -56,12 +60,15 @@ func (b *nativeBackend) inspectTarget(r nativeRequest) (nativeTargetInfo, error)
 		return out, err
 	}
 	if err != nil {
-		return out, errors.New("target SSH/systemd/gateway validation failed")
+		return out, nativeProbeError(inst, err)
 	}
-	if p.HostKey == "" || p.Platform != "linux-amd64" && p.Platform != "linux-arm64" {
+	if p.HostKey == "" || !matchesNativePlatform(inst, p.Platform) {
 		return out, errors.New("unsupported target identity/platform")
 	}
-	return nativeTargetInfo{RuntimeTargetInfo: sdk.RuntimeTargetInfo{Platform: p.Platform, HostKey: p.HostKey, ABI: p.ABI, SystemLibraries: p.SystemLibraries, HostProfiles: nativeHostProfileStates(p), Formats: []string{"binary"}}, StateAvailableBytes: b.withCacheSpace(p.StateAvailableBytes)}, nil
+	if err = checkMacPackage(r, p); err != nil {
+		return out, err
+	}
+	return nativeTargetInfo{Mac: p.Mac, RuntimeTargetInfo: sdk.RuntimeTargetInfo{Platform: p.Platform, HostKey: p.HostKey, ABI: p.ABI, SystemLibraries: p.SystemLibraries, HostProfiles: nativeHostProfileStates(p), Formats: []string{"binary"}}, StateAvailableBytes: b.withCacheSpace(p.StateAvailableBytes)}, nil
 }
 func (b *nativeBackend) verifyTargetPackage(r nativeRequest, a nativeArtifact, p nativeProbe) error {
 	if metadata := r.Manifest.Runtime.Package; metadata != nil && metadata.AppCapabilities != nil && nativeJSON(metadata.AppCapabilities) != nativeJSON(a.AppCapabilities) {

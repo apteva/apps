@@ -33,7 +33,7 @@ func (b *nativeBackend) artifact(id string, sealed bool) (nativeArtifact, error)
 	return a, json.Unmarshal([]byte(raw), &a)
 }
 func validateNativeArtifact(a nativeArtifact) (int64, error) {
-	if !nativeID(a.ID) || !nativeID(a.AppName) || !nativeID(a.AppVersion) || !nativeFilePath(a.Executable) || (a.Platform != "linux-amd64" && a.Platform != "linux-arm64") || len(a.Files) == 0 || len(a.Files) > 1024 {
+	if !nativeID(a.ID) || !nativeID(a.AppName) || !nativeID(a.AppVersion) || !nativeFilePath(a.Executable) || (a.Platform != "linux-amd64" && a.Platform != "linux-arm64" && a.Platform != macPlatform) || len(a.Files) == 0 || len(a.Files) > 1024 {
 		return 0, errors.New("invalid artifact metadata or unsupported platform")
 	}
 	if a.AppCapabilities.Routing != "" && a.AppCapabilities.Routing != "key" && a.AppCapabilities.Routing != "stateless" {
@@ -48,6 +48,13 @@ func validateNativeArtifact(a nativeArtifact) (int64, error) {
 		}
 		if f.Size > nativeMaxFile {
 			return 0, &artifactProblem{Status: http.StatusRequestEntityTooLarge, Code: "artifact_too_large", Message: "Package file exceeds 256 MiB", Required: f.Size, Limit: nativeMaxFile}
+		}
+		if a.Platform == macPlatform {
+			key := strings.ToLower(f.Path)
+			if seen[key] {
+				return 0, errors.New("case-insensitive package path collision")
+			}
+			seen[key] = true
 		}
 		seen[f.Path] = true
 		size += f.Size
@@ -163,20 +170,31 @@ func (b *nativeBackend) sealArtifact(a nativeArtifact) error {
 		return e
 	}
 	defer file.Close()
+	if a.Platform == macPlatform {
+		e = validateMacExecutable(file)
+	} else {
+		e = validateLinuxExecutable(file, a.Platform)
+	}
+	if e != nil {
+		return e
+	}
+	_, e = b.db.Exec(`UPDATE native_artifacts SET sealed=1 WHERE id=?`, a.ID)
+	return e
+}
+func validateLinuxExecutable(file *os.File, platform string) error {
 	bin, e := elf.NewFile(file)
 	if e != nil {
 		return errors.New("executable is not a Linux ELF artifact")
 	}
 	defer bin.Close()
 	want := elf.EM_X86_64
-	if a.Platform == "linux-arm64" {
+	if platform == "linux-arm64" {
 		want = elf.EM_AARCH64
 	}
 	if bin.Class != elf.ELFCLASS64 || bin.Data != elf.ELFDATA2LSB || (bin.OSABI != elf.ELFOSABI_NONE && bin.OSABI != elf.ELFOSABI_LINUX) || bin.Machine != want || (bin.Type != elf.ET_EXEC && bin.Type != elf.ET_DYN) {
 		return errors.New("executable architecture/type does not match artifact platform")
 	}
-	_, e = b.db.Exec(`UPDATE native_artifacts SET sealed=1 WHERE id=?`, a.ID)
-	return e
+	return nil
 }
 func (b *nativeBackend) artifactHTTP(w http.ResponseWriter, r *http.Request, tail string) {
 	fail := func(e error) {

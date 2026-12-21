@@ -68,9 +68,6 @@ func registerHost(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if options.Docker && platform == "macos" {
 		return nil, errors.New(macOSDockerUnsupported)
 	}
-	if options.Apps && platform == "macos" {
-		return nil, errors.New(macOSAppsUnsupported)
-	}
 	var publicSSH *publicSSHOptions
 	if want, _ := args["public_ssh"].(bool); want {
 		if connect != "reverse_tunnel" {

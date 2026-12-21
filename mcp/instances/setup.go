@@ -20,8 +20,8 @@ type SetupOptions struct {
 	Baseline            bool `json:"baseline"`
 	Docker              bool `json:"docker"`
 	Runtimes            bool `json:"runtimes"`
-	// Apps lets the native backend deploy Apteva apps here. Deploys run as
-	// root, so the management account gets passwordless sudo (Linux only).
+	// Apps lets the native backend deploy Apteva apps here. Management
+	// requires passwordless sudo on both supported platforms.
 	Apps bool `json:"apps"`
 }
 type HostFacts struct {
@@ -58,7 +58,7 @@ func initialSetupJSON(options *SetupOptions) string {
 	return string(data)
 }
 func setupSchema() map[string]any {
-	return map[string]any{"type": "object", "additionalProperties": false, "description": "Optional host setup. Empty object discovers OS and verifies SSH/files/metrics without installing packages. baseline installs common utilities (macOS: keeps the Mac awake and installs the Command Line Tools); docker installs and verifies Docker (Linux only); runtimes installs Node.js, npm, and Go (Linux: distribution packages; macOS: Homebrew, which needs a non-root administrator account). apps prepares the machine to run Apteva apps through the native backend: it grants the management account passwordless sudo and checks systemd (Linux only). Installation is owned by Instances and runs through its SSH implementation. Ubuntu/Debian or macOS, AMD64/ARM64.", "properties": map[string]any{
+	return map[string]any{"type": "object", "additionalProperties": false, "description": "Optional host setup. Empty object discovers OS and verifies SSH/files/metrics without installing packages. baseline installs common utilities (macOS: keeps the Mac awake and installs the Command Line Tools); docker installs and verifies Docker (Linux only); runtimes installs Node.js, npm, and Go (Linux: distribution packages; macOS: Homebrew, which needs a non-root administrator account). apps prepares the machine to run Apteva apps through the native backend: it grants the management account passwordless sudo and checks systemd (Linux) or launchd (Apple silicon Macs). Installation is owned by Instances and runs through its SSH implementation. Ubuntu/Debian or macOS, AMD64/ARM64.", "properties": map[string]any{
 		"suppress_dynamic_motd": map[string]any{"type": "boolean", "description": "Explicit host-wide Ubuntu option: add pam_motd noupdate for SSH sessions, avoiding dynamic login-message generation while retaining PAM authentication and session protections. Default false."},
 		"baseline":              map[string]any{"type": "boolean"}, "docker": map[string]any{"type": "boolean"}, "runtimes": map[string]any{"type": "boolean"}, "apps": map[string]any{"type": "boolean"}}}
 }
@@ -196,8 +196,8 @@ func prepareInstance(ctx *sdk.AppCtx, inst *Instance) (err error) {
 				if options.Docker {
 					return errors.New(macOSDockerUnsupported)
 				}
-				if options.Apps {
-					return errors.New(macOSAppsUnsupported)
+				if options.Apps && facts.Architecture != "arm64" {
+					return errors.New("macOS app hosting requires Apple silicon (arm64)")
 				}
 			case facts.Platform == "linux" && (facts.OS == "ubuntu" || facts.OS == "debian") && supportedArch:
 			default:
@@ -254,8 +254,21 @@ func prepareInstance(ctx *sdk.AppCtx, inst *Instance) (err error) {
 	}
 	if options.Apps {
 		if err = step("App hosting", func() error {
-			if _, e := setupCommand(ctx, inst, appsSetupScript, time.Minute); e != nil {
+			script := appsSetupScript
+			if inst.Platform == "macos" {
+				script = macAppsSetupScript
+			}
+			output, e := setupCommand(ctx, inst, script, time.Minute)
+			if e != nil {
 				return e
+			}
+			if inst.Platform == "macos" {
+				for _, line := range strings.Split(output, "\n") {
+					key, value, ok := strings.Cut(line, "=")
+					if ok && (key == "ffmpeg" || key == "ffprobe") && macToolPath(key, value) {
+						inst.Setup.Versions[key] = value
+					}
+				}
 			}
 			inst.Setup.Verified.Apps = true
 			return nil
@@ -358,12 +371,11 @@ const setupPrivilegeScript = `set -eu
 if [ "$(id -u)" -eq 0 ]; then SUDO=""; else sudo -n true || { echo 'Passwordless sudo is required for the selected setup' >&2; exit 1; }; SUDO="sudo -n"; fi
 `
 
-// Native deploys run as root and are managed by systemd.
+// Linux native deployments use systemd.
 const appsSetupScript = setupPrivilegeScript + `[ "$($SUDO id -u)" -eq 0 ] || { echo 'Root access through sudo did not work' >&2; exit 1; }
 [ -d /run/systemd/system ] || { echo 'Apps need systemd, which is not running on this machine' >&2; exit 1; }
 `
 
-const macOSAppsUnsupported = "apps run on Linux machines only; macOS machines cannot host Apteva apps yet"
 const baselineSetupScript = setupPrivilegeScript + `
 missing=0
 for cmd in curl git python3 tar gzip bash base64 ss; do command -v "$cmd" >/dev/null 2>&1 || missing=1; done

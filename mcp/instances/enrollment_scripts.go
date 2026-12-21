@@ -95,7 +95,10 @@ if pmset -g batt 2>/dev/null | grep -q InternalBattery; then echo 'Note: this Ma
 `
 	if elevated && inst.SSHUser != "root" {
 		// Homebrew refuses to install unless its user is an administrator.
-		script += "dseditgroup -o edit -a \"$user\" -t user admin\n" + enrollmentSudoers(inst.ID)
+		if inst.Setup != nil && (inst.Setup.Requested.Runtimes || inst.Setup.Requested.Baseline) {
+			script += "dseditgroup -o edit -a \"$user\" -t user admin\n"
+		}
+		script += enrollmentSudoers(inst.ID)
 	}
 	return script
 }

@@ -55,9 +55,10 @@ in the list. Later connections always negotiate the pinned key's type.
   must find `node`, `npm` and `go` before setup succeeds.
 - **docker**: refused on macOS, with a clear message.
 - Monitoring already supports macOS (LaunchDaemon collector).
-
-Macs cannot be targets for Server-managed native deployments, which need Linux
-with systemd. Commands, file transfer, metrics and monitoring work.
+- **apps** verifies launchd and the required system tools on Apple silicon.
+  This option grants the management account passwordless sudo. See
+  [native macOS deployments](native-macos.md) for the Server requirement and
+  how to enable an existing Mac.
 
 ## Reverse tunnels
 
@@ -209,26 +210,27 @@ announce every reachable machine at once.
 
 ## Running Apteva apps on a registered machine
 
-A registered Linux machine, including a Raspberry Pi behind a router, can host
-Apteva apps through the native backend: place the app with a `backend`
-placement and pick the machine as the target. The main server reaches the app
+Registered Linux machines and verified Apple silicon Macs can host
+Apteva apps through the native backend. Use a `backend` placement
+and pick the machine as the target. The main server reaches the app
 through a private port tunnelled over Instances' SSH connection (through the
 reverse tunnel for machines behind a router), so the machine needs no public
 web address.
 
-Deploys run as root. Machines registered with a normal account (`apteva`,
+Administrative operations run as root. Machines registered with a normal account (`apteva`,
 `pi`) need the `apps` setup option, shown as **Run Apteva apps on this
 machine** when registering:
 
 - The enrollment command grants the account passwordless sudo, as the other
   software options do.
-- Setup checks that sudo gives root and that systemd is running (step
-  "App hosting"); `setup.verified.apps` reports it.
+- Setup checks that sudo gives root and verifies systemd on Linux or launchd
+  on Apple silicon. The result appears under `setup.verified.apps`.
 - Every deploy command then runs through `sudo -n`. Machines that log in as
   `root` are unchanged.
 
-Without it, the deploy check stops with a message naming the option. Linux
-only: macOS machines are refused. The app on the machine calls the main server
+Without it, the deploy check stops with a message naming the option.
+On macOS each installation runs under a separate unprivileged user.
+The app on the machine calls the main server
 back at its gateway URL, which must be HTTPS or a loopback address.
 
 ## Testing

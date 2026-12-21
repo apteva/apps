@@ -87,7 +87,10 @@ func (b *nativeBackend) listNativeTargets(w http.ResponseWriter, r *http.Request
 		}
 	}
 	escaped := strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(search)
-	rows, e := b.db.Query(`SELECT id,name,status,platform,region FROM instances WHERE id>? AND provider!='local' AND status='ready' AND platform IN ('','linux') AND ssh_user IN ('','root') AND (lower(name) LIKE ? ESCAPE '\' OR lower(region) LIKE ? ESCAPE '\') ORDER BY id LIMIT ?`, cursor.After, "%"+escaped+"%", "%"+escaped+"%", limit+1)
+	rows, e := b.db.Query(`SELECT id,name,status,platform,region FROM instances WHERE id>? AND provider!='local' AND status='ready' AND (
+      (platform IN ('','linux') AND ssh_user IN ('','root')) OR
+      (platform='macos' AND CASE WHEN json_valid(setup_json) THEN json_extract(setup_json,'$.verified.apps')=1 AND json_extract(setup_json,'$.facts.architecture')='arm64' ELSE 0 END)
+    ) AND (lower(name) LIKE ? ESCAPE '\' OR lower(region) LIKE ? ESCAPE '\') ORDER BY id LIMIT ?`, cursor.After, "%"+escaped+"%", "%"+escaped+"%", limit+1)
 	if e != nil {
 		http.Error(w, "target catalog unavailable", 503)
 		return
@@ -107,7 +110,11 @@ func (b *nativeBackend) listNativeTargets(w http.ResponseWriter, r *http.Request
 			break
 		}
 		// Architecture is checked by read-only inspect-target, never guessed from OS.
-		page.Targets = append(page.Targets, nativeTargetRow{Ref: nativeTarget{b.installID, "instances.instance", strconv.FormatInt(id, 10)}, Name: name, Status: status, Available: true, Region: region})
+		targetPlatform := ""
+		if platform == "macos" {
+			targetPlatform = macPlatform
+		}
+		page.Targets = append(page.Targets, nativeTargetRow{Platform: targetPlatform, Ref: nativeTarget{b.installID, "instances.instance", strconv.FormatInt(id, 10)}, Name: name, Status: status, Available: true, Region: region})
 	}
 	if rows.Err() != nil {
 		http.Error(w, "target catalog unavailable", 503)

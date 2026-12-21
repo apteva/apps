@@ -294,7 +294,19 @@ func nativeInspectionCommand(d nativeRecord, peers []nativeRecord, recoverRestor
 }
 func (s nativeSSH) InspectState(c context.Context, i *Instance, d nativeRecord, peers []nativeRecord, recoverRestore bool) (nativeObservation, error) {
 	measure, _ := c.Value(nativeMetadataKey{}).(bool)
-	cmd := nativeInspectionCommand(d, peers, recoverRestore, measure)
+	var cmd string
+	if d.Execution.Platform == macPlatform {
+		if recoverRestore {
+			return nativeObservation{}, errors.New("macOS state transfer is unsupported")
+		}
+		var err error
+		cmd, err = macCommand(d, "inspect", "", 0)
+		if err != nil {
+			return nativeObservation{}, err
+		}
+	} else {
+		cmd = nativeInspectionCommand(d, peers, recoverRestore, measure)
+	}
 	var out string
 	var e error
 	if s.inspections != nil {

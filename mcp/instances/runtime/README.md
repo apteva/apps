@@ -4,8 +4,12 @@ Instances implements `apteva.runtime-backend/v1` at the protected prefix
 `/_apteva/runtime/backends/native`. It requires a Server build implementing that
 controller (minimum app manifest version requirement: Apteva 0.87.4).
 
-This first implementation runs prebuilt Linux amd64/arm64 source/service apps on
-registered **remote hosts with root SSH access and systemd**. Packages must expose
+Instances 0.23.0 adds [Apple silicon targets](../docs/native-macos.md) with
+launchd and signed Mach-O binaries. Read the [Server integration guide](../docs/server-darwin-handoff.md)
+for per-platform capability overrides and upgrade sequencing.
+
+The Linux path below runs prebuilt amd64/arm64 source/service apps on
+registered hosts with systemd and root SSH or passwordless sudo. Packages must expose
 SDK-compatible authenticated HTTP control, `/health` (or their declared health
 path) and `/manifest`. It uses existing SSH
 connections and private TCP forwarding; it does not provision hosts, install

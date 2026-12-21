@@ -185,7 +185,7 @@ func (b *nativeBackend) tombstone(r nativeRequest) (nativeRecord, error) {
 	}
 	instance, e := strconv.ParseInt(r.Target.ID, 10, 64)
 	if e != nil || instance <= 0 {
-		return nativeRecord{}, errors.New("native backend supports registered remote Linux hosts only")
+		return nativeRecord{}, errors.New("native backend requires a registered remote host")
 	}
 	var o nativeOptions
 	_ = json.Unmarshal([]byte(nativeJSON(r.Options)), &o)
@@ -248,13 +248,13 @@ func (b *nativeBackend) target(r nativeRequest) (*Instance, error) {
 	}
 	id, e := strconv.ParseInt(r.Target.ID, 10, 64)
 	if e != nil || id <= 0 {
-		return nil, errors.New("native backend supports registered remote Linux hosts only")
+		return nil, errors.New("native backend requires a registered remote host")
 	}
 	inst, e := dbGetInstance(b.db, id)
 	if e != nil || inst.Status != "ready" {
 		return nil, errors.New("target instance is unavailable")
 	}
-	if inst.IsLocal() || inst.Platform != "" && inst.Platform != "linux" {
+	if inst.IsLocal() || inst.Platform != "" && inst.Platform != "linux" && inst.Platform != "macos" {
 		return nil, errors.New("unsupported target platform")
 	}
 	return inst, nil
@@ -303,6 +303,9 @@ func (b *nativeBackend) validate(r nativeRequest) (*Instance, nativeOptions, nat
 	if e != nil {
 		return nil, o, a, p, e
 	}
+	if e = macPlacement(inst, r, o); e != nil {
+		return nil, o, a, p, e
+	}
 	if e := nativeFirewallValidation(inst, o); e != nil {
 		return nil, o, a, p, e
 	}
@@ -329,15 +332,18 @@ func (b *nativeBackend) validate(r nativeRequest) (*Instance, nativeOptions, nat
 		return nil, o, a, p, e
 	}
 	if e != nil {
-		return nil, o, a, p, errors.New("target SSH/systemd/gateway validation failed")
+		return nil, o, a, p, nativeProbeError(inst, e)
 	}
 	if r.TargetInfo != nil && (r.TargetInfo.HostKey != p.HostKey || r.TargetInfo.Platform != p.Platform || r.TargetInfo.ABI != p.ABI) {
 		return nil, o, a, p, errors.New("target identity/environment changed after inspection")
 	}
-	if p.Platform != a.Platform || p.HostKey == "" {
+	if p.Platform != a.Platform || p.HostKey == "" || !matchesNativePlatform(inst, p.Platform) {
 		return nil, o, a, p, errors.New("target architecture/identity mismatch")
 	}
 	if e = b.verifyTargetPackage(r, a, p); e != nil {
+		return nil, o, a, p, e
+	}
+	if e = checkMacPackage(r, p); e != nil {
 		return nil, o, a, p, e
 	}
 	if _, e = nativeHostProfilePlan(r, p); e != nil {
@@ -367,6 +373,11 @@ func (b *nativeBackend) create(r nativeRequest, o nativeOptions, a nativeArtifac
 	}
 	hash := nativeHash(fmt.Sprintf("%d:%d:%s", b.installID, r.InstallID, r.DeploymentID))[:32]
 	base := fmt.Sprintf("/var/lib/apteva-native/%d/inst-%d", b.installID, r.InstallID)
+	unit := fmt.Sprintf("apteva-native-%d-%s.service", b.installID, hash)
+	if p.Platform == macPlatform {
+		base = macInstallDir(b.installID, r.InstallID)
+		unit = macLabel(b.installID, hash)
+	}
 	port := o.ControlPort
 	if port == 0 {
 		v, _ := strconv.ParseUint(hash[:8], 16, 32)
@@ -376,9 +387,13 @@ func (b *nativeBackend) create(r nativeRequest, o nativeOptions, a nativeArtifac
 	if r.StateRef != "" && r.StateRef != stateRef {
 		return d, errors.New("persistent state reference belongs to a different target/installation")
 	}
-	d = nativeRecord{HealthPath: r.Manifest.Runtime.HealthCheck, ID: r.DeploymentID, InstallID: r.InstallID, Generation: r.Generation, InstanceID: inst.ID, Fingerprint: nativeFingerprint(r, o), Options: o, Artifact: a, ReleaseDir: base + "/releases/" + hash, DataDir: base + "/data", Unit: fmt.Sprintf("apteva-native-%d-%s.service", b.installID, hash), ControlPort: port,
+	d = nativeRecord{HealthPath: r.Manifest.Runtime.HealthCheck, ID: r.DeploymentID, InstallID: r.InstallID, Generation: r.Generation, InstanceID: inst.ID, Fingerprint: nativeFingerprint(r, o), Options: o, Artifact: a, ReleaseDir: base + "/releases/" + hash, DataDir: base + "/data", Unit: unit, ControlPort: port,
 		Execution: nativeExecution{IngressHostKey: p.HostKey, IngressUpstream: fmt.Sprintf("http://127.0.0.1:%d", port), BrowserEndpoint: o.BrowserEndpoint, Endpoints: o.Endpoints, Handle: r.DeploymentID, State: "preparing", HostKey: p.HostKey, ReleaseDigest: nativeArtifactDigest(a), Platform: a.Platform, StateRef: stateRef, AppCapabilities: a.AppCapabilities, Ports: []nativePort{{Protocol: "tcp", Start: port, End: port, Exclusive: true}}}}
-	nativeIngressEndpoints(&d, r)
+	if p.Platform == macPlatform {
+		d.Execution.IngressHostKey, d.Execution.IngressUpstream = "", ""
+	} else {
+		nativeIngressEndpoints(&d, r)
+	}
 	if d.HostProfiles, e = nativeHostProfilePlan(r, p); e != nil {
 		return d, e
 	}
@@ -509,8 +524,10 @@ func (b *nativeBackend) beginPrepare(d nativeRecord, inst *Instance) {
 }
 func (b *nativeBackend) inspect(d nativeRecord, inst *Instance, policy ...*nativeStatePolicy) nativeExecution {
 	out := d.Execution
-	out.IngressHostKey = d.Execution.HostKey
-	out.IngressUpstream = fmt.Sprintf("http://127.0.0.1:%d", d.ControlPort)
+	if out.Platform != macPlatform {
+		out.IngressHostKey = d.Execution.HostKey
+		out.IngressUpstream = fmt.Sprintf("http://127.0.0.1:%d", d.ControlPort)
+	}
 	out.Health = &nativeExecutionHealth{ObservedAt: time.Now().UTC()}
 	out.Ready = false
 	c, cancel := context.WithTimeout(b.ctx, 12*time.Second)
@@ -765,6 +782,7 @@ func (b *nativeBackend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if store, err := b.artifactStore(b.db); err == nil {
 			caps["artifact_store"] = store
 		}
+		caps["platform_capabilities"] = map[string]any{macPlatform: macFeatures()}
 		writeNative(w, caps)
 		return
 	}
@@ -826,7 +844,11 @@ func (b *nativeBackend) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, e.Error(), 400)
 			return
 		}
-		inst, _ := b.target(req)
+		inst, err := b.target(req)
+		if err != nil {
+			http.Error(w, err.Error(), 409)
+			return
+		}
 		writeNative(w, struct {
 			nativeTargetInfo
 			PublicIPv4 string `json:"public_ipv4"`

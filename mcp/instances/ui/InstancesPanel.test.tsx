@@ -300,10 +300,12 @@ test("a Mac behind a router registers with a reverse tunnel and no Docker", asyn
  expect(container.textContent).not.toContain('SSH address');
  expect(container.textContent).not.toContain('Docker engine');
  expect(container.textContent).toContain('Machine SSH port');
+ const apps=Array.from(container.querySelectorAll('label')).find(l=>l.textContent?.includes('Run Apteva apps on this Mac'))!.querySelector('input')!;
+ await act(async()=>{apps.click();});
  const register=Array.from(container.querySelectorAll('button')).find(b=>b.textContent==='Register server')!;
  expect(register.disabled).toBe(false);
  await act(async()=>{register.click();});
- expect(sent).toMatchObject({name:'Studio',connect:'reverse_tunnel',platform:'macos',ssh_port:22,setup:{docker:false}});
+ expect(sent).toMatchObject({name:'Studio',connect:'reverse_tunnel',platform:'macos',ssh_port:22,setup:{docker:false,apps:true}});
  expect(sent.ssh_host).toBeUndefined();
  expect(container.textContent).toContain('tunnel key');
  expect(container.textContent).toContain('Remote Login');

@@ -1,5 +1,7 @@
 # Instances
 
+[Native apps on Apple silicon](docs/native-macos.md) · [Server integration guide](docs/server-darwin-handoff.md)
+
 SSH credential storage and upgrade behavior: [encrypted SSH vault](docs/ssh-credential-storage.md).
 
 Macs, machines behind a router (reverse tunnels), public SSH for those machines and online status: [details](docs/macos-and-reverse-tunnels.md).
@@ -310,8 +312,10 @@ The same optional `setup` object is accepted by `instance_create`. Cloud hosts
 complete their provider-specific readiness checks before the shared setup runs.
 Omitting setup on cloud creation preserves existing behavior. Omitting setup on
 external registration performs discovery and SSH/file/metrics verification
-without installing packages. Discovery supports Linux and macOS; automatic
-package installation is initially limited to Ubuntu/Debian on AMD64 and ARM64.
+without installing packages. Discovery supports Linux and macOS. The options below describe Ubuntu/Debian.
+See [macOS setup](docs/macos-and-reverse-tunnels.md) for Mac prerequisites.
+
+- `apps` enables managed app hosting on Linux or Apple silicon with passwordless sudo for the management account.
 
 - `baseline`: install missing common utilities and prepare an Apteva data directory.
 - `docker`: Instances installs Docker if missing, enables its service, authorizes

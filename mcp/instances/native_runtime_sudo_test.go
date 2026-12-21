@@ -119,11 +119,43 @@ func TestAppsSetupGrantsSudoAndIsVerified(t *testing.T) {
 	}
 }
 
-func TestAppsSetupRefusedOnMac(t *testing.T) {
-	ctx := newInstancesTestCtx(t, "apteva.yaml", tk.WithPlatform(&onboardingPlatform{}))
-	_, err := registerHost(ctx, map[string]any{"name": "Mac", "ssh_user": "apteva", "connect": "reverse_tunnel", "platform": "macos", "setup": map[string]any{"apps": true}})
-	if err == nil || !strings.Contains(err.Error(), "Linux machines only") {
-		t.Fatalf("err = %v", err)
+func TestAppsSetupOnMac(t *testing.T) {
+	for _, arch := range []string{"arm64", "x86_64"} {
+		t.Run(arch, func(t *testing.T) {
+			mockHost(t, func(i *Instance, script string, d time.Duration) (string, int, error) {
+				switch script {
+				case hostDiscoveryScript:
+					return "Darwin\n" + arch + "\nmacos\n", 0, nil
+				case macAppsSetupScript:
+					return "ffmpeg=/opt/homebrew/bin/ffmpeg\nffprobe=/tmp/untrusted\n", 0, nil
+				}
+				return healthyHost(i, script, d)
+			})
+			ctx := newInstancesTestCtx(t, "apteva.yaml", tk.WithPlatform(&onboardingPlatform{}))
+			defer stopInstanceWorkers(ctx)
+			result, err := registerHost(ctx, map[string]any{"name": "Mac", "ssh_host": "192.168.1.20", "ssh_user": "apteva", "platform": "macos", "setup": map[string]any{"apps": true}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := result.(map[string]any)["instance"].(*Instance).ID
+			if cmd := result.(map[string]any)["authorization"].(map[string]any)["command"].(string); !strings.Contains(cmd, "NOPASSWD: ALL") {
+				t.Fatal("missing sudo authorization")
+			}
+			_, err = waitReadyWithOptions(context.Background(), ctx, map[string]any{"id": id, "timeout_s": 2})
+			fresh, e := dbGetInstance(ctx.AppDB(), id)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if arch != "arm64" {
+				if fresh.Setup.Verified.Apps || fresh.Status == "ready" {
+					t.Fatal("Intel host accepted")
+				}
+				return
+			}
+			if err != nil || !fresh.Setup.Verified.Apps || fresh.Setup.Versions["ffmpeg"] != "/opt/homebrew/bin/ffmpeg" || fresh.Setup.Versions["ffprobe"] != "" {
+				t.Fatalf("setup: %+v, %v", fresh.Setup, err)
+			}
+		})
 	}
 }
 

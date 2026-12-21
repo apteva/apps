@@ -3,7 +3,7 @@
 import {resolve,relative} from "node:path";
 import {lstat} from "node:fs/promises";
 const [directory,endpoint,appName,appVersion,platform,executable,capsFile]=Bun.argv.slice(2);
-if(!directory||!endpoint||!appName||!appVersion||!platform||!executable)throw new Error("Usage: bun run runtime/stage-artifact.ts <package-dir> <Instances-sidecar-URL> <app> <version> <linux-amd64|linux-arm64> <executable-path> [capabilities.json]");
+if(!directory||!endpoint||!appName||!appVersion||!platform||!executable)throw new Error("Usage: bun run runtime/stage-artifact.ts <package-dir> <Instances-sidecar-URL> <app> <version> <linux-amd64|linux-arm64|darwin-arm64> <executable-path> [capabilities.json]");
 const token=process.env.APTEVA_APP_TOKEN;if(!token)throw new Error("APTEVA_APP_TOKEN must be the Instances installation's control credential");
 const url=new URL(endpoint);if(url.username||url.password||!(url.protocol==="https:"||url.protocol==="http:"&&["127.0.0.1","localhost","[::1]"].includes(url.hostname)))throw new Error("Use a private loopback endpoint or trusted HTTPS endpoint");
 const base=endpoint.replace(/\/$/,"")+"/_apteva/runtime/backends/native";

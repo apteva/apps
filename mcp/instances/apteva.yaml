@@ -2,8 +2,11 @@ schema: apteva-app/v1
 
 name: instances
 display_name: Instances
-version: 0.22.1
+version: 0.23.0
 description: |
+  v0.23.0 supports managed private apps and executor components on registered
+  Apple silicon Macs with launchd, Mach-O verification, process metrics and
+  FFmpeg discovery. Requires a Darwin-capable Server for managed placement.
   v0.22.1 raises shared native package storage to 2 GiB by default.
   Configurable storage and free disk limits, live usage and capacity errors
   help diagnose blocked app upgrades. Existing packages are preserved.
@@ -230,7 +233,7 @@ provides:
     - name: object_storage_destroy
       description: Permanently delete a managed object-storage resource with explicit confirmation.
     - name: instance_register
-      description: Register an existing Linux (Ubuntu/Debian) or macOS machine with optional baseline, Docker (Linux), and language tools setup. Returns one connection command that detects the OS. connect is direct, vpn (Linux), or reverse_tunnel for machines behind a router (public_ssh=true also opens a public SSH port); id alone resumes enrollment.
+      description: Register an existing Linux (Ubuntu/Debian) or macOS machine with optional baseline, Docker (Linux), language tools and app hosting (Linux or Apple silicon). Returns one connection command that detects the OS. connect is direct, vpn (Linux), or reverse_tunnel for machines behind a router (public_ssh=true also opens a public SSH port); id alone resumes enrollment.
     - name: instance_get
       description: Fetch one instance by id (0 for local), including connect_mode, connected, last_seen_at and public_ssh.
     - name: instance_list
@@ -460,7 +463,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: instances/v0.22.1
+    ref: instances/v0.23.0
     entry: mcp/instances
   port: 8080
   health_check: /health

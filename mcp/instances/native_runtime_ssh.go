@@ -56,6 +56,9 @@ func (nativeSSH) Probe(c context.Context, i *Instance, gateway string) (nativePr
 			return nativeProbe{}, e
 		}
 	}
+	if i != nil && i.Platform == "macos" {
+		return macProbe(c, i, gateway)
+	}
 	statePath := "/var/lib/apteva-native"
 	if path, ok := c.Value(nativeProbePathKey{}).(string); ok {
 		statePath = path
@@ -258,6 +261,13 @@ func nativeInactiveProperties() string {
 }
 func nativeUnitInactive() string { return nativeUnitProperties() + nativeInactiveProperties() }
 func (nativeSSH) Prepare(c context.Context, i *Instance, d nativeRecord, dir string) error {
+	if d.Execution.Platform == macPlatform {
+		cmd, err := macCommand(d, "prepare", "", 0)
+		if err != nil {
+			return err
+		}
+		return transferNativeRelease(c, i, d, dir, cmd)
+	}
 	out, e := nativeRun(c, i, nativeOwned(d, true)+`test ! -e "$root/.stopped"
  if test -e "$root/.prepared"; then cd "$root"; sha256sum -c .sha256 >/dev/null; stat -Lc '%d:%i:%s:%y:%z' `+quoteShellArg(d.Artifact.Executable)+` > .exe-stat; printf 'prepared'; exit 0; fi
  `+nativeUnitInactive()+nativeListener(d, false)+`printf 'upload'`)
@@ -267,6 +277,16 @@ func (nativeSSH) Prepare(c context.Context, i *Instance, d nativeRecord, dir str
 	if strings.TrimSpace(out) == "prepared" {
 		return nil
 	}
+	cmd := nativeOwned(d, false) + `test ! -e "$root/.stopped"; test ! -e "$root/.prepared"
+ ` + nativeUnitInactive() + `tar -xf - -C "$root"
+ cd "$root"; sha256sum -c .sha256 >/dev/null
+ chmod 0755 ` + quoteShellArg(d.Artifact.Executable) + `
+ stat -Lc '%d:%i:%s:%y:%z' ` + quoteShellArg(d.Artifact.Executable) + ` > .exe-stat
+ touch .prepared
+ `
+	return transferNativeRelease(c, i, d, dir, cmd)
+}
+func transferNativeRelease(c context.Context, i *Instance, d nativeRecord, dir, cmd string) error {
 	client, e := dialAdministrativeSSH(i, 10*time.Second)
 	if e != nil {
 		return e
@@ -283,13 +303,6 @@ func (nativeSSH) Prepare(c context.Context, i *Instance, d nativeRecord, dir str
 		return e
 	}
 	defer cleanup()
-	cmd := nativeOwned(d, false) + `test ! -e "$root/.stopped"; test ! -e "$root/.prepared"
- ` + nativeUnitInactive() + `tar -xf - -C "$root"
- cd "$root"; sha256sum -c .sha256 >/dev/null
- chmod 0755 ` + quoteShellArg(d.Artifact.Executable) + `
- stat -Lc '%d:%i:%s:%y:%z' ` + quoteShellArg(d.Artifact.Executable) + ` > .exe-stat
- touch .prepared
- `
 	writer := &lockedWriter{max: 4096}
 	session.Stdout = writer
 	session.Stderr = writer
@@ -405,6 +418,9 @@ func nativeRunInput(c context.Context, i *Instance, cmd string, input io.Reader)
 	return nil
 }
 func (nativeSSH) Start(c context.Context, i *Instance, d nativeRecord, env map[string]string) error {
+	if d.Execution.Platform == macPlatform {
+		return macStart(c, i, d, env)
+	}
 	if d.Options.Resources != nil {
 		if err := d.Options.Resources.Validate(); err != nil {
 			return err
@@ -443,6 +459,9 @@ func (s nativeSSH) Inspect(c context.Context, i *Instance, d nativeRecord) (nati
 }
 
 func (nativeSSH) Stop(c context.Context, i *Instance, d nativeRecord) error {
+	if d.Execution.Platform == macPlatform {
+		return macRun(c, i, d, "stop")
+	}
 	_, e := nativeRun(c, i, nativeOwned(d, true)+`
  if test -f "$unitfile"; then
   systemctl daemon-reload
@@ -453,6 +472,9 @@ func (nativeSSH) Stop(c context.Context, i *Instance, d nativeRecord) error {
 	return e
 }
 func (nativeSSH) Delete(c context.Context, i *Instance, d nativeRecord) error {
+	if d.Execution.Platform == macPlatform {
+		return macRun(c, i, d, "delete")
+	}
 	_, e := nativeRun(c, i, nativeOwned(d, false)+`test -f "$root/.stopped"
  `+nativeUnitInactive()+nativeReleasedListeners(d)+`
  if test -f "$unitfile"; then rm -- "$unitfile"; systemctl daemon-reload; fi
@@ -462,6 +484,9 @@ func (nativeSSH) Delete(c context.Context, i *Instance, d nativeRecord) error {
 	return e
 }
 func (nativeSSH) Logs(c context.Context, i *Instance, d nativeRecord, cursor string, limit int) ([]string, string, error) {
+	if d.Execution.Platform == macPlatform {
+		return macLogs(c, i, d, cursor, limit)
+	}
 	if len(cursor) > 512 || strings.ContainsAny(cursor, "\x00\r\n") {
 		return nil, "", errors.New("invalid log cursor")
 	}
