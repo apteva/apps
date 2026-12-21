@@ -242,6 +242,7 @@ const HISTORY_PAGE_SIZE = 20;
 
 const BACKEND_LABEL: Record<string, string> = {
   local: "Local Chrome",
+  remote: "Remote Chrome",
   browserbase: "Browserbase",
   steel: "Steel",
   "browser-engine": "Browser Engine",
@@ -251,6 +252,7 @@ const BACKEND_LABEL: Record<string, string> = {
 
 const backendOptions = [
   { value: "local", label: "Local Chrome" },
+  { value: "remote", label: "Remote Chrome" },
   { value: "browserbase", label: "Browserbase" },
   { value: "steel", label: "Steel" },
   { value: "browser-engine", label: "Browser Engine" },
@@ -823,6 +825,7 @@ function BrowsersList({
             title="Default provider"
           >
             <option value="local">Local Chrome</option>
+            <option value="remote">Remote Chrome</option>
             <option value="browserbase">Browserbase</option>
             <option value="steel">Steel</option>
             <option value="browser-engine">Browser Engine</option>

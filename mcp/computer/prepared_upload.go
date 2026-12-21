@@ -48,7 +48,7 @@ func (s *session) prepareUpload(args map[string]any, dataDir string) (map[string
 	limit := int64(maxUploadBytes)
 	if s.backend == "local" {
 		limit = 5 * 1024 * 1024 * 1024
-	} else if s.backend != "browserbase" {
+	} else if s.backend != "browserbase" && s.backend != "remote" {
 		return nil, errors.New("this browser backend does not support file uploads")
 	}
 	// URL downloads stream to disk; base64 remains subject to the small-file cap.

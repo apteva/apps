@@ -33,3 +33,76 @@ reached only through that session.
 project-scoped install have no project. On startup a project-scoped install
 gives those rows to its project, so upgrade it to 0.21.0 and restart it once
 before changing its scope. A global install never claims rows.
+
+## Remote Chrome
+
+Computer v0.24.0 can keep its tools, settings, history and UI on Server while
+one optional private `browser` component runs headless Chrome on a selected
+machine. Installing or upgrading Computer leaves the worker undeployed.
+Agents can choose `backend="remote"` or use the operator's default. They
+cannot supply a worker address, CDP URL, or private session handle.
+
+### Operator setup
+
+Use a Server with owned component support. Choose an Instances native
+target that can reach the Server's HTTPS gateway. As a platform admin,
+send a request like this one, substituting the Computer install ID in the
+path, the Instances install ID in both references, and the target resource ID.
+
+```http
+POST /api/apps/installs/<computer-install-id>/components/browser
+Idempotency-Key: computer-browser-1
+Content-Type: application/json
+
+{
+  "placement": {
+    "type": "backend",
+    "backend": {"app_install_id": 42, "backend_id": "native"},
+    "target": {"app_install_id": 42, "resource_type": "instances.instance", "resource_id": "123"}
+  },
+  "config": {"max_sessions": "2"},
+  "approved_permissions": ["net.egress"]
+}
+```
+
+Server uses its configured public gateway address. If target inspection
+requires installing browser libraries and fonts, review that change and
+include `"host_setup":{"approved_profiles":["chrome-headless"]}` inside
+`placement` when approving it. For development on the same host, use
+`"placement":{"type":"local"}`. Follow the returned deployment operation and
+check `GET /api/apps/installs/<computer-install-id>/components` for an active
+worker before selecting Remote Chrome. Use a new idempotency key for each
+new deployment. The worker accepts 1–16 concurrent sessions, default 2.
+
+Set `config.chrome_path` to require a specific Chrome executable. Otherwise
+the worker looks for installed Google Chrome, Chromium or Chrome Headless
+Shell. Linux amd64 and arm64 also support a checksum-pinned Chrome for
+Testing headless shell download. Startup probes the browser before activation.
+The sandbox must work. Linux root services require a private mount namespace,
+`/mnt` and permission to drop to UID/GID 65534. The worker binds its own
+data directory inside that namespace. Keep the target and its network access
+appropriate for the sites agents will visit. CDP stays on loopback.
+
+### Session behavior
+
+Use `browser_session` with `{"action":"open","backend":"remote","url":"https://example.com"}`
+and pass the returned session ID to `computer_use`. Saved profiles live on
+that worker and are isolated by project. Close sessions to release profiles.
+Moving to another machine requires planning for profile data. There is no
+pool selection or automatic fallback to local Chrome.
+
+After a parent restart, `{"action":"reconnect","session_id":"br_..."}`
+rejoins an eligible session on the same live worker. Inspect the tab with
+a fresh screenshot. A worker restart loses live tabs. A session with an
+uncertain input or blocked navigation cannot reconnect. A crash during a
+write can leave the profile busy until the worker reaps it after 35 idle
+minutes. Computer never resends the input.
+
+### Packaging the worker
+
+Run `scripts/worker-source.sh <source-commit>` from this directory. It emits
+a Git tree containing the worker, Go module and browser drivers in the
+worker entry directory so Server can build it from a sparse checkout.
+Create a commit with `git commit-tree`, tag it as `computer-browser/v<version>`
+and pin its full commit ID in the parent declaration. The tree from the
+released Computer tag should match the worker commit's root tree.

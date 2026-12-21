@@ -12,6 +12,7 @@ import (
 	"github.com/apteva/apps/mcp/computer/internal/browser/browserengine"
 	"github.com/apteva/apps/mcp/computer/internal/browser/local"
 	"github.com/apteva/apps/mcp/computer/internal/browser/mobile"
+	"github.com/apteva/apps/mcp/computer/internal/browser/remote"
 	"github.com/apteva/apps/mcp/computer/internal/browser/service"
 	"github.com/apteva/apps/mcp/computer/internal/browser/steel"
 )
@@ -21,6 +22,7 @@ import (
 // agent-runtime decisions, made via browser_session.open's context_id /
 // session_id parameters at tool-call time, not at instance boot.
 type Config struct {
+	RemoteCall          remote.Call       `json:"-"`
 	LocalStartupContext context.Context   `json:"-"`
 	Target              api.SessionTarget `json:"target,omitempty"`
 	MobileCall          mobile.Caller     `json:"-"`
@@ -152,6 +154,11 @@ func New(cfg Config) (Computer, error) {
 		return c, nil
 	case "service":
 		return service.New(cfg.URL, display)
+	case "remote":
+		if cfg.RemoteCall == nil {
+			return nil, fmt.Errorf("private browser component client required")
+		}
+		return remote.New(cfg.RemoteCall, display), nil
 	case "local":
 		request := cfg.LocalStartupContext
 		if request == nil {

@@ -92,6 +92,11 @@ func normalizeBrowserSessionArgsWithDiagnostics(args map[string]any) (map[string
 	// or terminate an active cloud session after one minute.
 	if looksLikeSynthesizedSessionTemplate(out) {
 		for _, key := range []string{"environment", "environment_override", "backend", "presentation_mode", "proxy", "proxy_mode", "proxy_profile", "proxy_country", "proxy_sticky", "persist", "auto_create_context", "viewport"} {
+			// A worker is only selected explicitly or by operator policy.
+			// Never silently change a remote request into local execution.
+			if key == "backend" && strings.EqualFold(sessionArgString(out[key]), "remote") {
+				continue
+			}
 			if _, ok := out[key]; ok {
 				delete(out, key)
 				diagnostics.ignore(key)
@@ -281,7 +286,7 @@ func filterBrowserSessionArgumentsForAction(args map[string]any, diagnostics *se
 		}
 		return
 	}
-	if action != "status" && action != "close" && action != "tabs" && action != "switch_tab" && action != "close_tab" && action != "list" {
+	if action != "status" && action != "reconnect" && action != "close" && action != "tabs" && action != "switch_tab" && action != "close_tab" && action != "list" {
 		return
 	}
 	for _, key := range []string{

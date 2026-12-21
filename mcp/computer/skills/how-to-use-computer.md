@@ -41,6 +41,18 @@ emulation. Computer filters mechanically populated defaults and reports them in
 `ignored_arguments` and `argument_warnings`. Unknown arguments are rejected
 instead of being silently honored.
 
+### Remote Chrome
+
+When the user requests the configured remote machine, open with
+`{"action":"open","backend":"remote","url":"https://example.com"}`.
+Use the returned session ID with the usual Computer tools. The operator
+chooses the machine. If its private worker is unavailable, report the error
+and keep the requested placement. Never substitute another browser.
+After Computer restarts, try `browser_session(action="reconnect", session_id=...)`
+for a previously live remote tab. Take a fresh screenshot before continuing.
+If reconnection is refused, check the outcome before attempting further work.
+Never replay a prior input to restore the page.
+
 ### Session lifetime is not an action timeout
 
 For cloud browsers, omit `timeout` unless the user explicitly requests a

@@ -60,6 +60,8 @@ import (
 // (OpenOptions.Proxy in particular) compose with these to produce
 // the final launch flags — see relaunchIfProxyChanged.
 type Options struct {
+	// WorkerChrome pins a validated executable on a private browser worker.
+	WorkerChrome string
 	// ProxyURL, if set, makes proxy=true a meaningful agent action.
 	// Schemes: http://, https://, socks5://. Inline credentials
 	// (http://user:pass@host:port) are extracted and applied via
@@ -347,6 +349,18 @@ func (c *Computer) launchOnce(request context.Context, useProxy bool, contextID 
 		chromedp.Flag("disable-blink-features", "AutomationControlled"),
 		chromedp.Flag("enable-automation", false),
 	)
+	if c.opts.WorkerChrome != "" {
+		opts = append(opts, chromedp.ExecPath(c.opts.WorkerChrome))
+		// Chrome must not inherit the sidecar's gateway token or configuration.
+		var clear []string
+		for _, entry := range os.Environ() {
+			key, _, _ := strings.Cut(entry, "=")
+			if strings.HasPrefix(key, "APTEVA_") {
+				clear = append(clear, key+"=")
+			}
+		}
+		opts = append(opts, chromedp.Env(clear...))
+	}
 	if headless {
 		// "new" is Chrome 109+'s rendering-equal headless mode —
 		// shares the same pipeline as headed Chrome, so most JS
