@@ -2,8 +2,12 @@ schema: apteva-app/v1
 
 name: computer
 display_name: Computer
-version: 0.24.0
+version: 0.24.1
 description: |
+  v0.24.1 lets the operator pin the local Chrome executable with chrome_path.
+  The setting takes precedence over CHROME_BIN and automatic discovery.
+  An invalid override stops startup without switching browsers.
+
   v0.24.0 adds backend=remote through the optional private browser
   component. Deploy one worker per installation on an approved target.
   It runs headless Chrome with project-isolated persistent profiles.
@@ -148,6 +152,18 @@ tags: [browser, observability, ui]
 
 scopes: [project, global]
 min_apteva_version: "0.10.0"
+
+config_schema:
+  - name: chrome_path
+    label: Local browser executable
+    type: text
+    default: ""
+    description: >-
+      Absolute path to the browser executable on the Computer host.
+      For Google Chrome on macOS use /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+      without quotes. On Linux use /usr/bin/google-chrome if installed there.
+      Leave blank to use CHROME_BIN or automatic discovery. Applies to local sessions and
+      browser tests. Remote Chrome has its own setting.
 
 requires:
   permissions:
@@ -695,7 +711,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: computer/v0.24.0
+    ref: computer/v0.24.1
     entry: mcp/computer
   port: 8080
   health_check: /health

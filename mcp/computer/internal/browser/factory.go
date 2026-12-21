@@ -23,6 +23,7 @@ import (
 // session_id parameters at tool-call time, not at instance boot.
 type Config struct {
 	RemoteCall          remote.Call       `json:"-"`
+	LocalChromePath     string            `json:"-"`
 	LocalStartupContext context.Context   `json:"-"`
 	Target              api.SessionTarget `json:"target,omitempty"`
 	MobileCall          mobile.Caller     `json:"-"`
@@ -164,7 +165,7 @@ func New(cfg Config) (Computer, error) {
 		if request == nil {
 			request = context.Background()
 		}
-		return local.NewWithOptionsContext(request, display, local.Options{ProxyURL: cfg.ProxyURL})
+		return local.NewWithOptionsContext(request, display, local.Options{ChromePath: cfg.LocalChromePath, ProxyURL: cfg.ProxyURL})
 	default:
 		return nil, fmt.Errorf("unknown computer type: %s", cfg.Type)
 	}

@@ -121,7 +121,7 @@ func (w *Worker) OnMount(app *sdk.AppCtx) error {
 	return nil
 }
 func (w *Worker) launch(ctx context.Context, d api.DisplaySize) (*local.Computer, error) {
-	return local.NewWithOptionsContext(ctx, d, local.Options{WorkerChrome: w.chrome})
+	return local.NewWithOptionsContext(ctx, d, local.Options{ChromePath: w.chrome})
 }
 func (w *Worker) OnUnmount(*sdk.AppCtx) error {
 	if w.cancel != nil {

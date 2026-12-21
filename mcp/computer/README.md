@@ -3,6 +3,28 @@
 Browser and phone sessions for Apteva agents. See `apteva.yaml` for the tools
 and `skills/how-to-use-computer.md` for agent guidance.
 
+## Choose the local browser executable
+
+In the Computer installation settings, set **Local browser executable**
+(`chrome_path`) to the full executable path on the machine running Computer.
+For Google Chrome, common paths are
+
+- macOS — `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`
+- Linux — `/usr/bin/google-chrome`
+- Windows — `C:\Program Files\Google\Chrome\Application\chrome.exe`
+
+Enter the path without quotes or launch arguments. Use a trusted executable
+installed on that host. Computer launches that exact path. It does not check
+the vendor of the file. An invalid setting fails the local open, even when
+another browser is installed.
+
+With the field blank, Computer honors `CHROME_BIN` if set. With both unset,
+automatic discovery can pick Chromium first. The choice applies to new local
+sessions, their profile and proxy relaunches, and isolated browser tests.
+Agents cannot override the executable. Saved contexts keep their existing
+profile directories. The private Remote Chrome worker has its own independent
+`chrome_path` setting.
+
 ## Global installs
 
 Computer can be installed per project or globally (`scopes: [project, global]`).

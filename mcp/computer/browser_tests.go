@@ -62,8 +62,9 @@ func (a *App) browserTestTools() []sdk.Tool {
 		}}
 	}
 	return []sdk.Tool{
-		wrap("browser_test_capabilities", "Read the versioned local browser testing contract.", func(context.Context, *sdk.AppCtx, map[string]any) (any, error) {
-			return map[string]any{"protocol": testbrowser.Protocol, "backend": "local", "available": a.browserTestsReady() && testbrowser.Available(), "fresh_context": true, "runtime_network_boundary": true,
+		wrap("browser_test_capabilities", "Read the versioned local browser testing contract.", func(_ context.Context, app *sdk.AppCtx, _ map[string]any) (any, error) {
+			path, err := localChromeExecutable(app)
+			return map[string]any{"protocol": testbrowser.Protocol, "backend": "local", "available": a.browserTestsReady() && err == nil && (path != "" || testbrowser.Available()), "fresh_context": true, "runtime_network_boundary": true,
 				"network_schemes": []string{"http"}, "recording": false, "screenshots": true, "concurrency": 1,
 				"actions": []string{"navigate", "reload", "observe", "click", "fill", "select", "check", "upload"}}, nil
 		}),
@@ -106,6 +107,10 @@ func (a *App) browserTestSession(ctx context.Context, app *sdk.AppCtx, args map[
 			return nil, errors.New("test TTL must be 10–300 seconds")
 		}
 		if err = in.Options.Policy.Validate(); err != nil {
+			return nil, err
+		}
+		in.Options.ChromePath, err = localChromeExecutable(app)
+		if err != nil {
 			return nil, err
 		}
 		root := testProfileRoot()

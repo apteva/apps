@@ -69,7 +69,11 @@ func New(request context.Context, opts Options) (*Browser, error) {
 		chromedp.Flag("no-first-run", true),
 		chromedp.Flag("lang", opts.Locale),
 	)
-	if path := os.Getenv("CHROME_BIN"); path != "" {
+	path := opts.ChromePath
+	if path == "" {
+		path = strings.TrimSpace(os.Getenv("CHROME_BIN"))
+	}
+	if path != "" {
 		flags = append(flags, chromedp.ExecPath(path))
 	}
 	if os.Getenv("APTEVA_CHROME_NO_SANDBOX") == "1" {
