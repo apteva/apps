@@ -1780,6 +1780,12 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		cfg.MobileCall = mobileCaller(ctx)
 		cfg.MobileQueue = newDeviceQueue(ctx)
 	}
+	if backend == "local" {
+		cfg.LocalChromePath, err = localChromeExecutable(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if usingProductionBackendFactory() {
 		if err := validateBackendConfigured(cfg); err != nil {
 			return nil, err
@@ -5510,20 +5516,42 @@ func validateBackendConfigured(cfg backends.Config) error {
 			return fmt.Errorf("backend_not_configured: service backend_url is required")
 		}
 	case "local":
-		if err := validateLocalChromeConfigured(); err != nil {
-			return err
+		if cfg.LocalChromePath == "" {
+			return validateLocalChromeDiscovery()
 		}
 	}
 	return nil
 }
 
-func validateLocalChromeConfigured() error {
-	if chromeBin := strings.TrimSpace(os.Getenv("CHROME_BIN")); chromeBin != "" {
-		if _, err := os.Stat(chromeBin); err != nil {
-			return fmt.Errorf("backend_not_configured: local Chrome binary %q is not available: %w", chromeBin, err)
-		}
-		return nil
+// Resolve only trusted installation settings. A session, saved context or
+// test request must never be able to choose a program on the Computer host.
+func localChromeExecutable(app *sdk.AppCtx) (string, error) {
+	var path string
+	if app != nil {
+		path = strings.TrimSpace(app.Config().Get("chrome_path"))
 	}
+	source := "chrome_path"
+	if path == "" {
+		source = "CHROME_BIN"
+		path = strings.TrimSpace(os.Getenv(source))
+		if path == "" {
+			return "", nil // Preserve chromedp's normal platform-specific discovery.
+		}
+	} else if !filepath.IsAbs(path) {
+		return "", errors.New("backend_not_configured: chrome_path must be an absolute path to the local browser executable")
+	}
+	resolved, err := exec.LookPath(path)
+	if err != nil {
+		return "", fmt.Errorf("backend_not_configured: %s %q is not an available executable: %w", source, path, err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("backend_not_configured: %s %q must be a regular executable file", source, path)
+	}
+	return filepath.Abs(resolved)
+}
+
+func validateLocalChromeDiscovery() error {
 	candidates := []string{"google-chrome", "chromium-browser", "chromium", "chrome"}
 	switch runtime.GOOS {
 	case "darwin":
@@ -5546,7 +5574,7 @@ func validateLocalChromeConfigured() error {
 			return nil
 		}
 	}
-	return fmt.Errorf("backend_not_configured: local Chrome is not installed or not in PATH; use browserbase or configure CHROME_BIN")
+	return fmt.Errorf("backend_not_configured: local Chrome is not installed or not in PATH; configure chrome_path or CHROME_BIN")
 }
 
 func providerAttachError(backend, providerSessionID string, err error) error {

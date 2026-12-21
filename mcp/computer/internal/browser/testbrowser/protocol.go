@@ -19,12 +19,13 @@ type Policy struct {
 	Targets   map[string]string `json:"targets"`
 }
 type Options struct {
-	Policy   Policy `json:"policy"`
-	Width    int    `json:"width"`
-	Height   int    `json:"height"`
-	Locale   string `json:"locale"`
-	Timezone string `json:"timezone"`
-	Profile  string `json:"-"`
+	Policy     Policy `json:"policy"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	Locale     string `json:"locale"`
+	Timezone   string `json:"timezone"`
+	Profile    string `json:"-"`
+	ChromePath string `json:"-"`
 }
 type Locator struct {
 	TestID string `json:"test_id,omitempty"`

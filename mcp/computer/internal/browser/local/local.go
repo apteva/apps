@@ -60,8 +60,9 @@ import (
 // (OpenOptions.Proxy in particular) compose with these to produce
 // the final launch flags — see relaunchIfProxyChanged.
 type Options struct {
-	// WorkerChrome pins a validated executable on a private browser worker.
-	WorkerChrome string
+	// ChromePath is an operator-selected executable, fixed across startup
+	// retries and profile or proxy relaunches. Empty uses chromedp discovery.
+	ChromePath string
 	// ProxyURL, if set, makes proxy=true a meaningful agent action.
 	// Schemes: http://, https://, socks5://. Inline credentials
 	// (http://user:pass@host:port) are extracted and applied via
@@ -318,11 +319,11 @@ func (c *Computer) launchOnce(request context.Context, useProxy bool, contextID 
 	if useProxy && c.opts.ProxyURL != "" {
 		proxyTag = "on"
 	}
-	fmt.Fprintf(os.Stderr, "[BROWSER] start: goos=%s goarch=%s headless=%v display=%dx%d DISPLAY=%q APTEVA_HEADLESS_BROWSER=%q CHROME_BIN=%q PATH_has_chrome=unknown proxy=%s\n",
+	fmt.Fprintf(os.Stderr, "[BROWSER] start: goos=%s goarch=%s headless=%v display=%dx%d DISPLAY=%q APTEVA_HEADLESS_BROWSER=%q chrome_path=%q proxy=%s\n",
 		runtime.GOOS, runtime.GOARCH, headless,
 		display.Width, display.Height,
 		os.Getenv("DISPLAY"), os.Getenv("APTEVA_HEADLESS_BROWSER"),
-		os.Getenv("CHROME_BIN"), proxyTag,
+		c.opts.ChromePath, proxyTag,
 	)
 
 	// In headed mode the OS window has a real chrome bar (tabs, address
@@ -349,8 +350,8 @@ func (c *Computer) launchOnce(request context.Context, useProxy bool, contextID 
 		chromedp.Flag("disable-blink-features", "AutomationControlled"),
 		chromedp.Flag("enable-automation", false),
 	)
-	if c.opts.WorkerChrome != "" {
-		opts = append(opts, chromedp.ExecPath(c.opts.WorkerChrome))
+	if c.opts.ChromePath != "" {
+		opts = append(opts, chromedp.ExecPath(c.opts.ChromePath))
 		// Chrome must not inherit the sidecar's gateway token or configuration.
 		var clear []string
 		for _, entry := range os.Environ() {

@@ -39,7 +39,13 @@ func TestBrowserTestStepSelectEmptyValue(t *testing.T) {
 </body>`)
 	}))
 	defer server.Close()
-	appCtx := tk.NewAppCtx(t, "apteva.yaml").WithProject("selection")
+	// Exercise the operator override on the isolated Tests path as well.
+	cfg := map[string]string{}
+	if path := os.Getenv("CHROME_BIN"); filepath.IsAbs(path) {
+		cfg["chrome_path"] = path
+		t.Setenv("CHROME_BIN", filepath.Join(t.TempDir(), "missing"))
+	}
+	appCtx := tk.NewAppCtx(t, "apteva.yaml", tk.WithConfig(cfg)).WithProject("selection")
 	t.Setenv("DB_PATH", filepath.Join(t.TempDir(), "computer.db"))
 	app := &App{}
 	if err := app.recoverBrowserTests(appCtx); err != nil {
