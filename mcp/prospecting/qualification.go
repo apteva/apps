@@ -149,10 +149,16 @@ func executeWebSearch(ctx *sdk.AppCtx, query string, limit int, engine, fallback
 }
 
 func executeWebSearchContext(c context.Context, ctx *sdk.AppCtx, query string, limit int, engine, fallbackEngine string) (webSearchOutput, string, bool, error) {
+	return searchWithBudget(c, ctx, query, limit, engine, fallbackEngine, nil)
+}
+func searchWithBudget(c context.Context, ctx *sdk.AppCtx, query string, limit int, engine, fallbackEngine string, job *prospectingJob) (webSearchOutput, string, bool, error) {
 	engine = strings.ToLower(defaultString(engine, "google"))
 	fallbackEngine = strings.ToLower(defaultString(fallbackEngine, "duckduckgo"))
 	call := func(selected string) (webSearchOutput, error) {
 		var out webSearchOutput
+		if err := reserveSource(ctx, job); err != nil {
+			return out, err
+		}
 		deadline, cancel := context.WithTimeout(c, 45*time.Second)
 		defer cancel()
 		err := sdk.CallAppResultContext(deadline, ctx.PlatformAPI(), "web", "web_search", map[string]any{
@@ -195,10 +201,11 @@ func searchShouldFallback(err error) bool {
 }
 
 func qualifyCandidate(ctx *sdk.AppCtx, id int64, maxPages int) (map[string]any, error) {
-	return qualifyCandidateContext(context.Background(), ctx, id, maxPages)
+	return qualifyCandidateContext(context.Background(), ctx, id, maxPages, reviewOptions{}, nil)
 }
 
-func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPages int) (map[string]any, error) {
+func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPages int, opts reviewOptions, job *prospectingJob) (map[string]any, error) {
+	commercial := opts.QualificationMode == "commercial"
 	if ctx == nil || ctx.AppDB() == nil {
 		return nil, errors.New("prospecting context unavailable")
 	}
@@ -213,7 +220,7 @@ func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPa
 	if candidate == nil {
 		return nil, sql.ErrNoRows
 	}
-	if candidate.Status == "accepted" || candidate.Status == "rejected" || candidate.Status == "deferred" {
+	if candidate.Status == "accepted" || candidate.Status == "rejected" || (candidate.Status == "deferred" && (job == nil || len(job.Options.CandidateIDs) == 0)) {
 		return nil, fmt.Errorf("%s candidates cannot be automatically requalified", candidate.Status)
 	}
 	profile, err := getProfile(ctx.AppDB(), pid, candidate.ProfileID)
@@ -224,6 +231,10 @@ func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPa
 	startURL := qualificationStartURL(candidate)
 	if startURL == "" {
 		return nil, errors.New("candidate needs a website or source_url for qualification")
+	}
+	crawlDomain := candidate.CompanyDomain
+	if crawlDomain == "" {
+		_, crawlDomain = normalizeWebsite(startURL)
 	}
 	pages := make([]webExtractPage, 0, maxPages*2)
 	errorsByURL := map[string]string{}
@@ -241,7 +252,7 @@ func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPa
 	// Public source is cheap and preserves contacts in footers/legal notices.
 	// Render only when the bounded source crawl did not find a suitable mailbox.
 	for _, sourceOnly := range []bool{true, false} {
-		if qualificationContactComplete(pages, candidate.CompanyDomain, profile) {
+		if qualificationContactComplete(pages, crawlDomain, profile) {
 			break
 		}
 		queue := []string{startURL}
@@ -262,11 +273,20 @@ func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPa
 			attempts[key]++
 			calls++
 			args := map[string]any{"url": pageURL, "formats": []string{"links", "structured_data", "metadata", "text"}, "max_chars": 50000, "readability": false, "store": true, "snapshot": false, "source_only": sourceOnly}
+			if commercial {
+				args["cache"] = "bypass"
+			}
 			if !sourceOnly {
 				args["keep_session"] = true
 				if browserID != "" {
 					args["session_id"] = browserID
 				}
+			}
+			if err := reserveSource(ctx, job); err != nil {
+				if errors.Is(err, errBudget) && len(pages) > 0 {
+					break
+				}
+				return nil, err
 			}
 			var out webExtractOutput
 			deadline, cancel := context.WithTimeout(c, 45*time.Second)
@@ -301,6 +321,14 @@ func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPa
 			if page.URL == "" {
 				page.URL = pageURL
 			}
+			if commercial {
+				_, host := normalizeWebsite(defaultString(page.FinalURL, page.URL))
+				if host == "" || (host != crawlDomain && (candidate.Source != "web_search" || len(pages) > 0)) {
+					errorsByURL[pageURL] = "off-domain redirect"
+					continue
+				}
+				crawlDomain = host
+			}
 			seen[qualificationURLKey(defaultString(page.FinalURL, page.URL))] = true
 			delete(errorsByURL, pageURL)
 			pages = append(pages, page)
@@ -314,11 +342,14 @@ func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPa
 			if sourceOnly {
 				kind = "web_source"
 			}
-			_ = addEvidence(ctx.AppDB(), pid, Evidence{CandidateID: id, SourceKind: kind, Title: page.Title, URL: defaultString(page.FinalURL, page.URL), Excerpt: qualificationExcerpt(page), ArtifactID: artifactID, RetrievedAt: nowUTC()})
-			if qualificationContactComplete(pages, candidate.CompanyDomain, profile) {
+			if err := addEvidence(ctx.AppDB(), pid, Evidence{CandidateID: id, SourceKind: kind, Title: page.Title, URL: defaultString(page.FinalURL, page.URL), Excerpt: qualificationExcerpt(page), ArtifactID: artifactID, RetrievedAt: nowUTC()}); err != nil {
+				return nil, err
+			}
+			complete := qualificationContactComplete(pages, crawlDomain, profile)
+			if complete && !commercial {
 				break
 			}
-			links := selectQualificationLinks(page, candidate.CompanyDomain, maxPages*2, true)
+			links := rankedQualificationLinks(page, crawlDomain, maxPages*2, !complete, commercial)
 			if successes == 1 {
 				links = append(links, rootURL(defaultString(page.FinalURL, startURL)))
 			}
@@ -351,6 +382,24 @@ func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPa
 		}
 	}
 	preserveOperatorFields(candidate, &original)
+	candidate.Commercial = nil
+	if commercial {
+		candidate.Commercial = prepareReview(c, ctx, candidate, pages, opts.DossierField)
+		blocked, err := isExcluded(ctx.AppDB(), pid, candidateInput{CompanyName: candidate.CompanyName, CompanyDomain: candidate.CompanyDomain, Email: candidate.Email, Phone: candidate.Phone})
+		if err != nil {
+			return nil, err
+		}
+		if blocked {
+			candidate.Commercial.Reviewable = false
+			candidate.Commercial.Excluded = true
+		}
+		if job != nil {
+			candidate.Commercial.RunID = job.ID
+		}
+		if c.Err() != nil {
+			return nil, c.Err()
+		}
+	}
 	updated, err := saveCandidateQualification(ctx.AppDB(), pid, candidate)
 	if err != nil {
 		return nil, err
@@ -367,7 +416,7 @@ func qualifyCandidateContext(c context.Context, ctx *sdk.AppCtx, id int64, maxPa
 	}, nil
 }
 
-func qualifyBatch(ctx *sdk.AppCtx, profileID int64, status string, limit, maxPages int, requalify bool) (map[string]any, error) {
+func qualifyBatch(ctx *sdk.AppCtx, profileID int64, status string, limit, maxPages int, requalify bool, opts reviewOptions) (map[string]any, error) {
 	if ctx == nil || ctx.AppDB() == nil {
 		return nil, errors.New("prospecting context unavailable")
 	}
@@ -386,7 +435,7 @@ func qualifyBatch(ctx *sdk.AppCtx, profileID int64, status string, limit, maxPag
 	candidates := make([]Candidate, 0, limit)
 	skippedEnriched := 0
 	for _, candidate := range allCandidates {
-		if !requalify && candidate.EnrichedAt != "" {
+		if !requalify && candidate.EnrichedAt != "" && (opts.QualificationMode != "commercial" || candidate.Commercial != nil) {
 			skippedEnriched++
 			continue
 		}
@@ -398,7 +447,7 @@ func qualifyBatch(ctx *sdk.AppCtx, profileID int64, status string, limit, maxPag
 	results := make([]map[string]any, 0, len(candidates))
 	qualified, rejected, failed := 0, 0, 0
 	for _, candidate := range candidates {
-		out, qualifyErr := qualifyCandidate(ctx, candidate.ID, maxPages)
+		out, qualifyErr := qualifyCandidateContext(context.Background(), ctx, candidate.ID, maxPages, opts, nil)
 		row := map[string]any{"id": candidate.ID, "company_name": candidate.CompanyName}
 		if qualifyErr != nil {
 			row["error"] = qualifyErr.Error()
@@ -427,6 +476,9 @@ func qualificationExcerpt(page webExtractPage) string {
 }
 
 func selectQualificationLinks(page webExtractPage, domain string, limit int, needEmail bool) []string {
+	return rankedQualificationLinks(page, domain, limit, needEmail, false)
+}
+func rankedQualificationLinks(page webExtractPage, domain string, limit int, needEmail, commercial bool) []string {
 	if limit <= 0 {
 		return nil
 	}
@@ -453,6 +505,10 @@ func selectQualificationLinks(page webExtractPage, domain string, limit int, nee
 		haystack := qualificationLinkText(link.Text + " " + website)
 		rank := 0
 		switch {
+		case commercial && containsAny(haystack, []string{"quote", "estimate", "booking", "devis", "reservation", "appointment", "request", "intake", "rendez-vous", "events", "groups", "order"}):
+			rank = 110
+		case commercial && containsAny(haystack, []string{"services", "faq", "policies", "policy", "requirements", "process", "conditions", "prestation", "how-it-works", "tarifs"}):
+			rank = 99
 		case containsAny(haystack, []string{"contact", "contact us", "get in touch", "location"}):
 			rank = 100
 		case containsAny(haystack, []string{"mentions legales", "mentions-legales", "legal", "politique", "impressum"}):

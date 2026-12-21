@@ -16,6 +16,12 @@ import (
 )
 
 type runOptions struct {
+	SearchScope  string  `json:"search_scope,omitempty"`
+	CandidateIDs []int64 `json:"candidate_ids,omitempty"`
+	reviewOptions
+	Queries           []string       `json:"queries,omitempty"`
+	MaxCandidates     int            `json:"max_candidates,omitempty"`
+	MaxSourceAttempts int            `json:"max_source_attempts,omitempty"`
 	ProfileID         int64          `json:"profile_id"`
 	Source            string         `json:"source"`
 	Query             string         `json:"query"`
@@ -39,29 +45,35 @@ type runOptions struct {
 }
 
 type runState struct {
-	Phase          string         `json:"phase"`
-	PageToken      string         `json:"page_token,omitempty"`
-	NextPageToken  string         `json:"next_page_token,omitempty"`
-	Page           []placeDetails `json:"page,omitempty"`
-	Index          int            `json:"index"`
-	SearchPages    int            `json:"search_pages"`
-	PlacesRequests int            `json:"places_requests"`
+	QueryIndex          int               `json:"query_index,omitempty"`
+	WebResults          []webSearchResult `json:"web_results,omitempty"`
+	Failures            []string          `json:"provider_failures,omitempty"`
+	ConsecutiveFailures int               `json:"consecutive_failures,omitempty"`
+	RetryAt             int64             `json:"retry_at,omitempty"`
+	Phase               string            `json:"phase"`
+	PageToken           string            `json:"page_token,omitempty"`
+	NextPageToken       string            `json:"next_page_token,omitempty"`
+	Page                []placeDetails    `json:"page,omitempty"`
+	Index               int               `json:"index"`
+	SearchPages         int               `json:"search_pages"`
+	PlacesRequests      int               `json:"places_requests"`
 }
 
 type prospectingJob struct {
-	ID         int64          `json:"id"`
-	ProjectID  string         `json:"project_id,omitempty"`
-	ProfileID  int64          `json:"profile_id"`
-	Status     string         `json:"status"`
-	Options    runOptions     `json:"options"`
-	State      runState       `json:"progress"`
-	Error      string         `json:"error,omitempty"`
-	CreatedAt  string         `json:"created_at"`
-	UpdatedAt  string         `json:"updated_at"`
-	Counts     map[string]int `json:"counts"`
-	Items      []runItem      `json:"items"`
-	leaseToken string
-	leaseUntil int64
+	SourceAttempts int            `json:"source_attempts,omitempty"`
+	ID             int64          `json:"id"`
+	ProjectID      string         `json:"project_id,omitempty"`
+	ProfileID      int64          `json:"profile_id"`
+	Status         string         `json:"status"`
+	Options        runOptions     `json:"options"`
+	State          runState       `json:"progress"`
+	Error          string         `json:"error,omitempty"`
+	CreatedAt      string         `json:"created_at"`
+	UpdatedAt      string         `json:"updated_at"`
+	Counts         map[string]int `json:"counts"`
+	Items          []runItem      `json:"items"`
+	leaseToken     string
+	leaseUntil     int64
 }
 
 type runItem struct {
@@ -96,6 +108,18 @@ func (a *App) toolRun(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if ctx.CurrentProject() == "" {
 		return nil, errors.New("project_id is required")
 	}
+	queries, err := approvedQueries(args)
+	if err != nil {
+		return nil, err
+	}
+	opts, err := reviewArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := stockIDs(args)
+	if err != nil {
+		return nil, err
+	}
 	key := stringArg(args, "idempotency_key")
 	if len(key) > 128 {
 		return nil, errors.New("idempotency_key must be at most 128 characters")
@@ -108,18 +132,29 @@ func (a *App) toolRun(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 			if e != nil {
 				return nil, e
 			}
-			raw, _ := json.Marshal(j.Options)
-			var saved map[string]any
-			_ = json.Unmarshal(raw, &saved)
+			// Overlay only supplied run fields. This also compares optional
+			// fields absent from saved JSON without treating transport metadata
+			// such as compact or _project_id as a change of search intent.
+			patch := map[string]any{}
 			for field, value := range args {
-				if stored, ok := saved[field]; ok {
-					if field == "query" && stringArg(args, field) == "" {
-						continue
-					}
-					if mustJSON(value) != mustJSON(stored) {
-						return nil, errors.New("idempotency_key was already used with different run options")
-					}
+				if field == "query" && stringArg(args, field) == "" {
+					continue
 				}
+				if field == "queries" {
+					value = queries
+				}
+				if field == "list_ids" && mustJSON(value) == "[]" && len(j.Options.ListIDs) == 0 {
+					continue
+				}
+				patch[field] = value
+			}
+			original := mustJSON(j.Options)
+			var requested runOptions
+			if err := json.Unmarshal([]byte(original), &requested); err != nil {
+				return nil, err
+			}
+			if err := json.Unmarshal([]byte(mustJSON(patch)), &requested); err != nil || mustJSON(requested) != original {
+				return nil, errors.New("idempotency_key was already used with different run options")
 			}
 			return map[string]any{"run": j, "idempotent": true}, nil
 		}
@@ -137,13 +172,41 @@ func (a *App) toolRun(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, errors.New("active target profile required")
 	}
 	o := runOptions{ProfileID: p.ID, Source: defaultString(stringArg(args, "source"), "web"), Query: stringArg(args, "query"), Limit: intArg(args, "limit", 20), Qualify: boolArg(args, "qualify", true), CRMMode: defaultString(stringArg(args, "crm_mode"), "review"), MaxPages: intArg(args, "max_pages", 2), MaxPlacesRequests: intArg(args, "max_places_requests", 3), IncludedType: stringArg(args, "included_type"), Engine: defaultString(stringArg(args, "engine"), "google"), FallbackEngine: defaultString(stringArg(args, "fallback_engine"), "duckduckgo")}
+	o.reviewOptions = opts
+	if opts.QualificationMode == "commercial" && (!o.Qualify || o.CRMMode != "review") {
+		return nil, errors.New("commercial qualification requires qualify=true and crm_mode=review")
+	}
+	o.CandidateIDs = ids
+	o.SearchScope = stringArg(args, "search_scope")
+	if len(o.SearchScope) > 128 {
+		return nil, errors.New("search_scope must be at most 128 bytes")
+	}
+	if len(ids) > 0 && (len(ids) > o.Limit || o.QualificationMode != "commercial" || len(queries) > 0 || o.Query != "" || o.Source != "web") {
+		return nil, errors.New("candidate_ids requires commercial review within limit, without a search query or external source")
+	}
+	o.Queries = queries
+	if len(queries) > 0 {
+		o.Query = queries[0]
+	}
+	if _, ok := args["max_candidates"]; ok {
+		o.MaxCandidates = int(int64Arg(args, "max_candidates"))
+		if o.MaxCandidates < o.Limit || o.MaxCandidates > 100 {
+			return nil, errors.New("max_candidates must be between limit and 100")
+		}
+	}
+	if _, ok := args["max_source_attempts"]; ok {
+		o.MaxSourceAttempts = int(int64Arg(args, "max_source_attempts"))
+		if o.MaxSourceAttempts < 1 || o.MaxSourceAttempts > 2000 {
+			return nil, errors.New("max_source_attempts must be 1–2000")
+		}
+	}
 	o.Concurrency = intArg(args, "concurrency", 3)
 	o.TargetLeads = intArg(args, "target_leads", 0)
 	o.NewOnly = boolArg(args, "new_only", false)
 	if o.Concurrency < 1 || o.Concurrency > 4 {
 		return nil, errors.New("concurrency must be 1–4")
 	}
-	if o.TargetLeads < 0 || o.TargetLeads > o.Limit || (o.TargetLeads > 0 && !o.Qualify) {
+	if o.TargetLeads < 0 || o.TargetLeads > max(o.Limit, o.MaxCandidates) || o.TargetLeads > 20 || (o.TargetLeads > 0 && !o.Qualify) {
 		return nil, errors.New("target_leads requires qualification and must be between 1 and limit")
 	}
 	if o.Limit < 1 || o.Limit > 20 {
@@ -185,7 +248,9 @@ func (a *App) toolRun(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	}
 	switch o.Source {
 	case "web":
-		if o.Query == "" {
+		if len(ids) > 0 {
+			o.Query = "Saved leads"
+		} else if o.Query == "" {
 			o.Query = buildSearchQuery(p)
 		}
 	case "google_places":
@@ -226,13 +291,16 @@ func (a *App) toolRun(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, err
 	}
 	j, err := getProspectingJob(ctx, id)
+	if err == nil && mustJSON(o) != mustJSON(j.Options) {
+		return nil, errors.New("idempotency_key was already used with different run options")
+	}
 	return map[string]any{"run": j}, err
 }
 
 func getProspectingJob(ctx *sdk.AppCtx, id int64) (*prospectingJob, error) {
 	j := &prospectingJob{Counts: map[string]int{}, Items: []runItem{}}
 	var o, s string
-	err := ctx.AppDB().QueryRow(`SELECT id,project_id,profile_id,status,options_json,state_json,error,created_at,updated_at,lease_token,lease_until FROM prospecting_jobs WHERE project_id=? AND id=?`, ctx.CurrentProject(), id).Scan(&j.ID, &j.ProjectID, &j.ProfileID, &j.Status, &o, &s, &j.Error, &j.CreatedAt, &j.UpdatedAt, &j.leaseToken, &j.leaseUntil)
+	err := ctx.AppDB().QueryRow(`SELECT id,project_id,profile_id,status,options_json,state_json,error,created_at,updated_at,lease_token,lease_until,source_attempts FROM prospecting_jobs WHERE project_id=? AND id=?`, ctx.CurrentProject(), id).Scan(&j.ID, &j.ProjectID, &j.ProfileID, &j.Status, &o, &s, &j.Error, &j.CreatedAt, &j.UpdatedAt, &j.leaseToken, &j.leaseUntil, &j.SourceAttempts)
 	if err != nil {
 		return nil, err
 	}
@@ -275,11 +343,21 @@ func getProspectingJob(ctx *sdk.AppCtx, id int64) (*prospectingJob, error) {
 		return nil, err
 	}
 	j.Counts["complete_leads"] = complete
+	if j.Options.QualificationMode == "commercial" {
+		var count int
+		if err := ctx.AppDB().QueryRow(`SELECT COUNT(DISTINCT lower(c.email)) FROM prospecting_job_items i JOIN candidates c ON c.id=i.candidate_id WHERE i.run_id=? AND c.project_id=? AND i.status='qualified' AND (c.status='ready' OR (? AND c.status='deferred')) AND json_extract(c.commercial_json,'$.reviewable')=1 AND json_extract(c.commercial_json,'$.run_id')=?`, id, ctx.CurrentProject(), len(j.Options.CandidateIDs) > 0, id).Scan(&count); err != nil {
+			return nil, err
+		}
+		j.Counts["reviewable"] = count
+	}
 	return j, nil
 }
 
 func (a *App) toolRunGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	j, e := getProspectingJob(ctx, int64Arg(args, "id"))
+	if e == nil && boolArg(args, "compact", false) {
+		return compactJob(ctx, j, args)
+	}
 	return map[string]any{"run": j}, e
 }
 func (a *App) toolRunList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -319,7 +397,7 @@ func (a *App) toolRunResume(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if j.leaseUntil > time.Now().Unix() {
 		return nil, errors.New("run is currently processing; wait for its current step")
 	}
-	if j.Status == "completed" {
+	if j.Status == "completed" || (j.Status == "completed_with_errors" && j.Counts["failed"] == 0) {
 		return map[string]any{"run": j, "idempotent": true}, nil
 	}
 	tx, err := ctx.AppDB().Begin()
@@ -371,6 +449,7 @@ func pipelineWorker(c context.Context, ctx *sdk.AppCtx) error {
 		return err
 	}
 	j.leaseToken = token
+	j.State.RetryAt = 0
 	step, cancel := context.WithTimeout(c, 180*time.Second)
 	err = advanceProspectingJob(step, ctx, j)
 	cancel()
@@ -384,7 +463,7 @@ func pipelineWorker(c context.Context, ctx *sdk.AppCtx) error {
 		status = "failed"
 		j.Error = err.Error()
 	}
-	_, saveErr := ctx.AppDB().Exec(`UPDATE prospecting_jobs SET status=?,state_json=?,error=?,lease_token='',lease_until=0,updated_at=? WHERE id=? AND lease_token=?`, status, mustJSON(j.State), j.Error, nowUTC(), j.ID, token)
+	_, saveErr := ctx.AppDB().Exec(`UPDATE prospecting_jobs SET status=?,state_json=?,error=?,lease_token='',lease_until=?,updated_at=? WHERE id=? AND lease_token=?`, status, mustJSON(j.State), j.Error, j.State.RetryAt, nowUTC(), j.ID, token)
 	if saveErr != nil {
 		return saveErr
 	}
@@ -415,7 +494,14 @@ func recordRunItem(ctx *sdk.AppCtx, j *prospectingJob, key string, c *Candidate,
 	if reason != "" {
 		status = "excluded"
 	}
-	_, err := ctx.AppDB().Exec(`INSERT INTO prospecting_job_items(run_id,source_key,candidate_id,was_created,status,reason) VALUES (?,?,?,?,?,?) ON CONFLICT(run_id,source_key) DO NOTHING`, j.ID, key, id, created, status, reason)
+	res, err := ctx.AppDB().Exec(`INSERT INTO prospecting_job_items(run_id,source_key,candidate_id,was_created,status,reason) VALUES (?,?,?,?,?,?) ON CONFLICT(run_id,source_key) DO NOTHING`, j.ID, key, id, created, status, reason)
+	if err == nil {
+		n, e := res.RowsAffected()
+		if e != nil {
+			return e
+		}
+		j.Counts["discovered"] += int(n)
+	}
 	return err
 }
 
@@ -427,21 +513,36 @@ func advanceProspectingJob(c context.Context, ctx *sdk.AppCtx, j *prospectingJob
 	if p == nil || p.Status != "active" {
 		return errors.New("target profile is no longer active")
 	}
+	if j.Options.MaxSourceAttempts > 0 && j.SourceAttempts >= j.Options.MaxSourceAttempts && j.State.Phase == "discover" && len(j.State.WebResults) == 0 && len(j.State.Page) == 0 {
+		j.State.Phase = "qualify"
+	}
 	if j.State.Phase == "discover" {
+		if len(j.Options.CandidateIDs) > 0 {
+			return loadStock(ctx, j)
+		}
+		claimed, e := claimQuery(ctx, j)
+		if e != nil {
+			return e
+		}
+		if !claimed {
+			j.State.Failures = append(j.State.Failures, fmt.Sprintf("query %d: duplicate search skipped", j.State.QueryIndex+1))
+			j.State.Phase = "qualify"
+			return nil
+		}
 		if j.Options.Source == "web" {
 			return discoverWebJob(c, ctx, j, p)
 		}
 		return discoverPlacesJob(c, ctx, j, p)
 	}
-	if j.Options.TargetLeads > 0 && j.Counts["complete_leads"] >= j.Options.TargetLeads {
+	if j.Options.TargetLeads > 0 && j.progressCount() >= j.Options.TargetLeads {
 		_, err := ctx.AppDB().Exec(`UPDATE prospecting_job_items SET status='skipped',reason='complete lead target reached' WHERE run_id=? AND status='pending'`, j.ID)
 		j.Status = "completed"
 		return err
 	}
 	batch := []runItem{}
 	batchSize := clamp(j.Options.Concurrency, 1, 4)
-	if j.Options.TargetLeads > 0 && j.Options.TargetLeads-j.Counts["complete_leads"] < batchSize {
-		batchSize = j.Options.TargetLeads - j.Counts["complete_leads"]
+	if j.Options.TargetLeads > 0 && j.Options.TargetLeads-j.progressCount() < batchSize {
+		batchSize = j.Options.TargetLeads - j.progressCount()
 	}
 	for _, item := range j.Items {
 		if item.Status != "pending" {
@@ -468,7 +569,14 @@ func advanceProspectingJob(c context.Context, ctx *sdk.AppCtx, j *prospectingJob
 		}
 		return nil
 	}
+	if j.moreQueries() {
+		j.rotate()
+		return nil
+	}
 	j.Status = "completed"
+	if len(j.State.Failures) > 0 {
+		j.Status = "completed_with_errors"
+	}
 	for _, i := range j.Items {
 		if i.Status == "failed" {
 			j.Status = "completed_with_errors"
@@ -483,11 +591,14 @@ func discoverPlacesJob(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, p 
 		if j.State.PlacesRequests >= j.Options.MaxPlacesRequests {
 			return errors.New("run Google Places request limit reached")
 		}
+		if err := reserveSource(ctx, j); err != nil {
+			return err
+		}
 		j.State.PlacesRequests++
 		if err := checkpointJob(ctx, j); err != nil {
 			return err
 		}
-		input := map[string]any{"textQuery": j.Options.Query, "pageSize": 20, "regionCode": "US", "fields": placesSearchFields, "includePureServiceAreaBusinesses": true}
+		input := map[string]any{"textQuery": j.query(), "pageSize": 20, "regionCode": "US", "fields": placesSearchFields, "includePureServiceAreaBusinesses": true}
 		if j.Options.IncludedType != "" {
 			input["includedType"] = j.Options.IncludedType
 			input["strictTypeFiltering"] = true
@@ -506,8 +617,9 @@ func discoverPlacesJob(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, p 
 			NextPageToken string         `json:"nextPageToken"`
 		}
 		if err := callPlaces(c, ctx, j.Options.ConnectionID, "search_text", input, &out); err != nil {
-			return err
+			return discoveryFailure(j, err)
 		}
+		j.State.ConsecutiveFailures = 0
 		j.State.Page = out.Places
 		j.State.Index = 0
 		j.State.NextPageToken = out.NextPageToken
@@ -516,7 +628,7 @@ func discoverPlacesJob(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, p 
 			return err
 		}
 	}
-	for j.State.Index < len(j.State.Page) && j.Counts["discovered"] < j.Options.Limit {
+	for j.State.Index < len(j.State.Page) && j.Counts["discovered"] < j.candidateLimit() && j.State.Index < j.Options.Limit {
 		if c.Err() != nil {
 			return c.Err()
 		}
@@ -544,16 +656,11 @@ func discoverPlacesJob(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, p 
 			return err
 		}
 		j.State.Index++
-		fresh, err := getProspectingJob(ctx, j.ID)
-		if err != nil {
-			return err
-		}
-		j.Counts = fresh.Counts
 		if err = checkpointJob(ctx, j); err != nil {
 			return err
 		}
 	}
-	if j.Counts["discovered"] >= j.Options.Limit || j.State.NextPageToken == "" || j.State.SearchPages >= 3 || j.State.PlacesRequests >= j.Options.MaxPlacesRequests {
+	if j.Counts["discovered"] >= j.candidateLimit() || j.State.NextPageToken == "" || j.State.SearchPages >= 3 || len(j.Options.Queries) > 0 || j.State.NextPageToken == j.State.PageToken || j.State.PlacesRequests >= j.Options.MaxPlacesRequests {
 		j.State.Phase = "qualify"
 		j.State.Page = nil
 		j.State.Index = 0
@@ -568,12 +675,23 @@ func discoverPlacesJob(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, p 
 }
 
 func discoverWebJob(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, p *TargetProfile) error {
-	out, _, _, err := executeWebSearchContext(c, ctx, j.Options.Query, j.Options.Limit, j.Options.Engine, j.Options.FallbackEngine)
-	if err != nil {
-		return err
+	var err error
+	if len(j.State.WebResults) == 0 {
+		out, _, _, e := searchWithBudget(c, ctx, j.query(), min(j.Options.Limit, j.candidateLimit()-j.Counts["discovered"]), j.Options.Engine, j.Options.FallbackEngine, j)
+		if e != nil {
+			return discoveryFailure(j, e)
+		}
+		j.State.SearchPages++
+		j.State.ConsecutiveFailures = 0
+		j.State.WebResults = out.Results[:min(len(out.Results), j.Options.Limit)]
+		if len(j.State.WebResults) > 0 {
+			if e := checkpointJob(ctx, j); e != nil {
+				return e
+			}
+		}
 	}
-	for index, r := range out.Results {
-		if index >= j.Options.Limit {
+	for _, r := range j.State.WebResults {
+		if j.Counts["discovered"] >= j.candidateLimit() {
 			break
 		}
 		if c.Err() != nil {
@@ -591,6 +709,16 @@ func discoverWebJob(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, p *Ta
 		}
 		var candidate *Candidate
 		created := false
+		if j.Options.NewOnly && eligible && !blocked {
+			var represented int
+			if err := ctx.AppDB().QueryRow(`SELECT COUNT(*) FROM candidates WHERE project_id=? AND profile_id<>? AND company_domain=?`, ctx.CurrentProject(), p.ID, domain).Scan(&represented); err != nil {
+				return err
+			}
+			if represented > 0 {
+				blocked = true
+				reason = "already represented in another target profile"
+			}
+		}
 		if !eligible || blocked {
 			reason = defaultString(reason, "matches an exclusion")
 		} else {
@@ -618,6 +746,7 @@ func discoverWebJob(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, p *Ta
 			return err
 		}
 	}
+	j.State.WebResults = nil
 	j.State.Phase = "qualify"
 	return nil
 }
@@ -641,7 +770,7 @@ func qualifyRunItem(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, i run
 	if candidate.Status == "accepted" && candidate.CRMContactID != nil {
 		return finishRunItem(ctx, j, i, "transferred", "already in CRM")
 	}
-	if candidate.Status == "rejected" || candidate.Status == "deferred" {
+	if candidate.Status == "rejected" || (candidate.Status == "deferred" && len(j.Options.CandidateIDs) == 0) {
 		return finishRunItem(ctx, j, i, "excluded", "prospect is "+candidate.Status)
 	}
 	excluded, err := isExcluded(ctx.AppDB(), ctx.CurrentProject(), candidateInput{CompanyName: candidate.CompanyName, CompanyDomain: candidate.CompanyDomain, Email: candidate.Email, Phone: candidate.Phone})
@@ -651,14 +780,17 @@ func qualifyRunItem(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, i run
 	if excluded {
 		return finishRunItem(ctx, j, i, "excluded", "matches an exclusion")
 	}
-	if i.Stage == "qualify" && j.Options.Qualify && candidate.EnrichedAt == "" {
+	if i.Stage == "qualify" && j.Options.Qualify && (candidate.EnrichedAt == "" || j.Options.QualificationMode == "commercial") {
 		if candidate.Website == "" {
 			return finishRunItem(ctx, j, i, "retained", "no website available for qualification")
 		}
-		_, err = qualifyCandidateContext(c, ctx, candidate.ID, j.Options.MaxPages)
+		_, err = qualifyCandidateContext(c, ctx, candidate.ID, j.Options.MaxPages, j.Options.reviewOptions, j)
 		if err != nil {
 			if c.Err() != nil {
 				return c.Err()
+			}
+			if errors.Is(err, errBudget) {
+				return finishRunItem(ctx, j, i, "skipped", err.Error())
 			}
 			return finishRunItem(ctx, j, i, "failed", err.Error())
 		}
@@ -667,7 +799,10 @@ func qualifyRunItem(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, i run
 			return err
 		}
 	}
-	if candidate.Status == "rejected" || candidate.Status == "deferred" {
+	if candidate == nil {
+		return finishRunItem(ctx, j, i, "excluded", "prospect removed")
+	}
+	if candidate.Status == "rejected" || (candidate.Status == "deferred" && len(j.Options.CandidateIDs) == 0) {
 		return finishRunItem(ctx, j, i, "excluded", defaultString(candidate.DecisionReason, "prospect is "+candidate.Status))
 	}
 	if !j.Options.Qualify {
@@ -679,8 +814,27 @@ func qualifyRunItem(c context.Context, ctx *sdk.AppCtx, j *prospectingJob, i run
 	if err = finishRunItem(ctx, j, i, "pending", ""); err != nil {
 		return err
 	}
+	if j.Options.QualificationMode == "commercial" && (candidate.Commercial == nil || !candidate.Commercial.Reviewable) {
+		reason := "no validated published email"
+		if r := candidate.Commercial; r != nil {
+			if r.Excluded {
+				return finishRunItem(ctx, j, i, "excluded", "matches an exclusion")
+			}
+			if r.Email.Error != "" {
+				reason = r.Email.Error
+			} else if r.CRM.Reason != "" {
+				reason = r.CRM.Reason
+			} else if r.Email.passes() && r.Email.PublishedAt != "" && r.NeedsEvidence {
+				reason = "needs more first-party evidence"
+			}
+		}
+		return finishRunItem(ctx, j, i, "retained", reason)
+	}
 	if j.Options.CRMMode == "review" {
 		return finishRunItem(ctx, j, i, "qualified", "saved for review")
+	}
+	if candidate.Commercial != nil {
+		return finishRunItem(ctx, j, i, "retained", "commercial review requires explicit AI evaluation")
 	}
 	if candidate.Status != "ready" || candidate.Eligibility != "eligible" {
 		return finishRunItem(ctx, j, i, "retained", "qualification requires review or is ineligible")

@@ -326,7 +326,7 @@ const candidateSelect = `SELECT id,project_id,profile_id,run_id,canonical_key,co
     person_first_name,person_last_name,person_display_name,job_title,email,phone,summary,
     location,employee_estimate,location_count,eligibility,eligibility_reasons_json,automation_signals_json,
     fit_score,confidence_score,score_reasons_json,status,source,source_url,decision_reason,crm_contact_id,
-    COALESCE(researched_at,''),COALESCE(accepted_at,''),COALESCE(rejected_at,''),COALESCE(deferred_at,''),COALESCE(enriched_at,''),created_at,updated_at,edit_revision,operator_fields_json FROM candidates`
+    COALESCE(researched_at,''),COALESCE(accepted_at,''),COALESCE(rejected_at,''),COALESCE(deferred_at,''),COALESCE(enriched_at,''),created_at,updated_at,edit_revision,operator_fields_json,commercial_json FROM candidates`
 
 func getCandidate(db rowQuerier, pid string, id int64) (*Candidate, error) {
 	c, err := scanCandidateRow(db.QueryRow(candidateSelect+` WHERE project_id=? AND id=?`, pid, id))
@@ -339,13 +339,16 @@ func getCandidate(db rowQuerier, pid string, id int64) (*Candidate, error) {
 func scanCandidateRow(row scanner) (*Candidate, error) {
 	var c Candidate
 	var runID, crmID, employeeEstimate sql.NullInt64
-	var reasons, eligibilityReasons, automationSignals, operatorFields string
+	var reasons, eligibilityReasons, automationSignals, operatorFields, commercial string
 	err := row.Scan(&c.ID, &c.ProjectID, &c.ProfileID, &runID, &c.CanonicalKey, &c.CompanyName, &c.CompanyDomain, &c.Website,
 		&c.PersonFirstName, &c.PersonLastName, &c.PersonDisplayName, &c.JobTitle, &c.Email, &c.Phone, &c.Summary,
 		&c.Location, &employeeEstimate, &c.LocationCount, &c.Eligibility, &eligibilityReasons, &automationSignals,
 		&c.FitScore, &c.ConfidenceScore, &reasons, &c.Status, &c.Source, &c.SourceURL, &c.DecisionReason, &crmID,
-		&c.ResearchedAt, &c.AcceptedAt, &c.RejectedAt, &c.DeferredAt, &c.EnrichedAt, &c.CreatedAt, &c.UpdatedAt, &c.EditRevision, &operatorFields)
+		&c.ResearchedAt, &c.AcceptedAt, &c.RejectedAt, &c.DeferredAt, &c.EnrichedAt, &c.CreatedAt, &c.UpdatedAt, &c.EditRevision, &operatorFields, &commercial)
 	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(commercial), &c.Commercial); err != nil {
 		return nil, err
 	}
 	c.OperatorFields = decodeStrings(operatorFields)
@@ -509,7 +512,7 @@ func updateCandidateTx(db *sql.Tx, pid string, id int64, args map[string]any) (*
 		return nil, err
 	}
 	fit, confidence, reasons := scoreCandidate(p, c, evidenceCount)
-	_, err = db.Exec(`UPDATE candidates SET company_name=?,company_domain=?,website=?,person_first_name=?,person_last_name=?,person_display_name=?,job_title=?,email=?,phone=?,summary=?,source_url=?,fit_score=?,confidence_score=?,score_reasons_json=?,updated_at=?,edit_revision=edit_revision+1,operator_fields_json=? WHERE project_id=? AND id=?`,
+	_, err = db.Exec(`UPDATE candidates SET company_name=?,company_domain=?,website=?,person_first_name=?,person_last_name=?,person_display_name=?,job_title=?,email=?,phone=?,summary=?,source_url=?,fit_score=?,confidence_score=?,score_reasons_json=?,updated_at=?,edit_revision=edit_revision+1,operator_fields_json=?,commercial_json='null' WHERE project_id=? AND id=?`,
 		c.CompanyName, c.CompanyDomain, c.Website, c.PersonFirstName, c.PersonLastName, c.PersonDisplayName, c.JobTitle, c.Email, c.Phone,
 		truncate(c.Summary, 5000), c.SourceURL, fit, confidence, mustJSON(reasons), nowUTC(), mustJSON(c.OperatorFields), pid, id)
 	if err != nil {
@@ -542,13 +545,13 @@ func saveCandidateQualification(db *sql.DB, pid string, candidate *Candidate) (*
 	result, err := db.Exec(`UPDATE candidates SET
         company_name=?,company_domain=?,website=?,person_first_name=?,person_last_name=?,person_display_name=?,job_title=?,email=?,phone=?,summary=?,
         location=?,employee_estimate=?,location_count=?,eligibility=?,eligibility_reasons_json=?,automation_signals_json=?,
-        fit_score=?,confidence_score=?,score_reasons_json=?,status=?,decision_reason=?,rejected_at=?,enriched_at=?,updated_at=?,edit_revision=edit_revision+1
-        WHERE project_id=? AND id=? AND edit_revision=? AND status NOT IN ('accepted','rejected','deferred')`,
+        fit_score=?,confidence_score=?,score_reasons_json=?,status=?,decision_reason=?,rejected_at=?,enriched_at=?,updated_at=?,commercial_json=?,edit_revision=edit_revision+1
+        WHERE project_id=? AND id=? AND edit_revision=? AND status NOT IN ('accepted','rejected') AND (status!='deferred' OR ?)`,
 		candidate.CompanyName, candidate.CompanyDomain, candidate.Website, candidate.PersonFirstName, candidate.PersonLastName,
 		candidate.PersonDisplayName, candidate.JobTitle, normalizeEmail(candidate.Email), normalizePhone(candidate.Phone), truncate(candidate.Summary, 5000),
 		candidate.Location, nullableInt(candidate.EmployeeEstimate), candidate.LocationCount, defaultString(candidate.Eligibility, "review"),
 		mustJSON(candidate.EligibilityReasons), mustJSON(candidate.AutomationSignals), fit, confidence, mustJSON(reasons), status,
-		truncate(decisionReason, 1000), nullableText(rejectedAt), now, now, pid, candidate.ID, candidate.EditRevision)
+		truncate(decisionReason, 1000), nullableText(rejectedAt), now, now, mustJSON(candidate.Commercial), pid, candidate.ID, candidate.EditRevision, candidate.Status == "deferred" && candidate.Commercial != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -573,7 +576,7 @@ func setCandidateResearch(db *sql.DB, pid string, candidate *Candidate, summary 
 	candidate.Summary = truncate(summary, 5000)
 	fit, confidence, reasons := scoreCandidate(p, candidate, evidenceCount)
 	now := nowUTC()
-	_, err = db.Exec(`UPDATE candidates SET summary=?,fit_score=?,confidence_score=?,score_reasons_json=?,status='ready',researched_at=?,updated_at=? WHERE project_id=? AND id=?`,
+	_, err = db.Exec(`UPDATE candidates SET summary=?,fit_score=?,confidence_score=?,score_reasons_json=?,status=CASE WHEN status='researching' THEN 'ready' ELSE status END,researched_at=?,updated_at=? WHERE project_id=? AND id=?`,
 		candidate.Summary, fit, confidence, mustJSON(reasons), now, now, pid, candidate.ID)
 	if err != nil {
 		return nil, err
@@ -590,13 +593,13 @@ func setCandidateDecision(db *sql.DB, pid string, id int64, status, reason strin
 	if status == "rejected" {
 		column = "rejected_at"
 	}
-	result, err := db.Exec(`UPDATE candidates SET status=?,decision_reason=?,`+column+`=?,updated_at=?,edit_revision=edit_revision+1 WHERE project_id=? AND id=? AND status!='accepted'`,
-		status, truncate(reason, 1000), now, now, pid, id)
+	result, err := db.Exec(`UPDATE candidates SET status=?,decision_reason=?,`+column+`=?,updated_at=?,edit_revision=edit_revision+1 WHERE project_id=? AND id=? AND status!='accepted' AND (status!='rejected' OR ?='rejected')`,
+		status, truncate(reason, 1000), now, now, pid, id, status)
 	if err != nil {
 		return nil, err
 	}
 	if n, _ := result.RowsAffected(); n == 0 {
-		return nil, errors.New("candidate not found or already accepted")
+		return nil, errors.New("candidate not found or decision is final")
 	}
 	return getCandidate(db, pid, id)
 }
@@ -608,7 +611,7 @@ func addEvidence(db *sql.DB, pid string, evidence Evidence) error {
 	_, err := db.Exec(`INSERT INTO candidate_evidence
         (project_id,candidate_id,source_kind,title,url,excerpt,artifact_id,retrieved_at)
         VALUES (?,?,?,?,?,?,?,?)
-        ON CONFLICT(project_id,candidate_id,url) DO UPDATE SET title=excluded.title,excerpt=excluded.excerpt,artifact_id=COALESCE(excluded.artifact_id,candidate_evidence.artifact_id),retrieved_at=excluded.retrieved_at`,
+        ON CONFLICT(project_id,candidate_id,url) DO UPDATE SET source_kind=excluded.source_kind,title=excluded.title,excerpt=excluded.excerpt,artifact_id=COALESCE(excluded.artifact_id,candidate_evidence.artifact_id),retrieved_at=excluded.retrieved_at`,
 		pid, evidence.CandidateID, defaultString(evidence.SourceKind, "web"), evidence.Title, evidence.URL, truncate(evidence.Excerpt, 3000), nullableInt64(evidence.ArtifactID), evidence.RetrievedAt)
 	return err
 }
@@ -755,14 +758,14 @@ func getHandoff(db *sql.DB, pid string, candidateID int64) (*Handoff, error) {
 }
 
 func saveHandoff(db *sql.DB, pid string, candidateID, crmContactID int64, kind, value string, wasCreated bool, warning string) (*Handoff, error) {
-	return saveHandoffMode(db, pid, candidateID, crmContactID, kind, value, wasCreated, warning, true)
+	return saveHandoffMode(db, pid, candidateID, crmContactID, kind, value, wasCreated, warning, true, nil)
 }
 
 func saveOutreachHandoff(db *sql.DB, pid string, candidateID, crmContactID int64, kind, value string, wasCreated bool, warning string) (*Handoff, error) {
-	return saveHandoffMode(db, pid, candidateID, crmContactID, kind, value, wasCreated, warning, false)
+	return saveHandoffMode(db, pid, candidateID, crmContactID, kind, value, wasCreated, warning, false, nil)
 }
 
-func saveHandoffMode(db *sql.DB, pid string, candidateID, crmContactID int64, kind, value string, wasCreated bool, warning string, markAccepted bool) (*Handoff, error) {
+func saveHandoffMode(db *sql.DB, pid string, candidateID, crmContactID int64, kind, value string, wasCreated bool, warning string, markAccepted bool, revision *int64) (*Handoff, error) {
 	now := nowUTC()
 	created := 0
 	if wasCreated {
@@ -778,14 +781,25 @@ func saveHandoffMode(db *sql.DB, pid string, candidateID, crmContactID int64, ki
 	if err != nil {
 		return nil, err
 	}
+	var linked int64
+	if err := tx.QueryRow(`SELECT crm_contact_id FROM crm_handoffs WHERE project_id=? AND candidate_id=?`, pid, candidateID).Scan(&linked); err != nil {
+		return nil, err
+	}
+	if linked != crmContactID {
+		return nil, errors.New("candidate is linked to a different CRM contact")
+	}
+	var result sql.Result
 	if markAccepted {
-		_, err = tx.Exec(`UPDATE candidates SET status='accepted',crm_contact_id=?,accepted_at=COALESCE(accepted_at,?),updated_at=? WHERE project_id=? AND id=?`,
-			crmContactID, now, now, pid, candidateID)
+		result, err = tx.Exec(`UPDATE candidates SET status='accepted',crm_contact_id=?,accepted_at=COALESCE(accepted_at,?),updated_at=?
+  WHERE project_id=? AND id=? AND status!='rejected' AND (? IS NULL OR edit_revision=?)`, crmContactID, now, now, pid, candidateID, revision, revision)
 	} else {
-		_, err = tx.Exec(`UPDATE candidates SET crm_contact_id=?,updated_at=? WHERE project_id=? AND id=?`, crmContactID, now, pid, candidateID)
+		result, err = tx.Exec(`UPDATE candidates SET crm_contact_id=?,updated_at=? WHERE project_id=? AND id=? AND status!='rejected'`, crmContactID, now, pid, candidateID)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return nil, errors.New("candidate changed during CRM handoff; check CRM before retrying")
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

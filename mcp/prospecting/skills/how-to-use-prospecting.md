@@ -6,7 +6,27 @@ it can also perform explicitly confirmed one-to-one email, SMS, and WhatsApp
 outreach through CRM's Messaging binding. It does not make telephone calls or
 run campaigns.
 
-## Workflow
+## Commercial review
+
+Use commercial review for campaign research. Call `prospecting_run` with
+`qualification_mode="commercial"`, `crm_mode="review"`, `dossier_field` and
+the assignment’s approved queries and remaining budgets. Poll
+`prospecting_run_get` with `compact=true`. Inspect fresh first-party evidence,
+local mail routing and CRM context. Retrieve full evidence only for gaps.
+Score and personalize each dossier yourself. Batch reviewed writes with
+`prospecting_candidates_accept` using `items` of `{id,run_id,ai_score,dossier}`,
+`minimum_score`, `dossier_field`, `list_ids` and phone policy. Count only verified
+memberships. Batch unsuitable candidates with `prospecting_candidates_defer`
+using `items` of `{id,reason}`. Preserve the campaign rubric, ledger, limits
+and daily targets. Commercial review never permits automatic CRM acceptance.
+Include date, campaign_key, brand_key, offer_key, market, country_code,
+language, industry, location, observation, evidence (reviewed URLs),
+evidence_confidence (medium or high), solution, expected_outcome, hook,
+discovery_question, assumptions, and score_breakdown. The five integers
+for evidence, impact, feasibility, service fit and reachability have maxima
+of 25, 25, 20, 20 and 10. Their sum must equal ai_score.
+
+## Standalone workflow
 
 1. Call `prospecting_capabilities` to learn whether Google Places, optional Web discovery and
    optional CRM handoff are connected.
@@ -72,7 +92,7 @@ run campaigns.
 Prospecting remains the working lead catalog. After a CRM handoff, use CRM tools
 for changes to the accepted contact record.
 
-## Bounded automated prospecting
+## Standard discovery outside commercial review
 
 When the user asks to discover and qualify a batch, use `prospecting_run` rather
 than chaining individual tools for every company. The agent only needs

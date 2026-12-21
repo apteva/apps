@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 interface NativePanelProps {
   appName: string;
@@ -23,6 +23,15 @@ interface Profile {
 }
 
 interface Candidate {
+  commercial?: {
+    pages: Array<{url: string; topics?: string[]; excerpts: string[]}>;
+    email_check: { syntax_ok: boolean; routable: boolean; disposable: boolean; published_at?: string; error?: string };
+    crm: { checked: boolean; contact_id?: number; reason?: string };
+    reviewable: boolean;
+    needs_evidence?: boolean;
+    dossier_field?: string;
+    checked_at: string;
+  };
   id: number;
   profile_id: number;
   run_id?: number;
@@ -101,6 +110,7 @@ interface Capabilities {
   web: boolean;
   crm: boolean;
   google_places?: boolean;
+  email_checker?: boolean;
 }
 
 interface CRMSender {
@@ -212,7 +222,10 @@ export default function ProspectingPanel({ projectId }: NativePanelProps) {
     return response.json();
   }, [projectId]);
 
+  const listRequest = useRef(0);
+  const detailRequest = useRef(0);
   const load = useCallback(async () => {
+    const request = ++listRequest.current;
     try {
       const params = new URLSearchParams({ status: statusFilter, limit: "200" });
       if (profileFilter) params.set("profile_id", String(profileFilter));
@@ -225,6 +238,7 @@ export default function ProspectingPanel({ projectId }: NativePanelProps) {
         api("/runs?limit=30"),
         api("/exclusions?limit=200"),
       ]);
+      if (request !== listRequest.current) return;
       setCapabilities(capabilityData);
       setOverview(overviewData);
       setProfiles(profileData.profiles || []);
@@ -248,20 +262,21 @@ export default function ProspectingPanel({ projectId }: NativePanelProps) {
   );
 
   const loadCandidateDetail = useCallback(async (id: number) => {
+    const request = ++detailRequest.current;
+    setSelectedEvidence([]);
+    setHandoff(null);
     setOutreach(null);
     if (!id) {
-      setSelectedEvidence([]);
-      setHandoff(null);
-      setOutreach(null);
       return;
     }
     try {
       const data = await api(`/candidates/${id}`);
+      if (request !== detailRequest.current) return;
       setSelectedEvidence(data.evidence || []);
       setHandoff(data.handoff || null);
       if (data.handoff) {
         const outreachData = await api(`/candidates/${id}/outreach`).catch((error) => ({ linked: true, error: (error as Error).message }));
-        setOutreach(outreachData);
+        if (request === detailRequest.current) setOutreach(outreachData);
       } else {
         setOutreach({ linked: false });
       }
@@ -430,8 +445,9 @@ interface PipelineRun {
   id: number;
   status: string;
   error?: string;
-  options: { query: string; source: string; crm_mode: string };
-  progress: { phase: string; places_requests: number };
+  options: { query: string; source: string; crm_mode: string; qualification_mode?: string; target_leads?: number; queries?: string[] };
+  progress: { phase: string; places_requests: number; query_index?: number; provider_failures?: string[]; retry_at?: number };
+  source_attempts?: number;
   counts: Record<string, number>;
   items: Array<{ source_key: string; candidate_id?: number; crm_contact_id?: number; status: string; reason?: string }>;
 }
@@ -447,6 +463,8 @@ function DiscoverView({ profiles, capabilities, busy, api, onDone, onError, setB
   const [area, setArea] = useState("");
   const [limit, setLimit] = useState(20);
   const [qualify, setQualify] = useState(capabilities.web);
+  const [commercial, setCommercial] = useState(false);
+  const [target, setTarget] = useState(0);
   const [crmMode, setCRMMode] = useState("review");
   const [minFit, setMinFit] = useState(70);
   const [minConfidence, setMinConfidence] = useState(60);
@@ -461,19 +479,23 @@ function DiscoverView({ profiles, capabilities, busy, api, onDone, onError, setB
     : profile ? queryPreview(profile) : "";
   const available = source === "google_places" ? capabilities.google_places : capabilities.web;
   const current = jobs.find(j => j.id === selectedJob);
+  const jobsRequest = useRef(0);
   const refreshJobs = useCallback(async () => {
+    const request = ++jobsRequest.current;
     const data = await api("/pipeline/runs?limit=20");
+    if (request !== jobsRequest.current) return;
     setJobs(data.runs || []);
-    setSelectedJob(id => id || data.runs?.[0]?.id || 0);
+    setSelectedJob(id => data.runs?.some((job: PipelineRun) => job.id === id) ? id : data.runs?.[0]?.id || 0);
   }, [api]);
   useEffect(() => {
     let active = true;
     const refresh = () => refreshJobs().catch(e => { if (active) onError(e.message); });
-    refresh(); const timer = setInterval(refresh, 4000);
+    refresh();
+    const timer = setInterval(() => { if (typeof document === "undefined" || !document.hidden) refresh(); }, 4000);
     return () => { active = false; clearInterval(timer); };
   }, [refreshJobs, onError]);
   useEffect(() => { if (!profiles.some(p => p.id === profileId)) setProfileId(profiles[0]?.id || 0); }, [profiles, profileId]);
-  useEffect(() => { setRequestKey(""); }, [profileId, source, customQuery, area, limit, qualify, crmMode, minFit, minConfidence, lists, bounds]);
+  useEffect(() => { setRequestKey(""); }, [profileId, source, customQuery, area, limit, qualify, crmMode, minFit, minConfidence, lists, bounds, commercial, target]);
   const run = async () => {
     if (!profileId) return;
     setBusy(true); onError("");
@@ -484,8 +506,14 @@ function DiscoverView({ profiles, capabilities, busy, api, onDone, onError, setB
         if (!Object.values(bounds).every(Boolean)) throw new Error("Fill all four geographic boundary coordinates.");
         locationRestriction = { rectangle: { low: { latitude: Number(bounds.south), longitude: Number(bounds.west) }, high: { latitude: Number(bounds.north), longitude: Number(bounds.east) } } };
       }
+      const queries = customQuery.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error("Choose a prospect budget between 1 and 20.");
+      if (queries.length > 10) throw new Error("Enter up to 10 approved queries.");
+      if (commercial && (!Number.isInteger(target) || target < 0 || target > limit)) throw new Error("The review target must fit within the prospect budget.");
       const data = await api("/pipeline/runs", { method: "POST", body: JSON.stringify({
-        profile_id: profileId, source, query: customQuery.trim() || generated, limit,
+        profile_id: profileId, source, limit,
+        ...(queries.length > 1 ? { queries } : { query: customQuery.trim() || generated }),
+        ...(commercial ? { qualification_mode: "commercial", max_pages: 3, target_leads: target || undefined } : {}),
         qualify: qualify && capabilities.web, crm_mode: crmMode,
         min_fit_score: minFit, min_confidence_score: minConfidence, list_ids: split(lists),
         location_restriction: locationRestriction, idempotency_key: key,
@@ -506,13 +534,21 @@ function DiscoverView({ profiles, capabilities, busy, api, onDone, onError, setB
       {profiles.length === 0 ? <Empty text="Create an active target profile in Settings first." /> : <>
         <Field label="Target profile"><select value={profileId} onChange={e => setProfileId(Number(e.target.value))} className={controlClass}>{profiles.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></Field>
         {source === "google_places" && <Field label="City or area" hint="For example Dallas, Texas, United States"><input value={area} onChange={e => setArea(e.target.value)} placeholder={profile?.locations.join(", ")} className={controlClass} /></Field>}
-        <Field label="Search query" hint="Leave blank to use the planned query."><textarea value={customQuery} onChange={e => setCustomQuery(e.target.value)} placeholder={generated} rows={2} className={controlClass} /></Field>
+        <Field label="Search query" hint="One approved query per line. Leave blank for the planned query."><textarea value={customQuery} onChange={e => setCustomQuery(e.target.value)} placeholder={generated} rows={2} className={controlClass} /></Field>
         <p className="text-xs text-text-muted">Planned query: {customQuery.trim() || generated}</p>
         {source === "google_places" && <details><summary className="text-xs cursor-pointer">Restrict to geographic boundaries (optional)</summary><div className="grid grid-cols-2 gap-2 mt-3">{(["south", "west", "north", "east"] as const).map(k => <Field key={k} label={`${k[0].toUpperCase() + k.slice(1)} ${k === "south" || k === "north" ? "latitude" : "longitude"}`}><input type="number" step="any" value={bounds[k]} onChange={e => setBounds({ ...bounds, [k]: e.target.value })} className={controlClass} /></Field>)}</div></details>}
         <Field label="Maximum prospects"><input type="number" min={1} max={20} value={limit} onChange={e => setLimit(Number(e.target.value))} className={controlClass} /></Field>
-        <label className="text-sm flex items-center gap-2"><input type="checkbox" checked={qualify && capabilities.web} disabled={!capabilities.web || crmMode === "auto"} onChange={e => setQualify(e.target.checked)} />Qualify using first-party websites</label>
+        <label className="text-sm flex items-center gap-2"><input type="checkbox" checked={qualify && capabilities.web} disabled={!capabilities.web || commercial || crmMode === "auto"} onChange={e => setQualify(e.target.checked)} />Qualify using first-party websites</label>
         {!capabilities.web && <p className="text-xs text-text-muted">Connect Web to qualify prospects. Places discovery can still add businesses for review.</p>}
-        <Field label="CRM handoff"><select value={crmMode} onChange={e => { setCRMMode(e.target.value); if (e.target.value === "auto") setQualify(true); }} className={controlClass}><option value="review">Save for review</option><option value="auto" disabled={!capabilities.crm || !capabilities.web}>Automatically add matching prospects to CRM</option></select></Field>
+        {qualify && capabilities.web && crmMode === "review" && <div className="space-y-2 border border-border rounded-lg p-3">
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={commercial} onChange={e => setCommercial(e.target.checked)} />Prepare commercial review</label>
+          <p className="text-xs text-text-muted">Read up to three pages for services, booking steps and policies. A reviewer scores each opportunity before CRM acceptance.</p>
+          {commercial && <>
+            <Field label="Review target" hint="Use 0 to review the full budget."><input type="number" min={0} max={limit} value={target} onChange={e => setTarget(Number(e.target.value))} className={controlClass} /></Field>
+            {(!capabilities.email_checker || !capabilities.crm) && <p className="text-xs text-text-muted">Connect Email Checker and CRM to validate leads for review.</p>}
+          </>}
+        </div>}
+        <Field label="CRM handoff"><select disabled={commercial} value={crmMode} onChange={e => { setCRMMode(e.target.value); if (e.target.value === "auto") setQualify(true); }} className={controlClass}><option value="review">Save for review</option><option value="auto" disabled={!capabilities.crm || !capabilities.web}>Automatically add matching prospects to CRM</option></select></Field>
         {crmMode === "auto" && <div className="rounded border border-border p-3 space-y-3"><p className="text-xs text-text-muted">Only eligible prospects meeting both thresholds with an email or business phone will be added. Others stay in Prospecting.</p><div className="grid grid-cols-2 gap-3"><Field label="Minimum fit"><input type="number" min={0} max={100} value={minFit} onChange={e => setMinFit(Number(e.target.value))} className={controlClass} /></Field><Field label="Minimum confidence"><input type="number" min={0} max={100} value={minConfidence} onChange={e => setMinConfidence(Number(e.target.value))} className={controlClass} /></Field></div><Field label="CRM lists" hint="Optional comma-separated list IDs or slugs"><input value={lists} onChange={e => setLists(e.target.value)} className={controlClass} /></Field></div>}
         <button type="button" disabled={busy || !available || !profileId} onClick={run} className="px-4 py-2 bg-accent text-bg rounded text-sm font-medium disabled:opacity-50">{busy ? "Starting…" : "Start prospecting run"}</button>
       </>}
@@ -524,6 +560,14 @@ function DiscoverView({ profiles, capabilities, busy, api, onDone, onError, setB
         {current && <>
           <div className="flex flex-wrap items-center gap-2"><Status value={current.status} /><span className="text-xs text-text-muted">{current.options.source} · {current.progress.phase}</span></div>
           <div className="grid grid-cols-2 gap-2">{["created", "existing", "excluded", "qualified", "transferred", "retained", "failed", "pending"].map(k => <div key={k} className="border border-border rounded px-3 py-2 text-xs"><span className="capitalize">{k}</span><strong className="float-right">{current.counts[k] || 0}</strong></div>)}</div>
+          {current.options.qualification_mode === "commercial" && <div className="space-y-2" aria-live="polite">
+            <p className="text-sm font-medium">{current.counts.reviewable || 0}{current.options.target_leads ? " / " + current.options.target_leads : ""} ready for commercial review</p>
+            {!!current.options.target_leads && <progress className="w-full accent-accent" max={current.options.target_leads} value={current.counts.reviewable || 0} />}
+            <p className="text-xs text-text-muted">{current.source_attempts || 0} source requests · {current.progress.places_requests} Places requests</p>
+          </div>}
+          {current.options.queries && <p className="text-xs break-words">Query {(current.progress.query_index || 0) + 1} of {current.options.queries.length} · {current.options.queries[current.progress.query_index || 0]}</p>}
+          {!!current.progress.retry_at && <p className="text-xs">Retry scheduled for {new Date(current.progress.retry_at * 1000).toLocaleTimeString()}</p>}
+          {current.progress.provider_failures?.map((error, i) => <p key={i} className="text-xs text-red">{error}</p>)}
           {current.error && <p className="text-xs text-red">{current.error}</p>}
           {current.items.length > 0 && <ul className="divide-y divide-border max-h-[480px] overflow-auto">{current.items.map(i => <li key={i.source_key} className="py-3 text-xs"><div className="flex gap-2 flex-wrap"><strong>{i.candidate_id ? `Prospect #${i.candidate_id}` : "Excluded result"}</strong><Status value={i.status} />{i.crm_contact_id && <span className="text-accent">CRM #{i.crm_contact_id}</span>}</div>{i.reason && <p className="mt-1 text-text-muted">{i.reason}</p>}</li>)}</ul>}
           <div className="flex gap-2"><button className={secondaryButton} onClick={() => onDone(`Run #${current.id}: ${current.counts.created || 0} new prospects; ${current.counts.transferred || 0} in CRM.`)}>Open leads</button>{["failed", "completed_with_errors"].includes(current.status) && <button className={secondaryButton} disabled={busy} onClick={() => resume(current.id)}>Retry failed steps</button>}</div>
@@ -693,7 +737,12 @@ function CandidateDetail({ candidate, profile, evidence, handoff, outreach, capa
   useEffect(() => {
     setDraft(Object.fromEntries(Object.keys(emptyCandidate).map((key) => [key, String((candidate as any)[key] || "")])) as typeof emptyCandidate);
   }, [candidate]);
-  const save = () => runAction(() => api(`/candidates/${candidate.id}`, { method: "PATCH", body: JSON.stringify(draft) }), "Candidate saved and rescored.");
+  const changes = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== String((candidate as any)[key] || "")));
+  const save = () => runAction(() => api(`/candidates/${candidate.id}`, { method: "PATCH", body: JSON.stringify(changes) }), "Candidate saved and rescored.");
+  const prepareReview = () => runAction(() => api(`/candidates/${candidate.id}/qualify`, {
+    method: "POST",
+    body: JSON.stringify({ max_pages: 3, qualification_mode: "commercial", dossier_field: candidate.commercial?.dossier_field }),
+  }), "Commercial evidence refreshed.");
 	const research = () => runAction(() => api(`/candidates/${candidate.id}/research`, { method: "POST", body: "{}" }), "Web research completed.");
 	const qualify = () => runAction(() => api(`/candidates/${candidate.id}/qualify`, { method: "POST", body: JSON.stringify({ max_pages: 5 }) }), "Candidate deterministically qualified from first-party pages.");
   const defer = () => runAction(() => api(`/candidates/${candidate.id}/defer`, { method: "POST", body: JSON.stringify({ reason: "Review later" }) }), "Candidate deferred.");
@@ -712,9 +761,10 @@ function CandidateDetail({ candidate, profile, evidence, handoff, outreach, capa
           <div className="mt-1 text-xs text-text-muted">{profile?.name || `Profile ${candidate.profile_id}`} · {candidate.source} · updated {dateLabel(candidate.updated_at)}</div>
         </div>
 		<div className="ml-auto flex flex-wrap gap-2">
-		  <button type="button" onClick={qualify} disabled={busy || !capabilities.web || candidate.status === "accepted" || candidate.status === "rejected"} title={capabilities.web ? "Qualify from first-party pages" : "Connect the optional Web app"} className={secondaryButton}>Qualify</button>
-		  <button type="button" onClick={research} disabled={busy || !capabilities.web || candidate.status === "accepted" || candidate.status === "rejected"} title={capabilities.web ? "Research with Web" : "Connect the optional Web app"} className={secondaryButton}>Research</button>
-          <button type="button" onClick={defer} disabled={busy || candidate.status === "accepted"} className={secondaryButton}>Defer</button>
+		  <button type="button" onClick={qualify} disabled={busy || !capabilities.web || candidate.status === "accepted" || candidate.status === "rejected" || candidate.status === "deferred"} title={capabilities.web ? "Qualify from first-party pages" : "Connect the optional Web app"} className={secondaryButton}>Qualify</button>
+		  <button type="button" onClick={research} disabled={busy || !capabilities.web || candidate.status === "accepted" || candidate.status === "rejected" || candidate.status === "deferred"} title={capabilities.web ? "Research with Web" : "Connect the optional Web app"} className={secondaryButton}>Research</button>
+          <button type="button" onClick={prepareReview} disabled={busy || !capabilities.web || ["accepted", "rejected", "deferred"].includes(candidate.status)} className={secondaryButton}>Prepare review</button>
+          <button type="button" onClick={defer} disabled={busy || candidate.status === "accepted" || candidate.status === "rejected"} className={secondaryButton}>Defer</button>
           <button type="button" onClick={reject} disabled={busy || candidate.status === "accepted"} className={secondaryButton}>Reject</button>
         </div>
       </div>
@@ -750,9 +800,18 @@ function CandidateDetail({ candidate, profile, evidence, handoff, outreach, capa
           <Field label="Job title"><input value={draft.job_title} onChange={(event) => setDraft({ ...draft, job_title: event.target.value })} className={controlClass} /></Field>
           <Field label="Work email"><input type="email" value={draft.email} onChange={(event) => setDraft({ ...draft, email: event.target.value })} className={controlClass} /></Field>
           <Field label="Phone"><input value={draft.phone} onChange={(event) => setDraft({ ...draft, phone: event.target.value })} className={controlClass} /></Field>
-          <button type="button" onClick={save} disabled={busy} className="px-3 py-1.5 text-xs bg-accent text-bg rounded disabled:opacity-50">Save details</button>
+          <button type="button" onClick={save} disabled={busy || !Object.keys(changes).length} className="px-3 py-1.5 text-xs bg-accent text-bg rounded disabled:opacity-50">Save details</button>
         </section>
       </div>
+      {candidate.commercial && <section className="border border-border rounded-lg p-4 space-y-3">
+        <h3 className="text-sm font-medium">Commercial review</h3>
+        <p className="text-xs">{candidate.status === "accepted" ? "Accepted" : candidate.commercial.reviewable ? "Ready for AI evaluation" : candidate.commercial.needs_evidence ? "More first-party evidence needed" : "Needs review"} · {dateLabel(candidate.commercial.checked_at)}</p>
+        <p className="text-xs text-text-muted">{candidate.commercial.email_check.error || (!candidate.commercial.email_check.published_at ? "Email publication unconfirmed" : candidate.commercial.email_check.disposable ? "Disposable address" : candidate.commercial.email_check.routable ? "Email domain accepts mail" : "Mail routing unconfirmed")} · {candidate.commercial.crm.reason || (candidate.commercial.crm.contact_id ? "CRM #" + candidate.commercial.crm.contact_id : candidate.commercial.crm.checked ? "No CRM match" : "CRM unchecked")}</p>
+        {candidate.commercial.pages.map(page => <div key={page.url} className="space-y-1 break-words">
+          <a className="text-xs font-medium text-accent hover:underline" href={page.url} target="_blank" rel="noreferrer">{page.topics?.join(" · ") || page.url}</a>
+          {page.excerpts.map((line, i) => <p className="text-xs text-text-muted" key={i}>{line}</p>)}
+        </div>)}
+      </section>}
       <section className="border border-border rounded-lg overflow-hidden">
         <div className="px-4 py-3 border-b border-border"><h3 className="text-sm font-medium">Evidence</h3></div>
         {evidence.length === 0 ? <Empty text="No evidence saved. Run Research to collect cited sources." /> : (

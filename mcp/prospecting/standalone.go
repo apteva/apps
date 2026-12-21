@@ -14,6 +14,7 @@ import (
 )
 
 type prospectingCapabilities struct {
+	EmailChecker bool `json:"email_checker,omitempty"`
 	Web          bool `json:"web"`
 	CRM          bool `json:"crm"`
 	GooglePlaces bool `json:"google_places"`
@@ -28,6 +29,7 @@ func capabilitiesFor(ctx *sdk.AppCtx) prospectingCapabilities {
 	if err != nil || identity == nil {
 		return capabilities
 	}
+	capabilities.EmailChecker = appBindingPresent(identity.Bindings["email-checker"])
 	capabilities.Web = appBindingPresent(identity.Bindings["web"])
 	capabilities.CRM = appBindingPresent(identity.Bindings["crm"])
 	if settings, e := loadDiscoverySettings(ctx); e == nil {
