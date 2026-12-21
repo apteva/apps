@@ -1,0 +1,40 @@
+schema: apteva-app/v1
+name: computer-browser
+display_name: Computer Browser
+version: 0.24.0
+description: Private headless Chrome sessions for the owning Computer installation.
+scopes: [project, global]
+requires:
+  permissions: [net.egress]
+provides:
+  http_routes:
+    - prefix: /_apteva/runtime/app/
+  mcp_tools:
+    - name: browser_rpc
+      description: Run one typed browser operation from the owning Computer installation.
+runtime:
+  kind: source
+  source:
+    repo: https://github.com/apteva/apps.git
+    ref: computer-browser/v0.24.0
+    entry: mcp/computer/worker
+  port: 8080
+  health_check: /health
+  startup_timeout_seconds: 180
+  package:
+    host_profiles: [chrome-headless]
+    app_capabilities:
+      passive_start: true
+      drain: true
+      replica_safe: false
+      worker_coordination: false
+      routing: key
+config_schema:
+  - name: chrome_path
+    type: text
+    default: ""
+    description: Optional worker executable. Otherwise discover Chrome or Chromium and provision a verified Linux headless shell if missing.
+  - name: max_sessions
+    type: text
+    default: "2"
+    description: Maximum concurrent browsers on this worker (1 to 16).
