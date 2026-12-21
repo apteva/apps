@@ -2,7 +2,9 @@ package main
 
 import (
 	"errors"
+	"maps"
 	"math"
+	"time"
 )
 
 // Replay against Trading's own captured observations. The simulator in
@@ -29,6 +31,29 @@ func (b *hedgeBook) executeTape(frames []hedgeFrame, window int, targets []paper
 			return nil, err
 		}
 		if b.Status == "active" {
+			if py := b.Spec.Python; py != nil {
+				if t.Pending != nil || t.Rotation != nil || t.Decision != nil || t.Regime != nil || t.Scores != nil || t.Ranks != nil {
+					return nil, errors.New("invalid Python target")
+				}
+				// A carried order can only keep its earlier deadline when it
+				// is unchanged apart from explicitly blocked short legs.
+				if t.Weights != nil && !t.Due.Equal(f.At.Add(time.Duration(py.Delay)*hedgeInterval)) {
+					prior := maps.Clone(b.Weights)
+					for k, blocked := range t.Guards {
+						if blocked && prior[k] < 0 {
+							delete(prior, k)
+						}
+					}
+					if prior == nil || !t.Due.Equal(b.Due) || !maps.Equal(prior, t.Weights) {
+						return nil, errors.New("changed Python weights require a fresh fill delay")
+					}
+				}
+				for k := range t.Guards {
+					if !known[k] {
+						return nil, errors.New("unknown Python short guard")
+					}
+				}
+			}
 			gross := 0.
 			for k, w := range t.Weights {
 				if !known[k] || !finite(w) {

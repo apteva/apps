@@ -26,6 +26,7 @@ type paperTarget struct {
 	Scores   map[string]float64  `json:"scores,omitempty"`
 }
 type paperPlan struct {
+	Memory     string        `json:"python_state,omitempty"`
 	Targets    []paperTarget `json:"targets"`
 	Tracks     []sleeveTrack `json:"tracks,omitempty"`
 	Hash       string        `json:"event_hash"`

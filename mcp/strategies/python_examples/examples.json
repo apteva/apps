@@ -1,0 +1,5 @@
+[
+  {"name":"Momentum starter","file":"basic","window":43,"params":{"every_bars":6,"min_return":0}},
+  {"name":"Protected Rotation","file":"rotation","window":181,"params":{"longs":3,"shorts":3,"funding_days":14,"carry":-1,"momentum":1,"momentum_days":14,"liquidity_days":7,"daily_volume":10000000,"risk_days":14,"volume":0.75,"fast_days":3,"slow_days":28,"max_markets":60,"signal_bars":169,"average_days":3,"squeeze_bars":6,"jump_pct":20,"vol_limit":100,"switch_days":28,"switch_pct":0,"above_pct":75,"below_pct":25}},
+  {"name":"Carry Regime","file":"carry","window":168,"params":{"longs":6,"shorts":6,"funding_days":14,"carry":-1,"momentum":0.5,"momentum_days":14,"liquidity_days":7,"daily_volume":10000000,"risk_days":14,"regime_days":14,"regime_min_pct":-10,"off_scale":0,"every_days":3}}
+]

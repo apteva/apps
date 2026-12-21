@@ -1,3 +1,7 @@
+## 0.29.0
+
+Replay captured paper observations, enforce Python target limits, retain strategy memory across restarts and display source versions. Strategies 0.13.0 owns program storage and evaluation. No broker path is added.
+
 ## 0.28.0
 
 Move selected paper hedge books across projects using a revision lock, staged import and verified activation. Preserve the full event ledger, open positions, pending targets and saved simulation reports. The dashboard identifies frozen, staged and delayed books. [Paper transfer guide](PAPER_TRANSFER.md)

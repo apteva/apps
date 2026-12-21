@@ -68,7 +68,7 @@ func pollHedges(ctx context.Context, app *sdk.AppCtx) error {
 	snapshots.Unlock()
 	deadline, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
-	frames, err := publicHedgeFeed().load(deadline, j.book.Spec, j.first.Add(-time.Duration(j.window-1)*hedgeInterval), j.end)
+	frames, err := j.loadFrames(deadline, app.AppDB(), publicHedgeFeed())
 	snapshots.Lock()
 	defer snapshots.Unlock()
 	if j != snapshots.job {
@@ -222,6 +222,14 @@ func paperExchange(db *sql.DB, pid string, args map[string]any) (any, error) {
 		events, err := b.executeTape(j.frames, j.window, plan.Targets, plan.Tracks)
 		if err != nil {
 			return nil, err
+		}
+		if b.Spec.Python != nil {
+			if len(plan.Memory) > 8192 || !validMemory(plan.Memory) {
+				return nil, errors.New("invalid Python checkpoint")
+			}
+			b.Memory = plan.Memory
+		} else if plan.Memory != "" {
+			return nil, errors.New("unexpected Python checkpoint")
 		}
 		if b.Hash != plan.Hash || hedgeDigest(b) != plan.Checkpoint {
 			return nil, fmt.Errorf("paper execution mismatch at %v, no balances saved", b.Last)

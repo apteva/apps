@@ -12,6 +12,9 @@ func (s *hedgeSpec) validate() error {
 	if err := s.validateExecution(); err != nil {
 		return err
 	}
+	if s.Python != nil {
+		return nil
+	}
 	if err := s.checkRegime(); err != nil {
 		return err
 	}
@@ -93,6 +96,12 @@ func (b *hedgeBook) advance(frames []hedgeFrame, first time.Time) ([]hedgeEvent,
 	return b.evaluate(frames, first, nil)
 }
 func (b *hedgeBook) evaluate(frames []hedgeFrame, first time.Time, plan *paperPlan) ([]hedgeEvent, error) {
+	return b.evaluateWith(frames, first, plan, nil)
+}
+func (b *hedgeBook) evaluateWith(frames []hedgeFrame, first time.Time, plan *paperPlan, py *pythonProcess) ([]hedgeEvent, error) {
+	if (b.Spec.Python != nil) != (py != nil) {
+		return nil, errors.New("Python version required")
+	}
 	window := b.Spec.window()
 	if len(frames) < window || !frames[window-1].At.Equal(first) {
 		return nil, errors.New("incomplete signal warmup")
@@ -108,7 +117,9 @@ func (b *hedgeBook) evaluate(frames []hedgeFrame, first time.Time, plan *paperPl
 		history := frames[i-window+1 : i+1]
 		pause := b.Status == "closing"
 		end := b.Mode == "history" && f.At.Equal(b.End)
-		if b.Spec.Cross != nil {
+		if py != nil {
+			e, err = py.step(b, history, end)
+		} else if b.Spec.Cross != nil {
 			e, err = b.crossStep(history, end, func() []crossAsset { return b.Spec.features(history) })
 		} else {
 			var scores map[string]float64

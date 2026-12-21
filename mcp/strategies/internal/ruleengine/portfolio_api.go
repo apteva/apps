@@ -2,6 +2,7 @@ package ruleengine
 
 import (
 	"bytes"
+	stdctx "context"
 	"encoding/json"
 	"errors"
 	"time"
@@ -51,6 +52,9 @@ func DecodePaperFrames(data []byte) ([]PaperFrame, error) {
 	return frames, err
 }
 func (b *hedgeBook) PaperTargets(frames []PaperFrame) ([]byte, error) {
+	return b.PaperTargetsContext(stdctx.Background(), frames, "")
+}
+func (b *hedgeBook) PaperTargetsContext(ctx stdctx.Context, frames []PaperFrame, source string) ([]byte, error) {
 	if _, err := b.PaperWindow(); err != nil {
 		return nil, err
 	}
@@ -64,9 +68,19 @@ func (b *hedgeBook) PaperTargets(frames []PaperFrame) ([]byte, error) {
 		first = b.Last.Add(hedgeInterval)
 	}
 	var plan paperPlan
-	if _, err := b.evaluate(frames, first, &plan); err != nil {
+	var py *pythonProcess
+	if b.Spec.Python != nil {
+		var err error
+		py, err = b.pythonProcess(ctx, source)
+		if err != nil {
+			return nil, err
+		}
+		defer py.close()
+	}
+	if _, err := b.evaluateWith(frames, first, &plan, py); err != nil {
 		return nil, err
 	}
+	plan.Memory = b.Memory
 	plan.Tracks = b.Tracks
 	plan.Hash = b.Hash
 	plan.Checkpoint = hedgeDigest(b)

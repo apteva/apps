@@ -2,11 +2,11 @@
 
 [Paper transfer guide](../trading/PAPER_TRANSFER.md)
 
-Check transferred rule programs, expected market coverage, pending targets and overdue observations with the read-only strategy_hedge health action. Requires Trading 0.28.0 or later.
+Check transferred rule programs, expected market coverage, pending targets and overdue observations with the read-only strategy_hedge health action. Requires Trading 0.29.0 or later.
 
 ## Existing paper books
 
-Upgrade Trading to 0.28.0 first and Strategies to 0.12.0 in the same project. Keep both running. Strategies discovers active and queued books by their existing identifiers. There is no import or new starting balance. A paused book stays paused. Inspect the same book under Hedges in either app.
+Upgrade Trading to 0.29.0 first and Strategies to 0.13.0 in the same project. Keep both running. Strategies discovers active and queued books by their existing identifiers. There is no import or new starting balance. A paused book stays paused. Inspect the same book under Hedges in either app.
 
 Strategies computes the warmup and evaluates rules, rankings, filters, allocation and exit conditions. Trading supplies the observations and checks the resulting targets against its own market snapshot. Strategies forecasts execution using the same execution code as Trading so that later decisions can account for fills. Only Trading commits positions, funding, fees and balances. Neither app can route these paper targets to a broker.
 
@@ -42,3 +42,7 @@ The general event simulator also accepts contract.funding for configured linear 
 ### Configurable rotation
 
 Select **Hedges → New multi-leg strategy → Ranked rotation**. Set the market list, scoring weights, exposure switch, target averaging and optional concentration, volatility and short protection controls. Adjust and copy a book in either app to rerun it without changing its prior record. A copied book defaults to a backtest. The strategy_hedge tool accepts the same settings inside spec.ranking.rotation. Trading validates and executes the submitted rule. Strategies runs block Monte Carlo on the resulting daily returns and saves the report on that exact history. See the [complete parameter guide](../trading/RANKING.md#adjustable-rotation).
+
+### Python programs
+
+Open **Strategies → Python** to save and compare paper programs. See the [runtime and validation guide](PYTHON_LAB.md).

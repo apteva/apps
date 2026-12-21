@@ -1,7 +1,7 @@
 schema: apteva-app/v1
 name: strategies
 display_name: Strategies
-version: 0.12.0
+version: 0.13.0
 description: Rule-program strategies from single-instrument trade rules to 500-symbol long/short books, with one engine
   for event backtests, validation and live assignments, plus scheduling, research and performance attribution.
   Integrates with Trading for market data, authoritative portfolios and order execution.
@@ -28,7 +28,7 @@ requires:
   apps:
   - name: trading
     optional: false
-    version: '>=0.28.0'
+    version: '>=0.29.0'
   integrations:
   - role: trading
     kind: app
@@ -45,7 +45,7 @@ provides:
   - prefix: /
   mcp_tools:
   - name: strategy_hedge
-    description: Evaluate rule-based portfolio targets for paper histories and forward books, check transferred checkpoints and run Monte Carlo.
+    description: Run rule or isolated Python paper portfolios, walk-forward grid searches, checkpoint checks and Monte Carlo.
   - name: strategy_simulations
     description: Run or inspect seeded paper-only risk distributions and randomized rule replays.
   - name: strategy_contract_assign
@@ -194,7 +194,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: strategies/v0.12.0
+    ref: strategies/v0.13.0
     entry: mcp/strategies
   port: 8080
   health_check: /health

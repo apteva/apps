@@ -115,6 +115,12 @@ func hedgeAction(call context.Context, app *sdk.AppCtx, args map[string]any) (an
 	id := strArg(args, "book")
 	req := map[string]any{"action": action, "book": id, "_project_id": pid}
 	switch action {
+	case "python_study", "python_studies":
+		return pythonStudyAction(app, pid, args)
+	case "python_library":
+		return pythonLibrary(app.AppDB(), pid)
+	case "python_save":
+		return savePython(call, app.AppDB(), pid, args)
 	case "backtest", "start", "market":
 		spec, err := hedgeTemplate(args)
 		if err != nil {
@@ -123,6 +129,12 @@ func hedgeAction(call context.Context, app *sdk.AppCtx, args map[string]any) (an
 		spec, window, err := rules.CompilePortfolio(spec)
 		if err != nil {
 			return nil, err
+		}
+		if err := checkPythonSpec(app, pid, spec); err != nil {
+			return nil, err
+		}
+		if action == "backtest" {
+			req["replay_book"] = strArg(args, "replay_book")
 		}
 		req["window"] = window
 		req["spec"] = spec
@@ -135,6 +147,11 @@ func hedgeAction(call context.Context, app *sdk.AppCtx, args map[string]any) (an
 		}
 		if err := callTrading(app, "hedge_sync", req, &checkpoint); err != nil {
 			return nil, err
+		}
+		if py := checkpoint.State.Spec.Python; py != nil {
+			if _, err := pythonSource(app.AppDB(), pid, py.Version); err != nil {
+				return nil, err
+			}
 		}
 		return portfolioHealth(checkpoint.State, time.Now().UTC())
 	case "events":
@@ -188,14 +205,18 @@ func hedgeAction(call context.Context, app *sdk.AppCtx, args map[string]any) (an
 }
 func hedgeTool() sdk.Tool {
 	props := map[string]any{}
-	for _, key := range []string{"action", "book", "start", "end"} {
+	for _, key := range []string{"action", "book", "start", "end", "name", "source", "replay_book"} {
 		props[key] = map[string]any{"type": "string"}
 	}
+	for _, k := range []string{"window", "delay_bars"} {
+		props[k] = map[string]any{"type": "integer"}
+	}
+	props["params"] = map[string]any{"type": "object"}
 	props["spec"] = map[string]any{"type": "object"}
 	props["config"] = map[string]any{"type": "object"}
 	props["after"] = map[string]any{"type": "integer"}
 	props["symbols"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
-	return sdk.Tool{Name: "strategy_hedge", Description: "Paper only. Single rank books can set ranking.score_expr to a trading-rules/1 feature expression instead of scoring weights, with feature portfolio and field momentum, funding_rate, relative_volume, quote_total or annual_vol_pct. Single rank books accept ranking.rotation {volume_weight, volume_days, base_days, liquidity_days, max_markets, average_days, benchmark, switch_days, switch_pct, above_long_pct, below_long_pct, risk_days, target_vol_pct, squeeze_bars, squeeze_pct}. Rank portfolios accept spec.allocation {method: fixed or inverse_vol, risk_days, max_weight, target_vol_pct, min_strategy_return_pct, sleeves: [{name, budget, funding_weight, momentum_weight, momentum_days, direction: any, trend or reversal}]}. Put shared sizing and timing in ranking and signals only in sleeves. Optional spec.regime {days, benchmark, min_return_pct, max_return_pct, max_daily_vol_pct, min_breadth_pct, max_breadth_pct, min_markets, off_scale} filters any paper basket. Backtest (UTC start and exclusive end) or start an isolated book. Supply symbols like BTCUSDT or explicit spec.groups. Spec requires capital and gross (0–1). Policy rank uses up to 100 perpetual symbols with spec.ranking {long_count, short_count, funding_weight, momentum_weight, momentum_days, history_days, min_daily_quote, rebalance_days, volatility_days, trend_filter, exit_on_reversal, short_min_bps, delay_bars}. Negative funding weight favors low funding for longs. For matched pairs use policy funding or static, top, lookback_days, min_bps, band_bps, fee_bps, slippage_bps. Actions health (read-only forward checkpoint validation including staged transfers and delayed bars), market (at most seven days), list, get, events, series, simulate (block config), retry, pause, resume.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: hedgeAction}
+	return sdk.Tool{Name: "strategy_hedge", Description: "Paper only. python_study takes completed Python book and config {grid: {parameter: [values]}, train_days, test_days, folds}. python_studies lists results. python_library lists templates and saved versions. python_save takes name, source with on_bar(ctx), window, delay_bars and numeric params. For backtest or start use policy rank, empty ranking, python {version, window, delay_bars, params}. Optional replay_book reuses a completed history. Single rank books can set ranking.score_expr to a trading-rules/1 feature expression instead of scoring weights, with feature portfolio and field momentum, funding_rate, relative_volume, quote_total or annual_vol_pct. Single rank books accept ranking.rotation {volume_weight, volume_days, base_days, liquidity_days, max_markets, average_days, benchmark, switch_days, switch_pct, above_long_pct, below_long_pct, risk_days, target_vol_pct, squeeze_bars, squeeze_pct}. Rank portfolios accept spec.allocation {method: fixed or inverse_vol, risk_days, max_weight, target_vol_pct, min_strategy_return_pct, sleeves: [{name, budget, funding_weight, momentum_weight, momentum_days, direction: any, trend or reversal}]}. Put shared sizing and timing in ranking and signals only in sleeves. Optional spec.regime {days, benchmark, min_return_pct, max_return_pct, max_daily_vol_pct, min_breadth_pct, max_breadth_pct, min_markets, off_scale} filters any paper basket. Backtest (UTC start and exclusive end) or start an isolated book. Supply symbols like BTCUSDT or explicit spec.groups. Spec requires capital and gross (0–1). Policy rank uses up to 100 perpetual symbols with spec.ranking {long_count, short_count, funding_weight, momentum_weight, momentum_days, history_days, min_daily_quote, rebalance_days, volatility_days, trend_filter, exit_on_reversal, short_min_bps, delay_bars}. Negative funding weight favors low funding for longs. For matched pairs use policy funding or static, top, lookback_days, min_bps, band_bps, fee_bps, slippage_bps. Actions health (read-only forward checkpoint validation including staged transfers and delayed bars), market (at most seven days), list, get, events, series, simulate (block config), retry, pause, resume.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: hedgeAction}
 }
 func hedgeHTTP(w http.ResponseWriter, r *http.Request) {
 	pid, e := resolveProjectFromRequest(r)

@@ -29,7 +29,17 @@ type hedgeGroup struct {
 	Neutral bool       `json:"neutral"`
 	Legs    []hedgeLeg `json:"legs"`
 }
+
+// Trading stores an immutable reference. Only Strategies resolves and runs source.
+type pythonSpec struct {
+	Version string             `json:"version"`
+	Window  int                `json:"window"`
+	Delay   int                `json:"delay_bars"`
+	Params  map[string]float64 `json:"params,omitempty"`
+}
+
 type hedgeSpec struct {
+	Python      *pythonSpec       `json:"python,omitempty"`
 	Allocation  *allocationConfig `json:"allocation,omitempty"`
 	Regime      *regimeConfig     `json:"regime,omitempty"`
 	Cross       *crossConfig      `json:"ranking,omitempty"`
@@ -47,6 +57,7 @@ type hedgeSpec struct {
 	Slip        float64           `json:"slippage_bps"`
 }
 
+var pythonVersion = regexp.MustCompile("^[0-9a-f]{64}$")
 var hedgeName = regexp.MustCompile("^[A-Za-z0-9_.-]{1,60}$")
 var hedgeMarket = regexp.MustCompile("^[A-Z0-9]{2,18}USDT$")
 
@@ -68,6 +79,16 @@ func (s *hedgeSpec) validateExecution() error {
 	}
 	if (s.Policy == "rank") != (s.Cross != nil) || len(s.Groups) > 100 {
 		return errors.New("invalid execution universe")
+	}
+	if p := s.Python; p != nil {
+		if s.Cross == nil || s.Regime != nil || s.Allocation != nil || !pythonVersion.MatchString(p.Version) || p.Window < 1 || p.Window > 1200 || p.Delay < 1 || p.Delay > 5 || len(p.Params) > 64 || hedgeDigest(s.Cross) != hedgeDigest(&crossConfig{}) {
+			return errors.New("Python needs a pinned version, 1–1200 bars, delay 1–5 and an empty ranking object")
+		}
+		for k, v := range p.Params {
+			if !hedgeName.MatchString(k) || !finite(v) {
+				return errors.New("invalid Python parameter")
+			}
+		}
 	}
 	used := map[string]bool{}
 	names := map[string]bool{}
@@ -145,6 +166,9 @@ type hedgeEvent struct {
 	Scores   map[string]float64  `json:"score_bps,omitempty"`
 }
 type hedgeBook struct {
+	Memory      string              `json:"python_state,omitempty"`
+	Replay      string              `json:"replay_book,omitempty"`
+	ReplayHash  string              `json:"replay_sha256,omitempty"`
 	Rotation    *rotationDecision   `json:"rotation_decision,omitempty"`
 	Guards      map[string]bool     `json:"short_blocks,omitempty"`
 	Tracks      []sleeveTrack       `json:"sleeve_history,omitempty"`

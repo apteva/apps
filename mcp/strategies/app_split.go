@@ -46,6 +46,9 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	if _, err := ctx.AppDB().Exec(`UPDATE validation_suites SET status='paused',error='Process restarted; explicitly resume validation' WHERE status='running'`); err != nil {
 		return err
 	}
+	if _, err := ctx.AppDB().Exec("UPDATE python_studies SET status='queued' WHERE status='running'"); err != nil {
+		return err
+	}
 	validationWorkers.Lock()
 	validationWorkers.stopping = false
 	validationWorkers.Unlock()
@@ -59,7 +62,7 @@ func (a *App) Workers() []sdk.Worker {
 			tickEvery = fmt.Sprintf("@every %ds", n)
 		}
 	}
-	return []sdk.Worker{{Name: "portfolio_tick", Schedule: "@every 10s", Run: portfolioTick}, {Name: "contract_tick", Schedule: tickEvery, Run: contractsTick}, {Name: "strategy_tick", Schedule: tickEvery, Run: func(call context.Context, ctx *sdk.AppCtx) error {
+	return []sdk.Worker{{Name: "python_study", Schedule: "@every 10s", Run: pythonStudyTick}, {Name: "portfolio_tick", Schedule: "@every 10s", Run: portfolioTick}, {Name: "contract_tick", Schedule: tickEvery, Run: contractsTick}, {Name: "strategy_tick", Schedule: tickEvery, Run: func(call context.Context, ctx *sdk.AppCtx) error {
 		if sdk.CurrentEnvironmentID() != "" {
 			return nil
 		}

@@ -1,3 +1,7 @@
+## 0.13.0
+
+Add the [Python strategy lab](PYTHON_LAB.md) for perpetual paper portfolios. Edit and save source versions, run historical or forward simulations, compare books, run Monte Carlo and select parameters on rolling training windows. Requires Trading 0.29.0. Python features require a supported local CPython runtime.
+
 ## 0.12.0
 
 Check transferred rule programs, expected market coverage, pending targets and overdue observations with the read-only strategy_hedge health action. Requires Trading 0.28.0 or later. [Paper transfer guide](../trading/PAPER_TRANSFER.md)

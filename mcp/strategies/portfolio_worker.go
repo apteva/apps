@@ -28,13 +28,13 @@ func portfolioTick(ctx context.Context, app *sdk.AppCtx) error {
 	default:
 		return nil
 	}
-	return processPortfolio(ctx, func(args map[string]any, out any) error {
+	return processPortfolio(ctx, func(v string) (string, error) { return pythonSource(app.AppDB(), pid, v) }, func(args map[string]any, out any) error {
 		args["_project_id"] = pid
 		return callTrading(app, "hedge_sync", args, out)
 	})
 }
 
-func processPortfolio(ctx context.Context, rpc paperRPC) error {
+func processPortfolio(ctx context.Context, load func(string) (string, error), rpc paperRPC) error {
 	var next struct {
 		State *rules.PaperBook `json:"state"`
 	}
@@ -65,6 +65,13 @@ func processPortfolio(ctx context.Context, rpc paperRPC) error {
 	}
 	if err != nil {
 		return fail(err)
+	}
+	var source string
+	if b.Spec.Python != nil {
+		source, err = load(b.Spec.Python.Version)
+		if err != nil {
+			return fail(err)
+		}
 	}
 	var frames []rules.PaperFrame
 	total := 0
@@ -100,7 +107,7 @@ func processPortfolio(ctx context.Context, rpc paperRPC) error {
 			break
 		}
 	}
-	data, err := b.PaperTargets(frames)
+	data, err := b.PaperTargetsContext(ctx, frames, source)
 	if err != nil {
 		return fail(err)
 	}

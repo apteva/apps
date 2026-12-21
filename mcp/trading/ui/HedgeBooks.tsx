@@ -40,6 +40,7 @@ type State = Summary & {
   stale_exits?: number;
   rank_scores?: Record<string, number>;
   spec: {
+    python?: {version:string; window:number; delay_bars:number};
     policy?: string;
     ranking?: Record<string, any>;
     allocation?: { method: string; risk_days: number };
@@ -923,6 +924,7 @@ export function HedgeBooks({
         <>
           <div className="flex flex-wrap gap-3 items-center">
             <strong>{b.status}</strong>
+            {b.spec.python && <span className="text-accent" title={b.spec.python.version}>Python · paper only · {b.spec.python.version.slice(0,12)} · {b.spec.python.window} bars · {b.spec.python.delay_bars} bar delay</span>}
             <span>
               {b.start.slice(0, 16).replace("T", " ")} UTC{" "}
               {b.last.startsWith("0001")

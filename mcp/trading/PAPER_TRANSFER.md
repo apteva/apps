@@ -2,6 +2,8 @@
 
 Trading 0.28.0 includes an operator command for isolated forward paper books and completed paper histories. Strategies 0.12.0 checks the rule program on either side. Use the same software versions on both hosts. There is no broker, credential or ordinary portfolio transfer. File operations require direct host access and never run over MCP or HTTP.
 
+Python books introduced in 0.29.0 include the pinned digest, parameters and memory. Source is project-scoped in Strategies. Save the identical source on the destination with the same runner before transfer. Verify that the digest matches and that the read-only health check succeeds before activation.
+
 ## Before moving
 
 Back up both app databases and the installation settings. Use a consistent SQLite backup including committed WAL changes. Rehearse on isolated copies. Check source and destination projects, feeds, capacity and the current revisions returned by the Hedges API. The command accepts up to 100 books of a single type per file and requires contiguous four-hour histories from their original start. A book with a previous pause gap requires separate reconciliation. Keep each gzip file private and send its printed SHA-256 through a trusted channel. Checksums check integrity only. Accept files only from a trusted source.

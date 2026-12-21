@@ -50,6 +50,9 @@ func hedgeAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 		now := time.Now().UTC()
 		b := newHedge(id, s, now.Truncate(hedgeInterval).Add(hedgeInterval))
 		b.Mode = "forward"
+		if s.Python != nil && !internal {
+			return nil, errors.New("create Python books in Strategies")
+		}
 		if action == "backtest" {
 			start, e := time.Parse(time.DateOnly, strArg(args, "start"))
 			end, e2 := time.Parse(time.DateOnly, strArg(args, "end"))
@@ -63,6 +66,13 @@ func hedgeAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 			b.End = end
 			b.Mode = "history"
 			b.Status = "queued"
+			if from := strArg(args, "replay_book"); from != "" {
+				src, err := readHedge(db, pid, from)
+				if err != nil || !compatibleReplay(src, b) {
+					return nil, errors.New("replay needs a completed history with matching dates and markets")
+				}
+				b.Replay, b.ReplayHash = from, src.Hash
+			}
 		}
 		return b, saveHedge(db, pid, b, nil)
 	}
@@ -71,6 +81,11 @@ func hedgeAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 		return nil, e
 	}
 	switch action {
+	case "paper_frames":
+		if !internal || b.Mode != "history" || b.Status != "completed" || strArg(args, "sha256") != b.Hash {
+			return nil, errors.New("matching completed history required")
+		}
+		return capturedPage(db, pid, b, int64Arg(args, "after", 0))
 	case "events":
 		return hedgeEvents(db, pid, id, int64Arg(args, "after", 0))
 	case "series":
@@ -119,6 +134,7 @@ func hedgeAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 		}
 		b.Start = time.Now().UTC().Truncate(hedgeInterval).Add(hedgeInterval)
 		b.Last = time.Time{}
+		b.Memory = ""
 		b.Tracks = nil
 		b.Decision = nil
 		b.Regime = nil
@@ -134,7 +150,7 @@ func hedgeAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 func hedgeTool(internal bool) sdk.Tool {
 	name := "hedge_paper"
 	props := map[string]any{}
-	for _, k := range []string{"action", "book", "start", "end", "sha256"} {
+	for _, k := range []string{"action", "book", "start", "end", "sha256", "replay_book"} {
 		props[k] = map[string]any{"type": "string"}
 	}
 	props["after"] = map[string]any{"type": "integer"}

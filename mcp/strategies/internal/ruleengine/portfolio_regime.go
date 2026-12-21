@@ -50,6 +50,9 @@ func (s hedgeSpec) checkRegime() error {
 	return nil
 }
 func (s hedgeSpec) window() int {
+	if s.Python != nil {
+		return s.Python.Window
+	}
 	w := s.signalWindow()
 	if s.Cross != nil && s.Cross.Rotation != nil {
 		r := s.Cross.Rotation

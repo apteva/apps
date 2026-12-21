@@ -2,7 +2,7 @@ import { plugin } from "bun";
 // The native panel lives one directory up. Resolve its external React
 // imports to this test host so both surfaces use the same React instance.
 await plugin({ name: "strategies-panel-test-react", setup(build) {
-  build.onLoad({ filter: /\/(StrategiesPanel|ValidationControls|RuleProgramEditor)\.tsx$/ }, async args => {
+  build.onLoad({ filter: /\/(StrategiesPanel|PythonLab|ValidationControls|RuleProgramEditor)\.tsx$/ }, async args => {
     const transpiler = new Bun.Transpiler({ loader: "tsx", tsconfig: { compilerOptions: { jsx: "react" } } });
     const reactPath = JSON.stringify(Bun.resolveSync("react", import.meta.dir));
     const code = transpiler.transformSync(await Bun.file(args.path).text()).replaceAll('from "react"', `from ${reactPath}`);
