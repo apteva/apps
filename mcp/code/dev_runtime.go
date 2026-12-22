@@ -142,7 +142,7 @@ func detectDevIOS(store FileStore, slug string) bool {
 		}
 	}
 	if body, err := store.Read(slug, "Package.swift"); err == nil {
-		return strings.Contains(string(body), ".iOS(")
+		return len(swiftPackagePlatforms(string(body))) > 0
 	}
 	return false
 }
@@ -425,6 +425,9 @@ type startDevInput struct {
 	Framework string // optional override
 	RunCmd    string // optional shell override
 	EnvJSON   string
+	// Device for iOS/Android runs. Empty uses the repository's saved device.
+	DeviceType  string
+	DeviceImage string
 }
 
 // startDevRun is the orchestrating entry point: stop any existing run
@@ -495,6 +498,9 @@ func (s *devSupervisor) startDevRunContext(callCtx context.Context, ctx *sdk.App
 	// URL the panel embeds. See dev_remote.go.
 	if def := devFrameworkByName(fw); def != nil && def.RemoteRunner != "" {
 		return s.startRemoteRun(ctx, in, srcDir, fw, def.RemoteRunner)
+	}
+	if in.DeviceType != "" || in.DeviceImage != "" {
+		return nil, fmt.Errorf("device_type and image apply only to iOS and Android repositories; this one is %s", fw)
 	}
 
 	connected, err := workspacePreviewConnected(ctx)

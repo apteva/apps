@@ -1221,7 +1221,7 @@ func (a *App) handleGithubReposList(w http.ResponseWriter, r *http.Request) {
 
 // ─── dev runtime (panel-driven) ────────────────────────────────────
 
-// /api/repos/<slug>/dev/{start,stop,status,log}
+// /api/repos/<slug>/dev/{start,stop,status,device,devices,stream,log}
 func (a *App) httpRepoDev(w http.ResponseWriter, r *http.Request, slug, action string) {
 	pid, err := resolveProjectFromRequest(r)
 	if err != nil {
@@ -1245,6 +1245,9 @@ func (a *App) httpRepoDev(w http.ResponseWriter, r *http.Request, slug, action s
 			Framework string `json:"framework"`
 			RunCmd    string `json:"run_cmd"`
 			EnvJSON   string `json:"env_json"`
+
+			DeviceType string `json:"device_type"`
+			Image      string `json:"image"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if a.dev == nil {
@@ -1254,6 +1257,7 @@ func (a *App) httpRepoDev(w http.ResponseWriter, r *http.Request, slug, action s
 		dr, err := a.dev.startDevRunContext(r.Context(), globalCtx, startDevInput{
 			ProjectID: pid, Repo: repo,
 			Framework: body.Framework, RunCmd: body.RunCmd, EnvJSON: body.EnvJSON,
+			DeviceType: body.DeviceType, DeviceImage: body.Image,
 		})
 		if err != nil {
 			httpErr(w, http.StatusBadRequest, err.Error())
@@ -1293,6 +1297,12 @@ func (a *App) httpRepoDev(w http.ResponseWriter, r *http.Request, slug, action s
 			}
 		}
 		httpJSON(w, map[string]any{"dev_run": dr})
+	case "device":
+		a.httpSimDevice(w, r, repo)
+	case "devices":
+		a.httpSimDevices(w, r, repo)
+	case "stream":
+		a.httpSimStream(w, r, repo)
 	case "log":
 		a.httpRepoDevLog(w, r, pid, repo)
 	default:

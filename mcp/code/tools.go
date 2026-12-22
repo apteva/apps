@@ -473,13 +473,16 @@ func (a *App) MCPTools() []sdk.Tool {
 				"with cwd set to the repo's storage_root, so edits via code_edit_file land directly where the " +
 				"running framework's watcher sees them. With expose=true, registers <slug>.<dev_base_hostname> " +
 				"with server-native ingress so the dev process is reachable publicly via apteva-server's host router. " +
-				"Args: slug (required), framework?, run_cmd?, env_json?, expose? (default false).",
+				"iOS and Android repos build and run on a Simulator app device: pass device_type (and optionally image, a system version) from Simulator's sims_devices, or omit both to use the device saved for the repo, else Simulator's default. " +
+				"Args: slug (required), framework?, run_cmd?, env_json?, expose? (default false), device_type?, image?.",
 			InputSchema: schemaObject(map[string]any{
-				"slug":      map[string]any{"type": "string"},
-				"framework": map[string]any{"type": "string"},
-				"run_cmd":   map[string]any{"type": "string"},
-				"env_json":  map[string]any{"type": "string"},
-				"expose":    map[string]any{"type": "boolean"},
+				"slug":        map[string]any{"type": "string"},
+				"framework":   map[string]any{"type": "string"},
+				"run_cmd":     map[string]any{"type": "string"},
+				"env_json":    map[string]any{"type": "string"},
+				"expose":      map[string]any{"type": "boolean"},
+				"device_type": map[string]any{"type": "string", "description": "iOS/Android only. Device model for this run, e.g. iPhone-17-Pro."},
+				"image":       map[string]any{"type": "string", "description": "iOS/Android only. System version for device_type, e.g. iOS-27-3. Empty = newest that fits."},
 			}, []string{"slug"}),
 			HandlerCtx: a.toolDevStartContext,
 		},
@@ -579,6 +582,9 @@ func (a *App) toolDevStartContext(callCtx context.Context, ctx *sdk.AppCtx, args
 		Framework: strArg(args, "framework"),
 		RunCmd:    strArg(args, "run_cmd"),
 		EnvJSON:   strArg(args, "env_json"),
+
+		DeviceType:  strArg(args, "device_type"),
+		DeviceImage: strArg(args, "image"),
 	})
 	if err != nil {
 		return nil, err

@@ -63,6 +63,15 @@ func (s *devSupervisor) startRemoteRun(ctx *sdk.AppCtx, in startDevInput, srcDir
 	if runner != simulatorAppName {
 		return nil, fmt.Errorf("unknown remote runner %q", runner)
 	}
+	device, err := resolveSimDevice(ctx.AppDB(), in, framework)
+	if err != nil {
+		return nil, err
+	}
+	if device == nil && framework == "ios" {
+		if err := requireNonPhoneDevice(srcDir); err != nil {
+			return nil, err
+		}
+	}
 	if ctx.PlatformAPI() == nil {
 		return nil, errors.New("platform API unavailable; cannot reach the Simulator app")
 	}
@@ -95,14 +104,20 @@ func (s *devSupervisor) startRemoteRun(ctx *sdk.AppCtx, in startDevInput, srcDir
 	if module := mobileHint(in.Repo.EnvJSON, "android_module"); module != "" {
 		input["android_module"] = module
 	}
+	if device != nil {
+		input["device_type"] = device.DeviceType
+		input["image"] = device.Image
+	}
 
 	var out struct {
-		SimID     string `json:"sim_id"`
-		SimRunID  int64  `json:"sim_run_id"`
-		Platform  string `json:"platform"`
-		BundleID  string `json:"bundle_id"`
-		StreamURL string `json:"stream_url"`
-		Status    string `json:"status"`
+		SimID      string `json:"sim_id"`
+		SimRunID   int64  `json:"sim_run_id"`
+		Platform   string `json:"platform"`
+		Family     string `json:"family"`
+		DeviceType string `json:"device_type"`
+		BundleID   string `json:"bundle_id"`
+		StreamURL  string `json:"stream_url"`
+		Status     string `json:"status"`
 	}
 	if err := ctx.PlatformAPI().CallAppResult(simulatorAppName, "sims_run", input, &out); err != nil {
 		// Persist a crashed row so the panel surfaces the failure.
@@ -114,15 +129,25 @@ func (s *devSupervisor) startRemoteRun(ctx *sdk.AppCtx, in startDevInput, srcDir
 		return nil, err
 	}
 
+	name, notice := simDeviceName(out.DeviceType), ""
+	if device != nil && out.DeviceType == "" {
+		// Simulator before 0.2.0 ignores the choice and runs its default.
+		notice = "This Simulator version cannot choose a device, so its default was used. Update Simulator to 0.2.0 or later."
+	} else if device != nil && device.Name != "" && simDeviceName(device.DeviceType) == name {
+		name = device.Name
+	}
 	return dbUpsertDevRun(ctx.AppDB(), DevRun{
-		ProjectID: in.ProjectID,
-		RepoID:    in.Repo.ID,
-		Framework: framework,
-		Runner:    runner,
-		Status:    "live",
-		SimID:     out.SimID,
-		StreamURL: out.StreamURL,
-		StartedAt: time.Now().UTC().Format(time.RFC3339),
+		ProjectID:    in.ProjectID,
+		RepoID:       in.Repo.ID,
+		Framework:    framework,
+		Runner:       runner,
+		Status:       "live",
+		SimID:        out.SimID,
+		StreamURL:    out.StreamURL,
+		DeviceName:   name,
+		DeviceFamily: out.Family,
+		Error:        notice,
+		StartedAt:    time.Now().UTC().Format(time.RFC3339),
 	})
 }
 

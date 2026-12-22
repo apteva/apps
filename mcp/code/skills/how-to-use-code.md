@@ -142,6 +142,11 @@ created as `blank`. No package.json, Git remote, commit, native checkpoint, or
 Git auto-sync is needed. Do not report a preview as ready based only on the
 start response; if it fails, inspect `repos_dev_logs` before choosing a repair.
 
+For an iOS or Android repository, `repos_dev_start` builds and runs the app on
+a Simulator device. It uses the device saved for the repository, else
+Simulator's default. To run on another one, pass `device_type` (and optionally
+`image`) from Simulator's `sims_devices`; this does not change the saved device.
+
 ### Do not confuse Git sync, workspace source transfer, and previews
 
 - `repos_dev_start`, `repos_dev_status`, and `repos_dev_logs` start/check/debug

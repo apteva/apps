@@ -1,3 +1,33 @@
+# Apteva Code 0.22.0
+
+Choose the device an iOS or Android repository runs on, and see its screen.
+
+## Changes
+
+- A Device button next to Run lists Simulator's devices and system versions.
+  The choice is saved for the repository and used by later runs, including
+  runs agents start.
+- `repos_dev_start` takes `device_type` and `image` for a single run. They
+  override the saved device without replacing it.
+- The status line names the device in use, such as "Running on iPhone 17 Pro".
+- Swift packages for Watch, TV or Vision are recognised as mobile
+  repositories. A package with no iPhone or iPad target asks for a device
+  instead of failing in a build for the default iPhone.
+
+## Fixes
+
+- The live device screen showed neither platform: it passed Simulator's stream
+  names (`h264`, `jpeg`) to the browser's video decoder, which rejects both.
+  Code now uses Simulator 0.2.0's screen, which also reconnects and shows the
+  right buttons for each device.
+- The screen could not be opened more than an hour after Run, because the
+  stream link had expired. Code now asks Simulator for a new link.
+
+## Requirements
+
+- Choosing a device needs Simulator 0.2.0. With an earlier version, runs still
+  work on its default device and the run says the choice was ignored.
+
 # Apteva Code 0.21.2
 
 Runs no longer get stuck on a linked workspace that is gone or stopped.

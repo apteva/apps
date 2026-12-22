@@ -1326,7 +1326,7 @@ export default function CodePanel({ projectId, installId }: NativePanelProps) {
                 {showDevLogs ? (
                   <DevLogsView key={devRun?.started_at || selectedSlug} slug={selectedSlug} withParams={withParams} />
                 ) : devRun?.runner === "simulator" && devRun.status === "live" ? (
-                  <RemoteDeviceView run={devRun} />
+                  <RemoteDeviceView key={selectedSlug} run={devRun} slug={selectedSlug} api={api} />
                 ) : !openFile ? (
                   <div className="p-8 text-text-muted text-sm text-center mt-12">
                     Click a file in the tree to view it. + File to create one.

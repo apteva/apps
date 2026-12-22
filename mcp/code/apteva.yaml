@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: code
 display_name: Apteva Code
-version: 0.21.2
+version: 0.22.0
 description: |
   Repositories — named, framework-tagged code workspaces scoped under
   Apteva projects. First-class editing tools modelled on Claude Code:
@@ -11,6 +11,11 @@ description: |
   ZIP import for repository initialization or overlay updates. Native
   repo issues track bugs, feature requests, tasks, comments, and code
   links for agents and humans.
+  v0.22.0 chooses the device iOS and Android repositories run on: a Device
+  button next to Run (saved per repository) and device_type/image on
+  repos_dev_start. The live device screen shows iOS and Android again, the
+  run names its real device, and Watch, TV and Vision Swift packages are
+  recognised. Choosing a device needs Simulator 0.2.0.
   v0.21.2 recovers runs whose linked workspace is gone or stopped: a
   destroyed workspace is replaced with a new one, and an expired or
   suspended one is extended and resumed so unapplied changes are kept.
@@ -323,7 +328,7 @@ provides:
     - name: repos_export_ref
       description: Export the exact source tree at a native Code revision.
     - name: repos_dev_start
-      description: Start a working-tree preview without Git, commits, checkpoints, or Git auto-sync. Auto-detects static index.html even in a blank repo, nextjs / node / go, installs JS dependencies when needed, and accepts run_cmd override. Code transfers source to connected Workspaces. Verify with repos_dev_status; diagnose with repos_dev_logs. Production deploys belong in Deploy.
+      description: Start a working-tree preview without Git, commits, checkpoints, or Git auto-sync. Auto-detects static index.html even in a blank repo, nextjs / node / go, installs JS dependencies when needed, and accepts run_cmd override. iOS and Android repos run on a Simulator device; device_type and image choose it. Code transfers source to connected Workspaces. Verify with repos_dev_status; diagnose with repos_dev_logs. Production deploys belong in Deploy.
     - name: repos_run_command
       description: Run a finite repo command locally or in an optional isolated Workspaces environment, optionally selecting an image plus editable workspace_paths and read-only support_paths, and return exit-code semantics.
     - name: repos_workspace_changes
@@ -443,7 +448,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: code/v0.21.2
+    ref: code/v0.22.0
     entry: mcp/code
   port: 8080
   health_check: /health
