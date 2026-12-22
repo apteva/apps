@@ -1,3 +1,13 @@
+## 1.4.1
+
+- Spaceship purchases: missing admin, tech and billing contacts default to the registrant, and the prepare response shows all four. Spaceship refuses .com registrations without them.
+- A Spaceship rejection (400, 401, 403, 404, 422, 429) now marks the purchase `failed` instead of `unknown`, so a new one can be prepared and confirmed. The HTTP status and reason are saved and returned by `domain_register` and `domain_registration_status`, without contact data. Ambiguous replies stay `unknown` and still block.
+- Add `domain_registration_resolve`, also in the panel, to close a stuck purchase as failed after an ownership check and explicit confirmation. It records who closed it, when, and any separate order.
+- `inspect_ownership:true` returns `owned: false` when the domain is not in the account, instead of an error.
+- Migration 009 adds the provider reason and resolution columns. Purchases are still submitted once per confirmation and never retried.
+
+Validation: Go tests with a stubbed provider and panel browser tests. No live purchase was made.
+
 ## 1.4.0
 
 - Add OVHcloud and Gandi LiveDNS as DNS providers (`dns_provider` compatible slugs `ovhcloud` and `gandi`). Both support list, create, update and delete through `domain_records_*`, and appear in the connection picker.

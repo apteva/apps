@@ -34,20 +34,43 @@ func claimRegistration(ctx *sdk.AppCtx, in *RegistrationIntent, attempted string
 	deliverDomainEvents(ctx, in.ProjectID)
 	return nil
 }
+
+type registrationOutcome struct {
+	Status         string
+	Raw            json.RawMessage
+	Message        string
+	ProviderStatus int
+	ProviderDetail string
+	ResolvedBy     string
+	ResolvedAt     string
+	Reference      string
+	Note           string
+}
+
 func registrationTransition(ctx *sdk.AppCtx, in *RegistrationIntent, status string, raw json.RawMessage, message string) error {
+	return registrationTransitionOutcome(ctx, in, registrationOutcome{Status: status, Raw: raw, Message: message})
+}
+func registrationTransitionOutcome(ctx *sdk.AppCtx, in *RegistrationIntent, out registrationOutcome) error {
+	status := out.Status
 	tx, err := ctx.AppDB().Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	query := `UPDATE registration_intents SET status=?,response_json=?,error_message=?,updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND token=?`
+	query := `UPDATE registration_intents SET status=?,response_json=?,error_message=?,provider_status=?,provider_detail=?,resolved_by=?,resolved_at=?,resolution_reference=?,resolution_note=?,updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND token=?`
 	if status == "cancelled" || status == "expired" {
 		query += ` AND status='prepared'`
 	}
 	if status == "failed" || status == "unknown" {
 		query += ` AND status NOT IN ('succeeded','cancelled','expired')`
 	}
-	res, err := tx.Exec(query, status, string(raw), message, in.ProjectID, in.Token)
+	args := []any{status, string(out.Raw), out.Message, out.ProviderStatus, out.ProviderDetail, out.ResolvedBy, out.ResolvedAt, out.Reference, out.Note, in.ProjectID, in.Token}
+	if out.ResolvedBy != "" {
+		// A manual close must not race a poll, resume or late reply.
+		query += ` AND status=? AND operation_id='' AND CAST(updated_at AS TEXT)=?`
+		args = append(args, in.Status, in.UpdatedAt)
+	}
+	res, err := tx.Exec(query, args...)
 	if err != nil {
 		return err
 	}
@@ -59,7 +82,14 @@ func registrationTransition(ctx *sdk.AppCtx, in *RegistrationIntent, status stri
 		return errors.New("purchase state changed; transition not permitted")
 	}
 	topic := "domain.registration." + status
-	if err = queueDomainEvent(tx, in.ProjectID, in.Domain, topic, "registration:"+in.Token+":"+status, map[string]any{"provider": in.Provider, "connection_id": in.ConnectionID, "status": status}); err != nil {
+	data := map[string]any{"provider": in.Provider, "connection_id": in.ConnectionID, "status": status}
+	if out.ProviderStatus != 0 {
+		data["provider_status"] = out.ProviderStatus
+	}
+	if out.ResolvedBy != "" {
+		data["resolved_manually"] = true
+	}
+	if err = queueDomainEvent(tx, in.ProjectID, in.Domain, topic, "registration:"+in.Token+":"+status, data); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {

@@ -132,7 +132,7 @@ func (a *App) toolDomainRegistrationPrepare(ctx *sdk.AppCtx, args map[string]any
 }
 
 func registrationDetails(in *RegistrationIntent) map[string]any {
-	return map[string]any{"confirmation_token": in.Token, "domain": in.Domain, "years": in.Years, "auto_renew": in.AutoRenew, "whois_privacy": in.WhoisPrivacy, "provider": in.Provider, "connection_id": in.ConnectionID, "price": in.Price, "cost_cents": in.CostCents, "currency": in.Currency, "expires_at": in.ExpiresAt.Format(time.RFC3339), "status": in.Status, "error": in.Error, "attempted_at": in.AttemptedAt, "billing_mode": in.BillingMode, "operation_id": in.OperationID, "options": in.RequestJSON}
+	return map[string]any{"confirmation_token": in.Token, "domain": in.Domain, "years": in.Years, "auto_renew": in.AutoRenew, "whois_privacy": in.WhoisPrivacy, "provider": in.Provider, "connection_id": in.ConnectionID, "price": in.Price, "cost_cents": in.CostCents, "currency": in.Currency, "expires_at": in.ExpiresAt.Format(time.RFC3339), "status": in.Status, "error": in.Error, "attempted_at": in.AttemptedAt, "billing_mode": in.BillingMode, "operation_id": in.OperationID, "options": in.RequestJSON, "provider_status": in.ProviderStatus, "provider_detail": in.ProviderDetail, "rate_limited": in.ProviderStatus == 429, "resolved_by": in.ResolvedBy, "resolved_at": in.ResolvedAt, "other_order_reference": in.ResolutionReference, "resolution_note": in.ResolutionNote}
 }
 
 func (a *App) toolDomainRegister(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -168,7 +168,7 @@ func (a *App) toolDomainRegister(ctx *sdk.AppCtx, args map[string]any) (any, err
 			return nil, apiError(409, "inspect registration status; an unresolved purchase requires explicit resume of this same token")
 		}
 		attempted, err := time.Parse(time.RFC3339, in.AttemptedAt)
-		if err != nil || now.Sub(attempted) > 23*time.Hour {
+		if err != nil || now.Sub(attempted) > porkbunResumeWindow {
 			return nil, apiError(409, "provider idempotency window unavailable; inspect ownership and contact the registrar before another purchase")
 		}
 		lastAttempt, _ := time.Parse(time.RFC3339, in.UpdatedAt)
@@ -279,15 +279,11 @@ func (a *App) registrationStatusWithContext(parent context.Context, ctx *sdk.App
 			if err != nil {
 				return nil, err
 			}
-			var row map[string]any
-			if bound.AppSlug == "spaceship" {
-				row, err = spaceshipOwnedDomain(ctx, bound, in.Domain, parent)
-			} else {
-				row, err = porkbunOwnedDomain(ctx, bound, in.Domain)
-			}
+			row, owned, err := registrarOwnership(ctx, bound, in.Domain, parent)
 			if err != nil {
 				return nil, err
 			}
+			result["owned"] = owned
 			result["ownership"] = row
 			result["ownership_note"] = "Ownership alone does not prove which purchase charged the account."
 		}

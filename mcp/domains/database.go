@@ -135,11 +135,13 @@ func dbRegistrationIntentGet(db *sql.DB, pid, token string) (*RegistrationIntent
 	var raw, expires, result, request string
 	err := db.QueryRow(`SELECT token, project_id, domain, years, auto_renew, whois_privacy,
 		coupon, notes, provider_slug, connection_id, price, currency, status,
-		response_json, error_message, expires_at, cost_cents, result_json, attempted_at, CAST(updated_at AS TEXT), request_json, billing_mode, operation_id
+		response_json, error_message, expires_at, cost_cents, result_json, attempted_at, CAST(updated_at AS TEXT), request_json, billing_mode, operation_id,
+		provider_status, provider_detail, resolved_by, resolved_at, resolution_reference, resolution_note
 		FROM registration_intents WHERE project_id=? AND token=?`, pid, token).Scan(
 		&in.Token, &in.ProjectID, &in.Domain, &in.Years, &autoRenew, &privacy,
 		&in.Coupon, &in.Notes, &in.Provider, &in.ConnectionID, &in.Price, &in.Currency,
-		&in.Status, &raw, &in.Error, &expires, &in.CostCents, &result, &in.AttemptedAt, &in.UpdatedAt, &request, &in.BillingMode, &in.OperationID)
+		&in.Status, &raw, &in.Error, &expires, &in.CostCents, &result, &in.AttemptedAt, &in.UpdatedAt, &request, &in.BillingMode, &in.OperationID,
+		&in.ProviderStatus, &in.ProviderDetail, &in.ResolvedBy, &in.ResolvedAt, &in.ResolutionReference, &in.ResolutionNote)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

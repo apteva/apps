@@ -529,6 +529,12 @@ function RegisterDomainPane({
     null,
   );
   const [intent, setIntent] = useState<RegistrationIntent | null>(null);
+  const [noOrder, setNoOrder] = useState(false);
+  const [otherOrder, setOtherOrder] = useState("");
+  useEffect(() => {
+    setNoOrder(false);
+    setOtherOrder("");
+  }, [intent?.confirmation_token]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const boundConnections = connections.filter(
@@ -647,8 +653,8 @@ function RegisterDomainPane({
     setErr("");
     try {
       if (intent.provider === "spaceship" && intent.status === "unknown") {
-        await callTool("domain_registration_status", {confirmation_token: intent.confirmation_token, inspect_ownership: true});
-        setErr("Submission outcome is unknown. Check your Spaceship account or contact support; this purchase will not be resubmitted.");
+        const status = await callTool("domain_registration_status", {confirmation_token: intent.confirmation_token, inspect_ownership: true});
+        setErr(`${status.owned ? "This domain is in your Spaceship account." : "This domain is not in your Spaceship account."} The outcome of this submission is still unknown; it will not be resubmitted.`);
         return;
       }
       const result = await callTool("domain_register", {
@@ -658,7 +664,6 @@ function RegisterDomainPane({
       if (result.registered === false) {
         const status = await callTool("domain_registration_status", {confirmation_token: intent.confirmation_token});
         setIntent(status as unknown as RegistrationIntent);
-        if (status.status === "failed") setErr("Spaceship reported registration failure. Close this dialog and inspect your account before preparing another purchase.");
         await loadPending();
         return;
       }
@@ -678,6 +683,25 @@ function RegisterDomainPane({
       } catch {
         /* Keep original token for safe recovery. */
       }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const closeAsFailed = async () => {
+    if (!intent) return;
+    setBusy(true);
+    setErr("");
+    try {
+      const closed = await callTool("domain_registration_resolve", {
+        confirmation_token: intent.confirmation_token,
+        confirm_no_order_or_charge: noOrder,
+        ...(otherOrder.trim() ? { other_order_reference: otherOrder.trim() } : {}),
+      });
+      setIntent(closed as unknown as RegistrationIntent);
+      await loadPending();
+    } catch (e) {
+      setErr((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -927,9 +951,44 @@ function RegisterDomainPane({
                 </span>
               </div>
             )}
-            <p className="text-yellow-300">
-              This action spends real money and cannot be undone.
-            </p>
+            {intent.status !== "prepared" && intent.error && (
+              <div className="text-xs text-red-400">{intent.error}</div>
+            )}
+            {!intent.operation_id && ["unknown", "processing"].includes(intent.status ?? "") && (
+              <div className="border-t border-border pt-2 space-y-2">
+                <label className="flex gap-2">
+                  <input
+                    type="checkbox"
+                    checked={noOrder}
+                    onChange={(e) => setNoOrder(e.target.checked)}
+                    disabled={busy}
+                  />
+                  I checked the registrar account: this submission created no order or charge.
+                </label>
+                <Field label="Separate order that bought this domain, if any">
+                  <input
+                    aria-label="Separate order reference"
+                    className={inputCls}
+                    value={otherOrder}
+                    onChange={(e) => setOtherOrder(e.target.value)}
+                    disabled={busy}
+                  />
+                </Field>
+                <button
+                  type="button"
+                  className="text-accent"
+                  disabled={busy || !noOrder}
+                  onClick={closeAsFailed}
+                >
+                  Close order as failed
+                </button>
+              </div>
+            )}
+            {intent.status === "prepared" && (
+              <p className="text-yellow-300">
+                This action spends real money and cannot be undone.
+              </p>
+            )}
             {err && <div className="text-xs text-red-400">{err}</div>}
           </div>
         </ConfirmDialog>

@@ -16,6 +16,7 @@ let delayAlpha = false;
 let needsMailMode = false;
 let spaceshipMode = false;
 let spaceshipSubmitted = false;
+let stuckOrder = false;
 let storedValuation = false;
 let activeListing = false;
 let soldListing = false;
@@ -128,6 +129,11 @@ beforeAll(async () => {
           if (body.tool === "domain_registration_prepare") return Response.json(purchase);
           if (body.tool === "domain_register") {spaceshipSubmitted=true; return Response.json({registered:false,status:"processing",operation_id:"operation123"})}
           if (body.tool === "domain_registration_status") return Response.json(body.args.confirmation_token ? {...purchase,operation_id:"operation123"} : {intents:[]});
+        }
+        if (stuckOrder) {
+          const order = {confirmation_token:"stuck-token",status:"unknown",domain:"stuck.example",provider:"spaceship",connection_id:1,years:1,auto_renew:false,whois_privacy:true,billing_mode:"account_rate",error:"Spaceship purchase outcome unknown (HTTP 503)",options:{contacts:{}},expires_at:"2030-01-01T00:00:00Z"};
+          if (body.tool === "domain_registration_resolve") {stuckOrder=false; return Response.json({...order,status:"failed",error:"Closed manually: no order or charge from this submission."})}
+          if (body.tool === "domain_registration_status") return Response.json(body.args.confirmation_token ? {...order,owned:false} : {intents:[order]});
         }
         if (body.tool === "domain_registration_status")
           return Response.json({ intents: [] });
@@ -414,6 +420,27 @@ test("Spaceship purchase shows account-rate consent and keeps accepted operation
    expect(calls.some(c=>c.tool==="domain_estimate_start"||c.tool==="domain_register")).toBe(false);
   }finally{storedValuation=false;await page.close()}
  });
+
+test("a stuck order needs confirmation before it is closed and is never bought again", async () => {
+  stuckOrder=true;calls.length=0;const page=await loadPage();
+  try {
+    await page.getByRole("button",{name:"Register",exact:true}).click();
+    await page.getByRole("button",{name:/stuck\.example/}).click();
+    const dialog=page.getByRole("dialog");await dialog.waitFor();
+    expect(await dialog.textContent()).toContain("HTTP 503");
+    await dialog.getByRole("button",{name:"Check purchase status",exact:true}).click();
+    await dialog.getByText(/not in your Spaceship account/).waitFor();
+    const close=dialog.getByRole("button",{name:"Close order as failed",exact:true});
+    expect(await close.isDisabled()).toBe(true);
+    await dialog.getByRole("checkbox").check();
+    await dialog.getByLabel("Separate order reference",{exact:true}).fill("order-9");
+    await close.click();
+    await dialog.getByText(/Closed manually/).waitFor();
+    const resolved=calls.find(c=>c.tool==="domain_registration_resolve");
+    expect(resolved.args).toMatchObject({confirmation_token:"stuck-token",confirm_no_order_or_charge:true,other_order_reference:"order-9"});
+    expect(calls.some(c=>c.tool==="domain_register")).toBe(false);
+  } finally {stuckOrder=false;await page.close()}
+});
 
 test("listing status and price survive a panel reload without publishing",async()=>{
  activeListing=true;calls.length=0;const page=await loadPage();

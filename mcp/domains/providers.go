@@ -112,7 +112,7 @@ func providerCall(ctx *sdk.AppCtx, bound *sdk.BoundIntegration, tool string, pay
 			body = string(res.Data)
 			status = res.Status
 		}
-		return nil, apiError(502, fmt.Sprintf("%s non-2xx status %d: %s", diag, status, truncate(body, 400)))
+		return nil, &responseError{Code: 502, ProviderStatus: status, Message: fmt.Sprintf("%s non-2xx status %d: %s", diag, status, truncate(body, 400))}
 	}
 	if bound != nil && bound.AppSlug == "porkbun" {
 		if err := porkbunResponseError(res.Data); err != nil {
