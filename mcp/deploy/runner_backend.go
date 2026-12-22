@@ -77,6 +77,24 @@ type runnerJobResponse struct {
 
 type runnerBuildBackend struct{}
 
+const runnerFeatureEmbeddedProfiles = "embedded_profiles"
+
+func requireRunnerFeature(ctx context.Context, cfg cloudBuildConfig, feature string) error {
+	var health struct {
+		Version  string   `json:"version"`
+		Features []string `json:"features"`
+	}
+	if _, err := runnerDoJSON(ctx, cfg, http.MethodGet, "/health", nil, &health); err != nil {
+		return fmt.Errorf("check runner version: %w", err)
+	}
+	for _, item := range health.Features {
+		if item == feature {
+			return nil
+		}
+	}
+	return fmt.Errorf("runner %s cannot sign an app with extensions or a Watch app; update it to Deploy %s", defaultStr(health.Version, "(unknown version)"), instanceRunnerVersion)
+}
+
 func (runnerBuildBackend) Name() string { return buildBackendRunner }
 
 func (runnerBuildBackend) Submit(ctx context.Context, _ *sdk.BoundIntegration, cfg cloudBuildConfig, d *Deployment, build *Build, capsule *sourceCapsule) (*externalBuildJob, error) {
@@ -111,6 +129,14 @@ func (runnerBuildBackend) Submit(ctx context.Context, _ *sdk.BoundIntegration, c
 			MachineClass: resolvedMachineClass(cfg), SoftwareVersions: cfg.SoftwareVersions,
 		},
 		Credentials: credentials,
+	}
+	// An Instances host always runs this version's runner. A runner that someone
+	// installed by hand may be older and would sign every part with one profile.
+	if credentials.IOSSigning[embeddedProfilesField] != "" && cfg.InstanceID == 0 {
+		if err := requireRunnerFeature(ctx, cfg, runnerFeatureEmbeddedProfiles); err != nil {
+			clearRunnerCredentials(&request.Credentials)
+			return nil, err
+		}
 	}
 	var response runnerJobResponse
 	raw, err := runnerDoJSON(ctx, cfg, http.MethodPost, "/v1/jobs", request, &response)

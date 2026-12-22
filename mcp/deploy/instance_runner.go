@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-const instanceRunnerVersion = "0.35.2"
+const instanceRunnerVersion = "0.36.0"
 
 var instanceRunnerHashes = map[string]string{}
 var instanceRunnerLocks sync.Map

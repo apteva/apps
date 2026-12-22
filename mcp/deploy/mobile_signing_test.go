@@ -281,7 +281,7 @@ func (p *mobileSigningPlatform) ExecuteIntegrationTool(_ int64, tool string, inp
 	return &sdk.ExecuteResult{Success: true, Status: http.StatusOK, Data: data}, nil
 }
 
-func newIOSSigningDeployment(t *testing.T, platform *mobileSigningPlatform) (*sdk.AppCtx, *Deployment) {
+func newIOSSigningDeployment(t *testing.T, platform sdk.PlatformClient) (*sdk.AppCtx, *Deployment) {
 	t.Helper()
 	t.Setenv(mobileSigningVaultKeyFileEnv, filepath.Join(t.TempDir(), "vault-key"))
 	ctx := tk.NewAppCtx(t, "apteva.yaml", tk.WithProjectID("p1"), tk.WithPlatform(platform))
