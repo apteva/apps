@@ -32,7 +32,7 @@ func TestEmbeddedManifest_Valid(t *testing.T) {
 	// Tool list count — bump when adding/removing tools. Keeping this
 	// pinned is the cheapest way to catch "I added a tool to the
 	// manifest but forgot the handler" (and vice versa) across chunks.
-	wantTools := 12
+	wantTools := 13
 	if got := len(m.Provides.MCPTools); got != wantTools {
 		t.Errorf("expected %d MCP tools in manifest, got %d", wantTools, got)
 	}

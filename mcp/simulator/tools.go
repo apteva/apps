@@ -23,6 +23,7 @@ import (
 func (a *App) MCPTools() []sdk.Tool {
 	return []sdk.Tool{
 		a.toolSimsCapabilities(),
+		a.toolSimsDevices(),
 		a.toolSimsList(),
 		a.toolSimsBoot(),
 		a.toolSimsShutdown(),
@@ -164,7 +165,7 @@ func (a *App) toolSimsList() sdk.Tool {
 func (a *App) toolSimsBoot() sdk.Tool {
 	return sdk.Tool{
 		Name:        "sims_boot",
-		Description: "Boot an emulator (android) or Simulator (ios). Auto-creates a device matching the requested image + device_type if none exists. Reuses an already-booted device when one matches.",
+		Description: "Boot an emulator (android) or Simulator (ios: iPhone, iPad, Watch, TV or Vision). Call sims_devices for the available models. Auto-creates a device matching the requested image + device_type if none exists. Reuses an already-booted device when one matches.",
 		InputSchema: schemaObject(map[string]any{
 			"platform": map[string]any{
 				"type":        "string",
@@ -173,11 +174,11 @@ func (a *App) toolSimsBoot() sdk.Tool {
 			},
 			"image": map[string]any{
 				"type":        "string",
-				"description": "Android: sdkmanager system-image identifier. iOS: simctl runtime id. Empty = use install config default.",
+				"description": "Android: sdkmanager system-image identifier. iOS: runtime id such as iOS-27-3 or watchOS-27-3. Empty = install default, or the newest installed system for the device.",
 			},
 			"device_type": map[string]any{
 				"type":        "string",
-				"description": "Android: avdmanager device profile. iOS: simctl device-type id. Empty = use install config default.",
+				"description": "Android: avdmanager device profile. iOS: device_type or name from sims_devices. Empty = use install config default.",
 			},
 			"host_id": map[string]any{"type": "integer", "description": "Optional Instances host override. 0 runs locally."},
 		}, []string{"platform"}),
@@ -191,19 +192,8 @@ func (a *App) handleSimsBoot(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if err := a.capabilityCheckForHost(ctx, platform, hostID, false, false); err != nil {
 		return nil, err
 	}
-	image := strArg(args, "image")
-	deviceType := strArg(args, "device_type")
-	switch platform {
-	case "android":
-		image = valueOrConfigDefault(ctx, image, "android_image")
-		deviceType = valueOrConfigDefault(ctx, deviceType, "android_device_type")
-		return a.bootOnHost(ctx, platform, image, deviceType, hostID)
-	case "ios":
-		image = valueOrConfigDefault(ctx, image, "ios_runtime")
-		deviceType = valueOrConfigDefault(ctx, deviceType, "ios_device_type")
-		return a.bootOnHost(ctx, platform, image, deviceType, hostID)
-	}
-	return nil, fmt.Errorf("platform %q invalid", platform)
+	image, deviceType := bootDefaults(ctx, platform, strArg(args, "image"), strArg(args, "device_type"))
+	return a.bootOnHost(ctx, platform, image, deviceType, hostID)
 }
 
 // bootIOS resolves runtime + device_type identifiers, ensures a
@@ -221,21 +211,20 @@ func (a *App) bootIOS(ctx *sdk.AppCtx, runtime, deviceType string) (sim *Sim, er
 
 	cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	udid, err := ensureIOSDevice(cctx, deviceType, runtime)
+	target, err := ensureIOSDevice(cctx, deviceType, runtime)
 	if err != nil {
 		return nil, err
 	}
-	if existing, _ := dbGetSim(ctx.AppDB(), udid); existing != nil && existing.Status == "booted" {
+	if existing, _ := dbGetSim(ctx.AppDB(), target.UDID); existing != nil && existing.Status == "booted" {
 		if a.sup.probeAlive(*existing) {
 			return existing, nil
 		}
-		_ = dbUpdateSim(ctx.AppDB(), udid, map[string]any{"status": "shutdown", "pid": 0})
+		_ = dbUpdateSim(ctx.AppDB(), target.UDID, map[string]any{"status": "shutdown", "pid": 0})
 	}
-	if err := a.enforceSimCapacity(ctx, udid); err != nil {
+	if err := a.enforceSimCapacity(ctx, target.UDID); err != nil {
 		return nil, err
 	}
-	resolvedRuntime, _ := resolveIOSRuntime(cctx, runtime)
-	return bootIOSSim(ctx, a.sup, udid, deviceType, resolvedRuntime)
+	return bootIOSSim(ctx, a.sup, target.UDID, target.DeviceType, target.Runtime)
 }
 
 // bootAndroid: ensure an AVD exists, boot it, return the Sim row.

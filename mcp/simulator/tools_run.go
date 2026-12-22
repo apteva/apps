@@ -18,13 +18,16 @@ import (
 func (a *App) toolSimsRun() sdk.Tool {
 	return sdk.Tool{
 		Name:        "sims_run",
-		Description: "Boot a sim if needed, build the source archive, install, launch, and return a live stream URL. The one-call entry point the Code app uses for an iOS/Android repo.",
+		Description: "Boot a sim if needed, build the source archive, install, launch, and return a live stream URL. Choose the device with sim_id or device_type; to check several, call once per device. The one-call entry point the Code app uses for an iOS/Android repo.",
 		InputSchema: schemaObject(map[string]any{
 			"framework":      map[string]any{"type": "string", "enum": []string{"android", "ios"}, "description": "Required."},
 			"source_tgz_b64": map[string]any{"type": "string", "description": "Required. base64(gzip(tar)) of the repo source."},
+			"sim_id":         map[string]any{"type": "string", "description": "Optional. Run on this device from sims_list; boots it if needed."},
+			"device_type":    map[string]any{"type": "string", "description": "Optional. Run on this model from sims_devices; reuses or boots it. Empty sim_id and device_type = a running default-type device, or the install default."},
+			"image":          map[string]any{"type": "string", "description": "Optional system version (runtime id) for device_type. Empty = newest that fits."},
 			"source_app":     map[string]any{"type": "string", "description": "Caller tag — 'code' | 'manual'. Default 'manual'."},
 			"source_ref":     map[string]any{"type": "string", "description": "Caller correlation id (repo_id when source_app=code)."},
-			"ios_scheme":     map[string]any{"type": "string", "description": "iOS only. Empty = first scheme from xcodebuild -list."},
+			"ios_scheme":     map[string]any{"type": "string", "description": "iOS only. Empty = first scheme, or one named after the device for Watch, TV and Vision."},
 			"android_module": map[string]any{"type": "string", "description": "Android only. Gradle module producing the APK. Empty = app."},
 			"build_cmd":      map[string]any{"type": "string", "description": "Shell override for the build step. Wins over scheme/module."},
 			"host_id":        map[string]any{"type": "integer", "description": "Optional Instances host override. 0 runs locally."},
@@ -38,7 +41,10 @@ func (a *App) handleSimsRun(callCtx context.Context, ctx *sdk.AppCtx, args map[s
 	if framework != "android" && framework != "ios" {
 		return nil, fmt.Errorf("framework must be android or ios, got %q", framework)
 	}
-	hostID := resolvedHostID(ctx, args, framework)
+	target, hostID, err := a.resolveTarget(ctx, args, framework)
+	if err != nil {
+		return nil, err
+	}
 	if err := a.capabilityCheckForHost(ctx, framework, hostID, true, true); err != nil {
 		return nil, err
 	}
@@ -48,7 +54,7 @@ func (a *App) handleSimsRun(callCtx context.Context, ctx *sdk.AppCtx, args map[s
 	}
 
 	// 1. Boot-if-needed.
-	sim, err := a.ensureBootedSimOnHost(ctx, framework, hostID)
+	sim, err := a.bootTarget(ctx, framework, hostID, target)
 	if err != nil {
 		return nil, fmt.Errorf("boot: %w", err)
 	}
@@ -88,6 +94,7 @@ func (a *App) handleSimsRun(callCtx context.Context, ctx *sdk.AppCtx, args map[s
 		BuildCmd:     strArg(args, "build_cmd"),
 		SimUDID:      sim.NativeID(),
 		SimRunID:     run.ID,
+		Family:       sim.Family(),
 	})
 	if err != nil {
 		a.failRun(ctx, run.ID, "build: "+err.Error())
@@ -119,6 +126,8 @@ func (a *App) handleSimsRun(callCtx context.Context, ctx *sdk.AppCtx, args map[s
 		"sim_id":      sim.ID,
 		"sim_run_id":  run.ID,
 		"platform":    sim.Platform,
+		"family":      sim.Family(),
+		"device_type": sim.DeviceType,
 		"bundle_id":   br.BundleID,
 		"artifact_id": artifactID,
 		"runner":      sim.RunnerKind,
@@ -145,7 +154,9 @@ func (a *App) toolSimsBuild() sdk.Tool {
 		InputSchema: schemaObject(map[string]any{
 			"framework":      map[string]any{"type": "string", "enum": []string{"android", "ios"}, "description": "Required."},
 			"source_tgz_b64": map[string]any{"type": "string", "description": "Required. base64(gzip(tar)) of the repo source."},
-			"sim_id":         map[string]any{"type": "string", "description": "Target a specific booted sim. Empty = reuse/boot one."},
+			"sim_id":         map[string]any{"type": "string", "description": "Optional. Run on this device from sims_list; boots it if needed."},
+			"device_type":    map[string]any{"type": "string", "description": "Optional. Run on this model from sims_devices; reuses or boots it. Empty sim_id and device_type = a running default-type device, or the install default."},
+			"image":          map[string]any{"type": "string", "description": "Optional system version (runtime id) for device_type. Empty = newest that fits."},
 			"ios_scheme":     map[string]any{"type": "string", "description": "iOS only."},
 			"android_module": map[string]any{"type": "string", "description": "Android only."},
 			"build_cmd":      map[string]any{"type": "string", "description": "Shell override."},
@@ -153,30 +164,18 @@ func (a *App) toolSimsBuild() sdk.Tool {
 		}, []string{"framework", "source_tgz_b64"}),
 		HandlerCtx: func(callCtx context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 			framework := strArg(args, "framework")
-			hostID := resolvedHostID(ctx, args, framework)
+			target, hostID, err := a.resolveTarget(ctx, args, framework)
+			if err != nil {
+				return nil, err
+			}
 			if err := a.capabilityCheckForHost(ctx, framework, hostID, true, false); err != nil {
 				return nil, err
 			}
-			// Resolve a destination sim. A specific sim_id wins; else
-			// reuse/boot one. Both platforms key the run to a real
-			// sims row so the FK holds and iOS gets its build
-			// destination.
-			var sim *Sim
-			if id := strArg(args, "sim_id"); id != "" {
-				s, err := dbGetProjectSim(ctx, args, id)
-				if err != nil {
-					return nil, err
-				}
-				if s == nil || s.Status != "booted" || s.InstanceID != hostID {
-					return nil, fmt.Errorf("sim %q not booted", id)
-				}
-				sim = s
-			} else {
-				s, err := a.ensureBootedSimOnHost(ctx, framework, hostID)
-				if err != nil {
-					return nil, err
-				}
-				sim = s
+			// Both platforms key the run to a real sims row so the FK
+			// holds and iOS gets its build destination.
+			sim, err := a.bootTarget(ctx, framework, hostID, target)
+			if err != nil {
+				return nil, err
 			}
 			unlockRun := a.lockSimRun(sim.ID)
 			defer unlockRun()
@@ -195,7 +194,7 @@ func (a *App) toolSimsBuild() sdk.Tool {
 			br, artifactID, err := a.buildForSim(callCtx, ctx, sim, buildParams{
 				Framework: framework, SourceTGZB64: strArg(args, "source_tgz_b64"),
 				Module: strArg(args, "android_module"), Scheme: strArg(args, "ios_scheme"),
-				BuildCmd: strArg(args, "build_cmd"), SimUDID: sim.NativeID(), SimRunID: run.ID,
+				BuildCmd: strArg(args, "build_cmd"), SimUDID: sim.NativeID(), SimRunID: run.ID, Family: sim.Family(),
 			})
 			if err != nil {
 				a.failRun(ctx, run.ID, err.Error())

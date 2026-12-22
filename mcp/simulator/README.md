@@ -9,10 +9,27 @@ Called by the **Code** app on `repos_dev_start` when it detects an
 iOS/Android repo; also usable standalone (Simulator panel) for any flow
 that produces a mobile artifact.
 
-The standalone panel can now run source archives directly: pick
-Android or iOS, upload a `.zip`, `.tar.gz`, or `.tgz`, then the sidecar
-boots a device if needed, builds, installs, launches, and opens live
-view.
+The standalone panel can run source archives directly: pick Android or
+iOS, choose one or more devices, and upload a `.zip`, `.tar.gz`, or `.tgz`.
+The sidecar boots each device if needed, builds, installs and launches.
+Several devices run one after another with a screenshot of each. Devices the
+run started are shut down before the next one, and the last stays on.
+
+## Choosing a device
+
+`sims_devices` and the **Boot device** panel list the models a host can run
+with their installed system versions. Every device has a `family`: `iphone`,
+`ipad`, `watch`, `tv`, `vision` or `android`. `platform` stays `ios` for all
+Apple devices.
+
+`sims_run` and `sims_build` accept either `sim_id` for a known device, or
+`device_type` with an optional `image` (system version). Without them, they
+reuse a running device of the default type or boot the install default. A
+running Watch, TV or Vision device is never used for an iPhone app.
+
+The family selects the system version, Xcode destination and build output.
+When `ios_scheme` is empty, Watch, TV and Vision builds prefer a scheme named
+after the device. Watch, TV and Vision controls depend on IDB support.
 
 ## Host requirements
 
@@ -128,6 +145,7 @@ GitHub Releases. Verify the assets before advertising the update in the registry
 | Tool | Purpose |
 |---|---|
 | `sims_capabilities` | Per-platform availability + missing-dep hints |
+| `sims_devices` | Device models and system versions each host can run |
 | `sims_list` | Sims known to the project |
 | `sims_boot` | Boot an emulator/Simulator locally or on optional `host_id` (auto-creates a device) |
 | `sims_shutdown` | Shut a sim down (idempotent) |
