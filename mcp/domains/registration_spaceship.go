@@ -55,6 +55,13 @@ func (a *App) prepareSpaceshipRegistration(ctx *sdk.AppCtx, args map[string]any,
 	if !spaceshipContactID.MatchString(strArg(contacts, "registrant")) {
 		return nil, errors.New("registrant contact ID required")
 	}
+	// Spaceship can require all four roles (confirmed for .com). Send them
+	// explicitly so the user confirms exactly what is submitted.
+	complete := map[string]any{"admin": contacts["registrant"], "tech": contacts["registrant"], "billing": contacts["registrant"]}
+	for key, v := range contacts {
+		complete[key] = v
+	}
+	contacts = complete
 	unlock, err := acquireDNSMutation(ctx.Done(), "registration:"+pid+":"+domain)
 	if err != nil {
 		return nil, err
@@ -145,7 +152,7 @@ func (a *App) registerSpaceshipIntent(ctx *sdk.AppCtx, in *RegistrationIntent) (
 		return a.pollSpaceshipRegistration(ctx, in)
 	}
 	if in.Status != "prepared" {
-		return nil, apiError(409, "Spaceship submission must not be repeated; inspect the saved operation or account and contact Spaceship support")
+		return nil, apiError(409, "Spaceship submission must not be repeated; inspect its status and the Spaceship account. domain_registration_resolve closes an order that was never placed")
 	}
 	if time.Now().UTC().After(in.ExpiresAt) {
 		if err := registrationTransition(ctx, in, "expired", nil, "confirmation expired"); err != nil {
@@ -178,11 +185,7 @@ func (a *App) registerSpaceshipIntent(ctx *sdk.AppCtx, in *RegistrationIntent) (
 		_ = json.Unmarshal(result.Data, &envelope)
 	}
 	if !spaceshipOperationID.MatchString(envelope.OperationID) {
-		message := "Spaceship purchase outcome unknown; do not resubmit. Check account/support (integration must preserve spaceship-async-operationid)."
-		if err = registrationTransition(ctx, in, "unknown", nil, message); err != nil {
-			return nil, err
-		}
-		return nil, apiError(502, message)
+		return spaceshipSubmissionFailed(ctx, in, result, callErr, payload)
 	}
 	in.OperationID = envelope.OperationID
 	in.Status = "processing"

@@ -69,9 +69,17 @@ type DomainRegistrationRequest struct {
 }
 
 type RegistrationIntent struct {
-	RequestJSON  json.RawMessage
-	BillingMode  string
-	OperationID  string
+	RequestJSON json.RawMessage
+	BillingMode string
+	OperationID string
+
+	ProviderStatus      int
+	ProviderDetail      string
+	ResolvedBy          string
+	ResolvedAt          string
+	ResolutionReference string
+	ResolutionNote      string
+
 	CostCents    int64
 	Result       json.RawMessage
 	AttemptedAt  string

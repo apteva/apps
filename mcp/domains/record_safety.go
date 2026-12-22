@@ -15,10 +15,12 @@ import (
 type responseError struct {
 	Code    int
 	Message string
+	// ProviderStatus is set only when the provider itself replied.
+	ProviderStatus int
 }
 
 func (e *responseError) Error() string        { return e.Message }
-func apiError(code int, message string) error { return &responseError{code, message} }
+func apiError(code int, message string) error { return &responseError{Code: code, Message: message} }
 func errorStatus(err error) int {
 	var e *responseError
 	if errors.As(err, &e) {

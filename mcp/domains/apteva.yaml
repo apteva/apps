@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: domains
 display_name: Domains
-version: 1.4.0
+version: 1.4.1
 description: |
   DNS + domain inventory and registrar workflows for Apteva projects.
   Other apps that need to write DNS records (messaging for SES
@@ -116,6 +116,7 @@ provides:
     - { name: domain_update, description: "Update metadata or explicitly change/unbind a DNS connection." }
     - { name: domain_sync, description: "Refresh domain registration expiry from Porkbun." }
     - { name: domain_registration_status, description: "Inspect, cancel unsubmitted purchases, and read ownership for recovery." }
+    - { name: domain_registration_resolve, description: "Close a stuck purchase as failed after an ownership check and explicit confirmation that it created no order or charge. Never buys or retries." }
     - { name: domain_dns_recovery, description: "Inspect and reconcile interrupted DNS replacements without DNS writes." }
     # local inventory
     - { name: domain_add,            description: "Register a domain with this app. By default the bound DNS provider is probed and pinned; pass skip_validation:true to bypass the probe, and use_default_connection:false to keep an external domain unbound. Args: name, connection_id?, registrar?, dns_provider?, notes?, skip_validation?, use_default_connection?." }
@@ -124,7 +125,7 @@ provides:
     - { name: domain_get,            description: "Fetch one domain's local record. Args: name." }
     # registrar operations
     - { name: domain_availability_check, description: "Check domain or domains[] (max 50) for registration availability, optional provider prices and per-domain errors. Safe/read-only. Args: domain?, domains?, connection_id?." }
-    - { name: domain_registration_prepare, description: "Prepare an expiring registration intent after a provider availability check. Present the returned quote or account-rate billing terms to the user and obtain explicit confirmation before calling domain_register. Args: domain, years?, auto_renew?, whois_privacy?, connection_id?, notes?, contacts?, accept_account_rate?." }
+    - { name: domain_registration_prepare, description: "Prepare an expiring registration intent after a provider availability check. Present the returned quote or account-rate billing terms to the user and obtain explicit confirmation before calling domain_register. Spaceship admin, tech and billing contacts default to the registrant. Args: domain, years?, auto_renew?, whois_privacy?, connection_id?, notes?, contacts?, accept_account_rate?." }
     - { name: domain_pricing_get,    description: "Fetch registrar pricing, optionally for one TLD. Args: tld?, connection_id?." }
     - { name: domain_register,       description: "Register a domain from a prepared intent. This spends real money. Requires confirmation_token from domain_registration_prepare after explicit user confirmation; completed-token retries are idempotent." }
     # DNS record CRUD via the bound provider
