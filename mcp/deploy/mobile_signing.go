@@ -179,6 +179,12 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 	if err != nil {
 		return nil, err
 	}
+	if len(requirements.UnsupportedTargets) > 1 && (existing == nil || existing.Status != mobileSigningStatusReady) {
+		return nil, fmt.Errorf(
+			"this app has several signed parts (%s), and Deploy can only sign those on a Mac host; use the runner or local build backend instead of %s",
+			strings.Join(requirements.UnsupportedTargets, ", "), providerName,
+		)
+	}
 	if existing != nil && existing.Status == mobileSigningStatusReady && existing.BundleID != target.BundleID {
 		return nil, fmt.Errorf(
 			"bundle_id is immutable after signing is configured (%s); create a new deployment for %s",
@@ -266,13 +272,7 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 
 	// Apple resource IDs are opaque. Resolve the configured identifier every
 	// time, even when an incomplete setup has a cached resource.
-	listed, callErr := executeIntegration(appleBound, "list_bundle_ids", map[string]any{
-		"identifier": target.BundleID, "platform": platform.ApplePlatform, "limit": 2,
-	})
-	if callErr != nil {
-		return nil, failSetup(callErr)
-	}
-	bundleResourceID, resolveErr := matchingAppleBundleResource(listed, target.BundleID)
+	bundleResourceID, resolveErr := findAppleBundleResource(appleBound, target.BundleID, platform.ApplePlatform)
 	if resolveErr != nil {
 		return nil, failSetup(resolveErr)
 	}
@@ -290,20 +290,39 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 		setup.PlatformStateJSON = ""
 	}
 	if bundleResourceID == "" {
-		created, callErr := executeIntegration(appleBound, "register_bundle_id", map[string]any{
-			"identifier": target.BundleID,
-			"name":       appleResourceName(d),
-			"platform":   platform.ApplePlatform,
-		})
-		if callErr != nil {
-			return nil, failSetup(callErr)
-		}
-		bundleResourceID = jsonStringAt(created, "data", "id")
-		if bundleResourceID == "" {
-			return nil, failSetup(errors.New("Apple register_bundle_id returned no resource id"))
+		bundleResourceID, err = registerAppleBundleResource(appleBound, target.BundleID, appleResourceName(d), platform.ApplePlatform)
+		if err != nil {
+			return nil, failSetup(err)
 		}
 	}
 	setup.AppleBundleResourceID = bundleResourceID
+
+	// An app with several signed parts gets all its App IDs and capabilities
+	// before the first manual stop, so one visit to Apple's portal is enough.
+	targetStates := []appleTargetState{{BundleID: target.BundleID, BundleResourceID: bundleResourceID}}
+	var capabilities appleCapabilityReconcileResult
+	reconcileCapabilities := func() error {
+		var err error
+		capabilities, err = reconcileAppleCapabilities(appleBound, bundleResourceID, requirements.mainFeatures())
+		if err != nil || !requirements.multiTarget() {
+			return err
+		}
+		targetStates[0].Name = requirements.Targets[0].Name
+		targetStates[0].Features = requirements.Targets[0].Features
+		embedded, changed, err := embeddedAppleTargets(appleBound, d, platform, requirements.Targets[1:])
+		if err != nil {
+			return err
+		}
+		targetStates = append(targetStates, embedded...)
+		capabilities.Changed = capabilities.Changed || changed
+		capabilities.Provisioned = mergeMobileFeatures(capabilities.Provisioned, requirements.Features)
+		return nil
+	}
+	if requirements.multiTarget() {
+		if err := reconcileCapabilities(); err != nil {
+			return nil, failSetup(err)
+		}
+	}
 
 	apps, callErr := executeIntegration(appleBound, "list_apps", map[string]any{
 		"bundle_id": target.BundleID, "limit": 2,
@@ -324,18 +343,18 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 		}
 		return &mobileSigningSetupResult{
 			Setup: setup, Ready: false,
-			ManualActions: []string{
+			ManualActions: append(append([]string{
 				"Accept any pending Apple Developer or App Store Connect agreements.",
 				"Create the app record in App Store Connect using bundle ID " + target.BundleID + ".",
-				"Run mobile signing setup again.",
-			},
+			}, appleGroupPreparation(requirements.Targets)...), "Run mobile signing setup again."),
 		}, nil
 	}
 	setup.AppStoreAppID = appStoreAppID
 
-	capabilities, err := reconcileAppleCapabilities(appleBound, bundleResourceID, requirements.Features)
-	if err != nil {
-		return nil, failSetup(err)
+	if !requirements.multiTarget() {
+		if err := reconcileCapabilities(); err != nil {
+			return nil, failSetup(err)
+		}
 	}
 	setup.RequiredFeaturesJSON = mobileFeaturesJSON(requirements.Features)
 	setup.ProvisionedFeaturesJSON = mobileFeaturesJSON(capabilities.Provisioned)
@@ -344,7 +363,57 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 		capabilities.Managed,
 	))
 	setup.RequirementsHash = requirements.Hash
-	setup.PlatformStateJSON = capabilities.StateJSON
+	var identityPayload *mobileSigningSecretPayload
+	if identity != nil {
+		// Rotation must still work when the stored payload cannot be read.
+		identityPayload, _ = a.decryptMobileSigningPayload(identity)
+	}
+	knownProfiles := map[string]string{}
+	for _, state := range []string{identityState.PlatformStateJSON, setup.PlatformStateJSON} {
+		for _, known := range appleTargetStates(state) {
+			knownProfiles[known.BundleID] = known.ProfileID
+		}
+	}
+	knownProfiles[target.BundleID] = setup.AppleProfileID
+	for i := range targetStates {
+		targetStates[i].ProfileID = knownProfiles[targetStates[i].BundleID]
+	}
+	setup.PlatformStateJSON = withAppleTargetStates(capabilities.StateJSON, targetStates)
+	recordProfiles := func(ids map[string]string) {
+		for i := range targetStates {
+			targetStates[i].ProfileID = ids[targetStates[i].BundleID]
+		}
+		setup.PlatformStateJSON = withAppleTargetStates(capabilities.StateJSON, targetStates)
+	}
+	// stopForProfileGaps reports what only a person can do in Apple's portal. A
+	// setup that already works keeps its identity; a new one keeps its
+	// certificate, so that the next run only has to create profiles.
+	stopForProfileGaps := func(gaps []appleProfileGap, identity *MobileSigningIdentity) (*mobileSigningSetupResult, error) {
+		actions := appleGapActions(gaps)
+		message := strings.Join(actions, " ")
+		if previous != nil && previous.Status == mobileSigningStatusReady {
+			restored := *previous
+			restored.LastError = message
+			kept, err := dbUpsertMobileSigningSetup(globalCtx.AppDB(), &restored)
+			if err != nil {
+				return nil, err
+			}
+			return &mobileSigningSetupResult{Setup: kept, Identity: identity, ManualActions: actions}, nil
+		}
+		setup.Status = mobileSigningStatusActionRequired
+		setup.LastError = message
+		setup.AppleProfileID = ""
+		if identity != nil {
+			setup.IdentityID = identity.ID
+			setup.PreparedRevision = identity.Revision
+		}
+		recordProfiles(nil)
+		stopped, err := dbUpsertMobileSigningSetup(globalCtx.AppDB(), setup)
+		if err != nil {
+			return nil, err
+		}
+		return &mobileSigningSetupResult{Setup: stopped, Identity: identity, ManualActions: actions}, nil
+	}
 
 	providerMatches := previous != nil &&
 		previous.ProviderConnectionID == providerConnectionID &&
@@ -360,6 +429,9 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 			mobileFeaturesFromJSON(identityState.ProvisionedFeaturesJSON),
 			requirements.Features,
 		))
+	// A group attached in Apple's portal changes neither the source nor the
+	// capabilities, so the stored profiles decide whether they are still enough.
+	requirementsMatch = requirementsMatch && storedAppleProfilesCover(identityPayload, requirements.Targets)
 	if identity == nil && previous != nil && previous.Status == mobileSigningStatusReady &&
 		providerMatches && requirementsMatch && !capabilities.Changed && !rotate {
 		legacy := *previous
@@ -402,31 +474,25 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 			profileID := setup.AppleProfileID
 			createdProfile := false
 			newProfileContent := ""
-			var createdProfileBody json.RawMessage
+			var profiles *appleProfileSet
 			if profileID == "" || !requirementsMatch || capabilities.Changed {
-				profile, createErr := executeIntegration(appleBound, "create_profile", map[string]any{
-					"name":            appleReplacementProfileName(d, identityState.KeyFingerprint, requirements.Hash),
-					"profileType":     platform.Profile,
-					"bundle_id":       bundleResourceID,
-					"certificate_ids": []string{certificateID},
-				})
-				if createErr != nil {
-					return nil, failSetup(createErr)
+				profiles, err = createAppleProfiles(appleBound, d, platform, targetStates, certificateID, identityState.KeyFingerprint, requirements.Hash)
+				if err != nil {
+					return nil, failSetup(err)
 				}
-				createdProfileBody = profile
-				profileID = jsonStringAt(profile, "data", "id")
-				if profileID == "" {
-					return nil, failSetup(errors.New("Apple create_profile returned no resource id"))
+				gaps, gapErr := appleProfileGaps(requirements.Targets, profiles.contents)
+				if gapErr != nil {
+					profiles.discard()
+					return nil, failSetup(gapErr)
 				}
+				if len(gaps) > 0 {
+					profiles.discard()
+					return stopForProfileGaps(gaps, identity)
+				}
+				profileID = profiles.ids[target.BundleID]
+				newProfileContent = profiles.contents[target.BundleID]
 				createdProfile = true
-			}
-			if createdProfile {
-				profileContent, profileErr := appleProvisioningProfileContent(appleBound, profileID, createdProfileBody)
-				if profileErr != nil {
-					_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": profileID})
-					return nil, failSetup(profileErr)
-				}
-				newProfileContent = profileContent
+				recordProfiles(profiles.ids)
 			}
 			providerResult := &mobileSigningProviderResult{
 				SecretRef: setup.ProviderSecretRef, ConfigJSON: defaultStr(setup.ProviderConfigJSON, "{}"),
@@ -434,9 +500,7 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 			if previous == nil || !providerMatches || previous.IdentityID != identity.ID || previous.PreparedRevision != identity.Revision || (createdProfile && (providerName == buildBackendAppcircle || providerName == buildBackendGitHubActions)) {
 				secretPayload, decryptErr := a.decryptMobileSigningPayload(identity)
 				if decryptErr != nil {
-					if createdProfile {
-						_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": profileID})
-					}
+					profiles.discard()
 					return nil, failSetup(decryptErr)
 				}
 				if newProfileContent != "" {
@@ -452,9 +516,7 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 					WorkspacePath: target.WorkspacePath, ProjectPath: target.ProjectPath,
 				})
 				if err != nil {
-					if createdProfile {
-						_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": profileID})
-					}
+					profiles.discard()
 					return nil, failSetup(err)
 				}
 				cfg.Groups = uniqueStrings(append(cfg.Groups, providerResult.Groups...))
@@ -471,34 +533,34 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 			target.AppStoreAppID = appStoreAppID
 			targetBody, marshalErr := json.Marshal(target)
 			if marshalErr != nil {
-				if createdProfile {
-					_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": profileID})
-				}
+				profiles.discard()
 				return nil, failSetup(marshalErr)
 			}
 			cfgBody, marshalErr := json.Marshal(cfg)
 			if marshalErr != nil {
-				if createdProfile {
-					_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": profileID})
-				}
+				profiles.discard()
 				return nil, failSetup(marshalErr)
 			}
 			if persistErr := persistEffectiveDeploymentConfig(d, map[string]any{
 				"target_config_json": string(targetBody), "build_backend_config_json": string(cfgBody),
 			}); persistErr != nil {
-				if createdProfile {
-					_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": profileID})
-				}
+				profiles.discard()
 				return nil, failSetup(persistErr)
 			}
 			identityUpdated := false
 			if createdProfile {
 				secretPayload, decryptErr := a.decryptMobileSigningPayload(identity)
 				if decryptErr != nil {
-					_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": profileID})
+					profiles.discard()
 					return nil, failSetup(decryptErr)
 				}
+				elsewhere, usedErr := profilesUsedElsewhere(setup)
+				if usedErr != nil {
+					profiles.discard()
+					return nil, failSetup(usedErr)
+				}
 				secretPayload.ProvisioningProfileBase64 = newProfileContent
+				secretPayload.EmbeddedProfiles = embeddedProfilePayload(secretPayload.EmbeddedProfiles, targetStates, profiles.contents, elsewhere)
 				identity, err = a.replaceMobileSigningIdentity(globalCtx.AppDB(), identity, mobileSigningIdentityInput{
 					Format: identity.Format, Source: identity.Source, KeyAlias: identity.KeyAlias,
 					CertificatePEM: identity.CertificatePEM, CertificateSHA1: identity.CertificateSHA1,
@@ -506,7 +568,7 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 					ExternalStateJSON: identity.ExternalStateJSON,
 				}, *secretPayload)
 				if err != nil {
-					_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": profileID})
+					profiles.discard()
 					return nil, failSetup(err)
 				}
 				identityUpdated = true
@@ -515,14 +577,17 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 			}
 			setup, err = dbUpsertMobileSigningSetup(globalCtx.AppDB(), setup)
 			if err != nil {
-				if createdProfile && !identityUpdated {
-					_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": profileID})
+				if !identityUpdated {
+					profiles.discard()
 				}
 				return nil, err
 			}
 			_ = dbUpdateMobileSigningIdentityState(globalCtx.AppDB(), identity.ID, iosSigningIdentityStateJSON(setup, issuerID))
 			if previous != nil && previous.AppleProfileID != "" && previous.AppleProfileID != profileID {
 				_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": previous.AppleProfileID})
+			}
+			if createdProfile {
+				deleteReplacedEmbeddedProfiles(appleBound, previous, setup)
 			}
 			emit("deploy.mobile_signing.ready", map[string]any{
 				"deployment_id": d.ID, "environment_id": d.EnvironmentID,
@@ -549,36 +614,59 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 	if certificateID == "" {
 		return nil, failSetup(errors.New("Apple create_certificate returned no resource id"))
 	}
-	createdProfileID := ""
+	var profiles *appleProfileSet
 	cleanupNewAppleResources := func() {
-		if createdProfileID != "" {
-			_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": createdProfileID})
-		}
+		profiles.discard()
 		_, _ = executeIntegration(appleBound, "revoke_certificate", map[string]any{"certificate_id": certificateID})
 	}
 
-	profile, err := executeIntegration(appleBound, "create_profile", map[string]any{
-		"name":            appleReplacementProfileName(d, fingerprint, requirements.Hash),
-		"profileType":     platform.Profile,
-		"bundle_id":       bundleResourceID,
-		"certificate_ids": []string{certificateID},
-	})
+	profiles, err = createAppleProfiles(appleBound, d, platform, targetStates, certificateID, fingerprint, requirements.Hash)
 	if err != nil {
 		cleanupNewAppleResources()
 		return nil, failSetup(err)
 	}
-	createdProfileID = jsonStringAt(profile, "data", "id")
-	if createdProfileID == "" {
-		cleanupNewAppleResources()
-		return nil, failSetup(errors.New("Apple create_profile returned no resource id"))
-	}
-	profileContent, err := appleProvisioningProfileContent(appleBound, createdProfileID, profile)
+	gaps, err := appleProfileGaps(requirements.Targets, profiles.contents)
 	if err != nil {
 		cleanupNewAppleResources()
 		return nil, failSetup(err)
 	}
-
 	certificatePEM, certificateSHA1, certificateSHA256, certificateExpiresAt := appleCertificateMetadata(certificate)
+	saveIdentity := func(payload mobileSigningSecretPayload) (*MobileSigningIdentity, error) {
+		input := mobileSigningIdentityInput{
+			ProjectID: d.ProjectID, Platform: d.TargetKind, AuthorityScope: issuerID,
+			ApplicationIdentifier: target.BundleID, Format: "pem", Source: "generated",
+			CertificatePEM: certificatePEM, CertificateSHA1: certificateSHA1,
+			CertificateSHA256: certificateSHA256, ExpiresAt: certificateExpiresAt,
+			ExternalStateJSON: iosSigningIdentityStateJSON(setup, issuerID),
+		}
+		if identity == nil {
+			return a.createMobileSigningIdentity(globalCtx.AppDB(), input, payload)
+		}
+		return a.replaceMobileSigningIdentity(globalCtx.AppDB(), identity, input, payload)
+	}
+	if len(gaps) > 0 {
+		inUse := identityPayload != nil && identityPayload.ProvisioningProfileBase64 != ""
+		if inUse || (previous != nil && previous.Status == mobileSigningStatusReady) {
+			cleanupNewAppleResources()
+			return stopForProfileGaps(gaps, identity)
+		}
+		// Apple allows few distribution certificates. Keep this one for the next run.
+		profiles.discard()
+		setup.AppleCertificateID = certificateID
+		setup.AppleProfileID = ""
+		setup.KeyFingerprint = fingerprint
+		recordProfiles(nil)
+		saved, saveErr := saveIdentity(mobileSigningSecretPayload{PrivateKeyPEM: certificatePrivateKey, CertificatePEM: certificatePEM})
+		if saveErr != nil {
+			cleanupNewAppleResources()
+			return nil, failSetup(saveErr)
+		}
+		return stopForProfileGaps(gaps, saved)
+	}
+	createdProfileID := profiles.ids[target.BundleID]
+	profileContent := profiles.contents[target.BundleID]
+	recordProfiles(profiles.ids)
+
 	providerResult, err := provider.ProvisionSigningSecrets(ctx, providerBound, cfg, d, mobileSigningSecrets{
 		Platform: d.TargetKind, ApplicationIdentifier: target.BundleID,
 		AppStoreIssuerID: issuerID, AppStoreKeyID: keyID, AppStorePrivateKey: apiPrivateKey,
@@ -624,24 +712,14 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 		capabilities.Managed,
 	))
 	setup.RequirementsHash = requirements.Hash
-	setup.PlatformStateJSON = capabilities.StateJSON
 	setup.LastError = ""
-	identityInput := mobileSigningIdentityInput{
-		ProjectID: d.ProjectID, Platform: d.TargetKind, AuthorityScope: issuerID,
-		ApplicationIdentifier: target.BundleID, Format: "pem", Source: "generated",
-		CertificatePEM: certificatePEM, CertificateSHA1: certificateSHA1,
-		CertificateSHA256: certificateSHA256, ExpiresAt: certificateExpiresAt,
-		ExternalStateJSON: iosSigningIdentityStateJSON(setup, issuerID),
-	}
-	identityPayload := mobileSigningSecretPayload{
+	// Profiles kept for other environments name the replaced certificate, so
+	// none of them carry over. Those environments run setup again.
+	identity, err = saveIdentity(mobileSigningSecretPayload{
 		PrivateKeyPEM: certificatePrivateKey, CertificatePEM: certificatePEM,
 		ProvisioningProfileBase64: profileContent,
-	}
-	if identity == nil {
-		identity, err = a.createMobileSigningIdentity(globalCtx.AppDB(), identityInput, identityPayload)
-	} else {
-		identity, err = a.replaceMobileSigningIdentity(globalCtx.AppDB(), identity, identityInput, identityPayload)
-	}
+		EmbeddedProfiles:          embeddedProfilePayload(nil, targetStates, profiles.contents, nil),
+	})
 	if err != nil {
 		cleanupNewAppleResources()
 		return nil, failSetup(err)
@@ -657,6 +735,7 @@ func (a *App) setupAppleMobileSigning(ctx context.Context, d *Deployment, provid
 		if previous.AppleProfileID != "" && previous.AppleProfileID != setup.AppleProfileID {
 			_, _ = executeIntegration(appleBound, "delete_profile", map[string]any{"profile_id": previous.AppleProfileID})
 		}
+		deleteReplacedEmbeddedProfiles(appleBound, previous, setup)
 		// Certificates may also sign other apps or exist outside Deploy. Rotation
 		// replaces this identity without revoking a shared Apple certificate.
 	}
@@ -975,6 +1054,10 @@ func matchingAppleBundleResource(raw json.RawMessage, identifier string) (string
 	}
 	var found string
 	for _, item := range response.Data {
+		// Apple's identifier filter can also return an app's extensions.
+		if strings.HasPrefix(item.Attributes.Identifier, identifier+".") {
+			continue
+		}
 		if item.Attributes.Identifier != identifier || item.ID == "" {
 			return "", errors.New("Apple returned a bundle resource that does not match configured bundle_id")
 		}

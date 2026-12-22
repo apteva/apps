@@ -1617,6 +1617,7 @@ func (a *App) downloadAndStageCloudArtifact(bound *sdk.BoundIntegration, d *Depl
 			manifest.SigningContract = providerManifest.SigningContract
 			manifest.CertificateSHA256 = providerManifest.CertificateSHA256
 			manifest.SigningVerified = providerManifest.SigningVerified
+			manifest.SignedBundles = providerManifest.SignedBundles
 		}
 		if d.TargetKind == "ios" && len(manifest.DeviceFamilies) == 0 && strings.EqualFold(filepath.Ext(dst), ".ipa") {
 			manifest.DeviceFamilies, _ = readIPADeviceFamilies(dst)

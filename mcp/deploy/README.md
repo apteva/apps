@@ -178,6 +178,38 @@ iOS `target_config_json` supports:
 }
 ```
 
+#### Apps with extensions, a Watch app or an App Clip
+
+Deploy reads the app's signed parts and their entitlements from the Xcode
+project, or from `project.yml` when XcodeGen generates it. Signing setup then
+registers a bundle ID, turns on capabilities and creates a profile for each
+part, all with one certificate. It turns on push notifications, App Groups and
+iCloud itself.
+
+Apple's API cannot attach an App Group or an iCloud container to a bundle ID.
+When a new profile lacks something the app asks for, setup returns
+`action_required` with the exact steps for Apple's portal. Run setup again
+afterwards. An app that was already set up keeps its working profiles until
+the new ones are complete.
+
+If a bundle ID comes from an `.xcconfig` file or a template, list every signed
+part yourself:
+
+```json
+{
+  "bundle_id": "com.example.app",
+  "signed_targets": [
+    {"name": "App", "bundle_id": "com.example.app", "entitlements": "App/App.entitlements"},
+    {"name": "Widgets", "bundle_id": "com.example.app.widgets", "entitlements": "Widgets/Widgets.entitlements"}
+  ]
+}
+```
+
+These apps need the `local` or `runner` build backend. New signing setups on
+other build providers are refused. After the export, Deploy checks the
+signature, profile, version and entitlements of every part and lists the parts
+under `signed_bundles` in the artifact manifest.
+
 With `version_strategy: auto`, Deploy reads the bound store, reserves the next
 iOS build number or Android version code in its database, snapshots it on the
 build, and sends the same immutable values to every local or cloud backend.

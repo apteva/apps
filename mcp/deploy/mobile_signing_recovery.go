@@ -99,6 +99,15 @@ func (a *App) exportMobileSigningRecovery(d *Deployment) ([]byte, string, error)
 				return nil, "", err
 			}
 		}
+		for bundleID, encoded := range payload.EmbeddedProfiles {
+			profile, decodeErr := base64.StdEncoding.DecodeString(encoded)
+			if decodeErr != nil {
+				return nil, "", decodeErr
+			}
+			if err := add("embedded-profiles/"+appleIdentifierPart(bundleID)+".mobileprovision", profile); err != nil {
+				return nil, "", err
+			}
+		}
 	}
 	if certificate := defaultStr(payload.CertificatePEM, identity.CertificatePEM); certificate != "" {
 		if err := add("certificate.pem", []byte(certificate)); err != nil {

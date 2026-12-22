@@ -133,7 +133,8 @@ func (r *capsuleRunner) handleHealth(w http.ResponseWriter, challenge string) {
 	runnerWriteJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "protocol": runnerProtocolVersion, "os": runtime.GOOS,
 		"arch": runtime.GOARCH, "xcode": xcodeErr == nil,
-		"version": instanceRunnerVersion, "proof": runnerProof(r.tokenHash, challenge, instanceRunnerVersion),
+		"features": []string{runnerFeatureEmbeddedProfiles},
+		"version":  instanceRunnerVersion, "proof": runnerProof(r.tokenHash, challenge, instanceRunnerVersion),
 		"active_jobs": active, "capacity": cap(r.sem),
 	})
 }

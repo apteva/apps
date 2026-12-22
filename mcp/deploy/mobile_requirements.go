@@ -15,12 +15,42 @@ import (
 	"howett.net/plist"
 )
 
-const mobileFeatureIOSPushNotifications = "ios.push_notifications"
+const (
+	mobileFeatureIOSPushNotifications = "ios.push_notifications"
+	mobileFeatureIOSAppGroups         = "ios.app_groups"
+	mobileFeatureIOSICloud            = "ios.icloud"
+)
 
 type mobileRequirementSnapshot struct {
 	Platform string   `json:"platform"`
 	Features []string `json:"features"`
 	Hash     string   `json:"hash"`
+	// Targets describes the app's signed parts, main app first. It is empty when
+	// Deploy does not sign the parts itself.
+	Targets []appleTargetRequirement `json:"targets,omitempty"`
+	// UnsupportedTargets names the parts of an app whose build backend can only
+	// use one profile.
+	UnsupportedTargets []string `json:"unsupported_targets,omitempty"`
+}
+
+type appleTargetRequirement struct {
+	Name         string         `json:"name"`
+	BundleID     string         `json:"bundle_id"`
+	Features     []string       `json:"features,omitempty"`
+	Entitlements map[string]any `json:"-"`
+}
+
+func (s mobileRequirementSnapshot) multiTarget() bool { return len(s.Targets) > 1 }
+
+// mainFeatures are the capabilities of the main app's own bundle ID.
+func (s mobileRequirementSnapshot) mainFeatures() []string {
+	if s.multiTarget() {
+		return s.Targets[0].Features
+	}
+	if len(s.Targets) == 1 {
+		return mergeMobileFeatures(s.Features, s.Targets[0].Features)
+	}
+	return s.Features
 }
 
 func detectMobileRequirements(root string, d *Deployment) (mobileRequirementSnapshot, error) {
@@ -35,6 +65,87 @@ func detectMobileRequirements(root string, d *Deployment) (mobileRequirementSnap
 	if platform == "" || platform == "service" {
 		platform = strings.ToLower(strings.TrimSpace(d.Framework))
 	}
+	if platform == "ios" && !target.SmokeOnly && target.Pipeline == nil && strings.TrimSpace(d.BuildCmd) == "" {
+		snapshot, done, err := detectIOSTargetRequirements(root, d, target)
+		if err != nil || done {
+			return snapshot, err
+		}
+		legacy, err := detectSingleMobileRequirements(root, platform, target)
+		if err != nil {
+			return mobileRequirementSnapshot{}, err
+		}
+		legacy.Targets, legacy.UnsupportedTargets = snapshot.Targets, snapshot.UnsupportedTargets
+		return legacy, nil
+	}
+	return detectSingleMobileRequirements(root, platform, target)
+}
+
+// detectIOSTargetRequirements returns done for an app with several signed parts
+// that Deploy signs on a Mac. The hash of an app with one signed target must
+// never change here: a new hash forces every existing app to get a new profile.
+func detectIOSTargetRequirements(root string, d *Deployment, target mobileTargetConfig) (mobileRequirementSnapshot, bool, error) {
+	var snapshot mobileRequirementSnapshot
+	backend := normalizeBuildBackend(d.BuildBackend)
+	managed := backend == buildBackendLocal || backend == buildBackendRunner
+	targets, err := detectAppleSignedTargets(root, target)
+	if err != nil {
+		if managed {
+			return snapshot, false, err
+		}
+		return snapshot, false, nil
+	}
+	if len(targets) > 1 && !managed {
+		for _, item := range targets {
+			snapshot.UnsupportedTargets = append(snapshot.UnsupportedTargets, item.Name)
+		}
+		return snapshot, false, nil
+	}
+	lines := []string{"ios", "targets/v1"}
+	var all []string
+	for i, item := range targets {
+		features := iosFeaturesForEntitlements(item.Entitlements)
+		if i == 0 && len(targets) > 1 {
+			features = append(features, target.RequiredFeatures...)
+		}
+		features, err := normalizeMobileFeatures("ios", features)
+		if err != nil {
+			return snapshot, false, err
+		}
+		snapshot.Targets = append(snapshot.Targets, appleTargetRequirement{
+			Name: item.Name, BundleID: item.BundleID, Features: features, Entitlements: item.Entitlements,
+		})
+		all = append(all, features...)
+		lines = append(lines, "target "+item.BundleID)
+		for _, feature := range features {
+			lines = append(lines, "feature "+feature)
+		}
+		var entitlements []string
+		for key, value := range item.Entitlements {
+			if !profileEntitlement(key) || !entitlementRequested(value) {
+				continue
+			}
+			line := "entitlement " + key
+			if appleEntitlementValuesChecked[key] {
+				values := append([]string(nil), entitlementStrings(value)...)
+				sort.Strings(values)
+				line += "=" + strings.Join(values, ",")
+			}
+			entitlements = append(entitlements, line)
+		}
+		sort.Strings(entitlements)
+		lines = append(lines, entitlements...)
+	}
+	if len(targets) < 2 {
+		return snapshot, false, nil
+	}
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	snapshot.Platform = "ios"
+	snapshot.Features = mergeMobileFeatures(all)
+	snapshot.Hash = hex.EncodeToString(sum[:])
+	return snapshot, true, nil
+}
+
+func detectSingleMobileRequirements(root, platform string, target mobileTargetConfig) (mobileRequirementSnapshot, error) {
 	features := append([]string(nil), target.RequiredFeatures...)
 	if isApplePlatform(platform) {
 		detected, err := detectIOSRequiredFeatures(root)
@@ -48,7 +159,7 @@ func detectMobileRequirements(root string, d *Deployment) (mobileRequirementSnap
 		}
 		features = append(features, detected...)
 	}
-	features, err = normalizeMobileFeatures(platform, features)
+	features, err := normalizeMobileFeatures(platform, features)
 	if err != nil {
 		return mobileRequirementSnapshot{}, err
 	}

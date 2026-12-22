@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: deploy
 display_name: Deploy
-version: 0.35.2
+version: 0.36.0
 description: |
   Build and release services, mobile apps, and arbitrary artifacts from Code
   or local sources using local and external build backends. Generic command
@@ -11,6 +11,10 @@ description: |
 
   Supports source kinds {code, local} and frameworks
   {go, node, bun, static, blank, android, ios, macos, command}.
+  v0.36.0 signs iOS apps that contain extensions, Watch apps or App Clips on a
+  Mac host: one certificate, one profile per part, App Groups and iCloud
+  capabilities, clear steps for what Apple only allows by hand, and a check of
+  every signed part after the export.
   v0.35.2 recognizes Xcode delivery UUIDs and can recover a verified
   upload from a retained runner job without uploading the app again.
   v0.35.1 signs Apple builds on headless Macs with an isolated keychain,
@@ -280,7 +284,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: deploy/v0.35.2
+    ref: deploy/v0.36.0
     entry: mcp/deploy
   port: 8080
   health_check: /health

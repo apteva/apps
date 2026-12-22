@@ -14,6 +14,20 @@ import (
 var appleCapabilityForMobileFeature = map[string]string{
 	mobileFeatureIOSPushNotifications: "PUSH_NOTIFICATIONS",
 	"macos.push_notifications":        "PUSH_NOTIFICATIONS",
+	mobileFeatureIOSAppGroups:         "APP_GROUPS",
+	mobileFeatureIOSICloud:            "ICLOUD",
+}
+
+// Apple names the current iCloud mode after Xcode 6; the Xcode 5 mode has no
+// CloudKit containers.
+func appleCapabilitySettings(capabilityType string) []any {
+	if capabilityType == "ICLOUD" {
+		return []any{map[string]any{
+			"key":     "ICLOUD_VERSION",
+			"options": []any{map[string]any{"key": "XCODE_6", "enabled": true}},
+		}}
+	}
+	return []any{}
 }
 
 func appleCertificateAvailable(bound *sdk.BoundIntegration, certificateID string, certificateType ...string) (bool, error) {
@@ -62,6 +76,8 @@ func appleCertificateAvailable(bound *sdk.BoundIntegration, certificateID string
 type appleCapabilityState struct {
 	ID   string `json:"id,omitempty"`
 	Type string `json:"type"`
+
+	outdated bool
 }
 
 type appleCapabilityReconcileResult struct {
@@ -97,15 +113,27 @@ func reconcileAppleCapabilities(
 		byType[state.Type] = state
 	}
 	var managed []string
+	updated := false
 	for _, feature := range required {
 		capabilityType := appleCapabilityForMobileFeature[feature]
-		if _, ok := byType[capabilityType]; ok {
+		if state, ok := byType[capabilityType]; ok {
+			if !state.outdated || state.ID == "" {
+				continue
+			}
+			if _, err := executeIntegration(bound, "update_bundle_id_capability", map[string]any{
+				"capability_id":  state.ID,
+				"capabilityType": capabilityType,
+				"settings":       appleCapabilitySettings(capabilityType),
+			}); err != nil {
+				return appleCapabilityReconcileResult{}, fmt.Errorf("update Apple capability %s: %w", capabilityType, err)
+			}
+			updated = true
 			continue
 		}
 		created, err := executeIntegration(bound, "enable_bundle_id_capability", map[string]any{
 			"bundle_id":      bundleResourceID,
 			"capabilityType": capabilityType,
-			"settings":       []any{},
+			"settings":       appleCapabilitySettings(capabilityType),
 		})
 		if err != nil {
 			return appleCapabilityReconcileResult{}, fmt.Errorf("enable Apple capability %s: %w", capabilityType, err)
@@ -136,7 +164,7 @@ func reconcileAppleCapabilities(
 		Provisioned: provisioned,
 		Managed:     managed,
 		StateJSON:   string(body),
-		Changed:     len(managed) > 0,
+		Changed:     len(managed) > 0 || updated,
 	}, nil
 }
 
@@ -146,6 +174,13 @@ func parseAppleCapabilityStates(raw json.RawMessage) []appleCapabilityState {
 			ID         string `json:"id"`
 			Attributes struct {
 				CapabilityType string `json:"capabilityType"`
+				Settings       []struct {
+					Key     string `json:"key"`
+					Options []struct {
+						Key     string `json:"key"`
+						Enabled bool   `json:"enabled"`
+					} `json:"options"`
+				} `json:"settings"`
 			} `json:"attributes"`
 		} `json:"data"`
 	}
@@ -156,7 +191,16 @@ func parseAppleCapabilityStates(raw json.RawMessage) []appleCapabilityState {
 	for _, item := range document.Data {
 		capabilityType := strings.ToUpper(strings.TrimSpace(item.Attributes.CapabilityType))
 		if capabilityType != "" {
-			out = append(out, appleCapabilityState{ID: item.ID, Type: capabilityType})
+			state := appleCapabilityState{ID: item.ID, Type: capabilityType}
+			for _, setting := range item.Attributes.Settings {
+				if capabilityType != "ICLOUD" || setting.Key != "ICLOUD_VERSION" {
+					continue
+				}
+				for _, option := range setting.Options {
+					state.outdated = state.outdated || (option.Key == "XCODE_5" && option.Enabled)
+				}
+			}
+			out = append(out, state)
 		}
 	}
 	return out
