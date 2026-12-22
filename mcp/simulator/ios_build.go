@@ -33,11 +33,11 @@ type iosBuildResult struct {
 
 // buildIOS runs xcodebuild for the booted simulator (identified by
 // udid) and returns the stashed .app + its bundle id.
-func (a *App) buildIOS(ctx context.Context, srcDir, scheme, buildCmd, udid string, extraArgs, allowedEnv []string, logW *os.File) (*iosBuildResult, error) {
+func (a *App) buildIOS(ctx context.Context, srcDir, scheme, buildCmd, udid, family string, extraArgs, allowedEnv []string, logW *os.File) (*iosBuildResult, error) {
 	derived := filepath.Join(os.TempDir(), "apteva-sim-derived-"+randHex(8))
 	defer os.RemoveAll(derived)
 
-	bin, args, err := resolveXcodebuildCommand(srcDir, scheme, buildCmd, udid, derived, extraArgs)
+	bin, args, err := resolveXcodebuildCommand(srcDir, scheme, buildCmd, udid, family, derived, extraArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -48,12 +48,13 @@ func (a *App) buildIOS(ctx context.Context, srcDir, scheme, buildCmd, udid strin
 	}
 
 	// Locate the .app under DerivedData's
-	// Build/Products/Debug-iphonesimulator/<Scheme>.app. Search broadly
+	// Build/Products/Debug-<sdk>/<Scheme>.app. Search broadly
 	// to tolerate custom CONFIGURATION_BUILD_DIR overrides.
+	spec := appleFamilyFor(family)
 	app, err := findFirst(derived, func(path string, info os.FileInfo) bool {
 		return info.IsDir() &&
 			strings.HasSuffix(path, ".app") &&
-			strings.Contains(path, "iphonesimulator")
+			strings.Contains(path, spec.SDK)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build succeeded but no .app found under DerivedData: %w", err)
@@ -80,8 +81,8 @@ func (a *App) buildIOS(ctx context.Context, srcDir, scheme, buildCmd, udid strin
 
 // resolveXcodebuildCommand assembles the xcodebuild invocation. The
 // destination targets the specific booted simulator by udid so the
-// product lands in Debug-iphonesimulator with the right arch.
-func resolveXcodebuildCommand(srcDir, scheme, buildCmd, udid, derived string, extraArgs []string) (string, []string, error) {
+// product lands in the matching Debug-<sdk> directory with the right arch.
+func resolveXcodebuildCommand(srcDir, scheme, buildCmd, udid, family, derived string, extraArgs []string) (string, []string, error) {
 	if bc := strings.TrimSpace(buildCmd); bc != "" {
 		return "sh", []string{"-c", bc}, nil
 	}
@@ -92,7 +93,7 @@ func resolveXcodebuildCommand(srcDir, scheme, buildCmd, udid, derived string, ex
 	}
 
 	if scheme == "" {
-		scheme, err = firstScheme(srcDir, projFlag, projValue)
+		scheme, err = defaultScheme(srcDir, projFlag, projValue, family)
 		if err != nil {
 			return "", nil, err
 		}
@@ -105,7 +106,7 @@ func resolveXcodebuildCommand(srcDir, scheme, buildCmd, udid, derived string, ex
 	args = append(args,
 		"-scheme", scheme,
 		"-configuration", "Debug",
-		"-destination", "platform=iOS Simulator,id="+udid,
+		"-destination", "platform="+appleFamilyFor(family).Destination+",id="+udid,
 		"-derivedDataPath", derived,
 		"-skipPackagePluginValidation",
 		"-skipMacroValidation",
@@ -145,9 +146,10 @@ func discoverXcodeProject(srcDir string) (flag, value string, err error) {
 	return "", "", fmt.Errorf("no .xcworkspace, .xcodeproj, or Package.swift in %s", srcDir)
 }
 
-// firstScheme runs `xcodebuild -list -json` and returns the first
-// scheme. Errors with the available list when none exist.
-func firstScheme(srcDir, projFlag, projValue string) (string, error) {
+// defaultScheme runs `xcodebuild -list -json` and returns the first scheme.
+// For Watch, TV and Vision it prefers one named after the device, since the
+// first scheme is usually the iPhone app.
+func defaultScheme(srcDir, projFlag, projValue, family string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	args := []string{"-list", "-json"}
@@ -177,6 +179,14 @@ func firstScheme(srcDir, projFlag, projValue string) (string, error) {
 	}
 	if len(schemes) == 0 {
 		return "", fmt.Errorf("no schemes found — set ios_scheme explicitly")
+	}
+	if hint := appleFamilyFor(family).SchemeHint; hint != "" {
+		for _, s := range schemes {
+			name := strings.ToLower(s)
+			if strings.Contains(name, hint) && !strings.Contains(name, "test") {
+				return s, nil
+			}
+		}
 	}
 	return schemes[0], nil
 }

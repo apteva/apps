@@ -97,6 +97,10 @@ func androidKeyCode(key string) string {
 		return "KEYCODE_ENTER"
 	case "DEL", "BACKSPACE":
 		return "KEYCODE_DEL"
+	case "UP", "DOWN", "LEFT", "RIGHT":
+		return "KEYCODE_DPAD_" + strings.ToUpper(key)
+	case "SELECT":
+		return "KEYCODE_DPAD_CENTER"
 	case "MENU":
 		return "KEYCODE_MENU"
 	case "VOLUME_UP":

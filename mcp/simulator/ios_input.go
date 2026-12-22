@@ -44,6 +44,10 @@ func (a *App) iosFallbackScreenPoints(udid string) (int, int) {
 		}
 	}
 	switch {
+	case strings.Contains(deviceType, "watch"):
+		return 208, 248
+	case strings.Contains(deviceType, "apple-tv"):
+		return 1920, 1080
 	case strings.Contains(deviceType, "ipad"):
 		return 1024, 1366
 	case strings.Contains(deviceType, "se") || strings.Contains(deviceType, "iphone-8"):
@@ -123,6 +127,21 @@ func idbInputArgs(ev inputEvent, w, h int) ([]string, error) {
 			return []string{"key", "40"}, nil
 		case "DEL", "BACKSPACE":
 			return []string{"key", "42"}, nil
+		case "SIDE_BUTTON", "LOCK", "SIRI":
+			return []string{"button", strings.ToUpper(ev.Key)}, nil
+		// The tvOS simulator reads the keyboard as a remote.
+		case "SELECT":
+			return []string{"key", "40"}, nil
+		case "MENU":
+			return []string{"key", "41"}, nil
+		case "RIGHT":
+			return []string{"key", "79"}, nil
+		case "LEFT":
+			return []string{"key", "80"}, nil
+		case "DOWN":
+			return []string{"key", "81"}, nil
+		case "UP":
+			return []string{"key", "82"}, nil
 		case "BACK", "APP_SWITCH", "RECENTS":
 			return nil, nil
 		}

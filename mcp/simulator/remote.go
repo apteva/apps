@@ -20,7 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const simulatorVersion = "0.1.30"
+const simulatorVersion = "0.2.0"
 
 var remoteHostLocks sync.Map // map[int64]*sync.Mutex
 
