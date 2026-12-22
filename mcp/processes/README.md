@@ -330,6 +330,15 @@ Core settling is diagnostic information, not business completion.
 Synchronization retries every 30 seconds; native scheduling and delivery are
 checked every 5 seconds. Processes has one native execution path.
 
+## Project packages
+
+A project package carries procedures, assignments, schedules and event triggers
+to another project. Agents travel by key and event sources by app name. Runs,
+ratings, notes and older versions stay behind. New procedures arrive as drafts,
+and new assignments and triggers arrive paused. Importing again matches by name
+and saves a changed procedure as a new version. This needs an app-sdk release
+with `ProjectDataApp`.
+
 ## Installation and limits
 
 Requires Apteva >=0.100.44 with activity support and app-sdk v0.131.0. Evals >=0.5.9 is optional. Source manifest pins
