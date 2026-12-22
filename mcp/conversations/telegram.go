@@ -6,6 +6,7 @@ package main
 // delivery/action ledger.
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
@@ -1359,7 +1360,7 @@ func (t *telegramAdapter) Deliver(app *sdk.AppCtx, target string, conv *Conversa
 	if strings.HasPrefix(msg.ExternalSender, "telegram:") {
 		return nil
 	}
-	if len(msg.Attachments) != 0 {
+	if len(msg.Attachments) != len(pastedItems(msg)) {
 		return errors.New("unsupported Telegram attachments: open the complete message in Conversations")
 	}
 	if app == nil {
@@ -1372,7 +1373,11 @@ func (t *telegramAdapter) Deliver(app *sdk.AppCtx, target string, conv *Conversa
 	if t.app.telegramFeedback != nil {
 		t.app.telegramFeedback.CompleteBinding(binding.ID)
 	}
-	text, markup, err := t.app.telegramRenderMessage(binding, msg)
+	plain, err := t.app.withPastedInline(context.Background(), msg)
+	if err != nil {
+		return err
+	}
+	text, markup, err := t.app.telegramRenderMessage(binding, plain)
 	if err != nil {
 		return err
 	}

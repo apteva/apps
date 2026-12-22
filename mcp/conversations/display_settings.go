@@ -37,6 +37,8 @@ type DisplaySettings struct {
 	// AgentViews: who gets views an agent asks to open beside the chat.
 	// operator (default) leaves visitors of public chats alone.
 	AgentViews string `json:"agent_views"` // operator | all | off
+	// PastedText: show long pastes as a block instead of filling the input.
+	PastedText bool `json:"pasted_text"`
 }
 
 func oneOf(value, fallback string, allowed ...string) string {
@@ -56,6 +58,7 @@ func (a *App) displaySettings(r *http.Request) DisplaySettings {
 	}
 	return DisplaySettings{
 		MessageStatus: strings.TrimSpace(strings.ToLower(get("message_status"))) != "false",
+		PastedText:    strings.TrimSpace(strings.ToLower(get("pasted_text"))) != "false",
 		AgentViews:    oneOf(get("agent_views"), "operator", "operator", "all", "off"),
 		Activity: ActivitySettings{
 			Display: oneOf(get("activity_display"), activityDetailed, activityDetailed, activityCompact, activityAuto),

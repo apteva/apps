@@ -19,7 +19,7 @@ var _ sdk.FileReferenceSource = (*App)(nil)
 
 func hasTransferableAttachments(msg *Message) bool {
 	for _, item := range msg.Attachments {
-		if item.ID != "" && item.Type != "image" {
+		if item.ID != "" && item.Type != "image" && !item.Pasted {
 			return true
 		}
 	}
@@ -59,7 +59,7 @@ func (a *App) registerAgentFileReferences(ctx context.Context, files sdk.FileRef
 	defer cancel()
 	refs := make(map[string]sdk.FileHandle)
 	for _, item := range msg.Attachments {
-		if item.ID == "" || item.Type == "image" {
+		if item.ID == "" || item.Type == "image" || item.Pasted {
 			continue
 		}
 		var metadata, digest string

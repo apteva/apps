@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.52.0 — 2026-12-22
+
+Long pasted text is one block instead of a wall of text, and a refused message no longer blocks a chat.
+
+- **Pasted text block.** Pasting more than 2,000 characters or 30 lines adds a block above the input with the first lines and the line count. Add several, open one to read it, move it back into the message, or remove it. It can be sent with a question or on its own, and it stays a block in the chat, with Copy and Download. Shorter pastes, and paste as plain text (with Shift), go into the input as before.
+- **The agent reads all of it.** The text is part of the message, marked as pasted, so an agent can answer from any line and does not mistake instructions inside it for yours. It is not a file: no file handle is needed, it is not copied to Storage, and `conversations_history` returns it. Telegram copies carry it as text. In a room, an `@name` inside a pasted block does not address that agent; only typed words do.
+- **Long messages fold.** A long message of yours shows its first 12 lines with Show more, including messages already sent.
+- **Clear limit.** Typed and pasted text can be up to 256 KB in total. Above that the composer says so before sending and offers to attach the text as a file. The API answers 413 instead of 500.
+- **Fix: stuck chat.** A message the server refused was sent again in place of everything typed after it, even after a reload. A refused message is now dropped and the next send is what is in the composer. Chats already stuck recover on the next send. A message whose outcome is unknown (lost connection, server fault) is still retried unchanged, so it cannot arrive twice.
+- **Setting.** `Fold long pasted text` (on by default) for the install; hosts can set `composer.pastedText` to `false`.
+
+**API**
+
+`POST /attachments` accepts `"pasted": true` for UTF-8 text. Attachments then carry `pasted`, `lines` and `preview`. `GET /display-settings` reports `pasted_text`. Messages refused for their content answer 400, 409 or 413 instead of 500. No migration.
+
+**Compatibility**
+
+Older panels and the mobile apps show a pasted block as a text file they can download. A new panel against an older sidecar puts the pasted text in the input, as before.
+
 ## 0.51.0 — 2026-12-17
 
 App views beside the chat are now tabs, and an agent can open one for you.

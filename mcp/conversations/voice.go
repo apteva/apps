@@ -97,10 +97,10 @@ func voiceDirective(a *App, conv *Conversation) string {
 	page, err := a.store.MessagePage(conv.ID, 0, 16)
 	if err == nil {
 		for _, m := range page.Messages {
-			if m.Content == "" || m.InboxOnly {
+			content := messagePreview(&m)
+			if content == "" || m.InboxOnly {
 				continue
 			}
-			content := m.Content
 			if len(content) > 700 {
 				content = content[:700]
 			}

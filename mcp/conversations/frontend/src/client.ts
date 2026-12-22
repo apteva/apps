@@ -112,7 +112,7 @@ export class ConversationsClient {
     url.pathname = url.pathname.replace(/\/mcp$/, "/ui/realtime-capture-worklet.js");
     return url.toString();
   };
-  upload = (chat:string,id:string,name:string,content_base64:string) => this.app.post<Attachment>(query("/attachments",{chat_id:chat}),{id,name,content_base64});
+  upload = (chat:string,id:string,name:string,content_base64:string,options:{pasted?:boolean}={}) => this.app.post<Attachment>(query("/attachments",{chat_id:chat}),{id,name,content_base64,...(options.pasted?{pasted:true}:{})});
   attachment = (chat:string,id:string) => this.app.get<{attachment:Attachment;content_base64:string}>(query("/attachments",{chat_id:chat,id}));
   attachmentReference = (chat:string,messageID:number,ref:string) => this.app.get<{attachment:Attachment;content_base64:string}>(query("/attachment-reference",{chat_id:chat,message_id:messageID,ref}));
   /** This reader's app views kept beside the chat. Absent on sidecars before 0.51.0. */

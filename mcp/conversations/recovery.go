@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -17,14 +18,14 @@ func validateMessageSize(m *Message) error {
 	if err != nil {
 		return err
 	}
-	if len(m.Content) > maxMessageBytes || len(raw) > 6<<20 {
-		return errors.New("message exceeds byte limit")
+	if messageTextBytes(m) > maxMessageBytes || len(raw) > 6<<20 {
+		return errMessageTooLarge
 	}
 	if len(m.ClientID) > 256 {
-		return errors.New("client_message_id exceeds 256 bytes")
+		return refuseMessage("client_message_id exceeds 256 bytes")
 	}
 	if len(m.Attachments) > 10 {
-		return errors.New("at most 10 attachments allowed")
+		return refuseMessage("at most 10 attachments allowed")
 	}
 	for _, a := range m.Attachments {
 		if a.Ref != "" {
@@ -37,7 +38,7 @@ func validateMessageSize(m *Message) error {
 			continue
 		}
 		if a.Type != "image" || !strings.HasPrefix(a.DataURL, "data:image/") || len(a.DataURL) > maxAttachmentBytes {
-			return errors.New("unsupported or oversized attachment")
+			return refuseMessage("unsupported or oversized attachment")
 		}
 	}
 	return nil
@@ -125,7 +126,7 @@ func validateDuplicateMessage(old, next *Message) error {
 	// Decisions/dismissals may have advanced since submission; compare the original
 	// submission digest when available, otherwise stable author and content fields.
 	if old.Role != next.Role || old.AgentID != next.AgentID || old.UserID != next.UserID || old.ExternalSender != next.ExternalSender || old.SourceApp != next.SourceApp || old.Content != next.Content || old.CallbackTool != next.CallbackTool {
-		return errors.New("client_message_id already belongs to a different request")
+		return &messageRefusal{http.StatusConflict, "client_message_id already belongs to a different request"}
 	}
 	return nil
 }

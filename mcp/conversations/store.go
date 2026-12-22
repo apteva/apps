@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -131,6 +132,11 @@ type Attachment struct {
 	Ephemeral  bool   `json:"ephemeral,omitempty"`
 	File       bool   `json:"_file,omitempty"`
 	Ref        string `json:"ref,omitempty"`
+	// Pasted marks text the person pasted (pasted_text.go): part of the message,
+	// shown as a block. Type stays "file" so older clients still offer it.
+	Pasted  bool   `json:"pasted,omitempty"`
+	Lines   int    `json:"lines,omitempty"`
+	Preview string `json:"preview,omitempty"`
 }
 
 type store struct {
@@ -872,11 +878,11 @@ func (s *store) AppendMessageWithDeliveries(m *Message, targets []string) (*Mess
 			var linked bool
 			err := s.db.QueryRow(`SELECT metadata,user_id,`+attachmentLinkedSQL()+` FROM conversation_attachments WHERE id=? AND conversation_id=?`, item.ID, m.ConversationID).Scan(&meta, &owner, &linked)
 			if err != nil || (m.Role == "user" && owner != m.UserID) || (m.Role != "user" && !linked) {
-				return nil, false, fmt.Errorf("attachment not available to sender")
+				return nil, false, refuseMessage("attachment not available to sender")
 			}
 			canonical, _ := json.Marshal(item)
 			if string(canonical) != meta {
-				return nil, false, fmt.Errorf("attachment metadata differs from upload")
+				return nil, false, refuseMessage("attachment metadata differs from upload")
 			}
 		}
 	}
@@ -935,7 +941,7 @@ func (s *store) AppendMessageWithDeliveries(m *Message, targets []string) (*Mess
 		var existingHash string
 		if err := tx.QueryRow(`SELECT id,request_hash FROM messages WHERE conversation_id=? AND client_message_id=?`, m.ConversationID, m.ClientID).Scan(&existingID, &existingHash); err == nil {
 			if existingHash != "" && existingHash != requestHash {
-				return nil, false, fmt.Errorf("client_message_id already belongs to a different request")
+				return nil, false, &messageRefusal{http.StatusConflict, "client_message_id already belongs to a different request"}
 			}
 			_ = tx.Rollback()
 			existing, lookupErr := s.GetMessage(existingID)
@@ -948,8 +954,10 @@ func (s *store) AppendMessageWithDeliveries(m *Message, targets []string) (*Mess
 		}
 	}
 	var active int
-	if err := tx.QueryRow(`SELECT 1 FROM conversations WHERE id=? AND archived_at IS NULL`, m.ConversationID).Scan(&active); err != nil {
-		return nil, false, fmt.Errorf("conversation is archived or unavailable")
+	if err := tx.QueryRow(`SELECT 1 FROM conversations WHERE id=? AND archived_at IS NULL`, m.ConversationID).Scan(&active); err == sql.ErrNoRows {
+		return nil, false, &messageRefusal{http.StatusConflict, "conversation is archived or unavailable"}
+	} else if err != nil {
+		return nil, false, err
 	}
 	if m.Role == "user" && m.QueueBehavior == "queue" && m.QueueState == "queued" && m.QueuePosition == 0 {
 		if err := tx.QueryRow(`SELECT COALESCE(MAX(queue_position),0)+1 FROM messages WHERE conversation_id=?`, m.ConversationID).Scan(&m.QueuePosition); err != nil {

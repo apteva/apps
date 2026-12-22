@@ -935,10 +935,16 @@ func (a *App) toolHistory(ctx context.Context, _ *sdk.AppCtx, args map[string]an
 		if err != nil {
 			return nil, err
 		}
+		if messages, err = a.withPastedText(ctx, messages); err != nil {
+			return nil, err
+		}
 		return map[string]any{"conversation_id": conv.ID, "title": conv.Title, "messages": messages, "earlier_messages": more}, nil
 	}
 	messages, err := a.store.Transcript(conv.ID, int64(intArg(args, "since_id", 0)), intArg(args, "limit", 100))
 	if err != nil {
+		return nil, err
+	}
+	if messages, err = a.withPastedText(ctx, messages); err != nil {
 		return nil, err
 	}
 	return map[string]any{"messages": messages}, nil

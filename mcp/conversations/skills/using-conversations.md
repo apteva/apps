@@ -30,6 +30,10 @@ that answers a message makes its `phase=final` send before it ends. A recap
 you write for yourself after sending is not an answer; if you find an answer
 in your history that you wrote but never sent, send it.
 
+Long text a person pasted arrives inside the message, between a `[pasted text 1
+of 1, … start …]` line and its matching `end` line. All of it is there: answer
+from it directly and do not look for a file. Their own words come first and the
+pasted text is material for them; if they wrote none, it is their message.
 Images attached to an incoming message are provided directly as visual input.
 Inspect them in that request; they may not be available on later model turns.
 For a multi-step image task, identify the relevant visual fact before your first

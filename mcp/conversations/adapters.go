@@ -209,6 +209,9 @@ func (d *agentInboundAdapter) Deliver(app *sdk.AppCtx, target string, conv *Conv
 	if !eligible {
 		return errors.New("agent is no longer a participant")
 	}
+	if _, err := d.app.pastedTextBlocks(context.Background(), msg); err != nil {
+		return err
+	}
 	targets := messageTargetAgentIDs(msg)
 	event := sdk.ThreadEvent{
 		ID:      conversationThreadEventID(conv.ID, msg.ID, agentID),
@@ -583,7 +586,7 @@ func conversationNotification(conv *Conversation, msg *Message, topic string, re
 		"message_id":         msg.ID,
 		"project_id":         conv.ProjectID,
 		"role":               msg.Role,
-		"preview":            conversationPreview(msg.Content),
+		"preview":            conversationPreview(messagePreview(msg)),
 		"recipient_user_ids": recipients,
 		"agent_id":           msg.AgentID,
 		"component_kind":     msg.ComponentKind,

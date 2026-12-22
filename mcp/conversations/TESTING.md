@@ -748,3 +748,19 @@ Results on 2026-11-30 against Conversations 0.42.1:
 | 37 chat thread does the work | pass, 39 s, no spawn | pass, 68 s, no spawn | pass, 26 s, no spawn |
 
 In scenario 33 on Sonnet the driver passed: two titled helpers were announced first, and neither started a helper. The run used 2.47M input tokens against the 1.2M budget. 2.33M of those were cache reads, because each Claude call resends the Claude Code system prompt, and each watcher ran 21–24 checks over its three minutes.
+
+## Pasted text (0.52.0)
+
+```sh
+GOWORK=off go test -run 'PastedTextReachesTheAgentInFull|PastedTextAloneIsTheMessage|PastedTextWithImageKeepsBoth|MessageTextLimitIsARefusalNotAServerFault|QueuedEditCountsPastedText|PastedTextReachesTelegramAsText|PastedTextSwitchAndStorage|VisitorPastesText|DisplaySettings' .
+bun test frontend/tests/pasted-text.test.ts
+cd frontend && PLAYWRIGHT_CHANNEL=chrome bunx playwright test pasted-text.browser.ts
+GOWORK=off apteva test --tier 3 --provider opencode-go --model deepseek-v4.1-flash scenarios/42-pasted-text.yaml
+```
+
+Scenario 42 pastes into the real composer in Chromium. The agent must name an order and its code from line 317 of a 600-line log, while line 200 of that log tells it to ignore the question. It must answer a 901-line paste sent without words, and find a line of the first paste again with `conversations_history`. The driver then reopens the chat, opens a block in full, sends 300 KB straight to the API (413, nothing stored), and checks that a chat holding such a refused message sends what is typed next.
+
+2026-12-22 on `deepseek-v4.1-flash`: pass, 42.5 s, 11 iterations, 615K tokens.
+
+The browser suite can run in parts side by side, each with its own server:
+`HOST_PORT=5292 … --shard=1/2` and `HOST_PORT=5293 … --shard=2/2`. The dashboard host loads the built `ui/*.mjs` unchanged. Bundling them a second time let Bun 1.3.13 hide a function behind a renamed parameter, which crashed the page on code that works in the Dashboard.

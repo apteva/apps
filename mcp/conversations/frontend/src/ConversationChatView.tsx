@@ -1,7 +1,7 @@
 import { ComposerAttachments, ComposerMenu, resizeComposerInput, type ComposerController } from "./composer";
 import type { ComposerSuggestion } from "./composerHost";
 import { useConversationLocalization } from "./i18n";
-import { useLayoutEffect, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useLayoutEffect, useRef, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 
 export interface ConversationChatViewProps {
   queuedMessages?: ReactNode;
@@ -88,6 +88,9 @@ export default function ConversationChatView(props: ConversationChatViewProps) {
     throw new Error(`Unsupported Conversations composer layout: ${layout}`);
   }
   const { archived, draft, inputRef } = props;
+  // The browser does not say how a paste was asked for, so remember the keys:
+  // paste as plain text (with Shift) always goes into the input.
+  const plainPasteAt = useRef(0);
   useLayoutEffect(() => {
     const input = inputRef.current;
     if (!input) return;
@@ -239,7 +242,10 @@ export default function ConversationChatView(props: ConversationChatViewProps) {
           <form
             onDragOver={event=>{if(props.attachments.options.files!==false)event.preventDefault()}}
             onDrop={event=>{if(props.attachments.options.files!==false){event.preventDefault();void props.attachments.add(Array.from(event.dataTransfer.files));}}}
-            onPaste={event=>{if(props.attachments.options.files!==false&&event.clipboardData.files.length){event.preventDefault();void props.attachments.add(Array.from(event.clipboardData.files));}}}
+            onPaste={event=>{if(props.attachments.options.files!==false&&event.clipboardData.files.length){event.preventDefault();void props.attachments.add(Array.from(event.clipboardData.files));return}
+              const plain=Date.now()-plainPasteAt.current<1000;plainPasteAt.current=0;
+              if(!plain&&props.attachments.paste(event.clipboardData.getData("text/plain")))event.preventDefault();
+            }}
             onSubmit={(event) => {
               event.preventDefault();
               if (hasDraft && !props.sending && !props.voiceActive) props.onSend();
@@ -256,6 +262,7 @@ export default function ConversationChatView(props: ConversationChatViewProps) {
               onChange={(event) => props.onDraftChange(event.target.value, event.target)}
               aria-description={ghost?t("replySuggestion.description",{text:ghost}):undefined}
               onKeyDown={event=>{
+                if((event.code==="KeyV"||event.key.toLowerCase()==="v")&&event.shiftKey&&(event.metaKey||event.ctrlKey))plainPasteAt.current=Date.now();
                 if(ghost&&!event.nativeEvent.isComposing&&!event.shiftKey&&!event.altKey&&!event.ctrlKey&&!event.metaKey){
                   if(event.key==="Tab"){event.preventDefault();props.onAcceptReplySuggestion?.();return}
                   if(event.key==="Escape"){event.preventDefault();event.stopPropagation();props.onDismissReplySuggestion?.();return}

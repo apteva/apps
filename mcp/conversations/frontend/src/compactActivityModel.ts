@@ -29,6 +29,8 @@ export interface CompactActivityOptions {
 export interface DisplaySettings {
   /** Who gets views an agent asks to open beside the chat. Absent before 0.51.0. */
   agent_views?: "operator" | "all" | "off";
+  /** Long pastes fold into a block. Absent on sidecars before 0.52.0. */
+  pasted_text?: boolean;
   message_status: boolean;
   activity: {
     display: InstallActivityDisplay;

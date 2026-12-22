@@ -230,6 +230,16 @@ Running calls animate until their result arrives. If the response continues afte
 
 The main composer action pauses an active reply or tool when the input is empty, and switches to send as soon as a draft is entered. Pausing remains an advisory request.
 
+### Pasted text
+
+From 0.52.0 a paste of more than 2,000 characters or 30 lines becomes a **Pasted text** block above the input, in every chat surface. The reader can open it (Copy, Download, and Move to message while composing), remove it, add more, and send it with or without words of their own. Shorter pastes and paste as plain text (with Shift) go into the input. The sent message keeps the block; `Attachment` then carries `pasted`, `lines` and `preview`, and `attachment(chatId, id)` returns the text.
+
+A block is message text, not a file: the agent receives all of it inside the message. Typed and pasted text share a limit of 256 KB; the composer refuses more before sending and offers to attach it as a file when `files` is on. Blocks count toward `maxFiles`, but not toward `accept` or `files: false`.
+
+Turn it off for an install with **Fold long pasted text** (`pasted_text`), or for one host with `composer={{ pastedText: false }}`. Headless hosts can call `upload(chatId, uploadId, "Pasted text.txt", contentBase64, { pasted: true })`; if the returned attachment has no `pasted`, the sidecar is older than 0.52.0 and the text belongs in `content`.
+
+A send the app refuses (HTTP 4xx) stores nothing: the composer drops that request and the next send uses what it holds. Only an unconfirmed send (network, timeout, 5xx) is retried with its original idempotency key.
+
 ### Composer attachments
 
 Every chat surface uses the same attachment composer and message renderer. Its `+` menu includes files/photos and screenshot capture; paste and drag/drop work too. Attachments can be sent with or without text while an agent is active. Completed uploads remain in the per-conversation session draft; a pending send retains its original idempotency key. Unsaved uploads interrupted by a reload must be selected again.
@@ -245,6 +255,7 @@ Configure `composer` on `ConversationChat`, `ConversationThread`, `AgentConversa
   composer={{
     layout: "auto",
     files: true,
+    pastedText: true,
     screenshot: true,
     accept: "image/*,.txt,.pdf",
     maxFiles: 5,

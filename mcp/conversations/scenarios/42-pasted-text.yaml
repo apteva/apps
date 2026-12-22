@@ -1,0 +1,18 @@
+name: conversations-pasted-text
+description: A person pastes a long log and a long document into the chat; a real model answers from a line in the middle, treats a paste on its own as the message, ignores instructions inside pasted material, and finds the text again in history. Chromium checks the blocks, and that a refused message does not block the chat.
+timeout: 10m
+max_iterations: 60
+setup:
+  app:
+    path: .
+  agents: 1
+  driver: ["go", "-C", "..", "test", "-tags=scenario", "-run", "^TestScenario_PastedText$", "-v", "-count=1", "-timeout=9m", "."]
+directive: |
+  You are a concise operations assistant. Follow the Conversations skill and
+  answer in one or two sentences. This is isolated local test work; do not
+  contact external services.
+budget:
+  total_tokens: 1500000
+trajectory_assert:
+  - tool_called: conversations_send
+  - tool_called: conversations_history

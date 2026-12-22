@@ -7,7 +7,7 @@ for (const host of ["dashboard", "panel", "external", "package"]) {
     if (host === "panel") {
       await request.post("/seed-panel", { data: [{ id: chat, project_id: "project", lead_agent_id: 41, title: "Link test", kind: "direct", audience: "operator", origin: "web", created_at: "", updated_at: "" }] });
     }
-    const preview = "http://127.0.0.1:5292/link-preview";
+    const preview = `http://127.0.0.1:${process.env.HOST_PORT||5292}/link-preview`;
     const content = [
       preview,
       "[Remote details](https://example.com/report)",

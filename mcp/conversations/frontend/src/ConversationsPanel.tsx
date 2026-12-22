@@ -9,6 +9,8 @@ import {agentViewsEnabled} from "./cardWorkspaceModel";
 export { ApprovalCard, ReportCard, AlertCard } from "./legacyCards";
 import { GLYPH_APPROVAL, GLYPH_INFO } from "./legacyCards";
 import { useComposerAttachments, type ComposerOptions } from "./composer";
+import { UserMessageText } from "./pastedText";
+import { errorText, isTooLarge, kilobytes, MESSAGE_TEXT_LIMIT, pastedBytes, textBytes, wasRefused } from "./pastedTextModel";
 import type { SendMessage } from "./client";
 import { splitActivityPaint } from "./toolActivityPaint";
 import type { ResponseProgress } from "./types";
@@ -1132,9 +1134,7 @@ function MessageBody({
           className="chat-message-user-bubble bg-accent/15 border border-accent/30 rounded-xl rounded-br-sm px-3 py-2 max-w-[92%] sm:max-w-[80%] min-w-0"
           title={relativeTime(message.created_at)}
         >
-          <p className="text-text text-[15px] sm:text-sm leading-relaxed whitespace-pre-wrap break-words">
-            {message.content}
-          </p>
+          <UserMessageText text={message.content} />
         </div>
       </div>
     );
@@ -1603,7 +1603,11 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
     }
     return sessionStorage.getItem(storageKey) ?? "";
   } catch { return ""; } });
-  const attachments = useComposerAttachments(conversation.id,storageKey);
+  const putBackInInput = useCallback((text: string) => {
+    setDraft(current => current.trim() ? `${current.trimEnd()}\n\n${text}` : text);
+    window.requestAnimationFrame(() => inputRef.current?.focus());
+  }, []);
+  const attachments = useComposerAttachments(conversation.id,storageKey,{onPutBack:putBackInInput});
   const pendingSendRef = useRef<SendMessage | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => { mountedRef.current=true; return () => {mountedRef.current=false;}; }, []);
@@ -1627,6 +1631,10 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
   const breakRequestRef = useRef<{ callId: string; agentId?: number; clientId: string } | null>(null);
   const [sendError, setSendError] = useState("");
   const [unconfirmedSendError, setUnconfirmedSendError] = useState("");
+  // Too long for one message (size) or refused by the app (error). It goes
+  // away with the first change to what was refused.
+  const [refusedSend, setRefusedSend] = useState<{ size: number } | { error: string } | null>(null);
+  useEffect(() => { setRefusedSend(null); }, [draft, attachments.items]);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -1751,21 +1759,42 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
 
   const send = async () => {
     const content=draft.trim(); if (voiceActive || resolvedAgentOnline === false || (!content && !attachments.items.length) || sending || attachments.items.some(i=>!i.attachment || i.busy || i.error)) return;
+    const size=textBytes(content)+pastedBytes(attachments.items.map(i=>i.attachment));
+    if(size>MESSAGE_TEXT_LIMIT){setSendError("");setUnconfirmedSendError("");setRefusedSend({size});return;}
+    const compose=():SendMessage=>({content,client_message_id:newClientMessageId(),next_message_behavior:"queue",page_context:sharedPage.context,...(attachments.items.length?{attachments:attachments.items.map(i=>({id:i.attachment!.id,type:i.attachment!.type}))}:{})});
+    const remember=(value:SendMessage|null)=>{pendingSendRef.current=value;try{if(value)sessionStorage.setItem(storageKey+":pending",JSON.stringify(value));else sessionStorage.removeItem(storageKey+":pending");}catch{}};
+    const sameDraft=(value:SendMessage)=>value.content===content&&(value.attachments??[]).map(i=>i.id).join()===attachments.items.map(i=>i.attachment!.id).join();
+    // A message whose outcome is unknown is sent again as it was, so it cannot
+    // arrive twice. One the server refused is dropped: what is in the composer
+    // now goes instead, or the person edits it and sends again.
     let request=pendingSendRef.current;
     if (!request) { try { request=JSON.parse(sessionStorage.getItem(storageKey+":pending") ?? "null"); } catch {} }
-    if (!request) request={content,client_message_id:newClientMessageId(),next_message_behavior:"queue",page_context:sharedPage.context,...(attachments.items.length?{attachments:attachments.items.map(i=>({id:i.attachment!.id,type:i.attachment!.type}))}:{})};
-    pendingSendRef.current=request;
-    try {sessionStorage.setItem(storageKey+":pending",JSON.stringify(request));} catch {}
+    let earlier=Boolean(request);
     const cancelOptimistic = activeResponse ? () => {} : beginResponse(conversation.lead_agent_id, Math.max(0,...messages.map(m=>m.id)));
-    setSending(true);setSendError(""); setUnconfirmedSendError("");
+    setSending(true);setSendError(""); setUnconfirmedSendError("");setRefusedSend(null);
     try {
-      const row=await conversationsClient.send(conversation.id, request);
-      pendingSendRef.current=null;try {sessionStorage.removeItem(storageKey+":pending"); if ((sessionStorage.getItem(storageKey) ?? "").trim() === request.content) sessionStorage.removeItem(storageKey);} catch {}
-      attachments.clearSent(request.attachments??[]);
+      let row:Message;
+      for(;;) {
+        request??=compose();remember(request);
+        try {row=await conversationsClient.send(conversation.id, request);break;}
+        catch(err) {
+          if(!wasRefused(err))throw err;
+          remember(null);
+          if(!earlier||sameDraft(request))throw err;
+          earlier=false;request=null;
+        }
+      }
+      const sent=request;
+      remember(null);try {if ((sessionStorage.getItem(storageKey) ?? "").trim() === sent.content) sessionStorage.removeItem(storageKey);} catch {}
+      attachments.clearSent(sent.attachments??[]);
       if (!mountedRef.current) return;
-      mergeMessages([row]);setDraft(current => current.trim()===request!.content ? "" : current);
+      mergeMessages([row]);setDraft(current => current.trim()===sent.content ? "" : current);
       inputRef.current?.focus();
-    } catch(err) {if(mountedRef.current){cancelOptimistic();setUnconfirmedSendError(String(err));}}
+    } catch(err) {if(mountedRef.current){
+      cancelOptimistic();
+      if(!wasRefused(err))setUnconfirmedSendError(String(err));
+      else setRefusedSend(isTooLarge(err)?{size}:{error:errorText(err)});
+    }}
     finally {if(mountedRef.current)setSending(false);}
   };
 
@@ -2102,7 +2131,7 @@ export const ConversationChat = forwardRef<ConversationComposerHandle, {
       responseActive={Boolean(activeResponse)}
       breakBusy={breakBusy}
       breakRequested={breakRequested}
-      sendError={unconfirmedSendError ? t("chat.sendUnconfirmed", { error: unconfirmedSendError }) : sendError || (historyError ? t("chat.historyFailed", { error: historyError }) : "")}
+      sendError={unconfirmedSendError ? t("chat.sendUnconfirmed", { error: unconfirmedSendError }) : refusedSend ? ("size" in refusedSend ? t("chat.messageTooLong", { size: kilobytes(refusedSend.size), limit: kilobytes(MESSAGE_TEXT_LIMIT) }) : t("chat.sendRefused", { error: refusedSend.error })) : sendError || (historyError ? t("chat.historyFailed", { error: historyError }) : "")}
       archiveBusy={archiveBusy}
       confirmDelete={confirmDelete}
       onDraftChange={(text)=>{if(text.length)nextReply.dismiss();setDraft(text)}}

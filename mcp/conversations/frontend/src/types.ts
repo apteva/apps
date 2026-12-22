@@ -1,4 +1,6 @@
-export interface Attachment {id?:string;type:string;data_url?:string;name?:string;mime_type?:string;size?:number;file_id?:number;storage_app?:string;_file?:boolean;ref?:string}
+export interface Attachment {id?:string;type:string;data_url?:string;name?:string;mime_type?:string;size?:number;file_id?:number;storage_app?:string;_file?:boolean;ref?:string;
+  /** Text the person pasted: part of the message, shown as one block. */
+  pasted?:boolean;lines?:number;preview?:string}
 export interface Conversation {
   id: string;
   project_id: string;

@@ -22,14 +22,14 @@ func TestDisplaySettingsReportInstallDefaults(t *testing.T) {
 	app, ctx, _ := newTestEnv(t)
 	mountedCtx = ctx
 	code, got := get(app)
-	want := DisplaySettings{MessageStatus: true, AgentViews: "operator", Activity: ActivitySettings{Display: "detailed", CompactActivity: CompactActivity{Icon: "tool", Label: "none", AfterReply: "hidden", Expandable: true}}}
+	want := DisplaySettings{MessageStatus: true, PastedText: true, AgentViews: "operator", Activity: ActivitySettings{Display: "detailed", CompactActivity: CompactActivity{Icon: "tool", Label: "none", AfterReply: "hidden", Expandable: true}}}
 	if code != 200 || got != want {
 		t.Fatalf("defaults %d %+v", code, got)
 	}
 
 	tuned := tk.NewAppCtx(t, "apteva.yaml", tk.WithProjectID(testProject), tk.WithPlatform(&recordingPlatform{}), tk.WithConfig(map[string]string{
 		"message_status": "false", "activity_display": "Auto", "compact_icon": "agent", "compact_label": "title",
-		"compact_after_reply": "steps", "compact_expandable": "false",
+		"compact_after_reply": "steps", "compact_expandable": "false", "pasted_text": "false",
 	}))
 	other := &App{}
 	if err := other.OnMount(tuned); err != nil {
@@ -37,7 +37,7 @@ func TestDisplaySettingsReportInstallDefaults(t *testing.T) {
 	}
 	defer other.OnUnmount(tuned)
 	code, got = get(other)
-	want = DisplaySettings{MessageStatus: false, AgentViews: "operator", Activity: ActivitySettings{Display: "auto", CompactActivity: CompactActivity{Icon: "agent", Label: "title", AfterReply: "steps", Expandable: false}}}
+	want = DisplaySettings{MessageStatus: false, PastedText: false, AgentViews: "operator", Activity: ActivitySettings{Display: "auto", CompactActivity: CompactActivity{Icon: "agent", Label: "title", AfterReply: "steps", Expandable: false}}}
 	if code != 200 || got != want {
 		t.Fatalf("tuned %d %+v", code, got)
 	}

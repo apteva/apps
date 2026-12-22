@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { useConversationAPI } from "./context";
 import type { Attachment } from "./types";
 import { useConversationLocalization } from "./i18n";
+import { PastedTextCard, PastedTextDialog } from "./pastedText";
+import { decodeBase64Text, PASTED_TEXT_NAME } from "./pastedTextModel";
 export function reportSectionsText(value: unknown): string {
   if (!Array.isArray(value)) return "";
   return value.map(section => {
@@ -12,11 +14,12 @@ export function reportSectionsText(value: unknown): string {
 }
 export function AttachmentContent({attachments=[],chatID,messageID}: {attachments?:Attachment[];chatID?:string;messageID?:number}) {
  const {t}=useConversationLocalization();const {conversationsClient}=useConversationAPI();
- const [zoom,setZoom]=useState<Attachment|null>(null);const [error,setError]=useState("");const [busy,setBusy]=useState("");const [resolved,setResolved]=useState<Record<string,string>>({});
+ const [zoom,setZoom]=useState<Attachment|null>(null);const [reading,setReading]=useState<Attachment|null>(null);const [error,setError]=useState("");const [busy,setBusy]=useState("");const [resolved,setResolved]=useState<Record<string,string>>({});
  const load=async(item:Attachment)=>{if(!chatID)return null;const result=item.ref&&messageID?await conversationsClient.attachmentReference(chatID,messageID,item.ref):item.id?await conversationsClient.attachment(chatID,item.id):null;if(!result)return null;const bytes=Uint8Array.from(atob(result.content_base64),c=>c.charCodeAt(0));return {item:result.attachment,url:URL.createObjectURL(new Blob([bytes],{type:result.attachment.mime_type||item.mime_type||"application/octet-stream"}))};};
  useEffect(()=>{let active=true;const urls:string[]=[];const refs=attachments.filter(item=>item.ref&&messageID);void Promise.all(refs.map(async item=>{try{const result=await load(item);if(active&&result){urls.push(result.url);setResolved(prev=>({...prev,[item.ref!]:result.url}));}}catch(e){if(active)setError(String(e));}}));return()=>{active=false;urls.forEach(url=>URL.revokeObjectURL(url));};},[attachments,messageID,chatID]);
  const download=async(item:Attachment)=>{if((!item.id&&!item.ref)||!chatID)return;setBusy(item.ref||item.id||"");setError("");try{const result=await load(item);if(!result)throw new Error("attachment unavailable");const link=document.createElement("a");link.href=result.url;link.download=item.name||result.item.name||"attachment";link.click();setTimeout(()=>URL.revokeObjectURL(result.url),1000);}catch(e){setError(String(e));}finally{setBusy("");}};
  return <>{attachments.length>0&&<div className="chat-message-attachments">{attachments.map((item,index)=>{
+ if(item.pasted&&item.id&&chatID)return <PastedTextCard key={item.id} preview={item.preview} lines={item.lines} onOpen={()=>setReading(item)}/>;
  const source=item.data_url||resolved[item.ref||""];const visual=item.type==="image"&&Boolean(source);
  return <div className={`chat-message-attachment ${visual?"chat-message-photo":""}`} key={item.id||item.ref||index}>
  {visual
@@ -34,6 +37,7 @@ export function AttachmentContent({attachments=[],chatID,messageID}: {attachment
  </div>;
  })}</div>}{error&&<p role="alert">{error}</p>}
  {zoom&&<ImageDialog item={zoom} source={zoom.data_url||resolved[zoom.ref||""]} close={()=>setZoom(null)} download={()=>download(zoom)} label={t("composer.close")} downloadLabel={t("composer.download")}/>}
+ {reading&&chatID&&<PastedTextDialog name={reading.name||PASTED_TEXT_NAME} load={async()=>decodeBase64Text((await conversationsClient.attachment(chatID,reading.id!)).content_base64)} close={()=>setReading(null)}/>}
  </>;
 }
 

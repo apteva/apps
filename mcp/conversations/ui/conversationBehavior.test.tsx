@@ -381,6 +381,63 @@ test("dashboard migrates drafts and pending identities into the scoped client", 
  expect(bodies[0].client_message_id).toBe("original-id");
 });
 
+const empty=(url:string)=>(url.includes("/deliveries")||url.includes("/activity"))?json([]):json({messages:[],cursor:0,has_more:false,before:0});
+const alertText=()=>[...element.querySelectorAll("p")].map(p=>p.textContent).filter(Boolean).join(" ");
+
+test("a refused message is dropped, so the next send is what the person typed", async () => {
+ const bodies:any[]=[];
+ fetcher=(url,init)=>{
+  if(init?.method!=="POST"||!url.includes("/messages"))return empty(url);
+  const body=JSON.parse(String(init.body));bodies.push(body);
+  return body.content==="refuse me"?Promise.resolve(new Response("target agent is not here",{status:400})):json(message(1,"a",body.content));
+ };
+ await render();await type("refuse me");await send();await settle();
+ expect(alertText()).toContain("Message not sent: target agent is not here");expect(alertText()).not.toContain("Retry will reuse");
+ expect(element.querySelector("textarea")!.value).toBe("refuse me");
+ expect(sessionStorage.getItem(Object.keys(sessionStorage).find(key=>key.endsWith(":pending"))??"")).toBeNull();
+ await type("something else");expect(alertText()).not.toContain("Message not sent");
+ await send();await settle();
+ expect(bodies.map(body=>body.content)).toEqual(["refuse me","something else"]);expect(bodies[1].client_message_id).not.toBe(bodies[0].client_message_id);
+ expect(element.querySelector("textarea")!.value).toBe("");
+});
+
+test("a chat stuck on an oversized message by an older version sends the new text at once", async () => {
+ const key=`conversations:draft:${conversations.storageKey}:a`;
+ sessionStorage.setItem(key,"short now");sessionStorage.setItem(key+":pending",JSON.stringify({content:"x".repeat(300_000),client_message_id:"stuck-id"}));
+ const bodies:any[]=[];
+ fetcher=(url,init)=>{
+  if(init?.method!=="POST"||!url.includes("/messages"))return empty(url);
+  const body=JSON.parse(String(init.body));bodies.push(body);
+  return body.content.length>262144?Promise.resolve(new Response("message is too long",{status:413})):json(message(1,"a",body.content));
+ };
+ await render();await send();await settle();
+ expect(bodies.map(body=>body.content.length)).toEqual([300_000,9]);expect(bodies[1].client_message_id).not.toBe("stuck-id");
+ expect(alertText()).not.toContain("too long");expect(element.querySelector("textarea")!.value).toBe("");expect(sessionStorage.getItem(key+":pending")).toBeNull();
+});
+
+test("a message whose outcome is unknown is still sent again as it was", async () => {
+ const bodies:any[]=[];let answers=[()=>Promise.reject(new Error("lost response")),()=>Promise.resolve(new Response("bad gateway",{status:502}))] as Array<()=>Promise<Response>>;
+ fetcher=(url,init)=>{
+  if(init?.method!=="POST"||!url.includes("/messages"))return empty(url);
+  const body=JSON.parse(String(init.body));bodies.push(body);return (answers.shift()??(()=>json(message(1,"a",body.content))))();
+ };
+ await render();await type("first");await send();await settle();await type("first, then edited");await send();await settle();
+ expect(alertText()).toContain("Send was not confirmed");await send();await settle();
+ expect(bodies.map(body=>body.content)).toEqual(["first","first","first"]);expect(new Set(bodies.map(body=>body.client_message_id)).size).toBe(1);
+ // The edit was not sent, so it stays in the input.
+ expect(element.querySelector("textarea")!.value).toBe("first, then edited");
+});
+
+test("text over the limit is stopped before sending, and the notice follows the language", async () => {
+ const posted:string[]=[];
+ fetcher=(url,init)=>{if(init?.method==="POST"&&url.includes("/messages")){posted.push(url);return json(message(1));}return empty(url);};
+ await render();await type("é".repeat(140_000));await send();await settle();
+ expect(posted).toHaveLength(0);expect(alertText()).toContain("This message is too long (274 KB, the limit is 256 KB)");
+ await act(async()=>root.render(<ConversationChat key="a" conversation={conv("a")} archived={false} onActed={()=>{}} onRemoved={()=>{}} locale="fr"/>));
+ expect(alertText()).toContain("Ce message est trop long (274 Ko, la limite est de 256 Ko)");
+ await type("short");expect(alertText()).not.toContain("trop long");await send();await settle();expect(posted).toHaveLength(1);
+});
+
 test("changing the SDK client resets displayed history and drafts before the new response", async () => {
  fetcher=(url)=>(url.includes("/deliveries")||url.includes("/activity"))?json([]):json({messages:[message(1,"a","first user history")],cursor:1,has_more:false,before:1});
  await render();await type("first user draft");

@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { useConversationLocalization } from "./i18n";
+import { useAttachmentName } from "./pastedText";
 import type { Message } from "./types";
 
 interface QueueActions {
@@ -20,6 +21,7 @@ const attachmentIcon="m21 11-8 8a6 6 0 0 1-8-8l9-9a4 4 0 0 1 6 6l-9 9a2 2 0 0 1-
 
 function QueuedMessage({message,canSteer,onEdit,onRemove,onSteer}:QueueActions & {message:Message}) {
   const { t }=useConversationLocalization();
+  const attachmentName=useAttachmentName();
   const [editing,setEditing]=useState(false);
   const [content,setContent]=useState(message.content);
   const [busy,setBusy]=useState(false);
@@ -36,7 +38,7 @@ function QueuedMessage({message,canSteer,onEdit,onRemove,onSteer}:QueueActions &
   const edit=()=>{setContent(message.content);setError("");setEditing(true);};
   const cancel=()=>{setEditing(false);setError("");requestAnimationFrame(()=>preview.current?.focus());};
   const save=()=>{if(content.trim())void run(()=>onEdit(message,content));};
-  const filenames=message.attachments?.map(a=>a.name||a.mime_type||t("queue.attachment")).join(", ");
+  const filenames=message.attachments?.map(attachmentName).join(", ");
   return <li className="chat-queue-item" aria-busy={busy||undefined}>
     <div className="chat-queue-row">
       <span className="chat-queue-icon"><Icon path={queueIcon}/></span>

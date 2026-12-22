@@ -126,6 +126,7 @@ func (a *App) handleAttachments(w http.ResponseWriter, r *http.Request) {
 			ID      string `json:"id"`
 			Name    string `json:"name"`
 			Content string `json:"content_base64"`
+			Pasted  bool   `json:"pasted"`
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 15<<20)).Decode(&in) != nil {
 			http.Error(w, "invalid or oversized upload", 400)
@@ -145,12 +146,16 @@ func (a *App) handleAttachments(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid filename", 400)
 			return
 		}
+		if in.Pasted && !a.displaySettings(r).PastedText {
+			http.Error(w, "pasted text blocks are turned off", http.StatusForbidden)
+			return
+		}
 		hash := fmt.Sprintf("%x", sha256.Sum256(raw))
 		id = "att-" + fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%s", chat, requestUser(r), in.ID))))
 		if old, _, err := a.loadAttachment(chat, id); err == nil {
 			var saved string
 			a.store.db.QueryRow(`SELECT sha256 FROM conversation_attachments WHERE id=?`, id).Scan(&saved)
-			if saved != hash || old.Name != name {
+			if saved != hash || old.Name != name || old.Pasted != in.Pasted {
 				http.Error(w, "upload id already used", 409)
 				return
 			}
@@ -166,7 +171,12 @@ func (a *App) handleAttachments(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		item := Attachment{ID: id, Type: "file", Name: name, MimeType: http.DetectContentType(raw), Size: int64(len(raw))}
-		if strings.HasPrefix(item.MimeType, "image/") {
+		if in.Pasted {
+			if item, err = pastedAttachment(id, name, raw); err != nil {
+				writeMessageError(w, err)
+				return
+			}
+		} else if strings.HasPrefix(item.MimeType, "image/") {
 			item.DataURL, err = imagePreview(raw)
 			if err != nil {
 				http.Error(w, "image must be a valid PNG, JPEG, WebP or GIF up to 40 megapixels", 400)
@@ -217,7 +227,7 @@ func (a *App) mirrorAttachments(app *sdk.AppCtx, conv *Conversation, msg *Messag
 		return nil
 	}
 	for i, item := range msg.Attachments {
-		if item.ID == "" {
+		if item.ID == "" || item.Pasted {
 			continue
 		}
 		saved, raw, err := a.loadAttachment(conv.ID, item.ID)
