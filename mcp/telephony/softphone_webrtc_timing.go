@@ -77,6 +77,16 @@ func (j *rtcJitter) reject(reason string, p *rtp.Packet, now, due time.Time) boo
 	return false
 }
 
+// A capture pause carries less media time than it lasts, and nothing catches up
+// afterwards: every later packet stays that much behind its media time, and the
+// next pause adds to it. From liveAudioMaxAge on, everything after the jitter
+// buffer discards such audio as too old, while the buffer itself still accepts
+// it until 320 ms past its playout time: the adviser stayed unheard in between
+// until the call ended. A delay that stands at this level is the stream's new
+// clock, not late audio. It leaves room for the loopback and the carrier queue,
+// like the backlog recovery in rtcAudioRelease.pop.
+const rtcStandingLateness = 180 * time.Millisecond
+
 type rtcTimingCandidate struct {
 	first, last          time.Time
 	seq                  uint16
@@ -87,7 +97,7 @@ type rtcTimingCandidate struct {
 
 // Only sustained, paced, forward-sequence input can prove a replacement clock.
 // Replays, duplicates, batch catch-up, malformed Opus and isolated reorder cannot.
-func (j *rtcJitter) considerRecovery(p *rtp.Packet, now, due time.Time, forward bool) bool {
+func (j *rtcJitter) considerRecovery(p *rtp.Packet, now, due time.Time, forward bool, reason string) bool {
 	c := &j.candidate
 	if !forward {
 		return false
@@ -132,6 +142,6 @@ func (j *rtcJitter) considerRecovery(p *rtp.Packet, now, due time.Time, forward 
 	j.candidate = rtcTimingCandidate{}
 	j.distribution = audioDelayDistribution{}
 	j.reserve = 60 * time.Millisecond
-	j.timing("resynchronized", "persistent_timing_rejection", p, now, due)
+	j.timing("resynchronized", reason, p, now, due)
 	return true
 }

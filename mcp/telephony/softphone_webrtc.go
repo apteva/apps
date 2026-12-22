@@ -408,10 +408,14 @@ func (j *rtcJitter) push(p *rtp.Packet, now time.Time) bool {
 		reason = "too_early"
 	}
 	if reason != "" {
-		if !j.considerRecovery(p, now, due, forward) {
+		if !j.considerRecovery(p, now, due, forward, "persistent_timing_rejection") {
 			return j.reject(reason, p, now, due)
 		}
 		delta = 0
+	} else if source := due.Add(-j.reserve); forward && now.Sub(source) >= rtcStandingLateness {
+		if j.considerRecovery(p, now, due, forward, "standing_delay") {
+			delta = 0
+		}
 	} else {
 		j.candidate = rtcTimingCandidate{}
 	}
