@@ -180,7 +180,7 @@ export function OutsideNumbersSection({ api, destinations, onChanged }: { api: (
           {numbers.map((d) => {
             const summary = forwardSummary(forwardOptionsOf(d.config));
             return (
-              <li key={d.id} className="flex items-start justify-between gap-2 rounded bg-bg-muted/40 px-2 py-1 text-xs">
+              <li key={d.id} className="flex items-start justify-between gap-2 rounded bg-bg-subtle/40 px-2 py-1 text-xs">
                 <div className="min-w-0">
                   <p className="truncate font-medium">{d.name}{d.enabled ? "" : " (off)"}</p>
                   <p className="truncate text-text-muted">{outsideNumberTarget(d) || "No number"}</p>
@@ -228,7 +228,7 @@ export function OutsideNumbersSection({ api, destinations, onChanged }: { api: (
           <label className="block"><span className={labelClass}>Calls at once (empty: no limit)</span><input type="number" min="0" max="100" value={form.callLimit} onChange={(event) => set("callLimit", event.target.value)} className={inputClass} /></label>
           <label className="block"><span className={labelClass}>Longest call in minutes (empty: the project limit)</span><input type="number" min="0" value={form.maxMinutes} onChange={(event) => set("maxMinutes", event.target.value)} className={inputClass} /></label>
           {form.id ? <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={form.enabled} onChange={(event) => set("enabled", event.target.checked)} />Enabled</label> : null}
-          <p className="rounded border border-warning/30 bg-warning/5 p-2 text-xs text-warning">A forwarded call is two carrier calls for as long as it lasts: the caller's and the one to this number.</p>
+          <p className="rounded border border-warn/30 bg-warn/5 p-2 text-xs text-warn">A forwarded call is two carrier calls for as long as it lasts: the caller's and the one to this number.</p>
           <div className="flex gap-2">
             <button type="button" onClick={() => void saveNumber()} disabled={busy || !form.name.trim() || !form.target.trim()} className="h-8 flex-1 rounded bg-accent text-xs font-medium text-bg disabled:opacity-50">{form.id ? "Save" : "Add outside number"}</button>
             <button type="button" onClick={() => setForm(null)} className="h-8 rounded border border-border px-3 text-xs">Cancel</button>

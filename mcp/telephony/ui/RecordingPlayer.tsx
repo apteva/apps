@@ -27,7 +27,7 @@ export default function RecordingPlayer({ recording }: { recording: RecordingPla
               key={item}
               type="button"
               onClick={() => {setVariant(item);setPlaybackError("");}}
-              className={`h-7 whitespace-nowrap px-2 text-xs ${variant === item ? "bg-bg-muted font-medium text-text" : "text-text-muted hover:text-text"}`}
+              className={`h-7 whitespace-nowrap px-2 text-xs ${variant === item ? "bg-bg-subtle font-medium text-text" : "text-text-muted hover:text-text"}`}
             >
               {labels[item]}
             </button>

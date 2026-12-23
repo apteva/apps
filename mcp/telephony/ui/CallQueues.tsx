@@ -209,7 +209,7 @@ export function QueuesSection({ api, onChanged }: { api: (path: string) => strin
             {waiting.length ? (
               <ol className="space-y-1" aria-label={`${q.name} waiting callers`}>
                 {waiting.map((e) => (
-                  <li key={e.entry_id} className="flex items-center gap-2 rounded bg-bg-muted/40 px-2 py-1 text-xs">
+                  <li key={e.entry_id} className="flex items-center gap-2 rounded bg-bg-subtle/40 px-2 py-1 text-xs">
                     <span className="w-5 shrink-0 tabular-nums text-text-dim">{e.position}</span>
                     <span className="min-w-0 flex-1 truncate font-mono">{e.caller || e.call_id}</span>
                     {e.priority > 0 ? <span className="shrink-0 text-warn">P{e.priority}</span> : null}

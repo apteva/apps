@@ -143,7 +143,7 @@ export function AudioHealthRow({
         aria-expanded={expanded}
       >
         <span
-          className={`rounded px-2 py-1 text-xs ${report.state === "audio_degraded" ? "bg-error/10 text-error" : "bg-bg-muted text-text-muted"}`}
+          className={`rounded px-2 py-1 text-xs ${report.state === "audio_degraded" ? "bg-error/10 text-error" : "bg-bg-subtle text-text-muted"}`}
         >
           {audioStateLabel(report.state)}
         </span>

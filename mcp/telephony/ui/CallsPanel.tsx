@@ -332,14 +332,14 @@ function statusClass(status: string): string {
   if (status === "ringing" || status === "initiated") return "bg-info/10 text-info border-info/30";
   if (status === "failed" || status === "busy" || status === "no-answer") return "bg-error/10 text-error border-error/30";
   if (status === "canceled") return "bg-warn/10 text-warn border-warn/30";
-  return "bg-bg-muted text-text-muted border-border";
+  return "bg-bg-subtle text-text-muted border-border";
 }
 
 function mediaStatusClass(status: string): string {
   if (status === "connected") return "bg-success/10 text-success border-success/30";
   if (status === "connecting" || status === "degraded") return "bg-warn/10 text-warn border-warn/30";
   if (status === "error") return "bg-error/10 text-error border-error/30";
-  return "bg-bg-muted text-text-muted border-border";
+  return "bg-bg-subtle text-text-muted border-border";
 }
 
 function recordingStatusLabel(status: string): string {
@@ -548,7 +548,7 @@ function Dialer({ value, from, timeoutSec, fromNumbers, fromLoading, fromError, 
             type="button"
             onClick={() => press(key)}
             aria-label={key === "back" ? "Delete last digit" : `Dial ${key}`}
-            className="flex items-center justify-center rounded border border-border hover:bg-bg-muted font-medium"
+            className="flex items-center justify-center rounded border border-border hover:bg-bg-subtle font-medium"
             style={{ height: "2.9rem", fontSize: "1.05rem" }}
           >
             {key === "back" ? <span className="text-text-muted"><BackspaceIcon /></span> : key}
@@ -579,7 +579,7 @@ function Dialer({ value, from, timeoutSec, fromNumbers, fromLoading, fromError, 
                 key={entry.number}
                 type="button"
                 onClick={() => onChange(entry.number)}
-                className="w-full flex items-center justify-between gap-2 rounded border border-border/70 px-3 py-2 text-left hover:bg-bg-muted"
+                className="w-full flex items-center justify-between gap-2 rounded border border-border/70 px-3 py-2 text-left hover:bg-bg-subtle"
               >
                 <span className="text-sm font-medium tabular-nums truncate">{entry.number}</span>
                 <span className="text-xs text-text-muted shrink-0">{entry.label}</span>
@@ -839,7 +839,7 @@ function MicrophoneTest({
             Stop
           </button>
         ) : (
-          <button type="button" disabled={disabled || busy} onClick={() => void start()} className="h-8 px-3 rounded border border-border text-xs font-medium hover:bg-bg-muted disabled:opacity-40">
+          <button type="button" disabled={disabled || busy} onClick={() => void start()} className="h-8 px-3 rounded border border-border text-xs font-medium hover:bg-bg-subtle disabled:opacity-40">
             {busy ? "Preparing…" : result ? "Record again" : "Test microphone"}
           </button>
         )}
@@ -1545,7 +1545,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
         <button
           type="button"
           onClick={() => { if (ringtoneEnabled) disableRingtone(); else void enableRingtone(); }}
-          className={`h-8 px-3 rounded border text-xs ${ringtoneEnabled ? "border-success/30 bg-success/10 text-success" : "border-border hover:bg-bg-muted"}`}
+          className={`h-8 px-3 rounded border text-xs ${ringtoneEnabled ? "border-success/30 bg-success/10 text-success" : "border-border hover:bg-bg-subtle"}`}
           title="Browsers require one click before they may play an incoming-call sound"
         >
           {ringtoneEnabled ? "Call sounds on" : "Enable call sounds"}
@@ -1563,7 +1563,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
         <button
           type="button"
           onClick={() => setDialerOpen((open) => !open)}
-          className={`h-8 px-3 rounded text-xs font-medium flex items-center gap-2 ${dialerOpen ? "border border-border hover:bg-bg-muted" : "bg-accent text-bg"}`}
+          className={`h-8 px-3 rounded text-xs font-medium flex items-center gap-2 ${dialerOpen ? "border border-border hover:bg-bg-subtle" : "bg-accent text-bg"}`}
         >
           <PhoneIcon size={13} />
           {dialerOpen ? "Close dialer" : "New call"}
@@ -1588,14 +1588,14 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
             <option value="wav">Store WAV · lossless</option>
           </select>
         ) : null}
-        {recordingSettings && <button type="button" className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-muted"
+        {recordingSettings && <button type="button" className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-subtle"
           aria-expanded={queueOpen} aria-controls="recording-queue" onClick={()=>setQueueOpen(open=>!open)}>Recording queue</button>}
         <NetworkCheckControl phone={phone} state={phoneState}/>
         <button
           type="button"
           onClick={() => void loadCalls()}
           disabled={loading}
-          className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-muted disabled:opacity-50"
+          className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-subtle disabled:opacity-50"
         >
           Refresh
         </button>
@@ -1667,7 +1667,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
                     type="button"
                     onClick={() => setSelectedId(call.id)}
                     aria-pressed={picked}
-                    className="w-full grid gap-3 px-4 py-3 text-left border-b border-border/70 hover:bg-bg-muted/70"
+                    className="w-full grid gap-3 px-4 py-3 text-left border-b border-border/70 hover:bg-bg-subtle/70"
                     style={{
                       gridTemplateColumns: CALL_COLUMNS,
                       backgroundColor: picked ? "color-mix(in srgb, var(--accent, #f97316) 8%, transparent)" : undefined,
@@ -1801,7 +1801,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
               {visible ? <CallDiagnostics host={{appName:"telephony",projectId,installId}} callId={selected.id} /> : null}
 
               {softphoneCallId === selected.id ? (
-                <div className="rounded border border-border bg-bg-muted/50 p-3 space-y-3">
+                <div className="rounded border border-border bg-bg-subtle/50 p-3 space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className={softphoneState === "live" ? "text-success" : "text-text-muted"}>
@@ -1837,7 +1837,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
                       type="button"
                       onClick={toggleMute}
                       disabled={!hasAudio}
-                      className={`h-8 px-3 rounded border text-xs disabled:opacity-40 ${muted ? "border-warn/40 bg-warn/10 text-warn" : "border-border hover:bg-bg-muted"}`}
+                      className={`h-8 px-3 rounded border text-xs disabled:opacity-40 ${muted ? "border-warn/40 bg-warn/10 text-warn" : "border-border hover:bg-bg-subtle"}`}
                     >
                       {muted ? "Unmute" : "Mute"}
                     </button>
@@ -1924,7 +1924,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
                       {selected.recordingMode === "always" ? "Captured locally for SIP, or by the carrier for media streams. Storage persistence is optional." : "Recording was not enabled for this call."}
                     </p>
                   </div>
-                  <button type="button" onClick={() => void loadRecordings(selected.id)} className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-muted">Refresh</button>
+                  <button type="button" onClick={() => void loadRecordings(selected.id)} className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-subtle">Refresh</button>
                 </div>
                 {recordings.length === 0 ? (
                   <div className="py-4 text-sm text-text-muted">
@@ -1961,7 +1961,7 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
 
               <div>
                 <div className="mb-2 text-xs font-medium text-text-muted">Directive</div>
-                <div className="max-h-48 overflow-auto rounded border border-border bg-bg-muted/40 p-3 text-sm leading-6 whitespace-pre-wrap">
+                <div className="max-h-48 overflow-auto rounded border border-border bg-bg-subtle/40 p-3 text-sm leading-6 whitespace-pre-wrap">
                   {(detailCall?.id === selected.id && detailCall.directive) || "-"}
                 </div>
               </div>
@@ -2192,7 +2192,7 @@ function healthClass(value: string): string {
   if (value === "configured" || value === "healthy" || value === "sip_direct") return "border-success/30 bg-success/10 text-success";
   if (value === "mismatch" || value === "missing" || value === "degraded") return "border-error/30 bg-error/10 text-error";
   if (value === "unknown" || value === "unverified") return "border-warn/30 bg-warn/10 text-warn";
-  return "border-border bg-bg-muted text-text-muted";
+  return "border-border bg-bg-subtle text-text-muted";
 }
 
 interface NumberAccount {
@@ -2595,7 +2595,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
               type="button"
               onClick={() => void loadConnected(true)}
               disabled={connectedLoading}
-              className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-muted disabled:opacity-50"
+              className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-subtle disabled:opacity-50"
             >
               Refresh
             </button>
@@ -2607,20 +2607,20 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
             {providerStatuses.filter((p,i,list) => list.findIndex(item => item.provider === p.provider) === i).map(p => <button key={p.provider} type="button"
               disabled={connectedLoading || outboundSaving !== ""}
               onClick={() => void setOutboundEnabled("provider",p.provider,!p.provider_outbound_enabled)}
-              className="rounded border border-border px-2 py-1 text-xs hover:bg-bg-muted disabled:opacity-40">
+              className="rounded border border-border px-2 py-1 text-xs hover:bg-bg-subtle disabled:opacity-40">
               All {p.provider} outbound · {p.provider_outbound_enabled ? "disable" : "enable"}
             </button>)}
 
             {providerStatuses.map(p => <button key={p.carrier_connection_id} type="button"
               disabled={connectedLoading || outboundSaving !== "" || p.binding_state !== "active"}
               onClick={() => void setOutboundEnabled("connection",String(p.carrier_connection_id),!p.connection_outbound_enabled)}
-              className="rounded border border-border px-2 py-1 text-xs hover:bg-bg-muted disabled:opacity-40">
+              className="rounded border border-border px-2 py-1 text-xs hover:bg-bg-subtle disabled:opacity-40">
               {p.provider} · connection {p.carrier_connection_id} · outbound {p.binding_state !== "active" ? p.binding_state : p.connection_outbound_enabled ? "enabled — disable" : "disabled — enable"}
             </button>)}
           </div>
           <div className="px-4 pb-2 flex flex-wrap gap-2">{providerStatuses.filter(p=>p.provider==="telnyx"||p.provider==="twilio").map(p=><button key={p.carrier_connection_id} type="button" className="rounded border border-border px-2 py-1 text-xs" onClick={()=>setOutboundTransportDialog({provider:p.provider,connection:p.carrier_connection_id})}>Outbound transport · {p.provider} account {p.carrier_connection_id}</button>)}</div>
           <p className="px-4 pb-2 text-xs text-text-muted">Inbound and outbound controls are independent. Existing calls continue. Provider and account rules also apply to individual numbers.</p>
-          {inventoryWarnings.map(w => <div key={w.carrier_connection_id} role="status" className="px-4 py-2 text-xs text-warning">{w.provider}: {w.message}</div>)}
+          {inventoryWarnings.map(w => <div key={w.carrier_connection_id} role="status" className="px-4 py-2 text-xs text-warn">{w.provider}: {w.message}</div>)}
 
 
           {connectedLoading && connectedNumbers.length === 0 ? (
@@ -2630,7 +2630,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
           ) : connectedError ? (
             <div className="flex items-center justify-between gap-4 px-4 py-6">
               <div className="min-w-0 text-sm text-error whitespace-pre-wrap">{connectedError}</div>
-              <button type="button" onClick={() => void loadConnected(true)} className="h-8 shrink-0 px-3 rounded border border-border text-xs hover:bg-bg-muted">Retry</button>
+              <button type="button" onClick={() => void loadConnected(true)} className="h-8 shrink-0 px-3 rounded border border-border text-xs hover:bg-bg-subtle">Retry</button>
             </div>
           ) : connectedNumbers.length === 0 ? (
             <div className="flex items-center justify-center px-6 text-center text-sm text-text-muted" style={{ minHeight: "10rem" }}>
@@ -2660,7 +2660,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                       <div className="truncate text-xs text-text-muted">{number.friendly_name || "-"}</div>
                       <button type="button" disabled={connectedLoading || outboundSaving !== ""}
                         onClick={() => void setOutboundEnabled("number",number.phone_number,!number.outbound_number_enabled)}
-                        className="mt-1 rounded border border-border px-2 py-1 text-xs hover:bg-bg-muted disabled:opacity-40">
+                        className="mt-1 rounded border border-border px-2 py-1 text-xs hover:bg-bg-subtle disabled:opacity-40">
                         {number.outbound_number_enabled ? "Disable outbound" : "Enable outbound"}
                       </button>
                       {(number.provider==="telnyx"||number.provider==="twilio")?<button type="button" className="mt-1 rounded border border-border px-2 py-1 text-xs" onClick={()=>setOutboundTransportDialog({provider:number.provider,connection:number.carrier_connection_id,number:number.phone_number})}>Outbound · {number.outbound_transport?.transport==="sip_direct"?"SIP":"Voice API"}</button>:null}
@@ -2669,7 +2669,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                           configured={Boolean(number.route.external_forwarding_application)}
                           request={body => postJSON(endpoint("/numbers/external-forwarding"),body)}
                           refresh={()=>loadConnected(true)}/>}
-                      {number.outbound_disabled_reason ? <div className="text-xs text-warning">Outbound disabled by policy</div> : null}
+                      {number.outbound_disabled_reason ? <div className="text-xs text-warn">Outbound disabled by policy</div> : null}
 
                       <div className="truncate font-mono text-xs text-text-dim" title={number.provider_number_id}>{compactId(number.provider_number_id || "")}</div>
                     </div>
@@ -2683,7 +2683,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                         <>
                           <div className="truncate font-mono text-xs" title={number.route.id}>{compactId(number.route.id)}</div>
                           <div className="mt-1 flex items-center gap-1.5">
-                            <span className={`inline-flex rounded border px-2 py-0.5 text-xs ${number.route.enabled ? "border-success/30 bg-success/10 text-success" : "border-border bg-bg-muted text-text-muted"}`}>
+                            <span className={`inline-flex rounded border px-2 py-0.5 text-xs ${number.route.enabled ? "border-success/30 bg-success/10 text-success" : "border-border bg-bg-subtle text-text-muted"}`}>
                               {number.route.enabled ? "Enabled" : "Disabled"}
                             </span>
                             {(
@@ -2691,7 +2691,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                                 type="button"
                                 disabled={routeSaving === number.route.id}
                                 onClick={() => void disableRoute(number)}
-                                className="h-7 rounded border border-border px-2 text-xs hover:bg-bg-muted disabled:opacity-40"
+                                className="h-7 rounded border border-border px-2 text-xs hover:bg-bg-subtle disabled:opacity-40"
                               >
                                 {number.route.enabled ? "Disable inbound" : "Enable inbound"}
                               </button>
@@ -2740,7 +2740,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                               type="button"
                               disabled={routeSaving === number.phone_number}
                               onClick={() => void createRoute(number)}
-                              className="h-8 shrink-0 rounded border border-border px-2 text-xs hover:bg-bg-muted disabled:opacity-40"
+                              className="h-8 shrink-0 rounded border border-border px-2 text-xs hover:bg-bg-subtle disabled:opacity-40"
                             >
                               Create route
                             </button>
@@ -2781,7 +2781,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                             disabled={transportSaving === number.route.id
                               || ((transportDrafts[number.route.id] || number.route.inbound_transport) === number.route.inbound_transport
                                 && (number.route.inbound_transport !== "sip_direct" || number.route.transport_configured))}
-                            className="h-8 shrink-0 rounded border border-border px-2 text-xs hover:bg-bg-muted disabled:opacity-40"
+                            className="h-8 shrink-0 rounded border border-border px-2 text-xs hover:bg-bg-subtle disabled:opacity-40"
                           >
                             Apply
                           </button>
@@ -2798,7 +2798,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                             type="button"
                             disabled={answerModeSaving === number.route.id}
                             onClick={() => void toggleBrowserRinging(number)}
-                            className="mt-1 h-7 rounded border border-border px-2 text-xs hover:bg-bg-muted disabled:opacity-40"
+                            className="mt-1 h-7 rounded border border-border px-2 text-xs hover:bg-bg-subtle disabled:opacity-40"
                           >
                             {number.route.answer_mode === "human_browser" ? "Route to agent" : "Ring in browser"}
                           </button>
@@ -2930,7 +2930,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                       onClick={() => review(offer)}
                       disabled={!offer.purchase_ready || purchasing}
                       title={offer.purchase_blocker || "Review purchase"}
-                      className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-muted disabled:opacity-40"
+                      className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-subtle disabled:opacity-40"
                     >
                       Review
                     </button>
@@ -2943,7 +2943,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
       </main>
 
       {selected ? (
-        <section className="shrink-0 border-t border-border bg-bg-muted/40 px-4 py-3 flex flex-wrap items-center gap-4">
+        <section className="shrink-0 border-t border-border bg-bg-subtle/40 px-4 py-3 flex flex-wrap items-center gap-4">
           <div className="min-w-0 flex-1">
             <div className="text-sm font-semibold">Confirm purchase of {selected.phone_number || selected.friendly_name || "DIDWW number"} · {selected.provider} #{selected.carrier_connection_id}</div>
             <div className="mt-1 text-xs text-text-muted">
@@ -3317,7 +3317,7 @@ function BundlesView({ projectId, connection }: ResourceProps) {
           <span className="truncate text-xs text-text-muted">{status}</span>
         </header>
         {bundles.map((bundle) => (
-          <button key={`${bundle.resource_kind ?? "verification"}:${bundle.sid}`} type="button" onClick={() => inspect(bundle.sid, bundle.resource_kind)} className={`w-full px-4 py-3 text-left border-b border-border/70 hover:bg-bg-muted/60 ${selected?.bundle?.sid === bundle.sid ? "bg-bg-muted" : ""}`}>
+          <button key={`${bundle.resource_kind ?? "verification"}:${bundle.sid}`} type="button" onClick={() => inspect(bundle.sid, bundle.resource_kind)} className={`w-full px-4 py-3 text-left border-b border-border/70 hover:bg-bg-subtle/60 ${selected?.bundle?.sid === bundle.sid ? "bg-bg-subtle" : ""}`}>
             <div className="flex items-center justify-between gap-2">
               <span className="truncate text-sm font-medium">{bundle.friendly_name || bundle.sid}</span>
               <span className="shrink-0 text-xs text-text-muted">{bundle.status || "unknown"}</span>
@@ -3714,12 +3714,12 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
   if (loading) return <div className="flex h-full items-center justify-center text-sm text-text-muted">Loading call routing…</div>;
   if (!snapshot.routes.length) return (
     <div className="flex h-full items-center justify-center p-6">
-      <div className="max-w-lg rounded-lg border border-border bg-bg-muted/20 p-6 text-center">
+      <div className="max-w-lg rounded-lg border border-border bg-bg-subtle/20 p-6 text-center">
         <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-full border border-border text-lg">1</div>
         <h2 className="text-lg font-semibold">Connect an inbound number first</h2>
         <p className="mt-2 text-sm leading-6 text-text-muted">Routing is configured per number. Add or configure a number, then return here to choose where its calls should go.</p>
         <button type="button" onClick={onOpenNumbers} className="mt-4 h-9 rounded bg-accent px-4 text-sm font-medium text-bg">Open Numbers</button>
-        {status ? <p className="mt-3 text-xs text-danger">{status}</p> : null}
+        {status ? <p className="mt-3 text-xs text-error">{status}</p> : null}
       </div>
     </div>
   );
@@ -3729,7 +3729,7 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
       <div className="mx-auto max-w-5xl p-5 md:p-7">
         <header className="flex flex-wrap items-start justify-between gap-3">
           <div><h1 className="text-xl font-semibold">Incoming call routing</h1><p className="mt-1 text-sm text-text-muted">Choose a number, decide who answers, then activate it.</p></div>
-          <button type="button" onClick={onOpenAdvanced} className="h-9 rounded border border-border px-3 text-sm text-text-muted hover:bg-bg-muted">Advanced flows</button>
+          <button type="button" onClick={onOpenAdvanced} className="h-9 rounded border border-border px-3 text-sm text-text-muted hover:bg-bg-subtle">Advanced flows</button>
         </header>
 
         <section className="mt-6 rounded-lg border border-border p-4">
@@ -3738,19 +3738,19 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
             {snapshot.routes.map((route) => {
               const flow = snapshot.flows.find((item) => item.id === route.flow_id);
               const checked = routeIds.includes(route.id);
-              return <label key={route.id} className={`cursor-pointer rounded-lg border p-3 text-left transition ${checked ? "border-accent bg-accent/5" : "border-border hover:bg-bg-muted/50"}`}><div className="flex items-center gap-2"><input type="checkbox" checked={checked} onChange={(event) => { setRouteIds(event.target.checked ? [...routeIds, route.id] : routeIds.filter((id) => id !== route.id)); setStatus(""); }} /><span className="font-mono text-sm font-semibold">{route.phone_number}</span>{route.carrier ? <span className="ml-auto text-xs capitalize text-text-dim">{route.carrier}</span> : null}</div><div className="mt-1 flex items-center gap-2 pl-5 text-xs"><span className={`h-2 w-2 rounded-full ${flow?.published_version_id ? "bg-success" : "bg-text-dim"}`} /><span className="truncate text-text-muted">{routingFlowSummary(flow)}</span></div></label>;
+              return <label key={route.id} className={`cursor-pointer rounded-lg border p-3 text-left transition ${checked ? "border-accent bg-accent/5" : "border-border hover:bg-bg-subtle/50"}`}><div className="flex items-center gap-2"><input type="checkbox" checked={checked} onChange={(event) => { setRouteIds(event.target.checked ? [...routeIds, route.id] : routeIds.filter((id) => id !== route.id)); setStatus(""); }} /><span className="font-mono text-sm font-semibold">{route.phone_number}</span>{route.carrier ? <span className="ml-auto text-xs capitalize text-text-dim">{route.carrier}</span> : null}</div><div className="mt-1 flex items-center gap-2 pl-5 text-xs"><span className={`h-2 w-2 rounded-full ${flow?.published_version_id ? "bg-success" : "bg-text-dim"}`} /><span className="truncate text-text-muted">{routingFlowSummary(flow)}</span></div></label>;
             })}
           </div>
-          {selectedRoutes.length === 1 ? <details className="mt-3 rounded border border-border bg-bg-muted/20 p-3"><summary className="cursor-pointer text-xs font-medium">Optional settings for {selectedRoute.phone_number}</summary><p className="mt-2 text-xs text-text-muted">These values belong to this number even when it shares a flow. Advanced flows can use templates such as {"{{number.brand}}"}.</p><div className="mt-3 grid gap-3 md:grid-cols-2"><Field label="Internal name" value={numberVariables.alias} onChange={(alias) => setNumberVariables({ ...numberVariables, alias })} /><Field label="Brand" value={numberVariables.brand} onChange={(brand) => setNumberVariables({ ...numberVariables, brand })} /><Field label="Locale" value={numberVariables.locale} onChange={(locale) => setNumberVariables({ ...numberVariables, locale })} /><Field label="Timezone" value={numberVariables.timezone} onChange={(timezone) => setNumberVariables({ ...numberVariables, timezone })} /><Field label="Greeting override" value={numberVariables.greeting} onChange={(greeting) => setNumberVariables({ ...numberVariables, greeting })} /><Field label="Tags (comma separated)" value={numberVariables.tags} onChange={(tags) => setNumberVariables({ ...numberVariables, tags })} /><label className="block"><span className="mb-1 block text-xs text-text-muted">Recording</span><select value={numberVariables.recording_mode} onChange={(event) => setNumberVariables({ ...numberVariables, recording_mode: event.target.value })} className="h-9 w-full rounded border border-border bg-bg px-3 text-sm"><option value="inherit">Use project default</option><option value="off">Never record</option><option value="always">Always record</option></select></label></div></details> : null}
+          {selectedRoutes.length === 1 ? <details className="mt-3 rounded border border-border bg-bg-subtle/20 p-3"><summary className="cursor-pointer text-xs font-medium">Optional settings for {selectedRoute.phone_number}</summary><p className="mt-2 text-xs text-text-muted">These values belong to this number even when it shares a flow. Advanced flows can use templates such as {"{{number.brand}}"}.</p><div className="mt-3 grid gap-3 md:grid-cols-2"><Field label="Internal name" value={numberVariables.alias} onChange={(alias) => setNumberVariables({ ...numberVariables, alias })} /><Field label="Brand" value={numberVariables.brand} onChange={(brand) => setNumberVariables({ ...numberVariables, brand })} /><Field label="Locale" value={numberVariables.locale} onChange={(locale) => setNumberVariables({ ...numberVariables, locale })} /><Field label="Timezone" value={numberVariables.timezone} onChange={(timezone) => setNumberVariables({ ...numberVariables, timezone })} /><Field label="Greeting override" value={numberVariables.greeting} onChange={(greeting) => setNumberVariables({ ...numberVariables, greeting })} /><Field label="Tags (comma separated)" value={numberVariables.tags} onChange={(tags) => setNumberVariables({ ...numberVariables, tags })} /><label className="block"><span className="mb-1 block text-xs text-text-muted">Recording</span><select value={numberVariables.recording_mode} onChange={(event) => setNumberVariables({ ...numberVariables, recording_mode: event.target.value })} className="h-9 w-full rounded border border-border bg-bg px-3 text-sm"><option value="inherit">Use project default</option><option value="off">Never record</option><option value="always">Always record</option></select></label></div></details> : null}
         </section>
 
         <section className="mt-4 rounded-lg border border-border p-4">
           <div className="flex items-center gap-3"><span className="flex h-7 w-7 items-center justify-center rounded-full bg-accent text-sm font-semibold text-bg">2</span><div><h2 className="text-sm font-semibold">What should happen when someone calls?</h2><p className="text-xs text-text-muted">You can change this later without changing the phone number.</p></div></div>
           <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {GUIDED_ROUTE_OPTIONS.map((option) => <button type="button" key={option.id} onClick={() => { setKind(option.id); setStatus(""); }} className={`rounded-lg border p-3 text-left ${kind === option.id ? "border-accent bg-accent/5" : "border-border hover:bg-bg-muted/50"}`}><div className="text-sm font-semibold">{option.title}</div><p className="mt-1 text-xs leading-5 text-text-muted">{option.description}</p></button>)}
+            {GUIDED_ROUTE_OPTIONS.map((option) => <button type="button" key={option.id} onClick={() => { setKind(option.id); setStatus(""); }} className={`rounded-lg border p-3 text-left ${kind === option.id ? "border-accent bg-accent/5" : "border-border hover:bg-bg-subtle/50"}`}><div className="text-sm font-semibold">{option.title}</div><p className="mt-1 text-xs leading-5 text-text-muted">{option.description}</p></button>)}
           </div>
 
-          <div className="mt-4 rounded-lg bg-bg-muted/30 p-4">
+          <div className="mt-4 rounded-lg bg-bg-subtle/30 p-4">
             {kind === "browser" ? <div className="max-w-md"><Field label="Operator group name" value={browserName} onChange={setBrowserName} /><p className="mt-2 text-xs text-text-muted">All eligible browser operators will see the incoming-call banner. The first person to answer gets the call.</p></div> : null}
             {kind === "ai" ? <div className="grid max-w-2xl gap-3 md:grid-cols-2"><label className="block"><span className="mb-1 block text-xs text-text-muted">Existing AI destination</span><select value={aiDestination} onChange={(event) => setAIDestination(event.target.value)} className="h-9 w-full rounded border border-border bg-bg px-2 text-sm"><option value="">Create from agent ID</option>{snapshot.destinations.filter((item) => item.kind === "ai").map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>{!aiDestination ? <Field label="Apteva agent ID" value={aiAgentID} onChange={setAIAgentID} type="number" /> : null}<label className="block md:col-span-2"><span className="mb-1 block text-xs text-text-muted">Instructions</span><textarea rows={3} value={aiDirective} onChange={(event) => setAIDirective(event.target.value)} className="w-full rounded border border-border bg-bg px-3 py-2 text-sm" /></label></div> : null}
             {kind === "team" ? <div className="max-w-2xl"><label className="block max-w-xs"><span className="mb-1 block text-xs text-text-muted">Ring order</span><select value={teamStrategy} onChange={(event) => setTeamStrategy(event.target.value)} className="h-9 w-full rounded border border-border bg-bg px-2 text-sm"><option value="simultaneous">Everyone at once</option><option value="sequential">One after another</option><option value="round_robin">Rotate starting member</option><option value="priority">By priority</option></select></label><div className="mt-3"><span className="text-xs text-text-muted">Who should ring?</span><label className="mt-1 flex items-center gap-2 rounded border border-border p-2 text-sm"><input type="checkbox" checked={teamMembers.includes("__browser__")} onChange={(event) => setTeamMembers(event.target.checked ? [...teamMembers, "__browser__"] : teamMembers.filter((id) => id !== "__browser__"))} /> Browser operators</label>{selectableDestinations.filter((item) => item.kind !== "browser").map((item) => <label key={item.id} className="mt-1 flex items-center gap-2 rounded border border-border p-2 text-sm"><input type="checkbox" checked={teamMembers.includes(item.id)} onChange={(event) => setTeamMembers(event.target.checked ? [...teamMembers, item.id] : teamMembers.filter((id) => id !== item.id))} /> {item.name}<span className="ml-auto text-xs capitalize text-text-dim">{item.kind}</span></label>)}</div></div> : null}
@@ -3761,13 +3761,13 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
 
         <section className="mt-4 rounded-lg border border-border p-4">
           <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-3"><span className="flex h-7 w-7 items-center justify-center rounded-full bg-accent text-sm font-semibold text-bg">3</span><div><h2 className="text-sm font-semibold">Activate for {selectedRoutes.length ? selectedLabel : "selected numbers"}</h2><p className="text-xs text-text-muted">All selected numbers are validated first. If one is incompatible, none are changed.</p></div></div><button type="button" disabled={busy || !selectedRoutes.length} onClick={activate} className="h-10 rounded bg-accent px-5 text-sm font-semibold text-bg disabled:opacity-50">{busy ? "Activating…" : `Activate for ${selectedRoutes.length || 0}`}</button></div>
-          {status ? <div className={`mt-3 rounded border px-3 py-2 text-sm ${status.includes("active") || status.includes("now") ? "border-success/30 bg-success/5 text-success" : "border-danger/30 bg-danger/5 text-danger"}`}>{status}</div> : null}
+          {status ? <div className={`mt-3 rounded border px-3 py-2 text-sm ${status.includes("active") || status.includes("now") ? "border-success/30 bg-success/5 text-success" : "border-error/30 bg-error/5 text-error"}`}>{status}</div> : null}
         </section>
 
         {publishedFlows.length ? <section className="mt-6"><div className="flex items-end justify-between gap-3"><div><h2 className="text-sm font-semibold">Reusable flows</h2><p className="mt-1 text-xs text-text-muted">One IVR can serve any number of inbound lines. Publishing it updates future calls on every assigned number.</p></div><button type="button" onClick={onOpenAdvanced} className="text-xs text-accent hover:underline">Manage all flows</button></div><div className="mt-2 space-y-2">{publishedFlows.map((flow) => {
           const assigned = snapshot.routes.filter((route) => route.flow_id === flow.id);
           const activeForEverySelected = selectedRoutes.length > 0 && selectedRoutes.every((route) => route.flow_id === flow.id);
-          return <div key={flow.id} className="rounded-lg border border-border p-3"><div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><div className="flex items-center gap-2"><span className="truncate text-sm font-medium">{flow.name}</span>{activeForEverySelected ? <span className="rounded bg-success/10 px-1.5 py-0.5 text-xs text-success">Selected numbers use this</span> : null}</div><p className="mt-1 text-xs text-text-muted">{routingFlowSummary(flow)} · {assigned.length} {assigned.length === 1 ? "number" : "numbers"}</p><div className="mt-2 flex flex-wrap gap-1">{assigned.length ? assigned.map((route) => <span key={route.id} className="rounded bg-bg-muted px-1.5 py-0.5 font-mono text-xs text-text-muted">{route.phone_number}</span>) : <span className="text-xs text-text-dim">Not assigned yet</span>}</div></div><div className="flex flex-wrap gap-2"><button type="button" disabled={busy || !selectedRoutes.length || activeForEverySelected} onClick={() => void usePublishedFlow(flow)} className="h-8 rounded border border-border px-2 text-xs disabled:opacity-50">Use for selected</button><button type="button" disabled={busy} onClick={() => openNumberManager(flow)} className="h-8 rounded border border-border px-2 text-xs">Manage numbers</button><button type="button" disabled={busy} onClick={() => void duplicateFlow(flow)} className="h-8 rounded border border-border px-2 text-xs">Duplicate</button></div></div>{managedFlowId === flow.id ? <div className="mt-3 rounded border border-border bg-bg-muted/20 p-3"><div className="flex flex-wrap gap-2">{snapshot.routes.map((route) => <label key={route.id} className="flex cursor-pointer items-center gap-2 rounded border border-border bg-bg px-2 py-1.5 text-xs"><input type="checkbox" checked={managedRouteIds.includes(route.id)} onChange={(event) => setManagedRouteIds(event.target.checked ? [...managedRouteIds, route.id] : managedRouteIds.filter((id) => id !== route.id))} /><span className="font-mono">{route.phone_number}</span>{route.flow_id && route.flow_id !== flow.id ? <span className="text-warning">moves from another flow</span> : null}</label>)}</div><div className="mt-3 flex items-center justify-between gap-3"><p className="text-xs text-text-muted">Changing these assignments does not alter the flow itself.</p><button type="button" disabled={busy} onClick={() => void saveManagedNumbers(flow)} className="h-8 rounded bg-accent px-3 text-xs font-medium text-bg">Save number assignments</button></div></div> : null}</div>;
+          return <div key={flow.id} className="rounded-lg border border-border p-3"><div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><div className="flex items-center gap-2"><span className="truncate text-sm font-medium">{flow.name}</span>{activeForEverySelected ? <span className="rounded bg-success/10 px-1.5 py-0.5 text-xs text-success">Selected numbers use this</span> : null}</div><p className="mt-1 text-xs text-text-muted">{routingFlowSummary(flow)} · {assigned.length} {assigned.length === 1 ? "number" : "numbers"}</p><div className="mt-2 flex flex-wrap gap-1">{assigned.length ? assigned.map((route) => <span key={route.id} className="rounded bg-bg-subtle px-1.5 py-0.5 font-mono text-xs text-text-muted">{route.phone_number}</span>) : <span className="text-xs text-text-dim">Not assigned yet</span>}</div></div><div className="flex flex-wrap gap-2"><button type="button" disabled={busy || !selectedRoutes.length || activeForEverySelected} onClick={() => void usePublishedFlow(flow)} className="h-8 rounded border border-border px-2 text-xs disabled:opacity-50">Use for selected</button><button type="button" disabled={busy} onClick={() => openNumberManager(flow)} className="h-8 rounded border border-border px-2 text-xs">Manage numbers</button><button type="button" disabled={busy} onClick={() => void duplicateFlow(flow)} className="h-8 rounded border border-border px-2 text-xs">Duplicate</button></div></div>{managedFlowId === flow.id ? <div className="mt-3 rounded border border-border bg-bg-subtle/20 p-3"><div className="flex flex-wrap gap-2">{snapshot.routes.map((route) => <label key={route.id} className="flex cursor-pointer items-center gap-2 rounded border border-border bg-bg px-2 py-1.5 text-xs"><input type="checkbox" checked={managedRouteIds.includes(route.id)} onChange={(event) => setManagedRouteIds(event.target.checked ? [...managedRouteIds, route.id] : managedRouteIds.filter((id) => id !== route.id))} /><span className="font-mono">{route.phone_number}</span>{route.flow_id && route.flow_id !== flow.id ? <span className="text-warn">moves from another flow</span> : null}</label>)}</div><div className="mt-3 flex items-center justify-between gap-3"><p className="text-xs text-text-muted">Changing these assignments does not alter the flow itself.</p><button type="button" disabled={busy} onClick={() => void saveManagedNumbers(flow)} className="h-8 rounded bg-accent px-3 text-xs font-medium text-bg">Save number assignments</button></div></div> : null}</div>;
         })}</div></section> : null}
       </div>
     </div>
@@ -3916,7 +3916,7 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
           <div className="flex items-center justify-between gap-2"><div><h2 className="text-sm font-semibold">Call flows</h2><p className="text-xs text-text-muted">Published versions route live calls.</p></div><button type="button" onClick={newFlow} className="h-8 rounded border border-border px-2 text-xs">New</button></div>
         </div>
         {snapshot.flows.map((flow) => (
-          <button type="button" key={flow.id} onClick={() => selectFlow(flow)} className={`w-full border-b border-border/70 p-3 text-left hover:bg-bg-muted/60 ${selectedId === flow.id ? "bg-bg-muted" : ""}`}>
+          <button type="button" key={flow.id} onClick={() => selectFlow(flow)} className={`w-full border-b border-border/70 p-3 text-left hover:bg-bg-subtle/60 ${selectedId === flow.id ? "bg-bg-subtle" : ""}`}>
             <div className="flex items-center justify-between gap-2"><span className="truncate text-sm font-medium">{flow.name}</span><span className={`rounded border px-1.5 py-0.5 text-xs ${flow.published_version_id ? "border-success/30 bg-success/10 text-success" : "border-border text-text-muted"}`}>{flow.published_version_id ? "Live" : "Draft"}</span></div>
             <div className="mt-1 truncate text-xs text-text-dim">{flow.generated ? "Existing route" : `${flow.draft.nodes.length} nodes`} · {snapshot.routes.filter((route) => route.flow_id === flow.id).length} numbers</div>
           </button>
@@ -3937,17 +3937,17 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
         <section className="p-4">
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <span className="text-xs font-semibold uppercase text-text-dim">Add step</span>
-            {(snapshot.node_types.length ? snapshot.node_types : Object.keys(NODE_LABELS)).map((type) => <button type="button" key={type} onClick={() => addNode(type)} className="h-7 rounded border border-border px-2 text-xs hover:bg-bg-muted">{NODE_LABELS[type] || type}</button>)}
+            {(snapshot.node_types.length ? snapshot.node_types : Object.keys(NODE_LABELS)).map((type) => <button type="button" key={type} onClick={() => addNode(type)} className="h-7 rounded border border-border px-2 text-xs hover:bg-bg-subtle">{NODE_LABELS[type] || type}</button>)}
           </div>
           <div className="space-y-3">
             {draft.nodes.map((node, index) => (
-              <div key={node.id} className={`rounded border p-3 ${draft.entry === node.id ? "border-accent/60 bg-accent/5" : "border-border bg-bg-muted/20"}`}>
+              <div key={node.id} className={`rounded border p-3 ${draft.entry === node.id ? "border-accent/60 bg-accent/5" : "border-border bg-bg-subtle/20"}`}>
                 <div className="flex items-center gap-2">
                   <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-border text-xs">{index + 1}</span>
                   <select value={node.type} onChange={(event) => updateNode(node.id, { type: event.target.value, next:undefined, ...(event.target.value==="branch"?newBranch():{config:{},branches:{}}) })} className="h-8 rounded border border-border bg-bg px-2 text-xs">{(snapshot.node_types.length ? snapshot.node_types : Object.keys(NODE_LABELS)).map((type) => <option key={type} value={type}>{NODE_LABELS[type] || type}</option>)}</select>
                   <input value={node.label || ""} onChange={(event) => updateNode(node.id, { label: event.target.value })} className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-2 text-sm" placeholder="Step label" />
                   <button type="button" onClick={() => setDraft((current) => ({ ...current, entry: node.id }))} className="h-8 rounded border border-border px-2 text-xs">{draft.entry === node.id ? "Entry" : "Set entry"}</button>
-                  <button type="button" onClick={() => removeNode(node.id)} className="h-8 rounded border border-danger/30 px-2 text-xs text-danger">Remove</button>
+                  <button type="button" onClick={() => removeNode(node.id)} className="h-8 rounded border border-error/30 px-2 text-xs text-error">Remove</button>
                 </div>
                 <NodeConfiguration node={node} nodes={draft.nodes} destinations={snapshot.destinations} groups={snapshot.ring_groups} queues={snapshot.queues || []} update={(patch) => updateNode(node.id, patch)} />
               </div>
@@ -3957,9 +3957,9 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
             choices={["allow","deny"]} update={transfer_policy=>setDraft(current=>({...current,transfer_policy}))}
             fallback="If approval fails, the current conversation continues."/></div>
           {simulation ? (
-            <section className={`mt-4 rounded border p-3 ${simulation.valid ? "border-success/30 bg-success/5" : "border-danger/30 bg-danger/5"}`}>
+            <section className={`mt-4 rounded border p-3 ${simulation.valid ? "border-success/30 bg-success/5" : "border-error/30 bg-error/5"}`}>
               <div className="flex items-center justify-between"><h3 className="text-sm font-semibold">Simulation trace</h3><span className="text-xs">{simulation.valid ? "Valid path" : "Needs attention"}</span></div>
-              {simulation.errors?.length ? <ul className="mt-2 list-disc pl-5 text-xs text-danger">{simulation.errors.map((error) => <li key={error}>{error}</li>)}</ul> : null}
+              {simulation.errors?.length ? <ul className="mt-2 list-disc pl-5 text-xs text-error">{simulation.errors.map((error) => <li key={error}>{error}</li>)}</ul> : null}
               <div className="mt-3 flex flex-wrap items-center gap-1">{simulation.trace?.map((step, index) => <div key={`${step.node_id}-${index}`} className="flex items-center gap-1"><span className="rounded border border-border bg-bg px-2 py-1 text-xs">{step.label || step.node_id} <span className="text-text-dim">· {step.outcome}</span></span>{index < (simulation.trace?.length || 0) - 1 ? <span className="text-text-dim">→</span> : null}</div>)}</div>
               {simulation.trace?.flatMap((step,i)=>step.policies?.map((check,j)=><div className="mt-1 text-xs text-text-muted" key={i+"-"+j}>{step.label || step.node_id} · {check.event} · {check.rule ? "Rule "+check.rule : check.source} → {check.outcome}{check.reason ? " ("+check.reason+")":""}</div>)??[])}
               {simulation.destination_id&&<div className="mt-1 text-xs">Destination · {simulation.destination_id}</div>}
@@ -3997,9 +3997,9 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
           {destinationForm.kind === "pstn" ? <Field label="Telephone (E.164)" value={destinationForm.target} onChange={(target) => setDestinationForm({ ...destinationForm, target })} /> : null}
           {destinationForm.kind === "sip" ? <Field label="SIP URI" value={destinationForm.target} onChange={(target) => setDestinationForm({ ...destinationForm, target })} /> : null}
           {destinationForm.kind === "ai" ? <label className="block"><span className="mb-1 block text-xs text-text-muted">AI directive</span><textarea rows={3} value={destinationForm.directive} onChange={(event) => setDestinationForm({ ...destinationForm, directive: event.target.value })} className="w-full rounded border border-border bg-bg px-2 py-1 text-xs" /></label> : null}
-          {destinationForm.kind === "pstn" || destinationForm.kind === "sip" ? <p className="rounded border border-warning/30 bg-warning/5 p-2 text-xs text-warning">A forwarded call is two carrier calls for as long as it lasts. Set its options under Outside numbers below.</p> : null}
+          {destinationForm.kind === "pstn" || destinationForm.kind === "sip" ? <p className="rounded border border-warn/30 bg-warn/5 p-2 text-xs text-warn">A forwarded call is two carrier calls for as long as it lasts. Set its options under Outside numbers below.</p> : null}
           <button type="button" onClick={saveDestination} disabled={busy} className="h-9 w-full rounded bg-accent text-sm font-medium text-bg disabled:opacity-50">Create destination</button>
-          <div className="space-y-1 pt-1">{snapshot.destinations.map((item) => <div key={item.id} className="flex items-center justify-between gap-2 rounded bg-bg-muted/40 px-2 py-1 text-xs"><span className="truncate">{item.name}</span><span className="shrink-0 capitalize text-text-dim">{item.kind}</span></div>)}</div>
+          <div className="space-y-1 pt-1">{snapshot.destinations.map((item) => <div key={item.id} className="flex items-center justify-between gap-2 rounded bg-bg-subtle/40 px-2 py-1 text-xs"><span className="truncate">{item.name}</span><span className="shrink-0 capitalize text-text-dim">{item.kind}</span></div>)}</div>
         </section>
 
         <OutsideNumbersSection api={api} destinations={snapshot.destinations} onChanged={() => void load(selectedId, true)} />
@@ -4051,36 +4051,36 @@ export default function CallsPanel(props: NativePanelProps) {
         <button
           type="button"
           onClick={() => setView("routing")}
-          className={`h-8 px-3 rounded text-sm ${view === "routing" ? "bg-bg-muted font-medium" : "text-text-muted hover:bg-bg-muted/60"}`}
+          className={`h-8 px-3 rounded text-sm ${view === "routing" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}
         >
           Routing
         </button>
         <button
           type="button"
           onClick={() => setView("calls")}
-          className={`h-8 px-3 rounded text-sm ${view === "calls" ? "bg-bg-muted font-medium" : "text-text-muted hover:bg-bg-muted/60"}`}
+          className={`h-8 px-3 rounded text-sm ${view === "calls" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}
         >
           Calls
         </button>
-        <button type="button" onClick={() => setView("audio-health")} className={`h-8 px-3 rounded text-sm whitespace-nowrap ${view === "audio-health" ? "bg-bg-muted font-medium" : "text-text-muted hover:bg-bg-muted/60"}`}>Audio health</button>
+        <button type="button" onClick={() => setView("audio-health")} className={`h-8 px-3 rounded text-sm whitespace-nowrap ${view === "audio-health" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}>Audio health</button>
         <button
           type="button"
           onClick={() => setView("numbers")}
-          className={`h-8 px-3 rounded text-sm ${view === "numbers" ? "bg-bg-muted font-medium" : "text-text-muted hover:bg-bg-muted/60"}`}
+          className={`h-8 px-3 rounded text-sm ${view === "numbers" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}
         >
           Numbers
         </button>
         <button
           type="button"
           onClick={() => setView("addresses")}
-          className={`h-8 px-3 rounded text-sm ${view === "addresses" ? "bg-bg-muted font-medium" : "text-text-muted hover:bg-bg-muted/60"}`}
+          className={`h-8 px-3 rounded text-sm ${view === "addresses" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}
         >
           Addresses
         </button>
         <button
           type="button"
           onClick={() => setView("bundles")}
-          className={`h-8 px-3 rounded text-sm ${view === "bundles" ? "bg-bg-muted font-medium" : "text-text-muted hover:bg-bg-muted/60"}`}
+          className={`h-8 px-3 rounded text-sm ${view === "bundles" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}
         >
           Compliance
         </button>
