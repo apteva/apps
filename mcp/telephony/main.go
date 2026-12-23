@@ -645,6 +645,8 @@ type App struct {
 	deliveryDispatcher  *routingDispatcher
 	callChanges         callChangeHub
 	softphoneStreams    softphonePresence
+	userStreams         userStreamLimit
+	sessionLookups      sessionLookups
 	installID           int64
 	sip                 sipRuntimeHolder
 	autoAnswerMu        sync.Mutex
