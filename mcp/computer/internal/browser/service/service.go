@@ -79,13 +79,12 @@ func (c *Computer) dispatch(action computer.Action) error {
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("action %s failed: %w", action.Type, err)
+		return fmt.Errorf("action %s failed: %w", action.Type, providerhttp.Redact(err, providerhttp.ProxySecrets(c.url)...))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		respBody, _ := providerhttp.ReadAll(resp.Body, 64<<20)
-		return fmt.Errorf("action %s: HTTP %d: %s", action.Type, resp.StatusCode, string(respBody))
+		return fmt.Errorf("action %s: %w", action.Type, providerhttp.NewStatusError(resp, providerhttp.ProxySecrets(c.url)...))
 	}
 	return nil
 }
@@ -97,13 +96,12 @@ func (c *Computer) Screenshot() ([]byte, error) {
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("screenshot failed: %w", err)
+		return nil, fmt.Errorf("screenshot failed: %w", providerhttp.Redact(err, providerhttp.ProxySecrets(c.url)...))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		respBody, _ := providerhttp.ReadAll(resp.Body, 64<<20)
-		return nil, fmt.Errorf("screenshot: HTTP %d: %s", resp.StatusCode, string(respBody))
+		return nil, fmt.Errorf("screenshot: %w", providerhttp.NewStatusError(resp, providerhttp.ProxySecrets(c.url)...))
 	}
 
 	respBody, err := providerhttp.ReadAll(resp.Body, 64<<20)

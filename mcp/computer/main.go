@@ -23,6 +23,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -109,7 +110,11 @@ var sourceURLPublicDNSHTTPClient = &http.Client{Transport: publicDNSTransport()}
 type session struct {
 	// failedUploadPhase is the phase a failing upload_file reached
 	// (fileupload.Phase*); set only while that failure is reported.
-	failedUploadPhase    string
+	failedUploadPhase string
+	// finalized and finalizeErr hold the outcome once finalizeSession has run;
+	// they are guarded by that session's cleanup gate.
+	finalized            *ComputerSession
+	finalizeErr          error
 	diagnostics          bool // page diagnostics recording was requested at open
 	navigationBlocked    bool
 	inputUncertain       bool
@@ -307,11 +312,12 @@ func (r *registry) reapIdleDetails(ttl time.Duration) []reapedSession {
 
 type App struct {
 	// Own sidecar identity, captured before any sessions or reapers start.
-	installID         int64
-	browserTests      *testBrowserManager
-	providerCleanupMu sync.Mutex
-	reconnectMu       sync.Mutex
-	reg               *registry
+	installID       int64
+	browserTests    *testBrowserManager
+	cleanup         cleanupGates
+	replayResolvers replayResolverCache
+	reconnectMu     sync.Mutex
+	reg             *registry
 }
 
 // globalCtx is the AppCtx captured at OnMount. HTTP handlers need an
@@ -349,9 +355,11 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	if err != nil {
 		return fmt.Errorf("interrupt orphaned computer sessions: %w", err)
 	}
-	if _, err := ctx.AppDB().Exec(`UPDATE computer_provider_leases SET pending=1, terminal_status='interrupted' WHERE terminal_status<>'released'`); err != nil {
+	if err := markInterruptedLeases(ctx.AppDB(), time.Now()); err != nil {
 		return err
 	}
+	// Providers bill for what a crash left open, so do not wait for the reaper.
+	go a.reconcileProviderCleanup(ctx)
 	go a.reaper(ctx)
 	ctx.Logger().Info("computer mounted", "tools", len(a.MCPTools()), "idle_ttl", idleTTL.String(), "interrupted_sessions", interrupted)
 	return nil
@@ -383,20 +391,22 @@ func (a *App) OnUnmount(ctx *sdk.AppCtx) error {
 	sessions := a.reg.m
 	a.reg.m = map[string]*session{}
 	a.reg.mu.Unlock()
-	for id, s := range sessions {
+	// The host allows a few seconds for all of them. What is not finished by
+	// then is released on the next mount.
+	forEachBounded(slices.Collect(maps.Keys(sessions)), unmountWorkers, func(id string) {
+		s := sessions[id]
 		s.actionMu.Lock()
+		defer s.actionMu.Unlock()
 		// A healthy remote Chrome can survive a parent restart. The worker
 		// bounds this handoff with its own idle lease. Uncertain sessions close.
 		if s.backend == "remote" && !s.inputUncertain && !s.navigationBlocked && ctx != nil && ctx.AppDB() != nil && rememberRemote(ctx.AppDB(), id, s) == nil {
 			s.clearPreparedUpload()
-			s.actionMu.Unlock()
-			continue
+			return
 		}
 		if _, err := a.finalizeSession(ctx, id, s, "interrupted", "app_unmount", "session.closed"); err != nil && ctx != nil {
 			ctx.Logger().Warn("computer session shutdown failed", "session_id", id, "err", err.Error())
 		}
-		s.actionMu.Unlock()
-	}
+	})
 	return nil
 }
 
@@ -1796,6 +1806,11 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		defer cancel()
 		cfg.LocalStartupContext = startupCtx
 	}
+	if requestedBackendSessionID != "" {
+		if err := authorizeProviderAttach(ctx, backend, requestedBackendSessionID); err != nil {
+			return nil, err
+		}
+	}
 	comp, err := newBackend(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("backend %q open failed: %w", backend, err)
@@ -1831,6 +1846,10 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		Environment:   environmentOptions,
 		WaitSeconds:   waitSeconds,
 	}
+	id := newSessionID()
+	openOpts.OnProviderSession = func(providerID string) error {
+		return storeProviderLeaseID(ctx, id, providerID, cfg)
+	}
 	if backend == "mobile" {
 		openOpts.ContextID = ""
 	}
@@ -1847,7 +1866,10 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 	}
 	if opener, ok := comp.(backends.SessionOpener); ok {
 		if err := opener.OpenSession(openOpts); err != nil {
-			_ = comp.Close()
+			a.abandonOpen(ctx, id, comp, cfg)
+			if requestedBackendSessionID != "" && unknownProviderSession(err) {
+				return nil, providerSessionNotFound(backend, requestedBackendSessionID)
+			}
 			if proxyPolicy.External != nil {
 				// Cloud APIs may echo a rejected proxy URL in their error body.
 				// Keep credentials out of agent-visible tool errors.
@@ -1860,18 +1882,17 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		}
 	} else {
 		if openOpts.ContextID != "" || openOpts.SessionID != "" || openOpts.Proxy != nil || !openOpts.Environment.IsEmpty() {
-			_ = comp.Close()
+			a.abandonOpen(ctx, id, comp, cfg)
 			return nil, fmt.Errorf("backend %q does not support context_id/session_id/proxy", backend)
 		}
 		if openOpts.URL != "" {
 			if _, err := comp.Execute(backends.Action{Type: "navigate", URL: openOpts.URL}); err != nil {
-				_ = comp.Close()
+				a.abandonOpen(ctx, id, comp, cfg)
 				return nil, fmt.Errorf("navigate: %w", err)
 			}
 		}
 	}
 
-	id := newSessionID()
 	now := time.Now()
 	sess := &session{
 		comp:             comp,
@@ -1908,20 +1929,20 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		}
 	}
 	if recordingSupported(backend) && sess.backendSessionID == "" && usingProductionBackendFactory() {
-		_ = comp.Close()
+		a.abandonOpen(ctx, id, comp, cfg)
 		return nil, fmt.Errorf("backend %q did not return a provider session id", backend)
 	}
 	if ctx == nil || ctx.AppDB() == nil {
-		_ = comp.Close()
+		a.abandonOpen(ctx, id, comp, cfg)
 		return nil, errors.New("computer session history is unavailable")
 	}
 	sess.projectID = ctx.CurrentProject()
 	if err := storeProviderLease(ctx, id, comp, cfg); err != nil {
-		_ = comp.Close()
+		a.abandonOpen(ctx, id, comp, cfg)
 		return nil, err
 	}
 	if err := dbPutSession(ctx.AppDB(), sessionRecord(id, sess, "active", "", nil)); err != nil {
-		_ = comp.Close()
+		a.abandonOpen(ctx, id, comp, cfg)
 		return nil, err
 	}
 	if err := dbAppendNavigation(ctx.AppDB(), id, currentURL(comp), activeTabTitle(comp), now); err != nil {
@@ -4983,11 +5004,15 @@ func (a *App) finalizeSession(ctx *sdk.AppCtx, id string, s *session, status, cl
 	if s == nil {
 		return nil, fmt.Errorf("session %s is unavailable", id)
 	}
+	defer a.cleanup.lock(id)()
+	if s.finalized != nil {
+		// Two callers can hold the same session, for example a close waiting
+		// for an action that then failed. The first one released it.
+		return s.finalized, s.finalizeErr
+	}
 	if s.backend == "remote" && ctx != nil && ctx.AppDB() != nil {
 		_ = forgetRemote(ctx.AppDB(), id)
 	}
-	a.providerCleanupMu.Lock()
-	defer a.providerCleanupMu.Unlock()
 	snapshotCtx, snapshotCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	unbind := func() {}
 	if bound, ok := s.comp.(interface{ BindRequest(context.Context) func() }); ok {
@@ -5012,8 +5037,7 @@ func (a *App) finalizeSession(ctx *sdk.AppCtx, id string, s *session, status, cl
 		persistErr = dbPutSession(ctx.AppDB(), active)
 	}
 	if ctx != nil && ctx.AppDB() != nil {
-		_, err := ctx.AppDB().Exec(`UPDATE computer_provider_leases SET pending=1,terminal_status=? WHERE session_id=?`, status, id)
-		persistErr = errors.Join(persistErr, err)
+		persistErr = errors.Join(persistErr, markLeasePending(ctx.AppDB(), id, status))
 	}
 	s.clearPreparedUpload()
 	closeErr := s.comp.Close()
@@ -5021,8 +5045,7 @@ func (a *App) finalizeSession(ctx *sdk.AppCtx, id string, s *session, status, cl
 		persistErr = errors.Join(persistErr, fmt.Errorf("cleanup_pending: %w", closeErr))
 		status = "cleanup_pending"
 	} else if ctx != nil && ctx.AppDB() != nil {
-		_, err := ctx.AppDB().Exec(`UPDATE computer_provider_leases SET pending=0,terminal_status='released' WHERE session_id=?`, id)
-		persistErr = errors.Join(persistErr, err)
+		persistErr = errors.Join(persistErr, markLeaseReleased(ctx.AppDB(), id))
 	}
 	usage, usageErr := collectSessionUsage(s.comp)
 	if usageErr != nil && ctx != nil {
@@ -5060,6 +5083,7 @@ func (a *App) finalizeSession(ctx *sdk.AppCtx, id string, s *session, status, cl
 		}
 	}
 	emitEvent(ctx, event, payload)
+	s.finalized, s.finalizeErr = &row, persistErr
 	return &row, persistErr
 }
 
@@ -5577,11 +5601,16 @@ func validateLocalChromeDiscovery() error {
 	return fmt.Errorf("backend_not_configured: local Chrome is not installed or not in PATH; configure chrome_path or CHROME_BIN")
 }
 
+// unknownProviderSession recognizes a provider's answer for an id it does not
+// have. Browserbase answers 400 rather than 404 for some of them.
+func unknownProviderSession(err error) bool {
+	return providerhttp.NotFound(err) || strings.Contains(err.Error(), "Invalid Session ID")
+}
+
 func providerAttachError(backend, providerSessionID string, err error) error {
 	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "Invalid Session ID"),
-		strings.Contains(msg, "TIMED_OUT"),
+	case strings.Contains(msg, "TIMED_OUT"),
 		strings.Contains(msg, "not RUNNING"),
 		strings.Contains(msg, "not attachable"):
 		return fmt.Errorf("provider_session_expired: %s provider session %s is not attachable; open a new browser session with context_id or context_name instead: %w", backend, providerSessionID, err)
