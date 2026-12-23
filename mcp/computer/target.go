@@ -220,15 +220,6 @@ func encodeJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 func projectVisible(ctx *sdk.AppCtx, projectID string) bool {
 	return projectID == callerProject(ctx)
 }
-func (a *App) scopedSessions(ctx *sdk.AppCtx, rows []sessionInfo) []sessionInfo {
-	out := make([]sessionInfo, 0, len(rows))
-	for _, row := range rows {
-		if projectVisible(ctx, row.ProjectID) {
-			out = append(out, row)
-		}
-	}
-	return out
-}
 func (a *App) authorizeSessionProject(ctx *sdk.AppCtx, id string) error {
 	if id == "" {
 		return nil

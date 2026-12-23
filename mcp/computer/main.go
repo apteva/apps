@@ -134,6 +134,8 @@ type session struct {
 	openedAt             time.Time
 	lastUsed             time.Time
 	lastUsedMu           sync.Mutex
+	infoMu               sync.Mutex
+	lastInfo             *sessionInfo // last snapshot, shown while an action runs
 	somRevision          int
 	somPrevious          map[string]backends.SetOfMarkTarget
 	somDirty             bool
@@ -256,51 +258,61 @@ func (r *registry) reapIdle(ttl time.Duration) []string {
 	return ids
 }
 
+// reapIdleDetails takes only sessions nobody is using: a running action means
+// the session is alive, so it is skipped until the next tick instead of
+// holding up every other one.
 func (r *registry) reapIdleDetails(ttl time.Duration) []reapedSession {
-	type staleEntry struct {
-		id              string
-		s               *session
-		providerExpired bool
-	}
 	r.mu.Lock()
-	now := time.Now()
-	cutoff := now.Add(-ttl)
-	var stale []staleEntry
+	rows := make(map[string]*session, len(r.m))
 	for id, s := range r.m {
-		providerExpired := s.backend != "local" && s.timeout > 0 && !s.openedAt.IsZero() && !now.Before(s.openedAt.Add(time.Duration(s.timeout)*time.Second))
-		if s.usedAt().Before(cutoff) || providerExpired {
-			stale = append(stale, staleEntry{id: id, s: s, providerExpired: providerExpired})
-			delete(r.m, id)
-		}
+		rows[id] = s
 	}
 	r.mu.Unlock()
-	reaped := make([]reapedSession, 0, len(stale))
-	for _, entry := range stale {
-		s := entry.s
-		s.actionMu.Lock()
-		disp := s.comp.DisplaySize()
-		reaped = append(reaped, reapedSession{
-			ID:               entry.id,
-			Backend:          s.backend,
-			BackendSessionID: sessionBackendID(s),
-			ContextID:        contextID(s.comp),
-			AppContextID:     s.appContextID,
-			ContextName:      s.contextName,
-			Persist:          s.persist,
-			TimeoutSeconds:   s.timeout,
-			CurrentURL:       currentURL(s.comp),
-			Width:            disp.Width,
-			Height:           disp.Height,
-			OpenedAt:         s.openedAt,
-			LastUsedAt:       s.usedAt(),
-			Idle:             now.Sub(s.usedAt()),
-			ProviderExpired:  entry.providerExpired,
-			Proxy:            s.proxy,
-			sess:             s,
-		})
-		s.actionMu.Unlock()
+	var reaped []reapedSession
+	for id, s := range rows {
+		if row, ok := r.reapIfStale(id, s, ttl); ok {
+			reaped = append(reaped, row)
+		}
 	}
 	return reaped
+}
+
+func (r *registry) reapIfStale(id string, s *session, ttl time.Duration) (reapedSession, bool) {
+	if !s.actionMu.TryLock() {
+		return reapedSession{}, false
+	}
+	defer s.actionMu.Unlock()
+	now := time.Now()
+	expired := s.leaseExpired(now)
+	r.mu.Lock()
+	// get() renews lastUsed under this mutex, so a caller that already has the
+	// session keeps it.
+	if r.m[id] != s || !(expired || s.usedAt().Before(now.Add(-ttl))) {
+		r.mu.Unlock()
+		return reapedSession{}, false
+	}
+	delete(r.m, id)
+	r.mu.Unlock()
+	disp := s.comp.DisplaySize()
+	return reapedSession{
+		ID:               id,
+		Backend:          s.backend,
+		BackendSessionID: sessionBackendID(s),
+		ContextID:        contextID(s.comp),
+		AppContextID:     s.appContextID,
+		ContextName:      s.contextName,
+		Persist:          s.persist,
+		TimeoutSeconds:   s.timeout,
+		CurrentURL:       currentURL(s.comp),
+		Width:            disp.Width,
+		Height:           disp.Height,
+		OpenedAt:         s.openedAt,
+		LastUsedAt:       s.usedAt(),
+		Idle:             now.Sub(s.usedAt()),
+		ProviderExpired:  expired,
+		Proxy:            s.proxy,
+		sess:             s,
+	}, true
 }
 
 // ─── App ───────────────────────────────────────────────────────────
@@ -1232,7 +1244,7 @@ func (a *App) toolBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		}
 		return decorate(a.openBrowserSessionContext(callCtx, ctx, args, true))
 	case "list":
-		return decorate(map[string]any{"sessions": a.scopedSessions(ctx, a.listSessions())}, nil)
+		return decorate(map[string]any{"sessions": a.listProjectSessions(ctx)}, nil)
 	case "status":
 		id := stringArg(args, "session_id")
 		if id == "" {
@@ -1252,7 +1264,7 @@ func (a *App) toolBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 			}
 			return decorate(a.historicalSessionOutput(row), nil)
 		}
-		if err := a.lockActiveSession(id, sess); err != nil {
+		if err := a.lockActiveSessionCaller(callCtx, id, sess); err != nil {
 			return nil, err
 		}
 		defer sess.actionMu.Unlock()
@@ -1274,7 +1286,7 @@ func (a *App) toolBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 	case "close_tab":
 		return decorate(a.toolBrowserCloseTab(ctx, args))
 	case "close":
-		return decorate(a.toolBrowserClose(ctx, args))
+		return decorate(a.closeSession(callCtx, ctx, args))
 	default:
 		return nil, fmt.Errorf("unknown browser_session action %q", action)
 	}
@@ -2001,34 +2013,36 @@ func (a *App) resolveBackend(ctx *sdk.AppCtx, args map[string]any) (string, erro
 // reports. Kept tight: session_id + provenance + the URLs the
 // operator needs to identify or open the session.
 type sessionInfo struct {
-	ProjectID            string                         `json:"project_id,omitempty"`
-	Target               *api.SessionTarget             `json:"target,omitempty"`
-	Capabilities         api.Capabilities               `json:"capabilities"`
-	SessionID            string                         `json:"session_id"`
-	BackendSessionID     string                         `json:"backend_session_id,omitempty"`
-	Backend              string                         `json:"backend"`
-	PresentationMode     string                         `json:"presentation_mode,omitempty"`
-	Status               string                         `json:"status"`
-	RecordingSupported   bool                           `json:"recording_supported"`
-	RecordingStatus      string                         `json:"recording_status"`
-	ContextID            string                         `json:"context_id,omitempty"`
-	AppContextID         string                         `json:"app_context_id,omitempty"`
-	ContextName          string                         `json:"context_name,omitempty"`
-	Persist              bool                           `json:"persist"`
-	TimeoutSeconds       int                            `json:"timeout_seconds,omitempty"`
-	SessionAgeSeconds    int                            `json:"session_age_seconds,omitempty"`
-	ProviderExpiresAt    string                         `json:"provider_expires_at,omitempty"`
-	ProviderStatus       string                         `json:"provider_status,omitempty"`
-	CurrentURL           string                         `json:"current_url"`
-	DebugURL             string                         `json:"debug_url,omitempty"`
-	StreamURL            string                         `json:"stream_url,omitempty"`
-	ActiveTabID          string                         `json:"active_tab_id,omitempty"`
-	Tabs                 []backends.TabInfo             `json:"tabs,omitempty"`
-	TabCount             int                            `json:"tab_count,omitempty"`
-	Width                int                            `json:"width"`
-	Height               int                            `json:"height"`
-	OpenedAt             string                         `json:"opened_at"`
-	LastUsedAt           string                         `json:"last_used_at"`
+	ProjectID          string             `json:"project_id,omitempty"`
+	Target             *api.SessionTarget `json:"target,omitempty"`
+	Capabilities       api.Capabilities   `json:"capabilities"`
+	SessionID          string             `json:"session_id"`
+	BackendSessionID   string             `json:"backend_session_id,omitempty"`
+	Backend            string             `json:"backend"`
+	PresentationMode   string             `json:"presentation_mode,omitempty"`
+	Status             string             `json:"status"`
+	RecordingSupported bool               `json:"recording_supported"`
+	RecordingStatus    string             `json:"recording_status"`
+	ContextID          string             `json:"context_id,omitempty"`
+	AppContextID       string             `json:"app_context_id,omitempty"`
+	ContextName        string             `json:"context_name,omitempty"`
+	Persist            bool               `json:"persist"`
+	TimeoutSeconds     int                `json:"timeout_seconds,omitempty"`
+	SessionAgeSeconds  int                `json:"session_age_seconds,omitempty"`
+	ProviderExpiresAt  string             `json:"provider_expires_at,omitempty"`
+	ProviderStatus     string             `json:"provider_status,omitempty"`
+	CurrentURL         string             `json:"current_url"`
+	DebugURL           string             `json:"debug_url,omitempty"`
+	StreamURL          string             `json:"stream_url,omitempty"`
+	ActiveTabID        string             `json:"active_tab_id,omitempty"`
+	Tabs               []backends.TabInfo `json:"tabs,omitempty"`
+	TabCount           int                `json:"tab_count,omitempty"`
+	Width              int                `json:"width"`
+	Height             int                `json:"height"`
+	OpenedAt           string             `json:"opened_at"`
+	LastUsedAt         string             `json:"last_used_at"`
+	// An action is running; the page fields are from just before it.
+	Busy                 bool                           `json:"busy,omitempty"`
 	ClosedAt             string                         `json:"closed_at,omitempty"`
 	CloseReason          string                         `json:"close_reason,omitempty"`
 	Proxy                SessionProxyState              `json:"proxy"`
@@ -2044,31 +2058,7 @@ type sessionUsageInfo struct {
 }
 
 func (a *App) toolBrowserList(ctx *sdk.AppCtx, _ map[string]any) (any, error) {
-	return map[string]any{"sessions": a.scopedSessions(ctx, a.listSessions())}, nil
-}
-
-// listSessions snapshots the registry under the lock and projects
-// each row into the public shape. Network/IO methods (DebugURL on
-// browserbase reads cached state, local Chrome's reads chromedp
-// state) are called outside the lock to avoid blocking other tools
-// on a slow getter.
-func (a *App) listSessions() []sessionInfo {
-	a.reg.mu.Lock()
-	rows := make(map[string]*session, len(a.reg.m))
-	for id, s := range a.reg.m {
-		rows[id] = s
-	}
-	a.reg.mu.Unlock()
-	out := make([]sessionInfo, 0, len(rows))
-	for id, s := range rows {
-		if a.lockActiveSession(id, s) != nil {
-			continue
-		}
-		out = append(out, a.sessionInfo(id, s))
-		s.actionMu.Unlock()
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].OpenedAt > out[j].OpenedAt })
-	return out
+	return map[string]any{"sessions": a.listProjectSessions(ctx)}, nil
 }
 
 func (a *App) listUISessions(ctx *sdk.AppCtx, limit int) ([]sessionInfo, error) {
@@ -2076,7 +2066,7 @@ func (a *App) listUISessions(ctx *sdk.AppCtx, limit int) ([]sessionInfo, error) 
 }
 
 func (a *App) listUISessionsPage(ctx *sdk.AppCtx, limit, offset int) ([]sessionInfo, error) {
-	active := a.scopedSessions(ctx, a.listSessions())
+	active := a.listProjectSessions(ctx)
 	if ctx == nil || ctx.AppDB() == nil {
 		return active, nil
 	}
@@ -2161,7 +2151,7 @@ func (a *App) sessionInfo(id string, s *session) sessionInfo {
 		startedAt = providerStarted
 	}
 	tabs := tabsFor(s.comp)
-	return sessionInfo{
+	info := sessionInfo{
 		Target: targetFor(s.backend, s.comp), Capabilities: capabilitiesFor(s.backend, s.comp), ProjectID: s.projectID,
 		SessionID:            id,
 		BackendSessionID:     sessionBackendID(s),
@@ -2192,6 +2182,8 @@ func (a *App) sessionInfo(id string, s *session) sessionInfo {
 		Environment:          environmentPointer(s.environment),
 		EffectiveEnvironment: s.effectiveEnvironment,
 	}
+	s.rememberInfo(info)
+	return info
 }
 
 func environmentPointer(value backends.EnvironmentOptions) *backends.EnvironmentOptions {
@@ -2330,10 +2322,13 @@ func (a *App) toolBrowserScreenshot(ctx *sdk.AppCtx, args map[string]any) (any, 
 	return compactComputerObservation(res, args), nil
 }
 
-func (a *App) toolBrowserExtract(_ *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolBrowserExtract(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	sessionID := strings.TrimSpace(stringArg(args, "session_id"))
 	if sessionID == "" {
 		return nil, errors.New("session_id required")
+	}
+	if err := a.authorizeSessionProject(ctx, sessionID); err != nil {
+		return nil, err
 	}
 	body := extractRequest{Formats: stringSliceArg(args, "formats")}
 	if rawArgPresent(args, "max_chars") {
@@ -3501,7 +3496,7 @@ func (a *App) closeUnhealthySession(ctx *sdk.AppCtx, id string, sess *session, a
 				}
 			}
 		}
-		if closeReason == "session_unhealthy" && sess.timeout > 0 && !sess.openedAt.IsZero() && !time.Now().Before(sess.openedAt.Add(time.Duration(sess.timeout)*time.Second)) {
+		if closeReason == "session_unhealthy" && sess.leaseExpired(time.Now()) {
 			closeReason = "provider_session_expired"
 		}
 	}
@@ -3797,6 +3792,13 @@ func batchStepArgs(raw any) ([]map[string]any, error) {
 }
 
 func (a *App) toolBrowserClose(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return a.closeSession(context.Background(), ctx, args)
+}
+
+// closeSession waits for a running action before it removes the session, so
+// the session stays visible meanwhile and a caller that gives up changes
+// nothing.
+func (a *App) closeSession(callCtx context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err := a.authorizeSessionProject(ctx, stringArg(args, "session_id")); err != nil {
 		return nil, err
 	}
@@ -3804,7 +3806,14 @@ func (a *App) toolBrowserClose(ctx *sdk.AppCtx, args map[string]any) (any, error
 	if id == "" {
 		return nil, fmt.Errorf("session_id required")
 	}
-	sess, ok := a.reg.remove(id)
+	sess, ok := a.reg.peek(id)
+	if ok {
+		err := a.lockActiveSessionCaller(callCtx, id, sess)
+		if err != nil && callCtx.Err() != nil {
+			return nil, fmt.Errorf("session %s is busy and was not closed: %w", id, err)
+		}
+		ok = err == nil // otherwise another close finished first
+	}
 	if !ok {
 		out := map[string]any{
 			"closed":     false,
@@ -3828,8 +3837,8 @@ func (a *App) toolBrowserClose(ctx *sdk.AppCtx, args map[string]any) (any, error
 		}
 		return out, nil
 	}
-	sess.actionMu.Lock()
 	defer sess.actionMu.Unlock()
+	a.reg.remove(id)
 	row, err := a.finalizeSession(ctx, id, sess, "closed", "explicit_close", "session.closed")
 	if err != nil {
 		return nil, err
@@ -4841,22 +4850,35 @@ func (a *App) reaper(ctx *sdk.AppCtx) {
 
 func (a *App) reapIdleSessions(ctx *sdk.AppCtx, ttl time.Duration) []reapedSession {
 	rows := a.reg.reapIdleDetails(ttl)
+	slots := make(chan struct{}, 4)
+	var wg sync.WaitGroup
 	for _, row := range rows {
-		reason := "idle_timeout"
-		if row.ProviderExpired {
-			reason = "provider_timeout"
-		}
-		row.sess.actionMu.Lock()
-		_, err := a.finalizeSession(ctx, row.ID, row.sess, "reaped", reason, "session.reaped", map[string]any{
-			"idle_seconds": int(row.Idle.Seconds()),
-			"reap_reason":  reason,
-		})
-		row.sess.actionMu.Unlock()
-		if err != nil && ctx != nil {
-			ctx.Logger().Warn("persist reaped browser session", "session_id", row.ID, "err", err.Error())
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			a.finalizeReaped(sessionCtx(ctx, row.sess), row)
+		}()
 	}
+	wg.Wait()
 	return rows
+}
+
+func (a *App) finalizeReaped(ctx *sdk.AppCtx, row reapedSession) {
+	reason := "idle_timeout"
+	if row.ProviderExpired {
+		reason = "provider_timeout"
+	}
+	row.sess.actionMu.Lock()
+	defer row.sess.actionMu.Unlock()
+	_, err := a.finalizeSession(ctx, row.ID, row.sess, "reaped", reason, "session.reaped", map[string]any{
+		"idle_seconds": int(row.Idle.Seconds()),
+		"reap_reason":  reason,
+	})
+	if err != nil && ctx != nil {
+		ctx.Logger().Warn("persist reaped browser session", "session_id", row.ID, "err", err.Error())
+	}
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────
@@ -4864,6 +4886,9 @@ func (a *App) reapIdleSessions(ctx *sdk.AppCtx, ttl time.Duration) []reapedSessi
 func emitEvent(ctx *sdk.AppCtx, topic string, data map[string]any) {
 	if ctx == nil {
 		return
+	}
+	if topic == "session.action" {
+		data = publicActionEvent(data)
 	}
 	ctx.Emit(topic, data)
 }
@@ -5107,7 +5132,7 @@ func (a *App) sessionActionPayload(id string, s *session, act backends.Action, a
 			payload["coordinate"] = fmt.Sprintf("%d,%d", act.X, act.Y)
 		}
 	case "type":
-		payload["text_length"] = len([]rune(act.Text))
+		payload["text_length"] = textLength(act.Text)
 	case "key":
 		if act.Key != "" {
 			payload["key"] = act.Key
@@ -5156,16 +5181,16 @@ func (a *App) sessionActionPayload(id string, s *session, act backends.Action, a
 			payload["coordinate"] = fmt.Sprintf("%d,%d", act.X, act.Y)
 		}
 		if act.Text != "" {
-			payload["text"] = act.Text
+			payload["text_length"] = textLength(act.Text)
 		}
 		if act.Value != "" {
-			payload["value"] = act.Value
+			payload["value_length"] = textLength(act.Value)
 		}
 		if len(act.Texts) > 0 {
-			payload["texts"] = act.Texts
+			payload["text_count"] = len(act.Texts)
 		}
 		if len(act.Values) > 0 {
-			payload["values"] = act.Values
+			payload["value_count"] = len(act.Values)
 		}
 		if act.Mode != "" {
 			payload["mode"] = act.Mode
@@ -5192,9 +5217,9 @@ func (a *App) sessionActionPayload(id string, s *session, act backends.Action, a
 			payload["coordinate"] = fmt.Sprintf("%d,%d", act.X, act.Y)
 		}
 		if act.Value != "" {
-			payload["value"] = act.Value
+			payload["value_length"] = textLength(act.Value)
 		} else if act.Text != "" {
-			payload["text"] = act.Text
+			payload["text_length"] = textLength(act.Text)
 		}
 	case "set_text":
 		if act.Selector != "" {
@@ -5207,9 +5232,9 @@ func (a *App) sessionActionPayload(id string, s *session, act backends.Action, a
 			payload["coordinate"] = fmt.Sprintf("%d,%d", act.X, act.Y)
 		}
 		if act.Text != "" {
-			payload["text"] = act.Text
+			payload["text_length"] = textLength(act.Text)
 		} else if act.Value != "" {
-			payload["value"] = act.Value
+			payload["value_length"] = textLength(act.Value)
 		}
 		if act.Mode != "" {
 			payload["mode"] = act.Mode
@@ -6781,7 +6806,7 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := appCtxForRequest(r, nil)
 	if view == "active" {
-		writeJSON(w, map[string]any{"sessions": a.scopedSessions(ctx, a.listSessions())})
+		writeJSON(w, map[string]any{"sessions": a.listProjectSessions(ctx)})
 		return
 	}
 	if view == "history" {
@@ -6844,7 +6869,7 @@ func (a *App) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	args := map[string]any{"session_id": id}
-	out, err := a.toolBrowserClose(appCtxForRequest(r, args), args)
+	out, err := a.closeSession(r.Context(), appCtxForRequest(r, args), args)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -7035,7 +7060,7 @@ func (a *App) handleSessionScreenshot(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(row.FinalScreenshot)
 		return
 	}
-	if err := a.lockActiveSession(rest, sess); err != nil {
+	if err := a.lockActiveSessionCaller(r.Context(), rest, sess); err != nil {
 		httpErr(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -7072,12 +7097,11 @@ func (a *App) handleSessionPresentation(w http.ResponseWriter, r *http.Request) 
 	ctx := appCtxForRequest(r, nil)
 	var info sessionInfo
 	if sess, ok := a.reg.peek(id); ok {
-		if err := a.lockActiveSession(id, sess); err != nil {
-			httpErr(w, http.StatusConflict, err.Error())
+		// Never queue behind a running action: views poll this.
+		if info, ok = a.snapshotSession(r.Context(), id, sess); !ok {
+			httpErr(w, http.StatusConflict, "session_not_active: "+id)
 			return
 		}
-		info = a.sessionInfo(id, sess)
-		sess.actionMu.Unlock()
 	} else {
 		if ctx == nil || ctx.AppDB() == nil {
 			httpErr(w, http.StatusNotFound, "session not found")
@@ -7126,13 +7150,12 @@ func (a *App) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := appCtxForRequest(r, nil)
 	if sess, ok := a.reg.peek(id); ok {
-		if err := a.lockActiveSession(id, sess); err != nil {
-			httpErr(w, http.StatusConflict, err.Error())
+		info, active := a.snapshotSession(r.Context(), id, sess)
+		if !active {
+			httpErr(w, http.StatusConflict, "session_not_active: "+id)
 			return
 		}
-		liveURL := streamURL(sess.comp)
-		backend := sess.backend
-		sess.actionMu.Unlock()
+		liveURL, backend := info.StreamURL, sess.backend
 		if liveURL != "" {
 			writeJSON(w, map[string]any{"kind": "iframe", "url": liveURL, "backend": backend, "status": "active"})
 			return
