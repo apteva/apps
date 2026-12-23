@@ -320,3 +320,21 @@ test("empty and unobserved periods never claim perfect audio", async ({ page }) 
  await expect(page.getByText("No calls started in this period.",{exact:true})).toBeVisible();
  await expect(rate).toContainText("—");
 });
+
+test("paging keeps the figures and the scroll position while the next page loads", async ({ page }) => {
+  await fixture(page);
+  await page.goto("/?tab=statistics");
+  const next = page.getByRole("button", { name: "Next calls", exact: true });
+  await next.scrollIntoViewIfNeeded();
+  const before = (await next.boundingBox())!.y;
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/audio-health?**", async route => { await held; await route.fallback(); });
+  await next.click();
+  await expect(next).toBeDisabled();
+  await expect(page.getByText("8.0%", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("Loading statistics…")).toHaveCount(0);
+  release();
+  await expect(page.getByRole("button", { name: "Previous calls", exact: true })).toBeEnabled();
+  expect(Math.abs((await next.boundingBox())!.y - before)).toBeLessThan(40);
+});

@@ -194,7 +194,8 @@ test("widget receives real SSE hints with project/install isolation and recovery
   expect(requests.length).toBe(before);
   dropped=1900;
   for(let i=1;i<=4;i++) await request.post("/fixture/audio-events",{data:{...event,seq:i}});
-  await expect(page.getByText("1.9 s",{exact:true})).toBeVisible();
+  // Reloads caused by events are at least five seconds apart.
+  await expect(page.getByText("1.9 s",{exact:true})).toBeVisible({timeout:10000});
   expect(requests.length).toBe(before+1);
   // Changing filters keeps the same SSE connection rather than allocating a new socket.
   await page.getByLabel("Audio problem").selectOption("reconnect");
@@ -248,4 +249,21 @@ test("Audio Health charts follow time picker and filters and remain independent 
  await page.getByText("Chart data and intervals",{exact:true}).click();
  await expect(page.getByRole("cell",{name:"Unknown",exact:true})).toBeVisible();
  await expect(page.getByRole("cell",{name:"120",exact:true})).toHaveCount(0);
+});
+
+test("Audio health still shows calls when reports arrive faster than the server answers", async ({ page, request }) => {
+  await fixture(page);
+  let aborted = 0;
+  page.on("requestfailed", failed => { if (failed.url().includes("/audio-health?")) aborted++; });
+  await page.route("**/api/apps/telephony/audio-health?**", async route => {
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    await route.fallback();
+  });
+  await page.goto("/");
+  await expect.poll(async () => (await (await request.get("/fixture/streams")).json()).count).toBe(1);
+  const event={app:"telephony",project_id:"monitor-project",install_id:42,topic:"telephony.audio.reports.changed"};
+  aborted = 0;
+  for (let seq=1; seq<=12; seq++) { await request.post("/fixture/audio-events",{data:{...event,seq:1000+seq}}); await page.waitForTimeout(400); }
+  await expect(page.getByText("120 match", { exact: false })).toBeVisible();
+  expect(aborted).toBe(0);
 });

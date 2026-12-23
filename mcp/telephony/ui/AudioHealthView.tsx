@@ -1,7 +1,7 @@
 import AudioHealthCharts from "./AudioHealthCharts";
 import CallDiagnostics from "./CallDiagnostics";
 import AudioIncidentSection from "./AudioIncidentSection";
-import { subscribeAudioDashboardEvents, type AudioUpdatesMode } from "./audio-dashboard-events";
+import { eventReloader, subscribeAudioDashboardEvents, type AudioUpdatesMode } from "./audio-dashboard-events";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   audioDashboardURL,
@@ -30,7 +30,8 @@ export function useAudioDashboard(
     [updatesMode, setUpdatesMode] = useState<AudioUpdatesMode>("connecting");
   const request = useRef<AbortController | null>(null);
   const latest = useRef(0);
-  const load = useCallback(async () => {
+  const inFlight = useRef<Promise<void> | undefined>(undefined);
+  const read = useCallback(async () => {
     if (!host.projectId) return;
     request.current?.abort();
     const ctrl = new AbortController();
@@ -65,6 +66,7 @@ export function useAudioDashboard(
       if (generation === latest.current) setLoading(false);
     }
   }, [host.appName, host.installId, host.projectId, filters, cursor, limit, includeCharts]);
+  const load = useCallback(() => (inFlight.current = read()), [read]);
   useEffect(() => {
     setData(null);
     setError("");
@@ -77,12 +79,14 @@ export function useAudioDashboard(
   const liveLoad = useRef(load);
   liveLoad.current = load;
   useEffect(() => {
-    let pending: ReturnType<typeof setTimeout> | undefined;
+    const reloader = eventReloader(async () => {
+      await inFlight.current; // A filter change or the timer may already be reading.
+      if (!document.hidden) await liveLoad.current();
+    });
     const unsubscribe = subscribeAudioDashboardEvents(host, () => {
-      if (document.hidden || pending) return;
-      pending = setTimeout(() => { pending = undefined; void liveLoad.current(); }, 300);
+      if (!document.hidden) reloader.changed();
     }, setUpdatesMode);
-    return () => { unsubscribe(); if (pending) clearTimeout(pending); };
+    return () => { unsubscribe(); reloader.stop(); };
   }, [host.appName, host.installId, host.projectId]);
   useEffect(() => {
     const timer = window.setInterval(() => {
