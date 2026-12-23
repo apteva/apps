@@ -2085,8 +2085,8 @@ func (a *App) hangupCall(ctx *sdk.AppCtx, callID string, agentID int64, projectI
 	if agentID != 0 && row.AgentID != agentID {
 		return hangupResult{}, "call belongs to another agent"
 	}
-	if agentID != 0 && row.PeerKind == peerKindHuman && !isTerminalStatus(row.Status) && a.transferredFromAI(row.ID) {
-		return hangupResult{}, "the call was transferred to an adviser"
+	if agentID != 0 && row.PeerKind != peerKindRealtime && !isTerminalStatus(row.Status) && a.transferredFromAI(row.ID) {
+		return hangupResult{}, "the call was transferred and is no longer yours to end"
 	}
 	previous := row.Status
 	if isTerminalStatus(row.Status) {
@@ -3025,7 +3025,7 @@ func (a *App) killCallThread(ctx *sdk.AppCtx, row *callRow) error {
 	// Human softphone calls use a synthetic thread ID for call persistence but
 	// do not spawn a Core agent thread. Avoid asking the platform to kill agent
 	// zero when their carrier leg ends.
-	if row == nil || row.PeerKind == peerKindHuman || row.AgentID == 0 || row.ThreadID == "" || strings.HasPrefix(row.ThreadID, "pending-") {
+	if row == nil || row.PeerKind == peerKindHuman || row.PeerKind == peerKindExternal || row.AgentID == 0 || row.ThreadID == "" || strings.HasPrefix(row.ThreadID, "pending-") {
 		return nil
 	}
 	return ctx.PlatformAPI().KillThread(row.AgentID, row.ThreadID)

@@ -492,3 +492,166 @@ func TestAnsweredTransferKeepsOriginatingContext(t *testing.T) {
 		t.Fatal("missing completion notification for the original installation")
 	}
 }
+
+// The adviser put the caller on hold before transferring. The colleague's
+// answer ends that hold, so its music stops as well.
+func TestCallTransferAnswerStopsTheAdvisersOwnHoldMusic(t *testing.T) {
+	t.Run("telnyx", func(t *testing.T) {
+		platform := &ringTestPlatform{}
+		app, _ := withTelephonyTestContext(t, platform)
+		transferTestPolicy(t, app)
+		id := phoneTestCall(t, app, "held-call", "in-progress").ID
+		if _, err := app.db().db.Exec(`UPDATE calls SET carrier_slug='telnyx',carrier_sid='v3:held',carrier_connection_id=17,hold_state='held' WHERE id=?`, id); err != nil {
+			t.Fatal(err)
+		}
+		alice, eve := phoneTestIdentity("alice"), phoneTestIdentity("eve")
+		if w := phoneTestRequest(app, nil, "POST", "/access/assign/"+id, alice); w.Code != http.StatusOK {
+			t.Fatalf("assign: %d %s", w.Code, w.Body)
+		}
+		if w := transferTestRequest(app, &alice, "POST", "/softphone/transfer/"+id, map[string]any{"target_id": "support"}); w.Code != 200 {
+			t.Fatalf("transfer: %d %s", w.Code, w.Body)
+		}
+		stops := func() (n int) {
+			platform.mu.Lock()
+			defer platform.mu.Unlock()
+			for _, c := range platform.integrationCalls {
+				if c.Tool == "stop_audio" {
+					n++
+				}
+			}
+			return n
+		}
+		if stops() != 0 {
+			t.Fatal("the adviser's hold music stopped while the transfer rang")
+		}
+		if w := transferTestRequest(app, &eve, "POST", "/softphone/answer/"+id, map[string]any{}); w.Code != 200 {
+			t.Fatalf("eve answer: %d %s", w.Code, w.Body)
+		}
+		forwardWait(t, "the hold music to stop", 5*time.Second, func() bool { return stops() == 1 })
+	})
+	t.Run("direct SIP", func(t *testing.T) {
+		app, ctx := withTelephonyTestContext(t, &answerPlatform{})
+		transferTestPolicy(t, app)
+		row := transferTestOwnedCall(t, app, "sip-hold")
+		media := &sipRTPMedia{offer: sipMediaOffer{Codec: "PCMU"}}
+		media.hold.Store(&localSIPHold{pcm: []int16{1, 2, 3}})
+		s := &sipSession{ctx: context.Background(), call: &row, media: media}
+		s.gateway = &sipGateway{app: app, appCtx: ctx, ctx: context.Background(), byCall: map[string]*sipSession{row.ID: s}, byProviderCall: map[string]*sipSession{}, outboundByCall: map[string]*outboundSIPSession{}}
+		set := func(g *sipGateway) {
+			app.sip.mu.Lock()
+			app.sip.gateway = g
+			app.sip.mu.Unlock()
+		}
+		set(s.gateway)
+		defer set(nil)
+		if _, err := app.db().db.Exec(`UPDATE calls SET hold_state='held' WHERE id=?`, row.ID); err != nil {
+			t.Fatal(err)
+		}
+		alice, eve := phoneTestIdentity("alice"), phoneTestIdentity("eve")
+		if w := transferTestRequest(app, &alice, "POST", "/softphone/transfer/"+row.ID, map[string]any{"target_id": "support"}); w.Code != 200 {
+			t.Fatalf("transfer: %d %s", w.Code, w.Body)
+		}
+		if media.hold.Load() == nil {
+			t.Fatal("the adviser's hold music stopped while the transfer rang")
+		}
+		if w := transferTestRequest(app, &eve, "POST", "/softphone/answer/"+row.ID, map[string]any{}); w.Code != 200 {
+			t.Fatalf("eve answer: %d %s", w.Code, w.Body)
+		}
+		forwardWait(t, "the hold music to stop", 5*time.Second, func() bool { return media.hold.Load() == nil })
+	})
+}
+
+func transferTestDecline(t *testing.T, app *App, who phoneIdentity, callID string) *httptest.ResponseRecorder {
+	t.Helper()
+	var offer string
+	if err := app.db().db.QueryRow(`SELECT id FROM call_transfers WHERE call_id=?`, callID).Scan(&offer); err != nil {
+		t.Fatal(err)
+	}
+	return transferTestRequest(app, &who, "POST", "/softphone/offer/decline/"+callID, map[string]any{"offer_id": offer})
+}
+
+func TestCallTransferDeclineReturnsTheCaller(t *testing.T) {
+	softphoneTestCtx(t)
+	app := &App{installID: 42}
+	transferTestPolicy(t, app)
+	alice, eve := phoneTestIdentity("alice"), phoneTestIdentity("eve")
+	row := transferTestOwnedCall(t, app, "declined")
+	if w := transferTestRequest(app, &alice, "POST", "/softphone/transfer/"+row.ID, map[string]any{"target_id": "support"}); w.Code != 200 {
+		t.Fatalf("transfer: %d %s", w.Code, w.Body)
+	}
+	if w := transferTestDecline(t, app, alice, row.ID); w.Code != 404 {
+		t.Fatalf("the adviser who transferred declined: %d %s", w.Code, w.Body)
+	}
+	w := transferTestDecline(t, app, eve, row.ID)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"declined":true`) || !strings.Contains(w.Body.String(), `"transfer_ended":true`) {
+		t.Fatalf("decline: %d %s", w.Code, w.Body)
+	}
+	if status, reason := transferTestStatus(t, app, row.ID); status != transferNoAnswer || reason != "declined" {
+		t.Fatalf("transfer %q %q", status, reason)
+	}
+	fresh, _ := app.db().findCall(row.ID)
+	if fresh.HoldState != "active" || fresh.Status != "in-progress" {
+		t.Fatalf("caller did not return: hold=%s status=%s", fresh.HoldState, fresh.Status)
+	}
+	if owner, _, _ := app.phoneOwner(row.ID); owner != alice.key() {
+		t.Fatalf("owner %q", owner)
+	}
+	if topics := transferTestTopics(t, app, row.ID); len(topics) != 2 || topics[1] != "call.transfer_no_answer" {
+		t.Fatalf("topics %v", topics)
+	}
+}
+
+func TestCallTransferDeclineKeepsTheOtherOffers(t *testing.T) {
+	for _, both := range []bool{false, true} { // eve may also answer for sales
+		t.Run(map[bool]string{false: "own line", true: "several lines"}[both], func(t *testing.T) {
+			softphoneTestCtx(t)
+			app := &App{installID: 42}
+			transferTestPolicy(t, app)
+			alice, bob, eve := phoneTestIdentity("alice"), phoneTestIdentity("bob"), phoneTestIdentity("eve")
+			if both {
+				p, err := app.phonePolicy("project-a")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range p.Users {
+					if p.Users[i].Identity == eve {
+						p.Users[i].Destinations = []string{"support", "sales"}
+					}
+				}
+				if w := phoneTestRequest(app, nil, "PUT", "/access/policy", p); w.Code != 200 {
+					t.Fatalf("policy: %d %s", w.Code, w.Body)
+				}
+			}
+			row := transferTestOwnedCall(t, app, "group-call")
+			if w := transferTestRequest(app, &alice, "POST", "/softphone/transfer/"+row.ID, map[string]any{"target_id": "team"}); w.Code != 200 {
+				t.Fatalf("transfer: %d %s", w.Code, w.Body)
+			}
+			if call, code := transferTestCallRead(t, app, &eve, row.ID); code != 200 || call["answerable"] != true {
+				t.Fatalf("eve is not offered the call: %d %v", code, call)
+			}
+			if w := transferTestDecline(t, app, eve, row.ID); w.Code != 200 || !strings.Contains(w.Body.String(), `"transfer_ended":false`) {
+				t.Fatalf("decline: %d %s", w.Code, w.Body)
+			}
+			var after struct {
+				Calls []map[string]any `json:"calls"`
+			}
+			w := transferTestRequest(app, &eve, "GET", "/calls?call_id="+row.ID, nil)
+			_ = json.Unmarshal(w.Body.Bytes(), &after)
+			if len(after.Calls) != 0 {
+				t.Fatalf("eve is still offered the call: %s", w.Body)
+			}
+			if w := transferTestRequest(app, &eve, "POST", "/softphone/answer/"+row.ID, map[string]any{}); w.Code == 200 {
+				t.Fatal("eve answered an offer they declined")
+			}
+			if call, code := transferTestCallRead(t, app, &bob, row.ID); code != 200 || call["answerable"] != true {
+				t.Fatalf("bob lost the offer: %d %v", code, call)
+			}
+			if status, _ := transferTestStatus(t, app, row.ID); status != transferRinging {
+				t.Fatalf("transfer %q", status)
+			}
+			if w := transferTestRequest(app, &bob, "POST", "/softphone/answer/"+row.ID, map[string]any{}); w.Code != 200 {
+				t.Fatalf("bob answer: %d %s", w.Code, w.Body)
+			}
+		})
+	}
+}
