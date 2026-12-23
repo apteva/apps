@@ -415,7 +415,7 @@ func (a *App) queueAdmission(project, callID string) func(string) bool {
 			return false
 		}
 		var waiting int
-		if err := a.db().db.QueryRow(`SELECT COUNT(*) FROM call_queue_entries WHERE project_id=? AND queue_id=? AND status IN ('waiting','offering') AND call_id<>?`, project, queueID, callID).Scan(&waiting); err != nil {
+		if err := a.db().db.QueryRow(`SELECT COUNT(*) FROM call_queue_entries INDEXED BY idx_call_queue_entries_active WHERE project_id=? AND queue_id=? AND status IN ('waiting','offering') AND call_id<>?`, project, queueID, callID).Scan(&waiting); err != nil {
 			return false
 		}
 		return waiting < q.Settings.MaxCallers
@@ -600,7 +600,7 @@ func (a *App) wakeAdviserLines(project string, lines []string, reason string) {
 		return
 	}
 	var waiting int
-	if err := a.db().db.QueryRow(`SELECT COUNT(*) FROM call_queue_entries WHERE project_id=? AND status IN ('waiting','offering')`, project).Scan(&waiting); err != nil || waiting == 0 {
+	if err := a.db().db.QueryRow(`SELECT COUNT(*) FROM call_queue_entries INDEXED BY idx_call_queue_entries_active WHERE project_id=? AND status IN ('waiting','offering')`, project).Scan(&waiting); err != nil || waiting == 0 {
 		return
 	}
 	go func() {

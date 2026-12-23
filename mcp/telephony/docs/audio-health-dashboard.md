@@ -79,6 +79,9 @@ with last-success timestamps instead of suggesting stale data is current.
 - Reads use project/time/provider/issue indexes and bounded 100-row pages. Filter
   options are limited to 500 distinct values per field. Alerts are persisted in
   a separate indexed history, using the existing emission/correlation semantics.
+- Reads use a read-only connection. Totals, filter options and charts are shared
+  between screens for up to five seconds; a call that starts, ends or changes
+  state refreshes them at once. The listed calls are always current.
 - Raw browser peer IP addresses are not added. Existing diagnostic retention and
   process-scoped HMAC semantics remain. The view does not restore absent browser
   reports or missing audio, configure external notifications, or activate any

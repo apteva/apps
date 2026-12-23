@@ -231,7 +231,7 @@ func (a *App) startRoutingDispatcher(ctx *sdk.AppCtx) {
 		a.wakeRoutingEvents(project)
 		var raw string
 		err := ctx.AppDB().QueryRow(`SELECT COALESCE(MIN(deadline),'') FROM (
-   SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 seconds') AS deadline WHERE EXISTS(SELECT 1 FROM routing_decisions WHERE project_id=? AND applied=0 AND status NOT IN ('pending','running'))
+   SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 seconds') AS deadline WHERE EXISTS(SELECT 1 FROM routing_decisions INDEXED BY idx_routing_decisions_delivery WHERE project_id=? AND applied=0 AND status NOT IN ('pending','running'))
    UNION ALL SELECT next_attempt_at FROM routing_effects WHERE project_id=? AND status='pending'
    UNION ALL SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 seconds') FROM call_ring_runs WHERE project_id=? AND status IN ('ringing','exhausted')
    UNION ALL SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 seconds') FROM call_legs INDEXED BY idx_call_legs_active WHERE project_id=? AND status NOT IN ('finished','canceled')

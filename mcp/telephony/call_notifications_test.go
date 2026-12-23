@@ -206,3 +206,126 @@ func TestNotificationDisconnectCleansSubscription(t *testing.T) {
 	}
 	t.Fatal("disconnected subscriber retained")
 }
+
+func TestCallNotificationsAskAuthOnlyWhenNeeded(t *testing.T) {
+	softphoneTestCtx(t)
+	a := &App{installID: 42}
+	policy := phoneTestPolicy(t, a)
+	var requests, answer atomic.Int32
+	answer.Store(200)
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if code := int(answer.Load()); code != 200 {
+			http.Error(w, "not now", code)
+			return
+		}
+		writeJSON(w, map[string]any{"user": map[string]any{"id": "alice", "organization_id": "org-1", "project_id": "project-a"}})
+	}))
+	defer provider.Close()
+	t.Setenv("APTEVA_GATEWAY_URL", provider.URL)
+	policy.Providers = []phoneAuthProvider{{ID: "auth", IssuerApp: "auth", IssuerInstallID: "11", Format: "apteva-auth", URL: provider.URL, Actions: []string{"call.read"}}}
+	if result := phoneTestRequest(a, nil, "PUT", "/access/policy", policy); result.Code != 200 {
+		t.Fatal(result.Body)
+	}
+	server := notificationServer(t, a)
+	req, _ := http.NewRequest("GET", server.URL+"/user/calls/events?auth_provider=auth", nil)
+	req.Header.Set("Authorization", "Bearer valid-test-session")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	events := readNotificationStream(t, resp)
+	receiveSoon(t, events)
+	next := func(wait time.Duration) string {
+		t.Helper()
+		deadline := time.After(wait)
+		for {
+			select {
+			case event, open := <-events:
+				if !open {
+					return "closed"
+				}
+				if event != `{"type":"heartbeat"}` {
+					return event
+				}
+			case <-deadline:
+				return ""
+			}
+		}
+	}
+
+	// Another adviser's calls: nothing to send, so nothing to ask.
+	phoneTestCall(t, a, "other", "in-progress")
+	callReadExec(t, a, `UPDATE calls SET routing_destination_id='support' WHERE id='other'`)
+	before, started := requests.Load(), time.Now()
+	for i := range 20 {
+		callReadExec(t, a, `UPDATE calls SET hold_state=? WHERE id='other'`, map[bool]string{true: "held", false: "active"}[i%2 == 0])
+		a.callChanges.notify("project-a")
+		if event := next(30 * time.Millisecond); event != "" {
+			t.Fatal("other user's call sent", event)
+		}
+	}
+	// The first change after opening, and any heartbeat, verify the session.
+	if asked, allowed := requests.Load()-before, 1+int32(time.Since(started)/callStreamHeartbeat)+1; asked > allowed {
+		t.Fatalf("%d Auth requests for changes with nothing to send, allowed %d", asked, allowed)
+	}
+
+	// The user's own call is sent only after Auth has confirmed the session.
+	before = requests.Load()
+	phoneTestCall(t, a, "own", "pending")
+	a.callChanges.notify("project-a")
+	if event := next(2 * time.Second); !strings.Contains(event, "calls.changed") || requests.Load() == before {
+		t.Fatal(event, requests.Load()-before)
+	}
+
+	// Auth is down: say nothing, keep the stream, deliver when it is back.
+	for _, code := range []int32{503, 502, 429} {
+		answer.Store(code)
+		callReadExec(t, a, `UPDATE calls SET hold_state=? WHERE id='own'`, "state-"+http.StatusText(int(code)))
+		a.callChanges.notify("project-a")
+		if event := next(300 * time.Millisecond); event != "" {
+			t.Fatalf("sent %q while access could not be checked", event)
+		}
+		answer.Store(200)
+		if event := next(3 * callStreamRecheck); !strings.Contains(event, "calls.changed") {
+			t.Fatalf("change lost after a temporary failure: %q", event)
+		}
+	}
+
+	// Access ended with nothing to send: the heartbeat finds out.
+	answer.Store(401)
+	a.callChanges.notify("project-a")
+	if event := next(callStreamHeartbeat + time.Second); event != `{"type":"access.revoked"}` {
+		t.Fatal(event)
+	}
+	if event := next(time.Second); event != "closed" {
+		t.Fatal("stream continued after access ended", event)
+	}
+}
+
+func TestCallNotificationsRevokedUserGetsNoChange(t *testing.T) {
+	softphoneTestCtx(t)
+	a := &App{installID: 42}
+	policy := phoneTestPolicy(t, a)
+	server := notificationServer(t, a)
+	resp, err := http.DefaultClient.Do(delegatedNotificationRequest(server.URL+"/calls/events", phoneTestIdentity("alice")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	events := readNotificationStream(t, resp)
+	receiveSoon(t, events)
+	a.callChanges.notify("project-a")
+	time.Sleep(60 * time.Millisecond)
+	for i := range policy.Users {
+		policy.Users[i].Enabled = policy.Users[i].Identity.SubjectID != "alice"
+	}
+	raw, _ := json.Marshal(policy)
+	callReadExec(t, a, `UPDATE telephony_access_policies SET policy_json=? WHERE project_id='project-a'`, string(raw))
+	phoneTestCall(t, a, "own-call", "pending")
+	a.callChanges.notify("project-a")
+	if event := receiveSoon(t, events); event != `{"type":"access.revoked"}` {
+		t.Fatal(event)
+	}
+}

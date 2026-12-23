@@ -685,7 +685,7 @@ func (a *App) runDecisionTick(workerCtx context.Context, ctx *sdk.AppCtx) error 
 }
 
 func (a *App) runDecisionDelivery(workerCtx context.Context, ctx *sdk.AppCtx) error {
-	decisions, err := readDecisionRows(ctx.AppDB().QueryContext(workerCtx, `SELECT `+decisionColumns+` FROM routing_decisions
+	decisions, err := readDecisionRows(ctx.AppDB().QueryContext(workerCtx, `SELECT `+decisionColumns+` FROM routing_decisions INDEXED BY idx_routing_decisions_delivery
 		WHERE project_id=? AND applied=0 AND status NOT IN ('pending','running') ORDER BY created_at,id LIMIT 100`, ctx.CurrentProject()))
 	if err != nil {
 		return err
@@ -1300,7 +1300,7 @@ func (a *App) flushDecisionMarks(project string) error {
 		return e
 	}
 	defer tx.Rollback()
-	rows, e := tx.Query(`SELECT m.id,m.decision_id,m.kind,m.item_key,m.destination_id,m.occurred_at,m.identity_json FROM routing_outcome_marks m JOIN routing_decisions d ON d.id=m.decision_id WHERE d.project_id=? AND m.published=0 ORDER BY m.id LIMIT 200`, project)
+	rows, e := tx.Query(`SELECT m.id,m.decision_id,m.kind,m.item_key,m.destination_id,m.occurred_at,m.identity_json FROM routing_outcome_marks m INDEXED BY idx_routing_outcome_marks_due JOIN routing_decisions d ON d.id=m.decision_id WHERE d.project_id=? AND m.published=0 ORDER BY m.id LIMIT 200`, project)
 	if e != nil {
 		return e
 	}

@@ -1265,7 +1265,7 @@ func (a *App) attachTransfers(project string, calls []callRow) error {
 	if len(indices) == 0 {
 		return nil
 	}
-	rows, err := a.db().db.Query(`SELECT id,call_id,source,target_kind,target_id,target_name,destinations_json,from_principal,from_agent_id,note,no_answer,started_at,expires_at FROM call_transfers WHERE status='ringing' AND project_id=? AND call_id IN (`+phonePlaceholders(len(args)-1)+`)`, args...)
+	rows, err := a.readDB().db.Query(`SELECT id,call_id,source,target_kind,target_id,target_name,destinations_json,from_principal,from_agent_id,note,no_answer,started_at,expires_at FROM call_transfers WHERE status='ringing' AND project_id=? AND call_id IN (`+phonePlaceholders(len(args)-1)+`)`, args...)
 	if err != nil {
 		return err
 	}

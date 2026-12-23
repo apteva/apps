@@ -212,6 +212,10 @@ func (a *App) authenticateApplicationSession(r *http.Request) (*http.Request, in
 	if resp.StatusCode == 401 || resp.StatusCode == 403 {
 		a.sessionLookups.refused(session)
 	}
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
+		// The provider did not answer the question; the session may be fine.
+		return nil, 503, errors.New("identity provider unavailable")
+	}
 	if resp.StatusCode != 200 {
 		return nil, 401, errors.New("user session invalid or revoked")
 	}
