@@ -412,7 +412,7 @@ func (j *rtcJitter) push(p *rtp.Packet, now time.Time) bool {
 			return j.reject(reason, p, now, due)
 		}
 		delta = 0
-	} else if source := due.Add(-j.reserve); forward && now.Sub(source) >= rtcStandingLateness {
+	} else if source := due.Add(-j.reserve); forward && (now.Sub(source) >= rtcStandingLateness || j.candidate.joins(p, now)) {
 		if j.considerRecovery(p, now, due, forward, "standing_delay") {
 			delta = 0
 		}

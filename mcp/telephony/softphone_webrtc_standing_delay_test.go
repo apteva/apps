@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math/rand"
 	"slices"
 	"sync"
@@ -199,9 +200,51 @@ func TestRTCTemporaryDelayKeepsTheTimeline(t *testing.T) {
 	}
 }
 
+// A browser whose audio device has a large buffer sends n packets at a time, at
+// the time of the last. Jitter moves the group, not the packets inside it.
+func rtcGrouped(arrival func(int) int, n, spread int) func(int) int {
+	random := rand.New(rand.NewSource(3))
+	extra := make([]int, 60*50)
+	for i := range extra {
+		extra[i] = random.Intn(spread + 1)
+	}
+	return func(seq int) int { return arrival(seq-seq%n+n-1) + extra[seq/n] }
+}
+
+// Grouped packets used to be taken for a backlog, all but the newest of which
+// is dropped, and never proved a new clock: 30 to 48 s of 60 went unheard.
+func TestRTCGroupedPacketsKeepTheAdviserHeard(t *testing.T) {
+	for n := 2; n <= 5; n++ {
+		for _, jitter := range []int{0, 20} {
+			for _, late := range []int{0, 80, 120, 140, 160, 180, 200, 240, 300, 400} {
+				silent, recoveries := worstRTCStanding(20, rtcGrouped(rtcCapturePauses(late+20, 5), n, jitter))
+				if silent > 600 || recoveries > 2 {
+					t.Errorf("groups of %d, %d ms late, %d ms jitter: %d ms unheard, %d recoveries", n, late, jitter, silent, recoveries)
+				}
+				if late == 0 && recoveries != 0 {
+					t.Errorf("groups of %d, %d ms jitter: healthy timeline replaced", n, jitter)
+				}
+			}
+			silent, _ := worstRTCStanding(30, rtcGrouped(rtcCapturePauses(100, 4, 8, 12, 16, 20), n, jitter))
+			if silent > 1000 { // up to 0.2 s for each pause
+				t.Errorf("groups of %d, five pauses, %d ms jitter: %d ms unheard", n, jitter, silent)
+			}
+		}
+	}
+}
+
 // The same three pauses through the real receive loop, over a real connection:
 // the voice must still be coming out, young enough for the carrier, at the end.
 func TestRTCCapturePausesOnTheWire(t *testing.T) {
+	for _, group := range []int{1, 3} {
+		t.Run(fmt.Sprintf("%d at a time", group), func(t *testing.T) {
+			t.Parallel()
+			testRTCCapturePausesOnTheWire(t, group)
+		})
+	}
+}
+
+func testRTCCapturePausesOnTheWire(t *testing.T, group int) {
 	stats := &rtcMediaStats{}
 	done := make(chan struct{})
 	var mu sync.Mutex
@@ -222,7 +265,9 @@ func TestRTCCapturePausesOnTheWire(t *testing.T) {
 		if seq == 25 || seq == 40 || seq == 55 {
 			next = next.Add(100 * time.Millisecond) // 300 ms late in all
 		}
-		time.Sleep(time.Until(next))
+		if seq%group == 0 {
+			time.Sleep(time.Until(next.Add(time.Duration(group-1) * 20 * time.Millisecond)))
+		}
 		if err := track.WriteRTP(&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: uint16(seq), Timestamp: uint32(seq * 960)}, Payload: speech[seq]}); err != nil {
 			t.Fatal(err)
 		}
