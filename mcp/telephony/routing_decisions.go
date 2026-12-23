@@ -690,15 +690,19 @@ func (a *App) runDecisionDelivery(workerCtx context.Context, ctx *sdk.AppCtx) er
 	if err != nil {
 		return err
 	}
+	byCall := map[string][]decisionRecord{}
+	calls := []string{}
 	for _, d := range decisions {
-		if err := workerCtx.Err(); err != nil {
-			return err
-		}
-		if err := a.deliverDecision(ctx, d); err != nil {
-			ctx.Logger().Warn("routing decision delivery", "decision", d.ID, "err", err)
-		}
+		byCall[d.CallID] = append(byCall[d.CallID], d)
+		calls = append(calls, d.CallID)
 	}
-	return nil
+	return a.forEachCall(workerCtx, ctx.CurrentProject(), calls, func(call string) {
+		for _, d := range byCall[call] {
+			if err := a.deliverDecision(ctx, d); err != nil {
+				ctx.Logger().Warn("routing decision delivery", "decision", d.ID, "err", err)
+			}
+		}
+	})
 }
 
 // Serialize admission with shutdown so the final Wait cannot race a new Add.

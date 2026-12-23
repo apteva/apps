@@ -2087,6 +2087,9 @@ func writeRoutingProgressTx(tx *sql.Tx, callID, project string, plan *inboundRou
 	if err := initRingRunTx(tx, callID, project, plan, time.Now()); err != nil {
 		return err
 	}
+	if err := enqueueSIPStepTx(tx, callID, project, plan); err != nil {
+		return err
+	}
 	return enqueueRoutingEffectTx(tx, callID, project, plan)
 }
 

@@ -637,6 +637,7 @@ type App struct {
 	audioAlerts         audioAlertCorrelator
 	decisionWG          sync.WaitGroup
 	decisionStopping    bool
+	callWork            sync.Map // call ID → true while carrier work for it runs
 	aiRecovering        map[string]bool
 	dispatchMu          sync.Mutex
 	dispatchCancel      context.CancelFunc

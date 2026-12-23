@@ -227,6 +227,8 @@ func (a *App) runAutoAnswerTick(workerCtx context.Context, ctx *sdk.AppCtx) erro
 	if err := rows.Close(); err != nil {
 		return err
 	}
+	answers := map[string]*routeRow{}
+	calls := []string{}
 	for _, item := range pending {
 		row, err := a.db().findCall(item.callID)
 		if err != nil {
@@ -245,11 +247,14 @@ func (a *App) runAutoAnswerTick(workerCtx context.Context, ctx *sdk.AppCtx) erro
 		if route == nil || route.AnswerMode != answerModeRealtimeImmediate {
 			continue
 		}
-		if err := a.answerImmediateCall(ctx, route, item.callID); err != nil {
-			ctx.Logger().Warn("recover immediate inbound answer", "call", item.callID, "route", item.routeID, "err", err)
-		}
+		answers[item.callID] = route
+		calls = append(calls, item.callID)
 	}
-	return nil
+	return a.forEachCall(workerCtx, project, calls, func(call string) {
+		if err := a.answerImmediateCall(ctx, answers[call], call); err != nil {
+			ctx.Logger().Warn("recover immediate inbound answer", "call", call, "route", answers[call].ID, "err", err)
+		}
+	})
 }
 
 func (a *App) runLifecycleTick(workerCtx context.Context, ctx *sdk.AppCtx) error {
@@ -307,15 +312,19 @@ func (a *App) runLifecycleTick(workerCtx context.Context, ctx *sdk.AppCtx) error
 	if err != nil {
 		return err
 	}
+	due := map[string]*callRow{}
+	calls := []string{}
 	for i := range expired {
-		row := &expired[i]
+		due[expired[i].ID] = &expired[i]
+		calls = append(calls, expired[i].ID)
+	}
+	return a.forEachCall(workerCtx, project, calls, func(call string) {
+		row := due[call]
 		if err := a.expireCall(ctx, row); err != nil {
 			ctx.Logger().Warn("expire call", "call", row.ID, "status", row.Status, "err", err)
 			_ = a.db().setStateExpiry(row.ID, now.Add(30*time.Second))
 		}
-	}
-
-	return nil
+	})
 }
 
 func (a *App) expireCall(ctx *sdk.AppCtx, row *callRow) error {

@@ -877,3 +877,27 @@ func (a *App) localSIPPlanRunning(call, node string) bool {
 		return true
 	}
 }
+
+// localSIPPlanBusy reports whether a routing step still speaks or records on
+// the call. Queue and ringing audio do not count: the next step replaces them.
+func (a *App) localSIPPlanBusy(call string) bool {
+	gateway := a.directSIPGateway()
+	if gateway == nil {
+		return false
+	}
+	s := gateway.sessionByCall(call)
+	if s == nil {
+		return false
+	}
+	s.local.mu.Lock()
+	defer s.local.mu.Unlock()
+	if s.local.done == nil || s.local.queue != "" {
+		return false
+	}
+	select {
+	case <-s.local.done:
+		return false
+	default:
+		return true
+	}
+}

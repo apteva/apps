@@ -30,6 +30,35 @@ func enqueueRoutingEffectTx(tx *sql.Tx, callID, project string, plan *inboundRou
 	if isTerminalStatus(status) || (!terminal && provider != "telnyx") {
 		return nil
 	}
+	return insertRoutingEffectTx(tx, callID, project, plan, terminal)
+}
+
+// sipStepNeedsEffect lists the steps a direct SIP call can only reach through
+// this process's own media: losing one would leave the caller in silence.
+// Advisers ring through their own durable offers, and the answer worker starts
+// an AI on any call that waits for one.
+func sipStepNeedsEffect(plan *inboundRoutingPlan) bool {
+	return plan.TerminalType == "voicemail" || plan.TerminalType == "dtmf_menu"
+}
+
+// enqueueSIPStepTx records the step a direct SIP call moves to, so it still
+// starts when an announcement from the previous step is playing. The first
+// step of a call is started by the INVITE handler and needs no effect.
+func enqueueSIPStepTx(tx *sql.Tx, callID, project string, plan *inboundRoutingPlan) error {
+	if plan == nil || !sipStepNeedsEffect(plan) {
+		return nil
+	}
+	var direct bool
+	if err := tx.QueryRow(`SELECT ingress_path='sip_direct' FROM calls WHERE id=? AND project_id=?`, callID, project).Scan(&direct); err != nil {
+		return err
+	}
+	if !direct {
+		return nil
+	}
+	return insertRoutingEffectTx(tx, callID, project, plan, true)
+}
+
+func insertRoutingEffectTx(tx *sql.Tx, callID, project string, plan *inboundRoutingPlan, extendDeadline bool) error {
 	raw, err := json.Marshal(plan)
 	if err != nil {
 		return err
@@ -43,11 +72,11 @@ func enqueueRoutingEffectTx(tx *sql.Tx, callID, project string, plan *inboundRou
 	if err != nil {
 		return err
 	}
-	if inserted > 0 && terminal {
+	if inserted > 0 && extendDeadline {
 		// Give the selected announcement time to finish; the absolute call deadline
 		// still bounds the call if a carrier never sends its completion callback.
 		seconds := 30
-		if terminalAnnouncementText(plan) != "" {
+		if terminalAnnouncementText(plan) != "" || sipStepNeedsEffect(plan) {
 			seconds = 180
 		}
 		_, err = tx.Exec(`UPDATE calls SET state_expires_at=? WHERE id=? AND status='pending'`, ringTime(now.Add(time.Duration(seconds)*time.Second)), callID)
@@ -103,15 +132,19 @@ func (a *App) runRoutingEffects(workerCtx context.Context, ctx *sdk.AppCtx) erro
 	if err != nil {
 		return err
 	}
+	nodes := map[string][]string{}
+	calls := []string{}
 	for _, item := range items {
-		if err = workerCtx.Err(); err != nil {
-			return err
-		}
-		if err = a.driveRoutingEffect(ctx, item[0], item[1]); err != nil {
-			ctx.Logger().Warn("routing carrier effect pending", "call", item[0], "node", item[1], "err", err)
-		}
+		nodes[item[0]] = append(nodes[item[0]], item[1])
+		calls = append(calls, item[0])
 	}
-	return nil
+	return a.forEachCall(workerCtx, ctx.CurrentProject(), calls, func(call string) {
+		for _, node := range nodes[call] {
+			if err := a.driveRoutingEffect(ctx, call, node); err != nil {
+				ctx.Logger().Warn("routing carrier effect pending", "call", call, "node", node, "err", err)
+			}
+		}
+	})
 }
 
 // The browser answer path uses this same claim lock. External work can never
@@ -169,6 +202,11 @@ func (a *App) driveRoutingEffect(ctx *sdk.AppCtx, callID, nodeID string) error {
 	if a.callUsesDirectSIP(row) && a.localSIPPlanRunning(row.ID, e.Node) {
 		// An executing local prompt is not a new carrier command attempt.
 		_, err = a.db().db.Exec(`UPDATE routing_effects SET next_attempt_at=? WHERE id=?`, ringTime(time.Now().Add(15*time.Second)), e.ID)
+		return err
+	}
+	if a.callUsesDirectSIP(row) && a.localSIPPlanBusy(row.ID) {
+		// The previous step is still speaking. Waiting for it is not an attempt.
+		_, err = a.db().db.Exec(`UPDATE routing_effects SET next_attempt_at=? WHERE id=?`, ringTime(time.Now().Add(time.Second)), e.ID)
 		return err
 	}
 	prompt := terminalAnnouncementText(&e.Plan)
