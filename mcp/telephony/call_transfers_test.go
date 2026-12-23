@@ -40,6 +40,9 @@ func transferTestRequest(app *App, identity *phoneIdentity, method, path string,
 // support and to the "team" ring group (sales + support).
 func transferTestPolicy(t *testing.T, app *App) {
 	t.Helper()
+	// Runs before the fixture's own cleanup: what a transfer started, such as
+	// its hold music, must not reach into the next test's database.
+	t.Cleanup(app.stopRoutingDispatcher)
 	p := phoneTestPolicy(t, app)
 	if _, err := app.saveRingGroup("project-a", "team", "Team", "sequential", 20, []ringGroupMemberRow{
 		{DestinationID: "sales", Position: 0, Enabled: true, TimeoutSec: 20},

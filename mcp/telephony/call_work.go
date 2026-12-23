@@ -92,7 +92,22 @@ func (a *App) forEachCall(ctx context.Context, project string, calls []string, r
 	return ctx.Err()
 }
 
-// beginDetachedWork registers work that may outlive the pass that started it,
+// goCallWork runs the rest of a request after its answer. Shutdown and a
+// runtime drain wait for it; once they no longer admit work it runs in the
+// request itself, which they wait for as well.
+func (a *App) goCallWork(work func()) {
+	end, admitted := a.beginDetachedWork()
+	if !admitted {
+		work()
+		return
+	}
+	go func() {
+		defer end()
+		work()
+	}()
+}
+
+// beginDetachedWork registers work that may outlive the pass or request that started it,
 // so shutdown and a runtime drain wait for it.
 func (a *App) beginDetachedWork() (func(), bool) {
 	a.dispatchMu.Lock()

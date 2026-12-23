@@ -596,9 +596,9 @@ func (a *App) checkedTransfer(ctx *sdk.AppCtx, req transferRequest, approved *tr
 	a.transferChanged(ctx, row.ID)
 	if ctx != nil {
 		music := ctx.WithProject(row.ProjectID)
-		go a.startTransferMusic(music, t)
+		a.goCallWork(func() { a.startTransferMusic(music, t) })
 		if target.Outside != nil {
-			go a.ringTransferLeg(music, t, row, *target.Outside)
+			a.goCallWork(func() { a.ringTransferLeg(music, t, row, *target.Outside) })
 		}
 	}
 	return t, nil
@@ -915,7 +915,7 @@ func (a *App) transferChanged(ctx *sdk.AppCtx, callID string) {
 	a.callChanges.notify(row.ProjectID)
 	if ctx != nil {
 		project := ctx.WithProject(row.ProjectID)
-		go func() { _ = a.publishLifecycleEvents(project, callID) }()
+		a.goCallWork(func() { _ = a.publishLifecycleEvents(project, callID) })
 	}
 }
 
@@ -1510,7 +1510,8 @@ func (a *App) softphoneAnswerTransfer(w http.ResponseWriter, r *http.Request, ro
 	}
 	record("claimed")
 	writeJSON(w, session)
-	go a.completeAnsweredTransfer(globalCtx.WithProject(row.ProjectID), t)
+	ctx := globalCtx.WithProject(row.ProjectID)
+	a.goCallWork(func() { a.completeAnsweredTransfer(ctx, t) })
 }
 
 // ─── Agent tools ───────────────────────────────────────────────────────────

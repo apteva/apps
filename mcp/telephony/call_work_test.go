@@ -87,6 +87,27 @@ func TestSlowCarrierRequestDoesNotHoldOtherCallers(t *testing.T) {
 	}
 }
 
+func TestStoppingWaitsForTransferWork(t *testing.T) {
+	app := &App{}
+	started, release := make(chan struct{}), make(chan struct{})
+	app.goCallWork(func() { close(started); <-release })
+	<-started
+	stopped := make(chan struct{})
+	go func() { app.stopRoutingDispatcher(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("stopped while a transfer's hold music was starting")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	ran := false
+	app.goCallWork(func() { ran = true })
+	if !ran {
+		t.Fatal("work after the stop was dropped or left running")
+	}
+}
+
 func TestForEachCallIsBoundedAndSerialPerCall(t *testing.T) {
 	app := &App{}
 	const calls = 40
