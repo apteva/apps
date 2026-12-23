@@ -340,3 +340,69 @@ func withRoutingTestDB(t *testing.T, _ *App, db *callsDB) {
 	globalCtx = sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, &answerPlatform{}, nil)
 	t.Cleanup(func() { globalCtx = previous })
 }
+
+func TestScheduleHoursAcrossMidnight(t *testing.T) {
+	week := []any{"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
+	weekdays := []any{"mon", "tue", "wed", "thu", "fri"}
+	for _, c := range []struct {
+		days       []any
+		start, end string
+		at         string // 2026-12-21 is a Monday
+		open       bool
+	}{
+		{week, "18:00", "00:00", "2026-12-21T20:00:00Z", true},
+		{week, "18:00", "00:00", "2026-12-21T17:59:00Z", false},
+		{week, "18:00", "00:00", "2026-12-22T00:00:00Z", false},
+		{week, "18:00", "24:00", "2026-12-21T23:59:00Z", true},
+		{week, "22:00", "06:00", "2026-12-21T23:00:00Z", true},
+		{week, "22:00", "06:00", "2026-12-21T03:00:00Z", true},
+		{week, "22:00", "06:00", "2026-12-21T06:00:00Z", false},
+		{week, "9:00", "18:00", "2026-12-21T09:30:00Z", true},
+		// The night belongs to the day it starts on.
+		{weekdays, "22:00", "06:00", "2026-12-26T03:00:00Z", true},  // Friday night
+		{weekdays, "22:00", "06:00", "2026-12-26T23:00:00Z", false}, // Saturday night
+		{weekdays, "22:00", "06:00", "2026-12-21T03:00:00Z", false}, // Sunday night
+		// A flow published before hours were checked keeps working.
+		{week, "09:00:00", "18:00:00", "2026-12-21T12:00:00Z", true},
+		{week, "09:00:00", "18:00:00", "2026-12-21T19:00:00Z", false},
+	} {
+		at, err := time.Parse(time.RFC3339, c.at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := scheduleOpen(map[string]any{"timezone": "UTC", "days": c.days, "start": c.start, "end": c.end}, at); got != c.open {
+			t.Errorf("%v %s-%s at %s: open=%v, want %v", c.days, c.start, c.end, c.at, got, c.open)
+		}
+	}
+}
+
+func TestSchedulePublishingChecksHoursAndZone(t *testing.T) {
+	softphoneTestCtx(t)
+	a := &App{installID: 42}
+	for _, c := range []struct {
+		config map[string]any
+		want   string
+	}{
+		{map[string]any{"timezone": "Europe/Paris", "days": []any{"mon", "Tuesday"}, "start": "22:00", "end": "06:00"}, ""},
+		{map[string]any{}, ""},
+		{map[string]any{"timezone": "{{number.timezone}}", "days": "{{number.days}}", "start": "{{number.opens}}", "end": "18:00"}, ""},
+		{map[string]any{"timezone": "Europe/Pariss"}, "time zone"},
+		{map[string]any{"start": "9h"}, "HH:MM"},
+		{map[string]any{"start": "24:00", "end": "06:00"}, "HH:MM"},
+		{map[string]any{"start": "09:00", "end": "09:00"}, "same time"},
+		{map[string]any{"days": []any{"lundi"}}, "unknown day"},
+	} {
+		def := routingDefinition{Entry: "hours", Nodes: []routingNode{
+			{ID: "hours", Type: "schedule", Config: c.config, Branches: map[string]string{"open": "end", "closed": "end"}},
+			{ID: "end", Type: "hangup"},
+		}}
+		errs := a.validateRoutingReferences("project-a", def)
+		if c.want == "" && len(errs) != 0 || c.want != "" && (len(errs) != 1 || !strings.Contains(errs[0], c.want)) {
+			t.Errorf("%v: %v, want %q", c.config, errs, c.want)
+		}
+		// Whatever it holds, a published flow is still executed.
+		if result := simulateRoutingDefinition(def, routingSimulationContext{}); !result.Valid {
+			t.Errorf("%v: a published flow stopped: %v", c.config, result.Errors)
+		}
+	}
+}

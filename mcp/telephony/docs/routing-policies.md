@@ -119,6 +119,19 @@ and 16 KiB. The existing 16 KiB limit for an entire queue step also applies.
   status and reason. Forward and transfer checks expose `target.id` and
   `target.kind`. Transfers also expose `target.source`.
 
+## Opening hours step
+
+The **Business hours** step (`schedule`) takes `timezone` (an IANA name, UTC by
+default), `days` (Monday to Friday by default), `start` and `end` as `HH:MM`
+(09:00 to 18:00 by default).
+
+- Hours may run past midnight. The night belongs to the day it starts on:
+  22:00 to 06:00 on Monday to Friday is open on Saturday at 03:00 and closed on
+  Monday at 03:00. An `end` of 00:00 or 24:00 means until midnight.
+- Publishing refuses an unknown time zone or day, times that are not `HH:MM`,
+  and hours that open and close at the same time. A flow that is already
+  published keeps running.
+
 ## Functions, simulation and troubleshooting
 
 Bind Functions in the same project. Set `function_id` and optionally
