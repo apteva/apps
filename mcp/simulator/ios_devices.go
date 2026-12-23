@@ -49,6 +49,7 @@ type simctlRuntime struct {
 	Name       string `json:"name"`
 	Version    string `json:"version"`
 	IsAvailable bool  `json:"isAvailable"`
+	SupportedDeviceTypes []simctlDeviceType `json:"supportedDeviceTypes"`
 }
 
 type simctlDeviceType struct {
@@ -85,10 +86,8 @@ func listIOSDevices(ctx context.Context) ([]simctlDevice, error) {
 	return flat, nil
 }
 
-// listIOSRuntimes returns installed runtimes, sorted newest first.
-// "Newest" = highest version string, naive lexical compare; iOS
-// version strings have always sorted correctly that way (17.5 > 17.4 > 16.4)
-// and we don't need a real semver compare here.
+// listIOSRuntimes returns installed runtimes of every Apple OS, highest
+// version first. Callers must pick by OS: iOS and watchOS versions overlap.
 func listIOSRuntimes(ctx context.Context) ([]simctlRuntime, error) {
 	out, err := runSimctlJSON(ctx, "list", "runtimes", "--json")
 	if err != nil {
@@ -106,43 +105,61 @@ func listIOSRuntimes(ctx context.Context) ([]simctlRuntime, error) {
 			avail = append(avail, r)
 		}
 	}
-	sort.Slice(avail, func(i, j int) bool { return avail[i].Version > avail[j].Version })
+	sort.SliceStable(avail, func(i, j int) bool {
+		return compareVersions(avail[i].Version, avail[j].Version) > 0
+	})
 	return avail, nil
 }
 
-// resolveIOSRuntime turns a caller's short-form runtime ("iOS-17-5") —
-// or empty, meaning "newest installed" — into the full identifier
-// simctl wants. Errors when the named runtime isn't installed.
-func resolveIOSRuntime(ctx context.Context, short string) (string, error) {
+// supports reports whether the runtime can run the device type. Xcode
+// versions that omit the supported list fall back to matching the OS.
+func (r simctlRuntime) supports(deviceType string) bool {
+	if len(r.SupportedDeviceTypes) == 0 {
+		return runtimeOS(r.Identifier) == appleFamilyFor(deviceFamily("ios", deviceType, "")).RuntimeOS
+	}
+	for _, d := range r.SupportedDeviceTypes {
+		if d.Identifier == deviceType {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveIOSRuntime turns a caller's short-form runtime ("iOS-17-5") — or
+// empty, meaning "newest installed one that runs this device" — into the
+// full identifier simctl wants. deviceType is a full identifier.
+func resolveIOSRuntime(ctx context.Context, short, deviceType string) (string, error) {
 	short = strings.TrimSpace(short)
 	runtimes, err := listIOSRuntimes(ctx)
 	if err != nil {
 		return "", err
 	}
-	if len(runtimes) == 0 {
-		return "", errors.New("no iOS runtimes installed — open Xcode → Settings → Platforms")
-	}
-	if short == "" {
-		return runtimes[0].Identifier, nil
-	}
+	device := strings.TrimPrefix(deviceType, iosDeviceTypePrefix)
 	full := short
-	if !strings.HasPrefix(full, iosRuntimePrefix) {
+	if full != "" && !strings.HasPrefix(full, iosRuntimePrefix) {
 		full = iosRuntimePrefix + short
 	}
+	names := []string{}
 	for _, r := range runtimes {
-		if r.Identifier == full {
+		if !r.supports(deviceType) {
+			if full != "" && r.Identifier == full {
+				return "", fmt.Errorf("%s does not run on %s", strings.TrimPrefix(full, iosRuntimePrefix), device)
+			}
+			continue
+		}
+		if full == "" || r.Identifier == full {
 			return r.Identifier, nil
 		}
-	}
-	names := make([]string, 0, len(runtimes))
-	for _, r := range runtimes {
 		names = append(names, strings.TrimPrefix(r.Identifier, iosRuntimePrefix))
 	}
-	return "", fmt.Errorf("ios runtime %q not installed; available: %s", short, strings.Join(names, ", "))
+	if full == "" {
+		return "", fmt.Errorf("no installed system runs %s; add one in Xcode → Settings → Components", device)
+	}
+	return "", fmt.Errorf("runtime %q not installed; available for %s: %s", short, device, strings.Join(names, ", "))
 }
 
-// resolveIOSDeviceType maps a short name ("iPhone-15-Pro") to the full
-// SimDeviceType identifier. Errors when simctl doesn't recognize it.
+// resolveIOSDeviceType maps a short id ("iPhone-15-Pro") or display name
+// ("iPhone 15 Pro") to the full SimDeviceType identifier.
 func resolveIOSDeviceType(ctx context.Context, short string) (string, error) {
 	short = strings.TrimSpace(short)
 	if short == "" {
@@ -167,35 +184,50 @@ func resolveIOSDeviceType(ctx context.Context, short string) (string, error) {
 			return d.Identifier, nil
 		}
 	}
-	return "", fmt.Errorf("ios device_type %q unknown; run `xcrun simctl list devicetypes` to see options", short)
+	for _, d := range parsed.DeviceTypes {
+		if strings.EqualFold(d.Name, short) {
+			return d.Identifier, nil
+		}
+	}
+	return "", fmt.Errorf("ios device_type %q unknown; call sims_devices to see the options", short)
+}
+
+// iosTarget is a concrete simulator: its UDID, full runtime identifier and
+// short device type.
+type iosTarget struct {
+	UDID       string
+	Runtime    string
+	DeviceType string
 }
 
 // ensureIOSDevice finds a device matching (device_type, runtime) on
-// this host, or creates one. Returns its UDID.
+// this host, or creates one.
 //
 // Naming rule: simulator devices created by us are named
 // "apteva-<device>-<runtime>" so listIOSDevices can identify and
 // reuse them on the next boot. Existing devices with that same name
 // match-and-reuse before we create another.
-func ensureIOSDevice(ctx context.Context, deviceType, runtime string) (string, error) {
-	fullRuntime, err := resolveIOSRuntime(ctx, runtime)
-	if err != nil {
-		return "", err
-	}
+func ensureIOSDevice(ctx context.Context, deviceType, runtime string) (iosTarget, error) {
 	fullDeviceType, err := resolveIOSDeviceType(ctx, deviceType)
 	if err != nil {
-		return "", err
+		return iosTarget{}, err
 	}
-
-	desiredName := "apteva-" + slugForAVD(deviceType) + "-" + slugForAVD(strings.TrimPrefix(fullRuntime, iosRuntimePrefix))
+	fullRuntime, err := resolveIOSRuntime(ctx, runtime, fullDeviceType)
+	if err != nil {
+		return iosTarget{}, err
+	}
+	// Name from the canonical id so a display name reuses the same device.
+	target := iosTarget{Runtime: fullRuntime, DeviceType: strings.TrimPrefix(fullDeviceType, iosDeviceTypePrefix)}
+	desiredName := "apteva-" + slugForAVD(target.DeviceType) + "-" + slugForAVD(strings.TrimPrefix(fullRuntime, iosRuntimePrefix))
 
 	devices, err := listIOSDevices(ctx)
 	if err != nil {
-		return "", err
+		return iosTarget{}, err
 	}
 	for _, d := range devices {
 		if d.Name == desiredName && strings.HasSuffix(fullRuntime, d.Runtime) && d.DeviceType == fullDeviceType {
-			return d.UDID, nil
+			target.UDID = d.UDID
+			return target, nil
 		}
 	}
 
@@ -205,13 +237,13 @@ func ensureIOSDevice(ctx context.Context, deviceType, runtime string) (string, e
 	defer cancel()
 	out, err := exec.CommandContext(cctx, "xcrun", "simctl", "create", desiredName, fullDeviceType, fullRuntime).CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("simctl create: %w (output: %s)", err, strings.TrimSpace(string(out)))
+		return iosTarget{}, fmt.Errorf("simctl create: %w (output: %s)", err, strings.TrimSpace(string(out)))
 	}
-	udid := strings.TrimSpace(string(out))
-	if udid == "" {
-		return "", errors.New("simctl create returned empty UDID")
+	target.UDID = strings.TrimSpace(string(out))
+	if target.UDID == "" {
+		return iosTarget{}, errors.New("simctl create returned empty UDID")
 	}
-	return udid, nil
+	return target, nil
 }
 
 // runSimctlJSON runs an `xcrun simctl ...` invocation expected to

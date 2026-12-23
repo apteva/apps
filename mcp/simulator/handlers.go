@@ -8,6 +8,7 @@ package main
 //
 // Routes (sidecar-relative; reached at /api/apps/simulator<route>):
 //   GET  /api/capabilities          → probeCapabilities
+//   GET  /api/devices               → device models each host can run
 //   GET  /api/sims                  → list sims for the project
 //   POST /api/sims/boot             → boot {platform,image,device_type}
 //   POST /api/sims/<id>/shutdown    → shutdown
@@ -28,12 +29,30 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	sdk "github.com/apteva/app-sdk"
 )
 
 func (a *App) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.configuredCapabilities(a.appCtx))
+}
+
+func (a *App) handleDevicesHTTP(w http.ResponseWriter, r *http.Request) {
+	projectID, err := resolveProjectFromRequest(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	args := map[string]any{}
+	for _, key := range []string{"platform", "host_id"} {
+		if v := r.URL.Query().Get(key); v != "" {
+			args[key] = v
+		}
+	}
+	catalogs, err := a.catalogs(a.appCtx.WithProject(projectID), args)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"platforms": catalogs})
 }
 
 func (a *App) handleSimsList(w http.ResponseWriter, r *http.Request) {
@@ -78,20 +97,8 @@ func (a *App) handleSimsBootHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err)
 		return
 	}
-	var sim *Sim
-	switch body.Platform {
-	case "android":
-		img := orConfig(requestCtx, body.Image, "android_image")
-		dt := orConfig(requestCtx, body.DeviceType, "android_device_type")
-		sim, err = a.bootOnHost(requestCtx, body.Platform, img, dt, hostID)
-	case "ios":
-		rt := orConfig(requestCtx, body.Image, "ios_runtime")
-		dt := orConfig(requestCtx, body.DeviceType, "ios_device_type")
-		sim, err = a.bootOnHost(requestCtx, body.Platform, rt, dt, hostID)
-	default:
-		writeErr(w, http.StatusBadRequest, errBadPlatform)
-		return
-	}
+	image, deviceType := bootDefaults(requestCtx, body.Platform, body.Image, body.DeviceType)
+	sim, err := a.bootOnHost(requestCtx, body.Platform, image, deviceType, hostID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
@@ -119,11 +126,17 @@ func (a *App) handleRunHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestCtx := a.appCtx.WithProject(proj)
-	hostArgs := map[string]any{}
-	if raw := strings.TrimSpace(r.FormValue("host_id")); raw != "" {
-		hostArgs["host_id"] = raw
+	args := map[string]any{}
+	for _, key := range []string{"host_id", "sim_id", "device_type", "image"} {
+		if raw := strings.TrimSpace(r.FormValue(key)); raw != "" {
+			args[key] = raw
+		}
 	}
-	hostID := resolvedHostID(requestCtx, hostArgs, framework)
+	target, hostID, err := a.resolveTarget(requestCtx, args, framework)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
 	if err := a.capabilityCheckForHost(requestCtx, framework, hostID, true, true); err != nil {
 		writeErr(w, http.StatusConflict, err)
 		return
@@ -152,7 +165,7 @@ func (a *App) handleRunHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sim, err := a.ensureBootedSimOnHost(requestCtx, framework, hostID)
+	sim, err := a.bootTarget(requestCtx, framework, hostID, target)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, fmt.Errorf("boot: %w", err))
 		return
@@ -202,7 +215,7 @@ func (a *App) handleRunHTTP(w http.ResponseWriter, r *http.Request) {
 		br, artifactID, err = a.buildForSim(r.Context(), requestCtx, sim, buildParams{
 			Framework: framework, SourceTGZB64: sourceB64,
 			Module: r.FormValue("android_module"), Scheme: r.FormValue("ios_scheme"),
-			BuildCmd: r.FormValue("build_cmd"), SimUDID: sim.NativeID(), SimRunID: run.ID,
+			BuildCmd: r.FormValue("build_cmd"), SimUDID: sim.NativeID(), SimRunID: run.ID, Family: sim.Family(),
 		})
 	} else {
 		br, err = a.runBuildFromSourceDir(r.Context(), requestCtx, buildRoot, buildParams{
@@ -212,6 +225,7 @@ func (a *App) handleRunHTTP(w http.ResponseWriter, r *http.Request) {
 			BuildCmd:  r.FormValue("build_cmd"),
 			SimUDID:   sim.NativeID(),
 			SimRunID:  run.ID,
+			Family:    sim.Family(),
 		})
 		if err == nil {
 			artifactID = filepath.Base(br.ArtifactPath)
@@ -245,6 +259,8 @@ func (a *App) handleRunHTTP(w http.ResponseWriter, r *http.Request) {
 		"sim_id":        sim.ID,
 		"sim_run_id":    run.ID,
 		"platform":      sim.Platform,
+		"family":        sim.Family(),
+		"device_type":   sim.DeviceType,
 		"bundle_id":     br.BundleID,
 		"artifact_path": br.ArtifactPath,
 		"artifact_id":   artifactID,
@@ -391,10 +407,6 @@ func resolveProjectFromRequest(r *http.Request) (string, error) {
 		return v, nil
 	}
 	return "", errNoProject
-}
-
-func orConfig(ctx *sdk.AppCtx, val, key string) string {
-	return valueOrConfigDefault(ctx, val, key)
 }
 
 func (a *App) refreshListedSimStatuses(sims []Sim) {

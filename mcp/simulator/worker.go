@@ -128,6 +128,7 @@ func runWorker(configPath string) error {
 	mux.HandleFunc("POST /v1/idle", w.auth(w.handleIdle))
 	mux.HandleFunc("/v1/health", w.auth(w.handleHealth))
 	mux.HandleFunc("/v1/capabilities", w.auth(w.handleCapabilities))
+	mux.HandleFunc("GET /v1/device-types", w.auth(w.handleDeviceTypes))
 	mux.HandleFunc("/v1/devices", w.auth(w.handleDevices))
 	mux.HandleFunc("/v1/devices/boot", w.auth(w.handleBoot))
 	mux.HandleFunc("/v1/devices/", w.auth(w.handleDevice))
@@ -203,6 +204,15 @@ func (w *workerServer) handleCapabilities(rw http.ResponseWriter, _ *http.Reques
 	writeJSON(rw, http.StatusOK, probeCapabilities(nil))
 }
 
+func (w *workerServer) handleDeviceTypes(rw http.ResponseWriter, r *http.Request) {
+	catalog, err := localCatalog(r.Context(), r.URL.Query().Get("platform"))
+	if err != nil {
+		writeErr(rw, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(rw, http.StatusOK, catalog)
+}
+
 func (w *workerServer) handleDevices(rw http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/v1/devices" || r.Method != http.MethodGet {
 		writeErr(rw, http.StatusMethodNotAllowed, errBadMethod)
@@ -241,11 +251,26 @@ func (w *workerServer) handleBoot(rw http.ResponseWriter, r *http.Request) {
 	}
 	w.app.bootMu.Lock()
 	defer w.app.bootMu.Unlock()
+	// Compare resolved device ids. A blank or short runtime in the request
+	// never equals the full identifier stored for a running device.
+	var target iosTarget
+	id := canonicalAVDName(strings.TrimSpace(req.DeviceType), strings.TrimSpace(req.Image))
+	if req.Platform == "ios" {
+		var err error
+		if target, err = ensureIOSDevice(r.Context(), req.DeviceType, req.Image); err != nil {
+			writeErr(rw, http.StatusInternalServerError, err)
+			return
+		}
+		id = target.UDID
+	}
 	w.mu.Lock()
 	live := 0
 	for _, device := range w.devices {
-		if device.Platform == req.Platform && device.Runtime == req.Image &&
-			device.DeviceType == req.DeviceType && device.Status == "booted" {
+		w.refreshDeviceLocked(device)
+		if device.ID == id {
+			if device.Status != "booted" {
+				continue
+			}
 			copy := *device
 			w.mu.Unlock()
 			w.app.idle.booted(copy.ID)
@@ -266,7 +291,7 @@ func (w *workerServer) handleBoot(rw http.ResponseWriter, r *http.Request) {
 		err    error
 	)
 	if req.Platform == "ios" {
-		device, err = w.bootIOS(r.Context(), req.Image, req.DeviceType)
+		device, err = w.bootIOS(r.Context(), target)
 	} else {
 		device, err = w.bootAndroid(r.Context(), req.Image, req.DeviceType, req.ExtraArgs)
 	}
@@ -278,24 +303,12 @@ func (w *workerServer) handleBoot(rw http.ResponseWriter, r *http.Request) {
 	writeJSON(rw, http.StatusOK, map[string]any{"device": device})
 }
 
-func (w *workerServer) bootIOS(parent context.Context, runtimeID, deviceType string) (*workerDevice, error) {
+func (w *workerServer) bootIOS(parent context.Context, target iosTarget) (*workerDevice, error) {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Minute)
 	defer cancel()
-	udid, err := ensureIOSDevice(ctx, deviceType, runtimeID)
-	if err != nil {
-		return nil, err
-	}
-	resolvedRuntime, _ := resolveIOSRuntime(ctx, runtimeID)
-	device := &workerDevice{ID: udid, Platform: "ios", Runtime: resolvedRuntime, DeviceType: deviceType, Status: "booting"}
+	udid := target.UDID
+	device := &workerDevice{ID: udid, Platform: "ios", Runtime: target.Runtime, DeviceType: target.DeviceType, Status: "booting"}
 	w.mu.Lock()
-	if existing := w.devices[udid]; existing != nil && existing.Status == "booted" {
-		copy := *existing
-		w.mu.Unlock()
-		if state, _ := simctlDeviceState(udid); state == "Booted" {
-			return &copy, nil
-		}
-		w.mu.Lock()
-	}
 	w.devices[udid] = device
 	_ = w.saveDevicesLocked()
 	w.mu.Unlock()
@@ -436,6 +449,10 @@ func (w *workerServer) handleBuild(rw http.ResponseWriter, r *http.Request) {
 	w.mu.Lock()
 	device := w.devices[req.DeviceID]
 	valid := device != nil && device.Status == "booted" && device.Platform == req.Framework
+	family := ""
+	if valid {
+		family = deviceFamily(device.Platform, device.DeviceType, device.Runtime)
+	}
 	w.mu.Unlock()
 	if !valid {
 		writeErr(rw, http.StatusConflict, errors.New("device is not booted for requested platform"))
@@ -482,7 +499,7 @@ func (w *workerServer) handleBuild(rw http.ResponseWriter, r *http.Request) {
 		activity, _ := androidLaunchableActivity(built.APKPath)
 		result = buildResult{ArtifactPath: built.APKPath, BundleID: built.BundleID, Activity: activity}
 	} else if req.Framework == "ios" {
-		built, buildErr := w.app.buildIOS(buildCtx, root, req.Scheme, req.BuildCmd, req.DeviceID, req.XcodeExtra, req.AllowedBuildEnv, logFile)
+		built, buildErr := w.app.buildIOS(buildCtx, root, req.Scheme, req.BuildCmd, req.DeviceID, family, req.XcodeExtra, req.AllowedBuildEnv, logFile)
 		if buildErr != nil {
 			writeErr(rw, http.StatusInternalServerError, buildErr)
 			return

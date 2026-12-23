@@ -31,12 +31,14 @@ export function DeviceFrame({
   streamUrl,
   inputUrl,
   platform,
+  family,
   inputAvailable = true,
   inputUnavailableReason = "Input is unavailable for this device.",
 }: {
   streamUrl: string;
   inputUrl?: string;
   platform?: string;
+  family?: string;
   inputAvailable?: boolean;
   inputUnavailableReason?: string;
 }) {
@@ -279,6 +281,7 @@ export function DeviceFrame({
       setInputNotice(inputUnavailableReason);
       return;
     }
+    if (family === "tv") return; // no touch screen; use the remote buttons
     const { x, y } = normXY(e);
     dragStart.current = { x, y, t: Date.now() };
   };
@@ -299,7 +302,9 @@ export function DeviceFrame({
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     e.preventDefault();
-    if (e.key === "Enter") void sendInput({ kind: "key", key: "ENTER" });
+    const remoteKey = family === "tv" ? TV_KEYS[e.key] : undefined;
+    if (remoteKey) void sendInput({ kind: "key", key: remoteKey });
+    else if (e.key === "Enter") void sendInput({ kind: "key", key: "ENTER" });
     else if (e.key === "Backspace") void sendInput({ kind: "key", key: "DEL" });
     else if (e.key.length === 1) void sendInput({ kind: "text", text: e.key });
   };
@@ -308,7 +313,7 @@ export function DeviceFrame({
     <div className="flex flex-col items-center gap-2">
       <div
         className="relative rounded-lg overflow-hidden border border-border bg-black"
-        style={{ maxWidth: 360 }}
+        style={{ maxWidth: family === "tv" || family === "vision" ? 720 : family === "ipad" ? 480 : 360 }}
       >
         <canvas
           ref={canvasRef}
@@ -339,13 +344,34 @@ export function DeviceFrame({
       {inputNotice && (
         <div className="max-w-[360px] text-center text-[11px] text-accent">{inputNotice}</div>
       )}
-      <div className="flex gap-2">
-        <DeviceKeyButton label="Back" onClick={() => void sendInput({ kind: "key", key: "BACK" })} disabled={platform === "ios" || !inputAvailable} />
-        <DeviceKeyButton label="Home" onClick={() => void sendInput({ kind: "key", key: "HOME" })} disabled={!inputAvailable} />
-        <DeviceKeyButton label="Recents" onClick={() => void sendInput({ kind: "key", key: "APP_SWITCH" })} disabled={platform === "ios" || !inputAvailable} />
+      <div className="flex flex-wrap gap-2">
+        {deviceButtons(platform, family).map(([label, key]) => (
+          <DeviceKeyButton key={key} label={label} onClick={() => void sendInput({ kind: "key", key })} disabled={!inputAvailable} />
+        ))}
       </div>
     </div>
   );
+}
+
+const TV_KEYS: Record<string, string> = {
+  ArrowUp: "UP",
+  ArrowDown: "DOWN",
+  ArrowLeft: "LEFT",
+  ArrowRight: "RIGHT",
+  Enter: "SELECT",
+  Escape: "MENU",
+};
+
+function deviceButtons(platform?: string, family?: string): [string, string][] {
+  if (platform !== "ios") return [["Back", "BACK"], ["Home", "HOME"], ["Recents", "APP_SWITCH"]];
+  switch (family) {
+    case "watch":
+      return [["Digital Crown", "HOME"], ["Side button", "SIDE_BUTTON"]];
+    case "tv":
+      return [["Up", "UP"], ["Down", "DOWN"], ["Left", "LEFT"], ["Right", "RIGHT"], ["Select", "SELECT"], ["Menu", "MENU"], ["Home", "HOME"]];
+    default:
+      return [["Home", "HOME"]];
+  }
 }
 
 function normalizeVideoCodec(codec: string): string {

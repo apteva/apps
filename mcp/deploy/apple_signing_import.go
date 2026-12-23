@@ -273,6 +273,7 @@ func (a *App) reuseAppleDistributionIdentity(d *Deployment, issuer, bundle strin
 			continue
 		}
 		payload.ProvisioningProfileBase64 = ""
+		payload.EmbeddedProfiles = nil
 		nextState, _ := json.Marshal(iosSigningIdentityState{IssuerID: issuer, CertificateID: state.CertificateID, KeyFingerprint: state.KeyFingerprint})
 		return a.createMobileSigningIdentity(globalCtx.AppDB(), mobileSigningIdentityInput{ProjectID: d.ProjectID, Platform: d.TargetKind, AuthorityScope: issuer, ApplicationIdentifier: bundle, Format: candidate.Format, Source: candidate.Source, CertificatePEM: candidate.CertificatePEM, CertificateSHA1: candidate.CertificateSHA1, CertificateSHA256: candidate.CertificateSHA256, ExpiresAt: candidate.ExpiresAt, ExternalStateJSON: string(nextState)}, *payload)
 	}

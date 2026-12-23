@@ -148,6 +148,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Pattern: "/stream/", Handler: a.handleStream, NoAuth: true},
 		// Standalone-panel read/action endpoints. See handlers.go.
 		{Method: "GET", Pattern: "/api/capabilities", Handler: a.handleCapabilities},
+		{Method: "GET", Pattern: "/api/devices", Handler: a.handleDevicesHTTP},
 		{Method: "POST", Pattern: "/api/run", Handler: a.handleRunHTTP},
 		{Method: "GET", Pattern: "/api/sims", Handler: a.handleSimsList},
 		{Method: "POST", Pattern: "/api/sims/boot", Handler: a.handleSimsBootHTTP},

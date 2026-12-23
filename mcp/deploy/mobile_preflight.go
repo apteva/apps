@@ -44,7 +44,7 @@ func validateMobileSource(root string, d *Deployment, cloudCfg cloudBuildConfig)
 			return err
 		}
 		if setup == nil {
-			if len(requirements.Features) == 0 {
+			if len(requirements.Features) == 0 && !requirements.multiTarget() {
 				return nil
 			}
 			return fmt.Errorf("%s signing requirements are not reconciled; run mobile signing setup before submitting the build", platform)

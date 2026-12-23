@@ -21,6 +21,7 @@ import (
 const (
 	mobileSigningVaultKeyFilename = ".mobile-signing-vault-key"
 	mobileSigningVaultPrefix      = "MSV1"
+	embeddedProfilesField         = "embedded_provisioning_profiles_json"
 	mobileSigningVaultKeyFileEnv  = "APTEVA_MOBILE_SIGNING_VAULT_KEY_FILE"
 )
 
@@ -53,6 +54,9 @@ type mobileSigningSecretPayload struct {
 	PrivateKeyPEM             string `json:"private_key_pem,omitempty"`
 	CertificatePEM            string `json:"certificate_pem,omitempty"`
 	ProvisioningProfileBase64 string `json:"provisioning_profile_base64,omitempty"`
+	// EmbeddedProfiles holds the profiles of extensions, Watch apps and App Clips
+	// by bundle ID. The main app keeps ProvisioningProfileBase64.
+	EmbeddedProfiles map[string]string `json:"embedded_profiles,omitempty"`
 }
 
 type mobileSigningIdentityInput struct {
@@ -396,12 +400,16 @@ func (a *App) iosSigningCredentials(d *Deployment) (map[string]string, error) {
 	if payload.PrivateKeyPEM == "" || payload.CertificatePEM == "" || payload.ProvisioningProfileBase64 == "" {
 		return nil, errors.New("iOS signing identity is missing certificate or provisioning profile material")
 	}
-	return map[string]string{
+	fields := map[string]string{
 		"certificate_private_key":     payload.PrivateKeyPEM,
 		"certificate_pem":             payload.CertificatePEM,
 		"provisioning_profile_base64": payload.ProvisioningProfileBase64,
 		"certificate_sha256":          identity.CertificateSHA256,
-	}, nil
+	}
+	if len(payload.EmbeddedProfiles) > 0 {
+		fields[embeddedProfilesField] = mustJSON(payload.EmbeddedProfiles)
+	}
+	return fields, nil
 }
 
 func stageSigningRevision(db *sql.DB, candidate *MobileSigningIdentity) (*MobileSigningIdentity, error) {

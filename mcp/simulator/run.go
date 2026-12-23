@@ -28,6 +28,7 @@ type buildParams struct {
 	BuildCmd     string // shell override; wins over module/scheme
 	SimUDID      string // ios needs a booted sim's udid as the build destination
 	SimRunID     int64  // for log-file naming
+	Family       string // device family; selects the Apple SDK
 }
 
 // buildResult is the platform-agnostic result the orchestration layer
@@ -83,7 +84,7 @@ func (a *App) runBuildFromSourceDir(callCtx context.Context, ctx *sdk.AppCtx, sr
 		if p.SimUDID == "" {
 			return nil, fmt.Errorf("ios build requires a booted sim udid as destination")
 		}
-		res, err := a.buildIOS(buildCtx, srcDir, p.Scheme, p.BuildCmd, p.SimUDID, splitArgs(ctx.Config().Get("xcodebuild_extra_args")), allowedEnv, logW)
+		res, err := a.buildIOS(buildCtx, srcDir, p.Scheme, p.BuildCmd, p.SimUDID, p.Family, splitArgs(ctx.Config().Get("xcodebuild_extra_args")), allowedEnv, logW)
 		if err != nil {
 			return nil, err
 		}
@@ -113,36 +114,6 @@ func (a *App) installAndLaunch(sim *Sim, br *buildResult) error {
 		return launchIOS(sim.ID, br.BundleID)
 	}
 	return fmt.Errorf("unknown platform %q", sim.Platform)
-}
-
-// ensureBootedSim returns a booted sim for the framework, booting one
-// if none is live. Reuses the most-recent booted sim for the platform
-// in this project — sims_run is "give me my app running", not "give me
-// a fresh device every time".
-func (a *App) ensureBootedSim(ctx *sdk.AppCtx, framework string) (*Sim, error) {
-	proj := ctx.CurrentProject()
-	sims, err := dbListSims(ctx.AppDB(), proj)
-	if err != nil {
-		return nil, err
-	}
-	for _, s := range sims {
-		if s.Platform == framework && s.Status == "booted" {
-			// Confirm it's actually alive — DB can be stale after a
-			// host-side shutdown the sidecar didn't observe.
-			if a.sup.probeAlive(s) {
-				row := s
-				return &row, nil
-			}
-		}
-	}
-	// Nothing live — boot a fresh one with config defaults.
-	switch framework {
-	case "android":
-		return a.bootAndroid(ctx, configOrDefault(ctx, "android_image"), configOrDefault(ctx, "android_device_type"))
-	case "ios":
-		return a.bootIOS(ctx, configOrDefault(ctx, "ios_runtime"), configOrDefault(ctx, "ios_device_type"))
-	}
-	return nil, fmt.Errorf("unknown framework %q", framework)
 }
 
 // streamURL builds the absolute WebSocket URL for a sim's live stream.

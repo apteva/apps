@@ -154,17 +154,15 @@ func (a *App) ensureBootedSimOnHost(ctx *sdk.AppCtx, framework string, hostID in
 	}
 	for i := range sims {
 		sim := &sims[i]
-		if sim.Platform != framework || sim.InstanceID != hostID || sim.Status != "booted" {
+		if sim.Platform != framework || sim.InstanceID != hostID || sim.Status != "booted" || !reusableForDefault(ctx, sim) {
 			continue
 		}
 		if refreshed := a.refreshSimStatus(sim); refreshed != nil && refreshed.Status == "booted" {
 			return refreshed, nil
 		}
 	}
-	if framework == "android" {
-		return a.bootOnHost(ctx, framework, configOrDefault(ctx, "android_image"), configOrDefault(ctx, "android_device_type"), hostID)
-	}
-	return a.bootOnHost(ctx, framework, configOrDefault(ctx, "ios_runtime"), configOrDefault(ctx, "ios_device_type"), hostID)
+	image, deviceType := bootDefaults(ctx, framework, "", "")
+	return a.bootOnHost(ctx, framework, image, deviceType, hostID)
 }
 
 func (a *App) shutdownSim(ctx *sdk.AppCtx, sim *Sim) error {

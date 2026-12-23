@@ -27,7 +27,7 @@ func (a *App) toolSimsInput() sdk.Tool {
 			"x2":     map[string]any{"type": "number", "description": "swipe end X (0..1)."},
 			"y2":     map[string]any{"type": "number", "description": "swipe end Y (0..1)."},
 			"ms":     map[string]any{"type": "number", "description": "swipe duration in ms."},
-			"key":    map[string]any{"type": "string", "description": "logical key: BACK|HOME|APP_SWITCH|ENTER|DEL (android); HOME|ENTER|DEL (ios)."},
+			"key":    map[string]any{"type": "string", "description": "logical key: BACK|HOME|APP_SWITCH|ENTER|DEL (android); HOME|ENTER|DEL|LOCK|SIRI|SIDE_BUTTON (ios); UP|DOWN|LEFT|RIGHT|SELECT|MENU for a TV remote. Hardware buttons depend on the device."},
 			"text":   map[string]any{"type": "string", "description": "literal text to type."},
 		}, []string{"sim_id", "kind"}),
 		Handler: func(ctx *sdk.AppCtx, args map[string]any) (any, error) {
