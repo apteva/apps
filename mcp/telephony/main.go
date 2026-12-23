@@ -700,6 +700,9 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		return errors.New("telephony requires a db block")
 	}
 	globalCtx = ctx
+	if err := ensureQueryIndexes(ctx.AppDB()); err != nil {
+		return err
+	}
 
 	initRTCOpusBundle(ctx.DataDir())
 	opusSource, opusVersion, opusErr := rtcNativeAvailability()
@@ -4120,12 +4123,26 @@ func (a *App) handleListCalls(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"calls": a.callsPanelForRequest(r, detail, phoneUserFrom(r) == nil)})
 		return
 	}
-	model, checked, err := a.phoneCallRead(r, project, callReadLimit(r), false)
+	if limit := callReadLimit(r); phoneUserFrom(r) != nil || limit == callReadLive {
+		model, checked, err := a.phoneCallRead(r, project, limit, false)
+		if err != nil {
+			http.Error(w, "call state unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{"calls": a.callsPanelForRequest(checked, model.rows, false), "next_cursor": ""})
+		return
+	}
+	filter, err := parseCallListFilter(r.URL.Query())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	rows, next, err := a.operatorCallList(r, project, filter)
 	if err != nil {
 		http.Error(w, "call state unavailable", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{"calls": a.callsPanelForRequest(checked, model.rows, false)})
+	writeJSON(w, map[string]any{"calls": a.callsPanelForRequest(r, rows, false), "next_cursor": next})
 }
 
 func (a *App) handleCallAction(w http.ResponseWriter, r *http.Request) {
@@ -4578,6 +4595,9 @@ func (a *App) callsPanelForRequest(r *http.Request, rows []callRow, diagnostics 
 	out := callsPanelPublic(rows, diagnostics)
 	if len(rows) > 0 {
 		a.attachForwarded(rows[0].ProjectID, rows, out)
+		if phoneUserFrom(r) == nil {
+			a.attachHandledBy(rows[0].ProjectID, rows, out)
+		}
 	}
 	for i := range rows {
 		supported, reason := a.listenerCapability(&rows[i])

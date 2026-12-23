@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -133,8 +134,8 @@ func (a *App) phoneReadDestination(p *phonePrincipal, project, dest string) bool
 	return a.destinationAllowsIdentity(project, dest, p.Identity)
 }
 
-// Queries are closed before the next query: the SDK intentionally uses a
-// single SQLite connection. All metadata is bounded to the candidate page.
+// Queries are closed before the next query, so that one screen never holds two
+// of the few read connections. All metadata is bounded to the candidate page.
 func (a *App) loadPhoneReadPermissions(project string, calls []callRow, p *phonePrincipal) (*phoneReadPermissions, error) {
 	m := &phoneReadPermissions{covered: map[string]bool{}, owners: map[string]phoneReadOwner{}, offers: map[string][]ringOffer{}, runs: map[string]bool{}, destinations: map[string]bool{}}
 	ids, args := callReadIDs(project, calls)
@@ -148,7 +149,7 @@ func (a *App) loadPhoneReadPermissions(project string, calls []callRow, p *phone
 		destinations[r.RoutingDestinationID] = true
 	}
 	read := func(query string, args []any, scan func(*sql.Rows) error) error {
-		rows, err := a.db().db.Query(query, args...)
+		rows, err := a.readDB().db.Query(query, args...)
 		if err != nil {
 			return err
 		}
@@ -255,7 +256,7 @@ type callReadCache struct {
 const callReadCacheLimit = 128
 
 // Scope keys include every grant and namespaced identity, not just subject ID.
-// Authentication still runs on every HTTP request and stream wake. The cache
+// Authentication still runs on every HTTP request, and before a stream sends. The cache
 // is strictly read-only and is never consulted by Answer, attach or controls.
 func callReadScope(r *http.Request, project string, limit int, hint bool) string {
 	p := phoneUserFrom(r)
@@ -294,7 +295,7 @@ func readRequest(r *http.Request, m *phoneReadPermissions) *http.Request {
 }
 func (a *App) phoneCallRead(r *http.Request, project string, limit int, hint bool) (callReadModel, *http.Request, error) {
 	var revision int64
-	db := a.db().db
+	db := a.readDB().db
 	if err := db.QueryRow(`SELECT COALESCE((SELECT revision FROM telephony_read_versions WHERE project_id=?),0)`, project).Scan(&revision); err != nil {
 		return callReadModel{}, r, err
 	}
@@ -347,10 +348,10 @@ func (a *App) phoneCallRead(r *http.Request, project string, limit int, hint boo
 	} else {
 		model, err = a.loadPhoneCallRead(r, project, limit, hint)
 	}
-	cache.mu.Lock()
 	if err == nil {
 		model.fingerprint, err = a.callReadFingerprint(readRequest(r, model.permissions), model)
 	}
+	cache.mu.Lock()
 	entry.model = model
 	entry.err = err
 	close(entry.ready)
@@ -360,6 +361,35 @@ func (a *App) phoneCallRead(r *http.Request, project string, limit int, hint boo
 	}
 	cache.mu.Unlock()
 	return model, readRequest(r, model.permissions), err
+}
+
+// callReadPage is how many candidate calls are read at a time; a supervisor's
+// page is first looked for among the callReadWalk newest calls.
+const callReadPage, callReadWalk = 200, 2000
+
+// recentPhoneCallWalk reads the newest calls in order and keeps the user's
+// candidates. A full page of them is the same page the whole candidate set
+// would give, because nothing newer was skipped. whole reports that the walk
+// reached the project's first call, so that a short page is complete too.
+func recentPhoneCallWalk(db *sql.DB, p *phonePrincipal, project, columns, beforeAt, beforeID string) (query string, args []any, whole bool, err error) {
+	where := `walked.project_id=?`
+	args = []any{project}
+	if beforeID != "" {
+		where += ` AND (walked.placed_at,walked.id)<(?,?)`
+		args = append(args, beforeAt, beforeID)
+	}
+	var oldestAt, oldestID string
+	err = db.QueryRow(`SELECT placed_at,id FROM calls walked INDEXED BY idx_calls_read_order WHERE `+where+` ORDER BY placed_at DESC,id DESC LIMIT 1 OFFSET ?`, append(args[:len(args):len(args)], callReadWalk)...).Scan(&oldestAt, &oldestID)
+	whole = err == sql.ErrNoRows
+	if err != nil && !whole {
+		return "", nil, false, err
+	}
+	if !whole {
+		where += ` AND (walked.placed_at,walked.id)>(?,?)`
+		args = append(args, oldestAt, oldestID)
+	}
+	test, testArgs := phoneCallCandidateTest(p, project)
+	return `SELECT ` + columns + ` FROM calls walked INDEXED BY idx_calls_read_order WHERE ` + where + ` AND ingress_path<>'ring_group' AND ` + test + ` ORDER BY placed_at DESC,id DESC LIMIT ` + strconv.Itoa(callReadPage), append(args, testArgs...), whole, nil
 }
 func (a *App) loadPhoneCallRead(r *http.Request, project string, limit int, hint bool) (callReadModel, error) {
 	model := callReadModel{project: project, hint: hint, rows: []callRow{}, permissions: &phoneReadPermissions{covered: map[string]bool{}, owners: map[string]phoneReadOwner{}, offers: map[string][]ringOffer{}, runs: map[string]bool{}, destinations: map[string]bool{}}}
@@ -378,6 +408,7 @@ func (a *App) loadPhoneCallRead(r *http.Request, project string, limit int, hint
 	if live {
 		from = liveCalls
 	}
+	db := a.readDB().db
 	var beforeAt, beforeID string
 	for live || len(model.rows) < limit {
 		where := `project_id=? AND ingress_path<>'ring_group'`
@@ -394,23 +425,39 @@ func (a *App) loadPhoneCallRead(r *http.Request, project string, limit int, hint
 			where += ` AND (placed_at,id)<(?,?)`
 			args = append(args, beforeAt, beforeID)
 		}
-		rows, err := a.db().db.Query(`SELECT `+columns+` FROM `+from+` WHERE `+where+` ORDER BY placed_at DESC,id DESC LIMIT 200`, args...)
-		if err != nil {
-			return model, err
-		}
-		batch := []callRow{}
-		for rows.Next() {
-			row, e := scanCallList(rows, hint)
-			if e != nil {
-				rows.Close()
-				return model, e
+		load := func(query string, args []any) ([]callRow, error) {
+			rows, err := db.Query(query, args...)
+			if err != nil {
+				return nil, err
 			}
-			batch = append(batch, row)
+			defer rows.Close()
+			batch := []callRow{}
+			for rows.Next() {
+				row, err := scanCallList(rows, hint)
+				if err != nil {
+					return nil, err
+				}
+				batch = append(batch, row)
+			}
+			return batch, rows.Err()
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return model, err
+		var batch []callRow
+		complete := false
+		if p != nil && p.Supervisor && !live {
+			query, walkArgs, whole, err := recentPhoneCallWalk(db, p, project, columns, beforeAt, beforeID)
+			if err != nil {
+				return model, err
+			}
+			if batch, err = load(query, walkArgs); err != nil {
+				return model, err
+			}
+			complete = whole || len(batch) == callReadPage
+		}
+		if !complete {
+			var err error
+			if batch, err = load(`SELECT `+columns+` FROM `+from+` WHERE `+where+` ORDER BY placed_at DESC,id DESC LIMIT 200`, args); err != nil {
+				return model, err
+			}
 		}
 		if len(batch) > 0 {
 			beforeAt, beforeID = batch[len(batch)-1].PlacedAt, batch[len(batch)-1].ID
@@ -457,7 +504,7 @@ func (a *App) loadPhoneCallRead(r *http.Request, project string, limit int, hint
 			}
 		}
 		model.rows = append(model.rows, a.filterPhoneCalls(readRequest(r, metadata), batch)...)
-		if len(batch) < 200 {
+		if len(batch) < callReadPage {
 			break
 		}
 	}
@@ -479,7 +526,7 @@ func (a *App) decoratePhoneCallRead(project string, model *callReadModel) error 
 		// Project settings are fetched once, rather than twice for every call row.
 		var music string
 		var file int64
-		err := a.db().db.QueryRow(`SELECT hold_music_url,hold_music_storage_file_id FROM call_control_settings WHERE project_id=?`, project).Scan(&music, &file)
+		err := a.readDB().db.QueryRow(`SELECT hold_music_url,hold_music_storage_file_id FROM call_control_settings WHERE project_id=?`, project).Scan(&music, &file)
 		if err != nil && err != sql.ErrNoRows {
 			return err
 		}
@@ -487,7 +534,7 @@ func (a *App) decoratePhoneCallRead(project string, model *callReadModel) error 
 			model.rows[i].HoldMusicURL = music
 			model.rows[i].HoldMusicStorageFileID = file
 		}
-		if err = a.db().attachRecordingSummaries(project, model.rows); err != nil {
+		if err = a.readDB().attachRecordingSummaries(project, model.rows); err != nil {
 			return err
 		}
 	}
@@ -505,7 +552,7 @@ func (a *App) upgradePhoneCallRead(r *http.Request, project string, base callRea
 		}
 	}
 	if len(ids) > 0 {
-		rows, err := a.db().db.Query(callReadRows+phonePlaceholders(len(ids))+`) ORDER BY placed_at DESC,id DESC`, args...)
+		rows, err := a.readDB().db.Query(callReadRows+phonePlaceholders(len(ids))+`) ORDER BY placed_at DESC,id DESC`, args...)
 		if err != nil {
 			return model, err
 		}

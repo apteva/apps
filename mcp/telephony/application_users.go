@@ -1034,72 +1034,93 @@ func phonePlaceholders(count int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", count), ",")
 }
 
+// phoneCallSource is one way a call can be a candidate for a user: a query for
+// call IDs.
+type phoneCallSource struct {
+	query string
+	args  []any
+	// history names the ID column of a source that grows with the project's
+	// past calls. The others only ever hold calls that are going on now.
+	history string
+}
+
 // Select only calls with an indexed path to this principal. The permission
 // checks below remain authoritative: a historical offer or a destination
 // grant alone does not make a call visible or answerable.
-func phoneCallCandidates(p *phonePrincipal, project string) (string, []any) {
-	sources := []string{`SELECT call_id FROM telephony_call_owners WHERE project_id=? AND principal=?`}
-	args := []any{project, p.Identity.key()}
+func phoneCallSources(p *phonePrincipal, project string) []phoneCallSource {
+	sources := []phoneCallSource{{`SELECT call_id FROM telephony_call_owners WHERE project_id=? AND principal=?`, []any{project, p.Identity.key()}, "call_id"}}
+	add := func(history, query string, values []string, rest ...any) {
+		args := []any{project}
+		for _, value := range values {
+			args = append(args, value)
+		}
+		sources = append(sources, phoneCallSource{query, append(args, rest...), history})
+	}
 	destinations := phoneGrantKeys(p.Destinations)
 	if len(destinations) > 0 {
 		placeholders := phonePlaceholders(len(destinations))
-		sources = append(sources, `SELECT o.call_id FROM call_offers o JOIN call_ring_runs r ON r.id=o.run_id
+		add("", `SELECT o.call_id FROM call_offers o JOIN call_ring_runs r ON r.id=o.run_id
 			WHERE o.project_id=? AND o.destination_id IN (`+placeholders+`)
 			AND o.kind='browser' AND o.status='offered' AND o.expires_at>?
-			AND r.status='ringing'`)
-		args = append(args, project)
-		for _, destination := range destinations {
-			args = append(args, destination)
-		}
-		args = append(args, ringTime(time.Now()))
+			AND r.status='ringing'`, destinations, ringTime(time.Now()))
 		// A ringing transfer offers a connected call to its destinations.
-		sources = append(sources, `SELECT t.call_id FROM call_transfers t WHERE t.status='ringing' AND t.project_id=?
-			AND EXISTS (SELECT 1 FROM json_each(t.destinations_json) d WHERE d.value IN (`+placeholders+`))`)
-		args = append(args, project)
-		for _, destination := range destinations {
-			args = append(args, destination)
-		}
+		add("", `SELECT t.call_id FROM call_transfers t WHERE t.status='ringing' AND t.project_id=?
+			AND EXISTS (SELECT 1 FROM json_each(t.destinations_json) d WHERE d.value IN (`+placeholders+`))`, destinations)
 		// A direct browser destination can be answerable without a ring run.
 		// Pending calls are the only such calls not covered by ownership.
-		sources = append(sources, `SELECT id FROM calls WHERE project_id=? AND direction='inbound'
-			AND status='pending' AND peer_kind='human' AND routing_destination_id IN (`+placeholders+`)`)
-		args = append(args, project)
-		for _, destination := range destinations {
-			args = append(args, destination)
-		}
+		add("", `SELECT id FROM calls WHERE project_id=? AND direction='inbound'
+			AND status='pending' AND peer_kind='human' AND routing_destination_id IN (`+placeholders+`)`, destinations)
 		if p.Supervisor {
-			sources = append(sources, `SELECT id FROM calls WHERE project_id=? AND direction='inbound'
-				AND routing_destination_id IN (`+placeholders+`)`)
-			args = append(args, project)
-			for _, destination := range destinations {
-				args = append(args, destination)
-			}
-			sources = append(sources, `SELECT call_id FROM telephony_call_owners
-				WHERE project_id=? AND destination_id IN (`+placeholders+`)`)
-			args = append(args, project)
-			for _, destination := range destinations {
-				args = append(args, destination)
-			}
+			add("id", `SELECT id FROM calls WHERE project_id=? AND direction='inbound'
+				AND routing_destination_id IN (`+placeholders+`)`, destinations)
+			add("call_id", `SELECT call_id FROM telephony_call_owners
+				WHERE project_id=? AND destination_id IN (`+placeholders+`)`, destinations)
 		}
 	}
 	if p.Supervisor {
-		numbers := phoneGrantKeys(p.Numbers)
-		if len(numbers) > 0 {
-			sources = append(sources, `SELECT id FROM calls WHERE project_id=? AND direction='outbound'
-				AND from_number IN (`+phonePlaceholders(len(numbers))+`)`)
-			args = append(args, project)
-			for _, number := range numbers {
-				args = append(args, number)
-			}
+		if numbers := phoneGrantKeys(p.Numbers); len(numbers) > 0 {
+			add("id", `SELECT id FROM calls WHERE project_id=? AND direction='outbound'
+				AND from_number IN (`+phonePlaceholders(len(numbers))+`)`, numbers)
 		}
 	}
 	if len(p.supervision) > 0 && p.ListenScope {
 		// Only active calls are candidates. filterPhoneCalls verifies owner,
 		// organization and the exact grant before returning any row.
-		sources = append(sources, `SELECT id FROM calls WHERE project_id=? AND status IN ('answered','in-progress')`)
-		args = append(args, project)
+		add("", `SELECT id FROM calls WHERE project_id=? AND status IN ('answered','in-progress')`, nil)
 	}
-	return strings.Join(sources, " UNION "), args
+	return sources
+}
+
+func phoneCallCandidates(p *phonePrincipal, project string) (string, []any) {
+	var queries []string
+	var args []any
+	for _, source := range phoneCallSources(p, project) {
+		queries = append(queries, source.query)
+		args = append(args, source.args...)
+	}
+	return strings.Join(queries, " UNION "), args
+}
+
+// phoneCallCandidateTest is the same choice as phoneCallCandidates, asked about
+// one call at a time: walked.id. Collecting a supervisor's candidates reads
+// every past call they may see, while a page needs only the newest of them.
+func phoneCallCandidateTest(p *phonePrincipal, project string) (string, []any) {
+	var current, tests []string
+	var currentArgs, args []any
+	for _, source := range phoneCallSources(p, project) {
+		if source.history != "" {
+			tests = append(tests, `EXISTS(`+source.query+` AND `+source.history+`=walked.id)`)
+			args = append(args, source.args...)
+		} else {
+			current = append(current, source.query)
+			currentArgs = append(currentArgs, source.args...)
+		}
+	}
+	if len(current) > 0 {
+		tests = append(tests, `walked.id IN (`+strings.Join(current, " UNION ")+`)`)
+		args = append(args, currentArgs...)
+	}
+	return `(` + strings.Join(tests, " OR ") + `)`, args
 }
 
 // Apply visibility before the result limit. Paging here traverses only calls
