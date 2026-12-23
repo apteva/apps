@@ -907,8 +907,16 @@ func mutate(tx transaction, c Collection, op string, r Request) (any, error) {
 					merged[f.Name] = old[f.Name]
 				}
 				for k, v := range row {
-					if c.isPK(k) && !equalJSON(v, old[k]) {
-						return nil, Invalid("primary key cannot change")
+					if c.isPK(k) {
+						f, _ := c.field(k)
+						// The stored key is normalized; an equal key may be spelled differently.
+						key, e := normalize(f, v)
+						if e != nil {
+							return nil, e
+						}
+						if !equalJSON(key, old[k]) {
+							return nil, Invalid("primary key cannot change")
+						}
 					}
 					merged[k] = v
 				}
