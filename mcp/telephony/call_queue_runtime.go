@@ -80,7 +80,7 @@ func queuePosition(q interface {
 	_ = q.QueryRow(`SELECT
 		COALESCE(SUM(CASE WHEN priority>? OR (priority=? AND (entered_at<? OR (entered_at=? AND id<=?))) THEN 1 ELSE 0 END),0),
 		COUNT(*)
-		FROM call_queue_entries WHERE project_id=? AND queue_id=? AND status IN ('waiting','offering')`,
+		FROM call_queue_entries INDEXED BY idx_call_queue_entries_active WHERE project_id=? AND queue_id=? AND status IN ('waiting','offering')`,
 		e.Priority, e.Priority, e.EnteredAt, e.EnteredAt, e.ID, e.ProjectID, e.QueueID).Scan(&position, &waiting)
 	return max(position, 1), waiting
 }
@@ -397,7 +397,7 @@ func (a *App) queueRingGroupBusy(d decisionRecord) (bool, error) {
 	}
 	var offering int
 	// The waiting-or-offering term lets the index of active entries apply.
-	err = a.db().db.QueryRow(`SELECT COUNT(*) FROM call_queue_entries e WHERE e.project_id=? AND e.queue_id=? AND e.status IN ('waiting','offering') AND e.status='offering' AND e.call_id<>?
+	err = a.db().db.QueryRow(`SELECT COUNT(*) FROM call_queue_entries e INDEXED BY idx_call_queue_entries_active WHERE e.project_id=? AND e.queue_id=? AND e.status IN ('waiting','offering') AND e.status='offering' AND e.call_id<>?
 		AND NOT EXISTS(SELECT 1 FROM call_ring_runs r WHERE r.call_id=e.call_id AND r.status='ringing' AND substr(r.ring_group_id,1,?)=?
 			AND NOT EXISTS(SELECT 1 FROM ring_groups g WHERE g.id=r.ring_group_id))`,
 		d.ProjectID, d.QueueID, d.CallID, len(queueForwardGroup), queueForwardGroup).Scan(&offering)
@@ -715,7 +715,7 @@ func (a *App) runQueueSweep(workerCtx context.Context, ctx *sdk.AppCtx) error {
 	if err := a.runQueueAudioTick(ctx, project, time.Now()); err != nil {
 		ctx.Logger().Warn("queue audio tick", "err", err)
 	}
-	rows, err := ctx.AppDB().QueryContext(workerCtx, `SELECT `+prefixedQueueEntryColumns("e")+` FROM call_queue_entries e JOIN calls c ON c.id=e.call_id
+	rows, err := ctx.AppDB().QueryContext(workerCtx, `SELECT `+prefixedQueueEntryColumns("e")+` FROM call_queue_entries e INDEXED BY idx_call_queue_entries_active JOIN calls c ON c.id=e.call_id
 		WHERE e.project_id=? AND e.status IN ('waiting','offering') AND c.status IN ('completed','failed','busy','no-answer','canceled') LIMIT 100`, project)
 	if err != nil {
 		return err
