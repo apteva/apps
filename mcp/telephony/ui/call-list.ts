@@ -11,6 +11,7 @@ export interface ListedCall {
   toNumber: string;
   placedAt: string;
   answeredAt: string;
+  mediaConnectedAt?: string;
   handledBy?: CallHandler;
   forwardedTo?: { name?: string; destination_id?: string };
 }
@@ -45,13 +46,12 @@ export function handlerKind(call: Pick<ListedCall, "handledBy" | "forwardedTo">)
   return kind === "ai" ? "AI" : kind === "outside_number" ? "Outside number" : "";
 }
 
-/** The outcome when the call itself settles it. An outbound call nobody took
- * may count as missed or failed; that is the server's decision. */
-function outcomeOf(call: ListedCall): CallOutcome | undefined {
+/** As the server decides it (docs/call-list.md). A line is also answered to play
+ * a queue or a menu, so an inbound call needs a connected audio path as well. */
+function outcomeOf(call: ListedCall): CallOutcome {
   if (!isEnded(call.status)) return "live";
-  if (call.status === "failed") return "failed";
-  if (call.answeredAt) return "answered";
-  return call.direction === "inbound" ? "missed" : undefined;
+  if (call.answeredAt && (call.direction !== "inbound" || call.mediaConnectedAt)) return "answered";
+  return call.status === "failed" ? "failed" : "missed";
 }
 
 /** Decides whether a call the live watcher reports joins the list on screen.
@@ -61,7 +61,11 @@ export function matchesFilters(call: ListedCall, filters: CallFilters): boolean 
   if (filters.outcome && outcomeOf(call) !== filters.outcome) return false;
   const q = filters.q.trim().toLowerCase();
   if (!q) return true;
-  const digits = q.replace(/[\s().+-]/g, "");
-  if (/^\d+$/.test(digits) && [call.fromNumber, call.toNumber].some(number => number.replace(/\D/g, "").includes(digits))) return true;
-  return [call.id, handlerName(call), call.fromNumber, call.toNumber].some(text => text.toLowerCase().includes(q));
+  // Numbers are stored as +33612345678 and also typed as 06 12 or 0033 6 12.
+  let digits = q.replace(/[\s().\-/]/g, "");
+  if (/^\+?\d+$/.test(digits)) {
+    if (digits[0] !== "+") digits = digits.replace(/^0+(?=\d)/, "");
+    if ([call.fromNumber, call.toNumber].some(number => number.includes(digits))) return true;
+  }
+  return call.id.toLowerCase() === q || handlerName(call).toLowerCase().includes(q);
 }

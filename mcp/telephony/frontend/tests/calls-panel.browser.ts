@@ -155,6 +155,27 @@ test("an incoming call shows and rings on every tab, also after a reload", async
   await expect(page.getByRole("button", { name: "Call sounds on", exact: true })).toBeVisible();
 });
 
+test("declining a ringing transfer removes the offer and never ends the call", async ({ page }) => {
+  let status = 500;
+  const transferred = call("moving", { status: "in-progress", ended_at: "", answerable: true, transfer: { id: "tr-1", status: "ringing", source: "human" },
+    ring_offers: [{ id: "tr-1", destination_id: "d1", name: "Team", kind: "browser", expires_at: minutesAgo(-1) }] });
+  const { sent } = await open(page, (path) => path === "/calls" ? { calls: [transferred], next_cursor: "" }
+    : path.startsWith("/softphone/offer/decline/") ? status === 200 ? { offer_id: "tr-1", declined: true, transfer_ended: false } : { status } : undefined);
+  const banner = page.getByRole("region", { name: "Incoming calls" });
+  await banner.getByRole("button", { name: "Decline" }).click();
+  await expect(page.getByText("The transfer could not be declined. Try again.")).toBeVisible();
+  await expect(banner).toBeVisible();
+  for (status of [404, 403, 200]) {
+    await banner.getByRole("button", { name: "Decline" }).click();
+    await expect(banner).toHaveCount(0);
+    await page.reload();
+  }
+  const declines = sent.filter(({ path }) => path === "/softphone/offer/decline/moving");
+  expect(declines).toHaveLength(4);
+  expect(declines.every(({ body }) => body?.offer_id === "tr-1")).toBe(true);
+  expect(sent.some(({ path }) => path.includes("hangup"))).toBe(false);
+});
+
 test("ending a colleague's call asks first and Escape changes nothing", async ({ page }) => {
   const { sent } = await open(page, (path) => path === "/calls" ? { calls: [live], next_cursor: "" } : undefined);
   await list(page).getByRole("button", { name: /in-progress/ }).click();
@@ -323,6 +344,37 @@ test("a saved microphone that is unplugged is shown as such, and volume stays ad
   await expect(microphone.locator("option:checked")).toHaveText("Saved microphone (not connected)");
   await page.getByLabel("Speaker volume").fill("0.5");
   await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("apteva.telephony.softphone.audio.v4")!).outputVolume)).toBe(0.5);
+});
+
+test("a search that fails says so and can be tried again", async ({ page }) => {
+  let status: number | undefined = 500;
+  await open(page, (path, { url }) => path !== "/calls" ? undefined
+    : url.searchParams.get("q") && status ? { status } : { calls: url.searchParams.get("view") === "live" ? [] : [call("one")], next_cursor: "" });
+  await expect(list(page).getByText("+33612345678")).toBeVisible();
+  await page.getByLabel("Search calls").fill("612345678");
+  await expect(list(page).getByText(/The search did not finish/)).toBeVisible();
+  await expect(list(page).getByText("No call matches this search.")).toHaveCount(0);
+  status = undefined;
+  await list(page).getByRole("button", { name: "Try again" }).click();
+  await expect(list(page).getByText("+33612345678")).toBeVisible();
+});
+
+test("an incomplete recording says why", async ({ page }) => {
+  await open(page, (path, { url }) => path === "/calls" ? { calls: url.searchParams.get("view") === "live" ? [] : [call("one", { recording_mode: "always", recording_status: "stored" })], next_cursor: "" }
+    : path === "/recordings/" ? { recordings: [{ id: "rec", call_id: "one", provider_recording_id: "local", channels: 1, duration_ms: 1000, size_bytes: 1000, storage_status: "stored", last_error: "",
+      storage_state_label: "Stored successfully (incomplete audio)", incomplete_reason: "recording interrupted by an app restart" }] } : undefined);
+  await list(page).getByRole("button", { name: /completed/ }).click();
+  await expect(page.getByText("Stored successfully (incomplete audio)")).toBeVisible();
+  await expect(page.getByText("Recording interrupted by an app restart.")).toBeVisible();
+});
+
+test("when sign-in checks fail for a moment the calls stay on screen", async ({ page }) => {
+  let down = false;
+  await open(page, (path, { url }) => path !== "/calls" ? undefined : down ? { status: 503 } : { calls: url.searchParams.get("view") === "live" ? [live] : [call("one")], next_cursor: "" });
+  await expect(list(page).locator("button[aria-pressed]")).toHaveCount(2);
+  down = true;
+  await expect(page.getByRole("alert")).toContainText("Trying again", { timeout: 8000 });
+  await expect(list(page).locator("button[aria-pressed]")).toHaveCount(2);
 });
 
 test("a failing call list says so in plain words", async ({ page }) => {

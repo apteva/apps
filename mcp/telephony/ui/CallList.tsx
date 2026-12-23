@@ -99,7 +99,7 @@ function CallRow({ call, now, compact }: { call: Row; now: number; compact: bool
 
 const control = "h-9 min-w-0 rounded border border-border bg-bg px-2 text-sm";
 
-export default function CallList({ calls, now, width, selectedId, onSelect, filters, onFilters, searching, empty, hasMore, loadingMore, onMore }: {
+export default function CallList({ calls, now, width, selectedId, onSelect, filters, onFilters, searching, error, onRetry, empty, hasMore, loadingMore, onMore }: {
   calls: Row[];
   now: number;
   width: number;
@@ -108,6 +108,9 @@ export default function CallList({ calls, now, width, selectedId, onSelect, filt
   filters: CallFilters;
   onFilters: (filters: CallFilters) => void;
   searching: boolean;
+  /** Why the list could not be read; never shown as "no calls". */
+  error: string;
+  onRetry: () => void;
   /** Shown instead of the rows when there are none and nothing is searched. */
   empty: string;
   hasMore: boolean;
@@ -135,8 +138,9 @@ export default function CallList({ calls, now, width, selectedId, onSelect, filt
         {filtered ? <button type="button" onClick={() => onFilters(NO_FILTERS)} className="h-9 rounded border border-border px-3 text-xs hover:bg-bg-hover">Clear</button> : null}
       </div>
       {calls.length === 0 ? (
-        <div className="flex items-center justify-center px-6 text-center text-sm text-text-muted" style={{ minHeight: "14rem" }} role="status">
-          {filtered ? (searching ? "Searching…" : "No call matches this search.") : empty}
+        <div className="flex flex-col items-center justify-center gap-3 px-6 text-center text-sm text-text-muted" style={{ minHeight: "14rem" }} role="status">
+          {error && !searching ? <><span>{error}</span><button type="button" onClick={onRetry} className="h-9 rounded border border-border px-3 text-xs hover:bg-bg-hover">Try again</button></>
+            : filtered ? (searching ? "Searching…" : "No call matches this search.") : empty}
         </div>
       ) : (
         <div aria-busy={searching}>

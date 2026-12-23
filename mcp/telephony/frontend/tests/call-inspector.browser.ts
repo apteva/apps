@@ -12,7 +12,8 @@ async function fixture(page: Page) {
   });
   await page.route("**/api/**", async (route) => {
     const u = new URL(route.request().url());
-    if (route.request().method() !== "GET") mutations.push(u.pathname);
+    // The idle network check runs by itself, at a random time.
+    if (route.request().method() !== "GET" && !u.pathname.includes("/softphone/network-")) mutations.push(u.pathname);
     requests.push(u.href);
     if (u.pathname.endsWith("/events"))
       return route.fulfill({

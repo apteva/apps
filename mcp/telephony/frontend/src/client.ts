@@ -224,6 +224,17 @@ function conflictBody(error: unknown): { code?: string; reason?: string; message
   if (response?.status !== 409 || typeof response.body !== "string") return undefined;
   try { return JSON.parse(response.body); } catch { return undefined; }
 }
+/** A refused dial placed nothing. Its reason is written for the person dialling. */
+export function isDialRefusal(error: unknown): boolean {
+  return [403, 429].includes((error as { status?: number })?.status ?? 0);
+}
+function explainDialRefusal(error: unknown): void {
+  const body = (error as { body?: string }).body;
+  if (!isDialRefusal(error) || !(error instanceof Error) || typeof body !== "string") return;
+  let reason: unknown = body;
+  try { reason = JSON.parse(body).message; } catch { /* The rules answer in plain text. */ }
+  if (typeof reason === "string" && reason.trim() && reason.length <= 300 && !reason.trim().startsWith("<")) error.message = reason.trim();
+}
 export function isIncomingBrowserCall(call: Pick<Call, "direction" | "status" | "peer_kind" | "answerable" | "routing_waiting" | "ring_offers"> & { transfer?: Pick<CallTransfer, "status"> }): boolean {
   // A ringing transfer offers a connected call, inbound or outbound.
   if (call.transfer?.status === "ringing") return call.answerable === true && Boolean(call.ring_offers?.some(offer => offer.kind === "browser"));
@@ -441,6 +452,7 @@ export class TelephonyClient {
         const diagnostic = requestDiagnostic(error);
         throw new TelephonyPhoneBusyError(payload.reason ?? "on_call", payload.message, diagnostic.requestId, diagnostic.clientRequestId);
       }
+      explainDialRefusal(error);
       throw error;
     }
     return this.session(placed, undefined, "media", started);

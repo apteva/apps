@@ -243,6 +243,7 @@ interface Recording {
   storage_status: string;
   import_attempts: number;
   last_error: string;
+  incomplete_reason?: string;
   provider_deleted: boolean;
   retention_expires_at: string;
   created_at: string;
@@ -1183,10 +1184,12 @@ function CallsView({ projectId, installId, view, openView }: NativePanelProps & 
     const keep = mode === "more" || (mode === "refresh" && pages.current > 1);
     setLoadingMore(mode === "more");
     setSearching(mode === "search");
+    let refusal = "";
     try {
       const response = await fetch(withProject(callPagePath(wanted, mode === "more" ? cursor.current : "")), {
         credentials: "same-origin", signal: AbortSignal.any([request.signal, AbortSignal.timeout(10000)]),
       });
+      if (response.status === 400) refusal = (await response.text()).trim().slice(0, 200);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json() as { calls?: RawCall[]; next_cursor?: string };
       if (!Array.isArray(data.calls)) throw new Error("invalid response");
@@ -1207,7 +1210,8 @@ function CallsView({ projectId, installId, view, openView }: NativePanelProps & 
     } catch {
       if (request.signal.aborted) return;
       if (mode === "search") { setCalls(panelCalls(latestLive.current, [], listOptions(wanted))); cursor.current = ""; setHasMore(false); }
-      setHistoryError(mode === "more" ? "More calls could not be loaded. Try again." : "Recent history unavailable. Refresh to retry.");
+      setHistoryError(mode === "more" ? "More calls could not be loaded. Try again." : refusal ? `This search was refused: ${refusal}.`
+        : isFiltered(wanted) ? "The search did not finish. Try again, or search for something more precise." : "Recent history unavailable. Refresh to retry.");
     } finally {
       if (historyRequest.current === request) {
         historyRequest.current = null;
@@ -1373,13 +1377,14 @@ function CallsView({ projectId, installId, view, openView }: NativePanelProps & 
   }, [liveCalls, calls]);
 
   // Inbound softphone calls waiting for a person to pick up.
+  const [dismissedOffers, setDismissedOffers] = useState<ReadonlySet<string>>(new Set());
   const ringing = useMemo(
-    () => liveCalls.filter(call => call.id !== softphoneCallId && isIncomingBrowserCall({
+    () => liveCalls.filter(call => call.id !== softphoneCallId && !(call.transfer && call.ringOffers.length && call.ringOffers.every(offer => dismissedOffers.has(offer.id))) && isIncomingBrowserCall({
       direction: call.direction, status: call.status, peer_kind: call.peerKind,
       routing_waiting: call.routingWaiting, ring_offers: call.ringOffers,
       transfer: call.transfer, answerable: call.transfer ? call.answerable : undefined,
     })),
-    [liveCalls, softphoneCallId],
+    [liveCalls, softphoneCallId, dismissedOffers],
   );
   const incomingEvidence=useRef<Array<{call_id:string;offer_id:string}>>([]);
   incomingEvidence.current=ringing.flatMap(call=>call.ringOffers.filter(o=>o.kind==="browser").map(o=>({call_id:call.id,offer_id:o.id})));
@@ -1429,6 +1434,23 @@ function CallsView({ projectId, installId, view, openView }: NativePanelProps & 
       }
       await loadCalls();
     } catch (e) { setStatus((e as Error).message || "Hangup failed"); }
+    finally { setEnding(""); }
+  };
+
+  // A ringing transfer is a connected call: declining must never hang it up.
+  // It also stops ringing here when it is no longer offered (404), and for an
+  // operator, whom the server cannot tell from the others it rings (403).
+  const declineTransfer = async (call: Call) => {
+    setEnding(call.id);
+    phone?.cancelAutoAnswer(call.id);
+    try {
+      await Promise.all(call.ringOffers.filter((offer) => offer.kind === "browser").map((offer) => telephony.declineOffer(call.id, offer.id).catch((error) => {
+        if (![403, 404].includes((error as { status?: number }).status ?? 0)) throw error;
+      })));
+      setDismissedOffers((previous) => new Set([...previous, ...call.ringOffers.map((offer) => offer.id)]));
+      setStatus("transfer declined");
+      await loadCalls();
+    } catch { setStatus("The transfer could not be declined. Try again."); }
     finally { setEnding(""); }
   };
 
@@ -1660,14 +1682,14 @@ function CallsView({ projectId, installId, view, openView }: NativePanelProps & 
               >
                 Answer
               </button>
-              {call.transfer ? null : <button
+              <button
                 type="button"
                 disabled={ending === call.id}
-                onClick={() => void hangup(call)}
+                onClick={() => void (call.transfer ? declineTransfer(call) : hangup(call))}
                 className="h-8 px-3 rounded border border-error/40 text-error text-xs disabled:opacity-40"
               >
                 Decline
-              </button>}
+              </button>
             </div>
           ))}
           {!visible && !softphoneCallId && status ? <p role="status" className="text-xs">{status}</p> : null}
@@ -1729,6 +1751,8 @@ function CallsView({ projectId, installId, view, openView }: NativePanelProps & 
             onFilters={setFilters}
             searching={searching}
             empty={callsLoaded ? searching ? "Loading call history…" : "No calls yet." : callsError ? "Call history could not be loaded. Refresh to retry." : "Loading call history…"}
+            error={historyError}
+            onRetry={() => void loadHistory("search")}
             hasMore={hasMore}
             loadingMore={loadingMore}
             onMore={() => void loadHistory("more")}
@@ -1965,6 +1989,7 @@ function CallsView({ projectId, installId, view, openView }: NativePanelProps & 
                       <button type="button" disabled={Boolean(recordingBusy)} onClick={() => void recordingAction(recording, "delete")} className="h-8 px-3 rounded border border-error/40 text-error text-xs disabled:opacity-50">Delete</button>
                     </div>
                     <RecordingPlayer recording={recording} />
+                    {recording.incomplete_reason ? <p className="mt-2 text-xs text-warn">{recording.incomplete_reason[0].toUpperCase() + recording.incomplete_reason.slice(1)}.</p> : null}
                     {recording.last_error ? <div className="mt-2 text-xs text-error whitespace-pre-wrap">{recording.last_error}</div> : null}
                     {recording.retry_blocked ? <p className="mt-1 text-xs text-warn">Automatic retries paused. Change the file limit or use Retry after correcting the Storage limit.</p> : null}
                   </div>
