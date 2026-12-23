@@ -450,17 +450,13 @@ func (m *Manager) SendBegin(ctx context.Context, scope, name string) (TransferMa
 		d.closeWatches()
 		for {
 			m.mu.Lock()
+			if m.databases[info.ID] != d {
+				// Dropped, or the app closed, while operations finished.
+				m.mu.Unlock()
+				return abort(fail("not_found", "database is closed"))
+			}
 			if d.users == 0 {
-				d.mu.Lock()
-				d.closed = true
-				err := d.backend.close()
-				d.mu.Unlock()
-				delete(m.databases, info.ID)
-				for n, x := range m.names {
-					if x == d {
-						delete(m.names, n)
-					}
-				}
+				err := m.closeIdleLocked(d)
 				m.mu.Unlock()
 				if err != nil {
 					return abort(err)
@@ -848,17 +844,7 @@ func (m *Manager) Unreceive(ctx context.Context, id string) error {
 		if d.users != 0 {
 			return fail("database_moving", "database is in use")
 		}
-		d.closeWatches()
-		d.mu.Lock()
-		d.closed = true
-		_ = d.backend.close()
-		d.mu.Unlock()
-		delete(m.databases, id)
-		for n, x := range m.names {
-			if x == d {
-				delete(m.names, n)
-			}
-		}
+		_ = m.closeIdleLocked(d)
 	}
 	if _, e := m.registry.ExecContext(ctx, `DELETE FROM databases WHERE id=? AND home=''`, id); e != nil {
 		return e

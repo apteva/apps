@@ -50,17 +50,7 @@ func (m *Manager) makeNativeCacheRoom() error {
 		if oldest == nil {
 			return fail("resource_limit", "native cache targets are in use; retry after active queries or watches finish")
 		}
-		oldest.mu.Lock()
-		oldest.closed = true
-		err := oldest.backend.close()
-		oldest.mu.Unlock()
-		delete(m.databases, oldest.info.ID)
-		for name, d := range m.names {
-			if d == oldest {
-				delete(m.names, name)
-			}
-		}
-		if err != nil {
+		if err := m.closeIdleLocked(oldest); err != nil {
 			return err
 		}
 	}
