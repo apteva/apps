@@ -144,7 +144,7 @@ func (m *Manager) realtimeOperation(ctx context.Context, scope, op string, r Req
 	if e = d.backend.close(); e != nil {
 		return failed(e)
 	}
-	options := m.apteva
+	options := m.apteva.withCache(d.cacheBytes)
 	options.Realtime = &policy
 	b, e := openAptevaDBWithOptions(filepath.Join(m.root, "databases", d.info.ID, "aptevadb"), options)
 	if e != nil {

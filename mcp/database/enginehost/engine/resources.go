@@ -17,15 +17,65 @@ func (m *Manager) acquireDatabase(ctx context.Context, scope, name, adapter stri
 	d.users++
 	m.cacheClock++
 	d.lastUse = m.cacheClock
-	return d, func() { m.mu.Lock(); d.users--; m.cacheClock++; d.lastUse = m.cacheClock; m.mu.Unlock() }, nil
+	d.usedAt = time.Now()
+	return d, func() {
+		m.mu.Lock()
+		d.users--
+		m.cacheClock++
+		d.lastUse = m.cacheClock
+		d.usedAt = time.Now()
+		m.mu.Unlock()
+	}, nil
 }
 
-// Caller holds m.mu. Active operations and registered watches keep their handle.
-// Eviction closes only the backend; registry entries and stored data remain.
-func (m *Manager) makeNativeCacheRoom() error {
+const (
+	// nativeActiveWindow is how long a database counts as in use after a call.
+	nativeActiveWindow = 10 * time.Minute
+	// minNativeCacheShare is the least cache a database gets by sharing.
+	minNativeCacheShare = 8 << 20
+)
+
+// nativeCacheShare is the cache for opening database id. With more databases in
+// use than the budget holds at full size, each gets an equal part. Full-size
+// caches would instead close and reopen a database on nearly every call, which
+// costs far more than the smaller cache. Caller holds m.mu.
+func (m *Manager) nativeCacheShare(id string) int64 {
+	full := m.apteva.CacheBytes
+	if m.apteva.ManagedMemoryBytes > 0 {
+		return full // Its admission limits assume the configured cache.
+	}
+	since := time.Now().Add(-nativeActiveWindow)
+	active := int64(1)
+	for _, d := range m.databases {
+		if d.info.ID != id && d.info.Adapter == "aptevadb" && (d.users > 0 || d.usedAt.After(since) || d.watched()) {
+			active++
+		}
+	}
+	for other, used := range m.evicted {
+		if !used.After(since) {
+			delete(m.evicted, other)
+		} else if other != id {
+			active++
+		}
+	}
+	return min(full, max(m.nativeCacheBudget/active, min(full, minNativeCacheShare)))
+}
+
+func (d *database) watched() bool {
+	d.watchesMu.Lock()
+	defer d.watchesMu.Unlock()
+	return len(d.watches) > 0
+}
+
+// makeNativeCacheRoom returns the cache target for opening database id, after
+// closing idle handles until it fits. Caller holds m.mu. Active operations and
+// registered watches keep their handle. Eviction closes only the backend;
+// registry entries and stored data remain.
+func (m *Manager) makeNativeCacheRoom(id string) (int64, error) {
 	if m.apteva.CacheBytes == 0 {
-		return nil
+		return 0, nil
 	} // Explicit legacy uncapped-cache opt-out.
+	share := m.nativeCacheShare(id)
 	for {
 		var used int64
 		var oldest *database
@@ -33,25 +83,23 @@ func (m *Manager) makeNativeCacheRoom() error {
 			if d.info.Adapter != "aptevadb" {
 				continue
 			}
-			used += m.apteva.CacheBytes
-			if d.users != 0 {
-				continue
-			}
-			d.watchesMu.Lock()
-			watched := len(d.watches) > 0
-			d.watchesMu.Unlock()
-			if !watched && (oldest == nil || d.lastUse < oldest.lastUse) {
+			used += d.cacheBytes
+			if d.users == 0 && !d.watched() && (oldest == nil || d.lastUse < oldest.lastUse) {
 				oldest = d
 			}
 		}
-		if used+m.apteva.CacheBytes <= m.nativeCacheBudget {
-			return nil
+		if used+share <= m.nativeCacheBudget {
+			return share, nil
 		}
 		if oldest == nil {
-			return fail("resource_limit", "native cache targets are in use; retry after active queries or watches finish")
+			return 0, fail("resource_limit", "native cache targets are in use; retry after active queries or watches finish")
 		}
+		if m.evicted == nil {
+			m.evicted = map[string]time.Time{}
+		}
+		m.evicted[oldest.info.ID] = oldest.usedAt
 		if err := m.closeIdleLocked(oldest); err != nil {
-			return err
+			return 0, err
 		}
 	}
 }

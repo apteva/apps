@@ -34,6 +34,24 @@ func DefaultAptevaOptions() AptevaOptions {
 	return AptevaOptions{SyncMode: "full", CacheBytes: 64 << 20, MappedCacheBytes: 64 << 20, AggregateDiskBytes: 1 << 30, AggregateMaxGroups: 1 << 20, AggregateWorkers: min(4, runtime.GOMAXPROCS(0)), QueryWorkBytes: MaxQueryWorkBytes}
 }
 
+// withCache returns the options for a database that gets only part of the
+// configured cache. The other per-database targets shrink with it, as more
+// databases are then open at once.
+func (o AptevaOptions) withCache(bytes int64) AptevaOptions {
+	if o.CacheBytes == 0 || bytes >= o.CacheBytes {
+		return o
+	}
+	part := func(target int64) int64 {
+		if target == 0 {
+			return 0
+		}
+		return max(1<<20, int64(float64(target)*float64(bytes)/float64(o.CacheBytes)))
+	}
+	o.MappedCacheBytes, o.MemtableBytes = part(o.MappedCacheBytes), part(o.MemtableBytes)
+	o.CacheBytes = bytes
+	return o
+}
+
 func (o AptevaOptions) normalized() (AptevaOptions, error) {
 	if o.SyncMode == "" {
 		o.SyncMode = "full"

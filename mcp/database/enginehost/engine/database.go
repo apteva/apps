@@ -64,9 +64,12 @@ type database struct {
 	failed    error // protected by Manager.mu; the backend refuses all work until it is reopened
 	moving    bool  // protected by Manager.mu; refuses new users while a move closes the database
 	schemas   schemaCache
-	users     int    // protected by Manager.mu
-	backups   int    // protected by Manager.mu; drop waits while a backup copies the database
-	lastUse   uint64 // protected by Manager.mu
+	users     int       // protected by Manager.mu
+	backups   int       // protected by Manager.mu; drop waits while a backup copies the database
+	lastUse   uint64    // protected by Manager.mu
+	usedAt    time.Time // protected by Manager.mu, like cacheBytes
+	// cacheBytes is this handle's part of the native cache budget.
+	cacheBytes int64
 
 	// writeMu runs record writes one at a time. They hold mu only for reading,
 	// so reads and the writer proceed together. Take it before mu.
@@ -113,6 +116,7 @@ type Manager struct {
 	dropping              map[string]bool // protected by mu; dropped databases whose files are still being removed
 	drops                 sync.WaitGroup
 	nativeCacheBudget     int64
+	evicted               map[string]time.Time // protected by mu; last use of native databases closed for their cache
 	nativeQueries         chan struct{}
 	nativeQueryAdmissions chan struct{}
 	nativeShortQueries    chan struct{}
@@ -396,10 +400,13 @@ func (m *Manager) openLocked(info DatabaseInfo, rt *RealtimeOptions) (backend, e
 	if len(m.databases) >= 128 {
 		return nil, fail("resource_limit", "at most 128 open databases per app")
 	}
+	native := m.apteva
 	if info.Adapter == "aptevadb" {
-		if e := m.makeNativeCacheRoom(); e != nil {
+		share, e := m.makeNativeCacheRoom(info.ID)
+		if e != nil {
 			return nil, e
 		}
+		native = m.apteva.withCache(share)
 	}
 	dir := filepath.Join(m.root, "databases", info.ID)
 	if e := os.MkdirAll(dir, 0700); e != nil {
@@ -411,17 +418,20 @@ func (m *Manager) openLocked(info DatabaseInfo, rt *RealtimeOptions) (backend, e
 	case "pebble":
 		return openPebble(filepath.Join(dir, "pebble"))
 	case "aptevadb":
-		options := m.apteva
 		if rt != nil {
-			options.Realtime = rt
+			native.Realtime = rt
 		}
-		return openAptevaDBWithOptions(filepath.Join(dir, "aptevadb"), options)
+		return openAptevaDBWithOptions(filepath.Join(dir, "aptevadb"), native)
 	}
 	return nil, fail("storage_error", "unknown stored database adapter %s", info.Adapter)
 }
 
 func (m *Manager) installLocked(lookup databaseName, info DatabaseInfo, b backend, key []byte, rt *RealtimeOptions) *database {
-	d := &database{backend: b, info: info, key: key, realtime: rt, watches: map[*Watch]struct{}{}}
+	d := &database{backend: b, info: info, key: key, realtime: rt, watches: map[*Watch]struct{}{}, usedAt: time.Now()}
+	if native, ok := b.(*aptevaBackend); ok {
+		d.cacheBytes = native.options.CacheBytes
+	}
+	delete(m.evicted, info.ID)
 	m.databases[info.ID] = d
 	m.names[lookup] = d
 	return d
