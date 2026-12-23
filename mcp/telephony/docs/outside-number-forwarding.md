@@ -124,7 +124,7 @@ SIP addresses carry no country, so only these two apply to them.
 Projects that already had an outside telephone number before 0.36.0 start with
 `["*"]`, so existing forwards keep working.
 
-- Panel: **Routing → Advanced flows → Outside numbers → Forwarding rules**.
+- Panel: **Routing → Advanced flows → Outside numbers → Forwarding and dialling rules**.
 - Tools: `telephony_forwarding_rules_get`, `telephony_forwarding_rules_set`,
   `telephony_forwarding_usage`.
 - HTTP: `GET /routing/forwarding`, `POST /routing/forwarding/save`. Both
