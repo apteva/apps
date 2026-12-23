@@ -9,8 +9,8 @@ const phone = telephony.createSoftphone({
 });
 ```
 
-The same option is available in `audio.mediaTransport` and the Calls panel's
-local audio settings. The top-level option takes precedence. It applies when a
+The same option is available in `audio.mediaTransport` and the panel's
+**Settings → Your softphone**. The top-level option takes precedence. It applies when a
 new audio session starts; it does not silently migrate an existing session.
 A custom `AudioRuntime` remains responsible for its own transport implementation.
 

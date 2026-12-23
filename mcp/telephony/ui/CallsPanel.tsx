@@ -2,6 +2,12 @@ import { BranchEditor, PolicyToggle, newBranch } from "./RoutingPolicy";
 import ExternalForwarding from "./ExternalForwarding";
 import RecordingQueue from "./RecordingQueue";
 import { panelCalls, needsRecordingRefresh } from "./call-panel-state";
+import { duration, LIVE_STATUSES, localTime, recordingStatusLabel, relative, statusClass, TERMINAL_STATUSES } from "./call-format";
+import { callPagePath, handlerKind, handlerName, isFiltered, matchesFilters, NO_FILTERS, type CallFilters, type CallHandler } from "./call-list";
+import CallList from "./CallList";
+import { useConfirm } from "./ConfirmDialog";
+import { countriesOfNumbers } from "./number-countries";
+import { guidedDefinition, guidedDescription, guidedName, GUIDED_TITLES, isGuidedFlow, sameDraft, type GuidedRouteKind } from "./routing-drafts";
 import AutoAnswerSettings,{AutoAnswerAvailability} from "./AutoAnswerSettings";
 import type {NetworkPolicyView} from "../frontend/src/network-policy";
 import NetworkSettings,{NetworkCheckControl} from "./NetworkSettings";
@@ -175,6 +181,7 @@ interface Call {
   /** Set while a transfer of this connected call rings. */
   transfer?: CallTransfer;
   forwardedTo?: CallForward;
+  handledBy?: CallHandler;
   answerable?: boolean;
   id: string;
   threadId: string;
@@ -248,10 +255,7 @@ interface Recording {
   playback_urls?: Partial<Record<"mix" | "caller" | "agent" | "original", string>>;
 }
 
-const LIVE_STATUSES = new Set(["initiated", "ringing", "answering", "in-progress", "answered"]);
-const TERMINAL_STATUSES = new Set(["completed", "failed", "no-answer", "busy", "canceled"]);
-const CALL_COLUMNS = "8rem minmax(0,1fr) minmax(0,1fr) 8rem 7rem 6rem 7rem";
-const CONNECTED_NUMBER_COLUMNS = "minmax(12rem,1.3fr) 7rem minmax(8rem,0.8fr) minmax(10rem,1fr) minmax(11rem,1fr) minmax(9rem,0.8fr) minmax(12rem,1fr) minmax(11rem,0.9fr)";
+const CONNECTED_NUMBER_COLUMNS = "minmax(12rem,1.3fr) 7rem minmax(8rem,0.8fr) minmax(10rem,1fr) minmax(11rem,1fr) minmax(12rem,1fr) minmax(9rem,0.8fr) minmax(11rem,0.9fr)";
 const NUMBER_COLUMNS = "10rem 7rem minmax(0,1fr) 9rem 9rem 9rem 9rem 7rem";
 const ADDRESS_COLUMNS = "10rem minmax(0,1fr) 8rem 9rem 12rem";
 const DETAILS_COLUMNS = "7.5rem minmax(0,1fr)";
@@ -317,6 +321,7 @@ function normalizeCall(row: RawCall): Call {
     ringOffers: (row as RawCall & {ring_offers?:RingOffer[]}).ring_offers || [],
     transfer: (row as RawCall & {transfer?:CallTransfer}).transfer ?? undefined,
     forwardedTo: (row as RawCall & {forwarded_to?:CallForward}).forwarded_to ?? undefined,
+    handledBy: (row as RawCall & {handled_by?:CallHandler}).handled_by ?? undefined,
     answerable: (row as RawCall & {answerable?:boolean}).answerable,
     peerKind: row.peer_kind ?? row.PeerKind ?? "realtime",
     terminationCause: row.termination_cause ?? row.TerminationCause ?? "",
@@ -327,61 +332,11 @@ function normalizeCall(row: RawCall): Call {
   };
 }
 
-function statusClass(status: string): string {
-  if (status === "in-progress" || status === "answered") return "bg-success/10 text-success border-success/30";
-  if (status === "ringing" || status === "initiated") return "bg-info/10 text-info border-info/30";
-  if (status === "failed" || status === "busy" || status === "no-answer") return "bg-error/10 text-error border-error/30";
-  if (status === "canceled") return "bg-warn/10 text-warn border-warn/30";
-  return "bg-bg-subtle text-text-muted border-border";
-}
-
 function mediaStatusClass(status: string): string {
   if (status === "connected") return "bg-success/10 text-success border-success/30";
   if (status === "connecting" || status === "degraded") return "bg-warn/10 text-warn border-warn/30";
   if (status === "error") return "bg-error/10 text-error border-error/30";
   return "bg-bg-subtle text-text-muted border-border";
-}
-
-function recordingStatusLabel(status: string): string {
-  switch (status) {
-    case "stored": return "Stored successfully";
-    case "provider_only": return "Carrier cloud";
-    case "importing": return "Copying to Storage";
-    case "pending": return "Processing";
-    case "failed": return "Storage import failed";
-    case "absent": return "Unavailable";
-    default: return status || "Processing";
-  }
-}
-
-function parseTime(iso: string): number {
-  const value = new Date(iso).getTime();
-  return Number.isFinite(value) ? value : 0;
-}
-
-function duration(call: Call, now: number): string {
-  const start = parseTime(call.answeredAt);
-  if (!start) return "";
-  const end = parseTime(call.endedAt) || now;
-  const total = Math.max(0, Math.floor((end - start) / 1000));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const seconds = total % 60;
-  if (hours) return `${hours}h ${minutes}m`;
-  if (minutes) return `${minutes}m ${seconds}s`;
-  return `${seconds}s`;
-}
-
-function relative(iso: string, now: number): string {
-  const time = parseTime(iso);
-  if (!time) return "";
-  const seconds = Math.max(0, Math.floor((now - time) / 1000));
-  if (seconds < 60) return `${seconds}s ago`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
 }
 
 function compactId(value: string): string {
@@ -613,22 +568,38 @@ function LevelMeter({ label, value }: { label: string; value: number }) {
 }
 
 function ListenerTransportSettings({transport,fec,stereo,onTransport,onFec,onStereo}:{transport:"inherit"|"websocket"|"webrtc"|"auto";fec:"inherit"|"enabled"|"disabled";stereo:boolean;onTransport:(v:"inherit"|"websocket"|"webrtc"|"auto")=>void;onFec:(v:"inherit"|"enabled"|"disabled")=>void;onStereo:(v:boolean)=>void}) {
- return <div className="rounded border border-border/70 p-3 text-xs mb-2"><div className="font-medium">Listening and private coaching</div><div className="grid gap-2 mt-2">
- <label>Audio transport <select value={transport} onChange={e=>onTransport(e.target.value as typeof transport)} className="border border-border bg-bg rounded p-2"><option value="inherit">Same as softphone (default)</option><option value="websocket">WebSocket / PCM</option><option value="webrtc">WebRTC / Opus</option><option value="auto">Automatic (WebRTC, then WebSocket)</option></select></label>
+ return <div className="rounded border border-border/70 p-3 text-xs mb-2"><div className="font-medium">Listening and private coaching</div><div className="grid gap-2 mt-2" style={{ gridTemplateColumns: "minmax(0, 1fr)" }}>
+ <label>Audio transport <select value={transport} onChange={e=>onTransport(e.target.value as typeof transport)} className="max-w-full border border-border bg-bg rounded p-2"><option value="inherit">Same as softphone (default)</option><option value="websocket">WebSocket / PCM</option><option value="webrtc">WebRTC / Opus</option><option value="auto">Automatic (WebRTC, then WebSocket)</option></select></label>
  <label>WebRTC packet recovery <select value={fec} onChange={e=>onFec(e.target.value as typeof fec)} className="border border-border bg-bg rounded p-2"><option value="inherit">Same as softphone (default)</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option></select></label>
  <label className="flex items-center gap-2"><input type="checkbox" checked={stereo} onChange={e=>onStereo(e.target.checked)}/>Caller left, adviser right</label>
  <p className="text-text-muted">Uses the softphone’s devices, volume and microphone processing. Changes apply when you next join listening or coaching. The microphone opens only while you hold to talk.</p>
  </div></div>;
 }
 
+function DeviceSelect({ kind, label, devices, value, disabled, onChange }: { kind: MediaDeviceKind; label: string; devices: MediaDeviceInfo[]; value: string; disabled: boolean; onChange: (deviceId: string) => void }) {
+  const known = devices.filter((device) => device.kind === kind && device.deviceId);
+  const missing = value && !known.some((device) => device.deviceId === value);
+  return (
+    <select disabled={disabled} value={value} onChange={(event) => onChange(event.target.value)} className="max-w-full border border-border bg-bg rounded p-2">
+      <option value="">System default</option>
+      {/* Without microphone permission the browser names no device, so absence proves nothing. */}
+      {missing ? <option value={value}>{known.length ? `Saved ${label.toLowerCase()} (not connected)` : `Saved ${label.toLowerCase()}`}</option> : null}
+      {known.map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `${label} ${index + 1}`}</option>)}
+    </select>
+  );
+}
+
 function AudioProcessingSettings({
   value,
   disabled,
   onChange,
+  onVolume,
 }: {
   value: SoftphoneAudioOptions;
   disabled: boolean;
   onChange: (value: SoftphoneAudioOptions) => void;
+  /** Volume is the one setting that changes a call in progress. */
+  onVolume: (volume: number) => void;
 }) {
   const [devices,setDevices] = useState<MediaDeviceInfo[]>([]);
   const [deviceError,setDeviceError] = useState("");
@@ -644,15 +615,17 @@ function AudioProcessingSettings({
   return (
     <div className="rounded border border-border/70 p-3">
       <div className="text-xs font-medium">Audio devices and processing</div>
-      <div className="grid gap-2 mt-2 text-xs">
+      <div className="grid gap-2 mt-2 text-xs" style={{ gridTemplateColumns: "minmax(0, 1fr)" }}>
         <label>Audio transport <select disabled={disabled} value={value.mediaTransport ?? DEFAULT_PANEL_AUDIO_OPTIONS.mediaTransport} onChange={e=>onChange({...value,mediaTransport:e.target.value as SoftphoneAudioOptions["mediaTransport"]})} className="max-w-full border border-border bg-bg rounded p-2"><option value="websocket">WebSocket / PCM</option><option value="webrtc">WebRTC / Opus</option><option value="auto">Automatic (WebRTC / Opus preferred, default)</option></select></label>
         {(value.mediaTransport==="webrtc"||value.mediaTransport==="auto")&&<details><summary className="cursor-pointer">Relay test override for this softphone</summary><p className="my-1 text-xs text-text-muted">Requires project permission. Omit overrides to use your adviser/project policy. Applies to new connections.</p><select aria-label="Session ICE policy" disabled={disabled} value={value.iceTransportPolicy??"inherit"} onChange={e=>onChange({...value,iceTransportPolicy:e.target.value==="inherit"?undefined:e.target.value as "all"|"relay"})} className="border border-border bg-bg p-2"><option value="inherit">Use saved ICE policy</option><option value="all">Direct or relay</option><option value="relay">Force relay</option></select><select aria-label="Session TURN transport" disabled={disabled} value={value.turnTransport??"inherit"} onChange={e=>onChange({...value,turnTransport:e.target.value==="inherit"?undefined:e.target.value as "all"|"udp"|"tcp"|"tls",turnTLSPort:undefined})} className="ml-2 border border-border bg-bg p-2"><option value="inherit">Use saved TURN transport</option>{["all","udp","tcp","tls"].map(v=><option key={v} value={v}>{v.toUpperCase()}</option>)}</select>{value.turnTransport==="tls"&&<input aria-label="Session TURN TLS port" type="number" min={1} max={65535} placeholder="Configured TLS port" value={value.turnTLSPort??""} onChange={e=>onChange({...value,turnTLSPort:e.target.value?Number(e.target.value):undefined})} className="mt-2 w-full border border-border bg-bg p-2"/>}</details>}
         {value.mediaTransport === "webrtc" || value.mediaTransport === "auto" ? <div><label className="flex items-center gap-2"><input type="checkbox" disabled={disabled} checked={value.webrtcFec !== false} onChange={event=>onChange({...value,webrtcFec:event.target.checked})}/>WebRTC packet recovery (FEC)</label><p className="mt-1 text-text-muted">Helps recover short audio losses using extra bandwidth and processing. Applies to the next call or audio reconnect.</p></div> : null}
-        <label>Microphone <select disabled={disabled} value={value.inputDeviceId || ""} onChange={e=>onChange({...value,inputDeviceId:e.target.value})} className="max-w-full border border-border bg-bg rounded p-2"><option value="">System default</option>{devices.filter(d=>d.kind==="audioinput").map((d,i)=><option key={d.deviceId || i} value={d.deviceId}>{d.label || `Microphone ${i+1}`}</option>)}</select></label>
-        {typeof AudioContext!=="undefined" && "setSinkId" in AudioContext.prototype ? <label>Speaker <select disabled={disabled} value={value.outputDeviceId || ""} onChange={e=>onChange({...value,outputDeviceId:e.target.value})} className="max-w-full border border-border bg-bg rounded p-2"><option value="">System default</option>{devices.filter(d=>d.kind==="audiooutput").map((d,i)=><option key={d.deviceId || i} value={d.deviceId}>{d.label || `Speaker ${i+1}`}</option>)}</select></label> : <span>Speaker output follows your system settings in this browser.</span>}
-        <label>Speaker volume <input type="range" min="0" max="1" step="0.05" disabled={disabled} value={value.outputVolume ?? 1} onChange={e=>onChange({...value,outputVolume:Number(e.target.value)})}/></label>
-        <button type="button" className="min-h-11 border border-border rounded" onClick={()=>void refreshDevices()}>Refresh audio devices</button>
-        <button type="button" disabled={disabled} className="min-h-11 border border-border rounded" onClick={()=>void (async()=>{const context=new AudioContext();try {if(value.outputDeviceId && "setSinkId" in context) await (context as AudioContext & {setSinkId(id:string):Promise<void>}).setSinkId(value.outputDeviceId);await context.resume();const oscillator=context.createOscillator(),gain=context.createGain();gain.gain.value=0.05*(value.outputVolume??1);oscillator.frequency.value=440;oscillator.connect(gain).connect(context.destination);oscillator.start();oscillator.stop(context.currentTime+0.5);oscillator.onended=()=>void context.close();}catch{void context.close();setDeviceError("Speaker test failed. Check the selected output device.");}})()}>Test speaker</button>
+        <label>Microphone <DeviceSelect kind="audioinput" label="Microphone" devices={devices} disabled={disabled} value={value.inputDeviceId || ""} onChange={inputDeviceId=>onChange({...value,inputDeviceId})}/></label>
+        {typeof AudioContext!=="undefined" && "setSinkId" in AudioContext.prototype ? <label>Speaker <DeviceSelect kind="audiooutput" label="Speaker" devices={devices} disabled={disabled} value={value.outputDeviceId || ""} onChange={outputDeviceId=>onChange({...value,outputDeviceId})}/></label> : <span>Speaker output follows your system settings in this browser.</span>}
+        <label>Speaker volume <input type="range" min="0" max="1" step="0.05" value={value.outputVolume ?? 1} onChange={e=>onVolume(Number(e.target.value))}/></label>
+        <div className="flex flex-wrap gap-2">
+        <button type="button" className="min-h-11 rounded border border-border px-3" onClick={()=>void refreshDevices()}>Refresh audio devices</button>
+        <button type="button" disabled={disabled} className="min-h-11 rounded border border-border px-3" onClick={()=>void (async()=>{const context=new AudioContext();try {if(value.outputDeviceId && "setSinkId" in context) await (context as AudioContext & {setSinkId(id:string):Promise<void>}).setSinkId(value.outputDeviceId);await context.resume();const oscillator=context.createOscillator(),gain=context.createGain();gain.gain.value=0.05*(value.outputVolume??1);oscillator.frequency.value=440;oscillator.connect(gain).connect(context.destination);oscillator.start();oscillator.stop(context.currentTime+0.5);oscillator.onended=()=>void context.close();}catch{void context.close();setDeviceError("Speaker test failed. Check the selected output device.");}})()}>Test speaker</button>
+        </div>
         {deviceError ? <span role="status">{deviceError}</span>:null}
       </div>
       <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
@@ -682,14 +655,14 @@ function AudioProcessingSettings({
           </select>
         </label>
       </div>
-      <label className="mt-2 flex items-center gap-2 text-text-muted">
+      <label className="mt-2 flex items-center gap-2 text-xs text-text-muted">
         Playback buffer
         <select disabled={disabled} value={value.playbackTargetMs ?? 60} onChange={event => onChange({ ...value, playbackTargetMs: Number(event.target.value) })} className="rounded border border-border bg-bg px-2 py-1">
           {[40, 60, 80, 100, 120, 160].map(ms => <option key={ms} value={ms}>{ms} ms{ms === 60 ? " (default)" : ""}</option>)}
         </select>
       </label>
       <p className="mt-2 text-xs text-text-dim">
-        Speakers enable echo cancellation; headsets disable it. The limiter protects against clipping at every gain setting. Smaller playback buffers reduce delay; larger ones tolerate more jitter. Buffering still adapts to interruptions. Changes apply to the next call.
+        Speakers enable echo cancellation; headsets disable it. The limiter protects against clipping at every gain setting. Smaller playback buffers reduce delay; larger ones tolerate more jitter. Buffering still adapts to interruptions. Volume changes at once; everything else applies to the next call.
       </p>
     </div>
   );
@@ -839,7 +812,7 @@ function MicrophoneTest({
             Stop
           </button>
         ) : (
-          <button type="button" disabled={disabled || busy} onClick={() => void start()} className="h-8 px-3 rounded border border-border text-xs font-medium hover:bg-bg-subtle disabled:opacity-40">
+          <button type="button" disabled={disabled || busy} onClick={() => void start()} className="h-8 shrink-0 whitespace-nowrap px-3 rounded border border-border text-xs font-medium hover:bg-bg-subtle disabled:opacity-40">
             {busy ? "Preparing…" : result ? "Record again" : "Test microphone"}
           </button>
         )}
@@ -969,14 +942,25 @@ function PersistedAudioDiagnostics({ call }: { call: Call }) {
   );
 }
 
+const CALL_SOUNDS_KEY="apteva.telephony.softphone.sounds.v1";
 type NativeRingtoneStage="ringtone_attempted"|"ringtone_started"|"ringtone_failed"|"ringtone_stopped"|"ringtone_suppressed";
 function useInboundRingtone(active:boolean,reportAttempt:()=>((stage:NativeRingtoneStage,code?:string)=>void)){
- const [enabled,setEnabled]=useState(false);const contextRef=useRef<AudioContext|null>(null);const reportRef=useRef(reportAttempt);reportRef.current=reportAttempt;
- const enable=useCallback(async()=>{
-  try{const Context=window.AudioContext??(window as typeof window & {webkitAudioContext?:typeof AudioContext}).webkitAudioContext;if(!Context)throw Error("audio_context_unavailable");const context=contextRef.current??new Context();contextRef.current=context;await context.resume();if(context.state!=="running")throw Error("audio_context_suspended");setEnabled(true);}
-  catch{reportRef.current()("ringtone_failed","audio_context_unavailable");setEnabled(false);}
- },[]);
- const disable=useCallback(()=>setEnabled(false),[]);
+ const [enabled,setEnabled]=useState(()=>{try{return localStorage.getItem(CALL_SOUNDS_KEY)==="on"}catch{return false}});
+ // Browsers keep sound off until the page is clicked, also after a reload.
+ const [blocked,setBlocked]=useState(false);
+ const contextRef=useRef<AudioContext|null>(null);const reportRef=useRef(reportAttempt);reportRef.current=reportAttempt;
+ const choose=useCallback((on:boolean)=>{setEnabled(on);try{localStorage.setItem(CALL_SOUNDS_KEY,on?"on":"off")}catch{/* The choice lasts for this page only. */}},[]);
+ useLayoutEffect(()=>{
+  if(!enabled)return;
+  let context:AudioContext;
+  try{const Context=window.AudioContext??(window as typeof window & {webkitAudioContext?:typeof AudioContext}).webkitAudioContext;if(!Context)throw Error("audio_context_unavailable");context=new Context();}
+  catch{reportRef.current()("ringtone_failed","audio_context_unavailable");setEnabled(false);return;}
+  contextRef.current=context;
+  const sync=()=>setBlocked(context.state!=="running"),wake=()=>{if(context.state!=="running")void context.resume().catch(()=>{})};
+  context.addEventListener("statechange",sync);document.addEventListener("pointerdown",wake,true);document.addEventListener("keydown",wake,true);
+  sync();wake();
+  return()=>{context.removeEventListener("statechange",sync);document.removeEventListener("pointerdown",wake,true);document.removeEventListener("keydown",wake,true);contextRef.current=null;void context.close();};
+ },[enabled]);
  useEffect(()=>{
   if(!active)return;
   if(!enabled||!contextRef.current){reportRef.current()("ringtone_suppressed","sounds_disabled");return;}
@@ -984,7 +968,7 @@ function useInboundRingtone(active:boolean,reportAttempt:()=>((stage:NativeRingt
   const ring=()=>{
    const report=reportRef.current();lastReport=report;report("ringtone_attempted");
    try{
-    if(context.state!=="running"){report("ringtone_failed","audio_context_suspended");return;}
+    if(context.state!=="running"){void context.resume().catch(()=>{});report("ringtone_failed","audio_context_suspended");return;}
     const start=context.currentTime;
     for(const offset of [0,0.32]){
      const oscillator=context.createOscillator(),gain=context.createGain();nodes.add(oscillator);oscillator.type="sine";oscillator.frequency.value=440;
@@ -996,20 +980,39 @@ function useInboundRingtone(active:boolean,reportAttempt:()=>((stage:NativeRingt
   };
   ring();const timer=window.setInterval(ring,1800);return()=>{window.clearInterval(timer);for(const node of nodes){try{node.stop()}catch{}}lastReport?.("ringtone_stopped");};
  },[active,enabled]);
- useEffect(()=>()=>{void contextRef.current?.close();contextRef.current=null},[]);
- return {ringtoneEnabled:enabled,enableRingtone:enable,disableRingtone:disable};
+ return {ringtoneEnabled:enabled,ringtoneBlocked:enabled&&blocked,enableRingtone:()=>choose(true),disableRingtone:()=>choose(false)};
 }
 
-function CallsView({ projectId, installId, visible = true, showCalls }: NativePanelProps & {visible?:boolean; showCalls?:()=>void}) {
+const listOptions = (filters: CallFilters) => ({
+  limit: Infinity,
+  liveOnly: filters.outcome === "live",
+  matches: (call: Call) => matchesFilters(call, filters),
+});
+
+function CallsView({ projectId, installId, view, openView }: NativePanelProps & {view:PanelView; openView:(view:PanelView)=>void}) {
+  const visible = view === "calls";
   const layout = usePanelWidth();
+  const { confirm, confirmDialog } = useConfirm();
+  // The live window drives ringing and the active call. `calls` is the list on
+  // screen: the pages loaded for the current search, kept up to date.
+  const [liveCalls, setLiveCalls] = useState<Call[]>([]);
   const [calls, setCalls] = useState<Call[]>([]);
+  const [filters, setFilters] = useState<CallFilters>(NO_FILTERS);
+  const appliedFilters = useRef<CallFilters>(NO_FILTERS);
+  const historyRequest = useRef<AbortController | null>(null);
+  const cursor = useRef("");
+  const pages = useRef(1);
+  const [searching, setSearching] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
   const latestLive = useRef<Call[]>([]);
   const liveRevision = useRef(0);
   const [callsLoaded, setCallsLoaded] = useState(false);
-  const [callsError, setCallsError] = useState("");
+  const [callsError, setCallsError] = useState<{ text: string; detail?: string } | null>(null);
   const [selectedId, setSelectedId] = useState("");
   const selectedPane = useRef<HTMLElement | null>(null);
   const [status, setStatus] = useState("");
+  const [historyError, setHistoryError] = useState("");
   const [loading, setLoading] = useState(false);
   const [ending, setEnding] = useState("");
   const [now, setNow] = useState(() => Date.now());
@@ -1094,6 +1097,9 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
   }, [projectId]);
 
  const selfAutoAnswerRequest=useCallback((body:import("../frontend/src/auto-answer").AutoAnswerPolicyRequest)=>telephony.autoAnswerPolicy(body),[telephony]);
+ const projectAutoAnswerRequest=useCallback((body:import("../frontend/src/auto-answer").AutoAnswerPolicyRequest)=>postJSON<import("../frontend/src/auto-answer").AutoAnswerPolicyView>(withProject("/softphone/auto-answer-policy"),{...body}),[withProject]);
+ const projectNetworkRequest=useCallback((body:Record<string,unknown>)=>postJSON<NetworkPolicyView>(withProject("/numbers/network-policy"),body),[withProject]);
+ const projectTURNRequest=useCallback((body:Record<string,unknown>)=>postJSON<TURNPolicyView>(withProject("/numbers/turn-policy"),body),[withProject]);
  const selfTURNRequest=useCallback((body:Record<string,unknown>)=>postJSON<TURNPolicyView>(withProject("/softphone/turn-policy"),body),[withProject]);
  const selfNetworkRequest=useCallback((body:Record<string,unknown>)=>postJSON<NetworkPolicyView>(withProject("/softphone/network-policy"),body).then(view=>{phone?.applyNetworkPolicy(view.configured===false?undefined:view.effective);return view}),[withProject,phone]);
 
@@ -1158,41 +1164,88 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
     const list = raw.map(call => normalizeCall(call as RawCall));
     liveRevision.current++;
     latestLive.current = list;
+    setLiveCalls(list);
     // Keep completed calls as they age out of the ten-minute live window.
-    setCalls(previous => panelCalls(list, previous));
+    setCalls(previous => panelCalls(list, previous, listOptions(appliedFilters.current)));
     setCallsLoaded(true);
-    setCallsError("");
+    setCallsError(null);
 
     setLoading(false);
   }, []);
 
-  const loadCalls = useCallback(async (historyOnly = false) => {
+  // "search" starts the list again, "more" adds the next page and "refresh"
+  // renews the first page without dropping pages loaded since.
+  const loadHistory = useCallback(async (mode: "search" | "more" | "refresh") => {
+    if (mode !== "search" && historyRequest.current) return;
+    historyRequest.current?.abort();
+    const request = new AbortController(); historyRequest.current = request;
+    const wanted = appliedFilters.current;
+    const keep = mode === "more" || (mode === "refresh" && pages.current > 1);
+    setLoadingMore(mode === "more");
+    setSearching(mode === "search");
+    try {
+      const response = await fetch(withProject(callPagePath(wanted, mode === "more" ? cursor.current : "")), {
+        credentials: "same-origin", signal: AbortSignal.any([request.signal, AbortSignal.timeout(10000)]),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.json() as { calls?: RawCall[]; next_cursor?: string };
+      if (!Array.isArray(data.calls)) throw new Error("invalid response");
+      if (request.signal.aborted) return;
+      let rows = data.calls.map(normalizeCall);
+      // A server without search returns its latest calls whatever was asked.
+      if (data.next_cursor === undefined) rows = rows.filter(call => matchesFilters(call, wanted));
+      if (mode === "more" || !keep) {
+        cursor.current = data.next_cursor ?? "";
+        setHasMore(Boolean(cursor.current));
+        pages.current = mode === "more" ? pages.current + 1 : 1;
+      }
+      setCalls(previous => {
+        const fresh = new Set(rows.map(call => call.id));
+        return panelCalls(latestLive.current, keep ? [...previous.filter(call => !fresh.has(call.id)), ...rows] : rows, listOptions(wanted));
+      });
+      setHistoryError("");
+    } catch {
+      if (request.signal.aborted) return;
+      if (mode === "search") { setCalls(panelCalls(latestLive.current, [], listOptions(wanted))); cursor.current = ""; setHasMore(false); }
+      setHistoryError(mode === "more" ? "More calls could not be loaded. Try again." : "Recent history unavailable. Refresh to retry.");
+    } finally {
+      if (historyRequest.current === request) {
+        historyRequest.current = null;
+        setLoadingMore(false);
+        setSearching(false);
+      }
+    }
+  }, [withProject]);
+
+  const loadCalls = useCallback(async () => {
     if (callsRequest.current) return;
     const request = new AbortController(); callsRequest.current = request;
     setLoading(true);
     try {
       const revision = liveRevision.current;
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(10000)]);
-      const recent = telephony.listHistorySnapshot(signal).then(list => {
-        if (!signal.aborted) setCalls(panelCalls(latestLive.current, list.map(call => normalizeCall(call as RawCall))));
-      }).catch(() => {
-        if (!request.signal.aborted) {
-          setCalls(panelCalls(latestLive.current, []));
-          setStatus("Recent history unavailable. Refresh to retry.");
-        }
-      });
-      if (!historyOnly) {
-        const live = await telephony.listLiveCalls(signal);
-        if (!request.signal.aborted && revision === liveRevision.current) receiveCalls(live);
-      }
-      await recent;
+      const history = loadHistory("refresh");
+      const live = await telephony.listLiveCalls(signal);
+      if (!request.signal.aborted && revision === liveRevision.current) receiveCalls(live);
+      await history;
     } catch (e) {
-      if (!request.signal.aborted) setCallsError((e as Error).message || "Load failed");
+      if (!request.signal.aborted) setCallsError({ text: "The call list could not be loaded. Refresh to retry.", detail: (e as Error).message });
     } finally {
       if (callsRequest.current === request) callsRequest.current = null;
       setLoading(false);
     }
-  }, [telephony, receiveCalls]);
+  }, [telephony, receiveCalls, loadHistory]);
+
+  useEffect(() => {
+    if (filters === appliedFilters.current) return;
+    const typing = filters.q !== appliedFilters.current.q && filters.q !== "";
+    const timer = window.setTimeout(() => { appliedFilters.current = filters; void loadHistory("search"); }, typing ? 300 : 0);
+    return () => window.clearTimeout(timer);
+  }, [filters, loadHistory]);
+  // A tab left open collects every call that ends. Start again from the first
+  // page once that far exceeds a page, unless older pages were asked for.
+  const overgrown = calls.length > 400;
+  useEffect(() => { if (overgrown && pages.current === 1) void loadHistory("search"); }, [overgrown, loadHistory]);
 
   const loadRecordingSettings = useCallback(async () => {
     try {
@@ -1227,13 +1280,17 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
   }, [withProject]);
 
   useEffect(() => {
-    void loadCalls(true);
+    void loadHistory("search");
     void loadRecordingSettings();
-    return () => { callsRequest.current?.abort(); callsRequest.current = null; recordingsRequest.current?.abort(); };
-  }, [loadCalls, loadRecordingSettings]);
+    return () => {
+      callsRequest.current?.abort(); callsRequest.current = null;
+      historyRequest.current?.abort(); historyRequest.current = null;
+      recordingsRequest.current?.abort();
+    };
+  }, [loadHistory, loadRecordingSettings]);
 
   const clockInterval = !visible || !calls.length ? 0
-    : calls.some(call => !TERMINAL_STATUSES.has(call.status)) ? 1000 : 60000;
+    : liveCalls.some(call => !TERMINAL_STATUSES.has(call.status)) ? 1000 : 60000;
   useEffect(() => {
     if (!clockInterval) return;
     let timer: number | undefined;
@@ -1260,22 +1317,33 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
         if(sample.operation==="callback"){setStatus("Call UI callback failed; server read succeeded.");return;}
         if (sample.status === 401 || sample.status === 403) {
           callsRequest.current?.abort();
+          historyRequest.current?.abort();
           latestLive.current = [];
+          setLiveCalls([]);
           setCalls([]);
           setCallsLoaded(false);
           setSelectedId("");
         }
-        const response = sample.category==="http" ? `HTTP ${sample.status}` : sample.category.replaceAll("_"," ");
-        setCallsError(`Call refresh failed (${response}, ${Math.round(sample.fetchMs)} ms, ${sample.trigger}): ${(sample.error as Error).message || "request failed"}`);
+        setCallsError({
+          text: sample.status === 401 ? "Your session has ended. Sign in again to see calls."
+            : sample.status === 403 ? "You do not have access to this project's calls."
+            : sample.category === "http" ? "The call list is not updating: the server had a problem. Trying again."
+            : "The call list is not updating: the server cannot be reached. Trying again.",
+          detail: `${sample.category === "http" ? `HTTP ${sample.status}` : sample.category.replaceAll("_", " ")} · ${Math.round(sample.fetchMs)} ms · ${sample.trigger} · ${(sample.error as Error).message || "request failed"}`,
+        });
       },
     });
     return () => watcher.close();
   }, [telephony, receiveCalls]);
 
-  const selected = useMemo(
-    () => calls.find((call) => call.id === selectedId) ?? null,
-    [calls, selectedId],
-  );
+  // A finished call stays open when a search no longer lists it.
+  const lastSelected = useRef<Call | null>(null);
+  const selected = useMemo(() => {
+    const found = liveCalls.find((call) => call.id === selectedId) ?? calls.find((call) => call.id === selectedId);
+    if (found) lastSelected.current = found;
+    const kept = lastSelected.current;
+    return found ?? (kept?.id === selectedId && TERMINAL_STATUSES.has(kept.status) ? kept : null);
+  }, [liveCalls, calls, selectedId]);
 
   useEffect(() => { selectedPane.current?.scrollTo({ top: 0 }); }, [selected?.id]);
 
@@ -1295,18 +1363,23 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
   }, [visible, selected?.id, selected?.recordingMode, selected?.status, selected?.answeredAt, recordings, loadRecordings]);
 
   const activeCount = useMemo(
-    () => calls.filter((call) => LIVE_STATUSES.has(call.status)).length,
-    [calls],
+    () => liveCalls.filter((call) => LIVE_STATUSES.has(call.status)).length,
+    [liveCalls],
   );
+
+  const knownCalls = useMemo(() => {
+    const live = new Set(liveCalls.map((call) => call.id));
+    return [...liveCalls, ...calls.filter((call) => !live.has(call.id))];
+  }, [liveCalls, calls]);
 
   // Inbound softphone calls waiting for a person to pick up.
   const ringing = useMemo(
-    () => calls.filter(call => call.id !== softphoneCallId && isIncomingBrowserCall({
+    () => liveCalls.filter(call => call.id !== softphoneCallId && isIncomingBrowserCall({
       direction: call.direction, status: call.status, peer_kind: call.peerKind,
       routing_waiting: call.routingWaiting, ring_offers: call.ringOffers,
       transfer: call.transfer, answerable: call.transfer ? call.answerable : undefined,
     })),
-    [calls, softphoneCallId],
+    [liveCalls, softphoneCallId],
   );
   const incomingEvidence=useRef<Array<{call_id:string;offer_id:string}>>([]);
   incomingEvidence.current=ringing.flatMap(call=>call.ringOffers.filter(o=>o.kind==="browser").map(o=>({call_id:call.id,offer_id:o.id})));
@@ -1316,35 +1389,34 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
     void telephony.reportOfferEvent({...offer,stage,code,visibility:document.visibilityState==="hidden"?"hidden":"visible",focused:document.hasFocus()}).catch(()=>{});
   },[telephony]);
   const ringtoneReport=useCallback(()=>{const offers=[...incomingEvidence.current];return(stage:NativeRingtoneStage,code?:string)=>{for(const offer of offers)reportDelivery(offer,stage,code)}},[reportDelivery]);
-  const { ringtoneEnabled, enableRingtone, disableRingtone } = useInboundRingtone(ringing.length>0,ringtoneReport);
+  const { ringtoneEnabled, ringtoneBlocked, enableRingtone, disableRingtone } = useInboundRingtone(ringing.length>0,ringtoneReport);
   useEffect(()=>{
     const active=new Set(incomingEvidence.current.map(o=>o.offer_id));for(const key of reportedDelivery.current)if(!active.has(key.slice(0,key.lastIndexOf(":"))))reportedDelivery.current.delete(key);
-    if(!visible)return;
     const observe=()=>{
       if(document.visibilityState!=="visible")return;
       for(const offer of incomingEvidence.current){const element=document.getElementById(`telephony-call-offer-${offer.call_id}`);if(!element)continue;const r=element.getBoundingClientRect();if(r.width>0&&r.height>0&&r.top<window.innerHeight&&r.bottom>0)reportDelivery(offer,"ui_displayed");}
     };
     const frame=requestAnimationFrame(observe);document.addEventListener("visibilitychange",observe);window.addEventListener("scroll",observe,true);
     return()=>{cancelAnimationFrame(frame);document.removeEventListener("visibilitychange",observe);window.removeEventListener("scroll",observe,true)};
-  },[ringing,visible,reportDelivery]);
+  },[ringing,reportDelivery]);
 
   // Redial shortcuts: the most recent distinct outbound destinations.
   const recentNumbers = useMemo(() => {
     const seen = new Set<string>();
     const out: { number: string; label: string }[] = [];
-    for (const call of calls) {
+    for (const call of knownCalls) {
       if (call.direction !== "outbound" || !call.toNumber || seen.has(call.toNumber)) continue;
       seen.add(call.toNumber);
       out.push({ number: call.toNumber, label: relative(call.placedAt, now) || "" });
       if (out.length === 4) break;
     }
     return out;
-  }, [calls, now]);
+  }, [knownCalls, now]);
 
-  const terminalCount = calls.length - activeCount;
+  const endedCount = calls.filter((call) => TERMINAL_STATUSES.has(call.status)).length;
 
   // The same controller consumes authoritative call state in both hosts.
-  useEffect(() => { phone?.observeCalls(calls.map(call=>({...call,peer_kind:call.peerKind,from_number:call.fromNumber,to_number:call.toNumber,ring_offers:call.ringOffers,routing_waiting:call.routingWaiting,answerable:call.transfer?call.answerable:undefined})) as TelephonyCall[]); }, [calls, phone]);
+  useEffect(() => { phone?.observeCalls(knownCalls.map(call=>({...call,peer_kind:call.peerKind,from_number:call.fromNumber,to_number:call.toNumber,ring_offers:call.ringOffers,routing_waiting:call.routingWaiting,answerable:call.transfer?call.answerable:undefined})) as TelephonyCall[]); }, [knownCalls, phone]);
 
   const hangup = async (call: Pick<Call, "id" | "status">) => {
     if (!call || (!LIVE_STATUSES.has(call.status) && call.status !== "pending")) return;
@@ -1358,6 +1430,19 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
       await loadCalls();
     } catch (e) { setStatus((e as Error).message || "Hangup failed"); }
     finally { setEnding(""); }
+  };
+
+  // Your own call ends in one click. Someone else's asks first.
+  const hangupSelected = async (call: Call) => {
+    if (phone?.getSnapshot().callId !== call.id) {
+      const who = handlerName(call), other = (call.direction === "inbound" ? call.fromNumber : call.toNumber) || "the other party";
+      if (!await confirm({
+        title: "Hang up this call?",
+        message: `This is not your call. ${who ? `${who} is on it with ${other}` : `It is with ${other}`}, and hanging up ends it for everyone.`,
+        action: "Hang up",
+      })) return;
+    }
+    await hangup(call);
   };
 
   // These handlers contain presentation updates only; recovery and audio are
@@ -1394,6 +1479,11 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
   const reconnectAudio = async () => {
     try { await phone?.reconnect(audioOptions); }
     catch (e) { setStatus((e as Error).message || "Reconnect failed"); }
+  };
+  const setVolume = (outputVolume: number) => {
+    setAudioOptions((options) => ({ ...options, outputVolume }));
+    phone?.setOutputVolume(outputVolume);
+    callListener?.setOutputVolume(outputVolume);
   };
   const toggleMute = () => { phone?.setMuted(!muted); };
   const toggleTransfer = async () => {
@@ -1436,9 +1526,12 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
 
   const toggleFutureRecording = async () => {
     if (!recordingSettings || !recordingSettings.recording_supported) return;
+    const next = recordingSettings.default_mode === "always" ? "off" : "always";
+    if (!await confirm(next === "always"
+      ? { title: "Record future calls?", message: "Every new call in this project will be recorded, for everyone. Calls in progress do not change.", action: "Record calls" }
+      : { title: "Stop recording calls?", message: "New calls in this project will no longer be recorded, for everyone. Existing recordings stay.", action: "Stop recording" })) return;
     setRecordingBusy("settings");
     try {
-      const next = recordingSettings.default_mode === "always" ? "off" : "always";
       const res = await fetch(withProject("/recording-settings"), {
         method: "POST",
         credentials: "same-origin",
@@ -1475,7 +1568,12 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
     if (!selected || target.id !== recording.call_id || selected.id !== recording.call_id) return;
     if (action === "delete") {
       const location = recording.storage_file_id > 0 ? "Storage and the carrier" : "the carrier";
-      if (!window.confirm(`Delete recording ${recording.id} for call ${selected.id} (${selected.fromNumber} → ${selected.toNumber}, ${selected.placedAt}) from ${location}?`)) return;
+      if (!await confirm({
+        title: "Delete this recording?",
+        message: `The recording of the call from ${selected.fromNumber || "an unknown number"} to ${selected.toNumber || "an unknown number"} on ${localTime(selected.placedAt)} is deleted from ${location}. This cannot be undone.`,
+        action: "Delete recording",
+      })) return;
+      if (selection.current !== target) return;
     }
     setRecordingBusy(recording.id);
     try {
@@ -1496,14 +1594,22 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
     }
   };
 
-  return (
-    <div ref={layout.ref} className={`${visible ? "h-full flex-1" : "shrink-0"} min-h-0 min-w-0 flex flex-col bg-bg text-text`}>
-      <AutoAnswerAvailability phone={phone} state={phoneState.autoAnswer}/>
+  const settingsOpen = view === "settings";
+  const autoAnswerActing = ["countdown", "warning", "answering", "blocked"].includes(phoneState.autoAnswer?.state ?? "");
+  const wide = layout.width >= 900;
+  const listWidth = wide ? layout.width * 0.6 : layout.width;
+  // A phone shows one thing at a time: the list, or what was opened from it.
+  const paneOpen = dialerOpen || Boolean(selected);
+  const closePane = () => { setDialerOpen(false); setSelectedId(""); };
+  const notice = callsError?.text || historyError || status;
 
+  return (
+    <div ref={layout.ref} className={`${visible || settingsOpen ? "h-full flex-1" : "shrink-0"} min-h-0 min-w-0 flex flex-col bg-bg text-text`}>
+      {confirmDialog}
       {softphoneCallId ? <div aria-label="Active call controls" className="shrink-0 sticky top-0 z-10 border-b border-border bg-bg p-3">
         <div className="flex flex-wrap items-center gap-2">
-          <button className="min-h-11 min-w-0 flex-1 text-left" onClick={() => {showCalls?.(); setSelectedId(softphoneCallId); setDialerOpen(false);}}>
-            <strong>{(() => {const call = calls.find(c=>c.id===softphoneCallId); return call ? (call.direction === "inbound" ? call.fromNumber : call.toNumber) : "Active call";})()}</strong>
+          <button className="min-h-11 min-w-0 flex-1 text-left" onClick={() => {openView("calls"); setSelectedId(softphoneCallId); setDialerOpen(false);}}>
+            <strong>{(() => {const call = knownCalls.find(c=>c.id===softphoneCallId); return call ? (call.direction === "inbound" ? call.fromNumber : call.toNumber) : "Active call";})()}</strong>
             <span className="block text-xs" role="status">{softphoneState === "live" ? "Audio connected" : softphoneDetail || "Connecting audio"}{muted ? " · Microphone muted" : ""}</span>
           </button>
           <button aria-pressed={muted} disabled={!hasAudio} className="min-h-11 px-3 border border-border rounded" onClick={toggleMute}>{muted ? "Unmute" : "Mute"}</button>
@@ -1533,77 +1639,8 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
         {keypadOpen ? <div className="grid grid-cols-3 gap-1 mt-2" aria-label="In-call keypad">{"123456789*0#".split("").map(digit=><button key={digit} className="min-h-11 border border-border rounded" disabled={softphoneState!=="live"} onClick={() => sendDTMF(digit)}>{digit}</button>)}</div> : null}
         {status ? <p role="status" className="text-xs mt-2">{status}</p> : null}
       </div> : null}
-      <div className={`${visible ? "flex" : "hidden"} min-h-0 flex-1 flex-col`}>
-      <header className="shrink-0 border-b border-border px-4 py-3 flex flex-wrap items-center gap-3">
-        <div className="flex-1" style={{ minWidth: "9rem" }}>
-          <h1 className="text-sm font-semibold leading-5">Calls</h1>
-          <p className="text-xs text-text-muted">
-            {callsLoaded ? `${activeCount} active / ${terminalCount} recent${callsError ? " · stale" : ""}` : callsError ? "Call list unavailable" : "Loading calls…"}
-          </p>
-        </div>
-        <div role={callsError ? "alert" : undefined} className="text-xs text-text-muted" style={{ maxWidth: "28rem" }}>{callsError || status}</div>
-        <button
-          type="button"
-          onClick={() => { if (ringtoneEnabled) disableRingtone(); else void enableRingtone(); }}
-          className={`h-8 px-3 rounded border text-xs ${ringtoneEnabled ? "border-success/30 bg-success/10 text-success" : "border-border hover:bg-bg-subtle"}`}
-          title="Browsers require one click before they may play an incoming-call sound"
-        >
-          {ringtoneEnabled ? "Call sounds on" : "Enable call sounds"}
-        </button>
-        {softphoneCallId && softphoneCallId !== selected?.id ? (
-          <button
-            type="button"
-            onClick={() => { setDialerOpen(false); setSelectedId(softphoneCallId); }}
-            className="h-8 px-3 rounded border border-success/30 bg-success/10 text-success text-xs font-medium flex items-center gap-2"
-          >
-            <PhoneIcon size={13} />
-            On a call — view
-          </button>
-        ) : null}
-        <button
-          type="button"
-          onClick={() => setDialerOpen((open) => !open)}
-          className={`h-8 px-3 rounded text-xs font-medium flex items-center gap-2 ${dialerOpen ? "border border-border hover:bg-bg-subtle" : "bg-accent text-bg"}`}
-        >
-          <PhoneIcon size={13} />
-          {dialerOpen ? "Close dialer" : "New call"}
-        </button>
-        {recordingSettings ? (
-          <label className={`h-8 flex items-center gap-2 px-2 border border-border rounded text-xs ${recordingSettings.recording_supported ? "cursor-pointer" : "opacity-50"}`} title={recordingSettings.recording_supported ? `Record future ${recordingSettings.carrier} calls` : `Recording is not yet available for ${recordingSettings.carrier}`}>
-            <input
-              type="checkbox"
-              checked={recordingSettings.default_mode === "always"}
-              disabled={!recordingSettings.recording_supported || recordingBusy === "settings"}
-              onChange={() => void toggleFutureRecording()}
-            />
-            Record future calls
-          </label>
-        ) : null}
-        {recordingSettings ? (
-          <select aria-label="Recording storage format" title="Format for pending and future Storage uploads. Local capture remains WAV; existing stored recordings are unchanged."
-            className="h-8 px-2 border border-border rounded text-xs bg-bg"
-            value={recordingSettings.storage_format ?? "mp3"} disabled={recordingBusy === "settings"}
-            onChange={e => void setRecordingFormat(e.target.value as "mp3" | "wav")}>
-            <option value="mp3">Store MP3 · 128 kbps</option>
-            <option value="wav">Store WAV · lossless</option>
-          </select>
-        ) : null}
-        {recordingSettings && <button type="button" className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-subtle"
-          aria-expanded={queueOpen} aria-controls="recording-queue" onClick={()=>setQueueOpen(open=>!open)}>Recording queue</button>}
-        <NetworkCheckControl phone={phone} state={phoneState}/>
-        <button
-          type="button"
-          onClick={() => void loadCalls()}
-          disabled={loading}
-          className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-subtle disabled:opacity-50"
-        >
-          Refresh
-        </button>
-      </header>
-
-      {recordingSettings && queueOpen && <RecordingQueue key={withProject("/recordings/queue")} url={withProject("/recordings/queue")} />}
       {ringing.length > 0 ? (
-        <div className="shrink-0 border-b border-border px-4 py-2 space-y-2">
+        <div className="shrink-0 border-b border-border px-4 py-2 space-y-2" role="region" aria-label="Incoming calls">
           {ringing.map((call) => (
             <div key={call.id} className="flex flex-wrap items-center gap-3 rounded border border-success/30 bg-success/10 px-3 py-2" id={`telephony-call-offer-${call.id}`}>
               <span className="text-success flex items-center gap-2 text-sm font-medium">
@@ -1633,84 +1670,78 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
               </button>}
             </div>
           ))}
+          {!visible && !softphoneCallId && status ? <p role="status" className="text-xs">{status}</p> : null}
         </div>
       ) : null}
+      {!visible && autoAnswerActing ? <div className="shrink-0 border-b border-border px-4 py-2"><AutoAnswerAvailability phone={phone} state={phoneState.autoAnswer}/></div> : null}
+      <div className={`${visible ? "flex" : "hidden"} min-h-0 flex-1 flex-col`}>
+      <header className={`shrink-0 border-b border-border px-4 py-3 flex-wrap items-center gap-3 ${!wide && paneOpen ? "hidden" : "flex"}`}>
+        <div className="flex-1" style={{ minWidth: "9rem" }}>
+          <h1 className="text-sm font-semibold leading-5">Calls</h1>
+          <p className="text-xs text-text-muted">
+            {!callsLoaded ? callsError ? "Call list unavailable" : "Loading calls…"
+              : `${activeCount} active / ${endedCount} ${isFiltered(filters) ? "found" : "recent"}${callsError ? " · stale" : ""}`}
+          </p>
+        </div>
+        {notice ? <div role={callsError ? "alert" : "status"} title={callsError?.detail} className={`text-xs ${callsError ? "text-error" : "text-text-muted"}`} style={{ maxWidth: "28rem" }}>{notice}</div> : null}
+        <AutoAnswerAvailability phone={phone} state={phoneState.autoAnswer}/>
+        <button
+          type="button"
+          onClick={() => { if (ringtoneEnabled) disableRingtone(); else enableRingtone(); }}
+          className={`h-8 px-3 rounded border text-xs ${ringtoneEnabled ? "border-success/30 bg-success/10 text-success" : "border-border hover:bg-bg-subtle"}`}
+          title="Browsers require one click on this page before they may play an incoming-call sound"
+        >
+          {!ringtoneEnabled ? "Enable call sounds" : ringtoneBlocked ? "Call sounds on after a click" : "Call sounds on"}
+        </button>
+        <button
+          type="button"
+          onClick={() => setDialerOpen((open) => !open)}
+          className={`h-8 px-3 rounded text-xs font-medium flex items-center gap-2 ${dialerOpen ? "border border-border hover:bg-bg-subtle" : "bg-accent text-bg"}`}
+        >
+          <PhoneIcon size={13} />
+          {dialerOpen ? "Close dialer" : "New call"}
+        </button>
+        <button
+          type="button"
+          onClick={() => void loadCalls()}
+          disabled={loading}
+          className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-subtle disabled:opacity-50"
+        >
+          Refresh
+        </button>
+      </header>
 
       <main
         className="min-h-0 flex-1 grid"
-        style={{ gridTemplateColumns: layout.width >= 900 ? "minmax(0,1.2fr) minmax(20rem,0.8fr)" : "minmax(0,1fr)" }}
+        style={{ gridTemplateColumns: wide ? "minmax(0,3fr) minmax(0,2fr)" : "minmax(0,1fr)" }}
       >
         <section
-          className="min-h-0 min-w-0 border-r border-b border-border overflow-auto"
-          style={{ borderRightWidth: layout.width >= 900 ? 1 : 0, borderBottomWidth: layout.width >= 900 ? 0 : 1 }}
+          aria-label="Call list"
+          className={`min-h-0 min-w-0 overflow-auto ${wide ? "border-r border-border" : paneOpen ? "hidden" : ""}`}
         >
-          {calls.length === 0 ? (
-            <div className="h-full flex items-center justify-center text-sm text-text-muted" style={{ minHeight: "18rem" }}>
-              {callsLoaded ? "No calls yet." : callsError ? "Call history could not be loaded. Refresh to retry." : "Loading call history…"}
-            </div>
-          ) : (
-            <div style={{ minWidth: "54rem" }}>
-              <div className="grid gap-3 px-4 py-2 border-b border-border text-xs uppercase tracking-normal text-text-dim" style={{ gridTemplateColumns: CALL_COLUMNS }}>
-                <div>Status</div>
-                <div>To</div>
-                <div>From</div>
-                <div>Started</div>
-                <div>Duration</div>
-                <div>Voice</div>
-                <div>Recording</div>
-              </div>
-              {calls.map((call) => {
-                const picked = selected?.id === call.id;
-                return (
-                  <button
-                    key={call.id}
-                    type="button"
-                    onClick={() => setSelectedId(call.id)}
-                    aria-pressed={picked}
-                    className="w-full grid gap-3 px-4 py-3 text-left border-b border-border/70 hover:bg-bg-subtle/70"
-                    style={{
-                      gridTemplateColumns: CALL_COLUMNS,
-                      backgroundColor: picked ? "color-mix(in srgb, var(--accent, #f97316) 8%, transparent)" : undefined,
-                      boxShadow: picked ? "inset 2px 0 color-mix(in srgb, var(--accent, #f97316) 50%, transparent)" : undefined,
-                    }}
-                  >
-                    <div>
-                      <span className={`inline-flex max-w-full items-center rounded border px-2 py-0.5 text-xs ${statusClass(call.status)}`}>
-                        <span className="truncate">{call.status || "unknown"}</span>
-                      </span>
-                      {call.terminationReason && call.terminationReason !== call.status.replaceAll("-", "_") ? (
-                        <div className="mt-1 truncate text-xs text-text-dim">{callTerminationLabel({reason:call.terminationReason},typeof navigator!=="undefined" ? navigator.language : "en")}</div>
-                      ) : null}
-                      {call.answeredBy && call.answeredBy !== "human" ? (
-                        <div className="mt-1 truncate text-xs text-text-dim">Answered by {call.answeredBy}</div>
-                      ) : null}
-                      {call.forwardedTo ? (
-                        <div className="mt-1 truncate text-xs text-text-dim">Forwarded to {call.forwardedTo.name || call.forwardedTo.destination_id}</div>
-                      ) : null}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-medium">{call.toNumber || "-"}</div>
-                      <div className="truncate text-xs text-text-dim">{compactId(call.id)}</div>
-                    </div>
-                    <div className="min-w-0 truncate text-sm text-text-muted">{call.fromNumber || "-"}</div>
-                    <div className="text-sm text-text-muted">{relative(call.placedAt, now) || "-"}</div>
-                    <div className="text-sm tabular-nums">{duration(call, now) || "-"}</div>
-                    <div className="truncate text-sm text-text-muted">{call.voice || "-"}</div>
-                    <div className="truncate text-sm text-text-muted">
-                      {call.recordingStatus
-                        ? recordingStatusLabel(call.recordingStatus)
-                        : call.recordingMode === "always" && TERMINAL_STATUSES.has(call.status) && !call.answeredAt
-                          ? "Not recorded"
-                          : call.recordingMode === "always" ? "Enabled" : "Off"}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          <CallList
+            calls={calls}
+            now={now}
+            width={listWidth}
+            selectedId={selected?.id ?? ""}
+            onSelect={(id) => { setDialerOpen(false); setSelectedId(id); }}
+            filters={filters}
+            onFilters={setFilters}
+            searching={searching}
+            empty={callsLoaded ? searching ? "Loading call history…" : "No calls yet." : callsError ? "Call history could not be loaded. Refresh to retry." : "Loading call history…"}
+            hasMore={hasMore}
+            loadingMore={loadingMore}
+            onMore={() => void loadHistory("more")}
+          />
         </section>
 
-        <aside ref={selectedPane} className="min-h-0 overflow-auto">
+        <aside ref={selectedPane} aria-label={dialerOpen ? "New call" : "Call details"} className={`min-h-0 min-w-0 overflow-auto ${wide || paneOpen ? "" : "hidden"}`}>
+          {!wide && paneOpen ? (
+            <div className="sticky top-0 z-10 flex items-center gap-3 border-b border-border bg-bg px-4 py-2">
+              <button type="button" onClick={closePane} className="h-9 shrink-0 rounded border border-border px-3 text-sm hover:bg-bg-hover">Back to calls</button>
+              {notice ? <span role="status" className="min-w-0 text-xs text-text-muted">{notice}</span> : null}
+            </div>
+          ) : null}
           {dialerOpen ? (
             <div>
               <Dialer
@@ -1732,27 +1763,16 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
                 recent={recentNumbers}
                 status={softphoneCallId ? "" : "Calls from your browser using the bound carrier number."}
               />
-              <div className="border-t border-border p-4 space-y-4">
-                <AutoAnswerSettings request={selfAutoAnswerRequest}/><NetworkSettings request={selfNetworkRequest}/><TurnSettings request={selfTURNRequest}/><ListenerTransportSettings transport={listenerTransport} fec={listenerFec} stereo={listenerStereo} onTransport={setListenerTransport} onFec={setListenerFec} onStereo={setListenerStereo} />
-                <AudioProcessingSettings
-                  value={audioOptions}
-                  disabled={softphoneBusy || Boolean(softphoneCallId && hasAudio)}
-                  onChange={setAudioOptions}
-                />
-                <MicrophoneTest
-                  options={audioOptions}
-                  workletURL={workletURL}
-                  disabled={Boolean(softphoneCallId)}
-                />
+              <div className="border-t border-border p-4">
+                <button type="button" onClick={() => openView("settings")} className="text-xs text-text-muted underline">Microphone, speaker and connection settings</button>
               </div>
             </div>
           ) : selected ? (
             <div className="p-4 space-y-5">
-              <div className="flex items-start gap-3">
-                <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-start gap-3">
+                <div className="min-w-0 flex-1" style={{ minWidth: "9rem" }}>
                   <div className="text-xs text-text-dim">Selected call</div>
                   <div className="mt-1 text-lg font-semibold truncate">{(selected.direction === "inbound" ? selected.fromNumber : selected.toNumber) || selected.id}</div>
-                  <div className="mt-1 text-xs text-text-muted truncate">{selected.threadId}</div>
                 </div>
                 {selected.listenable && listenerState.callId !== selected.id ? (
                   <button type="button" disabled={!callListener || Boolean(softphoneCallId)} onClick={() => void callListener?.listen(selected.id).catch(error => setStatus(String(error)))} className="h-8 px-3 rounded border border-border text-xs">Listen</button>
@@ -1788,20 +1808,18 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
                     {selected.status === "pending" ? "Answer" : "Join audio"}
                   </button>
                 ) : null}
-                <button
+                {LIVE_STATUSES.has(selected.status) ? <button
                   type="button"
-                  disabled={!LIVE_STATUSES.has(selected.status) || ending === selected.id}
-                  onClick={() => void hangup(selected)}
+                  disabled={ending === selected.id}
+                  onClick={() => void hangupSelected(selected)}
                   className="h-8 px-3 rounded bg-error text-bg text-xs font-medium disabled:opacity-40"
                 >
                   Hang up
-                </button>
+                </button> : null}
               </div>
 
-              {visible ? <CallDiagnostics host={{appName:"telephony",projectId,installId}} callId={selected.id} /> : null}
-
               {softphoneCallId === selected.id ? (
-                <div className="rounded border border-border bg-bg-subtle/50 p-3 space-y-3">
+                <div className="rounded border border-border bg-bg-subtle/40 p-3 space-y-3">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className={softphoneState === "live" ? "text-success" : "text-text-muted"}>
@@ -1864,56 +1882,50 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
                 </div>
               ) : null}
 
-              <AutoAnswerSettings request={selfAutoAnswerRequest}/><NetworkSettings request={selfNetworkRequest}/><TurnSettings request={selfTURNRequest}/><ListenerTransportSettings transport={listenerTransport} fec={listenerFec} stereo={listenerStereo} onTransport={setListenerTransport} onFec={setListenerFec} onStereo={setListenerStereo} />
-                <AudioProcessingSettings
-                value={audioOptions}
-                disabled={softphoneBusy || Boolean(softphoneCallId && hasAudio)}
-                onChange={setAudioOptions}
-              />
-
-              <MicrophoneTest
-                options={audioOptions}
-                workletURL={workletURL}
-                disabled={Boolean(softphoneCallId)}
-              />
-
-              {selected.peerKind === "human" ? <PersistedAudioDiagnostics call={detailCall?.id===selected.id ? detailCall : selected} /> : null}
+              {selected.errorMessage ? (
+                <div className="rounded border border-error/30 bg-error/10 p-3 text-sm text-error">
+                  {selected.errorMessage}
+                </div>
+              ) : null}
+              {selected.mediaErrorMessage ? (
+                <div className="rounded border border-warn/30 bg-warn/10 p-3 text-sm text-warn">
+                  <div className="font-medium">Media bridge issue</div>
+                  <div className="mt-1 whitespace-pre-wrap">{selected.mediaErrorMessage}</div>
+                  {(selected.mediaCloseLeg || selected.mediaCloseCode || selected.mediaCloseReason) ? (
+                    <div className="mt-1 text-xs opacity-80">
+                      {[selected.mediaCloseLeg, selected.mediaCloseCode ? `Code ${selected.mediaCloseCode}` : "", selected.mediaCloseReason].filter(Boolean).join(" / ")}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
 
               <dl className="grid gap-x-3 gap-y-3 text-sm" style={{ gridTemplateColumns: DETAILS_COLUMNS }}>
                 <dt className="text-text-dim">Status</dt>
-                <dd>
+                <dd className="flex flex-wrap items-center gap-2">
                   <span className={`inline-flex rounded border px-2 py-0.5 text-xs ${statusClass(selected.status)}`}>
                     {selected.status || "unknown"}
                   </span>
+                  {selected.terminationReason ? <span className="text-xs text-text-muted">{callTerminationLabel({reason:selected.terminationReason},typeof navigator!=="undefined" ? navigator.language : "en")}</span> : null}
                 </dd>
-                <dt className="text-text-dim">Media</dt>
-                <dd>
-                  <span className={`inline-flex rounded border px-2 py-0.5 text-xs ${mediaStatusClass(selected.mediaStatus)}`}>
-                    {selected.mediaStatus || "idle"}
-                  </span>
-                </dd>
-                <dt className="text-text-dim">Media connected</dt>
-                <dd className="truncate">{selected.mediaConnectedAt || "-"}</dd>
-                <dt className="text-text-dim">Media ended</dt>
-                <dd className="truncate">{selected.mediaDisconnectedAt || (selected.mediaStatus === "connected" ? "live" : "-")}</dd>
-                <dt className="text-text-dim">Ended by</dt>
-                <dd className="truncate">{selected.mediaCloseLeg || "-"}</dd>
+                <dt className="text-text-dim">Handled by</dt>
+                <dd>{handlerName(selected) || "-"}{handlerKind(selected) && handlerKind(selected) !== handlerName(selected) ? <span className="text-text-muted"> · {handlerKind(selected)}</span> : null}</dd>
+                <dt className="text-text-dim">Direction</dt>
+                <dd>{selected.direction === "inbound" ? "Inbound" : "Outbound"}</dd>
+                <dt className="text-text-dim">From</dt>
+                <dd className="tabular-nums">{selected.fromNumber || "-"}</dd>
+                <dt className="text-text-dim">To</dt>
+                <dd className="tabular-nums">{selected.toNumber || "-"}</dd>
+                <dt className="text-text-dim">Started</dt>
+                <dd>{localTime(selected.placedAt) || "-"}</dd>
+                <dt className="text-text-dim">Answered</dt>
+                <dd>{localTime(selected.answeredAt) || "-"}</dd>
+                <dt className="text-text-dim">Ended</dt>
+                <dd>{localTime(selected.endedAt) || (TERMINAL_STATUSES.has(selected.status) ? "-" : "live")}</dd>
                 <dt className="text-text-dim">Duration</dt>
                 <dd className="tabular-nums">{duration(selected, now) || "-"}</dd>
-                <dt className="text-text-dim">Placed</dt>
-                <dd className="truncate">{selected.placedAt || "-"}</dd>
-                <dt className="text-text-dim">Ended</dt>
-                <dd className="truncate">{selected.endedAt || (TERMINAL_STATUSES.has(selected.status) ? "-" : "live")}</dd>
-                <dt className="text-text-dim">From</dt>
-                <dd className="truncate">{selected.fromNumber || "-"}</dd>
-                <dt className="text-text-dim">Carrier SID</dt>
-                <dd className="truncate font-mono text-xs">{selected.carrierSid || "-"}</dd>
-                <dt className="text-text-dim">Termination</dt>
-                <dd className="truncate text-xs">
-                  {[selected.terminationCause, selected.terminationCode, selected.terminationInitiator].filter(Boolean).join(" / ") || "-"}
-                </dd>
+                {selected.voice ? <><dt className="text-text-dim">Voice</dt><dd>{selected.voice}</dd></> : null}
                 <dt className="text-text-dim">Call ID</dt>
-                <dd className="truncate font-mono text-xs">{selected.id}</dd>
+                <dd className="break-all font-mono text-xs">{selected.id}</dd>
               </dl>
 
               <section className="border-t border-border pt-4">
@@ -1959,29 +1971,31 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
                 ))}
               </section>
 
-              <div>
+              {detailCall?.id === selected.id && detailCall.directive ? <div>
                 <div className="mb-2 text-xs font-medium text-text-muted">Directive</div>
-                <div className="max-h-48 overflow-auto rounded border border-border bg-bg-subtle/40 p-3 text-sm leading-6 whitespace-pre-wrap">
-                  {(detailCall?.id === selected.id && detailCall.directive) || "-"}
-                </div>
-              </div>
+                <div className="max-h-48 overflow-auto rounded border border-border bg-bg-subtle/40 p-3 text-sm leading-6 whitespace-pre-wrap">{detailCall.directive}</div>
+              </div> : null}
 
-              {selected.errorMessage ? (
-                <div className="rounded border border-error/30 bg-error/10 p-3 text-sm text-error">
-                  {selected.errorMessage}
-                </div>
-              ) : null}
-              {selected.mediaErrorMessage ? (
-                <div className="rounded border border-warn/30 bg-warn/10 p-3 text-sm text-warn">
-                  <div className="font-medium">Media bridge issue</div>
-                  <div className="mt-1 whitespace-pre-wrap">{selected.mediaErrorMessage}</div>
-                  {(selected.mediaCloseLeg || selected.mediaCloseCode || selected.mediaCloseReason) ? (
-                    <div className="mt-1 text-xs opacity-80">
-                      {[selected.mediaCloseLeg, selected.mediaCloseCode ? `Code ${selected.mediaCloseCode}` : "", selected.mediaCloseReason].filter(Boolean).join(" / ")}
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
+              <section className="space-y-5 border-t border-border pt-4">
+                <h3 className="text-sm font-semibold">Diagnostics</h3>
+                <dl className="grid gap-x-3 gap-y-2 text-xs" style={{ gridTemplateColumns: DETAILS_COLUMNS }}>
+                  <dt className="text-text-dim">Media</dt>
+                  <dd><span className={`inline-flex rounded border px-2 py-0.5 text-xs ${mediaStatusClass(selected.mediaStatus)}`}>{selected.mediaStatus || "idle"}</span></dd>
+                  <dt className="text-text-dim">Media connected</dt>
+                  <dd>{localTime(selected.mediaConnectedAt) || "-"}</dd>
+                  <dt className="text-text-dim">Media ended</dt>
+                  <dd>{localTime(selected.mediaDisconnectedAt) || (selected.mediaStatus === "connected" ? "live" : "-")}</dd>
+                  <dt className="text-text-dim">Media ended by</dt>
+                  <dd>{selected.mediaCloseLeg || "-"}</dd>
+                  <dt className="text-text-dim">Termination</dt>
+                  <dd className="break-words">{[selected.terminationCause, selected.terminationCode, selected.terminationInitiator].filter(Boolean).join(" / ") || "-"}</dd>
+                  <dt className="text-text-dim">Carrier SID</dt>
+                  <dd className="break-all font-mono">{selected.carrierSid || "-"}</dd>
+                  {selected.threadId ? <><dt className="text-text-dim">Thread</dt><dd className="break-all font-mono">{selected.threadId}</dd></> : null}
+                </dl>
+                {visible ? <CallDiagnostics host={{appName:"telephony",projectId,installId}} callId={selected.id} /> : null}
+                {selected.peerKind === "human" ? <PersistedAudioDiagnostics call={detailCall?.id===selected.id ? detailCall : selected} /> : null}
+              </section>
             </div>
           ) : (
             <div className="h-full flex items-center justify-center text-sm text-text-muted" style={{ minHeight: "14rem" }}>
@@ -1991,6 +2005,68 @@ function CallsView({ projectId, installId, visible = true, showCalls }: NativePa
         </aside>
       </main>
       </div>
+      {settingsOpen ? (
+        <div className="min-h-0 flex-1 overflow-auto">
+          <div className="mx-auto max-w-3xl space-y-6 p-4">
+            <header>
+              <h1 className="text-lg font-semibold">Settings</h1>
+              {status ? <p role="status" className="mt-1 text-xs text-text-muted">{status}</p> : null}
+            </header>
+            <section aria-label="Your softphone" className="space-y-3">
+              <h2 className="text-sm font-semibold">Your softphone</h2>
+              <p className="text-xs text-text-muted">Sound, pickup and connection when you take calls. Devices and sound are remembered in this browser.</p>
+              <AudioProcessingSettings
+                value={audioOptions}
+                disabled={softphoneBusy || Boolean(softphoneCallId && hasAudio)}
+                onChange={setAudioOptions}
+                onVolume={setVolume}
+              />
+              <MicrophoneTest options={audioOptions} workletURL={workletURL} disabled={Boolean(softphoneCallId)} />
+              <ListenerTransportSettings transport={listenerTransport} fec={listenerFec} stereo={listenerStereo} onTransport={setListenerTransport} onFec={setListenerFec} onStereo={setListenerStereo} />
+              <AutoAnswerSettings request={selfAutoAnswerRequest}/>
+              <NetworkSettings request={selfNetworkRequest}/>
+              <TurnSettings request={selfTURNRequest}/>
+              <NetworkCheckControl phone={phone} state={phoneState}/>
+            </section>
+            <section aria-label="Call recording" className="space-y-3 border-t border-border pt-4">
+              <h2 className="text-sm font-semibold">Call recording</h2>
+              <p className="text-xs text-text-muted">For the whole project.</p>
+              <div className="flex flex-wrap items-center gap-3">
+            {recordingSettings ? (
+              <label className={`h-8 flex items-center gap-2 px-2 border border-border rounded text-xs ${recordingSettings.recording_supported ? "cursor-pointer" : "opacity-50"}`} title={recordingSettings.recording_supported ? `Record future ${recordingSettings.carrier} calls` : `Recording is not yet available for ${recordingSettings.carrier}`}>
+                <input
+                  type="checkbox"
+                  checked={recordingSettings.default_mode === "always"}
+                  disabled={!recordingSettings.recording_supported || recordingBusy === "settings"}
+                  onChange={() => void toggleFutureRecording()}
+                />
+                Record future calls
+              </label>
+            ) : null}
+            {recordingSettings ? (
+              <select aria-label="Recording storage format" title="Format for pending and future Storage uploads. Local capture remains WAV; existing stored recordings are unchanged."
+                className="h-8 px-2 border border-border rounded text-xs bg-bg"
+                value={recordingSettings.storage_format ?? "mp3"} disabled={recordingBusy === "settings"}
+                onChange={e => void setRecordingFormat(e.target.value as "mp3" | "wav")}>
+                <option value="mp3">Store MP3 · 128 kbps</option>
+                <option value="wav">Store WAV · lossless</option>
+              </select>
+            ) : null}
+            {recordingSettings && <button type="button" className="h-8 px-3 rounded border border-border text-xs hover:bg-bg-subtle"
+              aria-expanded={queueOpen} aria-controls="recording-queue" onClick={()=>setQueueOpen(open=>!open)}>Recording queue</button>}
+              </div>
+              {recordingSettings && queueOpen && <RecordingQueue key={withProject("/recordings/queue")} url={withProject("/recordings/queue")} />}
+            </section>
+            <section aria-label="Project defaults" className="space-y-3 border-t border-border pt-4">
+              <h2 className="text-sm font-semibold">Project defaults</h2>
+              <p className="text-xs text-text-muted">What every adviser starts from, and exceptions for one adviser or line. For administrators.</p>
+              <AutoAnswerSettings request={projectAutoAnswerRequest} admin/>
+              <NetworkSettings request={projectNetworkRequest} admin/>
+              <TurnSettings request={projectTURNRequest} admin/>
+            </section>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -2276,7 +2352,10 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
   const [agents, setAgents] = useState<ProjectAgent[]>([]);
   const [routeDrafts, setRouteDrafts] = useState<Record<string, { agent_id: string; answer_mode: string }>>({});
   const [routeSaving, setRouteSaving] = useState("");
-  const [countries, setCountries] = useState("EE, AT");
+  // What was typed; until then, the countries the project already has numbers in.
+  const [typedCountries, setCountries] = useState<string>();
+  const countries = typedCountries ?? countriesOfNumbers(connectedNumbers.map((number) => number.phone_number)).join(", ");
+  const { confirm, confirmDialog } = useConfirm();
   const [numberType, setNumberType] = useState("local");
   const [offers, setOffers] = useState<NumberOffer[]>([]);
   const [provider, setProvider] = useState("");
@@ -2301,9 +2380,6 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
  const outboundTransportRequest=useCallback((body:Record<string,unknown>)=>postJSON<import("../frontend/src/client").OutboundTransportResult>(endpoint("/numbers/outbound-transport"),body),[endpoint]);
  const carrierMediaRequest=useCallback((body:Record<string,unknown>)=>postJSON<any>(endpoint("/numbers/carrier-media"),body),[endpoint]);
  const sipAudioProfileRequest=useCallback((body:Record<string,unknown>)=>postJSON<any>(endpoint("/numbers/sip-audio-profile"),body),[endpoint]);
- const turnRequest=useCallback((body:Record<string,unknown>)=>postJSON<TURNPolicyView>(endpoint("/numbers/turn-policy"),body),[endpoint]);
- const autoAnswerRequest=useCallback((body:import("../frontend/src/auto-answer").AutoAnswerPolicyRequest)=>postJSON<import("../frontend/src/auto-answer").AutoAnswerPolicyView>(endpoint("/softphone/auto-answer-policy"),{...body}),[endpoint]);
- const networkRequest=useCallback((body:Record<string,unknown>)=>postJSON<NetworkPolicyView>(endpoint("/numbers/network-policy"),body),[endpoint]);
  const mediaRequest=useCallback((body:Record<string,unknown>)=>postJSON<{config?:any}>(endpoint("/numbers/local-media"),body),[endpoint]);
 
   const loadConnected = useCallback(async (fresh = false) => {
@@ -2369,7 +2445,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
       .map((value) => value.trim().toUpperCase())
       .filter(Boolean);
     if (values.length === 0) {
-      setStatus("Enter at least one country code");
+      setStatus("Enter at least one two-letter country code, for example FR");
       return;
     }
     resetSearch();
@@ -2482,6 +2558,9 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
     if (!number.route) return;
     const routeId = number.route.id;
     const next = number.route.answer_mode === "human_browser" ? "agent" : "human_browser";
+    if (!await confirm(next === "human_browser"
+      ? { title: `Ring ${number.phone_number} in browsers?`, message: "New calls to this number will ring for people in their browser instead of going to the agent.", action: "Ring in browser" }
+      : { title: `Send ${number.phone_number} to the agent?`, message: "New calls to this number will go to the agent and stop ringing for people in their browser.", action: "Route to agent" })) return;
     setAnswerModeSaving(routeId);
     setTransportStatus("");
     try {
@@ -2543,6 +2622,9 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
   const disableRoute = async (number: ConnectedNumber) => {
     if (!number.route) return;
     const routeId = number.route.id;
+    if (!await confirm(number.route.enabled
+      ? { title: `Disable inbound calls to ${number.phone_number}?`, message: "People who call this number will no longer be answered. Calls in progress continue.", action: "Disable inbound" }
+      : { title: `Enable inbound calls to ${number.phone_number}?`, message: "Calls to this number will be answered again, as its route says.", action: "Enable inbound" })) return;
     setRouteSaving(routeId);
     setTransportStatus("");
     try {
@@ -2558,6 +2640,10 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
 
   const setOutboundEnabled = async (scope: "number" | "connection" | "provider", value: string, enabled: boolean) => {
     const key = `${scope}:${value}`;
+    const from = scope === "number" ? value : scope === "connection" ? `every number on connection ${value}` : `every ${value} number`;
+    if (!await confirm(enabled
+      ? { title: "Enable outbound calls?", message: `Everyone in the project can place calls from ${from} again, unless another rule blocks it.`, action: "Enable outbound" }
+      : { title: "Disable outbound calls?", message: `Nobody in the project can place new calls from ${from}. Calls in progress and inbound calls continue.`, action: "Disable outbound" })) return;
     setOutboundSaving(key);setTransportStatus("");
     try {
       await postJSON(endpoint("/numbers/outbound-policy"),{scope,value,enabled});
@@ -2568,6 +2654,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
 
   return (
     <div className="h-full min-h-0 min-w-0 max-w-full flex flex-col bg-bg text-text">
+      {confirmDialog}
       <main className="min-h-0 flex-1 overflow-auto">
         <section className="border-b border-border">
           <header className="px-4 py-3 flex flex-wrap items-center gap-3 border-b border-border">
@@ -2601,7 +2688,6 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
             </button>
           </header>
 
-          <div className="px-4 py-2 space-y-2"><AutoAnswerSettings request={autoAnswerRequest} admin/><NetworkSettings request={networkRequest} admin/><TurnSettings request={turnRequest} admin/></div>
           <div className="px-4 py-2 flex flex-wrap gap-2">
             <button type="button" onClick={() => setSipSettings({route:"",label:"Project defaults"})} className="rounded border border-border px-2 py-1 text-xs">SIP media defaults</button>
             {providerStatuses.filter((p,i,list) => list.findIndex(item => item.provider === p.provider) === i).map(p => <button key={p.provider} type="button"
@@ -2645,8 +2731,8 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                   <div>Capabilities</div>
                   <div>Route</div>
                   <div>Assigned agent</div>
-                  <div>Mode</div>
                   <div>Transport</div>
+                  <div>Mode</div>
                   <div>Routing health</div>
                 </div>
                 {connectedNumbers.map((number) => (
@@ -2691,7 +2777,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                                 type="button"
                                 disabled={routeSaving === number.route.id}
                                 onClick={() => void disableRoute(number)}
-                                className="h-7 rounded border border-border px-2 text-xs hover:bg-bg-subtle disabled:opacity-40"
+                                className="h-7 shrink-0 whitespace-nowrap rounded border border-border px-2 text-xs hover:bg-bg-subtle disabled:opacity-40"
                               >
                                 {number.route.enabled ? "Disable inbound" : "Enable inbound"}
                               </button>
@@ -2846,7 +2932,7 @@ function NumbersView({ projectId, connection, accounts, choose }: NativePanelPro
                 <input
                   value={countries}
                   onChange={(event) => setCountries(event.target.value)}
-                  placeholder="EE, AT, DE"
+                  placeholder="Two-letter codes, e.g. FR, DE"
                   className="h-9 w-full rounded border border-border bg-bg px-3 text-sm outline-none focus:border-text-dim"
                 />
               </label>
@@ -3317,7 +3403,7 @@ function BundlesView({ projectId, connection }: ResourceProps) {
           <span className="truncate text-xs text-text-muted">{status}</span>
         </header>
         {bundles.map((bundle) => (
-          <button key={`${bundle.resource_kind ?? "verification"}:${bundle.sid}`} type="button" onClick={() => inspect(bundle.sid, bundle.resource_kind)} className={`w-full px-4 py-3 text-left border-b border-border/70 hover:bg-bg-subtle/60 ${selected?.bundle?.sid === bundle.sid ? "bg-bg-subtle" : ""}`}>
+          <button key={`${bundle.resource_kind ?? "verification"}:${bundle.sid}`} type="button" onClick={() => inspect(bundle.sid, bundle.resource_kind)} className={`w-full px-4 py-3 text-left border-b border-border/70 hover:bg-bg-subtle ${selected?.bundle?.sid === bundle.sid ? "bg-bg-subtle" : ""}`}>
             <div className="flex items-center justify-between gap-2">
               <span className="truncate text-sm font-medium">{bundle.friendly_name || bundle.sid}</span>
               <span className="shrink-0 text-xs text-text-muted">{bundle.status || "unknown"}</span>
@@ -3511,14 +3597,12 @@ const NODE_LABELS: Record<string, string> = {
   voicemail: "Voicemail", reject: "Reject", hangup: "Hang up",
 };
 
-type GuidedRouteKind = "browser" | "team" | "ai" | "menu" | "hours";
-
 const GUIDED_ROUTE_OPTIONS: Array<{ id: GuidedRouteKind; title: string; description: string }> = [
-  { id: "browser", title: "Ring in browsers", description: "Notify signed-in operators and let the first person answer." },
-  { id: "team", title: "Ring a team", description: "Ring several saved destinations together or in order." },
-  { id: "ai", title: "Connect to AI", description: "Let an Apteva agent answer immediately with your instructions." },
-  { id: "menu", title: "Phone menu", description: "Ask callers to press a key and route each choice." },
-  { id: "hours", title: "Business hours", description: "Route calls during opening hours and close the line afterwards." },
+  { id: "browser", title: GUIDED_TITLES.browser, description: "Notify signed-in operators and let the first person answer." },
+  { id: "team", title: GUIDED_TITLES.team, description: "Ring several saved destinations together or in order." },
+  { id: "ai", title: GUIDED_TITLES.ai, description: "Let an Apteva agent answer immediately with your instructions." },
+  { id: "menu", title: GUIDED_TITLES.menu, description: "Ask callers to press a key and route each choice." },
+  { id: "hours", title: GUIDED_TITLES.hours, description: "Route calls during opening hours and close the line afterwards." },
 ];
 
 function routingFlowSummary(flow?: RoutingFlow) {
@@ -3537,7 +3621,8 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
   const [kind, setKind] = useState<GuidedRouteKind>("browser");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [status, setStatus] = useState("");
+  const [status, setStatusLine] = useState<{ text: string; ok: boolean } | null>(null);
+  const setStatus = useCallback((text: string, ok = false) => setStatusLine(text ? { text, ok } : null), []);
   const [browserName, setBrowserName] = useState("Browser operators");
   const [aiDestination, setAIDestination] = useState("");
   const [aiAgentID, setAIAgentID] = useState("");
@@ -3606,10 +3691,7 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
   const resolveDestination = async (id: string) => id === "__browser__" || !id ? ensureBrowserDestination() : id;
 
   const buildDefinition = async (): Promise<RoutingDraft> => {
-    if (kind === "browser") {
-      const destinationId = await ensureBrowserDestination();
-      return { entry: "answer", nodes: [{ id: "answer", type: "destination", label: "Ring browser operators", config: { destination_id: destinationId } }] };
-    }
+    if (kind === "browser") return guidedDefinition(kind, { destination: await ensureBrowserDestination() });
     if (kind === "ai") {
       let destinationId = aiDestination;
       if (!destinationId) {
@@ -3617,31 +3699,19 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
         const destination = await postJSON<RoutingDestination>(api("/routing/destinations/save"), { name: "AI receptionist", kind: "ai", config: { agent_id: Number(aiAgentID), directive: aiDirective.trim() }, enabled: true });
         destinationId = destination.id;
       }
-      return { entry: "answer", nodes: [{ id: "answer", type: "destination", label: "AI answers", config: { destination_id: destinationId } }] };
+      return guidedDefinition(kind, { destination: destinationId });
     }
     if (kind === "team") {
       if (!teamMembers.length) throw new Error("Choose at least one team member.");
       const members = [...new Set(await Promise.all(teamMembers.map(resolveDestination)))];
-      const group = await postJSON<RoutingGroup>(api("/routing/ring-groups/save"), { name: `${selectedLabel || "Numbers"} team`, strategy: teamStrategy, timeout_sec: 20, members: members.map((destination_id,index) => ({ destination_id, enabled: true, priority:teamStrategy==="priority"?index:0 })) });
-      return { entry: "team", nodes: [{ id: "team", type: "ring_group", label: "Ring the team", config: { ring_group_id: group.id } }] };
+      // The same team chosen again keeps its ring group.
+      const same = snapshot.ring_groups.find((group) => group.enabled && group.strategy === teamStrategy && group.timeout_sec === 20
+        && group.members.every((member) => member.enabled && !member.timeout_sec) && group.members.map((member) => member.destination_id).join() === members.join());
+      const group = same ?? await postJSON<RoutingGroup>(api("/routing/ring-groups/save"), { name: `${selectedLabel || "Numbers"} team`, strategy: teamStrategy, timeout_sec: 20, members: members.map((destination_id,index) => ({ destination_id, enabled: true, priority:teamStrategy==="priority"?index:0 })) });
+      return guidedDefinition(kind, { group: group.id });
     }
-    if (kind === "menu") {
-      const one = await resolveDestination(menuOne);
-      const two = await resolveDestination(menuTwo);
-      return { entry: "menu", nodes: [
-        { id: "menu", type: "dtmf_menu", label: "Choose a department", config: { prompt: menuPrompt }, branches: { "1": "option_1", "2": "option_2", default: "end" } },
-        { id: "option_1", type: "destination", label: "Key 1", config: { destination_id: one } },
-        { id: "option_2", type: "destination", label: "Key 2", config: { destination_id: two } },
-        { id: "end", type: "hangup", label: "End call" },
-      ] };
-    }
-    const destinationId = await resolveDestination(hoursDestination);
-    return { entry: "hours", nodes: [
-      { id: "hours", type: "schedule", label: "Business hours", config: { timezone, days: ["mon", "tue", "wed", "thu", "fri"], start: openAt, end: closeAt }, branches: { open: "answer", closed: "closed" } },
-      { id: "answer", type: "destination", label: "Open: answer", config: { destination_id: destinationId } },
-      { id: "closed", type: "announcement", label: "Closed message", config: { text: "We are currently closed. Please call again during business hours." }, next: "end" },
-      { id: "end", type: "hangup", label: "End call" },
-    ] };
+    if (kind === "menu") return guidedDefinition(kind, { prompt: menuPrompt, one: await resolveDestination(menuOne), two: await resolveDestination(menuTwo) });
+    return guidedDefinition(kind, { destination: await resolveDestination(hoursDestination), timezone, start: openAt, end: closeAt });
   };
 
   const activate = async () => {
@@ -3650,14 +3720,16 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
     try {
       const definition = await buildDefinition();
       const shared = selectedRoutes.length === 1 && snapshot.routes.filter((route) => route.flow_id && route.flow_id === selectedRoute.flow_id).length > 1;
-      const editableFlowId = selectedRoutes.length === 1 && selectedRoute.flow_id && !shared ? selectedRoute.flow_id : "";
-      const title = `${selectedLabel} · ${GUIDED_ROUTE_OPTIONS.find((option) => option.id === kind)?.title || "Routing"}`;
-      const saved = await postJSON<RoutingFlow>(api("/routing/flows/save"), { id: editableFlowId, name: title, description: `Shared routing for ${selectedLabel}`, draft: definition });
+      const current = selectedRoutes.length === 1 ? snapshot.flows.find((flow) => flow.id === selectedRoute.flow_id) : undefined;
+      // Only a flow this page or the system made is updated in place. One made
+      // or changed in the advanced editor stays as it is, beside the new flow.
+      const replaceable = current && !shared && (current.generated || isGuidedFlow(current));
+      const saved = await postJSON<RoutingFlow>(api("/routing/flows/save"), { id: replaceable ? current.id : "", name: guidedName(selectedLabel, kind), description: guidedDescription(selectedLabel), draft: definition });
       const published = await postJSON<{ valid: boolean; errors?: string[] }>(api("/routing/flows/publish"), { id: saved.id });
       if (!published.valid) throw new Error((published.errors || ["This routing could not be activated."]).join(" · "));
       const variablesByRoute = selectedRoutes.length === 1 ? { [selectedRoute.id]: { ...numberVariables, tags: numberVariables.tags.split(",").map((tag) => tag.trim()).filter(Boolean) } } : {};
       await postJSON<RoutingBulkValidation>(api("/routing/flows/numbers/assign"), { route_ids: routeIds, flow_id: saved.id, variables_by_route: variablesByRoute });
-      setStatus(`Routing is active for ${selectedLabel}.`);
+      setStatus(`Routing is active for ${selectedLabel}.${current && !replaceable && !shared ? ` The flow “${current.name}” is unchanged under Advanced flows.` : ""}`, true);
       await load();
     } catch (error) {
       setStatus((error as Error).message || "Could not activate routing");
@@ -3672,7 +3744,7 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
     try {
       const variablesByRoute = selectedRoutes.length === 1 ? { [selectedRoute.id]: { ...numberVariables, tags: numberVariables.tags.split(",").map((tag) => tag.trim()).filter(Boolean) } } : {};
       await postJSON(api("/routing/flows/numbers/assign"), { route_ids: routeIds, flow_id: flow.id, variables_by_route: variablesByRoute });
-      setStatus(`${flow.name} is now active for ${selectedLabel}.`);
+      setStatus(`${flow.name} is now active for ${selectedLabel}.`, true);
       await load();
     } catch (error) { setStatus((error as Error).message || "Could not activate this flow"); }
     finally { setBusy(false); }
@@ -3692,7 +3764,7 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
       const removals = currentlyAssigned.filter((routeId) => !managedRouteIds.includes(routeId));
       if (additions.length) await postJSON(api("/routing/flows/numbers/assign"), { flow_id: flow.id, route_ids: additions });
       if (removals.length) await postJSON(api("/routing/flows/numbers/unassign"), { flow_id: flow.id, route_ids: removals });
-      setStatus(`${flow.name} now serves ${managedRouteIds.length} ${managedRouteIds.length === 1 ? "number" : "numbers"}.`);
+      setStatus(`${flow.name} now serves ${managedRouteIds.length} ${managedRouteIds.length === 1 ? "number" : "numbers"}.`, true);
       setManagedFlowId("");
       await load();
     } catch (error) { setStatus((error as Error).message || "Could not update assigned numbers"); }
@@ -3705,7 +3777,7 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
       const copy = await postJSON<RoutingFlow>(api("/routing/flows/save"), { name: `${flow.name} copy`, description: flow.description || "", draft: flow.draft });
       const published = await postJSON<{ valid: boolean; errors?: string[] }>(api("/routing/flows/publish"), { id: copy.id });
       if (!published.valid) throw new Error((published.errors || ["Could not publish the copy."]).join(" · "));
-      setStatus(`${copy.name} was created without changing live numbers.`);
+      setStatus(`${copy.name} was created without changing live numbers.`, true);
       await load();
     } catch (error) { setStatus((error as Error).message || "Could not duplicate flow"); }
     finally { setBusy(false); }
@@ -3714,12 +3786,12 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
   if (loading) return <div className="flex h-full items-center justify-center text-sm text-text-muted">Loading call routing…</div>;
   if (!snapshot.routes.length) return (
     <div className="flex h-full items-center justify-center p-6">
-      <div className="max-w-lg rounded-lg border border-border bg-bg-subtle/20 p-6 text-center">
+      <div className="max-w-lg rounded-lg border border-border bg-bg-subtle/40 p-6 text-center">
         <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-full border border-border text-lg">1</div>
         <h2 className="text-lg font-semibold">Connect an inbound number first</h2>
         <p className="mt-2 text-sm leading-6 text-text-muted">Routing is configured per number. Add or configure a number, then return here to choose where its calls should go.</p>
         <button type="button" onClick={onOpenNumbers} className="mt-4 h-9 rounded bg-accent px-4 text-sm font-medium text-bg">Open Numbers</button>
-        {status ? <p className="mt-3 text-xs text-error">{status}</p> : null}
+        {status ? <p className="mt-3 text-xs text-error">{status.text}</p> : null}
       </div>
     </div>
   );
@@ -3738,16 +3810,16 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
             {snapshot.routes.map((route) => {
               const flow = snapshot.flows.find((item) => item.id === route.flow_id);
               const checked = routeIds.includes(route.id);
-              return <label key={route.id} className={`cursor-pointer rounded-lg border p-3 text-left transition ${checked ? "border-accent bg-accent/5" : "border-border hover:bg-bg-subtle/50"}`}><div className="flex items-center gap-2"><input type="checkbox" checked={checked} onChange={(event) => { setRouteIds(event.target.checked ? [...routeIds, route.id] : routeIds.filter((id) => id !== route.id)); setStatus(""); }} /><span className="font-mono text-sm font-semibold">{route.phone_number}</span>{route.carrier ? <span className="ml-auto text-xs capitalize text-text-dim">{route.carrier}</span> : null}</div><div className="mt-1 flex items-center gap-2 pl-5 text-xs"><span className={`h-2 w-2 rounded-full ${flow?.published_version_id ? "bg-success" : "bg-text-dim"}`} /><span className="truncate text-text-muted">{routingFlowSummary(flow)}</span></div></label>;
+              return <label key={route.id} className={`cursor-pointer rounded-lg border p-3 text-left transition ${checked ? "border-accent bg-accent/5" : "border-border hover:bg-bg-subtle"}`}><div className="flex items-center gap-2"><input type="checkbox" checked={checked} onChange={(event) => { setRouteIds(event.target.checked ? [...routeIds, route.id] : routeIds.filter((id) => id !== route.id)); setStatus(""); }} /><span className="font-mono text-sm font-semibold">{route.phone_number}</span>{route.carrier ? <span className="ml-auto text-xs capitalize text-text-dim">{route.carrier}</span> : null}</div><div className="mt-1 flex items-center gap-2 pl-5 text-xs"><span className={`h-2 w-2 rounded-full ${flow?.published_version_id ? "bg-success" : "bg-text-dim"}`} /><span className="truncate text-text-muted">{routingFlowSummary(flow)}</span></div></label>;
             })}
           </div>
-          {selectedRoutes.length === 1 ? <details className="mt-3 rounded border border-border bg-bg-subtle/20 p-3"><summary className="cursor-pointer text-xs font-medium">Optional settings for {selectedRoute.phone_number}</summary><p className="mt-2 text-xs text-text-muted">These values belong to this number even when it shares a flow. Advanced flows can use templates such as {"{{number.brand}}"}.</p><div className="mt-3 grid gap-3 md:grid-cols-2"><Field label="Internal name" value={numberVariables.alias} onChange={(alias) => setNumberVariables({ ...numberVariables, alias })} /><Field label="Brand" value={numberVariables.brand} onChange={(brand) => setNumberVariables({ ...numberVariables, brand })} /><Field label="Locale" value={numberVariables.locale} onChange={(locale) => setNumberVariables({ ...numberVariables, locale })} /><Field label="Timezone" value={numberVariables.timezone} onChange={(timezone) => setNumberVariables({ ...numberVariables, timezone })} /><Field label="Greeting override" value={numberVariables.greeting} onChange={(greeting) => setNumberVariables({ ...numberVariables, greeting })} /><Field label="Tags (comma separated)" value={numberVariables.tags} onChange={(tags) => setNumberVariables({ ...numberVariables, tags })} /><label className="block"><span className="mb-1 block text-xs text-text-muted">Recording</span><select value={numberVariables.recording_mode} onChange={(event) => setNumberVariables({ ...numberVariables, recording_mode: event.target.value })} className="h-9 w-full rounded border border-border bg-bg px-3 text-sm"><option value="inherit">Use project default</option><option value="off">Never record</option><option value="always">Always record</option></select></label></div></details> : null}
+          {selectedRoutes.length === 1 ? <details className="mt-3 rounded border border-border bg-bg-subtle/40 p-3"><summary className="cursor-pointer text-xs font-medium">Optional settings for {selectedRoute.phone_number}</summary><p className="mt-2 text-xs text-text-muted">These values belong to this number even when it shares a flow. Advanced flows can use templates such as {"{{number.brand}}"}.</p><div className="mt-3 grid gap-3 md:grid-cols-2"><Field label="Internal name" value={numberVariables.alias} onChange={(alias) => setNumberVariables({ ...numberVariables, alias })} /><Field label="Brand" value={numberVariables.brand} onChange={(brand) => setNumberVariables({ ...numberVariables, brand })} /><Field label="Locale" value={numberVariables.locale} onChange={(locale) => setNumberVariables({ ...numberVariables, locale })} /><Field label="Timezone" value={numberVariables.timezone} onChange={(timezone) => setNumberVariables({ ...numberVariables, timezone })} /><Field label="Greeting override" value={numberVariables.greeting} onChange={(greeting) => setNumberVariables({ ...numberVariables, greeting })} /><Field label="Tags (comma separated)" value={numberVariables.tags} onChange={(tags) => setNumberVariables({ ...numberVariables, tags })} /><label className="block"><span className="mb-1 block text-xs text-text-muted">Recording</span><select value={numberVariables.recording_mode} onChange={(event) => setNumberVariables({ ...numberVariables, recording_mode: event.target.value })} className="h-9 w-full rounded border border-border bg-bg px-3 text-sm"><option value="inherit">Use project default</option><option value="off">Never record</option><option value="always">Always record</option></select></label></div></details> : null}
         </section>
 
         <section className="mt-4 rounded-lg border border-border p-4">
           <div className="flex items-center gap-3"><span className="flex h-7 w-7 items-center justify-center rounded-full bg-accent text-sm font-semibold text-bg">2</span><div><h2 className="text-sm font-semibold">What should happen when someone calls?</h2><p className="text-xs text-text-muted">You can change this later without changing the phone number.</p></div></div>
           <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {GUIDED_ROUTE_OPTIONS.map((option) => <button type="button" key={option.id} onClick={() => { setKind(option.id); setStatus(""); }} className={`rounded-lg border p-3 text-left ${kind === option.id ? "border-accent bg-accent/5" : "border-border hover:bg-bg-subtle/50"}`}><div className="text-sm font-semibold">{option.title}</div><p className="mt-1 text-xs leading-5 text-text-muted">{option.description}</p></button>)}
+            {GUIDED_ROUTE_OPTIONS.map((option) => <button type="button" key={option.id} onClick={() => { setKind(option.id); setStatus(""); }} className={`rounded-lg border p-3 text-left ${kind === option.id ? "border-accent bg-accent/5" : "border-border hover:bg-bg-subtle"}`}><div className="text-sm font-semibold">{option.title}</div><p className="mt-1 text-xs leading-5 text-text-muted">{option.description}</p></button>)}
           </div>
 
           <div className="mt-4 rounded-lg bg-bg-subtle/30 p-4">
@@ -3761,13 +3833,13 @@ function GuidedRoutingView({ projectId, onOpenNumbers, onOpenAdvanced }: Pick<Na
 
         <section className="mt-4 rounded-lg border border-border p-4">
           <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-3"><span className="flex h-7 w-7 items-center justify-center rounded-full bg-accent text-sm font-semibold text-bg">3</span><div><h2 className="text-sm font-semibold">Activate for {selectedRoutes.length ? selectedLabel : "selected numbers"}</h2><p className="text-xs text-text-muted">All selected numbers are validated first. If one is incompatible, none are changed.</p></div></div><button type="button" disabled={busy || !selectedRoutes.length} onClick={activate} className="h-10 rounded bg-accent px-5 text-sm font-semibold text-bg disabled:opacity-50">{busy ? "Activating…" : `Activate for ${selectedRoutes.length || 0}`}</button></div>
-          {status ? <div className={`mt-3 rounded border px-3 py-2 text-sm ${status.includes("active") || status.includes("now") ? "border-success/30 bg-success/5 text-success" : "border-error/30 bg-error/5 text-error"}`}>{status}</div> : null}
+          {status ? <div role={status.ok ? "status" : "alert"} className={`mt-3 rounded border px-3 py-2 text-sm ${status.ok ? "border-success/30 bg-success/5 text-success" : "border-error/30 bg-error/5 text-error"}`}>{status.text}</div> : null}
         </section>
 
         {publishedFlows.length ? <section className="mt-6"><div className="flex items-end justify-between gap-3"><div><h2 className="text-sm font-semibold">Reusable flows</h2><p className="mt-1 text-xs text-text-muted">One IVR can serve any number of inbound lines. Publishing it updates future calls on every assigned number.</p></div><button type="button" onClick={onOpenAdvanced} className="text-xs text-accent hover:underline">Manage all flows</button></div><div className="mt-2 space-y-2">{publishedFlows.map((flow) => {
           const assigned = snapshot.routes.filter((route) => route.flow_id === flow.id);
           const activeForEverySelected = selectedRoutes.length > 0 && selectedRoutes.every((route) => route.flow_id === flow.id);
-          return <div key={flow.id} className="rounded-lg border border-border p-3"><div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><div className="flex items-center gap-2"><span className="truncate text-sm font-medium">{flow.name}</span>{activeForEverySelected ? <span className="rounded bg-success/10 px-1.5 py-0.5 text-xs text-success">Selected numbers use this</span> : null}</div><p className="mt-1 text-xs text-text-muted">{routingFlowSummary(flow)} · {assigned.length} {assigned.length === 1 ? "number" : "numbers"}</p><div className="mt-2 flex flex-wrap gap-1">{assigned.length ? assigned.map((route) => <span key={route.id} className="rounded bg-bg-subtle px-1.5 py-0.5 font-mono text-xs text-text-muted">{route.phone_number}</span>) : <span className="text-xs text-text-dim">Not assigned yet</span>}</div></div><div className="flex flex-wrap gap-2"><button type="button" disabled={busy || !selectedRoutes.length || activeForEverySelected} onClick={() => void usePublishedFlow(flow)} className="h-8 rounded border border-border px-2 text-xs disabled:opacity-50">Use for selected</button><button type="button" disabled={busy} onClick={() => openNumberManager(flow)} className="h-8 rounded border border-border px-2 text-xs">Manage numbers</button><button type="button" disabled={busy} onClick={() => void duplicateFlow(flow)} className="h-8 rounded border border-border px-2 text-xs">Duplicate</button></div></div>{managedFlowId === flow.id ? <div className="mt-3 rounded border border-border bg-bg-subtle/20 p-3"><div className="flex flex-wrap gap-2">{snapshot.routes.map((route) => <label key={route.id} className="flex cursor-pointer items-center gap-2 rounded border border-border bg-bg px-2 py-1.5 text-xs"><input type="checkbox" checked={managedRouteIds.includes(route.id)} onChange={(event) => setManagedRouteIds(event.target.checked ? [...managedRouteIds, route.id] : managedRouteIds.filter((id) => id !== route.id))} /><span className="font-mono">{route.phone_number}</span>{route.flow_id && route.flow_id !== flow.id ? <span className="text-warn">moves from another flow</span> : null}</label>)}</div><div className="mt-3 flex items-center justify-between gap-3"><p className="text-xs text-text-muted">Changing these assignments does not alter the flow itself.</p><button type="button" disabled={busy} onClick={() => void saveManagedNumbers(flow)} className="h-8 rounded bg-accent px-3 text-xs font-medium text-bg">Save number assignments</button></div></div> : null}</div>;
+          return <div key={flow.id} className="rounded-lg border border-border p-3"><div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><div className="flex items-center gap-2"><span className="truncate text-sm font-medium">{flow.name}</span>{activeForEverySelected ? <span className="rounded bg-success/10 px-1.5 py-0.5 text-xs text-success">Selected numbers use this</span> : null}</div><p className="mt-1 text-xs text-text-muted">{routingFlowSummary(flow)} · {assigned.length} {assigned.length === 1 ? "number" : "numbers"}</p><div className="mt-2 flex flex-wrap gap-1">{assigned.length ? assigned.map((route) => <span key={route.id} className="rounded bg-bg-subtle px-1.5 py-0.5 font-mono text-xs text-text-muted">{route.phone_number}</span>) : <span className="text-xs text-text-dim">Not assigned yet</span>}</div></div><div className="flex flex-wrap gap-2"><button type="button" disabled={busy || !selectedRoutes.length || activeForEverySelected} onClick={() => void usePublishedFlow(flow)} className="h-8 rounded border border-border px-2 text-xs disabled:opacity-50">Use for selected</button><button type="button" disabled={busy} onClick={() => openNumberManager(flow)} className="h-8 rounded border border-border px-2 text-xs">Manage numbers</button><button type="button" disabled={busy} onClick={() => void duplicateFlow(flow)} className="h-8 rounded border border-border px-2 text-xs">Duplicate</button></div></div>{managedFlowId === flow.id ? <div className="mt-3 rounded border border-border bg-bg-subtle/40 p-3"><div className="flex flex-wrap gap-2">{snapshot.routes.map((route) => <label key={route.id} className="flex cursor-pointer items-center gap-2 rounded border border-border bg-bg px-2 py-1.5 text-xs"><input type="checkbox" checked={managedRouteIds.includes(route.id)} onChange={(event) => setManagedRouteIds(event.target.checked ? [...managedRouteIds, route.id] : managedRouteIds.filter((id) => id !== route.id))} /><span className="font-mono">{route.phone_number}</span>{route.flow_id && route.flow_id !== flow.id ? <span className="text-warn">moves from another flow</span> : null}</label>)}</div><div className="mt-3 flex items-center justify-between gap-3"><p className="text-xs text-text-muted">Changing these assignments does not alter the flow itself.</p><button type="button" disabled={busy} onClick={() => void saveManagedNumbers(flow)} className="h-8 rounded bg-accent px-3 text-xs font-medium text-bg">Save number assignments</button></div></div> : null}</div>;
         })}</div></section> : null}
       </div>
     </div>
@@ -3778,18 +3850,29 @@ function DestinationSelect({ label, value, onChange, destinations }: { label: st
   return <label className="block"><span className="mb-1 block text-xs text-text-muted">{label}</span><select value={value} onChange={(event) => onChange(event.target.value)} className="h-9 w-full rounded border border-border bg-bg px-2 text-sm"><option value="__browser__">Browser operators</option>{destinations.filter((item) => item.kind !== "browser").map((item) => <option key={item.id} value={item.id}>{item.name} · {item.kind}</option>)}</select></label>;
 }
 
-function RoutingView({ projectId, onOpenNumbers }: NativePanelProps & { onOpenNumbers: () => void }) {
+/** Set while leaving the screen would lose work; answers whether to leave. */
+type LeaveGuard = React.RefObject<(() => Promise<boolean>) | null>;
+
+function RoutingView({ projectId, onOpenNumbers, leaveGuard }: NativePanelProps & { onOpenNumbers: () => void; leaveGuard: LeaveGuard }) {
   const [advanced, setAdvanced] = useState(false);
-  if (advanced) return <div className="flex h-full min-h-0 flex-col"><div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-4"><div><span className="text-sm font-semibold">Advanced flow editor</span><span className="ml-2 text-xs text-text-muted">Draft, simulate and publish IVRs and team ringing.</span></div><button type="button" onClick={() => setAdvanced(false)} className="h-8 rounded border border-border px-3 text-xs">Back to guided setup</button></div><div className="min-h-0 flex-1"><AdvancedRoutingEditor projectId={projectId} /></div></div>;
+  const back = async () => { if (!leaveGuard.current || await leaveGuard.current()) setAdvanced(false); };
+  if (advanced) return <div className="flex h-full min-h-0 flex-col"><div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2"><div className="min-w-0"><span className="mr-2 text-sm font-semibold">Advanced flow editor</span><span className="text-xs text-text-muted">Draft, simulate and publish IVRs and team ringing.</span></div><button type="button" onClick={() => void back()} className="h-8 rounded border border-border px-3 text-xs">Back to guided setup</button></div><div className="min-h-0 flex-1"><AdvancedRoutingEditor projectId={projectId} leaveGuard={leaveGuard} /></div></div>;
   return <GuidedRoutingView projectId={projectId} onOpenNumbers={onOpenNumbers} onOpenAdvanced={() => setAdvanced(true)} />;
 }
 
-function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">) {
+const newLineDraft: RoutingDraft = { entry: "hangup", nodes: [{ id: "hangup", type: "hangup", label: "End call" }] };
+
+function AdvancedRoutingEditor({ projectId, leaveGuard }: Pick<NativePanelProps,"projectId"> & { leaveGuard: LeaveGuard }) {
+  const layout = usePanelWidth();
+  const { confirm, confirmDialog } = useConfirm();
   const [snapshot, setSnapshot] = useState<RoutingSnapshot>({ flows: [], destinations: [], ring_groups: [], routes: [], node_types: [] });
   const [selectedId, setSelectedId] = useState("");
-  const [draft, setDraft] = useState<RoutingDraft>({ entry: "hangup", nodes: [{ id: "hangup", type: "hangup", label: "End call" }] });
+  const [draft, setDraft] = useState<RoutingDraft>(newLineDraft);
   const [flowName, setFlowName] = useState("Main line");
   const [description, setDescription] = useState("");
+  // What is saved, to tell whether the editor holds anything more.
+  const [stored, setStored] = useState<{ name: string; description: string; draft: RoutingDraft }>({ name: "Main line", description: "", draft: newLineDraft });
+  const dirty = flowName !== stored.name || description !== stored.description || !sameDraft(draft, stored.draft);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const [simulation, setSimulation] = useState<RoutingSimulation | null>(null);
@@ -3808,6 +3891,10 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
   const [memberSettings,setMemberSettings]=useState<Record<string,{timeout_sec?:number;priority?:number}>>({});
 
   const api = useCallback((path: string) => `${API}${path}${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`, [projectId]);
+  const edit = (flow: Pick<RoutingFlow, "id" | "name" | "description" | "draft">) => {
+    setSelectedId(flow.id); setFlowName(flow.name); setDescription(flow.description || ""); setDraft(flow.draft);
+    setStored({ name: flow.name, description: flow.description || "", draft: flow.draft });
+  };
   const load = useCallback(async (preferred = "", resourcesOnly = false) => {
     try {
       const res = await fetch(api("/routing/snapshot"), { credentials: "same-origin" });
@@ -3818,7 +3905,7 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
       const id = preferred || selectedId || data.flows.find((flow) => !flow.generated)?.id || data.flows[0]?.id || "";
       if (id) {
         const flow = data.flows.find((item) => item.id === id);
-        if (flow) { setSelectedId(flow.id); setFlowName(flow.name); setDescription(flow.description || ""); setDraft(flow.draft); }
+        if (flow) edit(flow);
       }
       setRouteIds((current) => {
         const retained = current.filter((routeId) => data.routes.some((route) => route.id === routeId));
@@ -3829,32 +3916,52 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
 
   useEffect(() => { void load(); }, [projectId]);
 
-  const selectFlow = (flow: RoutingFlow) => {
-    setSelectedId(flow.id); setFlowName(flow.name); setDescription(flow.description || "");
-    setDraft(flow.draft); setSimulation(null); setStatus("");
+  const mayLeave = async () => !dirty || confirm({
+    title: "Leave without saving?", message: `Your changes to “${flowName}” are not saved and will be lost.`, action: "Discard changes",
+  });
+  useEffect(() => {
+    leaveGuard.current = dirty ? mayLeave : null;
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => { leaveGuard.current = null; window.removeEventListener("beforeunload", warn); };
+  }, [dirty, flowName, leaveGuard]);
+  const selectFlow = async (flow: RoutingFlow) => {
+    if (flow.id === selectedId || !await mayLeave()) return;
+    edit(flow); setSimulation(null); setStatus("");
   };
-  const newFlow = () => {
+  const newFlow = async () => {
+    if (!await mayLeave()) return;
     const first = snapshot.destinations.find((item) => item.enabled);
     const node: RoutingNode = first
       ? { id: "answer", type: "destination", label: first.name, config: { destination_id: first.id } }
       : { id: "hangup", type: "hangup", label: "End call" };
-    setSelectedId(""); setFlowName("New call flow"); setDescription(""); setDraft({ entry: node.id, nodes: [node] }); setSimulation(null); setStatus("New draft");
+    edit({ id: "", name: "New call flow", description: "", draft: { entry: node.id, nodes: [node] } });
+    setSimulation(null); setStatus("New draft");
+  };
+  // Saves what is on screen and answers the flow's ID. The editor keeps its
+  // content, so anything typed meanwhile stays and still counts as unsaved.
+  const save = async () => {
+    const saving = { name: flowName, description, draft };
+    const saved = await postJSON<RoutingFlow>(api("/routing/flows/save"), { id: selectedId, ...saving });
+    setSelectedId(saved.id); setStored(saving);
+    return saved.id;
   };
   const saveFlow = async () => {
     setBusy(true);
     try {
-      const saved = await postJSON<RoutingFlow>(api("/routing/flows/save"), { id: selectedId, name: flowName, description, draft });
-      setSelectedId(saved.id); setStatus("Draft saved"); await load(saved.id);
+      const id = await save();
+      setStatus("Draft saved"); await load(id, true);
     } catch (error) { setStatus((error as Error).message || "Could not save flow"); } finally { setBusy(false); }
   };
   const publish = async () => {
-    if (!selectedId) { setStatus("Save the draft before publishing"); return; }
     setBusy(true);
     try {
-      const result = await postJSON<{ valid: boolean; errors?: string[]; version?: { id: string } }>(api("/routing/flows/publish"), { id: selectedId });
-      setStatus(result.valid ? `Published ${result.version?.id || "new version"}` : (result.errors || []).join(" · "));
-      await load(selectedId);
-    } catch (error) { setStatus((error as Error).message || "Could not publish flow"); } finally { setBusy(false); }
+      const id = dirty || !selectedId ? await save() : selectedId;
+      const result = await postJSON<{ valid: boolean; errors?: string[]; version?: { id: string } }>(api("/routing/flows/publish"), { id });
+      setStatus(result.valid ? `Published ${result.version?.id || "new version"}` : `Not published. ${(result.errors || []).join(" · ")}`);
+      await load(id, true);
+    } catch (error) { setStatus(`Not published. ${(error as Error).message || "Could not publish flow"}`); } finally { setBusy(false); }
   };
   const simulate = async () => {
     setBusy(true);
@@ -3866,7 +3973,7 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
   const assign = async () => {
     if (!routeIds.length || !selectedId) return;
     setBusy(true);
-    try { await postJSON(api("/routing/flows/numbers/assign"), { route_ids: routeIds, flow_id: selectedId }); setStatus(`Published flow assigned to ${routeIds.length} ${routeIds.length === 1 ? "number" : "numbers"}`); await load(selectedId); }
+    try { await postJSON(api("/routing/flows/numbers/assign"), { route_ids: routeIds, flow_id: selectedId }); setStatus(`Published flow assigned to ${routeIds.length} ${routeIds.length === 1 ? "number" : "numbers"}`); await load(selectedId, true); }
     catch (error) { setStatus((error as Error).message || "Could not assign flow"); } finally { setBusy(false); }
   };
 
@@ -3909,29 +4016,31 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
   };
 
   const selected = snapshot.flows.find((flow) => flow.id === selectedId);
+  const columns = layout.width >= 1088; // 17 + 30 + 21 rem; stacked below that.
   return (
-    <div className="h-full min-h-0 grid bg-bg text-text" style={{ gridTemplateColumns: "17rem minmax(30rem,1fr) 21rem" }}>
-      <aside className="min-h-0 overflow-auto border-r border-border">
+    <div ref={layout.ref} className={`h-full min-h-0 bg-bg text-text ${columns ? "grid" : "overflow-auto"}`} style={columns ? { gridTemplateColumns: "17rem minmax(30rem,1fr) 21rem" } : undefined}>
+      {confirmDialog}
+      <aside aria-label="Call flows" className={`min-h-0 overflow-auto border-border ${columns ? "border-r" : "border-b"}`} style={columns ? undefined : { maxHeight: "16rem" }}>
         <div className="sticky top-0 z-10 border-b border-border bg-bg p-3">
-          <div className="flex items-center justify-between gap-2"><div><h2 className="text-sm font-semibold">Call flows</h2><p className="text-xs text-text-muted">Published versions route live calls.</p></div><button type="button" onClick={newFlow} className="h-8 rounded border border-border px-2 text-xs">New</button></div>
+          <div className="flex items-center justify-between gap-2"><div><h2 className="text-sm font-semibold">Call flows</h2><p className="text-xs text-text-muted">Published versions route live calls.</p></div><button type="button" onClick={() => void newFlow()} className="h-8 rounded border border-border px-2 text-xs">New</button></div>
         </div>
         {snapshot.flows.map((flow) => (
-          <button type="button" key={flow.id} onClick={() => selectFlow(flow)} className={`w-full border-b border-border/70 p-3 text-left hover:bg-bg-subtle/60 ${selectedId === flow.id ? "bg-bg-subtle" : ""}`}>
+          <button type="button" key={flow.id} onClick={() => void selectFlow(flow)} className={`w-full border-b border-border/70 p-3 text-left hover:bg-bg-subtle ${selectedId === flow.id ? "bg-bg-subtle" : ""}`}>
             <div className="flex items-center justify-between gap-2"><span className="truncate text-sm font-medium">{flow.name}</span><span className={`rounded border px-1.5 py-0.5 text-xs ${flow.published_version_id ? "border-success/30 bg-success/10 text-success" : "border-border text-text-muted"}`}>{flow.published_version_id ? "Live" : "Draft"}</span></div>
-            <div className="mt-1 truncate text-xs text-text-dim">{flow.generated ? "Existing route" : `${flow.draft.nodes.length} nodes`} · {snapshot.routes.filter((route) => route.flow_id === flow.id).length} numbers</div>
+            <div className="mt-1 truncate text-xs text-text-dim">{flow.generated ? "Existing route" : `${flow.draft.nodes.length} ${flow.draft.nodes.length === 1 ? "step" : "steps"}`} · {((count) => `${count} ${count === 1 ? "number" : "numbers"}`)(snapshot.routes.filter((route) => route.flow_id === flow.id).length)}</div>
           </button>
         ))}
       </aside>
 
-      <main className="min-h-0 overflow-auto">
+      <main className={columns ? "min-h-0 overflow-auto" : ""}>
         <header className="sticky top-0 z-10 border-b border-border bg-bg p-3">
           <div className="flex flex-wrap items-end gap-2">
-            <div className="min-w-0 flex-1"><input value={flowName} onChange={(event) => setFlowName(event.target.value)} className="h-8 w-full bg-transparent text-base font-semibold outline-none" aria-label="Flow name" /><input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Describe when this flow should be used" className="h-7 w-full bg-transparent text-xs text-text-muted outline-none" /></div>
-            <button type="button" disabled={busy} onClick={simulate} className="h-8 rounded border border-border px-3 text-xs disabled:opacity-50">Simulate</button>
+            <div className="min-w-0 flex-1" style={{ minWidth: "12rem" }}><input value={flowName} onChange={(event) => setFlowName(event.target.value)} className="h-8 w-full bg-transparent text-base font-semibold outline-none" aria-label="Flow name" /><input value={description} onChange={(event) => setDescription(event.target.value)} aria-label="Flow description" placeholder="Describe when this flow should be used" className="h-7 w-full bg-transparent text-xs text-text-muted outline-none" /></div>
+            <button type="button" disabled={busy} onClick={() => void simulate()} className="h-8 rounded border border-border px-3 text-xs disabled:opacity-50">Simulate</button>
             <button type="button" disabled={busy} onClick={saveFlow} className="h-8 rounded border border-border px-3 text-xs disabled:opacity-50">Save draft</button>
-            <button type="button" disabled={busy || !selectedId} onClick={publish} className="h-8 rounded bg-accent px-3 text-xs font-medium text-bg disabled:opacity-50">Publish</button>
+            <button type="button" disabled={busy} onClick={() => void publish()} className="h-8 rounded bg-accent px-3 text-xs font-medium text-bg disabled:opacity-50">{dirty || !selectedId ? "Save and publish" : "Publish"}</button>
           </div>
-          <div className="mt-2 flex items-center gap-2 text-xs"><span className="truncate text-text-muted">{status || "Build and test the path before publishing."}</span>{selected?.published_version_id ? <span className="ml-auto shrink-0 font-mono text-text-dim">{selected.published_version_id}</span> : null}</div>
+          <div className="mt-2 flex items-center gap-2 text-xs"><span role="status" className="min-w-0 text-text-muted">{status || (dirty ? "Unsaved changes." : "Build and test the path before publishing.")}</span>{selected?.published_version_id ? <span className="ml-auto shrink-0 font-mono text-text-dim">{selected.published_version_id}</span> : null}</div>
         </header>
 
         <section className="p-4">
@@ -3941,11 +4050,11 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
           </div>
           <div className="space-y-3">
             {draft.nodes.map((node, index) => (
-              <div key={node.id} className={`rounded border p-3 ${draft.entry === node.id ? "border-accent/60 bg-accent/5" : "border-border bg-bg-subtle/20"}`}>
-                <div className="flex items-center gap-2">
+              <div key={node.id} className={`rounded border p-3 ${draft.entry === node.id ? "border-accent/60 bg-accent/5" : "border-border bg-bg-subtle/40"}`}>
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-border text-xs">{index + 1}</span>
                   <select value={node.type} onChange={(event) => updateNode(node.id, { type: event.target.value, next:undefined, ...(event.target.value==="branch"?newBranch():{config:{},branches:{}}) })} className="h-8 rounded border border-border bg-bg px-2 text-xs">{(snapshot.node_types.length ? snapshot.node_types : Object.keys(NODE_LABELS)).map((type) => <option key={type} value={type}>{NODE_LABELS[type] || type}</option>)}</select>
-                  <input value={node.label || ""} onChange={(event) => updateNode(node.id, { label: event.target.value })} className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-2 text-sm" placeholder="Step label" />
+                  <input value={node.label || ""} onChange={(event) => updateNode(node.id, { label: event.target.value })} className="h-8 min-w-0 flex-1 rounded border border-border bg-bg px-2 text-sm" style={{ minWidth: "10rem" }} placeholder="Step label" />
                   <button type="button" onClick={() => setDraft((current) => ({ ...current, entry: node.id }))} className="h-8 rounded border border-border px-2 text-xs">{draft.entry === node.id ? "Entry" : "Set entry"}</button>
                   <button type="button" onClick={() => removeNode(node.id)} className="h-8 rounded border border-error/30 px-2 text-xs text-error">Remove</button>
                 </div>
@@ -3968,7 +4077,7 @@ function AdvancedRoutingEditor({ projectId }: Pick<NativePanelProps,"projectId">
         </section>
       </main>
 
-      <aside className="min-h-0 overflow-auto border-l border-border p-3 space-y-4">
+      <aside aria-label="Test, assign and destinations" className={`space-y-4 border-border p-3 ${columns ? "min-h-0 overflow-auto border-l" : "border-t"}`}>
         <section className="rounded border border-border p-3">
           <h3 className="text-sm font-semibold">Test and assign</h3>
           <Field label="Simulated caller" value={caller} onChange={setCaller} />
@@ -4043,56 +4152,38 @@ function NodeConfiguration({ node, nodes, destinations, groups, queues, update }
   );
 }
 
+const PANEL_VIEWS = [
+  ["routing", "Routing"], ["calls", "Calls"], ["audio-health", "Audio health"], ["numbers", "Numbers"],
+  ["addresses", "Addresses"], ["bundles", "Compliance"], ["statistics", "Statistics"], ["settings", "Settings"],
+] as const;
+type PanelView = (typeof PANEL_VIEWS)[number][0];
+
 export default function CallsPanel(props: NativePanelProps) {
-  const [view, setView] = useState<"calls" | "routing" | "numbers" | "addresses" | "bundles" | "audio-health" | "statistics">(() => new URLSearchParams(window.location.search).get("tab")==="statistics"?"statistics":new URLSearchParams(window.location.search).get("tab")==="audio-health"?"audio-health":"calls");
+  const [view, setView] = useState<PanelView>(() => {
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    return tab === "statistics" || tab === "audio-health" || tab === "settings" ? tab : "calls";
+  });
+  const leaveGuard = useRef<(() => Promise<boolean>) | null>(null);
+  const openView = useCallback(async (next: PanelView) => {
+    if (leaveGuard.current && !await leaveGuard.current()) return;
+    setView(next);
+  }, []);
+  const key = `${props.projectId}:${props.installId}`;
   return (
     <div className="h-full min-h-0 min-w-0 max-w-full flex flex-col bg-bg text-text">
       <nav className="shrink-0 min-h-11 max-w-full overflow-x-auto border-b border-border px-2 flex items-center gap-1" aria-label="Telephony views">
-        <button
-          type="button"
-          onClick={() => setView("routing")}
-          className={`h-8 px-3 rounded text-sm ${view === "routing" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}
-        >
-          Routing
-        </button>
-        <button
-          type="button"
-          onClick={() => setView("calls")}
-          className={`h-8 px-3 rounded text-sm ${view === "calls" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}
-        >
-          Calls
-        </button>
-        <button type="button" onClick={() => setView("audio-health")} className={`h-8 px-3 rounded text-sm whitespace-nowrap ${view === "audio-health" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}>Audio health</button>
-        <button
-          type="button"
-          onClick={() => setView("numbers")}
-          className={`h-8 px-3 rounded text-sm ${view === "numbers" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}
-        >
-          Numbers
-        </button>
-        <button
-          type="button"
-          onClick={() => setView("addresses")}
-          className={`h-8 px-3 rounded text-sm ${view === "addresses" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}
-        >
-          Addresses
-        </button>
-        <button
-          type="button"
-          onClick={() => setView("bundles")}
-          className={`h-8 px-3 rounded text-sm ${view === "bundles" ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle/60"}`}
-        >
-          Compliance
-        </button>
-        <button type="button" onClick={()=>setView("statistics")} className={`h-8 px-3 rounded text-sm ${view==="statistics"?"bg-bg-subtle font-medium":"text-text-muted hover:bg-bg-subtle"}`}>Statistics</button>
+        {PANEL_VIEWS.map(([id, label]) => (
+          <button key={id} type="button" aria-current={view === id ? "page" : undefined} onClick={() => { if (id !== view) void openView(id); }}
+            className={`h-8 px-3 rounded text-sm whitespace-nowrap ${view === id ? "bg-bg-subtle font-medium" : "text-text-muted hover:bg-bg-subtle"}`}>{label}</button>
+        ))}
       </nav>
       <div className="min-h-0 min-w-0 flex-1 flex flex-col">
-        <CallsView key={`${props.projectId}:${props.installId}`} {...props} visible={view === "calls"} showCalls={()=>setView("calls")} />
-        {view === "statistics" ? <CallStatistics key={`${props.projectId}:${props.installId}`} {...props}/> : null}
-        {view === "audio-health" ? <AudioHealthView key={`${props.projectId}:${props.installId}`} {...props} /> : null}
-        {view === "routing" ? <RoutingView {...props} onOpenNumbers={() => setView("numbers")} /> : null}
+        <CallsView key={key} {...props} view={view} openView={(next) => void openView(next)} />
+        {view === "statistics" ? <CallStatistics key={key} {...props}/> : null}
+        {view === "audio-health" ? <AudioHealthView key={key} {...props} /> : null}
+        {view === "routing" ? <RoutingView {...props} leaveGuard={leaveGuard} onOpenNumbers={() => void openView("numbers")} /> : null}
         {view === "numbers" || view === "addresses" || view === "bundles"
-          ? <NumberWorkspace key={`${props.projectId}:${props.installId}`} {...props} view={view}/> : null}
+          ? <NumberWorkspace key={key} {...props} view={view}/> : null}
       </div>
     </div>
   );

@@ -310,7 +310,7 @@ const Inspector = memo(
             </div>
             {tab === "Overview" ? (
               <>
-                <div className="rounded-lg bg-bg-subtle/50 p-3 text-xs text-text-muted">
+                <div className="rounded-lg bg-bg-subtle/40 p-3 text-xs text-text-muted">
                   <p className="font-medium text-text">
                     {m.hasAI
                       ? "Caller ↔ carrier ↔ Telephony ↔ AI / Core"

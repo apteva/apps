@@ -60,7 +60,7 @@ principal's grant. One simultaneous socket per credential prevents replay.
 
 ## Transport and shared settings
 
-The Calls panel defaults listening and coaching to **Same as softphone**. It
+In the panel's **Settings**, listening and coaching default to **Same as softphone**. It
 inherits transport, optional Opus FEC, input/output devices, output volume,
 microphone processing and initial playback reserve. Listening has its own transport/FEC
 selector and optional caller-left/adviser-right stereo mode. Saved changes apply
