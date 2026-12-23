@@ -370,9 +370,13 @@ func (s *sipSession) runSessionTimer() {
 			if s.refreshMu.TryLock() {
 				err := s.sendSessionRefresh(timer)
 				s.refreshMu.Unlock()
-				if err != nil && !errors.Is(err, errSIPRefreshPending) {
-					s.finish("local_error", err)
-					return
+				if err != nil {
+					delay, retry := sipRefreshRetryDelay(err, timer.interval)
+					if !retry {
+						s.finish("local_error", err)
+						return
+					}
+					retryAt = time.Now().Add(delay)
 				}
 			}
 		}
@@ -380,6 +384,36 @@ func (s *sipSession) runSessionTimer() {
 }
 
 var errSIPRefreshPending = errors.New("SIP refresh collision")
+
+// sipRefreshFailure is a session refresh that was refused (status) or got no
+// usable reply (err). The session itself stays valid until its interval ends.
+type sipRefreshFailure struct {
+	status int
+	err    error
+}
+
+func (e *sipRefreshFailure) Error() string {
+	if e.err != nil {
+		return "SIP refresh failed: " + e.err.Error()
+	}
+	return fmt.Sprintf("SIP refresh rejected: %d", e.status)
+}
+func (e *sipRefreshFailure) Unwrap() error { return e.err }
+
+// sipRefreshRetryDelay reports whether a failed refresh may be tried again
+// before the session expires, and when. 408 and 481 mean the other side no
+// longer has the dialog (RFC 3261 §12.2.1.2); an answer that changes the call's
+// media also ends it.
+func sipRefreshRetryDelay(err error, interval time.Duration) (time.Duration, bool) {
+	if errors.Is(err, errSIPRefreshPending) {
+		return time.Second, true
+	}
+	var failure *sipRefreshFailure
+	if !errors.As(err, &failure) || failure.status == 408 || failure.status == 481 {
+		return 0, false
+	}
+	return max(time.Second, min(30*time.Second, interval/16)), true
+}
 
 func (s *sipSession) sendSessionRefresh(timer sipSessionTimer) (result error) {
 	status := 0
@@ -417,19 +451,19 @@ func (s *sipSession) sendSessionRefresh(timer sipSessionTimer) (result error) {
 	defer func() { s.answerMu.Lock(); s.refreshCancel = nil; s.answerMu.Unlock() }()
 	response, err := s.dialog.Do(ctx, request)
 	if err != nil {
-		return err
+		return &sipRefreshFailure{err: err}
 	}
 	status = response.StatusCode
 	if response.StatusCode == 491 {
 		return errSIPRefreshPending
 	}
 	if !response.IsSuccess() {
-		return fmt.Errorf("SIP refresh rejected: %d", response.StatusCode)
+		return &sipRefreshFailure{status: status}
 	}
 	// Every successful re-INVITE gets its ACK, even if its SDP is unsupported.
 	ack := sip.NewRequest(sip.ACK, target)
 	if err = s.dialog.WriteRequest(ack); err != nil {
-		return err
+		return &sipRefreshFailure{err: err}
 	}
 	offer, err := parseSIPMediaOfferOptions(response.Body(), s.gateway.cfg, []string{s.offer.Codec}, true)
 	if err != nil || !sameSIPMedia(offer, s.offer) {

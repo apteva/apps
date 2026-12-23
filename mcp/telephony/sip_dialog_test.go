@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -481,6 +483,69 @@ func TestSIPLocallyInitiatedSessionRefresh(t *testing.T) {
 	f.send(t, "BYE", 2, "", "")
 	readSIPResponseContaining(t, f.signaling, "200 OK")
 	f.waitEnded(t)
+}
+
+func (f *sipDialogFixture) refuse(t *testing.T, request, status string) {
+	t.Helper()
+	message := "SIP/2.0 " + status + "\r\n"
+	for _, header := range []string{"Via", "From", "To", "Call-ID", "CSeq"} {
+		message += header + ": " + sipTestHeader(request, header) + "\r\n"
+	}
+	if _, err := f.signaling.Write([]byte(message + "Content-Length: 0\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSIPRefusedSessionRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		reply string
+		ends  bool
+	}{{"503 Service Unavailable", false}, {"491 Request Pending", false}, {"481 Call Does Not Exist", true}, {"408 Request Timeout", true}} {
+		t.Run(tc.reply[:3], func(t *testing.T) {
+			f := newSIPDialogFixture(t, true, 2*time.Second)
+			f.answer(t)
+			f.session.answerMu.Lock()
+			f.session.timer = sipSessionTimer{interval: 3600 * time.Millisecond, local: true}
+			f.session.timerUpdated = time.Now()
+			f.session.answerMu.Unlock()
+			signalSIPTimer(f.session.timerWake)
+			f.refuse(t, readSIPResponseContaining(t, f.signaling, "INVITE sip:"), tc.reply)
+			if tc.ends {
+				f.respond(t, readSIPResponseContaining(t, f.signaling, "BYE sip:"), "")
+				f.waitEnded(t)
+				return
+			}
+			// Half the session is left: the call stays up and the refresh is repeated.
+			f.respond(t, readSIPResponseContaining(t, f.signaling, "INVITE sip:"), f.body)
+			readSIPResponseContaining(t, f.signaling, "ACK sip:")
+			if f.session.ended.Load() {
+				t.Fatal("refused refresh ended the call")
+			}
+			f.send(t, "BYE", 2, "", "")
+			readSIPResponseContaining(t, f.signaling, "200 OK")
+			f.waitEnded(t)
+		})
+	}
+}
+
+func TestSIPRefreshRetryDelay(t *testing.T) {
+	for _, tc := range []struct {
+		err      error
+		interval time.Duration
+		delay    time.Duration
+		retry    bool
+	}{
+		{errSIPRefreshPending, 1800 * time.Second, time.Second, true},
+		{&sipRefreshFailure{status: 503}, 1800 * time.Second, 30 * time.Second, true},
+		{&sipRefreshFailure{err: context.DeadlineExceeded}, 96 * time.Second, 6 * time.Second, true},
+		{&sipRefreshFailure{status: 408}, 1800 * time.Second, 0, false},
+		{&sipRefreshFailure{status: 481}, 1800 * time.Second, 0, false},
+		{errors.New("SIP refresh response changed unsupported media"), 1800 * time.Second, 0, false},
+	} {
+		if delay, retry := sipRefreshRetryDelay(tc.err, tc.interval); delay != tc.delay || retry != tc.retry {
+			t.Errorf("%v: delay=%v retry=%v", tc.err, delay, retry)
+		}
+	}
 }
 func TestSIPMissingInitialACKEndsCall(t *testing.T) {
 	f := newSIPDialogFixture(t, false, 80*time.Millisecond)

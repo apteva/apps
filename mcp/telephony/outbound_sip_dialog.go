@@ -79,9 +79,13 @@ func (s *outboundSIPSession) runSessionTimer() {
 			if s.signalMu.TryLock() {
 				err := s.sendSessionRefresh(timer)
 				s.signalMu.Unlock()
-				if err != nil && !errors.Is(err, errSIPRefreshPending) {
-					s.finish("local_error", err)
-					return
+				if err != nil {
+					delay, retry := sipRefreshRetryDelay(err, timer.interval)
+					if !retry {
+						s.finish("local_error", err)
+						return
+					}
+					retryAt = time.Now().Add(delay)
 				}
 			}
 		}
@@ -122,18 +126,18 @@ func (s *outboundSIPSession) sendSessionRefresh(timer sipSessionTimer) (result e
 	defer cancel()
 	response, err := s.doAuthenticatedRefresh(ctx, req)
 	if err != nil {
-		return err
+		return &sipRefreshFailure{err: err}
 	}
 	status = response.StatusCode
 	if status == 491 {
 		return errSIPRefreshPending
 	}
 	if !response.IsSuccess() {
-		return fmt.Errorf("outbound SIP refresh rejected: %d", status)
+		return &sipRefreshFailure{status: status}
 	}
 	ack := sip.NewRequest(sip.ACK, target.Address)
 	if err = s.dialog.WriteRequest(ack); err != nil {
-		return err
+		return &sipRefreshFailure{err: err}
 	}
 	s.localSDP = body
 	offer, err := parseSIPMediaOfferOptions(response.Body(), s.gateway.cfg, []string{s.media.offer.Codec}, true)
