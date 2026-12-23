@@ -38,7 +38,12 @@ subject on a Functions call does not erase this service identity.
 
 Omitted or null `delegations` preserve the existing rules during legacy policy
 writes. An explicit empty array removes them. Bound services cannot write this
-policy or use legacy routing administration to bypass its resource bounds.
+policy or use legacy routing administration to bypass its resource bounds. The
+same goes for the project's operator settings: numbers, addresses and
+regulatory documents, forwarding rules, outbound policy and transport, audio
+profiles, and changes to recording, hold-music and outbound defaults. A bound
+service can still read those defaults and the connected numbers, and place
+calls.
 
 ## Tools and contracts
 

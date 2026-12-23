@@ -1365,7 +1365,8 @@ func (a *App) softphonePlace(w http.ResponseWriter, r *http.Request, project str
 		MachineDetection       string `json:"machine_detection"`
 		MachineDetectionAction string `json:"machine_detection_action"`
 	}
-	if err := decodeJSONBody(r, &body); err != nil {
+	err := decodeJSONBody(r, &body)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1389,6 +1390,14 @@ func (a *App) softphonePlace(w http.ResponseWriter, r *http.Request, project str
 			http.Error(w, "idempotency_key required (maximum 128 characters)", 400)
 			return
 		}
+		// Someone who may not stop a recording may not avoid it either.
+		if body.Recording != nil && !*body.Recording && !p.mayControlRecording(destination) {
+			body.Recording = nil
+		}
+		if body.MachineDetection, err = a.userMachineDetection(project, body.MachineDetection); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
 		body.IdempotencyKey = "user-" + phoneHash(p.Identity.key()+"\x00"+body.IdempotencyKey)
 	}
 	unlock := a.softphones.lockClaim("dial:" + project + ":" + body.IdempotencyKey)
@@ -1410,7 +1419,16 @@ func (a *App) softphonePlace(w http.ResponseWriter, r *http.Request, project str
 			writeJSON(w, map[string]any{"code": "phone_busy", "reason": busy.Reason, "message": busy.Error()})
 			return
 		}
-
+		var refused *dialRefusal
+		if errors.As(err, &refused) {
+			http.Error(w, refused.Error(), http.StatusForbidden)
+			return
+		}
+		var rate *outboundRateError
+		if errors.As(err, &rate) {
+			http.Error(w, rate.Error(), http.StatusTooManyRequests)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -1851,6 +1869,9 @@ func (a *App) placeHumanCallForUserWithOptions(ctx *sdk.AppCtx, principal *phone
 			}
 			return &softphoneSession{CallID: existing.ID, MediaURL: a.softphoneMediaURL(existing.ID, existing.PeerToken), To: existing.ToNumber, From: existing.FromNumber}, nil
 		}
+	}
+	if err := a.checkDialTarget(projectID, to); err != nil {
+		return nil, err
 	}
 	bound, creds, from, err := a.resolveCarrierBinding(ctx, projectID, requestedFrom)
 	if err != nil {

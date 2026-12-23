@@ -125,12 +125,16 @@ func (a *App) toolRecordingSettingsGet(_ context.Context, ctx *sdk.AppCtx, _ map
 	return a.recordingSettingsPublic(ctx, settings), nil
 }
 
-func (a *App) toolRecordingSettingsSet(_ context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolRecordingSettingsSet(callerCtx context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	settings, err := a.db().recordingSettings(currentProject(ctx))
 	if err != nil {
 		return mcpError(err.Error()), nil
 	}
+	previous := settings.DefaultMode
 	applyRecordingSettingsArgs(&settings, args)
+	if callerAgentID(callerCtx) != 0 && previous == recordingModeAlways && settings.DefaultMode == recordingModeOff {
+		return mcpError("an agent cannot turn the project's recording off; a person can change it in the Telephony panel"), nil
+	}
 	if err := validateRecordingSettings(settings); err != nil {
 		return mcpError(err.Error()), nil
 	}
@@ -886,6 +890,10 @@ func (a *App) handleRecordingSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if boundServiceHTTP(r) {
+		http.Error(w, "operator setup credentials required", http.StatusForbidden)
 		return
 	}
 	var args map[string]any

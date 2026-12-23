@@ -113,6 +113,14 @@ func (a *App) handleCallNotifications(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "project not allowed", 403)
 		return
 	}
+	if p := phoneUserFrom(r); p != nil {
+		leave, ok := a.userStreams.enter(project, p.Identity)
+		if !ok {
+			http.Error(w, "too many open event streams for this user", 503)
+			return
+		}
+		defer leave()
+	}
 	changes, close, err := a.callChanges.subscribe(project)
 	if err != nil {
 		http.Error(w, "notification capacity reached", 503)

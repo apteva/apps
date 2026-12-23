@@ -75,6 +75,7 @@ type phonePrincipal struct {
 	ListenScope     bool
 	Coach           bool
 	CoachScope      bool
+	RecordingScope  bool // the login may pause and resume recordings
 	AuthProvider    *phoneAuthProvider
 	Supervisor      bool
 	Destinations    map[string]bool
@@ -299,6 +300,7 @@ func (a *App) applicationUserHTTP(next http.HandlerFunc) http.HandlerFunc {
 				for _, v := range scope.Actions {
 					p.ListenScope = p.ListenScope || v == "call.listen"
 					p.CoachScope = p.CoachScope || v == "call.coach"
+					p.RecordingScope = p.RecordingScope || v == "call.recording.control"
 				}
 			}
 		}

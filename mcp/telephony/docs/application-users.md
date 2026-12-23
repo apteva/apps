@@ -39,6 +39,9 @@ Every request validates the bearer against the administrator-configured online
 identity endpoint. No independent delegated credential is minted. Current Auth
 0.11's `/me` validates the session family, current authorization, disabled users,
 and logout. A raw Auth JWT on the old operator endpoints remains unsupported.
+A session the provider rejected is refused for five seconds without asking again.
+Sessions not seen in the last hour are checked at most 16 at a time per client
+address and 64 in total; the others wait up to five seconds, then get 503.
 
 Without `authProvider`, the existing operator/delegated gateway flow is preserved.
 Delegated gateway identities must have exact `app_user`/`telephony` actions and
@@ -186,6 +189,20 @@ host CORS in the gateway and client origins in Auth. Only frontend module assets
 and the explicitly authenticated `/user/` entry point are newly public; policy,
 number purchasing, routing administration, recordings and MCP remain inaccessible
 to application-user sessions.
+
+## Outbound call rules
+
+- `POST /softphone/place` answers 403 with a sentence to show the user when the
+  project's [dialing rules](outside-number-forwarding.md#forwarding-rules)
+  refuse the number.
+- A project can place 30 calls a minute, and one user or AI agent a third of
+  that, 10. Over either limit the answer is 429 with a sentence.
+  `TELEPHONY_MAX_CALLS_PER_MINUTE` changes the project's limit, and the share
+  with it; 0 removes both.
+- `recording: false` is ignored, and the project's default applies, unless the
+  user also holds `call.recording.control`. A request for answering machine
+  detection beyond what the project turned on is ignored the same way.
+- One user can hold 16 call event streams open. Further ones get 503.
 
 ## Backend-created calls, reconnect, and takeover
 
