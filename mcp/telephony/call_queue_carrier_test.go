@@ -612,3 +612,77 @@ func TestQueueDirectSIPLeavingStopsThePlayer(t *testing.T) {
 		t.Fatalf("entry: %+v", e)
 	}
 }
+
+// Telnyx answers the line to play the waiting audio. That is not an answered
+// call until an adviser has it.
+func TestQueueTelnyxWaitingCallerIsNotAnswered(t *testing.T) {
+	h := newTelnyxQueueHarness(t, queueCarrierSettings)
+	p := h.joinCarrier(t, "c1")
+	if _, err := h.db.db.Exec(`UPDATE calls SET peer_kind=? WHERE id='c1'`, inboundPeerKind(p.AnswerMode)); err != nil {
+		t.Fatal(err)
+	}
+	topics := func() (out string) {
+		_ = h.db.db.QueryRow(`SELECT COALESCE(group_concat(topic),'') FROM (SELECT topic FROM call_events WHERE call_id='c1' ORDER BY revision)`).Scan(&out)
+		return out
+	}
+	h.send(t, "c1", "call.answered", nil)
+	row, _ := h.db.findCall("c1")
+	if row.Status != "pending" || row.AnsweredAt != "" || row.CarrierAnsweredAt == "" || !carrierAnswerObserved(row) || strings.Contains(topics(), "call.answered") {
+		t.Fatalf("waiting caller: status=%s answered=%q carrier=%q events=%s", row.Status, row.AnsweredAt, row.CarrierAnsweredAt, topics())
+	}
+	h.send(t, "c1", "call.hangup", map[string]any{"hangup_cause": "normal_clearing", "hangup_source": "caller"})
+	row, _ = h.db.findCall("c1")
+	if outcome := callOutcome(overviewCall{status: row.Status, direction: row.Direction, peer: row.PeerKind, initiator: row.TerminationInitiator}); row.AnsweredAt != "" || row.TalkDurationSeconds != 0 || outcome != "abandoned" {
+		t.Fatalf("caller nobody answered: answered=%q talk=%d outcome=%s", row.AnsweredAt, row.TalkDurationSeconds, outcome)
+	}
+}
+
+func TestQueueTelnyxAnswerTimeIsTheAdvisers(t *testing.T) {
+	h := newTelnyxQueueHarness(t, queueCarrierSettings)
+	h.joinCarrier(t, "c1")
+	h.send(t, "c1", "call.answered", nil)
+	// An adviser claims the call and their media connects.
+	if _, err := h.db.db.Exec(`UPDATE calls SET status='answering' WHERE id='c1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.updateStatus("c1", "answered", ""); err != nil {
+		t.Fatal(err)
+	}
+	row, _ := h.db.findCall("c1")
+	var answered int
+	_ = h.db.db.QueryRow(`SELECT COUNT(*) FROM call_events WHERE call_id='c1' AND topic='call.answered'`).Scan(&answered)
+	if row.AnsweredAt == "" || row.AnsweredAt == row.CarrierAnsweredAt || answered != 1 {
+		t.Fatalf("answered=%q carrier=%q events=%d", row.AnsweredAt, row.CarrierAnsweredAt, answered)
+	}
+}
+
+// A recording Telnyx cannot play is skipped: the caller hears the next part
+// instead of silence for the rest of the wait.
+func TestQueueTelnyxFailedPlaybackMovesOn(t *testing.T) {
+	h := newTelnyxQueueHarness(t, queueCarrierSettings)
+	h.joinCarrier(t, "c1")
+	h.send(t, "c1", "call.answered", nil)
+	n := len(h.platform.integrationCalls)
+	h.ended(t, "c1", "call.playback.ended", 1, "cancelled")
+	if got := commandsSince(h.platform, n); len(got) != 0 {
+		t.Fatalf("audio stopped by us restarted: %s", commandTools(got))
+	}
+	h.ended(t, "c1", "call.playback.ended", 1, "failed")
+	cmds := commandsSince(h.platform, n)
+	if len(cmds) != 1 {
+		t.Fatalf("after a failed greeting: %s", commandTools(cmds))
+	}
+	expectQueueCommand(t, cmds[0], "speak_text", "qe_c1_q", 2, "Please hold.")
+	h.ended(t, "c1", "call.speak.ended", 2, "failed")
+	var state string
+	_ = h.db.db.QueryRow(`SELECT audio_state FROM call_queue_entries WHERE call_id='c1'`).Scan(&state)
+	if state != "music" {
+		t.Fatalf("audio state %q", state)
+	}
+	// Failing music is not restarted in a loop.
+	n = len(h.platform.integrationCalls)
+	h.ended(t, "c1", "call.playback.ended", 3, "failed")
+	if got := commandsSince(h.platform, n); len(got) != 0 {
+		t.Fatalf("failed music restarted at once: %s", commandTools(got))
+	}
+}

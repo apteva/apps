@@ -268,7 +268,7 @@ func (a *App) liveAnswerers(ctx context.Context, tx *sql.Tx, project string, pol
 		return nil, err
 	}
 	online := a.softphoneStreams.connected(project)
-	aaRows, err := tx.QueryContext(ctx, `SELECT principal FROM telephony_auto_answer_sessions WHERE project_id=? AND expires_at>?`, project, time.Now().Unix())
+	aaRows, err := tx.QueryContext(ctx, `SELECT principal FROM telephony_auto_answer_sessions WHERE project_id=? AND expires_at>?`, project, time.Now().UnixMilli())
 	if err == nil {
 		for aaRows.Next() {
 			var principal string
@@ -333,30 +333,32 @@ func (a *App) liveAnswerers(ctx context.Context, tx *sql.Tx, project string, pol
 // ─── Calls overview ────────────────────────────────────────────────
 
 type overviewTotals struct {
-	Calls          int      `json:"calls"`
-	AnsweredPerson int      `json:"answered_person"`
-	AnsweredAI     int      `json:"answered_ai"`
-	Missed         int      `json:"missed"`
-	Abandoned      int      `json:"abandoned"`
-	Failed         int      `json:"failed"`
-	Active         int      `json:"active"`
-	AnswerRate     *float64 `json:"answer_rate"`
-	AverageWait    *float64 `json:"average_wait_seconds"`
-	AverageLength  *float64 `json:"average_length_seconds"`
-	waitSum        float64
-	waitN          int
-	lengthSum      float64
-	lengthN        int
+	Calls           int      `json:"calls"`
+	AnsweredPerson  int      `json:"answered_person"`
+	AnsweredAI      int      `json:"answered_ai"`
+	AnsweredOutside int      `json:"answered_outside_number"`
+	Missed          int      `json:"missed"`
+	Abandoned       int      `json:"abandoned"`
+	Failed          int      `json:"failed"`
+	Active          int      `json:"active"`
+	AnswerRate      *float64 `json:"answer_rate"`
+	AverageWait     *float64 `json:"average_wait_seconds"`
+	AverageLength   *float64 `json:"average_length_seconds"`
+	waitSum         float64
+	waitN           int
+	lengthSum       float64
+	lengthN         int
 }
 
 type overviewBucket struct {
-	From           string `json:"from"`
-	Until          string `json:"until"`
-	AnsweredPerson int    `json:"answered_person"`
-	AnsweredAI     int    `json:"answered_ai"`
-	Missed         int    `json:"missed"`
-	Abandoned      int    `json:"abandoned"`
-	start, end     int64
+	From            string `json:"from"`
+	Until           string `json:"until"`
+	AnsweredPerson  int    `json:"answered_person"`
+	AnsweredAI      int    `json:"answered_ai"`
+	AnsweredOutside int    `json:"answered_outside_number"`
+	Missed          int    `json:"missed"`
+	Abandoned       int    `json:"abandoned"`
+	start, end      int64
 }
 
 type overviewCall struct {
@@ -373,6 +375,8 @@ func callOutcome(c overviewCall) string {
 		return "active"
 	case c.answer > 0 && c.peer == "human":
 		return "person"
+	case c.answer > 0 && c.peer == peerKindExternal:
+		return "outside_number"
 	case c.answer > 0:
 		return "ai"
 	case c.status == "failed":
@@ -393,6 +397,8 @@ func (t *overviewTotals) add(c overviewCall, outcome string) {
 		t.AnsweredPerson++
 	case "ai":
 		t.AnsweredAI++
+	case "outside_number":
+		t.AnsweredOutside++
 	case "failed":
 		t.Failed++
 	case "abandoned":
@@ -415,7 +421,7 @@ func (t *overviewTotals) add(c overviewCall, outcome string) {
 }
 
 func (t *overviewTotals) finish() {
-	answered := t.AnsweredPerson + t.AnsweredAI
+	answered := t.AnsweredPerson + t.AnsweredAI + t.AnsweredOutside
 	t.AnswerRate = statisticsRatio(float64(answered), float64(answered+t.Missed+t.Abandoned))
 	if t.waitN > 0 {
 		v := t.waitSum / float64(t.waitN)
@@ -483,6 +489,8 @@ func (c *callsDB) callsOverview(ctx context.Context, project string, f callStati
 				buckets[i].AnsweredPerson++
 			case "ai":
 				buckets[i].AnsweredAI++
+			case "outside_number":
+				buckets[i].AnsweredOutside++
 			case "abandoned":
 				buckets[i].Abandoned++
 			case "missed", "failed":

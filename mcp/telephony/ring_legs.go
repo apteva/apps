@@ -75,15 +75,23 @@ func (a *App) runRingLegTick(work context.Context, ctx *sdk.AppCtx) error {
 	if err != nil {
 		return err
 	}
+	// The legs of one caller keep their order: the first answer wins.
+	byCall := map[string][]leg{}
+	calls := []string{}
 	for _, l := range legs {
-		if err := work.Err(); err != nil {
-			return err
-		}
-		if err := a.reconcileRingLeg(ctx, l.id, l.parent, l.offer); err != nil {
-			ctx.Logger().Warn("reconcile ring leg", "call", l.parent, "leg", l.id, "err", err)
-		}
+		byCall[l.parent] = append(byCall[l.parent], l)
+		calls = append(calls, l.parent)
 	}
-	return a.runTransferLegTick(ctx)
+	if err = a.forEachCall(work, ctx.CurrentProject(), calls, func(call string) {
+		for _, l := range byCall[call] {
+			if err := a.reconcileRingLeg(ctx, l.id, l.parent, l.offer); err != nil {
+				ctx.Logger().Warn("reconcile ring leg", "call", l.parent, "leg", l.id, "err", err)
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	return a.runTransferLegTick(work, ctx)
 }
 
 func (a *App) reconcileRingLeg(ctx *sdk.AppCtx, childID, parentID, offerID string) error {

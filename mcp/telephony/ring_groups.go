@@ -407,7 +407,7 @@ func releaseRingClaimTx(tx *sql.Tx, callID string) error {
 	return advanceRingRunTx(tx, runID, time.Now())
 }
 
-func (a *App) runRingGroupTick(_ context.Context, ctx *sdk.AppCtx) error {
+func (a *App) runRingGroupTick(work context.Context, ctx *sdk.AppCtx) error {
 	if ctx.CurrentProject() == "" {
 		return nil
 	}
@@ -430,15 +430,36 @@ func (a *App) runRingGroupTick(_ context.Context, ctx *sdk.AppCtx) error {
 	if err != nil {
 		return err
 	}
+	// The oldest call gets the next free adviser: offers advance one call after
+	// the other, also for a call that still waits on its carrier. Only the
+	// carrier work that follows runs in parallel.
+	runs := map[string][]string{}
+	calls := []string{}
 	for _, it := range items {
-		if err := a.tickRingRun(ctx, it.run, it.call); err != nil {
+		if err := a.advanceRingRun(ctx, it.run); err != nil {
 			ctx.Logger().Warn("ring group progress", "call", it.call, "err", err)
+			continue
 		}
+		runs[it.call] = append(runs[it.call], it.run)
+		calls = append(calls, it.call)
 	}
-	return nil
+	return a.forEachCall(work, ctx.CurrentProject(), calls, func(call string) {
+		for _, run := range runs[call] {
+			if err := a.driveRingRun(ctx, run, call); err != nil {
+				ctx.Logger().Warn("ring group progress", "call", call, "err", err)
+			}
+		}
+	})
 }
 
 func (a *App) tickRingRun(ctx *sdk.AppCtx, runID, callID string) error {
+	if err := a.advanceRingRun(ctx, runID); err != nil {
+		return err
+	}
+	return a.driveRingRun(ctx, runID, callID)
+}
+
+func (a *App) advanceRingRun(ctx *sdk.AppCtx, runID string) error {
 	tx, err := ctx.AppDB().Begin()
 	if err != nil {
 		return err
@@ -463,8 +484,12 @@ func (a *App) tickRingRun(ctx *sdk.AppCtx, runID, callID string) error {
 	if before != after {
 		a.callChanges.notify(ctx.CurrentProject())
 	}
+	return nil
+}
+
+func (a *App) driveRingRun(ctx *sdk.AppCtx, runID, callID string) error {
 	var status, overflow string
-	if err = ctx.AppDB().QueryRow(`SELECT status,overflow_node_id FROM call_ring_runs WHERE id=?`, runID).Scan(&status, &overflow); err != nil {
+	if err := ctx.AppDB().QueryRow(`SELECT status,overflow_node_id FROM call_ring_runs WHERE id=?`, runID).Scan(&status, &overflow); err != nil {
 		return err
 	}
 	if status == "exhausted" {
@@ -651,9 +676,13 @@ func (a *App) finishRingRun(ctx *sdk.AppCtx, runID, callID, overflow string) err
 	if err != nil || row == nil || row.Status != "pending" {
 		return err
 	}
-	// SIP executes the same pinned plan locally.
+	// SIP executes the same pinned plan locally. While an earlier announcement
+	// still plays, the step's durable effect starts it afterwards.
 	if a.callUsesDirectSIP(row) {
-		return a.executeSIPRoutingPlan(ctx, row, plan)
+		if err = a.executeSIPRoutingPlan(ctx, row, plan); errors.Is(err, errAnswerPreparationInProgress) {
+			return nil
+		}
+		return err
 	}
 	if plan.QueueID == "" {
 		if err = a.leaveCarrierQueueAudio(ctx, row); err != nil {

@@ -764,33 +764,78 @@ func scheduleOpen(config map[string]any, at time.Time) bool {
 	if len(days) == 0 {
 		days = []string{"mon", "tue", "wed", "thu", "fri"}
 	}
-	day := strings.ToLower(local.Weekday().String()[:3])
-	dayOpen := false
-	for _, candidate := range days {
-		if strings.ToLower(candidate[:min(3, len(candidate))]) == day {
-			dayOpen = true
-			break
+	openOn := func(day time.Weekday) bool {
+		for _, candidate := range days {
+			if strings.EqualFold(candidate[:min(3, len(candidate))], day.String()[:3]) {
+				return true
+			}
 		}
-	}
-	if !dayOpen {
 		return false
 	}
-	start := routingConfigString(config, "start")
-	if start == "" {
-		start = "09:00"
+	start, startErr := scheduleMinute(config, "start", "09:00")
+	end, endErr := scheduleMinute(config, "end", "18:00")
+	if startErr != nil || endErr != nil {
+		// Refused when publishing now. A flow published before keeps the plain
+		// text comparison it was running with.
+		clock := local.Format("15:04")
+		return openOn(local.Weekday()) && clock >= firstNonEmpty(routingConfigString(config, "start"), "09:00") && clock < firstNonEmpty(routingConfigString(config, "end"), "18:00")
 	}
-	end := routingConfigString(config, "end")
-	if end == "" {
-		end = "18:00"
+	now, today := local.Hour()*60+local.Minute(), local.Weekday()
+	if start <= end {
+		return now >= start && now < end && openOn(today)
 	}
-	clock := local.Format("15:04")
-	return clock >= start && clock < end
+	// Hours that end after midnight belong to the day they start on.
+	return now >= start && openOn(today) || now < end && openOn((today+6)%7)
+}
+
+// scheduleMinute reads an opening or closing time as minutes since midnight.
+func scheduleMinute(config map[string]any, key, fallback string) (int, error) {
+	value := firstNonEmpty(strings.TrimSpace(routingConfigString(config, key)), fallback)
+	if value == "24:00" && key == "end" {
+		return 24 * 60, nil
+	}
+	at, err := time.Parse("15:04", value)
+	return at.Hour()*60 + at.Minute(), err
+}
+
+// validateSchedule checks opening hours when a flow is validated or published.
+// A flow that is already published keeps running whatever it holds. Values that
+// come from a number's variables are only known when a call arrives.
+func validateSchedule(node routingNode) []string {
+	var errs []string
+	if zone := routingConfigString(node.Config, "timezone"); zone != "" && !routingTemplatePattern.MatchString(zone) {
+		if _, err := time.LoadLocation(zone); err != nil {
+			errs = append(errs, fmt.Sprintf("schedule node %q has an unknown time zone %q", node.ID, zone))
+		}
+	}
+	for _, day := range routingConfigStrings(node.Config, "days") {
+		known := routingTemplatePattern.MatchString(day)
+		for d := time.Sunday; d <= time.Saturday; d++ {
+			known = known || strings.EqualFold(day, d.String()) || strings.EqualFold(day, d.String()[:3])
+		}
+		if !known {
+			errs = append(errs, fmt.Sprintf("schedule node %q has an unknown day %q", node.ID, day))
+		}
+	}
+	if routingTemplatePattern.MatchString(routingConfigString(node.Config, "start") + routingConfigString(node.Config, "end")) {
+		return errs
+	}
+	start, startErr := scheduleMinute(node.Config, "start", "09:00")
+	end, endErr := scheduleMinute(node.Config, "end", "18:00")
+	if startErr != nil || endErr != nil {
+		errs = append(errs, fmt.Sprintf("schedule node %q needs start and end times in HH:MM", node.ID))
+	} else if start == end {
+		errs = append(errs, fmt.Sprintf("schedule node %q opens and closes at the same time", node.ID))
+	}
+	return errs
 }
 
 func (a *App) validateRoutingReferences(project string, def routingDefinition) []string {
 	errs := validateRoutingDefinition(def)
 	for _, node := range def.Nodes {
 		switch node.Type {
+		case "schedule":
+			errs = append(errs, validateSchedule(node)...)
 		case "decision":
 			cfg, e := parseDecisionConfig(node)
 			if e != nil {
@@ -2040,6 +2085,9 @@ func writeRoutingProgressTx(tx *sql.Tx, callID, project string, plan *inboundRou
 		return err
 	}
 	if err := initRingRunTx(tx, callID, project, plan, time.Now()); err != nil {
+		return err
+	}
+	if err := enqueueSIPStepTx(tx, callID, project, plan); err != nil {
 		return err
 	}
 	return enqueueRoutingEffectTx(tx, callID, project, plan)

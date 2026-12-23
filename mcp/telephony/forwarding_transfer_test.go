@@ -254,3 +254,32 @@ func TestTransferFromAdviserToOutsideNumber(t *testing.T) {
 		t.Fatalf("transfer %s", status)
 	}
 }
+
+func TestTransferredAICannotEndTheOutsideCall(t *testing.T) {
+	app, ctx, platform := outsideTransferFixture(t, map[string]string{"ai_transfer_targets": "mobile"})
+	ai := outsideTransferAICall(t, app, "ai-gone")
+	tr, err := app.startTransfer(ctx, transferRequest{CallID: ai.ID, ProjectID: "project-a", Source: transferSourceAI, TargetID: "mobile", AgentID: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leg := outsideTransferLeg(t, app, platform, tr.ID)
+	if err = app.db().updateStatus(leg, "in-progress", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err = app.runRingLegTick(context.Background(), ctx); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := app.db().findCall(ai.ID); row.PeerKind != peerKindExternal {
+		t.Fatalf("not transferred: %s", row.PeerKind)
+	}
+	if _, message := app.hangupCall(ctx, ai.ID, 7, "project-a", hangupActor{Initiator: terminationByAgent}); message == "" {
+		t.Fatal("the AI ended a call it had transferred")
+	}
+	if row, _ := app.db().findCall(ai.ID); isTerminalStatus(row.Status) {
+		t.Fatalf("call ended: %s", row.Status)
+	}
+	// The project itself still can.
+	if _, message := app.hangupCall(ctx, ai.ID, 0, "project-a", hangupActor{Initiator: terminationByTelephony}); message != "" {
+		t.Fatalf("operator hang-up refused: %s", message)
+	}
+}

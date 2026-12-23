@@ -153,6 +153,9 @@ another account is healthy.
   It renders before answering, waits for ACK, sends paced RTP, then gathers
   digits or follows the next routing action. Caller cancellation stops pending
   synthesis; late completion cannot answer a canceled call.
+  When a ring step ends while an announcement still plays (nobody answered, or
+  every adviser is at capacity), the next voicemail or menu step starts as soon
+  as the announcement is over.
 - External PSTN/SIP destinations use the existing ring-leg adapters. Twilio and
   Telnyx external ring-leg adapters use their programmable outbound APIs; DIDWW
   uses its outbound SIP trunk.

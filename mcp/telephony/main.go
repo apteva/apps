@@ -637,6 +637,7 @@ type App struct {
 	audioAlerts         audioAlertCorrelator
 	decisionWG          sync.WaitGroup
 	decisionStopping    bool
+	callWork            sync.Map // call ID → true while carrier work for it runs
 	aiRecovering        map[string]bool
 	dispatchMu          sync.Mutex
 	dispatchCancel      context.CancelFunc
@@ -2112,8 +2113,8 @@ func (a *App) hangupCall(ctx *sdk.AppCtx, callID string, agentID int64, projectI
 	if agentID != 0 && row.AgentID != agentID {
 		return hangupResult{}, "call belongs to another agent"
 	}
-	if agentID != 0 && row.PeerKind == peerKindHuman && !isTerminalStatus(row.Status) && a.transferredFromAI(row.ID) {
-		return hangupResult{}, "the call was transferred to an adviser"
+	if agentID != 0 && row.PeerKind != peerKindRealtime && !isTerminalStatus(row.Status) && a.transferredFromAI(row.ID) {
+		return hangupResult{}, "the call was transferred and is no longer yours to end"
 	}
 	previous := row.Status
 	if isTerminalStatus(row.Status) {
@@ -3052,7 +3053,7 @@ func (a *App) killCallThread(ctx *sdk.AppCtx, row *callRow) error {
 	// Human softphone calls use a synthetic thread ID for call persistence but
 	// do not spawn a Core agent thread. Avoid asking the platform to kill agent
 	// zero when their carrier leg ends.
-	if row == nil || row.PeerKind == peerKindHuman || row.AgentID == 0 || row.ThreadID == "" || strings.HasPrefix(row.ThreadID, "pending-") {
+	if row == nil || row.PeerKind == peerKindHuman || row.PeerKind == peerKindExternal || row.AgentID == 0 || row.ThreadID == "" || strings.HasPrefix(row.ThreadID, "pending-") {
 		return nil
 	}
 	return ctx.PlatformAPI().KillThread(row.AgentID, row.ThreadID)
@@ -3161,6 +3162,10 @@ func (a *App) handleStatusCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, update.Error, http.StatusBadRequest)
 		return
 	}
+	if err := a.endLatePlacement(row, update); err != nil {
+		http.Error(w, "end late carrier call; retry", http.StatusServiceUnavailable)
+		return
+	}
 	if update.CarrierSID != "" && row.CarrierSID == "" {
 		if err := a.db().updateCarrierIdentity(callID, update.CarrierSID, row.CarrierRequestID); err != nil {
 			http.Error(w, "persist carrier call id", http.StatusInternalServerError)
@@ -3230,9 +3235,11 @@ func (a *App) handleStatusCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	switch update.Status {
 	case "completed", "failed", "no-answer", "busy", "canceled":
-		row, _ = a.db().findCall(callID)
-		if row != nil && row.ThreadID != "" && globalCtx != nil {
-			_ = a.killCallThread(globalCtx, row)
+		if fresh, _ := a.db().findCall(callID); fresh != nil {
+			row = fresh
+			if row.ThreadID != "" && globalCtx != nil {
+				_ = a.killCallThread(globalCtx, row)
+			}
 		}
 	}
 	if row.CarrierSlug == "sinch" {

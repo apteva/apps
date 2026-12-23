@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -319,7 +320,7 @@ const forwardLateIDWait = 10 * time.Minute
 // while no transfer rings and none is connected to an outside number. A
 // canceled leg without a provider ID has nothing to hang up until that ID
 // arrives, so it stays out of the work list until then.
-func (a *App) runTransferLegTick(ctx *sdk.AppCtx) error {
+func (a *App) runTransferLegTick(work context.Context, ctx *sdk.AppCtx) error {
 	rows, err := ctx.AppDB().Query(`SELECT l.id,l.call_id,l.transfer_id FROM call_legs l INDEXED BY idx_call_legs_active LEFT JOIN calls child ON child.id=l.id
         LEFT JOIN calls parent ON parent.id=l.call_id
         LEFT JOIN call_transfers tr ON tr.id=l.transfer_id
@@ -347,12 +348,19 @@ func (a *App) runTransferLegTick(ctx *sdk.AppCtx) error {
 	if err != nil {
 		return err
 	}
+	byCall := map[string][]leg{}
+	calls := []string{}
 	for _, l := range legs {
-		if err := a.reconcileTransferLeg(ctx, l.id, l.parent, l.transfer); err != nil {
-			ctx.Logger().Warn("reconcile transfer leg", "call", l.parent, "leg", l.id, "err", err)
-		}
+		byCall[l.parent] = append(byCall[l.parent], l)
+		calls = append(calls, l.parent)
 	}
-	return nil
+	return a.forEachCall(work, ctx.CurrentProject(), calls, func(call string) {
+		for _, l := range byCall[call] {
+			if err := a.reconcileTransferLeg(ctx, l.id, l.parent, l.transfer); err != nil {
+				ctx.Logger().Warn("reconcile transfer leg", "call", l.parent, "leg", l.id, "err", err)
+			}
+		}
+	})
 }
 
 // hangUpOutsideLeg ends an outside call at the carrier. A carrier that no

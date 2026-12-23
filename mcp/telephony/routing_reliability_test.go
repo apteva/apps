@@ -171,8 +171,9 @@ func TestReliabilityFailedRingFallbackMustRemainRetryable(t *testing.T) {
 	a, db, plan := ringFixture(t, "sequential")
 	platform := &answerPlatform{failTool: "reject_call"}
 	previous := globalCtx
-	ctx := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil).WithProject("p1")
-	globalCtx = ctx
+	mounted := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil)
+	ctx := mounted.WithProject("p1")
+	globalCtx = mounted
 	t.Cleanup(func() { globalCtx = previous })
 	route := routeRow{ID: "retry-route", ProjectID: "p1", CarrierSlug: "telnyx", CarrierConnectionID: 9, Enabled: true, InboundTransport: inboundTransportProgrammable}
 	if e := db.insertRoute(route); e != nil {

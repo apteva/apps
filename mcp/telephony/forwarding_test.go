@@ -20,9 +20,10 @@ func forwardFixture(t *testing.T, strategy string, configs ...string) (*App, *ca
 	t.Helper()
 	app, db, plan := ringFixture(t, strategy)
 	platform := &ringTestPlatform{}
-	ctx := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil).WithProject("p1")
+	mounted := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil)
+	ctx := mounted.WithProject("p1")
 	previous := globalCtx
-	globalCtx = ctx
+	globalCtx = mounted
 	t.Cleanup(func() { globalCtx = previous })
 	for i := 0; i < 3; i++ {
 		dest := plan.GroupDestinations[fmt.Sprint("d", i)]
@@ -363,8 +364,9 @@ func telnyxForwardStart(t *testing.T, id, config, refuseFrom string) (*callsDB, 
 	t.Helper()
 	app, db, _, _, plan := forwardFixture(t, "sequential", config)
 	platform := &refusingPlatform{refuseFrom: refuseFrom}
-	ctx := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil).WithProject("p1")
-	globalCtx = ctx
+	mounted := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil)
+	ctx := mounted.WithProject("p1")
+	globalCtx = mounted
 	parent := telnyxForwardCall(t, db, plan, id)
 	offers, _ := db.activeRingOffers(parent.ID, parent.ProjectID)
 	if err := app.startRingLeg(ctx, parent, offers[0]); err != nil {

@@ -122,8 +122,12 @@ func (c *callsDB) updateStatusWithFacts(id, status, errMsg string, facts lifecyc
 		errorToStore = errMsg
 	}
 
+	// A carrier leg that Telephony answered itself, for a queue, a menu or an
+	// announcement, is not an answered call while it still waits for somebody.
+	// Only carrier_answered_at records it; the real answer comes later or never.
+	waiting := facts.Source == "provider" && current.Direction == "inbound" && current.Status == "pending" && !transitionAccepted
 	answeredAt := current.AnsweredAt
-	if allowLateFacts && (status == "answered" || status == "in-progress") {
+	if allowLateFacts && !waiting && (status == "answered" || status == "in-progress") {
 		answeredAt = earliestRFC3339(answeredAt, occurredAt)
 	}
 	if allowLateFacts && facts.Source == "provider" && (status == "answered" || status == "in-progress") {
@@ -212,7 +216,7 @@ func (c *callsDB) updateStatusWithFacts(id, status, errMsg string, facts lifecyc
 		return false, err
 	}
 	topic := publicLifecycleTopic(status)
-	if !allowLateFacts {
+	if !allowLateFacts || waiting {
 		topic = ""
 	}
 	if isTerminalStatus(current.Status) && isTerminalStatus(status) && current.Status != status {

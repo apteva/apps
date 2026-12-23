@@ -530,7 +530,9 @@ func (g *sipGateway) handleInvite(request *sip.Request, transaction sip.ServerTr
 		projectCtx.Logger().Warn("deliver direct SIP incoming call event", "call", call.ID, "err", err)
 	}
 	if plan, err := g.app.resolveInboundRoutingPlanFor(call.ID, &routeForCall, caller, nil); err == nil && plan != nil {
-		if err = g.app.executeSIPRoutingPlan(projectCtx, call, plan); err != nil {
+		// The call may already have moved on (nobody could be offered it) and be
+		// playing its next step; that is not a failure.
+		if err = g.app.executeSIPRoutingPlan(projectCtx, call, plan); err != nil && !errors.Is(err, errAnswerPreparationInProgress) {
 			session.finish("local_error", err)
 		}
 	} else {

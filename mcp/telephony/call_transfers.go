@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -88,19 +89,38 @@ type callTransfer struct {
 	EndedAt, AnsweredBy, AnsweredDestinationID, Reason string
 
 	mu       sync.Mutex
+	declined []transferDecline
 	finished bool
 	music    bool // hold music was started for this transfer
 	restored bool // left ringing by a previous process
 	done     chan struct{}
 }
 
-func (t *callTransfer) rings(destination string) bool {
+// transferDecline is one person's refusal of a ringing transfer. It ends the
+// offer of its destination, as a declined ring offer does; without one it only
+// ends the offer to that person.
+type transferDecline struct {
+	Principal     string `json:"principal"`
+	DestinationID string `json:"destination_id,omitempty"`
+}
+
+// ringing lists the destinations that still ring: those nobody declined.
+func (t *callTransfer) ringing() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]string, 0, len(t.Destinations))
 	for _, d := range t.Destinations {
-		if d == destination {
-			return true
+		if !slices.ContainsFunc(t.declined, func(r transferDecline) bool { return r.DestinationID == d }) {
+			out = append(out, d)
 		}
 	}
-	return false
+	return out
+}
+
+func (t *callTransfer) declinedBy(principal string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.ContainsFunc(t.declined, func(r transferDecline) bool { return r.Principal == principal })
 }
 
 // expiry is when a transfer nobody answered ends.
@@ -225,7 +245,7 @@ func (r *transferRegistry) callsRinging(project string, destinations map[string]
 		if t.ProjectID != project {
 			continue
 		}
-		for _, d := range t.Destinations {
+		for _, d := range t.ringing() {
 			if destinations[d] {
 				out = append(out, call)
 				break
@@ -576,9 +596,9 @@ func (a *App) checkedTransfer(ctx *sdk.AppCtx, req transferRequest, approved *tr
 	a.transferChanged(ctx, row.ID)
 	if ctx != nil {
 		music := ctx.WithProject(row.ProjectID)
-		go a.startTransferMusic(music, t)
+		a.goCallWork(func() { a.startTransferMusic(music, t) })
 		if target.Outside != nil {
-			go a.ringTransferLeg(music, t, row, *target.Outside)
+			a.goCallWork(func() { a.ringTransferLeg(music, t, row, *target.Outside) })
 		}
 	}
 	return t, nil
@@ -731,7 +751,7 @@ func (a *App) startTransferMusic(ctx *sdk.AppCtx, t *callTransfer) {
 	if t.PriorHoldState != "active" || t.isFinished() {
 		return // the adviser's own hold music is already playing
 	}
-	row, err := a.db().findCall(t.CallID)
+	row, err := (&callsDB{db: ctx.AppDB()}).findCall(t.CallID)
 	if err != nil || row == nil || isTerminalStatus(row.Status) {
 		return
 	}
@@ -895,7 +915,7 @@ func (a *App) transferChanged(ctx *sdk.AppCtx, callID string) {
 	a.callChanges.notify(row.ProjectID)
 	if ctx != nil {
 		project := ctx.WithProject(row.ProjectID)
-		go func() { _ = a.publishLifecycleEvents(project, callID) }()
+		a.goCallWork(func() { _ = a.publishLifecycleEvents(project, callID) })
 	}
 }
 
@@ -907,27 +927,86 @@ func (a *App) transferDestinationFor(p *phonePrincipal, t *callTransfer, request
 	if t == nil || t.isFinished() {
 		return ""
 	}
-	if p == nil {
-		if requested != "" {
-			if t.rings(requested) {
-				return requested
-			}
-			return ""
-		}
-		if len(t.Destinations) == 0 {
-			return ""
-		}
-		return t.Destinations[0]
-	}
-	if p.Project != t.ProjectID || p.Identity.key() == t.FromPrincipal {
-		return ""
-	}
-	for _, d := range t.Destinations {
-		if (requested == "" || requested == d) && p.Destinations[d] && a.phoneReadDestination(p, t.ProjectID, d) {
-			return d
-		}
+	if matches := a.transferDestinationsFor(p, t, requested); len(matches) > 0 {
+		return matches[0]
 	}
 	return ""
+}
+
+func (a *App) transferDestinationsFor(p *phonePrincipal, t *callTransfer, requested string) []string {
+	var out []string
+	if p != nil && (p.Project != t.ProjectID || p.Identity.key() == t.FromPrincipal || t.declinedBy(p.Identity.key())) {
+		return nil
+	}
+	for _, d := range t.ringing() {
+		if (requested == "" || requested == d) && (p == nil || p.Destinations[d] && a.phoneReadDestination(p, t.ProjectID, d)) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// declineTransfer ends p's offer of a ringing transfer; the caller holds the
+// call's claim lock. It reports whether a target is left to ring.
+func (a *App) declineTransfer(p *phonePrincipal, t *callTransfer) (declined, left bool, err error) {
+	matches := a.transferDestinationsFor(p, t, "")
+	if len(matches) == 0 {
+		return false, true, nil
+	}
+	refusal := transferDecline{Principal: p.Identity.key()}
+	if len(matches) == 1 {
+		refusal.DestinationID = matches[0]
+	} // else p may answer for several colleagues, who keep their own offers
+	t.mu.Lock()
+	encoded, _ := json.Marshal(append(slices.Clone(t.declined), refusal))
+	t.mu.Unlock()
+	tx, err := a.db().db.Begin()
+	if err != nil {
+		return false, true, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE call_transfers SET declined_json=? WHERE id=? AND status='ringing'`, string(encoded), t.ID)
+	if err != nil {
+		return false, true, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, true, nil
+	}
+	if _, err = tx.Exec(`DELETE FROM telephony_auto_answer_reservations WHERE call_id=? AND principal=?`, t.CallID, refusal.Principal); err != nil {
+		return false, true, err
+	}
+	// In memory first, like a new transfer: a call list rebuilt for the new
+	// read version must already see it.
+	t.mu.Lock()
+	before := t.declined
+	t.declined = append(slices.Clone(before), refusal)
+	t.mu.Unlock()
+	if err = a.db().commitCall(tx, t.CallID); err != nil {
+		t.mu.Lock()
+		t.declined = before
+		t.mu.Unlock()
+		return false, true, err
+	}
+	return true, a.transferCanStillRing(t), nil
+}
+
+// transferCanStillRing reports whether someone may still answer: a personal
+// line of the adviser who transferred, or of one who declined, does not count.
+func (a *App) transferCanStillRing(t *callTransfer) bool {
+	for _, d := range t.ringing() {
+		row, err := a.findRoutingDestination(t.ProjectID, d)
+		if err != nil {
+			return true
+		}
+		if row == nil {
+			continue
+		}
+		c, err := readDestinationCapacity(row.ConfigJSON)
+		if err != nil || c.Limit == 0 || c.Identity.key() != t.FromPrincipal && !t.declinedBy(c.Identity.key()) {
+			return true
+		}
+	}
+	return false
 }
 
 // answerTransfer is softphoneAnswer for a call whose transfer is ringing. The
@@ -1043,6 +1122,13 @@ func (a *App) completeAnsweredTransfer(ctx *sdk.AppCtx, t *callTransfer) {
 				ctx.Logger().Warn("transfer stream restart failed; media recovery takes over", "call", row.ID, "err", err)
 			}
 		}
+	}
+	if t.PriorHoldState != "active" {
+		// The answer took the caller off the adviser's own hold, so that hold's
+		// music has to stop too. No other path would: resume sees no hold.
+		t.mu.Lock()
+		t.music = true
+		t.mu.Unlock()
 	}
 	a.stopTransferMusic(ctx, t)
 	if t.Source == transferSourceAI {
@@ -1231,9 +1317,10 @@ func (a *App) validTransferTargetID(project, id string) error {
 
 // offers are the browser offers a ringing transfer makes, one per destination.
 func (t *callTransfer) offers() []ringOffer {
-	out := make([]ringOffer, 0, len(t.Destinations))
+	ringing := t.ringing()
+	out := make([]ringOffer, 0, len(ringing))
 	expires := ringTime(t.expiry())
-	for _, d := range t.Destinations {
+	for _, d := range ringing {
 		out = append(out, ringOffer{ID: t.ID, DestinationID: d, Name: t.TargetName, Kind: "browser", ExpiresAt: expires})
 	}
 	return out
@@ -1265,18 +1352,19 @@ func (a *App) attachTransfers(project string, calls []callRow) error {
 	if len(indices) == 0 {
 		return nil
 	}
-	rows, err := a.readDB().db.Query(`SELECT id,call_id,source,target_kind,target_id,target_name,destinations_json,from_principal,from_agent_id,note,no_answer,started_at,expires_at FROM call_transfers WHERE status='ringing' AND project_id=? AND call_id IN (`+phonePlaceholders(len(args)-1)+`)`, args...)
+	rows, err := a.readDB().db.Query(`SELECT id,call_id,source,target_kind,target_id,target_name,destinations_json,declined_json,from_principal,from_agent_id,note,no_answer,started_at,expires_at FROM call_transfers WHERE status='ringing' AND project_id=? AND call_id IN (`+phonePlaceholders(len(args)-1)+`)`, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		t := &callTransfer{ProjectID: project, Status: transferRinging}
-		var destinations, started, expires string
-		if err := rows.Scan(&t.ID, &t.CallID, &t.Source, &t.TargetKind, &t.TargetID, &t.TargetName, &destinations, &t.FromPrincipal, &t.FromAgentID, &t.Note, &t.NoAnswer, &started, &expires); err != nil {
+		var destinations, declined, started, expires string
+		if err := rows.Scan(&t.ID, &t.CallID, &t.Source, &t.TargetKind, &t.TargetID, &t.TargetName, &destinations, &declined, &t.FromPrincipal, &t.FromAgentID, &t.Note, &t.NoAnswer, &started, &expires); err != nil {
 			return err
 		}
 		_ = json.Unmarshal([]byte(destinations), &t.Destinations)
+		_ = json.Unmarshal([]byte(declined), &t.declined)
 		t.StartedAt, _ = time.Parse(time.RFC3339Nano, started)
 		t.ExpiresAt, _ = time.Parse(time.RFC3339Nano, expires)
 		if i, ok := indices[t.CallID]; ok {
@@ -1422,7 +1510,8 @@ func (a *App) softphoneAnswerTransfer(w http.ResponseWriter, r *http.Request, ro
 	}
 	record("claimed")
 	writeJSON(w, session)
-	go a.completeAnsweredTransfer(globalCtx.WithProject(row.ProjectID), t)
+	ctx := globalCtx.WithProject(row.ProjectID)
+	a.goCallWork(func() { a.completeAnsweredTransfer(ctx, t) })
 }
 
 // ─── Agent tools ───────────────────────────────────────────────────────────
