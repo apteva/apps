@@ -26,7 +26,6 @@ import (
 	"golang.org/x/net/html"
 )
 
-var actorNumberPattern = regexp.MustCompile(`[-+]?\d[\d\s.,]*`)
 var actorIntegerPattern = regexp.MustCompile(`[-+]?[0-9][0-9.,\p{Zs}\t]*`)
 var actorExponentSuffix = regexp.MustCompile(`^[eE][-+]?[0-9]`)
 
@@ -77,6 +76,7 @@ type actorExecution struct {
 	traceArtifact        *artifactSummary
 	datasetBytes         int
 	datasetFull          bool
+	itemsDropped         bool
 	selectedPreset       string
 	crawl                *crawlDefinition
 
@@ -541,6 +541,13 @@ func (a *App) executeActorRun(workerCtx context.Context, ctx *sdk.AppCtx, queued
 	}
 	if exec.datasetFull {
 		out["dataset_truncated"] = true
+		out["truncation_reason"] = "dataset_bytes"
+	} else if exec.itemsDropped {
+		out["dataset_truncated"] = true
+		out["truncation_reason"] = "max_items"
+	}
+	if len(exec.items) > 0 && len(exec.items) >= exec.maxItems {
+		out["item_limit_reached"] = true
 	}
 	if exec.datasetJSONL != nil {
 		out["dataset_artifact_id"] = exec.datasetJSONL.ID
@@ -1365,10 +1372,15 @@ func (e *actorExecution) click(step actorStep) (resultErr error) {
 	if rect.Width <= 0 || rect.Height <= 0 {
 		rect = region.Rect
 	}
-	coordinate := fmt.Sprintf("%d,%d", int(rect.X+rect.Width/2), int(rect.Y+rect.Height/2))
+	if err := e.guardExistingRecovery(step); err != nil {
+		return err
+	}
+	// Computer checks the same expected text and consequence at the point as it
+	// does for a named target.
+	clickArgs["coordinate"] = fmt.Sprintf("%d,%d", int(rect.X+rect.Width/2), int(rect.Y+rect.Height/2))
 	var out map[string]any
 	dispatched = true
-	if err := sdk.CallAppResultContext(e.workerCtx, e.ctx.PlatformAPI(), "computer", "computer_use", withProjectID(e.ctx, map[string]any{"session_id": e.session.SessionID, "action": "click", "coordinate": coordinate}), &out); err != nil {
+	if err := sdk.CallAppResultContext(e.workerCtx, e.ctx.PlatformAPI(), "computer", "computer_use", withProjectID(e.ctx, clickArgs), &out); err != nil {
 		return err
 	}
 	return e.finishInteraction(out)
@@ -1550,6 +1562,8 @@ func (e *actorExecution) extractPage(step actorStep) error {
 	pageItems := make([]map[string]any, 0, minInt(len(nodes), e.maxItems-len(e.items)))
 	for _, node := range nodes {
 		if len(e.items)+len(pageItems) >= e.maxItems {
+			e.itemsDropped = true
+			e.addTrace("extract", "limit", "item limit reached; more rows were on the page", map[string]any{"max_items": e.maxItems})
 			break
 		}
 		item, err := extractNodeItem(node, step.Fields, e.currentURL)
@@ -1595,7 +1609,8 @@ func (e *actorExecution) paginate(step actorStep) error {
 			return err
 		}
 		if err := e.click(step); err != nil {
-			if strings.Contains(err.Error(), "locator not found") {
+			if reason := paginationEnd(err); reason != "" {
+				e.addTrace("paginate", "finished", reason, map[string]any{"page_count": e.pageCount, "item_count": len(e.items)})
 				return nil
 			}
 			return err
@@ -1607,6 +1622,19 @@ func (e *actorExecution) paginate(step actorStep) error {
 		e.ctx.Emit("actor.run.progress", map[string]any{"run_id": e.run.ID, "action": "paginate", "page_count": e.pageCount, "item_count": len(e.items)})
 	}
 	return nil
+}
+
+// paginationEnd reports why there is no further page: the next-page control is
+// gone or hidden. Every other failure, including timeouts and invalid
+// selectors, still fails the run.
+func paginationEnd(err error) string {
+	message := err.Error()
+	for _, marker := range []string{"locator not found", "matched no element", "matched an element without a visible box"} {
+		if strings.Contains(message, marker) {
+			return "no next-page control: " + message
+		}
+	}
+	return ""
 }
 
 func (e *actorExecution) checkpoint() error {
@@ -2057,22 +2085,6 @@ func parseActorInteger(raw string) (int64, error) {
 	return n, nil
 }
 
-func parseActorNumber(raw string) (float64, error) {
-	match := actorNumberPattern.FindString(raw)
-	if match == "" {
-		return 0, fmt.Errorf("%q contains no number", raw)
-	}
-	s := strings.ReplaceAll(match, " ", "")
-	lastComma, lastDot := strings.LastIndex(s, ","), strings.LastIndex(s, ".")
-	if lastComma > lastDot {
-		s = strings.ReplaceAll(s, ".", "")
-		s = strings.ReplaceAll(s, ",", ".")
-	} else {
-		s = strings.ReplaceAll(s, ",", "")
-	}
-	return strconv.ParseFloat(s, 64)
-}
-
 func validateOutputItem(item map[string]any, schema map[string]string) (map[string]any, error) {
 	if len(schema) == 0 {
 		return item, nil
@@ -2230,21 +2242,31 @@ func renderActorValue(value any, vars map[string]any) (any, error) {
 			}
 			return resolved, nil
 		}
-		out := v
-		for start := strings.Index(out, "{{"); start >= 0; start = strings.Index(out, "{{") {
-			end := strings.Index(out[start+2:], "}}")
-			if end < 0 {
+		// Expand each placeholder of the definition once. Inserted input text is
+		// final: braces inside it are content, never another template.
+		var out strings.Builder
+		rest := v
+		for {
+			start := strings.Index(rest, "{{")
+			if start < 0 {
+				out.WriteString(rest)
+				break
+			}
+			length := strings.Index(rest[start+2:], "}}")
+			if length < 0 {
 				return nil, fmt.Errorf("unterminated template in %q", v)
 			}
-			end += start + 2
-			key := strings.TrimSpace(out[start+2 : end])
+			end := start + 2 + length
+			key := strings.TrimSpace(rest[start+2 : end])
 			resolved, ok := actorVariable(vars, key)
 			if !ok {
 				return nil, fmt.Errorf("template variable %q is not defined", key)
 			}
-			out = out[:start] + fmt.Sprint(resolved) + out[end+2:]
+			out.WriteString(rest[:start])
+			out.WriteString(fmt.Sprint(resolved))
+			rest = rest[end+2:]
 		}
-		return out, nil
+		return out.String(), nil
 	default:
 		return value, nil
 	}
@@ -2413,6 +2435,9 @@ func finishActorRun(ctx *sdk.AppCtx, runID int64, status string, output map[stri
 	summary := ""
 	if output != nil {
 		summary = fmt.Sprintf("%d items across %d pages", intFromAny(output["item_count"]), intFromAny(output["page_count"]))
+		if output["dataset_truncated"] == true {
+			summary += " (limit reached; more rows were available)"
+		}
 	}
 	res, err := ctx.AppDB().Exec(`UPDATE actors_runs SET status=?,output_json=?,summary=?,error=?,completed_at=? WHERE id=? AND project_id=?`, status, outputJSON, nullIfEmpty(summary), nullIfEmpty(errText), time.Now().UTC(), runID, projectID(ctx))
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	sdk "github.com/apteva/app-sdk"
 )
@@ -262,7 +263,7 @@ func (a *App) toolCrawlResume(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	} else if _, err := tx.Exec(`UPDATE actors_crawl_queue SET status='pending',next_attempt_at=NULL,lease_until=NULL WHERE project_id=? AND run_id=? AND status='running'`, projectID(ctx), runID); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(`UPDATE actors_runs SET status='queued',error=NULL,completed_at=NULL WHERE project_id=? AND id=?`, projectID(ctx), runID); err != nil {
+	if _, err := tx.Exec(`UPDATE actors_runs SET status='queued',error=NULL,completed_at=NULL,started_at=NULL,cancel_requested_at=NULL,queued_at=? WHERE project_id=? AND id=?`, time.Now().UTC(), projectID(ctx), runID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

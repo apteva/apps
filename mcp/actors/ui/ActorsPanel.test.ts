@@ -54,3 +54,20 @@ describe("data explorer", () => {
     expect(csv).toContain('"{""x"":true}"');
   });
 });
+
+describe("run list and schedules", () => {
+  test("a refresh keeps the older pages already loaded and never repeats a run", async () => {
+    const { mergeRuns } = await import("./ActorsPanel");
+    expect(mergeRuns([{ id: 4, status: "completed" }, { id: 3 }], [{ id: 3 }, { id: 2 }, { id: 1 }]).map((run) => run.id)).toEqual([4, 3, 2, 1]);
+  });
+  test("runs are named after their actor and operation", async () => {
+    const { runTitle } = await import("./ActorsPanel");
+    expect(runTitle({ kind: "actor", actor_id: 1, actor_name: "Reddit", operation: "post_comment" })).toBe("Reddit · post_comment");
+    expect(runTitle({ kind: "actor", actor_id: 1, actor_name: "Reader", operation: "run" })).toBe("Reader");
+    expect(runTitle({ kind: "actor", actor_id: 7, actor_name: "" })).toBe("Deleted actor #7");
+  });
+  test("intervals read as days, hours and minutes", async () => {
+    const { everyLabel } = await import("./ActorsPanel");
+    expect([86400, 172800, 3600, 900, 8640, 90].map(everyLabel)).toEqual(["day", "2 days", "hour", "15 minutes", "144 minutes", "90 seconds"]);
+  });
+});

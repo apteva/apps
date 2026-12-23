@@ -110,7 +110,7 @@ HTTP submissions return a JSON queued-run response; they do not synchronously ex
 
 The initial worker claims one queued run per tick. Operate one app process per database; multiple control-plane replicas and distributed runners are not yet supported. On startup, interrupted running work becomes failed. Queued runs survive restart. Explicit retry creates a new run from the old snapshot; there is no automatic replay after a crash.
 
-Datasets are persisted after each validated page; export generation still retains a bounded in-memory dataset (maximum 32 MiB, 100,000 records, 500 pages and one hour per run). Dataset reads are bounded by count and response bytes. No automatic retention is enabled; manage database and Storage capacity accordingly. Deleting a definition preserves versions and historical runs. Actor IDs are never reused.
+Datasets are persisted after each validated page; export generation still retains a bounded in-memory dataset (maximum 32 MiB, 100,000 records, 500 pages and one hour per run). Dataset reads are bounded by count and response bytes. History is kept forever by default. Set the install setting `history_retention_days` to delete finished runs older than that many days, with their datasets and stored files; actor versions, merged crawl datasets and `once_key` reservations are always kept. Deleting a definition preserves versions and historical runs. Actor IDs are never reused.
 
 Context locks cover Actors runs in the same installation and project. They expire after the run deadline plus a cleanup interval; direct Computer clients remain responsible for avoiding concurrent use of the same context. Browser close is attempted on completion/failure/cancellation.
 
