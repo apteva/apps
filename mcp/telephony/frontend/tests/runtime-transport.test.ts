@@ -146,3 +146,44 @@ test('direct malformed successful JSON is invalid_response and retains the actua
  const f=fixture();const t=new RuntimeTelephonyTransport(f.app,'direct',(async()=>new Response('{invalid',{status:200,headers:{'X-Request-ID':'server-json'}})) as unknown as typeof fetch);
  await expect(t.request('GET','/calls')).rejects.toMatchObject({category:'invalid_response',status:200,requestId:'server-json'});
 });
+
+/** Grants live 300 s on the server; this computer's clock is off by `skewSeconds`. */
+function skewedClock(skewSeconds:number,options:{revoked?:()=>boolean;expiresIn?:boolean}={}){
+ const wall=Date.now,mono=performance.now;let server=1_800_000_000,at=0,issued=0;const tokens=new Map<string,number>(),sent:string[]=[];
+ Date.now=()=>(server+skewSeconds)*1000;performance.now=()=>at*1000;
+ const f=fixture();
+ f.app.post=async()=>{const token='grant-'+(++issued);tokens.set(token,server+300);return {token,expires_at:server+300,...(options.expiresIn?{expires_in:300}:{}),endpoint:'https://voice.example/runtime-browser'} as any;};
+ const transport=new RuntimeTelephonyTransport(f.app,'direct',(async(_url:any,init:any)=>{
+  const token=new Headers(init.headers).get('Authorization')!.slice(7);sent.push(token);
+  return tokens.get(token)!>server&&!options.revoked?.()?Response.json({ok:true}):new Response('',{status:403});
+ }) as unknown as typeof fetch);
+ return {transport,sent,issued:()=>issued,advance(seconds:number,asleep=false){server+=seconds;if(!asleep)at+=seconds;},restore(){Date.now=wall;performance.now=mono;}};
+}
+for(const skew of [-7200,-65,-45,0,45,280,400])test(`a computer clock ${skew} s off never presents an expired credential`,async()=>{
+ const f=skewedClock(skew);
+ try{
+  for(let i=0;i<60;i++){await f.transport.request('GET','/calls');f.advance(20);}
+  expect(f.issued()).toBeLessThan(45);
+ }finally{f.restore();}
+});
+test('the lifetime stated by the server is used whatever this clock says',async()=>{
+ const f=skewedClock(-7200,{expiresIn:true});
+ try{for(let i=0;i<60;i++){await f.transport.request('GET','/calls');f.advance(20);}expect(f.issued()).toBeLessThan(7);}finally{f.restore();}
+});
+test('a credential that expired while the computer slept is replaced',async()=>{
+ const f=skewedClock(0);
+ try{await f.transport.request('GET','/calls');f.advance(3600,true);await f.transport.request('GET','/calls');expect(f.sent).toEqual(['grant-1','grant-2']);}finally{f.restore();}
+});
+test('a refused media renewal is asked once more with a new credential, then counts as revoked',async()=>{
+ let refuse='grant-1';const f=skewedClock(0,{revoked:()=>refuse==='all'||f.sent.at(-1)===refuse});
+ try{
+  refuse='';await f.transport.request('GET','/calls');refuse='grant-1';
+  await f.transport.requestMedia('/softphone/renew/call-a',{});
+  expect(f.sent).toEqual(['grant-1','grant-1','grant-2']);
+  refuse='all';
+  await expect(f.transport.requestMedia('/softphone/renew/call-a',{})).rejects.toMatchObject({status:403});
+  expect(f.sent.slice(3)).toEqual(['grant-2','grant-3']);
+  await expect(f.transport.requestMedia('/softphone/answer/call-a',{})).rejects.toMatchObject({status:403});
+  expect(f.sent).toHaveLength(6);
+ }finally{f.restore();}
+});

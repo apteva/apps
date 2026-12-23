@@ -226,6 +226,11 @@ returns to zero on stop. `phone.configureAudio({inputDeviceId})` selects the dev
 for future calls; `phone.reconnect({inputDeviceId})` applies it to an active call.
 The 0.4.3 gain/playback options remain available.
 
+A chosen microphone or speaker that is not connected does not fail the call: the
+system default is used and `onNotice` says so. When the microphone is unplugged
+during a call, audio reconnects on the default one. No microphone at all, or a
+refused permission, is still an error.
+
 ## Incoming call notifications
 
 From Telephony 0.5.1, `watchCalls()` uses authenticated fetch/SSE hints by default

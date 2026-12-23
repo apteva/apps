@@ -118,6 +118,10 @@ old higher-priority host pair and pruned/waited on the new relay pair. Signaling
 success did not mean a media switch. A related gathering-wait modification also
 failed repeated TURN renewal and was removed. The released ICE controller and
 Pion restart patch are unchanged. No `webrtc.ice_recover` control is introduced.
+Since 0.42.0 a *first* offer no longer waits for a STUN or TURN address that never
+answers: it is sent after 2 s with a relay candidate (any candidate when no relay
+is configured), or after 7 s with whatever was found. Renewal still waits for
+gathering to complete.
 
 **Additional custom RTT-based bitrate control failed acceptance.** It improved
 a queue model but the real 96 kbps jitter/loss benchmark exceeded its marker-loss

@@ -4,6 +4,7 @@ import { TransportTelemetry, TransportTelemetrySender, type TransportSample } fr
 import { AudioRuntimeTelemetry } from "./audio-runtime-telemetry";
 import type { PreparedAudioDevices } from "./audio-preparation";
 import { measureAudioSetup } from "./audio-setup";
+import { microphoneNotice, openMicrophone, selectOutput } from "./audio-devices";
 import { mediaFailure, safeMediaSessionEvent, type MediaRecoveryContext, type MediaSessionEvent } from "../frontend/src/media-lease";
 // Browser audio engine for the Telephony softphone.
 //
@@ -373,7 +374,7 @@ export class MicrophoneTestSession {
 
   async start(workletURL: string, options: SoftphoneAudioOptions): Promise<MicrophoneAppliedSettings> {
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({ audio: microphoneConstraints(options) });
+      this.stream = await openMicrophone(microphoneConstraints(options));
       this.ensureOpen();
       const track = this.stream.getAudioTracks()[0];
       if (!track) throw new Error("No microphone audio track was returned.");
@@ -539,14 +540,16 @@ export class SoftphoneSession {
     this.telemetryTimer = setInterval(() => this.runtimeTelemetry.tick(), 1000);
     try {
       if (prepared) { this.pickup = prepared.pickup; this.stream = prepared.stream; this.ctx = prepared.context; }
-      this.stream = prepared?.stream ?? await measureAudioSetup("microphone_device", event => this.recordSessionEvent(event), () => navigator.mediaDevices.getUserMedia({ audio: microphoneConstraints(options) }));
+      this.stream = prepared?.stream ?? await measureAudioSetup("microphone_device", event => this.recordSessionEvent(event), () => openMicrophone(microphoneConstraints(options)));
       this.ensureOpen();
       const track = this.stream.getAudioTracks()[0];
       if (!track) throw new Error("No microphone audio track was returned.");
       if (track.readyState === "ended") throw new Error("Microphone disconnected before audio setup.");
       track.onmute = () => { this.recordSessionEvent({timestamp:new Date().toISOString(),action:"microphone",outcome:"device_muted"}); this.callbacks.onNotice?.("Microphone input was interrupted by the device or browser."); };
       track.onunmute = () => { this.recordSessionEvent({timestamp:new Date().toISOString(),action:"microphone",outcome:"device_unmuted"}); this.callbacks.onNotice?.("Microphone input restored."); };
-      track.onended = () => { if (!this.closed) this.fail("Microphone disconnected. Select a microphone and reconnect audio."); };
+      track.onended = () => { if (!this.closed) this.fail("Microphone disconnected. Switching to the default microphone.", true); };
+      const microphone = microphoneNotice(options.inputDeviceId, track);
+      if (microphone) this.callbacks.onNotice?.(microphone);
       const applied = appliedMicrophoneSettings(track);
       this.diagnostics = {
         ...this.diagnostics, microphoneSampleRate: applied.sampleRate ?? 0,
@@ -562,7 +565,9 @@ export class SoftphoneSession {
       if (this.ctx.state === "suspended") await measureAudioSetup("audio_context", event => this.recordSessionEvent(event), () => this.ctx!.resume());
       this.runtimeTelemetry.context(this.ctx.state);
       this.ensureOpen();
-      if (options.outputDeviceId && "setSinkId" in this.ctx) { await (this.ctx as AudioContext & {setSinkId(id:string):Promise<void>}).setSinkId(options.outputDeviceId); this.ensureOpen(); }
+      const speaker = await selectOutput(this.ctx, options.outputDeviceId);
+      this.ensureOpen();
+      if (speaker) this.callbacks.onNotice?.(speaker);
       if (!prepared?.workletReady) await measureAudioSetup("audio_worklet", event => this.recordSessionEvent(event), () => loadAudioWorklet(this.ctx!, workletURL));
       this.ensureOpen();
       this.diagnostics.audioContextRate = this.ctx.sampleRate;

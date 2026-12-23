@@ -1,6 +1,7 @@
 import {validateNetworkPolicy} from "./network-policy";
 import {safeMediaSessionEvent,type MediaSessionEvent} from "./media-lease";
-import {RTCICEController,rtcICEConfiguration} from "./rtc-ice";
+import {RTCICEController,gatherCandidates,rtcICEConfiguration} from "./rtc-ice";
+import { openMicrophone, selectOutput } from "../../ui/audio-devices";
 import type { AppHandle } from "@apteva/web-sdk";
 import type { ListenerAudioConnection, ListenerAudioRuntime, ListenerPlaybackOptions } from "./listener-audio";
 import { DEFAULT_SOFTPHONE_AUDIO_OPTIONS, microphoneConstraints, playbackBufferOptions } from "../../ui/softphone-audio";
@@ -105,11 +106,7 @@ export function createListenerRTC(app:AppHandle, options:ListenerPlaybackOptions
   const fail=(reason:string)=>{if(!closed){stop();callbacks.onClose(reason);}};
   const offer=async(peer:RTCPeerConnection,current:()=>boolean)=>{
    await peer.setLocalDescription(await peer.createOffer());
-   await new Promise<void>((resolve,reject)=>{
-    if(peer.iceGatheringState==="complete"){resolve();return;}
-    const timeout=setTimeout(()=>{peer.onicegatheringstatechange=null;reject(new Error("ICE gathering timed out"));},7000);
-    peer.onicegatheringstatechange=()=>{if(peer.iceGatheringState==="complete" || !current()){clearTimeout(timeout);peer.onicegatheringstatechange=null;current()?resolve():reject(new Error("Coaching cancelled"));}};
-   });
+   await gatherCandidates(peer);
    if(!current())throw new Error("Listening cancelled");return peer.localDescription!.sdp;
   };
   return {
@@ -118,7 +115,7 @@ export function createListenerRTC(app:AppHandle, options:ListenerPlaybackOptions
     if(typeof RTCPeerConnection!=="function")throw new Error("WebRTC audio unavailable");
     try{
      context=new AudioContext({latencyHint:"interactive"});await context.resume();ensure();
-     if(audioOptions.outputDeviceId && "setSinkId" in context)await (context as AudioContext&{setSinkId(id:string):Promise<void>}).setSinkId(audioOptions.outputDeviceId);
+     await selectOutput(context,audioOptions.outputDeviceId);
      ensure();speaker=context.createGain();speaker.gain.value=volume;speaker.connect(context.destination);
      context.onstatechange=()=>{if(context?.state==="suspended" || (context?.state as string)==="interrupted")fail("listener_audio_paused");};
      await new Promise<void>((resolve,reject)=>{
@@ -188,7 +185,7 @@ export function createListenerRTC(app:AppHandle, options:ListenerPlaybackOptions
     try{
      const prepared=prepareUplink();prepared.catch(()=>{/* raised below */});
      const stream=await beginCoachTalk({
-      openMic:()=>navigator.mediaDevices.getUserMedia({audio:microphoneConstraints(audioOptions)}),
+      openMic:()=>openMicrophone(microphoneConstraints(audioOptions)),
       requestStart:()=>new Promise<void>((resolve,reject)=>{const timeout=setTimeout(()=>{talkAck=undefined;reject(new Error("Coaching activation timed out"));},3000);talkAck=(ack,error)=>{if(error||ack===gen){clearTimeout(timeout);talkAck=undefined;error?reject(error):resolve();}};send({type:"coach.start",generation:gen});}),
       current,adopt:value=>{mic=value;value.getTracks().forEach(t=>{t.onended=()=>stopTalking();});},
      });
