@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"errors"
 	sdk "github.com/apteva/app-sdk"
 )
@@ -65,4 +66,39 @@ func (a *App) terminateUnidentifiedCarrierCall(ctx *sdk.AppCtx, row *callRow) er
 		"request_uuid": row.CarrierRequestID,
 	})
 	return err
+}
+
+// endLatePlacement hangs up a call the carrier placed although Telephony
+// already gave it up: the placement request timed out, or the user hung up
+// before the carrier named the call. The first live event for such a call is
+// also the first to carry its ID. An error makes the carrier send the event
+// again, and the ID stays unset until the hang-up was accepted.
+func (a *App) endLatePlacement(row *callRow, update callbackUpdate) error {
+	if row.Direction != "outbound" || !isTerminalStatus(row.Status) || row.CarrierSID != "" || update.CarrierSID == "" ||
+		update.Status == "" || isTerminalStatus(normalizeCallStatus(update.Status)) || globalCtx == nil {
+		return nil
+	}
+	if row.IngressPath == "ring_group" || row.CarrierSlug == "sinch" || a.callUsesDirectSIP(row) {
+		// Outside legs are ended by their reconciliation, and Sinch by the
+		// reply to its callback. A SIP dialog has no callback.
+		return nil
+	}
+	// The ID may belong to a newer request that is still wanted.
+	var other string
+	err := a.db().db.QueryRow(`SELECT id FROM calls WHERE project_id=? AND carrier_slug=? AND carrier_sid=? AND id<>? LIMIT 1`, row.ProjectID, row.CarrierSlug, update.CarrierSID, row.ID).Scan(&other)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	placed := *row
+	placed.CarrierSID = update.CarrierSID
+	ctx := globalCtx.WithProject(row.ProjectID)
+	if err = a.hangUpOutsideLeg(ctx, &placed); err != nil {
+		ctx.Logger().Warn("late carrier call did not end", "call", row.ID, "err", err)
+		return err
+	}
+	ctx.Logger().Info("ended a carrier call that was placed late", "call", row.ID)
+	return nil
 }

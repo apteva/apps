@@ -3134,6 +3134,10 @@ func (a *App) handleStatusCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, update.Error, http.StatusBadRequest)
 		return
 	}
+	if err := a.endLatePlacement(row, update); err != nil {
+		http.Error(w, "end late carrier call; retry", http.StatusServiceUnavailable)
+		return
+	}
 	if update.CarrierSID != "" && row.CarrierSID == "" {
 		if err := a.db().updateCarrierIdentity(callID, update.CarrierSID, row.CarrierRequestID); err != nil {
 			http.Error(w, "persist carrier call id", http.StatusInternalServerError)
@@ -3203,9 +3207,11 @@ func (a *App) handleStatusCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	switch update.Status {
 	case "completed", "failed", "no-answer", "busy", "canceled":
-		row, _ = a.db().findCall(callID)
-		if row != nil && row.ThreadID != "" && globalCtx != nil {
-			_ = a.killCallThread(globalCtx, row)
+		if fresh, _ := a.db().findCall(callID); fresh != nil {
+			row = fresh
+			if row.ThreadID != "" && globalCtx != nil {
+				_ = a.killCallThread(globalCtx, row)
+			}
 		}
 	}
 	if row.CarrierSlug == "sinch" {
