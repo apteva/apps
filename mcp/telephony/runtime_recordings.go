@@ -1,10 +1,15 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	sdk "github.com/apteva/app-sdk"
 )
 
 func (a *App) recordingRoot() (string, error) {
@@ -132,4 +137,118 @@ func (a *App) relocateRecordingPaths() error {
 		}
 	}
 	return tx.Commit()
+}
+
+const (
+	interruptedRecordingLimit  = 1000 // far above any number of simultaneous calls
+	interruptedRecordingReason = "recording interrupted by an app restart"
+)
+
+type interruptedRecording struct {
+	id, project, call, path string
+	channels                int
+	size                    int64  // audio bytes; 0 leaves the recording failed
+	reason                  string // empty when the file was finished and only its row was not
+}
+
+// recoverInterruptedRecordings finishes the recordings a previous process left
+// in progress. The audio is on disk; only the file header and the row are
+// missing. It runs once at start-up, before any call, and writes 44 bytes per
+// file. Deleted, expired, missing and unusable recordings stay failed.
+func (a *App) recoverInterruptedRecordings(ctx *sdk.AppCtx) error {
+	if a.recordingWriters.Load() > 0 {
+		return nil // a recorder of this process owns its row
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	rows, err := ctx.AppDB().Query(`SELECT r.id,r.project_id,r.call_id,f.path FROM recordings r JOIN local_recording_files f ON f.recording_id=r.id
+ WHERE r.provider='telephony' AND r.provider_status='in-progress' AND r.deleted_at='' AND r.provider_deleted_at=''
+ AND (r.retention_expires_at='' OR r.retention_expires_at>?) ORDER BY r.created_at DESC LIMIT ?`, now, interruptedRecordingLimit)
+	if err != nil {
+		return err
+	}
+	var found []interruptedRecording
+	for rows.Next() {
+		var r interruptedRecording
+		if err = rows.Scan(&r.id, &r.project, &r.call, &r.path); err != nil {
+			break
+		}
+		found = append(found, r)
+	}
+	err = errors.Join(err, rows.Err(), rows.Close())
+	if err != nil {
+		return err
+	}
+	for i := range found {
+		r := &found[i]
+		path, err := a.resolveRecordingPath(r.path)
+		if err == nil {
+			err = r.repair(path)
+		}
+		if err != nil {
+			r.size = 0
+			ctx.Logger().Warn("interrupted recording not recovered", "recording", r.id, "call", r.call, "err", err)
+		}
+	}
+	tx, err := ctx.AppDB().Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, r := range found {
+		if r.size == 0 {
+			continue
+		}
+		if _, err = tx.Exec(`UPDATE recordings SET provider_status='completed',storage_status='pending',duration_ms=?,size_bytes=?,source_size_bytes=?,channels=?,last_error='',incomplete_reason=?,completed_at=?,next_attempt_at=?
+ WHERE id=? AND provider_status='in-progress' AND deleted_at=''`, r.size*1000/int64(24000*2*r.channels), r.size+44, r.size+44, r.channels, r.reason, now, now, r.id); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(`UPDATE recordings SET provider_status='failed',storage_status=CASE WHEN deleted_at='' THEN 'failed' ELSE storage_status END,last_error='local recording interrupted by app restart' WHERE provider='telephony' AND provider_status='in-progress'`); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	for _, r := range found {
+		if r.size > 0 {
+			a.saveCallNotification(r.project, r.call, "recording.ready", map[string]any{"id": r.id, "call_id": r.call, "provider": localRecordingProvider, "provider_status": "completed", "incomplete_reason": r.reason})
+		}
+	}
+	return nil
+}
+
+func (r *interruptedRecording) repair(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	size := (info.Size() - 44) &^ 3 // whole two-channel samples
+	if !info.Mode().IsRegular() || size <= 0 {
+		return errors.New("no recorded audio")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	header := make([]byte, 44)
+	_, err = io.ReadFull(f, header)
+	f.Close()
+	if err != nil {
+		return err
+	}
+	r.channels, r.reason = 2, interruptedRecordingReason
+	switch string(header[:4]) {
+	case "\x00\x00\x00\x00": // the recorder writes the header last
+		if err = finishLocalWAV(path, size, false); err == nil {
+			r.size = size
+		}
+		return err
+	case "RIFF":
+		channels := int(binary.LittleEndian.Uint16(header[22:]))
+		if data := int64(binary.LittleEndian.Uint32(header[40:])); data+44 == info.Size() && (channels == 1 || channels == 2) {
+			r.size, r.channels, r.reason = data, channels, ""
+			return nil
+		}
+	}
+	return errors.New("unexpected recording file contents")
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -155,7 +157,7 @@ func (r *localCallRecorder) run() {
 		sample = max(sample, 0)
 		end := sample + int64(len(pcm))
 		if end*4 > 3<<30 {
-			cause = errors.New("local recording exceeds size limit")
+			cause = errLocalRecordingSize
 			return
 		}
 		// Disk work is isolated to this worker. Preserve the opposite channel,
@@ -246,38 +248,48 @@ finish:
 	for direction := range tracks {
 		resolve(direction)
 	}
-	if cause == nil {
-		_, cause = r.file.Seek(0, io.SeekStart)
-		if cause == nil {
-			cause = writeDualLocalWAVHeader(r.file, 24000, length)
+	// Keep what reached the disk before the recorder had to stop.
+	incomplete := ""
+	if cause != nil && length > 0 {
+		incomplete = "recording stopped early: disk write failed"
+		if errors.Is(cause, errLocalRecordingSize) {
+			incomplete = "recording stopped early: size limit reached"
 		}
+		r.warn("local recording stopped early", cause)
+		cause = nil
 	}
 	if cause == nil {
-		cause = r.file.Sync()
+		cause = finishLocalWAV(r.file.Name(), length, true)
 	}
 	if length == 0 && cause == nil {
 		cause = errors.New("no recorded audio")
 	}
 	channels := 2
 	if cause == nil && r.mono {
-		var monoPath string
-		monoPath, cause = buildRecordingVariant(r.file.Name(), recordingVariantMix)
-		if cause == nil {
+		monoPath, err := buildRecordingVariant(r.file.Name(), recordingVariantMix)
+		if err == nil {
 			_ = r.file.Close()
-			cause = os.Rename(monoPath, r.file.Name())
-			if cause != nil {
+			if err = os.Rename(monoPath, r.file.Name()); err != nil {
 				_ = os.Remove(monoPath)
-			} else {
-				length /= 2
-				channels = 1
 			}
+		}
+		if err == nil {
+			length /= 2
+			channels = 1
+		} else {
+			// The two-channel original holds the same audio.
+			r.warn("mono recording copy failed; keeping both channels", err)
 		}
 	}
 	status, storage, message := "completed", "pending", ""
 	if cause != nil {
 		status, storage, message = "failed", "failed", "local recording write failed"
 		_ = r.file.Close()
-		_ = os.Remove(r.file.Name())
+		if length == 0 {
+			_ = os.Remove(r.file.Name())
+		} else {
+			r.warn("local recording left unfinished on disk", cause)
+		}
 	}
 	if dropped := r.dropped.Load(); dropped > 0 {
 		omitted := fmt.Sprintf("recording incomplete: %d ms omitted by bounded recorder", dropped)
@@ -288,11 +300,50 @@ finish:
 			message = omitted
 		}
 	}
-	_, _ = r.app.db().db.Exec(`UPDATE recordings SET provider_status=?,storage_status=?,duration_ms=?,size_bytes=?,source_size_bytes=?,channels=?,last_error=?,completed_at=?,next_attempt_at=? WHERE id=? AND deleted_at=''`, status, storage, length*1000/int64(24000*2*channels), length+44, length+44, channels, message, ringTime(time.Now()), ringTime(time.Now()), r.row.ID)
+	// A busy database must not leave a finished recording in progress. What
+	// still fails after this is repaired at the next start.
+	var err error
+	for delay := 250 * time.Millisecond; ; delay *= 2 {
+		_, err = r.app.db().db.Exec(`UPDATE recordings SET provider_status=?,storage_status=?,duration_ms=?,size_bytes=?,source_size_bytes=?,channels=?,last_error=?,incomplete_reason=?,completed_at=?,next_attempt_at=? WHERE id=? AND deleted_at=''`, status, storage, length*1000/int64(24000*2*channels), length+44, length+44, channels, message, incomplete, ringTime(time.Now()), ringTime(time.Now()), r.row.ID)
+		if err == nil || delay > 2*time.Second || strings.Contains(err.Error(), "database is closed") {
+			break
+		}
+		time.Sleep(delay)
+	}
+	if err != nil {
+		r.warn("persist finished recording", err)
+		return
+	}
 	_, _ = r.app.db().db.Exec(`UPDATE local_recording_files SET dropped_ms=? WHERE recording_id=?`, r.dropped.Load(), r.row.ID)
 	if r.appCtx != nil {
-		r.app.saveCallNotification(r.row.ProjectID, r.row.CallID, "recording.ready", map[string]any{"id": r.row.ID, "call_id": r.row.CallID, "provider": localRecordingProvider, "provider_status": status, "dropped_ms": r.dropped.Load()})
+		r.app.saveCallNotification(r.row.ProjectID, r.row.CallID, "recording.ready", map[string]any{"id": r.row.ID, "call_id": r.row.CallID, "provider": localRecordingProvider, "provider_status": status, "incomplete_reason": incomplete, "dropped_ms": r.dropped.Load()})
 	}
+}
+
+var errLocalRecordingSize = errors.New("local recording exceeds size limit")
+
+func (r *localCallRecorder) warn(message string, err error) {
+	if r.appCtx != nil {
+		r.appCtx.Logger().Warn(message, "recording", r.row.ID, "call", r.row.CallID, "err", err)
+	}
+}
+
+// finishLocalWAV makes size bytes of captured dual-channel audio a valid file.
+// It opens the file again, so it also works after a write failed on the
+// recorder's own handle, and drops a partly written tail.
+func finishLocalWAV(path string, size int64, sync bool) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err = f.Truncate(44 + size); err != nil {
+		return err
+	}
+	if err = writeDualLocalWAVHeader(f, 24000, size); err != nil || !sync {
+		return err
+	}
+	return f.Sync()
 }
 func writeDualLocalWAVHeader(w io.Writer, rate int, size int64) error {
 	if size < 0 || size > int64(^uint32(0))-36 {
@@ -374,15 +425,18 @@ func (r *localRecordingContextReader) Read(p []byte) (int, error) {
 }
 func (a *App) deleteLocalRecording(row *recordingRow) error {
 	var path string
-	if err := a.db().db.QueryRow(`SELECT path FROM local_recording_files WHERE recording_id=?`, row.ID).Scan(&path); err != nil {
+	err := a.db().db.QueryRow(`SELECT path FROM local_recording_files WHERE recording_id=?`, row.ID).Scan(&path)
+	// Start-up drops the reference of a recording that never had audio.
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	path, err := a.resolveRecordingPath(path)
-	if err != nil {
-		return err
-	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return err
+	if err == nil {
+		if path, err = a.resolveRecordingPath(path); err != nil {
+			return err
+		}
+		if err = os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	_, err = a.db().db.Exec(`UPDATE recordings SET provider_deleted_at=? WHERE id=?`, ringTime(time.Now()), row.ID)
 	return err

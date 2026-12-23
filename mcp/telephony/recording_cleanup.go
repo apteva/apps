@@ -28,8 +28,17 @@ func (a *App) cleanupRecordingJobs(ctx *sdk.AppCtx) error {
 		if _, err := ctx.AppDB().Exec(`UPDATE recording_orphan_files SET next_attempt_at=? WHERE project_id=? AND file_id=?`, time.Now().UTC().Add(time.Minute).Format(time.RFC3339), ctx.CurrentProject(), fileID); err != nil {
 			return err
 		}
+		// Storage returns the same file for identical bytes, so a later attempt may
+		// have stored the recording in the very file an earlier one gave up.
+		var used bool
+		if err := ctx.AppDB().QueryRow(`SELECT EXISTS(SELECT 1 FROM recordings WHERE project_id=? AND deleted_at='' AND (storage_file_id=? OR balanced_file_id=?))`, ctx.CurrentProject(), fileID, fileID).Scan(&used); err != nil {
+			return err
+		}
 		var result map[string]any
-		err := ctx.PlatformAPI().CallAppResult("storage", "files_delete", map[string]any{"id": fileID}, &result)
+		var err error
+		if !used {
+			err = ctx.PlatformAPI().CallAppResult("storage", "files_delete", map[string]any{"id": fileID}, &result)
+		}
 		if err == nil || strings.Contains(err.Error(), "404") || strings.Contains(strings.ToLower(err.Error()), "not found") {
 			_, _ = ctx.AppDB().Exec(`DELETE FROM recording_orphan_files WHERE project_id=? AND file_id=?`, ctx.CurrentProject(), fileID)
 		}
