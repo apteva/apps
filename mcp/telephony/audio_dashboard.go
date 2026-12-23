@@ -638,13 +638,14 @@ func (a *App) serveAudioDashboard(w http.ResponseWriter, r *http.Request, projec
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	result, err := a.db().audioDashboard(r.Context(), project, f, now, &a.dashboardExtras)
+	db := a.readDB()
+	result, err := db.audioDashboard(r.Context(), project, f, now, &a.dashboardExtras)
 	if err != nil {
 		http.Error(w, "load audio health", 500)
 		return
 	}
 	if f.IncludeCharts {
-		charts, e := a.db().audioDashboardCharts(r.Context(), project, f, now)
+		charts, e := db.dashboardExtra(r.Context(), project, f, now, "charts", &a.dashboardExtras, func() (any, error) { return db.audioDashboardCharts(r.Context(), project, f, now) })
 		if e != nil {
 			http.Error(w, "load audio health charts", 503)
 			return

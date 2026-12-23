@@ -170,6 +170,34 @@ func TestLightweightAudioDashboardAndExtrasReuse(t *testing.T) {
 		t.Fatal("stale aggregates", e)
 	}
 }
+func TestAudioDashboardTotalsAreSharedWhileCallsAreLive(t *testing.T) {
+	a, ctx := withTelephonyTestContext(t, &answerPlatform{})
+	phoneTestCall(t, a, "dashboard-live", "answered")
+	start := time.Now().Truncate(dashboardExtrasTTL)
+	loads := 0
+	read := func(at time.Time) {
+		t.Helper()
+		f := audioDashboardFilter{From: at.Add(-time.Hour).UnixMilli(), Until: at.UnixMilli(), Limit: 50}
+		if _, e := a.db().dashboardExtra(t.Context(), ctx.CurrentProject(), f, at, "totals", &a.dashboardExtras, func() (any, error) { loads++; return loads, nil }); e != nil {
+			t.Fatal(e)
+		}
+	}
+	// Reports are saved every second; screens ask for a window ending now.
+	for i := range 5 {
+		callReadExec(t, a, `INSERT INTO telephony_audio_versions(project_id,revision) VALUES('project-a',1) ON CONFLICT(project_id) DO UPDATE SET revision=revision+1`)
+		read(start.Add(time.Duration(i) * 900 * time.Millisecond))
+	}
+	if loads != 1 {
+		t.Fatalf("totals computed %d times within %v", loads, dashboardExtrasTTL)
+	}
+	callReadExec(t, a, `UPDATE calls SET status='completed' WHERE id='dashboard-live'`)
+	if read(start.Add(4600 * time.Millisecond)); loads != 2 {
+		t.Fatal("ended call left in the totals")
+	}
+	if read(start.Add(2 * dashboardExtrasTTL)); loads != 3 {
+		t.Fatal("totals never refreshed")
+	}
+}
 func TestIdleWorkerGateRechecksNewWorkAndErrors(t *testing.T) {
 	a, ctx := withTelephonyTestContext(t, &answerPlatform{})
 	runs := 0

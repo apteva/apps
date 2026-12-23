@@ -18,14 +18,20 @@ type dashboardExtrasCache struct {
 	entries map[string]*dashboardExtraEntry
 }
 
-// Cache only aggregate/filter computations. Live rows/counters and access checks
-// are always fresh. Durable epochs invalidate this bounded one-second cache.
+// dashboardExtrasTTL is how late totals, filters and charts may be. Reports are
+// saved every second while calls are live, so a cache that followed each save
+// would never be used; a call that changes state still refreshes them at once.
+const dashboardExtrasTTL = 5 * time.Second
+
+// Cache only aggregate/filter computations. The listed calls, their state and
+// access checks are always fresh. Screens ask for a window ending "now", so
+// windows within one TTL of each other share an entry.
 func (c *callsDB) dashboardExtra(ctx context.Context, project string, f audioDashboardFilter, now time.Time, kind string, cache *dashboardExtrasCache, load func() (any, error)) (any, error) {
 	if cache == nil {
 		return load()
 	}
-	var audio, reads int64
-	err := c.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT revision FROM telephony_audio_versions WHERE project_id=?),0),COALESCE((SELECT revision FROM telephony_read_versions WHERE project_id=?),0)`, project, project).Scan(&audio, &reads)
+	var reads int64
+	err := c.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT revision FROM telephony_read_versions WHERE project_id=?),0)`, project).Scan(&reads)
 	if err != nil {
 		return nil, err
 	}
@@ -34,11 +40,13 @@ func (c *callsDB) dashboardExtra(ctx context.Context, project string, f audioDas
 	f.OmitTotals = false
 	f.OmitFacets = false
 	f.IncludeCharts = false
+	f.From -= f.From % dashboardExtrasTTL.Milliseconds()
+	f.Until -= f.Until % dashboardExtrasTTL.Milliseconds()
 	raw, _ := json.Marshal(struct {
 		Project, Kind string
 		Filter        audioDashboardFilter
-		Audio, Reads  int64
-	}{project, kind, f, audio, reads})
+		Reads         int64
+	}{project, kind, f, reads})
 	key := string(raw)
 	cache.mu.Lock()
 	if e := cache.entries[key]; e != nil && now.Before(e.expires) {
@@ -51,12 +59,16 @@ func (c *callsDB) dashboardExtra(ctx context.Context, project string, f audioDas
 			case <-ready:
 			}
 		}
+		if e.err != nil && ctx.Err() == nil {
+			// That screen may only have closed; this one still wants an answer.
+			return load()
+		}
 		return e.value, e.err
 	}
 	if cache.entries == nil || len(cache.entries) >= 128 {
 		cache.entries = make(map[string]*dashboardExtraEntry)
 	}
-	e := &dashboardExtraEntry{expires: now.Add(time.Second), ready: make(chan struct{})}
+	e := &dashboardExtraEntry{expires: now.Add(dashboardExtrasTTL), ready: make(chan struct{})}
 	cache.entries[key] = e
 	cache.mu.Unlock()
 	value, err := load()
