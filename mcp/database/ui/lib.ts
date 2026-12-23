@@ -81,11 +81,13 @@ export interface Backup {
   error?: string;
   databases: { name: string }[];
   skipped: { name: string; reason: string }[];
+  /** Also covers other projects, so it cannot be deleted from this one. */
+  installWide?: boolean;
 }
 export interface BackupList { backups: Backup[]; dir: string; keep: number; schedule: string }
 
 export interface Api {
-  call: <T>(op: string, args?: Row) => Promise<T>;
+  call: <T>(op: string, args?: Row, signal?: AbortSignal) => Promise<T>;
   watchURL: string;
 }
 
@@ -103,12 +105,13 @@ export function makeApi(projectId: string, installId: number): Api {
   const query = new URLSearchParams({ project_id: projectId, install_id: String(installId) });
   return {
     watchURL: `/api/apps/database/realtime/watch?${query}`,
-    call: async <T,>(op: string, args: Row = {}): Promise<T> => {
+    call: async <T,>(op: string, args: Row = {}, signal?: AbortSignal): Promise<T> => {
       const response = await fetch(`/api/apps/database/operations/${op}?${query}`, {
         method: "POST",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(args),
+        signal,
       });
       const text = await response.text();
       let body: any = null;
@@ -131,24 +134,40 @@ export function useApi(): Api {
 
 export interface Loaded<T> { data: T | null; error: string; loading: boolean; reload: () => void }
 
-/** Loads data when its dependencies change; keeps the last result while reloading. */
-export function useLoad<T>(load: () => Promise<T>, deps: unknown[]): Loaded<T> {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
+/** Counts presses of the page's Refresh button; every useLoad reloads with it. */
+export const RefreshContext = createContext(0);
+
+function sameDeps(a: unknown[], b: unknown[]): boolean {
+  return a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+}
+
+/**
+ * Loads data when its dependencies change; keeps the last result while
+ * reloading the same thing, and drops it when the dependencies change so one
+ * database's data never shows under another's name. `load` is told whether
+ * this is a reload, so it can skip the app's own caches.
+ */
+export function useLoad<T>(load: (again: boolean) => Promise<T>, deps: unknown[]): Loaded<T> {
+  const [state, setState] = useState<{ deps: unknown[]; data: T | null; error: string; loading: boolean }>({ deps, data: null, error: "", loading: true });
   const [tick, setTick] = useState(0);
+  const refresh = useContext(RefreshContext);
   const generation = useRef(0);
+  const loaded = useRef<unknown[] | null>(null);
   useEffect(() => {
     const mine = ++generation.current;
-    setLoading(true);
-    load().then(
-      (value) => { if (mine === generation.current) { setData(value); setError(""); setLoading(false); } },
-      (e) => { if (mine === generation.current) { setError((e as Error).message); setLoading(false); } },
+    const again = !!loaded.current && sameDeps(loaded.current, deps);
+    loaded.current = deps;
+    setState((s) => (again ? { ...s, loading: true } : { deps, data: null, error: "", loading: true }));
+    load(again).then(
+      (data) => { if (mine === generation.current) setState({ deps, data, error: "", loading: false }); },
+      (e) => { if (mine === generation.current) setState((s) => ({ ...s, error: (e as Error).message, loading: false })); },
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [...deps, tick]);
+  }, [...deps, tick, refresh]);
+  useEffect(() => () => { generation.current++; }, []);
   const reload = useCallback(() => setTick((t) => t + 1), []);
-  return { data, error, loading, reload };
+  const current = sameDeps(state.deps, deps) ? state : { data: null, error: "", loading: true };
+  return { data: current.data, error: current.error, loading: current.loading, reload };
 }
 
 // ---- formatting ---------------------------------------------------------
@@ -263,9 +282,32 @@ export interface Condition { field: string; op: string; value: string }
 export function typedValue(raw: string, type?: string): unknown {
   const s = raw.trim();
   if (type === "integer") return s; // integers travel as decimal strings
-  if (type === "number") { const n = Number(s); return Number.isFinite(n) ? n : s; }
+  if (type === "number" && s) { const n = Number(s); return Number.isFinite(n) ? n : s; }
   if (type === "boolean") return s === "true" || s === "1" || s === "yes";
   if (type === "json") { try { return JSON.parse(s); } catch { return s; } }
+  return raw;
+}
+
+/** Converts a form value for saving; throws when it does not fit the type. */
+export function savedValue(raw: string, field: Field): unknown {
+  const s = raw.trim();
+  const bad = (what: string) => new Error(`${field.name} needs ${what}${field.nullable ? ", or tick null to clear it" : ""}.`);
+  switch (field.type) {
+    case "integer":
+      if (!/^-?\d+$/.test(s)) throw bad("a whole number");
+      return s;
+    case "number":
+      if (!s || !Number.isFinite(Number(s))) throw bad("a number");
+      return Number(s);
+    case "boolean":
+      if (s !== "true" && s !== "false") throw bad("true or false");
+      return s === "true";
+    case "datetime":
+      if (!s || Number.isNaN(Date.parse(s))) throw bad("a date and time such as 2026-12-03T09:00:00Z");
+      return s;
+    case "json":
+      try { return JSON.parse(s); } catch { throw bad("valid JSON"); }
+  }
   return raw;
 }
 
@@ -274,7 +316,7 @@ export function buildWhere(conditions: Condition[], fields: Field[]): Row | unde
     const type = fields.find((f) => f.name === c.field)?.type;
     const meta = OPERATORS.find((o) => o.op === c.op);
     if (!meta?.needsValue) return { field: c.field, op: c.op };
-    if (c.op === "in") return { field: c.field, op: "in", value: c.value.split(",").map((x) => typedValue(x, type)) };
+    if (c.op === "in") return { field: c.field, op: "in", value: c.value.split(",").map((x) => x.trim()).filter(Boolean).map((x) => typedValue(x, type)) };
     return { field: c.field, op: c.op, value: typedValue(c.value, type) };
   });
   if (!terms.length) return undefined;

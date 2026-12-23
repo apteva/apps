@@ -1,14 +1,32 @@
 // Records view: a typed grid with sorting, filter chips, the matching total,
 // pages, a record drawer with edit and delete, and live updates on AptevaDB.
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { RecordDialog } from "./CreateDialogs";
-import { OPERATORS, buildWhere, cellText, columnsOf, fmtCount, keyOf, opLabel, rowId, useApi } from "./lib";
+import { OPERATORS, RefreshContext, buildWhere, cellText, columnsOf, fmtCount, keyOf, opLabel, rowId, useApi } from "./lib";
 import type { Collection, Condition, Database, FindResult, Row } from "./lib";
-import { Button, CONTROL_INLINE, CopyButton, Empty, Notice, Rows, SortHead, Tag } from "./parts";
+import { Button, CONTROL_INLINE, CopyButton, Dialog, Empty, Notice, Rows, SortHead, Tag } from "./parts";
 import { watchCollection } from "./realtime-client";
 
 const PAGE = 50;
+// While following, a busy collection reloads at most this often. Totals and
+// sizes count records, so they follow more slowly than the page.
+const LIVE_PAGE_MS = 1000;
+const LIVE_TOTAL_MS = 5000;
+const LIVE_SIZES_MS = 15000;
+
+/** Runs fn soon after the first call, then at most once per interval. */
+function throttled(fn: () => void, every: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let last = 0;
+  return {
+    call: () => {
+      if (timer) return;
+      timer = setTimeout(() => { timer = undefined; last = Date.now(); fn(); }, Math.max(250, last + every - Date.now()));
+    },
+    cancel: () => clearTimeout(timer),
+  };
+}
 
 interface Plan { index?: string; indexed: boolean; sort?: boolean }
 
@@ -30,6 +48,7 @@ export function RecordsView({ database, db, collection, onChanged }: {
   onChanged: () => void;
 }) {
   const api = useApi();
+  const refresh = useContext(RefreshContext);
   const columns = useMemo(() => columnsOf(collection), [collection]);
   const [conditions, setConditions] = useState<Condition[]>([]);
   const [draft, setDraft] = useState<Condition | null>(null);
@@ -44,7 +63,13 @@ export function RecordsView({ database, db, collection, onChanged }: {
   const [editing, setEditing] = useState<Row | null | "new">(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [tick, setTick] = useState(0);
-  const [live, setLive] = useState<{ enabled: boolean; status: string }>({ enabled: false, status: "" });
+  const [countTick, setCountTick] = useState(0);
+  // capture is the database's setting; following is only this page's choice.
+  const [capture, setCapture] = useState<boolean | null>(null);
+  const [following, setFollowing] = useState(true);
+  const [status, setStatus] = useState("");
+  const [enabling, setEnabling] = useState(false);
+  const live = capture === true && following;
   const [flash, setFlash] = useState<Set<string>>(new Set());
   const generation = useRef(0);
   const previousIds = useRef<Set<string>>(new Set());
@@ -57,12 +82,13 @@ export function RecordsView({ database, db, collection, onChanged }: {
   // The page itself.
   useEffect(() => {
     const mine = ++generation.current;
+    const controller = new AbortController();
     setLoading(true);
-    api.call<FindResult>("find", { database, collection: collection.name, limit: PAGE, ...(where ? { where } : {}), ...(orderBy ? { orderBy } : {}), ...(cursor ? { cursor } : {}) })
+    api.call<FindResult>("find", { database, collection: collection.name, limit: PAGE, ...(where ? { where } : {}), ...(orderBy ? { orderBy } : {}), ...(cursor ? { cursor } : {}) }, controller.signal)
       .then((v) => {
         if (mine !== generation.current) return;
         const ids = new Set(v.records.map((r, i) => rowId(collection, r, i)));
-        if (previousIds.current.size && live.enabled) {
+        if (previousIds.current.size && live) {
           const fresh = new Set([...ids].filter((id) => !previousIds.current.has(id)));
           if (fresh.size) { setFlash(fresh); setTimeout(() => setFlash(new Set()), 1200); }
         }
@@ -70,50 +96,63 @@ export function RecordsView({ database, db, collection, onChanged }: {
         setPage(v); setError(""); setLoading(false);
       })
       .catch((e) => { if (mine === generation.current) { setError((e as Error).message); setLoading(false); } });
+    return () => { generation.current++; controller.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, database, collection.name, query, cursor, tick]);
+  }, [api, database, collection.name, query, cursor, tick, refresh]);
 
-  // The matching total and the plan, once per filter and order.
+  // The matching total: one count at a time, keeping the last total while
+  // the same filter is counted again.
+  const filter = JSON.stringify(where);
+  useEffect(() => setTotal(null), [filter]);
+  useEffect(() => {
+    const controller = new AbortController();
+    api.call<unknown>("count", { database, collection: collection.name, ...(where ? { where } : {}), timeoutMs: 10000 }, controller.signal)
+      .then((v) => { if (!controller.signal.aborted) setTotal(typeof v === "string" ? v : String((v as any)?.count ?? "")); })
+      .catch(() => { if (!controller.signal.aborted) setTotal("?"); });
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, database, collection.name, filter, countTick, refresh]);
+
+  // The plan, once per filter and order.
   useEffect(() => {
     let cancelled = false;
-    setTotal(null); setPlan(null);
-    api.call<unknown>("count", { database, collection: collection.name, ...(where ? { where } : {}), timeoutMs: 10000 })
-      .then((v) => { if (!cancelled) setTotal(typeof v === "string" ? v : String((v as any)?.count ?? "")); })
-      .catch(() => { if (!cancelled) setTotal("?"); });
+    setPlan(null);
     api.call<unknown>("explain", { database, collection: collection.name, ...(where ? { where } : {}), ...(orderBy ? { orderBy } : {}) })
       .then((v) => { if (!cancelled) setPlan(planOf(v)); })
       .catch(() => {});
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, database, collection.name, query, tick]);
+  }, [api, database, collection.name, query, refresh, collection.indexes]);
 
   // Live updates: AptevaDB databases with realtime capture on.
   useEffect(() => {
     let cancelled = false;
-    setLive({ enabled: false, status: "" });
+    setCapture(null);
     if (db?.adapter !== "aptevadb") return;
     api.call<{ enabled: boolean }>("realtime_describe", { database })
-      .then((v) => { if (!cancelled) setLive({ enabled: !!v.enabled, status: v.enabled ? "Connecting" : "" }); })
+      .then((v) => { if (!cancelled) setCapture(!!v.enabled); })
       .catch(() => {});
     return () => { cancelled = true; };
   }, [api, database, db?.adapter]);
 
   useEffect(() => {
-    if (!live.enabled) return;
+    if (!live) return;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const changed = () => { clearTimeout(timer); timer = setTimeout(() => { setTick((t) => t + 1); onChanged(); }, 250); };
+    const page = throttled(() => setTick((t) => t + 1), LIVE_PAGE_MS);
+    const totals = throttled(() => setCountTick((t) => t + 1), LIVE_TOTAL_MS);
+    const sizes = throttled(onChanged, LIVE_SIZES_MS);
+    const changed = () => { page.call(); totals.call(); sizes.call(); };
     void watchCollection({
       url: api.watchURL, database, collection: collection.name, signal: controller.signal,
       // The watch's own snapshot is unfiltered; the page reloads with the
       // current filter and order instead.
       snapshot: () => changed(),
       changed,
-      status: (status) => { if (!controller.signal.aborted) setLive((l) => ({ ...l, status })); },
+      status: (s) => { if (!controller.signal.aborted) setStatus(s); },
     });
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => { controller.abort(); page.cancel(); totals.cancel(); sizes.cancel(); setStatus(""); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, database, collection.name, live.enabled]);
+  }, [api, database, collection.name, live]);
 
   const reset = () => { setCursors([""]); setSelected(null); };
   const sortBy = (field: string) => {
@@ -123,17 +162,20 @@ export function RecordsView({ database, db, collection, onChanged }: {
   const records = page?.records || [];
   const start = (cursors.length - 1) * PAGE;
 
-  async function toggleLive() {
+  const reload = () => { setTick((t) => t + 1); setCountTick((t) => t + 1); };
+
+  async function enableCapture() {
     try {
-      await api.call("realtime_configure", { database, enabled: !live.enabled });
-      setLive({ enabled: !live.enabled, status: !live.enabled ? "Connecting" : "" });
+      await api.call("realtime_configure", { database, enabled: true });
+      setCapture(true); setFollowing(true);
     } catch (e) { setError((e as Error).message); }
+    setEnabling(false);
   }
 
   async function remove(row: Row) {
     try {
       await api.call("delete", { database, collection: collection.name, key: keyOf(collection, row) });
-      setSelected(null); setConfirmDelete(false); setTick((t) => t + 1); onChanged();
+      setSelected(null); setConfirmDelete(false); reload(); onChanged();
     } catch (e) { setError((e as Error).message); }
   }
 
@@ -173,13 +215,13 @@ export function RecordsView({ database, db, collection, onChanged }: {
           )}
           {order && <span className="text-xs text-text-dim">Sorted by <span className="font-mono text-text">{order.field}</span> {order.direction === "asc" ? "↑" : "↓"}</span>}
           <div className="ml-auto flex items-center gap-2">
-            {db?.adapter === "aptevadb" && (
-              <button type="button" onClick={() => void toggleLive()} className={`inline-flex items-center gap-1.5 px-2 py-1 rounded text-xs ${live.enabled ? "text-green" : "text-text-dim hover:text-text"}`} title={live.enabled ? "Turn live updates off for this database" : "Turn on realtime capture for this database"}>
-                <span className={`inline-block w-2 h-2 rounded-full ${live.enabled && live.status === "Live" ? "bg-green" : live.enabled ? "bg-warn" : "bg-bg-hover"}`} />
-                {live.enabled ? live.status || "Live" : "Live off"}
+            {db?.adapter === "aptevadb" && capture !== null && (
+              <button type="button" onClick={() => { if (capture) setFollowing(!following); else setEnabling(true); }} className={`inline-flex items-center gap-1.5 px-2 py-1 rounded text-xs ${live ? "text-green" : "text-text-dim hover:text-text"}`} title={live ? "Stop following changes on this page" : capture ? "Follow changes on this page" : "Live updates need realtime capture on this database"}>
+                <span className={`inline-block w-2 h-2 rounded-full ${live && status === "Live" ? "bg-green" : live ? "bg-warn" : "bg-bg-hover"}`} />
+                {live ? status || "Connecting" : capture ? "Paused" : "Live off"}
               </button>
             )}
-            <Button onClick={() => setTick((t) => t + 1)}>Refresh</Button>
+            <Button onClick={() => { reload(); onChanged(); }}>Refresh</Button>
             {!readOnly && <Button kind="primary" onClick={() => setEditing("new")}>Add record</Button>}
           </div>
         </div>
@@ -220,7 +262,7 @@ export function RecordsView({ database, db, collection, onChanged }: {
                       if (f.type === "boolean") return <td key={f.name} className="px-3 py-1.5"><Tag kind={v ? "ok" : undefined}>{String(v)}</Tag></td>;
                       return (
                         <td key={f.name} title={typeof v === "object" ? JSON.stringify(v) : String(v)} className={`px-3 py-1.5 whitespace-nowrap truncate ${numeric ? "text-right tabular-nums" : ""} ${f.type === "json" ? "text-text-dim font-mono text-xs" : ""} ${collection.primaryKey.includes(f.name) ? "font-mono text-xs" : ""}`} style={{ maxWidth: 260 }}>
-                          {numeric && typeof v !== "object" ? fmtCount(v as string) : cellText(v, f.type)}
+                          {cellText(v, f.type)}
                         </td>
                       );
                     })}
@@ -252,7 +294,7 @@ export function RecordsView({ database, db, collection, onChanged }: {
       </div>
 
       {selected && (
-        <aside className="w-80 shrink-0 border-l border-border bg-bg-card flex flex-col min-h-0" aria-label="Record">
+        <aside style={{ width: 320 }} className="shrink-0 border-l border-border bg-bg-card flex flex-col min-h-0" aria-label="Record">
           <header className="flex items-center gap-2 px-4 py-3 border-b border-border">
             <h3 className="text-sm font-semibold font-mono flex-1 min-w-0 truncate">{collection.primaryKey.map((k) => String(selected[k])).join(" · ") || "Record"}</h3>
             <Button kind="ghost" onClick={() => setSelected(null)}>Close</Button>
@@ -277,13 +319,26 @@ export function RecordsView({ database, db, collection, onChanged }: {
         </aside>
       )}
 
+      {enabling && (
+        <Dialog
+          title={`Turn on live updates for ${database}`}
+          onClose={() => setEnabling(false)}
+          footer={<>
+            <Button onClick={() => setEnabling(false)}>Cancel</Button>
+            <Button kind="primary" onClick={() => void enableCapture()}>Turn on</Button>
+          </>}
+        >
+          <p className="text-sm text-text-dim">Database will keep a short history of changes in this database so pages and apps can follow them. Writes do a little more work. You can turn it off in Settings.</p>
+        </Dialog>
+      )}
+
       {editing && (
         <RecordDialog
           database={database}
           collection={collection}
           initial={editing === "new" ? undefined : editing}
           onClose={() => setEditing(null)}
-          onSaved={() => { setEditing(null); setSelected(null); setTick((t) => t + 1); onChanged(); }}
+          onSaved={() => { setEditing(null); setSelected(null); reload(); onChanged(); }}
         />
       )}
     </div>

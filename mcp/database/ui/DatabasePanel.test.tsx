@@ -5,6 +5,8 @@ import { Window } from "happy-dom";
 import { act } from "react";
 
 const window = new Window({ url: "http://localhost" });
+// happy-dom builds selector errors from its window, which has no SyntaxError here.
+(window as any).SyntaxError = SyntaxError;
 Object.assign(globalThis, {
   window, document: window.document, navigator: window.navigator,
   HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
@@ -13,6 +15,7 @@ const { createRoot } = await import("react-dom/client");
 const { default: DatabasePanel, initialNav } = await import("./DatabasePanel");
 const { default: DatabaseHealthWidget } = await import("./DatabaseHealthWidget");
 const { default: SlowQueriesWidget } = await import("./SlowQueriesWidget");
+const { buildWhere } = await import("./lib");
 const originalFetch = globalThis.fetch;
 
 let root: ReturnType<typeof createRoot>;
@@ -21,9 +24,10 @@ let calls: Array<{ op: string; args: Record<string, unknown> }>;
 
 const now = new Date().toISOString();
 const collections = [
-  { name: "leads", fields: [{ name: "id", type: "integer" }, { name: "email", type: "text" }, { name: "status", type: "text", nullable: true }], primaryKey: ["id"], indexes: [{ name: "by_status", fields: [{ field: "status" }] }] },
+  { name: "leads", fields: [{ name: "id", type: "integer" }, { name: "email", type: "text" }, { name: "status", type: "text", nullable: true }, { name: "score", type: "number" }, { name: "extra", type: "json", nullable: true }], primaryKey: ["id"], indexes: [{ name: "by_status", fields: [{ field: "status" }] }] },
   { name: "calls", fields: [{ name: "id", type: "integer" }, { name: "lead_id", type: "integer" }], primaryKey: ["id"], indexes: [] },
 ];
+const realtime = { enabled: false };
 const responses: Record<string, (args: Record<string, unknown>) => unknown> = {
   databases_list: () => [{ id: "1", name: "crm", adapter: "aptevadb" }, { id: "2", name: "logs", adapter: "sqlite" }],
   backups_list: () => ({ dir: "/data/backups", keep: 7, schedule: "03:00", backups: [
@@ -41,10 +45,13 @@ const responses: Record<string, (args: Record<string, unknown>) => unknown> = {
     { id: 2, at: now, op: "aggregate", database: "logs", collection: "events", caller: "app", totalMs: 700, waitMs: 0, where: ["kind eq"], rows: 1, plan: { indexed: true, index: "by_kind" } },
   ].filter((e) => !a.database || e.database === a.database) }),
   collections_list: () => collections,
-  find: () => ({ records: [{ id: 1, email: "a@example.test", status: "new" }], hasMore: false }),
+  find: () => ({ records: [{ id: 1, email: "a@example.test", status: "new", score: 5, extra: { a: 1 }, _version: 7 }], hasMore: false }),
   count: () => ({ count: "1" }),
   explain: () => ({ index: "by_status" }),
-  realtime_describe: () => ({ enabled: false }),
+  realtime_describe: () => ({ ...realtime }),
+  realtime_configure: (a) => { realtime.enabled = !!a.enabled; return { ...realtime }; },
+  update: () => ({ affected: 1 }),
+  aggregate: () => ({ rows: [{ phone: "0612345678", year: 2026, records: "12345" }] }),
   settings_describe: () => ({ slowQueryMs: 500, slowQueriesKept: 300, backup: { dir: "/data/backups", keep: 7, schedule: "03:00", maxBytesPerSecond: 0 }, engines: [] }),
   engines_list: () => ({ engines: [{ name: "local", available: true, bytes: 2050000, databases: [
     { id: "1", name: "crm", adapter: "aptevadb", open: true, bytes: 2_000_000 },
@@ -52,6 +59,7 @@ const responses: Record<string, (args: Record<string, unknown>) => unknown> = {
   ] }], moves: [] }),
   slow_queries_clear: () => ({ cleared: true }),
 };
+const twoDatabases = responses.databases_list;
 
 beforeEach(() => {
   calls = [];
@@ -174,6 +182,133 @@ test("panel sources use no bracket Tailwind classes", () => {
     }
   }
   expect(offenders).toEqual([]);
+});
+
+const DEAD_CLASSES = ["h-64", "w-80", "align-top", "border-red/20", "hover:bg-red/15"];
+test("panel sources avoid classes the dashboard does not ship", () => {
+  const dir = import.meta.dir;
+  for (const file of readdirSync(dir).filter((f) => /\.tsx$/.test(f) && !f.includes(".test."))) {
+    const words = readFileSync(join(dir, file), "utf8").split(/[\s"'`{}]+/);
+    expect({ file, found: DEAD_CLASSES.filter((c) => words.includes(c)) }).toEqual({ file, found: [] });
+  }
+});
+
+async function type(label: string, value: string) {
+  const el = host.querySelector(`[aria-label="${label}"]`) as any;
+  if (!el) throw new Error(`no field "${label}"`);
+  await act(async () => {
+    const proto = Object.getPrototypeOf(el);
+    Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(el, value);
+    el.dispatchEvent(new window.Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+  });
+  await settle();
+}
+async function editFirstRecord() {
+  await mount();
+  await click("Data");
+  await act(async () => (host.querySelector("tbody tr") as any).click());
+  await settle();
+  await click("Edit");
+}
+
+test("editing sends only the changed fields with the version read", async () => {
+  await editFirstRecord();
+  await type("status", "won");
+  await click("Save changes");
+  expect(calls.find((c) => c.op === "update")?.args).toEqual({ database: "crm", collection: "leads", key: { id: 1 }, set: { status: "won" }, ifVersion: 7 });
+});
+
+test("editing refuses a cleared number and broken JSON", async () => {
+  await editFirstRecord();
+  await type("score", "");
+  await click("Save changes");
+  expect(host.textContent).toContain("score needs a number");
+  await type("score", "6");
+  await type("extra", "{a:");
+  await click("Save changes");
+  expect(host.textContent).toContain("extra needs valid JSON");
+  expect(calls.some((c) => c.op === "update")).toBe(false);
+});
+
+test("Escape keeps a dialog that has typed input", async () => {
+  const escape = async () => { await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }) as any); }); };
+  await editFirstRecord();
+  await type("status", "won");
+  await escape();
+  expect(host.querySelector("[role=dialog]")).not.toBeNull();
+  await click("Cancel");
+  await click("Edit");
+  await escape();
+  expect(host.querySelector("[role=dialog]")).toBeNull();
+});
+
+test("in-list filters trim their values", () => {
+  expect(buildWhere([{ field: "status", op: "in", value: "green, red," }], [{ name: "status", type: "text" }])).toEqual({ field: "status", op: "in", value: ["green", "red"] });
+});
+
+test("the Live button never turns capture off", async () => {
+  realtime.enabled = true;
+  responses.databases_list = () => [{ id: "1", name: "crm", adapter: "aptevadb" }];
+  try {
+    await mount();
+    await click("Data");
+    const button = [...host.querySelectorAll("button")].find((b) => b.title === "Stop following changes on this page") as any;
+    await act(async () => button.click());
+    await settle();
+    expect(host.textContent).toContain("Paused");
+    expect(calls.some((c) => c.op === "realtime_configure")).toBe(false);
+    await click("Settings");
+    await click("Turn off");
+    expect(calls.some((c) => c.op === "realtime_configure")).toBe(false);
+    expect(host.textContent).toContain("change history is deleted");
+  } finally {
+    realtime.enabled = false;
+    responses.databases_list = twoDatabases;
+  }
+});
+
+test("switching database never shows the previous one's collections", async () => {
+  await mount();
+  await click("Data");
+  expect(host.textContent).toContain("a@example.test");
+  const answer = responses.collections_list;
+  const slow = globalThis.fetch;
+  globalThis.fetch = ((u: any, i: any) => String(u).includes("collections_list") ? new Promise(() => {}) : slow(u, i)) as typeof fetch;
+  await type("Database", "logs");
+  expect(host.textContent).not.toContain("a@example.test");
+  expect(host.textContent).not.toContain("1.91 MiB");
+  responses.collections_list = answer;
+});
+
+test("the header follows a backup to its end and Refresh measures again", async () => {
+  await mount();
+  await click("Refresh");
+  expect(calls.filter((c) => c.op === "collection_stats").at(-1)?.args.refresh).toBe(true);
+  expect(host.textContent).toContain("last backup");
+});
+
+test("query results keep digits as stored and pipelines go without a collection", async () => {
+  await mount();
+  await click("Data");
+  await click("Query");
+  await click("JSON");
+  await click("aggregate");
+  await type("Query JSON", JSON.stringify({ pipeline: { stages: [] }, metrics: [{ name: "records", op: "count" }] }));
+  await click("Run");
+  expect(calls.find((c) => c.op === "aggregate")?.args.collection).toBeUndefined();
+  expect(host.textContent).toContain("0612345678");
+  expect(host.textContent).toContain("2026");
+  expect(host.textContent).toContain("12,345");
+});
+
+test("a running move shows its progress", async () => {
+  const engines = responses.engines_list;
+  responses.engines_list = () => ({ engines: [], moves: [{ database: "crm", id: "1", from: "local", to: "engine-1", state: "moving", bytesDone: 1024, bytesTotal: 2048, started: now }] });
+  try {
+    await mount();
+    await click("Settings");
+    expect(host.textContent).toContain("1.00 KiB of 2.00 KiB");
+  } finally { responses.engines_list = engines; }
 });
 
 async function render(node: JSX.Element) {

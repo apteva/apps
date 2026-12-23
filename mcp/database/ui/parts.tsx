@@ -1,7 +1,7 @@
 // Small building blocks shared by the Database panel's tabs, in the same
 // visual language as the SaaS panel.
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 
 export const CONTROL = "w-full bg-bg-input border border-border rounded px-2 py-1.5 text-sm text-text";
@@ -61,7 +61,7 @@ export function Button({ children, onClick, disabled, kind = "normal", busy, tit
   const style = {
     normal: "bg-bg-input text-text hover:bg-bg-hover border border-border",
     primary: "bg-accent text-bg hover:bg-accent-hover font-semibold",
-    danger: "bg-red/10 text-red hover:bg-red/15 border border-red/30",
+    danger: "bg-red/10 text-red hover:opacity-80 border border-red/30",
     ghost: "text-text-dim hover:text-text hover:bg-bg-hover",
   }[kind];
   return (
@@ -219,11 +219,22 @@ export function Dialog({ title, onClose, children, footer, wide }: {
   footer?: ReactNode;
   wide?: boolean;
 }) {
+  // A stray click or Escape closes the dialog only while nothing was typed.
+  const typed = useRef(false);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !typed.current) close.current(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60"
-      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      onMouseDown={(e) => { if (e.target === e.currentTarget && !typed.current) onClose(); }}
+      onChange={() => { typed.current = true; }}
       role="dialog"
+      aria-modal="true"
       aria-label={title}
     >
       <div className={`bg-bg-card border border-border rounded-lg w-full ${wide ? "max-w-2xl" : "max-w-lg"} shadow-2xl flex flex-col`} style={{ maxHeight: "90vh" }}>

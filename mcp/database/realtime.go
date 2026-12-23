@@ -29,10 +29,6 @@ func (a *App) handleWatch(w http.ResponseWriter, r *http.Request) {
 		httpResult(w, nil, &engine.Error{Code: "permission_denied", Message: "trusted project header required"})
 		return
 	}
-	if a.manager == nil {
-		httpResult(w, nil, &engine.Error{Code: "storage_error", Message: "app is not mounted"})
-		return
-	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	dec := json.NewDecoder(r.Body)
 	dec.UseNumber()
@@ -59,6 +55,11 @@ func (a *App) handleWatch(w http.ResponseWriter, r *http.Request) {
 	release, e := a.enter()
 	if e != nil {
 		httpResult(w, nil, e)
+		return
+	}
+	if a.manager == nil {
+		release()
+		httpResult(w, nil, &engine.Error{Code: "storage_error", Message: "app is not mounted"})
 		return
 	}
 	if a.placement != nil {

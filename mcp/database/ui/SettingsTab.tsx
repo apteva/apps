@@ -4,10 +4,10 @@
 
 import { useEffect, useState } from "react";
 import type { Nav } from "./DatabasePanel";
-import { fmtBytes, fmtMs, fmtAgo, useApi, useLoad } from "./lib";
+import { fmtBytes, fmtMs, fmtAgo, plural, useApi, useLoad } from "./lib";
 import type { Database, EngineList, Settings } from "./lib";
 import { DatabaseBar } from "./DatabaseBar";
-import { Bar, Button, Card, ConfirmDialog, CONTROL, Empty, Field, Notice, Rows, Tag } from "./parts";
+import { Bar, Button, Card, ConfirmDialog, CONTROL, Dialog, Empty, Field, Notice, Rows, Tag } from "./parts";
 
 export function SettingsTab({ databases, nav, go, onDatabasesChanged }: {
   databases: Database[];
@@ -21,7 +21,7 @@ export function SettingsTab({ databases, nav, go, onDatabasesChanged }: {
   const database = nav.database && databases.some((d) => d.name === nav.database) ? nav.database : databases[0]?.name || "";
   const db = databases.find((d) => d.name === database);
   const s = settings.data;
-  const moving = (engines.data?.moves || []).some((m) => m.state === "running");
+  const moving = (engines.data?.moves || []).some((m) => m.state === "moving");
 
   useEffect(() => {
     if (!moving) return;
@@ -85,11 +85,12 @@ function DatabaseSettings({ db, engines, onChanged, onDropped }: {
   const [live, setLive] = useState<boolean | null>(null);
   const [target, setTarget] = useState("");
   const [dropping, setDropping] = useState(false);
+  const [endingCapture, setEndingCapture] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const here = db.engine || "local";
   const choices = (engines?.engines || []).filter((e) => e.name !== here && e.available);
-  const move = (engines?.moves || []).find((m) => m.database === db.name && m.state === "running");
+  const move = (engines?.moves || []).find((m) => m.database === db.name && m.state === "moving");
 
   useEffect(() => {
     if (db.adapter !== "aptevadb") return;
@@ -102,8 +103,13 @@ function DatabaseSettings({ db, engines, onChanged, onDropped }: {
 
   async function act(name: string, fn: () => Promise<void>) {
     setBusy(name); setError("");
-    try { await fn(); } catch (e) { setError((e as Error).message); } finally { setBusy(""); }
+    // Close any dialog on failure: the error shows on the page behind it.
+    try { await fn(); } catch (e) { setError((e as Error).message); setDropping(false); setEndingCapture(false); } finally { setBusy(""); }
   }
+  const setCapture = (enabled: boolean) => act("live", async () => {
+    await api.call("realtime_configure", { database: db.name, enabled });
+    setLive(enabled); setEndingCapture(false);
+  });
 
   return (
     <div className="space-y-5">
@@ -118,10 +124,7 @@ function DatabaseSettings({ db, engines, onChanged, onDropped }: {
           <p className="text-xs text-text-dim mb-2">Keeps a change history so watchers and the Live view can follow writes and resume after a disconnect. Turning it off ends that history.</p>
           <div className="flex items-center gap-3">
             <Tag kind={live ? "live" : undefined}>{live === null ? "unknown" : live ? "on" : "off"}</Tag>
-            <Button busy={busy === "live"} disabled={live === null} onClick={() => void act("live", async () => {
-              await api.call("realtime_configure", { database: db.name, enabled: !live });
-              setLive(!live);
-            })}>{live ? "Turn off" : "Turn on"}</Button>
+            <Button busy={busy === "live"} disabled={live === null} onClick={() => { if (live) setEndingCapture(true); else void setCapture(true); }}>{live ? "Turn off" : "Turn on"}</Button>
           </div>
         </section>
       )}
@@ -155,12 +158,24 @@ function DatabaseSettings({ db, engines, onChanged, onDropped }: {
 
       {error && <Notice kind="error" onClose={() => setError("")}>{error}</Notice>}
 
-      <section className="border border-red/20 rounded-lg p-4">
+      <section className="border border-red/30 rounded-lg p-4">
         <h4 className="text-sm font-semibold text-red mb-1">Drop database</h4>
         <p className="text-xs text-text-dim mb-3">Deletes {db.name}, every collection and every record. Backups keep their copies.</p>
         <Button kind="danger" onClick={() => setDropping(true)}>Drop {db.name}</Button>
       </section>
 
+      {endingCapture && (
+        <Dialog
+          title={`Turn off realtime capture on ${db.name}`}
+          onClose={() => setEndingCapture(false)}
+          footer={<>
+            <Button onClick={() => setEndingCapture(false)}>Cancel</Button>
+            <Button kind="danger" busy={busy === "live"} onClick={() => void setCapture(false)}>Turn off</Button>
+          </>}
+        >
+          <p className="text-sm text-text-dim">Every app, agent and page watching this database stops getting changes, and the saved change history is deleted. The records stay.</p>
+        </Dialog>
+      )}
       {dropping && (
         <ConfirmDialog
           title={`Drop ${db.name}`}
@@ -195,7 +210,7 @@ function EnginesCard({ data, error, loading }: { data: EngineList | null; error:
                 <span className="font-medium">{e.name === "local" ? "This app" : e.name}</span>
                 {e.version && <span className="text-xs text-text-dim">{e.version}</span>}
                 {!e.available && <Tag title={e.error}>not running</Tag>}
-                <span className="ml-auto text-xs text-text-dim tabular-nums">{e.available ? `${e.databases.length} databases · ${fmtBytes(e.bytes)}` : "declared, not running"}</span>
+                <span className="ml-auto text-xs text-text-dim tabular-nums">{e.available ? `${plural(e.databases.length, "database")} · ${fmtBytes(e.bytes)}` : "declared, not running"}</span>
               </div>
               {e.available && <div className="mt-2"><Bar value={e.bytes / total} /></div>}
             </li>

@@ -115,6 +115,9 @@ type Request struct {
 	InstallWide   bool `json:"install_wide,omitempty"`
 	Download      bool `json:"download,omitempty"`
 	PrepareStream bool `json:"prepare_stream,omitempty"`
+	// Refresh makes collection_stats measure again instead of answering from
+	// its short cache.
+	Refresh bool `json:"refresh,omitempty"`
 	Query
 	GroupBy    []string    `json:"groupBy,omitempty"`
 	Metrics    []Metric    `json:"metrics,omitempty"`

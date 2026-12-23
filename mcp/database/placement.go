@@ -43,6 +43,7 @@ type moveStatus struct {
 	Started  time.Time `json:"started"`
 	Finished time.Time `json:"finished,omitempty"`
 	Error    string    `json:"error,omitempty"`
+	scope    string
 }
 
 func newPlacement(engines []string, call hosting.CallFunc) *placement {
@@ -153,9 +154,10 @@ func withEngine(raw json.RawMessage, home string) any {
 	return info
 }
 
-// enginesList reports each declared engine component, what it holds, and
-// moves in progress or recently finished.
-func (a *App) enginesList(ctx context.Context) (any, error) {
+// enginesList reports each declared engine component, which of the scope's
+// databases it holds, and the scope's moves in progress or recently finished.
+// Other projects' databases are never named or counted.
+func (a *App) enginesList(ctx context.Context, scope string) (any, error) {
 	type engineInfo struct {
 		Name      string                  `json:"name"`
 		Available bool                    `json:"available"`
@@ -169,10 +171,16 @@ func (a *App) enginesList(ctx context.Context) (any, error) {
 		return nil, e
 	}
 	here := engineInfo{Name: localHome, Available: true, Databases: []engine.StoredDatabase{}}
+	away := map[string][]engine.StoredDatabase{}
 	for _, d := range local {
+		if d.Scope != scope {
+			continue
+		}
 		if d.Engine == "" {
 			here.Databases = append(here.Databases, d)
 			here.Bytes += d.Bytes
+		} else {
+			away[d.Engine] = append(away[d.Engine], d)
 		}
 	}
 	out := []engineInfo{here}
@@ -195,8 +203,16 @@ func (a *App) enginesList(ctx context.Context) (any, error) {
 				} else {
 					info.Available = true
 					info.Version = stats.Version
-					info.Databases = stats.Databases
-					info.Bytes = stats.Bytes
+					for _, d := range stats.Databases {
+						if d.Scope == scope {
+							info.Databases = append(info.Databases, d)
+							info.Bytes += d.Bytes
+						}
+					}
+				}
+				if !info.Available {
+					// Its sizes are unknown, but what it holds is recorded here.
+					info.Databases = append(info.Databases, away[name]...)
 				}
 				results[i] = info
 			}()
@@ -208,7 +224,9 @@ func (a *App) enginesList(ctx context.Context) (any, error) {
 	if p != nil {
 		p.mu.Lock()
 		for _, m := range p.moves {
-			moves = append(moves, *m)
+			if m.scope == scope {
+				moves = append(moves, *m)
+			}
 		}
 		p.mu.Unlock()
 	}
@@ -254,7 +272,7 @@ func (a *App) databaseMove(ctx context.Context, scope string, r engine.Request) 
 	if info.Moving {
 		return nil, &engine.Error{Code: "database_moving", Message: "database " + name + " is moving; retry shortly"}
 	}
-	status := &moveStatus{Database: name, ID: info.ID, From: from, To: target, State: "moving", Started: time.Now().UTC()}
+	status := &moveStatus{Database: name, ID: info.ID, From: from, To: target, State: "moving", Started: time.Now().UTC(), scope: scope}
 	p.moves[info.ID] = status
 	// A move of an engine component's database blocks calls here first.
 	if info.Engine != "" {

@@ -56,7 +56,7 @@ The component starts passive. It opens its databases when Server activates its g
 
 ## Using it
 
-- `db_engines_list` lists `local` and each declared engine component: whether it is reachable, what it holds and its size. It also reports recent moves.
+- `db_engines_list` lists `local` and each declared engine component: whether it is reachable, and which of the caller's databases it holds with their size. It also reports the caller's recent moves. Other projects' databases are never named or counted.
 - `db_database_create {database, adapter, engine}` creates a database directly in an engine component.
 - `db_database_move {database, engine}` moves a database to an engine component, or back with `engine: "local"`. The call returns at once with the move's status. `db_engines_list` shows progress, and `db_databases_list` shows `engine` and `moving` for each database.
 

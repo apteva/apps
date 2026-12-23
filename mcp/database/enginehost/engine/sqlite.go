@@ -116,7 +116,14 @@ func (b *sqliteBackend) transaction(ctx context.Context, write bool, fn func(tra
 	if write {
 		db = b.db
 	}
-	tx, e := db.BeginTx(ctx, nil)
+	if e := ctx.Err(); e != nil {
+		return e
+	}
+	// The statements carry ctx; the transaction does not. Otherwise
+	// database/sql rolls back from its own goroutine when ctx ends, the
+	// driver's interrupt can hit that ROLLBACK, and the connection goes back
+	// to the pool still inside a write transaction, locking out every writer.
+	tx, e := db.BeginTx(context.WithoutCancel(ctx), nil)
 	if e != nil {
 		return e
 	}
@@ -157,7 +164,9 @@ func (b *sqliteBackend) transaction(ctx context.Context, write bool, fn func(tra
 		return s
 	}
 	if e = fn(&sqliteTx{ctx: ctx, tx: tx, stmts: map[string]*sql.Stmt{}, write: write, prepare: prepare, shape: shape}); e == nil {
-		if write {
+		if e = ctx.Err(); e != nil {
+			// Out of time before the commit: the deferred rollback undoes it.
+		} else if write {
 			e = tx.Commit()
 		} else {
 			e = tx.Rollback()

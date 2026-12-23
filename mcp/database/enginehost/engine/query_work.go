@@ -23,8 +23,16 @@ func OperationTimeout(op string, timeoutMS int) (time.Duration, error) {
 		}
 		return time.Duration(timeoutMS) * time.Millisecond, nil
 	}
-	if query || op == "index_create" {
+	if query {
 		return 30 * time.Second, nil
+	}
+	switch op {
+	// Schema changes and measurements grow with the data they touch.
+	case "database_create", "database_drop", "collection_create", "collection_drop", "index_create", "index_drop", "collection_stats", "backup", "backups_list", "backup_delete":
+		return 30 * time.Second, nil
+	// Engine components answer within five seconds or are reported as down.
+	case "engines_list":
+		return 10 * time.Second, nil
 	}
 	return 2 * time.Second, nil
 }

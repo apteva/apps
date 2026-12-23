@@ -81,6 +81,11 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		return e
 	}
 	a.slow = newSlowLog(threshold, func(c context.Context, scope string, r engine.Request) (any, error) {
+		release, e := a.enter()
+		if e != nil {
+			return nil, e
+		}
+		defer release()
 		return a.manager.Execute(c, scope, "explain", r)
 	})
 	a.stats.byDB = map[string]databaseStats{}
@@ -164,13 +169,13 @@ var specs = []toolSpec{
 	{"query", "Execute a typed DAG of named scan, compute, join and aggregate relations in one read snapshot. version:1, nodes:[{name,op,...}], result:{from,orderBy?,limit?}. No intermediate truncation; limits may lower server row, memory and work budgets. See QUERY.md for numeric expressions, cardinality and scope filters.", []string{"version", "nodes", "result", "limits", "timeoutMs"}, []string{"version", "nodes", "result"}},
 	{"explain", "Inspect the adapter's planned find access without executing it; not evidence of what a count did (use count with diagnostics:true).", []string{"where", "orderBy", "requireIndex"}, []string{"collection"}},
 	{"database_move", "Move a database to an engine component, or back with engine \"local\". The database is unavailable (database_moving, retryable) while its files are copied; the call returns at once and db_engines_list reports progress. Names, grants and realtime cursors are kept.", []string{"engine"}, []string{"database", "engine"}},
-	{"engines_list", "List the engine components this Database can place databases in, what each holds and its size, and recent moves.", nil, nil},
+	{"engines_list", "List the engine components this Database can place databases in, which of your databases each holds and their size, and your recent moves.", nil, nil},
 	{"access_grant", "Let a calling app use one existing project database with read or write access. Calling apps reach it with scope=\"project\". Repeating changes the access level.", []string{"app", "access"}, []string{"database", "app", "access"}},
 	{"backup", "Back up one database, or every database of the project when database is omitted, while reads and writes continue. Returns at once with the backup id; db_backups_list reports progress. One backup runs at a time. install_wide (Backup app only) backs up every database of the install.", []string{"label", "install_wide"}, nil},
 	{"backups_list", "List backups, newest first: running, failed and finished, with their size and databases. id returns that backup alone; download (Backup app only) adds a one-time download_url to a finished one.", []string{"id", "download"}, nil},
 	{"backup_restore", "Backup app only: prepare_stream returns a one-time upload_url. POSTing a full install-wide backup archive there replaces every database of the install; the previous data is kept beside it. The response is the restore report.", []string{"install_wide", "prepare_stream"}, nil},
 	{"backup_delete", "Permanently delete a finished backup; confirm=true is required.", []string{"id", "confirm"}, []string{"id", "confirm"}},
-	{"collection_stats", "Measure one database for comparison: size on disk, and per collection the exact record count (4 s budget each), fields, indexes and an estimated data size from a 50-record sample. Results are kept for 30 seconds.", nil, nil},
+	{"collection_stats", "Measure one database for comparison: size on disk, and per collection the exact record count (4 s budget each), fields, indexes and an estimated data size from a 50-record sample. Results are kept for 30 seconds; refresh:true measures again.", []string{"refresh"}, nil},
 	{"slow_queries_list", "List recent slow reads and record writes in this project, newest first: when, operation, database and collection, caller, total and wait time, the filter's fields and operators (never values), rows returned and the plan (index or full scan). Optional database, collection and limit (1–300). Kept in memory; a restart empties it.", []string{"limit"}, nil},
 	{"slow_queries_clear", "Empty this project's slow-query log.", nil, nil},
 	{"settings_describe", "Report this Database's configuration: durability, slow-query threshold, backup settings, AptevaDB limits and engine components. Holds no secrets.", nil, nil},
@@ -384,7 +389,7 @@ func (a *App) run(ctx context.Context, scope, op string, r engine.Request) (any,
 	defer cancel()
 	switch op {
 	case "engines_list":
-		out, e := a.enginesList(ctx)
+		out, e := a.enginesList(ctx, scope)
 		return out, publicError(e)
 	case "database_move":
 		out, e := a.databaseMove(ctx, scope, r)
@@ -404,7 +409,12 @@ func (a *App) run(ctx context.Context, scope, op string, r engine.Request) (any,
 	}
 	start := time.Now()
 	out, handled, e := a.route(ctx, scope, op, r)
+	if changesStats(op) {
+		// Also after a failure: a drop can fail after removing data.
+		defer a.stats.forget(scope, r.Database)
+	}
 	if handled {
+		e = deadlineError(ctx, e)
 		a.slow.record(ctx, scope, op, r, time.Since(start), 0, true, out, e)
 		if a.log != nil && time.Since(start) >= slowOperation {
 			a.log.Warn("slow database operation", "op", op, "database", r.Database, "collection", r.Collection, "forwarded", true, "total_ms", time.Since(start).Milliseconds(), "failed", e != nil)
@@ -416,15 +426,29 @@ func (a *App) run(ctx context.Context, scope, op string, r engine.Request) (any,
 	if errors.As(e, &moved) && moved.Code == "database_moved" {
 		// The database moved between routing and running: route again.
 		if out, handled, e = a.route(ctx, scope, op, r); handled {
+			e = deadlineError(ctx, e)
+			a.slow.record(ctx, scope, op, r, time.Since(start), 0, true, out, e)
 			return out, publicError(e)
 		}
 	}
+	e = deadlineError(ctx, e)
 	a.slow.record(ctx, scope, op, r, timing.Total, timing.Wait, false, out, e)
 	if a.log != nil && (timing.Total >= slowOperation || errors.Is(e, context.DeadlineExceeded)) {
 		a.log.Warn("slow database operation", "op", op, "database", r.Database, "collection", r.Collection,
 			"wait_ms", timing.Wait.Milliseconds(), "run_ms", (timing.Total - timing.Wait).Milliseconds(), "total_ms", timing.Total.Milliseconds(), "failed", e != nil)
 	}
 	return out, publicError(e)
+}
+
+// deadlineError names the deadline as the cause when an adapter reports an
+// interrupted operation in its own words, such as SQLite's "database is
+// locked", which would otherwise look like a storage failure.
+func deadlineError(ctx context.Context, e error) error {
+	var known *engine.Error
+	if e == nil || ctx.Err() == nil || errors.As(e, &known) {
+		return e
+	}
+	return ctx.Err()
 }
 
 func publicError(e error) error {
@@ -514,7 +538,7 @@ func httpResult(w http.ResponseWriter, v any, e error) {
 				status = 403
 			case "not_found":
 				status = 404
-			case "unique_conflict", "version_conflict", "schema_conflict", "resume_invalid", "cardinality_violation", "collection_building":
+			case "unique_conflict", "version_conflict", "schema_conflict", "resume_invalid", "cardinality_violation", "collection_building", "backup_busy":
 				status = 409
 			case "history_expired":
 				status = 410
@@ -583,6 +607,7 @@ func inputSchema(s toolSpec) map[string]any {
 	all["app"] = map[string]any{"type": "string", "description": "Installed app name, for example graphql."}
 	all["access"] = map[string]any{"type": "string", "enum": []string{"read", "write"}}
 	all["engine"] = map[string]any{"type": "string", "description": "An engine component name from db_engines_list, or \"local\" for this app."}
+	all["refresh"] = map[string]any{"type": "boolean", "description": "Measure again instead of answering from the 30-second cache."}
 	all["id"] = str()
 	all["label"] = map[string]any{"type": "string", "maxLength": 120}
 	all["install_wide"] = map[string]any{"type": "boolean", "description": "Backup app only: every database of the install."}
