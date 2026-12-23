@@ -355,6 +355,8 @@ export class TelephonyClient {
     };
     const acknowledged=new Set<string>();
     const nextPollDelay=()=>{const age=performance.now()-lastPush;return age<15000?Math.max(1,Math.min(Math.max(interval,30000)-(performance.now()-lastRefresh),15000-age)):interval;};
+    let pollDue=Infinity;
+    const schedulePoll=(delay:number)=>{clearTimeout(timer);pollDue=performance.now()+delay;timer=setTimeout(()=>void refresh("poll"),delay);};
     const close=()=>{if(controller.signal.aborted)return;clearTimeout(timer);controller.abort();stream?.close();options.signal?.removeEventListener("abort",close);update({state:"closed"});};
     const report=(error:unknown)=>{try{options.onError?.(error)}catch{/* host error observers cannot stop call delivery */}};
     const callbackFailure=(cause:unknown,trigger:"poll"|"push",fetchMs:number,requestId:string)=>{
@@ -393,7 +395,7 @@ export class TelephonyClient {
         try{options.onTiming?.({trigger,fetchMs})}catch{/* observers are isolated */}
       }
       running=false;
-      if(!controller.signal.aborted){if(queued){queued=false;void refresh("push")}else timer=setTimeout(()=>void refresh("poll"),nextPollDelay());}
+      if(!controller.signal.aborted){if(queued){queued=false;void refresh("push")}else schedulePoll(nextPollDelay());}
     };
     update({});void refresh("poll");
     if(!controller.signal.aborted&&options.push!==false&&typeof this.app.subscribe==="function"){
@@ -406,14 +408,16 @@ export class TelephonyClient {
           if(event.type==="heartbeat"||event.type==="calls.changed"){
             lastPush=performance.now();update({state:"connected",last_stream_event_at:new Date().toISOString(),...(event.type==="heartbeat"?{last_heartbeat_at:new Date().toISOString()}:{})});
             if(event.type==="calls.changed"){const state=typeof event.state==="string"&&/^[0-9a-f]{64}$/.test(event.state)?event.state:undefined;hintedState=state;if(!state||state!==appliedState||running)void refresh("push");}
-            else if(!running){clearTimeout(timer);timer=setTimeout(()=>void refresh("poll"),nextPollDelay());}
+            else if(!running)schedulePoll(nextPollDelay());
           }else if(event.type==="access.revoked"){lastPush=-Infinity;stream?.close();update({state:"closed"});void refresh("push");}
         },{transport:"fetch",signal:controller.signal,reconnectDelayMs:250,
           onOpen:()=>{if(controller.signal.aborted)return;update({state:"connected",connections:diagnostic.connections+1,reconnects:Math.max(0,diagnostic.connections),last_connect_at:new Date().toISOString()});},
           onError:error=>{
             if(controller.signal.aborted)return;lastPush=-Infinity;
             const failure=requestDiagnostic(error);failure.requestId??=q.get("request_id")??undefined;update({state:"reconnecting",disconnects:diagnostic.disconnects+1,last_disconnect_at:new Date().toISOString(),last_reconnect_attempt_at:new Date().toISOString(),last_failure:failure});
-            if(!running){clearTimeout(timer);timer=setTimeout(()=>void refresh("poll"),interval);}
+            // Bring the poll forward, never back: a stream that fails faster than
+            // the interval would otherwise postpone every poll and hide new calls.
+            if(!running)schedulePoll(Math.min(interval,Math.max(0,pollDue-performance.now())));
             if([404,405,501].includes((error as {status?:number})?.status??0)){stream?.close();update({state:"disabled"});}
           },
         });

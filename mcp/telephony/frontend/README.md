@@ -234,7 +234,7 @@ refused permission, is still an error.
 ## Incoming call notifications
 
 From Telephony 0.5.1, `watchCalls()` uses authenticated fetch/SSE hints by default
-and retains polling for recovery. The native Calls panel uses this same watcher.
+and retains polling for recovery, also while the event stream keeps failing. The native Calls panel uses this same watcher.
 Existing integrations benefit after reloading the updated installed client.
 
 ```ts
