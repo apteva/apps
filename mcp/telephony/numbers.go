@@ -1282,6 +1282,11 @@ func (a *App) handleNumbers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
+	// Another app may read which numbers exist, as with the matching tool.
+	if boundServiceHTTP(r) && strings.TrimSuffix(r.URL.Path, "/") != "/numbers/connected" {
+		http.Error(w, "operator setup credentials required", http.StatusForbidden)
+		return
+	}
 	var body map[string]any
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20))
 	if err := decoder.Decode(&body); err != nil {
