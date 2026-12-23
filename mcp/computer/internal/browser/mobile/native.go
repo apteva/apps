@@ -17,6 +17,19 @@ import (
 
 var ErrNativeScreenMarkerAbsent = errors.New("native screen marker is not visible")
 
+// ErrNativeForeground reports that another app is in front.
+var ErrNativeForeground = errors.New("unexpected foreground app")
+
+// ErrNativeGeometry reports a window that does not fit the phone's known
+// screen size, as during a rotation. It is never the same as an absent target.
+var ErrNativeGeometry = errors.New("the phone's screen size or rotation changed; take a fresh screenshot before continuing")
+
+// screenPending reports a state a wait may outlast: the screen is not there
+// yet, its app is still opening, or the phone is rotating.
+func screenPending(err error) bool {
+	return errors.Is(err, ErrNativeScreenMarkerAbsent) || errors.Is(err, ErrNativeForeground) || errors.Is(err, ErrNativeGeometry)
+}
+
 // NativeWait polls only observations. A timed-out transition never replays input.
 func (c *Computer) NativeWait(app string, required []string, timeoutMS int) error {
 	if timeoutMS < 1 || timeoutMS > 28000 {
@@ -32,7 +45,7 @@ func (c *Computer) NativeWait(app string, required []string, timeoutMS int) erro
 		if ctx.Err() != nil {
 			return fmt.Errorf("waiting for native screen: %w", ctx.Err())
 		}
-		if !errors.Is(err, ErrNativeScreenMarkerAbsent) {
+		if !screenPending(err) {
 			return err
 		}
 		select {
@@ -46,8 +59,32 @@ func (c *Computer) NativeWait(app string, required []string, timeoutMS int) erro
 // NativeScreen checks the iOS accessibility tree before dispatching an exact
 // element action. Keep the tree inside Computer because it can contain private text.
 func (c *Computer) NativeScreen(action, app string, required []string, target, text string) error {
+	return c.nativeScreen(action, app, required, target, text, nil)
+}
+
+// checkNativeValues checks exact field values on one iOS screen read. skip
+// names a field whose guard no longer applies.
+func checkNativeValues(source, app string, required []string, values map[string]string, skip string) error {
+	for field, expected := range values {
+		if field == skip {
+			continue
+		}
+		node, err := matchNativeScreen(source, app, required, field, false)
+		if errors.Is(err, ErrNativeForeground) || errors.Is(err, ErrNativeScreenMarkerAbsent) {
+			return err
+		}
+		if err != nil || node.kind == "SecureTextField" || node.value != expected {
+			return errors.New("native field value guard did not match")
+		}
+	}
+	return nil
+}
+
+// nativeScreen checks values on the same screen read as the target, so the
+// guards and the element they protect are never from different screens.
+func (c *Computer) nativeScreen(action, app string, required []string, target, text string, values map[string]string) error {
 	if c.lease.Device.Platform == "android" {
-		_, err := c.androidNative(action, app, required, target, text, nil, NativeOptions{})
+		_, err := c.androidNative(action, app, required, target, text, values, NativeOptions{})
 		return err
 	}
 	if !c.supportsNativeScreen() {
@@ -88,6 +125,9 @@ func (c *Computer) NativeScreen(action, app string, required []string, target, t
 	if err != nil {
 		return err
 	}
+	if err := checkNativeValues(source, app, required, values, ""); err != nil {
+		return err
+	}
 	element, err := matchNativeScreen(source, app, required, target, badged)
 	if err != nil || action == "native_assert" {
 		return err
@@ -118,7 +158,7 @@ func (c *Computer) NativeScreen(action, app string, required []string, target, t
 			return err
 		}
 		element, err = matchNativeScreen(source, app, required, target, false)
-		if err != nil || nativeTextField(element, target, secure, replace) != nil {
+		if err != nil || nativeTextField(element, target, secure, replace) != nil || checkNativeValues(source, app, required, values, target) != nil {
 			return errors.New("native text field changed after focusing it")
 		}
 		input := text
@@ -284,7 +324,7 @@ func matchNativeScreen(source, app string, required []string, target string, bad
 			if depth == 1 {
 				roots++
 				if roots != 1 || node.kind != "Application" || (node.name != app && node.label != app) {
-					return match, errors.New("unexpected foreground app")
+					return match, ErrNativeForeground
 				}
 				screenWidth, screenHeight = node.width, node.height
 				continue

@@ -590,7 +590,8 @@ func (a *App) MCPTools() []sdk.Tool {
 				"som_revision":        map[string]any{"type": "integer", "minimum": 1, "description": "Optional revision returned by som_delta. Rejects a label/target_id if a newer screenshot has replaced its target map."},
 				"recovery_selector":   map[string]any{"type": "string", "description": "Optional CSS selector for a unique success marker on the same tab and URL. Declare with recovery_text on the original browser input or individual batch step."},
 				"recovery_text":       map[string]any{"type": "string", "description": "Exact non-sensitive visible text proving this specific input succeeded. It must not already match before input."},
-				"recovery_id":         map[string]any{"type": "string", "description": "For verify_input only. Use the pending ID from recovery.arguments to verify the original result without sending input."},
+				"recovery_id":         map[string]any{"type": "string", "description": "For verify_input only. Use the pending ID from recovery.arguments to verify the original result without sending input. On a phone, a new screenshot or native_read returns it in input_recovery."},
+				"outcome":             map[string]any{"type": "string", "enum": []string{"applied", "not_applied"}, "description": "verify_input on a phone only: whether the new screen shows that the uncertain input took effect."},
 				"selector":            map[string]any{"type": "string", "description": "CSS selector for action=click, upload_file, select_option, set_checked, set_text, set_temporal, read_element, or video_frames (must match exactly one <video>). For upload_file it must match exactly one element; prefer a fresh label/target_id. For click this is a compatibility target for deterministic app flows; agents should keep using a fresh screenshot label when available."},
 				"at_seconds":          map[string]any{"type": "array", "items": map[string]any{"type": "number", "minimum": 0}, "minItems": 1, "maxItems": 24, "description": "For video_frames: exact times in seconds to copy frames from. Not with every_seconds."},
 				"every_seconds":       map[string]any{"type": "number", "minimum": 0.04, "description": "For video_frames: copy a frame every N seconds from start_seconds to end_seconds, capped by max_frames."},
@@ -2669,7 +2670,7 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 			return nil, err
 		}
 	}
-	out, err := a.useLocked(ctx, args, id, action, sess)
+	out, err := a.usePhoneAware(ctx, args, id, action, sess)
 	if checkpoint {
 		if current, ok := a.reg.peek(id); ok && current == sess {
 			if snapErr := rememberRemote(ctx.AppDB(), id, sess); snapErr != nil {
