@@ -289,7 +289,7 @@ func (a *App) startTelnyxTerminalAnnouncement(ctx *sdk.AppCtx, row *callRow) err
 	if row == nil || row.AnnouncementState != "awaiting_answer" || isTerminalStatus(row.Status) {
 		return nil
 	}
-	if row.AnsweredAt == "" && row.Status != "answered" {
+	if row.AnsweredAt == "" && !carrierAnswerObserved(row) && row.Status != "answered" {
 		return errors.New("terminal announcement is waiting for carrier answer")
 	}
 	prompt := strings.TrimSpace(row.AnnouncementText)

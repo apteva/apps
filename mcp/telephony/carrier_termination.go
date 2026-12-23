@@ -9,7 +9,7 @@ func carrierAnswerObserved(row *callRow) bool {
 	if row.CarrierSlug == "telnyx" {
 		return row.CarrierAnsweredAt != "" || row.MediaConnectedAt != ""
 	}
-	return row.AnsweredAt != "" || row.MediaConnectedAt != "" || row.Status == "answered" || row.Status == "in-progress"
+	return row.AnsweredAt != "" || row.CarrierAnsweredAt != "" || row.MediaConnectedAt != "" || row.Status == "answered" || row.Status == "in-progress"
 }
 
 // Ending an unanswered inbound attempt is a rejection; an established call

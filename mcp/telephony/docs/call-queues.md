@@ -191,7 +191,13 @@ operators; bound services use the scoped resource API.
 | Bandwidth, Plivo, Sinch, SIP forwarding | Not supported. Publishing a flow with a queue step on these routes is refused. |
 
 While the caller waits, the call stays `pending` and is shown as **queued**.
-The carrier leg is answered for the audio, but no one has the call yet.
+The carrier leg is answered for the audio, but no one has the call yet. The
+carrier's answer is recorded in `carrier_answered_at` only: `answered_at` and
+the `call.answered` event come when somebody takes the call. A caller who
+leaves the queue therefore counts as abandoned, not answered.
+
+On Telnyx, a message or music file that cannot be played is skipped: the caller
+hears the next part of the waiting audio.
 
 When an adviser answers, the queue audio stops before their audio starts.
 

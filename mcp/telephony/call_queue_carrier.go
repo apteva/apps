@@ -301,10 +301,12 @@ func (a *App) telnyxQueueEvent(ctx *sdk.AppCtx, row *callRow, clientState, statu
 	if !ok {
 		return false, nil
 	}
-	if status != "" && status != "completed" {
-		return true, nil // stopped by us, or failed: the next step comes from elsewhere
+	switch status {
+	case "", "completed", "failed":
+		// A recording that cannot be played is skipped, not waited for.
+		return true, a.advanceTelnyxQueueAudio(ctx, row, entryID, seq, "ended")
 	}
-	return true, a.advanceTelnyxQueueAudio(ctx, row, entryID, seq, "ended")
+	return true, nil // stopped by us, or the call ended: the next step comes from elsewhere
 }
 
 // telnyxQueueDigit takes the queue's callback branch when the caller presses
