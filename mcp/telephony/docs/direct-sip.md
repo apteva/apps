@@ -117,6 +117,16 @@ another account is healthy.
 - Ambiguous enabled routes are rejected instead of being routed to the wrong
   project or agent.
 - Carrier signaling and SDP media addresses must match the configured CIDRs.
+  On TLS and TCP, a connection from any other address is closed at once, before
+  the TLS handshake, and logged at most once a minute.
+- A carrier connection must deliver a complete SIP message within 30 seconds
+  (a CRLF keep-alive renews this) and may never hold more than 128 KiB of
+  unfinished message. After its first message it can stay quiet for as long as
+  the carrier keeps it open.
+- At most 256 carrier connections plus four per session of capacity are open at
+  once. A further one replaces the connection that was quiet the longest.
+- If the listener fails it is opened again, after 250 ms at first and at most
+  every 30 seconds. Until then the panel shows direct SIP as not ready.
 - Carrier CIDRs are shared by every customer of that carrier, so an address
   match alone does not authenticate a call. The source carrier must also match
   the route's carrier, and Diversion / P-Called-Party-ID / X-Original-To are

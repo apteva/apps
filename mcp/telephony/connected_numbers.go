@@ -724,6 +724,10 @@ func (a *App) inventorySIPState(ctx *sdk.AppCtx, provider string) map[string]any
 			"supported": true, "enabled": true, "ready": true, "available": true, "managed": true,
 			"endpoint": gateway.cfg.endpointURI(), "transport": gateway.cfg.Transport, "srtp": gateway.cfg.SRTPMode,
 		}
+		if gateway.listenerDown.Load() {
+			directSIP["ready"] = false
+			directSIP["reason"] = "The direct SIP listener stopped and is being restarted."
+		}
 		if gateway.cfg.Transport == "tls" && gateway.cfg.certificate != nil {
 			state := gateway.cfg.certificate.status()
 			directSIP["tls"] = state
