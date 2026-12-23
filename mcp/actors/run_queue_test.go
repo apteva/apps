@@ -126,7 +126,7 @@ func TestActorQueueDispatchesIndependentContexts(t *testing.T) {
 	if got := queueTestWait(t, ctx, c, "queued")["wait_reason"]; got != "worker_capacity" {
 		t.Fatalf("capacity wait reason = %v", got)
 	}
-	runs, err := listRuns(ctx, 10, 0)
+	runs, err := listRuns(ctx, runListFilter{}, 10, 0)
 	if err != nil || len(runs) != 4 || runs[0]["wait_reason"] != "worker_capacity" {
 		t.Fatalf("listRuns timing: %v, %v", runs, err)
 	}

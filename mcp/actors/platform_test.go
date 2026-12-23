@@ -15,7 +15,14 @@ import (
 
 func saveFixtureActor(t *testing.T, ctx *sdk.AppCtx, app *App, definition map[string]any) *actorRecord {
 	t.Helper()
-	out, err := app.toolActorSave(ctx, map[string]any{"name": "fixture", "definition": definition})
+	args := map[string]any{"name": "fixture", "definition": definition}
+	// Later definitions of one test are revisions of the same actor.
+	if existing, err := getActor(ctx, 0, "fixture"); err != nil {
+		t.Fatal(err)
+	} else if existing != nil {
+		args["id"] = existing.ID
+	}
+	out, err := app.toolActorSave(ctx, args)
 	if err != nil {
 		t.Fatal(err)
 	}

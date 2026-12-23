@@ -4,7 +4,7 @@ Actors v0.2 adds schema version 2 crawl actors. Computer owns browser JavaScript
 
 Use Actors to save and repeatedly execute browser workflows. Use Web separately for one-off search, extraction, crawl, research and snapshots. Actors calls Computer directly; installing Web is unnecessary.
 
-1. Create a definition with `actors_save`. Schema version 1 accepts either `steps` (the implicit `run` operation) or `operations` mapping names to `steps` and `output_schema`. Both share defaults, presets, browser options, allowed hosts and limits.
+1. Create a definition with `actors_save`. To update one, pass its `id`, or its `name` with `expected_revision`; an existing name alone is refused. Omitted `enabled` and `description` keep their saved values. Schema version 1 accepts either `steps` (the implicit `run` operation) or `operations` mapping names to `steps` and `output_schema`. Both share defaults, presets, browser options, allowed hosts and limits.
 2. Use `actors_run` with `actor_id`, optional `revision`, `operation`, `preset` and `input`. It returns a queued run ID. Poll `actors_run_get`; tool submission success is not execution success.
 3. Read committed rows with `actors_dataset_read(run_id, after?, limit?)`. Pass the returned `next_cursor` as `after`. Partial rows remain readable after failure. Successful runs also include private JSONL/CSV export references.
 4. Save repeatable inputs with `actors_task_save`, which pins the actor revision. Run with `actors_task_run`. Editing the actor does not silently change a saved task.

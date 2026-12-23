@@ -24,8 +24,7 @@ import (
 )
 
 const (
-	defaultMaxChars         = 20000
-	defaultHistoryRetention = 90
+	defaultMaxChars = 20000
 )
 
 var blockedNetworkPrefixes = []netip.Prefix{
@@ -355,22 +354,6 @@ func recoverInterruptedRuns(ctx *sdk.AppCtx) error {
 	return tx.Commit()
 }
 
-func pruneHistory(ctx *sdk.AppCtx) error {
-	days := defaultHistoryRetention
-	if raw := configString(ctx, "history_retention_days"); raw != "" {
-		days = configInt(ctx, "history_retention_days")
-	}
-	if days <= 0 {
-		return nil
-	}
-	cutoff := time.Now().UTC().Add(-time.Duration(days) * 24 * time.Hour)
-	if _, err := ctx.AppDB().Exec(`DELETE FROM actors_artifacts WHERE created_at < ?`, cutoff); err != nil {
-		return err
-	}
-	_, err := ctx.AppDB().Exec(`DELETE FROM actors_runs WHERE created_at < ?`, cutoff)
-	return err
-}
-
 func rollbackStoredFile(ctx *sdk.AppCtx, storageID int64) {
 	callCtx, cancel := context.WithTimeout(context.Background(), actorCleanupTimeout)
 	defer cancel()
@@ -411,22 +394,64 @@ func insertArtifact(ctx *sdk.AppCtx, runID int64, kind, artifactURL, title strin
 	return &artifactSummary{ID: id, StorageID: storageID, URL: storageURL}, nil
 }
 
-func listRuns(ctx *sdk.AppCtx, limit, offset int) ([]map[string]any, error) {
+// runListFilter narrows the run list. Summary keeps only the fields a list row
+// shows; the complete details of one run come from filtering by ID.
+type runListFilter struct {
+	ID, ActorID int64
+	Status      string
+	Query       string
+	Summary     bool
+}
+
+const runListSummaryDetails = `json_object('item_count',json_extract(output_json,'$.item_count'),'page_count',json_extract(output_json,'$.page_count'),'session_id',json_extract(output_json,'$.session_id'),'dataset_truncated',json_extract(output_json,'$.dataset_truncated'),'reconciliation_required',json_extract(output_json,'$.reconciliation_required'))`
+
+func (f runListFilter) where(ctx *sdk.AppCtx) (string, []any) {
+	where := `queued.project_id = ?`
+	params := []any{projectID(ctx)}
+	if f.ID > 0 {
+		where += ` AND queued.id = ?`
+		params = append(params, f.ID)
+	}
+	if f.ActorID > 0 {
+		where += ` AND queued.actor_id = ?`
+		params = append(params, f.ActorID)
+	}
+	if f.Status != "" {
+		where += ` AND queued.status = ?`
+		params = append(params, f.Status)
+	}
+	if query := strings.TrimSpace(f.Query); query != "" {
+		like := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query) + "%"
+		where += ` AND (COALESCE(queued.summary,'') LIKE ? ESCAPE '\' OR COALESCE(queued.error,'') LIKE ? ESCAPE '\' OR COALESCE(json_extract(queued.input_json,'$.operation'),'') LIKE ? ESCAPE '\' OR queued.actor_id IN (SELECT id FROM actors_definitions WHERE project_id=queued.project_id AND name LIKE ? ESCAPE '\') OR queued.id = ?)`
+		id, _ := strconv.ParseInt(strings.TrimPrefix(query, "#"), 10, 64)
+		params = append(params, like, like, like, like, id)
+	}
+	return where, params
+}
+
+func listRuns(ctx *sdk.AppCtx, filter runListFilter, limit, offset int) ([]map[string]any, error) {
+	output := `output_json`
+	if filter.Summary {
+		output = runListSummaryDetails
+	}
+	where, params := filter.where(ctx)
+	params = append(append([]any{actorWorkerLimit(ctx)}, params...), limit, offset)
 	rows, err := ctx.AppDB().Query(
 		`SELECT id, kind, status, COALESCE(error,''), COALESCE(summary,''),
-		        created_at, completed_at, output_json, COALESCE(actor_id,0),
-		        COALESCE(actor_revision,0), cancel_requested_at, queued_at, started_at, `+actorWaitReason+`
+		        created_at, completed_at, `+output+`, COALESCE(actor_id,0),
+		        COALESCE(actor_revision,0), cancel_requested_at, queued_at, started_at, `+actorWaitReason+`,
+		        COALESCE((SELECT name FROM actors_definitions WHERE id=queued.actor_id AND project_id=queued.project_id),''),
+		        COALESCE(json_extract(input_json,'$.operation'),'')
 		 FROM actors_runs AS queued
-		 WHERE project_id = ?
-		 ORDER BY created_at DESC
-		 LIMIT ? OFFSET ?`,
-		actorWorkerLimit(ctx), projectID(ctx), limit, offset,
+		 WHERE `+where+`
+		 ORDER BY created_at DESC, id DESC
+		 LIMIT ? OFFSET ?`, params...,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []map[string]any
+	out := []map[string]any{}
 	for rows.Next() {
 		var id int64
 		var kind, status, errText, summary string
@@ -435,8 +460,8 @@ func listRuns(ctx *sdk.AppCtx, limit, offset int) ([]map[string]any, error) {
 		var outputJSON sql.NullString
 		var actorID, actorRevision int64
 		var cancelRequested, enqueued, started sql.NullTime
-		var waitReason string
-		if err := rows.Scan(&id, &kind, &status, &errText, &summary, &created, &completed, &outputJSON, &actorID, &actorRevision, &cancelRequested, &enqueued, &started, &waitReason); err != nil {
+		var waitReason, actorName, operation string
+		if err := rows.Scan(&id, &kind, &status, &errText, &summary, &created, &completed, &outputJSON, &actorID, &actorRevision, &cancelRequested, &enqueued, &started, &waitReason, &actorName, &operation); err != nil {
 			return nil, err
 		}
 		run := map[string]any{
@@ -455,6 +480,8 @@ func listRuns(ctx *sdk.AppCtx, limit, offset int) ([]map[string]any, error) {
 		if actorID > 0 {
 			run["actor_id"] = actorID
 			run["actor_revision"] = actorRevision
+			run["actor_name"] = actorName
+			run["operation"] = operation
 		}
 		if cancelRequested.Valid {
 			run["cancel_requested_at"] = cancelRequested.Time.UTC().Format(time.RFC3339)
@@ -462,6 +489,13 @@ func listRuns(ctx *sdk.AppCtx, limit, offset int) ([]map[string]any, error) {
 		if outputJSON.Valid && outputJSON.String != "" {
 			var details map[string]any
 			if json.Unmarshal([]byte(outputJSON.String), &details) == nil {
+				if filter.Summary {
+					for key, value := range details {
+						if value == nil {
+							delete(details, key)
+						}
+					}
+				}
 				run["details"] = details
 			}
 		}
@@ -470,9 +504,10 @@ func listRuns(ctx *sdk.AppCtx, limit, offset int) ([]map[string]any, error) {
 	return out, rows.Err()
 }
 
-func countRuns(ctx *sdk.AppCtx) (int, error) {
+func countRuns(ctx *sdk.AppCtx, filter runListFilter) (int, error) {
+	where, params := filter.where(ctx)
 	var count int
-	err := ctx.AppDB().QueryRow(`SELECT COUNT(*) FROM actors_runs WHERE project_id=?`, projectID(ctx)).Scan(&count)
+	err := ctx.AppDB().QueryRow(`SELECT COUNT(*) FROM actors_runs AS queued WHERE `+where, params...).Scan(&count)
 	return count, err
 }
 
@@ -481,9 +516,26 @@ func (a *App) handleRuns(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusServiceUnavailable, "actors app is not mounted")
 		return
 	}
+	query := r.URL.Query()
+	filter := runListFilter{Status: query.Get("status"), Query: query.Get("q"), Summary: query.Get("view") == "summary"}
+	for key, target := range map[string]*int64{"id": &filter.ID, "actor_id": &filter.ActorID} {
+		if raw := query.Get(key); raw != "" {
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || n <= 0 {
+				httpErr(w, http.StatusBadRequest, "invalid "+key)
+				return
+			}
+			*target = n
+		}
+	}
+	// Summary rows are small, so a refresh can cover every page already shown.
+	maxLimit := 200
+	if filter.Summary {
+		maxLimit = 500
+	}
 	limit := 50
 	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 200 {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= maxLimit {
 			limit = n
 		}
 	}
@@ -498,12 +550,12 @@ func (a *App) handleRuns(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusForbidden, contextErr.Error())
 		return
 	}
-	runs, err := listRuns(ctx, limit, offset)
+	runs, err := listRuns(ctx, filter, limit, offset)
 	if err != nil {
 		writeJSON(w, nil, err)
 		return
 	}
-	total, err := countRuns(ctx)
+	total, err := countRuns(ctx, filter)
 	writeJSON(w, map[string]any{"runs": runs, "total": total, "limit": limit, "offset": offset}, err)
 }
 
@@ -888,7 +940,7 @@ func (a *App) OnUnmount(*sdk.AppCtx) error {
 func (a *App) Channels() []sdk.ChannelFactory    { return nil }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 func (a *App) Workers() []sdk.Worker {
-	return []sdk.Worker{{Name: "actor-runner", Schedule: "@every 2s", Run: a.runActorWorker}, {Name: "read-continuation-cleanup", Schedule: "@every 1m", Run: a.cleanupReadContinuations}}
+	return []sdk.Worker{{Name: "actor-runner", Schedule: "@every 2s", Run: a.runActorWorker}, {Name: "read-continuation-cleanup", Schedule: "@every 1m", Run: a.cleanupReadContinuations}, {Name: "history-cleanup", Schedule: "@every 15m", Run: a.cleanupHistory}}
 }
 func (a *App) MCPTools() []sdk.Tool { return append(a.actorTools(), a.platformTools()...) }
 func (a *App) HTTPRoutes() []sdk.Route {
@@ -907,6 +959,8 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		{Method: "GET", Pattern: "/schedules", Handler: a.handleActorSchedules},
 		{Method: "POST", Pattern: "/schedules", Handler: a.handleActorSchedule},
 		{Method: "POST", Pattern: "/schedules/{id}/run", Handler: a.handleActorScheduleRunNow},
+		{Method: "POST", Pattern: "/schedules/{id}/pause", Handler: a.handleActorSchedulePause},
+		{Method: "POST", Pattern: "/schedules/{id}/resume", Handler: a.handleActorScheduleResume},
 		{Method: "POST", Pattern: "/schedules/{id}/cancel", Handler: a.handleActorUnschedule},
 	}, a.platformRoutes()...)
 }
