@@ -6,7 +6,7 @@ import { createContext, useContext, useCallback, useEffect, useRef, useState } f
 import { Card, CardHeader, StatusDot, StatusPill, DataList } from "@apteva/ui-kit";
 import Hls from "hls.js";
 import { usePollingRefresh } from "./refresh";
-import { scopeComputerURL } from "./shared";
+import { BACKEND_LABEL, hostFor, scopeComputerURL, sessionTitle } from "./shared";
 
 interface AppEventEnvelope<T = unknown> {
   topic: string;
@@ -99,6 +99,8 @@ interface SessionRow {
   active_tab_id?: string;
   tabs?: BrowserTab[];
   tab_count?: number;
+  /** An action is running; page fields are from just before it. */
+  busy?: boolean;
   opened_at: string;
   last_used_at: string;
   closed_at?: string;
@@ -238,17 +240,11 @@ const SETTINGS_URL = "/api/apps/computer/settings";
 const PROXY_PROFILES_URL = "/api/apps/computer/proxy-profiles";
 const PROXY_RESOURCES_URL = "/api/apps/computer/proxy-resources";
 const POLL_MS = 4000;
+/** Contexts, settings and proxies change rarely; events and edits refresh them at once. */
+const CONFIG_POLL_MS = 30_000;
+const PREVIEW_MS = 5000;
+const CONTEXTS_SHOWN = 8;
 const HISTORY_PAGE_SIZE = 20;
-
-const BACKEND_LABEL: Record<string, string> = {
-  local: "Local Chrome",
-  remote: "Remote Chrome",
-  browserbase: "Browserbase",
-  steel: "Steel",
-  "browser-engine": "Browser Engine",
-  service: "Browser Service",
-  mobile: "Mobile devices",
-};
 
 const backendOptions = [
   { value: "local", label: "Local Chrome" },
@@ -301,6 +297,8 @@ function ComputerPanelContent({ projectId }: NativePanelProps) {
   const [proxyProfiles, setProxyProfiles] = useState<ProxyProfile[]>([]);
   const [proxyConnections, setProxyConnections] = useState<ProxyConnection[]>([]);
   const [err, setErr] = useState<string | null>(null);
+  const [configErr, setConfigErr] = useState<string | null>(null);
+  const [actionErr, setActionErr] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(() => {
     const query = new URLSearchParams(window.location.search);
     return query.get("instance") || query.get("session_id");
@@ -342,26 +340,11 @@ function ComputerPanelContent({ projectId }: NativePanelProps) {
   useEffect(() => () => { historyGeneration.current++; }, []);
 
   const refresh = usePollingRefresh(async (signal) => {
-    const settingsVersion = settingsGeneration.current;
     try {
-      const [sessionsRes, contextsRes, settingsRes, proxiesRes] = await Promise.all([
-        fetch(appURL(SESSIONS_URL, projectId, { view: "active" }), { credentials: "include", signal }),
-        fetch(appURL(CONTEXTS_URL, projectId), { credentials: "include", signal }),
-        fetch(appURL(SETTINGS_URL, projectId), { credentials: "include", signal }),
-        fetch(appURL(PROXY_PROFILES_URL, projectId), { credentials: "include", signal }),
-      ]);
+      const sessionsRes = await fetch(appURL(SESSIONS_URL, projectId, { view: "active" }), { credentials: "include", signal });
       if (!sessionsRes.ok) throw new Error(`sessions HTTP ${sessionsRes.status}`);
-      if (!contextsRes.ok) throw new Error(`contexts HTTP ${contextsRes.status}`);
-      if (!settingsRes.ok) throw new Error(`settings HTTP ${settingsRes.status}`);
-      if (!proxiesRes.ok) throw new Error(`proxy profiles HTTP ${proxiesRes.status}`);
       const body = (await sessionsRes.json()) as ListResponse;
-      const contextBody = (await contextsRes.json()) as ContextListResponse;
-      const settingsBody = (await settingsRes.json()) as SettingsResponse;
-      const proxiesBody = (await proxiesRes.json()) as ProxyProfilesResponse;
       if (body.error) throw new Error(body.error);
-      if (contextBody.error) throw new Error(contextBody.error);
-      if (settingsBody.error) throw new Error(settingsBody.error);
-      if (proxiesBody.error) throw new Error(proxiesBody.error);
       if (signal.aborted) return;
       const nextRows = body.sessions ?? [];
       const requested = pendingSelection.current ?? selected;
@@ -385,16 +368,37 @@ function ComputerPanelContent({ projectId }: NativePanelProps) {
       pendingSelection.current = null;
       setRows(nextRows);
       setLoadedProject(projectId ?? "");
-      setContexts(contextBody.contexts ?? []);
-      if (settingsBody.settings && settingsVersion === settingsGeneration.current) setSettings(settingsBody.settings);
-      setProxyProfiles(proxiesBody.profiles ?? []);
-      setProxyConnections(proxiesBody.connections ?? []);
       setErr(null);
     } catch (e: any) {
       if (!signal.aborted) setErr(String(e?.message ?? e));
     }
   }, projectId, POLL_MS);
 
+  const refreshConfig = usePollingRefresh(async (signal) => {
+    const settingsVersion = settingsGeneration.current;
+    const load = async <T extends { error?: string }>(label: string, path: string): Promise<T> => {
+      const response = await fetch(appURL(path, projectId), { credentials: "include", signal });
+      if (!response.ok) throw new Error(`${label} HTTP ${response.status}`);
+      const body = (await response.json()) as T;
+      if (body.error) throw new Error(body.error);
+      return body;
+    };
+    try {
+      const [contextBody, settingsBody, proxiesBody] = await Promise.all([
+        load<ContextListResponse>("contexts", CONTEXTS_URL),
+        load<SettingsResponse>("settings", SETTINGS_URL),
+        load<ProxyProfilesResponse>("proxy profiles", PROXY_PROFILES_URL),
+      ]);
+      if (signal.aborted) return;
+      setContexts(contextBody.contexts ?? []);
+      if (settingsBody.settings && settingsVersion === settingsGeneration.current) setSettings(settingsBody.settings);
+      setProxyProfiles(proxiesBody.profiles ?? []);
+      setProxyConnections(proxiesBody.connections ?? []);
+      setConfigErr(null);
+    } catch (e: any) {
+      if (!signal.aborted) setConfigErr(String(e?.message ?? e));
+    }
+  }, projectId, CONFIG_POLL_MS);
 
   useEffect(() => {
     const t = setInterval(() => setNowTick(Date.now()), 60_000);
@@ -444,7 +448,7 @@ function ComputerPanelContent({ projectId }: NativePanelProps) {
       case "context.updated":
       case "context.deleted":
       case "settings.updated":
-        void refresh();
+        void refreshConfig();
         break;
     }
   });
@@ -475,11 +479,7 @@ function ComputerPanelContent({ projectId }: NativePanelProps) {
         method: "DELETE",
         credentials: "include",
       });
-      if (!r.ok) {
-        setErr(`close failed: HTTP ${r.status}`);
-        return;
-      }
-      const body = await r.json();
+      const body = await readResult(r);
       if (active && selected === id) {
         setClosedSession({
           ...active,
@@ -508,13 +508,10 @@ function ComputerPanelContent({ projectId }: NativePanelProps) {
         method: "DELETE",
         credentials: "include",
       });
-      if (!r.ok) {
-        setErr(`delete context failed: HTTP ${r.status}`);
-        return;
-      }
-      void refresh();
+      await readResult(r);
+      void refreshConfig();
     },
-    [projectId, refresh],
+    [projectId, refreshConfig],
   );
 
   const updateSettings = useCallback(
@@ -532,16 +529,16 @@ function ComputerPanelContent({ projectId }: NativePanelProps) {
         if (!r.ok || body.error) throw new Error(body.error ?? `HTTP ${r.status}`);
         if (generation === settingsGeneration.current) {
           if (body.settings) setSettings(body.settings);
-          setErr(null);
+          setActionErr(null);
         }
       } catch (e: any) {
-        if (generation === settingsGeneration.current) setErr(`settings failed: ${String(e?.message ?? e)}`);
+        if (generation === settingsGeneration.current) setActionErr(`Settings were not saved: ${String(e?.message ?? e)}`);
       } finally {
         settingsGeneration.current++;
-        void refresh();
+        void refreshConfig();
       }
     },
-    [projectId, refresh],
+    [projectId, refreshConfig],
   );
 
   const onDeleteProxy = useCallback(
@@ -550,14 +547,10 @@ function ComputerPanelContent({ projectId }: NativePanelProps) {
         method: "DELETE",
         credentials: "include",
       });
-      const body = await r.json();
-      if (!r.ok || body.error) {
-        setErr(`delete proxy profile failed: ${body.error ?? `HTTP ${r.status}`}`);
-        return;
-      }
-      void refresh();
+      await readResult(r);
+      void refreshConfig();
     },
-    [projectId, refresh],
+    [projectId, refreshConfig],
   );
 
   return (
@@ -582,7 +575,9 @@ function ComputerPanelContent({ projectId }: NativePanelProps) {
         }}
         onLoadMoreHistory={() => void loadHistory(historyOffset)}
         onRefreshHistory={() => void loadHistory(0)}
-        err={err}
+        err={err ?? configErr}
+        actionErr={actionErr}
+        onDismissActionErr={() => setActionErr(null)}
         selected={selected}
         now={nowTick}
         onSelect={setSelected}
@@ -617,6 +612,7 @@ function ComputerPanelContent({ projectId }: NativePanelProps) {
             pendingSelection.current = newID;
             setSelected(newID);
             void refresh();
+            void refreshConfig();
           }}
         />
       )}
@@ -627,14 +623,14 @@ function ComputerPanelContent({ projectId }: NativePanelProps) {
           connections={proxyConnections}
           onCreated={() => {
             setShowAddProxy(false);
-            void refresh();
+            void refreshConfig();
           }}
         />
       )}
       {closeTarget && (
         <ConfirmModal
           title="Close Browser Session"
-          body={`Close ${hostFor(closeTarget.current_url)}? The app session will be removed and the backend browser will be released.`}
+          body={`Close ${sessionTitle(closeTarget)}? The app session will be removed and the backend browser will be released.`}
           confirmLabel="Close session"
           busyLabel="Closing..."
           onCancel={() => setPendingClose(null)}
@@ -685,6 +681,8 @@ function BrowsersList({
   onLoadMoreHistory,
   onRefreshHistory,
   err,
+  actionErr,
+  onDismissActionErr,
   selected,
   now,
   onSelect,
@@ -708,6 +706,8 @@ function BrowsersList({
   onLoadMoreHistory: () => void;
   onRefreshHistory: () => void;
   err: string | null;
+  actionErr: string | null;
+  onDismissActionErr: () => void;
   selected: string | null;
   now: number;
   onSelect: (id: string) => void;
@@ -723,6 +723,14 @@ function BrowsersList({
 }) {
   const activeRows = rows.filter((row) => !row.status || row.status === "active");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [contextQuery, setContextQuery] = useState("");
+  const [allContexts, setAllContexts] = useState(false);
+  const query = contextQuery.trim().toLowerCase();
+  const matchingContexts = query
+    ? contexts.filter((ctx) => [ctx.name, ctx.provider_context_id, BACKEND_LABEL[ctx.backend] ?? ctx.backend, ctx.target?.device_id]
+      .some((value) => value?.toLowerCase().includes(query)))
+    : contexts;
+  const shownContexts = allContexts || query ? matchingContexts : matchingContexts.slice(0, CONTEXTS_SHOWN);
 
   return (
     <Card fullWidth className="overflow-hidden flex flex-col h-full min-h-0">
@@ -742,6 +750,15 @@ function BrowsersList({
           <p className="text-text-muted" style={{ fontSize: "12px", padding: "8px 4px" }}>
             {err}
           </p>
+        )}
+        {actionErr && (
+          <div role="alert" className="border border-border bg-bg-subtle" style={{ display: "flex", gap: "8px", alignItems: "flex-start", borderRadius: "6px", padding: "8px 10px", margin: "8px 0", fontSize: "12px" }}>
+            <span style={{ ...errorTextStyle, flex: 1 }}>{actionErr}</span>
+            <button type="button" onClick={onDismissActionErr} title="Dismiss" className="text-text-muted hover:text-text"
+              style={{ background: "transparent", border: 0, padding: "1px", cursor: "pointer", display: "inline-flex" }}>
+              <XIcon />
+            </button>
+          </div>
         )}
         {!err && activeRows.length === 0 && (
           <div
@@ -940,15 +957,19 @@ function BrowsersList({
             className="text-text-muted"
             style={{ fontSize: "11px", fontWeight: 600, textTransform: "uppercase", marginBottom: "6px" }}
           >
-            Contexts
+            Contexts{contexts.length > 0 ? ` (${contexts.length})` : ""}
           </div>
+          {contexts.length > CONTEXTS_SHOWN && (
+            <input value={contextQuery} onChange={(e) => setContextQuery(e.target.value)} aria-label="Search contexts"
+              placeholder="Search contexts" className="border border-border bg-bg text-text" style={{ ...inputStyle, marginBottom: "6px" }} />
+          )}
           {contexts.length === 0 ? (
             <div className="text-text-muted" style={{ fontSize: "12px", padding: "4px" }}>
               No saved contexts.
             </div>
           ) : (
             <ul style={{ display: "flex", flexDirection: "column", gap: "5px" }}>
-              {contexts.slice(0, 8).map((ctx) => (
+              {shownContexts.map((ctx) => (
                 <li key={ctx.id} className="border border-border bg-bg-subtle" style={{ borderRadius: "6px", padding: "7px 9px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
                     <span style={{ fontSize: "12px", fontWeight: 500 }}>{ctx.name}</span>
@@ -984,6 +1005,14 @@ function BrowsersList({
               ))}
             </ul>
           )}
+          {query && matchingContexts.length === 0 && (
+            <div className="text-text-muted" style={{ fontSize: "12px", padding: "4px" }}>No context matches.</div>
+          )}
+          {!query && contexts.length > CONTEXTS_SHOWN && (
+            <button type="button" onClick={() => setAllContexts((all) => !all)} className="text-text-muted hover:text-text" style={linkButtonStyle}>
+              {allContexts ? "Show fewer" : `Show all ${contexts.length}`}
+            </button>
+          )}
         </div>
         </>}
       </div>
@@ -1005,7 +1034,7 @@ function BrowserListItem({
   onClose?: () => void;
 }) {
   const isActive = !row.status || row.status === "active";
-  const host = hostFor(row.current_url);
+  const host = sessionTitle(row);
   const contextLabel = row.context_name || row.app_context_id || row.context_id || "";
   const age = relativeAge(isActive ? row.last_used_at : row.closed_at || row.last_used_at, now);
   return (
@@ -1067,7 +1096,7 @@ function TabStrip({
   }
   const activeID = session.active_tab_id || tabs.find((t) => t.active)?.tab_id || "";
   return (
-    <div className="border border-border bg-bg-subtle" style={{ borderRadius: "6px", padding: "6px", overflowX: "auto" }}>
+    <div className="border border-border bg-bg-subtle" style={{ borderRadius: "6px", padding: "6px", overflowX: "auto", flex: "0 0 auto" }}>
       <div style={{ display: "flex", gap: "6px", minWidth: "max-content" }}>
         {tabs.map((tab) => {
           const active = tab.tab_id === activeID || tab.active;
@@ -1218,7 +1247,7 @@ function SessionDetail({
 
   const supports = (action: string) => !session.capabilities || session.capabilities.actions.includes(action);
   const supportsKey = (key: string) => !session.capabilities?.keys || session.capabilities.keys.includes(key.toLowerCase());
-  const host = hostFor(session.current_url);
+  const host = sessionTitle(session);
   const currentURL = session.current_url || "-";
   const viewport = `${session.width ?? 0} x ${session.height ?? 0}`;
   const providerLife = providerLifetimeLabel(session, now);
@@ -1336,7 +1365,7 @@ function SessionDetail({
               <ExternalIcon /> Live link
             </a>
           )}
-          <IconButton onClick={() => sendUse("screenshot")} disabled={Boolean(busy)} title="Refresh">
+          <IconButton onClick={() => { setErr(null); setTick((n) => n + 1); void onRefresh(); }} disabled={Boolean(busy)} title="Refresh">
             <RefreshIcon /> Refresh
           </IconButton>
           <IconButton onClick={() => onClose(session.session_id)} title="Close session">
@@ -1429,9 +1458,9 @@ function SessionDetail({
             <IconButton disabled={!mobileAppID||Boolean(busy)} onClick={()=>sendUse("launch_app",{app_id:mobileAppID})} title="Launch app">Launch</IconButton>
             <IconButton disabled={!mobileAppID||Boolean(busy)} onClick={()=>sendUse("stop_app",{app_id:mobileAppID})} title="Stop app">Stop</IconButton>
           </div>}
-          <div style={actionStatusStyle}>
+          <div style={err ? { ...actionStatusStyle, whiteSpace: "normal" } : actionStatusStyle}>
             {err ? (
-              <span style={{ color: "#dc2626" }}>{err}</span>
+              <span role="alert" style={errorTextStyle}>{err}</span>
             ) : busy ? (
               <span className="text-text-muted">{busy}...</span>
             ) : (
@@ -1646,11 +1675,21 @@ function InteractivePreview({
   const appURL = useAppURL();
   const imgRef = useRef<HTMLImageElement | null>(null);
   const [stale, setStale] = useState(false);
-  const src = appURL(`${SESSIONS_URL}/${encodeURIComponent(session.session_id)}/screenshot`, projectId, { t: tick });
+  const [frame, setFrame] = useState(0);
+  // The next frame is asked for only after this one arrived, so a slow
+  // browser never has captures queued up.
+  const [settled, setSettled] = useState(0);
+  const src = appURL(`${SESSIONS_URL}/${encodeURIComponent(session.session_id)}/screenshot`, projectId, { t: `${tick}.${frame}` });
 
   useEffect(() => {
     setStale(false);
   }, [session.session_id, tick]);
+
+  useEffect(() => {
+    if (!settled || busy) return;
+    const timer = setTimeout(() => setFrame((n) => n + 1), PREVIEW_MS);
+    return () => clearTimeout(timer);
+  }, [settled, busy]);
 
   const clickImage = (e: any) => {
     if (busy) return;
@@ -1685,8 +1724,8 @@ function InteractivePreview({
         src={src}
         alt="browser"
         onClick={clickImage}
-        onLoad={() => setStale(false)}
-        onError={() => setStale(true)}
+        onLoad={() => { setStale(false); setSettled((n) => n + 1); }}
+        onError={() => { setStale(true); setSettled((n) => n + 1); }}
         style={{
           width: "100%",
           height: "100%",
@@ -1794,9 +1833,11 @@ function OpenSessionModal({
     }
   };
 
+  useEscape(onClose, busy);
+
   return (
     <div
-      onClick={onClose}
+      onClick={busy ? undefined : onClose}
       style={{
         position: "fixed",
         inset: 0,
@@ -1809,6 +1850,9 @@ function OpenSessionModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Computer session"
         className="bg-bg border border-border text-text"
         style={{
           width: "560px",
@@ -1961,7 +2005,7 @@ function OpenSessionModal({
             </label>
           </div>
         )}
-        {err && <div style={{ marginTop: "10px", fontSize: "12px", color: "#dc2626" }}>{err}</div>}
+        {err && <div role="alert" style={{ ...errorTextStyle, marginTop: "10px", fontSize: "12px" }}>{err}</div>}
         <div style={{ marginTop: "16px", display: "flex", justifyContent: "flex-end", gap: "8px" }}>
           <IconButton onClick={onClose} disabled={busy} title="Cancel">Cancel</IconButton>
           <IconButton onClick={submit} disabled={busy} title="Open session">
@@ -2055,13 +2099,18 @@ function AddProxyProfileModal({
     }
   };
 
+  useEscape(onClose, busy);
+
   return (
     <div
-      onClick={onClose}
+      onClick={busy ? undefined : onClose}
       style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.4)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 50 }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Add proxy profile"
         className="bg-bg border border-border text-text"
         style={{ width: "500px", maxWidth: "94vw", padding: "18px", borderRadius: "8px" }}
       >
@@ -2110,7 +2159,7 @@ function AddProxyProfileModal({
             </Field>
           </div>
         )}
-        {err && <div style={{ marginTop: "10px", fontSize: "12px", color: "#dc2626" }}>{err}</div>}
+        {err && <div role="alert" style={{ ...errorTextStyle, marginTop: "10px", fontSize: "12px" }}>{err}</div>}
         <div style={{ marginTop: "16px", display: "flex", justifyContent: "flex-end", gap: "8px" }}>
           <IconButton onClick={onClose} disabled={busy} title="Cancel">Cancel</IconButton>
           <IconButton onClick={submit} disabled={busy || connections.length === 0 || !name.trim() || (resourceRequired && !resourceRef.trim())} title="Create proxy profile">
@@ -2169,6 +2218,8 @@ function ConfirmModal({
     }
   };
 
+  useEscape(onCancel, busy);
+
   return (
     <div
       onClick={busy ? undefined : onCancel}
@@ -2202,7 +2253,7 @@ function ConfirmModal({
         <p className="text-text-muted" style={{ fontSize: "13px", lineHeight: 1.5, margin: 0 }}>
           {body}
         </p>
-        {err && <div style={{ marginTop: "10px", fontSize: "12px", color: "#dc2626" }}>{err}</div>}
+        {err && <div role="alert" style={{ ...errorTextStyle, marginTop: "10px", fontSize: "12px" }}>{err}</div>}
         <div style={{ marginTop: "16px", display: "flex", justifyContent: "flex-end", gap: "8px" }}>
           <IconButton onClick={onCancel} disabled={busy} title="Cancel">Cancel</IconButton>
           <DangerButton onClick={confirm} disabled={busy} title={confirmLabel}>
@@ -2375,6 +2426,8 @@ const computerPanelLayoutCSS = `
   }
 `;
 
+const errorTextStyle = { color: "var(--color-error, #dc2626)", overflowWrap: "anywhere" } as const;
+
 const actionStatusStyle = {
   minHeight: "16px",
   fontSize: "12px",
@@ -2394,12 +2447,24 @@ const previewOverlayStyle = {
   background: "rgba(0,0,0,0.05)",
 } as const;
 
-function hostFor(raw: string): string {
-  try {
-    return new URL(raw).host;
-  } catch {
-    return raw || "-";
-  }
+/** The server's own reason for a failure, or its status when it gave none. */
+async function readResult(response: Response): Promise<any> {
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || body.error) throw new Error(body.error || `HTTP ${response.status}`);
+  return body;
+}
+
+function useEscape(close: () => void, disabled: boolean) {
+  const current = useRef({ close, disabled });
+  current.current = { close, disabled };
+  useEffect(() => {
+    if (!window.addEventListener) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !current.current.disabled) current.current.close();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 }
 
 function recordingStatusLabel(status: string): string {
