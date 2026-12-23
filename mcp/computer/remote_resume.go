@@ -40,6 +40,11 @@ func rememberRemote(db *sql.DB, id string, s *session) error {
 	return err
 }
 
+// releaseRemote closes a worker browser whose handle is only kept in its lease.
+func releaseRemote(callCtx context.Context, app *sdk.AppCtx, l providerLease) error {
+	return remote.Release(callCtx, app.WithProject(l.ProjectID).Components().Call, l.ProviderID)
+}
+
 func (a *App) reconnectRemote(caller context.Context, app *sdk.AppCtx, id string) (any, error) {
 	unavailable := fmt.Errorf("session_not_active: app session %s is no longer active; open a new browser session with context_id or context_name instead of resuming session_id", id)
 	if app == nil || app.AppDB() == nil {
@@ -47,6 +52,8 @@ func (a *App) reconnectRemote(caller context.Context, app *sdk.AppCtx, id string
 	}
 	a.reconnectMu.Lock()
 	defer a.reconnectMu.Unlock()
+	// Cleanup must not close the browser while it is being taken over.
+	defer a.cleanup.lock(id)()
 	if _, ok := a.reg.peek(id); ok {
 		return nil, errors.New("session already reconnected; use browser_session status")
 	}
@@ -76,6 +83,7 @@ func (a *App) reconnectRemote(caller context.Context, app *sdk.AppCtx, id string
 	c, err := remote.Reconnect(ctx, app.WithProject(row.ProjectID).Components().Call, cp.Handle, api.DisplaySize{Width: row.Width, Height: row.Height})
 	if errors.Is(err, api.ErrSessionExpired) {
 		_ = forgetRemote(db, id)
+		_ = markLeaseReleased(db, id)
 		return nil, unavailable
 	}
 	if err != nil {
@@ -89,7 +97,12 @@ func (a *App) reconnectRemote(caller context.Context, app *sdk.AppCtx, id string
 		proxy: SessionProxyState{Mode: row.ProxyMode, Provider: row.ProxyProvider, ProfileID: row.ProxyProfileID, ProfileName: row.ProxyProfileName, Country: row.ProxyCountry, StickyScope: row.ProxyStickyScope}}
 	s.actionMu.Lock()
 	defer s.actionMu.Unlock()
+	if _, err = db.Exec(`INSERT INTO computer_provider_leases(session_id,backend,provider_id,project_id) VALUES(?,'remote',?,?)
+		ON CONFLICT(session_id) DO UPDATE SET pending=0,attempts=0,retry_after='',pending_since='',terminal_status='closed'`, id, cp.Handle, row.ProjectID); err != nil {
+		return nil, err
+	}
 	if err = dbPutSession(db, sessionRecord(id, s, "active", "", nil)); err != nil {
+		_ = markLeasePending(db, id, "interrupted")
 		return nil, err
 	}
 	a.reg.put(id, s)

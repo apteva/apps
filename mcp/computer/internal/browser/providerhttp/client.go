@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -22,6 +23,25 @@ func New(timeout time.Duration) *http.Client {
 		return nil
 	}}
 }
+
+var streamingTransport = sync.OnceValue(func() http.RoundTripper {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return http.DefaultTransport
+	}
+	transport := base.Clone()
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	return transport
+})
+
+// NewStreaming bounds the wait for a response but leaves its body to the
+// request context, so passing it on to a slow reader is not cut off.
+func NewStreaming() *http.Client {
+	client := New(0)
+	client.Transport = streamingTransport()
+	return client
+}
+
 func ReadAll(r io.Reader, limit int64) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {

@@ -1,12 +1,14 @@
 package steel
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"github.com/apteva/apps/mcp/computer/internal/browser/providerhttp"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -18,12 +20,14 @@ import (
 type ReplayResolver struct {
 	apiKey string
 	http   *http.Client
+	stream *http.Client
 }
 
 func NewReplayResolver(apiKey string) *ReplayResolver {
 	return &ReplayResolver{
 		apiKey: apiKey,
 		http:   providerhttp.New(30 * time.Second),
+		stream: providerhttp.NewStreaming(),
 	}
 }
 
@@ -66,19 +70,27 @@ func (r *ReplayResolver) SignResource(providerSessionID, resourceURL string) (st
 	return payload + "." + sig, nil
 }
 
-func (r *ReplayResolver) Resource(ctx context.Context, providerSessionID, token string) ([]byte, string, error) {
+func (r *ReplayResolver) verifyToken(providerSessionID, token string) (string, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
-		return nil, "", fmt.Errorf("steel recording resource: invalid token")
+		return "", fmt.Errorf("steel recording resource: invalid token")
 	}
 	rawURL, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return nil, "", fmt.Errorf("steel recording resource: invalid token")
+		return "", fmt.Errorf("steel recording resource: invalid token")
 	}
 	resourceURL := string(rawURL)
 	want, err := r.SignResource(providerSessionID, resourceURL)
 	if err != nil || !hmac.Equal([]byte(want), []byte(token)) {
-		return nil, "", fmt.Errorf("steel recording resource: invalid token")
+		return "", fmt.Errorf("steel recording resource: invalid token")
+	}
+	return resourceURL, nil
+}
+
+func (r *ReplayResolver) Resource(ctx context.Context, providerSessionID, token string) ([]byte, string, error) {
+	resourceURL, err := r.verifyToken(providerSessionID, token)
+	if err != nil {
+		return nil, "", err
 	}
 	body, contentType, requestURL, err := r.fetch(ctx, providerSessionID, resourceURL)
 	if err != nil {
@@ -90,44 +102,74 @@ func (r *ReplayResolver) Resource(ctx context.Context, providerSessionID, token 
 	return body, contentType, nil
 }
 
+// OpenResource implements replay.ResourceStreamer.
+func (r *ReplayResolver) OpenResource(ctx context.Context, providerSessionID, token string) (*replay.Resource, error) {
+	resourceURL, err := r.verifyToken(providerSessionID, token)
+	if err != nil {
+		return nil, err
+	}
+	resource, err := r.open(ctx, r.stream, providerSessionID, resourceURL)
+	if err != nil || !resource.Playlist {
+		return resource, err
+	}
+	provider := resource.Closer
+	defer provider.Close()
+	body, err := io.ReadAll(resource)
+	if err != nil {
+		return nil, err
+	}
+	resource.Reader = bytes.NewReader(normalizePlaylistURLs(body, resource.URL))
+	resource.Closer = io.NopCloser(nil)
+	return resource, nil
+}
+
 func (r *ReplayResolver) playlistURL(providerSessionID string) string {
 	return apiBase + "/sessions/" + url.PathEscape(providerSessionID) + "/hls"
 }
 
 func (r *ReplayResolver) fetch(ctx context.Context, providerSessionID, endpoint string) ([]byte, string, string, error) {
+	resource, err := r.open(ctx, r.http, providerSessionID, endpoint)
+	if err != nil {
+		return nil, "", "", err
+	}
+	defer resource.Close()
+	body, err := io.ReadAll(resource)
+	if err != nil {
+		return nil, "", "", err
+	}
+	contentType := resource.ContentType
+	if contentType == "" && resource.Playlist {
+		contentType = "application/vnd.apple.mpegurl"
+	}
+	return body, contentType, resource.URL, nil
+}
+
+func (r *ReplayResolver) open(ctx context.Context, client *http.Client, providerSessionID, endpoint string) (*replay.Resource, error) {
 	if strings.TrimSpace(r.apiKey) == "" {
-		return nil, "", "", fmt.Errorf("steel: api_key is required for recording retrieval")
+		return nil, fmt.Errorf("steel: api_key is required for recording retrieval")
 	}
 	if endpoint != r.playlistURL(providerSessionID) {
 		if err := r.validateResourceURL(endpoint); err != nil {
-			return nil, "", "", err
+			return nil, err
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, "", "", err
+		return nil, err
 	}
 	req.Header.Set("Steel-Api-Key", r.apiKey)
-	resp, err := r.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, "", "", replay.ErrNotFound
+		return nil, providerhttp.Redact(err, r.apiKey)
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return nil, "", "", &replay.HTTPError{Provider: "steel", Op: "recording resource", Status: resp.StatusCode}
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, replay.ErrNotFound
+		}
+		return nil, &replay.HTTPError{Provider: "steel", Op: "recording resource", Status: resp.StatusCode}
 	}
-	body, err := providerhttp.ReadAll(resp.Body, 32<<20)
-	if err != nil {
-		return nil, "", "", err
-	}
-	contentType := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
-	if contentType == "" && isHLS("", body) {
-		contentType = "application/vnd.apple.mpegurl"
-	}
-	return body, contentType, resp.Request.URL.String(), nil
+	return replay.NewResource(resp, 32<<20)
 }
 
 func (r *ReplayResolver) validateResourceURL(resourceURL string) error {
@@ -197,3 +239,4 @@ func isHLS(contentType string, body []byte) bool {
 
 var _ replay.Resolver = (*ReplayResolver)(nil)
 var _ replay.ResourceResolver = (*ReplayResolver)(nil)
+var _ replay.ResourceStreamer = (*ReplayResolver)(nil)

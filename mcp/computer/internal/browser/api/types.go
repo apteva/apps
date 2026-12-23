@@ -795,6 +795,19 @@ type OpenOptions struct {
 	// another session holds, retrying the refused open. Zero fails at once
 	// with a retryable busy error. Other backends reject it.
 	WaitSeconds int
+
+	// OnProviderSession is called as soon as the provider's session id is
+	// known, before connecting to the browser, so the caller can record what
+	// must be released. An error aborts the open.
+	OnProviderSession func(providerID string) error `json:"-"`
+}
+
+// ReportProviderSession calls OnProviderSession when one was given.
+func (o OpenOptions) ReportProviderSession(providerID string) error {
+	if o.OnProviderSession == nil || providerID == "" {
+		return nil
+	}
+	return o.OnProviderSession(providerID)
 }
 
 // EnvironmentOptions is a provider-neutral, opt-in browser environment.
