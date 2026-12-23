@@ -876,6 +876,9 @@ func (t *sqliteTx) explain(c Collection, q Query) (any, error) {
 	defer rows.Close()
 	details := []string{}
 	indexed := false
+	// Only a search of the collection itself counts. Related collections of an
+	// exists filter are aliased, in a subquery or joined at the same level.
+	search := "SEARCH c_" + c.Name + " "
 	for rows.Next() {
 		var a, b, d int
 		var s string
@@ -883,7 +886,7 @@ func (t *sqliteTx) explain(c Collection, q Query) (any, error) {
 			return nil, e
 		}
 		details = append(details, s)
-		if strings.Contains(s, "SEARCH ") {
+		if strings.HasPrefix(s, search) {
 			indexed = true
 		}
 	}
