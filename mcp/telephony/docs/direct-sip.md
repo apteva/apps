@@ -156,7 +156,9 @@ another account is healthy.
   project recording policy selects mono/dual WAV, private Storage import,
   retention and deletion. Disk writes use a bounded nonblocking queue; omitted
   audio is counted. Pause/resume operates locally. Empty or failed voicemail
-  recordings never mark the call as handled.
+  recordings never mark the call as handled. A recording cut short by a disk
+  error, the size limit or an app restart is kept up to that point and marked
+  incomplete; see [long-recording playback](long-recording-playback.md).
 - Local hold music and RFC4733 DTMF use the existing paced RTP sender. Incoming
   RFC4733 digits and authenticated in-dialog SIP INFO are supported.
 
@@ -174,7 +176,11 @@ call. App-level external routing uses ring legs rather than native REFER.
 Initial answers and re-INVITE answers have a fixed ACK deadline. Missing ACKs,
 expired session timers, and failures connecting an answered call's audio bridge
 terminate the SIP leg. A hangup interrupts an outstanding local refresh rather
-than waiting for its response timeout. Shutdown drains signaling and media work
+than waiting for its response timeout. When the carrier refuses a local refresh or
+does not answer it, the call continues and Telephony repeats the refresh (after
+one second for `491`, otherwise after 1 to 30 seconds depending on the interval)
+until the session expires. `408`, `481` and an answer that changes the media end
+the call at once. Shutdown drains signaling and media work
 before releasing the app context, and call admission reserves capacity atomically.
 
 SRTP answers echo the selected SDES crypto tag and enable a 128-packet replay

@@ -177,6 +177,18 @@ func TestGenericOutboundSIPHangupRetriesALostBYE(t *testing.T) {
 		t.Fatal("the first BYE was not left unanswered", took)
 	}
 }
+
+// How many authenticated session refreshes the carrier fixture refuses with 503.
+var outboundFixtureRefusedRefreshes atomic.Int32
+
+func TestGenericOutboundSIPRefusedSessionRefreshIsRetried(t *testing.T) {
+	outboundFixtureRefusedRefreshes.Store(1)
+	t.Cleanup(func() { outboundFixtureRefusedRefreshes.Store(0) })
+	runOutboundSIPPeerScenario(t, "telnyx", "PCMU", true, false, false, false, false, false)
+	if n := outboundFixtureRefusedRefreshes.Load(); n != 0 {
+		t.Fatal("the carrier fixture refused no refresh", n)
+	}
+}
 func TestGenericOutboundSIPHangupReportsCarrierFailure(t *testing.T) {
 	runOutboundSIPPeerScenario(t, "telnyx", "PCMU", true, false, false, false, true, false)
 }
@@ -248,6 +260,11 @@ func runOutboundSIPPeerScenario(t *testing.T, provider, codec string, secureAnsw
 		select {
 		case authSeen <- true:
 		default:
+		}
+		if req.To().Params.Has("tag") && outboundFixtureRefusedRefreshes.Load() > 0 {
+			outboundFixtureRefusedRefreshes.Add(-1)
+			_ = tx.Respond(sip.NewResponseFromRequest(req, sip.StatusServiceUnavailable, "Service Unavailable", nil))
+			return
 		}
 		if leaveRinging {
 			ringingMu.Lock()
@@ -557,6 +574,26 @@ func runOutboundSIPPeerScenario(t *testing.T, provider, codec string, secureAnsw
 	decoded := encoder.decodeAudio(packet.Payload)
 	if bytes.Equal(pcm16ToBytes(decoded), make([]byte, len(decoded)*2)) {
 		t.Fatal("outbound audio became silence")
+	}
+	if outboundFixtureRefusedRefreshes.Load() > 0 {
+		// The refusal comes halfway through the session; the timer tries again
+		// and the fixture then grants 1800 seconds.
+		session.timerMu.Lock()
+		session.timer = sipSessionTimer{interval: 3600 * time.Millisecond, local: true}
+		session.timerUpdated = time.Now()
+		signalSIPTimer(session.timerWake)
+		session.timerMu.Unlock()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			session.timerMu.Lock()
+			extended := session.timer.interval == 1800*time.Second
+			session.timerMu.Unlock()
+			if extended {
+				break
+			}
+			if session.ended.Load() || time.Now().After(deadline) {
+				t.Fatalf("refused refresh was not retried: ended=%v", session.ended.Load())
+			}
+		}
 	}
 	// The mock challenges every new re-INVITE, exercising the bounded
 	// authentication retry with the established dialog and fresh CSeq.

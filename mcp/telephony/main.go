@@ -775,7 +775,9 @@ func (a *App) initializeActiveRuntime(ctx *sdk.AppCtx) error {
 	_, _ = ctx.AppDB().Exec(`UPDATE recordings SET storage_status = 'failed',
         last_error = 'recording import interrupted by app restart', import_started_at = '',
         next_attempt_at = ? WHERE storage_status = 'importing'`, time.Now().UTC().Format(time.RFC3339))
-	_, _ = ctx.AppDB().Exec(`UPDATE recordings SET provider_status='failed',storage_status='failed',last_error='local recording interrupted by app restart' WHERE provider='telephony' AND provider_status='in-progress'`)
+	if err := a.recoverInterruptedRecordings(ctx); err != nil {
+		ctx.Logger().Warn("recover interrupted recordings", "err", err)
+	}
 	if n, err := a.reconcileAbandonedDirectSIPCalls(ctx); err != nil {
 		return fmt.Errorf("reconcile direct SIP calls abandoned by restart: %w", err)
 	} else if n > 0 {

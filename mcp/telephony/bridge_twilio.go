@@ -378,14 +378,6 @@ func (a *App) handleTwilioMediaStream(w http.ResponseWriter, r *http.Request) {
 		humanHub.reception.begin(true)
 		defer humanHub.finishCarrierForward(coreWriter)
 	}
-	defer func() {
-		select {
-		case <-streamSidCh:
-		default:
-			close(streamSidCh)
-		}
-	}()
-
 	// Twilio → core (μ-law → PCM16@24kHz).
 	go func() {
 		defer cancel()
@@ -448,7 +440,7 @@ func (a *App) handleTwilioMediaStream(w http.ResponseWriter, r *http.Request) {
 				format := f.Start.MediaFormat
 				if (format.Encoding != "" || format.SampleRate != 0 || format.Channels != 0) &&
 					(format.Encoding != "audio/x-mulaw" || format.SampleRate != twilioMediaSampleRate || format.Channels != 1) {
-					bridge.recordLocalCancellation("format_rejection", mediaCloseLegCarrier, 1003, err.Error(), "")
+					bridge.recordLocalCancellation("format_rejection", mediaCloseLegCarrier, 1003, "unsupported media format", "")
 					closeState.SetLeg(mediaCloseLegCarrier, ws.StatusUnsupportedData, "Twilio negotiated unsupported media format")
 					return
 				}
@@ -762,13 +754,10 @@ func ulawEncodeOne(pcm int16) byte {
 	const clip = 32635
 	sign := byte(0x00)
 	if pcm < 0 {
-		pcm = -pcm
+		pcm = -max(pcm, -clip) // -32768 has no positive int16 counterpart
 		sign = 0x80
 	}
-	if pcm > clip {
-		pcm = clip
-	}
-	pcm += bias
+	pcm = min(pcm, clip) + bias
 	exponent := byte(7)
 	for mask := int16(0x4000); pcm&mask == 0 && exponent > 0; mask >>= 1 {
 		exponent--

@@ -31,6 +31,13 @@ func recordingImportBlockReason(err error) string {
 	return ""
 }
 func recordingStorageLabel(r recordingRow) string {
+	label := recordingStateLabel(r)
+	if r.IncompleteReason != "" && label != "" && r.StorageStatus != "deleted" {
+		label += " (incomplete audio)"
+	}
+	return label
+}
+func recordingStateLabel(r recordingRow) string {
 	switch r.StorageStatus {
 	case "stored":
 		return "Stored successfully"

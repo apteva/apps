@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -388,4 +389,89 @@ func longestNearZeroRun(samples []int16, threshold int) int {
 		}
 	}
 	return longest
+}
+
+// dialTwilioTestBridge connects an authenticated carrier stream to a call that
+// has no other media.
+func dialTwilioTestBridge(t *testing.T, id string) (*App, callRow, net.Conn, <-chan struct{}) {
+	t.Helper()
+	a, _ := withTelephonyTestContext(t, &answerPlatform{})
+	_, coreServer := newFakeCoreAudioBridge(t)
+	call := testCall(id, "in-progress")
+	call.Direction = "inbound"
+	call.AudioBridgeURL = "ws" + strings.TrimPrefix(coreServer.URL, "http")
+	if err := a.db().insertCall(call); err != nil {
+		t.Fatal(err)
+	}
+	returned := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(returned)
+		a.handleTwilioMediaStream(w, r)
+	}))
+	t.Cleanup(server.Close)
+	path := "/media/twilio/" + call.ID + "/" + call.CallbackSecret
+	signature := twilioTestSignature(a.publicRequestURL(httptest.NewRequest(http.MethodGet, path, nil)), url.Values{}, "test-auth-token")
+	dialer := ws.Dialer{Header: ws.HandshakeHeaderHTTP(http.Header{"X-Twilio-Signature": {signature}})}
+	conn, _, _, err := dialer.Dial(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http")+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return a, call, conn, returned
+}
+
+func waitTwilioTestBridge(t *testing.T, returned <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("media bridge did not stop")
+	}
+}
+
+func TestTwilioUnsupportedStartFormatClosesBridge(t *testing.T) {
+	_, call, conn, returned := dialTwilioTestBridge(t, "twilio-format")
+	start, _ := json.Marshal(map[string]any{"event": "start", "streamSid": "MZ1", "start": map[string]any{
+		"callSid": call.CarrierSID, "mediaFormat": map[string]any{"encoding": "audio/x-l16", "sampleRate": 16000, "channels": 1}}})
+	if err := wsutil.WriteClientText(conn, start); err != nil {
+		t.Fatal(err)
+	}
+	waitTwilioTestBridge(t, returned)
+}
+
+// The caller hangs up while the reader is still handling the start frame.
+func TestTwilioHangupDuringStartFrame(t *testing.T) {
+	a, call, conn, returned := dialTwilioTestBridge(t, "twilio-start-hangup")
+	var bridge *carrierBridgeLease
+	for deadline := time.Now().Add(3 * time.Second); bridge == nil; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("bridge not claimed")
+		}
+		a.mediaBridges.mu.Lock()
+		bridge = a.mediaBridges.current[call.ID]
+		a.mediaBridges.mu.Unlock()
+	}
+	time.Sleep(200 * time.Millisecond)
+	// Stands in for a slow lifecycle write, which holds this lock.
+	bridge.mu.Lock()
+	start, _ := json.Marshal(map[string]any{"event": "start", "streamSid": "MZ1", "start": map[string]any{"callSid": call.CarrierSID}})
+	if err := wsutil.WriteClientText(conn, start); err != nil {
+		bridge.mu.Unlock()
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	bridge.cancelWithCause("call_ended", mediaCloseLegLocalError, 1000, "call ended", "")
+	time.Sleep(100 * time.Millisecond)
+	bridge.mu.Unlock()
+	waitTwilioTestBridge(t, returned)
+	time.Sleep(100 * time.Millisecond) // the reader finishes the start frame
+}
+
+func TestULawEncodesFullScale(t *testing.T) {
+	for _, sample := range []int16{math.MinInt16, -32767, -32635, 32635, math.MaxInt16} {
+		decoded := ulawDecodeOne(ulawEncodeOne(sample))
+		if diff := math.Abs(float64(decoded) - float64(sample)); diff > 1024 {
+			t.Errorf("%d encoded as %d", sample, decoded)
+		}
+	}
 }
