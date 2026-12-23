@@ -126,13 +126,13 @@ func (d *drivers) adbInputExtra(ctx context.Context, s Session, action string, a
 				return nil, true, err
 			}
 		}
-		obs, err := d.Observe(ctx, s, false)
+		width, height, err := d.screenSize(ctx, s)
 		if err != nil {
 			return nil, true, err
 		}
 		px := make([][2]int, len(pts))
 		for i, p := range pts {
-			px[i] = [2]int{int(p[0] * float64(obs.Width-1)), int(p[1] * float64(obs.Height-1))}
+			px[i] = [2]int{int(p[0] * float64(width-1)), int(p[1] * float64(height-1))}
 		}
 		if _, err = d.runInputHelper(ctx, s.Device.UDID, map[string]any{"op": "gesture", "points": px, "duration_ms": dur}); err != nil {
 			return nil, true, err
@@ -160,12 +160,10 @@ func (d *drivers) runInputHelper(ctx context.Context, serial string, op map[stri
 	if d.commandInput == nil {
 		return nil, problem("unsupported", "input helper unavailable")
 	}
-	remote, err := d.pushHelperJar(ctx, serial)
-	if err != nil {
-		return nil, err
-	}
 	input, _ := json.Marshal(op)
-	out, err := d.commandInput(ctx, input, "adb", "-s", serial, "shell", "-T", "CLASSPATH="+shellQuote(remote)+" app_process /system/bin AptevaInput")
+	out, err := d.withHelper(ctx, serial, func(prefix string) ([]byte, error) {
+		return d.commandInput(ctx, input, "adb", "-s", serial, "shell", "-T", prefix+" app_process /system/bin AptevaInput")
+	})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -178,11 +176,47 @@ func (d *drivers) runInputHelper(ctx context.Context, serial string, op map[stri
 	return out, nil
 }
 
+// helperMissing is printed instead of running anything when the helper jar is
+// gone from the phone, so copying it again and retrying cannot repeat input.
+const helperMissing = "apteva-helper-missing"
+
+// withHelper runs a command that uses the helper jar. The jar is copied to a
+// phone once and again only when the phone no longer has it.
+func (d *drivers) withHelper(ctx context.Context, serial string, run func(prefix string) ([]byte, error)) ([]byte, error) {
+	for {
+		_, copied := d.helpers.Load(serial)
+		remote := helperPath()
+		if !copied {
+			if _, err := d.pushHelperJar(ctx, serial); err != nil {
+				return nil, err
+			}
+			d.helpers.Store(serial, true)
+		}
+		out, err := run("[ -s " + remote + " ] || { echo " + helperMissing + "; exit 0; }; CLASSPATH=" + shellQuote(remote))
+		if err == nil && strings.TrimSpace(string(out)) == helperMissing {
+			d.helpers.Delete(serial)
+			if copied {
+				continue
+			}
+			return nil, problem("infrastructure_error", "the phone did not keep Mobile's helper file")
+		}
+		if err != nil {
+			// The cause is unknown; copy the jar again next time.
+			d.helpers.Delete(serial)
+		}
+		return out, err
+	}
+}
+
+func helperPath() string {
+	digest := sha256.Sum256(androidSourceJar)
+	return fmt.Sprintf("/data/local/tmp/apteva-ui-source-%x.jar", digest[:8])
+}
+
 // pushHelperJar copies the bundled helper jar to the phone under a name taken
 // from its digest, so a newer Mobile never runs an older helper.
 func (d *drivers) pushHelperJar(ctx context.Context, serial string) (string, error) {
-	digest := sha256.Sum256(androidSourceJar)
-	remote := fmt.Sprintf("/data/local/tmp/apteva-ui-source-%x.jar", digest[:8])
+	remote := helperPath()
 	f, err := os.CreateTemp("", "apteva-input-helper-*.jar")
 	if err != nil {
 		return "", err

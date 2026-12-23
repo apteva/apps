@@ -2,11 +2,8 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	_ "embed"
 	"encoding/xml"
-	"fmt"
-	"os"
 	"strings"
 )
 
@@ -51,25 +48,10 @@ func checkedAndroidSource(b []byte) (string, error) {
 }
 
 func (d *drivers) fastAndroidSource(ctx context.Context, serial string) (string, error) {
-	f, err := os.CreateTemp("", "apteva-ui-source-*.jar")
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(androidSourceJar); err != nil {
-		f.Close()
-		return "", err
-	}
-	if err = f.Close(); err != nil {
-		return "", err
-	}
-	digest := sha256.Sum256(androidSourceJar)
-	remote := fmt.Sprintf("/data/local/tmp/apteva-ui-source-%x.jar", digest[:8])
-	if _, err = d.adb(ctx, serial, "push", f.Name(), remote); err != nil {
-		return "", err
-	}
 	// The script contains only our fixed executable and a digest-derived path.
-	b, err := d.adb(ctx, serial, "shell", "CLASSPATH="+shellQuote(remote)+" app_process /system/bin AptevaUiSource")
+	b, err := d.withHelper(ctx, serial, func(prefix string) ([]byte, error) {
+		return d.adb(ctx, serial, "shell", prefix+" app_process /system/bin AptevaUiSource")
+	})
 	if err != nil {
 		return "", err
 	}

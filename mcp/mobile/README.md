@@ -12,12 +12,13 @@ through the normal app-to-app bridge when integrations are added separately.
 
 | Backend | Discovery | Screen/input | Structured interaction | Installation |
 |---|---|---|---|---|
-| Android ADB | Automatic, USB or already-paired Wi-Fi | Screenshot, tap, swipe, ASCII text, keys, Chrome URL opening | Native UI source only | APK |
+| Android ADB | Automatic, USB or already-paired Wi-Fi | Screenshot, tap, swipe, text, keys, Chrome URL opening | Native UI source only | APK |
 | Android Appium / UiAutomator2 | ADB discovery or configured inventory | Screenshot, touch actions, focused-field text, keys | Native elements, browser sessions, contexts | APK, Appium on the same runner |
 | iOS native (Xcode on the Mac running Mobile) | Automatic: USB or Wi-Fi paired iPhones/iPads via devicectl, and booted iOS Simulators | Screenshot, tap, swipe, long press, Unicode text, home/enter, Safari and deep links | Native UI source, tap by accessibility id or label | Device-signed IPA; `.app` bundles on Simulators |
 | iOS Appium / XCUITest | Configured inventory | Screenshot, touch actions, focused-field text, home, Safari URL opening | Native elements, Safari sessions, contexts | Device-signed IPA, Appium on the same Mac |
 
-ADB text is limited to printable ASCII excluding `%`; use Appium for Unicode.
+ADB types printable ASCII. Accents, `%` and other scripts are added to the end of
+the focused regular text field and checked; password fields refuse them.
 Structured mode starts Chrome/Safari. Screen mode starts a native automation
 session and can launch apps or open browser URLs. Use `mobile_action(context)`
 to list/switch Appium contexts for hybrid/native flows. Available operations
@@ -189,7 +190,9 @@ restart marks unfinished captures as failed.
 Stopping returns the finished recording with duration, resolution, frame rate,
 codecs, size and markers (read with ffprobe; without it the file is kept but
 unverified). `file_url` streams it with range support for playback and
-`&download=1` downloads it. Files stay on the runner for 7 days; when Storage
+`&download=1` downloads it. Files stay on the runner for
+7 days once Storage has them and 30 days otherwise (7 when less than 1 GB is
+free). Test-step screenshots stay 30 days. When Storage
 is installed and bound, Mobile also copies each finished recording to
 `/.mobile/recordings/` and each export to `/.mobile/exports/` (1 MiB parts,
 SHA-256 verified, retried with backoff, `mobile_record(action=upload)` to retry
@@ -506,7 +509,8 @@ refers to the phone itself.
   pairings, VPN state, users, app permissions and lock state.
   `clean(confirm=true)` undoes what it can and returns `not_undone` for the
   rest (a PIN, pairings, extra users); `clean` is true only when nothing is
-  left. List system apps whose data clean may clear in `clean_system_apps`.
+  left. List system apps whose data clean may clear in `clean_system_apps`. On a
+  shared phone, what other projects' baselines recorded is kept.
 - `mobile_stream owner=<subject_type>:<subject_id>` (or `operator:<id>`) binds
   a live-video link to one viewer; others are refused with close code 4003.
 

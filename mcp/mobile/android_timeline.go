@@ -37,7 +37,7 @@ func normaliseAndroidTake(ctx context.Context, path string, elapsed time.Duratio
 		args = append(args, "-an")
 	}
 	args = append(args, "-t", duration, "-movflags", "+faststart", out)
-	if err := runLong(ctx, 4*time.Minute, bin, args...); err != nil {
+	if err := runLong(ctx, processingLimit(elapsed), bin, args...); err != nil {
 		return fmt.Errorf("cannot finish Android timeline: %w", err)
 	}
 	if err := os.Chmod(out, 0600); err != nil {

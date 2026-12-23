@@ -47,6 +47,10 @@ func newRemote(raw, token string) (*remote, error) {
 	return &remote{base: strings.TrimRight(raw, "/"), token: token, client: &http.Client{Timeout: 150 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 func (r *remote) request(ctx context.Context, method, path string, body any) ([]byte, error) {
+	return r.requestWithin(ctx, r.client.Timeout, method, path, body)
+}
+
+func (r *remote) requestWithin(ctx context.Context, limit time.Duration, method, path string, body any) ([]byte, error) {
 	var data io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -61,7 +65,9 @@ func (r *remote) request(ctx context.Context, method, path string, body any) ([]
 	}
 	req.Header.Set("Authorization", "Bearer "+r.token)
 	req.Header.Set("Content-Type", "application/json")
-	res, err := r.client.Do(req)
+	client := *r.client
+	client.Timeout = limit
+	res, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -97,7 +103,11 @@ func (r *remote) Execute(ctx context.Context, pid, tool string, args map[string]
 	if access != nil {
 		body["allowed_devices"] = access.list()
 	}
-	b, err := r.request(ctx, "POST", "/v1/call", body)
+	limit := r.client.Timeout
+	if isFileInstall(tool, args) {
+		limit = installLimit + time.Minute
+	}
+	b, err := r.requestWithin(ctx, limit, "POST", "/v1/call", body)
 	if err != nil {
 		if access != nil && errorCode(err) == "invalid_argument" && strings.Contains(err.Error(), "invalid runner request") {
 			return nil, problem("invalid_configuration", "the Mobile runner is too old for a shared Mobile install; upgrade the runner to Mobile 0.13.0 or later")
@@ -187,6 +197,9 @@ func runnerHandler(e *engine, token string) http.Handler {
 		if req.AllowedDevices != nil {
 			ctx = withDeviceAccess(ctx, accessFromList(*req.AllowedDevices))
 		}
+		if isFileInstall(req.Tool, req.Args) {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(installLimit + 30*time.Second))
+		}
 		v, err := e.Execute(ctx, req.ProjectID, req.Tool, req.Args)
 		if err != nil {
 			writeFailure(w, err)
@@ -240,7 +253,7 @@ func runnerHandler(e *engine, token string) http.Handler {
 		}
 		w.Header().Set("Content-Type", rec.ContentType)
 		w.Header().Set("X-Recording-Name", rec.FileName)
-		http.ServeContent(w, r, rec.FileName, info.ModTime(), f)
+		http.ServeContent(&steadyWriter{ResponseWriter: w, idle: downloadIdle}, r, rec.FileName, info.ModTime(), f)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Mobile-Protocol", protocol)
@@ -257,6 +270,26 @@ func runnerHandler(e *engine, token string) http.Handler {
 		mux.ServeHTTP(w, r)
 	})
 }
+
+// downloadIdle ends a recording download only when its reader stops reading,
+// however long the whole file takes.
+var downloadIdle = 60 * time.Second
+
+// steadyWriter moves the server's write deadline forward with every chunk.
+type steadyWriter struct {
+	http.ResponseWriter
+	idle time.Duration
+}
+
+func (w *steadyWriter) Write(b []byte) (int, error) {
+	_ = http.NewResponseController(w.ResponseWriter).SetWriteDeadline(time.Now().Add(w.idle))
+	return w.ResponseWriter.Write(b)
+}
+
+func runnerServer(listen string, h http.Handler) *http.Server {
+	return &http.Server{Addr: listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 165 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+}
+
 func runRunner(args []string) error {
 	flags := flag.NewFlagSet("mobile --runner", flag.ContinueOnError)
 	listen := flags.String("listen", "127.0.0.1:9086", "loopback listen address; expose through an HTTPS reverse proxy or SSH tunnel")
@@ -321,7 +354,7 @@ func runRunner(args []string) error {
 	defer e.Shutdown()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	server := &http.Server{Addr: *listen, Handler: runnerHandler(e, token), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 165 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	server := runnerServer(*listen, runnerHandler(e, token))
 	go func() {
 		<-ctx.Done()
 		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)

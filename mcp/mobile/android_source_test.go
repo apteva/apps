@@ -93,7 +93,9 @@ func TestADBMultilineTypingActions(t *testing.T) {
 	d := newDrivers(runnerConfig{})
 	var commands []string
 	d.command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		commands = append(commands, args[len(args)-1])
+		if c := args[len(args)-1]; strings.HasPrefix(c, "'input'") {
+			commands = append(commands, c)
+		}
 		return nil, nil
 	}
 	s := Session{ID: "test", Device: Device{Driver: "adb", UDID: "phone", Platform: "android"}}
@@ -106,6 +108,7 @@ func TestADBMultilineTypingActions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// "50%" and "café" need a readable, focused field, which is missing here.
 	for _, invalid := range []string{"", "a\nb", "50%", "café"} {
 		if _, err := d.Action(context.Background(), s, "text", map[string]any{"text": invalid}); err == nil {
 			t.Fatalf("accepted %q", invalid)

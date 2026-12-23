@@ -129,7 +129,7 @@ final class Recorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                     AVVideoExpectedSourceFrameRateKey: 60,
                 ],
             ])
-            input.expectsMediaDataInRealTime = realtime
+            input.expectsMediaDataInRealTime = true
             guard w.canAdd(input) else { fail("cannot encode USB video") }
             w.add(input)
             videoInput = input
@@ -141,7 +141,7 @@ final class Recorder: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AV
                     AVNumberOfChannelsKey: 2,
                     AVEncoderBitRateKey: 256_000,
                 ])
-                input.expectsMediaDataInRealTime = realtime
+                input.expectsMediaDataInRealTime = true
                 guard w.canAdd(input) else { fail("cannot encode USB audio") }
                 w.add(input); audioInput = input
             }

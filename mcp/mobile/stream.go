@@ -454,7 +454,40 @@ func (st *liveStream) removeViewer(v *viewer, reason string) {
 	st.mu.Unlock()
 	if left == 0 {
 		st.releaseTouch()
+		st.stopWhenUnwatched()
 	}
+}
+
+// unwatchedGrace keeps the phone encoding briefly after the last viewer
+// leaves, so a page reload or a network blip does not restart the encoder.
+var unwatchedGrace = 10 * time.Second
+
+// stopWhenUnwatched stops the phone's encoder if nobody is watching after the
+// grace period. The next viewer starts it again.
+func (st *liveStream) stopWhenUnwatched() {
+	time.AfterFunc(unwatchedGrace, func() {
+		st.mu.Lock()
+		// Take the running encoder under the same lock as the viewer check, so
+		// a viewer joining now either keeps it or starts a new one.
+		if len(st.viewers) > 0 || !st.running {
+			st.mu.Unlock()
+			return
+		}
+		cancel := st.detachDevice()
+		st.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	})
+}
+
+// detachDevice marks the phone side stopped and returns what ends it. st.mu
+// must be held.
+func (st *liveStream) detachDevice() context.CancelFunc {
+	cancel := st.cancel
+	st.cancel, st.ctrl, st.running = nil, nil, false
+	st.gen++
+	return cancel
 }
 
 func (st *liveStream) dropViewers(match func(*viewer) bool, reason string) {
@@ -489,10 +522,14 @@ func (st *liveStream) broadcast(msg []byte, config, key bool) {
 	}
 }
 
-// ensureRunning starts scrcpy-server on the phone if it is not running.
+// ensureRunning starts scrcpy-server on the phone if it is not running, and
+// keeps trying while someone watches unless the runner needs setup.
 func (st *liveStream) ensureRunning() {
 	if err := st.tryStart(); err != nil {
 		st.notify(map[string]any{"type": "error", "code": errorCode(err), "error": err.Error()})
+		if errorCode(err) != "setup_required" {
+			st.recover()
+		}
 	}
 }
 
@@ -512,7 +549,12 @@ func (st *liveStream) tryStart() error {
 	err := st.start(gen, opts)
 	st.mu.Lock()
 	st.starting = false
+	unwatched := len(st.viewers) == 0
 	st.mu.Unlock()
+	if unwatched {
+		// Everyone left while the phone was starting.
+		st.stopWhenUnwatched()
+	}
 	return err
 }
 
@@ -834,9 +876,7 @@ func (st *liveStream) sendControl(msg []byte) error {
 func (st *liveStream) stopDevice() {
 	st.releaseTouch()
 	st.mu.Lock()
-	cancel := st.cancel
-	st.cancel, st.ctrl, st.running = nil, nil, false
-	st.gen++
+	cancel := st.detachDevice()
 	st.mu.Unlock()
 	if cancel != nil {
 		cancel()

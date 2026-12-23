@@ -104,6 +104,7 @@ func newEngine(db *sql.DB, dataDir string, d *drivers) (*engine, error) {
 				if time.Since(e.lastPrune) > time.Hour {
 					e.lastPrune = time.Now()
 					e.pruneRecordings()
+					e.pruneEvidence()
 				}
 			}
 		}
@@ -433,6 +434,11 @@ func (e *engine) sessionForDevice(device string) (Session, error) {
 	return scanSession(e.db.QueryRow(sessionSelect+` WHERE s.device_id=? AND s.status IN `+leaseStatuses, device))
 }
 func (e *engine) withSession(ctx context.Context, pid, sid string, fn func(context.Context, Session) (any, error)) (any, error) {
+	return e.withSessionFor(ctx, 60*time.Second, pid, sid, fn)
+}
+
+// withSessionFor runs fn with the session's phone reserved, for at most limit.
+func (e *engine) withSessionFor(ctx context.Context, limit time.Duration, pid, sid string, fn func(context.Context, Session) (any, error)) (any, error) {
 	s, err := e.session(pid, sid)
 	if err != nil {
 		return nil, err
@@ -464,7 +470,7 @@ func (e *engine) withSession(ctx context.Context, pid, sid string, fn func(conte
 		_ = e.finishLocked(ctx, s, g, "expired")
 		return nil, problem("session_expired", "session expired; open a new session")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	defer e.ops.track(s.ID, cancel)()
 	value, err := fn(ctx, s)
@@ -554,7 +560,7 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 		}
 		// A phone that dropped off USB is gone from adb's list; its paused
 		// session still owns it, so keep showing it as offline.
-		if paused, err := e.querySessions(sessionSelect+` WHERE s.status='paused'`); err == nil {
+		if paused, err := e.querySessions(sessionSelect + ` WHERE s.status='paused'`); err == nil {
 			listed := map[string]bool{}
 			for _, d := range out {
 				listed[d.ID] = true
@@ -677,11 +683,11 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 				if !secretDeviceAllowed(args, s.Device) {
 					return nil, problem("forbidden", "secret is not bound to this device")
 				}
-				var count int
-				if err := e.db.QueryRow(`SELECT COUNT(*) FROM mobile_recordings WHERE device_id=? AND status IN ('starting','recording','stopping','processing')`, s.Device.ID).Scan(&count); err != nil {
+				recording, err := e.phoneRecording(s.Device.ID)
+				if err != nil {
 					return nil, problem("invalid_state", "cannot confirm recording state")
 				}
-				if count > 0 {
+				if recording {
 					return nil, problem("invalid_state", "stop recording before secure input")
 				}
 			}
@@ -691,7 +697,11 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 			return e.backend.Action(ctx, s, str(args, "action"), args)
 		})
 	case "mobile_app":
-		return e.withSession(ctx, pid, str(args, "session_id"), func(ctx context.Context, s Session) (any, error) {
+		limit := 60 * time.Second
+		if isFileInstall(tool, args) {
+			limit = installLimit
+		}
+		return e.withSessionFor(ctx, limit, pid, str(args, "session_id"), func(ctx context.Context, s Session) (any, error) {
 			return e.backend.App(ctx, s, str(args, "action"), args)
 		})
 	case "mobile_device":
@@ -885,25 +895,8 @@ func (e *engine) saveRun(r TestRun) error {
 func (e *engine) executeTest(ctx context.Context, r TestRun, steps []Step, mode string, record map[string]any) {
 	finish := func(err error) {
 		if r.SessionID != "" {
-			// Finalise the video before the lease ends so it covers every step.
-			if rid := e.runRecording(r.ID); rid != "" {
-				capture, captureErr := e.recordingStop(r.ProjectID, rid, 3*time.Minute)
-				if captureErr == nil && (capture.Status != "ready" || capture.Error != "") {
-					reason := capture.Error
-					if reason == "" {
-						reason = "recording status is " + capture.Status
-					}
-					captureErr = errors.New(reason)
-				}
-				if captureErr != nil {
-					if err == nil {
-						err = problem("infrastructure_error", "test recording failed: "+captureErr.Error())
-					} else {
-						// Retain the original assertion/cancellation classification.
-						err = fmt.Errorf("%w; test recording failed: %v", err, captureErr)
-					}
-				}
-			}
+			// Ending the lease first stops the capture, so the video covers every
+			// step; encoding it then does not keep the phone from others.
 			// A passing report also requires successful session teardown. Cleanup
 			// bypasses request admission so shutdown/cancellation can release a lease.
 			if s, getErr := e.session(r.ProjectID, r.SessionID); getErr == nil {
@@ -924,6 +917,24 @@ func (e *engine) executeTest(ctx context.Context, r TestRun, steps []Step, mode 
 				}
 			} else if err == nil {
 				err = getErr
+			}
+			if rid := e.runRecording(r.ID); rid != "" {
+				capture, captureErr := e.recordingStop(r.ProjectID, rid, processingLimit(maxRecordSeconds*time.Second))
+				if captureErr == nil && (capture.Status != "ready" || capture.Error != "") {
+					reason := capture.Error
+					if reason == "" {
+						reason = "recording status is " + capture.Status
+					}
+					captureErr = errors.New(reason)
+				}
+				if captureErr != nil {
+					if err == nil {
+						err = problem("infrastructure_error", "test recording failed: "+captureErr.Error())
+					} else {
+						// Retain the original assertion/cancellation classification.
+						err = fmt.Errorf("%w; test recording failed: %v", err, captureErr)
+					}
+				}
 			}
 		}
 		if err == nil {
@@ -1052,7 +1063,7 @@ func (e *engine) testStep(ctx context.Context, pid, sid string, step Step) error
 			if err := decodeMap(v, &obs); err != nil {
 				return err
 			}
-			if strings.Contains(obs.Source, str(args, "text")) {
+			if sourceHas(obs.Source, str(args, "text"), "") {
 				return nil
 			}
 			if time.Now().After(deadline) {
@@ -1133,6 +1144,46 @@ func (e *engine) saveEvidence(r TestRun, obs Observation) (string, error) {
 		return "", err
 	}
 	return aid, nil
+}
+
+// evidenceRetention is how long test-step screenshots stay on the runner. The
+// run and its step results stay.
+const evidenceRetention = 30 * 24 * time.Hour
+
+func (e *engine) pruneEvidence() {
+	cutoff := time.Now().Add(-evidenceRetention).Unix()
+	rows, err := e.db.Query(`SELECT id,run_id FROM mobile_artifacts WHERE created_at<? ORDER BY created_at LIMIT 1000`, cutoff)
+	if err != nil {
+		return
+	}
+	expired, runs := map[string]bool{}, map[string]bool{}
+	for rows.Next() {
+		var aid, rid string
+		if rows.Scan(&aid, &rid) == nil {
+			expired[aid], runs[rid] = true, true
+		}
+	}
+	rows.Close()
+	for aid := range expired {
+		if err := os.Remove(filepath.Join(e.dataDir, "evidence", aid+".png")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			delete(expired, aid)
+			continue
+		}
+		_, _ = e.db.Exec(`DELETE FROM mobile_artifacts WHERE id=?`, aid)
+	}
+	// Reports must not point at screenshots that are gone.
+	for rid := range runs {
+		r, err := scanRun(e.db.QueryRow(`SELECT `+runColumns+` FROM mobile_runs WHERE id=?`, rid))
+		if err != nil {
+			continue
+		}
+		for i := range r.Results {
+			if expired[r.Results[i].ArtifactID] {
+				r.Results[i].ArtifactID = ""
+			}
+		}
+		_, _ = e.db.Exec(`UPDATE mobile_runs SET results_json=? WHERE id=?`, jsonText(r.Results), rid)
+	}
 }
 func (e *engine) evidence(pid, aid string) ([]byte, error) {
 	var found string
