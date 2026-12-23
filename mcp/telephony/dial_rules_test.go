@@ -211,6 +211,18 @@ func TestDialShareLeavesRoomForOthers(t *testing.T) {
 	}
 }
 
+func TestConfiguredCallLimitStaysAvailableToOneAgent(t *testing.T) {
+	for _, tc := range []struct {
+		configured    string
+		person, agent int
+	}{{"", 10, 10}, {"60", 20, 60}, {"0", 0, 0}} {
+		t.Setenv("TELEPHONY_MAX_CALLS_PER_MINUTE", tc.configured)
+		if person, agent := maxCallsPerDialer(), maxCallsPerAgent(); person != tc.person || agent != tc.agent {
+			t.Errorf("limit %q: %d a person, %d an agent", tc.configured, person, agent)
+		}
+	}
+}
+
 func TestUserDialRateWindow(t *testing.T) {
 	var rate userDialRate
 	alice, bob, now := phoneTestIdentity("alice"), phoneTestIdentity("bob"), time.Now()

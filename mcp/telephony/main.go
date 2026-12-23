@@ -1642,7 +1642,7 @@ func (a *App) toolPlaceCall(callerCtx context.Context, ctx *sdk.AppCtx, args map
 	if err := a.checkDialTarget(projectID, to); err != nil {
 		return mcpError(err.Error()), nil
 	}
-	if limit := maxCallsPerDialer(); limit > 0 {
+	if limit := maxCallsPerAgent(); limit > 0 {
 		count, err := a.db().countOutboundSince(agentID, projectID, time.Now().UTC().Add(-time.Minute))
 		if err != nil {
 			return mcpError("check call rate limit: " + err.Error()), nil

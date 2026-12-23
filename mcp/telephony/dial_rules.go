@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -57,6 +58,15 @@ func dialerRateError(share int) error {
 // minute: a third of the project's limit, so that nobody can use all of it.
 // Zero is no limit.
 func maxCallsPerDialer() int { return (maxCallsPerMinute() + 2) / 3 }
+
+// maxCallsPerAgent keeps a limit the operator set fully available to one agent:
+// it is how a calling campaign gets its rate.
+func maxCallsPerAgent() int {
+	if strings.TrimSpace(os.Getenv("TELEPHONY_MAX_CALLS_PER_MINUTE")) != "" {
+		return maxCallsPerMinute()
+	}
+	return maxCallsPerDialer()
+}
 
 // userDialRate counts the calls each application user placed in the last
 // minute.

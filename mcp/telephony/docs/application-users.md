@@ -197,8 +197,8 @@ to application-user sessions.
   refuse the number.
 - A project can place 30 calls a minute, and one user or AI agent a third of
   that, 10. Over either limit the answer is 429 with a sentence.
-  `TELEPHONY_MAX_CALLS_PER_MINUTE` changes the project's limit, and the share
-  with it; 0 removes both.
+  `TELEPHONY_MAX_CALLS_PER_MINUTE` changes the project's limit and a user's
+  share with it. An AI agent may then use the whole of it. 0 removes both.
 - `recording: false` is ignored, and the project's default applies, unless the
   user also holds `call.recording.control`. A request for answering machine
   detection beyond what the project turned on is ignored the same way.
