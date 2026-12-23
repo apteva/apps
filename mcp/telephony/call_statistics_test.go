@@ -270,3 +270,81 @@ func TestCallStatisticsOwnershipCoveragePendingAndEmpty(t *testing.T) {
 		t.Fatalf("empty %+v", r)
 	}
 }
+
+func TestCallStatisticsSameBeforeDuringAndAfterBackfill(t *testing.T) {
+	_, ctx := withTelephonyTestContext(t, &answerPlatform{})
+	a := &App{installID: 42}
+	now := time.Date(2026, 10, 26, 1, 0, 0, 0, time.UTC)
+	read := func() string {
+		t.Helper()
+		result, err := a.db().callStatistics(context.Background(), "project-a", statisticsTestFilter(t, "&threshold_ms=20"), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	metricRows := func() (n int) {
+		t.Helper()
+		if err := a.db().db.QueryRow(`SELECT COUNT(*) FROM telephony_audio_metrics`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	count := audioMetricsBatch*2 + 30
+	for i := range count {
+		metrics := map[string]float64{"sip_jitter_discarded_ms": float64(i % 7 * 10), "sip_pacer_sent_ms": 900.5, "sip_pacer_dropped_ms": float64(i % 3)}
+		if i%5 == 0 {
+			metrics = map[string]float64{"playback_dropped_ms": 40}
+		}
+		// Several reports share an observation time.
+		statisticsFixture(t, a, fmt.Sprintf("call-%04d", i), "completed", time.Date(2026, 10, 25, 0, 0, i/4, 0, time.UTC).Format(time.RFC3339), metrics, i%4 != 0)
+	}
+	kept := read()
+	if metricRows() != count {
+		t.Fatal("reports saved without their metrics", metricRows())
+	}
+	callReadExec(t, a, `UPDATE telephony_audio_reports SET summary_json=json_set(summary_json,'$.metrics.sip_jitter_discarded_ms',5000) WHERE call_id='call-0001'`)
+	changed := read()
+	if changed == kept {
+		t.Fatal("updated report kept its old metrics")
+	}
+
+	// The same reports as an upgraded database has them.
+	for _, statement := range []string{`DROP TRIGGER audio_metrics_insert`, `DROP TRIGGER audio_metrics_update`, `DROP TRIGGER audio_metrics_delete`, `DROP TABLE telephony_audio_metrics`, `DROP TABLE telephony_audio_metrics_backfill`} {
+		callReadExec(t, a, statement)
+	}
+	applyMigrationFile(t, a.db().db, "migrations/086_audio_metrics.sql")
+	if metricRows() != 0 || read() != changed {
+		t.Fatal("statistics differ right after the upgrade")
+	}
+	// A report saved meanwhile has its metrics already.
+	callReadExec(t, a, `UPDATE telephony_audio_reports SET summary_json=json_set(summary_json,'$.metrics.sip_jitter_discarded_ms',6000) WHERE call_id='call-0000'`)
+	changed = read()
+	for batch := 1; ; batch++ {
+		more, err := backfillAudioMetrics(context.Background(), ctx.AppDB(), "project-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := read(); got != changed {
+			t.Fatalf("statistics differ after batch %d", batch)
+		}
+		if !more {
+			break
+		}
+		if want := batch * audioMetricsBatch; metricRows() < want || metricRows() > want+1 {
+			t.Fatalf("batch %d filled %d reports", batch, metricRows())
+		}
+	}
+	var differ, left int
+	if err := a.db().db.QueryRow(`SELECT (SELECT COUNT(*) FROM telephony_audio_reports a JOIN telephony_audio_metrics m ON m.call_id=a.call_id WHERE m.metrics_json<>`+statisticsMetrics+` OR m.coverage<>`+statisticsCoverage+`),(SELECT COUNT(*) FROM telephony_audio_metrics_backfill)`).Scan(&differ, &left); err != nil || differ != 0 || left != 0 || metricRows() != count {
+		t.Fatal(differ, left, metricRows(), err)
+	}
+	callReadExec(t, a, `DELETE FROM calls WHERE id='call-0002'`)
+	if metricRows() != count-1 {
+		t.Fatal("deleted call left its metrics")
+	}
+}
