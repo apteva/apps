@@ -396,7 +396,7 @@ func (t *sqliteTx) get(c Collection, pk string) (Record, error) {
 		return r, nil
 	}
 	var b []byte
-	e := t.tx.QueryRowContext(t.ctx, "SELECT __doc FROM "+table(c)+" WHERE __pk=?", pk).Scan(&b)
+	e := t.tx.QueryRowContext(t.ctx, "SELECT __doc FROM "+table(c)+" WHERE __pk=?", v1Key(pk)).Scan(&b)
 	if errors.Is(e, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -406,6 +406,15 @@ func (t *sqliteTx) get(c Collection, pk string) (Record, error) {
 	var r Record
 	e = decode(b, &r)
 	return r, e
+}
+
+// v1Key is a key as v1 tables hold it: only releases before 0.5.0 wrote them,
+// and those marshaled every key.
+func v1Key(pk string) string {
+	if other, ok := alternateKey(pk); ok && !strings.Contains(pk, `\`) {
+		return other
+	}
+	return pk
 }
 func (t *sqliteTx) pkArgs(c Collection, pk string) ([]any, error) {
 	var raw []any

@@ -275,8 +275,20 @@ func indexTuple(c Collection, i Index, r Record) ([]byte, bool, error) {
 	}
 	return out, hasNull, nil
 }
-func (t *pebbleTx) get(c Collection, pk string) (Record, error) {
+
+// stored finds a record and the key text it is stored under.
+func (t *pebbleTx) stored(c Collection, pk string) (string, []byte, error) {
 	b, e := t.read([]byte("r/" + c.Name + "/" + pk))
+	if e == nil && b == nil {
+		if other, ok := alternateKey(pk); ok {
+			b, e = t.read([]byte("r/" + c.Name + "/" + other))
+			return other, b, e
+		}
+	}
+	return pk, b, e
+}
+func (t *pebbleTx) get(c Collection, pk string) (Record, error) {
+	_, b, e := t.stored(c, pk)
 	if e != nil || b == nil {
 		return nil, e
 	}
@@ -314,16 +326,29 @@ func (t *pebbleTx) entry(c Collection, i Index, pk string, r Record, remove bool
 			return e
 		}
 		if owner != nil && string(owner) != pk {
-			return fail("unique_conflict", "index %s already contains this value", i.Name)
+			if other, ok := alternateKey(pk); !ok || string(owner) != other {
+				return fail("unique_conflict", "index %s already contains this value", i.Name)
+			}
 		}
 		return t.batch.Set(u, []byte(pk), nil)
 	}
 	return nil
 }
 func (t *pebbleTx) put(c Collection, pk string, r Record) error {
-	old, e := t.get(c, pk)
+	from, b, e := t.stored(c, pk)
 	if e != nil {
 		return e
+	}
+	var old Record
+	if b != nil {
+		if e := decode(b, &old); e != nil {
+			return e
+		}
+		if from != pk {
+			if e := t.batch.Delete([]byte("r/"+c.Name+"/"+from), nil); e != nil {
+				return e
+			}
+		}
 	}
 	for _, i := range indexes(c) {
 		if old != nil {
@@ -353,8 +378,12 @@ func (t *pebbleTx) insert(c Collection, pk string, r Record) error {
 	return t.batch.Set([]byte("r/"+c.Name+"/"+pk), marshal(r), nil)
 }
 func (t *pebbleTx) remove(c Collection, pk string) error {
-	old, e := t.get(c, pk)
-	if e != nil || old == nil {
+	from, b, e := t.stored(c, pk)
+	if e != nil || b == nil {
+		return e
+	}
+	var old Record
+	if e := decode(b, &old); e != nil {
 		return e
 	}
 	for _, i := range indexes(c) {
@@ -362,7 +391,7 @@ func (t *pebbleTx) remove(c Collection, pk string) error {
 			return e
 		}
 	}
-	return t.batch.Delete([]byte("r/"+c.Name+"/"+pk), nil)
+	return t.batch.Delete([]byte("r/"+c.Name+"/"+from), nil)
 }
 func (t *pebbleTx) createIndex(c Collection, i Index) error {
 	it, e := t.iter([]byte("r/" + c.Name + "/"))
@@ -809,6 +838,15 @@ func (t *pebbleTx) scanFields(c Collection, q Query, unordered bool, fields []st
 					return e
 				}
 				if !records.Valid() || !bytes.Equal(records.Key(), key) {
+					if other, ok := alternateKey(string(raw)); ok {
+						key = append(key[:len(recordPrefix)], other...)
+						records.SeekGE(key)
+						if e := records.Error(); e != nil {
+							return e
+						}
+					}
+				}
+				if !records.Valid() || !bytes.Equal(records.Key(), key) {
 					return fail("storage_error", "index references a missing record")
 				}
 				raw = records.Value()
@@ -929,6 +967,11 @@ func (b *pebbleBackend) pointGet(ctx context.Context, c Collection, key Record, 
 		return nil, e
 	}
 	value, closer, e := b.db.Get([]byte("r/" + c.Name + "/" + pk))
+	if errors.Is(e, pebble.ErrNotFound) {
+		if other, ok := alternateKey(pk); ok {
+			value, closer, e = b.db.Get([]byte("r/" + c.Name + "/" + other))
+		}
+	}
 	if errors.Is(e, pebble.ErrNotFound) {
 		return nil, nil
 	}

@@ -8,6 +8,7 @@ import (
 	"math"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -404,6 +405,8 @@ func jsonStringSize(s string) int {
 	return n
 }
 
+// primary returns the canonical key text stored by adapters. It must match
+// primaryNormalized for every key, as Pebble compares the text byte for byte.
 func primary(c Collection, r Record) (string, error) {
 	vals := []any{}
 	for _, p := range c.PrimaryKey {
@@ -413,6 +416,12 @@ func primary(c Collection, r Record) (string, error) {
 			return "", e
 		}
 		vals = append(vals, v)
+	}
+	if s, ok := vals[0].(string); len(vals) == 1 && ok && !c.computedGroup() && plainKey(s) {
+		if len(s)+4 > 2048 {
+			return "", Invalid("primary key exceeds 2048 bytes")
+		}
+		return `["` + s + `"]`, nil
 	}
 	b := marshal(vals)
 	if len(b) > 2048 && !c.computedGroup() {
@@ -430,14 +439,7 @@ func primaryNormalized(c Collection, r Record) (string, error) {
 		f, _ := c.field(p)
 		if (f.Type == "text" || f.Type == "integer" || f.Type == "datetime") && r[p] != nil {
 			s := r[p].(string)
-			simple := true
-			for i := 0; i < len(s); i++ {
-				if s[i] < 0x20 || s[i] == '"' || s[i] == '\\' {
-					simple = false
-					break
-				}
-			}
-			if simple {
+			if plainKey(s) {
 				if len(s)+4 > 2048 {
 					return "", Invalid("primary key exceeds 2048 bytes")
 				}
@@ -446,6 +448,38 @@ func primaryNormalized(c Collection, r Record) (string, error) {
 		}
 	}
 	return primary(c, r)
+}
+
+// plainKey reports whether a single string key is stored verbatim between
+// quotes. json.Marshal would also escape &, <, > and U+2028/2029 in it.
+func plainKey(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == '"' || s[i] == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+// alternateKey returns the other text a single string key may have on disk:
+// before 0.5.0 every key went through json.Marshal, and until 0.24.0 index
+// builds still wrote that form as the record reference.
+func alternateKey(pk string) (string, bool) {
+	if !strings.ContainsAny(pk, "&<>\u2028\u2029\\") {
+		return "", false
+	}
+	var values []string
+	if json.Unmarshal([]byte(pk), &values) != nil || len(values) != 1 || !plainKey(values[0]) {
+		return "", false
+	}
+	raw, escaped := `["`+values[0]+`"]`, string(marshal(values))
+	if raw == escaped {
+		return "", false
+	}
+	if pk == raw {
+		return escaped, true
+	}
+	return raw, true
 }
 func keyOf(c Collection, r Record) Record {
 	k := Record{}
