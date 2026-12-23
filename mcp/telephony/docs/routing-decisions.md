@@ -243,9 +243,12 @@ without the endpoint fall back to polling. See the [client options](../frontend/
 Online application sessions use `/user/calls/events?auth_provider=...`. Project and
 installation scoping follow the existing call APIs. Streams are bounded and
 coalesced, with five-second heartbeats and a twenty-second lease. Online sessions
-and Telephony permissions are checked on each wake/heartbeat; delegated issuer
-sessions are revalidated by the gateway on lease reconnect. No credentials enter
-stream URLs. `?view=live`, on the call list and on the stream, limits both to calls
+and Telephony permissions are checked before anything is sent and at least on each
+heartbeat, so access that ended closes the stream within five seconds; a change to
+somebody else's calls sends nothing and asks nothing. When the identity provider
+cannot answer (unreachable, 429 or a 5xx), the stream stays open and silent and asks
+again every second, until its lease ends. Delegated issuer sessions are revalidated
+by the gateway on lease reconnect. No credentials enter stream URLs. `?view=live`, on the call list and on the stream, limits both to calls
 in progress and those that ended in the last ten minutes; without it they cover
 the latest 100 calls. Access revocation closes the stream and prompts an authorized list
 refresh; recreate the watcher after logging in again to restore push.

@@ -13,6 +13,10 @@ import (
 
 const callStreamLease = 20 * time.Second
 const callStreamHeartbeat = 5 * time.Second
+
+// callStreamRecheck is how soon a stream asks again after an access check that
+// could not be completed.
+const callStreamRecheck = time.Second
 const callStreamLimit = 512
 const callProjectStreamLimit = 128
 
@@ -103,6 +107,34 @@ func (a *App) callReadFingerprint(checked *http.Request, model callReadModel) ([
 	}{callReadScope(checked, model.project, 0, false), entries})
 	return sha256.Sum256(raw), err
 }
+
+// errCallStreamAccessUnknown means access could not be checked right now, which
+// says nothing about whether the user still has it.
+var errCallStreamAccessUnknown = errors.New("call access could not be checked")
+
+// recheckCallStream verifies the stream's user again and returns the request
+// with their current access.
+func (a *App) recheckCallStream(r *http.Request, project string) (*http.Request, error) {
+	if original, ok := r.Context().Value(phoneStreamRequestKey{}).(*http.Request); ok {
+		checked, status, err := a.authenticateApplicationSession(original)
+		if err != nil && status == http.StatusServiceUnavailable {
+			return nil, errCallStreamAccessUnknown
+		}
+		return checked, err
+	}
+	p := phoneUserFrom(r)
+	if p == nil {
+		return r, nil
+	}
+	fresh, err := a.phonePrincipal(project, p.Identity)
+	if err != nil {
+		if errors.Is(err, errPhoneAccessDenied) {
+			return nil, err
+		}
+		return nil, errCallStreamAccessUnknown
+	}
+	return withPhonePrincipal(r, fresh.forAction("call.read")), nil
+}
 func (a *App) handleCallNotifications(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" {
 		http.Error(w, "method not allowed", 405)
@@ -152,6 +184,10 @@ func (a *App) handleCallNotifications(w http.ResponseWriter, r *http.Request) {
 	defer heartbeat.Stop()
 	lease := time.NewTimer(callStreamLease)
 	defer lease.Stop()
+	recheck := time.NewTimer(time.Hour)
+	recheck.Stop()
+	defer recheck.Stop()
+	verified, verifiedPolicy := r, (*phonePolicy)(nil)
 	for {
 		heartbeatDue := false
 		select {
@@ -179,24 +215,31 @@ func (a *App) handleCallNotifications(w http.ResponseWriter, r *http.Request) {
 			}
 		case <-heartbeat.C:
 			heartbeatDue = true
+		case <-recheck.C:
+			heartbeatDue = true
 		}
-		checked := r
-		if original, ok := r.Context().Value(phoneStreamRequestKey{}).(*http.Request); ok {
-			var status int
-			checked, status, err = a.authenticateApplicationSession(original)
-			_ = status
-			if err != nil {
-				_ = send(`{"type":"access.revoked"}`)
-				return
+		// Most changes concern other people's calls. Compare what the last
+		// verified access shows first, and ask the identity provider only when
+		// there is something to send, access was edited, or a heartbeat is due.
+		// Nothing leaves this stream before that check has passed.
+		policy, policyErr := a.cachedPhonePolicy(project)
+		if !heartbeatDue && policyErr == nil && policy == verifiedPolicy {
+			if seen, e := a.callNotificationSnapshot(verified, project); e == nil && seen == current {
+				continue
 			}
-		} else if p := phoneUserFrom(r); p != nil {
-			fresh, e := a.phonePrincipal(project, p.Identity)
-			if e != nil {
-				_ = send(`{"type":"access.revoked"}`)
-				return
-			}
-			checked = withPhonePrincipal(r, fresh.forAction("call.read"))
 		}
+		checked, err := a.recheckCallStream(r, project)
+		if err != nil {
+			if errors.Is(err, errCallStreamAccessUnknown) {
+				// Access could not be checked. Say nothing and ask again
+				// shortly; the stream's own lease still ends it.
+				recheck.Reset(callStreamRecheck)
+				continue
+			}
+			_ = send(`{"type":"access.revoked"}`)
+			return
+		}
+		verified, verifiedPolicy = checked, policy
 		snapshot, e := a.callNotificationSnapshot(checked, project)
 		if e != nil {
 			return

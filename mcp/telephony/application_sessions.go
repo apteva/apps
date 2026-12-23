@@ -194,6 +194,10 @@ func (a *App) authenticateApplicationSession(r *http.Request) (*http.Request, in
 		return nil, 503, errors.New("identity provider unavailable")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
+		// The provider did not answer the question; the session may be fine.
+		return nil, 503, errors.New("identity provider unavailable")
+	}
 	if resp.StatusCode != 200 {
 		return nil, 401, errors.New("user session invalid or revoked")
 	}
