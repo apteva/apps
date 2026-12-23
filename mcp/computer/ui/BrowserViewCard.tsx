@@ -137,7 +137,9 @@ function BrowserViewContent(props: BrowserViewProps) {
         ? "Snapshot"
         : status === "active"
           ? "Latest frame"
-          : "Final frame";
+          : status === "loading" || status === "unavailable"
+            ? "-"
+            : "Final frame";
   const som = props.som ?? [];
 
   const viewportWidth = presentation?.session.width || dims.w;
