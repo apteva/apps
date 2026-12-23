@@ -61,10 +61,34 @@ type database struct {
 	backups   int    // protected by Manager.mu; drop waits while a backup copies the database
 	lastUse   uint64 // protected by Manager.mu
 
-	// writeMu runs AptevaDB record writes one at a time. They hold mu only
-	// for reading, so reads and the writer proceed together.
+	// writeMu runs record writes one at a time. They hold mu only for reading,
+	// so reads and the writer proceed together. Take it before mu.
 	writeMu sync.Mutex
 }
+
+// exclusiveWriter is a backend whose next record write may have to exclude
+// reads as well. prepareExclusive runs with mu held exclusively.
+type exclusiveWriter interface {
+	needsExclusive() bool
+	prepareExclusive()
+}
+
+// lockWrite admits one record write. Reads run on their own committed view, so
+// it only has to exclude other writers and schema changes, which take mu
+// exclusively. Writers still stage against the latest commit.
+func (d *database) lockWrite() (unlock func()) {
+	d.writeMu.Lock()
+	if b, ok := d.backend.(exclusiveWriter); ok && b.needsExclusive() {
+		d.mu.Lock()
+		if !d.closed {
+			b.prepareExclusive()
+		}
+		return func() { d.mu.Unlock(); d.writeMu.Unlock() }
+	}
+	d.mu.RLock()
+	return func() { d.mu.RUnlock(); d.writeMu.Unlock() }
+}
+
 type Manager struct {
 	watchMu               sync.Mutex
 	watchCount            int
@@ -467,14 +491,8 @@ func (m *Manager) executeDatabase(ctx context.Context, d *database, scope, op, k
 			})
 		}
 	}
-	if write && isRecordWrite(op) && d.info.Adapter == "aptevadb" {
-		// AptevaDB reads run on their own committed view, so a record write
-		// only has to exclude other writers and schema changes (which take mu
-		// exclusively). Writers still stage against the latest commit.
-		d.writeMu.Lock()
-		defer d.writeMu.Unlock()
-		d.mu.RLock()
-		defer d.mu.RUnlock()
+	if write && isRecordWrite(op) {
+		defer d.lockWrite()()
 	} else if write {
 		d.mu.Lock()
 		defer d.mu.Unlock()

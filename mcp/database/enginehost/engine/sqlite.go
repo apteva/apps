@@ -24,6 +24,7 @@ type sqliteBackend struct {
 	shapes  map[string]sqliteInsertShape
 	pointMu sync.Mutex
 	points  map[string]sqlitePointPlan
+	exclusiveWrites
 }
 type sqliteInsertShape struct {
 	fields []string
@@ -105,7 +106,10 @@ func openSQLiteWithDurability(path, durability string) (backend, error) {
 	// v1 databases predate the physical-layout marker. Existing tables remain
 	// readable as v1; new collections use v2 and can be migrated explicitly.
 	_, _ = db.Exec(`ALTER TABLE __collections ADD COLUMN storage_version INTEGER NOT NULL DEFAULT 1`)
-	return &sqliteBackend{db: db, readDB: readDB, stmts: map[string]*sql.Stmt{}, shapes: map[string]sqliteInsertShape{}, points: map[string]sqlitePointPlan{}}, nil
+	b := &sqliteBackend{db: db, readDB: readDB, stmts: map[string]*sql.Stmt{}, shapes: map[string]sqliteInsertShape{}, points: map[string]sqlitePointPlan{}}
+	b.wal, b.walLimit = path+"-wal", sqliteWALLimit
+	b.findV1()
+	return b, nil
 }
 func (b *sqliteBackend) close() error {
 	b.invalidateSchema()

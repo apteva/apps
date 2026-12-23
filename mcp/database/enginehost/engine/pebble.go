@@ -9,13 +9,25 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/cockroachdb/pebble/v2"
 )
 
 type pebbleBackend struct {
-	db       *pebble.DB
+	db *pebble.DB
+	mu sync.Mutex // guards the fields below
+	// Pebble makes a commit visible before its sync finishes. Reads use the
+	// view taken after the last finished sync, so they never see a write that a
+	// crash could still take back.
+	view     *pebbleView
 	writeErr error
+}
+
+// pebbleView is a snapshot shared by readers. The backend holds one reference.
+type pebbleView struct {
+	*pebble.Snapshot
+	refs int
 }
 type kvReader interface {
 	Get([]byte) ([]byte, io.Closer, error)
@@ -32,14 +44,65 @@ func openPebble(path string) (backend, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &pebbleBackend{db: db}, nil
+	b := &pebbleBackend{db: db}
+	b.publish()
+	return b, nil
 }
-func (b *pebbleBackend) close() error { return b.db.Close() }
-func (b *pebbleBackend) transaction(ctx context.Context, write bool, fn func(transaction) error) error {
+func (b *pebbleBackend) close() error {
+	b.mu.Lock()
+	view := b.view
+	b.view = nil
+	b.mu.Unlock()
+	return errors.Join(b.release(view), b.db.Close())
+}
+
+// publish shows readers every write committed so far. Writers are serialized,
+// so all of them have been synced.
+func (b *pebbleBackend) publish() {
+	next := &pebbleView{b.db.NewSnapshot(), 1}
+	b.mu.Lock()
+	last := b.view
+	b.view = next
+	b.mu.Unlock()
+	_ = b.release(last)
+}
+func (b *pebbleBackend) acquire() (*pebbleView, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.writeErr != nil {
-		return b.writeErr
+		return nil, b.writeErr
 	}
+	b.view.refs++
+	return b.view, nil
+}
+func (b *pebbleBackend) release(v *pebbleView) error {
+	if v == nil {
+		return nil
+	}
+	b.mu.Lock()
+	v.refs--
+	last := v.refs == 0
+	b.mu.Unlock()
+	if last {
+		return v.Close()
+	}
+	return nil
+}
+func (b *pebbleBackend) health() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.writeErr
+}
+func (b *pebbleBackend) poison(e error) {
+	b.mu.Lock()
+	b.writeErr = e
+	b.mu.Unlock()
+}
+func (b *pebbleBackend) transaction(ctx context.Context, write bool, fn func(transaction) error) error {
 	if write {
+		if e := b.health(); e != nil {
+			return e
+		}
 		batch := b.db.NewIndexedBatch()
 		defer batch.Close()
 		if e := fn(&pebbleTx{ctx, batch, batch}); e != nil {
@@ -50,18 +113,23 @@ func (b *pebbleBackend) transaction(ctx context.Context, write bool, fn func(tra
 		}
 		return b.commit(batch)
 	}
-	snap := b.db.NewSnapshot()
-	defer snap.Close()
-	return fn(&pebbleTx{ctx, snap, nil})
+	view, e := b.acquire()
+	if e != nil {
+		return e
+	}
+	defer b.release(view)
+	return fn(&pebbleTx{ctx, view, nil})
 }
 
 func (b *pebbleBackend) commit(batch *pebble.Batch) error {
 	if err := batch.Commit(pebble.Sync); err != nil {
 		// An unsuccessful sync has an uncertain durability outcome. Do not allow
 		// later requests to rely on potentially unacknowledged data in memory.
-		b.writeErr = fail("storage_error", "durable commit failed: %v; reopen database before retrying", err)
-		return b.writeErr
+		err = fail("storage_error", "durable commit failed: %v; reopen database before retrying", err)
+		b.poison(err)
+		return err
 	}
+	b.publish()
 	return nil
 }
 
@@ -73,9 +141,9 @@ func (b *pebbleBackend) transactions(calls []transactionCall) []error {
 
 func (b *pebbleBackend) combine(calls []transactionCall, commit func(*pebble.Batch) error) []error {
 	errs := make([]error, len(calls))
-	if b.writeErr != nil {
+	if e := b.health(); e != nil {
 		for i := range errs {
-			errs[i] = b.writeErr
+			errs[i] = e
 		}
 		return errs
 	}
@@ -960,16 +1028,18 @@ func (t *pebbleTx) scanRecords(c Collection, q Query, fields []string, consume f
 }
 
 func (b *pebbleBackend) pointGet(ctx context.Context, c Collection, key Record, pk string) (Record, error) {
-	if b.writeErr != nil {
-		return nil, b.writeErr
-	}
 	if e := ctx.Err(); e != nil {
 		return nil, e
 	}
-	value, closer, e := b.db.Get([]byte("r/" + c.Name + "/" + pk))
+	view, e := b.acquire()
+	if e != nil {
+		return nil, e
+	}
+	defer b.release(view)
+	value, closer, e := view.Get([]byte("r/" + c.Name + "/" + pk))
 	if errors.Is(e, pebble.ErrNotFound) {
 		if other, ok := alternateKey(pk); ok {
-			value, closer, e = b.db.Get([]byte("r/" + c.Name + "/" + other))
+			value, closer, e = view.Get([]byte("r/" + c.Name + "/" + other))
 		}
 	}
 	if errors.Is(e, pebble.ErrNotFound) {

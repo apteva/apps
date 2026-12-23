@@ -94,9 +94,7 @@ func TestPointReadCancellationLimitsAndIsolation(t *testing.T) {
 				if e != nil {
 					t.Fatal(e)
 				}
-				d.mu.Lock()
-				d.backend.(*pebbleBackend).writeErr = fail("storage_error", "uncertain durable commit")
-				d.mu.Unlock()
+				d.backend.(*pebbleBackend).poison(fail("storage_error", "uncertain durable commit"))
 				_, e = m.Execute(context.Background(), "p", "get", Request{Database: "bench", Collection: "items", Key: Record{"id": "same"}})
 				expectCode(t, e, "storage_error")
 			}
