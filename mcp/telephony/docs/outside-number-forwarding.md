@@ -266,6 +266,9 @@ remains uncertain, check the named application in Telnyx before retrying.
   number answered. It was `connected` before 0.36.0.
 - **Live calls** show such a call with `answered_by: "outside_number"` and the
   number's name.
+- **The calls overview** (`GET /audio-health?view=overview`) counts it as
+  `answered_outside_number`, in `totals` and in each of `buckets`. It is part
+  of `answer_rate`, and no longer of `answered_ai`.
 - **Usage per outside number**: `telephony_forwarding_usage` /
   `GET /routing/forwarding/usage?from=&to=` (RFC 3339, default the last 24
   hours, at most 93 days) list every outside number with `rings` (outside
