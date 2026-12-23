@@ -42,7 +42,8 @@ func (a *App) toolComputerUseMCP(callCtx context.Context, ctx *sdk.AppCtx, args 
 
 func navigationMayWrite(action string) bool {
 	switch action {
-	case "screenshot", "wait", "wait_for", "wait_for_stable", "scroll", "navigate", "back", "reload", "read_element", "video_frames", "diagnostics":
+	case "screenshot", "wait", "wait_for", "wait_for_stable", "scroll", "navigate", "back", "reload", "read_element", "video_frames", "diagnostics",
+		"native_assert", "native_wait", "native_read", "native_read_list", "native_scroll_to":
 		return false
 	}
 	return true
@@ -62,6 +63,11 @@ func navigationActionGuard(id string, sess *session, args map[string]any) map[st
 	}
 	out := map[string]any{"navigation_failure": true, "success": false, "failed": true, "error_code": code, "error": reason, "session_id": id, "action": action, "action_completed": false, "action_dispatched": false, "retryable": false, "coverage_incomplete": true, "inspection_required": true}
 	if !invalid && sess.inputUncertain && sess.pendingReceipt != nil {
+		if sess.pendingReceipt.phone {
+			out["error"] = "An earlier phone input has an unknown outcome, so no further input was sent. Reading the screen is allowed."
+			out["recovery"] = sess.pendingReceipt.phoneRecovery(id)
+			return out
+		}
 		out["recovery"] = map[string]any{"arguments": sess.pendingReceipt.arguments(id), "next_step": "Verify the original success marker without repeating the input."}
 	}
 	return out

@@ -110,7 +110,15 @@ func (c *Computer) openLease(args map[string]any, out any, wait time.Duration) e
 	}
 	ctx := c.ctx()
 	start := time.Now()
-	device, ticket, rejoins := c.queueDevice(), "", 0
+	var preparing time.Time // when Mobile first said its runner was starting
+	device, ticket, rejoins, listErrors := c.queueDevice(ctx), "", 0, 0
+	if device != "" {
+		// A single matching phone is opened by id, as the one lined up for.
+		args["device_id"] = device
+	}
+	// caller_ref finds this open's lease if its reply is lost.
+	ref := newOpenRef()
+	args["caller_ref"] = ref
 	// Always give up the current place in line, whichever ticket it is by then.
 	defer func() { c.leaveQueue(device, ticket) }()
 	if device != "" {
@@ -126,12 +134,33 @@ func (c *Computer) openLease(args map[string]any, out any, wait time.Duration) e
 	for {
 		if ticket != "" {
 			ahead, err := c.queue.Position(ctx, device, ticket)
+			if err == nil {
+				listErrors = 0
+			}
+			if err != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil && !errors.Is(err, ErrTicketLapsed) && listErrors < maxQueueErrors {
+				// The list could not be read: the ticket still holds its place.
+				listErrors++
+				elapsed := time.Since(start)
+				if elapsed >= wait {
+					failure := busyFailure(err)
+					failure.WaitedSeconds = int(elapsed.Round(time.Second) / time.Second)
+					return failure
+				}
+				if err := sleepContext(ctx, min(queuePoll, wait-elapsed)); err != nil {
+					return err
+				}
+				continue
+			}
 			if err != nil {
-				// The ticket lapsed (or the list failed): rejoin at the back,
-				// or fall back to plain retries if the list is unavailable.
+				// The ticket lapsed: rejoin at the back. If the list stays
+				// unavailable, fall back to plain retries.
+				lapsed := errors.Is(err, ErrTicketLapsed)
 				c.leaveQueue(device, ticket)
 				ticket = ""
-				if rejoins < maxQueueRejoins {
+				if lapsed && rejoins < maxQueueRejoins {
 					rejoins++
 					if t, joinErr := c.queue.Join(ctx, device); joinErr == nil {
 						ticket = t
@@ -153,14 +182,20 @@ func (c *Computer) openLease(args map[string]any, out any, wait time.Duration) e
 				continue
 			}
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		err := c.invoke(ctx, "mobile_session", args, out)
 		if err == nil {
 			return nil
 		}
+		failure := classifyStartup(err)
+		if failure == nil && !answeredByMobile(err) {
+			c.releaseLostOpen(ref)
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		failure := classifyStartup(err)
 		if failure == nil {
 			return err
 		}
@@ -179,7 +214,16 @@ func (c *Computer) openLease(args map[string]any, out any, wait time.Duration) e
 				next = remaining
 			}
 		}
-		if elapsed+next > limit {
+		spent := elapsed
+		if failure.Code != DeviceBusyCode {
+			// The preparation window starts when preparation does; time spent
+			// waiting for a busy phone does not use it up.
+			if preparing.IsZero() {
+				preparing = time.Now()
+			}
+			spent = time.Since(preparing)
+		}
+		if spent+next > limit {
 			if failure.Code == DeviceBusyCode {
 				failure.WaitedSeconds = int(elapsed.Round(time.Second) / time.Second)
 				failure.Message = fmt.Sprintf("The phone stayed in use by another session for %d s; no Computer session has been opened.", failure.WaitedSeconds)

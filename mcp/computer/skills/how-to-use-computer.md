@@ -112,6 +112,17 @@ session may still hold the phone, close that session instead of waiting. The
 Enable UI Automation switch and the separate per-session XCTest passcode prompt
 are distinct. Never request or enter the device passcode for the operator.
 Transport failures and input actions are never automatically replayed.
+
+If a phone input fails with `action_dispatched=false`, nothing reached the
+phone: correct it and try again. If its outcome is unknown, further inputs are
+blocked but reading is not. Take a `screenshot` (or use `native_read` or
+`native_read_list`); its result carries `input_recovery.arguments`. Decide from
+that screen whether the input took effect, then call `computer_use` with those
+arguments plus `outcome="applied"` or `outcome="not_applied"`. Never answer
+from memory: if the screen does not show it, look further first. After
+`applied`, the same input is refused until you have looked at the screen again.
+A "screen dimensions changed" or "screen size or rotation changed" error means
+the phone was rotated, not that a target is absent.
 Close the Computer session when finished to release the Mobile device lease.
 
 Android selection (Mobile 0.8.0+, listed in `capabilities.actions` only when
@@ -132,8 +143,10 @@ post repeats Comment and Like, pass `native_container` to `native_tap` or
 author's name) must appear in exactly one entry of the list and PART must be
 one enabled control or element inside that entry, e.g. `"Ana Lopez >>
 Comment"`. Entries are the list's items as `native_read_list` groups them.
-The control's centre must lie inside the list, so a toolbar drawn over the
-list's edge is never tapped; otherwise nothing is tapped. To bring that control
+The tapped point must lie inside the list, so a toolbar drawn over the
+list's edge is never tapped; otherwise nothing is tapped. When another button
+inside a tappable row covers the row's centre, Computer taps the matched
+element itself, or nothing if that is covered too. To bring that control
 into view first, give `native_scroll_to` the same target with
 `native_rows: "items"`: it swipes until the entry's PART is inside the list.
 
@@ -597,6 +610,7 @@ If `action_dispatched=false` and `retryable=true`, inspect fresh targets and
 correct the rejected input. In a batch, check `failed_action_dispatched` and
 retry only the failed step. Never repeat earlier completed steps.
 
+On a phone, follow "Physical mobile sessions" above instead of this section.
 For a browser input with a known, specific confirmation, declare both
 `recovery_selector` and `recovery_text` on the original action or click step.
 For example, use `"#round-result"` and `"Round 42 recorded"`. Use a unique

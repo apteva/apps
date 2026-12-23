@@ -74,7 +74,7 @@ func (c *Computer) NativeGuardedWithOptions(action, app string, required []strin
 			if cause := context.Cause(ctx); cause != nil {
 				return "", cause
 			}
-			if !errors.Is(err, ErrNativeScreenMarkerAbsent) {
+			if !screenPending(err) {
 				return "", err
 			}
 			timer := time.NewTimer(300 * time.Millisecond)
@@ -101,22 +101,15 @@ func (c *Computer) NativeGuardedWithOptions(action, app string, required []strin
 	if opts.selectionUsed(action) {
 		return "", errors.New("selection guards are Android-only for now")
 	}
-	for field, expected := range values {
-		source, err := c.nativeSource()
-		if err != nil {
-			return "", err
-		}
-		node, err := matchNativeScreen(source, app, required, field, false)
-		if err != nil || node.kind == "SecureTextField" || node.value != expected {
-			return "", errors.New("native field value guard did not match")
-		}
-	}
 	if action == "native_read" {
 		if target == "" || text != "" {
 			return "", errors.New("native_read requires one target and no input text")
 		}
 		source, err := c.nativeSource()
 		if err != nil {
+			return "", err
+		}
+		if err := checkNativeValues(source, app, required, values, ""); err != nil {
 			return "", err
 		}
 		node, err := matchNativeScreen(source, app, required, target, false)
@@ -128,7 +121,7 @@ func (c *Computer) NativeGuardedWithOptions(action, app string, required []strin
 		}
 		return node.value, nil
 	}
-	return "", c.NativeScreen(action, app, required, target, text)
+	return "", c.nativeScreen(action, app, required, target, text, values)
 }
 
 type androidNode struct {
@@ -141,6 +134,18 @@ type androidNode struct {
 	// (Mobile < 0.8.0); a missing checked attribute must never read as false.
 	stateKnown bool
 	parent     int
+	// tapX and tapY are the pixel to tap when hasTap is set; see tapPoint.
+	tapX, tapY float64
+	hasTap     bool
+}
+
+// point is where a tap on the node goes: its centre unless pickTarget chose
+// another point.
+func (n androidNode) point() (float64, float64) {
+	if n.hasTap {
+		return n.tapX, n.tapY
+	}
+	return float64(n.x) + float64(n.w)/2, float64(n.y) + float64(n.h)/2
 }
 
 func (n androidNode) matches(target string, badged bool) bool {
@@ -191,7 +196,7 @@ func androidTree(source, app string, width, height int) ([]androidNode, error) {
 				a[v.Name.Local] = v.Value
 			}
 			if depth == 2 && a["package"] != app {
-				return nil, errors.New("unexpected foreground Android app")
+				return nil, fmt.Errorf("%w (Android)", ErrNativeForeground)
 			}
 			n := androidNode{id: a["resource-id"], kind: a["class"], value: a["text"], desc: a["content-desc"], pkg: a["package"], enabled: a["enabled"] == "true", visible: a["visible-to-user"] != "false", password: a["password"] == "true", focused: a["focused"] == "true", clickable: a["clickable"] == "true", parent: -1}
 			// Some editors leave the hint flag set after input. Only hide text
@@ -212,6 +217,11 @@ func androidTree(source, app string, width, height int) ([]androidNode, error) {
 				n.visible = false
 			}
 			n.w, n.h = x2-n.x, y2-n.y
+			if depth == 2 && n.visible && n.w > 0 && n.h > 0 && (x2 > width || y2 > height) {
+				// The window does not fit the size taken from the last capture,
+				// so every bound here would read as off-screen.
+				return nil, ErrNativeGeometry
+			}
 			n.visible = n.visible && n.pkg == app && n.x >= 0 && n.y >= 0 && n.w > 0 && n.h > 0 && x2 <= width && y2 <= height
 			if len(stack) > 0 {
 				n.parent = stack[len(stack)-1]
@@ -372,7 +382,9 @@ func pickTarget(nodes []androidNode, candidates []int, forTap bool, scope int) (
 		return androidNode{}, fmt.Errorf("native target must match one visible enabled element: %w", ErrNativeTargetAbsent)
 	}
 	matches := map[int]bool{}
-	for _, i := range candidates {
+	named := map[int][]int{} // the matched elements behind each tap target
+	for _, matched := range candidates {
+		i := matched
 		if !nodes[i].enabled {
 			continue
 		}
@@ -388,6 +400,7 @@ func pickTarget(nodes []androidNode, candidates []int, forTap bool, scope int) (
 			continue
 		}
 		matches[i] = true
+		named[i] = append(named[i], matched)
 	}
 	if forTap {
 		// Compose can expose the same physical button twice, as clickable
@@ -406,9 +419,82 @@ func pickTarget(nodes []androidNode, candidates []int, forTap bool, scope int) (
 		return androidNode{}, errors.New("native target must match one visible enabled element")
 	}
 	for i := range matches {
-		return nodes[i], nil
+		node := nodes[i]
+		if forTap {
+			for _, matched := range named[i] {
+				if node.tapX, node.tapY, node.hasTap = tapPoint(nodes, matched, i); node.hasTap {
+					return node, nil
+				}
+			}
+			return androidNode{}, errors.New("native target is covered by another control inside it; nothing was tapped")
+		}
+		return node, nil
 	}
 	panic("unreachable")
+}
+
+// minTapGap is the smallest free width and height, in pixels, worth tapping.
+const minTapGap = 8
+
+// tapPoint chooses the pixel that activates button, the clickable element the
+// matched element belongs to. That is button's centre, unless another
+// clickable control inside button covers it: a tap there would press that
+// control instead. Then it is the matched element's own centre, else the middle
+// of its largest part that no such control covers, else nothing.
+func tapPoint(nodes []androidNode, matched, button int) (float64, float64, bool) {
+	b := nodes[button]
+	var covers []androidNode
+	for i := button + 1; i < len(nodes) && withinRow(nodes, i, button); i++ {
+		n := nodes[i]
+		// Compose can expose one button as nested nodes with the same bounds.
+		if n.visible && n.clickable && (n.x != b.x || n.y != b.y || n.w != b.w || n.h != b.h) {
+			covers = append(covers, n)
+		}
+	}
+	covered := func(x, y float64) bool {
+		for _, n := range covers {
+			if x >= float64(n.x) && x < float64(n.x+n.w) && y >= float64(n.y) && y < float64(n.y+n.h) {
+				return true
+			}
+		}
+		return false
+	}
+	if x, y := b.point(); !covered(x, y) {
+		return x, y, true
+	}
+	m := nodes[matched]
+	left, top := max(m.x, b.x), max(m.y, b.y)
+	right, bottom := min(m.x+m.w, b.x+b.w), min(m.y+m.h, b.y+b.h)
+	if x, y := float64(left+right)/2, float64(top+bottom)/2; right > left && bottom > top && !covered(x, y) {
+		return x, y, true
+	}
+	xs, ys := []int{left, right}, []int{top, bottom}
+	for _, n := range covers {
+		for _, x := range []int{n.x, n.x + n.w} {
+			if x > left && x < right {
+				xs = append(xs, x)
+			}
+		}
+		for _, y := range []int{n.y, n.y + n.h} {
+			if y > top && y < bottom {
+				ys = append(ys, y)
+			}
+		}
+	}
+	slices.Sort(xs)
+	slices.Sort(ys)
+	// Between two neighbouring control edges a cell is either free or covered.
+	best, bx, by := 0, 0.0, 0.0
+	for i := 1; i < len(xs); i++ {
+		for j := 1; j < len(ys); j++ {
+			gap := min(xs[i]-xs[i-1], ys[j]-ys[j-1])
+			x, y := float64(xs[i]+xs[i-1])/2, float64(ys[j]+ys[j-1])/2
+			if gap >= minTapGap && gap > best && !covered(x, y) {
+				best, bx, by = gap, x, y
+			}
+		}
+	}
+	return bx, by, best > 0
 }
 
 // matchAndroidInList checks markers and guards like matchAndroidChecked, then
@@ -466,11 +552,35 @@ func matchAndroidInList(nodes []androidNode, required []string, target, containe
 	if err != nil {
 		return androidNode{}, err
 	}
-	cx, cy := node.x+node.w/2, node.y+node.h/2
-	if cx < box.x || cx >= box.x+box.w || cy < box.y || cy >= box.y+box.h {
+	cx, cy := node.point()
+	if cx < float64(box.x) || cx >= float64(box.x+box.w) || cy < float64(box.y) || cy >= float64(box.y+box.h) {
 		return androidNode{}, fmt.Errorf("native target is outside native_container's visible area: %w", ErrNativeTargetAbsent)
 	}
 	return node, nil
+}
+
+// androidScreen reads and parses the current screen. If the phone was rotated
+// since the last capture it refreshes the screen size and reads again.
+func (c *Computer) androidScreen(app string) ([]androidNode, error) {
+	source, err := c.nativeSource()
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := androidTree(source, app, c.display.Width, c.display.Height)
+	if !errors.Is(err, ErrNativeGeometry) {
+		return nodes, err
+	}
+	was := c.display
+	if _, err := c.capture(); err != nil {
+		return nil, err
+	}
+	if c.display == was {
+		return nil, ErrNativeGeometry
+	}
+	if source, err = c.nativeSource(); err != nil {
+		return nil, err
+	}
+	return androidTree(source, app, c.display.Width, c.display.Height)
 }
 
 // supportsSelectionState reports Mobile >= 0.8.0 on ADB: the UI source
@@ -525,11 +635,7 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 		return "", errors.New("native_state is only valid for native_select")
 	}
 	observeWith := func(checked map[string]bool) (androidNode, error) {
-		source, err := c.nativeSource()
-		if err != nil {
-			return androidNode{}, err
-		}
-		nodes, err := androidTree(source, app, c.display.Width, c.display.Height)
+		nodes, err := c.androidScreen(app)
 		if err != nil {
 			return androidNode{}, err
 		}
@@ -564,6 +670,7 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 		}
 		return node.value, nil
 	}
+	tapX, tapY := node.point()
 	if selecting {
 		want := true
 		if opts.State != nil {
@@ -579,7 +686,7 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 			return "unchanged", nil
 		}
 		var out any
-		if err = c.invoke(c.ctx(), "mobile_action", map[string]any{"session_id": c.lease.ID, "action": "tap", "x": (float64(node.x) + float64(node.w)/2) / float64(c.display.Width), "y": (float64(node.y) + float64(node.h)/2) / float64(c.display.Height)}, &out); err != nil {
+		if err = c.invoke(c.ctx(), "mobile_action", map[string]any{"session_id": c.lease.ID, "action": "tap", "x": tapX / float64(c.display.Width), "y": tapY / float64(c.display.Height)}, &out); err != nil {
 			return "", err
 		}
 		// The state often lands a frame or two after the tap. Re-read within a
@@ -608,7 +715,7 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 		return "", errors.New("native_type with line breaks requires a confirmed multiline Android field (Mobile 0.14.0+)")
 	}
 	var out any
-	if err = c.invoke(c.ctx(), "mobile_action", map[string]any{"session_id": c.lease.ID, "action": "tap", "x": (float64(node.x) + float64(node.w)/2) / float64(c.display.Width), "y": (float64(node.y) + float64(node.h)/2) / float64(c.display.Height)}, &out); err != nil {
+	if err = c.invoke(c.ctx(), "mobile_action", map[string]any{"session_id": c.lease.ID, "action": "tap", "x": tapX / float64(c.display.Width), "y": tapY / float64(c.display.Height)}, &out); err != nil {
 		return "", err
 	}
 	if !typing {
@@ -641,11 +748,7 @@ func (c *Computer) androidNative(action, app string, required []string, target, 
 	}
 	unconfirmed := errors.New("native field value was not confirmed after input")
 	readField := func() (androidNode, error) {
-		source, err := c.nativeSource()
-		if err != nil {
-			return androidNode{}, unconfirmed
-		}
-		nodes, err := androidTree(source, app, c.display.Width, c.display.Height)
+		nodes, err := c.androidScreen(app)
 		if err != nil {
 			return androidNode{}, unconfirmed
 		}
@@ -794,11 +897,7 @@ func (c *Computer) androidScrollTo(app string, required []string, target string,
 	}
 	last := ""
 	for swipes := 0; ; swipes++ {
-		source, err := c.nativeSource()
-		if err != nil {
-			return "", err
-		}
-		nodes, err := androidTree(source, app, c.display.Width, c.display.Height)
+		nodes, err := c.androidScreen(app)
 		if err != nil {
 			return "", err
 		}

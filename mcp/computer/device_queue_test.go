@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	tk "github.com/apteva/app-sdk/testkit"
+	"github.com/apteva/apps/mcp/computer/internal/browser/mobile"
 )
 
 func TestDeviceQueueServesOldestFirstAcrossProjects(t *testing.T) {
@@ -60,7 +62,7 @@ func TestDeviceQueueDropsWaitersThatStopCheckingIn(t *testing.T) {
 	if n, _ := q.Waiting(bg, "iphone"); n != 1 {
 		t.Fatalf("waiting=%d", n)
 	}
-	if _, err := q.Position(bg, "iphone", gone); err == nil {
+	if _, err := q.Position(bg, "iphone", gone); !errors.Is(err, mobile.ErrTicketLapsed) {
 		t.Fatal("a lapsed ticket reclaimed its place")
 	}
 }

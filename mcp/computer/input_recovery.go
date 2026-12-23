@@ -13,6 +13,14 @@ import (
 // clear an uncertain write by pointing to an arbitrary element afterwards.
 type inputReceipt struct {
 	id, action, selector, text, url, tab string
+
+	// Phones have no DOM marker to verify, so an uncertain phone input is
+	// cleared in two steps: a new look at the screen, whose result carries this
+	// receipt's id, then a statement of what that screen showed.
+	phone     bool
+	input     string // fingerprint of the uncertain input
+	inspected bool
+	applied   bool // the caller confirmed the input took effect
 }
 
 func (r *inputReceipt) samePage(s *session) bool {
@@ -63,6 +71,9 @@ func (r *inputReceipt) arguments(id string) map[string]any {
 // Called under actionMu. Only positive evidence can release the write block.
 // A missing receipt never means that replaying the input is safe.
 func verifyInput(id string, s *session, args map[string]any) (any, error) {
+	if s.backend == "mobile" {
+		return acknowledgePhoneInput(id, s, args)
+	}
 	r := s.pendingReceipt
 	if !s.inputUncertain || r == nil || r.id != stringArg(args, "recovery_id") || rawArgPresent(args, "recovery_selector") || rawArgPresent(args, "recovery_text") {
 		return nil, errors.New("verify_input requires the pending recovery_id for this session and its original condition")
@@ -121,6 +132,9 @@ func failedInput(id string, s *session, action string, err error, receipt *input
 		recovery["retry_scope"] = "failed_step_only"
 	} else {
 		details["dispatch_status"] = "unknown"
+		if s.backend == "mobile" {
+			recovery["next_step"] = phoneInspectStep
+		}
 		if receipt != nil {
 			recovery["arguments"] = receipt.arguments(id)
 			recovery["next_step"] = "Call verify_input to check the original success marker. Never replay the input."

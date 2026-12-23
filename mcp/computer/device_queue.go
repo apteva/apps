@@ -62,7 +62,7 @@ func (q *deviceQueue) Position(ctx context.Context, device, ticket string) (int,
 		return 0, err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		return 0, sql.ErrNoRows
+		return 0, mobile.ErrTicketLapsed
 	}
 	var ahead int
 	err = q.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM computer_device_waiters AS other, computer_device_waiters AS mine

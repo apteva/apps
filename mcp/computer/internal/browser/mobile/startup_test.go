@@ -64,7 +64,12 @@ func TestStartupDoesNotReplayAuthorizationOrUnknownOutcomes(t *testing.T) {
 		t.Run(tc.message, func(t *testing.T) {
 			calls := 0
 			cause := errors.New(tc.message)
-			c, _ := New(api.SessionTarget{Kind: "mobile"}, func(context.Context, string, map[string]any, any) error { calls++; return cause })
+			c, _ := New(api.SessionTarget{Kind: "mobile"}, func(_ context.Context, _ string, args map[string]any, _ any) error {
+				if args["action"] == "open" { // checking for a lost lease is not a replay
+					calls++
+				}
+				return cause
+			})
 			err := c.OpenSession(api.OpenOptions{})
 			if calls != 1 || !errors.Is(err, cause) {
 				t.Fatalf("calls=%d, cause lost: %v", calls, err)
@@ -96,8 +101,10 @@ func TestStartupCancellationStopsPreparationRetry(t *testing.T) {
 	}
 	// A request timeout is an unknown open outcome; never retry it as preparation.
 	calls = 0
-	c, _ = New(api.SessionTarget{Kind: "mobile"}, func(context.Context, string, map[string]any, any) error {
-		calls++
+	c, _ = New(api.SessionTarget{Kind: "mobile"}, func(_ context.Context, _ string, args map[string]any, _ any) error {
+		if args["action"] == "open" {
+			calls++
+		}
 		return fmt.Errorf("request: %w", context.DeadlineExceeded)
 	})
 	if err := c.OpenSession(api.OpenOptions{}); !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
