@@ -5,7 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
+	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -55,13 +56,13 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "pcb_route_all", Description: "Route every incomplete net with 45-degree routing and rip-up and retry, and create an immutable revision.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "options": routeOptions, "allow_partial": map[string]any{"type": "boolean"}, "note": map[string]any{"type": "string"}}, []string{"design_id"}), HandlerCtx: a.toolRouteApply},
 		{Name: "pcb_route_optimize", Description: "Replace existing routing for selected nets with a deterministic optimized route revision.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "options": routeOptions, "allow_partial": map[string]any{"type": "boolean"}, "note": map[string]any{"type": "string"}}, []string{"design_id"}), HandlerCtx: a.toolRouteOptimize},
 		{Name: "pcb_route_remove", Description: "Remove PCB Studio-generated autoroutes for selected nets and create a revision.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "net_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "note": map[string]any{"type": "string"}}, []string{"design_id"}), HandlerCtx: a.toolRouteRemove},
-		{Name: "pcb_simulation_create", Description: "Save revisioned native simulation sources, probes, and virtual-device configuration.", InputSchema: schemaObject(map[string]any{"design_id": id, "expected_parent_id": id, "simulation": map[string]any{"type": "object"}, "note": map[string]any{"type": "string"}}, []string{"design_id", "expected_parent_id", "simulation"}), HandlerCtx: a.toolSimulationCreate},
+		{Name: "pcb_simulation_create", Description: "Save revisioned native simulation sources, probes, and load settings. Virtual devices come from each component's electrical_model, not from the simulation.", InputSchema: schemaObject(map[string]any{"design_id": id, "expected_parent_id": id, "simulation": map[string]any{"type": "object"}, "note": map[string]any{"type": "string"}}, []string{"design_id", "expected_parent_id", "simulation"}), HandlerCtx: a.toolSimulationCreate},
 		{Name: "pcb_simulation_run", Description: "Run deterministic native DC, transient RC, and event-driven digital simulation and persist the result.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "options": simulationOptions}, []string{"design_id"}), HandlerCtx: a.toolSimulationRun},
 		{Name: "pcb_simulation_probe", Description: "Run the electrical model with temporary probes and persist waveforms.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "options": simulationOptions}, []string{"design_id"}), HandlerCtx: a.toolSimulationRun},
 		{Name: "pcb_simulation_fault_set", Description: "Run simulation with explicit open-component or short-net faults.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "options": simulationOptions}, []string{"design_id", "options"}), HandlerCtx: a.toolSimulationRun},
 		{Name: "pcb_simulation_results_get", Description: "Load a persisted native simulation result artifact.", InputSchema: schemaObject(map[string]any{"artifact_id": id}, []string{"artifact_id"}), HandlerCtx: a.toolSimulationResultGet},
 		{Name: "pcb_simulation_compare", Description: "Compare final voltages and digital states from two simulation artifacts.", InputSchema: schemaObject(map[string]any{"from_artifact_id": id, "to_artifact_id": id}, []string{"from_artifact_id", "to_artifact_id"}), HandlerCtx: a.toolSimulationCompare},
-		{Name: "pcb_firmware_run", Description: "Run an Arduino-compatible sketch against PCB Studio virtual GPIO, serial, I2C, and sensor models; optionally invoke a bound Functions compiler sandbox.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "source": map[string]any{"type": "string"}, "language": map[string]any{"type": "string"}, "board": map[string]any{"type": "string"}, "iterations": map[string]any{"type": "integer", "minimum": 1, "maximum": 100}, "executor_function": map[string]any{"type": "string"}, "sensor_values": map[string]any{"type": "object"}}, []string{"design_id", "source"}), HandlerCtx: a.toolFirmwareRun},
+		{Name: "pcb_firmware_run", Description: "Run an Arduino-compatible sketch against PCB Studio virtual GPIO, serial, I2C, and sensor models. Status is passed, warning (some code is outside the runtime or was not modelled; see warnings and unsupported) or failed. Optionally invoke a bound Functions compiler sandbox.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "source": map[string]any{"type": "string"}, "language": map[string]any{"type": "string"}, "board": map[string]any{"type": "string"}, "iterations": map[string]any{"type": "integer", "minimum": 1, "maximum": 100}, "executor_function": map[string]any{"type": "string"}, "sensor_values": map[string]any{"type": "object", "description": "temperature_c and humidity_percent returned by sensor library reads."}, "digital_inputs": map[string]any{"type": "object", "description": "digitalRead value (0 or 1) by pin number or name, e.g. {\"4\": 1}."}, "analog_inputs": map[string]any{"type": "object", "description": "analogRead raw ADC count by pin number or name, e.g. {\"A0\": 512}."}, "i2c_read_data": map[string]any{"type": "object", "description": "Bytes each I2C address returns to Wire.requestFrom, e.g. {\"0x44\": [102, 20]}; the list repeats."}, "wifi": map[string]any{"type": "string", "enum": []string{"connected", "unavailable"}}}, []string{"design_id", "source"}), HandlerCtx: a.toolFirmwareRun},
 		{Name: "pcb_validate", Description: "Run the native electrical-rule and design-rule validator.", InputSchema: designActionSchema(id), HandlerCtx: a.toolValidate},
 		{Name: "pcb_render", Description: "Persist a deterministic SVG board preview.", InputSchema: designActionSchema(id), HandlerCtx: a.toolRender},
 		{Name: "pcb_bom_generate", Description: "Persist a deterministic grouped BOM CSV.", InputSchema: designActionSchema(id), HandlerCtx: a.toolBOM},
@@ -76,7 +77,31 @@ func (a *App) MCPTools() []sdk.Tool {
 	tools = append(tools, a.placementTools(id)...)
 	tools = append(tools, a.libraryTools(id)...)
 	tools = append(tools, a.v010Tools()...)
-	return append(tools, a.v011Tools()...)
+	tools = append(tools, a.v011Tools()...)
+	for i := range tools {
+		tools[i].HandlerCtx = checkToolIntegers(tools[i])
+	}
+	return tools
+}
+
+// checkToolIntegers applies checkIntegerArgs to the arguments the tool's own
+// schema declares as integers.
+func checkToolIntegers(tool sdk.Tool) func(context.Context, *sdk.AppCtx, map[string]any) (any, error) {
+	keys := []string{}
+	properties, _ := tool.InputSchema["properties"].(map[string]any)
+	for key, value := range properties {
+		if property, _ := value.(map[string]any); property["type"] == "integer" {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	next := tool.HandlerCtx
+	return func(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+		if err := checkIntegerArgs(args, keys...); err != nil {
+			return nil, err
+		}
+		return next(ctx, app, args)
+	}
 }
 
 func schemaObject(properties map[string]any, required []string) map[string]any {
@@ -281,12 +306,13 @@ func (a *App) toolDesignCreate(ctx context.Context, app *sdk.AppCtx, args map[st
 	}
 	return map[string]any{"design": d}, err
 }
-func (a *App) toolDesignList(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolDesignList(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	s, err := a.service(app)
 	if err != nil {
 		return nil, err
 	}
 	d, err := s.store.ListDesigns(s.project, stringArg(args, "q"), stringArg(args, "status"), intArg(args, "limit"))
+	d = slices.DeleteFunc(d, func(d Design) bool { return requireDesign(ctx, "pcb.read", d.ID) != nil })
 	return map[string]any{"designs": d}, err
 }
 func (a *App) toolDesignGet(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
@@ -336,15 +362,21 @@ func (a *App) toolRevisionCreate(ctx context.Context, app *sdk.AppCtx, args map[
 	}
 	return map[string]any{"revision": revision}, err
 }
-func (a *App) toolRevisionGet(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolRevisionGet(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	s, err := a.service(app)
 	if err != nil {
 		return nil, err
 	}
 	r, err := s.store.GetRevision(s.project, int64Arg(args, "id"))
-	return map[string]any{"revision": r}, err
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDesign(ctx, "pcb.read", r.DesignID); err != nil {
+		return nil, err
+	}
+	return map[string]any{"revision": r}, nil
 }
-func (a *App) toolRevisionDiff(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolRevisionDiff(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	s, err := a.service(app)
 	if err != nil {
 		return nil, err
@@ -355,6 +387,9 @@ func (a *App) toolRevisionDiff(_ context.Context, app *sdk.AppCtx, args map[stri
 	}
 	to, err := s.store.GetRevision(s.project, int64Arg(args, "to_revision_id"))
 	if err != nil {
+		return nil, err
+	}
+	if err := requireDesign(ctx, "pcb.read", from.DesignID, to.DesignID); err != nil {
 		return nil, err
 	}
 	if from.DesignID != to.DesignID {
@@ -481,16 +516,22 @@ func (a *App) toolSimulationRun(_ context.Context, app *sdk.AppCtx, args map[str
 	return s.Simulate(int64Arg(args, "design_id"), int64Arg(args, "revision_id"), options)
 }
 
-func (a *App) toolSimulationResultGet(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolSimulationResultGet(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	s, err := a.service(app)
 	if err != nil {
 		return nil, err
 	}
 	result, artifact, err := loadSimulationArtifact(s, int64Arg(args, "artifact_id"))
-	return map[string]any{"result": result, "artifact": artifact}, err
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDesign(ctx, "pcb.simulate", artifact.DesignID); err != nil {
+		return nil, err
+	}
+	return map[string]any{"result": result, "artifact": artifact}, nil
 }
 
-func (a *App) toolSimulationCompare(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolSimulationCompare(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	s, err := a.service(app)
 	if err != nil {
 		return nil, err
@@ -501,6 +542,9 @@ func (a *App) toolSimulationCompare(_ context.Context, app *sdk.AppCtx, args map
 	}
 	to, toArtifact, err := loadSimulationArtifact(s, int64Arg(args, "to_artifact_id"))
 	if err != nil {
+		return nil, err
+	}
+	if err := requireDesign(ctx, "pcb.simulate", fromArtifact.DesignID, toArtifact.DesignID); err != nil {
 		return nil, err
 	}
 	nets := map[string]bool{}
@@ -534,6 +578,16 @@ func (a *App) toolFirmwareRun(_ context.Context, app *sdk.AppCtx, args map[strin
 	if err := decodeOptionalArg(args, "sensor_values", &options.SensorValues); err != nil {
 		return nil, err
 	}
+	if err := decodeOptionalArg(args, "digital_inputs", &options.DigitalInputs); err != nil {
+		return nil, err
+	}
+	if err := decodeOptionalArg(args, "analog_inputs", &options.AnalogInputs); err != nil {
+		return nil, err
+	}
+	if err := decodeOptionalArg(args, "i2c_read_data", &options.I2CReadData); err != nil {
+		return nil, err
+	}
+	options.WiFi = stringArg(args, "wifi")
 	return s.Firmware(int64Arg(args, "design_id"), int64Arg(args, "revision_id"), options)
 }
 
@@ -583,7 +637,7 @@ func loadSimulationArtifact(s *Service, artifactID int64) (*SimulationResult, *A
 	if artifact.Kind != "simulation" || artifact.Format != "json" {
 		return nil, artifact, fmt.Errorf("artifact %d is not a simulation result", artifactID)
 	}
-	body, err := os.ReadFile(artifact.LocalPath)
+	body, err := readArtifactBody(artifact)
 	if err != nil {
 		return nil, artifact, err
 	}
@@ -758,7 +812,47 @@ func int64Arg(args map[string]any, key string) int64 {
 	}
 	return 0
 }
+
+// checkIntegerArgs refuses a present argument that is not a whole number. A
+// revision id sent as text used to read as 0, which means "current revision".
+func checkIntegerArgs(args map[string]any, keys ...string) error {
+	for _, key := range keys {
+		value, present := args[key]
+		if !present || value == nil {
+			continue
+		}
+		ok := true
+		switch v := value.(type) {
+		case float64:
+			ok = v == math.Trunc(v)
+		case json.Number:
+			_, err := v.Int64()
+			ok = err == nil
+		case int, int64:
+		default:
+			ok = false
+		}
+		if !ok {
+			return fmt.Errorf("%s must be a whole number", key)
+		}
+	}
+	return nil
+}
 func intArg(args map[string]any, key string) int { return int(int64Arg(args, key)) }
+
+// requireDesign checks the caller's grant on designs the manifest cannot name:
+// those behind a revision, artifact or order id, in a list, or used as a
+// source. The SDK checks the tool's own design argument.
+func requireDesign(ctx context.Context, permission string, designIDs ...int64) error {
+	for _, id := range designIDs {
+		resource := fmt.Sprintf("pcb_design/%d", id)
+		if !sdk.CallerFrom(ctx).Allows(permission, resource) {
+			return &sdk.ErrForbidden{Permission: permission, Resource: resource}
+		}
+	}
+	return nil
+}
+
 func callerName(ctx context.Context) string {
 	if c := sdk.CallerFrom(ctx); c != nil && c.AgentID > 0 {
 		return fmt.Sprintf("agent:%d", c.AgentID)

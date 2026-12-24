@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -47,7 +49,10 @@ type PriceBreak struct {
 type lcscCatalog struct {
 	base   string
 	client *http.Client
+	budget time.Duration // for all lookups of one BOM
 }
+
+const lcscWorkers = 6
 
 func newLCSCCatalog(base string) (*lcscCatalog, error) {
 	base = strings.TrimRight(strings.TrimSpace(base), "/")
@@ -61,12 +66,12 @@ func newLCSCCatalog(base string) (*lcscCatalog, error) {
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return nil, fmt.Errorf("lcsc_catalog_url %q is not an http(s) URL", base)
 	}
-	return &lcscCatalog{base: base, client: &http.Client{Timeout: 15 * time.Second}}, nil
+	return &lcscCatalog{base: base, client: &http.Client{Timeout: 15 * time.Second}, budget: 45 * time.Second}, nil
 }
 
 // Search returns catalog parts matching a free-text query (MPN, value,
 // package), in-stock parts first, basic parts before extended.
-func (c *lcscCatalog) Search(query, pkg string, limit int) ([]LCSCPart, error) {
+func (c *lcscCatalog) Search(ctx context.Context, query, pkg string, limit int) ([]LCSCPart, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, errors.New("query is required")
@@ -78,17 +83,9 @@ func (c *lcscCatalog) Search(query, pkg string, limit int) ([]LCSCPart, error) {
 	if pkg = strings.TrimSpace(pkg); pkg != "" {
 		values.Set("package", pkg)
 	}
-	resp, err := c.client.Get(c.base + "/components/list.json?" + values.Encode())
-	if err != nil {
-		return nil, fmt.Errorf("LCSC catalog request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := c.get(ctx, "/components/list.json", values)
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("LCSC catalog returned HTTP %d", resp.StatusCode)
 	}
 	parts, err := parseLCSCList(body)
 	if err != nil {
@@ -105,6 +102,26 @@ func (c *lcscCatalog) Search(query, pkg string, limit int) ([]LCSCPart, error) {
 		return a.Stock > b.Stock
 	})
 	return parts, nil
+}
+
+func (c *lcscCatalog) get(ctx context.Context, path string, values url.Values) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path+"?"+values.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.client.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("LCSC catalog request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("LCSC catalog request failed: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("LCSC catalog returned HTTP %d", resp.StatusCode)
+	}
+	return body, nil
 }
 
 func parseLCSCList(body []byte) ([]LCSCPart, error) {
@@ -204,6 +221,17 @@ type LCSCMatch struct {
 	Status      string  `json:"status"` // matched | already_set | no_match | lookup_failed
 	Error       string  `json:"error,omitempty"`
 	UnitUSD     float64 `json:"unit_usd,omitempty"`
+
+	number string       // the LCSC part the price belongs to
+	breaks []PriceBreak // its price breaks
+}
+
+// lcscLine is one BOM line: components with the same part and the same
+// assigned LCSC number.
+type lcscLine struct {
+	query, mpn, current string
+	ids, refs           []string
+	component           Component
 }
 
 // lcscMatchBOM looks up every placed BOM line by MPN (or value + package when
@@ -213,16 +241,11 @@ func lcscMatchBOM(catalog *lcscCatalog, def *Definition, buildQuantity int, over
 	if catalog == nil {
 		return nil
 	}
-	type line struct {
-		query, mpn, current string
-		ids, refs           []string
-		component           Component
-	}
 	placed := map[string]bool{}
 	for _, row := range placementRows(def) {
 		placed[row.Designator] = true
 	}
-	lines := map[string]*line{}
+	lines := map[string]*lcscLine{}
 	order := []string{}
 	for _, c := range def.Components {
 		if !placed[c.Designator] {
@@ -236,154 +259,173 @@ func lcscMatchBOM(catalog *lcscCatalog, def *Definition, buildQuantity int, over
 		if query == "" {
 			continue
 		}
-		key := strings.ToUpper(query)
+		// Parts of one MPN with and without an LCSC number are separate
+		// lines: the number of one says nothing about the others.
+		current := strings.ToUpper(strings.TrimSpace(c.LCSC))
+		key := strings.ToUpper(query) + "\x00" + current
 		if lines[key] == nil {
-			lines[key] = &line{query: query, mpn: mpn, current: c.LCSC, component: c}
+			lines[key] = &lcscLine{query: query, mpn: mpn, current: current, component: c}
 			order = append(order, key)
 		}
 		lines[key].ids = append(lines[key].ids, c.ID)
 		lines[key].refs = append(lines[key].refs, c.Designator)
 	}
 	sort.Strings(order)
-	out := []LCSCMatch{}
-	for _, key := range order {
-		l := lines[key]
-		m := LCSCMatch{ComponentIDs: l.ids, Designators: l.refs, Query: l.query, Current: l.current}
-		if l.current != "" && !overwrite {
-			m.Status = "already_set"
-			out = append(out, m)
-			continue
-		}
-		// A failed text search (the mirror returns HTTP 500 for some MPNs)
-		// must not stop the compatible-MPN and parametric fallbacks.
-		parts, searchErr := catalog.Search(l.query, "", 10)
-		var best *LCSCPart
-		for i := range parts {
-			if l.mpn != "" && strings.EqualFold(parts[i].MPN, l.mpn) {
-				best, m.Exact = &parts[i], true
-				break
+	ctx, cancel := context.WithTimeout(context.Background(), catalog.budget)
+	defer cancel()
+	out := make([]LCSCMatch, len(order))
+	next := make(chan int)
+	var workers sync.WaitGroup
+	for range min(lcscWorkers, len(order)) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for i := range next {
+				out[i] = catalog.matchLine(ctx, lines[order[i]], overwrite)
 			}
+		}()
+	}
+	for i := range order {
+		next <- i
+	}
+	close(next)
+	workers.Wait()
+	// Price breaks follow the whole quantity of a part, over all its lines.
+	quantity := map[string]int{}
+	for _, m := range out {
+		quantity[m.number] += buildQuantity * len(m.ComponentIDs)
+	}
+	for i := range out {
+		if out[i].number != "" {
+			out[i].UnitUSD = unitPriceAt(out[i].breaks, quantity[out[i].number])
 		}
-		if best == nil && l.component.FootprintSpec != nil {
-			// The exact MPN is not stocked: try the other orderable variants
-			// the frozen footprint accepts (e.g. SHTC3 -DIS vs -TR reels).
-			for _, alt := range l.component.FootprintSpec.CompatibleMPNs {
-				if strings.EqualFold(alt, l.mpn) {
-					continue
-				}
-				altParts, err := catalog.Search(alt, "", 10)
-				if err != nil {
-					continue
-				}
-				for i := range altParts {
-					if strings.EqualFold(altParts[i].MPN, alt) && (best == nil || altParts[i].Stock > best.Stock) {
-						best, m.Basis = &altParts[i], "compatible_mpn"
-					}
-				}
-			}
-		}
-		if best == nil {
-			// Chip passives: an equivalent stocked part of the same value and
-			// size is the usual JLCPCB substitution (basic parts first).
-			if kind, value, pkg, ok := passiveQuery(l.component); ok {
-				if passives, err := catalog.SearchPassive(kind, value, pkg); err == nil && len(passives) > 0 {
-					best, m.Basis = &passives[0], "parametric"
-					// The component's own MPN among the same-value parts is
-					// an exact match, not a substitution.
-					for i := range passives {
-						if l.mpn != "" && strings.EqualFold(passives[i].MPN, l.mpn) {
-							best, m.Exact = &passives[i], true
-							break
-						}
-					}
-				} else if err != nil && searchErr == nil {
-					searchErr = err
-				}
-			}
-		}
-		if best == nil && len(parts) > 0 {
-			best, m.Basis = &parts[0], "keyword"
-		}
-		if m.Exact {
-			m.Basis = "mpn"
-		}
-		if best != nil && m.Basis == "parametric" && !m.Exact && l.mpn != "" && !strings.EqualFold(best.MPN, l.mpn) {
-			m.ReplacesMPN = l.mpn
-		}
-		if best == nil && searchErr != nil {
-			m.Status, m.Error = "lookup_failed", searchErr.Error()
-		} else if best == nil {
-			m.Status = "no_match"
-		} else {
-			m.Match, m.Status = best, "matched"
-			m.UnitUSD = unitPriceAt(best.PriceBreaks, buildQuantity*len(l.ids))
-		}
-		out = append(out, m)
 	}
 	return out
 }
 
+// matchLine looks up one BOM line. When the time for the whole BOM runs out,
+// the line is lookup_failed rather than matched on part of the search.
+func (catalog *lcscCatalog) matchLine(ctx context.Context, l *lcscLine, overwrite bool) LCSCMatch {
+	m := LCSCMatch{ComponentIDs: l.ids, Designators: l.refs, Query: l.query, Current: l.current}
+	if l.current != "" && !overwrite {
+		m.Status = "already_set"
+		// The part is decided; look it up only for its price.
+		parts, _ := catalog.Search(ctx, l.query, "", 10)
+		for _, part := range parts {
+			if strings.EqualFold(part.LCSC, l.current) {
+				m.number, m.breaks = part.LCSC, part.PriceBreaks
+			}
+		}
+		return m
+	}
+	// A failed text search (the mirror returns HTTP 500 for some MPNs)
+	// must not stop the compatible-MPN and parametric fallbacks.
+	parts, searchErr := catalog.Search(ctx, l.query, "", 10)
+	var best *LCSCPart
+	for i := range parts {
+		if l.mpn != "" && strings.EqualFold(parts[i].MPN, l.mpn) {
+			best, m.Exact = &parts[i], true
+			break
+		}
+	}
+	if best == nil && l.component.FootprintSpec != nil {
+		// The exact MPN is not stocked: try the other orderable variants
+		// the frozen footprint accepts (e.g. SHTC3 -DIS vs -TR reels).
+		for _, alt := range l.component.FootprintSpec.CompatibleMPNs {
+			if strings.EqualFold(alt, l.mpn) {
+				continue
+			}
+			altParts, err := catalog.Search(ctx, alt, "", 10)
+			if err != nil {
+				continue
+			}
+			for i := range altParts {
+				if strings.EqualFold(altParts[i].MPN, alt) && (best == nil || altParts[i].Stock > best.Stock) {
+					best, m.Basis = &altParts[i], "compatible_mpn"
+				}
+			}
+		}
+	}
+	if best == nil {
+		// Chip passives: an equivalent stocked part of the same value and
+		// size is the usual JLCPCB substitution (basic parts first).
+		if kind, value, pkg, ok := passiveQuery(l.component); ok {
+			passives, err := catalog.SearchPassive(ctx, kind, value.Value, pkg)
+			if err == nil {
+				// A substitute must meet the ratings written in the value
+				// (10k 0.1%, 10uF 25V X5R); the same MPN always does.
+				kept := passives[:0]
+				for _, p := range passives {
+					if value.satisfiedBy(p.Description) || (l.mpn != "" && strings.EqualFold(p.MPN, l.mpn)) {
+						kept = append(kept, p)
+					}
+				}
+				passives = kept
+			}
+			if err == nil && len(passives) > 0 {
+				best, m.Basis = &passives[0], "parametric"
+				// The component's own MPN among the same-value parts is
+				// an exact match, not a substitution.
+				for i := range passives {
+					if l.mpn != "" && strings.EqualFold(passives[i].MPN, l.mpn) {
+						best, m.Exact = &passives[i], true
+						break
+					}
+				}
+			} else if err != nil && searchErr == nil {
+				searchErr = err
+			}
+		}
+	}
+	if best == nil && len(parts) > 0 {
+		best, m.Basis = &parts[0], "keyword"
+	}
+	if m.Exact {
+		m.Basis = "mpn"
+	}
+	if best != nil && m.Basis == "parametric" && !m.Exact && l.mpn != "" && !strings.EqualFold(best.MPN, l.mpn) {
+		m.ReplacesMPN = l.mpn
+	}
+	if ctx.Err() != nil && !m.Exact {
+		m.Basis, m.ReplacesMPN = "", ""
+		m.Status, m.Error = "lookup_failed", "the catalog did not answer in time; run the match again"
+	} else if best == nil && searchErr != nil {
+		m.Status, m.Error = "lookup_failed", searchErr.Error()
+	} else if best == nil {
+		m.Status = "no_match"
+	} else {
+		m.Match, m.Status = best, "matched"
+		m.number, m.breaks = best.LCSC, best.PriceBreaks
+	}
+	return m
+}
+
 var (
-	passivePackagePattern   = regexp.MustCompile(`(?i)(?:^|[^0-9])(0201|0402|0603|0805|1206|1210)(?:[^0-9]|$)`)
-	resistanceValuePattern  = regexp.MustCompile(`(?i)^\s*([0-9]*\.?[0-9]+)\s*([rkm]?)([0-9]*)\s*(?:ohms?|Ω)?\s*$`)
-	capacitanceValuePattern = regexp.MustCompile(`(?i)^\s*([0-9]*\.?[0-9]+)\s*([pnuμm]?)\s*f?\s*$`)
+	passivePackagePattern = regexp.MustCompile(`(?i)(?:^|[^0-9])(0201|0402|0603|0805|1206|1210)(?:[^0-9]|$)`)
 )
 
 // passiveQuery recognises a chip resistor or capacitor by designator prefix,
 // value and footprint size, for parametric catalog lookup.
-func passiveQuery(c Component) (kind string, value float64, pkg string, ok bool) {
+func passiveQuery(c Component) (kind string, value passiveValue, pkg string, ok bool) {
 	m := passivePackagePattern.FindStringSubmatch(c.Footprint)
 	if m == nil {
-		return "", 0, "", false
+		return "", passiveValue{}, "", false
 	}
 	pkg = m[1]
 	prefix := strings.ToUpper(strings.TrimRight(c.Designator, "0123456789"))
 	switch prefix {
 	case "R":
-		v, ok := parseResistance(c.Value)
+		v, ok := parseResistanceValue(c.Value)
 		return "resistor", v, pkg, ok
 	case "C":
-		v, ok := parseCapacitance(c.Value)
+		v, ok := parseCapacitanceValue(c.Value)
 		return "capacitor", v, pkg, ok
 	}
-	return "", 0, "", false
-}
-
-func parseResistance(text string) (float64, bool) {
-	m := resistanceValuePattern.FindStringSubmatch(strings.ReplaceAll(text, " ", ""))
-	if m == nil {
-		return 0, false
-	}
-	v, err := strconv.ParseFloat(m[1], 64)
-	if err != nil {
-		return 0, false
-	}
-	mult := map[string]float64{"": 1, "r": 1, "k": 1e3, "m": 1e6}[strings.ToLower(m[2])]
-	if m[3] != "" { // 4k7 style
-		if m[2] == "" || strings.Contains(m[1], ".") {
-			return 0, false
-		}
-		frac, _ := strconv.ParseFloat("0."+m[3], 64)
-		v += frac
-	}
-	return v * mult, v > 0 || m[1] == "0"
-}
-
-func parseCapacitance(text string) (float64, bool) {
-	m := capacitanceValuePattern.FindStringSubmatch(text)
-	if m == nil || m[2] == "" {
-		return 0, false
-	}
-	v, err := strconv.ParseFloat(m[1], 64)
-	if err != nil || v <= 0 {
-		return 0, false
-	}
-	mult := map[string]float64{"p": 1e-12, "n": 1e-9, "u": 1e-6, "μ": 1e-6, "m": 1e-3}[strings.ToLower(m[2])]
-	return v * mult, mult > 0
+	return "", passiveValue{}, "", false
 }
 
 // SearchPassive finds stocked chip resistors or capacitors by value and size.
-func (c *lcscCatalog) SearchPassive(kind string, value float64, pkg string) ([]LCSCPart, error) {
+func (c *lcscCatalog) SearchPassive(ctx context.Context, kind string, value float64, pkg string) ([]LCSCPart, error) {
 	values := url.Values{"package": {pkg}, "limit": {"20"}}
 	path := "/resistors/list.json"
 	key := "resistors"
@@ -393,17 +435,9 @@ func (c *lcscCatalog) SearchPassive(kind string, value float64, pkg string) ([]L
 	} else {
 		values.Set("resistance", strconv.FormatFloat(value, 'g', 10, 64))
 	}
-	resp, err := c.client.Get(c.base + path + "?" + values.Encode())
-	if err != nil {
-		return nil, fmt.Errorf("LCSC catalog request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := c.get(ctx, path, values)
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("LCSC catalog returned HTTP %d", resp.StatusCode)
 	}
 	var raw map[string][]struct {
 		LCSC        json.Number `json:"lcsc"`

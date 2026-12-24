@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 
@@ -34,7 +33,7 @@ func (s *Service) latestSourcing(designID, revisionID int64) (*SourcingSummary, 
 		if artifact.Kind != "sourcing" || artifact.Format != "json" {
 			continue
 		}
-		body, err := os.ReadFile(artifact.LocalPath)
+		body, err := readArtifactBody(&artifact)
 		if err != nil {
 			return nil, err
 		}
@@ -90,13 +89,10 @@ func (s *Service) BOMSource(app *sdk.AppCtx, designID, revisionID int64, country
 	summary.Country = country
 	body, _ := json.MarshalIndent(summary, "", "  ")
 	artifact, err := s.persistArtifact(design, revision, "sourcing", "json", "application/json", append(body, '\n'), map[string]any{"schema": sourcingSchema, "provider": bound.AppSlug, "short_parts": summary.ShortParts, "order_total": summary.OrderTotal, "currency": currency})
-	if artifact == nil {
+	if err != nil {
 		return nil, err
 	}
-	priced, pricedErr := s.persistArtifact(design, revision, "bom-priced", "csv", "text/csv", renderPricedBOM(summary), map[string]any{"schema": sourcingSchema, "provider": bound.AppSlug})
-	if err == nil {
-		err = pricedErr
-	}
+	priced, err := s.persistArtifact(design, revision, "bom-priced", "csv", "text/csv", renderPricedBOM(summary), map[string]any{"schema": sourcingSchema, "provider": bound.AppSlug})
 	return map[string]any{"revision_id": revision.ID, "summary": summary, "artifact": artifact, "priced_bom": priced, "missing_mpn_designators": missing}, err
 }
 

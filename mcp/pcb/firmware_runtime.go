@@ -10,48 +10,67 @@ import (
 )
 
 // The behavioral Arduino runtime interprets the subset of C++ that board
-// bring-up sketches use: globals, #define constants, setup/loop and simple
-// user functions, if/else, for, while, assignments (=, +=, -=, *=, /=, ++,
-// --), arithmetic and logic expressions, and the Arduino calls listed in
-// firmwareBuiltinCalls. It is deterministic: time only advances through
-// delay/delayMicroseconds, and inputs come from FirmwareOptions.
+// bring-up sketches use: typed globals, locals and static locals, #define
+// constants, #if/#ifdef, setup/loop and simple user functions, if/else, for,
+// while, do, switch, assignments, arithmetic and logic with C++ integer and
+// float rules, String values, and the Arduino calls in builtin. Anything
+// else (arrays, structs, pointers, unknown calls, undefined names) counts as
+// unsupported and the run cannot pass. The runtime is deterministic: time
+// only advances through delay/delayMicroseconds, and inputs come from
+// FirmwareOptions.
 
-const firmwareRuntimeName = "apteva-arduino-behavioral/0.10"
+const firmwareRuntimeName = "apteva-arduino-behavioral/0.12"
 
-const firmwareMaxStatements = 200_000
-
-var (
-	firmwareDeclPattern   = regexp.MustCompile(`^(?:(?:const|static|volatile|unsigned|signed)\s+)*(?:float|double|int|long|short|bool|boolean|auto|byte|char|word|size_t|uint8_t|uint16_t|uint32_t|uint64_t|int8_t|int16_t|int32_t|int64_t|String)\s+([A-Za-z_]\w*)\s*(?:=\s*(.+))?$`)
-	firmwareAssignPattern = regexp.MustCompile(`^([A-Za-z_]\w*)\s*(=|\+=|-=|\*=|/=|%=|\|=|&=)\s*(.+)$`)
-	firmwareIncPattern    = regexp.MustCompile(`^(?:([A-Za-z_]\w*)\s*(\+\+|--)|(\+\+|--)\s*([A-Za-z_]\w*))$`)
-	firmwareObjectPattern = regexp.MustCompile(`^[A-Za-z_]\w*\s+[A-Za-z_]\w*\s*(\(.*\))?$`)
-	firmwareFuncPattern   = regexp.MustCompile(`(?m)^[ \t]*(?:(?:static|inline)\s+)*(?:void|int|float|double|long|bool|boolean|byte|unsigned\s+\w+|uint\w+|int\w+_t|String)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{`)
-	firmwareDefinePattern = regexp.MustCompile(`^#\s*define\s+([A-Za-z_]\w*)\s+(.+)$`)
+const (
+	firmwareMaxStatements  = 200_000
+	firmwareMaxWork        = 10_000_000 // evaluated expression nodes
+	firmwareMaxNesting     = 200        // nested blocks and statements
+	firmwareMaxSerialBytes = 256 * 1024
+	firmwareMaxTextBytes   = 64 * 1024
 )
 
-var firmwareConstants = map[string]float64{
-	"HIGH": 1, "LOW": 0, "true": 1, "false": 0, "INPUT": 0, "OUTPUT": 1, "INPUT_PULLUP": 2,
-	"LED_BUILTIN": 13, "A0": 14, "A1": 15, "A2": 16, "A3": 17, "A4": 18, "A5": 19,
-	"DHT22": 22, "DHT11": 11, "PI": math.Pi,
+var (
+	firmwareDefinePattern  = regexp.MustCompile(`^#\s*define\s+([A-Za-z_]\w*)(?:\s+(.*))?$`)
+	firmwareFuncPattern    = regexp.MustCompile(`^((?:[A-Za-z_]\w*[\s*&]+)+)([A-Za-z_]\w*)\s*\(([^(){};]*)\)\s*\{`)
+	firmwareDefinedPattern = regexp.MustCompile(`\bdefined\s*(?:\(\s*([A-Za-z_]\w*)\s*\)|([A-Za-z_]\w*))`)
+	firmwareGPIONumPattern = regexp.MustCompile(`^GPIO_NUM_(\d{1,2})$`)
+)
+
+var firmwareConstants = map[string]int64{
+	"HIGH": 1, "LOW": 0, "INPUT": 0, "OUTPUT": 1, "INPUT_PULLUP": 2, "INPUT_PULLDOWN": 3, "OUTPUT_OPEN_DRAIN": 4,
+	"DHT22": 22, "DHT21": 21, "AM2301": 21, "DHT11": 11, "DEC": 10, "HEX": 16, "OCT": 8, "BIN": 2,
 	// ESP32 Arduino core: WiFi status codes, WiFi modes, ADC attenuation.
 	"WL_IDLE_STATUS": 0, "WL_NO_SSID_AVAIL": 1, "WL_CONNECTED": 3, "WL_CONNECT_FAILED": 4, "WL_DISCONNECTED": 6,
 	"WIFI_OFF": 0, "WIFI_STA": 1, "WIFI_AP": 2, "WIFI_AP_STA": 3,
 	"ADC_0db": 0, "ADC_2_5db": 1, "ADC_6db": 2, "ADC_11db": 3,
 }
 
+var firmwarePinModes = []string{"INPUT", "OUTPUT", "INPUT_PULLUP", "INPUT_PULLDOWN", "OUTPUT_OPEN_DRAIN"}
+
 type fwStmt struct {
-	kind string // simple | block | if | for | while | break | continue | return
-	text string
-	cond string
-	init string
-	post string
+	kind string // simple | block | if | for | while | do | switch | case | break | continue | return
+	node *fwNode
+	init *fwNode
+	post *fwNode
 	body []fwStmt
 	alt  []fwStmt
 }
 
+type fwParam struct {
+	name  string
+	typ   fwType
+	value *fwNode // default argument
+}
+
 type fwFunction struct {
-	params []string
+	ret    fwType
+	params []fwParam
 	body   []fwStmt
+}
+
+type fwVar struct {
+	value fwValue
+	unset bool // a local declared without a value
 }
 
 type fwSignal int
@@ -65,22 +84,34 @@ const (
 )
 
 type firmwareRuntimeState struct {
-	result     *FirmwareRunResult
-	options    FirmwareOptions
-	variables  map[string]float64
-	functions  map[string]fwFunction
-	serialLine string
-	i2cAddress int
-	i2cBytes   []int
-	returned   float64
-	depth      int
+	result  *FirmwareRunResult
+	options FirmwareOptions
+	avr     bool
+	intBits int
+
+	macros    map[string]string
+	expanded  int
+	pins      map[string]int // PIN_<NET> from the board
+	functions map[string]fwFunction
+	globals   map[string]*fwVar
+	scopes    []map[string]*fwVar // locals of the running function
+	statics   map[*fwNode]*fwVar
+	returned  fwValue
+	depth     int
+	work      int
+	halted    bool // the sketch stopped: sleep, restart or a failed run
+
+	serialLine  strings.Builder
+	serialBytes int
+	timeRead    bool
+	i2cAddress  int
+	i2cBytes    []int
 	// I2C read side: bytes queued by Wire.requestFrom, served by Wire.read.
 	i2cRead   []int
 	i2cCursor map[int]int
 	wifiBegun bool
 	ledcPins  map[int]string
 	adcBits   int
-	halted    bool
 }
 
 func runFirmwareLab(def *Definition, options FirmwareOptions) (*FirmwareRunResult, error) {
@@ -111,15 +142,18 @@ func runFirmwareLab(def *Definition, options FirmwareOptions) (*FirmwareRunResul
 	}
 	options.SensorValues = sensors
 	result := &FirmwareRunResult{Schema: firmwareSchema, Engine: engineVersion, Status: "passed", Language: "arduino", Board: options.Board, Runtime: firmwareRuntimeName, Iterations: options.Iterations, SerialOutput: []string{}, PinModes: map[string]string{}, PinStates: map[string]string{}, I2CTransactions: []I2CTransaction{}, Variables: map[string]float64{}, Warnings: []string{}}
-	_, _, _, devices := compileSimulationModel(def, nil)
+	_, _, _, devices, _ := compileSimulationModel(def, nil)
 	result.VirtualDevices = devices
-	state := &firmwareRuntimeState{result: result, options: options, variables: map[string]float64{}, functions: map[string]fwFunction{}, i2cAddress: -1, i2cBytes: []int{}, i2cCursor: map[int]int{}, ledcPins: map[int]string{}, adcBits: firmwareDefaultADCBits(options.Board)}
-	for name, value := range firmwareBoardPins(def) {
-		state.variables[name] = float64(value)
+	state := &firmwareRuntimeState{
+		result: result, options: options, avr: isAVRBoard(options.Board), intBits: 32,
+		macros: map[string]string{}, pins: firmwareBoardPins(def), functions: map[string]fwFunction{},
+		globals: map[string]*fwVar{}, statics: map[*fwNode]*fwVar{},
+		i2cAddress: -1, i2cCursor: map[int]int{}, ledcPins: map[int]string{}, adcBits: firmwareDefaultADCBits(options.Board),
 	}
-
-	source := stripFirmwareComments(options.Source)
-	globals, err := state.loadProgram(source)
+	if state.avr {
+		state.intBits = 16
+	}
+	globals, err := state.loadProgram(stripFirmwareComments(options.Source))
 	if err != nil {
 		return nil, err
 	}
@@ -128,112 +162,278 @@ func runFirmwareLab(def *Definition, options FirmwareOptions) (*FirmwareRunResul
 	if !hasSetup && !hasLoop {
 		return nil, fmt.Errorf("Arduino source must define setup() or loop()")
 	}
-	if state.exec(globals) == fwAbort {
-		return finishFirmware(state), nil
+	state.exec(globals)
+	if hasSetup && !state.halted {
+		state.call("setup", nil)
 	}
-	if hasSetup {
-		if state.call("setup", nil) == fwAbort {
-			return finishFirmware(state), nil
-		}
-	}
-	for iteration := 0; iteration < options.Iterations && hasLoop; iteration++ {
-		if state.call("loop", nil) == fwAbort {
-			break
-		}
+	for iteration := 0; iteration < options.Iterations && hasLoop && !state.halted; iteration++ {
+		state.call("loop", nil)
 	}
 	return finishFirmware(state), nil
 }
 
+func isAVRBoard(board string) bool {
+	board = strings.ToLower(board)
+	for _, hint := range []string{":avr:", "atmega", "attiny", "uno", "nano", "mega", "leonardo", "micro"} {
+		if strings.Contains(board, hint) {
+			return !strings.Contains(board, "esp32") && !strings.Contains(board, "rp2040")
+		}
+	}
+	return false
+}
+
 func finishFirmware(state *firmwareRuntimeState) *FirmwareRunResult {
 	result := state.result
-	if state.serialLine != "" {
-		result.SerialOutput = append(result.SerialOutput, state.serialLine)
-		state.serialLine = ""
+	if state.serialLine.Len() > 0 {
+		result.SerialOutput = append(result.SerialOutput, state.serialLine.String())
 	}
-	pins := firmwareBoardPins(nil)
-	for key, value := range state.variables {
-		if _, isPin := pins[key]; isPin || strings.HasPrefix(key, "PIN_") {
-			continue
+	report := func(name string, value fwValue) {
+		if value.t.kind != fwInt && value.t.kind != fwFloat {
+			return
 		}
-		result.Variables[key] = roundFloat(value, 6)
+		number := value.number()
+		if math.IsNaN(number) || math.IsInf(number, 0) {
+			result.Warnings = appendUnique(result.Warnings, fmt.Sprintf("variable %s ended as %s and is left out of variables", name, arduinoFloat(number, 2)))
+			return
+		}
+		result.Variables[name] = roundFloat(number, 6)
+	}
+	for node, variable := range state.statics {
+		report(node.text, variable.value)
+	}
+	for name, text := range state.macros {
+		if value, err := state.numberLiteral(text); err == nil && text != "" {
+			report(name, value)
+		}
+	}
+	for name, variable := range state.globals {
+		report(name, variable.value)
+	}
+	if state.timeRead && result.DurationUS == 0 {
+		result.Warnings = appendUnique(result.Warnings, "millis() and micros() stayed at 0: simulated time only advances through delay()")
+	}
+	sort.Strings(result.Warnings)
+	if result.Status == "passed" && result.Unsupported > 0 {
+		result.Status = "warning"
 	}
 	return result
 }
 
-// loadProgram removes preprocessor lines and function definitions, records
-// #define constants and functions, and returns the remaining top-level
-// statements (global declarations) to run before setup().
+// ---- program structure ----
+
+// loadProgram runs the preprocessor, records functions, and returns the
+// remaining top-level statements (global declarations) to run before setup().
 func (s *firmwareRuntimeState) loadProgram(source string) ([]fwStmt, error) {
-	lines := strings.Split(source, "\n")
-	kept := make([]string, 0, len(lines))
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") {
-			if match := firmwareDefinePattern.FindStringSubmatch(trimmed); match != nil {
-				s.variables[match[1]] = s.eval(match[2])
-			}
-			kept = append(kept, "")
-			continue
-		}
-		kept = append(kept, line)
+	source, err := s.preprocess(source)
+	if err != nil {
+		return nil, err
 	}
-	source = strings.Join(kept, "\n")
-	var globals strings.Builder
-	cursor := 0
-	for _, loc := range firmwareFuncPattern.FindAllStringSubmatchIndex(source, -1) {
-		if loc[0] < cursor {
+	globals := []fwStmt{}
+	for i := skipSpace(source, 0); i < len(source); i = skipSpace(source, i) {
+		loc := firmwareFuncPattern.FindStringSubmatchIndex(source[i:])
+		if loc == nil {
+			stmt, next, err := s.parseStatement(source, i, 0)
+			if err != nil {
+				return nil, err
+			}
+			if stmt.kind != "" {
+				globals = append(globals, stmt)
+			}
+			i = next
 			continue
 		}
-		name := source[loc[2]:loc[3]]
-		params := source[loc[4]:loc[5]]
-		end := matchingBrace(source, loc[1]-1)
+		name := source[i+loc[4] : i+loc[5]]
+		open := i + loc[1] - 1
+		end := matchingBracket(source, open)
 		if end < 0 {
 			return nil, fmt.Errorf("function %s() has an unterminated body", name)
 		}
-		body, err := parseFirmwareBlock(source[loc[1]:end])
+		body, err := s.parseBlock(source[open+1:end], 0)
 		if err != nil {
 			return nil, fmt.Errorf("%s(): %w", name, err)
 		}
-		s.functions[name] = fwFunction{params: firmwareParams(params), body: body}
-		globals.WriteString(source[cursor:loc[0]])
-		cursor = end + 1
+		if _, exists := s.functions[name]; exists {
+			s.unsupported("function " + name + "() is defined more than once; overloads are not supported")
+		}
+		s.functions[name] = fwFunction{ret: s.parseType(source[i+loc[2] : i+loc[3]]), params: s.parseParams(source[i+loc[6] : i+loc[7]]), body: body}
+		i = end + 1
 	}
-	globals.WriteString(source[cursor:])
-	return parseFirmwareBlock(globals.String())
+	return globals, nil
 }
 
-func firmwareParams(raw string) []string {
-	out := []string{}
-	for _, part := range strings.Split(raw, ",") {
-		fields := strings.Fields(strings.NewReplacer("&", " ", "*", " ").Replace(part))
-		if len(fields) == 0 || (len(fields) == 1 && fields[0] == "void") {
+// preprocess handles #define and conditional blocks and blanks directives.
+func (s *firmwareRuntimeState) preprocess(source string) (string, error) {
+	defined := map[string]bool{"ARDUINO": true, "ESP32": false}
+	board := strings.ToLower(s.options.Board)
+	if strings.HasPrefix(board, "esp32") {
+		defined["ESP32"], defined["ARDUINO_ARCH_ESP32"] = true, true
+	}
+	if s.avr {
+		defined["__AVR__"], defined["ARDUINO_ARCH_AVR"] = true, true
+	}
+	if board == "rp2040" {
+		defined["ARDUINO_ARCH_RP2040"] = true
+	}
+	isDefined := func(name string) bool {
+		_, macro := s.macros[name]
+		return macro || defined[name]
+	}
+	// One entry per open #if: whether its branch is active, whether an
+	// earlier branch was taken, and whether the enclosing code is active.
+	type branch struct{ active, taken, outer bool }
+	stack := []branch{}
+	active := func() bool { return len(stack) == 0 || stack[len(stack)-1].active }
+	lines := strings.Split(strings.ReplaceAll(source, "\\\n", " "), "\n")
+	for i, line := range lines {
+		text := strings.TrimSpace(line)
+		if !strings.HasPrefix(text, "#") {
+			if !active() {
+				lines[i] = ""
+			}
 			continue
 		}
-		out = append(out, fields[len(fields)-1])
+		lines[i] = ""
+		text = "#" + strings.TrimSpace(text[1:])
+		word, rest, _ := strings.Cut(text, " ")
+		rest = strings.TrimSpace(rest)
+		switch word {
+		case "#if", "#ifdef", "#ifndef":
+			ok := false
+			if active() {
+				switch word {
+				case "#ifdef":
+					ok = isDefined(rest)
+				case "#ifndef":
+					ok = !isDefined(rest)
+				default:
+					ok = s.condition(rest, isDefined)
+				}
+			}
+			stack = append(stack, branch{active: ok, taken: ok, outer: active()})
+		case "#elif", "#else", "#endif":
+			if len(stack) == 0 {
+				return "", fmt.Errorf("%s without #if", word)
+			}
+			top := &stack[len(stack)-1]
+			switch {
+			case word == "#endif":
+				stack = stack[:len(stack)-1]
+			case !top.outer || top.taken:
+				top.active = false
+			default:
+				top.active = word == "#else" || s.condition(rest, isDefined)
+				top.taken = top.active
+			}
+		case "#define":
+			if !active() {
+				continue
+			}
+			// Function-like macros do not match; calls to them count as
+			// unsupported where they run.
+			if match := firmwareDefinePattern.FindStringSubmatch(text); match != nil {
+				s.macros[match[1]] = strings.TrimSpace(match[2])
+			}
+		case "#undef":
+			if active() {
+				s.unsupported("unsupported directive: #undef")
+			}
+		}
+	}
+	if len(stack) > 0 {
+		return "", fmt.Errorf("#if without #endif")
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+// condition evaluates an #if expression; unknown names are 0, as in C++.
+func (s *firmwareRuntimeState) condition(text string, isDefined func(string) bool) bool {
+	text = firmwareDefinedPattern.ReplaceAllStringFunc(text, func(match string) string {
+		parts := firmwareDefinedPattern.FindStringSubmatch(match)
+		if isDefined(parts[1] + parts[2]) {
+			return "1"
+		}
+		return "0"
+	})
+	node := s.parseCode(text, true)
+	var constant func(*fwNode) bool
+	constant = func(n *fwNode) bool {
+		if n.op == "var" {
+			value := int64(0)
+			if isDefined(n.text) {
+				value = 1
+			}
+			*n = fwNode{op: "num", val: fwIntValue(fwLong, value)}
+		}
+		if n.op != "num" && n.op != "unary" && n.op != "binary" && n.op != "ternary" {
+			return false
+		}
+		for _, kid := range n.kids {
+			if !constant(kid) {
+				return false
+			}
+		}
+		return true
+	}
+	if node == nil || !constant(node) {
+		s.unsupported("unsupported #if condition: " + shortLabel(text, 80))
+		return false
+	}
+	return s.truth(s.eval(node))
+}
+
+// parseType reads a return or parameter type; unknown types are opaque.
+func (s *firmwareRuntimeState) parseType(text string) fwType {
+	tokens, err := s.tokenize(text)
+	if err == nil {
+		tokens, err = s.expandMacros(tokens, nil)
+	}
+	kept := tokens[:0]
+	for _, token := range tokens {
+		if token.text != "IRAM_ATTR" && token.text != "ICACHE_RAM_ATTR" {
+			kept = append(kept, token)
+		}
+	}
+	p := &fwParser{tokens: kept, state: s}
+	if t, ok := p.typeName(); err == nil && ok && p.pos == len(kept) {
+		return t
+	}
+	return fwType{kind: fwObject, opaque: true}
+}
+
+func (s *firmwareRuntimeState) parseParams(raw string) []fwParam {
+	out := []fwParam{}
+	for _, part := range splitFirmwareTopLevel(raw, ',') {
+		part = strings.TrimSpace(part)
+		if part == "" || part == "void" {
+			continue
+		}
+		declared, value, _ := strings.Cut(part, "=")
+		declared = strings.TrimSpace(declared)
+		start := len(declared)
+		for start > 0 && isFirmwareWordByte(declared[start-1]) {
+			start--
+		}
+		param := fwParam{name: declared[start:], typ: s.parseType(declared[:start]), value: s.parseCode(value, true)}
+		out = append(out, param)
 	}
 	return out
 }
 
-// matchingBrace returns the index of the brace closing the one at open,
-// ignoring braces inside string and character literals.
-func matchingBrace(src string, open int) int {
-	depth, quoted := 0, byte(0)
+// matchingBracket returns the index of the bracket closing the one at open,
+// ignoring brackets inside string and character literals.
+func matchingBracket(src string, open int) int {
+	left, right := src[open], byte('}')
+	if left == '(' {
+		right = ')'
+	}
+	depth := 0
 	for i := open; i < len(src); i++ {
-		c := src[i]
-		if quoted != 0 {
-			if c == '\\' {
-				i++
-			} else if c == quoted {
-				quoted = 0
-			}
-			continue
-		}
-		switch c {
+		switch src[i] {
 		case '"', '\'':
-			quoted = c
-		case '{':
+			i = skipFirmwareLiteral(src, i)
+		case left:
 			depth++
-		case '}':
+		case right:
 			depth--
 			if depth == 0 {
 				return i
@@ -243,42 +443,21 @@ func matchingBrace(src string, open int) int {
 	return -1
 }
 
-func matchingParen(src string, open int) int {
-	depth, quoted := 0, byte(0)
-	for i := open; i < len(src); i++ {
-		c := src[i]
-		if quoted != 0 {
-			if c == '\\' {
-				i++
-			} else if c == quoted {
-				quoted = 0
-			}
-			continue
-		}
-		switch c {
-		case '"', '\'':
-			quoted = c
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				return i
-			}
+// skipFirmwareLiteral returns the index of the quote closing the one at i.
+func skipFirmwareLiteral(src string, i int) int {
+	quote := src[i]
+	for i++; i < len(src) && src[i] != quote && src[i] != '\n'; i++ {
+		if src[i] == '\\' {
+			i++
 		}
 	}
-	return -1
+	return i
 }
 
-func parseFirmwareBlock(src string) ([]fwStmt, error) {
+func (s *firmwareRuntimeState) parseBlock(src string, depth int) ([]fwStmt, error) {
 	out := []fwStmt{}
-	i := 0
-	for {
-		i = skipSpace(src, i)
-		if i >= len(src) {
-			return out, nil
-		}
-		stmt, next, err := parseFirmwareStatement(src, i)
+	for i := skipSpace(src, 0); i < len(src); i = skipSpace(src, i) {
+		stmt, next, err := s.parseStatement(src, i, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -287,6 +466,7 @@ func parseFirmwareBlock(src string) ([]fwStmt, error) {
 		}
 		i = next
 	}
+	return out, nil
 }
 
 func skipSpace(src string, i int) int {
@@ -301,10 +481,13 @@ func keywordAt(src string, i int, word string) bool {
 		return false
 	}
 	end := i + len(word)
-	return end >= len(src) || !(src[end] == '_' || src[end] >= 'a' && src[end] <= 'z' || src[end] >= 'A' && src[end] <= 'Z' || src[end] >= '0' && src[end] <= '9')
+	return end >= len(src) || !isFirmwareWordByte(src[end])
 }
 
-func parseFirmwareStatement(src string, i int) (fwStmt, int, error) {
+func (s *firmwareRuntimeState) parseStatement(src string, i, depth int) (fwStmt, int, error) {
+	if depth > firmwareMaxNesting {
+		return fwStmt{}, 0, fmt.Errorf("statements are nested more than %d levels deep", firmwareMaxNesting)
+	}
 	i = skipSpace(src, i)
 	if i >= len(src) {
 		return fwStmt{}, i, nil
@@ -313,42 +496,44 @@ func parseFirmwareStatement(src string, i int) (fwStmt, int, error) {
 		return fwStmt{}, i + 1, nil
 	}
 	if src[i] == '{' {
-		end := matchingBrace(src, i)
+		end := matchingBracket(src, i)
 		if end < 0 {
 			return fwStmt{}, 0, fmt.Errorf("unterminated block")
 		}
-		body, err := parseFirmwareBlock(src[i+1 : end])
+		body, err := s.parseBlock(src[i+1:end], depth+1)
 		return fwStmt{kind: "block", body: body}, end + 1, err
 	}
-	for _, kw := range []string{"if", "while", "for"} {
+	for _, kw := range []string{"if", "while", "for", "switch"} {
 		if !keywordAt(src, i, kw) {
 			continue
 		}
-		j := skipSpace(src, i+len(kw))
-		if j >= len(src) || src[j] != '(' {
-			return fwStmt{}, 0, fmt.Errorf("%s needs a parenthesised condition", kw)
-		}
-		end := matchingParen(src, j)
-		if end < 0 {
-			return fwStmt{}, 0, fmt.Errorf("unterminated %s condition", kw)
-		}
-		header := src[j+1 : end]
-		body, next, err := parseFirmwareStatement(src, end+1)
+		header, end, err := parenthesised(src, i+len(kw), kw)
 		if err != nil {
 			return fwStmt{}, 0, err
 		}
-		stmt := fwStmt{kind: kw, cond: strings.TrimSpace(header), body: []fwStmt{body}}
+		body, next, err := s.parseStatement(src, end+1, depth+1)
+		if err != nil {
+			return fwStmt{}, 0, err
+		}
+		stmt := fwStmt{kind: kw, body: []fwStmt{body}}
 		if kw == "for" {
 			parts := splitFirmwareTopLevel(header, ';')
 			if len(parts) != 3 {
-				return fwStmt{}, 0, fmt.Errorf("for needs init; condition; step")
+				return fwStmt{kind: "simple", node: &fwNode{op: "bad", text: shortLabel("for ("+header+")", 80)}}, next, nil
 			}
-			stmt.init, stmt.cond, stmt.post = strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1]), strings.TrimSpace(parts[2])
+			stmt.init, stmt.node, stmt.post = s.parseCode(parts[0], false), s.parseCode(parts[1], true), s.parseCode(parts[2], true)
+			return stmt, next, nil
+		}
+		if stmt.node = s.parseCode(header, true); stmt.node == nil {
+			return fwStmt{}, 0, fmt.Errorf("%s needs a condition", kw)
+		}
+		if kw == "switch" && body.kind == "block" {
+			stmt.body = body.body
 		}
 		if kw == "if" {
 			k := skipSpace(src, next)
 			if keywordAt(src, k, "else") {
-				alt, after, err := parseFirmwareStatement(src, k+len("else"))
+				alt, after, err := s.parseStatement(src, k+len("else"), depth+1)
 				if err != nil {
 					return fwStmt{}, 0, err
 				}
@@ -358,69 +543,101 @@ func parseFirmwareStatement(src string, i int) (fwStmt, int, error) {
 		}
 		return stmt, next, nil
 	}
-	// Simple statement: read to the terminating semicolon.
-	depth, quoted := 0, byte(0)
-	for j := i; j < len(src); j++ {
-		c := src[j]
-		if quoted != 0 {
-			if c == '\\' {
-				j++
-			} else if c == quoted {
-				quoted = 0
-			}
-			continue
+	if keywordAt(src, i, "do") {
+		body, next, err := s.parseStatement(src, i+2, depth+1)
+		if err != nil {
+			return fwStmt{}, 0, err
 		}
-		switch c {
+		next = skipSpace(src, next)
+		if !keywordAt(src, next, "while") {
+			return fwStmt{}, 0, fmt.Errorf("do needs a while condition")
+		}
+		header, end, err := parenthesised(src, next+len("while"), "while")
+		if err != nil {
+			return fwStmt{}, 0, err
+		}
+		return fwStmt{kind: "do", node: s.parseCode(header, true), body: []fwStmt{body}}, end + 1, nil
+	}
+	if keywordAt(src, i, "case") || keywordAt(src, i, "default") {
+		for j := i; j < len(src); j++ {
+			switch src[j] {
+			case '"', '\'':
+				j = skipFirmwareLiteral(src, j)
+			case ':':
+				return fwStmt{kind: "case", node: s.parseCode(strings.TrimPrefix(src[i:j], "case"), true), init: defaultLabel(src[i:j])}, j + 1, nil
+			}
+		}
+		return fwStmt{}, 0, fmt.Errorf("case label without a colon")
+	}
+	// Simple statement: read to the terminating semicolon. A closing brace
+	// ends definitions this runtime does not support, such as methods.
+	nested := 0
+	for j := i; j < len(src); j++ {
+		switch src[j] {
 		case '"', '\'':
-			quoted = c
-		case '(', '[':
-			depth++
+			j = skipFirmwareLiteral(src, j)
+		case '(', '[', '{':
+			nested++
 		case ')', ']':
-			depth--
+			nested--
+		case '}':
+			nested--
+			if next := skipSpace(src, j+1); nested == 0 && (next >= len(src) || !strings.ContainsRune(";,).", rune(src[next]))) {
+				return s.simpleStatement(src[i : j+1]), j + 1, nil
+			}
 		case ';':
-			if depth == 0 {
-				return simpleFirmwareStatement(src[i:j]), j + 1, nil
+			if nested <= 0 {
+				return s.simpleStatement(src[i:j]), j + 1, nil
 			}
 		}
 	}
-	return simpleFirmwareStatement(src[i:]), len(src), nil
+	return s.simpleStatement(src[i:]), len(src), nil
 }
 
-func simpleFirmwareStatement(text string) fwStmt {
+// defaultLabel marks the default label of a switch.
+func defaultLabel(label string) *fwNode {
+	if strings.TrimSpace(label) == "default" {
+		return &fwNode{op: "num"}
+	}
+	return nil
+}
+
+func parenthesised(src string, i int, keyword string) (string, int, error) {
+	i = skipSpace(src, i)
+	if i >= len(src) || src[i] != '(' {
+		return "", 0, fmt.Errorf("%s needs a parenthesised condition", keyword)
+	}
+	end := matchingBracket(src, i)
+	if end < 0 {
+		return "", 0, fmt.Errorf("unterminated %s condition", keyword)
+	}
+	return src[i+1 : end], end, nil
+}
+
+func (s *firmwareRuntimeState) simpleStatement(text string) fwStmt {
 	text = strings.TrimSpace(text)
 	switch {
-	case text == "":
-		return fwStmt{}
-	case text == "break":
-		return fwStmt{kind: "break"}
-	case text == "continue":
-		return fwStmt{kind: "continue"}
-	case text == "return":
-		return fwStmt{kind: "return"}
-	case strings.HasPrefix(text, "return "), strings.HasPrefix(text, "return("):
-		return fwStmt{kind: "return", text: strings.TrimSpace(strings.TrimPrefix(text, "return"))}
+	case text == "break" || text == "continue":
+		return fwStmt{kind: text}
+	case keywordAt(text, 0, "return"):
+		return fwStmt{kind: "return", node: s.parseCode(text[len("return"):], true)}
 	}
-	return fwStmt{kind: "simple", text: text}
+	node := s.parseCode(text, false)
+	if node == nil {
+		return fwStmt{}
+	}
+	return fwStmt{kind: "simple", node: node}
 }
 
 func splitFirmwareTopLevel(body string, sep byte) []string {
-	out, start, depth, quoted := []string{}, 0, 0, byte(0)
+	out, start, depth := []string{}, 0, 0
 	for i := 0; i < len(body); i++ {
-		c := body[i]
-		if quoted != 0 {
-			if c == '\\' {
-				i++
-			} else if c == quoted {
-				quoted = 0
-			}
-			continue
-		}
-		switch c {
+		switch body[i] {
 		case '"', '\'':
-			quoted = c
-		case '(':
+			i = skipFirmwareLiteral(body, i)
+		case '(', '[', '{':
 			depth++
-		case ')':
+		case ')', ']', '}':
 			depth--
 		case sep:
 			if depth == 0 {
@@ -432,17 +649,39 @@ func splitFirmwareTopLevel(body string, sep byte) []string {
 	return append(out, body[start:])
 }
 
+// ---- execution ----
+
+func (s *firmwareRuntimeState) unsupported(what string) {
+	s.result.Unsupported++
+	if len(s.result.Warnings) < 100 {
+		s.result.Warnings = appendUnique(s.result.Warnings, what)
+	}
+}
+
+func (s *firmwareRuntimeState) fail(why string) {
+	s.result.Status = "failed"
+	s.result.Warnings = appendUnique(s.result.Warnings, why)
+	s.halted = true
+}
+
 func (s *firmwareRuntimeState) budget() bool {
 	if s.halted {
 		return false
 	}
 	s.result.Statements++
 	if s.result.Statements > firmwareMaxStatements {
-		s.result.Status = "failed"
-		s.result.Warnings = appendUnique(s.result.Warnings, fmt.Sprintf("statement budget of %d exceeded; the sketch may loop forever without delay()", firmwareMaxStatements))
-		return false
+		s.fail(fmt.Sprintf("statement budget of %d exceeded; the sketch may loop forever without delay()", firmwareMaxStatements))
 	}
-	return true
+	return !s.halted
+}
+
+// spend bounds the work of long expressions and text, so the time a run may
+// take does not depend on how the sketch is written.
+func (s *firmwareRuntimeState) spend(amount int) {
+	s.work += amount
+	if s.work > firmwareMaxWork && !s.halted {
+		s.fail("the sketch needs more work than the simulation allows; shorten its loops or expressions")
+	}
 }
 
 func (s *firmwareRuntimeState) exec(stmts []fwStmt) fwSignal {
@@ -450,489 +689,947 @@ func (s *firmwareRuntimeState) exec(stmts []fwStmt) fwSignal {
 		if !s.budget() {
 			return fwAbort
 		}
-		switch stmt.kind {
-		case "block":
-			if sig := s.exec(stmt.body); sig != fwNone {
-				return sig
-			}
-		case "if":
-			branch := stmt.alt
-			if s.eval(stmt.cond) != 0 {
-				branch = stmt.body
-			}
-			if sig := s.exec(branch); sig != fwNone {
-				return sig
-			}
-		case "while":
-			for s.eval(stmt.cond) != 0 {
-				sig := s.exec(stmt.body)
-				if sig == fwBreak {
-					break
-				}
-				if sig == fwReturn || sig == fwAbort {
-					return sig
-				}
-				if !s.budget() {
-					return fwAbort
-				}
-			}
-		case "for":
-			if stmt.init != "" {
-				s.simple(stmt.init)
-			}
-			for stmt.cond == "" || s.eval(stmt.cond) != 0 {
-				sig := s.exec(stmt.body)
-				if sig == fwBreak {
-					break
-				}
-				if sig == fwReturn || sig == fwAbort {
-					return sig
-				}
-				if stmt.post != "" {
-					s.simple(stmt.post)
-				}
-				if !s.budget() {
-					return fwAbort
-				}
-			}
-		case "break":
-			return fwBreak
-		case "continue":
-			return fwContinue
-		case "return":
-			if stmt.text != "" {
-				s.returned = s.eval(stmt.text)
-			}
-			return fwReturn
-		case "simple":
-			s.simple(stmt.text)
-			if s.result.Status == "failed" {
-				return fwAbort
-			}
+		sig := s.execStatement(stmt)
+		if s.halted {
+			return fwAbort
+		}
+		if sig != fwNone {
+			return sig
 		}
 	}
 	return fwNone
 }
 
-func (s *firmwareRuntimeState) call(name string, args []float64) fwSignal {
-	fn, ok := s.functions[name]
-	if !ok {
-		return fwNone
+func (s *firmwareRuntimeState) scoped(run func() fwSignal) fwSignal {
+	s.scopes = append(s.scopes, map[string]*fwVar{})
+	defer func() { s.scopes = s.scopes[:len(s.scopes)-1] }()
+	return run()
+}
+
+func (s *firmwareRuntimeState) execStatement(stmt fwStmt) fwSignal {
+	switch stmt.kind {
+	case "block":
+		return s.scoped(func() fwSignal { return s.exec(stmt.body) })
+	case "if":
+		branch := stmt.alt
+		if s.truth(s.eval(stmt.node)) {
+			branch = stmt.body
+		}
+		if s.halted {
+			return fwAbort
+		}
+		return s.scoped(func() fwSignal { return s.exec(branch) })
+	case "while", "do", "for":
+		return s.scoped(func() fwSignal {
+			s.eval(stmt.init)
+			for first := true; first && stmt.kind == "do" || stmt.node == nil && stmt.kind == "for" || s.truth(s.eval(stmt.node)); first = false {
+				if !s.budget() {
+					return fwAbort
+				}
+				sig := s.scoped(func() fwSignal { return s.exec(stmt.body) })
+				if sig == fwBreak {
+					break
+				}
+				if sig == fwReturn || sig == fwAbort {
+					return sig
+				}
+				s.eval(stmt.post)
+			}
+			return fwNone
+		})
+	case "switch":
+		value := s.eval(stmt.node)
+		start := -1
+		for i, label := range stmt.body {
+			if label.kind != "case" {
+				continue
+			}
+			if label.init != nil {
+				if start < 0 {
+					start = i
+				}
+			} else if s.truth(s.operate("==", value, s.eval(label.node))) {
+				start = i
+				break
+			}
+		}
+		if start < 0 {
+			return fwNone
+		}
+		sig := s.scoped(func() fwSignal { return s.exec(stmt.body[start:]) })
+		if sig == fwBreak {
+			return fwNone
+		}
+		return sig
+	case "break":
+		return fwBreak
+	case "continue":
+		return fwContinue
+	case "return":
+		s.returned = fwValue{t: fwType{kind: fwVoid}}
+		if stmt.node != nil {
+			s.returned = s.eval(stmt.node)
+		}
+		return fwReturn
+	case "simple":
+		s.eval(stmt.node)
 	}
+	return fwNone
+}
+
+// call runs a user function in its own scope: it sees its parameters, its
+// locals and the globals, never the caller's locals.
+func (s *firmwareRuntimeState) call(name string, args []fwValue) fwValue {
+	fn := s.functions[name]
+	void := fwValue{t: fwType{kind: fwVoid}}
 	if s.depth > 32 {
-		s.result.Status = "failed"
-		s.result.Warnings = appendUnique(s.result.Warnings, "call depth exceeds 32")
-		return fwAbort
+		s.fail("call depth exceeds 32")
+		return void
 	}
-	saved := map[string]*float64{}
+	if len(args) > len(fn.params) {
+		s.unsupported("too many arguments for " + name + "()")
+	}
+	locals := map[string]*fwVar{}
 	for i, param := range fn.params {
-		if old, exists := s.variables[param]; exists {
-			value := old
-			saved[param] = &value
-		} else {
-			saved[param] = nil
+		var value fwValue
+		switch {
+		case i < len(args):
+			value = args[i]
+		case param.value != nil:
+			value = s.eval(param.value)
+		default:
+			s.unsupported("missing argument for " + name + "()")
 		}
-		if i < len(args) {
-			s.variables[param] = args[i]
-		} else {
-			s.variables[param] = 0
+		if param.typ.ref && param.typ.kind != fwObject {
+			s.unsupported("unsupported reference parameter " + param.name + " of " + name + "()")
 		}
+		locals[param.name] = &fwVar{value: s.convert(value, param.typ)}
 	}
+	saved := s.scopes
+	s.scopes = []map[string]*fwVar{locals}
 	s.depth++
-	s.returned = 0
-	sig := s.exec(fn.body)
+	s.returned = void
+	s.exec(fn.body)
 	s.depth--
-	for param, old := range saved {
-		if old == nil {
-			delete(s.variables, param)
-		} else {
-			s.variables[param] = *old
-		}
+	s.scopes = saved
+	if fn.ret.kind == fwVoid || s.returned.t.kind == fwVoid || s.halted {
+		return void
 	}
-	if sig == fwAbort {
-		return fwAbort
-	}
-	return fwNone
+	return s.convert(s.returned, fn.ret)
 }
 
-func (s *firmwareRuntimeState) unsupported(what string) {
-	s.result.Unsupported++
-	s.result.Warnings = appendUnique(s.result.Warnings, what)
+func (s *firmwareRuntimeState) lookup(name string) *fwVar {
+	for i := len(s.scopes) - 1; i >= 0; i-- {
+		if variable, ok := s.scopes[i][name]; ok {
+			return variable
+		}
+	}
+	return s.globals[name]
 }
 
-func (s *firmwareRuntimeState) simple(text string) {
-	text = strings.TrimSpace(text)
-	if match := firmwareIncPattern.FindStringSubmatch(text); match != nil {
-		name, op := match[1], match[2]
-		if name == "" {
-			name, op = match[4], match[3]
-		}
-		if op == "++" {
-			s.variables[name]++
-		} else {
-			s.variables[name]--
-		}
-		return
+func (s *firmwareRuntimeState) constant(name string) (fwValue, bool) {
+	if pin, ok := s.pins[name]; ok {
+		return fwIntValue(s.intType(), int64(pin)), true
 	}
-	if match := firmwareDeclPattern.FindStringSubmatch(text); match != nil {
-		value := 0.0
-		if match[2] != "" {
-			value = s.eval(match[2])
-		}
-		s.variables[match[1]] = value
-		return
+	if value, ok := firmwareConstants[name]; ok {
+		return fwIntValue(s.intType(), value), true
 	}
-	if match := firmwareAssignPattern.FindStringSubmatch(text); match != nil {
-		name, op, value := match[1], match[2], s.eval(match[3])
-		current := s.variables[name]
-		switch op {
-		case "=":
-			current = value
-		case "+=":
-			current += value
-		case "-=":
-			current -= value
-		case "*=":
-			current *= value
-		case "/=":
-			if value != 0 {
-				current /= value
-			}
-		case "%=":
-			if int64(value) != 0 {
-				current = float64(int64(current) % int64(value))
-			}
-		case "|=":
-			current = float64(int64(current) | int64(value))
-		case "&=":
-			current = float64(int64(current) & int64(value))
-		}
-		s.variables[name] = current
-		return
-	}
-	if name, args, ok := splitFirmwareCall(text); ok {
-		s.callStatement(name, args)
-		return
-	}
-	if firmwareObjectPattern.MatchString(text) {
-		// Object declaration such as `DHT dht(PIN, DHT22)`: the virtual
-		// hardware needs no constructor state.
-		return
-	}
-	s.unsupported("unsupported statement: " + shortLabel(text, 80))
-}
-
-// splitFirmwareCall recognises `name(args)` where name may be dotted.
-func splitFirmwareCall(text string) (string, []string, bool) {
-	open := strings.IndexByte(text, '(')
-	if open <= 0 || !strings.HasSuffix(text, ")") || matchingParen(text, open) != len(text)-1 {
-		return "", nil, false
-	}
-	name := strings.TrimSpace(text[:open])
-	for i, r := range name {
-		if !(r == '_' || r == '.' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || i > 0 && r >= '0' && r <= '9') {
-			return "", nil, false
-		}
-	}
-	return name, splitFirmwareArgs(text[open+1 : len(text)-1]), true
-}
-
-func (s *firmwareRuntimeState) callStatement(name string, args []string) {
 	switch name {
-	case "Serial.begin":
-		s.result.SerialBaud = int(s.arg(args, 0))
-	case "Serial.print", "Serial.println":
-		s.serialLine += s.printable(args)
-		if name == "Serial.println" {
-			s.result.SerialOutput = append(s.result.SerialOutput, s.serialLine)
-			s.serialLine = ""
+	case "true", "Serial":
+		return fwBoolValue(true), true
+	case "false":
+		return fwBoolValue(false), true
+	case "PI", "M_PI":
+		return s.toFloat(math.Pi, s.doubleType().bits), true
+	case "LED_BUILTIN":
+		if pin := firmwareLEDPin(s.options.Board, s.avr); pin >= 0 {
+			return fwIntValue(s.intType(), int64(pin)), true
 		}
-	case "Serial.flush":
-	case "pinMode":
-		if len(args) >= 2 {
-			s.result.PinModes[s.pinKey(args[0])] = strings.ToUpper(strings.TrimSpace(args[1]))
+	}
+	if index, ok := analogPinIndex(name); ok {
+		if pin := s.analogPin(index); pin >= 0 {
+			return fwIntValue(s.intType(), int64(pin)), true
 		}
-	case "digitalWrite":
-		if len(args) >= 2 {
-			state := "low"
-			if s.eval(args[1]) != 0 {
-				state = "high"
+	}
+	if match := firmwareGPIONumPattern.FindStringSubmatch(name); match != nil {
+		pin, _ := strconv.ParseInt(match[1], 10, 64)
+		return fwIntValue(s.intType(), pin), true
+	}
+	return fwValue{}, false
+}
+
+func firmwareLEDPin(board string, avr bool) int {
+	switch board = strings.ToLower(board); {
+	case avr || board == "generic-arduino":
+		return 13
+	case board == "rp2040":
+		return 25
+	case board == "esp32":
+		return 2
+	}
+	return -1
+}
+
+func analogPinIndex(name string) (int, bool) {
+	if len(name) < 2 || len(name) > 3 || name[0] != 'A' {
+		return 0, false
+	}
+	index, err := strconv.Atoi(name[1:])
+	return index, err == nil && index >= 0
+}
+
+// analogPin is the pin number of A<index> on the selected board, or -1.
+func (s *firmwareRuntimeState) analogPin(index int) int {
+	switch board := strings.ToLower(s.options.Board); {
+	case strings.HasPrefix(board, "esp32s3"):
+		return index + 1
+	case strings.HasPrefix(board, "esp32c"):
+		return index
+	case strings.HasPrefix(board, "esp32"):
+		if pin, ok := map[int]int{0: 36, 3: 39, 4: 32, 5: 33, 6: 34, 7: 35}[index]; ok {
+			return pin
+		}
+		return -1
+	case board == "rp2040":
+		return index + 26
+	case strings.Contains(board, "mega") && !strings.Contains(board, "atmega328"):
+		return index + 54
+	}
+	return index + 14
+}
+
+func (s *firmwareRuntimeState) typeOf(node *fwNode) (fwType, bool) {
+	switch node.op {
+	case "num":
+		return node.val.t, true
+	case "cast":
+		return node.typ, true
+	case "var":
+		if variable := s.lookup(node.text); variable != nil {
+			return variable.value.t, true
+		}
+		value, ok := s.constant(node.text)
+		return value.t, ok
+	}
+	return fwType{}, false
+}
+
+func (s *firmwareRuntimeState) eval(node *fwNode) fwValue {
+	zero := fwValue{t: s.intType()}
+	if node == nil {
+		return zero
+	}
+	s.spend(1)
+	if s.halted {
+		return zero
+	}
+	switch node.op {
+	case "num":
+		return node.val
+	case "bad":
+		s.unsupported("unsupported code: " + node.text)
+		return zero
+	case "seq":
+		var last fwValue
+		for _, kid := range node.kids {
+			last = s.eval(kid)
+		}
+		return last
+	case "decl":
+		s.declare(node)
+		return zero
+	case "var":
+		if variable := s.lookup(node.text); variable != nil {
+			if variable.unset {
+				s.unsupported("variable " + node.text + " is read before it has a value")
+				variable.unset = false
 			}
-			s.result.PinStates[s.pinKey(args[0])] = state
+			return variable.value
 		}
-	case "analogWrite":
-		if len(args) >= 2 {
-			s.result.PinStates[s.pinKey(args[0])] = "pwm:" + strconv.Itoa(int(s.eval(args[1])))
+		if value, ok := s.constant(node.text); ok {
+			return value
 		}
-	case "delay":
-		s.result.DurationUS += int64(s.arg(args, 0) * 1_000)
-	case "delayMicroseconds":
-		s.result.DurationUS += int64(s.arg(args, 0))
-	case "WiFi.begin":
-		s.wifiBegun = true
-		s.result.DurationUS += 1_500_000 // association + DHCP on a typical AP
-	case "WiFi.mode", "WiFi.setHostname", "WiFi.setSleep", "WiFi.setAutoReconnect", "WiFi.persistent":
-	case "WiFi.disconnect":
-		s.wifiBegun = false
-	case "analogReadResolution":
-		if bits := int(s.arg(args, 0)); bits >= 9 && bits <= 16 {
-			s.adcBits = bits
+		s.unsupported("undefined identifier " + node.text)
+		return zero
+	case "assign", "incr", "postincr":
+		return s.assign(node)
+	case "cast":
+		return s.convert(s.eval(node.kids[0]), node.typ)
+	case "ternary":
+		picked, other := node.kids[1], node.kids[2]
+		if !s.truth(s.eval(node.kids[0])) {
+			picked, other = other, picked
 		}
-	case "analogSetAttenuation", "analogSetPinAttenuation", "analogSetWidth":
-	case "ledcSetup":
-		// v2 API: channel setup; the pin binding comes from ledcAttachPin.
-	case "ledcAttachPin":
-		if len(args) >= 2 {
-			s.ledcPins[int(s.eval(args[1]))] = s.pinKey(args[0])
+		value := s.eval(picked)
+		if t, ok := s.typeOf(other); ok && t != value.t && t.kind <= fwFloat && value.t.kind <= fwFloat {
+			return s.convert(value, s.common(t, value.t))
 		}
-	case "ledcAttach", "ledcAttachChannel":
-		// v3 API: ledcAttach(pin, freq, resolution) binds by pin.
-		if len(args) >= 1 {
-			pin := s.pinKey(args[0])
-			s.ledcPins[-1-int(s.eval(args[0]))] = pin
+		return value
+	case "unary":
+		value := s.eval(node.kids[0])
+		if node.text == "!" {
+			return fwBoolValue(!s.truth(value))
 		}
-	case "ledcWrite":
-		if len(args) >= 2 {
-			key := int(s.eval(args[0]))
-			pin, ok := s.ledcPins[key]
-			if !ok {
-				pin, ok = s.ledcPins[-1-key]
+		if value.t.kind == fwFloat && node.text != "~" {
+			if node.text == "-" {
+				value.f = -value.f
 			}
-			if !ok {
-				pin = s.pinKey(args[0])
-			}
-			s.result.PinStates[pin] = "pwm:" + strconv.Itoa(int(s.eval(args[1])))
+			return value
 		}
-	case "esp_sleep_enable_timer_wakeup", "esp_sleep_enable_ext0_wakeup", "esp_sleep_enable_ext1_wakeup", "gpio_wakeup_enable", "esp_sleep_enable_gpio_wakeup":
-		if name == "esp_sleep_enable_timer_wakeup" {
-			s.result.SleepWakeUS = int64(s.arg(args, 0))
+		switch node.text {
+		case "-":
+			return s.operate("-", zero, value)
+		case "~":
+			return s.operate("^", fwValue{t: s.intType(), i: -1}, value)
 		}
-	case "esp_deep_sleep_start", "esp_deep_sleep", "ESP.deepSleep":
-		if name != "esp_deep_sleep_start" {
-			s.result.SleepWakeUS = int64(s.arg(args, 0))
+		return s.operate("+", zero, value)
+	case "binary":
+		left := s.eval(node.kids[0])
+		switch node.text {
+		case "&&":
+			return fwBoolValue(s.truth(left) && s.truth(s.eval(node.kids[1])))
+		case "||":
+			return fwBoolValue(s.truth(left) || s.truth(s.eval(node.kids[1])))
 		}
-		s.result.DeepSleep = true
-		s.halted = true
-	case "ESP.restart", "esp_restart":
-		s.result.Restarted = true
-		s.halted = true
-	case "Wire.begin", "Wire.setClock":
-	case "Wire.beginTransmission":
-		s.i2cAddress = int(s.arg(args, 0))
-		s.i2cBytes = []int{}
-	case "Wire.write":
-		s.i2cBytes = append(s.i2cBytes, int(s.arg(args, 0)))
-	case "Wire.endTransmission":
-		status := "ack"
-		if !virtualI2CAddressPresent(s.result.VirtualDevices, s.i2cAddress) {
-			status = "nack"
-		}
-		s.result.I2CTransactions = append(s.result.I2CTransactions, I2CTransaction{TimeUS: s.result.DurationUS, Address: s.i2cAddress, Bytes: append([]int(nil), s.i2cBytes...), Status: status})
-		s.i2cAddress, s.i2cBytes = -1, nil
-	default:
-		if _, ok := s.functions[name]; ok {
-			values := make([]float64, len(args))
-			for i, arg := range args {
-				values[i] = s.eval(arg)
-			}
-			s.call(name, values)
+		return s.operate(node.text, left, s.eval(node.kids[1]))
+	case "method":
+		return s.textMethod(s.eval(node.kids[0]), node.text, node.kids[1:])
+	case "call":
+		return s.callNode(node)
+	}
+	return zero
+}
+
+func (s *firmwareRuntimeState) declare(node *fwNode) {
+	scope := s.globals
+	local := len(s.scopes) > 0
+	if local {
+		scope = s.scopes[len(s.scopes)-1]
+	}
+	if node.typ.static && local {
+		if variable, ok := s.statics[node]; ok {
+			scope[node.text] = variable
 			return
 		}
-		if strings.HasSuffix(name, ".begin") {
-			return // sensor and bus objects are ready immediately
-		}
-		// Expression statements such as `dht.readTemperature()` evaluate
-		// for their side effects (counting reads).
-		if _, ok := s.builtinValue(name, args); ok {
-			return
-		}
-		s.unsupported("unsupported call: " + name)
+	}
+	variable := &fwVar{unset: local && !node.typ.static && node.typ.kind <= fwFloat && len(node.kids) == 0}
+	zeroType := node.typ
+	zeroType.static = false
+	variable.value = fwValue{t: zeroType}
+	if len(node.kids) > 0 && !node.typ.opaque {
+		// A library object needs no constructor state.
+		variable.value = s.convert(s.eval(node.kids[0]), node.typ)
+	}
+	scope[node.text] = variable
+	if node.typ.static && local {
+		s.statics[node] = variable
 	}
 }
 
-func (s *firmwareRuntimeState) arg(args []string, index int) float64 {
-	if index >= len(args) {
-		return 0
-	}
-	return s.eval(args[index])
-}
-
-func (s *firmwareRuntimeState) pinKey(raw string) string {
-	raw = firmwarePin(raw)
-	if _, err := strconv.ParseFloat(raw, 64); err == nil {
-		return raw
-	}
-	if len(raw) >= 2 && raw[0] == 'A' {
-		if _, err := strconv.Atoi(raw[1:]); err == nil {
-			return raw
+func (s *firmwareRuntimeState) assign(node *fwNode) fwValue {
+	target := node.kids[0]
+	variable := s.lookup(target.text)
+	if variable == nil {
+		s.unsupported("assignment to undefined variable " + target.text)
+		if len(node.kids) > 1 {
+			return s.eval(node.kids[1])
 		}
+		return fwValue{t: s.intType()}
 	}
-	if value, ok := s.variables[raw]; ok {
-		return strconv.FormatInt(int64(value), 10)
-	}
-	if value, ok := firmwareConstants[raw]; ok {
-		return strconv.FormatInt(int64(value), 10)
-	}
-	return raw
-}
-
-func (s *firmwareRuntimeState) printable(args []string) string {
-	if len(args) == 0 {
-		return ""
-	}
-	value := strings.TrimSpace(args[0])
-	if strings.HasPrefix(value, `"`) && strings.HasSuffix(value, `"`) {
-		if decoded, err := strconv.Unquote(value); err == nil {
-			return decoded
-		}
-	}
-	number := s.eval(value)
-	if len(args) >= 2 {
-		if digits := int(s.eval(args[1])); digits >= 0 && digits <= 8 && !strings.EqualFold(strings.TrimSpace(args[1]), "HEX") {
-			return strconv.FormatFloat(number, 'f', digits, 64)
-		}
-	}
-	return strconv.FormatFloat(number, 'f', -1, 64)
-}
-
-// builtinValue evaluates Arduino calls that return a value.
-func (s *firmwareRuntimeState) builtinValue(name string, args []string) (float64, bool) {
-	lower := strings.ToLower(name)
+	before := variable.value
+	var value fwValue
 	switch {
-	case name == "digitalRead":
-		s.result.InputReads++
-		pin := s.pinKey(s.argText(args, 0))
-		if value, ok := s.options.DigitalInputs[pin]; ok {
-			if value != 0 {
-				return 1, true
-			}
-			return 0, true
-		}
-		if s.result.PinStates[pin] == "high" || s.result.PinModes[pin] == "INPUT_PULLUP" {
-			return 1, true
-		}
-		return 0, true
-	case name == "analogRead":
-		s.result.InputReads++
-		pin := s.pinKey(s.argText(args, 0))
-		if value, ok := s.options.AnalogInputs[pin]; ok {
-			return value, true
-		}
-		return float64(int(1) << (s.adcBits - 1)), true
-	case name == "millis":
-		return float64(s.result.DurationUS / 1_000), true
-	case name == "micros":
-		return float64(s.result.DurationUS), true
-	case strings.HasSuffix(lower, "readtemperature") || strings.HasSuffix(lower, "gettemperature"):
-		s.result.SensorReads++
-		return firstFirmwareValue(s.options.SensorValues, "temperature_c", "temperature"), true
-	case strings.HasSuffix(lower, "readhumidity") || strings.HasSuffix(lower, "gethumidity"):
-		s.result.SensorReads++
-		return firstFirmwareValue(s.options.SensorValues, "humidity_percent", "humidity"), true
-	case name == "Wire.read":
-		if len(s.i2cRead) == 0 {
-			return -1, true
-		}
-		b := s.i2cRead[0]
-		s.i2cRead = s.i2cRead[1:]
-		return float64(b), true
-	case name == "Wire.available":
-		return float64(len(s.i2cRead)), true
-	case name == "Wire.requestFrom":
-		return float64(s.i2cRequest(int(s.arg(args, 0)), int(s.arg(args, 1)))), true
-	case name == "WiFi.status":
-		if s.wifiBegun && s.options.WiFiAvailable() {
-			return firmwareConstants["WL_CONNECTED"], true
-		}
-		if s.wifiBegun {
-			return firmwareConstants["WL_NO_SSID_AVAIL"], true
-		}
-		return firmwareConstants["WL_DISCONNECTED"], true
-	case name == "WiFi.RSSI":
-		if s.wifiBegun && s.options.WiFiAvailable() {
-			return -58, true
-		}
-		return 0, true
-	case name == "analogReadMilliVolts":
-		s.result.InputReads++
-		pin := s.pinKey(s.argText(args, 0))
-		if value, ok := s.options.AnalogInputs[pin]; ok {
-			return math.Round(value * 3300 / float64(int(1)<<s.adcBits-1)), true
-		}
-		return 1650, true
-	case name == "touchRead":
-		s.result.InputReads++
-		pin := s.pinKey(s.argText(args, 0))
-		if value, ok := s.options.AnalogInputs[pin]; ok {
-			return value, true
-		}
-		return 60, true
-	case name == "temperatureRead":
-		return firstFirmwareValue(s.options.SensorValues, "chip_temperature_c", "temperature_c") + 10, true
-	case name == "ESP.getFreeHeap" || name == "esp_get_free_heap_size":
-		return 250_000, true
-	case name == "ESP.getChipCores":
-		if s.options.Board == "esp32c3" {
-			return 1, true
-		}
-		return 2, true
-	case name == "ESP.getCpuFreqMHz" || name == "getCpuFrequencyMhz":
-		if s.options.Board == "esp32c3" {
-			return 160, true
-		}
-		return 240, true
-	case name == "esp_random" || name == "random":
-		// Deterministic: runs must be reproducible.
-		return 4, true
-	case name == "Serial.available":
-		return 0, true
-	case name == "map" && len(args) == 5:
-		x, inLo, inHi, outLo, outHi := s.eval(args[0]), s.eval(args[1]), s.eval(args[2]), s.eval(args[3]), s.eval(args[4])
-		if inHi == inLo {
-			return outLo, true
-		}
-		return math.Trunc((x-inLo)*(outHi-outLo)/(inHi-inLo) + outLo), true
-	case name == "constrain" && len(args) == 3:
-		return math.Max(s.eval(args[1]), math.Min(s.eval(args[2]), s.eval(args[0]))), true
-	case name == "min" && len(args) == 2:
-		return math.Min(s.eval(args[0]), s.eval(args[1])), true
-	case name == "max" && len(args) == 2:
-		return math.Max(s.eval(args[0]), s.eval(args[1])), true
-	case name == "abs" || name == "fabs":
-		return math.Abs(s.arg(args, 0)), true
-	case name == "sqrt":
-		return math.Sqrt(s.arg(args, 0)), true
-	case name == "pow" && len(args) == 2:
-		return math.Pow(s.eval(args[0]), s.eval(args[1])), true
-	case name == "round":
-		return math.Round(s.arg(args, 0)), true
-	case name == "floor":
-		return math.Floor(s.arg(args, 0)), true
-	case name == "ceil":
-		return math.Ceil(s.arg(args, 0)), true
-	case name == "isnan":
-		return boolFloat(math.IsNaN(s.arg(args, 0))), true
+	case node.op != "assign":
+		before = s.eval(target)
+		value = s.operate(node.text, before, fwIntValue(s.intType(), 1))
+	case node.text != "":
+		right := s.eval(node.kids[1])
+		value = s.operate(node.text, s.eval(target), right)
+	default:
+		value = s.eval(node.kids[1])
 	}
-	if fn, ok := s.functions[name]; ok {
-		_ = fn
-		values := make([]float64, len(args))
+	variable.value = s.convert(value, variable.value.t)
+	variable.unset = false
+	if node.op == "postincr" {
+		return before
+	}
+	return variable.value
+}
+
+// makeString joins two pieces of text within the size a board could hold.
+func (s *firmwareRuntimeState) makeString(left, right string) fwValue {
+	if len(left)+len(right) > firmwareMaxTextBytes {
+		s.unsupported(fmt.Sprintf("a String grew past %d bytes", firmwareMaxTextBytes))
+		return fwStringValue(left)
+	}
+	s.spend((len(left) + len(right)) / 16)
+	return fwStringValue(left + right)
+}
+
+func (s *firmwareRuntimeState) serial(text string) {
+	s.serialBytes += len(text)
+	if s.serialBytes > firmwareMaxSerialBytes {
+		s.fail(fmt.Sprintf("serial output exceeds %d bytes", firmwareMaxSerialBytes))
+		return
+	}
+	for {
+		line, rest, found := strings.Cut(text, "\n")
+		s.serialLine.WriteString(line)
+		if !found {
+			return
+		}
+		s.result.SerialOutput = append(s.result.SerialOutput, strings.TrimSuffix(s.serialLine.String(), "\r"))
+		s.serialLine.Reset()
+		text = rest
+	}
+}
+
+func (s *firmwareRuntimeState) advance(us int64) { s.result.DurationUS += us }
+
+// ---- calls ----
+
+func (s *firmwareRuntimeState) callNode(node *fwNode) fwValue {
+	name, args := node.text, node.kids
+	if _, ok := s.functions[name]; ok {
+		values := make([]fwValue, len(args))
 		for i, arg := range args {
 			values[i] = s.eval(arg)
 		}
-		s.call(name, values)
-		return s.returned, true
+		return s.call(name, values)
 	}
-	if len(name) > 0 && name[0] >= 'A' && name[0] <= 'Z' && !strings.Contains(name, ".") {
-		return 0, true // constructor such as Adafruit_SHTC3()
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+		if variable := s.lookup(name[:dot]); variable != nil && variable.value.t.kind == fwText {
+			return s.textMethod(variable.value, name[dot+1:], args)
+		}
 	}
-	return 0, false
+	if value, ok := s.builtin(name, args); ok {
+		return value
+	}
+	s.unsupported("unsupported call: " + name)
+	return fwValue{t: s.intType()}
 }
 
-func (s *firmwareRuntimeState) argText(args []string, index int) string {
-	if index >= len(args) {
+func (s *firmwareRuntimeState) textMethod(value fwValue, name string, args []*fwNode) fwValue {
+	if value.t.kind != fwText || value.t.literal {
+		s.unsupported("unsupported call: " + name)
+		return fwValue{t: s.intType()}
+	}
+	text := value.s
+	number := func(i int) int { return int(max(-1, min(s.integer(args[i], fwLong), firmwareMaxTextBytes+1))) }
+	other := func() string { t, _ := s.textOf(s.eval(args[0])); return t }
+	switch key := name + "/" + strconv.Itoa(len(args)); key {
+	case "length/0":
+		return fwIntValue(fwType{kind: fwInt, bits: s.intBits, unsigned: true}, int64(len(text)))
+	case "isEmpty/0":
+		return fwBoolValue(text == "")
+	case "c_str/0":
+		return fwValue{t: fwType{kind: fwText, literal: true}, s: text}
+	case "equals/1":
+		return fwBoolValue(text == other())
+	case "startsWith/1":
+		return fwBoolValue(strings.HasPrefix(text, other()))
+	case "endsWith/1":
+		return fwBoolValue(strings.HasSuffix(text, other()))
+	case "indexOf/1":
+		return fwIntValue(s.intType(), int64(strings.Index(text, other())))
+	case "charAt/1":
+		if i := number(0); i >= 0 && i < len(text) {
+			return fwIntValue(s.charType(), int64(text[i]))
+		}
+		return fwIntValue(s.charType(), 0)
+	case "substring/1", "substring/2":
+		from, to := number(0), len(text)
+		if len(args) == 2 {
+			to = min(number(1), len(text))
+		}
+		if from < 0 || to < 0 {
+			break
+		}
+		if from > to {
+			from, to = to, from
+		}
+		return fwStringValue(text[min(from, len(text)):to])
+	case "toInt/0":
+		digits := strings.TrimLeft(text, " \t\r\n")
+		end := 0
+		for end < len(digits) && (digits[end] >= '0' && digits[end] <= '9' || end == 0 && (digits[end] == '-' || digits[end] == '+')) {
+			end++
+		}
+		parsed, _ := strconv.ParseInt(digits[:end], 10, 64)
+		return fwIntValue(fwLong, parsed)
+	}
+	s.unsupported("unsupported String call: " + name)
+	return fwValue{t: s.intType()}
+}
+
+func (s *firmwareRuntimeState) integer(node *fwNode, t fwType) int64 {
+	return s.convert(s.eval(node), t).i
+}
+
+func (s *firmwareRuntimeState) float(node *fwNode) float64 {
+	return s.convert(s.eval(node), s.doubleType()).f
+}
+
+// pinKey is the key of a pin in pin_modes, pin_states and the input options:
+// the name for A0-style pins, otherwise the number.
+func (s *firmwareRuntimeState) pinKey(node *fwNode) string {
+	if node.op == "var" && s.lookup(node.text) == nil {
+		if _, ok := analogPinIndex(node.text); ok {
+			return node.text
+		}
+	}
+	return strconv.FormatInt(s.integer(node, s.intType()), 10)
+}
+
+// pinInput finds the configured value of a pin by its name or its number.
+func pinInput[T any](s *firmwareRuntimeState, inputs map[string]T, key string) (T, bool) {
+	if value, ok := inputs[key]; ok {
+		return value, true
+	}
+	if index, ok := analogPinIndex(key); ok {
+		value, found := inputs[strconv.Itoa(s.analogPin(index))]
+		return value, found
+	}
+	for name, value := range inputs {
+		if index, ok := analogPinIndex(name); ok && strconv.Itoa(s.analogPin(index)) == key {
+			return value, true
+		}
+	}
+	var none T
+	return none, false
+}
+
+// printText is the text Serial.print(value, format) sends.
+func (s *firmwareRuntimeState) printText(args []*fwNode) string {
+	if len(args) == 0 {
 		return ""
 	}
-	return args[index]
+	value := s.eval(args[0])
+	if len(args) == 1 {
+		text, _ := s.textOf(value)
+		return text
+	}
+	format := s.integer(args[1], s.intType())
+	switch {
+	case value.t.kind == fwFloat && format >= 0 && format <= 20:
+		return arduinoFloat(value.f, int(format))
+	case value.t.kind == fwInt && format >= 2 && format <= 36:
+		return s.intText(value, int(format))
+	}
+	s.unsupported("unsupported print format")
+	return ""
+}
+
+// builtin runs the Arduino calls the runtime models. ok is false for others.
+func (s *firmwareRuntimeState) builtin(name string, args []*fwNode) (fwValue, bool) {
+	void := fwValue{t: fwType{kind: fwVoid}}
+	integer := func(v int64) (fwValue, bool) { return fwIntValue(s.intType(), v), true }
+	long := func(v int64) (fwValue, bool) { return fwIntValue(fwLong, v), true }
+	double := func(v float64) (fwValue, bool) { return s.toFloat(v, s.doubleType().bits), true }
+	need := func(count int) bool { return len(args) == count }
+
+	// Library objects: any object's sensor reads come from sensor_values.
+	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
+		switch method := strings.ToLower(name[dot+1:]); {
+		case strings.HasSuffix(method, "readtemperature") || strings.HasSuffix(method, "gettemperature"):
+			s.result.SensorReads++
+			value := firstFirmwareValue(s.options.SensorValues, "temperature_c", "temperature")
+			if len(args) > 0 && s.truth(s.eval(args[0])) {
+				value = value*9/5 + 32 // DHT library: readTemperature(true) is Fahrenheit
+			}
+			return s.toFloat(value, 32), true
+		case strings.HasSuffix(method, "readhumidity") || strings.HasSuffix(method, "gethumidity"):
+			s.result.SensorReads++
+			return s.toFloat(firstFirmwareValue(s.options.SensorValues, "humidity_percent", "humidity"), 32), true
+		}
+	}
+
+	switch name {
+	case "Serial.begin":
+		if len(args) > 0 {
+			s.result.SerialBaud = int(s.integer(args[0], fwULong))
+		}
+		return void, true
+	case "Serial.print", "Serial.println":
+		if len(args) > 2 {
+			return void, false
+		}
+		s.serial(s.printText(args))
+		if name == "Serial.println" {
+			s.serial("\n")
+		}
+		return void, true
+	case "Serial.write":
+		if !need(1) {
+			return void, false
+		}
+		value := s.eval(args[0])
+		if value.t.kind != fwText {
+			value = fwStringValue(string([]byte{byte(s.convert(value, fwLong).i)}))
+		}
+		s.serial(value.s)
+		return integer(int64(len(value.s)))
+	case "Serial.available":
+		return integer(0)
+	case "Serial.read", "Serial.peek":
+		return integer(-1)
+	case "Serial.flush", "Serial.setTimeout", "Serial.setDebugOutput", "Serial.end",
+		"WiFi.mode", "WiFi.setHostname", "WiFi.setSleep", "WiFi.setAutoReconnect", "WiFi.persistent",
+		"analogSetAttenuation", "analogSetPinAttenuation", "analogSetWidth",
+		"ledcSetup", // v2 API: the pin binding comes from ledcAttachPin
+		"esp_sleep_enable_ext0_wakeup", "esp_sleep_enable_ext1_wakeup", "gpio_wakeup_enable", "esp_sleep_enable_gpio_wakeup",
+		"Wire.begin", "Wire.setClock", "Wire.end", "randomSeed", "yield", "interrupts", "noInterrupts":
+		return void, true
+	case "F", "PSTR":
+		if !need(1) {
+			return void, false
+		}
+		return s.eval(args[0]), true
+	case "String":
+		if len(args) == 0 {
+			return fwStringValue(""), true
+		}
+		if need(1) {
+			text, _ := s.textOf(s.eval(args[0]))
+			return fwStringValue(text), true
+		}
+		if !need(2) {
+			return void, false
+		}
+		value := s.eval(args[0])
+		format := s.integer(args[1], s.intType())
+		if value.t.kind == fwFloat && format >= 0 && format <= 20 {
+			return fwStringValue(arduinoFloat(value.f, int(format))), true
+		}
+		if value.t.kind != fwInt || format < 2 || format > 36 || value.i < 0 && format != 10 {
+			return void, false
+		}
+		return fwStringValue(strings.ToLower(s.intText(value, int(format)))), true
+
+	case "pinMode":
+		if !need(2) {
+			return void, false
+		}
+		mode := s.integer(args[1], s.intType())
+		if mode < 0 || mode >= int64(len(firmwarePinModes)) {
+			return void, false
+		}
+		s.result.PinModes[s.pinKey(args[0])] = firmwarePinModes[mode]
+		return void, true
+	case "digitalWrite":
+		if !need(2) {
+			return void, false
+		}
+		state := "low"
+		if s.integer(args[1], s.intType()) != 0 {
+			state = "high"
+		}
+		s.result.PinStates[s.pinKey(args[0])] = state
+		return void, true
+	case "analogWrite":
+		if !need(2) {
+			return void, false
+		}
+		s.result.PinStates[s.pinKey(args[0])] = "pwm:" + strconv.FormatInt(s.integer(args[1], s.intType()), 10)
+		return void, true
+	case "digitalRead":
+		if !need(1) {
+			return void, false
+		}
+		s.result.InputReads++
+		pin := s.pinKey(args[0])
+		if value, ok := pinInput(s, s.options.DigitalInputs, pin); ok {
+			if value != 0 {
+				return integer(1)
+			}
+			return integer(0)
+		}
+		if s.result.PinStates[pin] == "high" || s.result.PinModes[pin] == "INPUT_PULLUP" {
+			return integer(1)
+		}
+		return integer(0)
+	case "analogRead", "touchRead", "analogReadMilliVolts":
+		if !need(1) {
+			return void, false
+		}
+		s.result.InputReads++
+		value, ok := pinInput(s, s.options.AnalogInputs, s.pinKey(args[0]))
+		full := float64(int(1)<<s.adcBits - 1)
+		switch {
+		case name == "analogReadMilliVolts" && ok:
+			value = math.Round(value * 3300 / full)
+		case name == "analogReadMilliVolts":
+			value = 1650
+		case name == "touchRead" && !ok:
+			value = 60
+		case !ok:
+			value = float64(int(1) << (s.adcBits - 1))
+		}
+		return s.convert(fwValue{t: fwType{kind: fwFloat, bits: 64}, f: value}, s.intType()), true
+	case "analogReadResolution":
+		if !need(1) {
+			return void, false
+		}
+		bits := s.integer(args[0], s.intType())
+		if bits < 9 || bits > 16 {
+			return void, false
+		}
+		s.adcBits = int(bits)
+		return void, true
+	case "ledcAttachPin":
+		if !need(2) {
+			return void, false
+		}
+		s.ledcPins[int(s.integer(args[1], fwLong))] = s.pinKey(args[0])
+		return void, true
+	case "ledcAttach", "ledcAttachChannel":
+		// v3 API: ledcAttach(pin, freq, resolution) binds by pin.
+		if len(args) == 0 {
+			return void, false
+		}
+		s.ledcPins[-1-int(s.integer(args[0], fwLong))] = s.pinKey(args[0])
+		return fwBoolValue(true), true
+	case "ledcWrite":
+		if !need(2) {
+			return void, false
+		}
+		key := int(s.integer(args[0], fwLong))
+		pin, ok := s.ledcPins[key]
+		if !ok {
+			pin, ok = s.ledcPins[-1-key]
+		}
+		if !ok {
+			pin = s.pinKey(args[0])
+		}
+		s.result.PinStates[pin] = "pwm:" + strconv.FormatInt(s.integer(args[1], fwULong), 10)
+		return void, true
+
+	case "delay":
+		if !need(1) {
+			return void, false
+		}
+		s.advance(s.integer(args[0], fwULong) * 1_000)
+		return void, true
+	case "delayMicroseconds":
+		if !need(1) {
+			return void, false
+		}
+		s.advance(s.integer(args[0], fwType{kind: fwInt, bits: s.intBits, unsigned: true}))
+		return void, true
+	case "millis", "micros":
+		s.timeRead = true
+		now := s.result.DurationUS
+		if name == "millis" {
+			now /= 1_000
+		}
+		return fwIntValue(fwULong, now), true
+
+	case "WiFi.begin":
+		s.wifiBegun = true
+		s.advance(1_500_000) // association + DHCP on a typical AP
+		return void, true
+	case "WiFi.disconnect":
+		s.wifiBegun = false
+		return void, true
+	case "WiFi.status":
+		status := "WL_DISCONNECTED"
+		if s.wifiBegun && s.options.WiFiAvailable() {
+			status = "WL_CONNECTED"
+		} else if s.wifiBegun {
+			status = "WL_NO_SSID_AVAIL"
+		}
+		return integer(firmwareConstants[status])
+	case "WiFi.RSSI":
+		if s.wifiBegun && s.options.WiFiAvailable() {
+			return long(-58)
+		}
+		return long(0)
+
+	case "esp_sleep_enable_timer_wakeup", "esp_deep_sleep_start", "esp_deep_sleep", "ESP.deepSleep":
+		if name != "esp_deep_sleep_start" {
+			if len(args) == 0 {
+				return void, false
+			}
+			s.result.SleepWakeUS = s.integer(args[0], fwType{kind: fwInt, bits: 64})
+		}
+		if name != "esp_sleep_enable_timer_wakeup" {
+			s.result.DeepSleep = true
+			s.halted = true
+		}
+		return void, true
+	case "ESP.restart", "esp_restart":
+		s.result.Restarted = true
+		s.halted = true
+		return void, true
+	case "ESP.getFreeHeap", "esp_get_free_heap_size":
+		return fwIntValue(fwULong, 250_000), true
+	case "ESP.getChipCores":
+		if s.options.Board == "esp32c3" || s.options.Board == "esp32c6" {
+			return integer(1)
+		}
+		return integer(2)
+	case "ESP.getCpuFreqMHz", "getCpuFrequencyMhz":
+		if s.options.Board == "esp32c3" || s.options.Board == "esp32c6" {
+			return fwIntValue(fwULong, 160), true
+		}
+		return fwIntValue(fwULong, 240), true
+	case "temperatureRead":
+		return s.toFloat(firstFirmwareValue(s.options.SensorValues, "chip_temperature_c", "temperature_c")+10, 32), true
+
+	case "Wire.beginTransmission":
+		if !need(1) {
+			return void, false
+		}
+		s.i2cAddress = int(s.integer(args[0], fwLong)) & 0x7F
+		s.i2cBytes = []int{}
+		return void, true
+	case "Wire.write":
+		if !need(1) {
+			return void, false
+		}
+		value := s.eval(args[0])
+		if value.t.kind == fwText {
+			return void, false
+		}
+		s.i2cBytes = append(s.i2cBytes, int(s.convert(value, fwLong).i)&0xFF)
+		return integer(1)
+	case "Wire.endTransmission":
+		status, code := "ack", int64(0)
+		if !virtualI2CAddressPresent(s.result.VirtualDevices, s.i2cAddress) && !s.options.hasI2CData(s.i2cAddress) {
+			status, code = "nack", 2
+		}
+		s.result.I2CTransactions = append(s.result.I2CTransactions, I2CTransaction{TimeUS: s.result.DurationUS, Address: s.i2cAddress, Bytes: append([]int{}, s.i2cBytes...), Status: status})
+		s.i2cAddress, s.i2cBytes = -1, nil
+		return integer(code)
+	case "Wire.requestFrom":
+		if len(args) < 2 {
+			return void, false
+		}
+		return integer(int64(s.i2cRequest(int(s.integer(args[0], fwLong)), int(s.integer(args[1], fwLong)))))
+	case "Wire.available":
+		return integer(int64(len(s.i2cRead)))
+	case "Wire.read":
+		if len(s.i2cRead) == 0 {
+			return integer(-1)
+		}
+		b := s.i2cRead[0]
+		s.i2cRead = s.i2cRead[1:]
+		return integer(int64(b))
+
+	case "random":
+		// Runs must be reproducible, so the value is fixed but in range.
+		low, high := int64(0), int64(math.MaxInt32)
+		if need(1) {
+			high = s.integer(args[0], fwLong)
+		} else if need(2) {
+			low, high = s.integer(args[0], fwLong), s.integer(args[1], fwLong)
+		}
+		s.result.Warnings = appendUnique(s.result.Warnings, "random() returns one fixed value in the simulation")
+		if high <= low {
+			return long(low)
+		}
+		return long(low + 4%(high-low))
+	case "esp_random":
+		s.result.Warnings = appendUnique(s.result.Warnings, "random() returns one fixed value in the simulation")
+		return fwIntValue(fwULong, 4), true
+	case "map":
+		if !need(5) {
+			return void, false
+		}
+		v := [5]int64{}
+		for i, arg := range args {
+			v[i] = s.integer(arg, fwLong)
+		}
+		if v[1] == v[2] {
+			s.unsupported("map() with an empty input range")
+			return long(v[3])
+		}
+		wrap := func(n int64) int64 { return wrapFirmwareInt(fwLong, n) }
+		return long(wrap(wrap(v[0]-v[1])*wrap(v[4]-v[3]))/wrap(v[2]-v[1]) + v[3])
+	case "constrain", "min", "max":
+		if name == "constrain" && !need(3) || name != "constrain" && !need(2) {
+			return void, false
+		}
+		value, limit := s.eval(args[0]), s.eval(args[1])
+		less := s.truth(s.operate("<", value, limit))
+		if name == "min" {
+			if !less {
+				value, limit = limit, value
+			}
+		} else if less {
+			value, limit = limit, value
+		}
+		if name == "constrain" {
+			if !less {
+				if high := s.eval(args[2]); s.truth(s.operate(">", value, high)) {
+					value = high
+				}
+			}
+			return value, true
+		}
+		return s.convert(value, s.common(value.t, limit.t)), true
+	case "abs":
+		if !need(1) {
+			return void, false
+		}
+		value := s.eval(args[0])
+		if value.t.kind == fwFloat {
+			value.f = math.Abs(value.f)
+			return value, true
+		}
+		if s.truth(s.operate("<", value, fwValue{t: s.intType()})) {
+			value = s.operate("-", fwValue{t: s.intType()}, value)
+		}
+		return value, true
+	case "round":
+		if !need(1) {
+			return void, false
+		}
+		value := fwValue{t: fwType{kind: fwFloat, bits: 64}, f: math.Round(s.float(args[0]))}
+		if s.avr {
+			return s.convert(value, fwLong), true
+		}
+		return value, true
+	case "pow", "atan2", "fmod":
+		if !need(2) {
+			return void, false
+		}
+		return double(map[string]func(float64, float64) float64{"pow": math.Pow, "atan2": math.Atan2, "fmod": math.Mod}[name](s.float(args[0]), s.float(args[1])))
+	case "isnan", "isinf":
+		if !need(1) {
+			return void, false
+		}
+		value := s.float(args[0])
+		return fwBoolValue(name == "isnan" && math.IsNaN(value) || name == "isinf" && math.IsInf(value, 0)), true
+	case "highByte", "lowByte":
+		if !need(1) {
+			return void, false
+		}
+		value := s.integer(args[0], fwLong)
+		if name == "highByte" {
+			value >>= 8
+		}
+		return fwIntValue(fwType{kind: fwInt, bits: 8, unsigned: true}, value), true
+	case "bitRead":
+		if !need(2) {
+			return void, false
+		}
+		return s.operate("&", s.operate(">>", s.convert(s.eval(args[0]), fwULong), s.eval(args[1])), fwIntValue(s.intType(), 1)), true
+	}
+	if fn, ok := firmwareMath[name]; ok && need(1) {
+		return double(fn(s.float(args[0])))
+	}
+	if strings.HasSuffix(name, ".begin") {
+		// Sensor and bus objects are ready immediately. The result is an
+		// object, so a sketch that tests it counts as unsupported.
+		return void, true
+	}
+	return void, false
+}
+
+var firmwareMath = map[string]func(float64) float64{
+	"fabs": math.Abs, "sqrt": math.Sqrt, "floor": math.Floor, "ceil": math.Ceil, "exp": math.Exp, "log": math.Log, "log10": math.Log10,
+	"sin": math.Sin, "cos": math.Cos, "tan": math.Tan, "asin": math.Asin, "acos": math.Acos, "atan": math.Atan,
 }
 
 func firstFirmwareValue(values map[string]float64, keys ...string) float64 {
@@ -944,352 +1641,53 @@ func firstFirmwareValue(values map[string]float64, keys ...string) float64 {
 	return 0
 }
 
-func boolFloat(v bool) float64 {
-	if v {
-		return 1
-	}
-	return 0
-}
-
-// ---- expressions ----
-
-type fwToken struct {
-	kind string // num | ident | str | op
-	text string
-	num  float64
-}
-
-func tokenizeFirmware(expr string) ([]fwToken, error) {
-	tokens := []fwToken{}
-	for i := 0; i < len(expr); {
-		c := expr[i]
-		switch {
-		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
-			i++
-		case c >= '0' && c <= '9' || c == '.' && i+1 < len(expr) && expr[i+1] >= '0' && expr[i+1] <= '9':
-			j := i
-			if c == '0' && i+1 < len(expr) && (expr[i+1] == 'x' || expr[i+1] == 'X') {
-				j = i + 2
-				for j < len(expr) && strings.ContainsRune("0123456789abcdefABCDEF", rune(expr[j])) {
-					j++
-				}
-				value, _ := strconv.ParseInt(expr[i+2:j], 16, 64)
-				tokens = append(tokens, fwToken{kind: "num", num: float64(value)})
-			} else {
-				for j < len(expr) && (expr[j] >= '0' && expr[j] <= '9' || expr[j] == '.' || expr[j] == 'e' || expr[j] == 'E' || (expr[j] == '-' || expr[j] == '+') && (expr[j-1] == 'e' || expr[j-1] == 'E')) {
-					j++
-				}
-				value, err := strconv.ParseFloat(expr[i:j], 64)
-				if err != nil {
-					return nil, fmt.Errorf("bad number %q", expr[i:j])
-				}
-				tokens = append(tokens, fwToken{kind: "num", num: value})
-			}
-			for j < len(expr) && strings.ContainsRune("fFuUlL", rune(expr[j])) {
-				j++
-			}
-			i = j
-		case c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z':
-			j := i
-			for j < len(expr) && (expr[j] == '_' || expr[j] == '.' || expr[j] >= 'a' && expr[j] <= 'z' || expr[j] >= 'A' && expr[j] <= 'Z' || expr[j] >= '0' && expr[j] <= '9') {
-				j++
-			}
-			tokens = append(tokens, fwToken{kind: "ident", text: expr[i:j]})
-			i = j
-		case c == '"' || c == '\'':
-			j := i + 1
-			for j < len(expr) && expr[j] != c {
-				if expr[j] == '\\' {
-					j++
-				}
-				j++
-			}
-			if j >= len(expr) {
-				return nil, fmt.Errorf("unterminated literal")
-			}
-			literal := expr[i : j+1]
-			token := fwToken{kind: "str", text: literal}
-			if c == '\'' {
-				if decoded, err := strconv.Unquote(literal); err == nil && len(decoded) > 0 {
-					token = fwToken{kind: "num", num: float64(decoded[0])}
-				}
-			}
-			tokens = append(tokens, token)
-			i = j + 1
-		default:
-			two := ""
-			if i+1 < len(expr) {
-				two = expr[i : i+2]
-			}
-			switch two {
-			case "||", "&&", "==", "!=", "<=", ">=", "<<", ">>":
-				tokens = append(tokens, fwToken{kind: "op", text: two})
-				i += 2
-				continue
-			}
-			if strings.ContainsRune("+-*/%!<>()&|^?:,~", rune(c)) {
-				tokens = append(tokens, fwToken{kind: "op", text: string(c)})
-				i++
-				continue
-			}
-			return nil, fmt.Errorf("unexpected %q", string(c))
-		}
-	}
-	return tokens, nil
-}
-
-type fwParser struct {
-	tokens []fwToken
-	pos    int
-	state  *firmwareRuntimeState
-	err    error
-}
-
-func (s *firmwareRuntimeState) eval(expr string) float64 {
-	expr = strings.TrimSpace(expr)
-	if expr == "" {
-		return 0
-	}
-	tokens, err := tokenizeFirmware(expr)
-	if err != nil {
-		s.unsupported("unsupported expression: " + shortLabel(expr, 80))
-		return 0
-	}
-	p := &fwParser{tokens: tokens, state: s}
-	value := p.ternary()
-	if p.err == nil && p.pos < len(p.tokens) {
-		p.err = fmt.Errorf("trailing tokens")
-	}
-	if p.err != nil {
-		s.unsupported("unsupported expression: " + shortLabel(expr, 80))
-		return 0
-	}
-	return value
-}
-
-func (p *fwParser) peek() *fwToken {
-	if p.pos < len(p.tokens) {
-		return &p.tokens[p.pos]
-	}
-	return nil
-}
-
-func (p *fwParser) acceptOp(ops ...string) string {
-	t := p.peek()
-	if t == nil || t.kind != "op" {
-		return ""
-	}
-	for _, op := range ops {
-		if t.text == op {
-			p.pos++
-			return op
-		}
-	}
-	return ""
-}
-
-func (p *fwParser) ternary() float64 {
-	cond := p.binary(0)
-	if p.acceptOp("?") != "" {
-		a := p.ternary()
-		if p.acceptOp(":") == "" {
-			p.err = fmt.Errorf("expected :")
-			return 0
-		}
-		b := p.ternary()
-		if cond != 0 {
-			return a
-		}
-		return b
-	}
-	return cond
-}
-
-var fwBinaryLevels = [][]string{{"||"}, {"&&"}, {"|"}, {"^"}, {"&"}, {"==", "!="}, {"<", "<=", ">", ">="}, {"<<", ">>"}, {"+", "-"}, {"*", "/", "%"}}
-
-func (p *fwParser) binary(level int) float64 {
-	if level >= len(fwBinaryLevels) {
-		return p.unary()
-	}
-	left := p.binary(level + 1)
-	for {
-		op := p.acceptOp(fwBinaryLevels[level]...)
-		if op == "" {
-			return left
-		}
-		right := p.binary(level + 1)
-		switch op {
-		case "||":
-			left = boolFloat(left != 0 || right != 0)
-		case "&&":
-			left = boolFloat(left != 0 && right != 0)
-		case "|":
-			left = float64(int64(left) | int64(right))
-		case "^":
-			left = float64(int64(left) ^ int64(right))
-		case "&":
-			left = float64(int64(left) & int64(right))
-		case "==":
-			left = boolFloat(math.Abs(left-right) < 1e-12)
-		case "!=":
-			left = boolFloat(math.Abs(left-right) >= 1e-12)
-		case "<":
-			left = boolFloat(left < right)
-		case "<=":
-			left = boolFloat(left <= right)
-		case ">":
-			left = boolFloat(left > right)
-		case ">=":
-			left = boolFloat(left >= right)
-		case "<<":
-			left = float64(int64(left) << uint(right))
-		case ">>":
-			left = float64(int64(left) >> uint(right))
-		case "+":
-			left += right
-		case "-":
-			left -= right
-		case "*":
-			left *= right
-		case "/":
-			if right == 0 {
-				p.state.result.Warnings = appendUnique(p.state.result.Warnings, "division by zero evaluated as 0")
-				left = 0
-			} else {
-				left /= right
-			}
-		case "%":
-			if int64(right) == 0 {
-				left = 0
-			} else {
-				left = float64(int64(left) % int64(right))
-			}
-		}
-	}
-}
-
-func (p *fwParser) unary() float64 {
-	switch p.acceptOp("-", "+", "!", "~") {
-	case "-":
-		return -p.unary()
-	case "+":
-		return p.unary()
-	case "!":
-		return boolFloat(p.unary() == 0)
-	case "~":
-		return float64(^int64(p.unary()))
-	}
-	return p.primary()
-}
-
-func (p *fwParser) primary() float64 {
-	t := p.peek()
-	if t == nil {
-		p.err = fmt.Errorf("unexpected end")
-		return 0
-	}
-	switch t.kind {
-	case "num":
-		p.pos++
-		return t.num
-	case "str":
-		p.pos++
-		return 0
-	case "op":
-		if t.text == "(" {
-			p.pos++
-			// C-style casts: (int)x, (float)(y)
-			if next := p.peek(); next != nil && next.kind == "ident" && isFirmwareType(next.text) && p.pos+1 < len(p.tokens) && p.tokens[p.pos+1].text == ")" {
-				p.pos += 2
-				value := p.unary()
-				if next.text != "float" && next.text != "double" {
-					value = math.Trunc(value)
-				}
-				return value
-			}
-			value := p.ternary()
-			if p.acceptOp(")") == "" {
-				p.err = fmt.Errorf("expected )")
-			}
-			return value
-		}
-	case "ident":
-		p.pos++
-		name := t.text
-		if p.acceptOp("(") != "" {
-			start := p.pos
-			depth := 1
-			for p.pos < len(p.tokens) && depth > 0 {
-				switch p.tokens[p.pos].text {
-				case "(":
-					depth++
-				case ")":
-					depth--
-				}
-				p.pos++
-			}
-			if depth != 0 {
-				p.err = fmt.Errorf("unterminated call")
-				return 0
-			}
-			args := splitFirmwareArgs(joinFirmwareTokens(p.tokens[start : p.pos-1]))
-			if isFirmwareType(name) && len(args) == 1 {
-				value := p.state.eval(args[0])
-				if name != "float" && name != "double" {
-					value = math.Trunc(value)
-				}
-				return value
-			}
-			value, ok := p.state.builtinValue(name, args)
-			if !ok {
-				p.state.unsupported("unsupported call: " + name)
-			}
-			return value
-		}
-		if value, ok := p.state.variables[name]; ok {
-			return value
-		}
-		if value, ok := firmwareConstants[name]; ok {
-			return value
-		}
-		p.state.result.Warnings = appendUnique(p.state.result.Warnings, "undefined identifier "+name+" evaluated as 0")
-		return 0
-	}
-	p.err = fmt.Errorf("unexpected token %q", t.text)
-	return 0
-}
-
-func isFirmwareType(name string) bool {
-	switch name {
-	case "int", "long", "float", "double", "byte", "char", "bool", "uint8_t", "uint16_t", "uint32_t", "int16_t", "int32_t", "unsigned":
-		return true
-	}
-	return false
-}
-
-func joinFirmwareTokens(tokens []fwToken) string {
-	parts := make([]string, len(tokens))
-	for i, t := range tokens {
-		switch t.kind {
-		case "num":
-			parts[i] = strconv.FormatFloat(t.num, 'g', -1, 64)
-		default:
-			parts[i] = t.text
-		}
-	}
-	return strings.Join(parts, " ")
-}
-
 // ---- board pin header ----
 
-var firmwareGPIOPattern = regexp.MustCompile(`^(?:GPIO|IO|D|P|PA|PB|PC|PD)?(\d{1,3})$`)
+var (
+	firmwareGPIOPattern     = regexp.MustCompile(`^(?:GPIO|GP|IO|D)(\d{1,3})$`)
+	firmwareAVRPortPattern  = regexp.MustCompile(`^P([BCD])([0-7])$`)
+	firmwarePinNameSplitter = regexp.MustCompile(`[^A-Za-z0-9_]+`)
+)
+
+// firmwareGPIO reads the GPIO number from a pin's names. Only names that say
+// so (GPIO4, IO4, GP4, D4) count: a bare number is the package pin, and an
+// STM32 name such as PA5 has no plain number.
+func firmwareGPIO(component Component, pin Pin) (int, bool) {
+	atmega328 := strings.Contains(strings.ToLower(component.Name+" "+component.Value+" "+component.MPN), "atmega328")
+	for _, candidate := range []string{pin.Name, pin.Number, pin.ID} {
+		for _, part := range firmwarePinNameSplitter.Split(strings.ToUpper(candidate), -1) {
+			if match := firmwareGPIOPattern.FindStringSubmatch(part); match != nil {
+				gpio, _ := strconv.Atoi(match[1])
+				return gpio, true
+			}
+			// The ATmega328 ports have fixed Arduino numbers.
+			if match := firmwareAVRPortPattern.FindStringSubmatch(part); match != nil && atmega328 {
+				bit, _ := strconv.Atoi(match[2])
+				if match[1] == "D" {
+					return bit, true
+				}
+				if bit <= 5 {
+					return bit + map[string]int{"B": 8, "C": 14}[match[1]], true
+				}
+			}
+		}
+	}
+	return 0, false
+}
 
 // firmwareBoardPins maps net names to the MCU GPIO numbers they connect to,
 // as PIN_<NET> constants. A nil definition returns an empty map.
 func firmwareBoardPins(def *Definition) map[string]int {
-	out := map[string]int{}
+	pins, _ := firmwareBoardNets(def)
+	return pins
+}
+
+// firmwareBoardNets also returns the signal nets whose MCU pin does not name
+// a GPIO, as "PIN_<NET>: <designator> pin <number>".
+func firmwareBoardNets(def *Definition) (map[string]int, []string) {
+	out, unnamed := map[string]int{}, []string{}
 	if def == nil {
-		return out
+		return out, unnamed
 	}
 	netByNode := map[string]Net{}
 	for _, net := range def.Nets {
@@ -1302,24 +1700,22 @@ func firmwareBoardPins(def *Definition) map[string]int {
 			continue
 		}
 		for _, pin := range component.Pins {
-			gpio := -1
-			for _, candidate := range []string{pin.Name, pin.Number, pin.ID} {
-				if match := firmwareGPIOPattern.FindStringSubmatch(strings.ToUpper(strings.TrimSpace(candidate))); match != nil {
-					gpio, _ = strconv.Atoi(match[1])
-					break
-				}
-			}
 			net, ok := netByNode[component.ID+":"+pin.ID]
-			if gpio < 0 || !ok || isFirmwarePowerNet(net) {
+			if !ok || isFirmwarePowerNet(net) {
 				continue
 			}
 			name := "PIN_" + firmwareMacroName(firstNonEmpty(net.Name, net.ID))
+			gpio, ok := firmwareGPIO(component, pin)
+			if !ok {
+				unnamed = append(unnamed, fmt.Sprintf("%s: %s pin %s", name, firmwareMacroName(component.Designator), firmwareMacroName(firstNonEmpty(pin.Number, pin.ID))))
+				continue
+			}
 			if _, exists := out[name]; !exists {
 				out[name] = gpio
 			}
 		}
 	}
-	return out
+	return out, unnamed
 }
 
 func isMCUComponent(c Component) bool {
@@ -1359,7 +1755,7 @@ func firmwareMacroName(v string) string {
 
 // renderFirmwareHeader writes board_pins.h for the design's MCU.
 func renderFirmwareHeader(def *Definition) []byte {
-	pins := firmwareBoardPins(def)
+	pins, unnamed := firmwareBoardNets(def)
 	names := make([]string, 0, len(pins))
 	for name := range pins {
 		names = append(names, name)
@@ -1374,6 +1770,12 @@ func renderFirmwareHeader(def *Definition) []byte {
 	}
 	if len(names) == 0 {
 		b.WriteString("// No MCU GPIO pins with signal nets were found.\n")
+	}
+	if len(unnamed) > 0 {
+		b.WriteString("\n// These pins do not name a GPIO (GPIO4, IO4, D4), so they have no constant:\n")
+		for _, line := range unnamed {
+			b.WriteString("//   " + line + "\n")
+		}
 	}
 	return []byte(b.String())
 }
@@ -1392,7 +1794,7 @@ func firmwareGate(def *Definition) (*FirmwareRunResult, []Check) {
 		return nil, []Check{{Code: "FIRMWARE_SIMULATION", Severity: "error", Message: "Firmware did not run: " + err.Error()}}
 	}
 	checks := []Check{}
-	if result.Status != "passed" {
+	if result.Status == "failed" {
 		checks = append(checks, Check{Code: "FIRMWARE_SIMULATION", Severity: "error", Message: "Firmware run failed: " + strings.Join(result.Warnings, "; ")})
 	}
 	if result.Unsupported > 0 {

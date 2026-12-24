@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"fmt"
 	"math"
@@ -270,7 +271,7 @@ func TestLCSCCatalogParseAndMatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parts, err := catalog.Search("AP2112K-3.3TRG1", "", 5)
+	parts, err := catalog.Search(context.Background(), "AP2112K-3.3TRG1", "", 5)
 	if err != nil || len(parts) != 2 || parts[0].LCSC != "C51118" {
 		t.Fatalf("search parse/sort: %+v %v", parts, err)
 	}
@@ -411,7 +412,7 @@ func TestPassiveValueParsingAndParametricMatch(t *testing.T) {
 	if len(matches) != 1 || matches[0].Status != "matched" || matches[0].Basis != "parametric" || matches[0].Exact || matches[0].Match.LCSC != "C96446" || matches[0].ReplacesMPN != "UNLISTED-MPN" {
 		t.Fatalf("parametric match %+v", matches)
 	}
-	parts, _ := catalog.SearchPassive("capacitor", 10e-6, "0402")
+	parts, _ := catalog.SearchPassive(context.Background(), "capacitor", 10e-6, "0402")
 	// Basic before extended; within basic, known stock before unknown.
 	if len(parts) != 3 || parts[0].LCSC != "C96446" || parts[1].LCSC != "C7" || parts[2].LCSC != "C15525" {
 		t.Fatalf("passive ranking %+v", parts)

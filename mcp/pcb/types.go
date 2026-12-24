@@ -391,7 +391,8 @@ type SimulationSpec struct {
 	StepUS     int64              `json:"step_us,omitempty"`
 	Sources    []SimulationSource `json:"sources,omitempty"`
 	Probes     []SimulationProbe  `json:"probes,omitempty"`
-	Devices    []SimulationDevice `json:"devices,omitempty"`
+	// Devices is kept so designs saved with it still load; nothing reads it.
+	Devices []SimulationDevice `json:"devices,omitempty"`
 }
 
 type SimulationSource struct {
@@ -631,6 +632,20 @@ type Revision struct {
 	CreatedAt     string          `json:"created_at"`
 }
 
+// RevisionSummary is one row of the revision history.
+type RevisionSummary struct {
+	ID               int64  `json:"id"`
+	DesignID         int64  `json:"design_id"`
+	ParentID         *int64 `json:"parent_id,omitempty"`
+	Number           int    `json:"number"`
+	SchemaVersion    string `json:"schema_version"`
+	SourceSHA256     string `json:"source_sha256"`
+	Note             string `json:"note"`
+	Author           string `json:"author"`
+	CreatedAt        string `json:"created_at"`
+	ValidationStatus string `json:"validation_status"` // passed | warning | failed, empty when never validated
+}
+
 type ValidationRun struct {
 	ID         int64            `json:"id"`
 	DesignID   int64            `json:"design_id"`
@@ -643,17 +658,21 @@ type ValidationRun struct {
 }
 
 type Artifact struct {
-	ID            int64           `json:"id"`
-	DesignID      int64           `json:"design_id"`
-	RevisionID    int64           `json:"revision_id"`
-	Kind          string          `json:"kind"`
-	Format        string          `json:"format"`
-	Name          string          `json:"name"`
-	ContentType   string          `json:"content_type"`
-	LocalPath     string          `json:"-"`
-	StorageFileID string          `json:"storage_file_id,omitempty"`
-	SHA256        string          `json:"sha256"`
-	SizeBytes     int64           `json:"size_bytes"`
+	ID            int64  `json:"id"`
+	DesignID      int64  `json:"design_id"`
+	RevisionID    int64  `json:"revision_id"`
+	Kind          string `json:"kind"`
+	Format        string `json:"format"`
+	Name          string `json:"name"`
+	ContentType   string `json:"content_type"`
+	LocalPath     string `json:"-"`
+	StorageFileID string `json:"storage_file_id,omitempty"`
+	SHA256        string `json:"sha256"`
+	SizeBytes     int64  `json:"size_bytes"`
+	// StorageStatus is uploaded, failed or local-only. A failed upload keeps
+	// the local artifact; running the same tool again retries it.
+	StorageStatus string          `json:"storage_status,omitempty"`
+	StorageError  string          `json:"storage_error,omitempty"`
 	Metadata      json.RawMessage `json:"metadata,omitempty"`
 	CreatedAt     string          `json:"created_at"`
 }
