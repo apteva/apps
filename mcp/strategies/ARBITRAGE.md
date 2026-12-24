@@ -108,3 +108,21 @@ including a share of the cost of moving cash and coins back.
 Strategies runs a byte-identical copy of Trading's kernel
 (`mcp/trading/sync-paper.sh`). Trading replays each batch of decisions on its own
 observations and saves it only when the full state digest matches.
+
+## Automatic paper trader
+
+`auto_start` keeps a fixed number of trades open without anyone choosing them.
+Every 30 seconds it looks at the checked results and opens the best ones that
+are graded `good`, are of type funding or carry, need no local account, fit the
+full trade size, have lasted `min_minutes` and leave at least `min_net_bps`.
+It holds one trade per coin. Each trade is its own book, so one failure cannot
+touch another. It starts from last week's measured funding and closes once the
+smoothed rate turns against it. The same pair then rests for six hours.
+
+`auto` reports every trade, the total and, after one full day, the return per
+day on all the paper money (1.1 times the trade size on each side of every
+slot). `auto_stop` closes everything. Gap results are left out because they
+need coins already waiting on both venues.
+
+Do not read a result's `net_bps` as a forecast. It assumes funding stays as it
+is for the whole horizon, and it often does not.

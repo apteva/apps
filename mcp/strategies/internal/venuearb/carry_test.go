@@ -210,3 +210,26 @@ func TestHistoryDoesNotLeaveOneLegOpen(t *testing.T) {
 		t.Error("bought far above its limit")
 	}
 }
+
+func TestStartRatesTradeAtOnce(t *testing.T) {
+	s := carrySpec(5000)
+	s.HalfLife = 24
+	s.StartRates = map[string]float64{s.Routes[0].B: 0.0001}
+	if _, err := Run(context.Background(), must(t, s, "forward"), nil); err != nil {
+		t.Fatal(err)
+	}
+	b := must(t, s, "forward")
+	if _, err := Run(context.Background(), b, coinFrames(3, func(int) float64 { return 1000 })); err != nil {
+		t.Fatal(err)
+	}
+	if b.Stats.Fills != 2 {
+		t.Errorf("waited although the rate was measured: %+v", b.Stats)
+	}
+	for name, bad := range map[string]map[string]float64{"a coin": {s.Routes[0].A: 0.0001}, "huge": {s.Routes[0].B: 1}} {
+		x := s
+		x.StartRates = bad
+		if x.Normalize() == nil {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}

@@ -153,6 +153,9 @@ type VenueSpec struct {
 	Maintenance float64 `json:"maintenance_margin"`
 	PenaltyBps  float64 `json:"liquidation_bps"`
 	MaxLossPct  float64 `json:"max_loss_pct"`
+	// StartRates are average hourly funding rates already measured for these
+	// markets. A book that has them can trade on its first observation.
+	StartRates map[string]float64 `json:"start_rates,omitempty"`
 }
 
 func venueNumber(vs ...float64) bool {
@@ -254,6 +257,21 @@ func (s *VenueSpec) Normalize() error {
 			if !ok || !venueNumber(fee) || fee < 0 || fee > 500 {
 				return fmt.Errorf("set fee_bps for %s:%s", m.Venue, m.Kind)
 			}
+		}
+	}
+	if len(s.StartRates) > 0 {
+		perps := 0
+		for _, k := range s.Markets() {
+			if m, _ := ParseVenueMarket(k); m.Kind != "perp" {
+				continue
+			}
+			if r, ok := s.StartRates[k]; !ok || !venueNumber(r) || math.Abs(r) > 0.05 {
+				return errors.New("start_rates needs an hourly rate for every perpetual of the book")
+			}
+			perps++
+		}
+		if s.Policy == "gap" || perps != len(s.StartRates) {
+			return errors.New("start_rates may only name the perpetuals of a funding or carry book")
 		}
 	}
 	for i := range s.Lanes {
@@ -422,6 +440,9 @@ func NewVenueBook(name, mode string, spec VenueSpec, start time.Time) *VenueBook
 		Orders: []VenueOrder{}, Transit: []VenueTransfer{}, Rates: map[string]VenueRate{}, Prices: map[string]float64{}, Smooth: map[string]float64{}, Resume: map[string]time.Time{}}
 	for _, a := range spec.Accounts {
 		b.credit(a.Venue, a.Currency, a.Amount)
+	}
+	for k, r := range spec.StartRates {
+		b.Smooth[k] = r
 	}
 	return b
 }

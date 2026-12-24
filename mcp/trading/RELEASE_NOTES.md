@@ -1,3 +1,7 @@
+## 0.33.0
+
+Paper books can start from funding rates that were already measured, so they need no waiting time. The recorder follows up to 60 markets. The book list leaves out the automatic trader's books, which Strategies reports together. [Arbitrage guide](../strategies/ARBITRAGE.md)
+
 ## 0.32.0
 
 Paper books can buy a coin and short its perpetual, on one exchange or two. Coins and margin share one balance, coins never count as margin, and a forced close or failed order also sells the coins. Past-funding tests cover this trade with Binance, Bybit, OKX and Coinbase coin prices. [Arbitrage guide](../strategies/ARBITRAGE.md)

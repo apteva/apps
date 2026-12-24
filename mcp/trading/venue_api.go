@@ -250,8 +250,10 @@ func createVenueBook(db *sql.DB, pid string, args map[string]any, now time.Time)
 	return map[string]any{"state": b}, saveVenueBook(db, pid, b, nil, nil)
 }
 
+// listVenueBooks leaves out the automatic trader's books. There can be many,
+// and Strategies reports them together.
 func listVenueBooks(db *sql.DB, pid string) (any, error) {
-	rows, err := db.Query("SELECT state FROM venue_books WHERE project=? ORDER BY rowid DESC LIMIT 100", pid)
+	rows, err := db.Query("SELECT state FROM venue_books WHERE project=? AND book NOT LIKE 'auto-%' ORDER BY rowid DESC LIMIT 100", pid)
 	if err != nil {
 		return nil, err
 	}

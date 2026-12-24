@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { API } from "./PathReport";
 import { VENUES, WideScan } from "./WideScan";
+import { AutoTrader } from "./AutoTrader";
 
 type Summary = { book: string; mode: string; status: string; policy: string; capital: number; equity: number; profit: number; trades: number; open: number; last: string; error?: string; halt?: string };
 type Snap = { b: [number, number][]; a: [number, number][]; r?: number; h?: number; g?: number; t: string };
@@ -181,6 +182,7 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
       {problems.length > 0 && <div className="text-xs text-text-muted border border-border rounded p-2">Missing from the last reading: {problems.map(([k, v]) => `${k.includes(":") ? label(k) : `${k} rate`} (${v})`).join("; ")}</div>}
 
       <WideScan api={api} path={path} research={research} onPaper={research ? paper : undefined} />
+      {research && <AutoTrader api={api} path={path} onOpen={show} />}
 
       {research && scan.length > 0 && (
         <section>

@@ -1,3 +1,7 @@
+## 0.17.0
+
+Automatic paper trader: keeps opening the best checked funding and buy-and-short results, closes each when its funding turns and reports the real return per day. Requires Trading 0.33.0. [Arbitrage guide](ARBITRAGE.md)
+
 ## 0.16.0
 
 Test "buy the coin, short the perpetual" on past funding, recorded prices or live paper, and set one up from any result. Requires Trading 0.32.0. [Arbitrage guide](ARBITRAGE.md)

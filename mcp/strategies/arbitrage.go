@@ -43,6 +43,18 @@ func venueFees(extra map[string]float64) map[string]float64 {
 	return out
 }
 
+// bookFees keeps only the fees a book can use, so the record stays readable.
+func bookFees(spec arb.VenueSpec, extra map[string]float64) map[string]float64 {
+	all, used := venueFees(extra), map[string]float64{}
+	for _, k := range spec.Markets() {
+		m, _ := arb.ParseVenueMarket(k)
+		if f, ok := all[m.Venue+":"+m.Kind]; ok {
+			used[m.Venue+":"+m.Kind] = f
+		}
+	}
+	return used
+}
+
 var arbitrageSlot = make(chan struct{}, 1)
 
 func arbitrageTick(ctx context.Context, app *sdk.AppCtx) error {
@@ -161,7 +173,14 @@ func arbitrageAction(app *sdk.AppCtx, args map[string]any) (any, error) {
 	}
 	action := strArg(args, "action")
 	req := map[string]any{"action": action, "book": strArg(args, "book"), "_project_id": pid}
+	if (action == "start" || action == "backtest" || action == "replay" || action == "resume") && strings.HasPrefix(strings.ToLower(strArg(args, "book")), autoPrefix) {
+		return nil, errors.New("names starting with auto- belong to the automatic trader")
+	}
 	switch action {
+	case "auto":
+		return autoReport(app.AppDB(), pid, time.Now().UTC())
+	case "auto_start", "auto_stop":
+		return autoSwitch(app.AppDB(), pid, action == "auto_start", args["config"], time.Now().UTC())
 	case "scan":
 		c, err := readScanConfig(args["config"], 72)
 		if err != nil {
@@ -203,17 +222,10 @@ func arbitrageAction(app *sdk.AppCtx, args map[string]any) (any, error) {
 		if err := decodeStrict(args["spec"], &spec); err != nil {
 			return nil, err
 		}
-		spec.Fees = venueFees(spec.Fees)
+		spec.Fees = bookFees(spec, spec.Fees)
 		if err := spec.Normalize(); err != nil {
 			return nil, err
 		}
-		// Keep only the fees this book can use, so the record stays readable.
-		used := map[string]float64{}
-		for _, k := range spec.Markets() {
-			m, _ := arb.ParseVenueMarket(k)
-			used[m.Venue+":"+m.Kind] = spec.Fees[m.Venue+":"+m.Kind]
-		}
-		spec.Fees = used
 		req["action"], req["spec"] = "create", spec
 		req["mode"] = map[string]string{"start": "forward", "backtest": "history", "replay": "replay"}[action]
 		req["start"], req["end"] = strArg(args, "start"), strArg(args, "end")
@@ -244,6 +256,7 @@ func arbitrageTool() sdk.Tool {
 	}
 	return sdk.Tool{Name: "strategy_arbitrage", Description: `Paper only; no order can reach a real venue. Find and test price or funding differences between crypto venues. Market keys look like binance:perp:BTC-USDT, bitflyer:spot:BTC-JPY or uniswap-base:swap:ETH-USDC.
 Actions: wide_start (config {interval_seconds}) follows every coin on every exchange and the main chains, found automatically, and wide_stop ends it; opportunities (config {notional_usd, horizon_hours, fee_bps}) lists what that found with checked order books, one week of funding, wallet state and contract match, graded good, check or blocked with reasons; coverage lists exchanges and errors; catalog (venues, default fees); record (config {markets, interval_seconds, retain_days}, omit for defaults) and stop_recording; status; scan (config {notional_usd, horizon_hours, fee_bps}) ranks current differences after costs; backtest (funding and carry policies, start and exclusive end as YYYY-MM-DD, up to 90 days, hourly prices with settled funding); replay (any policy, RFC 3339 start and end inside recorded data); start (live paper); list, get, events, equity, pause (closes first), resume.
+auto_start (config {notional_usd, max_open, horizon_hours, min_net_bps, min_minutes}) runs the automatic paper trader: it keeps opening the best funding and carry results graded good, one per coin, closes each when its funding turns and moves on. auto reports its trades, profit and return per day; auto_stop closes everything. It needs wide_start.
 spec: policy funding (long one perpetual, short another), carry (buy the coin on a, short a perpetual on b; one venue may do both) or gap (buy on one venue, sell inventory held on the other); accounts [{venue, currency, amount}] with separate balances per venue; routes [{name, a, b}]; notional_usd; entry_bps, exit_bps; horizon_hours, smoothing_hours, min_hold_hours, max_hold_hours, cooldown_minutes; max_open; lanes [{from, to, currency, to_currency, fee_flat, fee_bps, minutes, min, max}] for transfers; fee_bps {"venue:kind": taker}; latency_ms, leg_delay_ms, max_quote_age_ms, max_slippage_bps, max_attempts; leg_failure_pct and seed to inject failed legs; initial_margin, maintenance_margin, max_loss_pct.
 Profit is measured against holding the starting accounts.`, InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: func(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 		return arbitrageAction(app, args)
@@ -275,7 +288,7 @@ func arbitrageHTTP(w http.ResponseWriter, r *http.Request) {
 			args["config"] = config
 		}
 		switch strArg(args, "action") {
-		case "catalog", "coverage", "opportunities", "status", "latest", "scan", "list", "get", "events", "equity":
+		case "auto", "catalog", "coverage", "opportunities", "status", "latest", "scan", "list", "get", "events", "equity":
 		default:
 			httpErr(w, 405, "POST required")
 			return

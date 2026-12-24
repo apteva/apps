@@ -75,8 +75,9 @@ func decide(b *VenueBook, f VenueFrame) []VenueDecision {
 		var o Opportunity
 		var ok bool
 		if b.Spec.Policy != "gap" {
-			// One reading is not a trend. Wait for a quarter of a half-life.
-			if f.At.Sub(b.Start).Hours() < b.Spec.HalfLife/4 {
+			// One reading is not a trend. Wait for a quarter of a half-life,
+			// unless the book started from measured averages.
+			if len(b.Spec.StartRates) == 0 && f.At.Sub(b.Start).Hours() < b.Spec.HalfLife/4 {
 				continue
 			}
 			o, ok = FundingEdge(b, f, r, b.Smooth[r.A], b.Smooth[r.B])
