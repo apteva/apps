@@ -51,8 +51,8 @@ export default function OutboundTransportDialog({ provider, connection, number, 
   const patch = (p: Partial<OutboundSIPConfig>) => setConfig(c => ({ ...c, ...p }));
   const input = "mt-1 w-full rounded border border-border bg-bg p-2";
   const enabledProfiles = options?.profiles.filter(p => p.enabled) || [];
-  return <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label="Outbound transport settings">
-    <section className="max-h-[90vh] w-full max-w-xl overflow-auto rounded-lg border border-border bg-bg p-5 space-y-4">
+  return <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg-overlay p-4" role="dialog" aria-modal="true" aria-label="Outbound transport settings">
+    <section className="w-full max-w-xl overflow-auto rounded-lg border border-border bg-bg p-5 space-y-4" style={{ maxHeight: "90vh" }}>
       <header className="flex items-center justify-between"><h2 className="font-semibold">Outbound calling · {number || `${provider} account ${connection}`}</h2><button type="button" disabled={busy} onClick={onClose} aria-label="Close">×</button></header>
       <p className="text-sm text-text-muted">Applies to new calls {number ? "from this number" : "from every number in this account without an override"}. Existing calls and inbound routing continue unchanged. Browser audio settings are independent.</p>
       {existing?.scope && <p className="text-xs text-text-muted">Current configuration: {existing.scope}{existing.verified_at ? ` · verified ${new Date(existing.verified_at).toLocaleString()}` : ""}</p>}

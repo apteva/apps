@@ -2,7 +2,7 @@
 
 Automatic answering is opt-in. The default project mode is manual. Automatic mode defaults to `delay_ms: 0`, meaning no deliberate countdown after the server reserves the offer; browser media establishment still takes time. A delay of 0–10000 ms is optional. AI immediate-answer routing remains independent.
 
-The same `HeadlessSoftphone` implementation serves the Telephony panel and embedding apps. The panel exposes availability above the calls list, personal settings in the audio/settings pane, and administrator settings under Connected numbers → Automatic pickup.
+The same `HeadlessSoftphone` implementation serves the Telephony panel and embedding apps. The panel exposes availability in the **Calls** header (and on the other tabs while a call is being picked up), and personal and project settings under **Settings**.
 
 ## Policies
 

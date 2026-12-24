@@ -48,8 +48,8 @@ export default function SIPMediaDialog({ routeId, label, request, carrierRequest
     } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   };
-  return <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label={`SIP media settings for ${label}`}>
-    <section className="max-h-[90vh] w-full max-w-xl overflow-auto rounded-lg border border-border bg-bg p-5 space-y-4">
+  return <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg-overlay p-4" role="dialog" aria-modal="true" aria-label={`SIP media settings for ${label}`}>
+    <section className="w-full max-w-xl overflow-auto rounded-lg border border-border bg-bg p-5 space-y-4" style={{ maxHeight: "90vh" }}>
       <header className="flex items-center justify-between"><h2 className="font-semibold">SIP media · {label}</h2><button type="button" onClick={onClose} aria-label="Close">×</button></header>
       <p className="text-sm text-text-muted">Applies to new calls. Existing calls keep their settings. Browser audio transport is selected separately in the softphone.</p>
       <label className="block text-sm">Codec preference

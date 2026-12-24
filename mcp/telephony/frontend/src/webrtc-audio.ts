@@ -1,11 +1,12 @@
 import {validateNetworkPolicy} from "./network-policy";
-import { RTCICEController, rtcICEConfiguration, applyRTCICEOptions, type RTCICEOptions } from "./rtc-ice";
+import { RTCICEController, gatherCandidates, rtcICEConfiguration, applyRTCICEOptions, type RTCICEOptions } from "./rtc-ice";
 import { SOFTPHONE_CLIENT_VERSION } from "../../ui/client-version";
 import { microphoneConstraints, playbackBufferOptions, PreviewResampler, type AudioDropEvent, type SoftphoneAudioOptions, type SoftphoneCallbacks, type SoftphoneDiagnostics } from "../../ui/softphone-audio";
 import { TransportTelemetry, TransportTelemetrySender, transportMetrics, transportStates } from "../../ui/transport-telemetry";
 import { AudioRuntimeTelemetry } from "../../ui/audio-runtime-telemetry";
 import type { PreparedAudioDevices } from "../../ui/audio-preparation";
 import { measureAudioSetup } from "../../ui/audio-setup";
+import { microphoneNotice, openMicrophone, selectOutput } from "../../ui/audio-devices";
 import { playRingback, ringbackPattern } from "../../ui/ringback";
 import { mediaFailure, mediaDiagnosticID, mediaRecoveryContext, safeMediaSessionEvent, type MediaRecoveryContext, type MediaSessionEvent } from "./media-lease";
 import type { AudioConnection } from "./audio";
@@ -336,11 +337,12 @@ export class WebRTCAudioConnection implements AudioConnection {
     const options=this.options!;
     // Adopt both resources before any await so cancellation closes both.
     if(prepared){this.pickup=prepared.pickup;this.stream=prepared.stream;this.context=prepared.context;}
-    const stream=prepared?.stream ?? await measureAudioSetup("microphone_device", event=>this.recordSessionEvent(event), ()=>navigator.mediaDevices.getUserMedia({audio:microphoneConstraints(options)}));
+    const stream=prepared?.stream ?? await measureAudioSetup("microphone_device", event=>this.recordSessionEvent(event), ()=>openMicrophone(microphoneConstraints(options)));
     if(!this.current(generation)){stream.getTracks().forEach(t=>t.stop());throw new Error("Audio session cancelled");}
     this.stream=stream;
     const mic=stream.getAudioTracks()[0];if(!mic) throw new Error("No microphone audio track");
-    const settings=mic.getSettings();
+    const settings=mic.getSettings(),notice=microphoneNotice(options.inputDeviceId,mic);
+    if(notice)safe(()=>this.callbacks.onNotice?.(notice));
     this.diagnostics={...this.diagnostics,microphoneSampleRate:settings.sampleRate??0,microphoneChannelCount:settings.channelCount??1,
       echoCancellation:typeof settings.echoCancellation==="boolean"?settings.echoCancellation:null,noiseSuppression:settings.noiseSuppression??null,autoGainControl:settings.autoGainControl??null,micInputGainDb:options.inputGainDB};
     mic.onmute=()=>this.recordSessionEvent({timestamp:new Date().toISOString(),action:"microphone",outcome:"device_muted"});
@@ -349,7 +351,8 @@ export class WebRTCAudioConnection implements AudioConnection {
     this.context=prepared?.context ?? new AudioContext({latencyHint:"interactive"});const context=this.context;
     context.onstatechange=()=>{this.runtime.context(context.state);this.updateLiveState();};
     this.runtime.context(context.state);if(context.state!=="running")await measureAudioSetup("audio_context", event=>this.recordSessionEvent(event), ()=>context.resume());this.guard(generation);
-    if(options.outputDeviceId && "setSinkId" in context) await (context as AudioContext & {setSinkId(id:string):Promise<void>}).setSinkId(options.outputDeviceId);
+    const output=await selectOutput(context,options.outputDeviceId);this.guard(generation);
+    if(output)safe(()=>this.callbacks.onNotice?.(output));
     if(!prepared?.workletReady)await measureAudioSetup("audio_worklet", event=>this.recordSessionEvent(event), ()=>context.audioWorklet.addModule(this.workletURL!));this.guard(generation);
     this.diagnostics.audioContextRate=context.sampleRate;
     this.capture=new AudioWorkletNode(context,"softphone-capture",{outputChannelCount:[1],processorOptions:{nativeOutput:true,speechLeveling:options.speechLeveling!==false&&!options.autoGainControl,inputGainDB:options.inputGainDB,highpassFilter:options.highpassFilter}});
@@ -438,11 +441,7 @@ export class WebRTCAudioConnection implements AudioConnection {
               }
             };
             const offer=await pc.createOffer();this.guard(generation);await pc.setLocalDescription(offer);
-            await new Promise<void>((resolve,reject)=>{
-              if(pc.iceGatheringState==="complete"){resolve();return;}
-              const timer=setTimeout(()=>{pc.onicegatheringstatechange=null;reject(new Error("ICE gathering timed out"));},7000);
-              pc.onicegatheringstatechange=()=>{if(pc.iceGatheringState==="complete"){clearTimeout(timer);pc.onicegatheringstatechange=null;resolve();}};
-            });
+            await gatherCandidates(pc);
             this.guard(generation);socket.send(JSON.stringify({type:"webrtc.offer",sdp:pc.localDescription!.sdp,ice_version:1}));
             this.recorder?.stage("offer_sent");
           })().catch(error=>finish(error instanceof Error?error:new Error("WebRTC setup failed")));

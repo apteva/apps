@@ -22,19 +22,20 @@ function useStatistics(
 ) {
   const [state, setState] = useState<{
     key: string;
+    scope: string;
     data: StatisticsResponse | null;
     error: string;
     loading: boolean;
-  }>({ key: "", data: null, error: "", loading: true });
-  const key = JSON.stringify([
+  }>({ key: "", scope: "", data: null, error: "", loading: true });
+  // Paging, or picking one group or period of the chart, keeps the figures on screen
+  // until the new ones arrive. A new project or period starts from nothing.
+  const scope = JSON.stringify([
     host.appName,
     host.installId,
     host.projectId,
     filters,
-    selection,
-    focus,
-    cursor,
   ]);
+  const key = JSON.stringify([scope, selection, focus, cursor]);
   const reload = useRef<() => void>(() => {});
   useEffect(() => {
     let disposed = false,
@@ -43,7 +44,13 @@ function useStatistics(
       failures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let request: AbortController | undefined;
-    setState({ key, data: null, error: "", loading: true });
+    setState((s) => ({
+      key,
+      scope,
+      data: s.scope === scope ? s.data : null,
+      error: "",
+      loading: true,
+    }));
     const load = async (manual = false) => {
       if (disposed || busy || document.hidden || (denied && !manual)) return;
       if (timer) clearTimeout(timer);
@@ -73,7 +80,7 @@ function useStatistics(
         if (disposed) return;
         if (!data.totals || !Array.isArray(data.buckets))
           throw new Error("Invalid statistics response.");
-        setState({ key, data, error: "", loading: false });
+        setState({ key, scope, data, error: "", loading: false });
         failures = 0;
         denied = false;
       } catch (e) {
@@ -119,7 +126,12 @@ function useStatistics(
   return {
     ...(state.key === key
       ? state
-      : { key, data: null, error: "", loading: true }),
+      : {
+          key,
+          data: state.scope === scope ? state.data : null,
+          error: "",
+          loading: true,
+        }),
     reload: () => reload.current(),
   };
 }
@@ -594,6 +606,7 @@ export default function CallStatistics(host: AudioDashboardHost) {
           </div>
           <div
             ref={table}
+            aria-busy={loading}
             className="rounded-xl border border-border bg-bg-card p-4 space-y-3"
           >
             <div className="flex flex-wrap justify-between gap-3">
@@ -681,7 +694,7 @@ export default function CallStatistics(host: AudioDashboardHost) {
             <div className="flex gap-2">
               <button
                 className={control}
-                disabled={!pages.length}
+                disabled={loading || !pages.length}
                 onClick={() => {
                   setCursor(pages.at(-1)!);
                   setPages(pages.slice(0, -1));
@@ -692,7 +705,7 @@ export default function CallStatistics(host: AudioDashboardHost) {
               </button>
               <button
                 className={control}
-                disabled={!data.next_cursor}
+                disabled={loading || !data.next_cursor}
                 onClick={() => {
                   setPages([...pages, cursor]);
                   setCursor(data.next_cursor);

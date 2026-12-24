@@ -125,7 +125,7 @@ SIP addresses carry no country, so only these two apply to them.
 Projects that already had an outside telephone number before 0.36.0 start with
 `["*"]`, so existing forwards keep working.
 
-- Panel: **Routing → Advanced flows → Outside numbers → Forwarding rules**.
+- Panel: **Routing → Advanced flows → Outside numbers → Forwarding and dialling rules**.
 - Tools: `telephony_forwarding_rules_get`, `telephony_forwarding_rules_set`,
   `telephony_forwarding_usage`. An agent can make the rules stricter. Allowing
   more countries or premium numbers takes a person, in the panel or with an API

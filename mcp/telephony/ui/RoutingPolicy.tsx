@@ -14,7 +14,7 @@ type Rule = { when: Condition; outcome: string };
 type Choice = { id: string; name: string };
 type Paths = Record<string, string>;
 const input = "h-8 min-w-0 w-full rounded border border-border bg-bg px-2 text-xs";
-const button = "rounded border border-border px-2 py-1 text-xs hover:bg-bg-muted disabled:opacity-40";
+const button = "rounded border border-border px-2 py-1 text-xs hover:bg-bg-subtle disabled:opacity-40";
 const fields: Paths = {
   caller: "Caller number",
   called: "Called number",

@@ -54,7 +54,8 @@ SSE channel. Outside the dashboard they subscribe to the app event API with a
 bounded reconnect budget. App/project/installation/topic filtering prevents an
 unrelated event from refreshing this view. The five-second indexing worker emits
 one `telephony.audio.reports.changed` hint per project/batch **after commit**;
-rapid hints are coalesced before fetching the indexed endpoint. No media frames
+rapid hints are coalesced, and the indexed endpoint is read at most once every
+five seconds, one request at a time. No media frames
 are added to the event bus. Connection/reconnection and tab resumption reconcile
 with durable state. A visible-tab 60-second reconciliation covers missed hints,
 staleness and rolling time windows; standalone SSE failure restores 30-second

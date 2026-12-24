@@ -23,6 +23,26 @@ export function rtcICEConfiguration(value:any):RTCConfiguration {
  if(policy==="relay"&&!servers.some((s:any)=>(typeof s.urls==="string"?[s.urls]:s.urls).some((u:string)=>/^turns?:/.test(u))))throw Object.assign(new Error("Required TURN relay is unavailable"),{code:"turn_relay_unavailable"});
  return {iceServers:servers,iceTransportPolicy:policy};
 }
+/** Waits for the candidates of a first offer. One STUN or TURN address that
+ * never answers keeps gathering open long after the useful candidates are in.
+ * So after 2 s the offer goes out once it can reach the server any way it may
+ * need (with a relay candidate when a relay is configured), and after 7 s with
+ * whatever was found. ICE renewal still waits for completion. */
+export function gatherCandidates(pc:RTCPeerConnection):Promise<void> {
+ const relay=pc.getConfiguration?.().iceServers?.some(s=>[s.urls].flat().some(u=>/^turns?:/.test(u)));
+ const has=(wanted:RegExp)=>wanted.test(pc.localDescription?.sdp??""),any=/^a=candidate:/m;
+ return new Promise((resolve,reject)=>{
+  if(pc.iceGatheringState==="complete"){resolve();return;}
+  const started=performance.now();
+  const finish=(error?:Error)=>{clearInterval(poll);pc.onicegatheringstatechange=null;error?reject(error):resolve();};
+  const poll=setInterval(()=>{
+   const waited=performance.now()-started;
+   if(waited>=7000)finish(has(any)?undefined:new Error("ICE gathering timed out"));
+   else if(waited>=2000&&has(relay?/^a=candidate:.* typ relay/m:any))finish();
+  },250);
+  pc.onicegatheringstatechange=()=>{if(pc.iceGatheringState==="complete")finish();};
+ });
+}
 export function applyRTCICEOptions(url:URL,options:RTCICEOptions):void {
  validateRTCICEOptions(options);
  for(const key of ["turn_transport","ice_policy","turn_tls_port"])url.searchParams.delete(key);

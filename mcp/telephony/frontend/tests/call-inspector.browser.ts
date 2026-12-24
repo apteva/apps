@@ -12,7 +12,8 @@ async function fixture(page: Page) {
   });
   await page.route("**/api/**", async (route) => {
     const u = new URL(route.request().url());
-    if (route.request().method() !== "GET") mutations.push(u.pathname);
+    // The idle network check runs by itself, at a random time.
+    if (route.request().method() !== "GET" && !u.pathname.includes("/softphone/network-")) mutations.push(u.pathname);
     requests.push(u.href);
     if (u.pathname.endsWith("/events"))
       return route.fulfill({
@@ -358,6 +359,7 @@ test("operator can inspect queue progress on demand", async ({page})=>{
    await route.fulfill({json:{pending:3,importing:1,failed:2,running:[{id:"rec-123",stage:"encoding",percent:47,elapsed_ms:1000}],metrics:{stored:4,failures:1,last_ms:900,total_ms:6000,last_encoder:"native"}}});
  });
  await page.goto("/");
+ await page.getByRole("button",{name:"Settings",exact:true}).click();
  const button=page.getByRole("button",{name:"Recording queue"});
  await expect(button).toBeVisible();
  expect(hits).toBe(0);
@@ -441,10 +443,13 @@ test("late search results cannot replace a different account's quotes", async ({
   await page.goto("/");
   await page.getByRole("button",{name:"Numbers",exact:true}).click();
   const search = page.getByRole("button",{name:"Search",exact:true});
+  const countries = page.getByLabel("Countries",{exact:true});
+  await countries.fill("US");
   const started = page.waitForRequest("**/numbers/search*");
   await search.click();
   await started;
   await page.getByLabel("Carrier account").selectOption("148");
+  await countries.fill("US");
   await search.click();
   await expect(page.getByText("+12025550148",{exact:true})).toBeVisible();
   const finished = page.waitForResponse("**/numbers/search*");
@@ -465,6 +470,7 @@ test("one bound account keeps direct voice search without a selector", async ({p
   const search = page.getByRole("button",{name:"Search",exact:true});
   await expect(search).toBeEnabled();
   await expect(page.getByLabel("Carrier account")).toHaveCount(0);
+  await page.getByLabel("Countries",{exact:true}).fill("US");
   const request = page.waitForRequest("**/numbers/search*");
   await search.click();
   expect((await request).postDataJSON()).toMatchObject({carrier_connection_id:37,features:["voice"]});

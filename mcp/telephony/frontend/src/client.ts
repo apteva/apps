@@ -224,6 +224,17 @@ function conflictBody(error: unknown): { code?: string; reason?: string; message
   if (response?.status !== 409 || typeof response.body !== "string") return undefined;
   try { return JSON.parse(response.body); } catch { return undefined; }
 }
+/** A refused dial placed nothing. Its reason is written for the person dialling. */
+export function isDialRefusal(error: unknown): boolean {
+  return [403, 429].includes((error as { status?: number })?.status ?? 0);
+}
+function explainDialRefusal(error: unknown): void {
+  const body = (error as { body?: string }).body;
+  if (!isDialRefusal(error) || !(error instanceof Error) || typeof body !== "string") return;
+  let reason: unknown = body;
+  try { reason = JSON.parse(body).message; } catch { /* The rules answer in plain text. */ }
+  if (typeof reason === "string" && reason.trim() && reason.length <= 300 && !reason.trim().startsWith("<")) error.message = reason.trim();
+}
 export function isIncomingBrowserCall(call: Pick<Call, "direction" | "status" | "peer_kind" | "answerable" | "routing_waiting" | "ring_offers"> & { transfer?: Pick<CallTransfer, "status"> }): boolean {
   // A ringing transfer offers a connected call, inbound or outbound.
   if (call.transfer?.status === "ringing") return call.answerable === true && Boolean(call.ring_offers?.some(offer => offer.kind === "browser"));
@@ -355,6 +366,8 @@ export class TelephonyClient {
     };
     const acknowledged=new Set<string>();
     const nextPollDelay=()=>{const age=performance.now()-lastPush;return age<15000?Math.max(1,Math.min(Math.max(interval,30000)-(performance.now()-lastRefresh),15000-age)):interval;};
+    let pollDue=Infinity;
+    const schedulePoll=(delay:number)=>{clearTimeout(timer);pollDue=performance.now()+delay;timer=setTimeout(()=>void refresh("poll"),delay);};
     const close=()=>{if(controller.signal.aborted)return;clearTimeout(timer);controller.abort();stream?.close();options.signal?.removeEventListener("abort",close);update({state:"closed"});};
     const report=(error:unknown)=>{try{options.onError?.(error)}catch{/* host error observers cannot stop call delivery */}};
     const callbackFailure=(cause:unknown,trigger:"poll"|"push",fetchMs:number,requestId:string)=>{
@@ -393,7 +406,7 @@ export class TelephonyClient {
         try{options.onTiming?.({trigger,fetchMs})}catch{/* observers are isolated */}
       }
       running=false;
-      if(!controller.signal.aborted){if(queued){queued=false;void refresh("push")}else timer=setTimeout(()=>void refresh("poll"),nextPollDelay());}
+      if(!controller.signal.aborted){if(queued){queued=false;void refresh("push")}else schedulePoll(nextPollDelay());}
     };
     update({});void refresh("poll");
     if(!controller.signal.aborted&&options.push!==false&&typeof this.app.subscribe==="function"){
@@ -406,14 +419,16 @@ export class TelephonyClient {
           if(event.type==="heartbeat"||event.type==="calls.changed"){
             lastPush=performance.now();update({state:"connected",last_stream_event_at:new Date().toISOString(),...(event.type==="heartbeat"?{last_heartbeat_at:new Date().toISOString()}:{})});
             if(event.type==="calls.changed"){const state=typeof event.state==="string"&&/^[0-9a-f]{64}$/.test(event.state)?event.state:undefined;hintedState=state;if(!state||state!==appliedState||running)void refresh("push");}
-            else if(!running){clearTimeout(timer);timer=setTimeout(()=>void refresh("poll"),nextPollDelay());}
+            else if(!running)schedulePoll(nextPollDelay());
           }else if(event.type==="access.revoked"){lastPush=-Infinity;stream?.close();update({state:"closed"});void refresh("push");}
         },{transport:"fetch",signal:controller.signal,reconnectDelayMs:250,
           onOpen:()=>{if(controller.signal.aborted)return;update({state:"connected",connections:diagnostic.connections+1,reconnects:Math.max(0,diagnostic.connections),last_connect_at:new Date().toISOString()});},
           onError:error=>{
             if(controller.signal.aborted)return;lastPush=-Infinity;
             const failure=requestDiagnostic(error);failure.requestId??=q.get("request_id")??undefined;update({state:"reconnecting",disconnects:diagnostic.disconnects+1,last_disconnect_at:new Date().toISOString(),last_reconnect_attempt_at:new Date().toISOString(),last_failure:failure});
-            if(!running){clearTimeout(timer);timer=setTimeout(()=>void refresh("poll"),interval);}
+            // Bring the poll forward, never back: a stream that fails faster than
+            // the interval would otherwise postpone every poll and hide new calls.
+            if(!running)schedulePoll(Math.min(interval,Math.max(0,pollDue-performance.now())));
             if([404,405,501].includes((error as {status?:number})?.status??0)){stream?.close();update({state:"disabled"});}
           },
         });
@@ -437,6 +452,7 @@ export class TelephonyClient {
         const diagnostic = requestDiagnostic(error);
         throw new TelephonyPhoneBusyError(payload.reason ?? "on_call", payload.message, diagnostic.requestId, diagnostic.clientRequestId);
       }
+      explainDialRefusal(error);
       throw error;
     }
     return this.session(placed, undefined, "media", started);

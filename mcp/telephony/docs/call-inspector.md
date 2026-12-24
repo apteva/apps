@@ -1,6 +1,17 @@
 # Call diagnostics inspector
 
-In **Calls**, select any live or finished call. The inspector appears immediately below the selected call header. **Expand** opens the same inspector in a modal; Escape or Close returns focus to Expand. Audio Health rows and existing deep links use the same inspector.
+## Finding a call
+
+**Calls** lists each call with who handled it. Search by part of a phone number,
+an adviser or destination name, or a call ID, and filter by direction and
+outcome; **Load more** reads older calls. Live updates keep the search and the
+pages already loaded. On a narrow screen the details replace the list, and
+**Back to calls** returns to it. Softphone, recording and project settings are
+in **Settings**, not in a call's details.
+
+## Inspecting it
+
+In **Calls**, select any live or finished call. The details start with who handled the call, its numbers and times, then its recordings; the inspector is in **Diagnostics** below them. **Expand** opens the same inspector in a modal; Escape or Close returns focus to Expand. Audio Health rows and existing deep links use the same inspector.
 
 - **Overview**: reported stage states, key timings, browser and SIP history charts, and AI reply timing when present.
 - **Browser**: WebRTC candidate/relay transport, RTT, jitter, receive loss, replacement audio, bitrate, microphone delivery/queue drops, reconnects and available server runtime observations.
@@ -27,6 +38,8 @@ bun run typecheck
 bun run test:call-inspector
 env GOWORK=off go test -run 'Test(AudioDashboard|TransportHistory)' -count=1 .
 ```
+
+`frontend/calls-panel.playwright.config.ts` covers the rest of the panel the same way: the call list, settings, confirmations and the flow editor.
 
 Browser tests serve synthetic fixtures on loopback port 5298, including the real Calls panel; they do not call any carrier or deployment. Set `TELEPHONY_DASHBOARD_CSS` to the local dashboard's built `dist/style.css` to verify the actual Apteva dark/light theme. Screenshot outputs are `/private/tmp/telephony-call-inspector-{expanded,dark,light}.png`.
 

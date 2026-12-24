@@ -14,7 +14,12 @@ export interface ForwardOptions {
   max_duration_sec?: number;
 }
 export interface OutsideDestination { id: string; name: string; kind: string; enabled: boolean; config: Record<string, unknown> }
-interface ForwardRules { allowed_country_codes: string[]; block_premium: boolean; effective_country_codes: string[] }
+export interface ForwardRules {
+  allowed_country_codes: string[]; block_premium: boolean; effective_country_codes: string[];
+  /** Countries ordinary outbound calls may reach; empty means any. Absent on a server without this rule. */
+  dial_country_codes?: string[];
+}
+export interface RulesForm { anyCountry: boolean; codes: string; blockPremium: boolean; dialCodes?: string }
 export interface ForwardUsage { destination_id: string; name: string; kind: string; rings: number; answered: number; seconds: number }
 
 // usageLine says in words what an outside number took in the last 24 hours.
@@ -100,6 +105,24 @@ function formatCodes(codes: string[]): string {
   return codes.length ? codes.map((code) => `+${code}`).join(", ") : "none yet";
 }
 
+export function rulesFormFrom(rules: ForwardRules): RulesForm {
+  const allowed = rules.allowed_country_codes || [];
+  return {
+    anyCountry: allowed.includes("*"),
+    codes: allowed.filter((code) => code !== "*").join(", "),
+    blockPremium: rules.block_premium,
+    dialCodes: rules.dial_country_codes?.join(", "),
+  };
+}
+
+export function rulesBody(form: RulesForm): Record<string, unknown> {
+  return {
+    allowed_country_codes: form.anyCountry ? ["*"] : parseCodes(form.codes),
+    block_premium: form.blockPremium,
+    ...(form.dialCodes === undefined ? {} : { dial_country_codes: parseCodes(form.dialCodes) }),
+  };
+}
+
 async function send(url: string, body: Record<string, unknown>): Promise<Response> {
   const res = await fetch(url, { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   if (!res.ok) throw new Error((await res.text()).trim() || `HTTP ${res.status}`);
@@ -113,23 +136,21 @@ export function OutsideNumbersSection({ api, destinations, onChanged }: { api: (
   const [form, setForm] = useState<NumberForm | null>(null);
   const [rules, setRules] = useState<ForwardRules | null>(null);
   const [usage, setUsage] = useState<Record<string, ForwardUsage>>({});
-  const [codes, setCodes] = useState("");
-  const [anyCountry, setAnyCountry] = useState(false);
-  const [blockPremium, setBlockPremium] = useState(true);
+  const [rulesForm, setRulesForm] = useState<RulesForm | null>(null);
+  const [rulesError, setRulesError] = useState("");
+  const [rulesAttempt, setRulesAttempt] = useState(0);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const numbers = destinations.filter((d) => isOutsideNumber(d.kind));
 
   const applyRules = useCallback((next: ForwardRules) => {
-    const list = next.allowed_country_codes || [];
-    setRules({ ...next, allowed_country_codes: list, effective_country_codes: next.effective_country_codes || [] });
-    setAnyCountry(list.includes("*"));
-    setCodes(list.filter((code) => code !== "*").join(", "));
-    setBlockPremium(next.block_premium);
+    setRules(next);
+    setRulesForm(rulesFormFrom(next));
   }, []);
 
   useEffect(() => {
     let live = true;
+    setRulesError("");
     void (async () => {
       try {
         const res = await fetch(api("/routing/forwarding"), { credentials: "same-origin" });
@@ -142,10 +163,10 @@ export function OutsideNumbersSection({ api, destinations, onChanged }: { api: (
           for (const row of ((await used.json()) as { numbers?: ForwardUsage[] }).numbers || []) byNumber[row.destination_id] = row;
           setUsage(byNumber);
         }
-      } catch (error) { if (live) setStatus((error as Error).message || "Could not load the forwarding rules"); }
+      } catch (error) { if (live) setRulesError((error as Error).message || "Could not load the forwarding rules"); }
     })();
     return () => { live = false; };
-  }, [api, applyRules]);
+  }, [api, applyRules, rulesAttempt]);
 
   const set = <K extends keyof NumberForm>(key: K, value: NumberForm[K]) => setForm((current) => (current ? { ...current, [key]: value } : current));
   const saveNumber = async () => {
@@ -158,12 +179,14 @@ export function OutsideNumbersSection({ api, destinations, onChanged }: { api: (
       onChanged?.();
     } catch (error) { setStatus((error as Error).message || "Could not save the outside number"); } finally { setBusy(false); }
   };
+  const setRule = (patch: Partial<RulesForm>) => setRulesForm((current) => (current ? { ...current, ...patch } : current));
   const saveRules = async () => {
+    if (!rulesForm) return;
     setBusy(true);
     try {
-      const res = await send(api("/routing/forwarding/save"), { allowed_country_codes: anyCountry ? ["*"] : parseCodes(codes), block_premium: blockPremium });
+      const res = await send(api("/routing/forwarding/save"), rulesBody(rulesForm));
       applyRules((await res.json()) as ForwardRules);
-      setStatus("Forwarding rules saved");
+      setStatus("Rules saved");
     } catch (error) { setStatus((error as Error).message || "Could not save the forwarding rules"); } finally { setBusy(false); }
   };
 
@@ -180,7 +203,7 @@ export function OutsideNumbersSection({ api, destinations, onChanged }: { api: (
           {numbers.map((d) => {
             const summary = forwardSummary(forwardOptionsOf(d.config));
             return (
-              <li key={d.id} className="flex items-start justify-between gap-2 rounded bg-bg-muted/40 px-2 py-1 text-xs">
+              <li key={d.id} className="flex items-start justify-between gap-2 rounded bg-bg-subtle/40 px-2 py-1 text-xs">
                 <div className="min-w-0">
                   <p className="truncate font-medium">{d.name}{d.enabled ? "" : " (off)"}</p>
                   <p className="truncate text-text-muted">{outsideNumberTarget(d) || "No number"}</p>
@@ -228,7 +251,7 @@ export function OutsideNumbersSection({ api, destinations, onChanged }: { api: (
           <label className="block"><span className={labelClass}>Calls at once (empty: no limit)</span><input type="number" min="0" max="100" value={form.callLimit} onChange={(event) => set("callLimit", event.target.value)} className={inputClass} /></label>
           <label className="block"><span className={labelClass}>Longest call in minutes (empty: the project limit)</span><input type="number" min="0" value={form.maxMinutes} onChange={(event) => set("maxMinutes", event.target.value)} className={inputClass} /></label>
           {form.id ? <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={form.enabled} onChange={(event) => set("enabled", event.target.checked)} />Enabled</label> : null}
-          <p className="rounded border border-warning/30 bg-warning/5 p-2 text-xs text-warning">A forwarded call is two carrier calls for as long as it lasts: the caller's and the one to this number.</p>
+          <p className="rounded border border-warn/30 bg-warn/5 p-2 text-xs text-warn">A forwarded call is two carrier calls for as long as it lasts: the caller's and the one to this number.</p>
           <div className="flex gap-2">
             <button type="button" onClick={() => void saveNumber()} disabled={busy || !form.name.trim() || !form.target.trim()} className="h-8 flex-1 rounded bg-accent text-xs font-medium text-bg disabled:opacity-50">{form.id ? "Save" : "Add outside number"}</button>
             <button type="button" onClick={() => setForm(null)} className="h-8 rounded border border-border px-3 text-xs">Cancel</button>
@@ -237,15 +260,25 @@ export function OutsideNumbersSection({ api, destinations, onChanged }: { api: (
       ) : null}
 
       <div className="space-y-2 border-t border-border pt-2">
-        <h4 className="text-xs font-semibold">Forwarding rules</h4>
-        <p className="text-xs text-text-muted">Checked before every forward, whatever starts it.</p>
-        <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={anyCountry} onChange={(event) => setAnyCountry(event.target.checked)} />Allow forwarding to any country</label>
-        {anyCountry ? null : (
-          <label className="block"><span className={labelClass}>Allowed countries (calling codes, e.g. 33, 32)</span><input value={codes} onChange={(event) => setCodes(event.target.value)} className={inputClass} placeholder="Empty: the countries of your own numbers" /></label>
-        )}
-        {rules ? <p className="text-xs text-text-dim">Allowed now: {formatCodes(rules.effective_country_codes)}</p> : null}
-        <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={blockPremium} onChange={(event) => setBlockPremium(event.target.checked)} />Block premium-rate and satellite numbers</label>
-        <button type="button" onClick={() => void saveRules()} disabled={busy} className="h-8 w-full rounded border border-border text-xs disabled:opacity-50">Save rules</button>
+        <h4 className="text-xs font-semibold">Forwarding and dialling rules</h4>
+        {rulesForm ? (
+          <>
+            <p className="text-xs text-text-muted">Checked before every forward, whatever starts it.</p>
+            <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={rulesForm.anyCountry} onChange={(event) => setRule({ anyCountry: event.target.checked })} />Allow forwarding to any country</label>
+            {rulesForm.anyCountry ? null : (
+              <label className="block"><span className={labelClass}>Countries calls can be forwarded to (calling codes, e.g. 33, 32)</span><input value={rulesForm.codes} onChange={(event) => setRule({ codes: event.target.value })} className={inputClass} placeholder="Empty: the countries of your own numbers" /></label>
+            )}
+            {rules ? <p className="text-xs text-text-dim">Allowed now: {formatCodes(rules.effective_country_codes || [])}</p> : null}
+            {rulesForm.dialCodes === undefined ? null : (
+              <label className="block"><span className={labelClass}>Countries ordinary outbound calls can reach (calling codes)</span><input value={rulesForm.dialCodes} onChange={(event) => setRule({ dialCodes: event.target.value })} className={inputClass} placeholder="Empty: any country" /></label>
+            )}
+            <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={rulesForm.blockPremium} onChange={(event) => setRule({ blockPremium: event.target.checked })} />Block premium-rate and satellite numbers</label>
+            {rulesForm.dialCodes === undefined ? null : <p className="text-xs text-text-dim">The premium-rate and satellite block covers ordinary outbound calls as well as forwarded ones.</p>}
+            <button type="button" onClick={() => void saveRules()} disabled={busy} className="h-8 w-full rounded border border-border text-xs disabled:opacity-50">Save rules</button>
+          </>
+        ) : rulesError ? (
+          <p role="alert" className="text-xs text-error">The rules could not be loaded: {rulesError} <button type="button" onClick={() => setRulesAttempt((n) => n + 1)} className="underline">Retry</button></p>
+        ) : <p className="text-xs text-text-dim">Loading the rules…</p>}
       </div>
       {status ? <p className="text-xs text-text-muted">{status}</p> : null}
     </section>

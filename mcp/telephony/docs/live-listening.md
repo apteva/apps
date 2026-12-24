@@ -60,7 +60,7 @@ principal's grant. One simultaneous socket per credential prevents replay.
 
 ## Transport and shared settings
 
-The Calls panel defaults listening and coaching to **Same as softphone**. It
+In the panel's **Settings**, listening and coaching default to **Same as softphone**. It
 inherits transport, optional Opus FEC, input/output devices, output volume,
 microphone processing and initial playback reserve. Listening has its own transport/FEC
 selector and optional caller-left/adviser-right stereo mode. Saved changes apply
@@ -137,6 +137,11 @@ deadline; optional WebRTC framing uses the same 200 ms freshness budget. A slow 
 The PCM browser receiver uses a single render clock for both directions, an initial 60 ms
 cushion, queues bounded to 160 ms per direction, and rejects stale/far-future
 scheduling. It never accumulates delayed speech to repair a poor network.
+Playback times come from one offset between the server's timestamps and the
+browser's audio clock. When most frames arrive late, or all arrive early, at a
+steady distance for half a second (the route or a clock moved), the offset is
+taken again and listening continues. A single stale frame or a backlog that is
+still draining never moves it.
 The default PCM timing remains unchanged. WebRTC listeners reuse the shared
 Opus encoder, sample-segment expiration, RTP pacing and bounded jitter logic;
 encoding runs in listener-owned goroutines. Carrier pacing remains unchanged.
@@ -144,7 +149,8 @@ encoding runs in listener-owned goroutines. Carrier pacing remains unchanged.
 Server diagnostics record sent, overflow, source-trimmed and stale frames by direction plus
 maximum write duration. Browser diagnostics expose directional played/dropped
 milliseconds, sequence gaps, maximum queue/lateness, network drops and network transit excess
-relative to the best observed transit time (not absolute one-way latency).
+relative to the best transit time observed since the offset was last taken (not
+absolute one-way latency).
 The authenticated audit API returns the latest 100 listener joins/leaves,
 principal, reason and final diagnostics; it never exposes listener credentials.
 Private coaching is documented separately in [private-coaching.md](private-coaching.md).

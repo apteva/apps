@@ -264,6 +264,23 @@ describe("Telephony extension", () => {
     expect(f.requests[1].body.idempotency_key).not.toBe(f.requests[0].body.idempotency_key);
     f.phone.dispose();
   });
+  test("a refused dial shows the server's sentence as it is, and the next dial is a new request", async () => {
+    const f = fixture();
+    const refusals = [
+      new Response("Calls to +44 numbers are not allowed in this project.\n", { status: 403 }),
+      new Response("Too many calls in the last minute. Try again shortly.\n", { status: 429 }),
+      Response.json({ code: "outbound_disabled", message: "Outbound use is disabled" }, { status: 403 }),
+    ];
+    f.setResponse(async () => refusals.shift() ?? f.session);
+    for (const [status, sentence] of [[403, "Calls to +44 numbers are not allowed in this project."], [429, "Too many calls in the last minute. Try again shortly."], [403, "Outbound use is disabled"]] as const) {
+      const refused = f.phone.dial({ to: "+447700900100" });
+      await expect(refused).rejects.toMatchObject({ status, message: sentence });
+      expect(f.phone.getSnapshot()).toMatchObject({ busy: false, detail: sentence });
+    }
+    await f.phone.dial({ to: "+447700900100" });
+    expect(new Set(f.requests.slice(0, 4).map(request => request.body.idempotency_key)).size).toBe(4);
+    f.phone.dispose();
+  });
   test("supports live controls and keeps mute on reconnect; stale callbacks are ignored", async () => {
     const f = fixture();
     await f.phone.dial({ to: "+12025550100" });

@@ -2,6 +2,7 @@ import { PickupSpeech, type PickupReporter } from "./pickup-speech";
 import {playPreparedWarning} from "./auto-answer-warning";
 import type {SoftphoneAudioOptions} from "./softphone-audio";
 import { measureAudioSetup } from "./audio-setup";
+import { openMicrophone } from "./audio-devices";
 import type { MediaSessionEvent } from "../frontend/src/media-lease";
 
 export interface PreparedAudioDevices { stream: MediaStream; context: AudioContext; workletReady?: boolean; pickup?: PickupSpeech }
@@ -34,7 +35,7 @@ export class AudioPreparation {
       // browser's transient user activation for playback.
       const playback = measureAudioSetup("audio_context_preflight", emit, () => context.resume());
       const microphone = measureAudioSetup("microphone_preflight", emit, async () => {
-        const stream = await navigator.mediaDevices.getUserMedia({audio:constraints});
+        const stream = await openMicrophone(constraints);
         if (this.cancelled) { stream.getTracks().forEach(track => track.stop()); throw Error("Audio preparation cancelled"); }
         this.stream = stream;
         if (!stream.getAudioTracks().some(track => track.readyState === "live")) throw Error("Microphone is unavailable");

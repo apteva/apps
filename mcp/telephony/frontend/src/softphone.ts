@@ -11,7 +11,7 @@ import { createBrowserAudio, type AudioConnection, type AudioRuntime } from "./a
 import { RecoveryRecorder, runRecoveryChecks, type MediaRecoveryRecord, type RecoveryEvidence } from "./media-recovery-record";
 import { rtcRecoveryLimits } from "./webrtc-audio";
 import { measureAudioSetup } from "../../ui/audio-setup";
-import { isIncomingBrowserCall, isTerminalCall, TelephonyPhoneBusyError, type AnswerRequest, type Call, type CallControlResult, type CallSession, type CallTermination, type CallTransfer, type DialRequest, type TelephonyClient } from "./client";
+import { isIncomingBrowserCall, isTerminalCall, isDialRefusal, TelephonyPhoneBusyError, type AnswerRequest, type Call, type CallControlResult, type CallSession, type CallTermination, type CallTransfer, type DialRequest, type TelephonyClient } from "./client";
 
 /** Carrier progress; connected is exposed only after browser media is live. */
 export type SoftphonePhase = "idle" | "placing" | "ringing" | "connected" | "ended";
@@ -240,6 +240,9 @@ export class HeadlessSoftphone {
     this.cancellation = new AbortController();
     return ++this.generation;
   }
+  // Audio recovery swaps in a new session for the same call at any moment, so
+  // a call operation recognises its call by ID and generation.
+  private sameCall(session: CallSession, generation: number) { return this.current(generation) && this.session?.call_id === session.call_id; }
   private current(generation: number) { return !this.disposed && generation === this.generation; }
   private finish(generation: number) {
     if (this.current(generation)) { this.runtime.cancelPreparation?.(); this.update({ busy: false }); }
@@ -255,10 +258,13 @@ export class HeadlessSoftphone {
       if (!this.current(generation) || signal.aborted) cancel();
     });
   }
-  private begin(requireIdle: boolean,keepPreparation=false): number {
- this.cancelNetworkCheck();
+  private assertIdle(requireIdle: boolean) {
     this.assertOpen();
     if (this.snapshot.busy || this.hangingUp || (requireIdle && this.session)) throw new Error("Softphone already has an active operation or call");
+  }
+  private begin(requireIdle: boolean,keepPreparation=false): number {
+ this.cancelNetworkCheck();
+    this.assertIdle(requireIdle);
     const generation = this.invalidate(keepPreparation);
     this.update({ busy: true, detail: undefined });
     return generation;
@@ -306,8 +312,8 @@ export class HeadlessSoftphone {
       if (placed && (this.current(generation) || !attached || this.disposed)) {
         await this.recoverStartup(placed, generation, async () => { await this.client.hangup(placed!.call_id); });
       }
-      // A busy line placed nothing: the next dial is a new request.
-      if (error instanceof TelephonyPhoneBusyError) this.intent = undefined;
+      // A busy line or a refusal placed nothing: the next dial is a new request.
+      if (error instanceof TelephonyPhoneBusyError || !placed && isDialRefusal(error)) this.intent = undefined;
       if (this.current(generation)) this.update({ detail: message(error) });
       throw error;
     } finally { this.finish(generation); }
@@ -375,6 +381,9 @@ export class HeadlessSoftphone {
   }
   async answer(id: string, request: AnswerRequest = {}): Promise<void> {
     const clickedAt = new Date().toISOString();
+    // A second click must not take over the first one's bookkeeping: cancel()
+    // finds the answer under way by it.
+    this.assertIdle(true);
     this.answeringCallId = id;
     try { return await this.answerCall(id, request, clickedAt); }
     finally { if (this.answeringCallId === id) this.answeringCallId = undefined; }
@@ -638,7 +647,7 @@ export class HeadlessSoftphone {
     const session = this.session;
     if (!session) throw new Error("No active call to transfer");
     const transfer = await this.client.transfer(session.call_id, { target_id: targetId, ...options });
-    if (this.session === session) this.update({ transfer, holdState: "held", detail: undefined });
+    if (this.session?.call_id === session.call_id) this.update({ transfer, holdState: "held", detail: undefined });
     return transfer;
   }
 
@@ -648,7 +657,7 @@ export class HeadlessSoftphone {
     const session = this.session;
     if (!session) throw new Error("No active call");
     await this.client.cancelTransfer(session.call_id);
-    if (this.session === session) this.update({ transfer: undefined });
+    if (this.session?.call_id === session.call_id) this.update({ transfer: undefined });
   }
 
   private async runCallControl(action: "hold" | "resume" | "pauseRecording" | "resumeRecording"): Promise<CallControlResult> {
@@ -661,23 +670,23 @@ export class HeadlessSoftphone {
     let pending: Promise<CallControlResult>;
     try { pending = this.client[action](session.call_id); }
     catch (error) {
-      if (this.current(generation) && this.session === session) this.update({ busy: false, detail: message(error) });
+      if (this.sameCall(session, generation)) this.update({ busy: false, detail: message(error) });
       throw error;
     }
     this.controlPending = pending;
     try {
       const result = await pending;
-      if (this.current(generation) && this.session === session) {
+      if (this.sameCall(session, generation)) {
         this.update({ holdState: result.hold_state, recordingState: result.recording_state,
           controlError: result.control_error, capabilities: result.capabilities });
       }
       return result;
     } catch (error) {
-      if (this.current(generation) && this.session === session) this.update({ detail: message(error) });
+      if (this.sameCall(session, generation)) this.update({ detail: message(error) });
       throw error;
     } finally {
       if (this.controlPending === pending) this.controlPending = undefined;
-      if (this.current(generation) && this.session === session) this.update({ busy: false });
+      if (this.sameCall(session, generation)) this.update({ busy: false });
     }
   }
 
@@ -1100,6 +1109,7 @@ export class HeadlessSoftphone {
     this.polling = controller;
     let running=false;
     let lastRead=performance.now();
+    let unavailable: string | undefined;
     const delay=()=>this.hasStatusPush && this.snapshot.audioState==="live" ? Math.max(1,Math.max(this.interval,30000)-(performance.now()-lastRead)) : this.interval;
     const poll = async () => {
       if(running) return;
@@ -1109,11 +1119,16 @@ export class HeadlessSoftphone {
       try {
         const call = await this.client.getCall(id, controller.signal);
         lastRead=performance.now();
-        if (!controller.signal.aborted && call) this.observeCall(call);
+        if (!controller.signal.aborted && call) {
+          if (unavailable && this.snapshot.detail === unavailable) this.update({ detail: undefined });
+          unavailable = undefined;
+          this.observeCall(call);
+        }
       } catch (error) {
         if (!controller.signal.aborted) {
           this.hasStatusPush=false;
-          this.update({ detail: `Call status unavailable: ${message(error)}` });
+          unavailable = `Call status unavailable: ${message(error)}`;
+          this.update({ detail: unavailable });
         }
       } finally {
         running=false;

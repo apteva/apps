@@ -62,6 +62,12 @@ test("stream reconnects and heartbeats remain separate from successful list read
   expect(watch.getDiagnostics().last_successful_call_list_at).toBe(successfulRead);options.onOpen();expect(watch.getDiagnostics()).toMatchObject({state:"connected",connections:2,reconnects:1});
  }finally{watch.close()}
 });
+test("polling continues while the event stream keeps failing faster than the poll interval",async()=>{
+ const f=fixture();let options:any,delivered=0;
+ (f.client as any).app.subscribe=(_path:string,_event:(e:any)=>void,opts:any)=>{options=opts;return {close(){}}};
+ const watch=f.client.watchCalls(()=>delivered++,{intervalMs:200}),failing=setInterval(()=>options.onError(Object.assign(Error("unavailable"),{status:503})),40);
+ try{await new Promise(resolve=>setTimeout(resolve,1100));expect(delivered).toBeGreaterThanOrEqual(3)}finally{clearInterval(failing);watch.close()}
+});
 test("diagnostic snapshots coalesce and never retain arbitrary server text",async()=>{
  const f=fixture();let event!:(e:any)=>void,options:any;
  (f.client as any).app.subscribe=(_path:string,onEvent:(e:any)=>void,opts:any)=>{event=onEvent;options=opts;return {close(){}}};
