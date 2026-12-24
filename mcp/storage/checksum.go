@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -17,8 +18,9 @@ import (
 )
 
 const (
-	checksumScanBatch   = 100
-	checksumJobsPerTick = 2
+	checksumScanBatch = 100
+	// Safety net for retries that become due; new jobs wake the worker.
+	checksumPollInterval = time.Minute
 )
 
 func fileObjectKey(f *File) string {
@@ -31,18 +33,48 @@ func fileObjectKey(f *File) string {
 	return objectKey(f.SHA256, f.StorageKey)
 }
 
+var checksumWake = make(chan struct{}, 1)
+
+func wakeChecksumWorker() {
+	select {
+	case checksumWake <- struct{}{}:
+	default:
+	}
+}
+
+// runChecksumWorker verifies one object at a time until nothing is due. It is
+// separate from the sweeper so a large backlog never delays other cleanup.
+func runChecksumWorker(ctx context.Context, app *sdk.AppCtx) {
+	timer := time.NewTicker(checksumPollInterval)
+	defer timer.Stop()
+	for {
+		resetChecksumClaims(app)
+		processChecksumJobs(ctx, app, math.MaxInt)
+		select {
+		case <-ctx.Done():
+			return
+		case <-checksumWake:
+		case <-timer.C:
+		}
+	}
+}
+
+// resetChecksumClaims runs only between the worker's own passes, so any running
+// claim was left by an earlier process or a failed status write.
+func resetChecksumClaims(app *sdk.AppCtx) {
+	_, _ = app.AppDB().Exec(`UPDATE checksum_jobs SET status='pending',available_at=0,locked_at=0,updated_at=? WHERE status='running'`, time.Now().Unix())
+}
+
 func enqueueChecksumScan(app *sdk.AppCtx, limit int) {
 	if app == nil || app.AppDB() == nil || limit <= 0 {
 		return
 	}
-	// A process restart can leave a worker marked running. OnMount is called
-	// once per install process, so every running claim belongs to the process
-	// that just exited and can safely resume.
-	_, _ = app.AppDB().Exec(`UPDATE checksum_jobs SET status='pending',available_at=0,locked_at=0,updated_at=? WHERE status='running'`, time.Now().Unix())
 	_, _ = app.AppDB().Exec(`INSERT OR IGNORE INTO checksum_jobs(file_id,project_id)
 SELECT id,project_id FROM files
  WHERE deleted_at IS NULL AND (sha256 IS NULL OR sha256='' OR checksum_status IN ('pending','failed'))
+ AND NOT EXISTS (SELECT 1 FROM checksum_jobs j WHERE j.file_id=files.id)
  ORDER BY id LIMIT ?`, limit)
+	wakeChecksumWorker()
 }
 
 func queueChecksumJob(app *sdk.AppCtx, f *File) error {
@@ -56,6 +88,7 @@ VALUES(?,?, 'pending', 0, ?) ON CONFLICT(file_id) DO UPDATE SET
  available_at=CASE WHEN checksum_jobs.status='running' THEN checksum_jobs.available_at ELSE 0 END,
  last_error=CASE WHEN checksum_jobs.status='running' THEN checksum_jobs.last_error ELSE '' END,
  updated_at=excluded.updated_at`, f.ID, f.ProjectID, time.Now().Unix())
+	wakeChecksumWorker()
 	return err
 }
 
@@ -164,7 +197,7 @@ func processChecksumJobs(ctx context.Context, app *sdk.AppCtx, limit int) {
 		var projectID string
 		var attempts int64
 		err := app.AppDB().QueryRow(`SELECT file_id,project_id,attempts FROM checksum_jobs
- WHERE status IN ('pending','failed') AND available_at<=? ORDER BY file_id LIMIT 1`, time.Now().Unix()).Scan(&fileID, &projectID, &attempts)
+ WHERE status IN ('pending','failed') AND available_at<=? ORDER BY available_at, file_id LIMIT 1`, time.Now().Unix()).Scan(&fileID, &projectID, &attempts)
 		if errors.Is(err, sql.ErrNoRows) {
 			return
 		}

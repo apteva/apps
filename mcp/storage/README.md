@@ -1,4 +1,4 @@
-# Storage 0.18.0
+# Storage 0.18.1
 
 Storage provides project-scoped file metadata, virtual folders, uploads, search,
 and sharing. Bytes live on disk or in a bound S3-compatible bucket. The Go
@@ -17,6 +17,25 @@ receipt. Completion replay retries stale cleanup; failed releases are logged
 and queued for repair. Startup, periodic sweeps, and new upload admission
 reconcile reservations against completion receipts and cleanup jobs without
 changing saved files or genuine unfinished uploads.
+
+## Version 0.18.1
+
+- Times in the dashboard use the viewer's timezone. They showed UTC before.
+- Renaming a folder to the name of an existing one is refused instead of
+  silently combining both. Agents can pass `merge=true` to combine them.
+- Uploading an unchanged file again succeeds after its visibility or tags were
+  changed, and keeps those changes. It fails only when the upload explicitly
+  asks for other details.
+- Thumbnails and `files_read` turn photos upright using their EXIF orientation.
+- **Share** shows the link in a dialog, so it works without clipboard access.
+- Checksums run in their own worker as soon as a file needs one. Unreadable
+  files no longer hold up the ones behind them.
+- Empty folders count as zero files. Updating a missing file answers 404 and
+  invalid input 400.
+- Deleting a file no longer scans the whole catalog, folder summaries read from
+  an index, and listings, search and downloads use the read-only pool.
+  `PATCH /folders` returns the number of moved files without listing them.
+- Generated thumbnails are kept on local disk and removed with their file.
 
 ## Version 0.18.0
 

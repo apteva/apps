@@ -214,6 +214,9 @@ func decodeBoundedImage(data []byte, jpegMaxPixels int) (image.Image, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode image: %w", err)
 	}
+	if format == "jpeg" {
+		img = applyOrientation(img, jpegOrientation(data))
+	}
 	return img, nil
 }
 
