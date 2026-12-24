@@ -184,17 +184,22 @@ func ensureInboundEmailOwnership(ctx *sdk.AppCtx, pid string, m *Message) (bool,
 		return true, nil
 	}
 	recipients := m.EnvelopeRecipients
+	var owner string
+	var owned []string
+	var err error
 	if m.ProviderSlug == "gmail" {
 		// Legacy Gmail rows stored visible header addresses as their envelope.
 		// Re-derive them from the authenticated connection before any retry.
-		var err error
-		recipients, err = gmailMailboxRecipients(ctx, pid, m.ProviderConnectionID)
+		var addresses []string
+		owner, addresses, err = gmailOwnership(ctx, pid, m.ProviderConnectionID)
 		if err != nil {
 			if errors.Is(err, errInboundOwnership) {
 				return false, quarantineInbound(ctx, pid, m.ID, err.Error())
 			}
 			return false, err
 		}
+		owned = gmailReceivingAddress(addresses, append(append(append([]string{}, m.EnvelopeRecipients...), m.To...), m.CC...)...)
+		recipients = owned
 	}
 	if len(recipients) == 0 && (m.ProviderSlug == "" || m.ProviderSlug == "aws-ses") {
 		var headers map[string]string
@@ -206,7 +211,9 @@ func ensureInboundEmailOwnership(ctx *sdk.AppCtx, pid string, m *Message) (bool,
 			}
 		}
 	}
-	owner, owned, err := inboundEmailOwnership(ctx, recipients, m.ProviderSlug, m.ProviderConnectionID)
+	if m.ProviderSlug != "gmail" {
+		owner, owned, err = inboundEmailOwnership(ctx, recipients, m.ProviderSlug, m.ProviderConnectionID)
+	}
 	if err != nil && !errors.Is(err, errInboundOwnership) {
 		return false, err
 	}

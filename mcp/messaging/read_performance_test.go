@@ -70,11 +70,14 @@ func TestSummaryReadPayloadAndSearchPlan(t *testing.T) {
 // large project took 5-16s per page in production.
 func TestUnfilteredMessageListAvoidsProjectSort(t *testing.T) {
 	ctx := newTestCtx(t, &stubPlatform{})
+	order := ` ORDER BY ` + messageSortExpr + ` DESC, id DESC LIMIT 20`
 	for _, q := range []string{
-		`SELECT id FROM messages WHERE project_id=? ORDER BY created_at DESC, id DESC LIMIT 20`,
-		`SELECT id FROM messages WHERE project_id=? AND status=? ORDER BY created_at DESC, id DESC LIMIT 20`,
+		`SELECT id FROM messages WHERE project_id=?` + order,
+		`SELECT id FROM messages WHERE project_id=? AND status=?` + order,
+		`SELECT id FROM messages WHERE project_id=? AND direction=?` + order,
+		`SELECT id FROM messages WHERE project_id=? AND direction=? AND ` + messageSortExpr + `>=?` + order,
 	} {
-		args := []any{"test-proj", "sent"}[:strings.Count(q, "?")]
+		args := []any{"test-proj", "sent", "2026-01-01"}[:strings.Count(q, "?")]
 		rows, err := ctx.AppDB().Query(`EXPLAIN QUERY PLAN `+q, args...)
 		if err != nil {
 			t.Fatal(err)
@@ -85,7 +88,7 @@ func TestUnfilteredMessageListAvoidsProjectSort(t *testing.T) {
 			if err := rows.Scan(&id, &parent, &aux, &detail); err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(detail, "TEMP B-TREE") {
+			if strings.Contains(detail, "TEMP B-TREE") || !strings.Contains(detail, "_sort") {
 				t.Errorf("%s: %s", q, detail)
 			}
 		}

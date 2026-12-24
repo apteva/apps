@@ -37,6 +37,8 @@ func persistInbound(ctx *sdk.AppCtx, pid, kind string, source any, query string,
 	return res, nil
 }
 
+const maxInboundAttempts = 8
+
 func processInboundJob(ctx *sdk.AppCtx, pid string, id int64, force bool) error {
 	now := time.Now().Unix()
 	if force {
@@ -72,14 +74,14 @@ func processInboundJob(ctx *sdk.AppCtx, pid string, id int64, force bool) error 
 	var attempts int
 	err = ctx.AppDB().QueryRow(`SELECT source_kind,source,attempts FROM inbound_jobs WHERE message_id=?`, id).Scan(&kind, &source, &attempts)
 	if err == nil {
-		err = runInboundJob(ctx, pid, id, kind, source)
+		err = runInboundJob(ctx, pid, id, kind, source, attempts >= maxInboundAttempts)
 	}
 	status, lastError, next := "done", "", int64(0)
 	if err != nil {
 		status = "pending"
 		lastError = truncate(err.Error(), 500)
 		next = now + int64(30*(1<<min(attempts, 10)))
-		if attempts >= 8 {
+		if attempts >= maxInboundAttempts {
 			status = "failed"
 		}
 	}
@@ -116,7 +118,7 @@ func processInboundJob(ctx *sdk.AppCtx, pid string, id int64, force bool) error 
 	return finishErr
 }
 
-func runInboundJob(ctx *sdk.AppCtx, pid string, id int64, kind, source string) error {
+func runInboundJob(ctx *sdk.AppCtx, pid string, id int64, kind, source string, lastAttempt bool) error {
 	m, err := dbMessageGet(ctx.AppDB(), pid, id)
 	if err != nil {
 		return err
@@ -214,7 +216,9 @@ func runInboundJob(ctx *sdk.AppCtx, pid string, id int64, kind, source string) e
 		return err
 	}
 	for _, att := range processed {
-		if att.ProcessingStatus != "ready" {
+		// Only a failure that can clear up is worth holding the message for, and
+		// not beyond the last attempt: the message matters more than the file.
+		if att.ProcessingStatus != "ready" && att.Transient && !lastAttempt {
 			return fmt.Errorf("attachment %s: %s", att.Filename, att.ProcessingError)
 		}
 	}
@@ -263,6 +267,9 @@ func (a *App) retryMessagingWork(ctx *sdk.AppCtx) error {
 	if err := replayProviderEvents(ctx); err != nil {
 		return err
 	}
+	if err := pruneProcessedWork(ctx); err != nil {
+		ctx.Logger().Warn("messaging retention", "err", err)
+	}
 	return reconcilePendingAutoResponses(ctx)
 }
 
@@ -283,19 +290,34 @@ func queueProviderEvents(ctx *sdk.AppCtx, pid, topic string, events []providerEv
 	return tx.Commit()
 }
 
+// replayProviderEvents applies queued events whose message is now known. An
+// event that still cannot be applied backs off, so it never blocks later ones.
 func replayProviderEvents(ctx *sdk.AppCtx) error {
-	rows, err := ctx.AppDB().Query(`SELECT id,project_id,topic_arn,payload FROM unmatched_provider_events e WHERE EXISTS(SELECT 1 FROM messages m WHERE m.provider_message_id=e.provider_id AND (e.project_id='' OR m.project_id=e.project_id)) ORDER BY id LIMIT 200`)
+	return replayQueuedEvents(ctx, `e.next_attempt<=? AND EXISTS(SELECT 1 FROM messages m WHERE m.provider_message_id=e.provider_id AND (e.project_id='' OR m.project_id=e.project_id)) ORDER BY e.next_attempt,e.id`, time.Now().Unix())
+}
+
+// replayProviderEventsFor is the send path's version: one provider ID, indexed.
+func replayProviderEventsFor(ctx *sdk.AppCtx, providerID string) error {
+	if providerID == "" {
+		return nil
+	}
+	return replayQueuedEvents(ctx, `e.provider_id=? ORDER BY e.id`, providerID)
+}
+
+func replayQueuedEvents(ctx *sdk.AppCtx, where string, args ...any) error {
+	rows, err := ctx.AppDB().Query(`SELECT e.id,e.project_id,e.topic_arn,e.payload,e.attempts FROM unmatched_provider_events e WHERE `+where+` LIMIT 200`, args...)
 	if err != nil {
 		return err
 	}
 	type pendingEvent struct {
 		id              int64
 		pid, topic, raw string
+		attempts        int
 	}
 	pending := []pendingEvent{}
 	for rows.Next() {
 		var p pendingEvent
-		if err := rows.Scan(&p.id, &p.pid, &p.topic, &p.raw); err != nil {
+		if err := rows.Scan(&p.id, &p.pid, &p.topic, &p.raw, &p.attempts); err != nil {
 			rows.Close()
 			return err
 		}
@@ -307,40 +329,52 @@ func replayProviderEvents(ctx *sdk.AppCtx) error {
 		return err
 	}
 	for _, p := range pending {
-		var ev providerEvent
-		if err := json.Unmarshal([]byte(p.raw), &ev); err != nil {
-			return err
+		applied, err := replayQueuedEvent(ctx, p.pid, p.topic, p.raw)
+		if err != nil {
+			ctx.Logger().Warn("provider event replay", "event_id", p.id, "err", err)
 		}
-		var m *Message
-		var err error
-		if ev.ConnectionID > 0 {
-			m, err = providerMessageForAccount(ctx, p.pid, ev.Provider, ev.ConnectionID, ev.ProviderMessageID)
-		} else if ev.Provider == "twilio" {
-			legacy := ctx.IntegrationFor("phone_provider")
-			if legacy == nil {
-				continue
-			}
-			m, err = providerMessageForAccount(ctx, p.pid, "twilio", legacy.ConnectionID, ev.ProviderMessageID)
+		if applied {
+			_, err = ctx.AppDB().Exec(`DELETE FROM unmatched_provider_events WHERE id=?`, p.id)
 		} else {
-			m, err = dbMessageByProviderID(ctx.AppDB(), p.pid, ev.ProviderMessageID)
+			// 1 minute, doubling to at most about 17 hours.
+			next := time.Now().Unix() + int64(60*(1<<min(p.attempts, 10)))
+			_, err = ctx.AppDB().Exec(`UPDATE unmatched_provider_events SET attempts=attempts+1,next_attempt=? WHERE id=?`, next, p.id)
 		}
 		if err != nil {
 			return err
 		}
-		if m == nil {
-			continue
-		}
-		if p.topic != "" && !snsTopicAuthorized(ctx, m.ProjectID, p.topic, "ses_bounce_topic_arn") {
-			continue
-		}
-		if _, err := persistAndEmitProviderEvent(ctx, m, ev); err != nil {
-			return err
-		}
-		if _, err := ctx.AppDB().Exec(`DELETE FROM unmatched_provider_events WHERE id=?`, p.id); err != nil {
-			return err
-		}
 	}
 	return nil
+}
+
+func replayQueuedEvent(ctx *sdk.AppCtx, pid, topic, raw string) (bool, error) {
+	var ev providerEvent
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		return false, err
+	}
+	var m *Message
+	var err error
+	if ev.ConnectionID > 0 {
+		m, err = providerMessageForAccount(ctx, pid, ev.Provider, ev.ConnectionID, ev.ProviderMessageID)
+	} else if ev.Provider == "twilio" {
+		legacy := ctx.IntegrationFor("phone_provider")
+		if legacy == nil {
+			return false, nil
+		}
+		m, err = providerMessageForAccount(ctx, pid, "twilio", legacy.ConnectionID, ev.ProviderMessageID)
+	} else {
+		m, err = dbMessageByProviderID(ctx.AppDB(), pid, ev.ProviderMessageID)
+	}
+	if err != nil || m == nil {
+		return false, err
+	}
+	if topic != "" && !snsTopicAuthorized(ctx, m.ProjectID, topic, "ses_bounce_topic_arn") {
+		return false, nil
+	}
+	if _, err := persistAndEmitProviderEvent(ctx, m, ev); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func scheduleInboundRetry(ctx *sdk.AppCtx, pid string, id int64) error {

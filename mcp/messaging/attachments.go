@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,6 +63,9 @@ type providerAttachment struct {
 	MessageAttachment
 	Data     []byte
 	MediaURL string
+	// Transient marks a failure worth retrying. Any other status is final and
+	// must not hold back the message it belongs to.
+	Transient bool `json:"-"`
 }
 
 func prepareMessageAttachments(ctx *sdk.AppCtx, pid, channel string, args map[string]any) ([]providerAttachment, []int64, error) {
@@ -564,6 +568,7 @@ func prepareInboundAttachments(ctx *sdk.AppCtx, pid string, inputs []providerAtt
 				if err != nil {
 					att.ProcessingStatus = "failed"
 					att.ProcessingError = truncate(err.Error(), 500)
+					att.Transient = true
 				} else {
 					att.StorageID = stored.StorageID
 					att.URL = ""
@@ -575,6 +580,11 @@ func prepareInboundAttachments(ctx *sdk.AppCtx, pid string, inputs []providerAtt
 					att.ProcessingError = ""
 				}
 			}
+		}
+		if att.ProcessingStatus == "pending" {
+			// No bytes arrived for this part and none will.
+			att.ProcessingStatus = "unavailable"
+			att.ProcessingError = "attachment is empty"
 		}
 		// Provider bytes are transport-only and must never survive into a
 		// routed payload or tool response.
@@ -678,6 +688,18 @@ func fetchTwilioInboundMedia(ctx context.Context, rawURL, accountSID, authToken 
 	return data, contentType, filename, nil
 }
 
+var permanentMediaStatus = regexp.MustCompile(`status 4\d\d$`)
+
+// A refused, oversized or untrusted file stays that way. Network errors, rate
+// limits and provider outages can clear up.
+func transientMediaError(err error) bool {
+	text := err.Error()
+	if strings.HasSuffix(text, "status 408") || strings.HasSuffix(text, "status 429") {
+		return true
+	}
+	return !permanentMediaStatus.MatchString(text) && !strings.HasPrefix(text, "Twilio media") && !strings.HasPrefix(text, "invalid Twilio media")
+}
+
 var twilioMediaFetcher = fetchTwilioInboundMedia
 
 func twilioInboundAttachments(form url.Values, messageSID, accountSID, authToken string) []providerAttachment {
@@ -720,6 +742,7 @@ func twilioInboundAttachments(form url.Values, messageSID, accountSID, authToken
 			if err != nil {
 				att.ProcessingStatus = "failed"
 				att.ProcessingError = truncate(err.Error(), 500)
+				att.Transient = transientMediaError(err)
 				out[i] = att
 				return
 			}

@@ -267,23 +267,25 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "message_get",
-			Description: "Fetch one message by id. Returns {message, events}; message.attachments contains normalized metadata and never raw bytes. Template sends expose an immutable message.template_snapshot with content, supplied variables, template identity, availability and content_source (send_time_template or provider_response). Missing historical snapshots are never reconstructed from today's template.",
-			InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "integer"}}, []string{"id"}),
+			Description: "Fetch one message by id. Returns {message, events, events_total}: the newest 200 delivery events, where a provider payload over 4 KB is replaced by {truncated, size_bytes, metadata} unless include_raw is true; message.attachments contains normalized metadata and never raw bytes. Template sends expose an immutable message.template_snapshot with content, supplied variables, template identity, availability and content_source (send_time_template or provider_response). Missing historical snapshots are never reconstructed from today's template.",
+			InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "integer"}, "include_raw": map[string]any{"type": "boolean"}}, []string{"id"}),
 			Handler:     a.toolMessageGet,
 		},
 		{
 			Name:        "message_list",
-			Description: "List messages with normalized attachment metadata. Filters: q? (free text across sender, recipients, subject, and body), direction? (in|out), channel?, status?, since? (RFC3339), address? (URI), limit? (default 50, max 200), offset? (default 0), after_id? (cursor: only messages with a larger id, oldest first; offset is ignored). Returns total for pagination and next_after_id when after_id is set.",
+			Description: "List messages with normalized attachment metadata. Returns summaries by default: body_text holds the first 300 characters, body_html and headers are empty. Use message_get for one full message, or include_bodies=true for full bodies in the list. Filters: q? (free text across sender, recipients, subject, and body), direction? (in|out), channel?, status?, route_status? (inbound routing result, comma-separated, e.g. failed,no_match), since? (RFC3339), address? (URI), limit? (default 50, max 200), offset? (default 0), after_id? (cursor: only messages with a larger id, oldest first; offset is ignored). Returns total for pagination and next_after_id when after_id is set.",
 			InputSchema: schemaObject(map[string]any{
-				"q":         map[string]any{"type": "string", "maxLength": 500},
-				"direction": map[string]any{"type": "string"},
-				"channel":   map[string]any{"type": "string"},
-				"status":    map[string]any{"type": "string"},
-				"since":     map[string]any{"type": "string"},
-				"address":   map[string]any{"type": "string"},
-				"limit":     map[string]any{"type": "integer"},
-				"offset":    map[string]any{"type": "integer"},
-				"after_id":  map[string]any{"type": "integer", "minimum": 0},
+				"q":              map[string]any{"type": "string", "maxLength": 500},
+				"direction":      map[string]any{"type": "string"},
+				"channel":        map[string]any{"type": "string"},
+				"status":         map[string]any{"type": "string"},
+				"since":          map[string]any{"type": "string"},
+				"address":        map[string]any{"type": "string"},
+				"limit":          map[string]any{"type": "integer"},
+				"offset":         map[string]any{"type": "integer"},
+				"after_id":       map[string]any{"type": "integer", "minimum": 0},
+				"route_status":   map[string]any{"type": "string"},
+				"include_bodies": map[string]any{"type": "boolean"},
 			}, nil),
 			Handler: a.toolMessageList,
 		},
@@ -1254,8 +1256,10 @@ func (a *App) sendMessage(ctx *sdk.AppCtx, args map[string]any, replyToMessageID
 		if errors.As(providerErr, &ambiguous) {
 			status = "pending"
 		}
+		// A provider event can confirm the delivery (matched by tag) before
+		// the send call gives up. Never overwrite that proof.
 		_, _ = ctx.AppDB().Exec(
-			`UPDATE messages SET status=?, status_reason=?, last_event_at=? WHERE id=?`,
+			`UPDATE messages SET status=?, status_reason=?, last_event_at=? WHERE id=? AND COALESCE(provider_message_id,'')=''`,
 			status, truncate(providerErr.Error(), 500), now, id,
 		)
 		ctx.Logger().Warn("send_message: provider failed", "id", id, "err", providerErr)
@@ -1268,7 +1272,7 @@ func (a *App) sendMessage(ctx *sdk.AppCtx, args map[string]any, replyToMessageID
 		messageIDHeader = sesMessageIDHeader(providerMessageID, lookupConnectionCredential(ctx, emailBound.ConnectionID, "region"))
 	}
 	_, saveErr := ctx.AppDB().Exec(
-		`UPDATE messages SET status='sent', provider_message_id=?, provider_thread_id=?,
+		`UPDATE messages SET status=CASE WHEN status='pending' THEN 'sent' ELSE status END, provider_message_id=?, provider_thread_id=?,
 		 message_id_header=CASE WHEN ?<>'' THEN ? ELSE message_id_header END,
 		 sent_at=?, last_event_at=?, template_snapshot=? WHERE id=?`,
 		providerMessageID, providerThreadID, messageIDHeader, messageIDHeader, now, now, encodeTemplateSnapshot(snapshot), id,
@@ -1276,7 +1280,7 @@ func (a *App) sendMessage(ctx *sdk.AppCtx, args map[string]any, replyToMessageID
 	if saveErr != nil {
 		return nil, fmt.Errorf("provider accepted message %s but local persistence failed; do not resend blindly: %w", providerMessageID, saveErr)
 	}
-	if err := replayProviderEvents(ctx); err != nil {
+	if err := replayProviderEventsFor(ctx, providerMessageID); err != nil {
 		ctx.Logger().Warn("provider event replay", "err", err)
 	}
 	emitMessagingEvent(ctx, pid, "message.sent", map[string]any{
@@ -1425,7 +1429,7 @@ func sendViaSESConnection(ctx *sdk.AppCtx, bound *sdk.BoundIntegration, in provi
 		subj = "(no subject)"
 	}
 	payload := map[string]any{
-		"FromEmailAddress": in.From,
+		"FromEmailAddress": encodeMailbox(in.From),
 		"Destination":      dest,
 		"Content": map[string]any{
 			"Simple": map[string]any{
@@ -1437,10 +1441,7 @@ func sendViaSESConnection(ctx *sdk.AppCtx, bound *sdk.BoundIntegration, in provi
 	trackingEnabled := in.MessageID > 0
 	if trackingEnabled {
 		payload["ConfigurationSetName"] = sesConfigName(ctx, bound.ConnectionID)
-		payload["EmailTags"] = []map[string]string{
-			{"Name": "apteva_message_id", "Value": strconv.FormatInt(in.MessageID, 10)},
-			{"Name": "project_id", "Value": in.ProjectID},
-		}
+		payload["EmailTags"] = sesTrackingTags(in)
 	}
 	if in.ReplyTo != "" {
 		payload["ReplyToAddresses"] = []string{in.ReplyTo}
@@ -1451,7 +1452,7 @@ func sendViaSESConnection(ctx *sdk.AppCtx, bound *sdk.BoundIntegration, in provi
 
 	res, err := ctx.PlatformAPI().ExecuteIntegrationTool(bound.ConnectionID, tool, payload)
 	if err != nil {
-		return "", err
+		return "", sendTransportError(err)
 	}
 	if res == nil || !res.Success {
 		body := ""
@@ -1465,7 +1466,7 @@ func sendViaSESConnection(ctx *sdk.AppCtx, bound *sdk.BoundIntegration, in provi
 				"config_set", sesEventConfigurationSetName)
 			res, err = ctx.PlatformAPI().ExecuteIntegrationTool(bound.ConnectionID, tool, payload)
 			if err != nil {
-				return "", err
+				return "", sendTransportError(err)
 			}
 			if res != nil && res.Success {
 				body = ""
@@ -1506,10 +1507,11 @@ func sendViaSESRaw(ctx *sdk.AppCtx, connID int64, dest map[string]any, in provid
 	trackingEnabled := in.MessageID > 0
 	if trackingEnabled {
 		payload["ConfigurationSetName"] = sesConfigName(ctx, connID)
+		payload["EmailTags"] = sesTrackingTags(in)
 	}
 	res, err := ctx.PlatformAPI().ExecuteIntegrationTool(connID, "send_raw_email", payload)
 	if err != nil {
-		return "", err
+		return "", sendTransportError(err)
 	}
 	if res == nil || !res.Success {
 		body := ""
@@ -1518,11 +1520,12 @@ func sendViaSESRaw(ctx *sdk.AppCtx, connID int64, dest map[string]any, in provid
 		}
 		if trackingEnabled && looksLikeSESConfigSetMissing(body) {
 			delete(payload, "ConfigurationSetName")
+			delete(payload, "EmailTags")
 			ctx.Logger().Warn("messaging: SES event config set missing; retrying raw send without event tracking",
 				"config_set", sesEventConfigurationSetName)
 			res, err = ctx.PlatformAPI().ExecuteIntegrationTool(connID, "send_raw_email", payload)
 			if err != nil {
-				return "", err
+				return "", sendTransportError(err)
 			}
 			if res != nil && res.Success {
 				body = ""
@@ -1554,7 +1557,7 @@ func buildRawEmail(in providerSendInput) ([]byte, error) {
 		bodyHTML = textBodyToTrackingHTML(in.BodyText)
 	}
 	var b bytes.Buffer
-	writeHeader(&b, "From", in.From)
+	writeHeader(&b, "From", encodeMailbox(in.From))
 	writeHeader(&b, "To", strings.Join(in.To, ", "))
 	if len(in.CC) > 0 {
 		writeHeader(&b, "Cc", strings.Join(in.CC, ", "))
@@ -1808,7 +1811,11 @@ func sendViaTwilioConnection(ctx *sdk.AppCtx, bound *sdk.BoundIntegration, in pr
 		}
 		res, err := ctx.PlatformAPI().ExecuteIntegrationTool(bound.ConnectionID, tool, payload)
 		if err != nil {
-			if firstErr == nil {
+			// An unknown outcome wins over a plain rejection of another
+			// recipient: resending could deliver this one twice.
+			err = sendTransportError(err)
+			var ambiguous *ambiguousSendError
+			if firstErr == nil || errors.As(err, &ambiguous) {
 				firstErr = err
 			}
 			continue
@@ -1892,8 +1899,11 @@ func (a *App) toolMessageGet(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if m == nil {
 		return map[string]any{"message": nil, "found": false}, nil
 	}
-	events, _ := dbDeliveryEvents(ctx.AppDB(), id)
-	return map[string]any{"message": m, "events": events, "found": true}, nil
+	events, total, err := dbDeliveryEventsPage(ctx.AppDB(), id, boolArg(args, "include_raw", false))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"message": m, "events": events, "events_total": total, "found": true}, nil
 }
 
 func (a *App) toolMessageList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -1906,6 +1916,8 @@ func (a *App) toolMessageList(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		Direction: strArg(args, "direction"),
 		Channel:   strArg(args, "channel"),
 		Status:    strArg(args, "status"),
+		Route:     strArg(args, "route_status"),
+		Summary:   !boolArg(args, "include_bodies", false),
 		Since:     strArg(args, "since"),
 		Address:   strArg(args, "address"),
 		Limit:     intArg(args, "limit", 50),
@@ -1946,6 +1958,7 @@ func (a *App) toolMessageList(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		"limit":    opts.Limit,
 		"offset":   opts.Offset,
 		"has_more": opts.Offset+len(out) < total,
+		"summary":  opts.Summary,
 	}
 	if opts.Cursor {
 		// total counts every match after the cursor, so has_more holds as is.
@@ -3471,6 +3484,14 @@ func (a *App) handleBounceWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if msg == nil {
+		// The send call may have timed out before returning the provider id.
+		// SES echoes the tags Messaging attached to that send.
+		if msg, err = sesMessageByTag(globalCtx, pid, env.TopicARN, events[0]); err != nil {
+			httpErr(w, 500, err.Error())
+			return
+		}
+	}
+	if msg == nil {
 		if !snsTopicAuthorized(globalCtx, pid, env.TopicARN, "ses_bounce_topic_arn") {
 			httpErr(w, http.StatusForbidden, "SNS topic is not authorized")
 			return
@@ -3637,11 +3658,12 @@ func (a *App) handleInboundWebhook(w http.ResponseWriter, r *http.Request) {
 			httpErr(w, http.StatusBadGateway, "ses S3 fetch: "+err.Error())
 			return
 		}
-		parsed, err = parseRawEml(bytes, sesEnv.Mail.MessageID)
-		if err != nil {
-			httpErr(w, http.StatusBadRequest, "ses S3 parse: "+err.Error())
+		if len(bytes) == 0 {
+			// Not a malformed email: S3 returned nothing. Let SNS retry.
+			httpErr(w, http.StatusBadGateway, "ses S3 fetch: empty object")
 			return
 		}
+		parsed = parseInboundEml(bytes, sesEnv.Mail.MessageID)
 	}
 	if parsed == nil {
 		// Notification carried neither inline content nor an S3 pointer —
@@ -4693,9 +4715,9 @@ func parseSESEventPublishing(message string) ([]providerEvent, error) {
 	if kind == "" || env.Mail.MessageID == "" {
 		return nil, nil
 	}
-	occurred := eventTimestamp(raw, strings.ToLower(env.EventType), env.Mail.Timestamp)
-	recipients := eventRecipients(raw, strings.ToLower(env.EventType), env.Mail.Destination)
-	section := strings.ToLower(env.EventType)
+	section := sesEventSection(env.EventType)
+	occurred := eventTimestamp(raw, section, env.Mail.Timestamp)
+	recipients := eventRecipients(raw, section, env.Mail.Destination)
 	metadata := eventMetadata(raw, section, env.Mail.Tags)
 	bounceType, bounceSubType := eventBounceClassification(raw)
 	unsubscribeAll := eventUnsubscribeAll(raw)
@@ -4717,7 +4739,7 @@ func parseSESEventPublishing(message string) ([]providerEvent, error) {
 }
 
 func sesEventTypeToKind(t string) string {
-	switch strings.ToUpper(strings.TrimSpace(t)) {
+	switch sesEventName(t) {
 	case "SEND":
 		return "sent"
 	case "DELIVERY":
@@ -4732,9 +4754,9 @@ func sesEventTypeToKind(t string) string {
 		return "opened"
 	case "CLICK":
 		return "clicked"
-	case "RENDERING_FAILURE":
+	case "RENDERINGFAILURE":
 		return "rendering_failed"
-	case "DELIVERY_DELAY":
+	case "DELIVERYDELAY":
 		return "delivery_delayed"
 	case "SUBSCRIPTION":
 		return "subscription_changed"
@@ -4766,6 +4788,9 @@ func eventRecipients(raw map[string]json.RawMessage, section string, fallback []
 			ComplainedRecipients []struct {
 				EmailAddress string `json:"emailAddress"`
 			} `json:"complainedRecipients"`
+			DelayedRecipients []struct {
+				EmailAddress string `json:"emailAddress"`
+			} `json:"delayedRecipients"`
 		}
 		_ = json.Unmarshal(body, &x)
 		out := append([]string{}, x.Recipients...)
@@ -4778,6 +4803,11 @@ func eventRecipients(raw map[string]json.RawMessage, section string, fallback []
 			}
 		}
 		for _, r := range x.ComplainedRecipients {
+			if r.EmailAddress != "" {
+				out = append(out, r.EmailAddress)
+			}
+		}
+		for _, r := range x.DelayedRecipients {
 			if r.EmailAddress != "" {
 				out = append(out, r.EmailAddress)
 			}
@@ -4848,20 +4878,24 @@ func eventReason(raw map[string]json.RawMessage, section string) string {
 			ComplaintFeedbackType string `json:"complaintFeedbackType"`
 			Reason                string `json:"reason"`
 			FailureReason         string `json:"failureReason"`
+			ErrorMessage          string `json:"errorMessage"`
 			DelayType             string `json:"delayType"`
 			DiagnosticCode        string `json:"diagnosticCode"`
 			BouncedRecipients     []struct {
 				DiagnosticCode string `json:"diagnosticCode"`
 			} `json:"bouncedRecipients"`
+			DelayedRecipients []struct {
+				DiagnosticCode string `json:"diagnosticCode"`
+			} `json:"delayedRecipients"`
 		}
 		_ = json.Unmarshal(body, &x)
 		parts := []string{}
-		for _, p := range []string{x.BounceType, x.BounceSubType, x.ComplaintFeedbackType, x.DelayType, x.Reason, x.FailureReason, x.DiagnosticCode} {
+		for _, p := range []string{x.BounceType, x.BounceSubType, x.ComplaintFeedbackType, x.DelayType, x.Reason, x.FailureReason, x.ErrorMessage, x.DiagnosticCode} {
 			if p != "" {
 				parts = append(parts, p)
 			}
 		}
-		for _, r := range x.BouncedRecipients {
+		for _, r := range append(x.BouncedRecipients, x.DelayedRecipients...) {
 			if r.DiagnosticCode != "" {
 				parts = append(parts, r.DiagnosticCode)
 				break
@@ -4880,7 +4914,7 @@ func eventMetadata(raw map[string]json.RawMessage, section string, tags map[stri
 	if body, ok := raw[section]; ok {
 		var x map[string]any
 		_ = json.Unmarshal(body, &x)
-		for _, k := range []string{"ipAddress", "userAgent", "link", "url", "timestamp", "delayType", "expirationTime", "subscriptionTopic", "contactList", "source", "newTopicPreferences", "oldTopicPreferences"} {
+		for _, k := range []string{"ipAddress", "userAgent", "link", "url", "timestamp", "delayType", "expirationTime", "templateName", "errorMessage", "subscriptionTopic", "contactList", "source", "newTopicPreferences", "oldTopicPreferences"} {
 			if v, ok := x[k]; ok {
 				out[k] = v
 			}
@@ -5204,11 +5238,7 @@ func parseSESInboundContent(message string) (*parsedInbound, *sesInboundEnvelope
 	if env.Content == "" {
 		return nil, &env, nil
 	}
-	parsed, err := parseRawEml([]byte(env.Content), env.Mail.MessageID)
-	if err != nil {
-		return nil, &env, err
-	}
-	return parsed, &env, nil
+	return parseInboundEml([]byte(env.Content), env.Mail.MessageID), &env, nil
 }
 
 // parseRawEml turns a raw RFC 822 .eml byte stream into our shaped
@@ -5294,6 +5324,15 @@ func extractInboundMIMEContent(contentType, encoding, disposition, contentID str
 				depth+1,
 				fmt.Sprintf("%s.%d", partPath, index),
 			)
+			if part.Header.Get("Content-ID") != "" && ((text != "" && partText != "") || (html != "" && partHTML != "")) {
+				// The body is already known: keep an extra identified text part
+				// as a file instead of losing it.
+				if nested, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type")); !strings.HasPrefix(nested, "multipart/") && nested != "message/rfc822" {
+					partText, partHTML, partAttachments = extractInboundMIMEContent(
+						part.Header.Get("Content-Type"), part.Header.Get("Content-Transfer-Encoding"), "attachment",
+						part.Header.Get("Content-ID"), partBody, depth+1, fmt.Sprintf("%s.%d", partPath, index))
+				}
+			}
 			if text == "" {
 				text = partText
 			}
@@ -5307,10 +5346,16 @@ func extractInboundMIMEContent(contentType, encoding, disposition, contentID str
 
 	dispositionType, dispositionParams, _ := mime.ParseMediaType(disposition)
 	filename := decodeMIMEHeader(firstNonEmpty(dispositionParams["filename"], params["name"]))
+	if mediaType == "text/x-amp-html" && filename == "" && !strings.EqualFold(dispositionType, "attachment") {
+		// Alternative rendering of the same body, not a file the sender attached.
+		return "", "", nil
+	}
 	contentID = strings.Trim(strings.TrimSpace(contentID), "<>")
 	isTextBody := mediaType == "text/plain" || mediaType == "text/html"
-	isFile := strings.EqualFold(dispositionType, "attachment") || filename != "" || contentID != "" ||
-		(strings.EqualFold(dispositionType, "inline") && !isTextBody)
+	// Outlook, LinkedIn and others put a Content-ID on their text parts. That
+	// alone does not make a text part a file.
+	isFile := strings.EqualFold(dispositionType, "attachment") || filename != "" ||
+		(!isTextBody && (contentID != "" || strings.EqualFold(dispositionType, "inline")))
 	decoded, decodeErr := decodeTransferBytes(encoding, body)
 	if decodeErr != nil {
 		decoded = body
@@ -5712,6 +5757,7 @@ func (a *App) handleMessagesList(w http.ResponseWriter, r *http.Request) {
 		Direction: q.Get("direction"),
 		Channel:   q.Get("channel"),
 		Status:    q.Get("status"),
+		Route:     q.Get("route_status"),
 		Since:     q.Get("since"),
 		Address:   q.Get("address"),
 		Limit:     limit,
@@ -5774,8 +5820,12 @@ func (a *App) handleMessageItem(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, 404, "attachment not found")
 		return
 	}
-	events, _ := dbDeliveryEvents(globalCtx.AppDB(), id)
-	httpJSON(w, map[string]any{"message": m, "events": events})
+	events, total, err := dbDeliveryEventsPage(globalCtx.AppDB(), id, r.URL.Query().Get("include_raw") == "true")
+	if err != nil {
+		httpErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	httpJSON(w, map[string]any{"message": m, "events": events, "events_total": total})
 }
 
 func (a *App) handleTemplatesList(w http.ResponseWriter, r *http.Request) {
@@ -6546,7 +6596,6 @@ func whatsAppRecipientsOutsideSession(db *sql.DB, pid, from string, recipients [
 		        AND datetime(COALESCE(NULLIF(received_at,''), created_at)) >= datetime(?)
 		        AND (EXISTS (SELECT 1 FROM json_each(messages.to_addrs) WHERE json_each.value = ?)
 		             OR matched_recipient = ?)
-		      ORDER BY created_at DESC
 		      LIMIT 1`
 		var id int64
 		err := db.QueryRow(q, pid, recipient, since, from, from).Scan(&id)
@@ -6562,14 +6611,31 @@ func whatsAppRecipientsOutsideSession(db *sql.DB, pid, from string, recipients [
 }
 
 type messageListOpts struct {
-	Summary                                       bool
-	Q, Direction, Channel, Status, Since, Address string
-	Limit, Offset                                 int
+	Summary                                              bool
+	Q, Direction, Channel, Status, Route, Since, Address string
+	Limit, Offset                                        int
 	// Cursor reads (after_id set) return messages with id > AfterID,
 	// oldest first. Ids only grow, so a poller never skips new rows the
 	// way created_at DESC + offset can when mail arrives mid-walk.
 	Cursor  bool
 	AfterID int64
+}
+
+// messageSortExpr orders messages by time. created_at holds two formats: Go
+// writes "2026-12-01T10:00:00Z" while SQLite's default is "2026-12-01 10:00:00",
+// and a space sorts before "T". Migration 025 indexes this exact expression, so
+// change both together.
+const messageSortExpr = `substr(replace(created_at,' ','T'),1,19)`
+
+// messageSortTime converts a caller's time to the form messageSortExpr yields.
+func messageSortTime(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05", "2006-01-02 15:04:05", "2006-01-02"} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed.UTC().Format("2006-01-02T15:04:05"), true
+		}
+	}
+	return "", false
 }
 
 func dbMessageList(db *sql.DB, pid string, opts messageListOpts) ([]*Message, error) {
@@ -6596,9 +6662,22 @@ func dbMessageListPage(db *sql.DB, pid string, opts messageListOpts) ([]*Message
 		where = append(where, "status = ?")
 		args = append(args, opts.Status)
 	}
+	if opts.Route != "" {
+		routes := strings.Split(opts.Route, ",")
+		marks := strings.TrimRight(strings.Repeat("?,", len(routes)), ",")
+		where = append(where, "route_status IN ("+marks+")")
+		for _, route := range routes {
+			args = append(args, strings.TrimSpace(route))
+		}
+	}
 	if opts.Since != "" {
-		where = append(where, "datetime(created_at) >= datetime(?)")
-		args = append(args, opts.Since)
+		if since, ok := messageSortTime(opts.Since); ok {
+			where = append(where, messageSortExpr+" >= ?")
+			args = append(args, since)
+		} else {
+			where = append(where, "datetime(created_at) >= datetime(?)")
+			args = append(args, opts.Since)
+		}
 	}
 	if opts.Address != "" {
 		where = append(where, `(from_canonical=? OR id IN (SELECT message_id FROM message_recipients WHERE address=?))`)
@@ -6635,7 +6714,7 @@ func dbMessageListPage(db *sql.DB, pid string, opts messageListOpts) ([]*Message
 		columns = strings.Replace(columns, "COALESCE(body_html,'')", "''", 1)
 		columns = strings.Replace(columns, "headers, attachment_storage_ids", "'{}', attachment_storage_ids", 1)
 	}
-	order := ` ORDER BY created_at DESC, id DESC`
+	order := ` ORDER BY ` + messageSortExpr + ` DESC, id DESC`
 	if opts.Cursor {
 		order = ` ORDER BY id ASC`
 	}
@@ -6779,12 +6858,55 @@ func dbDeliveryEventCountsBatch(db *sql.DB, messageIDs []int64) map[int64]map[st
 	return out
 }
 
+const (
+	maxDeliveryEventsPerRead = 200
+	maxDeliveryEventRawBytes = 4 << 10
+)
+
+// dbDeliveryEventsPage returns the newest events in order. A bulk send can hold
+// thousands, each with the provider's whole payload, so large payloads are
+// replaced by their size unless the caller asks for them.
+func dbDeliveryEventsPage(db *sql.DB, msgID int64, includeRaw bool) ([]*DeliveryEvent, int, error) {
+	var total int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM delivery_events WHERE message_id=?`, msgID).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	events, err := dbDeliveryEventsAfter(db, msgID, max(0, total-maxDeliveryEventsPerRead))
+	if err != nil || includeRaw {
+		return events, total, err
+	}
+	for _, e := range events {
+		if len(e.Raw) > maxDeliveryEventRawBytes {
+			e.Raw = trimmedEventRaw(e.Raw)
+		}
+	}
+	return events, total, nil
+}
+
+// trimmedEventRaw keeps the parsed metadata (link, delay, user agent...) that
+// readers display and drops the provider's own document.
+func trimmedEventRaw(raw json.RawMessage) json.RawMessage {
+	var stored struct {
+		Metadata json.RawMessage `json:"metadata,omitempty"`
+	}
+	_ = json.Unmarshal(raw, &stored)
+	out := map[string]any{"truncated": true, "size_bytes": len(raw)}
+	if len(stored.Metadata) > 0 && len(stored.Metadata) <= maxDeliveryEventRawBytes {
+		out["metadata"] = stored.Metadata
+	}
+	return mustJSON(out)
+}
+
 func dbDeliveryEvents(db *sql.DB, msgID int64) ([]*DeliveryEvent, error) {
+	return dbDeliveryEventsAfter(db, msgID, 0)
+}
+
+func dbDeliveryEventsAfter(db *sql.DB, msgID int64, offset int) ([]*DeliveryEvent, error) {
 	rows, err := db.Query(
 		`SELECT id, message_id, COALESCE(provider_event_id,''), kind, effective_kind, COALESCE(recipient,''), COALESCE(reason,''),
 		        raw, COALESCE(occurred_at,'')
-		 FROM effective_delivery_events WHERE message_id = ? ORDER BY id`,
-		msgID,
+		 FROM effective_delivery_events WHERE message_id = ? ORDER BY id LIMIT -1 OFFSET ?`,
+		msgID, offset,
 	)
 	if err != nil {
 		return nil, err
