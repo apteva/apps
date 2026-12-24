@@ -407,6 +407,12 @@ type TemplateSyncResult struct {
 // TemplateSync pushes the template's current revision to every design that
 // was copied from it or had it applied, using each design's recorded sections.
 func (s *Service) TemplateSync(templateID int64, dryRun bool, author string) ([]TemplateSyncResult, error) {
+	return s.templateSync(templateID, dryRun, author, func(int64) error { return nil })
+}
+
+// templateSync reports a derived design the caller may not write as failed,
+// without its name.
+func (s *Service) templateSync(templateID int64, dryRun bool, author string, mayWrite func(designID int64) error) ([]TemplateSyncResult, error) {
 	_, templateRevision, _, err := s.revision(templateID, 0)
 	if err != nil {
 		return nil, err
@@ -422,6 +428,10 @@ func (s *Service) TemplateSync(templateID int64, dryRun bool, author string) ([]
 		}
 		_, revision, def, err := s.revision(d.ID, 0)
 		if err != nil || def.DerivedFrom == nil || def.DerivedFrom.DesignID != templateID {
+			continue
+		}
+		if err := mayWrite(d.ID); err != nil {
+			out = append(out, TemplateSyncResult{DesignID: d.ID, Status: "failed", Error: err.Error()})
 			continue
 		}
 		result := TemplateSyncResult{DesignID: d.ID, Name: d.Name}

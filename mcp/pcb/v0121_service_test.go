@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -706,4 +707,283 @@ func TestV0121WiringDrawingLimits(t *testing.T) {
 	}
 }
 
-var _ = sdk.Caller{}
+func TestV0121TemplatesKeepTargetClasses(t *testing.T) {
+	_, s, _ := svcApp(t)
+	template := dht22SensorNodeExample()
+	template.Template = true
+	source := createDesignFrom(t, s, template, "template")
+	target := svcDivider("10k", "10k")
+	target.NetClasses = []NetClass{{ID: "mine", NetIDs: []string{"mid", "gnd"}, TraceWidthNM: 300_000, ClearanceNM: 200_000, ViaDiameterNM: 650_000, ViaDrillNM: 300_000}}
+	block := createDesignFrom(t, s, *target, "block")
+	_, report, err := s.TemplateApply(block.ID, block.CurrentRevisionID, source.ID, 0, []string{"board"}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range report.Checks {
+		if check.Code == "NET_CLASS_NET_MISSING" {
+			t.Fatalf("the template brought a class for a net the block lacks: %s", check.Message)
+		}
+	}
+	_, _, def, _ := s.revision(block.ID, 0)
+	members, kept := map[string]string{}, false
+	for _, class := range def.NetClasses {
+		kept = kept || class.ID == "mine" && class.TraceWidthNM == 300_000
+		for _, id := range class.NetIDs {
+			if members[id] != "" {
+				t.Errorf("net %s is in two classes", id)
+			}
+			members[id] = class.ID
+		}
+	}
+	if !kept || members["mid"] != "mine" || members["gnd"] == "" {
+		t.Fatalf("the block's own class was dropped: %v", members)
+	}
+
+	// Every design counts, not only the 200 changed last.
+	if _, err := s.store.db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<205)
+INSERT INTO pcb_designs(project_id,name,status,updated_at) SELECT 'project-a','filler '||i,'draft','2999-01-01' FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	templates, err := s.Templates()
+	synced, syncErr := s.TemplateSync(source.ID, true, "")
+	if err != nil || syncErr != nil || len(templates) != 1 || len(synced) != 1 {
+		t.Fatalf("templates %d, derived designs %d, %v %v", len(templates), len(synced), err, syncErr)
+	}
+}
+
+func TestV0121SourcingCountsOnlyUsableOffers(t *testing.T) {
+	t.Parallel()
+	part := svcTwoPin("u1", "U1", "")
+	part.MPN = "ABC1"
+	def := svcDef([]Component{part})
+	price := func(node string) SourcingPart {
+		var raw any
+		if err := json.Unmarshal([]byte(node), &raw); err != nil {
+			t.Fatal(err)
+		}
+		return summarizeSourcing("p", raw, def, 10, "USD").Parts[0]
+	}
+	offers := price(`{"mpn":"ABC1","sellers":[{"offers":[
+{"inventoryLevel":0,"prices":[{"quantity":1,"price":0.01,"currency":"USD"}]},
+{"inventoryLevel":9000,"moq":3000,"prices":[{"quantity":1,"price":0.02,"currency":"USD"}]},
+{"inventoryLevel":50,"moq":1,"prices":[{"quantity":1,"price":2,"currency":"USD"},{"quantity":10,"price":1.5,"currency":"USD"},{"quantity":100,"price":1,"currency":"USD"}]}]}]}`)
+	if offers.UnitPrice != 1.5 || offers.Status != "in_stock" {
+		t.Errorf("price %v, status %s", offers.UnitPrice, offers.Status)
+	}
+	if flat := price(`{"mpn":"ABC1","stock":100,"unit_price":3,"currency":"EUR"}`); flat.UnitPrice != 0 {
+		t.Errorf("a euro price was reported as %v %s", flat.UnitPrice, flat.Currency)
+	}
+	if flat := price(`{"mpn":"ABC1","stock":100,"unit_price":3,"currency":"USD"}`); flat.UnitPrice != 3 || flat.Currency != "USD" {
+		t.Errorf("flat price %v %s", flat.UnitPrice, flat.Currency)
+	}
+}
+
+// svcLCSC serves a catalog of MPN -> row and counts the searches.
+func svcLCSC(t *testing.T, delay time.Duration, rows map[string]string) (*lcscCatalog, string) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"components":[%s]}`, rows[r.URL.Query().Get("search")])
+	}))
+	t.Cleanup(srv.Close)
+	catalog, err := newLCSCCatalog(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return catalog, srv.URL
+}
+
+func svcPlaced(id, designator, mpn, lcsc string) Component {
+	c := svcTwoPin(id, designator, "")
+	c.MPN, c.LCSC, c.Footprint = mpn, lcsc, "SOT-23"
+	c.Pads = []Pad{{ID: "p1", PinID: "1", WidthNM: 500_000, HeightNM: 500_000}}
+	return c
+}
+
+func TestV0121LCSCMatchesEachPart(t *testing.T) {
+	catalog, url := svcLCSC(t, 0, map[string]string{
+		"ABC1":  `{"lcsc":11,"mfr":"ABC1","package":"SOT-23","stock":900,"price":"1-9:1,10-:0.5"}`,
+		"GUESS": `{"lcsc":22,"mfr":"OTHER","package":"SOT-23","stock":900,"price":"1-:7"}`,
+	})
+	def := svcDef([]Component{svcPlaced("u1", "U1", "ABC1", "C11"), svcPlaced("u2", "U2", "ABC1", ""), svcPlaced("u3", "U3", "GUESS", ""), svcPlaced("u4", "U4", "SET", "C99")})
+	status := map[string]LCSCMatch{}
+	for _, m := range lcscMatchBOM(catalog, def, 5, false) {
+		for _, designator := range m.Designators {
+			status[designator] = m
+		}
+	}
+	if status["U1"].Status != "already_set" || status["U2"].Status != "matched" || status["U2"].Match.LCSC != "C11" {
+		t.Fatalf("U1 %s, U2 %s: a part without a number hides behind one that has it", status["U1"].Status, status["U2"].Status)
+	}
+	// Ten of C11 are bought in all, so both lines get the ten-piece price.
+	if status["U1"].UnitUSD != 0.5 || status["U2"].UnitUSD != 0.5 {
+		t.Errorf("unit prices %v %v", status["U1"].UnitUSD, status["U2"].UnitUSD)
+	}
+	_, s, _ := svcApp(t, tk.WithConfig(map[string]string{"lcsc_catalog_url": url}))
+	d := createDesignFrom(t, s, *def, "bom")
+	out, err := s.LCSCMatch(s.ctx, d.ID, 0, 0, 5, false, false, false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The keyword guess (U3) and the unpriced assigned part (U4) are not costs.
+	if out["parts_total_usd"].(float64) != 5 || out["unpriced_lines"].(int) != 2 {
+		t.Fatalf("total %v, unpriced %v", out["parts_total_usd"], out["unpriced_lines"])
+	}
+}
+
+func TestV0121LCSCLookupsAreBounded(t *testing.T) {
+	t.Parallel()
+	catalog, _ := svcLCSC(t, 100*time.Millisecond, nil)
+	components := []Component{}
+	for i := range 40 {
+		components = append(components, svcPlaced(fmt.Sprintf("u%d", i), fmt.Sprintf("U%d", i), fmt.Sprintf("MPN%d", i), ""))
+	}
+	catalog.budget = 250 * time.Millisecond
+	started := time.Now()
+	matches := lcscMatchBOM(catalog, svcDef(components), 1, false)
+	if took := time.Since(started); took > time.Second {
+		t.Fatalf("took %s", took)
+	}
+	count := map[string]int{}
+	for _, m := range matches {
+		count[m.Status]++
+	}
+	if len(matches) != 40 || count["no_match"] < 2 || count["lookup_failed"] == 0 {
+		t.Fatalf("%v", count)
+	}
+}
+
+func TestV0121I2CSameBlockTwice(t *testing.T) {
+	_, s, _ := svcApp(t)
+	d := createDesignFrom(t, s, sensorNodeExample(), "node")
+	report, err := s.I2CBusCheck([]int64{d.ID, d.ID})
+	if err != nil || report.Status != "failed" || len(report.SharedBus) != 1 {
+		t.Fatalf("two identical boards on one bus: %+v %v", report, err)
+	}
+	if report, err = s.I2CBusCheck([]int64{d.ID}); err != nil || report.Status != "passed" {
+		t.Fatalf("one board: %+v %v", report, err)
+	}
+}
+
+func TestV0121KiCadImportsKeepSeparateParts(t *testing.T) {
+	_, s, _ := svcApp(t)
+	load := func(mpn, description string) string {
+		result, err := s.ImportKiCadFootprint([]byte(syntheticKiCadFootprint), LibraryImportOptions{MPN: mpn, Description: description}, "me")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Part.ID
+	}
+	first, second := load("BC847", "NPN"), load("BSS138", "NMOS")
+	if first == second || load("BC847", "NPN, updated") != first || load("BSS138", "NMOS") != second {
+		t.Fatalf("ids %s %s", first, second)
+	}
+	part, err := s.store.GetLibraryPart("project-a", first)
+	if err != nil || part.MPN != "BC847" || part.Description != "NPN, updated" {
+		t.Fatalf("%+v %v", part, err)
+	}
+}
+
+func TestV0121GrantsCoverIndirectDesigns(t *testing.T) {
+	app, s, _ := svcApp(t)
+	open := createDesignFrom(t, s, sensorNodeExample(), "open")
+	secretDef := sensorNodeExample()
+	secretDef.Template = true
+	secret := createDesignFrom(t, s, secretDef, "secret")
+	derived, _, err := s.CopyDesign(open.ID, 0, "derived", nil, false, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := s.Simulate(secret.ID, 0, SimulationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	order, _, err := s.store.CreateOrder("project-a", secret.ID, secret.CurrentRevisionID, OrderOptions{Fabricator: "jlcpcb", Quantity: 5}, []byte("{}"), run.Artifact.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deny := func(ids ...int64) context.Context {
+		grants := []sdk.Grant{}
+		for _, id := range ids {
+			for _, permission := range []string{"pcb.read", "pcb.write", "pcb.simulate"} {
+				grants = append(grants, sdk.Grant{Permission: permission, Resource: fmt.Sprintf("pcb_design/%d", id), Effect: "deny"})
+			}
+		}
+		manifest := app.Manifest()
+		return sdk.WithCaller(context.Background(), &sdk.Caller{AgentID: 7, DefaultEffect: "allow", Grants: grants, Resources: manifest.Provides.Resources})
+	}
+	call := func(ctx context.Context, name string, args map[string]any) (any, error) {
+		for _, tool := range app.MCPTools() {
+			if tool.Name == name {
+				return tool.HandlerCtx(ctx, app.ctx, args)
+			}
+		}
+		t.Fatalf("no tool %s", name)
+		return nil, nil
+	}
+	id := func(v int64) float64 { return float64(v) }
+	for name, args := range map[string]map[string]any{
+		"pcb_revisions_get":          {"id": id(secret.CurrentRevisionID)},
+		"pcb_revisions_diff":         {"from_revision_id": id(secret.CurrentRevisionID), "to_revision_id": id(secret.CurrentRevisionID)},
+		"pcb_simulation_results_get": {"artifact_id": id(run.Artifact.ID)},
+		"pcb_simulation_compare":     {"from_artifact_id": id(run.Artifact.ID), "to_artifact_id": id(run.Artifact.ID)},
+		"pcb_fab_profiles":           {"design_id": id(secret.ID)},
+		"pcb_order_update":           {"order_id": id(order.ID), "note": "x"},
+		"pcb_designs_copy":           {"source_design_id": id(secret.ID), "name": "copy"},
+		"pcb_template_apply":         {"design_id": id(open.ID), "expected_parent_id": id(open.CurrentRevisionID), "template_design_id": id(secret.ID)},
+		"pcb_template_sync":          {"template_design_id": id(secret.ID), "dry_run": true},
+		"pcb_i2c_bus_check":          {"design_ids": []any{id(open.ID), id(secret.ID)}},
+	} {
+		var forbidden *sdk.ErrForbidden
+		if _, err := call(deny(secret.ID), name, args); !errors.As(err, &forbidden) {
+			t.Errorf("%s reached a denied design: %v", name, err)
+		}
+		if _, err := call(deny(), name, args); errors.As(err, &forbidden) {
+			t.Errorf("%s refused an allowed design: %v", name, err)
+		}
+	}
+	out, err := call(deny(secret.ID), "pcb_designs_list", map[string]any{})
+	if err != nil || strings.Contains(string(mustJSON(out)), "secret") {
+		t.Errorf("list shows a denied design: %v", err)
+	}
+	if out, err = call(deny(secret.ID), "pcb_templates_list", map[string]any{}); err != nil || strings.Contains(string(mustJSON(out)), "secret") {
+		t.Errorf("template list shows a denied design: %v", err)
+	}
+	// Sync never writes a derived design the caller may not write.
+	_, parent, def, _ := s.revision(open.ID, 0)
+	yes := true
+	if _, _, err := s.commitOperations(open.ID, parent, def, []Operation{{Type: "template.set", Template: &yes}}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = call(deny(derived.ID), "pcb_template_sync", map[string]any{"template_design_id": id(open.ID)}); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := s.store.GetDesign("project-a", derived.ID); after.CurrentRevisionID != derived.CurrentRevisionID {
+		t.Error("sync wrote a design the caller may not write")
+	}
+}
+
+func TestV0121EveryEventIsDeclared(t *testing.T) {
+	t.Parallel()
+	manifest, err := os.ReadFile("apteva.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, _ := os.ReadDir(".")
+	pattern := regexp.MustCompile(`Emit\("(pcb\.[a-z_.]+)"`)
+	for _, file := range files {
+		if !strings.HasSuffix(file.Name(), ".go") {
+			continue
+		}
+		source, _ := os.ReadFile(file.Name())
+		for _, match := range pattern.FindAllStringSubmatch(string(source), -1) {
+			if !strings.Contains(string(manifest), "name: "+match[1]+",") {
+				t.Errorf("%s emits %s, which the manifest does not declare", file.Name(), match[1])
+			}
+		}
+	}
+}

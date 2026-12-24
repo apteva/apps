@@ -25,9 +25,12 @@ func (a *App) v010Tools() []sdk.Tool {
 	}
 }
 
-func (a *App) toolFabProfiles(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolFabProfiles(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	out := map[string]any{"builtin": builtinFabProfiles()}
 	if designID := int64Arg(args, "design_id"); designID > 0 {
+		if err := requireDesign(ctx, "pcb.read", designID); err != nil {
+			return nil, err
+		}
 		s, err := a.service(app)
 		if err != nil {
 			return nil, err
@@ -109,11 +112,18 @@ func (a *App) toolOrderUpdate(ctx context.Context, app *sdk.AppCtx, args map[str
 	if err != nil {
 		return nil, err
 	}
+	order, err := s.store.GetOrder(s.project, int64Arg(args, "order_id"))
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDesign(ctx, "pcb.write", order.DesignID); err != nil {
+		return nil, err
+	}
 	update := OrderUpdate{Status: stringArg(args, "status"), ExternalOrderID: stringArg(args, "external_order_id"), QuoteCurrency: stringArg(args, "quote_currency"), Tracking: stringArg(args, "tracking"), Note: stringArg(args, "note")}
 	if value, ok := numberField(args["quote_amount"]); ok && args["quote_amount"] != nil {
 		update.QuoteAmount = &value
 	}
-	order, err := s.OrderUpdate(int64Arg(args, "order_id"), update, callerName(ctx))
+	order, err = s.OrderUpdate(int64Arg(args, "order_id"), update, callerName(ctx))
 	return map[string]any{"order": order}, err
 }
 

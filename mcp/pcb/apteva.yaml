@@ -209,6 +209,8 @@ provides:
     - { name: pcb.release.created, description: A validated release package was created. }
     - { name: pcb.bringup.recorded, description: Bring-up measurements were recorded for a manufactured board. }
     - { name: pcb.order.updated, description: A fabrication order was prepared or its status changed. }
+    - { name: pcb.library.part_imported, description: A KiCad footprint was imported into the project library. }
+    - { name: pcb.schematic.imported, description: A KiCad schematic was attached to a design. }
 
 runtime:
   kind: source

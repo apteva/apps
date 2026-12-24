@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -305,12 +306,13 @@ func (a *App) toolDesignCreate(ctx context.Context, app *sdk.AppCtx, args map[st
 	}
 	return map[string]any{"design": d}, err
 }
-func (a *App) toolDesignList(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolDesignList(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	s, err := a.service(app)
 	if err != nil {
 		return nil, err
 	}
 	d, err := s.store.ListDesigns(s.project, stringArg(args, "q"), stringArg(args, "status"), intArg(args, "limit"))
+	d = slices.DeleteFunc(d, func(d Design) bool { return requireDesign(ctx, "pcb.read", d.ID) != nil })
 	return map[string]any{"designs": d}, err
 }
 func (a *App) toolDesignGet(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
@@ -360,15 +362,21 @@ func (a *App) toolRevisionCreate(ctx context.Context, app *sdk.AppCtx, args map[
 	}
 	return map[string]any{"revision": revision}, err
 }
-func (a *App) toolRevisionGet(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolRevisionGet(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	s, err := a.service(app)
 	if err != nil {
 		return nil, err
 	}
 	r, err := s.store.GetRevision(s.project, int64Arg(args, "id"))
-	return map[string]any{"revision": r}, err
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDesign(ctx, "pcb.read", r.DesignID); err != nil {
+		return nil, err
+	}
+	return map[string]any{"revision": r}, nil
 }
-func (a *App) toolRevisionDiff(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolRevisionDiff(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	s, err := a.service(app)
 	if err != nil {
 		return nil, err
@@ -379,6 +387,9 @@ func (a *App) toolRevisionDiff(_ context.Context, app *sdk.AppCtx, args map[stri
 	}
 	to, err := s.store.GetRevision(s.project, int64Arg(args, "to_revision_id"))
 	if err != nil {
+		return nil, err
+	}
+	if err := requireDesign(ctx, "pcb.read", from.DesignID, to.DesignID); err != nil {
 		return nil, err
 	}
 	if from.DesignID != to.DesignID {
@@ -505,16 +516,22 @@ func (a *App) toolSimulationRun(_ context.Context, app *sdk.AppCtx, args map[str
 	return s.Simulate(int64Arg(args, "design_id"), int64Arg(args, "revision_id"), options)
 }
 
-func (a *App) toolSimulationResultGet(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolSimulationResultGet(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	s, err := a.service(app)
 	if err != nil {
 		return nil, err
 	}
 	result, artifact, err := loadSimulationArtifact(s, int64Arg(args, "artifact_id"))
-	return map[string]any{"result": result, "artifact": artifact}, err
+	if err != nil {
+		return nil, err
+	}
+	if err := requireDesign(ctx, "pcb.simulate", artifact.DesignID); err != nil {
+		return nil, err
+	}
+	return map[string]any{"result": result, "artifact": artifact}, nil
 }
 
-func (a *App) toolSimulationCompare(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolSimulationCompare(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 	s, err := a.service(app)
 	if err != nil {
 		return nil, err
@@ -525,6 +542,9 @@ func (a *App) toolSimulationCompare(_ context.Context, app *sdk.AppCtx, args map
 	}
 	to, toArtifact, err := loadSimulationArtifact(s, int64Arg(args, "to_artifact_id"))
 	if err != nil {
+		return nil, err
+	}
+	if err := requireDesign(ctx, "pcb.simulate", fromArtifact.DesignID, toArtifact.DesignID); err != nil {
 		return nil, err
 	}
 	nets := map[string]bool{}
@@ -819,6 +839,20 @@ func checkIntegerArgs(args map[string]any, keys ...string) error {
 	return nil
 }
 func intArg(args map[string]any, key string) int { return int(int64Arg(args, key)) }
+
+// requireDesign checks the caller's grant on designs the manifest cannot name:
+// those behind a revision, artifact or order id, in a list, or used as a
+// source. The SDK checks the tool's own design argument.
+func requireDesign(ctx context.Context, permission string, designIDs ...int64) error {
+	for _, id := range designIDs {
+		resource := fmt.Sprintf("pcb_design/%d", id)
+		if !sdk.CallerFrom(ctx).Allows(permission, resource) {
+			return &sdk.ErrForbidden{Permission: permission, Resource: resource}
+		}
+	}
+	return nil
+}
+
 func callerName(ctx context.Context) string {
 	if c := sdk.CallerFrom(ctx); c != nil && c.AgentID > 0 {
 		return fmt.Sprintf("agent:%d", c.AgentID)
