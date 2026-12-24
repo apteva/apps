@@ -26,6 +26,8 @@ type App struct {
 	prices priceSource
 	now    func() time.Time
 
+	receiptPoll time.Duration // between checks for a token approval
+
 	clientsMu sync.Mutex
 	clients   map[string]chainClient // by chain slug
 
@@ -37,11 +39,12 @@ type App struct {
 
 func newApp() *App {
 	return &App{
-		prices:  newSpotPrices(),
-		now:     time.Now,
-		clients: map[string]chainClient{},
-		locks:   map[int64]*sync.Mutex{},
-		keys:    &keystore{},
+		prices:      newSpotPrices(),
+		now:         time.Now,
+		receiptPoll: time.Second,
+		clients:     map[string]chainClient{},
+		locks:       map[int64]*sync.Mutex{},
+		keys:        &keystore{},
 	}
 }
 

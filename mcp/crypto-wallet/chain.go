@@ -85,6 +85,7 @@ type chainClient interface {
 	TokenBalance(ctx context.Context, contract, owner [20]byte) (*big.Int, error)
 	PendingNonce(ctx context.Context, addr [20]byte) (uint64, error)
 	SuggestFees(ctx context.Context) (tip, maxFee *big.Int, err error)
+	Call(ctx context.Context, to [20]byte, data []byte) ([]byte, error)
 	EstimateGas(ctx context.Context, from, to [20]byte, value *big.Int, data []byte) (uint64, error)
 	SendRawTransaction(ctx context.Context, raw []byte) (string, error)
 	Receipt(ctx context.Context, hash string) (*txReceipt, error)

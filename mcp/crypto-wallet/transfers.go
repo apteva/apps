@@ -166,6 +166,9 @@ func (a *App) decideProposal(ctx context.Context, id int64, approve bool, actor,
 		if cur.State != "pending_approval" {
 			return fmt.Errorf("proposal is already %s", cur.State)
 		}
+		if cur.Kind == "swap" && approve && (userID <= 0 || via != "panel") {
+			return errors.New("a swap can only be approved by a person in the Crypto Wallet panel")
+		}
 		if _, err := tx.Exec(`INSERT INTO approvals (subject, subject_id, decision, decided_by, decided_by_agent, via, note, created_at)
 			VALUES ('proposal', ?, ?, ?, ?, ?, ?, ?)`, id, decisionWord(approve), userID, agentID, via, clip(note, 500), ts(now)); err != nil {
 			return err
@@ -174,7 +177,7 @@ func (a *App) decideProposal(ctx context.Context, id int64, approve bool, actor,
 			if _, err := tx.Exec(`UPDATE proposals SET state = 'rejected', updated_at = ? WHERE id = ?`, ts(now), id); err != nil {
 				return err
 			}
-			return appendLedger(tx, w.ID, "transfer.rejected", actor, id, map[string]any{"via": via, "note": note}, now)
+			return appendLedger(tx, w.ID, cur.Kind+".rejected", actor, id, map[string]any{"via": via, "note": note}, now)
 		}
 		w, err := getWallet(tx, cur.WalletID)
 		if err != nil {
@@ -196,18 +199,24 @@ func (a *App) decideProposal(ctx context.Context, id int64, approve bool, actor,
 			Frozen: w.Frozen, Policy: pol, Token: cur.Token, USDMicros: cur.USDMicros,
 			Recipient: rcpt.state(), Spent24h: spent, Now: now, AlreadyApproved: true,
 		})
+		if cur.Kind == "swap" {
+			v = evaluateSwap(evalInput{Frozen: w.Frozen, Policy: pol, Token: cur.Token, USDMicros: cur.USDMicros, Spent24h: spent, Now: now, AlreadyApproved: true}, cur.OutToken)
+			if v.Outcome == "execute" && !now.Before(parseTS(cur.ExpiresAt)) {
+				v = refused("quote_expired", "the price quote is more than 15 minutes old; propose the swap again")
+			}
+		}
 		if v.Outcome != "execute" {
 			if _, err := tx.Exec(`UPDATE proposals SET state = 'refused', refusal_rule = ?, refusal_detail = ?, updated_at = ? WHERE id = ?`,
 				v.Rule, "approved, but "+v.Detail, ts(now), id); err != nil {
 				return err
 			}
-			return appendLedger(tx, w.ID, "transfer.refused_after_approval", actor, id, map[string]any{"via": via, "rule": v.Rule, "detail": v.Detail}, now)
+			return appendLedger(tx, w.ID, cur.Kind+".refused_after_approval", actor, id, map[string]any{"via": via, "rule": v.Rule, "detail": v.Detail}, now)
 		}
 		if _, err := tx.Exec(`UPDATE proposals SET state = 'sending', executed_at = ?, updated_at = ? WHERE id = ?`, ts(now), ts(now), id); err != nil {
 			return err
 		}
 		execute = true
-		return appendLedger(tx, w.ID, "transfer.approved", actor, id, map[string]any{"via": via, "note": note}, now)
+		return appendLedger(tx, w.ID, cur.Kind+".approved", actor, id, map[string]any{"via": via, "note": note}, now)
 	})
 	if err != nil {
 		return nil, err
@@ -225,7 +234,11 @@ func (a *App) decideProposal(ctx context.Context, id int64, approve bool, actor,
 // executeLocked signs and broadcasts a proposal already in state "sending".
 // The caller holds the wallet lock, so nonces never collide.
 func (a *App) executeLocked(ctx context.Context, w *Wallet, chain *chainInfo, p *Proposal) *Proposal {
-	hash, nonce, err := a.signAndSend(ctx, w, chain, p)
+	send := a.signAndSend
+	if p.Kind == "swap" {
+		send = a.sendSwap
+	}
+	hash, nonce, err := send(ctx, w, chain, p)
 	now := a.now()
 	var rpcErr *rpcCallError
 	switch {
@@ -239,9 +252,9 @@ func (a *App) executeLocked(ctx context.Context, w *Wallet, chain *chainInfo, p 
 				w.ID, p.ID, p.Token, hash, w.Address, p.ToAddress, p.AmountBase, ts(now)); err != nil {
 				return err
 			}
-			return appendLedger(tx, w.ID, "transfer.sent", "system", p.ID, map[string]any{"tx_hash": hash, "nonce": nonce}, now)
+			return appendLedger(tx, w.ID, p.Kind+".sent", "system", p.ID, map[string]any{"tx_hash": hash, "nonce": nonce}, now)
 		})
-		a.emit("crypto_wallet.transfer.sent", map[string]any{"wallet_id": w.ID, "proposal_id": p.ID, "tx_hash": hash, "token": p.Token, "amount": p.Amount, "to": p.ToAddress})
+		a.emit("crypto_wallet.transfer.sent", map[string]any{"kind": p.Kind, "wallet_id": w.ID, "proposal_id": p.ID, "tx_hash": hash, "token": p.Token, "amount": p.Amount, "to": p.ToAddress})
 	case errors.As(err, &rpcErr) || errors.Is(err, errNotSent):
 		// The node answered no (or we never got as far as broadcasting):
 		// nothing left the wallet, so the amount stops counting against caps.
@@ -249,7 +262,7 @@ func (a *App) executeLocked(ctx context.Context, w *Wallet, chain *chainInfo, p 
 			if _, err2 := tx.Exec(`UPDATE proposals SET state = 'failed', error = ?, executed_at = '', updated_at = ? WHERE id = ?`, err.Error(), ts(now), p.ID); err2 != nil {
 				return err2
 			}
-			return appendLedger(tx, w.ID, "transfer.failed", "system", p.ID, map[string]any{"error": err.Error(), "sent": false}, now)
+			return appendLedger(tx, w.ID, p.Kind+".failed", "system", p.ID, map[string]any{"error": err.Error(), "sent": false}, now)
 		})
 	default:
 		// Transport failure after the signed transaction may have reached
@@ -259,7 +272,7 @@ func (a *App) executeLocked(ctx context.Context, w *Wallet, chain *chainInfo, p 
 				hash, nonce, "broadcast result unknown: "+err.Error(), ts(now), p.ID); err2 != nil {
 				return err2
 			}
-			return appendLedger(tx, w.ID, "transfer.broadcast_unknown", "system", p.ID, map[string]any{"tx_hash": hash, "error": err.Error()}, now)
+			return appendLedger(tx, w.ID, p.Kind+".broadcast_unknown", "system", p.ID, map[string]any{"tx_hash": hash, "error": err.Error()}, now)
 		})
 	}
 	if out, err := getProposal(a.db, p.ID); err == nil {
@@ -276,10 +289,6 @@ func (a *App) signAndSend(ctx context.Context, w *Wallet, chain *chainInfo, p *P
 	if err != nil {
 		return notSent(err)
 	}
-	from, err := parseAddress(w.Address)
-	if err != nil {
-		return notSent(err)
-	}
 	to, err := parseAddress(p.ToAddress)
 	if err != nil {
 		return notSent(err)
@@ -288,13 +297,23 @@ func (a *App) signAndSend(ctx context.Context, w *Wallet, chain *chainInfo, p *P
 	if !ok {
 		return notSent(errors.New("invalid stored amount"))
 	}
-	tx := &dynamicFeeTx{ChainID: big.NewInt(chain.ChainID), Value: new(big.Int)}
+	hint := fmt.Sprintf("gas estimate failed (is there enough ETH for gas and enough %s?)", token.Symbol)
 	if token.Contract == "" {
-		tx.To, tx.Value = to, amount
-	} else {
-		contract, _ := parseAddress(token.Contract)
-		tx.To, tx.Data = contract, erc20TransferData(to, amount)
+		return a.signCall(ctx, w, chain, to, amount, nil, hint)
 	}
+	contract, _ := parseAddress(token.Contract)
+	return a.signCall(ctx, w, chain, contract, new(big.Int), erc20TransferData(to, amount), hint)
+}
+
+// signCall signs one transaction built by this app and broadcasts it. The
+// destination and calldata always come from code here, never from a caller.
+func (a *App) signCall(ctx context.Context, w *Wallet, chain *chainInfo, to [20]byte, value *big.Int, data []byte, gasHint string) (hash string, nonce int64, err error) {
+	notSent := func(e error) (string, int64, error) { return "", -1, fmt.Errorf("%w: %v", errNotSent, e) }
+	from, err := parseAddress(w.Address)
+	if err != nil {
+		return notSent(err)
+	}
+	tx := &dynamicFeeTx{ChainID: big.NewInt(chain.ChainID), To: to, Value: value, Data: data}
 	client := a.client(chain)
 	if id, err := client.ChainID(ctx); err != nil {
 		return notSent(err)
@@ -311,7 +330,7 @@ func (a *App) signAndSend(ctx context.Context, w *Wallet, chain *chainInfo, p *P
 	}
 	gas, err := client.EstimateGas(ctx, from, tx.To, tx.Value, tx.Data)
 	if err != nil {
-		return notSent(fmt.Errorf("gas estimate failed (is there enough ETH for gas and enough %s?): %v", token.Symbol, err))
+		return notSent(fmt.Errorf("%s: %v", gasHint, err))
 	}
 	tx.Gas = gas + gas/4
 	sealed, err := loadSealedKey(a.db, w.ID)

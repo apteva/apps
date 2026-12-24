@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: crypto-wallet
 display_name: Crypto Wallet
-version: 0.1.1
+version: 0.2.0
 description: |
   On-chain wallets for your own company's funds, spent by agents under rules
   they cannot change. Keys are generated and held by the app, encrypted with a
@@ -12,7 +12,9 @@ description: |
   approval in the panel or from an agent granted approvals.decide. Agents read
   balances and propose transfers or new recipients; what each agent may do is
   set with grants on the app's permissions. Only people create wallets, change
-  policies, freeze or export keys. ETH and USDC on Base and Base Sepolia. Not
+  policies, freeze or export keys. Agents can also propose swapping ETH and USDC
+  inside a wallet; swaps are off until a person enables them and each one needs a
+  person's approval. ETH and USDC on Base and Base Sepolia. Not
   for holding other people's money.
 
 author: Apteva
@@ -37,6 +39,8 @@ provides:
       description: See wallets, balances, receive addresses, history, proposal status and pending approvals.
     - name: transfers.propose
       description: Propose transfers. Small ones within policy are sent at once; larger ones wait for approval.
+    - name: swaps.propose
+      description: Propose exchanging ETH and USDC inside a wallet. Every swap waits for a person in the panel.
     - name: recipients.propose
       description: Ask for an address to be added to a wallet's allowlist.
     - name: approvals.decide
@@ -57,6 +61,12 @@ provides:
     - name: crypto_wallet_transfer_propose
       description: Propose a transfer; it is signed, left waiting for approval, or refused with the rule that refused it.
       requires: transfers.propose
+    - name: crypto_wallet_swap_quote
+      description: What exchanging ETH and USDC inside a wallet would return now. Nothing is sent.
+      requires: wallets.read
+    - name: crypto_wallet_swap_propose
+      description: Propose exchanging ETH and USDC inside one wallet; always waits for a person.
+      requires: swaps.propose
     - name: crypto_wallet_recipient_propose
       description: Ask for an address to be added to a wallet's allowlist.
       requires: recipients.propose
@@ -128,7 +138,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: crypto-wallet/v0.2.0
     entry: mcp/crypto-wallet
   port: 8080
   health_check: /health

@@ -259,6 +259,7 @@ func (a *App) httpSetPolicy(r *http.Request, userID int64) (any, error) {
 		return nil, err
 	}
 	p.NewRecipientDelayHours = int(int64Arg(body, "new_recipient_delay_hours"))
+	p.SwapsEnabled, _ = body["swaps_enabled"].(bool)
 	if raw, ok := body["tokens"].([]any); ok {
 		for _, t := range raw {
 			if s, ok := t.(string); ok {

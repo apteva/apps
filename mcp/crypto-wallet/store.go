@@ -96,8 +96,8 @@ func currentPolicy(q queryer, walletID int64) (Policy, error) {
 	var p Policy
 	var tokens string
 	err := q.QueryRow(`SELECT version, per_tx_usd_micros, daily_usd_micros, approval_usd_micros, tokens_json,
-		new_recipient_delay_hours, updated_by, created_at FROM policies WHERE wallet_id = ? ORDER BY version DESC LIMIT 1`, walletID).
-		Scan(&p.Version, &p.PerTxUSDMicros, &p.DailyUSDMicros, &p.ApprovalUSDMicros, &tokens, &p.NewRecipientDelayHours, &p.UpdatedBy, &p.CreatedAt)
+		new_recipient_delay_hours, swaps_enabled, updated_by, created_at FROM policies WHERE wallet_id = ? ORDER BY version DESC LIMIT 1`, walletID).
+		Scan(&p.Version, &p.PerTxUSDMicros, &p.DailyUSDMicros, &p.ApprovalUSDMicros, &tokens, &p.NewRecipientDelayHours, &p.SwapsEnabled, &p.UpdatedBy, &p.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, fmt.Errorf("wallet %d has no policy", walletID)
 	}
@@ -117,8 +117,8 @@ func insertPolicy(q queryer, walletID int64, p Policy, by int64, now time.Time) 
 	}
 	p.Version, p.UpdatedBy, p.CreatedAt = version, by, ts(now)
 	_, err := q.Exec(`INSERT INTO policies (wallet_id, version, per_tx_usd_micros, daily_usd_micros, approval_usd_micros,
-		tokens_json, new_recipient_delay_hours, updated_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		walletID, version, p.PerTxUSDMicros, p.DailyUSDMicros, p.ApprovalUSDMicros, p.tokensJSON(), p.NewRecipientDelayHours, by, p.CreatedAt)
+		tokens_json, new_recipient_delay_hours, swaps_enabled, updated_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		walletID, version, p.PerTxUSDMicros, p.DailyUSDMicros, p.ApprovalUSDMicros, p.tokensJSON(), p.NewRecipientDelayHours, p.SwapsEnabled, by, p.CreatedAt)
 	return p, err
 }
 
@@ -211,18 +211,30 @@ type Proposal struct {
 	ExecutedAt        string `json:"executed_at,omitempty"`
 	CreatedAt         string `json:"created_at"`
 	UpdatedAt         string `json:"updated_at"`
+
+	Kind       string `json:"kind"` // transfer | swap
+	OutToken   string `json:"out_token,omitempty"`
+	OutQuote   string `json:"out_quote_base,omitempty"`
+	OutMinBase string `json:"out_min_base,omitempty"`
+	OutMinimum string `json:"minimum_out,omitempty"`
+	PoolFee    int64  `json:"pool_fee,omitempty"`
+	ExpiresAt  string `json:"expires_at,omitempty"`
 }
 
 const proposalCols = `id, wallet_id, agent_id, caller_app, token, to_address, amount_base, amount_display, usd_micros, memo, state,
-	refusal_rule, refusal_detail, approval_message_id, tx_hash, nonce, error, executed_at, created_at, updated_at`
+	refusal_rule, refusal_detail, approval_message_id, tx_hash, nonce, error, executed_at, created_at, updated_at,
+	kind, out_token, out_quote_base, out_min_base, pool_fee, expires_at`
 
 func scanProposal(row interface{ Scan(...any) error }) (*Proposal, error) {
 	var p Proposal
 	err := row.Scan(&p.ID, &p.WalletID, &p.AgentID, &p.CallerApp, &p.Token, &p.ToAddress, &p.AmountBase, &p.Amount, &p.USDMicros,
 		&p.Memo, &p.State, &p.RefusalRule, &p.RefusalDetail, &p.ApprovalMessageID, &p.TxHash, &p.Nonce, &p.Error, &p.ExecutedAt,
-		&p.CreatedAt, &p.UpdatedAt)
+		&p.CreatedAt, &p.UpdatedAt, &p.Kind, &p.OutToken, &p.OutQuote, &p.OutMinBase, &p.PoolFee, &p.ExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNotFound
+	}
+	if n, ok := parseBigDec(p.OutMinBase); ok {
+		p.OutMinimum = formatUnits(n, chains["base"].Tokens[p.OutToken].Decimals)
 	}
 	return &p, err
 }
@@ -271,6 +283,24 @@ func spentSince(q queryer, walletID int64, since time.Time) (int64, error) {
 	err := q.QueryRow(`SELECT COALESCE(SUM(usd_micros), 0) FROM proposals
 		WHERE wallet_id = ? AND executed_at <> '' AND executed_at >= ?`, walletID, ts(since)).Scan(&n)
 	return n, err
+}
+
+// evalState loads everything a rule check needs except the payment itself.
+func evalState(q queryer, walletID int64, now time.Time) (evalInput, error) {
+	in := evalInput{Now: now}
+	w, err := getWallet(q, walletID)
+	if err != nil {
+		return in, err
+	}
+	in.Frozen = w.Frozen
+	if in.Policy, err = currentPolicy(q, walletID); err != nil {
+		return in, err
+	}
+	if in.Spent24h, err = spentSince(q, walletID, now.Add(-24*time.Hour)); err != nil {
+		return in, err
+	}
+	in.Pending, err = countPending(q, walletID)
+	return in, err
 }
 
 func countPending(q queryer, walletID int64) (int, error) {

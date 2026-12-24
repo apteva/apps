@@ -76,6 +76,21 @@ func (a *App) MCPTools() []sdk.Tool {
 			HandlerCtx:  a.toolTransferPropose,
 		},
 		{
+			Name:        "crypto_wallet_swap_quote",
+			Description: "What exchanging ETH for USDC (or USDC for ETH) inside a wallet would return right now, after the pool fee and price impact. Nothing is proposed or sent.",
+			InputSchema: schema([]string{"wallet_id", "token_in", "amount"}, swapProps()),
+			Annotations: readOnly,
+			HandlerCtx:  a.toolSwapQuote,
+		},
+		{
+			Name: "crypto_wallet_swap_propose",
+			Description: "Propose exchanging ETH and USDC inside one wallet through Uniswap v3 on its chain. The proceeds return to the same wallet. Every swap waits for a person in the panel, whatever its size, " +
+				"and the quote expires after 15 minutes. Outcome 'pending_approval' or 'refused' with a rule: frozen, swaps_disabled, token_not_allowed, per_transfer_cap, daily_cap, too_many_pending.",
+			InputSchema: schema([]string{"wallet_id", "token_in", "amount"}, swapProps()),
+			Annotations: map[string]any{"destructiveHint": true},
+			HandlerCtx:  a.toolSwapPropose,
+		},
+		{
 			Name:        "crypto_wallet_recipient_propose",
 			Description: "Ask a person to add an address to a wallet's allowlist. It stays pending until approved, then can receive funds only after the policy's waiting period (24 hours by default).",
 			InputSchema: schema([]string{"wallet_id", "address", "reason"}, map[string]any{
@@ -146,7 +161,7 @@ func (a *App) toolList(_ context.Context, _ *sdk.AppCtx, _ map[string]any) (any,
 			"address": w.Address, "frozen": w.Frozen,
 			"policy": map[string]any{
 				"per_transfer_cap_usd": usd(pol.PerTxUSDMicros), "daily_cap_usd": usd(pol.DailyUSDMicros),
-				"approval_above_usd": usd(pol.ApprovalUSDMicros), "tokens": pol.Tokens,
+				"approval_above_usd": usd(pol.ApprovalUSDMicros), "tokens": pol.Tokens, "swaps_enabled": pol.SwapsEnabled,
 			},
 		})
 	}
@@ -205,6 +220,40 @@ func (a *App) toolTransferPropose(ctx context.Context, _ *sdk.AppCtx, args map[s
 		req.AgentID, req.CallerApp, req.ToolCallID = c.AgentID, c.AppName, c.ToolCallID
 	}
 	p, err := a.proposeTransfer(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return a.proposalView(p), nil
+}
+
+func swapProps() map[string]any {
+	return map[string]any{
+		"wallet_id":    walletIDProp,
+		"token_in":     map[string]any{"type": "string", "enum": []string{"USDC", "ETH"}, "description": "What to give. The other one is received."},
+		"amount":       prop("string", "Decimal amount of token_in, e.g. \"12.50\"."),
+		"slippage_bps": prop("integer", "Lowest accepted result below the quote, in basis points. Default 50, at most 100."),
+		"memo":         prop("string", "Why; shown to the person approving it."),
+	}
+}
+
+func (a *App) toolSwapQuote(ctx context.Context, _ *sdk.AppCtx, args map[string]any) (any, error) {
+	w, err := getWallet(a.db, int64Arg(args, "wallet_id"))
+	if err != nil {
+		return nil, err
+	}
+	chain, err := chainBySlug(w.Chain)
+	if err != nil {
+		return nil, err
+	}
+	return a.quoteSwap(ctx, chain, strArg(args, "token_in"), strArg(args, "amount"), int64Arg(args, "slippage_bps"))
+}
+
+func (a *App) toolSwapPropose(ctx context.Context, _ *sdk.AppCtx, args map[string]any) (any, error) {
+	req := swapRequest{WalletID: int64Arg(args, "wallet_id"), TokenIn: strArg(args, "token_in"), Amount: strArg(args, "amount"), SlipBps: int64Arg(args, "slippage_bps"), Memo: strArg(args, "memo")}
+	if c := sdk.CallerFrom(ctx); c != nil {
+		req.Caller.AgentID, req.Caller.CallerApp, req.Caller.ToolCallID = c.AgentID, c.AppName, c.ToolCallID
+	}
+	p, err := a.proposeSwap(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -320,6 +369,9 @@ func (a *App) proposalView(p *Proposal) map[string]any {
 		out["message"] = "Refused by rule " + p.RefusalRule + ": " + p.RefusalDetail
 	case "pending_approval":
 		out["message"] = "Waiting for approval in the panel or by an agent allowed to approve. Do not submit it again."
+		if p.Kind == "swap" {
+			out["message"] = "Waiting for a person to approve it in the panel before " + p.ExpiresAt + ". Do not submit it again."
+		}
 	case "sent":
 		out["message"] = "Broadcast. It confirms within a few seconds on Base; check crypto_wallet_proposal_status."
 	case "confirmed":
@@ -327,7 +379,7 @@ func (a *App) proposalView(p *Proposal) map[string]any {
 	case "failed":
 		out["message"] = "Failed: " + p.Error
 	case "rejected":
-		out["message"] = "A person rejected this transfer."
+		out["message"] = "A person rejected this " + p.Kind + "."
 	}
 	return out
 }

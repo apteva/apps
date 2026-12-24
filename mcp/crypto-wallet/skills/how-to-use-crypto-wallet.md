@@ -30,6 +30,17 @@ The answer has an `outcome`, a plain `message`, and the full `proposal` (with it
 
 Retrying the same tool call is safe: the same call never sends twice.
 
+## Swapping
+
+`crypto_wallet_swap_quote {wallet_id, token_in, amount}` shows what exchanging
+ETH and USDC inside a wallet would return now. `crypto_wallet_swap_propose`
+takes the same arguments plus a memo and asks for it. The result always returns
+to the same wallet.
+
+Every swap waits for a person in the panel, whatever its size. An agent cannot
+approve one, even with approval rights. The quote lasts 15 minutes; if it
+expires, propose again only if the person still wants it.
+
 ## Refusal rules
 
 | rule | meaning | what to do |
@@ -40,6 +51,8 @@ Retrying the same tool call is safe: the same call never sends twice.
 | `recipient_cooling_off` | the address was approved recently and is waiting out its delay | wait until the time in the detail |
 | `per_transfer_cap` | above the per-transfer cap | do not split the payment to get around it; ask the user |
 | `daily_cap` | would exceed the rolling 24-hour cap | wait, or ask the user |
+| `swaps_disabled` | swaps are off for this wallet | tell the user; only a person can turn them on |
+| `quote_expired` | approved more than 15 minutes after the quote | propose again if still wanted |
 | `too_many_pending` | too many transfers already wait for approval | wait for people to decide them |
 
 Never try to work around a rule by splitting amounts, switching wallets or

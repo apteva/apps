@@ -10,9 +10,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 interface NativePanelProps { appName: string; installId: number; projectId: string; instanceId?: number }
 
 interface Wallet { id: number; name: string; chain: string; chain_name?: string; testnet?: boolean; address: string; frozen: boolean; frozen_reason?: string; pending?: number; created_at: string }
-interface Policy { version: number; per_tx_usd_micros: number; daily_usd_micros: number; approval_usd_micros: number; tokens: string[]; new_recipient_delay_hours: number; created_at: string }
+interface Policy { version: number; per_tx_usd_micros: number; daily_usd_micros: number; approval_usd_micros: number; tokens: string[]; new_recipient_delay_hours: number; swaps_enabled?: boolean; created_at: string }
 interface Recipient { id: number; address: string; label: string; reason?: string; status: string; proposed_by_agent?: number; usable_after?: string; created_at: string }
-interface Proposal { id: number; agent_id?: number; caller_app?: string; token: string; to_address: string; amount: string; usd_micros: number; memo?: string; state: string; refusal_rule?: string; refusal_detail?: string; tx_hash?: string; error?: string; created_at: string }
+interface Proposal { id: number; agent_id?: number; caller_app?: string; token: string; to_address: string; amount: string; usd_micros: number; memo?: string; state: string; refusal_rule?: string; refusal_detail?: string; tx_hash?: string; error?: string; created_at: string; kind?: string; out_token?: string; minimum_out?: string; expires_at?: string }
 interface ChainTx { id: number; direction: string; token: string; hash: string; from: string; to: string; amount?: string; status: string; created_at: string }
 interface LedgerEntry { id: number; kind: string; actor: string; proposal_id?: number; data: Record<string, unknown>; created_at: string }
 interface ChainMeta { slug: string; name: string; chain_id: number; testnet: boolean; explorer: string }
@@ -276,14 +276,16 @@ function WalletView({ detail, balances, balanceError, busy, tab, setTab, refresh
 function Approvals({ transfers, recipients, chain, busy, api, act, delay }: { transfers: Proposal[]; recipients: Recipient[]; chain: ChainMeta; busy: boolean; delay: number } & Pick<WalletViewProps, "api" | "act">) {
   return (
     <div className="flex flex-col gap-4">
-      <Section title="Transfers waiting for approval">
+      <Section title="Transfers and swaps waiting for approval">
         {transfers.length === 0 ? <Empty>Nothing waiting.</Empty> : transfers.map((p) => (
           <div key={p.id} className="border border-border rounded-lg p-3 flex flex-col gap-2">
-            <div className="text-sm text-text"><span className="font-semibold">{p.amount} {p.token}</span> <span className="text-text-muted">({usd(p.usd_micros)})</span> to <span className="font-mono">{p.to_address}</span></div>
+            {p.kind === "swap"
+              ? <div className="text-sm text-text">Swap <span className="font-semibold">{p.amount} {p.token}</span> <span className="text-text-muted">({usd(p.usd_micros)})</span> for at least <span className="font-semibold">{p.minimum_out} {p.out_token}</span>, back into this wallet. <span className="text-text-muted">Quote valid until {when(p.expires_at || "")}.</span></div>
+              : <div className="text-sm text-text"><span className="font-semibold">{p.amount} {p.token}</span> <span className="text-text-muted">({usd(p.usd_micros)})</span> to <span className="font-mono">{p.to_address}</span></div>}
             <div className="text-xs text-text-muted">Proposal #{p.id} by {p.agent_id ? `agent ${p.agent_id}` : p.caller_app || "unknown"} · {when(p.created_at)}</div>
             {p.memo ? <div className="text-sm text-text">Reason given: {p.memo}</div> : null}
             <div className="flex gap-2">
-              <Button tone="primary" disabled={busy} onClick={() => { if (window.confirm(`Send ${p.amount} ${p.token} to ${p.to_address} on ${chain.name}? This cannot be reversed.`)) act(() => api("POST", `/proposals/${p.id}/decide`, { decision: "approve" })); }}>Approve and send</Button>
+              <Button tone="primary" disabled={busy} onClick={() => { if (window.confirm(p.kind === "swap" ? `Swap ${p.amount} ${p.token} for at least ${p.minimum_out} ${p.out_token} on ${chain.name}? This cannot be reversed.` : `Send ${p.amount} ${p.token} to ${p.to_address} on ${chain.name}? This cannot be reversed.`)) act(() => api("POST", `/proposals/${p.id}/decide`, { decision: "approve" })); }}>{p.kind === "swap" ? "Approve swap" : "Approve and send"}</Button>
               <Button tone="danger" disabled={busy} onClick={() => act(() => api("POST", `/proposals/${p.id}/decide`, { decision: "reject" }))}>Reject</Button>
             </div>
           </div>
@@ -316,7 +318,7 @@ function Activity({ proposals, txs, chain }: { proposals: Proposal[]; txs: Chain
             {proposals.map((p) => (
               <div key={p.id} className="flex items-start justify-between gap-3 py-2 border-b border-border-subtle text-sm">
                 <div className="min-w-0">
-                  <div className="text-text">#{p.id} · {p.amount} {p.token} to <span className="font-mono">{short(p.to_address)}</span> <span className="text-text-muted">({usd(p.usd_micros)})</span></div>
+                  <div className="text-text">#{p.id} · {p.kind === "swap" ? <>Swap {p.amount} {p.token} for {p.out_token}</> : <>{p.amount} {p.token} to <span className="font-mono">{short(p.to_address)}</span></>} <span className="text-text-muted">({usd(p.usd_micros)})</span></div>
                   {p.refusal_detail ? <div className="text-xs text-text-muted">{p.refusal_rule ? p.refusal_rule + ": " : ""}{p.refusal_detail}</div> : null}
                   {p.error ? <div className="text-xs text-error">{p.error}</div> : null}
                   {p.tx_hash ? <a className="text-xs text-accent" href={`${chain.explorer}/tx/${p.tx_hash}`} target="_blank" rel="noreferrer">{short(p.tx_hash)}</a> : null}
@@ -387,6 +389,7 @@ function PolicyForm({ wallet, policy, busy, api, act }: { wallet: Wallet; policy
   const [approval, setApproval] = useState(String(policy.approval_usd_micros / 1_000_000));
   const [delay, setDelay] = useState(String(policy.new_recipient_delay_hours));
   const [tokens, setTokens] = useState<string[]>(policy.tokens);
+  const [swaps, setSwaps] = useState(!!policy.swaps_enabled);
   const toggle = (t: string) => setTokens((cur) => (cur.includes(t) ? cur.filter((x) => x !== t) : [...cur, t]));
   return (
     <Section title={`Policy (version ${policy.version})`}>
@@ -407,8 +410,12 @@ function PolicyForm({ wallet, policy, busy, api, act }: { wallet: Wallet; policy
           ))}
         </div>
       </div>
+      <label className="flex items-center gap-2 text-sm text-text">
+        <input type="checkbox" checked={swaps} onChange={() => setSwaps((v) => !v)} /> Allow swap proposals between ETH and USDC
+      </label>
+      <div className="text-xs text-text-muted">Every swap still waits here for a person, whatever its size, and counts against the caps. Both tokens must be allowed above.</div>
       <div><Button tone="primary" disabled={busy} onClick={() => act(() => api("POST", `/wallets/${wallet.id}/policy`, {
-        per_tx_usd: perTx, daily_usd: daily, approval_usd: approval, new_recipient_delay_hours: Number(delay), tokens,
+        per_tx_usd: perTx, daily_usd: daily, approval_usd: approval, new_recipient_delay_hours: Number(delay), tokens, swaps_enabled: swaps,
       }))}>Save policy</Button></div>
     </Section>
   );

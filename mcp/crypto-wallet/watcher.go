@@ -118,10 +118,10 @@ func (a *App) finishProposal(w *Wallet, p *Proposal, state, errMsg string, rc *t
 				return err
 			}
 		}
-		return appendLedger(tx, w.ID, "transfer."+state, "system", p.ID, map[string]any{"tx_hash": p.TxHash, "block": block, "fee_wei": fee, "error": errMsg}, now)
+		return appendLedger(tx, w.ID, p.Kind+"."+state, "system", p.ID, map[string]any{"tx_hash": p.TxHash, "block": block, "fee_wei": fee, "error": errMsg}, now)
 	})
 	if err == nil {
-		a.emit("crypto_wallet.transfer."+state, map[string]any{"wallet_id": w.ID, "proposal_id": p.ID, "tx_hash": p.TxHash, "token": p.Token, "amount": p.Amount, "to": p.ToAddress})
+		a.emit("crypto_wallet.transfer."+state, map[string]any{"kind": p.Kind, "wallet_id": w.ID, "proposal_id": p.ID, "tx_hash": p.TxHash, "token": p.Token, "amount": p.Amount, "to": p.ToAddress})
 	}
 }
 

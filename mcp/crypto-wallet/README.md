@@ -12,6 +12,7 @@ service provider (MiCA in the EU, money-transmitter rules in the US).
 |---|---|---|
 | list wallets, balances, receive address, history, pending approvals | `wallets.read` | yes |
 | propose a transfer | `transfers.propose` | (approve only) |
+| propose a swap | `swaps.propose`, always waits for a person | approve, enable |
 | propose a recipient | `recipients.propose`, waits for approval + delay | add directly |
 | approve or reject transfers and recipients | `approvals.decide` | yes |
 | create wallet, change policy, freeze, export key | no tool | yes |
@@ -40,6 +41,17 @@ version; the ledger table is append-only (triggers abort UPDATE and DELETE).
 USD values: USDC at $1, ETH from the Coinbase spot price (cached 1 minute;
 transfers of ETH are refused when the price is unavailable).
 
+## Swaps
+
+Agents granted `swaps.propose` can ask to exchange ETH and USDC inside a wallet
+through Uniswap v3. Swaps are off per wallet until a person enables them, and
+every swap waits for a person in the panel: `approvals.decide` is not enough.
+Calldata is built in `swaps.go` from a fixed router, fixed tokens and the wallet
+itself as recipient. The approved minimum output is enforced on-chain, USDC is
+approved for the exact amount, quotes expire after 15 minutes, and on Base a
+pool price more than 2% below the independent USD price is refused. The dollar
+caps include swaps. No other app uses this for trading.
+
 ## Keys
 
 Each private key is sealed with its own AES-256-GCM data key, which is sealed
@@ -60,7 +72,7 @@ incoming USDC. Incoming ETH shows in the balance but is not itemized.
 
 ```sh
 go test ./...                                   # unit + policy tests, fake chain
-RUN_CHAIN_TESTS=1 go test -run Chain ./...      # live Base / Base Sepolia checks, moves no funds
+RUN_CHAIN_TESTS=1 go test -run 'Chain|Router' ./...    # live Base / Base Sepolia checks, moves no funds
 cd ../.. && bun run scripts/build-panels.ts --app crypto-wallet
 ```
 
@@ -69,7 +81,7 @@ APTEVA_MIGRATIONS_DIR=migrations APTEVA_UI_DIR=ui CRYPTO_WALLET_MASTER_KEY=<base
 go run .`. Panel routes refuse requests while `APTEVA_APP_TOKEN` is empty unless
 `CRYPTO_WALLET_DEV_INSECURE=1`.
 
-## Not in v0.1
+## Not included
 
 Other key providers (Coinbase CDP, Turnkey, Safe multisig), other chains and
 tokens, recovery phrases, itemized incoming ETH.

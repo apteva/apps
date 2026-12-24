@@ -1,3 +1,7 @@
+
+## 0.14.0
+
+Find and test price and funding differences between crypto venues: scan after costs, backtest settled funding, replay recorded order books and run live paper books with failed legs, delays and transfers. Requires Trading 0.30.0. [Arbitrage guide](ARBITRAGE.md)
 ## 0.13.0
 
 Add the [Python strategy lab](PYTHON_LAB.md) for perpetual paper portfolios. Edit and save source versions, run historical or forward simulations, compare books, run Monte Carlo and select parameters on rolling training windows. Requires Trading 0.29.0. Python features require a supported local CPython runtime.

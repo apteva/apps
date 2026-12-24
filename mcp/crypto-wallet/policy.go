@@ -18,6 +18,7 @@ type Policy struct {
 	ApprovalUSDMicros      int64    `json:"approval_usd_micros"`
 	Tokens                 []string `json:"tokens"`
 	NewRecipientDelayHours int      `json:"new_recipient_delay_hours"`
+	SwapsEnabled           bool     `json:"swaps_enabled"`
 	UpdatedBy              int64    `json:"updated_by"`
 	CreatedAt              string   `json:"created_at"`
 }
@@ -135,6 +136,12 @@ func evaluate(in evalInput) verdict {
 	case in.Now.Before(in.Recipient.UsableAfter):
 		return refused("recipient_cooling_off", "new recipients can receive funds from "+in.Recipient.UsableAfter.UTC().Format(time.RFC3339))
 	}
+	return evaluateCaps(in, false)
+}
+
+// evaluateCaps applies the money rules shared by transfers and swaps.
+func evaluateCaps(in evalInput, alwaysApprove bool) verdict {
+	p := in.Policy
 	if in.USDMicros > p.PerTxUSDMicros {
 		return refused("per_transfer_cap", fmt.Sprintf("%s is above the per-transfer cap of %s", usd(in.USDMicros), usd(p.PerTxUSDMicros)))
 	}
@@ -145,9 +152,12 @@ func evaluate(in evalInput) verdict {
 		}
 		return refused("daily_cap", fmt.Sprintf("only %s of the %s daily cap is left for the next 24 hours", usd(left), usd(p.DailyUSDMicros)))
 	}
-	if !in.AlreadyApproved && in.USDMicros > p.ApprovalUSDMicros {
+	if !in.AlreadyApproved && (alwaysApprove || in.USDMicros > p.ApprovalUSDMicros) {
 		if in.Pending >= maxPendingPerWallet {
 			return refused("too_many_pending", fmt.Sprintf("%d transfers are already waiting for approval", in.Pending))
+		}
+		if alwaysApprove {
+			return verdict{Outcome: "needs_approval", Detail: "every swap needs a person's approval"}
 		}
 		return verdict{Outcome: "needs_approval", Detail: fmt.Sprintf("%s is above the %s approval threshold", usd(in.USDMicros), usd(p.ApprovalUSDMicros))}
 	}

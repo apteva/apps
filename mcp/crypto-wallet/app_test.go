@@ -33,6 +33,8 @@ type fakeChain struct {
 	receipts map[string]*txReceipt
 	head     uint64
 	logs     []transferLog
+	calls    [][]byte
+	call     func(to [20]byte, data []byte) ([]byte, error)
 }
 
 func (f *fakeChain) ChainID(context.Context) (*big.Int, error) { return big.NewInt(f.chainID), nil }
@@ -54,6 +56,15 @@ func (f *fakeChain) PendingNonce(context.Context, [20]byte) (uint64, error) {
 }
 func (f *fakeChain) SuggestFees(context.Context) (*big.Int, *big.Int, error) {
 	return big.NewInt(1_000_000), big.NewInt(3_000_000), nil
+}
+func (f *fakeChain) Call(_ context.Context, to [20]byte, data []byte) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, data)
+	if f.call == nil {
+		return nil, &rpcCallError{Method: "eth_call", Message: "execution reverted"}
+	}
+	return f.call(to, data)
 }
 func (f *fakeChain) EstimateGas(context.Context, [20]byte, [20]byte, *big.Int, []byte) (uint64, error) {
 	return 50_000, nil
