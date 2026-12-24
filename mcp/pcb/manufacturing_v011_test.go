@@ -267,7 +267,7 @@ func TestPadShapesAreExact(t *testing.T) {
 		t.Fatalf("tilted obround has %d arcs", arcs)
 	}
 	files := map[string][]byte{"gerbers/F_Cu.gbr": []byte(copper)}
-	if _, issues := parseGerberForVerification("gerbers/F_Cu.gbr", files["gerbers/F_Cu.gbr"], def.Board); len(issues) != 0 {
+	if _, _, issues := parseGerberForVerification("gerbers/F_Cu.gbr", files["gerbers/F_Cu.gbr"], def.Board); len(issues) != 0 {
 		t.Fatalf("pad copper does not parse cleanly: %+v", issues)
 	}
 	// DRC polygons follow the same true shapes.

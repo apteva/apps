@@ -847,3 +847,105 @@ func dht22PartID(t *testing.T) string {
 	t.Fatal("no DHT22 in the library")
 	return ""
 }
+
+// ---- item 7: the fabrication check compares geometry
+
+// everythingBoard has library parts at odd angles on both sides, pours, vias,
+// a slot, cutouts and rounded corners.
+func everythingBoard(t *testing.T) Definition {
+	t.Helper()
+	d := pourBoard("F.Cu", "In1.Cu", "B.Cu")
+	d.Board.WidthNM, d.Board.HeightNM, d.Board.CornerRadiusNM = 80*mmNMTest, 60*mmNMTest, 3*mmNMTest
+	for i := range d.Zones {
+		d.Zones[i].Polygon = rectangle(0, 0, 80, 60)
+	}
+	d.Board.Layers = append(d.Board.Layers, Layer{ID: "F.SilkS", Kind: "silkscreen", Order: 10}, Layer{ID: "B.SilkS", Kind: "silkscreen", Order: 11})
+	d.Vias = []Via{{ID: "v1", NetID: "gnd", XNM: 5 * mmNMTest, YNM: 30 * mmNMTest, DiameterNM: 700_000, DrillNM: 300_000, FromLayer: "F.Cu", ToLayer: "B.Cu"}}
+	d.Board.Cutouts = []BoardCutout{
+		{ID: "round", Kind: "circle", XNM: 70 * mmNMTest, YNM: 50 * mmNMTest, DiameterNM: 4 * mmNMTest},
+		{ID: "slot", Kind: "slot", XNM: 60 * mmNMTest, YNM: 50 * mmNMTest, WidthNM: 6 * mmNMTest, HeightNM: 2 * mmNMTest, RotationUdeg: 30_000_000},
+		{ID: "plated-slot", Kind: "slot", XNM: 50 * mmNMTest, YNM: 50 * mmNMTest, WidthNM: 6 * mmNMTest, HeightNM: 2 * mmNMTest, RotationUdeg: 75_000_000, Plated: true},
+		{ID: "poly", Kind: "polygon", Polygon: rectangle(40, 48, 43, 52)},
+	}
+	d.Mechanical = &MechanicalSpec{MountingHoles: []MechanicalHole{{ID: "mh", XNM: 75 * mmNMTest, YNM: 5 * mmNMTest, DiameterNM: 3_200_000}}}
+	for i, id := range []string{"usb-c-gct-usb4105", "encoder-alps-ec11e-switch", "jst-sh-4-qwiic"} {
+		part, ok := builtinLibraryPart(id)
+		if !ok {
+			t.Fatal(id)
+		}
+		side := []string{"front", "back"}[i%2]
+		c, err := instantiateLibraryPart(&d, part, LibraryPlacement{ComponentID: fmt.Sprintf("x%d", i), Designator: fmt.Sprintf("X%d", i), Position: Position{XNM: int64(15+22*i) * mmNMTest, YNM: 32 * mmNMTest, RotationUdeg: int64(i+1) * 37_123_456, Side: side}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Components = append(d.Components, c)
+	}
+	attachNativeContracts(&d)
+	return d
+}
+
+func TestV0120FabCheckComparesGeometry(t *testing.T) {
+	t.Parallel()
+	d := everythingBoard(t)
+	if report := verifyManufacturingFiles(&d, manufacturingFiles(&d)); report.Status != "passed" {
+		t.Fatalf("correct files fail: %+v", report.Checks)
+	}
+	for _, separation := range []string{"vscore", "tabs"} {
+		_, report, err := panelizeFiles(&d, PanelOptions{Rows: 2, Columns: 2, SpacingNM: 2 * mmNMTest, RailWidthNM: 7 * mmNMTest, Separation: separation})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.Verification.Status != "passed" {
+			t.Fatalf("panel (%s) fails: %+v", separation, report.Verification.Checks)
+		}
+	}
+	front := "gerbers/F_Cu.gbr"
+	cases := []struct{ name, file, from, to, code string }{
+		{"hole moved", pthDrillPath, "X5.000000Y30.000000", "X10.000000Y30.000000", "FAB_DRILL_GEOMETRY"},
+		{"tool size", pthDrillPath, "C0.300000", "C2.000000", "FAB_DRILL_GEOMETRY"},
+		{"trace start moved", front, "X10000000Y10000000D02*", "X11000000Y10000000D02*", "FAB_COPPER_GEOMETRY"},
+		{"via land moved", front, "X5000000Y30000000D03*", "X5100000Y30000000D03*", "FAB_COPPER_GEOMETRY"},
+		{"pad size", front, "C,1.800000", "C,1.700000", "FAB_COPPER_GEOMETRY"},
+		{"trace width", front, "C,0.300000", "C,0.250000", "FAB_COPPER_GEOMETRY"},
+		{"mask opening moved", "gerbers/F_Mask.gbr", "X75000000Y5000000D03*", "X75000000Y5200000D03*", "FAB_MASK_GEOMETRY"},
+		{"outline corner moved", "gerbers/Edge_Cuts.gbr", "X77000000Y0D01*", "X76000000Y0D01*", "FAB_OUTLINE_GEOMETRY"},
+		{"cutout moved", "gerbers/Edge_Cuts.gbr", "X40000000Y48000000", "X39000000Y48000000", "FAB_OUTLINE_GEOMETRY"},
+		{"clear polarity", front, "%LPD*%", "%LPC*%", "FAB_GERBER_UNKNOWN"},
+	}
+	for _, c := range cases {
+		files := manufacturingFiles(&d)
+		body := string(files[c.file])
+		if !strings.Contains(body, c.from) {
+			t.Errorf("%s: %q is not in the file", c.name, c.from)
+			continue
+		}
+		files[c.file] = []byte(strings.ReplaceAll(body, c.from, c.to))
+		found := false
+		for _, check := range verifyManufacturingFiles(&d, files).Checks {
+			found = found || check.Code == c.code
+		}
+		if !found {
+			t.Errorf("%s: not reported as %s", c.name, c.code)
+		}
+	}
+	// The files of 0.11 drew the raw pour polygon over everything.
+	raw := zoneFills(&d)
+	for i := range raw {
+		raw[i].Islands = []fillIsland{{Outer: rectangle(0.5, 0.5, 79.5, 59.5)}}
+	}
+	found := map[string]bool{}
+	for _, check := range verifyManufacturingFiles(&d, manufacturingFilesWith(&d, &fabExtras{Fills: raw})).Checks {
+		found[check.Code] = true
+	}
+	if !found["FAB_COPPER_GEOMETRY"] {
+		t.Error("uncleared pour passes the fabrication check")
+	}
+	// Even a wrong shared fill is caught, because the pour is measured again.
+	design, codes := newFabDesign(&d), map[string]bool{}
+	lands, _ := design.copper("F.Cu")
+	design.checkPour(func(code, message string, ids ...string) { codes[code+message] = true }, front, fabPolygon(rectangle(0.5, 0.5, 79.5, 59.5)), "gnd", lands)
+	text := fmt.Sprint(codes)
+	if !strings.Contains(text, "pad s1.1") || !strings.Contains(text, "pad X0.") || strings.Contains(text, "pad g1.1") {
+		t.Errorf("pour over foreign pads: %s", text)
+	}
+}

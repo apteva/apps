@@ -158,7 +158,7 @@ func panelizeFiles(def *Definition, options PanelOptions) (map[string][]byte, *P
 	if extras.EdgeContours != nil {
 		edges = extras.EdgeContours
 	}
-	report.Verification = verifyManufacturingFilesWith(panel, files, fabVerifyExpect{EdgeDraws: contourSegmentCount(edges)})
+	report.Verification = verifyManufacturingFilesWith(panel, files, fabVerifyExpect{Edges: edges, Fills: extras.Fills})
 	for name := range files {
 		report.Files = append(report.Files, name)
 	}

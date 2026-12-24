@@ -47,9 +47,9 @@ type LibraryFootprint struct {
 	// BodyCentre is the body's centre in footprint coordinates. Without it
 	// (parts imported before 0.12) the courtyard centre is used.
 	BodyCentre *Point `json:"body_centre,omitempty"`
-	HeightNM   int64   `json:"height_nm,omitempty"`
-	Model3DRef string  `json:"model_3d_ref,omitempty"`
-	Mount      string  `json:"mount,omitempty"` // smd | tht | mixed
+	HeightNM   int64  `json:"height_nm,omitempty"`
+	Model3DRef string `json:"model_3d_ref,omitempty"`
+	Mount      string `json:"mount,omitempty"` // smd | tht | mixed
 }
 
 // LibraryProvenance records where a part's geometry came from.

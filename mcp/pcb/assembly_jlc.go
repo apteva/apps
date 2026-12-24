@@ -132,7 +132,7 @@ func renderJLCPlacementCSV(def *Definition) []byte {
 	_ = w.Write([]string{"Designator", "Mid X", "Mid Y", "Layer", "Rotation"})
 	for _, row := range placementRows(def) {
 		offset, _ := assemblyRotationOffset(def, byDesignator[row.Designator], row.Package)
-		_ = w.Write([]string{row.Designator, mmField(row.XMM) + "mm", mmField(row.YMM) + "mm", row.Layer, rotationField(row.RotationDeg+offset)})
+		_ = w.Write([]string{row.Designator, mmField(row.XMM) + "mm", mmField(row.YMM) + "mm", row.Layer, rotationField(row.RotationDeg + offset)})
 	}
 	w.Flush()
 	return buf.Bytes()
