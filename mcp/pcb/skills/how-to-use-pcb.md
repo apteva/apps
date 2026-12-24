@@ -66,7 +66,7 @@ Prefer library parts over hand-typed pads. The library combines about 26 built-i
   - Sensors and modules: SHTC3, DHT22, ESP32-C3-MINI-1, ESP32-S3-WROOM-1, an SSD1306 I2C OLED (0x3C), an HC-SR501 PIR, an EC11 encoder and an SRD-05VDC relay.
   - Connectors and test points: GCT USB4105 USB-C (plated shell slots and NPTH pegs), a JST-SH Qwiic port, pogo target pads, a pogo header and a test-point pad.
 - `pcb_library_list` searches by `query` (name, MPN, LCSC, keyword) and `category`. `pcb_library_get` returns one part with its pads, courtyard, body, pins, pin functions, MPN/LCSC, datasheet and provenance.
-- `pcb_footprint_import_kicad` parses a KiCad 6–10 `.kicad_mod` (`content`) and stores it as `kicad:<footprint name>`; when another part already uses that footprint name, the MPN is added to the ID, so read `part_id` from the result. Importing the same part again updates it. It accepts overrides for `name`, `category`, `mpn`, `manufacturer`, `lcsc`, `datasheet_url` and `designator_prefix`. The importer handles:
+- `pcb_footprint_import_kicad` parses a KiCad 6–10 `.kicad_mod` (`content`) and stores it as `kicad:<footprint name>`; when another part already uses that footprint name, the MPN is added to the ID, so use `part.id` from the result. Importing the same part again updates it. It accepts overrides for `name`, `category`, `mpn`, `manufacturer`, `lcsc`, `datasheet_url` and `designator_prefix`. The importer handles:
   - pad types smd, thru_hole and np_thru_hole
   - pad shapes rect, roundrect (`corner_ratio`), circle and oval; custom pads become their bounding rectangle
   - round and oval drills (`drill_width_nm`/`drill_height_nm`)
