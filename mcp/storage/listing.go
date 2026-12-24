@@ -33,7 +33,7 @@ func (a *App) listFilesPage(c context.Context, app *sdk.AppCtx, args map[string]
 		allow = func(f *File) bool { return caller.Allows("files.read", fileResource(f.Folder)) }
 	}
 	opts := searchOpts{Folder: folder, Recursive: recursive, SortByName: list, Q: strArg(args, "q"), ContentType: strArg(args, "content_type"), SHA256: strArg(args, "sha256"), Tag: strArg(args, "tag"), Source: strArg(args, "source"), Limit: limit + 1, Offset: offset}
-	files, err := dbSearchFiltered(app.AppDB(), pid, opts, allow)
+	files, err := dbSearchFiltered(app.AppReadDB(), pid, opts, allow)
 	if err != nil {
 		return nil, err
 	}

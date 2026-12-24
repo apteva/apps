@@ -57,7 +57,7 @@ func (a *App) toolUploadInitCtx(ctx context.Context, app *sdk.AppCtx, args map[s
 			return nil, errors.New("invalid sha256")
 		}
 		if existing, err := dbFindExact(app.AppDB(), pid, sha, folder, name); err == nil && existing != nil {
-			if _, _, err := compatibleExisting(existing, uploadInput{ContentType: safeResponseContentType(strArg(args, "content_type")), Visibility: effectiveVisibility(app, strArg(args, "visibility")), Tags: cleanTags(strArrayArg(args, "tags"))}); err != nil {
+			if _, _, err := compatibleExisting(existing, resolveUploadDefaults(app, uploadInput{ContentType: safeResponseContentType(strArg(args, "content_type")), Visibility: strArg(args, "visibility"), Tags: cleanTags(strArrayArg(args, "tags"))})); err != nil {
 				return nil, err
 			}
 			return map[string]any{"file": existing, "was_existing": true}, nil
@@ -90,6 +90,7 @@ func (a *App) toolUploadInitCtx(ctx context.Context, app *sdk.AppCtx, args map[s
 		Folder:         folder,
 		Tags:           strArrayArg(args, "tags"),
 		Visibility:     effectiveVisibility(app, strArg(args, "visibility")),
+		AnyVisibility:  visibilityOrDefault(strArg(args, "visibility")) == "",
 		Source:         source,
 		DeclaredSize:   size,
 		DeclaredSHA256: sha,
@@ -283,7 +284,7 @@ func completeUploadSessionForTool(app *sdk.AppCtx, c context.Context, id, suppli
 		return nil, err
 	}
 	defer release()
-	in := uploadInput{Name: meta.Filename, Folder: meta.Folder, ContentType: meta.ContentType, Tags: meta.Tags, Visibility: meta.Visibility, Source: meta.Source, ExpectedSize: meta.DeclaredSize, ExpectedSHA: ifEmpty(suppliedSHA, meta.DeclaredSHA256), UploadID: id, UserID: meta.UserID}
+	in := uploadInput{Name: meta.Filename, Folder: meta.Folder, ContentType: meta.ContentType, Tags: meta.Tags, Visibility: meta.Visibility, AnyVisibility: meta.AnyVisibility, Source: meta.Source, ExpectedSize: meta.DeclaredSize, ExpectedSHA: ifEmpty(suppliedSHA, meta.DeclaredSHA256), UploadID: id, UserID: meta.UserID}
 	f, existed, err := saveStream(c, app, meta.ProjectID, in, pr)
 	if err != nil {
 		return nil, err

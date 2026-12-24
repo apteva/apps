@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { File, FileAudio, FileImage, FileVideo, Folder } from "lucide-react";
 import { formatSize, TransfersDialog, useTransfers } from "./Transfers";
 import { storageStyles } from "./storageStyles";
+import { ShareLinkDialog, type SharedLink } from "./ShareLinkDialog";
 import { BulkFileDialog, type BulkAction, type BulkFileResponse } from "./BulkFileActions";
 
 // Inlined SDK app-event subscription. Panels are runtime-bundled
@@ -142,7 +143,9 @@ const bulkBatchSize = 50;
 
 function formatDate(s?: string): string {
   if (!s) return "-";
-  const d = new Date(s);
+  // Storage sends UTC as "2026-12-24 13:27:43"; without a zone the browser
+  // would read it as local time.
+  const d = new Date(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(s) ? s.replace(" ", "T") + "Z" : s);
   if (Number.isNaN(d.getTime())) return s;
   return d.toLocaleString();
 }
@@ -177,6 +180,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
   const [bulkPending, setBulkPending] = useState(false);
   const [bulkProcessed, setBulkProcessed] = useState(0);
   const [bulkFeedback, setBulkFeedback] = useState<{ summary: string; failures: { name: string; error: string }[] }>();
+  const [sharedLink, setSharedLink] = useState<SharedLink>();
   const allCheckbox = useRef<HTMLInputElement>(null);
 
   const withParams = useCallback((extra: Record<string, string>) => {
@@ -432,8 +436,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
           alert("This file is public but storage didn't return an absolute URL — check Settings → Server → public_url.");
           return;
         }
-        await navigator.clipboard.writeText(url);
-        alert(`Public link copied:\n${url}\n\nAnyone with this URL can fetch the file.`);
+        setSharedLink({ name: f.name, url, note: "Anyone with this link can open the file." });
         return;
       }
       if (f.visibility === "private") {
@@ -447,8 +450,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
       const resp = await api<{ url: string; expires_at: number }>(
         "POST", `/files/${f.id}/url`, undefined, { ttl_seconds: 86400, delivery: "proxy" },
       );
-      await navigator.clipboard.writeText(resp.url);
-      alert(`Signed link copied (expires in 24h):\n${resp.url}`);
+      setSharedLink({ name: f.name, url: resp.url, note: "Anyone with this link can open the file for the next 24 hours." });
       load();
     } catch (e) {
       alert("Share failed: " + (e as Error).message);
@@ -729,6 +731,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
       />
     )}
     {showTransfers && <TransfersDialog queue={transfers} folder={folder} onClose={() => setShowTransfers(false)} />}
+    {sharedLink && <ShareLinkDialog link={sharedLink} onClose={() => setSharedLink(undefined)} />}
     {bulkAction && <BulkFileDialog action={bulkAction} count={checked.size} pending={bulkPending} processed={bulkProcessed}
       onCancel={() => setBulkAction(null)} onApply={(action) => void applyBulk(action)} />}
     </div>
@@ -942,7 +945,7 @@ function FileDetail({
             <span className="text-text-dim w-20 flex-shrink-0">Visibility</span>
             <VisibilityBadge value={file.visibility} />
           </div>
-          <MetaRow label="Created" value={new Date(file.created_at).toLocaleString()} />
+          <MetaRow label="Created" value={formatDate(file.created_at)} />
           <MetaRow label="SHA-256" value={file.sha256 || "—"} mono />
           <MetaRow label="ID" value={file.id} mono />
           {/* Public link surfacing — when visibility=public the

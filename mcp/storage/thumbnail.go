@@ -85,7 +85,7 @@ func (a *App) httpThumbnail(w http.ResponseWriter, r *http.Request, id int64) {
 	}
 
 	// The object key identifies the immutable original in Storage.
-	sum := sha256.Sum256([]byte("thumb-v1:" + pid + ":" + fileObjectKey(file) + ":" + file.SHA256 + ":" + kind))
+	sum := sha256.Sum256([]byte("thumb-v2:" + pid + ":" + fileObjectKey(file) + ":" + file.SHA256 + ":" + kind))
 	etag := `"` + hex.EncodeToString(sum[:]) + `"`
 	for match := range strings.SplitSeq(r.Header.Get("If-None-Match"), ",") {
 		if strings.TrimPrefix(strings.TrimSpace(match), "W/") == etag {
@@ -93,6 +93,12 @@ func (a *App) httpThumbnail(w http.ResponseWriter, r *http.Request, id int64) {
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
+	}
+
+	key := fileObjectKey(file)
+	if data := readCachedThumbnail(globalCtx, key, kind); data != nil {
+		writeThumbnail(w, r, etag, data)
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -113,6 +119,11 @@ func (a *App) httpThumbnail(w http.ResponseWriter, r *http.Request, id int64) {
 		}
 		return
 	}
+	writeCachedThumbnail(globalCtx, key, kind, data)
+	writeThumbnail(w, r, etag, data)
+}
+
+func writeThumbnail(w http.ResponseWriter, r *http.Request, etag string, data []byte) {
 	setThumbnailCache(w, etag)
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
