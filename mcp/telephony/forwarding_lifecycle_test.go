@@ -68,8 +68,9 @@ func forwardLegStatus(t *testing.T, db *callsDB, id string) (status, offer, tran
 func TestForwardUnsureDialNeverRingsTwice(t *testing.T) {
 	app, db, _, _, plan := forwardFixture(t, "sequential", forwardShowCaller)
 	platform := &unsureDialPlatform{timeout: true}
-	ctx := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil).WithProject("p1")
-	globalCtx = ctx
+	mounted := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil)
+	ctx := mounted.WithProject("p1")
+	globalCtx = mounted
 	parent := telnyxForwardCall(t, db, plan, "unsure")
 	offers, _ := db.activeRingOffers(parent.ID, parent.ProjectID)
 	if err := app.startRingLeg(ctx, parent, offers[0]); err == nil {
@@ -125,8 +126,9 @@ func TestForwardDeclinedCallIsNotRungAgain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			app, db, _, _, plan := forwardFixture(t, "sequential", forwardShowCaller)
 			platform := &unsureDialPlatform{}
-			ctx := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil).WithProject("p1")
-			globalCtx = ctx
+			mounted := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil)
+			ctx := mounted.WithProject("p1")
+			globalCtx = mounted
 			parent := telnyxForwardCall(t, db, plan, "call-"+tc.name)
 			offers, _ := db.activeRingOffers(parent.ID, parent.ProjectID)
 			if err := app.startRingLeg(ctx, parent, offers[0]); err != nil {
@@ -618,8 +620,9 @@ func TestHangUpOutsideLegToleratesAnEndedCall(t *testing.T) {
 	app, db, _, _, plan := forwardFixture(t, "sequential", "")
 	platform := &unsureDialPlatform{}
 	platform.failTool = "hangup_call"
-	ctx := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil).WithProject("p1")
-	globalCtx = ctx
+	mounted := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil)
+	ctx := mounted.WithProject("p1")
+	globalCtx = mounted
 	parent := telnyxForwardCall(t, db, plan, "ended")
 	offers, _ := db.activeRingOffers(parent.ID, parent.ProjectID)
 	if err := app.startRingLeg(ctx, parent, offers[0]); err != nil {
@@ -677,7 +680,7 @@ func TestTransferCleanupBehindConnectedCalls(t *testing.T) {
 		exec("INSERT INTO call_legs(id,call_id,project_id,destination_id,provider,direction,kind,status,started_at,transfer_id) VALUES(?,?,'project-a','mobile','telnyx','outbound','pstn',?,?,?)", id, parent, status, at, tr)
 	}
 
-	if err := a.runTransferLegTick(ctx); err != nil {
+	if err := a.runTransferLegTick(context.Background(), ctx); err != nil {
 		t.Fatal(err)
 	}
 	var status string

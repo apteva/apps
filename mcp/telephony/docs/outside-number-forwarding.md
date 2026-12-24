@@ -115,7 +115,8 @@ outside call is placed. A refused number is never dialed.
 | Rule | Default | Meaning |
 |---|---|---|
 | `allowed_country_codes` | empty | Country calling codes that may be dialed, for example `["33","32"]`. Empty allows the countries of the project's own numbers. `["*"]` allows any country. |
-| `block_premium` | `true` | Refuses known premium-rate and satellite ranges. |
+| `block_premium` | `true` | Refuses known premium-rate and satellite ranges, for forwards and for ordinary outbound calls. |
+| `dial_country_codes` | empty | Ordinary outbound calls only: the calling codes people and AI agents may dial. Empty allows any country. |
 
 Two checks are always on: the number must be in international format, and a
 call is never forwarded to one of the project's own numbers, which would loop.
@@ -124,11 +125,18 @@ SIP addresses carry no country, so only these two apply to them.
 Projects that already had an outside telephone number before 0.36.0 start with
 `["*"]`, so existing forwards keep working.
 
-- Panel: **Routing → Advanced flows → Outside numbers → Forwarding rules**.
+- Panel: **Routing → Advanced flows → Outside numbers → Forwarding and dialling rules**.
 - Tools: `telephony_forwarding_rules_get`, `telephony_forwarding_rules_set`,
-  `telephony_forwarding_usage`.
+  `telephony_forwarding_usage`. An agent can make the rules stricter. Allowing
+  more countries or premium numbers takes a person, in the panel or with an API
+  key. The AI on a phone call cannot change them at all.
 - HTTP: `GET /routing/forwarding`, `POST /routing/forwarding/save`. Both
   return the rules and `effective_country_codes`, what they allow right now.
+  Saving without `dial_country_codes` keeps the current list.
+
+A refused outbound call never reaches the carrier: `POST /softphone/place`
+answers 403 with a sentence to show the user, and `telephony_place_call`
+returns the same sentence.
 
 ## The number shown
 
@@ -266,6 +274,9 @@ remains uncertain, check the named application in Telnyx before retrying.
   number answered. It was `connected` before 0.36.0.
 - **Live calls** show such a call with `answered_by: "outside_number"` and the
   number's name.
+- **The calls overview** (`GET /audio-health?view=overview`) counts it as
+  `answered_outside_number`, in `totals` and in each of `buckets`. It is part
+  of `answer_rate`, and no longer of `answered_ai`.
 - **Usage per outside number**: `telephony_forwarding_usage` /
   `GET /routing/forwarding/usage?from=&to=` (RFC 3339, default the last 24
   hours, at most 93 days) list every outside number with `rings` (outside

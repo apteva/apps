@@ -50,6 +50,9 @@ type sipGateway struct {
 	stopping               bool
 	stopDeadline           time.Time
 	listenerDone           chan struct{}
+	listenerDown           atomic.Bool // the listener failed and is being reopened
+	connections            *sipConnections
+	listenTCP              func(network, address string) (net.Listener, error)
 	routeAuthWarned        sync.Map
 }
 
@@ -228,44 +231,11 @@ func newSIPGateway(app *App, appCtx *sdk.AppCtx, cfg sipGatewayConfig) (*sipGate
 		reserved:         make(map[string]bool), ackTimeout: 32 * time.Second,
 	}
 	client.TxRequester = sipDialogRequester{gateway: gateway}
+	gateway.connections = newSIPConnections(gateway)
+	gateway.listenTCP = net.Listen
+	ua.TransportLayer().OnMessage(gateway.connections.received)
 	gateway.registerHandlers()
 	return gateway, nil
-}
-
-func (g *sipGateway) Start() error {
-	g.mu.Lock()
-	g.listenerDone = make(chan struct{})
-	listenerDone := g.listenerDone
-	g.mu.Unlock()
-	ready := make(chan struct{})
-	listenCtx := context.WithValue(g.ctx, sipgo.ListenReadyCtxKey, sipgo.ListenReadyCtxValue(ready))
-	errCh := make(chan error, 1)
-	go func() {
-		defer close(listenerDone)
-		var err error
-		if g.cfg.Transport == "tls" {
-			tlsConfig, tlsErr := g.cfg.tlsConfig()
-			if tlsErr != nil {
-				err = tlsErr
-			} else {
-				err = g.server.ListenAndServeTLS(listenCtx, "tls", g.cfg.ListenAddress, tlsConfig)
-			}
-		} else {
-			err = g.server.ListenAndServe(listenCtx, g.cfg.Transport, g.cfg.ListenAddress)
-		}
-		if err != nil && g.ctx.Err() == nil {
-			g.appCtx.Logger().Error("direct SIP listener stopped", "err", err)
-		}
-		errCh <- err
-	}()
-	select {
-	case <-ready:
-		return nil
-	case err := <-errCh:
-		return err
-	case <-time.After(3 * time.Second):
-		return errors.New("direct SIP listener did not become ready")
-	}
 }
 
 func (g *sipGateway) Stop() { g.stopWithReason("application_shutdown") }
@@ -344,7 +314,7 @@ func (g *sipGateway) stopWithReason(reason string) {
 		_ = g.ua.Close()
 	}
 	g.work.Wait()
-	// ListenAndServe owns the socket and releases it asynchronously on cancel.
+	// The listener releases its socket asynchronously on cancel.
 	// Do not report shutdown complete before its accept loop has exited.
 	g.mu.RLock()
 	listenerDone, deadline := g.listenerDone, g.stopDeadline
@@ -560,7 +530,9 @@ func (g *sipGateway) handleInvite(request *sip.Request, transaction sip.ServerTr
 		projectCtx.Logger().Warn("deliver direct SIP incoming call event", "call", call.ID, "err", err)
 	}
 	if plan, err := g.app.resolveInboundRoutingPlanFor(call.ID, &routeForCall, caller, nil); err == nil && plan != nil {
-		if err = g.app.executeSIPRoutingPlan(projectCtx, call, plan); err != nil {
+		// The call may already have moved on (nobody could be offered it) and be
+		// playing its next step; that is not a failure.
+		if err = g.app.executeSIPRoutingPlan(projectCtx, call, plan); err != nil && !errors.Is(err, errAnswerPreparationInProgress) {
 			session.finish("local_error", err)
 		}
 	} else {

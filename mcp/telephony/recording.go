@@ -125,12 +125,16 @@ func (a *App) toolRecordingSettingsGet(_ context.Context, ctx *sdk.AppCtx, _ map
 	return a.recordingSettingsPublic(ctx, settings), nil
 }
 
-func (a *App) toolRecordingSettingsSet(_ context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolRecordingSettingsSet(callerCtx context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	settings, err := a.db().recordingSettings(currentProject(ctx))
 	if err != nil {
 		return mcpError(err.Error()), nil
 	}
+	previous := settings.DefaultMode
 	applyRecordingSettingsArgs(&settings, args)
+	if callerAgentID(callerCtx) != 0 && previous == recordingModeAlways && settings.DefaultMode == recordingModeOff {
+		return mcpError("an agent cannot turn the project's recording off; a person can change it in the Telephony panel"), nil
+	}
 	if err := validateRecordingSettings(settings); err != nil {
 		return mcpError(err.Error()), nil
 	}
@@ -222,6 +226,7 @@ type recordingRow struct {
 	ImportStartedAt     string
 	NextAttemptAt       string
 	LastError           string
+	IncompleteReason    string // the audio does not cover the whole call
 	ImportBlockedReason string
 	ImportLimitBytes    int64
 	ProviderDeletedAt   string
@@ -236,7 +241,7 @@ const recordingSelectColumns = `id, call_id, project_id, provider, carrier_conne
     provider_recording_id, provider_status, channels, track, format, duration_ms,
     size_bytes, storage_file_id, storage_status, import_attempts, import_started_at,
     next_attempt_at, last_error, provider_deleted_at, retention_expires_at,
-    created_at, completed_at, stored_at, deleted_at, import_blocked_reason, import_limit_bytes, storage_format, source_size_bytes, level_version, balanced_file_id`
+    created_at, completed_at, stored_at, deleted_at, import_blocked_reason, import_limit_bytes, storage_format, source_size_bytes, level_version, balanced_file_id, incomplete_reason`
 
 func scanRecording(row rowScanner) (*recordingRow, error) {
 	var recording recordingRow
@@ -246,7 +251,7 @@ func scanRecording(row rowScanner) (*recordingRow, error) {
 		&recording.SizeBytes, &recording.StorageFileID, &recording.StorageStatus,
 		&recording.ImportAttempts, &recording.ImportStartedAt, &recording.NextAttemptAt,
 		&recording.LastError, &recording.ProviderDeletedAt, &recording.RetentionExpiresAt,
-		&recording.CreatedAt, &recording.CompletedAt, &recording.StoredAt, &recording.DeletedAt, &recording.ImportBlockedReason, &recording.ImportLimitBytes, &recording.StorageFormat, &recording.SourceSizeBytes, &recording.LevelVersion, &recording.BalancedFileID)
+		&recording.CreatedAt, &recording.CompletedAt, &recording.StoredAt, &recording.DeletedAt, &recording.ImportBlockedReason, &recording.ImportLimitBytes, &recording.StorageFormat, &recording.SourceSizeBytes, &recording.LevelVersion, &recording.BalancedFileID, &recording.IncompleteReason)
 	return &recording, err
 }
 
@@ -750,7 +755,7 @@ func recordingPublic(recording recordingRow) map[string]any {
 		"channels": recording.Channels, "track": recording.Track, "format": recordingPlaybackFormat(&recording), "source_format": recording.Format, "storage_format": recording.StorageFormat,
 		"duration_ms": recording.DurationMS, "size_bytes": recording.SizeBytes, "source_size_bytes": recording.SourceSizeBytes,
 		"levels_balanced": recording.LevelVersion > 0, "storage_file_id": recording.StorageFileID, "storage_status": recording.StorageStatus,
-		"import_attempts": recording.ImportAttempts, "last_error": recording.LastError, "retry_blocked": recording.ImportBlockedReason != "", "import_blocked_reason": recording.ImportBlockedReason, "storage_state_label": recordingStorageLabel(recording), "recorded_locally": recording.Provider == localRecordingProvider && recording.ProviderStatus == "completed" && recording.ProviderDeletedAt == "",
+		"import_attempts": recording.ImportAttempts, "last_error": recording.LastError, "incomplete_reason": recording.IncompleteReason, "retry_blocked": recording.ImportBlockedReason != "", "import_blocked_reason": recording.ImportBlockedReason, "storage_state_label": recordingStorageLabel(recording), "recorded_locally": recording.Provider == localRecordingProvider && recording.ProviderStatus == "completed" && recording.ProviderDeletedAt == "",
 		"provider_deleted": recording.ProviderDeletedAt != "", "retention_expires_at": recording.RetentionExpiresAt,
 		"created_at": recording.CreatedAt, "completed_at": recording.CompletedAt, "stored_at": recording.StoredAt,
 	}
@@ -885,6 +890,10 @@ func (a *App) handleRecordingSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if boundServiceHTTP(r) {
+		http.Error(w, "operator setup credentials required", http.StatusForbidden)
 		return
 	}
 	var args map[string]any

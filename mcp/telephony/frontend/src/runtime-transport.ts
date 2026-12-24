@@ -9,7 +9,15 @@ interface RuntimeInfo {
   browser_signaling_base?: string;
   generation?: number;
 }
-export interface BrowserCredential { token: string; expires_at: number; endpoint: string }
+export interface BrowserCredential {
+  token: string;
+  /** Unix seconds on the issuer's clock. */
+  expires_at: number;
+  endpoint: string;
+  /** Seconds of validity left when it was issued. Preferred over expires_at,
+   * which this computer's clock may be too wrong to interpret. */
+  expires_in?: number;
+}
 
 export interface DirectTelephonyConnection {
  /** HTTPS base including /runtime-browser. */
@@ -42,12 +50,30 @@ function retryPause(signal: AbortSignal, ms: number): Promise<void> {
   });
 }
 
+// Browser credentials live five minutes. A grant just issued is valid now, so an
+// expiry that looks past or far away means this computer's clock is wrong.
+const CREDENTIAL_MS = 300000, UNKNOWN_CLOCK_MS = 60000;
+interface HeldCredential { value: BrowserCredential; lifetime: number; receivedAt: number; receivedWall: number }
+function credentialLifetime(grant: BrowserCredential): number {
+  if (Number.isFinite(grant.expires_in) && grant.expires_in! > 0) return Math.min(grant.expires_in! * 1000, 3600000);
+  const left = grant.expires_at * 1000 - Date.now();
+  return left > 360000 ? UNKNOWN_CLOCK_MS : Math.max(UNKNOWN_CLOCK_MS, Math.min(left, CREDENTIAL_MS));
+}
+/** Age since receipt, never the wall time itself. The wall difference also
+ * counts time asleep, when a browser's monotonic clock may stand still. */
+function credentialUsable(held: HeldCredential): boolean {
+  const age = Math.max(performance.now() - held.receivedAt, Date.now() - held.receivedWall);
+  return held.lifetime - age > Math.min(30000, held.lifetime / 2);
+}
+// Renewing a lease changes nothing else, so it alone may be sent twice.
+const RENEWAL_PATH = /\/softphone\/(?:listen-|coach-)?renew\//;
+
 /** The proxy is the discovery/credential issuer boundary. Only scoped browser
  * credentials reach the backend; host auth headers are never copied there. */
 export class RuntimeTelephonyTransport {
   private info?: RuntimeInfo;
   private discovery?: Promise<void>;
-  private credential?: BrowserCredential;
+  private credential?: HeldCredential;
   private issuing?: Promise<BrowserCredential>;
   private proxyOnly = false;
 
@@ -85,20 +111,22 @@ export class RuntimeTelephonyTransport {
   }
 
   private async grant(): Promise<BrowserCredential> {
-    if (this.credential && this.credential.expires_at * 1000 > Date.now() + 30000) return this.credential;
+    if (this.credential && credentialUsable(this.credential)) return this.credential.value;
     if (this.issuing) return this.issuing;
     const origin = typeof location === 'undefined' ? new URL(this.proxy.mcpURL()).origin : location.origin;
     this.issuing = (async () => {
       const grant = this.direct ? await this.direct.credentialProvider() : await this.proxy.post<BrowserCredential>('/runtime-browser-bootstrap', { origin });
       if (!grant || typeof grant.token !== 'string' || !grant.token || grant.token.length > 4096 ||
-          !Number.isSafeInteger(grant.expires_at) || grant.expires_at * 1000 <= Date.now() ||
-          grant.expires_at * 1000 > Date.now() + 360000 || grant.endpoint !== this.directBase) {
+          !Number.isSafeInteger(grant.expires_at) || grant.expires_at <= 0 || grant.endpoint !== this.directBase) {
         throw new Error('Invalid managed browser credential');
       }
-      return this.credential = grant;
+      this.credential = { value: grant, lifetime: credentialLifetime(grant), receivedAt: performance.now(), receivedWall: Date.now() };
+      return grant;
     })();
     try { return await this.issuing; } finally { this.issuing = undefined; }
   }
+
+  private refuse(grant: BrowserCredential) { if (this.credential?.value === grant) this.credential = undefined; }
 
   async request<R>(method: string, path: string, body?: unknown, init?: RequestInit): Promise<R> {
     init=correlatedInit(init);
@@ -113,11 +141,11 @@ export class RuntimeTelephonyTransport {
     return this.requestDirect<R>(method, path, body, init).catch(error=>{throw correlatedFailure(error,init)});
   }
 
-  private async requestDirect<R>(method: string, path: string, body?: unknown, init?: RequestInit): Promise<R> {
+  private async requestDirect<R>(method: string, path: string, body?: unknown, init?: RequestInit, again = false): Promise<R> {
     init=correlatedInit(init);
     requestPath(path);
     init?.signal?.throwIfAborted();
-    const grant = await this.grant(), url = new URL(this.directBase + path);
+    const held = this.credential?.value, grant = await this.grant(), url = new URL(this.directBase + path);
     init?.signal?.throwIfAborted();
     if (this.proxy.projectId) url.searchParams.set('project_id', this.proxy.projectId);
     const headers = new Headers(init?.headers);
@@ -126,9 +154,12 @@ export class RuntimeTelephonyTransport {
     const response = await this.fetchImpl(url, { ...init, method, headers,
       body: body === undefined ? undefined : JSON.stringify(body), credentials: 'omit', redirect: 'error' });
     if (!response.ok) {
-      if (response.status === 403) this.credential = undefined;
-      const body = (await response.text()).slice(0, 65536);
-      throw correlatedFailure(Object.assign(new Error(`Telephony HTTP ${response.status}`), { status: response.status, body }),init,response.headers.get("X-Request-ID")??undefined);
+      if (response.status === 403) this.refuse(grant);
+      // A credential kept from earlier may have been refused, not this media
+      // session. Ask again with a new one; a second refusal is a real one.
+      if (response.status === 403 && !again && grant === held && RENEWAL_PATH.test(path)) return this.requestDirect<R>(method, path, body, init, true);
+      const refusal = (await response.text()).slice(0, 65536);
+      throw correlatedFailure(Object.assign(new Error(`Telephony HTTP ${response.status}`), { status: response.status, body: refusal }),init,response.headers.get("X-Request-ID")??undefined);
     }
     try{return await response.json() as R;}catch(error){throw correlatedFailure(Object.assign(new Error("Invalid Telephony JSON response"),{category:"invalid_response",status:response.status}),init,response.headers.get("X-Request-ID")??undefined);}
   }
@@ -181,7 +212,7 @@ export class RuntimeTelephonyTransport {
             const response = await this.fetchImpl(url, { headers: { Authorization: 'Bearer ' + grant.token, Accept: 'text/event-stream' },
               credentials: 'omit', redirect: 'error', signal: controller.signal });
             if (!response.ok || !response.body) {
-              if (response.status === 403) this.credential = undefined;
+              if (response.status === 403) this.refuse(grant);
               throw Object.assign(new Error(`Telephony stream HTTP ${response.status}`), { status: response.status });
             }
             backoff = 500;

@@ -136,7 +136,7 @@ func (a *App) handleRuntimeBrowserBootstrap(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, map[string]any{"token": result.Token, "expires_at": result.Expires, "endpoint": runtimeHTTPURL(a.runtimeEndpoint("browser", runtimeBrowserPrefix))})
+	writeJSON(w, map[string]any{"token": result.Token, "expires_at": result.Expires, "expires_in": max(0, result.Expires-time.Now().Unix()), "endpoint": runtimeHTTPURL(a.runtimeEndpoint("browser", runtimeBrowserPrefix))})
 }
 func (a *App) authorizeRuntimeBrowser(ctx context.Context, token, origin, operation string) (runtimeBrowserGrant, error) {
 	var out runtimeBrowserGrant

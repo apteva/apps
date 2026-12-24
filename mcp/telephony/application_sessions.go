@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	sdk "github.com/apteva/app-sdk"
 )
 
 // Administrator-approved online identity providers. The endpoint must validate
@@ -182,6 +184,19 @@ func (a *App) authenticateApplicationSession(r *http.Request) (*http.Request, in
 	if e != nil {
 		return nil, 503, errors.New("identity provider unavailable")
 	}
+	client, e := sdk.ClientIPFromRequest(r)
+	if e != nil {
+		client = "" // unverified: shares the places of unknown addresses
+	}
+	session := sessionLookupKey(provider, bearer, r.Header.Get("Origin"))
+	done, rejected, e := a.sessionLookups.begin(ctx, session, client)
+	if e != nil {
+		return nil, 503, e
+	}
+	if rejected {
+		return nil, 401, errors.New("user session invalid or revoked")
+	}
+	defer done()
 	req.Header.Set("Authorization", bearer)
 	req.Header.Set("Accept", "application/json")
 	// Forward the original origin so Auth's configured client-origin checks still
@@ -194,6 +209,13 @@ func (a *App) authenticateApplicationSession(r *http.Request) (*http.Request, in
 		return nil, 503, errors.New("identity provider unavailable")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 401 || resp.StatusCode == 403 {
+		a.sessionLookups.refused(session)
+	}
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
+		// The provider did not answer the question; the session may be fine.
+		return nil, 503, errors.New("identity provider unavailable")
+	}
 	if resp.StatusCode != 200 {
 		return nil, 401, errors.New("user session invalid or revoked")
 	}
@@ -218,6 +240,7 @@ func (a *App) authenticateApplicationSession(r *http.Request) (*http.Request, in
 	if !identity.valid() {
 		return nil, 401, errors.New("verified user identity required")
 	}
+	a.sessionLookups.accepted(session)
 	// Authentication may take seconds. A policy write during that interval
 	// must not revoke this request unless it changes this provider/action or
 	// the caller's own access. Derive both decisions from one fresh snapshot.
@@ -237,6 +260,7 @@ func (a *App) authenticateApplicationSession(r *http.Request) (*http.Request, in
 	for _, v := range provider.Actions {
 		p.ListenScope = p.ListenScope || v == "call.listen"
 		p.CoachScope = p.CoachScope || v == "call.coach"
+		p.RecordingScope = p.RecordingScope || v == "call.recording.control"
 	}
 	if (action == "call.takeover" || action == "call.listen" || action == "call.coach") && !p.maySupervise(action) {
 		return nil, 403, errors.New("supervisor permission required")

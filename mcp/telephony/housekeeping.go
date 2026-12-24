@@ -12,9 +12,17 @@ import (
 
 const housekeepingBatch = 100
 
+// retainedCallDeferral is how long a call kept for its recording is left alone.
+const retainedCallDeferral = 30 * 24 * time.Hour
+
+// Reports copied to telephony_audio_metrics each minute, in small statements so
+// that other writes get their turn in between.
+const audioMetricsBatch, audioMetricsBatches = 250, 4
+
 // Historical work is independent of live call deadlines. Each statement and
 // call batch is bounded; a retained recording defers its call's next check so
-// protected history cannot starve the rest of the queue.
+// protected history cannot starve the rest of the queue. Removing the last
+// recording makes the call due again (migration 085).
 func (a *App) runHousekeeping(workerCtx context.Context, ctx *sdk.AppCtx) error {
 	return a.runHousekeepingAt(workerCtx, ctx, time.Now().UTC())
 }
@@ -59,8 +67,10 @@ func (a *App) runHousekeepingAt(workerCtx context.Context, ctx *sdk.AppCtx, now 
 		if _, err = tx.ExecContext(workerCtx, `SAVEPOINT housekeeping_call`); err != nil {
 			return err
 		}
+		deferral := retainedCallDeferral
 		deleted, e := deleteRetainedCall(workerCtx, tx, id, project, now)
 		if e != nil {
+			deferral = 24 * time.Hour
 			if err = workerCtx.Err(); err != nil {
 				return err
 			}
@@ -73,7 +83,7 @@ func (a *App) runHousekeepingAt(workerCtx context.Context, ctx *sdk.AppCtx, now 
 			return err
 		}
 		if !deleted {
-			if _, err = tx.ExecContext(workerCtx, `UPDATE calls SET housekeeping_after=? WHERE id=?`, now.Add(24*time.Hour).Unix(), id); err != nil {
+			if _, err = tx.ExecContext(workerCtx, `UPDATE calls SET housekeeping_after=? WHERE id=?`, now.Add(deferral).Unix(), id); err != nil {
 				return err
 			}
 		}
@@ -97,7 +107,55 @@ func (a *App) runHousekeepingAt(workerCtx context.Context, ctx *sdk.AppCtx, now 
 			return fmt.Errorf("historical cleanup: %w", err)
 		}
 	}
+	for range audioMetricsBatches {
+		more, err := backfillAudioMetrics(workerCtx, db, project)
+		if err != nil {
+			return fmt.Errorf("fill audio metrics: %w", err)
+		}
+		if !more {
+			break
+		}
+	}
 	return nil
+}
+
+// backfillAudioMetrics copies the statistics values of one batch of reports
+// saved before migration 086, newest first. Later reports have theirs already.
+func backfillAudioMetrics(ctx context.Context, db *sql.DB, project string) (bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var at, nextAt int64
+	var call, nextCall string
+	err = tx.QueryRowContext(ctx, `SELECT observed_ms,call_id FROM telephony_audio_metrics_backfill WHERE project_id=?`, project).Scan(&at, &call)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	const below = ` FROM telephony_audio_reports a INDEXED BY telephony_audio_reports_window WHERE a.project_id=? AND (a.observed_ms,a.call_id)<(?,?) ORDER BY a.observed_ms DESC,a.call_id DESC LIMIT `
+	err = tx.QueryRowContext(ctx, `SELECT a.observed_ms,a.call_id`+below+`1 OFFSET ?`, project, at, call, audioMetricsBatch-1).Scan(&nextAt, &nextCall)
+	more := err == nil
+	if err != nil && err != sql.ErrNoRows {
+		return false, err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO telephony_audio_metrics(call_id,telemetry,metrics_json,coverage)
+ SELECT a.call_id,COALESCE(json_extract(a.summary_json,'$.telemetry'),0),`+statisticsMetrics+`,`+statisticsCoverage+` FROM telephony_audio_reports a
+ WHERE a.call_id IN (SELECT a.call_id`+below+`?) AND json_valid(a.summary_json)`, project, at, call, audioMetricsBatch); err != nil {
+		return false, err
+	}
+	if more {
+		_, err = tx.ExecContext(ctx, `UPDATE telephony_audio_metrics_backfill SET observed_ms=?,call_id=? WHERE project_id=?`, nextAt, nextCall, project)
+	} else {
+		_, err = tx.ExecContext(ctx, `DELETE FROM telephony_audio_metrics_backfill WHERE project_id=?`, project)
+	}
+	if err != nil {
+		return false, err
+	}
+	return more, tx.Commit()
 }
 
 // deleteRetainedCall deletes a call past retention unless it still holds a

@@ -123,3 +123,12 @@ This is a reason to keep the new estimator optional, not claim universal repair.
 Validation completed: full Go suite (448.366 s), targeted race tests including
 the supplemental burst/cooldown/allocation cases (31.844 s), and all 437 frontend
 tests. Delay estimation allocates no heap memory per observation.
+
+## Standing delay and grouped packets (0.42.0)
+
+Audio that stays 180 ms or more behind its media time starts the same recovery
+(reason `standing_delay`). A browser whose audio device has a large buffer, about
+40 ms or more, sends two to five packets at a time for the whole call. Packets
+less than 5 ms apart count as one arrival, on the clock of the last of them, and
+at least four arrivals are needed. The release queue only jumps over a backlog of
+six frames or more, so a late group is played, not reduced to its newest frame.

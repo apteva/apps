@@ -32,7 +32,13 @@ type rtcAudioRelease struct {
 // carrier pacer re-clocks every frame, so only a shorter stream lowers that
 // delay: once frames have kept waiting this long, drop one, in a pause first,
 // in speech only after longer and with the usual crossfade.
+//
+// A frame count below rtcReleaseBacklogFrames is not a backlog to jump over: a
+// browser whose audio device has a large buffer delivers up to five frames
+// together for the whole call. Jumping to the newest one discarded most of
+// every group as soon as such a stream was late.
 const (
+	rtcReleaseBacklogFrames         = 6
 	rtcReleaseBacklogPauseReleases  = 10 // 200 ms
 	rtcReleaseBacklogSpeechReleases = 25 // 500 ms
 )
@@ -70,7 +76,7 @@ func (q *rtcAudioRelease) pop(now time.Time, stats *rtcMediaStats, direction str
 	// 250ms source budget forever. Leave room for the loopback and carrier pacer
 	// by catching up to the fresh end of a backlog. Never change source times;
 	// a single genuinely delayed frame still uses the normal expiry rule.
-	recoverBacklog := q.count > 1 && now.Sub(q.frames[q.head].source) >= 180*time.Millisecond
+	recoverBacklog := q.count >= rtcReleaseBacklogFrames && now.Sub(q.frames[q.head].source) >= 180*time.Millisecond
 	for recoverBacklog && q.count > 1 && now.Sub(q.frames[q.head].source) > 80*time.Millisecond {
 		old := q.frames[q.head]
 		q.frames[q.head] = rtcReleaseFrame{}

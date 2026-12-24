@@ -204,24 +204,25 @@ func (a *App) startRoutingDispatcher(ctx *sdk.AppCtx) {
 		if workCtx.Err() != nil {
 			return time.Time{}
 		}
+		passCtx := detachedCallWork(workCtx)
 		var before int64
 		_ = scoped.AppDB().QueryRow(`SELECT revision FROM telephony_read_versions WHERE project_id=?`, project).Scan(&before)
-		if err := a.runDecisionDelivery(workCtx, scoped); err != nil {
+		if err := a.runDecisionDelivery(passCtx, scoped); err != nil {
 			ctx.Logger().Warn("routing decision delivery", "project", project, "err", err)
 		}
-		if err := a.runRingGroupTick(workCtx, scoped); err != nil {
+		if err := a.runRingGroupTick(passCtx, scoped); err != nil {
 			ctx.Logger().Warn("ring dispatch", "project", project, "err", err)
 		}
-		if err := a.runRoutingEffects(workCtx, scoped); err != nil {
+		if err := a.runRoutingEffects(passCtx, scoped); err != nil {
 			ctx.Logger().Warn("routing effects", "project", project, "err", err)
 		}
 		if err := a.flushDecisionMarks(project); err != nil {
 			ctx.Logger().Warn("routing outcomes", "project", project, "err", err)
 		}
-		if err := a.runRingLegTick(workCtx, scoped); err != nil {
+		if err := a.runRingLegTick(passCtx, scoped); err != nil {
 			ctx.Logger().Warn("ring leg dispatch", "project", project, "err", err)
 		}
-		if err := a.runAutoAnswerTick(workCtx, scoped); err != nil {
+		if err := a.runAutoAnswerTick(passCtx, scoped); err != nil {
 			ctx.Logger().Warn("answer dispatch", "project", project, "err", err)
 		}
 		var after int64
@@ -231,7 +232,7 @@ func (a *App) startRoutingDispatcher(ctx *sdk.AppCtx) {
 		a.wakeRoutingEvents(project)
 		var raw string
 		err := ctx.AppDB().QueryRow(`SELECT COALESCE(MIN(deadline),'') FROM (
-   SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 seconds') AS deadline WHERE EXISTS(SELECT 1 FROM routing_decisions WHERE project_id=? AND applied=0 AND status NOT IN ('pending','running'))
+   SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 seconds') AS deadline WHERE EXISTS(SELECT 1 FROM routing_decisions INDEXED BY idx_routing_decisions_delivery WHERE project_id=? AND applied=0 AND status NOT IN ('pending','running'))
    UNION ALL SELECT next_attempt_at FROM routing_effects WHERE project_id=? AND status='pending'
    UNION ALL SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 seconds') FROM call_ring_runs WHERE project_id=? AND status IN ('ringing','exhausted')
    UNION ALL SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 seconds') FROM call_legs INDEXED BY idx_call_legs_active WHERE project_id=? AND status NOT IN ('finished','canceled')

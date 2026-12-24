@@ -10,6 +10,47 @@ export function isAudioDashboardEvent(host: AudioDashboardHost, event: Envelope 
   return !!event && event.app === (host.appName || "telephony") && event.project_id === host.projectId &&
     (!host.installId || event.install_id === host.installId) && topics.has(event.topic);
 }
+// Every live call reports about once a second, so events are frequent. Keep at
+// least this long between two reloads they cause.
+export const EVENT_RELOAD_MS = 5000;
+
+/** Reloads on events without ever interrupting a reload that is under way.
+ * Events that arrive meanwhile lead to one more reload afterwards. */
+export function eventReloader(load: () => Promise<unknown>, gapMS = EVENT_RELOAD_MS) {
+  let timer: ReturnType<typeof setTimeout> | undefined,
+    running = false,
+    stale = false,
+    stopped = false,
+    last = -Infinity;
+  const schedule = () => {
+    if (stopped || running || timer) return;
+    timer = setTimeout(
+      async () => {
+        timer = undefined;
+        running = true;
+        stale = false;
+        try {
+          await load();
+        } finally {
+          running = false;
+          last = performance.now();
+          if (stale) schedule();
+        }
+      },
+      Math.max(300, last + gapMS - performance.now()),
+    );
+  };
+  return {
+    changed() {
+      stale = true;
+      schedule();
+    },
+    stop() {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    },
+  };
+}
 // Reuse the host's shared SSE channel, avoiding one socket per widget. Outside
 // the dashboard, use the same authenticated app-event API with bounded retries.
 export function subscribeAudioDashboardEvents(

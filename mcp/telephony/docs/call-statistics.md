@@ -36,6 +36,13 @@ summaries for background enrichment. Queries read compact summary fields, not
 raw media or diagnostics. One transaction consistently reads metadata, owner
 and summary rows. A five-second query deadline returns an error instead of
 partial success. Pending summary counts explicitly mark provisional rates.
+The read uses a read-only connection, so a long period does not delay calls.
+
+Migration 086 keeps the values this page needs from each audio report in
+`telephony_audio_metrics`, written with the report. Reports from before that
+upgrade are copied in the background, 1,000 a minute and newest first. Until a
+report is copied its values are read from the report itself: results are the same
+throughout, and only long periods are slower.
 
 All period totals and histogram counts are complete. Calls use 50-row keyset
 pages. Dimension lists expose the top 50 plus omitted/total counts; cards show

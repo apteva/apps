@@ -131,6 +131,57 @@ func TestEfficiencyHousekeepingBoundsAndPreservesRecordings(t *testing.T) {
 		t.Fatalf("released recording protection not reconsidered: %v %v", row, err)
 	}
 }
+
+func TestEfficiencyRecordedCallsAreLeftAloneUntilTheirRecordingGoes(t *testing.T) {
+	a, ctx := withTelephonyTestContext(t, &answerPlatform{})
+	now := time.Now().UTC()
+	seedEfficiencyArchive(t, ctx.AppDB(), 5, now.Add(-40*24*time.Hour))
+	seconds := func(id string) (due int64) {
+		t.Helper()
+		if err := ctx.AppDB().QueryRow(`SELECT housekeeping_after FROM calls WHERE id=?`, id).Scan(&due); err != nil {
+			t.Fatal(err)
+		}
+		return due
+	}
+	run := func(at time.Time) {
+		t.Helper()
+		if err := a.runHousekeepingAt(context.Background(), ctx, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(now)
+	if due := seconds("efficiency-1"); due < now.Add(29*24*time.Hour).Unix() {
+		t.Fatalf("recorded call is checked again after %v", time.Unix(due, 0).Sub(now))
+	}
+	// Two calls lose their recording, one of them only one of two.
+	if _, err := ctx.AppDB().Exec(`INSERT INTO recordings(id,call_id,project_id,provider,carrier_connection_id,provider_recording_id,provider_status,storage_status,provider_deleted_at,created_at)
+		SELECT 'second',call_id,project_id,provider,carrier_connection_id,'second',provider_status,storage_status,provider_deleted_at,created_at FROM recordings WHERE call_id='efficiency-3'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{`UPDATE recordings SET deleted_at='now' WHERE call_id='efficiency-1'`, `DELETE FROM recordings WHERE call_id='efficiency-2'`, `UPDATE recordings SET deleted_at='now' WHERE id='rec-efficiency-3'`} {
+		if _, err := ctx.AppDB().Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(now.Add(time.Minute))
+	for id, kept := range map[string]bool{"efficiency-1": false, "efficiency-2": false, "efficiency-3": true, "efficiency-4": true} {
+		if row, err := a.db().findCall(id); err != nil || (row != nil) != kept {
+			t.Fatalf("%s kept=%v: %v", id, row != nil, err)
+		}
+	}
+	// A recent call is not due any earlier for having had a recording.
+	seedRecent := now.Add(-time.Hour)
+	if _, err := ctx.AppDB().Exec(`UPDATE calls SET ended_at=? WHERE id='efficiency-4'`, seedRecent.Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctx.AppDB().Exec(`UPDATE recordings SET deleted_at='now' WHERE call_id='efficiency-4'`); err != nil {
+		t.Fatal(err)
+	}
+	if due := seconds("efficiency-4"); due != seedRecent.Add(30*24*time.Hour).Unix() {
+		t.Fatalf("recent call due at %v", time.Unix(due, 0))
+	}
+}
+
 func TestEfficiencyHousekeepingCancellationAndProjects(t *testing.T) {
 	a, ctx := withTelephonyTestContext(t, &answerPlatform{})
 	seedEfficiencyArchive(t, ctx.AppDB(), 5, time.Now().Add(-40*24*time.Hour))
@@ -456,7 +507,7 @@ func TestEfficiencyRoutingBackoffAllowsImmediateNewWork(t *testing.T) {
 func TestEfficiencyCallRetentionForeignKeysAreIndexed(t *testing.T) {
 	a, ctx := withTelephonyTestContext(t, &answerPlatform{})
 	_ = a
-	for _, table := range []string{"call_offers", "routing_effects", "carrier_command_events", "telephony_listener_sessions", "telephony_listener_audit", "telephony_coaching_audit", "telephony_browser_network_events", "telephony_browser_transport_samples"} {
+	for _, table := range []string{"call_offers", "routing_effects", "carrier_command_events", "telephony_listener_sessions", "telephony_listener_audit", "telephony_coaching_audit", "telephony_browser_network_events", "telephony_browser_transport_samples", "telephony_hangup_audit", "ai_context_lookups"} {
 		rows, err := ctx.AppDB().Query(`EXPLAIN QUERY PLAN SELECT rowid FROM `+table+` WHERE call_id=?`, "deleted-call")
 		if err != nil {
 			t.Fatal(err)

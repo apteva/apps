@@ -346,6 +346,21 @@ func TestRTCSpeechBudgetFollowsSenderLifetime(t *testing.T) {
 
 func rtcPacingLoopback(t *testing.T) (*webrtc.TrackLocalStaticRTP, <-chan rtcTestPacket) {
 	t.Helper()
+	received := make(chan rtcTestPacket, 1024)
+	return rtcLoopback(t, func(remote *webrtc.TrackRemote) {
+		for {
+			p, _, err := remote.ReadRTP()
+			if err != nil {
+				return
+			}
+			received <- rtcTestPacket{rtcTestRTP{p.Timestamp, p.SequenceNumber, time.Now()}, append([]byte(nil), p.Payload...)}
+		}
+	}), received
+}
+
+// rtcLoopback connects two local peers; receive runs for the received track.
+func rtcLoopback(t *testing.T, receive func(*webrtc.TrackRemote)) *webrtc.TrackLocalStaticRTP {
+	t.Helper()
 	api, err := softphoneRTCAPI(softphoneRTCConfig{})
 	if err != nil {
 		t.Fatal(err)
@@ -366,18 +381,7 @@ func rtcPacingLoopback(t *testing.T) (*webrtc.TrackLocalStaticRTP, <-chan rtcTes
 	if _, err = sender.AddTrack(track); err != nil {
 		t.Fatal(err)
 	}
-	received := make(chan rtcTestPacket, 1024)
-	receiver.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		go func() {
-			for {
-				p, _, err := remote.ReadRTP()
-				if err != nil {
-					return
-				}
-				received <- rtcTestPacket{rtcTestRTP{p.Timestamp, p.SequenceNumber, time.Now()}, append([]byte(nil), p.Payload...)}
-			}
-		}()
-	})
+	receiver.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { go receive(remote) })
 	connected := make(chan struct{})
 	sender.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		if state == webrtc.PeerConnectionStateConnected {
@@ -413,7 +417,7 @@ func rtcPacingLoopback(t *testing.T) (*webrtc.TrackLocalStaticRTP, <-chan rtcTes
 	case <-time.After(10 * time.Second):
 		t.Fatal("loopback did not connect")
 	}
-	return track, received
+	return track
 }
 
 type rtcTestPacket struct {

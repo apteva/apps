@@ -310,7 +310,7 @@ const Inspector = memo(
             </div>
             {tab === "Overview" ? (
               <>
-                <div className="rounded-lg bg-bg-subtle/50 p-3 text-xs text-text-muted">
+                <div className="rounded-lg bg-bg-subtle/40 p-3 text-xs text-text-muted">
                   <p className="font-medium text-text">
                     {m.hasAI
                       ? "Caller ↔ carrier ↔ Telephony ↔ AI / Core"
@@ -507,7 +507,7 @@ const Inspector = memo(
               setExpanded(false);
             }}
             style={{ maxHeight: "90vh", width: "min(960px,94vw)" }}
-            className="m-auto overflow-auto rounded-xl border border-border bg-bg-card p-5 text-text backdrop:bg-black/50"
+            className="m-auto overflow-auto rounded-xl border border-border bg-bg-card p-5 text-text backdrop:bg-bg-overlay"
           >
             <div className="space-y-4">{content}</div>
           </dialog>

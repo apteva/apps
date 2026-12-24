@@ -47,7 +47,8 @@ refused.
 
 - **The caller is put on hold.** They hear the project's hold music, or
   silence if none is configured. If the adviser had already put the caller on
-  hold, that hold stays as it is.
+  hold, that hold stays as it is while the transfer rings, and its music stops
+  when someone answers.
 - **Targets see the call.** Their call list shows the connected call with a
   `transfer` object (source, target, note, deadline) and one browser
   `ring_offers` entry per destination they can answer through.
@@ -62,6 +63,12 @@ refused.
 - **An adviser transfer** keeps the first adviser's browser on the call, on
   hold, until a colleague answers. They can cancel with
   `POST /softphone/transfer-cancel/{call_id}` or `cancelTransfer()`.
+
+- **A colleague can decline** with
+  `POST /softphone/offer/decline/{call_id}`, as for a new call. They are no
+  longer offered the transfer, and the line it rang them on stops ringing. The
+  other targets keep ringing. When no target is left, the transfer ends as in
+  "When nobody answers", with the reason `declined`.
 
 The ring lasts `timeout_seconds`: 10 to 90 seconds, 30 by default. Only one
 transfer rings per call at a time.
@@ -104,7 +111,8 @@ What happens:
    receives `call.transferred`.
 4. When nobody answers, the call returns to whoever transferred it, as for
    any transfer.
-5. When the person at the outside number hangs up, the caller's call ends.
+5. When the person at the outside number hangs up, the caller's call ends. The
+   AI that transferred it can no longer hang it up.
 
 It needs a Telnyx call or an inbound direct SIP call, from an AI or from an
 adviser. Other carriers return `transfer_unsupported`.
@@ -116,7 +124,7 @@ The outside number's options and the rules are described in
 
 | Outcome | What happens |
 |---|---|
-| No answer (deadline passed) | The call returns to whoever transferred it. The hold ends (unless the adviser had held the caller before transferring) and an AI is unparked. An AI may instead pass `if_no_answer: "hangup"` to end the call. |
+| No answer (deadline passed, or every target declined) | The call returns to whoever transferred it. The hold ends (unless the adviser had held the caller before transferring) and an AI is unparked. An AI may instead pass `if_no_answer: "hangup"` to end the call. |
 | Canceled | The call returns to the adviser or operator who canceled. |
 | Abandoned | The caller hung up while it rang. |
 | Failed | Telephony restarted while it rang. Ringing transfers are ended at startup and the call returns as for no answer. |
@@ -139,6 +147,13 @@ The outside number's options and the rules are described in
 | `GET /softphone/transfer-targets` | `call.transfer` | none |
 | `POST /softphone/transfer/{call_id}` | `call.transfer`, and the caller must own the call | `{target_id, note?, timeout_seconds?}` |
 | `POST /softphone/transfer-cancel/{call_id}` | `call.transfer`, and only the adviser who started the transfer (or an operator) | none |
+| `POST /softphone/offer/decline/{call_id}` | `call.answer`, and the transfer must be offered to the caller | `{offer_id}`, the `id` of the transfer's `ring_offers` entry |
+
+A decline returns `{"offer_id", "declined": true, "transfer_ended"}`;
+`transfer_ended` is true when no target was left and the call went back. It
+returns 404 when the transfer is not offered to this user (any more). An
+adviser who may answer for several of the ringing lines stops being offered the
+transfer, but those lines keep ringing for the others.
 
 Refusals return JSON `{code, error}`. The codes are:
 

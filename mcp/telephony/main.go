@@ -49,7 +49,7 @@ const manifestYAML = `schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.41.0
+version: 0.42.0
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -216,8 +216,8 @@ provides:
     - { name: telephony_recording_settings_set, description: "Set recording policy for future calls. Args: default_mode?, channels?, storage_mode?, storage_format?, retention_days?, max_file_bytes?." }
     - { name: telephony_routes_external_forwarding, description: "Inspect or provision outbound-only forwarding on a Telnyx SIP route. Platform only. Args: route_id, apply?, profile_id?." }
     - { name: telephony_outbound_transport, description: "Read or configure outbound account/number transport for new calls, including automatic SIP setup. Platform principal only; SIP credentials are write-only." }
-    - { name: telephony_forwarding_rules_get, description: "Read the project's rules for forwarding calls to outside numbers: allowed countries and premium-rate blocking." }
-    - { name: telephony_forwarding_rules_set, description: "Set the project's rules for forwarding calls to outside numbers. Args: allowed_country_codes? (calling codes such as [\"33\",\"32\"]; empty = the countries of the project's own numbers; [\"*\"] = any country), block_premium? (boolean)." }
+    - { name: telephony_forwarding_rules_get, description: "Read the project's rules for forwarding calls to outside numbers and for ordinary outbound calls: allowed countries and premium-rate blocking." }
+    - { name: telephony_forwarding_rules_set, description: "Set the project's rules for forwarding calls to outside numbers and for ordinary outbound calls. Args: allowed_country_codes? (forwards; calling codes such as [\"33\",\"32\"]; empty = the countries of the project's own numbers; [\"*\"] = any country), dial_country_codes? (ordinary calls; empty = any country), block_premium? (boolean, both)." }
     - { name: telephony_forwarding_usage, description: "Per outside number in a period: outside calls placed, answered, and talk seconds. Args: from?, to? (RFC 3339; default the last 24 hours)." }
     - { name: telephony_outbound_settings_get, description: "Get outbound call defaults: answering machine detection mode and action." }
     - { name: telephony_outbound_settings_set, description: "Set outbound call defaults for future calls. Args: machine_detection? (off|detect|premium), machine_detection_action? (notify|hangup), default_timeout_sec? (0 keeps built-in defaults)." }
@@ -524,7 +524,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.41.0
+    ref: telephony/v0.42.0
     entry: mcp/telephony
   port: 8080
   health_check: /health
@@ -637,6 +637,7 @@ type App struct {
 	audioAlerts         audioAlertCorrelator
 	decisionWG          sync.WaitGroup
 	decisionStopping    bool
+	callWork            sync.Map // call ID → true while carrier work for it runs
 	aiRecovering        map[string]bool
 	dispatchMu          sync.Mutex
 	dispatchCancel      context.CancelFunc
@@ -645,6 +646,9 @@ type App struct {
 	deliveryDispatcher  *routingDispatcher
 	callChanges         callChangeHub
 	softphoneStreams    softphonePresence
+	userStreams         userStreamLimit
+	userDials           userDialRate
+	sessionLookups      sessionLookups
 	installID           int64
 	sip                 sipRuntimeHolder
 	autoAnswerMu        sync.Mutex
@@ -700,6 +704,9 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 		return errors.New("telephony requires a db block")
 	}
 	globalCtx = ctx
+	if err := ensureQueryIndexes(ctx.AppDB()); err != nil {
+		return err
+	}
 
 	initRTCOpusBundle(ctx.DataDir())
 	opusSource, opusVersion, opusErr := rtcNativeAvailability()
@@ -775,7 +782,9 @@ func (a *App) initializeActiveRuntime(ctx *sdk.AppCtx) error {
 	_, _ = ctx.AppDB().Exec(`UPDATE recordings SET storage_status = 'failed',
         last_error = 'recording import interrupted by app restart', import_started_at = '',
         next_attempt_at = ? WHERE storage_status = 'importing'`, time.Now().UTC().Format(time.RFC3339))
-	_, _ = ctx.AppDB().Exec(`UPDATE recordings SET provider_status='failed',storage_status='failed',last_error='local recording interrupted by app restart' WHERE provider='telephony' AND provider_status='in-progress'`)
+	if err := a.recoverInterruptedRecordings(ctx); err != nil {
+		ctx.Logger().Warn("recover interrupted recordings", "err", err)
+	}
 	if n, err := a.reconcileAbandonedDirectSIPCalls(ctx); err != nil {
 		return fmt.Errorf("reconcile direct SIP calls abandoned by restart: %w", err)
 	} else if n > 0 {
@@ -1226,7 +1235,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "telephony_recording_settings_set",
-			Description: "Set recording defaults for future calls. Recording is opt-in. Args: default_mode (off|always), channels (mono|dual), storage_mode (copy_to_storage|copy_then_delete_provider), storage_format (mp3 default|wav, applies to pending/future imports; existing stored files unchanged), retention_days (0 keeps indefinitely), max_file_bytes (1 MiB–1 GiB import/playback ceiling; capture is unchanged).",
+			Description: "Set recording defaults for future calls. Recording is opt-in. Agents cannot turn the default off, and cannot use this during a phone call. Args: default_mode (off|always), channels (mono|dual), storage_mode (copy_to_storage|copy_then_delete_provider), storage_format (mp3 default|wav, applies to pending/future imports; existing stored files unchanged), retention_days (0 keeps indefinitely), max_file_bytes (1 MiB–1 GiB import/playback ceiling; capture is unchanged).",
 			InputSchema: schemaObject(map[string]any{
 				"default_mode":   map[string]any{"type": "string", "enum": []string{"off", "always"}},
 				"channels":       map[string]any{"type": "string", "enum": []string{"mono", "dual"}},
@@ -1269,17 +1278,18 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "telephony_forwarding_rules_get",
-			Description: "Read the project's rules for forwarding calls to outside numbers (telephone and SIP destinations): allowed_country_codes, block_premium, and effective_country_codes (what the rules allow right now).",
+			Description: "Read the project's rules for forwarding calls to outside numbers (telephone and SIP destinations) and for ordinary outbound calls: allowed_country_codes and effective_country_codes (what forwards may reach right now), dial_country_codes (what ordinary calls may reach; empty is any country), and block_premium (both).",
 			InputSchema: schemaObject(map[string]any{}, nil),
 			HandlerCtx:  a.toolForwardingRulesGet,
 		},
 		{
 			Name: "telephony_forwarding_rules_set",
-			Description: "Set the project's rules for forwarding calls to outside numbers. Every forward is checked against them before a second call is placed. " +
-				"Args: allowed_country_codes (calling codes without the plus sign, e.g. [\"33\",\"32\"]; an empty list allows the countries of the project's own numbers; [\"*\"] allows any country), block_premium (refuse known premium-rate and satellite ranges; default true). Omitted arguments keep their value.",
+			Description: "Set the project's rules for forwarding calls to outside numbers and for ordinary outbound calls. Every forward and every dial is checked against them before a call is placed. " +
+				"Args: allowed_country_codes (forwards only; calling codes without the plus sign, e.g. [\"33\",\"32\"]; an empty list allows the countries of the project's own numbers; [\"*\"] allows any country), dial_country_codes (ordinary outbound calls only; an empty list allows any country), block_premium (both; refuse known premium-rate and satellite ranges; default true). Omitted arguments keep their value. Agents can make the rules stricter, not looser, and cannot change them during a phone call.",
 			InputSchema: schemaObject(map[string]any{
 				"allowed_country_codes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Country calling codes without the plus sign. Empty: the countries of the project's own numbers. [\"*\"]: any country."},
-				"block_premium":         map[string]any{"type": "boolean", "description": "Refuse known premium-rate and satellite ranges."},
+				"dial_country_codes":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Countries ordinary outbound calls may reach, as calling codes without the plus sign. Empty: any country."},
+				"block_premium":         map[string]any{"type": "boolean", "description": "Refuse known premium-rate and satellite ranges, for forwards and ordinary outbound calls."},
 			}, nil),
 			HandlerCtx: a.toolForwardingRulesSet,
 		},
@@ -1300,7 +1310,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "telephony_outbound_settings_set",
-			Description: "Set outbound call defaults for future calls. Args: machine_detection (off|detect|premium), machine_detection_action (notify|hangup), default_timeout_sec (ring timeout when a caller omits timeout_sec; 0 keeps the built-in 30 s for agent calls and 60 s for the softphone). Per-call arguments on telephony_place_call and the softphone override these.",
+			Description: "Set outbound call defaults for future calls. Args: machine_detection (off|detect|premium), machine_detection_action (notify|hangup), default_timeout_sec (ring timeout when a caller omits timeout_sec; 0 keeps the built-in 30 s for agent calls and 60 s for the softphone). Per-call arguments on telephony_place_call and operator dials override these; an application user can only turn detection off or choose what is enabled here. Not available during a phone call.",
 			InputSchema: schemaObject(map[string]any{
 				"machine_detection":        map[string]any{"type": "string", "enum": []string{"off", "detect", "premium"}},
 				"machine_detection_action": map[string]any{"type": "string", "enum": []string{"notify", "hangup"}},
@@ -1633,13 +1643,16 @@ func (a *App) toolPlaceCall(callerCtx context.Context, ctx *sdk.AppCtx, args map
 			return callToolResult(existing.ID, existing.ThreadID, existing.ToNumber), nil
 		}
 	}
-	if limit := maxCallsPerMinute(); limit > 0 {
+	if err := a.checkDialTarget(projectID, to); err != nil {
+		return mcpError(err.Error()), nil
+	}
+	if limit := maxCallsPerAgent(); limit > 0 {
 		count, err := a.db().countOutboundSince(agentID, projectID, time.Now().UTC().Add(-time.Minute))
 		if err != nil {
 			return mcpError("check call rate limit: " + err.Error()), nil
 		}
 		if count >= limit {
-			return mcpError(fmt.Sprintf("outbound call rate limit reached (%d per minute)", limit)), nil
+			return mcpError(dialerRateError(limit).Error()), nil
 		}
 	}
 
@@ -1797,8 +1810,23 @@ func (a *App) placeOutboundLeg(ctx *sdk.AppCtx, carrier carrierAdapter, row *cal
 		}
 	}
 
+	undoDial := func() {}
+	if row.ApplicationUser != nil {
+		share := maxCallsPerDialer()
+		undo, ok := a.userDials.take(row.ProjectID, row.ApplicationUser.Identity, share, time.Now())
+		if !ok {
+			unwind()
+			return dialerRateError(share)
+		}
+		undoDial = undo
+	}
 	if err := a.db().insertCall(*row, true); err != nil {
+		undoDial()
 		unwind()
+		var rate *outboundRateError
+		if errors.As(err, &rate) {
+			return err
+		}
 		return errors.New("persist call before carrier placement: " + err.Error())
 	}
 	if row.PeerKind == peerKindRealtime {
@@ -2085,8 +2113,8 @@ func (a *App) hangupCall(ctx *sdk.AppCtx, callID string, agentID int64, projectI
 	if agentID != 0 && row.AgentID != agentID {
 		return hangupResult{}, "call belongs to another agent"
 	}
-	if agentID != 0 && row.PeerKind == peerKindHuman && !isTerminalStatus(row.Status) && a.transferredFromAI(row.ID) {
-		return hangupResult{}, "the call was transferred to an adviser"
+	if agentID != 0 && row.PeerKind != peerKindRealtime && !isTerminalStatus(row.Status) && a.transferredFromAI(row.ID) {
+		return hangupResult{}, "the call was transferred and is no longer yours to end"
 	}
 	previous := row.Status
 	if isTerminalStatus(row.Status) {
@@ -3025,7 +3053,7 @@ func (a *App) killCallThread(ctx *sdk.AppCtx, row *callRow) error {
 	// Human softphone calls use a synthetic thread ID for call persistence but
 	// do not spawn a Core agent thread. Avoid asking the platform to kill agent
 	// zero when their carrier leg ends.
-	if row == nil || row.PeerKind == peerKindHuman || row.AgentID == 0 || row.ThreadID == "" || strings.HasPrefix(row.ThreadID, "pending-") {
+	if row == nil || row.PeerKind == peerKindHuman || row.PeerKind == peerKindExternal || row.AgentID == 0 || row.ThreadID == "" || strings.HasPrefix(row.ThreadID, "pending-") {
 		return nil
 	}
 	return ctx.PlatformAPI().KillThread(row.AgentID, row.ThreadID)
@@ -3134,6 +3162,10 @@ func (a *App) handleStatusCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, update.Error, http.StatusBadRequest)
 		return
 	}
+	if err := a.endLatePlacement(row, update); err != nil {
+		http.Error(w, "end late carrier call; retry", http.StatusServiceUnavailable)
+		return
+	}
 	if update.CarrierSID != "" && row.CarrierSID == "" {
 		if err := a.db().updateCarrierIdentity(callID, update.CarrierSID, row.CarrierRequestID); err != nil {
 			http.Error(w, "persist carrier call id", http.StatusInternalServerError)
@@ -3203,9 +3235,11 @@ func (a *App) handleStatusCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	switch update.Status {
 	case "completed", "failed", "no-answer", "busy", "canceled":
-		row, _ = a.db().findCall(callID)
-		if row != nil && row.ThreadID != "" && globalCtx != nil {
-			_ = a.killCallThread(globalCtx, row)
+		if fresh, _ := a.db().findCall(callID); fresh != nil {
+			row = fresh
+			if row.ThreadID != "" && globalCtx != nil {
+				_ = a.killCallThread(globalCtx, row)
+			}
 		}
 	}
 	if row.CarrierSlug == "sinch" {
@@ -4120,12 +4154,26 @@ func (a *App) handleListCalls(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"calls": a.callsPanelForRequest(r, detail, phoneUserFrom(r) == nil)})
 		return
 	}
-	model, checked, err := a.phoneCallRead(r, project, callReadLimit(r), false)
+	if limit := callReadLimit(r); phoneUserFrom(r) != nil || limit == callReadLive {
+		model, checked, err := a.phoneCallRead(r, project, limit, false)
+		if err != nil {
+			http.Error(w, "call state unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{"calls": a.callsPanelForRequest(checked, model.rows, false), "next_cursor": ""})
+		return
+	}
+	filter, err := parseCallListFilter(r.URL.Query())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	rows, next, err := a.operatorCallList(r, project, filter)
 	if err != nil {
 		http.Error(w, "call state unavailable", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, map[string]any{"calls": a.callsPanelForRequest(checked, model.rows, false)})
+	writeJSON(w, map[string]any{"calls": a.callsPanelForRequest(r, rows, false), "next_cursor": next})
 }
 
 func (a *App) handleCallAction(w http.ResponseWriter, r *http.Request) {
@@ -4578,6 +4626,9 @@ func (a *App) callsPanelForRequest(r *http.Request, rows []callRow, diagnostics 
 	out := callsPanelPublic(rows, diagnostics)
 	if len(rows) > 0 {
 		a.attachForwarded(rows[0].ProjectID, rows, out)
+		if phoneUserFrom(r) == nil {
+			a.attachHandledBy(rows[0].ProjectID, rows, out)
+		}
 	}
 	for i := range rows {
 		supported, reason := a.listenerCapability(&rows[i])
@@ -5102,7 +5153,7 @@ func (c *callsDB) insertCall(r callRow, enforceLimit ...bool) error {
 		return err
 	}
 	if n, _ := result.RowsAffected(); n != 1 {
-		return errors.New("outbound call rate limit reached")
+		return projectRateError()
 	}
 	c.committed(r.ProjectID)
 	return nil

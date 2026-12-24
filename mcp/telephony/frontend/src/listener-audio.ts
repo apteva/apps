@@ -4,6 +4,7 @@ import type { MediaTransport } from "./webrtc-audio";
 import type { AppHandle } from "@apteva/web-sdk";
 import { loadAudioAsset, loadAudioModules, type AudioModules } from "./audio-assets";
 import { DEFAULT_SOFTPHONE_AUDIO_OPTIONS, microphoneConstraints, playbackBufferOptions, type SoftphoneAudioOptions, PreviewResampler } from "../../ui/softphone-audio";
+import { openMicrophone, selectOutput } from "../../ui/audio-devices";
 import { beginCoachTalk } from "./coach-talk";
 
 export interface ListenerDiagnostics {
@@ -86,6 +87,52 @@ export function decodeListenerFrame(buffer: ArrayBuffer) {
   return { direction, sequence, timestampMS, frame };
 }
 
+/** Maps server timestamps to the playback clock with one fixed offset. The
+ * network path or the clocks can move for good, and every frame would then be
+ * rejected as late, so when frames have arrived out of step at a steady
+ * distance for half a second the offset is taken again. A single stale frame,
+ * or a backlog that is still draining, never moves it. */
+export class ListenerClock {
+  excessMS = 0;
+  private offset?: number;
+  private base?: number;
+  private windows: { from: number; frames: number; late: number; early: number; lead: number; transit: number }[] = [];
+  constructor(private readonly targetMS = 60) {}
+
+  /** When to play this frame, or undefined for network backlog. */
+  schedule(timestampMS: number, nowMS: number, contextMS: number): number | undefined {
+    const transit = nowMS - timestampMS;
+    this.offset ??= contextMS + this.targetMS - timestampMS;
+    this.observe(transit, timestampMS + this.offset - contextMS, nowMS);
+    this.base = Math.min(this.base ?? transit, transit);
+    this.excessMS = transit - this.base;
+    return this.excessMS > 200 ? undefined : timestampMS + this.offset;
+  }
+  private observe(transit: number, lead: number, now: number) {
+    let current = this.windows.at(-1);
+    if (current && now - current.from >= 250) {
+      if (now - current.from >= 500) this.windows = [];
+      else this.realign();
+      current = undefined;
+    }
+    if (!current) this.windows = [...this.windows.slice(-1), current = { from: now, frames: 0, late: 0, early: 0, lead, transit }];
+    current.frames++;
+    if (lead < 0 || transit - (this.base ?? transit) > 200) current.late++;
+    if (lead > this.targetMS + 60) current.early++;
+    current.lead = Math.max(current.lead, lead);
+    current.transit = Math.min(current.transit, transit);
+  }
+  private realign() {
+    const [before, after] = this.windows;
+    if (!after || Math.abs(before.lead - after.lead) > 40) return;
+    const steady = (test: (w: typeof after) => boolean) => test(before) && test(after);
+    if (!steady(w => w.frames > 2 && w.late * 2 > w.frames) && !steady(w => w.frames > 2 && w.early === w.frames)) return;
+    this.offset! += this.targetMS - after.lead;
+    this.base = after.transit;
+    this.windows = [];
+  }
+}
+
 /** A coaching credential's only accepted capture protocol. */
 export function encodeCoachingFrame(frame:Float32Array,generation:number,sequence:number,clock:number):ArrayBuffer {
   if(frame.length<1 || frame.length>480 || !Number.isFinite(clock) || clock<0 || !Number.isInteger(generation) || generation<1 || generation>0xffffffff) throw new Error("Invalid coaching capture");
@@ -105,7 +152,7 @@ export function createListenerWebSocketAudio(app: AppHandle, options: ListenerPl
     let keepalive:ReturnType<typeof setInterval>|undefined;
     let talkAck:((generation:number,error?:Error)=>void)|undefined;
     let captureLoaded=false;
-    let audioOffset: number | undefined, transitBase: number | undefined, networkExcess = 0;
+    const clock = new ListenerClock(options.playbackTargetMs);
     let ready = false;
     const networkDroppedMS = [0, 0];
     const receivedMS=[0,0],scheduledMS=[0,0];
@@ -144,7 +191,7 @@ export function createListenerWebSocketAudio(app: AppHandle, options: ListenerPl
           context = new AudioContext({ latencyHint: "interactive" });
           if (context.state === "suspended") await context.resume();
           ensureOpen();
-          if (options.outputDeviceId && "setSinkId" in context) await (context as AudioContext & { setSinkId(id: string): Promise<void> }).setSinkId(options.outputDeviceId);
+          await selectOutput(context, options.outputDeviceId);
           ensureOpen();
           const loaded = await loadAudioAsset(app, "listener");
           if (closed) { loaded.dispose(); ensureOpen(); }
@@ -154,7 +201,7 @@ export function createListenerWebSocketAudio(app: AppHandle, options: ListenerPl
           gain = context.createGain(); gain.gain.value = volume;
           node.connect(gain).connect(context.destination);
           node.onprocessorerror = () => fail("listener_audio_error");
-          node.port.onmessage = ({ data }) => { if (data?.type === "listener.diagnostics" && !closed) { try { callbacks.onDiagnostics?.({ ...data, media_transport:"websocket", context_state:context?.state, context_rate:context?.sampleRate, context_time_ms:(context?.currentTime??0)*1000, received_ms:[...receivedMS],scheduled_ms:[...scheduledMS], sequence_gaps: [...sequenceGaps], network_excess_ms: networkExcess, network_dropped_ms: [...networkDroppedMS] }); } catch { /* host isolation */ } } };
+          node.port.onmessage = ({ data }) => { if (data?.type === "listener.diagnostics" && !closed) { try { callbacks.onDiagnostics?.({ ...data, media_transport:"websocket", context_state:context?.state, context_rate:context?.sampleRate, context_time_ms:(context?.currentTime??0)*1000, received_ms:[...receivedMS],scheduled_ms:[...scheduledMS], sequence_gaps: [...sequenceGaps], network_excess_ms: clock.excessMS, network_dropped_ms: [...networkDroppedMS] }); } catch { /* host isolation */ } } };
           context.onstatechange = () => { if (context?.state === "suspended" || (context?.state as string) === "interrupted") fail("listener_audio_paused"); };
           await new Promise<void>((resolve, reject) => {
             let settled = false;
@@ -172,14 +219,11 @@ export function createListenerWebSocketAudio(app: AppHandle, options: ListenerPl
                 if (expected[d] !== undefined && decoded.sequence < expected[d]!) return;
                 if (expected[d] !== undefined && decoded.sequence > expected[d]!) sequenceGaps[d] += decoded.sequence - expected[d]!;
                 expected[d] = decoded.sequence + 1;
-                const transit = performance.now() - decoded.timestampMS;
-                transitBase = Math.min(transitBase ?? transit, transit);
-                networkExcess = Math.max(0, transit - transitBase);
-                if (networkExcess > 200) { networkDroppedMS[d] += decoded.frame.length * 1000 / 24_000; return; } // Never play accumulated network backlog.
-                audioOffset ??= context.currentTime * 1000 + (options.playbackTargetMs ?? 60) - decoded.timestampMS;
+                const playAtMS = clock.schedule(decoded.timestampMS, performance.now(), context.currentTime * 1000);
+                if (playAtMS === undefined) { networkDroppedMS[d] += decoded.frame.length * 1000 / 24_000; return; } // Never play accumulated network backlog.
                 const frame = resamplers[d].process(decoded.frame, 24_000, context.sampleRate);
                 scheduledMS[d]+=decoded.frame.length*1000/24000;
-                node.port.postMessage({ direction: d, frame, playAtMS: decoded.timestampMS + audioOffset }, [frame.buffer]);
+                node.port.postMessage({ direction: d, frame, playAtMS }, [frame.buffer]);
               } catch { finish(new Error("Invalid listener media")); fail("listener_protocol_error"); }
             };
             socket.onerror = () => { finish(new Error("Listener connection failed")); fail("listener_network_error"); };
@@ -203,7 +247,7 @@ export function createListenerWebSocketAudio(app: AppHandle, options: ListenerPl
           }
           if(!current())return;
           const stream=await beginCoachTalk({
-            openMic:()=>navigator.mediaDevices.getUserMedia({audio:microphoneConstraints({...DEFAULT_SOFTPHONE_AUDIO_OPTIONS,...options})}),
+            openMic:()=>openMicrophone(microphoneConstraints({...DEFAULT_SOFTPHONE_AUDIO_OPTIONS,...options})),
             requestStart:()=>new Promise<void>((resolve,reject)=>{
               const timeout=setTimeout(()=>{talkAck=undefined;reject(new Error("Coaching activation timed out"));},3000);
               talkAck=(ack,error)=>{if(error || ack===generation){clearTimeout(timeout);talkAck=undefined;error?reject(error):resolve();}};

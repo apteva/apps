@@ -54,7 +54,8 @@ SSE channel. Outside the dashboard they subscribe to the app event API with a
 bounded reconnect budget. App/project/installation/topic filtering prevents an
 unrelated event from refreshing this view. The five-second indexing worker emits
 one `telephony.audio.reports.changed` hint per project/batch **after commit**;
-rapid hints are coalesced before fetching the indexed endpoint. No media frames
+rapid hints are coalesced, and the indexed endpoint is read at most once every
+five seconds, one request at a time. No media frames
 are added to the event bus. Connection/reconnection and tab resumption reconcile
 with durable state. A visible-tab 60-second reconciliation covers missed hints,
 staleness and rolling time windows; standalone SSE failure restores 30-second
@@ -79,6 +80,9 @@ with last-success timestamps instead of suggesting stale data is current.
 - Reads use project/time/provider/issue indexes and bounded 100-row pages. Filter
   options are limited to 500 distinct values per field. Alerts are persisted in
   a separate indexed history, using the existing emission/correlation semantics.
+- Reads use a read-only connection. Totals, filter options and charts are shared
+  between screens for up to five seconds; a call that starts, ends or changes
+  state refreshes them at once. The listed calls are always current.
 - Raw browser peer IP addresses are not added. Existing diagnostic retention and
   process-scoped HMAC semantics remain. The view does not restore absent browser
   reports or missing audio, configure external notifications, or activate any

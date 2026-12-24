@@ -2,6 +2,7 @@ import {expect,test,spyOn} from "bun:test";
 import {mediaTransport,rtcMediaURL,rtcStatistics,rtcLossEvents,selectableAudio,permanentRTCFailure,WebRTCAudioConnection} from "../src/webrtc-audio";
 import {DEFAULT_SOFTPHONE_AUDIO_OPTIONS,playbackBufferOptions} from "../../ui/softphone-audio";
 import type {AudioConnection} from "../src/audio";
+import {FakePeer,FakeSocket,installFakeBrowser,settle} from "./rtc-fake-browser";
 
 function connection(name:string,events:string[],error?:Error):AudioConnection {
  return {async start(){events.push(name+":start");if(error)throw error;},stop(){events.push(name+":stop");},setMuted(value){events.push(name+":mute:"+value);},sendDTMF(digits){events.push(name+":dtmf:"+digits);},setOutputVolume(){}};
@@ -209,3 +210,22 @@ test("stalled RTC setup is bounded before signaling and auto can still fall back
   late();await Bun.sleep(0);expect(events.filter(e=>e==="ws:start")).toHaveLength(1);
  }finally{audio.stop();timer.mockRestore();}
 });
+for(const [name,servers,candidates,offerAfterMs] of [
+ ["direct candidates",[],["typ srflx"],2000],
+ ["a relay candidate",[{urls:["stun:s.example","turn:t.example"],username:"u",credential:"c"}],["typ srflx","typ relay"],2000],
+ ["no relay candidate from a configured relay",[{urls:"turn:t.example",username:"u",credential:"c"}],["typ srflx"],7000],
+] as const)test(`an address that never answers does not hold back an offer with ${name}`,async()=>{
+ const restore=installFakeBrowser();
+ try{
+  class Gathering extends FakePeer{constructor(config:any){super(config);this.iceGatheringState="gathering";}
+   async setLocalDescription(value:any){await super.setLocalDescription({...value,sdp:"v=0 offer\r\n"+candidates.map((c,i)=>`a=candidate:${i} 1 udp 1 192.0.2.${i+1} 5000 ${c}\r\n`).join("")});}}
+  Object.defineProperty(globalThis,"RTCPeerConnection",{configurable:true,writable:true,value:Gathering});
+  const audio=new WebRTCAudioConnection({}),begun=performance.now();
+  const started=audio.start("wss://example.test/softphone/media/id/a",{...DEFAULT_SOFTPHONE_AUDIO_OPTIONS,mediaTransport:"webrtc"},"worklet.js");
+  await settle();const socket=FakeSocket.instances[0];socket.open();socket.receive({type:"webrtc.config",ice_servers:servers});
+  while(!socket.sentOfType("webrtc.offer").length&&performance.now()-begun<9000)await Bun.sleep(20);
+  expect(socket.sentOfType("webrtc.offer")).toHaveLength(1);
+  expect(performance.now()-begun).toBeGreaterThan(offerAfterMs-50);expect(performance.now()-begun).toBeLessThan(offerAfterMs+800);
+  audio.stop();await started.catch(()=>{});
+ }finally{restore();}
+},12000);

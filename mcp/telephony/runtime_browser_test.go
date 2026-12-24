@@ -323,6 +323,14 @@ func TestManagedRuntimeBootstrapUsesActualServerOperatorFormat(t *testing.T) {
 	}
 	if w := bootstrap("9", ""); w.Code != 200 || strings.Contains(w.Body.String(), "runtime-secret") || !strings.Contains(w.Body.String(), "scoped-browser") {
 		t.Fatal("actual operator format failed", w.Code, w.Body.String())
+	} else {
+		// The browser times the credential from this, not from its own clock.
+		var grant struct {
+			ExpiresIn int64 `json:"expires_in"`
+		}
+		if json.Unmarshal(w.Body.Bytes(), &grant) != nil || grant.ExpiresIn < 290 || grant.ExpiresIn > 300 {
+			t.Fatal("missing credential lifetime", w.Body.String())
+		}
 	}
 	for _, tc := range [][2]string{{"10", ""}, {"9", "customer-subject"}, {"", ""}} {
 		if w := bootstrap(tc[0], tc[1]); w.Code != 403 {

@@ -77,17 +77,40 @@ func (j *rtcJitter) reject(reason string, p *rtp.Packet, now, due time.Time) boo
 	return false
 }
 
+// A capture pause carries less media time than it lasts, and nothing catches up
+// afterwards: every later packet stays that much behind its media time, and the
+// next pause adds to it. From liveAudioMaxAge on, everything after the jitter
+// buffer discards such audio as too old, while the buffer itself still accepts
+// it until 320 ms past its playout time: the adviser stayed unheard in between
+// until the call ended. A delay that stands at this level is the stream's new
+// clock, not late audio. It leaves room for the loopback and the carrier queue,
+// like the backlog recovery in rtcAudioRelease.pop.
+const rtcStandingLateness = 180 * time.Millisecond
+
+// Packets closer together than this are one arrival.
+const rtcArrivalGap = 5 * time.Millisecond
+
 type rtcTimingCandidate struct {
 	first, last          time.Time
 	seq                  uint16
 	ts                   uint32
-	count                int
-	minOffset, maxOffset time.Duration
+	count, arrivals      int
+	arrival              time.Duration // offset of the last packet that arrived together
+	minOffset, maxOffset time.Duration // over the arrivals before that one
+}
+
+// joins reports whether p came in together with the candidate's last packet.
+func (c *rtcTimingCandidate) joins(p *rtp.Packet, now time.Time) bool {
+	return c.count > 0 && p.SequenceNumber-c.seq == 1 && now.Sub(c.last) < rtcArrivalGap
 }
 
 // Only sustained, paced, forward-sequence input can prove a replacement clock.
 // Replays, duplicates, batch catch-up, malformed Opus and isolated reorder cannot.
-func (j *rtcJitter) considerRecovery(p *rtp.Packet, now, due time.Time, forward bool) bool {
+//
+// A browser whose audio device has a large buffer sends two to five packets at
+// a time, for the whole call. They are one arrival, on the clock of the last of
+// them: however many packets a catch-up batch holds, it proves nothing alone.
+func (j *rtcJitter) considerRecovery(p *rtp.Packet, now, due time.Time, forward bool, reason string) bool {
 	c := &j.candidate
 	if !forward {
 		return false
@@ -103,18 +126,31 @@ func (j *rtcJitter) considerRecovery(p *rtp.Packet, now, due time.Time, forward 
 	offset := now.Sub(due)
 	gap := now.Sub(c.last)
 	step := time.Duration(int32(p.Timestamp-c.ts)) * time.Second / 48000
-	continuous := c.count > 0 && uint16(p.SequenceNumber-c.seq) == 1 && gap >= 5*time.Millisecond && gap <= 120*time.Millisecond && step >= 2500*time.Microsecond && step <= 120*time.Millisecond
-	if !continuous || max(c.maxOffset, offset)-min(c.minOffset, offset) > 40*time.Millisecond {
-		*c = rtcTimingCandidate{first: now, count: 1, minOffset: offset, maxOffset: offset}
-	} else {
+	together := c.joins(p, now)
+	continuous := c.count > 0 && uint16(p.SequenceNumber-c.seq) == 1 && gap >= 0 && gap <= 120*time.Millisecond && step >= 2500*time.Microsecond && step <= 120*time.Millisecond
+	low, high := c.arrival, c.arrival
+	if c.arrivals > 1 {
+		low, high = min(c.minOffset, low), max(c.maxOffset, high)
+	}
+	switch {
+	case continuous && together:
 		c.count++
-		c.minOffset = min(c.minOffset, offset)
-		c.maxOffset = max(c.maxOffset, offset)
+		c.arrival = offset
+	case continuous && high-low <= 40*time.Millisecond:
+		c.minOffset, c.maxOffset = low, high
+		c.count++
+		c.arrivals++
+		c.arrival = offset
+	default:
+		*c = rtcTimingCandidate{first: now, count: 1, arrivals: 1, arrival: offset}
+		together = false
 	}
 	c.last = now
 	c.seq = p.SequenceNumber
 	c.ts = p.Timestamp
-	if c.count < 6 || now.Sub(c.first) < 100*time.Millisecond {
+	// Decide on the first packet of an arrival: it is the latest one, so the new
+	// timeline has room for the whole group.
+	if together || c.count < 6 || c.arrivals < 4 || now.Sub(c.first) < 100*time.Millisecond {
 		return false
 	}
 	for _, q := range j.packets {
@@ -132,6 +168,6 @@ func (j *rtcJitter) considerRecovery(p *rtp.Packet, now, due time.Time, forward 
 	j.candidate = rtcTimingCandidate{}
 	j.distribution = audioDelayDistribution{}
 	j.reserve = 60 * time.Millisecond
-	j.timing("resynchronized", "persistent_timing_rejection", p, now, due)
+	j.timing("resynchronized", reason, p, now, due)
 	return true
 }

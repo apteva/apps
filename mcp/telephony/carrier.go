@@ -210,8 +210,30 @@ func (c *bandwidthCarrier) Hangup(ctx *sdk.AppCtx, row *callRow) error {
 	return err
 }
 
+// carrierCallTimeout bounds one command on a live call. Without it a carrier
+// that does not respond holds the caller, and the call's lock, for the
+// platform's much longer default. A placement cut off this way may still have
+// reached the carrier: see endLatePlacement and the ring leg reconciliation.
+const carrierCallTimeout = 10 * time.Second
+
+// carrierCallTools are the commands that act on a live call. Reads, purchases
+// and provisioning keep the platform's own limit.
+var carrierCallTools = map[string]bool{
+	"answer_call": true, "cancel_call_request": true, "create_call": true, "create_voice_call": true,
+	"dial_call": true, "gather_using_speak": true, "hangup_call": true, "hangup_voice_call": true,
+	"make_call": true, "patch_call_by_name": true, "pause_call_recording": true, "play_audio": true,
+	"reject_call": true, "resume_call_recording": true, "send_call_dtmf": true, "send_dtmf": true,
+	"speak_text": true, "start_streaming": true, "stop_audio": true, "update_call": true,
+	"update_call_recording": true,
+}
+
 func executeCarrierTool(ctx *sdk.AppCtx, connID int64, tool string, input map[string]any, requests ...context.Context) (json.RawMessage, error) {
 	started := time.Now()
+	if carrierCallTools[tool] && (len(requests) == 0 || requests[0] == nil) {
+		request, cancel := context.WithTimeout(context.Background(), carrierCallTimeout)
+		defer cancel()
+		requests = []context.Context{request}
+	}
 	var res *sdk.ExecuteResult
 	var err error
 	if len(requests) > 0 && requests[0] != nil {

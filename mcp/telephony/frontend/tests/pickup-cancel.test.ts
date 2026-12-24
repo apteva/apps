@@ -5,7 +5,7 @@ import type { AudioRuntime } from "../src/audio";
 
 // A pick-up whose audio is not live yet must give the call back to routing,
 // never end it for the caller.
-function fixture(options: { releaseStatus?: number; live?: boolean } = {}) {
+function fixture(options: { releaseStatus?: number; live?: boolean; claimDelayMs?: number } = {}) {
   const requests: { path: string; body: any }[] = [];
   const session: CallSession = { call_id: "call-1", media_url: "/api/apps/telephony/_install/42/softphone/media/call-1/secret", session_token: "secret", session_generation: "session-abc" };
   const offered = { id: "call-1", direction: "inbound", status: "pending", peer_kind: "human", answerable: true, ring_offers: [{ id: "offer-1", destination_id: "dest-1", kind: "browser" }] };
@@ -18,7 +18,7 @@ function fixture(options: { releaseStatus?: number; live?: boolean } = {}) {
     }
     if (parsed.pathname.endsWith("/hangup")) return Response.json({ ok: true });
     if (parsed.pathname.includes("/softphone/offer/decline/")) return Response.json({ offer_id: "offer-1", declined: true });
-    if (parsed.pathname.includes("/softphone/answer/")) return Response.json(session);
+    if (parsed.pathname.includes("/softphone/answer/")) { await Bun.sleep(options.claimDelayMs ?? 0); return Response.json(session); }
     return Response.json({});
   }) as typeof fetch });
   const client = sdk.use(telephonyExtension, { projectId: "p1", installId: 42 });
@@ -95,6 +95,17 @@ describe("cancelling an inbound pick-up", () => {
     await answering;
     expect(f.paths().some(p => p.includes("/softphone/release/call-1"))).toBe(true);
     expect(f.paths().some(p => p.endsWith("/hangup"))).toBe(false);
+  });
+
+  test("a second click on Answer does not stop cancel from finding the pick-up", async () => {
+    const f = fixture({ live: true, claimDelayMs: 60 });
+    const answering = f.phone.answer("call-1").then(() => "connected", () => "cancelled");
+    await expect(f.phone.answer("call-1")).rejects.toThrow("already has an active operation");
+    await f.phone.cancel("call-1");
+    expect(await answering).toBe("cancelled");
+    expect(f.phone.getSnapshot().callId).toBeUndefined();
+    expect(f.paths().some(p => p.includes("/softphone/release/call-1"))).toBe(true);
+    expect(f.paths().some(p => p.includes("/softphone/offer/decline/"))).toBe(false);
   });
 
   test("cancel for another call leaves the pick-up alone", async () => {

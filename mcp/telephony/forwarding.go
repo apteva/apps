@@ -169,13 +169,17 @@ func spokenNumber(number string) string {
 
 // ─── Project rules ─────────────────────────────────────────────────────────
 
-// forwardRules are a project's limits on where calls may be forwarded.
+// forwardRules are a project's limits on where calls may be forwarded and, for
+// DialCountryCodes and BlockPremium, on ordinary outbound calls.
 type forwardRules struct {
 	// AllowedCountryCodes are calling codes without the plus sign. Empty
 	// allows the countries of the project's own numbers; "*" allows any.
 	AllowedCountryCodes []string `json:"allowed_country_codes"`
 	// BlockPremium refuses known premium-rate and satellite ranges.
 	BlockPremium bool `json:"block_premium"`
+	// DialCountryCodes are the calling codes ordinary outbound calls may
+	// reach. Empty allows any.
+	DialCountryCodes []string `json:"dial_country_codes"`
 }
 
 // forwardRefusal is a forward the rules do not allow.
@@ -187,10 +191,10 @@ type forwardRefusal struct {
 func (e *forwardRefusal) Error() string { return e.Message }
 
 func (a *App) forwardRules(project string) (forwardRules, error) {
-	rules := forwardRules{AllowedCountryCodes: []string{}, BlockPremium: true}
-	var codes string
+	rules := forwardRules{AllowedCountryCodes: []string{}, BlockPremium: true, DialCountryCodes: []string{}}
+	var codes, dial string
 	var premium int
-	err := a.db().db.QueryRow(`SELECT allowed_country_codes,block_premium FROM forwarding_rules WHERE project_id=?`, project).Scan(&codes, &premium)
+	err := a.db().db.QueryRow(`SELECT allowed_country_codes,block_premium,dial_country_codes FROM forwarding_rules WHERE project_id=?`, project).Scan(&codes, &premium, &dial)
 	if errors.Is(err, sql.ErrNoRows) {
 		return rules, nil
 	}
@@ -201,24 +205,41 @@ func (a *App) forwardRules(project string) (forwardRules, error) {
 	if rules.AllowedCountryCodes == nil {
 		rules.AllowedCountryCodes = []string{}
 	}
+	_ = json.Unmarshal([]byte(dial), &rules.DialCountryCodes)
+	if rules.DialCountryCodes == nil {
+		rules.DialCountryCodes = []string{}
+	}
 	rules.BlockPremium = premium != 0
 	return rules, nil
 }
 
 func normalizeForwardRules(rules forwardRules) (forwardRules, error) {
+	var err error
+	if rules.AllowedCountryCodes, err = normalizeCallingCodes(rules.AllowedCountryCodes); err != nil {
+		return rules, err
+	}
+	if rules.DialCountryCodes, err = normalizeCallingCodes(rules.DialCountryCodes); err != nil {
+		return rules, err
+	}
+	if len(rules.DialCountryCodes) == 1 && rules.DialCountryCodes[0] == forwardAnyCountry {
+		rules.DialCountryCodes = []string{} // any country is the empty list
+	}
+	return rules, nil
+}
+
+func normalizeCallingCodes(list []string) ([]string, error) {
 	seen := map[string]bool{}
 	codes := []string{}
-	for _, raw := range rules.AllowedCountryCodes {
+	for _, raw := range list {
 		code := strings.TrimPrefix(strings.TrimSpace(raw), "+")
 		if code == "" {
 			continue
 		}
 		if code == forwardAnyCountry {
-			rules.AllowedCountryCodes = []string{forwardAnyCountry}
-			return rules, nil
+			return []string{forwardAnyCountry}, nil
 		}
 		if got := callingCode("+" + code + "000000000"); got != code {
-			return rules, fmt.Errorf("%q is not a country calling code", raw)
+			return list, fmt.Errorf("%q is not a country calling code", raw)
 		}
 		if !seen[code] {
 			seen[code] = true
@@ -226,11 +247,10 @@ func normalizeForwardRules(rules forwardRules) (forwardRules, error) {
 		}
 	}
 	if len(codes) > 60 {
-		return rules, errors.New("at most 60 country calling codes")
+		return list, errors.New("at most 60 country calling codes")
 	}
 	sort.Strings(codes)
-	rules.AllowedCountryCodes = codes
-	return rules, nil
+	return codes, nil
 }
 
 func (a *App) saveForwardRules(project string, rules forwardRules) (forwardRules, error) {
@@ -239,13 +259,14 @@ func (a *App) saveForwardRules(project string, rules forwardRules) (forwardRules
 		return rules, err
 	}
 	codes, _ := json.Marshal(rules.AllowedCountryCodes)
+	dial, _ := json.Marshal(rules.DialCountryCodes)
 	premium := 0
 	if rules.BlockPremium {
 		premium = 1
 	}
-	_, err = a.db().db.Exec(`INSERT INTO forwarding_rules(project_id,allowed_country_codes,block_premium,updated_at) VALUES(?,?,?,?)
-		ON CONFLICT(project_id) DO UPDATE SET allowed_country_codes=excluded.allowed_country_codes,block_premium=excluded.block_premium,updated_at=excluded.updated_at`,
-		project, string(codes), premium, ringTime(time.Now()))
+	_, err = a.db().db.Exec(`INSERT INTO forwarding_rules(project_id,allowed_country_codes,block_premium,dial_country_codes,updated_at) VALUES(?,?,?,?,?)
+		ON CONFLICT(project_id) DO UPDATE SET allowed_country_codes=excluded.allowed_country_codes,block_premium=excluded.block_premium,dial_country_codes=excluded.dial_country_codes,updated_at=excluded.updated_at`,
+		project, string(codes), premium, string(dial), ringTime(time.Now()))
 	return rules, err
 }
 
@@ -381,7 +402,7 @@ var premiumRanges = []struct{ prefix, label string }{
 	{"+3190", "Netherlands 090"},
 	{"+4190", "Switzerland 090"},
 	{"+43900", "Austria 0900"}, {"+43901", "Austria 0901"}, {"+43930", "Austria 0930"}, {"+43931", "Austria 0931"}, {"+43939", "Austria 0939"},
-	{"+35315", "Ireland 15"},
+	{irelandPremiumPrefix, "Ireland 15"},
 	{"+4870", "Poland 70"},
 	{"+46900", "Sweden 0900"}, {"+46939", "Sweden 0939"}, {"+46944", "Sweden 0944"},
 	{"+4590", "Denmark 90"},
@@ -389,8 +410,18 @@ var premiumRanges = []struct{ prefix, label string }{
 	{"+870", "Inmarsat"}, {"+878", "personal numbers"}, {"+881", "satellite"}, {"+882", "international networks"}, {"+883", "international networks"}, {"+979", "international premium rate"},
 }
 
+// Dublin numbers starting with 5 share the prefix of Ireland's 15xx numbers and
+// are shorter: +353 1 5xx xxxx against +353 15xx xxx xxx.
+const (
+	irelandPremiumPrefix = "+35315"
+	irelandPremiumLength = len("+3531550123456")
+)
+
 func premiumRange(number string) string {
 	for _, r := range premiumRanges {
+		if r.prefix == irelandPremiumPrefix && len(number) < irelandPremiumLength {
+			continue
+		}
 		if strings.HasPrefix(number, r.prefix) {
 			return r.label
 		}
@@ -430,7 +461,7 @@ func (a *App) attachForwarded(project string, rows []callRow, out []map[string]a
 	if len(index) == 0 {
 		return
 	}
-	result, err := a.db().db.Query(`SELECT l.call_id,l.destination_id,COALESCE(d.name,''),COALESCE(d.kind,l.kind),l.started_at,l.answered_at,l.ended_at,l.shown_number,l.transfer_id
+	result, err := a.readDB().db.Query(`SELECT l.call_id,l.destination_id,COALESCE(d.name,''),COALESCE(d.kind,l.kind),l.started_at,l.answered_at,l.ended_at,l.shown_number,l.transfer_id
 		FROM call_legs l INDEXED BY idx_call_legs_call LEFT JOIN routing_destinations d ON d.id=l.destination_id AND d.project_id=l.project_id
 		WHERE l.project_id=? AND l.call_id IN (`+phonePlaceholders(len(ids)-1)+`) AND l.answered_at<>'' ORDER BY l.answered_at`, ids...)
 	if err != nil {
@@ -555,6 +586,7 @@ func (a *App) forwardRulesPublic(project string) (map[string]any, error) {
 	return map[string]any{
 		"allowed_country_codes":   rules.AllowedCountryCodes,
 		"block_premium":           rules.BlockPremium,
+		"dial_country_codes":      rules.DialCountryCodes,
 		"effective_country_codes": a.forwardAllowedCodes(project, rules, lines),
 	}, nil
 }
@@ -578,6 +610,15 @@ func (a *App) handleForwardingRouting(w http.ResponseWriter, r *http.Request, pr
 		if err := decodeJSONBody(r, &body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+		if body.DialCountryCodes == nil {
+			// A client that does not know this rule must not clear it.
+			current, err := a.forwardRules(project)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			body.DialCountryCodes = current.DialCountryCodes
 		}
 		if _, err := a.saveForwardRules(project, body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -622,7 +663,7 @@ func (a *App) toolForwardingUsage(_ context.Context, ctx *sdk.AppCtx, args map[s
 	return usage, nil
 }
 
-func (a *App) toolForwardingRulesSet(_ context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolForwardingRulesSet(callerCtx context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	project := ctx.CurrentProject()
 	if project == "" {
 		return mcpError("project context required"), nil
@@ -631,14 +672,19 @@ func (a *App) toolForwardingRulesSet(_ context.Context, ctx *sdk.AppCtx, args ma
 	if err != nil {
 		return mcpError("forwarding rules: " + err.Error()), nil
 	}
-	if raw, ok := args["allowed_country_codes"]; ok {
+	previous := rules
+	for name, codes := range map[string]*[]string{"allowed_country_codes": &rules.AllowedCountryCodes, "dial_country_codes": &rules.DialCountryCodes} {
+		raw, ok := args[name]
+		if !ok {
+			continue
+		}
 		list, ok := raw.([]any)
 		if !ok {
-			return mcpError("allowed_country_codes must be a list of calling codes, for example [\"33\",\"32\"]"), nil
+			return mcpError(name + " must be a list of calling codes, for example [\"33\",\"32\"]"), nil
 		}
-		rules.AllowedCountryCodes = []string{}
+		*codes = []string{}
 		for _, item := range list {
-			rules.AllowedCountryCodes = append(rules.AllowedCountryCodes, strings.TrimSpace(fmt.Sprint(item)))
+			*codes = append(*codes, strings.TrimSpace(fmt.Sprint(item)))
 		}
 	}
 	if raw, ok := args["block_premium"]; ok {
@@ -647,6 +693,18 @@ func (a *App) toolForwardingRulesSet(_ context.Context, ctx *sdk.AppCtx, args ma
 			return mcpError("block_premium must be true or false"), nil
 		}
 		rules.BlockPremium = flag
+	}
+	if rules, err = normalizeForwardRules(rules); err != nil {
+		return mcpError("forwarding rules: " + err.Error()), nil
+	}
+	if callerAgentID(callerCtx) != 0 {
+		lines, err := a.projectLineNumbers(project)
+		if err != nil {
+			return mcpError("forwarding rules: " + err.Error()), nil
+		}
+		if a.rulesLoosened(project, previous, rules, lines) {
+			return mcpError(agentLoosensRules), nil
+		}
 	}
 	if _, err = a.saveForwardRules(project, rules); err != nil {
 		return mcpError("forwarding rules: " + err.Error()), nil

@@ -247,7 +247,7 @@ func statisticsBuckets(f callStatisticsFilter) []statisticsBucket {
 	return result
 }
 
-const statisticsJoin = ` FROM calls c LEFT JOIN telephony_audio_reports a ON a.call_id=c.id AND a.project_id=c.project_id LEFT JOIN telephony_call_owners o ON o.call_id=c.id AND o.project_id=c.project_id LEFT JOIN telephony_audio_pending p ON p.call_id=c.id `
+const statisticsJoin = ` FROM calls c LEFT JOIN telephony_audio_reports a ON a.call_id=c.id AND a.project_id=c.project_id LEFT JOIN telephony_call_owners o ON o.call_id=c.id AND o.project_id=c.project_id LEFT JOIN telephony_audio_pending p ON p.call_id=c.id LEFT JOIN telephony_audio_metrics m ON m.call_id=a.call_id `
 
 func (f callStatisticsFilter) where(project string) (string, []any) {
 	w := `c.project_id=? AND unixepoch(c.placed_at)>=? AND unixepoch(c.placed_at)<?`
@@ -267,6 +267,9 @@ func (f callStatisticsFilter) where(project string) (string, []any) {
 
 // Only compact summary metrics enter this query. Never load recording data,
 // RTP history, credentials or raw browser diagnostics for a statistics page.
+// Triggers keep these same values in telephony_audio_metrics (migration 086);
+// the expressions here serve reports housekeeping has not copied there yet, and
+// changing one means rebuilding that table.
 const statisticsBrowserObserved = `(COALESCE(json_extract(a.summary_json,'$.metrics.browser_observed'),0)=1 OR COALESCE(json_extract(a.summary_json,'$.browser_state'),'')<>'' OR COALESCE(json_extract(a.summary_json,'$.context_state'),'')<>'' OR json_type(a.summary_json,'$.metrics.webrtc_packets_lost') IS NOT NULL)`
 const statisticsCoverage = `(CASE WHEN json_type(a.summary_json,'$.metrics.sip_packets_received') IS NOT NULL THEN 1 ELSE 0 END
  + CASE WHEN ` + statisticsBrowserObserved + ` THEN 2 ELSE 0 END
@@ -321,7 +324,7 @@ func (c *callsDB) callStatistics(ctx context.Context, project string, f callStat
 	}
 	defer tx.Rollback()
 	where, args := f.where(project)
-	rows, err := tx.QueryContext(ctx, `SELECT c.id,c.status,c.direction,c.carrier_slug,c.from_number,c.to_number,c.placed_at,unixepoch(c.placed_at),COALESCE(unixepoch(c.answered_at),0),COALESCE(unixepoch(c.ended_at),0),COALESCE(o.principal,''),COALESCE(json_extract(a.summary_json,'$.telemetry'),0),p.call_id IS NOT NULL,`+statisticsMetrics+`,`+statisticsCoverage+statisticsJoin+`WHERE `+where+` ORDER BY unixepoch(c.placed_at) DESC,c.id DESC`, args...)
+	rows, err := tx.QueryContext(ctx, `SELECT c.id,c.status,c.direction,c.carrier_slug,c.from_number,c.to_number,c.placed_at,unixepoch(c.placed_at),COALESCE(unixepoch(c.answered_at),0),COALESCE(unixepoch(c.ended_at),0),COALESCE(o.principal,''),COALESCE(m.telemetry,json_extract(a.summary_json,'$.telemetry'),0),p.call_id IS NOT NULL,COALESCE(m.metrics_json,`+statisticsMetrics+`),COALESCE(m.coverage,`+statisticsCoverage+`)`+statisticsJoin+`WHERE `+where+` ORDER BY unixepoch(c.placed_at) DESC,c.id DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +448,7 @@ func (a *App) serveCallStatistics(w http.ResponseWriter, r *http.Request, projec
 		return
 	}
 	started := time.Now()
-	v, err := a.db().callStatistics(r.Context(), project, f, now)
+	v, err := a.readDB().callStatistics(r.Context(), project, f, now)
 	if err != nil {
 		http.Error(w, "statistics unavailable; retry shortly", 503)
 		return

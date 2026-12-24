@@ -59,6 +59,24 @@ and **Storage import failed**. A local original remains available after an
 import failure. Existing size and SHA-256 verification remains mandatory before
 marking a recording stored or removing the original in move mode.
 
+## Incomplete recordings
+
+A local recording that stops before the call does is kept and imported like any
+other, with the audio captured until then. Its `incomplete_reason` stays set
+after the import, and `storage_state_label` ends in "(incomplete audio)":
+
+| `incomplete_reason` | Cause |
+|---|---|
+| `recording stopped early: disk write failed` | A write failed, for example on a full disk. |
+| `recording stopped early: size limit reached` | The capture limit was reached. |
+| `recording interrupted by an app restart` | The app stopped during the call. The next start completes the file from what is on disk. |
+
+The start-up repair runs once, before calls are accepted, on at most the 1000
+newest interrupted recordings, and writes 44 bytes per file. Deleted or expired
+recordings, and missing, empty or unexpected files, become `failed` as before;
+their files are left alone. A recording without any audio is still removed. If the mono
+copy cannot be made, the two-channel original is kept instead.
+
 ## Local verification — 12 October 2026
 
 The accelerated matrix uses the actual local SIP recorder, 24 kHz dual PCM,

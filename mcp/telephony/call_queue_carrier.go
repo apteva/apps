@@ -301,10 +301,12 @@ func (a *App) telnyxQueueEvent(ctx *sdk.AppCtx, row *callRow, clientState, statu
 	if !ok {
 		return false, nil
 	}
-	if status != "" && status != "completed" {
-		return true, nil // stopped by us, or failed: the next step comes from elsewhere
+	switch status {
+	case "", "completed", "failed":
+		// A recording that cannot be played is skipped, not waited for.
+		return true, a.advanceTelnyxQueueAudio(ctx, row, entryID, seq, "ended")
 	}
-	return true, a.advanceTelnyxQueueAudio(ctx, row, entryID, seq, "ended")
+	return true, nil // stopped by us, or the call ended: the next step comes from elsewhere
 }
 
 // telnyxQueueDigit takes the queue's callback branch when the caller presses
@@ -390,7 +392,7 @@ func (a *App) twilioQueueTwiML(ctx *sdk.AppCtx, row *callRow, route *routeRow, p
 // runQueueAudioTick starts periodic messages that are due on carrier-played
 // queues. Direct SIP times its own messages.
 func (a *App) runQueueAudioTick(ctx *sdk.AppCtx, project string, now time.Time) error {
-	rows, err := a.db().db.Query(`SELECT `+prefixedQueueEntryColumns("e")+` FROM call_queue_entries e JOIN calls c ON c.id=e.call_id
+	rows, err := a.db().db.Query(`SELECT `+prefixedQueueEntryColumns("e")+` FROM call_queue_entries e INDEXED BY idx_call_queue_entries_active JOIN calls c ON c.id=e.call_id
 		WHERE e.project_id=? AND e.status IN ('waiting','offering') AND e.audio_next_at<>'' AND e.audio_next_at<=? AND e.audio_state='music'
 			AND c.status='pending' AND c.carrier_slug IN ('telnyx','twilio') LIMIT 100`, project, ringTime(now))
 	if err != nil {

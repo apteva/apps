@@ -6,6 +6,8 @@ interface Totals {
   calls: number;
   answered_person: number;
   answered_ai: number;
+  /** Missing from servers before 0.42.0. */
+  answered_outside_number?: number;
   missed: number;
   abandoned: number;
   failed: number;
@@ -14,7 +16,7 @@ interface Totals {
   average_wait_seconds: number | null;
   average_length_seconds: number | null;
 }
-interface Bucket { from: string; until: string; answered_person: number; answered_ai: number; missed: number; abandoned: number }
+interface Bucket { from: string; until: string; answered_person: number; answered_ai: number; answered_outside_number?: number; missed: number; abandoned: number }
 interface OverviewResponse {
   generated_at: string;
   granularity: "hour" | "day";
@@ -28,6 +30,7 @@ const ranges: Record<Range, string> = { today: "Today", "7d": "Last 7 days", "30
 const series = [
   { key: "answered_person", label: "Answered by a person", color: "var(--success)" },
   { key: "answered_ai", label: "Answered by AI", color: "var(--accent)" },
+  { key: "answered_outside_number", label: "Outside number", color: "var(--recurring)" },
   { key: "missed", label: "Missed", color: "var(--warn)" },
   { key: "abandoned", label: "Abandoned", color: "var(--error)" },
 ] as const;
@@ -45,10 +48,10 @@ function timezone(): string {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { return ""; }
 }
 
-function OutcomeChart({ data }: { data: OverviewResponse }) {
+export function OutcomeChart({ data }: { data: OverviewResponse }) {
   const [hover, setHover] = useState<number | null>(null);
   const buckets = data.buckets;
-  const max = Math.max(1, ...buckets.map((b) => b.answered_person + b.answered_ai + b.missed + b.abandoned));
+  const max = Math.max(1, ...buckets.map((b) => series.reduce((sum, s) => sum + (b[s.key] ?? 0), 0)));
   const width = 600, height = 120, gap = buckets.length > 40 ? 1 : 2;
   const barWidth = buckets.length ? Math.max(1, width / buckets.length - gap) : 0;
   const label = (b: Bucket) => {
@@ -78,7 +81,7 @@ function OutcomeChart({ data }: { data: OverviewResponse }) {
       </svg>
       <div className="mt-1 flex justify-between text-xs text-text-muted">
         <span>{buckets[0] ? label(buckets[0]) : ""}</span>
-        <span className="tabular-nums">{shown ? `${label(shown)} · ${shown.answered_person} person · ${shown.answered_ai} AI · ${shown.missed} missed · ${shown.abandoned} abandoned` : `Peak ${max} calls per ${data.granularity}`}</span>
+        <span className="tabular-nums">{shown ? `${label(shown)} · ${shown.answered_person} person · ${shown.answered_ai} AI · ${shown.answered_outside_number ?? 0} outside · ${shown.missed} missed · ${shown.abandoned} abandoned` : `Peak ${max} calls per ${data.granularity}`}</span>
         <span>{buckets.length ? label(buckets[buckets.length - 1]) : ""}</span>
       </div>
       <ul className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-text-muted" aria-label="Chart legend">
@@ -90,6 +93,20 @@ function OutcomeChart({ data }: { data: OverviewResponse }) {
       </ul>
     </div>
   );
+}
+
+export function overviewFigures(t?: Totals): { label: string; value: string; tone?: string; hint?: string }[] {
+  return [
+    { label: "Total calls", value: t ? String(t.calls) : "—", hint: t && t.active ? `${t.active} still in progress` : undefined },
+    { label: "Answered by a person", value: t ? String(t.answered_person) : "—" },
+    { label: "Answered by AI", value: t ? String(t.answered_ai) : "—" },
+    { label: "Outside number", value: t ? String(t.answered_outside_number ?? 0) : "—", hint: "Answered on a phone outside the project" },
+    { label: "Missed", value: t ? String(t.missed + t.failed) : "—", tone: t && t.missed + t.failed > 0 ? "text-warn" : undefined, hint: t && t.failed ? `includes ${t.failed} failed` : undefined },
+    { label: "Abandoned", value: t ? String(t.abandoned) : "—", tone: t && t.abandoned > 0 ? "text-error" : undefined, hint: "Caller hung up before an answer" },
+    { label: "Answer rate", value: t?.answer_rate != null ? `${Math.round(t.answer_rate)}%` : "—" },
+    { label: "Average wait", value: formatDuration(t?.average_wait_seconds), hint: "Until answered" },
+    { label: "Average call length", value: formatDuration(t?.average_length_seconds) },
+  ];
 }
 
 const control = "w-full min-w-0 rounded border border-border bg-bg p-2 text-xs text-text";
@@ -118,16 +135,7 @@ export default function CallsOverviewWidget(props: AudioDashboardHost) {
     return <section className="rounded border border-border bg-bg-card p-4"><h2 className="text-sm font-semibold">Telephony stats</h2><p className="text-xs text-text-muted">Select a project to see call statistics.</p></section>;
   }
   const t = data?.totals;
-  const figures: { label: string; value: string; tone?: string; hint?: string }[] = [
-    { label: "Total calls", value: t ? String(t.calls) : "—", hint: t && t.active ? `${t.active} still in progress` : undefined },
-    { label: "Answered by a person", value: t ? String(t.answered_person) : "—" },
-    { label: "Answered by AI", value: t ? String(t.answered_ai) : "—" },
-    { label: "Missed", value: t ? String(t.missed + t.failed) : "—", tone: t && t.missed + t.failed > 0 ? "text-warn" : undefined, hint: t && t.failed ? `includes ${t.failed} failed` : undefined },
-    { label: "Abandoned", value: t ? String(t.abandoned) : "—", tone: t && t.abandoned > 0 ? "text-error" : undefined, hint: "Caller hung up before an answer" },
-    { label: "Answer rate", value: t?.answer_rate != null ? `${Math.round(t.answer_rate)}%` : "—" },
-    { label: "Average wait", value: formatDuration(t?.average_wait_seconds), hint: "Until answered" },
-    { label: "Average call length", value: formatDuration(t?.average_length_seconds) },
-  ];
+  const figures = overviewFigures(t);
   return (
     <section className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-bg-card">
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border p-3">

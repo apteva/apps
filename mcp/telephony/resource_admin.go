@@ -501,15 +501,31 @@ func (a *App) administrativeToolBoundary(name string, next func(context.Context,
 				}
 				return result, nil
 			}
-			for _, prefix := range []string{"telephony_destinations_", "telephony_flows_", "telephony_ring_groups_", "telephony_routes_", "telephony_outbound_policy", "telephony_access_", "telephony_queues_"} {
+			for _, prefix := range boundServiceRefusedTools {
 				if strings.HasPrefix(name, prefix) {
 					return adminFailure(adminError("forbidden", "bound services must use scoped resource administration")), nil
 				}
 			}
 		}
+		if refused := a.refuseCallThread(c, name); refused != "" {
+			return mcpError(refused), nil
+		}
 		return next(c, app, args)
 	}
 }
+
+// boundServiceRefusedTools are the name prefixes of the administration tools a
+// bound service cannot call: routing and access, and what /numbers/,
+// /recording-settings and the forwarding rules offer over HTTP.
+var boundServiceRefusedTools = []string{
+	"telephony_destinations_", "telephony_flows_", "telephony_ring_groups_", "telephony_routes_", "telephony_access_", "telephony_queues_",
+	"telephony_outbound_policy", "telephony_outbound_transport", "telephony_outbound_settings_set",
+	"telephony_forwarding_rules_set", "telephony_recording_settings_set",
+	"telephony_numbers_search", "telephony_numbers_purchase",
+	"telephony_address", "telephony_identit", "telephony_regulatory_", "telephony_compliance_",
+	"telephony_agent_audio_profile", "telephony_sip_audio_profile", "telephony_carrier_media_settings", "telephony_local_media_settings",
+}
+
 func boundServiceHTTP(r *http.Request) bool {
 	return r.Header.Get(sdk.HeaderBoundCallerInstallID) != "" || r.Header.Get(sdk.HeaderBoundCallerAppName) != ""
 }

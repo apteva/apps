@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { subscribeAudioDashboardEvents, isAudioDashboardEvent } from "../../ui/audio-dashboard-events";
+import { eventReloader, subscribeAudioDashboardEvents, isAudioDashboardEvent } from "../../ui/audio-dashboard-events";
 const host = { appName: "telephony", projectId: "p1", installId: 42 };
 const event = { app: "telephony", project_id: "p1", install_id: 42, topic: "telephony.audio.reports.changed", seq: 1 };
 const oldWindow = globalThis.window, oldSource = globalThis.EventSource;
@@ -41,4 +41,26 @@ test("unavailable SSE selects polling fallback without throwing", () => {
  globalThis.window = new EventTarget() as unknown as Window & typeof globalThis;
  globalThis.EventSource = undefined as any;
  const modes: string[]=[];subscribeAudioDashboardEvents(host, () => {}, mode => modes.push(mode))();expect(modes).toEqual(["fallback"]);
+});
+test("steady events reload one at a time, never interrupting a slow answer, and end with fresh data", async () => {
+ let started = 0, finished = 0, overlapped = false;
+ const reloader = eventReloader(async () => {
+  if (started !== finished) overlapped = true;
+  started++;
+  await Bun.sleep(500);
+  finished++;
+ }, 300);
+ // Reports keep coming for longer than an answer takes.
+ for (let i = 0; i < 10; i++) { reloader.changed(); await Bun.sleep(140); }
+ expect(finished).toBeGreaterThanOrEqual(1);
+ await Bun.sleep(1300);
+ expect(overlapped).toBe(false);
+ expect(started).toBe(finished);
+ expect(started).toBeLessThanOrEqual(3);
+ const settled = started;
+ await Bun.sleep(450);
+ expect(started).toBe(settled);
+ reloader.changed(); reloader.stop();
+ await Bun.sleep(450);
+ expect(started).toBe(settled);
 });

@@ -872,6 +872,10 @@ func (a *App) bridgeDirectSIPMedia(session *sipSession) {
 	for a.bridgeSIPMedia(bridge) {
 		bridge.takePrepared = nil
 	}
+	// The bridge after a transfer may end before it takes over the recorder.
+	if media != nil {
+		media.recorder.Swap(nil).Close()
+	}
 }
 
 // sipCoreCloseStatus is the Close frame Core receives when a direct SIP bridge

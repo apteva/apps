@@ -109,6 +109,33 @@ func TestLiveCallsWidgetPhasesFiltersAndAnswerers(t *testing.T) {
 	}
 }
 
+// Automatic pick-up sessions expire; an adviser who left is not connected.
+func TestLiveCallsWidgetIgnoresExpiredAutomaticPickup(t *testing.T) {
+	softphoneTestCtx(t)
+	a := &App{installID: 42}
+	phoneTestPolicy(t, a)
+	state := func() any {
+		for _, v := range dashboardTestResult(t, a, "?view=live")["answerers"].([]any) {
+			if m := v.(map[string]any); m["name"] == "support" {
+				return m["state"]
+			}
+		}
+		return nil
+	}
+	insert := func(expires time.Time) {
+		widgetTestExec(t, a, `DELETE FROM telephony_auto_answer_sessions`)
+		widgetTestExec(t, a, `INSERT INTO telephony_auto_answer_sessions(project_id,principal,session_id,expires_at) VALUES('project-a',?,'tab',?)`, phoneTestIdentity("eve").key(), expires.UnixMilli())
+	}
+	insert(time.Now().Add(time.Minute))
+	if got := state(); got != "connected" {
+		t.Fatalf("current session: %v", got)
+	}
+	insert(time.Now().Add(-time.Minute))
+	if got := state(); got != "offline" {
+		t.Fatalf("expired session: %v", got)
+	}
+}
+
 func TestSoftphonePresenceCountsStreams(t *testing.T) {
 	var p softphonePresence
 	id := phoneTestIdentity("alice")
@@ -147,6 +174,7 @@ func TestCallsOverviewWidgetOutcomes(t *testing.T) {
 	}
 	add("person", "completed", "inbound", "human", "caller", 10*time.Second, 70*time.Second, 60)
 	add("ai", "completed", "inbound", "realtime", "agent", 20*time.Second, 140*time.Second, 0)
+	add("forwarded", "completed", "inbound", peerKindExternal, "caller", 15*time.Second, 105*time.Second, 0)
 	add("abandoned", "canceled", "inbound", "human", "caller", 0, 15*time.Second, 0)
 	add("hung-up", "completed", "inbound", "human", "caller", 0, 5*time.Second, 0)
 	add("missed", "no-answer", "inbound", "human", "", 0, 30*time.Second, 0)
@@ -160,18 +188,18 @@ func TestCallsOverviewWidgetOutcomes(t *testing.T) {
 	until := time.Now().UTC().Add(time.Minute).Truncate(time.Second).Format(time.RFC3339)
 	result := dashboardTestResult(t, a, "?view=overview&from="+from+"&until="+until)
 	totals := result["totals"].(map[string]any)
-	expect := map[string]float64{"calls": 8, "answered_person": 1, "answered_ai": 1, "abandoned": 2, "missed": 2, "failed": 1, "active": 1}
+	expect := map[string]float64{"calls": 9, "answered_person": 1, "answered_ai": 1, "answered_outside_number": 1, "abandoned": 2, "missed": 2, "failed": 1, "active": 1}
 	for k, v := range expect {
 		if totals[k] != v {
 			t.Fatalf("%s=%v want %v (%v)", k, totals[k], v, totals)
 		}
 	}
-	// 2 answered of 6 decided calls (failed and active excluded).
-	if rate := totals["answer_rate"].(float64); rate < 33.3 || rate > 33.4 {
+	// 3 answered of 7 decided calls (failed and active excluded).
+	if rate := totals["answer_rate"].(float64); rate < 42.8 || rate > 42.9 {
 		t.Fatal(rate)
 	}
-	// Wait averages answered calls (10, 20, 5); length averages ended answered calls (60, 120).
-	if totals["average_wait_seconds"].(float64) < 11.6 || totals["average_wait_seconds"].(float64) > 11.7 {
+	// Wait averages answered calls (10, 20, 15, 5); length averages ended answered calls (60, 120, 90).
+	if totals["average_wait_seconds"].(float64) != 12.5 {
 		t.Fatal(totals["average_wait_seconds"])
 	}
 	if totals["average_length_seconds"] != float64(90) {
@@ -183,13 +211,13 @@ func TestCallsOverviewWidgetOutcomes(t *testing.T) {
 	sum := 0.0
 	for _, b := range result["buckets"].([]any) {
 		m := b.(map[string]any)
-		sum += m["answered_person"].(float64) + m["answered_ai"].(float64) + m["missed"].(float64) + m["abandoned"].(float64)
+		sum += m["answered_person"].(float64) + m["answered_ai"].(float64) + m["answered_outside_number"].(float64) + m["missed"].(float64) + m["abandoned"].(float64)
 	}
-	if sum != 7 { // every terminal call lands in exactly one bucket; failed counts as missed
+	if sum != 8 { // every terminal call lands in exactly one bucket; failed counts as missed
 		t.Fatal("bucket sum", sum)
 	}
 	inbound := dashboardTestResult(t, a, "?view=overview&direction=inbound&from="+from+"&until="+until)
-	if inbound["totals"].(map[string]any)["calls"] != float64(6) {
+	if inbound["totals"].(map[string]any)["calls"] != float64(7) {
 		t.Fatal(inbound["totals"])
 	}
 	if w := phoneTestRequest(a, nil, "GET", "/audio-health?view=overview&direction=bad", nil); w.Code != 400 {

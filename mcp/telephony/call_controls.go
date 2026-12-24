@@ -150,6 +150,10 @@ func (a *App) handleCallControlSettings(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if boundServiceHTTP(r) {
+		http.Error(w, "operator setup credentials required", http.StatusForbidden)
+		return
+	}
 	var body struct {
 		HoldMusicURL           *string `json:"hold_music_url"`
 		HoldMusicStorageFileID *int64  `json:"hold_music_storage_file_id"`

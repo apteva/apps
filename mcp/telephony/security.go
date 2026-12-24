@@ -22,8 +22,10 @@ import (
 
 const maxCarrierFrameBytes = 1 << 20
 
+// maxCallsPerMinute is a project's limit on outbound calls. The default lets
+// three people or agents dial at their own limit, see maxCallsPerDialer.
 func maxCallsPerMinute() int {
-	value := 10
+	value := 30
 	if raw := strings.TrimSpace(os.Getenv("TELEPHONY_MAX_CALLS_PER_MINUTE")); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 && parsed <= 1000 {
 			value = parsed

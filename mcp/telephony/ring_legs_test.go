@@ -33,8 +33,9 @@ func (p *ringTestPlatform) ExecuteIntegrationTool(id int64, tool string, input m
 func externalRingFixture(t *testing.T, strategy string) (*App, *callsDB, *sdk.AppCtx, *ringTestPlatform) {
 	app, db, plan := ringFixture(t, strategy)
 	platform := &ringTestPlatform{}
-	ctx := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil).WithProject("p1")
-	globalCtx = ctx
+	mounted := sdk.NewAppCtxForTest(&sdk.Manifest{}, db.db, sdk.Config{}, platform, nil)
+	ctx := mounted.WithProject("p1")
+	globalCtx = mounted
 	for i := 0; i < 3; i++ {
 		dest := plan.GroupDestinations[fmt.Sprint("d", i)]
 		dest.Kind = "pstn"

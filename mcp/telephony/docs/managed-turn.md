@@ -15,7 +15,7 @@ TURN through the fallback transport.
 ## Configuration and precedence
 
 1. Bind the TURN app in Telephony's integrations.
-2. Open Numbers → WebRTC relay / TURN settings and choose **Optional TURN app**
+2. Open Settings → WebRTC relay / TURN settings and choose **Optional TURN app**
    as the project's credential source.
 3. Keep the default **Direct preferred; relay available** policy for normal
    operation. Forced relay is available for controlled comparisons.

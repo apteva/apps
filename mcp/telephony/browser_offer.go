@@ -28,7 +28,14 @@ func (a *App) softphoneOfferResponse(w http.ResponseWriter, r *http.Request, pro
 		http.Error(w, "application user required", 403)
 		return
 	}
-	unlock := a.softphones.lockClaim(callID)
+	release := a.softphones.lockClaim(callID)
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			release()
+		}
+	}
 	defer unlock()
 	row, err := a.db().findCall(callID)
 	if err != nil {
@@ -37,6 +44,27 @@ func (a *App) softphoneOfferResponse(w http.ResponseWriter, r *http.Request, pro
 	}
 	if row == nil || row.ProjectID != project {
 		http.NotFound(w, r)
+		return
+	}
+	if t := a.transfers.get(callID); decline && t != nil && !t.isFinished() && !isTerminalStatus(row.Status) && request.OfferID == t.ID {
+		declined, left, err := a.declineTransfer(p, t)
+		if err != nil {
+			http.Error(w, "decline unavailable", 500)
+			return
+		}
+		if !declined {
+			http.NotFound(w, r)
+			return
+		}
+		unlock()
+		ctx := globalCtx.WithProject(project)
+		if left {
+			a.transferChanged(ctx, callID)
+		} else {
+			// Nobody is left to ring: the caller returns as after a timeout.
+			a.finishTransfer(ctx, t, transferNoAnswer, "declined")
+		}
+		writeJSON(w, map[string]any{"offer_id": t.ID, "declined": true, "transfer_ended": !left})
 		return
 	}
 	if row.Status != "pending" {
