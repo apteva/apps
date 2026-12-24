@@ -8,8 +8,10 @@ import (
 
 // I2CDevice is one addressed I2C target on a board.
 type I2CDevice struct {
-	DesignID    int64  `json:"design_id,omitempty"`
-	DesignName  string `json:"design_name,omitempty"`
+	DesignID   int64  `json:"design_id,omitempty"`
+	DesignName string `json:"design_name,omitempty"`
+	// Block is the position in design_ids of the board the device is on.
+	Block       int    `json:"block,omitempty"`
 	ComponentID string `json:"component_id"`
 	Designator  string `json:"designator"`
 	Name        string `json:"name"`

@@ -130,6 +130,24 @@ func (s *Service) ImportKiCadFootprint(content []byte, options LibraryImportOpti
 		part.Designator = designatorPrefixFor(part)
 	}
 	part.Provenance.ImportedAt = time.Now().UTC().Format(time.RFC3339)
+	// One KiCad footprint serves many parts: SOT-23 for one MPN must not
+	// replace SOT-23 for another. Importing the same part again updates it.
+	base := part.ID
+	for i := 0; ; i++ {
+		existing, err := s.store.GetLibraryPart(s.project, part.ID)
+		if errors.Is(err, errLibraryPartNotFound) || err == nil && sameLibraryPart(existing, part) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		label := strings.ToLower(strings.ReplaceAll(firmwareMacroName(firstNonEmpty(part.MPN, part.LCSC, part.Name)), "_", "-"))
+		label = strings.Trim(label[:min(len(label), 40)], "-")
+		if i > 0 {
+			label += fmt.Sprintf("-%d", i+1)
+		}
+		part.ID = base[:min(len(base), max(1, 120-len(label)-1))] + "." + label
+	}
 	if err := s.store.UpsertLibraryPart(s.project, part, author); err != nil {
 		return nil, err
 	}
@@ -137,6 +155,18 @@ func (s *Service) ImportKiCadFootprint(content []byte, options LibraryImportOpti
 		s.ctx.Emit("pcb.library.part_imported", map[string]any{"part_id": part.ID, "name": part.Name, "pads": len(part.Footprint.Pads), "source_sha256": part.Provenance.SourceSHA256})
 	}
 	return result, nil
+}
+
+// sameLibraryPart reports whether an import is the part already stored: the
+// same MPN, or the same LCSC number, or the same name when neither is known.
+func sameLibraryPart(have, part *LibraryPart) bool {
+	if have.MPN != "" && part.MPN != "" {
+		return strings.EqualFold(have.MPN, part.MPN)
+	}
+	if have.LCSC != "" && part.LCSC != "" {
+		return strings.EqualFold(have.LCSC, part.LCSC)
+	}
+	return have.Name == part.Name
 }
 
 // LibraryPlaceRequest places one library part into a design revision.

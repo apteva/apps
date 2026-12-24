@@ -79,8 +79,16 @@ func (s *Store) ListDesigns(project, q, status string, limit int) ([]Design, err
 	} else if status != "all" {
 		where = append(where, "archived=0")
 	}
-	args = append(args, limit)
-	rows, err := s.db.Query(`SELECT id,project_id,name,status,COALESCE(current_revision_id,0),archived,created_at,updated_at FROM pcb_designs WHERE `+strings.Join(where, " AND ")+` ORDER BY updated_at DESC,id DESC LIMIT ?`, args...)
+	return s.queryDesigns(strings.Join(where, " AND "), append(args, limit)...)
+}
+
+// ActiveDesigns returns every design of the project that is not archived.
+func (s *Store) ActiveDesigns(project string) ([]Design, error) {
+	return s.queryDesigns("project_id=? AND archived=0", project, -1)
+}
+
+func (s *Store) queryDesigns(where string, args ...any) ([]Design, error) {
+	rows, err := s.db.Query(`SELECT id,project_id,name,status,COALESCE(current_revision_id,0),archived,created_at,updated_at FROM pcb_designs WHERE `+where+` ORDER BY updated_at DESC,id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -73,7 +73,7 @@ func hasSection(sections []string, name string) bool {
 func applyTemplateSections(dst, src *Definition, sections []string) {
 	src = cloneDefinition(src)
 	if hasSection(sections, "board") {
-		dst.Board, dst.Rules, dst.NetClasses = src.Board, src.Rules, src.NetClasses
+		dst.Board, dst.Rules = src.Board, src.Rules
 		dst.FabProfiles, dst.ActiveFabProfileID = src.FabProfiles, src.ActiveFabProfileID
 	}
 	if hasSection(sections, "mechanical") {
@@ -136,6 +136,17 @@ func applyTemplateSections(dst, src *Definition, sections []string) {
 			}
 		}
 	}
+	// The rest refers to nets and parts by ID: bring only what the target has.
+	pruneReferences(src, componentIDs(dst.Components), netIDSet(dst.Nets))
+	if hasSection(sections, "board") {
+		if hasSection(sections, "components") {
+			// The target's nets were replaced; its classes keep the rest.
+			own := Definition{NetClasses: dst.NetClasses}
+			pruneReferences(&own, nil, netIDSet(dst.Nets))
+			dst.NetClasses = own.NetClasses
+		}
+		dst.NetClasses = mergeNetClasses(dst.NetClasses, src.NetClasses)
+	}
 	if hasSection(sections, "keepouts") {
 		dst.Keepouts = src.Keepouts
 	}
@@ -145,7 +156,7 @@ func applyTemplateSections(dst, src *Definition, sections []string) {
 	if hasSection(sections, "routing") {
 		dst.Traces, dst.Vias, dst.DifferentialPairs = src.Traces, src.Vias, src.DifferentialPairs
 	}
-	if hasSection(sections, "schematic") {
+	if hasSection(sections, "schematic") && (src.Schematic != nil || len(dst.Components) == 0) {
 		dst.Schematic = src.Schematic
 	}
 	if hasSection(sections, "firmware") {
@@ -171,13 +182,58 @@ func applyTemplateSections(dst, src *Definition, sections []string) {
 	}
 }
 
+// mergeNetClasses replaces classes of the same ID with the template's and
+// keeps the target's own. A net the template puts in a class leaves the class
+// it had; the target's other nets stay where they are.
+func mergeNetClasses(own, template []NetClass) []NetClass {
+	moved := map[string]bool{}
+	for _, class := range template {
+		for _, id := range class.NetIDs {
+			moved[id] = true
+		}
+	}
+	index := map[string]int{}
+	out := append([]NetClass{}, template...)
+	for i, class := range out {
+		index[class.ID] = i
+	}
+	for _, class := range own {
+		kept := []string{}
+		for _, id := range class.NetIDs {
+			if !moved[id] {
+				kept = append(kept, id)
+			}
+		}
+		if i, ok := index[class.ID]; ok {
+			out[i].NetIDs = append(append([]string{}, out[i].NetIDs...), kept...)
+			continue
+		}
+		class.NetIDs = kept
+		out = append(out, class)
+	}
+	return out
+}
+
+func componentIDs(components []Component) map[string]bool {
+	out := map[string]bool{}
+	for _, c := range components {
+		out[c.ID] = true
+	}
+	return out
+}
+
+func netIDSet(nets []Net) map[string]bool {
+	out := map[string]bool{}
+	for _, n := range nets {
+		out[n.ID] = true
+	}
+	return out
+}
+
 // pruneDangling drops nodes, traces, vias and keepouts that reference parts or
 // nets the copy did not carry, so a partial copy still validates.
 func pruneDangling(def *Definition) {
-	components := map[string]bool{}
-	for _, c := range def.Components {
-		components[c.ID] = true
-	}
+	components := componentIDs(def.Components)
 	nets := def.Nets[:0:0]
 	for _, n := range def.Nets {
 		nodes := n.Nodes[:0:0]
@@ -190,10 +246,12 @@ func pruneDangling(def *Definition) {
 		nets = append(nets, n)
 	}
 	def.Nets = nets
-	netIDs := map[string]bool{}
-	for _, n := range def.Nets {
-		netIDs[n.ID] = true
-	}
+	pruneReferences(def, components, netIDSet(nets))
+}
+
+// pruneReferences drops copper, keepouts, class members and the schematic
+// that refer to components or nets outside the given sets.
+func pruneReferences(def *Definition, components, netIDs map[string]bool) {
 	traces := def.Traces[:0:0]
 	for _, t := range def.Traces {
 		if netIDs[t.NetID] {
@@ -241,17 +299,13 @@ func pruneDangling(def *Definition) {
 		classes = append(classes, c)
 	}
 	def.NetClasses = classes
-	if def.Schematic != nil && !hasAllSchematicParts(def) {
+	if def.Schematic != nil && !hasAllSchematicParts(def, components) {
 		def.Schematic = nil
 	}
 }
 
-func hasAllSchematicParts(def *Definition) bool {
+func hasAllSchematicParts(def *Definition, components map[string]bool) bool {
 	body, _ := json.Marshal(def.Schematic)
-	components := map[string]bool{}
-	for _, c := range def.Components {
-		components[c.ID] = true
-	}
 	var probe struct {
 		Symbols []struct {
 			ComponentID string `json:"component_id"`
@@ -357,7 +411,7 @@ func (s *Service) TemplateSync(templateID int64, dryRun bool, author string) ([]
 	if err != nil {
 		return nil, err
 	}
-	designs, err := s.store.ListDesigns(s.project, "", "active", 200)
+	designs, err := s.store.ActiveDesigns(s.project)
 	if err != nil {
 		return nil, err
 	}
@@ -402,7 +456,7 @@ func (s *Service) TemplateSync(templateID int64, dryRun bool, author string) ([]
 
 // Templates lists designs whose current revision is marked as a template.
 func (s *Service) Templates() ([]map[string]any, error) {
-	designs, err := s.store.ListDesigns(s.project, "", "active", 200)
+	designs, err := s.store.ActiveDesigns(s.project)
 	if err != nil {
 		return nil, err
 	}
