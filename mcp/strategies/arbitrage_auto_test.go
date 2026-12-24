@@ -21,6 +21,8 @@ type autoWorld struct {
 	markets []string
 	books   map[string]*arb.VenueBook
 	broken  bool
+	price   map[string]float64 // by venue, 1 if missing
+	tokens  map[string]string
 }
 
 func (w *autoWorld) rpc(args map[string]any, out any) error {
@@ -28,16 +30,19 @@ func (w *autoWorld) rpc(args map[string]any, out any) error {
 	b := w.books[name]
 	switch args["action"] {
 	case "status":
-		return remarshal(map[string]any{"recording": true, "config": map[string]any{"markets": w.markets, "interval_seconds": 30}}, out)
+		return remarshal(map[string]any{"recording": true, "config": map[string]any{"markets": w.markets, "interval_seconds": 30, "tokens": w.tokens}}, out)
 	case "record":
 		if w.broken {
 			return errors.New("record refused")
 		}
-		var c struct{ Markets []string }
+		var c struct {
+			Markets []string
+			Tokens  map[string]string
+		}
 		if err := remarshal(args["config"], &c); err != nil {
 			return err
 		}
-		w.markets = c.Markets
+		w.markets, w.tokens = c.Markets, c.Tokens
 		return nil
 	case "create":
 		spec := args["spec"].(arb.VenueSpec)
@@ -67,10 +72,14 @@ func (w *autoWorld) rpc(args map[string]any, out any) error {
 // step moves every book one observation on, as the worker does.
 func (w *autoWorld) step(d time.Duration) {
 	w.now, w.seq = w.now.Add(d), w.seq+1
-	f := arb.VenueFrame{Seq: w.seq, At: w.now, Snaps: map[string]arb.VenueSnap{}, Rates: map[string]arb.VenueRate{"USDT": {USD: 1, At: w.now}}}
+	f := arb.VenueFrame{Seq: w.seq, At: w.now, Snaps: map[string]arb.VenueSnap{}, Rates: map[string]arb.VenueRate{"USDT": {USD: 1, At: w.now}, "USDC": {USD: 1, At: w.now}}}
 	for _, k := range w.markets {
 		m, _ := arb.ParseVenueMarket(k)
-		s := arb.VenueSnap{Bids: []arb.VenueLevel{{0.9999, 1e6}}, Asks: []arb.VenueLevel{{1.0001, 1e6}}, At: w.now, Hours: 8}
+		p := w.price[m.Venue]
+		if p == 0 {
+			p = 1
+		}
+		s := arb.VenueSnap{Bids: []arb.VenueLevel{{0.9999 * p, 1e6}}, Asks: []arb.VenueLevel{{1.0001 * p, 1e6}}, At: w.now, Hours: 8}
 		if m.Venue == "mexc" {
 			s.Rate = w.rate * 8
 			f.Funding = append(f.Funding, arb.VenueFunding{Market: k, At: w.now, Rate: w.rate * d.Hours()})
@@ -94,7 +103,7 @@ func TestAutoTraderOpensClosesAndCounts(t *testing.T) {
 	w := &autoWorld{t: t, now: time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC), rate: 0.0002, markets: []string{"binance:perp:BTC-USDT"}, books: map[string]*arb.VenueBook{}}
 	// The search: ABC passes on two pairs, XYZ on one, NEW only just appeared.
 	search := func(rate float64) {
-		s := wideState{Sweep: w.now, Entries: map[string]wideEntry{}, Checks: map[string]arb.WideCheck{}, Rates: map[string]arb.VenueRate{"USDT": {USD: 1, At: w.now}}}
+		s := wideState{Sweep: w.now, Entries: map[string]wideEntry{}, Checks: map[string]arb.WideCheck{}, Rates: map[string]arb.VenueRate{"USDT": {USD: 1, At: w.now}, "USDC": {USD: 1, At: w.now}}}
 		for coin, since := range map[string]time.Duration{"ABC": time.Hour, "XYZ": time.Hour, "NEW": time.Minute} {
 			side := func(venue, kind string, r float64) string {
 				c := arb.WideCheck{Market: arb.WideMarket{Venue: venue, Kind: kind, Coin: coin, Quote: "USDT", Symbol: coin, Bid: 0.9999, Ask: 1.0001, Rate: r * 8, Hours: 8},
@@ -219,5 +228,76 @@ func TestAutoTraderOpensClosesAndCounts(t *testing.T) {
 	n := len(w.books)
 	if err := runAuto(db, "p", w.rpc, w.now); err == nil || len(w.books) != n {
 		t.Fatal("traded on an old search")
+	}
+}
+
+func TestAutoTraderMovesCoinsThroughAGap(t *testing.T) {
+	const token = "0x1111111111111111111111111111111111111111"
+	db := newTestCtx(t).AppDB()
+	w := &autoWorld{t: t, now: time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC), markets: []string{"binance:perp:BTC-USDT"}, books: map[string]*arb.VenueBook{}, price: map[string]float64{"dex-base": 1.03}}
+	leg := func(venue, kind, quote, symbol string, p, size float64) arb.WideCheck {
+		return arb.WideCheck{Market: arb.WideMarket{Venue: venue, Kind: kind, Coin: "ABC", Quote: quote, Symbol: symbol, Bid: p, Ask: p},
+			Snap: &arb.VenueSnap{Bids: []arb.VenueLevel{{p, size}}, Asks: []arb.VenueLevel{{p * 1.0001, size}}, At: w.now},
+			Coin: arb.WideCoin{"base": {Address: token, In: 1, Out: 1, Fee: 0.5}}}
+	}
+	search := func(size float64) {
+		a, b := leg("gate", "spot", "USDT", "ABC_USDT", 1, size), leg("dex-base", "swap", "USDC", token, 1.03, size)
+		p := arb.WidePair{Type: "gap", Coin: "ABC", A: a.Market.Key(), B: b.Market.Key()}
+		blob, err := rules.SealPacket(wideState{Sweep: w.now, Entries: map[string]wideEntry{p.Key(): {Pair: p, At: w.now, Since: w.now.Add(-time.Hour), Read: w.now, Good: true}},
+			Checks: map[string]arb.WideCheck{p.A: a, p.B: b}, Rates: map[string]arb.VenueRate{"USDT": {USD: 1, At: w.now}, "USDC": {USD: 1, At: w.now}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO arbitrage_wide(project,at,data) VALUES('p',1,?) ON CONFLICT(project) DO UPDATE SET data=excluded.data", blob); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick := func() *autoState {
+		t.Helper()
+		if err := runAuto(db, "p", w.rpc, w.now); err != nil {
+			t.Fatal(err)
+		}
+		s, _, _ := readAuto(db, "p")
+		return s
+	}
+	if _, err := autoSwitch(db, "p", true, nil, w.now); err != nil {
+		t.Fatal(err)
+	}
+	search(60) // $60 fits: not worth the fixed costs
+	if s := tick(); len(s.Trades) != 0 {
+		t.Fatalf("took a tiny gap: %+v", s.Trades)
+	}
+	search(1e5)
+	s := tick()
+	if len(s.Trades) != 1 || w.tokens["dex-base:swap:ABC-USDC"] != token {
+		t.Fatalf("%+v, tokens %v", s.Trades, w.tokens)
+	}
+	stages := map[string]bool{}
+	for range 40 {
+		w.step(30 * time.Second)
+		search(1e5)
+		s = tick()
+		for _, x := range s.Trades {
+			stages[x.Stage] = true
+		}
+		if len(s.Trades) == 0 {
+			break
+		}
+	}
+	if len(s.Trades) != 0 || s.Closed != 1 || s.Gaps.Closed != 1 || s.Gaps.Wins != 1 || s.Gaps.Profit < 20 || s.Gaps.Profit > 30 || !stages["moving"] {
+		t.Fatalf("%+v %v", s, stages)
+	}
+	if d := s.Done[0].Ended.Sub(s.Done[0].Opened); d < 10*time.Minute || d > 15*time.Minute {
+		t.Errorf("a transfer on base takes about 10 minutes, took %s", d)
+	}
+	if len(w.markets) != 1 {
+		t.Errorf("left its markets on the recorder: %v", w.markets)
+	}
+	// The daily return keeps one base: gaps can be added once, not resized.
+	if s.Config.capital() != 14300 {
+		t.Errorf("paper money %g", s.Config.capital())
+	}
+	if _, err := autoSwitch(db, "p", true, map[string]any{"max_gaps": 1}, w.now); err == nil {
+		t.Error("changed the number of gap slots after trading")
 	}
 }

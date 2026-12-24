@@ -1,3 +1,7 @@
+## 0.34.0
+
+Paper books can buy a coin, send it to another venue and sell it at the price on arrival, with fees and the return of the proceeds. The recorder follows swap prices on eight blockchains, each pinned to one token contract. [Arbitrage guide](../strategies/ARBITRAGE.md)
+
 ## 0.33.0
 
 Paper books can start from funding rates that were already measured, so they need no waiting time. The recorder follows up to 60 markets. The book list leaves out the automatic trader's books, which Strategies reports together. [Arbitrage guide](../strategies/ARBITRAGE.md)

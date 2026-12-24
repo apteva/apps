@@ -124,7 +124,7 @@ type VenueLane struct {
 }
 
 type VenueSpec struct {
-	Policy   string             `json:"policy"` // funding, gap or carry
+	Policy   string             `json:"policy"` // funding, gap, carry or move
 	Accounts []VenueAccount     `json:"accounts"`
 	Routes   []VenueRoute       `json:"routes"`
 	Lanes    []VenueLane        `json:"lanes,omitempty"`
@@ -175,8 +175,8 @@ func venueDefault(v *float64, d float64) {
 
 // Normalize fills defaults and rejects anything the model cannot represent.
 func (s *VenueSpec) Normalize() error {
-	if s.Policy != "funding" && s.Policy != "gap" && s.Policy != "carry" {
-		return errors.New("policy must be funding, gap or carry")
+	if s.Policy != "funding" && s.Policy != "gap" && s.Policy != "carry" && s.Policy != "move" {
+		return errors.New("policy must be funding, gap, carry or move")
 	}
 	venueDefault(&s.Step, 0.0001)
 	venueDefault(&s.HorizonHours, 72)
@@ -249,8 +249,8 @@ func (s *VenueSpec) Normalize() error {
 		if s.Policy == "carry" && (a.Kind == "perp" || b.Kind != "perp") {
 			return errors.New("carry routes buy the coin on a and short a perpetual on b")
 		}
-		if s.Policy == "gap" && (a.Kind == "perp" || b.Kind == "perp") {
-			return errors.New("gap routes trade spot or on-chain inventory, not perpetuals")
+		if (s.Policy == "gap" || s.Policy == "move") && (a.Kind == "perp" || b.Kind == "perp") {
+			return errors.New("gap and move routes trade coins, not perpetuals")
 		}
 		for _, m := range []VenueMarket{a, b} {
 			fee, ok := s.Fees[m.Venue+":"+m.Kind]
@@ -281,6 +281,33 @@ func (s *VenueSpec) Normalize() error {
 		}
 		if !venues[l.From] || !venues[l.To] || l.From == l.To || !venueCurrencyPattern.MatchString(l.Currency) || !venueCurrencyPattern.MatchString(l.ToCurrency) || !venueNumber(l.FeeFlat, l.FeeBps, l.Minutes, l.Min, l.Max) || l.FeeFlat < 0 || l.FeeBps < 0 || l.FeeBps > 1000 || l.Minutes < 0 || l.Minutes > 43200 || l.Min < 0 || l.Max < 0 || l.Max > 0 && l.Max < l.Min {
 			return errors.New("invalid transfer lane")
+		}
+	}
+	if s.Policy == "move" {
+		return s.moves()
+	}
+	return nil
+}
+
+// moves checks a move book: buy on A, send the coins over the first lane, sell
+// on B. An optional second lane brings the proceeds back.
+func (s VenueSpec) moves() error {
+	if len(s.Routes) != 1 || len(s.Lanes) < 1 || len(s.Lanes) > 2 {
+		return errors.New("a move book has one route, a lane for the coins and optionally one for the proceeds")
+	}
+	a, _ := ParseVenueMarket(s.Routes[0].A)
+	b, _ := ParseVenueMarket(s.Routes[0].B)
+	if l := s.Lanes[0]; l.From != a.Venue || l.To != b.Venue || l.Currency != a.Base || l.ToCurrency != a.Base {
+		return errors.New("the first lane must carry the coins from a to b")
+	}
+	if len(s.Lanes) == 2 {
+		if l := s.Lanes[1]; l.From != b.Venue || l.To != a.Venue || l.Currency != b.Quote || l.ToCurrency != a.Quote {
+			return errors.New("the second lane must bring the proceeds from b back to a")
+		}
+	}
+	for _, x := range s.Accounts {
+		if x.Currency == a.Base && x.Amount > 0 {
+			return errors.New("a move book starts without coins")
 		}
 	}
 	return nil
@@ -1011,6 +1038,10 @@ func (b *VenueBook) settle(f VenueFrame, o VenueOrder, emit venueEmit) {
 		b.cool(f, o.Route)
 		return
 	}
+	if b.Spec.Policy == "move" {
+		b.moved(f, o, r, emit)
+		return
+	}
 	x, y := o.Legs[0].Filled, o.Legs[1].Filled
 	matched := math.Min(x, y)
 	if o.Intent == "close" {
@@ -1057,6 +1088,33 @@ func (b *VenueBook) settle(f VenueFrame, o VenueOrder, emit venueEmit) {
 	b.Holds[o.Route] = VenueHold{Dir: o.Dir, Qty: matched, Opened: f.At, Equity: b.Equity}
 	emit("opened", o.Route, "", map[string]any{"order": o.ID, "qty": matched, "dir": o.Dir})
 }
+
+// moved settles the single leg of a move book. Between buying and selling the
+// coins are simply owned, with all the price risk that brings.
+func (b *VenueBook) moved(f VenueFrame, o VenueOrder, r VenueRoute, emit venueEmit) {
+	got := o.Legs[0].Filled
+	if o.Intent == "open" {
+		if got <= b.Spec.Step/2 {
+			b.cool(f, o.Route)
+			emit("not_filled", o.Route, "", map[string]any{"order": o.ID})
+			return
+		}
+		b.Holds[o.Route] = VenueHold{Dir: 1, Qty: got, Opened: f.At, Equity: b.Equity}
+		emit("opened", o.Route, "", map[string]any{"order": o.ID, "qty": got, "dir": 1})
+		return
+	}
+	m, _ := ParseVenueMarket(r.B)
+	if left := b.floor(b.Balances[m.Venue][m.Base]); left > 0 {
+		h := b.Holds[o.Route]
+		h.Qty = left
+		b.Holds[o.Route] = h // policy sells the rest
+		return
+	}
+	delete(b.Holds, o.Route)
+	b.Stats.Trades++
+	b.cool(f, o.Route)
+	emit("closed", o.Route, "", map[string]any{"order": o.ID, "qty": got})
+}
 func (b *VenueBook) cool(f VenueFrame, route string) {
 	b.Resume[route] = f.At.Add(time.Duration(b.Spec.Cooldown * float64(time.Minute)))
 }
@@ -1102,8 +1160,8 @@ func (b *VenueBook) Accept(f VenueFrame, decisions []VenueDecision) ([]VenueEven
 			if held || b.Halt != "" || b.Status != "active" || dir != 1 && dir != -1 || qty <= 0 {
 				return nil, errors.New("route cannot open now")
 			}
-			if b.Spec.Policy == "carry" && dir != 1 {
-				return nil, errors.New("carry can only buy the coin and short the perpetual")
+			if (b.Spec.Policy == "carry" || b.Spec.Policy == "move") && dir != 1 {
+				return nil, errors.New("this book can only buy the coin on a")
 			}
 			open := len(b.Holds)
 			for _, o := range b.Orders {
@@ -1119,12 +1177,24 @@ func (b *VenueBook) Accept(f VenueFrame, decisions []VenueDecision) ([]VenueEven
 				return nil, errors.New("route has nothing to close")
 			}
 			dir, qty = -h.Dir, h.Qty
+			if b.Spec.Policy == "move" { // only what has arrived can be sold
+				m, _ := ParseVenueMarket(r.B)
+				if qty = b.floor(b.Balances[m.Venue][m.Base]); qty <= 0 {
+					return nil, errors.New("the coins have not arrived")
+				}
+			}
 		default:
 			return nil, fmt.Errorf("unknown decision %q", d.Action)
 		}
 		first := f.At.Add(time.Duration(b.Spec.LatencyMS) * time.Millisecond)
 		second := first.Add(time.Duration(b.Spec.LegDelayMS) * time.Millisecond)
 		legs := []VenueLeg{{Market: r.A, Side: dir, Qty: qty, Due: first}, {Market: r.B, Side: -dir, Qty: qty, Due: second}}
+		if b.Spec.Policy == "move" {
+			legs = legs[:1]
+			if d.Action == "close" {
+				legs[0] = VenueLeg{Market: r.B, Side: -1, Qty: qty, Due: first}
+			}
+		}
 		for i := range legs {
 			s, ok := b.Quote(f, legs[i].Market)
 			if !ok {
@@ -1184,8 +1254,12 @@ func (b *VenueBook) send(f VenueFrame, d VenueDecision) (VenueTransfer, error) {
 	return t, nil
 }
 
-// Flat reports that no perpetual, order or transfer is outstanding.
+// Flat reports that no perpetual, order or transfer is outstanding, and that a
+// move book has sold its coins.
 func (b *VenueBook) Flat() bool {
+	if b.Spec.Policy == "move" && len(b.Holds) > 0 {
+		return false
+	}
 	for _, p := range b.Positions {
 		if p.Qty != 0 {
 			return false

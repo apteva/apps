@@ -72,6 +72,13 @@ sides: it then pays for the coins in full and keeps the short's margin. The
 coins never count as margin, although some exchanges allow that. When the short
 is force-closed or one order fails, the coins are sold.
 
+**move** needs no coins beforehand. It buys on `a`, sends the coins over
+`lanes[0]` and sells on `b` at the price on arrival, whatever that is. An
+optional `lanes[1]` brings the proceeds back, so a round pays for the full loop.
+The book owns the coins while they travel and takes every price move. Swaps on
+followed chains work here, for example `dex-solana:swap:ABC-USDC`; the recorder
+then needs the exact contract in `tokens`, because unrelated tokens share names.
+
 **gap** buys on one venue and sells coins already held on the other. It enters
 when the executable difference exceeds all modelled costs plus `entry_bps`,
 including a share of the cost of moving cash and coins back.
@@ -113,16 +120,23 @@ observations and saves it only when the full state digest matches.
 
 `auto_start` keeps a fixed number of trades open without anyone choosing them.
 Every 30 seconds it looks at the checked results and opens the best ones that
-are graded `good`, are of type funding or carry, need no local account, fit the
-full trade size, have lasted `min_minutes` and leave at least `min_net_bps`.
+are graded `good`, need no local account, have lasted `min_minutes` and leave at
+least `min_net_bps`. Funding and carry results must fit the full trade size.
 It holds one trade per coin. Each trade is its own book, so one failure cannot
 touch another. It starts from last week's measured funding and closes once the
 smoothed rate turns against it. The same pair then rests for six hours.
 
+Price gaps use up to `max_gaps` slots of their own and run as move books. A gap
+may be smaller than the full trade, but must earn as many dollars as the minimum
+asks of a full one. Transfers take 5 to 45 minutes depending on the network, a
+typical time and not a measured one. A withdrawal fee that the venue does not
+publish counts as $5 on Ethereum and $1.50 elsewhere. The pair rests for an hour.
+Real exchanges can also hold a withdrawal for much longer; that is not modelled.
+
 `auto` reports every trade, the total and, after one full day, the return per
 day on all the paper money (1.1 times the trade size on each side of every
-slot). `auto_stop` closes everything. Gap results are left out because they
-need coins already waiting on both venues.
+funding slot, and once for a gap slot). `auto_stop` closes everything; coins
+that are travelling are still sold on arrival.
 
 Do not read a result's `net_bps` as a forecast. It assumes funding stays as it
 is for the whole horizon, and it often does not.

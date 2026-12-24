@@ -69,6 +69,9 @@ func validVenueMarket(key string) (VenueMarket, error) {
 			return m, nil
 		}
 	}
+	if chainVenue(m) {
+		return m, nil
+	}
 	if m.Kind != "swap" && wideKinds[m.Venue+":"+m.Kind] && wideQuoteSet[m.Quote] {
 		return m, nil
 	}

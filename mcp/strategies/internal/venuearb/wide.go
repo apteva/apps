@@ -225,9 +225,9 @@ func room(asks, bids []VenueLevel, fxA, fxB, feeA, feeB float64) float64 {
 	return usd
 }
 
-// moving finds how a coin gets from a to b: the best shared network, its
+// Moving finds how a coin gets from a to b: the best shared network, its
 // withdrawal fee in coins, and whether both ends say it is open.
-func moving(a, b WideCoin) (state, network string, fee float64) {
+func Moving(a, b WideCoin) (state, network string, fee float64) {
 	rank := map[string]int{"open": 3, "unknown": 2, "closed": 1}
 	names := func(c WideCoin) []string {
 		out := []string{}
@@ -305,12 +305,45 @@ func identity(a, b WideCoin, gap float64) string {
 	return "likely"
 }
 
-func paperKey(m WideMarket) string {
+// BookKey names a market the way paper books do, without the venue's symbol.
+// It is empty when books cannot name it.
+func BookKey(m WideMarket) string {
 	k := m.Venue + ":" + m.Kind + ":" + m.Coin + "-" + m.Quote
-	if _, err := ParseVenueMarket(k); err != nil || m.Kind == "swap" {
+	if _, err := ParseVenueMarket(k); err != nil {
 		return ""
 	}
 	return k
+}
+
+// Minutes is how long a transfer usually takes once a withdrawal is asked for:
+// the exchange's own checks, then the confirmations the other side waits for.
+func Minutes(network string) float64 {
+	if m, ok := map[string]float64{"solana": 5, "bsc": 8, "avalanche": 8, "base": 10, "arbitrum": 10, "optimism": 10, "tron": 10, "polygon": 15, "ethereum": 20, "bitcoin": 45}[network]; ok {
+		return m
+	}
+	return 30
+}
+
+// Withdrawal is the fee to take coins off a venue, in dollars. Some venues do
+// not publish it. Counting that as free would invent profit, so a typical fee
+// stands in. Leaving a wallet costs only gas, which is counted elsewhere.
+func Withdrawal(m WideMarket, network string, coins, price float64) float64 {
+	switch {
+	case m.Kind == "swap":
+		return 0
+	case coins > 0:
+		return coins * price
+	case network == "ethereum":
+		return 5
+	}
+	return 1.5
+}
+
+func paperKey(m WideMarket) string {
+	if m.Kind == "swap" {
+		return "" // a token name alone does not say which token
+	}
+	return BookKey(m)
 }
 
 // Judge prices one checked pair at a trade size and holding time.
@@ -365,8 +398,8 @@ func Judge(p WidePair, a, b WideCheck, rates map[string]VenueRate, fees map[stri
 		o.Fees = feeA + feeB*midB/midA
 		o.Spread = o.Gross - (sell*fxB.USD-buy*fxA.USD)/midA*1e4
 		var coins float64
-		o.Transfer, o.Network, coins = moving(a.Coin, b.Coin)
-		o.Moving = coins*midA/notional*1e4 + (a.Snap.Gas+b.Snap.Gas)/notional*1e4
+		o.Transfer, o.Network, coins = Moving(a.Coin, b.Coin)
+		o.Moving = Withdrawal(ma, o.Network, coins, midA)/notional*1e4 + (a.Snap.Gas+b.Snap.Gas)/notional*1e4
 		if ma.Quote != mb.Quote {
 			o.Moving += convertBps
 		}

@@ -33,7 +33,7 @@ export function reading(s: any) {
   if (s.spec?.policy !== "gap" && s.stats.repairs && Math.abs(priceResult(s)) > Math.abs(s.stats.funding)) return "Most of this result came from price moves while one leg was missing. That is chance, not funding income, and could as easily have been a loss.";
   return "";
 }
-const kinds: Record<string, string> = { gap: "Price", funding: "Funding", carry: "Buy and short" };
+const kinds: Record<string, string> = { gap: "Price", funding: "Funding", carry: "Buy and short", move: "Buy, move, sell" };
 const policyOf = (a: string, b: string) => (parse(a).kind === "perp" ? "funding" : parse(b).kind === "perp" ? "carry" : "gap");
 const words: Record<string, string> = { started: "Started", ordered: "Order placed", fill: "Filled", opened: "Position opened", closed: "Position closed", captured: "Gap captured", not_filled: "Not filled", leg_failed: "Leg failed", legs_mismatched: "One leg missing", repaired: "Exposure closed", funding: "Funding", transfer_sent: "Transfer sent", transfer_arrived: "Transfer arrived", liquidated: "Liquidated", halted: "Halted" };
 const input = "w-full text-sm px-2 py-1.5 bg-bg-input border border-border rounded text-text";

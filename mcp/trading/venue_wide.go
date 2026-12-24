@@ -40,6 +40,7 @@ type wideFeeds struct {
 	hosts  map[string]chan struct{}
 	paused map[string]time.Time // hosts that refused us
 
+	pinned  map[string]WideMarket // swaps that paper books follow, by market key
 	stateMu sync.RWMutex
 	sweep   *WideSweep
 	index   map[string]WideMarket
@@ -83,7 +84,7 @@ func newWideFeeds(base *venueFeeds) *wideFeeds {
 	} {
 		base.base[k] = u
 	}
-	f := &wideFeeds{venueFeeds: base, memos: map[string]wideMemo{}, loads: map[string]*sync.Mutex{}, hosts: map[string]chan struct{}{}, chain: map[string]WideMarket{}, listed: map[string]listing{}, paused: map[string]time.Time{}}
+	f := &wideFeeds{venueFeeds: base, memos: map[string]wideMemo{}, loads: map[string]*sync.Mutex{}, hosts: map[string]chan struct{}{}, chain: map[string]WideMarket{}, listed: map[string]listing{}, paused: map[string]time.Time{}, pinned: map[string]WideMarket{}}
 	for k := range base.base {
 		f.hosts[k] = make(chan struct{}, 8)
 	}

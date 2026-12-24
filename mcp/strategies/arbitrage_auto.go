@@ -16,15 +16,17 @@ import (
 	sdk "github.com/apteva/app-sdk"
 )
 
-// The automatic trader takes the best checked funding results, gives each its
-// own paper book, closes it once the funding turns and moves on. It decides
-// what to trade; every price, fill and payment still comes from Trading.
+// The automatic trader takes the best checked results and gives each its own
+// paper book. Funding trades close once the funding turns. Price gaps are
+// bought, sent across and sold at whatever the price is by then. It decides what to trade; every price, fill and payment still comes from Trading.
 
 const (
 	autoPrefix = "auto-"
 	autoSpare  = 1.1 // per side: enough for fees and a price that moves before the fill
 	autoWait   = 30 * time.Minute
 	autoRest   = 6 * time.Hour // before the same pair is tried again
+	gapWait    = 5 * time.Minute
+	gapRest    = time.Hour
 	autoKeep   = 200
 	autoDays   = 400
 )
@@ -32,23 +34,27 @@ const (
 type autoConfig struct {
 	Notional float64 `json:"notional_usd"`
 	MaxOpen  int     `json:"max_open"`
+	MaxGaps  int     `json:"max_gaps"` // price gaps at once, in slots of their own
 	Horizon  float64 `json:"horizon_hours"`
 	MinNet   float64 `json:"min_net_bps"`
 	Minutes  float64 `json:"min_minutes"`
 }
 
-// capital covers both sides of every slot in full, without borrowed money.
-func (c autoConfig) capital() float64 { return c.Notional * 2 * autoSpare * float64(c.MaxOpen) }
+// capital covers both sides of a funding trade in full, without borrowed
+// money. A price gap needs only the money to buy.
+func (c autoConfig) capital() float64 {
+	return c.Notional * autoSpare * float64(2*c.MaxOpen+c.MaxGaps)
+}
 
 func readAutoConfig(v any) (autoConfig, error) {
-	c := autoConfig{Notional: 1000, MaxOpen: 5, Horizon: wideHours, MinNet: 20, Minutes: 10}
+	c := autoConfig{Notional: 1000, MaxOpen: 5, MaxGaps: 3, Horizon: wideHours, MinNet: 20, Minutes: 10}
 	if v != nil {
 		if err := decodeStrict(v, &c); err != nil {
 			return c, err
 		}
 	}
-	if !finite(c.Notional) || !finite(c.Horizon) || !finite(c.MinNet) || !finite(c.Minutes) || c.Notional < 50 || c.Notional > 1e6 || c.MaxOpen < 1 || c.MaxOpen > 10 || c.Horizon < 24 || c.Horizon > 2160 || c.MinNet < 0 || c.MinNet > 1000 || c.Minutes < 0 || c.Minutes > 1440 {
-		return c, errors.New("notional_usd must be 50 to 1000000, max_open 1 to 10, horizon_hours 24 to 2160, min_net_bps 0 to 1000 and min_minutes 0 to 1440")
+	if !finite(c.Notional) || !finite(c.Horizon) || !finite(c.MinNet) || !finite(c.Minutes) || c.Notional < 50 || c.Notional > 1e6 || c.MaxOpen < 0 || c.MaxOpen > 10 || c.MaxGaps < 0 || c.MaxGaps > 5 || c.MaxOpen+c.MaxGaps < 1 || c.Horizon < 24 || c.Horizon > 2160 || c.MinNet < 0 || c.MinNet > 1000 || c.Minutes < 0 || c.Minutes > 1440 {
+		return c, errors.New("notional_usd must be 50 to 1000000, max_open 0 to 10, max_gaps 0 to 5 (at least one of the two), horizon_hours 24 to 2160, min_net_bps 0 to 1000 and min_minutes 0 to 1440")
 	}
 	return c, nil
 }
@@ -68,11 +74,18 @@ type autoTrade struct {
 	Costs    float64   `json:"costs"`
 	Closing  bool      `json:"closing,omitempty"`
 	Note     string    `json:"note,omitempty"`
+	Stage    string    `json:"stage,omitempty"` // where a price gap is: moving or selling
 }
 
 type autoDay struct {
 	Date   string  `json:"date"`
 	Profit float64 `json:"profit"` // total so far, at the last look that day
+}
+
+type autoTally struct {
+	Closed int     `json:"closed"`
+	Wins   int     `json:"wins"`
+	Profit float64 `json:"profit"`
 }
 
 type autoState struct {
@@ -84,6 +97,7 @@ type autoState struct {
 	Closed  int                  `json:"closed"`
 	Wins    int                  `json:"wins"`
 	Banked  float64              `json:"banked"` // profit of every closed trade
+	Gaps    autoTally            `json:"gaps"`   // the price gaps among the closed trades
 	Rest    map[string]time.Time `json:"rest"`
 	Added   []string             `json:"added"` // markets this trader put on the recorder
 	Days    []autoDay            `json:"days"`
@@ -141,7 +155,7 @@ func autoSwitch(db *sql.DB, pid string, on bool, config any, now time.Time) (any
 		if err != nil {
 			return nil, err
 		}
-		if s.Closed+len(s.Trades) > 0 && (c.Notional != s.Config.Notional || c.MaxOpen != s.Config.MaxOpen) {
+		if s.Closed+len(s.Trades) > 0 && (c.Notional != s.Config.Notional || c.MaxOpen != s.Config.MaxOpen || c.MaxGaps != s.Config.MaxGaps && s.Config.MaxGaps > 0) {
 			// The daily return is measured against one amount of money.
 			return nil, errors.New("trade size and number of trades cannot change once trading has begun")
 		}
@@ -163,7 +177,7 @@ func autoReport(db *sql.DB, pid string, now time.Time) (any, error) {
 		return map[string]any{"enabled": false, "config": c, "capital": c.capital()}, nil
 	}
 	out := map[string]any{"enabled": on, "config": s.Config, "capital": s.Config.capital(), "since": s.Since, "at": s.At, "profit": s.profit(), "open": s.Trades, "done": s.Done[:min(len(s.Done), 50)],
-		"closed": s.Closed, "wins": s.Wins, "days": s.Days, "problem": s.Problem}
+		"closed": s.Closed, "wins": s.Wins, "gaps": s.Gaps, "days": s.Days, "problem": s.Problem}
 	// Opening costs are paid at once and funding arrives slowly, so a rate for
 	// the first day would only mislead.
 	if d := s.At.Sub(s.Since).Hours() / 24; d >= 1 {
@@ -207,7 +221,11 @@ func runAuto(db *sql.DB, pid string, rpc paperRPC, now time.Time) error {
 			kept = append(kept, t)
 			continue
 		}
-		s.Rest[t.A+"|"+t.B] = now.Add(autoRest)
+		rest := autoRest
+		if t.Type == "gap" {
+			rest = gapRest
+		}
+		s.Rest[t.A+"|"+t.B] = now.Add(rest)
 		if t.Opened.IsZero() {
 			continue // it never traded, so there is no result to count
 		}
@@ -215,6 +233,13 @@ func runAuto(db *sql.DB, pid string, rpc paperRPC, now time.Time) error {
 		s.Closed++
 		if t.Profit > 0 {
 			s.Wins++
+		}
+		if t.Type == "gap" {
+			s.Gaps.Closed++
+			s.Gaps.Profit += t.Profit
+			if t.Profit > 0 {
+				s.Gaps.Wins++
+			}
 		}
 		s.Done = append([]autoTrade{t}, s.Done[:min(len(s.Done), autoKeep-1)]...)
 	}
@@ -234,7 +259,7 @@ func runAuto(db *sql.DB, pid string, rpc paperRPC, now time.Time) error {
 	if err := s.trimRecorder(rpc); err != nil {
 		problems = append(problems, err)
 	}
-	if on && len(s.Trades) < s.Config.MaxOpen {
+	if on && len(s.Trades) < s.Config.MaxOpen+s.Config.MaxGaps {
 		if err := s.pick(db, pid, rpc, now); err != nil {
 			problems = append(problems, err)
 		}
@@ -259,7 +284,7 @@ func (s *autoState) follow(t *autoTrade, on bool, rpc paperRPC, now time.Time) (
 	if b == nil {
 		return false, errors.New("Trading returned no book")
 	}
-	t.Profit, t.Funding, t.Costs = b.Profit, b.Stats.Funding, b.Stats.Fees+b.Stats.Slippage+b.Stats.Gas+b.Stats.Penalties
+	t.Profit, t.Funding, t.Costs = b.Profit, b.Stats.Funding, b.Stats.Fees+b.Stats.Slippage+b.Stats.Gas+b.Stats.Penalties+b.Stats.TransferFees
 	if t.Opened.IsZero() && b.Stats.Fills > 0 {
 		t.Opened = now
 		for _, h := range b.Holds {
@@ -271,9 +296,19 @@ func (s *autoState) follow(t *autoTrade, on bool, rpc paperRPC, now time.Time) (
 	} else if b.Stats.Liquidations > 0 {
 		t.Note = "one side was force-closed"
 	}
+	t.Stage = ""
+	if t.Type == "gap" && len(b.Holds) > 0 {
+		if t.Stage = "selling"; b.Stats.Transfers == 0 || len(b.Transit) > 0 {
+			t.Stage = "moving"
+		}
+	}
 	if b.Status == "paused" {
 		t.Ended, t.Closing = now, false
 		return true, nil
+	}
+	wait := autoWait
+	if t.Type == "gap" {
+		wait = gapWait
 	}
 	idle := len(b.Holds) == 0 && len(b.Orders) == 0 && b.Flat()
 	switch {
@@ -281,7 +316,7 @@ func (s *autoState) follow(t *autoTrade, on bool, rpc paperRPC, now time.Time) (
 		return false, nil
 	case !on:
 	case idle && b.Stats.Fills > 0: // closed by its own rule
-	case idle && now.Sub(t.Started) > autoWait: // the chance was gone before it could open
+	case idle && now.Sub(t.Started) > wait: // the chance was gone before it could open
 	default:
 		return false, nil
 	}
@@ -293,9 +328,10 @@ func (s *autoState) follow(t *autoTrade, on bool, rpc paperRPC, now time.Time) (
 type recorderState struct {
 	Recording bool `json:"recording"`
 	Config    struct {
-		Markets  []string `json:"markets"`
-		Interval int      `json:"interval_seconds,omitempty"`
-		Days     int      `json:"retain_days,omitempty"`
+		Markets  []string          `json:"markets"`
+		Interval int               `json:"interval_seconds,omitempty"`
+		Days     int               `json:"retain_days,omitempty"`
+		Tokens   map[string]string `json:"tokens,omitempty"`
 	} `json:"config"`
 }
 
@@ -346,36 +382,68 @@ func (s *autoState) pick(db *sql.DB, pid string, rpc paperRPC, now time.Time) er
 	if now.Sub(st.Sweep) > wideFresh {
 		return errors.New("the market search is off or behind, so no new trades are opened")
 	}
-	coins := map[string]bool{}
+	coins, gaps := map[string]bool{}, 0
 	for _, t := range s.Trades {
 		coins[t.Coin] = true // one coin, one trade: a crash should not hit two slots
+		if t.Type == "gap" {
+			gaps++
+		}
 	}
 	for _, o := range report["opportunities"].([]arb.WideOpportunity) {
-		if len(s.Trades) >= c.MaxOpen {
-			break
-		}
-		if o.Grade != "good" || o.Type == "gap" || len(o.Paper) != 2 || len(o.Local) > 0 || o.Net < c.MinNet || o.Size < c.Notional*0.99 || o.Since.IsZero() || now.Sub(o.Since).Minutes() < c.Minutes || coins[o.Coin] || s.Rest[o.Paper[0]+"|"+o.Paper[1]].After(now) {
+		a, b := arb.BookKey(st.Checks[o.A].Market), arb.BookKey(st.Checks[o.B].Market)
+		if o.Grade != "good" || a == "" || b == "" || len(o.Local) > 0 || o.Net < c.MinNet || o.Since.IsZero() || now.Sub(o.Since).Minutes() < c.Minutes || coins[o.Coin] || s.Rest[a+"|"+b].After(now) {
 			continue
 		}
-		spec, err := autoSpec(o, st, c)
+		var spec arb.VenueSpec
+		var err error
+		if o.Type == "gap" {
+			// Few gaps fit a full trade. A smaller one must still earn what the
+			// minimum asks of a full one, or fixed costs would eat it.
+			if gaps >= c.MaxGaps || o.NetUSD < c.MinNet/1e4*c.Notional {
+				continue
+			}
+			spec, err = gapSpec(o, a, b, st, c)
+		} else {
+			if len(s.Trades)-gaps >= c.MaxOpen || len(o.Paper) != 2 || o.Size < c.Notional*0.99 {
+				continue
+			}
+			spec, err = autoSpec(o, st, c)
+		}
 		if err != nil {
 			continue
 		}
-		t := autoTrade{Book: fmt.Sprintf("%s%s-%s", autoPrefix, strings.ToLower(o.Coin), now.Format("0102-150405")), Type: o.Type, Coin: o.Coin, A: o.Paper[0], B: o.Paper[1], Expected: o.NetUSD, Started: now}
-		if err := s.open(db, pid, t, spec, rpc); err != nil {
+		tokens := map[string]string{}
+		for k, id := range map[string]string{a: o.A, b: o.B} {
+			if m := st.Checks[id].Market; m.Kind == "swap" {
+				tokens[k] = m.Symbol
+			}
+		}
+		t := autoTrade{Book: fmt.Sprintf("%s%s-%s", autoPrefix, strings.ToLower(o.Coin), now.Format("0102-150405")), Type: o.Type, Coin: o.Coin, A: a, B: b, Expected: o.NetUSD, Started: now}
+		if err := s.open(db, pid, t, spec, tokens, rpc); err != nil {
 			return err
 		}
-		coins[o.Coin] = true
+		if coins[o.Coin] = true; o.Type == "gap" {
+			gaps++
+		}
 	}
 	return nil
 }
 
 // open records both markets, saves the plan, then makes the book. A restart
 // in between leaves a trade without a book, which the next look drops.
-func (s *autoState) open(db *sql.DB, pid string, t autoTrade, spec arb.VenueSpec, rpc paperRPC) error {
+func (s *autoState) open(db *sql.DB, pid string, t autoTrade, spec arb.VenueSpec, tokens map[string]string, rpc paperRPC) error {
 	var r recorderState
 	if err := rpc(map[string]any{"action": "status"}, &r); err != nil {
 		return err
+	}
+	for k, token := range tokens {
+		if old := r.Config.Tokens[k]; old != "" && old != token && slices.Contains(r.Config.Markets, k) {
+			return fmt.Errorf("%s already follows another token of that name", k)
+		}
+		if r.Config.Tokens == nil {
+			r.Config.Tokens = map[string]string{}
+		}
+		r.Config.Tokens[k] = token
 	}
 	added := []string{}
 	for _, k := range []string{t.A, t.B} {
@@ -396,6 +464,30 @@ func (s *autoState) open(db *sql.DB, pid string, t autoTrade, spec arb.VenueSpec
 		}
 	}
 	return rpc(map[string]any{"action": "create", "mode": "forward", "book": t.Book, "spec": spec}, &ack)
+}
+
+// gapSpec buys on a, sends the coins over the network both sides have open and
+// sells on b. The proceeds then go back, so every round pays the full loop.
+func gapSpec(o arb.WideOpportunity, a, b string, st *wideState, c autoConfig) (arb.VenueSpec, error) {
+	x, y := st.Checks[o.A], st.Checks[o.B]
+	state, network, fee := arb.Moving(x.Coin, y.Coin)
+	buy, sell := st.Rates[x.Market.Quote].USD, st.Rates[y.Market.Quote].USD
+	if state != "open" || buy <= 0 || sell <= 0 {
+		return arb.VenueSpec{}, errors.New("the coin cannot be moved")
+	}
+	mid := x.Snap.Mid() * buy
+	fee = arb.Withdrawal(x.Market, network, fee, mid) / mid
+	back := arb.VenueLane{From: y.Market.Venue, To: x.Market.Venue, Currency: y.Market.Quote, ToCurrency: x.Market.Quote, FeeFlat: 1 / sell}
+	if x.Market.Quote != y.Market.Quote {
+		back.FeeBps = 10
+	}
+	size := min(c.Notional, max(50, o.Size))
+	spec := arb.VenueSpec{Policy: "move", Notional: size, EntryBps: c.MinNet, Cooldown: 60 * 24 * 365, LatencyMS: 500, SlipBps: 60, FailPct: 5, Seed: uint64(st.Sweep.Unix()),
+		Routes:   []arb.VenueRoute{{Name: strings.ToLower(o.Coin), A: a, B: b}},
+		Accounts: []arb.VenueAccount{{Venue: x.Market.Venue, Currency: x.Market.Quote, Amount: size * autoSpare / buy}, {Venue: y.Market.Venue, Currency: y.Market.Quote}},
+		Lanes:    []arb.VenueLane{{From: x.Market.Venue, To: y.Market.Venue, Currency: o.Coin, FeeFlat: fee, Minutes: arb.Minutes(network)}, back}}
+	spec.Fees = bookFees(spec, nil)
+	return spec, spec.Normalize()
 }
 
 func autoSpec(o arb.WideOpportunity, st *wideState, c autoConfig) (arb.VenueSpec, error) {

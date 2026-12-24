@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
@@ -163,4 +165,46 @@ func (f *wideFeeds) settledFor(ctx context.Context, m VenueMarket, from, to time
 		out[i].Market = m.Key()
 	}
 	return out, err
+}
+
+var tokenAddress = regexp.MustCompile(`^(0x[0-9a-fA-F]{40}|[1-9A-HJ-NP-Za-km-z]{32,44})$`)
+
+// chainVenue reports a swap on a followed chain, in the chain's dollar token.
+func chainVenue(m VenueMarket) bool {
+	d, ok := wideDollars[strings.TrimPrefix(m.Venue, "dex-")]
+	return ok && m.Kind == "swap" && strings.HasPrefix(m.Venue, "dex-") && d.quote == m.Quote
+}
+
+// pinnedSwap prices one token contract. The last known price is kept: a held
+// token must stay sellable after it drops off the list of liquid ones, and
+// recall finds that price again after a restart.
+func (f *wideFeeds) pinnedSwap(ctx context.Context, m VenueMarket, token string, recall func() float64) (VenueSnap, error) {
+	if f == nil {
+		return VenueSnap{}, errors.New("swap prices are unavailable")
+	}
+	key := m.Key() + ":" + token
+	f.stateMu.RLock()
+	w, ok := f.index[key]
+	old, had := f.pinned[key]
+	f.stateMu.RUnlock()
+	if had { // fresher than the slow token sweep
+		w = old
+	} else if !ok {
+		if w = (WideMarket{Venue: m.Venue, Kind: m.Kind, Coin: m.Base, Quote: m.Quote, Symbol: token, Bid: recall()}); w.Bid <= 0 {
+			return VenueSnap{}, fmt.Errorf("%s is not listed yet", m.Key())
+		}
+	}
+	s, err := f.swapBook(ctx, w)
+	f.stateMu.Lock()
+	defer f.stateMu.Unlock()
+	if err != nil {
+		if had && ok { // the price may have run away from the kept one
+			delete(f.pinned, key)
+		}
+		return s, err
+	}
+	w.Bid = s.Mid()
+	w.Ask = w.Bid
+	f.pinned[key] = w
+	return s, nil
 }

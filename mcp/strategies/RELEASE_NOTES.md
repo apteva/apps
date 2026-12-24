@@ -1,3 +1,7 @@
+## 0.18.0
+
+The automatic paper trader also takes price gaps: buy, move, then sell, in slots of their own. Withdrawal fees that an exchange does not publish now count at a typical amount instead of zero. Requires Trading 0.34.0. [Arbitrage guide](ARBITRAGE.md)
+
 ## 0.17.0
 
 Automatic paper trader: keeps opening the best checked funding and buy-and-short results, closes each when its funding turns and reports the real return per day. Requires Trading 0.33.0. [Arbitrage guide](ARBITRAGE.md)

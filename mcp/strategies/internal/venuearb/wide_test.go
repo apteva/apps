@@ -118,16 +118,16 @@ func TestJudgeFundingUsesTheLowerRate(t *testing.T) {
 func TestMovingPicksTheCheapestOpenNetwork(t *testing.T) {
 	a := WideCoin{"ethereum": {Out: 1, Fee: 5}, "solana": {Out: 1, Fee: 0.1}, "base": {Out: -1, Fee: 0}}
 	b := WideCoin{"ethereum": {In: 1}, "solana": {In: 1}, "base": {In: 1}}
-	if s, n, f := moving(a, b); s != "open" || n != "solana" || f != 0.1 {
+	if s, n, f := Moving(a, b); s != "open" || n != "solana" || f != 0.1 {
 		t.Error(s, n, f)
 	}
-	if s, _, _ := moving(WideCoin{"*": {Out: -1}}, nil); s != "closed" {
+	if s, _, _ := Moving(WideCoin{"*": {Out: -1}}, nil); s != "closed" {
 		t.Error("one closed end is enough", s)
 	}
-	if s, _, f := moving(WideCoin{"*": {Out: 1, Fee: 3}}, b); s != "open" || f != 3 {
+	if s, _, f := Moving(WideCoin{"*": {Out: 1, Fee: 3}}, b); s != "open" || f != 3 {
 		t.Error(s, f)
 	}
-	if s, _, _ := moving(WideCoin{"tron": {Out: 1}}, b); s != "unknown" {
+	if s, _, _ := Moving(WideCoin{"tron": {Out: 1}}, b); s != "unknown" {
 		t.Error("no shared network", s)
 	}
 }

@@ -41,6 +41,19 @@ func venueAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 				return nil, err
 			}
 		}
+		// A caller that only edits the market list keeps the pinned contracts.
+		old, _, _, _, err := readVenueRecorder(db, pid)
+		if err != nil {
+			return nil, err
+		}
+		for k, t := range old.Tokens {
+			if c.Tokens[k] == "" {
+				if c.Tokens == nil {
+					c.Tokens = map[string]string{}
+				}
+				c.Tokens[k] = t
+			}
+		}
 		if err := c.normalize(); err != nil {
 			return nil, err
 		}
@@ -48,7 +61,7 @@ func venueAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 			return nil, err
 		}
 		raw, _ := json.Marshal(c)
-		_, err := db.Exec("INSERT INTO venue_recorders(project,enabled,config) VALUES(?,1,?) ON CONFLICT(project) DO UPDATE SET enabled=1,config=excluded.config", pid, string(raw))
+		_, err = db.Exec("INSERT INTO venue_recorders(project,enabled,config) VALUES(?,1,?) ON CONFLICT(project) DO UPDATE SET enabled=1,config=excluded.config", pid, string(raw))
 		return map[string]any{"recording": true, "config": c}, err
 	case "stop_recording":
 		if err := venueCoverage(db, pid, nil, true); err != nil {
@@ -238,7 +251,7 @@ func createVenueBook(db *sql.DB, pid string, args map[string]any, now time.Time)
 		if e1 != nil || e2 != nil || end.Sub(start) < 24*time.Hour || end.Sub(start) > 90*24*time.Hour || end.After(now.Add(-time.Hour)) {
 			return nil, errors.New("history needs UTC dates covering 1 to 90 past days, end exclusive")
 		}
-		if s.Policy == "gap" {
+		if s.Policy == "gap" || s.Policy == "move" {
 			return nil, errors.New("price gaps cannot be tested on hourly closes; record books, then replay them")
 		}
 		b.Start, b.End, b.Status = start, end, "queued"

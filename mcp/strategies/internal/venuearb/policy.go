@@ -53,6 +53,9 @@ type idea struct {
 func decide(b *VenueBook, f VenueFrame) []VenueDecision {
 	out := []VenueDecision{}
 	stopping := b.Status != "active" || b.Halt != ""
+	if b.Spec.Policy == "move" {
+		return decideMove(b, f, stopping)
+	}
 	for _, r := range b.Spec.Routes {
 		h, held := b.Holds[r.Name]
 		if !held || b.Busy(r.Name) {

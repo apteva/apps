@@ -17,6 +17,9 @@ type venueRecorder struct {
 	Markets  []string `json:"markets"`
 	Interval int      `json:"interval_seconds"`
 	Days     int      `json:"retain_days"`
+	// Tokens pins each on-chain market to one contract. Unrelated tokens share
+	// names, so a name alone could switch token halfway through a trade.
+	Tokens map[string]string `json:"tokens,omitempty"`
 }
 
 func (c *venueRecorder) normalize() error {
@@ -29,13 +32,19 @@ func (c *venueRecorder) normalize() error {
 	if c.Interval < 10 || c.Interval > 3600 || c.Days < 1 || c.Days > 365 || len(c.Markets) < 1 || len(c.Markets) > 60 {
 		return errors.New("record 1 to 60 markets every 10 to 3600 seconds and keep 1 to 365 days")
 	}
-	set := map[string]bool{}
+	set, tokens := map[string]bool{}, map[string]string{}
 	for _, k := range c.Markets {
-		if _, err := validVenueMarket(k); err != nil {
+		m, err := validVenueMarket(k)
+		if err != nil {
 			return err
 		}
-		set[k] = true
+		if set[k] = true; chainVenue(m) {
+			if tokens[k] = c.Tokens[k]; !tokenAddress.MatchString(tokens[k]) {
+				return fmt.Errorf("%s needs its token contract in tokens", k)
+			}
+		}
 	}
+	c.Tokens = tokens
 	c.Markets = venueSorted(set)
 	return nil
 }
@@ -139,7 +148,11 @@ func recordVenues(ctx context.Context, db *sql.DB, pid string, feeds *venueFeeds
 		go func() {
 			m, _ := ParseVenueMarket(k)
 			r := venueResult{key: k}
-			r.snap, r.err = feeds.snap(deadline, m)
+			if token := c.Tokens[k]; token != "" {
+				r.snap, r.err = feeds.wide.pinnedSwap(deadline, m, token, func() float64 { return lastRecorded(db, pid, k, now) })
+			} else {
+				r.snap, r.err = feeds.snap(deadline, m)
+			}
 			if from, ok := since[k]; ok && r.err == nil {
 				if from.IsZero() {
 					from = now.Add(-25 * time.Hour)
@@ -360,4 +373,24 @@ func saveVenueBook(db *sql.DB, pid string, b *VenueBook, events []VenueEvent, po
 		}
 	}
 	return tx.Commit()
+}
+
+// lastRecorded is the newest price of a market in the past day, or zero.
+func lastRecorded(db *sql.DB, pid, market string, now time.Time) float64 {
+	rows, err := db.Query("SELECT data FROM venue_frames WHERE project=? AND dataset='live' AND at>=? ORDER BY seq DESC LIMIT 500", pid, now.Add(-24*time.Hour).Unix())
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var blob []byte
+		var f VenueFrame
+		if rows.Scan(&blob) != nil || openPaper(blob, &f, 8<<20) != nil {
+			return 0
+		}
+		if s, ok := f.Snaps[market]; ok {
+			return s.Mid()
+		}
+	}
+	return 0
 }

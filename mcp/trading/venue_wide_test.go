@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -168,7 +170,7 @@ func TestWidePaperMarket(t *testing.T) {
 	if _, err := validVenueMarket("bitget:perp:LINK-USDT"); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"dex-base:swap:LINK-USDC", "nowhere:spot:LINK-USDT", "bitget:spot:LINK-XYZ"} {
+	for _, k := range []string{"dex-base:swap:LINK-USDT", "nowhere:spot:LINK-USDT", "bitget:spot:LINK-XYZ"} {
 		if _, err := validVenueMarket(k); err == nil {
 			t.Errorf("%s was accepted", k)
 		}
@@ -233,5 +235,77 @@ func TestWideKeepsReadingWhenOffline(t *testing.T) {
 	f.sweep = old
 	if f.sweepAll(context.Background()) != old || f.latest() != old {
 		t.Error("an offline reading replaced a good one")
+	}
+}
+
+func TestPinnedSwapFollowsOneContract(t *testing.T) {
+	const right, wrong = "0x1111111111111111111111111111111111111111", "0x2222222222222222222222222222222222222222"
+	asked := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		in, _ := new(big.Float).SetString(q.Get("amountIn"))
+		n, _ := in.Float64()
+		if token := q.Get("tokenOut"); strings.EqualFold(token, baseUSDC) {
+			n = n / 1e18 * 2 * 0.99 * 1e6
+		} else {
+			asked = token
+			n = n / 1e6 / 2 * 0.99 * 1e18
+		}
+		fmt.Fprintf(w, `{"data":{"routeSummary":{"amountOut":"%.0f","gasUsd":"0.01"}}}`, n)
+	}))
+	defer srv.Close()
+	f := newWideFeeds(newVenueFeeds())
+	f.base["kyber"] = srv.URL
+	none := func() float64 { return 0 }
+	m, err := validVenueMarket("dex-base:swap:ABC-USDC")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validVenueMarket("dex-base:swap:ABC-USDT"); err == nil {
+		t.Error("accepted another dollar token")
+	}
+	if _, err := f.pinnedSwap(context.Background(), m, right, none); err == nil {
+		t.Error("priced a token nobody listed")
+	}
+	f.index = map[string]WideMarket{}
+	for _, a := range []string{wrong, right} {
+		x := WideMarket{Venue: "dex-base", Kind: "swap", Coin: "ABC", Quote: "USDC", Symbol: a, Bid: 2, Ask: 2}
+		f.index[x.Key()] = x
+	}
+	s, err := f.pinnedSwap(context.Background(), m, right, none)
+	if err != nil || asked != right || math.Abs(s.Mid()-2) > 0.05 {
+		t.Fatal(s, asked, err)
+	}
+	f.index = nil // no longer among the liquid tokens
+	if _, err := f.pinnedSwap(context.Background(), m, right, none); err != nil {
+		t.Error("a held token must stay sellable:", err)
+	}
+	f.pinned = map[string]WideMarket{} // and after a restart
+	if _, err := f.pinnedSwap(context.Background(), m, right, func() float64 { return 2.1 }); err != nil {
+		t.Error("lost the price at a restart:", err)
+	}
+}
+
+func TestRecorderKeepsPinnedTokens(t *testing.T) {
+	db := newTestCtx(t).AppDB()
+	const k, token = "dex-solana:swap:ABC-USDC", "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+	record := func(config map[string]any) error {
+		_, err := venueAction(db, "p", map[string]any{"action": "record", "config": config}, true)
+		return err
+	}
+	if record(map[string]any{"markets": []string{k}}) == nil {
+		t.Error("recorded a swap without its contract")
+	}
+	if err := record(map[string]any{"markets": []string{k}, "tokens": map[string]string{k: token}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := record(map[string]any{"markets": []string{k, "binance:perp:BTC-USDT"}}); err != nil {
+		t.Fatal("editing the list lost the contract:", err)
+	}
+	if err := record(map[string]any{"markets": []string{"binance:perp:BTC-USDT"}}); err != nil {
+		t.Fatal(err)
+	}
+	if c, _, _, _, _ := readVenueRecorder(db, "p"); len(c.Tokens) != 0 {
+		t.Error("kept the contract of a market it dropped")
 	}
 }
