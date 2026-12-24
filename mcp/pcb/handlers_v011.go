@@ -13,18 +13,12 @@ func (a *App) handleDesignV011(w http.ResponseWriter, r *http.Request, app *sdk.
 		writeMethodNotAllowed(w, http.MethodPost)
 		return
 	}
-	args := map[string]any{}
-	if err := decodeBody(r, &args); err != nil {
+	args, err := decodeArgs(r)
+	if err != nil {
 		writeHTTPError(w, err)
 		return
 	}
-	if args == nil {
-		args = map[string]any{}
-	}
-	var (
-		value any
-		err   error
-	)
+	var value any
 	switch action {
 	case "copy":
 		args["source_design_id"] = float64(id)
@@ -73,13 +67,10 @@ func (a *App) handleTemplates(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 400, "invalid template id")
 		return
 	}
-	args := map[string]any{}
-	if err := decodeBody(r, &args); err != nil {
+	args, err := decodeArgs(r)
+	if err != nil {
 		writeHTTPError(w, err)
 		return
-	}
-	if args == nil {
-		args = map[string]any{}
 	}
 	args["template_design_id"] = float64(id)
 	value, err := a.toolTemplateSync(r.Context(), app, args)
@@ -121,8 +112,8 @@ func (a *App) handleI2CBusCheck(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w, http.MethodPost)
 		return
 	}
-	args := map[string]any{}
-	if err := decodeBody(r, &args); err != nil {
+	args, err := decodeArgs(r)
+	if err != nil {
 		writeHTTPError(w, err)
 		return
 	}

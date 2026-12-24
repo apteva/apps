@@ -152,45 +152,40 @@ func (s *Service) OrderPrepare(designID, revisionID int64, options OrderOptions)
 		return nil, nil, err
 	}
 	artifact, err := s.persistArtifact(design, revision, "order-package", "zip", "application/zip", body, map[string]any{"schema": orderSchema, "fabricator": options.Fabricator, "quantity": options.Quantity, "assembly": options.Assembly})
-	if artifact == nil {
+	if err != nil {
 		return nil, nil, err
 	}
 	optionsJSON, _ := json.Marshal(options)
-	order, createErr := s.store.CreateOrder(s.project, design.ID, revision.ID, options, optionsJSON, artifact.ID)
-	if createErr != nil {
-		return nil, artifact, createErr
+	order, created, err := s.store.CreateOrder(s.project, design.ID, revision.ID, options, optionsJSON, artifact.ID)
+	if err != nil {
+		return nil, artifact, err
 	}
-	if s.ctx != nil {
+	if created && s.ctx != nil {
 		s.ctx.Emit("pcb.order.updated", map[string]any{"design_id": design.ID, "revision_id": revision.ID, "order_id": order.ID, "status": order.Status, "fabricator": order.Fabricator})
 	}
-	return order, artifact, err
+	return order, artifact, nil
+}
+
+// orderNextStatus applies the status rules to the order as stored now.
+func orderNextStatus(order *Order, requested string) (string, error) {
+	next := strings.TrimSpace(requested)
+	if next == "" || next == order.Status {
+		return order.Status, nil
+	}
+	if !containsString(orderTransitions[order.Status], next) {
+		return "", fmt.Errorf("order %d cannot move from %s to %s", order.ID, order.Status, next)
+	}
+	return next, nil
 }
 
 func (s *Service) OrderUpdate(orderID int64, update OrderUpdate, author string) (*Order, error) {
-	order, err := s.store.GetOrder(s.project, orderID)
-	if err != nil {
-		return nil, err
-	}
-	next := strings.TrimSpace(update.Status)
-	if next != "" && next != order.Status {
-		allowed := false
-		for _, candidate := range orderTransitions[order.Status] {
-			allowed = allowed || candidate == next
-		}
-		if !allowed {
-			return nil, fmt.Errorf("order %d cannot move from %s to %s", order.ID, order.Status, next)
-		}
-	}
-	if next == "" {
-		next = order.Status
-	}
 	if update.QuoteAmount != nil && *update.QuoteAmount < 0 {
 		return nil, errors.New("quote_amount cannot be negative")
 	}
 	if len(update.Note) > 2_000 || len(update.Tracking) > 500 || len(update.ExternalOrderID) > 200 || len(update.QuoteCurrency) > 8 {
 		return nil, errors.New("order update fields exceed limits")
 	}
-	updated, err := s.store.UpdateOrder(s.project, order, next, update, author)
+	updated, err := s.store.UpdateOrder(s.project, orderID, update, author)
 	if err == nil && s.ctx != nil {
 		s.ctx.Emit("pcb.order.updated", map[string]any{"design_id": updated.DesignID, "revision_id": updated.RevisionID, "order_id": updated.ID, "status": updated.Status, "fabricator": updated.Fabricator})
 	}
@@ -221,14 +216,34 @@ func scanOrder(scan func(...any) error) (*Order, error) {
 	return &o, nil
 }
 
-func (s *Store) CreateOrder(project string, designID, revisionID int64, options OrderOptions, optionsJSON []byte, artifactID int64) (*Order, error) {
-	history, _ := json.Marshal([]map[string]any{{"status": "prepared", "at": time.Now().UTC().Format(time.RFC3339)}})
-	res, err := s.db.Exec(`INSERT INTO pcb_orders(project_id,design_id,revision_id,fabricator,quantity,assembly,options_json,status,package_artifact_id,note,history_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, project, designID, revisionID, options.Fabricator, options.Quantity, boolInt(options.Assembly), string(optionsJSON), "prepared", artifactID, strings.TrimSpace(options.Note), string(history))
+// CreateOrder tracks a prepared order. Preparing the same package with the
+// same options again while that order is still "prepared" returns it instead of
+// adding a second one.
+func (s *Store) CreateOrder(project string, designID, revisionID int64, options OrderOptions, optionsJSON []byte, artifactID int64) (order *Order, created bool, err error) {
+	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	id, _ := res.LastInsertId()
-	return s.GetOrder(project, id)
+	defer tx.Rollback()
+	var id int64
+	err = tx.QueryRow(`SELECT id FROM pcb_orders WHERE project_id=? AND design_id=? AND revision_id=? AND status='prepared' AND package_artifact_id=? AND options_json=? ORDER BY id DESC LIMIT 1`, project, designID, revisionID, artifactID, string(optionsJSON)).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		history, _ := json.Marshal([]map[string]any{{"status": "prepared", "at": time.Now().UTC().Format(time.RFC3339)}})
+		var res sql.Result
+		res, err = tx.Exec(`INSERT INTO pcb_orders(project_id,design_id,revision_id,fabricator,quantity,assembly,options_json,status,package_artifact_id,note,history_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, project, designID, revisionID, options.Fabricator, options.Quantity, boolInt(options.Assembly), string(optionsJSON), "prepared", artifactID, strings.TrimSpace(options.Note), string(history))
+		if err == nil {
+			id, err = res.LastInsertId()
+			created = true
+		}
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	order, err = s.GetOrder(project, id)
+	return order, created, err
 }
 
 func (s *Store) GetOrder(project string, id int64) (*Order, error) {
@@ -257,7 +272,25 @@ func (s *Store) ListOrders(project string, designID int64) ([]Order, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) UpdateOrder(project string, order *Order, status string, update OrderUpdate, author string) (*Order, error) {
+// UpdateOrder reads, checks and writes in one transaction, so concurrent
+// updates merge instead of overwriting each other.
+func (s *Store) UpdateOrder(project string, orderID int64, update OrderUpdate, author string) (*Order, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	order, err := scanOrder(tx.QueryRow(`SELECT `+orderColumns+` FROM pcb_orders WHERE project_id=? AND id=?`, project, orderID).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("order %d: %w", orderID, errNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	status, err := orderNextStatus(order, update.Status)
+	if err != nil {
+		return nil, err
+	}
 	var history []map[string]any
 	_ = json.Unmarshal(order.History, &history)
 	entry := map[string]any{"status": status, "at": time.Now().UTC().Format(time.RFC3339)}
@@ -288,7 +321,10 @@ func (s *Store) UpdateOrder(project string, order *Order, status string, update 
 	if v := strings.TrimSpace(update.Tracking); v != "" {
 		tracking = v
 	}
-	if _, err := s.db.Exec(`UPDATE pcb_orders SET status=?,external_order_id=?,quote_amount=?,quote_currency=?,tracking=?,history_json=?,updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=?`, status, external, quote, currency, tracking, string(historyJSON), project, order.ID); err != nil {
+	if _, err := tx.Exec(`UPDATE pcb_orders SET status=?,external_order_id=?,quote_amount=?,quote_currency=?,tracking=?,history_json=?,updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=?`, status, external, quote, currency, tracking, string(historyJSON), project, order.ID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return s.GetOrder(project, order.ID)

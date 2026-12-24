@@ -79,8 +79,16 @@ func (s *Store) ListDesigns(project, q, status string, limit int) ([]Design, err
 	} else if status != "all" {
 		where = append(where, "archived=0")
 	}
-	args = append(args, limit)
-	rows, err := s.db.Query(`SELECT id,project_id,name,status,COALESCE(current_revision_id,0),archived,created_at,updated_at FROM pcb_designs WHERE `+strings.Join(where, " AND ")+` ORDER BY updated_at DESC,id DESC LIMIT ?`, args...)
+	return s.queryDesigns(strings.Join(where, " AND "), append(args, limit)...)
+}
+
+// ActiveDesigns returns every design of the project that is not archived.
+func (s *Store) ActiveDesigns(project string) ([]Design, error) {
+	return s.queryDesigns("project_id=? AND archived=0", project, -1)
+}
+
+func (s *Store) queryDesigns(where string, args ...any) ([]Design, error) {
+	rows, err := s.db.Query(`SELECT id,project_id,name,status,COALESCE(current_revision_id,0),archived,created_at,updated_at FROM pcb_designs WHERE `+where+` ORDER BY updated_at DESC,id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -192,25 +200,25 @@ func (s *Store) GetRevision(project string, id int64) (*Revision, error) {
 	return &r, nil
 }
 
-func (s *Store) ListRevisions(project string, designID int64) ([]Revision, error) {
-	rows, err := s.db.Query(`SELECT id,design_id,project_id,parent_id,number,schema_version,definition_json,operations_json,source_sha256,note,author,created_at FROM pcb_revisions WHERE project_id=? AND design_id=? ORDER BY number DESC`, project, designID)
+// ListRevisions returns the revision history without the definitions; read
+// those one at a time with GetRevision.
+func (s *Store) ListRevisions(project string, designID int64) ([]RevisionSummary, error) {
+	rows, err := s.db.Query(`SELECT r.id,r.design_id,r.parent_id,r.number,r.schema_version,r.source_sha256,r.note,r.author,r.created_at,
+		COALESCE((SELECT v.status FROM pcb_validation_runs v WHERE v.project_id=r.project_id AND v.revision_id=r.id ORDER BY v.id DESC LIMIT 1),'')
+		FROM pcb_revisions r WHERE r.project_id=? AND r.design_id=? ORDER BY r.number DESC`, project, designID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []Revision{}
+	out := []RevisionSummary{}
 	for rows.Next() {
-		var r Revision
-		var p sql.NullInt64
-		var ops sql.NullString
-		if err := rows.Scan(&r.ID, &r.DesignID, &r.ProjectID, &p, &r.Number, &r.SchemaVersion, rawJSONScanner{&r.Definition}, &ops, &r.SourceSHA256, &r.Note, &r.Author, &r.CreatedAt); err != nil {
+		var r RevisionSummary
+		var parent sql.NullInt64
+		if err := rows.Scan(&r.ID, &r.DesignID, &parent, &r.Number, &r.SchemaVersion, &r.SourceSHA256, &r.Note, &r.Author, &r.CreatedAt, &r.ValidationStatus); err != nil {
 			return nil, err
 		}
-		if p.Valid {
-			r.ParentID = &p.Int64
-		}
-		if ops.Valid {
-			r.Operations = json.RawMessage(ops.String)
+		if parent.Valid {
+			r.ParentID = &parent.Int64
 		}
 		out = append(out, r)
 	}
@@ -224,7 +232,11 @@ func (s *Store) SaveValidation(project string, designID, revisionID int64, repor
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	_, _ = s.db.Exec(`UPDATE pcb_designs SET status=?,updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=?`, validationDesignStatus(report.Status), project, designID)
+	// The design status describes its current revision; checking an older one,
+	// or an archived design, leaves it alone.
+	if _, err = s.db.Exec(`UPDATE pcb_designs SET status=?,updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=? AND current_revision_id=? AND archived=0`, validationDesignStatus(report.Status), project, designID, revisionID); err != nil {
+		return nil, err
+	}
 	return s.GetValidation(project, id)
 }
 func validationDesignStatus(status string) string {
@@ -260,30 +272,87 @@ func (s *Store) LatestValidation(project string, designID, revisionID int64) (*V
 	return s.GetValidation(project, id)
 }
 
+const (
+	artifactColumns   = `id,design_id,revision_id,kind,format,name,content_type,local_path,storage_file_id,sha256,size_bytes,metadata_json,created_at`
+	nextArtifactSaved = `(SELECT COALESCE(MAX(last_saved),0)+1 FROM pcb_artifacts)`
+)
+
+func scanArtifact(scan func(...any) error) (*Artifact, error) {
+	var a Artifact
+	if err := scan(&a.ID, &a.DesignID, &a.RevisionID, &a.Kind, &a.Format, &a.Name, &a.ContentType, &a.LocalPath, &a.StorageFileID, &a.SHA256, &a.SizeBytes, rawJSONScanner{&a.Metadata}, &a.CreatedAt); err != nil {
+		return nil, err
+	}
+	var meta struct {
+		Status string `json:"storage_upload_status"`
+		Error  string `json:"storage_upload_error"`
+	}
+	_ = json.Unmarshal(a.Metadata, &meta)
+	a.StorageStatus, a.StorageError = meta.Status, meta.Error
+	return &a, nil
+}
+
+// SaveArtifact stores an artifact. The same content for the same design,
+// revision and kind keeps its existing row, which takes the new local path and
+// Storage result; an existing Storage file id is never lost.
 func (s *Store) SaveArtifact(project string, a Artifact) (*Artifact, error) {
-	res, err := s.db.Exec(`INSERT INTO pcb_artifacts(design_id,revision_id,project_id,kind,format,name,content_type,local_path,storage_file_id,sha256,size_bytes,metadata_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, a.DesignID, a.RevisionID, project, a.Kind, a.Format, a.Name, a.ContentType, a.LocalPath, a.StorageFileID, a.SHA256, a.SizeBytes, string(defaultJSON(a.Metadata)))
+	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
-	id, _ := res.LastInsertId()
+	defer tx.Rollback()
+	existing, err := scanArtifact(tx.QueryRow(`SELECT `+artifactColumns+` FROM pcb_artifacts WHERE project_id=? AND design_id=? AND revision_id=? AND kind=? AND sha256=? ORDER BY storage_file_id='',id LIMIT 1`, project, a.DesignID, a.RevisionID, a.Kind, a.SHA256).Scan)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	id := int64(0)
+	if existing != nil {
+		id = existing.ID
+		if a.StorageFileID == "" && existing.StorageFileID != "" {
+			a.StorageFileID, a.Metadata = existing.StorageFileID, existing.Metadata
+		}
+		_, err = tx.Exec(`UPDATE pcb_artifacts SET local_path=?,storage_file_id=?,metadata_json=?,last_saved=`+nextArtifactSaved+` WHERE id=?`, a.LocalPath, a.StorageFileID, string(defaultJSON(a.Metadata)), id)
+	} else {
+		var res sql.Result
+		res, err = tx.Exec(`INSERT INTO pcb_artifacts(design_id,revision_id,project_id,kind,format,name,content_type,local_path,storage_file_id,sha256,size_bytes,metadata_json,last_saved) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,`+nextArtifactSaved+`)`, a.DesignID, a.RevisionID, project, a.Kind, a.Format, a.Name, a.ContentType, a.LocalPath, a.StorageFileID, a.SHA256, a.SizeBytes, string(defaultJSON(a.Metadata)))
+		if err == nil {
+			id, err = res.LastInsertId()
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
 	return s.GetArtifact(project, id)
 }
+
+// FindArtifact returns the stored artifact with this content, or nil.
+func (s *Store) FindArtifact(project string, designID, revisionID int64, kind, hash string) (*Artifact, error) {
+	a, err := scanArtifact(s.db.QueryRow(`SELECT `+artifactColumns+` FROM pcb_artifacts WHERE project_id=? AND design_id=? AND revision_id=? AND kind=? AND sha256=? ORDER BY storage_file_id='',id LIMIT 1`, project, designID, revisionID, kind, hash).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return a, err
+}
+
 func (s *Store) GetArtifact(project string, id int64) (*Artifact, error) {
-	var a Artifact
-	err := s.db.QueryRow(`SELECT id,design_id,revision_id,kind,format,name,content_type,local_path,storage_file_id,sha256,size_bytes,metadata_json,created_at FROM pcb_artifacts WHERE project_id=? AND id=?`, project, id).Scan(&a.ID, &a.DesignID, &a.RevisionID, &a.Kind, &a.Format, &a.Name, &a.ContentType, &a.LocalPath, &a.StorageFileID, &a.SHA256, &a.SizeBytes, rawJSONScanner{&a.Metadata}, &a.CreatedAt)
+	a, err := scanArtifact(s.db.QueryRow(`SELECT `+artifactColumns+` FROM pcb_artifacts WHERE project_id=? AND id=?`, project, id).Scan)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNotFound
 	}
-	return &a, err
+	return a, err
 }
+
+// ListArtifacts returns the most recently produced artifact first.
 func (s *Store) ListArtifacts(project string, designID, revisionID int64) ([]Artifact, error) {
-	q := `SELECT id,design_id,revision_id,kind,format,name,content_type,local_path,storage_file_id,sha256,size_bytes,metadata_json,created_at FROM pcb_artifacts WHERE project_id=? AND design_id=?`
+	q := `SELECT ` + artifactColumns + ` FROM pcb_artifacts WHERE project_id=? AND design_id=?`
 	args := []any{project, designID}
 	if revisionID != 0 {
 		q += ` AND revision_id=?`
 		args = append(args, revisionID)
 	}
-	q += ` ORDER BY id DESC`
+	q += ` ORDER BY last_saved DESC,id DESC`
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -291,11 +360,11 @@ func (s *Store) ListArtifacts(project string, designID, revisionID int64) ([]Art
 	defer rows.Close()
 	out := []Artifact{}
 	for rows.Next() {
-		var a Artifact
-		if err := rows.Scan(&a.ID, &a.DesignID, &a.RevisionID, &a.Kind, &a.Format, &a.Name, &a.ContentType, &a.LocalPath, &a.StorageFileID, &a.SHA256, &a.SizeBytes, rawJSONScanner{&a.Metadata}, &a.CreatedAt); err != nil {
+		a, err := scanArtifact(rows.Scan)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, a)
+		out = append(out, *a)
 	}
 	return out, rows.Err()
 }

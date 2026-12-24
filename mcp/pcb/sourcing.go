@@ -171,26 +171,46 @@ func mergeSourcingPart(part *SourcingPart, node map[string]any, need int, curren
 	offerStock := int64(0)
 	best := 0.0
 	bestCurrency := ""
-	considerPrices := func(prices any) {
-		list, _ := prices.([]any)
+	consider := func(price float64, priceCurrency string) {
+		// A price in another currency is not comparable and not reported.
+		if price <= 0 || currency != "" && priceCurrency != "" && !strings.EqualFold(priceCurrency, currency) {
+			return
+		}
+		if best == 0 || price < best {
+			best, bestCurrency = price, priceCurrency
+		}
+	}
+	// considerOffer takes the price break an offer gives for the quantity
+	// needed. An offer that is out of stock, or sold only in larger
+	// quantities, has none.
+	considerOffer := func(offer map[string]any) {
+		if level, ok := firstNumber(offer, "inventoryLevel", "inventory_level", "stock", "totalAvail", "total_avail", "quantity_available"); ok && level <= 0 {
+			return
+		}
+		if minimum, ok := firstNumber(offer, "moq", "minimum_order_quantity", "minimumOrderQuantity"); ok && minimum > float64(need) {
+			return
+		}
+		type tier struct{ quantity, price float64 }
+		tiers := map[string]tier{} // by currency
+		list, _ := offer["prices"].([]any)
 		for _, item := range list {
 			p, _ := item.(map[string]any)
 			price, ok := numberField(p["price"])
-			if !ok || price <= 0 {
+			quantity, _ := numberField(p["quantity"])
+			if !ok || price <= 0 || quantity > float64(need) && quantity > 1 {
 				continue
 			}
-			qty, _ := numberField(p["quantity"])
 			cur, _ := p["currency"].(string)
-			if currency != "" && cur != "" && !strings.EqualFold(cur, currency) {
-				continue
+			if have, ok := tiers[cur]; !ok || quantity > have.quantity {
+				tiers[cur] = tier{quantity, price}
 			}
-			// Use the price break that applies to the quantity needed.
-			if qty > float64(need) && qty > 1 {
-				continue
-			}
-			if best == 0 || price < best {
-				best, bestCurrency = price, cur
-			}
+		}
+		for cur, t := range tiers {
+			consider(t.price, cur)
+		}
+		if price, ok := numberField(offer["unit_price"]); ok && len(tiers) == 0 {
+			cur, _ := offer["currency"].(string)
+			consider(price, cur)
 		}
 	}
 	if sellers, ok := node["sellers"].([]any); ok {
@@ -205,14 +225,11 @@ func mergeSourcingPart(part *SourcingPart, node map[string]any, need int, curren
 				if v, ok := numberField(offer["inventoryLevel"]); ok && v > 0 {
 					offerStock += int64(v)
 				}
-				considerPrices(offer["prices"])
+				considerOffer(offer)
 			}
 		}
 	}
-	considerPrices(node["prices"])
-	if v, ok := numberField(node["unit_price"]); ok && v > 0 && best == 0 {
-		best = v
-	}
+	considerOffer(node)
 	if stock < 0 {
 		stock = offerStock
 	}
@@ -227,6 +244,15 @@ func mergeSourcingPart(part *SourcingPart, node map[string]any, need int, curren
 			part.Currency = currency
 		}
 	}
+}
+
+func firstNumber(node map[string]any, keys ...string) (float64, bool) {
+	for _, key := range keys {
+		if v, ok := numberField(node[key]); ok {
+			return v, true
+		}
+	}
+	return 0, false
 }
 
 func numberField(v any) (float64, bool) {

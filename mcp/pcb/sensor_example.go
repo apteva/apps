@@ -130,7 +130,7 @@ func sensorNodeExample() Definition {
 		{ID: "usb", NetIDs: []string{"usb_dp", "usb_dm"}, TraceWidthNM: 250_000, ClearanceNM: 200_000, ViaDiameterNM: 650_000, ViaDrillNM: 300_000, Priority: 90},
 		{ID: "signals", NetIDs: []string{"cc1", "cc2", "i2c_sda", "i2c_scl", "led_drive", "led_anode"}, TraceWidthNM: 250_000, ClearanceNM: 200_000, ViaDiameterNM: 650_000, ViaDrillNM: 300_000, Priority: 10},
 	}
-	def.Simulation = &SimulationSpec{DurationUS: 10_000, StepUS: 100, Sources: []SimulationSource{{ID: "usb-power", NetID: "usb5v", Kind: "dc", Value: 5}}, Probes: []SimulationProbe{{ID: "usb5v", NetID: "usb5v", Kind: "voltage"}, {ID: "rail-3v3", NetID: "v3v3", Kind: "voltage"}, {ID: "i2c-sda", NetID: "i2c_sda", Kind: "digital"}, {ID: "i2c-scl", NetID: "i2c_scl", Kind: "digital"}}, Devices: []SimulationDevice{{ID: "shtc3", ComponentID: "u2", Kind: "i2c_sensor", Address: 0x70, Nets: map[string]string{"vdd": "v3v3", "ground": "gnd", "sda": "i2c_sda", "scl": "i2c_scl"}, Values: map[string]float64{"temperature_c": 23.5, "humidity_percent": 45}}}}
+	def.Simulation = &SimulationSpec{DurationUS: 10_000, StepUS: 100, Sources: []SimulationSource{{ID: "usb-power", NetID: "usb5v", Kind: "dc", Value: 5}}, Probes: []SimulationProbe{{ID: "usb5v", NetID: "usb5v", Kind: "voltage"}, {ID: "rail-3v3", NetID: "v3v3", Kind: "voltage"}, {ID: "i2c-sda", NetID: "i2c_sda", Kind: "digital"}, {ID: "i2c-scl", NetID: "i2c_scl", Kind: "digital"}}}
 
 	// Each F.Cu ground pad gets a short thermal via into the B.Cu plane.
 	for _, component := range def.Components {

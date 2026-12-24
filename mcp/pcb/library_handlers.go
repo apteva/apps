@@ -38,8 +38,8 @@ func (a *App) handleLibraryItem(w http.ResponseWriter, r *http.Request) {
 			writeMethodNotAllowed(w, http.MethodPost)
 			return
 		}
-		args := map[string]any{}
-		if err := decodeBody(r, &args); err != nil {
+		args, err := decodeArgs(r)
+		if err != nil {
 			writeHTTPError(w, err)
 			return
 		}
@@ -75,13 +75,10 @@ func (a *App) handleDesignLibraryPlace(w http.ResponseWriter, r *http.Request, a
 		writeMethodNotAllowed(w, http.MethodPost)
 		return
 	}
-	args := map[string]any{}
-	if err := decodeBody(r, &args); err != nil {
+	args, err := decodeArgs(r)
+	if err != nil {
 		writeHTTPError(w, err)
 		return
-	}
-	if args == nil {
-		args = map[string]any{}
 	}
 	args["design_id"] = float64(id)
 	result, err := a.toolComponentPlaceFromLibrary(r.Context(), app, args)

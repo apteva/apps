@@ -34,7 +34,7 @@ void loop() {
 	if result.Board != "esp32c3" || result.SerialBaud != 115200 || result.DurationUS != 2_000_000 {
 		t.Fatalf("runtime metadata: %#v", result)
 	}
-	wantSerial := []string{"Temperature: 23.5", "Humidity: 45", "Temperature: 23.5", "Humidity: 45"}
+	wantSerial := []string{"Temperature: 23.50", "Humidity: 45.00", "Temperature: 23.50", "Humidity: 45.00"}
 	if !reflect.DeepEqual(result.SerialOutput, wantSerial) {
 		t.Fatalf("serial=%v want %v", result.SerialOutput, wantSerial)
 	}

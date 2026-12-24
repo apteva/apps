@@ -137,13 +137,13 @@ provides:
     - { name: pcb_placement_analyze, description: "Report placement overlaps, keepout/edge/hole violations, panel-opening edge alignment, and ratsnest length. Args: design_id, revision_id?, options?.", requires: pcb.read, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_placement_suggest, description: "Suggest a deterministic automatic placement as typed operations with before/after analysis, without changing the design. Args: design_id, revision_id?, options?.", requires: pcb.read, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_placement_apply, description: "Apply a deterministic automatic placement as an immutable revision. Args: design_id, revision_id?, options?, note?.", requires: pcb.write, resource_from: "pcb_design/{arg.design_id}" }
-    - { name: pcb_simulation_create, description: "Save revisioned native simulation sources, probes, and virtual devices.", requires: pcb.simulate, resource_from: "pcb_design/{arg.design_id}" }
+    - { name: pcb_simulation_create, description: "Save revisioned native simulation sources, probes and loads. Virtual devices come from component electrical_model fields.", requires: pcb.simulate, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_simulation_run, description: "Run DC, transient RC, regulator load-step, and event-driven digital simulation and persist waveforms.", requires: pcb.simulate, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_simulation_probe, description: "Run the electrical model with temporary probes.", requires: pcb.simulate, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_simulation_fault_set, description: "Run simulation with open-component or short-net fault injection.", requires: pcb.simulate, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_simulation_results_get, description: "Load a persisted native simulation result artifact.", requires: pcb.simulate }
     - { name: pcb_simulation_compare, description: "Compare final states from two simulation artifacts.", requires: pcb.simulate }
-    - { name: pcb_firmware_run, description: "Run Arduino-compatible firmware against virtual GPIO, serial, I2C, and sensor models.", requires: pcb.firmware, resource_from: "pcb_design/{arg.design_id}" }
+    - { name: pcb_firmware_run, description: "Run Arduino-compatible firmware against virtual GPIO, serial, I2C, and sensor models. Args: design_id, revision_id?, source, board?, iterations?, sensor_values?, digital_inputs?, analog_inputs?, i2c_read_data?, wifi?, executor_function?.", requires: pcb.firmware, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_validate, description: "Run the native ERC/DRC validator. Args: design_id, revision_id?.", requires: pcb.validate, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_render, description: "Create a deterministic SVG board preview. Args: design_id, revision_id?.", requires: pcb.export, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_bom_generate, description: "Create a deterministic BOM CSV. Args: design_id, revision_id?.", requires: pcb.export, resource_from: "pcb_design/{arg.design_id}" }
@@ -209,6 +209,8 @@ provides:
     - { name: pcb.release.created, description: A validated release package was created. }
     - { name: pcb.bringup.recorded, description: Bring-up measurements were recorded for a manufactured board. }
     - { name: pcb.order.updated, description: A fabrication order was prepared or its status changed. }
+    - { name: pcb.library.part_imported, description: A KiCad footprint was imported into the project library. }
+    - { name: pcb.schematic.imported, description: A KiCad schematic was attached to a design. }
 
 runtime:
   kind: source

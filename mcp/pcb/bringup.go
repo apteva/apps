@@ -70,7 +70,10 @@ type BringUpStatus struct {
 	Boards     []BringUpBoard `json:"boards"`
 }
 
-var voltageNamePattern = regexp.MustCompile(`(\d+)V(\d+)?`)
+var voltageNamePattern = regexp.MustCompile(`^(?:V|USB)?(\d+)(?:V(\d*)|\.(\d+)V)$`)
+
+// supplyWords may accompany the voltage in the name of a supply net.
+var supplyWords = map[string]bool{"V": true, "VCC": true, "VDD": true, "VIN": true, "VOUT": true, "VSYS": true, "VBAT": true, "VPP": true, "USB": true, "IN": true, "OUT": true, "SYS": true, "BAT": true, "RAIL": true, "PWR": true, "POWER": true, "SUPPLY": true, "MAIN": true, "IO": true, "CORE": true, "BUCK": true, "BOOST": true, "LDO": true, "A": true, "D": true, "ANA": true, "DIG": true}
 
 // bringUpPlan derives measurable checks from the design: a visual
 // inspection, a no-short resistance check and a voltage check on every power
@@ -110,6 +113,9 @@ func bringUpPlan(def *Definition) []BringUpCheck {
 			where = fmt.Sprintf("%s (%s)", rail.Name, tp)
 		}
 		lo, hi := roundFloat(rail.Volts*0.95, 4), roundFloat(rail.Volts*1.05, 4)
+		if lo > hi {
+			lo, hi = hi, lo // a negative rail
+		}
 		checks = append(checks, BringUpCheck{ID: "rail-" + rail.NetID, Title: fmt.Sprintf("%s at %.2f V", rail.Name, rail.Volts), Kind: "voltage", NetID: rail.NetID, TestPoint: tp, ExpectedMin: f(lo), ExpectedMax: f(hi), Unit: "V", Required: true, Instruction: fmt.Sprintf("Powered through a current-limited supply, measure %s. Expect %.3f-%.3f V.", where, lo, hi)})
 	}
 	if def.Firmware != nil && strings.TrimSpace(def.Firmware.Source) != "" {
@@ -129,12 +135,12 @@ func powerRails(def *Definition, ground string) []powerRail {
 	nominal := map[string]float64{}
 	if def.Simulation != nil {
 		for _, source := range def.Simulation.Sources {
-			if source.Kind == "dc" && source.Value > 0 {
+			if source.Kind == "dc" && source.Value != 0 {
 				nominal[source.NetID] = source.Value
 			}
 		}
 	}
-	_, _, regulators, _ := compileSimulationModel(def, nil)
+	_, _, regulators, _, _ := compileSimulationModel(def, nil)
 	for _, r := range regulators {
 		nominal[r.Output] = r.Voltage
 	}
@@ -145,9 +151,12 @@ func powerRails(def *Definition, ground string) []powerRail {
 		}
 		volts, ok := nominal[net.ID]
 		if !ok {
-			volts, ok = voltageFromName(net.ID + " " + net.Name)
+			volts, ok = voltageFromName(net.Name)
+			if !ok {
+				volts, ok = voltageFromName(net.ID)
+			}
 		}
-		if !ok || volts <= 0 {
+		if !ok || volts == 0 {
 			continue
 		}
 		rails = append(rails, powerRail{NetID: net.ID, Name: firstNonEmpty(net.Name, net.ID), Volts: volts})
@@ -156,28 +165,32 @@ func powerRails(def *Definition, ground string) []powerRail {
 	return rails
 }
 
+// voltageFromName reads the nominal voltage of a supply net from its name:
+// +3V3, USB_5V, VDD_1V8, -5V, 3.3V, VBUS. A name with any word that is not
+// about a supply (EN_5V, UART_3V3_TX, VBUS_DET) is a signal, not a rail.
 func voltageFromName(name string) (float64, bool) {
-	upper := strings.ToUpper(name)
-	if strings.Contains(upper, "VBUS") || strings.Contains(upper, "USB5V") || strings.Contains(upper, "USB_5V") {
-		return 5, true
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	sign := 1.0
+	if strings.HasPrefix(upper, "-") {
+		sign = -1
 	}
-	if !strings.ContainsAny(upper, "V") || !(strings.Contains(upper, "+") || strings.HasPrefix(upper, "V") || strings.Contains(upper, "_") || strings.Contains(upper, "RAIL") || voltageNamePattern.MatchString(upper)) {
-		return 0, false
+	volts, bus := 0.0, false
+	for _, word := range strings.FieldsFunc(upper, func(r rune) bool { return strings.ContainsRune("+-_ /", r) }) {
+		if m := voltageNamePattern.FindStringSubmatch(word); m != nil {
+			if volts != 0 {
+				return 0, false
+			}
+			volts, _ = strconv.ParseFloat(m[1]+"."+firstNonEmpty(m[2], m[3], "0"), 64)
+		} else if word == "VBUS" {
+			bus = true
+		} else if !supplyWords[word] {
+			return 0, false
+		}
 	}
-	match := voltageNamePattern.FindStringSubmatch(upper)
-	if match == nil {
-		return 0, false
+	if volts == 0 && bus {
+		volts = 5
 	}
-	whole, _ := strconv.Atoi(match[1])
-	if whole <= 0 || whole > 48 {
-		return 0, false
-	}
-	volts := float64(whole)
-	if match[2] != "" {
-		frac, _ := strconv.ParseFloat("0."+match[2], 64)
-		volts += frac
-	}
-	return volts, true
+	return sign * volts, volts > 0 && volts <= 48
 }
 
 // evaluateBringUp computes per-board results from the latest measurement of

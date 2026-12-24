@@ -15,16 +15,19 @@ func (a *App) handleDesignV010(w http.ResponseWriter, r *http.Request, app *sdk.
 	args := map[string]any{}
 	switch r.Method {
 	case http.MethodGet:
-		if rev, _ := strconv.ParseInt(r.URL.Query().Get("revision_id"), 10, 64); rev > 0 {
-			args["revision_id"] = float64(rev)
-		}
-	case http.MethodPost:
-		if err := decodeBody(r, &args); err != nil {
+		rev, err := queryRevisionID(r)
+		if err != nil {
 			writeHTTPError(w, err)
 			return
 		}
-		if args == nil {
-			args = map[string]any{}
+		if rev > 0 {
+			args["revision_id"] = float64(rev)
+		}
+	case http.MethodPost:
+		var err error
+		if args, err = decodeArgs(r); err != nil {
+			writeHTTPError(w, err)
+			return
 		}
 	default:
 		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
@@ -81,13 +84,10 @@ func (a *App) handleOrder(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 400, "invalid order id")
 		return
 	}
-	args := map[string]any{}
-	if err := decodeBody(r, &args); err != nil {
+	args, err := decodeArgs(r)
+	if err != nil {
 		writeHTTPError(w, err)
 		return
-	}
-	if args == nil {
-		args = map[string]any{}
 	}
 	args["order_id"] = float64(id)
 	value, err := a.toolOrderUpdate(r.Context(), a.requestCtx(r), args)

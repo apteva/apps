@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 )
 
 func applyOperations(base *Definition, operations []Operation) ([]byte, *Definition, string, error) {
@@ -243,6 +244,11 @@ func applyOperation(def *Definition, op Operation) error {
 		}
 		def.NetClasses = append(def.NetClasses[:idx], def.NetClasses[idx+1:]...)
 	case "simulation.set":
+		// Nothing reads simulation.devices. Designs saved with it still load
+		// and may keep it unchanged, but new values would be ignored.
+		if op.Simulation != nil && len(op.Simulation.Devices) > 0 && (def.Simulation == nil || !reflect.DeepEqual(op.Simulation.Devices, def.Simulation.Devices)) {
+			return errors.New("simulation.devices is not used: describe a virtual device in its component's electrical_model (kind, i2c_address, parameters)")
+		}
 		def.Simulation = op.Simulation
 	case "mechanical.set":
 		def.Mechanical = op.Mechanical

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -23,35 +24,36 @@ func (s *Service) I2CBusCheck(designIDs []int64) (*I2CBusReport, error) {
 		return nil, errors.New("design_ids must list 1 to 64 designs")
 	}
 	report := &I2CBusReport{Devices: []I2CDevice{}, SharedBus: []I2CConflict{}, BoardConflicts: []I2CConflict{}}
-	seen := map[int64]bool{}
 	used := map[int]bool{}
-	for _, id := range designIDs {
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
+	first := map[int64]bool{}
+	for block, id := range designIDs {
 		design, _, def, err := s.revision(id, 0)
 		if err != nil {
 			return nil, fmt.Errorf("design %d: %w", id, err)
 		}
 		devices := i2cDevices(def)
 		for i := range devices {
-			devices[i].DesignID, devices[i].DesignName = design.ID, design.Name
+			devices[i].DesignID, devices[i].DesignName, devices[i].Block = design.ID, design.Name, block+1
 			used[devices[i].Address] = true
 		}
-		report.BoardConflicts = append(report.BoardConflicts, i2cConflicts(devices, func(d I2CDevice) string { return fmt.Sprintf("design %d %s", d.DesignID, boardBusKey(d)) })...)
+		// The same design listed twice is two boards on the shared bus, but
+		// its own conflicts are reported once.
+		if !first[id] {
+			report.BoardConflicts = append(report.BoardConflicts, i2cConflicts(devices, func(d I2CDevice) string { return fmt.Sprintf("design %d %s", d.DesignID, boardBusKey(d)) })...)
+		}
+		first[id] = true
 		report.Devices = append(report.Devices, devices...)
 	}
 	// On the shared bus every block's devices answer on the same wires, but
 	// two parts inside one block on different local buses (behind a mux or a
 	// separate controller) do not collide with each other: only count a
-	// shared-bus conflict when the devices come from different designs.
+	// shared-bus conflict when the devices come from different boards.
 	for _, c := range i2cConflicts(report.Devices, func(I2CDevice) string { return "shared" }) {
-		designs := map[int64]bool{}
+		boards := map[int]bool{}
 		for _, d := range c.Devices {
-			designs[d.DesignID] = true
+			boards[d.Block] = true
 		}
-		if len(designs) > 1 {
+		if len(boards) > 1 {
 			report.SharedBus = append(report.SharedBus, c)
 		}
 	}
@@ -100,9 +102,10 @@ func (s *Service) LCSCMatch(app *sdk.AppCtx, designID, revisionID, expectedParen
 	matches := lcscMatchBOM(catalog, def, buildQuantity, overwrite)
 	total, unpriced := 0.0, 0
 	for _, m := range matches {
-		if m.Match != nil && m.UnitUSD > 0 {
+		// A keyword hit is a guess at the part, so its price is not a cost.
+		if m.UnitUSD > 0 && m.Basis != "keyword" {
 			total += m.UnitUSD * float64(len(m.ComponentIDs)*buildQuantity)
-		} else if m.Status != "already_set" {
+		} else {
 			unpriced++
 		}
 	}
@@ -149,5 +152,5 @@ func (s *Service) LCSCSearch(app *sdk.AppCtx, query, pkg string, limit int) ([]L
 	if err != nil {
 		return nil, err
 	}
-	return catalog.Search(strings.TrimSpace(query), pkg, limit)
+	return catalog.Search(context.Background(), strings.TrimSpace(query), pkg, limit)
 }
