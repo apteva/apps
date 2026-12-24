@@ -330,21 +330,8 @@ func importKiCadFootprint(content []byte) (*KiCadFootprintImport, error) {
 		default:
 			hasSMD = true
 		}
-		if rotation := math.Mod(math.Mod(at.number(3), 360)+360, 360); rotation != 0 {
-			switch {
-			case rotation == 180:
-			case rotation == 90 || rotation == 270:
-				pad.WidthNM, pad.HeightNM = pad.HeightNM, pad.WidthNM
-				pad.DrillWidthNM, pad.DrillHeightNM = pad.DrillHeightNM, pad.DrillWidthNM
-			case pad.Shape == "circle":
-			default:
-				rad := rotation * math.Pi / 180
-				c, s := math.Abs(math.Cos(rad)), math.Abs(math.Sin(rad))
-				w, h := float64(pad.WidthNM), float64(pad.HeightNM)
-				pad.WidthNM, pad.HeightNM = int64(math.Round(w*c+h*s)), int64(math.Round(w*s+h*c))
-				pad.Shape = "rect"
-				warnings = append(warnings, fmt.Sprintf("pad %q: %.1f degree rotation approximated by its bounding rectangle", number, rotation))
-			}
+		if warning := turnPad(&pad, at.number(3), number); warning != "" {
+			warnings = append(warnings, warning)
 		}
 		pin := number
 		if pin == "" {
@@ -416,6 +403,29 @@ func importKiCadFootprint(content []byte) (*KiCadFootprintImport, error) {
 	return &KiCadFootprintImport{Part: part, Warnings: warnings}, nil
 }
 
+// turnPad applies a pad's own angle, which native pads do not have. Quarter
+// turns are exact; other angles give the bounding rectangle and a warning.
+func turnPad(pad *Pad, degrees float64, number string) string {
+	rotation := math.Mod(math.Mod(degrees, 360)+360, 360)
+	quarter := math.Round(rotation / 90)
+	switch {
+	case math.Abs(rotation-quarter*90) < 1e-3:
+		if int(quarter)%2 == 1 {
+			pad.WidthNM, pad.HeightNM = pad.HeightNM, pad.WidthNM
+			pad.DrillWidthNM, pad.DrillHeightNM = pad.DrillHeightNM, pad.DrillWidthNM
+		}
+	case pad.Shape == "circle":
+	default:
+		s, c := math.Sincos(rotation * math.Pi / 180)
+		s, c = math.Abs(s), math.Abs(c)
+		w, h := float64(pad.WidthNM), float64(pad.HeightNM)
+		pad.WidthNM, pad.HeightNM = int64(math.Round(w*c+h*s)), int64(math.Round(w*s+h*c))
+		pad.Shape = "rect"
+		return fmt.Sprintf("pad %q: %.1f degree rotation approximated by its bounding rectangle", number, rotation)
+	}
+	return ""
+}
+
 func libraryImportID(name string) string {
 	id := kicadSafeNativeID("kicad:"+name, "")
 	if id == "" || len(id) > 120 {
@@ -430,7 +440,7 @@ func kicadCopperLayers(node *sexpr) []string {
 	if node == nil {
 		return out
 	}
-	for _, value := range node.List[1:] {
+	for _, value := range node.args() {
 		switch value.atom() {
 		case "*.Cu", "F&B.Cu":
 			return []string{"F.Cu", "B.Cu"}

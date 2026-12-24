@@ -139,6 +139,13 @@ func parseKiCadSchematic(body []byte) (*kicadSchDoc, error) {
 		if reference == "" {
 			reference = kicadInstanceReference(node)
 		}
+		// lib_name names the symbol copy kept in this file when it differs
+		// from the library's own symbol.
+		if name := node.child("lib_name").value(1); name != "" {
+			if _, ok := doc.Library[name]; ok {
+				libID, sym.SymbolID = name, name
+			}
+		}
 		def, ok := doc.Library[libID]
 		if ok && def.Power {
 			// Power ports connect globally by name at their pin.
@@ -262,7 +269,7 @@ func kicadHidden(node *sexpr) bool {
 	if node == nil {
 		return false
 	}
-	for _, item := range node.List[1:] {
+	for _, item := range node.args() {
 		if item.atom() == "hide" {
 			return len(item.List) == 0 || item.value(1) != "no"
 		}

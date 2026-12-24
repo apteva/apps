@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -947,5 +949,218 @@ func TestV0120FabCheckComparesGeometry(t *testing.T) {
 	text := fmt.Sprint(codes)
 	if !strings.Contains(text, "pad s1.1") || !strings.Contains(text, "pad X0.") || strings.Contains(text, "pad g1.1") {
 		t.Errorf("pour over foreign pads: %s", text)
+	}
+}
+
+// ---- item 10: KiCad export
+
+func TestV0120KiCadExportKeepsAnglesHolesAndEdges(t *testing.T) {
+	t.Parallel()
+	d := everythingBoard(t)
+	d.Rules.SolderMaskExpansionNM = 0
+	text := string(renderKiCadPCB(&d))
+	if report := verifyKiCadPCB(&d, []byte(text)); report.Status != "passed" {
+		t.Fatalf("correct export fails: %+v", report.Checks)
+	}
+	// X1 is on the back: its drawings must not be on the front.
+	back := text[strings.Index(text, `"X1"`):]
+	back = back[:strings.Index(back, "(pad ")]
+	if strings.Contains(back, `"F.`) || !strings.Contains(back, `"B.Fab"`) {
+		t.Errorf("back part has front drawings: %s", back)
+	}
+	for name, change := range map[string][3]string{
+		"pad angle":     {" 37.123456) (size", ") (size", "KICAD_PAD_GEOMETRY"},
+		"mounting hole": {"(drill 3.200000)", "(drill 3.000000)", "KICAD_HOLE_GEOMETRY"},
+		"cutout":        {"(gr_circle", "(gr_text", "KICAD_EDGE_GEOMETRY"},
+		"part moved":    {`"B.Cu") (at 37.0`, `"B.Cu") (at 36.0`, "KICAD_PAD_GEOMETRY"},
+	} {
+		if !strings.Contains(text, change[0]) {
+			t.Errorf("%s: %q is not in the export", name, change[0])
+			continue
+		}
+		found := false
+		for _, check := range verifyKiCadPCB(&d, []byte(strings.ReplaceAll(text, change[0], change[1]))).Checks {
+			found = found || check.Code == change[2]
+		}
+		if !found {
+			t.Errorf("%s: change not noticed", name)
+		}
+	}
+	// Reading the file back gives the same copper and the same holes.
+	imported, notes, err := importKiCadBoard("back", []byte(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(notes) != 0 {
+		t.Errorf("notes on our own file: %v", notes)
+	}
+	was, is := newFabDesign(&d), newFabDesign(imported)
+	pairs := map[string][2][]fabObject{"plated": {was.drills(true), is.drills(true)}, "non-plated": {was.drills(false), is.drills(false)}}
+	for _, layer := range []string{"F.Cu", "In1.Cu", "B.Cu"} {
+		a, _ := was.copper(layer)
+		b, _ := is.copper(layer)
+		pairs[layer] = [2][]fabObject{a, b}
+	}
+	for name, pair := range pairs {
+		actual := []fabOutline{}
+		for _, o := range pair[1] {
+			actual = append(actual, o.box.outline())
+		}
+		compareFabShapes(func(_, message string, _ ...string) { t.Error(message) }, "", name, wantedFrom(pair[0]), actual)
+	}
+}
+
+// ---- item 15: KiCad import
+
+func TestV0120KiCadImportOfForeignBoard(t *testing.T) {
+	t.Parallel()
+	board := `(kicad_pcb (version 20240108) (generator "pcbnew") (general (thickness 1.2))
+ (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+ (net 0 "") (net 1 "USB_D+") (net 2 "USB_D-") (net 3 "GND")
+ (footprint "Lib:Two" (layer "F.Cu") (at 110 60 45) (property "Reference" "R1")
+  (fp_rect (start -2 -1) (end 2 1) (layer "F.Fab"))
+  (pad "1" smd rect (at -1 0 45) (size 1 2) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "USB_D+"))
+  (pad "2" smd rect (at 1 0 135) (size 1 2) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "USB_D-"))
+  (pad "2" smd rect (at 3 0 45) (size 1 2) (layers "F.Cu" "F.Mask") (net 2 "USB_D-")))
+ (segment (start 110 65) (end 112 65) (width 0.2) (layer "F.Cu") (net 3))
+ (segment (start 114 67) (end 112 65) (width 0.2) (layer "F.Cu") (net 3))
+ (segment (start 114 67) (end 116 67) (width 0.2) (layer "F.Cu") (net 3))
+ (arc (start 116 67) (mid 117.414214 67.585786) (end 118 69) (width 0.2) (layer "F.Cu") (net 3))
+ (zone (net 3) (net_name "GND") (layers "F&B.Cu") (name "pour") (connect_pads (clearance 0.3)) (polygon (pts (xy 101 51) (xy 119 51) (xy 119 79) (xy 101 79))))
+ (zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed)) (polygon (pts (xy 101 51) (xy 102 51) (xy 102 52))))
+ (gr_text "hello" (at 105 55) (layer "F.SilkS"))
+ (gr_line (start 120 80) (end 120 52) (layer "Edge.Cuts"))
+ (gr_line (start 102 50) (end 118 50) (layer "Edge.Cuts"))
+ (gr_line (start 100 80) (end 120 80) (layer "Edge.Cuts"))
+ (gr_arc (start 118 50) (mid 119.414214 50.585786) (end 120 52) (layer "Edge.Cuts"))
+ (gr_arc (start 100 52) (mid 100.585786 50.585786) (end 102 50) (layer "Edge.Cuts"))
+ (gr_line (start 100 80) (end 100 52) (layer "Edge.Cuts"))
+ (gr_rect (start 105 70) (end 108 72) (layer "Edge.Cuts"))
+ (gr_circle (center 115 75) (end 116 75) (layer "Edge.Cuts")))`
+	d, notes, err := importKiCadBoard("foreign", []byte(board))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Nets[0].ID == d.Nets[1].ID || len(d.Nets) != 3 {
+		t.Errorf("nets %+v", d.Nets)
+	}
+	if d.Board.WidthNM != 20*mmNMTest || d.Board.HeightNM != 30*mmNMTest || d.Board.ThicknessNM != 1_200_000 {
+		t.Errorf("board %d x %d x %d", d.Board.WidthNM, d.Board.HeightNM, d.Board.ThicknessNM)
+	}
+	area := math.Abs(signedArea(d.Board.Outline)) / 1e12
+	if want := 600 - 2*(4-math.Pi); math.Abs(area-want) > 0.05 {
+		t.Errorf("outline area %.3f, want %.3f", area, want)
+	}
+	if len(d.Board.Cutouts) != 2 {
+		t.Fatalf("cutouts %+v", d.Board.Cutouts)
+	}
+	for _, cutout := range d.Board.Cutouts {
+		if cutout.Kind == "circle" && (cutout.XNM != 15*mmNMTest || cutout.YNM != 5*mmNMTest || cutout.DiameterNM != 2*mmNMTest) {
+			t.Errorf("round cutout %+v", cutout)
+		}
+	}
+	r1 := d.Components[0]
+	if r1.Position.XNM != 10*mmNMTest || r1.Position.YNM != 20*mmNMTest || r1.Body.WidthNM != 4*mmNMTest {
+		t.Errorf("R1 at %+v body %+v", r1.Position, r1.Body)
+	}
+	if p := r1.Pads[0]; p.WidthNM != mmNMTest || p.HeightNM != 2*mmNMTest {
+		t.Errorf("pad 1 keeps its size against the part: %+v", p)
+	}
+	if p := r1.Pads[1]; p.WidthNM != 2*mmNMTest || p.HeightNM != mmNMTest {
+		t.Errorf("pad 2 is turned 90 degrees against the part: %+v", p)
+	}
+	if r1.Pads[1].ID == r1.Pads[2].ID || r1.Pads[1].PinID != r1.Pads[2].PinID || len(r1.Pins) != 2 {
+		t.Errorf("two pads of pin 2: %+v, pins %+v", r1.Pads, r1.Pins)
+	}
+	if len(d.Traces) != 1 || len(d.Traces[0].Points) < 8 {
+		t.Errorf("track pieces were not joined: %+v", d.Traces)
+	}
+	if len(d.Zones) != 2 || d.Zones[0].ClearanceNM != 300_000 || d.Zones[0].NetID != "GND" {
+		t.Errorf("zones %+v", d.Zones)
+	}
+	if text := strings.Join(notes, "; "); !strings.Contains(text, "1 keep-out area") || !strings.Contains(text, "1 drawing or text") {
+		t.Errorf("notes %q", text)
+	}
+}
+
+func TestV0120KiCadImportOfManySegments(t *testing.T) {
+	t.Parallel()
+	var b strings.Builder
+	b.WriteString(`(kicad_pcb (net 1 "A") (gr_rect (start 0 0) (end 100 100) (layer "Edge.Cuts"))`)
+	for i := 0; i < 3000; i++ {
+		fmt.Fprintf(&b, ` (segment (start %.2f 50) (end %.2f 50) (width 0.2) (layer "F.Cu") (net 1))`, 1+float64(i)*0.03, 1+float64(i+1)*0.03)
+	}
+	b.WriteString(")")
+	d, err := importKiCadPCB("long", []byte(b.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := structuralLimits(d); err != nil {
+		t.Errorf("%d traces: %v", len(d.Traces), err)
+	}
+}
+
+// ---- item 16: damaged files
+
+func TestV0120KiCadReadersSurviveDamagedFiles(t *testing.T) {
+	t.Parallel()
+	readers := func(body string) (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("reader crashed: %v on %.200s", r, body)
+			}
+		}()
+		_, err = importKiCadPCB("x", []byte(body))
+		_, _ = importKiCadFootprint([]byte(body))
+		_, _ = parseKiCadSchematic([]byte(body))
+		return err
+	}
+	for _, body := range []string{
+		`(kicad_pcb (footprint "a" (pad "1" smd rect)))`, `(kicad_pcb (footprint) (net) (segment) (via) (zone) (arc) (gr_line) (gr_arc (layer "Edge.Cuts")))`,
+		`(kicad_sch (wire) (symbol) (junction) (label) (paper) (title_block) (lib_symbols (symbol)))`, `(footprint "a" (pad))`, `()`, `(`, `)`, ``, `(())`,
+	} {
+		_ = readers(body)
+	}
+	if err := readers(strings.Repeat("(a ", 5_000_000)); err == nil || !strings.Contains(err.Error(), "nested") {
+		t.Errorf("deep nesting: %v", err)
+	}
+	// A quoted parenthesis is text.
+	d, err := importKiCadPCB("x", []byte(`(kicad_pcb (net 1 ")") (net 2 "(") (net 3 "C"))`))
+	if err != nil || len(d.Nets) != 3 || d.Nets[0].Name != ")" {
+		t.Errorf("quoted parentheses: %v %+v", err, d)
+	}
+	example := dht22SensorNodeExample()
+	sch, err := os.ReadFile("testdata/led_resistor.kicad_sch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rand.New(rand.NewSource(1))
+	remove := regexp.MustCompile(`\([a-z_]+ [^()]*\)`)
+	for _, source := range []string{string(renderKiCadPCB(&example)), string(sch)} {
+		spots := remove.FindAllStringIndex(source, -1)
+		for i := 0; i < 60; i++ {
+			body := source
+			for k := 0; k < 4; k++ {
+				spot := spots[r.Intn(len(spots))]
+				if spot[1] < len(body) {
+					body = body[:spot[0]] + body[spot[1]:]
+				}
+			}
+			_ = readers(body)
+		}
+	}
+}
+
+func TestV0120SchematicUsesLibName(t *testing.T) {
+	t.Parallel()
+	symbol := func(name string, x int) string {
+		return fmt.Sprintf(`(symbol "%s" (symbol "%s_1_1" (pin passive line (at %d 0 0) (length 1) (name "A") (number "1"))))`, name, name, x)
+	}
+	doc, err := parseKiCadSchematic([]byte(`(kicad_sch (lib_symbols ` + symbol("Device:R", 1) + symbol("R_1", 5) + `) (symbol (lib_name "R_1") (lib_id "Device:R") (at 50 50 0) (property "Reference" "R1")))`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Placed) != 1 || doc.Placed[0].LibID != "R_1" {
+		t.Errorf("symbol taken from %+v", doc.Placed)
 	}
 }
