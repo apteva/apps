@@ -1,5 +1,13 @@
 # Design Studio changes
 
+## 0.12.0
+
+- Fix: importing a detailed STEP file could use all the server's memory. Preview detail of imported parts now follows the size of each surface, so sub-millimetre solder balls no longer get thousands of triangles.
+- Previews are limited to 150,000 triangles per part and 600,000 per file. Above that the preview is simplified and the report lists the parts in `preview_simplified`; above 1,500,000 at the lowest detail the build stops with an error. Exact geometry, measurements, checks, STEP and STL exports do not change.
+- Preview parts are written to disk one at a time. `mesh-json` no longer repeats all parts in top-level `vertices`, `triangles` and `normals`; read `parts`, plus `vertex_count` and `triangle_count`.
+- New setting `geometry_memory_limit_mb` (default 2560): a geometry build or STEP import above it is stopped with an error instead of exhausting the server.
+- Engine version `ds0.12`.
+
 ## 0.11.0
 
 - PCB enclosures (generator version 3) are separate parts: `base`, `lid` and the PCB as a `reference` part. The lid is stored outside face down, ready to print, and the assembly places it with a `seat`-on-`rim` mate. Existing enclosure revisions are unchanged; refreshing one creates a revision in the new layout.

@@ -56,6 +56,19 @@ func parseMesh(body []byte) (*meshDocument, error) {
 	if err := json.Unmarshal(body, &mesh); err != nil {
 		return nil, fmt.Errorf("parse mesh: %w", err)
 	}
+	// Previews carry geometry per part only; older ones also had it combined.
+	if len(mesh.Vertices) == 0 && len(mesh.Triangles) == 0 {
+		for _, part := range mesh.Parts {
+			offset := uint32(len(mesh.Vertices) / 3)
+			for _, index := range part.Triangles {
+				if index >= uint32(len(part.Vertices)/3) {
+					return nil, fmt.Errorf("mesh part %s has a triangle index out of range", part.ID)
+				}
+				mesh.Triangles = append(mesh.Triangles, index+offset)
+			}
+			mesh.Vertices = append(mesh.Vertices, part.Vertices...)
+		}
+	}
 	if len(mesh.Vertices) == 0 || len(mesh.Vertices)%3 != 0 {
 		return nil, errors.New("mesh vertices are empty or malformed")
 	}

@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { measureShapeVolumeProperties } from "replicad";
 // Caches are runner-private, populated only from server-verified immutable assets.
 const geometry = new WeakMap(),
   meshes = new WeakMap();
@@ -52,4 +53,18 @@ export function meshFor(shape, resolveVector, resolveNumber, rotatePoint) {
     }
   }
   return mesh;
+}
+
+// Exact volume and centre come from one kernel integration, which takes tens of
+// seconds on detailed assemblies, so it runs once per shape.
+const volumeProperties = new WeakMap();
+export function volumeAndCenter(shape) {
+  let known = volumeProperties.get(shape);
+  if (!known) {
+    const properties = measureShapeVolumeProperties(shape);
+    try { known = { volume: properties.volume, center: properties.centerOfMass }; }
+    finally { properties.delete(); }
+    volumeProperties.set(shape, known);
+  }
+  return known;
 }

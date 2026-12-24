@@ -1,8 +1,10 @@
 schema: apteva-app/v1
 name: actors
 display_name: Actors
-version: 0.16.0
+version: 0.17.0
 description: |
+  v0.17.0 is a reliability release. Text inside an input is never expanded as a template, grouped numbers such as 1,234 are read correctly, pagination ends when the next-page control disappears, and a cancelled crawl can be resumed. actors_save refuses to replace an existing actor by name alone: pass its id, or its name with expected_revision; omitted enabled and description keep their saved values. Deleting an actor cancels its queued runs and refuses while one is running. Runs report when the item limit dropped rows, and position clicks keep their expected-text and consequence checks. The optional history_retention_days setting deletes old finished runs with their stored files (off by default). The panel keeps loaded pages while refreshing, searches every run, schedules the chosen operation, can pause and resume schedules, and asks before retries and task runs.
+
   v0.16.0 supports Android native_type drafts up to 3000 bytes of printable
   ASCII excluding percent. LF line breaks require a multiline field, Computer
   0.22.0+ and Mobile 0.14.0+. iOS keeps the 256-byte single-line limit.
@@ -203,7 +205,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: actors/v0.16.0
+    ref: actors/v0.17.0
     entry: mcp/actors
   port: 8080
   health_check: /health
@@ -217,6 +219,11 @@ config_schema:
     default: 4
     label: Concurrent actor runs
     description: Maximum concurrent queued actor runs per installation (1 to 32). Runs sharing a saved browser context, Mobile device or continuation still run in order.
+  - name: history_retention_days
+    type: number
+    default: 0
+    label: Delete run history after (days)
+    description: Delete finished runs older than this many days, with their datasets, screenshots and stored files. 0 keeps everything. Actor versions, merged crawl datasets and duplicate-action guards are always kept.
   - name: browser_secrets
     type: secret
     label: Actor secret references

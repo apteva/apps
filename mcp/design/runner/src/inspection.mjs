@@ -2,13 +2,13 @@ import {
   geometryFor,
   rememberGeometry,
   rememberMesh,
+  volumeAndCenter,
 } from "./geometry-cache.mjs";
 import {
   getOC,
   deserializeShape,
   makeCompound,
   makeVertex,
-  measureVolume,
 } from "replicad";
 import { readFileSync } from "node:fs";
 
@@ -74,7 +74,7 @@ export function topology(shape, instance_id) {
     solid_count = count(shape, "TopAbs_SOLID");
     shell_count = count(shape, "TopAbs_SHELL");
     status =
-      valid && solid_count > 0 && measureVolume(shape) > 0
+      valid && solid_count > 0 && volumeAndCenter(shape).volume > 0
         ? "pass"
         : "indeterminate";
   } catch {}

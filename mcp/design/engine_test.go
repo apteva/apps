@@ -53,9 +53,13 @@ func TestEngineBuildsRealBRepAndExports(t *testing.T) {
 		}
 	}
 	meshBody, _ := os.ReadFile(formats["mesh-json"])
-	var mesh meshDocument
-	if err := json.Unmarshal(meshBody, &mesh); err != nil || len(mesh.Triangles) == 0 {
+	mesh, err := parseMesh(meshBody)
+	if err != nil || len(mesh.Triangles)/3 != result.Report.TriangleCount || len(mesh.Parts) == 0 {
 		t.Fatalf("invalid mesh artifact: %v", err)
+	}
+	var stored map[string]json.RawMessage
+	if _ = json.Unmarshal(meshBody, &stored); stored["vertices"] != nil {
+		t.Fatal("preview stores its geometry twice")
 	}
 	if filepath.Ext(formats["step"]) != ".step" {
 		t.Fatalf("unexpected STEP path %s", formats["step"])

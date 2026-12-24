@@ -241,7 +241,7 @@ func (a *App) actorTools() []sdk.Tool {
 	return append([]sdk.Tool{
 		{Name: "actors_read_close", Description: "Close an unused read-only continuation and release its browser session. A consumed reference must be replaced by its successor.", InputSchema: schemaObject(map[string]any{"ref": map[string]any{"type": "string"}}, []string{"ref"}), Handler: a.toolReadContinuationClose},
 		{
-			Name: "actors_save", Description: "Create or update a reusable browser actor. Updating increments its revision; expected_revision prevents lost updates.",
+			Name: "actors_save", Description: "Create or update a reusable browser actor. Updating increments its revision; expected_revision prevents lost updates. To update, pass id, or the existing name with expected_revision; a name that already exists is otherwise refused. Omitted enabled and description keep their saved values.",
 			InputSchema: schemaObject(map[string]any{
 				"id": map[string]any{"type": "integer"}, "name": map[string]any{"type": "string"},
 				"description": map[string]any{"type": "string"}, "enabled": map[string]any{"type": "boolean"},
@@ -935,7 +935,7 @@ func (a *App) toolActorSave(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		return nil, err
 	}
 	_ = def
-	rec, err := saveActor(ctx, int64ArgLocal(args, "id"), name, stringArg(args, "description"), boolArgDefault(args, "enabled", true), intArg(args, "expected_revision"), canonical)
+	rec, err := saveActor(ctx, actorSave{id: int64ArgLocal(args, "id"), name: name, description: optionalStringArg(args, "description"), enabled: optionalBoolArg(args, "enabled"), expectedRevision: intArg(args, "expected_revision"), definitionJSON: canonical})
 	if err != nil {
 		return nil, err
 	}
@@ -996,15 +996,56 @@ func (a *App) toolActorDelete(ctx *sdk.AppCtx, args map[string]any) (any, error)
 	if len(jobIDs) > 0 {
 		return nil, fmt.Errorf("actor has active Jobs schedules %v; unschedule them before deleting", jobIDs)
 	}
-	res, err := ctx.AppDB().Exec(`DELETE FROM actors_definitions WHERE id=? AND project_id=?`, id, projectID(ctx))
+	// One transaction: a run cannot start between the check and the delete.
+	tx, err := ctx.AppDB().Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	rows, err := tx.Query(`UPDATE actors_runs SET status='cancelled',cancel_requested_at=?,completed_at=?,error='actor deleted before execution' WHERE project_id=? AND actor_id=? AND status='queued' RETURNING id`, now, now, projectID(ctx), id)
+	if err != nil {
+		return nil, err
+	}
+	cancelled := []int64{}
+	for rows.Next() {
+		var runID int64
+		if err := rows.Scan(&runID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		cancelled = append(cancelled, runID)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var running int64
+	err = tx.QueryRow(`SELECT id FROM actors_runs WHERE project_id=? AND actor_id=? AND status='running' LIMIT 1`, projectID(ctx), id).Scan(&running)
+	if err == nil {
+		return nil, fmt.Errorf("actor run %d is still running; cancel it or let it finish before deleting", running)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	res, err := tx.Exec(`DELETE FROM actors_definitions WHERE id=? AND project_id=?`, id, projectID(ctx))
 	if err != nil {
 		return nil, err
 	}
 	n, _ := res.RowsAffected()
-	if n > 0 {
-		ctx.Emit("actor.deleted", map[string]any{"id": id})
+	if n == 0 {
+		return map[string]any{"deleted": false, "id": id}, nil
 	}
-	return map[string]any{"deleted": n > 0, "id": id}, nil
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	for _, runID := range cancelled {
+		ctx.Emit("actor.run.cancelled", map[string]any{"run_id": runID, "actor_id": id})
+	}
+	ctx.Emit("actor.deleted", map[string]any{"id": id})
+	return map[string]any{"deleted": true, "id": id, "cancelled_runs": cancelled}, nil
 }
 
 func actorScheduleJobIDs(ctx *sdk.AppCtx, actorID int64) ([]int64, error) {
@@ -1016,7 +1057,8 @@ func actorScheduleJobIDs(ctx *sdk.AppCtx, actorID int64) ([]int64, error) {
 	jobs, _ := out["jobs"].([]any)
 	for _, raw := range jobs {
 		job := mapFromAny(raw)
-		if stringFromAny(job["status"]) == "cancelled" {
+		switch stringFromAny(job["status"]) {
+		case "done", "failed", "cancelled":
 			continue
 		}
 		target := mapFromAny(job["target"])
@@ -1028,44 +1070,96 @@ func actorScheduleJobIDs(ctx *sdk.AppCtx, actorID int64) ([]int64, error) {
 	return ids, nil
 }
 
-func saveActor(ctx *sdk.AppCtx, id int64, name, description string, enabled bool, expectedRevision int, definitionJSON string) (*actorRecord, error) {
+// actorSave is one create or update. A nil description or enabled keeps the
+// saved value on update and uses the default on create.
+type actorSave struct {
+	id               int64
+	name             string
+	description      *string
+	enabled          *bool
+	expectedRevision int
+	definitionJSON   string
+}
+
+func optionalStringArg(args map[string]any, key string) *string {
+	if value, ok := args[key]; !ok || value == nil {
+		return nil
+	}
+	value := stringArg(args, key)
+	return &value
+}
+
+func optionalBoolArg(args map[string]any, key string) *bool {
+	if value, ok := args[key]; !ok || value == nil {
+		return nil
+	}
+	value := boolArgDefault(args, key, true)
+	return &value
+}
+
+func saveActor(ctx *sdk.AppCtx, save actorSave) (*actorRecord, error) {
 	tx, err := ctx.AppDB().Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	var currentID int64
-	var revision int
-	query := `SELECT id, revision FROM actors_definitions WHERE project_id=? AND name=?`
-	params := []any{projectID(ctx), name}
-	if id > 0 {
-		query = `SELECT id, revision FROM actors_definitions WHERE project_id=? AND id=?`
-		params = []any{projectID(ctx), id}
+	var namedID int64
+	var namedRevision int
+	err = tx.QueryRow(`SELECT id,revision FROM actors_definitions WHERE project_id=? AND name=?`, projectID(ctx), save.name).Scan(&namedID, &namedRevision)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
 	}
-	err = tx.QueryRow(query, params...).Scan(&currentID, &revision)
+	currentID := save.id
 	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		if id > 0 {
+	case save.id > 0 && namedID > 0 && namedID != save.id:
+		return nil, fmt.Errorf("another actor (id %d) is already named %q", namedID, save.name)
+	case save.id <= 0 && namedID > 0 && save.expectedRevision <= 0:
+		// A name alone can be a new actor by mistake; replacing one must be deliberate.
+		return nil, fmt.Errorf("an actor named %q already exists (id %d, revision %d); pass its id or expected_revision to update it, or choose another name", save.name, namedID, namedRevision)
+	case save.id <= 0 && namedID > 0:
+		currentID = namedID
+	}
+	if currentID <= 0 {
+		if save.expectedRevision > 0 {
 			return nil, errors.New("actor not found")
 		}
-		res, insertErr := tx.Exec(`INSERT INTO actors_definitions(project_id,name,description,enabled,definition_json) VALUES(?,?,?,?,?)`, projectID(ctx), name, nullIfEmpty(description), enabled, definitionJSON)
-		if insertErr != nil {
-			return nil, insertErr
+		description, enabled := "", true
+		if save.description != nil {
+			description = *save.description
 		}
-		currentID, _ = res.LastInsertId()
-	case err != nil:
-		return nil, err
-	default:
-		if expectedRevision > 0 && expectedRevision != revision {
-			return nil, fmt.Errorf("revision conflict: expected %d, current %d", expectedRevision, revision)
+		if save.enabled != nil {
+			enabled = *save.enabled
 		}
-		_, err = tx.Exec(`UPDATE actors_definitions SET name=?,description=?,enabled=?,revision=revision+1,definition_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND project_id=?`, name, nullIfEmpty(description), enabled, definitionJSON, currentID, projectID(ctx))
+		res, err := tx.Exec(`INSERT INTO actors_definitions(project_id,name,description,enabled,definition_json) VALUES(?,?,?,?,?)`, projectID(ctx), save.name, nullIfEmpty(description), enabled, save.definitionJSON)
 		if err != nil {
 			return nil, err
 		}
+		currentID, _ = res.LastInsertId()
+	} else {
+		var revision int
+		var enabled bool
+		var description string
+		err := tx.QueryRow(`SELECT revision,enabled,COALESCE(description,'') FROM actors_definitions WHERE project_id=? AND id=?`, projectID(ctx), currentID).Scan(&revision, &enabled, &description)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errors.New("actor not found")
+		}
+		if err != nil {
+			return nil, err
+		}
+		if save.expectedRevision > 0 && save.expectedRevision != revision {
+			return nil, fmt.Errorf("revision conflict: expected %d, current %d", save.expectedRevision, revision)
+		}
+		if save.description != nil {
+			description = *save.description
+		}
+		if save.enabled != nil {
+			enabled = *save.enabled
+		}
+		if _, err := tx.Exec(`UPDATE actors_definitions SET name=?,description=?,enabled=?,revision=revision+1,definition_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND project_id=?`, save.name, nullIfEmpty(description), enabled, save.definitionJSON, currentID, projectID(ctx)); err != nil {
+			return nil, err
+		}
 	}
-	_, err = tx.Exec(`INSERT INTO actors_versions(project_id,actor_id,revision,definition_json) SELECT project_id,id,revision,definition_json FROM actors_definitions WHERE id=? AND project_id=?`, currentID, projectID(ctx))
-	if err != nil {
+	if _, err := tx.Exec(`INSERT INTO actors_versions(project_id,actor_id,revision,definition_json) SELECT project_id,id,revision,definition_json FROM actors_definitions WHERE id=? AND project_id=?`, currentID, projectID(ctx)); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1227,7 +1321,7 @@ func actorHTTPID(r *http.Request) int64 {
 	if raw == "" {
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		for i := len(parts) - 1; i >= 0; i-- {
-			if parts[i] == "cancel" || parts[i] == "retry" || parts[i] == "recover" {
+			if parts[i] == "cancel" || parts[i] == "pause" || parts[i] == "resume" || parts[i] == "retry" || parts[i] == "recover" {
 				continue
 			}
 			if id, err := strconv.ParseInt(parts[i], 10, 64); err == nil {
@@ -1345,7 +1439,19 @@ func (a *App) handleActorUnschedule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out, err)
 }
 
+func (a *App) handleActorSchedulePause(w http.ResponseWriter, r *http.Request) {
+	a.scheduleJobAction(w, r, "jobs_pause")
+}
+
+func (a *App) handleActorScheduleResume(w http.ResponseWriter, r *http.Request) {
+	a.scheduleJobAction(w, r, "jobs_resume")
+}
+
 func (a *App) handleActorScheduleRunNow(w http.ResponseWriter, r *http.Request) {
+	a.scheduleJobAction(w, r, "jobs_run_now")
+}
+
+func (a *App) scheduleJobAction(w http.ResponseWriter, r *http.Request, tool string) {
 	ctx, err := actorHTTPContext(r)
 	if err != nil {
 		httpErr(w, http.StatusServiceUnavailable, err.Error())
@@ -1356,9 +1462,9 @@ func (a *App) handleActorScheduleRunNow(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var out map[string]any
-	err = ctx.PlatformAPI().CallAppResult("jobs", "jobs_run_now", withProjectID(ctx, map[string]any{"id": actorHTTPID(r)}), &out)
+	err = ctx.PlatformAPI().CallAppResult("jobs", tool, withProjectID(ctx, map[string]any{"id": actorHTTPID(r)}), &out)
 	if err != nil {
-		err = fmt.Errorf("jobs.jobs_run_now: %w", err)
+		err = fmt.Errorf("jobs.%s: %w", tool, err)
 	}
 	writeJSON(w, out, err)
 }

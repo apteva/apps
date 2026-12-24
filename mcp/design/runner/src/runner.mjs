@@ -1,10 +1,11 @@
-import {geometryFor,rememberGeometry,inheritCache,meshFor} from "./geometry-cache.mjs";
+import {geometryFor,rememberGeometry,inheritCache,meshFor,volumeAndCenter} from "./geometry-cache.mjs";
 import { ExpressionParser } from "./expressions.mjs";
 import { IDENTITY, applyPose, applyR, compose, interfaceFrame, matePose, poseFromTransform, rotationAbout, transformFromPose, unit } from "./kinematics.mjs";
 import { edgeFeature, shellFeature, extrudeProfile, loftFeature, holeFeature, FONTS, loadedFonts } from "./features.mjs";
 import { flattenPath } from "./svgpath.mjs";
 import { analyzeMoulding } from "./moulding.mjs";
 import { exactPair, boxDistance, loadAsset, inspect, topology, count } from "./inspection.mjs";
+import { PREVIEW_LIMITS, PreviewTooLarge, PreviewWriter, faceCount, meshShape, previewMesh } from "./preview.mjs";
 import initOpenCascade from "replicad-opencascadejs/src/replicad_single.js";
 import {
   Transformation,
@@ -20,15 +21,13 @@ import {
   makeCylinder,
   makeSphere,
   measureArea,
-  measureShapeVolumeProperties,
-  measureVolume,
   setOC, loadFont, importSTL, drawProjection } from "replicad";
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 const SCHEMA = "apteva-design/v1";
 const importedGeometry=new WeakSet();
-const ENGINE_VERSION="replicad-0.23.1-ocjs-0.23.0-ds0.11";
+const ENGINE_VERSION="replicad-0.23.1-ocjs-0.23.0-ds0.12";
 
 function fail(message, details = undefined) {
   const err = new Error(message);
@@ -854,13 +853,8 @@ function shapeBounds(shape) {
   }finally{box.delete();}
 }
 
-function cachedVolume(shape){return geometryFor(shape)?.volume_mm3??measureVolume(shape)}
-function exactCenterOfMass(shape) {
-  if(geometryFor(shape))return geometryFor(shape).center_of_mass;
-  const properties = measureShapeVolumeProperties(shape);
-  try { return properties.centerOfMass; }
-  finally { properties.delete(); }
-}
+function cachedVolume(shape) { return geometryFor(shape)?.volume_mm3 ?? volumeAndCenter(shape).volume; }
+function exactCenterOfMass(shape) { return geometryFor(shape)?.center_of_mass ?? [...volumeAndCenter(shape).center]; }
 
 function geometryReport(shape, mesh, instances = []) {
   const bounds=shapeBounds(shape);
@@ -884,7 +878,7 @@ function geometryReport(shape, mesh, instances = []) {
   const mass = partReports.reduce((sum, item) => sum + item.mass_g, 0);
   const centerOfMass = mass > 0 ? [0, 1, 2].map((axis) => partReports.reduce((sum, item) => sum + item.center_of_mass[axis] * item.mass_g, 0) / mass) : exactCenterOfMass(shape);
   return {
-    valid: Number.isFinite(volume) && volume > 0 && mesh.triangles.length >= 3,
+    valid: Number.isFinite(volume) && volume > 0 && mesh.triangles >= 1,
     representation: "brep",
     units: "mm",
     bounds,
@@ -893,8 +887,8 @@ function geometryReport(shape, mesh, instances = []) {
     body_count: instances.length || 1,
     face_count: geometryFor(shape)?.face_count??count(shape,"TopAbs_FACE"),
     edge_count: geometryFor(shape)?.edge_count??count(shape,"TopAbs_EDGE"),
-    vertex_count: mesh.vertices.length / 3,
-    triangle_count: mesh.triangles.length / 3,
+    vertex_count: mesh.vertices,
+    triangle_count: mesh.triangles,
     mass_g: mass,
     center_of_mass: centerOfMass,
     parts: partReports,
@@ -908,6 +902,45 @@ function printOrientation(shape,part,params){
   let out=shape.clone();for(let axis=0;axis<3;axis++){const direction=[0,0,0];direction[axis]=1;out=out.rotate(resolve(angles[axis],params),[0,0,0],direction);}
   const min=out.boundingBox.bounds[0];return out.translate(min.map(v=>-v));
 }
+// Tessellate leaf components independently and stream them to the writer. Large
+// manufacturer compounds can exceed OCCT's compound tessellator limits even
+// when every leaf succeeds. Returns the names of simplified parts.
+function writePreviewParts(writer, definition, assembly, detail) {
+  const faces = assembly.visuals.map((item) => faceCount(item.shape));
+  let facesLeft = faces.reduce((sum, count) => sum + count, 0);
+  const smallPart = Math.min(2_000, PREVIEW_LIMITS.fileTriangles / Math.max(1, faces.length));
+  const hidden = assembly.instances.filter((instance) => instance.visible === false);
+  const owns = (instance, item) => item.id === instance.id || item.id.startsWith(`${instance.id}/`);
+  const outputPart = definition.assembly ? undefined : definition.parts?.find((part) => part.output === definition.output)?.id || "output";
+  const simplified = [];
+  assembly.visuals.forEach((item, index) => {
+    // What earlier parts left unused is shared between the remaining ones.
+    const share = Math.ceil(Math.max(0, PREVIEW_LIMITS.fileTriangles - writer.triangles) * faces[index] / Math.max(1, facesLeft));
+    const limit = Math.min(PREVIEW_LIMITS.partTriangles, Math.max(smallPart, share));
+    facesLeft -= faces[index];
+    let mesh = meshFor(item.shape, vector, resolve, rotatePoint);
+    if (mesh && writer.triangles + mesh.triangles.length / 3 > PREVIEW_LIMITS.fileTriangles) mesh = null;
+    if (!mesh) {
+      try { mesh = previewMesh(item.shape, detail, limit, importedGeometry.has(item.shape)); }
+      catch (error) {
+        if (error instanceof PreviewTooLarge) fail(`${item.name} is too detailed to preview (${error.message}). Simplify this part in the source CAD, or split the file`);
+        fail(`Preview failed for ${item.name}: ${String(error)}`);
+      }
+      if (mesh.simplified) simplified.push(item.name);
+      delete mesh.simplified;
+    }
+    if (writer.triangles + mesh.triangles.length / 3 > PREVIEW_LIMITS.hardTriangles) fail(`This model is too detailed to preview: more than ${PREVIEW_LIMITS.hardTriangles} triangles at the lowest detail. Simplify it in the source CAD, or split it into smaller files`);
+    writer.addPart({
+      id: item.id, part_id: item.part_id, name: item.name, color: item.color,
+      material_id: assembly.parts?.get?.(item.part_id)?.material_id || undefined,
+      visible: !hidden.some((instance) => owns(instance, item)),
+      instance_id: assembly.instances.find((instance) => owns(instance, item))?.id || outputPart,
+      ...mesh,
+    });
+  });
+  return simplified;
+}
+
 async function run(request) {
   if(request.expected_engine_version&&request.expected_engine_version!==ENGINE_VERSION)fail(`Package needs engine ${request.expected_engine_version}; this is ${ENGINE_VERSION}`);
   const built = buildDefinitionGeometry(request.definition, request.parameters || {});
@@ -915,18 +948,15 @@ async function run(request) {
   const shape = assembly.shape;
   const tolerance = finite(request.tolerance ?? 0.1, "tolerance");
   const angularTolerance = finite(request.angular_tolerance ?? 0.1, "angular_tolerance");
-  // Mesh leaf components independently. Large manufacturer compounds can exceed
-  // OCCT's compound tessellator limits even when every leaf meshes successfully.
-  const partMeshes=assembly.visuals.map(item=>{
-    let visualMesh=meshFor(item.shape,vector,resolve,rotatePoint);
-    if(!visualMesh){try{visualMesh=item.shape.mesh({tolerance,angularTolerance});}catch(e){fail(`Preview failed for ${item.name}: ${String(e)}`);}
-      const faces=item.shape.faces,faceIndices=new Map(faces.map((f,index)=>[f.hashCode,index]));
-      visualMesh.faceGroups=visualMesh.faceGroups.map(g=>({...g,faceId:faceIndices.get(g.faceId)}));for(const f of faces)f.delete();
-    }
-    return {id:item.id,part_id:item.part_id,name:item.name,color:item.color,material_id:assembly.parts?.get?.(item.part_id)?.material_id||undefined,visible:!assembly.instances.some(i=>i.visible===false&&(item.id===i.id||item.id.startsWith(i.id+'/'))),instance_id:assembly.instances.find(i=>item.id===i.id||item.id.startsWith(i.id+'/'))?.id||(!request.definition.assembly?(request.definition.parts?.find(p=>p.output===request.definition.output)?.id||'output'):undefined),...visualMesh};
-  });
-  const mesh={vertices:[],triangles:[],normals:[]};
-  for(const part of partMeshes){const offset=mesh.vertices.length/3;for(const v of part.vertices)mesh.vertices.push(v);for(const n of part.normals||[])mesh.normals.push(n);for(const i of part.triangles)mesh.triangles.push(i+offset);}
+  const outputDir = request.output_dir;
+  if (!outputDir || typeof outputDir !== "string") fail("output_dir is required");
+  await mkdir(outputDir, { recursive: true });
+  // The preview goes to disk part by part, so only one part's triangles are in
+  // memory at a time.
+  const previewPath = join(outputDir, "model.mesh.json");
+  const writer = new PreviewWriter(previewPath);
+  const simplified = writePreviewParts(writer, request.definition, assembly, { tolerance, angularTolerance });
+  const mesh = { vertices: writer.vertices, triangles: writer.triangles };
 
   let report;try{report=geometryReport(shape, mesh, assembly.instances);}catch(e){fail(`Geometry measurements failed: ${String(e)}`);}
   const inspection=inspect(request.definition,built,applyAssemblyTransform,exactAssemblyTransform);
@@ -936,24 +966,23 @@ async function run(request) {
 
   if (!report.valid) fail("output geometry is empty or invalid", report);
 
-  const outputDir = request.output_dir;
-  if (!outputDir || typeof outputDir !== "string") fail("output_dir is required");
-  await mkdir(outputDir, { recursive: true });
+  if (simplified.length) report.preview_simplified = simplified;
+
   const artifacts = [];
   const formats = new Set(request.formats || ["mesh-json"]);
 
   if (formats.has("mesh-json")) {
-    const path = join(outputDir, "model.mesh.json");
-    await Bun.write(path, JSON.stringify({ ...mesh, parts: partMeshes, keepouts: inspection.keepouts.map(k=>({id:k.id,name:k.name,kind:k.kind,color:k.color,owner_instance:k.owner_instance,...k.shape.mesh({tolerance,angularTolerance})})) }));
-    artifacts.push({ format: "mesh-json", path, content_type: "application/json" });
+    writer.startKeepouts();
+    for (const k of inspection.keepouts) writer.add({ id: k.id, name: k.name, kind: k.kind, color: k.color, owner_instance: k.owner_instance, ...meshShape(k.shape, { tolerance, angularTolerance }) });
+    writer.close();
+    artifacts.push({ format: "mesh-json", path: previewPath, content_type: "application/json" });
     for (const part of request.definition.parts || []) {
       if (part._exclude_print || ["purchased", "reference"].includes(part.manufacturing?.classification)) continue;
       const partPath = join(outputDir, `${part.id}.mesh.json`);
       const rawPartShape = partShapes.get(part.id);
       const partShape = rawPartShape && printOrientation(rawPartShape,part,params);
 	  if (!partShape) fail(`part ${part.id} has no export geometry`);
-      const partMesh = partShape.mesh({ tolerance, angularTolerance });
-      await Bun.write(partPath, JSON.stringify({ ...partMesh }));
+      await Bun.write(partPath, JSON.stringify(meshShape(partShape, { tolerance, angularTolerance })));
       artifacts.push({ format: "mesh-json", path: partPath, content_type: "application/json", part_id: part.id, part_name: part.name });
     }
   }
