@@ -46,8 +46,10 @@ including a share of the cost of moving cash and coins back.
   money cannot freely leave.
 - Venue failure. Every balance here assumes the venue pays out.
 - Coinbase shows its best level only, so its size is understated.
-- Past-funding tests have no historical order books: they assume 1 bp half
-  spread and unlimited size.
+- Past-funding tests move in hourly steps and have no historical order books.
+  They assume 1 bp half
+  spread and unlimited size, and a failed leg stays open for hours, so set
+  `leg_failure_pct` to 0 to judge funding alone.
 - Default fees are entry-level estimates. Set `fee_bps` to your own schedule.
 
 ## Accounting check

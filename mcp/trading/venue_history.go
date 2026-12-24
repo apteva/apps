@@ -22,7 +22,8 @@ func (v *venueFeeds) hourly(ctx context.Context, m VenueMarket, start, end time.
 	sym := m.Base + m.Quote
 	put := func(open flexNumber, px flexNumber) {
 		at := milli(open).Add(time.Hour)
-		if px > 0 && !at.Before(start) && !at.After(end) {
+		// Only prices on the hourly grid count towards coverage.
+		if px > 0 && at.Equal(at.Truncate(time.Hour)) && !at.Before(start) && !at.After(end) {
 			out[at.Unix()] = float64(px)
 		}
 	}
@@ -79,7 +80,10 @@ func (v *venueFeeds) hourly(ctx context.Context, m VenueMarket, start, end time.
 			}
 		case "hyperliquid":
 			var rows []struct {
-				Open  flexNumber `json:"t"`
+				Open flexNumber `json:"t"`
+				// Named so the decoder, which ignores case, cannot store the
+				// closing time "T" in Open.
+				End   flexNumber `json:"T"`
 				Close flexNumber `json:"c"`
 			}
 			if err := v.post(ctx, "hyperliquid", "/info", map[string]any{"type": "candleSnapshot", "req": map[string]any{"coin": m.Base, "interval": "1h", "startTime": from.UnixMilli(), "endTime": to.UnixMilli() - 1}}, &rows); err != nil {

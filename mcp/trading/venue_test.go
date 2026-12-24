@@ -203,3 +203,59 @@ func TestVenueBooksRejectBadData(t *testing.T) {
 		}
 	}
 }
+
+// Hyperliquid candles have both "t" (open) and "T" (close). Mixing them up
+// once dropped every price from the history without an error.
+func TestVenueHistoryHasEveryMarketInEveryFrame(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(48 * time.Hour)
+	ms := func(h int) int64 { return start.Add(time.Duration(h) * time.Hour).UnixMilli() }
+	list := func(from, to, step int, row func(h int) string) string {
+		out := []string{}
+		for h := from; h <= to; h += step {
+			out = append(out, row(h))
+		}
+		return "[" + strings.Join(out, ",") + "]"
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/klines"):
+			fmt.Fprint(w, list(-1, 47, 1, func(h int) string { return fmt.Sprintf(`[%d,"1","1","1","1","9"]`, ms(h)) }))
+		case strings.HasSuffix(r.URL.Path, "/candles"):
+			fmt.Fprint(w, list(-1, 47, 1, func(h int) string { return fmt.Sprintf(`[%d,1,1,1,1,9]`, ms(h)/1000) }))
+		case strings.HasSuffix(r.URL.Path, "/fundingRate"):
+			fmt.Fprint(w, list(-8, 48, 8, func(h int) string {
+				return fmt.Sprintf(`{"fundingTime":%d,"fundingRate":"0.0001","markPrice":"1"}`, ms(h))
+			}))
+		default:
+			var q struct{ Type string }
+			json.NewDecoder(r.Body).Decode(&q)
+			if q.Type == "fundingHistory" {
+				fmt.Fprint(w, list(-1, 48, 1, func(h int) string { return fmt.Sprintf(`{"time":%d,"fundingRate":"0.0002"}`, ms(h)+7) }))
+				return
+			}
+			fmt.Fprint(w, list(-1, 47, 1, func(h int) string { return fmt.Sprintf(`{"t":%d,"T":%d,"c":"2","o":"2"}`, ms(h), ms(h+1)-1) }))
+		}
+	}))
+	defer srv.Close()
+	feeds := newVenueFeeds()
+	for k := range feeds.base {
+		feeds.base[k] = srv.URL
+	}
+	frames, err := feeds.history(context.Background(), []string{"binance:perp:BTC-USDT", "hyperliquid:perp:BTC-USDC"}, start, end)
+	if err != nil || len(frames) != 49 {
+		t.Fatal(len(frames), err)
+	}
+	paid := map[string]int{}
+	for _, f := range frames {
+		if len(f.Snaps) != 2 || len(f.Rates) != 2 {
+			t.Fatalf("%s has %d markets and %d rates", f.At, len(f.Snaps), len(f.Rates))
+		}
+		for _, p := range f.Funding {
+			paid[p.Market]++
+		}
+	}
+	if paid["binance:perp:BTC-USDT"] != 6 || paid["hyperliquid:perp:BTC-USDC"] != 48 {
+		t.Fatal(paid)
+	}
+}

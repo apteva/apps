@@ -2,7 +2,7 @@ import {afterEach,expect,test} from "bun:test";
 import {Window} from "happy-dom";
 import {act} from "react";
 import {createRoot,type Root} from "react-dom/client";
-import {VenueBooks,buildSpec} from "./VenueBooks";
+import {VenueBooks,buildSpec,priceResult,reading} from "./VenueBooks";
 const window=new Window({url:"http://localhost"});
 Object.assign(globalThis,{window,document:window.document,HTMLElement:window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true});
 let root:Root;
@@ -35,4 +35,12 @@ test("a price pair starts with cash, coins and return lanes on both venues",()=>
  expect(s.lanes.length).toBe(4);
  expect(()=>buildSpec({a:K,b:J,capital:4000,notional:500,entry:5,fail:0},null)).toThrow("No current price");
  expect((buildSpec({a:A,b:B,capital:4000,notional:500,entry:5,fail:0},null) as any).accounts.length).toBe(2);
+});
+
+test("says when a result is chance or when nothing traded",()=>{
+ expect(priceResult(state)).toBeCloseTo(0);
+ expect(reading(state)).toBe("");
+ const lucky={...state,profit:155};
+ expect(reading(lucky)).toContain("chance");
+ expect(reading({...state,status:"completed",profit:0,stats:{...state.stats,fills:0}})).toContain("No trade was made");
 });

@@ -635,6 +635,8 @@ const (
 	baseUSDC        = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 	uniswapPoolFee  = 500
 	uniswapGasUnits = 180000
+
+	uniswapBlocksBehind = 2
 )
 
 var uniswapSizes = []float64{0.1, 0.5, 2, 10}
@@ -693,6 +695,13 @@ func (v *venueFeeds) uniswap(ctx context.Context) (VenueSnap, error) {
 	if err != nil {
 		return VenueSnap{}, err
 	}
+	latest, ok := new(big.Int).SetString(strings.TrimPrefix(head[1], "0x"), 16)
+	if !ok || latest.Cmp(big.NewInt(uniswapBlocksBehind)) <= 0 {
+		return VenueSnap{}, errors.New("uniswap: invalid block number")
+	}
+	// The public endpoint spreads calls over nodes that may not all have the
+	// newest block yet, so every quote uses one slightly older block.
+	block := fmt.Sprintf("0x%x", new(big.Int).Sub(latest, big.NewInt(uniswapBlocksBehind)))
 	calls := []rpcCall{}
 	for i, size := range uniswapSizes {
 		amount := toUnits(size, 18)
@@ -700,14 +709,14 @@ func (v *venueFeeds) uniswap(ctx context.Context) (VenueSnap, error) {
 		sell := "0xc6a5026a" + abiAddress(baseWETH) + abiAddress(baseUSDC) + abiWord(amount) + abiWord(big.NewInt(uniswapPoolFee)) + abiWord(new(big.Int))
 		// quoteExactOutputSingle((tokenIn,tokenOut,amount,fee,limit)): buy ETH
 		buy := "0xbd21704a" + abiAddress(baseUSDC) + abiAddress(baseWETH) + abiWord(amount) + abiWord(big.NewInt(uniswapPoolFee)) + abiWord(new(big.Int))
-		calls = append(calls, rpcCall{"2.0", 2 * i, "eth_call", []any{map[string]string{"to": uniswapQuoterV2, "data": sell}, head[1]}},
-			rpcCall{"2.0", 2*i + 1, "eth_call", []any{map[string]string{"to": uniswapQuoterV2, "data": buy}, head[1]}})
+		calls = append(calls, rpcCall{"2.0", 2 * i, "eth_call", []any{map[string]string{"to": uniswapQuoterV2, "data": sell}, block}},
+			rpcCall{"2.0", 2*i + 1, "eth_call", []any{map[string]string{"to": uniswapQuoterV2, "data": buy}, block}})
 	}
 	replies, err := v.rpc(ctx, calls)
 	if err != nil {
 		return VenueSnap{}, err
 	}
-	s := VenueSnap{At: time.Now().UTC()}
+	s := VenueSnap{At: time.Now().UTC().Add(-uniswapBlocksBehind * 2 * time.Second)} // Base makes a block every 2s
 	lastSell, lastBuy, lastSize := 0.0, 0.0, 0.0
 	for i, size := range uniswapSizes {
 		got, e1 := abiFirstWord(replies[2*i])

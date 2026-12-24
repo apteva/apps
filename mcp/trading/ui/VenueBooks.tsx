@@ -25,6 +25,13 @@ const usd = (n: number | undefined) => `${(n ?? 0) < 0 ? "-" : ""}$${num(Math.ab
 const tone = (n: number) => (n > 0 ? "text-green" : n < 0 ? "text-red" : "text-text");
 const when = (s?: string) => (!s || s.startsWith("0001") ? "not yet" : new Date(s).toLocaleString());
 const day = (offset: number) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
+// What is left of the profit once funding and every cost are taken out.
+export const priceResult = (s: any) => s.profit - s.stats.funding + s.stats.fees + s.stats.slippage + s.stats.gas + s.stats.transfer_fees + (s.stats.penalties || 0);
+export function reading(s: any) {
+  if (s.status === "completed" && !s.stats.fills) return "No trade was made: the difference never covered the costs you set.";
+  if (s.spec?.policy === "funding" && s.stats.repairs && Math.abs(priceResult(s)) > Math.abs(s.stats.funding)) return "Most of this result came from price moves while one leg was missing. That is chance, not funding income, and could as easily have been a loss.";
+  return "";
+}
 const words: Record<string, string> = { started: "Started", ordered: "Order placed", fill: "Filled", opened: "Position opened", closed: "Position closed", captured: "Gap captured", not_filled: "Not filled", leg_failed: "Leg failed", legs_mismatched: "One leg missing", repaired: "Exposure closed", funding: "Funding", transfer_sent: "Transfer sent", transfer_arrived: "Transfer arrived", liquidated: "Liquidated", halted: "Halted" };
 const input = "w-full text-sm px-2 py-1.5 bg-bg-input border border-border rounded text-text";
 const button = "text-xs px-3 py-1.5 rounded border border-border text-text hover:bg-bg-hover disabled:opacity-50";
@@ -219,8 +226,10 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
           <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
             <Figure name="Profit" value={usd(s.profit)} className={tone(s.profit)} /><Figure name="Starting value" value={usd(s.capital)} /><Figure name="Largest fall" value={`${num(s.max_drawdown_pct)}%`} /><Figure name="Trades" value={num(s.stats.trades, 0)} />
             <Figure name="Net funding" value={usd(s.stats.funding)} className={tone(s.stats.funding)} /><Figure name="Trading fees" value={usd(-s.stats.fees)} /><Figure name="Spread and depth" value={usd(-s.stats.slippage)} /><Figure name="Network and transfers" value={usd(-s.stats.gas - s.stats.transfer_fees)} />
+            <Figure name="Price differences and moves" value={usd(priceResult(s))} className={tone(priceResult(s))} />
             <Figure name="Failed orders" value={num(s.stats.failed_legs, 0)} /><Figure name="Exposures repaired" value={num(s.stats.repairs, 0)} /><Figure name="Transfers" value={num(s.stats.transfers, 0)} /><Figure name="Liquidations" value={num(s.stats.liquidations, 0)} className={s.stats.liquidations ? "text-red" : "text-text"} />
           </div>
+          {reading(s) && <p className="text-sm text-text m-0">{reading(s)}</p>}
           <Equity points={detail!.points} capital={s.capital} />
           <div className="grid md:grid-cols-2 gap-4 text-xs">
             <div><h4 className="text-xs font-semibold m-0 mb-1">Balances</h4>{Object.keys(s.balances).sort().map((v) => <div key={v} className="flex justify-between gap-3 border-t border-border py-1"><span>{VENUES[v] || v}</span><span className="tabular-nums text-right">{Object.keys(s.balances[v]).sort().map((c) => `${num(s.balances[v][c], ["BTC", "ETH"].includes(c) ? 4 : 2)} ${c}`).join(", ")}</span></div>)}
