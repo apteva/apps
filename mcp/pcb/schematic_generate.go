@@ -202,7 +202,8 @@ func generateSchematic(def *Definition) *SchematicSpec {
 		}
 	}
 
-	// Bands, left to right: connectors | their passives | ICs | their passives | free passives.
+	// Bands, left to right: connectors | their passives | ICs | their passives | free
+	// passives. A band taller than the sheet continues in the next column.
 	byDesignator := func(list []*genItem) {
 		sort.SliceStable(list, func(i, j int) bool {
 			return designatorLess(def.Components[list[i].Index].Designator, def.Components[list[j].Index].Designator)
@@ -224,7 +225,7 @@ func generateSchematic(def *Definition) *SchematicSpec {
 			return designatorLess(def.Components[a.Attached[i]].Designator, def.Components[a.Attached[j]].Designator)
 		})
 	}
-	margin := 20 * g
+	margin := 10 * g
 	gap := 6 * g
 	snap := func(v int64) int64 { return (v + g - 1) / g * g }
 	bandWidth := func(list []*genItem) (int64, int64) {
@@ -251,7 +252,7 @@ func generateSchematic(def *Definition) *SchematicSpec {
 	positions := map[int]Point{}
 	cursor := margin
 	maxBottom := margin
-	placeColumn := func(anchorsList []*genItem) {
+	placeColumn := func(anchorsList []*genItem, rowGap int64) {
 		aLeft, aRight := bandWidth(anchorsList)
 		pLeft, pRight := bandWidth(attachedOf(anchorsList))
 		anchorX := snap(cursor - aLeft)
@@ -272,7 +273,7 @@ func generateSchematic(def *Definition) *SchematicSpec {
 				py = pp + p.Bottom + g
 				bottom = max64(bottom, pp+p.Bottom)
 			}
-			y = bottom + gap
+			y = bottom + rowGap
 			maxBottom = max64(maxBottom, bottom)
 		}
 		if len(anchorsList) == 0 {
@@ -284,28 +285,48 @@ func generateSchematic(def *Definition) *SchematicSpec {
 		}
 		cursor = right + 2*gap
 	}
-	placeColumn(connectors)
-	placeColumn(ics)
-	if len(free) > 0 {
-		fLeft, fRight := bandWidth(free)
-		x := snap(cursor - fLeft)
-		y := margin
-		for _, p := range free {
-			py := snap(y - p.Top)
-			positions[p.Index] = Point{XNM: x, YNM: py}
-			y = py + p.Bottom + g
-			maxBottom = max64(maxBottom, py+p.Bottom)
+	// blockHeight is the vertical room an item needs with its passives beside it.
+	blockHeight := func(a *genItem) int64 {
+		height, passive := a.Bottom-a.Top, int64(0)
+		for _, idx := range a.Attached {
+			passive += items[idx].Bottom - items[idx].Top + 2*g
 		}
-		cursor = x + fRight + gap
+		return max64(height, passive) + 2*g
 	}
-	width, height := cursor+margin, maxBottom+margin
-	sheet := SchematicSheet{ID: "main", Title: firstNonEmpty(def.Name, "Schematic"), Size: "custom", WidthNM: snap(width), HeightNM: snap(height)}
+	// layout wraps each band into columns no taller than limit (0 = no limit).
+	layout := func(limit int64) (int64, int64) {
+		cursor, maxBottom = margin, margin
+		for _, band := range []struct {
+			items []*genItem
+			gap   int64
+		}{{connectors, gap}, {ics, gap}, {free, g}} {
+			for start := 0; start < len(band.items); {
+				end, used := start, int64(0)
+				for end < len(band.items) {
+					next := blockHeight(band.items[end])
+					if limit > 0 && end > start && used+next > limit {
+						break
+					}
+					used += next + band.gap
+					end++
+				}
+				placeColumn(band.items[start:end], band.gap)
+				start = end
+			}
+		}
+		return cursor + margin, maxBottom + margin
+	}
+	sheet := SchematicSheet{ID: "main", Title: firstNonEmpty(def.Name, "Schematic"), Size: "custom"}
 	for _, size := range []string{"A4", "A3", "A2", "A1", "A0"} {
 		w, h, _ := paperSizeNM(size)
-		if width <= w && height <= h {
+		if width, height := layout(h - 2*margin); width <= w && height <= h {
 			sheet.Size, sheet.WidthNM, sheet.HeightNM = size, w, h
 			break
 		}
+	}
+	if sheet.Size == "custom" {
+		width, height := layout(0)
+		sheet.WidthNM, sheet.HeightNM = snap(width), snap(height)
 	}
 	spec.Sheets = append(spec.Sheets, sheet)
 

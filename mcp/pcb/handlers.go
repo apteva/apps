@@ -372,6 +372,8 @@ func (a *App) handleDesign(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 201, map[string]any{"artifact": artifact})
 	case "copy", "template-apply", "lcsc-match":
 		a.handleDesignV011(w, r, app, id, action)
+	case "rename":
+		a.handleDesignRename(w, r, app, id)
 	case "library-place":
 		a.handleDesignLibraryPlace(w, r, app, id)
 	case "release-overview", "bringup", "orders", "assembly", "firmware-header", "fab-profiles", "bom-source", "panelize":

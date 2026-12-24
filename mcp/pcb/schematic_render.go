@@ -262,10 +262,16 @@ func renderSchematicLabel(b *strings.Builder, l SchematicLabel, mm func(int64) s
 		}
 		tx, ty := ex+dx*1_900_000, ey+dy*1_900_000+400_000
 		anchor := "middle"
+		// Sideways names sit level with their own pin, past the symbol, so they
+		// never cover the label of the next pin 2.54 mm away.
+		reach := int64(600_000)
+		if ground {
+			reach = 1_500_000
+		}
 		if dx > 0 {
-			anchor, tx, ty = "start", ex+500_000, ey+1_600_000
+			anchor, tx, ty = "start", ex+reach, ey+400_000
 		} else if dx < 0 {
-			anchor, tx, ty = "end", ex-500_000, ey+1_600_000
+			anchor, tx, ty = "end", ex-reach, ey+400_000
 		} else if dy < 0 {
 			ty = ey - 900_000
 		} else {
