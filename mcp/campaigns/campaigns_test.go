@@ -302,7 +302,15 @@ func TestUnsubscribeEndpointSuppressesAddress(t *testing.T) {
 		t.Fatalf("token: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/unsubscribe?t="+token, nil)
+	// Link scanners fetch the URL; that alone must not unsubscribe anyone.
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		(&App{}).handleHTTPUnsubscribe(httptest.NewRecorder(), httptest.NewRequest(method, "/unsubscribe?t="+token, nil))
+	}
+	if r, _ := dbRecipientByID(ctx.AppDB(), "test-proj", recips[0].ID); r.Status != RecipSent || len(platform.callsTo("messaging", "suppression_add")) != 0 {
+		t.Fatalf("opening the link unsubscribed the recipient: %q", r.Status)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/unsubscribe?t="+token, strings.NewReader("List-Unsubscribe=One-Click"))
 	w := httptest.NewRecorder()
 	(&App{}).handleHTTPUnsubscribe(w, req)
 	if w.Code != http.StatusOK {

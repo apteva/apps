@@ -70,21 +70,27 @@ func TestAnonymousUnsubscribeThroughSidecarAuth(t *testing.T) {
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
 	for _, tc := range []struct {
+		method string
 		path   string
 		status int
 		body   string
 	}{
-		{"/unsubscribe", http.StatusBadRequest, "missing token"},
-		{"/unsubscribe?t=invalid", http.StatusNotFound, "invalid token"},
-		{"/unsubscribe?t=" + token, http.StatusOK, "You're unsubscribed."},
-		{"/unsubscribe?t=" + token, http.StatusOK, "You're unsubscribed."},
-		{"/campaigns", http.StatusUnauthorized, "unauthorized"},
-		{"/campaigns/1", http.StatusUnauthorized, "unauthorized"},
-		{"/audience", http.StatusUnauthorized, "unauthorized"},
-		{"/unsubscribe/extra?t=" + token, http.StatusUnauthorized, "unauthorized"},
-		{"/mcp", http.StatusUnauthorized, "unauthorized"},
+		{"GET", "/unsubscribe", http.StatusBadRequest, "missing token"},
+		{"GET", "/unsubscribe?t=invalid", http.StatusNotFound, "invalid token"},
+		{"GET", "/unsubscribe?t=" + token, http.StatusOK, "Unsubscribe?"},
+		{"POST", "/unsubscribe?t=" + token, http.StatusOK, "You're unsubscribed."},
+		{"GET", "/unsubscribe?t=" + token, http.StatusOK, "You're unsubscribed."},
+		{"GET", "/campaigns", http.StatusUnauthorized, "unauthorized"},
+		{"GET", "/campaigns/1", http.StatusUnauthorized, "unauthorized"},
+		{"GET", "/audience", http.StatusUnauthorized, "unauthorized"},
+		{"GET", "/unsubscribe/extra?t=" + token, http.StatusUnauthorized, "unauthorized"},
+		{"GET", "/mcp", http.StatusUnauthorized, "unauthorized"},
 	} {
-		res, err := client.Get(sidecar.URL() + tc.path)
+		req, err := http.NewRequest(tc.method, sidecar.URL()+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -94,7 +100,7 @@ func TestAnonymousUnsubscribeThroughSidecarAuth(t *testing.T) {
 			t.Fatal(err)
 		}
 		if res.StatusCode != tc.status || !strings.Contains(string(body), tc.body) {
-			t.Errorf("%s: status=%d body=%q, want status=%d containing %q", tc.path, res.StatusCode, body, tc.status, tc.body)
+			t.Errorf("%s %s: status=%d body=%q, want status=%d containing %q", tc.method, tc.path, res.StatusCode, body, tc.status, tc.body)
 		}
 	}
 	var status, usedAt string

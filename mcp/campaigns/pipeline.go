@@ -99,7 +99,15 @@ func (a *App) toolCampaignsList(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"campaigns": out, "count": len(out)}, nil
+	return map[string]any{"campaigns": campaignSummaries(out), "count": len(out)}, nil
+}
+
+// campaignSummaries drops message bodies, which made lists hundreds of KB.
+func campaignSummaries(in []*Campaign) []*Campaign {
+	for _, c := range in {
+		c.BodyText, c.BodyHTML = "", ""
+	}
+	return in
 }
 
 func (a *App) toolCampaignsGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -120,7 +128,7 @@ func (a *App) toolCampaignsGet(ctx *sdk.AppCtx, args map[string]any) (any, error
 	}
 	stats, _ := dbRecipientStats(ctx.AppDB(), pid, id)
 	c.Stats = stats
-	c.Audience = campaignAudienceInfo(ctx, pid, c, 10)
+	c.Audience = pendingAudienceInfo(ctx, pid, c)
 	return map[string]any{"campaign": c, "found": true}, nil
 }
 
@@ -145,7 +153,7 @@ func (a *App) toolCampaignsUpdate(ctx *sdk.AppCtx, args map[string]any) (any, er
 		return nil, errors.New("campaign not found")
 	}
 	if !validStatusForUpdate(current.Status) {
-		return nil, fmt.Errorf("campaign is %s — only draft / paused campaigns can be edited", current.Status)
+		return nil, fmt.Errorf("campaign is %s — only draft, paused or failed campaigns can be edited", current.Status)
 	}
 	out, err := dbCampaignUpdate(ctx.AppDB(), pid, id, patch)
 	if err != nil {
@@ -202,11 +210,27 @@ func (a *App) toolCampaignsDelete(ctx *sdk.AppCtx, args map[string]any) (any, er
 	if id == 0 {
 		return nil, errors.New("id required")
 	}
+	c, err := dbCampaignGet(ctx.AppDB(), pid, id)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil {
+		return nil, errors.New("campaign not found")
+	}
+	// Archiving hides the campaign, so anything still due to send must stop.
+	stopped := false
+	switch c.Status {
+	case StatusScheduled, StatusMaterialising, StatusSending, StatusPaused:
+		if _, _, err := stopCampaign(ctx, pid, c, "archived before it finished"); err != nil {
+			return nil, err
+		}
+		stopped = true
+	}
 	if err := dbCampaignArchive(ctx.AppDB(), pid, id); err != nil {
 		return nil, err
 	}
-	ctx.Emit("campaign.archived", campaignEventPayload(nil, id, "", map[string]any{"archived": true}))
-	return map[string]any{"archived": true, "id": id}, nil
+	ctx.Emit("campaign.archived", campaignEventPayload(nil, id, "", map[string]any{"archived": true, "cancelled": stopped}))
+	return map[string]any{"archived": true, "id": id, "cancelled": stopped}, nil
 }
 
 func (a *App) toolCampaignsSendTest(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -226,17 +250,25 @@ func (a *App) toolCampaignsSendTest(ctx *sdk.AppCtx, args map[string]any) (any, 
 	if c == nil {
 		return nil, errors.New("campaign not found")
 	}
+	content, templateID, err := resolveCampaignContent(ctx, pid, c)
+	if err != nil {
+		return nil, err
+	}
 	// Hand the test through CRM's contacts_send_test tool — keeps the
 	// activity-logging + suppression checks consistent with normal sends.
-	result, err := callCRMResult(ctx, "contacts_send_test", map[string]any{
+	input := map[string]any{
 		"_project_id": pid,
 		"id":          contactID,
 		"channel":     c.Channel,
-		"subject":     c.Subject,
-		"body":        c.BodyText,
-		"body_html":   c.BodyHTML,
+		"subject":     content.Subject,
+		"body":        content.BodyText,
+		"body_html":   content.BodyHTML,
 		"from":        c.SenderAddress, // empty falls through to install default
-	})
+	}
+	if templateID != 0 {
+		input["template_id"] = templateID
+	}
+	result, err := callCRMResult(ctx, "contacts_send_test", input)
 	if err != nil {
 		return nil, fmt.Errorf("crm.contacts_send_test: %w", err)
 	}
@@ -268,8 +300,8 @@ func (a *App) toolCampaignsSchedule(ctx *sdk.AppCtx, args map[string]any) (any, 
 	if c.Status != StatusDraft {
 		return nil, fmt.Errorf("campaign is %s; only draft can be scheduled", c.Status)
 	}
-	if c.SegmentID == nil && c.ListID == nil {
-		return nil, errors.New("campaign needs a segment_id or list_id before scheduling")
+	if err := checkLaunchable(ctx, pid, c); err != nil {
+		return nil, err
 	}
 	// Schedule the materialise job in jobs.
 	jobID, err := scheduleMaterialiseJob(ctx, pid, c, scheduledAt)
@@ -311,7 +343,7 @@ func (a *App) toolCampaignsMaterialise(ctx *sdk.AppCtx, args map[string]any) (an
 	if c == nil {
 		return nil, errors.New("campaign not found")
 	}
-	if c.Status != StatusScheduled && c.Status != StatusDraft {
+	if c.ArchivedAt != "" || (c.Status != StatusScheduled && c.Status != StatusDraft) {
 		return map[string]any{"ok": true, "status": c.Status, "noop": true}, nil
 	}
 	if err := materialiseCampaign(ctx, pid, c); err != nil {
@@ -369,11 +401,11 @@ func (a *App) toolCampaignsStartNow(ctx *sdk.AppCtx, args map[string]any) (any, 
 	if c == nil {
 		return nil, errors.New("campaign not found")
 	}
-	if c.Status != StatusDraft && c.Status != StatusScheduled {
-		return nil, fmt.Errorf("campaign is %s; only draft / scheduled can be started", c.Status)
+	if c.Status != StatusDraft && c.Status != StatusScheduled && c.Status != StatusFailed {
+		return nil, fmt.Errorf("campaign is %s; only draft, scheduled or failed campaigns can be started", c.Status)
 	}
-	if c.SegmentID == nil && c.ListID == nil {
-		return nil, errors.New("campaign needs a segment_id or list_id before starting")
+	if err := checkLaunchable(ctx, pid, c); err != nil {
+		return nil, err
 	}
 	// Cancel any pre-scheduled materialise job — we're firing manually.
 	cancelOwnedJobs(ctx, pid, c)
@@ -404,11 +436,37 @@ func (a *App) toolCampaignsPause(ctx *sdk.AppCtx, args map[string]any) (any, err
 	if c.Status != StatusSending {
 		return nil, fmt.Errorf("campaign is %s; only sending can be paused", c.Status)
 	}
-	cancelOwnedJobs(ctx, pid, c)
-	out, _ := dbCampaignSetStatus(ctx.AppDB(), pid, id, StatusPaused, "", false, false)
-	_ = dbCampaignSetJobIDs(ctx.AppDB(), pid, id, "")
-	ctx.Emit("campaign.paused", campaignEventPayload(out, id, StatusPaused, nil))
+	out, err := pauseCampaign(ctx, pid, c, "")
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{"campaign": out}, nil
+}
+
+// pauseCampaign flips the status first, so a batch in progress stops at its
+// next recipient, then cancels the tick job.
+func pauseCampaign(ctx *sdk.AppCtx, pid string, c *Campaign, reason string) (*Campaign, error) {
+	ok, err := dbCampaignTransition(ctx.AppDB(), pid, c.ID, []string{StatusSending}, StatusPaused, reason, false, false)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("campaign stopped sending before it could be paused")
+	}
+	cancelOwnedJobs(ctx, pid, c)
+	if err := dbCampaignSetJobIDs(ctx.AppDB(), pid, c.ID, ""); err != nil {
+		return nil, err
+	}
+	out, err := dbCampaignGet(ctx.AppDB(), pid, c.ID)
+	if err != nil {
+		return nil, err
+	}
+	extra := map[string]any{}
+	if reason != "" {
+		extra["reason"] = reason
+	}
+	ctx.Emit("campaign.paused", campaignEventPayload(out, c.ID, StatusPaused, extra))
+	return out, nil
 }
 
 func (a *App) toolCampaignsResume(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -424,13 +482,27 @@ func (a *App) toolCampaignsResume(ctx *sdk.AppCtx, args map[string]any) (any, er
 	if err != nil {
 		return nil, err
 	}
-	if c == nil || c.Status != StatusPaused {
+	if c == nil || c.Status != StatusPaused || c.ArchivedAt != "" {
 		return nil, fmt.Errorf("only paused campaigns can be resumed")
 	}
+	if strings.HasPrefix(c.Error, bounceGuardPrefix) {
+		// The operator has seen the warning; do not pause again next tick.
+		if _, err := ctx.AppDB().Exec(`UPDATE campaigns SET bounce_guard_off=1 WHERE project_id=? AND id=?`, pid, id); err != nil {
+			return nil, err
+		}
+	}
+	ok, err := dbCampaignTransition(ctx.AppDB(), pid, id, []string{StatusPaused}, StatusSending, "", false, false)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("only paused campaigns can be resumed")
+	}
 	if err := startTickJob(ctx, pid, c); err != nil {
+		_, _ = dbCampaignTransition(ctx.AppDB(), pid, id, []string{StatusSending}, StatusPaused, c.Error, false, false)
 		return nil, fmt.Errorf("start tick job: %w", err)
 	}
-	out, _ := dbCampaignSetStatus(ctx.AppDB(), pid, id, StatusSending, "", false, false)
+	out, _ := dbCampaignGet(ctx.AppDB(), pid, id)
 	ctx.Emit("campaign.resumed", campaignEventPayload(out, id, StatusSending, nil))
 	return map[string]any{"campaign": out}, nil
 }
@@ -454,12 +526,39 @@ func (a *App) toolCampaignsCancel(ctx *sdk.AppCtx, args map[string]any) (any, er
 	if c.Status == StatusSent || c.Status == StatusCancelled {
 		return nil, fmt.Errorf("campaign is %s; no-op", c.Status)
 	}
-	cancelOwnedJobs(ctx, pid, c)
-	skipped, _ := dbRecipientCancelPending(ctx.AppDB(), pid, id)
-	out, _ := dbCampaignSetStatus(ctx.AppDB(), pid, id, StatusCancelled, "cancelled by user", false, true)
-	_ = dbCampaignSetJobIDs(ctx.AppDB(), pid, id, "")
-	ctx.Emit("campaign.cancelled", campaignEventPayload(out, id, StatusCancelled, map[string]any{"skipped": skipped}))
+	out, skipped, err := stopCampaign(ctx, pid, c, "cancelled by user")
+	if err != nil {
+		return nil, err
+	}
 	return map[string]any{"campaign": out, "skipped_pending": skipped}, nil
+}
+
+// stopCampaign ends a campaign for good. The status changes first so a batch
+// in progress sees it before its next recipient.
+func stopCampaign(ctx *sdk.AppCtx, pid string, c *Campaign, reason string) (*Campaign, int64, error) {
+	ok, err := dbCampaignTransition(ctx.AppDB(), pid, c.ID,
+		[]string{StatusDraft, StatusScheduled, StatusMaterialising, StatusSending, StatusPaused, StatusFailed},
+		StatusCancelled, reason, false, true)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !ok {
+		return nil, 0, errors.New("campaign already finished")
+	}
+	cancelOwnedJobs(ctx, pid, c)
+	skipped, err := dbRecipientCancelPending(ctx.AppDB(), pid, c.ID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := dbCampaignSetJobIDs(ctx.AppDB(), pid, c.ID, ""); err != nil {
+		return nil, 0, err
+	}
+	out, err := dbCampaignGet(ctx.AppDB(), pid, c.ID)
+	if err != nil {
+		return nil, 0, err
+	}
+	ctx.Emit("campaign.cancelled", campaignEventPayload(out, c.ID, StatusCancelled, map[string]any{"skipped": skipped}))
+	return out, skipped, nil
 }
 
 func (a *App) toolCampaignsRecipients(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -471,11 +570,13 @@ func (a *App) toolCampaignsRecipients(ctx *sdk.AppCtx, args map[string]any) (any
 	if id == 0 {
 		return nil, errors.New("id required")
 	}
-	out, err := dbRecipientsList(ctx.AppDB(), pid, id, strArg(args, "status"), intArg(args, "limit", 200))
+	limit, offset := recipientPage(intArg(args, "limit", 200), intArg(args, "offset", 0))
+	out, total, err := dbRecipientsPage(ctx.AppDB(), pid, id, strArg(args, "status"), limit, offset)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"recipients": out, "count": len(out)}, nil
+	return map[string]any{"recipients": out, "count": len(out), "total": total, "offset": offset,
+		"has_more": int64(offset+len(out)) < total}, nil
 }
 
 func (a *App) toolCampaignsStats(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -510,7 +611,7 @@ func (a *App) toolCampaignsReconcile(ctx *sdk.AppCtx, args map[string]any) (any,
 	if c == nil {
 		return nil, errors.New("campaign not found")
 	}
-	recips, err := dbRecipientsList(ctx.AppDB(), pid, id, "", 1000)
+	recips, err := dbRecipientsToReconcile(ctx.AppDB(), pid, id, 1000)
 	if err != nil {
 		return nil, err
 	}
@@ -585,58 +686,95 @@ func materialiseCampaign(ctx *sdk.AppCtx, pid string, c *Campaign) error {
 	if c == nil {
 		return errors.New("nil campaign")
 	}
-	if _, err := dbCampaignSetStatus(ctx.AppDB(), pid, c.ID, StatusMaterialising, "", true, false); err != nil {
+	unlock, ok := tryLockCampaign(pid, c.ID)
+	if !ok {
+		return errors.New("campaign is already starting")
+	}
+	defer unlock()
+	// Claiming the transition is what makes a double click, or a job retry
+	// racing a manual start, launch once.
+	started, err := dbCampaignTransition(ctx.AppDB(), pid, c.ID,
+		[]string{StatusDraft, StatusScheduled, StatusFailed}, StatusMaterialising, "", true, false)
+	if err != nil {
 		return err
 	}
+	if !started {
+		return errors.New("campaign already started")
+	}
+	// A refusal needs an edit, so it fails visibly. An outage puts the
+	// campaign back where it was, so Jobs or the recovery worker can retry.
+	giveBack := func(step string, cause error) error {
+		status := c.Status
+		if isToolRefusal(cause) || isContentError(cause) || status == StatusFailed {
+			status = StatusFailed
+		}
+		if _, err := dbCampaignTransition(ctx.AppDB(), pid, c.ID, []string{StatusMaterialising}, status,
+			fmtError("%s: %s", step, cause.Error()), false, status == StatusFailed); err != nil {
+			return errors.Join(cause, err)
+		}
+		return cause
+	}
 
-	var rows []Recipient
 	var rawCount int64
 	afterID := int64(0)
 	includeCounts := true
+	seen := map[string]bool{}
 	for {
 		page, err := resolveCampaignAudiencePage(ctx, pid, c, afterID, 5000, includeCounts)
 		if err != nil {
-			_, _ = dbCampaignSetStatus(ctx.AppDB(), pid, c.ID, StatusFailed, fmtError("audience: %s", err.Error()), false, true)
-			return err
+			return giveBack("audience", err)
 		}
 		if includeCounts {
 			rawCount = page.RawCount
 			includeCounts = false
 		}
+		rows := make([]Recipient, 0, len(page.Exclusions)+len(page.Recipients))
 		for _, excluded := range page.Exclusions {
 			rows = append(rows, Recipient{ContactID: excluded.ContactID, Status: RecipSkipped, Error: "crm: " + excluded.Reason})
 		}
+		// CRM already excludes suppressed addresses, and Messaging checks
+		// again on every send, so there is no per-address call here.
 		for _, recipient := range page.Recipients {
-			if suppressed, reason := suppressionCheck(ctx, c.Channel, recipient.Address); suppressed {
-				rows = append(rows, Recipient{ContactID: recipient.ContactID, Address: recipient.Address, Status: RecipSkipped, Error: "messaging suppression: " + reason})
-				continue
+			row := Recipient{ContactID: recipient.ContactID, Address: recipient.Address, Status: RecipPending}
+			key := strings.ToLower(strings.TrimSpace(recipient.Address))
+			if seen[key] {
+				row.Status, row.Error = RecipSkipped, "same address as another contact"
 			}
-			rows = append(rows, Recipient{ContactID: recipient.ContactID, Address: recipient.Address, Status: RecipPending})
+			seen[key] = true
+			rows = append(rows, row)
+		}
+		if _, err := runRecipientBulk(ctx, pid, c.ID, rows); err != nil {
+			return giveBack("insert recipients", err)
 		}
 		if !page.HasMore {
 			break
 		}
 		if page.NextAfterContactID <= afterID {
-			return errors.New("CRM audience pagination did not advance")
+			return giveBack("audience", errors.New("CRM audience pagination did not advance"))
 		}
 		afterID = page.NextAfterContactID
 	}
 	if rawCount == 0 {
-		_, _ = dbCampaignSetStatus(ctx.AppDB(), pid, c.ID, StatusSent, "no recipients", false, true)
-		return nil
-	}
-	if _, err := runRecipientBulk(ctx, pid, c.ID, rows); err != nil {
-		_, _ = dbCampaignSetStatus(ctx.AppDB(), pid, c.ID, StatusFailed, fmtError("insert recipients: %s", err.Error()), false, true)
+		_, err := dbCampaignTransition(ctx.AppDB(), pid, c.ID, []string{StatusMaterialising}, StatusSent, "no recipients", false, true)
 		return err
 	}
 
 	// Schedule the tick job.
 	if err := startTickJob(ctx, pid, c); err != nil {
-		_, _ = dbCampaignSetStatus(ctx.AppDB(), pid, c.ID, StatusFailed, fmtError("start tick: %s", err.Error()), false, true)
+		return giveBack("start tick", err)
+	}
+	sending, err := dbCampaignTransition(ctx.AppDB(), pid, c.ID, []string{StatusMaterialising}, StatusSending, "", false, false)
+	if err != nil {
 		return err
 	}
-	if _, err := dbCampaignSetStatus(ctx.AppDB(), pid, c.ID, StatusSending, "", false, false); err != nil {
-		return err
+	if !sending {
+		// Cancelled while the audience was loading.
+		if current, err := dbCampaignGet(ctx.AppDB(), pid, c.ID); err == nil && current != nil {
+			cancelOwnedJobs(ctx, pid, current)
+			_ = dbCampaignSetJobIDs(ctx.AppDB(), pid, c.ID, "")
+			_, _ = dbRecipientCancelPending(ctx.AppDB(), pid, c.ID)
+		}
+		return nil
 	}
 	ctx.Emit("campaign.sending", campaignEventPayload(c, 0, StatusSending, map[string]any{"audience_size": rawCount}))
 	return nil
@@ -688,97 +826,198 @@ func tickCampaign(ctx *sdk.AppCtx, pid string, c *Campaign) error {
 	if c == nil {
 		return errors.New("nil campaign")
 	}
-	if c.Status != StatusSending {
+	unlock, ok := tryLockCampaign(pid, c.ID)
+	if !ok {
+		return nil // the previous tick is still sending
+	}
+	defer unlock()
+	c, err := dbCampaignGet(ctx.AppDB(), pid, c.ID)
+	if err != nil {
+		return err
+	}
+	if c == nil || c.Status != StatusSending || c.ArchivedAt != "" {
 		// Pause / cancel happened between scheduling and tick — no-op.
 		return nil
+	}
+	if err := dbRecipientReclaimStale(ctx.AppDB(), pid, c.ID, claimLease); err != nil {
+		return err
+	}
+	if c.Channel == ChannelEmail && !c.BounceGuardOff {
+		stats, err := dbRecipientStats(ctx.AppDB(), pid, c.ID)
+		if err != nil {
+			return err
+		}
+		if reason := bounceGuardReason(ctx, stats); reason != "" {
+			_, err := pauseCampaign(ctx, pid, c, reason)
+			return err
+		}
+	}
+	content, templateID, err := resolveCampaignContent(ctx, pid, c)
+	if err != nil {
+		if isToolRefusal(err) || isContentError(err) {
+			_, pauseErr := pauseCampaign(ctx, pid, c, fmtError("template: %s", err.Error()))
+			return pauseErr
+		}
+		return err
 	}
 	batch := int(c.BatchSize)
 	if batch <= 0 {
 		batch = 100
+		if n, err := strconv.Atoi(strings.TrimSpace(ctx.Config().Get("default_batch_size"))); err == nil && n > 0 {
+			batch = n
+		}
 	}
 	claimed, err := dbRecipientClaimBatch(ctx.AppDB(), pid, c.ID, batch)
 	if err != nil {
 		return err
 	}
-	for _, r := range claimed {
-		resolved, exclusion, err := resolveCampaignContact(ctx, pid, c.Channel, r.ContactID)
+
+	transient := 0
+	refusal, refused := "", []Recipient{}
+	for i, r := range claimed {
+		active, err := dbCampaignIsSending(ctx.AppDB(), pid, c.ID)
+		if err != nil || !active || transient >= maxConsecutiveTransient {
+			// Paused, cancelled, or a sibling app is down: hand back the rest.
+			return errors.Join(err, dbRecipientsUnclaim(ctx.AppDB(), pid, claimed[i:]))
+		}
+		sendErr := sendToRecipient(ctx, pid, c, content, templateID, r)
+		switch {
+		case sendErr == nil:
+			transient, refusal, refused = 0, "", refused[:0]
+			continue
+		case !isToolRefusal(sendErr):
+			transient++
+			if r.AttemptCount >= maxTransientAttempts {
+				err = dbRecipientMarkFailed(ctx.AppDB(), pid, r.ID, sendErr.Error())
+			} else {
+				err = dbRecipientReturnPending(ctx.AppDB(), pid, r.ID, "will retry: "+sendErr.Error())
+			}
+		default:
+			transient = 0
+			if sendErr.Error() != refusal {
+				refusal, refused = sendErr.Error(), refused[:0]
+			}
+			refused = append(refused, r)
+			err = dbRecipientMarkFailed(ctx.AppDB(), pid, r.ID, sendErr.Error())
+		}
 		if err != nil {
-			_ = dbRecipientReturnPending(ctx.AppDB(), pid, r.ID, "CRM messageability recheck deferred: "+err.Error())
-			ctx.Logger().Warn("campaign tick: CRM messageability recheck failed",
-				"campaign_id", c.ID, "recipient_id", r.ID, "err", err.Error())
-			continue
+			return err
 		}
-		if exclusion != "" || resolved.Address == "" {
-			if exclusion == "" {
-				exclusion = "unmessageable"
+		ctx.Logger().Warn("campaign tick: send failed",
+			"campaign_id", c.ID, "recipient_id", r.ID, "err", sendErr.Error())
+		if len(refused) >= maxIdenticalRefusals {
+			if err := dbRecipientsRequeue(ctx.AppDB(), pid, append(refused, claimed[i+1:]...)); err != nil {
+				return err
 			}
-			_ = dbRecipientMarkSkipped(ctx.AppDB(), pid, r.ID, "crm: "+exclusion)
-			continue
+			_, err := pauseCampaign(ctx, pid, c, fmtError("paused automatically: every send was refused: %s", refusal))
+			return err
 		}
-		if resolved.Address != r.Address {
-			r.Address = resolved.Address
-			if err := dbRecipientUpdateAddress(ctx.AppDB(), pid, r.ID, r.Address); err != nil {
-				_ = dbRecipientReturnPending(ctx.AppDB(), pid, r.ID, "address refresh deferred: "+err.Error())
-				continue
-			}
-		}
-		if suppressed, reason := suppressionCheck(ctx, c.Channel, r.Address); suppressed {
-			_ = dbRecipientMarkSkipped(ctx.AppDB(), pid, r.ID, "messaging suppression: "+reason)
-			continue
-		}
-		bodyText := renderRecipientBody(c.BodyText, c, r)
-		bodyHTML := renderRecipientBody(c.BodyHTML, c, r)
-		if c.Channel == ChannelEmail {
-			token, err := dbUnsubscribeTokenForRecipient(ctx.AppDB(), pid, r.ID, c.ID)
-			if err != nil {
-				_ = dbRecipientMarkFailed(ctx.AppDB(), pid, r.ID, "unsubscribe token: "+err.Error())
-				ctx.Logger().Warn("campaign tick: unsubscribe token failed",
-					"campaign_id", c.ID, "recipient_id", r.ID, "err", err.Error())
-				continue
-			}
-			unsubURL := unsubscribeURL(ctx, token)
-			bodyText = appendTextUnsubscribe(bodyText, unsubURL)
-			bodyHTML = appendHTMLUnsubscribe(bodyHTML, unsubURL)
-		}
-		out, sendErr := callMessagingSend(ctx, map[string]any{
-			"_project_id":     pid,
-			"channel":         c.Channel,
-			"to":              r.Address,
-			"subject":         c.Subject,
-			"body":            bodyText,
-			"body_html":       bodyHTML,
-			"from":            c.SenderAddress,
-			"idempotency_key": fmt.Sprintf("campaign:%d:recipient:%d", c.ID, r.ID),
-			"template_name":   c.TemplateName,
-		})
-		if sendErr != nil {
-			_ = dbRecipientMarkFailed(ctx.AppDB(), pid, r.ID, sendErr.Error())
-			ctx.Logger().Warn("campaign tick: send failed",
-				"campaign_id", c.ID, "recipient_id", r.ID, "err", sendErr.Error())
-			continue
-		}
-		messagingID, _ := out["id"].(float64)
-		_ = dbRecipientMarkSent(ctx.AppDB(), pid, r.ID, int64(messagingID))
 	}
 
 	// Wind down. When pending == 0 and nothing's still in 'sending'
 	// (claimed but not finalised), we're done.
-	pending, _ := dbRecipientCountPending(ctx.AppDB(), pid, c.ID)
-	if pending == 0 {
-		cancelOwnedJobs(ctx, pid, c)
-		_, _ = dbCampaignSetStatus(ctx.AppDB(), pid, c.ID, StatusSent, "", false, true)
-		_ = dbCampaignSetJobIDs(ctx.AppDB(), pid, c.ID, "")
-		stats, _ := dbRecipientStats(ctx.AppDB(), pid, c.ID)
-		ctx.Emit("campaign.sent", campaignEventPayload(c, 0, StatusSent, map[string]any{"stats": stats}))
+	pending, err := dbRecipientCountPending(ctx.AppDB(), pid, c.ID)
+	if err != nil || pending > 0 {
+		return err
 	}
+	finished, err := dbCampaignTransition(ctx.AppDB(), pid, c.ID, []string{StatusSending}, StatusSent, "", false, true)
+	if err != nil || !finished {
+		return err
+	}
+	cancelOwnedJobs(ctx, pid, c)
+	_ = dbCampaignSetJobIDs(ctx.AppDB(), pid, c.ID, "")
+	stats, _ := dbRecipientStats(ctx.AppDB(), pid, c.ID)
+	ctx.Emit("campaign.sent", campaignEventPayload(c, 0, StatusSent, map[string]any{"stats": stats}))
 	return nil
 }
 
-// renderRecipientBody — v0.1 placeholder. Today we just pass the body
-// through verbatim. v0.2 will inject the unsubscribe URL into HTML
-// bodies and substitute {{first_name}}-style merge tags.
-func renderRecipientBody(body string, _ *Campaign, _ Recipient) string {
-	return body
+// sendToRecipient sends one message and records the outcome Messaging
+// reported. A returned error means nothing was recorded.
+func sendToRecipient(ctx *sdk.AppCtx, pid string, c, content *Campaign, templateID int64, r Recipient) error {
+	resolved, exclusion, err := resolveCampaignContact(ctx, pid, c.Channel, r.ContactID)
+	if err != nil {
+		return fmt.Errorf("CRM recheck: %w", err)
+	}
+	if exclusion != "" || resolved.Address == "" {
+		if exclusion == "" {
+			exclusion = "unmessageable"
+		}
+		return dbRecipientMarkSkipped(ctx.AppDB(), pid, r.ID, "crm: "+exclusion)
+	}
+	if resolved.Address != r.Address {
+		r.Address = resolved.Address
+		if err := dbRecipientUpdateAddress(ctx.AppDB(), pid, r.ID, r.Address); err != nil {
+			return err
+		}
+	}
+	input := map[string]any{
+		"_project_id":     pid,
+		"channel":         c.Channel,
+		"to":              r.Address,
+		"subject":         content.Subject,
+		"body":            content.BodyText,
+		"body_html":       content.BodyHTML,
+		"from":            c.SenderAddress,
+		"idempotency_key": fmt.Sprintf("campaign:%d:recipient:%d", c.ID, r.ID),
+	}
+	if templateID != 0 {
+		input["template_id"] = templateID
+	}
+	if c.Channel == ChannelEmail {
+		token, err := dbUnsubscribeTokenForRecipient(ctx.AppDB(), pid, r.ID, c.ID)
+		if err != nil {
+			return fmt.Errorf("unsubscribe token: %w", err)
+		}
+		unsubURL := unsubscribeURL(ctx, token)
+		input["body"], input["body_html"] = buildEmailBodies(content.BodyText, content.BodyHTML, unsubURL)
+		if strings.HasPrefix(unsubURL, "https://") {
+			// One-click unsubscribe (RFC 8058), which Gmail and Yahoo
+			// require from bulk senders.
+			input["headers"] = map[string]any{
+				"List-Unsubscribe":      "<" + unsubURL + ">",
+				"List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+			}
+		}
+	}
+	out, err := callMessagingSend(ctx, input)
+	if err != nil {
+		if isSuppressedRefusal(err) {
+			return dbRecipientMarkSkipped(ctx.AppDB(), pid, r.ID, "messaging suppression")
+		}
+		return fmt.Errorf("messaging: %w", err)
+	}
+	messagingID := int64Value(out["id"])
+	reason := strArg(out, "status_reason")
+	// Messaging reports a provider rejection as a normal result with a
+	// failed status, not as an error.
+	switch status := strArg(out, "status"); status {
+	case "failed", "rejected":
+		if reason == "" {
+			reason = "the provider rejected this message"
+		}
+		return dbRecipientMarkFailedMessage(ctx.AppDB(), pid, r.ID, messagingID, reason)
+	case "suppressed":
+		return dbRecipientMarkSkipped(ctx.AppDB(), pid, r.ID, "messaging suppression")
+	case "pending":
+		if err := dbRecipientMarkSent(ctx.AppDB(), pid, r.ID, messagingID); err != nil {
+			return err
+		}
+		if _, err := ctx.AppDB().Exec(`UPDATE campaign_recipients SET error=? WHERE id=? AND project_id=?`,
+			truncate("not confirmed by the provider: "+reason, 500), r.ID, pid); err != nil {
+			return err
+		}
+	default:
+		if err := dbRecipientMarkSent(ctx.AppDB(), pid, r.ID, messagingID); err != nil {
+			return err
+		}
+		// A deduplicated retry can return a message that already moved on.
+		if known := campaignRecipientStatusForMessageEvent(status); known != "" {
+			if _, _, err := dbRecipientApplyMessageEvent(ctx.AppDB(), pid, messagingID, "", known, "", reason); err != nil {
+				return err
+			}
+		}
+	}
+	return applyEarlyEvents(ctx, pid, messagingID)
 }
 
 func unsubscribeURL(ctx *sdk.AppCtx, token string) string {
@@ -790,31 +1029,17 @@ func unsubscribeURL(ctx *sdk.AppCtx, token string) string {
 	return base + "/unsubscribe?t=" + url.QueryEscape(token)
 }
 
-func appendTextUnsubscribe(body, unsubURL string) string {
-	if unsubURL == "" {
-		return body
-	}
-	footer := "Unsubscribe: " + unsubURL
-	if strings.TrimSpace(body) == "" {
-		return footer
-	}
-	return strings.TrimRight(body, "\r\n") + "\n\n--\n" + footer
-}
-
-func appendHTMLUnsubscribe(body, unsubURL string) string {
-	if unsubURL == "" {
-		return body
-	}
-	link := escapeHTML(unsubURL)
-	footer := `<p style="margin-top:24px;color:#666;font-size:12px;line-height:1.4">` +
-		`You can <a href="` + link + `">unsubscribe</a> from these messages.</p>`
-	if strings.TrimSpace(body) == "" {
-		return footer
-	}
-	return body + footer
-}
-
 // ─── Cross-app helpers (CRM / messaging / jobs) ───────────────────
+
+// pendingAudienceInfo resolves the live audience only while it still decides who
+// gets the campaign. Afterwards the recipient rows are the record.
+func pendingAudienceInfo(ctx *sdk.AppCtx, pid string, c *Campaign) *AudienceInfo {
+	switch c.Status {
+	case StatusDraft, StatusScheduled, StatusFailed:
+		return campaignAudienceInfo(ctx, pid, c, 10)
+	}
+	return nil
+}
 
 func campaignAudienceInfo(ctx *sdk.AppCtx, pid string, c *Campaign, limit int) *AudienceInfo {
 	if c == nil {
@@ -900,21 +1125,6 @@ func callMessagingSend(ctx *sdk.AppCtx, args map[string]any) (map[string]any, er
 	return out, nil
 }
 
-// suppressionCheck calls messaging.suppression_check. Older messaging
-// versions (no tool) treated as not-suppressed; messaging itself does
-// the check inside send_message anyway as a backstop.
-func suppressionCheck(ctx *sdk.AppCtx, channel, address string) (bool, string) {
-	var out struct {
-		Suppressed bool   `json:"suppressed"`
-		Reason     string `json:"reason"`
-	}
-	if err := ctx.PlatformAPI().CallAppResult("messaging", "suppression_check",
-		map[string]any{"channel": channel, "address": address}, &out); err != nil {
-		return false, ""
-	}
-	return out.Suppressed, out.Reason
-}
-
 // callCRMResult is a thin wrapper for crm tool invocations. Returns
 // the unwrapped JSON-RPC payload as map[string]any.
 func callCRMResult(ctx *sdk.AppCtx, tool string, args map[string]any) (map[string]any, error) {
@@ -943,8 +1153,24 @@ func (a *App) handleMessageEvent(ctx *sdk.AppCtx, ev sdk.Event) error {
 	}
 	rec, changed, err := dbRecipientApplyMessageEvent(ctx.AppDB(), pid, messageID, "", status,
 		strArg(ev.Data, "occurred_at"), strArg(ev.Data, "reason"))
-	if err != nil || !changed || rec == nil {
+	if err != nil {
 		return err
+	}
+	if !changed || rec == nil {
+		known, err := dbRecipientByMessagingID(ctx.AppDB(), pid, messageID, "")
+		if err != nil || known != nil {
+			return err
+		}
+		saved, err := dbEarlyEventSave(ctx.AppDB(), pid, messageID, strArg(ev.Data, "kind"),
+			strArg(ev.Data, "occurred_at"), strArg(ev.Data, "reason"))
+		if err != nil || !saved {
+			return err
+		}
+		// The send may have been recorded between the two lookups.
+		if known, err = dbRecipientByMessagingID(ctx.AppDB(), pid, messageID, ""); err != nil || known == nil {
+			return err
+		}
+		return applyEarlyEvents(ctx, pid, messageID)
 	}
 	emitRecipientUpdated(ctx, rec, messageID, strArg(ev.Data, "kind"))
 	return nil
@@ -1171,7 +1397,7 @@ func (a *App) handleHTTPCampaignsList(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	httpJSON(w, map[string]any{"campaigns": out, "count": len(out)})
+	httpJSON(w, map[string]any{"campaigns": campaignSummaries(out), "count": len(out)})
 }
 
 func (a *App) handleHTTPCampaignsCreate(w http.ResponseWriter, r *http.Request) {
@@ -1210,7 +1436,7 @@ func (a *App) handleHTTPCampaignGet(w http.ResponseWriter, r *http.Request, id i
 	}
 	stats, _ := dbRecipientStats(globalCtx.AppDB(), pid, id)
 	c.Stats = stats
-	c.Audience = campaignAudienceInfo(globalCtx, pid, c, 10)
+	c.Audience = pendingAudienceInfo(globalCtx, pid, c)
 	httpJSON(w, map[string]any{"campaign": c})
 }
 
@@ -1239,12 +1465,12 @@ func (a *App) handleHTTPCampaignDelete(w http.ResponseWriter, r *http.Request, i
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := dbCampaignArchive(globalCtx.AppDB(), pid, id); err != nil {
-		httpErr(w, http.StatusInternalServerError, err.Error())
+	out, err := a.toolCampaignsDelete(globalCtx, map[string]any{"_project_id": pid, "id": id})
+	if err != nil {
+		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	globalCtx.Emit("campaign.archived", campaignEventPayload(nil, id, "", map[string]any{"archived": true}))
-	httpJSON(w, map[string]any{"archived": true, "id": id})
+	httpJSON(w, out)
 }
 
 func (a *App) handleHTTPRecipientsList(w http.ResponseWriter, r *http.Request, id int64) {
@@ -1255,12 +1481,14 @@ func (a *App) handleHTTPRecipientsList(w http.ResponseWriter, r *http.Request, i
 	}
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	out, err := dbRecipientsList(globalCtx.AppDB(), pid, id, q.Get("status"), limit)
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit, offset = recipientPage(limit, offset)
+	out, total, err := dbRecipientsPage(globalCtx.AppDB(), pid, id, q.Get("status"), limit, offset)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	httpJSON(w, map[string]any{"recipients": out, "count": len(out)})
+	httpJSON(w, map[string]any{"recipients": out, "count": len(out), "total": total, "offset": offset})
 }
 
 func (a *App) handleHTTPStats(w http.ResponseWriter, r *http.Request, id int64) {
@@ -1368,7 +1596,7 @@ func (a *App) handleHTTPMaterialise(w http.ResponseWriter, r *http.Request, id i
 		httpErr(w, http.StatusNotFound, "campaign not found")
 		return
 	}
-	if c.Status != StatusScheduled && c.Status != StatusDraft {
+	if c.ArchivedAt != "" || (c.Status != StatusScheduled && c.Status != StatusDraft) {
 		// Idempotent guard — jobs may retry.
 		httpJSON(w, map[string]any{"ok": true, "status": c.Status, "noop": true})
 		return
@@ -1408,7 +1636,16 @@ func (a *App) handleHTTPTick(w http.ResponseWriter, r *http.Request, id int64) {
 // Generated at materialise-time, persisted, and looked up here. No
 // HMAC verification needed because the token itself is the secret.
 
+// Opening the link only shows a button: mail scanners and link previews fetch
+// every URL in a message, and used to unsubscribe people who never clicked.
+// The button, and a mail client's one-click request, both arrive as POST.
 func (a *App) handleHTTPUnsubscribe(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodPost:
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	token := r.URL.Query().Get("t")
 	if token == "" {
 		http.Error(w, "missing token", http.StatusBadRequest)
@@ -1428,44 +1665,70 @@ func (a *App) handleHTTPUnsubscribe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "recipient gone", http.StatusGone)
 		return
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	if u.UsedAt == "" {
-		_ = dbRecipientMarkUnsubscribed(globalCtx.AppDB(), pid, rec.ID)
-		_ = dbUnsubscribeTokenMarkUsed(globalCtx.AppDB(), token)
-		// Mirror to messaging's suppression list so future campaigns
-		// from any sender skip this address.
-		if _, err := globalCtx.PlatformAPI().CallApp("messaging", "suppression_add", map[string]any{
+		if r.Method != http.MethodPost {
+			_, _ = w.Write([]byte(unsubscribeButtonHTML(rec.Address)))
+			return
+		}
+		if err := dbRecipientMarkUnsubscribed(globalCtx.AppDB(), pid, rec.ID); err != nil {
+			http.Error(w, "could not save, please try again", http.StatusInternalServerError)
+			return
+		}
+		// Mirror to messaging's suppression list so future campaigns from any
+		// sender skip this address. The token stays unused until this works,
+		// so the person can retry instead of being told it is done.
+		var ignored map[string]any
+		if err := globalCtx.PlatformAPI().CallAppResult("messaging", "suppression_add", map[string]any{
 			"_project_id": pid,
+			"channel":     ChannelEmail,
 			"address":     rec.Address,
 			"reason":      "unsubscribe",
-		}); err != nil {
-			globalCtx.Logger().Warn("unsubscribe: suppression_add failed",
-				"address", rec.Address, "err", err.Error())
+		}, &ignored); err != nil {
+			globalCtx.Logger().Error("unsubscribe: suppression_add failed",
+				"campaign_id", u.CampaignID, "recipient_id", u.RecipientID, "err", err.Error())
+			http.Error(w, "could not finish, please try again in a minute", http.StatusServiceUnavailable)
+			return
 		}
-		globalCtx.Emit("campaign.unsubscribed", map[string]any{
+		if err := dbUnsubscribeTokenMarkUsed(globalCtx.AppDB(), token); err != nil {
+			globalCtx.Logger().Warn("unsubscribe: token not marked used", "err", err.Error())
+		}
+		globalCtx.EmitWithProject("campaign.unsubscribed", pid, map[string]any{
 			"id":           u.CampaignID,
 			"campaign_id":  u.CampaignID,
 			"recipient_id": u.RecipientID,
 			"address":      rec.Address,
 		})
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(unsubscribeConfirmationHTML(rec.Address)))
 }
 
+func unsubscribeButtonHTML(addr string) string {
+	return unsubscribePageHTML("Unsubscribe", `<h1>Unsubscribe?</h1>
+<p>Stop sending emails to <code>`+escapeHTML(addr)+`</code>.</p>
+<form method="post"><button type="submit">Unsubscribe</button></form>`)
+}
+
 func unsubscribeConfirmationHTML(addr string) string {
+	return unsubscribePageHTML("Unsubscribed", `<h1>You're unsubscribed.</h1>
+<p>We've removed <code>`+escapeHTML(addr)+`</code> from this list and won't send to it again.</p>
+<p>If this was a mistake, reply to any prior message from us and we'll fix it.</p>`)
+}
+
+func unsubscribePageHTML(title, content string) string {
 	return `<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>Unsubscribed</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>` + title + `</title>
 <style>
 body{font-family:system-ui,-apple-system,sans-serif;margin:0;padding:48px 24px;background:#fafafa;color:#222}
 .card{max-width:520px;margin:0 auto;background:#fff;border:1px solid #e5e5e5;border-radius:8px;padding:32px}
 h1{margin:0 0 12px;font-size:20px}
 p{margin:8px 0;line-height:1.5;color:#555}
 code{background:#f0f0f0;padding:2px 6px;border-radius:4px;font-size:13px}
+button{margin-top:16px;padding:10px 18px;font:inherit;color:#fff;background:#222;border:0;border-radius:6px;cursor:pointer}
 </style></head><body>
 <div class="card">
-<h1>You're unsubscribed.</h1>
-<p>We've removed <code>` + escapeHTML(addr) + `</code> from this list and won't send to it again.</p>
-<p>If this was a mistake, reply to any prior message from us and we'll fix it.</p>
+` + content + `
 </div></body></html>`
 }
 
