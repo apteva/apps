@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -254,10 +255,13 @@ func TestDesignCopyTemplateApplyAndSync(t *testing.T) {
 }
 
 func TestLCSCCatalogParseAndMatch(t *testing.T) {
+	var mu sync.Mutex
 	var queries []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("search")
+		mu.Lock() // lookups run in parallel
 		queries = append(queries, q)
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.EqualFold(q, "AP2112K-3.3TRG1"):
