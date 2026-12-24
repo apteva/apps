@@ -168,6 +168,11 @@ func (b *aptevaBackend) commitDDL(ctx context.Context, intent nativeDDL) error {
 }
 func (b *aptevaBackend) finishDDL(ctx context.Context, intent nativeDDL) error {
 	if e := b.reconcileSchema(ctx, intent.Before, intent.After); e != nil {
+		if intent.Before != nil && intent.After != nil {
+			// The records can make this index build fail on every open, for
+			// example with duplicate values. The caller never saw it succeed.
+			return b.rollbackDDL(intent, e)
+		}
 		if intent.Before == nil && intent.After != nil && intent.After.ComputedCollection != nil &&
 			(errors.Is(e, native.ErrComputedCollection) || errors.Is(e, native.ErrComputedCollectionLimit) ||
 				errors.Is(e, native.ErrKeySize) || errors.Is(e, native.ErrIndexValue)) {

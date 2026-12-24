@@ -39,6 +39,7 @@ func (p *insertProbe) transaction(ctx context.Context, write bool, fn func(trans
 	start = time.Now()
 	err := batch.Commit(pebble.Sync)
 	p.commit = append(p.commit, float64(time.Since(start).Nanoseconds())/1e6)
+	p.publish()
 	return err
 }
 

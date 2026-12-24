@@ -283,6 +283,7 @@ func (f *nativeFixture) nativeInsert(t *testing.T, rs []Record) any {
 			checkErr(t, batch.Set(rkey, marshal(r), nil))
 		}
 		checkErr(t, batch.Commit(pebble.Sync))
+		b.publish()
 	}
 	keys := make([]Record, len(rs))
 	for i, r := range rs {
