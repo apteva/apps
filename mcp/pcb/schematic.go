@@ -163,11 +163,8 @@ func mmToNM(mm float64) int64 { return int64(mathRound(mm * 1e6)) }
 func resolveSchematicSymbol(spec *SchematicSpec, symbolID string, component *Component) (SchematicSymbolDef, map[string]string, error) {
 	pinIDs := map[string]string{}
 	if component != nil {
-		for _, pin := range component.Pins {
-			key := schematicPinKey(pin)
-			if _, ok := pinIDs[key]; !ok {
-				pinIDs[key] = pin.ID
-			}
+		for id, key := range schematicPinKeys(component.Pins) {
+			pinIDs[key] = id
 		}
 	}
 	if spec != nil {
@@ -228,11 +225,27 @@ func resolveSchematicSymbol(spec *SchematicSpec, symbolID string, component *Com
 	return SchematicSymbolDef{}, nil, fmt.Errorf("unknown schematic symbol %q", symbolID)
 }
 
-func schematicPinKey(pin Pin) string {
-	if strings.TrimSpace(pin.Number) != "" {
-		return pin.Number
+// schematicPinKeys gives every pin of a component its own symbol pin number:
+// the pin number, or the pin ID when the number is empty or already taken by
+// an earlier pin.
+func schematicPinKeys(pins []Pin) map[string]string {
+	keys, taken := map[string]string{}, map[string]bool{}
+	for _, pin := range pins {
+		if number := strings.TrimSpace(pin.Number); number != "" && !taken[pin.Number] {
+			keys[pin.ID], taken[pin.Number] = pin.Number, true
+		}
 	}
-	return pin.ID
+	for _, pin := range pins {
+		if keys[pin.ID] != "" {
+			continue
+		}
+		key := pin.ID
+		for n := 2; taken[key]; n++ {
+			key = fmt.Sprintf("%s-%d", pin.ID, n)
+		}
+		keys[pin.ID], taken[key] = key, true
+	}
+	return keys
 }
 
 func componentPinForNumber(component *Component, number string) string {
@@ -267,12 +280,13 @@ func twoPinSymbol(id string) SchematicSymbolDef {
 }
 
 func connectorSymbol(component *Component) SchematicSymbolDef {
+	keys := schematicPinKeys(component.Pins)
 	pitch := 2 * schematicGridNM
 	n := int64(len(component.Pins))
 	rows := max64(n, 1)
 	def := SchematicSymbolDef{ID: symConnector, Kind: "connector", Body: SchematicRect{X1NM: -2 * pitch, Y1NM: -schematicGridNM, X2NM: schematicGridNM, Y2NM: (rows-1)*pitch + schematicGridNM}}
 	for i, pin := range component.Pins {
-		def.Pins = append(def.Pins, SchematicSymbolPin{Number: schematicPinKey(pin), Name: pin.Name, ElectricalType: pin.ElectricalType, XNM: 3 * schematicGridNM, YNM: int64(i) * pitch, AngleDeg: 180, LengthNM: 2 * schematicGridNM})
+		def.Pins = append(def.Pins, SchematicSymbolPin{Number: keys[pin.ID], Name: pin.Name, ElectricalType: pin.ElectricalType, XNM: 3 * schematicGridNM, YNM: int64(i) * pitch, AngleDeg: 180, LengthNM: 2 * schematicGridNM})
 	}
 	return def
 }
@@ -288,6 +302,7 @@ func icPinSide(pin Pin) int {
 }
 
 func icSymbol(component *Component) SchematicSymbolDef {
+	keys := schematicPinKeys(component.Pins)
 	pitch := 2 * schematicGridNM
 	left, right, either := []Pin{}, []Pin{}, []Pin{}
 	for _, pin := range component.Pins {
@@ -321,10 +336,10 @@ func icSymbol(component *Component) SchematicSymbolDef {
 	halfWidth = (halfWidth + pitch - 1) / pitch * pitch
 	def := SchematicSymbolDef{ID: symIC, Kind: "ic", Body: SchematicRect{X1NM: -halfWidth, Y1NM: -pitch, X2NM: halfWidth, Y2NM: rows * pitch}}
 	for i, pin := range left {
-		def.Pins = append(def.Pins, SchematicSymbolPin{Number: schematicPinKey(pin), Name: pin.Name, ElectricalType: pin.ElectricalType, XNM: -halfWidth - pitch, YNM: int64(i) * pitch, AngleDeg: 0, LengthNM: pitch})
+		def.Pins = append(def.Pins, SchematicSymbolPin{Number: keys[pin.ID], Name: pin.Name, ElectricalType: pin.ElectricalType, XNM: -halfWidth - pitch, YNM: int64(i) * pitch, AngleDeg: 0, LengthNM: pitch})
 	}
 	for i, pin := range right {
-		def.Pins = append(def.Pins, SchematicSymbolPin{Number: schematicPinKey(pin), Name: pin.Name, ElectricalType: pin.ElectricalType, XNM: halfWidth + pitch, YNM: int64(i) * pitch, AngleDeg: 180, LengthNM: pitch})
+		def.Pins = append(def.Pins, SchematicSymbolPin{Number: keys[pin.ID], Name: pin.Name, ElectricalType: pin.ElectricalType, XNM: halfWidth + pitch, YNM: int64(i) * pitch, AngleDeg: 180, LengthNM: pitch})
 	}
 	return def
 }

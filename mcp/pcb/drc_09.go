@@ -14,13 +14,6 @@ func validateProductionGeometry(def *Definition) []Check {
 		checks = append(checks, Check{Code: code, Severity: severity, Message: message, ObjectIDs: ids})
 	}
 	board := boardPolygon(def.Board)
-	netByNode := map[string]string{}
-	for _, net := range def.Nets {
-		for _, node := range net.Nodes {
-			netByNode[node.ComponentID+":"+node.PinID] = net.ID
-		}
-	}
-	pads := []*placedPad{}
 	for _, component := range def.Components {
 		contract := component.FootprintSpec
 		if len(component.Pads) > 0 && contract == nil {
@@ -68,8 +61,6 @@ func validateProductionGeometry(def *Definition) []Check {
 		}
 		for _, pad := range component.Pads {
 			placed := placePad(component, pad)
-			placed.NetID = netByNode[component.ID+":"+pad.PinID]
-			pads = append(pads, placed)
 			if pad.PasteExpansionNM != 0 && (pad.WidthNM+2*pad.PasteExpansionNM <= 0 || pad.HeightNM+2*pad.PasteExpansionNM <= 0) {
 				add("PASTE_APERTURE_INVALID", "error", "Paste expansion removes the entire aperture", component.ID, pad.ID)
 			}
@@ -78,9 +69,6 @@ func validateProductionGeometry(def *Definition) []Check {
 					add("PAD_OUTSIDE_OUTLINE", "error", "Pad lies outside the polygonal board outline", component.ID, pad.ID)
 					break
 				}
-			}
-			if polygonEdgeDistance(placed.Polygon, board) < float64(def.Rules.MinEdgeClearanceNM) {
-				add("PAD_EDGE_CLEARANCE", "error", "Pad violates polygonal board-edge clearance", component.ID, pad.ID)
 			}
 			if pad.DrillNM > 0 && !pad.Plated && !pad.NonPlated {
 				add("PAD_PLATING_UNDECLARED", "error", "Drilled footprint pad must explicitly declare plating", component.ID, pad.ID)
@@ -91,54 +79,6 @@ func validateProductionGeometry(def *Definition) []Check {
 		}
 	}
 
-	for i := 0; i < len(pads); i++ {
-		for j := i + 1; j < len(pads); j++ {
-			a, b := pads[i], pads[j]
-			if !shareLayer(a.Pad.Layers, b.Pad.Layers) {
-				continue
-			}
-			maskGap := polygonDistance(a.Polygon, b.Polygon) - float64(a.Pad.SolderMaskExpansionNM+b.Pad.SolderMaskExpansionNM)
-			if maskGap < float64(def.Rules.MinSolderMaskSliverNM) {
-				add("SOLDER_MASK_SLIVER", "error", "Solder-mask web between pads is below the manufacturing rule", a.ComponentID+":"+a.Pad.ID, b.ComponentID+":"+b.Pad.ID)
-			}
-		}
-	}
-
-	for index, via := range def.Vias {
-		if via.DrillNM > 0 && (via.DiameterNM-via.DrillNM)/2 < def.Rules.MinAnnularRingNM {
-			add("VIA_ANNULAR_RING", "error", "Via annular ring is below the manufacturing rule", via.ID)
-		}
-		if !pointInPolygonOrBoundary(Point{XNM: via.XNM, YNM: via.YNM}, board) || pointToPolygonEdgeDistance(Point{XNM: via.XNM, YNM: via.YNM}, board) < float64(via.DiameterNM/2+def.Rules.MinEdgeClearanceNM) {
-			add("VIA_POLYGON_EDGE_CLEARANCE", "error", "Via violates the polygonal board outline clearance", via.ID)
-		}
-		for otherIndex := index + 1; otherIndex < len(def.Vias); otherIndex++ {
-			other := def.Vias[otherIndex]
-			if via.NetID == other.NetID || !viaLayerOverlap(def, via, other) {
-				continue
-			}
-			minimum := float64(via.DiameterNM+other.DiameterNM)/2 + float64(def.Rules.MinClearanceNM)
-			if pointDistance(Point{XNM: via.XNM, YNM: via.YNM}, Point{XNM: other.XNM, YNM: other.YNM}) < minimum {
-				add("VIA_CLEARANCE", "error", "Different-net vias violate copper clearance", via.ID, other.ID)
-			}
-		}
-		for _, trace := range def.Traces {
-			if via.NetID == trace.NetID || !layerBetween(def, trace.Layer, via.FromLayer, via.ToLayer) {
-				continue
-			}
-			minimum := float64(via.DiameterNM+trace.WidthNM)/2 + float64(def.Rules.MinClearanceNM)
-			if pointToTraceDistance(Point{XNM: via.XNM, YNM: via.YNM}, trace) < minimum {
-				add("VIA_TRACE_CLEARANCE", "error", "Trace violates clearance to a different-net via", via.ID, trace.ID)
-			}
-		}
-		for _, pad := range pads {
-			if via.NetID == pad.NetID || !layerBetweenAny(def, pad.Pad.Layers, via.FromLayer, via.ToLayer) {
-				continue
-			}
-			if pointToPolygonDistance(Point{XNM: via.XNM, YNM: via.YNM}, pad.Polygon)-float64(via.DiameterNM)/2 < float64(def.Rules.MinClearanceNM) {
-				add("VIA_PAD_CLEARANCE", "error", "Via violates clearance to a different-net pad", via.ID, pad.ComponentID+":"+pad.Pad.ID)
-			}
-		}
-	}
 	return checks
 }
 
@@ -209,22 +149,4 @@ func pointInPolygonOrBoundary(point Point, polygon []Point) bool {
 		return true
 	}
 	return pointToPolygonEdgeDistance(point, polygon) < 1
-}
-
-func viaLayerOverlap(def *Definition, a, b Via) bool {
-	for _, layer := range def.Board.Layers {
-		if layer.Kind == "copper" && layerBetween(def, layer.ID, a.FromLayer, a.ToLayer) && layerBetween(def, layer.ID, b.FromLayer, b.ToLayer) {
-			return true
-		}
-	}
-	return false
-}
-
-func layerBetweenAny(def *Definition, layers []string, from, to string) bool {
-	for _, layer := range layers {
-		if layerBetween(def, layer, from, to) {
-			return true
-		}
-	}
-	return false
 }

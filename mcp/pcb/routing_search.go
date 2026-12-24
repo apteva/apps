@@ -30,7 +30,7 @@ const (
 	routeHard         = uint8(2)
 	routeObstacleSeg  = uint8(0) // segment or via disc with a radius
 	routeObstaclePad  = uint8(1) // exact pad polygon, clearance-checked
-	routeObstacleArea = uint8(2) // keepout or zone: the centreline may not enter
+	routeObstacleArea = uint8(2) // foreign pour: the centreline may not enter
 )
 
 // routeDirs lists the 8 headings clockwise from east (+y is down the board),
@@ -53,7 +53,8 @@ type autorouter struct {
 	w, h        int
 	history     map[int64]int32
 	widths      map[string]int64
-	boardPoly   []Point
+	copper      *copperModel
+	allLayers   []string // routed layers first, then the other copper layers
 
 	// Search storage, reused across searches with a generation stamp.
 	dense    bool
@@ -77,10 +78,14 @@ func newAutorouter(working *Definition, targets []Net, layers []string, options 
 	if r.h < 2 {
 		r.h = 2
 	}
-	if len(working.Board.Outline) >= 3 {
-		r.boardPoly = working.Board.Outline
+	r.copper = newCopperModel(working)
+	r.allPads = r.copper.pads
+	r.allLayers = append(r.allLayers, layers...)
+	for _, layer := range r.copper.layers {
+		if !containsString(layers, layer.ID) {
+			r.allLayers = append(r.allLayers, layer.ID)
+		}
 	}
-	r.allPads = routingPads(working)
 	r.pads = make([][]*placedPad, len(targets))
 	for ti, net := range targets {
 		r.pads[ti] = padsForRoutingNet(working, net, r.allPads)
@@ -214,11 +219,13 @@ type routeObstacle struct {
 	owner                  int32 // -1: fixed; otherwise the target index whose routed copper this is
 	a, b                   Point
 	radius                 float64
+	extra                  float64 // added to the query margin: a larger class clearance, or an edge, hole or keepout rule
 	poly                   []Point
 	minX, minY, maxX, maxY int64
 }
 
 func (o *routeObstacle) hits(p, q Point, margin float64) bool {
+	margin += o.extra
 	switch o.kind {
 	case routeObstacleSeg:
 		return segmentDistance(p, q, o.a, o.b) < o.radius+margin+routeEpsNM
@@ -283,27 +290,31 @@ func (r *autorouter) newNetContext(ti int) *routeNetContext {
 	c.traceMargin = c.width/2 + c.clearance
 	c.viaMargin = c.viaDiameter/2 + c.clearance
 	c.bw, c.bh = int(r.base.Board.WidthNM/routeBucketNM)+1, int(r.base.Board.HeightNM/routeBucketNM)+1
-	c.buckets = make([][][]int32, len(r.layers))
+	c.buckets = make([][][]int32, len(r.allLayers))
 	for li := range c.buckets {
 		c.buckets[li] = make([][]int32, c.bw*c.bh)
 	}
 	def := r.base
 	for _, pad := range r.allPads {
-		if pad.NetID == "" || pad.NetID == net.ID {
+		// Pads without a net are copper too: only the net's own are free.
+		if pad.NetID == net.ID {
 			continue
 		}
-		onPadLayer := func(layer string) bool { return containsString(pad.Pad.Layers, layer) }
-		c.add(routeObstacle{kind: routeObstaclePad, pad: true, owner: -1, poly: pad.Polygon}, onPadLayer)
+		onPadLayer := func(layer string) bool { return padOnLayer(pad.Pad, layer) }
+		c.add(routeObstacle{kind: routeObstaclePad, pad: true, owner: -1, poly: pad.Polygon, extra: c.classExtra(pad.NetID)}, onPadLayer)
+		if pad.NetID == "" {
+			continue
+		}
 		// The pad's own route will end at its centre with its net's trace
 		// width, so keep that disc clear as well as the pad polygon.
-		c.add(routeObstacle{kind: routeObstacleSeg, pad: true, owner: -1, a: pad.Center, b: pad.Center, radius: float64(r.netWidth(pad.NetID)) / 2}, onPadLayer)
+		c.add(routeObstacle{kind: routeObstacleSeg, pad: true, owner: -1, a: pad.Center, b: pad.Center, radius: float64(r.netWidth(pad.NetID)) / 2, extra: c.classExtra(pad.NetID)}, onPadLayer)
 	}
 	for _, keepout := range def.Keepouts {
 		kind := keepoutKind(keepout)
 		if kind != "antenna" && kind != "copper" && kind != "all" {
 			continue
 		}
-		c.add(routeObstacle{kind: routeObstacleArea, owner: -1, poly: keepout.Polygon}, func(layer string) bool { return keepout.Layer == "" || keepout.Layer == layer })
+		c.add(routeObstacle{kind: routeObstaclePad, owner: -1, poly: keepout.Polygon, extra: -float64(c.clearance)}, func(layer string) bool { return keepout.Layer == "" || keepout.Layer == layer })
 	}
 	for _, zone := range def.Zones {
 		if zone.NetID == net.ID {
@@ -311,13 +322,30 @@ func (r *autorouter) newNetContext(ti int) *routeNetContext {
 		}
 		c.add(routeObstacle{kind: routeObstacleArea, owner: -1, poly: zone.Polygon}, func(layer string) bool { return zone.Layer == layer })
 	}
+	// The board profile and bare holes are obstacles on every layer.
+	every := func(string) bool { return true }
+	edgeExtra := float64(def.Rules.MinEdgeClearanceNM - c.clearance)
+	profile := func(polygon []Point) {
+		for i, p := range polygon {
+			c.add(routeObstacle{kind: routeObstacleSeg, owner: -1, a: p, b: polygon[(i+1)%len(polygon)], extra: edgeExtra}, every)
+		}
+	}
+	profile(r.copper.outline)
+	for _, cutout := range r.copper.cutouts {
+		c.add(routeObstacle{kind: routeObstaclePad, owner: -1, poly: cutout, extra: edgeExtra}, every)
+	}
+	for i := range r.copper.holes {
+		if hole := &r.copper.holes[i]; hole.needsCopperGap() {
+			c.add(routeObstacle{kind: routeObstacleSeg, owner: -1, a: hole.shape.core[0], b: hole.shape.core[len(hole.shape.core)-1], radius: hole.shape.radius, extra: float64(def.Rules.MinCopperToHoleNM - c.clearance)}, every)
+		}
+	}
 	addCopper := func(traces []Trace, vias []Via, owner int32) {
 		for _, trace := range traces {
 			if trace.NetID == net.ID {
 				continue
 			}
 			for i := 1; i < len(trace.Points); i++ {
-				c.add(routeObstacle{kind: routeObstacleSeg, owner: owner, a: trace.Points[i-1], b: trace.Points[i], radius: float64(trace.WidthNM) / 2}, func(layer string) bool { return trace.Layer == layer })
+				c.add(routeObstacle{kind: routeObstacleSeg, owner: owner, a: trace.Points[i-1], b: trace.Points[i], radius: float64(trace.WidthNM) / 2, extra: c.classExtra(trace.NetID)}, func(layer string) bool { return trace.Layer == layer })
 			}
 		}
 		for _, via := range vias {
@@ -325,7 +353,7 @@ func (r *autorouter) newNetContext(ti int) *routeNetContext {
 				continue
 			}
 			center := Point{XNM: via.XNM, YNM: via.YNM}
-			c.add(routeObstacle{kind: routeObstacleSeg, owner: owner, a: center, b: center, radius: float64(via.DiameterNM) / 2}, func(layer string) bool { return layerBetween(def, layer, via.FromLayer, via.ToLayer) })
+			c.add(routeObstacle{kind: routeObstacleSeg, owner: owner, a: center, b: center, radius: float64(via.DiameterNM) / 2, extra: c.classExtra(via.NetID)}, every)
 		}
 	}
 	addCopper(def.Traces, def.Vias, -1)
@@ -340,6 +368,15 @@ func (r *autorouter) newNetContext(ti int) *routeNetContext {
 	c.edges = newRouteCache(nodes*4, r.dense)
 	c.viaSites = newRouteCache(int64(r.w)*int64(r.h), r.dense)
 	return c
+}
+
+// classExtra is how much more clearance another net's class asks for than the
+// net being routed.
+func (c *routeNetContext) classExtra(netID string) float64 {
+	if class := c.r.copper.classes[netID]; netID != "" && class != nil && class.ClearanceNM > c.clearance {
+		return float64(class.ClearanceNM - c.clearance)
+	}
+	return 0
 }
 
 func keepoutKind(keepout Keepout) string { return strings.ToLower(keepout.Kind) }
@@ -368,9 +405,12 @@ func (c *routeNetContext) add(o routeObstacle, onLayer func(string) bool) {
 		o.minX, o.minY = min(o.a.XNM, o.b.XNM)-pad, min(o.a.YNM, o.b.YNM)-pad
 		o.maxX, o.maxY = max(o.a.XNM, o.b.XNM)+pad, max(o.a.YNM, o.b.YNM)+pad
 	}
+	if grow := int64(math.Ceil(o.extra)); grow > 0 {
+		o.minX, o.minY, o.maxX, o.maxY = o.minX-grow, o.minY-grow, o.maxX+grow, o.maxY+grow
+	}
 	id := int32(len(c.obstacles))
 	placed := false
-	for li, layer := range c.r.layers {
+	for li, layer := range c.r.allLayers {
 		if !onLayer(layer) {
 			continue
 		}
@@ -437,8 +477,11 @@ func (c *routeNetContext) query(layer int, p, q Point, margin int64, ignorePads 
 	return status
 }
 
+// onBoard checks the inside of the board outline; margin includes the copper
+// clearance, which the edge rule replaces.
 func (c *routeNetContext) onBoard(p Point, margin int64) bool {
-	return inside(c.r.base.Board, p.XNM, p.YNM, margin)
+	rules := c.r.base.Rules
+	return inside(c.r.base.Board, p.XNM, p.YNM, margin-c.clearance+rules.MinEdgeClearanceNM) && pointInPolygonOrBoundary(p, c.r.copper.outline)
 }
 
 func (c *routeNetContext) nodeStatus(layer, x, y int) uint8 {
@@ -508,7 +551,7 @@ func (c *routeNetContext) moveStatus(layer, x, y, dir int) uint8 {
 }
 
 // viaStatus checks a via at a grid point with its own diameter on every
-// routed layer it spans, plus the board edge.
+// copper layer, plus the board edge.
 func (c *routeNetContext) viaStatus(x, y int) uint8 {
 	key := int64(y)*int64(c.r.w) + int64(x)
 	if status, ok := c.viaSites.get(key); ok {
@@ -518,10 +561,9 @@ func (c *routeNetContext) viaStatus(x, y int) uint8 {
 	status := routeFree
 	if !c.onBoard(p, c.viaMargin) {
 		status = routeHard
-	} else if poly := c.r.boardPoly; poly != nil && (!pointInPolygonOrBoundary(p, poly) || pointToPolygonEdgeDistance(p, poly) < float64(c.viaDiameter/2+c.r.base.Rules.MinEdgeClearanceNM)) {
-		status = routeHard
 	}
-	for layer := range c.r.layers {
+	// The drill passes every copper layer, also those not being routed.
+	for layer := range c.r.allLayers {
 		if status == routeHard {
 			break
 		}
@@ -533,7 +575,7 @@ func (c *routeNetContext) viaStatus(x, y int) uint8 {
 
 func (c *routeNetContext) viaQuery(x, y int, collect func(int32)) {
 	p := c.r.point(x, y)
-	for layer := range c.r.layers {
+	for layer := range c.r.allLayers {
 		c.query(layer, p, p, c.viaMargin, false, collect)
 	}
 }
@@ -550,8 +592,8 @@ func (c *routeNetContext) search(from, to *placedPad, relaxed bool, softPenalty 
 	// A route may only leave its start pad, and finish at its goal pad, on a
 	// copper layer that pad actually occupies. Pads with no declared layers
 	// keep the historical behaviour (any routing layer).
-	layerAllowed := func(padLayers []string, index int) bool {
-		return len(padLayers) == 0 || containsString(padLayers, r.layers[index])
+	layerAllowed := func(pad Pad, index int) bool {
+		return len(pad.Layers) == 0 || padOnLayer(pad, r.layers[index])
 	}
 	heuristic := func(x, y, layer int) int64 {
 		dx, dy := int64(absInt(x-c.gx)), int64(absInt(y-c.gy))
@@ -570,7 +612,7 @@ func (c *routeNetContext) search(from, to *placedPad, relaxed bool, softPenalty 
 	r.beginSearch()
 	started := false
 	for layer := range r.layers {
-		if layerAllowed(from.Pad.Layers, layer) && stubAllowed(from.Center, c.sx, c.sy, layer) {
+		if layerAllowed(from.Pad, layer) && stubAllowed(from.Center, c.sx, c.sy, layer) {
 			r.relax(r.node(layer, c.sx, c.sy)*routeDirStates+routeDirNone, -1, 0, heuristic(c.sx, c.sy, layer))
 			started = true
 		}
@@ -593,7 +635,7 @@ func (c *routeNetContext) search(from, to *placedPad, relaxed bool, softPenalty 
 		visited++
 		node, dir := item.state/routeDirStates, int(item.state%routeDirStates)
 		layer, x, y := r.decode(node)
-		if x == c.gx && y == c.gy && layerAllowed(to.Pad.Layers, layer) && stubAllowed(to.Center, c.gx, c.gy, layer) {
+		if x == c.gx && y == c.gy && layerAllowed(to.Pad, layer) && stubAllowed(to.Center, c.gx, c.gy, layer) {
 			return r.reconstruct(item.state), nil
 		}
 		for next := 0; next < 8; next += dirStep {

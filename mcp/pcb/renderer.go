@@ -48,10 +48,21 @@ func renderSVG(def *Definition) []byte {
 	b.WriteByte('\n')
 
 	// Filled copper is drawn below routed traces and footprints.
-	for _, zone := range def.Zones {
+	copper := newCopperModel(def)
+	for i, fill := range copper.zoneFills() {
+		zone := def.Zones[i]
 		color := layerColor(zone.Layer)
-		fmt.Fprintf(&b, `<polygon id="%s" points="%s" fill="%s" fill-opacity=".16" stroke="%s" stroke-opacity=".48" stroke-width=".10"><title>%s zone · %s</title></polygon>`, html.EscapeString(zone.ID), svgPoints(zone.Polygon), color, color, html.EscapeString(netNames[zone.NetID]), html.EscapeString(zone.Layer))
-		b.WriteByte('\n')
+		fmt.Fprintf(&b, `<g id="%s"><title>%s zone · %s</title>`, html.EscapeString(zone.ID), html.EscapeString(netNames[zone.NetID]), html.EscapeString(zone.Layer))
+		fmt.Fprintf(&b, `<polygon points="%s" fill="none" stroke="%s" stroke-opacity=".48" stroke-width=".10" stroke-dasharray=".6 .3"/>`, svgPoints(zone.Polygon), color)
+		// The filled shape is the copper the Gerber writer makes.
+		for _, island := range fill.Islands {
+			fmt.Fprintf(&b, `<path class="pour" d="%s`, svgLoop(island.Outer))
+			for _, hole := range island.Holes {
+				b.WriteString(svgLoop(hole))
+			}
+			fmt.Fprintf(&b, `" fill="%s" fill-opacity=".22" fill-rule="evenodd"/>`, color)
+		}
+		b.WriteString("</g>\n")
 	}
 	for _, keepout := range def.Keepouts {
 		fmt.Fprintf(&b, `<polygon id="%s" points="%s" fill="url(#keepout-pattern)" stroke="#fbbf24" stroke-width=".14" stroke-dasharray=".5 .3"><title>%s keepout</title></polygon>`, html.EscapeString(keepout.ID), svgPoints(keepout.Polygon), html.EscapeString(keepout.Kind))
@@ -99,12 +110,12 @@ func renderSVG(def *Definition) []byte {
 			} else {
 				rx := "0"
 				if shape == "roundrect" || shape == "oval" {
-					rx = mm(min64(pad.WidthNM, pad.HeightNM) / 4)
+					rx = mm(padCornerRadius(pad))
 				}
 				fmt.Fprintf(&b, `<rect x="%s" y="%s" width="%s" height="%s" rx="%s" fill="%s" stroke="#341d15" stroke-width=".07"><title>%s pad %s · pin %s</title></rect>`, mm(pad.XNM-pad.WidthNM/2), mm(pad.YNM-pad.HeightNM/2), mm(pad.WidthNM), mm(pad.HeightNM), rx, padColor, html.EscapeString(component.Designator), html.EscapeString(pad.ID), html.EscapeString(pad.PinID))
 			}
-			if pad.DrillNM > 0 {
-				fmt.Fprintf(&b, `<circle cx="%s" cy="%s" r="%s" fill="#071612" stroke="#f2dfae" stroke-width=".04"/>`, mm(pad.XNM), mm(pad.YNM), mm(pad.DrillNM/2))
+			if width, height := padDrillSize(pad); width > 0 {
+				fmt.Fprintf(&b, `<rect x="%s" y="%s" width="%s" height="%s" rx="%s" fill="#071612" stroke="#f2dfae" stroke-width=".04"/>`, mm(pad.XNM-width/2), mm(pad.YNM-height/2), mm(width), mm(height), mm(min64(width, height)/2))
 			}
 		}
 		fmt.Fprintf(&b, `<text x="%s" y="%s" transform="scale(1 -1)" text-anchor="middle" font-family="ui-monospace,monospace" font-size=".86" font-weight="700" fill="#f5f2ef" stroke="#090806" stroke-width=".08" paint-order="stroke">%s</text>`, mm(body.OffsetXNM), mm(-body.OffsetYNM-body.HeightNM/2-500_000), html.EscapeString(component.Designator))
@@ -114,6 +125,15 @@ func renderSVG(def *Definition) []byte {
 		}
 		fmt.Fprintf(&b, `<text x="%s" y="%s" transform="scale(1 -1)" text-anchor="middle" font-family="ui-sans-serif,sans-serif" font-size=".48" fill="#9f9993">%s</text><title>%s · %s · %s</title></g>`, mm(body.OffsetXNM), mm(-body.OffsetYNM+body.HeightNM/2+650_000), html.EscapeString(shortLabel(value, 24)), html.EscapeString(component.Designator), html.EscapeString(component.Name), html.EscapeString(component.Footprint))
 		b.WriteByte('\n')
+	}
+	// Holes in the board itself: milled cutouts and mounting holes.
+	for i, cutout := range copper.cutouts {
+		fmt.Fprintf(&b, `<polygon id="%s" points="%s" fill="#090806" stroke="#f97316" stroke-width=".12"><title>Cutout</title></polygon>`, html.EscapeString(copper.cutoutIDs[i]), svgPoints(cutout))
+	}
+	for i := range copper.holes {
+		if hole := &copper.holes[i]; hole.kind == "mounting hole" || hole.kind == "cutout" {
+			fmt.Fprintf(&b, `<polyline points="%s" fill="none" stroke="#f97316" stroke-width="%s" stroke-linecap="round"/><polyline points="%s" fill="none" stroke="#090806" stroke-width="%s" stroke-linecap="round"><title>%s</title></polyline>`, svgPoints([]Point{hole.shape.core[0], hole.shape.core[len(hole.shape.core)-1]}), trimFloat((2*hole.shape.radius+240_000)/1e6), svgPoints([]Point{hole.shape.core[0], hole.shape.core[len(hole.shape.core)-1]}), trimFloat(2*hole.shape.radius/1e6), html.EscapeString(capitalized(hole.name)))
+		}
 	}
 	b.WriteString("</g></g>\n")
 	// Native dimension marks make the artifact useful without a separate viewer.
@@ -145,8 +165,26 @@ func componentBody(component Component) Body {
 		return inferredBody(component)
 	}
 	body := *component.Body
-	if body.OffsetXNM == 0 && body.OffsetYNM == 0 && component.FootprintSpec != nil && strings.HasPrefix(component.FootprintSpec.Source, "apteva://library/") {
-		body.OffsetXNM, body.OffsetYNM = pointsCentre(component.FootprintSpec.Courtyard)
+	spec := component.FootprintSpec
+	if spec == nil || !strings.HasPrefix(spec.Source, "apteva://library/") {
+		return body
+	}
+	if spec.BodyCentre != nil {
+		if body.OffsetXNM == 0 && body.OffsetYNM == 0 {
+			body.OffsetXNM, body.OffsetYNM = spec.BodyCentre.XNM, spec.BodyCentre.YNM
+		}
+		return body
+	}
+	x, y := pointsCentre(spec.Courtyard)
+	if derived := body.OffsetXNM == 0 && body.OffsetYNM == 0 || body.OffsetXNM == x && body.OffsetYNM == y; derived {
+		body.OffsetXNM, body.OffsetYNM = x, y
+		// Some built-in parts are not centred in their courtyard.
+		if part, ok := builtinLibraryPart(spec.LibraryPartID); ok && part.Footprint.BodyCentre != nil {
+			body.OffsetXNM, body.OffsetYNM = part.Footprint.BodyCentre.XNM, -part.Footprint.BodyCentre.YNM
+			if component.Position.Side == "back" {
+				body.OffsetXNM = -body.OffsetXNM
+			}
+		}
 	}
 	return body
 }
@@ -161,6 +199,14 @@ func pointsCentre(points []Point) (int64, int64) {
 		minX, minY, maxX, maxY = min64(minX, p.XNM), min64(minY, p.YNM), max64(maxX, p.XNM), max64(maxY, p.YNM)
 	}
 	return (minX + maxX) / 2, (minY + maxY) / 2
+}
+
+// svgLoop is a closed path in millimetres.
+func svgLoop(points []Point) string {
+	if len(points) == 0 {
+		return ""
+	}
+	return "M" + strings.ReplaceAll(svgPoints(points), " ", "L") + "Z"
 }
 
 func svgPoints(points []Point) string {

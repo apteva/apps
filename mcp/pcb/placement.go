@@ -126,7 +126,34 @@ func placementInverse(pose Position, abs Point) Point {
 // moveRigid maps an absolute point attached to a component from its old pose
 // to its new pose.
 func moveRigid(from, to Position, abs Point) Point {
-	return placementTransform(to, placementInverse(from, abs))
+	local := placementInverse(from, abs)
+	if turnedOver(from, to) {
+		local.XNM = -local.XNM
+	}
+	return placementTransform(to, local)
+}
+
+// turnedOver reports a change of board side. The footprint is then mirrored
+// left to right, as mirrorComponent does.
+func turnedOver(from, to Position) bool { return (from.Side == "back") != (to.Side == "back") }
+
+// moveRotation is the rotation that goes with moveRigid.
+func moveRotation(from, to Position, udeg int64) int64 {
+	local := udeg - from.RotationUdeg
+	if turnedOver(from, to) {
+		local = -local
+	}
+	return normalizeRotation(local + to.RotationUdeg)
+}
+
+func otherOuterLayer(layer string) string {
+	switch layer {
+	case "F.Cu":
+		return "B.Cu"
+	case "B.Cu":
+		return "F.Cu"
+	}
+	return layer
 }
 
 func transformedRect(local placeRect, pose Position) placeRect {
@@ -363,7 +390,6 @@ func analyzePlacement(def *Definition, options PlacementOptions) PlacementAnalys
 	board := boardPolygon(def.Board)
 	bbox := pointsRect(board)
 	shapes := analysisShapes(def)
-	padNets := placementPadNets(def)
 	outline := func(s analysisShape) []Point {
 		if len(s.courtyard) >= 3 {
 			return s.courtyard
@@ -427,14 +453,6 @@ func analyzePlacement(def *Definition, options PlacementOptions) PlacementAnalys
 					if pointInPolygon(pad.Center, keepout.Polygon) {
 						add("PLACEMENT_KEEPOUT_PAD", "error", "Component pad enters a copper keepout", keepout.ID, id+":"+pad.Pad.ID)
 					}
-				}
-			}
-		}
-		for _, zone := range def.Zones {
-			for _, pad := range s.pads {
-				net := padNets[id+":"+pad.Pad.PinID]
-				if net != "" && net != zone.NetID && containsString(pad.Pad.Layers, zone.Layer) && pointInPolygon(pad.Center, zone.Polygon) {
-					add("PLACEMENT_ZONE_PAD", "error", "Pad lies inside a different-net copper zone", zone.ID, id+":"+pad.Pad.ID)
 				}
 			}
 		}
@@ -527,6 +545,7 @@ type placeItem struct {
 	original  Position
 	area      int64
 	tht       bool
+	opening   bool // has a panel opening on any face
 	failed    bool
 	relaxedSp bool
 }
@@ -628,13 +647,14 @@ func newPlacer(def *Definition, options PlacementOptions) (*placer, error) {
 	for _, id := range options.FixedComponentIDs {
 		fixed[id] = true
 	}
-	faces := map[string]string{}
+	faces, openings := map[string]string{}, map[string]bool{}
 	envelopes := map[string][]ComponentEnvelope{}
 	if def.Mechanical != nil {
 		for _, opening := range def.Mechanical.PanelOpenings {
 			if opening.ComponentID == "" {
 				continue
 			}
+			openings[opening.ComponentID] = true
 			switch opening.Face {
 			case "north", "south", "east", "west":
 				if _, ok := faces[opening.ComponentID]; !ok {
@@ -663,7 +683,7 @@ func newPlacer(def *Definition, options PlacementOptions) (*placer, error) {
 	}
 	owned := map[int]bool{}
 	for ci, component := range def.Components {
-		item := &placeItem{index: ci, id: component.ID, original: component.Position, face: faces[component.ID]}
+		item := &placeItem{index: ci, id: component.ID, original: component.Position, face: faces[component.ID], opening: openings[component.ID]}
 		item.movable = !component.Fixed && !fixed[component.ID] && (len(selected) == 0 || selected[component.ID])
 		points := []Point{}
 		body := componentBody(component)
@@ -749,17 +769,41 @@ func newPlacer(def *Definition, options PlacementOptions) (*placer, error) {
 }
 
 func (p *placer) occupancy(i int, pose Position) placeRect {
-	return transformedRect(p.items[i].local, pose)
+	return p.posedRect(i, p.items[i].local, pose)
+}
+
+// posedRect and posedPoint place local geometry, mirrored when the pose is on
+// the other side than the one the item was modelled on.
+func (p *placer) posedRect(i int, local placeRect, pose Position) placeRect {
+	if turnedOver(p.items[i].original, pose) {
+		local.MinX, local.MaxX = -local.MaxX, -local.MinX
+	}
+	return transformedRect(local, pose)
+}
+
+func (p *placer) posedPoint(i int, local Point, pose Position) Point {
+	if turnedOver(p.items[i].original, pose) {
+		local.XNM = -local.XNM
+	}
+	return placementTransform(pose, local)
+}
+
+// posedLayer is the layer that local geometry on layer ends up on.
+func (p *placer) posedLayer(i int, layer string, pose Position) string {
+	if turnedOver(p.items[i].original, pose) {
+		return otherOuterLayer(layer)
+	}
+	return layer
 }
 
 func (p *placer) padRect(i, pad int, pose Position) placeRect {
-	return transformedRect(p.items[i].pads[pad].rect, pose)
+	return p.posedRect(i, p.items[i].pads[pad].rect, pose)
 }
 
-func (p *placer) keepoutPolygon(k placeLocalKeepout, pose Position) []Point {
+func (p *placer) keepoutPolygon(i int, k placeLocalKeepout, pose Position) []Point {
 	out := make([]Point, len(k.polygon))
-	for i, point := range k.polygon {
-		out[i] = placementTransform(pose, point)
+	for n, point := range k.polygon {
+		out[n] = p.posedPoint(i, point, pose)
 	}
 	return out
 }
@@ -789,7 +833,7 @@ func (p *placer) itemHitsKeepout(i int, pose Position, occ placeRect, kind, laye
 	}
 	if keepoutBlocksCopper(kind) {
 		for pi, pad := range p.items[i].pads {
-			if layer != "" && !containsString(pad.layers, layer) {
+			if layer != "" && !containsString(pad.layers, p.posedLayer(i, layer, pose)) {
 				continue
 			}
 			if rectHitsPolygon(p.padRect(i, pi, pose), polygon) {
@@ -834,7 +878,7 @@ func (p *placer) feasible(i int, pose Position, spacing int64) bool {
 	}
 	ownPolygons := make([][]Point, len(item.keepouts))
 	for k, keepout := range item.keepouts {
-		ownPolygons[k] = p.keepoutPolygon(keepout, pose)
+		ownPolygons[k] = p.keepoutPolygon(i, keepout, pose)
 		for _, point := range ownPolygons[k] {
 			if !pointInPolygonOrBoundary(point, p.board) {
 				return false
@@ -851,19 +895,12 @@ func (p *placer) feasible(i int, pose Position, spacing int64) bool {
 			return false
 		}
 		for _, keepout := range p.items[j].keepouts {
-			if p.itemHitsKeepout(i, pose, occ, keepout.kind, keepout.layer, p.keepoutPolygon(keepout, other)) {
+			if p.itemHitsKeepout(i, pose, occ, keepout.kind, p.posedLayer(j, keepout.layer, other), p.keepoutPolygon(j, keepout, other)) {
 				return false
 			}
 		}
 		for k, keepout := range item.keepouts {
-			if p.itemHitsKeepout(j, other, otherOcc, keepout.kind, keepout.layer, ownPolygons[k]) {
-				return false
-			}
-		}
-	}
-	for _, zone := range p.def.Zones {
-		for pi, pad := range item.pads {
-			if pad.netID != "" && pad.netID != zone.NetID && containsString(pad.layers, zone.Layer) && rectHitsPolygon(p.padRect(i, pi, pose), zone.Polygon) {
+			if p.itemHitsKeepout(j, other, otherOcc, keepout.kind, p.posedLayer(i, keepout.layer, pose), ownPolygons[k]) {
 				return false
 			}
 		}
@@ -872,7 +909,7 @@ func (p *placer) feasible(i int, pose Position, spacing int64) bool {
 }
 
 func (p *placer) padCenter(i, pad int, pose Position) Point {
-	return placementTransform(pose, p.items[i].pads[pad].center)
+	return p.posedPoint(i, p.items[i].pads[pad].center, pose)
 }
 
 // constructiveCost is the weighted distance from each of the component's pads
@@ -951,9 +988,9 @@ func (p *placer) sideChoices(i int) []string {
 	if side != "back" {
 		side = "front"
 	}
-	// Placement only changes Position; it never mirrors pads onto the other
-	// copper layer. Only through-hole parts can therefore change side safely.
-	if p.opts.AllowBackSide && p.items[i].tht && p.items[i].face == "" {
+	// allow_back_side is for through-hole parts, whose pins reach both sides.
+	// A part with a panel opening stays on the side the panel expects.
+	if p.opts.AllowBackSide && p.items[i].tht && p.items[i].face == "" && !p.items[i].opening {
 		if side == "front" {
 			return []string{"front", "back"}
 		}
@@ -1634,6 +1671,9 @@ func placementAttachedOperations(def *Definition, from, to map[string]Position) 
 		for i, point := range keepout.Polygon {
 			moved.Polygon[i] = moveRigid(a, b, point)
 		}
+		if turnedOver(a, b) {
+			moved.Layer = otherOuterLayer(moved.Layer)
+		}
 		ops = append(ops, Operation{Type: "keepout.remove", KeepoutID: keepout.ID}, Operation{Type: "keepout.add", Keepout: &moved})
 	}
 	if def.Mechanical == nil {
@@ -1647,7 +1687,10 @@ func placementAttachedOperations(def *Definition, from, to map[string]Position) 
 			b := to[envelope.ComponentID]
 			point := moveRigid(a, b, Point{XNM: envelope.XNM, YNM: envelope.YNM})
 			envelope.XNM, envelope.YNM = point.XNM, point.YNM
-			envelope.RotationUdeg = normalizeRotation(envelope.RotationUdeg + b.RotationUdeg - a.RotationUdeg)
+			envelope.RotationUdeg = moveRotation(a, b, envelope.RotationUdeg)
+			if turnedOver(a, b) {
+				envelope.ZMinNM, envelope.ZMaxNM = def.Board.ThicknessNM-envelope.ZMaxNM, def.Board.ThicknessNM-envelope.ZMinNM
+			}
 			changed = true
 		}
 	}
@@ -1675,7 +1718,10 @@ func placementAttachedOperations(def *Definition, from, to map[string]Position) 
 			b := to[zone.OwnerID]
 			point := moveRigid(a, b, Point{XNM: zone.XNM, YNM: zone.YNM})
 			zone.XNM, zone.YNM = point.XNM, point.YNM
-			zone.RotationUdeg = normalizeRotation(zone.RotationUdeg + b.RotationUdeg - a.RotationUdeg)
+			zone.RotationUdeg = moveRotation(a, b, zone.RotationUdeg)
+			if turnedOver(a, b) {
+				zone.ZMinNM, zone.ZMaxNM = def.Board.ThicknessNM-zone.ZMaxNM, def.Board.ThicknessNM-zone.ZMinNM
+			}
 			changed = true
 		}
 	}

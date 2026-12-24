@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -70,6 +71,35 @@ type PlacementRow struct {
 	Mount       string  `json:"mount"` // smd | tht
 }
 
+var bareBoardDesignator = regexp.MustCompile(`^(?i:TP|MH|H)\d+$`)
+
+// bareBoardFeature marks test points and mounting holes (TP1, MH2, H3): one
+// contact and no part number, so nothing is mounted. Any other designator
+// starting with H (HDR1, HS1) and any part with more contacts is a real part.
+func bareBoardFeature(c Component) bool {
+	pins := map[string]bool{}
+	for _, pad := range c.Pads {
+		if !pad.NonPlated {
+			pins[pad.PinID] = true
+		}
+	}
+	return len(pins) <= 1 && strings.TrimSpace(c.MPN) == "" && bareBoardDesignator.MatchString(strings.TrimSpace(c.Designator))
+}
+
+// assemblyChecks names the components that the pick-and-place file and the
+// assembly BOM leave out.
+func assemblyChecks(def *Definition) []Check {
+	checks := []Check{}
+	for _, c := range def.Components {
+		if len(c.Pads) == 0 && c.Footprint != "" { // without a footprint: FOOTPRINT_MISSING
+			checks = append(checks, Check{Code: "ASSEMBLY_PART_SKIPPED", Severity: "warning", Message: fmt.Sprintf("%s has no pads, so it is not in the placement file or the assembly BOM. Place it from the library or add its pads", c.Designator), ObjectIDs: []string{c.ID}})
+		} else if len(c.Pads) > 0 && bareBoardFeature(c) {
+			checks = append(checks, Check{Code: "ASSEMBLY_PART_SKIPPED", Severity: "info", Message: fmt.Sprintf("%s is a test point or mounting hole, so it is not in the placement file or the assembly BOM. Set its mpn if a part must be mounted", c.Designator), ObjectIDs: []string{c.ID}})
+		}
+	}
+	return checks
+}
+
 // placementRows lists every component that an assembler places: anything
 // with copper pads. Test points and mounting holes without an MPN are left to
 // the fab's bare-board process and excluded. Coordinates are the part
@@ -82,8 +112,7 @@ func placementRows(def *Definition) []PlacementRow {
 		if len(c.Pads) == 0 {
 			continue
 		}
-		upper := strings.ToUpper(c.Designator)
-		if (strings.HasPrefix(upper, "TP") || strings.HasPrefix(upper, "MH") || strings.HasPrefix(upper, "H")) && strings.TrimSpace(c.MPN) == "" {
+		if bareBoardFeature(c) {
 			continue
 		}
 		mount := "smd"

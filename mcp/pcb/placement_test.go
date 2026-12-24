@@ -95,7 +95,7 @@ func TestPlacementAcceptanceDHT22AutoPlaceThenRoute(t *testing.T) {
 	all := routingPads(placed)
 	for _, net := range placed.Nets {
 		pads := padsForRoutingNet(placed, net, all)
-		if len(pads) >= 2 && !netCopperConnected(placed, net.ID, pads) {
+		if len(pads) >= 2 && !newCopperModel(placed).padsConnected(net.ID) {
 			t.Errorf("net %s is not fully routed", net.ID)
 		}
 	}

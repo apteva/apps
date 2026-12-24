@@ -25,15 +25,20 @@ func mechanicalAssemblyTriangles(def *Definition) []solidTriangle {
 	return triangles
 }
 
+// prismTriangles extrudes an outline of any shape and direction. Every
+// triangle is counter-clockwise seen from outside.
 func prismTriangles(outline []Point, z0, z1 float64) []solidTriangle {
+	outline = cleanLoop(append([]Point(nil), outline...))
 	if len(outline) < 3 {
 		return nil
 	}
+	if signedArea(outline) < 0 {
+		outline = reversedPoints(outline)
+	}
 	point := func(p Point, z float64) solidPoint { return solidPoint{float64(p.XNM) / 1e6, float64(p.YNM) / 1e6, z} }
 	out := make([]solidTriangle, 0, len(outline)*4)
-	for i := 1; i+1 < len(outline); i++ {
-		out = append(out, solidTriangle{point(outline[0], z1), point(outline[i], z1), point(outline[i+1], z1)})
-		out = append(out, solidTriangle{point(outline[0], z0), point(outline[i+1], z0), point(outline[i], z0)})
+	for _, t := range triangulate(outline) {
+		out = append(out, solidTriangle{point(t[0], z1), point(t[1], z1), point(t[2], z1)}, solidTriangle{point(t[0], z0), point(t[2], z0), point(t[1], z0)})
 	}
 	for i := range outline {
 		j := (i + 1) % len(outline)
@@ -43,6 +48,39 @@ func prismTriangles(outline []Point, z0, z1 float64) []solidTriangle {
 	return out
 }
 
+// triangulate cuts ears off a simple counter-clockwise polygon.
+func triangulate(polygon []Point) [][3]Point {
+	cross := func(a, b, c Point) float64 {
+		return float64(b.XNM-a.XNM)*float64(c.YNM-a.YNM) - float64(b.YNM-a.YNM)*float64(c.XNM-a.XNM)
+	}
+	left := append([]Point(nil), polygon...)
+	out := make([][3]Point, 0, len(polygon))
+	for i, misses := 0, 0; len(left) > 3; {
+		n := len(left)
+		i %= n
+		a, b, c := left[(i+n-1)%n], left[i], left[(i+1)%n]
+		turn := cross(a, b, c)
+		ear := turn >= 0
+		for k := 0; ear && turn > 0 && k < n; k++ {
+			p := left[k]
+			if p == a || p == b || p == c {
+				continue
+			}
+			ear = cross(a, b, p) < 0 || cross(b, c, p) < 0 || cross(c, a, p) < 0
+		}
+		if !ear && misses < n {
+			i, misses = i+1, misses+1
+			continue
+		}
+		if turn != 0 {
+			out = append(out, [3]Point{a, b, c})
+		}
+		left = append(left[:i], left[i+1:]...)
+		misses = 0
+	}
+	return append(out, [3]Point{left[0], left[1], left[2]})
+}
+
 func orientedBoxTriangles(envelope ComponentEnvelope) []solidTriangle {
 	corners := orientedRectangleCorners(envelope)
 	z0, z1 := float64(envelope.ZMinNM)/1e6, float64(envelope.ZMaxNM)/1e6
@@ -50,7 +88,7 @@ func orientedBoxTriangles(envelope ComponentEnvelope) []solidTriangle {
 	faces := [][4]solidPoint{{p(0, z0), p(1, z0), p(2, z0), p(3, z0)}, {p(0, z1), p(3, z1), p(2, z1), p(1, z1)}, {p(0, z0), p(0, z1), p(1, z1), p(1, z0)}, {p(1, z0), p(1, z1), p(2, z1), p(2, z0)}, {p(2, z0), p(2, z1), p(3, z1), p(3, z0)}, {p(3, z0), p(3, z1), p(0, z1), p(0, z0)}}
 	out := make([]solidTriangle, 0, 12)
 	for _, face := range faces {
-		out = append(out, solidTriangle{face[0], face[1], face[2]}, solidTriangle{face[0], face[2], face[3]})
+		out = append(out, solidTriangle{face[0], face[2], face[1]}, solidTriangle{face[0], face[3], face[2]})
 	}
 	return out
 }

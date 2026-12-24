@@ -373,6 +373,11 @@ func builtinLibraryParts() []*LibraryPart {
 		Provenance: LibraryProvenance{Reference: "KiCad Connector_PinSocket_2.54mm:PinSocket_1x04_P2.54mm_Vertical; SSD1306 datasheet for the I2C address", Attribution: kicadAttribution},
 		Notes:      []string{"Some vendors swap GND and VCC on this header; check the module silkscreen before ordering.", "Most modules include I2C pull-ups and a 3.3 V regulator; VCC accepts 3.3-5 V on those boards."}}
 
+	// These bodies (the F.Fab outline upstream) are not centred in their
+	// courtyard, which is longer at the solder side.
+	usbc.Footprint.BodyCentre = &Point{}
+	qwiic.Footprint.BodyCentre = &Point{YNM: mm(0.45)}
+
 	ec11 := &LibraryPart{ID: "encoder-alps-ec11e-switch", Name: "Alps EC11E rotary encoder with push switch (vertical)", Category: "encoder", Description: "11 mm incremental rotary encoder with momentary push switch. A/B quadrature with C common; S1/S2 switch; two mounting tabs in plated slots.", Keywords: []string{"encoder", "rotary", "ec11", "knob", "switch"},
 		Value: "EC11E", Manufacturer: "Alps Alpine", DatasheetURL: "http://www.alps.com/prod/info/E/HTML/Encoder/Incremental/EC11/EC11E15204A3.html",
 		Footprint: fpFootprint("RotaryEncoder_Alps_EC11E-Switch_Vertical_H20mm", "tht", -1.5, -4.6, 16, 9.6, 12, 11.6, "${KICAD10_3DMODEL_DIR}/Rotary_Encoder.3dshapes/RotaryEncoder_Alps_EC11E-Switch_Vertical_H20mm.step",
@@ -386,6 +391,9 @@ func builtinLibraryParts() []*LibraryPart {
 		Pins:       []LibraryPin{lp("A", "A", "output", "quadrature A"), lp("B", "B", "output", "quadrature B"), lp("C", "C", "passive", "common"), lp("S1", "S1", "passive", "switch"), lp("S2", "S2", "passive", "switch"), lp("MP", "MP", "passive", "mounting tab")},
 		Provenance: LibraryProvenance{Reference: "KiCad Rotary_Encoder:RotaryEncoder_Alps_EC11E-Switch_Vertical_H20mm", Attribution: kicadAttribution},
 		Notes:      []string{"Mounting tabs: 2.8 x 1.5 mm plated slots in 3.2 x 2.0 mm pads; tie MP to GND for ESD.", "Exact EC11E variant (detents, shaft length) is chosen at sourcing; all share this land pattern."}}
+
+	// The body is centred between the mounting tabs.
+	ec11.Footprint.BodyCentre = &Point{XNM: mm(7.5), YNM: mm(2.5)}
 
 	relay := &LibraryPart{ID: "relay-srd-05vdc-sl-c", Name: "SRD-05VDC-SL-C 5 V SPDT power relay (THT)", Category: "relay", Description: "Sugar-cube 10 A SPDT relay, 5 V coil. Pins per Sanyou SRD Form C: 1 COM, 2 and 5 coil, 3 NO, 4 NC.", Keywords: []string{"relay", "spdt", "srd", "songle", "sanyou", "5v"},
 		Value: "SRD-05VDC-SL-C", Manufacturer: "Songle Relay", MPN: "SRD-05VDC-SL-C", DatasheetURL: "http://www.sanyourelay.ca/public/products/pdf/SRD.pdf",

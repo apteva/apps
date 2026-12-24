@@ -158,7 +158,7 @@ func panelizeFiles(def *Definition, options PanelOptions) (map[string][]byte, *P
 	if extras.EdgeContours != nil {
 		edges = extras.EdgeContours
 	}
-	report.Verification = verifyManufacturingFilesWith(panel, files, fabVerifyExpect{EdgeDraws: contourSegmentCount(edges)})
+	report.Verification = verifyManufacturingFilesWith(panel, files, fabVerifyExpect{Edges: edges, Fills: extras.Fills})
 	for name := range files {
 		report.Files = append(report.Files, name)
 	}
@@ -216,6 +216,8 @@ func buildPanel(def *Definition, o PanelOptions) (*Definition, *fabExtras, *Pane
 	cells := make([]panelRect, 0, o.Rows*o.Columns)
 	panel := &Definition{Schema: def.Schema, Name: def.Name + " panel", Rules: def.Rules, Board: Board{WidthNM: panelW, HeightNM: panelH, ThicknessNM: def.Board.ThicknessNM, Layers: append([]Layer(nil), def.Board.Layers...)}, Mechanical: &MechanicalSpec{Schema: mechanicalSchema, Datum: defaultMechanicalDatum()}}
 	hasBack := false
+	extras := &fabExtras{Fills: []zoneFill{}}
+	fills := zoneFills(def)
 	for row := 0; row < o.Rows; row++ {
 		for column := 0; column < o.Columns; column++ {
 			cx := x0 + int64(column)*(w+o.SpacingNM)
@@ -225,6 +227,9 @@ func buildPanel(def *Definition, o PanelOptions) (*Definition, *fabExtras, *Pane
 			report.Boards = append(report.Boards, PanelBoard{Row: row + 1, Column: column + 1, OffsetX: dx, OffsetY: dy, OriginX: cx, OriginY: cy, WidthNM: w, HeightNM: h})
 			if copyBoardIntoPanel(panel, def, fmt.Sprintf("-r%dc%d", row+1, column+1), dx, dy) {
 				hasBack = true
+			}
+			for _, fill := range fills {
+				extras.Fills = append(extras.Fills, fill.moved(dx, dy))
 			}
 		}
 	}
@@ -260,7 +265,6 @@ func buildPanel(def *Definition, o PanelOptions) (*Definition, *fabExtras, *Pane
 		}
 	}
 
-	extras := &fabExtras{}
 	if !tabs {
 		if len(def.Board.Outline) >= 3 || def.Board.CornerRadiusNM > 0 {
 			report.Warnings = append(report.Warnings, "V-score breaks boards along straight lines: rounded or shaped board corners are not reproduced; use separation=tabs to keep the board profile")
