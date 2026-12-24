@@ -176,7 +176,7 @@ func suggestRoutes(def *Definition, options RouteOptions) (*RoutePlan, error) {
 	failures := map[int]string{}
 	for ti, net := range targets {
 		pads := r.pads[ti]
-		if len(pads) < 2 || (!options.ReplaceExisting && netCopperConnected(working, net.ID, pads)) {
+		if len(pads) < 2 || (!options.ReplaceExisting && r.copper.padsConnected(net.ID)) {
 			skipped[ti] = true
 		}
 	}
@@ -539,7 +539,7 @@ func (r *autorouter) shadowRoute(src, dst int) *routeNetResult {
 		if !ctx.onBoard(center, ctx.viaMargin) {
 			return nil
 		}
-		for layer := range r.layers {
+		for layer := range r.allLayers {
 			if ctx.query(layer, center, center, ctx.viaMargin, false, nil) != routeFree {
 				return nil
 			}
@@ -869,6 +869,11 @@ func routePathOperations(def *Definition, netID string, path []routeGridState, s
 		points []Point
 	}{layer: layers[path[0].Layer], points: []Point{start}}
 	vias := []Via{}
+	// Drills go through the whole board, so a via always spans it.
+	top, bottom := layers[0], layers[len(layers)-1]
+	if copper := copperLayers(def); len(copper) > 1 {
+		top, bottom = copper[0].ID, copper[len(copper)-1].ID
+	}
 	for i := 1; i < len(path); i++ {
 		previous, state := path[i-1], path[i]
 		point := routePathGridPoint(path, i, gridNM)
@@ -880,7 +885,7 @@ func routePathOperations(def *Definition, netID string, path []routeGridState, s
 			segments = append(segments, current)
 			viaID := uniqueViaID(def, fmt.Sprintf("%s-v%d", base, viaSeq))
 			viaSeq++
-			vias = append(vias, Via{ID: viaID, NetID: netID, XNM: transition.XNM, YNM: transition.YNM, DiameterNM: viaDiameter, DrillNM: viaDrill, FromLayer: layers[previous.Layer], ToLayer: layers[state.Layer]})
+			vias = append(vias, Via{ID: viaID, NetID: netID, XNM: transition.XNM, YNM: transition.YNM, DiameterNM: viaDiameter, DrillNM: viaDrill, FromLayer: top, ToLayer: bottom})
 			current = struct {
 				layer  string
 				points []Point

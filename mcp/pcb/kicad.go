@@ -126,12 +126,28 @@ func renderKiCadPCB(def *Definition) []byte {
 		}
 		f("  (via%s (at %.6f %.6f) (size %.6f) (drill %.6f) (layers \"%s\" \"%s\") (net %d))\n", kind, nmMM(via.XNM), ky(via.YNM), nmMM(via.DiameterNM), nmMM(via.DrillNM), kicadEscape(via.FromLayer), kicadEscape(via.ToLayer), netNumber[via.NetID])
 	}
-	for _, zone := range def.Zones {
-		f("  (zone (net %d) (net_name \"%s\") (layer \"%s\") (hatch edge 0.5) (connect_pads (clearance %.6f)) (min_thickness 0.25) (polygon (pts", netNumber[zone.NetID], kicadEscape(netName(def, zone.NetID)), kicadEscape(zone.Layer), nmMM(max64(zone.ClearanceNM, def.Rules.MinClearanceNM)))
-		for _, point := range zone.Polygon {
+	model := newCopperModel(def)
+	points := func(list []Point) {
+		for _, point := range list {
 			f(" (xy %.6f %.6f)", nmMM(point.XNM), ky(point.YNM))
 		}
-		f(")))\n")
+	}
+	for index, fill := range model.zoneFills() {
+		zone := def.Zones[index]
+		f("  (zone (net %d) (net_name \"%s\") (layer \"%s\") (name \"%s\") (hatch edge 0.5)", netNumber[zone.NetID], kicadEscape(netName(def, zone.NetID)), kicadEscape(zone.Layer), kicadEscape(zone.ID))
+		// Zones listed first win where two meet, as in the native fill.
+		if priority := len(def.Zones) - 1 - index; priority > 0 {
+			f(" (priority %d)", priority)
+		}
+		f(" (connect_pads thru_hole_only (clearance %.6f)) (min_thickness %.6f) (filled_areas_thickness no) (fill yes (thermal_gap %.6f) (thermal_bridge_width %.6f)) (polygon (pts", nmMM(model.zoneClearance(&zone, &copperItem{})), nmMM(model.fillWidth()), nmMM(thermalGapNM), nmMM(thermalSpokeNM))
+		points(zone.Polygon)
+		f("))")
+		for i := range fill.Islands {
+			f(" (filled_polygon (layer \"%s\") (pts", kicadEscape(zone.Layer))
+			points(fill.Islands[i].path())
+			f("))")
+		}
+		f(")\n")
 	}
 	outline := boardPolygon(def.Board)
 	for index := range outline {

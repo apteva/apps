@@ -101,13 +101,13 @@ func sensorNodeExample() Definition {
 	}
 	def.Traces = []Trace{
 		{ID: "usb5v_feed", NetID: "usb5v", Layer: "F.Cu", WidthNM: 500_000, Points: []Point{{XNM: 9_000_000, YNM: 13_000_000}, {XNM: 9_000_000, YNM: 4_000_000}, {XNM: 11_000_000, YNM: 4_000_000}, {XNM: 15_000_000, YNM: 4_500_000}}},
-		{ID: "usb5v_en", NetID: "usb5v", Layer: "F.Cu", WidthNM: 300_000, Points: []Point{{XNM: 15_000_000, YNM: 4_500_000}, {XNM: 15_000_000, YNM: 5_500_000}}},
+		{ID: "usb5v_en", NetID: "usb5v", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 15_000_000, YNM: 4_500_000}, {XNM: 15_000_000, YNM: 5_500_000}}},
 		{ID: "v3v3_main", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 19_000_000, YNM: 4_500_000}, {XNM: 21_000_000, YNM: 4_500_000}, {XNM: 23_000_000, YNM: 9_000_000}, {XNM: 29_000_000, YNM: 9_000_000}, {XNM: 45_000_000, YNM: 9_000_000}, {XNM: 56_000_000, YNM: 9_000_000}}},
-		{ID: "v3v3_mcu", NetID: "v3v3", Layer: "F.Cu", WidthNM: 300_000, Points: []Point{{XNM: 26_000_000, YNM: 10_000_000}, {XNM: 26_000_000, YNM: 9_000_000}}},
-		{ID: "v3v3_r3", NetID: "v3v3", Layer: "F.Cu", WidthNM: 300_000, Points: []Point{{XNM: 45_000_000, YNM: 9_000_000}, {XNM: 45_000_000, YNM: 13_000_000}}},
-		{ID: "v3v3_r4", NetID: "v3v3", Layer: "F.Cu", WidthNM: 300_000, Points: []Point{{XNM: 56_000_000, YNM: 9_000_000}, {XNM: 55_000_000, YNM: 9_000_000}, {XNM: 55_000_000, YNM: 19_000_000}}},
-		{ID: "v3v3_sensor", NetID: "v3v3", Layer: "F.Cu", WidthNM: 300_000, Points: []Point{{XNM: 52_000_000, YNM: 16_000_000}, {XNM: 52_000_000, YNM: 9_000_000}}},
-		{ID: "v3v3_c3", NetID: "v3v3", Layer: "F.Cu", WidthNM: 300_000, Points: []Point{{XNM: 56_000_000, YNM: 12_000_000}, {XNM: 56_000_000, YNM: 9_000_000}}},
+		{ID: "v3v3_mcu", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 26_000_000, YNM: 10_000_000}, {XNM: 26_000_000, YNM: 9_000_000}}},
+		{ID: "v3v3_r3", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 45_000_000, YNM: 9_000_000}, {XNM: 45_000_000, YNM: 13_000_000}}},
+		{ID: "v3v3_r4", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 56_000_000, YNM: 9_000_000}, {XNM: 55_000_000, YNM: 9_000_000}, {XNM: 55_000_000, YNM: 19_000_000}}},
+		{ID: "v3v3_sensor", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 52_000_000, YNM: 16_000_000}, {XNM: 52_000_000, YNM: 9_000_000}}},
+		{ID: "v3v3_c3", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 56_000_000, YNM: 12_000_000}, {XNM: 56_000_000, YNM: 9_000_000}}},
 		{ID: "usb_dp", NetID: "usb_dp", Layer: "F.Cu", WidthNM: 250_000, Points: []Point{{XNM: 9_000_000, YNM: 17_650_000}, {XNM: 14_000_000, YNM: 17_650_000}, {XNM: 18_000_000, YNM: 17_650_000}, {XNM: 26_000_000, YNM: 17_650_000}}},
 		{ID: "usb_dm", NetID: "usb_dm", Layer: "F.Cu", WidthNM: 250_000, Points: []Point{{XNM: 9_000_000, YNM: 18_350_000}, {XNM: 14_000_000, YNM: 18_350_000}, {XNM: 18_000_000, YNM: 18_350_000}, {XNM: 26_000_000, YNM: 18_350_000}}},
 		{ID: "cc1", NetID: "cc1", Layer: "F.Cu", WidthNM: 250_000, Points: []Point{{XNM: 9_000_000, YNM: 20_000_000}, {XNM: 12_000_000, YNM: 20_000_000}, {XNM: 12_000_000, YNM: 27_000_000}}},
@@ -152,7 +152,7 @@ func sensorNodeExample() Definition {
 			}
 			viaPoint := Point{XNM: start.XNM + dx, YNM: start.YNM}
 			id := "gnd_" + component.ID + "_" + pad.ID
-			def.Traces = append(def.Traces, Trace{ID: id + "_trace", NetID: "gnd", Layer: "F.Cu", WidthNM: 300_000, Points: []Point{start, viaPoint}})
+			def.Traces = append(def.Traces, Trace{ID: id + "_trace", NetID: "gnd", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{start, viaPoint}})
 			def.Vias = append(def.Vias, Via{ID: id + "_via", NetID: "gnd", XNM: viaPoint.XNM, YNM: viaPoint.YNM, DiameterNM: 650_000, DrillNM: 300_000, FromLayer: "F.Cu", ToLayer: "B.Cu"})
 		}
 	}

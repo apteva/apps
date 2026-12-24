@@ -241,7 +241,7 @@ func TestPadShapesAreExact(t *testing.T) {
 		at("r", 0, Pad{Shape: "roundrect", WidthNM: 2_000_000, HeightNM: 1_000_000}),
 		at("t", 30_000_000, Pad{Shape: "oval", WidthNM: 2_000_000, HeightNM: 1_000_000}),
 	}
-	copper := string(renderCopperGerber(def, "F.Cu", "Copper,L1,Top"))
+	copper := string(renderCopperGerber(def, zoneFills(def), "F.Cu", "Copper,L1,Top"))
 	for _, want := range []string{"C,1.000000*%", "O,1.000000X2.000000*%", "G36*", "G03*"} {
 		if !strings.Contains(copper, want) {
 			t.Fatalf("copper lacks %q:\n%s", want, copper)

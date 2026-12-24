@@ -265,12 +265,6 @@ func validateDefinition(def *Definition) ValidationReport {
 		if len(trace.Points) < 2 {
 			add("TRACE_GEOMETRY", "error", "Trace must contain at least two points", trace.ID)
 		}
-		for _, p := range trace.Points {
-			if !inside(def.Board, p.XNM, p.YNM, def.Rules.MinEdgeClearanceNM) {
-				add("TRACE_EDGE_CLEARANCE", "error", "Trace violates board-edge clearance", trace.ID)
-				break
-			}
-		}
 	}
 
 	viaIDs := map[string]bool{}
@@ -298,25 +292,13 @@ func validateDefinition(def *Definition) ValidationReport {
 		if via.DrillNM <= 0 || via.DiameterNM <= via.DrillNM {
 			add("VIA_DIMENSIONS", "error", "Via diameter must exceed a positive drill diameter", via.ID)
 		}
-		if !inside(def.Board, via.XNM, via.YNM, via.DiameterNM/2+def.Rules.MinEdgeClearanceNM) {
-			add("VIA_EDGE_CLEARANCE", "error", "Via violates board-edge clearance", via.ID)
-		}
 	}
 
-	for i := 0; i < len(def.Traces); i++ {
-		for j := i + 1; j < len(def.Traces); j++ {
-			a, b := def.Traces[i], def.Traces[j]
-			if a.Layer != b.Layer || a.NetID == b.NetID {
-				continue
-			}
-			minimum := float64(a.WidthNM+b.WidthNM)/2 + float64(def.Rules.MinClearanceNM)
-			if tracesCloserThan(a, b, minimum) {
-				add("TRACE_CLEARANCE", "error", "Different nets violate copper clearance", a.ID, b.ID)
-			}
-		}
+	copper := newCopperModel(def)
+	for _, check := range validateManufacturing(copper) {
+		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
 	}
-
-	for _, check := range validateManufacturing(def) {
+	for _, check := range copperChecks(copper) {
 		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
 	}
 	for _, check := range validateProductionGeometry(def) {

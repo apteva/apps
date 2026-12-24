@@ -52,7 +52,7 @@ func assertNetsConnected(t *testing.T, def *Definition) {
 	t.Helper()
 	all := routingPads(def)
 	for _, net := range def.Nets {
-		if pads := padsForRoutingNet(def, net, all); len(pads) >= 2 && !netCopperConnected(def, net.ID, pads) {
+		if pads := padsForRoutingNet(def, net, all); len(pads) >= 2 && !newCopperModel(def).padsConnected(net.ID) {
 			t.Fatalf("net %s is not fully routed", net.ID)
 		}
 	}

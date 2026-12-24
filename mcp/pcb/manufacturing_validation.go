@@ -16,7 +16,8 @@ type placedPad struct {
 	NetID       string
 }
 
-func validateManufacturing(def *Definition) []Check {
+func validateManufacturing(m *copperModel) []Check {
+	def := m.def
 	checks := []Check{}
 	add := func(code, severity, message string, ids ...string) {
 		checks = append(checks, Check{Code: code, Severity: severity, Message: message, ObjectIDs: ids})
@@ -30,11 +31,7 @@ func validateManufacturing(def *Definition) []Check {
 		nets[net.ID] = net
 	}
 
-	components := map[string]Component{}
-	padsByNode := map[string][]*placedPad{}
-	allPads := []*placedPad{}
 	for _, component := range def.Components {
-		components[component.ID] = component
 		pinIDs := map[string]bool{}
 		for _, pin := range component.Pins {
 			pinIDs[pin.ID] = true
@@ -72,12 +69,12 @@ func validateManufacturing(def *Definition) []Check {
 					add("PAD_LAYER_INVALID", "error", "Pad layer is missing or is not copper", component.ID, pad.ID, layerID)
 				}
 			}
-			if pad.DrillNM > 0 {
-				if pad.DrillNM < def.Rules.MinDrillNM {
-					add("PAD_DRILL_TOO_SMALL", "error", "Pad drill is below the minimum drill rule", component.ID, pad.ID)
+			if width, height := padDrillSize(pad); width > 0 {
+				if smallest := min64(width, height); smallest < def.Rules.MinDrillNM {
+					add("PAD_DRILL_TOO_SMALL", "error", fmt.Sprintf("Pad %s.%s has a %s drill; the smallest allowed is %s", component.Designator, pad.ID, mmText(float64(smallest)), mmText(float64(def.Rules.MinDrillNM))), component.ID, pad.ID)
 				}
-				if padIsPlated(pad) && (min64(pad.WidthNM, pad.HeightNM)-pad.DrillNM)/2 < def.Rules.MinAnnularRingNM {
-					add("PAD_ANNULAR_RING", "error", "Pad annular ring is below the minimum rule", component.ID, pad.ID)
+				if ring := min64(pad.WidthNM-width, pad.HeightNM-height) / 2; padIsPlated(pad) && ring < def.Rules.MinAnnularRingNM {
+					add("PAD_ANNULAR_RING", "error", fmt.Sprintf("Pad %s.%s leaves %s of copper around its hole; %s is needed. Use a larger pad or a smaller hole", component.Designator, pad.ID, mmText(float64(ring)), mmText(float64(def.Rules.MinAnnularRingNM))), component.ID, pad.ID)
 				}
 			}
 			placed := placePad(component, pad)
@@ -91,106 +88,11 @@ func validateManufacturing(def *Definition) []Check {
 			if outside {
 				add("PAD_OUTSIDE_BOARD", "error", "Pad copper lies outside the board", component.ID, pad.ID)
 			}
-			allPads = append(allPads, placed)
-			padsByNode[component.ID+":"+pad.PinID] = append(padsByNode[component.ID+":"+pad.PinID], placed)
-		}
-	}
-
-	for _, net := range def.Nets {
-		geometricNodes := 0
-		netPads := []*placedPad{}
-		for _, node := range net.Nodes {
-			key := node.ComponentID + ":" + node.PinID
-			pads := padsByNode[key]
-			if len(pads) == 0 {
-				if component, ok := components[node.ComponentID]; ok && len(component.Pads) > 0 {
-					add("NET_PAD_MAPPING_MISSING", "error", "Net pin has no matching native footprint pad", net.ID, node.ComponentID, node.PinID)
-				}
-				continue
-			}
-			geometricNodes++
-			for _, pad := range pads {
-				pad.NetID = net.ID
-				netPads = append(netPads, pad)
-				if !padConnected(def, net.ID, pad) {
-					add("PAD_UNROUTED", "error", "Pad is not touched by a same-net trace or copper zone", net.ID, node.ComponentID, pad.Pad.ID)
-				}
-			}
-		}
-		if geometricNodes >= 2 && !netHasCopper(def, net.ID) {
-			add("NET_UNROUTED", "error", "Net has native pad geometry but no trace or copper zone", net.ID)
-		} else if geometricNodes >= 2 && !netCopperConnected(def, net.ID, netPads) {
-			add("NET_COPPER_DISCONNECTED", "error", "Same-net copper does not form one connected path between all pads", net.ID)
-		}
-	}
-
-	// Polygon-level pad clearance uses the actual rotated native land pattern,
-	// including sampled circles/ovals, rather than a circumscribed-radius proxy.
-	for i := 0; i < len(allPads); i++ {
-		for j := i + 1; j < len(allPads); j++ {
-			a, b := allPads[i], allPads[j]
-			// A netless pad (unconnected pin) still shorts a different-net pad
-			// it touches; pads of one pin on one part are never checked.
-			if a.NetID == b.NetID || !shareLayer(a.Pad.Layers, b.Pad.Layers) || a.ComponentID == b.ComponentID && a.PinID == b.PinID {
-				continue
-			}
-			if polygonDistance(a.Polygon, b.Polygon) < float64(def.Rules.MinClearanceNM) {
-				add("PAD_CLEARANCE", "error", "Different-net pads violate copper clearance", a.ComponentID+":"+a.Pad.ID, b.ComponentID+":"+b.Pad.ID)
-			}
-		}
-	}
-	for _, pad := range allPads {
-		for _, trace := range def.Traces {
-			if trace.NetID == pad.NetID || !containsString(pad.Pad.Layers, trace.Layer) {
-				continue
-			}
-			if tracePolygonDistance(trace, pad.Polygon)-float64(trace.WidthNM)/2 < float64(def.Rules.MinClearanceNM) {
-				add("PAD_TRACE_CLEARANCE", "error", "Trace violates clearance to a different-net pad", pad.ComponentID+":"+pad.Pad.ID, trace.ID)
-			}
-		}
-	}
-
-	for _, zone := range def.Zones {
-		if !idValid(zone.ID) {
-			add("ZONE_ID_INVALID", "error", "Copper zone has an invalid stable ID", zone.ID)
-		}
-		if _, ok := nets[zone.NetID]; !ok {
-			add("ZONE_NET_MISSING", "error", "Copper zone references a missing net", zone.ID, zone.NetID)
-		}
-		if layer, ok := layers[zone.Layer]; !ok || layer.Kind != "copper" {
-			add("ZONE_LAYER_INVALID", "error", "Copper zone layer is missing or not copper", zone.ID, zone.Layer)
-		}
-		if len(zone.Polygon) < 3 {
-			add("ZONE_GEOMETRY", "error", "Copper zone needs at least three polygon points", zone.ID)
-		}
-		for _, point := range zone.Polygon {
-			if !inside(def.Board, point.XNM, point.YNM, def.Rules.MinEdgeClearanceNM) {
-				add("ZONE_EDGE_CLEARANCE", "error", "Copper zone violates board-edge clearance", zone.ID)
-				break
-			}
-		}
-		for _, pad := range allPads {
-			if pad.NetID != zone.NetID && containsString(pad.Pad.Layers, zone.Layer) && pointInPolygon(pad.Center, zone.Polygon) {
-				add("ZONE_PAD_CLEARANCE", "error", "Copper zone overlaps a different-net pad", zone.ID, pad.ComponentID+":"+pad.Pad.ID)
-			}
-		}
-		for _, trace := range def.Traces {
-			if trace.Layer == zone.Layer && trace.NetID != zone.NetID && traceIntersectsPolygon(trace, zone.Polygon) {
-				add("ZONE_TRACE_CLEARANCE", "error", "Copper zone overlaps a different-net trace", zone.ID, trace.ID)
-			}
-		}
-	}
-	for i := 0; i < len(def.Zones); i++ {
-		for j := i + 1; j < len(def.Zones); j++ {
-			a, b := def.Zones[i], def.Zones[j]
-			if a.Layer == b.Layer && a.NetID != b.NetID && polygonsIntersect(a.Polygon, b.Polygon) {
-				add("ZONE_CLEARANCE", "error", "Different-net copper zones overlap", a.ID, b.ID)
-			}
 		}
 	}
 
 	for _, keepout := range def.Keepouts {
-		validateKeepout(def, keepout, allPads, &checks)
+		validateKeepout(m, keepout, &checks)
 	}
 	for _, pair := range def.DifferentialPairs {
 		validateDifferentialPair(def, pair, nets, &checks)
@@ -230,18 +132,13 @@ func padLocalPolygon(pad Pad) []Point {
 	return padLocalContour(local, 0).polygon()
 }
 
-func padConnected(def *Definition, netID string, pad *placedPad) bool {
-	for _, trace := range def.Traces {
-		if trace.NetID == netID && containsString(pad.Pad.Layers, trace.Layer) && tracePolygonDistance(trace, pad.Polygon) <= float64(trace.WidthNM)/2 {
-			return true
-		}
+// padDrillSize is the hole of a pad: the slot when one is given, else the
+// round drill.
+func padDrillSize(pad Pad) (width, height int64) {
+	if pad.DrillWidthNM > 0 && pad.DrillHeightNM > 0 {
+		return pad.DrillWidthNM, pad.DrillHeightNM
 	}
-	for _, zone := range def.Zones {
-		if zone.NetID == netID && containsString(pad.Pad.Layers, zone.Layer) && pointInPolygon(pad.Center, zone.Polygon) {
-			return true
-		}
-	}
-	return false
+	return pad.DrillNM, pad.DrillNM
 }
 
 func netHasCopper(def *Definition, netID string) bool {
@@ -281,84 +178,8 @@ func (u *unionFind) join(a, b int) {
 	}
 }
 
-func netCopperConnected(def *Definition, netID string, pads []*placedPad) bool {
-	traces, zones, vias := []Trace{}, []Zone{}, []Via{}
-	for _, trace := range def.Traces {
-		if trace.NetID == netID {
-			traces = append(traces, trace)
-		}
-	}
-	for _, zone := range def.Zones {
-		if zone.NetID == netID {
-			zones = append(zones, zone)
-		}
-	}
-	for _, via := range def.Vias {
-		if via.NetID == netID {
-			vias = append(vias, via)
-		}
-	}
-	traceBase, zoneBase, viaBase := len(pads), len(pads)+len(traces), len(pads)+len(traces)+len(zones)
-	u := newUnionFind(len(pads) + len(traces) + len(zones) + len(vias))
-	for pi, pad := range pads {
-		for ti, trace := range traces {
-			if containsString(pad.Pad.Layers, trace.Layer) && tracePolygonDistance(trace, pad.Polygon) <= float64(trace.WidthNM)/2 {
-				u.join(pi, traceBase+ti)
-			}
-		}
-		for zi, zone := range zones {
-			if containsString(pad.Pad.Layers, zone.Layer) && pointInPolygon(pad.Center, zone.Polygon) {
-				u.join(pi, zoneBase+zi)
-			}
-		}
-		for vi, via := range vias {
-			if shareLayer(pad.Pad.Layers, []string{via.FromLayer, via.ToLayer}) && pointDistance(pad.Center, Point{XNM: via.XNM, YNM: via.YNM}) <= padRadius(pad.Pad)+float64(via.DiameterNM)/2 {
-				u.join(pi, viaBase+vi)
-			}
-		}
-	}
-	for i := range traces {
-		for j := i + 1; j < len(traces); j++ {
-			if traces[i].Layer == traces[j].Layer && traceDistance(traces[i], traces[j]) <= float64(traces[i].WidthNM+traces[j].WidthNM)/2 {
-				u.join(traceBase+i, traceBase+j)
-			}
-		}
-		for zi, zone := range zones {
-			if traces[i].Layer == zone.Layer && traceIntersectsPolygon(traces[i], zone.Polygon) {
-				u.join(traceBase+i, zoneBase+zi)
-			}
-		}
-		for vi, via := range vias {
-			if layerBetween(def, traces[i].Layer, via.FromLayer, via.ToLayer) && pointToTraceDistance(Point{XNM: via.XNM, YNM: via.YNM}, traces[i]) <= float64(via.DiameterNM+traces[i].WidthNM)/2 {
-				u.join(traceBase+i, viaBase+vi)
-			}
-		}
-	}
-	for i := range zones {
-		for j := i + 1; j < len(zones); j++ {
-			if zones[i].Layer == zones[j].Layer && polygonsIntersect(zones[i].Polygon, zones[j].Polygon) {
-				u.join(zoneBase+i, zoneBase+j)
-			}
-		}
-		for vi, via := range vias {
-			if layerBetween(def, zones[i].Layer, via.FromLayer, via.ToLayer) && pointInPolygon(Point{XNM: via.XNM, YNM: via.YNM}, zones[i].Polygon) {
-				u.join(zoneBase+i, viaBase+vi)
-			}
-		}
-	}
-	if len(pads) < 2 {
-		return true
-	}
-	root := u.find(0)
-	for i := 1; i < len(pads); i++ {
-		if u.find(i) != root {
-			return false
-		}
-	}
-	return true
-}
-
-func validateKeepout(def *Definition, keepout Keepout, pads []*placedPad, checks *[]Check) {
+func validateKeepout(m *copperModel, keepout Keepout, checks *[]Check) {
+	def := m.def
 	add := func(code, severity, message string, ids ...string) {
 		*checks = append(*checks, Check{Code: code, Severity: severity, Message: message, ObjectIDs: ids})
 	}
@@ -374,17 +195,17 @@ func validateKeepout(def *Definition, keepout Keepout, pads []*placedPad, checks
 	checkCopper := kind == "antenna" || kind == "copper" || kind == "all"
 	checkComponents := kind == "antenna" || kind == "component" || kind == "all"
 	if checkCopper {
-		for _, trace := range def.Traces {
-			if keepout.Layer != "" && keepout.Layer != trace.Layer {
+		area := newCopperShape(0, keepout.Polygon...)
+		codes := [3]string{copperPad: "KEEPOUT_PAD", copperVia: "KEEPOUT_VIA", copperTrace: "KEEPOUT_TRACE"}
+		for _, item := range m.items {
+			if keepout.Layer != "" && item.layers&m.layerBit[keepout.Layer] == 0 {
 				continue
 			}
-			if traceIntersectsPolygon(trace, keepout.Polygon) {
-				add("KEEPOUT_TRACE", "error", "Copper trace enters a keepout", keepout.ID, trace.ID)
-			}
-		}
-		for _, via := range def.Vias {
-			if pointInPolygon(Point{XNM: via.XNM, YNM: via.YNM}, keepout.Polygon) {
-				add("KEEPOUT_VIA", "error", "Via enters a keepout", keepout.ID, via.ID)
+			for i := range item.shapes {
+				if s := &item.shapes[i]; s.boxGap(&area) < 0 && s.distance(&area) < 0 {
+					add(codes[item.kind], "error", fmt.Sprintf("Copper of %s enters the %s keepout %s. Move it out", item.name, kind, keepout.ID), keepout.ID, item.id)
+					break
+				}
 			}
 		}
 		for _, zone := range def.Zones {
@@ -393,14 +214,6 @@ func validateKeepout(def *Definition, keepout Keepout, pads []*placedPad, checks
 			}
 			if polygonsIntersect(zone.Polygon, keepout.Polygon) {
 				add("KEEPOUT_ZONE", "error", "Copper zone enters a keepout", keepout.ID, zone.ID)
-			}
-		}
-		for _, pad := range pads {
-			if keepout.Layer != "" && !containsString(pad.Pad.Layers, keepout.Layer) {
-				continue
-			}
-			if pointInPolygon(pad.Center, keepout.Polygon) {
-				add("KEEPOUT_PAD", "error", "Copper pad enters a keepout", keepout.ID, pad.ComponentID+":"+pad.Pad.ID)
 			}
 		}
 	}
