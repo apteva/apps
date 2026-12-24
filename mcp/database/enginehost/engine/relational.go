@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math"
 	"math/big"
 	"sort"
@@ -211,7 +212,7 @@ type relPair struct {
 }
 type relAlt struct {
 	pairs []relPair
-	index string
+	index *probeIndex
 }
 type relJoinPlan struct {
 	join    RelJoin
@@ -353,7 +354,9 @@ func (p *relChain) addJoin(j RelJoin, taken map[string]bool) (*relJoinPlan, erro
 			return nil, Invalid("a join alternative requires 1–%d pairs", maxExistsPairs)
 		}
 		alt := relAlt{}
-		for _, on := range g.On {
+		foreignFields := make([]string, len(g.On))
+		for i, on := range g.On {
+			foreignFields[i] = on.Foreign
 			local, e := p.view.field(on.Local)
 			if e != nil {
 				return nil, Invalid("join %s: %s must name an earlier alias.field", j.As, on.Local)
@@ -381,14 +384,11 @@ func (p *relChain) addJoin(j RelJoin, taken map[string]bool) (*relJoinPlan, erro
 			default:
 				return nil, Invalid("unknown join comparison %s", on.Comparison)
 			}
-			if alt.index == "" {
-				alt.index = leadingIndex(foreign, on.Foreign)
-			}
 			p.use(on.Local)
 			plan.use(on.Foreign)
 			alt.pairs = append(alt.pairs, relPair{on: on, local: local, foreign: remote})
 		}
-		if alt.index == "" {
+		if alt.index = newProbeIndex(foreign, foreignFields, j.Where); alt.index == nil {
 			return nil, fail("query_too_expensive", "join %s needs an index on %s starting with one of its related fields", j.As, foreign.Name)
 		}
 		plan.alts = append(plan.alts, alt)
@@ -523,8 +523,11 @@ func (j *relJoinPlan) matches(tx transaction, budget *relBudget, row Record, fir
 			if firstOnly {
 				limit = 1
 			}
-			var e error
-			rows, e = relProbeRows(tx, j.foreign, Query{Where: conjunction(terms), Select: j.fields, hint: alt.index}, limit, budget)
+			hint, e := alt.index.hint(tx, j.foreign, terms)
+			if e != nil {
+				return nil, e
+			}
+			rows, e = relProbeRows(tx, j.foreign, Query{Where: conjunction(terms), Select: j.fields, hint: hint}, limit, budget)
 			if e == nil {
 				e = j.state.failure()
 			}
@@ -996,7 +999,8 @@ func (x *RelExpr) evalChecked(view Collection, row Record) (any, error) {
 func relJSON(v any, path string) any {
 	if s, ok := v.(string); ok {
 		var parsed any
-		if decode([]byte(s), &parsed) != nil {
+		// The decoder alone would accept text after a complete value.
+		if !json.Valid([]byte(s)) || decode([]byte(s), &parsed) != nil {
 			return nil
 		}
 		v = parsed
@@ -1021,15 +1025,26 @@ func keysetFrom(c Collection, order []Order, values Record) *Filter {
 	return keysetFilter(c, &q, values)
 }
 
-// eachRoot reads the root records in order, in batches, on the tx's snapshot.
+// relBatchBytes bounds the rows of one larger root batch.
+const relBatchBytes = 8 << 20
+
+// eachRoot reads the root records in order, in batches, on the tx's snapshot. When
+// no index serves the order each batch reads every record left, so batches grow and
+// a long read takes a few passes instead of one per thousand rows.
 func eachRoot(tx transaction, c Collection, where *Filter, state *existsState, order []Order, fields []string, budget *relBudget, yield func(Record) (bool, error)) error {
 	var after Record
+	limit, grow := relBatch, plan(c, Query{Where: where, OrderBy: order}).Sort
 	for {
-		q := Query{Where: where, OrderBy: order, Select: fields, after: after, Limit: relBatch}
+		q := Query{Where: where, OrderBy: order, Select: fields, after: after, Limit: limit}
 		if after != nil {
 			q.Where = and(where, keysetFrom(c, order, after))
 		}
-		rows, e := tx.find(c, q, relBatch)
+		rows, e := tx.find(c, q, limit)
+		var known *Error
+		if limit > relBatch && errors.As(e, &known) && known.Code == "resource_limit" && state.failure() == nil {
+			limit, grow = relBatch, false
+			continue
+		}
 		if e == nil {
 			e = state.failure()
 		}
@@ -1045,8 +1060,16 @@ func eachRoot(tx transaction, c Collection, where *Filter, state *existsState, o
 				return e
 			}
 		}
-		if len(rows) < relBatch {
+		if len(rows) < limit {
 			return nil
+		}
+		if grow {
+			size := 0
+			for _, r := range rows {
+				size += retainedBytes(r) + 16
+			}
+			room := min(relBatchBytes, (relationalRetained-budget.retained)/4)
+			limit = max(relBatch, min(4*limit, room/(size/len(rows))))
 		}
 		last := rows[len(rows)-1]
 		after = Record{}
@@ -1910,11 +1933,14 @@ func executeRelatedReadMode(tx transaction, c Collection, r Request, key []byte,
 	where := r.Where
 	stream := Query{OrderBy: r.OrderBy}
 	var resume *Filter
+	// Only match decides a parent by its related records. Without it the page stops
+	// early and the total is an ordinary count.
+	countHere := r.Count && r.Match != nil
 	if after != nil {
 		// A total counts the parents before the cursor too, so only then is the
 		// resume position tested row by row.
 		resume = keysetFilter(c, &stream, after)
-		if !r.Count {
+		if !countHere {
 			where, resume = and(where, resume), nil
 		}
 	}
@@ -1954,7 +1980,7 @@ func executeRelatedReadMode(tx transaction, c Collection, r Request, key []byte,
 		}
 		if !onPage {
 			more = true
-			return r.Count, nil
+			return countHere, nil
 		}
 		output := parent
 		if len(r.Select) > 0 {
@@ -1967,7 +1993,7 @@ func executeRelatedReadMode(tx transaction, c Collection, r Request, key []byte,
 				return false, fail("resource_limit", "one record exceeds 4 MiB; lower the limit or select fewer fields")
 			}
 			more = true
-			return r.Count, nil
+			return countHere, nil
 		}
 		size += n
 		records = append(records, output)
@@ -1978,8 +2004,14 @@ func executeRelatedReadMode(tx transaction, c Collection, r Request, key []byte,
 		return nil, e
 	}
 	result := map[string]any{"records": records, "hasMore": more}
-	if r.Count {
+	if countHere || r.Count && after == nil && !more {
 		result["total"] = strconv.Itoa(matched)
+	} else if r.Count {
+		v, e := execute(tx, "count", Request{Collection: c.Name, Query: Query{Where: r.Where}}, key)
+		if e != nil {
+			return nil, e
+		}
+		result["total"] = v.(map[string]any)["count"]
 	}
 	if more && last != nil {
 		result["nextCursor"] = relCursor(c, r, last, key)
@@ -2024,8 +2056,7 @@ func relRat(v any) (*big.Rat, bool) {
 	case string:
 		return new(big.Rat).SetString(x)
 	case float64:
-		r := new(big.Rat).SetFloat64(x)
-		return r, r != nil
+		return exprRat(x)
 	case json.Number:
 		return new(big.Rat).SetString(x.String())
 	}
@@ -2080,7 +2111,7 @@ func relAggregateInput(tx transaction, c Collection, r *Request, budget *relBudg
 		},
 		finish: p.finish,
 		stream: func(yield func(Record) (bool, error)) error {
-			return relStream(tx, c, req, alias, state, p, budget, nil, false, yield)
+			return relStream(tx, c, req, alias, state, p, budget, nil, true, yield)
 		},
 	}, nil
 }
@@ -2159,7 +2190,7 @@ func relBranches(tx transaction, r *Request, budget *relBudget) (*relAggInput, e
 				if stopped {
 					return nil
 				}
-				e := relStream(tx, b.c, b.req, b.alias, b.state, b.p, budget, nil, false, func(row Record) (bool, error) {
+				e := relStream(tx, b.c, b.req, b.alias, b.state, b.p, budget, nil, true, func(row Record) (bool, error) {
 					out := project(row, b.names)
 					if len(r.Distinct) > 0 {
 						key := string(marshal(project(out, r.Distinct)))

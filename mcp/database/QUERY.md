@@ -88,7 +88,9 @@ remain available. Numeric expressions add `{op,args}`:
 | `and`, `or`, `not` | Boolean expressions; short-circuit, SQL-style nulls |
 | `round` | One numeric expression, plus `round: 0..12` and optional `roundMode` |
 
-Numeric string constants are exact decimal literals in this context. Arithmetic
+Numeric string constants are exact decimal literals in this context. A stored
+`number` counts as the decimal it is written as, so `0.3` equals the constant
+`0.3` and `1.005` rounds to `1.01` at two digits. Arithmetic
 rejects text fields; there is no implicit numeric parsing of stored text.
 Integer add/subtract/multiply results are checked at each operator. Constants
 must also fit int64 when integral. Overflow fails with `resource_limit`.
