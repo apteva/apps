@@ -99,19 +99,56 @@ func (a *App) runRankTrackingScheduler(_ context.Context, ctx *sdk.AppCtx) error
 	db := ctx.AppDB()
 	pid := projectScope(ctx)
 	settings, err := getRankTrackingSettings(db, pid)
-	if err != nil || !settings.Enabled {
+	if err != nil {
 		return err
 	}
 	now := time.Now().UTC()
+	if !settings.Enabled {
+		return releaseUnsentRefreshJobs(db, pid)
+	}
 	if err := createDueRefreshJobs(db, pid, settings, now); err != nil {
 		return err
 	}
 	return submitPendingRefreshJobs(ctx, pid, now)
 }
 
+// releaseUnsentRefreshJobs hands checks this project was going to pay for to
+// the projects waiting for them, because it turned tracking off. Nothing was
+// sent yet, so nothing was spent. The next project to run takes the check over.
+func releaseUnsentRefreshJobs(db *sql.DB, pid string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	const unsent = `SELECT id FROM serp_refresh_jobs
+		WHERE created_by_project_id = ? AND status = 'pending' AND provider_task_id = ''`
+	if _, err := tx.Exec(`UPDATE serp_trackers SET next_run_at = 0, updated_at = CURRENT_TIMESTAMP
+		WHERE enabled = 1 AND id IN (
+		  SELECT t.id FROM serp_refresh_jobs j
+		    JOIN serp_refresh_job_projects jp ON jp.job_id = j.id
+		    JOIN keywords k ON k.term_id = j.term_id AND k.project_id = jp.project_id
+		    JOIN serp_trackers t ON t.keyword_id = k.id AND t.provider = j.provider AND t.device = j.device
+		   WHERE j.id IN (`+unsent+`))`, pid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM serp_refresh_job_projects WHERE project_id = ? AND job_id IN (`+unsent+`)`, pid, pid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE serp_refresh_jobs SET status = 'budget_blocked',
+		last_error = 'the paying project turned rank tracking off', updated_at = CURRENT_TIMESTAMP
+		WHERE id IN (`+unsent+`)`, pid); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (a *App) runRankTrackingCollector(_ context.Context, ctx *sdk.AppCtx) error {
 	pid := projectScope(ctx)
 	now := time.Now().UTC()
+	if err := applyUndeliveredChecks(ctx.AppDB(), pid, now); err != nil {
+		ctx.Logger().Warn("seo: rank check not delivered, will retry", "err", err)
+	}
 	failRefreshJobs(ctx.AppDB(), `status = 'submitted' AND submitted_at < ?`,
 		[]any{now.Add(-24 * time.Hour).Unix()}, "DataForSEO queue task timed out after 24 hours", now)
 	var submitted int
@@ -135,17 +172,23 @@ func (a *App) runRankTrackingCollector(_ context.Context, ctx *sdk.AppCtx) error
 		return errors.New("automatic rank tracking requires DataForSEO")
 	}
 	jobs, err := loadRefreshJobs(ctx.AppDB(), `j.created_by_project_id = ? AND j.status = 'submitted'
-		  ORDER BY j.submitted_at, j.id LIMIT 50`, pid)
+		  ORDER BY j.updated_at, j.id LIMIT 50`, pid)
 	if err != nil {
 		return err
 	}
 	for _, job := range jobs {
 		response, cost, ready, err := collectDataForSEOSERPTask(ctx, dfs.connID, job.TaskID)
+		if permanent := (*taskFailedError)(nil); errors.As(err, &permanent) {
+			failRefreshJobs(ctx.AppDB(), `id = ? AND status = 'submitted'`, []any{job.ID}, err.Error(), now)
+			continue
+		}
 		if err != nil {
 			_, _ = ctx.AppDB().Exec(`UPDATE serp_refresh_jobs SET last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, err.Error(), job.ID)
 			continue
 		}
 		if !ready {
+			// Move to the back so a slow task never keeps others waiting.
+			_, _ = ctx.AppDB().Exec(`UPDATE serp_refresh_jobs SET updated_at = CURRENT_TIMESTAMP WHERE id = ?`, job.ID)
 			continue
 		}
 		if err := completeRefreshJob(ctx.AppDB(), job, response, cost); err != nil {
@@ -196,13 +239,13 @@ func getRankTrackingSettings(db *sql.DB, pid string) (rankTrackingSettings, erro
 
 func saveRankTrackingSettings(db *sql.DB, settings rankTrackingSettings) error {
 	if settings.MonthlyBudgetUSD < 0 {
-		return errors.New("monthly_budget_usd must be at least 0")
+		return invalidInputf("monthly_budget_usd must be at least 0")
 	}
 	if settings.DailyDepth < 10 || settings.DailyDepth > 100 || settings.WeeklyDepth < 10 || settings.WeeklyDepth > 100 {
-		return errors.New("daily_depth and weekly_depth must be between 10 and 100")
+		return invalidInputf("daily_depth and weekly_depth must be between 10 and 100")
 	}
 	if settings.WeeklyDepth < settings.DailyDepth {
-		return errors.New("weekly_depth must be greater than or equal to daily_depth")
+		return invalidInputf("weekly_depth must be greater than or equal to daily_depth")
 	}
 	_, err := db.Exec(`INSERT INTO serp_tracking_settings
 		(project_id, enabled, monthly_budget_usd, daily_depth, weekly_depth, updated_at)
@@ -425,15 +468,7 @@ func applyCompletedJobToProject(db *sql.DB, jobID int64, pid string) error {
 	if !snapshotID.Valid {
 		return nil
 	}
-	if err := applySERPToProject(db, pid, snapshotID.Int64); err != nil {
-		return err
-	}
-	rankings, err := snapshotRankingsForProject(db, pid, snapshotID.Int64)
-	if err != nil {
-		return err
-	}
-	logSpend(db, pid, fetchKindSERPTracking, jobs[0].Provider, strconv.FormatInt(jobs[0].TermID, 10), 1, true, nil)
-	return writeTrackerObservations(db, jobs[0], pid, snapshotID.Int64, rankings, time.Now().UTC().Unix())
+	return deliverCheck(db, jobs[0], pid, snapshotID.Int64, time.Now().UTC().Unix())
 }
 
 func setTrackerSchedule(db *sql.DB, trackers []dueTracker, now time.Time, lastError string) {
@@ -585,18 +620,36 @@ func collectDataForSEOSERPTask(ctx *sdk.AppCtx, connID int64, taskID string) (*p
 	if env.StatusCode != 20000 {
 		return nil, 0, false, fmt.Errorf("dataforseo queue collect: status %d: %s", env.StatusCode, env.StatusMsg)
 	}
-	if len(env.Tasks) == 0 || len(env.Tasks[0].Result) == 0 {
+	if len(env.Tasks) == 0 {
 		return nil, 0, false, nil
 	}
 	task := env.Tasks[0]
+	if task.StatusCode == 20000 && len(task.Result) == 0 {
+		return nil, task.Cost, false, nil
+	}
 	if task.StatusCode != 20000 {
-		if task.StatusCode == 20100 {
+		switch task.StatusCode {
+		case 20100, 40601, 40602: // created, handed over, in queue
 			return nil, task.Cost, false, nil
+		case 40102, 40103, 40400, 40401, 40403, 40501, 40502, 40503, 40506:
+			// No results, failed, missing, expired or rejected: asking again
+			// returns the same answer.
+			return nil, task.Cost, false, &taskFailedError{Code: task.StatusCode, Message: task.StatusMsg}
 		}
 		return nil, task.Cost, false, fmt.Errorf("dataforseo queue collect: task status %d: %s", task.StatusCode, task.StatusMsg)
 	}
 	taskRaw, _ := json.Marshal(task)
 	return &providerSERPResponse{Tool: "serp_organic_task_get", ResultRaw: task.Result[0], Raw: taskRaw}, task.Cost, true, nil
+}
+
+// taskFailedError is a queued DataForSEO task that will never have a result.
+type taskFailedError struct {
+	Code    int
+	Message string
+}
+
+func (e *taskFailedError) Error() string {
+	return fmt.Sprintf("DataForSEO task failed (%d): %s", e.Code, e.Message)
 }
 
 func completeRefreshJob(db *sql.DB, job refreshJob, response *providerSERPResponse, cost float64) error {
@@ -617,49 +670,118 @@ func completeRefreshJob(db *sql.DB, job refreshJob, response *providerSERPRespon
 	}
 	recordCompletedFetch(db, job.ProjectID, fetchKindSERP, strconv.FormatInt(job.TermID, 10), job.Provider, job.Device, job.Depth, now)
 
-	type linked struct {
-		pid, role string
+	if err := linkRefreshJobProject(db, job.ID, job.ProjectID, "payer", cost, time.Unix(now, 0)); err != nil {
+		return err
 	}
-	rows, err := db.Query(`SELECT project_id, role FROM serp_refresh_job_projects
-		WHERE job_id = ? AND role IN ('payer', 'joined') ORDER BY role DESC, project_id`, job.ID)
+	if _, err := db.Exec(`UPDATE serp_refresh_job_projects SET charged_usd = ? WHERE job_id = ? AND role = 'payer'`, cost, job.ID); err != nil {
+		return err
+	}
+	// Projects whose own budget blocked this check get the result too: another
+	// project paid for it, and it costs them nothing.
+	projects, err := queryStrings(db, `SELECT project_id FROM serp_refresh_job_projects
+		WHERE job_id = ? AND applied_at IS NULL ORDER BY role DESC, project_id`, job.ID)
 	if err != nil {
 		return err
 	}
-	projects := []linked{}
+	var failed []error
+	for _, pid := range projects {
+		// One project's failure must not keep the result from the others. The
+		// collector retries undelivered results.
+		if err := deliverCheck(db, job, pid, snapshotID, now); err != nil {
+			failed = append(failed, fmt.Errorf("deliver check %d to project %s: %w", job.ID, pid, err))
+		}
+	}
+	return errors.Join(failed...)
+}
+
+func queryStrings(db *sql.DB, query string, args ...any) ([]string, error) {
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
 	for rows.Next() {
-		var p linked
-		if err := rows.Scan(&p.pid, &p.role); err != nil {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			return nil, err
+		}
+		out = append(out, value)
+	}
+	return out, rows.Err()
+}
+
+// deliverCheck writes a finished check into one project: entities,
+// visibility and today's tracker observations. It is safe to repeat; spend is
+// logged once.
+func deliverCheck(db *sql.DB, job refreshJob, pid string, snapshotID, checkedAt int64) error {
+	if err := applySERPToProject(db, pid, snapshotID); err != nil {
+		return err
+	}
+	rankings, err := snapshotRankingsForProject(db, pid, snapshotID)
+	if err != nil {
+		return err
+	}
+	if err := writeTrackerObservations(db, job, pid, snapshotID, rankings, checkedAt); err != nil {
+		return err
+	}
+	res, err := db.Exec(`UPDATE serp_refresh_job_projects SET applied_at = ?
+		WHERE job_id = ? AND project_id = ? AND applied_at IS NULL`, time.Now().Unix(), job.ID, pid)
+	if err != nil {
+		return err
+	}
+	if first, _ := res.RowsAffected(); first == 0 {
+		return nil
+	}
+	var role string
+	var charged float64
+	if err := db.QueryRow(`SELECT role, charged_usd FROM serp_refresh_job_projects WHERE job_id = ? AND project_id = ?`,
+		job.ID, pid).Scan(&role, &charged); err != nil {
+		return err
+	}
+	var paid *float64
+	if role == "payer" {
+		paid = &charged
+	}
+	logSpend(db, pid, fetchKindSERPTracking, job.Provider, strconv.FormatInt(job.TermID, 10), 1, paid == nil, paid)
+	return nil
+}
+
+// applyUndeliveredChecks finishes deliveries that an error or a restart
+// interrupted. Checks older than a week are left alone.
+func applyUndeliveredChecks(db *sql.DB, pid string, now time.Time) error {
+	rows, err := db.Query(`SELECT j.id, j.snapshot_id, j.completed_at FROM serp_refresh_job_projects jp
+		JOIN serp_refresh_jobs j ON j.id = jp.job_id
+		WHERE jp.project_id = ? AND jp.applied_at IS NULL AND j.status = 'complete'
+		  AND j.snapshot_id IS NOT NULL AND j.completed_at >= ?
+		ORDER BY j.id LIMIT 100`, pid, now.AddDate(0, 0, -7).Unix())
+	if err != nil {
+		return err
+	}
+	type delivery struct{ jobID, snapshotID, completedAt int64 }
+	pending := []delivery{}
+	for rows.Next() {
+		var d delivery
+		if err := rows.Scan(&d.jobID, &d.snapshotID, &d.completedAt); err != nil {
 			rows.Close()
 			return err
 		}
-		projects = append(projects, p)
+		pending = append(pending, d)
 	}
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	if len(projects) == 0 {
-		projects = append(projects, linked{pid: job.ProjectID, role: "payer"})
-	}
-	for _, p := range projects {
-		if p.role == "payer" {
-			charged := cost
-			_, _ = db.Exec(`UPDATE serp_refresh_job_projects SET charged_usd = ? WHERE job_id = ? AND project_id = ?`, cost, job.ID, p.pid)
-			logSpend(db, p.pid, fetchKindSERPTracking, job.Provider, strconv.FormatInt(job.TermID, 10), 1, false, &charged)
-		} else {
-			logSpend(db, p.pid, fetchKindSERPTracking, job.Provider, strconv.FormatInt(job.TermID, 10), 1, true, nil)
+	var failed []error
+	for _, d := range pending {
+		jobs, err := loadRefreshJobs(db, `j.id = ?`, d.jobID)
+		if err == nil && len(jobs) > 0 {
+			err = deliverCheck(db, jobs[0], pid, d.snapshotID, d.completedAt)
 		}
-		if err := applySERPToProject(db, p.pid, snapshotID); err != nil {
-			return err
-		}
-		rankings, err := snapshotRankingsForProject(db, p.pid, snapshotID)
 		if err != nil {
-			return err
-		}
-		if err := writeTrackerObservations(db, job, p.pid, snapshotID, rankings, now); err != nil {
-			return err
+			failed = append(failed, err)
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 // writeTrackerObservations records today's rank for each of a project's
@@ -855,7 +977,7 @@ func (a *App) toolRankTrackersList(ctx *sdk.AppCtx, args map[string]any) (any, e
 func (a *App) toolRankHistory(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	trackerID := toInt64(args["tracker_id"])
 	if trackerID <= 0 {
-		return nil, errors.New("tracker_id required")
+		return nil, invalidInputf("tracker_id required")
 	}
 	return listRankHistory(ctx.AppDB(), projectScopeFromArgs(ctx, args), trackerID, int(toInt64(args["limit"])))
 }
@@ -1037,7 +1159,7 @@ func (a *App) handleRankTrackingSettings(w http.ResponseWriter, r *http.Request)
 
 func enableRankTracker(db *sql.DB, pid string, keywordID, entityID, domainID int64, provider, device, frequency string, dailyDepth, weeklyDepth int) (*rankTracker, error) {
 	if keywordID <= 0 {
-		return nil, errors.New("keyword_id required")
+		return nil, invalidInputf("keyword_id required")
 	}
 	settings, err := getRankTrackingSettings(db, pid)
 	if err != nil {
@@ -1054,14 +1176,14 @@ func enableRankTracker(db *sql.DB, pid string, keywordID, entityID, domainID int
 		device = "desktop"
 	}
 	if device != "desktop" && device != "mobile" {
-		return nil, errors.New("device must be desktop or mobile")
+		return nil, invalidInputf("device must be desktop or mobile")
 	}
 	if frequency == "" {
 		frequency = defaultTrackingFrequency
 	}
 	frequency = normalizeTrackingFrequency(frequency)
 	if frequency == "" {
-		return nil, errors.New("frequency must be daily, weekly, or monthly")
+		return nil, invalidInputf("frequency must be daily, weekly, or monthly")
 	}
 	if dailyDepth == 0 {
 		dailyDepth = settings.DailyDepth
@@ -1070,7 +1192,7 @@ func enableRankTracker(db *sql.DB, pid string, keywordID, entityID, domainID int
 		weeklyDepth = settings.WeeklyDepth
 	}
 	if dailyDepth < 10 || dailyDepth > 100 || weeklyDepth < dailyDepth || weeklyDepth > 100 {
-		return nil, errors.New("depths must be 10-100 and weekly_depth must be at least daily_depth")
+		return nil, invalidInputf("depths must be 10-100 and weekly_depth must be at least daily_depth")
 	}
 	keyword, err := getKeyword(db, pid, keywordID)
 	if err != nil {
@@ -1094,7 +1216,7 @@ func enableRankTracker(db *sql.DB, pid string, keywordID, entityID, domainID int
 		}
 	}
 	if entityID <= 0 {
-		return nil, errors.New("entity_id or domain_id required")
+		return nil, invalidInputf("entity_id or domain_id required")
 	}
 	entity, err := getSearchEntity(db, pid, entityID)
 	if err != nil {

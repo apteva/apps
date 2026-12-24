@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.0
+
+- Keyword ideas show volume, difficulty and CPC, with Add and Add all. SERP
+  searches and ideas say when a shared result was reused and offer a new fetch.
+- The keyword list shows and sorts by volume and difficulty; `keywords_list`
+  returns the metrics and accepts `sort`.
+- Bulk metric refreshes run in the background with a progress bar, estimate how
+  many keywords need data, and can be resumed after a failure.
+- `rankings_for_domain` returns `keyword_text`, so rankings show keyword names.
+- Tracked results are searched on the server; the Library can switch between
+  Google and YouTube; opportunities show up to 100.
+- Use theme colours the dashboard defines. Selected rows, active switches and
+  the backlink chart were invisible.
+- A finished rank check is delivered to each project separately and retried if
+  an error or restart interrupts it. Projects blocked by their own budget get
+  the result too when another project pays.
+- A project that turns tracking off hands its unsent checks to the projects
+  waiting for them. Failed DataForSEO tasks stop at once instead of being
+  polled for 24 hours, and a slow task no longer holds up the others.
+- Ideas are cached once per seed set whatever the limit; YouTube ideas respect
+  the provider; `serp_search` returns the requested depth; the 30-snapshot
+  history limit applies per provider and device.
+- The spend summary counts a bulk metrics batch as one provider call.
+- Missing records return 404 and invalid input returns 400 instead of 500.
+- Installs build from the release tag instead of the current `main`.
+
 ## 0.8.2
 
 - Read search volume, difficulty and CPC from DataForSEO's nested ranked-keyword

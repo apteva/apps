@@ -49,6 +49,9 @@ afterEach(async () => {
 async function mount() {
   await act(async () => { root.render(<SeoPanel appName="seo" installId={1} projectId="p" />); });
 }
+async function settle(ms: number) {
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+}
 async function click(text: string) {
   const button = Array.from(container.querySelectorAll("button")).find((b) => b.textContent?.trim() === text);
   expect(button).toBeDefined();
@@ -137,7 +140,8 @@ test("partial keyword refresh is successful and explains unavailable fields", as
 // React loads before happy-dom's globals exist, so DOM input events do not
 // reach onChange. Call the handler React attached instead.
 async function type(input: Element, value: string) {
-  const key = Object.keys(input).find((k) => k.startsWith("__reactProps$"))!;
+  // The key is shared by the whole tree; happy-dom hides it on <select>.
+  const key = [input, input.parentElement!].flatMap((el) => Object.keys(el)).find((k) => k.startsWith("__reactProps$"))!;
   await act(async () => { (input as any)[key].onChange({ target: { value } }); });
 }
 
@@ -207,4 +211,78 @@ test("a failed add keeps the form and shows the error", async () => {
   await click("Add site");
   expect(container.textContent).toContain("host is not valid");
   expect((container.querySelector('input[placeholder="example.com"]') as HTMLInputElement).value).toBe("bad host");
+});
+
+const metricJob = (over: object) => ({
+  id: 7, project_id: "p", provider: "dataforseo", search_engine: "google", location_id: 1, status: "running", phase: "volume",
+  total_keywords: 4, completed_keywords: 0, incomplete_keywords: 0, volume_completed: 2, difficulty_completed: 0,
+  volume_unavailable: 0, difficulty_unavailable: 0, created_at: 1, updated_at: 1, ...over,
+});
+
+test("a stopped bulk refresh can be resumed and is followed to the end", async () => {
+  let status = "failed";
+  delayed = (tool) => tool === "keyword-metric-jobs" ? Promise.resolve({ jobs: [metricJob({ status, last_error: "provider timeout" })] })
+    : tool === "resume" ? (status = "running", Promise.resolve({ job_id: 7 }))
+    : tool === "7" ? Promise.resolve(metricJob({ status: "completed", volume_completed: 4, difficulty_completed: 4 })) : undefined;
+  await mount();
+  await click("Keywords");
+  expect(container.textContent).toContain("provider timeout");
+  expect(container.textContent).toContain("25%");
+  await click("Resume");
+  expect(container.textContent).toContain("Refreshing 4 keywords");
+  await settle(1200);
+  expect(container.textContent).toContain("Refreshed metrics for 4 keywords");
+  expect(container.textContent).not.toContain("provider timeout");
+});
+
+test("a refresh the provider had no data for does not ask to be resumed", async () => {
+  delayed = (tool) => tool === "keyword-metric-jobs" ? Promise.resolve({ jobs: [metricJob({ status: "partial", phase: "provider_no_data" })] }) : undefined;
+  await mount();
+  await click("Keywords");
+  expect(Array.from(container.querySelectorAll("button")).some((b) => b.textContent === "Resume")).toBe(false);
+});
+
+test("keywords show metrics and sort by them", async () => {
+  const row = (id: number, text: string, volume: number | null, difficulty: number | null) =>
+    ({ id, text, volume, difficulty, location_id: 1, search_engine: "google", metrics_fetched_at: Math.floor(Date.now() / 1000) });
+  delayed = (tool) => tool === "keywords_list" ? Promise.resolve([row(1, "aa", null, null), row(2, "bb", 100, 60), row(3, "cc", 900, 70)]) : undefined;
+  await mount();
+  await click("Keywords");
+  const order = () => Array.from(container.querySelectorAll("button")).map((b) => b.textContent || "").filter((t) => /^(aa|bb|cc)/.test(t)).map((t) => t.slice(0, 2));
+  expect(order()).toEqual(["aa", "bb", "cc"]);
+  expect(container.textContent).toContain("Vol 900 · KD 70");
+  expect(container.textContent).toContain("1 of 3 have old or incomplete metrics");
+  const sort = container.querySelector('select[aria-label="Sort keywords"]')!;
+  await type(sort, "volume");
+  expect(order()).toEqual(["cc", "bb", "aa"]);
+  await type(sort, "difficulty");
+  expect(order()).toEqual(["bb", "cc", "aa"]);
+});
+
+test("ideas show metrics, can be added, and say when they were reused", async () => {
+  delayed = (tool) => tool === "locations" ? Promise.resolve({ locations: locales })
+    : tool === "keyword_ideas" ? Promise.resolve({ cache_hit: true, fetched_at: 100, items: [
+      { keyword: "idea", volume: 700, difficulty: 22, cpc: 1.5, term_id: 9, in_project: false },
+      { keyword: "old", term_id: 10, in_project: true }] }) : undefined;
+  await mount();
+  await click("Explorer");
+  await type(container.querySelector("textarea")!, "seed");
+  await click("Find Ideas");
+  expect(container.textContent).toContain("$1.50");
+  expect(container.textContent).toContain("Fetch new data");
+  await click("Add");
+  expect(requests.find((r) => r.tool === "keywords_add_from_library")?.args.term_ids).toEqual([9]);
+  expect(Array.from(container.querySelectorAll("button")).some((b) => b.textContent === "Add")).toBe(false);
+  await click("Fetch new data");
+  expect(requests.filter((r) => r.tool === "keyword_ideas").at(-1)?.args.force).toBe(true);
+});
+
+test("tracked results are searched on the server", async () => {
+  await mount();
+  await click("Explorer");
+  await click("Tracked results");
+  const before = requests.length;
+  await type(container.querySelector('input[placeholder="Find a tracked result"]')!, "acme");
+  await settle(400);
+  expect(requests.slice(before).map((r) => [r.tool, r.args.query])).toEqual([["entities_list", "acme"]]);
 });

@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: seo
 display_name: SEO
-version: 0.8.2
+version: 0.9.0
 description: |
   Generic SEO research workbench. Track domains, keywords, rankings,
   and backlinks; pull metrics from any provider behind one pluggable
@@ -103,6 +103,10 @@ description: |
         does not have, keeps check schedules when settings are saved, shows
         failed checks on trackers, pages long lists, and picks a sensible
         default locale in the panel.
+  v0.9.0: keyword ideas show volume, difficulty and CPC and can be added to
+        the project; keywords show and sort by metrics; bulk refreshes run in
+        the background with progress and Resume; finished rank checks reach
+        every waiting project even after an error; clearer HTTP errors.
 
 author: Apteva
 homepage: https://github.com/apteva/apps/tree/main/mcp/seo
@@ -169,7 +173,7 @@ provides:
     - { name: domains_remove, description: "Remove a domain from this project. Shared metrics, rankings, pages and backlinks stay for other projects. Args: id." }
     # ── keyword CRUD (v0.1) ─────────────────────────────────────────
     - { name: keywords_add,    description: "Add a keyword to track. Args: text (required), location_id or country_iso+language_code. No implicit locale fallback is applied." }
-    - { name: keywords_list,   description: "List keywords in this scope. Args: provider? (default binding; all for every provider), search_engine?, country_iso?, limit? (default 200, max 1000), offset?." }
+    - { name: keywords_list,   description: "List keywords in this scope. Args: provider? (default binding; all for every provider), search_engine?, country_iso?, sort? (text, volume, difficulty), limit? (default 200, max 1000), offset?. Rows carry the newest known volume, difficulty and cpc_usd." }
     - { name: keywords_get,    description: "Read one keyword plus its latest metrics snapshot. Args: id, provider? (default binding; all for newest across providers)." }
     - { name: keywords_remove, description: "Remove a keyword from this project. Shared metrics, volume history and SERPs stay for other projects. Args: id." }
     - { name: keyword_library_search, description: "Search the shared keyword library: every keyword any project has seen, with the latest volume, difficulty and CPC. Free; no provider call." }
@@ -197,7 +201,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: seo/v0.9.0
     entry: mcp/seo
   port: 8080
   health_check: /health

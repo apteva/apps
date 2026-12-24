@@ -314,8 +314,7 @@ func TestYouTubeIdeasFromCachedSERPs_UsesVideoRowsOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("youtubeIdeasFromCachedSERPs returned error: %v", err)
 	}
-	payload := got.(map[string]any)
-	items := payload["items"].([]*keywordIdea)
+	items := got["items"].([]*keywordIdea)
 	for _, item := range items {
 		if item.Keyword == "ultrahypnosis" {
 			t.Fatalf("channel title leaked into keyword ideas: %+v", item)
@@ -644,7 +643,7 @@ func TestCurrentRankingsForDomain_ExcludesOlderObservation(t *testing.T) {
 }
 
 func TestPruneSERPSnapshots_KeepsNewestThirty(t *testing.T) {
-	db := newSEOTestDB(t, "migrations/001_init.sql", "migrations/004_search_entities.sql")
+	db := newSEOTestDBThrough(t, "999")
 	if _, err := db.Exec(`INSERT INTO seo_locations
 		(provider, search_engine, location_code, location_name, country_iso, language_code, language_name)
 		VALUES ('dataforseo', 'google', 2840, 'United States', 'US', 'en', 'English')`); err != nil {
@@ -657,22 +656,31 @@ func TestPruneSERPSnapshots_KeepsNewestThirty(t *testing.T) {
 			t.Fatalf("insert snapshot: %v", err)
 		}
 	}
+	// Another provider's history must not count toward the limit.
+	if _, err := db.Exec(`INSERT INTO search_serp_snapshots
+		(search_engine, keyword_text, location_id, provider, ts, raw_json)
+		VALUES ('google', 'retention test', 1, 'yepapi', 1, '{}')`); err != nil {
+		t.Fatalf("insert snapshot: %v", err)
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pruneSERPSnapshots(tx, "google", "retention test", 1, 30); err != nil {
+	if err := pruneSERPSnapshots(tx, "google", "retention test", 1, "dataforseo", "desktop", 30); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	var count, oldest int64
-	if err := db.QueryRow(`SELECT COUNT(*), MIN(ts) FROM search_serp_snapshots`).Scan(&count, &oldest); err != nil {
+	if err := db.QueryRow(`SELECT COUNT(*), MIN(ts) FROM search_serp_snapshots WHERE provider = 'dataforseo'`).Scan(&count, &oldest); err != nil {
 		t.Fatal(err)
 	}
 	if count != 30 || oldest != 6 {
 		t.Fatalf("count=%d oldest=%d, want 30 and 6", count, oldest)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM search_serp_snapshots WHERE provider = 'yepapi'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("other provider snapshots = %d err=%v", count, err)
 	}
 }
 

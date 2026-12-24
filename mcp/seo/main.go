@@ -39,7 +39,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: seo
 display_name: SEO
-version: 0.8.2
+version: 0.9.0
 description: Generic SEO research workbench — locale-aware domains, keywords, rankings, backlinks behind one pluggable provider integration. A global install shares market data and a keyword library across projects.
 author: Apteva
 scopes: [project, global]
@@ -102,7 +102,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: seo/v0.9.0
     entry: mcp/seo
   port: 8080
   health_check: /health
@@ -359,12 +359,13 @@ func (a *App) mcpTools() []sdk.Tool {
 			}, []string{"text"}),
 			Handler: a.toolKeywordsAdd},
 		{Name: "keywords_list",
-			Description: "List keywords in this project scope. Args: provider? (default binding; all for every provider), search_engine? (google, youtube), country_iso? (filter), limit? (default 200, max 1000), offset?. When a page returns as many rows as limit, ask again with a higher offset.",
+			Description: "List keywords in this project scope. Args: provider? (default binding; all for every provider), search_engine? (google, youtube), country_iso? (filter), sort? (text default, volume highest first, difficulty lowest first), limit? (default 200, max 1000), offset?. Rows carry the newest known volume, difficulty and cpc_usd. When a page returns as many rows as limit, ask again with a higher offset.",
 			InputSchema: schemaObject(map[string]any{
 				"provider":      map[string]any{"type": "string", "enum": []string{"dataforseo", "yepapi", "all"}},
 				"search_engine": map[string]any{"type": "string"},
 				"country_iso":   map[string]any{"type": "string"},
 				"limit":         map[string]any{"type": "integer"},
+				"sort":          map[string]any{"type": "string", "enum": []string{"text", "volume", "difficulty"}},
 				"offset":        map[string]any{"type": "integer"},
 			}, nil),
 			Handler: a.toolKeywordsList},
@@ -524,6 +525,11 @@ type Keyword struct {
 	CountryISO   string `json:"country_iso"`
 	LanguageISO  string `json:"language_iso"`
 	CreatedAt    string `json:"created_at"`
+	// Newest shared metrics, filled in by keywords_list only.
+	Volume           *int64   `json:"volume,omitempty"`
+	Difficulty       *int64   `json:"difficulty,omitempty"`
+	CPCUSD           *float64 `json:"cpc_usd,omitempty"`
+	MetricsFetchedAt *int64   `json:"metrics_fetched_at,omitempty"`
 }
 
 type SEOLocation struct {
@@ -710,7 +716,7 @@ const locationSelectCols = `id, provider, search_engine, location_code, location
 
 func getLocation(db *sql.DB, id int64) (*SEOLocation, error) {
 	if id == 0 {
-		return nil, errors.New("location_id required")
+		return nil, invalidInputf("location_id required")
 	}
 	l, err := scanLocation(db.QueryRow(
 		`SELECT `+locationSelectCols+` FROM seo_locations WHERE id = ?`, id))
@@ -718,7 +724,7 @@ func getLocation(db *sql.DB, id int64) (*SEOLocation, error) {
 		return nil, err
 	}
 	if l == nil {
-		return nil, fmt.Errorf("location %d not found; sync provider locations first", id)
+		return nil, notFoundf("location %d not found; sync provider locations first", id)
 	}
 	if l.IsActive == 0 {
 		return nil, fmt.Errorf("location %d is inactive", id)
@@ -758,7 +764,7 @@ func resolveLocationFromArgs(db *sql.DB, args map[string]any, defaultID *int64) 
 	country := strings.ToUpper(strings.TrimSpace(strArg(args, "country_iso", "")))
 	lang := strings.ToLower(strings.TrimSpace(strArg(args, "language_code", strArg(args, "language_iso", ""))))
 	if country == "" || lang == "" {
-		return nil, errors.New("location_id or country_iso + language_code are required; sync provider locations first")
+		return nil, invalidInputf("location_id or country_iso + language_code are required; sync provider locations first")
 	}
 	if requestedProvider == "" {
 		requestedProvider = "dataforseo"
@@ -782,7 +788,7 @@ func resolveLocationFromArgs(db *sql.DB, args map[string]any, defaultID *int64) 
 
 func equivalentProviderLocation(db *sql.DB, source *SEOLocation, provider string) (*SEOLocation, error) {
 	if source == nil {
-		return nil, errors.New("source location required")
+		return nil, invalidInputf("source location required")
 	}
 	var country any
 	if source.CountryISO != nil && *source.CountryISO != "" {
@@ -812,10 +818,7 @@ func listLocations(db *sql.DB, args map[string]any) ([]SEOLocation, error) {
 	country := strings.ToUpper(strings.TrimSpace(strArg(args, "country_iso", "")))
 	lang := strings.ToLower(strings.TrimSpace(strArg(args, "language_code", strArg(args, "language_iso", ""))))
 	q := strings.ToLower(strings.TrimSpace(strArg(args, "q", "")))
-	limit := int(toInt64(args["limit"]))
-	if limit <= 0 || limit > 500 {
-		limit = 200
-	}
+	limit, offset := listPage(args)
 	sqlText := `SELECT ` + locationSelectCols + ` FROM seo_locations WHERE is_active = 1`
 	qargs := []any{}
 	if provider != "" {
@@ -839,8 +842,8 @@ func listLocations(db *sql.DB, args map[string]any) ([]SEOLocation, error) {
 		like := "%" + q + "%"
 		qargs = append(qargs, like, like, like)
 	}
-	sqlText += ` ORDER BY provider, search_engine, location_name, language_code LIMIT ?`
-	qargs = append(qargs, limit)
+	sqlText += ` ORDER BY provider, search_engine, location_name, language_code, id LIMIT ? OFFSET ?`
+	qargs = append(qargs, limit, offset)
 	rows, err := db.Query(sqlText, qargs...)
 	if err != nil {
 		return nil, err
@@ -867,7 +870,7 @@ func getDomain(db *sql.DB, pid string, id int64) (*Domain, error) {
 		   FROM domains WHERE id = ? AND project_id = ?`, id, pid,
 	).Scan(&d.ID, &d.ProjectID, &d.HostID, &d.Host, &d.Label, &defaultLoc, &d.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("domain %d not found", id)
+		return nil, notFoundf("domain %d not found", id)
 	}
 	if err != nil {
 		return nil, err
@@ -941,7 +944,7 @@ func getKeyword(db *sql.DB, pid string, id int64) (*Keyword, error) {
 		  WHERE k.id = ? AND k.project_id = ?`, id, pid,
 	).Scan(&k.ID, &k.ProjectID, &k.TermID, &k.SearchEngine, &k.Text, &k.LocationID, &k.CountryISO, &k.LanguageISO, &k.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("keyword %d not found", id)
+		return nil, notFoundf("keyword %d not found", id)
 	}
 	if err != nil {
 		return nil, err
@@ -975,11 +978,13 @@ func clampListLimit(limit int) int {
 	return min(limit, maxListLimit)
 }
 
-func listKeywordsPage(db *sql.DB, pid, provider, searchEngine, countryISO string, limit, offset int) ([]Keyword, error) {
+func listKeywordsPage(db *sql.DB, pid, provider, searchEngine, countryISO string, limit, offset int, sortBy ...string) ([]Keyword, error) {
 	limit = clampListLimit(limit)
 	sqlText := `SELECT k.id, k.project_id, COALESCE(k.term_id, 0), COALESCE(NULLIF(l.search_engine, ''), NULLIF(k.search_engine, ''), 'google') AS search_engine,
-	                   k.text, k.location_id, k.country_iso, k.language_iso, k.created_at
+	                   k.text, k.location_id, k.country_iso, k.language_iso, k.created_at,
+	                   t.volume, t.difficulty, t.cpc_usd, t.metrics_fetched_at
 	              FROM keywords k
+	              LEFT JOIN seo_terms t ON t.id = k.term_id
 	              LEFT JOIN seo_locations l ON l.id = k.location_id
 	             WHERE k.project_id = ?`
 	qargs := []any{pid}
@@ -995,7 +1000,19 @@ func listKeywordsPage(db *sql.DB, pid, provider, searchEngine, countryISO string
 		sqlText += ` AND k.country_iso = ?`
 		qargs = append(qargs, strings.ToUpper(countryISO))
 	}
-	sqlText += ` ORDER BY k.text, k.id LIMIT ? OFFSET ?`
+	order := ""
+	if len(sortBy) > 0 {
+		switch sortBy[0] {
+		case "", "text":
+		case "volume":
+			order = `t.volume IS NULL, t.volume DESC, `
+		case "difficulty":
+			order = `t.difficulty IS NULL, t.difficulty ASC, `
+		default:
+			return nil, invalidInputf("sort must be text, volume, or difficulty")
+		}
+	}
+	sqlText += ` ORDER BY ` + order + `k.text, k.id LIMIT ? OFFSET ?`
 	qargs = append(qargs, limit, offset)
 	rows, err := db.Query(sqlText, qargs...)
 	if err != nil {
@@ -1005,7 +1022,8 @@ func listKeywordsPage(db *sql.DB, pid, provider, searchEngine, countryISO string
 	out := []Keyword{}
 	for rows.Next() {
 		var k Keyword
-		if err := rows.Scan(&k.ID, &k.ProjectID, &k.TermID, &k.SearchEngine, &k.Text, &k.LocationID, &k.CountryISO, &k.LanguageISO, &k.CreatedAt); err != nil {
+		if err := rows.Scan(&k.ID, &k.ProjectID, &k.TermID, &k.SearchEngine, &k.Text, &k.LocationID, &k.CountryISO, &k.LanguageISO, &k.CreatedAt,
+			&k.Volume, &k.Difficulty, &k.CPCUSD, &k.MetricsFetchedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, k)
@@ -1057,7 +1075,7 @@ func latestKeywordMetrics(db *sql.DB, k *Keyword, provider string) (*KeywordMetr
 func (a *App) toolDomainsAdd(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	host := normaliseHost(strArg(args, "host", ""))
 	if host == "" {
-		return nil, errors.New("host required (e.g. 'nike.com' or 'https://www.nike.com')")
+		return nil, invalidInputf("host required (e.g. 'nike.com' or 'https://www.nike.com')")
 	}
 	label := strings.TrimSpace(strArg(args, "label", ""))
 	pid := projectScopeFromArgs(ctx, args)
@@ -1112,7 +1130,7 @@ func (a *App) toolDomainsList(ctx *sdk.AppCtx, args map[string]any) (any, error)
 func (a *App) toolDomainsGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["id"])
 	if id == 0 {
-		return nil, errors.New("id required")
+		return nil, invalidInputf("id required")
 	}
 	d, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
 	if err != nil {
@@ -1132,7 +1150,7 @@ func (a *App) toolDomainsGet(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 func (a *App) toolDomainsRemove(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["id"])
 	if id == 0 {
-		return nil, errors.New("id required")
+		return nil, invalidInputf("id required")
 	}
 	pid := projectScopeFromArgs(ctx, args)
 	if _, err := getDomain(ctx.AppDB(), pid, id); err != nil {
@@ -1147,7 +1165,7 @@ func (a *App) toolDomainsRemove(ctx *sdk.AppCtx, args map[string]any) (any, erro
 func (a *App) toolKeywordsAdd(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	text := normaliseKeyword(strArg(args, "text", ""))
 	if text == "" {
-		return nil, errors.New("text required")
+		return nil, invalidInputf("text required")
 	}
 	pid := projectScopeFromArgs(ctx, args)
 	db := ctx.AppDB()
@@ -1164,7 +1182,7 @@ func (a *App) toolKeywordsAdd(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		country = strings.ToUpper(*loc.CountryISO)
 	}
 	if country == "" {
-		return nil, fmt.Errorf("location %d has no country_iso; choose a country-scoped location for keyword metrics", loc.ID)
+		return nil, invalidInputf("location %d has no country_iso; choose a country-scoped location for keyword metrics", loc.ID)
 	}
 	lang := strings.ToLower(loc.LanguageCode)
 	id, err := insertKeywordRecord(db, pid, loc.SearchEngine, text, loc.ID, country, lang)
@@ -1212,13 +1230,14 @@ func (a *App) toolKeywordsList(ctx *sdk.AppCtx, args map[string]any) (any, error
 	if err != nil {
 		return nil, err
 	}
-	return listKeywordsPage(ctx.AppDB(), projectScopeFromArgs(ctx, args), provider, searchEngine, country, limit, offset)
+	return listKeywordsPage(ctx.AppDB(), projectScopeFromArgs(ctx, args), provider, searchEngine, country, limit, offset,
+		strings.ToLower(strings.TrimSpace(strArg(args, "sort", ""))))
 }
 
 func (a *App) toolKeywordsGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["id"])
 	if id == 0 {
-		return nil, errors.New("id required")
+		return nil, invalidInputf("id required")
 	}
 	k, err := getKeyword(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
 	if err != nil {
@@ -1238,7 +1257,7 @@ func (a *App) toolKeywordsGet(ctx *sdk.AppCtx, args map[string]any) (any, error)
 func (a *App) toolKeywordsRemove(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["id"])
 	if id == 0 {
-		return nil, errors.New("id required")
+		return nil, invalidInputf("id required")
 	}
 	pid := projectScopeFromArgs(ctx, args)
 	if _, err := getKeyword(ctx.AppDB(), pid, id); err != nil {
@@ -1256,6 +1275,7 @@ type Ranking struct {
 	ID               int64  `json:"id"`
 	DomainID         int64  `json:"domain_id"`
 	KeywordID        int64  `json:"keyword_id"`
+	KeywordText      string `json:"keyword_text"`
 	LocationID       int64  `json:"location_id"`
 	Provider         string `json:"provider"`
 	TS               int64  `json:"ts"`
@@ -1327,7 +1347,7 @@ type VolumeHistoryRow struct {
 func (a *App) toolRankingsForDomain(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["domain_id"])
 	if id == 0 {
-		return nil, errors.New("domain_id required")
+		return nil, invalidInputf("domain_id required")
 	}
 	d, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
 	if err != nil {
@@ -1344,7 +1364,7 @@ func (a *App) toolRankingsForDomain(ctx *sdk.AppCtx, args map[string]any) (any, 
 		return nil, err
 	}
 	if boolArg(args, "history", false) {
-		query := `SELECT r.id, ?, k.id, r.location_id, r.provider, r.ts, r.observed_date,
+		query := `SELECT r.id, ?, k.id, k.text, r.location_id, r.provider, r.ts, r.observed_date,
 			        r.rank, r.rank_url, r.device, r.serp_features_json
 			   FROM rankings r
 			   JOIN keywords k ON k.project_id = ? AND k.term_id = r.term_id
@@ -1388,7 +1408,7 @@ func currentRankingsForDomainProvider(db *sql.DB, d *Domain, since int64, limit 
 			     WHERE host_id = ? AND ts >= ?`+providerFilter+`
 			     GROUP BY host_id, location_id, provider, device
 			  )
-			  SELECT r.id, ?, k.id, r.location_id, r.provider, r.ts, r.observed_date,
+			  SELECT r.id, ?, k.id, k.text, r.location_id, r.provider, r.ts, r.observed_date,
 			         r.rank, r.rank_url, r.device, r.serp_features_json
 			    FROM rankings r
 			    JOIN keywords k ON k.project_id = ? AND k.term_id = r.term_id
@@ -1408,7 +1428,7 @@ func currentRankingsForDomainProvider(db *sql.DB, d *Domain, since int64, limit 
 func (a *App) toolRankingsForKeyword(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["keyword_id"])
 	if id == 0 {
-		return nil, errors.New("keyword_id required")
+		return nil, invalidInputf("keyword_id required")
 	}
 	pid := projectScopeFromArgs(ctx, args)
 	if _, err := getKeyword(ctx.AppDB(), pid, id); err != nil {
@@ -1429,10 +1449,10 @@ func (a *App) toolRankingsForKeyword(ctx *sdk.AppCtx, args map[string]any) (any,
 func (a *App) toolRankingsForKeywords(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	ids := int64SliceArg(args, "keyword_ids")
 	if len(ids) == 0 {
-		return nil, errors.New("keyword_ids required")
+		return nil, invalidInputf("keyword_ids required")
 	}
 	if len(ids) > 200 {
-		return nil, errors.New("keyword_ids supports at most 200 ids per call")
+		return nil, invalidInputf("keyword_ids supports at most 200 ids per call")
 	}
 	pid := projectScopeFromArgs(ctx, args)
 	limit := int(toInt64(args["limit"]))
@@ -1584,7 +1604,7 @@ func scanRankings(rows *sql.Rows) ([]Ranking, error) {
 	for rows.Next() {
 		var r Ranking
 		var observed sql.NullString
-		if err := rows.Scan(&r.ID, &r.DomainID, &r.KeywordID, &r.LocationID, &r.Provider, &r.TS,
+		if err := rows.Scan(&r.ID, &r.DomainID, &r.KeywordID, &r.KeywordText, &r.LocationID, &r.Provider, &r.TS,
 			&observed, &r.Rank, &r.RankURL, &r.Device, &r.SerpFeaturesJSON); err != nil {
 			return nil, err
 		}
@@ -1599,16 +1619,13 @@ func scanRankings(rows *sql.Rows) ([]Ranking, error) {
 func (a *App) toolBacklinksList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["domain_id"])
 	if id == 0 {
-		return nil, errors.New("domain_id required")
+		return nil, invalidInputf("domain_id required")
 	}
 	d, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
 	if err != nil {
 		return nil, err
 	}
-	limit := int(toInt64(args["limit"]))
-	if limit <= 0 {
-		limit = 200
-	}
+	limit, _ := listPage(args)
 	// `lost` defaults to false: callers only see live links unless
 	// they ask for the lost set. dofollow nil → no filter.
 	wantLost := boolArg(args, "lost", false)
@@ -1653,7 +1670,7 @@ func (a *App) toolBacklinksList(ctx *sdk.AppCtx, args map[string]any) (any, erro
 func (a *App) toolBacklinksBrowse(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["domain_id"])
 	if id == 0 {
-		return nil, errors.New("domain_id required")
+		return nil, invalidInputf("domain_id required")
 	}
 	d, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
 	if err != nil {
@@ -1688,7 +1705,7 @@ func cachedBacklinksPage(db *sql.DB, domainID, hostID int64, provider, status, q
 		status = "all"
 	}
 	if status != "all" && status != "active" && status != "lost" {
-		return nil, errors.New("status must be all, active, or lost")
+		return nil, invalidInputf("status must be all, active, or lost")
 	}
 	if limit <= 0 {
 		limit = 50
@@ -1768,7 +1785,7 @@ func backlinkSearchPattern(query string) string {
 func (a *App) toolBacklinkMovement(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["domain_id"])
 	if id == 0 {
-		return nil, errors.New("domain_id required")
+		return nil, invalidInputf("domain_id required")
 	}
 	d, err := getDomain(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
 	if err != nil {
@@ -1856,7 +1873,7 @@ func cachedBacklinkMovement(db *sql.DB, domainID, hostID int64, provider string,
 func (a *App) toolKeywordVolumeHistory(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["keyword_id"])
 	if id == 0 {
-		return nil, errors.New("keyword_id required")
+		return nil, invalidInputf("keyword_id required")
 	}
 	k, err := getKeyword(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
 	if err != nil {
@@ -1968,7 +1985,7 @@ func normalizeEntityInput(search_engine, entityType, identifier, rawURL string) 
 	ident = strings.TrimSpace(identifier)
 	urlText = strings.TrimSpace(rawURL)
 	if ident == "" {
-		return "", "", "", errors.New("identifier required")
+		return "", "", "", invalidInputf("identifier required")
 	}
 	switch search_engine {
 	case "google":
@@ -1976,7 +1993,7 @@ func normalizeEntityInput(search_engine, entityType, identifier, rawURL string) 
 		case "domain":
 			ident = normaliseHost(ident)
 			if ident == "" {
-				return "", "", "", errors.New("domain identifier must be a hostname or URL")
+				return "", "", "", invalidInputf("domain identifier must be a hostname or URL")
 			}
 			if urlText == "" {
 				urlText = "https://" + ident
@@ -1988,14 +2005,14 @@ func normalizeEntityInput(search_engine, entityType, identifier, rawURL string) 
 			}
 			parsed, parseErr := url.Parse(u)
 			if parseErr != nil || parsed.Host == "" {
-				return "", "", "", errors.New("page identifier must be a URL")
+				return "", "", "", invalidInputf("page identifier must be a URL")
 			}
 			ident = parsed.String()
 			if urlText == "" {
 				urlText = ident
 			}
 		default:
-			return "", "", "", fmt.Errorf("google entity_type must be domain or page, got %q", entityType)
+			return "", "", "", invalidInputf("google entity_type must be domain or page, got %q", entityType)
 		}
 	case "youtube":
 		switch etype {
@@ -2004,13 +2021,13 @@ func normalizeEntityInput(search_engine, entityType, identifier, rawURL string) 
 		case "video":
 			ident = youtubeVideoID(ident)
 			if ident == "" {
-				return "", "", "", errors.New("video identifier must be a YouTube video id or URL")
+				return "", "", "", invalidInputf("video identifier must be a YouTube video id or URL")
 			}
 			if urlText == "" {
 				urlText = "https://www.youtube.com/watch?v=" + ident
 			}
 		default:
-			return "", "", "", fmt.Errorf("youtube entity_type must be channel or video, got %q", entityType)
+			return "", "", "", invalidInputf("youtube entity_type must be channel or video, got %q", entityType)
 		}
 	default:
 		return "", "", "", fmt.Errorf("unsupported search_engine %q", search_engine)
@@ -2143,7 +2160,7 @@ func (a *App) toolEntitiesList(ctx *sdk.AppCtx, args map[string]any) (any, error
 func (a *App) toolEntitiesGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["id"])
 	if id == 0 {
-		return nil, errors.New("id required")
+		return nil, invalidInputf("id required")
 	}
 	return getSearchEntity(ctx.AppDB(), projectScopeFromArgs(ctx, args), id)
 }
@@ -2151,7 +2168,7 @@ func (a *App) toolEntitiesGet(ctx *sdk.AppCtx, args map[string]any) (any, error)
 func (a *App) toolEntitiesRemove(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["id"])
 	if id == 0 {
-		return nil, errors.New("id required")
+		return nil, invalidInputf("id required")
 	}
 	pid := projectScopeFromArgs(ctx, args)
 	if _, err := getSearchEntity(ctx.AppDB(), pid, id); err != nil {
@@ -2173,7 +2190,7 @@ func getSearchEntity(db *sql.DB, pid string, id int64) (*SearchEntity, error) {
 		  WHERE id = ? AND project_id = ?`, id, pid,
 	).Scan(&e.ID, &e.ProjectID, &e.SearchEngine, &e.EntityType, &e.Identifier, &e.Label, &e.URL, &defaultLoc, &e.CreatedAt, &e.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("entity %d not found", id)
+		return nil, notFoundf("entity %d not found", id)
 	}
 	if err != nil {
 		return nil, err
@@ -2270,7 +2287,7 @@ func (a *App) toolSERPSearch(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 			return nil, err
 		}
 		if k.SearchEngine != "" && k.SearchEngine != search_engine {
-			return nil, fmt.Errorf("keyword %d belongs to search_engine %s, not %s", id, k.SearchEngine, search_engine)
+			return nil, invalidInputf("keyword %d belongs to search_engine %s, not %s", id, k.SearchEngine, search_engine)
 		}
 		keywordText = k.Text
 		defaultLoc = &k.LocationID
@@ -2278,7 +2295,7 @@ func (a *App) toolSERPSearch(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 		keywordText = normaliseKeyword(strArg(args, "keyword", ""))
 	}
 	if keywordText == "" {
-		return nil, errors.New("keyword or keyword_id required")
+		return nil, invalidInputf("keyword or keyword_id required")
 	}
 	provider, err := selectProvider(ctx, strArg(args, "provider", ""))
 	if err != nil {
@@ -2324,7 +2341,7 @@ func (a *App) toolSERPSearch(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	snapshotID, ok := latestSnapshotForTerm(db, termID, provider.Slug(), device, 0)
+	snapshotID, ok := latestSnapshotForTerm(db, termID, provider.Slug(), device, depth)
 	if !ok {
 		return nil, fmt.Errorf("no cached SERP for %q; retry with force=true", keywordText)
 	}
@@ -2418,7 +2435,7 @@ func persistSERPSnapshot(db *sql.DB, termID *int64, searchEngine string,
 			Snippet: item.Snippet, PublishedAt: item.PublishedAt,
 		})
 	}
-	if err := pruneSERPSnapshots(tx, searchEngine, keywordText, locationID, 30); err != nil {
+	if err := pruneSERPSnapshots(tx, searchEngine, keywordText, locationID, provider, device, 30); err != nil {
 		return 0, nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -2427,7 +2444,7 @@ func persistSERPSnapshot(db *sql.DB, termID *int64, searchEngine string,
 	return snapshotID, stored, nil
 }
 
-func pruneSERPSnapshots(tx *sql.Tx, searchEngine, keywordText string, locationID int64, keep int) error {
+func pruneSERPSnapshots(tx *sql.Tx, searchEngine, keywordText string, locationID int64, provider, device string, keep int) error {
 	if keep <= 0 {
 		return nil
 	}
@@ -2437,9 +2454,10 @@ func pruneSERPSnapshots(tx *sql.Tx, searchEngine, keywordText string, locationID
 		        SELECT id
 		          FROM search_serp_snapshots
 		         WHERE search_engine = ? AND keyword_text = ? AND location_id = ?
+		           AND provider = ? AND device = ?
 		         ORDER BY ts DESC, id DESC
 		         LIMIT -1 OFFSET ?
-		  )`, searchEngine, keywordText, locationID, keep)
+		  )`, searchEngine, keywordText, locationID, provider, device, keep)
 	if err != nil {
 		return fmt.Errorf("prune SERP snapshots: %w", err)
 	}
@@ -2569,7 +2587,7 @@ func normalizeYouTubeResultType(rawType, rawURL string, raw map[string]any) stri
 func (a *App) toolRankingsForEntity(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	id := toInt64(args["entity_id"])
 	if id == 0 {
-		return nil, errors.New("entity_id required")
+		return nil, invalidInputf("entity_id required")
 	}
 	pid := projectScopeFromArgs(ctx, args)
 	e, err := getSearchEntity(ctx.AppDB(), pid, id)
@@ -2649,7 +2667,7 @@ func (a *App) toolKeywordIdeas(ctx *sdk.AppCtx, args map[string]any) (any, error
 	}
 	seeds = nonEmptyStrings(seeds)
 	if len(seeds) == 0 {
-		return nil, errors.New("seed_keywords required")
+		return nil, invalidInputf("seed_keywords required")
 	}
 	limit := int(toInt64(args["limit"]))
 	if limit <= 0 || limit > 100 {
@@ -2672,6 +2690,7 @@ func (a *App) toolKeywordIdeas(ctx *sdk.AppCtx, args map[string]any) (any, error
 	if err := validateProviderLocation(provider, loc); err != nil {
 		return nil, err
 	}
+	outcome := fetchOutcome{CacheHit: true}
 	if boolArg(args, "refresh", true) {
 		for _, seed := range seeds {
 			searchArgs := copyArgs(args)
@@ -2681,12 +2700,25 @@ func (a *App) toolKeywordIdeas(ctx *sdk.AppCtx, args map[string]any) (any, error
 			if _, ok := searchArgs["depth"]; !ok {
 				searchArgs["depth"] = int64(20)
 			}
-			if _, err := a.toolSERPSearch(ctx, searchArgs); err != nil {
+			result, err := a.toolSERPSearch(ctx, searchArgs)
+			if err != nil {
 				return nil, err
+			}
+			if fields, ok := result.(map[string]any); ok {
+				hit, _ := fields["cache_hit"].(bool)
+				outcome.CacheHit = outcome.CacheHit && hit
+				// Report the age of the oldest search the ideas come from.
+				if at := toInt64(fields["fetched_at"]); outcome.FetchedAt == 0 || at < outcome.FetchedAt {
+					outcome.FetchedAt = at
+				}
 			}
 		}
 	}
-	return youtubeIdeasFromCachedSERPs(ctx.AppDB(), seeds, loc.ID, limit, provider.Slug())
+	ideas, err := youtubeIdeasFromCachedSERPs(ctx.AppDB(), seeds, loc.ID, limit, provider.Slug())
+	if err != nil || outcome.FetchedAt == 0 {
+		return ideas, err
+	}
+	return outcome.apply(ideas), nil
 }
 
 func googleKeywordIdeasViaProvider(ctx *sdk.AppCtx, args map[string]any, seeds []string, limit int) (any, error) {
@@ -2706,16 +2738,24 @@ func googleKeywordIdeasViaProvider(ctx *sdk.AppCtx, args map[string]any, seeds [
 	if err := validateProviderLocation(provider, loc); err != nil {
 		return nil, err
 	}
-	seedsKey := keywordIdeaSeedsKey(seeds, limit)
+	seedsKey := keywordIdeaSeedsKey(seeds)
+	// One stored list per seed set serves every smaller request. A new fetch
+	// never shrinks it.
+	fetchLimit := limit
+	var storedLimit int
+	if err := db.QueryRow(`SELECT item_limit FROM seo_keyword_idea_sets WHERE provider = ? AND location_id = ? AND seeds_key = ?`,
+		provider.Slug(), loc.ID, seedsKey).Scan(&storedLimit); err == nil {
+		fetchLimit = max(limit, storedLimit)
+	}
 	fetchKey := strconv.FormatInt(loc.ID, 10) + ":" + seedsKey
 	privateScope := privateScopeFor(db, pid)
-	outcome, err := runSharedFetch(db, pid, fetchKindKeywordIdeas, fetchKey, provider.Slug(), "desktop", 0,
+	outcome, err := runSharedFetch(db, pid, fetchKindKeywordIdeas, fetchKey, provider.Slug(), "desktop", fetchLimit,
 		freshnessFromArgs(fetchKindKeywordIdeas, args), func() error {
-			response, err := provider.KeywordIdeas(ctx, seeds, loc, limit)
+			response, err := provider.KeywordIdeas(ctx, seeds, loc, fetchLimit)
 			if err != nil {
 				return err
 			}
-			return storeKeywordIdeaSet(db, provider.Slug(), loc, seedsKey, limit, response, privateScope)
+			return storeKeywordIdeaSet(db, provider.Slug(), loc, seedsKey, fetchLimit, response, privateScope)
 		})
 	if err != nil {
 		return nil, err
@@ -2723,6 +2763,9 @@ func googleKeywordIdeasViaProvider(ctx *sdk.AppCtx, args map[string]any, seeds [
 	set, err := loadKeywordIdeaSet(db, pid, provider.Slug(), loc.ID, seedsKey)
 	if err != nil {
 		return nil, err
+	}
+	if len(set.Items) > limit {
+		set.Items = set.Items[:limit]
 	}
 	return outcome.apply(map[string]any{
 		"provider":      provider.Slug(),
@@ -2855,13 +2898,13 @@ func loadKeywordIdeaSet(db *sql.DB, pid, provider string, locationID int64, seed
 // youtubeIdeasFromCachedSERPs derives ideas from the shared YouTube SERPs for
 // the seeds. Search results are market data, so any project's cached search
 // for the same seed and locale is used.
-func youtubeIdeasFromCachedSERPs(db *sql.DB, seeds []string, locationID int64, limit int, provider string) (any, error) {
+func youtubeIdeasFromCachedSERPs(db *sql.DB, seeds []string, locationID int64, limit int, provider string) (map[string]any, error) {
 	rows, err := db.Query(
 		`WITH latest_snapshots AS (
 		    SELECT id, keyword_text,
 		           ROW_NUMBER() OVER (PARTITION BY keyword_text ORDER BY ts DESC, id DESC) AS rn
 		      FROM search_serp_snapshots
-		     WHERE search_engine = 'youtube' AND location_id = ?
+		     WHERE search_engine = 'youtube' AND location_id = ? AND provider = ?
 		       AND keyword_text IN (`+placeholders(len(seeds))+`)
 		)
 		 SELECT s.keyword_text, r.title, r.channel_title, r.published_at, r.rank, r.url
@@ -2869,7 +2912,7 @@ func youtubeIdeasFromCachedSERPs(db *sql.DB, seeds []string, locationID int64, l
 		   JOIN latest_snapshots s ON s.id = r.snapshot_id AND s.rn = 1
 		  WHERE r.result_type = 'video'
 		  ORDER BY s.keyword_text, r.rank ASC`,
-		append([]any{locationID}, stringsToAny(seeds)...)...)
+		append([]any{locationID, provider}, stringsToAny(seeds)...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -3489,6 +3532,18 @@ type requestValidationError struct{ Message string }
 
 func (e *requestValidationError) Error() string { return e.Message }
 
+type notFoundError struct{ Message string }
+
+func (e *notFoundError) Error() string { return e.Message }
+
+func invalidInputf(format string, args ...any) error {
+	return &requestValidationError{Message: fmt.Sprintf(format, args...)}
+}
+
+func notFoundf(format string, args ...any) error {
+	return &notFoundError{Message: fmt.Sprintf(format, args...)}
+}
+
 func writeJSONOrErr(w http.ResponseWriter, payload any, err error) {
 	if err != nil {
 		// 503 reads better than 500 for "no provider bound" — it's a
@@ -3498,6 +3553,8 @@ func writeJSONOrErr(w http.ResponseWriter, payload any, err error) {
 			code = http.StatusServiceUnavailable
 		} else if validationErr := (*requestValidationError)(nil); errors.As(err, &validationErr) {
 			code = http.StatusBadRequest
+		} else if missing := (*notFoundError)(nil); errors.As(err, &missing) || errors.Is(err, sql.ErrNoRows) {
+			code = http.StatusNotFound
 		} else if providerCode := providerHTTPStatus(err); providerCode != 0 {
 			code = providerCode
 		}
@@ -3618,7 +3675,7 @@ func refreshKeyword(ctx *sdk.AppCtx, keywordID int64, args map[string]any) (any,
 		return nil, err
 	}
 	if k.SearchEngine != "" && k.SearchEngine != "google" {
-		return nil, fmt.Errorf("%s keyword metrics are not supported; refresh %s SERP data with serp_search or keyword_ideas refresh=true", k.SearchEngine, k.SearchEngine)
+		return nil, invalidInputf("%s keyword metrics are not supported; refresh %s SERP data with serp_search or keyword_ideas refresh=true", k.SearchEngine, k.SearchEngine)
 	}
 	provider, err := selectProvider(ctx, strArg(args, "provider", ""))
 	if err != nil {
@@ -3757,6 +3814,12 @@ func toInt64(v any) int64 {
 		return int64(x)
 	case float64:
 		return int64(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return n
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		return n
 	}
 	return 0
 }
@@ -3815,7 +3878,7 @@ func (a *App) toolKeywordLibrarySearch(ctx *sdk.AppCtx, args map[string]any) (an
 func (a *App) toolKeywordsAddFromLibrary(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	ids := int64SliceArg(args, "term_ids")
 	if len(ids) == 0 {
-		return nil, errors.New("term_ids required")
+		return nil, invalidInputf("term_ids required")
 	}
 	keywords, err := addKeywordsFromLibrary(ctx.AppDB(), projectScopeFromArgs(ctx, args), ids)
 	if err != nil {

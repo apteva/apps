@@ -249,7 +249,7 @@ func createKeywordMetricJobsWithPreflight(db *sql.DB, pid string, keywordIDs []i
 func createKeywordMetricJobsWithOptions(db *sql.DB, pid string, keywordIDs []int64, force bool, preflight func(string) error) ([]keywordMetricJob, error) {
 	keywordIDs = uniquePositiveInt64s(keywordIDs)
 	if len(keywordIDs) == 0 {
-		return nil, errors.New("keyword_ids required")
+		return nil, invalidInputf("keyword_ids required")
 	}
 	if len(keywordIDs) > 10000 {
 		return nil, errors.New("keyword_ids cannot exceed 10000")
@@ -269,7 +269,7 @@ func createKeywordMetricJobsWithOptions(db *sql.DB, pid string, keywordIDs []int
 			  WHERE k.id = ? AND k.project_id = ?`, id, pid,
 		).Scan(&projectID, &engine, &locationID, &provider)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("keyword %d not found", id)
+			return nil, notFoundf("keyword %d not found", id)
 		}
 		if err != nil {
 			return nil, err
@@ -593,7 +593,7 @@ func runKeywordMetricVolumePhase(ctx *sdk.AppCtx, job *keywordMetricJob, loc *SE
 		if err := persistKeywordVolumeBatch(ctx.AppDB(), loc.ID, batch, values); err != nil {
 			return err
 		}
-		logSpend(ctx.AppDB(), job.ProjectID, fetchKindKeywordMetrics, job.Provider, "volume:"+strconv.FormatInt(loc.ID, 10), len(batch), false, nil)
+		logSpend(ctx.AppDB(), job.ProjectID, fetchKindKeywordMetrics, job.Provider, "volume:"+strconv.FormatInt(loc.ID, 10), 1, false, nil)
 		refreshKeywordMetricJobCounts(ctx.AppDB(), job.ID)
 	}
 	return nil
@@ -630,7 +630,7 @@ func runKeywordMetricDifficultyPhase(ctx *sdk.AppCtx, job *keywordMetricJob, loc
 		if err := persistKeywordDifficultyBatch(ctx.AppDB(), loc.ID, batch, values); err != nil {
 			return err
 		}
-		logSpend(ctx.AppDB(), job.ProjectID, fetchKindKeywordMetrics, job.Provider, "difficulty:"+strconv.FormatInt(loc.ID, 10), len(batch), false, nil)
+		logSpend(ctx.AppDB(), job.ProjectID, fetchKindKeywordMetrics, job.Provider, "difficulty:"+strconv.FormatInt(loc.ID, 10), 1, false, nil)
 		refreshKeywordMetricJobCounts(ctx.AppDB(), job.ID)
 	}
 	return nil
@@ -919,7 +919,7 @@ func getKeywordMetricJob(db *sql.DB, pid string, id int64) (*keywordMetricJob, e
 		&job.VolumeUnavailable, &job.DifficultyUnavailable,
 		&job.LastError, &job.CreatedAt, &startedAt, &completedAt, &job.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("keyword metric job %d not found", id)
+		return nil, notFoundf("keyword metric job %d not found", id)
 	}
 	if err != nil {
 		return nil, err
