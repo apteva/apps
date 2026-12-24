@@ -316,6 +316,11 @@ func paperKey(m WideMarket) string {
 // Judge prices one checked pair at a trade size and holding time.
 func Judge(p WidePair, a, b WideCheck, rates map[string]VenueRate, fees map[string]float64, notional, hours float64, at time.Time) WideOpportunity {
 	o := WideOpportunity{WidePair: p, CheckedAt: at, Identity: "likely"}
+	for _, c := range []WideCheck{a, b} { // as old as the older order book
+		if c.Snap != nil && !c.Snap.At.IsZero() && c.Snap.At.Before(o.CheckedAt) {
+			o.CheckedAt = c.Snap.At
+		}
+	}
 	fail := func(why string) WideOpportunity {
 		o.Grade, o.Reasons = "blocked", append(o.Reasons, why)
 		return o

@@ -42,6 +42,11 @@ appear on their own.
 | `funding` | long one perpetual, short another |
 | `carry` | buy the coin, short its perpetual; not available as a paper book yet |
 
+- A result passes only with order books under 5 minutes old, both sides read
+  within 2 minutes of each other. When a read fails, the pair is asked again on
+  the next reading.
+- When an exchange refuses a request, Trading stops asking it for 1 to 10 minutes.
+  If most lists fail, the last reading stays and its time shows its age.
 - Funding counts the **lower** of today's rate and last week's average.
 - Coins are matched by contract address. Without one, a gap above 5% is treated
   as two coins that share a name and left out.

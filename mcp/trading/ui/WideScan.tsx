@@ -31,7 +31,7 @@ const primary = "text-xs px-3 py-1.5 rounded bg-accent text-bg font-medium disab
 
 // Every coin on every exchange. Trading shows what is being followed;
 // Strategies adds what it found.
-export function WideScan({ api, path, research, onPaper }: { api: API; path: string; research: boolean; onPaper?: (a: string, b: string) => void }) {
+export function WideScan({ api, path, research, onPaper }: { api: API; path: string; research: boolean; onPaper?: (a: string, b: string, days: number) => void }) {
   const [report, setReport] = useState<Report | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -65,7 +65,7 @@ export function WideScan({ api, path, research, onPaper }: { api: API; path: str
   const shown = rows.filter((r) => r.grade === grade);
   const now = Date.now();
   const tabs: [WideRow["grade"], string][] = [["good", "Passed every check"], ["check", "Needs a look"], ["blocked", "Blocked"]];
-  const help = { good: "Profitable after all known costs, with real order books read a moment ago.", check: "Profitable on paper, but something is risky or cannot be confirmed. Open a row to see what.", blocked: "Looks profitable but cannot be done now. This is usually why the difference exists." }[grade];
+  const help = { good: "Profitable after all known costs, with real order books read in the last few minutes.", check: "Profitable on paper, but something is risky or cannot be confirmed. Open a row to see what.", blocked: "Looks profitable but cannot be done now. This is usually why the difference exists." }[grade];
 
   return (
     <section className="border border-border rounded p-3 space-y-3">
@@ -103,7 +103,7 @@ export function WideScan({ api, path, research, onPaper }: { api: API; path: str
                     : <div>{r.type === "carry" ? "Buy the coin and short the perpetual." : "Long one perpetual and short the other."} Over {days} days: {pct(r.rate_now_bps, true)} at today's rates{r.rate_week_bps === undefined ? ", last week unknown" : `, ${pct(r.rate_week_bps, true)} at last week's average`}. The lower one is used.</div>}
                   {!!r.local?.length && <div>Needs an account in {r.local.join(" and ")}.</div>}
                   <div>Checked {new Date(r.checked_at).toLocaleTimeString()}.</div>
-                  {r.paper && onPaper && <button className={button} onClick={() => onPaper(r.paper![0], r.paper![1])}>Set up a paper test</button>}
+                  {r.paper && onPaper && <button className={button} onClick={() => onPaper(r.paper![0], r.paper![1], Number(days) || 7)}>Set up a paper test</button>}
                 </div></td></tr>}
               </Fragment>
             ); })}</tbody>

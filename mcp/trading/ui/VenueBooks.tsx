@@ -63,7 +63,7 @@ function Equity({ points, capital }: { points: [number, number][]; capital: numb
 }
 
 // buildSpec turns the short form into a complete paper book.
-export function buildSpec(form: { a: string; b: string; capital: number; notional: number; entry: number; fail: number }, frame: Frame | null) {
+export function buildSpec(form: { a: string; b: string; capital: number; notional: number; entry: number; fail: number; days?: number }, frame: Frame | null) {
   const x = parse(form.a), y = parse(form.b);
   const spec: Record<string, unknown> = {
     policy: x.kind === "perp" ? "funding" : "gap",
@@ -71,7 +71,7 @@ export function buildSpec(form: { a: string; b: string; capital: number; notiona
     notional_usd: form.notional, entry_bps: form.entry, leg_failure_pct: form.fail,
     latency_ms: 500, leg_delay_ms: 500, max_quote_age_ms: 15000,
   };
-  if (x.kind === "perp") return { ...spec, accounts: [x, y].map((m) => ({ venue: m.venue, currency: m.quote, amount: form.capital })) };
+  if (x.kind === "perp") return { ...spec, horizon_hours: (form.days || 3) * 24, accounts: [x, y].map((m) => ({ venue: m.venue, currency: m.quote, amount: form.capital })) };
   const rate = (c: string) => (c === "USD" ? 1 : frame?.fx[c]?.v || 0);
   const accounts: { venue: string; currency: string; amount: number }[] = [];
   for (const [key, m] of [[form.a, x], [form.b, y]] as const) {
@@ -96,6 +96,7 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
   const [detail, setDetail] = useState<{ state: Book; points: [number, number][]; events: Event[] } | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [days, setDays] = useState(3);
   const [mode, setMode] = useState("backtest");
   const [a, setA] = useState("");
   const [b, setB] = useState("");
@@ -141,17 +142,17 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
     const v = (k: string) => Number(d.get(k));
     const book = String(d.get("book") || "").trim();
     try {
-      const spec = buildSpec({ a, b, capital: v("capital"), notional: v("notional"), entry: v("entry"), fail: v("fail") }, frame);
+      const spec = buildSpec({ a, b, capital: v("capital"), notional: v("notional"), entry: v("entry"), fail: v("fail"), days }, frame);
       const range = mode === "backtest" ? { start: String(d.get("start")), end: String(d.get("end")) } : mode === "replay" && status ? { start: new Date(status.from * 1000).toISOString(), end: new Date(status.to * 1000).toISOString() } : {};
       if (await send({ action: mode, book, spec, ...range })) show(book);
     } catch (x) { setError((x as Error).message); }
   };
 
   // Paper needs recorded prices, so follow both markets first.
-  const paper = async (x: string, y: string) => {
+  const paper = async (x: string, y: string, held: number) => {
     const missing = [x, y].filter((k) => !markets.includes(k));
     if (missing.length && !(await send({ action: "record", config: { interval_seconds: status?.config.interval_seconds || 30, retain_days: status?.config.retain_days || 30, markets: [...markets, ...missing] } }))) return;
-    setA(x); setB(y); setMode("start");
+    setA(x); setB(y); setDays(held); setMode("start");
     setTimeout(() => form.current?.scrollIntoView({ behavior: "smooth", block: "center" }), 50);
   };
 
@@ -208,10 +209,11 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
             <Field name="Paper money per venue ($)"><input className={input} name="capital" type="number" min="100" step="any" defaultValue="5000" /></Field>
             <Field name="Trade size ($)"><input className={input} name="notional" type="number" min="10" step="any" defaultValue="1000" /></Field>
             <Field name="Minimum left after costs (bps)"><input className={input} name="entry" type="number" step="any" defaultValue="5" /></Field>
+            {!spot && <Field name="Expected days held"><input className={input} name="days" type="number" min="1" max="90" value={days} onChange={(e) => setDays(Number(e.target.value))} /></Field>}
             <Field name="Simulated failed orders (%)"><input className={input} name="fail" type="number" min="0" max="90" step="any" defaultValue="5" /></Field>
             {mode === "backtest" && <><Field name="From"><input className={input} name="start" type="date" defaultValue={day(-60)} /></Field><Field name="Until"><input className={input} name="end" type="date" defaultValue={day(-1)} /></Field></>}
           </div>
-          <div className="flex items-center gap-3"><button className={primary} disabled={busy || !b}>{mode === "start" ? "Start paper run" : "Run test"}</button><span className="text-xs text-text-muted">{spot ? "Each venue starts half in cash and half in coins. Moving either between venues costs fees and time." : "Each venue has its own margin. A gain on one cannot save a loss on the other."}</span></div>
+          <div className="flex items-center gap-3"><button className={primary} disabled={busy || !b}>{mode === "start" ? "Start paper run" : "Run test"}</button><span className="text-xs text-text-muted">{spot ? "Each venue starts half in cash and half in coins. Moving either between venues costs fees and time." : `Each venue has its own margin. A gain on one cannot save a loss on the other.${mode === "start" ? " A live test watches funding for 6 hours before its first trade." : ""}`}</span></div>
         </form>
       )}
 

@@ -87,7 +87,9 @@ func newWideFeeds(base *venueFeeds) *wideFeeds {
 	for k := range base.base {
 		f.hosts[k] = make(chan struct{}, 8)
 	}
-	f.hosts["kyber"], f.hosts["jupiter"] = make(chan struct{}, 1), make(chan struct{}, 1)
+	for k := range widePaced {
+		f.hosts[k] = make(chan struct{}, 1)
+	}
 	return f
 }
 
@@ -154,14 +156,21 @@ func amount(v any, path ...any) float64 {
 	return 0
 }
 
+// widePaced hosts count requests rather than load: one at a time, spaced out.
+var widePaced = map[string]time.Duration{
+	"kyber": 150 * time.Millisecond, "jupiter": 150 * time.Millisecond,
+	"mexc": 50 * time.Millisecond, "mexc-perp": 50 * time.Millisecond, // 20 requests per 2 s
+}
+
 // pull fetches one document. Eight requests per host run at a time, so a wide
 // check never becomes a burst that a venue would punish.
 func (f *wideFeeds) pull(ctx context.Context, host, path string, q url.Values) (any, error) {
 	select {
 	case f.hosts[host] <- struct{}{}:
+		start := time.Now()
 		defer func() {
-			if host == "kyber" || host == "jupiter" { // these count requests, not load
-				time.Sleep(150 * time.Millisecond)
+			if gap := widePaced[host]; gap > 0 {
+				time.Sleep(max(gap, 110*time.Millisecond-time.Since(start)))
 			}
 			<-f.hosts[host]
 		}()
@@ -199,7 +208,13 @@ func (f *wideFeeds) pull(ctx context.Context, host, path string, q url.Values) (
 		return nil, err
 	}
 	var v any
-	return v, json.Unmarshal(raw, &v)
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, err
+	}
+	if ok, said := at(v, "success").(bool); said && !ok { // an error sent as a normal reply
+		return nil, fmt.Errorf("%s: %.120s", host, text(v, "message"))
+	}
+	return v, nil
 }
 
 // memo keeps slow-changing lists such as contract sizes. A failed refresh keeps

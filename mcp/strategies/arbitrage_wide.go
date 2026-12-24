@@ -27,13 +27,16 @@ const (
 	wideSwaps    = 16 // on-chain quotes take four slow requests each
 	wideKeep     = 30 * time.Minute
 	wideRest     = 15 * time.Minute // before a failed pair is tried again
+	wideFresh    = 5 * time.Minute  // older order books cannot pass
+	wideTogether = 2 * time.Minute  // both sides must be read this close
 )
 
 type wideEntry struct {
 	Pair  arb.WidePair `json:"pair"`
 	At    time.Time    `json:"at"`
 	Since time.Time    `json:"since,omitzero"`
-	Good  bool         `json:"good"` // profitable and not blocked at the default terms
+	Read  time.Time    `json:"read,omitzero"` // when both order books last answered
+	Good  bool         `json:"good"`          // profitable and not blocked at the default terms
 }
 type wideState struct {
 	Sweep   time.Time                `json:"sweep"` // last sweep handled
@@ -166,7 +169,11 @@ func scanWide(_ context.Context, db *sql.DB, pid string, rpc paperRPC, now time.
 	st.Sweep, st.Rates, st.Tried = sweep.At, sweep.Rates, len(pairs)
 	for _, p := range pairs {
 		o := arb.Judge(p, st.Checks[p.A], st.Checks[p.B], st.Rates, fees, wideNotional, wideHours, now)
-		e := wideEntry{Pair: p, At: now, Since: st.Entries[p.Key()].Since, Good: o.Grade == "good" || o.Grade == "check"}
+		was := st.Entries[p.Key()]
+		e := wideEntry{Pair: p, At: now, Since: was.Since, Read: now, Good: o.Grade == "good" || o.Grade == "check"}
+		if o.Size == 0 { // no answer says nothing about the price: ask again soon
+			e.Read, e.Good = was.Read, was.Good && now.Sub(was.Read) < wideFresh
+		}
 		if !e.Good {
 			e.Since = time.Time{}
 		} else if e.Since.IsZero() {
@@ -200,9 +207,10 @@ func wideReport(db *sql.DB, pid string, extra map[string]float64, notional, hour
 	fees := venueFees(extra)
 	out, counts := []arb.WideOpportunity{}, map[string]int{}
 	for _, e := range st.Entries {
-		o := arb.Judge(e.Pair, st.Checks[e.Pair.A], st.Checks[e.Pair.B], st.Rates, fees, notional, hours, e.At)
-		if o.Size == 0 {
-			counts["unread"]++ // no order book this time
+		a, b := st.Checks[e.Pair.A], st.Checks[e.Pair.B]
+		o := arb.Judge(e.Pair, a, b, st.Rates, fees, notional, hours, e.At)
+		if o.Size == 0 || a.Snap.At.Sub(b.Snap.At).Abs() > wideTogether || o.Grade != "blocked" && st.Sweep.Sub(o.CheckedAt) > wideFresh {
+			counts["unread"]++ // no order book, or too old to trust
 			continue
 		}
 		if o.Net > 0 && (o.Identity == "doubtful" || o.Identity == "different") {

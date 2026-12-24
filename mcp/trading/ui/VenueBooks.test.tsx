@@ -36,6 +36,7 @@ test("a price pair starts with cash, coins and return lanes on both venues",()=>
  expect(s.accounts).toEqual([{venue:"kraken",currency:"USD",amount:2000},{venue:"kraken",currency:"BTC",amount:2},{venue:"bitflyer",currency:"JPY",amount:200000},{venue:"bitflyer",currency:"BTC",amount:2}]);
  expect(s.lanes.length).toBe(4);
  expect(()=>buildSpec({a:K,b:J,capital:4000,notional:500,entry:5,fail:0},null)).toThrow("No current price");
+ expect((buildSpec({a:A,b:B,capital:4000,notional:500,entry:5,fail:0,days:7},null) as any).horizon_hours).toBe(168);
  expect((buildSpec({a:A,b:B,capital:4000,notional:500,entry:5,fail:0},null) as any).accounts.length).toBe(2);
 });
 
