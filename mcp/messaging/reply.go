@@ -225,10 +225,9 @@ func prepareEmailReply(ctx *sdk.AppCtx, pid string, m *Message, headers map[stri
 	if len(refs) == 0 && m.InReplyTo != "" {
 		refs = append(refs, m.InReplyTo)
 	}
-	if m.MessageIDHeader != "" {
-		if !replyMessageIDPattern.MatchString(m.MessageIDHeader) {
-			return errors.New("original RFC Message-ID is invalid")
-		}
+	// Real mail carries missing or malformed threading IDs. Leave those out:
+	// the reply still goes, threaded as far as the valid IDs allow.
+	if replyMessageIDPattern.MatchString(m.MessageIDHeader) {
 		send["in_reply_to"] = m.MessageIDHeader
 		refs = append(refs, m.MessageIDHeader)
 	}
@@ -236,7 +235,7 @@ func prepareEmailReply(ctx *sdk.AppCtx, pid string, m *Message, headers map[stri
 	seen := map[string]bool{}
 	for _, ref := range refs {
 		if !replyMessageIDPattern.MatchString(ref) {
-			return errors.New("original RFC References contains an invalid Message-ID")
+			continue
 		}
 		if !seen[ref] {
 			uniqueRefs = append(uniqueRefs, ref)

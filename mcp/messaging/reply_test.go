@@ -275,7 +275,7 @@ func TestSendMessageReplyPhoneChannelsUseOriginalAddressPair(t *testing.T) {
 }
 
 func TestSendMessageReplyValidationDoesNotSend(t *testing.T) {
-	for _, scenario := range []string{"missing-id", "fractional-id", "unknown-id", "other-project", "no-sender", "disabled-sender", "unverified-sender", "deleted-sender", "invalid-reply-to", "conflicting-reply-to", "invalid-message-id", "invalid-references", "empty-content", "phone-reply-all", "reply-all-type", "changed-connection"} {
+	for _, scenario := range []string{"missing-id", "fractional-id", "unknown-id", "other-project", "no-sender", "disabled-sender", "unverified-sender", "deleted-sender", "invalid-reply-to", "conflicting-reply-to", "empty-content", "phone-reply-all", "reply-all-type", "changed-connection"} {
 		t.Run(scenario, func(t *testing.T) {
 			platform := &stubPlatform{}
 			ctx := newTestCtx(t, platform)
@@ -288,10 +288,6 @@ func TestSendMessageReplyValidationDoesNotSend(t *testing.T) {
 				anchor.Headers = json.RawMessage(`{"Reply-To":"bad\r\nBcc: evil@example.net"}`)
 			case "conflicting-reply-to":
 				anchor.Headers = json.RawMessage(`{"Reply-To":"a@example.net","reply-to":"b@example.net"}`)
-			case "invalid-message-id":
-				anchor.MessageIDHeader = "opaque-provider-id"
-			case "invalid-references":
-				anchor.References = []string{"<good@example.net>\r\nX-Evil: yes"}
 			case "phone-reply-all":
 				anchor.Channel = channelSMS
 			case "changed-connection":

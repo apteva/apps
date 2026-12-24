@@ -38,6 +38,7 @@ type gmailHistoryPage struct {
 }
 
 const gmailBackfillWindow = 7 * 24 * time.Hour
+const gmailResyncOverlap = time.Hour
 
 func (a *App) syncGmailMailboxes(ctx *sdk.AppCtx) error {
 	var firstErr error
@@ -105,6 +106,67 @@ func gmailProfile(ctx *sdk.AppCtx, connectionID int64) (string, string, error) {
 	return strings.ToLower(profile.EmailAddress), profile.HistoryID, nil
 }
 
+// gmailOwnership decides which project a Gmail connection's mail belongs to and
+// which of its registered addresses may receive it. The account's own address
+// decides when it is registered. A mailbox used only through aliases belongs to
+// the single project that registered them on this connection. Headers never
+// decide ownership.
+func gmailOwnership(ctx *sdk.AppCtx, pid string, connectionID int64) (string, []string, error) {
+	mailbox, err := gmailMailboxRecipients(ctx, pid, connectionID)
+	if err != nil {
+		return "", nil, err
+	}
+	rows, err := ctx.AppDB().Query(`SELECT project_id,address FROM senders WHERE channel='email' AND provider='gmail' AND provider_connection_id=? AND deleted_at IS NULL ORDER BY id`, connectionID)
+	if err != nil {
+		return "", nil, err
+	}
+	defer rows.Close()
+	aliasOwners, mailboxOwners := map[string]bool{}, map[string]bool{}
+	owner, aliases := "", []string{}
+	for rows.Next() {
+		var project, address string
+		if err := rows.Scan(&project, &address); err != nil {
+			return "", nil, err
+		}
+		if strings.EqualFold(address, mailbox[0]) {
+			mailboxOwners[project] = true
+		}
+		aliasOwners[project] = true
+		owner = project
+		aliases = append(aliases, strings.ToLower(address))
+	}
+	if err := rows.Err(); err != nil {
+		return "", nil, err
+	}
+	switch {
+	case len(mailboxOwners) == 1:
+		for project := range mailboxOwners {
+			owner = project
+		}
+		return owner, mailbox, nil
+	case len(mailboxOwners) > 1 || len(aliasOwners) > 1:
+		return "", nil, fmt.Errorf("%w: Gmail mailbox %s has senders in several projects; register the mailbox address itself in the project that should receive its mail", errInboundOwnership, mailbox[0])
+	case owner == "":
+		return "", nil, fmt.Errorf("%w: Gmail mailbox %s has no registered sender", errInboundOwnership, mailbox[0])
+	}
+	return owner, aliases, nil
+}
+
+// gmailReceivingAddress picks the registered address a message was sent to. All
+// candidates already belong to the owning project, so headers only choose among
+// its own addresses.
+func gmailReceivingAddress(owned []string, headerAddresses ...string) []string {
+	for _, address := range headerAddresses {
+		address = normaliseEmailFromHeader(address)
+		for _, candidate := range owned {
+			if address != "" && address == candidate {
+				return []string{candidate}
+			}
+		}
+	}
+	return owned[:1]
+}
+
 func gmailMailboxRecipients(ctx *sdk.AppCtx, pid string, connectionID int64) ([]string, error) {
 	var mailbox string
 	err := ctx.AppDB().QueryRow(`SELECT mailbox FROM gmail_sync_state WHERE project_id=? AND connection_id=?`, pid, connectionID).Scan(&mailbox)
@@ -131,6 +193,13 @@ func (a *App) syncGmailMailbox(ctx *sdk.AppCtx, pid string, connectionID int64) 
 	}
 	if err != nil {
 		return err
+	}
+	// Without a clear owner nothing can be imported. Report that and keep the
+	// cursor, so the mail is still there once the senders are corrected.
+	if owner, _, err := gmailOwnership(ctx, pid, connectionID); err != nil {
+		return err
+	} else if owner != pid {
+		return fmt.Errorf("Gmail mailbox %s belongs to another project", mailbox)
 	}
 	// One bounded, durable backfill page per tick. Existing installations
 	// receive this catch-up too; fresh-mail history is still polled each tick.
@@ -206,26 +275,39 @@ func (a *App) resyncExpiredGmailHistory(ctx *sdk.AppCtx, pid string, connectionI
 	}
 	// Restart the same resumable catch-up after an expired cursor. No hard
 	// 500-message ceiling that permanently stalls busy mailboxes.
-	_, err = ctx.AppDB().Exec(`UPDATE gmail_sync_state SET history_id=?,backfill_complete=0,backfill_until=0,backfill_page_token='' WHERE project_id=? AND connection_id=?`, newCursor, pid, connectionID)
+	// Start from the last successful sync, which can be older than the default
+	// window, or from the start of a catch-up that had not finished.
+	_, err = ctx.AppDB().Exec(`UPDATE gmail_sync_state SET history_id=?,
+		backfill_after=min(
+			COALESCE(CAST(strftime('%s',last_synced_at) AS INTEGER),?)-?,
+			CASE WHEN backfill_complete=0 AND backfill_after>0 THEN backfill_after ELSE ? END),
+		backfill_complete=0,backfill_until=0,backfill_page_token='' WHERE project_id=? AND connection_id=?`,
+		newCursor, time.Now().Unix(), int64(gmailResyncOverlap/time.Second), time.Now().Add(-gmailBackfillWindow).Unix(), pid, connectionID)
 	return err
 }
 
 func (a *App) backfillGmailMailbox(ctx *sdk.AppCtx, pid string, connectionID int64) error {
 	var complete int
-	var until int64
+	var until, after int64
 	var pageToken string
-	err := ctx.AppDB().QueryRow(`SELECT backfill_complete,backfill_until,backfill_page_token FROM gmail_sync_state WHERE project_id=? AND connection_id=?`, pid, connectionID).Scan(&complete, &until, &pageToken)
+	err := ctx.AppDB().QueryRow(`SELECT backfill_complete,backfill_until,backfill_after,backfill_page_token FROM gmail_sync_state WHERE project_id=? AND connection_id=?`, pid, connectionID).Scan(&complete, &until, &after, &pageToken)
 	if err != nil || complete != 0 {
 		return err
 	}
 	if until == 0 {
 		until = time.Now().Unix() + 1
-		if _, err := ctx.AppDB().Exec(`UPDATE gmail_sync_state SET backfill_until=? WHERE project_id=? AND connection_id=?`, until, pid, connectionID); err != nil {
+		if after == 0 {
+			after = until - int64(gmailBackfillWindow/time.Second)
+		}
+		if _, err := ctx.AppDB().Exec(`UPDATE gmail_sync_state SET backfill_until=?,backfill_after=? WHERE project_id=? AND connection_id=?`, until, after, pid, connectionID); err != nil {
 			return err
 		}
 	}
+	if after == 0 { // catch-up started before 0.22.0
+		after = until - int64(gmailBackfillWindow/time.Second)
+	}
 	args := map[string]any{
-		"q":          fmt.Sprintf("after:%d before:%d -in:drafts", until-int64(gmailBackfillWindow/time.Second), until),
+		"q":          fmt.Sprintf("after:%d before:%d -in:drafts", after, until),
 		"maxResults": 100,
 	}
 	if pageToken != "" {
@@ -271,11 +353,7 @@ func gmailOwnedMailbox(ctx *sdk.AppCtx, pid string, connectionID int64) ([]strin
 	if err != nil || bound.AppSlug != "gmail" {
 		return nil, false, errors.New("Gmail sync connection is not bound")
 	}
-	addresses, err := gmailMailboxRecipients(ctx, pid, connectionID)
-	if err != nil {
-		return nil, false, err
-	}
-	owner, _, err := inboundEmailOwnership(ctx, addresses, "gmail", connectionID)
+	owner, addresses, err := gmailOwnership(ctx, pid, connectionID)
 	if errors.Is(err, errInboundOwnership) {
 		return nil, false, nil
 	}
@@ -326,20 +404,14 @@ func (a *App) ingestGmailMessage(ctx *sdk.AppCtx, pid string, connectionID int64
 			sent = true
 		}
 	}
-	if data.Raw == "" {
-		return fmt.Errorf("Gmail message %s has no raw MIME", ref.ID)
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(data.Raw)
+	// One unreadable message must not hold the mailbox cursor: a minimal row is
+	// stored for it instead.
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(data.Raw, "="))
 	if err != nil {
-		raw, err = base64.URLEncoding.DecodeString(data.Raw)
-		if err != nil {
-			return err
-		}
+		ctx.Logger().Warn("Gmail message is not valid base64url", "gmail_id", ref.ID, "err", err)
 	}
-	parsed, err := parseRawEml(raw, ref.ID)
-	if err != nil {
-		return err
-	}
+	parsed := parseInboundEml(raw, ref.ID)
+	addresses = gmailReceivingAddress(addresses, append(append(append([]string{}, parsed.To...), parsed.Cc...), parsed.Headers["Delivered-To"])...)
 	from := normaliseEmailFromHeader(parsed.From)
 	if from == "" {
 		from = "unknown@invalid"
