@@ -102,68 +102,19 @@ func dbActivityStats(db *sql.DB, pids []string, days int, hideAutomated bool, no
 	withPids := func(rest ...any) []any { return append(append([]any{}, pidArgs...), rest...) }
 	sinceS, untilS, prevS := since.Format(time.RFC3339), until.Format(time.RFC3339), prevSince.Format(time.RFC3339)
 
-	// Totals for the current and previous window in one pass per table.
-	// Two counts: rows in the current window, rows in the previous window.
+	// Timestamps are stored as "2026-01-02 15:04:05" or RFC 3339, so the exact
+	// test needs julianday(). between adds a plain range a day wider on each
+	// side, which holds for both forms and lets SQLite use an index.
+	between := func(col string) string {
+		return ` AND ` + col + ` >= ? AND ` + col + ` < ? AND julianday(` + col + `) >= julianday(?) AND julianday(` + col + `) < julianday(?)`
+	}
+	betweenArgs := []any{prevSince.AddDate(0, 0, -1).Format("2006-01-02"), until.AddDate(0, 0, 2).Format("2006-01-02"), prevS, untilS}
 	window := func(col string) string {
-		count := func() string {
-			return `COALESCE(SUM(CASE WHEN julianday(` + col + `) >= julianday(?) AND julianday(` + col + `) < julianday(?) THEN 1 ELSE 0 END),0)`
-		}
-		return count() + ", " + count()
+		return `COALESCE(SUM(CASE WHEN julianday(` + col + `) >= julianday(?) THEN 1 ELSE 0 END),0),
+			COALESCE(SUM(CASE WHEN julianday(` + col + `) < julianday(?) THEN 1 ELSE 0 END),0)`
 	}
-	windowArgs := []any{sinceS, untilS, prevS, sinceS}
+	windowArgs := func() []any { return append(append([]any{sinceS, sinceS}, pidArgs...), betweenArgs...) }
 
-	if err := db.QueryRow(`SELECT `+window("c.created_at")+`
-		FROM contacts c WHERE c.project_id IN (`+in+`) AND c.deleted_at IS NULL
-		  AND julianday(c.created_at) >= julianday(?)`+notAutomated("c.id"),
-		append(append(windowArgs, pidArgs...), prevS)...,
-	).Scan(&out.Totals.NewContacts, &out.Previous.NewContacts); err != nil {
-		return nil, err
-	}
-
-	var cur, prev [3]int
-	if err := db.QueryRow(`SELECT
-			COALESCE(SUM(CASE WHEN a.kind IN (`+statsReceivedKinds+`) AND julianday(a.occurred_at) >= julianday(?) THEN 1 END),0),
-			COALESCE(SUM(CASE WHEN a.kind IN (`+statsSentKinds+`) AND julianday(a.occurred_at) >= julianday(?) THEN 1 END),0),
-			COALESCE(SUM(CASE WHEN a.kind IN (`+statsFailedKinds+`) AND julianday(a.occurred_at) >= julianday(?) THEN 1 END),0),
-			COALESCE(SUM(CASE WHEN a.kind IN (`+statsReceivedKinds+`) AND julianday(a.occurred_at) < julianday(?) THEN 1 END),0),
-			COALESCE(SUM(CASE WHEN a.kind IN (`+statsSentKinds+`) AND julianday(a.occurred_at) < julianday(?) THEN 1 END),0),
-			COALESCE(SUM(CASE WHEN a.kind IN (`+statsFailedKinds+`) AND julianday(a.occurred_at) < julianday(?) THEN 1 END),0)
-		FROM contact_activities a
-		WHERE a.project_id IN (`+in+`)
-		  AND a.kind IN (`+statsReceivedKinds+`,`+statsSentKinds+`,`+statsFailedKinds+`)
-		  AND julianday(a.occurred_at) >= julianday(?) AND julianday(a.occurred_at) < julianday(?)`+notAutomated("a.contact_id"),
-		append(append([]any{sinceS, sinceS, sinceS, sinceS, sinceS, sinceS}, pidArgs...), prevS, untilS)...,
-	).Scan(&cur[0], &cur[1], &cur[2], &prev[0], &prev[1], &prev[2]); err != nil {
-		return nil, err
-	}
-	out.Totals.MessagesReceived, out.Totals.MessagesSent, out.Totals.SendFailures = cur[0], cur[1], cur[2]
-	out.Previous.MessagesReceived, out.Previous.MessagesSent, out.Previous.SendFailures = prev[0], prev[1], prev[2]
-
-	if err := db.QueryRow(`SELECT `+window("cc.started_at")+`
-		FROM contact_conversations cc JOIN contacts c ON c.id = cc.contact_id AND c.project_id = cc.project_id
-		WHERE cc.project_id IN (`+in+`) AND c.deleted_at IS NULL
-		  AND julianday(cc.started_at) >= julianday(?)`+notAutomated("cc.contact_id"),
-		append(append(windowArgs, pidArgs...), prevS)...,
-	).Scan(&out.Totals.ConversationsOpened, &out.Previous.ConversationsOpened); err != nil {
-		return nil, err
-	}
-	if err := db.QueryRow(`SELECT `+window("cc.status_changed_at")+`
-		FROM contact_conversations cc JOIN contacts c ON c.id = cc.contact_id AND c.project_id = cc.project_id
-		WHERE cc.project_id IN (`+in+`) AND c.deleted_at IS NULL AND cc.status = 'closed'
-		  AND cc.status_changed_at IS NOT NULL AND julianday(cc.status_changed_at) >= julianday(?)`+notAutomated("cc.contact_id"),
-		append(append(windowArgs, pidArgs...), prevS)...,
-	).Scan(&out.Totals.ConversationsClosed, &out.Previous.ConversationsClosed); err != nil {
-		return nil, err
-	}
-	if err := db.QueryRow(`SELECT COUNT(*)
-		FROM contact_conversations cc JOIN contacts c ON c.id = cc.contact_id AND c.project_id = cc.project_id
-		WHERE cc.project_id IN (`+in+`) AND c.deleted_at IS NULL AND COALESCE(cc.status,'open') = 'open'`+notAutomated("cc.contact_id"),
-		pidArgs...,
-	).Scan(&out.OpenNow); err != nil {
-		return nil, err
-	}
-
-	// Daily series over the current window.
 	byDate := map[string]*statsDay{}
 	for d := since; d.Before(until); d = d.AddDate(0, 0, 1) {
 		out.Daily = append(out.Daily, statsDay{Date: d.Format("2006-01-02")})
@@ -171,10 +122,12 @@ func dbActivityStats(db *sql.DB, pids []string, days int, hideAutomated bool, no
 	for i := range out.Daily {
 		byDate[out.Daily[i].Date] = &out.Daily[i]
 	}
+
+	// Both periods are whole UTC days, so one count per day gives the daily
+	// series and the totals of the current and the previous period.
 	rows, err := db.Query(`SELECT date(c.created_at), COUNT(*) FROM contacts c
-		WHERE c.project_id IN (`+in+`) AND c.deleted_at IS NULL
-		  AND julianday(c.created_at) >= julianday(?) AND julianday(c.created_at) < julianday(?)`+notAutomated("c.id")+`
-		GROUP BY 1`, withPids(sinceS, untilS)...)
+		WHERE c.project_id IN (`+in+`) AND c.deleted_at IS NULL`+between("c.created_at")+notAutomated("c.id")+`
+		GROUP BY 1`, withPids(betweenArgs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -187,6 +140,9 @@ func dbActivityStats(db *sql.DB, pids []string, days int, hideAutomated bool, no
 		}
 		if day := byDate[date]; day != nil {
 			day.NewContacts = n
+			out.Totals.NewContacts += n
+		} else {
+			out.Previous.NewContacts += n
 		}
 	}
 	if err := closeRows(rows); err != nil {
@@ -194,26 +150,55 @@ func dbActivityStats(db *sql.DB, pids []string, days int, hideAutomated bool, no
 	}
 	rows, err = db.Query(`SELECT date(a.occurred_at),
 			SUM(CASE WHEN a.kind IN (`+statsReceivedKinds+`) THEN 1 ELSE 0 END),
-			SUM(CASE WHEN a.kind IN (`+statsSentKinds+`) THEN 1 ELSE 0 END)
+			SUM(CASE WHEN a.kind IN (`+statsSentKinds+`) THEN 1 ELSE 0 END),
+			SUM(CASE WHEN a.kind IN (`+statsFailedKinds+`) THEN 1 ELSE 0 END)
 		FROM contact_activities a
-		WHERE a.project_id IN (`+in+`) AND a.kind IN (`+statsReceivedKinds+`,`+statsSentKinds+`)
-		  AND julianday(a.occurred_at) >= julianday(?) AND julianday(a.occurred_at) < julianday(?)`+notAutomated("a.contact_id")+`
-		GROUP BY 1`, withPids(sinceS, untilS)...)
+		WHERE a.project_id IN (`+in+`) AND a.kind IN (`+statsReceivedKinds+`,`+statsSentKinds+`,`+statsFailedKinds+`)`+
+		between("a.occurred_at")+notAutomated("a.contact_id")+`
+		GROUP BY 1`, withPids(betweenArgs...)...)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var date string
-		var received, sent int
-		if err := rows.Scan(&date, &received, &sent); err != nil {
+		var received, sent, failed int
+		if err := rows.Scan(&date, &received, &sent, &failed); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		totals := &out.Previous
 		if day := byDate[date]; day != nil {
 			day.MessagesReceived, day.MessagesSent = received, sent
+			totals = &out.Totals
 		}
+		totals.MessagesReceived += received
+		totals.MessagesSent += sent
+		totals.SendFailures += failed
 	}
 	if err := closeRows(rows); err != nil {
+		return nil, err
+	}
+
+	if err := db.QueryRow(`SELECT `+window("cc.started_at")+`
+		FROM contact_conversations cc JOIN contacts c ON c.id = cc.contact_id AND c.project_id = cc.project_id
+		WHERE cc.project_id IN (`+in+`) AND c.deleted_at IS NULL`+between("cc.started_at")+notAutomated("cc.contact_id"),
+		windowArgs()...,
+	).Scan(&out.Totals.ConversationsOpened, &out.Previous.ConversationsOpened); err != nil {
+		return nil, err
+	}
+	if err := db.QueryRow(`SELECT `+window("cc.status_changed_at")+`
+		FROM contact_conversations cc JOIN contacts c ON c.id = cc.contact_id AND c.project_id = cc.project_id
+		WHERE cc.project_id IN (`+in+`) AND c.deleted_at IS NULL AND cc.status = 'closed'
+		  `+between("cc.status_changed_at")+notAutomated("cc.contact_id"),
+		windowArgs()...,
+	).Scan(&out.Totals.ConversationsClosed, &out.Previous.ConversationsClosed); err != nil {
+		return nil, err
+	}
+	if err := db.QueryRow(`SELECT COUNT(*)
+		FROM contact_conversations cc JOIN contacts c ON c.id = cc.contact_id AND c.project_id = cc.project_id
+		WHERE cc.project_id IN (`+in+`) AND c.deleted_at IS NULL AND COALESCE(cc.status,'open') = 'open'`+notAutomated("cc.contact_id"),
+		pidArgs...,
+	).Scan(&out.OpenNow); err != nil {
 		return nil, err
 	}
 
@@ -274,7 +259,7 @@ func (a *App) handleHTTPStats(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		stats, err := dbActivityStats(gp.ctx.AppDB(), gp.ids, days, hide, time.Now())
+		stats, err := dbActivityStats(gp.ctx.AppReadDB(), gp.ids, days, hide, time.Now())
 		if err != nil {
 			httpErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -290,7 +275,7 @@ func (a *App) handleHTTPStats(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	stats, err := dbActivityStats(globalCtx.AppDB(), []string{pid}, days, hide, time.Now())
+	stats, err := dbActivityStats(globalCtx.AppReadDB(), []string{pid}, days, hide, time.Now())
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return

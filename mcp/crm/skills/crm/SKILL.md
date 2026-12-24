@@ -41,7 +41,10 @@ customer conversations, lists, segments, opportunities, and pipelines.
 - Use `contacts_upsert_by_channel` only when find-or-create behavior is
   intended. Preserve and report its `was_created` result.
 - Use `conversations_inbox` for cross-contact triage and
-  `contacts_get_conversation` for one conversation's evidence.
+  `contacts_get_conversation` for one conversation's evidence. It returns the
+  20 most recent activities and marks cut bodies with `body_truncated`. When
+  `has_more` is true, pass `next_activity_offset` as `activity_offset`. Pass
+  `full_bodies: true` only when the whole text is needed.
 - Use `contacts_set_conversation_status` only when the user asks to change
   workflow state or when the requested workflow clearly requires it.
 
@@ -207,6 +210,7 @@ customer conversations, lists, segments, opportunities, and pipelines.
   contact or the phone's other transport.
 - `contacts_list_messageable` already excludes suppressed, quarantined, hard
   bounced, complained, and unsubscribed routes for the requested transport.
+  It returns one page: when `has_more` is true, pass `next_cursor` as `cursor`.
 - `contacts_resolve_audience` is the paginated bulk contract for downstream
   apps. It evaluates one segment, list, or contact for a selected transport,
   returns healthy resolved addresses, and reports exact raw, eligible, and

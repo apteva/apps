@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/mail"
 	"strconv"
 	"strings"
 	"time"
@@ -151,7 +152,7 @@ func (c importedContact) channels() []channelInput {
 	seen := map[string]bool{}
 	add := func(kind, value string) {
 		value = normaliseChannel(kind, value)
-		if value == "" || seen[kind+"\x00"+value] {
+		if value == "" || !validImportedChannel(kind, value) || seen[kind+"\x00"+value] {
 			return
 		}
 		seen[kind+"\x00"+value] = true
@@ -164,6 +165,33 @@ func (c importedContact) channels() []channelInput {
 		add("phone", p)
 	}
 	return out
+}
+
+func validImportedChannel(kind, value string) bool {
+	if kind != "email" {
+		return strings.ContainsAny(value, "0123456789")
+	}
+	addr, err := mail.ParseAddress(value)
+	return err == nil && addr.Address == value
+}
+
+// invalidChannels describes the emails and phones CRM cannot store. The rest
+// of the contact is imported without them.
+func (c importedContact) invalidChannels() string {
+	var bad []string
+	check := func(kind string, values []string) {
+		for _, value := range values {
+			if strings.TrimSpace(value) != "" && !validImportedChannel(kind, normaliseChannel(kind, value)) {
+				bad = append(bad, fmt.Sprintf("%s %q", kind, strings.TrimSpace(value)))
+			}
+		}
+	}
+	check("email", c.Emails)
+	check("phone", c.Phones)
+	if len(bad) == 0 {
+		return ""
+	}
+	return "not valid, left out: " + strings.Join(bad, ", ") + "; the rest was imported"
 }
 
 // liveContactID follows merges to the contact that holds a record now.
@@ -514,6 +542,7 @@ func importOpportunity(db *sql.DB, pid, localID string, o importedOpportunity) (
 		"title": o.Title, "value": formatFloat(o.Value), "currency": strings.ToUpper(o.Currency),
 		"expected_close_date": o.ExpectedCloseDate, "lost_reason": o.LostReason,
 		"stage_id": strconv.FormatInt(o.StageID, 10), "service_stage": o.ServiceStage,
+		"contact_id": strconv.FormatInt(o.ContactID, 10),
 	}
 	var existing *Opportunity
 	if localID != "" {
@@ -552,7 +581,12 @@ func importOpportunity(db *sql.DB, pid, localID string, o importedOpportunity) (
 		"title": existing.Title, "value": formatFloat(existing.Value), "currency": existing.Currency,
 		"expected_close_date": existing.ExpectedCloseDate, "lost_reason": existing.LostReason,
 		"stage_id": strconv.FormatInt(existing.StageID, 10), "service_stage": previous.Imported["service_stage"],
+		"contact_id": strconv.FormatInt(existing.ContactID, 10),
 	}
+	// A deal's contact changes in CRM only through a merge, so the import
+	// always follows the service. References written before 0.13.0 do not hold
+	// the contact, and a merge replaces the id they hold.
+	previous.Imported["contact_id"] = have["contact_id"]
 	patch := map[string]any{}
 	for field, value := range incoming {
 		prev, owned := previous.Imported[field]
@@ -565,11 +599,15 @@ func importOpportunity(db *sql.DB, pid, localID string, o importedOpportunity) (
 		}
 		switch field {
 		case "stage_id":
+			// The stage carries its pipeline: a stage someone moved in CRM keeps both.
 			patch["stage_id"] = o.StageID
+			patch["pipeline_id"] = o.PipelineID
 			patch["status"] = o.Status
 			if o.Status != opportunityStatusOpen && o.ClosedAt != "" {
 				patch["closed_at"] = o.ClosedAt
 			}
+		case "contact_id":
+			patch["contact_id"] = o.ContactID
 		case "value":
 			patch["value"] = *o.Value
 		default:
@@ -579,7 +617,7 @@ func importOpportunity(db *sql.DB, pid, localID string, o importedOpportunity) (
 	if len(patch) > 0 {
 		patch["source"] = importSource(o.Source)
 		patch["note"] = "updated from " + o.Source
-		if _, _, err := dbOpportunityUpdate(db, pid, existing.ID, patch); err != nil {
+		if _, _, err := dbOpportunityUpdateFrom(db, pid, existing.ID, patch, true); err != nil {
 			return 0, err
 		}
 	}
@@ -592,7 +630,7 @@ func importActivity(db *sql.DB, pid, localID string, contactID int64, kind, body
 	when := occurredAt.UTC().Format(time.RFC3339)
 	if localID != "" {
 		id := parseLocalID(localID)
-		res, err := db.Exec(`UPDATE contact_activities SET kind=?, body=?, occurred_at=? WHERE project_id=? AND id=?`, kind, body, when, pid, id)
+		res, err := db.Exec(`UPDATE contact_activities SET contact_id=?, kind=?, body=?, occurred_at=? WHERE project_id=? AND id=?`, contactID, kind, body, when, pid, id)
 		if err != nil {
 			return 0, err
 		}
@@ -615,24 +653,47 @@ func importActivity(db *sql.DB, pid, localID string, contactID int64, kind, body
 	return id, saveExternalRef(db, pid, refActivity, id, ref)
 }
 
+// moveImportedActivity keeps an unchanged entry with the contact it belongs to
+// now: a note linked only to a deal moves when the deal's person changes. It
+// reports whether the entry moved.
+func moveImportedActivity(db *sql.DB, pid, localID string, contactID int64) (bool, error) {
+	res, err := db.Exec(`UPDATE contact_activities SET contact_id=? WHERE project_id=? AND id=? AND contact_id<>?`, contactID, pid, parseLocalID(localID), contactID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // markImportedEmailUndeliverable sets the delivery status of a contact's
 // email: unsubscribed or hard_bounced. It never sets an address back to
-// active. It returns the channel's address, or "" when the contact has no
-// such email.
+// active, and records the block so that it holds until Messaging has it. It
+// returns the channel's address, or "" when the contact has no such email.
 func markImportedEmailUndeliverable(db *sql.DB, pid string, contactID int64, email, status, reason string) (string, error) {
 	email = normaliseChannel("email", email)
-	var channelID int64
-	err := db.QueryRow(`SELECT id FROM contact_channels WHERE project_id=? AND contact_id=? AND kind='email' AND value=?`, pid, contactID, email).Scan(&channelID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	if err != nil {
+	channelID, _, err := importedBlockState(db, pid, contactID, email)
+	if err != nil || channelID == 0 {
 		return "", err
 	}
-	_, err = db.Exec(`UPDATE contact_channel_delivery_state SET status=?, status_reason=?, status_updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_at=CURRENT_TIMESTAMP
+	_, err = db.Exec(`UPDATE contact_channel_delivery_state SET status=?, status_reason=?, import_block=?, import_block_synced_at=NULL,
+			status_updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_at=CURRENT_TIMESTAMP
 		WHERE project_id=? AND channel_id=? AND transport='email' AND status NOT IN ('hard_bounced','complained','unsubscribed')`,
-		status, reason, pid, channelID)
+		status, reason, status, pid, channelID)
 	return email, err
+}
+
+// importedBlockState finds a contact's email channel (0 when it has none) and
+// says whether Messaging already holds a block for it.
+func importedBlockState(db *sql.DB, pid string, contactID int64, email string) (int64, bool, error) {
+	var channelID int64
+	var synced bool
+	err := db.QueryRow(`SELECT c.id, COALESCE(s.suppressed=1 OR s.import_block_synced_at IS NOT NULL, 0)
+		FROM contact_channels c LEFT JOIN contact_channel_delivery_state s ON s.project_id=c.project_id AND s.channel_id=c.id AND s.transport='email'
+		WHERE c.project_id=? AND c.contact_id=? AND c.kind='email' AND c.value=?`, pid, contactID, email).Scan(&channelID, &synced)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	return channelID, synced, err
 }
 
 // importedEmailBlocked reports whether CRM holds the address as not
