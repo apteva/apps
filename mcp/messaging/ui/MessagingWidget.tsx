@@ -117,6 +117,28 @@ export function groupPhoneConversations(messages: PhoneMessage[]): PhoneConversa
   }).sort((left, right) => right.latestAt - left.latestAt || right.latest.id - left.latest.id);
 }
 
+// The business number the customer wrote to. With several numbers, answering
+// from the default one would start a second conversation on their phone.
+export function conversationSender(conversation: PhoneConversation): string {
+  for (const direction of ["in", "out"] as const) {
+    for (let index = conversation.messages.length - 1; index >= 0; index--) {
+      const message = conversation.messages[index];
+      if (message.direction !== direction) continue;
+      const address = stripAddressScheme(direction === "in" ? (message.to || [])[0] || "" : message.from || "");
+      if (address) return address;
+    }
+  }
+  return "";
+}
+
+export interface SendAttempt { key: string; payload: string }
+
+// The same text keeps its key, so a retry after a lost answer cannot send
+// twice. Changed text, or a send that definitely failed, needs a new key.
+export function sendAttemptFor(current: SendAttempt | undefined, payload: string): SendAttempt {
+  return current && current.payload === payload ? current : { key: newSendKey(), payload };
+}
+
 function apiURL(props: HostProps, path: string, params: Record<string, string> = {}): string {
   const query = new URLSearchParams(params);
   if (props.installId) query.set("install_id", String(props.installId));
@@ -352,6 +374,7 @@ function NewMessageComposer({ props, initialChannel, onClose, onSent }: {
         body: JSON.stringify({ tool: "send_message", args }),
       });
       if (["failed", "suppressed"].includes(result.status)) {
+        sendKey.current = newSendKey();
         throw new Error(result.status_reason || `Message was not sent (${result.status}).`);
       }
       await onSent(channel, peer);
@@ -462,32 +485,27 @@ function NewMessageComposer({ props, initialChannel, onClose, onSent }: {
   );
 }
 
-function Thread({ conversation, onBack, onSent, props, compact }: {
+export function Thread({ conversation, draft, onDraft, attempts, onBack, onSent, props, compact }: {
   conversation: PhoneConversation;
+  draft: string;
+  onDraft: (conversationKey: string, update: (current: string) => string) => void;
+  attempts: Map<string, SendAttempt>;
   onBack: () => void;
   onSent: () => Promise<void>;
   props: HostProps;
   compact: boolean;
 }) {
-  const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
-  const sendKey = useRef(newSendKey());
-
-  useEffect(() => {
-    setDraft("");
-    setError("");
-    sendKey.current = newSendKey();
-  }, [conversation.key]);
-
-  useEffect(() => {
-    sendKey.current = newSendKey();
-  }, [draft]);
 
   const send = async (event: FormEvent) => {
     event.preventDefault();
     const body = draft.trim();
     if (!body || sending) return;
+    const { key: conversationKey, channel, peer } = conversation;
+    const from = conversationSender(conversation);
+    const attempt = sendAttemptFor(attempts.get(conversationKey), JSON.stringify([from, body]));
+    attempts.set(conversationKey, attempt);
     setSending(true);
     setError("");
     try {
@@ -496,12 +514,16 @@ function Thread({ conversation, onBack, onSent, props, compact }: {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           tool: "send_message",
-          args: { channel: conversation.channel, to: conversation.peer, body, idempotency_key: sendKey.current },
+          args: { channel, to: peer, ...(from ? { from } : {}), body, idempotency_key: attempt.key },
         }),
       });
-      if (result.status === "failed") throw new Error(result.status_reason || "The provider rejected this message.");
-      setDraft("");
-      sendKey.current = newSendKey();
+      if (["failed", "suppressed"].includes(result.status)) {
+        attempts.delete(conversationKey);
+        throw new Error(result.status_reason || "The provider rejected this message.");
+      }
+      attempts.delete(conversationKey);
+      // Keep anything typed while this was sending.
+      onDraft(conversationKey, (current) => current.trim() === body ? "" : current);
       await onSent();
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to send message");
@@ -542,7 +564,7 @@ function Thread({ conversation, onBack, onSent, props, compact }: {
         <div className="flex items-end gap-2">
           <textarea
             value={draft}
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => { const value = event.target.value; onDraft(conversation.key, () => value); }}
             rows={2}
             placeholder={`Message ${conversation.peer}`}
             className="min-h-10 flex-1 resize-none rounded-2xl border border-border bg-bg px-3 py-2 text-xs text-text outline-none focus:border-accent"
@@ -566,6 +588,11 @@ export default function MessagingWidget(props: HostProps) {
   const [error, setError] = useState("");
   const [reloadRevision, setReloadRevision] = useState(0);
   const full = props.widgetSize === "full";
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const attempts = useRef(new Map<string, SendAttempt>());
+  const updateDraft = useCallback((key: string, update: (current: string) => string) => {
+    setDrafts((current) => ({ ...current, [key]: update(current[key] || "") }));
+  }, []);
 
   const load = useCallback(async () => {
     if (!props.projectId) {
@@ -644,7 +671,7 @@ export default function MessagingWidget(props: HostProps) {
           {composing ? (
             <NewMessageComposer props={props} initialChannel={channel === "whatsapp" ? "whatsapp" : "sms"} onClose={() => setComposing(false)} onSent={sentNewMessage} />
           ) : selected ? (
-            <Thread conversation={selected} onBack={() => setSelectedKey("")} onSent={load} props={props} compact={false} />
+            <Thread key={selected.key} conversation={selected} draft={drafts[selected.key] || ""} onDraft={updateDraft} attempts={attempts.current} onBack={() => setSelectedKey("")} onSent={load} props={props} compact={false} />
           ) : (
             <div className="flex items-center justify-center p-6 text-xs text-text-dim">Choose a conversation.</div>
           )}
@@ -652,7 +679,7 @@ export default function MessagingWidget(props: HostProps) {
       ) : composing ? (
         <NewMessageComposer props={props} initialChannel={channel === "whatsapp" ? "whatsapp" : "sms"} onClose={() => setComposing(false)} onSent={sentNewMessage} />
       ) : selected ? (
-        <Thread conversation={selected} onBack={() => setSelectedKey("")} onSent={load} props={props} compact />
+        <Thread key={selected.key} conversation={selected} draft={drafts[selected.key] || ""} onDraft={updateDraft} attempts={attempts.current} onBack={() => setSelectedKey("")} onSent={load} props={props} compact />
       ) : conversationList}
     </section>
   );

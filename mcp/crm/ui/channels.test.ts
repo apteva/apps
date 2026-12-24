@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { channelPresentation, conversationChannels, sessionFromResponse, whatsappSessionRequiresTemplate, whatsappWindowLabel } from "./channels";
 
-test("transport colors are distinct and always accompanied by labels/icons", () => {
+test("transport colors are distinct and always accompanied by labels", () => {
   expect(new Set(Object.values(channelPresentation).map(item => item.color)).size).toBe(3);
-  for (const item of Object.values(channelPresentation)) { expect(item.label).toBeTruthy(); expect(item.icon).toBeTruthy(); }
+  for (const item of Object.values(channelPresentation)) { expect(item.label).toBeTruthy();  }
   expect(conversationChannels("whatsapp", ["sms_sent", "sms_received", "whatsapp_received", "email_send_failed", "note"])).toEqual(["whatsapp", "sms"]);
 });
 

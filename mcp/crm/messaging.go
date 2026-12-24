@@ -1523,6 +1523,54 @@ func automaticOutboundIdempotencyKey(fingerprint string, now time.Time) string {
 	return fmt.Sprintf("crm-auto-v1:%s:%d", fingerprint, window)
 }
 
+var sendClock = time.Now // replaced in tests
+
+const (
+	// sendOutcomeUncertain: the call to Messaging failed, so the message may
+	// have been sent. sendOutcomeFailed: Messaging said it was not.
+	sendOutcomeUncertain = "uncertain"
+	sendOutcomeFailed    = "failed"
+	// uncertainSendWindow is how long a retry of the same content counts as
+	// the same message. Later, the same words are a new message.
+	uncertainSendWindow = 24 * time.Hour
+)
+
+// outboundRetryKey returns the key a send must use because the same content
+// failed before, or "" for a normal send. After an uncertain outcome the retry
+// reuses that attempt's key, whatever the time window, so Messaging answers
+// with the first message instead of sending a second. After a definite
+// failure it is a new key, because Messaging would answer the old one with
+// the message that failed.
+func outboundRetryKey(db *sql.DB, pid string, contactID int64, fingerprint string, now time.Time) (string, error) {
+	var id int64
+	var key, outcome string
+	err := db.QueryRow(`SELECT id, COALESCE(json_extract(source_detail,'$.idempotency_key'),''), COALESCE(json_extract(source_detail,'$.send_outcome'),'')
+		FROM contact_activities
+		WHERE project_id=? AND contact_id=? AND kind IN (`+statsFailedKinds+`)
+		  AND julianday(occurred_at)>=julianday(?) AND json_valid(source_detail) AND json_extract(source_detail,'$.send_fingerprint')=?
+		ORDER BY id DESC LIMIT 1`, pid, contactID, now.Add(-uncertainSendWindow).Format(time.RFC3339), fingerprint).Scan(&id, &key, &outcome)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if outcome != sendOutcomeUncertain {
+		key = fmt.Sprintf("crm-auto-v1:%s:after:%d", fingerprint, id)
+	}
+	// A retry that already went through long ago is settled: this is a new send.
+	sent, err := dbActivityByIdempotencyKey(db, pid, key, "")
+	if err != nil {
+		return "", err
+	}
+	if sent != nil {
+		if at, ok := parseEventTime(sent.OccurredAt); ok && now.Sub(at) > outboundIdempotencyWindow {
+			return "", nil
+		}
+	}
+	return key, nil
+}
+
 func lockOutboundSend(key string) func() {
 	sum := sha256.Sum256([]byte(key))
 	lock := &outboundSendLocks[int(sum[0])%len(outboundSendLocks)]
@@ -1777,12 +1825,13 @@ func (a *App) sendMessageImpl(ctx *sdk.AppCtx, args map[string]any, isTest bool)
 		key   string
 		since string
 	}
-	now := time.Now().UTC()
+	now := sendClock().UTC()
 	idempotencyKey := strings.TrimSpace(strArg(args, "idempotency_key"))
 	lockKey := idempotencyKey
 	candidates := []idempotencyCandidate{{key: idempotencyKey}}
+	fingerprint := ""
 	if idempotencyKey == "" {
-		fingerprint := outboundContentFingerprint(pid, cid, isTest, sendArgs)
+		fingerprint = outboundContentFingerprint(pid, cid, isTest, sendArgs)
 		idempotencyKey = automaticOutboundIdempotencyKey(fingerprint, now)
 		lockKey = "crm-auto-lock:" + fingerprint
 		candidates = []idempotencyCandidate{
@@ -1793,9 +1842,19 @@ func (a *App) sendMessageImpl(ctx *sdk.AppCtx, args map[string]any, isTest bool)
 			},
 		}
 	}
-	sendArgs["idempotency_key"] = idempotencyKey
 	unlock := lockOutboundSend(lockKey)
 	defer unlock()
+	if fingerprint != "" {
+		retryKey, err := outboundRetryKey(ctx.AppDB(), pid, cid, fingerprint, now)
+		if err != nil {
+			return nil, fmt.Errorf("idempotency lookup: %w", err)
+		}
+		if retryKey != "" {
+			idempotencyKey = retryKey
+			candidates = append(candidates, idempotencyCandidate{key: retryKey, since: now.Add(-outboundIdempotencyWindow).Format(time.RFC3339Nano)})
+		}
+	}
+	sendArgs["idempotency_key"] = idempotencyKey
 
 	var existingActivity *Activity
 	for _, candidate := range candidates {
@@ -1896,8 +1955,11 @@ func (a *App) sendMessageImpl(ctx *sdk.AppCtx, args map[string]any, isTest bool)
 	if outcome, ok := args["_draft_dispatch_outcome"].(func(map[string]any, error)); ok {
 		outcome(resp, sendErr)
 	}
+	sendOutcome := sendOutcomeUncertain // the call failed; Messaging may still have sent it
 	if sendErr == nil {
-		sendErr = messagingSendResponseError(resp)
+		if sendErr = messagingSendResponseError(resp); sendErr != nil {
+			sendOutcome = sendOutcomeFailed
+		}
 	}
 	attachments, attachmentErr := messagingAttachmentsFromAny(resp["attachments"])
 	if attachmentErr != nil {
@@ -1929,6 +1991,9 @@ func (a *App) sendMessageImpl(ctx *sdk.AppCtx, args map[string]any, isTest bool)
 					"provider_message_id": providerMsgID,
 					"status":              status,
 					"status_reason":       statusReason,
+					"idempotency_key":     idempotencyKey,
+					"send_fingerprint":    fingerprint,
+					"send_outcome":        sendOutcome,
 				},
 				ConversationID:     convoID,
 				MessageIDHeader:    "",
@@ -2261,8 +2326,17 @@ func (a *App) toolListMessageable(ctx *sdk.AppCtx, args map[string]any) (any, er
 		return nil, fmt.Errorf("invalid channel %q (email|sms|whatsapp)", channel)
 	}
 	limit := intArg(args, "limit", 100)
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 {
 		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	before := int64(0)
+	if raw := strings.TrimSpace(anyString(args["cursor"])); raw != "" {
+		if before, err = strconv.ParseInt(raw, 10, 64); err != nil || before <= 0 {
+			return nil, errors.New("cursor must be the next_cursor of a previous page")
+		}
 	}
 
 	where := []string{"project_id = ?", "deleted_at IS NULL", "(status IS NULL OR status = 'active')", `NOT EXISTS(SELECT 1 FROM contact_attributes a JOIN contact_attribute_defs d ON d.id=a.def_id WHERE a.contact_id=contacts.id AND a.project_id=contacts.project_id AND d.key='do_not_contact' AND a.value_bool=1)`}
@@ -2298,8 +2372,14 @@ func (a *App) toolListMessageable(ctx *sdk.AppCtx, args map[string]any) (any, er
 			WHERE t.project_id = contacts.project_id AND t.contact_id = contacts.id AND t.tag_name = ?)`)
 		qargs = append(qargs, tagAutomated)
 	}
-	qargs = append(qargs, limit)
-	rows, err := ctx.AppDB().Query(
+	// Newest contact first. The id never changes, so an edit between two pages
+	// neither repeats nor hides a contact.
+	if before > 0 {
+		where = append(where, "contacts.id < ?")
+		qargs = append(qargs, before)
+	}
+	qargs = append(qargs, limit+1)
+	rows, err := ctx.AppReadDB().Query(
 		`SELECT contacts.id, COALESCE(display_name,''), COALESCE(primary_email,''),
 				COALESCE(primary_phone,''),
 				COALESCE((SELECT cc.value FROM contact_channels cc
@@ -2321,7 +2401,7 @@ func (a *App) toolListMessageable(ctx *sdk.AppCtx, args map[string]any) (any, er
 					  AND ds.status NOT IN ('hard_bounced','complained','unsubscribed')
 					ORDER BY cc.is_primary DESC, cc.id ASC LIMIT 1), '')
 		 FROM contacts WHERE `+strings.Join(where, " AND ")+`
-		 ORDER BY updated_at DESC LIMIT ?`,
+		 ORDER BY contacts.id DESC LIMIT ?`,
 		qargs...,
 	)
 	if err != nil {
@@ -2332,21 +2412,31 @@ func (a *App) toolListMessageable(ctx *sdk.AppCtx, args map[string]any) (any, er
 	for rows.Next() {
 		var r MessageableContact
 		var email, sms, whatsApp string
-		if err := rows.Scan(&r.ID, &r.DisplayName, &r.PrimaryEmail, &r.PrimaryPhone, &email, &sms, &whatsApp); err == nil {
-			r.MessageableAddresses = map[string]string{}
-			if email != "" {
-				r.MessageableAddresses[channelEmail] = email
-			}
-			if sms != "" {
-				r.MessageableAddresses[channelSMS] = sms
-			}
-			if whatsApp != "" {
-				r.MessageableAddresses[channelWhatsApp] = whatsApp
-			}
-			out = append(out, r)
+		if err := rows.Scan(&r.ID, &r.DisplayName, &r.PrimaryEmail, &r.PrimaryPhone, &email, &sms, &whatsApp); err != nil {
+			return nil, err
 		}
+		r.MessageableAddresses = map[string]string{}
+		if email != "" {
+			r.MessageableAddresses[channelEmail] = email
+		}
+		if sms != "" {
+			r.MessageableAddresses[channelSMS] = sms
+		}
+		if whatsApp != "" {
+			r.MessageableAddresses[channelWhatsApp] = whatsApp
+		}
+		out = append(out, r)
 	}
-	return map[string]any{"contacts": out, "count": len(out)}, nil
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	result := map[string]any{"has_more": len(out) > limit}
+	if len(out) > limit {
+		out = out[:limit]
+		result["next_cursor"] = strconv.FormatInt(out[limit-1].ID, 10)
+	}
+	result["contacts"], result["count"] = out, len(out)
+	return result, nil
 }
 
 // ─── Tool: contacts_list_conversations / get_conversation ─────────
@@ -2466,8 +2556,18 @@ func (a *App) toolGetConversation(ctx *sdk.AppCtx, args map[string]any) (any, er
 	if convo == nil || (cid != 0 && convo.ContactID != cid) {
 		return nil, errors.New("conversation not found")
 	}
-	activityLimit := intArg(args, "activity_limit", 200)
-	activityOffset := intArg(args, "activity_offset", 0)
+	// A caller that asks for a number of activities pages through them itself
+	// and gets whole bodies; the default read stays small.
+	_, paging := args["activity_limit"]
+	fullBodies := boolArg(args, "full_bodies", paging)
+	activityLimit := intArg(args, "activity_limit", conversationReadDefault)
+	if activityLimit <= 0 {
+		activityLimit = conversationReadDefault
+	}
+	if activityLimit > 500 {
+		activityLimit = 500
+	}
+	activityOffset := max(intArg(args, "activity_offset", 0), 0)
 	activities, err := dbConversationActivities(ctx.AppDB(), pid, convoID, activityLimit, activityOffset)
 	if err != nil {
 		return nil, err
@@ -2481,13 +2581,38 @@ func (a *App) toolGetConversation(ctx *sdk.AppCtx, args map[string]any) (any, er
 		return nil, err
 	}
 	enrichActivitiesWithMessagingStatus(ctx, pid, activities)
-	return map[string]any{
+	if !fullBodies {
+		for _, act := range activities {
+			act.shortenBody(conversationBodyLimit)
+		}
+	}
+	out := map[string]any{
 		"conversation":    convo,
 		"activities":      activities,
 		"activity_total":  activityTotal,
 		"activity_limit":  activityLimit,
 		"activity_offset": activityOffset,
-	}, nil
+		"has_more":        activityOffset+len(activities) < activityTotal,
+	}
+	if activityOffset+len(activities) < activityTotal {
+		out["next_activity_offset"] = activityOffset + len(activities)
+	}
+	return out, nil
+}
+
+const (
+	conversationReadDefault = 20
+	conversationBodyLimit   = 4000
+)
+
+// shortenBody cuts a long message at limit characters and says so.
+func (a *Activity) shortenBody(limit int) {
+	runes := []rune(a.Body)
+	if len(runes) <= limit {
+		return
+	}
+	a.BodyTruncated, a.BodyLength = true, len(runes)
+	a.Body = string(runes[:limit]) + "…"
 }
 
 // ─── Conversation participants + Inbox filters ────────────────────
@@ -2964,7 +3089,7 @@ func (a *App) toolInbox(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	items, total, err := dbInboxConversations(ctx.AppDB(), pid, status, limit, offset, filters)
+	items, total, err := dbInboxConversations(ctx.AppReadDB(), pid, status, limit, offset, filters)
 	if err != nil {
 		return nil, err
 	}
@@ -3234,8 +3359,8 @@ func matchInboundContact(db *sql.DB, pid, channel, from string) (*Contact, []int
 		return nil, nil, nil
 	}
 	domain := domainOf(from)
-	if domain == "" {
-		return nil, nil, nil
+	if domain == "" || publicMailDomain(domain) {
+		return nil, nil, nil // sharing gmail.com says nothing about who someone is
 	}
 	rows, err := db.Query(
 		`SELECT id FROM contacts
@@ -3350,18 +3475,6 @@ func domainOf(email string) string {
 		return ""
 	}
 	return strings.ToLower(strings.TrimSpace(email[i+1:]))
-}
-
-func parseFromName(addr string, headers map[string]any) string {
-	if hf, _ := headers["From"].(string); hf != "" {
-		if a, err := mail.ParseAddress(hf); err == nil && a.Name != "" {
-			return a.Name
-		}
-	}
-	if a, err := mail.ParseAddress(addr); err == nil && a.Name != "" {
-		return a.Name
-	}
-	return addr
 }
 
 func truncate(s string, max int) string {
@@ -3637,7 +3750,8 @@ func (a *App) handleHTTPGetConversation(w http.ResponseWriter, r *http.Request) 
 		httpErr(w, http.StatusBadRequest, "id and conversation_id required")
 		return
 	}
-	args := map[string]any{"id": parts[0], "conversation_id": parts[2]}
+	// The panel shows whole messages and pages through them itself.
+	args := map[string]any{"id": parts[0], "conversation_id": parts[2], "activity_limit": 200}
 	if value := r.URL.Query().Get("activity_limit"); value != "" {
 		args["activity_limit"] = value
 	}
@@ -3777,7 +3891,7 @@ func (a *App) handleHTTPGlobalInbox(w http.ResponseWriter, r *http.Request, args
 		return
 	}
 	offset := intArg(args, "offset", 0)
-	items, total, err := dbInboxConversationsAcross(scope.ctx.AppDB(), scope.ids, strArg(args, "status"), intArg(args, "limit", 50), offset, filters)
+	items, total, err := dbInboxConversationsAcross(scope.ctx.AppReadDB(), scope.ids, strArg(args, "status"), intArg(args, "limit", 50), offset, filters)
 	if err != nil {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return

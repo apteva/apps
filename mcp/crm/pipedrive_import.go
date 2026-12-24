@@ -427,6 +427,9 @@ func (p *pipedriveImport) importPerson(person pipedrivePerson) error {
 		return nil
 	}
 	p.contacts[person.ID] = contactID
+	if why := c.invalidChannels(); why != "" {
+		p.run.Skipped(id, title, why)
+	}
 	return p.run.Record(nil, id, strconv.FormatInt(contactID, 10), hash)
 }
 
@@ -603,6 +606,14 @@ func (p *pipedriveImport) importTimeline(id, title, kind, body, when string, per
 		return nil
 	}
 	if !item.Changed {
+		moved, err := moveImportedActivity(p.run.App().AppDB(), p.pid, item.LocalID, contactID)
+		if err != nil {
+			p.run.Failed(id, title, err)
+			return nil
+		}
+		if moved {
+			return p.run.Record(nil, id, item.LocalID, hash)
+		}
 		p.run.Unchanged()
 		return nil
 	}

@@ -251,6 +251,9 @@ func (m *mailchimpImport) importMember(ctx context.Context, audience mailchimpAu
 			return nil
 		}
 	}
+	if why := c.invalidChannels(); why != "" {
+		m.run.Skipped(id, title, why)
+	}
 	return m.run.Record(nil, id, strconv.FormatInt(contactID, 10), hash)
 }
 
@@ -270,12 +273,9 @@ func (m *mailchimpImport) blockEmail(contactID int64, email, status string) erro
 	if messagingBound(ctx) == nil {
 		return nil
 	}
-	var added map[string]any
-	if err := callMessagingTool(ctx, "suppression_add", map[string]any{
-		"_project_id": m.pid, "channel": "email", "kind": "address", "address": address,
-		"direction": "outbound", "reason": reason, "source": "crm",
-	}, &added); err != nil {
-		return fmt.Errorf("Messaging did not add %s to its suppression list: %w", address, err)
+	channelID, synced, err := importedBlockState(ctx.AppDB(), m.pid, contactID, address)
+	if err != nil || synced {
+		return err
 	}
-	return nil
+	return pushImportedBlock(ctx, m.pid, channelID, channelEmail, address, reason)
 }
