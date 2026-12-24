@@ -143,7 +143,7 @@ provides:
     - { name: pcb_simulation_fault_set, description: "Run simulation with open-component or short-net fault injection.", requires: pcb.simulate, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_simulation_results_get, description: "Load a persisted native simulation result artifact.", requires: pcb.simulate }
     - { name: pcb_simulation_compare, description: "Compare final states from two simulation artifacts.", requires: pcb.simulate }
-    - { name: pcb_firmware_run, description: "Run Arduino-compatible firmware against virtual GPIO, serial, I2C, and sensor models.", requires: pcb.firmware, resource_from: "pcb_design/{arg.design_id}" }
+    - { name: pcb_firmware_run, description: "Run Arduino-compatible firmware against virtual GPIO, serial, I2C, and sensor models. Args: design_id, revision_id?, source, board?, iterations?, sensor_values?, digital_inputs?, analog_inputs?, i2c_read_data?, wifi?, executor_function?.", requires: pcb.firmware, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_validate, description: "Run the native ERC/DRC validator. Args: design_id, revision_id?.", requires: pcb.validate, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_render, description: "Create a deterministic SVG board preview. Args: design_id, revision_id?.", requires: pcb.export, resource_from: "pcb_design/{arg.design_id}" }
     - { name: pcb_bom_generate, description: "Create a deterministic BOM CSV. Args: design_id, revision_id?.", requires: pcb.export, resource_from: "pcb_design/{arg.design_id}" }

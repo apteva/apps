@@ -623,7 +623,7 @@ func TestV0121FirmwareLimits(t *testing.T) {
 	t.Parallel()
 	started := time.Now()
 	long := "x" + strings.Repeat("+x", 1000)
-	if result := svcFirmware(t, "int x = 0; void loop() { while ("+long+" < 1) { } }", FirmwareOptions{}); result.Status != "failed" {
+	if result := svcFirmware(t, "int x = 0;\nvoid loop() { while ("+long+" < 1) { } }", FirmwareOptions{}); result.Status != "failed" {
 		t.Errorf("long condition: %s", result.Status)
 	}
 	nested := strings.Repeat("(", 120_000) + "1" + strings.Repeat(")", 120_000)
@@ -633,7 +633,8 @@ func TestV0121FirmwareLimits(t *testing.T) {
 	if _, err := runFirmwareLab(&Definition{}, FirmwareOptions{Source: "void setup() " + strings.Repeat("{", 100_000) + strings.Repeat("}", 100_000)}); err == nil {
 		t.Error("deeply nested blocks were accepted")
 	}
-	result := svcFirmware(t, `String s = "0123456789"; void loop() { while (true) { s += s; Serial.println(s); } }`, FirmwareOptions{})
+	result := svcFirmware(t, `String s = "0123456789";
+void loop() { while (true) { s += s; Serial.println(s); } }`, FirmwareOptions{})
 	size := 0
 	for _, line := range result.SerialOutput {
 		size += len(line)
@@ -648,7 +649,8 @@ func TestV0121FirmwareLimits(t *testing.T) {
 
 func TestV0121FirmwareResultAlwaysEncodes(t *testing.T) {
 	t.Parallel()
-	result := svcFirmware(t, `float bad = 0; float big = 1; int good = 4; void setup() { bad = sqrt(-1); big = 1.0 / 0.0; }`, FirmwareOptions{})
+	result := svcFirmware(t, `float bad = 0; float big = 1; int good = 4;
+void setup() { bad = sqrt(-1); big = 1.0 / 0.0; }`, FirmwareOptions{})
 	if body, err := firmwareResultJSON(result); err != nil || !strings.Contains(string(body), `"good": 4`) {
 		t.Fatalf("result cannot be stored: %v", err)
 	}
