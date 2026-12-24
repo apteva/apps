@@ -93,7 +93,7 @@ navigation dispatch does not prove the final URL; verify the screenshot.
 
 Mobile has no Computer DOM/SoM, browser profile, proxy override, viewport
 emulation, upload, tab, or semantic wait support. Do not send labels, selectors,
-semantic expectations or consequence confirmations: unsupported guard requests
+semantic expectations, consequence confirmations or `dialog`: unsupported requests
 are rejected rather than silently ignored. Use a screenshot to inspect results.
 Recordings, installation, native UI inspection, setup, and smoke tests remain
 available through Mobile's own tools. Mobile timeout is a renewable lease in
@@ -236,6 +236,20 @@ again at dispatch time. For the rare raw-coordinate click, pass
 `expected_text` when the intended target has consequences such as Publish,
 Send, Delete, or Pay. Computer rejects a loading/disabled target, a changed
 accessible name, or a consequential coordinate without that confirmation.
+
+If something opened over a labelled target since the screenshot, the click is
+refused and names the covering element. Close it, take a fresh screenshot, and
+click again. A target that scrolled out of view is brought back first, so take
+a fresh screenshot before the next coordinate click.
+
+### JavaScript dialogs
+
+The browser answers native dialogs at once, because an open one freezes the
+page, and lists them in `dialogs`. `alert` and leave-page dialogs are accepted.
+`confirm` and `prompt` are dismissed, which means the action behind them did
+not go ahead. When the task authorizes what the dialog asks, repeat the click or
+key with `dialog="accept"`, plus `dialog_text` for a prompt. The choice applies
+to the next question only.
 
 ### Wait for media terminal state, not one guessed message
 

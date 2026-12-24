@@ -122,21 +122,70 @@ func Events(key string) ([]*input.DispatchKeyEventParams, bool, error) {
 		if mods == input.ModifierNone {
 			return nil, false, nil
 		}
-		code := ""
-		ch := keyName[0]
-		switch {
-		case ch >= 'a' && ch <= 'z':
-			code = "Key" + strings.ToUpper(keyName)
-		case ch >= 'A' && ch <= 'Z':
-			code = "Key" + keyName
-		case ch >= '0' && ch <= '9':
-			code = "Digit" + keyName
-		}
-		vk := int64(strings.ToUpper(keyName)[0])
-		return keyEvents(strings.ToLower(keyName), code, vk, mods), true, nil
+		key, code, vk := printableKey(keyName[0], mods&input.ModifierShift != 0)
+		return keyEvents(key, code, vk, mods), true, nil
 	}
 
 	return nil, false, nil
+}
+
+type punctuation struct {
+	Plain, Shifted byte
+	Code           string
+	VK             int64
+}
+
+// US-layout keys whose shifted character is not simply the upper-case letter.
+var punctuationKeys = []punctuation{
+	{'1', '!', "Digit1", '1'}, {'2', '@', "Digit2", '2'}, {'3', '#', "Digit3", '3'},
+	{'4', '$', "Digit4", '4'}, {'5', '%', "Digit5", '5'}, {'6', '^', "Digit6", '6'},
+	{'7', '&', "Digit7", '7'}, {'8', '*', "Digit8", '8'}, {'9', '(', "Digit9", '9'},
+	{'0', ')', "Digit0", '0'},
+	{';', ':', "Semicolon", 186}, {'=', '+', "Equal", 187}, {',', '<', "Comma", 188},
+	{'-', '_', "Minus", 189}, {'.', '>', "Period", 190}, {'/', '?', "Slash", 191},
+	{'`', '~', "Backquote", 192}, {'[', '{', "BracketLeft", 219}, {'\\', '|', "Backslash", 220},
+	{']', '}', "BracketRight", 221}, {'\'', '"', "Quote", 222},
+}
+
+// printableKey returns the DOM key, physical code and virtual key code for one
+// character typed with a modifier held.
+func printableKey(ch byte, shift bool) (string, string, int64) {
+	upper := strings.ToUpper(string(ch))
+	if upper[0] >= 'A' && upper[0] <= 'Z' {
+		key := strings.ToLower(upper)
+		if shift {
+			key = upper
+		}
+		return key, "Key" + upper, int64(upper[0])
+	}
+	for _, p := range punctuationKeys {
+		if ch != p.Plain && ch != p.Shifted {
+			continue
+		}
+		key := ch
+		if shift {
+			key = p.Shifted
+		}
+		return string(key), p.Code, p.VK
+	}
+	return string(ch), "", int64(ch)
+}
+
+// textFor is the character Chrome must insert for a keystroke. Without it a
+// keyDown carries no character, so Enter does not submit a form or add a line,
+// Space does not press a button, and Shift+letter types nothing. Ctrl, Alt and
+// Meta combinations are commands, not text.
+func textFor(key string, mods input.Modifier) string {
+	if mods&^input.ModifierShift != 0 {
+		return ""
+	}
+	if key == "Enter" {
+		return "\r"
+	}
+	if len(key) == 1 {
+		return key
+	}
+	return ""
 }
 
 func keyEvents(key, code string, vk int64, mods input.Modifier) []*input.DispatchKeyEventParams {
@@ -144,6 +193,9 @@ func keyEvents(key, code string, vk int64, mods input.Modifier) []*input.Dispatc
 		WithKey(key).WithCode(code).
 		WithWindowsVirtualKeyCode(vk).
 		WithModifiers(mods)
+	if text := textFor(key, mods); text != "" {
+		down = down.WithText(text)
+	}
 	up := input.DispatchKeyEvent(input.KeyUp).
 		WithKey(key).WithCode(code).
 		WithWindowsVirtualKeyCode(vk).

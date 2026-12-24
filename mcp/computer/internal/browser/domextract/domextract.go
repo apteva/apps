@@ -78,6 +78,21 @@ const extractScript = `(() => {
       }
     });
   }
+  // The detached clone has no layout, so block boundaries and rendering state
+  // are read from the live page while both trees still match node for node.
+  const blockTags = new Set(('address article aside blockquote body caption dd details dialog div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 ' +
+    'header hr legend li main nav ol optgroup p pre section summary table tbody td tfoot th thead tr ul').split(' '));
+  const blocks = new Set(), hasBlock = new Set(), unrendered = new Set();
+  if (document.body && (want('text') || want('markdown'))) {
+    const live = document.body.querySelectorAll('*');
+    clone.querySelectorAll('*').forEach((copy, i) => {
+      if (i < 20000 && live[i].checkVisibility && !live[i].checkVisibility()) unrendered.add(copy);
+      if (!blockTags.has(copy.tagName.toLowerCase()) &&
+          (i >= 20000 || /^(inline|contents|none)/.test(getComputedStyle(live[i]).display))) return;
+      blocks.add(copy);
+      for (let p = copy.parentElement; p && !hasBlock.has(p); p = p.parentElement) hasBlock.add(p);
+    });
+  }
   for (const el of Array.from(clone.querySelectorAll('script,style,noscript,svg,template,iframe,canvas'))) {
     el.remove();
   }
@@ -109,43 +124,85 @@ const extractScript = `(() => {
     const t = pushTextBlock(s);
     if (t) markdownBlocks.push(t);
   };
+  // Preformatted code and table rows keep their line breaks.
+  const pushLines = (value, markdownValue) => {
+    const t = value.slice(0, Math.max(0, limit-contentSize));
+    contentSize += t.length;
+    if (!t) return;
+    textBlocks.push(t);
+    markdownBlocks.push(markdownValue(t));
+  };
+  // textContent glues neighbouring blocks and <br> lines into one word.
+  const textOf = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return node.data;
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    const tag = node.tagName.toLowerCase();
+    if (skipTags.includes(tag)) return '';
+    if (tag === 'br') return ' ';
+    if (tag === 'select') return ' ' + Array.from(node.selectedOptions).map((o) => o.textContent).join(', ') + ' ';
+    const inner = Array.from(node.childNodes, textOf).join('');
+    return blocks.has(node) ? ' ' + inner + ' ' : inner;
+  };
+  const skipTags = ['script','style','noscript','svg','template','iframe','canvas'];
+  const linkText = (node) => cleanInline(textOf(node)) || node.getAttribute('aria-label') || node.getAttribute('title') || '';
+  // Text and inline elements between two blocks form one paragraph. A row of
+  // links without prose stays one entry per link.
+  const pushInline = (nodes, rendered) => {
+    if (!rendered) nodes = nodes.filter((n) => n.tagName === 'A');
+    const isLink = (n) => n.nodeType === Node.ELEMENT_NODE && (n.tagName === 'A' || !!n.querySelector('a'));
+    const prose = nodes.some((n) => n.nodeType === Node.TEXT_NODE && n.data.trim());
+    if (!prose && nodes.some(isLink)) {
+      for (const n of nodes) if (n.nodeType === Node.ELEMENT_NODE) pushBlock(linkText(n));
+      return;
+    }
+    pushBlock(nodes.map(textOf).join(''));
+  };
   const walkMarkdown = (node) => {
     if (!node || node.nodeType !== Node.ELEMENT_NODE || contentSize >= limit || ++visited > 20000) return;
     const tag = node.tagName.toLowerCase();
-    if (['script','style','noscript','svg','template','iframe','canvas'].includes(tag) || (readability && ['nav','header','footer','aside'].includes(tag))) return;
+    if (skipTags.includes(tag) || (readability && ['nav','header','footer','aside'].includes(tag))) return;
     if (/^h[1-6]$/.test(tag)) {
       const level = Number(tag.slice(1));
-      const heading = node.innerText || node.textContent || '';
+      const heading = textOf(node);
       pushTextBlock(heading);
       const markdownText = cleanInline(heading);
       if (markdownText) markdownBlocks.push('#'.repeat(level) + ' ' + markdownText);
       return;
     }
     if (tag === 'p' || tag === 'blockquote') {
-      pushBlock(node.innerText || node.textContent || '');
+      pushBlock(textOf(node));
       return;
     }
     if (tag === 'a') {
-      pushBlock(node.innerText || node.textContent || node.getAttribute('aria-label') || node.getAttribute('title') || '');
+      pushBlock(linkText(node));
       return;
     }
     if (tag === 'li') {
-      pushBlock('- ' + (node.innerText || node.textContent || ''));
+      pushBlock('- ' + textOf(node));
       return;
     }
     if (tag === 'pre') {
-      const code = String(node.innerText || node.textContent || '').trim();
-      if (code) markdownBlocks.push('~~~\n' + code + '\n~~~');
+      pushLines(String(node.textContent || '').trim(), (code) => '~~~\n' + code + '\n~~~');
       return;
     }
     if (tag === 'table') {
-      const rows = Array.from(node.querySelectorAll('tr')).map((tr) =>
-        Array.from(tr.children).map((cell) => cleanInline(cell.innerText || cell.textContent || '')).filter(Boolean).join(' | ')
+      const rows = Array.from(node.querySelectorAll('tr')).filter((tr) => tr.closest('table') === node).map((tr) =>
+        Array.from(tr.children).map((cell) => cleanInline(textOf(cell))).filter(Boolean).join(' | ')
       ).filter(Boolean);
-      if (rows.length) markdownBlocks.push(rows.join('\n'));
+      const caption = node.querySelector(':scope > caption');
+      if (caption) pushBlock(textOf(caption));
+      pushLines(rows.join('\n'), (t) => t);
       return;
     }
-    for (const child of Array.from(node.children)) walkMarkdown(child);
+    let run = [];
+    const flush = () => { if (run.length) pushInline(run, !unrendered.has(node)); run = []; };
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.ELEMENT_NODE && (blocks.has(child) || hasBlock.has(child))) {
+        flush();
+        walkMarkdown(child);
+      } else if (child.nodeType === Node.ELEMENT_NODE || child.nodeType === Node.TEXT_NODE) run.push(child);
+    }
+    flush();
   };
   if (want('text') || want('markdown')) walkMarkdown(root);
   const text = textBlocks.length ? textBlocks.join('\n\n') : normalizeBlocks(root.innerText || root.textContent || '');

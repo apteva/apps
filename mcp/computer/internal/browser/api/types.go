@@ -48,6 +48,8 @@ type Action struct {
 	// target identity, while this field acknowledges the external consequence.
 	ConfirmConsequence string `json:"confirm_consequence,omitempty"`
 	TargetID           string `json:"target_id,omitempty"`     // stable SoM target or semantic scroll-region id
+	Dialog             string `json:"dialog,omitempty"`        // "accept" or "dismiss" the next confirm/prompt/beforeunload
+	DialogText         string `json:"dialog_text,omitempty"`   // answer typed into an accepted prompt
 	SOMRevision        int    `json:"som_revision,omitempty"`  // optional revision guard for label/target_id actions
 	ExpectedName       string `json:"expected_name,omitempty"` // semantic target name required before dispatch
 	ExpectedRole       string `json:"expected_role,omitempty"` // semantic target role required before dispatch

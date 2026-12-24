@@ -31,6 +31,7 @@ import (
 	"strconv"
 
 	computer "github.com/apteva/apps/mcp/computer/internal/browser/api"
+	"github.com/apteva/apps/mcp/computer/internal/browser/hittest"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/basicfont"
 	"golang.org/x/image/math/fixed"
@@ -105,6 +106,7 @@ func (e Element) Center() (int, int) {
 // never mutated, so page MutationObservers are not disturbed.
 const EnumScript = `
 (function() {
+` + hittest.Script + `
   var selectors = [
     'a[href]','button','input:not([type=hidden])','select','textarea',
     '[role=button]','[role=link]','[role=menuitem]','[role=tab]',
@@ -132,20 +134,55 @@ const EnumScript = `
     catch (e) { window.__aptevaComputerSOM = somState; }
   }
   somState.targets = Object.create(null);
+  // Which element holds each id, so a repeated key never hands a live
+  // element's id to its neighbour when rows are added or removed.
+  if (!somState.ids) { somState.ids = new WeakMap(); somState.owners = Object.create(null); }
 
   function clean(v) { return String(v || '').replace(/\s+/g, ' ').trim(); }
 
   // Prefer application-authored identity attributes, then fall back to a
   // structural path. This survives React/Vue replacing a button node while
   // remaining stable for the lifetime of the current document.
-  function targetKey(el) {
-    var attrs = ['id','data-testid','data-test','data-qa','name'];
-    for (var ai = 0; ai < attrs.length; ai++) {
-      var av = clean(el.getAttribute && el.getAttribute(attrs[ai]));
-      if (av) return attrs[ai] + ':' + av;
+  var keyAttrs = ['id','data-testid','data-test','data-qa','name'];
+  var keyCounts = new Map(), rootKeys = new Map();
+  function keyCount(root, key) {
+    var counts = keyCounts.get(root);
+    if (!counts) {
+      counts = Object.create(null);
+      var nodes = root.querySelectorAll('[id],[data-testid],[data-test],[data-qa],[name]');
+      for (var i = 0; i < nodes.length; i++) {
+        for (var a = 0; a < keyAttrs.length; a++) {
+          var v = clean(nodes[i].getAttribute(keyAttrs[a]));
+          if (v) counts[keyAttrs[a] + ':' + v] = (counts[keyAttrs[a] + ':' + v] || 0) + 1;
+        }
+      }
+      keyCounts.set(root, counts);
     }
+    return counts[key] || 0;
+  }
+  // Identical components repeat the same markup in separate shadow roots or
+  // frames, so their keys are scoped by the element that hosts them.
+  function rootKey(root) {
+    if (root === document) return '';
+    if (!rootKeys.has(root)) {
+      rootKeys.set(root, '');
+      var host = apParent(root);
+      if (host) rootKeys.set(root, targetKey(host).key + '>>');
+    }
+    return rootKeys.get(root);
+  }
+  // Repeated keys (a data-testid on every row, a radio group's name) do not
+  // identify one element. Only those gain a structural part.
+  function targetKey(el) {
+    var root = el.getRootNode(), scope = rootKey(root), own = '';
+    for (var ai = 0; ai < keyAttrs.length && !own; ai++) {
+      var av = clean(el.getAttribute && el.getAttribute(keyAttrs[ai]));
+      if (av) own = keyAttrs[ai] + ':' + av;
+    }
+    if (own && keyCount(root, own) === 1) return {base: scope + own, key: scope + own};
     var parts = [];
     for (var n = el; n && n.nodeType === 1 && parts.length < 12; n = n.parentElement) {
+      if (own && n !== el && n.id && keyCount(root, 'id:' + clean(n.id)) === 1) { parts.push('id:' + clean(n.id)); break; }
       var tag = (n.tagName || '').toLowerCase();
       var index = 1;
       for (var p = n.previousElementSibling; p; p = p.previousElementSibling) {
@@ -153,7 +190,22 @@ const EnumScript = `
       }
       parts.push(tag + ':nth-of-type(' + index + ')');
     }
-    return 'path:' + parts.reverse().join('>');
+    var path = 'path:' + parts.reverse().join('>');
+    return own ? {base: scope + own, key: scope + own + '|' + path} : {base: '', key: scope + path};
+  }
+  function targetID(el) {
+    var k = targetKey(el), base = String(location.pathname || '') + '|' + k.base;
+    var held = k.base && somState.ids.get(el);
+    if (held && held.base === base) return held.id;
+    var id = compactID(k.key), taken;
+    for (var n = 2; n < 50; n++) {
+      taken = somState.owners[id] && somState.owners[id].deref();
+      if (!taken || taken === el || !taken.isConnected) break;
+      id = compactID(k.key + '#' + n);
+    }
+    somState.owners[id] = new WeakRef(el);
+    somState.ids.set(el, {base: base, id: id});
+    return id;
   }
   function compactID(key) {
     var hash = 2166136261;
@@ -293,9 +345,14 @@ const EnumScript = `
     }
     return false;
   }
+  // One page-wide count per document: running it for every candidate made
+  // large pages take most of a second per screenshot.
+  var pageLoadingCounts = new Map();
   function pageLoadingIndicators(doc, styleWin) {
+    if (pageLoadingCounts.has(doc)) return pageLoadingCounts.get(doc);
     var nodes = doc.querySelectorAll('[role="progressbar"],[aria-label*="loading" i],[aria-label*="saving" i],[class*="spinner" i],[data-loading="true"],[aria-busy="true"]'), count = 0;
     for (var i = 0; i < nodes.length; i++) if (isVisible(nodes[i], styleWin)) count++;
+    pageLoadingCounts.set(doc, count);
     return count;
   }
   function destructiveEffect(name, text, tag, role, el) {
@@ -350,7 +407,7 @@ const EnumScript = `
 
   // ─── Pass 1: gather all visible candidates ───────────────────
   // Walks: main document + every same-origin iframe + open shadow
-  // roots reachable from the main document. Cookie banners
+  // roots, nested to any practical depth. Cookie banners
   // (Cookiebot, OneTrust, Patreon's own banner) frequently render
   // inside iframes/shadow trees; without this walk their buttons
   // are invisible to the agent.
@@ -362,9 +419,10 @@ const EnumScript = `
   // INSIDE a same-origin iframe are LOCAL to that iframe's
   // viewport; offsetX/offsetY translate them into main-viewport
   // pixels so the agent's click coordinates map correctly.
+  // clip is the part of the main viewport the frame can show.
   // styleWin is the window scope used for getComputedStyle —
   // matters because the iframe's own window has its own CSSOM.
-  function gatherFrom(root, offsetX, offsetY, styleWin) {
+  function gatherFrom(root, offsetX, offsetY, styleWin, clip) {
     for (var si = 0; si < selectors.length; si++) {
       var els;
       try { els = root.querySelectorAll(selectors[si]); } catch (e) { continue; }
@@ -380,22 +438,21 @@ const EnumScript = `
         var rTop = r.top + offsetY;
         var rRight = r.right + offsetX;
         var rBottom = r.bottom + offsetY;
-        if (rRight <= 0 || rBottom <= 0) continue;
-        if (rLeft >= vw || rTop >= vh) continue;
+        if (rRight <= clip.left || rBottom <= clip.top) continue;
+        if (rLeft >= clip.right || rTop >= clip.bottom) continue;
         var style;
         try { style = styleWin.getComputedStyle(el); } catch (e) { continue; }
         if (style.visibility === 'hidden' || style.display === 'none') continue;
         if (parseFloat(style.opacity) < 0.1) continue;
-        var x = Math.max(0, Math.round(rLeft));
-        var y = Math.max(0, Math.round(rTop));
-        var w = Math.min(vw, Math.round(rRight)) - x;
-        var h = Math.min(vh, Math.round(rBottom)) - y;
+        var x = Math.round(Math.max(clip.left, rLeft));
+        var y = Math.round(Math.max(clip.top, rTop));
+        var w = Math.round(Math.min(clip.right, rRight)) - x;
+        var h = Math.round(Math.min(clip.bottom, rBottom)) - y;
         // Fractional rectangles can pass the raw visibility checks above but
         // round down to a zero-sized viewport intersection. Do not spend SOM
         // labels on controls that have no usable click area after clipping.
         if (w < 4 || h < 4) continue;
-        var key = targetKey(el);
-        var stableID = compactID(key);
+        var stableID = targetID(el);
         var name = accessibleName(el);
         var password = String(el.type || '').toLowerCase() === 'password';
         var text = (el.innerText || (!password && el.value) || name ||
@@ -459,42 +516,29 @@ const EnumScript = `
     }
   }
 
-  // Main document.
-  gatherFrom(document, 0, 0, window);
-
-  // Same-origin iframes. Cross-origin throws on contentDocument
-  // access — we silently skip those (and label the iframe element
-  // itself if it matched a selector, which it doesn't by default;
-  // future improvement: add iframe to selector list as a fallback).
-  var iframes = document.querySelectorAll('iframe');
-  for (var fi = 0; fi < iframes.length; fi++) {
-    var ifr = iframes[fi];
-    var ifrRect;
-    try { ifrRect = ifr.getBoundingClientRect(); } catch (e) { continue; }
-    if (ifrRect.width < 4 || ifrRect.height < 4) continue;
-    if (ifrRect.right <= 0 || ifrRect.bottom <= 0) continue;
-    if (ifrRect.left >= vw || ifrRect.top >= vh) continue;
-    var doc, win;
-    try {
-      doc = ifr.contentDocument;
-      win = ifr.contentWindow;
-    } catch (e) { continue; }
-    if (!doc || !win) continue;
-    gatherFrom(doc, ifrRect.left, ifrRect.top, win);
+  // Cross-origin frames expose no contentDocument and closed shadow roots no
+  // shadowRoot; both stay invisible here and are left to the AX walk.
+  function walk(root, offsetX, offsetY, styleWin, clip, depth) {
+    gatherFrom(root, offsetX, offsetY, styleWin, clip);
+    if (depth >= 12) return;
+    var nodes = root.querySelectorAll('*');
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (node.shadowRoot) walk(node.shadowRoot, offsetX, offsetY, styleWin, clip, depth + 1);
+      if (node.tagName !== 'IFRAME') continue;
+      var doc, win;
+      try { doc = node.contentDocument; win = node.contentWindow; } catch (e) { continue; }
+      if (!doc || !win) continue;
+      var r = node.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4) continue;
+      var fx = offsetX + r.left + node.clientLeft, fy = offsetY + r.top + node.clientTop;
+      var inner = {left: Math.max(clip.left, fx), top: Math.max(clip.top, fy),
+        right: Math.min(clip.right, fx + node.clientWidth), bottom: Math.min(clip.bottom, fy + node.clientHeight)};
+      if (inner.right <= inner.left || inner.bottom <= inner.top) continue;
+      walk(doc, fx, fy, win, inner, depth + 1);
+    }
   }
-
-  // Open shadow roots reachable from the main document. Closed
-  // shadow roots are inaccessible by design — those stay invisible.
-  // Coordinates are in main-viewport space (shadow DOM renders
-  // within the host's box), so no offset translation needed.
-  var hosts = document.querySelectorAll('*');
-  for (var hi = 0; hi < hosts.length; hi++) {
-    var host = hosts[hi];
-    var sr;
-    try { sr = host.shadowRoot; } catch (e) { continue; }
-    if (!sr) continue;
-    gatherFrom(sr, 0, 0, window);
-  }
+  walk(document, 0, 0, window, {left: 0, top: 0, right: vw, bottom: vh}, 0);
 
   // ─── Pass 1.5: modal-aware suppression ───────────────────────
   // When a modal/dialog is open, the page-behind-it is visually
@@ -546,25 +590,45 @@ const EnumScript = `
       candidates.push({el: n, rect: r, area: r.width * r.height});
     }
     if (candidates.length === 0) return null;
-    // Multiple modals stacked? Prefer the one with HIGHEST z-index
-    // (last in DOM order is also a fine tiebreaker; CSS painters use
-    // both).
+    // Multiple modals stacked? Prefer the one with HIGHEST z-index.
     candidates.sort(function(a, b){
       var za = parseInt(window.getComputedStyle(a.el).zIndex, 10) || 0;
       var zb = parseInt(window.getComputedStyle(b.el).zIndex, 10) || 0;
-      return zb - za;
+      if (zb !== za) return zb - za;
+      // Equal stacking: the later sibling is painted on top.
+      if (a.el.contains(b.el) || b.el.contains(a.el)) return 0;
+      return a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : -1;
     });
     return candidates[0];
   }
+  // Component libraries render a dialog's dropdowns and menus in a portal at
+  // the end of <body>, outside the dialog element. Those belong to the modal
+  // flow: either a control in the dialog names them, or they are an open
+  // positioned popup that follows the dialog in the document. Hit testing
+  // below still drops anything the dialog covers.
+  function modalPopup(modal, el) {
+    for (var n = el; n && n !== document; n = apParent(n)) {
+      if (n.nodeType !== 1 || !n.matches('[role=listbox],[role=menu],[role=tree],[role=grid],[role=dialog],[popover]')) continue;
+      if (n.id) {
+        var owner = modal.querySelector('[aria-controls~="' + CSS.escape(n.id) + '"],[aria-owns~="' + CSS.escape(n.id) + '"]');
+        if (owner) return true;
+      }
+      if (!(modal.compareDocumentPosition(n) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+      for (var p = n; p && p !== document.body && p.nodeType === 1; p = p.parentElement) {
+        var position = window.getComputedStyle(p).position;
+        if (position === 'fixed' || position === 'absolute') return true;
+      }
+    }
+    return false;
+  }
   var activeModal = findActiveModal();
   if (activeModal) {
-    var mb = activeModal.rect;
     candidates = candidates.filter(function(c) {
       // DOM containment is the reliable ownership signal. Geometry alone is
       // unsafe: large dialogs often overlap page controls beneath them, and
       // those obscured controls must not receive labels merely because their
       // centers fall inside the dialog rectangle.
-      return activeModal.el.contains(c.el);
+      return apContains(activeModal.el, c.el) || modalPopup(activeModal.el, c.el);
     });
   }
 
@@ -575,37 +639,23 @@ const EnumScript = `
   // CONTAINED in another candidate of strictly higher priority (the
   // outer is the real target; the inner is decorative — e.g. a
   // tabindex span inside a button).
-  var keep = [];
-  for (var i = 0; i < candidates.length; i++) {
-    var ci = candidates[i];
-    var dominated = false;
-    for (var j = 0; j < candidates.length && !dominated; j++) {
-      if (i === j) continue;
-      var cj = candidates[j];
-      if (ci.el.contains(cj.el) && cj.prio >= ci.prio) {
-        dominated = true; break;  // ci is a wrapper
-      }
-      if (cj.el.contains(ci.el) && cj.prio > ci.prio) {
-        dominated = true; break;  // ci is decorative inside a stronger target
-      }
+  var byElement = new Map();
+  candidates.forEach(function(c) { byElement.set(c.el, c); });
+  candidates.forEach(function(inner) {
+    for (var n = apParent(inner.el); n; n = apParent(n)) {
+      var outer = byElement.get(n);
+      if (!outer) continue;
+      if (inner.prio >= outer.prio) outer.dominated = true;  // outer is a wrapper
+      else inner.dominated = true;  // inner is decorative inside a stronger target
     }
-    if (!dominated) keep.push(ci);
-  }
+  });
+  var keep = candidates.filter(function(c) { return !c.dominated; });
 
   // ─── Pass 3: hit testing ────────────────────────────────────
   // elementFromPoint already ignores pointer-events:none decorations. An
   // unrelated div that wins hit testing blocks input just like a button does;
   // its events do not bubble to a covered sibling. Keep partially exposed
   // targets if any sample is reachable, including same-origin frame/shadow UI.
-  function deepestHit(doc, x, y) {
-    var top = doc.elementFromPoint(x, y);
-    for (var depth=0; top && top.shadowRoot && top.shadowRoot.elementFromPoint && depth<8; depth++) {
-      var inner=top.shadowRoot.elementFromPoint(x,y);
-      if (!inner || inner===top) break;
-      top=inner;
-    }
-    return top;
-  }
   var visible = [];
   for (var i = 0; i < keep.length; i++) {
     var c = keep[i];
@@ -618,17 +668,7 @@ const EnumScript = `
     for (var p = 0; p < probes.length && !reachable; p++) {
       var px = probes[p][0], py = probes[p][1];
       if (px < 0 || py < 0 || px >= vw || py >= vh) continue;
-      var top = deepestHit(document, px, py);
-      var owner = c.el.ownerDocument;
-      if (owner && owner !== document) {
-        var frame = owner.defaultView && owner.defaultView.frameElement;
-        if (frame && top === frame) {
-          var rect = frame.getBoundingClientRect();
-          top = deepestHit(owner, px-rect.left, py-rect.top);
-        }
-      }
-      if (!top) continue;
-      if (top === c.el || c.el.contains(top) || top.contains(c.el) || (top.tagName==='LABEL' && top.control===c.el)) reachable = true;
+      if (apReaches(c.el, apHit(px, py), true)) reachable = true;
     }
     if (reachable) visible.push(c);
   }

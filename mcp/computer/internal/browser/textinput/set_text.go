@@ -14,6 +14,7 @@ import (
 
 	"github.com/apteva/apps/mcp/computer/internal/browser/api"
 	"github.com/apteva/apps/mcp/computer/internal/browser/domselector"
+	"github.com/apteva/apps/mcp/computer/internal/browser/hittest"
 	"github.com/apteva/apps/mcp/computer/internal/browser/keyinput"
 )
 
@@ -124,6 +125,7 @@ func Set(ctx context.Context, target Target, req SetRequest) (SetResult, error) 
     }
   }
 %s
+%s
   function labelFor(el) {
     if (!el) return '';
     var aria = norm(el.getAttribute && el.getAttribute('aria-label'));
@@ -135,7 +137,7 @@ func Set(ctx context.Context, target Target, req SetRequest) (SetResult, error) 
       if (joined) return joined;
     }
     if (el.id) {
-      var lab=document.querySelector('label[for="'+CSS.escape(el.id)+'"]');
+      var lab=el.getRootNode().querySelector('label[for="'+CSS.escape(el.id)+'"]');
       if (lab) return norm(lab.textContent);
     }
     var closestLabel=el.closest&&el.closest('label');
@@ -159,13 +161,14 @@ func Set(ctx context.Context, target Target, req SetRequest) (SetResult, error) 
       try { el = document.querySelector(target.Selector); }
       catch (_) { return null; }
     }
-    if (!target.Selector && !el && target.HasPoint) el=document.elementFromPoint(target.X,target.Y);
+    if (!target.Selector && !el && target.HasPoint) el=apHit(target.X,target.Y);
     if (!el) return null;
     if (isTextTarget(el)) return el;
     return el.closest ? (el.closest('textarea,input:not([type="hidden"]),[contenteditable="true"],[contenteditable=""],[role="textbox"]')||el) : el;
   }
   function setNativeValue(el,value) {
-    var proto=el instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+    // A frame has its own constructors: the top window's setter rejects its fields.
+    var proto=el.tagName==='TEXTAREA'?view.HTMLTextAreaElement.prototype:view.HTMLInputElement.prototype;
     var desc=Object.getOwnPropertyDescriptor(proto,'value');
     if(desc&&desc.set)desc.set.call(el,value);else el.value=value;
   }
@@ -174,6 +177,7 @@ func Set(ctx context.Context, target Target, req SetRequest) (SetResult, error) 
   }
   var el=resolveTarget();
   if(!el)return {before_input:true,error:'set_text: target not found'};
+  var view=el.ownerDocument.defaultView||window;
   var isNative=el.matches&&el.matches('input,textarea');
   var isContentEditable=!isNative&&(!!el.isContentEditable||(el.getAttribute&&el.getAttribute('role')==='textbox'));
   if(!isNative&&!isContentEditable)return {before_input:true,error:'set_text: target is not a text input, textarea, contenteditable, or textbox'};
@@ -189,17 +193,23 @@ func Set(ctx context.Context, target Target, req SetRequest) (SetResult, error) 
     for(var i=start;i<end;i++){
       if(protectedChild(children[i]))return {error:'set_text: cannot safely replace editable text around an embedded contenteditable=false widget'};
     }
-    var range=document.createRange();
+    var range=el.ownerDocument.createRange();
     if(req.Mode==='append')range.setStart(el,end);else range.setStart(el,start);
     range.setEnd(el,end);
     if(req.Mode==='append')range.collapse(true);
     var selection=(el.ownerDocument||document).getSelection();
-    selection.removeAllRanges();selection.addRange(range);
+    selection.removeAllRanges();
+    // addRange ignores ranges inside a shadow root.
+    if(el.getRootNode()===el.ownerDocument)selection.addRange(range);
+    else selection.setBaseAndExtent(range.startContainer,range.startOffset,range.endContainer,range.endOffset);
   }else{
     setNativeValue(el,requested);
-    try{el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:incoming}));}catch(e){el.dispatchEvent(new Event('input',{bubbles:true}));}
-    el.dispatchEvent(new Event('change',{bubbles:true}));
+    try{el.dispatchEvent(new view.InputEvent('input',{bubbles:true,inputType:'insertText',data:incoming}));}catch(e){el.dispatchEvent(new view.Event('input',{bubbles:true}));}
+    el.dispatchEvent(new view.Event('change',{bubbles:true}));
   }
+  // Verification re-reads this element. A selector alone cannot reach into a
+  // frame or shadow root, and is only used if the editor replaced the node.
+  try{Object.defineProperty(window,'__aptevaComputerText',{value:{element:el,root:el.getRootNode()},configurable:true});}catch(e){}
   return {
     ok:true,
     kind:isContentEditable?'contenteditable':'native',
@@ -214,7 +224,7 @@ func Set(ctx context.Context, target Target, req SetRequest) (SetResult, error) 
     contenteditable:isContentEditable,
     single_line:isNative&&String(el.tagName||'').toLowerCase()==='input'
   };
-})(%s,%s)`, domselector.UniqueCSSPathFunction, string(targetJSON), string(reqJSON))
+})(%s,%s)`, domselector.UniqueCSSPathFunction, hittest.Script, string(targetJSON), string(reqJSON))
 
 	var prepared setPreparation
 	if err := cdputil.Run(ctx, chromedp.Evaluate(prepareJS, &prepared)); err != nil {
@@ -255,7 +265,8 @@ func Set(ctx context.Context, target Target, req SetRequest) (SetResult, error) 
     }
   }
   function read(){
-    var el=document.querySelector(selector);
+    var saved=window.__aptevaComputerText,el=saved&&saved.element;
+    if(!el||!el.isConnected){try{el=(saved?saved.root:document).querySelector(selector);}catch(e){el=null;}}
     if(!el)return {error:'set_text: target disappeared during verification'};
     var contenteditable=!el.matches('input,textarea')&&(!!el.isContentEditable||el.getAttribute('role')==='textbox');
     var text=normalizeLines(contenteditable?editableText(el):(el.value||''));

@@ -62,3 +62,27 @@ func TestEventsLeavesUnknownStringsAsLiteralFallback(t *testing.T) {
 		t.Fatalf("unknown string should fall back to literal typing, got ok=%v events=%#v", ok, events)
 	}
 }
+
+func TestEventsCarryTheCharacterChromeMustInsert(t *testing.T) {
+	for _, tt := range []struct{ press, key, code, text string }{
+		{"Enter", "Enter", "Enter", "\r"},
+		{"shift+enter", "Enter", "Enter", "\r"},
+		{"Space", " ", "Space", " "},
+		{"shift+b", "B", "KeyB", "B"},
+		{"shift+1", "!", "Digit1", "!"},
+		{"shift+/", "?", "Slash", "?"},
+		{"ctrl+enter", "Enter", "Enter", ""},
+		{"ctrl+a", "a", "KeyA", ""},
+		{"ctrl+shift+z", "Z", "KeyZ", ""},
+		{"Tab", "Tab", "Tab", ""},
+	} {
+		events, ok, err := Events(tt.press)
+		if err != nil || !ok {
+			t.Fatalf("%s: ok=%v err=%v", tt.press, ok, err)
+		}
+		down, up := events[0], events[1]
+		if down.Key != tt.key || down.Code != tt.code || down.Text != tt.text || up.Text != "" {
+			t.Errorf("%s: key=%q code=%q text=%q", tt.press, down.Key, down.Code, down.Text)
+		}
+	}
+}
