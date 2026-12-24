@@ -124,7 +124,7 @@ type VenueLane struct {
 }
 
 type VenueSpec struct {
-	Policy   string             `json:"policy"` // funding or gap
+	Policy   string             `json:"policy"` // funding, gap or carry
 	Accounts []VenueAccount     `json:"accounts"`
 	Routes   []VenueRoute       `json:"routes"`
 	Lanes    []VenueLane        `json:"lanes,omitempty"`
@@ -172,8 +172,8 @@ func venueDefault(v *float64, d float64) {
 
 // Normalize fills defaults and rejects anything the model cannot represent.
 func (s *VenueSpec) Normalize() error {
-	if s.Policy != "funding" && s.Policy != "gap" {
-		return errors.New("policy must be funding or gap")
+	if s.Policy != "funding" && s.Policy != "gap" && s.Policy != "carry" {
+		return errors.New("policy must be funding, gap or carry")
 	}
 	venueDefault(&s.Step, 0.0001)
 	venueDefault(&s.HorizonHours, 72)
@@ -242,6 +242,9 @@ func (s *VenueSpec) Normalize() error {
 		}
 		if s.Policy == "funding" && (a.Kind != "perp" || b.Kind != "perp") {
 			return errors.New("funding routes need two perpetuals")
+		}
+		if s.Policy == "carry" && (a.Kind == "perp" || b.Kind != "perp") {
+			return errors.New("carry routes buy the coin on a and short a perpetual on b")
 		}
 		if s.Policy == "gap" && (a.Kind == "perp" || b.Kind == "perp") {
 			return errors.New("gap routes trade spot or on-chain inventory, not perpetuals")
@@ -373,8 +376,9 @@ type VenueBook struct {
 	Balances  map[string]map[string]float64 `json:"balances"`
 	Positions map[string]VenuePosition      `json:"positions"`
 	Holds     map[string]VenueHold          `json:"holds"`
-	// Exposure is each route's own signed perpetual quantity on A and B, so
-	// routes that share a market never close each other's position.
+	// Exposure is each route's own signed quantity on A and B, so routes that
+	// share a market never close each other's position. It counts perpetuals,
+	// and for carry also the coins the route bought.
 	Exposure map[string][2]float64 `json:"exposure"`
 	Orders   []VenueOrder          `json:"orders"`
 	Transit  []VenueTransfer       `json:"in_transit"`
@@ -449,7 +453,9 @@ func (b *VenueBook) fee(m VenueMarket) float64 { return b.Spec.Fees[m.Venue+":"+
 
 // USD converts at the last observed rate. A coin has one value everywhere: the
 // average of its latest prices. Valuing it per venue would hide a captured gap
-// (sold high, bought low) until the coins were physically moved back.
+// (sold high, bought low) until the coins were physically moved back. A held
+// coin is worth what it sells for, so perpetual prices only stand in when no
+// coin price is known.
 func (b *VenueBook) USD(currency string) (float64, bool) {
 	if currency == "USD" {
 		return 1, true
@@ -457,7 +463,7 @@ func (b *VenueBook) USD(currency string) (float64, bool) {
 	if r, ok := b.Rates[currency]; ok && r.USD > 0 {
 		return r.USD, true
 	}
-	sum, n := 0.0, 0.0
+	coins, others := [2]float64{}, [2]float64{}
 	for _, k := range venueSorted(b.Prices) {
 		m, err := ParseVenueMarket(k)
 		if err != nil || m.Base != currency || b.Prices[k] <= 0 {
@@ -471,13 +477,20 @@ func (b *VenueBook) USD(currency string) (float64, bool) {
 			}
 			q = r.USD
 		}
-		sum += b.Prices[k] * q
-		n++
+		to := &coins
+		if m.Kind == "perp" {
+			to = &others
+		}
+		to[0] += b.Prices[k] * q
+		to[1]++
 	}
-	if n == 0 {
+	if coins[1] == 0 {
+		coins = others
+	}
+	if coins[1] == 0 {
 		return 0, false
 	}
-	return sum / n, true
+	return coins[0] / coins[1], true
 }
 
 func (b *VenueBook) rateFresh(currency string, at time.Time) bool {
@@ -635,6 +648,10 @@ func (b *VenueBook) Affordable(m VenueMarket, side int, px, feeRate float64, red
 	if m.Kind != "perp" {
 		if side < 0 {
 			return math.Max(0, b.Balances[m.Venue][m.Base])
+		}
+		// Cash that open perpetuals need as margin cannot buy coins.
+		if equity, notional := b.Collateral(m.Venue, m.Quote); notional > 0 {
+			quote = math.Min(quote, equity-notional*b.Spec.Initial)
 		}
 		return math.Max(0, quote/(px*(1+feeRate)))
 	}
@@ -820,10 +837,10 @@ func (b *VenueBook) liquidate(f VenueFrame, emit venueEmit) {
 			a, _ := ParseVenueMarket(r.A)
 			c, _ := ParseVenueMarket(r.B)
 			ex := b.Exposure[name]
-			if a.Venue == m.Venue && a.Quote == m.Quote {
+			if a.Kind == "perp" && a.Venue == m.Venue && a.Quote == m.Quote {
 				ex[0] = 0
 			}
-			if c.Venue == m.Venue && c.Quote == m.Quote {
+			if c.Kind == "perp" && c.Venue == m.Venue && c.Quote == m.Quote {
 				ex[1] = 0
 			}
 			if ex != b.Exposure[name] {
@@ -873,9 +890,10 @@ func (b *VenueBook) fill(f VenueFrame, emit venueEmit) {
 			l := &o.Legs[i]
 			left := l.Qty - l.Filled
 			m, _ := ParseVenueMarket(l.Market)
-			// A naked perpetual is repaired for as long as it takes. Spot
-			// inventory cannot be liquidated, so its repair eventually stops.
-			forced := o.Intent == "repair" && (m.Kind == "perp" || l.Tries < 10*b.Spec.Tries)
+			// Naked exposure is repaired for as long as it takes. In a gap book
+			// the coins are inventory the account wants anyway, so there the
+			// repair eventually stops.
+			forced := o.Intent == "repair" && (m.Kind == "perp" || b.Spec.Policy == "carry" || l.Tries < 10*b.Spec.Tries)
 			if left <= b.Spec.Step/2 || !forced && l.Tries >= b.Spec.Tries {
 				continue
 			}
@@ -924,7 +942,7 @@ func (b *VenueBook) fill(f VenueFrame, emit venueEmit) {
 				usd, _ := b.USD(m.Quote)
 				b.Stats.Slippage += float64(l.Side) * (value - got*mid) * usd
 				b.trade(f.At, m, l.Side, got, value, feeRate)
-				if m.Kind == "perp" {
+				if m.Kind == "perp" || b.Spec.Policy == "carry" {
 					r, _ := b.route(o.Route)
 					ex, side := b.Exposure[o.Route], 0
 					if l.Market == r.B {
@@ -1063,6 +1081,9 @@ func (b *VenueBook) Accept(f VenueFrame, decisions []VenueDecision) ([]VenueEven
 			if held || b.Halt != "" || b.Status != "active" || dir != 1 && dir != -1 || qty <= 0 {
 				return nil, errors.New("route cannot open now")
 			}
+			if b.Spec.Policy == "carry" && dir != 1 {
+				return nil, errors.New("carry can only buy the coin and short the perpetual")
+			}
 			open := len(b.Holds)
 			for _, o := range b.Orders {
 				if o.Intent == "open" {
@@ -1097,7 +1118,11 @@ func (b *VenueBook) Accept(f VenueFrame, decisions []VenueDecision) ([]VenueEven
 			if d.Action == "open" && value/got*qty*usd > b.Spec.Notional*1.02 {
 				return nil, errors.New("order exceeds notional_usd")
 			}
-			legs[i].Limit = value / got * (1 + float64(legs[i].Side)*b.Spec.SlipBps/1e4)
+			// Hourly history fills at the next close. A limit meant for half a
+			// second would miss on ordinary hourly moves and leave one leg open.
+			if b.Mode != "history" {
+				legs[i].Limit = value / got * (1 + float64(legs[i].Side)*b.Spec.SlipBps/1e4)
+			}
 		}
 		b.OrderID++
 		b.Orders = append(b.Orders, VenueOrder{ID: b.OrderID, Route: d.Route, Intent: d.Action, Dir: dir, At: f.At, Legs: legs})

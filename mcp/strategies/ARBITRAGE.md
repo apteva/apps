@@ -12,7 +12,7 @@ decides. Neither app has a code path from these books to a broker or a wallet.
 
 | Test | Tool action | Policy | Prices | Use it for |
 |---|---|---|---|---|
-| Past funding | `backtest` | funding | hourly closes and settled funding, up to 90 days | is the difference large and stable enough? |
+| Past funding | `backtest` | funding, carry | hourly closes and settled funding, up to 90 days | is the difference large and stable enough? |
 | Replay | `replay` | both | your own recorded order books | price gaps, delays, failed legs |
 | Live paper | `start` | both | order books as they are recorded | the only realistic result |
 
@@ -40,7 +40,7 @@ appear on their own.
 |---|---|
 | `gap` | buy in one place, sell coins already held in another |
 | `funding` | long one perpetual, short another |
-| `carry` | buy the coin, short its perpetual; not available as a paper book yet |
+| `carry` | buy the coin, short its perpetual, on one exchange or two |
 
 - A result passes only with order books under 5 minutes old, both sides read
   within 2 minutes of each other. When a read fails, the pair is asked again on
@@ -63,6 +63,14 @@ appear on their own.
 **funding** holds one perpetual long and another short and collects the funding
 difference. It enters when the smoothed difference over `horizon_hours`, less
 the cost of opening and closing both legs, exceeds `entry_bps`.
+
+**carry** buys the coin on `a`, shorts its perpetual on `b` and collects the
+funding while shorts are paid. The entry rule is the same as for `funding`, and
+paying more for the coin than the perpetual's price counts as a cost. It never
+shorts the coin, because borrowing is not modelled. One account can hold both
+sides: it then pays for the coins in full and keeps the short's margin. The
+coins never count as margin, although some exchanges allow that. When the short
+is force-closed or one order fails, the coins are sold.
 
 **gap** buys on one venue and sells coins already held on the other. It enters
 when the executable difference exceeds all modelled costs plus `entry_bps`,
@@ -89,6 +97,7 @@ including a share of the cost of moving cash and coins back.
 - Venue failure. Every balance here assumes the venue pays out.
 - Coinbase shows its best level only, so its size is understated.
 - Past-funding tests move in hourly steps and have no historical order books.
+  Orders there fill at the next hourly price without a price limit.
   They assume 1 bp half
   spread and unlimited size, and a failed leg stays open for hours, so set
   `leg_failure_pct` to 0 to judge funding alone.

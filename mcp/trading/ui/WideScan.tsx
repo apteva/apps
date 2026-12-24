@@ -15,7 +15,7 @@ export const VENUES: Record<string, string> = {
   whitebit: "WhiteBIT", poloniex: "Poloniex", xt: "XT", bingx: "BingX", binanceus: "Binance.US", btcturk: "BtcTurk (Turkey)", bitso: "Bitso (Mexico)", luno: "Luno", phemex: "Phemex", dydx: "dYdX", lighter: "Lighter",
   "dex-ethereum": "Swap on Ethereum", "dex-bsc": "Swap on BNB Chain", "dex-solana": "Swap on Solana", "dex-base": "Swap on Base", "dex-arbitrum": "Swap on Arbitrum", "dex-polygon": "Swap on Polygon", "dex-avalanche": "Swap on Avalanche", "dex-optimism": "Swap on Optimism",
 };
-const TYPES = { gap: "Price gap", funding: "Funding", carry: "Hold and short" };
+const TYPES = { gap: "Price gap", funding: "Funding", carry: "Buy and short" };
 const pct = (bps: number | undefined, sign = false) => `${sign && (bps ?? 0) > 0 ? "+" : ""}${((bps ?? 0) / 100).toFixed(2)}%`;
 const money = (n: number, d = 2) => `${n < 0 ? "-" : ""}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}`;
 const price = (n: number) => `$${n >= 1 ? n.toLocaleString("en-US", { maximumFractionDigits: 4 }) : n.toPrecision(4)}`;

@@ -55,10 +55,19 @@ func (v *venueFeeds) hourly(ctx context.Context, m VenueMarket, start, end time.
 			}
 		case "bybit":
 			var r struct {
-				Result struct{ List [][]flexNumber }
+				RetCode int
+				RetMsg  string
+				Result  struct{ List [][]flexNumber }
 			}
-			if err := v.get(ctx, "bybit", "/v5/market/kline", url.Values{"category": {"linear"}, "symbol": {sym}, "interval": {"60"}, "start": {ms(from)}, "end": {strconv.FormatInt(to.UnixMilli()-1, 10)}, "limit": {"1000"}}, &r); err != nil {
+			category := "linear"
+			if m.Kind == "spot" {
+				category = "spot"
+			}
+			if err := v.get(ctx, "bybit", "/v5/market/kline", url.Values{"category": {category}, "symbol": {sym}, "interval": {"60"}, "start": {ms(from)}, "end": {strconv.FormatInt(to.UnixMilli()-1, 10)}, "limit": {"1000"}}, &r); err != nil {
 				return nil, err
+			}
+			if r.RetCode != 0 { // sent as a normal reply
+				return nil, fmt.Errorf("bybit %s: %s", sym, r.RetMsg)
 			}
 			for _, x := range r.Result.List {
 				if len(x) > 4 {
@@ -67,7 +76,11 @@ func (v *venueFeeds) hourly(ctx context.Context, m VenueMarket, start, end time.
 			}
 		case "okx":
 			var r struct{ Data [][]flexNumber }
-			if err := v.get(ctx, "okx", "/api/v5/market/history-candles", url.Values{"instId": {m.Base + "-" + m.Quote + "-SWAP"}, "bar": {"1H"}, "after": {ms(to)}, "before": {strconv.FormatInt(from.UnixMilli()-1, 10)}, "limit": {"100"}}, &r); err != nil {
+			inst := m.Base + "-" + m.Quote
+			if m.Kind == "perp" {
+				inst += "-SWAP"
+			}
+			if err := v.get(ctx, "okx", "/api/v5/market/history-candles", url.Values{"instId": {inst}, "bar": {"1H"}, "after": {ms(to)}, "before": {strconv.FormatInt(from.UnixMilli()-1, 10)}, "limit": {"100"}}, &r); err != nil {
 				return nil, err
 			}
 			for _, x := range r.Data {
@@ -135,13 +148,10 @@ func (v *venueFeeds) history(ctx context.Context, markets []string, start, end t
 		if err != nil {
 			return nil, err
 		}
-		if m.Kind != "perp" {
-			return nil, errors.New("history supports perpetual funding only; replay recorded books for price gaps")
-		}
-		switch m.Venue {
-		case "binance", "bybit", "okx", "hyperliquid":
+		switch m.Venue + ":" + m.Kind {
+		case "binance:perp", "bybit:perp", "okx:perp", "hyperliquid:perp", "binance:spot", "bybit:spot", "okx:spot", "coinbase:spot":
 		default:
-			return nil, fmt.Errorf("%s has no price history here; use Binance, Bybit, OKX or Hyperliquid, or start a live paper book", m.Venue)
+			return nil, fmt.Errorf("%s %s has no price history here; use Binance, Bybit or OKX, Hyperliquid perpetuals or Coinbase spot, or start a live paper book", m.Venue, m.Kind)
 		}
 		s := &series{}
 		if s.px, err = v.hourly(ctx, m, start, end); err != nil {
@@ -149,6 +159,9 @@ func (v *venueFeeds) history(ctx context.Context, markets []string, start, end t
 		}
 		if len(s.px)*100 < hours*98 {
 			return nil, fmt.Errorf("%s has %d of %d hourly prices", k, len(s.px), hours)
+		}
+		if all[k] = s; m.Kind != "perp" {
+			continue // a coin pays no funding
 		}
 		if s.funding, err = v.settled(ctx, m, start.Add(-72*time.Hour), end); err != nil {
 			return nil, err
@@ -161,7 +174,6 @@ func (v *venueFeeds) history(ctx context.Context, markets []string, start, end t
 				return nil, fmt.Errorf("%s has a funding gap at %s", k, s.funding[i].At.Format(time.RFC3339))
 			}
 		}
-		all[k] = s
 	}
 	frames := []VenueFrame{}
 	rates := map[string]VenueRate{}

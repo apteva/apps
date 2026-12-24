@@ -107,8 +107,11 @@ func TestJudgeFundingUsesTheLowerRate(t *testing.T) {
 		t.Errorf("%+v", o)
 	}
 	carry := Judge(WidePair{"carry", "ABC", "a", "b"}, wideSpot("a", "USDT", 1, 1.0001, 1e6, nil), widePerp("b", 1, 0.001, 0.001), wideRates(), map[string]float64{"a:spot": 10, "b:perp": 5}, 1000, 168, wideNow)
-	if carry.Grade != "good" || math.Abs(carry.Net-(210-30-2)) > 0.1 || carry.Paper != nil {
+	if carry.Grade != "good" || math.Abs(carry.Net-(210-30-2)) > 0.1 {
 		t.Errorf("%+v", carry)
+	}
+	if o := Judge(WidePair{"carry", "ABC", "a", "b"}, wideSpot("mexc", "USDT", 1, 1.0001, 1e6, nil), widePerp("mexc", 1, 0.001, 0.001), wideRates(), map[string]float64{"mexc:spot": 5, "mexc:perp": 4}, 1000, 168, wideNow); len(o.Paper) != 2 || o.Paper[0] != "mexc:spot:ABC-USDT" {
+		t.Errorf("one exchange can do both sides: %+v", o)
 	}
 }
 

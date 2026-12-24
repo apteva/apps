@@ -260,4 +260,19 @@ func TestVenueHistoryHasEveryMarketInEveryFrame(t *testing.T) {
 	if paid["binance:perp:BTC-USDT"] != 6 || paid["hyperliquid:perp:BTC-USDC"] != 48 {
 		t.Fatal(paid)
 	}
+	// A coin and its perpetual: the coin has prices but never a payment.
+	frames, err = feeds.history(context.Background(), []string{"binance:spot:BTC-USDT", "binance:perp:BTC-USDT"}, start, end)
+	if err != nil || len(frames) != 49 {
+		t.Fatal(len(frames), err)
+	}
+	for _, f := range frames {
+		if s := f.Snaps["binance:spot:BTC-USDT"]; s.Mid() <= 0 || s.Rate != 0 || s.Hours != 0 {
+			t.Fatalf("%+v", s)
+		}
+		for _, p := range f.Funding {
+			if p.Market != "binance:perp:BTC-USDT" {
+				t.Fatal(p.Market)
+			}
+		}
+	}
 }

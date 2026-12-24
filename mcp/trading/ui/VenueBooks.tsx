@@ -29,9 +29,11 @@ const day = (offset: number) => new Date(Date.now() + offset * 86400000).toISOSt
 export const priceResult = (s: any) => s.profit - s.stats.funding + s.stats.fees + s.stats.slippage + s.stats.gas + s.stats.transfer_fees + (s.stats.penalties || 0);
 export function reading(s: any) {
   if (s.status === "completed" && !s.stats.fills) return "No trade was made: the difference never covered the costs you set.";
-  if (s.spec?.policy === "funding" && s.stats.repairs && Math.abs(priceResult(s)) > Math.abs(s.stats.funding)) return "Most of this result came from price moves while one leg was missing. That is chance, not funding income, and could as easily have been a loss.";
+  if (s.spec?.policy !== "gap" && s.stats.repairs && Math.abs(priceResult(s)) > Math.abs(s.stats.funding)) return "Most of this result came from price moves while one leg was missing. That is chance, not funding income, and could as easily have been a loss.";
   return "";
 }
+const kinds: Record<string, string> = { gap: "Price", funding: "Funding", carry: "Buy and short" };
+const policyOf = (a: string, b: string) => (parse(a).kind === "perp" ? "funding" : parse(b).kind === "perp" ? "carry" : "gap");
 const words: Record<string, string> = { started: "Started", ordered: "Order placed", fill: "Filled", opened: "Position opened", closed: "Position closed", captured: "Gap captured", not_filled: "Not filled", leg_failed: "Leg failed", legs_mismatched: "One leg missing", repaired: "Exposure closed", funding: "Funding", transfer_sent: "Transfer sent", transfer_arrived: "Transfer arrived", liquidated: "Liquidated", halted: "Halted" };
 const input = "w-full text-sm px-2 py-1.5 bg-bg-input border border-border rounded text-text";
 const button = "text-xs px-3 py-1.5 rounded border border-border text-text hover:bg-bg-hover disabled:opacity-50";
@@ -66,12 +68,19 @@ function Equity({ points, capital }: { points: [number, number][]; capital: numb
 export function buildSpec(form: { a: string; b: string; capital: number; notional: number; entry: number; fail: number; days?: number }, frame: Frame | null) {
   const x = parse(form.a), y = parse(form.b);
   const spec: Record<string, unknown> = {
-    policy: x.kind === "perp" ? "funding" : "gap",
+    policy: policyOf(form.a, form.b),
     routes: [{ name: `${x.base}-${x.venue}-${y.venue}`, a: form.a, b: form.b }],
     notional_usd: form.notional, entry_bps: form.entry, leg_failure_pct: form.fail,
     latency_ms: 500, leg_delay_ms: 500, max_quote_age_ms: 15000,
   };
-  if (x.kind === "perp") return { ...spec, horizon_hours: (form.days || 3) * 24, accounts: [x, y].map((m) => ({ venue: m.venue, currency: m.quote, amount: form.capital })) };
+  if (spec.policy !== "gap") {
+    const accounts: { venue: string; currency: string; amount: number }[] = [];
+    for (const m of [x, y]) {
+      const same = accounts.find((o) => o.venue === m.venue && o.currency === m.quote);
+      if (same) same.amount += form.capital; else accounts.push({ venue: m.venue, currency: m.quote, amount: form.capital });
+    }
+    return { ...spec, horizon_hours: (form.days || 3) * 24, accounts };
+  }
   const rate = (c: string) => (c === "USD" ? 1 : frame?.fx[c]?.v || 0);
   const accounts: { venue: string; currency: string; amount: number }[] = [];
   for (const [key, m] of [[form.a, x], [form.b, y]] as const) {
@@ -130,10 +139,10 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
   const show = (book: string) => { wanted.current = book; setOpen(book); setDetail(null); if (book) load(); };
 
   const markets = useMemo(() => status?.config.markets || [], [status]);
-  const partners = useMemo(() => { if (!a) return []; const m = parse(a); return markets.filter((k) => { const o = parse(k); return k !== a && o.base === m.base && (o.kind === "perp") === (m.kind === "perp"); }); }, [a, markets]);
+  const partners = useMemo(() => { if (!a) return []; const m = parse(a); return markets.filter((k) => { const o = parse(k); return k !== a && o.base === m.base && (m.kind !== "perp" || o.kind === "perp"); }).sort((p, q) => Number(parse(p).kind === "perp" && m.kind !== "perp") - Number(parse(q).kind === "perp" && m.kind !== "perp")); }, [a, markets]);
   useEffect(() => { if (!a && markets.length) setA(markets.find((k) => parse(k).kind === "perp") || markets[0]); }, [a, markets]);
   useEffect(() => { if (partners.length && !partners.includes(b)) setB(partners[0]); }, [partners, b]);
-  const spot = !!a && parse(a).kind !== "perp";
+  const policy = a && b ? policyOf(a, b) : "funding", spot = policy === "gap";
   useEffect(() => { if (spot && mode === "backtest") setMode("start"); }, [spot, mode]);
 
   const submit = async (e: FormEvent<HTMLFormElement>) => {
@@ -180,7 +189,7 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
           <div className="overflow-x-auto"><table className="w-full text-xs">
             <thead className="text-text-dim text-left"><tr><th className="py-1 pr-3 font-medium">Buy</th><th className="pr-3 font-medium">Sell</th><th className="pr-3 font-medium">Type</th><th className="pr-3 font-medium text-right">Difference</th><th className="pr-3 font-medium text-right">Costs</th><th className="font-medium text-right">Left over</th></tr></thead>
             <tbody>{scan.slice(0, 12).map((o) => (
-              <tr key={o.policy + o.a + o.b} className="border-t border-border"><td className="py-1.5 pr-3">{label(o.dir > 0 ? o.a : o.b)}</td><td className="pr-3">{label(o.dir > 0 ? o.b : o.a)}</td><td className="pr-3">{o.policy === "gap" ? "Price" : "Funding"}</td><td className="pr-3 text-right tabular-nums">{num(o.gross_bps, 1)}</td><td className="pr-3 text-right tabular-nums">{num(o.gross_bps - o.net_bps, 1)}</td><td className={`text-right tabular-nums font-medium ${tone(o.net_bps)}`}>{num(o.net_bps, 1)}</td></tr>
+              <tr key={o.policy + o.a + o.b} className="border-t border-border"><td className="py-1.5 pr-3">{label(o.dir > 0 ? o.a : o.b)}</td><td className="pr-3">{label(o.dir > 0 ? o.b : o.a)}</td><td className="pr-3">{kinds[o.policy] || o.policy}</td><td className="pr-3 text-right tabular-nums">{num(o.gross_bps, 1)}</td><td className="pr-3 text-right tabular-nums">{num(o.gross_bps - o.net_bps, 1)}</td><td className={`text-right tabular-nums font-medium ${tone(o.net_bps)}`}>{num(o.net_bps, 1)}</td></tr>
             ))}</tbody>
           </table></div>
         </section>
@@ -202,8 +211,8 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
         <form ref={form} onSubmit={submit} className="border border-border rounded p-3 space-y-3">
           <h3 className="text-sm font-semibold m-0">Test a pair</h3>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <Field name="First market"><select className={input} name="a" value={a} onChange={(e) => setA(e.target.value)}>{markets.map((k) => <option key={k} value={k}>{label(k)}</option>)}</select></Field>
-            <Field name="Second market"><select className={input} name="b" value={b} onChange={(e) => setB(e.target.value)}>{partners.map((k) => <option key={k} value={k}>{label(k)}</option>)}</select></Field>
+            <Field name={policy === "carry" ? "Coin to buy" : "First market"}><select className={input} name="a" value={a} onChange={(e) => setA(e.target.value)}>{markets.map((k) => <option key={k} value={k}>{label(k)}</option>)}</select></Field>
+            <Field name={policy === "carry" ? "Perpetual to short" : "Second market"}><select className={input} name="b" value={b} onChange={(e) => setB(e.target.value)}>{partners.map((k) => <option key={k} value={k}>{label(k)}</option>)}</select></Field>
             <Field name="Test type"><select className={input} name="mode" value={mode} onChange={(e) => setMode(e.target.value)}>{!spot && <option value="backtest">Past funding</option>}<option value="replay">Replay recorded prices</option><option value="start">Live paper</option></select></Field>
             <Field name="Name"><input className={input} name="book" required pattern="[A-Za-z0-9_.\-]{1,60}" placeholder="btc-funding-1" /></Field>
             <Field name="Paper money per venue ($)"><input className={input} name="capital" type="number" min="100" step="any" defaultValue="5000" /></Field>
@@ -213,7 +222,7 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
             <Field name="Simulated failed orders (%)"><input className={input} name="fail" type="number" min="0" max="90" step="any" defaultValue="5" /></Field>
             {mode === "backtest" && <><Field name="From"><input className={input} name="start" type="date" defaultValue={day(-60)} /></Field><Field name="Until"><input className={input} name="end" type="date" defaultValue={day(-1)} /></Field></>}
           </div>
-          <div className="flex items-center gap-3"><button className={primary} disabled={busy || !b}>{mode === "start" ? "Start paper run" : "Run test"}</button><span className="text-xs text-text-muted">{spot ? "Each venue starts half in cash and half in coins. Moving either between venues costs fees and time." : `Each venue has its own margin. A gain on one cannot save a loss on the other.${mode === "start" ? " A live test watches funding for 6 hours before its first trade." : ""}`}</span></div>
+          <div className="flex items-center gap-3"><button className={primary} disabled={busy || !b}>{mode === "start" ? "Start paper run" : "Run test"}</button><span className="text-xs text-text-muted">{spot ? "Each venue starts half in cash and half in coins. Moving either between venues costs fees and time." : `${policy === "carry" ? "Buys the coin and shorts the same amount of its perpetual. The coins do not count as margin for the short." : "Each venue has its own margin. A gain on one cannot save a loss on the other."}${mode === "start" ? " A live test watches funding for 6 hours before its first trade." : ""}`}</span></div>
         </form>
       )}
 
@@ -223,7 +232,7 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
           <div className="overflow-x-auto"><table className="w-full text-xs">
             <thead className="text-text-dim text-left"><tr><th className="py-1 pr-3 font-medium">Name</th><th className="pr-3 font-medium">Type</th><th className="pr-3 font-medium">State</th><th className="pr-3 font-medium text-right">Trades</th><th className="font-medium text-right">Profit</th></tr></thead>
             <tbody>{books.map((r) => (
-              <tr key={r.book} className="border-t border-border"><td className="py-1.5 pr-3"><button className="text-accent hover:underline" onClick={() => show(open === r.book ? "" : r.book)}>{r.book}</button></td><td className="pr-3">{r.policy === "gap" ? "Price" : "Funding"}, {r.mode === "forward" ? "live paper" : r.mode === "history" ? "past data" : "replay"}</td><td className="pr-3">{r.halt || r.error || r.status}</td><td className="pr-3 text-right tabular-nums">{r.trades}</td><td className={`text-right tabular-nums ${tone(r.profit)}`}>{usd(r.profit)}</td></tr>
+              <tr key={r.book} className="border-t border-border"><td className="py-1.5 pr-3"><button className="text-accent hover:underline" onClick={() => show(open === r.book ? "" : r.book)}>{r.book}</button></td><td className="pr-3">{kinds[r.policy] || r.policy}, {r.mode === "forward" ? "live paper" : r.mode === "history" ? "past data" : "replay"}</td><td className="pr-3">{r.halt || r.error || r.status}</td><td className="pr-3 text-right tabular-nums">{r.trades}</td><td className={`text-right tabular-nums ${tone(r.profit)}`}>{usd(r.profit)}</td></tr>
             ))}</tbody>
           </table></div>
         )}

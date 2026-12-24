@@ -74,7 +74,7 @@ func decide(b *VenueBook, f VenueFrame) []VenueDecision {
 		}
 		var o Opportunity
 		var ok bool
-		if b.Spec.Policy == "funding" {
+		if b.Spec.Policy != "gap" {
 			// One reading is not a trend. Wait for a quarter of a half-life.
 			if f.At.Sub(b.Start).Hours() < b.Spec.HalfLife/4 {
 				continue
@@ -177,18 +177,32 @@ func (b *VenueBook) size(x, y *leg, dir int, want float64) float64 {
 
 // FundingEdge is the expected funding over the horizon less the full cost of
 // opening and closing both legs. The price difference between the venues is
-// neither income nor cost here: it is unknown until the position closes.
+// neither income nor cost here: it is unknown until the position closes. A
+// carry route (coin on A, perpetual on B) only ever buys the coin, and paying
+// more for it than the perpetual's price does count as a cost.
 func FundingEdge(b *VenueBook, f VenueFrame, r VenueRoute, rateA, rateB float64) (Opportunity, bool) {
 	x, y, ok := b.legs(f, r)
 	if !ok {
 		return Opportunity{}, false
 	}
-	dir := 1
+	carry, dir := x.m.Kind != "perp", 1
+	if carry && rateB <= rateA {
+		return Opportunity{}, false // the short would pay
+	}
 	if rateB < rateA {
 		dir = -1
 	}
-	want := b.Spec.Notional / math.Max(x.mid, y.mid)
-	want = math.Min(want, math.Min(b.Affordable(x.m, dir, x.s.Mid(), x.fee, false), b.Affordable(y.m, -dir, y.s.Mid(), y.fee, false)))
+	want, room := b.Spec.Notional/math.Max(x.mid, y.mid), 1.0
+	if carry {
+		room = (1 + b.Spec.SlipBps/1e4) * 1.002 // coins are paid in full, so leave room for the price moving
+	}
+	if carry && x.m.Venue == y.m.Venue && x.m.Quote == y.m.Quote {
+		// One account pays for the coins and holds the margin.
+		cash := b.Affordable(x.m, 1, 1, 0, false)
+		want = math.Min(want, cash/(x.s.Mid()*room*(1+x.fee)+y.s.Mid()*room*(b.Spec.Initial+y.fee)))
+	} else {
+		want = math.Min(want, math.Min(b.Affordable(x.m, dir, x.s.Mid()*room, x.fee, false), b.Affordable(y.m, -dir, y.s.Mid(), y.fee, false)))
+	}
 	qty := b.size(&x, &y, dir, want)
 	if qty <= 0 {
 		return Opportunity{}, false
@@ -197,7 +211,12 @@ func FundingEdge(b *VenueBook, f VenueFrame, r VenueRoute, rateA, rateB float64)
 	impact := (math.Abs(x.value-qty*x.mid) + math.Abs(y.value-qty*y.mid)) / base * 1e4
 	o := Opportunity{Route: r.Name, A: r.A, B: r.B, Policy: "funding", Dir: dir, Qty: qty, USD: base,
 		Gross: math.Abs(rateB-rateA) * b.Spec.HorizonHours * 1e4, Fees: 2 * (x.fee + y.fee) * 1e4, Impact: 2 * impact}
-	o.Net = o.Gross - o.Fees - o.Impact
+	if carry {
+		o.Policy = "carry"
+		o.Impact += math.Max(0, x.mid/y.mid-1) * 1e4
+		o.Gas = 2 * (x.s.Gas + y.s.Gas) / base * 1e4
+	}
+	o.Net = o.Gross - o.Fees - o.Impact - o.Gas
 	return o, true
 }
 
@@ -334,19 +353,24 @@ func Scan(f VenueFrame, fees map[string]float64, notional, horizon float64) ([]O
 			if err != nil {
 				return nil, err
 			}
-			if x.Base != y.Base || (x.Kind == "perp") != (y.Kind == "perp") {
+			if x.Base != y.Base {
 				continue
 			}
-			policy := "gap"
-			if x.Kind == "perp" {
+			policy, r := "gap", VenueRoute{x.Base + "-" + x.Venue + "-" + y.Venue, a, c}
+			switch {
+			case x.Kind == "perp" && y.Kind == "perp":
 				policy = "funding"
+			case x.Kind == "perp":
+				policy, r = "carry", VenueRoute{x.Base + "-" + y.Venue + "-" + x.Venue, c, a}
+			case y.Kind == "perp":
+				policy = "carry"
 			}
-			routes[policy] = append(routes[policy], VenueRoute{x.Base + "-" + x.Venue + "-" + y.Venue, a, c})
+			routes[policy] = append(routes[policy], r)
 			venues[x.Venue], venues[y.Venue] = true, true
 		}
 	}
 	out := []Opportunity{}
-	for _, policy := range []string{"funding", "gap"} {
+	for _, policy := range []string{"funding", "carry", "gap"} {
 		b := NewVenueBook("scan", "replay", VenueSpec{Policy: policy, Notional: notional, HorizonHours: horizon, Step: 1e-6, MaxAgeMS: 60000, RateAgeMin: 30, SlipBps: 20, Initial: 0.2, Fees: fees}, time.Time{})
 		b.Rates = f.Rates
 		for v := range venues {
@@ -360,7 +384,7 @@ func Scan(f VenueFrame, fees map[string]float64, notional, horizon float64) ([]O
 		for _, r := range routes[policy] {
 			var o Opportunity
 			var ok bool
-			if policy == "funding" {
+			if policy != "gap" {
 				o, ok = FundingEdge(b, f, r, f.Snaps[r.A].hourly(), f.Snaps[r.B].hourly())
 			} else {
 				o, ok = GapEdge(b, f, r, false)

@@ -238,7 +238,7 @@ func createVenueBook(db *sql.DB, pid string, args map[string]any, now time.Time)
 		if e1 != nil || e2 != nil || end.Sub(start) < 24*time.Hour || end.Sub(start) > 90*24*time.Hour || end.After(now.Add(-time.Hour)) {
 			return nil, errors.New("history needs UTC dates covering 1 to 90 past days, end exclusive")
 		}
-		if s.Policy != "funding" {
+		if s.Policy == "gap" {
 			return nil, errors.New("price gaps cannot be tested on hourly closes; record books, then replay them")
 		}
 		b.Start, b.End, b.Status = start, end, "queued"

@@ -454,7 +454,7 @@ func Judge(p WidePair, a, b WideCheck, rates map[string]VenueRate, fees map[stri
 	default:
 		o.Grade = "good"
 	}
-	if x, y := paperKey(ma), paperKey(mb); p.Type != "carry" && x != "" && y != "" {
+	if x, y := paperKey(ma), paperKey(mb); x != "" && y != "" {
 		o.Paper = []string{x, y}
 	}
 	return o

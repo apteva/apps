@@ -251,7 +251,7 @@ func TestScanAndSpecValidation(t *testing.T) {
 	at := t0
 	f := VenueFrame{Seq: 1, At: at, Rates: fx(at), Snaps: map[string]VenueSnap{A: perp(1000, 0, 8, at), B: perp(1000, 0.0001, 1, at), S: book(1000, 0.1, 100, at), J: book(102000, 10, 100, at)}}
 	got, err := Scan(f, map[string]float64{"binance:perp": 5, "hyperliquid:perp": 4.5, "kraken:spot": 10, "bitflyer:spot": 10}, 1000, 72)
-	if err != nil || len(got) != 2 || got[0].Policy != "gap" || got[0].Dir != -1 {
+	if err != nil || len(got) != 4 || got[0].Policy != "gap" || got[0].Dir != -1 || got[1].Policy != "funding" || got[2].Policy != "carry" || got[2].A != S || got[2].B != B {
 		t.Fatalf("%+v %v", got, err)
 	}
 	for name, edit := range map[string]func(*VenueSpec){
