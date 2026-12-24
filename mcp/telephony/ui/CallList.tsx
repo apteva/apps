@@ -10,9 +10,10 @@ interface Row extends ListedCall {
   recordingStatus: string;
 }
 
-const COLUMNS = "7.5rem 9rem 9rem minmax(6rem,1fr) 6rem 6rem";
+// Numbers have up to 15 digits, which take 9.6rem in a wide font such as Verdana.
+const COLUMNS = "7.5rem 10rem 10rem minmax(6rem,1fr) 6rem 6rem";
 // Below this the six columns no longer fit, so each call becomes a compact row.
-const TABLE_WIDTH = 760;
+const TABLE_WIDTH = 800;
 
 function DirectionIcon({ direction }: { direction: string }) {
   const inbound = direction === "inbound";

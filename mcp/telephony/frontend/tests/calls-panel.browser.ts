@@ -7,6 +7,7 @@ const css = `
   .flex-col{flex-direction:column} .min-w-0{min-width:0} .min-h-0{min-height:0} .h-full{height:100%} .w-full{width:100%} .shrink-0{flex-shrink:0}
   .overflow-auto{overflow:auto} .overflow-x-auto{overflow-x:auto} .truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .gap-2{gap:8px} .gap-3{gap:12px} .px-4{padding-left:16px;padding-right:16px} .text-sm{font-size:14px} .text-xs{font-size:12px} button,select,input{font:inherit}
+  html,body,#root{font-family:Verdana,"DejaVu Sans",sans-serif} /* The widest font a system is likely to have. */
 `;
 type Body = Record<string, any> | undefined;
 type Answer = (path: string, request: { method: string; body: Body; url: URL }) => unknown;
@@ -61,6 +62,15 @@ test("the call list shows who handled each call and whole phone numbers", async 
   expect(await list(page).evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   await list(page).getByRole("button", { name: /Sam Durand/ }).click();
   await expect(page.getByRole("complementary", { name: "Call details" }).locator("dl").first()).toContainText("Handled bySam Durand");
+});
+
+test("the call list never scrolls sideways, as a table or as compact rows", async ({ page }) => {
+  await open(page, (path) => path === "/calls" ? { calls: [call("person", { to_number: "+4915112345678901", handled_by: { id: "u2", name: "Sam Durand", kind: "person" } })], next_cursor: "" } : undefined);
+  await expect(list(page).getByRole("button", { name: /Sam Durand/ })).toBeVisible();
+  for (const width of [1400, 1340, 1330, 1280, 1024, 899, 805, 799, 768, 375]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect.poll(() => list(page).evaluate((element) => element.scrollWidth - element.clientWidth), { message: `at ${width} px` }).toBeLessThanOrEqual(0);
+  }
 });
 
 test("a search and loaded pages survive live updates", async ({ page }) => {
