@@ -1,19 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
 	backends "github.com/apteva/apps/mcp/computer/internal/browser"
 	"github.com/apteva/apps/mcp/computer/internal/browser/browserbase"
+	"github.com/apteva/apps/mcp/computer/internal/browser/providerhttp"
 	"github.com/apteva/apps/mcp/computer/internal/browser/replay"
 	"github.com/apteva/apps/mcp/computer/internal/browser/steel"
 )
@@ -43,7 +47,67 @@ func defaultReplayResolver(ctx *sdk.AppCtx, backend string) (replay.Resolver, er
 	}
 }
 
-func replayResolverForSession(ctx *sdk.AppCtx, row *ComputerSession) (replay.Resolver, error) {
+// replayResolverTTL bounds how long a recording keeps using credentials that
+// were already fetched. A player requests a segment every few seconds, and each
+// lookup is a call to the platform.
+const replayResolverTTL = time.Minute
+
+type cachedReplayResolver struct {
+	mu       sync.Mutex
+	resolver replay.Resolver
+	expires  time.Time
+}
+
+// replayResolverCache is ready for use at its zero value.
+type replayResolverCache struct {
+	mu      sync.Mutex
+	entries map[string]*cachedReplayResolver
+}
+
+func (c *replayResolverCache) entry(id string) *cachedReplayResolver {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	for key, entry := range c.entries {
+		// A busy entry is being filled, so it is not stale.
+		if key != id && entry.mu.TryLock() {
+			if now.After(entry.expires) {
+				delete(c.entries, key)
+			}
+			entry.mu.Unlock()
+		}
+	}
+	if c.entries == nil {
+		c.entries = map[string]*cachedReplayResolver{}
+	}
+	if c.entries[id] == nil {
+		c.entries[id] = &cachedReplayResolver{}
+	}
+	return c.entries[id]
+}
+
+func (c *replayResolverCache) forget(id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, id)
+}
+
+func (a *App) replayResolverForSession(ctx *sdk.AppCtx, row *ComputerSession) (replay.Resolver, error) {
+	entry := a.replayResolvers.entry(row.ID)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.resolver != nil && time.Now().Before(entry.expires) {
+		return entry.resolver, nil
+	}
+	resolver, err := createReplayResolver(ctx, row)
+	if err != nil {
+		return nil, err
+	}
+	entry.resolver, entry.expires = resolver, time.Now().Add(replayResolverTTL)
+	return resolver, nil
+}
+
+func createReplayResolver(ctx *sdk.AppCtx, row *ComputerSession) (replay.Resolver, error) {
 	lease, err := leaseForSession(ctx.AppDB(), row.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return newReplayResolver(ctx, row.Backend)
@@ -62,6 +126,30 @@ func replayResolverForSession(ctx *sdk.AppCtx, row *ComputerSession) (replay.Res
 		return steel.NewReplayResolver(cfg.APIKey), nil
 	}
 	return nil, fmt.Errorf("unsupported recording backend %s", row.Backend)
+}
+
+// recordingFailed reports whether the provider itself refused the recording.
+// A cancelled request, network trouble, throttling, an outage or a credential
+// problem says nothing about the recording and must not change its status.
+func recordingFailed(err error) bool {
+	var refused *replay.HTTPError
+	if !errors.As(err, &refused) {
+		return false
+	}
+	switch refused.Status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return false
+	}
+	return refused.Status >= 400 && refused.Status < 500
+}
+
+// recordingError drops credentials that the provider may have revoked.
+func (a *App) recordingError(id string, err error) error {
+	var refused *replay.HTTPError
+	if errors.As(err, &refused) && (refused.Status == http.StatusUnauthorized || refused.Status == http.StatusForbidden) {
+		a.replayResolvers.forget(id)
+	}
+	return providerhttp.Redact(err)
 }
 
 func (a *App) toolBrowserRecording(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -99,10 +187,9 @@ func (a *App) recordingMetadata(requestCtx context.Context, ctx *sdk.AppCtx, id 
 		return a.recordingOutput(ctx, row, "unavailable", nil, "provider session id is unavailable"), nil
 	}
 
-	resolver, err := replayResolverForSession(ctx, row)
+	resolver, err := a.replayResolverForSession(ctx, row)
 	if err != nil {
-		_ = a.updateRecordingStatus(ctx, row, "failed", err.Error())
-		return a.recordingOutput(ctx, row, "failed", nil, err.Error()), nil
+		return a.recordingUnreachable(ctx, row, providerhttp.Redact(err)), nil
 	}
 	recording, err := resolver.Metadata(requestCtx, row.BackendSessionID)
 	if errors.Is(err, replay.ErrNotFound) {
@@ -111,6 +198,13 @@ func (a *App) recordingMetadata(requestCtx context.Context, ctx *sdk.AppCtx, id 
 		return a.recordingOutput(ctx, row, status, nil, ""), nil
 	}
 	if err != nil {
+		if errors.Is(requestCtx.Err(), context.Canceled) {
+			return nil, requestCtx.Err()
+		}
+		failed := recordingFailed(err)
+		if err = a.recordingError(id, err); !failed {
+			return a.recordingUnreachable(ctx, row, err), nil
+		}
 		_ = a.updateRecordingStatus(ctx, row, "failed", err.Error())
 		return a.recordingOutput(ctx, row, "failed", nil, err.Error()), nil
 	}
@@ -120,6 +214,14 @@ func (a *App) recordingMetadata(requestCtx context.Context, ctx *sdk.AppCtx, id 
 	}
 	_ = a.updateRecordingStatus(ctx, row, status, "")
 	return a.recordingOutput(ctx, row, status, recording.Streams, ""), nil
+}
+
+// recordingUnreachable answers this request only: the saved status stays as it
+// was and no recording.failed event is sent.
+func (a *App) recordingUnreachable(ctx *sdk.AppCtx, row *ComputerSession, err error) map[string]any {
+	out := a.recordingOutput(ctx, row, "failed", nil, err.Error())
+	out["retryable"] = true
+	return out
 }
 
 func missingRecordingStatus(row *ComputerSession, now time.Time) string {
@@ -212,7 +314,7 @@ func (a *App) withRecordingQuery(path string, ctx *sdk.AppCtx, key, value string
 }
 
 func (a *App) recordingPlaylist(requestCtx context.Context, ctx *sdk.AppCtx, id, streamID string) ([]byte, string, error) {
-	row, resolver, err := recordingResolver(ctx, id)
+	row, resolver, err := a.recordingResolver(ctx, id)
 	if err != nil {
 		return nil, "", err
 	}
@@ -221,7 +323,7 @@ func (a *App) recordingPlaylist(requestCtx context.Context, ctx *sdk.AppCtx, id,
 	}
 	body, contentType, err := resolver.Playlist(requestCtx, row.BackendSessionID, streamID)
 	if err != nil {
-		return nil, "", err
+		return nil, "", a.recordingError(id, err)
 	}
 	if resourceResolver, ok := resolver.(replay.ResourceResolver); ok {
 		body, err = rewriteAuthenticatedPlaylist(body, resourceResolver, row.BackendSessionID, func(token string) string {
@@ -237,7 +339,7 @@ func (a *App) recordingPlaylist(requestCtx context.Context, ctx *sdk.AppCtx, id,
 	return body, contentType, nil
 }
 
-func recordingResolver(ctx *sdk.AppCtx, id string) (*ComputerSession, replay.Resolver, error) {
+func (a *App) recordingResolver(ctx *sdk.AppCtx, id string) (*ComputerSession, replay.Resolver, error) {
 	if ctx == nil || ctx.AppDB() == nil {
 		return nil, nil, errors.New("computer session history is unavailable")
 	}
@@ -254,8 +356,8 @@ func recordingResolver(ctx *sdk.AppCtx, id string) (*ComputerSession, replay.Res
 	if row.BackendSessionID == "" {
 		return row, nil, errors.New("provider session id is unavailable")
 	}
-	resolver, err := replayResolverForSession(ctx, row)
-	return row, resolver, err
+	resolver, err := a.replayResolverForSession(ctx, row)
+	return row, resolver, providerhttp.Redact(err)
 }
 
 func rewriteAuthenticatedPlaylist(body []byte, resolver replay.ResourceResolver, providerSessionID string, route func(string) string) ([]byte, error) {
@@ -354,7 +456,7 @@ func (a *App) handleRecordingAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := appCtxForRequest(r, nil)
-	row, resolver, err := recordingResolver(ctx, id)
+	row, resolver, err := a.recordingResolver(ctx, id)
 	if err != nil {
 		writeRecordingHTTPError(w, err)
 		return
@@ -364,27 +466,57 @@ func (a *App) handleRecordingAsset(w http.ResponseWriter, r *http.Request) {
 		httpErr(w, http.StatusNotFound, "recording resource not found")
 		return
 	}
-	body, contentType, err := resourceResolver.Resource(r.Context(), row.BackendSessionID, r.URL.Query().Get("token"))
+	resource, err := openRecordingResource(r.Context(), resourceResolver, row.BackendSessionID, r.URL.Query().Get("token"))
 	if err != nil {
-		writeRecordingHTTPError(w, err)
+		writeRecordingHTTPError(w, a.recordingError(id, err))
 		return
 	}
-	if strings.Contains(strings.ToLower(contentType), "mpegurl") || strings.HasPrefix(strings.TrimSpace(string(body)), "#EXTM3U") {
-		body, err = rewriteAuthenticatedPlaylist(body, resourceResolver, row.BackendSessionID, func(token string) string {
-			return a.recordingAssetURL(ctx, id, streamID, token)
-		})
+	defer resource.Close()
+	contentType := resource.ContentType
+	if resource.Playlist {
+		body, err := io.ReadAll(resource)
+		if err == nil {
+			body, err = rewriteAuthenticatedPlaylist(body, resourceResolver, row.BackendSessionID, func(token string) string {
+				return a.recordingAssetURL(ctx, id, streamID, token)
+			})
+		}
 		if err != nil {
-			writeRecordingHTTPError(w, err)
+			writeRecordingHTTPError(w, a.recordingError(id, err))
 			return
 		}
-		contentType = "application/vnd.apple.mpegurl"
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Header().Set("Cache-Control", "private, no-store")
+		_, _ = w.Write(body)
+		return
 	}
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "private, no-store")
-	_, _ = w.Write(body)
+	if resource.Size >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(resource.Size, 10))
+	}
+	if _, err := io.Copy(w, resource); err != nil {
+		// The status is already sent. Dropping the connection is the only way
+		// to tell the player that this segment is incomplete.
+		panic(http.ErrAbortHandler)
+	}
+}
+
+// openRecordingResource streams when the provider supports it.
+func openRecordingResource(ctx context.Context, resolver replay.ResourceResolver, providerSessionID, token string) (*replay.Resource, error) {
+	if streamer, ok := resolver.(replay.ResourceStreamer); ok {
+		return streamer.OpenResource(ctx, providerSessionID, token)
+	}
+	body, contentType, err := resolver.Resource(ctx, providerSessionID, token)
+	if err != nil {
+		return nil, err
+	}
+	return &replay.Resource{
+		Reader: bytes.NewReader(body), Closer: io.NopCloser(nil), ContentType: contentType, Size: int64(len(body)),
+		Playlist: strings.Contains(strings.ToLower(contentType), "mpegurl") || strings.HasPrefix(strings.TrimSpace(string(body)), "#EXTM3U"),
+	}, nil
 }
 
 func parseRecordingPath(path, kind string) (string, string, bool) {

@@ -12,6 +12,7 @@ import (
 	_ "image/png"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/apteva/app-sdk"
@@ -34,10 +35,16 @@ type lease struct {
 }
 
 type Computer struct {
-	call              Caller
-	target            api.SessionTarget
-	lease             lease
+	call   Caller
+	target api.SessionTarget
+	// lease is written only by the goroutine running an action, under leaseMu,
+	// so that goroutine may read it freely; other readers take leaseMu.
+	lease   lease
+	leaseMu sync.Mutex
+	// display is the phone's size at the last capture. observed is its size in
+	// the last screenshot handed to the caller, which pixel coordinates refer to.
 	display           api.DisplaySize
+	observed          api.DisplaySize
 	request           context.Context
 	ttl               int
 	startupWindow     time.Duration
@@ -45,6 +52,7 @@ type Computer struct {
 	busyRetryDelay    time.Duration
 	queue             Queue
 	queuePoll         time.Duration
+	lostOpenDelays    []time.Duration
 	closed            bool
 }
 
@@ -102,7 +110,7 @@ func (c *Computer) OpenSession(opts api.OpenOptions) error {
 	if err := c.openLease(args, &result, time.Duration(opts.WaitSeconds)*time.Second); err != nil {
 		return err
 	}
-	c.lease = result.Session
+	c.setLease(result.Session)
 	if c.lease.ID == "" {
 		return errors.New("mobile: open returned no session id")
 	}
@@ -149,10 +157,28 @@ func (c *Computer) ensureLease() error {
 	if out.Session.ID != c.lease.ID || out.Session.Status != "active" || out.Session.ExpiresAt <= time.Now().Unix() {
 		return errors.New("mobile: invalid renewed lease")
 	}
-	c.lease = out.Session
+	c.setLease(out.Session)
 	return nil
 }
+func (c *Computer) setLease(l lease) {
+	c.leaseMu.Lock()
+	c.lease = l
+	c.leaseMu.Unlock()
+}
+
+// Screenshot returns the screen to the caller, whose next pixel coordinates
+// refer to it.
 func (c *Computer) Screenshot() ([]byte, error) {
+	data, err := c.capture()
+	if err == nil {
+		c.observed = c.display
+	}
+	return data, err
+}
+
+// capture reads the screen for Computer's own use and refreshes display. It
+// does not count as the caller having seen the screen.
+func (c *Computer) capture() ([]byte, error) {
 	if err := c.ensureLease(); err != nil {
 		return nil, err
 	}
@@ -197,17 +223,17 @@ func (c *Computer) Execute(a api.Action) ([]byte, error) {
 }
 func (c *Computer) ExecuteAction(a api.Action) error {
 	if !slices.Contains(c.Capabilities().Actions, a.Type) {
-		return fmt.Errorf("mobile: unsupported action %q", a.Type)
+		return notSent(fmt.Errorf("mobile: unsupported action %q", a.Type))
 	}
 	if err := c.ensureLease(); err != nil {
-		return err
+		return notSent(err)
 	}
 	if a.Type == "screenshot" {
 		_, err := c.Screenshot()
 		return err
 	}
 	if a.Selector != "" || a.Label != 0 || a.TargetID != "" || a.ExpectedText != "" || a.ExpectedName != "" || a.ExpectedRole != "" || a.ExpectedEffect != "" || a.ConfirmConsequence != "" || len(a.WorkflowConstraints) > 0 {
-		return errors.New("mobile: DOM targets and semantic consequence/workflow guards are unsupported; inspect the screen and use coordinates")
+		return notSent(errors.New("mobile: DOM targets and semantic consequence/workflow guards are unsupported; inspect the screen and use coordinates"))
 	}
 	args := map[string]any{"session_id": c.lease.ID}
 	action := a.Type
@@ -225,23 +251,26 @@ func (c *Computer) ExecuteAction(a api.Action) error {
 			return nil
 		}
 	case "click", "swipe", "scroll":
-		// Refresh dimensions before input, accounting for device rotation since
-		// the caller's last observation. Reject stale geometry instead of guessing.
-		previous := c.display
-		if _, err := c.Screenshot(); err != nil {
-			return err
-		}
-		if previous != c.display {
-			return errors.New("mobile: screen dimensions changed; take a fresh screenshot before input")
-		}
 		x, y := a.X, a.Y
 		if action == "scroll" && x == 0 && y == 0 {
+			// The middle of the screen is the middle in any rotation, so this
+			// needs no fresh capture.
 			x = c.display.Width / 2
 			y = c.display.Height / 2
+		} else {
+			// Refresh dimensions before input, accounting for device rotation
+			// since the caller's last screenshot. Stale coordinates stay
+			// rejected until the caller looks at the screen again.
+			if _, err := c.capture(); err != nil {
+				return notSent(err)
+			}
+			if c.observed != c.display {
+				return notSent(errors.New("mobile: screen dimensions changed; take a fresh screenshot before input"))
+			}
 		}
 		nx, ny, err := c.coordinate(x, y)
 		if err != nil {
-			return err
+			return notSent(err)
 		}
 		args["x"], args["y"] = nx, ny
 		if action == "click" {
@@ -264,14 +293,14 @@ func (c *Computer) ExecuteAction(a api.Action) error {
 				case "left":
 					tx += amount
 				default:
-					return errors.New("mobile: invalid scroll direction")
+					return notSent(errors.New("mobile: invalid scroll direction"))
 				}
 				tx = max(0, min(c.display.Width-1, tx))
 				ty = max(0, min(c.display.Height-1, ty))
 			}
 			ex, ey, err := c.coordinate(tx, ty)
 			if err != nil {
-				return err
+				return notSent(err)
 			}
 			args["to_x"], args["to_y"] = ex, ey
 			action = "swipe"
@@ -282,7 +311,7 @@ func (c *Computer) ExecuteAction(a api.Action) error {
 	case "key":
 		key := strings.ToLower(a.Key)
 		if !slices.Contains(c.Capabilities().Keys, key) {
-			return fmt.Errorf("mobile: unsupported key %q", a.Key)
+			return notSent(fmt.Errorf("mobile: unsupported key %q", a.Key))
 		}
 		args["key"] = key
 	case "home":
@@ -296,7 +325,7 @@ func (c *Computer) ExecuteAction(a api.Action) error {
 	args["action"] = action
 	var result any
 	if err := c.invoke(c.ctx(), "mobile_action", args, &result); err != nil {
-		return err
+		return refusedByMobile(err)
 	}
 	// Native Mobile cannot report a verified current browser URL. Do not expose
 	// the requested destination as an observed URL.
@@ -304,10 +333,10 @@ func (c *Computer) ExecuteAction(a api.Action) error {
 }
 func (c *Computer) app(action, id string) error {
 	if strings.TrimSpace(id) == "" {
-		return errors.New("mobile: app_id required")
+		return notSent(errors.New("mobile: app_id required"))
 	}
 	var out any
-	return c.invoke(c.ctx(), "mobile_app", map[string]any{"session_id": c.lease.ID, "action": action, "app_id": id}, &out)
+	return refusedByMobile(c.invoke(c.ctx(), "mobile_app", map[string]any{"session_id": c.lease.ID, "action": action, "app_id": id}, &out))
 }
 func (c *Computer) coordinate(x, y int) (float64, float64, error) {
 	if x < 0 || y < 0 || x >= c.display.Width || y >= c.display.Height {
@@ -330,9 +359,16 @@ func (c *Computer) Close() error {
 }
 func (c *Computer) DisplaySize() api.DisplaySize { return c.display }
 func (c *Computer) SessionType() string          { return "mobile" }
-func (c *Computer) SessionID() string            { return c.lease.ID }
 func (c *Computer) CurrentURL() string           { return "" }
 func (c *Computer) Target() api.SessionTarget    { return c.target }
+
+// SessionID and ProviderSessionState are safe to call while an action runs:
+// they read the last known lease and never contact Mobile.
+func (c *Computer) SessionID() string {
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
+	return c.lease.ID
+}
 func (c *Computer) Capabilities() api.Capabilities {
 	actions := []string{"screenshot", "click", "swipe", "scroll", "type", "key", "home", "navigate", "wait", "launch_app", "stop_app"}
 	if c.supportsNativeScreen() {
@@ -356,7 +392,9 @@ func (c *Computer) Capabilities() api.Capabilities {
 	}
 	return api.Capabilities{TargetKind: "mobile", CoordinateSpace: "screen_pixels", Actions: actions, Keys: keys, Observations: []string{"screenshot"}, Context: api.ContextCapabilities{Reuse: true, Persistence: true}}
 }
-func (c *Computer) ProviderSessionState(ctx context.Context) (api.ProviderSessionState, error) {
+func (c *Computer) ProviderSessionState(context.Context) (api.ProviderSessionState, error) {
+	c.leaseMu.Lock()
+	defer c.leaseMu.Unlock()
 	return api.ProviderSessionState{Status: c.lease.Status, ExpiresAt: time.Unix(c.lease.ExpiresAt, 0).UTC().Format(time.RFC3339)}, nil
 }
 

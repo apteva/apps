@@ -17,6 +17,15 @@ func (m *sessionLock) init() {
 }
 func (m *sessionLock) Lock()   { m.init(); <-m.token }
 func (m *sessionLock) Unlock() { m.token <- struct{}{} }
+func (m *sessionLock) TryLock() bool {
+	m.init()
+	select {
+	case <-m.token:
+		return true
+	default:
+		return false
+	}
+}
 func (m *sessionLock) LockContext(ctx context.Context) error {
 	m.init()
 	select {

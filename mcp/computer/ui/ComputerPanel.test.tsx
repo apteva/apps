@@ -145,3 +145,108 @@ test("switching installs cannot accept an old install's delayed response",async(
  await act(async()=>release(Response.json({sessions:[row("old-install")]})));
  expect(selected()).toBe("new-install");
 });
+
+const button=(match:(p:any)=>boolean)=>root!.root.findAll(n=>n.type==="button"&&match(n.props))[0];
+const words=(n:any):string=>typeof n==="string"?n:(n.children??[]).map(words).join(" ");
+const text=()=>words(root!.root);
+
+test("sessions without a web address still have a readable name",async()=>{
+ const phone={...row("p"),backend:"mobile",current_url:"",target:{kind:"mobile",device_id:"android:R5GYC4D9S5M"}};
+ install("",async()=>Response.json({sessions:[phone,{...row("blank"),current_url:"about:blank"}]}));
+ await act(async()=>{root=create(<ComputerPanel projectId="one"/>)});
+ expect(button(p=>p["aria-label"]==="Close Phone R5GYC4D9S5M session")).toBeDefined();
+ expect(button(p=>p["aria-label"]==="Close Blank page session")).toBeDefined();
+});
+
+test("the tab strip is never squeezed by the preview below it",async()=>{
+ install("",async()=>Response.json({sessions:[{...row("live"),tabs:[{tab_id:"1",url:"https://a.test",active:true},{tab_id:"2",url:"https://b.test"}]}]}));
+ await act(async()=>{root=create(<ComputerPanel projectId="one"/>)});
+ const strip=root!.root.findAll(n=>typeof n.type==="function"&&n.type.name==="TabStrip")[0].findAll(n=>n.type==="div")[0];
+ expect(strip.props.style.flex).toBe("0 0 auto");
+});
+
+test("a failed close keeps its dialog open with the server's reason",async()=>{
+ install("",async()=>Response.json({sessions:[row("live")]}));
+ const base=globalThis.fetch;
+ globalThis.fetch=(async(input:any,init:any)=>init?.method==="DELETE"?Response.json({error:"provider refused"},{status:500}):base(input,init)) as typeof fetch;
+ await act(async()=>{root=create(<ComputerPanel projectId="one"/>)});
+ await act(async()=>button(p=>p["aria-label"]==="Close live.example session").props.onClick());
+ const dialog=()=>root!.root.findAll(n=>n.props.role==="dialog")[0];
+ await act(async()=>dialog().findAll(n=>n.type==="button").at(-1)!.props.onClick());
+ expect(dialog()).toBeDefined();
+ expect(text()).toContain("provider refused");
+});
+
+test("a failed settings change stays visible until dismissed",async()=>{
+ install("",async()=>Response.json({sessions:[]}));
+ const base=globalThis.fetch;
+ globalThis.fetch=(async(input:any,init:any)=>init?.method==="PATCH"?Response.json({error:"not connected"},{status:400}):base(input,init)) as typeof fetch;
+ await act(async()=>{root=create(<ComputerPanel projectId="one"/>)});
+ const list=()=>root!.root.findAll(n=>typeof n.type==="function"&&n.type.name==="BrowsersList")[0];
+ await act(async()=>list().props.onUpdateSettings({default_backend:"steel"}));
+ expect(text()).toContain("not connected");
+ await act(async()=>button(p=>p.title==="Dismiss").props.onClick());
+ expect(text()).not.toContain("not connected");
+});
+
+test("every saved context can be reached",async()=>{
+ install("",async()=>Response.json({sessions:[]}));
+ const base=globalThis.fetch;
+ const contexts=Array.from({length:57},(_,i)=>({id:`c${i}`,name:`Login ${i}`,backend:"local"}));
+ globalThis.fetch=(async(input:any,init:any)=>new URL(String(input),"http://localhost").pathname.endsWith("/contexts")?Response.json({contexts}):base(input,init)) as typeof fetch;
+ await act(async()=>{root=create(<ComputerPanel projectId="one"/>)});
+ const count=()=>root!.root.findAll(n=>n.type==="button"&&n.props.title==="Delete context").length;
+ await act(async()=>root!.root.findAll(n=>n.type==="button"&&n.props["aria-expanded"]===false).at(-1)!.props.onClick());
+ expect(count()).toBe(8);
+ await act(async()=>root!.root.findAll(n=>n.type==="input"&&n.props["aria-label"]==="Search contexts")[0].props.onChange({target:{value:"login 42"}}));
+ expect(count()).toBe(1);
+ await act(async()=>root!.root.findAll(n=>n.type==="input"&&n.props["aria-label"]==="Search contexts")[0].props.onChange({target:{value:""}}));
+ await act(async()=>root!.root.findAll(n=>n.type==="button"&&words(n).includes("Show all"))[0].props.onClick());
+ expect(count()).toBe(57);
+});
+
+test("agent actions reload sessions only, and Refresh takes one capture",async()=>{
+ install("",async()=>Response.json({sessions:[row("live")]}));
+ let emit:any;
+ (globalThis as any).window.__aptevaAppEvents={subscribe:(...args:any[])=>{emit=args.find(a=>typeof a==="function");return()=>{};}};
+ const paths:string[]=[]; const base=globalThis.fetch;
+ globalThis.fetch=(async(input:any,init:any)=>{paths.push(new URL(String(input),"http://localhost").pathname.split("/").pop()!);return base(input,init);}) as typeof fetch;
+ await act(async()=>{root=create(<ComputerPanel projectId="one"/>)});
+ paths.length=0;
+ await act(async()=>emit({topic:"session.action",seq:1,data:{session_id:"live"}}));
+ expect(paths).toEqual(["sessions"]);
+ paths.length=0;
+ const src=()=>root!.root.findAll(n=>n.type==="img")[0].props.src;
+ const before=src();
+ await act(async()=>button(p=>p.title==="Refresh").props.onClick());
+ expect(src()).not.toBe(before);
+ expect(paths).toEqual(["sessions"]);
+});
+
+test("the preview asks for a new frame after the last one arrived",async()=>{
+ install("",async()=>Response.json({sessions:[row("live")]}));
+ const realTimeout=globalThis.setTimeout; const waiting:any[]=[];
+ (globalThis as any).setTimeout=(fn:any,ms:number,...rest:any[])=>ms===5000?(waiting.push(fn),0):realTimeout(fn,ms,...rest);
+ try{
+  await act(async()=>{root=create(<ComputerPanel projectId="one"/>)});
+  const image=()=>root!.root.findAll(n=>n.type==="img")[0];
+  expect(waiting).toHaveLength(0);
+  const before=image().props.src;
+  await act(async()=>image().props.onLoad());
+  expect(waiting).toHaveLength(1);
+  await act(async()=>waiting[0]());
+  expect(image().props.src).not.toBe(before);
+ }finally{globalThis.setTimeout=realTimeout;}
+});
+
+test("Escape closes the open-session dialog",async()=>{
+ install("",async()=>Response.json({sessions:[]}));
+ const listeners=new Set<any>();
+ Object.assign((globalThis as any).window,{addEventListener:(_:string,fn:any)=>listeners.add(fn),removeEventListener:(_:string,fn:any)=>listeners.delete(fn)});
+ await act(async()=>{root=create(<ComputerPanel projectId="one"/>)});
+ await act(async()=>button(p=>p.title==="Open session").props.onClick());
+ expect(root!.root.findAll(n=>n.props.role==="dialog").length).toBeGreaterThan(0);
+ await act(async()=>[...listeners].forEach(fn=>fn({key:"Escape"})));
+ expect(root!.root.findAll(n=>n.props.role==="dialog")).toHaveLength(0);
+ expect(listeners.size).toBe(0);
+});

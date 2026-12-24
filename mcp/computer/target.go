@@ -204,7 +204,7 @@ func validateBackendAction(comp backends.Computer, args map[string]any) error {
 		}
 	}
 	if !slices.Contains(caps.Observations, "som") {
-		for _, key := range []string{"label", "target_id", "selector", "som_revision", "expected_text", "expected_name", "expected_role", "expected_effect", "confirm_consequence"} {
+		for _, key := range []string{"label", "target_id", "selector", "som_revision", "expected_text", "expected_name", "expected_role", "expected_effect", "confirm_consequence", "dialog", "dialog_text"} {
 			if rawArgPresent(args, key) {
 				return fmt.Errorf("backend_not_supported: semantic target argument %s is unavailable", key)
 			}
@@ -219,15 +219,6 @@ func encodeJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 func projectVisible(ctx *sdk.AppCtx, projectID string) bool {
 	return projectID == callerProject(ctx)
-}
-func (a *App) scopedSessions(ctx *sdk.AppCtx, rows []sessionInfo) []sessionInfo {
-	out := make([]sessionInfo, 0, len(rows))
-	for _, row := range rows {
-		if projectVisible(ctx, row.ProjectID) {
-			out = append(out, row)
-		}
-	}
-	return out
 }
 func (a *App) authorizeSessionProject(ctx *sdk.AppCtx, id string) error {
 	if id == "" {

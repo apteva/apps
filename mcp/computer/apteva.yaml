@@ -2,8 +2,17 @@ schema: apteva-app/v1
 
 name: computer
 display_name: Computer
-version: 0.24.1
+version: 0.25.0
 description: |
+  v0.25.0 fixes an audit of the whole app. Projects can no longer read or
+  block each other's sessions. Clicks go to the labelled element even when rows
+  repeat a test id, and are refused when something covers it. Enter, Space and
+  Shift+letter reach the page. JavaScript dialogs are answered at once and
+  reported. Saved logins survive a tab switch. Failed cloud opens are released
+  again until they succeed, and provider errors no longer contain keys. Phone
+  sessions in use stay open, and an input error no longer locks them. The panel
+  keeps errors visible, names every session and finds every saved context.
+
   v0.24.1 lets the operator pin the local Chrome executable with chrome_path.
   The setting takes precedence over CHROME_BIN and automatic discovery.
   An invalid override stops startup without switching browsers.
@@ -301,7 +310,10 @@ provides:
         also pass expected_effect and repeat that exact generic effect in
         confirm_consequence; missing or contradictory consequence intent is
         rejected before mouse dispatch. Omit both consequence fields for
-        ordinary clicks. Coordinates receive the same consequence guard. For an
+        ordinary clicks. JavaScript dialogs are answered at once and listed in
+        dialogs: alert and leave-page dialogs are accepted, confirm and prompt
+        are dismissed; repeat the click or key with dialog=accept (plus
+        dialog_text for a prompt) only when the task authorizes it. Coordinates receive the same consequence guard. For an
         operation outcome, prefer action=wait_for with declarative URL, text,
         selector, semantic-target, or media conditions. target_state can wait for
         ready/loading/enabled/disabled/checked/unchecked while ignoring unrelated
@@ -365,7 +377,8 @@ provides:
         refreshed before reuse. Args:
         session_id, action, url? (navigate only), tab_id?, coordinate?, label?,
         target_id?, som_revision?, selector?, expected_text?, expected_effect?,
-        confirm_consequence?, expected_name?,
+        confirm_consequence?, dialog? (accept|dismiss, click/key only),
+        dialog_text?, expected_name?,
         expected_role?, conditions?, match?, quiet_ms?, timeout_ms?, observation?,
         checked?, source_url?, base64?, filename?, mime_type?, file_path?,
         text?, value?, texts?, values?, mode?, newline_mode?, key?, direction?, amount?,

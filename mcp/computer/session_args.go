@@ -93,8 +93,8 @@ func normalizeBrowserSessionArgsWithDiagnostics(args map[string]any) (map[string
 	if looksLikeSynthesizedSessionTemplate(out) {
 		for _, key := range []string{"environment", "environment_override", "backend", "presentation_mode", "proxy", "proxy_mode", "proxy_profile", "proxy_country", "proxy_sticky", "persist", "auto_create_context", "viewport"} {
 			// A worker is only selected explicitly or by operator policy.
-			// Never silently change a remote request into local execution.
-			if key == "backend" && strings.EqualFold(sessionArgString(out[key]), "remote") {
+			// Never silently change a remote or phone request into local execution.
+			if named := sessionArgString(out[key]); key == "backend" && (strings.EqualFold(named, "remote") || strings.EqualFold(named, "mobile")) {
 				continue
 			}
 			if _, ok := out[key]; ok {

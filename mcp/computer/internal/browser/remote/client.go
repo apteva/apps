@@ -53,7 +53,7 @@ func (c *Computer) OpenSession(o api.OpenOptions) error {
 		return errors.New("remote browser returned no session")
 	}
 	c.id, c.active = r.Session, r.Active
-	return nil
+	return o.ReportProviderSession(c.id)
 }
 func (c *Computer) Close() error {
 	if c.id == "" {
@@ -61,12 +61,21 @@ func (c *Computer) Close() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	_, e := invoke(ctx, c.call, Request{Op: "close", Session: c.id})
-	if e == nil || errors.Is(e, api.ErrSessionExpired) {
-		c.id = ""
+	if err := Release(ctx, c.call, c.id); err != nil {
+		return err
+	}
+	c.id = ""
+	return nil
+}
+
+// Release closes a worker session by its private handle. A session the worker
+// no longer has counts as released.
+func Release(ctx context.Context, call Call, id string) error {
+	_, err := invoke(ctx, call, Request{Op: "close", Session: id})
+	if errors.Is(err, api.ErrSessionExpired) {
 		return nil
 	}
-	return e
+	return err
 }
 func (c *Computer) send(q Request) (Response, error) {
 	if c.id == "" {

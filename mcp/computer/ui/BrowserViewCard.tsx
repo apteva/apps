@@ -128,7 +128,7 @@ function BrowserViewContent(props: BrowserViewProps) {
     return `${baseScreenshot}${separator}t=${tick}`;
   }, [baseScreenshot, props.preview, requestedMode, tick]);
   const pageURL = props.preview ? "https://example.com/" : presentation?.session.current_url ?? "";
-  const status = props.preview ? "final" : presentation?.session.status ?? (requestedMode === "snapshot" ? "snapshot" : "loading");
+  const status = props.preview ? "final" : (error ? presentation ? "reconnecting" : "unavailable" : presentation?.session.status ?? (requestedMode === "snapshot" ? "snapshot" : "loading"));
   const viewLabel = isLive
     ? "Live"
     : isLiveThumbnail
@@ -137,7 +137,9 @@ function BrowserViewContent(props: BrowserViewProps) {
         ? "Snapshot"
         : status === "active"
           ? "Latest frame"
-          : "Final frame";
+          : status === "loading" || status === "unavailable"
+            ? "-"
+            : "Final frame";
   const som = props.som ?? [];
 
   const viewportWidth = presentation?.session.width || dims.w;
@@ -150,14 +152,14 @@ function BrowserViewContent(props: BrowserViewProps) {
         <AppCardHeader
         title={props.caption ?? (pageURL ? hostFor(pageURL) : "Browser view")}
         subtitle={pageURL || id}
-        status={{ label: isLive ? "live" : status, variant: isLive ? "live" : "muted" }}
+        status={{ label: isLive && !error ? "live" : status, variant: isLive && !error ? "live" : "muted" }}
         action={!props.preview && id ? { label: "Open", href: panelURL(id, props.projectId, props.installId, props.appName) } : undefined}
         />
       </div>
       <div data-browser-viewport className={`relative w-full bg-black border-border overflow-hidden${docked ? "" : " border-t"}`} style={{ height, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
         {isLive && stream?.kind === "iframe" ? (
           <iframe src={scope(stream.url)} className="border-0" title="Live browser" style={{ width: docked ? viewportWidth * scale : "100%", height: docked ? viewportHeight * scale : "100%", border: 0, flexShrink: 0 }} />
-        ) : screenshot ? (
+        ) : screenshot && (presentation || requestedMode === "snapshot" || props.preview) ? (
           <div className="relative w-full h-full flex items-center justify-center">
             <img
               src={screenshot}

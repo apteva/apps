@@ -14,30 +14,36 @@ interface Props {
   session_id?: string;
   steps?: Step[];
   projectId?: string;
+  installId?: number;
+  appName?: string;
   preview?: boolean;
 }
 
 export default function TimelineCard(props: Props) {
-  const [remoteSteps, setRemoteSteps] = useState<Step[]>([]);
+  const [remoteSteps, setRemoteSteps] = useState<Step[] | null>(null);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     if (props.preview || !props.session_id || props.steps) return;
     let active = true;
-    fetch(sessionURL(props.session_id, "timeline", props.projectId), { credentials: "include" })
+    setRemoteSteps(null);
+    setFailed(false);
+    fetch(sessionURL(props.session_id, "timeline", props.projectId, props.installId, props.appName), { credentials: "include" })
       .then((response) => response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`)))
       .then((body) => active && setRemoteSteps(body.steps ?? []))
-      .catch(() => {});
+      .catch(() => active && setFailed(true));
     return () => {
       active = false;
     };
-  }, [props.preview, props.projectId, props.session_id, props.steps]);
+  }, [props.preview, props.projectId, props.installId, props.appName, props.session_id, props.steps]);
 
-  const steps = props.preview ? PREVIEW_STEPS : props.steps ?? remoteSteps;
+  const steps = props.preview ? PREVIEW_STEPS : props.steps ?? remoteSteps ?? [];
+  const loading = !props.preview && !props.steps && Boolean(props.session_id) && !remoteSteps && !failed;
   return (
     <Card>
       <AppCardHeader
         title="Navigation timeline"
-        subtitle={steps.length ? `${steps.length} page${steps.length === 1 ? "" : "s"} visited` : "No pages visited"}
-        status={steps.length ? undefined : { label: "empty", variant: "muted" }}
+        subtitle={steps.length ? `${steps.length} page${steps.length === 1 ? "" : "s"} visited` : failed ? "Timeline unavailable" : loading ? "Loading…" : "No pages visited"}
+        status={steps.length ? undefined : { label: failed ? "unavailable" : loading ? "loading" : "empty", variant: "muted" }}
       />
       {steps.length > 0 && (
         <>

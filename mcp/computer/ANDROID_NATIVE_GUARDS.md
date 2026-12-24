@@ -14,8 +14,9 @@ For repeated Android form IDs, use an exact direct-child path such as
 Paths are bounded to eight segments and must identify one visible enabled
 target. For a repeated control inside list entries that are not clickable rows,
 `native_tap` and `native_read` accept `native_container`: `ITEM >> PART` is
-resolved inside the one entry containing ITEM, and the control's centre must
-lie inside the list. `native_scroll_to` with `native_rows: "items"` resolves
+resolved inside the one entry containing ITEM, and the tapped point must
+lie inside the list. A tap never lands on another clickable control nested in
+the target's row: it moves to a free part of the matched element or is refused. `native_scroll_to` with `native_rows: "items"` resolves
 its target the same way. Disabled layout containers do not disable enabled Android children;
 the actionable target's own enabled state is checked.
 

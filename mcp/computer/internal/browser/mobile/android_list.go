@@ -226,11 +226,7 @@ type listScreen struct {
 // listScreen reads one screen: it checks every guard, finds the container
 // and groups what is visible inside it.
 func (c *Computer) listScreen(app string, required []string, values map[string]string, checked map[string]bool, container, mode string) (listScreen, error) {
-	source, err := c.nativeSource()
-	if err != nil {
-		return listScreen{}, err
-	}
-	nodes, err := androidTree(source, app, c.display.Width, c.display.Height)
+	nodes, err := c.androidScreen(app)
 	if err != nil {
 		return listScreen{}, err
 	}

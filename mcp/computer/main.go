@@ -23,6 +23,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -109,7 +110,11 @@ var sourceURLPublicDNSHTTPClient = &http.Client{Transport: publicDNSTransport()}
 type session struct {
 	// failedUploadPhase is the phase a failing upload_file reached
 	// (fileupload.Phase*); set only while that failure is reported.
-	failedUploadPhase    string
+	failedUploadPhase string
+	// finalized and finalizeErr hold the outcome once finalizeSession has run;
+	// they are guarded by that session's cleanup gate.
+	finalized            *ComputerSession
+	finalizeErr          error
 	diagnostics          bool // page diagnostics recording was requested at open
 	navigationBlocked    bool
 	inputUncertain       bool
@@ -134,6 +139,8 @@ type session struct {
 	openedAt             time.Time
 	lastUsed             time.Time
 	lastUsedMu           sync.Mutex
+	infoMu               sync.Mutex
+	lastInfo             *sessionInfo // last snapshot, shown while an action runs
 	somRevision          int
 	somPrevious          map[string]backends.SetOfMarkTarget
 	somDirty             bool
@@ -256,62 +263,73 @@ func (r *registry) reapIdle(ttl time.Duration) []string {
 	return ids
 }
 
+// reapIdleDetails takes only sessions nobody is using: a running action means
+// the session is alive, so it is skipped until the next tick instead of
+// holding up every other one.
 func (r *registry) reapIdleDetails(ttl time.Duration) []reapedSession {
-	type staleEntry struct {
-		id              string
-		s               *session
-		providerExpired bool
-	}
 	r.mu.Lock()
-	now := time.Now()
-	cutoff := now.Add(-ttl)
-	var stale []staleEntry
+	rows := make(map[string]*session, len(r.m))
 	for id, s := range r.m {
-		providerExpired := s.backend != "local" && s.timeout > 0 && !s.openedAt.IsZero() && !now.Before(s.openedAt.Add(time.Duration(s.timeout)*time.Second))
-		if s.usedAt().Before(cutoff) || providerExpired {
-			stale = append(stale, staleEntry{id: id, s: s, providerExpired: providerExpired})
-			delete(r.m, id)
-		}
+		rows[id] = s
 	}
 	r.mu.Unlock()
-	reaped := make([]reapedSession, 0, len(stale))
-	for _, entry := range stale {
-		s := entry.s
-		s.actionMu.Lock()
-		disp := s.comp.DisplaySize()
-		reaped = append(reaped, reapedSession{
-			ID:               entry.id,
-			Backend:          s.backend,
-			BackendSessionID: sessionBackendID(s),
-			ContextID:        contextID(s.comp),
-			AppContextID:     s.appContextID,
-			ContextName:      s.contextName,
-			Persist:          s.persist,
-			TimeoutSeconds:   s.timeout,
-			CurrentURL:       currentURL(s.comp),
-			Width:            disp.Width,
-			Height:           disp.Height,
-			OpenedAt:         s.openedAt,
-			LastUsedAt:       s.usedAt(),
-			Idle:             now.Sub(s.usedAt()),
-			ProviderExpired:  entry.providerExpired,
-			Proxy:            s.proxy,
-			sess:             s,
-		})
-		s.actionMu.Unlock()
+	var reaped []reapedSession
+	for id, s := range rows {
+		if row, ok := r.reapIfStale(id, s, ttl); ok {
+			reaped = append(reaped, row)
+		}
 	}
 	return reaped
+}
+
+func (r *registry) reapIfStale(id string, s *session, ttl time.Duration) (reapedSession, bool) {
+	if !s.actionMu.TryLock() {
+		return reapedSession{}, false
+	}
+	defer s.actionMu.Unlock()
+	now := time.Now()
+	expired := s.leaseExpired(now)
+	r.mu.Lock()
+	// get() renews lastUsed under this mutex, so a caller that already has the
+	// session keeps it.
+	if r.m[id] != s || !(expired || s.usedAt().Before(now.Add(-ttl))) {
+		r.mu.Unlock()
+		return reapedSession{}, false
+	}
+	delete(r.m, id)
+	r.mu.Unlock()
+	disp := s.comp.DisplaySize()
+	return reapedSession{
+		ID:               id,
+		Backend:          s.backend,
+		BackendSessionID: sessionBackendID(s),
+		ContextID:        contextID(s.comp),
+		AppContextID:     s.appContextID,
+		ContextName:      s.contextName,
+		Persist:          s.persist,
+		TimeoutSeconds:   s.timeout,
+		CurrentURL:       currentURL(s.comp),
+		Width:            disp.Width,
+		Height:           disp.Height,
+		OpenedAt:         s.openedAt,
+		LastUsedAt:       s.usedAt(),
+		Idle:             now.Sub(s.usedAt()),
+		ProviderExpired:  expired,
+		Proxy:            s.proxy,
+		sess:             s,
+	}, true
 }
 
 // ─── App ───────────────────────────────────────────────────────────
 
 type App struct {
 	// Own sidecar identity, captured before any sessions or reapers start.
-	installID         int64
-	browserTests      *testBrowserManager
-	providerCleanupMu sync.Mutex
-	reconnectMu       sync.Mutex
-	reg               *registry
+	installID       int64
+	browserTests    *testBrowserManager
+	cleanup         cleanupGates
+	replayResolvers replayResolverCache
+	reconnectMu     sync.Mutex
+	reg             *registry
 }
 
 // globalCtx is the AppCtx captured at OnMount. HTTP handlers need an
@@ -349,9 +367,11 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	if err != nil {
 		return fmt.Errorf("interrupt orphaned computer sessions: %w", err)
 	}
-	if _, err := ctx.AppDB().Exec(`UPDATE computer_provider_leases SET pending=1, terminal_status='interrupted' WHERE terminal_status<>'released'`); err != nil {
+	if err := markInterruptedLeases(ctx.AppDB(), time.Now()); err != nil {
 		return err
 	}
+	// Providers bill for what a crash left open, so do not wait for the reaper.
+	go a.reconcileProviderCleanup(ctx)
 	go a.reaper(ctx)
 	ctx.Logger().Info("computer mounted", "tools", len(a.MCPTools()), "idle_ttl", idleTTL.String(), "interrupted_sessions", interrupted)
 	return nil
@@ -383,20 +403,22 @@ func (a *App) OnUnmount(ctx *sdk.AppCtx) error {
 	sessions := a.reg.m
 	a.reg.m = map[string]*session{}
 	a.reg.mu.Unlock()
-	for id, s := range sessions {
+	// The host allows a few seconds for all of them. What is not finished by
+	// then is released on the next mount.
+	forEachBounded(slices.Collect(maps.Keys(sessions)), unmountWorkers, func(id string) {
+		s := sessions[id]
 		s.actionMu.Lock()
+		defer s.actionMu.Unlock()
 		// A healthy remote Chrome can survive a parent restart. The worker
 		// bounds this handoff with its own idle lease. Uncertain sessions close.
 		if s.backend == "remote" && !s.inputUncertain && !s.navigationBlocked && ctx != nil && ctx.AppDB() != nil && rememberRemote(ctx.AppDB(), id, s) == nil {
 			s.clearPreparedUpload()
-			s.actionMu.Unlock()
-			continue
+			return
 		}
-		if _, err := a.finalizeSession(ctx, id, s, "interrupted", "app_unmount", "session.closed"); err != nil && ctx != nil {
+		if _, err := a.finalizeSession(sessionCtx(ctx, s), id, s, "interrupted", "app_unmount", "session.closed"); err != nil && ctx != nil {
 			ctx.Logger().Warn("computer session shutdown failed", "session_id", id, "err", err.Error())
 		}
-		s.actionMu.Unlock()
-	}
+	})
 	return nil
 }
 
@@ -546,9 +568,10 @@ func (a *App) MCPTools() []sdk.Tool {
 				"Use action=navigate with url for direct navigation, action=back for browser history, and action=reload to refresh the current page. Do not emulate these with Control+L, Alt+ArrowLeft, or F5. " +
 				"Use action=batch for a consequential click followed by wait_for so the declared external outcome is verified without risking a duplicate retry. Consequential clicks always return a lightweight SoM delta and action_dispatched/outcome_verified fields; outcome_verified remains false until an explicit wait condition proves the result. For action=screenshot OMIT observation; use annotate and include_som. Use compact=true for iterative observations, and observation=som_delta only for NON-screenshot post-action refreshes; batch keeps observation=screenshot as its compatibility default. Semantic labels and target ids become stale after page-changing actions and must be refreshed before reuse. Actions: screenshot, batch, navigate, back, reload, click, double_click, type, key, scroll, wait, wait_for, wait_for_stable, upload_file, select_option, set_checked, set_text, set_temporal, read_element, verify_input, video_frames. For uncertain writes, call verify_input with the returned recovery_id only when a success marker was declared before input. Never replay an uncertain write. " +
 				"Use action=read_element with selector to read an element's text, value, and visibility without changing the page (all=true returns up to 20 matches); sensitive inputs such as password fields never return a value. Page errors are read with browser_diagnostics on sessions opened with diagnostics=true. " +
+				"JavaScript dialogs are answered at once and listed in dialogs: alert and leave-page dialogs are accepted, confirm and prompt are dismissed. To accept one the task authorizes, repeat the click or key with dialog=accept (plus dialog_text for a prompt). " +
 				"To see what a video on the page shows, use action=video_frames with at_seconds (exact times) or every_seconds: it copies frames from the page's <video> at those times and returns them as images, even when a popup covers the player. Describe the frames right away; they are not kept in history. If it reports ambiguous_video, pass video_index from the listed candidates. " +
 				"Scroll regions include bounded content_hints naming controls in each panel, including below the viewport; use those hints to choose which panel to scroll. Snapshots include checked (true/false), indeterminate for mixed checkboxes, and current_value for ordinary form fields including time inputs. Use these values to verify configuration without repeating input; password values are omitted. " +
-				"Args: session_id, action, url? (navigate only), tab_id?, coordinate? (\"x,y\"), label? (Set-of-Mark label), target_id? (stable SoM target or scroll region), som_revision? (stale-target guard), selector? (CSS selector), expected_text? (click identity guard), expected_effect?, confirm_consequence?, expected_name?, expected_role?, checked?, source_url?, base64?, filename?, mime_type?, file_path?, text?, value?, texts?, values?, mode?, newline_mode?, key?, direction?, amount?, duration?, conditions?, match?, quiet_ms?, timeout_ms?, observation?, annotate? (screenshot only, default true). " +
+				"Args: session_id, action, url? (navigate only), tab_id?, coordinate? (\"x,y\"), label? (Set-of-Mark label), target_id? (stable SoM target or scroll region), som_revision? (stale-target guard), selector? (CSS selector), expected_text? (click identity guard), expected_effect?, confirm_consequence?, dialog? (accept|dismiss, click/key only), dialog_text?, expected_name?, expected_role?, checked?, source_url?, base64?, filename?, mime_type?, file_path?, text?, value?, texts?, values?, mode?, newline_mode?, key?, direction?, amount?, duration?, conditions?, match?, quiet_ms?, timeout_ms?, observation?, annotate? (screenshot only, default true). " +
 				"Screenshot and wait responses include media_embed_status=loading|loaded|rejected|unknown, visible player/iframe, thumbnail/duration/configuration evidence, explicit media error text, normalized provider/source when available, and draft_save_state. They highlight a visible media block even when a requested text condition did not match. Screenshot responses also include compact safety_targets and som_delta; pass include_som=true for every structured target. Ordinary actions return a compact summary plus screenshot_url instead of embedding duplicate image bytes. Full tabs and viewport metadata are available from browser_session.",
 			InputSchema: schemaObject(map[string]any{
 				"native_app":       map[string]any{"type": "string", "description": "Exact foreground app: Android package ID or iOS app label."},
@@ -578,7 +601,8 @@ func (a *App) MCPTools() []sdk.Tool {
 				"som_revision":        map[string]any{"type": "integer", "minimum": 1, "description": "Optional revision returned by som_delta. Rejects a label/target_id if a newer screenshot has replaced its target map."},
 				"recovery_selector":   map[string]any{"type": "string", "description": "Optional CSS selector for a unique success marker on the same tab and URL. Declare with recovery_text on the original browser input or individual batch step."},
 				"recovery_text":       map[string]any{"type": "string", "description": "Exact non-sensitive visible text proving this specific input succeeded. It must not already match before input."},
-				"recovery_id":         map[string]any{"type": "string", "description": "For verify_input only. Use the pending ID from recovery.arguments to verify the original result without sending input."},
+				"recovery_id":         map[string]any{"type": "string", "description": "For verify_input only. Use the pending ID from recovery.arguments to verify the original result without sending input. On a phone, a new screenshot or native_read returns it in input_recovery."},
+				"outcome":             map[string]any{"type": "string", "enum": []string{"applied", "not_applied"}, "description": "verify_input on a phone only: whether the new screen shows that the uncertain input took effect."},
 				"selector":            map[string]any{"type": "string", "description": "CSS selector for action=click, upload_file, select_option, set_checked, set_text, set_temporal, read_element, or video_frames (must match exactly one <video>). For upload_file it must match exactly one element; prefer a fresh label/target_id. For click this is a compatibility target for deterministic app flows; agents should keep using a fresh screenshot label when available."},
 				"at_seconds":          map[string]any{"type": "array", "items": map[string]any{"type": "number", "minimum": 0}, "minItems": 1, "maxItems": 24, "description": "For video_frames: exact times in seconds to copy frames from. Not with every_seconds."},
 				"every_seconds":       map[string]any{"type": "number", "minimum": 0.04, "description": "For video_frames: copy a frame every N seconds from start_seconds to end_seconds, capped by max_frames."},
@@ -596,6 +620,8 @@ func (a *App) MCPTools() []sdk.Tool {
 				"expected_text":       map[string]any{"type": "string", "description": "For click/double_click only; omit for upload_file (use expected_name with a fresh label/target_id instead). The intended exact accessible name is verified atomically at dispatch time along with loading/disabled state. Always pass it for clicks that save, submit, publish, delete, send, pay, or navigate. Required when a raw coordinate lands on a consequential control; recommended for label/target_id/selector clicks."},
 				"expected_effect":     map[string]any{"type": "string", "enum": []string{"navigation_only", "open_configuration", "save_draft", "immediate_external_commit", "scheduled_external_commit", "message_send", "financial_action", "delete", "permission_change", "account_change"}, "description": "For click/double_click only. State the intended semantic effect. Required when the live target is consequential; omit for ordinary clicks unless distinguishing navigation/configuration intent."},
 				"confirm_consequence": map[string]any{"type": "string", "enum": []string{"immediate_external_commit", "scheduled_external_commit", "message_send", "financial_action", "delete", "permission_change", "account_change"}, "description": "For a consequential click only. Explicitly repeat the exact expected_effect to acknowledge the externally visible or irreversible consequence. Omit for ordinary navigation/editing."},
+				"dialog":              map[string]any{"type": "string", "enum": []string{"accept", "dismiss"}, "description": "For click/double_click/key only: answer to the next JavaScript confirm, prompt or leave-page dialog, used once within 30 seconds. Omit to dismiss confirm and prompt. Pass accept only when the task authorizes what the page asks."},
+				"dialog_text":         map[string]any{"type": "string", "description": "Text for a prompt answered with dialog=accept. Omit to keep the prompt's default."},
 				"expected_name":       map[string]any{"type": "string", "description": "Optional semantic accessible-name guard for target_id/label actions, including upload_file and scroll. This checks the observed semantic target; selector-only calls do not use this guard."},
 				"expected_role":       map[string]any{"type": "string", "description": "Optional semantic role guard for target_id/label actions, including upload_file and scroll. Copy the exact reported role; omit when role is absent. Do not infer it from tag or type."},
 				"checked":             map[string]any{"type": "boolean", "description": "For action=set_checked. Desired final checked state for a checkbox, radio button, ARIA checkbox, or ARIA switch."},
@@ -1232,7 +1258,7 @@ func (a *App) toolBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		}
 		return decorate(a.openBrowserSessionContext(callCtx, ctx, args, true))
 	case "list":
-		return decorate(map[string]any{"sessions": a.scopedSessions(ctx, a.listSessions())}, nil)
+		return decorate(map[string]any{"sessions": a.listProjectSessions(ctx)}, nil)
 	case "status":
 		id := stringArg(args, "session_id")
 		if id == "" {
@@ -1252,7 +1278,7 @@ func (a *App) toolBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 			}
 			return decorate(a.historicalSessionOutput(row), nil)
 		}
-		if err := a.lockActiveSession(id, sess); err != nil {
+		if err := a.lockActiveSessionCaller(callCtx, id, sess); err != nil {
 			return nil, err
 		}
 		defer sess.actionMu.Unlock()
@@ -1274,7 +1300,7 @@ func (a *App) toolBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 	case "close_tab":
 		return decorate(a.toolBrowserCloseTab(ctx, args))
 	case "close":
-		return decorate(a.toolBrowserClose(ctx, args))
+		return decorate(a.closeSession(callCtx, ctx, args))
 	default:
 		return nil, fmt.Errorf("unknown browser_session action %q", action)
 	}
@@ -1796,6 +1822,11 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		defer cancel()
 		cfg.LocalStartupContext = startupCtx
 	}
+	if requestedBackendSessionID != "" {
+		if err := authorizeProviderAttach(ctx, backend, requestedBackendSessionID); err != nil {
+			return nil, err
+		}
+	}
 	comp, err := newBackend(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("backend %q open failed: %w", backend, err)
@@ -1831,6 +1862,10 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		Environment:   environmentOptions,
 		WaitSeconds:   waitSeconds,
 	}
+	id := newSessionID()
+	openOpts.OnProviderSession = func(providerID string) error {
+		return storeProviderLeaseID(ctx, id, providerID, cfg)
+	}
 	if backend == "mobile" {
 		openOpts.ContextID = ""
 	}
@@ -1847,7 +1882,10 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 	}
 	if opener, ok := comp.(backends.SessionOpener); ok {
 		if err := opener.OpenSession(openOpts); err != nil {
-			_ = comp.Close()
+			a.abandonOpen(ctx, id, comp, cfg)
+			if requestedBackendSessionID != "" && unknownProviderSession(err) {
+				return nil, providerSessionNotFound(backend, requestedBackendSessionID)
+			}
 			if proxyPolicy.External != nil {
 				// Cloud APIs may echo a rejected proxy URL in their error body.
 				// Keep credentials out of agent-visible tool errors.
@@ -1860,18 +1898,17 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		}
 	} else {
 		if openOpts.ContextID != "" || openOpts.SessionID != "" || openOpts.Proxy != nil || !openOpts.Environment.IsEmpty() {
-			_ = comp.Close()
+			a.abandonOpen(ctx, id, comp, cfg)
 			return nil, fmt.Errorf("backend %q does not support context_id/session_id/proxy", backend)
 		}
 		if openOpts.URL != "" {
 			if _, err := comp.Execute(backends.Action{Type: "navigate", URL: openOpts.URL}); err != nil {
-				_ = comp.Close()
+				a.abandonOpen(ctx, id, comp, cfg)
 				return nil, fmt.Errorf("navigate: %w", err)
 			}
 		}
 	}
 
-	id := newSessionID()
 	now := time.Now()
 	sess := &session{
 		comp:             comp,
@@ -1908,20 +1945,20 @@ func (a *App) openBrowserSessionContext(callCtx context.Context, ctx *sdk.AppCtx
 		}
 	}
 	if recordingSupported(backend) && sess.backendSessionID == "" && usingProductionBackendFactory() {
-		_ = comp.Close()
+		a.abandonOpen(ctx, id, comp, cfg)
 		return nil, fmt.Errorf("backend %q did not return a provider session id", backend)
 	}
 	if ctx == nil || ctx.AppDB() == nil {
-		_ = comp.Close()
+		a.abandonOpen(ctx, id, comp, cfg)
 		return nil, errors.New("computer session history is unavailable")
 	}
 	sess.projectID = ctx.CurrentProject()
 	if err := storeProviderLease(ctx, id, comp, cfg); err != nil {
-		_ = comp.Close()
+		a.abandonOpen(ctx, id, comp, cfg)
 		return nil, err
 	}
 	if err := dbPutSession(ctx.AppDB(), sessionRecord(id, sess, "active", "", nil)); err != nil {
-		_ = comp.Close()
+		a.abandonOpen(ctx, id, comp, cfg)
 		return nil, err
 	}
 	if err := dbAppendNavigation(ctx.AppDB(), id, currentURL(comp), activeTabTitle(comp), now); err != nil {
@@ -2001,34 +2038,36 @@ func (a *App) resolveBackend(ctx *sdk.AppCtx, args map[string]any) (string, erro
 // reports. Kept tight: session_id + provenance + the URLs the
 // operator needs to identify or open the session.
 type sessionInfo struct {
-	ProjectID            string                         `json:"project_id,omitempty"`
-	Target               *api.SessionTarget             `json:"target,omitempty"`
-	Capabilities         api.Capabilities               `json:"capabilities"`
-	SessionID            string                         `json:"session_id"`
-	BackendSessionID     string                         `json:"backend_session_id,omitempty"`
-	Backend              string                         `json:"backend"`
-	PresentationMode     string                         `json:"presentation_mode,omitempty"`
-	Status               string                         `json:"status"`
-	RecordingSupported   bool                           `json:"recording_supported"`
-	RecordingStatus      string                         `json:"recording_status"`
-	ContextID            string                         `json:"context_id,omitempty"`
-	AppContextID         string                         `json:"app_context_id,omitempty"`
-	ContextName          string                         `json:"context_name,omitempty"`
-	Persist              bool                           `json:"persist"`
-	TimeoutSeconds       int                            `json:"timeout_seconds,omitempty"`
-	SessionAgeSeconds    int                            `json:"session_age_seconds,omitempty"`
-	ProviderExpiresAt    string                         `json:"provider_expires_at,omitempty"`
-	ProviderStatus       string                         `json:"provider_status,omitempty"`
-	CurrentURL           string                         `json:"current_url"`
-	DebugURL             string                         `json:"debug_url,omitempty"`
-	StreamURL            string                         `json:"stream_url,omitempty"`
-	ActiveTabID          string                         `json:"active_tab_id,omitempty"`
-	Tabs                 []backends.TabInfo             `json:"tabs,omitempty"`
-	TabCount             int                            `json:"tab_count,omitempty"`
-	Width                int                            `json:"width"`
-	Height               int                            `json:"height"`
-	OpenedAt             string                         `json:"opened_at"`
-	LastUsedAt           string                         `json:"last_used_at"`
+	ProjectID          string             `json:"project_id,omitempty"`
+	Target             *api.SessionTarget `json:"target,omitempty"`
+	Capabilities       api.Capabilities   `json:"capabilities"`
+	SessionID          string             `json:"session_id"`
+	BackendSessionID   string             `json:"backend_session_id,omitempty"`
+	Backend            string             `json:"backend"`
+	PresentationMode   string             `json:"presentation_mode,omitempty"`
+	Status             string             `json:"status"`
+	RecordingSupported bool               `json:"recording_supported"`
+	RecordingStatus    string             `json:"recording_status"`
+	ContextID          string             `json:"context_id,omitempty"`
+	AppContextID       string             `json:"app_context_id,omitempty"`
+	ContextName        string             `json:"context_name,omitempty"`
+	Persist            bool               `json:"persist"`
+	TimeoutSeconds     int                `json:"timeout_seconds,omitempty"`
+	SessionAgeSeconds  int                `json:"session_age_seconds,omitempty"`
+	ProviderExpiresAt  string             `json:"provider_expires_at,omitempty"`
+	ProviderStatus     string             `json:"provider_status,omitempty"`
+	CurrentURL         string             `json:"current_url"`
+	DebugURL           string             `json:"debug_url,omitempty"`
+	StreamURL          string             `json:"stream_url,omitempty"`
+	ActiveTabID        string             `json:"active_tab_id,omitempty"`
+	Tabs               []backends.TabInfo `json:"tabs,omitempty"`
+	TabCount           int                `json:"tab_count,omitempty"`
+	Width              int                `json:"width"`
+	Height             int                `json:"height"`
+	OpenedAt           string             `json:"opened_at"`
+	LastUsedAt         string             `json:"last_used_at"`
+	// An action is running; the page fields are from just before it.
+	Busy                 bool                           `json:"busy,omitempty"`
 	ClosedAt             string                         `json:"closed_at,omitempty"`
 	CloseReason          string                         `json:"close_reason,omitempty"`
 	Proxy                SessionProxyState              `json:"proxy"`
@@ -2044,31 +2083,7 @@ type sessionUsageInfo struct {
 }
 
 func (a *App) toolBrowserList(ctx *sdk.AppCtx, _ map[string]any) (any, error) {
-	return map[string]any{"sessions": a.scopedSessions(ctx, a.listSessions())}, nil
-}
-
-// listSessions snapshots the registry under the lock and projects
-// each row into the public shape. Network/IO methods (DebugURL on
-// browserbase reads cached state, local Chrome's reads chromedp
-// state) are called outside the lock to avoid blocking other tools
-// on a slow getter.
-func (a *App) listSessions() []sessionInfo {
-	a.reg.mu.Lock()
-	rows := make(map[string]*session, len(a.reg.m))
-	for id, s := range a.reg.m {
-		rows[id] = s
-	}
-	a.reg.mu.Unlock()
-	out := make([]sessionInfo, 0, len(rows))
-	for id, s := range rows {
-		if a.lockActiveSession(id, s) != nil {
-			continue
-		}
-		out = append(out, a.sessionInfo(id, s))
-		s.actionMu.Unlock()
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].OpenedAt > out[j].OpenedAt })
-	return out
+	return map[string]any{"sessions": a.listProjectSessions(ctx)}, nil
 }
 
 func (a *App) listUISessions(ctx *sdk.AppCtx, limit int) ([]sessionInfo, error) {
@@ -2076,7 +2091,7 @@ func (a *App) listUISessions(ctx *sdk.AppCtx, limit int) ([]sessionInfo, error) 
 }
 
 func (a *App) listUISessionsPage(ctx *sdk.AppCtx, limit, offset int) ([]sessionInfo, error) {
-	active := a.scopedSessions(ctx, a.listSessions())
+	active := a.listProjectSessions(ctx)
 	if ctx == nil || ctx.AppDB() == nil {
 		return active, nil
 	}
@@ -2161,7 +2176,7 @@ func (a *App) sessionInfo(id string, s *session) sessionInfo {
 		startedAt = providerStarted
 	}
 	tabs := tabsFor(s.comp)
-	return sessionInfo{
+	info := sessionInfo{
 		Target: targetFor(s.backend, s.comp), Capabilities: capabilitiesFor(s.backend, s.comp), ProjectID: s.projectID,
 		SessionID:            id,
 		BackendSessionID:     sessionBackendID(s),
@@ -2192,6 +2207,8 @@ func (a *App) sessionInfo(id string, s *session) sessionInfo {
 		Environment:          environmentPointer(s.environment),
 		EffectiveEnvironment: s.effectiveEnvironment,
 	}
+	s.rememberInfo(info)
+	return info
 }
 
 func environmentPointer(value backends.EnvironmentOptions) *backends.EnvironmentOptions {
@@ -2330,10 +2347,13 @@ func (a *App) toolBrowserScreenshot(ctx *sdk.AppCtx, args map[string]any) (any, 
 	return compactComputerObservation(res, args), nil
 }
 
-func (a *App) toolBrowserExtract(_ *sdk.AppCtx, args map[string]any) (any, error) {
+func (a *App) toolBrowserExtract(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	sessionID := strings.TrimSpace(stringArg(args, "session_id"))
 	if sessionID == "" {
 		return nil, errors.New("session_id required")
+	}
+	if err := a.authorizeSessionProject(ctx, sessionID); err != nil {
+		return nil, err
 	}
 	body := extractRequest{Formats: stringSliceArg(args, "formats")}
 	if rawArgPresent(args, "max_chars") {
@@ -2674,7 +2694,7 @@ func (a *App) toolComputerUseCaller(callCtx context.Context, ctx *sdk.AppCtx, ar
 			return nil, err
 		}
 	}
-	out, err := a.useLocked(ctx, args, id, action, sess)
+	out, err := a.usePhoneAware(ctx, args, id, action, sess)
 	if checkpoint {
 		if current, ok := a.reg.peek(id); ok && current == sess {
 			if snapErr := rememberRemote(ctx.AppDB(), id, sess); snapErr != nil {
@@ -2942,6 +2962,8 @@ func (a *App) useLocked(ctx *sdk.AppCtx, args map[string]any, id, action string,
 		SOMRevision:        intArg(args, "som_revision"),
 		ExpectedName:       strings.TrimSpace(stringArg(args, "expected_name")),
 		ExpectedRole:       strings.TrimSpace(stringArg(args, "expected_role")),
+		Dialog:             stringArg(args, "dialog"),
+		DialogText:         stringArg(args, "dialog_text"),
 		Presentation:       sess.presentation,
 	}
 	if checked, ok := boolArg(args, "checked"); ok {
@@ -3378,11 +3400,17 @@ func (a *App) useLocked(ctx *sdk.AppCtx, args map[string]any, id, action string,
 	if mediaObservationErr != nil {
 		payload["media_observation_error"] = mediaObservationErr.Error()
 	}
+	mergeDialogs(payload, sess.comp)
 	emitEvent(ctx, "session.action", payload)
 	out := map[string]any{
 		"session_id":     id,
 		"current_url":    afterURL,
 		"screenshot_url": a.sessionResourceURL(ctx, id, "screenshot"),
+	}
+	for _, key := range []string{"dialogs", "dialog_next_step"} {
+		if value, ok := payload[key]; ok {
+			out[key] = value
+		}
 	}
 	if tabID := activeTabID(sess.comp); tabID != "" && (action == "screenshot" || tabEvent.Switched || stringArg(args, "tab_id") != "") {
 		out["active_tab_id"] = tabID
@@ -3501,7 +3529,7 @@ func (a *App) closeUnhealthySession(ctx *sdk.AppCtx, id string, sess *session, a
 				}
 			}
 		}
-		if closeReason == "session_unhealthy" && sess.timeout > 0 && !sess.openedAt.IsZero() && !time.Now().Before(sess.openedAt.Add(time.Duration(sess.timeout)*time.Second)) {
+		if closeReason == "session_unhealthy" && sess.leaseExpired(time.Now()) {
 			closeReason = "provider_session_expired"
 		}
 	}
@@ -3607,6 +3635,7 @@ func (a *App) toolComputerUseBatchLocked(ctx *sdk.AppCtx, id string, sess *sessi
 			ConfirmConsequence: strings.TrimSpace(stringArg(step, "confirm_consequence")),
 			TargetID:           strings.TrimSpace(stringArg(step, "target_id")), SOMRevision: intArg(step, "som_revision"),
 			ExpectedName: strings.TrimSpace(stringArg(step, "expected_name")), ExpectedRole: strings.TrimSpace(stringArg(step, "expected_role")),
+			Dialog: stringArg(step, "dialog"), DialogText: stringArg(step, "dialog_text"),
 			Presentation: sess.presentation,
 		}
 		if action == "click" || action == "double_click" {
@@ -3684,6 +3713,7 @@ func (a *App) toolComputerUseBatchLocked(ctx *sdk.AppCtx, id string, sess *sessi
 			mergeScrollResultPayload(stepResult, scrollResultFor(sess.comp))
 		}
 		mergeClickResultPayload(stepResult, act)
+		mergeDialogs(stepResult, sess.comp)
 		completed = append(completed, stepResult)
 		if act.ClickResult != nil && act.ClickResult.Dangerous {
 			batchHadConsequence = true
@@ -3797,6 +3827,13 @@ func batchStepArgs(raw any) ([]map[string]any, error) {
 }
 
 func (a *App) toolBrowserClose(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	return a.closeSession(context.Background(), ctx, args)
+}
+
+// closeSession waits for a running action before it removes the session, so
+// the session stays visible meanwhile and a caller that gives up changes
+// nothing.
+func (a *App) closeSession(callCtx context.Context, ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if err := a.authorizeSessionProject(ctx, stringArg(args, "session_id")); err != nil {
 		return nil, err
 	}
@@ -3804,7 +3841,14 @@ func (a *App) toolBrowserClose(ctx *sdk.AppCtx, args map[string]any) (any, error
 	if id == "" {
 		return nil, fmt.Errorf("session_id required")
 	}
-	sess, ok := a.reg.remove(id)
+	sess, ok := a.reg.peek(id)
+	if ok {
+		err := a.lockActiveSessionCaller(callCtx, id, sess)
+		if err != nil && callCtx.Err() != nil {
+			return nil, fmt.Errorf("session %s is busy and was not closed: %w", id, err)
+		}
+		ok = err == nil // otherwise another close finished first
+	}
 	if !ok {
 		out := map[string]any{
 			"closed":     false,
@@ -3828,8 +3872,8 @@ func (a *App) toolBrowserClose(ctx *sdk.AppCtx, args map[string]any) (any, error
 		}
 		return out, nil
 	}
-	sess.actionMu.Lock()
 	defer sess.actionMu.Unlock()
+	a.reg.remove(id)
 	row, err := a.finalizeSession(ctx, id, sess, "closed", "explicit_close", "session.closed")
 	if err != nil {
 		return nil, err
@@ -4841,22 +4885,35 @@ func (a *App) reaper(ctx *sdk.AppCtx) {
 
 func (a *App) reapIdleSessions(ctx *sdk.AppCtx, ttl time.Duration) []reapedSession {
 	rows := a.reg.reapIdleDetails(ttl)
+	slots := make(chan struct{}, 4)
+	var wg sync.WaitGroup
 	for _, row := range rows {
-		reason := "idle_timeout"
-		if row.ProviderExpired {
-			reason = "provider_timeout"
-		}
-		row.sess.actionMu.Lock()
-		_, err := a.finalizeSession(ctx, row.ID, row.sess, "reaped", reason, "session.reaped", map[string]any{
-			"idle_seconds": int(row.Idle.Seconds()),
-			"reap_reason":  reason,
-		})
-		row.sess.actionMu.Unlock()
-		if err != nil && ctx != nil {
-			ctx.Logger().Warn("persist reaped browser session", "session_id", row.ID, "err", err.Error())
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			a.finalizeReaped(sessionCtx(ctx, row.sess), row)
+		}()
 	}
+	wg.Wait()
 	return rows
+}
+
+func (a *App) finalizeReaped(ctx *sdk.AppCtx, row reapedSession) {
+	reason := "idle_timeout"
+	if row.ProviderExpired {
+		reason = "provider_timeout"
+	}
+	row.sess.actionMu.Lock()
+	defer row.sess.actionMu.Unlock()
+	_, err := a.finalizeSession(ctx, row.ID, row.sess, "reaped", reason, "session.reaped", map[string]any{
+		"idle_seconds": int(row.Idle.Seconds()),
+		"reap_reason":  reason,
+	})
+	if err != nil && ctx != nil {
+		ctx.Logger().Warn("persist reaped browser session", "session_id", row.ID, "err", err.Error())
+	}
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────
@@ -4864,6 +4921,9 @@ func (a *App) reapIdleSessions(ctx *sdk.AppCtx, ttl time.Duration) []reapedSessi
 func emitEvent(ctx *sdk.AppCtx, topic string, data map[string]any) {
 	if ctx == nil {
 		return
+	}
+	if topic == "session.action" {
+		data = publicActionEvent(data)
 	}
 	ctx.Emit(topic, data)
 }
@@ -4983,11 +5043,15 @@ func (a *App) finalizeSession(ctx *sdk.AppCtx, id string, s *session, status, cl
 	if s == nil {
 		return nil, fmt.Errorf("session %s is unavailable", id)
 	}
+	defer a.cleanup.lock(id)()
+	if s.finalized != nil {
+		// Two callers can hold the same session, for example a close waiting
+		// for an action that then failed. The first one released it.
+		return s.finalized, s.finalizeErr
+	}
 	if s.backend == "remote" && ctx != nil && ctx.AppDB() != nil {
 		_ = forgetRemote(ctx.AppDB(), id)
 	}
-	a.providerCleanupMu.Lock()
-	defer a.providerCleanupMu.Unlock()
 	snapshotCtx, snapshotCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	unbind := func() {}
 	if bound, ok := s.comp.(interface{ BindRequest(context.Context) func() }); ok {
@@ -5012,8 +5076,7 @@ func (a *App) finalizeSession(ctx *sdk.AppCtx, id string, s *session, status, cl
 		persistErr = dbPutSession(ctx.AppDB(), active)
 	}
 	if ctx != nil && ctx.AppDB() != nil {
-		_, err := ctx.AppDB().Exec(`UPDATE computer_provider_leases SET pending=1,terminal_status=? WHERE session_id=?`, status, id)
-		persistErr = errors.Join(persistErr, err)
+		persistErr = errors.Join(persistErr, markLeasePending(ctx.AppDB(), id, status))
 	}
 	s.clearPreparedUpload()
 	closeErr := s.comp.Close()
@@ -5021,8 +5084,7 @@ func (a *App) finalizeSession(ctx *sdk.AppCtx, id string, s *session, status, cl
 		persistErr = errors.Join(persistErr, fmt.Errorf("cleanup_pending: %w", closeErr))
 		status = "cleanup_pending"
 	} else if ctx != nil && ctx.AppDB() != nil {
-		_, err := ctx.AppDB().Exec(`UPDATE computer_provider_leases SET pending=0,terminal_status='released' WHERE session_id=?`, id)
-		persistErr = errors.Join(persistErr, err)
+		persistErr = errors.Join(persistErr, markLeaseReleased(ctx.AppDB(), id))
 	}
 	usage, usageErr := collectSessionUsage(s.comp)
 	if usageErr != nil && ctx != nil {
@@ -5060,6 +5122,7 @@ func (a *App) finalizeSession(ctx *sdk.AppCtx, id string, s *session, status, cl
 		}
 	}
 	emitEvent(ctx, event, payload)
+	s.finalized, s.finalizeErr = &row, persistErr
 	return &row, persistErr
 }
 
@@ -5107,7 +5170,7 @@ func (a *App) sessionActionPayload(id string, s *session, act backends.Action, a
 			payload["coordinate"] = fmt.Sprintf("%d,%d", act.X, act.Y)
 		}
 	case "type":
-		payload["text_length"] = len([]rune(act.Text))
+		payload["text_length"] = textLength(act.Text)
 	case "key":
 		if act.Key != "" {
 			payload["key"] = act.Key
@@ -5156,16 +5219,16 @@ func (a *App) sessionActionPayload(id string, s *session, act backends.Action, a
 			payload["coordinate"] = fmt.Sprintf("%d,%d", act.X, act.Y)
 		}
 		if act.Text != "" {
-			payload["text"] = act.Text
+			payload["text_length"] = textLength(act.Text)
 		}
 		if act.Value != "" {
-			payload["value"] = act.Value
+			payload["value_length"] = textLength(act.Value)
 		}
 		if len(act.Texts) > 0 {
-			payload["texts"] = act.Texts
+			payload["text_count"] = len(act.Texts)
 		}
 		if len(act.Values) > 0 {
-			payload["values"] = act.Values
+			payload["value_count"] = len(act.Values)
 		}
 		if act.Mode != "" {
 			payload["mode"] = act.Mode
@@ -5192,9 +5255,9 @@ func (a *App) sessionActionPayload(id string, s *session, act backends.Action, a
 			payload["coordinate"] = fmt.Sprintf("%d,%d", act.X, act.Y)
 		}
 		if act.Value != "" {
-			payload["value"] = act.Value
+			payload["value_length"] = textLength(act.Value)
 		} else if act.Text != "" {
-			payload["text"] = act.Text
+			payload["text_length"] = textLength(act.Text)
 		}
 	case "set_text":
 		if act.Selector != "" {
@@ -5207,9 +5270,9 @@ func (a *App) sessionActionPayload(id string, s *session, act backends.Action, a
 			payload["coordinate"] = fmt.Sprintf("%d,%d", act.X, act.Y)
 		}
 		if act.Text != "" {
-			payload["text"] = act.Text
+			payload["text_length"] = textLength(act.Text)
 		} else if act.Value != "" {
-			payload["value"] = act.Value
+			payload["value_length"] = textLength(act.Value)
 		}
 		if act.Mode != "" {
 			payload["mode"] = act.Mode
@@ -5417,8 +5480,7 @@ func createBrowserbaseContext(ctx *sdk.AppCtx) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("browserbase create context: HTTP %d: %s", resp.StatusCode, string(b))
+		return "", fmt.Errorf("browserbase create context: %w", providerhttp.NewStatusError(resp, apiKey))
 	}
 	var out struct {
 		ID string `json:"id"`
@@ -5449,8 +5511,7 @@ func deleteBrowserbaseContext(ctx *sdk.AppCtx, providerID string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 && resp.StatusCode != http.StatusNotFound {
-		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("browserbase delete context: HTTP %d: %s", resp.StatusCode, string(b))
+		return fmt.Errorf("browserbase delete context: %w", providerhttp.NewStatusError(resp, apiKey))
 	}
 	return nil
 }
@@ -5577,11 +5638,16 @@ func validateLocalChromeDiscovery() error {
 	return fmt.Errorf("backend_not_configured: local Chrome is not installed or not in PATH; configure chrome_path or CHROME_BIN")
 }
 
+// unknownProviderSession recognizes a provider's answer for an id it does not
+// have. Browserbase answers 400 rather than 404 for some of them.
+func unknownProviderSession(err error) bool {
+	return providerhttp.NotFound(err) || strings.Contains(err.Error(), "Invalid Session ID")
+}
+
 func providerAttachError(backend, providerSessionID string, err error) error {
 	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "Invalid Session ID"),
-		strings.Contains(msg, "TIMED_OUT"),
+	case strings.Contains(msg, "TIMED_OUT"),
 		strings.Contains(msg, "not RUNNING"),
 		strings.Contains(msg, "not attachable"):
 		return fmt.Errorf("provider_session_expired: %s provider session %s is not attachable; open a new browser session with context_id or context_name instead: %w", backend, providerSessionID, err)
@@ -5800,6 +5866,9 @@ func hasClickTargetArg(args map[string]any) bool {
 }
 
 func validateClickTargetArgs(action string, args map[string]any) error {
+	if err := validateDialogArgs(action, args); err != nil {
+		return err
+	}
 	if action != "click" && action != "double_click" {
 		if strings.TrimSpace(stringArg(args, "expected_text")) != "" {
 			return fmt.Errorf("expected_text is only valid for click or double_click")
@@ -6781,7 +6850,7 @@ func (a *App) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := appCtxForRequest(r, nil)
 	if view == "active" {
-		writeJSON(w, map[string]any{"sessions": a.scopedSessions(ctx, a.listSessions())})
+		writeJSON(w, map[string]any{"sessions": a.listProjectSessions(ctx)})
 		return
 	}
 	if view == "history" {
@@ -6844,7 +6913,7 @@ func (a *App) handleCloseSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	args := map[string]any{"session_id": id}
-	out, err := a.toolBrowserClose(appCtxForRequest(r, args), args)
+	out, err := a.closeSession(r.Context(), appCtxForRequest(r, args), args)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -7035,7 +7104,7 @@ func (a *App) handleSessionScreenshot(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(row.FinalScreenshot)
 		return
 	}
-	if err := a.lockActiveSession(rest, sess); err != nil {
+	if err := a.lockActiveSessionCaller(r.Context(), rest, sess); err != nil {
 		httpErr(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -7072,12 +7141,11 @@ func (a *App) handleSessionPresentation(w http.ResponseWriter, r *http.Request) 
 	ctx := appCtxForRequest(r, nil)
 	var info sessionInfo
 	if sess, ok := a.reg.peek(id); ok {
-		if err := a.lockActiveSession(id, sess); err != nil {
-			httpErr(w, http.StatusConflict, err.Error())
+		// Never queue behind a running action: views poll this.
+		if info, ok = a.snapshotSession(r.Context(), id, sess); !ok {
+			httpErr(w, http.StatusConflict, "session_not_active: "+id)
 			return
 		}
-		info = a.sessionInfo(id, sess)
-		sess.actionMu.Unlock()
 	} else {
 		if ctx == nil || ctx.AppDB() == nil {
 			httpErr(w, http.StatusNotFound, "session not found")
@@ -7126,13 +7194,12 @@ func (a *App) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := appCtxForRequest(r, nil)
 	if sess, ok := a.reg.peek(id); ok {
-		if err := a.lockActiveSession(id, sess); err != nil {
-			httpErr(w, http.StatusConflict, err.Error())
+		info, active := a.snapshotSession(r.Context(), id, sess)
+		if !active {
+			httpErr(w, http.StatusConflict, "session_not_active: "+id)
 			return
 		}
-		liveURL := streamURL(sess.comp)
-		backend := sess.backend
-		sess.actionMu.Unlock()
+		liveURL, backend := info.StreamURL, sess.backend
 		if liveURL != "" {
 			writeJSON(w, map[string]any{"kind": "iframe", "url": liveURL, "backend": backend, "status": "active"})
 			return

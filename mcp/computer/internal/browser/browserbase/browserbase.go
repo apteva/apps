@@ -25,6 +25,7 @@ import (
 	"github.com/apteva/apps/mcp/computer/internal/browser/cdptabs"
 	"github.com/apteva/apps/mcp/computer/internal/browser/checkedinput"
 	"github.com/apteva/apps/mcp/computer/internal/browser/clickguard"
+	"github.com/apteva/apps/mcp/computer/internal/browser/dialogs"
 	"github.com/apteva/apps/mcp/computer/internal/browser/domextract"
 	"github.com/apteva/apps/mcp/computer/internal/browser/downloads"
 	"github.com/apteva/apps/mcp/computer/internal/browser/elementread"
@@ -102,6 +103,7 @@ type Options struct {
 }
 
 type Computer struct {
+	dialogs.Handler
 	// uploadProgress is the phase the latest upload_file reached.
 	uploadProgress   *fileupload.Progress
 	lastNavigation   *computer.NavigationDiagnostics
@@ -120,6 +122,7 @@ type Computer struct {
 	cancel           context.CancelFunc
 	allocCancel      context.CancelFunc
 	http             *http.Client
+	caller           cdputil.Caller
 	environment      computer.EnvironmentOptions
 	usageMu          sync.Mutex
 	closedSessionID  string
@@ -298,6 +301,8 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 		return "", fmt.Errorf("marshal request: %w", err)
 	}
 
+	// A cancelled create could still start a paid session whose id we would
+	// never learn, so it always runs to its own (30 s) limit.
 	httpReq, err := http.NewRequest("POST", apiBase+"/sessions", bytes.NewReader(body))
 	if err != nil {
 		return "", err
@@ -312,8 +317,7 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
-		respBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		return "", providerhttp.NewStatusError(resp)
 	}
 
 	var result sessionCreateResponse
@@ -329,6 +333,13 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 	c.sessionExpiresAt = parseProviderTime(result.ExpiresAt)
 	if c.sessionExpiresAt.IsZero() && timeout > 0 {
 		c.sessionExpiresAt = c.sessionStartedAt.Add(time.Duration(timeout) * time.Second)
+	}
+
+	if err := o.ReportProviderSession(c.sessionID); err != nil {
+		return "", err
+	}
+	if err := c.caller.Context().Err(); err != nil {
+		return "", err
 	}
 
 	// Browserbase returns status=RUNNING on success. Anything else means
@@ -380,8 +391,7 @@ func (c *Computer) ProviderSessionState(ctx context.Context) (computer.ProviderS
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return state, fmt.Errorf("browserbase session status HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return state, fmt.Errorf("browserbase session status: %w", providerhttp.NewStatusError(resp, c.apiKey))
 	}
 	var result struct {
 		Status    string `json:"status"`
@@ -413,7 +423,7 @@ func (c *Computer) fetchDebugURL() (string, error) {
 		return "", fmt.Errorf("no session id")
 	}
 	url := fmt.Sprintf("%s/sessions/%s/debug", apiBase, c.sessionID)
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(c.caller.Context(), "GET", url, nil)
 	if err != nil {
 		return "", err
 	}
@@ -426,8 +436,7 @@ func (c *Computer) fetchDebugURL() (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
+		return "", providerhttp.NewStatusError(resp, c.apiKey)
 	}
 
 	var result struct {
@@ -479,13 +488,13 @@ func (c *Computer) requestRelease() error {
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+		return providerhttp.NewStatusError(resp, c.apiKey)
 	}
 	return nil
 }
 
 func (c *Computer) Execute(action computer.Action) ([]byte, error) {
+	c.ArmDialog(action)
 	if c.ctx == nil {
 		return nil, fmt.Errorf("browserbase: no active session — call browser_session open first")
 	}
@@ -1065,7 +1074,7 @@ func (c *Computer) uploadSessionFile(filePath string) (string, error) {
 		return "", err
 	}
 
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/sessions/%s/uploads", apiBase, c.sessionID), &body)
+	req, err := http.NewRequestWithContext(c.caller.Context(), "POST", fmt.Sprintf("%s/sessions/%s/uploads", apiBase, c.sessionID), &body)
 	if err != nil {
 		return "", err
 	}
@@ -1077,8 +1086,7 @@ func (c *Computer) uploadSessionFile(filePath string) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("browserbase upload: HTTP %d: %s", resp.StatusCode, string(b))
+		return "", fmt.Errorf("browserbase upload: %w", providerhttp.NewStatusError(resp, c.apiKey))
 	}
 	return "/tmp/.uploads/" + filepath.Base(filePath), nil
 }
@@ -1384,6 +1392,20 @@ func (c *Computer) DebugURL() string { return c.debugURL }
 // current binding (no-op or just navigate). Otherwise tears down the
 // current session before establishing the new one.
 func (c *Computer) OpenSession(o computer.OpenOptions) error {
+	return providerhttp.Redact(c.openSession(o), c.secrets(o)...)
+}
+
+// secrets lists the credentials that must not appear in errors.
+func (c *Computer) secrets(o computer.OpenOptions) []string {
+	out := append([]string{c.apiKey}, providerhttp.ProxySecrets(c.opts.Proxies)...)
+	if o.ExternalProxy != nil {
+		out = append(out, o.ExternalProxy.Password, o.ExternalProxy.Username)
+		out = append(out, providerhttp.ProxySecrets(o.ExternalProxy.Server)...)
+	}
+	return out
+}
+
+func (c *Computer) openSession(o computer.OpenOptions) error {
 	if o.SessionID != "" && o.ContextID != "" {
 		return fmt.Errorf("browserbase: SessionID and ContextID are mutually exclusive")
 	}
@@ -1429,6 +1451,9 @@ func (c *Computer) OpenSession(o computer.OpenOptions) error {
 		connectURL = u
 		c.sessionID = o.SessionID
 		c.contextPersist = false
+		if err := o.ReportProviderSession(c.sessionID); err != nil {
+			return err
+		}
 	} else {
 		u, err := c.createSession(o)
 		if err != nil {
@@ -1451,7 +1476,7 @@ func (c *Computer) OpenSession(o computer.OpenOptions) error {
 	if dbg, derr := c.fetchDebugURL(); derr == nil {
 		c.debugURL = dbg
 	} else {
-		fmt.Fprintf(os.Stderr, "[BROWSERBASE] debug URL unavailable: %v\n", derr)
+		fmt.Fprintf(os.Stderr, "[BROWSERBASE] debug URL unavailable: %v\n", providerhttp.Redact(derr, c.apiKey))
 	}
 	fmt.Fprintf(os.Stderr, "[BROWSERBASE] session ready id=%s context=%s display=%dx%d\n",
 		c.sessionID, c.contextID, c.display.Width, c.display.Height)
@@ -1469,9 +1494,11 @@ func (c *Computer) Resume(sessionID string) error {
 
 // establishCDP wires up the chromedp remote-allocator + context for the
 // given Browserbase connectURL. Tears down on failure.
-func (c *Computer) establishCDP(connectURL string) error {
+func (c *Computer) establishCDP(connectURL string) (err error) {
 	remoteCtx, remoteCancel := chromedp.NewRemoteAllocator(context.Background(), connectURL,
 		chromedp.NoModifyURL)
+	finish := cdputil.Startup(c.caller.Context(), remoteCancel)
+	defer func() { err = finish(err) }()
 	browserCtx, browserCancel := chromedp.NewContext(remoteCtx)
 	state := chromedp.FromContext(browserCtx)
 	browser, err := state.Allocator.Allocate(browserCtx)
@@ -1526,6 +1553,7 @@ func (c *Computer) establishCDP(connectURL string) error {
 	}
 	c.allocCtx = browserCtx
 	c.ctx = ctx
+	c.caller.Attach(ctx)
 	c.downloads = downloadTracker
 	c.downloadProviderMu.Lock()
 	c.downloadProviderIDs = make(map[string]string)
@@ -1540,6 +1568,7 @@ func (c *Computer) establishCDP(connectURL string) error {
 }
 
 func (c *Computer) attachStabilityTracker() {
+	c.AttachDialogs(c.ctx)
 	// Diagnostics are opt-in; once enabled, follow the active tab.
 	c.diagnostics.Attach(c.ctx)
 	id := cdptabs.ActiveID(c.ctx)
@@ -1707,7 +1736,7 @@ func (c *Computer) navigate(url string) error {
 // connectUrl, erroring if the session is no longer RUNNING.
 func (c *Computer) fetchSessionConnectURL(sessionID string) (string, error) {
 	url := fmt.Sprintf("%s/sessions/%s", apiBase, sessionID)
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(c.caller.Context(), "GET", url, nil)
 	if err != nil {
 		return "", err
 	}
@@ -1718,8 +1747,7 @@ func (c *Computer) fetchSessionConnectURL(sessionID string) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
+		return "", providerhttp.NewStatusError(resp, c.apiKey)
 	}
 	var result struct {
 		ID         string `json:"id"`
@@ -1756,7 +1784,7 @@ func (c *Computer) Close() error {
 	}
 	releaseErr := c.requestRelease()
 	if err := releaseErr; err != nil {
-		fmt.Fprintf(os.Stderr, "[BROWSERBASE] release failed id=%s: %v\n", c.sessionID, err)
+		fmt.Fprintf(os.Stderr, "[BROWSERBASE] release failed id=%s: %v\n", c.sessionID, providerhttp.Redact(err, c.apiKey))
 	} else if c.sessionID != "" {
 		fmt.Fprintf(os.Stderr, "[BROWSERBASE] session released id=%s\n", c.sessionID)
 	}
@@ -1783,7 +1811,7 @@ func (c *Computer) Close() error {
 	}
 	c.contextID = ""
 	c.contextPersist = false
-	return releaseErr
+	return providerhttp.Redact(releaseErr, c.apiKey)
 }
 
 func (c *Computer) ListDownloads(ctx context.Context) ([]computer.Download, error) {
@@ -2001,8 +2029,7 @@ func (c *Computer) fetchSessionUsage(ctx context.Context, sessionID string) (com
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		err := fmt.Errorf("browserbase usage: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		err := fmt.Errorf("browserbase usage: %w", providerhttp.NewStatusError(resp, c.apiKey))
 		transient := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooEarly ||
 			resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 		return computer.SessionUsage{}, false, transient, err
@@ -2063,7 +2090,7 @@ func (c *Computer) RefreshSemantics() error {
 	return nil
 }
 
-func (c *Computer) BindRequest(ctx context.Context) func() { return cdputil.Bind(c.ctx, ctx) }
+func (c *Computer) BindRequest(ctx context.Context) func() { return c.caller.Bind(c.ctx, ctx) }
 
 // ReadElement implements computer.ElementReader.
 func (c *Computer) ReadElement(selector string, opts computer.ElementReadOptions) (computer.ElementReadResult, error) {

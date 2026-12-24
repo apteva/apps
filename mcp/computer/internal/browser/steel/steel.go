@@ -21,6 +21,7 @@ import (
 	computer "github.com/apteva/apps/mcp/computer/internal/browser/api"
 	"github.com/apteva/apps/mcp/computer/internal/browser/cdptabs"
 	"github.com/apteva/apps/mcp/computer/internal/browser/clickguard"
+	"github.com/apteva/apps/mcp/computer/internal/browser/dialogs"
 	"github.com/apteva/apps/mcp/computer/internal/browser/domextract"
 	"github.com/apteva/apps/mcp/computer/internal/browser/downloads"
 	"github.com/apteva/apps/mcp/computer/internal/browser/elementread"
@@ -84,6 +85,7 @@ type Options struct {
 }
 
 type Computer struct {
+	dialogs.Handler
 	tabManager  *cdptabs.Manager
 	tabTrackers map[string]*stability.Tracker
 	apiKey      string
@@ -97,6 +99,7 @@ type Computer struct {
 	cancel      context.CancelFunc
 	allocCancel context.CancelFunc
 	http        *http.Client
+	caller      cdputil.Caller
 	environment computer.EnvironmentOptions
 	downloads   *downloads.Tracker
 
@@ -208,6 +211,8 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 		return "", fmt.Errorf("marshal request: %w", err)
 	}
 
+	// A cancelled create could still start a paid session whose id we would
+	// never learn, so it always runs to its own (30 s) limit.
 	httpReq, err := http.NewRequest("POST", apiBase+"/sessions", bytes.NewReader(body))
 	if err != nil {
 		return "", err
@@ -222,8 +227,7 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
-		respBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		return "", providerhttp.NewStatusError(resp)
 	}
 
 	var result sessionCreateResponse
@@ -240,6 +244,12 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 		c.viewerURL = result.DebugURL
 	}
 
+	if err := o.ReportProviderSession(c.sessionID); err != nil {
+		return "", err
+	}
+	if err := c.caller.Context().Err(); err != nil {
+		return "", err
+	}
 	if result.WebsocketURL == "" {
 		return "", fmt.Errorf("no websocketUrl in session response (id=%s status=%s)", result.ID, result.Status)
 	}
@@ -248,7 +258,7 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 	if strings.Contains(result.WebsocketURL, "?") {
 		sep = "&"
 	}
-	return result.WebsocketURL + sep + "apiKey=" + c.apiKey, nil
+	return result.WebsocketURL + sep + "apiKey=" + url.QueryEscape(c.apiKey), nil
 }
 
 func authenticatedProxyURL(proxy *computer.ExternalProxy) (string, error) {
@@ -290,8 +300,7 @@ func (c *Computer) requestRelease() error {
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+		return providerhttp.NewStatusError(resp, c.apiKey)
 	}
 	return nil
 }
@@ -301,6 +310,20 @@ func (c *Computer) requestRelease() error {
 // attach is unsupported (Steel offers no session reconnection — each
 // resume is a fresh session bound to the same profile).
 func (c *Computer) OpenSession(o computer.OpenOptions) error {
+	return providerhttp.Redact(c.openSession(o), c.secrets(o)...)
+}
+
+// secrets lists the credentials that must not appear in errors.
+func (c *Computer) secrets(o computer.OpenOptions) []string {
+	out := append([]string{c.apiKey}, providerhttp.ProxySecrets(c.opts.ProxyURL)...)
+	if o.ExternalProxy != nil {
+		out = append(out, o.ExternalProxy.Password, o.ExternalProxy.Username)
+		out = append(out, providerhttp.ProxySecrets(o.ExternalProxy.Server)...)
+	}
+	return out
+}
+
+func (c *Computer) openSession(o computer.OpenOptions) error {
 	if o.SessionID != "" {
 		return fmt.Errorf("steel: SessionID-based attach is not supported (open with the same context_id to reuse the profile)")
 	}
@@ -335,17 +358,19 @@ func (c *Computer) OpenSession(o computer.OpenOptions) error {
 	if err := environment.Apply(c.ctx, c.environment, c.display); err != nil {
 		return fmt.Errorf("steel environment: %w", err)
 	}
-	fmt.Fprintf(os.Stderr, "[STEEL] session ready id=%s context=%s viewer=%s display=%dx%d\n",
-		c.sessionID, c.contextID, c.viewerURL, c.display.Width, c.display.Height)
+	fmt.Fprintf(os.Stderr, "[STEEL] session ready id=%s context=%s display=%dx%d\n",
+		c.sessionID, c.contextID, c.display.Width, c.display.Height)
 	if o.URL != "" {
 		return c.navigate(o.URL)
 	}
 	return nil
 }
 
-func (c *Computer) establishCDP(connectURL string) error {
+func (c *Computer) establishCDP(connectURL string) (err error) {
 	allocCtx, allocCancel := chromedp.NewRemoteAllocator(context.Background(), connectURL,
 		chromedp.NoModifyURL)
+	finish := cdputil.Startup(c.caller.Context(), allocCancel)
+	defer func() { err = finish(err) }()
 	ctx, cancel := chromedp.NewContext(allocCtx)
 	if err := chromedp.Run(ctx); err != nil {
 		cancel()
@@ -367,6 +392,7 @@ func (c *Computer) establishCDP(connectURL string) error {
 	c.allocCancel = allocCancel
 	c.allocCtx = allocCtx
 	c.ctx = ctx
+	c.caller.Attach(ctx)
 	c.downloads = downloadTracker
 	c.attachStabilityTracker()
 	c.cancel = cancel
@@ -470,6 +496,7 @@ func (c *Computer) navigate(url string) error {
 }
 
 func (c *Computer) Execute(action computer.Action) ([]byte, error) {
+	c.ArmDialog(action)
 	if c.ctx == nil {
 		return nil, fmt.Errorf("steel: no active session — call browser_session open first")
 	}
@@ -635,6 +662,7 @@ func (c *Computer) ExecuteAction(action computer.Action) error {
 }
 
 func (c *Computer) attachStabilityTracker() {
+	c.AttachDialogs(c.ctx)
 	// Diagnostics are opt-in; once enabled, follow the active tab.
 	c.diagnostics.Attach(c.ctx)
 	id := cdptabs.ActiveID(c.ctx)
@@ -959,14 +987,14 @@ func (c *Computer) Close() error {
 
 	releaseErr := c.requestRelease()
 	if err := releaseErr; err != nil {
-		fmt.Fprintf(os.Stderr, "[STEEL] release failed id=%s: %v\n", c.sessionID, err)
+		fmt.Fprintf(os.Stderr, "[STEEL] release failed id=%s: %v\n", c.sessionID, providerhttp.Redact(err, c.apiKey))
 	} else if c.sessionID != "" {
 		fmt.Fprintf(os.Stderr, "[STEEL] session released id=%s\n", c.sessionID)
 	}
 	if releaseErr == nil {
 		c.sessionID = ""
 	}
-	return releaseErr
+	return providerhttp.Redact(releaseErr, c.apiKey)
 }
 
 func (c *Computer) ListDownloads(ctx context.Context) ([]computer.Download, error) {
@@ -1065,7 +1093,7 @@ func (c *Computer) RefreshSemantics() error {
 	return nil
 }
 
-func (c *Computer) BindRequest(ctx context.Context) func() { return cdputil.Bind(c.ctx, ctx) }
+func (c *Computer) BindRequest(ctx context.Context) func() { return c.caller.Bind(c.ctx, ctx) }
 
 // ReadElement implements computer.ElementReader.
 func (c *Computer) ReadElement(selector string, opts computer.ElementReadOptions) (computer.ElementReadResult, error) {

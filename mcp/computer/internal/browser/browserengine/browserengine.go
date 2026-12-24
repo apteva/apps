@@ -13,6 +13,7 @@ import (
 	"github.com/apteva/apps/mcp/computer/internal/browser/providerhttp"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	computer "github.com/apteva/apps/mcp/computer/internal/browser/api"
 	"github.com/apteva/apps/mcp/computer/internal/browser/cdptabs"
 	"github.com/apteva/apps/mcp/computer/internal/browser/clickguard"
+	"github.com/apteva/apps/mcp/computer/internal/browser/dialogs"
 	"github.com/apteva/apps/mcp/computer/internal/browser/domextract"
 	"github.com/apteva/apps/mcp/computer/internal/browser/elementread"
 	"github.com/apteva/apps/mcp/computer/internal/browser/environment"
@@ -83,6 +85,7 @@ type ProxyConfig struct {
 }
 
 type Computer struct {
+	dialogs.Handler
 	tabManager  *cdptabs.Manager
 	tabTrackers map[string]*stability.Tracker
 	apiKey      string
@@ -102,7 +105,10 @@ type Computer struct {
 	cancel      context.CancelFunc
 	allocCancel context.CancelFunc
 	http        *http.Client
-	environment computer.EnvironmentOptions
+	caller      cdputil.Caller
+	// connectToken is the provider's per-session CDP credential.
+	connectToken string
+	environment  computer.EnvironmentOptions
 
 	// SoM wiring — same as local/browserbase/steel.
 	labelMu          sync.RWMutex
@@ -243,7 +249,11 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 		return "", fmt.Errorf("marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequest("POST", c.apiBase+"/sessions", bytes.NewReader(body))
+	// A cancelled create could still start a paid session whose id we would
+	// never learn, so it always runs to its own limit.
+	createCtx, cancelCreate := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelCreate()
+	httpReq, err := http.NewRequestWithContext(createCtx, "POST", c.apiBase+"/sessions", bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -257,8 +267,7 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
-		respBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(respBody))
+		return "", providerhttp.NewStatusError(resp)
 	}
 
 	// The envelope varies: some deployments return the session at the
@@ -282,7 +291,7 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 			StreamURL    string `json:"stream_url"`
 		}
 		if err := json.Unmarshal(raw, &flat); err != nil {
-			return "", fmt.Errorf("decode response: %w; body=%s", err, string(raw))
+			return "", fmt.Errorf("decode response: %w", err)
 		}
 		got = flat
 	}
@@ -290,10 +299,17 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 	c.sessionID = got.ID
 	c.debugURL = got.DebugURL
 	c.streamURL = got.StreamURL
+	c.connectToken = got.ConnectToken
+	if err := o.ReportProviderSession(c.sessionID); err != nil {
+		return "", err
+	}
+	if err := c.caller.Context().Err(); err != nil {
+		return "", err
+	}
 
 	if got.ConnectURL == "" {
-		return "", fmt.Errorf("no connect_url in session response (id=%s status=%s body=%s)",
-			got.ID, got.Status, string(raw))
+		return "", fmt.Errorf("no connect_url in session response (id=%s status=%s)",
+			got.ID, got.Status)
 	}
 
 	// The top-level connect_url is a Puppeteer-compatible shortcut
@@ -306,7 +322,7 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 	if got.CDPJSONURL != "" && got.ConnectToken != "" {
 		ws, err := c.resolveWebSocket(got.CDPJSONURL, got.ConnectToken)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[BROWSER_ENGINE] /cdp/json/version resolve failed: %v — falling back to connect_url\n", err)
+			fmt.Fprintf(os.Stderr, "[BROWSER_ENGINE] /cdp/json/version resolve failed: %v — falling back to connect_url\n", c.safe(err))
 		} else {
 			return ws, nil
 		}
@@ -318,7 +334,7 @@ func (c *Computer) createSession(o computer.OpenOptions) (string, error) {
 // webSocketDebuggerUrl, and appends the session's connect_token as a
 // query param so the upstream accepts the upgrade.
 func (c *Computer) resolveWebSocket(jsonURL, token string) (string, error) {
-	req, err := http.NewRequest("GET", jsonURL, nil)
+	req, err := http.NewRequestWithContext(c.caller.Context(), "GET", jsonURL, nil)
 	if err != nil {
 		return "", err
 	}
@@ -328,8 +344,7 @@ func (c *Computer) resolveWebSocket(jsonURL, token string) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+		return "", providerhttp.NewStatusError(resp, c.apiKey)
 	}
 	var v struct {
 		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
@@ -344,7 +359,7 @@ func (c *Computer) resolveWebSocket(jsonURL, token string) (string, error) {
 	if strings.Contains(v.WebSocketDebuggerURL, "?") {
 		sep = "&"
 	}
-	return v.WebSocketDebuggerURL + sep + "token=" + token, nil
+	return v.WebSocketDebuggerURL + sep + "token=" + url.QueryEscape(token), nil
 }
 
 // OpenSession establishes a session matching opts and (if URL set)
@@ -363,6 +378,15 @@ func (c *Computer) resolveWebSocket(jsonURL, token string) (string, error) {
 // side at create time (via initial_url) when both URL and ContextID are
 // set, avoiding an extra round-trip; otherwise it's a post-attach nav.
 func (c *Computer) OpenSession(o computer.OpenOptions) error {
+	return c.safe(c.openSession(o))
+}
+
+// safe removes credentials from an error before it is returned or logged.
+func (c *Computer) safe(err error) error {
+	return providerhttp.Redact(err, c.apiKey, c.connectToken)
+}
+
+func (c *Computer) openSession(o computer.OpenOptions) error {
 	if o.SessionID != "" && o.ContextID != "" {
 		return fmt.Errorf("browserengine: SessionID and ContextID are mutually exclusive")
 	}
@@ -398,6 +422,9 @@ func (c *Computer) OpenSession(o computer.OpenOptions) error {
 		}
 		connectURL = u
 		c.sessionID = o.SessionID
+		if err := o.ReportProviderSession(c.sessionID); err != nil {
+			return err
+		}
 	} else {
 		u, err := c.createSession(o)
 		if err != nil {
@@ -451,9 +478,11 @@ func (c *Computer) Resume(sessionID string) error {
 // targets and bind to the most relevant pre-existing page (preferring
 // non-blank URLs). attach=false skips the probe — the new browser has
 // only the create-time tab and chromedp lands on it directly.
-func (c *Computer) establishCDP(connectURL string, attach bool) error {
+func (c *Computer) establishCDP(connectURL string, attach bool) (err error) {
 	allocCtx, allocCancel := chromedp.NewRemoteAllocator(context.Background(), connectURL,
 		chromedp.NoModifyURL)
+	finish := cdputil.Startup(c.caller.Context(), allocCancel)
+	defer func() { err = finish(err) }()
 
 	if !attach {
 		ctx, cancel := chromedp.NewContext(allocCtx)
@@ -465,6 +494,7 @@ func (c *Computer) establishCDP(connectURL string, attach bool) error {
 		c.allocCancel = allocCancel
 		c.allocCtx = allocCtx
 		c.ctx = ctx
+		c.caller.Attach(ctx)
 		c.cancel = cancel
 		c.attachStabilityTracker()
 		return nil
@@ -475,7 +505,8 @@ func (c *Computer) establishCDP(connectURL string, attach bool) error {
 	// it before binding the real ctx to whichever existing target we
 	// pick. The probe tab is closed when probeCancel fires.
 	probeCtx, probeCancel := chromedp.NewContext(allocCtx)
-	if err := cdputil.Run(probeCtx); err != nil {
+	// Not cdputil.Run: its deadline would end the browser connection with it.
+	if err := chromedp.Run(probeCtx); err != nil {
 		probeCancel()
 		allocCancel()
 		return fmt.Errorf("attach probe: %w", err)
@@ -506,6 +537,7 @@ func (c *Computer) establishCDP(connectURL string, attach bool) error {
 		c.allocCancel = allocCancel
 		c.allocCtx = allocCtx
 		c.ctx = ctx
+		c.caller.Attach(ctx)
 		c.cancel = cancel
 		c.attachStabilityTracker()
 		return nil
@@ -520,6 +552,7 @@ func (c *Computer) establishCDP(connectURL string, attach bool) error {
 	c.allocCancel = allocCancel
 	c.allocCtx = allocCtx
 	c.ctx = ctx
+	c.caller.Attach(ctx)
 	c.cancel = cancel
 	c.attachStabilityTracker()
 	fmt.Fprintf(os.Stderr, "[BROWSER_ENGINE] attached to existing target %s\n", pick)
@@ -675,14 +708,14 @@ func (c *Computer) fetchAttachConnectURL(sessionID string) (string, error) {
 	if u, ok, err := c.tryGetSessionConnectURL(sessionID); err == nil && ok {
 		return u, nil
 	} else if err != nil {
-		fmt.Fprintf(os.Stderr, "[BROWSER_ENGINE] GET /sessions/%s failed (%v) — trying resume\n", sessionID, err)
+		fmt.Fprintf(os.Stderr, "[BROWSER_ENGINE] GET /sessions/%s failed (%v) — trying resume\n", sessionID, c.safe(err))
 	}
 	return c.postSessionResume(sessionID)
 }
 
 func (c *Computer) tryGetSessionConnectURL(sessionID string) (string, bool, error) {
 	url := fmt.Sprintf("%s/sessions/%s", c.apiBase, sessionID)
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(c.caller.Context(), "GET", url, nil)
 	if err != nil {
 		return "", false, err
 	}
@@ -693,13 +726,13 @@ func (c *Computer) tryGetSessionConnectURL(sessionID string) (string, bool, erro
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(resp.Body)
-		return "", false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+		return "", false, providerhttp.NewStatusError(resp, c.apiKey)
 	}
 	var got sessionResponse
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 		return "", false, fmt.Errorf("decode: %w", err)
 	}
+	c.connectToken = got.Data.ConnectToken
 	// Only RUNNING sessions can be reattached without a snapshot replay.
 	if got.Data.Status != "RUNNING" || got.Data.ConnectURL == "" {
 		return "", false, nil
@@ -715,7 +748,7 @@ func (c *Computer) tryGetSessionConnectURL(sessionID string) (string, bool, erro
 
 func (c *Computer) postSessionResume(sessionID string) (string, error) {
 	url := fmt.Sprintf("%s/sessions/%s/resume", c.apiBase, sessionID)
-	httpReq, err := http.NewRequest("POST", url, bytes.NewReader([]byte("{}")))
+	httpReq, err := http.NewRequestWithContext(c.caller.Context(), "POST", url, bytes.NewReader([]byte("{}")))
 	if err != nil {
 		return "", err
 	}
@@ -727,13 +760,13 @@ func (c *Computer) postSessionResume(sessionID string) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+		return "", providerhttp.NewStatusError(resp, c.apiKey)
 	}
 	var got sessionResponse
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 		return "", fmt.Errorf("decode: %w", err)
 	}
+	c.connectToken = got.Data.ConnectToken
 	if got.Data.ConnectURL == "" {
 		return "", fmt.Errorf("resume returned no connect_url (status=%s)", got.Data.Status)
 	}
@@ -778,8 +811,7 @@ func (c *Computer) ExtendTimeout(seconds int) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+		return providerhttp.NewStatusError(resp, c.apiKey)
 	}
 	fmt.Fprintf(os.Stderr, "[BROWSER_ENGINE] timeout extended id=%s to %ds\n", c.sessionID, seconds)
 	return nil
@@ -818,13 +850,13 @@ func (c *Computer) requestRelease() error {
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
+		return providerhttp.NewStatusError(resp, c.apiKey)
 	}
 	return nil
 }
 
 func (c *Computer) Execute(action computer.Action) ([]byte, error) {
+	c.ArmDialog(action)
 	if c.ctx == nil {
 		return nil, fmt.Errorf("browserengine: no active session — call browser_session open first")
 	}
@@ -988,6 +1020,7 @@ func (c *Computer) ExecuteAction(action computer.Action) error {
 }
 
 func (c *Computer) attachStabilityTracker() {
+	c.AttachDialogs(c.ctx)
 	// Diagnostics are opt-in; once enabled, follow the active tab.
 	c.diagnostics.Attach(c.ctx)
 	id := cdptabs.ActiveID(c.ctx)
@@ -1314,14 +1347,14 @@ func (c *Computer) Close() error {
 
 	releaseErr := c.requestRelease()
 	if err := releaseErr; err != nil {
-		fmt.Fprintf(os.Stderr, "[BROWSER_ENGINE] release failed id=%s: %v\n", c.sessionID, err)
+		fmt.Fprintf(os.Stderr, "[BROWSER_ENGINE] release failed id=%s: %v\n", c.sessionID, c.safe(err))
 	} else if c.sessionID != "" {
 		fmt.Fprintf(os.Stderr, "[BROWSER_ENGINE] session released id=%s\n", c.sessionID)
 	}
 	if releaseErr == nil {
 		c.sessionID = ""
 	}
-	return releaseErr
+	return c.safe(releaseErr)
 }
 
 func (c *Computer) RefreshSemantics() error {
@@ -1347,7 +1380,7 @@ func (c *Computer) RefreshSemantics() error {
 	return nil
 }
 
-func (c *Computer) BindRequest(ctx context.Context) func() { return cdputil.Bind(c.ctx, ctx) }
+func (c *Computer) BindRequest(ctx context.Context) func() { return c.caller.Bind(c.ctx, ctx) }
 
 // ReadElement implements computer.ElementReader.
 func (c *Computer) ReadElement(selector string, opts computer.ElementReadOptions) (computer.ElementReadResult, error) {

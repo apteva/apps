@@ -1,9 +1,11 @@
 export const BACKEND_LABEL: Record<string, string> = {
   local: "Local Chrome",
+  remote: "Remote Chrome",
   browserbase: "Browserbase",
   steel: "Steel",
   "browser-engine": "Browser Engine",
   service: "Browser Service",
+  mobile: "Mobile devices",
 };
 
 export function appURL(path: string, projectId?: string, extra?: Record<string, string | number | undefined>) {
@@ -42,8 +44,19 @@ export function hostFor(raw: string): string {
   }
 }
 
+/** A readable name for any session: phones have no URL and new tabs no host. */
+export function sessionTitle(session: { backend?: string; current_url?: string; target?: { kind: string; device_id?: string } }): string {
+  if (session.backend === "mobile" || session.target?.kind === "mobile") {
+    const device = session.target?.device_id?.split(":").pop();
+    return device ? `Phone ${device}` : "Phone";
+  }
+  const raw = session.current_url ?? "";
+  if (!raw || raw.startsWith("about:")) return "Blank page";
+  return hostFor(raw) || raw;
+}
+
 export const PREVIEW_SCREENSHOT =
   "data:image/svg+xml;utf8," +
   encodeURIComponent(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 800"><rect width="1280" height="800" fill="#f5f5f4"/><rect x="170" y="120" width="940" height="560" rx="8" fill="white" stroke="#d6d3d1"/><h1/><text x="640" y="315" text-anchor="middle" fill="#111827" font-family="Georgia,serif" font-size="54" font-weight="700">Example Domain</text><text x="640" y="380" text-anchor="middle" fill="#4b5563" font-family="Arial,sans-serif" font-size="22">This domain is for use in illustrative examples.</text><text x="640" y="440" text-anchor="middle" fill="#2563eb" font-family="Arial,sans-serif" font-size="20">More information…</text></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 800"><rect width="1280" height="800" fill="#f5f5f4"/><rect x="170" y="120" width="940" height="560" rx="8" fill="white" stroke="#d6d3d1"/><text x="640" y="315" text-anchor="middle" fill="#111827" font-family="Georgia,serif" font-size="54" font-weight="700">Example Domain</text><text x="640" y="380" text-anchor="middle" fill="#4b5563" font-family="Arial,sans-serif" font-size="22">This domain is for use in illustrative examples.</text><text x="640" y="440" text-anchor="middle" fill="#2563eb" font-family="Arial,sans-serif" font-size="20">More information…</text></svg>`,
   );

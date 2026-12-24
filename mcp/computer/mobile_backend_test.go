@@ -28,6 +28,7 @@ type mobilePlatform struct {
 	failClose bool
 	image     []byte
 	busyOpens int
+	actionErr error
 }
 
 func (p *mobilePlatform) CallAppContext(context.Context, string, string, map[string]any) (json.RawMessage, error) {
@@ -48,6 +49,9 @@ func (p *mobilePlatform) CallAppResultContext(ctx context.Context, app, tool str
 	}
 	p.calls = append(p.calls, args)
 	p.tools = append(p.tools, tool)
+	if p.actionErr != nil && tool == "mobile_action" {
+		return p.actionErr
+	}
 	var result any
 	switch tool {
 	case "mobile_session":

@@ -156,6 +156,11 @@ func attachWorkflowConstraint(ctx *sdk.AppCtx, sess *session, act *backends.Acti
 	if sess.backend != "local" && sess.backend != "remote" && sess.backend != "browserbase" {
 		return fmt.Errorf("workflow constraint requires a backend with live commit enforcement")
 	}
+	// A confirm can commit what the guarded click cannot see, such as another
+	// schedule, so only its default dismissal is allowed here.
+	if act.Dialog == "accept" {
+		return fmt.Errorf("workflow constraint blocks accepting JavaScript dialogs; ask the operator to complete that step")
+	}
 	// Keyboard submit/activation must not bypass the guarded click path. Text
 	// and date entry remain available through set_text / set_temporal.
 	if act.Type == "key" {

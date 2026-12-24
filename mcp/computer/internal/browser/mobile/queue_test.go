@@ -115,7 +115,10 @@ func TestHeadOfLineRetriesBusyPhoneAndLeavesOnFailure(t *testing.T) {
 	q := &fakeQueue{}
 	opens := 0
 	cause := errors.New("no matching device; inspect mobile_devices for setup diagnostics")
-	c := queuedComputer(t, q, func(context.Context, string, map[string]any, any) error {
+	c := queuedComputer(t, q, func(_ context.Context, _ string, args map[string]any, _ any) error {
+		if args["action"] != "open" {
+			return cause
+		}
 		opens++
 		if opens < 3 {
 			return errors.New("device already has an exclusive session")
@@ -170,7 +173,7 @@ type lapsingQueue struct {
 func (q *lapsingQueue) Position(ctx context.Context, device, ticket string) (int, error) {
 	if !q.lapsed {
 		q.lapsed = true
-		return 0, errors.New("ticket lapsed")
+		return 0, ErrTicketLapsed
 	}
 	return q.fakeQueue.Position(ctx, device, ticket)
 }
@@ -210,10 +213,11 @@ func TestBrokenQueueFallsBackInsteadOfSpinning(t *testing.T) {
 	q := &brokenQueue{}
 	c, _ := New(api.SessionTarget{Kind: "mobile", DeviceID: "iphone"}, f.call)
 	c.SetQueue(q)
+	c.queuePoll = time.Millisecond
 	if err := c.OpenSession(api.OpenOptions{WaitSeconds: 5}); err != nil {
 		t.Fatal(err)
 	}
-	if len(q.joined) != 1+maxQueueRejoins {
-		t.Fatalf("joins=%d", len(q.joined))
+	if len(q.joined) != 1 || len(q.left) != 1 {
+		t.Fatalf("joined=%d left=%d", len(q.joined), len(q.left))
 	}
 }

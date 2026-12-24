@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"github.com/apteva/apps/mcp/computer/internal/browser/cdputil"
 	"strings"
+	"time"
 
 	computer "github.com/apteva/apps/mcp/computer/internal/browser/api"
+	"github.com/apteva/apps/mcp/computer/internal/browser/hittest"
 	"github.com/chromedp/cdproto/input"
 	cdpruntime "github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
@@ -78,6 +80,12 @@ type Target struct {
 	Effect               string                `json:"effect,omitempty"`
 	DestructiveEffect    string                `json:"destructive_effect,omitempty"`
 	OpaqueFrame          bool                  `json:"opaque_frame,omitempty"`
+	// Scrolled means the element had no reachable point where it was, so it was
+	// scrolled into view and must be measured again once layout settles.
+	Scrolled bool `json:"scrolled,omitempty"`
+	// Obstructed means input at every sampled point goes to another element.
+	Obstructed bool   `json:"obstructed,omitempty"`
+	CoveredBy  string `json:"covered_by,omitempty"`
 }
 
 // Click performs validation and mouse dispatch inside one chromedp action.
@@ -89,18 +97,33 @@ func Click(ctx context.Context, x, y, clickCount int, options Options) (Target, 
 	var target Target
 	attempted := false
 	err := cdputil.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-		result, exception, err := cdpruntime.Evaluate(inspectWorkflowScript(inspectScript(x, y, options.TargetID), options.WorkflowConstraints)).WithReturnByValue(true).Do(ctx)
-		if err != nil {
-			return fmt.Errorf("inspect click target: %w", err)
+		inspect := func(mayScroll bool) error {
+			target = Target{}
+			result, exception, err := cdpruntime.Evaluate(inspectWorkflowScript(inspectScript(x, y, options.TargetID, mayScroll), options.WorkflowConstraints)).WithReturnByValue(true).Do(ctx)
+			if err != nil {
+				return fmt.Errorf("inspect click target: %w", err)
+			}
+			if exception != nil {
+				return fmt.Errorf("inspect click target: %s", exception.Text)
+			}
+			if result == nil || len(result.Value) == 0 {
+				return errors.New("click target inspection returned no result")
+			}
+			if err := json.Unmarshal(result.Value, &target); err != nil {
+				return fmt.Errorf("decode click target: %w", err)
+			}
+			return nil
 		}
-		if exception != nil {
-			return fmt.Errorf("inspect click target: %s", exception.Text)
+		if err := inspect(true); err != nil {
+			return err
 		}
-		if result == nil || len(result.Value) == 0 {
-			return errors.New("click target inspection returned no result")
-		}
-		if err := json.Unmarshal(result.Value, &target); err != nil {
-			return fmt.Errorf("decode click target: %w", err)
+		if target.Scrolled {
+			if err := chromedp.Sleep(50 * time.Millisecond).Do(ctx); err != nil {
+				return err
+			}
+			if err := inspect(false); err != nil {
+				return err
+			}
 		}
 		if err := Validate(target, options); err != nil {
 			return err
@@ -124,6 +147,23 @@ func Click(ctx context.Context, x, y, clickCount int, options Options) (Target, 
 	return target, err
 }
 
+// FocusAfterClick focuses the clicked element when the click left focus on the
+// page body, which headless Chrome sometimes does for form fields. Focus the
+// page itself moved is left alone: taking it back would fire blur on, and so
+// close, a popup or search box the click just opened.
+func FocusAfterClick(ctx context.Context, target Target) string {
+	var tag string
+	_ = cdputil.Run(ctx, chromedp.Evaluate(fmt.Sprintf(`(function(){%s
+  var active=document.activeElement;
+  if(active&&active!==document.body&&active!==document.documentElement)return '';
+  var el=apHit(%d,%d);
+  if(!el||typeof el.focus!=='function')return '';
+  el.focus();
+  return el.ownerDocument.activeElement===el?el.tagName:'';
+})()`, hittest.Script, target.X, target.Y), &tag))
+	return strings.ToLower(tag)
+}
+
 func Validate(target Target, options Options) error {
 	actual := strings.TrimSpace(target.AccessibleName)
 	if actual == "" {
@@ -137,6 +177,12 @@ func Validate(target Target, options Options) error {
 	}
 	if target.Disabled {
 		return fmt.Errorf("click rejected: target %s is disabled", describe(target, actual))
+	}
+	if target.Obstructed {
+		if target.CoveredBy == "" {
+			return fmt.Errorf("click rejected: target %s has no visible point to click; no action was executed. Take a fresh screenshot", describe(target, actual))
+		}
+		return fmt.Errorf("click rejected: target %s is covered by %s; no action was executed. Close or move what covers it, then take a fresh screenshot", describe(target, actual), target.CoveredBy)
 	}
 	if err := validateWorkflow(target, options); err != nil {
 		return err
@@ -242,39 +288,19 @@ func describe(target Target, name string) string {
 	return fmt.Sprintf("<%s> without an accessible name", target.Tag)
 }
 
-func inspectScript(x, y int, targetID string) string {
+func inspectScript(x, y int, targetID string, mayScroll bool) string {
 	targetJSON, _ := json.Marshal(targetID)
 	return fmt.Sprintf(`(function(){
+%s
   var opaqueFrame=false;
-  function deepElementFromPoint(doc, px, py) {
-    var leaf;
-    try { leaf = doc.elementFromPoint(px, py); } catch (e) { return null; }
-    if (!leaf) return null;
-    for (var depth=0; depth<12; depth++) {
-      if (leaf.shadowRoot && leaf.shadowRoot.elementFromPoint) {
-        var shadowLeaf=leaf.shadowRoot.elementFromPoint(px, py);
-        if (shadowLeaf && shadowLeaf!==leaf) { leaf=shadowLeaf; continue; }
-      }
-      if ((leaf.tagName||'').toLowerCase()==='iframe') {
-        try {
-          var frameRect=leaf.getBoundingClientRect(),frameDoc=leaf.contentDocument;
-          if (frameDoc) {
-            var frameLeaf=deepElementFromPoint(frameDoc,px-frameRect.left,py-frameRect.top);
-            if (frameLeaf) return frameLeaf;
-          } else opaqueFrame=true;
-        } catch (e) { opaqueFrame=true; }
-      }
-      break;
-    }
-    return leaf;
-  }
   var requestedID=%s, saved=null;
   if(requestedID){
     var state=window.__aptevaComputerSOM;
     saved=state&&state.targets&&state.targets[requestedID];
-    if(!saved||!saved.element||!saved.element.isConnected)return {id:requestedID,tag:'unknown',stale:true,disabled:false,loading:false,target_loading:false,dangerous:false};
+    if(!saved||!saved.element||!saved.element.isConnected||!apFrameOffset(saved.element))return {id:requestedID,tag:'unknown',stale:true,disabled:false,loading:false,target_loading:false,dangerous:false};
   }
-  var leaf = saved?saved.element:deepElementFromPoint(document, %d, %d);
+  var leaf = saved?saved.element:apHit(%d, %d);
+  if (!saved && leaf && leaf.tagName==='IFRAME') { try { opaqueFrame=!leaf.contentDocument; } catch (e) { opaqueFrame=true; } }
   if (!leaf) return {tag:'unknown',disabled:false,loading:false,dangerous:false};
   var interactive = 'button,a[href],input,select,textarea,[role="button"],[role="link"],[role="menuitem"],[role="tab"],[role="checkbox"],[role="radio"],[role="switch"],[role="gridcell"],[onclick],[tabindex]:not([tabindex="-1"])';
   function interactiveAncestor(node) {
@@ -366,10 +392,46 @@ func inspectScript(x, y int, targetID string) string {
   else if(/^(pay|payout|purchase|buy|checkout|place order|withdraw)(\b|$)/.test(semantic))effect='financial_action';
   else if(/^(grant access|revoke access|change permissions|make admin|remove admin)(\b|$)/.test(semantic))effect='permission_change';
   else if(/^(deactivate account|close account|transfer account)(\b|$)/.test(semantic))effect='account_change';
-  var busy=targetLoading(el),rect=el.getBoundingClientRect(),dx=rect.left+rect.width/2,dy=rect.top+rect.height/2;
-  try{var view=el.ownerDocument&&el.ownerDocument.defaultView;while(view&&view!==window){var frame=view.frameElement,frameRect=frame.getBoundingClientRect();dx+=frameRect.left;dy+=frameRect.top;view=frame.ownerDocument&&frame.ownerDocument.defaultView;}}catch(e){if(saved){dx=saved.x;dy=saved.y;}}
-  dx=Math.round(dx);dy=Math.round(dy);
+  var busy=targetLoading(el),dx=%d,dy=%d,obstructed=false,coveredBy='';
+  // Label input goes to a point where the element itself is on top. A tall
+  // element can have its centre outside the viewport, and an overlay opened
+  // since the screenshot would otherwise receive the click.
+  function reachablePoint(node){
+    var o=apFrameOffset(node),blocker=null,ancestor=null;
+    function sample(r){
+      var left=Math.max(o.left,o.x+r.left),top=Math.max(o.top,o.y+r.top),right=Math.min(o.right,o.x+r.right),bottom=Math.min(o.bottom,o.y+r.bottom);
+      if(right-left<1||bottom-top<1)return null;
+      var steps=[0.5,0.25,0.75,0.05,0.95];
+      for(var i=0;i<steps.length;i++)for(var j=0;j<steps.length;j++){
+        var px=Math.min(Math.round(left+(right-left)*steps[j]),Math.ceil(right)-1),py=Math.min(Math.round(top+(bottom-top)*steps[i]),Math.ceil(bottom)-1),hit=apHit(px,py);
+        if(apReaches(node,hit,false))return {x:px,y:py};
+        if(!hit)continue;
+        if(apReaches(node,hit,true)){if(!ancestor)ancestor={x:px,y:py};}
+        else if(!blocker)blocker=hit;
+      }
+      return null;
+    }
+    // An inline link that wraps has a box covering text that is not the link.
+    var lines=node.getClientRects(),found=null;
+    for(var i=0;i<lines.length&&i<4&&!found;i++)found=sample(lines[i]);
+    found=found||sample(node.getBoundingClientRect());
+    // Landing on an ancestor is accepted only when nothing else is on top.
+    return found||(!blocker&&ancestor)||{blocker:blocker};
+  }
+  if(saved){
+    var point=reachablePoint(el);
+    if(point.x===undefined&&%t&&el.scrollIntoView){
+      try{el.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'});return {id:requestedID,tag:'unknown',scrolled:true};}catch(e){}
+    }
+    if(point.x===undefined){
+      obstructed=true;
+      if(point.blocker){
+        var b=interactiveAncestor(point.blocker),label=clean(name(b)).slice(0,80);
+        coveredBy='<'+(b.tagName||'').toLowerCase()+(b.id?'#'+b.id:'')+(b.getAttribute('role')?' role='+b.getAttribute('role'):'')+'>'+(label?' "'+label+'"':'');
+      }
+    }else{dx=point.x;dy=point.y;}
+  }
   var semanticEffect=effect;if(!semanticEffect){if(el.isContentEditable||((el.getAttribute&&el.getAttribute('role'))==='textbox'))semanticEffect='edit_draft';else if((el.getAttribute&&((el.getAttribute('aria-haspopup'))||(el.getAttribute('aria-controls'))))||/^(free access|paid access|more options|action menu)\b/.test(semantic))semanticEffect='open_configuration';else semanticEffect='navigation_only';}
-  return {id:requestedID||'',x:dx,y:dy,tag:(el.tagName||'unknown').toLowerCase(),role:(el.getAttribute&&el.getAttribute('role'))||'',text:text.slice(0,120),accessible_name:accessible,disabled:disabled,loading:busy,target_loading:busy,container_loading:containerLoading(el),page_loading_indicators:pageLoadingCount(),dangerous:effect!=='',effect:semanticEffect,destructive_effect:effect,opaque_frame:opaqueFrame};
-})()`, string(targetJSON), x, y)
+  return {id:requestedID||'',x:dx,y:dy,tag:(el.tagName||'unknown').toLowerCase(),role:(el.getAttribute&&el.getAttribute('role'))||'',text:text.slice(0,120),accessible_name:accessible,disabled:disabled,loading:busy,target_loading:busy,container_loading:containerLoading(el),page_loading_indicators:pageLoadingCount(),obstructed:obstructed,covered_by:coveredBy,dangerous:effect!=='',effect:semanticEffect,destructive_effect:effect,opaque_frame:opaqueFrame};
+})()`, hittest.Script, string(targetJSON), x, y, x, y, mayScroll)
 }

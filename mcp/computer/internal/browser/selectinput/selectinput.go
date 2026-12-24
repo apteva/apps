@@ -279,10 +279,11 @@ func Select(ctx context.Context, target Target, req Request) (Result, error) {
     return added.length===1?added[0]:null;
   }
   function selectedLike(el) {
-    var aria = lower(el.getAttribute('aria-selected') || el.getAttribute('aria-checked'));
-    if (aria === 'true') return true;
-    var cls = lower(el.className || '');
-    return /\b(selected|checked|active)\b/.test(cls);
+    var states = [el.getAttribute('aria-selected'), el.getAttribute('aria-checked')].filter(function(v) { return v !== null && v !== ''; });
+    // Declared state wins over styling. "active" is the highlighted option
+    // under the pointer or keyboard cursor, not the chosen one.
+    if (states.length) return states.some(function(v) { return lower(v) === 'true'; });
+    return /\b(selected|checked)\b/.test(lower(el.getAttribute('class')));
   }
   async function waitForOptions() {
     var start = Date.now();

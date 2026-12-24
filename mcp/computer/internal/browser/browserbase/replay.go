@@ -1,6 +1,7 @@
 package browserbase
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -21,12 +22,14 @@ import (
 type ReplayResolver struct {
 	apiKey string
 	http   *http.Client
+	stream *http.Client
 }
 
 func NewReplayResolver(apiKey string) *ReplayResolver {
 	return &ReplayResolver{
 		apiKey: apiKey,
 		http:   providerhttp.New(30 * time.Second),
+		stream: providerhttp.NewStreaming(),
 	}
 }
 
@@ -129,50 +132,73 @@ func (r *ReplayResolver) SignResource(providerSessionID, resourceURL string) (st
 }
 
 func (r *ReplayResolver) Resource(ctx context.Context, providerSessionID, token string) ([]byte, string, error) {
+	resource, err := r.openResource(ctx, r.http, providerSessionID, token)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resource.Close()
+	body, err := io.ReadAll(resource)
+	if err != nil {
+		return nil, "", err
+	}
+	return body, resource.ContentType, nil
+}
+
+// OpenResource implements replay.ResourceStreamer.
+func (r *ReplayResolver) OpenResource(ctx context.Context, providerSessionID, token string) (*replay.Resource, error) {
+	return r.openResource(ctx, r.stream, providerSessionID, token)
+}
+
+func (r *ReplayResolver) openResource(ctx context.Context, client *http.Client, providerSessionID, token string) (*replay.Resource, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
-		return nil, "", errors.New("browserbase recording resource: invalid token")
+		return nil, errors.New("browserbase recording resource: invalid token")
 	}
 	rawURL, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return nil, "", errors.New("browserbase recording resource: invalid token")
+		return nil, errors.New("browserbase recording resource: invalid token")
 	}
 	resourceURL := string(rawURL)
 	want, err := r.SignResource(providerSessionID, resourceURL)
 	if err != nil || !hmac.Equal([]byte(want), []byte(token)) {
-		return nil, "", errors.New("browserbase recording resource: invalid token")
+		return nil, errors.New("browserbase recording resource: invalid token")
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, resourceURL, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if sameOrigin(resourceURL, apiBase) {
 		req.Header.Set("X-BB-API-Key", r.apiKey)
 	}
-	resp, err := r.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, "", replay.ErrNotFound
+		// Media URLs are signed; their query must not reach the caller.
+		return nil, providerhttp.Redact(err, r.apiKey)
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return nil, "", &replay.HTTPError{Provider: "browserbase", Op: "recording resource", Status: resp.StatusCode}
-	}
-	body, err := providerhttp.ReadAll(resp.Body, 64<<20)
-	if err != nil {
-		return nil, "", err
-	}
-	contentType := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
-	if isHLS(contentType, body) {
-		body = normalizePlaylistURLs(body, resp.Request.URL.String())
-		if contentType == "" {
-			contentType = "application/vnd.apple.mpegurl"
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, replay.ErrNotFound
 		}
+		return nil, &replay.HTTPError{Provider: "browserbase", Op: "recording resource", Status: resp.StatusCode}
 	}
-	return body, contentType, nil
+	resource, err := replay.NewResource(resp, 64<<20)
+	if err != nil || !resource.Playlist {
+		return resource, err
+	}
+	provider := resource.Closer
+	defer provider.Close()
+	body, err := io.ReadAll(resource)
+	if err != nil {
+		return nil, err
+	}
+	if resource.ContentType == "" {
+		resource.ContentType = "application/vnd.apple.mpegurl"
+	}
+	resource.Reader = bytes.NewReader(normalizePlaylistURLs(body, resource.URL))
+	resource.Closer = io.NopCloser(nil)
+	return resource, nil
 }
 
 func validateResourceURL(raw string) error {
@@ -247,3 +273,4 @@ func isHLS(contentType string, body []byte) bool {
 
 var _ replay.Resolver = (*ReplayResolver)(nil)
 var _ replay.ResourceResolver = (*ReplayResolver)(nil)
+var _ replay.ResourceStreamer = (*ReplayResolver)(nil)
