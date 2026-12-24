@@ -95,11 +95,13 @@ func (a *App) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		active, err := listProjectActiveCommands(globalCtx.AppDB(), actor.ProjectID)
+		if err != nil {
+			writeHTTPError(w, err)
+			return
+		}
 		for _, workspace := range rows {
-			active, _ := listActiveCommands(globalCtx.AppDB(), workspace.ID)
-			if len(active) > 0 {
-				workspace.CurrentCommand = active[0]
-			}
+			workspace.CurrentCommand = active[workspace.ID]
 			workspace.Preview = previews[workspace.ID]
 			if buckets != nil {
 				workspace.ActivityBuckets = buckets[workspace.ID]
@@ -268,7 +270,9 @@ func (a *App) handleWorkspaceCommands(w http.ResponseWriter, r *http.Request, ac
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"command": command})
 	case r.Method == http.MethodGet && action == "logs":
-		_, _ = a.refreshCommand(globalCtx, command)
+		if refreshed, err := a.refreshCommand(globalCtx, command); err == nil {
+			command = refreshed
+		}
 		result, err := a.commandLogs(globalCtx, command, queryInt(r, "tail", 500))
 		if err != nil {
 			writeHTTPError(w, err)
@@ -295,10 +299,13 @@ func writeWorkspaceResult(w http.ResponseWriter, workspace *Workspace, err error
 	writeJSON(w, http.StatusOK, map[string]any{"workspace": workspace})
 }
 
-func decodeBody(r *http.Request, out any) error {
+func decodeBody(r *http.Request, out *map[string]any) error {
 	decoder := json.NewDecoder(io.LimitReader(r.Body, 2<<20))
 	if err := decoder.Decode(out); err != nil {
 		return errors.New("invalid JSON: " + err.Error())
+	}
+	if *out == nil { // the body was the JSON value null
+		*out = map[string]any{}
 	}
 	return nil
 }

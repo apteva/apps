@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 const workspaceColumns = `id, project_id, name, purpose, profile, image, workload_id,
@@ -13,7 +14,7 @@ const workspaceColumns = `id, project_id, name, purpose, profile, image, workloa
 	network_policy, cpu, memory_mb, consumer_app, consumer_install_id,
 	owner_agent_id, owner_thread_id, owner_label, resource_kind, resource_id,
 	repo_label, branch_label, origin_label, origin_href, dirty_state, unpushed_state,
-	source_digest, source_manifest_json, source_synced_at, last_error, created_at,
+	source_digest, source_path_count, source_synced_at, last_error, created_at,
 	updated_at, last_activity_at, expires_at, delete_at, destroyed_at,
 	kind, network_mode, cache_volume_id, cache_key, results_exported_at, instance_id, driver, sandbox`
 
@@ -24,17 +25,17 @@ func insertWorkspace(db *sql.DB, w *Workspace, idempotencyKey string) error {
 		network_policy, cpu, memory_mb, consumer_app, consumer_install_id,
 		owner_agent_id, owner_thread_id, owner_label, resource_kind, resource_id,
 		repo_label, branch_label, origin_label, origin_href, dirty_state, unpushed_state,
-		source_digest, source_manifest_json, source_synced_at,
+		source_digest, source_manifest_json, source_path_count, source_synced_at,
 		last_error, idempotency_key, created_at, updated_at, last_activity_at,
 		expires_at, delete_at, destroyed_at,
 		kind, network_mode, cache_volume_id, cache_key, results_exported_at, instance_id, driver, sandbox
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		w.ID, w.ProjectID, w.Name, w.Purpose, w.Profile, w.Image, w.WorkloadID,
 		w.LifecycleStatus, w.ActivityStatus, w.RuntimeStatus, w.HealthStatus, w.HostLabel,
 		w.NetworkPolicy, w.CPU, w.MemoryMB, w.ConsumerApp, w.ConsumerInstallID,
 		w.OwnerAgentID, w.OwnerThreadID, w.OwnerLabel, w.ResourceKind, w.ResourceID,
 		w.RepoLabel, w.BranchLabel, w.OriginLabel, w.OriginHref, w.DirtyState, w.UnpushedState,
-		w.SourceDigest, mustJSON(w.SourceManifest), w.SourceSyncedAt,
+		w.SourceDigest, mustJSON(w.SourceManifest), len(w.SourceManifest), w.SourceSyncedAt,
 		w.LastError, idempotencyKey, w.CreatedAt, w.UpdatedAt, w.LastActivityAt,
 		w.ExpiresAt, w.DeleteAt, w.DestroyedAt,
 		firstNonEmpty(w.Kind, kindDev), w.NetworkMode, w.CacheVolumeID, w.CacheKey, w.ResultsExportedAt, w.InstanceID, firstNonEmpty(w.Driver, driverContainers), w.Sandbox)
@@ -43,21 +44,19 @@ func insertWorkspace(db *sql.DB, w *Workspace, idempotencyKey string) error {
 
 func scanWorkspace(scanner interface{ Scan(...any) error }) (*Workspace, error) {
 	var w Workspace
-	var sourceManifest string
 	err := scanner.Scan(
 		&w.ID, &w.ProjectID, &w.Name, &w.Purpose, &w.Profile, &w.Image, &w.WorkloadID,
 		&w.LifecycleStatus, &w.ActivityStatus, &w.RuntimeStatus, &w.HealthStatus, &w.HostLabel,
 		&w.NetworkPolicy, &w.CPU, &w.MemoryMB, &w.ConsumerApp, &w.ConsumerInstallID,
 		&w.OwnerAgentID, &w.OwnerThreadID, &w.OwnerLabel, &w.ResourceKind, &w.ResourceID,
 		&w.RepoLabel, &w.BranchLabel, &w.OriginLabel, &w.OriginHref, &w.DirtyState, &w.UnpushedState,
-		&w.SourceDigest, &sourceManifest, &w.SourceSyncedAt,
+		&w.SourceDigest, &w.SourcePathCount, &w.SourceSyncedAt,
 		&w.LastError, &w.CreatedAt, &w.UpdatedAt, &w.LastActivityAt, &w.ExpiresAt, &w.DeleteAt, &w.DestroyedAt,
 		&w.Kind, &w.NetworkMode, &w.CacheVolumeID, &w.CacheKey, &w.ResultsExportedAt, &w.InstanceID, &w.Driver, &w.Sandbox,
 	)
 	if err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(sourceManifest), &w.SourceManifest)
 	w.deriveStatus()
 	return &w, nil
 }
@@ -68,6 +67,20 @@ func getWorkspace(db *sql.DB, projectID, id string) (*Workspace, error) {
 		return nil, nil
 	}
 	return w, err
+}
+
+// getSourceManifest loads the managed source paths of one workspace. They can
+// number 20,000, so rows and responses carry only their count.
+func getSourceManifest(db *sql.DB, id string) ([]string, error) {
+	var raw string
+	if err := db.QueryRow(`SELECT source_manifest_json FROM workspaces WHERE id=?`, id).Scan(&raw); err != nil {
+		return nil, err
+	}
+	var paths []string
+	if err := json.Unmarshal([]byte(raw), &paths); err != nil {
+		return nil, fmt.Errorf("read source paths: %w", err)
+	}
+	return paths, nil
 }
 
 func getWorkspaceByIdempotency(db *sql.DB, projectID, key string) (*Workspace, error) {
@@ -92,6 +105,8 @@ type workspaceFilter struct {
 	Host             string
 	OwnerAgentID     int64
 	OwnerThreadID    string
+	// Actor limits the rows to those canAccess allows, before Limit applies.
+	Actor *Actor
 }
 
 func listWorkspacesFiltered(db *sql.DB, projectID string, f workspaceFilter) ([]*Workspace, error) {
@@ -137,6 +152,11 @@ func listWorkspacesFiltered(db *sql.DB, projectID string, f workspaceFilter) ([]
 		query += ` AND owner_thread_id=?`
 		args = append(args, f.OwnerThreadID)
 	}
+	if f.Actor != nil {
+		clause, clauseArgs := accessClause(*f.Actor)
+		query += ` AND ` + clause
+		args = append(args, clauseArgs...)
+	}
 	query += ` ORDER BY updated_at DESC LIMIT ?`
 	args = append(args, limit)
 	rows, err := db.Query(query, args...)
@@ -155,10 +175,24 @@ func listWorkspacesFiltered(db *sql.DB, projectID string, f workspaceFilter) ([]
 	return out, rows.Err()
 }
 
+// accessClause is canAccess as SQL, for lists with a limit.
+func accessClause(actor Actor) (string, []any) {
+	switch {
+	case actor.Kind == "user" || actor.Kind == "system":
+		return `1=1`, nil
+	case actor.InstallID > 0:
+		return `consumer_install_id=?`, []any{actor.InstallID}
+	case actor.AgentID > 0:
+		return `kind!='test' AND (owner_agent_id=0 OR (owner_agent_id=? AND (owner_thread_id='' OR owner_thread_id=?)))`,
+			[]any{actor.AgentID, actor.ThreadID}
+	}
+	return `1=0`, nil
+}
+
 func listReconcileWorkspaces(db *sql.DB) ([]*Workspace, error) {
 	rows, err := db.Query(`SELECT ` + workspaceColumns + ` FROM workspaces
-		WHERE lifecycle_status IN ('provisioning','running','suspended','failed','expired')
-		ORDER BY updated_at LIMIT 250`)
+		WHERE lifecycle_status IN ('provisioning','running','suspended','failed','expired','destroying')
+		ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -175,12 +209,23 @@ func listReconcileWorkspaces(db *sql.DB) ([]*Workspace, error) {
 }
 
 func updateWorkspace(db *sql.DB, id string, fields map[string]any) error {
+	_, err := updateWorkspaceIf(db, id, fields, "")
+	return err
+}
+
+// notGone is the condition for lifecycle writes: a destroy that started or
+// finished in the meantime is never undone by a slower operation.
+const notGone = `lifecycle_status NOT IN ('destroying','destroyed')`
+
+// updateWorkspaceIf updates the row only while cond holds, in one statement,
+// and reports whether it did.
+func updateWorkspaceIf(db *sql.DB, id string, fields map[string]any, cond string, condArgs ...any) (bool, error) {
 	allowed := []string{
 		"name", "purpose", "workload_id", "lifecycle_status", "activity_status",
 		"runtime_status", "health_status", "repo_label", "branch_label", "origin_label",
 		"origin_href", "dirty_state", "unpushed_state", "last_error", "updated_at",
 		"last_activity_at", "expires_at", "delete_at", "destroyed_at", "source_digest",
-		"source_manifest_json", "source_synced_at", "network_mode", "results_exported_at", "instance_id", "host_label", "sandbox",
+		"source_manifest_json", "source_path_count", "source_synced_at", "network_mode", "results_exported_at", "instance_id", "host_label", "sandbox",
 	}
 	sets := make([]string, 0, len(fields))
 	args := make([]any, 0, len(fields)+1)
@@ -191,11 +236,24 @@ func updateWorkspace(db *sql.DB, id string, fields map[string]any) error {
 		}
 	}
 	if len(sets) == 0 {
-		return nil
+		return false, nil
 	}
 	args = append(args, id)
-	_, err := db.Exec(`UPDATE workspaces SET `+strings.Join(sets, ", ")+` WHERE id=?`, args...)
-	return err
+	query := `UPDATE workspaces SET ` + strings.Join(sets, ", ") + ` WHERE id=?`
+	if cond != "" {
+		query += ` AND ` + cond
+		args = append(args, condArgs...)
+	}
+	return execChanged(db, query, args...)
+}
+
+func execChanged(db *sql.DB, query string, args ...any) (bool, error) {
+	result, err := db.Exec(query, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
 }
 
 func mustJSON(value any) string {
@@ -262,14 +320,6 @@ func getCommandByIdempotency(db *sql.DB, projectID, key string) (*Command, error
 	return c, err
 }
 
-func getCommandByExecution(db *sql.DB, executionID string) (*Command, error) {
-	c, err := scanCommand(db.QueryRow(`SELECT `+commandColumns+` FROM workspace_commands WHERE execution_id=?`, executionID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	return c, err
-}
-
 func listCommands(db *sql.DB, projectID, workspaceID string, limit int) ([]*Command, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
@@ -309,7 +359,50 @@ func listActiveCommands(db *sql.DB, workspaceID string) ([]*Command, error) {
 	return out, rows.Err()
 }
 
-func updateCommand(db *sql.DB, id string, fields map[string]any) error {
+// listProjectActiveCommands returns each workspace's oldest active command, so
+// a list needs one query instead of one per workspace.
+func listProjectActiveCommands(db *sql.DB, projectID string) (map[string]*Command, error) {
+	rows, err := db.Query(`SELECT `+commandColumns+` FROM workspace_commands
+		WHERE status IN ('queued','running','cancelling') AND project_id=? ORDER BY created_at`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]*Command{}
+	for rows.Next() {
+		c, err := scanCommand(rows)
+		if err != nil {
+			return nil, err
+		}
+		if out[c.WorkspaceID] == nil {
+			out[c.WorkspaceID] = c
+		}
+	}
+	return out, rows.Err()
+}
+
+// workspacesInUse names the workspaces with an active command or preview.
+func workspacesInUse(db *sql.DB) (map[string]bool, error) {
+	rows, err := db.Query(`SELECT workspace_id FROM workspace_commands WHERE status IN ('queued','running','cancelling')
+		UNION SELECT workspace_id FROM workspace_previews WHERE status IN ('starting','live')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}
+
+// updateCommand changes a command that has not finished and reports whether it
+// did. A finished command never changes, so exactly one caller sees it finish.
+func updateCommand(db *sql.DB, id string, fields map[string]any) (bool, error) {
 	allowed := []string{
 		"execution_id", "status", "exit_code", "error_code", "error", "output_bytes",
 		"output_truncated", "started_at", "finished_at", "updated_at",
@@ -323,11 +416,11 @@ func updateCommand(db *sql.DB, id string, fields map[string]any) error {
 		}
 	}
 	if len(sets) == 0 {
-		return nil
+		return false, nil
 	}
 	args = append(args, id)
-	_, err := db.Exec(`UPDATE workspace_commands SET `+strings.Join(sets, ", ")+` WHERE id=?`, args...)
-	return err
+	return execChanged(db, `UPDATE workspace_commands SET `+strings.Join(sets, ", ")+`
+		WHERE id=? AND status NOT IN ('succeeded','failed','cancelled','timed_out')`, args...)
 }
 
 func recordActivity(db *sql.DB, workspaceID, projectID, eventType string, actor Actor, summary string, data any) error {
@@ -420,4 +513,16 @@ func boolInt(value bool) int {
 		return 1
 	}
 	return 0
+}
+
+// pruneHistory removes the commands, activity and preview rows of workspaces
+// destroyed before the cut-off. The workspace rows stay.
+func pruneHistory(db *sql.DB, before time.Time) error {
+	for _, table := range []string{"workspace_commands", "workspace_activity", "workspace_previews"} {
+		if _, err := db.Exec(`DELETE FROM `+table+` WHERE workspace_id IN (
+			SELECT id FROM workspaces WHERE lifecycle_status='destroyed' AND destroyed_at!='' AND destroyed_at<?)`, before.UTC().Format(time.RFC3339)); err != nil {
+			return fmt.Errorf("prune %s: %w", table, err)
+		}
+	}
+	return nil
 }

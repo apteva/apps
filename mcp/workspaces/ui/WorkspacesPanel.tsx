@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 interface NativePanelProps {
   projectId: string;
@@ -130,6 +130,33 @@ async function request<T>(projectId: string, installId: number, path: string, in
   return (await response.json()) as T;
 }
 
+const isActive = (status: string) => ["queued", "running", "cancelling"].includes(status);
+
+// Runs task now and then every interval, one at a time, and only while the
+// page is visible (again at once when it becomes visible).
+function usePolling(task: () => Promise<void>, interval: number, enabled = true) {
+  useEffect(() => {
+    if (!enabled) return;
+    let running = false;
+    const tick = async () => {
+      if (running || document.visibilityState !== "visible") return;
+      running = true;
+      try {
+        await task();
+      } finally {
+        running = false;
+      }
+    };
+    void tick();
+    const timer = window.setInterval(tick, interval);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [task, interval, enabled]);
+}
+
 function relativeTime(value: string): string {
   const time = new Date(value).getTime();
   if (!Number.isFinite(time)) return "—";
@@ -218,7 +245,14 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
   const [showDestroy, setShowDestroy] = useState(false);
   const [logs, setLogs] = useState<{ command: Command; body: string } | null>(null);
   const [busy, setBusy] = useState("");
+  // What the last action reported stays until the next action or a dismissal;
+  // loadError follows the background refreshes and clears by itself.
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  // Which workspace is open now, for answers that arrive after a switch.
+  const openId = useRef(selectedId);
+  openId.current = selectedId;
+  const detailRequest = useRef(0);
   const [commandText, setCommandText] = useState("");
   const [create, setCreate] = useState({ name: "", purpose: "", profile: "go", image: "", ttl_minutes: 120, driver: "containers" });
 
@@ -227,25 +261,36 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
       const response = await request<{ workspaces: Workspace[]; summary: Record<string, number> }>(projectId, installId, "/workspaces");
       setWorkspaces(response.workspaces || []);
       setSummary(response.summary || {});
-      setError("");
+      setLoadError("");
     } catch (reason) {
-      setError((reason as Error).message);
+      setLoadError((reason as Error).message);
     }
   }, [projectId, installId]);
 
-  const loadDetail = useCallback(async (id: string, quiet = false) => {
+  const loadDetail = useCallback(async (id: string) => {
     if (!id) return;
+    const ticket = ++detailRequest.current;
+    const current = () => openId.current === id && detailRequest.current === ticket;
     try {
       const response = await request<Detail>(projectId, installId, `/workspaces/${encodeURIComponent(id)}`);
+      if (!current()) return;
       setDetail(response);
-      if (!quiet) setError("");
+      setLoadError("");
     } catch (reason) {
-      if (!quiet) setError((reason as Error).message);
+      if (current()) setLoadError((reason as Error).message);
     }
   }, [projectId, installId]);
 
+  const openWorkspace = (id: string) => {
+    openId.current = id;
+    setSelectedId(id);
+    setDetail(null);
+    setLogs(null);
+    setError("");
+    setLoadError("");
+  };
+
   useEffect(() => {
-    loadList();
     request<{ profiles: Profile[]; default: string; drivers?: Driver[]; default_driver?: string }>(projectId, installId, "/profiles")
       .then((response) => {
         setProfiles(response.profiles || []);
@@ -257,20 +302,14 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
         setCreate((current) => ({ ...current, profile: response.default || "go", driver }));
       })
       .catch(() => undefined);
-    const timer = window.setInterval(loadList, 5000);
-    return () => window.clearInterval(timer);
-  }, [loadList]);
+  }, [projectId, installId]);
 
-  useEffect(() => {
-    if (!selectedId) return;
-    loadDetail(selectedId);
-    const timer = window.setInterval(() => loadDetail(selectedId, true), 2500);
-    return () => window.clearInterval(timer);
-  }, [selectedId, loadDetail]);
+  usePolling(loadList, 5000, !selectedId);
+  usePolling(useCallback(() => loadDetail(selectedId), [loadDetail, selectedId]), 2500, !!selectedId);
 
-  const selected = detail?.workspace;
+  const selected = detail && detail.workspace.id === selectedId ? detail.workspace : undefined;
   const activeCommand = useMemo(
-    () => detail?.commands?.find((command) => ["queued", "running", "cancelling"].includes(command.status)),
+    () => detail?.commands?.find((command) => isActive(command.status)),
     [detail],
   );
 
@@ -282,7 +321,7 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
       setShowCreate(false);
       setCreate({ name: "", purpose: "", profile: defaultProfile, image: "", ttl_minutes: 120, driver: defaultDriver });
       await loadList();
-      setSelectedId(response.workspace.id);
+      openWorkspace(response.workspace.id);
       setTab("overview");
     } catch (reason) {
       setError((reason as Error).message);
@@ -326,8 +365,7 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
     try {
       await request(projectId, installId, `/workspaces/${encodeURIComponent(selected.id)}?confirm=1`, { method: "DELETE" });
       setShowDestroy(false);
-      setSelectedId("");
-      setDetail(null);
+      openWorkspace("");
       await loadList();
     } catch (reason) {
       setError((reason as Error).message);
@@ -368,18 +406,47 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
     }
   };
 
+  const fetchLogs = useCallback(async (workspaceId: string, command: Command) => {
+    const response = await request<{ logs: string }>(projectId, installId, `/workspaces/${encodeURIComponent(workspaceId)}/commands/${encodeURIComponent(command.id)}/logs?tail=1000`);
+    return response.logs || "";
+  }, [projectId, installId]);
+
   const openLogs = async (command: Command) => {
     if (!selected) return;
+    const id = selected.id;
     setBusy(`logs:${command.id}`);
+    setError("");
     try {
-      const response = await request<{ logs: string }>(projectId, installId, `/workspaces/${encodeURIComponent(selected.id)}/commands/${encodeURIComponent(command.id)}/logs?tail=1000`);
-      setLogs({ command, body: response.logs || "" });
+      const body = await fetchLogs(id, command);
+      if (openId.current === id) setLogs({ command, body });
     } catch (reason) {
       setError((reason as Error).message);
     } finally {
       setBusy("");
     }
   };
+
+  // Open logs follow the command: every 2 s while it runs, and once more when
+  // it has finished.
+  const logCommand = logs ? detail?.commands?.find((item) => item.id === logs.command.id) || logs.command : undefined;
+  const followed = useRef<Command | undefined>(undefined);
+  followed.current = logCommand;
+  usePolling(useCallback(async () => {
+    const command = followed.current;
+    if (!command || !selectedId) return;
+    const body = await fetchLogs(selectedId, command).catch(() => null);
+    if (body !== null) setLogs((current) => (current?.command.id === command.id ? { ...current, body } : current));
+  }, [fetchLogs, selectedId, logCommand?.id, logCommand?.status]), isActive(logCommand?.status || "") ? 2000 : 3600000, !!logCommand);
+
+  // Stopped and expired containers hold no CPU or memory.
+  const limited = workspaces.filter((workspace) => limitsEnforced(workspace) && workspace.lifecycle_status === "running");
+
+  const errors = (
+    <>
+      {error && <div className="ws-error" role="alert">{error}<button className="ws-error-close" aria-label="Dismiss" onClick={() => setError("")}>×</button></div>}
+      {loadError && loadError !== error && <div className="ws-error" role="status">{loadError}</div>}
+    </>
+  );
 
   return (
     <div className="ws-root">
@@ -393,13 +460,13 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
             </div>
             <button className="ws-primary" onClick={() => setShowCreate(true)}>+ New workspace</button>
           </header>
-          {error && <div className="ws-error">{error}</div>}
+          {errors}
           <section className="ws-summary">
             <Summary label="Running" value={summary.running || 0} tone="green" />
             <Summary label="Busy" value={summary.busy || 0} tone="blue" />
             <Summary label="Suspended" value={summary.suspended || 0} tone="amber" />
             <Summary label="Failed" value={summary.failed || 0} tone="red" />
-            <div className="ws-summary-resource"><span>Docker limits</span><b>{workspaces.filter(limitsEnforced).reduce((sum, workspace) => sum + (workspace.cpu || 0), 0)} CPU · {Math.round(workspaces.filter(limitsEnforced).reduce((sum, workspace) => sum + (workspace.memory_mb || 0), 0) / 1024)} GB</b></div>
+            <div className="ws-summary-resource"><span>Docker limits in use</span><b>{limited.reduce((sum, workspace) => sum + (workspace.cpu || 0), 0)} CPU · {Math.round(limited.reduce((sum, workspace) => sum + (workspace.memory_mb || 0), 0) / 1024)} GB</b></div>
           </section>
           <main className="ws-list-shell">
             <div className="ws-table ws-table-head">
@@ -408,7 +475,7 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
             {workspaces.length === 0 ? (
               <div className="ws-empty"><b>No workspaces are running</b><span>Create an approved local Docker workspace for an agent or operator.</span></div>
             ) : workspaces.map((workspace) => (
-              <button className="ws-table ws-table-row" key={workspace.id} onClick={() => setSelectedId(workspace.id)}>
+              <button className="ws-table ws-table-row" key={workspace.id} onClick={() => openWorkspace(workspace.id)}>
                 <span className="ws-name"><b>{workspace.name}</b><small>{workspace.repo_label || workspace.purpose || workspace.id}</small></span>
                 <span>{workspace.consumer_app}</span>
                 <span>{workspace.owner_label || "Unassigned"}</span>
@@ -420,11 +487,15 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
           </main>
         </>
       ) : !selected ? (
-        <div className="ws-loading">Loading workspace…</div>
+        <>
+          <header className="ws-header ws-detail-header"><button className="ws-back" onClick={() => openWorkspace("")}>← Workspaces</button></header>
+          {errors}
+          {!loadError && <div className="ws-loading">Loading workspace…</div>}
+        </>
       ) : (
         <>
           <header className="ws-header ws-detail-header">
-            <button className="ws-back" onClick={() => { setSelectedId(""); setDetail(null); }}>← Workspaces</button>
+            <button className="ws-back" onClick={() => openWorkspace("")}>← Workspaces</button>
             <div className="ws-detail-title"><h1>{selected.name}</h1><Status value={selected.status} /></div>
             <div className="ws-header-actions">
               {selected.origin_href && <a className="ws-button" href={selected.origin_href}>{selected.origin_label ? `Open in ${selected.origin_label}` : "Open originating app"}</a>}
@@ -437,7 +508,7 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
               <button className="ws-danger-outline" disabled={!!busy} onClick={() => setShowDestroy(true)}>Destroy</button>
             </div>
           </header>
-          {error && <div className="ws-error">{error}</div>}
+          {errors}
           <nav className="ws-tabs">
             {(["overview", "commands", "runtime", "activity"] as Tab[]).map((value) => (
               <button key={value} data-active={tab === value} onClick={() => setTab(value)}>{value}</button>
@@ -447,7 +518,7 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
             {tab === "overview" && <Overview workspace={selected} runtime={detail?.runtime} runtimeError={detail?.runtime_error} preview={detail?.preview} />}
             {tab === "commands" && (
               <section className="ws-card ws-command-card">
-                <div className="ws-card-head"><div><h2>Terminal</h2><p>Commands share one persistent PTY shell. The current directory, exported variables, installed tools, files, and services carry into later commands.</p></div></div>
+                <div className="ws-card-head"><div><h2>Terminal</h2><p>{selected.capabilities?.sessions === false ? "Each command starts in a new shell in /workspace. Files, installed tools and background processes carry into later commands." : "Commands share one persistent PTY shell. The current directory, exported variables, installed tools, files, and services carry into later commands."}</p></div></div>
                 <div className="ws-command-compose">
                   <span className="ws-prompt">$</span>
                   <input value={commandText} onChange={(event) => setCommandText(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") startCommand(); }} placeholder="go test ./..." disabled={selected.lifecycle_status !== "running" || !!activeCommand} />
@@ -459,7 +530,7 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
                     <div className="ws-command-row" key={command.id}>
                       <button className={`ws-command-mark status-${command.status}`} onClick={() => openLogs(command)}>{commandMark(command.status)}</button>
                       <button className="ws-command-main" onClick={() => openLogs(command)}><code>{command.display_command}</code><small>{command.actor_label || "Unknown actor"} · {duration(command)} · {statusLabel(command.status)}{command.exit_code !== undefined ? ` · exit ${command.exit_code}` : ""}</small></button>
-                      {["queued", "running", "cancelling"].includes(command.status) && <button className="ws-danger-link" disabled={!!busy} onClick={() => cancelCommand(command)}>Cancel</button>}
+                      {isActive(command.status) && <button className="ws-danger-link" disabled={!!busy} onClick={() => cancelCommand(command)}>Cancel</button>}
                     </div>
                   ))}
                 </div>
@@ -475,6 +546,7 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
         <div className="ws-modal-backdrop" onMouseDown={() => !busy && setShowCreate(false)}>
           <div className="ws-modal" onMouseDown={(event) => event.stopPropagation()}>
             <div className="ws-modal-head"><div><h2>New workspace</h2><p>{create.driver === "local" ? "Sandboxed folder on this machine" : "Docker container · approved profiles only"}</p></div><button className="ws-close" onClick={() => setShowCreate(false)}>×</button></div>
+            {errors}
             <label>Name<input autoFocus value={create.name} onChange={(event) => setCreate({ ...create, name: event.target.value })} placeholder="code-apteva-42" /></label>
             <label>Purpose<input value={create.purpose} onChange={(event) => setCreate({ ...create, purpose: event.target.value })} placeholder="Develop apteva/apps" /></label>
             {drivers.some((item) => item.key === "local" && item.available) && (
@@ -510,11 +582,11 @@ export default function WorkspacesPanel({ projectId, installId }: NativePanelPro
         </div>
       )}
 
-      {logs && (
+      {logs && logCommand && (
         <div className="ws-log-drawer">
-          <div className="ws-log-head"><div><b>{logs.command.display_command}</b><span>{statusLabel(logs.command.status)} · {duration(logs.command)}</span></div><button className="ws-close" onClick={() => setLogs(null)}>×</button></div>
+          <div className="ws-log-head"><div><b>{logCommand.display_command}</b><span>{statusLabel(logCommand.status)} · {duration(logCommand)}</span></div><button className="ws-close" onClick={() => setLogs(null)}>×</button></div>
           <pre>{logs.body || "(no output)"}</pre>
-          {logs.command.output_truncated && <div className="ws-truncated">Output was truncated by the runtime retention limit.</div>}
+          {logCommand.output_truncated && <div className="ws-truncated">Output was truncated by the runtime retention limit.</div>}
         </div>
       )}
     </div>
@@ -628,7 +700,7 @@ function Row({ label, value, sub, mono = false }: { label: string; value: string
 }
 
 const CSS = `
-.ws-root,.ws-root *{box-sizing:border-box}.ws-root{height:100%;min-height:0;display:flex;flex-direction:column;background:var(--color-bg,#0b0d10);color:var(--color-text,#e7ebef);font-family:var(--font-base,Inter,ui-sans-serif,sans-serif);overflow:hidden}.ws-root button,.ws-root input,.ws-root select{font:inherit}.ws-header{min-height:72px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 22px;border-bottom:1px solid var(--color-border,#292e35);background:var(--color-bg,#0b0d10)}.ws-header h1{margin:0;font-size:19px;font-weight:650}.ws-header p,.ws-card-head p,.ws-modal-head p{margin:4px 0 0;color:var(--color-text-muted,#89939f);font-size:11px}.ws-primary,.ws-danger,.ws-button,.ws-danger-outline{border-radius:6px;padding:7px 11px;font-size:11px;cursor:pointer;text-decoration:none}.ws-primary{border:1px solid var(--color-accent,#5bc0eb);background:var(--color-accent,#5bc0eb);color:#071016;font-weight:700}.ws-button{border:1px solid var(--color-border,#303640);background:transparent;color:var(--color-text,#e7ebef)}.ws-danger{border:1px solid var(--color-red,#ef5f67);background:var(--color-red,#ef5f67);color:white;font-weight:650}.ws-danger-outline{border:1px solid color-mix(in srgb,var(--color-red,#ef5f67) 65%,transparent);background:transparent;color:var(--color-red,#ef5f67)}.ws-root button:disabled{opacity:.42;cursor:not-allowed}.ws-error{margin:10px 22px 0;padding:9px 11px;border:1px solid color-mix(in srgb,var(--color-red,#ef5f67) 38%,transparent);border-radius:6px;background:color-mix(in srgb,var(--color-red,#ef5f67) 10%,transparent);color:var(--color-red,#ef5f67);font-size:11px;white-space:pre-wrap}.ws-summary{display:flex;align-items:center;gap:0;padding:12px 22px;border-bottom:1px solid var(--color-border,#292e35)}.ws-summary-item{display:flex;align-items:center;gap:7px;padding-right:18px;margin-right:18px;border-right:1px solid var(--color-border,#292e35);font-size:11px;color:var(--color-text-muted,#89939f)}.ws-summary-item i{width:7px;height:7px;border-radius:50%;background:#6b7280}.ws-summary-item i.green{background:#2fc77b}.ws-summary-item i.blue{background:#5bc0eb}.ws-summary-item i.amber{background:#e7a93d}.ws-summary-item i.red{background:#ef5f67}.ws-summary-item b{color:var(--color-text,#e7ebef);font-size:13px}.ws-summary-resource{margin-left:auto;display:flex;gap:9px;font-size:10px;color:var(--color-text-muted,#89939f)}.ws-summary-resource b{color:var(--color-text,#e7ebef);font-weight:550}.ws-list-shell{margin:18px 22px;min-height:0;overflow:auto;border:1px solid var(--color-border,#292e35);border-radius:7px;background:var(--color-bg-card,#11151a)}.ws-table{display:grid;grid-template-columns:minmax(190px,1.5fr) minmax(90px,.7fr) minmax(110px,.8fr) 100px minmax(150px,1fr) 90px;gap:12px;align-items:center;padding:11px 14px}.ws-table-head{position:sticky;top:0;z-index:2;background:var(--color-bg-input,#171c22);color:var(--color-text-dim,#697481);font-size:9px;text-transform:uppercase;letter-spacing:.08em;border-bottom:1px solid var(--color-border,#292e35)}.ws-table-row{width:100%;border:0;border-bottom:1px solid var(--color-border,#292e35);background:transparent;color:var(--color-text-muted,#a3abb5);text-align:left;font-size:11px;cursor:pointer}.ws-table-row:hover{background:var(--color-bg-input,#171c22)}.ws-table-row:last-child{border-bottom:0}.ws-name{min-width:0;display:flex;flex-direction:column}.ws-name b{font-size:12px;color:var(--color-text,#e7ebef);font-weight:600}.ws-name small{margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--color-text-dim,#697481)}.ws-command-cell{font-family:var(--font-mono-fixed,ui-monospace,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ws-status{display:inline-flex;align-items:center;gap:6px;text-transform:capitalize;font-size:10px;color:var(--color-text-muted,#a3abb5)}.ws-status i{width:7px;height:7px;border-radius:50%;background:#6b7280}.ws-status-running i{background:#2fc77b}.ws-status-busy i{background:#5bc0eb;box-shadow:0 0 0 3px color-mix(in srgb,#5bc0eb 15%,transparent)}.ws-status-provisioning i{background:#5bc0eb}.ws-status-suspended i,.ws-status-expired i{background:#e7a93d}.ws-status-failed i{background:#ef5f67}.ws-red{color:var(--color-red,#ef5f67)!important}.ws-empty{min-height:180px;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:6px;color:var(--color-text-muted,#89939f);font-size:11px}.ws-empty b{color:var(--color-text,#e7ebef);font-size:13px}.ws-empty.compact{min-height:80px}.ws-loading{display:grid;place-items:center;flex:1;color:var(--color-text-muted,#89939f);font-size:12px}.ws-detail-header{justify-content:flex-start}.ws-back{border:0;background:transparent;color:var(--color-text-muted,#89939f);cursor:pointer;font-size:11px;padding:6px 4px}.ws-detail-title{display:flex;align-items:center;gap:12px}.ws-detail-title h1{font-size:16px}.ws-header-actions{margin-left:auto;display:flex;align-items:center;gap:7px}.ws-tabs{height:42px;display:flex;align-items:flex-end;gap:18px;padding:0 22px;border-bottom:1px solid var(--color-border,#292e35)}.ws-tabs button{height:42px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--color-text-muted,#89939f);padding:0 1px;text-transform:capitalize;font-size:11px;cursor:pointer}.ws-tabs button[data-active=true]{border-bottom-color:var(--color-accent,#5bc0eb);color:var(--color-text,#e7ebef)}.ws-detail-main{flex:1;min-height:0;overflow:auto;padding:18px 22px}.ws-overview-grid{display:grid;grid-template-columns:minmax(360px,1fr) minmax(320px,.75fr);gap:14px}.ws-card{border:1px solid var(--color-border,#292e35);border-radius:7px;background:var(--color-bg-card,#11151a);overflow:hidden}.ws-card-head{padding:14px 16px;border-bottom:1px solid var(--color-border,#292e35)}.ws-card-head h2,.ws-modal-head h2{margin:0;font-size:13px;font-weight:650}.ws-kv{margin:0;padding:5px 16px 12px}.ws-kv>div{display:grid;grid-template-columns:120px minmax(0,1fr);gap:12px;padding:10px 0;border-bottom:1px solid color-mix(in srgb,var(--color-border,#292e35) 65%,transparent)}.ws-kv>div:last-child{border:0}.ws-kv dt{color:var(--color-text-dim,#697481);font-size:10px}.ws-kv dd{margin:0;font-size:11px;overflow-wrap:anywhere}.ws-kv dd.mono{font-family:var(--font-mono-fixed,ui-monospace,monospace)}.ws-kv dd small{display:block;margin-top:3px;color:var(--color-text-muted,#89939f);font:9px var(--font-mono-fixed,ui-monospace,monospace)}.ws-inline-error{margin:0 16px 14px;padding:9px;background:color-mix(in srgb,var(--color-red,#ef5f67) 10%,transparent);color:var(--color-red,#ef5f67);border-radius:5px;font-size:10px}.ws-command-card{max-width:1100px}.ws-command-compose{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--color-border,#292e35);background:#090c0f}.ws-prompt{font:12px var(--font-mono-fixed,ui-monospace,monospace);color:var(--color-accent,#5bc0eb)}.ws-command-compose input,.ws-modal input,.ws-modal select{width:100%;border:1px solid var(--color-border,#303640);border-radius:5px;background:var(--color-bg-input,#171c22);color:var(--color-text,#e7ebef);padding:8px 9px;outline:none;font-size:11px}.ws-command-compose input{border:0;background:transparent;font-family:var(--font-mono-fixed,ui-monospace,monospace)}.ws-command-compose input:focus,.ws-modal input:focus,.ws-modal select:focus{border-color:var(--color-accent,#5bc0eb)}.ws-active-note{padding:8px 14px;background:color-mix(in srgb,var(--color-accent,#5bc0eb) 8%,transparent);color:var(--color-text-muted,#89939f);font-size:10px}.ws-command-row{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--color-border,#292e35)}.ws-command-row:last-child{border:0}.ws-command-mark,.ws-command-main{border:0;background:transparent;cursor:pointer}.ws-command-mark{font-size:14px;color:var(--color-text-muted,#89939f)}.ws-command-mark.status-succeeded{color:#2fc77b}.ws-command-mark.status-failed,.ws-command-mark.status-timed_out{color:#ef5f67}.ws-command-mark.status-running,.ws-command-mark.status-queued{color:#5bc0eb}.ws-command-main{text-align:left;min-width:0;color:var(--color-text,#e7ebef)}.ws-command-main code{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:11px var(--font-mono-fixed,ui-monospace,monospace)}.ws-command-main small{display:block;margin-top:4px;color:var(--color-text-dim,#697481);font-size:9px}.ws-danger-link{border:0;background:transparent;color:var(--color-red,#ef5f67);font-size:10px;cursor:pointer}.ws-volume-list{padding:8px 16px}.ws-volume-list>div{display:grid;grid-template-columns:100px minmax(0,1fr) auto;gap:10px;padding:11px 0;border-bottom:1px solid var(--color-border,#292e35);font-size:10px}.ws-volume-list>div:last-child{border:0}.ws-volume-list code{color:var(--color-text-muted,#89939f)}.ws-volume-list span{color:var(--color-text-muted,#89939f)}.ws-profile-note{margin:8px 16px 15px;padding:10px;border:1px solid var(--color-border,#303640);border-radius:5px;background:var(--color-bg-input,#171c22);color:var(--color-text-muted,#89939f);font-size:10px;line-height:1.55}.ws-profile-note code{color:var(--color-text,#e7ebef);font-family:var(--font-mono-fixed,ui-monospace,monospace)}.ws-timeline{padding:10px 16px}.ws-timeline>div{display:grid;grid-template-columns:48px 12px minmax(0,1fr);gap:9px;min-height:52px}.ws-timeline time{font:9px var(--font-mono-fixed,ui-monospace,monospace);color:var(--color-text-dim,#697481);padding-top:2px}.ws-timeline i{position:relative;width:7px;height:7px;margin-top:3px;border-radius:50%;background:var(--color-accent,#5bc0eb)}.ws-timeline i:after{content:"";position:absolute;left:3px;top:10px;width:1px;height:35px;background:var(--color-border,#303640)}.ws-timeline>div:last-child i:after{display:none}.ws-timeline span b{display:block;font-size:10px;font-weight:550}.ws-timeline span small{display:block;margin-top:4px;color:var(--color-text-dim,#697481);font-size:9px}.ws-modal-backdrop{position:fixed;inset:0;z-index:90;display:grid;place-items:center;padding:20px;background:rgba(0,0,0,.68)}.ws-modal{width:min(100%,510px);padding:16px;border:1px solid var(--color-border,#303640);border-radius:8px;background:var(--color-bg-card,#11151a);box-shadow:0 24px 80px rgba(0,0,0,.5)}.ws-modal-head{display:flex;justify-content:space-between;gap:15px;margin-bottom:15px}.ws-close{border:0;background:transparent;color:var(--color-text-muted,#89939f);font-size:20px;cursor:pointer}.ws-modal label{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;color:var(--color-text-muted,#89939f);font-size:10px}.ws-form-grid{display:grid;grid-template-columns:1fr 150px;gap:10px}.ws-modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}.ws-warning{display:flex;flex-direction:column;gap:6px;padding:12px;border:1px solid color-mix(in srgb,var(--color-red,#ef5f67) 35%,transparent);border-radius:6px;background:color-mix(in srgb,var(--color-red,#ef5f67) 8%,transparent);font-size:10px}.ws-warning span{color:var(--color-text-muted,#89939f);line-height:1.5}.ws-log-drawer{position:fixed;z-index:100;right:0;top:0;bottom:0;width:min(720px,80vw);display:flex;flex-direction:column;border-left:1px solid var(--color-border,#303640);background:#080a0c;box-shadow:-20px 0 60px rgba(0,0,0,.45)}.ws-log-head{display:flex;justify-content:space-between;gap:12px;padding:13px 15px;border-bottom:1px solid var(--color-border,#303640);background:var(--color-bg-card,#11151a)}.ws-log-head b{display:block;max-width:620px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:11px var(--font-mono-fixed,ui-monospace,monospace)}.ws-log-head span{display:block;margin-top:4px;color:var(--color-text-muted,#89939f);font-size:9px}.ws-log-drawer pre{flex:1;margin:0;padding:15px;overflow:auto;white-space:pre-wrap;color:#d6dde4;font:10px/1.55 var(--font-mono-fixed,ui-monospace,monospace)}.ws-truncated{padding:8px 15px;border-top:1px solid var(--color-border,#303640);color:#e7a93d;font-size:9px}@media(max-width:900px){.ws-table{grid-template-columns:minmax(170px,1fr) 100px 90px}.ws-table>*:nth-child(2),.ws-table>*:nth-child(3),.ws-table>*:nth-child(5){display:none}.ws-summary-item{padding-right:10px;margin-right:10px}.ws-summary-resource{display:none}.ws-overview-grid{grid-template-columns:1fr}.ws-header-actions{overflow-x:auto}.ws-log-drawer{width:94vw}}@media(max-width:620px){.ws-header{align-items:flex-start;flex-wrap:wrap}.ws-detail-header{display:grid;grid-template-columns:1fr}.ws-header-actions{margin-left:0;width:100%}.ws-summary{overflow-x:auto}.ws-summary-item{white-space:nowrap}.ws-detail-main,.ws-list-shell{margin-left:12px;margin-right:12px}.ws-detail-main{padding-left:0;padding-right:0}.ws-form-grid{grid-template-columns:1fr}.ws-tabs{padding:0 12px}}
+.ws-root,.ws-root *{box-sizing:border-box}.ws-root{height:100%;min-height:0;display:flex;flex-direction:column;background:var(--color-bg,#0b0d10);color:var(--color-text,#e7ebef);font-family:var(--font-base,Inter,ui-sans-serif,sans-serif);overflow:hidden}.ws-root button,.ws-root input,.ws-root select{font:inherit}.ws-header{min-height:72px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 22px;border-bottom:1px solid var(--color-border,#292e35);background:var(--color-bg,#0b0d10)}.ws-header h1{margin:0;font-size:19px;font-weight:650}.ws-header p,.ws-card-head p,.ws-modal-head p{margin:4px 0 0;color:var(--color-text-muted,#89939f);font-size:11px}.ws-primary,.ws-danger,.ws-button,.ws-danger-outline{border-radius:6px;padding:7px 11px;font-size:11px;cursor:pointer;text-decoration:none}.ws-primary{border:1px solid var(--color-accent,#5bc0eb);background:var(--color-accent,#5bc0eb);color:#071016;font-weight:700}.ws-button{border:1px solid var(--color-border,#303640);background:transparent;color:var(--color-text,#e7ebef)}.ws-danger{border:1px solid var(--color-red,#ef5f67);background:var(--color-red,#ef5f67);color:white;font-weight:650}.ws-danger-outline{border:1px solid color-mix(in srgb,var(--color-red,#ef5f67) 65%,transparent);background:transparent;color:var(--color-red,#ef5f67)}.ws-root button:disabled{opacity:.42;cursor:not-allowed}.ws-error-close{float:right;margin-left:12px;border:0;background:none;color:inherit;font:inherit;cursor:pointer;line-height:1}.ws-error{margin:10px 22px 0;padding:9px 11px;border:1px solid color-mix(in srgb,var(--color-red,#ef5f67) 38%,transparent);border-radius:6px;background:color-mix(in srgb,var(--color-red,#ef5f67) 10%,transparent);color:var(--color-red,#ef5f67);font-size:11px;white-space:pre-wrap}.ws-summary{display:flex;align-items:center;gap:0;padding:12px 22px;border-bottom:1px solid var(--color-border,#292e35)}.ws-summary-item{display:flex;align-items:center;gap:7px;padding-right:18px;margin-right:18px;border-right:1px solid var(--color-border,#292e35);font-size:11px;color:var(--color-text-muted,#89939f)}.ws-summary-item i{width:7px;height:7px;border-radius:50%;background:#6b7280}.ws-summary-item i.green{background:#2fc77b}.ws-summary-item i.blue{background:#5bc0eb}.ws-summary-item i.amber{background:#e7a93d}.ws-summary-item i.red{background:#ef5f67}.ws-summary-item b{color:var(--color-text,#e7ebef);font-size:13px}.ws-summary-resource{margin-left:auto;display:flex;gap:9px;font-size:10px;color:var(--color-text-muted,#89939f)}.ws-summary-resource b{color:var(--color-text,#e7ebef);font-weight:550}.ws-list-shell{margin:18px 22px;min-height:0;overflow:auto;border:1px solid var(--color-border,#292e35);border-radius:7px;background:var(--color-bg-card,#11151a)}.ws-table{display:grid;grid-template-columns:minmax(190px,1.5fr) minmax(90px,.7fr) minmax(110px,.8fr) 100px minmax(150px,1fr) 90px;gap:12px;align-items:center;padding:11px 14px}.ws-table-head{position:sticky;top:0;z-index:2;background:var(--color-bg-input,#171c22);color:var(--color-text-dim,#697481);font-size:9px;text-transform:uppercase;letter-spacing:.08em;border-bottom:1px solid var(--color-border,#292e35)}.ws-table-row{width:100%;border:0;border-bottom:1px solid var(--color-border,#292e35);background:transparent;color:var(--color-text-muted,#a3abb5);text-align:left;font-size:11px;cursor:pointer}.ws-table-row:hover{background:var(--color-bg-input,#171c22)}.ws-table-row:last-child{border-bottom:0}.ws-name{min-width:0;display:flex;flex-direction:column}.ws-name b{font-size:12px;color:var(--color-text,#e7ebef);font-weight:600}.ws-name small{margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--color-text-dim,#697481)}.ws-command-cell{font-family:var(--font-mono-fixed,ui-monospace,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ws-status{display:inline-flex;align-items:center;gap:6px;text-transform:capitalize;font-size:10px;color:var(--color-text-muted,#a3abb5)}.ws-status i{width:7px;height:7px;border-radius:50%;background:#6b7280}.ws-status-running i{background:#2fc77b}.ws-status-busy i{background:#5bc0eb;box-shadow:0 0 0 3px color-mix(in srgb,#5bc0eb 15%,transparent)}.ws-status-provisioning i{background:#5bc0eb}.ws-status-suspended i,.ws-status-expired i{background:#e7a93d}.ws-status-failed i{background:#ef5f67}.ws-red{color:var(--color-red,#ef5f67)!important}.ws-empty{min-height:180px;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:6px;color:var(--color-text-muted,#89939f);font-size:11px}.ws-empty b{color:var(--color-text,#e7ebef);font-size:13px}.ws-empty.compact{min-height:80px}.ws-loading{display:grid;place-items:center;flex:1;color:var(--color-text-muted,#89939f);font-size:12px}.ws-detail-header{justify-content:flex-start}.ws-back{border:0;background:transparent;color:var(--color-text-muted,#89939f);cursor:pointer;font-size:11px;padding:6px 4px}.ws-detail-title{display:flex;align-items:center;gap:12px}.ws-detail-title h1{font-size:16px}.ws-header-actions{margin-left:auto;display:flex;align-items:center;gap:7px}.ws-tabs{height:42px;display:flex;align-items:flex-end;gap:18px;padding:0 22px;border-bottom:1px solid var(--color-border,#292e35)}.ws-tabs button{height:42px;border:0;border-bottom:2px solid transparent;background:transparent;color:var(--color-text-muted,#89939f);padding:0 1px;text-transform:capitalize;font-size:11px;cursor:pointer}.ws-tabs button[data-active=true]{border-bottom-color:var(--color-accent,#5bc0eb);color:var(--color-text,#e7ebef)}.ws-detail-main{flex:1;min-height:0;overflow:auto;padding:18px 22px}.ws-overview-grid{display:grid;grid-template-columns:minmax(360px,1fr) minmax(320px,.75fr);gap:14px}.ws-card{border:1px solid var(--color-border,#292e35);border-radius:7px;background:var(--color-bg-card,#11151a);overflow:hidden}.ws-card-head{padding:14px 16px;border-bottom:1px solid var(--color-border,#292e35)}.ws-card-head h2,.ws-modal-head h2{margin:0;font-size:13px;font-weight:650}.ws-kv{margin:0;padding:5px 16px 12px}.ws-kv>div{display:grid;grid-template-columns:120px minmax(0,1fr);gap:12px;padding:10px 0;border-bottom:1px solid color-mix(in srgb,var(--color-border,#292e35) 65%,transparent)}.ws-kv>div:last-child{border:0}.ws-kv dt{color:var(--color-text-dim,#697481);font-size:10px}.ws-kv dd{margin:0;font-size:11px;overflow-wrap:anywhere}.ws-kv dd.mono{font-family:var(--font-mono-fixed,ui-monospace,monospace)}.ws-kv dd small{display:block;margin-top:3px;color:var(--color-text-muted,#89939f);font:9px var(--font-mono-fixed,ui-monospace,monospace)}.ws-inline-error{margin:0 16px 14px;padding:9px;background:color-mix(in srgb,var(--color-red,#ef5f67) 10%,transparent);color:var(--color-red,#ef5f67);border-radius:5px;font-size:10px}.ws-command-card{max-width:1100px}.ws-command-compose{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--color-border,#292e35);background:#090c0f}.ws-prompt{font:12px var(--font-mono-fixed,ui-monospace,monospace);color:var(--color-accent,#5bc0eb)}.ws-command-compose input,.ws-modal input,.ws-modal select{width:100%;border:1px solid var(--color-border,#303640);border-radius:5px;background:var(--color-bg-input,#171c22);color:var(--color-text,#e7ebef);padding:8px 9px;outline:none;font-size:11px}.ws-command-compose input{border:0;background:transparent;font-family:var(--font-mono-fixed,ui-monospace,monospace)}.ws-command-compose input:focus,.ws-modal input:focus,.ws-modal select:focus{border-color:var(--color-accent,#5bc0eb)}.ws-active-note{padding:8px 14px;background:color-mix(in srgb,var(--color-accent,#5bc0eb) 8%,transparent);color:var(--color-text-muted,#89939f);font-size:10px}.ws-command-row{display:grid;grid-template-columns:28px minmax(0,1fr) auto;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--color-border,#292e35)}.ws-command-row:last-child{border:0}.ws-command-mark,.ws-command-main{border:0;background:transparent;cursor:pointer}.ws-command-mark{font-size:14px;color:var(--color-text-muted,#89939f)}.ws-command-mark.status-succeeded{color:#2fc77b}.ws-command-mark.status-failed,.ws-command-mark.status-timed_out{color:#ef5f67}.ws-command-mark.status-running,.ws-command-mark.status-queued{color:#5bc0eb}.ws-command-main{text-align:left;min-width:0;color:var(--color-text,#e7ebef)}.ws-command-main code{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:11px var(--font-mono-fixed,ui-monospace,monospace)}.ws-command-main small{display:block;margin-top:4px;color:var(--color-text-dim,#697481);font-size:9px}.ws-danger-link{border:0;background:transparent;color:var(--color-red,#ef5f67);font-size:10px;cursor:pointer}.ws-volume-list{padding:8px 16px}.ws-volume-list>div{display:grid;grid-template-columns:100px minmax(0,1fr) auto;gap:10px;padding:11px 0;border-bottom:1px solid var(--color-border,#292e35);font-size:10px}.ws-volume-list>div:last-child{border:0}.ws-volume-list code{color:var(--color-text-muted,#89939f)}.ws-volume-list span{color:var(--color-text-muted,#89939f)}.ws-profile-note{margin:8px 16px 15px;padding:10px;border:1px solid var(--color-border,#303640);border-radius:5px;background:var(--color-bg-input,#171c22);color:var(--color-text-muted,#89939f);font-size:10px;line-height:1.55}.ws-profile-note code{color:var(--color-text,#e7ebef);font-family:var(--font-mono-fixed,ui-monospace,monospace)}.ws-timeline{padding:10px 16px}.ws-timeline>div{display:grid;grid-template-columns:48px 12px minmax(0,1fr);gap:9px;min-height:52px}.ws-timeline time{font:9px var(--font-mono-fixed,ui-monospace,monospace);color:var(--color-text-dim,#697481);padding-top:2px}.ws-timeline i{position:relative;width:7px;height:7px;margin-top:3px;border-radius:50%;background:var(--color-accent,#5bc0eb)}.ws-timeline i:after{content:"";position:absolute;left:3px;top:10px;width:1px;height:35px;background:var(--color-border,#303640)}.ws-timeline>div:last-child i:after{display:none}.ws-timeline span b{display:block;font-size:10px;font-weight:550}.ws-timeline span small{display:block;margin-top:4px;color:var(--color-text-dim,#697481);font-size:9px}.ws-modal-backdrop{position:fixed;inset:0;z-index:90;display:grid;place-items:center;padding:20px;background:rgba(0,0,0,.68)}.ws-modal{width:min(100%,510px);padding:16px;border:1px solid var(--color-border,#303640);border-radius:8px;background:var(--color-bg-card,#11151a);box-shadow:0 24px 80px rgba(0,0,0,.5)}.ws-modal-head{display:flex;justify-content:space-between;gap:15px;margin-bottom:15px}.ws-close{border:0;background:transparent;color:var(--color-text-muted,#89939f);font-size:20px;cursor:pointer}.ws-modal label{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;color:var(--color-text-muted,#89939f);font-size:10px}.ws-form-grid{display:grid;grid-template-columns:1fr 150px;gap:10px}.ws-modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}.ws-warning{display:flex;flex-direction:column;gap:6px;padding:12px;border:1px solid color-mix(in srgb,var(--color-red,#ef5f67) 35%,transparent);border-radius:6px;background:color-mix(in srgb,var(--color-red,#ef5f67) 8%,transparent);font-size:10px}.ws-warning span{color:var(--color-text-muted,#89939f);line-height:1.5}.ws-log-drawer{position:fixed;z-index:100;right:0;top:0;bottom:0;width:min(720px,80vw);display:flex;flex-direction:column;border-left:1px solid var(--color-border,#303640);background:#080a0c;box-shadow:-20px 0 60px rgba(0,0,0,.45)}.ws-log-head{display:flex;justify-content:space-between;gap:12px;padding:13px 15px;border-bottom:1px solid var(--color-border,#303640);background:var(--color-bg-card,#11151a)}.ws-log-head b{display:block;max-width:620px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:11px var(--font-mono-fixed,ui-monospace,monospace)}.ws-log-head span{display:block;margin-top:4px;color:var(--color-text-muted,#89939f);font-size:9px}.ws-log-drawer pre{flex:1;margin:0;padding:15px;overflow:auto;white-space:pre-wrap;color:#d6dde4;font:10px/1.55 var(--font-mono-fixed,ui-monospace,monospace)}.ws-truncated{padding:8px 15px;border-top:1px solid var(--color-border,#303640);color:#e7a93d;font-size:9px}@media(max-width:900px){.ws-table{grid-template-columns:minmax(170px,1fr) 100px 90px}.ws-table>*:nth-child(2),.ws-table>*:nth-child(3),.ws-table>*:nth-child(5){display:none}.ws-summary-item{padding-right:10px;margin-right:10px}.ws-summary-resource{display:none}.ws-overview-grid{grid-template-columns:1fr}.ws-header-actions{overflow-x:auto}.ws-log-drawer{width:94vw}}@media(max-width:620px){.ws-header{align-items:flex-start;flex-wrap:wrap}.ws-detail-header{display:grid;grid-template-columns:1fr}.ws-header-actions{margin-left:0;width:100%}.ws-summary{overflow-x:auto}.ws-summary-item{white-space:nowrap}.ws-detail-main,.ws-list-shell{margin-left:12px;margin-right:12px}.ws-detail-main{padding-left:0;padding-right:0}.ws-form-grid{grid-template-columns:1fr}.ws-tabs{padding:0 12px}}
 `;
 
 function isolationText(workspace: Workspace): string {

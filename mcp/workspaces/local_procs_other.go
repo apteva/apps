@@ -48,3 +48,6 @@ func parseEtime(value string) int64 {
 	}
 	return days*86400 + total
 }
+
+// groupHasLiveProcess: launchd reaps orphans, so there are no lasting zombies.
+func groupHasLiveProcess(int) bool { return true }

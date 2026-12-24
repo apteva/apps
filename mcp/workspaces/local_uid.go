@@ -41,11 +41,32 @@ func pidsOfUID(uid int) []int {
 		if err != nil || pid <= 1 {
 			continue
 		}
-		if processUID(filepath.Join("/proc", entry.Name(), "status")) == uid {
+		// A zombie is dead already; without an init process nobody reaps it.
+		if processUID(filepath.Join("/proc", entry.Name(), "status")) == uid && !isZombie(entry.Name()) {
 			out = append(out, pid)
 		}
 	}
 	return out
+}
+
+func isZombie(pid string) bool {
+	state, _ := procStat(filepath.Join("/proc", pid, "stat"))
+	return state == "Z" || state == "X"
+}
+
+// procStat reads the state and process group from /proc/<pid>/stat.
+func procStat(statPath string) (string, int) {
+	raw, err := os.ReadFile(statPath)
+	if err != nil {
+		return "", 0
+	}
+	// The command name, in parentheses, may itself contain spaces and ')'.
+	fields := strings.Fields(string(raw)[strings.LastIndexByte(string(raw), ')')+1:])
+	if len(fields) < 3 {
+		return "", 0
+	}
+	pgid, _ := strconv.Atoi(fields[2])
+	return fields[0], pgid
 }
 
 // processUID reads the real uid from /proc/<pid>/status ("Uid: real eff ...").

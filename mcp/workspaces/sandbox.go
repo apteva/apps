@@ -1,8 +1,8 @@
 package main
 
 // OS sandboxes for the local driver. Both keep commands from writing anywhere
-// except the workload folder (plus /dev/null and terminals), and hide the
-// usual credential folders in the home directory. Network is open or, with
+// except their workload's workspace, cache and tmp folders (plus /dev/null
+// and terminals), and hide the contents of other workloads and the usual credential folders in the home directory. Network is open or, with
 // local_network=none, limited to loopback.
 
 import (
@@ -193,8 +193,15 @@ func isolationLabel(kind sandboxKind) string {
 // resetSandboxFacts is for tests that swap probeSandboxFacts.
 func resetSandboxFacts() { sandboxFactsOnce = sync.Once{} }
 
+// writableDirs are the folders of a workload its commands may change. The
+// rest (workload.json, exec/, bin/) belongs to Workspaces, which uses those
+// files outside the sandbox and must be able to trust them.
+func writableDirs(workloadDir string) []string {
+	return []string{filepath.Join(workloadDir, "workspace"), filepath.Join(workloadDir, "cache"), filepath.Join(workloadDir, "tmp")}
+}
+
 // sandboxArgv wraps argv so it runs inside the sandbox with write access to
-// workloadDir only.
+// writableDirs(workloadDir) only.
 func sandboxArgv(kind sandboxKind, workloadDir, network, workingDir string, argv []string) ([]string, error) {
 	home, _ := os.UserHomeDir()
 	if real, err := filepath.EvalSymlinks(home); err == nil {
@@ -234,10 +241,18 @@ func seatbeltProfile(workloadDir, home, network string) string {
 		}
 		b.WriteString(")\n")
 	}
-	// Last matching rule wins: the workload folder stays usable even if an
-	// operator points local_root somewhere odd (the registry refuses roots
-	// inside the hidden folders, where getcwd would fail).
-	fmt.Fprintf(&b, "(allow file-read* file-write* (subpath %s))\n", sbString(workloadDir))
+	// Last matching rule wins. First every workload is closed, then this one
+	// opened again. The root itself stays listable (names only), because
+	// getcwd reads each parent folder. file-read-data is named again because a
+	// rule for one operation beats a later file-read* rule.
+	root := filepath.Dir(workloadDir)
+	fmt.Fprintf(&b, "(deny file-read-data file-write* (subpath %s))\n", sbString(root))
+	fmt.Fprintf(&b, "(allow file-read* file-read-data (literal %s) (subpath %s))\n", sbString(root), sbString(workloadDir))
+	b.WriteString("(allow file-write*")
+	for _, dir := range writableDirs(workloadDir) {
+		b.WriteString(" (subpath " + sbString(dir) + ")")
+	}
+	b.WriteString(")\n")
 	if network == "none" {
 		b.WriteString(`(deny network*)
 (allow network* (local unix-socket))
@@ -286,7 +301,12 @@ func bwrapArgv(workloadDir, home, network, workingDir string, argv []string) []s
 			}
 		}
 	}
-	// Bound after the hidden folders so it shows through even under ~/.apteva.
-	args = append(args, "--bind", workloadDir, workloadDir, "--chdir", workingDir, "--")
+	// Other workloads disappear behind an empty folder. Bound after the hidden
+	// folders so this workload shows through even under ~/.apteva.
+	args = append(args, "--tmpfs", filepath.Dir(workloadDir), "--ro-bind", workloadDir, workloadDir)
+	for _, dir := range writableDirs(workloadDir) {
+		args = append(args, "--bind", dir, dir)
+	}
+	args = append(args, "--chdir", workingDir, "--")
 	return append(args, argv...)
 }

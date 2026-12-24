@@ -52,7 +52,7 @@ func (a *App) retireFailedCreate(app *sdk.AppCtx, w *Workspace, reason string) e
 		var out map[string]any
 		if err := runtimeCall(app, "containers_destroy", map[string]any{
 			"workload_id": w.WorkloadID, "delete_volumes": true,
-		}, &out); err != nil && !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		}, &out); err != nil && !workloadGone(err) {
 			_ = updateWorkspace(app.AppDB(), w.ID, map[string]any{
 				"lifecycle_status": statusFailed, "last_error": reason + "; cleanup failed: " + err.Error(), "updated_at": nowUTC(),
 			})
@@ -78,6 +78,39 @@ func (a *App) failCreate(app *sdk.AppCtx, w *Workspace, err error) error {
 		return errors.Join(err, retireErr)
 	}
 	return err
+}
+
+// finishCreate marks a new workspace ready. If it was destroyed while it was
+// being created, its container is removed instead of being left behind.
+func (a *App) finishCreate(app *sdk.AppCtx, w *Workspace, updates map[string]any) error {
+	ready, err := updateWorkspaceIf(app.AppDB(), w.ID, updates, `lifecycle_status='provisioning'`)
+	if err != nil || ready {
+		return err
+	}
+	var out map[string]any
+	if err := runtimeCall(app, "containers_destroy", map[string]any{"workload_id": w.WorkloadID, "delete_volumes": true}, &out); err != nil && !workloadGone(err) {
+		return fmt.Errorf("workspace was destroyed while it was being created, and its container %s could not be removed: %w", w.WorkloadID, err)
+	}
+	return errors.New("workspace was destroyed while it was being created")
+}
+
+// existingCreate returns the workspace an earlier request with the same key
+// made. A create that failed gives its key back, so the retry runs; one whose
+// workspace was destroyed afterwards is reported, not returned as ready.
+func existingCreate(db *sql.DB, projectID, key string) (*Workspace, error) {
+	w, err := getWorkspaceByIdempotency(db, projectID, key)
+	if err != nil || w == nil || w.LifecycleStatus != statusDestroyed {
+		return w, err
+	}
+	var created int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workspace_activity WHERE workspace_id=? AND event_type='workspace.created'`, w.ID).Scan(&created); err != nil {
+		return nil, err
+	}
+	if created > 0 {
+		return nil, fmt.Errorf("this request already created workspace %s, which has since been destroyed; use a new idempotency key to create another", w.ID)
+	}
+	_, err = db.Exec(`UPDATE workspaces SET idempotency_key='' WHERE id=?`, w.ID)
+	return nil, err
 }
 
 func findActiveWorkspaceByName(db *sql.DB, projectID, name string) (*Workspace, error) {
@@ -161,7 +194,7 @@ func (a *App) reuseResourceWorkspace(callCtx context.Context, app *sdk.AppCtx, a
 func (a *App) retireStuckCreates(app *sdk.AppCtx, rows []*Workspace) error {
 	var errs []error
 	for _, w := range rows {
-		if w.LifecycleStatus != statusProvisioning || time.Since(parseTime(w.UpdatedAt)) < stuckProvisioningAfter {
+		if w.LifecycleStatus != statusProvisioning || inProgress(&a.creating, w.ID) || time.Since(parseTime(w.UpdatedAt)) < stuckProvisioningAfter {
 			continue
 		}
 		if err := a.retireFailedCreate(app, w, "workspace creation did not finish"); err != nil {
