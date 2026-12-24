@@ -37,8 +37,10 @@ type outboxRejected struct{ reason string }
 
 func (e outboxRejected) Error() string { return e.reason }
 
+// permanentGatewayStatus reports an answer about the event itself. 401 and 404
+// are about this install (its token, its row) and can clear up.
 func permanentGatewayStatus(status int) bool {
-	return status >= 400 && status < 500 && status != http.StatusUnauthorized &&
+	return status >= 400 && status < 500 && status != http.StatusUnauthorized && status != http.StatusNotFound &&
 		status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
 }
 

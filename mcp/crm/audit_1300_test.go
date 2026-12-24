@@ -132,7 +132,7 @@ func TestOutboxTransientFailureDelaysOnlyItsProjectInOrder(t *testing.T) {
 }
 
 func TestOutboxStatusClassesAndBackoff(t *testing.T) {
-	for status, want := range map[int]bool{400: true, 403: true, 404: true, 409: true, 401: false, 408: false, 429: false, 500: false, 503: false} {
+	for status, want := range map[int]bool{400: true, 403: true, 404: false, 409: true, 401: false, 408: false, 429: false, 500: false, 503: false} {
 		if permanentGatewayStatus(status) != want {
 			t.Errorf("status %d permanent=%v", status, !want)
 		}
