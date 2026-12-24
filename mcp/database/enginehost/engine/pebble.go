@@ -282,7 +282,18 @@ func (t *pebbleTx) get(c Collection, pk string) (Record, error) {
 	}
 	var r Record
 	e = decode(b, &r)
+	floatNumbers(c, r)
 	return r, e
+}
+
+// floatNumbers gives a decoded record the float64 numbers that scans and the
+// other adapters return, so one value compares equal however it was read.
+func floatNumbers(c Collection, r Record) {
+	for _, f := range c.Fields {
+		if v := r[f.Name]; v != nil && f.Type == "number" {
+			r[f.Name] = number(v)
+		}
+	}
 }
 func (t *pebbleTx) entry(c Collection, i Index, pk string, r Record, remove bool) error {
 	tuple, null, e := indexTuple(c, i, r)
@@ -940,6 +951,7 @@ func (b *pebbleBackend) pointGet(ctx context.Context, c Collection, key Record, 
 	if e = decode(value, &row); e != nil {
 		return nil, e
 	}
+	floatNumbers(c, row)
 	if e = ctx.Err(); e != nil {
 		return nil, e
 	}

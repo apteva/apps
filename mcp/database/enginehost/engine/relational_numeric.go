@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/big"
 	"regexp"
+	"strconv"
 )
 
 // Numeric expressions carry exact rationals until a typed computed field is
@@ -30,7 +31,8 @@ func exprRat(v any) (*big.Rat, bool) {
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return nil, false
 		}
-		return new(big.Rat).SetFloat64(x), true
+		// A stored 0.3 is the decimal 0.3 here, as in a constant or a where.
+		return new(big.Rat).SetString(strconv.FormatFloat(x, 'g', -1, 64))
 	}
 	return nil, false
 }

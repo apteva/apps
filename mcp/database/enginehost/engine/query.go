@@ -217,6 +217,9 @@ func number(v any) float64 {
 	case json.Number:
 		n, _ := x.Float64()
 		return n
+	case int64:
+		// Native computed group keys keep whole numbers as integers.
+		return float64(x)
 	}
 	return 0
 }

@@ -996,7 +996,8 @@ func (x *RelExpr) evalChecked(view Collection, row Record) (any, error) {
 func relJSON(v any, path string) any {
 	if s, ok := v.(string); ok {
 		var parsed any
-		if decode([]byte(s), &parsed) != nil {
+		// The decoder alone would accept text after a complete value.
+		if !json.Valid([]byte(s)) || decode([]byte(s), &parsed) != nil {
 			return nil
 		}
 		v = parsed
@@ -2024,8 +2025,7 @@ func relRat(v any) (*big.Rat, bool) {
 	case string:
 		return new(big.Rat).SetString(x)
 	case float64:
-		r := new(big.Rat).SetFloat64(x)
-		return r, r != nil
+		return exprRat(x)
 	case json.Number:
 		return new(big.Rat).SetString(x.String())
 	}
