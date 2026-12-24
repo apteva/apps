@@ -39,7 +39,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: seo
 display_name: SEO
-version: 0.8.1
+version: 0.8.2
 description: Generic SEO research workbench — locale-aware domains, keywords, rankings, backlinks behind one pluggable provider integration. A global install shares market data and a keyword library across projects.
 author: Apteva
 scopes: [project, global]
@@ -229,11 +229,13 @@ func (a *App) mcpTools() []sdk.Tool {
 			}, []string{"entity_type", "identifier"}),
 			Handler: a.toolEntitiesAdd},
 		{Name: "entities_list",
-			Description: "List tracked entities. Args: search_engine? (omitted means all), entity_type?, limit?.",
+			Description: "List tracked entities. Args: search_engine? (omitted means all), entity_type?, query? (matches identifier or label), limit? (default 200, max 1000), offset?. When a page returns as many rows as limit, ask again with a higher offset.",
 			InputSchema: schemaObject(map[string]any{
 				"search_engine": map[string]any{"type": "string"},
 				"entity_type":   map[string]any{"type": "string"},
+				"query":         map[string]any{"type": "string"},
 				"limit":         map[string]any{"type": "integer"},
+				"offset":        map[string]any{"type": "integer"},
 			}, nil),
 			Handler: a.toolEntitiesList},
 		{Name: "entities_get",
@@ -357,12 +359,13 @@ func (a *App) mcpTools() []sdk.Tool {
 			}, []string{"text"}),
 			Handler: a.toolKeywordsAdd},
 		{Name: "keywords_list",
-			Description: "List keywords in this project scope. Args: provider? (default binding; all for every provider), search_engine? (google, youtube), country_iso? (filter), limit? (default 200).",
+			Description: "List keywords in this project scope. Args: provider? (default binding; all for every provider), search_engine? (google, youtube), country_iso? (filter), limit? (default 200, max 1000), offset?. When a page returns as many rows as limit, ask again with a higher offset.",
 			InputSchema: schemaObject(map[string]any{
 				"provider":      map[string]any{"type": "string", "enum": []string{"dataforseo", "yepapi", "all"}},
 				"search_engine": map[string]any{"type": "string"},
 				"country_iso":   map[string]any{"type": "string"},
 				"limit":         map[string]any{"type": "integer"},
+				"offset":        map[string]any{"type": "integer"},
 			}, nil),
 			Handler: a.toolKeywordsList},
 		{Name: "keywords_get",
@@ -951,9 +954,29 @@ func listKeywords(db *sql.DB, pid, countryISO string, limit int) ([]Keyword, err
 }
 
 func listKeywordsWithSearchEngine(db *sql.DB, pid, provider, searchEngine, countryISO string, limit int) ([]Keyword, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 200
+	return listKeywordsPage(db, pid, provider, searchEngine, countryISO, limit, 0)
+}
+
+const (
+	defaultListLimit = 200
+	maxListLimit     = 1000
+)
+
+// listPage clamps a requested page. A limit above the maximum returns the
+// maximum, never the smaller default.
+func listPage(args map[string]any) (int, int) {
+	return clampListLimit(int(toInt64(args["limit"]))), max(0, int(toInt64(args["offset"])))
+}
+
+func clampListLimit(limit int) int {
+	if limit <= 0 {
+		return defaultListLimit
 	}
+	return min(limit, maxListLimit)
+}
+
+func listKeywordsPage(db *sql.DB, pid, provider, searchEngine, countryISO string, limit, offset int) ([]Keyword, error) {
+	limit = clampListLimit(limit)
 	sqlText := `SELECT k.id, k.project_id, COALESCE(k.term_id, 0), COALESCE(NULLIF(l.search_engine, ''), NULLIF(k.search_engine, ''), 'google') AS search_engine,
 	                   k.text, k.location_id, k.country_iso, k.language_iso, k.created_at
 	              FROM keywords k
@@ -972,8 +995,8 @@ func listKeywordsWithSearchEngine(db *sql.DB, pid, provider, searchEngine, count
 		sqlText += ` AND k.country_iso = ?`
 		qargs = append(qargs, strings.ToUpper(countryISO))
 	}
-	sqlText += ` ORDER BY k.text LIMIT ?`
-	qargs = append(qargs, limit)
+	sqlText += ` ORDER BY k.text, k.id LIMIT ? OFFSET ?`
+	qargs = append(qargs, limit, offset)
 	rows, err := db.Query(sqlText, qargs...)
 	if err != nil {
 		return nil, err
@@ -990,8 +1013,11 @@ func listKeywordsWithSearchEngine(db *sql.DB, pid, provider, searchEngine, count
 	return out, rows.Err()
 }
 
-// latestKeywordMetrics returns the newest shared metrics row for a keyword's
-// term. KeywordID is filled in with the caller's project keyword id.
+// latestKeywordMetrics returns the newest shared metrics for a keyword's term.
+// Each field comes from the newest row that has it, so a later partial or
+// empty provider answer does not hide values the project already has. The
+// row id and time are those of the newest row holding any metric. KeywordID
+// is filled in with the caller's project keyword id.
 func latestKeywordMetrics(db *sql.DB, k *Keyword, provider string) (*KeywordMetrics, error) {
 	query := `SELECT id, ?, location_id, provider, ts, volume, difficulty,
 		        cpc_usd, clicks, organic_ctr, intent_json, serp_features_json
@@ -1001,22 +1027,32 @@ func latestKeywordMetrics(db *sql.DB, k *Keyword, provider string) (*KeywordMetr
 		query += ` AND provider = ?`
 		args = append(args, strings.ToLower(provider))
 	}
-	query += ` ORDER BY ts DESC LIMIT 1`
-	row := db.QueryRow(query, args...)
-	var m KeywordMetrics
-	err := row.Scan(&m.ID, &m.KeywordID, &m.LocationID, &m.Provider, &m.TS,
-		&m.Volume, &m.Difficulty, &m.CPCUSD, &m.Clicks, &m.OrganicCTR,
-		&m.IntentJSON, &m.SerpFeatJSON)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
+	query += ` ORDER BY (volume IS NULL AND difficulty IS NULL AND cpc_usd IS NULL), ts DESC, id DESC`
+	rows, err := db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
-	return &m, nil
+	defer rows.Close()
+	var latest *KeywordMetrics
+	for rows.Next() {
+		var m KeywordMetrics
+		if err := rows.Scan(&m.ID, &m.KeywordID, &m.LocationID, &m.Provider, &m.TS,
+			&m.Volume, &m.Difficulty, &m.CPCUSD, &m.Clicks, &m.OrganicCTR,
+			&m.IntentJSON, &m.SerpFeatJSON); err != nil {
+			return nil, err
+		}
+		if latest == nil {
+			latest = &m
+			continue
+		}
+		latest.Volume = firstInt64Ptr(latest.Volume, m.Volume)
+		latest.Difficulty = firstInt64Ptr(latest.Difficulty, m.Difficulty)
+		latest.CPCUSD = firstFloat64Ptr(latest.CPCUSD, m.CPCUSD)
+		latest.Clicks = firstInt64Ptr(latest.Clicks, m.Clicks)
+		latest.OrganicCTR = firstFloat64Ptr(latest.OrganicCTR, m.OrganicCTR)
+	}
+	return latest, rows.Err()
 }
-
-// ─── Tool handlers ───────────────────────────────────────────────
 
 func (a *App) toolDomainsAdd(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	host := normaliseHost(strArg(args, "host", ""))
@@ -1162,7 +1198,7 @@ func insertKeywordRecord(db *sql.DB, pid, searchEngine, text string, locID int64
 }
 
 func (a *App) toolKeywordsList(ctx *sdk.AppCtx, args map[string]any) (any, error) {
-	limit := int(toInt64(args["limit"]))
+	limit, offset := listPage(args)
 	searchEngine := ""
 	if raw := strings.TrimSpace(strArg(args, "search_engine", "")); raw != "" {
 		var err error
@@ -1176,7 +1212,7 @@ func (a *App) toolKeywordsList(ctx *sdk.AppCtx, args map[string]any) (any, error
 	if err != nil {
 		return nil, err
 	}
-	return listKeywordsWithSearchEngine(ctx.AppDB(), projectScopeFromArgs(ctx, args), provider, searchEngine, country, limit)
+	return listKeywordsPage(ctx.AppDB(), projectScopeFromArgs(ctx, args), provider, searchEngine, country, limit, offset)
 }
 
 func (a *App) toolKeywordsGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
@@ -2076,10 +2112,7 @@ func (a *App) toolEntitiesList(ctx *sdk.AppCtx, args map[string]any) (any, error
 		}
 	}
 	etype := strings.ToLower(strings.TrimSpace(strArg(args, "entity_type", "")))
-	limit := int(toInt64(args["limit"]))
-	if limit <= 0 || limit > 500 {
-		limit = 200
-	}
+	limit, offset := listPage(args)
 	sqlText := `SELECT id, project_id, search_engine, entity_type, identifier, label, url,
 	                   default_location_id, created_at, updated_at
 	              FROM search_entities
@@ -2093,8 +2126,13 @@ func (a *App) toolEntitiesList(ctx *sdk.AppCtx, args map[string]any) (any, error
 		sqlText += ` AND entity_type = ?`
 		qargs = append(qargs, etype)
 	}
-	sqlText += ` ORDER BY search_engine, entity_type, identifier LIMIT ?`
-	qargs = append(qargs, limit)
+	if query := strings.TrimSpace(strArg(args, "query", "")); query != "" {
+		sqlText += ` AND (identifier LIKE ? ESCAPE '\' OR label LIKE ? ESCAPE '\')`
+		pattern := backlinkSearchPattern(query)
+		qargs = append(qargs, pattern, pattern)
+	}
+	sqlText += ` ORDER BY search_engine, entity_type, identifier, id LIMIT ? OFFSET ?`
+	qargs = append(qargs, limit, offset)
 	rows, err := ctx.AppDB().Query(sqlText, qargs...)
 	if err != nil {
 		return nil, err
@@ -2936,11 +2974,14 @@ func contentOpportunitiesProvider(db *sql.DB, pid, searchEngine string, limit in
 		        ON k.project_id = ?
 		       AND k.term_id = s.term_id
 		), latest_keyword_metrics AS (
-		    SELECT term_id, provider, ts, volume, difficulty,
-		           ROW_NUMBER() OVER (
-		             PARTITION BY term_id, provider ORDER BY ts DESC, id DESC
-		           ) AS metric_rank
-		      FROM keyword_metrics
+		    SELECT p.term_id, p.provider, p.ts,
+		           (SELECT m.volume FROM keyword_metrics m
+		             WHERE m.term_id = p.term_id AND m.provider = p.provider AND m.volume IS NOT NULL
+		             ORDER BY m.ts DESC, m.id DESC LIMIT 1) AS volume,
+		           (SELECT m.difficulty FROM keyword_metrics m
+		             WHERE m.term_id = p.term_id AND m.provider = p.provider AND m.difficulty IS NOT NULL
+		             ORDER BY m.ts DESC, m.id DESC LIMIT 1) AS difficulty
+		      FROM (SELECT term_id, provider, MAX(ts) AS ts FROM keyword_metrics GROUP BY term_id, provider) p
 		)
 		 SELECT s.id,
 		        s.resolved_keyword_id,
@@ -2963,7 +3004,6 @@ func contentOpportunitiesProvider(db *sql.DB, pid, searchEngine string, limit in
 		   LEFT JOIN latest_keyword_metrics km
 		     ON km.term_id = s.term_id
 		    AND km.provider = s.provider
-		    AND km.metric_rank = 1
 		  WHERE `+where+`
 		  GROUP BY s.id, s.resolved_keyword_id, s.keyword_text, s.location_id,
 		           l.location_name, l.country_iso, l.language_code, s.provider, s.ts
@@ -3605,7 +3645,21 @@ func refreshKeyword(ctx *sdk.AppCtx, keywordID int64, args map[string]any) (any,
 			out := map[string]any{
 				"status": "completed", "keyword_id": k.ID, "location_id": loc.ID,
 				"provider": provider.Slug(), "last_refreshed_at": at,
-				"available": []string{"difficulty", "volume"}, "unavailable": []string{},
+			}
+			available, unavailable := []string{}, []string{}
+			for _, field := range []struct {
+				name string
+				has  bool
+			}{{"difficulty", metrics != nil && metrics.Difficulty != nil}, {"volume", metrics != nil && metrics.Volume != nil}} {
+				if field.has {
+					available = append(available, field.name)
+				} else {
+					unavailable = append(unavailable, field.name)
+				}
+			}
+			out["available"], out["unavailable"] = available, unavailable
+			if len(unavailable) > 0 {
+				out["status"] = "partial"
 			}
 			if metrics != nil {
 				out["snapshot_id"] = metrics.ID

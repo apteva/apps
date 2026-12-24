@@ -71,8 +71,8 @@ type keywordMetricJobCreateRequest struct {
 	KeywordIDs []int64 `json:"keyword_ids"`
 	// Force fetches every keyword again, even when shared metrics from the
 	// last 30 days already exist.
-	Force bool `json:"force,omitempty"`
-	Provider   string  `json:"provider,omitempty"`
+	Force    bool   `json:"force,omitempty"`
+	Provider string `json:"provider,omitempty"`
 }
 
 type dfsAccountInfo struct {
@@ -423,8 +423,51 @@ func runKeywordMetricJob(ctx *sdk.AppCtx, jobID int64) error {
 	return finalizeKeywordMetricJob(db, jobID)
 }
 
+type knownMetrics struct {
+	metricID           int64
+	volume, difficulty bool // false means the provider said it has no data
+	at                 int64
+}
+
+// knownKeywordMetrics finds the newest complete answer the provider gave for a
+// term: a row with both volume and difficulty, or a finished fetch in which
+// it reported having no data for the missing fields. Asking again soon would
+// pay for the same answer.
+func knownKeywordMetrics(db sqlRunner, termID, locationID int64, provider string) (knownMetrics, bool, error) {
+	known := knownMetrics{volume: true, difficulty: true}
+	err := db.QueryRow(`SELECT id, ts FROM keyword_metrics
+		WHERE term_id = ? AND location_id = ? AND provider = ?
+		  AND volume IS NOT NULL AND difficulty IS NOT NULL
+		ORDER BY ts DESC, id DESC LIMIT 1`, termID, locationID, provider).Scan(&known.metricID, &known.at)
+	found := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return known, false, err
+	}
+	// Reused items are skipped: they copy an older answer, and counting them
+	// would keep renewing it.
+	var partial knownMetrics
+	var volume, difficulty int
+	err = db.QueryRow(`SELECT COALESCE(ji.metric_snapshot_id, 0), ji.volume_done, ji.difficulty_done, ji.updated_at
+		  FROM keyword_metric_job_items ji
+		  JOIN keyword_metric_jobs j ON j.id = ji.job_id
+		  JOIN keywords k ON k.id = ji.keyword_id
+		 WHERE k.term_id = ? AND j.location_id = ? AND j.provider = ? AND ji.reused = 0
+		   AND (ji.volume_done = 1 OR ji.volume_unavailable = 1)
+		   AND (ji.difficulty_done = 1 OR ji.difficulty_unavailable = 1)
+		 ORDER BY ji.updated_at DESC, ji.id DESC LIMIT 1`, termID, locationID, provider).
+		Scan(&partial.metricID, &volume, &difficulty, &partial.at)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return known, false, err
+	}
+	if err == nil && (!found || partial.at > known.at) {
+		partial.volume, partial.difficulty = volume != 0, difficulty != 0
+		return partial, true, nil
+	}
+	return known, found, nil
+}
+
 // reuseFreshKeywordMetrics completes, without a provider call, every item
-// whose shared term already has volume and difficulty from the last 30 days.
+// whose shared term already has a complete answer from the last 30 days.
 // Forced jobs reuse nothing. Returns how many items still need fetching.
 func reuseFreshKeywordMetrics(db *sql.DB, job *keywordMetricJob, locationID int64) (int, error) {
 	var force int
@@ -434,49 +477,54 @@ func reuseFreshKeywordMetrics(db *sql.DB, job *keywordMetricJob, locationID int6
 	if force == 0 {
 		cutoff := time.Now().Add(-defaultFetchMaxAge[fetchKindKeywordMetrics]).Unix()
 		rows, err := db.Query(
-			`SELECT ji.id, k.term_id,
-			        (SELECT m.id FROM keyword_metrics m
-			          WHERE m.term_id = k.term_id AND m.location_id = ? AND m.provider = ?
-			            AND m.volume IS NOT NULL AND m.difficulty IS NOT NULL AND m.ts >= ?
-			          ORDER BY m.ts DESC, m.id DESC LIMIT 1)
+			`SELECT ji.id, k.term_id
 			   FROM keyword_metric_job_items ji JOIN keywords k ON k.id = ji.keyword_id
 			  WHERE ji.job_id = ? AND (ji.volume_done = 0 OR ji.difficulty_done = 0)
-			    AND k.term_id IS NOT NULL`,
-			locationID, job.Provider, cutoff, job.ID)
+			    AND k.term_id IS NOT NULL`, job.ID)
 		if err != nil {
 			return 0, err
 		}
-		type reuse struct{ itemID, termID, metricID int64 }
-		var reused []reuse
+		type candidate struct{ itemID, termID int64 }
+		var candidates []candidate
 		for rows.Next() {
-			var r reuse
-			var metricID sql.NullInt64
-			if err := rows.Scan(&r.itemID, &r.termID, &metricID); err != nil {
+			var c candidate
+			if err := rows.Scan(&c.itemID, &c.termID); err != nil {
 				rows.Close()
 				return 0, err
 			}
-			if metricID.Valid {
-				r.metricID = metricID.Int64
-				reused = append(reused, r)
-			}
+			candidates = append(candidates, c)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return 0, err
 		}
 		now := time.Now().Unix()
-		for _, r := range reused {
-			if _, err := db.Exec(
-				`UPDATE keyword_metric_job_items
-				    SET metric_snapshot_id = ?, volume_done = 1, difficulty_done = 1,
-				        volume_unavailable = 0, difficulty_unavailable = 0,
-				        last_error = '', updated_at = ?
-				  WHERE id = ?`, r.metricID, now, r.itemID); err != nil {
+		reused := 0
+		for _, c := range candidates {
+			known, ok, err := knownKeywordMetrics(db, c.termID, locationID, job.Provider)
+			if err != nil {
 				return 0, err
 			}
-			logSpend(db, job.ProjectID, fetchKindKeywordMetrics, job.Provider, keyPair(r.termID, locationID), 1, true, nil)
+			if !ok || known.at < cutoff {
+				continue
+			}
+			var snapshot any
+			if known.metricID != 0 {
+				snapshot = known.metricID
+			}
+			if _, err := db.Exec(
+				`UPDATE keyword_metric_job_items
+				    SET metric_snapshot_id = ?, volume_done = ?, difficulty_done = ?,
+				        volume_unavailable = ?, difficulty_unavailable = ?, reused = 1,
+				        last_error = '', updated_at = ?
+				  WHERE id = ?`, snapshot, boolInt(known.volume), boolInt(known.difficulty),
+				boolInt(!known.volume), boolInt(!known.difficulty), now, c.itemID); err != nil {
+				return 0, err
+			}
+			reused++
+			logSpend(db, job.ProjectID, fetchKindKeywordMetrics, job.Provider, keyPair(c.termID, locationID), 1, true, nil)
 		}
-		if len(reused) > 0 {
+		if reused > 0 {
 			refreshKeywordMetricJobCounts(db, job.ID)
 		}
 	}
@@ -890,8 +938,8 @@ func resetUnavailableKeywordMetricFields(db *sql.DB, jobID int64) error {
 		`UPDATE keyword_metric_job_items
 		    SET volume_unavailable = CASE WHEN volume_done = 0 THEN 0 ELSE volume_unavailable END,
 		        difficulty_unavailable = CASE WHEN difficulty_done = 0 THEN 0 ELSE difficulty_unavailable END,
-		        last_error = '', updated_at = ?
-		  WHERE job_id = ?`, time.Now().Unix(), jobID)
+		        reused = 0, last_error = '', updated_at = ?
+		  WHERE job_id = ? AND (volume_done = 0 OR difficulty_done = 0)`, time.Now().Unix(), jobID)
 	return err
 }
 
@@ -918,8 +966,8 @@ func resumeKeywordMetricJob(db *sql.DB, pid string, jobID int64) (bool, error) {
 		`UPDATE keyword_metric_job_items
 		    SET volume_unavailable = CASE WHEN volume_done = 0 THEN 0 ELSE volume_unavailable END,
 		        difficulty_unavailable = CASE WHEN difficulty_done = 0 THEN 0 ELSE difficulty_unavailable END,
-		        last_error = '', updated_at = ?
-		  WHERE job_id = ?`, now, jobID); err != nil {
+		        reused = 0, last_error = '', updated_at = ?
+		  WHERE job_id = ? AND (volume_done = 0 OR difficulty_done = 0)`, now, jobID); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {

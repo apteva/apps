@@ -23,6 +23,10 @@ const (
 
 const defaultTrackingFrequency = "daily"
 
+// budgetBlockedPrefix starts the tracker error of a check the monthly budget
+// stopped; saving a new budget looks it up.
+const budgetBlockedPrefix = "monthly SERP budget"
+
 type rankTrackingSettings struct {
 	ProjectID        string  `json:"project_id"`
 	Enabled          bool    `json:"enabled"`
@@ -85,10 +89,10 @@ type refreshJob struct {
 }
 
 type dueTracker struct {
-	id, termID, locationID    int64
-	engine, provider, device  string
-	frequency                 string
-	dailyDepth, weeklyDepth   int
+	id, termID, locationID   int64
+	engine, provider, device string
+	frequency                string
+	dailyDepth, weeklyDepth  int
 }
 
 func (a *App) runRankTrackingScheduler(_ context.Context, ctx *sdk.AppCtx) error {
@@ -108,9 +112,8 @@ func (a *App) runRankTrackingScheduler(_ context.Context, ctx *sdk.AppCtx) error
 func (a *App) runRankTrackingCollector(_ context.Context, ctx *sdk.AppCtx) error {
 	pid := projectScope(ctx)
 	now := time.Now().UTC()
-	_, _ = ctx.AppDB().Exec(`UPDATE serp_refresh_jobs
-		SET status = 'failed', completed_at = ?, last_error = 'DataForSEO queue task timed out after 24 hours', updated_at = CURRENT_TIMESTAMP
-		WHERE status = 'submitted' AND submitted_at < ?`, now.Unix(), now.Add(-24*time.Hour).Unix())
+	failRefreshJobs(ctx.AppDB(), `status = 'submitted' AND submitted_at < ?`,
+		[]any{now.Add(-24 * time.Hour).Unix()}, "DataForSEO queue task timed out after 24 hours", now)
 	var submitted int
 	if err := ctx.AppDB().QueryRow(`SELECT COUNT(*) FROM serp_refresh_jobs WHERE created_by_project_id = ? AND status = 'submitted'`, pid).Scan(&submitted); err != nil {
 		return err
@@ -270,7 +273,7 @@ func createDueRefreshJobs(db *sql.DB, pid string, settings rankTrackingSettings,
 			continue
 		}
 		estimated := estimateStandardSERPCost(value.depth)
-		blockedText := fmt.Sprintf("monthly SERP budget of $%.2f reached", settings.MonthlyBudgetUSD)
+		blockedText := fmt.Sprintf(budgetBlockedPrefix+" of $%.2f reached", settings.MonthlyBudgetUSD)
 		var jobID int64
 		var status string
 		err := db.QueryRow(`SELECT id, status FROM serp_refresh_jobs
@@ -339,10 +342,51 @@ func createDueRefreshJobs(db *sql.DB, pid string, settings rankTrackingSettings,
 					return err
 				}
 			}
-			setTrackerSchedule(db, value.trackers, now, "")
+			jobError := ""
+			if status == "failed" {
+				_ = db.QueryRow(`SELECT last_error FROM serp_refresh_jobs WHERE id = ?`, jobID).Scan(&jobError)
+				jobError = trackingFailureText(jobError)
+			}
+			setTrackerSchedule(db, value.trackers, now, jobError)
 		}
 	}
 	return nil
+}
+
+func trackingFailureText(cause string) string {
+	if cause = strings.TrimSpace(cause); cause == "" {
+		cause = "provider check failed"
+	}
+	return "last check failed: " + cause
+}
+
+// failRefreshJobs marks jobs failed and shows the reason on every tracker
+// waiting for them, in each project that pays for or joined the check.
+func failRefreshJobs(db *sql.DB, where string, args []any, message string, now time.Time) []int64 {
+	ids := []int64{}
+	rows, err := db.Query(`SELECT id FROM serp_refresh_jobs WHERE `+where, args...)
+	if err != nil {
+		return ids
+	}
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		_, _ = db.Exec(`UPDATE serp_refresh_jobs SET status = 'failed', completed_at = ?, last_error = ?,
+			updated_at = CURRENT_TIMESTAMP WHERE id = ?`, now.Unix(), message, id)
+		_, _ = db.Exec(`UPDATE serp_trackers SET last_attempt_at = ?, last_error = ?, updated_at = CURRENT_TIMESTAMP
+			WHERE enabled = 1 AND id IN (
+			  SELECT t.id FROM serp_trackers t
+			    JOIN keywords k ON k.id = t.keyword_id
+			    JOIN serp_refresh_jobs j ON j.term_id = k.term_id AND j.provider = t.provider AND j.device = t.device
+			    JOIN serp_refresh_job_projects jp ON jp.job_id = j.id AND jp.project_id = t.project_id
+			   WHERE j.id = ? AND jp.role IN ('payer', 'joined'))`, now.Unix(), trackingFailureText(message), id)
+	}
+	return ids
 }
 
 // projectTrackingCommitted is what a project has spent or committed to
@@ -495,20 +539,7 @@ func submitPendingRefreshJobs(ctx *sdk.AppCtx, pid string, now time.Time) error 
 // failPendingRefreshJobs gives up on jobs that never reached the provider.
 // Nothing was spent, so the payer's committed amount is refunded.
 func failPendingRefreshJobs(db *sql.DB, where string, args []any, message string, now time.Time) {
-	ids := []int64{}
-	rows, err := db.Query(`SELECT id FROM serp_refresh_jobs WHERE provider_task_id = '' AND `+where, args...)
-	if err == nil {
-		for rows.Next() {
-			var id int64
-			if rows.Scan(&id) == nil {
-				ids = append(ids, id)
-			}
-		}
-		rows.Close()
-	}
-	for _, id := range ids {
-		_, _ = db.Exec(`UPDATE serp_refresh_jobs SET status = 'failed', completed_at = ?, last_error = ?,
-			updated_at = CURRENT_TIMESTAMP WHERE id = ?`, now.Unix(), message, id)
+	for _, id := range failRefreshJobs(db, `provider_task_id = '' AND `+where, args, message, now) {
 		_, _ = db.Exec(`UPDATE serp_refresh_job_projects SET charged_usd = 0 WHERE job_id = ?`, id)
 	}
 }
@@ -992,8 +1023,10 @@ func (a *App) handleRankTrackingSettings(w http.ResponseWriter, r *http.Request)
 			_, _ = ctx.AppDB().Exec(`DELETE FROM serp_refresh_job_projects
 				WHERE project_id = ? AND role = 'budget_blocked'
 				  AND job_id IN (SELECT id FROM serp_refresh_jobs WHERE observed_date >= ?)`, pid, time.Now().UTC().Format("2006-01-02"))
+			// Only trackers the old budget blocked run again. Every other tracker
+			// keeps its schedule, so saving settings never buys extra checks.
 			_, _ = ctx.AppDB().Exec(`UPDATE serp_trackers SET next_run_at = 0, updated_at = CURRENT_TIMESTAMP
-				WHERE project_id = ? AND enabled = 1`, pid)
+				WHERE project_id = ? AND enabled = 1 AND last_error LIKE ?`, pid, budgetBlockedPrefix+"%")
 		}
 	} else if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

@@ -183,28 +183,32 @@ func normalizeProviderKeywordIdea(raw map[string]any, source string) map[string]
 	cpc := numberAny(raw["cpc"])
 	intent := firstString(raw, "intent")
 	features := raw["serpFeatures"]
-	if nested, ok := raw["keyword_data"].(map[string]any); ok {
-		if keyword == "" {
-			keyword = normaliseKeyword(firstString(nested, "keyword"))
+	// Keyword ideas carry keyword_info at the top level; ranked keywords wrap
+	// the same fields in keyword_data.
+	nested, ok := raw["keyword_data"].(map[string]any)
+	if !ok {
+		nested = raw
+	}
+	if keyword == "" {
+		keyword = normaliseKeyword(firstString(nested, "keyword"))
+	}
+	if info, ok := nested["keyword_info"].(map[string]any); ok {
+		if volume == nil {
+			volume = numberAny(info["search_volume"])
 		}
-		if info, ok := nested["keyword_info"].(map[string]any); ok {
-			if volume == nil {
-				volume = numberAny(info["search_volume"])
-			}
-			if cpc == nil {
-				cpc = numberAny(info["cpc"])
-			}
+		if cpc == nil {
+			cpc = numberAny(info["cpc"])
 		}
-		if props, ok := nested["keyword_properties"].(map[string]any); ok && difficulty == nil {
-			difficulty = numberAny(props["keyword_difficulty"])
-		}
-		if intentInfo, ok := nested["search_intent_info"].(map[string]any); ok && intent == "" {
-			intent = firstString(intentInfo, "main_intent")
-		}
-		if features == nil {
-			if serpInfo, ok := nested["serp_info"].(map[string]any); ok {
-				features = serpInfo["serp_item_types"]
-			}
+	}
+	if props, ok := nested["keyword_properties"].(map[string]any); ok && difficulty == nil {
+		difficulty = numberAny(props["keyword_difficulty"])
+	}
+	if intentInfo, ok := nested["search_intent_info"].(map[string]any); ok && intent == "" {
+		intent = firstString(intentInfo, "main_intent")
+	}
+	if features == nil {
+		if serpInfo, ok := nested["serp_info"].(map[string]any); ok {
+			features = serpInfo["serp_item_types"]
 		}
 	}
 	if keyword == "" {

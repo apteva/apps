@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.2
+
+- Read search volume, difficulty and CPC from DataForSEO's nested ranked-keyword
+  and keyword-idea fields. They were dropped before, so terms found through a
+  domain refresh stayed blank. Existing blank rows fill in on the next refresh.
+- Do not buy metrics again within 30 days when the provider answered that it has
+  no volume or difficulty for a keyword. `force` still asks again.
+- Show the newest known value of each metric. A later partial or empty answer no
+  longer hides an older value, also in content opportunities.
+- Saving rank-tracking settings no longer schedules every tracker to run at once;
+  only trackers the old budget blocked run again.
+- Show a failed rank check, with its reason, on every tracker waiting for it.
+- `keywords_list` and `entities_list` accept `offset` and up to 1,000 rows. A
+  limit above the maximum returns the maximum instead of 200.
+- Panel: load every keyword, default to the project's usual locale (then United
+  States English) instead of the first in the alphabet, line up the Explorer
+  tables, ask before removing or refreshing everything, and show failed adds
+  and removes.
+
 ## 0.8.1
 
 - In a global install, reject project-data tools and routes called without a

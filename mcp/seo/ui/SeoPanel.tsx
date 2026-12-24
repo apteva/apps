@@ -343,6 +343,7 @@ interface ProviderStatus {
 }
 
 const API = "/api/apps/seo";
+const keywordPageSize = 1000;
 const engines: { id: SearchEngine; label: string }[] = [
   { id: "google", label: "Google" },
   { id: "youtube", label: "YouTube" },
@@ -394,6 +395,24 @@ const spendKindLabels: Record<string, string> = {
   keyword_ideas: "Keyword ideas",
   keyword_metrics: "Keyword metrics",
 };
+
+// preferredLocation picks the default locale for paid searches: the one this
+// project uses most, then United States English. The list is alphabetical, so
+// its first entry is never a sensible default.
+function preferredLocation(available: SEOLocation[], all: Map<number, SEOLocation>, usedIds: (number | undefined)[]): SEOLocation | undefined {
+  const counts = new Map<string, number>();
+  const localeKey = (l: SEOLocation) => `${l.country_iso || l.location_name}/${l.language_code}`;
+  for (const id of usedIds) {
+    const used = id ? all.get(id) : undefined;
+    if (used) counts.set(localeKey(used), (counts.get(localeKey(used)) || 0) + 1);
+  }
+  let best: SEOLocation | undefined;
+  for (const l of available) {
+    const count = counts.get(localeKey(l)) || 0;
+    if (count > 0 && (!best || count > (counts.get(localeKey(best)) || 0))) best = l;
+  }
+  return best || available.find((l) => l.country_iso === "US" && l.language_code === "en");
+}
 
 function date(ts?: number): string {
   if (!ts) return "-";
@@ -452,6 +471,27 @@ function pageSummaries(rankings: Ranking[]): PageRankingSummary[] {
     map.set(url, existing);
   }
   return Array.from(map.values()).sort((a, b) => (a.bestRank || 9999) - (b.bestRank || 9999));
+}
+
+// ConfirmButton asks once more before removing something.
+function ConfirmButton(props: { label: string; confirmLabel: string; disabled?: boolean; onConfirm(): void }) {
+  const [asking, setAsking] = useState(false);
+  if (!asking) {
+    return <button type="button" className={buttonCls} disabled={props.disabled} onClick={() => setAsking(true)}>{props.label}</button>;
+  }
+  return (
+    <span className="inline-flex items-center gap-2">
+      <button
+        type="button"
+        className="px-3 py-1.5 rounded border border-red-500/30 bg-red-500/10 text-red-300 disabled:opacity-50"
+        disabled={props.disabled}
+        onClick={() => { setAsking(false); props.onConfirm(); }}
+      >
+        {props.confirmLabel}
+      </button>
+      <button type="button" className={buttonCls} onClick={() => setAsking(false)}>Cancel</button>
+    </span>
+  );
 }
 
 export default function SeoPanel({ projectId, installId }: NativePanelProps) {
@@ -581,13 +621,19 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
   }, [callTool, provider]);
 
   const reloadKeywords = useCallback(async (signal?: AbortSignal) => {
-    const rows = await callTool<Keyword[]>("keywords_list", {
-      ...(provider ? { provider } : {}),
-      search_engine: searchEngine,
-      limit: 300,
-    }, signal);
-    setKeywords(rows || []);
-    setSelectedKeyword((cur) => (rows?.find((r) => r.id === cur?.id) || rows?.[0] || null));
+    const rows: Keyword[] = [];
+    for (;;) {
+      const page = await callTool<Keyword[]>("keywords_list", {
+        ...(provider ? { provider } : {}),
+        search_engine: searchEngine,
+        limit: keywordPageSize,
+        offset: rows.length,
+      }, signal);
+      rows.push(...(page || []));
+      if (!page || page.length < keywordPageSize) break;
+    }
+    setKeywords(rows);
+    setSelectedKeyword((cur) => (rows.find((r) => r.id === cur?.id) || rows[0] || null));
   }, [callTool, provider, searchEngine]);
 
   const reloadEntities = useCallback(async (signal?: AbortSignal) => {
@@ -771,7 +817,36 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     return m;
   }, [locations]);
 
-  const defaultLocation = filteredLocations[0] || locations[0];
+  const usedLocationIds = useMemo(
+    () => [...keywords.map((k) => k.location_id), ...domains.filter((d) => !isCompetitorDomain(d)).map((d) => d.default_location_id)],
+    [domains, keywords],
+  );
+  const defaultLocation = useMemo(
+    () => preferredLocation(filteredLocations, locationById, usedLocationIds),
+    [filteredLocations, locationById, usedLocationIds],
+  );
+  const defaultGoogleLocation = useMemo(
+    () => preferredLocation(
+      locations.filter((l) => l.search_engine === "google" && (!provider || l.provider === provider)), locationById, usedLocationIds,
+    ),
+    [locationById, locations, provider, usedLocationIds],
+  );
+
+  // attempt shows a failed add or remove in the error banner. It returns
+  // false so forms keep what was typed.
+  async function attempt(action: () => Promise<void>): Promise<boolean> {
+    setErr("");
+    setBusy(true);
+    try {
+      await action();
+      return true;
+    } catch (e) {
+      setErr((e as Error).message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
 
   const pushActivity = useCallback((message: string) => {
     const stamp = new Date().toLocaleTimeString();
@@ -797,7 +872,8 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     setBusy(true);
     setErr("");
     try {
-      const loc = domain.default_location_id || locations.find((l) => l.search_engine === "google" && (!provider || l.provider === provider))?.id;
+      const loc = domain.default_location_id || defaultGoogleLocation?.id;
+      if (!loc) throw new Error("Choose a search location for this domain first, or sync locations in Settings.");
       const params = {
         ...(loc ? { location_id: String(loc) } : {}),
         ...(provider ? { provider } : {}),
@@ -1175,16 +1251,17 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
           onSelectRankURL={setSelectedRankURL}
           keywords={keywords}
           onSelect={setSelectedDomain}
-          onAdd={async (host, label, locationId) => {
+          defaultLocation={defaultGoogleLocation}
+          onAdd={(host, label, locationId) => attempt(async () => {
             const d = await callTool<Domain>("domains_add", { ...(provider ? { provider } : {}), host, label, location_id: locationId, search_engine: "google" });
             await reloadDomains();
             setSelectedDomain(d);
-          }}
-          onRemove={async (id) => {
+          })}
+          onRemove={(id) => attempt(async () => {
             await callTool("domains_remove", { id });
             setSelectedDomain(null);
             await reloadDomains();
-          }}
+          })}
           onRefresh={refreshDomain}
           onBrowseBacklinks={browseBacklinks}
           locationById={locationById}
@@ -1214,6 +1291,7 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
               serpResults={serpResults}
               keywordIdeas={keywordIdeas}
               opportunities={opportunities}
+              defaultLocation={defaultLocation}
               onSync={syncLocations}
               onSearch={runSerp}
               onIdeas={findIdeas}
@@ -1228,7 +1306,7 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
               locationById={locationById}
               busy={busy}
               onSelect={setSelectedEntity}
-              onAdd={async (payload) => {
+              onAdd={(payload) => attempt(async () => {
                 const entity = await callTool<SearchEntity>("entities_add", {
                   ...(provider ? { provider } : {}),
                   search_engine: searchEngine,
@@ -1240,12 +1318,12 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
                 });
                 await reloadEntities();
                 setSelectedEntity(entity);
-              }}
-              onRemove={async (id) => {
+              })}
+              onRemove={(id) => attempt(async () => {
                 await callTool("entities_remove", { id });
                 setSelectedEntity(null);
                 await reloadEntities();
-              }}
+              })}
             />
           )}
         </div>
@@ -1272,16 +1350,17 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
           trackingSettings={trackingSettings}
           searchEngine={searchEngine}
           onSelect={setSelectedKeyword}
-          onAdd={async (text, locationId) => {
+          defaultLocation={defaultLocation}
+          onAdd={(text, locationId) => attempt(async () => {
             const k = await callTool<Keyword>("keywords_add", { ...(provider ? { provider } : {}), text, location_id: locationId, search_engine: searchEngine });
             await reloadKeywords();
             setSelectedKeyword(k);
-          }}
-          onRemove={async (id) => {
+          })}
+          onRemove={(id) => attempt(async () => {
             await callTool("keywords_remove", { id });
             setSelectedKeyword(null);
             await reloadKeywords();
-          }}
+          })}
           onRefresh={refreshKeyword}
           onRefreshAll={refreshAllKeywordMetrics}
           onRefreshSERP={refreshKeywordSERP}
@@ -1299,6 +1378,7 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
         <LibraryView
           callTool={callTool}
           locations={locations}
+          defaultLocation={defaultGoogleLocation}
           searchEngine={searchEngine}
           busy={busy}
           onAdded={async (message) => {
@@ -1650,6 +1730,7 @@ function LibraryView(props: {
   locations: SEOLocation[];
   searchEngine: SearchEngine;
   busy: boolean;
+  defaultLocation?: SEOLocation;
   onAdded(message: string): Promise<void>;
   onError(message: string): void;
 }) {
@@ -1730,7 +1811,11 @@ function LibraryView(props: {
   async function trackHost(row: LibraryHost) {
     setLoading(true);
     try {
-      await callTool<Domain>("domains_add", { host: row.host, search_engine: "google" });
+      await callTool<Domain>("domains_add", {
+        host: row.host,
+        search_engine: "google",
+        ...(props.defaultLocation ? { location_id: props.defaultLocation.id } : {}),
+      });
       await props.onAdded(`Tracking ${row.host} from the library`);
       await search();
     } catch (e) {
@@ -1909,28 +1994,21 @@ function DiscoverView(props: {
   serpResults: SearchRanking[];
   keywordIdeas: KeywordIdea[];
   opportunities: ContentOpportunity[];
+  defaultLocation?: SEOLocation;
   onSync(): Promise<void>;
   onSearch(keyword: string, locationId: number, depth: number): Promise<void>;
   onIdeas(seedKeywords: string[], locationId: number, limit: number, refresh: boolean): Promise<void>;
 }) {
   const [keyword, setKeyword] = useState("");
   const [seedText, setSeedText] = useState("");
-  const [locationId, setLocationId] = useState<number | "">("");
+  const [chosenLocationId, setLocationId] = useState<number | "">("");
+  // Follows the project's usual locale until one is picked here.
+  const locationId = props.locations.some((l) => l.id === chosenLocationId) ? chosenLocationId : props.defaultLocation?.id ?? "";
   const [depth, setDepth] = useState(20);
   const [refreshIdeas, setRefreshIdeas] = useState(true);
   const selectedLocation = locationId === "" ? undefined : props.locations.find((l) => l.id === Number(locationId));
   const seeds = seedText.split(/\n|,/).map((s) => s.trim()).filter(Boolean);
   const canRun = locationId !== "" && props.locations.length > 0;
-
-  useEffect(() => {
-    if (props.locations.length === 0) {
-      if (locationId !== "") setLocationId("");
-      return;
-    }
-    if (locationId === "" || !props.locations.some((l) => l.id === Number(locationId))) {
-      setLocationId(props.locations[0].id);
-    }
-  }, [locationId, props.locations]);
 
   return (
     <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[420px_minmax(0,1fr)]">
@@ -2023,7 +2101,6 @@ function IdeasTable({ ideas }: { ideas: KeywordIdea[] }) {
           <thead className="bg-surface-2 text-text-dim">
             <tr>
               <th className="text-left font-medium px-3 py-2">Keyword</th>
-              <th className="text-left font-medium px-3 py-2">Locale</th>
               <th className="text-left font-medium px-3 py-2 w-24">Score</th>
               <th className="text-left font-medium px-3 py-2">Examples</th>
             </tr>
@@ -2054,6 +2131,7 @@ function OpportunitiesTable({ rows }: { rows: ContentOpportunity[] }) {
           <thead className="bg-surface-2 text-text-dim">
             <tr>
               <th className="text-left font-medium px-3 py-2">Keyword</th>
+              <th className="text-left font-medium px-3 py-2">Locale</th>
               <th className="text-left font-medium px-3 py-2 w-24">Score</th>
               <th className="text-left font-medium px-3 py-2 w-28">Top 10</th>
               <th className="text-left font-medium px-3 py-2">Top Titles</th>
@@ -2130,8 +2208,8 @@ function EntitiesView(props: {
   locationById: Map<number, SEOLocation>;
   busy: boolean;
   onSelect(e: SearchEntity): void;
-  onAdd(payload: { entityType: string; identifier: string; label: string; url: string; locationId?: number }): Promise<void>;
-  onRemove(id: number): Promise<void>;
+  onAdd(payload: { entityType: string; identifier: string; label: string; url: string; locationId?: number }): Promise<boolean>;
+  onRemove(id: number): Promise<boolean>;
 }) {
   const [entityType, setEntityType] = useState(props.searchEngine === "youtube" ? "channel" : "domain");
   const [identifier, setIdentifier] = useState("");
@@ -2162,13 +2240,14 @@ function EntitiesView(props: {
           className="p-4 border-b border-border space-y-2"
           onSubmit={async (e) => {
             e.preventDefault();
-            await props.onAdd({
+            const added = await props.onAdd({
               entityType,
               identifier,
               label,
               url,
               locationId: locationId === "" ? undefined : Number(locationId),
             });
+            if (!added) return;
             setIdentifier("");
             setLabel("");
             setURL("");
@@ -2208,7 +2287,7 @@ function EntitiesView(props: {
                 <h2 className="text-xl font-semibold">{props.selected.label || props.selected.identifier}</h2>
                 <div className="text-sm text-text-dim">{props.selected.search_engine} - {props.selected.entity_type} - {localeLabel(selectedLoc)}</div>
               </div>
-              <button className={buttonCls} disabled={props.busy} onClick={() => props.onRemove(props.selected!.id)}>Remove</button>
+              <ConfirmButton key={props.selected.id} label="Remove" confirmLabel="Confirm remove" disabled={props.busy} onConfirm={() => void props.onRemove(props.selected!.id)} />
             </div>
             <SERPResultsTable rows={props.rankings} />
           </div>
@@ -2234,8 +2313,9 @@ function DomainsView(props: {
   selectedRankURL: string | null;
   onSelectRankURL(url: string): void;
   onSelect(d: Domain): void;
-  onAdd(host: string, label: string, locationId?: number): Promise<void>;
-  onRemove(id: number): Promise<void>;
+  defaultLocation?: SEOLocation;
+  onAdd(host: string, label: string, locationId?: number): Promise<boolean>;
+  onRemove(id: number): Promise<boolean>;
   onRefresh(d: Domain, backlinks?: boolean): Promise<void>;
   onBrowseBacklinks(domainId: number, args: BacklinkBrowseArgs): Promise<BacklinkPage>;
   locationById: Map<number, SEOLocation>;
@@ -2275,7 +2355,7 @@ function DomainsView(props: {
               <h2 className="font-semibold">Domain explorer</h2>
               <div className="text-xs text-text-dim">{fmt(props.domains.length)} cached domains</div>
             </div>
-            <button type="button" className={primaryBtn} onClick={() => setShowAdd((value) => !value)}>{showAdd ? "Cancel" : "Add domain"}</button>
+            <button type="button" className={primaryBtn} onClick={() => { if (!showAdd && locationId === "" && props.defaultLocation) setLocationId(props.defaultLocation.id); setShowAdd(!showAdd); }}>{showAdd ? "Cancel" : "Add domain"}</button>
           </div>
           <input className={inputCls} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Find a domain" autoFocus />
           <div className="grid grid-cols-3 rounded border border-border overflow-hidden text-xs">
@@ -2293,7 +2373,7 @@ function DomainsView(props: {
             className="p-4 border-b border-border space-y-3 bg-surface-1"
             onSubmit={async (event) => {
               event.preventDefault();
-              await props.onAdd(host, label, locationId === "" ? undefined : Number(locationId));
+              if (!await props.onAdd(host, label, locationId === "" ? undefined : Number(locationId))) return;
               setHost("");
               setLabel("");
               setShowAdd(false);
@@ -2355,7 +2435,7 @@ function DomainsView(props: {
               <div className="flex flex-wrap gap-2">
                 <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefresh(props.selected!)}>Refresh metrics</button>
                 <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefresh(props.selected!, true)}>Refresh backlinks</button>
-                <button className={buttonCls} disabled={props.busy} onClick={() => props.onRemove(props.selected!.id)}>Remove</button>
+                <ConfirmButton key={props.selected.id} label="Remove" confirmLabel="Confirm remove" disabled={props.busy} onConfirm={() => void props.onRemove(props.selected!.id)} />
               </div>
             </div>
             <div className="border-b border-border flex gap-5">
@@ -2926,8 +3006,9 @@ function KeywordsView(props: {
   trackingSettings: RankTrackingSettings;
   searchEngine: SearchEngine;
   onSelect(k: Keyword): void;
-  onAdd(text: string, locationId: number): Promise<void>;
-  onRemove(id: number): Promise<void>;
+  defaultLocation?: SEOLocation;
+  onAdd(text: string, locationId: number): Promise<boolean>;
+  onRemove(id: number): Promise<boolean>;
   onRefresh(k: Keyword): Promise<void>;
   onRefreshAll(): Promise<void>;
   onRefreshSERP(k: Keyword): Promise<void>;
@@ -2964,7 +3045,7 @@ function KeywordsView(props: {
         <div className="p-4 border-b border-border space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div><div className="font-medium">Tracked keywords</div><div className="text-xs text-text-dim">{fmt(props.keywords.length)} {props.searchEngine} keywords</div></div>
-            <button type="button" className={primaryBtn} onClick={() => setShowAdd((value) => !value)}>{showAdd ? "Cancel" : "Add keyword"}</button>
+            <button type="button" className={primaryBtn} onClick={() => { if (!showAdd && locationId === "" && props.defaultLocation) setLocationId(props.defaultLocation.id); setShowAdd(!showAdd); }}>{showAdd ? "Cancel" : "Add keyword"}</button>
           </div>
           <input className={inputCls} value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Find a keyword" />
         </div>
@@ -2974,7 +3055,7 @@ function KeywordsView(props: {
           onSubmit={async (e) => {
             e.preventDefault();
             if (locationId === "") return;
-            await props.onAdd(text, Number(locationId));
+            if (!await props.onAdd(text, Number(locationId))) return;
             setText("");
             setShowAdd(false);
           }}
@@ -2990,7 +3071,7 @@ function KeywordsView(props: {
         {props.searchEngine === "google" && props.keywords.length > 0 && (
           <div className="px-4 py-2 border-b border-border flex items-center justify-between gap-3">
             <span className="text-xs text-text-dim">Bulk action may use provider credit.</span>
-            <button type="button" className={buttonCls} disabled={props.busy} onClick={props.onRefreshAll}>Refresh metrics</button>
+            <ConfirmButton label="Refresh metrics" confirmLabel={`Refresh all ${fmt(props.keywords.length)}`} disabled={props.busy} onConfirm={() => void props.onRefreshAll()} />
           </div>
         )}
         <div className="flex-1 overflow-auto">
@@ -3021,7 +3102,7 @@ function KeywordsView(props: {
                   <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefresh(props.selected!)}>Refresh Metrics</button>
                 )}
                 <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefreshSERP(props.selected!)}>Refresh SERP</button>
-                <button className={buttonCls} disabled={props.busy} onClick={() => props.onRemove(props.selected!.id)}>Remove</button>
+                <ConfirmButton key={props.selected.id} label="Remove" confirmLabel="Confirm remove" disabled={props.busy} onConfirm={() => void props.onRemove(props.selected!.id)} />
               </div>
             </div>
             {props.searchEngine === "google" ? (

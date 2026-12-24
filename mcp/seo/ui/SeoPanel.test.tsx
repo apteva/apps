@@ -133,3 +133,78 @@ test("partial keyword refresh is successful and explains unavailable fields", as
   expect(container.textContent).toContain("difficulty unavailable from provider");
   expect(container.textContent).not.toContain("500:");
 });
+
+// React loads before happy-dom's globals exist, so DOM input events do not
+// reach onChange. Call the handler React attached instead.
+async function type(input: Element, value: string) {
+  const key = Object.keys(input).find((k) => k.startsWith("__reactProps$"))!;
+  await act(async () => { (input as any)[key].onChange({ target: { value } }); });
+}
+
+const locales = [
+  { id: 1, provider: "dataforseo", search_engine: "google", location_name: "Albania", country_iso: "AL", language_code: "sq" },
+  { id: 2, provider: "dataforseo", search_engine: "google", location_name: "United Kingdom", country_iso: "GB", language_code: "en" },
+  { id: 3, provider: "dataforseo", search_engine: "google", location_name: "United States", country_iso: "US", language_code: "en" },
+];
+
+test("explorer defaults to the project's usual locale, then US English", async () => {
+  delayed = (tool) => tool === "locations" ? Promise.resolve({ locations: locales })
+    : tool === "keywords_list" ? Promise.resolve([{ id: 1, text: "seo", location_id: 2, search_engine: "google" }]) : undefined;
+  await mount();
+  await click("Explorer");
+  expect((container.querySelector("select") as HTMLSelectElement).value).toBe("2");
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  delayed = (tool) => tool === "locations" ? Promise.resolve({ locations: locales }) : tool === "keywords_list" ? Promise.resolve([]) : undefined;
+  await mount();
+  await click("Explorer");
+  expect((container.querySelector("select") as HTMLSelectElement).value).toBe("3");
+});
+
+test("keyword list loads every page", async () => {
+  delayed = (tool, args) => tool === "keywords_list" ? Promise.resolve(
+    Array.from({ length: args.offset === 0 ? 1000 : 5 }, (_, i) => ({ id: args.offset + i + 1, text: `k${args.offset + i}`, location_id: 1, search_engine: "google" })),
+  ) : undefined;
+  await mount();
+  expect(requests.filter((r) => r.tool === "keywords_list").map((r) => r.args.offset)).toContain(1000);
+  await click("Keywords");
+  expect(container.textContent).toContain("1,005 google keywords");
+});
+
+test("explorer tables have as many headings as cells", async () => {
+  delayed = (tool) => tool === "locations" ? Promise.resolve({ locations: locales })
+    : tool === "content_opportunities" ? Promise.resolve({ items: [{ provider: "dataforseo", location_id: 3, keyword: "k", location_name: "United States", metrics_status: "available", opportunity_score: 80, top10_count: 1, result_count: 2 }] })
+    : tool === "keyword_ideas" ? Promise.resolve({ items: [{ keyword: "idea", volume: 700, difficulty: 22, cpc: 1.5, term_id: 9, in_project: false }] }) : undefined;
+  await mount();
+  await click("Explorer");
+  await type(container.querySelector("textarea")!, "seed");
+  await click("Find Ideas");
+  const tables = Array.from(container.querySelectorAll("table"));
+  expect(tables.length).toBe(2);
+  for (const table of tables) {
+    expect(table.querySelectorAll("tbody tr:first-child td").length).toBe(table.querySelectorAll("thead th").length);
+  }
+});
+
+test("removing asks first and a failure is shown", async () => {
+  delayed = (tool) => tool === "domains_remove" ? Promise.reject(new Error("remove failed")) : undefined;
+  await mount();
+  await click("Domains");
+  await click("Remove");
+  expect(requests.some((r) => r.tool === "domains_remove")).toBe(false);
+  await click("Confirm remove");
+  expect(requests.some((r) => r.tool === "domains_remove")).toBe(true);
+  expect(container.textContent).toContain("remove failed");
+});
+
+test("a failed add keeps the form and shows the error", async () => {
+  delayed = (tool) => tool === "domains_add" ? Promise.reject(new Error("host is not valid")) : undefined;
+  await mount();
+  await click("Domains");
+  await click("Add domain");
+  const input = container.querySelector('input[placeholder="example.com"]') as HTMLInputElement;
+  await type(input, "bad host");
+  await click("Add site");
+  expect(container.textContent).toContain("host is not valid");
+  expect((container.querySelector('input[placeholder="example.com"]') as HTMLInputElement).value).toBe("bad host");
+});

@@ -107,11 +107,8 @@ func latestFetchAt(db sqlRunner, kind, key, provider, device string, depth int) 
 		if !ok {
 			return 0, false
 		}
-		_ = db.QueryRow(`SELECT MAX(ts) FROM keyword_metrics
-			WHERE term_id = ? AND location_id = ? AND provider = ?
-			  AND volume IS NOT NULL AND difficulty IS NOT NULL`,
-			termID, locationID, provider).Scan(&at)
-		return at.Int64, at.Valid
+		known, ok, err := knownKeywordMetrics(db, termID, locationID, provider)
+		return known.at, ok && err == nil
 	}
 	_ = db.QueryRow(`SELECT MAX(completed_at) FROM seo_fetches
 		WHERE kind = ? AND data_key = ? AND provider = ? AND device = ?

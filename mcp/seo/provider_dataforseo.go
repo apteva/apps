@@ -248,6 +248,15 @@ type dfsRankedKeywordItem struct {
 		CompetitionIndex  *int64   `json:"competition_index"`
 		CPC               *float64 `json:"cpc"`
 		KeywordDifficulty *int64   `json:"keyword_difficulty"`
+		// DataForSEO Labs nests the metrics; the flat fields above are kept
+		// for older responses.
+		KeywordInfo struct {
+			SearchVolume *int64   `json:"search_volume"`
+			CPC          *float64 `json:"cpc"`
+		} `json:"keyword_info"`
+		KeywordProperties struct {
+			KeywordDifficulty *int64 `json:"keyword_difficulty"`
+		} `json:"keyword_properties"`
 	} `json:"keyword_data"`
 	RankedSERPElement struct {
 		SEType       string   `json:"se_type"`
@@ -313,7 +322,10 @@ func refreshRankedKeywordsViaDataForSEO(ctx *sdk.AppCtx, connID int64, d *Domain
 		if keywordText == "" || rankURL == "" {
 			continue
 		}
-		termID, err := upsertRankedTerm(tx, "dataforseo", "google", keywordText, loc, d.privateScope, item.KeywordData.SearchVolume, item.KeywordData.KeywordDifficulty, item.KeywordData.CPC, item)
+		termID, err := upsertRankedTerm(tx, "dataforseo", "google", keywordText, loc, d.privateScope,
+			firstInt64Ptr(item.KeywordData.KeywordInfo.SearchVolume, item.KeywordData.SearchVolume),
+			firstInt64Ptr(item.KeywordData.KeywordProperties.KeywordDifficulty, item.KeywordData.KeywordDifficulty),
+			firstFloat64Ptr(item.KeywordData.KeywordInfo.CPC, item.KeywordData.CPC), item)
 		if err != nil {
 			return rankedKeywordRefreshSummary{}, err
 		}
@@ -388,6 +400,9 @@ func upsertRankedTerm(tx *sql.Tx, provider, searchEngine, text string, loc *SEOL
 	if err != nil {
 		return 0, fmt.Errorf("upsert ranked keyword %q: %w", text, err)
 	}
+	if volume == nil && difficulty == nil && cpc == nil {
+		return termID, nil // an all-empty row would only hide older metrics
+	}
 	rawText, _ := json.Marshal(raw)
 	if _, err := tx.Exec(
 		`INSERT INTO keyword_metrics
@@ -435,6 +450,15 @@ func pagePathFromURL(raw string) string {
 		path += "?" + u.RawQuery
 	}
 	return path
+}
+
+func firstFloat64Ptr(xs ...*float64) *float64 {
+	for _, x := range xs {
+		if x != nil {
+			return x
+		}
+	}
+	return nil
 }
 
 func firstInt64Ptr(xs ...*int64) *int64 {
