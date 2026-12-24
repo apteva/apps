@@ -50,6 +50,7 @@ var manifestYAML []byte
 type App struct {
 	sweepCancel context.CancelFunc
 	sweepDone   chan struct{}
+	cleanupWake chan struct{} // objects to remove after a folder delete
 }
 
 func (a *App) Manifest() sdk.Manifest {
@@ -109,6 +110,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	sweepCtx, cancel := context.WithCancel(context.Background())
 	a.sweepCancel = cancel
 	a.sweepDone = make(chan struct{})
+	a.cleanupWake = make(chan struct{}, 1)
 	checksumDone := make(chan struct{})
 	go func() {
 		defer close(checksumDone)
@@ -135,6 +137,9 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 			select {
 			case <-sweepCtx.Done():
 				return
+			case <-a.cleanupWake:
+				drainBlobCleanup(sweepCtx, ctx)
+				continue
 			case <-t.C:
 			}
 			prepareBrowserUpload(sweepCtx, ctx, "")
@@ -1316,6 +1321,10 @@ func (a *App) httpFromURL(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleFolders(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPatch {
 		a.httpRenameFolder(w, r)
+		return
+	}
+	if r.Method == http.MethodDelete {
+		a.httpDeleteFolder(w, r)
 		return
 	}
 	if r.Method != http.MethodGet {

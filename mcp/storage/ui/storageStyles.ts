@@ -6,9 +6,14 @@ export const storageStyles = `
   .storage-scroll { container-type: inline-size; min-height: 0; flex: 1; overflow: auto; }
   .storage-table { width: 100%; table-layout: fixed; }
   .storage-table thead { position: sticky; top: 0; z-index: 1; background: var(--bg-card, Canvas); }
-  .storage-size, .storage-visibility, .storage-actions { width: 6rem; }
-  .storage-date { width: 10rem; }
-  @container (max-width: 41rem) { .storage-date { display: none; } }
+  .storage-size, .storage-visibility { width: 6rem; }
+  .storage-actions { width: 5.75rem; }
+  .storage-actions > div { display: flex; justify-content: flex-end; gap: .25rem; }
+  .storage-date { width: 12rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .storage-icon-button { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: .25rem; }
+  .storage-search { width: 12rem; }
+  @media (max-width: 48rem) { .storage-search { flex: 1 1 100%; } .storage-new-folder { flex: 1 1 5rem; min-width: 0; } }
+  @container (max-width: 43rem) { .storage-date { display: none; } }
   @container (max-width: 31rem) { .storage-visibility { display: none; } }
   @container (max-width: 23rem) { .storage-size { display: none; } }
   .storage-tile { display: grid; place-items: center; flex: none; width: 32px; height: 32px; overflow: hidden; }

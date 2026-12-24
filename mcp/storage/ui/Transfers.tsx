@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { abortUploadServer, simpleUploadCap, uploadResumable } from "./uploadResumable";
 import { selectDropped, selectFiles, selectFolder, selectionNotice, type UploadSelection } from "./uploadSelection";
 
@@ -49,63 +49,68 @@ export function formatSize(bytes: number): string {
   return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
 }
 
-export function useTransfers(projectId: string, installId: number, onIdle: () => void) {
-  const [jobs, setJobs] = useState<Transfer[]>([]);
-  const queue = useRef(new Map<number, Transfer>());
-  const nextId = useRef(0);
-  const active = useRef(new Set<number>());
-  const largeActive = useRef(false);
-  const session = useRef(0);
-  const publishTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [notice, setNotice] = useState<string>();
-  const mounted = useRef(true);
-  const onIdleRef = useRef(onIdle);
-  onIdleRef.current = onIdle;
-  const scope = { projectId, installId };
+/** One queue per project and install. It lives outside React, so uploads carry
+ *  on when someone opens another dashboard page and are listed on return. */
+class TransferQueue {
+  jobs: Transfer[] = [];
+  notice?: string;
+  /** Set by the open panel; runs whenever the queue runs dry. */
+  onIdle?: () => void;
+  private queue = new Map<number, Transfer>();
+  private nextId = 0;
+  private active = new Set<number>();
+  private largeActive = false;
+  private publishTimer: ReturnType<typeof setTimeout> | null = null;
+  private listeners = new Set<() => void>();
+  private revision = 0;
 
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      session.current++;
-      if (publishTimer.current) clearTimeout(publishTimer.current);
-      publishTimer.current = null;
-      for (const job of queue.current.values()) {
-        job.controller?.abort();
-        if (job.serverUploadId) void abortUploadServer(job.serverUploadId, { projectId, installId });
-      }
-      queue.current.clear();
-    };
-  }, [projectId, installId]);
+  constructor(private scope: { projectId: string; installId: number }) {}
 
-  function publish() {
-    if (publishTimer.current) clearTimeout(publishTimer.current);
-    publishTimer.current = null;
-    if (mounted.current) setJobs(Array.from(queue.current.values()));
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+  snapshot = () => this.revision;
+
+  pending(): boolean {
+    return Array.from(this.queue.values()).some((job) => job.status === "queued" || job.status === "active");
   }
 
-  function update(id: number, patch: Partial<Transfer>) {
-    const job = queue.current.get(id);
+  private publish = () => {
+    if (this.publishTimer) clearTimeout(this.publishTimer);
+    this.publishTimer = null;
+    this.jobs = Array.from(this.queue.values());
+    this.revision++;
+    for (const listener of this.listeners) listener();
+  };
+
+  private setNotice(notice?: string) {
+    this.notice = notice;
+    this.publish();
+  }
+
+  private update(id: number, patch: Partial<Transfer>) {
+    const job = this.queue.get(id);
     if (!job) return;
-    queue.current.set(id, { ...job, ...patch });
+    this.queue.set(id, { ...job, ...patch });
     // Parallel uploads report progress constantly; render them in batches.
-    publishTimer.current ??= setTimeout(publish, publishInterval);
+    this.publishTimer ??= setTimeout(this.publish, publishInterval);
   }
 
-  async function upload(job: Transfer, file: File) {
+  private async upload(job: Transfer, file: File) {
     const controller = new AbortController();
-    update(job.id, { status: "active", phase: "checking", controller });
+    this.update(job.id, { status: "active", phase: "checking", controller });
     let sampleAt = performance.now();
     let sampleBytes = 0;
     let speed = 0;
     let baseline = true;
     try {
       await uploadResumable(file, {
-        ...scope,
+        ...this.scope,
         folder: job.folder,
         signal: controller.signal,
-        onPhase: (phase) => update(job.id, { phase, speed: undefined }),
-        onUploadIdAssigned: (serverUploadId) => update(job.id, { serverUploadId }),
+        onPhase: (phase) => this.update(job.id, { phase, speed: undefined }),
+        onUploadIdAssigned: (serverUploadId) => this.update(job.id, { serverUploadId }),
         onProgress: (loaded) => {
           if (controller.signal.aborted) return;
           const now = performance.now();
@@ -120,99 +125,127 @@ export function useTransfers(projectId: string, installId: number, onIdle: () =>
             sampleAt = now;
             sampleBytes = loaded;
           }
-          update(job.id, { loaded, speed });
+          this.update(job.id, { loaded, speed });
         },
       });
-      update(job.id, { status: "completed", loaded: job.size, file: undefined, serverUploadId: undefined, controller: undefined });
+      this.update(job.id, { status: "completed", loaded: job.size, file: undefined, serverUploadId: undefined, controller: undefined });
     } catch (error) {
       if (controller.signal.aborted || (error as Error).name === "AbortError") {
-        update(job.id, { status: "cancelled", file: undefined, serverUploadId: undefined, controller: undefined });
+        this.update(job.id, { status: "cancelled", file: undefined, serverUploadId: undefined, controller: undefined });
       } else {
         // Keep the original File and its session so Retry can resume confirmed parts.
-        update(job.id, { status: "failed", error: (error as Error).message, controller: undefined });
+        this.update(job.id, { status: "failed", error: (error as Error).message, controller: undefined });
       }
     }
   }
 
-  function drain() {
-    for (const job of queue.current.values()) {
-      if (job.status !== "queued" || !job.file || active.current.has(job.id)) continue;
-      const limit = job.size > simpleUploadCap || largeActive.current ? 1 : maxParallelUploads;
-      if (active.current.size >= limit) break;
-      largeActive.current = job.size > simpleUploadCap;
-      active.current.add(job.id);
-      void upload(job, job.file).finally(() => {
-        active.current.delete(job.id);
-        if (!active.current.size) largeActive.current = false;
-        if (!mounted.current) return;
-        drain();
-        if (!active.current.size) onIdleRef.current();
+  private drain() {
+    for (const job of this.queue.values()) {
+      if (job.status !== "queued" || !job.file || this.active.has(job.id)) continue;
+      const limit = job.size > simpleUploadCap || this.largeActive ? 1 : maxParallelUploads;
+      if (this.active.size >= limit) break;
+      this.largeActive = job.size > simpleUploadCap;
+      this.active.add(job.id);
+      void this.upload(job, job.file).finally(() => {
+        this.active.delete(job.id);
+        if (!this.active.size) this.largeActive = false;
+        this.drain();
+        if (!this.active.size) this.onIdle?.();
       });
     }
   }
 
-  function add(selection: UploadSelection) {
-    setNotice(selectionNotice(selection));
+  add(selection: UploadSelection) {
+    this.notice = selectionNotice(selection);
     for (const { file, folder } of selection.items) {
-      const id = ++nextId.current;
-      queue.current.set(id, { id, file, name: file.name, size: file.size, loaded: 0, folder, status: "queued" });
+      const id = ++this.nextId;
+      this.queue.set(id, { id, file, name: file.name, size: file.size, loaded: 0, folder, status: "queued" });
     }
-    publish();
-    drain();
+    this.publish();
+    this.drain();
   }
 
   /** Must run inside the drop handler; see selectDropped. */
-  function addDropped(data: DataTransfer, folder: string) {
-    const current = session.current;
+  addDropped(data: DataTransfer, folder: string) {
     const selection = selectDropped(data, folder);
-    setNotice("Reading dropped items…");
-    void selection.then((result) => {
-      // The panel may have moved to another project while folders were read.
-      if (mounted.current && current === session.current) add(result);
-    });
+    this.setNotice("Reading dropped items…");
+    void selection.then((result) => this.add(result));
   }
 
-  function retry(id?: number) {
-    for (const job of queue.current.values()) {
+  retry(id?: number) {
+    for (const job of this.queue.values()) {
       if (job.status === "failed" && (id === undefined || job.id === id)) {
-        queue.current.set(job.id, { ...job, status: "queued", loaded: 0, speed: undefined, error: undefined });
+        this.queue.set(job.id, { ...job, status: "queued", loaded: 0, speed: undefined, error: undefined });
       }
     }
-    publish();
-    drain();
+    this.publish();
+    this.drain();
   }
 
-  function cancel(job: Transfer) {
-    const current = queue.current.get(job.id);
-    if (current?.status === "queued") {
-      if (current.serverUploadId) void abortUploadServer(current.serverUploadId, scope);
-      update(job.id, { status: "cancelled", file: undefined, serverUploadId: undefined });
-    } else if (current?.status === "active") {
-      current.controller?.abort();
+  cancel(id: number) {
+    const job = this.queue.get(id);
+    if (job?.status === "queued") {
+      if (job.serverUploadId) void abortUploadServer(job.serverUploadId, this.scope);
+      this.update(id, { status: "cancelled", file: undefined, serverUploadId: undefined });
+    } else if (job?.status === "active") {
+      job.controller?.abort();
       // The helper uses its own request to clean up an aborted multipart session.
-      publish();
+      this.publish();
     }
   }
 
-  function clear(status: "completed" | "cancelled") {
-    for (const job of queue.current.values()) {
-      if (job.status === status) queue.current.delete(job.id);
-    }
-    publish();
+  cancelAll() {
+    const jobs = Array.from(this.queue.values());
+    // Queued files first, so none of them starts when an active one stops.
+    for (const job of jobs) if (job.status === "queued") this.cancel(job.id);
+    for (const job of jobs) if (job.status === "active") this.cancel(job.id);
   }
 
-  function dismissFailed(id: number) {
-    const job = queue.current.get(id);
+  clear(status: "completed" | "cancelled") {
+    for (const job of this.queue.values()) {
+      if (job.status === status) this.queue.delete(job.id);
+    }
+    this.publish();
+  }
+
+  dismissFailed(id: number) {
+    const job = this.queue.get(id);
     if (job?.status !== "failed") return;
-    if (job.serverUploadId) void abortUploadServer(job.serverUploadId, scope);
-    queue.current.delete(id);
-    publish();
+    if (job.serverUploadId) void abortUploadServer(job.serverUploadId, this.scope);
+    this.queue.delete(id);
+    this.publish();
   }
-
-  return { jobs, notice, add, addDropped, retry, cancel, clear, dismissFailed };
 }
 
-export type TransferQueue = ReturnType<typeof useTransfers>;
+const queues = new Map<string, TransferQueue>();
+
+function transferQueue(projectId: string, installId: number): TransferQueue {
+  const key = `${projectId}:${installId}`;
+  let queue = queues.get(key);
+  if (!queue) {
+    queue = new TransferQueue({ projectId, installId });
+    queues.set(key, queue);
+  }
+  return queue;
+}
+
+// Closing or reloading the tab is the one thing that still stops uploads.
+window.addEventListener("beforeunload", (event) => {
+  if (Array.from(queues.values()).some((queue) => queue.pending())) event.preventDefault();
+});
+
+export function useTransfers(projectId: string, installId: number, onIdle: () => void) {
+  const queue = transferQueue(projectId, installId);
+  useSyncExternalStore(queue.subscribe, queue.snapshot);
+  const onIdleRef = useRef(onIdle);
+  onIdleRef.current = onIdle;
+  useEffect(() => {
+    const idle = () => onIdleRef.current();
+    queue.onIdle = idle;
+    return () => { if (queue.onIdle === idle) queue.onIdle = undefined; };
+  }, [queue]);
+  return queue;
+}
 
 const transferButton = "rounded border border-border px-3 py-1.5 hover:bg-bg-input focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
 
@@ -293,6 +326,7 @@ export function TransfersDialog({ queue, folder, onClose }: {
               <span role="status">{counts.completed} of {queue.jobs.length - counts.cancelled} files uploaded{counts.cancelled > 0 && ` · ${counts.cancelled} cancelled`}</span>
               <span className="text-text-muted">{speed ? `${formatSize(speed)}/s` : formatSize(loaded)}{eta > 0 && ` · ~${eta < 60 ? `${eta}s` : `${Math.ceil(eta / 60)} min`} left`}</span>
             </div>
+            {counts.active + counts.queued > 0 && <p className="text-xs text-text-muted">Uploads continue if you open another page. Keep this tab open.</p>}
             <progress aria-label="Upload bytes transferred" className="block h-2 w-full accent-accent" value={pct} max={100} />
           </div>
           <div className="flex flex-wrap items-center gap-1 text-xs" role="group" aria-label="Transfer status">
@@ -316,7 +350,7 @@ export function TransfersDialog({ queue, folder, onClose }: {
                 <span className={job.status === "failed" ? "text-red" : "text-text-muted"}>{transferStatus(job)}</span>
                 {(job.status === "active" || job.status === "queued") && <button type="button" className={transferButton}
                   aria-label={`Cancel ${job.name}`} disabled={job.controller?.signal.aborted}
-                  onClick={() => queue.cancel(job)}>Cancel</button>}
+                  onClick={() => queue.cancel(job.id)}>Cancel</button>}
                 {job.status === "failed" && <>
                   <button type="button" className={transferButton} aria-label={`Retry ${job.name}`}
                     onClick={() => { queue.retry(job.id); setFilter("active"); }}>Retry</button>
@@ -330,6 +364,7 @@ export function TransfersDialog({ queue, folder, onClose }: {
             </li>}
           </ul>
           <footer className="flex flex-wrap justify-end gap-2 text-xs">
+            {counts.active + counts.queued > 0 && <button type="button" className={`${transferButton} mr-auto`} onClick={() => queue.cancelAll()}>Cancel all</button>}
             {counts.cancelled > 0 && <button type="button" className={transferButton} onClick={() => queue.clear("cancelled")}>Clear cancelled</button>}
             {counts.completed > 0 && <button type="button" className={transferButton} onClick={() => queue.clear("completed")}>Clear completed</button>}
             {counts.failed > 0 && <button type="button" className={transferButton} onClick={() => { queue.retry(); setFilter("all"); }}>Retry failed</button>}
