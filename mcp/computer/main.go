@@ -568,9 +568,10 @@ func (a *App) MCPTools() []sdk.Tool {
 				"Use action=navigate with url for direct navigation, action=back for browser history, and action=reload to refresh the current page. Do not emulate these with Control+L, Alt+ArrowLeft, or F5. " +
 				"Use action=batch for a consequential click followed by wait_for so the declared external outcome is verified without risking a duplicate retry. Consequential clicks always return a lightweight SoM delta and action_dispatched/outcome_verified fields; outcome_verified remains false until an explicit wait condition proves the result. For action=screenshot OMIT observation; use annotate and include_som. Use compact=true for iterative observations, and observation=som_delta only for NON-screenshot post-action refreshes; batch keeps observation=screenshot as its compatibility default. Semantic labels and target ids become stale after page-changing actions and must be refreshed before reuse. Actions: screenshot, batch, navigate, back, reload, click, double_click, type, key, scroll, wait, wait_for, wait_for_stable, upload_file, select_option, set_checked, set_text, set_temporal, read_element, verify_input, video_frames. For uncertain writes, call verify_input with the returned recovery_id only when a success marker was declared before input. Never replay an uncertain write. " +
 				"Use action=read_element with selector to read an element's text, value, and visibility without changing the page (all=true returns up to 20 matches); sensitive inputs such as password fields never return a value. Page errors are read with browser_diagnostics on sessions opened with diagnostics=true. " +
+				"JavaScript dialogs are answered at once and listed in dialogs: alert and leave-page dialogs are accepted, confirm and prompt are dismissed. To accept one the task authorizes, repeat the click or key with dialog=accept (plus dialog_text for a prompt). " +
 				"To see what a video on the page shows, use action=video_frames with at_seconds (exact times) or every_seconds: it copies frames from the page's <video> at those times and returns them as images, even when a popup covers the player. Describe the frames right away; they are not kept in history. If it reports ambiguous_video, pass video_index from the listed candidates. " +
 				"Scroll regions include bounded content_hints naming controls in each panel, including below the viewport; use those hints to choose which panel to scroll. Snapshots include checked (true/false), indeterminate for mixed checkboxes, and current_value for ordinary form fields including time inputs. Use these values to verify configuration without repeating input; password values are omitted. " +
-				"Args: session_id, action, url? (navigate only), tab_id?, coordinate? (\"x,y\"), label? (Set-of-Mark label), target_id? (stable SoM target or scroll region), som_revision? (stale-target guard), selector? (CSS selector), expected_text? (click identity guard), expected_effect?, confirm_consequence?, expected_name?, expected_role?, checked?, source_url?, base64?, filename?, mime_type?, file_path?, text?, value?, texts?, values?, mode?, newline_mode?, key?, direction?, amount?, duration?, conditions?, match?, quiet_ms?, timeout_ms?, observation?, annotate? (screenshot only, default true). " +
+				"Args: session_id, action, url? (navigate only), tab_id?, coordinate? (\"x,y\"), label? (Set-of-Mark label), target_id? (stable SoM target or scroll region), som_revision? (stale-target guard), selector? (CSS selector), expected_text? (click identity guard), expected_effect?, confirm_consequence?, dialog? (accept|dismiss, click/key only), dialog_text?, expected_name?, expected_role?, checked?, source_url?, base64?, filename?, mime_type?, file_path?, text?, value?, texts?, values?, mode?, newline_mode?, key?, direction?, amount?, duration?, conditions?, match?, quiet_ms?, timeout_ms?, observation?, annotate? (screenshot only, default true). " +
 				"Screenshot and wait responses include media_embed_status=loading|loaded|rejected|unknown, visible player/iframe, thumbnail/duration/configuration evidence, explicit media error text, normalized provider/source when available, and draft_save_state. They highlight a visible media block even when a requested text condition did not match. Screenshot responses also include compact safety_targets and som_delta; pass include_som=true for every structured target. Ordinary actions return a compact summary plus screenshot_url instead of embedding duplicate image bytes. Full tabs and viewport metadata are available from browser_session.",
 			InputSchema: schemaObject(map[string]any{
 				"native_app":       map[string]any{"type": "string", "description": "Exact foreground app: Android package ID or iOS app label."},
@@ -619,6 +620,8 @@ func (a *App) MCPTools() []sdk.Tool {
 				"expected_text":       map[string]any{"type": "string", "description": "For click/double_click only; omit for upload_file (use expected_name with a fresh label/target_id instead). The intended exact accessible name is verified atomically at dispatch time along with loading/disabled state. Always pass it for clicks that save, submit, publish, delete, send, pay, or navigate. Required when a raw coordinate lands on a consequential control; recommended for label/target_id/selector clicks."},
 				"expected_effect":     map[string]any{"type": "string", "enum": []string{"navigation_only", "open_configuration", "save_draft", "immediate_external_commit", "scheduled_external_commit", "message_send", "financial_action", "delete", "permission_change", "account_change"}, "description": "For click/double_click only. State the intended semantic effect. Required when the live target is consequential; omit for ordinary clicks unless distinguishing navigation/configuration intent."},
 				"confirm_consequence": map[string]any{"type": "string", "enum": []string{"immediate_external_commit", "scheduled_external_commit", "message_send", "financial_action", "delete", "permission_change", "account_change"}, "description": "For a consequential click only. Explicitly repeat the exact expected_effect to acknowledge the externally visible or irreversible consequence. Omit for ordinary navigation/editing."},
+				"dialog":              map[string]any{"type": "string", "enum": []string{"accept", "dismiss"}, "description": "For click/double_click/key only: answer to the next JavaScript confirm, prompt or leave-page dialog, used once within 30 seconds. Omit to dismiss confirm and prompt. Pass accept only when the task authorizes what the page asks."},
+				"dialog_text":         map[string]any{"type": "string", "description": "Text for a prompt answered with dialog=accept. Omit to keep the prompt's default."},
 				"expected_name":       map[string]any{"type": "string", "description": "Optional semantic accessible-name guard for target_id/label actions, including upload_file and scroll. This checks the observed semantic target; selector-only calls do not use this guard."},
 				"expected_role":       map[string]any{"type": "string", "description": "Optional semantic role guard for target_id/label actions, including upload_file and scroll. Copy the exact reported role; omit when role is absent. Do not infer it from tag or type."},
 				"checked":             map[string]any{"type": "boolean", "description": "For action=set_checked. Desired final checked state for a checkbox, radio button, ARIA checkbox, or ARIA switch."},
@@ -2959,6 +2962,8 @@ func (a *App) useLocked(ctx *sdk.AppCtx, args map[string]any, id, action string,
 		SOMRevision:        intArg(args, "som_revision"),
 		ExpectedName:       strings.TrimSpace(stringArg(args, "expected_name")),
 		ExpectedRole:       strings.TrimSpace(stringArg(args, "expected_role")),
+		Dialog:             stringArg(args, "dialog"),
+		DialogText:         stringArg(args, "dialog_text"),
 		Presentation:       sess.presentation,
 	}
 	if checked, ok := boolArg(args, "checked"); ok {
@@ -3395,11 +3400,17 @@ func (a *App) useLocked(ctx *sdk.AppCtx, args map[string]any, id, action string,
 	if mediaObservationErr != nil {
 		payload["media_observation_error"] = mediaObservationErr.Error()
 	}
+	mergeDialogs(payload, sess.comp)
 	emitEvent(ctx, "session.action", payload)
 	out := map[string]any{
 		"session_id":     id,
 		"current_url":    afterURL,
 		"screenshot_url": a.sessionResourceURL(ctx, id, "screenshot"),
+	}
+	for _, key := range []string{"dialogs", "dialog_next_step"} {
+		if value, ok := payload[key]; ok {
+			out[key] = value
+		}
 	}
 	if tabID := activeTabID(sess.comp); tabID != "" && (action == "screenshot" || tabEvent.Switched || stringArg(args, "tab_id") != "") {
 		out["active_tab_id"] = tabID
@@ -3624,6 +3635,7 @@ func (a *App) toolComputerUseBatchLocked(ctx *sdk.AppCtx, id string, sess *sessi
 			ConfirmConsequence: strings.TrimSpace(stringArg(step, "confirm_consequence")),
 			TargetID:           strings.TrimSpace(stringArg(step, "target_id")), SOMRevision: intArg(step, "som_revision"),
 			ExpectedName: strings.TrimSpace(stringArg(step, "expected_name")), ExpectedRole: strings.TrimSpace(stringArg(step, "expected_role")),
+			Dialog: stringArg(step, "dialog"), DialogText: stringArg(step, "dialog_text"),
 			Presentation: sess.presentation,
 		}
 		if action == "click" || action == "double_click" {
@@ -3701,6 +3713,7 @@ func (a *App) toolComputerUseBatchLocked(ctx *sdk.AppCtx, id string, sess *sessi
 			mergeScrollResultPayload(stepResult, scrollResultFor(sess.comp))
 		}
 		mergeClickResultPayload(stepResult, act)
+		mergeDialogs(stepResult, sess.comp)
 		completed = append(completed, stepResult)
 		if act.ClickResult != nil && act.ClickResult.Dangerous {
 			batchHadConsequence = true
@@ -5855,6 +5868,9 @@ func hasClickTargetArg(args map[string]any) bool {
 }
 
 func validateClickTargetArgs(action string, args map[string]any) error {
+	if err := validateDialogArgs(action, args); err != nil {
+		return err
+	}
 	if action != "click" && action != "double_click" {
 		if strings.TrimSpace(stringArg(args, "expected_text")) != "" {
 			return fmt.Errorf("expected_text is only valid for click or double_click")

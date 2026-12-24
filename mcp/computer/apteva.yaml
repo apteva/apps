@@ -301,7 +301,10 @@ provides:
         also pass expected_effect and repeat that exact generic effect in
         confirm_consequence; missing or contradictory consequence intent is
         rejected before mouse dispatch. Omit both consequence fields for
-        ordinary clicks. Coordinates receive the same consequence guard. For an
+        ordinary clicks. JavaScript dialogs are answered at once and listed in
+        dialogs: alert and leave-page dialogs are accepted, confirm and prompt
+        are dismissed; repeat the click or key with dialog=accept (plus
+        dialog_text for a prompt) only when the task authorizes it. Coordinates receive the same consequence guard. For an
         operation outcome, prefer action=wait_for with declarative URL, text,
         selector, semantic-target, or media conditions. target_state can wait for
         ready/loading/enabled/disabled/checked/unchecked while ignoring unrelated
@@ -365,7 +368,8 @@ provides:
         refreshed before reuse. Args:
         session_id, action, url? (navigate only), tab_id?, coordinate?, label?,
         target_id?, som_revision?, selector?, expected_text?, expected_effect?,
-        confirm_consequence?, expected_name?,
+        confirm_consequence?, dialog? (accept|dismiss, click/key only),
+        dialog_text?, expected_name?,
         expected_role?, conditions?, match?, quiet_ms?, timeout_ms?, observation?,
         checked?, source_url?, base64?, filename?, mime_type?, file_path?,
         text?, value?, texts?, values?, mode?, newline_mode?, key?, direction?, amount?,

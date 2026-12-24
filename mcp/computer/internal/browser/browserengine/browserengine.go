@@ -23,6 +23,7 @@ import (
 	computer "github.com/apteva/apps/mcp/computer/internal/browser/api"
 	"github.com/apteva/apps/mcp/computer/internal/browser/cdptabs"
 	"github.com/apteva/apps/mcp/computer/internal/browser/clickguard"
+	"github.com/apteva/apps/mcp/computer/internal/browser/dialogs"
 	"github.com/apteva/apps/mcp/computer/internal/browser/domextract"
 	"github.com/apteva/apps/mcp/computer/internal/browser/elementread"
 	"github.com/apteva/apps/mcp/computer/internal/browser/environment"
@@ -84,6 +85,7 @@ type ProxyConfig struct {
 }
 
 type Computer struct {
+	dialogs.Handler
 	tabManager  *cdptabs.Manager
 	tabTrackers map[string]*stability.Tracker
 	apiKey      string
@@ -854,6 +856,7 @@ func (c *Computer) requestRelease() error {
 }
 
 func (c *Computer) Execute(action computer.Action) ([]byte, error) {
+	c.ArmDialog(action)
 	if c.ctx == nil {
 		return nil, fmt.Errorf("browserengine: no active session — call browser_session open first")
 	}
@@ -1017,6 +1020,7 @@ func (c *Computer) ExecuteAction(action computer.Action) error {
 }
 
 func (c *Computer) attachStabilityTracker() {
+	c.AttachDialogs(c.ctx)
 	// Diagnostics are opt-in; once enabled, follow the active tab.
 	c.diagnostics.Attach(c.ctx)
 	id := cdptabs.ActiveID(c.ctx)

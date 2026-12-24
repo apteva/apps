@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"github.com/apteva/apps/mcp/computer/internal/browser/cdputil"
 	"strings"
+	"sync"
 	"time"
 
 	computer "github.com/apteva/apps/mcp/computer/internal/browser/api"
@@ -27,6 +28,10 @@ func ActiveID(ctx context.Context) string {
 
 // List returns visible page targets for a browser session.
 func List(ctx context.Context) ([]computer.TabInfo, error) {
+	return list(ctx, ActiveID(ctx))
+}
+
+func list(ctx context.Context, active string) ([]computer.TabInfo, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("no active browser session")
 	}
@@ -36,7 +41,6 @@ func List(ctx context.Context) ([]computer.TabInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	active := ActiveID(ctx)
 	out := make([]computer.TabInfo, 0, len(infos))
 	for _, info := range infos {
 		if info == nil || info.Type != "page" {
@@ -172,37 +176,121 @@ func PickFallback(tabs []computer.TabInfo, closedID string) string {
 // Manager owns one attachment per target under a stable browser context.
 // The caller serializes access with its session action lock.
 type Manager struct {
-	root     context.Context
+	root context.Context
+
+	// mu guards the maps against the browser event that reports a closed tab.
+	mu       sync.Mutex
 	contexts map[string]context.Context
 	cancels  map[string]context.CancelFunc
+	openers  map[string]string
+	closed   map[string]bool
 }
 
 func NewManager(root context.Context, cancel context.CancelFunc) *Manager {
-	id := ActiveID(root)
-	return &Manager{root: root, contexts: map[string]context.Context{id: root}, cancels: map[string]context.CancelFunc{id: cancel}}
+	return newManager(root, root, cancel)
 }
+
+// NewWatchedManager also notices tabs that close themselves, which leaves
+// commands on them waiting for a reply that never comes. It cancels such a
+// tab's context so pending commands return at once; Closed and Fallback then
+// tell the caller where to continue. first is the initial tab's context,
+// derived from root so that cancelling it keeps the browser connection.
+func NewWatchedManager(root, first context.Context, cancelFirst context.CancelFunc) *Manager {
+	m := newManager(root, first, cancelFirst)
+	chromedp.ListenBrowser(root, func(event any) {
+		if detached, ok := event.(*target.EventDetachedFromTarget); ok {
+			m.detached(detached.SessionID)
+		}
+	})
+	return m
+}
+
+func newManager(root, first context.Context, cancel context.CancelFunc) *Manager {
+	id := ActiveID(first)
+	return &Manager{root: root, contexts: map[string]context.Context{id: first}, cancels: map[string]context.CancelFunc{id: cancel},
+		openers: map[string]string{}, closed: map[string]bool{}}
+}
+
+func (m *Manager) detached(session target.SessionID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, ctx := range m.contexts {
+		if c := chromedp.FromContext(ctx); c == nil || c.Target == nil || c.Target.SessionID != session {
+			continue
+		}
+		m.closed[id] = true
+		// Cancelling waits on the event loop that is running this callback.
+		go m.cancels[id]()
+	}
+}
+
+// Closed reports whether the tab went away without CloseTab.
+func (m *Manager) Closed(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed[id]
+}
+
+// List returns the open tabs even when the active one has just closed.
+func (m *Manager) List(active string) ([]computer.TabInfo, error) { return list(m.root, active) }
+
+// Fallback picks the tab to continue in after id closed itself: its opener if
+// that is still open, as a browser does, otherwise the best remaining tab.
+func (m *Manager) Fallback(id string) (string, error) {
+	tabs, err := m.List("")
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	opener := m.openers[id]
+	m.mu.Unlock()
+	for _, tab := range tabs {
+		if opener != "" && tab.ID == opener {
+			return opener, nil
+		}
+	}
+	return PickFallback(tabs, id), nil
+}
+
 func (m *Manager) Switch(id string) (context.Context, context.CancelFunc, bool, error) {
-	if ctx := m.contexts[id]; ctx != nil && ctx.Err() == nil {
+	m.mu.Lock()
+	ctx, cancel := m.contexts[id], m.cancels[id]
+	m.mu.Unlock()
+	if ctx != nil && ctx.Err() == nil {
 		if err := Activate(m.root, id); err != nil {
 			return nil, nil, false, err
 		}
-		return ctx, m.cancels[id], false, nil
+		return ctx, cancel, false, nil
+	}
+	opener := ""
+	if tabs, err := m.List(""); err == nil {
+		for _, tab := range tabs {
+			if tab.ID == id {
+				opener = tab.OpenerID
+			}
+		}
 	}
 	ctx, cancel, err := Switch(m.root, id)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	m.contexts[id], m.cancels[id] = ctx, cancel
+	m.mu.Lock()
+	m.contexts[id], m.cancels[id], m.openers[id] = ctx, cancel, opener
+	m.mu.Unlock()
 	return ctx, cancel, true, nil
 }
 func (m *Manager) Forget(id string) context.Context {
-	forgotten := m.contexts[id]
-	// Keep the root context alive to own the browser transport even if its
-	// original page closes. All other attachments can be detached immediately.
-	if ctx := m.contexts[id]; ctx != nil && ctx != m.root {
-		m.cancels[id]()
-	}
+	m.mu.Lock()
+	forgotten, cancel := m.contexts[id], m.cancels[id]
 	delete(m.contexts, id)
 	delete(m.cancels, id)
+	delete(m.openers, id)
+	delete(m.closed, id)
+	m.mu.Unlock()
+	// Keep the root context alive to own the browser transport even if its
+	// original page closes. All other attachments can be detached immediately.
+	if forgotten != nil && forgotten != m.root {
+		cancel()
+	}
 	return forgotten
 }

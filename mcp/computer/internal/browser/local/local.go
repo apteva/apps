@@ -30,11 +30,13 @@ import (
 	"github.com/apteva/apps/mcp/computer/internal/browser/cdptabs"
 	"github.com/apteva/apps/mcp/computer/internal/browser/checkedinput"
 	"github.com/apteva/apps/mcp/computer/internal/browser/clickguard"
+	"github.com/apteva/apps/mcp/computer/internal/browser/dialogs"
 	"github.com/apteva/apps/mcp/computer/internal/browser/domextract"
 	"github.com/apteva/apps/mcp/computer/internal/browser/downloads"
 	"github.com/apteva/apps/mcp/computer/internal/browser/elementread"
 	"github.com/apteva/apps/mcp/computer/internal/browser/environment"
 	"github.com/apteva/apps/mcp/computer/internal/browser/fileupload"
+	"github.com/apteva/apps/mcp/computer/internal/browser/keyinput"
 	"github.com/apteva/apps/mcp/computer/internal/browser/navigation"
 	"github.com/apteva/apps/mcp/computer/internal/browser/pagediag"
 	"github.com/apteva/apps/mcp/computer/internal/browser/presentation"
@@ -49,7 +51,6 @@ import (
 	"github.com/apteva/apps/mcp/computer/internal/browser/videoframes"
 	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/fetch"
-	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
 	"golang.org/x/image/draw"
@@ -74,6 +75,7 @@ type Options struct {
 }
 
 type Computer struct {
+	dialogs.Handler
 	// uploadProgress is the phase the latest upload_file reached.
 	uploadProgress *fileupload.Progress
 	tabManager     *cdptabs.Manager
@@ -84,6 +86,12 @@ type Computer struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	allocCancel    context.CancelFunc
+	// rootCtx owns the browser process for its whole life. ctx is only the
+	// active tab, so closing the browser through it would close a tab and then
+	// kill Chrome before it wrote cookies to disk.
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
+	userAgent  string // corrected user agent, empty when none was needed
 	// proxyActive tracks whether the *current* Chrome process was
 	// launched through ProxyURL. relaunchIfProxyChanged compares
 	// this to the agent's intent on each OpenSession to decide
@@ -499,6 +507,9 @@ func (c *Computer) launchOnce(request context.Context, useProxy bool, contextID 
 		}
 		return &handshakeError{fmt.Errorf("local chrome: failed to start: %w (goos=%s)", err, runtime.GOOS)}
 	}
+	root, stopRoot := ctx, cancel
+	ctx, cancelPage := context.WithCancel(root)
+	cancel = func() { cancelPage(); stopRoot() }
 	downloadDir, err := os.MkdirTemp("", "apteva-computer-downloads-")
 	if err != nil {
 		cancel()
@@ -533,37 +544,11 @@ func (c *Computer) launchOnce(request context.Context, useProxy bool, contextID 
 		c.installProxyAuthHandler(ctx, proxyUser, proxyPass)
 	}
 
-	// Pin the viewport to exactly the requested size via CDP's
-	// Emulation.setDeviceMetricsOverride. chromedp.WindowSize() sets the
-	// OS window dimensions, but Chrome (even in headless mode) reserves
-	// a default toolbar height inside its layout, so the actual viewport
-	// ends up ~140px shorter than requested. This override bypasses
-	// window sizing entirely — same approach Puppeteer and Playwright
-	// use — so window.innerWidth/innerHeight match exactly what the
-	// caller asked for. mobile=false keeps desktop layout; deviceScaleFactor=1
-	// avoids retina double-pixel screenshots that would then need
-	// downscaling in scaleToDisplay.
-	if err := cdputil.Run(ctx,
-		emulation.SetDeviceMetricsOverride(
-			int64(display.Width), int64(display.Height), 1, false,
-		),
-	); err != nil {
+	c.userAgent = ""
+	if err := c.prepareTab(ctx); err != nil {
 		cancel()
 		allocCancel()
-		return fmt.Errorf("local chrome: failed to set viewport: %w", err)
-	}
-
-	// Inject the stealth patch as a new-document script so it runs
-	// before any page JS, including pre-CSP inline blocks. This
-	// covers ~80% of off-the-shelf bot-detection libraries
-	// (Cloudflare's challenge JS, generic webdriver-checkers, etc.).
-	// Failures here are non-fatal: a launched-but-unstealthed Chrome
-	// is still useful for friendly sites.
-	if err := cdputil.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-		_, err := page.AddScriptToEvaluateOnNewDocument(stealthScript).Do(ctx)
-		return err
-	})); err != nil {
-		fmt.Fprintf(os.Stderr, "[BROWSER] WARN: stealth script install failed: %v\n", err)
+		return fmt.Errorf("local chrome: %w", err)
 	}
 
 	// Verify the override stuck.
@@ -575,18 +560,6 @@ func (c *Computer) launchOnce(request context.Context, useProxy bool, contextID 
 	// elevation issues ("running as Admin" on Windows refuses to sandbox).
 	var ua string
 	cdputil.Run(ctx, chromedp.Evaluate(`navigator.userAgent`, &ua))
-
-	// UA rewrite: even with --headless=new, some Chromium builds
-	// still leak "HeadlessChrome" in the UA string. Stripping it via
-	// Network.SetUserAgentOverride is cheap insurance — the UA value
-	// is what server-side fingerprinting reads, and Sec-CH-UA gets
-	// patched in the same call when sets the right metadata.
-	if strings.Contains(ua, "HeadlessChrome") {
-		fixed := strings.ReplaceAll(ua, "HeadlessChrome", "Chrome")
-		if err := cdputil.Run(ctx, emulation.SetUserAgentOverride(fixed)); err == nil {
-			ua = fixed
-		}
-	}
 
 	if u, ferr := fetchFrontendURL(debugPort); ferr == nil {
 		c.debugURL = u
@@ -600,13 +573,68 @@ func (c *Computer) launchOnce(request context.Context, useProxy bool, contextID 
 
 	c.ctx = ctx
 	c.attachStabilityTracker()
-	c.cancel = cancel
+	c.cancel = cancelPage
+	c.rootCtx, c.rootCancel = root, cancel
+	c.tabManager = cdptabs.NewWatchedManager(root, ctx, cancelPage)
 	c.allocCtx = allocCtx
 	c.allocCancel = allocCancel
 	c.proxyActive = useProxy
 	c.activeContextID = contextID
 	c.downloads = downloadTracker
 	downloadReady = true
+	return nil
+}
+
+// prepareTab applies the settings every page of this browser needs. They belong
+// to one target, so a popup that is followed needs them as much as the first tab.
+func (c *Computer) prepareTab(ctx context.Context) error {
+	// Pin the viewport to exactly the requested size via CDP's
+	// Emulation.setDeviceMetricsOverride. chromedp.WindowSize() sets the
+	// OS window dimensions, but Chrome (even in headless mode) reserves
+	// a default toolbar height inside its layout, so the actual viewport
+	// ends up ~140px shorter than requested. This override bypasses
+	// window sizing entirely — same approach Puppeteer and Playwright
+	// use — so window.innerWidth/innerHeight match exactly what the
+	// caller asked for. mobile=false keeps desktop layout; deviceScaleFactor=1
+	// avoids retina double-pixel screenshots that would then need
+	// downscaling in scaleToDisplay.
+	if err := cdputil.Run(ctx,
+		emulation.SetDeviceMetricsOverride(
+			int64(c.display.Width), int64(c.display.Height), 1, false,
+		),
+	); err != nil {
+		return fmt.Errorf("failed to set viewport: %w", err)
+	}
+
+	// Inject the stealth patch as a new-document script so it runs
+	// before any page JS, including pre-CSP inline blocks. This
+	// covers ~80% of off-the-shelf bot-detection libraries
+	// (Cloudflare's challenge JS, generic webdriver-checkers, etc.).
+	// The current document already started without it, so patch that too.
+	// Failures here are non-fatal: a launched-but-unstealthed Chrome
+	// is still useful for friendly sites.
+	if err := cdputil.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		_, err := page.AddScriptToEvaluateOnNewDocument(stealthScript).Do(ctx)
+		return err
+	}), chromedp.Evaluate(stealthScript, nil)); err != nil {
+		fmt.Fprintf(os.Stderr, "[BROWSER] WARN: stealth script install failed: %v\n", err)
+	}
+
+	// UA rewrite: even with --headless=new, some Chromium builds
+	// still leak "HeadlessChrome" in the UA string. Stripping it via
+	// Network.SetUserAgentOverride is cheap insurance — the UA value
+	// is what server-side fingerprinting reads, and Sec-CH-UA gets
+	// patched in the same call when sets the right metadata.
+	if c.userAgent == "" {
+		var ua string
+		if err := cdputil.Run(ctx, chromedp.Evaluate(`navigator.userAgent`, &ua)); err != nil || !strings.Contains(ua, "HeadlessChrome") {
+			return nil
+		}
+		c.userAgent = strings.ReplaceAll(ua, "HeadlessChrome", "Chrome")
+	}
+	if err := cdputil.Run(ctx, emulation.SetUserAgentOverride(c.userAgent)); err != nil {
+		fmt.Fprintf(os.Stderr, "[BROWSER] WARN: user agent override failed: %v\n", err)
+	}
 	return nil
 }
 
@@ -681,8 +709,8 @@ func (c *Computer) relaunchIfProxyChanged(request context.Context, want *bool) e
 	}
 	// Graceful teardown before relaunch so any in-flight cookie
 	// writes flush to disk (matters when c.activeContextID is set).
-	c.gracefulTeardownForRelaunch()
-	c.ctx, c.cancel, c.allocCtx, c.allocCancel = nil, nil, nil, nil
+	_ = c.Close()
+	c.ctx, c.cancel, c.allocCtx, c.allocCancel, c.rootCtx, c.rootCancel = nil, nil, nil, nil, nil, nil
 	c.debugURL = ""
 	// Preserve the active context across the proxy-driven relaunch —
 	// otherwise toggling proxy mid-conversation would silently drop
@@ -706,8 +734,8 @@ func (c *Computer) relaunchIfContextChanged(request context.Context, want string
 	// Graceful shutdown is load-bearing here: leaving via SIGKILL
 	// loses cookies still in Chrome's write journal, defeating the
 	// whole point of persistent contexts.
-	c.gracefulTeardownForRelaunch()
-	c.ctx, c.cancel, c.allocCtx, c.allocCancel = nil, nil, nil, nil
+	_ = c.Close()
+	c.ctx, c.cancel, c.allocCtx, c.allocCancel, c.rootCtx, c.rootCancel = nil, nil, nil, nil, nil, nil
 	c.debugURL = ""
 	return c.launch(request, c.proxyActive, want)
 }
@@ -790,6 +818,38 @@ func authenticatedProxyURL(proxy *computer.ExternalProxy) (string, error) {
 }
 
 func (c *Computer) Execute(action computer.Action) ([]byte, error) {
+	c.ArmDialog(action)
+	if err := c.followClosedTab(); err != nil {
+		return nil, err
+	}
+	shot, err := c.execute(action)
+	if err == nil || computer.InputNotDispatched(err) || c.tabManager == nil {
+		return shot, err
+	}
+	switch action.Type {
+	case "click", "double_click", "key":
+	default:
+		return nil, err
+	}
+	// Input that closes its own window ("Done", "Cancel" in a sign-in popup)
+	// interrupts the commands that follow it. That is the expected outcome,
+	// not a failed click.
+	for i := 0; i < 10 && !c.tabManager.Closed(c.ActiveTabID()); i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !c.tabManager.Closed(c.ActiveTabID()) {
+		return nil, err
+	}
+	if followErr := c.followClosedTab(); followErr != nil {
+		return nil, followErr
+	}
+	if action.ClickResult != nil {
+		action.ClickResult.ActionDispatched = true
+	}
+	return c.finishAction(action)
+}
+
+func (c *Computer) execute(action computer.Action) ([]byte, error) {
 	// Defense against a nil chromedp context. Reachable when the
 	// agent issued a sequence that closed the browser, then called
 	// computer_use before re-opening (e.g. open → close → screenshot),
@@ -870,24 +930,8 @@ func (c *Computer) Execute(action computer.Action) ([]byte, error) {
 			fmt.Fprintf(os.Stderr, "[BROWSER] click ERROR: %v\n", clickErr)
 			return nil, fmt.Errorf("click: %w", clickErr)
 		}
-		// Follow up with explicit focus on the element at (x, y). CDP
-		// mouse events don't always move DOM focus to input/textarea
-		// elements under the cursor — especially in headless mode —
-		// so a click on a form field leaves focus on <body>, and
-		// subsequent type actions (insertText / key events) land
-		// nowhere. Mimics what Playwright's click does internally:
-		// dispatch mouse event, then forcibly focus the element at
-		// the click point. Best-effort; errors are non-fatal because
-		// we also want plain link/button clicks to work even when
-		// focusability is ambiguous.
-		focusJS := fmt.Sprintf(`(function(){
-			var el = document.elementFromPoint(%d, %d);
-			if (el && typeof el.focus === 'function') { el.focus(); return el.tagName; }
-			return null;
-		})()`, x, y)
-		var focusedTag string
-		if err := cdputil.Run(c.ctx, chromedp.Evaluate(focusJS, &focusedTag)); err == nil && focusedTag != "" {
-			fmt.Fprintf(os.Stderr, "[BROWSER] click focused <%s>\n", strings.ToLower(focusedTag))
+		if tag := clickguard.FocusAfterClick(c.ctx, target); tag != "" {
+			fmt.Fprintf(os.Stderr, "[BROWSER] click focused <%s>\n", tag)
 		}
 		// Wait for potential navigation to complete
 		cdputil.Run(c.ctx, chromedp.WaitReady("body", chromedp.ByQuery))
@@ -946,7 +990,7 @@ func (c *Computer) Execute(action computer.Action) ([]byte, error) {
 		return c.finishAction(action)
 
 	case "key":
-		if err := c.dispatchKey(action.Key); err != nil {
+		if err := keyinput.Dispatch(c.ctx, action.Key, "[BROWSER]"); err != nil {
 			return nil, fmt.Errorf("key %q: %w", action.Key, err)
 		}
 		presentation.AfterAction(action.Presentation, 100*time.Millisecond)
@@ -1058,6 +1102,7 @@ func (c *Computer) ExecuteAction(action computer.Action) error {
 }
 
 func (c *Computer) attachStabilityTracker() {
+	c.AttachDialogs(c.ctx)
 	// Diagnostics are opt-in; once enabled, follow the active tab.
 	c.diagnostics.Attach(c.ctx)
 	id := cdptabs.ActiveID(c.ctx)
@@ -1405,6 +1450,9 @@ func (c *Computer) ScreenshotWithOptions(options computer.ScreenshotOptions) ([]
 	if c.ctx == nil {
 		return nil, fmt.Errorf("screenshot: browser not open — call browser_session(action=open, ...) first")
 	}
+	if err := c.followClosedTab(); err != nil {
+		return nil, err
+	}
 	if options.Annotate {
 		c.labelMu.Lock()
 		c.lastLabels = nil
@@ -1541,200 +1589,6 @@ func (c *Computer) maybeDumpScreenshot(buf []byte, elements []som.Element) {
 		}
 	}
 	fmt.Fprintf(os.Stderr, "[BROWSER] screenshot dumped: %s.jpg (%d bytes, %d labels)\n", base, len(buf), len(elements))
-}
-
-// keySpec maps a logical key name to the three CDP fields that
-// Input.dispatchKeyEvent needs to fire a real, recognised browser
-// keystroke (vs typing the literal characters).
-//
-//	Key  — DOM KeyboardEvent.key value ("Escape", "Enter", "a")
-//	Code — DOM KeyboardEvent.code value (physical key, e.g. "Escape", "KeyA")
-//	VK   — Windows virtual key code (legacy fallback some pages still read)
-//
-// Reference: https://developer.mozilla.org/docs/Web/API/UI_Events/Keyboard_event_code_values
-type keySpec struct {
-	Key, Code string
-	VK        int
-}
-
-// specialKeys maps human-typed key names to their CDP descriptor.
-// Names are case-insensitive on lookup. Coverage chosen for the
-// keys an agent actually reaches for: dialog dismissal, form submit,
-// focus traversal, undo/redo/copy/paste, navigation by arrows.
-//
-// Anything not in this map AND not a single printable char falls
-// through to chromedp.KeyEvent which types the runes literally.
-var specialKeys = map[string]keySpec{
-	"escape":     {"Escape", "Escape", 27},
-	"esc":        {"Escape", "Escape", 27},
-	"enter":      {"Enter", "Enter", 13},
-	"return":     {"Enter", "Enter", 13},
-	"tab":        {"Tab", "Tab", 9},
-	"backspace":  {"Backspace", "Backspace", 8},
-	"delete":     {"Delete", "Delete", 46},
-	"del":        {"Delete", "Delete", 46},
-	"space":      {" ", "Space", 32},
-	"arrowup":    {"ArrowUp", "ArrowUp", 38},
-	"up":         {"ArrowUp", "ArrowUp", 38},
-	"arrowdown":  {"ArrowDown", "ArrowDown", 40},
-	"down":       {"ArrowDown", "ArrowDown", 40},
-	"arrowleft":  {"ArrowLeft", "ArrowLeft", 37},
-	"left":       {"ArrowLeft", "ArrowLeft", 37},
-	"arrowright": {"ArrowRight", "ArrowRight", 39},
-	"right":      {"ArrowRight", "ArrowRight", 39},
-	"home":       {"Home", "Home", 36},
-	"end":        {"End", "End", 35},
-	"pageup":     {"PageUp", "PageUp", 33},
-	"pgup":       {"PageUp", "PageUp", 33},
-	"pagedown":   {"PageDown", "PageDown", 34},
-	"pgdn":       {"PageDown", "PageDown", 34},
-	"f1":         {"F1", "F1", 112},
-	"f2":         {"F2", "F2", 113},
-	"f3":         {"F3", "F3", 114},
-	"f4":         {"F4", "F4", 115},
-	"f5":         {"F5", "F5", 116},
-	"f6":         {"F6", "F6", 117},
-	"f7":         {"F7", "F7", 118},
-	"f8":         {"F8", "F8", 119},
-	"f9":         {"F9", "F9", 120},
-	"f10":        {"F10", "F10", 121},
-	"f11":        {"F11", "F11", 122},
-	"f12":        {"F12", "F12", 123},
-}
-
-// parseModifier maps human modifier names to CDP modifier-mask bits.
-// Returns (mask, ok); ok=false on unrecognised input so the caller
-// can fall back to literal-text typing instead of silently dropping.
-func parseModifier(s string) (input.Modifier, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "alt", "option", "opt":
-		return input.ModifierAlt, true
-	case "ctrl", "control":
-		return input.ModifierCtrl, true
-	case "cmd", "meta", "command", "super", "win":
-		return input.ModifierMeta, true
-	case "shift":
-		return input.ModifierShift, true
-	}
-	return 0, false
-}
-
-// dispatchKey turns the agent's `key` parameter into a real browser
-// keystroke. Three input shapes, in order of specificity:
-//
-//  1. Modifier combo: "ctrl+a", "shift+tab", "ctrl+shift+z",
-//     "cmd+c". Split on '+', leftmost segments are modifiers,
-//     rightmost is the key. Each piece resolves through specialKeys
-//     or single-char fallback. Unknown modifiers degrade to typing
-//     the literal string (preserves backwards-compat over silent
-//     drop).
-//
-//  2. Named special key: "Escape", "Enter", "ArrowUp", etc.
-//     Looked up in specialKeys (case-insensitive). Dispatched as
-//     a real keyDown+keyUp pair via Input.dispatchKeyEvent so
-//     browsers see the actual keystroke (not characters typed).
-//
-//  3. Single printable char: "a", "?", "1". Routed through
-//     chromedp.KeyEvent, which types it as text — the historical
-//     behaviour the agent was built around.
-//
-// Anything else (multi-char unknown string) falls through to
-// chromedp.KeyEvent. That's how the OLD broken behaviour
-// silently corrupted state — but now it's at least a documented
-// fallback rather than an unannounced bug. Operator can grep the
-// "[BROWSER] key fallback" log to find agent calls that should be
-// added to specialKeys.
-func (c *Computer) dispatchKey(key string) error {
-	if key == "" {
-		return fmt.Errorf("empty key")
-	}
-	mods := input.ModifierNone
-	keyName := key
-
-	// Detect modifier combo. Single '+' inside a string is the only
-	// signal; we don't try to recognise plain "+" as a key.
-	if strings.Contains(key, "+") && len(key) > 1 {
-		parts := strings.Split(key, "+")
-		recognised := true
-		for _, m := range parts[:len(parts)-1] {
-			bit, ok := parseModifier(m)
-			if !ok {
-				recognised = false
-				break
-			}
-			mods |= bit
-		}
-		if recognised {
-			keyName = strings.TrimSpace(parts[len(parts)-1])
-		} else {
-			// Unknown modifier — fall back to literal typing.
-			fmt.Fprintf(os.Stderr, "[BROWSER] key fallback (unknown modifier in %q): typing literally\n", key)
-			return cdputil.Run(c.ctx, chromedp.KeyEvent(key))
-		}
-	}
-
-	// Try the named-key table first.
-	if spec, ok := specialKeys[strings.ToLower(keyName)]; ok {
-		return cdputil.Run(c.ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-			down := input.DispatchKeyEvent(input.KeyDown).
-				WithKey(spec.Key).WithCode(spec.Code).
-				WithWindowsVirtualKeyCode(int64(spec.VK)).
-				WithModifiers(mods)
-			if err := down.Do(ctx); err != nil {
-				return err
-			}
-			up := input.DispatchKeyEvent(input.KeyUp).
-				WithKey(spec.Key).WithCode(spec.Code).
-				WithWindowsVirtualKeyCode(int64(spec.VK)).
-				WithModifiers(mods)
-			return up.Do(ctx)
-		}))
-	}
-
-	// Single-char with modifier (e.g. ctrl+a, shift+t). Dispatch as
-	// a real key event so the browser sees Ctrl+A as "select all"
-	// (not the letter "a"). Without this branch, ctrl+a would type
-	// the character "a" with the Ctrl modifier IGNORED, because
-	// chromedp.KeyEvent doesn't carry modifiers.
-	if len(keyName) == 1 {
-		ch := keyName[0]
-		if mods != input.ModifierNone {
-			// Build a plausible Code value: KeyA, KeyB, ..., Digit0, ..., Digit9
-			var code string
-			switch {
-			case ch >= 'a' && ch <= 'z':
-				code = "Key" + strings.ToUpper(keyName)
-			case ch >= 'A' && ch <= 'Z':
-				code = "Key" + keyName
-			case ch >= '0' && ch <= '9':
-				code = "Digit" + keyName
-			}
-			vk := int64(strings.ToUpper(keyName)[0])
-			return cdputil.Run(c.ctx, chromedp.ActionFunc(func(ctx context.Context) error {
-				down := input.DispatchKeyEvent(input.KeyDown).
-					WithKey(strings.ToLower(keyName)).WithCode(code).
-					WithWindowsVirtualKeyCode(vk).
-					WithModifiers(mods)
-				if err := down.Do(ctx); err != nil {
-					return err
-				}
-				up := input.DispatchKeyEvent(input.KeyUp).
-					WithKey(strings.ToLower(keyName)).WithCode(code).
-					WithWindowsVirtualKeyCode(vk).
-					WithModifiers(mods)
-				return up.Do(ctx)
-			}))
-		}
-		// No modifier — type the char as text (existing path).
-		return cdputil.Run(c.ctx, chromedp.KeyEvent(keyName))
-	}
-
-	// Multi-char unknown name — surface a fallback log and type
-	// literally. Less surprising than silently doing nothing; lets
-	// us discover real names the agent uses that we should add to
-	// specialKeys.
-	fmt.Fprintf(os.Stderr, "[BROWSER] key fallback (unknown key %q): typing literally\n", keyName)
-	return cdputil.Run(c.ctx, chromedp.KeyEvent(keyName))
 }
 
 // enumerate runs the SoM enumeration script in the page's main world
@@ -1886,12 +1740,13 @@ func (c *Computer) ExtractDOM(opts computer.ExtractOptions) (computer.ExtractRes
 	return domextract.Run(c.ctx, opts)
 }
 
-// gracefulCancel runs chromedp.Cancel(ctx) in a goroutine with a
-// recover guard + 3s timeout. Used by Close and the relaunch paths.
+// gracefulCancel runs chromedp.Cancel in a goroutine with a recover guard and
+// a time limit.
 //
 // Two failure modes we have to tolerate:
-//   - Cancel can take time (sends Browser.close over CDP, waits for
-//     graceful exit so cookies + IndexedDB flush to disk). 3s cap.
+//   - Cancel takes time: it sends Browser.close over CDP and waits for Chrome
+//     to exit so cookies + IndexedDB flush to disk. On a busy machine that is
+//     several seconds, and giving up early kills Chrome mid-write.
 //   - Cancel can PANIC with "close of closed channel" if the
 //     underlying Browser's closingGracefully chan was already closed
 //     elsewhere (an upstream context cancellation, the Browser
@@ -1899,7 +1754,7 @@ func (c *Computer) ExtractDOM(opts computer.ExtractOptions) (computer.ExtractRes
 //     crashing the program — the hard-cancel that runs after
 //     gracefulCancel still fully cleans up.
 func (c *Computer) gracefulCancel() {
-	if c.ctx == nil {
+	if c.rootCtx == nil {
 		return
 	}
 	done := make(chan struct{}, 1)
@@ -1908,58 +1763,37 @@ func (c *Computer) gracefulCancel() {
 			_ = recover()
 			done <- struct{}{}
 		}()
-		_ = chromedp.Cancel(c.ctx)
+		_ = chromedp.Cancel(c.rootCtx)
 	}()
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
-		// Cancel hung — fall through; cancel()/allocCancel() handle the rest.
+	case <-time.After(10 * time.Second):
+		// Cancel hung — fall through; the hard cancel handles the rest.
 	}
 }
 
-// Close shuts Chrome down. Tries graceful shutdown first via
-// chromedp.Cancel (sends Browser.close over CDP, lets Chrome flush
-// cookies / IndexedDB to disk before exiting) — load-bearing for
-// persistent contexts, where SIGKILL would lose any state still in
-// the cookie write journal. Always falls through to a hard cancel.
+// Close shuts Chrome down. A saved context is closed gracefully first, because
+// killing Chrome loses any state still in the cookie write journal. An
+// ephemeral profile is deleted anyway, so it is stopped at once.
 func (c *Computer) Close() error {
 	if c.downloads != nil {
 		_ = c.downloads.Close()
 		c.downloads = nil
 	}
-	c.gracefulCancel()
-	if c.cancel != nil {
-		c.cancel()
+	if c.activeContextID != "" {
+		c.gracefulCancel()
 	}
+	// The root cancel waits for the process, so the allocator must stop it.
 	if c.allocCancel != nil {
 		c.allocCancel()
 	}
-	c.allocCtx = nil
+	if c.rootCancel != nil {
+		c.rootCancel()
+	}
+	c.allocCtx, c.rootCtx, c.rootCancel, c.allocCancel = nil, nil, nil, nil
 	c.tabManager = nil
 	c.tabTrackers = nil
 	return nil
-}
-
-// gracefulTeardownForRelaunch is the same shutdown sequence Close
-// runs, but inlined for the relaunch paths so they get cookie-flush
-// behaviour identical to Close. Called from relaunchIfContextChanged
-// (load-bearing — context switches must flush) and from
-// relaunchIfProxyChanged (less critical but matches user expectations).
-func (c *Computer) gracefulTeardownForRelaunch() {
-	if c.downloads != nil {
-		_ = c.downloads.Close()
-		c.downloads = nil
-	}
-	c.gracefulCancel()
-	if c.cancel != nil {
-		c.cancel()
-	}
-	if c.allocCancel != nil {
-		c.allocCancel()
-	}
-	c.allocCtx = nil
-	c.tabManager = nil
-	c.tabTrackers = nil
 }
 
 func (c *Computer) ListDownloads(ctx context.Context) ([]computer.Download, error) {
@@ -1998,6 +1832,12 @@ func (c *Computer) DownloadsStartedSince(cursor uint64) []computer.Download {
 }
 
 func (c *Computer) ListTabs() ([]computer.TabInfo, error) {
+	if err := c.followClosedTab(); err != nil {
+		return nil, err
+	}
+	if c.tabManager != nil {
+		return c.tabManager.List(c.ActiveTabID())
+	}
 	return cdptabs.List(c.ctx)
 }
 
@@ -2010,7 +1850,7 @@ func (c *Computer) SwitchTab(tabID string) error {
 		return cdptabs.Activate(c.ctx, tabID)
 	}
 	if c.tabManager == nil {
-		c.tabManager = cdptabs.NewManager(c.ctx, c.cancel)
+		return fmt.Errorf("local: no active session — call browser_session open first")
 	}
 	ctx, cancel, created, err := c.tabManager.Switch(tabID)
 	if err != nil {
@@ -2024,6 +1864,11 @@ func (c *Computer) SwitchTab(tabID string) error {
 	c.ctx = ctx
 	c.cancel = cancel
 	c.attachStabilityTracker()
+	if created {
+		if err := c.prepareTab(ctx); err != nil {
+			return err
+		}
+	}
 	c.labelMu.Lock()
 	c.lastLabels = nil
 	c.labelMu.Unlock()
@@ -2053,12 +1898,38 @@ func (c *Computer) CloseTab(tabID string) error {
 	if err := cdptabs.Close(c.ctx, tabID); err != nil {
 		return err
 	}
+	c.forgetTab(tabID)
+	return nil
+}
+
+func (c *Computer) forgetTab(tabID string) {
 	if c.tabManager != nil {
 		if detached := c.tabManager.Forget(tabID); detached != nil && c.downloads != nil {
 			c.downloads.Detach(detached)
 		}
 	}
 	delete(c.tabTrackers, tabID)
+}
+
+// followClosedTab moves the session to the opener when the active tab closed
+// itself, as sign-in and payment popups do.
+func (c *Computer) followClosedTab() error {
+	id := c.ActiveTabID()
+	if c.tabManager == nil || !c.tabManager.Closed(id) {
+		return nil
+	}
+	next, err := c.tabManager.Fallback(id)
+	if err != nil {
+		return fmt.Errorf("the browser tab closed itself; list remaining tabs: %w", err)
+	}
+	if next == "" {
+		return fmt.Errorf("the browser tab closed itself and no other tab is open; open the browser session again")
+	}
+	if err := c.SwitchTab(next); err != nil {
+		return fmt.Errorf("the browser tab closed itself; switch to tab %s: %w", next, err)
+	}
+	c.forgetTab(id)
+	fmt.Fprintf(os.Stderr, "[BROWSER] active tab closed itself, continuing in tab %s\n", next)
 	return nil
 }
 
@@ -2097,7 +1968,12 @@ func (c *Computer) RefreshSemantics() error {
 	return nil
 }
 
-func (c *Computer) BindRequest(ctx context.Context) func() { return cdputil.Bind(c.ctx, ctx) }
+func (c *Computer) BindRequest(ctx context.Context) func() {
+	unbind := cdputil.Bind(c.ctx, ctx)
+	// Requests that only read the page do not go through Execute.
+	_ = c.followClosedTab()
+	return unbind
+}
 
 type proxyAuthAttempts struct {
 	seen  map[fetch.RequestID]bool

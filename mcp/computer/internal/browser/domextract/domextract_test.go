@@ -162,3 +162,44 @@ func TestRunSerializesLiveFormStateOutsideViewport(t *testing.T) {
 		t.Fatal("snapshot mutated original attributes")
 	}
 }
+
+func TestRunKeepsTextOutsideParagraphs(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real Chromium extraction is covered by tier 2")
+	}
+	ctx, cancel := chromedp.NewContext(context.Background())
+	defer cancel()
+	ctx, cancel = context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	html := `<body><h1>Plan</h1><div>Price: 49 EUR</div><div><span>Status:</span> <span>Active</span></div>
+<div>See <a href="/d">the docs</a> or<br>ask <b>us</b><p>Inner para</p>tail</div>
+<div style="display:flex"><span>Seats</span><span>12</span></div>
+<nav><a href="/a">Alpha</a><a href="/b">Beta</a></nav>
+<table><caption>Usage</caption><tr><td>Used</td><td><div>3</div><div>GB</div></td></tr><tr><td>Free</td><td><table><tr><td>nested</td></tr></table></td></tr></table>
+<pre>line 1
+  line 2</pre>
+<div style="display:none">Closed menu</div><div hidden>Hidden</div><p>Footer para</p></body>`
+	if err := chromedp.Run(ctx, chromedp.Navigate("data:text/html,"+url.PathEscape(html)), chromedp.WaitReady("body")); err != nil {
+		if strings.Contains(err.Error(), "exec") || strings.Contains(err.Error(), "Chrome") {
+			t.Skipf("chrome unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	out, err := Run(ctx, computer.ExtractOptions{Formats: []string{"text", "markdown"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := []string{"Plan", "Price: 49 EUR", "Status: Active", "See the docs or ask us", "Inner para", "tail", "Seats", "12",
+		"Alpha", "Beta", "Usage", "Used | 3 GB\nFree | nested", "line 1\n  line 2", "Footer para"}
+	if want := strings.Join(blocks, "\n\n"); out.Text != want {
+		t.Errorf("text:\n got %q\nwant %q", out.Text, want)
+	}
+	blocks[0], blocks[12] = "# Plan", "~~~\nline 1\n  line 2\n~~~"
+	if want := strings.Join(blocks, "\n\n"); out.Markdown != want {
+		t.Errorf("markdown:\n got %q\nwant %q", out.Markdown, want)
+	}
+	out, err = Run(ctx, computer.ExtractOptions{Formats: []string{"text"}, MaxChars: 20})
+	if err != nil || len(out.Text) > 20 {
+		t.Errorf("max_chars ignored: %q %v", out.Text, err)
+	}
+}
