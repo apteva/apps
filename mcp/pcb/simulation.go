@@ -95,10 +95,11 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 	if merged.StepUS > merged.DurationUS {
 		merged.StepUS = merged.DurationUS
 	}
-	samples := int(merged.DurationUS/merged.StepUS) + 1
-	if samples > 2_000 {
+	// Compare before adding one: a huge duration must not wrap around.
+	if merged.DurationUS/merged.StepUS >= 2_000 {
 		return nil, fmt.Errorf("simulation exceeds 2000 samples; increase step_us")
 	}
+	samples := int(merged.DurationUS/merged.StepUS) + 1
 	netIDs := make([]string, 0, len(def.Nets))
 	for _, net := range def.Nets {
 		netIDs = append(netIDs, net.ID)
@@ -108,8 +109,10 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 	}
 	sort.Strings(netIDs)
 	ground := findGroundNet(def)
+	groundWarning := ""
 	if ground == "" {
 		ground = netIDs[0]
+		groundWarning = "no ground net found; voltages are relative to net " + ground
 	}
 	if len(merged.Sources) == 0 {
 		for _, net := range def.Nets {
@@ -143,7 +146,45 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 		}
 	}
 
+	if err := checkSimulationFaults(def, merged.Faults, knownNets); err != nil {
+		return nil, err
+	}
+
 	resistors, capacitors, regulators, deviceStates, modelWarnings := compileSimulationModel(def, merged.Faults)
+	if groundWarning != "" {
+		modelWarnings = append(modelWarnings, groundWarning)
+	}
+	// Shorted nets become one node. Everything below works on that node; the
+	// results are copied back to each original net.
+	nodeOf := shortedNodes(netIDs, ground, merged.Faults)
+	nodeIDs := []string{}
+	for _, id := range netIDs {
+		if nodeOf[id] == id {
+			nodeIDs = append(nodeIDs, id)
+		}
+	}
+	for i := range resistors {
+		resistors[i].A, resistors[i].B = nodeOf[resistors[i].A], nodeOf[resistors[i].B]
+	}
+	for i := range capacitors {
+		capacitors[i].A, capacitors[i].B = nodeOf[capacitors[i].A], nodeOf[capacitors[i].B]
+	}
+	for i := range regulators {
+		regulators[i].Input, regulators[i].Output = nodeOf[regulators[i].Input], nodeOf[regulators[i].Output]
+		if regulators[i].Ground != "" {
+			regulators[i].Ground = nodeOf[regulators[i].Ground]
+		}
+		if regulators[i].Output == ground {
+			modelWarnings = appendUnique(modelWarnings, "the output of regulator "+regulators[i].ComponentID+" is shorted to ground")
+		}
+	}
+	sources := append([]SimulationSource(nil), merged.Sources...)
+	for i := range sources {
+		sources[i].NetID = nodeOf[sources[i].NetID]
+		if sources[i].NetID == ground && !strings.EqualFold(sources[i].Kind, "load") && sources[i].Value != 0 {
+			modelWarnings = appendUnique(modelWarnings, "source "+sources[i].ID+" drives net "+merged.Sources[i].NetID+", which is ground or shorted to ground")
+		}
+	}
 	result := &SimulationResult{Schema: simulationSchema, Engine: engineVersion, Status: "passed", DurationUS: merged.DurationUS, StepUS: merged.StepUS, Samples: samples, Sources: merged.Sources, Faults: merged.Faults, FinalVoltage: map[string]float64{}, FinalDigital: map[string]string{}, DeviceStates: deviceStates, Warnings: modelWarnings}
 	for _, probe := range merged.Probes {
 		kind := probe.Kind
@@ -157,14 +198,14 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 		result.Waveforms = append(result.Waveforms, SimulationWaveform{ProbeID: probe.ID, NetID: probe.NetID, Kind: kind, Unit: unit, Points: []WavePoint{}})
 	}
 	hasLoads := false
-	for _, source := range merged.Sources {
+	for _, source := range sources {
 		if strings.EqualFold(source.Kind, "load") {
 			hasLoads = true
 		}
 	}
 	regulatorCapacitance := map[string]float64{}
 	if hasLoads {
-		reports, warnings := loadStepReports(regulators, capacitors, merged.Sources, ground)
+		reports, warnings := loadStepReports(regulators, capacitors, sources, ground)
 		result.LoadSteps = reports
 		for _, warning := range warnings {
 			result.Warnings = appendUnique(result.Warnings, warning)
@@ -180,25 +221,28 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 		for _, regulator := range regulators {
 			regulated[regulator.Output] = true
 		}
-		for _, source := range merged.Sources {
+		for _, source := range sources {
 			if strings.EqualFold(source.Kind, "load") && !regulated[source.NetID] {
 				result.Warnings = appendUnique(result.Warnings, "load "+source.ID+" is on net "+source.NetID+", which no regulator drives; it has no effect")
 			}
 		}
 	}
 	previous := map[string]float64{ground: 0}
+	dropout := map[string]bool{}
 	for sample := 0; sample < samples; sample++ {
 		timeUS := int64(sample) * merged.StepUS
 		known := map[string]float64{ground: 0}
-		for _, source := range merged.Sources {
-			if strings.EqualFold(source.Kind, "load") {
-				continue // loads draw current; they do not fix a voltage
+		driven := map[string]bool{ground: true}
+		for _, source := range sources {
+			if strings.EqualFold(source.Kind, "load") || source.NetID == ground {
+				continue // loads draw current; ground stays at 0 V
 			}
 			value := simulationSourceValue(source, timeUS)
 			if existing, ok := known[source.NetID]; ok && math.Abs(existing-value) > 1e-9 {
 				result.Warnings = appendUnique(result.Warnings, fmt.Sprintf("conflicting sources drive net %s", source.NetID))
 			}
 			known[source.NetID] = value
+			driven[source.NetID] = true
 		}
 		// Regulators are behavioral ideal sources. Iterate because a regulator
 		// input may itself be produced by another regulator.
@@ -208,29 +252,39 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 				input, ok := known[regulator.Input]
 				if !ok {
 					input = previous[regulator.Input]
-					ok = input != 0
 				}
-				if ok && input >= regulator.Voltage+regulator.Dropout {
-					output := regulator.Voltage
-					if hasLoads {
-						output = regulatorOutputV(regulator, merged.Sources, regulatorCapacitance[regulator.ComponentID], timeUS)
+				// Below its dropout the output follows the input.
+				headroom := input - regulator.Dropout
+				if headroom <= 0 || regulator.Output == ground {
+					continue
+				}
+				output := regulator.Voltage
+				if hasLoads {
+					output = regulatorOutputV(regulator, sources, regulatorCapacitance[regulator.ComponentID], timeUS)
+				}
+				output = math.Min(output, headroom)
+				dropout[regulator.ComponentID] = headroom < regulator.Voltage-1e-9 && sample == samples-1
+				if driven[regulator.Output] {
+					if math.Abs(known[regulator.Output]-output) > 1e-6 {
+						result.Warnings = appendUnique(result.Warnings, fmt.Sprintf("regulator %s and another source drive net %s at different voltages", regulator.ComponentID, regulator.Output))
 					}
-					if old, exists := known[regulator.Output]; !exists || math.Abs(old-output) > 1e-12 {
-						known[regulator.Output] = output
-						changed = true
-					}
+					continue
+				}
+				if old, exists := known[regulator.Output]; !exists || math.Abs(old-output) > 1e-12 {
+					known[regulator.Output] = output
+					changed = true
 				}
 			}
 			if !changed {
 				break
 			}
 		}
-		voltages, err := solveSimulationStep(netIDs, known, resistors, capacitors, merged.Faults, previous, float64(merged.StepUS)*1e-6)
+		voltages, err := solveSimulationStep(nodeIDs, known, resistors, capacitors, previous, float64(merged.StepUS)*1e-6)
 		if err != nil {
 			result.Status = "warning"
 			result.Warnings = appendUnique(result.Warnings, err.Error())
 			voltages = map[string]float64{}
-			for _, id := range netIDs {
+			for _, id := range nodeIDs {
 				voltages[id] = known[id]
 			}
 		}
@@ -240,7 +294,7 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 		previous = voltages
 		for i := range result.Waveforms {
 			wave := &result.Waveforms[i]
-			voltage := voltages[wave.NetID]
+			voltage := voltages[nodeOf[wave.NetID]]
 			point := WavePoint{TimeUS: timeUS, Value: roundFloat(voltage, 9)}
 			if wave.Kind == "digital" {
 				point.Digital = digitalState(voltage)
@@ -248,8 +302,14 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 			wave.Points = append(wave.Points, point)
 		}
 	}
+	// Only the settled state counts; a rail that charges up passes through it.
+	for _, regulator := range regulators {
+		if dropout[regulator.ComponentID] {
+			result.Warnings = appendUnique(result.Warnings, fmt.Sprintf("regulator %s is in dropout: its input is too low for %s V", regulator.ComponentID, trimFloat(regulator.Voltage)))
+		}
+	}
 	for _, netID := range netIDs {
-		voltage := previous[netID]
+		voltage := previous[nodeOf[netID]]
 		result.FinalVoltage[netID] = roundFloat(voltage, 9)
 		result.FinalDigital[netID] = digitalState(voltage)
 	}
@@ -259,7 +319,8 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 			anode, _ := state["anode_net"].(string)
 			cathode, _ := state["cathode_net"].(string)
 			forward, _ := state["forward_voltage_v"].(float64)
-			state["on"] = result.FinalVoltage[anode]-result.FinalVoltage[cathode] >= forward
+			// An open pin carries no current, whatever the other side is at.
+			state["on"] = anode != "" && cathode != "" && result.FinalVoltage[anode]-result.FinalVoltage[cathode] >= forward
 		}
 		if state["kind"] == "i2c_sensor" {
 			state["powered"] = sensorPowered(state, result.FinalVoltage)
@@ -359,8 +420,8 @@ func compileSimulationModel(def *Definition, faults []SimulationFault) ([]resist
 				regulators = append(regulators, branch)
 			}
 		case "led":
-			anode := netForRole(component, "anode", netByNode, "anode", "a", "1")
-			cathode := netForRole(component, "cathode", netByNode, "cathode", "k", "2", "gnd")
+			anode := netForRole(component, "anode", netByNode, "a", "+", "2")
+			cathode := netForRole(component, "cathode", netByNode, "k", "c", "-", "gnd", "1")
 			forward := 2.0
 			if component.Model != nil && component.Model.ForwardVoltageV > 0 {
 				forward = component.Model.ForwardVoltageV
@@ -381,7 +442,7 @@ func compileSimulationModel(def *Definition, faults []SimulationFault) ([]resist
 	return resistors, capacitors, regulators, devices, warnings
 }
 
-func solveSimulationStep(netIDs []string, known map[string]float64, resistors []resistorBranch, capacitors []capacitorBranch, faults []SimulationFault, previous map[string]float64, dt float64) (map[string]float64, error) {
+func solveSimulationStep(netIDs []string, known map[string]float64, resistors []resistorBranch, capacitors []capacitorBranch, previous map[string]float64, dt float64) (map[string]float64, error) {
 	unknown := []string{}
 	index := map[string]int{}
 	for _, id := range netIDs {
@@ -432,11 +493,6 @@ func solveSimulationStep(netIDs []string, known map[string]float64, resistors []
 		for _, branch := range capacitors {
 			g := branch.Farads / dt
 			stampConductance(branch.A, branch.B, g, g*branch.PreviousV)
-		}
-	}
-	for _, fault := range faults {
-		if fault.Kind == "short_nets" && fault.NetA != "" && fault.NetB != "" {
-			stampConductance(fault.NetA, fault.NetB, 1e6, 0)
 		}
 	}
 	solution, err := gaussianSolve(matrix, rhs)
@@ -550,13 +606,35 @@ func netForRole(component Component, role string, netByNode map[string]string, a
 		}
 	}
 	want := append([]string{role}, aliases...)
-	for _, pin := range component.Pins {
-		candidate := strings.ToLower(pin.ID + " " + pin.Name + " " + pin.Number)
+	found := false
+	// Exact names win over partial ones: "a" must not pick the cathode, and
+	// "in" must not pick "pin1". Names win over numbers.
+	exact := func(field func(Pin) string) func(Pin, string) bool {
+		return func(pin Pin, alias string) bool { return strings.EqualFold(strings.TrimSpace(field(pin)), alias) }
+	}
+	word := func(pin Pin, alias string) bool {
+		for _, part := range strings.FieldsFunc(strings.ToLower(pin.Name+" "+pin.ID), func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') }) {
+			if part == alias || (len(alias) > 1 && strings.TrimRight(part, "0123456789") == alias) {
+				return true
+			}
+		}
+		return false
+	}
+	partial := func(pin Pin, alias string) bool {
+		return len(alias) >= 3 && strings.Contains(strings.ToLower(pin.Name+" "+pin.ID), alias)
+	}
+	for _, match := range []func(Pin, string) bool{exact(func(p Pin) string { return p.Name }), exact(func(p Pin) string { return p.ID }), exact(func(p Pin) string { return p.Number }), word, partial} {
 		for _, alias := range want {
-			if strings.Contains(candidate, strings.ToLower(alias)) {
-				if net := netByNode[component.ID+":"+pin.ID]; net != "" {
-					return net
+			for _, pin := range component.Pins {
+				if match(pin, alias) {
+					found = true
+					if net := netByNode[component.ID+":"+pin.ID]; net != "" {
+						return net
+					}
 				}
+			}
+			if found {
+				return "" // the pin exists and is not connected
 			}
 		}
 	}
@@ -619,14 +697,68 @@ func simulationSourceValue(source SimulationSource, timeUS int64) float64 {
 	}
 }
 
+// findGroundNet matches the net id or the net name, best match first.
 func findGroundNet(def *Definition) string {
-	for _, net := range def.Nets {
-		upper := strings.ToUpper(net.ID + " " + net.Name)
-		if upper == "GND GND" || strings.Contains(upper, "GROUND") || net.ID == "gnd" {
-			return net.ID
+	for _, match := range []func(string) bool{
+		func(v string) bool { return v == "GND" },
+		func(v string) bool { return containsString([]string{"GROUND", "VSS", "0V", "DGND", "PGND", "AGND"}, v) },
+		func(v string) bool { return strings.Contains(v, "GROUND") },
+	} {
+		for _, net := range def.Nets {
+			if match(strings.ToUpper(strings.TrimSpace(net.Name))) || match(strings.ToUpper(strings.TrimSpace(net.ID))) {
+				return net.ID
+			}
 		}
 	}
 	return ""
+}
+
+// checkSimulationFaults refuses a fault that would silently do nothing.
+func checkSimulationFaults(def *Definition, faults []SimulationFault, knownNets map[string]bool) error {
+	for i, fault := range faults {
+		switch fault.Kind {
+		case "open_component":
+			if findComponent(def.Components, fault.ComponentID) < 0 {
+				return fmt.Errorf("fault %d opens unknown component %q", i+1, fault.ComponentID)
+			}
+		case "short_nets":
+			for _, id := range []string{fault.NetA, fault.NetB} {
+				if !knownNets[id] {
+					return fmt.Errorf("fault %d shorts unknown net %q", i+1, id)
+				}
+			}
+			if fault.NetA == fault.NetB {
+				return fmt.Errorf("fault %d shorts net %q to itself", i+1, fault.NetA)
+			}
+		default:
+			return fmt.Errorf("fault %d has unknown kind %q; use open_component or short_nets", i+1, fault.Kind)
+		}
+	}
+	return nil
+}
+
+// shortedNodes maps every net to the net that stands for its shorted group.
+// Ground stands for any group it is in.
+func shortedNodes(netIDs []string, ground string, faults []SimulationFault) map[string]string {
+	node := map[string]string{}
+	for _, id := range netIDs {
+		node[id] = id
+	}
+	for _, fault := range faults {
+		if fault.Kind != "short_nets" {
+			continue
+		}
+		keep, drop := node[fault.NetA], node[fault.NetB]
+		if drop == ground {
+			keep, drop = drop, keep
+		}
+		for id, current := range node {
+			if current == drop {
+				node[id] = keep
+			}
+		}
+	}
+	return node
 }
 
 func digitalState(voltage float64) string {

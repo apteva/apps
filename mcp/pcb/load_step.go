@@ -102,7 +102,7 @@ func regulatorOutputV(r regulatorBranch, sources []SimulationSource, capacitance
 		x := float64(timeUS-edge.TimeUS) * 1e-6 / tau
 		v -= edge.DeltaA * (tau / capacitance) * x * math.Exp(-x)
 	}
-	return v
+	return math.Max(0, v) // a load cannot pull the rail below ground
 }
 
 // loadStepReports computes the analytic dip and recovery for each step on
@@ -139,7 +139,7 @@ func loadStepReports(regulators []regulatorBranch, capacitors []capacitorBranch,
 				}
 				recovery = x * r.ResponseTimeUS
 			}
-			report := LoadStepReport{RegulatorID: r.ComponentID, OutputNetID: r.Output, NominalV: r.Voltage, StepA: roundFloat(edge.DeltaA, 6), StepAtUS: edge.TimeUS, OutputCapacitanceF: capacitance, ResponseTimeUS: r.ResponseTimeUS, StaticDropV: roundFloat(static, 6), PeakDipV: roundFloat(peak+static, 6), MinV: roundFloat(r.Voltage-static-peak, 6), RecoveryUS: roundFloat(recovery, 3), AssumedCapacitance: assumed}
+			report := LoadStepReport{RegulatorID: r.ComponentID, OutputNetID: r.Output, NominalV: r.Voltage, StepA: roundFloat(edge.DeltaA, 6), StepAtUS: edge.TimeUS, OutputCapacitanceF: capacitance, ResponseTimeUS: r.ResponseTimeUS, StaticDropV: roundFloat(static, 6), PeakDipV: roundFloat(math.Min(peak+static, r.Voltage), 6), MinV: roundFloat(math.Max(0, r.Voltage-static-peak), 6), RecoveryUS: roundFloat(recovery, 3), AssumedCapacitance: assumed}
 			if r.MaxCurrentA > 0 && after > r.MaxCurrentA {
 				report.CurrentLimited = true
 				report.MinV = roundFloat(math.Max(0, r.Voltage*r.MaxCurrentA/after), 6)

@@ -395,4 +395,90 @@ func TestV0121RevisionListIsMetadata(t *testing.T) {
 	}
 }
 
+// Item 2: faults must name real parts and nets, and a rail short shows.
+func TestV0121SimulationFaults(t *testing.T) {
+	def := svcDivider("10k", "10k")
+	def.Nets = append(def.Nets, svcNet("f1", "F1"), svcNet("f2", "F2"))
+	run := func(faults ...SimulationFault) (*SimulationResult, error) {
+		return simulateDefinition(def, SimulationOptions{Sources: svcFiveVolts, Faults: faults})
+	}
+	for _, bad := range []SimulationFault{{Kind: "short_nets", NetA: "mid", NetB: "vinn"}, {Kind: "short_nets", NetA: "mid", NetB: "mid"}, {Kind: "open_component", ComponentID: "r99"}, {Kind: "short", NetA: "mid", NetB: "gnd"}} {
+		if _, err := run(bad); err == nil {
+			t.Errorf("fault %+v accepted", bad)
+		}
+	}
+	r, err := run(SimulationFault{Kind: "short_nets", NetA: "vin", NetB: "gnd"})
+	if err != nil || r.FinalVoltage["vin"] != 0 || r.Status != "warning" {
+		t.Errorf("supply shorted to ground: %v %s %v", r.FinalVoltage, r.Status, err)
+	}
+	if r, err = run(SimulationFault{Kind: "short_nets", NetA: "vin", NetB: "mid"}); err != nil || r.FinalVoltage["mid"] != 5 || r.Status != "passed" {
+		t.Errorf("mid shorted to vin: %v %s %v", r.FinalVoltage, r.Status, err)
+	}
+	if r, err = run(SimulationFault{Kind: "short_nets", NetA: "f1", NetB: "f2"}); err != nil || math.Abs(r.FinalVoltage["mid"]-2.5) > 1e-6 || r.Status != "passed" {
+		t.Errorf("floating nets shorted: %v %s %v", r.FinalVoltage, r.Status, err)
+	}
+	node := sensorNodeExample()
+	r = svcSim(t, &node, SimulationOptions{Faults: []SimulationFault{{Kind: "short_nets", NetA: "v3v3", NetB: "gnd"}}})
+	if r.FinalVoltage["v3v3"] != 0 || r.Status != "warning" {
+		t.Errorf("regulator output shorted: %v %s", r.FinalVoltage["v3v3"], r.Status)
+	}
+}
+
+// Item 17: ground by name, dropout, LED pins and huge durations.
+func TestV0121SimulationModels(t *testing.T) {
+	def := svcDivider("10k", "10k")
+	def.Nets[1].ID, def.Nets[2].ID = "a_mid", "net3"
+	if r := svcSim(t, def, SimulationOptions{Sources: svcFiveVolts}); math.Abs(r.FinalVoltage["a_mid"]-2.5) > 1e-6 || r.FinalVoltage["net3"] != 0 {
+		t.Errorf("ground named GND on net3: %v", r.FinalVoltage)
+	}
+	regulator := Component{ID: "u1", Designator: "U1", Pins: []Pin{{ID: "p1", Name: "VIN"}, {ID: "p2", Name: "VOUT"}, {ID: "p3", Name: "GND"}}, Model: &ElectricalModel{Kind: "regulator", VoltageV: 3.3, DropoutVoltageV: .25}}
+	ldo := svcDef([]Component{regulator}, svcNet("vin", "VBAT", "u1:p1"), svcNet("out", "OUT", "u1:p2"), svcNet("gnd", "GND", "u1:p3"))
+	r := svcSim(t, ldo, SimulationOptions{Sources: []SimulationSource{{ID: "b", NetID: "vin", Kind: "dc", Value: 3.5}}})
+	if math.Abs(r.FinalVoltage["out"]-3.25) > 1e-9 || !svcWarned(r.Warnings, "u1", "dropout") || r.Status != "warning" {
+		t.Errorf("LDO in dropout: %v %s %v", r.FinalVoltage["out"], r.Status, r.Warnings)
+	}
+	r = svcSim(t, ldo, SimulationOptions{StepUS: 5, DurationUS: 1000, Sources: append([]SimulationSource{{ID: "l", NetID: "out", Kind: "load", Value: 1, StartUS: 100}}, svcFiveVolts...)})
+	for _, wave := range r.Waveforms {
+		for _, point := range wave.Points {
+			if point.Value < 0 {
+				t.Fatalf("net %s goes to %v V under load", wave.NetID, point.Value)
+			}
+		}
+	}
+	if r.LoadSteps[0].MinV < 0 {
+		t.Errorf("load report minimum %v", r.LoadSteps[0].MinV)
+	}
+	led := Component{ID: "d1", Designator: "D1", Name: "red LED", Pins: []Pin{{ID: "1", Number: "1", Name: "K"}, {ID: "2", Number: "2", Name: "A"}}}
+	circuit := func(led Component) *Definition {
+		return svcDef([]Component{led, svcTwoPin("r1", "R1", "1k")}, svcNet("vin", "VIN", "d1:2"), svcNet("k", "LED_K", "d1:1", "r1:1"), svcNet("gnd", "GND", "r1:2"))
+	}
+	r = svcSim(t, circuit(led), SimulationOptions{Sources: svcFiveVolts})
+	if state := r.DeviceStates[0]; state["anode_net"] != "vin" || state["cathode_net"] != "k" || state["on"] != true {
+		t.Errorf("LED with 1=K 2=A: %v", state)
+	}
+	open := circuit(led)
+	open.Nets[1].Nodes = open.Nets[1].Nodes[1:]
+	r = svcSim(t, open, SimulationOptions{Sources: svcFiveVolts})
+	if state := r.DeviceStates[0]; state["on"] != false {
+		t.Errorf("LED with an open cathode: %v", state)
+	}
+	if _, err := simulateDefinition(def, SimulationOptions{Sources: svcFiveVolts, DurationUS: math.MaxInt64, StepUS: 1}); err == nil {
+		t.Error("huge duration accepted")
+	}
+}
+
+// Bring-up rails come from supply names only.
+func TestV0121RailNames(t *testing.T) {
+	for name, want := range map[string]float64{"+3V3": 3.3, "USB_5V": 5, "USB5V": 5, "VBUS": 5, "VDD_1V8": 1.8, "-5V": -5, "V3V3": 3.3, "3.3V": 3.3, "12V_IN": 12, "EN_5V": 0, "UART_3V3_TX": 0, "VBUS_DET": 0, "5V_PG": 0, "SDA": 0, "GND": 0} {
+		if got, ok := voltageFromName(name); ok != (want != 0) || (ok && math.Abs(got-want) > 1e-9) {
+			t.Errorf("%s = %v %v, want %v", name, got, ok, want)
+		}
+	}
+	for _, check := range bringUpPlan(svcDef(nil, svcNet("gnd", "GND"), svcNet("neg", "-5V"))) {
+		if check.ID == "rail-neg" && (*check.ExpectedMin != -5.25 || *check.ExpectedMax != -4.75) {
+			t.Errorf("-5V expects %v to %v", *check.ExpectedMin, *check.ExpectedMax)
+		}
+	}
+}
+
 var _ = sdk.Caller{}
