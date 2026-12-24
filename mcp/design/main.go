@@ -50,6 +50,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	if err != nil {
 		return fmt.Errorf("initialize geometry engine: %w", err)
 	}
+	engine.memoryLimitMB = configInt(ctx, "geometry_memory_limit_mb", defaultMemoryLimitMB, 512, 16384)
 	artifactRoot := filepath.Join(dataDir, "artifacts")
 	if err := os.MkdirAll(artifactRoot, 0o700); err != nil {
 		return fmt.Errorf("create artifact directory: %w", err)

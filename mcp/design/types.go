@@ -9,7 +9,7 @@ import (
 const (
 	designSchema  = "apteva-design/v1"
 	engineName    = "replicad-opencascade"
-	engineVersion = "replicad-0.23.1-ocjs-0.23.0-ds0.11"
+	engineVersion = "replicad-0.23.1-ocjs-0.23.0-ds0.12"
 )
 
 type ParameterSpec struct {
@@ -330,6 +330,9 @@ type GeometryReport struct {
 	// ComponentBuilds counts linked-design builds: each linked design is
 	// built once per distinct parameter set and reused.
 	ComponentBuilds *ComponentBuildStats `json:"component_builds,omitempty"`
+	// PreviewSimplified names parts whose 3D preview was reduced to stay within
+	// the triangle limits. Exact geometry is not affected.
+	PreviewSimplified []string `json:"preview_simplified,omitempty"`
 }
 
 type ComponentBuildStats struct {

@@ -124,9 +124,12 @@ func (s *Service) importSTEP(ctx context.Context, filename string, body []byte, 
 	var out, stderr bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
-	runErr := cmd.Run()
+	runErr := s.engine.runLimited(ctx, cmd)
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("STEP import exceeded its time limit: %w", ctx.Err())
+	}
+	if errors.Is(runErr, errGeometryMemory) {
+		return nil, fmt.Errorf("STEP import stopped: %w", runErr)
 	}
 	parsed, err := parseRunnerOutput(out.Bytes())
 	if err != nil {
@@ -181,31 +184,20 @@ func (s *Service) importSTEP(ctx context.Context, filename string, body []byte, 
 		if artifact.Format != "mesh-json" || artifact.PartID != "" {
 			continue
 		}
-		body, err := os.ReadFile(artifact.Path)
-		if err != nil {
-			return nil, err
-		}
-		var document struct {
-			Parts []json.RawMessage `json:"parts"`
-		}
-		if err = json.Unmarshal(body, &document); err != nil {
-			return nil, err
-		}
-		for _, raw := range document.Parts {
-			var item struct {
-				ID string `json:"id"`
-			}
-			_ = json.Unmarshal(raw, &item)
+		err := eachMeshPart(artifact.Path, func(partID string, raw json.RawMessage) error {
 			for index := range a.Components {
-				if a.Components[index].ID != item.ID {
+				if a.Components[index].ID != partID {
 					continue
 				}
-				name := a.Components[index].ID + ".mesh.json"
-				if err = os.WriteFile(filepath.Join(dir, name), raw, 0600); err != nil {
-					return nil, err
+				if err := os.WriteFile(filepath.Join(dir, partID+".mesh.json"), raw, 0600); err != nil {
+					return err
 				}
 				a.Components[index].MeshSHA256 = digest(raw)
 			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		break
 	}
@@ -214,6 +206,9 @@ func (s *Service) importSTEP(ctx context.Context, filename string, body []byte, 
 		if t.Status != "pass" {
 			a.Diagnostics = append(a.Diagnostics, "Imported geometry includes invalid/open topology; reliable solid clearance is indeterminate")
 		}
+	}
+	if count := len(geometry.Report.PreviewSimplified); count > 0 {
+		a.Diagnostics = append(a.Diagnostics, fmt.Sprintf("The 3D preview of %d detailed component(s) was simplified; exact geometry, measurements and checks are unaffected", count))
 	}
 	encoded, _ := json.Marshal(a)
 	if err = os.WriteFile(filepath.Join(dir, "asset.json"), encoded, 0600); err != nil {
