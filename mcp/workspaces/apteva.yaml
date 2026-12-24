@@ -377,6 +377,19 @@ runtime:
     entry: mcp/workspaces
   port: 8080
   health_check: /health
+  artifacts:
+    linux-amd64:
+      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.14.0/workspaces-v0.14.0-linux-amd64.tar.gz
+      sha256: 4a72aa82c4e326d609c7cf19d6781ad8347caef7b469f4b393c291060818387a
+    linux-arm64:
+      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.14.0/workspaces-v0.14.0-linux-arm64.tar.gz
+      sha256: af8070217c0e43a4e514fd9b52248b9f8292be67cc1f66b8cedfabe88e7a16f0
+    darwin-arm64:
+      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.14.0/workspaces-v0.14.0-darwin-arm64.tar.gz
+      sha256: eba1b017abaed703ff1432c4038cd519734b7aad65010482f65b0920fbe05905
+    darwin-amd64:
+      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.14.0/workspaces-v0.14.0-darwin-amd64.tar.gz
+      sha256: 8e5ac321dfd3b4645efb6ef76cbd9c31534711ae7356875a36ad238c86120319
 
 db:
   driver: sqlite
