@@ -15,17 +15,19 @@ import (
 )
 
 func TestVenueKernelCopyIsCurrent(t *testing.T) {
-	src, err := os.ReadFile("venue_core.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := os.ReadFile("../strategies/internal/venuearb/generated_core.go")
-	if os.IsNotExist(err) {
-		t.Skip("standalone checkout")
-	}
-	want := "// Code generated from Trading by sync-paper.sh. DO NOT EDIT.\n" + strings.Replace(string(src), "package main", "package venuearb", 1)
-	if err != nil || string(got) != want {
-		t.Fatal("run sync-paper.sh")
+	for file, copied := range map[string]string{"venue_core.go": "generated_core.go", "venue_wide_types.go": "generated_wide.go"} {
+		src, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile("../strategies/internal/venuearb/" + copied)
+		if os.IsNotExist(err) {
+			t.Skip("standalone checkout")
+		}
+		want := "// Code generated from Trading by sync-paper.sh. DO NOT EDIT.\n" + strings.Replace(string(src), "package main", "package venuearb", 1)
+		if err != nil || string(got) != want {
+			t.Fatal("run sync-paper.sh")
+		}
 	}
 }
 
@@ -197,7 +199,7 @@ func TestVenueBooksRejectBadData(t *testing.T) {
 	if _, err := venueSnapshot(nil, [][]flexNumber{n(101, 1)}, 1, at); err == nil {
 		t.Error("one-sided book accepted")
 	}
-	for _, k := range []string{"binance:perp:BTC-USDC", "hyperliquid:spot:BTC-USDC", "uniswap-base:swap:BTC-USDC", "nope:spot:BTC-USD", "x"} {
+	for _, k := range []string{"binance:perp:BTC-XYZ", "coinbase:perp:BTC-USD", "uniswap-base:swap:BTC-USDC", "nope:spot:BTC-USD", "x"} {
 		if _, err := validVenueMarket(k); err == nil {
 			t.Error(k, "accepted")
 		}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { API } from "./PathReport";
+import { VENUES, WideScan } from "./WideScan";
 
 type Summary = { book: string; mode: string; status: string; policy: string; capital: number; equity: number; profit: number; trades: number; open: number; last: string; error?: string; halt?: string };
 type Snap = { b: [number, number][]; a: [number, number][]; r?: number; h?: number; g?: number; t: string };
@@ -17,7 +18,6 @@ type Book = Summary & {
 };
 type Event = { at: string; kind: string; route?: string; market?: string; detail?: Record<string, unknown> };
 
-const VENUES: Record<string, string> = { binance: "Binance", bybit: "Bybit", okx: "OKX", hyperliquid: "Hyperliquid", kraken: "Kraken", coinbase: "Coinbase", bitflyer: "bitFlyer (Japan)", upbit: "Upbit (Korea)", "uniswap-base": "Uniswap on Base" };
 const parse = (key: string) => { const [venue, kind, pair] = key.split(":"); const [base, quote] = pair.split("-"); return { venue, kind, base, quote }; };
 const label = (key: string) => { const m = parse(key); return `${VENUES[m.venue] || m.venue} ${m.base}/${m.quote}${m.kind === "perp" ? " perpetual" : ""}`; };
 const num = (n: number | undefined, d = 2) => (n ?? 0).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -81,7 +81,7 @@ export function buildSpec(form: { a: string; b: string; capital: number; notiona
     accounts.push({ venue: m.venue, currency: m.quote, amount: Number((form.capital / 2 / fx).toPrecision(8)) }, { venue: m.venue, currency: m.base, amount: Number((form.capital / 2 / price).toPrecision(8)) });
   }
   const coinFee = x.base === "BTC" ? 0.0002 : 0.002;
-  const cash = (from: typeof x, to: typeof x) => ({ from: from.venue, to: to.venue, currency: from.quote, to_currency: to.quote, fee_bps: from.quote === to.quote ? 0 : 10, fee_flat: Number((5 / rate(from.quote)).toPrecision(4)), minutes: ["JPY", "KRW"].includes(from.quote) || ["JPY", "KRW"].includes(to.quote) ? 1440 : 60 });
+  const cash = (from: typeof x, to: typeof x) => ({ from: from.venue, to: to.venue, currency: from.quote, to_currency: to.quote, fee_bps: from.quote === to.quote ? 0 : 10, fee_flat: Number((5 / rate(from.quote)).toPrecision(4)), minutes: [from.quote, to.quote].some((q) => ["JPY", "KRW", "TRY", "MXN", "BRL", "ZAR"].includes(q)) ? 1440 : 60 });
   const coin = (from: typeof x, to: typeof x) => ({ from: from.venue, to: to.venue, currency: x.base, fee_flat: coinFee, minutes: 60 });
   return { ...spec, accounts, lanes: [coin(x, y), coin(y, x), cash(x, y), cash(y, x)] };
 }
@@ -100,6 +100,7 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
   const [a, setA] = useState("");
   const [b, setB] = useState("");
   const wanted = useRef("");
+  const form = useRef<HTMLFormElement>(null);
 
   const get = useCallback(<T,>(params: Record<string, string>) => api<T>("GET", path, params), [api, path]);
   const load = useCallback(async () => {
@@ -146,6 +147,14 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
     } catch (x) { setError((x as Error).message); }
   };
 
+  // Paper needs recorded prices, so follow both markets first.
+  const paper = async (x: string, y: string) => {
+    const missing = [x, y].filter((k) => !markets.includes(k));
+    if (missing.length && !(await send({ action: "record", config: { interval_seconds: status?.config.interval_seconds || 30, retain_days: status?.config.retain_days || 30, markets: [...markets, ...missing] } }))) return;
+    setA(x); setB(y); setMode("start");
+    setTimeout(() => form.current?.scrollIntoView({ behavior: "smooth", block: "center" }), 50);
+  };
+
   const problems = Object.entries(status?.last?.errors || {});
   const s = detail?.state;
   return (
@@ -161,9 +170,11 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
       {error && <div role="alert" className="text-xs text-red border border-border rounded p-2">{error}</div>}
       {problems.length > 0 && <div className="text-xs text-text-muted border border-border rounded p-2">Missing from the last reading: {problems.map(([k, v]) => `${k.includes(":") ? label(k) : `${k} rate`} (${v})`).join("; ")}</div>}
 
+      <WideScan api={api} path={path} research={research} onPaper={research ? paper : undefined} />
+
       {research && scan.length > 0 && (
         <section>
-          <h3 className="text-sm font-semibold m-0 mb-1">Differences right now</h3>
+          <h3 className="text-sm font-semibold m-0 mb-1">Your recorded markets</h3>
           <p className="text-xs text-text-muted m-0 mb-2">For a $1,000 trade, in basis points (100 = 1%). Funding assumes today's rate lasts three days.</p>
           <div className="overflow-x-auto"><table className="w-full text-xs">
             <thead className="text-text-dim text-left"><tr><th className="py-1 pr-3 font-medium">Buy</th><th className="pr-3 font-medium">Sell</th><th className="pr-3 font-medium">Type</th><th className="pr-3 font-medium text-right">Difference</th><th className="pr-3 font-medium text-right">Costs</th><th className="font-medium text-right">Left over</th></tr></thead>
@@ -187,7 +198,7 @@ export function VenueBooks({ api, research = false }: { api: API; research?: boo
       )}
 
       {research && markets.length > 1 && (
-        <form onSubmit={submit} className="border border-border rounded p-3 space-y-3">
+        <form ref={form} onSubmit={submit} className="border border-border rounded p-3 space-y-3">
           <h3 className="text-sm font-semibold m-0">Test a pair</h3>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
             <Field name="First market"><select className={input} name="a" value={a} onChange={(e) => setA(e.target.value)}>{markets.map((k) => <option key={k} value={k}>{label(k)}</option>)}</select></Field>

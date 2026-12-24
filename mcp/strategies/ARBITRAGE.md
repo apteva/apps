@@ -16,6 +16,43 @@ decides. Neither app has a code path from these books to a broker or a wallet.
 | Replay | `replay` | both | your own recorded order books | price gaps, delays, failed legs |
 | Live paper | `start` | both | order books as they are recorded | the only realistic result |
 
+## Every coin, every exchange
+
+Choose **Follow every market** (tool: `wide_start`, then `opportunities`). There
+is nothing to configure: market lists come from the exchanges, so new coins
+appear on their own.
+
+1. Trading reads the best prices and funding of every market once a minute.
+2. Strategies picks the most promising pairs, several hundred markets per minute.
+   Pairs that passed are checked again on every reading; a failed pair rests 15
+   minutes. A full search takes several minutes.
+3. Trading reads real order books for those pairs, on-chain quotes in both
+   directions, a week of funding, and each exchange's wallet state.
+4. Strategies prices the size that fits and grades it.
+
+| Grade | Meaning |
+|---|---|
+| `good` | profitable after known costs, and every check passed |
+| `check` | profitable, but something is risky or not published; the reason is listed |
+| `blocked` | looks profitable but cannot be done now, usually because transfers are closed |
+
+| Type | Trade |
+|---|---|
+| `gap` | buy in one place, sell coins already held in another |
+| `funding` | long one perpetual, short another |
+| `carry` | buy the coin, short its perpetual; not available as a paper book yet |
+
+- Funding counts the **lower** of today's rate and last week's average.
+- Coins are matched by contract address. Without one, a gap above 5% is treated
+  as two coins that share a name and left out.
+- Gaps above 10% and funding above 5% a week always need a human look.
+- Binance, OKX, Bybit, Upbit and some others publish wallet state only to account
+  holders, so their gaps can never be graded `good`.
+- Bithumb, CoinEx, LBank, BitMart and AscendEX are not included: they could not be
+  reached to build and test against. Indodax and Coinbase futures are not either.
+- On-chain prices come from DexScreener for discovery and from KyberSwap and
+  Jupiter quotes for the check. Token taxes are not detected.
+
 ## Policies
 
 **funding** holds one perpetual long and another short and collects the funding
@@ -39,7 +76,7 @@ including a share of the cost of moving cash and coins back.
 
 ## What is not
 
-- Prices are polled every 10 seconds or slower, not streamed. Differences that
+- Prices are polled every 10 seconds or slower (every market: once a minute), not streamed. Differences that
   last milliseconds are invisible, and this must not be read as evidence about them.
 - Queue position, rebates, volume tiers, withdrawal suspensions, taxes, account
   eligibility and capital controls. A Korean price gap can persist because

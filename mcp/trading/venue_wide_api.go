@@ -1,0 +1,166 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"time"
+
+	sdk "github.com/apteva/app-sdk"
+)
+
+func readWide(db *sql.DB, pid string) (enabled bool, interval int, err error) {
+	err = db.QueryRow("SELECT enabled,interval_seconds FROM venue_wide WHERE project=?", pid).Scan(&enabled, &interval)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, 60, nil
+	}
+	return
+}
+
+const (
+	coinRefresh = 20 * time.Minute
+	coinRetry   = 3 * time.Minute
+)
+
+// wideTick sweeps every venue when due. Coin lists load on their own because
+// some venues take half a minute to send them.
+func wideTick(ctx context.Context, app *sdk.AppCtx) error {
+	if sdk.CurrentEnvironmentID() != "" {
+		return nil
+	}
+	pid, err := resolveProjectFromArgs(nil)
+	if err != nil {
+		return nil
+	}
+	enabled, interval, err := readWide(app.AppDB(), pid)
+	if err != nil || !enabled {
+		return err
+	}
+	f := liveWideFeeds
+	if !f.running.TryLock() {
+		return nil
+	}
+	defer f.running.Unlock()
+	s := f.latest()
+	if s != nil && time.Since(s.At) < time.Duration(interval)*time.Second {
+		return nil
+	}
+	f.sweepAll(ctx)
+	f.stateMu.RLock()
+	age, bad := time.Since(f.coinsAt), len(f.coinErr) > 0
+	f.stateMu.RUnlock()
+	if (age > coinRefresh || bad && age > coinRetry) && f.loading.TryLock() {
+		go func() {
+			defer f.loading.Unlock()
+			call, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			f.loadCoins(call)
+		}()
+	}
+	return nil
+}
+
+func wideAction(db *sql.DB, pid, action string, args map[string]any) (any, error) {
+	enabled, interval, err := readWide(db, pid)
+	if err != nil {
+		return nil, err
+	}
+	f := liveWideFeeds
+	switch action {
+	case "wide_start":
+		c := struct {
+			Interval int `json:"interval_seconds"`
+		}{interval}
+		if args["config"] != nil {
+			if err := decodeContract(args["config"], &c); err != nil {
+				return nil, err
+			}
+		}
+		if c.Interval < 30 || c.Interval > 3600 {
+			return nil, errors.New("interval_seconds must be 30 to 3600")
+		}
+		_, err := db.Exec("INSERT INTO venue_wide(project,enabled,interval_seconds) VALUES(?,1,?) ON CONFLICT(project) DO UPDATE SET enabled=1,interval_seconds=excluded.interval_seconds", pid, c.Interval)
+		return map[string]any{"enabled": true, "interval_seconds": c.Interval}, err
+	case "wide_stop":
+		_, err := db.Exec("UPDATE venue_wide SET enabled=0 WHERE project=?", pid)
+		return map[string]any{"enabled": false}, err
+	case "coverage", "wide":
+		s := f.latest()
+		out := map[string]any{"enabled": enabled, "interval_seconds": interval}
+		if s == nil || !enabled {
+			return out, nil
+		}
+		f.stateMu.RLock()
+		out["coin_errors"], out["coins_at"], out["wallet_lists"] = f.coinErr, f.coinsAt.UTC(), len(f.coins)
+		f.stateMu.RUnlock()
+		out["at"], out["venues"], out["coins"], out["markets"], out["tokens"] = s.At, s.Venues, s.Coins, len(s.Markets), s.Tokens
+		if action == "wide" {
+			blob, err := sealPaper(s)
+			if err != nil {
+				return nil, err
+			}
+			out["data"] = base64.StdEncoding.EncodeToString(blob)
+		}
+		return out, nil
+	case "wide_check":
+		var keys []string
+		if err := decodeContract(args["keys"], &keys); err != nil {
+			return nil, err
+		}
+		if len(keys) == 0 || len(keys) > wideCheckLimit {
+			return nil, fmt.Errorf("check 1 to %d markets", wideCheckLimit)
+		}
+		if !enabled {
+			return nil, errors.New("following every market is off")
+		}
+		blob, err := sealPaper(f.check(context.Background(), keys))
+		return map[string]any{"data": base64.StdEncoding.EncodeToString(blob)}, err
+	}
+	return nil, errors.New("invalid action")
+}
+
+// ---- paper books on any venue -------------------------------------------
+
+func (f *wideFeeds) pick(m VenueMarket) (WideMarket, error) {
+	f.stateMu.RLock()
+	defer f.stateMu.RUnlock()
+	if f.sweep == nil || time.Since(f.sweep.At) > listingKeep {
+		return WideMarket{}, errors.New("turn on following every market first")
+	}
+	l, ok := f.listed[listingKey(m.Venue, m.Kind, m.Base, m.Quote)]
+	if !ok {
+		return WideMarket{}, fmt.Errorf("%s is not listed", m.Key())
+	}
+	return l.WideMarket, nil
+}
+
+// renamed says that a venue lists this market under a name the plain feeds
+// would not guess, such as 1000PEPE or BTCPERP.
+func (f *wideFeeds) renamed(m VenueMarket) bool {
+	w, err := f.pick(m)
+	return err == nil && (w.Unit > 1 || m.Venue == "bybit" && m.Kind == "perp" && m.Quote != "USDT")
+}
+func (f *wideFeeds) snapshot(ctx context.Context, m VenueMarket) (VenueSnap, error) {
+	w, err := f.pick(m)
+	if err != nil {
+		return VenueSnap{}, err
+	}
+	s, err := f.book(ctx, w)
+	if err == nil && m.Kind == "perp" {
+		s.Mark, s.Rate, s.Hours, s.Next = s.Mid(), w.Rate, w.Hours, w.Next
+	}
+	return s, err
+}
+func (f *wideFeeds) settledFor(ctx context.Context, m VenueMarket, from, to time.Time) ([]VenueFunding, error) {
+	w, err := f.pick(m)
+	if err != nil {
+		return nil, err
+	}
+	out, err := f.funding(ctx, w, from, to)
+	for i := range out {
+		out[i].Market = m.Key()
+	}
+	return out, err
+}

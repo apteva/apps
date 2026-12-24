@@ -13,3 +13,6 @@ done
 { echo '// Code generated from Trading by sync-paper.sh. DO NOT EDIT.'
   sed '1s/package main/package venuearb/' venue_core.go
 } > ../strategies/internal/venuearb/generated_core.go
+{ echo '// Code generated from Trading by sync-paper.sh. DO NOT EDIT.'
+  sed '1s/package main/package venuearb/' venue_wide_types.go
+} > ../strategies/internal/venuearb/generated_wide.go

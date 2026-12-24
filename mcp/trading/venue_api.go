@@ -25,7 +25,7 @@ type venuePlan struct {
 func venueAction(db *sql.DB, pid string, args map[string]any, internal bool) (any, error) {
 	action, name := strArg(args, "action"), strArg(args, "book")
 	switch action {
-	case "create", "next", "tape", "commit", "fail":
+	case "create", "next", "tape", "commit", "fail", "wide", "wide_check":
 		if !internal {
 			return nil, errors.New("arbitrage books are created and evaluated by Strategies")
 		}
@@ -67,6 +67,8 @@ func venueAction(db *sql.DB, pid string, args map[string]any, internal bool) (an
 			return nil, err
 		}
 		return map[string]any{"recording": enabled, "config": c, "last_at": last, "last": json.RawMessage(status), "observations": n, "from": from.Int64, "to": to.Int64}, nil
+	case "coverage", "wide_start", "wide_stop", "wide", "wide_check":
+		return wideAction(db, pid, action, args)
 	case "latest":
 		f, err := latestVenueFrame(db, pid)
 		return map[string]any{"frame": f}, err
@@ -454,11 +456,12 @@ func venueTool(internal bool) sdk.Tool {
 		for _, k := range []string{"mode", "start", "end", "data", "message"} {
 			props[k] = map[string]any{"type": "string"}
 		}
+		props["keys"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 		props["skip"] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 		props["revision"] = map[string]any{"type": "integer"}
 		props["spec"] = map[string]any{"type": "object"}
 	}
-	tool := sdk.Tool{Name: name, Description: "Paper only, no broker route. Record synchronized public order books, funding and exchange rates from several venues, and inspect multi-venue paper books. Actions: catalog, record (config, or omit for the default list), stop_recording, status, latest, list, get, events (after pages back by ID), equity, pause (closes positions first), resume. Create books with strategy_arbitrage in Strategies.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: func(call context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+	tool := sdk.Tool{Name: name, Description: "Paper only, no broker route. Record synchronized public order books, funding and exchange rates from several venues, and inspect multi-venue paper books. Actions: catalog, record (config, or omit for the default list), stop_recording, status, latest, list, get, coverage, wide_start (config {interval_seconds}: follow every market of every exchange, found automatically), wide_stop, events (after pages back by ID), equity, pause (closes positions first), resume. Create books with strategy_arbitrage in Strategies.", InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: func(call context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 		if internal {
 			if err := requireStrategiesCaller(call); err != nil {
 				return nil, err
@@ -498,7 +501,7 @@ func venueHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		switch strArg(args, "action") {
-		case "catalog", "status", "latest", "list", "get", "events", "equity":
+		case "catalog", "coverage", "status", "latest", "list", "get", "events", "equity":
 		default:
 			httpErr(w, 405, "POST required")
 			return

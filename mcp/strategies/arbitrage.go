@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,12 @@ import (
 var defaultVenueFees = map[string]float64{
 	"binance:spot": 10, "binance:perp": 5, "bybit:spot": 10, "bybit:perp": 5.5, "okx:spot": 10, "okx:perp": 5,
 	"hyperliquid:perp": 4.5, "kraken:spot": 40, "coinbase:spot": 60, "bitflyer:spot": 15, "upbit:spot": 5,
+	"binanceus:spot": 10, "aster:perp": 4, "kucoin:spot": 10, "kucoin:perp": 6, "gate:spot": 20, "gate:perp": 5,
+	"mexc:spot": 8, "mexc:perp": 4, "bitget:spot": 10, "bitget:perp": 6, "htx:spot": 20, "htx:perp": 6,
+	"kraken:perp": 5, "bitstamp:spot": 40, "bitfinex:spot": 20, "cryptocom:spot": 50, "coinone:spot": 20,
+	"bitbank:spot": 12, "bitvavo:spot": 25, "whitebit:spot": 10, "whitebit:perp": 5.5, "poloniex:spot": 20,
+	"xt:spot": 20, "bingx:spot": 10, "bingx:perp": 5, "btcturk:spot": 20, "bitso:spot": 65, "luno:spot": 60,
+	"phemex:perp": 6, "dydx:perp": 5, "lighter:perp": 0, "lighter:spot": 0, "hyperliquid:spot": 7,
 	// A swap quote already includes the pool fee.
 	"uniswap-base:swap": 0,
 }
@@ -156,29 +163,9 @@ func arbitrageAction(app *sdk.AppCtx, args map[string]any) (any, error) {
 	req := map[string]any{"action": action, "book": strArg(args, "book"), "_project_id": pid}
 	switch action {
 	case "scan":
-		var c struct {
-			Notional float64            `json:"notional_usd"`
-			Horizon  float64            `json:"horizon_hours"`
-			Fees     map[string]float64 `json:"fee_bps"`
-		}
-		if args["config"] != nil {
-			if err := decodeStrict(args["config"], &c); err != nil {
-				return nil, err
-			}
-		}
-		if c.Notional == 0 {
-			c.Notional = 1000
-		}
-		if c.Horizon == 0 {
-			c.Horizon = 72
-		}
-		if !finite(c.Notional) || !finite(c.Horizon) || c.Notional < 10 || c.Notional > 1e7 || c.Horizon <= 0 || c.Horizon > 2160 {
-			return nil, errors.New("notional_usd must be 10 to 10000000 and horizon_hours up to 2160")
-		}
-		for k, v := range c.Fees {
-			if !finite(v) || v < 0 || v > 500 {
-				return nil, fmt.Errorf("invalid fee for %s", k)
-			}
+		c, err := readScanConfig(args["config"], 72)
+		if err != nil {
+			return nil, err
 		}
 		var latest struct{ Frame *arb.VenueFrame }
 		req["action"] = "latest"
@@ -195,6 +182,22 @@ func arbitrageAction(app *sdk.AppCtx, args map[string]any) (any, error) {
 		}
 		return map[string]any{"at": latest.Frame.At, "age_seconds": int(time.Since(latest.Frame.At).Seconds()), "opportunities": found, "notional_usd": c.Notional, "horizon_hours": c.Horizon, "fee_bps": fees,
 			"note": "Net is after fees, spread, visible depth and network cost. It excludes transfers, delays and failed legs, which only a book models."}, nil
+	case "opportunities":
+		c, err := readScanConfig(args["config"], wideHours)
+		if err != nil {
+			return nil, err
+		}
+		out, err := wideReport(app.AppDB(), pid, c.Fees, c.Notional, c.Horizon)
+		if err != nil {
+			return nil, err
+		}
+		var cover map[string]any
+		req["action"] = "coverage"
+		if err := callTrading(app, "venue_sync", req, &cover); err != nil {
+			return nil, err
+		}
+		out["coverage"] = cover
+		return out, nil
 	case "start", "backtest", "replay":
 		var spec arb.VenueSpec
 		if err := decodeStrict(args["spec"], &spec); err != nil {
@@ -214,13 +217,13 @@ func arbitrageAction(app *sdk.AppCtx, args map[string]any) (any, error) {
 		req["action"], req["spec"] = "create", spec
 		req["mode"] = map[string]string{"start": "forward", "backtest": "history", "replay": "replay"}[action]
 		req["start"], req["end"] = strArg(args, "start"), strArg(args, "end")
-	case "record":
+	case "record", "wide_start":
 		if args["config"] != nil {
 			req["config"] = args["config"]
 		}
 	case "events":
 		req["after"] = int64Arg(args, "after", 0)
-	case "catalog", "stop_recording", "status", "latest", "list", "get", "equity", "pause", "resume":
+	case "catalog", "coverage", "wide_stop", "stop_recording", "status", "latest", "list", "get", "equity", "pause", "resume":
 	default:
 		return nil, errors.New("invalid arbitrage action")
 	}
@@ -240,7 +243,7 @@ func arbitrageTool() sdk.Tool {
 		props[k] = map[string]any{"type": "string"}
 	}
 	return sdk.Tool{Name: "strategy_arbitrage", Description: `Paper only; no order can reach a real venue. Find and test price or funding differences between crypto venues. Market keys look like binance:perp:BTC-USDT, bitflyer:spot:BTC-JPY or uniswap-base:swap:ETH-USDC.
-Actions: catalog (venues, default fees); record (config {markets, interval_seconds, retain_days}, omit for defaults) and stop_recording; status; scan (config {notional_usd, horizon_hours, fee_bps}) ranks current differences after costs; backtest (funding policy only, start and exclusive end as YYYY-MM-DD, up to 90 days, hourly prices with settled funding); replay (either policy, RFC 3339 start and end inside recorded data); start (live paper); list, get, events, equity, pause (closes first), resume.
+Actions: wide_start (config {interval_seconds}) follows every coin on every exchange and the main chains, found automatically, and wide_stop ends it; opportunities (config {notional_usd, horizon_hours, fee_bps}) lists what that found with checked order books, one week of funding, wallet state and contract match, graded good, check or blocked with reasons; coverage lists exchanges and errors; catalog (venues, default fees); record (config {markets, interval_seconds, retain_days}, omit for defaults) and stop_recording; status; scan (config {notional_usd, horizon_hours, fee_bps}) ranks current differences after costs; backtest (funding policy only, start and exclusive end as YYYY-MM-DD, up to 90 days, hourly prices with settled funding); replay (either policy, RFC 3339 start and end inside recorded data); start (live paper); list, get, events, equity, pause (closes first), resume.
 spec: policy funding (long one perpetual, short another) or gap (buy on one venue, sell inventory held on the other); accounts [{venue, currency, amount}] with separate balances per venue; routes [{name, a, b}]; notional_usd; entry_bps, exit_bps; horizon_hours, smoothing_hours, min_hold_hours, max_hold_hours, cooldown_minutes; max_open; lanes [{from, to, currency, to_currency, fee_flat, fee_bps, minutes, min, max}] for transfers; fee_bps {"venue:kind": taker}; latency_ms, leg_delay_ms, max_quote_age_ms, max_slippage_bps, max_attempts; leg_failure_pct and seed to inject failed legs; initial_margin, maintenance_margin, max_loss_pct.
 Profit is measured against holding the starting accounts.`, InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: func(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
 		return arbitrageAction(app, args)
@@ -262,8 +265,17 @@ func arbitrageHTTP(w http.ResponseWriter, r *http.Request) {
 				args[k] = v
 			}
 		}
+		config := map[string]any{}
+		for _, k := range []string{"notional_usd", "horizon_hours"} {
+			if v, err := strconv.ParseFloat(r.URL.Query().Get(k), 64); err == nil {
+				config[k] = v
+			}
+		}
+		if len(config) > 0 {
+			args["config"] = config
+		}
 		switch strArg(args, "action") {
-		case "catalog", "status", "latest", "scan", "list", "get", "events", "equity":
+		case "catalog", "coverage", "opportunities", "status", "latest", "scan", "list", "get", "events", "equity":
 		default:
 			httpErr(w, 405, "POST required")
 			return

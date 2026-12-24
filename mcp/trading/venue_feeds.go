@@ -29,6 +29,7 @@ type venueFeeds struct {
 	okx    map[string]float64 // contract value in base units
 	hours  map[string]float64 // Binance funding interval by symbol
 	hoursT time.Time
+	wide   *wideFeeds // every other venue
 }
 
 func newVenueFeeds() *venueFeeds {
@@ -67,6 +68,9 @@ func validVenueMarket(key string) (VenueMarket, error) {
 			}
 			return m, nil
 		}
+	}
+	if m.Kind != "swap" && wideKinds[m.Venue+":"+m.Kind] && wideQuoteSet[m.Quote] {
+		return m, nil
 	}
 	return m, fmt.Errorf("%s is not a supported market", key)
 }
@@ -228,6 +232,9 @@ func (v *venueFeeds) binanceHours(ctx context.Context, symbol string) (float64, 
 }
 
 func (v *venueFeeds) snap(ctx context.Context, m VenueMarket) (VenueSnap, error) {
+	if v.wide != nil && v.wide.renamed(m) {
+		return v.wide.snapshot(ctx, m)
+	}
 	depth := strconv.Itoa(venueDepth)
 	now := func() time.Time { return time.Now().UTC() }
 	sym := m.Base + m.Quote
@@ -432,6 +439,9 @@ func (v *venueFeeds) snap(ctx context.Context, m VenueMarket) (VenueSnap, error)
 	case "uniswap-base:swap":
 		return v.uniswap(ctx)
 	}
+	if v.wide != nil {
+		return v.wide.snapshot(ctx, m)
+	}
 	return VenueSnap{}, fmt.Errorf("%s has no feed", m.Key())
 }
 
@@ -491,7 +501,7 @@ func (v *venueFeeds) rate(ctx context.Context, currency string) (VenueRate, erro
 		}
 		return VenueRate{s.Mid(), s.At}, nil
 	}
-	if currency == "KRW" || currency == "JPY" {
+	if wideQuoteSet[currency] {
 		var r struct {
 			Chart struct {
 				Result []struct {
@@ -515,6 +525,16 @@ func (v *venueFeeds) rate(ctx context.Context, currency string) (VenueRate, erro
 
 // settled returns funding payments in (from, to].
 func (v *venueFeeds) settled(ctx context.Context, m VenueMarket, from, to time.Time) ([]VenueFunding, error) {
+	switch m.Venue {
+	case "binance", "bybit", "okx", "hyperliquid":
+		if v.wide != nil && v.wide.renamed(m) {
+			return v.wide.settledFor(ctx, m, from, to)
+		}
+	default:
+		if v.wide != nil {
+			return v.wide.settledFor(ctx, m, from, to)
+		}
+	}
 	out := []VenueFunding{}
 	add := func(at time.Time, rate, mark float64) {
 		// Venues stamp a settlement up to a few seconds past its hour.

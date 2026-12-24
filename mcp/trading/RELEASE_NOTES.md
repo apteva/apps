@@ -1,3 +1,7 @@
+## 0.31.0
+
+Follow every coin on every reachable exchange, found automatically: 31 exchanges with public data and tokens on eight blockchains, refreshed each minute. Read any market's order book, one week of funding, contract addresses and whether deposits and withdrawals are open. Record up to 40 markets, on any of these exchanges, for paper books. Following is off until you turn it on. Public data only; no account and no broker path. [Arbitrage guide](../strategies/ARBITRAGE.md)
+
 ## 0.30.0
 
 Record synchronized public order books, funding and exchange rates from Binance, Bybit, OKX, Hyperliquid, Kraken, Coinbase, bitFlyer, Upbit and Uniswap on Base. Keep paper books with a separate balance per venue and currency, linked legs, transfers, margin and liquidation. Strategies 0.14.0 makes the decisions; Trading replays and verifies them. No broker path is added. [Arbitrage guide](../strategies/ARBITRAGE.md)

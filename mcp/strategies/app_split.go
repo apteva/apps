@@ -62,7 +62,7 @@ func (a *App) Workers() []sdk.Worker {
 			tickEvery = fmt.Sprintf("@every %ds", n)
 		}
 	}
-	return []sdk.Worker{{Name: "python_study", Schedule: "@every 10s", Run: pythonStudyTick}, {Name: "portfolio_tick", Schedule: "@every 10s", Run: portfolioTick}, {Name: "arbitrage_tick", Schedule: "@every 10s", Run: arbitrageTick}, {Name: "contract_tick", Schedule: tickEvery, Run: contractsTick}, {Name: "strategy_tick", Schedule: tickEvery, Run: func(call context.Context, ctx *sdk.AppCtx) error {
+	return []sdk.Worker{{Name: "python_study", Schedule: "@every 10s", Run: pythonStudyTick}, {Name: "portfolio_tick", Schedule: "@every 10s", Run: portfolioTick}, {Name: "arbitrage_tick", Schedule: "@every 10s", Run: arbitrageTick}, {Name: "arbitrage_wide", Schedule: "@every 10s", Run: arbitrageWideTick}, {Name: "contract_tick", Schedule: tickEvery, Run: contractsTick}, {Name: "strategy_tick", Schedule: tickEvery, Run: func(call context.Context, ctx *sdk.AppCtx) error {
 		if sdk.CurrentEnvironmentID() != "" {
 			return nil
 		}

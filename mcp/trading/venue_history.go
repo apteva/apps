@@ -138,6 +138,11 @@ func (v *venueFeeds) history(ctx context.Context, markets []string, start, end t
 		if m.Kind != "perp" {
 			return nil, errors.New("history supports perpetual funding only; replay recorded books for price gaps")
 		}
+		switch m.Venue {
+		case "binance", "bybit", "okx", "hyperliquid":
+		default:
+			return nil, fmt.Errorf("%s has no price history here; use Binance, Bybit, OKX or Hyperliquid, or start a live paper book", m.Venue)
+		}
 		s := &series{}
 		if s.px, err = v.hourly(ctx, m, start, end); err != nil {
 			return nil, err

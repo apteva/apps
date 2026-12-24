@@ -12,7 +12,9 @@ const at="2026-01-01T00:00:00Z";
 const q=(p:number)=>({b:[[p-1,1]] as [number,number][],a:[[p+1,1]] as [number,number][],t:at});
 const frame={at,s:{[A]:q(1000),[B]:q(1000),[K]:q(1000),[J]:q(100000)},fx:{USDT:{v:1,t:at},USDC:{v:1,t:at},JPY:{v:.01,t:at}}};
 const state={book:"pair",mode:"forward",status:"active",policy:"funding",capital:10000,equity:10012,profit:12.5,trades:3,open:1,start:at,last:at,frames:9,max_drawdown_pct:.4,spec:{policy:"funding",notional_usd:1000,routes:[{name:"r",a:A,b:B}]},balances:{binance:{USDT:5000}},positions:{[A]:{qty:.5,avg:1000}},holds:{},in_transit:[],stats:{funding:20,fees:5,slippage:1,gas:.5,transfer_fees:1,penalties:0,fills:6,failed_legs:2,repairs:1,trades:3,transfers:0,liquidations:0}};
-const reply=(action:string)=>({status:{recording:true,config:{markets:[A,B,K,J],interval_seconds:30,retain_days:30},last:{markets:3,errors:{[J]:"timeout"}},last_at:1,observations:10,from:1,to:2},list:{books:[state]},latest:{frame},scan:{opportunities:[{route:"r",a:A,b:B,policy:"funding",dir:-1,gross_bps:30,fee_bps:19,spread_and_depth_bps:1,network_bps:0,net_bps:10,notional_usd:1000}]},get:{state},equity:{points:[[1,10000],[3600,10012.5]]},events:{events:[{at,kind:"leg_failed",market:B}]}} as Record<string,unknown>)[action];
+const cover={enabled:true,interval_seconds:60,at,coins:1870,markets:21710,tokens:1880,wallet_lists:12,venues:{"bitget spot":{markets:9},"luno spot":{markets:0,error:"timeout"},"on chain":{markets:5}}};
+const wide={type:"funding",coin:"ABC",a:"bitget:perp:ABC-USDT:ABCUSDT",b:"gate:perp:ABC-USDT:ABC_USDT",grade:"good",gross_bps:160,fee_bps:20,spread_bps:20,moving_bps:0,net_bps:120,net_usd:3,size_usd:250,rate_now_bps:900,rate_week_bps:160,price_a:1,price_b:1,identity:"likely",checked_at:at,since:at,paper:["bitget:perp:ABC-USDT","gate:perp:ABC-USDT"]};
+const reply=(action:string)=>({status:{recording:true,config:{markets:[A,B,K,J],interval_seconds:30,retain_days:30},last:{markets:3,errors:{[J]:"timeout"}},last_at:1,observations:10,from:1,to:2},list:{books:[state]},latest:{frame},scan:{opportunities:[{route:"r",a:A,b:B,policy:"funding",dir:-1,gross_bps:30,fee_bps:19,spread_and_depth_bps:1,network_bps:0,net_bps:10,notional_usd:1000}]},get:{state},equity:{points:[[1,10000],[3600,10012.5]]},events:{events:[{at,kind:"leg_failed",market:B}]},coverage:cover,opportunities:{at,opportunities:[wide],counts:{mismatched:4},coverage:cover}} as Record<string,unknown>)[action];
 for(const research of [true,false]) test(`arbitrage ${research?"research":"read"} view is paper only and shows costs`,async()=>{
  const posts:any[]=[];
  const api=(async(method:string,path:string,params:any,body:any)=>{expect(path).toBe(research?"/arbitrage":"/venue-books");if(method==="POST"){posts.push(body);return {}}if(!research)expect(params.action).not.toBe("scan");return reply(params.action)}) as any;
@@ -43,4 +45,23 @@ test("says when a result is chance or when nothing traded",()=>{
  const lucky={...state,profit:155};
  expect(reading(lucky)).toContain("chance");
  expect(reading({...state,status:"completed",profit:0,stats:{...state.stats,fills:0}})).toContain("No trade was made");
+});
+
+test("a found opportunity explains itself and can start a paper test",async()=>{
+ const posts:any[]=[];
+ const api=(async(method:string,path:string,params:any,body:any)=>{if(method==="POST"){posts.push(body);return {}}return reply(params.action)}) as any;
+ const node=document.createElement("div");document.body.append(node);root=createRoot(node);
+ await act(async()=>{root.render(<VenueBooks api={api} research/>)});
+ await act(async()=>{await new Promise(r=>setTimeout(r,320))});
+ expect(node.textContent).toContain("1,870 coins in 21,710 markets on 2 exchanges");
+ expect(node.textContent).toContain("1 exchange lists failed");
+ expect(node.textContent).toContain("on $250 only");
+ expect(node.textContent).toContain("Left out 4 large gaps");
+ const click=async(t:string)=>{const b=Array.from(node.querySelectorAll("button")).find(b=>b.textContent===t)!;await act(async()=>{b.click();await new Promise(r=>setTimeout(r,20))})};
+ await click("ABC");
+ expect(node.textContent).toContain("+9.00% at today's rates, +1.60% at last week's average");
+ await click("Set up a paper test");
+ expect(posts.length).toBe(1);
+ expect(posts[0].action).toBe("record");
+ expect(posts[0].config.markets).toEqual([A,B,K,J,...wide.paper]);
 });

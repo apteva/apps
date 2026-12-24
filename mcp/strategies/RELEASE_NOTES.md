@@ -1,3 +1,6 @@
+## 0.15.0
+
+Search every coin on every exchange for price gaps, funding differences and hold-and-short trades. Each result is priced from real order books at the size that fits, then checked for a matching contract, open transfers and a week of funding, and graded with reasons. Set up a paper test from any result. Requires Trading 0.31.0. [Arbitrage guide](ARBITRAGE.md)
 
 ## 0.14.0
 

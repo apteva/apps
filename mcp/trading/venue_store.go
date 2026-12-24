@@ -26,8 +26,8 @@ func (c *venueRecorder) normalize() error {
 	if c.Days == 0 {
 		c.Days = 30
 	}
-	if c.Interval < 10 || c.Interval > 3600 || c.Days < 1 || c.Days > 365 || len(c.Markets) < 1 || len(c.Markets) > 24 {
-		return errors.New("record 1 to 24 markets every 10 to 3600 seconds and keep 1 to 365 days")
+	if c.Interval < 10 || c.Interval > 3600 || c.Days < 1 || c.Days > 365 || len(c.Markets) < 1 || len(c.Markets) > 40 {
+		return errors.New("record 1 to 40 markets every 10 to 3600 seconds and keep 1 to 365 days")
 	}
 	set := map[string]bool{}
 	for _, k := range c.Markets {
