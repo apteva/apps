@@ -111,7 +111,7 @@ func runFirmwareLab(def *Definition, options FirmwareOptions) (*FirmwareRunResul
 	}
 	options.SensorValues = sensors
 	result := &FirmwareRunResult{Schema: firmwareSchema, Engine: engineVersion, Status: "passed", Language: "arduino", Board: options.Board, Runtime: firmwareRuntimeName, Iterations: options.Iterations, SerialOutput: []string{}, PinModes: map[string]string{}, PinStates: map[string]string{}, I2CTransactions: []I2CTransaction{}, Variables: map[string]float64{}, Warnings: []string{}}
-	_, _, _, devices := compileSimulationModel(def, nil)
+	_, _, _, devices, _ := compileSimulationModel(def, nil)
 	result.VirtualDevices = devices
 	state := &firmwareRuntimeState{result: result, options: options, variables: map[string]float64{}, functions: map[string]fwFunction{}, i2cAddress: -1, i2cBytes: []int{}, i2cCursor: map[int]int{}, ledcPins: map[int]string{}, adcBits: firmwareDefaultADCBits(options.Board)}
 	for name, value := range firmwareBoardPins(def) {

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -101,10 +100,8 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 		return nil, fmt.Errorf("simulation exceeds 2000 samples; increase step_us")
 	}
 	netIDs := make([]string, 0, len(def.Nets))
-	netNames := map[string]string{}
 	for _, net := range def.Nets {
 		netIDs = append(netIDs, net.ID)
-		netNames[net.ID] = net.Name
 	}
 	if len(netIDs) == 0 {
 		return nil, fmt.Errorf("simulation requires at least one net")
@@ -146,8 +143,8 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 		}
 	}
 
-	resistors, capacitors, regulators, deviceStates := compileSimulationModel(def, merged.Faults)
-	result := &SimulationResult{Schema: simulationSchema, Engine: engineVersion, Status: "passed", DurationUS: merged.DurationUS, StepUS: merged.StepUS, Samples: samples, Sources: merged.Sources, Faults: merged.Faults, FinalVoltage: map[string]float64{}, FinalDigital: map[string]string{}, DeviceStates: deviceStates, Warnings: []string{}}
+	resistors, capacitors, regulators, deviceStates, modelWarnings := compileSimulationModel(def, merged.Faults)
+	result := &SimulationResult{Schema: simulationSchema, Engine: engineVersion, Status: "passed", DurationUS: merged.DurationUS, StepUS: merged.StepUS, Samples: samples, Sources: merged.Sources, Faults: merged.Faults, FinalVoltage: map[string]float64{}, FinalDigital: map[string]string{}, DeviceStates: deviceStates, Warnings: modelWarnings}
 	for _, probe := range merged.Probes {
 		kind := probe.Kind
 		if kind == "" {
@@ -268,7 +265,10 @@ func simulateDefinition(def *Definition, options SimulationOptions) (*Simulation
 			state["powered"] = sensorPowered(state, result.FinalVoltage)
 		}
 	}
-	_ = netNames
+	// Anything worth a warning means the run is not a clean pass.
+	if len(result.Warnings) > 0 {
+		result.Status = "warning"
+	}
 	return result, nil
 }
 
@@ -291,7 +291,7 @@ func mergeSimulationOptions(spec *SimulationSpec, options SimulationOptions) Sim
 	return options
 }
 
-func compileSimulationModel(def *Definition, faults []SimulationFault) ([]resistorBranch, []capacitorBranch, []regulatorBranch, []map[string]any) {
+func compileSimulationModel(def *Definition, faults []SimulationFault) ([]resistorBranch, []capacitorBranch, []regulatorBranch, []map[string]any, []string) {
 	netByNode := map[string]string{}
 	for _, net := range def.Nets {
 		for _, node := range net.Nodes {
@@ -308,6 +308,7 @@ func compileSimulationModel(def *Definition, faults []SimulationFault) ([]resist
 	capacitors := []capacitorBranch{}
 	regulators := []regulatorBranch{}
 	devices := []map[string]any{}
+	warnings := []string{}
 	for _, component := range def.Components {
 		if open[component.ID] {
 			continue
@@ -317,15 +318,19 @@ func compileSimulationModel(def *Definition, faults []SimulationFault) ([]resist
 		switch kind {
 		case "resistor":
 			if len(nets) >= 2 {
-				ohms := modelResistance(component)
-				if ohms > 0 {
+				ohms, ok := modelResistance(component)
+				if !ok {
+					warnings = appendUnique(warnings, unreadValueWarning(component, "resistance"))
+				} else {
 					resistors = append(resistors, resistorBranch{ComponentID: component.ID, A: nets[0], B: nets[1], Ohms: ohms})
 				}
 			}
 		case "capacitor":
 			if len(nets) >= 2 {
-				farads := modelCapacitance(component)
-				if farads > 0 {
+				farads, ok := modelCapacitance(component)
+				if !ok {
+					warnings = appendUnique(warnings, unreadValueWarning(component, "capacitance"))
+				} else {
 					capacitors = append(capacitors, capacitorBranch{ComponentID: component.ID, A: nets[0], B: nets[1], Farads: farads})
 				}
 			}
@@ -373,7 +378,7 @@ func compileSimulationModel(def *Definition, faults []SimulationFault) ([]resist
 			devices = append(devices, state)
 		}
 	}
-	return resistors, capacitors, regulators, devices
+	return resistors, capacitors, regulators, devices, warnings
 }
 
 func solveSimulationStep(netIDs []string, known map[string]float64, resistors []resistorBranch, capacitors []capacitorBranch, faults []SimulationFault, previous map[string]float64, dt float64) (map[string]float64, error) {
@@ -492,9 +497,9 @@ func componentModelKind(component Component) string {
 	designator := strings.ToUpper(component.Designator)
 	name := strings.ToLower(component.Name + " " + component.Value)
 	switch {
-	case strings.HasPrefix(designator, "R"):
+	case isPassiveDesignator(designator, "R", component.Value):
 		return "resistor"
-	case strings.HasPrefix(designator, "C"):
+	case isPassiveDesignator(designator, "C", component.Value):
 		return "capacitor"
 	case strings.Contains(name, "regulator") || strings.Contains(name, "ldo"):
 		return "regulator"
@@ -507,6 +512,24 @@ func componentModelKind(component Component) string {
 	default:
 		return "passive"
 	}
+}
+
+// isPassiveDesignator accepts R1 or C12, and longer prefixes (RSENSE1, CIN1)
+// only when the value reads as that kind of part, so CN1 is not a capacitor.
+func isPassiveDesignator(designator, prefix, value string) bool {
+	if !strings.HasPrefix(designator, prefix) {
+		return false
+	}
+	rest := designator[len(prefix):]
+	if rest == "" || rest[0] < 'A' || rest[0] > 'Z' {
+		return true
+	}
+	if prefix == "R" {
+		_, ok := parseResistance(value)
+		return ok
+	}
+	_, ok := parseCapacitance(value)
+	return ok
 }
 
 func componentNets(component Component, netByNode map[string]string) []string {
@@ -540,41 +563,29 @@ func netForRole(component Component, role string, netByNode map[string]string, a
 	return ""
 }
 
-func modelResistance(component Component) float64 {
+// modelResistance returns the resistance in ohms. A 0R link is a small
+// resistance, not an open circuit. Not ok means the value could not be read.
+func modelResistance(component Component) (float64, bool) {
 	if component.Model != nil && component.Model.ResistanceOhms > 0 {
-		return component.Model.ResistanceOhms
+		return component.Model.ResistanceOhms, true
 	}
-	return parseEngineeringValue(component.Value, 'r')
-}
-func modelCapacitance(component Component) float64 {
-	if component.Model != nil && component.Model.CapacitanceF > 0 {
-		return component.Model.CapacitanceF
-	}
-	return parseEngineeringValue(component.Value, 'c')
+	ohms, ok := parseResistance(component.Value)
+	return math.Max(ohms, zeroOhmResistance), ok
 }
 
-func parseEngineeringValue(value string, kind byte) float64 {
-	v := strings.TrimSpace(strings.ToLower(value))
-	v = strings.ReplaceAll(v, "ohms", "")
-	v = strings.ReplaceAll(v, "ohm", "")
-	v = strings.ReplaceAll(v, "Ω", "")
-	if kind == 'c' {
-		v = strings.TrimSuffix(v, "f")
+func modelCapacitance(component Component) (float64, bool) {
+	if component.Model != nil && component.Model.CapacitanceF > 0 {
+		return component.Model.CapacitanceF, true
 	}
-	multiplier := 1.0
-	suffixes := []struct {
-		suffix     string
-		multiplier float64
-	}{{"meg", 1e6}, {"k", 1e3}, {"m", 1e-3}, {"u", 1e-6}, {"µ", 1e-6}, {"n", 1e-9}, {"p", 1e-12}}
-	for _, suffix := range suffixes {
-		if strings.HasSuffix(v, suffix.suffix) {
-			multiplier = suffix.multiplier
-			v = strings.TrimSuffix(v, suffix.suffix)
-			break
-		}
+	return parseCapacitance(component.Value)
+}
+
+func unreadValueWarning(component Component, quantity string) string {
+	name := firstNonEmpty(component.Designator, component.ID)
+	if strings.TrimSpace(component.Value) == "" {
+		return fmt.Sprintf("%s has no %s value; the simulation leaves it out", name, quantity)
 	}
-	number, _ := strconv.ParseFloat(strings.TrimSpace(v), 64)
-	return number * multiplier
+	return fmt.Sprintf("%s value %q could not be read as a %s; the simulation leaves it out", name, component.Value, quantity)
 }
 
 func simulationSourceValue(source SimulationSource, timeUS int64) float64 {

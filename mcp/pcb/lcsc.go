@@ -286,7 +286,19 @@ func lcscMatchBOM(catalog *lcscCatalog, def *Definition, buildQuantity int, over
 			// Chip passives: an equivalent stocked part of the same value and
 			// size is the usual JLCPCB substitution (basic parts first).
 			if kind, value, pkg, ok := passiveQuery(l.component); ok {
-				if passives, err := catalog.SearchPassive(kind, value, pkg); err == nil && len(passives) > 0 {
+				passives, err := catalog.SearchPassive(kind, value.Value, pkg)
+				if err == nil {
+					// A substitute must meet the ratings written in the value
+					// (10k 0.1%, 10uF 25V X5R); the same MPN always does.
+					kept := passives[:0]
+					for _, p := range passives {
+						if value.satisfiedBy(p.Description) || (l.mpn != "" && strings.EqualFold(p.MPN, l.mpn)) {
+							kept = append(kept, p)
+						}
+					}
+					passives = kept
+				}
+				if err == nil && len(passives) > 0 {
 					best, m.Basis = &passives[0], "parametric"
 					// The component's own MPN among the same-value parts is
 					// an exact match, not a substitution.
@@ -324,62 +336,27 @@ func lcscMatchBOM(catalog *lcscCatalog, def *Definition, buildQuantity int, over
 }
 
 var (
-	passivePackagePattern   = regexp.MustCompile(`(?i)(?:^|[^0-9])(0201|0402|0603|0805|1206|1210)(?:[^0-9]|$)`)
-	resistanceValuePattern  = regexp.MustCompile(`(?i)^\s*([0-9]*\.?[0-9]+)\s*([rkm]?)([0-9]*)\s*(?:ohms?|Ω)?\s*$`)
-	capacitanceValuePattern = regexp.MustCompile(`(?i)^\s*([0-9]*\.?[0-9]+)\s*([pnuμm]?)\s*f?\s*$`)
+	passivePackagePattern = regexp.MustCompile(`(?i)(?:^|[^0-9])(0201|0402|0603|0805|1206|1210)(?:[^0-9]|$)`)
 )
 
 // passiveQuery recognises a chip resistor or capacitor by designator prefix,
 // value and footprint size, for parametric catalog lookup.
-func passiveQuery(c Component) (kind string, value float64, pkg string, ok bool) {
+func passiveQuery(c Component) (kind string, value passiveValue, pkg string, ok bool) {
 	m := passivePackagePattern.FindStringSubmatch(c.Footprint)
 	if m == nil {
-		return "", 0, "", false
+		return "", passiveValue{}, "", false
 	}
 	pkg = m[1]
 	prefix := strings.ToUpper(strings.TrimRight(c.Designator, "0123456789"))
 	switch prefix {
 	case "R":
-		v, ok := parseResistance(c.Value)
+		v, ok := parseResistanceValue(c.Value)
 		return "resistor", v, pkg, ok
 	case "C":
-		v, ok := parseCapacitance(c.Value)
+		v, ok := parseCapacitanceValue(c.Value)
 		return "capacitor", v, pkg, ok
 	}
-	return "", 0, "", false
-}
-
-func parseResistance(text string) (float64, bool) {
-	m := resistanceValuePattern.FindStringSubmatch(strings.ReplaceAll(text, " ", ""))
-	if m == nil {
-		return 0, false
-	}
-	v, err := strconv.ParseFloat(m[1], 64)
-	if err != nil {
-		return 0, false
-	}
-	mult := map[string]float64{"": 1, "r": 1, "k": 1e3, "m": 1e6}[strings.ToLower(m[2])]
-	if m[3] != "" { // 4k7 style
-		if m[2] == "" || strings.Contains(m[1], ".") {
-			return 0, false
-		}
-		frac, _ := strconv.ParseFloat("0."+m[3], 64)
-		v += frac
-	}
-	return v * mult, v > 0 || m[1] == "0"
-}
-
-func parseCapacitance(text string) (float64, bool) {
-	m := capacitanceValuePattern.FindStringSubmatch(text)
-	if m == nil || m[2] == "" {
-		return 0, false
-	}
-	v, err := strconv.ParseFloat(m[1], 64)
-	if err != nil || v <= 0 {
-		return 0, false
-	}
-	mult := map[string]float64{"p": 1e-12, "n": 1e-9, "u": 1e-6, "μ": 1e-6, "m": 1e-3}[strings.ToLower(m[2])]
-	return v * mult, mult > 0
+	return "", passiveValue{}, "", false
 }
 
 // SearchPassive finds stocked chip resistors or capacitors by value and size.

@@ -134,7 +134,7 @@ func powerRails(def *Definition, ground string) []powerRail {
 			}
 		}
 	}
-	_, _, regulators, _ := compileSimulationModel(def, nil)
+	_, _, regulators, _, _ := compileSimulationModel(def, nil)
 	for _, r := range regulators {
 		nominal[r.Output] = r.Voltage
 	}
