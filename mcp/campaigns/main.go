@@ -31,7 +31,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: campaigns
 display_name: Campaigns
-version: 0.2.18
+version: 0.3.0
 description: |
   Bulk-send orchestrator. Compose a campaign, target a CRM segment or
   list, schedule it; jobs drives the materialise → tick loop, messaging
@@ -166,7 +166,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: main
+    ref: campaigns/v0.3.0
     entry: mcp/campaigns
   port: 8080
   health_check: /health
@@ -185,20 +185,15 @@ config_schema:
     default: 60
     label: Default tick interval (seconds)
     description: How often the tick job runs while the campaign is sending. Per-campaign override.
-  - name: default_open_tracking
-    type: boolean
-    default: true
-    label: Track email opens by default
-    description: Default open_tracking value for newly created email campaigns when the caller omits it.
-  - name: default_click_tracking
-    type: boolean
-    default: true
-    label: Track email clicks by default
-    description: Default click_tracking value for newly created email campaigns when the caller omits it.
+  - name: max_bounce_percent
+    type: number
+    default: 10
+    label: Pause when bounces reach (%)
+    description: An email campaign pauses itself once this share of its first 100 or more emails has bounced. Resume it to continue anyway. Set 0 to turn this off.
   - name: public_base_url
     type: text
-    label: Public base URL for tracking links
-    description: Base URL the unsubscribe and tracking links point at. Defaults to the platform reverse-proxy URL when blank.
+    label: Public base URL for unsubscribe links
+    description: Base URL the unsubscribe links point at. Defaults to the platform reverse-proxy URL when blank.
 upgrade_policy: auto-patch
 `
 
@@ -224,7 +219,9 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 
 func (a *App) OnUnmount(*sdk.AppCtx) error    { return nil }
 func (a *App) Channels() []sdk.ChannelFactory { return nil }
-func (a *App) Workers() []sdk.Worker          { return nil }
+func (a *App) Workers() []sdk.Worker {
+	return []sdk.Worker{{Name: "campaign-recovery", Schedule: "@every 1m", Run: recoverCampaigns}}
+}
 func (a *App) EventHandlers() []sdk.EventHandler {
 	return []sdk.EventHandler{
 		{Topic: "message.event", Handler: a.handleMessageEvent},
@@ -381,7 +378,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		// Authoring.
 		{
 			Name:        "campaigns_create",
-			Description: "Create a campaign in draft state. Args: name, channel (email|sms|whatsapp), subject?, body_text?, body_html?, sender_address?, list_id?, segment_id?, batch_size?, tick_interval_seconds?, open_tracking?, click_tracking?. Email campaigns default open/click tracking on unless explicitly disabled.",
+			Description: "Create a campaign in draft state. Args: name, channel (email|sms|whatsapp), subject?, body_text?, body_html?, sender_address?, list_id?, segment_id?, batch_size?, tick_interval_seconds?, template_name? (a Messaging template with no variables, or an approved WhatsApp template). Opens and clicks are tracked by the Messaging sender and cannot be switched per campaign.",
 			InputSchema: schemaObject(map[string]any{
 				"name":                  map[string]any{"type": "string"},
 				"description":           map[string]any{"type": "string"},
@@ -395,14 +392,12 @@ func (a *App) MCPTools() []sdk.Tool {
 				"segment_id":            map[string]any{"type": "integer"},
 				"batch_size":            map[string]any{"type": "integer"},
 				"tick_interval_seconds": map[string]any{"type": "integer"},
-				"open_tracking":         map[string]any{"type": "boolean"},
-				"click_tracking":        map[string]any{"type": "boolean"},
 			}, []string{"name", "channel"}),
 			Handler: a.toolCampaignsCreate,
 		},
 		{
 			Name:        "campaigns_list",
-			Description: "List campaigns. Args: status? (filter), channel? (filter), include_archived? (default false).",
+			Description: "List campaigns without their message bodies; use campaigns_get for those. Args: status? (filter), channel? (filter), include_archived? (default false).",
 			InputSchema: schemaObject(map[string]any{
 				"status":           map[string]any{"type": "string"},
 				"channel":          map[string]any{"type": "string"},
@@ -438,7 +433,7 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "campaigns_delete",
-			Description: "Archive a campaign. Recipients are kept; the row just stops appearing.",
+			Description: "Archive a campaign. One that is scheduled, sending or paused is cancelled first. Recipient rows are kept.",
 			InputSchema: schemaObject(map[string]any{
 				"id": map[string]any{"type": "integer"},
 			}, []string{"id"}),
@@ -500,11 +495,12 @@ func (a *App) MCPTools() []sdk.Tool {
 		// Read-only.
 		{
 			Name:        "campaigns_recipients",
-			Description: "List a campaign's recipients with optional status filter. Args: id, status?, limit? (default 200).",
+			Description: "List a campaign's recipients with optional status filter. Args: id, status?, limit? (default 200, max 1000), offset?.",
 			InputSchema: schemaObject(map[string]any{
 				"id":     map[string]any{"type": "integer"},
 				"status": map[string]any{"type": "string"},
 				"limit":  map[string]any{"type": "integer"},
+				"offset": map[string]any{"type": "integer"},
 			}, []string{"id"}),
 			Handler: a.toolCampaignsRecipients,
 		},
@@ -633,6 +629,7 @@ type Campaign struct {
 	OpenTracking        bool   `json:"open_tracking"`
 	ClickTracking       bool   `json:"click_tracking"`
 	JobIDs              string `json:"job_ids,omitempty"`
+	BounceGuardOff      bool   `json:"bounce_guard_off,omitempty"`
 	CreatedAt           string `json:"created_at,omitempty"`
 	UpdatedAt           string `json:"updated_at,omitempty"`
 	StartedAt           string `json:"started_at,omitempty"`
@@ -811,7 +808,7 @@ func truncate(s string, max int) string {
 // is safe. Mid-send mutation would race with the tick loop; only draft
 // and paused are mutable.
 func validStatusForUpdate(s string) bool {
-	return s == StatusDraft || s == StatusPaused
+	return s == StatusDraft || s == StatusPaused || s == StatusFailed
 }
 
 // validChannel returns true for the three channels we support.
