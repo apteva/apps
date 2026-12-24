@@ -2,7 +2,7 @@ package main
 
 import (
 	"encoding/json"
-	"regexp"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -98,9 +98,9 @@ type FirmwareRunResult struct {
 	Variables       map[string]float64 `json:"variables,omitempty"`
 	Warnings        []string           `json:"warnings,omitempty"`
 	Executor        map[string]any     `json:"executor,omitempty"`
-	// Unsupported counts statements and calls the behavioral runtime could not
-	// execute. A run with unsupported code still completes but cannot pass
-	// the firmware readiness gate.
+	// Unsupported counts code the behavioral runtime could not execute as the
+	// board would. Such a run completes with status warning, never passed, and
+	// cannot pass the firmware readiness gate.
 	Unsupported int `json:"unsupported"`
 	Statements  int `json:"statements"`
 	SensorReads int `json:"sensor_reads"`
@@ -112,98 +112,37 @@ type FirmwareRunResult struct {
 	Restarted   bool  `json:"restarted,omitempty"`
 }
 
-func extractFirmwareFunction(source, name string) (string, bool) {
-	pattern := regexp.MustCompile(`(?m)\b(?:void\s+)?` + regexp.QuoteMeta(name) + `\s*\([^)]*\)\s*\{`)
-	location := pattern.FindStringIndex(source)
-	if location == nil {
-		return "", false
-	}
-	start, depth := location[1], 1
-	for i := start; i < len(source); i++ {
-		switch source[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return source[start:i], true
-			}
-		}
-	}
-	return "", false
-}
-
+// stripFirmwareComments blanks comments but not text inside literals, such
+// as the // of a URL.
 func stripFirmwareComments(source string) string {
-	block := regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(source, "")
-	line := regexp.MustCompile(`(?m)//.*$`).ReplaceAllString(block, "")
-	return line
+	var out strings.Builder
+	for i := 0; i < len(source); i++ {
+		rest := source[i:]
+		switch {
+		case source[i] == '"' || source[i] == '\'':
+			end := min(skipFirmwareLiteral(source, i), len(source)-1)
+			out.WriteString(source[i : end+1])
+			i = end
+		case strings.HasPrefix(rest, "//"):
+			end := strings.IndexByte(rest, '\n')
+			if end < 0 {
+				return out.String()
+			}
+			i += end - 1
+		case strings.HasPrefix(rest, "/*"):
+			end := strings.Index(rest[2:], "*/")
+			if end < 0 {
+				return out.String()
+			}
+			out.WriteString(" " + strings.Repeat("\n", strings.Count(rest[:end+2], "\n")))
+			i += end + 3
+		default:
+			out.WriteByte(source[i])
+		}
+	}
+	return out.String()
 }
 
-func splitFirmwareStatements(body string) []string {
-	out, start, quoted, escaped := []string{}, 0, byte(0), false
-	for i := 0; i < len(body); i++ {
-		char := body[i]
-		if quoted != 0 {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if char == '\\' {
-				escaped = true
-				continue
-			}
-			if char == quoted {
-				quoted = 0
-			}
-			continue
-		}
-		if char == '\'' || char == '"' {
-			quoted = char
-			continue
-		}
-		if char == ';' {
-			out = append(out, body[start:i])
-			start = i + 1
-		}
-	}
-	if strings.TrimSpace(body[start:]) != "" {
-		out = append(out, body[start:])
-	}
-	return out
-}
-
-func splitFirmwareArgs(body string) []string {
-	if strings.TrimSpace(body) == "" {
-		return nil
-	}
-	out, start, quoted, depth := []string{}, 0, byte(0), 0
-	for i := 0; i < len(body); i++ {
-		char := body[i]
-		if quoted != 0 {
-			if char == quoted && (i == 0 || body[i-1] != '\\') {
-				quoted = 0
-			}
-			continue
-		}
-		if char == '\'' || char == '"' {
-			quoted = char
-			continue
-		}
-		if char == '(' {
-			depth++
-		}
-		if char == ')' {
-			depth--
-		}
-		if char == ',' && depth == 0 {
-			out = append(out, strings.TrimSpace(body[start:i]))
-			start = i + 1
-		}
-	}
-	return append(out, strings.TrimSpace(body[start:]))
-}
-
-func firmwarePin(value string) string { return strings.Trim(strings.TrimSpace(value), `"'`) }
 func virtualI2CAddressPresent(devices []map[string]any, address int) bool {
 	for _, device := range devices {
 		if device["kind"] != "i2c_sensor" {
@@ -244,7 +183,10 @@ func inferFirmwareBoard(def *Definition) string {
 	return "generic-arduino"
 }
 
-func firmwareResultJSON(result *FirmwareRunResult) []byte {
-	body, _ := json.MarshalIndent(result, "", "  ")
-	return append(body, '\n')
+func firmwareResultJSON(result *FirmwareRunResult) ([]byte, error) {
+	body, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("firmware result: %w", err)
+	}
+	return append(body, '\n'), nil
 }

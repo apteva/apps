@@ -391,7 +391,8 @@ type SimulationSpec struct {
 	StepUS     int64              `json:"step_us,omitempty"`
 	Sources    []SimulationSource `json:"sources,omitempty"`
 	Probes     []SimulationProbe  `json:"probes,omitempty"`
-	Devices    []SimulationDevice `json:"devices,omitempty"`
+	// Devices is kept so designs saved with it still load; nothing reads it.
+	Devices []SimulationDevice `json:"devices,omitempty"`
 }
 
 type SimulationSource struct {

@@ -349,6 +349,9 @@ func (s *Service) Simulate(designID, revisionID int64, options SimulationOptions
 }
 
 func (s *Service) Firmware(designID, revisionID int64, options FirmwareOptions) (*FirmwareRun, error) {
+	if options.WiFi != "" && options.WiFi != "connected" && options.WiFi != "unavailable" {
+		return nil, errors.New("wifi must be connected or unavailable")
+	}
 	design, revision, def, err := s.revision(designID, revisionID)
 	if err != nil {
 		return nil, err
@@ -373,7 +376,10 @@ func (s *Service) Firmware(designID, revisionID int64, options FirmwareOptions) 
 		result.Executor = map[string]any{"app": "functions", "install_id": bound.InstallID, "function": options.ExecutorFunction, "response": external}
 		result.Runtime = "apteva-functions + " + result.Runtime
 	}
-	body := firmwareResultJSON(result)
+	body, err := firmwareResultJSON(result)
+	if err != nil {
+		return nil, err
+	}
 	artifact, err := s.persistArtifact(design, revision, "firmware", "json", "application/json", body, map[string]any{"engine": engineVersion, "schema": firmwareSchema, "runtime": result.Runtime, "board": result.Board})
 	if err != nil {
 		return &FirmwareRun{Result: result, Artifact: artifact}, err

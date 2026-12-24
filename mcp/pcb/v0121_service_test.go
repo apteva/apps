@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	sdk "github.com/apteva/app-sdk"
 	tk "github.com/apteva/app-sdk/testkit"
@@ -477,6 +478,230 @@ func TestV0121RailNames(t *testing.T) {
 	for _, check := range bringUpPlan(svcDef(nil, svcNet("gnd", "GND"), svcNet("neg", "-5V"))) {
 		if check.ID == "rail-neg" && (*check.ExpectedMin != -5.25 || *check.ExpectedMax != -4.75) {
 			t.Errorf("-5V expects %v to %v", *check.ExpectedMin, *check.ExpectedMax)
+		}
+	}
+}
+
+func svcFirmware(t *testing.T, source string, options FirmwareOptions) *FirmwareRunResult {
+	t.Helper()
+	options.Source = source
+	if options.Board == "" {
+		options.Board = "esp32c3"
+	}
+	result, err := runFirmwareLab(&Definition{}, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+// svcPrints runs the body of setup() and compares the serial output.
+func svcPrints(t *testing.T, board, body string, want ...string) {
+	t.Helper()
+	result := svcFirmware(t, "void setup() {\n"+body+"\n}", FirmwareOptions{Board: board})
+	if got := strings.Join(result.SerialOutput, "|"); got != strings.Join(want, "|") || result.Status != "passed" {
+		t.Errorf("%s on %s printed %q, want %q (status %s, warnings %v)", body, board, got, strings.Join(want, "|"), result.Status, result.Warnings)
+	}
+}
+
+func TestV0121FirmwareScopes(t *testing.T) {
+	t.Parallel()
+	result := svcFirmware(t, `
+int total = 0;
+int twice(int n) { int i = n * 2; total += 1; return i; }
+void bump() { static int calls = 10; calls++; Serial.println(calls); }
+void setup() {
+  int i = 5;
+  Serial.println(twice(i));
+  Serial.println(i);
+  for (int i = 0; i < 3; i++) { bump(); }
+  Serial.println(i);
+  { int total = 99; }
+  Serial.println(total);
+}`, FirmwareOptions{})
+	if got := strings.Join(result.SerialOutput, " "); got != "10 5 11 12 13 5 1" || result.Status != "passed" {
+		t.Fatalf("serial %q, status %s, warnings %v", got, result.Status, result.Warnings)
+	}
+	result = svcFirmware(t, "void f() { Serial.println(hidden); }\nvoid setup() { int hidden = 3; f(); }", FirmwareOptions{})
+	if result.Unsupported == 0 || result.Status != "warning" {
+		t.Fatalf("a callee read its caller's local: %s", result.Status)
+	}
+}
+
+func TestV0121FirmwareTypes(t *testing.T) {
+	t.Parallel()
+	const uno, esp = "arduino:avr:uno", "esp32c3"
+	for _, board := range []string{uno, esp} {
+		svcPrints(t, board, `Serial.println(7 / 2); Serial.println(7 / 2.0); Serial.println(-7 % 3);`, "3", "3.50", "-1")
+		svcPrints(t, board, `int x = 3.9; byte b = 300; bool f = 5; Serial.println(x); Serial.println(b); Serial.println(f);`, "3", "44", "1")
+		svcPrints(t, board, `char c = 'A'; Serial.print(c); Serial.println('B'); c++; Serial.println((int)c); Serial.println(c);`, "AB", "66", "B")
+		svcPrints(t, board, `String s = "T="; s += 21.5; s = s + ", n=" + 3; Serial.println(s); Serial.println(s.length());`, "T=21.50, n=3", "12")
+		svcPrints(t, board, `Serial.println(F("ok")); Serial.println(255, HEX); Serial.println(5, BIN); Serial.println(3.14159, 3);`, "ok", "FF", "101", "3.142")
+		svcPrints(t, board, `unsigned long t = 0; t = t - 1; Serial.println(t);`, "4294967295")
+		svcPrints(t, board, `int n = 0; if (n != 0 && 10 / n > 1) { n = 9; } Serial.println(n); int m = n ? 1 / n : 7; Serial.println(m);`, "0", "7")
+		svcPrints(t, board, `int a = 1, b = 2; int c = a++ + ++b; Serial.println(c); Serial.println(a);`, "4", "2")
+		svcPrints(t, board, `for (int i = 0; i < 4; i++) { switch (i) { case 0: continue; case 1: case 2: Serial.print(i); break; default: Serial.println("d"); } }`, "12d")
+		svcPrints(t, board, `int i = 9; do { i++; } while (i < 5); Serial.println(i);`, "10")
+	}
+	svcPrints(t, uno, `int x = 32767; x++; Serial.println(x);`, "-32768")
+	svcPrints(t, esp, `int x = 32767; x++; Serial.println(x);`, "32768")
+
+	for _, body := range []string{
+		`int a[3]; a[0] = 1;`,
+		`Serial.println(missing);`,
+		`int x = Widget(3);`,
+		`int x = 1 / 0;`,
+		`int x; Serial.println(x);`,
+		`attachInterrupt(2, handler, RISING);`,
+		`if (sensor.begin()) { }`,
+	} {
+		result := svcFirmware(t, "void setup() {"+body+"}", FirmwareOptions{})
+		if result.Unsupported == 0 || result.Status != "warning" || len(result.Warnings) == 0 {
+			t.Errorf("%s: status %s, unsupported %d, warnings %v", body, result.Status, result.Unsupported, result.Warnings)
+		}
+	}
+}
+
+func TestV0121FirmwareSourceLayout(t *testing.T) {
+	t.Parallel()
+	result := svcFirmware(t, `#define BAUD 9600
+#ifdef ESP32
+#define WHERE "esp" // which core
+#else
+#define WHERE "avr"
+#endif
+int add(int a, int b) { return a + b; } void setup() { Serial.begin(BAUD); Serial.println("http://x.y/*z*/"); /* { */ Serial.println(add(1, 2)); } void loop() { Serial.println(WHERE); }`, FirmwareOptions{})
+	if got := strings.Join(result.SerialOutput, " "); got != "http://x.y/*z*/ 3 esp" || result.SerialBaud != 9600 || result.Status != "passed" {
+		t.Fatalf("serial %q, baud %d, status %s, warnings %v", got, result.SerialBaud, result.Status, result.Warnings)
+	}
+}
+
+func TestV0121FirmwarePinNames(t *testing.T) {
+	t.Parallel()
+	pin := func(id, number, name string) Pin { return Pin{ID: id, Number: number, Name: name} }
+	mcu := Component{ID: "u1", Designator: "U1", Name: "ESP32-C3", Pins: []Pin{pin("5", "5", "EN"), pin("p6", "6", "GPIO4/SDA"), pin("p7", "7", "IO5"), pin("p8", "8", "PA6")}}
+	def := &Definition{Components: []Component{mcu}, Nets: []Net{svcNet("reset", "RESET", "u1:5"), svcNet("sda", "SDA", "u1:p6"), svcNet("led", "LED", "u1:p7"), svcNet("cs", "CS", "u1:p8")}}
+	if pins := firmwareBoardPins(def); len(pins) != 2 || pins["PIN_SDA"] != 4 || pins["PIN_LED"] != 5 {
+		t.Fatalf("pins %v", pins)
+	}
+	header := string(renderFirmwareHeader(def))
+	if strings.Contains(header, "#define PIN_RESET") || !strings.Contains(header, "PIN_RESET: U1 pin 5") {
+		t.Fatal(header)
+	}
+}
+
+func TestV0121FirmwareInputsReachTheRun(t *testing.T) {
+	app, s, _ := svcApp(t)
+	design := createDesignFrom(t, s, *svcDivider("10k", "10k"), "firmware")
+	source := `void setup() { Wire.begin(); Wire.requestFrom(0x44, 1); Serial.println(digitalRead(4)); Serial.println(analogRead(A0)); Serial.println(Wire.read()); Serial.println(WiFi.status() == WL_CONNECTED); }`
+	out, err := app.toolFirmwareRun(context.Background(), app.ctx, map[string]any{"design_id": float64(design.ID), "source": source, "digital_inputs": map[string]any{"4": 1}, "analog_inputs": map[string]any{"A0": 321}, "i2c_read_data": map[string]any{"0x44": []any{77}}, "wifi": "unavailable"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(out.(*FirmwareRun).Result.SerialOutput, " "); got != "1 321 77 0" {
+		t.Fatalf("serial %q", got)
+	}
+}
+
+func TestV0121SimulationDevicesAreRefused(t *testing.T) {
+	t.Parallel()
+	devices := []SimulationDevice{{ID: "d", ComponentID: "r1", Kind: "i2c_sensor"}}
+	def := svcDivider("10k", "10k")
+	set := []Operation{{Type: "simulation.set", Simulation: &SimulationSpec{DurationUS: 100, StepUS: 10, Devices: devices}}}
+	if _, _, _, err := applyOperations(def, set); err == nil || !strings.Contains(err.Error(), "electrical_model") {
+		t.Fatalf("devices that nothing reads were accepted: %v", err)
+	}
+	// A design saved with devices still loads and can be edited.
+	def.Simulation = &SimulationSpec{DurationUS: 100, StepUS: 10, Devices: devices}
+	if _, _, _, err := applyOperations(def, set); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestV0121FirmwareLimits(t *testing.T) {
+	t.Parallel()
+	started := time.Now()
+	long := "x" + strings.Repeat("+x", 1000)
+	if result := svcFirmware(t, "int x = 0; void loop() { while ("+long+" < 1) { } }", FirmwareOptions{}); result.Status != "failed" {
+		t.Errorf("long condition: %s", result.Status)
+	}
+	nested := strings.Repeat("(", 120_000) + "1" + strings.Repeat(")", 120_000)
+	if result := svcFirmware(t, "void setup() { int x = "+nested+"; }", FirmwareOptions{}); result.Status != "warning" {
+		t.Errorf("nested parentheses: %s", result.Status)
+	}
+	if _, err := runFirmwareLab(&Definition{}, FirmwareOptions{Source: "void setup() " + strings.Repeat("{", 100_000) + strings.Repeat("}", 100_000)}); err == nil {
+		t.Error("deeply nested blocks were accepted")
+	}
+	result := svcFirmware(t, `String s = "0123456789"; void loop() { while (true) { s += s; Serial.println(s); } }`, FirmwareOptions{})
+	size := 0
+	for _, line := range result.SerialOutput {
+		size += len(line)
+	}
+	if result.Status != "failed" || size > firmwareMaxSerialBytes {
+		t.Errorf("serial output: %s, %d bytes", result.Status, size)
+	}
+	if took := time.Since(started); took > 5*time.Second {
+		t.Errorf("limits took %s", took)
+	}
+}
+
+func TestV0121FirmwareResultAlwaysEncodes(t *testing.T) {
+	t.Parallel()
+	result := svcFirmware(t, `float bad = 0; float big = 1; int good = 4; void setup() { bad = sqrt(-1); big = 1.0 / 0.0; }`, FirmwareOptions{})
+	if body, err := firmwareResultJSON(result); err != nil || !strings.Contains(string(body), `"good": 4`) {
+		t.Fatalf("result cannot be stored: %v", err)
+	}
+	if !svcWarned(result.Warnings, "bad", "nan") || !svcWarned(result.Warnings, "big", "inf") {
+		t.Fatalf("warnings %v", result.Warnings)
+	}
+}
+
+func TestV0121WiringLEDsFollowTheirPins(t *testing.T) {
+	t.Parallel()
+	def := arduinoLEDExample()
+	w := def.Wiring
+	end := func(part, pin string) WiringEndpoint { return WiringEndpoint{PartID: part, PinID: pin} }
+	w.Parts = append(w.Parts, WiringPart{ID: "r2", LibraryID: "resistor.axial", X: 725, Y: 420}, WiringPart{ID: "led2", LibraryID: "led.5mm.red", X: 1030, Y: 316})
+	w.Wires = append(w.Wires,
+		WiringWire{ID: "w1", NetID: "drive2", From: end("arduino", "D10"), To: end("r2", "1")},
+		WiringWire{ID: "w2", NetID: "anode2", From: end("r2", "2"), To: end("led2", "anode")},
+		WiringWire{ID: "w3", NetID: "ground", From: end("led2", "cathode"), To: end("breadboard", "rail-")})
+	run := func(body string) *WiringSimulation {
+		result, err := simulateWiring(&def, "void setup() { pinMode(9, OUTPUT); pinMode(10, OUTPUT); "+body+" }", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	result := run("digitalWrite(9, HIGH); digitalWrite(10, LOW);")
+	if result.PartStates["led1"]["active"] != true || result.PartStates["led2"]["active"] != false || result.Status != "passed" {
+		t.Fatalf("%s %v", result.Status, result.PartStates)
+	}
+	result = run("digitalWrite(9, LOW); analogWrite(10, 51); mystery();")
+	if result.PartStates["led1"]["active"] != false || result.PartStates["led2"]["brightness"] != 0.2 || result.Status != "warning" {
+		t.Fatalf("%s %v", result.Status, result.PartStates)
+	}
+}
+
+func TestV0121WiringDrawingLimits(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*WiringSpec){
+		"WIRING_CANVAS_TOO_LARGE":    func(w *WiringSpec) { w.Canvas.Width, w.Canvas.Height = 8000, 8000 },
+		"WIRING_WIRE_OUTSIDE_CANVAS": func(w *WiringSpec) { w.Wires[0].Points[0].X = 1e7 },
+		"WIRING_WIRES_TOO_LONG": func(w *WiringSpec) {
+			for i := 0; i < 200; i++ {
+				w.Wires[0].Points = append(w.Wires[0].Points, WiringPoint{X: float64(i % 2 * 1400), Y: 10})
+			}
+		},
+	} {
+		def := arduinoLEDExample()
+		change(def.Wiring)
+		found := false
+		for _, check := range validateWiring(def.Wiring).Checks {
+			found = found || check.Code == name && check.Severity == "error"
+		}
+		if !found {
+			t.Errorf("%s missing", name)
 		}
 	}
 }

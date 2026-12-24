@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -48,6 +50,7 @@ type WiringSimulation struct {
 	Board      string                    `json:"board"`
 	Firmware   *FirmwareRunResult        `json:"firmware"`
 	PartStates map[string]map[string]any `json:"part_states"`
+	Warnings   []string                  `json:"warnings,omitempty"`
 }
 
 func wiringCatalog() map[string]WiringLibraryPart {
@@ -103,6 +106,17 @@ func arduinoLEDExample() Definition {
 	return def
 }
 
+// Limits that keep the PNG export's memory and time bounded.
+const (
+	wiringMaxCanvas     = 4_000
+	wiringMaxCanvasArea = 8_000_000
+	wiringMaxWireLength = 200_000
+)
+
+func wiringCanvasTooLarge(canvas WiringCanvas) bool {
+	return canvas.Width > wiringMaxCanvas || canvas.Height > wiringMaxCanvas || canvas.Width*canvas.Height > wiringMaxCanvasArea
+}
+
 func wiringChecks(spec *WiringSpec) []Check {
 	if spec == nil {
 		return nil
@@ -116,6 +130,9 @@ func wiringChecks(spec *WiringSpec) []Check {
 	}
 	if spec.Canvas.Width < 320 || spec.Canvas.Height < 240 {
 		add("WIRING_CANVAS_INVALID", "error", "Wiring canvas must be at least 320 × 240")
+	}
+	if wiringCanvasTooLarge(spec.Canvas) {
+		add("WIRING_CANVAS_TOO_LARGE", "error", fmt.Sprintf("Wiring canvas must be at most %d on a side and %d million square units", wiringMaxCanvas, wiringMaxCanvasArea/1_000_000))
 	}
 	catalog := wiringCatalog()
 	parts := map[string]WiringPart{}
@@ -149,6 +166,7 @@ func wiringChecks(spec *WiringSpec) []Check {
 	wireIDs := map[string]bool{}
 	endpointNets := map[string]string{}
 	connected := map[string]bool{}
+	wireLength := 0.0
 	for _, w := range spec.Wires {
 		if !idValid(w.ID) || !idValid(w.NetID) {
 			add("WIRING_WIRE_ID_INVALID", "error", "Wire and net IDs must be stable IDs", w.ID)
@@ -170,6 +188,19 @@ func wiringChecks(spec *WiringSpec) []Check {
 			endpointNets[key] = w.NetID
 			connected[key] = true
 		}
+		for i, point := range w.Points {
+			if point.X < -wiringMaxCanvas || point.Y < -wiringMaxCanvas || point.X > 2*wiringMaxCanvas || point.Y > 2*wiringMaxCanvas {
+				add("WIRING_WIRE_OUTSIDE_CANVAS", "error", "Wire bends far outside the illustration canvas", w.ID)
+				break
+			}
+			if i > 0 {
+				wireLength += math.Abs(point.X-w.Points[i-1].X) + math.Abs(point.Y-w.Points[i-1].Y)
+			}
+			wireLength++
+		}
+	}
+	if wireLength > wiringMaxWireLength {
+		add("WIRING_WIRES_TOO_LONG", "error", "The wires are too long in total to draw")
 	}
 	for _, p := range spec.Parts {
 		if catalog[p.LibraryID].Kind == "led" {
@@ -285,24 +316,132 @@ func simulateWiring(def *Definition, source string, iterations int) (*WiringSimu
 	if err != nil {
 		return nil, err
 	}
-	states := map[string]map[string]any{}
-	for _, p := range def.Wiring.Parts {
-		states[p.ID] = map[string]any{"active": false}
+	out := &WiringSimulation{Schema: wiringSimulationSchema, Engine: engineVersion, Status: firmware.Status, Board: board, Firmware: firmware, PartStates: map[string]map[string]any{}, Warnings: []string{}}
+	catalog := wiringCatalog()
+	drives := wiringDrives(def.Wiring, firmware, catalog)
+	for _, part := range def.Wiring.Parts {
+		state := map[string]any{"active": false}
+		for _, pin := range catalog[part.LibraryID].Pins {
+			if drive, ok := drives[part.ID+":"+pin.ID]; ok && pin.ElectricalType != "power" && pin.ElectricalType != "ground" {
+				state["pin_"+pin.ID] = drive.state
+			}
+		}
+		out.PartStates[part.ID] = state
 	}
-	if def.Wiring.Firmware != nil {
-		for pin, target := range def.Wiring.Firmware.PinMap {
-			if strings.EqualFold(firmware.PinStates[pin], "high") {
-				bits := strings.SplitN(target, ":", 2)
-				if len(bits) == 2 {
-					states[bits[0]]["pin_"+bits[1]] = "high"
-					for _, p := range def.Wiring.Parts {
-						if wiringCatalog()[p.LibraryID].Kind == "led" && ledHasSeriesResistor(def.Wiring, p.ID, wiringCatalog()) {
-							states[p.ID] = map[string]any{"active": true, "brightness": 1, "color": "red"}
-						}
-					}
+	for _, part := range def.Wiring.Parts {
+		if catalog[part.LibraryID].Kind != "led" {
+			continue
+		}
+		level, known := ledLevel(def.Wiring, part.ID, drives, catalog)
+		if !known {
+			out.Warnings = append(out.Warnings, "the state of LED "+part.ID+" cannot be determined: its wiring joins pins that are driven differently")
+		} else if level > 0 {
+			color, _ := part.Properties["color"].(string)
+			out.PartStates[part.ID] = map[string]any{"active": true, "brightness": roundFloat(level, 3), "color": firstNonEmpty(color, fmt.Sprint(catalog[part.LibraryID].Properties["color"]))}
+		}
+	}
+	if out.Status == "passed" && (len(out.Warnings) > 0 || validation.Status == "warning") {
+		out.Status = "warning"
+	}
+	return out, nil
+}
+
+// wiringDrive is what a pin puts on its wire: 0 to 1 of the supply.
+type wiringDrive struct {
+	level float64
+	state string
+}
+
+// wiringDrives lists every pin that drives a wire: supplies, grounds and the
+// microcontroller outputs the sketch set.
+func wiringDrives(spec *WiringSpec, firmware *FirmwareRunResult, catalog map[string]WiringLibraryPart) map[string]wiringDrive {
+	drives := map[string]wiringDrive{}
+	pinMap := map[string]string{}
+	for _, part := range spec.Parts {
+		library := catalog[part.LibraryID]
+		if library.Kind != "microcontroller" {
+			continue
+		}
+		for _, pin := range library.Pins {
+			key := part.ID + ":" + pin.ID
+			switch pin.ElectricalType {
+			case "power":
+				drives[key] = wiringDrive{1, "high"}
+			case "ground":
+				drives[key] = wiringDrive{0, "low"}
+			case "digital":
+				pinMap[strings.TrimPrefix(pin.ID, "D")] = key
+			case "analog":
+				pinMap[pin.ID] = key
+				if index, ok := analogPinIndex(pin.ID); ok {
+					pinMap[fmt.Sprint(14+index)] = key
 				}
 			}
 		}
 	}
-	return &WiringSimulation{Schema: wiringSimulationSchema, Engine: engineVersion, Status: "passed", Board: board, Firmware: firmware, PartStates: states}, nil
+	if spec.Firmware != nil {
+		for pin, target := range spec.Firmware.PinMap {
+			pinMap[pin] = target
+		}
+	}
+	for pin, state := range firmware.PinStates {
+		target, ok := pinMap[pin]
+		if !ok || firmware.PinModes[pin] != "OUTPUT" && !strings.HasPrefix(state, "pwm:") {
+			continue // digitalWrite on an input only sets its weak pull-up
+		}
+		drive := wiringDrive{0, state}
+		if state == "high" {
+			drive.level = 1
+		} else if duty, isPWM := strings.CutPrefix(state, "pwm:"); isPWM {
+			value, _ := strconv.ParseFloat(duty, 64)
+			drive.level = max(0, min(1, value/255))
+		}
+		drives[target] = drive
+	}
+	return drives
+}
+
+// ledLevel follows an LED's own wires, through resistors, to the pins that
+// drive its two sides. It lights when the anode is above the cathode. known
+// is false when one side reaches pins with different levels.
+func ledLevel(spec *WiringSpec, ledID string, drives map[string]wiringDrive, catalog map[string]WiringLibraryPart) (level float64, known bool) {
+	next := map[string][]string{}
+	link := func(a, b string) { next[a], next[b] = append(next[a], b), append(next[b], a) }
+	for _, wire := range spec.Wires {
+		link(wire.From.PartID+":"+wire.From.PinID, wire.To.PartID+":"+wire.To.PinID)
+	}
+	for _, part := range spec.Parts {
+		if catalog[part.LibraryID].Kind == "resistor" {
+			link(part.ID+":1", part.ID+":2")
+		}
+	}
+	side := func(pin string) (float64, bool, bool) {
+		value, found, agree := 0.0, false, true
+		seen, queue := map[string]bool{pin: true}, []string{pin}
+		for len(queue) > 0 {
+			node := queue[0]
+			queue = queue[1:]
+			if drive, ok := drives[node]; ok {
+				agree = agree && (!found || drive.level == value)
+				value, found = drive.level, true
+				continue // a driven pin decides its node
+			}
+			for _, other := range next[node] {
+				if !seen[other] {
+					seen[other] = true
+					queue = append(queue, other)
+				}
+			}
+		}
+		return value, found, agree
+	}
+	anode, anodeDriven, ok1 := side(ledID + ":anode")
+	cathode, cathodeDriven, ok2 := side(ledID + ":cathode")
+	if !anodeDriven || !cathodeDriven {
+		return 0, true // no path for current
+	}
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return max(0, anode-cathode), true
 }
