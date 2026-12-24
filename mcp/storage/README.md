@@ -1,4 +1,4 @@
-# Storage 0.18.1
+# Storage 0.19.0
 
 Storage provides project-scoped file metadata, virtual folders, uploads, search,
 and sharing. Bytes live on disk or in a bound S3-compatible bucket. The Go
@@ -17,6 +17,24 @@ receipt. Completion replay retries stale cleanup; failed releases are logged
 and queued for repair. Startup, periodic sweeps, and new upload admission
 reconcile reservations against completion receipts and cleanup jobs without
 changing saved files or genuine unfinished uploads.
+
+## Version 0.19.0
+
+- Search finds files by name in the open folder and everything below it, and
+  shows which folder each one is in.
+- Columns sort by name, size or modified date. Folders stay on top.
+- Files can be renamed or moved from the list or the details.
+- Folders can be deleted with everything in them. This is permanent; folders
+  with 10 or more files ask for the folder name first.
+- On Storage's own page the address includes the open folder, so Back, Forward,
+  reload and bookmarks work.
+- Uploads continue while another dashboard page is open. **Cancel all** stops
+  the rest, and the browser warns before the tab closes.
+- Questions and errors appear in the panel instead of browser dialogs.
+
+The dashboard uses `GET /browse?q=…&sort=name|size|modified_asc|desc` and
+`DELETE /folders?path=/docs/`. The latter needs a signed-in user and has no
+agent tool.
 
 ## Version 0.18.1
 

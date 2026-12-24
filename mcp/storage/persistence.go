@@ -285,13 +285,13 @@ func sweepBlobCleanup(app *sdk.AppCtx) {
 	}
 	sweepScratchFiles(app)
 	_, _ = app.AppDB().Exec(`DELETE FROM upload_reservations WHERE expires_at>0 AND expires_at<?`, time.Now().Add(-time.Minute).Unix())
-	drainBlobCleanup(app)
+	drainBlobCleanup(context.Background(), app)
 	pruneCompletedUploadReceipts(app)
 }
 
 // drainBlobCleanup tries every due object once. Failures stay queued for the
 // next sweep instead of being retried in a loop here.
-func drainBlobCleanup(app *sdk.AppCtx) {
+func drainBlobCleanup(ctx context.Context, app *sdk.AppCtx) {
 	due, last := time.Now().Unix(), ""
 	for {
 		rows, err := app.AppDB().Query(`SELECT object_key FROM blob_cleanup WHERE object_key>? AND not_before<=? ORDER BY object_key LIMIT 100`, last, due)
@@ -310,6 +310,9 @@ func drainBlobCleanup(app *sdk.AppCtx) {
 			return
 		}
 		for _, key := range keys {
+			if ctx.Err() != nil {
+				return // still queued; the next start continues
+			}
 			cleanupBlob(app, key)
 		}
 		last = keys[len(keys)-1]
