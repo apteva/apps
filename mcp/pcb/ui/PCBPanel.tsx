@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_FIRMWARE, post, request, url, type Artifact, type Definition, type Design, type FabricationVerification, type FirmwareResult, type LCSCMatchResult, type MechanicalValidation, type Operation, type ProductionReadiness, type ReleaseOverview, type RoutePlan, type SchematicView, type SimulationResult, type TemplateItem, type WiringSimulation } from "./pcb/types";
 import { BoardCanvas } from "./pcb/BoardCanvas";
 import { FirmwareLab, MechanicalLab, RouteLab, SchematicLab, SimulationLab, WiringLab, type RouteOptions } from "./pcb/labs";
@@ -9,6 +9,14 @@ import { styles } from "./pcb/styles";
 
 interface PanelProps { projectId: string }
 
+/** Keeps the rest of the panel usable if one view fails to draw. */
+class ViewBoundary extends Component<{children:ReactNode;resetKey:string},{failed:string}>{
+  state={failed:""};
+  static getDerivedStateFromError(error:Error){return {failed:error.message||"Unknown error"}}
+  componentDidUpdate(before:{resetKey:string}){if(this.state.failed&&before.resetKey!==this.props.resetKey)this.setState({failed:""})}
+  render(){return this.state.failed?<div className="empty-lab" role="alert"><b>This view could not be drawn</b><p>{this.state.failed}</p><p>Your design is still here. Try another tab, or check it in Source.</p></div>:this.props.children}
+}
+
 /** Keeps each mechanical envelope on its part when the part moves, turns or goes. */
 function followParts(before:Definition|null,after:Definition):Definition{
   if(!before||!after.mechanical?.component_envelopes?.length)return after;
@@ -16,12 +24,13 @@ function followParts(before:Definition|null,after:Definition):Definition{
   return {...after,mechanical:{...after.mechanical,component_envelopes:envelopes}};
 }
 
-/** Parses the Source tab. Anything the views cannot draw counts as invalid. */
+/** Parses the Source tab. Anything the views cannot draw counts as invalid.
+ *  Saved revisions leave out empty lists, so they are filled back in here. */
 function parseDefinition(source:string):Definition|null{
   try{const d=JSON.parse(source) as Definition;if(!(d?.board?.width_nm>0)||!(d.board.height_nm>0))return null;
     for(const list of [d.components,d.nets,d.traces,d.vias,d.zones,d.keepouts,d.board.layers])if(list!=null&&!Array.isArray(list))return null;
     if(d.components?.some(c=>!c?.position))return null;
-    return {...d,board:{...d.board,layers:d.board.layers||[]},rules:d.rules||{min_clearance_nm:200000,min_trace_width_nm:200000,min_edge_clearance_nm:250000},components:d.components||[],nets:d.nets||[],traces:d.traces||[],vias:d.vias||[]}}catch{return null}
+    return {...d,board:{...d.board,layers:d.board.layers||[]},rules:d.rules||{min_clearance_nm:200000,min_trace_width_nm:200000,min_edge_clearance_nm:250000},components:d.components||[],nets:d.nets||[],traces:d.traces||[],vias:d.vias||[],...(d.mechanical?{mechanical:{...d.mechanical,mounting_holes:d.mechanical.mounting_holes||[],component_envelopes:d.mechanical.component_envelopes||[],panel_openings:d.mechanical.panel_openings||[],clearance_zones:d.mechanical.clearance_zones||[]}}:{}),...(d.wiring?{wiring:{...d.wiring,parts:d.wiring.parts||[],wires:d.wiring.wires||[]}}:{})}}catch{return null}
 }
 
 export default function PCBPanel({projectId}:PanelProps){
@@ -78,7 +87,7 @@ export default function PCBPanel({projectId}:PanelProps){
   function verifyFabrication(){if(!design)return;run("Parsing fabrication files",async()=>{const body=await request(`/designs/${design.id}/manufacturing-verify`,projectId,{method:"POST",body:"{}"});setVerification(body.result);if(body.artifact)setDesign(current=>current?{...current,artifacts:[body.artifact,...(current.artifacts||[]).filter(a=>a.id!==body.artifact.id)]}:current)})}
   function runReadiness(){if(!design)return;run("Running production-readiness gate",async()=>{const body=await request(`/designs/${design.id}/production-readiness`,projectId,{method:"POST",body:"{}"});setReadiness(body.result);if(body.artifact)setDesign(current=>current?{...current,artifacts:[body.artifact,...(current.artifacts||[]).filter(a=>a.id!==body.artifact.id)]}:current)})}
   function exportKiCad(){if(!design)return;run("Exporting verified KiCad board",async()=>{const body=await request(`/designs/${design.id}/kicad-export`,projectId,{method:"POST",body:"{}"});done("KiCad board ready",body.artifact||(body.kind?body:undefined));await refreshDesign(design.id)})}
-  function editDefinition(next:Definition,label:string){const serialized=JSON.stringify(followParts(parseDefinition(live.current.source),next),null,2);if(serialized===source)return;setUndoStack(items=>[...items.slice(-49),source]);setRedoStack([]);setSource(serialized);const count=undoStack.length+1,auto=count>1?`${count} edits, last: ${label}`:label;setNote(current=>!current||current===autoNote.current?auto:current);autoNote.current=auto}
+  function editDefinition(next:Definition,label:string){const serialized=JSON.stringify(followParts(parseDefinition(live.current.source),next),null,2);if(serialized===source)return;setUndoStack(items=>[...items.slice(-49),source]);setRedoStack([]);setSource(serialized);const count=undoStack.length+1,auto=count>1?`${count} edits, last: ${label}`:label,previous=autoNote.current;autoNote.current=auto;setNote(current=>!current||current===previous?auto:current)}
   function undoEdit(){if(!undoStack.length)return;setRedoStack([...redoStack.slice(-49),source]);setSource(undoStack[undoStack.length-1]);setUndoStack(undoStack.slice(0,-1))}
   function redoEdit(){if(!redoStack.length)return;setUndoStack([...undoStack.slice(-49),source]);setSource(redoStack[redoStack.length-1]);setRedoStack(redoStack.slice(0,-1))}
   const validation=design?.validation,artifacts=design?.artifacts||[],wiringArtifact=artifacts.find(a=>a.kind==="wiring"&&a.format==="svg");
@@ -127,7 +136,7 @@ export default function PCBPanel({projectId}:PanelProps){
       <aside className="library"><button className="primary wide" disabled={!!busy} onClick={()=>guard(()=>setCreating(true))}>New design</button>{designs.length>6&&<input type="search" aria-label="Search designs" placeholder="Search designs" value={search} onChange={e=>setSearch(e.target.value)}/>}
         <div className="designs">{listed.map(d=><button className="design-item" data-active={!showNew&&selectedId===d.id} onClick={()=>{if(d.id===design?.id&&d.id===selectedId)setCreating(false);else guard(()=>{setCreating(false);setSelectedId(d.id)})}} key={d.id}><strong>{d.name}</strong><small><i data-status={d.id===design?.id?design.status:d.status}/>{d.id===design?.id?design.status:d.status}{d.id===design?.id&&design.current_revision?` · revision ${design.current_revision.number}`:""}</small></button>)}{loaded&&!listed.length&&<p className="muted">{query?"No design matches.":archived?"Nothing archived.":"No designs yet."}</p>}</div>
         <button className="link" onClick={()=>guard(()=>{setArchived(!archived);setDesigns([]);setLoaded(false);setDesign(null);setSource("");setSelectedId(null)})}>{archived?"Back to active designs":"Show archived"}</button></aside>
-      <main className="workspace">{showNew?<NewDesign templates={templates} busy={!!busy} onBlank={createBlank} onTemplate={startFromTemplate} onExample={createExample} onImport={importKiCad} onCancel={design?()=>setCreating(false):undefined}/>:<><nav className="tabs" aria-label="Design views">{TABS.map(([id,label])=><button key={id} data-active={tab===id} aria-current={tab===id?"page":undefined} onClick={()=>{setTab(id);setSide(null)}}>{label}</button>)}<span className="grow"/>{design&&<button className="side-toggle" aria-pressed={showSide} onClick={()=>setSide(!showSide)}>{showSide?"Hide details":"Details"}</button>}</nav>{view()}</>}</main>
+      <main className="workspace">{showNew?<NewDesign templates={templates} busy={!!busy} onBlank={createBlank} onTemplate={startFromTemplate} onExample={createExample} onImport={importKiCad} onCancel={design?()=>setCreating(false):undefined}/>:<><nav className="tabs" aria-label="Design views">{TABS.map(([id,label])=><button key={id} data-active={tab===id} aria-current={tab===id?"page":undefined} onClick={()=>{setTab(id);setSide(null)}}>{label}</button>)}<span className="grow"/>{design&&<button className="side-toggle" aria-pressed={showSide} onClick={()=>setSide(!showSide)}>{showSide?"Hide details":"Details"}</button>}</nav><ViewBoundary resetKey={`${tab}:${source}`}>{view()}</ViewBoundary></>}</main>
       {showSide&&design&&<aside className="inspector"><div className="pane-tabs">{([["edit","Edit"],["checks","Checks"],["history","History"],["files","Files"]] as const).map(([id,label])=><button key={id} data-active={pane===id} onClick={()=>setPane(id)}>{label}{id==="checks"&&!!validation?.errors&&<i>{validation.errors}</i>}</button>)}</div>
         {pane==="edit"&&(parsed?<EditPanel definition={parsed} projectId={projectId} selected={selected} onSelect={id=>{setSelected(id);if(id)setTab("board")}} onOps={applyOps} onError={setError} disabled={locked}/>:<p className="muted pad">The source is not a valid design.</p>)}
         {pane==="checks"&&<><Section title="Design rules"><StatusLine status={validation?.status} detail={validation&&`${validation.errors} errors, ${validation.warnings} warnings`}/><CheckList checks={validation?.report.checks} onFocus={focus}/><button className="wide" onClick={()=>action("validate","Checking design rules")} disabled={blocked}>Check design rules</button></Section><Section title="Fabrication files"><StatusLine status={verification?.status} detail={verification?`${verification.files.length} files, ${verification.summary.holes||0} holes`:undefined}/><CheckList checks={verification?.checks} onFocus={focus}/><button className="wide" onClick={verifyFabrication} disabled={blocked}>Check Gerber and drill files</button></Section><Section title="Production readiness"><StatusLine status={readiness?.status} detail={readiness?`${readiness.errors} blocking`:undefined}/><CheckList checks={readiness?.checks} limit={6} onFocus={focus}/><button className="wide" onClick={runReadiness} disabled={blocked}>Check readiness</button></Section></>}
