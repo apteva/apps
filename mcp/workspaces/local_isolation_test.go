@@ -126,7 +126,7 @@ func TestLocalFinishIsNeverReportedAsARestart(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 60; i++ {
 				var got executionResponse
-				if err := d.Call("containers_exec_start", map[string]any{"workload_id": id, "argv": []string{"/usr/bin/true"}}, &got); err != nil {
+				if err := d.Call("containers_exec_start", map[string]any{"workload_id": id, "argv": []string{"/bin/sh", "-c", "true"}}, &got); err != nil {
 					t.Error(err)
 					return
 				}

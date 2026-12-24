@@ -29,8 +29,10 @@ func workloadOfExec(execID string) string {
 }
 
 func groupAlive(pgid int) bool {
-	err := syscall.Kill(-pgid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	if err := syscall.Kill(-pgid, 0); err != nil && !errors.Is(err, syscall.EPERM) {
+		return false
+	}
+	return groupHasLiveProcess(pgid)
 }
 
 // followBackground keeps a finished command's leftover processes (a server
@@ -249,9 +251,11 @@ func (d *localDriver) pruneExecs(workloadID string, keep int, keepBytes int64) {
 // removeTree deletes dir. Some tools leave read-only folders behind (Go's
 // module cache), whose contents only their owner's write bit protects.
 func removeTree(dir string) error {
+	// Any error: RemoveAll reports a link in a read-only folder as something
+	// other than a permission error.
 	err := os.RemoveAll(dir)
-	if err == nil || !errors.Is(err, fs.ErrPermission) {
-		return err
+	if err == nil {
+		return nil
 	}
 	root, openErr := os.OpenRoot(dir)
 	if openErr != nil {

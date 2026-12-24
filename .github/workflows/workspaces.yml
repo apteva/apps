@@ -44,6 +44,6 @@ jobs:
       - name: Test as root inside an Alpine container
         run: |
           docker run --rm -e GOWORK=off -e GOFLAGS=-buildvcs=false -e RUN_PKG_E2E=1 -v "$PWD":/src -w /src/mcp/workspaces golang:1.25-alpine \
-            sh -c 'go test -v ./...' | tee /tmp/out.txt
+            sh -c "go test -v ./..." | tee /tmp/out.txt
           ! grep -q 'container mode needs root' /tmp/out.txt
         shell: bash
