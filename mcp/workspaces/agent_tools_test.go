@@ -30,23 +30,23 @@ func newAgentWorkspace(t *testing.T, platform *platformStub, args map[string]any
 }
 
 func TestCommandOutputCursorAndWait(t *testing.T) {
-	first, cursor, gap, err := incrementalCommandOutput("cmd_a", "hello\n", "", false)
+	first, cursor, gap, err := incrementalCommandOutput("cmd_a", "hello\n", "", false, 0)
 	if err != nil || first != "hello\n" || gap {
 		t.Fatalf("first output=%q gap=%v err=%v", first, gap, err)
 	}
-	next, cursor, gap, err := incrementalCommandOutput("cmd_a", "hello\nworld", cursor, false)
+	next, cursor, gap, err := incrementalCommandOutput("cmd_a", "hello\nworld", cursor, false, 0)
 	if err != nil || next != "world" || gap {
 		t.Fatalf("incremental output=%q gap=%v err=%v", next, gap, err)
 	}
-	same, _, gap, err := incrementalCommandOutput("cmd_a", "hello\nworld", cursor, false)
+	same, _, gap, err := incrementalCommandOutput("cmd_a", "hello\nworld", cursor, false, 0)
 	if err != nil || same != "" || gap {
 		t.Fatalf("unchanged output=%q gap=%v err=%v", same, gap, err)
 	}
-	next, _, gap, err = incrementalCommandOutput("cmd_a", "new window", cursor, false)
+	next, _, gap, err = incrementalCommandOutput("cmd_a", "new window", cursor, false, 0)
 	if err != nil || next != "new window" || !gap {
 		t.Fatalf("lost window output=%q gap=%v err=%v", next, gap, err)
 	}
-	if _, _, _, err := incrementalCommandOutput("cmd_b", "output", cursor, false); err == nil {
+	if _, _, _, err := incrementalCommandOutput("cmd_b", "output", cursor, false, 0); err == nil {
 		t.Fatal("cursor must be bound to its command")
 	}
 

@@ -64,8 +64,10 @@ commands. Omit `working_directory` to continue from the shell's current
 directory; when supplied, it must remain under `/workspace`. Background services
 also persist while the container runs. Stopping the workspace terminates its
 processes and shell; resume starts a fresh shell in the preserved filesystem.
-In a local workspace, `/workspace` and `/cache` map to folders on the machine
-and each command starts fresh in `working_directory`.
+In a local workspace each command starts in a new shell. A process started
+with `&` keeps running after its command ends (except under Linux
+bubblewrap); find and stop it with `workspace_processes`. Stopping the
+workspace ends it. `/workspace` and `/cache` map to folders on the machine.
 
 After `workspace_command_start`, call `workspace_command_wait` instead of
 polling. It blocks up to `wait_ms` (default 15 s, max 20 s) and returns the

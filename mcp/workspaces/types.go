@@ -58,24 +58,27 @@ type Workspace struct {
 	DirtyState        string           `json:"dirty_state"`
 	UnpushedState     string           `json:"unpushed_state"`
 	SourceDigest      string           `json:"source_digest,omitempty"`
-	SourceManifest    []string         `json:"source_paths,omitempty"`
-	SourceSyncedAt    string           `json:"source_synced_at,omitempty"`
-	LastError         string           `json:"last_error"`
-	CreatedAt         string           `json:"created_at"`
-	UpdatedAt         string           `json:"updated_at"`
-	LastActivityAt    string           `json:"last_activity_at"`
-	ExpiresAt         string           `json:"expires_at"`
-	DeleteAt          string           `json:"delete_at"`
-	DestroyedAt       string           `json:"destroyed_at,omitempty"`
-	CurrentCommand    *Command         `json:"current_command,omitempty"`
-	Preview           *Preview         `json:"preview,omitempty"`
-	ActivityBuckets   []int            `json:"activity_buckets,omitempty"`
-	StorageBytes      int64            `json:"storage_bytes,omitempty"`
-	Kind              string           `json:"kind"`
-	NetworkMode       string           `json:"network_mode,omitempty"`
-	CacheVolumeID     string           `json:"cache_volume_id,omitempty"`
-	CacheKey          string           `json:"cache_key,omitempty"`
-	ResultsExportedAt string           `json:"results_exported_at,omitempty"`
+	SourcePathCount   int              `json:"source_path_count,omitempty"`
+	// SourceManifest is only set while a workspace is being created; read it
+	// with getSourceManifest.
+	SourceManifest    []string `json:"-"`
+	SourceSyncedAt    string   `json:"source_synced_at,omitempty"`
+	LastError         string   `json:"last_error"`
+	CreatedAt         string   `json:"created_at"`
+	UpdatedAt         string   `json:"updated_at"`
+	LastActivityAt    string   `json:"last_activity_at"`
+	ExpiresAt         string   `json:"expires_at"`
+	DeleteAt          string   `json:"delete_at"`
+	DestroyedAt       string   `json:"destroyed_at,omitempty"`
+	CurrentCommand    *Command `json:"current_command,omitempty"`
+	Preview           *Preview `json:"preview,omitempty"`
+	ActivityBuckets   []int    `json:"activity_buckets,omitempty"`
+	StorageBytes      int64    `json:"storage_bytes,omitempty"`
+	Kind              string   `json:"kind"`
+	NetworkMode       string   `json:"network_mode,omitempty"`
+	CacheVolumeID     string   `json:"cache_volume_id,omitempty"`
+	CacheKey          string   `json:"cache_key,omitempty"`
+	ResultsExportedAt string   `json:"results_exported_at,omitempty"`
 }
 
 func (w *Workspace) deriveStatus() {

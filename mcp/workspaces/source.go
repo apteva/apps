@@ -162,11 +162,25 @@ func requireOriginatingApp(actor Actor) error {
 	return nil
 }
 
-func (a *App) lockWorkspace(id string) func() {
+func (a *App) workspaceLock(id string) *sync.Mutex {
 	value, _ := a.workspaceLocks.LoadOrStore(id, &sync.Mutex{})
-	lock := value.(*sync.Mutex)
+	return value.(*sync.Mutex)
+}
+
+func (a *App) lockWorkspace(id string) func() {
+	lock := a.workspaceLock(id)
 	lock.Lock()
 	return lock.Unlock
+}
+
+// tryLockWorkspace is for the workers: one workspace busy with a long export
+// or create must not hold up all the others.
+func (a *App) tryLockWorkspace(id string) (func(), bool) {
+	lock := a.workspaceLock(id)
+	if !lock.TryLock() {
+		return nil, false
+	}
+	return lock.Unlock, true
 }
 
 func (a *App) toolSourceSync(callCtx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
@@ -217,7 +231,11 @@ func (a *App) toolSourceSync(callCtx context.Context, app *sdk.AppCtx, args map[
 		current[value] = struct{}{}
 	}
 	deleted := make([]string, 0)
-	for _, value := range w.SourceManifest {
+	previous, err := getSourceManifest(app.AppDB(), w.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, value := range previous {
 		if _, exists := current[value]; !exists {
 			deleted = append(deleted, value)
 		}
@@ -243,7 +261,7 @@ func (a *App) toolSourceSync(callCtx context.Context, app *sdk.AppCtx, args map[
 	}
 	now := nowUTC()
 	if err := updateWorkspace(app.AppDB(), w.ID, map[string]any{
-		"source_digest": digest, "source_manifest_json": mustJSON(paths),
+		"source_digest": digest, "source_manifest_json": mustJSON(paths), "source_path_count": len(paths),
 		"source_synced_at": now, "updated_at": now,
 	}); err != nil {
 		return nil, err
@@ -282,7 +300,7 @@ func (a *App) toolSourceAccept(callCtx context.Context, app *sdk.AppCtx, args ma
 	}
 	now := nowUTC()
 	if err := updateWorkspace(app.AppDB(), w.ID, map[string]any{
-		"source_digest": digest, "source_manifest_json": mustJSON(paths),
+		"source_digest": digest, "source_manifest_json": mustJSON(paths), "source_path_count": len(paths),
 		"source_synced_at": now, "updated_at": now,
 	}); err != nil {
 		return nil, err

@@ -24,8 +24,8 @@ type localProcess struct {
 // workloadProcesses lists the processes that belong to a workload. In
 // container mode that is every process of the workload's own uid, including
 // daemons that left their process group. In the OS-sandbox modes it is the
-// processes in the groups of the workload's running commands; a process that
-// started its own session is no longer counted there.
+// processes in the groups of the workload's commands, including what finished
+// commands left in the background; a process that started its own session is no longer counted there.
 func (d *localDriver) workloadProcesses(wl *localWorkload) ([]localProcess, error) {
 	all, err := listProcesses()
 	if err != nil {
@@ -37,13 +37,9 @@ func (d *localDriver) workloadProcesses(wl *localWorkload) ([]localProcess, erro
 		keep = func(p localProcess) bool { return p.UID == wl.UID }
 	} else {
 		groups := map[int]bool{}
-		d.mu.Lock()
-		for execID, proc := range d.running {
-			if m := localExecIDRe.FindStringSubmatch(execID); m != nil && localWorkloadPrefix+m[1] == wl.ID && proc.cmd.Process != nil {
-				groups[proc.cmd.Process.Pid] = true
-			}
+		for _, proc := range d.procsOf(wl.ID) {
+			groups[proc.pgid] = true
 		}
-		d.mu.Unlock()
 		keep = func(p localProcess) bool { return groups[p.PGID] }
 	}
 	out := []localProcess{}
@@ -66,7 +62,7 @@ func (d *localDriver) processes(input map[string]any) (any, error) {
 		return nil, err
 	}
 	kind, _ := d.workloadMode(wl)
-	scope := "process groups of running commands"
+	scope := "process groups of the workspace's commands"
 	if kind == sandboxContainer {
 		scope = "every process of the workspace user"
 	}

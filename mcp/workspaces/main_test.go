@@ -187,7 +187,7 @@ func agentContext(project string, agentID int64, threadID, toolCallID string) co
 func TestManifestAndToolsAgree(t *testing.T) {
 	app := &App{}
 	manifest := app.Manifest()
-	if manifest.Name != "workspaces" || manifest.Version != "0.13.0" {
+	if manifest.Name != "workspaces" || manifest.Version != "0.14.0" {
 		t.Fatalf("unexpected manifest identity: %s %s", manifest.Name, manifest.Version)
 	}
 	requiredContainers := false
@@ -462,7 +462,7 @@ func TestManagedSourceSyncDeletesOnlyOldManagedPaths(t *testing.T) {
 		t.Fatalf("unsafe removal argv: %#v", removeCall.Input["argv"])
 	}
 	w, err = requireWorkspace(ctx.AppDB(), "project-a", w.ID)
-	if err != nil || w.SourceDigest != "revision-2" || len(w.SourceManifest) != 2 {
+	if err != nil || w.SourceDigest != "revision-2" || w.SourcePathCount != 2 {
 		t.Fatalf("source revision was not stored: %+v err=%v", w, err)
 	}
 	beforeImports := countCalls(platform.calls, "containers_volume_import")

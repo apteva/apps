@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: workspaces
 display_name: Workspaces
-version: 0.13.1
+version: 0.14.0
 description: |
   Control room for durable development environments. Workspaces owns
   lifecycle, assignment, TTL, command history, activity, and the operator
@@ -106,6 +106,15 @@ description: |
   v0.13.1 fixes the Workspaces widgets on hosts that style every svg (such
   as Apteva Go): the status dot stays an 8px dot and the activity icons keep
   their 14px size instead of growing into the text.
+  v0.14.0 is a reliability, isolation and speed release. Local workspaces
+  can no longer read each other's files or change the files Workspaces keeps
+  about them; a server started in the background no longer holds its command
+  open, and is ended when the workspace stops; processes left by an earlier
+  run are cleaned up; long output keeps its end as well as its start. A
+  workspace that expired or was destroyed can no longer come back, an
+  interrupted destroy is finished, and each command's end is recorded once.
+  Status checks and lists do far less work, and responses carry
+  source_path_count instead of the source_paths list.
   v0.3.0 gives each workspace a persistent
   PTY shell session inside its durable container, so current directory, exported
   variables, installed tools, writable files, and background services remain
@@ -170,7 +179,7 @@ provides:
       description: "Fetch one workspace with its commands and recent activity. Args: workspace_id."
       requires: workspaces.read
     - name: workspace_command_start
-      description: "Run one asynchronous command through the workspace's persistent PTY shell. Current directory, exported variables, installed packages, system files, volumes, and background processes persist across commands. Prefer argv for standalone programs and shell_command for shell state or syntax. New files are readable by others (umask 022). Test workspaces take argv only (no shell) plus user (builder|runner, default runner) and network (none|registry_only|default, default none). Args: workspace_id, argv? or shell_command?, working_directory?, timeout_s?, user?, network?."
+      description: "Run one asynchronous command through the workspace's persistent PTY shell. Current directory, exported variables, installed packages, system files, volumes, and background processes persist across commands. Prefer argv for standalone programs and shell_command for shell state or syntax. New files are readable by others (umask 022). Test workspaces take argv only (no shell) plus user (builder|runner, default runner) and network (none|registry_only|default, default none). Starting again with the same idempotency_key in a workspace returns the first command. Args: workspace_id, argv? or shell_command?, working_directory?, timeout_s?, idempotency_key?, user?, network?."
       requires: workspaces.write
     - name: workspace_command_get
       description: "Refresh and fetch one command. Args: workspace_id, command_id."
@@ -364,23 +373,10 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: workspaces/v0.13.1
+    ref: workspaces/v0.14.0
     entry: mcp/workspaces
   port: 8080
   health_check: /health
-  artifacts:
-    linux-amd64:
-      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.13.1/workspaces-v0.13.1-linux-amd64.tar.gz
-      sha256: 87db12075d5b6d615f5d8bb6aa43b460fae17488128d153ef1cc7e09fba06e35
-    linux-arm64:
-      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.13.1/workspaces-v0.13.1-linux-arm64.tar.gz
-      sha256: f931fac9ce8b221d1db7b5183db919cbd39a99eb4b58c5c3bb892ec560fa7745
-    darwin-arm64:
-      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.13.1/workspaces-v0.13.1-darwin-arm64.tar.gz
-      sha256: d8903521b15b92ef4871fefe49c5ba49af1c9bce762e17e6f833591f3e32cba8
-    darwin-amd64:
-      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.13.1/workspaces-v0.13.1-darwin-amd64.tar.gz
-      sha256: a840fbcb4c014b28bc9121e53e413fe21392e085bac5b8848f2daa7973a77085
 
 db:
   driver: sqlite
