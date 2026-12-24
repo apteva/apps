@@ -165,8 +165,26 @@ func componentBody(component Component) Body {
 		return inferredBody(component)
 	}
 	body := *component.Body
-	if body.OffsetXNM == 0 && body.OffsetYNM == 0 && component.FootprintSpec != nil && strings.HasPrefix(component.FootprintSpec.Source, "apteva://library/") {
-		body.OffsetXNM, body.OffsetYNM = pointsCentre(component.FootprintSpec.Courtyard)
+	spec := component.FootprintSpec
+	if spec == nil || !strings.HasPrefix(spec.Source, "apteva://library/") {
+		return body
+	}
+	if spec.BodyCentre != nil {
+		if body.OffsetXNM == 0 && body.OffsetYNM == 0 {
+			body.OffsetXNM, body.OffsetYNM = spec.BodyCentre.XNM, spec.BodyCentre.YNM
+		}
+		return body
+	}
+	x, y := pointsCentre(spec.Courtyard)
+	if derived := body.OffsetXNM == 0 && body.OffsetYNM == 0 || body.OffsetXNM == x && body.OffsetYNM == y; derived {
+		body.OffsetXNM, body.OffsetYNM = x, y
+		// Some built-in parts are not centred in their courtyard.
+		if part, ok := builtinLibraryPart(spec.LibraryPartID); ok && part.Footprint.BodyCentre != nil {
+			body.OffsetXNM, body.OffsetYNM = part.Footprint.BodyCentre.XNM, -part.Footprint.BodyCentre.YNM
+			if component.Position.Side == "back" {
+				body.OffsetXNM = -body.OffsetXNM
+			}
+		}
 	}
 	return body
 }

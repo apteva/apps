@@ -153,6 +153,9 @@ type FootprintSpec struct {
 	// instantiated from and the upstream 3D model path, when known.
 	LibraryPartID string `json:"library_part_id,omitempty"`
 	Model3DRef    string `json:"model_3d_ref,omitempty"`
+	// BodyCentre is the part's true body centre from the library, in the
+	// frame of Pads. The courtyard is often not centred on the body.
+	BodyCentre *Point `json:"body_centre,omitempty"`
 }
 
 // Model3DSpec identifies the exact native mechanical model revision associated

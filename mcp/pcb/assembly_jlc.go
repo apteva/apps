@@ -132,7 +132,7 @@ func renderJLCPlacementCSV(def *Definition) []byte {
 	_ = w.Write([]string{"Designator", "Mid X", "Mid Y", "Layer", "Rotation"})
 	for _, row := range placementRows(def) {
 		offset, _ := assemblyRotationOffset(def, byDesignator[row.Designator], row.Package)
-		_ = w.Write([]string{row.Designator, mmField(row.XMM) + "mm", mmField(row.YMM) + "mm", row.Layer, strconv.FormatFloat(normalizeDegrees(row.RotationDeg+offset), 'f', 0, 64)})
+		_ = w.Write([]string{row.Designator, mmField(row.XMM) + "mm", mmField(row.YMM) + "mm", row.Layer, rotationField(row.RotationDeg+offset)})
 	}
 	w.Flush()
 	return buf.Bytes()
@@ -197,4 +197,10 @@ func jlcAssemblyChecks(def *Definition) []Check {
 		checks = append(checks, Check{Code: "ASSEMBLY_LCSC_MISSING", Severity: "warning", Message: fmt.Sprintf("%d placed parts have no LCSC part number; JLCPCB assembly needs one per line (use pcb_lcsc_search / pcb_lcsc_match)", len(missing)), ObjectIDs: missing})
 	}
 	return checks
+}
+
+// rotationField prints an angle in [0, 360) with up to three decimals.
+func rotationField(degrees float64) string {
+	rounded := math.Round(normalizeDegrees(degrees)*1000) / 1000
+	return strconv.FormatFloat(normalizeDegrees(rounded), 'f', -1, 64)
 }

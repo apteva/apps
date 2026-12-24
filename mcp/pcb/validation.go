@@ -103,6 +103,13 @@ func validateDefinition(def *Definition) ValidationReport {
 		if component.Position.Side != "front" && component.Position.Side != "back" {
 			add("SIDE_INVALID", "error", "Component side must be front or back", component.ID)
 		}
+		if padSideMismatch(component) {
+			side, pads := "front", "B.Cu"
+			if component.Position.Side == "back" {
+				side, pads = "back", "F.Cu"
+			}
+			add("PAD_SIDE_MISMATCH", "error", fmt.Sprintf("%s is on the %s but its surface pads are on %s, so it would be soldered to the wrong side. Set its placement again: the pads then follow the side", component.Designator, side, pads), component.ID)
+		}
 		if !inside(def.Board, component.Position.XNM, component.Position.YNM, 0) {
 			add("COMPONENT_OUTSIDE_BOARD", "error", "Component origin lies outside the board", component.ID)
 		}
@@ -168,11 +175,14 @@ func validateDefinition(def *Definition) ValidationReport {
 			}
 		}
 	}
-	for componentID, pinMap := range pins {
-		for pinID, pin := range pinMap {
-			key := componentID + ":" + pinID
-			if _, ok := assignedPins[key]; !ok && pin.ElectricalType != "nc" && pin.ElectricalType != "passive" {
-				add("PIN_UNCONNECTED", "warning", "Non-passive pin is not assigned to a net", componentID, pinID)
+	for _, component := range def.Components { // definition order: reports stay comparable
+		for _, pin := range component.Pins {
+			switch pin.ElectricalType {
+			case "nc", "no_connect", "passive":
+				continue
+			}
+			if _, ok := assignedPins[component.ID+":"+pin.ID]; !ok {
+				add("PIN_UNCONNECTED", "warning", "Non-passive pin is not assigned to a net", component.ID, pin.ID)
 			}
 		}
 	}
@@ -302,6 +312,9 @@ func validateDefinition(def *Definition) ValidationReport {
 		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
 	}
 	for _, check := range validateProductionGeometry(def) {
+		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
+	}
+	for _, check := range assemblyChecks(def) {
 		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
 	}
 	for _, check := range wiringChecks(def.Wiring) {

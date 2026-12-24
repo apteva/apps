@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -45,6 +44,9 @@ type LibraryFootprint struct {
 	Courtyard  []Point `json:"courtyard"`
 	BodyWidth  int64   `json:"body_width_nm"`
 	BodyHeight int64   `json:"body_height_nm"`
+	// BodyCentre is the body's centre in footprint coordinates. Without it
+	// (parts imported before 0.12) the courtyard centre is used.
+	BodyCentre *Point `json:"body_centre,omitempty"`
 	HeightNM   int64   `json:"height_nm,omitempty"`
 	Model3DRef string  `json:"model_3d_ref,omitempty"`
 	Mount      string  `json:"mount,omitempty"` // smd | tht | mixed
@@ -399,8 +401,10 @@ func importKiCadFootprint(content []byte) (*KiCadFootprintImport, error) {
 	}
 	if minX, minY, maxX, maxY, ok := kicadGraphicBounds(root, "F.Fab"); ok {
 		part.Footprint.BodyWidth, part.Footprint.BodyHeight = maxX-minX, maxY-minY
+		part.Footprint.BodyCentre = &Point{XNM: (minX + maxX) / 2, YNM: (minY + maxY) / 2}
 	} else {
 		part.Footprint.BodyWidth, part.Footprint.BodyHeight = padMaxX-padMinX, padMaxY-padMinY
+		part.Footprint.BodyCentre = &Point{XNM: (padMinX + padMaxX) / 2, YNM: (padMinY + padMaxY) / 2}
 		warnings = append(warnings, "no F.Fab outline; body size derived from pad extents")
 	}
 	part.Footprint.LibraryID = name
@@ -608,7 +612,6 @@ func instantiateLibraryPart(def *Definition, part *LibraryPart, placement Librar
 	if findComponent(def.Components, id) >= 0 {
 		return Component{}, fmt.Errorf("component %q already exists", id)
 	}
-	mirror := side == "back"
 	pins := map[string]LibraryPin{}
 	for _, pin := range part.Pins {
 		pins[pin.Number] = pin
@@ -620,7 +623,7 @@ func instantiateLibraryPart(def *Definition, part *LibraryPart, placement Librar
 		DatasheetRef: part.DatasheetURL,
 	}
 	if part.Footprint.BodyWidth > 0 && part.Footprint.BodyHeight > 0 {
-		// The centre is set from the transformed courtyard below.
+		// The centre is set below.
 		component.Body = &Body{WidthNM: part.Footprint.BodyWidth, HeightNM: part.Footprint.BodyHeight}
 	}
 	firstPad := map[string]string{}
@@ -629,21 +632,6 @@ func instantiateLibraryPart(def *Definition, part *LibraryPart, placement Librar
 		pad.Layers = append([]string(nil), source.Layers...)
 		applyPadDefaults(&pad)
 		pad.YNM = -pad.YNM // library (+Y down) to board frame (+Y up)
-		if mirror {
-			pad.XNM = -pad.XNM
-			for i, layer := range pad.Layers {
-				switch layer {
-				case "F.Cu":
-					pad.Layers[i] = "B.Cu"
-				case "B.Cu":
-					pad.Layers[i] = "F.Cu"
-				}
-			}
-			sort.Strings(pad.Layers)
-			if len(pad.Layers) == 2 {
-				pad.Layers = []string{"F.Cu", "B.Cu"}
-			}
-		}
 		component.Pads = append(component.Pads, pad)
 		if _, ok := firstPad[pad.PinID]; !ok {
 			firstPad[pad.PinID] = pad.ID
@@ -663,15 +651,16 @@ func instantiateLibraryPart(def *Definition, part *LibraryPart, placement Librar
 	courtyard := make([]Point, len(part.Footprint.Courtyard))
 	for i, point := range part.Footprint.Courtyard {
 		point.YNM = -point.YNM
-		if mirror {
-			point.XNM = -point.XNM
-		}
 		courtyard[i] = point
 	}
-	if component.Body != nil {
-		component.Body.OffsetXNM, component.Body.OffsetYNM = pointsCentre(courtyard)
+	centre := Point{}
+	centre.XNM, centre.YNM = pointsCentre(courtyard)
+	if own := part.Footprint.BodyCentre; own != nil {
+		centre = Point{XNM: own.XNM, YNM: -own.YNM}
 	}
-	sum := libraryContractHash(part.Footprint.LibraryID, component.Pads, courtyard)
+	if component.Body != nil {
+		component.Body.OffsetXNM, component.Body.OffsetYNM = centre.XNM, centre.YNM
+	}
 	compatible := []string{}
 	for _, mpn := range append([]string{part.MPN}, part.AltMPNs...) {
 		if mpn = strings.TrimSpace(mpn); mpn != "" && !containsString(compatible, mpn) {
@@ -687,11 +676,90 @@ func instantiateLibraryPart(def *Definition, part *LibraryPart, placement Librar
 	}
 	component.FootprintSpec = &FootprintSpec{
 		LibraryID: part.Footprint.LibraryID, Revision: libraryRevision, Standard: standard,
-		Source: "apteva://library/" + part.ID, SourceSHA256: hex.EncodeToString(sum[:]), Verified: true,
+		Source: "apteva://library/" + part.ID, Verified: true, BodyCentre: &centre,
 		PinCount: len(component.Pins), Courtyard: courtyard, AssemblyHeightNM: part.Footprint.HeightNM,
 		CompatibleMPNs: compatible, LibraryPartID: part.ID, Model3DRef: part.Footprint.Model3DRef,
 	}
+	if side == "back" {
+		mirrorComponent(&component)
+	}
+	sum := libraryContractHash(part.Footprint.LibraryID, component.Pads, component.FootprintSpec.Courtyard)
+	component.FootprintSpec.SourceSHA256 = hex.EncodeToString(sum[:])
 	return component, nil
+}
+
+// mirrorComponent turns a footprint over to the other side of the board:
+// left and right swap, and outer copper layers swap. The rotation stays, so
+// the part turns about the footprint's vertical axis.
+func mirrorComponent(component *Component) {
+	swap := map[string]string{"F.Cu": "B.Cu", "B.Cu": "F.Cu"}
+	for i := range component.Pads {
+		pad := &component.Pads[i]
+		pad.XNM = -pad.XNM
+		layers := make([]string, len(pad.Layers))
+		both := containsString(pad.Layers, "F.Cu") && containsString(pad.Layers, "B.Cu")
+		for k, layer := range pad.Layers {
+			layers[k] = layer
+			if other, ok := swap[layer]; ok && !both {
+				layers[k] = other
+			}
+		}
+		pad.Layers = layers
+	}
+	if component.Body != nil {
+		body := *component.Body
+		body.OffsetXNM = -body.OffsetXNM
+		component.Body = &body
+	}
+	if component.FootprintSpec != nil {
+		spec := *component.FootprintSpec
+		spec.Courtyard = append([]Point(nil), spec.Courtyard...)
+		for i := range spec.Courtyard {
+			spec.Courtyard[i].XNM = -spec.Courtyard[i].XNM
+		}
+		if spec.BodyCentre != nil {
+			spec.BodyCentre = &Point{XNM: -spec.BodyCentre.XNM, YNM: spec.BodyCentre.YNM}
+		}
+		if libraryContractFrozen(component) {
+			sum := libraryContractHash(spec.LibraryID, component.Pads, spec.Courtyard)
+			spec.SourceSHA256 = hex.EncodeToString(sum[:])
+		}
+		component.FootprintSpec = &spec
+	}
+}
+
+// surfaceSides reports which outer sides a component's surface pads are on.
+func surfaceSides(component Component) (front, back bool) {
+	for _, pad := range component.Pads {
+		if width, _ := padDrillSize(pad); width > 0 {
+			continue
+		}
+		front = front || containsString(pad.Layers, "F.Cu")
+		back = back || containsString(pad.Layers, "B.Cu")
+	}
+	return front, back
+}
+
+// padSideMismatch reports surface pads that are all on the other side of the
+// board than the component says.
+func padSideMismatch(component Component) bool {
+	front, back := surfaceSides(component)
+	if component.Position.Side == "back" {
+		return front && !back
+	}
+	return back && !front
+}
+
+// placeComponent moves a component. Changing the side turns the footprint
+// over. A component whose surface pads are already on the wanted side, or were
+// left behind by an older version, ends up consistent either way.
+func placeComponent(component *Component, position Position) {
+	turned := (component.Position.Side == "back") != (position.Side == "back")
+	mismatch := padSideMismatch(*component)
+	component.Position = position
+	if turned != mismatch {
+		mirrorComponent(component)
+	}
 }
 
 func libraryContractHash(libraryID string, pads []Pad, courtyard []Point) [32]byte {
@@ -717,8 +785,19 @@ func reframeLibraryComponent(component *Component) bool {
 		component.Pads[i].YNM = -component.Pads[i].YNM
 	}
 	spec := component.FootprintSpec
+	oldX, oldY := pointsCentre(spec.Courtyard)
 	for i := range spec.Courtyard {
 		spec.Courtyard[i].YNM = -spec.Courtyard[i].YNM
+	}
+	if body := component.Body; body != nil {
+		// Offsets of 0 or the old courtyard centre were derived; derive them
+		// again from the turned footprint. Anything else was set by hand.
+		if body.OffsetXNM == oldX && body.OffsetYNM == oldY {
+			body.OffsetXNM, body.OffsetYNM = 0, 0
+		}
+		body.OffsetYNM = -body.OffsetYNM
+		derived := componentBody(*component)
+		component.Body = &derived
 	}
 	sum := libraryContractHash(spec.LibraryID, component.Pads, spec.Courtyard)
 	spec.Revision, spec.SourceSHA256 = libraryRevision, hex.EncodeToString(sum[:])

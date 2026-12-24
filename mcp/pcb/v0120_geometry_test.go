@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // inLoops is an even-odd test written for the tests only.
@@ -540,4 +542,308 @@ func TestV0120ConnectivityUsesRealShapes(t *testing.T) {
 	peg := pourBoard()
 	peg.Components[2].Pads[0].NonPlated, peg.Components[2].Pads[0].Plated = true, false
 	wantCheck(t, &peg, "NET_PAD_NON_PLATED", "s1")
+}
+
+// ---- item 18: router obstacles
+
+func TestV0120RouterAvoidsUnconnectedCopperAndHoles(t *testing.T) {
+	t.Parallel()
+	board := func() Definition {
+		d := emptyDefinition("route")
+		d.Board.WidthNM, d.Board.HeightNM = 20*mmNMTest, 10*mmNMTest
+		d.Components = []Component{surfacePart("a", 3, 5, "F.Cu", Point{}), surfacePart("b", 17, 5, "F.Cu", Point{})}
+		d.Nets = []Net{{ID: "n", Name: "N", Nodes: []Node{{ComponentID: "a", PinID: "1"}, {ComponentID: "b", PinID: "1"}}}}
+		return d
+	}
+	cases := map[string]func(*Definition){
+		"unconnected surface pad": func(d *Definition) { d.Components = append(d.Components, surfacePart("x", 10, 5, "F.Cu", Point{})) },
+		"unconnected plated pad":  func(d *Definition) { d.Components = append(d.Components, platedPin("x", 10, 5)) },
+		"non-plated peg": func(d *Definition) {
+			peg := platedPin("x", 10, 5)
+			peg.Pads[0].NonPlated, peg.Pads[0].Plated = true, false
+			d.Components = append(d.Components, peg)
+		},
+		"mounting hole": func(d *Definition) {
+			d.Mechanical = &MechanicalSpec{MountingHoles: []MechanicalHole{{ID: "mh", XNM: 10 * mmNMTest, YNM: 5 * mmNMTest, DiameterNM: 3_200_000}}}
+		},
+		"cutout": func(d *Definition) {
+			d.Board.Cutouts = []BoardCutout{{ID: "slot", XNM: 10 * mmNMTest, YNM: 5 * mmNMTest, WidthNM: 2 * mmNMTest, HeightNM: 5 * mmNMTest}}
+		},
+		"notch in the outline": func(d *Definition) {
+			at := func(x, y int64) Point { return Point{XNM: x * mmNMTest, YNM: y * mmNMTest} }
+			d.Board.Outline = []Point{at(0, 0), at(20, 0), at(20, 10), at(11, 10), at(11, 3), at(9, 3), at(9, 10), at(0, 10)}
+		},
+	}
+	for name, change := range cases {
+		t.Run(name, func(t *testing.T) {
+			d := board()
+			change(&d)
+			plan, err := suggestRoutes(&d, RouteOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, op := range plan.Operations {
+				if err := applyOperation(&d, op); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !newCopperModel(&d).padsConnected("n") {
+				t.Fatalf("not routed: %+v", plan.Failures)
+			}
+			for _, message := range errorCodes(&d) {
+				if !strings.HasPrefix(message, "MECHANICAL") {
+					t.Error(message)
+				}
+			}
+		})
+	}
+}
+
+// ---- item 14: DRC time
+
+func gridBoard(parts int, pours bool) Definition {
+	d := emptyDefinition("grid")
+	columns := 1
+	for columns*columns < parts {
+		columns++
+	}
+	d.Board.WidthNM, d.Board.HeightNM = int64(columns+1)*6*mmNMTest, int64(columns+1)*6*mmNMTest
+	ground := Net{ID: "gnd", Name: "GND"}
+	for i := 0; i < parts; i++ {
+		id := fmt.Sprintf("p%d", i)
+		c := Component{ID: id, Designator: id, Name: id, Footprint: "Grid", Position: Position{XNM: int64(i%columns+1) * 6 * mmNMTest, YNM: int64(i/columns+1) * 6 * mmNMTest, Side: "front"}}
+		for k := int64(0); k < 4; k++ {
+			pin := strconv.Itoa(int(k + 1))
+			c.Pins = append(c.Pins, Pin{ID: pin, Number: pin, Pad: pin, ElectricalType: "passive"})
+			c.Pads = append(c.Pads, Pad{ID: pin, PinID: pin, Shape: "roundrect", RoundrectRatio: 0.25, XNM: (k%2)*2_540_000 - 1_270_000, YNM: (k/2)*2_540_000 - 1_270_000, WidthNM: 1_500_000, HeightNM: 1_500_000, DrillNM: 800_000, Plated: true, Layers: []string{"F.Cu", "B.Cu"}})
+		}
+		d.Components = append(d.Components, c)
+		ground.Nodes = append(ground.Nodes, Node{ComponentID: id, PinID: "1"}, Node{ComponentID: id, PinID: "3"})
+		d.Nets = append(d.Nets, Net{ID: "n" + id, Name: "N" + id, Nodes: []Node{{ComponentID: id, PinID: "2"}, {ComponentID: id, PinID: "4"}}})
+		x, y := c.Position.XNM+1_270_000, c.Position.YNM
+		d.Traces = append(d.Traces, Trace{ID: "t" + id, NetID: "n" + id, Layer: "F.Cu", WidthNM: 250_000, Points: []Point{{XNM: x, YNM: y - 1_270_000}, {XNM: x, YNM: y + 1_270_000}}})
+	}
+	d.Nets = append(d.Nets, ground)
+	if pours {
+		for _, layer := range []string{"F.Cu", "B.Cu"} {
+			d.Zones = append(d.Zones, Zone{ID: "z" + layer, NetID: "gnd", Layer: layer, Polygon: []Point{{}, {XNM: d.Board.WidthNM}, {XNM: d.Board.WidthNM, YNM: d.Board.HeightNM}, {YNM: d.Board.HeightNM}}})
+		}
+	}
+	return d
+}
+
+// The old check of 1000 rounded pads took about a minute. The bound is far
+// above the usual time so a busy machine does not fail the test.
+func TestV0120LargeBoardDRCIsFast(t *testing.T) {
+	t.Parallel()
+	d := gridBoard(250, true)
+	start := time.Now()
+	wantClean(t, &d)
+	if spent := time.Since(start); spent > 5*time.Second {
+		t.Errorf("DRC of 1000 pads with two pours took %s", spent)
+	}
+	// Skipping far pairs must not hide a near one.
+	d.Components[100].Position.XNM = d.Components[101].Position.XNM - 3_900_000
+	d.Components[100].Position.YNM = d.Components[101].Position.YNM
+	wantCheck(t, &d, "PAD_CLEARANCE", "p100", "p101")
+}
+
+// ---- item 4: back side
+
+func TestV0120SideChangeTurnsTheFootprintOver(t *testing.T) {
+	t.Parallel()
+	for _, partID := range []string{"usb-c-gct-usb4105", "encoder-alps-ec11e-switch"} {
+		part, ok := builtinLibraryPart(partID)
+		if !ok {
+			t.Fatal("missing part")
+		}
+		at := func(side string) Position {
+			return Position{XNM: 20 * mmNMTest, YNM: 20 * mmNMTest, RotationUdeg: 90_000_000, Side: side}
+		}
+		place := func(side string) Component {
+			d := emptyDefinition("side")
+			c, err := instantiateLibraryPart(&d, part, LibraryPlacement{ComponentID: "j1", Designator: "J1", Position: at(side)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return c
+		}
+		front, back := place("front"), place("back")
+		d := emptyDefinition("side")
+		d.Components = []Component{front}
+		turn := func(side string) {
+			pose := at(side)
+			if err := applyOperation(&d, Operation{Type: "placement.set", ComponentID: "j1", Position: &pose}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		turn("back")
+		if !reflect.DeepEqual(d.Components[0], back) {
+			t.Errorf("%s turned to the back differs from one placed there:\n%+v\n%+v", partID, d.Components[0], back)
+		}
+		turn("back") // moving again does not turn again
+		turn("front")
+		if !reflect.DeepEqual(d.Components[0], front) {
+			t.Errorf("%s does not come back unchanged", partID)
+		}
+	}
+}
+
+func TestV0120PadsOnTheWrongSideAreReported(t *testing.T) {
+	t.Parallel()
+	d := emptyDefinition("side")
+	d.Board.WidthNM, d.Board.HeightNM = 20*mmNMTest, 20*mmNMTest
+	c := surfacePart("u1", 10, 10, "F.Cu", Point{XNM: -2 * mmNMTest}, Point{XNM: 2 * mmNMTest})
+	d.Components = []Component{c}
+	wantClean(t, &d)
+	d.Components[0].Position.Side = "back" // as designs saved by 0.11 may be
+	wantCheck(t, &d, "PAD_SIDE_MISMATCH", "u1", "Set its placement again")
+	pose := d.Components[0].Position
+	if err := applyOperation(&d, Operation{Type: "placement.set", ComponentID: "u1", Position: &pose}); err != nil {
+		t.Fatal(err)
+	}
+	wantClean(t, &d)
+	if pad := d.Components[0].Pads[0]; pad.XNM != 2*mmNMTest || pad.Layers[0] != "B.Cu" {
+		t.Errorf("pad 1 after the fix: %+v", pad)
+	}
+}
+
+func TestV0120PlacerModelsTheTurnedPart(t *testing.T) {
+	t.Parallel()
+	d := emptyDefinition("placer")
+	d.Board.WidthNM, d.Board.HeightNM = 40*mmNMTest, 40*mmNMTest
+	part, _ := builtinLibraryPart("encoder-alps-ec11e-switch")
+	c, err := instantiateLibraryPart(&d, part, LibraryPlacement{ComponentID: "e1", Designator: "E1", Position: Position{XNM: 15 * mmNMTest, YNM: 20 * mmNMTest, Side: "front"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Components = []Component{c}
+	options, err := placementDefaults(&d, PlacementOptions{AllowBackSide: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := newPlacer(&d, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pose := Position{XNM: 25 * mmNMTest, YNM: 20 * mmNMTest, RotationUdeg: 90_000_000, Side: "back"}
+	placeComponent(&d.Components[0], pose)
+	for i, pad := range d.Components[0].Pads {
+		if want, got := placePad(d.Components[0], pad).Center, p.padCenter(0, i, pose); want != got {
+			t.Errorf("pad %s: placer has %v, board has %v", pad.ID, got, want)
+		}
+	}
+}
+
+// ---- item 11: assembly files
+
+func TestV0120AssemblyKeepsHeadersAndFineRotation(t *testing.T) {
+	t.Parallel()
+	d := emptyDefinition("assembly")
+	for i, designator := range []string{"HDR1", "HS1", "H1", "H2", "TP1"} {
+		c := surfacePart(strings.ToLower(designator), float64(5+5*i), 5, "F.Cu", Point{XNM: -mmNMTest}, Point{XNM: mmNMTest})
+		if designator == "H2" || designator == "TP1" {
+			c = surfacePart(strings.ToLower(designator), float64(5+5*i), 5, "F.Cu", Point{})
+		}
+		c.Designator = designator
+		d.Components = append(d.Components, c)
+	}
+	d.Components[0].Position.RotationUdeg = 22_500_000
+	d.Components[1].Position.RotationUdeg = 359_999_900
+	d.Components[2].Position.RotationUdeg = 359_600_000
+	cpl, bom := string(renderJLCPlacementCSV(&d)), string(renderAssemblyBOM(&d))
+	for designator, rotation := range map[string]string{"HDR1": "22.5", "HS1": "0", "H1": "359.6"} {
+		line := ""
+		for _, l := range strings.Split(cpl, "\n") {
+			if strings.HasPrefix(l, designator+",") {
+				line = strings.TrimSpace(l)
+			}
+		}
+		if !strings.HasSuffix(line, ","+rotation) || !strings.Contains(bom, designator) {
+			t.Errorf("%s: placement line %q, want rotation %s, and a BOM line in\n%s", designator, line, rotation, bom)
+		}
+	}
+	skipped := map[string]bool{}
+	for _, check := range checksOf(&d, "ASSEMBLY_PART_SKIPPED") {
+		skipped[check.ObjectIDs[0]] = true
+	}
+	if len(skipped) != 2 || !skipped["h2"] || !skipped["tp1"] {
+		t.Errorf("skipped parts named: %v", skipped)
+	}
+}
+
+// ---- items 13 and 17: library parts
+
+func TestV0120USBCIsCleanAndSliversStillCount(t *testing.T) {
+	t.Parallel()
+	d := emptyDefinition("usb")
+	d.Board.WidthNM, d.Board.HeightNM = 30*mmNMTest, 30*mmNMTest
+	part, _ := builtinLibraryPart("usb-c-gct-usb4105")
+	c, err := instantiateLibraryPart(&d, part, LibraryPlacement{ComponentID: "j1", Designator: "J1", Position: Position{XNM: 15 * mmNMTest, YNM: 15 * mmNMTest, Side: "front"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Components = []Component{c}
+	wantClean(t, &d)
+	// Two ordinary pads with 0.05 mm of mask between their openings.
+	d.Components = []Component{surfacePart("u1", 15, 15, "F.Cu", Point{XNM: -575_000}, Point{XNM: 575_000})}
+	d.Rules.MinClearanceNM = 100_000
+	wantCheck(t, &d, "SOLDER_MASK_SLIVER", "u1")
+}
+
+func TestV0120BodyCentres(t *testing.T) {
+	t.Parallel()
+	place := func(id string) Component {
+		d := emptyDefinition("body")
+		part, ok := builtinLibraryPart(id)
+		if !ok {
+			t.Fatalf("no part %s", id)
+		}
+		c, err := instantiateLibraryPart(&d, part, LibraryPlacement{ComponentID: "x1", Designator: "X1", Position: Position{Side: "front"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	for id, want := range map[string]Point{"usb-c-gct-usb4105": {}, "encoder-alps-ec11e-switch": {XNM: 7_500_000, YNM: -2_500_000}, "jst-sh-4-qwiic": {YNM: -450_000}} {
+		body := componentBody(place(id))
+		if body.OffsetXNM != want.XNM || body.OffsetYNM != want.YNM {
+			t.Errorf("%s: body centre %d,%d want %v", id, body.OffsetXNM, body.OffsetYNM, want)
+		}
+	}
+	// A DHT22 saved in the old +Y down frame, with no body offset.
+	old := place(dht22PartID(t))
+	want := *old.Body
+	for i := range old.Pads {
+		old.Pads[i].YNM = -old.Pads[i].YNM
+	}
+	for i := range old.FootprintSpec.Courtyard {
+		old.FootprintSpec.Courtyard[i].YNM = -old.FootprintSpec.Courtyard[i].YNM
+	}
+	old.FootprintSpec.BodyCentre, old.FootprintSpec.Revision = nil, legacyLibraryRevision
+	for name, offset := range map[string]int64{"unset": 0, "stamped": -want.OffsetYNM} {
+		c := old
+		c.Pads = append([]Pad(nil), old.Pads...)
+		spec := *old.FootprintSpec
+		spec.Courtyard = append([]Point(nil), spec.Courtyard...)
+		c.FootprintSpec = &spec
+		c.Body = &Body{WidthNM: want.WidthNM, HeightNM: want.HeightNM, OffsetYNM: offset}
+		if !reframeLibraryComponent(&c) {
+			t.Fatal("not reframed")
+		}
+		if *c.Body != want {
+			t.Errorf("%s: reframed body %+v want %+v", name, *c.Body, want)
+		}
+	}
+}
+
+func dht22PartID(t *testing.T) string {
+	t.Helper()
+	for _, part := range builtinLibraryParts() {
+		if strings.Contains(strings.ToLower(part.ID), "dht22") {
+			return part.ID
+		}
+	}
+	t.Fatal("no DHT22 in the library")
+	return ""
 }
