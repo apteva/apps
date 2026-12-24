@@ -202,12 +202,16 @@ func TestSQLiteWALStaysBoundedUnderReads(t *testing.T) {
 	checkErr(t, e)
 	var n int
 	checkErr(t, tx.QueryRow(`SELECT count(*) FROM c_events`).Scan(&n))
-	started := time.Now()
+	// Waiting for that reader would cost one write SQLite's whole 5 s busy
+	// timeout. The total depends on how busy the machine is.
+	slowest := time.Duration(0)
 	for i := range 20 {
+		started := time.Now()
 		call(t, m, "p", "insert", Request{Database: "shop", Collection: "events", Records: eventRecords(fmt.Sprintf("f%d", i), 100, 1800)})
+		slowest = max(slowest, time.Since(started))
 	}
-	if spent := time.Since(started); spent > 4*time.Second {
-		t.Fatalf("writes waited for a reader that held the WAL: %v", spent)
+	if slowest > 4*time.Second {
+		t.Fatalf("a write waited for a reader that held the WAL: %v", slowest)
 	}
 	checkErr(t, tx.Rollback())
 	if v := call(t, m, "p", "count", Request{Database: "shop", Collection: "events", Query: Query{Where: &Filter{Field: "id", Op: "starts_with", Value: "f"}}}).(map[string]any); v["count"] != "2000" {
