@@ -41,6 +41,10 @@ export default function PCBPanel({projectId}:PanelProps){
   const [lcsc,setLcsc]=useState<LCSCMatchResult|null>(null),[pending,setPending]=useState<{run:()=>void}|null>(null);
   const [undoStack,setUndoStack]=useState<string[]>([]),[redoStack,setRedoStack]=useState<string[]>([]);
   const parsed=useMemo(()=>{return parseDefinition(source)},[source]);
+  // The copper each pour really makes, refreshed shortly after an edit. Until
+  // it arrives, or if it fails, the canvas shows the outline.
+  const [pours,setPours]=useState<{of:string;paths:Record<string,string>}|null>(null);
+  useEffect(()=>{if(tab!=="board"||!parsed?.zones?.length)return;let live=true;const timer=setTimeout(()=>{request("/definitions/pours",projectId,{method:"POST",body:JSON.stringify({definition:parsed})}).then(body=>{if(live)setPours({of:source,paths:body.pours||{}})}).catch(()=>{if(live)setPours(null)})},150);return()=>{live=false;clearTimeout(timer)}},[parsed,source,tab,projectId]);
   const loadDesigns=useCallback(async()=>{const body=await request(`/designs?limit=200&status=${archived?"archived":"active"}`,projectId),items=(body.designs||[]) as Design[];setDesigns(items);setLoaded(true);setSelectedId(current=>current??items[0]?.id??null)},[projectId,archived]);
   const savedSource=design?.current_revision?JSON.stringify(design.current_revision.definition,null,2):source;
   const hasStaged=!!design&&source!==savedSource;
@@ -123,7 +127,7 @@ export default function PCBPanel({projectId}:PanelProps){
       case "firmware":return <FirmwareLab source={firmwareSource} setSource={setFirmwareSource} result={firmware} onRun={runFirmware} disabled={blocked}/>;
       case "schematic":return <SchematicLab view={schematic} svg={schematic?.present?url(`/revisions/${schematic.revision_id}/schematic.svg`,projectId):""} onGenerate={generateSchematic} onImport={importSchematic} disabled={blocked}/>;
       case "release":return <ReleaseLab overview={release} projectId={projectId} onAction={releaseAction} onOrderUpdate={updateOrder} lcsc={lcsc} onLcsc={matchLcsc} disabled={blocked}/>;
-      default:return <BoardCanvas definition={parsed} selected={selected} onSelect={id=>{setSelected(id);if(id.startsWith("component:"))setPane("edit")}} onChange={editDefinition} onOps={applyOps} onUndo={undoEdit} onRedo={redoEdit} canUndo={undoStack.length>0} canRedo={redoStack.length>0}/>;
+      default:return <BoardCanvas definition={parsed} pours={pours?.of===source?pours.paths:undefined} selected={selected} onSelect={id=>{setSelected(id);if(id.startsWith("component:"))setPane("edit")}} onChange={editDefinition} onOps={applyOps} onUndo={undoEdit} onRedo={redoEdit} canUndo={undoStack.length>0} canRedo={redoStack.length>0}/>;
     }
   }
   return <div className="pcb-root">

@@ -100,3 +100,38 @@ func (s *Store) RenameDesign(project string, id int64, name string) (*Design, er
 	}
 	return s.GetDesign(project, id)
 }
+
+// handleDefinitionPours serves POST /api/definitions/pours: the copper each
+// pour of an unsaved definition would make, as SVG path data in board
+// millimetres. The editor draws it instead of the bare outline.
+func (a *App) handleDefinitionPours(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	var body struct {
+		Definition json.RawMessage `json:"definition"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	if len(body.Definition) == 0 {
+		writeHTTPError(w, errors.New("definition is required"))
+		return
+	}
+	def, err := decodeDefinition(body.Definition)
+	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	pours := map[string]string{}
+	for _, fill := range zoneFills(def) {
+		path := ""
+		for _, island := range fill.Islands {
+			path += islandPath(island)
+		}
+		pours[fill.ZoneID] = path
+	}
+	writeJSON(w, 200, map[string]any{"pours": pours})
+}

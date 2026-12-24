@@ -82,3 +82,24 @@ func TestGeneratedSchematicFillsItsSheet(t *testing.T) {
 		}
 	}
 }
+
+func TestDefinitionPoursMatchTheFabricatedCopper(t *testing.T) {
+	a := v013App(t)
+	def := dht22SensorNodeExample()
+	raw, _ := json.Marshal(def)
+	w := httptest.NewRecorder()
+	a.handleDefinitionPours(w, httptest.NewRequest(http.MethodPost, "/api/definitions/pours", strings.NewReader(`{"definition":`+string(raw)+`}`)))
+	var out struct{ Pours map[string]string }
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != 200 {
+		t.Fatalf("status %d: %v", w.Code, err)
+	}
+	if len(def.Zones) == 0 || len(out.Pours) != len(def.Zones) {
+		t.Fatalf("got %d pours for %d zones", len(out.Pours), len(def.Zones))
+	}
+	svg := string(renderSVG(&def))
+	for id, path := range out.Pours {
+		if path == "" || !strings.Contains(svg, path[:strings.Index(path, "Z")]) {
+			t.Errorf("pour %s differs from the preview", id)
+		}
+	}
+}

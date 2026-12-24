@@ -56,11 +56,7 @@ func renderSVG(def *Definition) []byte {
 		fmt.Fprintf(&b, `<polygon points="%s" fill="none" stroke="%s" stroke-opacity=".48" stroke-width=".10" stroke-dasharray=".6 .3"/>`, svgPoints(zone.Polygon), color)
 		// The filled shape is the copper the Gerber writer makes.
 		for _, island := range fill.Islands {
-			fmt.Fprintf(&b, `<path class="pour" d="%s`, svgLoop(island.Outer))
-			for _, hole := range island.Holes {
-				b.WriteString(svgLoop(hole))
-			}
-			fmt.Fprintf(&b, `" fill="%s" fill-opacity=".22" fill-rule="evenodd"/>`, color)
+			fmt.Fprintf(&b, `<path class="pour" d="%s" fill="%s" fill-opacity=".22" fill-rule="evenodd"/>`, islandPath(island), color)
 		}
 		b.WriteString("</g>\n")
 	}
@@ -233,4 +229,14 @@ func shortLabel(value string, limit int) string {
 		return string(runes)
 	}
 	return string(runes[:limit-1]) + "…"
+}
+
+// islandPath is one piece of a pour as SVG path data in board millimetres.
+func islandPath(island fillIsland) string {
+	var b strings.Builder
+	b.WriteString(svgLoop(island.Outer))
+	for _, hole := range island.Holes {
+		b.WriteString(svgLoop(hole))
+	}
+	return b.String()
 }

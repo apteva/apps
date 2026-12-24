@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: pcb
 display_name: PCB Studio
-version: 0.12.1
+version: 0.13.0
 description: |
   Native, agent-first electronics design for Apteva. Version 0.11 adds
   JLCPCB assembly files with LCSC part matching, a parts library with KiCad
@@ -194,7 +194,7 @@ provides:
       command: /pcb
       body_file: skills/how-to-use-pcb.md
       description: Design, wire, illustrate, edit, route, simulate, verify, and fabricate native Apteva electronics, including Arduino and breadboard tutorials.
-      metadata: { category: design, icon: "⚡" }
+      metadata: { category: design }
   publishes:
     - { name: pcb.design.created, description: A PCB design and its first immutable revision were created. }
     - { name: pcb.revision.created, description: A native PCB revision was created. }
@@ -214,7 +214,7 @@ provides:
 
 runtime:
   kind: source
-  source: { repo: github.com/apteva/apps, ref: pcb/v0.12.1, entry: mcp/pcb }
+  source: { repo: github.com/apteva/apps, ref: pcb/v0.13.0, entry: mcp/pcb }
   port: 8080
   health_check: /health
   resources: { cpu: 0.1, memory: 128, cpu_limit: 1, memory_limit: 512 }
