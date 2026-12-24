@@ -447,16 +447,22 @@ func renderPasteGerber(def *Definition, side boardSide) []byte {
 func renderSilkscreenGerber(def *Definition, layerID, function string) []byte {
 	front := strings.HasPrefix(strings.ToUpper(layerID), "F.")
 	g := newGerberWriter()
-	g.use(g.aperture("C," + gerberMM(150_000)))
+	g.use(g.aperture("C," + gerberMM(silkLineNM)))
 	for _, component := range def.Components {
-		if (component.Position.Side == "front") != front || strings.HasPrefix(component.Footprint, "Fiducial") {
+		if (component.Position.Side != "back") != front || strings.HasPrefix(component.Footprint, "Fiducial") {
 			continue
 		}
 		outline := bodyPolygon(component, componentBody(component))
 		if len(outline) == 0 {
 			continue
 		}
-		g.polyline(150_000, append(outline, outline[0]))
+		g.polyline(silkLineNM, append(outline, outline[0]))
+	}
+	texts, _ := silkDesignators(def, !front)
+	for _, text := range texts {
+		for _, stroke := range text.strokes {
+			g.polyline(silkLineNM, stroke)
+		}
 	}
 	return g.render("native silkscreen", function, "Positive")
 }

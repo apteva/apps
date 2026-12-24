@@ -314,6 +314,12 @@ func validateDefinition(def *Definition) ValidationReport {
 	for _, check := range validateProductionGeometry(def) {
 		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
 	}
+	for _, check := range bodyChecks(def) {
+		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
+	}
+	for _, check := range silkChecks(def) {
+		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
+	}
 	for _, check := range assemblyChecks(def) {
 		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
 	}

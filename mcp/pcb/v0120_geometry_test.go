@@ -1164,3 +1164,204 @@ func TestV0120SchematicUsesLibName(t *testing.T) {
 		t.Errorf("symbol taken from %+v", doc.Placed)
 	}
 }
+
+// ---- item 8: net classes
+
+func TestV0120NetClassesAreEnforced(t *testing.T) {
+	t.Parallel()
+	d := pourBoard()
+	at := func(x, y float64) Point { return Point{XNM: int64(x * 1e6), YNM: int64(y * 1e6)} }
+	d.Traces = []Trace{
+		{ID: "power", NetID: "gnd", Layer: "F.Cu", WidthNM: 300_000, Points: []Point{at(3, 3), at(3, 9.4), at(27, 9.4), at(27, 17)}},
+		{ID: "sig", NetID: "sig", Layer: "F.Cu", WidthNM: 300_000, Points: []Point{at(10, 10), at(10, 12), at(20, 12), at(20, 10)}},
+	}
+	d.Components[2].Position.YNM, d.Components[3].Position.YNM = 11*mmNMTest, 11*mmNMTest
+	d.Traces[1].Points = []Point{at(10, 11), at(20, 11)}
+	wantClean(t, &d) // 1.3 mm between the traces
+	d.NetClasses = []NetClass{{ID: "mains", NetIDs: []string{"gnd"}, ClearanceNM: 2 * mmNMTest, TraceWidthNM: 500_000}}
+	wantCheck(t, &d, "TRACE_CLEARANCE", "power", "sig", "2 mm")
+	if width := checksOf(&d, "TRACE_CLASS_WIDTH"); len(width) != 1 || width[0].ObjectIDs[0] != "power" {
+		t.Errorf("trace width below its class: %+v", width)
+	}
+}
+
+// ---- item 9: drills
+
+func TestV0120SmallDrillsAndSlots(t *testing.T) {
+	t.Parallel()
+	d := pourBoard()
+	d.Vias = []Via{{ID: "tiny", NetID: "gnd", XNM: 5 * mmNMTest, YNM: 15 * mmNMTest, DiameterNM: 500_000, DrillNM: 100_000, FromLayer: "F.Cu", ToLayer: "B.Cu"}}
+	wantCheck(t, &d, "VIA_DRILL_TOO_SMALL", "tiny", "0.2 mm")
+	d = pourBoard()
+	pad := &d.Components[0].Pads[0]
+	pad.DrillNM, pad.DrillWidthNM, pad.DrillHeightNM = 0, 1_000_000, 150_000
+	wantCheck(t, &d, "PAD_DRILL_TOO_SMALL", "g1")
+	pad.DrillWidthNM, pad.DrillHeightNM = 1_700_000, 500_000 // 0.05 mm ring at the slot's ends
+	wantCheck(t, &d, "PAD_ANNULAR_RING", "g1")
+}
+
+// ---- item 12: parts on top of each other
+
+func TestV0120PartsThatOverlap(t *testing.T) {
+	t.Parallel()
+	d := emptyDefinition("bodies")
+	d.Board.WidthNM, d.Board.HeightNM = 40*mmNMTest, 40*mmNMTest
+	part, _ := builtinLibraryPart("usb-c-gct-usb4105")
+	place := func(id string, x, y float64, side string) Component {
+		empty := emptyDefinition("part")
+		c, err := instantiateLibraryPart(&empty, part, LibraryPlacement{ComponentID: id, Designator: strings.ToUpper(id), Position: Position{XNM: int64(x * 1e6), YNM: int64(y * 1e6), Side: side}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	// Reaching over the board edge is what an edge connector does.
+	d.Components = []Component{place("j1", 10, 20, "front"), place("j2", 21, 20, "front")}
+	d.Components[0].Body.OffsetYNM = 22 * mmNMTest
+	wantClean(t, &d)
+	d.Components = []Component{place("j1", 10, 20, "front"), place("j2", 20, 20, "front")}
+	wantCheck(t, &d, "COURTYARD_OVERLAP", "J1", "J2", "Move one")
+	d.Components = []Component{place("j1", 10, 20, "front"), place("j2", 18, 20, "front")}
+	wantCheck(t, &d, "COMPONENT_BODY_OVERLAP", "J1", "J2")
+	d.Components = []Component{place("j1", 10, 20, "front"), place("j2", 10.64, 30, "back")}
+	d.Components[1].Position.YNM = 28 * mmNMTest
+	if found := append(checksOf(&d, "COURTYARD_OVERLAP"), checksOf(&d, "COMPONENT_BODY_OVERLAP")...); len(found) != 0 {
+		t.Errorf("parts on two sides: %+v", found)
+	}
+	// Guessed bodies only warn.
+	d.Components = []Component{surfacePart("a", 10, 10, "F.Cu", Point{}), surfacePart("b", 11.4, 10, "F.Cu", Point{})}
+	wantClean(t, &d)
+	if found := checksOf(&d, "COMPONENT_BODY_OVERLAP"); len(found) != 1 || found[0].Severity != "warning" {
+		t.Errorf("guessed bodies: %+v", found)
+	}
+}
+
+// ---- item 19: schematic pins
+
+func TestV0120SchematicWithRepeatedPinNumbers(t *testing.T) {
+	t.Parallel()
+	d := emptyDefinition("pins")
+	for _, id := range []string{"j1", "u1"} {
+		c := surfacePart(id, 10, 10, "F.Cu", Point{}, Point{XNM: 2 * mmNMTest}, Point{XNM: 4 * mmNMTest}, Point{XNM: 6 * mmNMTest})
+		c.Designator = strings.ToUpper(id)
+		for i := range c.Pins {
+			c.Pins[i].ID, c.Pins[i].Number = []string{"gnd-a", "gnd-b", "vcc", "sig"}[i], []string{"1", "1", "2", "3"}[i]
+			c.Pads[i].PinID = c.Pins[i].ID
+		}
+		d.Components = append(d.Components, c)
+	}
+	for _, pin := range []string{"gnd-a", "gnd-b", "vcc", "sig"} {
+		d.Nets = append(d.Nets, Net{ID: pin, Name: pin, Nodes: []Node{{ComponentID: "j1", PinID: pin}, {ComponentID: "u1", PinID: pin}}})
+	}
+	d.Schematic = generateSchematic(&d)
+	for _, check := range schematicChecks(&d) {
+		if check.Severity != "info" {
+			t.Errorf("%s: %s %v", check.Code, check.Message, check.ObjectIDs)
+		}
+	}
+}
+
+// ---- item 20: silkscreen, report order, solids
+
+func TestV0120DesignatorsArePrintedOffThePads(t *testing.T) {
+	t.Parallel()
+	d := everythingBoard(t)
+	files := manufacturingFiles(&d)
+	for _, side := range []struct {
+		file, mask string
+		back       bool
+		want       int
+	}{{"gerbers/F_SilkS.gbr", "F.Cu", false, 6}, {"gerbers/B_SilkS.gbr", "B.Cu", true, 1}} {
+		texts, omitted := silkDesignators(&d, side.back)
+		if len(texts) != side.want || len(omitted) != 0 {
+			t.Fatalf("%s: %d names, %d without room", side.file, len(texts), len(omitted))
+		}
+		_, image, _ := parseGerberForVerification(side.file, files[side.file], d.Board)
+		drawn := map[[4]float64]bool{}
+		for _, s := range image.strokes {
+			drawn[[4]float64{s.x0, s.y0, s.x1, s.y1}] = true
+		}
+		openings := newFabDesign(&d).maskOpenings(side.mask)
+		for _, text := range texts {
+			for _, stroke := range text.strokes {
+				for i := 1; i < len(stroke); i++ {
+					line := [4]float64{float64(stroke[i-1].XNM), float64(stroke[i-1].YNM), float64(stroke[i].XNM), float64(stroke[i].YNM)}
+					if !drawn[line] {
+						t.Fatalf("%s: a stroke of %s is not in the file", side.file, d.Components[text.component].Designator)
+					}
+					for _, o := range openings {
+						if gap := o.box.segmentGap(line[0], line[1], line[2], line[3]) - 75_000; gap < 100_000 {
+							t.Fatalf("%s: %s is %.0f nm from %s", side.file, d.Components[text.component].Designator, gap, o.name)
+						}
+					}
+				}
+			}
+		}
+	}
+	for letter, glyph := range silkGlyphs {
+		for _, spot := range strings.Fields(strings.ReplaceAll(glyph, "|", " ")) {
+			if len(spot) != 2 || spot[0] > '4' || spot[1] > '6' {
+				t.Errorf("glyph %c: point %s is outside the letter", letter, spot)
+			}
+		}
+	}
+	// No place at all: said, not printed over the pad.
+	small := emptyDefinition("small")
+	small.Board.WidthNM, small.Board.HeightNM = 3*mmNMTest, 3*mmNMTest
+	small.Components = []Component{surfacePart("R1", 1.5, 1.5, "F.Cu", Point{})}
+	if found := checksOf(&small, "SILKSCREEN_NO_ROOM"); len(found) != 1 || found[0].Severity != "info" {
+		t.Errorf("no room: %+v", found)
+	}
+}
+
+func TestV0120ReportOrderIsStable(t *testing.T) {
+	t.Parallel()
+	d := emptyDefinition("order")
+	for i := 0; i < 12; i++ {
+		c := surfacePart(fmt.Sprintf("u%d", i), float64(5+7*(i%4)), float64(5+7*(i/4)), "F.Cu", Point{}, Point{XNM: 2 * mmNMTest}, Point{YNM: 2 * mmNMTest})
+		c.Pins[0].ElectricalType, c.Pins[1].ElectricalType, c.Pins[2].ElectricalType = "input", "output", "no_connect"
+		d.Components = append(d.Components, c)
+	}
+	first := validateDefinition(&d).Checks
+	for i := 0; i < 10; i++ {
+		if !reflect.DeepEqual(first, validateDefinition(&d).Checks) {
+			t.Fatal("two runs give the checks in a different order")
+		}
+	}
+	if found := checksOf(&d, "PIN_UNCONNECTED"); len(found) != 24 {
+		t.Errorf("%d unconnected pins, want 24 (no_connect pins are meant to be open)", len(found))
+	}
+}
+
+func TestV0120SolidsAreClosedAndOutwards(t *testing.T) {
+	t.Parallel()
+	volume := func(triangles []solidTriangle) float64 {
+		sum := 0.0
+		edges := map[[2]solidPoint]int{}
+		for _, t := range triangles {
+			sum += (t.A.X*(t.B.Y*t.C.Z-t.B.Z*t.C.Y) - t.A.Y*(t.B.X*t.C.Z-t.B.Z*t.C.X) + t.A.Z*(t.B.X*t.C.Y-t.B.Y*t.C.X)) / 6
+			for _, e := range [][2]solidPoint{{t.A, t.B}, {t.B, t.C}, {t.C, t.A}} {
+				edges[e]++
+				edges[[2]solidPoint{e[1], e[0]}]--
+			}
+		}
+		for e, n := range edges {
+			if n != 0 {
+				t.Errorf("open edge %v", e)
+				break
+			}
+		}
+		return sum
+	}
+	box := ComponentEnvelope{WidthNM: 10 * mmNMTest, DepthNM: 10 * mmNMTest, ZMinNM: 0, ZMaxNM: 2 * mmNMTest, RotationUdeg: 30_000_000}
+	if v := volume(orientedBoxTriangles(box)); math.Abs(v-200) > 1e-6 {
+		t.Errorf("box volume %.3f, want 200", v)
+	}
+	at := func(x, y int64) Point { return Point{XNM: x * mmNMTest, YNM: y * mmNMTest} }
+	u := []Point{at(0, 0), at(50, 0), at(50, 40), at(40, 40), at(40, 10), at(10, 10), at(10, 40), at(0, 40)}
+	for name, outline := range map[string][]Point{"counter-clockwise": u, "clockwise": reversedPoints(append([]Point(nil), u...))} {
+		if v := volume(prismTriangles(outline, 0, 1)); math.Abs(v-1100) > 1e-6 {
+			t.Errorf("%s U-shaped board: volume %.3f, want 1100", name, v)
+		}
+	}
+}

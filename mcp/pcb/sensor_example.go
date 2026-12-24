@@ -79,7 +79,7 @@ func sensorNodeExample() Definition {
 	addTwoPad("c1", "C1", "LDO input capacitor", "10uF", "CL05A106MQ5NUNC", "C_0402", "usb5v", "gnd", 11_000_000, 5_000_000)
 	addTwoPad("c2", "C2", "LDO output capacitor", "10uF", "CL05A106MQ5NUNC", "C_0402", "v3v3", "gnd", 23_000_000, 10_000_000)
 	addTwoPad("c3", "C3", "Sensor decoupling capacitor", "100nF", "CL05B104KO5NNNC", "C_0402", "v3v3", "gnd", 56_000_000, 13_000_000)
-	addTwoPad("c4", "C4", "MCU decoupling capacitor", "100nF", "CL05B104KO5NNNC", "C_0402", "v3v3", "gnd", 29_000_000, 10_000_000)
+	addTwoPad("c4", "C4", "MCU decoupling capacitor", "100nF", "CL05B104KO5NNNC", "C_0402", "gnd", "v3v3", 27_500_000, 7_700_000) // below the module, next to its 3V3 pin
 	addTwoPad("d2", "D2", "Status LED", "green", "LTST-C190KGKT", "LED_0603", "led_anode", "gnd", 52_000_000, 24_000_000)
 	for index := range def.Components {
 		component := &def.Components[index]
@@ -104,6 +104,7 @@ func sensorNodeExample() Definition {
 		{ID: "usb5v_en", NetID: "usb5v", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 15_000_000, YNM: 4_500_000}, {XNM: 15_000_000, YNM: 5_500_000}}},
 		{ID: "v3v3_main", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 19_000_000, YNM: 4_500_000}, {XNM: 21_000_000, YNM: 4_500_000}, {XNM: 23_000_000, YNM: 9_000_000}, {XNM: 29_000_000, YNM: 9_000_000}, {XNM: 45_000_000, YNM: 9_000_000}, {XNM: 56_000_000, YNM: 9_000_000}}},
 		{ID: "v3v3_mcu", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 26_000_000, YNM: 10_000_000}, {XNM: 26_000_000, YNM: 9_000_000}}},
+		{ID: "v3v3_c4", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 27_500_000, YNM: 8_700_000}, {XNM: 27_500_000, YNM: 9_000_000}}},
 		{ID: "v3v3_r3", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 45_000_000, YNM: 9_000_000}, {XNM: 45_000_000, YNM: 13_000_000}}},
 		{ID: "v3v3_r4", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 56_000_000, YNM: 9_000_000}, {XNM: 55_000_000, YNM: 9_000_000}, {XNM: 55_000_000, YNM: 19_000_000}}},
 		{ID: "v3v3_sensor", NetID: "v3v3", Layer: "F.Cu", WidthNM: 400_000, Points: []Point{{XNM: 52_000_000, YNM: 16_000_000}, {XNM: 52_000_000, YNM: 9_000_000}}},
@@ -147,7 +148,7 @@ func sensorNodeExample() Definition {
 			}
 			start := Point{XNM: component.Position.XNM + pad.XNM, YNM: component.Position.YNM + pad.YNM}
 			dx := int64(800_000)
-			if component.ID == "u2" || component.ID == "u3" || component.ID == "c1" {
+			if component.ID == "u2" || component.ID == "u3" || component.ID == "c1" || component.ID == "c4" {
 				dx = -800_000
 			}
 			viaPoint := Point{XNM: start.XNM + dx, YNM: start.YNM}

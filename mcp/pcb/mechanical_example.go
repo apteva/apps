@@ -27,6 +27,8 @@ func raspberryPi4MechanicalExample() Definition {
 		mechanicalComponent("j10", "J10", "CSI camera", "FFC", 17_000_000, 31_000_000, 22_000_000, 4_000_000),
 		mechanicalComponent("j11", "J11", "DSI display", "FFC", 50_000_000, 18_000_000, 22_000_000, 4_000_000),
 	}
+	// The microSD socket is on the underside; the camera connector is above it.
+	def.Components[8].Position.Side = "back"
 	def.Nets, def.Traces, def.Vias, def.Zones, def.Keepouts = []Net{}, []Trace{}, []Via{}, []Zone{}, []Keepout{}
 	def.Mechanical = &MechanicalSpec{
 		Schema:     mechanicalSchema,

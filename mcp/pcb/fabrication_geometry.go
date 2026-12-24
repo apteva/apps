@@ -616,6 +616,15 @@ func verifyFabGeometry(def *Definition, images map[string]*fabImage, drills map[
 			compareFabShapes(add, "FAB_PASTE_GEOMETRY", "gerbers/"+side+"_Paste.gbr", wantedFrom(design.pasteApertures(layer)), image.areas)
 		}
 	}
+	for _, side := range []string{"F", "B"} {
+		if image := images["gerbers/"+side+"_SilkS.gbr"]; image != nil {
+			copper := layers[:min(1, len(layers))]
+			if side == "B" {
+				copper = layers[max(0, len(layers)-1):]
+			}
+			design.checkSilk(add, "gerbers/"+side+"_SilkS.gbr", image, side == "B", copper)
+		}
+	}
 	if boxes, ok := drills[pthDrillPath]; ok {
 		compareFabShapes(add, "FAB_DRILL_GEOMETRY", pthDrillPath, wantedFrom(design.drills(true)), outlines(boxes))
 	}
@@ -628,6 +637,57 @@ func verifyFabGeometry(def *Definition, images map[string]*fabImage, drills map[
 			actual = append(actual, path.outline())
 		}
 		compareFabShapes(add, "FAB_OUTLINE_GEOMETRY", "gerbers/Edge_Cuts.gbr", design.edges(expect), actual)
+	}
+}
+
+// checkSilk wants the outline of every part, and no other ink on the solder.
+func (d *fabDesign) checkSilk(add fabReporter, path string, image *fabImage, back bool, copper []string) {
+	outlines := []fabObject{}
+	for i := range d.def.Components {
+		c := &d.def.Components[i]
+		if (c.Position.Side == "back") != back || strings.HasPrefix(c.Footprint, "Fiducial") {
+			continue
+		}
+		body := componentBody(*c)
+		x, y, angle := d.place(c, float64(body.OffsetXNM), float64(body.OffsetYNM))
+		sin, cos := math.Sincos(angle)
+		w, h := float64(body.WidthNM)/2, float64(body.HeightNM)/2
+		corner := func(sx, sy float64) (float64, float64) {
+			return x + sx*w*cos - sy*h*sin, y + sx*w*sin + sy*h*cos
+		}
+		for _, edge := range [4][4]float64{{-1, -1, 1, -1}, {1, -1, 1, 1}, {1, 1, -1, 1}, {-1, 1, -1, -1}} {
+			x0, y0 := corner(edge[0], edge[1])
+			x1, y1 := corner(edge[2], edge[3])
+			outlines = append(outlines, fabObject{box: fabSlot(x0, y0, x1, y1, 150_000), name: "outline of " + c.Designator})
+		}
+	}
+	strokes := make([]fabOutline, len(image.strokes))
+	for i, s := range image.strokes {
+		strokes[i] = fabSlot(s.x0, s.y0, s.x1, s.y1, s.width).outline()
+	}
+	found, extra := matchFabShapes(wantedFrom(outlines), strokes)
+	for i, at := range found {
+		if at < 0 {
+			add("FAB_SILKSCREEN_GEOMETRY", fmt.Sprintf("%s does not have the %s at the designed place. Create the fabrication files again before ordering", path, outlines[i].name), path)
+			return
+		}
+	}
+	openings := []fabObject{}
+	for _, layer := range copper {
+		openings = append(openings, d.maskOpenings(layer)...)
+	}
+	for _, i := range extra {
+		s := image.strokes[i]
+		for k := range openings {
+			box := &openings[k].box
+			if r := math.Hypot(box.halfW, box.halfH) + s.width; math.Min(s.x0, s.x1) > box.x+r || math.Max(s.x0, s.x1) < box.x-r || math.Min(s.y0, s.y1) > box.y+r || math.Max(s.y0, s.y1) < box.y-r {
+				continue
+			}
+			if box.segmentGap(s.x0, s.y0, s.x1, s.y1) < s.width/2 {
+				add("FAB_SILKSCREEN_GEOMETRY", fmt.Sprintf("%s has text on %s. Create the fabrication files again before ordering", path, openings[k].name), path)
+				return
+			}
+		}
 	}
 }
 
