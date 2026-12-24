@@ -95,8 +95,8 @@ type existsPair struct {
 
 type existsAlternative struct {
 	pairs []existsPair
-	index string // an index a probe seeks through
-	set   string // key set name: the related fields, in order
+	index *probeIndex // the index a probe seeks through
+	set   string      // key set name: the related fields, in order
 }
 
 type existsPlan struct {
@@ -301,13 +301,11 @@ func planExists(tx transaction, c Collection, clause *ExistsClause, state *exist
 			default:
 				return nil, Invalid("unknown exists comparison %s", on.Comparison)
 			}
-			if alt.index == "" {
-				alt.index = leadingIndex(foreign, on.ForeignField)
-			}
 			foreignFields[i] = on.ForeignField
 			alt.pairs = append(alt.pairs, existsPair{on: on, local: local, foreign: remote})
 		}
-		if alt.index == "" {
+		alt.index = newProbeIndex(foreign, foreignFields, clause.Where)
+		if alt.index == nil {
 			return nil, fail("query_too_expensive", "exists needs an index on %s starting with one of: %s", foreign.Name, strings.Join(foreignFields, ", "))
 		}
 		alt.set = strings.Join(foreignFields, "\x00")
@@ -323,16 +321,6 @@ func storedField(c Collection, name string) (Field, error) {
 		return Field{}, Invalid("exists localField %s must be a stored field", name)
 	}
 	return c.field(name)
-}
-
-// leadingIndex names an index a probe can seek by equality on field.
-func leadingIndex(c Collection, field string) string {
-	for _, idx := range indexes(c) {
-		if len(idx.Fields) > 0 && idx.Fields[0].Field == field {
-			return idx.Name
-		}
-	}
-	return ""
 }
 
 // probeKey converts a local value to the related field's stored form. A text
@@ -376,7 +364,11 @@ func (p *existsPlan) related(r Record) (bool, error) {
 		if p.where != nil {
 			terms = append(terms, *p.where)
 		}
-		rows, e := p.tx.find(p.foreign, Query{Where: conjunction(terms), Select: []string{alt.pairs[0].on.ForeignField}, hint: alt.index}, 1)
+		hint, e := alt.index.hint(p.tx, p.foreign, terms)
+		if e != nil {
+			return false, e
+		}
+		rows, e := p.tx.find(p.foreign, Query{Where: conjunction(terms), Select: []string{alt.pairs[0].on.ForeignField}, hint: hint}, 1)
 		if e != nil {
 			return false, e
 		}

@@ -211,7 +211,7 @@ type relPair struct {
 }
 type relAlt struct {
 	pairs []relPair
-	index string
+	index *probeIndex
 }
 type relJoinPlan struct {
 	join    RelJoin
@@ -353,7 +353,9 @@ func (p *relChain) addJoin(j RelJoin, taken map[string]bool) (*relJoinPlan, erro
 			return nil, Invalid("a join alternative requires 1–%d pairs", maxExistsPairs)
 		}
 		alt := relAlt{}
-		for _, on := range g.On {
+		foreignFields := make([]string, len(g.On))
+		for i, on := range g.On {
+			foreignFields[i] = on.Foreign
 			local, e := p.view.field(on.Local)
 			if e != nil {
 				return nil, Invalid("join %s: %s must name an earlier alias.field", j.As, on.Local)
@@ -381,14 +383,11 @@ func (p *relChain) addJoin(j RelJoin, taken map[string]bool) (*relJoinPlan, erro
 			default:
 				return nil, Invalid("unknown join comparison %s", on.Comparison)
 			}
-			if alt.index == "" {
-				alt.index = leadingIndex(foreign, on.Foreign)
-			}
 			p.use(on.Local)
 			plan.use(on.Foreign)
 			alt.pairs = append(alt.pairs, relPair{on: on, local: local, foreign: remote})
 		}
-		if alt.index == "" {
+		if alt.index = newProbeIndex(foreign, foreignFields, j.Where); alt.index == nil {
 			return nil, fail("query_too_expensive", "join %s needs an index on %s starting with one of its related fields", j.As, foreign.Name)
 		}
 		plan.alts = append(plan.alts, alt)
@@ -523,8 +522,11 @@ func (j *relJoinPlan) matches(tx transaction, budget *relBudget, row Record, fir
 			if firstOnly {
 				limit = 1
 			}
-			var e error
-			rows, e = relProbeRows(tx, j.foreign, Query{Where: conjunction(terms), Select: j.fields, hint: alt.index}, limit, budget)
+			hint, e := alt.index.hint(tx, j.foreign, terms)
+			if e != nil {
+				return nil, e
+			}
+			rows, e = relProbeRows(tx, j.foreign, Query{Where: conjunction(terms), Select: j.fields, hint: hint}, limit, budget)
 			if e == nil {
 				e = j.state.failure()
 			}
