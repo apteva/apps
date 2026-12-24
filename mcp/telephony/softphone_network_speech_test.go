@@ -175,7 +175,7 @@ func TestNetworkSpeechReplay(t *testing.T) {
 			}
 		}
 		b, a := before["speech"].(sipSpeechEvidence), after["speech"].(sipSpeechEvidence)
-		if a.ActiveSpeechCoverage < b.ActiveSpeechCoverage+.1 || a.MaxAddedDelayMS >= b.MaxAddedDelayMS || after["local_discard_ms"].(int64) != 0 {
+		if a.ActiveSpeechCoverage < .99 || a.ActiveSpeechCoverage <= b.ActiveSpeechCoverage || a.MaxAddedDelayMS >= b.MaxAddedDelayMS || after["local_discard_ms"].(int64) != 0 {
 			t.Fatal("low-bandwidth profile did not improve actual speech replay", before, after)
 		}
 	}

@@ -49,7 +49,7 @@ const manifestYAML = `schema: apteva-app/v1
 
 name: telephony
 display_name: Telephony
-version: 0.41.1
+version: 0.42.0
 description: |
   Place and receive voice calls via programmable carriers. Calls run as realtime
   sub-threads that the agent controls via send/done — the same
@@ -216,8 +216,8 @@ provides:
     - { name: telephony_recording_settings_set, description: "Set recording policy for future calls. Args: default_mode?, channels?, storage_mode?, storage_format?, retention_days?, max_file_bytes?." }
     - { name: telephony_routes_external_forwarding, description: "Inspect or provision outbound-only forwarding on a Telnyx SIP route. Platform only. Args: route_id, apply?, profile_id?." }
     - { name: telephony_outbound_transport, description: "Read or configure outbound account/number transport for new calls, including automatic SIP setup. Platform principal only; SIP credentials are write-only." }
-    - { name: telephony_forwarding_rules_get, description: "Read the project's rules for forwarding calls to outside numbers: allowed countries and premium-rate blocking." }
-    - { name: telephony_forwarding_rules_set, description: "Set the project's rules for forwarding calls to outside numbers. Args: allowed_country_codes? (calling codes such as [\"33\",\"32\"]; empty = the countries of the project's own numbers; [\"*\"] = any country), block_premium? (boolean)." }
+    - { name: telephony_forwarding_rules_get, description: "Read the project's rules for forwarding calls to outside numbers and for ordinary outbound calls: allowed countries and premium-rate blocking." }
+    - { name: telephony_forwarding_rules_set, description: "Set the project's rules for forwarding calls to outside numbers and for ordinary outbound calls. Args: allowed_country_codes? (forwards; calling codes such as [\"33\",\"32\"]; empty = the countries of the project's own numbers; [\"*\"] = any country), dial_country_codes? (ordinary calls; empty = any country), block_premium? (boolean, both)." }
     - { name: telephony_forwarding_usage, description: "Per outside number in a period: outside calls placed, answered, and talk seconds. Args: from?, to? (RFC 3339; default the last 24 hours)." }
     - { name: telephony_outbound_settings_get, description: "Get outbound call defaults: answering machine detection mode and action." }
     - { name: telephony_outbound_settings_set, description: "Set outbound call defaults for future calls. Args: machine_detection? (off|detect|premium), machine_detection_action? (notify|hangup), default_timeout_sec? (0 keeps built-in defaults)." }
@@ -524,7 +524,7 @@ runtime:
   database_upgrade: backward_compatible
   source:
     repo: github.com/apteva/apps
-    ref: telephony/v0.41.1
+    ref: telephony/v0.42.0
     entry: mcp/telephony
   port: 8080
   health_check: /health
