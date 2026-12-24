@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -100,7 +101,10 @@ func requireFileAccessible(w *Workspace) error {
 // errFileUnavailable marks an export that Containers refused: the path does
 // not exist or crosses a symlink. Other errors mean the file exists but is
 // not editable text (directory, binary, larger than 2 MB).
-type errFileUnavailable struct{ err error }
+type errFileUnavailable struct {
+	err     error
+	missing bool // the runtime says the path does not exist
+}
 
 func (e *errFileUnavailable) Error() string { return e.err.Error() }
 func (e *errFileUnavailable) Unwrap() error { return e.err }
@@ -113,9 +117,23 @@ func exportWorkspaceFile(app *sdk.AppCtx, w *Workspace, rel string) ([]byte, *ta
 	if err := runtimeCall(app, "containers_volume_export", map[string]any{
 		"workload_id": w.WorkloadID, "volume": "workspace", "path": rel,
 	}, &exported); err != nil {
-		return nil, nil, &errFileUnavailable{fmt.Errorf("read %s: %w (the file may not exist or may be behind a symlink)", rel, err)}
+		missing := exportMissing(err)
+		if missing {
+			err = fmt.Errorf("read %s: %w (the file does not exist)", rel, err)
+		} else {
+			err = fmt.Errorf("read %s: %w", rel, err)
+		}
+		return nil, nil, &errFileUnavailable{err, missing}
 	}
 	return unpackTextFile(exported.ArchiveBase64, rel)
+}
+
+// Containers' export script ends with status 1 and prints nothing when the
+// path does not exist; every other refusal or failure comes with a message.
+var exportStatus1 = regexp.MustCompile(`(exit status|exited with status|exited) 1:?\s*$`)
+
+func exportMissing(err error) bool {
+	return strings.HasSuffix(err.Error(), "path not found") || exportStatus1.MatchString(err.Error())
 }
 
 func unpackTextFile(encoded, wanted string) ([]byte, *tar.Header, error) {
@@ -285,7 +303,11 @@ func (a *App) toolFileWrite(callCtx context.Context, app *sdk.AppCtx, args map[s
 	createOnly := boolArg(args, "create_only")
 	before, header, readErr := exportWorkspaceFile(app, w, rel)
 	var unavailable *errFileUnavailable
-	if readErr != nil && !errors.As(readErr, &unavailable) {
+	if errors.As(readErr, &unavailable) && !unavailable.missing {
+		// Not "no such file": writing now could replace a file nobody read.
+		return nil, fmt.Errorf("could not check whether %s exists, so nothing was written; try again: %w", rel, readErr)
+	}
+	if readErr != nil && unavailable == nil {
 		// The path exists but is a directory, binary, or too large. Refuse
 		// rather than silently replacing something the agent never read.
 		return nil, fmt.Errorf("refusing to overwrite: %w", readErr)
@@ -482,6 +504,18 @@ func (a *App) toolFileList(callCtx context.Context, app *sdk.AppCtx, args map[st
 			return nil, fmt.Errorf("exclude: %w", err)
 		}
 	}
+	if w.Driver == driverLocal {
+		var listing fileListing
+		if err := runtimeCall(app, "local_files_list", map[string]any{
+			"workload_id": w.WorkloadID, "path": rel, "depth": depth, "limit": limit, "pattern": pattern, "excludes": excludes,
+		}, &listing); err != nil {
+			return nil, fmt.Errorf("list %s: %w", rel, err)
+		}
+		return map[string]any{
+			"workspace_id": w.ID, "path": rel, "entries": listing.Entries,
+			"count": len(listing.Entries), "truncated": listing.Truncated, "excluded": excludes,
+		}, nil
+	}
 	root := "/workspace"
 	if rel != "." {
 		root += "/" + rel
@@ -527,7 +561,9 @@ func stringListArg(raw any, max int) ([]string, error) {
 // listArgv prunes excluded names and prints "type<TAB>size<TAB>path" lines.
 // It builds find's expression in the positional parameters (no eval, so
 // names are never re-parsed by the shell) and avoids GNU-only find flags so
-// busybox-based custom images also work.
+// busybox-based custom images also work. One stat reads many entries at a
+// time; its %f is the mode in hex, whose first digits are the file type.
+// Without stat -c each regular file is measured on its own.
 func listArgv(root string, depth int, pattern string, excludes []string, limit int) []string {
 	script := `root="$1"; depth="$2"; pattern="$3"; limit="$4"; shift 4
 [ -e "$root" ] || { echo "path not found" >&2; exit 2; }
@@ -541,12 +577,23 @@ shift "$n"
 if [ "$n" -gt 0 ]; then set -- "$@" ")" -prune -o; fi
 if [ -n "$pattern" ]; then set -- "$@" -name "$pattern"; fi
 set -- "$@" -print
-find "$root" -mindepth 1 -maxdepth "$depth" "$@" | head -n "$((limit + 1))" | while IFS= read -r entry; do
-  if [ -L "$entry" ]; then t=l; size=0
-  elif [ -d "$entry" ]; then t=d; size=0
-  else t=f; size=$(wc -c < "$entry" 2>/dev/null || echo 0); fi
-  printf '%s\t%s\t%s\n' "$t" "$size" "${entry#"$root"/}"
-done`
+tab=$(printf '\t')
+if stat -c %f / >/dev/null 2>&1; then
+  find "$root" -mindepth 1 -maxdepth "$depth" "$@" | head -n "$((limit + 1))" | tr '\n' '\0' |
+  xargs -0 stat -c "%f${tab}%s${tab}%n" 2>/dev/null | while IFS="$tab" read -r mode size entry; do
+    case "$mode" in 8???) t=f;; 4???) t=d; size=0;; a???) t=l; size=0;; *) t=o; size=0;; esac
+    printf '%s\t%s\t%s\n' "$t" "$size" "${entry#"$root"/}"
+  done
+else
+  find "$root" -mindepth 1 -maxdepth "$depth" "$@" | head -n "$((limit + 1))" | while IFS= read -r entry; do
+    size=0
+    if [ -L "$entry" ]; then t=l
+    elif [ -d "$entry" ]; then t=d
+    elif [ -f "$entry" ]; then t=f; size=$(wc -c < "$entry" 2>/dev/null || echo 0)
+    else t=o; fi
+    printf '%s\t%s\t%s\n' "$t" "$size" "${entry#"$root"/}"
+  done
+fi`
 	argv := []string{"/bin/sh", "-c", script, "sh", root, strconv.Itoa(depth), pattern, strconv.Itoa(limit)}
 	return append(argv, excludes...)
 }
@@ -563,7 +610,7 @@ func parseListOutput(logs string, limit int) ([]listedEntry, bool) {
 			truncated = true
 			break
 		}
-		kind := map[string]string{"d": "dir", "f": "file", "l": "symlink"}[parts[0]]
+		kind := map[string]string{"d": "dir", "f": "file", "l": "symlink", "o": "other"}[parts[0]]
 		if kind == "" {
 			continue
 		}
@@ -594,8 +641,10 @@ func (a *App) runMaintenanceCapture(callCtx context.Context, app *sdk.AppCtx, w 
 	for {
 		select {
 		case <-callCtx.Done():
+			cancelExecution(app, id)
 			return "", callCtx.Err()
 		case <-deadline.C:
+			cancelExecution(app, id)
 			return "", errors.New("helper did not finish before its deadline")
 		case <-ticker.C:
 			var out executionResponse
@@ -615,4 +664,10 @@ func (a *App) runMaintenanceCapture(callCtx context.Context, app *sdk.AppCtx, w 
 			return "", fmt.Errorf("%s: %s", out.Execution.Status, strings.TrimSpace(logs.Logs))
 		}
 	}
+}
+
+// cancelExecution stops a helper nobody waits for any more.
+func cancelExecution(app *sdk.AppCtx, id string) {
+	var out executionResponse
+	_ = runtimeCall(app, "containers_exec_cancel", map[string]any{"execution_id": id}, &out)
 }

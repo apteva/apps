@@ -236,7 +236,7 @@ func parseContentDisposition(raw string) (ContentDisposition, error) {
 	case DispositionAttachment:
 		return DispositionAttachment, nil
 	default:
-		return "", fmt.Errorf("disposition must be one of: inline, attachment")
+		return "", badInput(errors.New("disposition must be one of: inline, attachment"))
 	}
 }
 

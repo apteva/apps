@@ -65,9 +65,6 @@ func freshnessFromArgs(kind string, args map[string]any) freshness {
 		f.Force = raw == "1" || strings.EqualFold(raw, "true")
 	}
 	hours := toInt64(args["max_age_hours"])
-	if raw, ok := args["max_age_hours"].(string); ok {
-		hours, _ = strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	}
 	if hours > 0 {
 		f.MaxAge = time.Duration(hours) * time.Hour
 	}
@@ -107,11 +104,8 @@ func latestFetchAt(db sqlRunner, kind, key, provider, device string, depth int) 
 		if !ok {
 			return 0, false
 		}
-		_ = db.QueryRow(`SELECT MAX(ts) FROM keyword_metrics
-			WHERE term_id = ? AND location_id = ? AND provider = ?
-			  AND volume IS NOT NULL AND difficulty IS NOT NULL`,
-			termID, locationID, provider).Scan(&at)
-		return at.Int64, at.Valid
+		known, ok, err := knownKeywordMetrics(db, termID, locationID, provider)
+		return known.at, ok && err == nil
 	}
 	_ = db.QueryRow(`SELECT MAX(completed_at) FROM seo_fetches
 		WHERE kind = ? AND data_key = ? AND provider = ? AND device = ?
@@ -311,7 +305,7 @@ func locationLocale(loc *SEOLocation) (string, string) {
 func upsertTerm(db sqlRunner, searchEngine, text string, locationID int64, country, lang, source, privateScope string) (int64, error) {
 	text = normaliseKeyword(text)
 	if text == "" || locationID == 0 {
-		return 0, errors.New("keyword text and location are required")
+		return 0, invalidInputf("keyword text and location are required")
 	}
 	if searchEngine == "" {
 		searchEngine = "google"
@@ -347,7 +341,7 @@ func upsertTerm(db sqlRunner, searchEngine, text string, locationID int64, count
 func upsertHost(db sqlRunner, host, privateScope string) (int64, error) {
 	host = normaliseHost(host)
 	if host == "" {
-		return 0, errors.New("host required")
+		return 0, invalidInputf("host required")
 	}
 	var private any
 	if privateScope != "" {
@@ -665,10 +659,10 @@ func searchKeywordLibrary(db *sql.DB, pid string, args map[string]any) (*library
 func addKeywordsFromLibrary(db *sql.DB, pid string, termIDs []int64) ([]Keyword, error) {
 	termIDs = uniquePositiveInt64s(termIDs)
 	if len(termIDs) == 0 {
-		return nil, errors.New("term_ids required")
+		return nil, invalidInputf("term_ids required")
 	}
 	if len(termIDs) > 1000 {
-		return nil, errors.New("term_ids supports at most 1000 ids per call")
+		return nil, invalidInputf("term_ids supports at most 1000 ids per call")
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -683,7 +677,7 @@ func addKeywordsFromLibrary(db *sql.DB, pid string, termIDs []int64) ([]Keyword,
 			WHERE id = ? AND (private_project_id IS NULL OR private_project_id = ?)`, termID, pid).
 			Scan(&engine, &text, &locationID, &country, &lang)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("library keyword %d not found", termID)
+			return nil, notFoundf("library keyword %d not found", termID)
 		}
 		if err != nil {
 			return nil, err
@@ -806,10 +800,10 @@ func nullInt64Ptr(v sql.NullInt64) *int64 {
 
 // ─── Keyword ideas cache ─────────────────────────────────────────
 
-func keywordIdeaSeedsKey(seeds []string, limit int) string {
+func keywordIdeaSeedsKey(seeds []string) string {
 	sorted := append([]string(nil), seeds...)
 	sort.Strings(sorted)
-	return strings.Join(sorted, "\x1f") + "\x1e" + strconv.Itoa(limit)
+	return strings.Join(sorted, "\x1f")
 }
 
 // ─── Cleanup ─────────────────────────────────────────────────────

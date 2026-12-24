@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.9.0
+
+- Keyword ideas show volume, difficulty and CPC, with Add and Add all. SERP
+  searches and ideas say when a shared result was reused and offer a new fetch.
+- The keyword list shows and sorts by volume and difficulty; `keywords_list`
+  returns the metrics and accepts `sort`.
+- Bulk metric refreshes run in the background with a progress bar, estimate how
+  many keywords need data, and can be resumed after a failure.
+- `rankings_for_domain` returns `keyword_text`, so rankings show keyword names.
+- Tracked results are searched on the server; the Library can switch between
+  Google and YouTube; opportunities show up to 100.
+- Use theme colours the dashboard defines. Selected rows, active switches and
+  the backlink chart were invisible.
+- A finished rank check is delivered to each project separately and retried if
+  an error or restart interrupts it. Projects blocked by their own budget get
+  the result too when another project pays.
+- A project that turns tracking off hands its unsent checks to the projects
+  waiting for them. Failed DataForSEO tasks stop at once instead of being
+  polled for 24 hours, and a slow task no longer holds up the others.
+- Ideas are cached once per seed set whatever the limit; YouTube ideas respect
+  the provider; `serp_search` returns the requested depth; the 30-snapshot
+  history limit applies per provider and device.
+- The spend summary counts a bulk metrics batch as one provider call.
+- Missing records return 404 and invalid input returns 400 instead of 500.
+- Installs build from the release tag instead of the current `main`.
+
+## 0.8.2
+
+- Read search volume, difficulty and CPC from DataForSEO's nested ranked-keyword
+  and keyword-idea fields. They were dropped before, so terms found through a
+  domain refresh stayed blank. Existing blank rows fill in on the next refresh.
+- Do not buy metrics again within 30 days when the provider answered that it has
+  no volume or difficulty for a keyword. `force` still asks again.
+- Show the newest known value of each metric. A later partial or empty answer no
+  longer hides an older value, also in content opportunities.
+- Saving rank-tracking settings no longer schedules every tracker to run at once;
+  only trackers the old budget blocked run again.
+- Show a failed rank check, with its reason, on every tracker waiting for it.
+- `keywords_list` and `entities_list` accept `offset` and up to 1,000 rows. A
+  limit above the maximum returns the maximum instead of 200.
+- Panel: load every keyword, default to the project's usual locale (then United
+  States English) instead of the first in the alphabet, line up the Explorer
+  tables, ask before removing or refreshing everything, and show failed adds
+  and removes.
+
 ## 0.8.1
 
 - In a global install, reject project-data tools and routes called without a

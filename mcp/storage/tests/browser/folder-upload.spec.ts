@@ -45,7 +45,7 @@ async function openClients(page: Page) {
 }
 
 const dialog = (page: Page) => page.getByRole('dialog', {name:'Uploads'});
-const open = (page: Page) => page.getByRole('button', {name:'Upload files', exact:true}).click();
+const open = (page: Page) => page.getByRole('button', {name:'Upload', exact:true}).click();
 
 async function chooseFolder(page: Page, path: string) {
  const chooser = page.waitForEvent('filechooser');
@@ -201,7 +201,7 @@ test('a very large folder lists only the first 1,000 rows', async ({page}) => {
   await open(page);
   await chooseFolder(page, join(root, 'Big'));
   await expect(dialog(page).getByText('Showing the first 1,000 of 1,005 files.', {exact:true})).toBeVisible();
-  await expect(dialog(page).getByRole('button', {name:/^Cancel /})).toHaveCount(1000);
+  await expect(dialog(page).getByRole('button', {name:/^Cancel \d/})).toHaveCount(1000);
  } finally {
   release();
  }
@@ -218,4 +218,31 @@ test('selection helpers join paths and summarise problems', async () => {
  const plain = file('note.txt');
  const data = {items:[{kind:'string'}, {kind:'file', getAsFile:() => plain}]} as unknown as DataTransfer;
  expect((await selectDropped(data, '/x/')).items).toEqual([{file:plain, folder:'/x/'}]);
+});
+
+test('uploads continue while another page is open, and Cancel all stops the rest', async ({page}) => {
+ write(...Array.from({length:12}, (_, i) => `Set/${i}.txt`));
+ let gate = Promise.resolve(), release = () => {};
+ const hold = () => { gate = new Promise<void>(resolve => { release = resolve; }); };
+ const guarded = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', {cancelable:true})));
+ hold();
+ const uploaded = await storage(page, () => gate);
+ expect(await guarded()).toBe(false);
+ await open(page);
+ await chooseFolder(page, join(root, 'Set'));
+ await expect(dialog(page).getByRole('button', {name:'Queued 9', exact:true})).toBeVisible();
+ expect(await guarded()).toBe(true);
+ await page.evaluate(() => (window as any).openProject(null));
+ await expect(page.getByText('Another page')).toBeVisible();
+ release(); hold();
+ await expect.poll(() => uploaded.length).toBe(3);
+ await page.evaluate(() => (window as any).openProject('p1'));
+ await page.getByRole('button', {name:/^Transfers/}).click();
+ await expect(dialog(page).getByText('3 of 12 files uploaded', {exact:true})).toBeVisible();
+ await dialog(page).getByRole('button', {name:'Cancel all', exact:true}).click();
+ await expect(dialog(page).getByText('3 of 3 files uploaded · 9 cancelled', {exact:true})).toBeVisible();
+ release();
+ await page.waitForTimeout(200);
+ expect(uploaded.length).toBeLessThanOrEqual(6);
+ expect(await guarded()).toBe(false);
 });

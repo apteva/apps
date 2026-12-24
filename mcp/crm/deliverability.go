@@ -109,16 +109,16 @@ func (a *App) deliverabilityWorkers() []sdk.Worker {
 		{
 			Name:     "messaging-suppression-retry",
 			Schedule: "@every 5m",
-			Run: func(_ context.Context, ctx *sdk.AppCtx) error {
+			Run: oncePerTick("messaging-suppression-retry", 5*time.Minute, func(_ context.Context, ctx *sdk.AppCtx) error {
 				return a.retryMessagingSuppressions(ctx)
-			},
+			}),
 		},
 		{
 			Name:     "messaging-suppression-reconcile",
 			Schedule: "@every 30m",
-			Run: func(_ context.Context, ctx *sdk.AppCtx) error {
+			Run: oncePerTick("messaging-suppression-reconcile", 30*time.Minute, func(_ context.Context, ctx *sdk.AppCtx) error {
 				return a.reconcileMessagingSuppressions(ctx)
-			},
+			}),
 		},
 	}
 }
@@ -270,15 +270,19 @@ func (a *App) handleMessagingDeliveryEvent(ctx *sdk.AppCtx, event sdk.Event) err
 	if err != nil {
 		return err
 	}
+	before := channelDeliverabilityState(tx, pid, channelID, transport)
 	if kind == "auto_replied" {
 		remove, err := correctAutomaticResponse(tx, pid, channelID, transport, event, state)
 		if err != nil {
 			return err
 		}
+		changed := channelDeliverabilityState(tx, pid, channelID, transport) != before
 		if err = tx.Commit(); err != nil {
 			return err
 		}
-		emitChannelDeliverabilityChanged(ctx, pid, contactID, channelID, transport)
+		if changed {
+			emitChannelDeliverabilityChanged(ctx, pid, contactID, channelID, transport)
+		}
 		if remove {
 			a.removeSoftBounceSuppression(ctx, pid, transport, state.SuppressionKind, state.SuppressionMatch)
 		}
@@ -371,10 +375,13 @@ func (a *App) handleMessagingDeliveryEvent(ctx *sdk.AppCtx, event sdk.Event) err
 	if err != nil {
 		return err
 	}
+	changed := channelDeliverabilityState(tx, pid, channelID, transport) != before
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	emitChannelDeliverabilityChanged(ctx, pid, contactID, channelID, transport)
+	if changed {
+		emitChannelDeliverabilityChanged(ctx, pid, contactID, channelID, transport)
+	}
 	if needsThresholdSuppression {
 		a.addSoftBounceSuppression(ctx, pid, transport, recipient)
 	}
@@ -549,7 +556,9 @@ func (a *App) handleMessagingSuppressionEvent(ctx *sdk.AppCtx, event sdk.Event) 
 	if occurred == "" {
 		occurred = now
 	}
+	changed := []affectedDeliveryRoute{}
 	for _, route := range routes {
+		before := channelDeliverabilityState(tx, pid, route.ChannelID, route.Transport)
 		var previous sql.NullString
 		if err = tx.QueryRow(`SELECT suppression_event_at FROM contact_channel_delivery_state WHERE project_id=? AND channel_id=? AND transport=?`, pid, route.ChannelID, route.Transport).Scan(&previous); err != nil {
 			return err
@@ -593,8 +602,7 @@ func (a *App) handleMessagingSuppressionEvent(ctx *sdk.AppCtx, event sdk.Event) 
 					 SET suppressed = 0, suppression_kind = NULL, suppression_match = NULL,
 						 suppression_reason = NULL, suppression_source = NULL, suppressed_at = NULL,
 						 suppression_checked_at = ?,
-						 status = CASE WHEN delivery_evidence IS NOT NULL THEN delivery_evidence WHEN status IN ('hard_bounced','complained','unsubscribed') THEN 'active' ELSE status END,
-						 status_reason = CASE WHEN delivery_evidence IS NOT NULL THEN status_reason WHEN status IN ('hard_bounced','complained','unsubscribed') THEN NULL ELSE status_reason END,
+						 `+clearedSuppressionStatus+`,
 						 status_updated_at = ?, updated_at = CURRENT_TIMESTAMP
 					 WHERE project_id = ? AND channel_id = ? AND transport = ?`,
 					now, now, pid, route.ChannelID, route.Transport,
@@ -604,14 +612,31 @@ func (a *App) handleMessagingSuppressionEvent(ctx *sdk.AppCtx, event sdk.Event) 
 		if err != nil {
 			return err
 		}
+		if channelDeliverabilityState(tx, pid, route.ChannelID, route.Transport) != before {
+			changed = append(changed, route)
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	for _, route := range routes {
+	for _, route := range changed {
 		emitChannelDeliverabilityChanged(ctx, pid, route.ContactID, route.ChannelID, route.Transport)
 	}
 	return nil
+}
+
+// deliverabilityState is what contact.channel.deliverability.changed reports.
+type deliverabilityState struct {
+	status, reason, suppressionReason string
+	suppressed, quarantined           bool
+}
+
+func channelDeliverabilityState(db sqlQueryExecer, pid string, channelID int64, transport string) deliverabilityState {
+	var s deliverabilityState
+	_ = db.QueryRow(`SELECT status, CASE WHEN status='active' THEN '' ELSE COALESCE(status_reason,'') END, COALESCE(suppression_reason,''), suppressed, quarantined
+		FROM contact_channel_delivery_state WHERE project_id=? AND channel_id=? AND transport=?`, pid, channelID, transport).
+		Scan(&s.status, &s.reason, &s.suppressionReason, &s.suppressed, &s.quarantined)
+	return s
 }
 
 func emitChannelDeliverabilityChanged(ctx *sdk.AppCtx, pid string, contactID, channelID int64, transport string) {
@@ -836,7 +861,70 @@ func (a *App) retryProjectSuppressions(ctx *sdk.AppCtx, pid string) (int, error)
 			a.removeSoftBounceSuppression(ctx, pid, route.transport, route.kind, route.match)
 		}
 	}
-	return len(retries), nil
+	pushed, err := pushImportedBlocks(ctx, pid)
+	return len(retries) + pushed, err
+}
+
+// importedBlockPushLimit bounds one run; the next run takes the rest.
+const importedBlockPushLimit = 500
+
+// pushImportedBlocks tells Messaging about imported unsubscribes and bounces
+// it does not hold yet, for example because it was bound after the import.
+func pushImportedBlocks(ctx *sdk.AppCtx, pid string) (int, error) {
+	rows, err := ctx.AppDB().Query(`SELECT s.channel_id, c.contact_id, s.transport, c.value, s.import_block, COALESCE(s.status_reason,'')
+		FROM contact_channel_delivery_state s
+		JOIN contact_channels c ON c.project_id=s.project_id AND c.id=s.channel_id
+		WHERE s.project_id=? AND s.import_block IS NOT NULL AND s.import_block_synced_at IS NULL
+		ORDER BY s.channel_id LIMIT ?`, pid, importedBlockPushLimit)
+	if err != nil {
+		return 0, err
+	}
+	type pendingBlock struct {
+		affectedDeliveryRoute
+		block, reason string
+	}
+	pending := []pendingBlock{}
+	for rows.Next() {
+		var b pendingBlock
+		if err := rows.Scan(&b.ChannelID, &b.ContactID, &b.Transport, &b.Address, &b.block, &b.reason); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		pending = append(pending, b)
+	}
+	if err := closeRows(rows); err != nil {
+		return 0, err
+	}
+	for i, b := range pending {
+		reason := b.reason
+		if statusForSuppression(reason) != b.block {
+			reason = map[string]string{"unsubscribed": "unsubscribe (import)", "hard_bounced": "hard-bounce (import)"}[b.block]
+		}
+		if err := pushImportedBlock(ctx, pid, b.ChannelID, b.Transport, b.Address, reason); err != nil {
+			return i, err // Messaging is unavailable; the next run retries
+		}
+	}
+	return len(pending), nil
+}
+
+// pushImportedBlock adds one address to Messaging's suppression list and
+// records that Messaging now holds it.
+func pushImportedBlock(ctx *sdk.AppCtx, pid string, channelID int64, transport, address, reason string) error {
+	var added map[string]any
+	if err := callMessagingTool(ctx, "suppression_add", map[string]any{
+		"_project_id": pid, "channel": transport, "kind": "address", "address": address,
+		"direction": "outbound", "reason": reason, "source": "crm",
+	}, &added); err != nil {
+		return fmt.Errorf("Messaging did not add %s to its suppression list: %w", address, err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := ctx.AppDB().Exec(`UPDATE contact_channel_delivery_state
+		SET import_block_synced_at=?, suppression_checked_at=?, suppressed=1, suppression_kind=COALESCE(suppression_kind,'address'),
+			suppression_match=COALESCE(suppression_match,?), suppression_reason=COALESCE(suppression_reason,?),
+			suppression_source=COALESCE(suppression_source,'crm'), suppressed_at=COALESCE(suppressed_at,?), updated_at=CURRENT_TIMESTAMP
+		WHERE project_id=? AND channel_id=? AND transport=? AND import_block IS NOT NULL`,
+		now, now, address, reason, now, pid, channelID, transport)
+	return err
 }
 
 // syncUncheckedContactSuppressions performs the proposal's one-time

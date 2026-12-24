@@ -37,6 +37,10 @@ interface Keyword {
   country_iso: string;
   language_iso: string;
   created_at: string;
+  volume?: number | null;
+  difficulty?: number | null;
+  cpc_usd?: number | null;
+  metrics_fetched_at?: number | null;
 }
 
 interface DomainMetrics {
@@ -213,6 +217,7 @@ interface Ranking {
   id: number;
   domain_id: number;
   keyword_id: number;
+  keyword_text?: string;
   location_id: number;
   provider: string;
   ts: number;
@@ -300,6 +305,11 @@ interface KeywordIdea {
   reason?: string;
   example_titles?: string[];
   top_channels?: string[];
+  volume?: number | null;
+  difficulty?: number | null;
+  cpc?: number | null;
+  term_id?: number;
+  in_project?: boolean;
 }
 
 interface ContentOpportunity {
@@ -343,6 +353,10 @@ interface ProviderStatus {
 }
 
 const API = "/api/apps/seo";
+const keywordPageSize = 1000;
+const entityPageSize = 300;
+const opportunityLimit = 100;
+const metricsFreshSeconds = 30 * 24 * 60 * 60;
 const engines: { id: SearchEngine; label: string }[] = [
   { id: "google", label: "Google" },
   { id: "youtube", label: "YouTube" },
@@ -355,11 +369,13 @@ const navigation: { id: View; label: string }[] = [
   { id: "library", label: "Library" },
   { id: "settings", label: "Settings" },
 ];
-const inputCls =
-  "w-full bg-surface-2 text-text border border-border rounded px-3 py-1.5 " +
+// fieldCls has no width, for fields that set their own.
+const fieldCls =
+  "bg-bg-input text-text border border-border rounded px-3 py-1.5 " +
   "placeholder:text-text-dim/70 focus:outline-none focus:ring-1 focus:ring-accent " +
   "disabled:opacity-50 disabled:cursor-not-allowed";
-const buttonCls = "px-3 py-1.5 rounded border border-border hover:bg-surface-2 disabled:opacity-50";
+const inputCls = `w-full ${fieldCls}`;
+const buttonCls = "px-3 py-1.5 rounded border border-border hover:bg-bg-hover disabled:opacity-50";
 const primaryBtn = "px-3 py-1.5 rounded bg-accent text-bg hover:opacity-90 disabled:opacity-50";
 
 function fmt(n?: number | null): string {
@@ -394,6 +410,48 @@ const spendKindLabels: Record<string, string> = {
   keyword_ideas: "Keyword ideas",
   keyword_metrics: "Keyword metrics",
 };
+
+// preferredLocation picks the default locale for paid searches: the one this
+// project uses most, then United States English. The list is alphabetical, so
+// its first entry is never a sensible default.
+function preferredLocation(available: SEOLocation[], all: Map<number, SEOLocation>, usedIds: (number | undefined)[]): SEOLocation | undefined {
+  const counts = new Map<string, number>();
+  const localeKey = (l: SEOLocation) => `${l.country_iso || l.location_name}/${l.language_code}`;
+  for (const id of usedIds) {
+    const used = id ? all.get(id) : undefined;
+    if (used) counts.set(localeKey(used), (counts.get(localeKey(used)) || 0) + 1);
+  }
+  let best: SEOLocation | undefined;
+  for (const l of available) {
+    const count = counts.get(localeKey(l)) || 0;
+    if (count > 0 && (!best || count > (counts.get(localeKey(best)) || 0))) best = l;
+  }
+  return best || available.find((l) => l.country_iso === "US" && l.language_code === "en");
+}
+
+function keywordCount(n: number): string {
+  return `${fmt(n)} keyword${n === 1 ? "" : "s"}`;
+}
+
+function money(value?: number | null): string {
+  return value === null || value === undefined ? "-" : `$${value.toFixed(2)}`;
+}
+
+// needsMetrics is an estimate for the bulk refresh. The server decides what is
+// fetched, and does not ask again for fields the provider has no data for.
+function needsMetrics(keyword: Keyword): boolean {
+  return keyword.volume == null || keyword.difficulty == null || !keyword.metrics_fetched_at || Date.now() / 1000 - keyword.metrics_fetched_at > metricsFreshSeconds;
+}
+
+function jobActive(job: KeywordMetricJob): boolean {
+  return job.status === "pending" || job.status === "running";
+}
+
+// A job the provider answered without data is finished: asking again would
+// pay for the same answer.
+function jobResumable(job: KeywordMetricJob): boolean {
+  return job.status === "failed" || (job.status === "partial" && job.phase !== "provider_no_data");
+}
 
 function date(ts?: number): string {
   if (!ts) return "-";
@@ -454,6 +512,27 @@ function pageSummaries(rankings: Ranking[]): PageRankingSummary[] {
   return Array.from(map.values()).sort((a, b) => (a.bestRank || 9999) - (b.bestRank || 9999));
 }
 
+// ConfirmButton asks once more before removing something.
+function ConfirmButton(props: { label: string; confirmLabel: string; disabled?: boolean; onConfirm(): void }) {
+  const [asking, setAsking] = useState(false);
+  if (!asking) {
+    return <button type="button" className={`${buttonCls} whitespace-nowrap shrink-0`} disabled={props.disabled} onClick={() => setAsking(true)}>{props.label}</button>;
+  }
+  return (
+    <span className="inline-flex items-center gap-2">
+      <button
+        type="button"
+        className="px-3 py-1.5 rounded border border-red-500/30 bg-red-500/10 text-red whitespace-nowrap disabled:opacity-50"
+        disabled={props.disabled}
+        onClick={() => { setAsking(false); props.onConfirm(); }}
+      >
+        {props.confirmLabel}
+      </button>
+      <button type="button" className={buttonCls} onClick={() => setAsking(false)}>Cancel</button>
+    </span>
+  );
+}
+
 export default function SeoPanel({ projectId, installId }: NativePanelProps) {
   const [searchEngine, setSearchEngine] = useState<SearchEngine>("google");
   const [provider, setProvider] = useState<SEOProvider | "">("");
@@ -478,6 +557,8 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
   const [pageSerpRows, setPageSerpRows] = useState<SearchRanking[]>([]);
   const [serpResults, setSerpResults] = useState<SearchRanking[]>([]);
   const [keywordIdeas, setKeywordIdeas] = useState<KeywordIdea[]>([]);
+  const [ideasLocationId, setIdeasLocationId] = useState<number | undefined>();
+  const [entityQuery, setEntityQuery] = useState("");
   const [opportunities, setOpportunities] = useState<ContentOpportunity[]>([]);
   const [metricJobs, setMetricJobs] = useState<KeywordMetricJob[]>([]);
   const [rankTrackers, setRankTrackers] = useState<RankTracker[]>([]);
@@ -581,26 +662,36 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
   }, [callTool, provider]);
 
   const reloadKeywords = useCallback(async (signal?: AbortSignal) => {
-    const rows = await callTool<Keyword[]>("keywords_list", {
-      ...(provider ? { provider } : {}),
-      search_engine: searchEngine,
-      limit: 300,
-    }, signal);
-    setKeywords(rows || []);
-    setSelectedKeyword((cur) => (rows?.find((r) => r.id === cur?.id) || rows?.[0] || null));
+    const rows: Keyword[] = [];
+    for (;;) {
+      const page = await callTool<Keyword[]>("keywords_list", {
+        ...(provider ? { provider } : {}),
+        search_engine: searchEngine,
+        limit: keywordPageSize,
+        offset: rows.length,
+      }, signal);
+      rows.push(...(page || []));
+      if (!page || page.length < keywordPageSize) break;
+    }
+    setKeywords(rows);
+    setSelectedKeyword((cur) => (rows.find((r) => r.id === cur?.id) || rows[0] || null));
   }, [callTool, provider, searchEngine]);
 
   const reloadEntities = useCallback(async (signal?: AbortSignal) => {
-    const rows = await callTool<SearchEntity[]>("entities_list", { search_engine: searchEngine, limit: 300 }, signal);
+    const rows = await callTool<SearchEntity[]>("entities_list", {
+      search_engine: searchEngine,
+      limit: entityPageSize,
+      ...(entityQuery ? { query: entityQuery } : {}),
+    }, signal);
     setEntities(rows || []);
     setSelectedEntity((cur) => (rows?.find((r) => r.id === cur?.id) || rows?.[0] || null));
-  }, [callTool, searchEngine]);
+  }, [callTool, entityQuery, searchEngine]);
 
   const reloadOpportunities = useCallback(async (signal?: AbortSignal) => {
     const resp = await callTool<{ items: ContentOpportunity[] }>("content_opportunities", {
       search_engine: searchEngine,
       ...(provider ? { provider } : {}),
-      limit: 25,
+      limit: opportunityLimit,
     }, signal);
     setOpportunities(resp.items || []);
   }, [callTool, provider, searchEngine]);
@@ -679,13 +770,21 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
   useEffect(() => {
     const controller = new AbortController();
     Promise.all([
-      reloadKeywords(controller.signal), reloadEntities(controller.signal),
-      reloadOpportunities(controller.signal),
+      reloadKeywords(controller.signal), reloadOpportunities(controller.signal),
     ]).catch((e) => {
       if (!controller.signal.aborted) setErr((e as Error).message);
     });
     return () => controller.abort();
-  }, [reloadKeywords, reloadEntities, reloadOpportunities]);
+  }, [reloadKeywords, reloadOpportunities]);
+
+  // Separate, because searching tracked results reloads only this list.
+  useEffect(() => {
+    const controller = new AbortController();
+    reloadEntities(controller.signal).catch((e) => {
+      if (!controller.signal.aborted) setErr((e as Error).message);
+    });
+    return () => controller.abort();
+  }, [reloadEntities]);
 
   useEffect(() => {
     setDomainMetrics(null);
@@ -771,7 +870,38 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     return m;
   }, [locations]);
 
-  const defaultLocation = filteredLocations[0] || locations[0];
+  const usedLocationIds = useMemo(
+    () => [...keywords.map((k) => k.location_id), ...domains.filter((d) => !isCompetitorDomain(d)).map((d) => d.default_location_id)],
+    [domains, keywords],
+  );
+  const defaultLocation = useMemo(
+    () => preferredLocation(filteredLocations, locationById, usedLocationIds),
+    [filteredLocations, locationById, usedLocationIds],
+  );
+  const googleLocations = useMemo(
+    () => locations.filter((l) => l.search_engine === "google" && (!provider || l.provider === provider)),
+    [locations, provider],
+  );
+  const defaultGoogleLocation = useMemo(
+    () => preferredLocation(googleLocations, locationById, usedLocationIds),
+    [googleLocations, locationById, usedLocationIds],
+  );
+
+  // attempt shows a failed add or remove in the error banner. It returns
+  // false so forms keep what was typed.
+  async function attempt(action: () => Promise<void>): Promise<boolean> {
+    setErr("");
+    setBusy(true);
+    try {
+      await action();
+      return true;
+    } catch (e) {
+      setErr((e as Error).message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
 
   const pushActivity = useCallback((message: string) => {
     const stamp = new Date().toLocaleTimeString();
@@ -797,7 +927,8 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     setBusy(true);
     setErr("");
     try {
-      const loc = domain.default_location_id || locations.find((l) => l.search_engine === "google" && (!provider || l.provider === provider))?.id;
+      const loc = domain.default_location_id || defaultGoogleLocation?.id;
+      if (!loc) throw new Error("Choose a search location for this domain first, or sync locations in Settings.");
       const params = {
         ...(loc ? { location_id: String(loc) } : {}),
         ...(provider ? { provider } : {}),
@@ -860,91 +991,83 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     }
   }
 
-  async function waitForMetricJobs(initialJobs: KeywordMetricJob[]): Promise<KeywordMetricJob[]> {
-    let jobs = initialJobs;
-    mergeMetricJobs(jobs);
-    for (let attempt = 0; attempt < 240; attempt += 1) {
-      if (jobs.every((job) => job.status !== "pending" && job.status !== "running")) break;
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-      jobs = await Promise.all(
-        jobs.map((job) =>
-          job.status === "pending" || job.status === "running"
-            ? api<KeywordMetricJob>("GET", `/keyword-metric-jobs/${job.id}`)
-            : Promise.resolve(job),
-        ),
-      );
-      mergeMetricJobs(jobs);
-    }
-    await Promise.all([reloadKeywords(), reloadMetricJobs()]);
-    const failed = jobs.filter((job) =>
-      job.status === "failed" || (job.status === "partial" && job.phase !== "provider_no_data"),
-    );
-    if (failed.length > 0) {
-      throw new Error(failed.map((job) => job.last_error || `Metric job ${job.id} failed`).join("\n"));
-    }
-    return jobs;
-  }
+  // Follows running metric jobs without blocking the panel, including jobs
+  // started before it was opened.
+  const activeJobIds = metricJobs.filter(jobActive).map((job) => job.id).join(",");
+  useEffect(() => {
+    if (!activeJobIds) return;
+    const controller = new AbortController();
+    const ids = activeJobIds.split(",");
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const jobs = await Promise.all(ids.map((id) =>
+          api<KeywordMetricJob>("GET", `/keyword-metric-jobs/${id}`, {}, undefined, controller.signal)));
+        const finished = jobs.filter((job) => !jobActive(job));
+        if (finished.length > 0) {
+          await reloadKeywords(controller.signal);
+          const missing = finished.reduce((total, job) => total + (job.incomplete_keywords || 0), 0);
+          const total = finished.reduce((sum, job) => sum + job.total_keywords, 0);
+          const message = finished.some(jobResumable)
+            ? "Keyword metrics refresh stopped before the end"
+            : `Refreshed metrics for ${keywordCount(total)}${missing > 0 ? `; the provider has only partial data for ${fmt(missing)}` : ""}`;
+          setStatus(message);
+          pushActivity(message);
+        }
+        mergeMetricJobs(jobs);
+      } catch {
+        // A missed poll is not a failed job; try again.
+      }
+      if (!controller.signal.aborted) timer = setTimeout(poll, 1500);
+    };
+    timer = setTimeout(poll, 1000);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [activeJobIds, api, mergeMetricJobs, pushActivity, reloadKeywords]);
 
-  async function refreshKeywordMetricsBulk(rows: Keyword[]): Promise<KeywordMetricJob[]> {
-    if (rows.length === 0) return [];
+  const refreshAllKeywordMetrics = () => attempt(async () => {
     if (provider === "yepapi") {
-      for (let start = 0; start < rows.length; start += 5) {
-        await Promise.all(
-          rows.slice(start, start + 5).map((keyword) =>
-            api<Record<string, unknown>>("POST", `/keywords/${keyword.id}/refresh`, {
-              location_id: String(keyword.location_id),
-              provider: "yepapi",
-            }),
-          ),
-        );
+      for (let start = 0; start < keywords.length; start += 5) {
+        setStatus(`Refreshing ${fmt(start)} of ${fmt(keywords.length)} keywords`);
+        await Promise.all(keywords.slice(start, start + 5).map((keyword) =>
+          api<Record<string, unknown>>("POST", `/keywords/${keyword.id}/refresh`, {
+            location_id: String(keyword.location_id),
+            provider: "yepapi",
+          })));
       }
       await reloadKeywords();
-      setStatus(`Refreshed volume and difficulty for ${fmt(rows.length)} keywords`);
-      pushActivity(`Refreshed volume and difficulty for ${fmt(rows.length)} keywords with YepAPI`);
-      return [];
+      setStatus(`Refreshed metrics for ${fmt(keywords.length)} keywords`);
+      pushActivity(`Refreshed metrics for ${fmt(keywords.length)} keywords with YepAPI`);
+      return;
     }
-    const response = await api<{ jobs: KeywordMetricJob[] }>(
-      "POST",
-      "/keyword-metric-jobs",
-      {},
-      { keyword_ids: rows.map((keyword) => keyword.id), ...(provider ? { provider } : {}) },
-    );
-    const jobs = await waitForMetricJobs(response.jobs || []);
-    const partial = jobs.reduce((total, job) => total + (job.incomplete_keywords || 0), 0);
-    const message = partial > 0
-      ? `Refreshed ${fmt(rows.length)} keywords; ${fmt(partial)} returned partial provider data`
-      : `Refreshed volume and difficulty for ${fmt(rows.length)} keywords`;
-    setStatus(message);
-    pushActivity(message);
-    return jobs;
-  }
+    const response = await api<{ jobs: KeywordMetricJob[] }>("POST", "/keyword-metric-jobs", {}, {
+      keyword_ids: keywords.map((keyword) => keyword.id),
+      ...(provider ? { provider } : {}),
+    });
+    mergeMetricJobs(response.jobs || []);
+    setStatus(`Refreshing metrics for ${keywordCount(keywords.length)}`);
+  });
 
-  async function refreshAllKeywordMetrics() {
-    setBusy(true);
-    setErr("");
-    try {
-      await refreshKeywordMetricsBulk(keywords);
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
+  const resumeMetricJob = (job: KeywordMetricJob) => attempt(async () => {
+    await api<Record<string, unknown>>("POST", `/keyword-metric-jobs/${job.id}/resume`);
+    mergeMetricJobs([{ ...job, status: "pending", phase: "queued", last_error: "" }]);
+    setStatus("Resuming the metrics refresh");
+    pushActivity("Resumed a keyword metrics refresh");
+  });
 
-  async function resumeMetricJob(job: KeywordMetricJob) {
-    setBusy(true);
-    setErr("");
-    try {
-      await api<Record<string, unknown>>("POST", `/keyword-metric-jobs/${job.id}/resume`);
-      const [result] = await waitForMetricJobs([{ ...job, status: "pending", phase: "queued", last_error: "" }]);
-      setStatus(result.status === "partial" ? `Metric job ${job.id} remains partial` : `Metric job ${job.id} completed`);
-      pushActivity(`Resumed metric job ${job.id}`);
-    } catch (e) {
-      setErr((e as Error).message);
-    } finally {
-      setBusy(false);
+  const addIdeas = (ideas: KeywordIdea[]) => attempt(async () => {
+    const termIds = ideas.flatMap((idea) => idea.term_id ? [idea.term_id] : []);
+    if (termIds.length > 0) await callTool("keywords_add_from_library", { term_ids: termIds });
+    for (const idea of ideas) {
+      if (idea.term_id) continue;
+      await callTool("keywords_add", {
+        ...(provider ? { provider } : {}), text: idea.keyword, location_id: ideasLocationId, search_engine: searchEngine,
+      });
     }
-  }
+    const added = new Set(ideas.map((idea) => idea.keyword));
+    setKeywordIdeas((current) => current.map((idea) => added.has(idea.keyword) ? { ...idea, in_project: true } : idea));
+    await reloadKeywords();
+    setStatus(`Added ${fmt(ideas.length)} keyword${ideas.length === 1 ? "" : "s"}`);
+  });
 
   async function refreshKeywordSERP(keyword: Keyword, force = false) {
     setBusy(true);
@@ -1038,20 +1161,22 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     }
   }
 
-  async function runSerp(keyword: string, locationId: number, depth: number) {
+  async function runSerp(keyword: string, locationId: number, depth: number, force = false) {
     setBusy(true);
     setErr("");
     try {
-      const resp = await callTool<{ results: SearchRanking[]; count: number }>("serp_search", {
+      const resp = await callTool<{ results: SearchRanking[]; count: number } & FetchOutcome>("serp_search", {
         ...(provider ? { provider } : {}),
         search_engine: searchEngine,
         keyword,
         location_id: locationId,
         depth,
+        ...(force ? { force: true } : {}),
       });
       setSerpResults(resp.results || []);
       await Promise.all([reloadEntities(), reloadOpportunities()]);
-      setStatus(`Cached ${fmt(resp.count || 0)} ${searchEngine} results`);
+      const note = noteOutcome(resp, `Results for ${keyword}`, () => runSerp(keyword, locationId, depth, true));
+      setStatus(note ? `${fmt(resp.count || 0)} results ${note}` : `Cached ${fmt(resp.count || 0)} ${searchEngine} results`);
       pushActivity(`Searched ${searchEngine}: ${keyword}`);
     } catch (e) {
       setErr((e as Error).message);
@@ -1060,21 +1185,24 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
     }
   }
 
-  async function findIdeas(seedKeywords: string[], locationId: number, limit: number, refresh: boolean) {
+  async function findIdeas(seedKeywords: string[], locationId: number, limit: number, refresh: boolean, force = false) {
     setBusy(true);
     setErr("");
     try {
-      const resp = await callTool<{ items: KeywordIdea[] }>("keyword_ideas", {
+      const resp = await callTool<{ items: KeywordIdea[] } & FetchOutcome>("keyword_ideas", {
         ...(provider ? { provider } : {}),
         search_engine: searchEngine,
         seed_keywords: seedKeywords,
         location_id: locationId,
         limit,
         refresh,
+        ...(force ? { force: true } : {}),
       });
       setKeywordIdeas(resp.items || []);
+      setIdeasLocationId(locationId);
       await Promise.all([reloadEntities(), reloadOpportunities()]);
-      setStatus(`Found ${fmt((resp.items || []).length)} ideas`);
+      const note = noteOutcome(resp, "Keyword ideas", () => findIdeas(seedKeywords, locationId, limit, true, true));
+      setStatus(`Found ${fmt((resp.items || []).length)} ideas${note ? `, ${note}` : ""}`);
       pushActivity(`Generated ${searchEngine} ideas from ${seedKeywords.length} seed keyword${seedKeywords.length === 1 ? "" : "s"}`);
     } catch (e) {
       setErr((e as Error).message);
@@ -1082,6 +1210,11 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
       setBusy(false);
     }
   }
+
+  const ideaKeywords = useMemo(
+    () => new Set(keywords.filter((k) => k.location_id === ideasLocationId).map((k) => k.text.toLowerCase())),
+    [ideasLocationId, keywords],
+  );
 
   return (
     <div className="h-full min-h-0 flex flex-col text-text bg-bg">
@@ -1114,13 +1247,13 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
       </div>
 
       {err && (
-        <div className="mx-6 mt-4 p-3 rounded border border-red-500/30 bg-red-500/10 text-sm text-red-300 whitespace-pre-wrap">
+        <div className="mx-6 mt-4 p-3 rounded border border-red-500/30 bg-red-500/10 text-sm text-red whitespace-pre-wrap">
           {err}
         </div>
       )}
 
       {cachedRetry && !err && (
-        <div className="mx-6 mt-4 px-3 py-2 rounded border border-border bg-surface-2 text-sm flex flex-wrap items-center justify-between gap-3">
+        <div className="mx-6 mt-4 px-3 py-2 rounded border border-border bg-bg-hover text-sm flex flex-wrap items-center justify-between gap-3">
           <span className="text-text-dim">
             {cachedRetry.label}: shared data updated {ago(cachedRetry.fetchedAt)}. No charge.
           </span>
@@ -1163,7 +1296,7 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
       {view === "domains" && (
         <DomainsView
           domains={domains}
-          locations={filteredLocations}
+          locations={googleLocations}
           selected={selectedDomain}
           metrics={domainMetrics}
           backlinkMovement={backlinkMovement}
@@ -1173,18 +1306,18 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
           pageSerpRows={pageSerpRows}
           selectedRankURL={selectedRankURL}
           onSelectRankURL={setSelectedRankURL}
-          keywords={keywords}
           onSelect={setSelectedDomain}
-          onAdd={async (host, label, locationId) => {
+          defaultLocation={defaultGoogleLocation}
+          onAdd={(host, label, locationId) => attempt(async () => {
             const d = await callTool<Domain>("domains_add", { ...(provider ? { provider } : {}), host, label, location_id: locationId, search_engine: "google" });
             await reloadDomains();
             setSelectedDomain(d);
-          }}
-          onRemove={async (id) => {
+          })}
+          onRemove={(id) => attempt(async () => {
             await callTool("domains_remove", { id });
             setSelectedDomain(null);
             await reloadDomains();
-          }}
+          })}
           onRefresh={refreshDomain}
           onBrowseBacklinks={browseBacklinks}
           locationById={locationById}
@@ -1214,9 +1347,12 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
               serpResults={serpResults}
               keywordIdeas={keywordIdeas}
               opportunities={opportunities}
+              defaultLocation={defaultLocation}
               onSync={syncLocations}
-              onSearch={runSerp}
-              onIdeas={findIdeas}
+              onSearch={(keyword, locationId, depth) => runSerp(keyword, locationId, depth)}
+              onIdeas={(seeds, locationId, limit, refresh) => findIdeas(seeds, locationId, limit, refresh)}
+              projectKeywords={ideaKeywords}
+              onAddIdeas={addIdeas}
             />
           ) : (
             <EntitiesView
@@ -1227,8 +1363,9 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
               locations={filteredLocations}
               locationById={locationById}
               busy={busy}
+              onSearch={setEntityQuery}
               onSelect={setSelectedEntity}
-              onAdd={async (payload) => {
+              onAdd={(payload) => attempt(async () => {
                 const entity = await callTool<SearchEntity>("entities_add", {
                   ...(provider ? { provider } : {}),
                   search_engine: searchEngine,
@@ -1240,12 +1377,12 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
                 });
                 await reloadEntities();
                 setSelectedEntity(entity);
-              }}
-              onRemove={async (id) => {
+              })}
+              onRemove={(id) => attempt(async () => {
                 await callTool("entities_remove", { id });
                 setSelectedEntity(null);
                 await reloadEntities();
-              }}
+              })}
             />
           )}
         </div>
@@ -1272,18 +1409,21 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
           trackingSettings={trackingSettings}
           searchEngine={searchEngine}
           onSelect={setSelectedKeyword}
-          onAdd={async (text, locationId) => {
+          defaultLocation={defaultLocation}
+          onAdd={(text, locationId) => attempt(async () => {
             const k = await callTool<Keyword>("keywords_add", { ...(provider ? { provider } : {}), text, location_id: locationId, search_engine: searchEngine });
             await reloadKeywords();
             setSelectedKeyword(k);
-          }}
-          onRemove={async (id) => {
+          })}
+          onRemove={(id) => attempt(async () => {
             await callTool("keywords_remove", { id });
             setSelectedKeyword(null);
             await reloadKeywords();
-          }}
+          })}
           onRefresh={refreshKeyword}
           onRefreshAll={refreshAllKeywordMetrics}
+          metricJobs={metricJobs}
+          onResumeJob={resumeMetricJob}
           onRefreshSERP={refreshKeywordSERP}
           onEnableTracking={enableRankTracking}
           onChangeTrackingFrequency={changeRankTrackingFrequency}
@@ -1299,7 +1439,9 @@ export default function SeoPanel({ projectId, installId }: NativePanelProps) {
         <LibraryView
           callTool={callTool}
           locations={locations}
+          defaultLocation={defaultGoogleLocation}
           searchEngine={searchEngine}
+          onSearchEngine={setSearchEngine}
           busy={busy}
           onAdded={async (message) => {
             await Promise.all([reloadKeywords(), reloadDomains()]);
@@ -1357,9 +1499,9 @@ function OverviewView(props: {
             ["Your sites", sites.length, "Domains you added"],
             ["Competitors", competitors.length, "Discovered from search results"],
             ["Keywords", props.keywords.length, "In the selected search engine"],
-            ["Opportunities", props.opportunities.length, "From cached search research"],
+            ["Opportunities", props.opportunities.length, props.opportunities.length === opportunityLimit ? `Newest ${opportunityLimit} shown` : "From cached search research"],
           ].map(([label, value, hint]) => (
-            <div key={String(label)} className="border border-border rounded p-4 bg-surface-1">
+            <div key={String(label)} className="border border-border rounded p-4 bg-bg-card">
               <div className="text-xs text-text-dim">{label}</div>
               <div className="mt-2 text-3xl font-semibold tabular-nums">{fmt(Number(value))}</div>
               <div className="mt-1 text-xs text-text-dim">{hint}</div>
@@ -1385,7 +1527,7 @@ function OverviewView(props: {
             ) : (
               <div className="divide-y divide-border">
                 {sites.slice(0, 8).map((domain) => (
-                  <button key={domain.id} type="button" onClick={() => props.onOpenDomain(domain)} className="w-full px-4 py-3 text-left hover:bg-surface-2 flex items-center justify-between gap-4">
+                  <button key={domain.id} type="button" onClick={() => props.onOpenDomain(domain)} className="w-full px-4 py-3 text-left hover:bg-bg-hover flex items-center justify-between gap-4">
                     <div className="min-w-0">
                       <div className="font-medium truncate">{domain.host}</div>
                       <div className="text-xs text-text-dim truncate">{domain.label || "Tracked site"}</div>
@@ -1403,15 +1545,15 @@ function OverviewView(props: {
                 <h3 className="font-semibold">Start here</h3>
                 <div className="text-xs text-text-dim">Common SEO workflows</div>
               </div>
-              <button type="button" className="w-full border border-border rounded p-3 text-left hover:bg-surface-2" onClick={props.onGoToDomains}>
+              <button type="button" className="w-full border border-border rounded p-3 text-left hover:bg-bg-hover" onClick={props.onGoToDomains}>
                 <div className="text-sm font-medium">Inspect a domain</div>
                 <div className="text-xs text-text-dim">Metrics, ranked pages, and backlinks</div>
               </button>
-              <button type="button" className="w-full border border-border rounded p-3 text-left hover:bg-surface-2" onClick={props.onGoToKeywords}>
+              <button type="button" className="w-full border border-border rounded p-3 text-left hover:bg-bg-hover" onClick={props.onGoToKeywords}>
                 <div className="text-sm font-medium">Track a keyword</div>
                 <div className="text-xs text-text-dim">Volumes, SERPs, and rank history</div>
               </button>
-              <button type="button" className="w-full border border-border rounded p-3 text-left hover:bg-surface-2" onClick={props.onGoToExplorer}>
+              <button type="button" className="w-full border border-border rounded p-3 text-left hover:bg-bg-hover" onClick={props.onGoToExplorer}>
                 <div className="text-sm font-medium">Research search results</div>
                 <div className="text-xs text-text-dim">Explore Google or YouTube</div>
               </button>
@@ -1448,7 +1590,7 @@ function WorkspaceToolbar(props: {
         {props.modes && props.onMode && (
           <div className="flex rounded border border-border overflow-hidden text-xs">
             {props.modes.map((item) => (
-              <button key={item.id} type="button" onClick={() => props.onMode!(item.id)} className={`px-3 py-1.5 ${props.mode === item.id ? "bg-surface-2 text-text" : "text-text-dim hover:text-text"}`}>
+              <button key={item.id} type="button" onClick={() => props.onMode!(item.id)} className={`px-3 py-1.5 ${props.mode === item.id ? "bg-bg-hover text-text" : "text-text-dim hover:text-text"}`}>
                 {item.label}
               </button>
             ))}
@@ -1456,7 +1598,7 @@ function WorkspaceToolbar(props: {
         )}
         <div className="flex rounded border border-border overflow-hidden text-xs" aria-label="Search engine">
           {engines.map((engine) => (
-            <button key={engine.id} type="button" onClick={() => props.onSearchEngine(engine.id)} className={`px-3 py-1.5 ${props.searchEngine === engine.id ? "bg-surface-2 text-text" : "text-text-dim hover:text-text"}`}>
+            <button key={engine.id} type="button" onClick={() => props.onSearchEngine(engine.id)} className={`px-3 py-1.5 ${props.searchEngine === engine.id ? "bg-bg-hover text-text" : "text-text-dim hover:text-text"}`}>
               {engine.label}
             </button>
           ))}
@@ -1492,7 +1634,7 @@ function SettingsView(props: {
           ["locations", "Search locations"],
           ["activity", "Activity"],
         ] as const).map(([id, label]) => (
-          <button key={id} type="button" onClick={() => setSection(id)} className={`w-full text-left px-3 py-2 rounded text-sm ${section === id ? "bg-surface-2 text-text" : "text-text-dim hover:text-text"}`}>{label}</button>
+          <button key={id} type="button" onClick={() => setSection(id)} className={`w-full text-left px-3 py-2 rounded text-sm ${section === id ? "bg-bg-hover text-text" : "text-text-dim hover:text-text"}`}>{label}</button>
         ))}
       </aside>
       <div className="flex-1 min-w-0 overflow-auto p-6">
@@ -1531,7 +1673,7 @@ function SettingsView(props: {
             <input className={`${inputCls} max-w-md`} value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Search country or language" />
             <div className="border border-border rounded overflow-hidden">
               <table className="w-full text-sm">
-                <thead className="bg-surface-2 text-text-dim"><tr><th className="text-left font-medium px-3 py-2">Location</th><th className="text-left font-medium px-3 py-2">Language</th><th className="text-left font-medium px-3 py-2">Engine</th><th className="text-left font-medium px-3 py-2">Source</th></tr></thead>
+                <thead className="bg-bg-hover text-text-dim"><tr><th className="text-left font-medium px-3 py-2">Location</th><th className="text-left font-medium px-3 py-2">Language</th><th className="text-left font-medium px-3 py-2">Engine</th><th className="text-left font-medium px-3 py-2">Source</th></tr></thead>
                 <tbody>{rows.map((location) => <tr key={location.id} className="border-t border-border"><td className="px-3 py-2">{location.location_name} <span className="text-text-dim">{location.country_iso || ""}</span></td><td className="px-3 py-2 text-text-dim">{location.language_name || location.language_code}</td><td className="px-3 py-2 text-text-dim">{location.search_engine}</td><td className="px-3 py-2 text-text-dim">{providerName(location.provider)}</td></tr>)}</tbody>
               </table>
             </div>
@@ -1589,7 +1731,7 @@ function SharingSettings({ callTool }: { callTool<T>(tool: string, args?: Record
           The project that starts a fetch pays; any project that reuses fresh data pays nothing.
         </p>
       </div>
-      {error && <div className="p-3 rounded border border-red-500/30 bg-red-500/10 text-sm text-red-300">{error}</div>}
+      {error && <div className="p-3 rounded border border-red-500/30 bg-red-500/10 text-sm text-red">{error}</div>}
       <div className="border border-border rounded p-4 flex items-start justify-between gap-4">
         <div>
           <div className="font-medium">Share discoveries to the library</div>
@@ -1617,7 +1759,7 @@ function SharingSettings({ callTool }: { callTool<T>(tool: string, args?: Record
         />
         <div className="border border-border rounded overflow-hidden">
           <table className="w-full text-sm">
-            <thead className="bg-surface-2 text-text-dim">
+            <thead className="bg-bg-hover text-text-dim">
               <tr>
                 <th className="text-left font-medium px-3 py-2">Data</th>
                 <th className="text-right font-medium px-3 py-2">Paid calls</th>
@@ -1649,7 +1791,9 @@ function LibraryView(props: {
   callTool<T>(tool: string, args?: Record<string, unknown>): Promise<T>;
   locations: SEOLocation[];
   searchEngine: SearchEngine;
+  onSearchEngine(engine: SearchEngine): void;
   busy: boolean;
+  defaultLocation?: SEOLocation;
   onAdded(message: string): Promise<void>;
   onError(message: string): void;
 }) {
@@ -1730,7 +1874,11 @@ function LibraryView(props: {
   async function trackHost(row: LibraryHost) {
     setLoading(true);
     try {
-      await callTool<Domain>("domains_add", { host: row.host, search_engine: "google" });
+      await callTool<Domain>("domains_add", {
+        host: row.host,
+        search_engine: "google",
+        ...(props.defaultLocation ? { location_id: props.defaultLocation.id } : {}),
+      });
       await props.onAdded(`Tracking ${row.host} from the library`);
       await search();
     } catch (e) {
@@ -1762,7 +1910,7 @@ function LibraryView(props: {
           </div>
           <div className="flex rounded border border-border overflow-hidden text-xs">
             {(["keywords", "domains"] as const).map((item) => (
-              <button key={item} type="button" onClick={() => setMode(item)} className={`px-3 py-1.5 ${mode === item ? "bg-surface-2 text-text" : "text-text-dim hover:text-text"}`}>
+              <button key={item} type="button" onClick={() => setMode(item)} className={`px-3 py-1.5 ${mode === item ? "bg-bg-hover text-text" : "text-text-dim hover:text-text"}`}>
                 {item === "keywords" ? "Keywords" : "Domains"}
               </button>
             ))}
@@ -1781,6 +1929,12 @@ function LibraryView(props: {
           </label>
           {mode === "keywords" && (
             <>
+              <label className="text-xs text-text-dim space-y-1 w-32">
+                <span>Search engine</span>
+                <select className={inputCls} value={props.searchEngine} onChange={(event) => { setLocationId(""); props.onSearchEngine(event.target.value as SearchEngine); }}>
+                  {engines.map((engine) => <option key={engine.id} value={engine.id}>{engine.label}</option>)}
+                </select>
+              </label>
               <label className="text-xs text-text-dim space-y-1 w-32">
                 <span>Min volume</span>
                 <input className={inputCls} inputMode="numeric" value={minVolume} onChange={(event) => setMinVolume(event.target.value.replace(/[^0-9]/g, ""))} />
@@ -1828,7 +1982,7 @@ function LibraryView(props: {
         {mode === "keywords" ? (
           <div className="border border-border rounded overflow-hidden">
             <table className="w-full text-sm">
-              <thead className="bg-surface-2 text-text-dim">
+              <thead className="bg-bg-hover text-text-dim">
                 <tr>
                   <th className="w-10 px-3 py-2" />
                   <th className="text-left font-medium px-3 py-2">Keyword</th>
@@ -1854,7 +2008,7 @@ function LibraryView(props: {
                     <td className="px-3 py-2 text-text-dim">{localeLabel(locationsById.get(term.location_id))}</td>
                     <td className="px-3 py-2 text-right">{fmt(term.volume)}</td>
                     <td className="px-3 py-2 text-right">{fmt(term.difficulty)}</td>
-                    <td className="px-3 py-2 text-right">{term.cpc_usd != null ? `$${term.cpc_usd.toFixed(2)}` : "-"}</td>
+                    <td className="px-3 py-2 text-right">{money(term.cpc_usd)}</td>
                     <td className="px-3 py-2 text-text-dim">{term.metrics_fetched_at ? `updated ${ago(term.metrics_fetched_at)}` : "not fetched"}</td>
                   </tr>
                 ))}
@@ -1864,7 +2018,7 @@ function LibraryView(props: {
         ) : (
           <div className="border border-border rounded overflow-hidden">
             <table className="w-full text-sm">
-              <thead className="bg-surface-2 text-text-dim">
+              <thead className="bg-bg-hover text-text-dim">
                 <tr>
                   <th className="text-left font-medium px-3 py-2">Domain</th>
                   <th className="text-right font-medium px-3 py-2">Organic traffic</th>
@@ -1909,28 +2063,23 @@ function DiscoverView(props: {
   serpResults: SearchRanking[];
   keywordIdeas: KeywordIdea[];
   opportunities: ContentOpportunity[];
+  defaultLocation?: SEOLocation;
   onSync(): Promise<void>;
   onSearch(keyword: string, locationId: number, depth: number): Promise<void>;
   onIdeas(seedKeywords: string[], locationId: number, limit: number, refresh: boolean): Promise<void>;
+  projectKeywords: Set<string>;
+  onAddIdeas(ideas: KeywordIdea[]): Promise<boolean>;
 }) {
   const [keyword, setKeyword] = useState("");
   const [seedText, setSeedText] = useState("");
-  const [locationId, setLocationId] = useState<number | "">("");
+  const [chosenLocationId, setLocationId] = useState<number | "">("");
+  // Follows the project's usual locale until one is picked here.
+  const locationId = props.locations.some((l) => l.id === chosenLocationId) ? chosenLocationId : props.defaultLocation?.id ?? "";
   const [depth, setDepth] = useState(20);
   const [refreshIdeas, setRefreshIdeas] = useState(true);
   const selectedLocation = locationId === "" ? undefined : props.locations.find((l) => l.id === Number(locationId));
   const seeds = seedText.split(/\n|,/).map((s) => s.trim()).filter(Boolean);
   const canRun = locationId !== "" && props.locations.length > 0;
-
-  useEffect(() => {
-    if (props.locations.length === 0) {
-      if (locationId !== "") setLocationId("");
-      return;
-    }
-    if (locationId === "" || !props.locations.some((l) => l.id === Number(locationId))) {
-      setLocationId(props.locations[0].id);
-    }
-  }, [locationId, props.locations]);
 
   return (
     <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[420px_minmax(0,1fr)]">
@@ -1991,10 +2140,12 @@ function DiscoverView(props: {
             onChange={(e) => setSeedText(e.target.value)}
             placeholder="seed keywords, one per line"
           />
-          <label className="inline-flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={refreshIdeas} onChange={(e) => setRefreshIdeas(e.target.checked)} />
-            <span>Refresh SERPs first</span>
-          </label>
+          {props.searchEngine === "youtube" && (
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={refreshIdeas} onChange={(e) => setRefreshIdeas(e.target.checked)} />
+              <span>Search YouTube first (may use provider credit)</span>
+            </label>
+          )}
           <button type="submit" className={primaryBtn} disabled={props.busy || !canRun || seeds.length === 0}>
             Find Ideas
           </button>
@@ -2004,7 +2155,13 @@ function DiscoverView(props: {
       </div>
 
       <div className="min-w-0 overflow-auto p-5 space-y-6">
-        <IdeasTable ideas={props.keywordIdeas} />
+        <IdeasTable
+          ideas={props.keywordIdeas}
+          searchEngine={props.searchEngine}
+          projectKeywords={props.projectKeywords}
+          busy={props.busy}
+          onAdd={props.onAddIdeas}
+        />
         <OpportunitiesTable rows={props.opportunities} />
         <SERPResultsTable rows={props.serpResults} />
       </div>
@@ -2012,28 +2169,71 @@ function DiscoverView(props: {
   );
 }
 
-function IdeasTable({ ideas }: { ideas: KeywordIdea[] }) {
+function IdeasTable(props: {
+  ideas: KeywordIdea[];
+  searchEngine: SearchEngine;
+  projectKeywords: Set<string>;
+  busy: boolean;
+  onAdd(ideas: KeywordIdea[]): Promise<boolean>;
+}) {
+  const inProject = (idea: KeywordIdea) => !!idea.in_project || props.projectKeywords.has(idea.keyword.toLowerCase());
+  const addable = props.ideas.filter((idea) => !inProject(idea));
+  const google = props.searchEngine === "google";
   return (
     <section className="space-y-2">
-      <h3 className="text-sm font-semibold">Keyword Ideas</h3>
-      {ideas.length === 0 ? (
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="text-sm font-semibold">Keyword Ideas</h3>
+        {google && addable.length > 1 && (
+          <button type="button" className={buttonCls} disabled={props.busy} onClick={() => void props.onAdd(addable)}>
+            Add all {fmt(addable.length)}
+          </button>
+        )}
+      </div>
+      {props.ideas.length === 0 ? (
         <div className="border border-dashed border-border rounded p-4 text-sm text-text-dim">No ideas yet.</div>
       ) : (
         <table className="w-full text-sm border border-border">
-          <thead className="bg-surface-2 text-text-dim">
+          <thead className="bg-bg-hover text-text-dim">
             <tr>
               <th className="text-left font-medium px-3 py-2">Keyword</th>
-              <th className="text-left font-medium px-3 py-2">Locale</th>
-              <th className="text-left font-medium px-3 py-2 w-24">Score</th>
-              <th className="text-left font-medium px-3 py-2">Examples</th>
+              {google ? (
+                <>
+                  <th className="text-right font-medium px-3 py-2">Volume</th>
+                  <th className="text-right font-medium px-3 py-2">Difficulty</th>
+                  <th className="text-right font-medium px-3 py-2">CPC</th>
+                </>
+              ) : (
+                <>
+                  <th className="text-right font-medium px-3 py-2">Score</th>
+                  <th className="text-left font-medium px-3 py-2">Examples</th>
+                </>
+              )}
+              <th className="px-3 py-2" />
             </tr>
           </thead>
           <tbody>
-            {ideas.map((idea) => (
+            {props.ideas.map((idea) => (
               <tr key={`${idea.source_keyword || ""}-${idea.keyword}`} className="border-t border-border align-top">
                 <td className="px-3 py-2 font-medium">{idea.keyword}</td>
-                <td className="px-3 py-2 tabular-nums">{fmt(idea.opportunity_score)}</td>
-                <td className="px-3 py-2 text-text-dim">{(idea.example_titles || []).slice(0, 2).join(" / ") || idea.reason || "-"}</td>
+                {google ? (
+                  <>
+                    <td className="px-3 py-2 text-right tabular-nums">{fmt(idea.volume)}</td>
+                    <td className="px-3 py-2 text-right tabular-nums">{fmt(idea.difficulty)}</td>
+                    <td className="px-3 py-2 text-right tabular-nums">{money(idea.cpc)}</td>
+                  </>
+                ) : (
+                  <>
+                    <td className="px-3 py-2 text-right tabular-nums">{fmt(idea.opportunity_score)}</td>
+                    <td className="px-3 py-2 text-text-dim">{(idea.example_titles || []).slice(0, 2).join(" / ") || idea.reason || "-"}</td>
+                  </>
+                )}
+                <td className="px-3 py-2 text-right">
+                  {inProject(idea) ? (
+                    <span className="text-xs text-text-dim">In project</span>
+                  ) : (
+                    <button type="button" className={buttonCls} disabled={props.busy} aria-label={`Add ${idea.keyword}`} onClick={() => void props.onAdd([idea])}>Add</button>
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -2051,9 +2251,10 @@ function OpportunitiesTable({ rows }: { rows: ContentOpportunity[] }) {
         <div className="border border-dashed border-border rounded p-4 text-sm text-text-dim">No cached opportunities yet.</div>
       ) : (
         <table className="w-full text-sm border border-border">
-          <thead className="bg-surface-2 text-text-dim">
+          <thead className="bg-bg-hover text-text-dim">
             <tr>
               <th className="text-left font-medium px-3 py-2">Keyword</th>
+              <th className="text-left font-medium px-3 py-2">Locale</th>
               <th className="text-left font-medium px-3 py-2 w-24">Score</th>
               <th className="text-left font-medium px-3 py-2 w-28">Top 10</th>
               <th className="text-left font-medium px-3 py-2">Top Titles</th>
@@ -2088,10 +2289,10 @@ function SERPResultsTable({ rows }: { rows: SearchRanking[] }) {
     <section className="space-y-2">
       <h3 className="text-sm font-semibold">Latest SERP Results</h3>
       {rows.length === 0 ? (
-        <div className="border border-dashed border-border rounded p-4 text-sm text-text-dim">No SERP search run in this session.</div>
+        <div className="border border-dashed border-border rounded p-4 text-sm text-text-dim">No search results cached yet.</div>
       ) : (
         <table className="w-full text-sm border border-border">
-          <thead className="bg-surface-2 text-text-dim">
+          <thead className="bg-bg-hover text-text-dim">
             <tr>
               <th className="text-left font-medium px-3 py-2 w-20">Rank</th>
               <th className="text-left font-medium px-3 py-2">Title</th>
@@ -2130,14 +2331,22 @@ function EntitiesView(props: {
   locationById: Map<number, SEOLocation>;
   busy: boolean;
   onSelect(e: SearchEntity): void;
-  onAdd(payload: { entityType: string; identifier: string; label: string; url: string; locationId?: number }): Promise<void>;
-  onRemove(id: number): Promise<void>;
+  onAdd(payload: { entityType: string; identifier: string; label: string; url: string; locationId?: number }): Promise<boolean>;
+  onRemove(id: number): Promise<boolean>;
+  onSearch(query: string): void;
 }) {
   const [entityType, setEntityType] = useState(props.searchEngine === "youtube" ? "channel" : "domain");
   const [identifier, setIdentifier] = useState("");
   const [label, setLabel] = useState("");
   const [url, setURL] = useState("");
   const [locationId, setLocationId] = useState<number | "">("");
+  const [query, setQuery] = useState("");
+  const { onSearch } = props;
+  useEffect(() => {
+    const timer = setTimeout(() => onSearch(query.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [onSearch, query]);
+  useEffect(() => () => onSearch(""), [onSearch]);
   const typeOptions = props.searchEngine === "youtube" ? ["channel", "video"] : ["domain", "page"];
   const selectedLoc = props.selected?.default_location_id ? props.locationById.get(props.selected.default_location_id) : undefined;
 
@@ -2162,13 +2371,14 @@ function EntitiesView(props: {
           className="p-4 border-b border-border space-y-2"
           onSubmit={async (e) => {
             e.preventDefault();
-            await props.onAdd({
+            const added = await props.onAdd({
               entityType,
               identifier,
               label,
               url,
               locationId: locationId === "" ? undefined : Number(locationId),
             });
+            if (!added) return;
             setIdentifier("");
             setLabel("");
             setURL("");
@@ -2186,13 +2396,20 @@ function EntitiesView(props: {
           </select>
           <button type="submit" className={primaryBtn} disabled={props.busy || !identifier.trim()}>Add Entity</button>
         </form>
+        <div className="p-4 border-b border-border space-y-2">
+          <input className={inputCls} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a tracked result" />
+          {props.entities.length >= entityPageSize && (
+            <div className="text-xs text-text-dim">First {fmt(entityPageSize)} shown. Search to find others.</div>
+          )}
+        </div>
         <div className="flex-1 overflow-auto">
+          {props.entities.length === 0 && <div className="p-6 text-center text-sm text-text-dim">No tracked results match.</div>}
           {props.entities.map((entity) => (
             <button
               key={entity.id}
               type="button"
               onClick={() => props.onSelect(entity)}
-              className={`w-full text-left px-4 py-3 border-b border-border hover:bg-surface-2 ${props.selected?.id === entity.id ? "bg-surface-2" : ""}`}
+              className={`w-full text-left px-4 py-3 border-b border-border hover:bg-bg-hover ${props.selected?.id === entity.id ? "bg-bg-hover" : ""}`}
             >
               <div className="font-medium truncate">{entity.label || entity.identifier}</div>
               <div className="text-xs text-text-dim truncate">{entity.entity_type} - {entity.identifier}</div>
@@ -2208,7 +2425,7 @@ function EntitiesView(props: {
                 <h2 className="text-xl font-semibold">{props.selected.label || props.selected.identifier}</h2>
                 <div className="text-sm text-text-dim">{props.selected.search_engine} - {props.selected.entity_type} - {localeLabel(selectedLoc)}</div>
               </div>
-              <button className={buttonCls} disabled={props.busy} onClick={() => props.onRemove(props.selected!.id)}>Remove</button>
+              <ConfirmButton key={props.selected.id} label="Remove" confirmLabel="Confirm remove" disabled={props.busy} onConfirm={() => void props.onRemove(props.selected!.id)} />
             </div>
             <SERPResultsTable rows={props.rankings} />
           </div>
@@ -2222,7 +2439,6 @@ function EntitiesView(props: {
 
 function DomainsView(props: {
   domains: Domain[];
-  keywords: Keyword[];
   locations: SEOLocation[];
   selected: Domain | null;
   metrics: DomainMetrics | null;
@@ -2234,8 +2450,9 @@ function DomainsView(props: {
   selectedRankURL: string | null;
   onSelectRankURL(url: string): void;
   onSelect(d: Domain): void;
-  onAdd(host: string, label: string, locationId?: number): Promise<void>;
-  onRemove(id: number): Promise<void>;
+  defaultLocation?: SEOLocation;
+  onAdd(host: string, label: string, locationId?: number): Promise<boolean>;
+  onRemove(id: number): Promise<boolean>;
   onRefresh(d: Domain, backlinks?: boolean): Promise<void>;
   onBrowseBacklinks(domainId: number, args: BacklinkBrowseArgs): Promise<BacklinkPage>;
   locationById: Map<number, SEOLocation>;
@@ -2252,7 +2469,6 @@ function DomainsView(props: {
   const selectedLoc = props.selected?.default_location_id
     ? props.locationById.get(props.selected.default_location_id)
     : undefined;
-  const keywordById = useMemo(() => new Map(props.keywords.map((k) => [k.id, k])), [props.keywords]);
   const visibleDomains = useMemo(() => {
     const normalized = query.trim().toLowerCase();
     return props.domains
@@ -2275,7 +2491,7 @@ function DomainsView(props: {
               <h2 className="font-semibold">Domain explorer</h2>
               <div className="text-xs text-text-dim">{fmt(props.domains.length)} cached domains</div>
             </div>
-            <button type="button" className={primaryBtn} onClick={() => setShowAdd((value) => !value)}>{showAdd ? "Cancel" : "Add domain"}</button>
+            <button type="button" className={primaryBtn} onClick={() => { if (!showAdd && locationId === "" && props.defaultLocation) setLocationId(props.defaultLocation.id); setShowAdd(!showAdd); }}>{showAdd ? "Cancel" : "Add domain"}</button>
           </div>
           <input className={inputCls} value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Find a domain" autoFocus />
           <div className="grid grid-cols-3 rounded border border-border overflow-hidden text-xs">
@@ -2284,16 +2500,16 @@ function DomainsView(props: {
               ["competitors", `Competitors ${competitorCount}`],
               ["all", `All ${props.domains.length}`],
             ] as const).map(([value, text]) => (
-              <button key={value} type="button" onClick={() => setDomainFilter(value)} className={`px-2 py-2 ${domainFilter === value ? "bg-surface-2 text-text" : "text-text-dim hover:text-text"}`}>{text}</button>
+              <button key={value} type="button" onClick={() => setDomainFilter(value)} className={`px-2 py-2 ${domainFilter === value ? "bg-bg-hover text-text" : "text-text-dim hover:text-text"}`}>{text}</button>
             ))}
           </div>
         </div>
         {showAdd && (
           <form
-            className="p-4 border-b border-border space-y-3 bg-surface-1"
+            className="p-4 border-b border-border space-y-3 bg-bg-card"
             onSubmit={async (event) => {
               event.preventDefault();
-              await props.onAdd(host, label, locationId === "" ? undefined : Number(locationId));
+              if (!await props.onAdd(host, label, locationId === "" ? undefined : Number(locationId))) return;
               setHost("");
               setLabel("");
               setShowAdd(false);
@@ -2320,7 +2536,7 @@ function DomainsView(props: {
               key={domain.id}
               type="button"
               onClick={() => props.onSelect(domain)}
-              className={`w-full text-left px-4 py-3 border-b border-border hover:bg-surface-2 ${props.selected?.id === domain.id ? "bg-surface-2" : ""}`}
+              className={`w-full text-left px-4 py-3 border-b border-border hover:bg-bg-hover ${props.selected?.id === domain.id ? "bg-bg-hover" : ""}`}
             >
               <div className="flex items-center justify-between gap-3">
                 <div className="font-medium truncate">{domain.host}</div>
@@ -2355,7 +2571,7 @@ function DomainsView(props: {
               <div className="flex flex-wrap gap-2">
                 <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefresh(props.selected!)}>Refresh metrics</button>
                 <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefresh(props.selected!, true)}>Refresh backlinks</button>
-                <button className={buttonCls} disabled={props.busy} onClick={() => props.onRemove(props.selected!.id)}>Remove</button>
+                <ConfirmButton key={props.selected.id} label="Remove" confirmLabel="Confirm remove" disabled={props.busy} onConfirm={() => void props.onRemove(props.selected!.id)} />
               </div>
             </div>
             <div className="border-b border-border flex gap-5">
@@ -2385,13 +2601,13 @@ function DomainsView(props: {
                 </div>
                 <div className="text-xs text-text-dim">Metrics last refreshed {date(props.metrics?.ts)} · Refresh buttons may use provider credit.</div>
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                  <button type="button" onClick={() => setDetailTab("rankings")} className="border border-border rounded p-4 text-left hover:bg-surface-2">
+                  <button type="button" onClick={() => setDetailTab("rankings")} className="border border-border rounded p-4 text-left hover:bg-bg-hover">
                     <div className="text-sm font-medium">Search visibility</div>
                     <div className="mt-2 text-2xl font-semibold">{fmt(props.rankings.length)}</div>
                     <div className="text-xs text-text-dim">cached ranking rows across {fmt(pageSummaries(props.rankings).length)} pages</div>
                     <div className="mt-3 text-sm">Explore ranked pages →</div>
                   </button>
-                  <button type="button" onClick={() => setDetailTab("backlinks")} className="border border-border rounded p-4 text-left hover:bg-surface-2">
+                  <button type="button" onClick={() => setDetailTab("backlinks")} className="border border-border rounded p-4 text-left hover:bg-bg-hover">
                     <div className="text-sm font-medium">Link profile</div>
                     <div className="mt-2 text-2xl font-semibold">{fmt(props.backlinkMovement?.active_links)}</div>
                     <div className="text-xs text-text-dim">active links · {fmt(props.backlinkMovement?.lost_links)} lost · net {props.backlinkMovement ? `${props.backlinkMovement.net_change >= 0 ? "+" : ""}${fmt(props.backlinkMovement.net_change)}` : "-"}</div>
@@ -2400,7 +2616,7 @@ function DomainsView(props: {
                 </div>
               </div>
             )}
-            {detailTab === "rankings" && <RankingExplorer rankings={props.rankings} selectedURL={props.selectedRankURL} pageSerpRows={props.pageSerpRows} onSelectURL={props.onSelectRankURL} keywordById={keywordById} />}
+            {detailTab === "rankings" && <RankingExplorer rankings={props.rankings} selectedURL={props.selectedRankURL} pageSerpRows={props.pageSerpRows} onSelectURL={props.onSelectRankURL} />}
             {detailTab === "backlinks" && <BacklinkInsights movement={props.backlinkMovement} active={props.activeBacklinks} lost={props.lostBacklinks} onViewAll={() => setShowAllBacklinks(true)} />}
           </div>
           )
@@ -2445,10 +2661,10 @@ function BacklinkInsights(props: { movement: BacklinkMovement | null; active: Ba
       <div className="grid grid-cols-2 md:grid-cols-5 gap-px bg-border border-b border-border">
         {[
           ["Cached active", fmt(movement.active_links), "text-text"],
-          ["Cached lost", fmt(movement.lost_links), "text-red-300"],
-          [`Gained ${movement.days}d`, `+${fmt(movement.gained_in_range)}`, "text-emerald-300"],
-          [`Lost ${movement.days}d`, `-${fmt(movement.lost_in_range)}`, "text-red-300"],
-          ["Net", `${movement.net_change >= 0 ? "+" : ""}${fmt(movement.net_change)}`, movement.net_change >= 0 ? "text-emerald-300" : "text-red-300"],
+          ["Cached lost", fmt(movement.lost_links), "text-red"],
+          [`Gained ${movement.days}d`, `+${fmt(movement.gained_in_range)}`, "text-green"],
+          [`Lost ${movement.days}d`, `-${fmt(movement.lost_in_range)}`, "text-red"],
+          ["Net", `${movement.net_change >= 0 ? "+" : ""}${fmt(movement.net_change)}`, movement.net_change >= 0 ? "text-green" : "text-red"],
         ].map(([label, value, tone]) => (
           <div key={label} className="bg-bg p-3">
             <div className="text-xs text-text-dim">{label}</div>
@@ -2460,15 +2676,15 @@ function BacklinkInsights(props: { movement: BacklinkMovement | null; active: Ba
         <div className="flex items-center justify-between gap-3 mb-3">
           <div className="text-sm font-medium">Last 30 days</div>
           <div className="flex gap-3 text-xs text-text-dim">
-            <span><span className="inline-block w-2 h-2 bg-emerald-400 mr-1" />Gained</span>
-            <span><span className="inline-block w-2 h-2 bg-red-400 mr-1" />Lost</span>
+            <span><span className="inline-block w-2 h-2 bg-green mr-1" />Gained</span>
+            <span><span className="inline-block w-2 h-2 bg-red mr-1" />Lost</span>
           </div>
         </div>
         <div className="h-24 flex items-end gap-1">
           {chart.map((point) => (
             <div key={point.date} className="flex-1 min-w-0 h-full flex items-end gap-px" title={`${point.date}: +${point.gained} / -${point.lost}`}>
-              <div className="flex-1 bg-emerald-400/80 min-h-px" style={{ height: `${(point.gained / maxDaily) * 100}%` }} />
-              <div className="flex-1 bg-red-400/80 min-h-px" style={{ height: `${(point.lost / maxDaily) * 100}%` }} />
+              <div className="flex-1 bg-green" style={{ minHeight: 1, height: `${(point.gained / maxDaily) * 100}%` }} />
+              <div className="flex-1 bg-red" style={{ minHeight: 1, height: `${(point.lost / maxDaily) * 100}%` }} />
             </div>
           ))}
         </div>
@@ -2476,7 +2692,7 @@ function BacklinkInsights(props: { movement: BacklinkMovement | null; active: Ba
           Timestamp coverage: first seen {fmt(movement.known_first_seen)}/{fmt(totalLinks)} · lost date {fmt(movement.known_lost_date)}/{fmt(movement.lost_links)}
         </div>
       </div>
-      <div className="grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:divide-x divide-border">
+      <div className="grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 divide-border">
         <BacklinkRows title="Recent active links" rows={props.active} empty="No cached active links." />
         <BacklinkRows title="Recently lost links" rows={props.lost} empty="No cached lost links." />
       </div>
@@ -2495,6 +2711,7 @@ function BacklinkDetail(props: {
   const pageSize = 25;
   const [status, setStatus] = useState<BacklinkStatus>("all");
   const [follow, setFollow] = useState<BacklinkFollowFilter>("all");
+  const [searchText, setSearchText] = useState("");
   const [query, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<BacklinkPage | null>(null);
@@ -2503,10 +2720,18 @@ function BacklinkDetail(props: {
   const [reloadToken, setReloadToken] = useState(0);
 
   useEffect(() => {
+    const timer = setTimeout(() => {
+      setQuery(searchText.trim());
+      setOffset(0);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchText]);
+
+  useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError("");
-    const args: BacklinkBrowseArgs = { status, query: query.trim(), limit: pageSize, offset };
+    const args: BacklinkBrowseArgs = { status, query, limit: pageSize, offset };
     if (follow !== "all") args.dofollow = follow === "follow";
     props.onLoad(props.domain.id, args)
       .then((result) => {
@@ -2573,7 +2798,7 @@ function BacklinkDetail(props: {
               <button
                 key={value}
                 type="button"
-                className={`px-3 py-2 text-sm capitalize ${status === value ? "bg-surface-2 text-text" : "text-text-dim hover:text-text"}`}
+                className={`px-3 py-2 text-sm capitalize ${status === value ? "bg-bg-hover text-text" : "text-text-dim hover:text-text"}`}
                 onClick={() => setFilter(value)}
               >
                 {value}
@@ -2581,7 +2806,7 @@ function BacklinkDetail(props: {
             ))}
           </div>
           <select
-            className={`${inputCls} w-auto min-w-36`}
+            className={`${fieldCls} w-auto min-w-36`}
             value={follow}
             onChange={(event) => { setFollow(event.target.value as BacklinkFollowFilter); setOffset(0); }}
           >
@@ -2590,20 +2815,20 @@ function BacklinkDetail(props: {
             <option value="nofollow">Nofollow only</option>
           </select>
           <input
-            className={`${inputCls} min-w-64 flex-1`}
-            value={query}
-            onChange={(event) => { setQuery(event.target.value); setOffset(0); }}
+            className={`${fieldCls} min-w-56 flex-1`}
+            value={searchText}
+            onChange={(event) => setSearchText(event.target.value)}
             placeholder="Search source, target, or anchor"
           />
           <div className="ml-auto text-xs text-text-dim">{first}-{last} of {fmt(total)}</div>
         </div>
 
         {error ? (
-          <div className="p-4 text-sm text-red-300">{error}</div>
+          <div className="p-4 text-sm text-red">{error}</div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[1100px] text-sm">
-              <thead className="bg-surface-2 text-text-dim">
+            <table className="w-full text-sm" style={{ minWidth: 1100 }}>
+              <thead className="bg-bg-hover text-text-dim">
                 <tr>
                   <th className="text-left font-medium px-3 py-2">Source page</th>
                   <th className="text-left font-medium px-3 py-2">Target</th>
@@ -2626,12 +2851,12 @@ function BacklinkDetail(props: {
                         {hostFromURL(row.source_url) || row.source_url}
                       </a>
                       <div className="mt-1 text-xs text-text-dim truncate" title={row.source_url}>{row.source_url}</div>
-                      <div className="mt-1 text-xs text-text-dim">{row.provider} · {row.is_lost ? <span className="text-red-300">lost</span> : <span className="text-emerald-300">active</span>}</div>
+                      <div className="mt-1 text-xs text-text-dim">{row.provider} · {row.is_lost ? <span className="text-red">lost</span> : <span className="text-green">active</span>}</div>
                     </td>
                     <td className="px-3 py-3 max-w-64">
                       <a href={row.dest_url} target="_blank" rel="noreferrer" className="hover:underline block truncate" title={row.dest_url}>{row.dest_url}</a>
                     </td>
-                    <td className="px-3 py-3 max-w-80 text-text-dim" title={row.anchor || ""}>{row.anchor || "No anchor"}</td>
+                    <td className="px-3 py-3 max-w-xs text-text-dim" title={row.anchor || ""}>{row.anchor || "No anchor"}</td>
                     <td className="px-3 py-3 text-xs">
                       <div>{row.is_dofollow ? "follow" : "nofollow"}</div>
                       {row.is_ugc ? <div className="text-text-dim">ugc</div> : null}
@@ -2688,7 +2913,6 @@ function RankingExplorer(props: {
   selectedURL: string | null;
   pageSerpRows: SearchRanking[];
   onSelectURL(url: string): void;
-  keywordById: Map<number, Keyword>;
 }) {
   const pages = useMemo(() => pageSummaries(props.rankings), [props.rankings]);
   const selected = pages.find((p) => p.url === props.selectedURL) || pages[0];
@@ -2722,7 +2946,7 @@ function RankingExplorer(props: {
               key={page.url}
               type="button"
               onClick={() => props.onSelectURL(page.url)}
-              className={`w-full text-left px-4 py-3 border-b border-border hover:bg-surface-2 ${selected?.url === page.url ? "bg-surface-2" : ""}`}
+              className={`w-full text-left px-4 py-3 border-b border-border hover:bg-bg-hover ${selected?.url === page.url ? "bg-bg-hover" : ""}`}
             >
               <div className="text-sm font-medium truncate">{pagePath(page.url)}</div>
               <div className="text-xs text-text-dim mt-1 flex items-center gap-3">
@@ -2750,7 +2974,7 @@ function RankingExplorer(props: {
                 </thead>
                 <tbody>
                   {selectedRows.map((row) => {
-                    const keyword = props.keywordById.get(row.keyword_id)?.text || `Keyword #${row.keyword_id}`;
+                    const keyword = row.keyword_text || `Keyword #${row.keyword_id}`;
                     const serpRows = competingRows.filter((r) => r.keyword_id === row.keyword_id).slice(0, 8);
                     return (
                       <tr key={row.id} className="border-b border-border/70 align-top">
@@ -2785,130 +3009,37 @@ function RankingExplorer(props: {
   );
 }
 
-function SeedView(props: {
-  locations: SEOLocation[];
-  activity: string[];
-  metricJobs: KeywordMetricJob[];
-  busy: boolean;
-  onSync(): Promise<void>;
-  onResume(job: KeywordMetricJob): Promise<void>;
-  onSeed(payload: {
-    host: string;
-    label: string;
-    locationId: number;
-    keywords: string[];
-    refresh: boolean;
-  }): Promise<void>;
-}) {
-  const [host, setHost] = useState("");
-  const [label, setLabel] = useState("");
-  const [keywordText, setKeywordText] = useState("");
-  const [locationId, setLocationId] = useState<number | "">("");
-  const [refresh, setRefresh] = useState(false);
-  const selected = locationId === "" ? undefined : props.locations.find((l) => l.id === Number(locationId));
-  const keywords = keywordText.split(/\n|,/).map((s) => s.trim()).filter(Boolean);
+// MetricJobs shows running refreshes and stopped ones that can be resumed.
+function MetricJobs(props: { jobs: KeywordMetricJob[]; busy: boolean; onResume(job: KeywordMetricJob): Promise<boolean> }) {
+  // A stopped job is old news once a later one for the same locale finished.
+  const superseded = (job: KeywordMetricJob) => props.jobs.some((other) =>
+    other.id > job.id && other.location_id === job.location_id && !jobResumable(other));
+  const shown = props.jobs.filter((job) => jobActive(job) || (jobResumable(job) && !superseded(job))).slice(0, 3);
+  if (shown.length === 0) return null;
   return (
-    <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_420px]">
-      <div className="p-6 overflow-auto">
-        <div className="max-w-3xl space-y-5">
-          <div className="flex items-center justify-between gap-3">
-            <h2 className="text-xl font-semibold">Seed</h2>
-            <button type="button" className={buttonCls} onClick={props.onSync} disabled={props.busy}>
-              Sync Locations
-            </button>
+    <div className="px-4 py-3 border-b border-border space-y-3" aria-live="polite">
+      {shown.map((job) => {
+        const done = job.volume_completed + job.difficulty_completed +
+          (job.volume_unavailable || 0) + (job.difficulty_unavailable || 0);
+        const progress = Math.min(100, Math.round((done / Math.max(1, job.total_keywords * 2)) * 100));
+        return (
+          <div key={job.id} className="space-y-2">
+            <div className="flex items-center justify-between gap-3 text-xs">
+              <span>{jobActive(job) ? `Refreshing ${keywordCount(job.total_keywords)}` : `Refresh of ${keywordCount(job.total_keywords)} stopped`}</span>
+              <span className="text-text-dim tabular-nums">{progress}%</span>
+            </div>
+            <div className="h-1.5 bg-bg-hover overflow-hidden rounded">
+              <div className="h-full bg-accent" style={{ width: `${progress}%` }} />
+            </div>
+            {!jobActive(job) && (
+              <div className="flex items-start justify-between gap-3">
+                <div className="text-xs text-red min-w-0 whitespace-pre-wrap">{job.last_error || "Some keywords were not refreshed."}</div>
+                <button type="button" className={`${buttonCls} shrink-0`} disabled={props.busy} onClick={() => void props.onResume(job)}>Resume</button>
+              </div>
+            )}
           </div>
-          <form
-            className="space-y-4"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (locationId === "") return;
-              await props.onSeed({ host, label, locationId: Number(locationId), keywords, refresh });
-            }}
-          >
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <label className="block">
-                <span className="block text-xs text-text-dim mb-1">Locale</span>
-                <select className={inputCls} value={locationId} onChange={(e) => setLocationId(e.target.value ? Number(e.target.value) : "")}>
-                  <option value="">Select locale</option>
-                  {props.locations.map((l) => <option key={l.id} value={l.id}>{localeLabel(l)}</option>)}
-                </select>
-              </label>
-              <label className="block">
-                <span className="block text-xs text-text-dim mb-1">Domain</span>
-                <input className={inputCls} value={host} onChange={(e) => setHost(e.target.value)} placeholder="domain.com" />
-              </label>
-            </div>
-            <label className="block">
-              <span className="block text-xs text-text-dim mb-1">Label</span>
-              <input className={inputCls} value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Brand or project name" />
-            </label>
-            <label className="block">
-              <span className="block text-xs text-text-dim mb-1">Keywords</span>
-              <textarea className={`${inputCls} min-h-40 resize-y`} value={keywordText} onChange={(e) => setKeywordText(e.target.value)} placeholder="one keyword per line" />
-            </label>
-            <div className="flex flex-wrap items-center justify-between gap-3 border border-border rounded p-3">
-              <label className="inline-flex items-center gap-2 text-sm">
-                <input type="checkbox" checked={refresh} onChange={(e) => setRefresh(e.target.checked)} />
-                <span>Refresh after seeding</span>
-              </label>
-              <div className="text-xs text-text-dim">
-                {selected ? localeLabel(selected) : "No locale"} - {keywords.length} keyword{keywords.length === 1 ? "" : "s"}
-              </div>
-            </div>
-            <div className="flex gap-2">
-              <button type="submit" className={primaryBtn} disabled={props.busy || locationId === "" || (!host.trim() && keywords.length === 0)}>
-                Seed
-              </button>
-              <button type="button" className={buttonCls} disabled={props.busy} onClick={() => { setHost(""); setLabel(""); setKeywordText(""); }}>
-                Clear
-              </button>
-            </div>
-          </form>
-          {props.metricJobs.length > 0 && (
-            <div className="border-t border-border pt-4 space-y-3">
-              <div className="flex items-center justify-between gap-3">
-                <h3 className="text-sm font-medium">Keyword metric refreshes</h3>
-                <span className="text-xs text-text-dim">Volume and difficulty</span>
-              </div>
-              {props.metricJobs.slice(0, 5).map((job) => {
-                const fieldsDone = job.volume_completed + job.difficulty_completed +
-                  (job.volume_unavailable || 0) + (job.difficulty_unavailable || 0);
-                const totalFields = Math.max(1, job.total_keywords * 2);
-                const progress = Math.min(100, Math.round((fieldsDone / totalFields) * 100));
-                const resumable = job.status === "partial" || job.status === "failed";
-                return (
-                  <div key={job.id} className="border border-border rounded p-3 space-y-2">
-                    <div className="flex items-center justify-between gap-3 text-sm">
-                      <span>Job {job.id} - {job.status}</span>
-                      <span className="text-xs text-text-dim">{progress}%</span>
-                    </div>
-                    <div className="h-1.5 bg-surface-2 overflow-hidden">
-                      <div className="h-full bg-accent" style={{ width: `${progress}%` }} />
-                    </div>
-                    <div className="flex items-center justify-between gap-3 text-xs text-text-dim">
-                      <span>
-                        Volume {job.volume_completed}/{job.total_keywords}
-                        {job.volume_unavailable ? ` (${job.volume_unavailable} unavailable)` : ""}
-                        {" - "}Difficulty {job.difficulty_completed}/{job.total_keywords}
-                        {job.difficulty_unavailable ? ` (${job.difficulty_unavailable} unavailable)` : ""}
-                      </span>
-                      {resumable && (
-                        <button type="button" className={buttonCls} disabled={props.busy} onClick={() => props.onResume(job)}>
-                          Resume missing
-                        </button>
-                      )}
-                    </div>
-                    {job.last_error && <div className="text-xs text-red-300 whitespace-pre-wrap">{job.last_error}</div>}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
-      <div className="border-l border-border min-h-0 overflow-auto">
-        <ActivityFeed rows={props.activity} />
-      </div>
+        );
+      })}
     </div>
   );
 }
@@ -2926,10 +3057,13 @@ function KeywordsView(props: {
   trackingSettings: RankTrackingSettings;
   searchEngine: SearchEngine;
   onSelect(k: Keyword): void;
-  onAdd(text: string, locationId: number): Promise<void>;
-  onRemove(id: number): Promise<void>;
+  defaultLocation?: SEOLocation;
+  onAdd(text: string, locationId: number): Promise<boolean>;
+  onRemove(id: number): Promise<boolean>;
   onRefresh(k: Keyword): Promise<void>;
-  onRefreshAll(): Promise<void>;
+  onRefreshAll(): Promise<boolean>;
+  metricJobs: KeywordMetricJob[];
+  onResumeJob(job: KeywordMetricJob): Promise<boolean>;
   onRefreshSERP(k: Keyword): Promise<void>;
   onEnableTracking(k: Keyword, target: string, frequency: RefreshFrequency): Promise<void>;
   onChangeTrackingFrequency(k: Keyword, trackerId: number, frequency: RefreshFrequency): Promise<void>;
@@ -2943,7 +3077,17 @@ function KeywordsView(props: {
   const [filter, setFilter] = useState("");
   const [showAdd, setShowAdd] = useState(false);
   const selectedLoc = props.selected ? props.locationById.get(props.selected.location_id) : undefined;
-  const visibleKeywords = props.keywords.filter((keyword) => keyword.text.toLowerCase().includes(filter.trim().toLowerCase()));
+  const [sort, setSort] = useState<"text" | "volume" | "difficulty">("text");
+  const visibleKeywords = useMemo(() => {
+    const needle = filter.trim().toLowerCase();
+    const rows = props.keywords.filter((keyword) => keyword.text.toLowerCase().includes(needle));
+    // Keywords without the metric go last in both directions.
+    if (sort === "volume") rows.sort((a, b) => (b.volume ?? -1) - (a.volume ?? -1));
+    if (sort === "difficulty") rows.sort((a, b) => (a.difficulty ?? 101) - (b.difficulty ?? 101));
+    return rows;
+  }, [filter, props.keywords, sort]);
+  const stale = useMemo(() => props.keywords.filter(needsMetrics).length, [props.keywords]);
+  const refreshing = props.metricJobs.some(jobActive);
   const selectedSerpRows = props.selected
     ? props.serpResults.filter((r) => r.keyword_text === props.selected!.text)
     : [];
@@ -2964,17 +3108,26 @@ function KeywordsView(props: {
         <div className="p-4 border-b border-border space-y-3">
           <div className="flex items-start justify-between gap-3">
             <div><div className="font-medium">Tracked keywords</div><div className="text-xs text-text-dim">{fmt(props.keywords.length)} {props.searchEngine} keywords</div></div>
-            <button type="button" className={primaryBtn} onClick={() => setShowAdd((value) => !value)}>{showAdd ? "Cancel" : "Add keyword"}</button>
+            <button type="button" className={primaryBtn} onClick={() => { if (!showAdd && locationId === "" && props.defaultLocation) setLocationId(props.defaultLocation.id); setShowAdd(!showAdd); }}>{showAdd ? "Cancel" : "Add keyword"}</button>
           </div>
-          <input className={inputCls} value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Find a keyword" />
+          <div className="flex gap-2">
+            <input className={inputCls} value={filter} onChange={(event) => setFilter(event.target.value)} placeholder="Find a keyword" />
+            {props.searchEngine === "google" && (
+              <select className={`${fieldCls} w-36 shrink-0`} aria-label="Sort keywords" value={sort} onChange={(event) => setSort(event.target.value as typeof sort)}>
+                <option value="text">A to Z</option>
+                <option value="volume">Volume</option>
+                <option value="difficulty">Difficulty</option>
+              </select>
+            )}
+          </div>
         </div>
         {showAdd && (
         <form
-          className="p-4 border-b border-border space-y-2 bg-surface-1"
+          className="p-4 border-b border-border space-y-2 bg-bg-card"
           onSubmit={async (e) => {
             e.preventDefault();
             if (locationId === "") return;
-            await props.onAdd(text, Number(locationId));
+            if (!await props.onAdd(text, Number(locationId))) return;
             setText("");
             setShowAdd(false);
           }}
@@ -2989,10 +3142,15 @@ function KeywordsView(props: {
         )}
         {props.searchEngine === "google" && props.keywords.length > 0 && (
           <div className="px-4 py-2 border-b border-border flex items-center justify-between gap-3">
-            <span className="text-xs text-text-dim">Bulk action may use provider credit.</span>
-            <button type="button" className={buttonCls} disabled={props.busy} onClick={props.onRefreshAll}>Refresh metrics</button>
+            <span className="text-xs text-text-dim">
+              {stale === 0
+                ? "All metrics are from the last 30 days."
+                : `${fmt(stale)} of ${fmt(props.keywords.length)} have old or incomplete metrics. Refreshing may use provider credit.`}
+            </span>
+            <ConfirmButton label="Refresh all" confirmLabel={`Refresh ${fmt(stale)}`} disabled={props.busy || refreshing || stale === 0} onConfirm={() => void props.onRefreshAll()} />
           </div>
         )}
+        {props.searchEngine === "google" && <MetricJobs jobs={props.metricJobs} busy={props.busy} onResume={props.onResumeJob} />}
         <div className="flex-1 overflow-auto">
           {visibleKeywords.length === 0 && <div className="p-6 text-center text-sm text-text-dim">No keywords match.</div>}
           {visibleKeywords.map((k) => (
@@ -3000,10 +3158,15 @@ function KeywordsView(props: {
               key={k.id}
               type="button"
               onClick={() => props.onSelect(k)}
-              className={`w-full text-left px-4 py-3 border-b border-border hover:bg-surface-2 ${props.selected?.id === k.id ? "bg-surface-2" : ""}`}
+              className={`w-full text-left px-4 py-3 border-b border-border hover:bg-bg-hover ${props.selected?.id === k.id ? "bg-bg-hover" : ""}`}
             >
               <div className="font-medium truncate">{k.text}</div>
-              <div className="text-xs text-text-dim truncate">{localeLabel(props.locationById.get(k.location_id))}</div>
+              <div className="mt-1 text-xs text-text-dim flex items-center justify-between gap-3">
+                <span className="truncate">{localeLabel(props.locationById.get(k.location_id))}</span>
+                {props.searchEngine === "google" && (
+                  <span className="shrink-0 tabular-nums">Vol {fmt(k.volume)} · KD {fmt(k.difficulty)}</span>
+                )}
+              </div>
             </button>
           ))}
         </div>
@@ -3021,7 +3184,7 @@ function KeywordsView(props: {
                   <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefresh(props.selected!)}>Refresh Metrics</button>
                 )}
                 <button className={buttonCls} disabled={props.busy} onClick={() => props.onRefreshSERP(props.selected!)}>Refresh SERP</button>
-                <button className={buttonCls} disabled={props.busy} onClick={() => props.onRemove(props.selected!.id)}>Remove</button>
+                <ConfirmButton key={props.selected.id} label="Remove" confirmLabel="Confirm remove" disabled={props.busy} onConfirm={() => void props.onRemove(props.selected!.id)} />
               </div>
             </div>
             {props.searchEngine === "google" ? (
@@ -3030,7 +3193,7 @@ function KeywordsView(props: {
                   rows={[
                     ["Volume", fmt(props.metrics?.volume)],
                     ["Difficulty", fmt(props.metrics?.difficulty)],
-                    ["CPC", props.metrics?.cpc_usd === undefined ? "-" : `$${props.metrics.cpc_usd.toFixed(2)}`],
+                    ["CPC", money(props.metrics?.cpc_usd)],
                     ["Rank trackers", fmt(props.rankTrackers.filter((tracker) => tracker.enabled).length)],
                   ]}
                 />
@@ -3101,7 +3264,7 @@ function RankTrackingPanel(props: {
         <div className="flex items-center gap-2">
           <label className="text-xs text-text-dim">Monthly cap $</label>
           <input
-            className={`${inputCls} w-24`}
+            className={`${fieldCls} w-24`}
             type="number"
             min="0"
             step="0.5"
@@ -3121,7 +3284,7 @@ function RankTrackingPanel(props: {
           <option value="">Choose a domain or entity</option>
           {targets.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
         </select>
-        <select className={`${inputCls} w-32`} value={frequency} onChange={(event) => setFrequency(event.target.value as RefreshFrequency)}>
+        <select className={`${fieldCls} w-32`} value={frequency} onChange={(event) => setFrequency(event.target.value as RefreshFrequency)}>
           <option value="daily">Daily</option>
           <option value="weekly">Weekly</option>
           <option value="monthly">Monthly</option>
@@ -3152,7 +3315,7 @@ function RankTrackingPanel(props: {
                   </div>
                   <div className="flex items-center gap-3">
                     <select
-                      className={`${inputCls} w-28 text-xs`}
+                      className={`${fieldCls} w-28 text-xs`}
                       value={tracker.frequency}
                       disabled={props.busy || !tracker.enabled}
                       aria-label={`Refresh frequency for ${tracker.entity_label || tracker.entity_identifier}`}
@@ -3176,7 +3339,7 @@ function RankTrackingPanel(props: {
                       <span
                         key={observation.id}
                         title={`${observation.observed_date}: ${observation.found ? `#${observation.rank}` : `not found in top ${observation.checked_depth}`}`}
-                        className={`px-2 py-1 rounded text-xs tabular-nums ${observation.found ? "bg-surface-2 text-text" : "bg-red-500/10 text-red-300"}`}
+                        className={`px-2 py-1 rounded text-xs tabular-nums ${observation.found ? "bg-bg-hover text-text" : "bg-red-500/10 text-red"}`}
                       >{observation.found ? `#${observation.rank}` : "—"}</span>
                     ))}
                   </div>
@@ -3190,52 +3353,6 @@ function RankTrackingPanel(props: {
         Trackers are opt-in and keep history when disabled or rescheduled. One provider query is shared by every target using the same keyword, locale, device, and day.
       </div>
     </section>
-  );
-}
-
-function LocationsView({ locations, searchEngine, activity, onSync, busy }: { locations: SEOLocation[]; searchEngine: SearchEngine; activity: string[]; onSync(): Promise<void>; busy: boolean }) {
-  const [filter, setFilter] = useState("");
-  const rows = locations
-    .filter((l) => localeLabel(l).toLowerCase().includes(filter.toLowerCase()))
-    .filter((l) => !searchEngine || l.search_engine === searchEngine)
-    .slice(0, 500);
-  return (
-    <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_420px]">
-      <div className="min-h-0 flex flex-col">
-        <div className="px-6 py-4 border-b border-border flex items-center gap-3">
-          <input className={`${inputCls} max-w-sm`} value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter locales" />
-          <button type="button" className={primaryBtn} onClick={onSync} disabled={busy}>Sync Locations</button>
-          <span className="text-xs text-text-dim">{fmt(rows.length)} {searchEngine} locales</span>
-        </div>
-        <div className="flex-1 overflow-auto">
-          <table className="w-full text-sm">
-            <thead className="sticky top-0 bg-bg border-b border-border text-text-dim">
-              <tr>
-                <th className="text-left font-medium px-6 py-2">Location</th>
-                <th className="text-left font-medium px-3 py-2">Country</th>
-                <th className="text-left font-medium px-3 py-2">Language</th>
-                <th className="text-left font-medium px-3 py-2">Engine</th>
-                <th className="text-right font-medium px-6 py-2">Code</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((l) => (
-                <tr key={l.id} className="border-b border-border/70 hover:bg-surface-2">
-                  <td className="px-6 py-2">{l.location_name}</td>
-                  <td className="px-3 py-2 text-text-dim">{l.country_iso || "-"}</td>
-                  <td className="px-3 py-2 text-text-dim">{l.language_name || l.language_code}</td>
-                  <td className="px-3 py-2 text-text-dim">{l.search_engine}</td>
-                  <td className="px-6 py-2 text-right text-text-dim">{l.location_code || "-"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-      <div className="border-l border-border min-h-0 overflow-auto">
-        <ActivityFeed rows={activity} />
-      </div>
-    </div>
   );
 }
 
@@ -3256,8 +3373,10 @@ function ActivityFeed({ rows }: { rows: string[] }) {
 }
 
 function MetricGrid({ rows }: { rows: [string, string][] }) {
+  // The column count always divides the cells, so no empty cell shows.
+  const columns = rows.length === 3 ? "grid-cols-3" : rows.length % 4 === 0 ? "grid-cols-2 lg:grid-cols-4" : "grid-cols-1";
   return (
-    <div className="grid grid-cols-2 lg:grid-cols-3 gap-px border border-border bg-border">
+    <div className={`grid ${columns} gap-px border border-border bg-border`}>
       {rows.map(([label, value]) => (
         <div key={label} className="bg-bg p-4 min-w-0">
           <div className="text-xs text-text-dim truncate">{label}</div>

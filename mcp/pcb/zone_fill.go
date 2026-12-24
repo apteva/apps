@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"sort"
+	"sync"
 )
 
 // Pour filling. A zone polygon is only the area the designer asked for; the
@@ -58,17 +59,30 @@ func (m *copperModel) zoneFills() []zoneFill {
 	m.fillsReady = true
 	m.fills = make([]zoneFill, len(m.def.Zones))
 	m.zoneTouch = make([][][]*copperItem, len(m.def.Zones))
-	for zi := range m.def.Zones {
-		zone := &m.def.Zones[zi]
+	perLayer := map[string][]int{}
+	for zi, zone := range m.def.Zones {
 		m.fills[zi] = zoneFill{ZoneID: zone.ID, NetID: zone.NetID, Layer: zone.Layer}
 		if len(zone.Polygon) >= 3 && m.layerBit[zone.Layer] != 0 {
-			m.fills[zi].Islands = m.fillZone(zi)
-			m.zoneTouch[zi] = make([][]*copperItem, len(m.fills[zi].Islands))
-			for i := range m.fills[zi].Islands {
-				m.zoneTouch[zi][i] = m.islandItems(&m.fills[zi], &m.fills[zi].Islands[i])
-			}
+			perLayer[zone.Layer] = append(perLayer[zone.Layer], zi)
 		}
 	}
+	// Pours only depend on earlier pours of their own layer, so the layers
+	// are computed side by side.
+	var layers sync.WaitGroup
+	for _, zones := range perLayer {
+		layers.Add(1)
+		go func() {
+			defer layers.Done()
+			for _, zi := range zones {
+				m.fills[zi].Islands = m.fillZone(zi)
+				m.zoneTouch[zi] = make([][]*copperItem, len(m.fills[zi].Islands))
+				for i := range m.fills[zi].Islands {
+					m.zoneTouch[zi][i] = m.islandItems(&m.fills[zi], &m.fills[zi].Islands[i])
+				}
+			}
+		}()
+	}
+	layers.Wait()
 	// Keep the pieces that carry the net: they touch its copper, directly or
 	// through another pour of the same net.
 	alive := make([][]bool, len(m.fills))

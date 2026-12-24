@@ -272,7 +272,7 @@ func (a *App) createTestWorkspace(callCtx context.Context, app *sdk.AppCtx, args
 		idempotencyKey = actor.Kind + ":" + actor.ID + ":" + requested
 	}
 	if idempotencyKey != "" {
-		existing, err := getWorkspaceByIdempotency(app.AppDB(), actor.ProjectID, idempotencyKey)
+		existing, err := existingCreate(app.AppDB(), actor.ProjectID, idempotencyKey)
 		if err != nil || existing != nil {
 			return existing, err
 		}
@@ -308,6 +308,7 @@ func (a *App) createTestWorkspace(callCtx context.Context, app *sdk.AppCtx, args
 		// No retention: an expired test workspace is destroyed right away.
 		DeleteAt: expires.Format(time.RFC3339),
 	}
+	defer a.trackCreate(w.ID)()
 	if err := insertWorkspace(app.AppDB(), w, idempotencyKey); err != nil {
 		if idempotencyKey != "" {
 			if existing, getErr := getWorkspaceByIdempotency(app.AppDB(), actor.ProjectID, idempotencyKey); getErr == nil && existing != nil {
@@ -318,9 +319,6 @@ func (a *App) createTestWorkspace(callCtx context.Context, app *sdk.AppCtx, args
 	}
 	_ = recordActivity(app.AppDB(), w.ID, w.ProjectID, "workspace.provisioning", actor, "Test workspace provisioning started", map[string]any{"profile": profile, "image": image, "source_digest": source.Digest})
 	fail := func(stage string, err error) (*Workspace, error) {
-		if w.WorkloadID != "" {
-			_ = updateWorkspace(app.AppDB(), w.ID, map[string]any{"workload_id": w.WorkloadID, "updated_at": nowUTC()})
-		}
 		return nil, a.failCreate(app, w, fmt.Errorf("%s: %w", stage, err))
 	}
 
@@ -370,6 +368,10 @@ func (a *App) createTestWorkspace(callCtx context.Context, app *sdk.AppCtx, args
 		return fail("start container", errors.New("containers_run returned an empty workload id"))
 	}
 	w.WorkloadID = runOut.Workload.ID
+	// Recorded first, so a restart mid-create leaves a container cleanup can find.
+	if err := updateWorkspace(app.AppDB(), w.ID, map[string]any{"workload_id": w.WorkloadID, "updated_at": nowUTC()}); err != nil {
+		return fail("record workload", err)
+	}
 	empty := emptyArchiveBase64()
 	imports := []struct {
 		stage, volume, path, archive, owner string
@@ -388,10 +390,10 @@ func (a *App) createTestWorkspace(callCtx context.Context, app *sdk.AppCtx, args
 		}
 	}
 	syncedAt := nowUTC()
-	if err := updateWorkspace(app.AppDB(), w.ID, map[string]any{
-		"workload_id": w.WorkloadID, "lifecycle_status": statusRunning,
-		"runtime_status": firstNonEmpty(runOut.Workload.Status, "running"),
-		"health_status":  runOut.Workload.HealthStatus, "source_synced_at": syncedAt,
+	if err := a.finishCreate(app, w, map[string]any{
+		"lifecycle_status": statusRunning,
+		"runtime_status":   firstNonEmpty(runOut.Workload.Status, "running"),
+		"health_status":    runOut.Workload.HealthStatus, "source_synced_at": syncedAt,
 		"last_error": "", "updated_at": syncedAt,
 	}); err != nil {
 		return nil, err

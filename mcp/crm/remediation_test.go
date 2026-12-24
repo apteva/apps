@@ -131,6 +131,10 @@ func TestOutboxRetryKeepsStableEventID(t *testing.T) {
 		t.Fatal("failed event lost")
 	}
 	status.Store(200)
+	// The project waits out its backoff before the retry.
+	if _, err := ctx.AppDB().Exec(`UPDATE crm_event_outbox SET next_attempt_at=NULL`); err != nil {
+		t.Fatal(err)
+	}
 	if err := flushCRMEvents(context.Background(), ctx); err != nil {
 		t.Fatal(err)
 	}

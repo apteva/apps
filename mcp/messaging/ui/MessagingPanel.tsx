@@ -277,6 +277,18 @@ interface ConfirmDialogRequest {
 }
 type ConfirmFn = (request: ConfirmDialogRequest) => void;
 const MESSAGE_PAGE_SIZE = 100;
+// Inbound rows are always "received"; what an operator looks for is how routing
+// ended. These options filter on route_status instead of status.
+const ROUTE_STATUS_FILTERS: [string, string][] = [
+  ["failed,target_failed,no_match,quarantined", "Any routing problem"],
+  ["failed", "Routing failed"],
+  ["target_failed", "Target failed, retrying"],
+  ["no_match", "No matching route"],
+  ["quarantined", "Quarantined"],
+  ["pending", "Processing"],
+  ["ok", "Routed"],
+  ["inbox_only", "Inbox only"],
+];
 const EMPTY_MESSAGE_FILTERS: MessageFilters = {
   q: "",
   channel: "",
@@ -317,7 +329,7 @@ function messageListParams(
     offset: String(page.offset),
   };
   for (const [key, value] of Object.entries(filters)) {
-    if (value) params[key] = value;
+    if (value) params[key === "status" && direction === "in" ? "route_status" : key] = value;
   }
   return params;
 }
@@ -331,8 +343,10 @@ function MessagingWorkspace({ projectId, installId }: NativePanelProps) {
 
   const [outbox, setOutbox] = useState<MessageRow[]>([]);
   const [inbox, setInbox] = useState<MessageRow[]>([]);
-  const [outboxCount, setOutboxCount] = useState(0);
-  const [inboxCount, setInboxCount] = useState(0);
+  // null until the tab (or its count) has been loaded.
+  const [outboxCount, setOutboxCount] = useState<number | null>(null);
+  const [inboxCount, setInboxCount] = useState<number | null>(null);
+  const [loadedTabs, setLoadedTabs] = useState<Partial<Record<Tab, boolean>>>({});
   const [outboxFilters, setOutboxFilters] = useState<MessageFilters>(EMPTY_MESSAGE_FILTERS);
   const [inboxFilters, setInboxFilters] = useState<MessageFilters>(EMPTY_MESSAGE_FILTERS);
   const [outboxPage, setOutboxPage] = useState<MessagePageState>({
@@ -376,7 +390,12 @@ function MessagingWorkspace({ projectId, installId }: NativePanelProps) {
 
   const [selected, setSelected] = useState<MessageRow | null>(null);
   const [selectedEvents, setSelectedEvents] = useState<DeliveryEvent[]>([]);
+  const [detailError, setDetailError] = useState("");
+  // An unsent reply and an unsent new message are kept side by side. Both forms
+  // stay mounted while hidden, so changing tab never loses text.
   const [composeDraft, setComposeDraft] = useState<ComposeDraft | null>(null);
+  const [replying, setReplying] = useState(false);
+  const [composeOpened, setComposeOpened] = useState(false);
   const selectedRef = useRef<MessageRow | null>(null);
   useEffect(() => { selectedRef.current = selected; }, [selected]);
 
@@ -431,7 +450,7 @@ function MessagingWorkspace({ projectId, installId }: NativePanelProps) {
     const [r, unfiltered] = await Promise.all([
       api<MessageListResponse>("GET", "/messages", params),
       hasMessageFilters(outboxFilters)
-        ? api<MessageListResponse>("GET", "/messages", { direction: "out", limit: "1", offset: "0" })
+        ? api<MessageListResponse>("GET", "/messages", { direction: "out", limit: "1", offset: "0", summary: "true" })
         : Promise.resolve(null),
     ]);
     if (generation !== outboxGeneration.current) return;
@@ -449,7 +468,7 @@ function MessagingWorkspace({ projectId, installId }: NativePanelProps) {
     const [r, unfiltered] = await Promise.all([
       api<MessageListResponse>("GET", "/messages", params),
       hasMessageFilters(inboxFilters)
-        ? api<MessageListResponse>("GET", "/messages", { direction: "in", limit: "1", offset: "0" })
+        ? api<MessageListResponse>("GET", "/messages", { direction: "in", limit: "1", offset: "0", summary: "true" })
         : Promise.resolve(null),
     ]);
     if (generation !== inboxGeneration.current) return;
@@ -514,57 +533,96 @@ function MessagingWorkspace({ projectId, installId }: NativePanelProps) {
   }, [api]);
   const loadMessageDetail = useCallback(async (id: number) => {
     const generation = ++detailGeneration.current;
-    const r = await api<{ message: MessageRow; events: DeliveryEvent[] }>("GET", `/messages/${id}`, {});
-    if (generation !== detailGeneration.current) return;
-    setSelected(r.message);
-    setSelectedEvents(r.events || []);
+    try {
+      const r = await api<{ message: MessageRow; events: DeliveryEvent[] }>("GET", `/messages/${id}`, {});
+      if (generation !== detailGeneration.current) return;
+      setSelected(r.message);
+      setSelectedEvents(r.events || []);
+      setDetailError("");
+    } catch (e) {
+      if (generation === detailGeneration.current) setDetailError((e as Error).message);
+    }
   }, [api]);
 
-  const reload = useCallback(async () => {
-    setBusy(true);
-    try {
-      await Promise.all([
-        loadOutbox(), loadInbox(), loadTemplates(), loadRoutes(),
-        loadSuppressions(), loadSenders(), loadIdentities(), loadQuota(),
-      ]);
-      if (selectedRef.current) {
-        await loadMessageDetail(selectedRef.current.id);
-      }
-      setStatus("");
-    } catch (e) {
-      setStatus("Error: " + (e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }, [loadOutbox, loadInbox, loadTemplates, loadRoutes, loadSuppressions, loadSenders, loadIdentities, loadQuota, loadMessageDetail]);
+  // Each tab reads only what it shows. Replying needs the senders, so the inbox
+  // loads them too.
+  const loadTab = useMemo(() => {
+    const loaders: Record<Tab, (() => Promise<unknown>)[]> = {
+      outbox: [loadOutbox],
+      inbox: [loadInbox, loadSenders],
+      compose: [loadSenders, loadTemplates],
+      senders: [loadSenders, loadIdentities],
+      templates: [loadTemplates],
+      routes: [loadRoutes],
+      suppressions: [loadSuppressions],
+    };
+    return () => Promise.all(loaders[tab].map((load) => load()));
+  }, [tab, loadOutbox, loadInbox, loadTemplates, loadRoutes, loadSuppressions, loadSenders, loadIdentities]);
 
-  useEffect(() => { reload(); }, [reload]);
+  const loadGeneration = useRef(0);
+  const reload = useCallback(async () => {
+    const generation = ++loadGeneration.current;
+    setBusy(true);
+    let failure = "";
+    try {
+      await Promise.all([loadTab(), selectedRef.current ? loadMessageDetail(selectedRef.current.id) : null]);
+    } catch (e) {
+      failure = "Error: " + (e as Error).message;
+    }
+    if (generation !== loadGeneration.current) return;
+    setStatus(failure);
+    if (!failure) setLoadedTabs((current) => ({ ...current, [tab]: true, ...(tab === "inbox" || tab === "compose" ? { senders: true } : {}), ...(tab === "compose" ? { templates: true } : {}) }));
+    setBusy(false);
+  }, [loadTab, loadMessageDetail, tab]);
+
+  useEffect(() => { void reload(); }, [reload]);
+  // Shown whatever the tab: the sandbox banner and the inbox count.
+  useEffect(() => {
+    void loadQuota();
+    api<MessageListResponse>("GET", "/messages", { direction: "in", limit: "1", offset: "0", summary: "true" })
+      .then((r) => setInboxCount((current) => current ?? r.total ?? 0)).catch(() => {});
+  }, [api, loadQuota]);
 
   // Coalesce provider-specific + generic notifications without refreshing provider inventory.
   const liveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const liveRefresh = useRef(() => {});
+  const liveRefresh = useRef<() => Promise<unknown>>(async () => {});
   liveRefresh.current = () => {
     const work: Promise<unknown>[] = [];
+    // Compose watches for a customer reply that opens the WhatsApp window.
     if (tab === "inbox" || tab === "compose") work.push(loadInbox());
     if (tab === "outbox") work.push(loadOutbox());
-    if (tab === "templates" || tab === "compose") work.push(loadTemplates());
+    if (tab === "templates") work.push(loadTemplates());
     if (tab === "suppressions") work.push(loadSuppressions());
     if (selectedRef.current) work.push(loadMessageDetail(selectedRef.current.id));
-    void Promise.all(work).catch((e) => setStatus((e as Error).message));
+    return Promise.all(work).catch((e) => setStatus((e as Error).message));
   };
-  useEffect(() => () => { if (liveTimer.current) clearTimeout(liveTimer.current); }, []);
+  // One refresh at a time. Events arriving meanwhile cause exactly one more.
+  const liveRunning = useRef(false);
+  const liveAgain = useRef(false);
+  const closed = useRef(false);
+  const scheduleLive = useCallback(() => {
+    if (closed.current || liveTimer.current) return;
+    if (liveRunning.current) { liveAgain.current = true; return; }
+    liveTimer.current = setTimeout(async () => {
+      liveTimer.current = null;
+      liveRunning.current = true;
+      try { await liveRefresh.current(); } finally { liveRunning.current = false; }
+      if (liveAgain.current) { liveAgain.current = false; scheduleLive(); }
+    }, 200);
+  }, []);
+  useEffect(() => {
+    closed.current = false;
+    return () => { closed.current = true; if (liveTimer.current) clearTimeout(liveTimer.current); liveTimer.current = null; };
+  }, []);
   useAppEvents("messaging", projectId, (ev) => {
-    if ((messagingLiveTopics.has(ev.topic) || ev.topic === "suppression.changed") && !liveTimer.current) {
-      liveTimer.current = setTimeout(() => { liveTimer.current = null; liveRefresh.current(); }, 200);
-    }
+    if (messagingLiveTopics.has(ev.topic) || ev.topic === "suppression.changed") scheduleLive();
   });
 
   const openMessage = useCallback(async (m: MessageRow) => {
     setSelected(m);
     setSelectedEvents([]);
-    try {
-      await loadMessageDetail(m.id);
-    } catch {}
+    setDetailError("");
+    await loadMessageDetail(m.id);
   }, [loadMessageDetail]);
 
   const pageOutbox = useCallback((delta: number) => {
@@ -596,11 +654,12 @@ function MessagingWorkspace({ projectId, installId }: NativePanelProps) {
   const counts = useMemo(() => ({
     outbox: outboxCount,
     inbox: inboxCount,
-    templates: templates.length,
-    routes: routes.length,
-    suppressions: suppressionTotal,
-    senders: senders.length,
-  }), [outboxCount, inboxCount, templates, routes, suppressionTotal, senders]);
+    templates: loadedTabs.templates ? templates.length : null,
+    routes: loadedTabs.routes ? routes.length : null,
+    suppressions: loadedTabs.suppressions ? suppressionTotal : null,
+    senders: loadedTabs.senders ? senders.length : null,
+  }), [outboxCount, inboxCount, templates, routes, suppressionTotal, senders, loadedTabs]);
+  const tabLabel = (name: string, count: number | null) => count === null ? name : `${name} (${count})`;
 
   const verifiedSenders = useMemo(() => senders.filter((s) => s.verified && s.outbound_enabled !== false && s.sending_enabled !== false), [senders]);
 
@@ -610,7 +669,10 @@ function MessagingWorkspace({ projectId, installId }: NativePanelProps) {
       notify("error", "Cannot reply to this message because no matching sender was found.");
       return;
     }
-    setComposeDraft(draft);
+    // Replying again to the same message continues the unsent reply.
+    setComposeDraft((current) => current?.key === draft.key ? current : draft);
+    setReplying(true);
+    setComposeOpened(true);
     setSelected(null);
     setTab("compose");
   }, [notify, verifiedSenders]);
@@ -627,7 +689,7 @@ function MessagingWorkspace({ projectId, installId }: NativePanelProps) {
 
       {/* Sandbox banner — only when SES reports we're sandboxed. */}
       {quota && quota.sandboxed && (
-        <div className="px-6 py-2 bg-yellow-500/10 border-b border-yellow-500/30 text-xs text-yellow-300">
+        <div className="px-6 py-2 bg-yellow/10 border-b border-yellow/30 text-xs text-yellow">
           <strong>SES sandbox</strong> — only verified recipients receive mail. Sent {quota.sent_last_24h.toFixed(0)}/{quota.send_quota_24h.toFixed(0)} in the last 24h. To lift the limit, request production access in the AWS console.
         </div>
       )}
@@ -636,28 +698,28 @@ function MessagingWorkspace({ projectId, installId }: NativePanelProps) {
       <div className="px-6 pt-6 pb-3 flex items-center justify-between gap-4 border-b border-border">
         <div className="flex items-center gap-1 text-sm flex-wrap">
           {([
-            ["outbox", `Outbox (${counts.outbox})`],
-            ["inbox", `Inbox (${counts.inbox})`],
+            ["outbox", tabLabel("Outbox", counts.outbox)],
+            ["inbox", tabLabel("Inbox", counts.inbox)],
             ["compose", "Compose"],
-            ["senders", `Senders (${counts.senders})`],
-            ["templates", `Templates (${counts.templates})`],
-            ["routes", `Routes (${counts.routes})`],
-            ["suppressions", `Suppressions (${counts.suppressions})`],
+            ["senders", tabLabel("Senders", counts.senders)],
+            ["templates", tabLabel("Templates", counts.templates)],
+            ["routes", tabLabel("Routes", counts.routes)],
+            ["suppressions", tabLabel("Suppressions", counts.suppressions)],
           ] as [Tab, string][]).map(([id, label]) => (
             <button
               key={id}
               type="button"
-              className={`px-3 py-1.5 rounded ${tab === id ? "bg-surface-2 text-text" : "text-text-dim hover:text-text"}`}
-              onClick={() => { if (id === "compose") setComposeDraft(null); setTab(id); setSelected(null); }}
+              className={`px-3 py-1.5 rounded ${tab === id ? "bg-bg-hover text-text" : "text-text-dim hover:text-text"}`}
+              onClick={() => { if (id === "compose") { setReplying(false); setComposeOpened(true); } setTab(id); setSelected(null); }}
             >{label}</button>
           ))}
         </div>
         <div className="flex items-center gap-2 text-xs text-text-dim">
           {busy && <span>loading…</span>}
-          {status && <span className="text-red-500">{status}</span>}
+          {status && <span className="text-red">{status}</span>}
           <button
             type="button"
-            className="px-2 py-1 rounded border border-border hover:bg-surface-2"
+            className="px-2 py-1 rounded border border-border hover:bg-bg-hover"
             onClick={reload}
           >Refresh</button>
         </div>
@@ -691,19 +753,31 @@ function MessagingWorkspace({ projectId, installId }: NativePanelProps) {
               selectedId={selected?.id}
             />
           )}
-          {tab === "compose" && (
-            <ComposeView key={projectId}
-              api={api}
-              senders={verifiedSenders}
-              templates={templates}
-              quota={quota}
-              inbox={inbox}
-              draft={composeDraft}
-              onSent={() => { setComposeDraft(null); reload(); setTab("outbox"); }}
-              gotoSenders={() => setTab("senders")}
-              gotoTemplates={() => setTab("templates")}
-            />
+          {tab === "compose" && !replying && composeDraft && (
+            <div className="mx-6 mt-4 p-3 rounded border border-border bg-bg-card text-sm flex items-center gap-3">
+              <span className="flex-1">You have an unsent reply to message #{composeDraft.key}.</span>
+              <button type="button" className="text-accent" onClick={() => setReplying(true)}>Continue reply</button>
+              <button type="button" className="text-text-dim hover:text-text" onClick={() => setComposeDraft(null)}>Discard</button>
+            </div>
           )}
+          {composeOpened && (composeDraft ? [null, composeDraft] : [null]).map((draft) => {
+            const isReply = draft !== null;
+            return (
+              <div key={isReply ? `reply:${draft.key}` : "new"} hidden={tab !== "compose" || replying !== isReply}>
+                <ComposeView
+                  api={api}
+                  senders={verifiedSenders}
+                  templates={templates}
+                  quota={quota}
+                  inbox={inbox}
+                  draft={draft}
+                  onSent={() => { if (isReply) { setComposeDraft(null); setReplying(false); } setTab("outbox"); }}
+                  gotoSenders={() => setTab("senders")}
+                  gotoTemplates={() => setTab("templates")}
+                />
+              </div>
+            );
+          })}
           {tab === "senders" && <SendersView rows={senders} identities={identities} quota={quota} api={api} reload={reload} error={sendersError} notify={notify} confirmAction={confirmAction} />}
           {tab === "templates" && <TemplatesView rows={templates} api={api} reload={reload} notify={notify} confirmAction={confirmAction} />}
           {tab === "routes" && <RoutesView rows={routes} api={api} reload={reload} notify={notify} confirmAction={confirmAction} />}
@@ -715,6 +789,8 @@ function MessagingWorkspace({ projectId, installId }: NativePanelProps) {
           <MessageDetail key={selected.id} api={api} reload={reload}
             m={selected}
             events={selectedEvents}
+            loadError={detailError}
+            onRetryLoad={() => void loadMessageDetail(selected.id)}
             onReply={replyToMessage}
             onClose={() => {detailGeneration.current++;setSelected(null);}}
           />
@@ -758,9 +834,9 @@ function MessageList({
     setDraft(empty);
     onFilters(empty);
   };
-  const statusOptions = direction === "in"
-    ? ["received"]
-    : ["pending", "sent", "delivered", "opened", "clicked", "bounced", "complained", "rejected", "failed"];
+  const statusOptions: [string, string][] = direction === "in"
+    ? ROUTE_STATUS_FILTERS
+    : ["pending", "sent", "delivery_delayed", "delivered", "opened", "clicked", "bounced", "complained", "failed"].map((value) => [value, value.replace("_", " ")]);
   return (
     <div>
       <form onSubmit={apply} className="px-4 py-3 border-b border-border flex items-end gap-2 flex-wrap">
@@ -771,7 +847,7 @@ function MessageList({
             value={draft.q}
             onChange={(e) => update("q", e.target.value)}
             placeholder="Sender, recipient, subject, or body"
-            className="w-full px-2.5 py-1.5 rounded border border-border bg-surface text-sm"
+            className="w-full px-2.5 py-1.5 rounded border border-border bg-bg-input text-text text-sm"
           />
         </label>
         <label>
@@ -779,7 +855,7 @@ function MessageList({
           <select
             value={draft.channel}
             onChange={(e) => update("channel", e.target.value)}
-            className="px-2.5 py-1.5 rounded border border-border bg-surface text-sm"
+            className="px-2.5 py-1.5 rounded border border-border bg-bg-input text-text text-sm"
           >
             <option value="">All</option>
             <option value="email">Email</option>
@@ -792,10 +868,10 @@ function MessageList({
           <select
             value={draft.status}
             onChange={(e) => update("status", e.target.value)}
-            className="px-2.5 py-1.5 rounded border border-border bg-surface text-sm"
+            className="px-2.5 py-1.5 rounded border border-border bg-bg-input text-text text-sm"
           >
             <option value="">All</option>
-            {statusOptions.map((value) => <option key={value} value={value}>{value}</option>)}
+            {statusOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
         <label className="min-w-[13rem]">
@@ -805,7 +881,7 @@ function MessageList({
             value={draft.address}
             onChange={(e) => update("address", e.target.value)}
             placeholder="name@example.com"
-            className="w-full px-2.5 py-1.5 rounded border border-border bg-surface text-sm"
+            className="w-full px-2.5 py-1.5 rounded border border-border bg-bg-input text-text text-sm"
           />
         </label>
         <label>
@@ -814,11 +890,11 @@ function MessageList({
             type="date"
             value={draft.since}
             onChange={(e) => update("since", e.target.value)}
-            className="px-2.5 py-1.5 rounded border border-border bg-surface text-sm"
+            className="px-2.5 py-1.5 rounded border border-border bg-bg-input text-text text-sm"
           />
         </label>
         <button type="submit" className="px-3 py-1.5 rounded bg-accent text-white text-sm">Apply</button>
-        <button type="button" onClick={clear} className="px-3 py-1.5 rounded border border-border text-sm hover:bg-surface-2">Clear</button>
+        <button type="button" onClick={clear} className="px-3 py-1.5 rounded border border-border text-sm hover:bg-bg-hover">Clear</button>
       </form>
       <MessagePager page={page} rowCount={rows.length} onPage={onPage} />
       {rows.length === 0 ? (
@@ -839,7 +915,7 @@ function MessageList({
               return (
                 <tr
                   key={m.id}
-                  className={`border-b border-border cursor-pointer hover:bg-surface-2 ${selectedId === m.id ? "bg-surface-2" : ""}`}
+                  className={`border-b border-border cursor-pointer hover:bg-bg-hover ${selectedId === m.id ? "bg-bg-hover" : ""}`}
                   onClick={() => onSelect(m)}
                 >
                   <td className="px-4 py-2 text-text-dim">{shortTime(m.last_event_at || m.created_at)}</td>
@@ -871,7 +947,7 @@ function MessagePager({ page, rowCount, onPage }: { page: MessagePageState; rowC
       <div className="flex items-center gap-2">
         <button
           type="button"
-          className="px-2 py-1 rounded border border-border hover:bg-surface-2 disabled:opacity-50 disabled:hover:bg-transparent"
+          className="px-2 py-1 rounded border border-border hover:bg-bg-hover disabled:opacity-50 disabled:hover:bg-transparent"
           disabled={page.offset <= 0}
           onClick={() => onPage(-1)}
         >
@@ -879,7 +955,7 @@ function MessagePager({ page, rowCount, onPage }: { page: MessagePageState; rowC
         </button>
         <button
           type="button"
-          className="px-2 py-1 rounded border border-border hover:bg-surface-2 disabled:opacity-50 disabled:hover:bg-transparent"
+          className="px-2 py-1 rounded border border-border hover:bg-bg-hover disabled:opacity-50 disabled:hover:bg-transparent"
           disabled={!page.hasMore}
           onClick={() => onPage(1)}
         >
@@ -890,7 +966,7 @@ function MessagePager({ page, rowCount, onPage }: { page: MessagePageState; rowC
   );
 }
 
-function MessageDetail({ m, events, onReply, onClose, api, reload }: { api: <T,>(m: string,p: string,q?: Record<string,string>,b?: unknown) => Promise<T>; reload: () => void; m: MessageRow; events: DeliveryEvent[]; onReply: (m: MessageRow) => void; onClose: () => void }) {
+export function MessageDetail({ m, events, loadError, onRetryLoad, onReply, onClose, api, reload }: { loadError?: string; onRetryLoad?: () => void; api: <T,>(m: string,p: string,q?: Record<string,string>,b?: unknown) => Promise<T>; reload: () => void; m: MessageRow; events: DeliveryEvent[]; onReply: (m: MessageRow) => void; onClose: () => void }) {
   const [actionError, setActionError] = useState("");
   const download = async (att: MessageAttachment) => {
     const tab = window.open("about:blank", "_blank");
@@ -907,14 +983,21 @@ function MessageDetail({ m, events, onReply, onClose, api, reload }: { api: <T,>
           {m.direction === "in" && (
             <button
               type="button"
-              className="px-2 py-1 rounded border border-border text-xs text-text-dim hover:text-text hover:bg-surface-2"
+              className="px-2 py-1 rounded border border-border text-xs text-text-dim hover:text-text hover:bg-bg-hover"
               onClick={() => onReply(m)}
             >Reply</button>
           )}
           <button type="button" className="text-text-dim hover:text-text" onClick={onClose}>×</button>
         </div>
       </div>
-      {actionError && <p role="alert" className="text-red-500">{actionError}</p>}
+      {loadError && (
+        <div role="alert" className="mb-3 p-3 rounded border border-red/30 bg-red/10 text-xs">
+          <p className="text-red">The full message could not be loaded. Any text below may be shortened.</p>
+          <p className="mt-1 text-text-dim break-words">{loadError}</p>
+          <button type="button" className="mt-2 px-2 py-1 rounded border border-border text-text hover:bg-bg-hover" onClick={onRetryLoad}>Retry</button>
+        </div>
+      )}
+      {actionError && <p role="alert" className="text-red">{actionError}</p>}
       {m.direction === "in" && ["no_match","target_failed","failed","pending"].includes(m.route_status || "") && <button type="button" className="text-accent" onClick={retry}>Retry processing</button>}
       <DL label="From" value={stripScheme(m.from)} />
       <DL label="To" value={m.to.map(stripScheme).join(", ")} />
@@ -933,7 +1016,7 @@ function MessageDetail({ m, events, onReply, onClose, api, reload }: { api: <T,>
           } />
           {m.matched_recipient && <DL label="Matched" value={<code className="text-xs">{m.matched_recipient}</code>} />}
           {m.to_subaddress && <DL label="Subaddress" value={<code className="text-xs">{m.to_subaddress}</code>} />}
-          {m.route_error && <DL label="Route error" value={<span className="text-red-500">{m.route_error}</span>} />}
+          {m.route_error && <DL label="Route error" value={<span className="text-red">{m.route_error}</span>} />}
         </>
       )}
       {m.message_id_header && <DL label="Message-ID" value={<code className="text-xs">{m.message_id_header}</code>} />}
@@ -954,7 +1037,7 @@ function MessageDetail({ m, events, onReply, onClose, api, reload }: { api: <T,>
                   {att.size_bytes ? ` · ${formatBytes(att.size_bytes)}` : ""}
                   {att.source ? ` · ${att.source}` : ""}
                 </div>
-                {att.processing_status && att.processing_status !== "ready" && <div className="text-yellow-500">{att.processing_status}: {att.processing_error}</div>}
+                {att.processing_status && att.processing_status !== "ready" && <div className="text-yellow">{att.processing_status}: {att.processing_error}</div>}
                 {att.storage_id && <button type="button" className="text-accent" onClick={() => download(att)}>Download</button>}
                 {att.url && (
                   <a className="text-accent break-all" href={att.url} target="_blank" rel="noreferrer">Open URL</a>
@@ -1057,12 +1140,12 @@ export function EmailBodyViewer({ bodyText, bodyHTML }: { bodyText: string; body
         />
       )}
       {mode === "text" && (
-        <pre className="whitespace-pre-wrap break-words text-text bg-surface-2 p-3 rounded border border-border">
+        <pre className="whitespace-pre-wrap break-words text-text bg-bg-hover p-3 rounded border border-border">
           {bodyText || "(no text body)"}
         </pre>
       )}
       {mode === "source" && hasHTML && (
-        <pre className="whitespace-pre-wrap break-all text-text bg-surface-2 p-3 rounded border border-border text-xs">
+        <pre className="whitespace-pre-wrap break-all text-text bg-bg-hover p-3 rounded border border-border text-xs">
           {bodyHTML}
         </pre>
       )}
@@ -1072,8 +1155,8 @@ export function EmailBodyViewer({ bodyText, bodyHTML }: { bodyText: string; body
 
 function bodyModeButtonClass(active: boolean): string {
   return active
-    ? "px-2 py-1 bg-surface-2 text-text"
-    : "px-2 py-1 text-text-dim hover:text-text hover:bg-surface-2";
+    ? "px-2 py-1 bg-bg-hover text-text"
+    : "px-2 py-1 text-text-dim hover:text-text hover:bg-bg-hover";
 }
 
 export function safeEmailHTMLDocument(rawHTML: string, opts: { loadRemoteImages: boolean }): string {
@@ -1622,7 +1705,7 @@ export function ComposeView({
       )}
 
       {noVerifiedSenders ? (
-        <div className="rounded border border-yellow-500/30 bg-yellow-500/10 p-3 text-sm text-yellow-300">
+        <div className="rounded border border-yellow/30 bg-yellow/10 p-3 text-sm text-yellow">
           No verified senders. <button type="button" className="underline" onClick={gotoSenders}>Verify one in the Senders tab →</button>
         </div>
       ) : (
@@ -1746,7 +1829,7 @@ export function ComposeView({
             }}
           />
           {attachments.length > 0 && (
-            <ul className="rounded border border-border divide-y divide-border bg-surface-2">
+            <ul className="rounded border border-border divide-y divide-border bg-bg-hover">
               {attachments.map((att) => (
                 <li key={att.key} className="px-3 py-2 flex items-center justify-between gap-3 text-xs">
                   <div className="min-w-0">
@@ -1755,7 +1838,7 @@ export function ComposeView({
                   </div>
                   <button
                     type="button"
-                    className="text-text-dim hover:text-red-400"
+                    className="text-text-dim hover:text-red"
                     onClick={() => setAttachments((prev) => prev.filter((x) => x.key !== att.key))}
                     aria-label={`Remove ${att.filename}`}
                   >
@@ -1772,11 +1855,11 @@ export function ComposeView({
       </Field>
 
       {quota && quota.sandboxed && (
-        <p className="text-xs text-yellow-400/80">
+        <p className="text-xs text-yellow">
           Sandbox: only recipients you've verified in SES will receive this message.
         </p>
       )}
-      {err && <div className="text-red-500 text-sm">{err}</div>}
+      {err && <div className="text-red text-sm">{err}</div>}
 
       <div className="flex justify-end gap-2 pt-2">
         <button type="submit" disabled={busy || noVerifiedSenders || whatsAppChecking} className="px-4 py-1.5 bg-accent text-white rounded disabled:opacity-50">
@@ -1837,30 +1920,30 @@ function WhatsAppComposeHint({
 }) {
   if (recipients.length === 0) {
     return (
-      <div className="rounded border border-border bg-surface-2 p-3 text-xs text-text-dim">
+      <div className="rounded border border-border bg-bg-hover p-3 text-xs text-text-dim">
         Enter a recipient to check whether the WhatsApp 24-hour reply window is open.
       </div>
     );
   }
   if (checking) {
     return (
-      <div className="rounded border border-border bg-surface-2 p-3 text-xs text-text-dim">
+      <div className="rounded border border-border bg-bg-hover p-3 text-xs text-text-dim">
         Checking the WhatsApp 24-hour window…
       </div>
     );
   }
   if (freeformAllowed) {
     return (
-      <div className="rounded border border-green-500/30 bg-green-500/10 p-3 text-xs text-green-300">
+      <div className="rounded border border-green/30 bg-green/10 p-3 text-xs text-green">
         Recent inbound WhatsApp message found. Free-form reply is allowed for this recipient.
       </div>
     );
   }
   if (requiresTemplate) {
     return (
-      <div className="rounded border border-yellow-500/30 bg-yellow-500/10 p-3 text-xs text-yellow-300">
+      <div className="rounded border border-yellow/30 bg-yellow/10 p-3 text-xs text-yellow">
         No recent inbound WhatsApp message was found for every recipient. Use an approved template to send outside the 24-hour window.
-        {session.state === "error" && <div className="mt-1 text-yellow-200/80">{session.error}</div>}
+        {session.state === "error" && <div className="mt-1 text-yellow">{session.error}</div>}
       </div>
     );
   }
@@ -1884,7 +1967,7 @@ function WhatsAppTemplateComposer({
 
   if (templates.length === 0) {
     return (
-      <div className="rounded border border-yellow-500/30 bg-yellow-500/10 p-3 text-sm text-yellow-300">
+      <div className="rounded border border-yellow/30 bg-yellow/10 p-3 text-sm text-yellow">
         No approved WhatsApp templates are available.{" "}
         <button type="button" className="underline" onClick={onGotoTemplates}>Import or refresh templates</button>
         .
@@ -1925,7 +2008,7 @@ function WhatsAppTemplateComposer({
         </div>
       )}
       {preview && (
-        <div className="rounded border border-border bg-surface-2 p-3 text-sm whitespace-pre-wrap break-words">
+        <div className="rounded border border-border bg-bg-hover p-3 text-sm whitespace-pre-wrap break-words">
           {preview}
         </div>
       )}
@@ -2162,11 +2245,13 @@ function SendersView({
     } catch (e) { notify("error", `Re-check failed: ${(e as Error).message}`); }
   };
 
-  const recheckSenderSetup = async (address: string, displayName?: string, channel?: string) => {
+  const recheckSenderSetup = async (address: string, inboundWired: boolean, displayName?: string, channel?: string) => {
     try {
       const args: Record<string, unknown> = {
         address: stripScheme(address),
-        inbound: "auto",
+        // Repeat what is set up now. "auto" on a send-only address would turn
+        // on receiving, which moves its MX records or phone webhook here.
+        inbound: inboundWired ? "auto" : "false",
         spf: true,
       };
       if (channel) args.channel = channel;
@@ -2218,7 +2303,7 @@ function SendersView({
   return (
     <div>
       {error && (
-        <div className="m-4 p-3 rounded border border-red-500/30 bg-red-500/10 text-sm text-red-300 space-y-1">
+        <div className="m-4 p-3 rounded border border-red/30 bg-red/10 text-sm text-red space-y-1">
           <div className="font-medium">SES not reachable</div>
           <div className="text-xs whitespace-pre-wrap">{error}</div>
           {error.toLowerCase().includes("no email_provider") && (
@@ -2373,7 +2458,7 @@ function SendersView({
           )}
         </div>
         {senderChannel !== "email" && providerOptionsError && (
-          <div className="text-xs text-yellow-300">{providerOptionsError}</div>
+          <div className="text-xs text-yellow">{providerOptionsError}</div>
         )}
         {senderChannel !== "email" && !providerOptionsError && (
           <div className="text-xs text-text-dim">
@@ -2420,7 +2505,7 @@ function SendersView({
         )}
       </form>
 
-      {err && <div className="p-4 text-red-500 text-sm">{err}</div>}
+      {err && <div className="p-4 text-red text-sm">{err}</div>}
       {result && <SendersCreateResult result={result} onDismiss={() => setResult(null)} />}
 
       {rows.length === 0 ? (
@@ -2443,7 +2528,7 @@ function SendersView({
               <tr key={`${s.channel}:${s.address}`} className="border-b border-border">
                 <td className="px-4 py-2">
                   <span>{stripScheme(s.address)}</span>
-                  {s.is_default && <span className="ml-2 bg-blue-500/20 text-blue-400 text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded">default</span>}
+                  {s.is_default && <span className="ml-2 bg-blue/15 text-blue text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded">default</span>}
                 </td>
                 <td className="px-4 py-2">
                   <DisplayNameCell
@@ -2470,11 +2555,11 @@ function SendersView({
                   <button
                     type="button"
                     className="text-accent hover:underline text-xs"
-                    onClick={() => recheckSenderSetup(s.address, s.display_name, s.channel)}
-                    title="Re-runs the full sender setup for this address: SES identity checks, DNS hints, inbound receiving, SNS notifications, and SES delivery/open/click events where available. Safe to run again."
+                    onClick={() => recheckSenderSetup(s.address, !!s.inbound_bootstrapped, s.display_name, s.channel)}
+                    title="Re-runs the full sender setup for this address: SES identity checks, DNS hints, SNS notifications, SES delivery/open/click events, and inbound receiving if it is already on. A send-only address stays send-only: add it again with inbound on to start receiving."
                   >Recheck setup</button>
                   <button type="button" className="text-text-dim hover:text-text text-xs" onClick={() => recheck(s.address, s.channel)}>Refresh</button>
-                  <button type="button" className="text-text-dim hover:text-red-500 text-xs" onClick={() => remove(s.address, s.channel)}>Delete</button>
+                  <button type="button" className="text-text-dim hover:text-red text-xs" onClick={() => remove(s.address, s.channel)}>Delete</button>
                 </td>
               </tr>
             ))}
@@ -2482,14 +2567,14 @@ function SendersView({
         </table>
       )}
 
-      <IdentitiesSection identities={identities} onRecheckSetup={(address) => recheckSenderSetup(address)} />
+      <IdentitiesSection identities={identities} onRecheckSetup={(identity) => recheckSenderSetup(identity.address, identity.inbound_bootstrapped)} />
 
       {quota && (
         <div className="p-4 text-xs text-text-dim border-t border-border mt-4">
           24h quota: {quota.sent_last_24h.toFixed(0)} / {quota.send_quota_24h.toFixed(0)} ·
           rate: {quota.send_rate_per_second}/s ·
           {quota.sandboxed ? " sandboxed" : " production"}
-          {!quota.sending_enabled && <span className="text-red-400"> · sending disabled</span>}
+          {!quota.sending_enabled && <span className="text-red"> · sending disabled</span>}
         </div>
       )}
     </div>
@@ -2558,7 +2643,7 @@ function SenderSetupCell({ sender }: { sender: SenderRow }) {
       parts.push(<span key="dkim">DKIM: {sender.dkim_status}</span>);
     }
     if (sender.inbound_bootstrapped) {
-      parts.push(<span key="inbound" className="text-green-400">inbound wired</span>);
+      parts.push(<span key="inbound" className="text-green">inbound wired</span>);
     }
   } else {
     if (sender.outbound_enabled === false) parts.push(<span key="receive-only">receive only</span>);
@@ -2568,12 +2653,12 @@ function SenderSetupCell({ sender }: { sender: SenderRow }) {
     parts.push(<span key="provider">{sender.provider || "twilio"}{sender.provider_connection_id ? ` #${sender.provider_connection_id}` : ""}</span>);
     if (sender.inbound_bootstrapped) {
       parts.push(
-        <span key="inbound" className="text-green-400">
+        <span key="inbound" className="text-green">
           {sender.channel === "whatsapp" ? "callback wired" : "inbound webhook ready"}
         </span>,
       );
     } else {
-      parts.push(<span key="inbound" className="text-yellow-400">inbound not wired</span>);
+      parts.push(<span key="inbound" className="text-yellow">inbound not wired</span>);
     }
   }
   if (parts.length === 0) return <span>—</span>;
@@ -2593,7 +2678,7 @@ function SenderSetupCell({ sender }: { sender: SenderRow }) {
 // rendered below the senders table in the Senders tab. Operator sees
 // what's verified upstream without these rows polluting any From
 // dropdown (they're not in the senders table at all).
-function IdentitiesSection({ identities, onRecheckSetup }: { identities: IdentityRow[]; onRecheckSetup: (address: string) => void }) {
+function IdentitiesSection({ identities, onRecheckSetup }: { identities: IdentityRow[]; onRecheckSetup: (identity: IdentityRow) => void }) {
   if (identities.length === 0) return null;
   return (
     <div className="border-t border-border mt-6 pt-4">
@@ -2621,7 +2706,7 @@ function IdentitiesSection({ identities, onRecheckSetup }: { identities: Identit
               <td className="px-4 py-2 text-text-dim">{i.kind}</td>
               <td className="px-4 py-2 text-text-dim">{i.provider}</td>
               <td className="px-4 py-2">
-                <span className={i.verified ? "text-green-400" : "text-yellow-400"}>
+                <span className={i.verified ? "text-green" : "text-yellow"}>
                   {i.verification_status}
                 </span>
                 {i.dkim_status && (
@@ -2635,8 +2720,8 @@ function IdentitiesSection({ identities, onRecheckSetup }: { identities: Identit
                 <button
                   type="button"
                   className="text-accent hover:underline text-xs"
-                  onClick={() => onRecheckSetup(i.address)}
-                  title="Re-runs the full domain/account setup: SES identity checks, DNS hints, inbound receiving, SNS notifications, and SES delivery/open/click events where available. Safe to run again."
+                  onClick={() => onRecheckSetup(i)}
+                  title="Re-runs the full domain/account setup: SES identity checks, DNS hints, SNS notifications, SES delivery/open/click events, and inbound receiving if it is already on. A send-only address stays send-only: add it again with inbound on to start receiving."
                 >Recheck setup</button>
               </td>
             </tr>
@@ -2847,10 +2932,10 @@ function TemplatesView({ rows, api, reload, notify, confirmAction }: { rows: Tem
           <input className={inputCls + " w-[28rem]"} value={bodyText} onChange={(e) => setBodyText(e.target.value)} required placeholder="Hi {{1}}, your appointment is {{2}}." />
         </Field>
         <button type="submit" className="px-3 py-1.5 bg-accent text-white rounded disabled:opacity-50" disabled={busy}>Add</button>
-        <button type="button" className="px-3 py-1.5 rounded border border-border text-text-dim hover:text-text hover:bg-surface-2 disabled:opacity-50" onClick={loadProviderTemplates} disabled={busy || providerLoading}>
+        <button type="button" className="px-3 py-1.5 rounded border border-border text-text-dim hover:text-text hover:bg-bg-hover disabled:opacity-50" onClick={loadProviderTemplates} disabled={busy || providerLoading}>
           {providerLoading ? "Loading…" : `Import from ${providerLabel}`}
         </button>
-        <button type="button" className="px-3 py-1.5 rounded border border-border text-text-dim hover:text-text hover:bg-surface-2 disabled:opacity-50" onClick={refreshAllStatuses} disabled={busy || providerLoading}>
+        <button type="button" className="px-3 py-1.5 rounded border border-border text-text-dim hover:text-text hover:bg-bg-hover disabled:opacity-50" onClick={refreshAllStatuses} disabled={busy || providerLoading}>
           Refresh WhatsApp statuses
         </button>
       </form>
@@ -2895,7 +2980,7 @@ function TemplatesView({ rows, api, reload, notify, confirmAction }: { rows: Tem
                   {t.channel === "sms" && !t.provider_template_id && (
                     <button type="button" className="text-accent hover:underline text-xs mr-3" onClick={() => handleProviderCreate(t)}>Sync to provider</button>
                   )}
-                  <button type="button" className="text-text-dim hover:text-red-500 text-xs" onClick={() => handleDelete(t.id)}>Delete</button>
+                  <button type="button" className="text-text-dim hover:text-red text-xs" onClick={() => handleDelete(t.id)}>Delete</button>
                 </td>
               </tr>
             ))}
@@ -2951,7 +3036,7 @@ function ProviderTemplateImportModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4" role="presentation" onMouseDown={(e) => {
       if (e.target === e.currentTarget && !busy) onClose();
     }}>
-      <div role="dialog" aria-modal="true" aria-labelledby="provider-template-import-title" className="w-full max-w-5xl max-h-[86vh] rounded border border-border bg-surface text-text shadow-2xl flex flex-col" onMouseDown={(e) => e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" aria-labelledby="provider-template-import-title" className="w-full max-w-5xl max-h-[86vh] rounded border border-border bg-bg-card text-text shadow-2xl flex flex-col" onMouseDown={(e) => e.stopPropagation()}>
         <div className="px-5 py-4 border-b border-border flex items-center justify-between gap-3">
           <div>
             <div id="provider-template-import-title" className="font-semibold">Import WhatsApp templates</div>
@@ -2965,8 +3050,8 @@ function ProviderTemplateImportModal({
             Update already imported templates
           </label>
           <div className="flex items-center gap-2">
-            <button type="button" className="px-2 py-1 rounded border border-border text-text-dim hover:text-text hover:bg-surface-2 disabled:opacity-50" onClick={onRefresh} disabled={busy}>Refresh {providerLabel}</button>
-            <button type="button" className="px-2 py-1 rounded border border-border text-text-dim hover:text-text hover:bg-surface-2 disabled:opacity-50" onClick={onImportApproved} disabled={busy}>Import all approved</button>
+            <button type="button" className="px-2 py-1 rounded border border-border text-text-dim hover:text-text hover:bg-bg-hover disabled:opacity-50" onClick={onRefresh} disabled={busy}>Refresh {providerLabel}</button>
+            <button type="button" className="px-2 py-1 rounded border border-border text-text-dim hover:text-text hover:bg-bg-hover disabled:opacity-50" onClick={onImportApproved} disabled={busy}>Import all approved</button>
             <button type="button" className="px-3 py-1 rounded bg-accent text-white disabled:opacity-50" onClick={onImportSelected} disabled={busy || selectedCount === 0}>
               Import selected ({selectedCount})
             </button>
@@ -2977,7 +3062,7 @@ function ProviderTemplateImportModal({
             <div className="p-6 text-sm text-text-dim">No provider templates found.</div>
           ) : (
             <table className="w-full text-sm">
-              <thead className="text-xs text-text-dim sticky top-0 bg-surface">
+              <thead className="text-xs text-text-dim sticky top-0 bg-bg-card">
                 <tr className="border-b border-border">
                   <th className="px-4 py-2 w-10"></th>
                   <th className="text-left px-4 py-2">Template</th>
@@ -3024,10 +3109,10 @@ function ProviderTemplateImportModal({
 
 function ProviderTemplateStatePill({ state }: { state: ProviderTemplateRow["local_state"] }) {
   const cls = state === "new"
-    ? "bg-blue-500/20 text-blue-300 border-blue-500/30"
+    ? "bg-blue/15 text-blue border-blue/30"
     : state === "changed"
-      ? "bg-yellow-500/20 text-yellow-400 border-yellow-500/30"
-      : "bg-green-500/20 text-green-400 border-green-500/30";
+      ? "bg-yellow/15 text-yellow border-yellow/30"
+      : "bg-green/15 text-green border-green/30";
   return <span className={`inline-block px-1.5 py-0.5 rounded text-xs border ${cls}`}>{state}</span>;
 }
 
@@ -3108,7 +3193,7 @@ function RoutesView({ rows, api, reload, notify, confirmAction }: { rows: Inboun
                 <td className="px-4 py-2">{r.target_app}<span className="text-text-dim">{r.target_route}</span></td>
                 <td className="px-4 py-2">{r.priority}</td>
                 <td className="px-4 py-2 text-right">
-                  <button type="button" className="text-text-dim hover:text-red-500 text-xs" onClick={() => remove(r.id)}>Delete</button>
+                  <button type="button" className="text-text-dim hover:text-red text-xs" onClick={() => remove(r.id)}>Delete</button>
                 </td>
               </tr>
             ))}
@@ -3167,7 +3252,7 @@ function SuppressionsView({ rows, api, reload, notify, confirmAction }: { rows: 
             <td className="px-4 py-2 text-text-dim">{s.source}</td>
             <td className="px-4 py-2 text-text-dim">{shortTime(s.last_seen)}</td>
             <td className="px-4 py-2 text-right">
-              <button type="button" className="text-text-dim hover:text-red-500 text-xs" onClick={() => remove(s)}>Remove</button>
+              <button type="button" className="text-text-dim hover:text-red text-xs" onClick={() => remove(s)}>Remove</button>
             </td>
           </tr>
         ))}
@@ -3214,7 +3299,7 @@ interface SendersCreateResp {
 function SendersCreateResult({ result, onDismiss }: { result: SendersCreateResp; onDismiss: () => void }) {
   const failed = result.steps.filter((s) => !s.ok).length;
   return (
-    <div className="m-4 p-3 rounded border border-border bg-surface-2 text-sm space-y-3">
+    <div className="m-4 p-3 rounded border border-border bg-bg-hover text-sm space-y-3">
       <div className="flex items-start justify-between gap-3">
         <div>
           <div>
@@ -3223,7 +3308,7 @@ function SendersCreateResult({ result, onDismiss }: { result: SendersCreateResp;
             {failed === 0 && <span className="ml-2 inline-block"><StatusPill status="ok" /></span>}
             {failed > 0 && (
               <span className="ml-2 inline-block">
-                <span className="bg-red-500/20 text-red-400 text-xs px-2 py-0.5 rounded">{failed} step{failed === 1 ? "" : "s"} failed</span>
+                <span className="bg-red/15 text-red text-xs px-2 py-0.5 rounded">{failed} step{failed === 1 ? "" : "s"} failed</span>
               </span>
             )}
           </div>
@@ -3240,7 +3325,7 @@ function SendersCreateResult({ result, onDismiss }: { result: SendersCreateResp;
           {result.inbound.bootstrapped ? (
             <>
               {result.kind === "phone" && (
-                <div className="text-green-400">Webhook wired</div>
+                <div className="text-green">Webhook wired</div>
               )}
               {result.inbound.bucket_name && (
                 <div>S3 bucket: <span className="font-mono">{result.inbound.bucket_name}</span></div>
@@ -3256,7 +3341,7 @@ function SendersCreateResult({ result, onDismiss }: { result: SendersCreateResp;
               )}
             </>
           ) : (
-            <div className="text-yellow-300">Skipped: {result.inbound.skipped_reason}</div>
+            <div className="text-yellow">Skipped: {result.inbound.skipped_reason}</div>
           )}
         </div>
       )}
@@ -3301,7 +3386,7 @@ function SendersCreateResult({ result, onDismiss }: { result: SendersCreateResp;
 // ─── Tiny UI primitives ──────────────────────────────────────────
 
 function StatusPill({ status }: { status: string }) {
-  return <span className={`inline-block px-1.5 py-0.5 rounded text-xs ${statusPillClass(status)}`} style={statusPillStyle(status)}>{status}</span>;
+  return <span className={`inline-block px-1.5 py-0.5 rounded text-xs ${statusPillClass(status)}`}>{status}</span>;
 }
 
 function statusPillClass(status: string): string {
@@ -3314,59 +3399,36 @@ function statusPillClass(status: string): string {
     case "approved":
     case "SUCCESS":
     case "created":
-      return "bg-green-500/20 text-green-400 border-green-500/30";
+      return "bg-green/15 text-green border-green/30";
     case "opened":
-      return "bg-blue-500/20 text-blue-300 border-blue-500/30";
+      return "bg-blue/15 text-blue border-blue/30";
     case "clicked":
-      return "bg-violet-500/20 text-violet-300 border-violet-500/30";
+      return "bg-accent/15 text-accent border-accent/30";
     case "pending":
     case "no_match":
     case "PENDING":
     case "delivery_delayed":
     case "draft":
-      return "bg-yellow-500/20 text-yellow-400 border-yellow-500/30";
+      return "bg-yellow/15 text-yellow border-yellow/30";
     case "bounced":
     case "complained":
     case "complaint":
     case "hard-bounce":
     case "failed":
     case "target_failed":
+    case "quarantined":
     case "rejected":
     case "suppressed":
     case "rendering_failed":
     case "deleted":
-      return "bg-red-500/20 text-red-400 border-red-500/30";
+      return "bg-red/15 text-red border-red/30";
     case "manual":
-      return "bg-sky-500/20 text-sky-300 border-sky-500/30";
+      return "bg-blue/15 text-blue border-blue/30";
     default:
-      return "bg-surface-2 text-text-dim border-border";
+      return "bg-bg-hover text-text-dim border-border";
   }
 }
 
-function statusPillStyle(status: string): React.CSSProperties | undefined {
-  switch (status) {
-    case "opened":
-      return {
-        backgroundColor: "rgba(59, 130, 246, 0.2)",
-        borderColor: "rgba(59, 130, 246, 0.3)",
-        color: "#93c5fd",
-      };
-    case "clicked":
-      return {
-        backgroundColor: "rgba(139, 92, 246, 0.2)",
-        borderColor: "rgba(139, 92, 246, 0.3)",
-        color: "#c4b5fd",
-      };
-    case "delivery_delayed":
-      return {
-        backgroundColor: "rgba(234, 179, 8, 0.2)",
-        borderColor: "rgba(234, 179, 8, 0.3)",
-        color: "#facc15",
-      };
-    default:
-      return undefined;
-  }
-}
 
 function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return (
@@ -3389,10 +3451,10 @@ function DL({ label, value }: { label: string; value: React.ReactNode }) {
 // inputCls is the shared style for every text/select/textarea control
 // in this panel. The dashboard ships an `.input` utility class but its
 // default uses light-mode colours that wash out in dark themes. We
-// define our own with the panel's own design tokens (bg-surface-2,
+// define our own with the panel's own design tokens (bg-bg-hover,
 // text-text, border-border) so contrast stays correct in both modes.
 const inputCls =
-  "w-full bg-surface-2 text-text border border-border rounded px-3 py-1.5 " +
+  "w-full bg-bg-input text-text border border-border rounded px-3 py-1.5 " +
   "placeholder:text-text-dim/70 focus:outline-none focus:ring-1 focus:ring-accent " +
   "disabled:opacity-50 disabled:cursor-not-allowed";
 
@@ -3462,7 +3524,7 @@ function ConfirmDialog({ request, onClose }: { request: ConfirmDialogRequest; on
         role="dialog"
         aria-modal="true"
         aria-labelledby="messaging-confirm-title"
-        className="w-full max-w-md rounded border border-border bg-surface text-text shadow-2xl"
+        className="w-full max-w-md rounded border border-border bg-bg-card text-text shadow-2xl"
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-4 border-b border-border">
@@ -3474,7 +3536,7 @@ function ConfirmDialog({ request, onClose }: { request: ConfirmDialogRequest; on
         <div className="px-5 py-4 border-t border-border flex justify-end gap-2">
           <button
             type="button"
-            className="px-3 py-1.5 rounded border border-border text-text-dim hover:text-text hover:bg-surface-2 disabled:opacity-50"
+            className="px-3 py-1.5 rounded border border-border text-text-dim hover:text-text hover:bg-bg-hover disabled:opacity-50"
             onClick={onClose}
             disabled={busy}
           >
@@ -3482,7 +3544,7 @@ function ConfirmDialog({ request, onClose }: { request: ConfirmDialogRequest; on
           </button>
           <button
             type="button"
-            className={`px-3 py-1.5 rounded text-white disabled:opacity-50 ${danger ? "bg-red-600 hover:bg-red-500" : "bg-accent hover:opacity-90"}`}
+            className={`px-3 py-1.5 rounded disabled:opacity-50 ${danger ? "border border-red text-red hover:bg-red/10" : "bg-accent text-white hover:opacity-90"}`}
             onClick={onConfirm}
             disabled={busy}
           >
@@ -3500,7 +3562,7 @@ function ConfirmDialog({ request, onClose }: { request: ConfirmDialogRequest; on
 // can be cleared manually via the × button.
 function Toast({ notice, onDismiss }: { notice: Notice; onDismiss: () => void }) {
   const palette = notice.kind === "error"
-    ? "border-red-500/30 bg-red-500/10 text-red-300"
+    ? "border-red/30 bg-red/10 text-red"
     : "border-accent/30 bg-accent/10 text-text";
   return (
     <div

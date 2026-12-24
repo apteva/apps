@@ -7,7 +7,7 @@ function browse(files: ReturnType<typeof row>[] = [], folders: {name: string; pa
  return { files, folders, offset, total, total_files: total - folders.length, total_folders: folders.length };
 }
 async function openUploads(page: Page) {
- await page.getByRole('button', {name:'Upload files', exact:true}).click();
+ await page.getByRole('button', {name:'Upload', exact:true}).click();
  return page.getByRole('dialog', {name:'Uploads'});
 }
 test('live file events refresh the listing without flashing controls', async ({page}) => {
@@ -25,7 +25,7 @@ test('live file events refresh the listing without flashing controls', async ({p
  // Observe every disabled-state change, including flashes too short for polling.
  await page.evaluate(() => {
   const controls = [...document.querySelectorAll('button')].filter(button =>
-   ['Upload files', '+ Folder', 'Next'].includes(button.textContent || ''));
+   ['Upload', '+ Folder', 'Next'].includes(button.textContent || ''));
   (window as any).disabledChanges = [];
   const observer = new MutationObserver(records => {
    (window as any).disabledChanges.push(...records.map(record => (record.target as HTMLElement).textContent));
@@ -48,7 +48,7 @@ test('selection follows visibility changes and paginated lists',async({page})=>{
  return route.fulfill({body:'hello',contentType:'text/plain'});
  });
  await page.goto('/');await page.getByRole('row').filter({hasText:'note.txt'}).click();await page.getByRole('button',{name:'Make private',exact:true}).click();
- await expect(page.getByRole('button',{name:'Revoke links'})).toBeVisible();await expect(page.getByRole('button',{name:'Share',exact:true})).toBeVisible();
+ await expect(page.getByRole('button',{name:'Share',exact:true})).toBeVisible();await expect(page.getByRole('button',{name:'Make private',exact:true})).toHaveCount(0);
  await page.getByRole('button',{name:'Next',exact:true}).click();await expect(page.getByText('page-two.txt',{exact:true})).toBeVisible();await expect(page.getByRole('button',{name:'Close',exact:true})).toHaveCount(0);expect(offsets).toContain('25');
 });
 test('a late root refresh cannot overwrite the newly opened folder',async({page})=>{
@@ -67,7 +67,8 @@ test('batch uploads continue after one failure and folder errors are visible',as
  await page.goto('/');await (await openUploads(page)).getByLabel('Choose files to upload').setInputFiles([{name:'bad.txt',mimeType:'text/plain',buffer:Buffer.from('bad')},{name:'good.txt',mimeType:'text/plain',buffer:Buffer.from('good')}]);
  await expect.poll(()=>posts).toBe(2);await expect(page.getByText(/write failed/)).toBeVisible();
  await page.getByRole('button',{name:'Hide',exact:true}).click();
- const dialog=page.waitForEvent('dialog');await page.getByPlaceholder(/folder/i).fill('new-folder');await page.getByRole('button',{name:'+ Folder',exact:true}).click();const d=await dialog;expect(d.message()).toContain('Create folder failed');await d.accept();await expect(page.getByPlaceholder(/folder/i)).toHaveValue('new-folder');
+ await page.getByPlaceholder('new folder…').fill('new-folder');await page.getByRole('button',{name:'+ Folder',exact:true}).click();
+ await expect(page.getByRole('alert')).toContainText('Create folder failed: 500: write failed');await expect(page.getByPlaceholder('new folder…')).toHaveValue('new-folder');
 });
 
 test('553 dropped files stay manageable while browsing another folder', async ({page}) => {

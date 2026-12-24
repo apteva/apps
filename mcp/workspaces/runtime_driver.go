@@ -78,6 +78,14 @@ func hostLabelFor(driver string, instanceID int64) string {
 	return hostLabel(instanceID)
 }
 
+// workspaceHostLabel also names container mode, which is not an OS sandbox.
+func workspaceHostLabel(driver, sandbox string, instanceID int64) string {
+	if driver == driverLocal && sandbox == string(sandboxContainer) {
+		return "This container (own user)"
+	}
+	return hostLabelFor(driver, instanceID)
+}
+
 func runtimeActorLabel(w *Workspace) string {
 	if w != nil && w.Driver == driverLocal {
 		return "Local sandbox"
@@ -171,7 +179,7 @@ func (e *containersUnavailableError) Is(target error) bool {
 // installed".
 func containersAbsent(err error) bool {
 	text := strings.ToLower(err.Error())
-	return strings.Contains(text, "app not bound") || strings.Contains(text, "not installed")
+	return strings.Contains(text, "app not bound") || strings.Contains(text, "app not installed") || strings.Contains(text, "containers is not installed")
 }
 
 // containersMissing also counts an installed Containers app whose sidecar is
@@ -303,6 +311,7 @@ func (r *localRegistry) get(app *sdk.AppCtx) (*localDriver, error) {
 	}
 	r.driver = newLocalDriver(root, kind, network)
 	r.driver.setLimits(configInt(app, "local_max_processes", 512), configBool(app, "local_packages", true))
+	r.driver.recoverOrphans()
 	return r.driver, nil
 }
 

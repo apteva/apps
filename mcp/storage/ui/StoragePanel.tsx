@@ -3,10 +3,12 @@
 // proxy injects the per-install bearer token). Inherits the dashboard
 // theme via Tailwind tokens.
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { File, FileAudio, FileImage, FileVideo, Folder } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Download, File, FileAudio, FileImage, FileVideo, Folder, Pencil, Trash2 } from "lucide-react";
 import { formatSize, TransfersDialog, useTransfers } from "./Transfers";
 import { storageStyles } from "./storageStyles";
+import { ConfirmDialog, DeleteFolderDialog, EditFileDialog, ShareFileDialog } from "./FileDialogs";
+import { ShareLinkDialog, type SharedLink } from "./ShareLinkDialog";
 import { BulkFileDialog, type BulkAction, type BulkFileResponse } from "./BulkFileActions";
 
 // Inlined SDK app-event subscription. Panels are runtime-bundled
@@ -135,16 +137,50 @@ type BrowseResponse = Omit<BrowsePage, "files"> & {
   files: (Omit<FileRow, "id"> & { id: string | number; id_string?: string })[];
 };
 const API = "/api/apps/storage";
-type Sort = "name_asc" | "name_desc";
-const browseKey = (folder: string, offset: number, limit: number, sort: Sort) => JSON.stringify([folder, offset, limit, sort]);
+type SortField = "name" | "size" | "modified";
+type Sort = `${SortField}_${"asc" | "desc"}`;
+interface Position { folder: string; query: string; offset: number; limit: number; sort: Sort }
+const browseKey = ({ folder, query, offset, limit, sort }: Position) => JSON.stringify([folder, query, offset, limit, sort]);
+
+// The open folder is part of the address on Storage's own page, so Back,
+// Forward, reload and shared links work. Elsewhere the panel is only a guest.
+const ownsAddress = () => /\/apps\/storage\/page\/?$/.test(window.location.pathname);
+function folderFromAddress(scope: string): string {
+  if (!ownsAddress()) return "/";
+  // After a project switch the address still names the other project's folder.
+  const owner = window.history.state?.storageScope;
+  const value = owner && owner !== scope ? null : new URLSearchParams(window.location.search).get("folder");
+  if (!value || /(^|\/)\.{1,2}(\/|$)/.test(value)) return "/";
+  const path = value.split("/").filter(Boolean).join("/");
+  return path ? `/${path}/` : "/";
+}
+function writeAddress(scope: string, folder: string, mode: "push" | "replace") {
+  if (!ownsAddress()) return;
+  const url = new URL(window.location.href);
+  if ((url.searchParams.get("folder") ?? "/") === folder) return;
+  if (folder === "/") url.searchParams.delete("folder");
+  else url.searchParams.set("folder", folder);
+  window.history[mode === "push" ? "pushState" : "replaceState"]({ ...window.history.state, storageScope: scope }, "", url);
+}
 const pageButton = "rounded border border-border px-2.5 py-1 hover:bg-bg-input disabled:opacity-40";
 const bulkBatchSize = 50;
 
+async function responseError(response: Response): Promise<string> {
+  const text = await response.text().catch(() => "");
+  try {
+    const { error } = JSON.parse(text);
+    if (typeof error === "string" && error) return error;
+  } catch { /* not JSON */ }
+  return `${response.status}${text ? `: ${text.slice(0, 200)}` : ""}`;
+}
+
 function formatDate(s?: string): string {
   if (!s) return "-";
-  const d = new Date(s);
+  // Storage sends UTC as "2026-12-24 13:27:43"; without a zone the browser
+  // would read it as local time.
+  const d = new Date(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(s) ? s.replace(" ", "T") + "Z" : s);
   if (Number.isNaN(d.getTime())) return s;
-  return d.toLocaleString();
+  return d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
 function formatFolderCount(n?: number): string {
@@ -152,9 +188,14 @@ function formatFolderCount(n?: number): string {
   return `${n} file${n === 1 ? "" : "s"}`;
 }
 
-export default function StoragePanel(props: NativePanelProps) { return <StoragePanelContent key={`${props.projectId}:${props.installId}`} {...props} />; }
+export default function StoragePanel(props: NativePanelProps) {
+  return <StoragePanelContent key={`${props.projectId}:${props.installId}`} {...props} />;
+}
 function StoragePanelContent({ projectId, installId }: NativePanelProps) {
-  const [{ folder, offset, limit, sort }, setPosition] = useState({ folder: "/", offset: 0, limit: 25, sort: "name_asc" as Sort });
+  const scope = `${projectId}:${installId}`;
+  const [position, setPosition] = useState<Position>(() => ({ folder: folderFromAddress(scope), query: "", offset: 0, limit: 25, sort: "name_asc" }));
+  const { folder, query, offset, limit, sort } = position;
+  const [search, setSearch] = useState("");
   const [listing, setListing] = useState<{ key: string; page: BrowsePage }>();
   const [loadError, setLoadError] = useState<{ key: string; message: string }>();
   const [loading, setLoading] = useState(true);
@@ -177,6 +218,10 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
   const [bulkPending, setBulkPending] = useState(false);
   const [bulkProcessed, setBulkProcessed] = useState(0);
   const [bulkFeedback, setBulkFeedback] = useState<{ summary: string; failures: { name: string; error: string }[] }>();
+  const [message, setMessage] = useState<{ text: string; failed?: boolean }>();
+  const [dialog, setDialog] = useState<{ kind: "share" | "public" | "edit"; file: FileRow }>();
+  const [deleteFolder, setDeleteFolder] = useState<FolderRow>();
+  const [sharedLink, setSharedLink] = useState<SharedLink>();
   const allCheckbox = useRef<HTMLInputElement>(null);
 
   const withParams = useCallback((extra: Record<string, string>) => {
@@ -194,11 +239,11 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
     }
     const qs = withParams(params || {});
     const res = await fetch(`${API}${path}?${qs}`, opts);
-    if (!res.ok) throw new Error(`${res.status}: ${await res.text().catch(() => "")}`);
+    if (!res.ok) throw new Error(await responseError(res));
     return res.json();
   }, [withParams]);
 
-  const listingScope = browseKey(folder, offset, limit, sort);
+  const listingScope = browseKey(position);
   const currentListingScope = useRef(listingScope); currentListingScope.current = listingScope;
   const page = listing?.key === listingScope ? listing.page : undefined;
   const folders = page?.folders ?? [];
@@ -224,13 +269,13 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
     }
     try {
       const result = await api<BrowseResponse>("GET", "/browse", {
-        folder, limit: String(limit), offset: String(offset), sort,
+        folder, limit: String(limit), offset: String(offset), sort, ...(query ? { q: query } : {}),
       }, undefined, controller.signal);
       if (generation !== loadGeneration.current || currentListingScope.current !== listingScope) return;
       const files = result.files.map(({ id_string, ...file }) => ({ ...file, id: id_string ?? String(file.id) }));
-      setListing({ key: browseKey(folder, result.offset, limit, sort), page: { ...result, files } });
+      setListing({ key: browseKey({ folder, query, offset: result.offset, limit, sort }), page: { ...result, files } });
       setLoadError(undefined);
-      if (result.offset !== offset) setPosition({ folder, offset: result.offset, limit, sort });
+      if (result.offset !== offset) setPosition({ folder, query, offset: result.offset, limit, sort });
     } catch (e) {
       if (generation === loadGeneration.current && !controller.signal.aborted) {
         setLoadError({ key: listingScope, message: (e as Error).message });
@@ -245,7 +290,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
         }
       }
     }
-  }, [folder, offset, limit, sort, api, listingScope]);
+  }, [folder, query, offset, limit, sort, api, listingScope]);
 
   useEffect(() => {
     void load();
@@ -258,6 +303,24 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
       refreshTimer.current = null;
     };
   }, [load]);
+
+  useEffect(() => {
+    const syncAddress = () => {
+      const next = folderFromAddress(scope);
+      writeAddress(scope, next, "replace");
+      return next;
+    };
+    syncAddress();
+    const onPop = () => openFolder(syncAddress());
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  useEffect(() => {
+    const next = search.trim();
+    const timer = setTimeout(() => setPosition((current) => current.query === next ? current : { ...current, query: next, offset: 0 }), next ? 300 : 0);
+    return () => clearTimeout(timer);
+  }, [search]);
 
   useEffect(() => {
     if (allCheckbox.current) allCheckbox.current.indeterminate = pageChecked > 0 && !wholePageChecked;
@@ -283,15 +346,34 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
     }
   });
 
-  function navigate(nextFolder: string, nextOffset: number, nextLimit = limit, nextSort = sort) {
+  function show(change: Partial<Position>) {
     setSelected(null);
-    if (nextFolder !== folder) {
-      setBulkMode(false);
-      setChecked(new Map());
-      setBulkFeedback(undefined);
-    }
-    setPosition({ folder: nextFolder, offset: nextOffset, limit: nextLimit, sort: nextSort });
+    setPosition((current) => ({ ...current, offset: 0, ...change }));
   }
+
+  function openFolder(next: string) {
+    setBulkMode(false);
+    setChecked(new Map());
+    setBulkFeedback(undefined);
+    setMessage(undefined);
+    setSearch("");
+    show({ folder: next, query: "" });
+  }
+
+  function goTo(next: string) {
+    writeAddress(scope, next, "push");
+    openFolder(next);
+  }
+
+  function sortBy(field: SortField) {
+    const [current, direction] = sort.split("_");
+    // Names start at A; for size and date the largest and newest come first.
+    const first = field === "name" ? "asc" : "desc";
+    show({ sort: `${field}_${current !== field ? first : direction === "asc" ? "desc" : "asc"}` });
+  }
+
+  const failed = (action: string, error: unknown) =>
+    setMessage({ text: `${action} failed: ${(error as Error).message}`, failed: true });
 
   function toggleBulkMode() {
     if (bulkMode) setChecked(new Map());
@@ -361,11 +443,11 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
       const response = await fetch(`${API}/files?${withParams({})}`, {
         method: "POST", credentials: "same-origin", body: fd,
       });
-      if (!response.ok) throw new Error(`${response.status}: ${await response.text()}`);
+      if (!response.ok) throw new Error(await responseError(response));
       setNewFolder("");
       load();
     } catch (e) {
-      alert("Create folder failed: " + (e as Error).message);
+      failed("Create folder", e);
     }
   };
 
@@ -413,90 +495,54 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
     }
   };
 
-  // handleShare adapts to the file's current visibility instead of
-  // unconditionally flipping it to signed.
-  //
-  //   public  → copy the public_url storage already minted (no PATCH)
-  //   signed  → mint/refresh a signed URL via POST /files/:id/url
-  //   private → ask first; if the user confirms, flip to signed and
-  //             return the time-limited URL
-  //
-  // Pre-fix the button always called PATCH visibility=signed which
-  // demoted public files. The visibility column is now the operator's
-  // intent, not a side-effect of clicking Share.
-  const handleShare = async (f: FileRow) => {
-    try {
-      if (f.visibility === "public") {
-        const url = f.url || "";
-        if (!url) {
-          alert("This file is public but storage didn't return an absolute URL — check Settings → Server → public_url.");
-          return;
-        }
-        await navigator.clipboard.writeText(url);
-        alert(`Public link copied:\n${url}\n\nAnyone with this URL can fetch the file.`);
-        return;
-      }
-      if (f.visibility === "private") {
-        if (!window.confirm(
-          "This file is private. Generate a time-limited signed URL anyone can use to download it?"
-        )) {
-          return;
-        }
-      }
-      // signed or just-confirmed-private → mint a fresh signed URL.
-      const resp = await api<{ url: string; expires_at: number }>(
-        "POST", `/files/${f.id}/url`, undefined, { ttl_seconds: 86400, delivery: "proxy" },
-      );
-      await navigator.clipboard.writeText(resp.url);
-      alert(`Signed link copied (expires in 24h):\n${resp.url}`);
-      load();
-    } catch (e) {
-      alert("Share failed: " + (e as Error).message);
-    }
+  // Share never changes visibility: public files have a permanent link, others
+  // get one that expires.
+  const createLink = async (f: FileRow) => {
+    const { url } = await api<{ url: string }>("POST", `/files/${f.id}/url`, undefined, { ttl_seconds: 86400, delivery: "proxy" });
+    setDialog(undefined);
+    setSharedLink({ name: f.name, url, note: "Anyone with this link can open the file for the next 24 hours." });
+  };
+  const handleShare = (f: FileRow) => {
+    if (f.visibility !== "public") return setDialog({ kind: "share", file: f });
+    if (!f.url) return setMessage({ text: "Storage has no public address for this file. Set the public URL in Settings, Server.", failed: true });
+    setSharedLink({ name: f.name, url: f.url, note: "Anyone with this link can open the file." });
   };
 
-  // handleMakePublic flips a file to permanent anonymous access.
-  // Distinct from Share so the operator must explicitly opt in to
-  // "anyone with the URL, forever". Refreshes the row to surface the
-  // newly-populated public_url.
-  const handleMakePublic = async (f: FileRow) => {
-    if (f.visibility === "public") return;
-    if (!window.confirm(
-      "Make this file public?\n\nAnyone with the URL will be able to fetch it permanently — there's no expiration.",
-    )) {
-      return;
-    }
-    try {
-      await api("PATCH", `/files/${f.id}`, undefined, { visibility: "public" });
-      load();
-    } catch (e) {
-      alert("Make public failed: " + (e as Error).message);
-    }
-  };
-
-  // handleMakePrivate revokes both public and signed access. Used by
-  // the detail pane to undo a Make-public click.
-  const handleMakePrivate = async (f: FileRow) => {
-    try {
-      await api("PATCH", `/files/${f.id}`, undefined, { visibility: "private" });
-      load();
-    } catch (e) {
-      alert("Make private failed: " + (e as Error).message);
-    }
+  // Setting a file to private, even when it already is, ends its shared links.
+  const setVisibility = async (f: FileRow, visibility: "public" | "private") => {
+    await api("PATCH", `/files/${f.id}`, undefined, { visibility });
+    setDialog(undefined);
+    setMessage({ text: visibility === "public" ? `${f.name} is public` : f.visibility === "private" ? `Shared links to ${f.name} no longer work` : `${f.name} is private and its links no longer work` });
+    void load();
   };
 
   const handleDelete = async (f: FileRow) => {
     try {
       await api("DELETE", `/files/${f.id}`);
       if (selected?.id === f.id) setSelected(null);
-      load();
+      setMessage({ text: `${f.name} deleted` });
+      void load();
     } catch (e) {
-      alert("Delete failed: " + (e as Error).message);
+      failed("Delete", e);
     }
   };
 
   const handleDownload = (f: FileRow) => {
     window.open(`${API}/files/${f.id}/download/${encodeURIComponent(f.name)}?${withParams({})}`, "_blank");
+  };
+
+  const saveFile = async (f: FileRow, change: { name?: string; folder?: string }) => {
+    const { file } = await api<{ file: { name: string; folder: string } }>("PATCH", `/files/${f.id}`, undefined, change);
+    setDialog(undefined);
+    setMessage({ text: file.folder === f.folder ? `Renamed to ${file.name}` : `${file.name} is now in ${file.folder}` });
+    void load();
+  };
+
+  const removeFolder = async (target: FolderRow) => {
+    await api("DELETE", "/folders", { path: target.path });
+    setDeleteFolder(undefined);
+    setMessage({ text: `Folder ${target.name} deleted` });
+    void load();
   };
 
   const contentURL = (f: FileRow) => `${API}/files/${f.id}/content?${withParams({})}`;
@@ -525,7 +571,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
           <button
             type="button"
             className="text-accent hover:underline"
-            onClick={() => navigate("/", 0)}
+            onClick={() => goTo("/")}
           >Storage</button>
           {breadcrumbParts.map((part, i) => {
             const target = "/" + breadcrumbParts.slice(0, i + 1).join("/") + "/";
@@ -539,7 +585,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
                   <button
                     type="button"
                     className="text-accent hover:underline"
-                    onClick={() => navigate(target, 0)}
+                    onClick={() => goTo(target)}
                   >{part}</button>
                 )}
               </span>
@@ -548,13 +594,22 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
         </nav>
         <div className="flex flex-wrap items-center gap-2">
           <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Escape") setSearch(""); }}
+            placeholder={folder === "/" ? "Search files" : "Search this folder"}
+            aria-label="Search files"
+            className="storage-search bg-bg-input border border-border rounded px-2 py-1 text-sm"
+          />
+          <input
             type="text"
             value={newFolder}
             onChange={(e) => setNewFolder(e.target.value)}
             onKeyDown={(e) => { if (e.key === "Enter") handleMakeFolder(); }}
             placeholder="new folder…"
             aria-label="New folder name"
-            className="bg-bg-input border border-border rounded px-2 py-1 text-sm w-36"
+            className="storage-new-folder bg-bg-input border border-border rounded px-2 py-1 text-sm w-36"
           />
           <button
             type="button"
@@ -570,7 +625,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
             type="button"
             onClick={() => setShowTransfers(true)}
             className="px-3 py-1 text-sm border border-accent text-accent rounded hover:bg-accent hover:text-bg disabled:opacity-50"
-          >Upload files</button>
+          >Upload</button>
         </div>
       </div>
 
@@ -597,6 +652,12 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
           )}
         </div>
       )}
+      {message && (
+        <div className={`storage-bulk-toolbar text-xs ${message.failed ? "text-red" : ""}`} role={message.failed ? "alert" : "status"}>
+          <span className="min-w-0 break-words">{message.text}</span>
+          <button type="button" className={pageButton} onClick={() => setMessage(undefined)}>Dismiss</button>
+        </div>
+      )}
       {error && <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-red">
         <span>Couldn’t load this folder. {error}</span>
         <button type="button" className={pageButton} onClick={() => void load()}>Retry</button>
@@ -604,7 +665,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
       <div ref={scroll} aria-busy={loading} className="storage-scroll min-h-0 flex-1 overflow-auto rounded border border-border">
         {!page || page.total === 0 ? (
           <div className="py-12 px-6 text-center text-text-muted text-sm">
-            {page ? "Empty folder. Drop files here or create a folder." : error ? "" : "Loading…"}
+            {page ? query ? `No files match “${query}”.` : "Empty folder. Drop files or folders here." : error ? "" : "Loading…"}
           </div>
         ) : (
           <table className="storage-table w-full table-fixed text-sm">
@@ -615,13 +676,9 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
                     checked={wholePageChecked} disabled={bulkPending}
                     onChange={(event) => checkFiles(files, event.currentTarget.checked)} />
                 </th>}
-                <th scope="col" aria-sort={sort === "name_asc" ? "ascending" : "descending"} className="px-3 py-2 text-left font-medium">
-                  <button type="button" onClick={() => navigate(folder, 0, limit, sort === "name_asc" ? "name_desc" : "name_asc")}>
-                    Name <span aria-hidden="true">{sort === "name_asc" ? "↑" : "↓"}</span>
-                  </button>
-                </th>
-                <th scope="col" className="storage-size px-3 py-2 text-left font-medium">Size</th>
-                <th scope="col" className="storage-date px-3 py-2 text-left font-medium">Modified</th>
+                <SortHeader field="name" label="Name" sort={sort} onSort={sortBy} />
+                <SortHeader field="size" label="Size" sort={sort} onSort={sortBy} className="storage-size" />
+                <SortHeader field="modified" label="Modified" sort={sort} onSort={sortBy} className="storage-date" />
                 <th scope="col" className="storage-visibility px-3 py-2 text-left font-medium">Visibility</th>
                 <th scope="col" className="storage-actions px-3 py-2 text-right font-medium">Actions</th>
               </tr>
@@ -633,7 +690,7 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
                   <td className="px-3 py-1.5">
                     <button
                       type="button"
-                      onClick={() => navigate(f.path, 0)}
+                      onClick={() => goTo(f.path)}
                       className="flex w-full items-center gap-2 text-left text-accent hover:underline"
                     >
                       <FileTile kind="folder" />
@@ -643,13 +700,10 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
                   <td className="storage-size px-3 py-1.5 text-text-dim">{formatFolderCount(f.file_count)}</td>
                   <td className="storage-date px-3 py-1.5 text-text-dim">{formatDate(f.updated_at || f.created_at)}</td>
                   <td className="storage-visibility px-3 py-1.5" />
-                  <td className="px-3 py-1.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => openRenameFolder(f.name)}
-                      className="text-xs px-2 py-1 border border-border rounded hover:bg-bg-input"
-                    >Rename</button>
-                  </td>
+                  <td className="storage-actions px-3 py-1.5"><div>
+                    <IconButton label={`Rename ${f.name}`} onClick={() => openRenameFolder(f.name)}><Pencil size={15} /></IconButton>
+                    <IconButton label={`Delete ${f.name}`} onClick={() => setDeleteFolder(f)}><Trash2 size={15} /></IconButton>
+                  </div></td>
                 </tr>
               ))}
               {files.map((f) => {
@@ -670,7 +724,10 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
                       <button type="button" aria-pressed={bulkMode ? isChecked : isSel} onClick={(event) => { event.stopPropagation(); activate(); }}
                         className="flex w-full items-center gap-2 text-left text-text">
                         <FileTile key={`${f.id}:${f.revision}`} kind={fileTileKind(f)} src={f.has_thumbnail ? thumbnailURL(f) : undefined} />
-                        <span className="truncate" title={f.name}>{f.name}</span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate" title={f.name}>{f.name}</span>
+                          {query && <span className="block truncate text-xs text-text-dim" title={f.folder}>{f.folder}</span>}
+                        </span>
                       </button>
                     </td>
                     <td className="storage-size px-3 py-1.5 text-text-muted">{formatSize(f.size_bytes)}</td>
@@ -678,14 +735,10 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
                     <td className="storage-visibility px-3 py-1.5">
                       <VisibilityBadge value={f.visibility} />
                     </td>
-                    <td className="px-3 py-1.5 text-right">
-                      <button
-                        type="button"
-                        onClick={(e) => { e.stopPropagation(); handleDownload(f); }}
-                        className="text-xs px-2 py-1 border border-border rounded hover:bg-bg-input"
-                        aria-label={`Download ${f.name}`}
-                      >Download</button>
-                    </td>
+                    <td className="storage-actions px-3 py-1.5"><div>
+                      <IconButton label={`Rename or move ${f.name}`} onClick={() => setDialog({ kind: "edit", file: f })}><Pencil size={15} /></IconButton>
+                      <IconButton label={`Download ${f.name}`} onClick={() => handleDownload(f)}><Download size={15} /></IconButton>
+                    </div></td>
                   </tr>
                 );
               })}
@@ -696,8 +749,8 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
 
       <footer className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs">
         <FolderPagination page={page} limit={limit} loading={loading}
-          onPage={(next) => navigate(folder, (next - 1) * limit)}
-          onLimit={(next) => navigate(folder, 0, next)} />
+          onPage={(next) => show({ offset: (next - 1) * limit })}
+          onLimit={(next) => show({ limit: next })} />
         {transfers.jobs.length > 0 && (
           <button type="button" className={pageButton} onClick={() => setShowTransfers(true)}>
             Transfers{pendingTransfers ? ` · ${pendingTransfers} pending` : ""}{failedTransfers ? ` · ${failedTransfers} failed` : ""}
@@ -712,8 +765,10 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
         onClose={() => setSelected(null)}
         onDownload={() => handleDownload(selected)}
         onShare={() => handleShare(selected)}
-        onMakePublic={() => handleMakePublic(selected)}
-        onMakePrivate={() => handleMakePrivate(selected)}
+        onEdit={() => setDialog({ kind: "edit", file: selected })}
+        onOpenFolder={query ? () => goTo(selected.folder) : undefined}
+        onMakePublic={() => setDialog({ kind: "public", file: selected })}
+        onMakePrivate={() => void setVisibility(selected, "private").catch((e) => failed("Make private", e))}
         onDelete={() => handleDelete(selected)}
       />
     )}
@@ -729,9 +784,47 @@ function StoragePanelContent({ projectId, installId }: NativePanelProps) {
       />
     )}
     {showTransfers && <TransfersDialog queue={transfers} folder={folder} onClose={() => setShowTransfers(false)} />}
+    {dialog?.kind === "edit" && <EditFileDialog name={dialog.file.name} folder={dialog.file.folder}
+      onClose={() => setDialog(undefined)} onSave={(change) => saveFile(dialog.file, change)} />}
+    {dialog?.kind === "share" && <ShareFileDialog name={dialog.file.name} onClose={() => setDialog(undefined)}
+      onCreate={() => createLink(dialog.file)}
+      onRevoke={dialog.file.visibility === "private" ? () => setVisibility(dialog.file, "private") : undefined} />}
+    {dialog?.kind === "public" && <ConfirmDialog title="Make public" confirm="Make public" onClose={() => setDialog(undefined)}
+      onConfirm={() => setVisibility(dialog.file, "public")}>
+      Anyone with the link will be able to open {dialog.file.name}, with no end date, until you make it private again.
+    </ConfirmDialog>}
+    {deleteFolder && <DeleteFolderDialog name={deleteFolder.name} count={deleteFolder.file_count ?? 0}
+      onClose={() => setDeleteFolder(undefined)} onDelete={() => removeFolder(deleteFolder)} />}
+    {sharedLink && <ShareLinkDialog link={sharedLink} onClose={() => setSharedLink(undefined)} />}
     {bulkAction && <BulkFileDialog action={bulkAction} count={checked.size} pending={bulkPending} processed={bulkProcessed}
       onCancel={() => setBulkAction(null)} onApply={(action) => void applyBulk(action)} />}
     </div>
+  );
+}
+
+function SortHeader({ field, label, sort, onSort, className = "" }: {
+  field: SortField;
+  label: string;
+  sort: Sort;
+  onSort: (field: SortField) => void;
+  className?: string;
+}) {
+  const [current, direction] = sort.split("_");
+  const active = current === field;
+  return (
+    <th scope="col" aria-sort={active ? direction === "asc" ? "ascending" : "descending" : undefined}
+      className={`${className} px-3 py-2 text-left font-medium`}>
+      <button type="button" className="hover:text-text" onClick={() => onSort(field)}>
+        {label}{active && <span aria-hidden="true"> {direction === "asc" ? "↑" : "↓"}</span>}
+      </button>
+    </th>
+  );
+}
+
+function IconButton({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
+  return (
+    <button type="button" aria-label={label} title={label} className="storage-icon-button text-text-muted hover:bg-bg-input hover:text-text"
+      onClick={(event) => { event.stopPropagation(); onClick(); }}>{children}</button>
   );
 }
 
@@ -902,11 +995,13 @@ function RenameFolderModal({
 }
 
 function FileDetail({
-  file, contentURL, onClose, onDownload, onShare, onMakePublic, onMakePrivate, onDelete,
+  file, contentURL, onClose, onEdit, onOpenFolder, onDownload, onShare, onMakePublic, onMakePrivate, onDelete,
 }: {
   file: FileRow;
   contentURL: string;
   onClose: () => void;
+  onEdit: () => void;
+  onOpenFolder?: () => void;
   onDownload: () => void;
   onShare: () => void;
   onMakePublic: () => void;
@@ -938,11 +1033,12 @@ function FileDetail({
           <MetaRow label="Size" value={formatSize(file.size_bytes)} />
           <MetaRow label="Type" value={file.content_type || "—"} />
           <MetaRow label="Folder" value={file.folder} />
+          {onOpenFolder && <button type="button" onClick={onOpenFolder} className="self-start text-accent hover:underline">Open folder</button>}
           <div className="flex items-center gap-2">
             <span className="text-text-dim w-20 flex-shrink-0">Visibility</span>
             <VisibilityBadge value={file.visibility} />
           </div>
-          <MetaRow label="Created" value={new Date(file.created_at).toLocaleString()} />
+          <MetaRow label="Created" value={formatDate(file.created_at)} />
           <MetaRow label="SHA-256" value={file.sha256 || "—"} mono />
           <MetaRow label="ID" value={file.id} mono />
           {/* Public link surfacing — when visibility=public the
@@ -956,21 +1052,11 @@ function FileDetail({
                 className="text-[10px] text-accent break-all bg-bg-input/50 rounded px-2 py-1"
                 title="Anyone with this URL can fetch the file."
               >{file.url}</code>
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(file.url || "").catch(() => {});
-                }}
-                className="text-[10px] text-accent self-start hover:underline"
-              >Copy</button>
             </div>
           )}
         </dl>
       </div>
 
-      {/* Visibility actions — distinct from Share. Make-public flips
-          to permanent anonymous access; Make-private revokes it.
-          Both confirm before mutating. */}
       <div className="px-3 py-2 border-t border-border flex items-center gap-2 text-xs">
         <span className="text-text-dim">Visibility:</span>
         {file.visibility !== "public" && (
@@ -980,13 +1066,18 @@ function FileDetail({
             className="px-2 py-1 border border-border rounded hover:bg-bg-input text-green"
           >Make public</button>
         )}
-        {true && (
+        {file.visibility !== "private" && (
           <button
             type="button"
             onClick={onMakePrivate}
             className="px-2 py-1 border border-border rounded hover:bg-bg-input"
-          >{file.visibility === "private" ? "Revoke links" : "Make private"}</button>
+          >Make private</button>
         )}
+        <button
+          type="button"
+          onClick={onEdit}
+          className="ml-auto px-2 py-1 border border-border rounded hover:bg-bg-input"
+        >Rename or move</button>
       </div>
 
       <footer className="border-t border-border p-3">
@@ -1118,7 +1209,7 @@ function FilePreview({ file, contentURL }: { file: FileRow; contentURL: string }
   // Generic placeholder — content type unknown or binary too large.
   return (
     <div className="bg-bg-input border-b border-border flex flex-col items-center justify-center text-text-dim text-xs" style={{ height: "8rem" }}>
-      <div className="text-3xl mb-1" aria-hidden>📄</div>
+      <File size={28} className="mb-2" aria-hidden />
       <div>No preview available</div>
     </div>
   );

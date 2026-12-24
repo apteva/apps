@@ -64,3 +64,21 @@ func listProcesses() ([]localProcess, error) {
 	}
 	return out, nil
 }
+
+// groupHasLiveProcess ignores zombies: in a container without an init process
+// nobody reaps orphans, and signalling them "works" forever.
+func groupHasLiveProcess(pgid int) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return true
+	}
+	for _, entry := range entries {
+		if _, err := strconv.Atoi(entry.Name()); err != nil {
+			continue
+		}
+		if state, group := procStat(filepath.Join("/proc", entry.Name(), "stat")); group == pgid && state != "Z" && state != "X" {
+			return true
+		}
+	}
+	return false
+}

@@ -13,7 +13,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"strconv"
 	"strings"
@@ -164,6 +166,10 @@ func (a *App) toolPreviewStart(c context.Context, app *sdk.AppCtx, args map[stri
 		if port == 0 {
 			port = firstPositive(p.ContainerPort, configInt(app, "default_preview_port", 3000))
 		}
+		// The link would otherwise open whatever already listens there.
+		if err = localPortFree(port); err != nil {
+			return nil, err
+		}
 		if port != p.ContainerPort {
 			if err = runtimeCall(app, "containers_port_set", map[string]any{"workload_id": w.WorkloadID, "container_port": port}, &runtime); err != nil {
 				return nil, err
@@ -207,9 +213,33 @@ func (a *App) toolPreviewStart(c context.Context, app *sdk.AppCtx, args map[stri
 
 var previewHTTPClient = &http.Client{Timeout: time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 
+// previewAnswers reports whether an HTTP server is behind the preview's port.
+// A server that accepted the request but needs longer than the timeout to
+// answer (a dev server compiling its first page) counts: a port nobody
+// listens on refuses or drops the connection instead.
+func previewAnswers(address string) (bool, error) {
+	sent := false
+	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) { sent = info.Err == nil }}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), http.MethodGet, address, nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := previewHTTPClient.Do(req)
+	if err == nil {
+		resp.Body.Close()
+		return true, nil
+	}
+	var netErr net.Error
+	return sent && errors.As(err, &netErr) && netErr.Timeout(), err
+}
+
 func (a *App) refreshPreview(app *sdk.AppCtx, w *Workspace) (*Preview, error) {
 	unlock := a.lockWorkspace(w.ID)
 	defer unlock()
+	return a.refreshPreviewLocked(app, w)
+}
+
+func (a *App) refreshPreviewLocked(app *sdk.AppCtx, w *Workspace) (*Preview, error) {
 	p, err := getPreview(app.AppDB(), w.ID)
 	if err != nil || p == nil {
 		return p, err
@@ -217,41 +247,44 @@ func (a *App) refreshPreview(app *sdk.AppCtx, w *Workspace) (*Preview, error) {
 	if p.Status != "starting" && p.Status != "live" {
 		return p, nil
 	}
-	previous := p.Status
+	before := *p
 	var out executionResponse
 	if p.ExecutionID == "" {
 		p.Status = "crashed"
 		p.Error = "preview start interrupted before execution was recorded"
+	} else if err = runtimeCall(app, "containers_exec_get", map[string]any{"execution_id": p.ExecutionID}, &out); executionLost(err) {
+		p.Status = "crashed"
+		p.Error = "the runtime no longer has this preview's process; start it again"
+	} else if err != nil {
+		return p, err
+	} else if commandTerminal(out.Execution.Status) {
+		p.Status = "crashed"
+		p.Error = firstNonEmpty(out.Execution.Error, previewExitText(out.Execution))
 	} else {
-		if err = runtimeCall(app, "containers_exec_get", map[string]any{"execution_id": p.ExecutionID}, &out); err != nil {
-			return p, err
+		var tunnelErr error
+		if p.InstanceID > 0 {
+			// Reuses the open tunnel; reopens it after an Instances restart.
+			var port int
+			if port, tunnelErr = openPreviewTunnel(app, p.InstanceID, p.HostPort); tunnelErr == nil {
+				p.TunnelPort = port
+				p.Error = ""
+				p.setURL()
+			} else {
+				p.Error = "preview tunnel: " + tunnelErr.Error()
+			}
 		}
-		if commandTerminal(out.Execution.Status) {
-			p.Status = "crashed"
-			p.Error = firstNonEmpty(out.Execution.Error, fmt.Sprintf("preview exited (%s, exit code %v)", out.Execution.Status, out.Execution.ExitCode))
-		} else {
-			var e error
-			if p.InstanceID > 0 {
-				// Reuses the open tunnel; reopens it after an Instances restart.
-				var port int
-				if port, e = openPreviewTunnel(app, p.InstanceID, p.HostPort); e == nil {
-					p.TunnelPort = port
-					p.setURL()
-				} else {
-					p.Error = "preview tunnel: " + e.Error()
-				}
+		// Once live, only the process matters: no need to load the page again.
+		if p.Status == "starting" {
+			answers := false
+			if tunnelErr == nil {
+				answers, _ = previewAnswers(p.LocalURL)
 			}
-			var resp *http.Response
-			if e == nil {
-				resp, e = previewHTTPClient.Get(p.LocalURL)
-			}
-			if e == nil {
-				resp.Body.Close()
+			if answers {
 				p.Status = "live"
 				p.Error = ""
-			} else if p.Status == "starting" && time.Since(parseTime(p.StartedAt)) > 10*time.Minute {
+			} else if time.Since(parseTime(p.StartedAt)) > 10*time.Minute {
 				var cancelled executionResponse
-				if err = runtimeCall(app, "containers_exec_cancel", map[string]any{"execution_id": p.ExecutionID}, &cancelled); err != nil {
+				if err = runtimeCall(app, "containers_exec_cancel", map[string]any{"execution_id": p.ExecutionID}, &cancelled); err != nil && !executionLost(err) {
 					return p, err
 				}
 				p.Status = "crashed"
@@ -259,10 +292,13 @@ func (a *App) refreshPreview(app *sdk.AppCtx, w *Workspace) (*Preview, error) {
 			}
 		}
 	}
+	if *p == before {
+		return p, nil
+	}
 	if err = savePreview(app.AppDB(), p); err != nil {
 		return p, err
 	}
-	if p.Status != previous {
+	if p.Status != before.Status {
 		runtimeActor := Actor{Kind: "runtime", Label: runtimeActorLabel(w)}
 		if p.Status == "live" {
 			_ = recordActivity(app.AppDB(), w.ID, w.ProjectID, "preview.live", runtimeActor, fmt.Sprintf("Preview live on port %d", p.ContainerPort), map[string]any{"url": p.URL})
@@ -272,6 +308,34 @@ func (a *App) refreshPreview(app *sdk.AppCtx, w *Workspace) (*Preview, error) {
 		emitPreviewChanged(app, w, p)
 	}
 	return p, nil
+}
+
+func previewExitText(e ContainerExecution) string {
+	if e.ExitCode == nil {
+		return fmt.Sprintf("preview exited (%s)", e.Status)
+	}
+	text := fmt.Sprintf("preview exited (%s, exit code %d)", e.Status, *e.ExitCode)
+	if *e.ExitCode == 0 {
+		text += "; keep the server in the foreground (no trailing &)"
+	}
+	return text
+}
+
+// localPortFree waits briefly for a port: a preview that was just stopped can
+// take a moment to let go of it.
+func localPortFree(port int) error {
+	deadline := time.Now().Add(localKillGrace + time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(port), 500*time.Millisecond)
+		if err != nil {
+			return nil
+		}
+		conn.Close()
+		if time.Now().After(deadline) {
+			return fmt.Errorf("port %d is already used by another program on this machine; pass a different port and have the server listen on it", port)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // emitPreviewChanged lets widgets refresh when a preview starts, goes live,
@@ -286,7 +350,7 @@ func (a *App) cancelPreview(app *sdk.AppCtx, w *Workspace) error {
 	}
 	if p.ExecutionID != "" && (p.Status == "starting" || p.Status == "live") {
 		var out executionResponse
-		if err = runtimeCall(app, "containers_exec_cancel", map[string]any{"execution_id": p.ExecutionID}, &out); err != nil {
+		if err = runtimeCall(app, "containers_exec_cancel", map[string]any{"execution_id": p.ExecutionID}, &out); err != nil && !executionLost(err) {
 			return err
 		}
 	}

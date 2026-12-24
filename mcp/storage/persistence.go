@@ -35,7 +35,7 @@ func saveStream(c context.Context, app *sdk.AppCtx, pid string, in uploadInput, 
 	if err = validateVisibility(in.Visibility); err != nil {
 		return nil, false, err
 	}
-	in.Visibility = effectiveVisibility(app, in.Visibility)
+	in = resolveUploadDefaults(app, in)
 	in.ContentType = safeResponseContentType(in.ContentType)
 	in.Tags = cleanTags(in.Tags)
 	if err = os.MkdirAll(uploadsDir(app), 0700); err != nil {
@@ -116,11 +116,24 @@ func (r *contextReader) Read(p []byte) (int, error) {
 	return r.reader.Read(p)
 }
 
+// resolveUploadDefaults fills in the install's default visibility and remembers
+// which details the caller left open.
+func resolveUploadDefaults(app *sdk.AppCtx, in uploadInput) uploadInput {
+	if visibilityOrDefault(in.Visibility) == "" {
+		in.AnyVisibility = true
+	}
+	in.Visibility = effectiveVisibility(app, in.Visibility)
+	return in
+}
+
+// compatibleExisting accepts a re-upload of identical bytes at the same place
+// unless the caller explicitly asked for details the file does not have. A
+// plain re-upload never undoes a later visibility or tag change.
 func compatibleExisting(f *File, in uploadInput) (*File, bool, error) {
 	a, b := cleanTags(f.Tags), cleanTags(in.Tags)
 	sort.Strings(a)
 	sort.Strings(b)
-	if f.Visibility != in.Visibility || strings.Join(a, "\x00") != strings.Join(b, "\x00") || safeResponseContentType(f.ContentType) != safeResponseContentType(in.ContentType) {
+	if (!in.AnyVisibility && f.Visibility != in.Visibility) || (len(b) > 0 && strings.Join(a, "\x00") != strings.Join(b, "\x00")) || safeResponseContentType(f.ContentType) != safeResponseContentType(in.ContentType) {
 		return nil, false, errors.New("identical file already exists with different metadata; update that file explicitly")
 	}
 	return f, true, nil
@@ -240,11 +253,15 @@ func cleanupBlobNow(app *sdk.AppCtx, key string) {
 	_ = queueBlobCleanup(app, key, time.Now())
 	cleanupBlob(app, key)
 }
+
+// objectKeySQL must stay identical to ix_files_object_key in migration 010.
+const objectKeySQL = `COALESCE(NULLIF(object_key,''),(CASE WHEN length(sha256)>=2 THEN substr(sha256,1,2) ELSE '00' END)||'/'||storage_key)`
+
 func cleanupBlob(app *sdk.AppCtx, key string) bool {
 	catalogMu.Lock()
 	var n int
 	// A leftover job must never remove a referenced object, including tombstones.
-	err := app.AppDB().QueryRow(`SELECT count(*) FROM files WHERE COALESCE(NULLIF(object_key,''),(CASE WHEN length(sha256)>=2 THEN substr(sha256,1,2) ELSE '00' END)||'/'||storage_key)=?`, key).Scan(&n)
+	err := app.AppDB().QueryRow(`SELECT count(*) FROM files WHERE `+objectKeySQL+`=?`, key).Scan(&n)
 	catalogMu.Unlock()
 	if n > 0 {
 		_, _ = app.AppDB().Exec(`DELETE FROM blob_cleanup WHERE object_key=?`, key)
@@ -258,6 +275,7 @@ func cleanupBlob(app *sdk.AppCtx, key string) bool {
 		app.Logger().Warn("blob cleanup pending", "key", key, "error", err)
 		return false
 	}
+	removeCachedThumbnails(app, key)
 	_, err = app.AppDB().Exec(`DELETE FROM blob_cleanup WHERE object_key=?`, key)
 	return err == nil
 }
@@ -267,22 +285,38 @@ func sweepBlobCleanup(app *sdk.AppCtx) {
 	}
 	sweepScratchFiles(app)
 	_, _ = app.AppDB().Exec(`DELETE FROM upload_reservations WHERE expires_at>0 AND expires_at<?`, time.Now().Add(-time.Minute).Unix())
-	rows, err := app.AppDB().Query(`SELECT object_key FROM blob_cleanup WHERE not_before<=? LIMIT 100`, time.Now().Unix())
-	if err != nil {
-		return
-	}
-	var keys []string
-	for rows.Next() {
-		var key string
-		if rows.Scan(&key) == nil {
-			keys = append(keys, key)
-		}
-	}
-	rows.Close()
-	for _, key := range keys {
-		cleanupBlob(app, key)
-	}
+	drainBlobCleanup(context.Background(), app)
 	pruneCompletedUploadReceipts(app)
+}
+
+// drainBlobCleanup tries every due object once. Failures stay queued for the
+// next sweep instead of being retried in a loop here.
+func drainBlobCleanup(ctx context.Context, app *sdk.AppCtx) {
+	due, last := time.Now().Unix(), ""
+	for {
+		rows, err := app.AppDB().Query(`SELECT object_key FROM blob_cleanup WHERE object_key>? AND not_before<=? ORDER BY object_key LIMIT 100`, last, due)
+		if err != nil {
+			return
+		}
+		var keys []string
+		for rows.Next() {
+			var key string
+			if rows.Scan(&key) == nil {
+				keys = append(keys, key)
+			}
+		}
+		rows.Close()
+		if len(keys) == 0 {
+			return
+		}
+		for _, key := range keys {
+			if ctx.Err() != nil {
+				return // still queued; the next start continues
+			}
+			cleanupBlob(app, key)
+		}
+		last = keys[len(keys)-1]
+	}
 }
 
 func verifyBackendIdentity(app *sdk.AppCtx, be Backend) error {

@@ -309,10 +309,16 @@ func TestTestWorkspaceBlocksAgentsAndDevTools(t *testing.T) {
 	}
 	caller := appCaller("ci", 50, "")
 	for name, call := range map[string]func() (any, error){
-		"file read":     func() (any, error) { return app.toolFileRead(caller, ctx, map[string]any{"workspace_id": w.ID, "path": "src/a"}) },
-		"source import": func() (any, error) { return app.toolSourceImport(caller, ctx, map[string]any{"workspace_id": w.ID, "archive_base64": "x"}) },
-		"preview":       func() (any, error) { return app.toolPreviewStart(caller, ctx, map[string]any{"workspace_id": w.ID, "argv": []any{"x"}}) },
-		"export":        func() (any, error) { return app.toolSourceExport(caller, ctx, map[string]any{"workspace_id": w.ID}) },
+		"file read": func() (any, error) {
+			return app.toolFileRead(caller, ctx, map[string]any{"workspace_id": w.ID, "path": "src/a"})
+		},
+		"source import": func() (any, error) {
+			return app.toolSourceImport(caller, ctx, map[string]any{"workspace_id": w.ID, "archive_base64": "x"})
+		},
+		"preview": func() (any, error) {
+			return app.toolPreviewStart(caller, ctx, map[string]any{"workspace_id": w.ID, "argv": []any{"x"}})
+		},
+		"export": func() (any, error) { return app.toolSourceExport(caller, ctx, map[string]any{"workspace_id": w.ID}) },
 		"sync": func() (any, error) {
 			return app.toolSourceSync(caller, ctx, map[string]any{"workspace_id": w.ID, "source_archive_base64": "x", "source_digest": "d"})
 		},

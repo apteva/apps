@@ -21,6 +21,10 @@ var manifestYAML string
 
 type App struct {
 	workspaceLocks sync.Map
+	creating       sync.Map  // workspace ids being created by this process
+	destroying     sync.Map  // workspace ids being destroyed by this process
+	syncedAt       sync.Map  // workspace id -> time of its last idle refresh
+	historyPruned  time.Time // last pruneHistory; only the expiry worker uses it
 	cacheGCMu      sync.Mutex
 	lastCacheGC    time.Time
 }
@@ -108,9 +112,10 @@ func (a *App) MCPTools() []sdk.Tool {
 		{Name: "workspaces_get", Description: "Fetch a workspace, runtime state, commands, usage, and activity.", InputSchema: schemaObject(workspaceID, []string{"workspace_id"}), HandlerCtx: a.toolGet},
 		{Name: "workspace_command_start", Description: "Run one asynchronous command. On local Docker it runs in the workspace's persistent PTY shell session; on an Instances host or the local driver each command runs on its own, so cd and exported variables do not carry over (use working_directory). The workspace's capabilities.sessions says which. Install missing tools with a command: `pkg add nodejs npm` (or any Alpine package) when capabilities.system_packages is pkg, the image's apt-get/apk when it is root; npm -g, pip in a venv and go install work without root.", InputSchema: schemaObject(map[string]any{
 			"workspace_id": strSchema(), "argv": map[string]any{"type": "array", "items": strSchema(), "maxItems": 256},
-			"shell_command": strSchema(), "working_directory": strSchema(), "timeout_s": intSchema(), "idempotency_key": strSchema(),
-			"user":    map[string]any{"type": "string", "enum": []string{"builder", "runner"}, "description": "Test workspaces only. Default runner."},
-			"network": map[string]any{"type": "string", "enum": []string{networkNone, networkRegistryOnly, networkDefault}, "description": "Test workspaces only. Default none."},
+			"shell_command": strSchema(), "working_directory": strSchema(), "timeout_s": intSchema(),
+			"idempotency_key": map[string]any{"type": "string", "description": "Optional. Starting again with the same key in this workspace returns the first command instead of running it twice."},
+			"user":            map[string]any{"type": "string", "enum": []string{"builder", "runner"}, "description": "Test workspaces only. Default runner."},
+			"network":         map[string]any{"type": "string", "enum": []string{networkNone, networkRegistryOnly, networkDefault}, "description": "Test workspaces only. Default none."},
 		}, []string{"workspace_id"}), HandlerCtx: a.toolCommandStart},
 		{Name: "workspace_command_get", Description: "Refresh and fetch one workspace command.", InputSchema: schemaObject(commandID, []string{"workspace_id", "command_id"}), HandlerCtx: a.toolCommandGet},
 		{Name: "workspace_command_logs", Description: "Tail bounded logs for one workspace command.", InputSchema: schemaObject(map[string]any{"workspace_id": strSchema(), "command_id": strSchema(), "tail": intSchema()}, []string{"workspace_id", "command_id"}), HandlerCtx: a.toolCommandLogs},
@@ -212,7 +217,13 @@ func (a *App) toolList(callCtx context.Context, app *sdk.AppCtx, args map[string
 	if err != nil {
 		return nil, err
 	}
-	rows, err := listWorkspaces(app.AppDB(), actor.ProjectID, strArg(args, "status"), boolArg(args, "include_destroyed"), intArg(args, "limit", 100))
+	rows, err := listWorkspacesFiltered(app.AppDB(), actor.ProjectID, workspaceFilter{
+		Status: strArg(args, "status"), IncludeDestroyed: boolArg(args, "include_destroyed"), Limit: intArg(args, "limit", 100), Actor: &actor,
+	})
+	if err != nil {
+		return nil, err
+	}
+	active, err := listProjectActiveCommands(app.AppDB(), actor.ProjectID)
 	if err != nil {
 		return nil, err
 	}
@@ -221,10 +232,7 @@ func (a *App) toolList(callCtx context.Context, app *sdk.AppCtx, args map[string
 		if !canAccess(actor, w) {
 			continue
 		}
-		active, _ := listActiveCommands(app.AppDB(), w.ID)
-		if len(active) > 0 {
-			w.CurrentCommand = active[0]
-		}
+		w.CurrentCommand = active[w.ID]
 		filtered = append(filtered, w)
 	}
 	return map[string]any{"workspaces": filtered, "count": len(filtered), "summary": workspaceSummary(filtered)}, nil
@@ -276,7 +284,9 @@ func (a *App) toolCommandLogs(callCtx context.Context, app *sdk.AppCtx, args map
 	if err != nil {
 		return nil, err
 	}
-	_, _ = a.refreshCommand(app, c)
+	if refreshed, err := a.refreshCommand(app, c); err == nil {
+		c = refreshed
+	}
 	return a.commandLogs(app, c, intArg(args, "tail", 300))
 }
 

@@ -157,7 +157,7 @@ func completeDirectMultipart(c context.Context, app *sdk.AppCtx, id string, meta
 	if stat != meta.DeclaredSize {
 		return nil, errors.New("completed object size mismatch")
 	}
-	in := uploadInput{Name: meta.Filename, Folder: meta.Folder, ContentType: safeResponseContentType(meta.ContentType), Tags: cleanTags(meta.Tags), Visibility: meta.Visibility, Source: ifEmpty(meta.Source, "human"), UserID: meta.UserID, UploadID: id}
+	in := uploadInput{Name: meta.Filename, Folder: meta.Folder, ContentType: safeResponseContentType(meta.ContentType), Tags: cleanTags(meta.Tags), Visibility: meta.Visibility, AnyVisibility: meta.AnyVisibility, Source: ifEmpty(meta.Source, "human"), UserID: meta.UserID, UploadID: id}
 	f, existed, err := publishFile(c, app, meta.ProjectID, in, "", meta.Direct.StorageKey, meta.DeclaredSize, id)
 	if err != nil {
 		return nil, err

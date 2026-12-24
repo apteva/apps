@@ -1,5 +1,63 @@
 # Workspaces
 
+## v0.14.0
+
+Fixes, isolation and speed. No new tools; migration 010 adds one column.
+
+**Workspace state**
+- A slow status check, stop or resume can no longer undo an expiry or a
+  destroy that happened meanwhile. Lifecycle writes are conditional.
+- A destroy interrupted by a restart is finished by the reconcile worker. A
+  workspace whose container is already gone expires and is cleaned up.
+- The container id is saved as soon as the container exists, so a restart in
+  the middle of a create leaves nothing behind.
+- Repeating a create whose workspace was since destroyed is an error.
+
+**Commands and output**
+- A command's end is recorded and announced once, including after a cancel.
+  Commands the runtime lost, or that never started because of a restart, are
+  marked failed instead of blocking the workspace.
+- `idempotency_key` on `workspace_command_start` works.
+- `workspace_command_wait` cursors handle repeated lines and non-ASCII text
+  and stay short. Cursors from 0.13.x are still accepted.
+- `workspace_file_write` writes nothing when it cannot tell whether the file
+  exists.
+
+**Local workspaces**
+- Commands can write only `/workspace`, `/cache` and the temp folder. They
+  cannot read other workspaces, or change `workload.json`, `exec/` or `bin/`.
+- A command is over when its own process exits. Background processes keep
+  running (not under bubblewrap, which ends them), are listed by
+  `workspace_processes`, and end when the workspace stops.
+- Processes left by an earlier Workspaces run are ended at the next start.
+- Long output keeps its start and its end (16 MB in all) instead of only its
+  start. The newest 500 finished commands per workspace, up to 512 MB of
+  output, are kept.
+- Destroy removes read-only folders such as Go's module cache, and can be
+  repeated if it fails.
+- `workspace_file_list` reads the folder directly. Named pipes and sockets
+  are listed as type `other`.
+- A preview is refused when another program already uses its port.
+
+**Previews**: a server that needs more than a second to answer counts as
+live, and the exit code is readable.
+
+**Speed**
+- Idle running workspaces are checked every 15 seconds, stopped ones every
+  minute, and rows are written only when something changed. One workspace
+  busy with a long export no longer delays the others.
+- Lists no longer load source paths. Responses have `source_path_count`
+  instead of `source_paths`.
+- Agents' lists are filtered before the limit, so older workspaces show.
+
+**Clean-up**: commands and activity of workspaces destroyed more than 90
+days ago are deleted. The workspace rows stay.
+
+**Panel**: action errors stay until dismissed, opening another workspace
+never shows the previous one's data, open logs follow the running command,
+polling pauses while the page is hidden, and the Docker total counts running
+workspaces only.
+
 ## v0.10.0
 
 Two dashboard widgets, plus the API they read.

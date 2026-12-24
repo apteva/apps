@@ -41,6 +41,7 @@ const (
 	pkgRequestLimit  = 64 * 1024
 	pkgMaxNames      = 50
 	pkgCommandTimout = 15 * time.Minute
+	pkgReplayRetry   = 5 * time.Minute
 )
 
 var pkgNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._-]{0,99}$`)
@@ -118,14 +119,24 @@ func (d *localDriver) writePkgScript(wl *localWorkload) error {
 	if current, err := os.ReadFile(target); err == nil && bytes.Equal(current, []byte(pkgScript)) {
 		return nil
 	}
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, []byte(pkgScript), 0o755); err != nil {
+	tmp, err := os.CreateTemp(dir, "pkg.tmp-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0o755); err != nil {
-		return err
+	_, err = tmp.WriteString(pkgScript)
+	if err == nil {
+		err = tmp.Chmod(0o755)
 	}
-	return os.Rename(tmp, target)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), target)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
 const pkgScript = `#!/bin/sh
@@ -490,27 +501,24 @@ func (d *localDriver) pkgSearch(ctx context.Context, terms []string, out *pkgWri
 
 // recordPackages updates the packages a workload asked for.
 func (d *localDriver) recordPackages(workloadID string, add, remove []string) {
-	wl, err := d.loadWorkload(map[string]any{"workload_id": workloadID})
-	if err != nil {
-		return
-	}
-	set := map[string]bool{}
-	for _, name := range wl.Packages {
-		set[name] = true
-	}
-	for _, name := range add {
-		set[name] = true
-	}
-	for _, name := range remove {
-		delete(set, name)
-	}
-	wl.Packages = wl.Packages[:0]
-	for name := range set {
-		wl.Packages = append(wl.Packages, name)
-	}
-	sort.Strings(wl.Packages)
-	wl.UpdatedAt = nowUTC()
-	_ = d.saveWorkload(wl)
+	_, _ = d.updateWorkload(workloadID, func(wl *localWorkload) error {
+		set := map[string]bool{}
+		for _, name := range wl.Packages {
+			set[name] = true
+		}
+		for _, name := range add {
+			set[name] = true
+		}
+		for _, name := range remove {
+			delete(set, name)
+		}
+		wl.Packages = wl.Packages[:0]
+		for name := range set {
+			wl.Packages = append(wl.Packages, name)
+		}
+		sort.Strings(wl.Packages)
+		return nil
+	})
 }
 
 func (d *localDriver) packagesOfOthers(workloadID string) map[string]bool {
@@ -530,18 +538,26 @@ func (d *localDriver) packagesOfOthers(workloadID string) map[string]bool {
 }
 
 // replayPackages installs again the packages a workload added that are no
-// longer on the machine (a new container image resets the system), once per
-// workload per Workspaces process.
+// longer on the machine (a new container image resets the system). Once that
+// worked it is not checked again; after a failure (no network, say) commands
+// go on without them and it is tried again a few minutes later.
 func (d *localDriver) replayPackages(wl *localWorkload, log io.Writer) {
 	if len(wl.Packages) == 0 || d.packagesUnavailable(wl) != "" {
 		return
 	}
 	d.mu.Lock()
-	done := d.replayed[wl.ID]
-	d.replayed[wl.ID] = true
+	wait := time.Now().Before(d.replayed[wl.ID])
+	if !wait {
+		d.replayed[wl.ID] = time.Now().Add(pkgReplayRetry)
+	}
 	d.mu.Unlock()
-	if done {
+	if wait {
 		return
+	}
+	done := func() {
+		d.mu.Lock()
+		d.replayed[wl.ID] = time.Now().AddDate(100, 0, 0)
+		d.mu.Unlock()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), pkgCommandTimout)
 	defer cancel()
@@ -558,13 +574,16 @@ func (d *localDriver) replayPackages(wl *localWorkload, log io.Writer) {
 		}
 	}
 	if len(missing) == 0 {
+		done()
 		return
 	}
 	out := &pkgWriter{w: discardResponse{log}}
 	out.printf("pkg: installing this workspace's packages again (the machine was reset): %s\n", strings.Join(missing, " "))
 	if code := d.apkAddLocked(ctx, missing, out); code != 0 {
-		out.printf("pkg: reinstall failed (exit %d); run pkg add again\n", code)
+		out.printf("pkg: reinstall failed (exit %d); it is tried again in a few minutes, or run pkg add\n", code)
+		return
 	}
+	done()
 }
 
 // discardResponse lets pkgWriter write into a command's log.

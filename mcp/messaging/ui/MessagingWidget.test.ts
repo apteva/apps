@@ -1,9 +1,11 @@
 import { expect, test } from "bun:test";
 import {
+  conversationSender,
   groupPhoneConversations,
   messagingWidgetPreferences,
   normalisePhoneRecipient,
   phoneMessagePeer,
+  sendAttemptFor,
   templateVariableKeys,
   validPhoneRecipient,
   type PhoneMessage,
@@ -67,4 +69,23 @@ test("discovers ordered WhatsApp template variables", () => {
     body_text: "Hello {{2}}, your code is {{1}}.",
     vars_schema: { "3": "Optional note" },
   })).toEqual(["1", "2", "3"]);
+});
+
+test("a reply goes out from the number the customer wrote to", () => {
+  const [conversation] = groupPhoneConversations([
+    message({ id: 1, from: "+15551110000", to: ["+15550000002"], created_at: "2026-09-20T10:00:00Z" }),
+    message({ id: 2, direction: "out", from: "+15559999999", to: ["+15551110000"], created_at: "2026-09-20T10:05:00Z" }),
+    message({ id: 3, from: "+15551110000", to: ["whatsapp:+15550000003"], created_at: "2026-09-20T10:10:00Z" }),
+    message({ id: 4, direction: "out", from: "+15559999999", to: ["+15551110000"], created_at: "2026-09-20T10:15:00Z" }),
+  ]);
+  expect(conversationSender(conversation)).toBe("+15550000003");
+  const [outboundOnly] = groupPhoneConversations([message({ direction: "out", from: "+15559999999", to: ["+15551110000"] })]);
+  expect(conversationSender(outboundOnly)).toBe("+15559999999");
+});
+
+test("a retry keeps its key until the text changes or the send fails", () => {
+  const first = sendAttemptFor(undefined, "hello");
+  expect(sendAttemptFor(first, "hello").key).toBe(first.key);
+  expect(sendAttemptFor(first, "hello again").key).not.toBe(first.key);
+  expect(sendAttemptFor(undefined, "hello").key).not.toBe(first.key);
 });

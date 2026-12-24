@@ -50,6 +50,7 @@ var manifestYAML []byte
 type App struct {
 	sweepCancel context.CancelFunc
 	sweepDone   chan struct{}
+	cleanupWake chan struct{} // objects to remove after a folder delete
 }
 
 func (a *App) Manifest() sdk.Manifest {
@@ -109,15 +110,22 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	sweepCtx, cancel := context.WithCancel(context.Background())
 	a.sweepCancel = cancel
 	a.sweepDone = make(chan struct{})
+	a.cleanupWake = make(chan struct{}, 1)
+	checksumDone := make(chan struct{})
+	go func() {
+		defer close(checksumDone)
+		runChecksumWorker(sweepCtx, ctx)
+	}()
 	go func() {
 		defer close(a.sweepDone)
+		defer func() { <-checksumDone }()
 		prepareBrowserUpload(sweepCtx, ctx, "")
 		sweepBlobCleanup(ctx)
 		pruneFileChanges(ctx, time.Now())
 		sweepStaleUploads(ctx)
 		sweepStalePendingUploads(ctx)
+		pruneThumbnailCache(ctx, thumbnailCacheMax)
 		enqueueChecksumScan(ctx, checksumScanBatch)
-		processChecksumJobs(sweepCtx, ctx, checksumJobsPerTick)
 		interval := configuredSweepInterval(ctx)
 		ctx.Logger().Info("upload sweeper started",
 			"interval", interval.String(),
@@ -129,6 +137,9 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 			select {
 			case <-sweepCtx.Done():
 				return
+			case <-a.cleanupWake:
+				drainBlobCleanup(sweepCtx, ctx)
+				continue
 			case <-t.C:
 			}
 			prepareBrowserUpload(sweepCtx, ctx, "")
@@ -136,8 +147,8 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 			pruneFileChanges(ctx, time.Now())
 			sweepStaleUploads(ctx)
 			sweepStalePendingUploads(ctx)
+			pruneThumbnailCache(ctx, thumbnailCacheMax)
 			enqueueChecksumScan(ctx, checksumScanBatch)
-			processChecksumJobs(sweepCtx, ctx, checksumJobsPerTick)
 		}
 	}()
 	return nil
@@ -287,10 +298,11 @@ func (a *App) MCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "files_rename_folder",
-			Description: "Rename or move a virtual folder and all files below it. Args: from, to. Example: from='/work/drafts/' to='/archive/drafts/'.",
+			Description: "Rename or move a virtual folder and all files below it. Args: from, to, merge?. Fails if the destination folder already exists, unless merge=true combines both folders. Example: from='/work/drafts/' to='/archive/drafts/'.",
 			InputSchema: schemaObject(map[string]any{
-				"from": map[string]any{"type": "string"},
-				"to":   map[string]any{"type": "string"},
+				"from":  map[string]any{"type": "string"},
+				"to":    map[string]any{"type": "string"},
+				"merge": map[string]any{"type": "boolean"},
 			}, []string{"from", "to"}),
 			HandlerCtx: a.toolRenameFolderCtx,
 		},
@@ -586,7 +598,6 @@ func (a *App) toolCreateFolderCtx(c context.Context, ctx *sdk.AppCtx, args map[s
 		Folder:      path,
 		ContentType: "application/x-empty",
 		Source:      "system",
-		Visibility:  effectiveVisibility(ctx, ""),
 	}
 	f, existed, err := saveBytes(ctx, pid, in, []byte{})
 	if err != nil {
@@ -629,7 +640,8 @@ func (a *App) toolRenameFolder(ctx *sdk.AppCtx, args map[string]any) (any, error
 	if err != nil {
 		return nil, err
 	}
-	files, err := dbRenameFolder(ctx.AppDB(), pid, from, to)
+	merge, _ := args["merge"].(bool)
+	files, err := dbRenameFolderAuthorized(ctx.AppDB(), pid, from, to, merge, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -640,7 +652,6 @@ func (a *App) toolRenameFolder(ctx *sdk.AppCtx, args map[string]any) (any, error
 		"from":    from,
 		"to":      to,
 		"updated": len(files),
-		"files":   files,
 	}, nil
 }
 
@@ -693,7 +704,7 @@ func (a *App) toolUploadCtx(c context.Context, ctx *sdk.AppCtx, args map[string]
 		ContentType: strArg(args, "content_type"),
 		Tags:        strArrayArg(args, "tags"),
 		Source:      strArg(args, "source"),
-		Visibility:  effectiveVisibility(ctx, strArg(args, "visibility")),
+		Visibility:  strArg(args, "visibility"),
 	}
 	f, existed, err := saveStream(c, ctx, pid, in, bytes.NewReader(body))
 	if err != nil {
@@ -720,7 +731,7 @@ func (a *App) toolGet(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if id == 0 {
 		return nil, errors.New("id required")
 	}
-	f, err := dbGetByID(ctx.AppDB(), pid, id)
+	f, err := dbGetByID(ctx.AppReadDB(), pid, id)
 	if err != nil {
 		return nil, err
 	}
@@ -739,7 +750,7 @@ func (a *App) toolGetURL(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if id == 0 {
 		return nil, errors.New("id required")
 	}
-	f, err := dbGetByID(ctx.AppDB(), pid, id)
+	f, err := dbGetByID(ctx.AppReadDB(), pid, id)
 	if err != nil {
 		return nil, err
 	}
@@ -765,7 +776,7 @@ func (a *App) toolGetURL(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 		delivery = "apteva"
 	}
 	if delivery != "apteva" && delivery != "direct" && delivery != "proxy" {
-		return nil, errors.New("delivery must be one of: apteva, direct, proxy")
+		return nil, badInput(errors.New("delivery must be one of: apteva, direct, proxy"))
 	}
 	disposition := effectiveContentDisposition(requestedDisposition, f.ContentType)
 	options := GetObjectOptions{
@@ -833,7 +844,7 @@ func (a *App) toolGetContent(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 	if id == 0 {
 		return nil, errors.New("id required")
 	}
-	f, err := dbGetByID(ctx.AppDB(), pid, id)
+	f, err := dbGetByID(ctx.AppReadDB(), pid, id)
 	if err != nil {
 		return nil, err
 	}
@@ -887,7 +898,7 @@ func (a *App) toolListFolders(ctx *sdk.AppCtx, args map[string]any) (any, error)
 		return nil, err
 	}
 	parent := normaliseFolder(strArg(args, "parent"))
-	folders, err := dbListChildFolders(ctx.AppDB(), pid, parent)
+	folders, err := dbListChildFolders(ctx.AppReadDB(), pid, parent)
 	if err != nil {
 		return nil, err
 	}
@@ -975,7 +986,7 @@ func (a *App) toolDedupe(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	if hash == "" {
 		return nil, errors.New("sha256 required")
 	}
-	f, err := dbFindBySHA(ctx.AppDB(), pid, hash)
+	f, err := dbFindBySHA(ctx.AppReadDB(), pid, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -1023,10 +1034,10 @@ func (a *App) toolFromURLCtx(c context.Context, ctx *sdk.AppCtx, args map[string
 	}
 	u, err := url.Parse(strArg(args, "url"))
 	if err != nil {
-		return nil, err
+		return nil, badInput(errors.New("invalid url"))
 	}
 	if err = validateImportURL(u); err != nil {
-		return nil, err
+		return nil, badInput(err)
 	}
 	release, err := acquireTransfer(c)
 	if err != nil {
@@ -1037,7 +1048,7 @@ func (a *App) toolFromURLCtx(c context.Context, ctx *sdk.AppCtx, args map[string
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Apteva-Storage/0.11)")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Apteva-Storage)")
 	req.Header.Set("Accept", "*/*")
 	client := importClient(ctx)
 	defer client.CloseIdleConnections()
@@ -1071,7 +1082,9 @@ func (a *App) toolFromURLCtx(c context.Context, ctx *sdk.AppCtx, args map[string
 	}
 	name := strArg(args, "name")
 	if name == "" {
-		name = filepath.Base(u.Path)
+		if name = filepath.Base(u.Path); name == "." || name == "/" {
+			name = u.Hostname()
+		}
 	}
 	in := uploadInput{Name: name, Folder: folder, ContentType: resp.Header.Get("Content-Type"), Tags: strArrayArg(args, "tags"), Source: "imported", Visibility: strArg(args, "visibility")}
 	f, existed, err := saveStream(c, ctx, pid, in, resp.Body)
@@ -1249,7 +1262,7 @@ func (a *App) httpMintSignedURL(w http.ResponseWriter, r *http.Request, id int64
 			httpErr(w, http.StatusNotFound, err.Error())
 			return
 		}
-		httpErr(w, http.StatusInternalServerError, err.Error())
+		httpErr(w, inputStatus(err), err.Error())
 		return
 	}
 	httpJSON(w, out)
@@ -1295,11 +1308,11 @@ func (a *App) httpFromURL(w http.ResponseWriter, r *http.Request) {
 		// Match toolFromURL error semantics: upstream-status / url-required
 		// errors are caller mistakes (400), everything else is a 500.
 		msg := err.Error()
-		if strings.Contains(msg, "url required") || strings.Contains(msg, "status 4") {
+		if strings.Contains(msg, "status 4") {
 			httpErr(w, http.StatusBadRequest, msg)
 			return
 		}
-		httpErr(w, http.StatusInternalServerError, msg)
+		httpErr(w, inputStatus(err), msg)
 		return
 	}
 	httpJSON(w, out)
@@ -1308,6 +1321,10 @@ func (a *App) httpFromURL(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleFolders(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPatch {
 		a.httpRenameFolder(w, r)
+		return
+	}
+	if r.Method == http.MethodDelete {
+		a.httpDeleteFolder(w, r)
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -1326,7 +1343,7 @@ func (a *App) handleFolders(w http.ResponseWriter, r *http.Request) {
 	// the param, behavior is the original "list child folders of
 	// `parent`" — used by the storage-panel UI.
 	if r.URL.Query().Get("format") == "picker" {
-		items, err := dbAllFoldersAsPickerTree(ctx.AppDB(), pid)
+		items, err := dbAllFoldersAsPickerTree(ctx.AppReadDB(), pid)
 		if err != nil {
 			httpErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -1335,7 +1352,7 @@ func (a *App) handleFolders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parent := normaliseFolder(r.URL.Query().Get("parent"))
-	folderDetails, err := dbListChildFolderInfos(ctx.AppDB(), pid, parent)
+	folderDetails, err := dbListChildFolderInfos(ctx.AppReadDB(), pid, parent)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1366,7 +1383,15 @@ func (a *App) httpRenameFolder(w http.ResponseWriter, r *http.Request) {
 	body["_project_id"] = pid
 	out, err := a.toolRenameFolder(ctx, body)
 	if err != nil {
-		httpErr(w, http.StatusBadRequest, err.Error())
+		code := http.StatusBadRequest
+		if errors.Is(err, errFolderExists) {
+			code = http.StatusConflict
+		}
+		httpErr(w, code, err.Error())
+		return
+	}
+	if out.(map[string]any)["updated"] == 0 {
+		httpErr(w, http.StatusNotFound, "folder not found")
 		return
 	}
 	httpJSON(w, out)
@@ -1453,7 +1478,7 @@ func (a *App) httpListOrSearch(w http.ResponseWriter, r *http.Request) {
 			httpErr(w, http.StatusBadRequest, "ids exceeds 500 — chunk and retry")
 			return
 		}
-		out, err := dbGetByIDs(ctx.AppDB(), pid, ids)
+		out, err := dbGetByIDs(ctx.AppReadDB(), pid, ids)
 		if err != nil {
 			httpErr(w, http.StatusInternalServerError, err.Error())
 			return
@@ -1484,7 +1509,7 @@ func (a *App) httpListOrSearch(w http.ResponseWriter, r *http.Request) {
 	if offset < 0 {
 		offset = 0
 	}
-	out, err := dbSearch(ctx.AppDB(), pid, searchOpts{
+	out, err := dbSearch(ctx.AppReadDB(), pid, searchOpts{
 		Q: q.Get("q"), Folder: q.Get("folder"),
 		ContentType: q.Get("content_type"), SHA256: q.Get("sha256"),
 		Tag: q.Get("tag"), Source: q.Get("source"),
@@ -1638,7 +1663,7 @@ func (a *App) httpGetMetadata(w http.ResponseWriter, r *http.Request, id int64) 
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	f, err := dbGetByID(ctx.AppDB(), pid, id)
+	f, err := dbGetByID(ctx.AppReadDB(), pid, id)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1667,9 +1692,9 @@ func (a *App) httpServeContent(w http.ResponseWriter, r *http.Request, id int64,
 	}
 	var f *File
 	if pid != "" {
-		f, err = dbGetByID(ctx.AppDB(), pid, id)
+		f, err = dbGetByID(ctx.AppReadDB(), pid, id)
 	} else {
-		f, err = dbGetByIDAnyProject(ctx.AppDB(), id)
+		f, err = dbGetByIDAnyProject(ctx.AppReadDB(), id)
 	}
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
@@ -1812,9 +1837,9 @@ func (a *App) httpServeProxy(w http.ResponseWriter, r *http.Request, id int64, r
 	}
 	var f *File
 	if pid != "" {
-		f, err = dbGetByID(ctx.AppDB(), pid, id)
+		f, err = dbGetByID(ctx.AppReadDB(), pid, id)
 	} else {
-		f, err = dbGetByIDAnyProject(ctx.AppDB(), id)
+		f, err = dbGetByIDAnyProject(ctx.AppReadDB(), id)
 	}
 	if err != nil {
 		resultLabel = "metadata_error"
@@ -2074,7 +2099,11 @@ func (a *App) httpPatch(w http.ResponseWriter, r *http.Request, id int64) {
 	}
 	f, err := dbUpdate(ctx.AppDB(), pid, id, updates)
 	if err != nil {
-		httpErr(w, http.StatusInternalServerError, err.Error())
+		httpErr(w, inputStatus(err), err.Error())
+		return
+	}
+	if f == nil {
+		httpErr(w, http.StatusNotFound, "file not found")
 		return
 	}
 	httpJSON(w, map[string]any{"file": f})
@@ -2141,6 +2170,9 @@ type uploadInput struct {
 	Tags         []string
 	Source       string
 	Visibility   string
+	// AnyVisibility: the caller did not ask for a visibility, so an identical
+	// file already stored with another one still matches.
+	AnyVisibility bool
 }
 
 // saveBytes writes the bytes to disk, computes sha256, dedupes if a
@@ -2458,7 +2490,7 @@ func dbListChildFolderInfos(db interface {
 		return nil, err
 	}
 	rows, err := db.Query(`WITH descendants AS (
- SELECT substr(folder,length(?)+1) AS suffix,min(created_at) AS created_at,max(updated_at) AS updated_at,count(*) AS file_count,sum(size_bytes) AS size_bytes FROM files
+ SELECT substr(folder,length(?)+1) AS suffix,min(created_at) AS created_at,max(updated_at) AS updated_at,sum(name!='.placeholder') AS file_count,sum(size_bytes) AS size_bytes FROM files
  WHERE project_id=? AND folder>=? AND folder<? AND substr(folder,1,length(?))=? AND folder!=? AND deleted_at IS NULL
  GROUP BY folder
  ), children AS (SELECT substr(suffix,1,instr(suffix,'/')-1) AS child,created_at,updated_at,file_count,size_bytes FROM descendants)
@@ -2485,20 +2517,20 @@ func dbUpdate(db *sql.DB, pid string, id int64, updates map[string]any) (*File, 
 	if raw, ok := updates["folder"].(string); ok {
 		v, e := validateFolder(raw)
 		if e != nil {
-			return nil, e
+			return nil, badInput(e)
 		}
 		updates["folder"] = v
 	}
 	if raw, ok := updates["name"].(string); ok {
 		v, e := validateFilename(raw)
 		if e != nil {
-			return nil, e
+			return nil, badInput(e)
 		}
 		updates["name"] = v
 	}
 	if raw, ok := updates["visibility"].(string); ok {
 		if e := validateVisibility(raw); e != nil {
-			return nil, e
+			return nil, badInput(e)
 		}
 	}
 	allowed := map[string]bool{
@@ -2536,10 +2568,20 @@ func dbUpdate(db *sql.DB, pid string, id int64, updates map[string]any) (*File, 
 }
 
 func dbRenameFolder(db *sql.DB, pid, from, to string) ([]*File, error) {
-	return dbRenameFolderAuthorized(db, pid, from, to, nil)
+	return dbRenameFolderAuthorized(db, pid, from, to, false, nil)
 }
 
-func dbRenameFolderAuthorized(db *sql.DB, pid, from, to string, allow func(string) error) ([]*File, error) {
+var errFolderExists = errors.New("a folder with that name already exists")
+
+// folderTreeSQL matches a folder and everything below it. The range uses the
+// (project_id, folder) index; substr keeps the match exact.
+const folderTreeSQL = `(folder>=? AND folder<? AND substr(folder,1,length(?))=?)`
+
+func folderTreeArgs(folder string) []any {
+	return []any{folder, folder + "\U0010ffff", folder, folder}
+}
+
+func dbRenameFolderAuthorized(db *sql.DB, pid, from, to string, merge bool, allow func(string) error) ([]*File, error) {
 	catalogMu.Lock()
 	defer catalogMu.Unlock()
 	from = normaliseFolder(from)
@@ -2550,7 +2592,7 @@ func dbRenameFolderAuthorized(db *sql.DB, pid, from, to string, allow func(strin
 	}
 	defer tx.Rollback()
 	if allow != nil {
-		rows, e := tx.Query(`SELECT DISTINCT folder FROM files WHERE project_id=? AND deleted_at IS NULL AND substr(folder,1,length(?))=?`, pid, from, from)
+		rows, e := tx.Query(`SELECT DISTINCT folder FROM files WHERE project_id=? AND deleted_at IS NULL AND `+folderTreeSQL, append([]any{pid}, folderTreeArgs(from)...)...)
 		if e != nil {
 			return nil, e
 		}
@@ -2573,6 +2615,18 @@ func dbRenameFolderAuthorized(db *sql.DB, pid, from, to string, allow func(strin
 			return nil, e
 		}
 	}
+	if !merge {
+		// Merging two folders cannot be undone, so it has to be asked for.
+		args := append(append([]any{pid}, folderTreeArgs(to)...), folderTreeArgs(from)...)
+		var taken int
+		e := tx.QueryRow(`SELECT 1 FROM files WHERE project_id=? AND deleted_at IS NULL AND `+folderTreeSQL+` AND NOT `+folderTreeSQL+` LIMIT 1`, args...).Scan(&taken)
+		if e == nil {
+			return nil, errFolderExists
+		}
+		if e != sql.ErrNoRows {
+			return nil, e
+		}
+	}
 	// One set-based update replaces the former SELECT + one UPDATE per
 	// file + one reload per file. RETURNING preserves the response/event
 	// payload without additional database round trips.
@@ -2580,9 +2634,9 @@ func dbRenameFolderAuthorized(db *sql.DB, pid, from, to string, allow func(strin
 		`UPDATE files
 		 SET folder = ? || substr(folder, length(?)+1), updated_at = CURRENT_TIMESTAMP
 		 WHERE project_id = ? AND deleted_at IS NULL
-		   AND (folder = ? OR substr(folder, 1, length(?)) = ?)
+		   AND `+folderTreeSQL+`
 		 RETURNING `+fileSelectColumns,
-		to, from, pid, from, from, from,
+		append([]any{to, from, pid}, folderTreeArgs(from)...)...,
 	)
 	if err != nil {
 		return nil, err
@@ -2723,7 +2777,7 @@ func signingKey() []byte {
 		return ephemeralSigningKey
 	}
 	var key string
-	if err := globalCtx.AppDB().QueryRow(`SELECT value FROM storage_state WHERE key='signing_key'`).Scan(&key); err == nil {
+	if err := globalCtx.AppReadDB().QueryRow(`SELECT value FROM storage_state WHERE key='signing_key'`).Scan(&key); err == nil {
 		return []byte(key)
 	}
 	candidate := uuid.NewString() + uuid.NewString()
@@ -2743,7 +2797,7 @@ func shareGeneration(id int64) string {
 		return "0"
 	}
 	var generation string
-	if err := globalCtx.AppDB().QueryRow(`SELECT project_id||':'||share_generation FROM files WHERE id=? AND deleted_at IS NULL`, id).Scan(&generation); err != nil {
+	if err := globalCtx.AppReadDB().QueryRow(`SELECT project_id||':'||share_generation FROM files WHERE id=? AND deleted_at IS NULL`, id).Scan(&generation); err != nil {
 		return "missing"
 	}
 	return generation

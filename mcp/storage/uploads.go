@@ -134,6 +134,7 @@ type uploadMeta struct {
 	Folder         string           `json:"folder,omitempty"`
 	Tags           []string         `json:"tags,omitempty"`
 	Visibility     string           `json:"visibility,omitempty"`
+	AnyVisibility  bool             `json:"any_visibility,omitempty"`
 	Source         string           `json:"source,omitempty"`
 	DeclaredSize   int64            `json:"declared_size"`
 	DeclaredSHA256 string           `json:"declared_sha256,omitempty"`
@@ -361,7 +362,7 @@ func (a *App) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 	// a different name/folder must still materialise a distinct row.
 	if body.SHA256 != "" {
 		if existing, err := dbFindExact(ctx.AppDB(), pid, strings.ToLower(body.SHA256), body.Folder, body.Filename); err == nil && existing != nil {
-			if _, _, err := compatibleExisting(existing, uploadInput{ContentType: safeResponseContentType(body.ContentType), Visibility: effectiveVisibility(ctx, body.Visibility), Tags: cleanTags(body.Tags)}); err != nil {
+			if _, _, err := compatibleExisting(existing, resolveUploadDefaults(ctx, uploadInput{ContentType: safeResponseContentType(body.ContentType), Visibility: body.Visibility, Tags: cleanTags(body.Tags)})); err != nil {
 				httpErr(w, 409, err.Error())
 				return
 			}
@@ -403,6 +404,7 @@ func (a *App) handleUploadInit(w http.ResponseWriter, r *http.Request) {
 		// in the DB as empty string and renders as "undefined" in the
 		// dashboard. Match the single-shot upload path.
 		Visibility:     effectiveVisibility(ctx, body.Visibility),
+		AnyVisibility:  visibilityOrDefault(body.Visibility) == "",
 		Source:         strings.TrimSpace(body.Source),
 		DeclaredSize:   body.Size,
 		DeclaredSHA256: strings.ToLower(body.SHA256),

@@ -93,7 +93,7 @@ func (a *App) httpBrowse(w http.ResponseWriter, r *http.Request) {
 	offset, _ := strconv.Atoi(q.Get("offset"))
 	// Read pool: a deep page of a large folder sorts the whole folder, and
 	// on the single writer connection that held up every upload meanwhile.
-	page, err := browseFolder(r.Context(), globalCtx.AppReadDB(), pid, folder, limit, max(0, offset), q.Get("sort") == "name_desc")
+	page, err := browseFolder(r.Context(), globalCtx.AppReadDB(), pid, folder, strings.TrimSpace(q.Get("q")), limit, max(0, offset), q.Get("sort"))
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -106,7 +106,49 @@ func (a *App) httpBrowse(w http.ResponseWriter, r *http.Request) {
 	httpJSON(w, page)
 }
 
-func browseFolder(ctx context.Context, db *sql.DB, project, folder string, limit, offset int, descending bool) (browsePage, error) {
+// fileOrders whitelists the sort parameter. Ties fall back to the name.
+var fileOrders = map[string]string{
+	"name_asc":      "name COLLATE storage_natural_name, name COLLATE BINARY, id",
+	"name_desc":     "name COLLATE storage_natural_name DESC, name COLLATE BINARY DESC, id",
+	"size_asc":      "size_bytes, name COLLATE storage_natural_name, id",
+	"size_desc":     "size_bytes DESC, name COLLATE storage_natural_name, id",
+	"modified_asc":  "updated_at, name COLLATE storage_natural_name, id",
+	"modified_desc": "updated_at DESC, name COLLATE storage_natural_name, id",
+}
+
+func compareFolders(sort string) func(a, b FolderInfo) int {
+	field, direction, _ := strings.Cut(sort, "_")
+	return func(a, b FolderInfo) int {
+		cmp := 0
+		switch field {
+		case "size":
+			// The size column shows the file count for folders.
+			cmp = a.FileCount - b.FileCount
+		case "modified":
+			cmp = strings.Compare(a.UpdatedAt, b.UpdatedAt)
+		default:
+			cmp = compareFileNames(a.Name, b.Name)
+			if cmp == 0 {
+				cmp = strings.Compare(a.Name, b.Name)
+			}
+		}
+		if direction == "desc" {
+			cmp = -cmp
+		}
+		if cmp == 0 {
+			return compareFileNames(a.Name, b.Name)
+		}
+		return cmp
+	}
+}
+
+// browseFolder returns one page of a folder, folders first. With a query it
+// returns the matching files in the folder and everything below it instead.
+func browseFolder(ctx context.Context, db *sql.DB, project, folder, query string, limit, offset int, sort string) (browsePage, error) {
+	order, ok := fileOrders[sort]
+	if !ok {
+		sort, order = "name_asc", fileOrders["name_asc"]
+	}
 	result := browsePage{Folders: []FolderInfo{}, Files: []browseFile{}}
 	// One snapshot keeps totals and entries consistent during uploads and deletes.
 	tx, err := db.BeginTx(ctx, nil)
@@ -115,12 +157,20 @@ func browseFolder(ctx context.Context, db *sql.DB, project, folder string, limit
 	}
 	defer tx.Rollback()
 
-	folders, err := dbListChildFolderInfos(tx, project, folder)
-	if err != nil {
-		return result, err
+	var folders []FolderInfo
+	from := " FROM files WHERE project_id = ? AND deleted_at IS NULL AND name != '.placeholder' AND "
+	args := []any{project}
+	if query == "" {
+		if folders, err = dbListChildFolderInfos(tx, project, folder); err != nil {
+			return result, err
+		}
+		from += "folder = ?"
+		args = append(args, folder)
+	} else {
+		from += folderTreeSQL + ` AND name LIKE ? ESCAPE '\'`
+		args = append(append(args, folderTreeArgs(folder)...), "%"+escapeLike(query)+"%")
 	}
-	const directFiles = " FROM files WHERE project_id = ? AND folder = ? AND deleted_at IS NULL AND name != '.placeholder'"
-	if err := tx.QueryRowContext(ctx, "SELECT count(*)"+directFiles, project, folder).Scan(&result.TotalFiles); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT count(*)"+from, args...).Scan(&result.TotalFiles); err != nil {
 		return result, err
 	}
 	result.TotalFolders = len(folders)
@@ -128,15 +178,7 @@ func browseFolder(ctx context.Context, db *sql.DB, project, folder string, limit
 	lastOffset := max(0, result.Total-1) / limit * limit
 	result.Offset = min(offset/limit*limit, lastOffset)
 	if result.Offset < len(folders) {
-		slices.SortFunc(folders, func(a, b FolderInfo) int {
-			if descending {
-				a, b = b, a
-			}
-			if cmp := compareFileNames(a.Name, b.Name); cmp != 0 {
-				return cmp
-			}
-			return strings.Compare(a.Name, b.Name)
-		})
+		slices.SortFunc(folders, compareFolders(sort))
 		result.Folders = folders[result.Offset:min(len(folders), result.Offset+limit)]
 	}
 	remaining := limit - len(result.Folders)
@@ -144,12 +186,8 @@ func browseFolder(ctx context.Context, db *sql.DB, project, folder string, limit
 		return result, nil
 	}
 
-	order := " ORDER BY name COLLATE storage_natural_name, name COLLATE BINARY, id"
-	if descending {
-		order = " ORDER BY name COLLATE storage_natural_name DESC, name COLLATE BINARY DESC, id"
-	}
-	rows, err := tx.QueryContext(ctx, "SELECT "+fileSelectColumns+directFiles+order+" LIMIT ? OFFSET ?",
-		project, folder, remaining, max(0, result.Offset-len(folders)))
+	rows, err := tx.QueryContext(ctx, "SELECT "+fileSelectColumns+from+" ORDER BY "+order+" LIMIT ? OFFSET ?",
+		append(args, remaining, max(0, result.Offset-len(folders)))...)
 	if err != nil {
 		return result, err
 	}

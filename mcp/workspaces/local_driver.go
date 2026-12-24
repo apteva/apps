@@ -7,10 +7,13 @@ package main
 //	<root>/<workload id>/workspace/      what commands see as /workspace
 //	<root>/<workload id>/cache/          what commands see as /cache
 //	<root>/<workload id>/tmp/            TMPDIR
+//	<root>/<workload id>/bin/            the pkg command
 //	<root>/<workload id>/exec/<id>.json  one command's state, <id>.log its output
 //
 // Commands run as the user running Workspaces, inside the OS sandbox, which
-// lets them write only under the workload folder. In container mode (no OS
+// lets them write only workspace/, cache/ and tmp/ and hides the contents of
+// the other workloads. The rest of the folder is Workspaces' own: it reads
+// and writes those files outside the sandbox. In container mode (no OS
 // sandbox inside a container) each workload gets its own unprivileged uid
 // instead: workspace/, cache/ and tmp/ belong to it, everything else under
 // the workload folder stays root-only, and file transfers go through os.Root
@@ -31,6 +34,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
 	"path"
@@ -92,6 +96,9 @@ type localExec struct {
 	Error            string   `json:"error,omitempty"`
 	OutputBytes      int      `json:"output_bytes"`
 	OutputTruncated  bool     `json:"output_truncated"`
+	OutputDropped    int      `json:"output_dropped,omitempty"`
+	PGID             int      `json:"pgid,omitempty"`
+	Background       bool     `json:"background,omitempty"` // finished, but processes it started still run
 	CreatedAt        string   `json:"created_at"`
 	StartedAt        string   `json:"started_at,omitempty"`
 	FinishedAt       string   `json:"finished_at,omitempty"`
@@ -99,10 +106,18 @@ type localExec struct {
 }
 
 type localProc struct {
-	cmd    *exec.Cmd
-	output *cappedFile
-	mu     sync.Mutex
-	reason string // cancelled | timeout, set before the process group is killed
+	cmd     *exec.Cmd
+	pgid    int
+	output  *commandOutput
+	pipe    *os.File      // read end of the command's output
+	drained chan struct{} // closed once every writer closed its end
+	mu      sync.Mutex
+	reason  string // cancelled | timeout, set before the process group is killed
+}
+
+func (p *localProc) close() {
+	_ = p.pipe.Close()
+	p.output.Close()
 }
 
 type localDriver struct {
@@ -110,15 +125,22 @@ type localDriver struct {
 	sandbox sandboxKind
 	network string
 
-	mu      sync.Mutex
-	running map[string]*localProc
-	usage   map[string]localUsage
-	allocMu sync.Mutex // serialises uid allocation
+	mu         sync.Mutex
+	running    map[string]*localProc
+	background map[string]*localProc // finished commands whose children still run
+	usage      map[string]localUsage
+	starts     int
+	allocMu    sync.Mutex // serialises uid allocation
+
+	// stateMu guards changes to workload.json, and keeps a command from
+	// starting in a workload that is being stopped or destroyed.
+	stateMu sync.Mutex
+	keys    map[string]map[string]string // workload id -> idempotency key -> exec id
 
 	maxProcs    int  // RLIMIT_NPROC per workload uid in container mode; 0 = none
 	packagesOff bool // setting local_packages off
 	pkg         pkgService
-	replayed    map[string]bool
+	replayed    map[string]time.Time // when a workload's packages may be checked again
 }
 
 // setLimits applies the process cap and package settings.
@@ -171,7 +193,7 @@ func newLocalDriver(root string, sandbox sandboxKind, network string) *localDriv
 	if real, err := filepath.EvalSymlinks(root); err == nil {
 		root = real
 	}
-	return &localDriver{root: root, sandbox: sandbox, network: network, running: map[string]*localProc{}, usage: map[string]localUsage{}, maxProcs: 512, replayed: map[string]bool{}}
+	return &localDriver{root: root, sandbox: sandbox, network: network, running: map[string]*localProc{}, background: map[string]*localProc{}, usage: map[string]localUsage{}, keys: map[string]map[string]string{}, maxProcs: 512, replayed: map[string]time.Time{}}
 }
 
 // Call runs one operation and decodes its result into out, like CallAppResult.
@@ -203,6 +225,8 @@ func (d *localDriver) Call(tool string, input map[string]any, out any) error {
 		result, err = d.volumeExport(input)
 	case "containers_usage_get":
 		result, err = d.usageGet(input)
+	case "local_files_list":
+		result, err = d.listFiles(input)
 	case "containers_port_set":
 		result, err = d.portSet(input)
 	case "containers_processes":
@@ -277,10 +301,16 @@ func (d *localDriver) run(input map[string]any) (any, error) {
 func (d *localDriver) prepareExec(wl *localWorkload, kind sandboxKind) error {
 	if kind == sandboxContainer {
 		if wl.PkgToken == "" {
-			wl.PkgToken = randomHex(24)
-			if err := d.saveWorkload(wl); err != nil {
+			current, err := d.updateWorkload(wl.ID, func(w *localWorkload) error {
+				if w.PkgToken == "" {
+					w.PkgToken = randomHex(24)
+				}
+				return nil
+			})
+			if err != nil {
 				return err
 			}
+			wl.PkgToken = current.PkgToken
 		}
 		if err := ensureWorkspaceUser(wl.UID, filepath.Join(d.workspaceDir(wl.ID), ".home")); err != nil {
 			return fmt.Errorf("add the workspace user to /etc/passwd: %w", err)
@@ -292,17 +322,15 @@ func (d *localDriver) prepareExec(wl *localWorkload, kind sandboxKind) error {
 // portSet records the preview port of a local workload. There is no port
 // mapping: the process listens on that port on the machine itself.
 func (d *localDriver) portSet(input map[string]any) (any, error) {
-	wl, err := d.loadWorkload(input)
-	if err != nil {
-		return nil, err
-	}
 	port := intIn(input, "container_port", 0)
 	if port < 1 || port > 65535 {
 		return nil, errors.New("container_port must be 1-65535")
 	}
-	wl.Ports = []ContainerPort{{Protocol: "tcp", ContainerPort: port, HostPort: port, BindAddr: "127.0.0.1"}}
-	wl.UpdatedAt = nowUTC()
-	if err := d.saveWorkload(wl); err != nil {
+	wl, err := d.updateWorkload(stringIn(input, "workload_id"), func(w *localWorkload) error {
+		w.Ports = []ContainerPort{{Protocol: "tcp", ContainerPort: port, HostPort: port, BindAddr: "127.0.0.1"}}
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"workload": d.view(wl)}, nil
@@ -407,6 +435,22 @@ func (d *localDriver) saveWorkload(wl *localWorkload) error {
 	return writeJSONFile(filepath.Join(d.workloadDir(wl.ID), "workload.json"), wl)
 }
 
+// updateWorkload changes a workload's saved state without losing a change
+// made at the same time.
+func (d *localDriver) updateWorkload(id string, change func(*localWorkload) error) (*localWorkload, error) {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	wl, err := d.loadWorkload(map[string]any{"workload_id": id})
+	if err != nil {
+		return nil, err
+	}
+	if err := change(wl); err != nil {
+		return nil, err
+	}
+	wl.UpdatedAt = nowUTC()
+	return wl, d.saveWorkload(wl)
+}
+
 func (d *localDriver) getWorkload(input map[string]any) (any, error) {
 	wl, err := d.loadWorkload(input)
 	if err != nil {
@@ -416,18 +460,25 @@ func (d *localDriver) getWorkload(input map[string]any) (any, error) {
 }
 
 func (d *localDriver) setStatus(input map[string]any, status string) (any, error) {
-	wl, err := d.loadWorkload(input)
+	wl, err := d.updateWorkload(stringIn(input, "workload_id"), func(w *localWorkload) error {
+		if w.Status == statusDestroying {
+			return errors.New("workload is being destroyed")
+		}
+		w.Status = status
+		return nil
+	})
 	if err != nil {
-		return nil, err
-	}
-	wl.Status, wl.UpdatedAt = status, nowUTC()
-	if err := d.saveWorkload(wl); err != nil {
 		return nil, err
 	}
 	return map[string]any{"workload": d.view(wl)}, nil
 }
 
 func (d *localDriver) stop(input map[string]any) (any, error) {
+	// Marked first, so no command can start after the others were ended.
+	stopped, err := d.setStatus(input, "stopped")
+	if err != nil {
+		return nil, err
+	}
 	wl, err := d.loadWorkload(input)
 	if err != nil {
 		return nil, err
@@ -437,7 +488,7 @@ func (d *localDriver) stop(input map[string]any) (any, error) {
 		// Also what escaped its process group (setsid, nohup daemons).
 		killUID(wl.UID)
 	}
-	return d.setStatus(input, "stopped")
+	return stopped, nil
 }
 
 func (d *localDriver) destroy(input map[string]any) (any, error) {
@@ -445,47 +496,51 @@ func (d *localDriver) destroy(input map[string]any) (any, error) {
 	if !localWorkloadIDRe.MatchString(id) {
 		return nil, errors.New("workload not found")
 	}
+	dir := d.workloadDir(id)
+	wl, err := d.updateWorkload(id, func(w *localWorkload) error {
+		w.Status = statusDestroying
+		return nil
+	})
 	d.killWorkload(id, "cancelled")
-	if wl, err := d.loadWorkload(input); err == nil && wl.UID > 0 {
+	if err == nil && wl.UID > 0 {
 		killUID(wl.UID)
 		removeWorkspaceUser(wl.UID)
 	}
-	if err := os.RemoveAll(d.workloadDir(id)); err != nil {
+	// workload.json goes last: if anything cannot be removed the workload is
+	// still known, and destroying it again carries on.
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if entry.Name() == "workload.json" {
+			continue
+		}
+		if err := removeTree(filepath.Join(dir, entry.Name())); err != nil {
+			return nil, fmt.Errorf("remove workload files: %w", err)
+		}
+	}
+	if err := os.RemoveAll(dir); err != nil {
 		return nil, err
 	}
 	d.mu.Lock()
 	delete(d.usage, id)
+	delete(d.replayed, id)
 	d.mu.Unlock()
+	d.stateMu.Lock()
+	delete(d.keys, id)
+	d.stateMu.Unlock()
 	return map[string]any{"workload_id": id, "destroyed": true}, nil
 }
 
-// killWorkload stops every running command of a workload and waits briefly
-// for them to exit.
+// killWorkload ends every command of a workload, including what finished
+// commands left running, and waits briefly for them to exit.
 func (d *localDriver) killWorkload(id, reason string) {
-	d.mu.Lock()
-	procs := make([]*localProc, 0)
-	for execID, proc := range d.running {
-		if m := localExecIDRe.FindStringSubmatch(execID); m != nil && localWorkloadPrefix+m[1] == id {
-			procs = append(procs, proc)
-		}
-	}
-	d.mu.Unlock()
-	for _, proc := range procs {
+	for _, proc := range d.procsOf(id) {
 		proc.kill(reason)
 	}
-	deadline := time.Now().Add(localKillGrace + time.Second)
-	for time.Now().Before(deadline) {
-		d.mu.Lock()
-		left := 0
-		for execID := range d.running {
-			if m := localExecIDRe.FindStringSubmatch(execID); m != nil && localWorkloadPrefix+m[1] == id {
-				left++
-			}
-		}
-		d.mu.Unlock()
-		if left == 0 {
-			return
-		}
+	deadline := time.Now().Add(localKillGrace + 2*time.Second)
+	for len(d.procsOf(id)) > 0 && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
@@ -511,8 +566,13 @@ func (d *localDriver) execStart(input map[string]any) (any, error) {
 	}
 	key := stringIn(input, "idempotency_key")
 	if key != "" {
-		if existing := d.findByIdempotency(wl.ID, key); existing != nil {
-			return execResponse(existing), nil
+		d.stateMu.Lock()
+		previous := d.execKeys(wl.ID)[key]
+		d.stateMu.Unlock()
+		if previous != "" {
+			if existing, _, err := d.loadExec(previous); err == nil {
+				return execResponse(existing), nil
+			}
 		}
 	}
 	var argv []string
@@ -530,7 +590,7 @@ func (d *localDriver) execStart(input map[string]any) (any, error) {
 	workingDir := firstNonEmpty(stringIn(input, "working_directory"), "/workspace")
 	paths := d.pathMap(wl.ID)
 	realDir := filepath.Clean(paths.toReal(workingDir))
-	if !withinDir(d.workloadDir(wl.ID), realDir) {
+	if !withinDir(d.workspaceDir(wl.ID), realDir) && !withinDir(d.cacheDir(wl.ID), realDir) {
 		return nil, fmt.Errorf("working_directory %q is outside the workspace", workingDir)
 	}
 	if info, err := os.Stat(realDir); err != nil || !info.IsDir() {
@@ -573,57 +633,123 @@ func (d *localDriver) execStart(input map[string]any) (any, error) {
 		Status: "running", CreatedAt: now, StartedAt: now, UpdatedAt: now,
 	}
 	statePath, logPath, _ := d.execPaths(state.ID)
-	output, err := newCappedFile(logPath, localMaxLogBytes)
+	output, err := newCommandOutput(logPath, localMaxLogBytes)
 	if err != nil {
 		return nil, err
 	}
+	abandon := func() {
+		output.Close()
+		removeOutput(logPath)
+		_ = os.Remove(statePath)
+	}
 	if kind == sandboxContainer {
+		if wl.UID < localUIDBase {
+			abandon()
+			return nil, errors.New("container-mode workload has no uid of its own")
+		}
 		d.replayPackages(wl, output)
+	}
+	// A pipe of our own: exec's built-in one would hold the command open until
+	// every background process it started had closed its output too.
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		abandon()
+		return nil, err
 	}
 	cmd := exec.Command(full[0], full[1:]...)
 	cmd.Dir = realDir
 	cmd.Env = d.commandEnv(wl, kind, paths, env)
-	cmd.Stdout, cmd.Stderr = output, output
+	cmd.Stdout, cmd.Stderr = writer, writer
 	cmd.Stdin = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if kind == sandboxContainer {
-		if wl.UID < localUIDBase {
-			output.Close()
-			return nil, errors.New("container-mode workload has no uid of its own")
-		}
 		// Drops root's supplementary groups too (empty Groups).
 		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(wl.UID), Gid: uint32(wl.UID), Groups: []uint32{}}
 	}
-	if err := cmd.Start(); err != nil {
-		output.Close()
+	proc := &localProc{cmd: cmd, output: output, pipe: reader, drained: make(chan struct{})}
+	response, err := d.launch(wl.ID, state, statePath, proc)
+	writer.Close()
+	if err != nil {
+		reader.Close()
+		abandon()
 		if kind == sandboxContainer && errors.Is(err, fs.ErrPermission) {
 			return nil, fmt.Errorf("start command as the workspace user: %w (the program or a parent of %s may not be reachable by other users)", err, d.root)
 		}
-		return nil, fmt.Errorf("start command: %w", err)
-	}
-	proc := &localProc{cmd: cmd, output: output}
-	if err := writeJSONFile(statePath, state); err != nil {
-		proc.kill("cancelled")
 		return nil, err
 	}
+	go func() {
+		_, _ = io.Copy(output, reader)
+		close(proc.drained)
+	}()
+	go d.wait(state, statePath, proc, time.Duration(timeout)*time.Second)
+	d.mu.Lock()
+	d.starts++
+	prune := d.starts%localPruneEvery == 0
+	d.mu.Unlock()
+	if prune {
+		go d.pruneExecs(wl.ID, localKeepExecs, localKeepLogBytes)
+	}
+	return response, nil
+}
+
+// launch starts the process and records it. It holds stateMu, so a stop or
+// destroy either prevents the start or sees the running command.
+func (d *localDriver) launch(workloadID string, state *localExec, statePath string, proc *localProc) (map[string]any, error) {
+	d.stateMu.Lock()
+	defer d.stateMu.Unlock()
+	wl, err := d.loadWorkload(map[string]any{"workload_id": workloadID})
+	if err != nil {
+		return nil, err
+	}
+	if wl.Status != "running" {
+		return nil, fmt.Errorf("workload is %s; start it first", wl.Status)
+	}
+	if err := proc.cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start command: %w", err)
+	}
+	proc.pgid = proc.cmd.Process.Pid
+	state.PGID = proc.pgid
+	// Registered before its state is on disk: loadExec takes a running state
+	// without a process as lost.
 	d.mu.Lock()
 	d.running[state.ID] = proc
 	d.mu.Unlock()
-	go d.wait(state, statePath, proc, time.Duration(timeout)*time.Second)
+	if err := writeJSONFile(statePath, state); err != nil {
+		proc.kill("cancelled")
+		go func() { _ = proc.cmd.Wait() }()
+		d.mu.Lock()
+		delete(d.running, state.ID)
+		d.mu.Unlock()
+		return nil, err
+	}
+	if state.IdempotencyKey != "" {
+		d.execKeys(workloadID)[state.IdempotencyKey] = state.ID
+	}
 	return execResponse(state), nil
 }
 
+// wait records how a command ended. The command is over when its own process
+// exits; what it left running in the background is followed separately.
 func (d *localDriver) wait(state *localExec, statePath string, proc *localProc, timeout time.Duration) {
 	timer := time.AfterFunc(timeout, func() { proc.kill("timeout") })
 	err := proc.cmd.Wait()
 	timer.Stop()
-	proc.output.Close()
 	proc.mu.Lock()
 	reason := proc.reason
 	proc.mu.Unlock()
+	grace := outputDrainGrace
+	if reason != "" {
+		grace = localKillGrace + time.Second // its whole group is being ended
+	}
+	select {
+	case <-proc.drained:
+	case <-time.After(grace):
+	}
 	now := nowUTC()
 	state.FinishedAt, state.UpdatedAt = now, now
-	state.OutputBytes, state.OutputTruncated = proc.output.Written(), proc.output.Truncated()
+	state.OutputBytes, state.OutputDropped = proc.output.Written(), proc.output.Dropped()
+	state.OutputTruncated = state.OutputDropped > 0
+	state.Background = groupAlive(proc.pgid)
 	if ps := proc.cmd.ProcessState; ps != nil && ps.ExitCode() >= 0 {
 		code := ps.ExitCode()
 		state.ExitCode = &code
@@ -642,27 +768,32 @@ func (d *localDriver) wait(state *localExec, statePath string, proc *localProc, 
 			state.ErrorCode, state.Error = "wait_failed", err.Error()
 		}
 	}
-	_ = writeJSONFile(statePath, state)
+	if err := writeJSONFile(statePath, state); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("[workspaces] record result of %s: %v", state.ID, err)
+	}
 	d.mu.Lock()
+	if state.Background {
+		d.background[state.ID] = proc
+	}
 	delete(d.running, state.ID)
 	d.mu.Unlock()
+	if state.Background {
+		d.followBackground(*state, statePath, proc)
+	} else {
+		proc.close()
+	}
 }
 
+// kill ends the command's process group: politely first, then by force.
 func (p *localProc) kill(reason string) {
 	p.mu.Lock()
 	if p.reason == "" {
 		p.reason = reason
 	}
 	p.mu.Unlock()
-	if p.cmd.Process == nil {
-		return
+	if p.pgid > 1 {
+		go endGroup(p.pgid)
 	}
-	pgid := p.cmd.Process.Pid
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
-	go func() {
-		time.Sleep(localKillGrace)
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
-	}()
 }
 
 func (d *localDriver) loadExec(execID string) (*localExec, string, error) {
@@ -670,51 +801,39 @@ func (d *localDriver) loadExec(execID string) (*localExec, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	raw, err := os.ReadFile(statePath)
+	state, err := readExecState(statePath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, "", errors.New("execution not found")
 	}
 	if err != nil {
 		return nil, "", err
 	}
-	var state localExec
-	if err := json.Unmarshal(raw, &state); err != nil {
-		return nil, "", err
+	if commandTerminal(state.Status) {
+		return state, logPath, nil
 	}
-	if state.Status == "running" || state.Status == "cancelling" {
-		d.mu.Lock()
-		proc := d.running[execID]
-		d.mu.Unlock()
-		if proc == nil {
-			// Workspaces restarted while the command ran: its result is lost.
-			state.Status, state.ErrorCode = "failed", "runtime_restarted"
-			state.Error = "Workspaces restarted while this command was running; its result was lost"
-			state.FinishedAt, state.UpdatedAt = nowUTC(), nowUTC()
-			_ = writeJSONFile(statePath, &state)
-		} else {
-			state.OutputBytes, state.OutputTruncated = proc.output.Written(), proc.output.Truncated()
-			proc.mu.Lock()
-			if proc.reason != "" {
-				state.Status = "cancelling"
-			}
-			proc.mu.Unlock()
+	d.mu.Lock()
+	proc := d.running[execID]
+	d.mu.Unlock()
+	if proc == nil {
+		// Either it finished between the two reads, and the file now says so,
+		// or Workspaces restarted while it ran and its result is lost.
+		if state, err = readExecState(statePath); err != nil {
+			return nil, "", errors.New("execution not found")
 		}
+		if !commandTerminal(state.Status) {
+			markLost(state)
+			_ = writeJSONFile(statePath, state)
+		}
+		return state, logPath, nil
 	}
-	return &state, logPath, nil
-}
-
-func (d *localDriver) findByIdempotency(workloadID, key string) *localExec {
-	entries, _ := os.ReadDir(filepath.Join(d.workloadDir(workloadID), "exec"))
-	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		state, _, err := d.loadExec(strings.TrimSuffix(entry.Name(), ".json"))
-		if err == nil && state.IdempotencyKey == key {
-			return state
-		}
+	state.OutputBytes, state.OutputDropped = proc.output.Written(), proc.output.Dropped()
+	state.OutputTruncated = state.OutputDropped > 0
+	proc.mu.Lock()
+	if proc.reason != "" {
+		state.Status = "cancelling"
 	}
-	return nil
+	proc.mu.Unlock()
+	return state, logPath, nil
 }
 
 func execResponse(state *localExec) map[string]any {
@@ -739,11 +858,17 @@ func (d *localDriver) execLogs(input map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := os.ReadFile(logPath)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	dropped := state.OutputDropped
+	d.mu.Lock()
+	if proc := d.background[state.ID]; proc != nil {
+		dropped, state.OutputBytes = proc.output.Dropped(), proc.output.Written()
+	}
+	d.mu.Unlock()
+	raw, truncated, err := readOutputTail(logPath, maxLogReadBytes, dropped)
+	if err != nil {
 		return nil, err
 	}
-	logs := d.pathMap(state.WorkloadID).toVirtual(string(raw))
+	logs := d.pathMap(state.WorkloadID).toVirtual(raw)
 	if tail := intIn(input, "tail", 0); tail > 0 {
 		lines := strings.SplitAfter(logs, "\n")
 		if len(lines) > 0 && lines[len(lines)-1] == "" {
@@ -751,11 +876,12 @@ func (d *localDriver) execLogs(input map[string]any) (any, error) {
 		}
 		if len(lines) > tail {
 			logs = strings.Join(lines[len(lines)-tail:], "")
+			truncated = true
 		}
 	}
 	return map[string]any{
 		"execution_id": state.ID, "status": state.Status, "logs": logs,
-		"output_bytes": state.OutputBytes, "output_truncated": state.OutputTruncated,
+		"output_bytes": state.OutputBytes, "output_truncated": truncated,
 	}, nil
 }
 
@@ -1056,7 +1182,9 @@ func (d *localDriver) volumeExport(input map[string]any) (any, error) {
 // "rel/..." for a path, "./..." for the volume root. Symlinks are archived as
 // links, never followed, and every read goes through root.
 func packTarGz(root *os.Root, rel string, maxBytes int) ([]byte, error) {
-	var buffer bytes.Buffer
+	buffer := limitedBuffer{limit: maxBytes}
+	var expanded int64
+	files := 0
 	gz := gzip.NewWriter(&buffer)
 	tw := tar.NewWriter(gz)
 	entryName := func(current string, dir bool) string {
@@ -1079,6 +1207,14 @@ func packTarGz(root *os.Root, rel string, maxBytes int) ([]byte, error) {
 		return name
 	}
 	add := func(current string, info fs.FileInfo) error {
+		if files++; files > localMaxArchiveFiles {
+			return fmt.Errorf("archive exceeds file limit of %d", localMaxArchiveFiles)
+		}
+		if info.Mode().IsRegular() {
+			if expanded += info.Size(); expanded > localMaxExpandedBytes {
+				return fmt.Errorf("archive exceeds expanded size limit of %d bytes", localMaxExpandedBytes)
+			}
+		}
 		link := ""
 		if info.Mode()&fs.ModeSymlink != 0 {
 			var err error
@@ -1096,7 +1232,7 @@ func packTarGz(root *os.Root, rel string, maxBytes int) ([]byte, error) {
 			return err
 		}
 		if info.Mode().IsRegular() {
-			file, err := root.OpenFile(filepath.FromSlash(current), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+			file, err := root.OpenFile(filepath.FromSlash(current), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				return err
 			}
@@ -1105,9 +1241,6 @@ func packTarGz(root *os.Root, rel string, maxBytes int) ([]byte, error) {
 			if err != nil {
 				return err
 			}
-		}
-		if buffer.Len() > maxBytes {
-			return fmt.Errorf("archive exceeds compressed size limit of %d bytes", maxBytes)
 		}
 		return nil
 	}
@@ -1137,10 +1270,21 @@ func packTarGz(root *os.Root, rel string, maxBytes int) ([]byte, error) {
 	if err := gz.Close(); err != nil {
 		return nil, err
 	}
-	if buffer.Len() > maxBytes {
-		return nil, fmt.Errorf("archive exceeds compressed size limit of %d bytes", maxBytes)
-	}
 	return buffer.Bytes(), nil
+}
+
+// limitedBuffer fails as soon as it would pass its limit, so an oversized
+// folder is refused early instead of being read to the end.
+type limitedBuffer struct {
+	bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if b.Len()+len(p) > b.limit {
+		return 0, fmt.Errorf("archive exceeds compressed size limit of %d bytes", b.limit)
+	}
+	return b.Buffer.Write(p)
 }
 
 func (d *localDriver) usageGet(input map[string]any) (any, error) {
@@ -1259,13 +1403,6 @@ func noSymlinkBetween(base, target string) error {
 	return nil
 }
 
-func removeIfLink(target string) error {
-	if info, err := os.Lstat(target); err == nil && info.Mode()&fs.ModeSymlink != 0 {
-		return os.Remove(target)
-	}
-	return nil
-}
-
 func cleanVolumePath(value string) (string, error) {
 	value = strings.TrimSpace(value)
 	if value == "" || value == "." {
@@ -1311,71 +1448,27 @@ func checkArchiveLink(entry, target string, symbolic bool) error {
 
 // --- small helpers ---------------------------------------------------------
 
-type cappedFile struct {
-	mu        sync.Mutex
-	file      *os.File
-	limit     int
-	written   int
-	truncated bool
-}
-
-func newCappedFile(name string, limit int) (*cappedFile, error) {
-	file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	return &cappedFile{file: file, limit: limit}, nil
-}
-
-func (c *cappedFile) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	n := len(p)
-	c.written += n
-	if room := c.limit - (c.written - n); room < len(p) {
-		c.truncated = true
-		if room <= 0 {
-			return n, nil
-		}
-		p = p[:room]
-	}
-	if c.file != nil {
-		_, _ = c.file.Write(p)
-	}
-	return n, nil
-}
-
-func (c *cappedFile) Written() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.written
-}
-
-func (c *cappedFile) Truncated() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.truncated
-}
-
-func (c *cappedFile) Close() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.file != nil {
-		_ = c.file.Close()
-		c.file = nil
-	}
-}
-
 func writeJSONFile(name string, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	tmp := name + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	// A new, unpredictable file (mode 0600): never one that is already there.
+	tmp, err := os.CreateTemp(filepath.Dir(name), filepath.Base(name)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, name)
+	_, err = tmp.Write(raw)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), name)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
 func remarshal(in any, out any) error {
