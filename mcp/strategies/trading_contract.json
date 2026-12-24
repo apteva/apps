@@ -3,6 +3,7 @@
   "app_only_tools": [
     "contract_sync",
     "hedge_sync",
+    "venue_sync",
     "paper_risk_publish",
     "backtest_market_step",
     "fills_feed",

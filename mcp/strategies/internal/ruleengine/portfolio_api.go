@@ -86,3 +86,10 @@ func (b *hedgeBook) PaperTargetsContext(ctx stdctx.Context, frames []PaperFrame,
 	plan.Checkpoint = hedgeDigest(b)
 	return sealPaper(plan)
 }
+
+// SealPacket and OpenPacket expose Trading's compressed exchange format to the
+// other paper engines in this app.
+func SealPacket(v any) ([]byte, error) { return sealPaper(v) }
+func OpenPacket(blob []byte, out any, maxBytes int64) error {
+	return openPaper(blob, out, maxBytes)
+}

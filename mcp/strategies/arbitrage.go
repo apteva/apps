@@ -1,0 +1,287 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	sdk "github.com/apteva/app-sdk"
+	rules "github.com/apteva/apps/mcp/strategies/internal/ruleengine"
+	arb "github.com/apteva/apps/mcp/strategies/internal/venuearb"
+)
+
+// Entry-level taker fees in basis points. Venues change these and they depend
+// on volume and region, so every spec can override them.
+var defaultVenueFees = map[string]float64{
+	"binance:spot": 10, "binance:perp": 5, "bybit:spot": 10, "bybit:perp": 5.5, "okx:spot": 10, "okx:perp": 5,
+	"hyperliquid:perp": 4.5, "kraken:spot": 40, "coinbase:spot": 60, "bitflyer:spot": 15, "upbit:spot": 5,
+	// A swap quote already includes the pool fee.
+	"uniswap-base:swap": 0,
+}
+
+func venueFees(extra map[string]float64) map[string]float64 {
+	out := map[string]float64{}
+	for k, v := range defaultVenueFees {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
+var arbitrageSlot = make(chan struct{}, 1)
+
+func arbitrageTick(ctx context.Context, app *sdk.AppCtx) error {
+	if sdk.CurrentEnvironmentID() != "" {
+		return nil
+	}
+	pid, err := resolveProjectFromArgs(nil)
+	if err != nil {
+		return nil
+	}
+	select {
+	case arbitrageSlot <- struct{}{}:
+		defer func() { <-arbitrageSlot }()
+	default:
+		return nil
+	}
+	return processArbitrage(ctx, func(args map[string]any, out any) error {
+		args["_project_id"] = pid
+		return callTrading(app, "venue_sync", args, out)
+	})
+}
+
+// processArbitrage evaluates books until nothing is due or the tick is spent.
+func processArbitrage(ctx context.Context, rpc paperRPC) error {
+	stop := time.Now().Add(8 * time.Second)
+	// One broken book must not keep the others from running.
+	skip, problems := []string{}, []error{}
+	for time.Now().Before(stop) {
+		var next struct {
+			State *arb.VenueBook `json:"state"`
+		}
+		if err := rpc(map[string]any{"action": "next", "skip": skip}, &next); err != nil {
+			return errors.Join(append(problems, err)...)
+		}
+		if next.State == nil {
+			break
+		}
+		if err := advanceArbitrage(ctx, next.State, rpc); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			problems = append(problems, fmt.Errorf("%s: %w", next.State.Book, err))
+			skip = append(skip, next.State.Book)
+		}
+	}
+	return errors.Join(problems...)
+}
+
+func advanceArbitrage(ctx context.Context, b *arb.VenueBook, rpc paperRPC) error {
+	revision := b.Revision
+	call := func(action string, args map[string]any, out any) error {
+		args["action"], args["book"], args["revision"] = action, b.Book, revision
+		return rpc(args, out)
+	}
+	fail := func(err error) error {
+		var ack map[string]any
+		return errors.Join(err, call("fail", map[string]any{"message": err.Error()}, &ack))
+	}
+	if b.Model != arb.VenueModel {
+		return fail(fmt.Errorf("Trading uses %s and Strategies uses %s; update both apps", b.Model, arb.VenueModel))
+	}
+	var tape struct {
+		Data []byte `json:"data"`
+	}
+	if err := call("tape", map[string]any{}, &tape); err != nil {
+		return err
+	}
+	var frames []arb.VenueFrame
+	if err := rules.OpenPacket(tape.Data, &frames, 64<<20); err != nil {
+		return fail(err)
+	}
+	if len(frames) == 0 {
+		return nil
+	}
+	plan, err := arb.Run(ctx, b, frames)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err() // a shutdown is not a fault of the book
+		}
+		return fail(err)
+	}
+	blob, err := rules.SealPacket(plan)
+	if err != nil {
+		return fail(err)
+	}
+	var ack struct{ Committed bool }
+	if err := call("commit", map[string]any{"data": base64.StdEncoding.EncodeToString(blob)}, &ack); err != nil {
+		if strings.Contains(err.Error(), "stale revision") {
+			return nil // paused or changed meanwhile; the next tick rereads it
+		}
+		return fail(err)
+	}
+	if !ack.Committed {
+		return errors.New("Trading did not confirm the paper commit")
+	}
+	return nil
+}
+
+func decodeStrict(v any, out any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(out)
+}
+
+func arbitrageAction(app *sdk.AppCtx, args map[string]any) (any, error) {
+	if sdk.CurrentEnvironmentID() != "" {
+		return nil, errors.New("arbitrage books are unavailable in replay environments")
+	}
+	pid, err := resolveProjectFromArgs(args)
+	if err != nil {
+		return nil, err
+	}
+	action := strArg(args, "action")
+	req := map[string]any{"action": action, "book": strArg(args, "book"), "_project_id": pid}
+	switch action {
+	case "scan":
+		var c struct {
+			Notional float64            `json:"notional_usd"`
+			Horizon  float64            `json:"horizon_hours"`
+			Fees     map[string]float64 `json:"fee_bps"`
+		}
+		if args["config"] != nil {
+			if err := decodeStrict(args["config"], &c); err != nil {
+				return nil, err
+			}
+		}
+		if c.Notional == 0 {
+			c.Notional = 1000
+		}
+		if c.Horizon == 0 {
+			c.Horizon = 72
+		}
+		if !finite(c.Notional) || !finite(c.Horizon) || c.Notional < 10 || c.Notional > 1e7 || c.Horizon <= 0 || c.Horizon > 2160 {
+			return nil, errors.New("notional_usd must be 10 to 10000000 and horizon_hours up to 2160")
+		}
+		for k, v := range c.Fees {
+			if !finite(v) || v < 0 || v > 500 {
+				return nil, fmt.Errorf("invalid fee for %s", k)
+			}
+		}
+		var latest struct{ Frame *arb.VenueFrame }
+		req["action"] = "latest"
+		if err := callTrading(app, "venue_sync", req, &latest); err != nil {
+			return nil, err
+		}
+		if latest.Frame == nil {
+			return map[string]any{"opportunities": []any{}, "note": "nothing recorded yet; turn on recording first"}, nil
+		}
+		fees := venueFees(c.Fees)
+		found, err := arb.Scan(*latest.Frame, fees, c.Notional, c.Horizon)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"at": latest.Frame.At, "age_seconds": int(time.Since(latest.Frame.At).Seconds()), "opportunities": found, "notional_usd": c.Notional, "horizon_hours": c.Horizon, "fee_bps": fees,
+			"note": "Net is after fees, spread, visible depth and network cost. It excludes transfers, delays and failed legs, which only a book models."}, nil
+	case "start", "backtest", "replay":
+		var spec arb.VenueSpec
+		if err := decodeStrict(args["spec"], &spec); err != nil {
+			return nil, err
+		}
+		spec.Fees = venueFees(spec.Fees)
+		if err := spec.Normalize(); err != nil {
+			return nil, err
+		}
+		// Keep only the fees this book can use, so the record stays readable.
+		used := map[string]float64{}
+		for _, k := range spec.Markets() {
+			m, _ := arb.ParseVenueMarket(k)
+			used[m.Venue+":"+m.Kind] = spec.Fees[m.Venue+":"+m.Kind]
+		}
+		spec.Fees = used
+		req["action"], req["spec"] = "create", spec
+		req["mode"] = map[string]string{"start": "forward", "backtest": "history", "replay": "replay"}[action]
+		req["start"], req["end"] = strArg(args, "start"), strArg(args, "end")
+	case "record":
+		if args["config"] != nil {
+			req["config"] = args["config"]
+		}
+	case "events":
+		req["after"] = int64Arg(args, "after", 0)
+	case "catalog", "stop_recording", "status", "latest", "list", "get", "equity", "pause", "resume":
+	default:
+		return nil, errors.New("invalid arbitrage action")
+	}
+	var out map[string]any
+	if err := callTrading(app, "venue_sync", req, &out); err != nil {
+		return nil, err
+	}
+	if action == "catalog" {
+		out["fee_bps"] = defaultVenueFees
+	}
+	return out, nil
+}
+
+func arbitrageTool() sdk.Tool {
+	props := map[string]any{"after": map[string]any{"type": "integer"}, "spec": map[string]any{"type": "object"}, "config": map[string]any{"type": "object"}}
+	for _, k := range []string{"action", "book", "start", "end"} {
+		props[k] = map[string]any{"type": "string"}
+	}
+	return sdk.Tool{Name: "strategy_arbitrage", Description: `Paper only; no order can reach a real venue. Find and test price or funding differences between crypto venues. Market keys look like binance:perp:BTC-USDT, bitflyer:spot:BTC-JPY or uniswap-base:swap:ETH-USDC.
+Actions: catalog (venues, default fees); record (config {markets, interval_seconds, retain_days}, omit for defaults) and stop_recording; status; scan (config {notional_usd, horizon_hours, fee_bps}) ranks current differences after costs; backtest (funding policy only, start and exclusive end as YYYY-MM-DD, up to 90 days, hourly prices with settled funding); replay (either policy, RFC 3339 start and end inside recorded data); start (live paper); list, get, events, equity, pause (closes first), resume.
+spec: policy funding (long one perpetual, short another) or gap (buy on one venue, sell inventory held on the other); accounts [{venue, currency, amount}] with separate balances per venue; routes [{name, a, b}]; notional_usd; entry_bps, exit_bps; horizon_hours, smoothing_hours, min_hold_hours, max_hold_hours, cooldown_minutes; max_open; lanes [{from, to, currency, to_currency, fee_flat, fee_bps, minutes, min, max}] for transfers; fee_bps {"venue:kind": taker}; latency_ms, leg_delay_ms, max_quote_age_ms, max_slippage_bps, max_attempts; leg_failure_pct and seed to inject failed legs; initial_margin, maintenance_margin, max_loss_pct.
+Profit is measured against holding the starting accounts.`, InputSchema: schemaObject(props, []string{"action"}), HandlerCtx: func(_ context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+		return arbitrageAction(app, args)
+	}}
+}
+
+func arbitrageHTTP(w http.ResponseWriter, r *http.Request) {
+	pid, err := resolveProjectFromRequest(r)
+	if err != nil {
+		httpErr(w, 400, err.Error())
+		return
+	}
+	args := map[string]any{}
+	switch r.Method {
+	case http.MethodGet:
+		args["action"] = "list"
+		for _, k := range []string{"action", "book"} {
+			if v := r.URL.Query().Get(k); v != "" {
+				args[k] = v
+			}
+		}
+		switch strArg(args, "action") {
+		case "catalog", "status", "latest", "scan", "list", "get", "events", "equity":
+		default:
+			httpErr(w, 405, "POST required")
+			return
+		}
+	case http.MethodPost:
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&args) != nil || args == nil {
+			httpErr(w, 400, "invalid arbitrage request")
+			return
+		}
+	default:
+		httpErr(w, 405, "GET or POST required")
+		return
+	}
+	args["_project_id"] = pid
+	out, err := arbitrageAction(globalCtx, args)
+	if err != nil {
+		httpErr(w, 400, err.Error())
+		return
+	}
+	httpJSON(w, 200, out)
+}

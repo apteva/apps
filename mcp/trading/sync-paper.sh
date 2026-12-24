@@ -9,3 +9,7 @@ for f in hedge paper_types paper_protocol; do
     sed '1s/package main/package ruleengine/' "$f.go"
   } > "$target"
 done
+# Multi-venue books share the same rule: one kernel, two copies.
+{ echo '// Code generated from Trading by sync-paper.sh. DO NOT EDIT.'
+  sed '1s/package main/package venuearb/' venue_core.go
+} > ../strategies/internal/venuearb/generated_core.go
