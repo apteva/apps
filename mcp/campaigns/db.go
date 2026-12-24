@@ -81,19 +81,19 @@ func dbCampaignGet(db *sql.DB, pid string, id int64) (*Campaign, error) {
 				COALESCE(job_ids,''),
 				created_at, updated_at,
 				COALESCE(started_at,''), COALESCE(completed_at,''),
-				COALESCE(archived_at,''), COALESCE(error,'')
+				COALESCE(archived_at,''), COALESCE(error,''), bounce_guard_off
 		 FROM campaigns WHERE project_id = ? AND id = ?`,
 		pid, id,
 	)
 	c := &Campaign{}
 	var listID, segmentID sql.NullInt64
-	var openT, clickT int
+	var openT, clickT, guardOff int
 	if err := row.Scan(&c.ID, &c.Name, &c.Description, &c.Status, &c.Channel,
 		&c.SenderAddress, &c.Subject, &c.BodyText, &c.BodyHTML, &c.TemplateName,
 		&listID, &segmentID, &c.ScheduleKind, &c.ScheduledAt,
 		&c.BatchSize, &c.TickIntervalSeconds,
 		&openT, &clickT, &c.JobIDs,
-		&c.CreatedAt, &c.UpdatedAt, &c.StartedAt, &c.CompletedAt, &c.ArchivedAt, &c.Error); err != nil {
+		&c.CreatedAt, &c.UpdatedAt, &c.StartedAt, &c.CompletedAt, &c.ArchivedAt, &c.Error, &guardOff); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -109,6 +109,8 @@ func dbCampaignGet(db *sql.DB, pid string, id int64) (*Campaign, error) {
 	}
 	c.OpenTracking = openT != 0
 	c.ClickTracking = clickT != 0
+	c.BounceGuardOff = guardOff != 0
+	stampCampaign(c)
 	return c, nil
 }
 
@@ -137,7 +139,7 @@ func dbCampaignsList(db *sql.DB, pid, status, channel string, includeArchived bo
 				COALESCE(job_ids,''),
 				created_at, updated_at,
 				COALESCE(started_at,''), COALESCE(completed_at,''),
-				COALESCE(archived_at,''), COALESCE(error,'')
+				COALESCE(archived_at,''), COALESCE(error,''), bounce_guard_off
 		 FROM campaigns WHERE `+strings.Join(where, " AND ")+
 			` ORDER BY COALESCE(scheduled_at, updated_at) DESC, id DESC`,
 		args...,
@@ -150,14 +152,14 @@ func dbCampaignsList(db *sql.DB, pid, status, channel string, includeArchived bo
 	for rows.Next() {
 		c := &Campaign{}
 		var listID, segmentID sql.NullInt64
-		var openT, clickT int
+		var openT, clickT, guardOff int
 		if err := rows.Scan(&c.ID, &c.Name, &c.Description, &c.Status, &c.Channel,
 			&c.SenderAddress, &c.Subject, &c.BodyText, &c.BodyHTML, &c.TemplateName,
 			&listID, &segmentID, &c.ScheduleKind, &c.ScheduledAt,
 			&c.BatchSize, &c.TickIntervalSeconds,
 			&openT, &clickT, &c.JobIDs,
-			&c.CreatedAt, &c.UpdatedAt, &c.StartedAt, &c.CompletedAt, &c.ArchivedAt, &c.Error); err != nil {
-			continue
+			&c.CreatedAt, &c.UpdatedAt, &c.StartedAt, &c.CompletedAt, &c.ArchivedAt, &c.Error, &guardOff); err != nil {
+			return nil, err
 		}
 		if listID.Valid {
 			v := listID.Int64
@@ -169,9 +171,11 @@ func dbCampaignsList(db *sql.DB, pid, status, channel string, includeArchived bo
 		}
 		c.OpenTracking = openT != 0
 		c.ClickTracking = clickT != 0
+		c.BounceGuardOff = guardOff != 0
+		stampCampaign(c)
 		out = append(out, c)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func dbCampaignUpdate(db *sql.DB, pid string, id int64, patch map[string]any) (*Campaign, error) {
@@ -185,6 +189,16 @@ func dbCampaignUpdate(db *sql.DB, pid string, id int64, patch map[string]any) (*
 		"tick_interval_seconds": true,
 		"open_tracking":         true,
 		"click_tracking":        true,
+	}
+	if v, ok := patch["name"]; ok {
+		if s, _ := v.(string); strings.TrimSpace(s) == "" {
+			return nil, errors.New("name required")
+		}
+	}
+	if v, ok := patch["channel"]; ok {
+		if s, _ := v.(string); !validChannel(s) {
+			return nil, fmt.Errorf("channel must be one of email, sms, whatsapp; got %v", v)
+		}
 	}
 	sets := []string{}
 	args := []any{}
@@ -266,6 +280,45 @@ func dbCampaignSetStatus(db *sql.DB, pid string, id int64, status, errMsg string
 	return dbCampaignGet(db, pid, id)
 }
 
+// dbCampaignTransition moves a campaign only if it is still in one of the
+// expected states, and reports whether it did. Pause, cancel and archive can
+// arrive in the middle of a batch, so writers must not assume.
+func dbCampaignTransition(db *sql.DB, pid string, id int64, from []string, to, errMsg string, started, completed bool) (bool, error) {
+	set := "status = ?, error = ?, updated_at = CURRENT_TIMESTAMP"
+	args := []any{to, nullStr(errMsg)}
+	if started {
+		set += ", started_at = CURRENT_TIMESTAMP, completed_at = NULL"
+	}
+	if completed {
+		set += ", completed_at = CURRENT_TIMESTAMP"
+	}
+	args = append(args, pid, id)
+	for _, s := range from {
+		args = append(args, s)
+	}
+	res, err := db.Exec(`UPDATE campaigns SET `+set+` WHERE project_id = ? AND id = ? AND archived_at IS NULL
+		AND status IN (?`+strings.Repeat(", ?", len(from)-1)+`)`, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func dbCampaignIsSending(db *sql.DB, pid string, id int64) (bool, error) {
+	var n int
+	err := db.QueryRow(`SELECT COUNT(*) FROM campaigns WHERE project_id = ? AND id = ?
+		AND status = 'sending' AND archived_at IS NULL`, pid, id).Scan(&n)
+	return n > 0, err
+}
+
+// stampCampaign marks SQLite's zoneless timestamps as UTC.
+func stampCampaign(c *Campaign) {
+	for _, s := range []*string{&c.CreatedAt, &c.UpdatedAt, &c.StartedAt, &c.CompletedAt, &c.ArchivedAt} {
+		*s = utcStamp(*s)
+	}
+}
+
 func dbCampaignSetJobIDs(db *sql.DB, pid string, id int64, jobIDs string) error {
 	_, err := db.Exec(
 		`UPDATE campaigns SET job_ids = ?, updated_at = CURRENT_TIMESTAMP
@@ -342,7 +395,7 @@ func dbRecipientClaimBatch(db *sql.DB, pid string, campaignID int64, batch int) 
 		 WHERE id IN (
 		   SELECT id FROM campaign_recipients
 		   WHERE campaign_id = ? AND project_id = ? AND status = 'pending'
-		   ORDER BY id LIMIT ?
+		   ORDER BY attempt_count, id LIMIT ?
 		 )
 		 RETURNING id, contact_id, address, attempt_count`,
 		campaignID, pid, batch,
@@ -354,11 +407,12 @@ func dbRecipientClaimBatch(db *sql.DB, pid string, campaignID int64, batch int) 
 	out := []Recipient{}
 	for rows.Next() {
 		r := Recipient{CampaignID: campaignID, Status: RecipSending}
-		if err := rows.Scan(&r.ID, &r.ContactID, &r.Address, &r.AttemptCount); err == nil {
-			out = append(out, r)
+		if err := rows.Scan(&r.ID, &r.ContactID, &r.Address, &r.AttemptCount); err != nil {
+			return nil, err
 		}
+		out = append(out, r)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func dbRecipientMarkSent(db *sql.DB, pid string, recipID, messagingID int64) error {
@@ -381,11 +435,63 @@ func dbRecipientMarkFailed(db *sql.DB, pid string, recipID int64, msg string) er
 	return err
 }
 
+func dbRecipientMarkFailedMessage(db *sql.DB, pid string, recipID, messagingID int64, msg string) error {
+	_, err := db.Exec(
+		`UPDATE campaign_recipients SET status = 'failed', messaging_id = ?, error = ?
+		 WHERE id = ? AND project_id = ?`,
+		messagingID, truncate(msg, 500), recipID, pid)
+	return err
+}
+
+// dbRecipientsUnclaim returns untouched rows to the queue without counting an
+// attempt. Rows a cancel already skipped stay skipped.
+func dbRecipientsUnclaim(db *sql.DB, pid string, rows []Recipient) error {
+	return dbRecipientsToPending(db, pid, rows, "'sending'")
+}
+
+// dbRecipientsRequeue also takes back rows refused for a reason that belongs
+// to the campaign rather than the person.
+func dbRecipientsRequeue(db *sql.DB, pid string, rows []Recipient) error {
+	return dbRecipientsToPending(db, pid, rows, "'sending', 'failed'")
+}
+
+func dbRecipientsToPending(db *sql.DB, pid string, rows []Recipient, from string) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, r := range rows {
+		if _, err := tx.Exec(`UPDATE campaign_recipients
+			SET status = 'pending', attempt_count = MAX(attempt_count - 1, 0), error = NULL
+			WHERE id = ? AND project_id = ? AND status IN (`+from+`)`, r.ID, pid); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// dbRecipientReclaimStale recovers rows a restart left in 'sending'. Without
+// it the campaign never finishes, because they are neither pending nor done.
+func dbRecipientReclaimStale(db *sql.DB, pid string, campaignID int64, lease time.Duration) error {
+	// After a day the message is stale, so it is closed rather than sent late.
+	if _, err := db.Exec(`UPDATE campaign_recipients SET status = 'failed', error = 'interrupted while sending'
+		WHERE campaign_id = ? AND project_id = ? AND status = 'sending'
+		  AND last_attempt_at <= datetime('now', '-1 day')`, campaignID, pid); err != nil {
+		return err
+	}
+	_, err := db.Exec(`UPDATE campaign_recipients SET status = 'pending'
+		WHERE campaign_id = ? AND project_id = ? AND status = 'sending'
+		  AND (last_attempt_at IS NULL OR last_attempt_at <= datetime('now', ?))`,
+		campaignID, pid, fmt.Sprintf("-%d seconds", int(lease.Seconds())))
+	return err
+}
+
 func dbRecipientReturnPending(db *sql.DB, pid string, recipID int64, msg string) error {
 	_, err := db.Exec(
 		`UPDATE campaign_recipients
 		 SET status = 'pending', error = ?
-		 WHERE id = ? AND project_id = ?`,
+		 WHERE id = ? AND project_id = ? AND status = 'sending'`,
 		truncate(msg, 500), recipID, pid,
 	)
 	return err
@@ -492,26 +598,47 @@ func dbRecipientCancelPending(db *sql.DB, pid string, campaignID int64) (int64, 
 	return n, nil
 }
 
-func dbRecipientsList(db *sql.DB, pid string, campaignID int64, status string, limit int) ([]*Recipient, error) {
+const recipientColumns = `id, campaign_id, contact_id, address, status,
+				messaging_id, attempt_count,
+				COALESCE(last_attempt_at,''), COALESCE(sent_at,''),
+				COALESCE(delivered_at,''), COALESCE(error,''), created_at`
+
+func recipientPage(limit, offset int) (int, int) {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	where := []string{"project_id = ?", "campaign_id = ?"}
-	args := []any{pid, campaignID}
+	return limit, max(offset, 0)
+}
+
+func dbRecipientsList(db *sql.DB, pid string, campaignID int64, status string, limit int) ([]*Recipient, error) {
+	limit, _ = recipientPage(limit, 0)
+	out, _, err := dbRecipientsPage(db, pid, campaignID, status, limit, 0)
+	return out, err
+}
+
+func dbRecipientsPage(db *sql.DB, pid string, campaignID int64, status string, limit, offset int) ([]*Recipient, int64, error) {
+	where, args := "campaign_id = ? AND project_id = ?", []any{campaignID, pid}
 	if status != "" {
-		where = append(where, "status = ?")
-		args = append(args, status)
+		where, args = where+" AND status = ?", append(args, status)
 	}
-	args = append(args, limit)
-	rows, err := db.Query(
-		`SELECT id, campaign_id, contact_id, address, status,
-				messaging_id, attempt_count,
-				COALESCE(last_attempt_at,''), COALESCE(sent_at,''),
-				COALESCE(delivered_at,''), COALESCE(error,''), created_at
-		 FROM campaign_recipients WHERE `+strings.Join(where, " AND ")+
-			` ORDER BY id DESC LIMIT ?`,
-		args...,
-	)
+	var total int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM campaign_recipients WHERE `+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	out, err := dbRecipientsQuery(db, where+` ORDER BY id DESC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	return out, total, err
+}
+
+// dbRecipientsToReconcile puts the least-known rows first: with a limit, going
+// newest first re-checked settled rows and never reached the rest.
+func dbRecipientsToReconcile(db *sql.DB, pid string, campaignID int64, limit int) ([]*Recipient, error) {
+	return dbRecipientsQuery(db, `campaign_id = ? AND project_id = ? AND messaging_id IS NOT NULL
+		AND status IN ('sent', 'delivered', 'opened')
+		ORDER BY CASE status WHEN 'sent' THEN 0 WHEN 'delivered' THEN 1 ELSE 2 END, id DESC LIMIT ?`, campaignID, pid, limit)
+}
+
+func dbRecipientsQuery(db *sql.DB, tail string, args ...any) ([]*Recipient, error) {
+	rows, err := db.Query(`SELECT `+recipientColumns+` FROM campaign_recipients WHERE `+tail, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -521,15 +648,19 @@ func dbRecipientsList(db *sql.DB, pid string, campaignID int64, status string, l
 		r := &Recipient{}
 		var msgID sql.NullInt64
 		if err := rows.Scan(&r.ID, &r.CampaignID, &r.ContactID, &r.Address, &r.Status,
-			&msgID, &r.AttemptCount, &r.LastAttemptAt, &r.SentAt, &r.DeliveredAt, &r.Error, &r.CreatedAt); err == nil {
-			if msgID.Valid {
-				v := msgID.Int64
-				r.MessagingID = &v
-			}
-			out = append(out, r)
+			&msgID, &r.AttemptCount, &r.LastAttemptAt, &r.SentAt, &r.DeliveredAt, &r.Error, &r.CreatedAt); err != nil {
+			return nil, err
 		}
+		if msgID.Valid {
+			v := msgID.Int64
+			r.MessagingID = &v
+		}
+		for _, s := range []*string{&r.LastAttemptAt, &r.SentAt, &r.DeliveredAt, &r.CreatedAt} {
+			*s = utcStamp(*s)
+		}
+		out = append(out, r)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // dbRecipientByID fetches one row, project-scoped. Used by the public
