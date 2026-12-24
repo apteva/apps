@@ -1,3 +1,4 @@
+import { ChannelIcon } from "./icons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { messageRecipientSummary } from "./message_addresses";
 import { channelPresentation, channelThemeCSS } from "./channels";
@@ -181,7 +182,7 @@ export default function CrmInboxWidget(props: CRMInboxHostProps) {
                   );
                 })()}
                 {(item.channels || [item.channel]).map(channel => <span key={channel} className="shrink-0 rounded px-1.5 py-0.5 text-[8px] font-bold" style={channelPresentation[channel] ? {color: channelPresentation[channel].color, backgroundColor: channelPresentation[channel].backgroundColor} : undefined}>
-                  {channelPresentation[channel]?.icon} {channelPresentation[channel]?.label || channelLabel(channel)}
+                  <ChannelIcon channel={channel} size={9} /> {channelPresentation[channel]?.label || channelLabel(channel)}
                 </span>)}
                 <span className="ml-auto shrink-0 text-[10px] tabular-nums text-text-dim">{crmInboxRelativeTime(item.last_activity_at)}</span>
               </div>

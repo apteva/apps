@@ -824,6 +824,11 @@ func dbSegmentMaterialiseTx(tx *sql.Tx, pid string, s *Segment) (int64, error) {
 // value. Doesn't touch static segments — those carry an exact count
 // from materialise time.
 func dbSegmentCount(db *sql.DB, pid string, s *Segment) (int64, error) {
+	return dbSegmentCountFrom(db, db, pid, s)
+}
+
+// dbSegmentCountFrom counts on read and caches the result through write.
+func dbSegmentCountFrom(db, write *sql.DB, pid string, s *Segment) (int64, error) {
 	if s == nil {
 		return 0, errors.New("segment required")
 	}
@@ -845,7 +850,7 @@ func dbSegmentCount(db *sql.DB, pid string, s *Segment) (int64, error) {
 
 	const ttl = 5 * time.Minute
 	if s.CachedCount != nil && s.CachedAt != "" {
-		if t, err := time.Parse(time.RFC3339, s.CachedAt); err == nil {
+		if t, ok := parseEventTime(s.CachedAt); ok {
 			if time.Since(t) < ttl {
 				return *s.CachedCount, nil
 			}
@@ -861,7 +866,7 @@ func dbSegmentCount(db *sql.DB, pid string, s *Segment) (int64, error) {
 	if err := row.Scan(&n); err != nil {
 		return 0, err
 	}
-	_, _ = db.Exec(
+	_, _ = write.Exec(
 		`UPDATE contact_segments SET cached_count = ?, cached_at = CURRENT_TIMESTAMP
 		 WHERE project_id = ? AND id = ?`,
 		n, pid, s.ID,
@@ -947,7 +952,7 @@ func (a *App) toolSegmentsList(ctx *sdk.AppCtx, args map[string]any) (any, error
 		return nil, err
 	}
 	includeArchived, _ := args["include_archived"].(bool)
-	out, err := dbSegmentsAll(ctx.AppDB(), pid, includeArchived)
+	out, err := dbSegmentsAll(ctx.AppReadDB(), pid, includeArchived)
 	if err != nil {
 		return nil, err
 	}
@@ -1031,7 +1036,7 @@ func (a *App) toolSegmentsEval(ctx *sdk.AppCtx, args map[string]any) (any, error
 		return nil, errors.New("segment not found")
 	}
 	limit := intArg(args, "limit", 200)
-	ids, total, err := dbSegmentEvalPage(ctx.AppDB(), pid, s, limit, int64Arg(args, "after_contact_id"))
+	ids, total, err := dbSegmentEvalPage(ctx.AppReadDB(), pid, s, limit, int64Arg(args, "after_contact_id"))
 	if err != nil {
 		return nil, err
 	}
@@ -1054,7 +1059,7 @@ func (a *App) toolSegmentsCount(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	if s == nil {
 		return nil, errors.New("segment not found")
 	}
-	n, err := dbSegmentCount(ctx.AppDB(), pid, s)
+	n, err := dbSegmentCountFrom(ctx.AppReadDB(), ctx.AppDB(), pid, s)
 	if err != nil {
 		return nil, err
 	}
@@ -1139,7 +1144,7 @@ func (a *App) handleHTTPSegmentsGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	includeArchived := r.URL.Query().Get("include_archived") == "1" || r.URL.Query().Get("include_archived") == "true"
-	out, err := dbSegmentsAll(globalCtx.AppDB(), pid, includeArchived)
+	out, err := dbSegmentsAll(globalCtx.AppReadDB(), pid, includeArchived)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1248,7 +1253,7 @@ func (a *App) handleHTTPSegmentEval(w http.ResponseWriter, r *http.Request, id i
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	ids, total, err := dbSegmentEvalPage(globalCtx.AppDB(), pid, s, limit, int64FromAny(r.URL.Query().Get("after_contact_id")))
+	ids, total, err := dbSegmentEvalPage(globalCtx.AppReadDB(), pid, s, limit, int64FromAny(r.URL.Query().Get("after_contact_id")))
 	if err != nil {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1268,7 +1273,7 @@ func (a *App) handleHTTPSegmentMembers(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	out, total, err := dbSegmentMembersFull(globalCtx.AppDB(), pid, s, limit)
+	out, total, err := dbSegmentMembersFull(globalCtx.AppReadDB(), pid, s, limit)
 	if err != nil {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return

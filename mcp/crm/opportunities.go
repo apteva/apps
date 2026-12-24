@@ -742,6 +742,13 @@ func scanOpportunity(row interface{ Scan(...any) error }) (*Opportunity, error) 
 }
 
 func dbOpportunityUpdate(db *sql.DB, pid string, id int64, patch map[string]any) (*Opportunity, *Opportunity, error) {
+	return dbOpportunityUpdateFrom(db, pid, id, patch, false)
+}
+
+// dbOpportunityUpdateFrom also moves the opportunity to patch's contact_id and
+// pipeline_id when relink is set. Only imports relink: the tool and the HTTP
+// API keep an opportunity on its contact and pipeline.
+func dbOpportunityUpdateFrom(db *sql.DB, pid string, id int64, patch map[string]any, relink bool) (*Opportunity, *Opportunity, error) {
 	if err := validateOpportunityDates(strFromAny(patch["expected_close_date"]), strFromAny(patch["closed_at"])); err != nil {
 		return nil, nil, err
 	}
@@ -764,6 +771,15 @@ func dbOpportunityUpdate(db *sql.DB, pid string, id int64, patch map[string]any)
 	if err != nil || before == nil {
 		return nil, nil, err
 	}
+	targetPipelineID, targetContactID := before.PipelineID, before.ContactID
+	if relink {
+		if v := int64FromAny(patch["pipeline_id"]); v > 0 {
+			targetPipelineID = v
+		}
+		if v := int64FromAny(patch["contact_id"]); v > 0 {
+			targetContactID = v
+		}
+	}
 	targetStageID := before.StageID
 	targetStage, err := dbPipelineStageGet(tx, pid, targetStageID)
 	if err != nil {
@@ -778,7 +794,7 @@ func dbOpportunityUpdate(db *sql.DB, pid string, id int64, patch map[string]any)
 		if err != nil {
 			return nil, nil, err
 		}
-		if targetStage == nil || targetStage.PipelineID != before.PipelineID || targetStage.ArchivedAt != "" {
+		if targetStage == nil || targetStage.PipelineID != targetPipelineID || targetStage.ArchivedAt != "" {
 			return nil, nil, errors.New("stage not found in opportunity pipeline")
 		}
 	}
@@ -816,6 +832,21 @@ func dbOpportunityUpdate(db *sql.DB, pid string, id int64, patch map[string]any)
 			sets = append(sets, "value = ?")
 			args = append(args, nullableFloat(floatFromAnyPtr(v)))
 		}
+	}
+	if targetContactID != before.ContactID {
+		var live int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM contacts WHERE project_id=? AND id=? AND deleted_at IS NULL AND status!='merged'`, pid, targetContactID).Scan(&live); err != nil {
+			return nil, nil, err
+		}
+		if live == 0 {
+			return nil, nil, errors.New("contact not found")
+		}
+		sets = append(sets, "contact_id = ?")
+		args = append(args, targetContactID)
+	}
+	if targetPipelineID != before.PipelineID {
+		sets = append(sets, "pipeline_id = ?")
+		args = append(args, targetPipelineID)
 	}
 	if targetStageID != before.StageID {
 		sets = append(sets, "stage_id = ?")

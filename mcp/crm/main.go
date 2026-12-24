@@ -79,7 +79,7 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 func (a *App) OnUnmount(*sdk.AppCtx) error    { return nil }
 func (a *App) Channels() []sdk.ChannelFactory { return nil }
 func (a *App) Workers() []sdk.Worker {
-	return append(a.deliverabilityWorkers(), crmOutboxWorker(), sdk.Worker{Name: "crm-event-outbox-retention", Schedule: "@every 1m", Run: pruneCRMEvents})
+	return append(a.deliverabilityWorkers(), outboxWorkers()...)
 }
 func (a *App) EventHandlers() []sdk.EventHandler {
 	return []sdk.EventHandler{
@@ -627,11 +627,12 @@ func (a *App) coreMCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "contacts_list_messageable",
-			Description: "List contacts reachable on the given channel (or any channel). Automated / no-reply senders (tagged 'automated') are excluded by default — pass include_automated=true to include them. Args: channel? (email|sms|whatsapp), include_automated? (default false), limit? (default 100, max 500).",
+			Description: "List contacts reachable on the given channel (or any channel). Automated / no-reply senders (tagged 'automated') are excluded by default — pass include_automated=true to include them. Args: channel? (email|sms|whatsapp), include_automated? (default false), limit? (default 100, max 500), cursor? (next_cursor of the previous page). Newest contacts first; while has_more is true, call again with next_cursor.",
 			InputSchema: schemaObject(map[string]any{
 				"channel":           map[string]any{"type": "string"},
 				"include_automated": map[string]any{"type": "boolean"},
 				"limit":             map[string]any{"type": "integer"},
+				"cursor":            map[string]any{"type": "string"},
 			}, nil),
 			Handler: a.toolListMessageable,
 		},
@@ -663,12 +664,13 @@ func (a *App) coreMCPTools() []sdk.Tool {
 		},
 		{
 			Name:        "contacts_get_conversation",
-			Description: "Fetch one conversation with its most recent activity page in chronological order. Args: id (contact id, optional safety check), conversation_id, activity_limit? (default 200, max 500), activity_offset? (from newest). Returns activity_total for paging.",
+			Description: "Fetch one conversation with its most recent activity page in chronological order. Args: id (contact id, optional safety check), conversation_id, activity_limit? (default 20, max 500), activity_offset? (from newest), full_bodies? (without activity_limit, a body over 4000 characters is cut and marked body_truncated with its body_length; pass full_bodies=true for whole bodies). While has_more is true, older activities follow at next_activity_offset; activity_total is the full count.",
 			InputSchema: schemaObject(map[string]any{
 				"id":              map[string]any{"type": "integer"},
 				"conversation_id": map[string]any{"type": "integer"},
 				"activity_limit":  map[string]any{"type": "integer"},
 				"activity_offset": map[string]any{"type": "integer"},
+				"full_bodies":     map[string]any{"type": "boolean"},
 			}, []string{"conversation_id"}),
 			Handler: a.toolGetConversation,
 		},
@@ -1106,6 +1108,8 @@ type Activity struct {
 	ContactID        int64                `json:"contact_id"`
 	Kind             string               `json:"kind"`
 	Body             string               `json:"body"`
+	BodyTruncated    bool                 `json:"body_truncated,omitempty"`
+	BodyLength       int                  `json:"body_length,omitempty"` // full length in characters, when truncated
 	OccurredAt       string               `json:"occurred_at"`
 	Source           string               `json:"source,omitempty"`
 	SourceDetail     string               `json:"-"`
@@ -1186,11 +1190,11 @@ func (a *App) toolSearch(ctx *sdk.AppCtx, args map[string]any) (any, error) {
 	}
 	offset := intArg(args, "offset", 0)
 	filters, _ := args["filters"].([]any)
-	rows, err := dbSearch(ctx.AppDB(), pid, q, filters, limit, offset)
+	rows, err := dbSearch(ctx.AppReadDB(), pid, q, filters, limit, offset)
 	if err != nil {
 		return nil, err
 	}
-	total, err := dbSearchCount(ctx.AppDB(), pid, q, filters)
+	total, err := dbSearchCount(ctx.AppReadDB(), pid, q, filters)
 	if err != nil {
 		return nil, err
 	}
@@ -1787,12 +1791,12 @@ func (a *App) handleHTTPSearch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	rows, err := dbSearch(ctx.AppDB(), pid, q, filters, limit, offset)
+	rows, err := dbSearch(ctx.AppReadDB(), pid, q, filters, limit, offset)
 	if err != nil {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	total, err := dbSearchCount(ctx.AppDB(), pid, q, filters)
+	total, err := dbSearchCount(ctx.AppReadDB(), pid, q, filters)
 	if err != nil {
 		httpErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -3063,6 +3067,26 @@ func dbMerge(db *sql.DB, pid string, loserID, winnerID int64, notes, source stri
 		if err := exec(`DELETE FROM contact_conversations WHERE project_id=? AND id=?`, pid, losing); err != nil {
 			return err
 		}
+	}
+
+	// An opt-out or a spam block on either contact applies to the person.
+	if err := exec(`UPDATE contact_attributes SET value_bool=1, value_text=l.value_text, source=l.source, set_at=CURRENT_TIMESTAMP
+		FROM contact_attributes l JOIN contact_attribute_defs d ON d.id=l.def_id AND d.project_id=l.project_id AND d.key='do_not_contact'
+		WHERE l.project_id=? AND l.contact_id=? AND l.value_bool=1
+		  AND contact_attributes.project_id=l.project_id AND contact_attributes.contact_id=? AND contact_attributes.def_id=l.def_id
+		  AND COALESCE(contact_attributes.value_bool,0)=0`, pid, loserID, winnerID); err != nil {
+		return err
+	}
+	if err := exec(`UPDATE contacts SET status='spam' WHERE project_id=? AND id=? AND status!='spam'
+		AND EXISTS(SELECT 1 FROM contacts l WHERE l.project_id=? AND l.id=? AND l.status='spam')`, pid, winnerID, pid, loserID); err != nil {
+		return err
+	}
+	// Imported-record links follow, so the next import updates the winner.
+	if err := exec(`UPDATE OR IGNORE crm_external_refs SET local_id=? WHERE project_id=? AND entity='contact' AND local_id=?`, winnerID, pid, loserID); err != nil {
+		return err
+	}
+	if err := exec(`DELETE FROM crm_external_refs WHERE project_id=? AND entity='contact' AND local_id=?`, pid, loserID); err != nil {
+		return err
 	}
 
 	// Move channels and attributes. Winner values take precedence when

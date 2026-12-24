@@ -8,6 +8,8 @@ require (
 	modernc.org/sqlite v1.57.0
 )
 
+require golang.org/x/text v0.37.0 // indirect
+
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/google/uuid v1.6.0

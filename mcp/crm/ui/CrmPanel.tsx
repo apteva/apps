@@ -11,12 +11,13 @@ import { templateMessageDisplay, type TemplateSnapshot } from "./template_snapsh
 import { channelPresentation, channelThemeCSS, conversationChannels, sessionFromResponse, whatsappWindowLabel, whatsappSessionRequiresTemplate, type WhatsAppSessionState, type WhatsAppSessionResponse } from "./channels";
 import { composerDraftContent, replyDraftCanSend, replyDraftEditable, replyDraftFingerprint, type SavedReplyDraft, type ReplyDraftSummary } from "./drafts";
 import { EmailUnsubscribeControl } from "./EmailUnsubscribeControl";
+import { activityIcon, ChannelIcon, Icon } from "./icons";
 import { messageSpeaker, type MessageParticipants } from "./message_speaker";
 
 function ChannelBadge({ channel }: { channel: string }) {
   const presentation = channelPresentation[channel];
   return <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium" style={presentation ? { color: presentation.color, backgroundColor: presentation.backgroundColor } : undefined}>
-    {presentation ? `${presentation.icon} ${presentation.label}` : channel}
+    {presentation ? <><ChannelIcon channel={channel} /> {presentation.label}</> : channel}
   </span>;
 }
 
@@ -378,17 +379,6 @@ function channelOfKind(kind: string): "email" | "sms" | "whatsapp" | null {
   return null;
 }
 
-function iconForKind(kind: string): string {
-  if (kind.startsWith("email_")) return "✉";
-  if (kind.startsWith("sms_")) return "✆";
-  if (kind.startsWith("whatsapp_")) return "◐";
-  if (kind === "call") return "📞";
-  if (kind === "meeting") return "🗓";
-  if (kind === "note") return "✎";
-  if (kind === "system") return "⚙";
-  return "•";
-}
-
 function displayName(c: Contact | undefined | null): string {
   if (!c) return "(no name)";
   return c.display_name ||
@@ -541,6 +531,30 @@ interface UIFilter {
 // Contacts list page size (matches the backend default limit).
 const CONTACTS_PAGE = 50;
 const INBOX_PAGE = 100;
+const MAX_PAGE = 200; // server cap for /contacts and /inbox
+
+// Rows can shift between offset pages while new ones arrive.
+function uniqueById<T extends { id: string | number }>(rows: T[]): T[] {
+  const seen = new Set<string>();
+  return rows.filter((row) => !seen.has(String(row.id)) && !!seen.add(String(row.id)));
+}
+
+// loadPages reads [offset, until) in pages of at most MAX_PAGE rows.
+async function loadPages<T extends { id: string | number }>(
+  offset: number, until: number,
+  fetchPage: (offset: number, limit: number) => Promise<{ rows: T[]; total?: number }>,
+): Promise<{ rows: T[]; total: number }> {
+  const rows: T[] = [];
+  let at = offset;
+  for (;;) {
+    const limit = Math.min(MAX_PAGE, until - at);
+    const page = await fetchPage(at, limit);
+    rows.push(...page.rows);
+    at += page.rows.length;
+    const total = typeof page.total === "number" ? page.total : at;
+    if (page.rows.length < limit || at >= until || at >= total) return { rows: uniqueById(rows), total };
+  }
+}
 
 // Core columns the backend's buildFilterClause allow-lists.
 const CORE_FILTER_FIELDS: { key: string; label: string; type: string }[] = [
@@ -599,6 +613,9 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
   const [tab, setTab] = useState<Tab>(initialRoute.tab);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [total, setTotal] = useState(0);
+  const [listState, setListState] = useState<"loading" | "ready" | "error">("loading");
+  const [listError, setListError] = useState("");
+  const [detailError, setDetailError] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<Contact | null>(null);
   const [activities, setActivities] = useState<Activity[]>([]);
@@ -694,34 +711,45 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
   useEffect(() => {
     ++detailSequence.current; ++listSequence.current;
     selectedContactRef.current = null;
-    setSelectedId(null); setDetail(null); setEdits({});
+    setContacts([]); setTotal(0); setListState("loading");
+    setSelectedId(null); setDetail(null); setDetailError(""); setEdits({});
     setActivities([]); setConversations([]); setContactLists([]); setContactOpportunities([]);
   }, [projectId, installId]);
 
   // loadList(q, offset): offset 0 replaces the list; offset > 0 appends
   // the next page (for "Load more"). total comes back from the backend
-  // so the UI can show "X of Y" and know when to stop paging.
-  const loadList = useCallback(async (q = "", offset = 0) => {
+  // so the UI can show "X of Y" and know when to stop paging. keep reloads
+  // every page the operator already opened, so a live event never collapses
+  // the list back to its first page.
+  const contactsWanted = useRef(CONTACTS_PAGE);
+  const loadList = useCallback(async (q = "", offset = 0, keep = false) => {
+    if (offset > 0) contactsWanted.current = offset + CONTACTS_PAGE;
+    else if (!keep) contactsWanted.current = CONTACTS_PAGE;
     const sequence = ++listSequence.current;
     listAbort.current?.abort(); const controller = new AbortController(); listAbort.current=controller;
     setStatus("Loading…");
+    setListState("loading");
     try {
-      const params: Record<string, string> = { limit: String(CONTACTS_PAGE) };
+      const params: Record<string, string> = {};
       if (q) params.q = q;
-      if (offset) params.offset = String(offset);
       const ser = serializeFilters(filtersRef.current);
       if (listFilterId) ser.push({ predicate: "in_list", list_id: Number(listFilterId) });
       if (ser.length) params.filters = JSON.stringify(ser);
-      const r = await api<{ contacts?: Contact[]; total?: number }>("GET", "/contacts", undefined, params, controller.signal);
+      const page = await loadPages<Contact>(offset, contactsWanted.current, async (at, limit) => {
+        const r = await api<{ contacts?: Contact[]; total?: number }>("GET", "/contacts", undefined,
+          { ...params, limit: String(limit), ...(at ? { offset: String(at) } : {}) }, controller.signal);
+        return { rows: r.contacts || [], total: r.total };
+      });
       if (sequence !== listSequence.current) return;
-      const rows = r.contacts || [];
-      setContacts((prev) => (offset > 0 ? [...prev, ...rows] : rows));
-      const t = typeof r.total === "number" ? r.total : rows.length;
-      setTotal(t);
-      const shown = offset > 0 ? offset + rows.length : rows.length;
-      setStatus(`${shown} of ${t}${ser.length ? ` · ${ser.length} filter${ser.length !== 1 ? "s" : ""}` : ""}`);
+      setContacts((prev) => (offset > 0 ? uniqueById([...prev, ...page.rows]) : page.rows));
+      setTotal(page.total);
+      setListState("ready");
+      const shown = Math.min(offset + page.rows.length, page.total);
+      setStatus(`${shown} of ${page.total}${ser.length ? ` · ${ser.length} filter${ser.length !== 1 ? "s" : ""}` : ""}`);
     } catch (e) {
       if (sequence !== listSequence.current) return;
+      setListState("error");
+      setListError((e as Error).message);
       setStatus("Error: " + (e as Error).message);
     }
   }, [api, listFilterId]);
@@ -795,11 +823,13 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
   // Turn the active filter set into a saved Segment (reuses the segment
   // engine + tab). Returns the created name on success.
   const saveFiltersAsSegment = useCallback(async (name: string) => {
+    if (query.trim()) throw new Error("Clear the text search first: a segment cannot store it, so it would hold more contacts than you see.");
     const definition = filtersToSegmentDefinition(filtersRef.current);
+    if (listFilterId) definition.push({ predicate: "in_list", list_id: Number(listFilterId) });
     if (!definition.length) throw new Error("add at least one filter first");
     await api("POST", "/segments", { name, definition });
     await loadSegments();
-  }, [api, loadSegments]);
+  }, [api, loadSegments, query, listFilterId]);
 
   // Initial load.
   useEffect(() => { loadList(""); }, [loadList]);
@@ -858,11 +888,11 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
       ev.topic === "contact.deleted" ||
       ev.topic === "contact.merged"
     ) {
-      loadList(query.trim());
+      loadList(query.trim(), 0, true);
     }
     if (ev.topic === "contact.channel.deliverability.changed") {
       const data = (ev.data || {}) as { contact_id?: number };
-      loadList(query.trim());
+      loadList(query.trim(), 0, true);
       if (detail && String(data.contact_id) === String(detail.id)) {
         api<{ contact: Contact }>("GET", `/contacts/${detail.id}`)
           .then((result) => {if (selectedContactRef.current === String(result.contact.id)) setDetail(result.contact);})
@@ -947,6 +977,7 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
     selectedContactRef.current = id;
     setSelectedId(id);
     setDetail(null);
+    setDetailError("");
     setActivities([]);
     setConversations([]);
     setContactLists([]);
@@ -969,7 +1000,7 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
       setContactOpportunities(opps.opportunities || []);
     } catch (e) {
       if (sequence !== detailSequence.current) return;
-      setStatus("Detail error: " + (e as Error).message);
+      setDetailError((e as Error).message);
     }
   }, [api, edits]);
 
@@ -980,7 +1011,7 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
       if (selectedContactRef.current !== String(r.contact.id)) return;
       setDetail(r.contact);
       setEdits({});
-      await loadList(query.trim());
+      await loadList(query.trim(), 0, true);
     } catch (e) {
       setErrorToast("Save failed: " + (e as Error).message);
     }
@@ -998,7 +1029,7 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
           await api("DELETE", `/contacts/${detail.id}`);
           setDetail(null);
           setSelectedId(null);
-          await loadList(query.trim());
+          await loadList(query.trim(), 0, true);
         } catch (e) {
           setErrorToast("Archive failed: " + (e as Error).message);
         }
@@ -1236,7 +1267,12 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
 
   useEffect(() => {
     if (!composer?.conversationId || !composerContact) return;
-    if (composer.draft && composer.channel === composer.draft.content.channel) return;
+    if (composer.draft && composer.channel === composer.draft.content.channel) {
+      // Back on the saved draft's channel: its recipient is already known.
+      const { to, from } = composer.draft.content;
+      setComposer(current => current?.routeBusy || current?.routeError ? { ...current, routeBusy: false, routeError: false, to, from, error: null } : current);
+      return;
+    }
     const controller = new AbortController();
     const channel = composer.channel;
     setComposer(current => current ? { ...current, routeBusy: true, routeError: false, to: "", error: null } : current);
@@ -1248,7 +1284,7 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
         if (!controller.signal.aborted) setComposer(current => current ? { ...current, routeBusy: false, routeError: true, error: (cause as Error).message } : current);
       });
     return () => controller.abort();
-  }, [api, composer?.mode, composer?.conversationId, composer?.replyToActivityId, composer?.channel, composerContact?.id]);
+  }, [api, composer?.mode, composer?.conversationId, composer?.replyToActivityId, composer?.channel, composer?.routeAttempt, composerContact?.id]);
 
   const composerSession = useWhatsAppWindow(api,
     composer?.channel === "whatsapp" && !composer.routeBusy ? composer.from : "",
@@ -1318,27 +1354,52 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
     return () => clearTimeout(timer);
   }, [composer]);
 
+  const dismissComposer = () => {
+    setComposer(null);setComposerContact(null);composerAfterSendRef.current=null;
+  };
+  const confirmCloseUnsaved = (snapshot: ComposerState, reason: string) => {
+    if (!composerHasContent(snapshot)) { dismissComposer(); return; }
+    setConfirmDialog({
+      title:"Close without saving?", message:`${reason} ${snapshot.draft ? "Changes since the last saved draft will be lost." : "Your message will be lost."}`,
+      confirmLabel:"Close without saving", destructive:true,
+      onConfirm:()=>{ if (composerRef.current?.clientKey === snapshot.clientKey && !composerRef.current?.busy) dismissComposer(); },
+    });
+  };
+
+  // Closing must always be possible, except while a send is running: when the
+  // draft cannot be saved the operator chooses whether to lose the text.
   const closeReplyComposer = async () => {
     const snapshot = composerRef.current;
-    if (!snapshot || draftSaveLock.current || snapshot.busy) return;
+    if (!snapshot || snapshot.busy) return;
     if (replyDraftEditable(snapshot.draft)) {
-      if (!await saveReplyDraft(snapshot)) return;
+      if (snapshot.draft && !snapshot.saveConflict && replyDraftFingerprint(composerDraftContent(snapshot)) === snapshot.savedFingerprint) { dismissComposer(); return; }
+      if (draftSaveLock.current) { confirmCloseUnsaved(snapshot, "The draft is still being saved."); return; }
+      if (snapshot.attachmentBusy) { confirmCloseUnsaved(snapshot, "An attachment is still being added."); return; }
+      if (snapshot.routeBusy || snapshot.routeError) { confirmCloseUnsaved(snapshot, "The draft cannot be saved because the reply recipient is not known."); return; }
+      if (!await saveReplyDraft(snapshot)) {
+        const latest: ComposerState | null = composerRef.current;
+        if (latest && latest.clientKey === snapshot.clientKey) confirmCloseUnsaved(latest, "The draft could not be saved.");
+        return;
+      }
+      const latest: ComposerState | null = composerRef.current;
+      if (!latest || latest.clientKey !== snapshot.clientKey) return;
       // Do not close over keystrokes typed while the save was in flight.
-      if (composerRef.current && replyDraftFingerprint(composerDraftContent(composerRef.current)) !== replyDraftFingerprint(composerDraftContent(snapshot))) return;
+      if (replyDraftFingerprint(composerDraftContent(latest)) !== replyDraftFingerprint(composerDraftContent(snapshot))) return;
     }
-    setComposer(null);setComposerContact(null);composerAfterSendRef.current=null;
+    dismissComposer();
   };
 
   const discardReplyDraft = async () => {
     const snapshot = composerRef.current;
     if (!snapshot || snapshot.busy || snapshot.saveBusy) return;
+    if (!snapshot.draft && (snapshot.routeBusy || snapshot.routeError)) { confirmCloseUnsaved(snapshot, "The draft cannot be saved because the reply recipient is not known."); return; }
     // Persist first so even a newly composed/discarded reply retains its content.
     const draft = await saveReplyDraft(snapshot);
     if (!draft) return;
     if (composerRef.current && replyDraftFingerprint(composerDraftContent(composerRef.current)) !== replyDraftFingerprint(composerDraftContent(snapshot))) return;
     try {
       await api("DELETE", `/drafts/${draft.id}`, {expected_revision:draft.revision,source:"human"});
-      setComposer(null);setComposerContact(null);composerAfterSendRef.current=null;setDraftRevision(value=>value+1);
+      dismissComposer();setDraftRevision(value=>value+1);
     } catch (cause) { setComposer(current=>current?{...current,error:"Discard failed: "+(cause as Error).message}:current); }
   };
 
@@ -1352,8 +1413,10 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
       if (!selectedId) return;
       setConvoBusy(true);
       try {
-        await api("POST", `/contacts/${selectedId}/conversations/${conversationId}/status`, patch);
+        const result = await api<StatusResult>("POST", `/contacts/${selectedId}/conversations/${conversationId}/status`, patch);
         await reloadActivities(selectedId);
+        const blocked = suppressionProblem(result);
+        if (blocked) setErrorToast(blocked);
       } catch (e) {
         setErrorToast("Status update failed: " + (e as Error).message);
       } finally {
@@ -1421,7 +1484,7 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
         delete next.channels;
         return next;
       });
-      await loadList(query.trim());
+      await loadList(query.trim(), 0, true);
       return true;
     } catch (e) {
       setErrorToast("Channel update failed: " + (e as Error).message);
@@ -1437,9 +1500,16 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
       setAddChannelOpen(false);
     }
   }, [detail, saveChannels]);
-  const handleRemoveChannel = useCallback(async (idx: number) => {
-    if (!detail) return;
-    await saveChannels((detail.channels || []).filter((_, i) => i !== idx));
+  const handleRemoveChannel = useCallback((idx: number) => {
+    const channel = detail?.channels?.[idx];
+    if (!detail || !channel) return;
+    setConfirmDialog({
+      title: "Remove channel",
+      message: `Remove ${channel.value} (${channel.kind}) from ${displayName(detail)}?`,
+      confirmLabel: "Remove",
+      destructive: true,
+      onConfirm: async () => { await saveChannels((detail.channels || []).filter((_, i) => i !== idx)); },
+    });
   }, [detail, saveChannels]);
   const handleVerifyEmail = useCallback(async (channel: Channel, smtp: boolean) => {
     if (!detail || !channel.id) return;
@@ -1523,11 +1593,22 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
                   filters={filters}
                   onChange={applyFilters}
                   onSaveSegment={saveFiltersAsSegment}
+                  listName={listFilterId ? lists.find((l) => String(l.id) === listFilterId)?.name || "selected list" : ""}
+                  searchActive={!!query.trim()}
                 />
               </div>
               <div className="flex-1 overflow-auto">
                 {contacts.length === 0 ? (
-                  <div className="p-4 text-text-muted text-xs">No contacts.</div>
+                  listState === "error" ? (
+                    <div role="alert" className="p-4 text-xs space-y-2">
+                      <p className="text-red break-words">Could not load contacts: {listError}</p>
+                      <button type="button" onClick={() => loadList(query.trim())} className="px-2 py-1 border border-border rounded hover:bg-bg-input">Retry</button>
+                    </div>
+                  ) : (
+                    <div className="p-4 text-text-muted text-xs">
+                      {listState === "loading" ? "Loading contacts…" : query.trim() || filters.length || listFilterId ? "No contacts match." : "No contacts."}
+                    </div>
+                  )
                 ) : (
                   <ul>
                     {contacts.map((c) => (
@@ -1560,9 +1641,16 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
             {/* Detail */}
             <main className="flex-1 overflow-auto p-6">
               {!detail ? (
-                <div className="text-text-muted text-sm text-center mt-12">
-                  {selectedId ? "Loading…" : "Select a contact to see details."}
-                </div>
+                selectedId && detailError ? (
+                  <div role="alert" className="text-sm text-center mt-12 space-y-2">
+                    <p className="text-red break-words">Could not open this contact: {detailError}</p>
+                    <button type="button" onClick={() => selectContact(selectedId, true)} className="px-3 py-1 text-sm border border-accent text-accent rounded hover:bg-accent hover:text-bg">Retry</button>
+                  </div>
+                ) : (
+                  <div className="text-text-muted text-sm text-center mt-12">
+                    {selectedId ? "Loading…" : "Select a contact to see details."}
+                  </div>
+                )
               ) : (
                 <div className="max-w-4xl space-y-6">
                   <header className="flex items-start justify-between gap-3">
@@ -1797,7 +1885,7 @@ export default function CrmPanel({ projectId, installId }: NativePanelProps) {
           onCancel={() => { void closeReplyComposer(); }}
           onSaveDraft={() => { void saveReplyDraft(); }}
           onDiscardDraft={() => { void discardReplyDraft(); }}
-          onChange={(patch) => setComposer((prev) => prev ? { ...prev, ...patch } : prev)}
+          onChange={(patch) => setComposer((prev) => prev && prev.clientKey === composer.clientKey ? { ...prev, ...patch } : prev)}
           onSend={handleSendFromComposer}
         />
       )}
@@ -1903,9 +1991,9 @@ function EmailVerificationBadge({ channel }: { channel: Channel }) {
   if (channel.kind !== "email") return null;
   const verdict = channel.verification_verdict || "unchecked";
   const styles: Record<string, string> = {
-    deliverable: "bg-green-500/15 text-green-400",
-    risky: "bg-amber-500/15 text-amber-400",
-    undeliverable: "bg-red-500/15 text-red-400",
+    deliverable: "bg-green/15 text-green",
+    risky: "bg-yellow/15 text-yellow",
+    undeliverable: "bg-red/15 text-red",
     unknown: "bg-border text-text-muted",
     unchecked: "bg-border/60 text-text-dim",
   };
@@ -1920,10 +2008,10 @@ function DeliveryBadge({ state }: { state: ChannelDeliverability }) {
   const healthy = state.messageable && state.status === "active";
   const warning = state.messageable && state.status === "soft_bounced";
   const cls = healthy
-    ? "bg-green-500/15 text-green-400"
+    ? "bg-green/15 text-green"
     : warning
-      ? "bg-amber-500/15 text-amber-400"
-      : "bg-red-500/15 text-red-400";
+      ? "bg-yellow/15 text-yellow"
+      : "bg-red/15 text-red";
   const label = state.suppressed
     ? "suppressed"
     : state.quarantined
@@ -2207,7 +2295,7 @@ function ActivityGroup({
 }: {
   group: Group;
   onReply: (a: Activity) => void;
-  onSetStatus: (conversationId: string, patch: { status?: string; priority?: string; spam_scope?: string; force?: boolean }) => void;
+  onSetStatus: (conversationId: string, patch: { status?: string; priority?: string; spam_scope?: string; force?: boolean }) => void | Promise<void>;
   busy: boolean;
   drafts?: React.ReactNode;
   emailUnsubscribe?: React.ReactNode;
@@ -2243,6 +2331,14 @@ function ActivityGroup({
   );
 }
 
+interface StatusResult { suppression?: { attempted?: boolean; address?: string; error?: string } }
+
+// The status change commits even when Messaging refuses the block.
+function suppressionProblem(result: StatusResult): string {
+  const failed = result.suppression;
+  return failed?.error ? `Marked as spam, but ${failed.address || "the sender"} was not blocked: ${failed.error}` : "";
+}
+
 // ConversationStatusControl renders the status pill and, on the same
 // row, the quick state actions. Priority is a tiny inline select.
 function ConversationStatusControl({
@@ -2251,13 +2347,28 @@ function ConversationStatusControl({
   busy,
 }: {
   group: Extract<Group, { kind: "conversation" }>;
-  onSetStatus: (conversationId: string, patch: { status?: string; priority?: string; spam_scope?: string; force?: boolean }) => void;
+  onSetStatus: (conversationId: string, patch: { status?: string; priority?: string; spam_scope?: string; force?: boolean }) => void | Promise<void>;
   busy: boolean;
 }) {
   const cid = group.conversationId;
+  const [confirm, setConfirm] = useState<ConfirmState | null>(null);
+  const askSpam = (scope: "sender" | "domain") => {
+    const received = [...group.activities].reverse().find((a) => RECEIVED_KINDS.has(a.kind));
+    const from = received?.message_addresses?.from || "";
+    const domain = (from.match(/@([^>\s]+)/) || [])[1];
+    setConfirm({
+      title: scope === "domain" ? "Block domain" : "Mark as spam",
+      message: scope === "domain"
+        ? `Mark this conversation as spam and block everyone at ${domain || "the sender's domain"}? This affects every address at that domain.`
+        : `Mark this conversation as spam and block ${from || "the sender"}?`,
+      confirmLabel: scope === "domain" ? "Block domain" : "Mark as spam",
+      destructive: true,
+      onConfirm: () => onSetStatus(cid, { status: "spam", spam_scope: scope }),
+    });
+  };
   const pillCls = `text-[10px] px-1.5 py-0.5 rounded ${STATUS_STYLES[group.status] || STATUS_STYLES.open}`;
   const btn = "text-[10px] px-1.5 py-0.5 border border-border rounded hover:bg-bg-input disabled:opacity-50";
-  return (
+  return (<>
     <span className="flex items-center gap-1">
       <span className={pillCls}>{group.status}</span>
       <select
@@ -2281,13 +2392,14 @@ function ConversationStatusControl({
         <button type="button" disabled={busy} className={btn} onClick={() => onSetStatus(cid, { status: "closed" })}>Close</button>
       )}
       {group.status !== "spam" && (
-        <button type="button" disabled={busy} className={btn} onClick={() => onSetStatus(cid, { status: "spam", spam_scope: "sender" })}>Spam</button>
+        <button type="button" disabled={busy} className={btn} onClick={() => askSpam("sender")}>Spam</button>
       )}
       {group.channel === "email" && (
-        <button type="button" disabled={busy} className={btn} onClick={() => onSetStatus(cid, { status: "spam", spam_scope: "domain" })}>Block domain</button>
+        <button type="button" disabled={busy} className={btn} onClick={() => askSpam("domain")}>Block domain</button>
       )}
     </span>
-  );
+    {confirm && <ConfirmDialog state={confirm} onClose={() => setConfirm(null)} />}
+  </>);
 }
 
 function messageStatusLabel(status: string): string {
@@ -2342,7 +2454,7 @@ export function ActivityRow({ activity, onReply, compact, participants }: { acti
       </header>}
       <div className="flex flex-wrap items-center gap-2 text-xs text-text-dim mb-1">
         {speaker ? <ChannelBadge channel={speaker.channel} /> : <>
-        <span className="text-base leading-none">{iconForKind(activity.kind)}</span>
+        <Icon name={activityIcon(activity.kind)} />
         <span style={!isFailed && channelOfKind(activity.kind) ? { color: channelPresentation[channelOfKind(activity.kind)!].color, backgroundColor: channelPresentation[channelOfKind(activity.kind)!].backgroundColor } : undefined} className={`text-[10px] px-1.5 py-0.5 rounded ${isFailed ? "bg-red/15 text-red" : "bg-accent/10 text-accent"}`}>
           {activity.kind}
         </span>
@@ -2369,7 +2481,7 @@ export function ActivityRow({ activity, onReply, compact, participants }: { acti
       )}
       {templateDisplay.label && <div className="mb-1 text-xs text-text-muted">{templateDisplay.label}</div>}
       {templateDisplay.notice && <div className="mb-2 text-xs text-text-dim">{templateDisplay.notice}</div>}
-      {templateDisplay.body && <div className="text-sm text-text whitespace-pre-wrap">{messageDisplayBody(activity.kind, templateDisplay.body)}</div>}
+      {templateDisplay.body && <div className="text-sm text-text whitespace-pre-wrap break-words" style={{ overflowWrap: "anywhere" }}>{messageDisplayBody(activity.kind, templateDisplay.body)}</div>}
       {activity.attachments && activity.attachments.length > 0 && (
         <ActivityAttachments attachments={activity.attachments} />
       )}
@@ -2391,7 +2503,7 @@ function ActivityAttachments({ attachments }: { attachments: ActivityAttachment[
             {image ? (
               <img src={href} alt="" className="w-10 h-10 rounded object-cover bg-bg-input shrink-0" />
             ) : (
-              <span className="w-10 h-10 rounded bg-bg-input flex items-center justify-center text-lg shrink-0">📎</span>
+              <span className="w-10 h-10 rounded bg-bg-input flex items-center justify-center text-text-muted shrink-0"><Icon name="paperclip" size={18} /></span>
             )}
             <span className="min-w-0">
               <span className="block truncate text-xs text-text">{name}</span>
@@ -2452,11 +2564,16 @@ interface ComposerState {
   conversationChannel?: string;
   routeBusy?: boolean;
   routeError?: boolean;
+  routeAttempt?: number;
   replyToActivityId?: string;
   busy: boolean;
   error: string | null;
 }
 
+function composerHasContent(composer: ComposerState): boolean {
+  return !!(composer.body.trim() || composer.bodyHTML?.trim() || composer.attachments.length || composer.contentSID || composer.attachmentBusy
+    || (composer.templateMode && composer.templateId) || (!composer.conversationId && composer.subject.trim()));
+}
 
 // SenderOption mirrors the verified-sender shape we pull from
 // messaging.senders_list for the From picker.
@@ -2623,7 +2740,7 @@ function ComposerModal({
           <button
             type="button"
             onClick={onCancel}
-            disabled={composer.busy || composer.saveBusy || composer.attachmentBusy}
+            disabled={composer.busy}
             className="text-text-dim hover:text-text text-lg leading-none px-2"
             aria-label="Close"
           >×</button>
@@ -2798,7 +2915,7 @@ function ComposerModal({
               <ul className="divide-y divide-border rounded border border-border">
                 {composer.attachments.map((attachment) => (
                   <li key={attachment.key} className="flex items-center gap-2 px-2 py-1.5 text-xs">
-                    <span aria-hidden>📎</span>
+                    <Icon name="paperclip" />
                     <span className="min-w-0 flex-1 truncate">
                       {attachment.filename}
                       <span className="text-text-dim"> · {formatBytes(attachment.size_bytes)}{attachment.storage_id ? " · Storage" : ""}</span>
@@ -2853,6 +2970,7 @@ function ComposerModal({
           {composer.error && (
             <div className="rounded border border-red/40 bg-red/10 text-red text-xs px-3 py-2 whitespace-pre-wrap">
               {composer.error}
+              {composer.routeError && <button type="button" onClick={() => onChange({ routeAttempt: (composer.routeAttempt || 0) + 1 })} className="block mt-2 px-2 py-1 border border-red/40 rounded hover:bg-red/10">Retry finding the recipient</button>}
             </div>
           )}
         </fieldset>
@@ -2864,11 +2982,11 @@ function ComposerModal({
             disabled={!canSend}
             className="px-4 py-1.5 text-sm bg-accent text-bg rounded hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed"
           >{composer.busy ? "Sending…" : composer.draft?.status === "send_failed" || composer.draft?.status === "sending" ? "Retry send" : "Send"}</button>
-          {!locked && <><button type="button" onClick={onSaveDraft} disabled={composer.busy || composer.saveBusy || composer.attachmentBusy || composer.routeBusy} className="px-3 py-1.5 text-sm border border-border rounded">{composer.saveBusy ? "Saving…" : composer.saveConflict ? "Save as new draft" : "Save draft"}</button><button type="button" onClick={onDiscardDraft} disabled={composer.busy || composer.saveBusy || composer.attachmentBusy || composer.saveConflict || composer.routeBusy} className="px-3 py-1.5 text-sm border border-border rounded">Discard</button></>}
+          {!locked && <><button type="button" onClick={onSaveDraft} disabled={composer.busy || composer.saveBusy || composer.attachmentBusy || composer.routeBusy} className="px-3 py-1.5 text-sm border border-border rounded">{composer.saveBusy ? "Saving…" : composer.saveConflict ? "Save as new draft" : "Save draft"}</button><button type="button" onClick={onDiscardDraft} disabled={composer.busy || composer.saveBusy || composer.attachmentBusy || composer.saveConflict} className="px-3 py-1.5 text-sm border border-border rounded">Discard</button></>}
           <button
             type="button"
             onClick={onCancel}
-            disabled={composer.busy || composer.saveBusy || composer.attachmentBusy}
+            disabled={composer.busy}
             className="px-3 py-1.5 text-sm border border-border rounded hover:bg-bg-input"
           >{!locked ? "Save & close" : "Close"}</button>
           <span className="ml-auto text-text-dim text-xs">
@@ -3470,6 +3588,7 @@ function RoutingRulesSection({ api, lists }: {
     finally { setBusy(false); }
   };
 
+  const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const del = async (id: number) => {
     setBusy(true);
     try { await api("DELETE", `/routing-rules/${id}`); await load(); }
@@ -3480,6 +3599,7 @@ function RoutingRulesSection({ api, lists }: {
   const inp = "bg-bg-input border border-border rounded px-2 py-1 text-sm";
   return (
     <section>
+      {confirm && <ConfirmDialog state={confirm} onClose={() => setConfirm(null)} />}
       <h2 className="text-xs uppercase tracking-wide text-text-dim mb-2">Inbound routing rules</h2>
       <p className="text-text-dim text-xs mb-2">
         Match inbound on the address it hit (recipient) and/or who sent it, then auto-add the
@@ -3499,7 +3619,11 @@ function RoutingRulesSection({ api, lists }: {
               <span className="text-text-dim">→</span>
               {r.add_list_id ? <span className="px-1.5 py-0.5 rounded bg-accent/10 text-accent">{listName(r.add_list_id)}</span> : null}
               {r.add_tag ? <span className="px-1.5 py-0.5 rounded bg-border text-text">#{r.add_tag}</span> : null}
-              <button type="button" onClick={() => del(r.id)} disabled={busy}
+              <button type="button" onClick={() => setConfirm({
+                title: "Delete routing rule",
+                message: `Delete the rule for mail to ${r.match_recipient || "any address"} from ${r.match_sender || "anyone"}? New messages will no longer be routed by it.`,
+                confirmLabel: "Delete", destructive: true, onConfirm: () => del(r.id),
+              })} disabled={busy}
                 className="ml-auto text-text-dim hover:text-red disabled:opacity-50" aria-label="Delete rule">×</button>
             </li>
           ))}
@@ -3539,6 +3663,26 @@ function stripDomainPrefix(value: string): string {
   return value.trim().replace(/^@+/, "");
 }
 
+// CommitInput applies its value on Enter or blur, not on every keystroke.
+function CommitInput({ value, onCommit, placeholder, className }: {
+  value: string; onCommit: (value: string) => void; placeholder: string; className: string;
+}) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => { setDraft(value); }, [value]);
+  return (
+    <input
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={(e) => onCommit(e.currentTarget.value.trim())}
+      onKeyDown={(e) => { if (e.key === "Enter") onCommit(e.currentTarget.value.trim()); }}
+      placeholder={placeholder}
+      aria-label={placeholder}
+      title="Press Enter to apply"
+      className={className}
+    />
+  );
+}
+
 export function InboxTab({ api, projectId, lists, senders, initialConversationId, initialStatus, onOpenContact, onReply, draftRevision, onOpenDraft }: {
   api: <T,>(method: string, path: string, body?: any, params?: Record<string, string>, signal?: AbortSignal) => Promise<T>;
   projectId: string;
@@ -3569,6 +3713,7 @@ export function InboxTab({ api, projectId, lists, senders, initialConversationId
   const [threadLoadingMore, setThreadLoadingMore] = useState(false);
   const [threadErr, setThreadErr] = useState<string | null>(null);
   const [statusBusy, setStatusBusy] = useState(false);
+  const [statusErr, setStatusErr] = useState("");
   const [statusFilter, setStatusFilter] = useState(initialStatus || "open");
   const [channelFilter, setChannelFilter] = useState("");
   const [fromFilter, setFromFilter] = useState("");
@@ -3589,7 +3734,11 @@ export function InboxTab({ api, projectId, lists, senders, initialConversationId
   const queuedThreadRefresh = useRef(false);
   const threadLoaderRef = useRef<(item: InboxItem) => Promise<void>>(async () => {});
 
+  const rowsWanted = useRef(INBOX_PAGE);
   const load = useCallback(async (offset = 0, resetOnMissing = false) => {
+    // A filter change starts at one page. Refreshes keep every page already open.
+    if (offset > 0) rowsWanted.current = offset + INBOX_PAGE;
+    else if (resetOnMissing) rowsWanted.current = INBOX_PAGE;
     const seq = ++listLoadSeq.current;
     inboxAbort.current?.abort();const controller=new AbortController();inboxAbort.current=controller;
     inboxBusyRef.current = true;
@@ -3606,16 +3755,18 @@ export function InboxTab({ api, projectId, lists, senders, initialConversationId
       if (listFilter) filters.push({ field: "list", op: "is", value: Number(listFilter) });
       const tag = tagFilter.trim();
       if (tag) filters.push({ field: "tag", op: "is", value: tag });
-      const params: Record<string, string> = { status: statusFilter, limit: String(INBOX_PAGE) };
-      if (offset > 0) params.offset = String(offset);
+      const params: Record<string, string> = { status: statusFilter };
       if (filters.length) params.filters = JSON.stringify(filters);
-      const r = await api<InboxResponse>("GET", "/inbox", undefined, params,controller.signal);
+      const page = await loadPages<InboxItem>(offset, rowsWanted.current, async (at, limit) => {
+        const r = await api<InboxResponse>("GET", "/inbox", undefined,
+          { ...params, limit: String(limit), ...(at ? { offset: String(at) } : {}) }, controller.signal);
+        return { rows: r.inbox || [], total: r.total };
+      });
       if (seq !== listLoadSeq.current) return;
-      const rows = r.inbox || [];
-      const nextRows = offset > 0 ? [...itemsRef.current, ...rows] : rows;
+      const nextRows = offset > 0 ? uniqueById([...itemsRef.current, ...page.rows]) : page.rows;
       itemsRef.current = nextRows;
       setItems(nextRows);
-      setTotal(typeof r.total === "number" ? r.total : nextRows.length);
+      setTotal(page.total);
       setSelected((cur) => {
         const next = refreshedInboxSelection(nextRows, cur, pendingInitialConversation.current, resetOnMissing);
         if (next && String(next.id) === String(pendingInitialConversation.current)) {
@@ -3740,6 +3891,7 @@ export function InboxTab({ api, projectId, lists, senders, initialConversationId
     activityCountRef.current = 0;
     activityTotalRef.current = 0;
     setThreadErr(null);
+    setStatusErr("");
     setThreadLoadingMore(false);
     if (!selected) {
       setLoadedThreadKey("");
@@ -3830,11 +3982,14 @@ export function InboxTab({ api, projectId, lists, senders, initialConversationId
   ) => {
     if (!selected) return;
     setStatusBusy(true);
+    setStatusErr("");
     try {
-      await api("POST", `/contacts/${selected.contact_id}/conversations/${conversationId}/status`, patch);
+      const result = await api<StatusResult>("POST", `/contacts/${selected.contact_id}/conversations/${conversationId}/status`, patch);
+      const blocked = suppressionProblem(result);
+      if (blocked && String(selectedRef.current?.id) === conversationId) setStatusErr(blocked);
       await reloadSelectedThread();
     } catch (e) {
-      setThreadErr("Status update failed: " + (e as Error).message);
+      if (String(selectedRef.current?.id) === conversationId) setStatusErr("Status update failed: " + (e as Error).message);
     } finally {
       setStatusBusy(false);
     }
@@ -3906,30 +4061,15 @@ export function InboxTab({ api, projectId, lists, senders, initialConversationId
             <option value="sms">SMS</option>
             <option value="whatsapp">WhatsApp</option>
           </select>
-          <input
-            value={fromFilter}
-            onChange={(e) => setFromFilter(e.target.value)}
-            placeholder="from email or @domain"
-            className={`${inp} w-40`}
-          />
-          <input
-            value={toFilter}
-            onChange={(e) => setToFilter(e.target.value)}
-            placeholder="to / received at"
-            className={`${inp} w-40`}
-          />
+          <CommitInput value={fromFilter} onCommit={setFromFilter} placeholder="from email or @domain" className={`${inp} w-40`} />
+          <CommitInput value={toFilter} onCommit={setToFilter} placeholder="to / received at" className={`${inp} w-40`} />
           <select value={listFilter} onChange={(e) => setListFilter(e.target.value)} className={inp}>
             <option value="">Any list</option>
             {lists.filter((l) => !l.archived_at).map((l) => (
               <option key={String(l.id)} value={String(l.id)}>{l.name}</option>
             ))}
           </select>
-          <input
-            value={tagFilter}
-            onChange={(e) => setTagFilter(e.target.value)}
-            placeholder="tag"
-            className={`${inp} w-28`}
-          />
+          <CommitInput value={tagFilter} onCommit={setTagFilter} placeholder="tag" className={`${inp} w-28`} />
           {hasFilters && (
             <button type="button" onClick={clearFilters} className="text-xs px-2 py-1 border border-border rounded hover:bg-bg-input">Clear</button>
           )}
@@ -3940,11 +4080,11 @@ export function InboxTab({ api, projectId, lists, senders, initialConversationId
         style={{ gridTemplateColumns: "minmax(320px, 420px) minmax(0, 1fr) 280px" }}
       >
         <aside className="min-h-0 border-r border-border overflow-auto">
-          {err && <div className="p-4 text-red text-xs">Error: {err}</div>}
+          {err && <div role="alert" className="p-4 text-red text-xs break-words">Error: {err} <button type="button" onClick={() => load()} className="text-accent underline">Retry</button></div>}
           {items === null ? (
             <div className="p-4 text-text-muted text-sm">Loading…</div>
-          ) : sidebarItems.length === 0 ? (
-            <div className="p-4 text-text-muted text-sm">Nothing here. New inbound conversations show up as they arrive.</div>
+          ) : sidebarItems.length === 0 ? err ? null : (
+            <div className="p-4 text-text-muted text-sm">{hasFilters ? "No conversations match these filters." : "Nothing here."} New inbound conversations show up as they arrive.</div>
           ) : (
             <ul className="divide-y divide-border">
               {sidebarItems.map((it) => (
@@ -4039,6 +4179,7 @@ export function InboxTab({ api, projectId, lists, senders, initialConversationId
                   >Refresh</button>
                 </div>
               </header>
+              {statusErr && <div className="text-red text-xs break-words" role="alert">{statusErr} <button type="button" onClick={() => setStatusErr("")} className="text-accent underline">Dismiss</button></div>}
               {threadErr && <div className="text-red text-xs" role="alert">Refresh failed: {threadErr}. Showing the last loaded messages. <button type="button" onClick={() => loadThreadFor(selected)} className="text-accent underline">Retry</button></div>}
               {hasWhatsApp && <WhatsAppWindowNotice session={threadSession} />}
               {threadActivities.length < threadActivityTotal && (
@@ -4131,11 +4272,13 @@ export function InboxTab({ api, projectId, lists, senders, initialConversationId
 
 // ─── Contact filter bar ───────────────────────────────────────────
 
-function ContactFilterBar({ attrDefs, filters, onChange, onSaveSegment }: {
+function ContactFilterBar({ attrDefs, filters, onChange, onSaveSegment, listName, searchActive }: {
   attrDefs: AttributeDef[];
   filters: UIFilter[];
   onChange: (f: UIFilter[]) => void;
   onSaveSegment: (name: string) => Promise<void>;
+  listName: string;      // active list filter; saved into the segment
+  searchActive: boolean; // a text search cannot be stored in a segment
 }) {
   const [adding, setAdding] = useState(false);
   const [sel, setSel] = useState("");      // "kind:key"
@@ -4204,19 +4347,23 @@ function ContactFilterBar({ attrDefs, filters, onChange, onSaveSegment }: {
       ) : (
         <div className="flex items-center gap-2">
           <button type="button" onClick={startAdd} className="text-[11px] px-1.5 py-0.5 border border-border rounded hover:bg-bg-input text-text-muted">+ Filter</button>
+          {(filters.length > 0 || listName) && segName === null && (
+            <button type="button" disabled={searchActive} onClick={() => { setErr(null); setSegName(""); }} className="text-[11px] px-1.5 py-0.5 border border-border rounded hover:bg-bg-input text-text-muted disabled:opacity-50">Save as segment</button>
+          )}
           {filters.length > 0 && segName === null && (
-            <>
-              <button type="button" onClick={() => setSegName("")} className="text-[11px] px-1.5 py-0.5 border border-border rounded hover:bg-bg-input text-text-muted">Save as segment</button>
-              <button type="button" onClick={() => onChange([])} className="text-[11px] text-text-dim hover:text-red">Clear</button>
-            </>
+            <button type="button" onClick={() => onChange([])} className="text-[11px] text-text-dim hover:text-red">Clear</button>
           )}
         </div>
       )}
 
+      {searchActive && (filters.length > 0 || listName) && (
+        <div className="text-[11px] text-text-dim">Clear the text search to save a segment. Segments cannot store it.</div>
+      )}
+      {segName !== null && listName && <div className="text-[11px] text-text-dim">Includes the list filter: {listName}</div>}
       {segName !== null && (
         <div className="flex items-center gap-1">
           <input autoFocus value={segName} onChange={(e) => setSegName(e.target.value)} placeholder="Segment name" className={`${inp} flex-1`} />
-          <button type="button" disabled={saving || !segName.trim()} className="text-[11px] px-1.5 py-0.5 border border-accent text-accent rounded hover:bg-accent hover:text-bg disabled:opacity-50"
+          <button type="button" disabled={saving || searchActive || !segName.trim()} className="text-[11px] px-1.5 py-0.5 border border-accent text-accent rounded hover:bg-accent hover:text-bg disabled:opacity-50"
             onClick={async () => {
               setSaving(true); setErr(null);
               try { await onSaveSegment(segName.trim()); setSegName(null); }
@@ -4478,7 +4625,7 @@ function LogActivityModal({ contactName, onCancel, onSubmit }: {
 function ErrorToast({ message, onDismiss }: { message: string; onDismiss: () => void }) {
   return (
     <div className="absolute bottom-4 right-4 z-20 max-w-sm border border-red/50 bg-red/10 text-text rounded shadow-lg flex items-start gap-2 p-3 text-sm">
-      <span className="text-red shrink-0">⚠</span>
+      <span className="text-red shrink-0"><Icon name="warning" size={16} /></span>
       <span className="flex-1 break-words">{message}</span>
       <button
         type="button"
@@ -4805,7 +4952,7 @@ function ContactListChips({ lists, contactLists, onToggle }: {
                   : "border-border text-text-muted hover:bg-bg-input"
               }`}
             >
-              {on ? "✓ " : "+ "}{l.name}
+              {on ? <><Icon name="check" size={11} />{" "}</> : "+ "}{l.name}
             </button>
           );
         })}
@@ -4813,6 +4960,8 @@ function ContactListChips({ lists, contactLists, onToggle }: {
     </section>
   );
 }
+
+const MEMBERS_PAGE = 100;
 
 function ListsTab({ api, lists, onCreate, onEdit, onArchive, onOpenContact }: {
   api: PanelApi;
@@ -4824,12 +4973,12 @@ function ListsTab({ api, lists, onCreate, onEdit, onArchive, onOpenContact }: {
 }) {
   const active = useMemo(() => lists.filter((l) => !l.archived_at), [lists]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [memberCursor, setMemberCursor] = useState(0);
   const [hasMoreMembers, setHasMoreMembers] = useState(false);
-  useEffect(() => {setMemberCursor(0);setMembers([]);}, [selectedId]);
   const [members, setMembers] = useState<Contact[]>([]);
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [memberError, setMemberError] = useState("");
+  const membersWanted = useRef(MEMBERS_PAGE);
+  const memberSeq = useRef(0);
   const selected = active.find((l) => l.id === selectedId) || null;
 
   useEffect(() => {
@@ -4843,26 +4992,43 @@ function ListsTab({ api, lists, onCreate, onEdit, onArchive, onOpenContact }: {
     }
   }, [active, selectedId]);
 
-  useEffect(() => {
-    if (!selectedId) return;
-    let cancelled = false;
+  // Reads the members after a contact id until `count` rows or the end.
+  const loadMembers = useCallback(async (listId: number, after: number, count: number) => {
+    const seq = ++memberSeq.current;
     setLoadingMembers(true);
     setMemberError("");
-    api<{ contacts?: Contact[] }>("GET", `/lists/${selectedId}/members`, undefined, { limit: "100", after_contact_id: String(memberCursor) })
-      .then((r) => {
-        if (!cancelled) {setMembers(prev => memberCursor ? [...prev, ...(r.contacts || [])] : r.contacts || []);setHasMoreMembers((r.contacts || []).length === 100); }
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setMembers([]);
-          setMemberError((e as Error).message);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingMembers(false);
-      });
-    return () => { cancelled = true; };
-  }, [api, selectedId, lists, memberCursor]);
+    try {
+      const rows: Contact[] = [];
+      let cursor = after;
+      let more = true;
+      while (more && rows.length < count) {
+        const limit = Math.min(500, count - rows.length);
+        const r = await api<{ contacts?: Contact[] }>("GET", `/lists/${listId}/members`, undefined, { limit: String(limit), after_contact_id: String(cursor) });
+        if (seq !== memberSeq.current) return;
+        const page = r.contacts || [];
+        rows.push(...page);
+        more = page.length === limit;
+        if (page.length) cursor = Number(page[page.length - 1].id);
+      }
+      setMembers((prev) => uniqueById(after ? [...prev, ...rows] : rows));
+      setHasMoreMembers(more);
+    } catch (e) {
+      if (seq === memberSeq.current) setMemberError((e as Error).message);
+    } finally {
+      if (seq === memberSeq.current) setLoadingMembers(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    membersWanted.current = MEMBERS_PAGE;
+    setMembers([]);
+    setHasMoreMembers(false);
+  }, [selectedId]);
+  // `lists` changes on every membership event: re-read the pages already open.
+  useEffect(() => {
+    if (selectedId) void loadMembers(selectedId, 0, membersWanted.current);
+    return () => { memberSeq.current++; };
+  }, [loadMembers, selectedId, lists]);
 
   return (
     <div className="p-6 max-w-6xl space-y-4">
@@ -4946,11 +5112,15 @@ function ListsTab({ api, lists, onCreate, onEdit, onArchive, onOpenContact }: {
                   </div>
                 </header>
 
-                {loadingMembers ? (
+                {memberError && (
+                  <div role="alert" className="p-4 text-red text-xs break-words">
+                    Could not load members: {memberError}{" "}
+                    <button type="button" onClick={() => loadMembers(selected.id, 0, membersWanted.current)} className="text-accent underline">Retry</button>
+                  </div>
+                )}
+                {members.length === 0 && loadingMembers ? (
                   <div className="p-4 text-text-muted text-xs">Loading members…</div>
-                ) : memberError ? (
-                  <div className="p-4 text-red text-xs">{memberError}</div>
-                ) : members.length === 0 ? (
+                ) : members.length === 0 ? memberError ? null : (
                   <div className="p-4 text-text-muted text-xs">No members in this list.</div>
                 ) : (
                   <ul className="divide-y divide-border">
@@ -4971,7 +5141,10 @@ function ListsTab({ api, lists, onCreate, onEdit, onArchive, onOpenContact }: {
                 )}
                 {hasMoreMembers && (
                   <div className="border-t border-border px-3 py-2 text-xs text-text-dim">
-                    <button disabled={loadingMembers} onClick={() => setMemberCursor(Number(members[members.length-1]?.id || 0))}>Load more members</button>
+                    <button type="button" disabled={loadingMembers} onClick={() => {
+                      membersWanted.current = members.length + MEMBERS_PAGE;
+                      void loadMembers(selected.id, Number(members[members.length - 1]?.id || 0), MEMBERS_PAGE);
+                    }} className="text-accent disabled:opacity-50">{loadingMembers ? "Loading…" : "Load more members"}</button>
                   </div>
                 )}
               </>

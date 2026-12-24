@@ -7,6 +7,20 @@ import (
 	"time"
 )
 
+// clearedSuppressionStatus is the status part of an UPDATE that runs when
+// Messaging does not suppress an address. A status that came from a Messaging
+// suppression goes back to active. Direct evidence stays, and so does an
+// imported unsubscribe or bounce that Messaging was never told about: its
+// absence there says nothing. Once Messaging holds the import, removing it
+// there releases the address here too.
+const clearedSuppressionStatus = `status=CASE WHEN delivery_evidence IS NOT NULL THEN delivery_evidence
+			WHEN import_block IS NOT NULL AND import_block_synced_at IS NULL THEN import_block
+			WHEN status IN ('hard_bounced','complained','unsubscribed') THEN 'active' ELSE status END,
+		status_reason=CASE WHEN delivery_evidence IS NOT NULL OR (import_block IS NOT NULL AND import_block_synced_at IS NULL) THEN status_reason
+			WHEN status IN ('hard_bounced','complained','unsubscribed') THEN NULL ELSE status_reason END,
+		import_block=CASE WHEN import_block_synced_at IS NULL THEN import_block END,
+		import_block_synced_at=NULL`
+
 // reconcileProjectSuppressionState stages one Messaging snapshot and applies it
 // to a project in two set-based updates. Unchanged routes execute no UPDATE at
 // all. The snapshot timestamp prevents this older full-list read from
@@ -110,10 +124,7 @@ func reconcileProjectSuppressionState(db *sql.DB, pid string, items []messagingS
 	SET suppressed=0, suppression_kind=NULL, suppression_match=NULL,
 		suppression_reason=NULL, suppression_source=NULL, suppressed_at=NULL,
 		suppression_checked_at=?,
-		status=CASE WHEN target.delivery_evidence IS NOT NULL THEN target.delivery_evidence
-			WHEN target.status IN ('hard_bounced','complained','unsubscribed') THEN 'active' ELSE target.status END,
-		status_reason=CASE WHEN target.delivery_evidence IS NOT NULL THEN target.status_reason
-			WHEN target.status IN ('hard_bounced','complained','unsubscribed') THEN NULL ELSE target.status_reason END,
+		`+clearedSuppressionStatus+`,
 		updated_at=CURRENT_TIMESTAMP
 	FROM contact_channels c
 	WHERE target.project_id=? AND c.project_id=target.project_id AND c.id=target.channel_id

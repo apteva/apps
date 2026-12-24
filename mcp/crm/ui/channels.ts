@@ -1,7 +1,7 @@
-export const channelPresentation: Record<string, { label: string; icon: string; color: string; backgroundColor: string }> = {
-  email: { label: "Email", icon: "✉", color: "var(--info, #60a5fa)", backgroundColor: "rgba(59,130,246,0.14)" },
-  whatsapp: { label: "WhatsApp", icon: "◉", color: "var(--success, #4ade80)", backgroundColor: "rgba(34,197,94,0.14)" },
-  sms: { label: "SMS", icon: "▤", color: "var(--crm-sms-color, #c4b5fd)", backgroundColor: "rgba(139,92,246,0.14)" },
+export const channelPresentation: Record<string, { label: string; color: string; backgroundColor: string }> = {
+  email: { label: "Email", color: "var(--info, #60a5fa)", backgroundColor: "rgba(59,130,246,0.14)" },
+  whatsapp: { label: "WhatsApp", color: "var(--success, #4ade80)", backgroundColor: "rgba(34,197,94,0.14)" },
+  sms: { label: "SMS", color: "var(--crm-sms-color, #c4b5fd)", backgroundColor: "rgba(139,92,246,0.14)" },
 };
 
 export const channelThemeCSS = ':root{--crm-sms-color:#c4b5fd}[data-mode="light"]{--crm-sms-color:#6d28d9}';

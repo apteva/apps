@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: crm
 display_name: CRM
-version: 0.12.1
+version: 0.13.0
 description: |
   Contacts store for Apteva agents and human teams. Multi-value channels
   (emails, phones, social), typed custom attributes with provenance,
@@ -145,13 +145,13 @@ provides:
     - name: messaging_inbound_receive
       description: Receive inbound Messaging deliveries and normalized attachments; require a canonical receiving identity and ignore suppressed, unmatched, or foreign-project email deliveries before creating CRM data.
     - name: contacts_list_messageable
-      description: List contacts with at least one non-suppressed, non-quarantined route for the requested email, SMS, or WhatsApp transport.
+      description: List contacts with at least one non-suppressed, non-quarantined route for the requested email, SMS, or WhatsApp transport, newest contact first; when has_more is true, pass next_cursor back as cursor.
     - name: contacts_resolve_audience
       description: Resolve a segment, list, or single contact into channel-eligible recipients, exclusions, and exact raw/eligible counts with cursor pagination.
     - name: contacts_list_conversations
       description: List a contact's recent conversations (each with status + priority); optional status filter.
     - name: contacts_get_conversation
-      description: Fetch one conversation with a paged recent activity chain and Messaging delivery state.
+      description: Fetch one conversation with its 20 most recent activities and Messaging delivery state; long bodies are cut. Page with activity_offset, raise activity_limit, or pass full_bodies for whole bodies.
     - name: contacts_set_conversation_status
       description: Set a conversation's workflow status (open/pending/closed/spam) and/or priority (low/normal/high/urgent). Spam marks the contact and best-effort adds a Messaging suppression for the sender or email domain. Closing an email conversation marks its Gmail threads read (they stay in the inbox).
     - name: conversations_inbox
@@ -578,7 +578,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: crm/v0.12.1
+    ref: crm/v0.13.0
     entry: mcp/crm
   port: 8080
   health_check: /health
