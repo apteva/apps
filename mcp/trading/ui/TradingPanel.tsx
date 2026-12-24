@@ -1,4 +1,5 @@
 import { HedgeBooks } from "./HedgeBooks";
+import { VenueBooks } from "./VenueBooks";
 import {PaperRisk} from "./PathReport";
 import { ContractBooks } from "./ContractBooks";
 // TradingPanel — native React panel for the trading app. Styled with
@@ -980,7 +981,7 @@ function pnlClass(n: number | undefined): string {
 
 // ─── Main ──────────────────────────────────────────────────────────
 
-type TabId = "portfolios" | "trade" | "positions" | "risk" | "agents" | "brokers" | "journal" | "futures" | "hedges";
+type TabId = "portfolios" | "trade" | "positions" | "risk" | "agents" | "brokers" | "journal" | "futures" | "hedges" | "arbitrage";
 
 export default function TradingPanel(props: NativePanelProps) { return <TradingPanelInstance key={`${props.projectId}:${props.installId}`} {...props} />; }
 function TradingPanelInstance({ projectId, installId }: NativePanelProps) {
@@ -1073,7 +1074,7 @@ function TradingPanelInstance({ projectId, installId }: NativePanelProps) {
       </header>
 
       <nav className="flex overflow-x-auto border-b border-border px-3 text-xs">
-        {(["portfolios","trade","positions","risk","agents","brokers","journal","futures","hedges"] as TabId[]).map((id) => {
+        {(["portfolios","trade","positions","risk","agents","brokers","journal","futures","hedges","arbitrage"] as TabId[]).map((id) => {
           const active = id === tab;
           return (
             <button
@@ -1093,6 +1094,7 @@ function TradingPanelInstance({ projectId, installId }: NativePanelProps) {
 
       <div className="flex-1 overflow-auto p-4">
         {tab === "hedges" && <HedgeBooks api={api} />}
+        {tab === "arbitrage" && <VenueBooks api={api} />}
         {tab === "futures" && <ContractBooks api={api} />}
         {selected?.execution_environment === "simulation" && (tab==="risk"||tab==="portfolios") && <PaperRisk key={selected.id} api={api} portfolio={selected.id} compact={tab==="portfolios"}/>}
         {tab === "portfolios" && (

@@ -9,7 +9,7 @@ const window=new Window({url:"http://localhost"});
 Object.assign(globalThis,{window,document:window.document,HTMLElement:window.HTMLElement,IS_REACT_ACT_ENVIRONMENT:true,EventSource:class {close(){}}});
 let root:Root;
 afterEach(async()=>{await act(async()=>root?.unmount());document.body.innerHTML="";globalThis.fetch=originalFetch});
-for(const [name,Component,expected]of [["Trading",Trading,["portfolios","trade","positions","risk","agents","brokers","journal","futures","hedges"]],["Strategies",Strategies,["strategies","backtests","futures","hedges","python"]]]as const){
+for(const [name,Component,expected]of [["Trading",Trading,["portfolios","trade","positions","risk","agents","brokers","journal","futures","hedges","arbitrage"]],["Strategies",Strategies,["strategies","backtests","futures","hedges","arbitrage","python"]]]as const){
  test(`${name} exposes only its own work areas`,async()=>{
   globalThis.fetch=(async()=>new Response(JSON.stringify({portfolios:[],strategies:[]}),{headers:{"Content-Type":"application/json"}}))as typeof fetch;
   const node=document.createElement("div");document.body.append(node);root=createRoot(node);

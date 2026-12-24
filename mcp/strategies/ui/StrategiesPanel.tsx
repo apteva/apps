@@ -1,5 +1,6 @@
 import { PythonLab } from "./PythonLab";
 import { HedgeBooks } from "../../trading/ui/HedgeBooks";
+import { VenueBooks } from "../../trading/ui/VenueBooks";
 import {PathControls} from "./PathControls";
 import {RiskReport,type Report as PaperReport} from "../../trading/ui/PathReport";
 import { ContractAssignments } from "./ContractAssignments";
@@ -742,7 +743,7 @@ function pnlClass(n: number | undefined): string {
 
 // ─── Main ──────────────────────────────────────────────────────────
 
-type TabId = "strategies" | "backtests" | "futures" | "hedges" | "python";
+type TabId = "strategies" | "backtests" | "futures" | "hedges" | "arbitrage" | "python";
 
 export default function StrategiesPanel(props: NativePanelProps) { return <StrategiesPanelInstance key={`${props.projectId}:${props.installId}`} {...props} />; }
 function StrategiesPanelInstance({ projectId, installId }: NativePanelProps) {
@@ -829,7 +830,7 @@ function StrategiesPanelInstance({ projectId, installId }: NativePanelProps) {
       </header>
 
       <nav className="flex overflow-x-auto border-b border-border px-3 text-xs">
-        {(["strategies","backtests","futures","hedges","python"] as TabId[]).map((id) => {
+        {(["strategies","backtests","futures","hedges","arbitrage","python"] as TabId[]).map((id) => {
           const active = id === tab;
           return (
             <button
@@ -850,6 +851,7 @@ function StrategiesPanelInstance({ projectId, installId }: NativePanelProps) {
       <div className="flex-1 overflow-auto p-4">
         {tab === "python" && <PythonLab key={projectId} api={api} />}
         {tab === "hedges" && <HedgeBooks api={api} research />}
+        {tab === "arbitrage" && <VenueBooks api={api} research />}
         {tab === "futures" && <ContractAssignments api={api} />}
         {tab === "strategies" && (
           <StrategiesTab portfolio={selected} api={api} projectId={projectId} setError={setError} />
