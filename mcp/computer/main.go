@@ -415,7 +415,7 @@ func (a *App) OnUnmount(ctx *sdk.AppCtx) error {
 			s.clearPreparedUpload()
 			return
 		}
-		if _, err := a.finalizeSession(ctx, id, s, "interrupted", "app_unmount", "session.closed"); err != nil && ctx != nil {
+		if _, err := a.finalizeSession(sessionCtx(ctx, s), id, s, "interrupted", "app_unmount", "session.closed"); err != nil && ctx != nil {
 			ctx.Logger().Warn("computer session shutdown failed", "session_id", id, "err", err.Error())
 		}
 	})
@@ -5480,8 +5480,7 @@ func createBrowserbaseContext(ctx *sdk.AppCtx) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("browserbase create context: HTTP %d: %s", resp.StatusCode, string(b))
+		return "", fmt.Errorf("browserbase create context: %w", providerhttp.NewStatusError(resp, apiKey))
 	}
 	var out struct {
 		ID string `json:"id"`
@@ -5512,8 +5511,7 @@ func deleteBrowserbaseContext(ctx *sdk.AppCtx, providerID string) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 && resp.StatusCode != http.StatusNotFound {
-		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("browserbase delete context: HTTP %d: %s", resp.StatusCode, string(b))
+		return fmt.Errorf("browserbase delete context: %w", providerhttp.NewStatusError(resp, apiKey))
 	}
 	return nil
 }

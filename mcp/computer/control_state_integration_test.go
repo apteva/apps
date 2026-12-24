@@ -47,10 +47,11 @@ func TestComputerAppBrowserControlStateMetadata(t *testing.T) {
 	if strings.Contains(mustJSON(shot["som"]), "do-not-expose-password") {
 		t.Fatal("password value exposed in semantics")
 	}
-	_, err := sc.MCPRaw("tools/call", map[string]any{"name": "computer_use", "arguments": map[string]any{"action": "set_checked", "session_id": sid, "target_id": off["id"], "som_revision": shot["som_revision"], "checked": true, "observation": "som_delta"}})
+	result, err := sc.MCPRaw("tools/call", map[string]any{"name": "computer_use", "arguments": map[string]any{"action": "set_checked", "session_id": sid, "target_id": off["id"], "som_revision": shot["som_revision"], "checked": true, "observation": "som_delta"}})
 	// The fixture has no click handler: native button state must not be invented.
-	if err == nil || !strings.Contains(err.Error(), "final state did not match") {
-		t.Fatal("unhandled switch click was incorrectly verified")
+	// A failed input is a structured result, not a call error.
+	if err != nil || !strings.Contains(mustJSON(result), "final state did not match") {
+		t.Fatalf("unhandled switch click was incorrectly verified: %s %v", result, err)
 	}
 }
 

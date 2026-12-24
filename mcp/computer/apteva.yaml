@@ -2,8 +2,17 @@ schema: apteva-app/v1
 
 name: computer
 display_name: Computer
-version: 0.24.1
+version: 0.25.0
 description: |
+  v0.25.0 fixes an audit of the whole app. Projects can no longer read or
+  block each other's sessions. Clicks go to the labelled element even when rows
+  repeat a test id, and are refused when something covers it. Enter, Space and
+  Shift+letter reach the page. JavaScript dialogs are answered at once and
+  reported. Saved logins survive a tab switch. Failed cloud opens are released
+  again until they succeed, and provider errors no longer contain keys. Phone
+  sessions in use stay open, and an input error no longer locks them. The panel
+  keeps errors visible, names every session and finds every saved context.
+
   v0.24.1 lets the operator pin the local Chrome executable with chrome_path.
   The setting takes precedence over CHROME_BIN and automatic discovery.
   An invalid override stops startup without switching browsers.

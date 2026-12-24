@@ -155,7 +155,8 @@ var privateActionKeys = []string{
 	"requested_option", "requested_options", "select_control_text", "select_matched", "select_selected", "select_options", "visible_options", "select_error",
 	"temporal_value", "temporal_previous_value", "temporal_requested_value", "temporal_normalized_value", "temporal_actual_value",
 	"text_value", "text_previous_value", "text_rendered",
-	"som", "som_delta", "recovery_targets",
+	"som", "som_delta", "recovery_targets", "dialogs", "dialog_next_step",
+	"steps", // a stopped batch lists each finished step with its values
 }
 
 func publicActionEvent(data map[string]any) map[string]any {

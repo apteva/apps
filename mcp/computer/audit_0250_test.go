@@ -228,3 +228,18 @@ func TestHistoryPageUsesProjectIndex(t *testing.T) {
 		t.Fatalf("history page sorts the table:\n%s", plan)
 	}
 }
+
+func TestShutdownEventsCarryTheirProject(t *testing.T) {
+	rec := tk.NewEmitRecorder()
+	ctx := tk.NewAppCtx(t, "apteva.yaml", tk.WithEmitter(rec))
+	app := testApp(map[string]*session{"br": scopedTestSession("p", "local", &historyFakeComp{})})
+	if err := app.OnUnmount(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range rec.Events() {
+		if event.Topic == "session.closed" && event.ProjectID == "p" {
+			return
+		}
+	}
+	t.Fatal("no session.closed event for the session's project")
+}

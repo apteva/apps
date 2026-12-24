@@ -149,14 +149,6 @@ Current SoM: %s`, mustJSON(targets))
 	})
 	targets = mapsFromAny(shot["som"])
 	locked := findMapByString(t, targets, "accessible_name", "Insights end date")
-	_, textErr := sc.MCPRaw("tools/call", map[string]any{
-		"name": "computer_use", "arguments": map[string]any{
-			"session_id": sessionID, "action": "set_text", "selector": "#end", "text": "08/20/2026",
-		},
-	})
-	if textErr == nil || !strings.Contains(textErr.Error(), "actual single-line value") || strings.Contains(textErr.Error(), "paragraph") {
-		t.Fatalf("single-line rejection used misleading paragraph verification: %v", textErr)
-	}
 	failure := sc.MCP("computer_use", map[string]any{
 		"session_id": sessionID, "action": "set_temporal", "target_id": stringValue(locked["id"]),
 		"expected_name": "Insights end date", "value": "2026-08-20",
@@ -211,6 +203,17 @@ Current SoM: %s`, mustJSON(failure), mustJSON(targets))
 	finalEnd := findMapByString(t, mapsFromAny(finalShot["som"]), "accessible_name", "Insights end date")
 	if stringValue(finalEnd["current_value"]) != "08/20/2026" {
 		t.Fatalf("calendar fallback did not update controlled state: %v", finalEnd)
+	}
+
+	// Last, because a rejected input blocks further input in this session.
+	textResult, textErr := sc.MCPRaw("tools/call", map[string]any{
+		"name": "computer_use", "arguments": map[string]any{
+			"session_id": sessionID, "action": "set_text", "selector": "#end", "text": "08/21/2026",
+		},
+	})
+	// A failed input is a structured result, not a call error.
+	if rejection := mustJSON(textResult); textErr != nil || !strings.Contains(rejection, "actual single-line value") || strings.Contains(rejection, "paragraph") {
+		t.Fatalf("single-line rejection used misleading paragraph verification: %s %v", rejection, textErr)
 	}
 	t.Logf("controlled masked date validated with backend=%s llm=%t", backend, withLLM)
 }
