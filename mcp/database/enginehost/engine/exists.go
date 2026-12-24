@@ -616,7 +616,9 @@ func compileExists(c Collection, f *Filter) (string, []any) {
 		alternatives[i] = "(" + strings.Join(pairs, " AND ") + ")"
 	}
 	where, args := compileFilter(clause.plan.foreign, clause.Where)
-	return prefix + " (SELECT 1 FROM " + table(clause.plan.foreign) + " AS " + clause.plan.alias + " WHERE (" + strings.Join(alternatives, " OR ") + ") AND (" + where + "))", args
+	// SQLite 3.53 can turn EXISTS into a join. With OR alternatives and a where
+	// using != that join loses matches; a LIMIT keeps the correlated subquery.
+	return prefix + " (SELECT 1 FROM " + table(clause.plan.foreign) + " AS " + clause.plan.alias + " WHERE (" + strings.Join(alternatives, " OR ") + ") AND (" + where + ") LIMIT 1)", args
 }
 
 func compileExistsPair(c Collection, p *existsPlan, pair existsPair) string {
