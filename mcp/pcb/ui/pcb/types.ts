@@ -1,6 +1,6 @@
 // Shapes returned by the PCB Studio HTTP API, plus the small request helpers.
 
-export interface Artifact { id:number; kind:string; format:string; name:string; size_bytes:number; storage_file_id?:string }
+export interface Artifact { id:number; kind:string; format:string; name:string; size_bytes:number; storage_file_id?:string; storage_status?:string }
 export interface Check { code:string; severity:"error"|"warning"|"info"; message:string; object_ids?:string[] }
 export interface Validation { status:string; errors:number; warnings:number; report:{ checks:Check[] } }
 export interface Revision { id:number; number:number; source_sha256:string; definition:Definition; parent_id?:number; note?:string; author?:string; created_at?:string; validation_status?:string }
@@ -31,7 +31,7 @@ export interface RoutePlan { status:string;grid_nm:number;routed_nets:string[];s
 export interface SimulationResult { status:string;duration_us:number;step_us:number;samples:number;final_voltage_v:Record<string,number>;final_digital:Record<string,string>;waveforms:{probe_id:string;net_id:string;kind:string;unit:string;points:{time_us:number;value:number;digital?:string}[]}[];device_states?:Record<string,unknown>[];warnings?:string[] }
 export interface FirmwareResult { status:string;runtime:string;board:string;duration_us:number;serial_baud?:number;serial_output:string[];pin_states:Record<string,string>;i2c_transactions:{time_us:number;address:number;bytes:number[];status:string}[];warnings?:string[] }
 export interface WiringSpec { schema:string;canvas:{width:number;height:number;grid?:number};parts:{id:string;library_id:string;label?:string;x:number;y:number;rotation_deg?:number;properties?:Record<string,unknown>}[];wires:{id:string;net_id:string;color?:string;from:{part_id:string;pin_id:string};to:{part_id:string;pin_id:string};points?:{x:number;y:number}[]}[];annotations?:{id:string;text:string;x:number;y:number}[];steps?:{id:string;title:string;instruction:string;part_ids?:string[];wire_ids?:string[]}[];firmware?:{board:string;source:string;pin_map?:Record<string,string>} }
-export interface WiringSimulation { status:string;board:string;firmware:FirmwareResult;part_states:Record<string,{active?:boolean;brightness?:number;color?:string}> }
+export interface WiringSimulation { status:string;warnings?:string[];board:string;firmware:FirmwareResult;part_states:Record<string,{active?:boolean;brightness?:number;color?:string}> }
 export interface FabricationVerification { status:string;errors:number;checks:Check[];files:{path:string;kind:string;bytes:number;apertures?:number;draws?:number;regions?:number;drill_tools?:number;holes?:number}[];summary:Record<string,number> }
 export interface ProductionReadiness { status:string;errors:number;warnings:number;checks:Check[];metrics:Record<string,number>;physical_validation:string;next_action:string }
 
