@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	sdk "github.com/apteva/app-sdk"
 )
@@ -507,7 +509,7 @@ func (a *App) handleArtifact(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, err)
 		return
 	}
-	file, err := os.Open(artifact.LocalPath)
+	body, err := readArtifactBody(artifact)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeJSONError(w, 410, "local artifact is unavailable; use its Storage file id")
@@ -516,16 +518,10 @@ func (a *App) handleArtifact(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		writeHTTPError(w, err)
-		return
-	}
 	w.Header().Set("Content-Type", artifact.ContentType)
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(artifact.Name)))
 	w.Header().Set("ETag", `"`+artifact.SHA256+`"`)
-	http.ServeContent(w, r, artifact.Name, info.ModTime(), file)
+	http.ServeContent(w, r, artifact.Name, time.Time{}, bytes.NewReader(body))
 }
 func (a *App) handleExamples(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {

@@ -562,41 +562,45 @@ func (s *Service) Release(_ context.Context, designID, revisionID int64, note st
 	return artifact, err
 }
 
+// persistArtifact keeps an artifact locally and in Storage. A failed Storage
+// upload is not an error: the artifact is returned with storage_status
+// "failed" and storage_error, and producing the same content again retries the
+// upload on the same row.
 func (s *Service) persistArtifact(design *Design, revision *Revision, kind, format, contentType string, body []byte, metadata map[string]any) (*Artifact, error) {
 	sum := sha256.Sum256(body)
 	hash := hex.EncodeToString(sum[:])
-	ext := format
-	// Manufacturing and release artifacts are both ZIP files, but they contain
-	// different payloads. Include their semantic kind so one local-cache write
-	// can never overwrite the other for the same immutable revision.
 	suffix := ""
 	if kind != "preview" && kind != "bom" {
 		suffix = "-" + safeFilename(kind)
 	}
-	// Simulations and firmware runs are repeatable experiments on the same
-	// immutable revision. Content-address their names so a fault run, changed
-	// probe set, or different sketch can never overwrite an earlier local
-	// result. Manufacturing and release names remain stable for downstream
-	// handoff conventions.
+	base := fmt.Sprintf("%s-r%d%s", safeFilename(design.Name), revision.Number, suffix)
+	// The local file name always carries the content hash, so two different
+	// results can never share a file. The artifact name shows the hash only for
+	// repeatable experiments; other names stay stable for handoff.
+	local := base + "-" + hash[:12] + "." + format
+	name := base + "." + format
 	if kind == "simulation" || kind == "firmware" || kind == "wiring-simulation" {
-		digest := hash
-		if len(digest) > 12 {
-			digest = digest[:12]
-		}
-		suffix += "-" + digest
+		name = local
 	}
-	name := fmt.Sprintf("%s-r%d%s.%s", safeFilename(design.Name), revision.Number, suffix, ext)
 	dir := filepath.Join(s.artifactRoot, fmt.Sprintf("design-%d", design.ID), fmt.Sprintf("revision-%d", revision.ID))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, name)
+	path := filepath.Join(dir, local)
 	if err := os.WriteFile(path, body, 0o600); err != nil {
 		return nil, err
 	}
+	existing, err := s.store.FindArtifact(s.project, design.ID, revision.ID, kind, hash)
+	if err != nil {
+		return nil, err
+	}
 	storageID := ""
-	var uploadErr error
-	if s.ctx != nil {
+	switch {
+	case existing != nil && existing.StorageFileID != "":
+		storageID = existing.StorageFileID
+		metadata["storage_upload_status"] = "uploaded"
+	case s.ctx != nil:
+		var uploadErr error
 		storageID, uploadErr = s.uploadStorage(name, contentType, body, design.ID, revision.ID, hash)
 		if uploadErr != nil {
 			s.ctx.Logger().Error("required PCB artifact Storage upload failed", "format", format, "err", uploadErr)
@@ -605,21 +609,33 @@ func (s *Service) persistArtifact(design *Design, revision *Revision, kind, form
 		} else {
 			metadata["storage_upload_status"] = "uploaded"
 		}
-	} else {
+	default:
 		metadata["storage_upload_status"] = "local-only"
 	}
 	meta, _ := json.Marshal(metadata)
 	artifact, err := s.store.SaveArtifact(s.project, Artifact{DesignID: design.ID, RevisionID: revision.ID, Kind: kind, Format: format, Name: name, ContentType: contentType, LocalPath: path, StorageFileID: storageID, SHA256: hash, SizeBytes: int64(len(body)), Metadata: meta})
-	if err == nil && s.ctx != nil {
-		s.ctx.Emit("pcb.artifact.created", map[string]any{"design_id": design.ID, "revision_id": revision.ID, "artifact_id": artifact.ID, "kind": kind, "format": format, "storage_file_id": storageID})
-	}
 	if err != nil {
 		return nil, err
 	}
-	if uploadErr != nil {
-		return artifact, fmt.Errorf("artifact retained locally but required Storage upload failed: %w", uploadErr)
+	// A reused row is only worth an event when it gained its Storage file.
+	if s.ctx != nil && (existing == nil || existing.StorageFileID != artifact.StorageFileID) {
+		s.ctx.Emit("pcb.artifact.created", map[string]any{"design_id": design.ID, "revision_id": revision.ID, "artifact_id": artifact.ID, "kind": kind, "format": format, "storage_file_id": artifact.StorageFileID, "storage_status": artifact.StorageStatus})
 	}
 	return artifact, nil
+}
+
+// readArtifactBody returns the local copy, but only when it is still the
+// content that was stored: before 0.12.1 two results could share one file.
+func readArtifactBody(artifact *Artifact) ([]byte, error) {
+	body, err := os.ReadFile(artifact.LocalPath)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(body)
+	if hex.EncodeToString(sum[:]) != artifact.SHA256 {
+		return nil, fmt.Errorf("local copy of artifact %d was replaced by a later result; %w", artifact.ID, os.ErrNotExist)
+	}
+	return body, nil
 }
 
 func (s *Service) uploadStorage(name, contentType string, body []byte, designID, revisionID int64, hash string) (string, error) {

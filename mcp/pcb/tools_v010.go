@@ -17,7 +17,7 @@ func (a *App) v010Tools() []sdk.Tool {
 		{Name: "pcb_bringup_plan", Description: "Return the revision's measurable bring-up checks (inspection, no-short resistance, rail voltages, firmware) with expected ranges.", InputSchema: designActionSchema(id), HandlerCtx: a.toolBringUpStatus},
 		{Name: "pcb_bringup_record", Description: "Record bring-up measurements for one manufactured board. Numeric checks take value; inspection and firmware checks take passed.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "board_serial": str, "measurements": map[string]any{"type": "array", "minItems": 1, "maxItems": 200, "items": measurement}}, []string{"design_id", "board_serial", "measurements"}), HandlerCtx: a.toolBringUpRecord},
 		{Name: "pcb_bringup_status", Description: "Return per-board bring-up results and the physical-validation status that feeds the readiness gate.", InputSchema: designActionSchema(id), HandlerCtx: a.toolBringUpStatus},
-		{Name: "pcb_order_prepare", Description: "Validate and package a fabrication order (Gerbers, drills, optional assembly files, order.json) and track it as prepared. Placing the order happens at the fab; record the result with pcb_order_update.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "fabricator": str, "quantity": map[string]any{"type": "integer", "minimum": 1, "maximum": 100000}, "assembly": map[string]any{"type": "boolean"}, "surface_finish": str, "solder_mask": str, "copper_weight_oz": map[string]any{"type": "integer", "minimum": 0, "maximum": 6}, "note": str}, []string{"design_id", "fabricator", "quantity"}), HandlerCtx: a.toolOrderPrepare},
+		{Name: "pcb_order_prepare", Description: "Validate and package a fabrication order (Gerbers, drills, optional assembly files, order.json) and track it as prepared. The order is kept even when the Storage upload fails (storage_status \"failed\"); calling again with the same options retries the upload on the same order. Placing the order happens at the fab; record the result with pcb_order_update.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "fabricator": str, "quantity": map[string]any{"type": "integer", "minimum": 1, "maximum": 100000}, "assembly": map[string]any{"type": "boolean"}, "surface_finish": str, "solder_mask": str, "copper_weight_oz": map[string]any{"type": "integer", "minimum": 0, "maximum": 6}, "note": str}, []string{"design_id", "fabricator", "quantity"}), HandlerCtx: a.toolOrderPrepare},
 		{Name: "pcb_order_update", Description: "Record a fab quote, order number, status change (quoted, placed, in_production, shipped, delivered, cancelled) or tracking for an order.", InputSchema: schemaObject(map[string]any{"order_id": id, "status": map[string]any{"type": "string", "enum": []string{"quoted", "placed", "in_production", "shipped", "delivered", "cancelled"}}, "external_order_id": str, "quote_amount": map[string]any{"type": "number", "minimum": 0}, "quote_currency": str, "tracking": str, "note": str}, []string{"order_id"}), HandlerCtx: a.toolOrderUpdate},
 		{Name: "pcb_orders_list", Description: "List fabrication orders for a design, newest first.", InputSchema: schemaObject(map[string]any{"design_id": id}, []string{"design_id"}), HandlerCtx: a.toolOrdersList},
 		{Name: "pcb_panelize", Description: "Panelize a revision for production: rows x columns copies with spacing, rails (default 5 mm top/bottom) carrying 3 fiducials and 4 NPTH tooling holes, separated by V-score lines (gerbers/V_Score.gbr) or routed tabs with mouse-bite NPTH perforations. Stores a verified panel ZIP (all Gerbers, PTH/NPTH drills, gbrjob, panel.json) as an artifact; the design revision is not changed.", InputSchema: schemaObject(map[string]any{"design_id": id, "revision_id": id, "rows": map[string]any{"type": "integer", "minimum": 1, "maximum": 20}, "columns": map[string]any{"type": "integer", "minimum": 1, "maximum": 20}, "spacing_nm": map[string]any{"type": "integer", "minimum": 0, "maximum": 20_000_000}, "rail_width_nm": map[string]any{"type": "integer", "minimum": 0, "maximum": 30_000_000}, "rail_sides": map[string]any{"type": "string", "enum": []string{"top_bottom", "left_right", "all"}}, "separation": map[string]any{"type": "string", "enum": []string{"vscore", "tabs"}}, "tab_width_nm": map[string]any{"type": "integer", "minimum": 0, "maximum": 20_000_000}}, []string{"design_id", "rows", "columns"}), HandlerCtx: a.toolPanelize},
@@ -90,11 +90,18 @@ func (a *App) toolOrderPrepare(_ context.Context, app *sdk.AppCtx, args map[stri
 	}
 	options := OrderOptions{Fabricator: stringArg(args, "fabricator"), Quantity: intArg(args, "quantity"), Assembly: boolArg(args, "assembly"), SurfaceFinish: stringArg(args, "surface_finish"), SolderMask: stringArg(args, "solder_mask"), CopperWeightOz: intArg(args, "copper_weight_oz"), Note: stringArg(args, "note")}
 	order, artifact, err := s.OrderPrepare(int64Arg(args, "design_id"), int64Arg(args, "revision_id"), options)
-	out := map[string]any{"order": order, "artifact": artifact}
-	if page, ok := fabricatorUploadPages[options.Fabricator]; ok {
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"order": order, "artifact": artifact, "storage_status": artifact.StorageStatus}
+	if artifact.StorageStatus == "failed" {
+		out["storage_error"] = artifact.StorageError
+		out["next_step"] = "The order is kept and its package is saved locally, but the Storage upload failed. Run pcb_order_prepare again with the same options to retry the upload; it does not add a second order."
+	}
+	if page, ok := fabricatorUploadPages[order.Fabricator]; ok {
 		out["upload_page"] = page
 	}
-	return out, err
+	return out, nil
 }
 
 func (a *App) toolOrderUpdate(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {

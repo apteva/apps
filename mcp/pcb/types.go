@@ -643,17 +643,21 @@ type ValidationRun struct {
 }
 
 type Artifact struct {
-	ID            int64           `json:"id"`
-	DesignID      int64           `json:"design_id"`
-	RevisionID    int64           `json:"revision_id"`
-	Kind          string          `json:"kind"`
-	Format        string          `json:"format"`
-	Name          string          `json:"name"`
-	ContentType   string          `json:"content_type"`
-	LocalPath     string          `json:"-"`
-	StorageFileID string          `json:"storage_file_id,omitempty"`
-	SHA256        string          `json:"sha256"`
-	SizeBytes     int64           `json:"size_bytes"`
+	ID            int64  `json:"id"`
+	DesignID      int64  `json:"design_id"`
+	RevisionID    int64  `json:"revision_id"`
+	Kind          string `json:"kind"`
+	Format        string `json:"format"`
+	Name          string `json:"name"`
+	ContentType   string `json:"content_type"`
+	LocalPath     string `json:"-"`
+	StorageFileID string `json:"storage_file_id,omitempty"`
+	SHA256        string `json:"sha256"`
+	SizeBytes     int64  `json:"size_bytes"`
+	// StorageStatus is uploaded, failed or local-only. A failed upload keeps
+	// the local artifact; running the same tool again retries it.
+	StorageStatus string          `json:"storage_status,omitempty"`
+	StorageError  string          `json:"storage_error,omitempty"`
 	Metadata      json.RawMessage `json:"metadata,omitempty"`
 	CreatedAt     string          `json:"created_at"`
 }

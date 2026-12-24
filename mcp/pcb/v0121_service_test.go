@@ -1,9 +1,16 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"math"
+	"os"
 	"strings"
+	"sync"
 	"testing"
+
+	sdk "github.com/apteva/app-sdk"
+	tk "github.com/apteva/app-sdk/testkit"
 )
 
 // Regression tests for the 0.12.1 service fixes, one per finding.
@@ -100,3 +107,160 @@ func TestV0121PassiveValues(t *testing.T) {
 		t.Error("voltage requirement not applied")
 	}
 }
+
+// svcStorage is a Storage binding that can be switched off, and counts uploads.
+type svcStorage struct {
+	pcbBindingPlatform
+	mu      sync.Mutex
+	down    bool
+	uploads int
+}
+
+func (p *svcStorage) CallAppResult(app, tool string, args map[string]any, out any) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.uploads++
+	if p.down {
+		return errors.New("storage 503")
+	}
+	return p.pcbBindingPlatform.CallAppResult(app, tool, args, out)
+}
+
+// svcApp returns an app and service in project-a. extra options may add
+// config or an event recorder.
+func svcApp(t *testing.T, extra ...tk.Option) (*App, *Service, *svcStorage) {
+	t.Helper()
+	platform := &svcStorage{pcbBindingPlatform: pcbBindingPlatform{bindings: map[string]any{"storage": float64(41)}}}
+	ctx := tk.NewAppCtx(t, "apteva.yaml", append([]tk.Option{tk.WithProjectID("project-a"), tk.WithPlatform(platform)}, extra...)...)
+	app := &App{ctx: ctx, store: testStore(t), artifactRoot: t.TempDir()}
+	service, err := app.service(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return app, service, platform
+}
+
+// Item 4: different results of one kind keep their own file.
+func TestV0121ArtifactsNeverShareAFile(t *testing.T) {
+	_, s, _ := svcApp(t)
+	d := createDesignFrom(t, s, dhtExample(t), "node")
+	_, first, err := s.OrderPrepare(d.ID, 0, OrderOptions{Fabricator: "jlcpcb", Quantity: 5, Assembly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = s.OrderPrepare(d.ID, 0, OrderOptions{Fabricator: "pcbway", Quantity: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readArtifactBody(first); err != nil {
+		t.Fatalf("first package was overwritten: %v", err)
+	}
+	// A copy overwritten by an older version is refused, not served as real.
+	if err := os.WriteFile(first.LocalPath, []byte("other"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readArtifactBody(first); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("replaced content accepted: %v", err)
+	}
+}
+
+// Artifact de-duplication, and "newest" after a reuse.
+func TestV0121IdenticalArtifactsReuseTheRow(t *testing.T) {
+	_, s, storage := svcApp(t)
+	d := createDesignFrom(t, s, sensorNodeExample(), "node")
+	options := SimulationOptions{DurationUS: 200, StepUS: 100}
+	a, err := s.Simulate(d.ID, 0, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.Simulate(d.ID, 0, SimulationOptions{DurationUS: 300, StepUS: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := s.Simulate(d.ID, 0, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.store.ListArtifacts("project-a", d.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Artifact.ID != a.Artifact.ID || len(items) != 2 || storage.uploads != 2 {
+		t.Fatalf("first %d again %d rows %d uploads %d", a.Artifact.ID, again.Artifact.ID, len(items), storage.uploads)
+	}
+	if items[0].ID != a.Artifact.ID || items[1].ID != b.Artifact.ID {
+		t.Fatalf("newest first is %d, want the rerun %d", items[0].ID, a.Artifact.ID)
+	}
+}
+
+// Item 5: concurrent order updates merge.
+func TestV0121OrderUpdatesMerge(t *testing.T) {
+	_, s, _ := svcApp(t)
+	d := createDesignFrom(t, s, dhtExample(t), "node")
+	order, _, err := s.OrderPrepare(d.ID, 0, OrderOptions{Fabricator: "jlcpcb", Quantity: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	quote := 42.5
+	updates := []OrderUpdate{{ExternalOrderID: "JLC-1"}, {QuoteAmount: &quote, QuoteCurrency: "usd"}, {Tracking: "TRK"}, {Note: "a"}, {Note: "b"}, {Note: "c"}}
+	var wg sync.WaitGroup
+	for _, update := range updates {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := s.OrderUpdate(order.ID, update, ""); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	got, err := s.store.GetOrder("project-a", order.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ExternalOrderID != "JLC-1" || got.QuoteAmount == nil || *got.QuoteAmount != quote || got.Tracking != "TRK" || strings.Count(string(got.History), `"at"`) != len(updates)+1 {
+		t.Fatalf("updates lost: %+v history %s", got, got.History)
+	}
+	// The status rule applies to the stored order, not to an earlier read.
+	if _, err = s.OrderUpdate(order.ID, OrderUpdate{Status: "cancelled"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.store.UpdateOrder("project-a", order.ID, OrderUpdate{Status: "placed"}, ""); err == nil {
+		t.Fatal("a cancelled order moved to placed")
+	}
+}
+
+// Item 6: a failed Storage upload keeps the order, says so, and retries on the
+// same order.
+func TestV0121OrderSurvivesStorageFailure(t *testing.T) {
+	app, s, storage := svcApp(t)
+	d := createDesignFrom(t, s, dhtExample(t), "node")
+	prepare := func() (*Order, *Artifact, map[string]any) {
+		t.Helper()
+		result, err := app.toolOrderPrepare(context.Background(), app.ctx, map[string]any{"design_id": float64(d.ID), "fabricator": "jlcpcb", "quantity": float64(5)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := result.(map[string]any)
+		return out["order"].(*Order), out["artifact"].(*Artifact), out
+	}
+	storage.down = true
+	order, artifact, out := prepare()
+	if order.ID == 0 || out["storage_status"] != "failed" || !strings.Contains(artifact.StorageError, "503") {
+		t.Fatalf("failed upload: order %+v result %v", order, out)
+	}
+	storage.down = false
+	retried, artifact, out := prepare()
+	orders, _ := s.store.ListOrders("project-a", d.ID)
+	if retried.ID != order.ID || len(orders) != 1 || out["storage_status"] != "uploaded" || artifact.StorageFileID != "91" || artifact.StorageError != "" {
+		t.Fatalf("retry: order %d (first %d), %d orders, artifact %+v", retried.ID, order.ID, len(orders), artifact)
+	}
+	// Once the order moved on, preparing again is a new order.
+	if _, err := s.OrderUpdate(order.ID, OrderUpdate{Status: "placed"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if next, _, _ := prepare(); next.ID == order.ID {
+		t.Fatal("a placed order was reused")
+	}
+}
+
+var _ = sdk.Caller{}

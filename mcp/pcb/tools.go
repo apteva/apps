@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 
@@ -583,7 +582,7 @@ func loadSimulationArtifact(s *Service, artifactID int64) (*SimulationResult, *A
 	if artifact.Kind != "simulation" || artifact.Format != "json" {
 		return nil, artifact, fmt.Errorf("artifact %d is not a simulation result", artifactID)
 	}
-	body, err := os.ReadFile(artifact.LocalPath)
+	body, err := readArtifactBody(artifact)
 	if err != nil {
 		return nil, artifact, err
 	}
