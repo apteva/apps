@@ -631,6 +631,20 @@ type Revision struct {
 	CreatedAt     string          `json:"created_at"`
 }
 
+// RevisionSummary is one row of the revision history.
+type RevisionSummary struct {
+	ID               int64  `json:"id"`
+	DesignID         int64  `json:"design_id"`
+	ParentID         *int64 `json:"parent_id,omitempty"`
+	Number           int    `json:"number"`
+	SchemaVersion    string `json:"schema_version"`
+	SourceSHA256     string `json:"source_sha256"`
+	Note             string `json:"note"`
+	Author           string `json:"author"`
+	CreatedAt        string `json:"created_at"`
+	ValidationStatus string `json:"validation_status"` // passed | warning | failed, empty when never validated
+}
+
 type ValidationRun struct {
 	ID         int64            `json:"id"`
 	DesignID   int64            `json:"design_id"`

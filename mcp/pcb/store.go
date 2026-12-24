@@ -192,25 +192,25 @@ func (s *Store) GetRevision(project string, id int64) (*Revision, error) {
 	return &r, nil
 }
 
-func (s *Store) ListRevisions(project string, designID int64) ([]Revision, error) {
-	rows, err := s.db.Query(`SELECT id,design_id,project_id,parent_id,number,schema_version,definition_json,operations_json,source_sha256,note,author,created_at FROM pcb_revisions WHERE project_id=? AND design_id=? ORDER BY number DESC`, project, designID)
+// ListRevisions returns the revision history without the definitions; read
+// those one at a time with GetRevision.
+func (s *Store) ListRevisions(project string, designID int64) ([]RevisionSummary, error) {
+	rows, err := s.db.Query(`SELECT r.id,r.design_id,r.parent_id,r.number,r.schema_version,r.source_sha256,r.note,r.author,r.created_at,
+		COALESCE((SELECT v.status FROM pcb_validation_runs v WHERE v.project_id=r.project_id AND v.revision_id=r.id ORDER BY v.id DESC LIMIT 1),'')
+		FROM pcb_revisions r WHERE r.project_id=? AND r.design_id=? ORDER BY r.number DESC`, project, designID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []Revision{}
+	out := []RevisionSummary{}
 	for rows.Next() {
-		var r Revision
-		var p sql.NullInt64
-		var ops sql.NullString
-		if err := rows.Scan(&r.ID, &r.DesignID, &r.ProjectID, &p, &r.Number, &r.SchemaVersion, rawJSONScanner{&r.Definition}, &ops, &r.SourceSHA256, &r.Note, &r.Author, &r.CreatedAt); err != nil {
+		var r RevisionSummary
+		var parent sql.NullInt64
+		if err := rows.Scan(&r.ID, &r.DesignID, &parent, &r.Number, &r.SchemaVersion, &r.SourceSHA256, &r.Note, &r.Author, &r.CreatedAt, &r.ValidationStatus); err != nil {
 			return nil, err
 		}
-		if p.Valid {
-			r.ParentID = &p.Int64
-		}
-		if ops.Valid {
-			r.Operations = json.RawMessage(ops.String)
+		if parent.Valid {
+			r.ParentID = &parent.Int64
 		}
 		out = append(out, r)
 	}
@@ -224,7 +224,11 @@ func (s *Store) SaveValidation(project string, designID, revisionID int64, repor
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	_, _ = s.db.Exec(`UPDATE pcb_designs SET status=?,updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=?`, validationDesignStatus(report.Status), project, designID)
+	// The design status describes its current revision; checking an older one,
+	// or an archived design, leaves it alone.
+	if _, err = s.db.Exec(`UPDATE pcb_designs SET status=?,updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=? AND current_revision_id=? AND archived=0`, validationDesignStatus(report.Status), project, designID, revisionID); err != nil {
+		return nil, err
+	}
 	return s.GetValidation(project, id)
 }
 func validationDesignStatus(status string) string {

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 
 	sdk "github.com/apteva/app-sdk"
@@ -389,7 +388,11 @@ func (a *App) handleDesignSchematic(w http.ResponseWriter, r *http.Request, app 
 			writeMethodNotAllowed(w, http.MethodGet)
 			return
 		}
-		revisionID, _ := strconv.ParseInt(r.URL.Query().Get("revision_id"), 10, 64)
+		revisionID, err := queryRevisionID(r)
+		if err != nil {
+			writeHTTPError(w, err)
+			return
+		}
 		view, err := s.SchematicGet(designID, revisionID)
 		if err != nil {
 			writeHTTPError(w, err)
@@ -401,14 +404,13 @@ func (a *App) handleDesignSchematic(w http.ResponseWriter, r *http.Request, app 
 			writeMethodNotAllowed(w, http.MethodPost)
 			return
 		}
-		args := map[string]any{}
-		if err := decodeBody(r, &args); err != nil {
+		args, err := decodeArgs(r)
+		if err != nil {
 			writeHTTPError(w, err)
 			return
 		}
 		args["design_id"] = float64(designID)
 		var result any
-		var err error
 		switch action {
 		case "schematic-generate":
 			result, err = a.toolSchematicGenerate(r.Context(), app, args)

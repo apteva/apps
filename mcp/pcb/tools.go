@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -75,7 +76,31 @@ func (a *App) MCPTools() []sdk.Tool {
 	tools = append(tools, a.placementTools(id)...)
 	tools = append(tools, a.libraryTools(id)...)
 	tools = append(tools, a.v010Tools()...)
-	return append(tools, a.v011Tools()...)
+	tools = append(tools, a.v011Tools()...)
+	for i := range tools {
+		tools[i].HandlerCtx = checkToolIntegers(tools[i])
+	}
+	return tools
+}
+
+// checkToolIntegers applies checkIntegerArgs to the arguments the tool's own
+// schema declares as integers.
+func checkToolIntegers(tool sdk.Tool) func(context.Context, *sdk.AppCtx, map[string]any) (any, error) {
+	keys := []string{}
+	properties, _ := tool.InputSchema["properties"].(map[string]any)
+	for key, value := range properties {
+		if property, _ := value.(map[string]any); property["type"] == "integer" {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	next := tool.HandlerCtx
+	return func(ctx context.Context, app *sdk.AppCtx, args map[string]any) (any, error) {
+		if err := checkIntegerArgs(args, keys...); err != nil {
+			return nil, err
+		}
+		return next(ctx, app, args)
+	}
 }
 
 func schemaObject(properties map[string]any, required []string) map[string]any {
@@ -756,6 +781,32 @@ func int64Arg(args map[string]any, key string) int64 {
 		return n
 	}
 	return 0
+}
+
+// checkIntegerArgs refuses a present argument that is not a whole number. A
+// revision id sent as text used to read as 0, which means "current revision".
+func checkIntegerArgs(args map[string]any, keys ...string) error {
+	for _, key := range keys {
+		value, present := args[key]
+		if !present || value == nil {
+			continue
+		}
+		ok := true
+		switch v := value.(type) {
+		case float64:
+			ok = v == math.Trunc(v)
+		case json.Number:
+			_, err := v.Int64()
+			ok = err == nil
+		case int, int64:
+		default:
+			ok = false
+		}
+		if !ok {
+			return fmt.Errorf("%s must be a whole number", key)
+		}
+	}
+	return nil
 }
 func intArg(args map[string]any, key string) int { return int(int64Arg(args, key)) }
 func callerName(ctx context.Context) string {

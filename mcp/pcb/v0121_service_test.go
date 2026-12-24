@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -260,6 +264,134 @@ func TestV0121OrderSurvivesStorageFailure(t *testing.T) {
 	}
 	if next, _, _ := prepare(); next.ID == order.ID {
 		t.Fatal("a placed order was reused")
+	}
+}
+
+func svcRequest(handler http.HandlerFunc, method, path, body string) (code int, text string) {
+	w := httptest.NewRecorder()
+	handler(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+	return w.Code, w.Body.String()
+}
+
+// svcRevision adds a revision with this definition on top of the current one.
+func svcRevision(t *testing.T, s *Service, designID int64, def Definition) *Revision {
+	t.Helper()
+	design, err := s.store.GetDesign(s.project, designID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, _, hash, err := normalizeDefinition(mustJSON(def), design.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision, err := s.store.CreateRevision(s.project, designID, design.CurrentRevisionID, canonical, nil, hash, "a note", "me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return revision
+}
+
+// Item 12: a revision id that cannot be read is refused.
+func TestV0121UnreadableRevisionIsRefused(t *testing.T) {
+	app, s, _ := svcApp(t)
+	d := createDesignFrom(t, s, sensorNodeExample(), "node")
+	first := d.CurrentRevisionID
+	svcRevision(t, s, d.ID, sensorNodeExample())
+	base := fmt.Sprintf("/api/designs/%d/", d.ID)
+	for _, c := range [][3]string{
+		{"POST", "validate", fmt.Sprintf(`{"revision_id":"%d"}`, first)}, {"POST", "validate", `{bad`}, {"POST", "render", `{"revision_id":1.5}`},
+		{"POST", "assembly", fmt.Sprintf(`{"revision_id":"%d"}`, first)}, {"GET", "mechanical?revision_id=x", ""}, {"GET", "artifacts?revision_id=x", ""}, {"GET", "release-overview?revision_id=x", ""},
+	} {
+		if code, body := svcRequest(app.handleDesign, c[0], base+c[1], c[2]); code != 400 {
+			t.Errorf("%s %s %q -> %d %.80s", c[0], c[1], c[2], code, body)
+		}
+	}
+	if code, body := svcRequest(app.handleDesign, "POST", base+"validate", ""); code != 200 {
+		t.Errorf("empty body -> %d %s", code, body)
+	}
+	for _, tool := range app.MCPTools() {
+		if tool.Name == "pcb_validate" {
+			if _, err := tool.HandlerCtx(context.Background(), app.ctx, map[string]any{"design_id": float64(d.ID), "revision_id": fmt.Sprint(first)}); err == nil {
+				t.Error("tool validated the current revision for revision_id sent as text")
+			}
+		}
+	}
+}
+
+// Item 13: an empty or null body is an error message, not a crash.
+func TestV0121EmptyBodies(t *testing.T) {
+	app, s, _ := svcApp(t)
+	d := createDesignFrom(t, s, sensorNodeExample(), "node")
+	for _, action := range []string{"revisions", "operations", "schematic-generate", "schematic-render", "kicad-schematic-import", "library-place", "copy", "orders"} {
+		for _, body := range []string{"", "null"} {
+			if code, _ := svcRequest(app.handleDesign, "POST", fmt.Sprintf("/api/designs/%d/%s", d.ID, action), body); code < 200 || code >= 500 {
+				t.Errorf("%s %q -> %d", action, body, code)
+			}
+		}
+	}
+	for path, handler := range map[string]http.HandlerFunc{"/api/designs": app.handleDesigns, "/api/examples/wiring": app.handleWiringExample, "/api/examples/mechanical": app.handleMechanicalExample, "/api/examples/dht22": app.handleDHT22Example} {
+		if code, _ := svcRequest(handler, "POST", path, "null"); code < 200 || code >= 500 {
+			t.Errorf("%s -> %d", path, code)
+		}
+	}
+}
+
+// Item 14: validating an old revision or an archived design keeps the status.
+func TestV0121ValidationStatusFollowsCurrentRevision(t *testing.T) {
+	_, s, _ := svcApp(t)
+	bad := sensorNodeExample()
+	bad.Traces = nil
+	d := createDesignFrom(t, s, bad, "node")
+	first := d.CurrentRevisionID
+	svcRevision(t, s, d.ID, sensorNodeExample())
+	status := func(revisionID int64) string {
+		t.Helper()
+		if _, err := s.Validate(d.ID, revisionID); err != nil {
+			t.Fatal(err)
+		}
+		design, err := s.store.GetDesign("project-a", d.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return design.Status
+	}
+	want := status(0)
+	if old, err := s.Validate(d.ID, first); err != nil || old.Status != "failed" || want != "validated" {
+		t.Fatalf("fixture: old %v current %s err %v", old, want, err)
+	}
+	if got := status(first); got != want {
+		t.Fatalf("old revision changed the status to %s", got)
+	}
+	if _, err := s.store.ArchiveDesign("project-a", d.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(0); got != "archived" {
+		t.Fatalf("archived design became %s", got)
+	}
+}
+
+// The revision list is history metadata, without the definitions.
+func TestV0121RevisionListIsMetadata(t *testing.T) {
+	app, s, _ := svcApp(t)
+	d := createDesignFrom(t, s, sensorNodeExample(), "node")
+	first := d.CurrentRevisionID
+	second := svcRevision(t, s, d.ID, sensorNodeExample())
+	if _, err := s.Validate(d.ID, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	code, body := svcRequest(app.handleDesign, "GET", fmt.Sprintf("/api/designs/%d/revisions", d.ID), "")
+	var out struct {
+		Revisions []map[string]any `json:"revisions"`
+	}
+	if err := json.Unmarshal([]byte(body), &out); err != nil || code != 200 || len(out.Revisions) != 2 {
+		t.Fatalf("%d %.200s %v", code, body, err)
+	}
+	latest := out.Revisions[0]
+	if latest["id"] != float64(second.ID) || latest["parent_id"] != float64(first) || latest["number"] != float64(2) || latest["note"] != "a note" || latest["author"] != "me" || latest["created_at"] == "" || latest["validation_status"] == "" || latest["definition"] != nil {
+		t.Fatalf("revision row %v", latest)
+	}
+	if out.Revisions[1]["validation_status"] != "" {
+		t.Fatalf("never-validated revision row %v", out.Revisions[1])
 	}
 }
 

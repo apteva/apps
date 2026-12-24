@@ -44,8 +44,8 @@ func (a *App) handleDesigns(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]any{"designs": items})
 	case http.MethodPost:
-		var args map[string]any
-		if err := decodeBody(r, &args); err != nil {
+		args, err := decodeArgs(r)
+		if err != nil {
 			writeHTTPError(w, err)
 			return
 		}
@@ -117,6 +117,9 @@ func (a *App) handleDesign(w http.ResponseWriter, r *http.Request) {
 	case "revisions":
 		if r.Method == http.MethodGet {
 			items, err := s.store.ListRevisions(s.project, id)
+			if err == nil && len(items) == 0 {
+				_, err = s.store.GetDesign(s.project, id)
+			}
 			if err != nil {
 				writeHTTPError(w, err)
 				return
@@ -125,8 +128,8 @@ func (a *App) handleDesign(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.Method == http.MethodPost {
-			var args map[string]any
-			if err := decodeBody(r, &args); err != nil {
+			args, err := decodeArgs(r)
+			if err != nil {
 				writeHTTPError(w, err)
 				return
 			}
@@ -145,8 +148,8 @@ func (a *App) handleDesign(w http.ResponseWriter, r *http.Request) {
 			writeMethodNotAllowed(w, http.MethodPost)
 			return
 		}
-		var args map[string]any
-		if err := decodeBody(r, &args); err != nil {
+		args, err := decodeArgs(r)
+		if err != nil {
 			writeHTTPError(w, err)
 			return
 		}
@@ -256,7 +259,7 @@ func (a *App) handleDesign(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 201, run)
 	case "wiring-validate":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) { return s.WiringValidate(id, bodyRevisionID(r)) })
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) { return s.WiringValidate(id, revisionID) })
 	case "wiring-export":
 		if r.Method != http.MethodPost {
 			writeMethodNotAllowed(w, http.MethodPost)
@@ -301,18 +304,23 @@ func (a *App) handleDesign(w http.ResponseWriter, r *http.Request) {
 			writeMethodNotAllowed(w, http.MethodGet)
 			return
 		}
-		envelope, validation, err := s.MechanicalGet(id, queryRevisionID(r))
+		revisionID, err := queryRevisionID(r)
+		if err != nil {
+			writeHTTPError(w, err)
+			return
+		}
+		envelope, validation, err := s.MechanicalGet(id, revisionID)
 		if err != nil {
 			writeHTTPError(w, err)
 			return
 		}
 		writeJSON(w, 200, map[string]any{"envelope": envelope, "validation": validation})
 	case "mechanical-validate":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) { return s.MechanicalValidate(id, bodyRevisionID(r)) })
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) { return s.MechanicalValidate(id, revisionID) })
 	case "mechanical-preview":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) { return s.MechanicalPreview(id, bodyRevisionID(r)) })
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) { return s.MechanicalPreview(id, revisionID) })
 	case "mechanical-export":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) { return s.MechanicalExport(id, bodyRevisionID(r)) })
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) { return s.MechanicalExport(id, revisionID) })
 	case "mechanical-solid":
 		if r.Method != http.MethodPost {
 			writeMethodNotAllowed(w, http.MethodPost)
@@ -333,24 +341,24 @@ func (a *App) handleDesign(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 201, artifact)
 	case "validate":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) { return s.Validate(id, bodyRevisionID(r)) })
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) { return s.Validate(id, revisionID) })
 	case "render":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) { return s.Render(id, bodyRevisionID(r)) })
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) { return s.Render(id, revisionID) })
 	case "bom":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) { return s.BOM(id, bodyRevisionID(r)) })
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) { return s.BOM(id, revisionID) })
 	case "manufacturing":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) { return s.Manufacturing(id, bodyRevisionID(r)) })
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) { return s.Manufacturing(id, revisionID) })
 	case "manufacturing-verify":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) { return s.VerifyManufacturing(id, bodyRevisionID(r)) })
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) { return s.VerifyManufacturing(id, revisionID) })
 	case "kicad-export":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) { return s.KiCadExport(id, bodyRevisionID(r)) })
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) { return s.KiCadExport(id, revisionID) })
 	case "kicad-verify":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) { return s.KiCadVerify(id, bodyRevisionID(r)) })
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) { return s.KiCadVerify(id, revisionID) })
 	case "schematic", "schematic-generate", "schematic-render", "kicad-schematic-import":
 		a.handleDesignSchematic(w, r, app, s, id, action)
 	case "production-readiness":
-		handleServiceArtifact(w, r, http.MethodPost, func() (any, error) {
-			report, artifact, err := s.ProductionReadiness(id, bodyRevisionID(r))
+		handleRevisionAction(w, r, func(revisionID int64) (any, error) {
+			report, artifact, err := s.ProductionReadiness(id, revisionID)
 			return map[string]any{"result": report, "artifact": artifact}, err
 		})
 	case "release":
@@ -383,7 +391,11 @@ func (a *App) handleDesign(w http.ResponseWriter, r *http.Request) {
 			writeMethodNotAllowed(w, http.MethodGet)
 			return
 		}
-		revisionID, _ := strconv.ParseInt(r.URL.Query().Get("revision_id"), 10, 64)
+		revisionID, err := queryRevisionID(r)
+		if err != nil {
+			writeHTTPError(w, err)
+			return
+		}
 		items, err := s.store.ListArtifacts(s.project, id, revisionID)
 		if err != nil {
 			writeHTTPError(w, err)
@@ -426,29 +438,40 @@ func (a *App) handleKiCadImport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, map[string]any{"design": design})
 }
 
-func queryRevisionID(r *http.Request) int64 {
-	id, _ := strconv.ParseInt(r.URL.Query().Get("revision_id"), 10, 64)
-	return id
+// queryRevisionID reads ?revision_id=. Absent means the current revision; a
+// value that is not a revision id is an error, never the current revision.
+func queryRevisionID(r *http.Request) (int64, error) {
+	text := strings.TrimSpace(r.URL.Query().Get("revision_id"))
+	if text == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(text, 10, 64)
+	if err != nil || id < 0 {
+		return 0, fmt.Errorf("revision_id %q is not a revision id", text)
+	}
+	return id, nil
 }
 
-func handleServiceArtifact(w http.ResponseWriter, r *http.Request, method string, fn func() (any, error)) {
-	if r.Method != method {
-		writeMethodNotAllowed(w, method)
+// handleRevisionAction runs a POST action whose body is {revision_id?}. A body
+// that cannot be read is refused rather than run on the current revision.
+func handleRevisionAction(w http.ResponseWriter, r *http.Request, fn func(revisionID int64) (any, error)) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
 		return
 	}
-	value, err := fn()
+	var body struct {
+		RevisionID int64 `json:"revision_id"`
+	}
+	if err := decodeBody(r, &body); err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	value, err := fn(body.RevisionID)
 	if err != nil {
 		writeHTTPError(w, err)
 		return
 	}
 	writeJSON(w, 200, value)
-}
-func bodyRevisionID(r *http.Request) int64 {
-	var body struct {
-		RevisionID int64 `json:"revision_id"`
-	}
-	_ = decodeBody(r, &body)
-	return body.RevisionID
 }
 func (a *App) handleRevision(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -546,8 +569,8 @@ func (a *App) handleWiringExample(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
 		return
 	}
-	var args map[string]any
-	if err := decodeBody(r, &args); err != nil {
+	args, err := decodeArgs(r)
+	if err != nil {
 		writeHTTPError(w, err)
 		return
 	}
@@ -567,8 +590,8 @@ func (a *App) handleMechanicalExample(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
 		return
 	}
-	var args map[string]any
-	if err := decodeBody(r, &args); err != nil {
+	args, err := decodeArgs(r)
+	if err != nil {
 		writeHTTPError(w, err)
 		return
 	}
@@ -588,8 +611,8 @@ func (a *App) handleDHT22Example(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
 		return
 	}
-	var args map[string]any
-	if err := decodeBody(r, &args); err != nil {
+	args, err := decodeArgs(r)
+	if err != nil {
 		writeHTTPError(w, err)
 		return
 	}
@@ -633,6 +656,19 @@ func decodeBody(r *http.Request, out any) error {
 		return fmt.Errorf("invalid JSON: %w", err)
 	}
 	return nil
+}
+
+// decodeArgs reads a JSON object of tool arguments. The map is never nil, also
+// for an empty body or a literal null.
+func decodeArgs(r *http.Request) (map[string]any, error) {
+	args := map[string]any{}
+	if err := decodeBody(r, &args); err != nil {
+		return nil, err
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	return args, checkIntegerArgs(args, "revision_id", "expected_parent_id", "template_revision_id", "source_revision_id")
 }
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
