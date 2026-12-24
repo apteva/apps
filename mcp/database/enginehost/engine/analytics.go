@@ -75,6 +75,18 @@ func (a *analyticsPlan) derived() bool {
 	return a != nil && (len(a.lookups) > 0 || len(a.buckets) > 0)
 }
 
+// nullableJoined reports whether name is a lookup field whose stored value can be null.
+func (a *analyticsPlan) nullableJoined(name string) bool {
+	for _, l := range a.lookups {
+		for i, f := range l.fields {
+			if l.names[i] == name {
+				return f.Nullable
+			}
+		}
+	}
+	return false
+}
+
 func prepareAnalytics(tx transaction, c Collection, r *Request) error {
 	if len(r.Lookups) > maxLookups {
 		return Invalid("at most %d lookups", maxLookups)

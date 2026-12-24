@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"strconv"
 	"time"
@@ -28,6 +29,46 @@ type nativeAggregationPlan struct {
 	prefix []any // stages before $group: filters, lookups
 	view   Collection
 	hours  map[string]bool // groupBy names that are hour buckets
+	// joined are groupBy lookup fields that can be null in the target. Native
+	// groups keep such a null apart from the missing field of an unmatched row.
+	joined []string
+}
+
+// nullGroups finds a null group that the native engine returned in two parts.
+type nullGroups struct {
+	spec  *nativeAggregationPlan
+	names []string
+	limit int
+	bytes int
+	seed  maphash.Seed
+	seen  map[uint64]struct{}
+}
+
+// errNativeNullSplit asks for the portable accumulator: distinct counts,
+// averages and checked sums of the two parts cannot be merged from their results.
+var errNativeNullSplit = errors.New("native groups split null from missing")
+
+func (g *nullGroups) add(row Record) error {
+	null := false
+	for _, name := range g.spec.joined {
+		null = null || row[name] == nil
+	}
+	if !null {
+		return nil
+	}
+	if g.seen == nil {
+		g.seed, g.seen = maphash.MakeSeed(), map[uint64]struct{}{}
+	}
+	// A hash collision, like running out of budget, only costs the portable pass.
+	key := maphash.Bytes(g.seed, marshal(project(row, g.names)))
+	if _, split := g.seen[key]; split {
+		return errNativeNullSplit
+	}
+	if g.bytes += 32; g.bytes > g.limit {
+		return errNativeNullSplit
+	}
+	g.seen[key] = struct{}{}
+	return nil
 }
 
 func nativeAggregatePlan(c Collection, r Request) nativeAggregationPlan {
@@ -70,6 +111,9 @@ func nativeAggregatePlan(c Collection, r Request) nativeAggregationPlan {
 				spec.hours[field] = b.Unit == "hour"
 			} else {
 				id[alias] = "$" + field
+				if a != nil && a.nullableJoined(field) {
+					spec.joined = append(spec.joined, field)
+				}
 			}
 		}
 		spec.group["_id"] = id
@@ -179,7 +223,7 @@ func (t *aptevaTx) aggregateNative(c Collection, r Request, outSchema Collection
 		return nil, nativeError(e)
 	}
 	out, err := normalizeNativeAggregateRows(t.ctx, c, r, outSchema, spec, values, workLimit)
-	if errors.Is(err, errNativeSumUnsafe) {
+	if errors.Is(err, errNativeSumUnsafe) || errors.Is(err, errNativeNullSplit) {
 		return t.aggregatePortable(c, r, outSchema)
 	}
 	if errors.Is(err, native.ErrLimit) {
@@ -201,12 +245,16 @@ func normalizeNativeAggregateRows(ctx context.Context, c Collection, r Request, 
 	}
 	out := make([]Record, 0, len(values))
 	retained := 0
+	nulls := nullGroups{spec: &spec, names: r.GroupBy, limit: workLimit}
 	for _, row := range values {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		record, err := normalizeNativeAggregateRow(c, r, outSchema, spec, row)
 		if err != nil {
+			return nil, err
+		}
+		if err = nulls.add(record); err != nil {
 			return nil, err
 		}
 		retained += retainedBytes(record)
