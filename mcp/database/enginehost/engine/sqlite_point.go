@@ -58,7 +58,7 @@ func (b *sqliteBackend) pointGet(ctx context.Context, c Collection, key Record, 
 		return row, nil
 	}
 	var value []byte
-	e := plan.stmt.QueryRowContext(ctx, pk).Scan(&value)
+	e := plan.stmt.QueryRowContext(ctx, v1Key(pk)).Scan(&value)
 	if errors.Is(e, sql.ErrNoRows) {
 		return nil, nil
 	}

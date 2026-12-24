@@ -24,6 +24,7 @@ type sqliteBackend struct {
 	shapes  map[string]sqliteInsertShape
 	pointMu sync.Mutex
 	points  map[string]sqlitePointPlan
+	exclusiveWrites
 }
 type sqliteInsertShape struct {
 	fields []string
@@ -105,7 +106,10 @@ func openSQLiteWithDurability(path, durability string) (backend, error) {
 	// v1 databases predate the physical-layout marker. Existing tables remain
 	// readable as v1; new collections use v2 and can be migrated explicitly.
 	_, _ = db.Exec(`ALTER TABLE __collections ADD COLUMN storage_version INTEGER NOT NULL DEFAULT 1`)
-	return &sqliteBackend{db: db, readDB: readDB, stmts: map[string]*sql.Stmt{}, shapes: map[string]sqliteInsertShape{}, points: map[string]sqlitePointPlan{}}, nil
+	b := &sqliteBackend{db: db, readDB: readDB, stmts: map[string]*sql.Stmt{}, shapes: map[string]sqliteInsertShape{}, points: map[string]sqlitePointPlan{}}
+	b.wal, b.walLimit = path+"-wal", sqliteWALLimit
+	b.findV1()
+	return b, nil
 }
 func (b *sqliteBackend) close() error {
 	b.invalidateSchema()
@@ -116,7 +120,14 @@ func (b *sqliteBackend) transaction(ctx context.Context, write bool, fn func(tra
 	if write {
 		db = b.db
 	}
-	tx, e := db.BeginTx(ctx, nil)
+	if e := ctx.Err(); e != nil {
+		return e
+	}
+	// The statements carry ctx; the transaction does not. Otherwise
+	// database/sql rolls back from its own goroutine when ctx ends, the
+	// driver's interrupt can hit that ROLLBACK, and the connection goes back
+	// to the pool still inside a write transaction, locking out every writer.
+	tx, e := db.BeginTx(context.WithoutCancel(ctx), nil)
 	if e != nil {
 		return e
 	}
@@ -157,7 +168,9 @@ func (b *sqliteBackend) transaction(ctx context.Context, write bool, fn func(tra
 		return s
 	}
 	if e = fn(&sqliteTx{ctx: ctx, tx: tx, stmts: map[string]*sql.Stmt{}, write: write, prepare: prepare, shape: shape}); e == nil {
-		if write {
+		if e = ctx.Err(); e != nil {
+			// Out of time before the commit: the deferred rollback undoes it.
+		} else if write {
 			e = tx.Commit()
 		} else {
 			e = tx.Rollback()
@@ -396,7 +409,7 @@ func (t *sqliteTx) get(c Collection, pk string) (Record, error) {
 		return r, nil
 	}
 	var b []byte
-	e := t.tx.QueryRowContext(t.ctx, "SELECT __doc FROM "+table(c)+" WHERE __pk=?", pk).Scan(&b)
+	e := t.tx.QueryRowContext(t.ctx, "SELECT __doc FROM "+table(c)+" WHERE __pk=?", v1Key(pk)).Scan(&b)
 	if errors.Is(e, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -406,6 +419,15 @@ func (t *sqliteTx) get(c Collection, pk string) (Record, error) {
 	var r Record
 	e = decode(b, &r)
 	return r, e
+}
+
+// v1Key is a key as v1 tables hold it: only releases before 0.5.0 wrote them,
+// and those marshaled every key.
+func v1Key(pk string) string {
+	if other, ok := alternateKey(pk); ok && !strings.Contains(pk, `\`) {
+		return other
+	}
+	return pk
 }
 func (t *sqliteTx) pkArgs(c Collection, pk string) ([]any, error) {
 	var raw []any
@@ -867,6 +889,9 @@ func (t *sqliteTx) explain(c Collection, q Query) (any, error) {
 	defer rows.Close()
 	details := []string{}
 	indexed := false
+	// Only a search of the collection itself counts. Related collections of an
+	// exists filter are aliased, in a subquery or joined at the same level.
+	search := "SEARCH c_" + c.Name + " "
 	for rows.Next() {
 		var a, b, d int
 		var s string
@@ -874,7 +899,7 @@ func (t *sqliteTx) explain(c Collection, q Query) (any, error) {
 			return nil, e
 		}
 		details = append(details, s)
-		if strings.Contains(s, "SEARCH ") {
+		if strings.HasPrefix(s, search) {
 			indexed = true
 		}
 	}

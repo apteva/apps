@@ -1,9 +1,9 @@
 // Backups tab: online copies of the project's databases, with progress while
 // one runs, the schedule, and deleting old copies.
 
-import { useEffect, useState } from "react";
-import { fmtAgo, fmtBytes, fmtTime, useApi, useLoad } from "./lib";
-import type { Backup, BackupList } from "./lib";
+import { useState } from "react";
+import { fmtAgo, fmtBytes, fmtTime, useApi } from "./lib";
+import type { Backup, BackupList, Loaded } from "./lib";
 import { AUTO_METRICS, Bar, Button, Card, CONTROL_INLINE, Empty, Metric, Notice, Tag } from "./parts";
 
 function progress(b: Backup): number | null {
@@ -11,9 +11,8 @@ function progress(b: Backup): number | null {
   return Math.min(0.99, (b.bytesDone || 0) / b.bytesEstimate);
 }
 
-export function BackupsTab({ onChanged }: { onChanged: () => void }) {
+export function BackupsTab({ list }: { list: Loaded<BackupList> }) {
   const api = useApi();
-  const list = useLoad(() => api.call<BackupList>("backups_list"), [api]);
   const [label, setLabel] = useState("");
   const [confirming, setConfirming] = useState("");
   const [busy, setBusy] = useState(false);
@@ -24,15 +23,9 @@ export function BackupsTab({ onChanged }: { onChanged: () => void }) {
   const last = done[0];
   const failed = backups.filter((b) => b.state === "failed").length;
 
-  useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(() => list.reload(), 2000);
-    return () => clearInterval(timer);
-  }, [running, list.reload]);
-
   async function act(fn: () => Promise<unknown>) {
     setBusy(true); setError("");
-    try { await fn(); list.reload(); onChanged(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
+    try { await fn(); list.reload(); } catch (e) { setError((e as Error).message); } finally { setBusy(false); }
   }
 
   return (
@@ -76,7 +69,7 @@ export function BackupsTab({ onChanged }: { onChanged: () => void }) {
               {backups.map((b) => {
                 const p = progress(b);
                 return (
-                  <tr key={b.id} className="border-b border-border align-top">
+                  <tr key={b.id} className="border-b border-border" style={{ verticalAlign: "top" }}>
                     <td className="px-4 py-2.5 whitespace-nowrap" title={b.id}>
                       <div>{fmtTime(b.started)}</div>
                       <div className="text-xs text-text-dim">{fmtAgo(b.started)}</div>
@@ -85,6 +78,7 @@ export function BackupsTab({ onChanged }: { onChanged: () => void }) {
                       <span className="inline-flex gap-1.5">
                         <Tag kind={b.state}>{b.state}</Tag>
                         {b.kind === "full" && b.state === "done" && <Tag>full</Tag>}
+                        {b.installWide && <Tag title="Covers every project of this install; only this project's databases are shown">install-wide</Tag>}
                       </span>
                       {p !== null && <div className="mt-2 w-32"><Bar value={p} /><div className="text-xs text-text-dim mt-1">{Math.round(p * 100)}% · {fmtBytes(b.bytesDone)} of ≈{fmtBytes(b.bytesEstimate)}</div></div>}
                       {b.error && <div className="text-xs text-red mt-1">{b.error}</div>}
@@ -96,7 +90,7 @@ export function BackupsTab({ onChanged }: { onChanged: () => void }) {
                     <td className="px-4 py-2.5 text-right tabular-nums whitespace-nowrap">{b.state === "done" ? fmtBytes(b.bytes) : ""}</td>
                     <td className="px-4 py-2.5 text-text-dim">{b.label || ""}</td>
                     <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                      {b.state === "done" && (confirming === b.id ? (
+                      {b.state === "done" && !b.installWide && (confirming === b.id ? (
                         <span className="inline-flex gap-2">
                           <Button kind="danger" busy={busy} onClick={() => void act(async () => { await api.call("backup_delete", { id: b.id, confirm: true }); setConfirming(""); })}>Delete for good</Button>
                           <Button kind="ghost" onClick={() => setConfirming("")}>Keep</Button>

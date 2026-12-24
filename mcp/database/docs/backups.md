@@ -10,7 +10,7 @@ Database 0.21.0 copies databases while they stay in use. Reads, writes and schem
 - The dashboard's **Backups** button shows the list, a **Back up now** button and delete.
 - The same operations are served at `POST /operations/backup`, `/operations/backups_list` and `/operations/backup_delete`, with the `X-Apteva-Project-ID` header.
 
-Only one backup runs at a time; another request gets `backup_busy`. Backups belong to the project; calling apps' private scopes cannot start, list or delete them.
+Only one backup runs at a time; another request gets `backup_busy`. Backups belong to the project; calling apps' private scopes cannot start, list or delete them. An install-wide or scheduled backup that also covers other projects is listed to each project with `installWide: true`, showing only that project's databases and their size; no project can delete it.
 
 When a backup finishes, Database publishes `backup.done` with its id, kind, size, databases and skipped databases. When it fails or is cancelled, it publishes `backup.failed` with the error, and the partial copy is removed.
 

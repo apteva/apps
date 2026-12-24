@@ -70,7 +70,7 @@ func (d *database) drainWrites(b groupedBackend) {
 		for i, w := range group {
 			calls[i] = w.call
 		}
-		d.mu.Lock()
+		unlock := d.lockWrite()
 		if d.closed {
 			for _, w := range group {
 				w.err = fail("not_found", "database is closed")
@@ -81,7 +81,7 @@ func (d *database) drainWrites(b groupedBackend) {
 				w.err = errs[i]
 			}
 		}
-		d.mu.Unlock()
+		unlock()
 		for _, w := range group {
 			close(w.done)
 		}

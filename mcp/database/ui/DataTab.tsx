@@ -38,7 +38,7 @@ export function DataTab({ databases, loading, nav, go, onCreateDatabase, onDatab
     [api, database],
   );
   const stats = useLoad(
-    () => (database ? api.call<DatabaseStats>("collection_stats", { database }) : Promise.resolve(null)),
+    (again) => (database ? api.call<DatabaseStats>("collection_stats", { database, ...(again ? { refresh: true } : {}) }) : Promise.resolve(null)),
     [api, database],
   );
   const list = collections.data || [];

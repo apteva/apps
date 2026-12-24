@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -49,6 +50,33 @@ type databaseStats struct {
 type statsCache struct {
 	mu   sync.Mutex
 	byDB map[string]databaseStats
+	// generation changes with every forget, so a measurement that started
+	// before a change is not kept after it.
+	generation int64
+}
+
+func statsKey(scope, database string) string {
+	if database == "" {
+		database = "default"
+	}
+	return scope + "\x00" + database
+}
+
+func (c *statsCache) forget(scope, database string) {
+	c.mu.Lock()
+	delete(c.byDB, statsKey(scope, database))
+	c.generation++
+	c.mu.Unlock()
+}
+
+// changesStats reports schema changes, which make a kept measurement wrong
+// rather than only a little old.
+func changesStats(op string) bool {
+	switch op {
+	case "database_create", "database_drop", "collection_create", "collection_drop", "index_create", "index_drop":
+		return true
+	}
+	return false
 }
 
 // execute runs an operation where its database lives, without the slow log.
@@ -65,15 +93,16 @@ func (a *App) collectionStats(ctx context.Context, scope string, r engine.Reques
 	if name == "" {
 		name = "default"
 	}
-	key := scope + "\x00" + name
+	key := statsKey(scope, name)
 	a.stats.mu.Lock()
 	if a.stats.byDB == nil {
 		a.stats.byDB = map[string]databaseStats{}
 	}
-	if cached, ok := a.stats.byDB[key]; ok && time.Since(cached.MeasuredAt) < statsCacheLifetime {
+	if cached, ok := a.stats.byDB[key]; ok && !r.Refresh && time.Since(cached.MeasuredAt) < statsCacheLifetime {
 		a.stats.mu.Unlock()
 		return cached, nil
 	}
+	generation := a.stats.generation
 	a.stats.mu.Unlock()
 
 	start := time.Now()
@@ -127,7 +156,9 @@ func (a *App) collectionStats(ctx context.Context, scope string, r engine.Reques
 	}
 	if complete {
 		a.stats.mu.Lock()
-		a.stats.byDB[key] = out
+		if a.stats.generation == generation {
+			a.stats.byDB[key] = out
+		}
 		a.stats.mu.Unlock()
 	}
 	return out, nil
@@ -144,7 +175,7 @@ func (a *App) measureCollection(ctx context.Context, scope, database string, c e
 		} else {
 			var known *engine.Error
 			if errors.As(e, &known) && known.Code == "resource_limit" {
-				s.CountError = "count took longer than 4 s"
+				s.CountError = "not counted: " + known.Message
 			}
 		}
 	} else {
@@ -179,17 +210,11 @@ func (a *App) measureCollection(ctx context.Context, scope, database string, c e
 // databaseBytes is the database's size on disk where it lives.
 func (a *App) databaseBytes(ctx context.Context, info engine.DatabaseInfo) *int64 {
 	if info.Engine == "" {
-		stored, e := a.manager.Stored(ctx)
+		n, e := engine.DirBytes(filepath.Join(a.manager.Root(), "databases", info.ID))
 		if e != nil {
 			return nil
 		}
-		for _, d := range stored {
-			if d.ID == info.ID {
-				b := d.Bytes
-				return &b
-			}
-		}
-		return nil
+		return &n
 	}
 	if a.placement == nil {
 		return nil

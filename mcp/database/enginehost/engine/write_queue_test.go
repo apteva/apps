@@ -117,11 +117,23 @@ type gatedCommitBackend struct {
 }
 
 func (b *gatedCommitBackend) transactions(calls []transactionCall) []error {
-	return b.combine(calls, func(batch *pebble.Batch) error { close(b.entered); <-b.release; return b.commit(batch) })
+	return b.combine(calls, func(batch *pebble.Batch) error {
+		// Visible in Pebble, as during a real commit whose sync is not done.
+		if err := batch.Commit(pebble.NoSync); err != nil {
+			return err
+		}
+		close(b.entered)
+		<-b.release
+		if err := b.db.LogData(nil, pebble.Sync); err != nil {
+			return err
+		}
+		b.publish()
+		return nil
+	})
 }
 
-func TestGroupedCommitIsBarrierForResponsesReadsAndClose(t *testing.T) {
-	for _, action := range []string{"read", "close", "drop"} {
+func TestGroupedCommitIsBarrierForResponsesAndClose(t *testing.T) {
+	for _, action := range []string{"schema", "close", "drop"} {
 		t.Run(action, func(t *testing.T) {
 			m, d, b := pebbleFixture(t)
 			gate := &gatedCommitBackend{b, make(chan struct{}), make(chan struct{})}
@@ -138,16 +150,12 @@ func TestGroupedCommitIsBarrierForResponsesReadsAndClose(t *testing.T) {
 					otherDone <- m.Close()
 					return
 				}
-				op := "get"
-				r := Request{Database: "shop", Collection: "orders", Key: Record{"id": "gated"}}
-				if action == "drop" {
-					op = "database_drop"
-					r.Confirm = true
+				op := "database_drop"
+				r := Request{Database: "shop", Confirm: true}
+				if action == "schema" {
+					op, r = "index_create", Request{Database: "shop", Collection: "orders", Index: &Index{Name: "by_email", Fields: []Order{{Field: "email"}}}}
 				}
-				v, e := m.Execute(context.Background(), "p", op, r)
-				if e == nil && action == "read" && v.(map[string]any)["found"] != true {
-					e = errors.New("read missed durable write")
-				}
+				_, e := m.Execute(context.Background(), "p", op, r)
 				otherDone <- e
 			}()
 			select {
@@ -165,6 +173,45 @@ func TestGroupedCommitIsBarrierForResponsesReadsAndClose(t *testing.T) {
 				t.Fatal(e)
 			}
 		})
+	}
+}
+
+// A read during a commit answers at once from the last durable state. It must
+// not report a write whose sync could still fail.
+func TestPebbleReadsSeeOnlyDurableWrites(t *testing.T) {
+	m, d, b := pebbleFixture(t)
+	gate := &gatedCommitBackend{b, make(chan struct{}), make(chan struct{})}
+	d.backend = gate
+	done := make(chan error, 1)
+	go func() {
+		_, e := m.Execute(context.Background(), "p", "insert", Request{Database: "shop", Collection: "orders", Records: []Record{{"id": "gated", "active": true}}})
+		done <- e
+	}()
+	<-gate.entered
+	seen := func() (bool, any) {
+		var found bool
+		var count any
+		within(t, 2*time.Second, "read during a commit", func() error {
+			v, e := m.Execute(context.Background(), "p", "get", Request{Database: "shop", Collection: "orders", Key: Record{"id": "gated"}})
+			if e != nil {
+				return e
+			}
+			found = v.(map[string]any)["found"].(bool)
+			v, e = m.Execute(context.Background(), "p", "count", Request{Database: "shop", Collection: "orders"})
+			if e == nil {
+				count = v.(map[string]any)["count"]
+			}
+			return e
+		})
+		return found, count
+	}
+	if found, count := seen(); found || count != "4" {
+		t.Fatalf("read a write before its sync: found=%v count=%v", found, count)
+	}
+	close(gate.release)
+	checkErr(t, <-done)
+	if found, count := seen(); !found || count != "5" {
+		t.Fatalf("read missed an acknowledged write: found=%v count=%v", found, count)
 	}
 }
 

@@ -45,6 +45,12 @@ type DatabaseInfo struct {
 	Engine string `json:"engine,omitempty"`
 	Moving bool   `json:"moving,omitempty"`
 }
+
+// Lock order: writeMu, then mu, then Manager.mu, then the locks inside
+// backends and watches. Waiting for a busy database must not hold Manager.mu,
+// which every call on every database needs. The one exception to the order is
+// closing a handle with no users under Manager.mu: nobody holds its locks while
+// waiting for Manager.mu.
 type database struct {
 	watchesMu sync.Mutex
 	watches   map[*Watch]struct{}
@@ -55,16 +61,44 @@ type database struct {
 	info      DatabaseInfo
 	key       []byte
 	closed    bool
-	moving    bool // protected by Manager.mu; refuses new users while a move closes the database
+	failed    error // protected by Manager.mu; the backend refuses all work until it is reopened
+	moving    bool  // protected by Manager.mu; refuses new users while a move closes the database
 	schemas   schemaCache
-	users     int    // protected by Manager.mu
-	backups   int    // protected by Manager.mu; drop waits while a backup copies the database
-	lastUse   uint64 // protected by Manager.mu
+	users     int       // protected by Manager.mu
+	backups   int       // protected by Manager.mu; drop waits while a backup copies the database
+	lastUse   uint64    // protected by Manager.mu
+	usedAt    time.Time // protected by Manager.mu, like cacheBytes
+	// cacheBytes is this handle's part of the native cache budget.
+	cacheBytes int64
 
-	// writeMu runs AptevaDB record writes one at a time. They hold mu only
-	// for reading, so reads and the writer proceed together.
+	// writeMu runs record writes one at a time. They hold mu only for reading,
+	// so reads and the writer proceed together. Take it before mu.
 	writeMu sync.Mutex
 }
+
+// exclusiveWriter is a backend whose next record write may have to exclude
+// reads as well. prepareExclusive runs with mu held exclusively.
+type exclusiveWriter interface {
+	needsExclusive() bool
+	prepareExclusive()
+}
+
+// lockWrite admits one record write. Reads run on their own committed view, so
+// it only has to exclude other writers and schema changes, which take mu
+// exclusively. Writers still stage against the latest commit.
+func (d *database) lockWrite() (unlock func()) {
+	d.writeMu.Lock()
+	if b, ok := d.backend.(exclusiveWriter); ok && b.needsExclusive() {
+		d.mu.Lock()
+		if !d.closed {
+			b.prepareExclusive()
+		}
+		return func() { d.mu.Unlock(); d.writeMu.Unlock() }
+	}
+	d.mu.RLock()
+	return func() { d.mu.RUnlock(); d.writeMu.Unlock() }
+}
+
 type Manager struct {
 	watchMu               sync.Mutex
 	watchCount            int
@@ -78,7 +112,11 @@ type Manager struct {
 	durability            string
 	apteva                AptevaOptions
 	closed                bool
+	closing               sync.Once
+	dropping              map[string]bool // protected by mu; dropped databases whose files are still being removed
+	drops                 sync.WaitGroup
 	nativeCacheBudget     int64
+	evicted               map[string]time.Time // protected by mu; last use of native databases closed for their cache
 	nativeQueries         chan struct{}
 	nativeQueryAdmissions chan struct{}
 	nativeShortQueries    chan struct{}
@@ -178,27 +216,67 @@ func OpenWithConfig(root string, options ManagerOptions) (*Manager, error) {
 	return m, nil
 }
 
-func (m *Manager) Close() error {
+func (m *Manager) Close() (err error) {
+	m.closing.Do(func() { err = m.close() })
+	return err
+}
+func (m *Manager) close() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return nil
-	}
 	m.closed = true
 	m.stopTransfers()
 	if m.aggregateReads != nil {
 		m.aggregateReads.close()
 	}
+	open := m.databases
+	m.databases, m.names = map[string]*database{}, map[databaseName]*database{}
+	m.mu.Unlock()
 	var errs []error
-	for _, d := range m.databases {
+	for _, d := range open {
 		d.mu.Lock()
 		d.closeWatches()
-		d.closed = true
-		errs = append(errs, d.backend.close())
+		if !d.closed {
+			d.closed = true
+			errs = append(errs, d.backend.close())
+		}
 		d.mu.Unlock()
 	}
+	m.drops.Wait()
 	errs = append(errs, m.registry.Close())
 	return errors.Join(errs...)
+}
+
+// forgetLocked drops a closed handle; the next call opens the database again.
+// Caller holds m.mu.
+func (m *Manager) forgetLocked(d *database) {
+	if m.databases[d.info.ID] == d {
+		delete(m.databases, d.info.ID)
+	}
+	for n, x := range m.names {
+		if x == d {
+			delete(m.names, n)
+		}
+	}
+}
+
+// lockExclusive locks d and m.mu for an operation that closes d's backend. It
+// lets d's running operations and backups finish first, without holding m.mu
+// meanwhile. On error nothing stays locked.
+func (m *Manager) lockExclusive(ctx context.Context, d *database) error {
+	for {
+		d.writeMu.Lock()
+		d.mu.Lock()
+		m.mu.Lock()
+		if d.backups == 0 {
+			return nil
+		}
+		d.mu.Unlock()
+		d.writeMu.Unlock()
+		e := m.waitForBackupsLocked(ctx, d)
+		m.mu.Unlock()
+		if e != nil {
+			return e
+		}
+	}
 }
 func (m *Manager) list(ctx context.Context, scope string) ([]DatabaseInfo, error) {
 	rows, e := m.registry.QueryContext(ctx, `SELECT id,name,adapter,home,moving FROM databases WHERE scope=? ORDER BY name`, scope)
@@ -239,7 +317,14 @@ func (m *Manager) resolveLocked(ctx context.Context, scope, name, adapter string
 		if create && adapter != "" && adapter != d.info.Adapter {
 			return nil, fail("schema_conflict", "database already uses %s", d.info.Adapter)
 		}
-		return d, nil
+		if d.failed == nil {
+			return d, nil
+		}
+		if d.users != 0 {
+			return nil, d.failed
+		}
+		// Opening again recovers to the last durable state.
+		m.closeIdleLocked(d)
 	}
 	var info DatabaseInfo
 	e := m.registry.QueryRowContext(ctx, `SELECT id,name,adapter,home,moving FROM databases WHERE scope=? AND name=?`, scope, name).Scan(&info.ID, &info.Name, &info.Adapter, &info.Engine, &info.Moving)
@@ -277,19 +362,6 @@ func (m *Manager) resolveLocked(ctx context.Context, scope, name, adapter string
 	if d := m.databases[info.ID]; d != nil {
 		return d, nil
 	}
-	if len(m.databases) >= 128 {
-		return nil, fail("resource_limit", "at most 128 open databases per app")
-	}
-	if info.Adapter == "aptevadb" {
-		if e = m.makeNativeCacheRoom(); e != nil {
-			return nil, e
-		}
-	}
-	dir := filepath.Join(m.root, "databases", info.ID)
-	if e := os.MkdirAll(dir, 0700); e != nil {
-		return nil, e
-	}
-	var b backend
 	var rt *RealtimeOptions
 	var policy string
 	policyErr := m.registry.QueryRowContext(ctx, `SELECT policy FROM realtime WHERE id=?`, info.ID).Scan(&policy)
@@ -301,19 +373,8 @@ func (m *Manager) resolveLocked(ctx context.Context, scope, name, adapter string
 	} else if !errors.Is(policyErr, sql.ErrNoRows) {
 		return nil, policyErr
 	}
-	if info.Adapter == "sqlite" {
-		b, e = openSQLiteWithDurability(filepath.Join(dir, "data.sqlite"), m.durability)
-	} else if info.Adapter == "pebble" {
-		b, e = openPebble(filepath.Join(dir, "pebble"))
-	} else if info.Adapter == "aptevadb" {
-		options := m.apteva
-		if rt != nil {
-			options.Realtime = rt
-		}
-		b, e = openAptevaDBWithOptions(filepath.Join(dir, "aptevadb"), options)
-	} else {
-		return nil, fail("storage_error", "unknown stored database adapter %s", info.Adapter)
-	}
+	dir := filepath.Join(m.root, "databases", info.ID)
+	b, e := m.openLocked(info, rt)
 	if e != nil {
 		return nil, e
 	}
@@ -330,12 +391,86 @@ func (m *Manager) resolveLocked(ctx context.Context, scope, name, adapter string
 		b.close()
 		return nil, e
 	}
-	d := &database{backend: b, info: info, key: key, realtime: rt, watches: map[*Watch]struct{}{}}
+	return m.installLocked(lookup, info, b, key, rt), nil
+}
+
+// openLocked opens the files of a local database, within the handle and cache
+// limits. Caller holds m.mu.
+func (m *Manager) openLocked(info DatabaseInfo, rt *RealtimeOptions) (backend, error) {
+	if len(m.databases) >= 128 {
+		return nil, fail("resource_limit", "at most 128 open databases per app")
+	}
+	native := m.apteva
+	if info.Adapter == "aptevadb" {
+		share, e := m.makeNativeCacheRoom(info.ID)
+		if e != nil {
+			return nil, e
+		}
+		native = m.apteva.withCache(share)
+	}
+	dir := filepath.Join(m.root, "databases", info.ID)
+	if e := os.MkdirAll(dir, 0700); e != nil {
+		return nil, e
+	}
+	switch info.Adapter {
+	case "sqlite":
+		return openSQLiteWithDurability(filepath.Join(dir, "data.sqlite"), m.durability)
+	case "pebble":
+		return openPebble(filepath.Join(dir, "pebble"))
+	case "aptevadb":
+		if rt != nil {
+			native.Realtime = rt
+		}
+		return openAptevaDBWithOptions(filepath.Join(dir, "aptevadb"), native)
+	}
+	return nil, fail("storage_error", "unknown stored database adapter %s", info.Adapter)
+}
+
+func (m *Manager) installLocked(lookup databaseName, info DatabaseInfo, b backend, key []byte, rt *RealtimeOptions) *database {
+	d := &database{backend: b, info: info, key: key, realtime: rt, watches: map[*Watch]struct{}{}, usedAt: time.Now()}
+	if native, ok := b.(*aptevaBackend); ok {
+		d.cacheBytes = native.options.CacheBytes
+	}
+	delete(m.evicted, info.ID)
 	m.databases[info.ID] = d
 	m.names[lookup] = d
-	return d, nil
+	return d
 }
-func (m *Manager) Execute(ctx context.Context, scope, op string, r Request) (any, error) {
+
+// closeIdleLocked closes a handle without users. Caller holds m.mu.
+func (m *Manager) closeIdleLocked(d *database) error {
+	d.closeWatches()
+	d.mu.Lock()
+	d.closed = true
+	e := d.backend.close()
+	d.mu.Unlock()
+	m.forgetLocked(d)
+	return e
+}
+
+// noteFailure marks a handle whose backend has stopped accepting work, such as
+// after an uncertain commit, so that it is reopened once idle. Caller holds
+// none of d's locks.
+func (m *Manager) noteFailure(d *database, e error) {
+	var known *Error
+	if e == nil || errors.As(e, &known) && known.Code != "storage_error" || errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
+		return
+	}
+	d.mu.RLock()
+	b, ok := d.backend.(interface{ health() error })
+	if !ok || d.closed {
+		d.mu.RUnlock()
+		return
+	}
+	failed := b.health()
+	d.mu.RUnlock()
+	if failed != nil {
+		m.mu.Lock()
+		d.failed = nativeError(failed)
+		m.mu.Unlock()
+	}
+}
+func (m *Manager) Execute(ctx context.Context, scope, op string, r Request) (out any, result error) {
 	if op == "realtime_configure" || op == "realtime_describe" {
 		return m.realtimeOperation(ctx, scope, op, r)
 	}
@@ -374,6 +509,7 @@ func (m *Manager) Execute(ctx context.Context, scope, op string, r Request) (any
 	if e != nil {
 		return nil, e
 	}
+	defer func() { m.noteFailure(d, result) }()
 	if op == "batch" && kind == "read_batch" {
 		if m.aggregateReads == nil {
 			defer release()
@@ -430,51 +566,18 @@ func (m *Manager) executeDatabase(ctx context.Context, d *database, scope, op, k
 		if !r.Confirm {
 			return nil, Invalid("confirm=true is required")
 		}
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		// A backup copying this database finishes first; drop never fails
-		// because of it.
-		if e = m.waitForBackupsLocked(ctx, d); e != nil {
-			return nil, e
-		}
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		if d.closed {
-			return nil, fail("not_found", "database is closed")
-		}
-		if _, e = m.registry.ExecContext(ctx, `DELETE FROM databases WHERE id=?`, d.info.ID); e != nil {
-			return nil, e
-		}
-		d.closed = true
-		d.closeWatches()
-		_, _ = m.registry.ExecContext(ctx, `DELETE FROM realtime WHERE id=?`, d.info.ID)
-		_, _ = m.registry.ExecContext(ctx, `DELETE FROM keys WHERE id=?`, d.info.ID)
-		// A later database with the same name must not inherit app access.
-		_, _ = m.registry.ExecContext(ctx, `DELETE FROM app_access WHERE scope=? AND database=?`, scope, r.Database)
-		delete(m.databases, d.info.ID)
-		delete(m.names, databaseName{scope: scope, name: r.Database})
-		if e = d.backend.close(); e != nil {
-			return nil, e
-		}
-		e = os.RemoveAll(filepath.Join(m.root, "databases", d.info.ID))
-		return map[string]any{"deleted": e == nil}, e
+		return m.drop(ctx, d, scope, r.Database)
 	}
 	write := isWrite(op) && kind != "read_batch"
-	if isRecordWrite(op) && write {
+	if isRecordWrite(op) && write && d.info.Adapter == "pebble" {
 		if grouped, ok := d.backend.(groupedBackend); ok {
 			return d.enqueueWrite(ctx, grouped, func(tx transaction) (any, error) {
 				return execute(d.cachedTransaction(tx, false), op, r, d.key)
 			})
 		}
 	}
-	if write && isRecordWrite(op) && d.info.Adapter == "aptevadb" {
-		// AptevaDB reads run on their own committed view, so a record write
-		// only has to exclude other writers and schema changes (which take mu
-		// exclusively). Writers still stage against the latest commit.
-		d.writeMu.Lock()
-		defer d.writeMu.Unlock()
-		d.mu.RLock()
-		defer d.mu.RUnlock()
+	if write && isRecordWrite(op) {
+		defer d.lockWrite()()
 	} else if write {
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -504,6 +607,48 @@ func (m *Manager) executeDatabase(ctx context.Context, d *database, scope, op, k
 		return err
 	})
 	return out, e
+}
+
+// drop deletes a database the caller has leased. A backup copying it finishes
+// first; drop never fails because of it.
+func (m *Manager) drop(ctx context.Context, d *database, scope, name string) (any, error) {
+	if e := m.lockExclusive(ctx, d); e != nil {
+		return nil, e
+	}
+	defer d.writeMu.Unlock()
+	defer d.mu.Unlock()
+	if d.closed {
+		m.mu.Unlock()
+		return nil, fail("not_found", "database is closed")
+	}
+	if _, e := m.registry.ExecContext(ctx, `DELETE FROM databases WHERE id=?`, d.info.ID); e != nil {
+		m.mu.Unlock()
+		return nil, e
+	}
+	d.closed = true
+	d.closeWatches()
+	_, _ = m.registry.ExecContext(ctx, `DELETE FROM realtime WHERE id=?`, d.info.ID)
+	_, _ = m.registry.ExecContext(ctx, `DELETE FROM keys WHERE id=?`, d.info.ID)
+	// A later database with the same name must not inherit app access.
+	_, _ = m.registry.ExecContext(ctx, `DELETE FROM app_access WHERE scope=? AND database=?`, scope, name)
+	m.forgetLocked(d)
+	if m.dropping == nil {
+		m.dropping = map[string]bool{}
+	}
+	m.dropping[d.info.ID] = true
+	m.drops.Add(1)
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.dropping, d.info.ID)
+		m.mu.Unlock()
+		m.drops.Done()
+	}()
+	if e := d.backend.close(); e != nil {
+		return nil, e
+	}
+	e := os.RemoveAll(filepath.Join(m.root, "databases", d.info.ID))
+	return map[string]any{"deleted": e == nil}, e
 }
 
 // batchReads reports whether a batch holds only reads. Reads and writes never
@@ -907,8 +1052,16 @@ func mutate(tx transaction, c Collection, op string, r Request) (any, error) {
 					merged[f.Name] = old[f.Name]
 				}
 				for k, v := range row {
-					if c.isPK(k) && !equalJSON(v, old[k]) {
-						return nil, Invalid("primary key cannot change")
+					if c.isPK(k) {
+						f, _ := c.field(k)
+						// The stored key is normalized; an equal key may be spelled differently.
+						key, e := normalize(f, v)
+						if e != nil {
+							return nil, e
+						}
+						if !equalJSON(key, old[k]) {
+							return nil, Invalid("primary key cannot change")
+						}
 					}
 					merged[k] = v
 				}

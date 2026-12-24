@@ -9,7 +9,7 @@ import { Button, CONTROL_INLINE, CopyButton, Empty, Notice, Segmented, Tag } fro
 
 type Mode = "find" | "group" | "json";
 interface Metric { name: string; op: string; field: string }
-interface Outcome { rows: Row[]; total?: string; truncated?: boolean; ms: number; plan?: { indexed: boolean; index?: string; sort?: boolean } | null; op: string }
+interface Outcome { rows: Row[]; filtered: boolean; counts: string[]; pipeline: boolean; total?: string; truncated?: boolean; ms: number; plan?: { indexed: boolean; index?: string; sort?: boolean } | null; op: string }
 
 const METRIC_OPS = ["count", "count_distinct", "sum", "avg", "min", "max"];
 
@@ -79,7 +79,7 @@ export function QueryView({ database, collection }: { database: string; collecti
         ({ op, args } = built());
       }
       const started = performance.now();
-      const value = await api.call<any>(op, { ...args, database, collection: (args.collection as string) || collection.name });
+      const value = await api.call<any>(op, { ...(args.pipeline ? {} : { collection: collection.name }), ...args, database });
       const ms = Math.round(performance.now() - started);
       let plan: Outcome["plan"] = null;
       if ((op === "find" || op === "count" || op === "aggregate") && !args.joins && !args.pipeline) {
@@ -89,9 +89,11 @@ export function QueryView({ database, collection }: { database: string; collecti
           else if (raw?.plan) plan = { indexed: !!raw.plan.indexedLookup, index: raw.plan.index || undefined, sort: !!raw.plan.sort };
         } catch { /* a plan is optional */ }
       }
-      if (op === "count") setOutcome({ rows: [{ count: value?.count }], ms, plan, op });
-      else if (op === "aggregate") setOutcome({ rows: value?.rows || [], truncated: !!value?.truncated, ms, plan, op });
-      else setOutcome({ rows: value?.records || [], total: value?.total, truncated: !!value?.hasMore, ms, plan, op });
+      const wanted = Array.isArray(args.metrics) ? (args.metrics as Array<{ name?: string; op?: string }>) : [];
+      const about = { filtered: !!args.where, pipeline: !!args.pipeline, counts: op === "count" ? ["count"] : wanted.filter((m) => m.op === "count" || m.op === "count_distinct").map((m) => String(m.name)) };
+      if (op === "count") setOutcome({ ...about, rows: [{ count: value?.count }], ms, plan, op });
+      else if (op === "aggregate") setOutcome({ ...about, rows: value?.rows || [], truncated: !!value?.truncated, ms, plan, op });
+      else setOutcome({ ...about, rows: value?.records || [], total: value?.total, truncated: !!value?.hasMore, ms, plan, op });
     } catch (e) {
       setError((e as Error).message);
       setOutcome(null);
@@ -111,6 +113,11 @@ export function QueryView({ database, collection }: { database: string; collecti
   };
 
   const resultColumns = outcome?.rows.length ? Object.keys(outcome.rows.reduce((a, r) => ({ ...a, ...r }), {})) : [];
+  // Numbers are shown as stored: only counts get thousands separators, since
+  // digits in a record can be a phone number, a year or an id.
+  const numeric = (c: string, v: unknown) => typeof v === "number" || !!outcome?.counts.includes(c)
+    || (outcome?.op === "aggregate" && metricNames.includes(c) && /^-?\d+(\.\d+)?$/.test(String(v)))
+    || ["integer", "number"].includes(columns.find((f) => f.name === c)?.type || "");
   const metricNames = metrics.map((m) => m.name).filter(Boolean);
 
   return (
@@ -193,9 +200,9 @@ export function QueryView({ database, collection }: { database: string; collecti
             <div className="flex items-center gap-2">
               <span className="text-xs text-text-dim">Operation</span>
               <Segmented label="Operation" value={jsonOp} onChange={setJsonOp} options={[{ id: "find", label: "find" }, { id: "count", label: "count" }, { id: "aggregate", label: "aggregate" }]} />
-              <span className="text-xs text-text-dim">database is added for you</span>
+              <span className="text-xs text-text-dim">database is added for you, and collection when the body has no pipeline</span>
             </div>
-            <textarea className="w-full bg-bg-input border border-border rounded px-3 py-2 text-xs text-text font-mono h-64" value={json} onChange={(e) => setJson(e.target.value)} spellCheck={false} aria-label="Query JSON" placeholder={`{ "collection": "${collection.name}", "where": { "field": "status", "op": "eq", "value": "paid" } }`} />
+            <textarea className="w-full bg-bg-input border border-border rounded px-3 py-2 text-xs text-text font-mono" style={{ height: 256 }} value={json} onChange={(e) => setJson(e.target.value)} spellCheck={false} aria-label="Query JSON" placeholder={`{ "collection": "${collection.name}", "where": { "field": "status", "op": "eq", "value": "paid" } }`} />
           </>
         )}
         <div className="flex items-center gap-2 pt-1">
@@ -217,7 +224,9 @@ export function QueryView({ database, collection }: { database: string; collecti
             </span>
             {outcome.plan && (outcome.plan.indexed
               ? <Tag kind="indexed">index {outcome.plan.index || ""}</Tag>
-              : <Tag kind="scan" title="No index serves this filter; every record is read. Add one from the Indexes view.">full scan</Tag>)}
+              : outcome.filtered
+                ? <Tag kind="scan" title="No index serves this filter; every record is read. Add one from the Indexes view.">full scan</Tag>
+                : <Tag title="No filter: records are read in primary key order">no filter</Tag>)}
             {outcome.plan?.sort && <Tag kind="sort">sorted in memory</Tag>}
           </header>
           {outcome.rows.length === 0 ? <Empty>No rows.</Empty> : (
@@ -231,10 +240,9 @@ export function QueryView({ database, collection }: { database: string; collecti
                     <tr key={i} className="border-b border-border">
                       {resultColumns.map((c) => {
                         const v = r[c];
-                        const numeric = typeof v === "number" || (typeof v === "string" && /^-?\d+(\.\d+)?$/.test(v));
                         return (
-                          <td key={c} className={`px-3 py-1.5 whitespace-nowrap truncate ${numeric ? "text-right tabular-nums" : ""} ${v === null ? "text-text-dim italic text-xs" : ""}`} style={{ maxWidth: 280 }} title={typeof v === "object" ? JSON.stringify(v) : String(v)}>
-                            {numeric && typeof v === "string" && /^-?\d+$/.test(v) ? fmtCount(v) : cellText(v)}
+                          <td key={c} className={`px-3 py-1.5 whitespace-nowrap truncate ${numeric(c, v) ? "text-right tabular-nums" : ""} ${v === null ? "text-text-dim italic text-xs" : ""}`} style={{ maxWidth: 280 }} title={typeof v === "object" ? JSON.stringify(v) : String(v)}>
+                            {outcome.counts.includes(c) ? fmtCount(v as string) : cellText(v)}
                           </td>
                         );
                       })}

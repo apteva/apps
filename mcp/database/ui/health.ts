@@ -15,7 +15,7 @@ export function lastDay(entries: SlowEntry[], now = Date.now()): SlowEntry[] {
 }
 
 export function lastBackup(backups: BackupList | null | undefined) {
-  return backups?.backups.find((b) => b.state === "done");
+  return backups?.backups.find((b) => b.state === "done" && b.databases.length > 0);
 }
 
 export function healthAttention({ databases, backups, slow, engines, now = Date.now() }: {

@@ -63,7 +63,8 @@ func nativeAggregatePipeline(r Request, spec nativeAggregationPlan) []byte {
 		stages = append(stages, marshal(stage))
 	}
 	stages = append(stages, marshal(map[string]any{"$group": spec.group}))
-	eligible := len(r.OrderBy) > 0
+	// A page could show only one part of a split null group, so it needs them all.
+	eligible := len(r.OrderBy) > 0 && len(spec.joined) == 0
 	for _, m := range r.Metrics {
 		if m.Op != "count" {
 			eligible = false

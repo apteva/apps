@@ -450,17 +450,13 @@ func (m *Manager) SendBegin(ctx context.Context, scope, name string) (TransferMa
 		d.closeWatches()
 		for {
 			m.mu.Lock()
+			if m.databases[info.ID] != d {
+				// Dropped, or the app closed, while operations finished.
+				m.mu.Unlock()
+				return abort(fail("not_found", "database is closed"))
+			}
 			if d.users == 0 {
-				d.mu.Lock()
-				d.closed = true
-				err := d.backend.close()
-				d.mu.Unlock()
-				delete(m.databases, info.ID)
-				for n, x := range m.names {
-					if x == d {
-						delete(m.names, n)
-					}
-				}
+				err := m.closeIdleLocked(d)
 				m.mu.Unlock()
 				if err != nil {
 					return abort(err)
@@ -757,6 +753,12 @@ func (m *Manager) ReceiveCommit(ctx context.Context, id string) (DatabaseInfo, e
 		return DatabaseInfo{}, fail("not_found", "no transfer for database %s", id)
 	}
 	mf := in.manifest
+	// Received files are not synced yet, and the sender deletes its copy once
+	// this returns.
+	if e := SyncTree(in.dir); e != nil {
+		_ = os.RemoveAll(in.dir)
+		return DatabaseInfo{}, e
+	}
 	abandon := func(e error) (DatabaseInfo, error) {
 		_ = os.RemoveAll(in.dir)
 		return DatabaseInfo{}, e
@@ -769,6 +771,9 @@ func (m *Manager) ReceiveCommit(ctx context.Context, id string) (DatabaseInfo, e
 	if _, open := m.databases[id]; open {
 		return abandon(Invalid("database %s is open here", mf.Info.Name))
 	}
+	if m.dropping[id] {
+		return abandon(errMoving(mf.Info.Name))
+	}
 	target := filepath.Join(m.root, "databases", id)
 	if e := os.RemoveAll(target); e != nil {
 		return abandon(e)
@@ -779,9 +784,39 @@ func (m *Manager) ReceiveCommit(ctx context.Context, id string) (DatabaseInfo, e
 	if e := os.Rename(in.dir, target); e != nil {
 		return abandon(e)
 	}
-	tx, e := m.registry.BeginTx(ctx, nil)
-	if e != nil {
+	// Open before recording the move, so a damaged copy fails it and leaves the
+	// registry pointing at the sender.
+	var b backend
+	discard := func(e error) (DatabaseInfo, error) {
+		if b != nil {
+			_ = b.close()
+		}
+		_ = os.RemoveAll(target)
 		return DatabaseInfo{}, e
+	}
+	if e := syncFile(filepath.Dir(target)); e != nil {
+		return discard(e)
+	}
+	if e := syncFile(m.root); e != nil {
+		return discard(e)
+	}
+	var rt *RealtimeOptions
+	if mf.Realtime != "" {
+		rt = &RealtimeOptions{}
+		if e := decode([]byte(mf.Realtime), rt); e != nil {
+			return discard(e)
+		}
+	}
+	info := DatabaseInfo{ID: id, Name: mf.Info.Name, Adapter: mf.Info.Adapter}
+	b, e := m.openLocked(info, rt)
+	if e != nil {
+		return discard(e)
+	}
+	// With a cancellable context database/sql rolls back on its own goroutine,
+	// which the driver's interrupt can hit, leaving the transaction open.
+	tx, e := m.registry.BeginTx(context.WithoutCancel(ctx), nil)
+	if e != nil {
+		return discard(e)
 	}
 	defer tx.Rollback()
 	var existing string
@@ -812,18 +847,16 @@ func (m *Manager) ReceiveCommit(ctx context.Context, id string) (DatabaseInfo, e
 		}
 	}
 	if e == nil {
+		e = ctx.Err()
+	}
+	if e == nil {
 		e = tx.Commit()
 	}
 	if e != nil {
-		_ = os.RemoveAll(target)
-		return DatabaseInfo{}, e
+		return discard(e)
 	}
-	// Open now so a damaged copy fails the move rather than the first caller.
-	d, e := m.resolveLocked(ctx, mf.Scope, mf.Info.Name, "", false)
-	if e != nil {
-		return DatabaseInfo{}, e
-	}
-	return d.info, nil
+	key := append([]byte(nil), mf.Key...)
+	return m.installLocked(databaseName{scope: mf.Scope, name: mf.Info.Name}, info, b, key, rt).info, nil
 }
 
 // ReceiveAbort discards a partly received database.
@@ -848,17 +881,7 @@ func (m *Manager) Unreceive(ctx context.Context, id string) error {
 		if d.users != 0 {
 			return fail("database_moving", "database is in use")
 		}
-		d.closeWatches()
-		d.mu.Lock()
-		d.closed = true
-		_ = d.backend.close()
-		d.mu.Unlock()
-		delete(m.databases, id)
-		for n, x := range m.names {
-			if x == d {
-				delete(m.names, n)
-			}
-		}
+		_ = m.closeIdleLocked(d)
 	}
 	if _, e := m.registry.ExecContext(ctx, `DELETE FROM databases WHERE id=? AND home=''`, id); e != nil {
 		return e

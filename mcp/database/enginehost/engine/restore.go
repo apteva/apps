@@ -31,7 +31,7 @@ func RemapScopes(ctx context.Context, root, restoreID string, remap func(scope s
 		return 0, err
 	}
 	defer db.Close()
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(context.WithoutCancel(ctx), nil) // see ReceiveCommit
 	if err != nil {
 		return 0, err
 	}
@@ -86,6 +86,9 @@ func RemapScopes(ctx context.Context, root, restoreID string, remap func(scope s
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO settings(name,value) VALUES(?,?)`, marker, fmt.Sprint(len(moves))); err != nil {
 		return 0, fmt.Errorf("record restore: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err

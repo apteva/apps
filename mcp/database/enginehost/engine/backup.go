@@ -72,7 +72,15 @@ func (p *BackupPin) Copy(ctx context.Context, dst string, o BackupOptions) error
 	if err := os.MkdirAll(dst, 0700); err != nil {
 		return err
 	}
-	switch b := p.d.backend.(type) {
+	// The pin keeps this backend open; realtime_configure waits for it before
+	// replacing the backend.
+	p.d.mu.RLock()
+	current, closed := p.d.backend, p.d.closed
+	p.d.mu.RUnlock()
+	if closed {
+		return fail("not_found", "database is closed")
+	}
+	switch b := current.(type) {
 	case *aptevaBackend:
 		return b.db.BackupWithOptions(ctx, filepath.Join(dst, "aptevadb"), native.BackupOptions{MaxBytesPerSecond: o.MaxBytesPerSecond, Progress: o.Progress})
 	case *sqliteBackend:
@@ -167,7 +175,7 @@ func (p *BackupPin) Rows(ctx context.Context) (RegistryRows, error) {
 	return out, err
 }
 
-// waitForBackupsLocked blocks a drop until no backup holds d. Caller holds m.mu;
+// waitForBackupsLocked blocks until no backup holds d. Caller holds m.mu;
 // it is released while waiting and held again on return.
 func (m *Manager) waitForBackupsLocked(ctx context.Context, d *database) error {
 	for d.backups > 0 {

@@ -24,11 +24,17 @@ func (t *aptevaTx) aggregateStream(c Collection, r Request, out Collection, spec
 	// fixed reservations together stay within the configured query work budget.
 	work := t.backend.options.QueryWorkBytes
 	resultBudget := work / 4
-	p.SetLimits(nativeLimits(r, work-resultBudget, t.backend.options.AggregateMaxGroups))
+	limits := nativeLimits(r, work-resultBudget, t.backend.options.AggregateMaxGroups)
+	nulls := nullGroups{spec: &spec, names: r.GroupBy}
+	if len(spec.joined) > 0 {
+		nulls.limit = resultBudget / 4
+		limits.MaxBytes -= int64(nulls.limit)
+	}
+	p.SetLimits(limits)
 	top := &topRecords{collection: out, query: r.Query, limit: r.Limit + 1, workLimit: resultBudget}
 	var rowErr error
 	err = h.RunEach(t.ctx, p, native.AggregateOptions{
-		MaxMemoryBytes: int64(work - resultBudget),
+		MaxMemoryBytes: limits.MaxBytes,
 		AllowDiskUse:   t.backend.options.AggregateDiskBytes > 0,
 		MaxDiskBytes:   t.backend.options.AggregateDiskBytes,
 	}, func(value map[string]any) bool {
@@ -37,6 +43,9 @@ func (t *aptevaTx) aggregateStream(c Collection, r Request, out Collection, spec
 		}
 		var row Record
 		row, rowErr = normalizeNativeAggregateRow(c, r, out, spec, value)
+		if rowErr == nil {
+			rowErr = nulls.add(row)
+		}
 		if rowErr == nil {
 			rowErr = top.offer(row)
 		}
@@ -51,7 +60,7 @@ func (t *aptevaTx) aggregateStream(c Collection, r Request, out Collection, spec
 	if err != nil {
 		return nil, nativeError(err)
 	}
-	if errors.Is(rowErr, errNativeSumUnsafe) {
+	if errors.Is(rowErr, errNativeSumUnsafe) || errors.Is(rowErr, errNativeNullSplit) {
 		return t.aggregatePortable(c, r, out)
 	}
 	if rowErr != nil {

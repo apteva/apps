@@ -252,6 +252,7 @@ func normalizePlan(raw any) *slowPlan {
 		p.Steps = steps
 		p.Indexed, _ = m["indexedLookup"].(bool)
 		for _, s := range steps {
+			p.Sort = p.Sort || strings.Contains(s, "TEMP B-TREE")
 			if i := strings.Index(s, " INDEX "); i >= 0 {
 				name := strings.Fields(s[i+7:])
 				if len(name) > 0 {

@@ -132,7 +132,7 @@ export function PerformanceTab({ databases, database, go }: { databases: Databas
               </thead>
               <tbody>
                 {shown.map((e) => (
-                  <tr key={e.id} className="border-b border-border align-top">
+                  <tr key={e.id} className="border-b border-border" style={{ verticalAlign: "top" }}>
                     <td className="px-4 py-2.5 whitespace-nowrap text-xs" title={fmtTime(e.at)}>{fmtAgo(e.at)}</td>
                     <td className="px-4 py-2.5 min-w-0">
                       <div className="flex items-center gap-1.5">

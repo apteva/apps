@@ -75,11 +75,20 @@ func (m *Manager) realtimeOperation(ctx context.Context, scope, op string, r Req
 	if e != nil {
 		return nil, e
 	}
-	// Same lock order as database drop/manager shutdown. No feed waits hold these locks.
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	d.mu.Lock()
+	// A backup reads the backend this closes, so it finishes first.
+	if e = m.lockExclusive(ctx, d); e != nil {
+		return nil, e
+	}
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			m.mu.Unlock()
+		}
+	}
+	defer d.writeMu.Unlock()
 	defer d.mu.Unlock()
+	defer unlock()
 	if m.closed || d.closed {
 		return nil, fail("not_found", "database is closed")
 	}
@@ -121,18 +130,25 @@ func (m *Manager) realtimeOperation(ctx context.Context, scope, op string, r Req
 	if _, e = m.registry.ExecContext(ctx, `INSERT INTO realtime(id,policy) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET policy=excluded.policy`, d.info.ID, string(marshal(policy))); e != nil {
 		return nil, e
 	}
+	unlock() // Other databases stay available while this one reopens.
+	// The policy is stored: if this fails, the next call opens with it.
+	failed := func(e error) (any, error) {
+		d.closed = true
+		m.mu.Lock()
+		m.forgetLocked(d)
+		m.mu.Unlock()
+		return nil, e
+	}
 	d.closeWatches()
 	d.schemas.clear()
 	if e = d.backend.close(); e != nil {
-		d.closed = true
-		return nil, e
+		return failed(e)
 	}
-	options := m.apteva
+	options := m.apteva.withCache(d.cacheBytes)
 	options.Realtime = &policy
 	b, e := openAptevaDBWithOptions(filepath.Join(m.root, "databases", d.info.ID, "aptevadb"), options)
 	if e != nil {
-		d.closed = true
-		return nil, e
+		return failed(e)
 	}
 	d.backend = b
 	d.realtime = &policy

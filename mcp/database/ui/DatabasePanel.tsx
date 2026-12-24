@@ -1,13 +1,14 @@
 // Database project page: Overview, Data, Performance, Backups and Settings.
 // Each tab loads only its own data while it is open.
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { BackupsTab } from "./BackupsTab";
 import { CreateDatabaseDialog } from "./CreateDialogs";
 import { DataTab } from "./DataTab";
-import { ApiContext, fmtAgo, makeApi, plural, useLoad } from "./lib";
+import { ApiContext, RefreshContext, fmtAgo, makeApi, plural, useLoad } from "./lib";
 import type { BackupList, Database } from "./lib";
+import { lastBackup as latestBackup } from "./health";
 import { OverviewTab } from "./OverviewTab";
 import { Button, Notice, Tabs } from "./parts";
 import { PerformanceTab } from "./PerformanceTab";
@@ -51,10 +52,18 @@ export default function DatabasePanel({ projectId, installId }: NativePanelProps
   const databases = useLoad(() => api.call<Database[]>("databases_list"), [api]);
   const backups = useLoad(() => api.call<BackupList>("backups_list"), [api]);
   const list = databases.data || [];
-  const lastBackup = backups.data?.backups.find((b) => b.state === "done");
+  const lastBackup = latestBackup(backups.data);
+  const backingUp = !!backups.data?.backups.some((b) => b.state === "running");
+  const [refreshes, setRefreshes] = useState(0);
+
+  useEffect(() => {
+    if (!backingUp) return;
+    const timer = setInterval(backups.reload, 2000);
+    return () => clearInterval(timer);
+  }, [backingUp, backups.reload]);
 
   const go = useCallback((next: Nav) => setNav(next), []);
-  const refresh = useCallback(() => { databases.reload(); backups.reload(); }, [databases, backups]);
+  const refresh = useCallback(() => { databases.reload(); backups.reload(); setRefreshes((n) => n + 1); }, [databases.reload, backups.reload]);
 
   const summary = databases.loading && !databases.data
     ? "Loading..."
@@ -66,6 +75,7 @@ export default function DatabasePanel({ projectId, installId }: NativePanelProps
 
   return (
     <ApiContext.Provider value={api}>
+    <RefreshContext.Provider value={refreshes}>
       <div className="h-full min-h-0 flex flex-col bg-bg text-text">
         <header className="flex flex-wrap items-center gap-x-4 px-5 pt-4 border-b border-border">
           <div className="min-w-0 pb-3">
@@ -85,7 +95,7 @@ export default function DatabasePanel({ projectId, installId }: NativePanelProps
           {nav.tab === "overview" && <Scroll><OverviewTab databases={list} loading={databases.loading} backups={backups.data} go={go} onCreate={() => setCreating(true)} /></Scroll>}
           {nav.tab === "data" && <DataTab databases={list} loading={databases.loading} nav={nav} go={go} onCreateDatabase={() => setCreating(true)} onDatabasesChanged={databases.reload} />}
           {nav.tab === "performance" && <Scroll><PerformanceTab databases={list} database={nav.database} go={go} /></Scroll>}
-          {nav.tab === "backups" && <Scroll><BackupsTab onChanged={backups.reload} /></Scroll>}
+          {nav.tab === "backups" && <Scroll><BackupsTab list={backups} /></Scroll>}
           {nav.tab === "settings" && <Scroll><SettingsTab databases={list} nav={nav} go={go} onDatabasesChanged={databases.reload} /></Scroll>}
         </main>
         {creating && (
@@ -95,6 +105,7 @@ export default function DatabasePanel({ projectId, installId }: NativePanelProps
           />
         )}
       </div>
+    </RefreshContext.Provider>
     </ApiContext.Provider>
   );
 }

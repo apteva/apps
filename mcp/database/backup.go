@@ -109,6 +109,9 @@ type backupInfo struct {
 	Databases       []backupDatabase `json:"databases"`
 	Skipped         []backupSkipped  `json:"skipped"`
 	Error           string           `json:"error,omitempty"`
+	// Set only when listing for a project: the backup also covers other
+	// projects, so this project sees its own part and cannot delete it.
+	InstallWide bool `json:"installWide,omitempty"`
 }
 
 type backups struct {
@@ -477,7 +480,8 @@ func (b *backups) finished() []backupInfo {
 	return out
 }
 
-// visible reports whether a project's caller may see and delete a backup:
+// visible reports whether a project's caller may see all of a backup and
+// delete it:
 // its own, or an install-wide one that holds only its databases.
 func visible(info backupInfo, project string) bool {
 	if info.Project == project {
@@ -494,25 +498,59 @@ func visible(info backupInfo, project string) bool {
 	return true
 }
 
+// shared is a project's view of an install-wide backup: its own databases
+// and their size, and nothing that names another project's.
+func shared(info backupInfo, project string) backupInfo {
+	info.InstallWide = true
+	info.Databases = filterDatabases(info.Databases, project)
+	info.Bytes = 0
+	for _, d := range info.Databases {
+		info.Bytes += d.Bytes
+	}
+	skipped := []backupSkipped{}
+	for _, s := range info.Skipped {
+		if scopeProject(s.Scope) == project {
+			skipped = append(skipped, s)
+		}
+	}
+	info.Skipped = skipped
+	if info.Error != "" {
+		info.Error = "the install-wide backup failed; the app log has the reason"
+	}
+	return info
+}
+
 func (b *backups) list(project string) []backupInfo {
 	out := []backupInfo{}
 	b.mu.Lock()
-	if b.running != nil && (b.running.Project == project || b.running.Project == "") {
-		r := *b.running
-		if project != "" {
-			r.Databases = filterDatabases(r.Databases, project)
+	if b.running != nil {
+		if b.running.Project == project {
+			out = append(out, *b.running)
+		} else if b.running.Project == "" {
+			out = append(out, shared(*b.running, project))
 		}
-		out = append(out, r)
 	}
 	if f, ok := b.lastFailed[project]; ok {
 		out = append(out, f)
 	}
+	if f, ok := b.lastFailed[""]; ok && project != "" {
+		out = append(out, shared(f, project))
+	}
 	b.mu.Unlock()
 	for _, info := range b.finished() {
+		if len(out) > 0 && out[0].ID == info.ID {
+			continue // just finished, and still listed as running
+		}
 		if visible(info, project) {
 			out = append(out, info)
+		} else if info.Project == "" {
+			if s := shared(info, project); len(s.Databases)+len(s.Skipped) > 0 {
+				out = append(out, s)
+			}
 		}
 	}
+	// Newest first: a failure that a later backup followed is not the latest.
+	sort.SliceStable(out, func(i, j int) bool { return out[i].ID > out[j].ID })
 	return out
 }
 
@@ -533,29 +571,52 @@ func (b *backups) remove(project, id string, confirm bool) (any, error) {
 	if !backupIDPattern.MatchString(id) {
 		return nil, backupError("not_found", "backup %s does not exist", id)
 	}
+	doomed, err := b.claimRemoval(project, id)
+	if err != nil {
+		return nil, err
+	}
+	if doomed != "" {
+		if err = os.RemoveAll(doomed); err != nil {
+			return nil, err
+		}
+		_ = syncDir(b.settings.dir)
+	}
+	return map[string]any{"deleted": id}, nil
+}
+
+// claimRemoval renames a finished backup to an unfinished folder, so its
+// files can be deleted without holding the lock; a crash in between leaves a
+// partial that the next start removes. "" means only a failure was forgotten.
+func (b *backups) claimRemoval(project, id string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.running != nil && b.running.ID == id {
-		return nil, &engine.Error{Code: "backup_busy", Message: "backup " + id + " is running"}
+		return "", &engine.Error{Code: "backup_busy", Message: "backup " + id + " is running"}
 	}
 	if f, ok := b.lastFailed[project]; ok && f.ID == id {
 		delete(b.lastFailed, project)
-		return map[string]any{"deleted": id}, nil
+		return "", nil
 	}
 	dir := filepath.Join(b.settings.dir, id)
 	data, err := os.ReadFile(filepath.Join(dir, backupManifestFile))
 	if err != nil {
-		return nil, backupError("not_found", "backup %s does not exist", id)
+		return "", backupError("not_found", "backup %s does not exist", id)
 	}
 	var info backupInfo
-	if json.Unmarshal(data, &info) != nil || !visible(info, project) {
-		return nil, backupError("not_found", "backup %s does not exist", id)
+	if json.Unmarshal(data, &info) != nil {
+		return "", backupError("not_found", "backup %s does not exist", id)
 	}
-	if err = os.RemoveAll(dir); err != nil {
-		return nil, err
+	if !visible(info, project) {
+		if info.Project == "" && len(shared(info, project).Databases) > 0 {
+			return "", backupError("permission_denied", "backup %s also holds other projects' databases and cannot be deleted from this project", id)
+		}
+		return "", backupError("not_found", "backup %s does not exist", id)
 	}
-	_ = syncDir(b.settings.dir)
-	return map[string]any{"deleted": id}, nil
+	doomed := dir + backupPartial
+	if err = os.Rename(dir, doomed); err != nil {
+		return "", err
+	}
+	return doomed, nil
 }
 
 // retain deletes a project's finished backups beyond backup_keep, oldest

@@ -2,12 +2,14 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"testing"
 )
 
-func TestSQLiteV1MigratesOnFirstWrite(t *testing.T) {
-	m := manager(t)
+// legacyV1 makes database "legacy" with one v1 collection, "items".
+func legacyV1(t *testing.T, m *Manager) *sql.DB {
+	t.Helper()
 	call(t, m, "p", "database_create", Request{Database: "legacy"})
 	call(t, m, "p", "collection_create", Request{Database: "legacy", Collection: "items", Fields: []Field{{Name: "id", Type: "text"}, {Name: "name", Type: "text"}, {Name: "payload", Type: "json", Nullable: true}}})
 	call(t, m, "p", "index_create", Request{Database: "legacy", Collection: "items", Index: &Index{Name: "by_name", Fields: []Order{{Field: "name"}}}})
@@ -59,6 +61,13 @@ func TestSQLiteV1MigratesOnFirstWrite(t *testing.T) {
 	if _, e := db.Exec(`CREATE UNIQUE INDEX "` + strings.Trim(sqlIndex(c, "primary"), `"`) + `" ON "c_items" ("id"); UPDATE __collections SET storage_version=1 WHERE name='items'`); e != nil {
 		t.Fatal(e)
 	}
+	d.backend.(*sqliteBackend).findV1() // as when opening the file
+	return db
+}
+
+func TestSQLiteV1MigratesOnFirstWrite(t *testing.T) {
+	m := manager(t)
+	db := legacyV1(t, m)
 	// Warm the v1 point plan before the first write migrates the physical layout.
 	call(t, m, "p", "get", Request{Database: "legacy", Collection: "items", Key: Record{"id": "a"}})
 	call(t, m, "p", "update", Request{Database: "legacy", Collection: "items", Key: Record{"id": "a"}, Set: Record{"name": "new"}})

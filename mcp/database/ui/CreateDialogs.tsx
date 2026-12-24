@@ -2,8 +2,8 @@
 // Each also offers its JSON body, so nothing the tools accept is out of reach.
 
 import { useState } from "react";
-import { FIELD_TYPES, NAME_PATTERN, columnsOf, typedValue, useApi, useLoad } from "./lib";
-import type { Collection, Database, Field as FieldDef, Index, Row } from "./lib";
+import { FIELD_TYPES, NAME_PATTERN, columnsOf, keyOf, savedValue, useApi, useLoad } from "./lib";
+import type { ApiError, Collection, Database, Field as FieldDef, Index, Row } from "./lib";
 import { Button, CONTROL, Dialog, Field, Notice, Segmented, grid } from "./parts";
 
 function useAction() {
@@ -129,7 +129,7 @@ export function CreateCollectionDialog({ database, onClose, onCreated }: { datab
           </Field>
         </>
       ) : (
-        <textarea className={`${CONTROL} font-mono h-64`} value={json} onChange={(e) => setJson(e.target.value)} spellCheck={false} aria-label="Collection JSON" />
+        <textarea className={`${CONTROL} font-mono`} style={{ height: 256 }} value={json} onChange={(e) => setJson(e.target.value)} spellCheck={false} aria-label="Collection JSON" />
       )}
       {error && <Notice kind="error">{error}</Notice>}
     </Dialog>
@@ -194,30 +194,33 @@ export function RecordDialog({ database, collection, initial, onClose, onSaved }
   const api = useApi();
   const editing = !!initial;
   const columns = columnsOf(collection).filter((f) => !(editing && collection.primaryKey.includes(f.name)));
-  const [values, setValues] = useState<Record<string, string>>(() => {
-    const out: Record<string, string> = {};
+  const [original] = useState(() => {
+    const values: Record<string, string> = {};
+    const nulls: Record<string, boolean> = {};
     for (const f of columns) {
       const v = initial?.[f.name];
-      out[f.name] = v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+      const empty = v === null || v === undefined;
+      values[f.name] = empty ? "" : f.type === "json" ? JSON.stringify(v) : String(v);
+      nulls[f.name] = editing && empty;
     }
-    return out;
+    return { values, nulls };
   });
-  const [nulls, setNulls] = useState<Record<string, boolean>>(() => {
-    const out: Record<string, boolean> = {};
-    for (const f of columns) out[f.name] = initial ? initial[f.name] === null : false;
-    return out;
-  });
+  const [values, setValues] = useState(original.values);
+  const [nulls, setNulls] = useState(original.nulls);
   const [mode, setMode] = useState<"form" | "json">("form");
   const [json, setJson] = useState("[\n  {}\n]");
   const { busy, error, run, setError } = useAction();
 
+  // When editing, only what was changed: the other fields may have been
+  // written by someone else since this record was loaded.
   const record = (): Row => {
     const out: Row = {};
     for (const f of columns) {
-      if (nulls[f.name]) { out[f.name] = null; continue; }
       const raw = values[f.name];
+      if (editing && nulls[f.name] === original.nulls[f.name] && (nulls[f.name] || raw === original.values[f.name])) continue;
+      if (nulls[f.name]) { out[f.name] = null; continue; }
       if (raw === "" && !editing) continue;
-      out[f.name] = typedValue(raw, f.type);
+      out[f.name] = savedValue(raw, f);
     }
     return out;
   };
@@ -231,9 +234,16 @@ export function RecordDialog({ database, collection, initial, onClose, onSaved }
         <Button onClick={onClose}>Cancel</Button>
         <Button kind="primary" busy={busy} onClick={() => void run(async () => {
           if (editing) {
-            const key: Row = {};
-            for (const k of collection.primaryKey) key[k] = initial![k];
-            await api.call("update", { database, collection: collection.name, key, set: record() });
+            const set = record();
+            if (Object.keys(set).length) {
+              const version = initial!._version;
+              try {
+                await api.call("update", { database, collection: collection.name, key: keyOf(collection, initial!), set, ...(version !== undefined ? { ifVersion: Number(version) } : {}) });
+              } catch (e) {
+                if ((e as ApiError).code !== "version_conflict") throw e;
+                throw new Error("Someone else changed or deleted this record after you opened it. Nothing was saved. Close this form, refresh and edit the record again.");
+              }
+            }
           } else if (mode === "json") {
             let records: unknown;
             try { records = JSON.parse(json); } catch { setError("The JSON does not parse."); return; }
@@ -283,7 +293,7 @@ export function RecordDialog({ database, collection, initial, onClose, onSaved }
         </div>
       ) : (
         <Field label="Records: a JSON array, up to 1,000">
-          <textarea className={`${CONTROL} font-mono h-64`} value={json} onChange={(e) => setJson(e.target.value)} spellCheck={false} aria-label="Records JSON" />
+          <textarea className={`${CONTROL} font-mono`} style={{ height: 256 }} value={json} onChange={(e) => setJson(e.target.value)} spellCheck={false} aria-label="Records JSON" />
         </Field>
       )}
       {error && <Notice kind="error">{error}</Notice>}
