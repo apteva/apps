@@ -3,409 +3,6 @@ var __require = import.meta.require;
 
 // src/geometry-cache.mjs
 import { readFileSync } from "fs";
-var geometry = new WeakMap;
-var meshes = new WeakMap;
-var geometryFor = (shape) => geometry.get(shape);
-function rememberGeometry(shape, value) {
-  if (value)
-    geometry.set(shape, value);
-}
-function rememberMesh(shape, path) {
-  if (path)
-    meshes.set(shape, { path, transforms: [] });
-}
-function inheritCache(source, target, transform = {}, params = {}) {
-  const g = geometry.get(source);
-  if (g)
-    geometry.set(target, g);
-  const m = meshes.get(source);
-  if (m)
-    meshes.set(target, {
-      ...m,
-      transforms: [...m.transforms, { transform, params }]
-    });
-}
-function meshFor(shape, resolveVector, resolveNumber, rotatePoint) {
-  const cached = meshes.get(shape);
-  if (!cached)
-    return null;
-  const document2 = JSON.parse(readFileSync(cached.path, "utf8"));
-  const mesh = {
-    vertices: document2.vertices,
-    triangles: document2.triangles,
-    normals: document2.normals,
-    faceGroups: document2.faceGroups
-  };
-  for (const { transform: t, params: p } of cached.transforms) {
-    const scale = t.scale === undefined ? 1 : resolveNumber(t.scale, p, "scale");
-    const shift = resolveVector(t.translate, p, "translation");
-    const rotations = (t.rotate || []).map((r) => ({
-      angle: resolveNumber(r.angle, p, "angle"),
-      center: resolveVector(r.center, p, "rotation center"),
-      direction: resolveVector(r.direction, p, "rotation axis", [0, 0, 1])
-    }));
-    for (let i = 0;i < mesh.vertices.length; i += 3) {
-      let v = mesh.vertices.slice(i, i + 3).map((x) => x * scale);
-      for (const r of rotations)
-        v = rotatePoint(v, r.angle, r.center, r.direction);
-      for (let k = 0;k < 3; k++)
-        mesh.vertices[i + k] = v[k] + shift[k];
-    }
-    for (let i = 0;i < (mesh.normals?.length || 0); i += 3) {
-      let v = mesh.normals.slice(i, i + 3);
-      for (const r of rotations)
-        v = rotatePoint(v, r.angle, [0, 0, 0], r.direction);
-      for (let k = 0;k < 3; k++)
-        mesh.normals[i + k] = v[k];
-    }
-  }
-  return mesh;
-}
-
-// src/expressions.mjs
-function fail(message) {
-  throw new Error(message);
-}
-function finite(value, label) {
-  const number = Number(value);
-  if (!Number.isFinite(number))
-    fail(`${label} must resolve to a finite number`);
-  return number;
-}
-var DEG = Math.PI / 180;
-var FUNCTIONS = {
-  min: { min: 1, fn: (...a) => Math.min(...a) },
-  max: { min: 1, fn: (...a) => Math.max(...a) },
-  abs: { min: 1, max: 1, fn: Math.abs },
-  floor: { min: 1, max: 1, fn: Math.floor },
-  ceil: { min: 1, max: 1, fn: Math.ceil },
-  round: { min: 1, max: 2, fn: (x, step) => step === undefined ? Math.round(x) : step === 0 ? fail("round step must not be 0") : Math.round(x / step) * step },
-  sqrt: { min: 1, max: 1, fn: (x) => x < 0 ? fail("sqrt of a negative number") : Math.sqrt(x) },
-  pow: { min: 2, max: 2, fn: Math.pow },
-  clamp: { min: 3, max: 3, fn: (x, lo, hi) => Math.min(Math.max(x, lo), hi) },
-  sin: { min: 1, max: 1, fn: (x) => Math.sin(x * DEG) },
-  cos: { min: 1, max: 1, fn: (x) => Math.cos(x * DEG) },
-  tan: { min: 1, max: 1, fn: (x) => Math.tan(x * DEG) },
-  asin: { min: 1, max: 1, fn: (x) => Math.asin(x) / DEG },
-  acos: { min: 1, max: 1, fn: (x) => Math.acos(x) / DEG },
-  atan: { min: 1, max: 1, fn: (x) => Math.atan(x) / DEG },
-  atan2: { min: 2, max: 2, fn: (y, x) => Math.atan2(y, x) / DEG },
-  hypot: { min: 1, fn: (...a) => Math.hypot(...a) }
-};
-var KEYWORDS = new Set(["and", "or", "not", "true", "false", "pi"]);
-
-class ExpressionParser {
-  constructor(source, params) {
-    this.source = source;
-    this.params = params;
-    this.index = 0;
-  }
-  parse() {
-    if (this.source.length > 2000)
-      fail("expression is longer than 2000 characters");
-    const result = this.ternary();
-    this.space();
-    if (this.index !== this.source.length) {
-      fail(`unexpected token in expression ${JSON.stringify(this.source)} at ${this.index}`);
-    }
-    return finite(result, `expression ${JSON.stringify(this.source)}`);
-  }
-  ternary() {
-    const condition = this.or();
-    this.space();
-    if (!this.take("?"))
-      return condition;
-    const yes = this.ternary();
-    this.space();
-    if (!this.take(":"))
-      fail(`missing ':' in expression ${JSON.stringify(this.source)}`);
-    const no = this.ternary();
-    return condition !== 0 ? yes : no;
-  }
-  or() {
-    let value = this.and();
-    for (;; ) {
-      this.space();
-      if (this.take("||") || this.word("or")) {
-        const right = this.and();
-        value = value !== 0 || right !== 0 ? 1 : 0;
-      } else
-        return value;
-    }
-  }
-  and() {
-    let value = this.not();
-    for (;; ) {
-      this.space();
-      if (this.take("&&") || this.word("and")) {
-        const right = this.not();
-        value = value !== 0 && right !== 0 ? 1 : 0;
-      } else
-        return value;
-    }
-  }
-  not() {
-    this.space();
-    if (this.word("not") || this.source[this.index] === "!" && this.source[this.index + 1] !== "=" && this.take("!"))
-      return this.not() === 0 ? 1 : 0;
-    return this.comparison();
-  }
-  comparison() {
-    const left = this.expression();
-    this.space();
-    for (const op of ["<=", ">=", "==", "!=", "<", ">"]) {
-      if (this.take(op)) {
-        const right = this.expression();
-        const eps = 0.000000001;
-        switch (op) {
-          case "<=":
-            return left <= right + eps ? 1 : 0;
-          case ">=":
-            return left >= right - eps ? 1 : 0;
-          case "==":
-            return Math.abs(left - right) <= eps ? 1 : 0;
-          case "!=":
-            return Math.abs(left - right) > eps ? 1 : 0;
-          case "<":
-            return left < right - eps ? 1 : 0;
-          case ">":
-            return left > right + eps ? 1 : 0;
-        }
-      }
-    }
-    return left;
-  }
-  expression() {
-    let value = this.term();
-    for (;; ) {
-      this.space();
-      if (this.take("+"))
-        value += this.term();
-      else if (this.take("-"))
-        value -= this.term();
-      else
-        return value;
-    }
-  }
-  term() {
-    let value = this.unary();
-    for (;; ) {
-      this.space();
-      if (this.take("*"))
-        value *= this.unary();
-      else if (this.take("/")) {
-        const divisor = this.unary();
-        if (divisor === 0)
-          fail(`division by zero in expression ${JSON.stringify(this.source)}`);
-        value /= divisor;
-      } else if (this.take("%")) {
-        const divisor = this.unary();
-        if (divisor === 0)
-          fail(`modulo by zero in expression ${JSON.stringify(this.source)}`);
-        value = value - divisor * Math.floor(value / divisor);
-      } else
-        return value;
-    }
-  }
-  unary() {
-    this.space();
-    if (this.take("+"))
-      return this.unary();
-    if (this.take("-"))
-      return -this.unary();
-    return this.primary();
-  }
-  primary() {
-    this.space();
-    if (this.take("(")) {
-      const value = this.ternary();
-      this.space();
-      if (!this.take(")"))
-        fail(`missing ')' in expression ${JSON.stringify(this.source)}`);
-      return value;
-    }
-    const number = this.match(/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/);
-    if (number)
-      return Number(number);
-    const identifier = this.match(/^[A-Za-z_][A-Za-z0-9_]*/);
-    if (identifier) {
-      this.space();
-      if (this.source[this.index] === "(") {
-        const fn = Object.hasOwn(FUNCTIONS, identifier) ? FUNCTIONS[identifier] : null;
-        if (!fn)
-          fail(`unknown function ${identifier} in expression ${JSON.stringify(this.source)}`);
-        this.take("(");
-        const args = [];
-        this.space();
-        if (!this.take(")")) {
-          for (;; ) {
-            args.push(this.ternary());
-            this.space();
-            if (this.take(")"))
-              break;
-            if (!this.take(","))
-              fail(`expected ',' or ')' in call to ${identifier}`);
-          }
-        }
-        if (args.length < fn.min || fn.max !== undefined && args.length > fn.max) {
-          fail(`${identifier} takes ${fn.max === fn.min ? fn.min : `${fn.min}${fn.max ? `-${fn.max}` : "+"}`} argument(s), got ${args.length}`);
-        }
-        return fn.fn(...args);
-      }
-      if (identifier === "true")
-        return 1;
-      if (identifier === "false")
-        return 0;
-      if (identifier === "pi")
-        return Math.PI;
-      if (KEYWORDS.has(identifier))
-        fail(`unexpected keyword ${identifier} in expression ${JSON.stringify(this.source)}`);
-      if (!Object.hasOwn(this.params, identifier))
-        fail(`unknown parameter ${identifier}`);
-      return finite(this.params[identifier], `parameter ${identifier}`);
-    }
-    fail(`expected number, parameter, function, or '(' in expression ${JSON.stringify(this.source)} at ${this.index}`);
-  }
-  word(value) {
-    if (!this.source.startsWith(value, this.index))
-      return false;
-    const next = this.source[this.index + value.length] || "";
-    if (/[A-Za-z0-9_]/.test(next))
-      return false;
-    this.index += value.length;
-    return true;
-  }
-  match(pattern) {
-    const found = this.source.slice(this.index).match(pattern);
-    if (!found)
-      return "";
-    this.index += found[0].length;
-    return found[0];
-  }
-  take(value) {
-    if (!this.source.startsWith(value, this.index))
-      return false;
-    this.index += value.length;
-    return true;
-  }
-  space() {
-    while (/\s/.test(this.source[this.index] || ""))
-      this.index += 1;
-  }
-}
-
-// src/kinematics.mjs
-function fail2(message) {
-  throw new Error(message);
-}
-var IDENTITY = () => ({ R: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], t: [0, 0, 0] });
-var dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-var cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-var scale = (a, k) => a.map((v) => v * k);
-var add = (a, b) => a.map((v, i) => v + b[i]);
-var sub = (a, b) => a.map((v, i) => v - b[i]);
-function unit(v, label) {
-  const length = Math.hypot(...v);
-  if (!(length > 0.000000001))
-    fail2(`${label} must not be zero`);
-  return v.map((x) => x / length);
-}
-function applyR(R, v) {
-  return [dot(R[0], v), dot(R[1], v), dot(R[2], v)];
-}
-function applyPose(pose, p) {
-  return add(applyR(pose.R, p), pose.t);
-}
-function mulR(A, B) {
-  return A.map((row) => [0, 1, 2].map((j) => row[0] * B[0][j] + row[1] * B[1][j] + row[2] * B[2][j]));
-}
-function transposeR(R) {
-  return [0, 1, 2].map((i) => [R[0][i], R[1][i], R[2][i]]);
-}
-function compose(a, b) {
-  return { R: mulR(a.R, b.R), t: add(applyR(a.R, b.t), a.t) };
-}
-function invert(pose) {
-  const Rt = transposeR(pose.R);
-  return { R: Rt, t: scale(applyR(Rt, pose.t), -1) };
-}
-function axisAngle(axis, degrees) {
-  const [x, y, z] = unit(axis, "rotation axis");
-  const a = degrees * Math.PI / 180, c = Math.cos(a), s = Math.sin(a), C = 1 - c;
-  return [
-    [c + x * x * C, x * y * C - z * s, x * z * C + y * s],
-    [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
-    [z * x * C - y * s, z * y * C + x * s, c + z * z * C]
-  ];
-}
-function rotationAbout(center, axis, degrees) {
-  const R = axisAngle(axis, degrees);
-  return { R, t: sub(center, applyR(R, center)) };
-}
-function poseFromTransform(transform, resolve, vector) {
-  let pose = IDENTITY();
-  for (const r of transform?.rotate || []) {
-    pose = compose(rotationAbout(vector(r.center, "rotation center"), vector(r.direction, "rotation axis", [0, 0, 1]), resolve(r.angle, "rotation angle")), pose);
-  }
-  if (transform?.translate)
-    pose = compose({ R: IDENTITY().R, t: vector(transform.translate, "translation") }, pose);
-  return pose;
-}
-function transformFromPose(pose) {
-  const R = pose.R;
-  const trace = R[0][0] + R[1][1] + R[2][2];
-  const cosine = Math.max(-1, Math.min(1, (trace - 1) / 2));
-  const angle = Math.acos(cosine);
-  const out = { translate: pose.t.map(clean) };
-  if (angle < 0.000000001)
-    return out;
-  let axis;
-  if (Math.PI - angle < 0.000001) {
-    const xx = (R[0][0] + 1) / 2, yy = (R[1][1] + 1) / 2, zz = (R[2][2] + 1) / 2;
-    if (xx >= yy && xx >= zz) {
-      const x = Math.sqrt(xx);
-      axis = [x, R[0][1] / (2 * x), R[0][2] / (2 * x)];
-    } else if (yy >= zz) {
-      const y = Math.sqrt(yy);
-      axis = [R[0][1] / (2 * y), y, R[1][2] / (2 * y)];
-    } else {
-      const z = Math.sqrt(zz);
-      axis = [R[0][2] / (2 * z), R[1][2] / (2 * z), z];
-    }
-  } else {
-    axis = [R[2][1] - R[1][2], R[0][2] - R[2][0], R[1][0] - R[0][1]];
-  }
-  out.rotate = [{ angle: clean(angle * 180 / Math.PI), center: [0, 0, 0], direction: unit(axis, "axis").map(clean) }];
-  return out;
-}
-function clean(v) {
-  return Math.abs(v) < 0.000000000001 ? 0 : v;
-}
-function interfaceFrame(position, direction, up, label) {
-  const z = unit(direction || [0, 0, 1], `${label}.direction`);
-  let x;
-  if (up) {
-    const u = unit(up, `${label}.up`);
-    x = sub(u, scale(z, dot(u, z)));
-    if (Math.hypot(...x) < 0.000001)
-      fail2(`${label}.up must not be parallel to its direction`);
-  } else {
-    x = Math.abs(z[2]) < 0.9 ? cross(z, cross([0, 0, 1], z)) : [0, 1, 0];
-    x = sub(x, scale(z, dot(x, z)));
-  }
-  x = unit(x, `${label}.up`);
-  const y = cross(z, x);
-  return { R: [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]], t: position };
-}
-function matePose(parentPose, parentFrame, childFrame, gap, angle, flip) {
-  const target = compose(parentPose, parentFrame);
-  let local = { R: IDENTITY().R, t: [0, 0, gap] };
-  if (angle)
-    local = compose(local, { R: axisAngle([0, 0, 1], angle), t: [0, 0, 0] });
-  if (flip)
-    local = compose(local, { R: [[1, 0, 0], [0, -1, 0], [0, 0, -1]], t: [0, 0, 0] });
-  return compose(compose(target, local), invert(childFrame));
-}
 
 // node_modules/replicad/dist/replicad.js
 var OC = {
@@ -977,9 +574,9 @@ function mirror(shape, inputPlane, origin) {
   transformation.delete();
   return newShape;
 }
-function scale2(shape, center, scale22) {
+function scale(shape, center, scale2) {
   const transformation = new Transformation;
-  transformation.scale(center, scale22);
+  transformation.scale(center, scale2);
   const newShape = transformation.transform(shape);
   transformation.delete();
   return newShape;
@@ -2283,9 +1880,9 @@ class MeshShape extends WrappingObj {
     const newShape = applyTransformation(this.wrapped, transform);
     return new MeshShape(newShape);
   }
-  scale(scale22, center) {
+  scale(scale2, center) {
     const transform = new Transformation;
-    transform.scale(center ?? [0, 0, 0], scale22);
+    transform.scale(center ?? [0, 0, 0], scale2);
     const newShape = applyTransformation(this.wrapped, transform);
     return new MeshShape(newShape);
   }
@@ -2538,9 +2135,6 @@ function measureShapeVolumeProperties(shape) {
   const properties = new oc.GProp_GProps_1;
   oc.BRepGProp.VolumeProperties_1(shape.wrapped, properties, false, false, false);
   return new VolumePhysicalProperties(properties);
-}
-function measureVolume(shape) {
-  return measureShapeVolumeProperties(shape).volume;
 }
 function measureArea(shape) {
   return measureShapeSurfaceProperties(shape).area;
@@ -2954,7 +2548,7 @@ class Shape extends WrappingObj {
     return newShape;
   }
   scale(scale$1, center = [0, 0, 0]) {
-    const newShape = cast(scale2(this.wrapped, center, scale$1));
+    const newShape = cast(scale(this.wrapped, center, scale$1));
     this.delete();
     if (this.constructor !== newShape.constructor)
       throw new Error("unexpected types mismatch");
@@ -3487,11 +3081,11 @@ class _3DShape extends Shape {
   meshShape(options) {
     const { triangles, vertices } = this.mesh(options);
     const tol = (options == null ? undefined : options.tolerance) ?? 0.000001;
-    const scale22 = tol === 0 ? 0 : 1 / tol;
+    const scale2 = tol === 0 ? 0 : 1 / tol;
     const keyFor = (x, y, z) => {
-      if (scale22 === 0)
+      if (scale2 === 0)
         return `${x}|${y}|${z}`;
-      return `${Math.round(x * scale22)}|${Math.round(y * scale22)}|${Math.round(z * scale22)}`;
+      return `${Math.round(x * scale2)}|${Math.round(y * scale2)}|${Math.round(z * scale2)}`;
     };
     const mergeFrom = [];
     const mergeTo = [];
@@ -3898,9 +3492,9 @@ var defaultsSplineConfig = (config) => {
   return { endTangent, startFactor, endFactor, startTangent };
 };
 function radianAngle(ux, uy, vx, vy) {
-  const dot2 = ux * vx + uy * vy;
+  const dot = ux * vx + uy * vy;
   const mod = Math.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy));
-  let rad = Math.acos(dot2 / mod);
+  let rad = Math.acos(dot / mod);
   if (ux * vy - uy * vx < 0) {
     rad = -rad;
   }
@@ -4316,7 +3910,7 @@ var scaleTransform2d = (scaleFactor, center = [0, 0]) => {
   gc();
   return new Transformation2D(transform);
 };
-function curvesAsEdgesOnFace(curves, face, scale22 = "original") {
+function curvesAsEdgesOnFace(curves, face, scale2 = "original") {
   const [r, gc] = localGC();
   const oc = getOC();
   let geomSurf = r(oc.BRep_Tool.Surface_2(face.wrapped));
@@ -4324,7 +3918,7 @@ function curvesAsEdgesOnFace(curves, face, scale22 = "original") {
   let transformation = null;
   const uAxis = r(axis2d([0, 0], [0, 1]));
   const vAxis = r(axis2d([0, 0], [1, 0]));
-  if (scale22 === "original" && face.geomType !== "PLANE") {
+  if (scale2 === "original" && face.geomType !== "PLANE") {
     if (face.geomType !== "CYLINDRE")
       throw new Error("Only planar and cylidrical faces can be unwrapped for sketching");
     const cylinder = r(geomSurf.get().Cylinder());
@@ -4335,7 +3929,7 @@ function curvesAsEdgesOnFace(curves, face, scale22 = "original") {
     const affinity = stretchTransform2d(1 / radius, [0, 1]);
     transformation = affinity.wrapped;
   }
-  if (scale22 === "bounds") {
+  if (scale2 === "bounds") {
     transformation = r(new oc.gp_GTrsf2d_1);
     transformation.SetAffinity(uAxis, bounds.uMax - bounds.uMin);
     if (bounds.uMin !== 0) {
@@ -6482,15 +6076,15 @@ Path.prototype.toDOMElement = function(decimalPlaces) {
   newPath.setAttribute("d", temporaryPath);
   return newPath;
 };
-function fail3(message) {
+function fail(message) {
   throw new Error(message);
 }
 function argument(predicate, message) {
   if (!predicate) {
-    fail3(message);
+    fail(message);
   }
 }
-var check = { fail: fail3, argument, assert: argument };
+var check = { fail, argument, assert: argument };
 var LIMIT16 = 32768;
 var LIMIT32 = 2147483648;
 var decode = {};
@@ -9166,12 +8760,12 @@ Glyph.prototype.getPath = function(x, y, fontSize, options, font) {
     xScale = yScale = 1;
   } else {
     commands = this.path.commands;
-    var scale22 = 1 / (this.path.unitsPerEm || 1000) * fontSize;
+    var scale2 = 1 / (this.path.unitsPerEm || 1000) * fontSize;
     if (xScale === undefined) {
-      xScale = scale22;
+      xScale = scale2;
     }
     if (yScale === undefined) {
-      yScale = scale22;
+      yScale = scale2;
     }
   }
   var p = new Path;
@@ -9265,7 +8859,7 @@ Glyph.prototype.drawPoints = function(ctx, x, y, fontSize) {
   x = x !== undefined ? x : 0;
   y = y !== undefined ? y : 0;
   fontSize = fontSize !== undefined ? fontSize : 24;
-  var scale22 = 1 / this.path.unitsPerEm * fontSize;
+  var scale2 = 1 / this.path.unitsPerEm * fontSize;
   var blueCircles = [];
   var redCircles = [];
   var path = this.path;
@@ -9282,16 +8876,16 @@ Glyph.prototype.drawPoints = function(ctx, x, y, fontSize) {
     }
   }
   ctx.fillStyle = "blue";
-  drawCircles(blueCircles, x, y, scale22);
+  drawCircles(blueCircles, x, y, scale2);
   ctx.fillStyle = "red";
-  drawCircles(redCircles, x, y, scale22);
+  drawCircles(redCircles, x, y, scale2);
 };
 Glyph.prototype.drawMetrics = function(ctx, x, y, fontSize) {
-  var scale22;
+  var scale2;
   x = x !== undefined ? x : 0;
   y = y !== undefined ? y : 0;
   fontSize = fontSize !== undefined ? fontSize : 24;
-  scale22 = 1 / this.path.unitsPerEm * fontSize;
+  scale2 = 1 / this.path.unitsPerEm * fontSize;
   ctx.lineWidth = 1;
   ctx.strokeStyle = "black";
   draw$1.line(ctx, x, -1e4, x, 1e4);
@@ -9302,12 +8896,12 @@ Glyph.prototype.drawMetrics = function(ctx, x, y, fontSize) {
   var yMax = this.yMax || 0;
   var advanceWidth = this.advanceWidth || 0;
   ctx.strokeStyle = "blue";
-  draw$1.line(ctx, x + xMin * scale22, -1e4, x + xMin * scale22, 1e4);
-  draw$1.line(ctx, x + xMax * scale22, -1e4, x + xMax * scale22, 1e4);
-  draw$1.line(ctx, -1e4, y + -yMin * scale22, 1e4, y + -yMin * scale22);
-  draw$1.line(ctx, -1e4, y + -yMax * scale22, 1e4, y + -yMax * scale22);
+  draw$1.line(ctx, x + xMin * scale2, -1e4, x + xMin * scale2, 1e4);
+  draw$1.line(ctx, x + xMax * scale2, -1e4, x + xMax * scale2, 1e4);
+  draw$1.line(ctx, -1e4, y + -yMin * scale2, 1e4, y + -yMin * scale2);
+  draw$1.line(ctx, -1e4, y + -yMax * scale2, 1e4, y + -yMax * scale2);
   ctx.strokeStyle = "green";
-  draw$1.line(ctx, x + advanceWidth * scale22, -1e4, x + advanceWidth * scale22, 1e4);
+  draw$1.line(ctx, x + advanceWidth * scale2, -1e4, x + advanceWidth * scale2, 1e4);
 };
 function defineDependentProperty(glyph, externalName, internalName) {
   Object.defineProperty(glyph, externalName, {
@@ -12755,26 +12349,26 @@ Substitution.prototype.getFeature = function(feature, script, language) {
   }
   return;
 };
-Substitution.prototype.add = function(feature, sub2, script, language) {
+Substitution.prototype.add = function(feature, sub, script, language) {
   if (/ss\d\d/.test(feature)) {
-    return this.addSingle(feature, sub2, script, language);
+    return this.addSingle(feature, sub, script, language);
   }
   switch (feature) {
     case "aalt":
     case "salt":
-      if (typeof sub2.by === "number") {
-        return this.addSingle(feature, sub2, script, language);
+      if (typeof sub.by === "number") {
+        return this.addSingle(feature, sub, script, language);
       }
-      return this.addAlternate(feature, sub2, script, language);
+      return this.addAlternate(feature, sub, script, language);
     case "dlig":
     case "liga":
     case "rlig":
-      return this.addLigature(feature, sub2, script, language);
+      return this.addLigature(feature, sub, script, language);
     case "ccmp":
-      if (sub2.by instanceof Array) {
-        return this.addMultiple(feature, sub2, script, language);
+      if (sub.by instanceof Array) {
+        return this.addMultiple(feature, sub, script, language);
       }
-      return this.addLigature(feature, sub2, script, language);
+      return this.addLigature(feature, sub, script, language);
   }
   return;
 };
@@ -13400,9 +12994,9 @@ Hinting.prototype.exec = function(glyph, ppem) {
     var oCvt = font.tables.cvt;
     if (oCvt) {
       var cvt = prepState.cvt = new Array(oCvt.length);
-      var scale22 = ppem / font.unitsPerEm;
+      var scale2 = ppem / font.unitsPerEm;
       for (var c = 0;c < oCvt.length; c++) {
-        cvt[c] = oCvt[c] * scale22;
+        cvt[c] = oCvt[c] * scale2;
       }
     } else {
       prepState.cvt = [];
@@ -17871,14 +17465,14 @@ function createAssembly(shapes = []) {
   tool.UpdateAssemblies();
   return new AssemblyExporter(doc);
 }
-function exportSTEP(shapes = [], { unit: unit2, modelUnit } = {}) {
+function exportSTEP(shapes = [], { unit, modelUnit } = {}) {
   const oc = getOC();
   const r = GCWithScope();
   const doc = createAssembly(shapes);
-  if (unit2 || modelUnit) {
+  if (unit || modelUnit) {
     r(new oc.STEPCAFControl_Writer_1);
-    oc.Interface_Static.SetCVal("xstep.cascade.unit", (modelUnit || unit2 || "MM").toUpperCase());
-    oc.Interface_Static.SetCVal("write.step.unit", (unit2 || modelUnit || "MM").toUpperCase());
+    oc.Interface_Static.SetCVal("xstep.cascade.unit", (modelUnit || unit || "MM").toUpperCase());
+    oc.Interface_Static.SetCVal("write.step.unit", (unit || modelUnit || "MM").toUpperCase());
   }
   const session = r(new oc.XSControl_WorkSession);
   const writer = r(new oc.STEPCAFControl_Writer_2(r(new oc.Handle_XSControl_WorkSession_2(session)), false));
@@ -17901,6 +17495,425 @@ function exportSTEP(shapes = [], { unit: unit2, modelUnit } = {}) {
   } else {
     throw new Error("WRITE STEP FILE FAILED.");
   }
+}
+
+// src/geometry-cache.mjs
+var geometry = new WeakMap;
+var meshes = new WeakMap;
+var geometryFor = (shape) => geometry.get(shape);
+function rememberGeometry(shape, value) {
+  if (value)
+    geometry.set(shape, value);
+}
+function rememberMesh(shape, path) {
+  if (path)
+    meshes.set(shape, { path, transforms: [] });
+}
+function inheritCache(source, target, transform = {}, params = {}) {
+  const g = geometry.get(source);
+  if (g)
+    geometry.set(target, g);
+  const m = meshes.get(source);
+  if (m)
+    meshes.set(target, {
+      ...m,
+      transforms: [...m.transforms, { transform, params }]
+    });
+}
+function meshFor(shape, resolveVector, resolveNumber, rotatePoint) {
+  const cached = meshes.get(shape);
+  if (!cached)
+    return null;
+  const document2 = JSON.parse(readFileSync(cached.path, "utf8"));
+  const mesh = {
+    vertices: document2.vertices,
+    triangles: document2.triangles,
+    normals: document2.normals,
+    faceGroups: document2.faceGroups
+  };
+  for (const { transform: t, params: p } of cached.transforms) {
+    const scale2 = t.scale === undefined ? 1 : resolveNumber(t.scale, p, "scale");
+    const shift = resolveVector(t.translate, p, "translation");
+    const rotations = (t.rotate || []).map((r) => ({
+      angle: resolveNumber(r.angle, p, "angle"),
+      center: resolveVector(r.center, p, "rotation center"),
+      direction: resolveVector(r.direction, p, "rotation axis", [0, 0, 1])
+    }));
+    for (let i = 0;i < mesh.vertices.length; i += 3) {
+      let v = mesh.vertices.slice(i, i + 3).map((x) => x * scale2);
+      for (const r of rotations)
+        v = rotatePoint(v, r.angle, r.center, r.direction);
+      for (let k = 0;k < 3; k++)
+        mesh.vertices[i + k] = v[k] + shift[k];
+    }
+    for (let i = 0;i < (mesh.normals?.length || 0); i += 3) {
+      let v = mesh.normals.slice(i, i + 3);
+      for (const r of rotations)
+        v = rotatePoint(v, r.angle, [0, 0, 0], r.direction);
+      for (let k = 0;k < 3; k++)
+        mesh.normals[i + k] = v[k];
+    }
+  }
+  return mesh;
+}
+var volumeProperties = new WeakMap;
+function volumeAndCenter(shape) {
+  let known = volumeProperties.get(shape);
+  if (!known) {
+    const properties = measureShapeVolumeProperties(shape);
+    try {
+      known = { volume: properties.volume, center: properties.centerOfMass };
+    } finally {
+      properties.delete();
+    }
+    volumeProperties.set(shape, known);
+  }
+  return known;
+}
+
+// src/expressions.mjs
+function fail2(message) {
+  throw new Error(message);
+}
+function finite(value, label) {
+  const number = Number(value);
+  if (!Number.isFinite(number))
+    fail2(`${label} must resolve to a finite number`);
+  return number;
+}
+var DEG = Math.PI / 180;
+var FUNCTIONS = {
+  min: { min: 1, fn: (...a) => Math.min(...a) },
+  max: { min: 1, fn: (...a) => Math.max(...a) },
+  abs: { min: 1, max: 1, fn: Math.abs },
+  floor: { min: 1, max: 1, fn: Math.floor },
+  ceil: { min: 1, max: 1, fn: Math.ceil },
+  round: { min: 1, max: 2, fn: (x, step) => step === undefined ? Math.round(x) : step === 0 ? fail2("round step must not be 0") : Math.round(x / step) * step },
+  sqrt: { min: 1, max: 1, fn: (x) => x < 0 ? fail2("sqrt of a negative number") : Math.sqrt(x) },
+  pow: { min: 2, max: 2, fn: Math.pow },
+  clamp: { min: 3, max: 3, fn: (x, lo, hi) => Math.min(Math.max(x, lo), hi) },
+  sin: { min: 1, max: 1, fn: (x) => Math.sin(x * DEG) },
+  cos: { min: 1, max: 1, fn: (x) => Math.cos(x * DEG) },
+  tan: { min: 1, max: 1, fn: (x) => Math.tan(x * DEG) },
+  asin: { min: 1, max: 1, fn: (x) => Math.asin(x) / DEG },
+  acos: { min: 1, max: 1, fn: (x) => Math.acos(x) / DEG },
+  atan: { min: 1, max: 1, fn: (x) => Math.atan(x) / DEG },
+  atan2: { min: 2, max: 2, fn: (y, x) => Math.atan2(y, x) / DEG },
+  hypot: { min: 1, fn: (...a) => Math.hypot(...a) }
+};
+var KEYWORDS = new Set(["and", "or", "not", "true", "false", "pi"]);
+
+class ExpressionParser {
+  constructor(source, params) {
+    this.source = source;
+    this.params = params;
+    this.index = 0;
+  }
+  parse() {
+    if (this.source.length > 2000)
+      fail2("expression is longer than 2000 characters");
+    const result = this.ternary();
+    this.space();
+    if (this.index !== this.source.length) {
+      fail2(`unexpected token in expression ${JSON.stringify(this.source)} at ${this.index}`);
+    }
+    return finite(result, `expression ${JSON.stringify(this.source)}`);
+  }
+  ternary() {
+    const condition = this.or();
+    this.space();
+    if (!this.take("?"))
+      return condition;
+    const yes = this.ternary();
+    this.space();
+    if (!this.take(":"))
+      fail2(`missing ':' in expression ${JSON.stringify(this.source)}`);
+    const no = this.ternary();
+    return condition !== 0 ? yes : no;
+  }
+  or() {
+    let value = this.and();
+    for (;; ) {
+      this.space();
+      if (this.take("||") || this.word("or")) {
+        const right = this.and();
+        value = value !== 0 || right !== 0 ? 1 : 0;
+      } else
+        return value;
+    }
+  }
+  and() {
+    let value = this.not();
+    for (;; ) {
+      this.space();
+      if (this.take("&&") || this.word("and")) {
+        const right = this.not();
+        value = value !== 0 && right !== 0 ? 1 : 0;
+      } else
+        return value;
+    }
+  }
+  not() {
+    this.space();
+    if (this.word("not") || this.source[this.index] === "!" && this.source[this.index + 1] !== "=" && this.take("!"))
+      return this.not() === 0 ? 1 : 0;
+    return this.comparison();
+  }
+  comparison() {
+    const left = this.expression();
+    this.space();
+    for (const op of ["<=", ">=", "==", "!=", "<", ">"]) {
+      if (this.take(op)) {
+        const right = this.expression();
+        const eps = 0.000000001;
+        switch (op) {
+          case "<=":
+            return left <= right + eps ? 1 : 0;
+          case ">=":
+            return left >= right - eps ? 1 : 0;
+          case "==":
+            return Math.abs(left - right) <= eps ? 1 : 0;
+          case "!=":
+            return Math.abs(left - right) > eps ? 1 : 0;
+          case "<":
+            return left < right - eps ? 1 : 0;
+          case ">":
+            return left > right + eps ? 1 : 0;
+        }
+      }
+    }
+    return left;
+  }
+  expression() {
+    let value = this.term();
+    for (;; ) {
+      this.space();
+      if (this.take("+"))
+        value += this.term();
+      else if (this.take("-"))
+        value -= this.term();
+      else
+        return value;
+    }
+  }
+  term() {
+    let value = this.unary();
+    for (;; ) {
+      this.space();
+      if (this.take("*"))
+        value *= this.unary();
+      else if (this.take("/")) {
+        const divisor = this.unary();
+        if (divisor === 0)
+          fail2(`division by zero in expression ${JSON.stringify(this.source)}`);
+        value /= divisor;
+      } else if (this.take("%")) {
+        const divisor = this.unary();
+        if (divisor === 0)
+          fail2(`modulo by zero in expression ${JSON.stringify(this.source)}`);
+        value = value - divisor * Math.floor(value / divisor);
+      } else
+        return value;
+    }
+  }
+  unary() {
+    this.space();
+    if (this.take("+"))
+      return this.unary();
+    if (this.take("-"))
+      return -this.unary();
+    return this.primary();
+  }
+  primary() {
+    this.space();
+    if (this.take("(")) {
+      const value = this.ternary();
+      this.space();
+      if (!this.take(")"))
+        fail2(`missing ')' in expression ${JSON.stringify(this.source)}`);
+      return value;
+    }
+    const number = this.match(/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/);
+    if (number)
+      return Number(number);
+    const identifier = this.match(/^[A-Za-z_][A-Za-z0-9_]*/);
+    if (identifier) {
+      this.space();
+      if (this.source[this.index] === "(") {
+        const fn = Object.hasOwn(FUNCTIONS, identifier) ? FUNCTIONS[identifier] : null;
+        if (!fn)
+          fail2(`unknown function ${identifier} in expression ${JSON.stringify(this.source)}`);
+        this.take("(");
+        const args = [];
+        this.space();
+        if (!this.take(")")) {
+          for (;; ) {
+            args.push(this.ternary());
+            this.space();
+            if (this.take(")"))
+              break;
+            if (!this.take(","))
+              fail2(`expected ',' or ')' in call to ${identifier}`);
+          }
+        }
+        if (args.length < fn.min || fn.max !== undefined && args.length > fn.max) {
+          fail2(`${identifier} takes ${fn.max === fn.min ? fn.min : `${fn.min}${fn.max ? `-${fn.max}` : "+"}`} argument(s), got ${args.length}`);
+        }
+        return fn.fn(...args);
+      }
+      if (identifier === "true")
+        return 1;
+      if (identifier === "false")
+        return 0;
+      if (identifier === "pi")
+        return Math.PI;
+      if (KEYWORDS.has(identifier))
+        fail2(`unexpected keyword ${identifier} in expression ${JSON.stringify(this.source)}`);
+      if (!Object.hasOwn(this.params, identifier))
+        fail2(`unknown parameter ${identifier}`);
+      return finite(this.params[identifier], `parameter ${identifier}`);
+    }
+    fail2(`expected number, parameter, function, or '(' in expression ${JSON.stringify(this.source)} at ${this.index}`);
+  }
+  word(value) {
+    if (!this.source.startsWith(value, this.index))
+      return false;
+    const next = this.source[this.index + value.length] || "";
+    if (/[A-Za-z0-9_]/.test(next))
+      return false;
+    this.index += value.length;
+    return true;
+  }
+  match(pattern) {
+    const found = this.source.slice(this.index).match(pattern);
+    if (!found)
+      return "";
+    this.index += found[0].length;
+    return found[0];
+  }
+  take(value) {
+    if (!this.source.startsWith(value, this.index))
+      return false;
+    this.index += value.length;
+    return true;
+  }
+  space() {
+    while (/\s/.test(this.source[this.index] || ""))
+      this.index += 1;
+  }
+}
+
+// src/kinematics.mjs
+function fail3(message) {
+  throw new Error(message);
+}
+var IDENTITY = () => ({ R: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], t: [0, 0, 0] });
+var dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+var cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+var scale2 = (a, k) => a.map((v) => v * k);
+var add = (a, b) => a.map((v, i) => v + b[i]);
+var sub = (a, b) => a.map((v, i) => v - b[i]);
+function unit(v, label) {
+  const length = Math.hypot(...v);
+  if (!(length > 0.000000001))
+    fail3(`${label} must not be zero`);
+  return v.map((x) => x / length);
+}
+function applyR(R, v) {
+  return [dot(R[0], v), dot(R[1], v), dot(R[2], v)];
+}
+function applyPose(pose, p) {
+  return add(applyR(pose.R, p), pose.t);
+}
+function mulR(A, B) {
+  return A.map((row) => [0, 1, 2].map((j) => row[0] * B[0][j] + row[1] * B[1][j] + row[2] * B[2][j]));
+}
+function transposeR(R) {
+  return [0, 1, 2].map((i) => [R[0][i], R[1][i], R[2][i]]);
+}
+function compose(a, b) {
+  return { R: mulR(a.R, b.R), t: add(applyR(a.R, b.t), a.t) };
+}
+function invert(pose) {
+  const Rt = transposeR(pose.R);
+  return { R: Rt, t: scale2(applyR(Rt, pose.t), -1) };
+}
+function axisAngle(axis, degrees) {
+  const [x, y, z] = unit(axis, "rotation axis");
+  const a = degrees * Math.PI / 180, c = Math.cos(a), s = Math.sin(a), C = 1 - c;
+  return [
+    [c + x * x * C, x * y * C - z * s, x * z * C + y * s],
+    [y * x * C + z * s, c + y * y * C, y * z * C - x * s],
+    [z * x * C - y * s, z * y * C + x * s, c + z * z * C]
+  ];
+}
+function rotationAbout(center, axis, degrees) {
+  const R = axisAngle(axis, degrees);
+  return { R, t: sub(center, applyR(R, center)) };
+}
+function poseFromTransform(transform, resolve, vector) {
+  let pose = IDENTITY();
+  for (const r of transform?.rotate || []) {
+    pose = compose(rotationAbout(vector(r.center, "rotation center"), vector(r.direction, "rotation axis", [0, 0, 1]), resolve(r.angle, "rotation angle")), pose);
+  }
+  if (transform?.translate)
+    pose = compose({ R: IDENTITY().R, t: vector(transform.translate, "translation") }, pose);
+  return pose;
+}
+function transformFromPose(pose) {
+  const R = pose.R;
+  const trace = R[0][0] + R[1][1] + R[2][2];
+  const cosine = Math.max(-1, Math.min(1, (trace - 1) / 2));
+  const angle = Math.acos(cosine);
+  const out = { translate: pose.t.map(clean) };
+  if (angle < 0.000000001)
+    return out;
+  let axis;
+  if (Math.PI - angle < 0.000001) {
+    const xx = (R[0][0] + 1) / 2, yy = (R[1][1] + 1) / 2, zz = (R[2][2] + 1) / 2;
+    if (xx >= yy && xx >= zz) {
+      const x = Math.sqrt(xx);
+      axis = [x, R[0][1] / (2 * x), R[0][2] / (2 * x)];
+    } else if (yy >= zz) {
+      const y = Math.sqrt(yy);
+      axis = [R[0][1] / (2 * y), y, R[1][2] / (2 * y)];
+    } else {
+      const z = Math.sqrt(zz);
+      axis = [R[0][2] / (2 * z), R[1][2] / (2 * z), z];
+    }
+  } else {
+    axis = [R[2][1] - R[1][2], R[0][2] - R[2][0], R[1][0] - R[0][1]];
+  }
+  out.rotate = [{ angle: clean(angle * 180 / Math.PI), center: [0, 0, 0], direction: unit(axis, "axis").map(clean) }];
+  return out;
+}
+function clean(v) {
+  return Math.abs(v) < 0.000000000001 ? 0 : v;
+}
+function interfaceFrame(position, direction, up, label) {
+  const z = unit(direction || [0, 0, 1], `${label}.direction`);
+  let x;
+  if (up) {
+    const u = unit(up, `${label}.up`);
+    x = sub(u, scale2(z, dot(u, z)));
+    if (Math.hypot(...x) < 0.000001)
+      fail3(`${label}.up must not be parallel to its direction`);
+  } else {
+    x = Math.abs(z[2]) < 0.9 ? cross(z, cross([0, 0, 1], z)) : [0, 1, 0];
+    x = sub(x, scale2(z, dot(x, z)));
+  }
+  x = unit(x, `${label}.up`);
+  const y = cross(z, x);
+  return { R: [[x[0], y[0], z[0]], [x[1], y[1], z[1]], [x[2], y[2], z[2]]], t: position };
+}
+function matePose(parentPose, parentFrame, childFrame, gap, angle, flip) {
+  const target = compose(parentPose, parentFrame);
+  let local = { R: IDENTITY().R, t: [0, 0, gap] };
+  if (angle)
+    local = compose(local, { R: axisAngle([0, 0, 1], angle), t: [0, 0, 0] });
+  if (flip)
+    local = compose(local, { R: [[1, 0, 0], [0, -1, 0], [0, 0, -1]], t: [0, 0, 0] });
+  return compose(compose(target, local), invert(childFrame));
 }
 
 // src/svgpath.mjs
@@ -18733,7 +18746,7 @@ function topology(shape, instance_id) {
     }
     solid_count = count(shape, "TopAbs_SOLID");
     shell_count = count(shape, "TopAbs_SHELL");
-    status = valid && solid_count > 0 && measureVolume(shape) > 0 ? "pass" : "indeterminate";
+    status = valid && solid_count > 0 && volumeAndCenter(shape).volume > 0 ? "pass" : "indeterminate";
   } catch {}
   return { instance_id, valid, solid_count, shell_count, status };
 }
@@ -19100,8 +19113,229 @@ function analyzePrint(instance, c) {
   };
 }
 
+// src/preview.mjs
+import { closeSync, openSync, writeSync } from "fs";
+var PREVIEW_LIMITS = {
+  partTriangles: 150000,
+  fileTriangles: 600000,
+  hardTriangles: 1500000
+};
+var FACE_BATCH = 128;
+var ADAPTIVE_FACES = 2000;
+var HASH_MAX = 2147483647;
+var DETAIL_STEPS = [1, 2, 4, 8];
+var VISUAL_DEVIATION_MM = 0.0125;
+var MAX_ANGLE = 0.8;
+
+class PreviewTooLarge extends Error {
+}
+function angleForSize(size, base = 0.1) {
+  const radius = Math.max(size / 2, 0.000001);
+  const angle = 2 * Math.acos(Math.max(0, 1 - VISUAL_DEVIATION_MM / radius));
+  return Math.min(MAX_ANGLE, Math.max(base, angle));
+}
+function listFaces(shape) {
+  const oc = getOC(), kinds = oc.TopAbs_ShapeEnum;
+  const explorer = new oc.TopExp_Explorer_2(shape.wrapped, kinds.TopAbs_FACE, kinds.TopAbs_SHAPE);
+  const seen = new Set, faces = [];
+  try {
+    for (;explorer.More(); explorer.Next()) {
+      const item = explorer.Current();
+      const hash = item.HashCode(HASH_MAX);
+      if (seen.has(hash))
+        continue;
+      seen.add(hash);
+      faces.push(oc.TopoDS.Face_1(item));
+    }
+  } finally {
+    explorer.delete();
+  }
+  return faces;
+}
+function tessellate(wrapped, tolerance, angle) {
+  const mesher = new (getOC()).BRepMesh_IncrementalMesh_2(wrapped, tolerance, false, angle, false);
+  mesher.delete();
+}
+function clearTessellation(shape) {
+  getOC().BRepTools.Clean(shape.wrapped, true);
+}
+function triangulationOf(face, use) {
+  const oc = getOC(), location = new oc.TopLoc_Location_1;
+  const handle = oc.BRep_Tool.Triangulation(face, location, 0);
+  try {
+    return handle.IsNull() ? undefined : use(handle.get(), handle, location);
+  } finally {
+    handle.delete();
+    location.delete();
+  }
+}
+function faceSize(face) {
+  const oc = getOC(), box = new oc.Bnd_Box_1;
+  try {
+    oc.BRepBndLib.Add(face, box, false);
+    if (box.IsVoid())
+      return 0;
+    const low = box.CornerMin(), high = box.CornerMax();
+    const size = Math.hypot(high.X() - low.X(), high.Y() - low.Y(), high.Z() - low.Z());
+    low.delete();
+    high.delete();
+    return size;
+  } finally {
+    box.delete();
+  }
+}
+function compoundOf(faces) {
+  const oc = getOC(), builder = new oc.TopoDS_Builder, compound = new oc.TopoDS_Compound;
+  builder.MakeCompound(compound);
+  for (const face of faces)
+    builder.Add(compound, face);
+  builder.delete();
+  return compound;
+}
+function tessellateAdaptive(faces, sizes, order, { tolerance, angularTolerance }, step, limit) {
+  let triangles = 0;
+  for (let start = 0;start < order.length; ) {
+    const angle = Math.min(1.5, angleForSize(sizes[order[start]], angularTolerance) * step);
+    const batch = [];
+    const floor = sizes[order[start]];
+    while (start < order.length && batch.length < FACE_BATCH && sizes[order[start]] <= floor * 1.25 + 0.000001)
+      batch.push(faces[order[start++]]);
+    const compound = compoundOf(batch);
+    try {
+      tessellate(compound, tolerance * step, angle);
+    } finally {
+      compound.delete();
+    }
+    for (const face of batch)
+      triangles += triangulationOf(face, (t) => t.NbTriangles()) || 0;
+    if (triangles > limit)
+      return -1;
+  }
+  return triangles;
+}
+var round = (value, scale3) => Math.round(value * scale3) / scale3;
+function extract(faces, compact) {
+  const oc = getOC();
+  const triangles = [], vertices = [], normals = [], faceGroups = [];
+  faces.forEach((face, faceId) => triangulationOf(face, (mesh, handle, location) => {
+    const offset2 = vertices.length / 3, start = triangles.length;
+    const nodes = mesh.NbNodes(), count2 = mesh.NbTriangles();
+    const placement = location.Transformation(), m = [];
+    for (let r = 1;r <= 3; r++)
+      for (let c = 1;c <= 4; c++)
+        m.push(placement.Value(r, c));
+    placement.delete();
+    const place = (target, x, y, z, w, scale3) => {
+      for (let r = 0;r < 12; r += 4) {
+        const value = m[r] * x + m[r + 1] * y + m[r + 2] * z + m[r + 3] * w;
+        target.push(compact ? round(value, scale3) : value);
+      }
+    };
+    for (let i = 1;i <= nodes; i++) {
+      const p = mesh.Node(i);
+      place(vertices, p.X(), p.Y(), p.Z(), 1, 1e5);
+      p.delete();
+    }
+    const directions = new oc.TColgp_Array1OfDir_2(1, nodes), connect = new oc.Poly_Connect_2(handle);
+    oc.StdPrs_ToolTriangulatedShape.Normal(face, connect, directions);
+    for (let i = 1;i <= nodes; i++) {
+      const d = directions.Value(i);
+      place(normals, d.X(), d.Y(), d.Z(), 0, 1e4);
+      d.delete();
+    }
+    connect.delete();
+    directions.delete();
+    const reversed = face.Orientation_1() === oc.TopAbs_Orientation.TopAbs_REVERSED;
+    for (let i = 1;i <= count2; i++) {
+      const t = mesh.Triangle(i), a = t.Value(1), b = t.Value(2), c = t.Value(3);
+      triangles.push((reversed ? b : a) - 1 + offset2, (reversed ? a : b) - 1 + offset2, c - 1 + offset2);
+      t.delete();
+    }
+    faceGroups.push({ start, count: count2 * 3, faceId });
+  }));
+  return { triangles, vertices, normals, faceGroups };
+}
+function meshShape(shape, { tolerance, angularTolerance }) {
+  const faces = listFaces(shape);
+  try {
+    tessellate(shape.wrapped, tolerance, angularTolerance);
+    return extract(faces, false);
+  } finally {
+    for (const face of faces)
+      face.delete();
+  }
+}
+function faceCount(shape) {
+  const faces = listFaces(shape);
+  for (const face of faces)
+    face.delete();
+  return faces.length;
+}
+function previewMesh(shape, detail, limit, imported) {
+  const faces = listFaces(shape);
+  try {
+    if (!imported && faces.length <= ADAPTIVE_FACES) {
+      tessellate(shape.wrapped, detail.tolerance, detail.angularTolerance);
+      let count2 = 0;
+      for (const face of faces)
+        count2 += triangulationOf(face, (t) => t.NbTriangles()) || 0;
+      if (count2 <= limit)
+        return { ...extract(faces, false), simplified: false };
+      clearTessellation(shape);
+    }
+    const sizes = faces.map(faceSize);
+    const order = faces.map((_, index) => index).sort((a, b) => sizes[a] - sizes[b]);
+    try {
+      for (const step of DETAIL_STEPS) {
+        const last = step === DETAIL_STEPS.at(-1);
+        const count2 = tessellateAdaptive(faces, sizes, order, detail, step, last ? PREVIEW_LIMITS.hardTriangles : limit);
+        if (count2 >= 0)
+          return { ...extract(faces, true), simplified: step > 1 || !imported };
+        clearTessellation(shape);
+      }
+    } finally {
+      clearTessellation(shape);
+    }
+    throw new PreviewTooLarge(`more than ${PREVIEW_LIMITS.hardTriangles} triangles at the lowest detail`);
+  } finally {
+    for (const face of faces)
+      face.delete();
+  }
+}
+
+class PreviewWriter {
+  constructor(path) {
+    this.file = openSync(path, "w", 384);
+    this.vertices = this.triangles = 0;
+    this.first = true;
+    this.write('{"parts":[');
+  }
+  write(text) {
+    const bytes = Buffer.from(text);
+    for (let at = 0;at < bytes.length; )
+      at += writeSync(this.file, bytes, at);
+  }
+  add(entry) {
+    this.write((this.first ? "" : ",") + JSON.stringify(entry));
+    this.first = false;
+  }
+  addPart(part) {
+    this.vertices += part.vertices.length / 3;
+    this.triangles += part.triangles.length / 3;
+    this.add(part);
+  }
+  startKeepouts() {
+    this.write('],"keepouts":[');
+    this.first = true;
+  }
+  close() {
+    this.write(`],"vertex_count":${this.vertices},"triangle_count":${this.triangles}}`);
+    closeSync(this.file);
+  }
+}
+
 // node_modules/replicad-opencascadejs/src/replicad_single.js
-var __dirname = "/Users/marcoschwartz/Documents/code/.worktrees/design-fabrication/mcp/design/runner/node_modules/replicad-opencascadejs/src", __filename = "/Users/marcoschwartz/Documents/code/.worktrees/design-fabrication/mcp/design/runner/node_modules/replicad-opencascadejs/src/replicad_single.js";
+var __dirname = "/Users/marcoschwartz/Documents/code/.worktrees/design-import-memory/apps/mcp/design/runner/node_modules/replicad-opencascadejs/src", __filename = "/Users/marcoschwartz/Documents/code/.worktrees/design-import-memory/apps/mcp/design/runner/node_modules/replicad-opencascadejs/src/replicad_single.js";
 var Module = (() => {
   var _scriptDir = typeof document !== "undefined" && document.currentScript ? document.currentScript.src : undefined;
   if (typeof __filename !== "undefined")
@@ -24313,7 +24547,7 @@ import { mkdir } from "fs/promises";
 import { dirname, join } from "path";
 var SCHEMA = "apteva-design/v1";
 var importedGeometry = new WeakSet;
-var ENGINE_VERSION = "replicad-0.23.1-ocjs-0.23.0-ds0.11";
+var ENGINE_VERSION = "replicad-0.23.1-ocjs-0.23.0-ds0.12";
 function fail6(message, details = undefined) {
   const err = new Error(message);
   if (details !== undefined)
@@ -25226,17 +25460,10 @@ function shapeBounds(shape) {
   }
 }
 function cachedVolume(shape) {
-  return geometryFor(shape)?.volume_mm3 ?? measureVolume(shape);
+  return geometryFor(shape)?.volume_mm3 ?? volumeAndCenter(shape).volume;
 }
 function exactCenterOfMass(shape) {
-  if (geometryFor(shape))
-    return geometryFor(shape).center_of_mass;
-  const properties = measureShapeVolumeProperties(shape);
-  try {
-    return properties.centerOfMass;
-  } finally {
-    properties.delete();
-  }
+  return geometryFor(shape)?.center_of_mass ?? [...volumeAndCenter(shape).center];
 }
 function geometryReport(shape, mesh, instances = []) {
   const bounds2 = shapeBounds(shape);
@@ -25260,7 +25487,7 @@ function geometryReport(shape, mesh, instances = []) {
   const mass = partReports.reduce((sum, item) => sum + item.mass_g, 0);
   const centerOfMass = mass > 0 ? [0, 1, 2].map((axis) => partReports.reduce((sum, item) => sum + item.center_of_mass[axis] * item.mass_g, 0) / mass) : exactCenterOfMass(shape);
   return {
-    valid: Number.isFinite(volume) && volume > 0 && mesh.triangles.length >= 3,
+    valid: Number.isFinite(volume) && volume > 0 && mesh.triangles >= 1,
     representation: "brep",
     units: "mm",
     bounds: bounds2,
@@ -25269,8 +25496,8 @@ function geometryReport(shape, mesh, instances = []) {
     body_count: instances.length || 1,
     face_count: geometryFor(shape)?.face_count ?? count(shape, "TopAbs_FACE"),
     edge_count: geometryFor(shape)?.edge_count ?? count(shape, "TopAbs_EDGE"),
-    vertex_count: mesh.vertices.length / 3,
-    triangle_count: mesh.triangles.length / 3,
+    vertex_count: mesh.vertices,
+    triangle_count: mesh.triangles,
     mass_g: mass,
     center_of_mass: centerOfMass,
     parts: partReports
@@ -25291,6 +25518,48 @@ function printOrientation(shape, part, params) {
   const min = out.boundingBox.bounds[0];
   return out.translate(min.map((v) => -v));
 }
+function writePreviewParts(writer, definition, assembly, detail) {
+  const faces = assembly.visuals.map((item) => faceCount(item.shape));
+  let facesLeft = faces.reduce((sum, count2) => sum + count2, 0);
+  const smallPart = Math.min(2000, PREVIEW_LIMITS.fileTriangles / Math.max(1, faces.length));
+  const hidden = assembly.instances.filter((instance) => instance.visible === false);
+  const owns = (instance, item) => item.id === instance.id || item.id.startsWith(`${instance.id}/`);
+  const outputPart = definition.assembly ? undefined : definition.parts?.find((part) => part.output === definition.output)?.id || "output";
+  const simplified = [];
+  assembly.visuals.forEach((item, index) => {
+    const share = Math.ceil(Math.max(0, PREVIEW_LIMITS.fileTriangles - writer.triangles) * faces[index] / Math.max(1, facesLeft));
+    const limit = Math.min(PREVIEW_LIMITS.partTriangles, Math.max(smallPart, share));
+    facesLeft -= faces[index];
+    let mesh = meshFor(item.shape, vector, resolve, rotatePoint);
+    if (mesh && writer.triangles + mesh.triangles.length / 3 > PREVIEW_LIMITS.fileTriangles)
+      mesh = null;
+    if (!mesh) {
+      try {
+        mesh = previewMesh(item.shape, detail, limit, importedGeometry.has(item.shape));
+      } catch (error) {
+        if (error instanceof PreviewTooLarge)
+          fail6(`${item.name} is too detailed to preview (${error.message}). Simplify this part in the source CAD, or split the file`);
+        fail6(`Preview failed for ${item.name}: ${String(error)}`);
+      }
+      if (mesh.simplified)
+        simplified.push(item.name);
+      delete mesh.simplified;
+    }
+    if (writer.triangles + mesh.triangles.length / 3 > PREVIEW_LIMITS.hardTriangles)
+      fail6(`This model is too detailed to preview: more than ${PREVIEW_LIMITS.hardTriangles} triangles at the lowest detail. Simplify it in the source CAD, or split it into smaller files`);
+    writer.addPart({
+      id: item.id,
+      part_id: item.part_id,
+      name: item.name,
+      color: item.color,
+      material_id: assembly.parts?.get?.(item.part_id)?.material_id || undefined,
+      visible: !hidden.some((instance) => owns(instance, item)),
+      instance_id: assembly.instances.find((instance) => owns(instance, item))?.id || outputPart,
+      ...mesh
+    });
+  });
+  return simplified;
+}
 async function run(request) {
   if (request.expected_engine_version && request.expected_engine_version !== ENGINE_VERSION)
     fail6(`Package needs engine ${request.expected_engine_version}; this is ${ENGINE_VERSION}`);
@@ -25299,31 +25568,14 @@ async function run(request) {
   const shape = assembly.shape;
   const tolerance = finite2(request.tolerance ?? 0.1, "tolerance");
   const angularTolerance = finite2(request.angular_tolerance ?? 0.1, "angular_tolerance");
-  const partMeshes = assembly.visuals.map((item) => {
-    let visualMesh = meshFor(item.shape, vector, resolve, rotatePoint);
-    if (!visualMesh) {
-      try {
-        visualMesh = item.shape.mesh({ tolerance, angularTolerance });
-      } catch (e) {
-        fail6(`Preview failed for ${item.name}: ${String(e)}`);
-      }
-      const faces = item.shape.faces, faceIndices = new Map(faces.map((f, index) => [f.hashCode, index]));
-      visualMesh.faceGroups = visualMesh.faceGroups.map((g) => ({ ...g, faceId: faceIndices.get(g.faceId) }));
-      for (const f of faces)
-        f.delete();
-    }
-    return { id: item.id, part_id: item.part_id, name: item.name, color: item.color, material_id: assembly.parts?.get?.(item.part_id)?.material_id || undefined, visible: !assembly.instances.some((i) => i.visible === false && (item.id === i.id || item.id.startsWith(i.id + "/"))), instance_id: assembly.instances.find((i) => item.id === i.id || item.id.startsWith(i.id + "/"))?.id || (!request.definition.assembly ? request.definition.parts?.find((p) => p.output === request.definition.output)?.id || "output" : undefined), ...visualMesh };
-  });
-  const mesh = { vertices: [], triangles: [], normals: [] };
-  for (const part of partMeshes) {
-    const offset2 = mesh.vertices.length / 3;
-    for (const v of part.vertices)
-      mesh.vertices.push(v);
-    for (const n of part.normals || [])
-      mesh.normals.push(n);
-    for (const i of part.triangles)
-      mesh.triangles.push(i + offset2);
-  }
+  const outputDir = request.output_dir;
+  if (!outputDir || typeof outputDir !== "string")
+    fail6("output_dir is required");
+  await mkdir(outputDir, { recursive: true });
+  const previewPath = join(outputDir, "model.mesh.json");
+  const writer = new PreviewWriter(previewPath);
+  const simplified = writePreviewParts(writer, request.definition, assembly, { tolerance, angularTolerance });
+  const mesh = { vertices: writer.vertices, triangles: writer.triangles };
   let report;
   try {
     report = geometryReport(shape, mesh, assembly.instances);
@@ -25338,16 +25590,16 @@ async function run(request) {
   report.body_count = inspection.topology.reduce((s, t) => s + t.solid_count, 0);
   if (!report.valid)
     fail6("output geometry is empty or invalid", report);
-  const outputDir = request.output_dir;
-  if (!outputDir || typeof outputDir !== "string")
-    fail6("output_dir is required");
-  await mkdir(outputDir, { recursive: true });
+  if (simplified.length)
+    report.preview_simplified = simplified;
   const artifacts = [];
   const formats = new Set(request.formats || ["mesh-json"]);
   if (formats.has("mesh-json")) {
-    const path = join(outputDir, "model.mesh.json");
-    await Bun.write(path, JSON.stringify({ ...mesh, parts: partMeshes, keepouts: inspection.keepouts.map((k) => ({ id: k.id, name: k.name, kind: k.kind, color: k.color, owner_instance: k.owner_instance, ...k.shape.mesh({ tolerance, angularTolerance }) })) }));
-    artifacts.push({ format: "mesh-json", path, content_type: "application/json" });
+    writer.startKeepouts();
+    for (const k of inspection.keepouts)
+      writer.add({ id: k.id, name: k.name, kind: k.kind, color: k.color, owner_instance: k.owner_instance, ...meshShape(k.shape, { tolerance, angularTolerance }) });
+    writer.close();
+    artifacts.push({ format: "mesh-json", path: previewPath, content_type: "application/json" });
     for (const part of request.definition.parts || []) {
       if (part._exclude_print || ["purchased", "reference"].includes(part.manufacturing?.classification))
         continue;
@@ -25356,8 +25608,7 @@ async function run(request) {
       const partShape = rawPartShape && printOrientation(rawPartShape, part, params);
       if (!partShape)
         fail6(`part ${part.id} has no export geometry`);
-      const partMesh = partShape.mesh({ tolerance, angularTolerance });
-      await Bun.write(partPath, JSON.stringify({ ...partMesh }));
+      await Bun.write(partPath, JSON.stringify(meshShape(partShape, { tolerance, angularTolerance })));
       artifacts.push({ format: "mesh-json", path: partPath, content_type: "application/json", part_id: part.id, part_name: part.name });
     }
   }

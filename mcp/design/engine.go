@@ -43,6 +43,8 @@ type Engine struct {
 	client      *http.Client
 	installMu   sync.Mutex
 	buildSlots  chan struct{}
+	// memoryLimitMB stops a geometry process above this resident size; 0 disables it.
+	memoryLimitMB int
 }
 
 func NewEngine(root, explicitBun string, timeout time.Duration) (*Engine, error) {
@@ -53,11 +55,12 @@ func NewEngine(root, explicitBun string, timeout time.Duration) (*Engine, error)
 		timeout = 45 * time.Second
 	}
 	engine := &Engine{
-		root:        root,
-		explicitBun: strings.TrimSpace(explicitBun),
-		timeout:     timeout,
-		client:      &http.Client{Timeout: 2 * time.Minute},
-		buildSlots:  make(chan struct{}, 2),
+		root:          root,
+		explicitBun:   strings.TrimSpace(explicitBun),
+		timeout:       timeout,
+		client:        &http.Client{Timeout: 2 * time.Minute},
+		buildSlots:    make(chan struct{}, 2),
+		memoryLimitMB: defaultMemoryLimitMB,
 	}
 	if err := engine.materializeAssets(); err != nil {
 		return nil, err
@@ -225,10 +228,13 @@ func (e *Engine) Build(parent context.Context, name string, definition, paramete
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	started := time.Now()
-	runErr := cmd.Run()
+	runErr := e.runLimited(ctx, cmd)
 	duration := time.Since(started)
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return nil, fmt.Errorf("geometry build exceeded %s", e.timeout)
+	}
+	if errors.Is(runErr, errGeometryMemory) {
+		return nil, runErr
 	}
 	result, parseErr := parseRunnerOutput(stdout.Bytes())
 	if parseErr != nil {
@@ -258,15 +264,8 @@ func (e *Engine) Build(parent context.Context, name string, definition, paramete
 		if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
 			return nil, errors.New("runner returned an artifact outside its output directory")
 		}
-		body, err := os.ReadFile(path)
-		if err != nil {
-			return nil, err
-		}
 		persisted := filepath.Join(e.root, "staging", sourceHash(definition, parameters), filepath.Base(path))
-		if err := os.MkdirAll(filepath.Dir(persisted), 0o700); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(persisted, body, 0o600); err != nil {
+		if err := moveFile(path, persisted); err != nil {
 			return nil, err
 		}
 		result.Artifacts[index].Path = persisted

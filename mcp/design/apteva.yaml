@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: design
 display_name: Design Studio
-version: 0.11.0
+version: 0.12.0
 description: |
   Optional print-service fabrication: quote printed parts across bound
   Craftcloud, Slant 3D, Shapeways, Treatstock and Sculpteo connections, then
@@ -160,7 +160,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: design/v0.11.0
+    ref: design/v0.12.0
     entry: mcp/design
   port: 8080
   health_check: /health
@@ -193,6 +193,11 @@ config_schema:
     type: text
     default: "300"
     label: Geometry build timeout
+  - name: geometry_memory_limit_mb
+    type: text
+    default: "2560"
+    label: Geometry memory limit (MB)
+    description: A geometry build or STEP import that uses more memory than this is stopped with an error.
   - name: max_operations
     type: text
     default: "256"
