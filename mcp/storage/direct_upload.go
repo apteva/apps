@@ -145,7 +145,7 @@ func (a *App) handleDirectInit(w http.ResponseWriter, r *http.Request) {
 	// new filename/folder are a distinct user-visible file and must be
 	// uploaded/materialised there.
 	if existing, err := dbFindExact(ctx.AppDB(), pid, body.SHA256, body.Folder, body.Name); err == nil && existing != nil {
-		if _, _, err := compatibleExisting(existing, uploadInput{ContentType: safeResponseContentType(body.ContentType), Visibility: visibility, Tags: cleanTags(body.Tags)}); err != nil {
+		if _, _, err := compatibleExisting(existing, resolveUploadDefaults(ctx, uploadInput{ContentType: safeResponseContentType(body.ContentType), Visibility: body.Visibility, Tags: cleanTags(body.Tags)})); err != nil {
 			httpErr(w, 409, err.Error())
 			return
 		}

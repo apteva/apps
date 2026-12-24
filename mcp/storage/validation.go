@@ -110,3 +110,21 @@ func acquireTransfer(c context.Context) (func(), error) {
 		return nil, c.Err()
 	}
 }
+
+// inputError marks a caller mistake, so HTTP routes answer 400 instead of 500.
+type inputError struct{ error }
+
+func (e inputError) Unwrap() error { return e.error }
+
+func badInput(err error) error { return inputError{err} }
+
+func inputStatus(err error) int {
+	var input inputError
+	switch {
+	case errors.As(err, &input):
+		return http.StatusBadRequest
+	case strings.Contains(err.Error(), "exceeds max_upload_size_mb"):
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusInternalServerError
+}

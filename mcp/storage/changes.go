@@ -85,7 +85,7 @@ func (a *App) httpFileChanges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit := boundedLimit(q.Get("limit"), changeFeedDefaultLimit, changeFeedMaxLimit)
-	page, err := dbFileChanges(globalCtx.AppDB(), pid, after, limit)
+	page, err := dbFileChanges(globalCtx.AppReadDB(), pid, after, limit)
 	if err != nil {
 		httpErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -195,7 +195,7 @@ func httpDiscoveryPage(w http.ResponseWriter, r *http.Request, pid string) {
 	}
 	limit := boundedLimit(q.Get("limit"), 50, 10000)
 	slim := q.Get("fields") == "discovery"
-	db := globalCtx.AppDB()
+	db := globalCtx.AppReadDB()
 	cols := fileSelectColumns
 	if slim {
 		cols = `id, name, folder, COALESCE(content_type,''), COALESCE(size_bytes,0), COALESCE(sha256,''), COALESCE(revision,1), COALESCE(updated_at,'')`

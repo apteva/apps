@@ -45,7 +45,7 @@ func (a *App) requireFileAccess(ctx context.Context, app *sdk.AppCtx, args map[s
 	if id == 0 {
 		return nil, errors.New("id required")
 	}
-	f, err := dbGetByID(app.AppDB(), pid, id)
+	f, err := dbGetByID(app.AppReadDB(), pid, id)
 	if err == nil && f == nil && permission == "files.delete" {
 		f, err = scanFile(app.AppDB().QueryRow(`SELECT `+fileSelectColumns+` FROM files WHERE id=? AND project_id=?`, id, pid), true)
 	}
@@ -204,7 +204,8 @@ func (a *App) toolRenameFolderCtx(ctx context.Context, app *sdk.AppCtx, args map
 	if err != nil {
 		return nil, err
 	}
-	rows, err := dbRenameFolderAuthorized(app.AppDB(), pid, from, to, func(folder string) error { _, e := authorizeFolder(ctx, "files.write", folder); return e })
+	merge, _ := args["merge"].(bool)
+	rows, err := dbRenameFolderAuthorized(app.AppDB(), pid, from, to, merge, func(folder string) error { _, e := authorizeFolder(ctx, "files.write", folder); return e })
 	if err != nil {
 		return nil, err
 	}
