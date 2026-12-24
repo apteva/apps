@@ -20,6 +20,9 @@ const (
 type fabExtras struct {
 	EdgeContours []contour
 	Layers       []fabExtraLayer
+	// Fills replaces the pour computation: a panel repeats the pours of its
+	// single board, cleared from that board's own edge and nets.
+	Fills []zoneFill
 }
 
 type fabExtraLayer struct {
@@ -44,9 +47,15 @@ func manufacturingFilesWith(def *Definition, extras *fabExtras) map[string][]byt
 		functions[path] = [2]string{function, polarity}
 	}
 	copper := copperLayers(def)
+	var fills []zoneFill
+	if extras != nil && extras.Fills != nil {
+		fills = extras.Fills
+	} else {
+		fills = zoneFills(def)
+	}
 	for index, layer := range copper {
 		function := copperFileFunction(index, len(copper))
-		put("gerbers/"+gerberFilename(layer.ID)+".gbr", function, "Positive", renderCopperGerber(def, layer.ID, function))
+		put("gerbers/"+gerberFilename(layer.ID)+".gbr", function, "Positive", renderCopperGerber(def, fills, layer.ID, function))
 	}
 	for _, layer := range def.Board.Layers {
 		if layer.Kind == "silkscreen" {
@@ -279,19 +288,19 @@ func outerSides(def *Definition) []boardSide {
 	return sides
 }
 
-func renderCopperGerber(def *Definition, layerID, function string) []byte {
+func renderCopperGerber(def *Definition, fills []zoneFill, layerID, function string) []byte {
 	g := newGerberWriter()
-	for _, zone := range def.Zones {
-		if zone.Layer == layerID && len(zone.Polygon) >= 3 {
-			g.region(lineContour(zone.Polygon))
+	for _, fill := range fills {
+		if fill.Layer != layerID {
+			continue
+		}
+		for i := range fill.Islands {
+			g.region(lineContour(fill.Islands[i].path()))
 		}
 	}
 	for _, component := range def.Components {
 		for _, pad := range component.Pads {
-			if pad.NonPlated && min64(pad.WidthNM, pad.HeightNM) <= max64(pad.DrillNM, min64(pad.DrillWidthNM, pad.DrillHeightNM)) {
-				continue // NPTH with no copper beyond the hole, as KiCad emits it
-			}
-			if containsString(pad.Layers, layerID) {
+			if padOnLayer(pad, layerID) {
 				writePad(g, component, pad, 0)
 			}
 		}
@@ -438,16 +447,22 @@ func renderPasteGerber(def *Definition, side boardSide) []byte {
 func renderSilkscreenGerber(def *Definition, layerID, function string) []byte {
 	front := strings.HasPrefix(strings.ToUpper(layerID), "F.")
 	g := newGerberWriter()
-	g.use(g.aperture("C," + gerberMM(150_000)))
+	g.use(g.aperture("C," + gerberMM(silkLineNM)))
 	for _, component := range def.Components {
-		if (component.Position.Side == "front") != front || strings.HasPrefix(component.Footprint, "Fiducial") {
+		if (component.Position.Side != "back") != front || strings.HasPrefix(component.Footprint, "Fiducial") {
 			continue
 		}
 		outline := bodyPolygon(component, componentBody(component))
 		if len(outline) == 0 {
 			continue
 		}
-		g.polyline(150_000, append(outline, outline[0]))
+		g.polyline(silkLineNM, append(outline, outline[0]))
+	}
+	texts, _ := silkDesignators(def, !front)
+	for _, text := range texts {
+		for _, stroke := range text.strokes {
+			g.polyline(silkLineNM, stroke)
+		}
 	}
 	return g.render("native silkscreen", function, "Positive")
 }
@@ -539,28 +554,33 @@ func drillFeatures(def *Definition) (pth, npth []drillFeature) {
 		}
 	}
 	for _, cutout := range def.Board.Cutouts {
-		if !cutout.Plated {
-			continue
-		}
-		center := Point{XNM: cutout.XNM, YNM: cutout.YNM}
-		switch cutout.Kind {
-		case "circle":
-			if cutout.DiameterNM > 0 {
-				pth = append(pth, drillFeature{Start: center, End: center, Diameter: cutout.DiameterNM})
-			}
-		case "slot":
-			angle := float64(cutout.RotationUdeg) / 1e6 * math.Pi / 180
-			length, width := cutout.WidthNM, cutout.HeightNM
-			if cutout.HeightNM > cutout.WidthNM {
-				length, width = cutout.HeightNM, cutout.WidthNM
-				angle += math.Pi / 2
-			}
-			if width > 0 {
-				pth = append(pth, slotFeature(center, length, width, angle))
-			}
+		if feature, ok := cutoutDrillFeature(cutout); ok {
+			pth = append(pth, feature)
 		}
 	}
 	return pth, npth
+}
+
+// cutoutDrillFeature is the plated hole or slot of a cutout made by the PTH
+// program; other cutouts are milled from Edge_Cuts.
+func cutoutDrillFeature(cutout BoardCutout) (drillFeature, bool) {
+	if !cutout.Plated {
+		return drillFeature{}, false
+	}
+	center := Point{XNM: cutout.XNM, YNM: cutout.YNM}
+	switch cutout.Kind {
+	case "circle":
+		return drillFeature{Start: center, End: center, Diameter: cutout.DiameterNM}, cutout.DiameterNM > 0
+	case "slot":
+		angle := float64(cutout.RotationUdeg) / 1e6 * math.Pi / 180
+		length, width := cutout.WidthNM, cutout.HeightNM
+		if cutout.HeightNM > cutout.WidthNM {
+			length, width = cutout.HeightNM, cutout.WidthNM
+			angle += math.Pi / 2
+		}
+		return slotFeature(center, length, width, angle), width > 0
+	}
+	return drillFeature{}, false
 }
 
 func excellonMM(nm int64) string { return fmt.Sprintf("%.6f", float64(nm)/1e6) }
@@ -653,13 +673,17 @@ func copperLayerCount(def *Definition) int {
 	return len(copperLayers(def))
 }
 func layerBetween(def *Definition, target, from, to string) bool {
-	orders := map[string]int{}
-	for _, layer := range def.Board.Layers {
-		orders[layer.ID] = layer.Order
+	order := func(id string) (int, bool) {
+		for i := range def.Board.Layers {
+			if def.Board.Layers[i].ID == id {
+				return def.Board.Layers[i].Order, true
+			}
+		}
+		return 0, false
 	}
-	t, tok := orders[target]
-	f, fok := orders[from]
-	end, eok := orders[to]
+	t, tok := order(target)
+	f, fok := order(from)
+	end, eok := order(to)
 	if !tok || !fok || !eok {
 		return false
 	}

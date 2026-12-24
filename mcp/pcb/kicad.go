@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
@@ -61,10 +62,22 @@ func renderKiCadPCB(def *Definition) []byte {
 			footprint = "Apteva_Unmapped"
 		}
 		f("  (footprint \"Apteva:%s\" (layer \"%s\") (at %.6f %.6f %.6f)\n", kicadEscape(footprint), layer, nmMM(component.Position.XNM), ky(component.Position.YNM), float64(component.Position.RotationUdeg)/1e6)
-		f("    (property \"Reference\" \"%s\" (at 0 -2 0) (layer \"F.SilkS\"))\n", kicadEscape(component.Designator))
-		f("    (property \"Value\" \"%s\" (at 0 2 0) (layer \"F.Fab\"))\n", kicadEscape(firstNonEmpty(component.Value, component.Name)))
+		// Drawings of a part on the back belong to the back layers, and its
+		// texts are mirrored so they read from that side.
+		prefix, effects := "F.", ""
+		if layer == "B.Cu" {
+			prefix, effects = "B.", " (effects (font (size 1 1) (thickness 0.15)) (justify mirror))"
+		}
+		f("    (property \"Reference\" \"%s\" (at 0 -2 0) (layer \"%sSilkS\")%s)\n", kicadEscape(component.Designator), prefix, effects)
+		f("    (property \"Value\" \"%s\" (at 0 2 0) (layer \"%sFab\")%s)\n", kicadEscape(firstNonEmpty(component.Value, component.Name)), prefix, effects)
 		body := componentBody(component)
-		f("    (fp_rect (start %.6f %.6f) (end %.6f %.6f) (stroke (width 0.1) (type default)) (fill none) (layer \"F.Fab\"))\n", nmMM(body.OffsetXNM-body.WidthNM/2), nmMM(-body.OffsetYNM-body.HeightNM/2), nmMM(body.OffsetXNM+body.WidthNM/2), nmMM(-body.OffsetYNM+body.HeightNM/2))
+		f("    (fp_rect (start %.6f %.6f) (end %.6f %.6f) (stroke (width 0.1) (type default)) (fill none) (layer \"%sFab\"))\n", nmMM(body.OffsetXNM-body.WidthNM/2), nmMM(-body.OffsetYNM-body.HeightNM/2), nmMM(body.OffsetXNM+body.WidthNM/2), nmMM(-body.OffsetYNM+body.HeightNM/2), prefix)
+		// KiCad stores the pad position relative to the footprint, but the
+		// pad angle relative to the board.
+		angle := ""
+		if degrees := float64(normalizeRotation(component.Position.RotationUdeg)) / 1e6; degrees != 0 {
+			angle = fmt.Sprintf(" %.6f", degrees)
+		}
 		for _, pad := range component.Pads {
 			typeName := "smd"
 			layers := "\"F.Cu\" \"F.Paste\" \"F.Mask\""
@@ -82,7 +95,7 @@ func renderKiCadPCB(def *Definition) []byte {
 			}
 			shape := kicadPadShape(pad.Shape)
 			net := netByNode[component.ID+":"+pad.PinID]
-			f("    (pad \"%s\" %s %s (at %.6f %.6f) (size %.6f %.6f)", kicadEscape(pad.ID), typeName, shape, nmMM(pad.XNM), nmMM(-pad.YNM), nmMM(pad.WidthNM), nmMM(pad.HeightNM))
+			f("    (pad \"%s\" %s %s (at %.6f %.6f%s) (size %.6f %.6f)", kicadEscape(pad.ID), typeName, shape, nmMM(pad.XNM), nmMM(-pad.YNM), angle, nmMM(pad.WidthNM), nmMM(pad.HeightNM))
 			if pad.DrillWidthNM > 0 && pad.DrillHeightNM > 0 {
 				f(" (drill oval %.6f %.6f)", nmMM(pad.DrillWidthNM), nmMM(pad.DrillHeightNM))
 			} else if pad.DrillNM > 0 {
@@ -126,21 +139,85 @@ func renderKiCadPCB(def *Definition) []byte {
 		}
 		f("  (via%s (at %.6f %.6f) (size %.6f) (drill %.6f) (layers \"%s\" \"%s\") (net %d))\n", kind, nmMM(via.XNM), ky(via.YNM), nmMM(via.DiameterNM), nmMM(via.DrillNM), kicadEscape(via.FromLayer), kicadEscape(via.ToLayer), netNumber[via.NetID])
 	}
-	for _, zone := range def.Zones {
-		f("  (zone (net %d) (net_name \"%s\") (layer \"%s\") (hatch edge 0.5) (connect_pads (clearance %.6f)) (min_thickness 0.25) (polygon (pts", netNumber[zone.NetID], kicadEscape(netName(def, zone.NetID)), kicadEscape(zone.Layer), nmMM(max64(zone.ClearanceNM, def.Rules.MinClearanceNM)))
-		for _, point := range zone.Polygon {
+	model := newCopperModel(def)
+	points := func(list []Point) {
+		for _, point := range list {
 			f(" (xy %.6f %.6f)", nmMM(point.XNM), ky(point.YNM))
 		}
-		f(")))\n")
 	}
-	outline := boardPolygon(def.Board)
-	for index := range outline {
-		a, b := outline[index], outline[(index+1)%len(outline)]
-		f("  (gr_line (start %.6f %.6f) (end %.6f %.6f) (stroke (width 0.1) (type default)) (layer \"Edge.Cuts\"))\n", nmMM(a.XNM), ky(a.YNM), nmMM(b.XNM), ky(b.YNM))
+	for index, fill := range model.zoneFills() {
+		zone := def.Zones[index]
+		f("  (zone (net %d) (net_name \"%s\") (layer \"%s\") (name \"%s\") (hatch edge 0.5)", netNumber[zone.NetID], kicadEscape(netName(def, zone.NetID)), kicadEscape(zone.Layer), kicadEscape(zone.ID))
+		// Zones listed first win where two meet, as in the native fill.
+		if priority := len(def.Zones) - 1 - index; priority > 0 {
+			f(" (priority %d)", priority)
+		}
+		f(" (connect_pads thru_hole_only (clearance %.6f)) (min_thickness %.6f) (filled_areas_thickness no) (fill yes (thermal_gap %.6f) (thermal_bridge_width %.6f)) (polygon (pts", nmMM(model.zoneClearance(&zone, &copperItem{})), nmMM(model.fillWidth()), nmMM(thermalGapNM), nmMM(thermalSpokeNM))
+		points(zone.Polygon)
+		f("))")
+		for i := range fill.Islands {
+			f(" (filled_polygon (layer \"%s\") (pts", kicadEscape(zone.Layer))
+			points(fill.Islands[i].path())
+			f("))")
+		}
+		f(")\n")
+	}
+	hole := func(kind, id string, at Point, w, h int64, rotation int64, plated bool) {
+		pad, drill, shape := "np_thru_hole", fmt.Sprintf("%.6f", nmMM(w)), "circle"
+		if plated {
+			pad = "thru_hole"
+		}
+		if w != h {
+			drill, shape = fmt.Sprintf("oval %.6f %.6f", nmMM(w), nmMM(h)), "oval"
+		}
+		angle := float64(normalizeRotation(rotation)) / 1e6
+		f("  (footprint \"Apteva:%s\" (layer \"F.Cu\") (at %.6f %.6f %.6f)\n", kind, nmMM(at.XNM), ky(at.YNM), angle)
+		f("    (property \"Reference\" \"%s\" (at 0 -2 0) (layer \"F.Fab\"))\n", kicadEscape(id))
+		f("    (pad \"\" %s %s (at 0 0 %.6f) (size %.6f %.6f) (drill %s) (layers \"*.Cu\" \"*.Mask\"))\n  )\n", pad, shape, angle, nmMM(w), nmMM(h), drill)
+	}
+	if def.Mechanical != nil {
+		for _, h := range def.Mechanical.MountingHoles {
+			if h.DiameterNM > 0 {
+				hole(kicadMountingHole, h.ID, Point{XNM: h.XNM, YNM: h.YNM}, h.DiameterNM, h.DiameterNM, 0, h.Plated)
+			}
+		}
+	}
+	// Plated cutouts are drilled, so KiCad needs them as pads.
+	for _, cutout := range def.Board.Cutouts {
+		if _, ok := cutoutDrillFeature(cutout); ok {
+			w, h := cutout.WidthNM, cutout.HeightNM
+			if cutout.Kind == "circle" {
+				w, h = cutout.DiameterNM, cutout.DiameterNM
+			}
+			hole(kicadPlatedCutout, cutout.ID, Point{XNM: cutout.XNM, YNM: cutout.YNM}, w, h, cutout.RotationUdeg, true)
+		}
+	}
+	const edge = "(stroke (width 0.1) (type default)) (layer \"Edge.Cuts\"))\n"
+	for _, c := range boardEdgeContours(def.Board) {
+		at := c.Start
+		for _, seg := range c.Segs {
+			switch {
+			case seg.Arc && seg.End == at:
+				f("  (gr_circle (center %.6f %.6f) (end %.6f %.6f) (fill none) "+edge, nmMM(seg.Center.XNM), ky(seg.Center.YNM), nmMM(at.XNM), ky(at.YNM))
+			case seg.Arc:
+				arc := contour{Start: at, Segs: []contourSeg{seg}}.polygon()
+				middle := arc[len(arc)/2]
+				f("  (gr_arc (start %.6f %.6f) (mid %.6f %.6f) (end %.6f %.6f) "+edge, nmMM(at.XNM), ky(at.YNM), nmMM(middle.XNM), ky(middle.YNM), nmMM(seg.End.XNM), ky(seg.End.YNM))
+			default:
+				f("  (gr_line (start %.6f %.6f) (end %.6f %.6f) "+edge, nmMM(at.XNM), ky(at.YNM), nmMM(seg.End.XNM), ky(seg.End.YNM))
+			}
+			at = seg.End
+		}
 	}
 	f(")\n")
 	return out.Bytes()
 }
+
+// Footprints that stand for holes of the board itself.
+const (
+	kicadMountingHole = "MountingHole"
+	kicadPlatedCutout = "PlatedCutout"
+)
 
 type kicadLayer struct {
 	Number   int
@@ -150,7 +227,7 @@ type kicadLayer struct {
 // kicadKnownLayers is the KiCad 8 (file version 20240108) layer table:
 // F.Cu = 0, In1.Cu..In30.Cu = 1..30, B.Cu = 31, then technical layers.
 func kicadKnownLayers() map[string]kicadLayer {
-	known := map[string]kicadLayer{"F.Cu": {0, "F.Cu", "signal"}, "B.Cu": {31, "B.Cu", "signal"}, "B.Paste": {34, "B.Paste", "user"}, "F.Paste": {35, "F.Paste", "user"}, "F.SilkS": {37, "F.SilkS", "user \"F.Silkscreen\""}, "B.SilkS": {36, "B.SilkS", "user \"B.Silkscreen\""}, "F.Mask": {39, "F.Mask", "user"}, "B.Mask": {38, "B.Mask", "user"}, "Edge.Cuts": {44, "Edge.Cuts", "user"}}
+	known := map[string]kicadLayer{"F.Cu": {0, "F.Cu", "signal"}, "B.Cu": {31, "B.Cu", "signal"}, "B.Paste": {34, "B.Paste", "user"}, "F.Paste": {35, "F.Paste", "user"}, "F.SilkS": {37, "F.SilkS", "user \"F.Silkscreen\""}, "B.SilkS": {36, "B.SilkS", "user \"B.Silkscreen\""}, "F.Mask": {39, "F.Mask", "user"}, "B.Mask": {38, "B.Mask", "user"}, "Edge.Cuts": {44, "Edge.Cuts", "user"}, "B.Fab": {48, "B.Fab", "user"}, "F.Fab": {49, "F.Fab", "user"}}
 	for i := 1; i <= 30; i++ {
 		id := fmt.Sprintf("In%d.Cu", i)
 		known[id] = kicadLayer{i, id, "signal"}
@@ -168,7 +245,7 @@ func kicadLayers(def *Definition) []kicadLayer {
 			out = append(out, item)
 		}
 	}
-	for _, id := range []string{"F.Cu", "B.Cu", "F.Paste", "B.Paste", "F.SilkS", "B.SilkS", "F.Mask", "B.Mask", "Edge.Cuts"} {
+	for _, id := range []string{"F.Cu", "B.Cu", "F.Paste", "B.Paste", "F.SilkS", "B.SilkS", "F.Mask", "B.Mask", "Edge.Cuts", "B.Fab", "F.Fab"} {
 		if !seen[id] {
 			out = append(out, known[id])
 		}
@@ -200,7 +277,7 @@ func kicadImportLayers(root *sexpr) []Layer {
 	copper := []string{}
 	silk := []string{}
 	if table != nil {
-		for _, entry := range table.List[1:] {
+		for _, entry := range table.args() {
 			name := entry.value(1)
 			if _, ok := kicadCopperLayerRank(name); ok {
 				copper = append(copper, name)
@@ -255,7 +332,7 @@ func verifyKiCadPCB(def *Definition, body []byte) *KiCadVerification {
 	report.Counts["vias"] = len(root.children("via"))
 	report.Counts["edge_lines"] = countLayerNodes(root, "gr_line", "Edge.Cuts")
 	if table := root.child("layers"); table != nil {
-		for _, entry := range table.List[1:] {
+		for _, entry := range table.args() {
 			if _, ok := kicadCopperLayerRank(entry.value(1)); ok {
 				report.Counts["copper_layers"]++
 			}
@@ -272,160 +349,97 @@ func verifyKiCadPCB(def *Definition, body []byte) *KiCadVerification {
 			expectedSegments += len(trace.Points) - 1
 		}
 	}
-	expected := map[string]int{"nets": len(def.Nets), "footprints": len(def.Components), "segments": expectedSegments, "vias": len(def.Vias), "edge_lines": len(boardPolygon(def.Board)), "copper_layers": max(2, copperLayerCount(def))}
-	expectedPads := 0
+	holes := 0
+	if def.Mechanical != nil {
+		for _, hole := range def.Mechanical.MountingHoles {
+			if hole.DiameterNM > 0 {
+				holes++
+			}
+		}
+	}
+	for _, cutout := range def.Board.Cutouts {
+		if _, ok := cutoutDrillFeature(cutout); ok {
+			holes++
+		}
+	}
+	expectedPads := holes
 	for _, component := range def.Components {
 		expectedPads += len(component.Pads)
 	}
-	expected["pads"] = expectedPads
-	for kind, count := range expected {
-		if report.Counts[kind] != count {
-			add("KICAD_COUNT_"+strings.ToUpper(kind), fmt.Sprintf("KiCad %s count %d does not match native count %d", kind, report.Counts[kind], count))
+	for _, want := range []struct {
+		kind  string
+		count int
+	}{{"nets", len(def.Nets)}, {"footprints", len(def.Components) + holes}, {"pads", expectedPads}, {"segments", expectedSegments}, {"vias", len(def.Vias)}, {"copper_layers", max(2, copperLayerCount(def))}} {
+		if report.Counts[want.kind] != want.count {
+			add("KICAD_COUNT_"+strings.ToUpper(want.kind), fmt.Sprintf("KiCad %s count %d does not match native count %d", want.kind, report.Counts[want.kind], want.count))
 		}
 	}
+	verifyKiCadGeometry(def, root, func(code, message string, _ ...string) { add(code, message) })
 	return report
 }
 
-func importKiCadPCB(name string, body []byte) (*Definition, error) {
-	root, err := parseSExpressions(string(body))
-	if err != nil {
-		return nil, err
-	}
-	if root.atom() != "kicad_pcb" {
-		return nil, errors.New("KiCad file needs a kicad_pcb root")
-	}
-	def := emptyDefinition(name)
-	def.Board.Layers = kicadImportLayers(root)
-	allCopper := []string{}
-	for _, layer := range copperLayers(&def) {
-		allCopper = append(allCopper, layer.ID)
-	}
-	netIDs := map[int]string{}
-	netNames := map[int]string{}
-	for _, node := range root.children("net") {
-		if len(node.List) < 3 {
-			continue
+// verifyKiCadGeometry places the pads, holes and edges of the file the way
+// KiCad does and compares them with the design.
+func verifyKiCadGeometry(def *Definition, root *sexpr, add fabReporter) {
+	top := float64(boardTopNM(def))
+	design := newFabDesign(def)
+	var wantedPads, wantedHoles []fabObject
+	design.eachPad(func(c *Component, pad *Pad, name string) {
+		if box, ok := design.padBox(c, pad, 0, 0); ok {
+			wantedPads = append(wantedPads, fabObject{box: box, name: name})
 		}
-		number, _ := strconv.Atoi(node.List[1].atom())
-		id := kicadSafeNativeID(node.List[2].atom(), fmt.Sprintf("net-%d", number))
-		netIDs[number], netNames[number] = id, node.List[2].atom()
-		def.Nets = append(def.Nets, Net{ID: id, Name: node.List[2].atom()})
-	}
-	for componentIndex, node := range root.children("footprint") {
-		footprint := strings.TrimPrefix(node.value(1), "Apteva:")
-		at := node.child("at")
-		x, y, rotation := at.number(1), at.number(2), at.number(3)
-		designator, value := fmt.Sprintf("U%d", componentIndex+1), footprint
-		for _, property := range node.children("property") {
-			if property.value(1) == "Reference" {
-				designator = property.value(2)
-			}
-			if property.value(1) == "Value" {
-				value = property.value(2)
+		if box, ok := design.padHole(c, pad); ok {
+			wantedHoles = append(wantedHoles, fabObject{box: box, name: "hole of " + name})
+		}
+	})
+	for _, plated := range []bool{true, false} {
+		for _, hole := range design.drills(plated) {
+			if !strings.HasPrefix(hole.name, "hole of ") {
+				wantedPads, wantedHoles = append(wantedPads, hole), append(wantedHoles, hole)
 			}
 		}
-		id := kicadSafeNativeID(strings.ToLower(designator), fmt.Sprintf("component-%d", componentIndex+1))
-		side := "front"
-		if node.child("layer").value(1) == "B.Cu" {
-			side = "back"
+	}
+	var pads, holes []fabOutline
+	for _, footprint := range root.children("footprint") {
+		at := footprint.child("at")
+		sin, cos := math.Sincos(at.number(3) * math.Pi / 180)
+		for _, node := range footprint.children("pad") {
+			spot, size, drill := node.child("at"), node.child("size"), node.child("drill")
+			x, y := spot.number(1), spot.number(2)
+			box := fabBox{
+				x: (at.number(1) + x*cos + y*sin) * 1e6, y: top - (at.number(2)-x*sin+y*cos)*1e6,
+				angle: spot.number(3) * math.Pi / 180, halfW: size.number(1) * 5e5, halfH: size.number(2) * 5e5,
+			}
+			short := math.Min(box.halfW, box.halfH)
+			switch node.value(3) {
+			case "circle":
+				box.halfW, box.halfH, box.corner = short, short, short
+			case "oval":
+				box.corner = short
+			case "roundrect":
+				box.corner = 2 * short * node.child("roundrect_rratio").number(1)
+			}
+			pads = append(pads, box.outline())
+			if drill == nil {
+				continue
+			}
+			box.halfW, box.halfH = drill.lastNumber()*5e5, drill.lastNumber()*5e5
+			if drill.value(1) == "oval" {
+				box.halfW, box.halfH = drill.number(2)*5e5, drill.number(3)*5e5
+			}
+			box.corner = math.Min(box.halfW, box.halfH)
+			holes = append(holes, box.outline())
 		}
-		component := Component{ID: id, Designator: designator, Name: value, Value: value, Footprint: footprint, Position: Position{XNM: mmNM(x), YNM: mmNM(y), RotationUdeg: int64(mathRound(rotation * 1e6)), Side: side}}
-		for padIndex, padNode := range node.children("pad") {
-			padID := kicadSafeNativeID(padNode.value(1), fmt.Sprintf("pad-%d", padIndex+1))
-			pinID := padID
-			shape := padNode.value(3)
-			if shape == "rect" || shape == "circle" || shape == "oval" {
-			} else {
-				shape = "roundrect"
-			}
-			padAt, size, drill := padNode.child("at"), padNode.child("size"), padNode.child("drill")
-			layers := []string{}
-			for _, value := range padNode.child("layers").List[1:] {
-				if value.atom() == "*.Cu" {
-					layers = append([]string(nil), allCopper...)
-					break
-				}
-				if containsString(allCopper, value.atom()) {
-					layers = append(layers, value.atom())
-				}
-			}
-			p := Pad{ID: padID, PinID: pinID, Shape: shape, XNM: mmNM(padAt.number(1)), YNM: mmNM(padAt.number(2)), WidthNM: mmNM(size.number(1)), HeightNM: mmNM(size.number(2)), Layers: layers}
-			if ratio := padNode.child("roundrect_rratio"); ratio != nil && shape == "roundrect" {
-				p.RoundrectRatio = ratio.number(1)
-			}
-			if margin := padNode.child("solder_mask_margin"); margin != nil {
-				p.SolderMaskExpansionNM = mmNM(margin.number(1))
-			}
-			if margin := padNode.child("solder_paste_margin"); margin != nil {
-				p.PasteExpansionNM = mmNM(margin.number(1))
-			}
-			if ratio := padNode.child("solder_paste_margin_ratio"); ratio != nil {
-				p.PasteRatio = ratio.number(1)
-			}
-			if drill == nil && len(layers) > 0 {
-				p.NoPaste = true
-				for _, value := range padNode.child("layers").List[1:] {
-					if strings.HasSuffix(value.atom(), ".Paste") {
-						p.NoPaste = false
-					}
-				}
-			}
-			if drill != nil {
-				if drill.value(1) == "oval" {
-					p.DrillWidthNM, p.DrillHeightNM = mmNM(drill.number(2)), mmNM(drill.number(3))
-				} else {
-					p.DrillNM = mmNM(drill.lastNumber())
-				}
-				p.NonPlated = padNode.value(2) == "np_thru_hole"
-				p.Plated = !p.NonPlated
-			}
-			component.Pads = append(component.Pads, p)
-			component.Pins = append(component.Pins, Pin{ID: pinID, Number: padID, Name: padID, ElectricalType: "passive", Pad: padID})
-			if netNode := padNode.child("net"); netNode != nil {
-				number := int(netNode.number(1))
-				netID := netIDs[number]
-				for i := range def.Nets {
-					if def.Nets[i].ID == netID {
-						def.Nets[i].Nodes = append(def.Nets[i].Nodes, Node{ComponentID: id, PinID: pinID})
-					}
-				}
-			}
-		}
-		component.Body = &Body{WidthNM: 2_000_000, HeightNM: 2_000_000}
-		def.Components = append(def.Components, component)
 	}
-	for index, node := range root.children("segment") {
-		start, end := node.child("start"), node.child("end")
-		netNumber := int(node.child("net").number(1))
-		def.Traces = append(def.Traces, Trace{ID: fmt.Sprintf("kicad-segment-%d", index+1), NetID: netIDs[netNumber], Layer: node.child("layer").value(1), WidthNM: mmNM(node.child("width").number(1)), Points: []Point{{XNM: mmNM(start.number(1)), YNM: mmNM(start.number(2))}, {XNM: mmNM(end.number(1)), YNM: mmNM(end.number(2))}}})
+	const file = "The KiCad file"
+	compareFabShapes(add, "KICAD_PAD_GEOMETRY", file, wantedFrom(wantedPads), pads)
+	compareFabShapes(add, "KICAD_HOLE_GEOMETRY", file, wantedFrom(wantedHoles), holes)
+	loops, _ := kicadEdgeLoops(root)
+	edges := []fabOutline{}
+	for _, loop := range loops {
+		edges = append(edges, loop.moved(0, top).outline())
 	}
-	for index, node := range root.children("via") {
-		at, layers := node.child("at"), node.child("layers")
-		netNumber := int(node.child("net").number(1))
-		def.Vias = append(def.Vias, Via{ID: fmt.Sprintf("kicad-via-%d", index+1), NetID: netIDs[netNumber], XNM: mmNM(at.number(1)), YNM: mmNM(at.number(2)), DiameterNM: mmNM(node.child("size").number(1)), DrillNM: mmNM(node.child("drill").lastNumber()), FromLayer: layers.value(1), ToLayer: layers.value(2)})
-	}
-	for _, node := range root.children("gr_line") {
-		if node.child("layer").value(1) != "Edge.Cuts" {
-			continue
-		}
-		start := node.child("start")
-		def.Board.Outline = append(def.Board.Outline, Point{XNM: mmNM(start.number(1)), YNM: mmNM(start.number(2))})
-	}
-	if len(def.Board.Outline) >= 3 {
-		var maxX, maxY int64
-		for _, point := range def.Board.Outline {
-			if point.XNM > maxX {
-				maxX = point.XNM
-			}
-			if point.YNM > maxY {
-				maxY = point.YNM
-			}
-		}
-		def.Board.WidthNM, def.Board.HeightNM = maxX, maxY
-	}
-	flipKiCadImport(&def)
-	attachNativeContracts(&def)
-	return &def, nil
+	compareFabShapes(add, "KICAD_EDGE_GEOMETRY", file, design.edges(fabVerifyExpect{}), edges)
 }
 
 // boardTopNM is the Y about which the board is flipped between KiCad
@@ -436,43 +450,6 @@ func boardTopNM(def *Definition) int64 {
 		h = max64(h, point.YNM)
 	}
 	return h
-}
-
-// flipKiCadImport converts a parsed KiCad board from +Y down to +Y up,
-// flipping about the outline's lowest-on-screen edge (its largest KiCad Y).
-func flipKiCadImport(def *Definition) {
-	h := def.Board.HeightNM
-	if len(def.Board.Outline) < 3 {
-		for _, c := range def.Components {
-			h = max64(h, c.Position.YNM)
-		}
-		for _, t := range def.Traces {
-			for _, p := range t.Points {
-				h = max64(h, p.YNM)
-			}
-		}
-		for _, v := range def.Vias {
-			h = max64(h, v.YNM)
-		}
-	}
-	for i := range def.Board.Outline {
-		def.Board.Outline[i].YNM = h - def.Board.Outline[i].YNM
-	}
-	for i := range def.Components {
-		c := &def.Components[i]
-		c.Position.YNM = h - c.Position.YNM
-		for j := range c.Pads {
-			c.Pads[j].YNM = -c.Pads[j].YNM
-		}
-	}
-	for i := range def.Traces {
-		for j := range def.Traces[i].Points {
-			def.Traces[i].Points[j].YNM = h - def.Traces[i].Points[j].YNM
-		}
-	}
-	for i := range def.Vias {
-		def.Vias[i].YNM = h - def.Vias[i].YNM
-	}
 }
 
 type sexpr struct {
@@ -493,7 +470,10 @@ func (s *sexpr) value(index int) string {
 	return s.List[index].atom()
 }
 func (s *sexpr) number(index int) float64 {
-	value, _ := strconv.ParseFloat(s.value(index), 64)
+	value, err := strconv.ParseFloat(s.value(index), 64)
+	if err != nil || math.Abs(value) > 1e9 || math.IsNaN(value) {
+		return 0
+	}
 	return value
 }
 func (s *sexpr) lastNumber() float64 {
@@ -507,7 +487,18 @@ func (s *sexpr) lastNumber() float64 {
 	}
 	return 0
 }
+
+// args are the entries after the name.
+func (s *sexpr) args() []*sexpr {
+	if s == nil || len(s.List) == 0 {
+		return nil
+	}
+	return s.List[1:]
+}
 func (s *sexpr) child(name string) *sexpr {
+	if s == nil {
+		return nil
+	}
 	for _, item := range s.List {
 		if item.atom() == name {
 			return item
@@ -517,6 +508,9 @@ func (s *sexpr) child(name string) *sexpr {
 }
 func (s *sexpr) children(name string) []*sexpr {
 	out := []*sexpr{}
+	if s == nil {
+		return out
+	}
 	for _, item := range s.List {
 		if item.atom() == name {
 			out = append(out, item)
@@ -525,98 +519,99 @@ func (s *sexpr) children(name string) []*sexpr {
 	return out
 }
 
+// maxSexprDepth is far beyond what KiCad writes (about 10 levels).
+const maxSexprDepth = 200
+
 func parseSExpressions(source string) (*sexpr, error) {
 	tokens, err := sexprTokens(source)
 	if err != nil {
 		return nil, err
 	}
-	position := 0
-	var parse func() (*sexpr, error)
-	parse = func() (*sexpr, error) {
-		if position >= len(tokens) || tokens[position] != "(" {
-			return nil, errors.New("expected opening parenthesis")
+	if len(tokens) == 0 || tokens[0].kind != '(' {
+		return nil, errors.New("expected opening parenthesis")
+	}
+	var root *sexpr
+	open := []*sexpr{}
+	for _, token := range tokens {
+		if root != nil && len(open) == 0 {
+			return nil, errors.New("multiple KiCad root expressions")
 		}
-		position++
-		node := &sexpr{}
-		for position < len(tokens) && tokens[position] != ")" {
-			if tokens[position] == "(" {
-				child, err := parse()
-				if err != nil {
-					return nil, err
-				}
-				node.List = append(node.List, child)
-			} else {
-				node.List = append(node.List, &sexpr{Atom: tokens[position]})
-				position++
+		switch token.kind {
+		case '(':
+			if len(open) == maxSexprDepth {
+				return nil, fmt.Errorf("KiCad file is nested deeper than %d levels", maxSexprDepth)
 			}
+			node := &sexpr{}
+			if root == nil {
+				root = node
+			} else {
+				parent := open[len(open)-1]
+				parent.List = append(parent.List, node)
+			}
+			open = append(open, node)
+		case ')':
+			node := open[len(open)-1]
+			open = open[:len(open)-1]
+			if len(node.List) > 0 && node.List[0].List == nil {
+				node.Atom = node.List[0].Atom
+			}
+		default:
+			parent := open[len(open)-1]
+			parent.List = append(parent.List, &sexpr{Atom: token.text})
 		}
-		if position >= len(tokens) {
-			return nil, errors.New("unterminated KiCad expression")
-		}
-		position++
-		if len(node.List) > 0 {
-			node.Atom = node.List[0].Atom
-		}
-		return node, nil
 	}
-	root, err := parse()
-	if err != nil {
-		return nil, err
-	}
-	if position != len(tokens) {
-		return nil, errors.New("multiple KiCad root expressions")
+	if len(open) > 0 {
+		return nil, errors.New("unterminated KiCad expression")
 	}
 	return root, nil
 }
 
-func sexprTokens(source string) ([]string, error) {
-	tokens := []string{}
+// sexprToken is a parenthesis (kind is the character) or an atom (kind 0).
+// Quoted text is always an atom, also when the text is a parenthesis.
+type sexprToken struct {
+	kind byte
+	text string
+}
+
+func sexprTokens(source string) ([]sexprToken, error) {
+	tokens := []sexprToken{}
 	for index := 0; index < len(source); {
-		r := rune(source[index])
-		if unicode.IsSpace(r) {
+		switch c := source[index]; {
+		case unicode.IsSpace(rune(c)):
 			index++
-			continue
-		}
-		if source[index] == ';' {
+		case c == ';':
 			for index < len(source) && source[index] != '\n' {
 				index++
 			}
-			continue
-		}
-		if source[index] == '(' || source[index] == ')' {
-			tokens = append(tokens, source[index:index+1])
+		case c == '(' || c == ')':
+			tokens = append(tokens, sexprToken{kind: c})
 			index++
-			continue
-		}
-		if source[index] == '"' {
+		case c == '"':
 			index++
 			var value strings.Builder
 			closed := false
-			for index < len(source) {
+			for index < len(source) && !closed {
 				if source[index] == '\\' && index+1 < len(source) {
-					value.WriteByte(source[index+1])
-					index += 2
-					continue
-				}
-				if source[index] == '"' {
 					index++
+					value.WriteByte(source[index])
+				} else if source[index] == '"' {
 					closed = true
-					break
+				} else {
+					value.WriteByte(source[index])
 				}
-				value.WriteByte(source[index])
 				index++
 			}
 			if !closed {
 				return nil, errors.New("unterminated KiCad string")
 			}
-			tokens = append(tokens, value.String())
-			continue
+			tokens = append(tokens, sexprToken{text: value.String()})
+		default:
+			start := index
+			for index < len(source) && !unicode.IsSpace(rune(source[index])) && source[index] != '(' && source[index] != ')' {
+				index++
+			}
+			tokens = append(tokens, sexprToken{text: source[start:index]})
 		}
-		start := index
-		for index < len(source) && !unicode.IsSpace(rune(source[index])) && source[index] != '(' && source[index] != ')' {
-			index++
-		}
-		tokens = append(tokens, source[start:index])
 	}
 	return tokens, nil
 }

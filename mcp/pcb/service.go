@@ -453,9 +453,12 @@ func (s *Service) KiCadVerify(designID, revisionID int64) (*KiCadVerificationRun
 }
 
 func (s *Service) KiCadImport(name string, content []byte, note, author string) (*Design, error) {
-	def, err := importKiCadPCB(name, content)
+	def, ignored, err := importKiCadBoard(name, content)
 	if err != nil {
 		return nil, err
+	}
+	if len(ignored) > 0 {
+		note = strings.TrimSpace(strings.TrimSpace(note) + "\nKiCad import: " + strings.Join(ignored, "; ") + ".")
 	}
 	canonical, _, hash, err := normalizeDefinition(mustJSON(def), name)
 	if err != nil {

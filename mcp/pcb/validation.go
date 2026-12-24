@@ -103,6 +103,13 @@ func validateDefinition(def *Definition) ValidationReport {
 		if component.Position.Side != "front" && component.Position.Side != "back" {
 			add("SIDE_INVALID", "error", "Component side must be front or back", component.ID)
 		}
+		if padSideMismatch(component) {
+			side, pads := "front", "B.Cu"
+			if component.Position.Side == "back" {
+				side, pads = "back", "F.Cu"
+			}
+			add("PAD_SIDE_MISMATCH", "error", fmt.Sprintf("%s is on the %s but its surface pads are on %s, so it would be soldered to the wrong side. Set its placement again: the pads then follow the side", component.Designator, side, pads), component.ID)
+		}
 		if !inside(def.Board, component.Position.XNM, component.Position.YNM, 0) {
 			add("COMPONENT_OUTSIDE_BOARD", "error", "Component origin lies outside the board", component.ID)
 		}
@@ -168,11 +175,14 @@ func validateDefinition(def *Definition) ValidationReport {
 			}
 		}
 	}
-	for componentID, pinMap := range pins {
-		for pinID, pin := range pinMap {
-			key := componentID + ":" + pinID
-			if _, ok := assignedPins[key]; !ok && pin.ElectricalType != "nc" && pin.ElectricalType != "passive" {
-				add("PIN_UNCONNECTED", "warning", "Non-passive pin is not assigned to a net", componentID, pinID)
+	for _, component := range def.Components { // definition order: reports stay comparable
+		for _, pin := range component.Pins {
+			switch pin.ElectricalType {
+			case "nc", "no_connect", "passive":
+				continue
+			}
+			if _, ok := assignedPins[component.ID+":"+pin.ID]; !ok {
+				add("PIN_UNCONNECTED", "warning", "Non-passive pin is not assigned to a net", component.ID, pin.ID)
 			}
 		}
 	}
@@ -265,12 +275,6 @@ func validateDefinition(def *Definition) ValidationReport {
 		if len(trace.Points) < 2 {
 			add("TRACE_GEOMETRY", "error", "Trace must contain at least two points", trace.ID)
 		}
-		for _, p := range trace.Points {
-			if !inside(def.Board, p.XNM, p.YNM, def.Rules.MinEdgeClearanceNM) {
-				add("TRACE_EDGE_CLEARANCE", "error", "Trace violates board-edge clearance", trace.ID)
-				break
-			}
-		}
 	}
 
 	viaIDs := map[string]bool{}
@@ -298,28 +302,25 @@ func validateDefinition(def *Definition) ValidationReport {
 		if via.DrillNM <= 0 || via.DiameterNM <= via.DrillNM {
 			add("VIA_DIMENSIONS", "error", "Via diameter must exceed a positive drill diameter", via.ID)
 		}
-		if !inside(def.Board, via.XNM, via.YNM, via.DiameterNM/2+def.Rules.MinEdgeClearanceNM) {
-			add("VIA_EDGE_CLEARANCE", "error", "Via violates board-edge clearance", via.ID)
-		}
 	}
 
-	for i := 0; i < len(def.Traces); i++ {
-		for j := i + 1; j < len(def.Traces); j++ {
-			a, b := def.Traces[i], def.Traces[j]
-			if a.Layer != b.Layer || a.NetID == b.NetID {
-				continue
-			}
-			minimum := float64(a.WidthNM+b.WidthNM)/2 + float64(def.Rules.MinClearanceNM)
-			if tracesCloserThan(a, b, minimum) {
-				add("TRACE_CLEARANCE", "error", "Different nets violate copper clearance", a.ID, b.ID)
-			}
-		}
+	copper := newCopperModel(def)
+	for _, check := range validateManufacturing(copper) {
+		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
 	}
-
-	for _, check := range validateManufacturing(def) {
+	for _, check := range copperChecks(copper) {
 		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
 	}
 	for _, check := range validateProductionGeometry(def) {
+		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
+	}
+	for _, check := range bodyChecks(def) {
+		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
+	}
+	for _, check := range silkChecks(def) {
+		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
+	}
+	for _, check := range assemblyChecks(def) {
 		add(check.Code, check.Severity, check.Message, check.ObjectIDs...)
 	}
 	for _, check := range wiringChecks(def.Wiring) {

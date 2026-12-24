@@ -87,7 +87,7 @@ func applyOperation(def *Definition, op Operation) error {
 		if idx < 0 {
 			return fmt.Errorf("component %q not found", op.ComponentID)
 		}
-		def.Components[idx].Position = *op.Position
+		placeComponent(&def.Components[idx], *op.Position)
 	case "net.add":
 		if op.Net == nil {
 			return errors.New("net is required")

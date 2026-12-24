@@ -31,7 +31,7 @@ func dht22SensorNodeExample() Definition {
 		panic("dht22 example: " + err.Error())
 	}
 
-	jst := Component{ID: "j2", Designator: "J2", Name: "JST-XH service connector", Value: "3V3 / DATA / AUX / GND", MPN: "B4B-XH-A", Footprint: "JST_XH_B4B-XH-A_1x04_P2.50mm", Position: Position{XNM: 64_000_000, YNM: 7_000_000, Side: "front"}, Body: &Body{WidthNM: 12_000_000, HeightNM: 8_000_000}}
+	jst := Component{ID: "j2", Designator: "J2", Name: "JST-XH service connector", Value: "3V3 / DATA / AUX / GND", MPN: "B4B-XH-A", Footprint: "JST_XH_B4B-XH-A_1x04_P2.50mm", Position: Position{XNM: 59_500_000, YNM: 7_000_000, Side: "front"}, Body: &Body{WidthNM: 12_000_000, HeightNM: 8_000_000}}
 	for i, pin := range []struct{ id, name string }{{"vcc", "3V3"}, {"data", "DHT_DATA"}, {"aux", "I2C_SDA"}, {"gnd", "GND"}} {
 		x := int64(i)*2_500_000 - 3_750_000
 		jst.Pins = append(jst.Pins, Pin{ID: pin.id, Number: string(rune('1' + i)), Name: pin.name, ElectricalType: "passive", Pad: pin.id})
@@ -94,7 +94,7 @@ func dht22SensorNodeExample() Definition {
 			modelEnvelope("env-shtc3", "u2", "sensor", "SHTC3", 52, 18, 1.6, 2.5, 4, 4, "shtc3-dfn"),
 			modelEnvelope("env-ldo", "u3", "ic", "3V3 LDO", 17, 5, 1.6, 3.2, 4, 3, "sot23-5"),
 			modelEnvelope("env-dht22", "u4", "sensor", "DHT22", 64, 30, 1.6, 25.6, 12, 18, "dht22-vented"),
-			modelEnvelope("env-jst", "j2", "connector", "SERVICE", 64, 7, 1.6, 9.0, 12, 8, "jst-xh-4"),
+			modelEnvelope("env-jst", "j2", "connector", "SERVICE", 59.5, 7, 1.6, 9.0, 12, 8, "jst-xh-4"),
 			modelEnvelope("env-esd", "d1", "ic", "ESD", 16, 18, 1.6, 3.0, 4, 3, "sot23-6"),
 			modelEnvelope("env-led", "d2", "led", "STATUS", 52, 24, 1.6, 2.5, 2, 1.2, "led-0603-green"),
 			modelEnvelope("env-tp1", "tp1", "testpoint", "TP1", 10, 8, 1.6, 2.2, 1.6, 1.6, "testpoint-smd"),
@@ -104,12 +104,12 @@ func dht22SensorNodeExample() Definition {
 		},
 		PanelOpenings: []PanelOpening{
 			{ID: "opening-usbc", ComponentID: "j1", Kind: "usb-c", Face: "west", XNM: 0, YNM: 18_000_000, ZNM: 3_300_000, WidthNM: 10_000_000, HeightNM: 4_000_000, RadiusNM: 1_500_000, DepthNM: 3_000_000, ToleranceNM: 300_000},
-			{ID: "opening-jst", ComponentID: "j2", Kind: "jst-xh", Face: "south", XNM: 64_000_000, YNM: 0, ZNM: 5_000_000, WidthNM: 14_000_000, HeightNM: 9_000_000, RadiusNM: 800_000, DepthNM: 3_000_000, ToleranceNM: 300_000},
+			{ID: "opening-jst", ComponentID: "j2", Kind: "jst-xh", Face: "south", XNM: 59_500_000, YNM: 0, ZNM: 5_000_000, WidthNM: 14_000_000, HeightNM: 9_000_000, RadiusNM: 800_000, DepthNM: 3_000_000, ToleranceNM: 300_000},
 			{ID: "opening-dht-vent", ComponentID: "u4", Kind: "sensor-vent", Face: "east", XNM: 72_000_000, YNM: 30_000_000, ZNM: 14_000_000, WidthNM: 20_000_000, HeightNM: 25_000_000, RadiusNM: 2_000_000, DepthNM: 3_000_000, ToleranceNM: 500_000},
 		},
 		ClearanceZones: []MechanicalClearance{
 			clearance("clear-usbc", "j1", "cable_insertion", -11, 18, 1, 9, 22, 14),
-			clearance("clear-jst", "j2", "cable_insertion", 64, -10, 1, 14, 16, 20),
+			clearance("clear-jst", "j2", "cable_insertion", 59.5, -10, 1, 14, 16, 20),
 			clearance("clear-dht", "u4", "airflow", 64, 30, 25.6, 45, 24, 28),
 			clearance("clear-antenna", "u1", "antenna", 34, 8, 1.6, 18, 18, 12),
 		},

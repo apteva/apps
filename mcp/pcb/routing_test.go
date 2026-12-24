@@ -34,8 +34,7 @@ func TestSuggestRoutesDeterministicAndApplicable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pads := padsForRoutingNet(routed, routed.Nets[0], routingPads(routed))
-	if !netCopperConnected(routed, "signal", pads) {
+	if !newCopperModel(routed).padsConnected("signal") {
 		t.Fatal("applied route does not connect the net")
 	}
 }

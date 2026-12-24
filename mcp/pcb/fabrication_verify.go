@@ -47,17 +47,22 @@ var (
 	drillSelectPattern    = regexp.MustCompile(`^T([0-9]+)$`)
 	drillCoordPattern     = regexp.MustCompile(`^X(-?[0-9.]+)Y(-?[0-9.]+)$`)
 	drillSlotPattern      = regexp.MustCompile(`^X(-?[0-9.]+)Y(-?[0-9.]+)G85X(-?[0-9.]+)Y(-?[0-9.]+)$`)
-	drillFunctionPattern  = regexp.MustCompile(`^; #@! TF\.FileFunction,(.+)$`)
+	// Lines without geometry. Anything else could change the image.
+	gerberPassivePattern = regexp.MustCompile(`^(|G04.*|%TF\..*%|%FSLAX46Y46\*%|%MOMM\*%|%LPD\*%|M02\*)$`)
+	drillPassivePattern  = regexp.MustCompile(`^(|;.*|M48|FMAT,2|METRIC,TZ|%|G90|G05|M30)$`)
+	drillFunctionPattern = regexp.MustCompile(`^; #@! TF\.FileFunction,(.+)$`)
 )
 
 // fabVerifyExpect overrides expectations that a derived output (a panel)
-// draws differently from the native board. EdgeDraws < 0 derives it.
+// draws differently from the native board. Zero values are derived from the
+// definition.
 type fabVerifyExpect struct {
-	EdgeDraws int
+	Edges []contour
+	Fills []zoneFill
 }
 
 func verifyManufacturingFiles(def *Definition, files map[string][]byte) *FabricationVerification {
-	return verifyManufacturingFilesWith(def, files, fabVerifyExpect{EdgeDraws: -1})
+	return verifyManufacturingFilesWith(def, files, fabVerifyExpect{})
 }
 
 func verifyManufacturingFilesWith(def *Definition, files map[string][]byte, expect fabVerifyExpect) *FabricationVerification {
@@ -90,11 +95,13 @@ func verifyManufacturingFilesWith(def *Definition, files map[string][]byte, expe
 	}
 	sort.Strings(names)
 	functions := map[string]string{}
+	images, drills := map[string]*fabImage{}, map[string][]fabBox{}
 	for _, name := range names {
 		body := files[name]
 		switch {
 		case strings.HasSuffix(name, ".gbr"):
-			metrics, issues := parseGerberForVerification(name, body, def.Board)
+			metrics, image, issues := parseGerberForVerification(name, body, def.Board)
+			images[name] = image
 			report.Files = append(report.Files, metrics)
 			functions[name] = metrics.FileFunction
 			for _, issue := range issues {
@@ -105,7 +112,8 @@ func verifyManufacturingFilesWith(def *Definition, files map[string][]byte, expe
 			report.Summary["flashes"] += metrics.Flashes
 			report.Summary["regions"] += metrics.Regions
 		case strings.HasSuffix(name, ".drl"):
-			metrics, issues := parseExcellonForVerification(name, body, def.Board)
+			metrics, boxes, issues := parseExcellonForVerification(name, body, def.Board)
+			drills[name] = boxes
 			report.Files = append(report.Files, metrics)
 			functions[name] = metrics.FileFunction
 			for _, issue := range issues {
@@ -141,9 +149,9 @@ func verifyManufacturingFilesWith(def *Definition, files map[string][]byte, expe
 			add("FAB_DRILL_FUNCTION", fmt.Sprintf("Drill program declares file function %q, want %s...", metrics.FileFunction, program.function), program.path)
 		}
 	}
-	expectedEdges := expect.EdgeDraws
-	if expectedEdges < 0 {
-		expectedEdges = expectedEdgeDrawCount(def)
+	expectedEdges := expectedEdgeDrawCount(def)
+	if expect.Edges != nil {
+		expectedEdges = contourSegmentCount(expect.Edges)
 	}
 	if edge := fileMetrics(report.Files, "gerbers/Edge_Cuts.gbr"); edge == nil || edge.Draws != expectedEdges {
 		actual := 0
@@ -164,6 +172,7 @@ func verifyManufacturingFilesWith(def *Definition, files map[string][]byte, expe
 			}
 		}
 	}
+	verifyFabGeometry(def, images, drills, expect, add)
 	verifyCopperNumbering(def, functions, add)
 	if report.Summary["draws"]+report.Summary["flashes"] == 0 {
 		add("FAB_NO_GEOMETRY", "Fabrication package contains no parsed drawing geometry")
@@ -195,7 +204,8 @@ func verifyCopperNumbering(def *Definition, functions map[string]string, add fun
 
 type fabricationParseIssue struct{ Code, Message string }
 
-func parseGerberForVerification(name string, body []byte, board Board) (FabricationFileMetrics, []fabricationParseIssue) {
+func parseGerberForVerification(name string, body []byte, board Board) (FabricationFileMetrics, *fabImage, []fabricationParseIssue) {
+	image := &fabImage{regions: map[int]*fabPath{}}
 	metrics := FabricationFileMetrics{Path: name, Kind: "gerber", Bytes: len(body)}
 	issues := []fabricationParseIssue{}
 	issue := func(code, message string) {
@@ -208,8 +218,9 @@ func parseGerberForVerification(name string, body []byte, board Board) (Fabricat
 	if !strings.HasSuffix(strings.TrimSpace(text), "M02*") {
 		issue("FAB_GERBER_EOF", "Gerber is missing M02 termination")
 	}
-	apertures := map[string]bool{}
+	apertures := map[string]fabBox{}
 	selected := ""
+	var path *fabPath
 	mode := ""
 	multiQuadrant := false
 	inRegion := false
@@ -233,7 +244,7 @@ func parseGerberForVerification(name string, body []byte, board Board) (Fabricat
 			}
 			inRegion = true
 			metrics.Regions++
-			haveCurrent = false
+			haveCurrent, path = false, nil
 			continue
 		case "G37*":
 			if !inRegion {
@@ -241,7 +252,11 @@ func parseGerberForVerification(name string, body []byte, board Board) (Fabricat
 			} else if haveCurrent && current != regionStart {
 				issue("FAB_GERBER_REGION_OPEN", fmt.Sprintf("Region contour does not close at %.6f,%.6f mm", float64(regionStart.XNM)/1e6, float64(regionStart.YNM)/1e6))
 			}
-			inRegion = false
+			if inRegion && path != nil {
+				image.regions[len(image.areas)] = path
+				image.areas = append(image.areas, path.outline())
+			}
+			inRegion, path = false, nil
 			continue
 		case "G01*", "G02*", "G03*":
 			mode = strings.TrimSuffix(line, "*")
@@ -259,8 +274,16 @@ func parseGerberForVerification(name string, body []byte, board Board) (Fabricat
 		}
 		if match := gerberAperturePattern.FindStringSubmatch(line); match != nil {
 			metrics.Apertures++
-			apertures[match[1]] = true
 			size, _ := strconv.ParseFloat(match[3], 64)
+			height := size
+			if match[4] != "" {
+				height, _ = strconv.ParseFloat(match[4], 64)
+			}
+			shape := fabBox{halfW: size * 5e5, halfH: height * 5e5}
+			if match[2] != "R" {
+				shape.corner = math.Min(shape.halfW, shape.halfH)
+			}
+			apertures[match[1]] = shape
 			if size <= 0 {
 				issue("FAB_GERBER_APERTURE", "Gerber declares a zero-size aperture D"+match[1])
 			}
@@ -268,13 +291,16 @@ func parseGerberForVerification(name string, body []byte, board Board) (Fabricat
 		}
 		if match := gerberSelectPattern.FindStringSubmatch(line); match != nil {
 			selected = match[1]
-			if !apertures[selected] {
+			if _, ok := apertures[selected]; !ok {
 				issue("FAB_GERBER_APERTURE", "Gerber selects undefined aperture D"+selected)
 			}
 			continue
 		}
 		match := gerberCoordPattern.FindStringSubmatch(line)
 		if match == nil {
+			if !gerberPassivePattern.MatchString(line) {
+				issue("FAB_GERBER_UNKNOWN", fmt.Sprintf("Gerber line %q is not understood, so the image cannot be checked", line))
+			}
 			continue
 		}
 		x, _ := strconv.ParseInt(match[1], 10, 64)
@@ -284,11 +310,18 @@ func parseGerberForVerification(name string, body []byte, board Board) (Fabricat
 		switch match[5] {
 		case "2":
 			metrics.Moves++
+			path = &fabPath{points: [][2]float64{{float64(x), float64(y)}}}
+			if !inRegion {
+				image.paths = append(image.paths, path)
+			}
 			if inRegion {
 				regionStart = end
 			}
 		case "3":
 			metrics.Flashes++
+			flash := apertures[selected]
+			flash.x, flash.y = float64(x), float64(y)
+			image.areas = append(image.areas, flash.outline())
 			if inRegion {
 				issue("FAB_GERBER_REGION", "Gerber flashes inside a region")
 			}
@@ -297,6 +330,18 @@ func parseGerberForVerification(name string, body []byte, board Board) (Fabricat
 			}
 		case "1":
 			metrics.Draws++
+			if haveCurrent && path != nil {
+				arc := mode == "G02" || mode == "G03"
+				if arc {
+					i, _ := strconv.ParseInt(match[3], 10, 64)
+					j, _ := strconv.ParseInt(match[4], 10, 64)
+					path.arc(len(path.points)-1, float64(current.XNM+i), float64(current.YNM+j), mode == "G02")
+				}
+				path.points = append(path.points, [2]float64{float64(x), float64(y)})
+				if !inRegion {
+					image.strokes = append(image.strokes, fabStroke{float64(current.XNM), float64(current.YNM), float64(x), float64(y), 2 * apertures[selected].halfW, arc})
+				}
+			}
 			if !haveCurrent {
 				issue("FAB_GERBER_MODE", "Gerber draws without a current point")
 			}
@@ -338,10 +383,11 @@ func parseGerberForVerification(name string, body []byte, board Board) (Fabricat
 	if metrics.FileFunction == "" {
 		issue("FAB_GERBER_FUNCTION", "Gerber is missing a %TF.FileFunction attribute")
 	}
-	return metrics, issues
+	return metrics, image, issues
 }
 
-func parseExcellonForVerification(name string, body []byte, board Board) (FabricationFileMetrics, []fabricationParseIssue) {
+func parseExcellonForVerification(name string, body []byte, board Board) (FabricationFileMetrics, []fabBox, []fabricationParseIssue) {
+	holes := []fabBox{}
 	metrics := FabricationFileMetrics{Path: name, Kind: "excellon", Bytes: len(body)}
 	issues := []fabricationParseIssue{}
 	text := strings.ReplaceAll(string(body), "\r", "")
@@ -351,7 +397,7 @@ func parseExcellonForVerification(name string, body []byte, board Board) (Fabric
 	if !strings.HasSuffix(strings.TrimSpace(text), "M30") {
 		issues = append(issues, fabricationParseIssue{"FAB_EXCELLON_EOF", "Excellon is missing M30 termination"})
 	}
-	tools := map[string]bool{}
+	tools := map[string]float64{}
 	selected := ""
 	inBounds := func(x, y float64) bool {
 		return x >= 0 && y >= 0 && x <= float64(board.WidthNM)/1e6 && y <= float64(board.HeightNM)/1e6
@@ -364,13 +410,14 @@ func parseExcellonForVerification(name string, body []byte, board Board) (Fabric
 		}
 		if match := drillToolPattern.FindStringSubmatch(line); match != nil {
 			key := strings.TrimLeft(match[1], "0")
-			tools[key] = true
+			size, _ := strconv.ParseFloat(match[2], 64)
+			tools[key] = size * 1e6
 			metrics.DrillTools++
 			continue
 		}
 		if match := drillSelectPattern.FindStringSubmatch(line); match != nil {
 			selected = strings.TrimLeft(match[1], "0")
-			if selected != "" && !tools[selected] {
+			if selected != "" && tools[selected] <= 0 {
 				issues = append(issues, fabricationParseIssue{"FAB_EXCELLON_TOOL", "Excellon selects an undefined drill tool"})
 			}
 			continue
@@ -384,6 +431,7 @@ func parseExcellonForVerification(name string, body []byte, board Board) (Fabric
 			y0, _ := strconv.ParseFloat(match[2], 64)
 			x1, _ := strconv.ParseFloat(match[3], 64)
 			y1, _ := strconv.ParseFloat(match[4], 64)
+			holes = append(holes, fabSlot(x0*1e6, y0*1e6, x1*1e6, y1*1e6, tools[selected]))
 			if !inBounds(x0, y0) || !inBounds(x1, y1) {
 				issues = append(issues, fabricationParseIssue{"FAB_EXCELLON_BOUNDS", fmt.Sprintf("Slot %.6f,%.6f-%.6f,%.6f mm is outside the native board", x0, y0, x1, y1)})
 			}
@@ -391,6 +439,9 @@ func parseExcellonForVerification(name string, body []byte, board Board) (Fabric
 		}
 		match := drillCoordPattern.FindStringSubmatch(line)
 		if match == nil {
+			if !drillPassivePattern.MatchString(line) {
+				issues = append(issues, fabricationParseIssue{"FAB_EXCELLON_UNKNOWN", fmt.Sprintf("Drill file line %q is not understood, so the holes cannot be checked", line)})
+			}
 			continue
 		}
 		metrics.Holes++
@@ -399,6 +450,7 @@ func parseExcellonForVerification(name string, body []byte, board Board) (Fabric
 		}
 		x, _ := strconv.ParseFloat(match[1], 64)
 		y, _ := strconv.ParseFloat(match[2], 64)
+		holes = append(holes, fabRound(x*1e6, y*1e6, tools[selected]))
 		if !inBounds(x, y) {
 			issues = append(issues, fabricationParseIssue{"FAB_EXCELLON_BOUNDS", fmt.Sprintf("Drill coordinate %.6f,%.6f mm is outside the native board", x, y)})
 		}
@@ -406,7 +458,7 @@ func parseExcellonForVerification(name string, body []byte, board Board) (Fabric
 	if metrics.FileFunction == "" {
 		issues = append(issues, fabricationParseIssue{"FAB_EXCELLON_FUNCTION", "Excellon is missing a TF.FileFunction header"})
 	}
-	return metrics, issues
+	return metrics, holes, issues
 }
 
 func verifyGerberJob(body []byte, files map[string][]byte, functions map[string]string) []fabricationParseIssue {
