@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math"
 	"math/big"
 	"sort"
@@ -1024,15 +1025,26 @@ func keysetFrom(c Collection, order []Order, values Record) *Filter {
 	return keysetFilter(c, &q, values)
 }
 
-// eachRoot reads the root records in order, in batches, on the tx's snapshot.
+// relBatchBytes bounds the rows of one larger root batch.
+const relBatchBytes = 8 << 20
+
+// eachRoot reads the root records in order, in batches, on the tx's snapshot. When
+// no index serves the order each batch reads every record left, so batches grow and
+// a long read takes a few passes instead of one per thousand rows.
 func eachRoot(tx transaction, c Collection, where *Filter, state *existsState, order []Order, fields []string, budget *relBudget, yield func(Record) (bool, error)) error {
 	var after Record
+	limit, grow := relBatch, plan(c, Query{Where: where, OrderBy: order}).Sort
 	for {
-		q := Query{Where: where, OrderBy: order, Select: fields, after: after, Limit: relBatch}
+		q := Query{Where: where, OrderBy: order, Select: fields, after: after, Limit: limit}
 		if after != nil {
 			q.Where = and(where, keysetFrom(c, order, after))
 		}
-		rows, e := tx.find(c, q, relBatch)
+		rows, e := tx.find(c, q, limit)
+		var known *Error
+		if limit > relBatch && errors.As(e, &known) && known.Code == "resource_limit" && state.failure() == nil {
+			limit, grow = relBatch, false
+			continue
+		}
 		if e == nil {
 			e = state.failure()
 		}
@@ -1048,8 +1060,16 @@ func eachRoot(tx transaction, c Collection, where *Filter, state *existsState, o
 				return e
 			}
 		}
-		if len(rows) < relBatch {
+		if len(rows) < limit {
 			return nil
+		}
+		if grow {
+			size := 0
+			for _, r := range rows {
+				size += retainedBytes(r) + 16
+			}
+			room := min(relBatchBytes, (relationalRetained-budget.retained)/4)
+			limit = max(relBatch, min(4*limit, room/(size/len(rows))))
 		}
 		last := rows[len(rows)-1]
 		after = Record{}
@@ -1913,11 +1933,14 @@ func executeRelatedReadMode(tx transaction, c Collection, r Request, key []byte,
 	where := r.Where
 	stream := Query{OrderBy: r.OrderBy}
 	var resume *Filter
+	// Only match decides a parent by its related records. Without it the page stops
+	// early and the total is an ordinary count.
+	countHere := r.Count && r.Match != nil
 	if after != nil {
 		// A total counts the parents before the cursor too, so only then is the
 		// resume position tested row by row.
 		resume = keysetFilter(c, &stream, after)
-		if !r.Count {
+		if !countHere {
 			where, resume = and(where, resume), nil
 		}
 	}
@@ -1957,7 +1980,7 @@ func executeRelatedReadMode(tx transaction, c Collection, r Request, key []byte,
 		}
 		if !onPage {
 			more = true
-			return r.Count, nil
+			return countHere, nil
 		}
 		output := parent
 		if len(r.Select) > 0 {
@@ -1970,7 +1993,7 @@ func executeRelatedReadMode(tx transaction, c Collection, r Request, key []byte,
 				return false, fail("resource_limit", "one record exceeds 4 MiB; lower the limit or select fewer fields")
 			}
 			more = true
-			return r.Count, nil
+			return countHere, nil
 		}
 		size += n
 		records = append(records, output)
@@ -1981,8 +2004,14 @@ func executeRelatedReadMode(tx transaction, c Collection, r Request, key []byte,
 		return nil, e
 	}
 	result := map[string]any{"records": records, "hasMore": more}
-	if r.Count {
+	if countHere || r.Count && after == nil && !more {
 		result["total"] = strconv.Itoa(matched)
+	} else if r.Count {
+		v, e := execute(tx, "count", Request{Collection: c.Name, Query: Query{Where: r.Where}}, key)
+		if e != nil {
+			return nil, e
+		}
+		result["total"] = v.(map[string]any)["count"]
 	}
 	if more && last != nil {
 		result["nextCursor"] = relCursor(c, r, last, key)
@@ -2082,7 +2111,7 @@ func relAggregateInput(tx transaction, c Collection, r *Request, budget *relBudg
 		},
 		finish: p.finish,
 		stream: func(yield func(Record) (bool, error)) error {
-			return relStream(tx, c, req, alias, state, p, budget, nil, false, yield)
+			return relStream(tx, c, req, alias, state, p, budget, nil, true, yield)
 		},
 	}, nil
 }
@@ -2161,7 +2190,7 @@ func relBranches(tx transaction, r *Request, budget *relBudget) (*relAggInput, e
 				if stopped {
 					return nil
 				}
-				e := relStream(tx, b.c, b.req, b.alias, b.state, b.p, budget, nil, false, func(row Record) (bool, error) {
+				e := relStream(tx, b.c, b.req, b.alias, b.state, b.p, budget, nil, true, func(row Record) (bool, error) {
 					out := project(row, b.names)
 					if len(r.Distinct) > 0 {
 						key := string(marshal(project(out, r.Distinct)))
