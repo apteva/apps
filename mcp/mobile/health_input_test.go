@@ -362,6 +362,12 @@ func TestStreamRecoversWhenPhoneLinkBreaks(t *testing.T) {
 	n := attempts
 	mu.Unlock()
 	time.Sleep(50 * time.Millisecond)
+	// Let the recovery goroutine finish before the test restores its settings.
+	for recovering := true; recovering && time.Now().Before(deadline.Add(2*time.Second)); time.Sleep(time.Millisecond) {
+		st.mu.Lock()
+		recovering = st.recovering
+		st.mu.Unlock()
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if attempts > n+1 {

@@ -66,8 +66,32 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	}
 	return b.Buffer.Write(p)
 }
+
+// commandLimit bounds one device command. Copying an app of up to 512 MB over
+// USB takes longer, so installs raise it through withCommandLimit.
+var commandLimit = 45 * time.Second
+
+const installLimit = 10 * time.Minute
+
+type commandLimitKey struct{}
+
+func withCommandLimit(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, commandLimitKey{}, d)
+}
+
+// isFileInstall reports an install of a runner file, as opposed to a store
+// install, which only taps Install on the phone.
+func isFileInstall(tool string, args map[string]any) bool {
+	source := str(args, "source")
+	return tool == "mobile_app" && str(args, "action") == "install" && (source == "" || source == "artifact")
+}
+
 func runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	limit := commandLimit
+	if d, ok := ctx.Value(commandLimitKey{}).(time.Duration); ok {
+		limit = d
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	var out limitedBuffer
@@ -92,6 +116,7 @@ type drivers struct {
 	commandInput func(context.Context, []byte, string, ...string) ([]byte, error)
 	http         *http.Client
 	helperMu     sync.Mutex
+	helpers      sync.Map // serials that have this version's helper jar
 	ios          iosRunners
 }
 
@@ -631,11 +656,11 @@ func (d *drivers) adbAction(ctx context.Context, s Session, action string, args 
 		if e != nil {
 			return nil, e
 		}
-		obs, e := d.Observe(ctx, s, false)
+		width, height, e := d.screenSize(ctx, s)
 		if e != nil {
 			return nil, e
 		}
-		command = []string{"input", action, strconv.Itoa(int(x * float64(obs.Width-1))), strconv.Itoa(int(y * float64(obs.Height-1)))}
+		command = []string{"input", action, strconv.Itoa(int(x * float64(width-1))), strconv.Itoa(int(y * float64(height-1)))}
 		if action == "swipe" {
 			tx, e := coord(args, "to_x")
 			if e != nil {
@@ -645,7 +670,7 @@ func (d *drivers) adbAction(ctx context.Context, s Session, action string, args 
 			if e != nil {
 				return nil, e
 			}
-			command = append(command, strconv.Itoa(int(tx*float64(obs.Width-1))), strconv.Itoa(int(ty*float64(obs.Height-1))), "400")
+			command = append(command, strconv.Itoa(int(tx*float64(width-1))), strconv.Itoa(int(ty*float64(height-1))), "400")
 		}
 	case "text":
 		if boolean(args, "replace") {
@@ -660,10 +685,8 @@ func (d *drivers) adbAction(ctx context.Context, s Session, action string, args 
 		if len(text) == 0 || len(text) > 8192 {
 			return nil, problem("invalid_argument", "ADB text requires 1-8192 bytes")
 		}
-		for _, r := range text {
-			if r < 32 || r > 126 || r == '%' {
-				return nil, problem("unsupported", "ADB typing supports printable ASCII excluding %. For other text use replace=true (verified set-text, any Unicode) or Appium.")
-			}
+		if !asciiInput(text) {
+			return d.adbAppendText(ctx, s, text)
 		}
 		command = []string{"input", "text", strings.ReplaceAll(text, " ", "%s")}
 	case "key":
@@ -684,6 +707,28 @@ func (d *drivers) adbAction(ctx context.Context, s Session, action string, args 
 		return nil, problem("infrastructure_error", "Android rejected the action; verify the target app is installed and the phone is unlocked")
 	}
 	return map[string]any{"ok": true}, nil
+}
+
+var displaySizePattern = regexp.MustCompile(`\bcur=(\d{2,5})x(\d{2,5})\b`)
+
+// screenSize is the phone's current size in input coordinates, rotation
+// included. Asking the window manager takes a fraction of a screenshot, which
+// stays the fallback for phones that report it differently.
+func (d *drivers) screenSize(ctx context.Context, s Session) (int, int, error) {
+	out, err := d.shell(ctx, s.Device.UDID, "dumpsys", "window", "displays")
+	if err == nil {
+		// The main display is listed first.
+		if m := displaySizePattern.FindSubmatch(out); m != nil {
+			w, _ := strconv.Atoi(string(m[1]))
+			h, _ := strconv.Atoi(string(m[2]))
+			return w, h, nil
+		}
+	}
+	if ctx.Err() != nil {
+		return 0, 0, ctx.Err()
+	}
+	obs, err := d.Observe(ctx, s, false)
+	return obs.Width, obs.Height, err
 }
 
 func (d *drivers) installPath(raw string, v Device) (string, error) {
@@ -742,6 +787,7 @@ func (d *drivers) App(ctx context.Context, s Session, action string, args map[st
 		if e != nil {
 			return nil, e
 		}
+		ctx = withCommandLimit(ctx, installLimit)
 		if s.Device.Driver == driverXCTest {
 			return d.xctestApp(ctx, s, "install", "", p)
 		}

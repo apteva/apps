@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.15.0 — 2026-12-23
+
+Recordings
+- A copy to Storage interrupted by a restart is retried, automatically or with
+  `mobile_record(action=upload)`; it used to stay at `uploading` for good.
+  Failed copies keep being retried, up to 6 hours apart, instead of stopping
+  after five attempts. The oldest uncopied recordings go first.
+- The runner keeps a recording for 7 days once Storage has it, and for 30 days
+  otherwise. With less than 1 GB free, uncopied recordings older than 7 days
+  are removed, oldest first.
+- Downloads and Storage copies from a runner are no longer cut off after 165
+  seconds; they end only when the reader stops for a minute.
+- The time allowed to finish an Android recording grows with its length. If it
+  still runs out, or the runner stops, the video is kept as captured.
+- Closing a session waits for the capture to stop, not for encoding, so the
+  phone is free sooner.
+
+Sessions and phones
+- Installing a runner file may take 10 minutes instead of 45 seconds.
+- Live video retries when its first start fails, and the phone stops encoding
+  10 seconds after the last viewer leaves.
+- `mobile_device` clean and verify_clean keep what other projects' baselines
+  recorded on a shared phone, and files from before the newest baseline.
+  clear_data refuses apps known only from another project's baseline.
+- `assert_text` and `wait_for_text` find text containing `&`, `<`, `>` or `"`.
+- On ADB phones `mobile_action(text)` adds accents, `%` and other scripts to the
+  end of a focused regular text field and checks the result. Password fields
+  still accept plain characters only; use `secure_text`.
+- Taps and gestures ask the phone for its screen size instead of taking a
+  screenshot, and the helper file is copied to a phone once.
+- Test-step screenshots are deleted after 30 days; reports stay.
+
+Panel
+- Reopening the panel returns to the open session.
+- An unreachable runner is shown as such, not as "No devices connected", and
+  the message disappears when it is back.
+- "Live" shows only while the screen is live.
+- Taps and keys no longer reload every list or take a second screenshot.
+
 ## 0.14.1 — 2026-12-20
 
 - Android replacement and clear checks preserve nonempty text when the hint

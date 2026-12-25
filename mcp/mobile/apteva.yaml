@@ -1,8 +1,10 @@
 schema: apteva-app/v1
 name: mobile
 display_name: Mobile
-version: 0.14.1
+version: 0.15.0
 description: |
+  v0.15.0 retries interrupted Storage copies and keeps uncopied recordings longer, lets long recordings, downloads and app installs finish, stops live video nobody watches, protects other projects' setup when cleaning a shared phone, types accents on Android and makes taps faster. Upgrade the runner together with the app.
+
   v0.14.1 preserves real Android field text during replacement and clear
   checks when an editor still reports a visible placeholder. Use Computer
   0.22.2+ for the same check during native typing.

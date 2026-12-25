@@ -43,6 +43,9 @@ type Baseline struct {
 	// SharedFilesAdded counts files on shared storage (outside Android/) newer
 	// than a stored baseline. Set only when comparing against one.
 	SharedFilesAdded int `json:"shared_files_added,omitempty"`
+	// borrowed are apps only another project's baseline has: kept when
+	// cleaning, but not reported when they are gone.
+	borrowed map[string]bool
 }
 
 const baselineCoverage = 2
@@ -84,7 +87,7 @@ func (e *engine) deviceTool(ctx context.Context, s Session, args map[string]any)
 		b, err := e.baseline(s)
 		return map[string]any{"baseline": b}, err
 	case "verify_clean":
-		b, err := e.baseline(s)
+		b, _, err := e.sharedBaseline(s)
 		if err != nil {
 			return nil, err
 		}
@@ -100,13 +103,111 @@ func (e *engine) deviceTool(ctx context.Context, s Session, args map[string]any)
 		if !boolean(args, "confirm") {
 			return nil, problem("invalid_argument", "clean uninstalls apps, deletes files and resets settings added since the baseline; pass confirm=true")
 		}
-		b, err := e.baseline(s)
+		own, err := e.baseline(s)
 		if err != nil {
 			return nil, err
 		}
-		return e.drivers.cleanPhone(ctx, s.Device.UDID, b, args)
+		b, others, err := e.sharedBaseline(s)
+		if err != nil {
+			return nil, err
+		}
+		// Data may be cleared only for apps in this project's own baseline.
+		if raw, ok := args["clear_data"].([]any); ok {
+			for _, v := range raw {
+				p, _ := v.(string)
+				if slicesContains(b.Apps, p) && !slicesContains(own.Apps, p) {
+					return nil, problem("forbidden", "clear_data names an app that belongs to another project's baseline")
+				}
+			}
+		}
+		out, err := e.drivers.cleanPhone(ctx, s.Device.UDID, b, args)
+		if report, ok := out.(map[string]any); ok && others > 0 {
+			report["shared_note"] = "This phone also has baselines from other projects. What they recorded, and files from before the newest baseline, were kept."
+		}
+		return out, err
 	}
 	return nil, problem("invalid_argument", "action must be baseline_capture, baseline_get, clean, verify_clean or wake")
+}
+
+// sharedBaseline is the session project's baseline widened by what other
+// projects recorded on the same phone, so cleaning for one project never
+// removes what another set up. It also returns how many others there are.
+func (e *engine) sharedBaseline(s Session) (Baseline, int, error) {
+	own, err := e.baseline(s)
+	if err != nil {
+		return own, 0, err
+	}
+	rows, err := e.db.Query(`SELECT baseline_json FROM mobile_baselines WHERE device_id=? AND project_id<>?`, s.DeviceID, s.ProjectID)
+	if err != nil {
+		return own, 0, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var raw string
+		var other Baseline
+		if err := rows.Scan(&raw); err != nil {
+			return own, 0, err
+		}
+		if err := json.Unmarshal([]byte(raw), &other); err != nil {
+			return own, 0, err
+		}
+		own = widenBaseline(own, other)
+		n++
+	}
+	return own, n, rows.Err()
+}
+
+// widenBaseline accepts everything either baseline has. Single values
+// (settings, lock, VPN app) come from the newer one, which saw the phone last.
+func widenBaseline(b, other Baseline) Baseline {
+	otherTime := other.PhoneTime
+	if at, err := time.Parse(time.RFC3339, other.CapturedAt); otherTime == 0 && err == nil {
+		otherTime = at.Unix()
+	}
+	newer := otherTime > b.PhoneTime
+	union := func(x, y []string) []string { return append(append([]string{}, x...), added(x, y)...) }
+	borrowed := map[string]bool{}
+	for a := range b.borrowed {
+		borrowed[a] = true
+	}
+	for _, a := range added(b.Apps, other.Apps) {
+		borrowed[a] = true
+	}
+	b.borrowed = borrowed
+	b.Apps = union(b.Apps, other.Apps)
+	b.Accounts = union(b.Accounts, other.Accounts)
+	b.Downloads, b.Screenshots = max(b.Downloads, other.Downloads), max(b.Screenshots, other.Screenshots)
+	if newer && b.PhoneTime > 0 {
+		b.PhoneTime = otherTime
+		if len(other.Settings) > 0 {
+			b.Settings = other.Settings
+		}
+	}
+	if other.Coverage < baselineCoverage || b.Coverage < baselineCoverage {
+		// One of them never recorded the fields below, so nothing can tell
+		// which of those settings it relies on. Leave them alone.
+		b.Coverage = 0
+		return b
+	}
+	b.WifiNetworks = union(b.WifiNetworks, other.WifiNetworks)
+	b.Accessibility = union(b.Accessibility, other.Accessibility)
+	b.NotificationListeners = union(b.NotificationListeners, other.NotificationListeners)
+	b.DeviceAdmins = union(b.DeviceAdmins, other.DeviceAdmins)
+	b.BluetoothBonded = max(b.BluetoothBonded, other.BluetoothBonded)
+	b.VPNActive, b.Users = max(b.VPNActive, other.VPNActive), max(b.Users, other.Users)
+	if newer {
+		b.Lock, b.AlwaysOnVPN = other.Lock, other.AlwaysOnVPN
+	}
+	perms := map[string][]string{}
+	for p, v := range b.Permissions {
+		perms[p] = v
+	}
+	for p, v := range other.Permissions {
+		perms[p] = union(perms[p], v)
+	}
+	b.Permissions = perms
+	return b
 }
 
 func (e *engine) baseline(s Session) (Baseline, error) {
@@ -362,7 +463,7 @@ func compareBaseline(want, got Baseline) []map[string]any {
 	known := map[string]bool{}
 	for _, a := range want.Apps {
 		known[a] = true
-		if !have[a] {
+		if !have[a] && !want.borrowed[a] {
 			diff = append(diff, map[string]any{"kind": "app_missing", "app_id": a})
 		}
 	}

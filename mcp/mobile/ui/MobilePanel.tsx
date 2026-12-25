@@ -56,6 +56,8 @@ export default function MobilePanel({ projectId }: Props) {
   const [plan, setPlan] = useState(sample);
   const [selectedRun, setSelectedRun] = useState("");
   const [error, setError] = useState("");
+  const [offline, setOffline] = useState("");
+  const [videoState, setVideoState] = useState<VideoState>("connecting");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -66,6 +68,8 @@ export default function MobilePanel({ projectId }: Props) {
   const [powerError, setPowerError] = useState("");
   const connection = useRef<AbortController | null>(null);
   const pointer = useRef<{ x: number; y: number } | null>(null);
+  const restored = useRef(false);
+  const lastFrame = useRef(0);
 
   const call = useCallback(async (tool: string, args: Record<string, unknown> = {}, signal?: AbortSignal) => {
     const response = await fetch(`${API}/call?project_id=${encodeURIComponent(projectId)}`, {
@@ -95,6 +99,12 @@ export default function MobilePanel({ projectId }: Props) {
       call("mobile_devices", {}, signal), call("mobile_session", { action: "list" }, signal), call("mobile_test_get", {}, signal), call("mobile_record", { action: "list", limit: 100 }, signal),
     ]);
     if (signal?.aborted) return;
+    // The first answer after opening the panel brings back a session that is
+    // still open, so a reload does not hide it behind "Open session".
+    const open = restored.current ? undefined : (active.sessions || []).find((s: Session) => s.status === "active" && s.expires_at > Date.now() / 1000) || (active.sessions || []).find((s: Session) => s.status === "paused");
+    restored.current = true;
+    if (open) { setSelected(open.device_id); setSessionID(open.id); setLive(open.status === "active"); }
+    setOffline(message => { if (message) setError(current => current === message ? "" : current); return ""; });
     setDevices(inventory.devices || []); setDiagnostics(inventory.diagnostics || []);
     setSessions(active.sessions || []); setRuns(history.runs || []); setRecordings(videos.recordings || []);
     setSelected(current => current || inventory.devices?.[0]?.id || "");
@@ -102,12 +112,13 @@ export default function MobilePanel({ projectId }: Props) {
   }, [call]);
 
   useEffect(() => {
+    restored.current = false; setOffline(""); setError("");
     setSessionID(""); setImage(""); setSource(""); setSelected(""); setSelectedRun(""); setLive(false); setLoading(true);setPendingConnection(false);
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try { await refresh(abort.signal); }
-      catch (e) { if (!abort.signal.aborted) { setError((e as Error).message); setLoading(false); } }
+      catch (e) { if (!abort.signal.aborted) { setOffline((e as Error).message); setLoading(false); } }
       if (!abort.signal.aborted) timer = setTimeout(poll, 6000);
     };
     void poll();
@@ -125,6 +136,7 @@ export default function MobilePanel({ projectId }: Props) {
   const caps = device?.capabilities || session?.device.capabilities || [];
   const videoCapable = !!session && session.device.platform === "android" && session.device.driver === "adb" && typeof VideoDecoder !== "undefined";
   const showVideo = videoCapable && view === "video";
+  const screenLive = showVideo ? videoState === "live" : !!image;
   const canSetPower = active && session?.device.capabilities.includes("keep_awake");
   const powerAlways = power?.scope === "always";
   const powerEnabled = power?.keep_awake ?? power?.keep_awake_while_charging ?? false;
@@ -161,6 +173,7 @@ export default function MobilePanel({ projectId }: Props) {
   const observe = useCallback(async (includeSource = false, signal?: AbortSignal) => {
     const obs = await call("mobile_observe", { session_id: sessionID, source: includeSource }, signal);
     if (signal?.aborted) return;
+    lastFrame.current = Date.now();
     setImage(`data:${obs.mime_type};base64,${obs.image_base64}`);
     if (includeSource) setSource(obs.source || "No UI source returned.");
   }, [call, sessionID]);
@@ -173,16 +186,20 @@ export default function MobilePanel({ projectId }: Props) {
       catch (e) { if (!abort.signal.aborted) { setError((e as Error).message); setLive(false); } }
       if (!abort.signal.aborted) timer = setTimeout(poll, 1500);
     };
-    void poll();
+    // An action has just fetched its own screenshot; do not take another at once.
+    timer = setTimeout(poll, Math.max(0, lastFrame.current + 1500 - Date.now()));
     return () => { abort.abort(); clearTimeout(timer); };
   }, [live, active, busy, tab, observe, showVideo]);
 
-  async function perform(fn: () => Promise<void>) {
+  async function perform(fn: () => Promise<void>, reload = true) {
     if (busy) return;
     setBusy(true); setError(""); setNotice("");
-    try { await fn(); await refresh(); } catch (e) { setError((e as Error).message); }
+    try { await fn(); if (reload) await refresh(); } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
+  // Touches, keys and screenshots change nothing in the lists, which refresh
+  // on their own every few seconds; reloading them would only delay the next tap.
+  const control = (fn: () => Promise<void>) => perform(fn, false);
   async function act(action: string, args: Record<string, unknown> = {}) {
     await call("mobile_action", { ...args, session_id: sessionID, action });
     if (!showVideo) await observe();
@@ -212,7 +229,7 @@ export default function MobilePanel({ projectId }: Props) {
   }
   function selectDevice(id: string) {
     setPendingConnection(false);
-    setSelected(id);
+    setSelected(id); lastFrame.current = 0;
     const existing = sessions.find(s => s.device_id === id && ["active", "paused", "cleanup_failed"].includes(s.status));
     setSessionID(existing?.id || ""); setImage(""); setSource(""); setLive(existing?.status === "active");
     if (devices.find(d => d.id === id)?.driver !== "appium") setMode("screen");
@@ -251,6 +268,8 @@ export default function MobilePanel({ projectId }: Props) {
       <button type="button" aria-label="Dismiss error" className="shrink-0 hover:underline" onClick={() => setError("")}>Dismiss</button>
     </div>}
 
+    {offline && offline !== error && <div role="alert" className="shrink-0 border-b border-warn/30 bg-warn/10 px-4 py-2 text-xs text-warn">{offline}. Trying again every few seconds{devices.length > 0 ? "; what you see may be out of date" : ""}.</div>}
+
     {notice && <div role="status" className="shrink-0 flex items-start justify-between gap-3 border-b border-border bg-bg-input px-4 py-2 text-xs text-text-muted">
       <span>{notice}</span>
       {connecting && <button type="button" className="shrink-0 hover:underline" onClick={() => { connection.current?.abort(); setNotice("Connection cancelled. Runner preparation may finish in the background."); }}>Cancel connection</button>}
@@ -265,7 +284,11 @@ export default function MobilePanel({ projectId }: Props) {
         </div>
         <div className="flex-1 min-h-0 overflow-auto">
           {loading && <p className="p-3 text-xs text-text-muted">Discovering devices…</p>}
-          {!loading && devices.length === 0 && <div className="p-3 space-y-3 text-xs text-text-muted">
+          {!loading && devices.length === 0 && offline && <div className="p-3 space-y-3 text-xs text-text-muted">
+            <p>Can’t reach your phones right now.</p>
+            <p>Check that the computer running Mobile’s runner is on and connected. Phones appear here once it answers.</p>
+          </div>}
+          {!loading && devices.length === 0 && !offline && <div className="p-3 space-y-3 text-xs text-text-muted">
             <p>No devices connected.</p>
             <p>Connect an Android phone or register an iPhone to get started.</p>
             <button type="button" className={buttonClass} onClick={() => setTab("setup")}>View setup</button>
@@ -340,7 +363,7 @@ export default function MobilePanel({ projectId }: Props) {
               <p className="text-xs text-text-dim">Sessions are exclusive. Closing a session preserves app data.</p></>}
             </div>
           </div> : <>
-            <form className="shrink-0 px-4 py-3 border-b border-border flex items-center gap-2" onSubmit={e => { e.preventDefault(); void perform(() => act("navigate", { url })); }}>
+            <form className="shrink-0 px-4 py-3 border-b border-border flex items-center gap-2" onSubmit={e => { e.preventDefault(); void control(() => act("navigate", { url })); }}>
               <input className={`${inputClass} flex-1 min-w-0 mt-0`} aria-label="Website URL" placeholder="https://example.com" value={url} onChange={e => setURL(e.target.value)} />
               <button type="submit" className={primaryButtonClass} disabled={busy || !url}>Open URL</button>
             </form>
@@ -348,7 +371,7 @@ export default function MobilePanel({ projectId }: Props) {
               <section className="flex-1 min-w-0 p-4 bg-bg-input flex flex-col" aria-label="Device screen">
                 <div className="flex items-center gap-2 text-xs mb-4">
                   <h2 className={sectionTitleClass}>Screen</h2>
-                  <StatusDot variant={live ? "live" : "muted"}>{live ? "Live" : "Paused"}</StatusDot>
+                  <StatusDot variant={live && screenLive ? "live" : "muted"}>{!live ? "Paused" : screenLive ? "Live" : videoState === "reconnecting" && showVideo ? "Reconnecting" : "Connecting"}</StatusDot>
                   {videoCapable && <select className="bg-bg-input border border-border rounded px-1 py-0.5 text-xs text-text" aria-label="Screen view" value={view} onChange={e => setView(e.target.value as "video" | "screenshots")}>
                     <option value="video">Live video</option>
                     <option value="screenshots">Screenshots</option>
@@ -357,7 +380,7 @@ export default function MobilePanel({ projectId }: Props) {
                   <button type="button" className={`${buttonClass} ml-auto`} onClick={() => setLive(!live)}>{live ? "Pause" : "Resume"}</button>
                 </div>
                 <div className="flex-1 flex items-center justify-center">
-                  {showVideo ? (live ? <LiveVideo key={sessionID} sessionID={sessionID} call={call} label={`Screen of ${session?.device.name}`} onUnavailable={message => { setView("screenshots"); setNotice(`Live video unavailable: ${message} Showing screenshots.`); }} /> : <p className="py-12 text-sm text-text-muted">Video paused.</p>)
+                  {showVideo ? (live ? <LiveVideo key={sessionID} sessionID={sessionID} call={call} label={`Screen of ${session?.device.name}`} onState={setVideoState} onUnavailable={message => { setView("screenshots"); setNotice(`Live video unavailable: ${message} Showing screenshots.`); }} /> : <p className="py-12 text-sm text-text-muted">Video paused.</p>)
                   : image ? <img
                     src={image}
                     alt={`Screen of ${session?.device.name}`}
@@ -365,12 +388,12 @@ export default function MobilePanel({ projectId }: Props) {
                     style={{ maxHeight: "min(55vh, 640px)", maxWidth: "100%", width: "auto", height: "auto", touchAction: "none", cursor: "crosshair" }}
                     draggable={false}
                     onPointerDown={e => { if (busy) return; e.currentTarget.setPointerCapture(e.pointerId); pointer.current = position(e); }}
-                    onPointerUp={e => { const start = pointer.current; pointer.current = null; if (!start || busy) return; const end = position(e); void perform(() => Math.hypot(end.x - start.x, end.y - start.y) > 0.04 ? act("swipe", { ...start, to_x: end.x, to_y: end.y }) : act("tap", end)); }}
+                    onPointerUp={e => { const start = pointer.current; pointer.current = null; if (!start || busy) return; const end = position(e); void control(() => Math.hypot(end.x - start.x, end.y - start.y) > 0.04 ? act("swipe", { ...start, to_x: end.x, to_y: end.y }) : act("tap", end)); }}
                     onPointerCancel={() => { pointer.current = null; }}
                   /> : <p className="py-12 text-sm text-text-muted">Waiting for the first frame…</p>}
                 </div>
                 <div className="shrink-0 flex justify-center gap-2 mt-4">
-                  {["back", "home", "enter"].map(key => <button type="button" className={buttonClass} key={key} disabled={busy} onClick={() => void perform(() => act("key", { key }))}>{key === "back" ? "Back" : key === "home" ? "Home" : "Enter"}</button>)}
+                  {["back", "home", "enter"].map(key => <button type="button" className={buttonClass} key={key} disabled={busy} onClick={() => void control(() => act("key", { key }))}>{key === "back" ? "Back" : key === "home" ? "Home" : "Enter"}</button>)}
                 </div>
               </section>
 
@@ -400,7 +423,7 @@ export default function MobilePanel({ projectId }: Props) {
                 </section>}
                 <section>
                   <h2 className={`${sectionTitleClass} mb-3`}>Input</h2>
-                  <form className="space-y-2" onSubmit={e => { e.preventDefault(); void perform(async () => { await act("text", { text }); setText(""); }); }}>
+                  <form className="space-y-2" onSubmit={e => { e.preventDefault(); void control(async () => { await act("text", { text }); setText(""); }); }}>
                     <label className={labelClass}>Focused field
                       <input className={inputClass} aria-label="Text to type" type="password" autoComplete="off" value={text} onChange={e => setText(e.target.value)} placeholder="Text to enter" />
                     </label>
@@ -459,15 +482,15 @@ export default function MobilePanel({ projectId }: Props) {
                 <section className="border-t border-border pt-4 space-y-3">
                   <h2 className={sectionTitleClass}>Inspect</h2>
                   <div className="flex gap-2 flex-wrap">
-                    <button type="button" className={buttonClass} disabled={busy} onClick={() => void perform(() => observe())}>Screenshot</button>
-                    <button type="button" className={buttonClass} disabled={busy} onClick={() => void perform(() => observe(true))}>UI source</button>
+                    <button type="button" className={buttonClass} disabled={busy} onClick={() => void control(() => observe())}>Screenshot</button>
+                    <button type="button" className={buttonClass} disabled={busy} onClick={() => void control(() => observe(true))}>UI source</button>
                   </div>
                   {source && <pre className="text-xs text-text-muted bg-bg-input border border-border rounded p-2 max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono">{source}</pre>}
                 </section>
               </aside>
             </div>
           </>}
-        </> : <div className="p-8 text-text-muted text-sm text-center mt-12">{loading ? "Discovering devices…" : "Connect a device, then select it on the left."}</div>}
+        </> : <div className="p-8 text-text-muted text-sm text-center mt-12">{loading ? "Discovering devices…" : offline ? "Waiting for the phone runner…" : "Connect a device, then select it on the left."}</div>}
       </main>
     </div>}
 
@@ -595,7 +618,7 @@ export default function MobilePanel({ projectId }: Props) {
             <li>Android standard quality uses adb. Install scrcpy 2.1+ for full-resolution recording with audio (Android 11+).</li>
             <li>iPhone recording captures over USB on the Mac running Mobile, with audio. Allow Camera access for that app the first time. Appium setups can also record standard quality.</li>
             <li>iOS Simulators record at full resolution without audio, handy for store previews at exact device sizes.</li>
-            <li>Install ffmpeg on the runner to export clips and read video details. Runner copies are kept for 7 days; Storage copies in /.mobile/ stay.</li>
+            <li>Install ffmpeg on the runner to export clips and read video details. Runner copies are kept for 7 days once Storage has them, otherwise for 30 days; Storage copies in /.mobile/ stay.</li>
           </ul>
         </section>
         <section className="border-t border-border pt-5 space-y-3">
@@ -603,7 +626,7 @@ export default function MobilePanel({ projectId }: Props) {
           {diagnostics.map((hint, i) => <p className="text-sm text-text-muted" key={i}>{hint}</p>)}
           <p className="text-xs text-text-dim">Configure runner_url, runner_token, ios_team_id, appium_url, devices_json and the artifact directory in the app’s settings. Runner commands and examples are in the app README.</p>
         </section>
-        <p className="border-t border-border pt-4 text-xs text-text-dim">Use dedicated test devices and accounts. Phones retain application state. Live view uses screenshot polling.</p>
+        <p className="border-t border-border pt-4 text-xs text-text-dim">Use dedicated test devices and accounts. Phones retain application state. Android phones show live video when scrcpy is installed on the runner; others use screenshots.</p>
       </div>
     </main>}
   </div>;
@@ -741,14 +764,16 @@ function HealthLine({ health, detailed = false }: { health: Health; detailed?: b
 // LiveVideo plays a session's H.264 stream with WebCodecs and sends touches
 // back on the same socket. Frames carry scrcpy's 12-byte header: bit 63 marks
 // session metadata, bit 62 codec config (SPS/PPS), bit 61 a key frame.
-function LiveVideo({ sessionID, call, label, onUnavailable }: { sessionID: string; call: Call; label: string; onUnavailable: (message: string) => void }) {
+type VideoState = "connecting" | "live" | "reconnecting";
+function LiveVideo({ sessionID, call, label, onState, onUnavailable }: { sessionID: string; call: Call; label: string; onState: (state: VideoState) => void; onUnavailable: (message: string) => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const socket = useRef<WebSocket | null>(null);
   const down = useRef(false);
-  const [state, setState] = useState<"connecting" | "live" | "reconnecting">("connecting");
+  const [state, setState] = useState<VideoState>("connecting");
   const [inputError, setInputError] = useState("");
   const unavailable = useRef(onUnavailable);
   unavailable.current = onUnavailable;
+  useEffect(() => { onState(state); if (state === "live") setInputError(""); }, [state, onState]);
 
   useEffect(() => {
     let closed = false, token = "", attempt = 0, needKey = true, codec = "";
@@ -814,7 +839,7 @@ function LiveVideo({ sessionID, call, label, onUnavailable }: { sessionID: strin
       ws.onopen = () => { attempt = 0; };
       ws.onmessage = ev => {
         if (typeof ev.data === "string") {
-          try { const m = JSON.parse(ev.data); if (m.type === "error") setInputError(m.error); if (m.type === "reconnecting") { setState("reconnecting"); setInputError(""); } } catch { /* ignore */ }
+          try { const m = JSON.parse(ev.data); if (m.type === "error") setInputError(m.error); if (m.type === "reconnecting") setState("reconnecting"); } catch { /* ignore */ }
           return;
         }
         packet(new Uint8Array(ev.data as ArrayBuffer));

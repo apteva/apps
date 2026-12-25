@@ -54,6 +54,77 @@ func (d *drivers) adbReplaceText(ctx context.Context, s Session, args map[string
 	return d.verifyReplacement(ctx, s, pkg, resource, text, kind, bounds)
 }
 
+// adbAppendText adds text that `input text` cannot type (accents, other
+// scripts, %) to the end of the focused field, through accessibility, and
+// checks the result.
+func (d *drivers) adbAppendText(ctx context.Context, s Session, text string) (any, error) {
+	refuse := func(message string) error { return problem("unsupported", message) }
+	for _, r := range text {
+		if r < 32 || r == 127 {
+			return nil, refuse("text cannot contain line breaks or other control characters; use the enter key")
+		}
+	}
+	obs, err := d.SourceOnly(ctx, s)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, refuse("accents, symbols such as % and other scripts need a readable screen; the phone's screen content is unavailable")
+	}
+	field, ok := focusedNode(obs.Source)
+	if !ok {
+		return nil, refuse("tap a text field first; accents, % and other scripts go into the focused field")
+	}
+	if field["password"] == "true" {
+		return nil, refuse("this password field accepts only plain characters here; use secure_text for other passwords")
+	}
+	current := androidFieldValue(field)
+	pkg, resource, kind, bounds := field["package"], field["resource-id"], field["class"], field["bounds"]
+	if matchAndroidFocusedFieldDetails(obs.Source, pkg, resource, current, kind, bounds) != nil {
+		return nil, refuse("the focused item is not a regular text field")
+	}
+	text = current + text
+	if len(text) > 4096 {
+		return nil, problem("invalid_argument", "the field would hold more than 4096 bytes")
+	}
+	if err = d.adbSetText(ctx, s.Device.UDID, text); err != nil {
+		return nil, problem("infrastructure_error", "Android did not accept the text; inspect the field before retrying")
+	}
+	if obs, err = d.SourceOnly(ctx, s); err != nil {
+		return nil, err
+	}
+	if _, err = matchFocusedField(obs.Source, pkg, resource, text, kind, bounds, true); err != nil {
+		return nil, problem("verification_failed", "the text was sent but the field does not show it; inspect the field before retrying")
+	}
+	return map[string]any{"ok": true, "verified": true}, nil
+}
+
+// focusedNode returns the attributes of the only focused node.
+func focusedNode(source string) (map[string]string, bool) {
+	var found map[string]string
+	d := xml.NewDecoder(strings.NewReader(source))
+	for {
+		t, err := d.Token()
+		if err != nil {
+			return found, errors.Is(err, io.EOF) && found != nil
+		}
+		tag, ok := t.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		a := map[string]string{}
+		for _, attr := range tag.Attr {
+			a[attr.Name.Local] = attr.Value
+		}
+		if a["focused"] == "true" {
+			if found != nil {
+				return nil, false
+			}
+			found = a
+		}
+	}
+}
+
 func (d *drivers) verifyReplacement(ctx context.Context, s Session, pkg, resource, text, kind, bounds string) (any, error) {
 	obs, err := d.Observe(ctx, s, true)
 	if err != nil {
