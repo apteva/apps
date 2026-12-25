@@ -259,7 +259,7 @@ func findWorkloadVolume(workload *Workload, name string) (*VolumeSpec, error) {
 			return &workload.Volumes[i], nil
 		}
 	}
-	return nil, fmt.Errorf("volume %q is not attached to workload", name)
+	return nil, inputError{fmt.Errorf("volume %q is not attached to workload", name)}
 }
 
 func (a *App) importVolumeArchive(app *sdk.AppCtx, workload *Workload, volumeName, relativePath, encoded, owner string) (result map[string]any, resultErr error) {

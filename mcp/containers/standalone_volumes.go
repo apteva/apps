@@ -125,7 +125,7 @@ func standaloneVolumeForRun(db *sql.DB, id string, owner ownerIdentity, targetID
 		return "", err
 	}
 	if targetID != 0 || v.HostID != 0 {
-		return "", errors.New("standalone volumes are supported on local workloads only")
+		return "", inputError{errors.New("standalone volumes are supported on local workloads only")}
 	}
 	return v.DockerVolumeName, nil
 }

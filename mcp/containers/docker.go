@@ -7,9 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
-	"net/http"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -59,6 +57,7 @@ type ContainerState struct {
 	ExitCode int    `json:"exit_code"`
 	// portsJSON is Docker's NetworkSettings.Ports, read from the same inspect.
 	portsJSON json.RawMessage
+	addresses []string
 }
 
 func (d LocalDocker) Probe(ctx context.Context) error {
@@ -91,7 +90,7 @@ func (d LocalDocker) Run(ctx context.Context, spec RunSpec, containerName, netwo
 	if err != nil {
 		return "", err
 	}
-	out, err := docker(ctx, args...)
+	out, err := d.createPrivately(ctx, spec.Env, args)
 	if err != nil {
 		return "", err
 	}
@@ -145,7 +144,7 @@ func (d LocalDocker) RemoveVolume(ctx context.Context, name string) error {
 }
 
 func (d LocalDocker) VolumeUsage(ctx context.Context, name string) (int64, error) {
-	out, err := docker(ctx, "run", "--rm", "-v", name+":/volume:ro", "alpine:3.20", "sh", "-c", "du -sk /volume | awk '{print $1 * 1024}'")
+	out, err := helperContainer(ctx, nil, 1024, "-v", name+":/volume:ro", "alpine:3.20", "sh", "-c", "du -sk /volume | awk '{print $1 * 1024}'")
 	if err != nil {
 		return 0, err
 	}
@@ -264,7 +263,7 @@ func (d *RemoteDocker) Run(ctx context.Context, spec RunSpec, containerName, net
 	if err != nil {
 		return "", err
 	}
-	out, err := d.remoteDocker(ctx, 120, args...)
+	out, err := d.createPrivately(ctx, spec.Env, args)
 	if err != nil {
 		return "", err
 	}
@@ -361,7 +360,10 @@ func (d *RemoteDocker) RemoveVolume(ctx context.Context, name string) error {
 }
 
 func (d *RemoteDocker) VolumeUsage(ctx context.Context, name string) (int64, error) {
-	out, err := d.remoteDocker(ctx, 120, "run", "--rm", "-v", name+":/volume:ro", "alpine:3.20", "sh", "-c", "du -sk /volume | awk '{print $1 * 1024}'")
+	if err := d.ensureDocker(ctx); err != nil {
+		return 0, err
+	}
+	out, _, err := d.runRemote(ctx, remoteHelperRun("containers-helper-"+newWorkloadID()[4:], []string{"-v", name + ":/volume:ro"}, "du -sk /volume | awk '{print $1 * 1024}'"), 120)
 	if err != nil {
 		return 0, err
 	}
@@ -577,9 +579,18 @@ func dockerWithInput(ctx context.Context, stdin []byte, args ...string) (string,
 }
 
 func dockerWithInputLimit(ctx context.Context, stdin []byte, stdoutLimit int, args ...string) (string, error) {
+	return dockerRun(ctx, stdin, nil, stdoutLimit, args...)
+}
+
+// slowDockerCommand is how long a successful command takes before it is logged.
+const slowDockerCommand = 5 * time.Second
+
+func dockerRun(ctx context.Context, stdin []byte, extraEnv []string, stdoutLimit int, args ...string) (string, error) {
 	start := time.Now()
-	log.Printf("[containers] docker start args=%s", redactDockerArgs(args))
 	cmd := exec.CommandContext(ctx, "docker", args...)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(cmd.Environ(), extraEnv...)
+	}
 	out := newLimitedBuffer(stdoutLimit)
 	stderr := newLimitedBuffer(maxDockerErrorBytes)
 	cmd.Stdout = out
@@ -596,8 +607,9 @@ func dockerWithInputLimit(ctx context.Context, stdin []byte, stdoutLimit int, ar
 			redactDockerArgs(args), time.Since(start).Round(time.Millisecond), err.Error(), msg, ctx.Err())
 		return out.String(), formatDockerError(args, msg)
 	}
-	log.Printf("[containers] docker ok args=%s duration=%s stdout_bytes=%d",
-		redactDockerArgs(args), time.Since(start).Round(time.Millisecond), out.Len())
+	if elapsed := time.Since(start); elapsed >= slowDockerCommand {
+		log.Printf("[containers] docker slow args=%s duration=%s", redactDockerArgs(args), elapsed.Round(time.Millisecond))
+	}
 	return out.String(), nil
 }
 
@@ -688,21 +700,4 @@ func shellJoin(args ...string) string {
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func probeHTTP(ctx context.Context, url string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode < 200 || resp.StatusCode >= 500 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return nil
 }

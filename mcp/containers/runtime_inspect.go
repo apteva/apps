@@ -7,6 +7,7 @@ import (
 	"fmt"
 	sdk "github.com/apteva/app-sdk"
 	"net"
+	neturl "net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -206,8 +207,21 @@ func (d *RemoteDocker) ProbeService(ctx context.Context, w *Workload, s RunSpec)
 		return fmt.Errorf("HTTP health check requires a TCP health port")
 	}
 	name := "containers-health-" + newExecutionID()
-	cmd := "trap " + shellQuote("docker rm -f "+shellQuote(name)+" >/dev/null 2>&1 || true") + " EXIT; " + shellJoin("docker", "run", "--rm", "--name", name, "--network", "container:"+w.ContainerName, "--memory", "32m", "--cpus", "0.25", "--pids-limit", "16", "alpine:3.20", "wget", "-q", "-T", "3", "-O", "/dev/null", url)
-	_, _, err := d.runRemote(ctx, cmd, 15)
+	helper := "trap " + shellQuote("docker rm -f "+shellQuote(name)+" >/dev/null 2>&1 || true") + " EXIT; " + shellJoin("docker", "run", "--rm", "--name", name, "--network", "container:"+w.ContainerName, "--memory", "32m", "--cpus", "0.25", "--pids-limit", "16", "alpine:3.20", "wget", "-q", "-T", "3", "-O", "/dev/null", url)
+	// The host can reach the container's bridge address itself. Only start a
+	// helper when that gets no HTTP answer.
+	parsed, err := neturl.Parse(url)
+	if err != nil {
+		return err
+	}
+	direct := `if command -v curl >/dev/null 2>&1; then
+ for ip in $(` + shellJoin("docker", "container", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", w.ContainerName) + ` 2>/dev/null); do
+  code=$(curl -gsk -o /dev/null --noproxy '*' --connect-timeout 1 -m 3 -w '%{http_code}' ` + shellQuote(parsed.Scheme+"://") + `"$ip"` + shellQuote(":"+parsed.Port()+s.HealthPath) + ` 2>/dev/null || true)
+  case "$code" in [23][0-9][0-9]) exit 0;; [45][0-9][0-9]) echo "HTTP $code"; exit 22;; esac
+ done
+fi
+`
+	_, _, err = d.runRemote(ctx, direct+helper, 15)
 	return err
 }
 

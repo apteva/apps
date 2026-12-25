@@ -581,7 +581,12 @@ func runSandboxed(ctx context.Context, backend DockerBackend, spec RunSpec, cont
 		return "", err
 	}
 	args = append([]string{"create"}, args[2:]...) // drop "run", "-d"
-	out, err := run(ctx, args...)
+	var out string
+	if private, ok := backend.(privateEnvCreator); ok {
+		out, err = private.createPrivately(ctx, spec.Env, args)
+	} else {
+		out, err = run(ctx, args...)
+	}
 	if err != nil {
 		return "", err
 	}

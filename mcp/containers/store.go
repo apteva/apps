@@ -100,6 +100,9 @@ func scrubStoredSecrets(db *sql.DB) error {
 			configJSON = encodeJSON(sanitizeRunSpecForStorage(spec))
 		}
 		envJSON := encodeJSON(redactEnvironment(decodeMap(item.envJSON)))
+		if configJSON == item.configJSON && envJSON == item.envJSON {
+			continue
+		}
 		if _, err := db.Exec(`UPDATE containers_workloads SET config_json=?, env_json=? WHERE id=?`, configJSON, envJSON, item.id); err != nil {
 			return err
 		}
@@ -143,7 +146,6 @@ func getBlueprint(db *sql.DB, slug string) (*Blueprint, error) {
 
 func insertWorkload(db *sql.DB, w *Workload, ports []PortSpec, volumes []VolumeSpec) error {
 	now := nowUTC()
-	log.Printf("[containers] db insert workload begin workload_id=%s name=%q image=%q", w.ID, w.Name, w.Image)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tx, err := db.BeginTx(ctx, nil)
@@ -168,10 +170,7 @@ func insertWorkload(db *sql.DB, w *Workload, ports []PortSpec, volumes []VolumeS
 		log.Printf("[containers] db insert workload error workload_id=%s err=%q", w.ID, err.Error())
 		return err
 	}
-	log.Printf("[containers] db insert workload ok workload_id=%s", w.ID)
 	for _, p := range ports {
-		log.Printf("[containers] db insert port begin workload_id=%s host_port=%d container_port=%d protocol=%s",
-			w.ID, p.HostPort, p.ContainerPort, p.Protocol)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO containers_ports (workload_id, protocol, container_port, host_port, bind_addr) VALUES (?, ?, ?, ?, ?)`,
 			w.ID, p.Protocol, p.ContainerPort, p.HostPort, p.BindAddr); err != nil {
 			log.Printf("[containers] db insert port error workload_id=%s err=%q", w.ID, err.Error())
@@ -189,14 +188,12 @@ func insertWorkload(db *sql.DB, w *Workload, ports []PortSpec, volumes []VolumeS
 				return fmt.Errorf("%w: retained volume already claimed", errConflict)
 			}
 		}
-		log.Printf("[containers] db insert volume begin workload_id=%s volume=%q mount=%q", w.ID, v.DockerVolumeName, v.MountPath)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO containers_volumes (workload_id, name, docker_volume_name, mount_path, read_only, shared_from, volume_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			w.ID, v.Name, v.DockerVolumeName, v.MountPath, boolInt(v.ReadOnly), v.SharedFrom, v.VolumeID); err != nil {
 			log.Printf("[containers] db insert volume error workload_id=%s err=%q", w.ID, err.Error())
 			return err
 		}
 	}
-	log.Printf("[containers] db record created event begin workload_id=%s", w.ID)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO containers_events (workload_id, kind, actor, payload_json) VALUES (?, 'created', 'tool', ?)`,
 		w.ID, encodeJSON(map[string]any{"image": w.Image})); err != nil {
 		return err
@@ -214,7 +211,6 @@ func execDB(db *sql.DB, label, query string, args ...any) (sql.Result, error) {
 			label, time.Since(start).Round(time.Millisecond), err.Error(), ctx.Err())
 		return nil, err
 	}
-	log.Printf("[containers] db exec ok label=%q duration=%s", label, time.Since(start).Round(time.Millisecond))
 	return res, nil
 }
 
@@ -502,22 +498,17 @@ func deleteWorkloadRows(db *sql.DB, id string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, q := range []string{
-		`DELETE FROM containers_ports WHERE workload_id=?`,
-
-		`UPDATE containers_workloads
-		 SET status='destroyed', desired_status='stopped', health_status='destroyed', last_error='', updated_at=?
-		 WHERE id=?`,
-	} {
-		if strings.Contains(q, "updated_at=?") {
-			if _, err := tx.Exec(q, nowUTC(), id); err != nil {
-				return err
-			}
-			continue
-		}
-		if _, err := tx.Exec(q, id); err != nil {
-			return err
-		}
+	if _, err := tx.Exec(`DELETE FROM containers_ports WHERE workload_id=?`, id); err != nil {
+		return err
+	}
+	// The runs' folders went away with the container.
+	if _, err := tx.Exec(`UPDATE containers_executions SET runtime_container_id='', runtime_container_name='' WHERE workload_id=? AND `+terminalExecutionIn, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE containers_workloads
+		SET status='destroyed', desired_status='stopped', health_status='destroyed', last_error='', updated_at=?
+		WHERE id=?`, nowUTC(), id); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(`INSERT INTO containers_events (workload_id, kind, actor, payload_json) VALUES (?, 'destroyed', 'tool', '{}')`, id); err != nil {
 		return err
