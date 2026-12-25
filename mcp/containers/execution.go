@@ -216,6 +216,24 @@ func cleanContainerPath(value string) (string, error) {
 func (a *App) startExecution(callCtx context.Context, app *sdk.AppCtx, workload *Workload, owner ownerIdentity, in executionInput) (*Execution, error) {
 	a.executionMu.Lock()
 	defer a.executionMu.Unlock()
+	// A retry of an accepted run gets that run back, even at the run limit or
+	// after the workload stopped.
+	key := strings.TrimSpace(in.IdempotencyKey)
+	if key == "" {
+		if caller := sdk.CallerFrom(callCtx); caller != nil {
+			key = caller.ToolCallID
+		}
+	}
+	if key != "" {
+		existing, err := getExecutionByIdempotency(app.AppDB(), owner.InstallID, workload.ProjectID, key)
+		if err == nil {
+			return existing, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
+	in.IdempotencyKey = key
 	var active int
 	if err := app.AppDB().QueryRow(`SELECT COUNT(*) FROM containers_executions WHERE status IN ('queued','running','cancelling')`).Scan(&active); err != nil {
 		return nil, err
@@ -231,12 +249,7 @@ func (a *App) startExecution(callCtx context.Context, app *sdk.AppCtx, workload 
 	}
 	in, err := normalizeExecutionInput(in, workload, configInt(app, "default_execution_timeout_seconds", 1800))
 	if err != nil {
-		return nil, err
-	}
-	if in.IdempotencyKey == "" {
-		if caller := sdk.CallerFrom(callCtx); caller != nil {
-			in.IdempotencyKey = caller.ToolCallID
-		}
+		return nil, inputError{err}
 	}
 	executionID := newExecutionID()
 	execution := &Execution{
@@ -617,40 +630,6 @@ func reconcileScopedExecutions(ctx context.Context, app *sdk.AppCtx, containerAp
 	return nil
 }
 
-func retainExecutionLogs(ctx context.Context, app *sdk.AppCtx, containerApp *App) error {
-	hours := configInt(app, "execution_retention_hours", 24)
-	if hours < 1 {
-		hours = 1
-	}
-	rows, err := listExpiredExecutions(app.AppDB(), time.Now().UTC().Add(-time.Duration(hours)*time.Hour), app.CurrentProject())
-	if err != nil {
-		return err
-	}
-	for _, execution := range rows {
-		if execution.ProjectID != app.CurrentProject() {
-			continue
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if execution.RuntimeContainerName != "" {
-			backend, err := containerApp.executionBackendFor(app.WithProject(execution.ProjectID), execution)
-			if err != nil {
-				continue
-			}
-			rmCtx, cancel := context.WithTimeout(ctx, executionCallTimeout(backend, 15*time.Second))
-			err = backend.RemoveExecution(rmCtx, execution)
-			cancel()
-			if err != nil {
-				app.Logger().Warn("execution cleanup failed", "execution_id", execution.ID, "error", err)
-				continue
-			}
-		}
-		_ = expireExecutionOutput(app.AppDB(), execution.ID)
-	}
-	return nil
-}
-
 func insertExecution(db *sql.DB, execution *Execution) (*Execution, bool, error) {
 	now := nowUTC()
 	argvJSON, _ := json.Marshal(execution.Argv)
@@ -840,11 +819,13 @@ func removeWorkloadExecutionRuntime(ctx context.Context, db *sql.DB, backend Doc
 	}
 	execBackend, ok := backend.(executionBackend)
 	if !ok {
-		return []error{errors.New("execution cleanup is not supported by this container backend")}
+		return nil
 	}
 	var cleanupErrs []error
 	for _, execution := range executions {
-		if execution.RuntimeContainerName == "" {
+		// Runs from 0.5 and later live inside the container being removed. Only
+		// the older ones have a container of their own to clean up.
+		if !legacyExecutionContainer(execution) {
 			continue
 		}
 		if err := execBackend.RemoveExecution(ctx, execution); err != nil && !isDockerMissingResourceError(err, "container") {
@@ -852,30 +833,6 @@ func removeWorkloadExecutionRuntime(ctx context.Context, db *sql.DB, backend Doc
 		}
 	}
 	return cleanupErrs
-}
-
-func listExpiredExecutions(db *sql.DB, before time.Time, project ...string) ([]*Execution, error) {
-	query := `SELECT ` + executionColumns + ` FROM containers_executions WHERE status IN ('succeeded','failed','cancelled') AND finished_at < ? AND (output != '' OR runtime_container_name != '')`
-	args := []any{before.Format(time.RFC3339)}
-	if len(project) > 0 {
-		query += " AND project_id=?"
-		args = append(args, project[0])
-	}
-	query += " ORDER BY finished_at LIMIT 100"
-	rows, err := db.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var executions []*Execution
-	for rows.Next() {
-		execution, err := scanExecution(rows)
-		if err != nil {
-			return nil, err
-		}
-		executions = append(executions, execution)
-	}
-	return executions, rows.Err()
 }
 
 func expireExecutionOutput(db *sql.DB, id string) error {

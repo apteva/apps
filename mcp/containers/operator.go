@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"time"
@@ -121,34 +122,23 @@ func (a *App) toolSessionClose(call context.Context, app *sdk.AppCtx, args map[s
 	return map[string]any{"closed": err == nil}, err
 }
 
-// Scope legacy maintenance once per tick across SDK project dispatches.
+// maintenance runs every step even when an earlier one fails, so one
+// unreachable host cannot stop log retention for everything else.
 func (a *App) maintenance(ctx context.Context, app *sdk.AppCtx) error {
 	persistentShells.ExpireIdle()
-	if err := a.recoverRuntimeCleanup(ctx, app); err != nil {
-		return err
+	run := func(app *sdk.AppCtx) error {
+		return errors.Join(
+			a.recoverRuntimeCleanup(ctx, app),
+			a.recoverArchivePauses(ctx, app),
+			reconcileScopedExecutions(ctx, app, a, true),
+			retainExecutionLogs(ctx, app, a),
+		)
 	}
-	if err := a.recoverArchivePauses(ctx, app); err != nil {
-		return err
-	}
+	var legacyErr error
 	if a.claimLegacyTick(app, false) {
-		legacy := app.WithProject("")
-		if err := a.recoverRuntimeCleanup(ctx, legacy); err != nil {
-			return err
-		}
-		if err := a.recoverArchivePauses(ctx, legacy); err != nil {
-			return err
-		}
-		if err := reconcileScopedExecutions(ctx, legacy, a, true); err != nil {
-			return err
-		}
-		if err := retainExecutionLogs(ctx, legacy, a); err != nil {
-			return err
-		}
+		legacyErr = run(app.WithProject(""))
 	}
-	if err := reconcileScopedExecutions(ctx, app, a, true); err != nil {
-		return err
-	}
-	return retainExecutionLogs(ctx, app, a)
+	return errors.Join(legacyErr, run(app), a.pruneRecords(ctx, app))
 }
 func decodeHTTPRun(r *http.Request) (RunSpec, error) {
 	var spec RunSpec

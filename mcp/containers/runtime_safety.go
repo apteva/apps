@@ -194,7 +194,7 @@ const helperStopGrace = 30 * time.Second
 func stopHelper(name string, cmd *exec.Cmd, done <-chan error) error {
 	deadline := time.After(helperStopGrace)
 	for {
-		_ = exec.Command("docker", "rm", "-f", name).Run()
+		forceRemove(name)
 		select {
 		case err := <-done:
 			return err
@@ -203,12 +203,18 @@ func stopHelper(name string, cmd *exec.Cmd, done <-chan error) error {
 			err := <-done
 			for i := 0; i < 20; i++ {
 				time.Sleep(250 * time.Millisecond)
-				_ = exec.Command("docker", "rm", "-f", name).Run()
+				forceRemove(name)
 			}
 			return err
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+func forceRemove(name string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "docker", "rm", "-f", name).Run()
 }
 
 // containerTreeKill runs as user (the session's or command's own user, or the
@@ -232,10 +238,18 @@ for pid in $pids; do kill -KILL "$pid" 2>/dev/null || true; done`
 	_, err := docker(ctx, execAs(user, container, "/bin/sh", "-c", script, "sh", dir)...)
 	return err
 }
-func typedInputError(err error) error { return fmt.Errorf("invalid input: %w", err) }
+
+// inputError marks a mistake in the request, reported as HTTP 400. Docker and
+// host failures are never input errors, whatever their text says.
+type inputError struct{ err error }
+
+func (e inputError) Error() string { return e.err.Error() }
+func (e inputError) Unwrap() error { return e.err }
+
+func typedInputError(err error) error { return inputError{fmt.Errorf("invalid input: %w", err)} }
 func isInputError(err error) bool {
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "invalid") || strings.Contains(msg, "must ") || strings.Contains(msg, "required") || strings.Contains(msg, "exceeds")
+	var in inputError
+	return errors.As(err, &in)
 }
 
 type hardLimitBuffer struct {

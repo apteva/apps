@@ -615,8 +615,9 @@ func TestRemoteDockerUsesInstancesRunCommand(t *testing.T) {
 	if cid != "cid123" {
 		t.Fatalf("cid=%q", cid)
 	}
-	if len(platform.calls) != 2 {
-		t.Fatalf("calls=%d, want 2", len(platform.calls))
+	// Setup, private folder, env file upload, docker run, folder removal.
+	if len(platform.calls) != 5 {
+		t.Fatalf("calls=%d, want 5", len(platform.calls))
 	}
 	bootstrap := platform.calls[0]
 	if bootstrap.appName != "instances" || bootstrap.tool != "instance_run_command" || bootstrap.input["id"] != int64(7) {
@@ -628,7 +629,7 @@ func TestRemoteDockerUsesInstancesRunCommand(t *testing.T) {
 			t.Fatalf("bootstrap command missing %q in %q", want, bootstrapCmd)
 		}
 	}
-	call := platform.calls[1]
+	call := platform.calls[3]
 	if call.appName != "instances" || call.tool != "instance_run_command" || call.input["id"] != int64(7) {
 		t.Fatalf("unexpected call: %+v", call)
 	}

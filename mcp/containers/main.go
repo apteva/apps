@@ -31,6 +31,7 @@ type App struct {
 	legacyHealth    time.Time
 	legacyExecution time.Time
 	backend         DockerBackend
+	polls           pollTracker
 	guardMu         sync.Mutex
 	guards          map[string]*workloadGuard
 	executionMu     sync.Mutex
@@ -84,13 +85,12 @@ func (a *App) OnMount(ctx *sdk.AppCtx) error {
 	}
 	if _, local := a.backend.(LocalDocker); local && err == nil {
 		recoveryCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		recoveryErr := a.recoverAllArchivePauses(recoveryCtx, ctx)
-		if recoveryErr == nil {
-			recoveryErr = a.recoverShellSessions(recoveryCtx, ctx)
-		}
+		recoveryErr := errors.Join(a.recoverAllArchivePauses(recoveryCtx, ctx), a.recoverShellSessions(recoveryCtx, ctx))
 		cancel()
 		if recoveryErr != nil {
-			return recoveryErr
+			// One container that cannot be cleaned must not keep the whole app
+			// down. Its leftover shell ends with the container.
+			ctx.Logger().Warn("startup recovery incomplete", "err", recoveryErr)
 		}
 	}
 	if err := reconcileExecutions(context.Background(), ctx, a); err != nil {
@@ -289,12 +289,22 @@ func (a *App) clearFailedCreates(ctx context.Context, appCtx *sdk.AppCtx, db *sq
 }
 
 func (a *App) prepareCreate(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, owner ownerIdentity) (*Workload, RunSpec, bool, error) {
-	a.admissionMu.Lock()
-	defer a.admissionMu.Unlock()
 	key := strings.TrimSpace(in.IdempotencyKey)
 	if len(key) > 256 {
-		return nil, in, false, errors.New("idempotency_key must be at most 256 characters")
+		return nil, in, false, inputError{errors.New("idempotency_key must be at most 256 characters")}
 	}
+	// Ask Instances for the host's address before taking the lock: one slow
+	// host must not hold up every other create.
+	remoteHost := ""
+	targetID := runSpecTargetID(in)
+	if targetID == 0 && !in.UseLocal {
+		targetID = defaultHostID(appCtx)
+	}
+	if targetID > 0 && (len(in.Ports) > 0 || in.BlueprintSlug != "") {
+		remoteHost = remotePublicHost(appCtx, targetID)
+	}
+	a.admissionMu.Lock()
+	defer a.admissionMu.Unlock()
 	in.IdempotencyKey = ""
 	if key != "" {
 		existing, err := workloadByIdempotencyKey(db, owner, key)
@@ -309,7 +319,7 @@ func (a *App) prepareCreate(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, owner ow
 			return existing, in, true, nil
 		}
 	}
-	w, spec, err := a.prepareCreateLocked(appCtx, db, in, owner, key)
+	w, spec, err := a.prepareCreateLocked(appCtx, db, in, owner, key, remoteHost)
 	return w, spec, false, err
 }
 
@@ -327,7 +337,7 @@ func workloadByIdempotencyKey(db *sql.DB, owner ownerIdentity, key string) (*Wor
 	return getWorkload(db, id)
 }
 
-func (a *App) prepareCreateLocked(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, owner ownerIdentity, idempotencyKey string) (*Workload, RunSpec, error) {
+func (a *App) prepareCreateLocked(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, owner ownerIdentity, idempotencyKey, remoteHost string) (*Workload, RunSpec, error) {
 	var creating, active int
 	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN status='creating' THEN 1 ELSE 0 END),0) FROM containers_workloads WHERE status!='destroyed'`).Scan(&active, &creating); err != nil {
 		return nil, in, err
@@ -351,7 +361,7 @@ func (a *App) prepareCreateLocked(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, ow
 	spec, err = normalizeRunSpec(spec)
 	if err != nil {
 		log.Printf("[containers] prepare normalize failed name=%q image=%q err=%q", in.Name, in.Image, err.Error())
-		return nil, spec, err
+		return nil, spec, inputError{err}
 	}
 	id := newWorkloadID()
 	spec.runtimeWorkloadID = id
@@ -399,10 +409,6 @@ func (a *App) prepareCreateLocked(appCtx *sdk.AppCtx, db *sql.DB, in RunSpec, ow
 		createIdempotency: idempotencyKey,
 	}
 	if len(spec.Ports) > 0 {
-		remoteHost := ""
-		if targetID != 0 {
-			remoteHost = remotePublicHost(appCtx, targetID)
-		}
 		w.PublicURL, w.HealthURL = workloadURLs(targetID != 0, remoteHost, spec.Ports, spec)
 	}
 	if err := insertWorkload(db, w, spec.Ports, spec.Volumes); err != nil {
@@ -592,7 +598,7 @@ func (a *App) expandBlueprint(db *sql.DB, in RunSpec) (RunSpec, error) {
 		return in, err
 	}
 	if bp == nil {
-		return in, fmt.Errorf("blueprint %q not found", in.BlueprintSlug)
+		return in, inputError{fmt.Errorf("blueprint %q not found", in.BlueprintSlug)}
 	}
 	base := bp.Spec
 	base.BlueprintSlug = bp.Slug
@@ -705,7 +711,7 @@ func (a *App) startWorkload(ctx context.Context, appCtx *sdk.AppCtx, db *sql.DB,
 		return nil, err
 	}
 	if err := backend.Start(ctx, w.ContainerName); err != nil {
-		_ = updateWorkload(db, id, map[string]any{"status": StatusError, "last_error": err.Error(), "updated_at": nowUTC()})
+		a.recordActionFailure(appCtx, db, id, err)
 		return nil, err
 	}
 	_ = updateWorkload(db, id, map[string]any{"status": StatusRunning, "desired_status": StatusRunning, "last_error": "", "updated_at": nowUTC()})
@@ -735,7 +741,7 @@ func (a *App) stopWorkload(ctx context.Context, appCtx *sdk.AppCtx, db *sql.DB, 
 		return nil, err
 	}
 	if err := backend.Stop(ctx, w.ContainerName); err != nil {
-		_ = updateWorkload(db, id, map[string]any{"status": StatusError, "health_status": "error", "last_error": err.Error(), "updated_at": nowUTC()})
+		a.recordActionFailure(appCtx, db, id, err)
 		return nil, err
 	}
 	_ = updateWorkload(db, id, map[string]any{"status": StatusStopped, "desired_status": StatusStopped, "health_status": "stopped", "last_error": "", "updated_at": nowUTC()})
@@ -769,7 +775,7 @@ func (a *App) restartWorkload(ctx context.Context, appCtx *sdk.AppCtx, db *sql.D
 		return nil, err
 	}
 	if err := backend.Restart(ctx, w.ContainerName); err != nil {
-		_ = updateWorkload(db, id, map[string]any{"status": StatusError, "health_status": "error", "last_error": err.Error(), "updated_at": nowUTC()})
+		a.recordActionFailure(appCtx, db, id, err)
 		return nil, err
 	}
 	_ = updateWorkload(db, id, map[string]any{"status": StatusRunning, "desired_status": StatusRunning, "last_error": "", "updated_at": nowUTC()})
@@ -791,6 +797,9 @@ func (a *App) destroyWorkload(ctx context.Context, appCtx *sdk.AppCtx, db *sql.D
 	w, err := requireWorkload(db, id)
 	if err != nil {
 		return err
+	}
+	if w.Status == StatusDestroyed && (!deleteVolumes || len(w.Volumes) == 0) {
+		return nil
 	}
 	if err := a.cancelWorkloadExecutions(appCtx, w.ID); err != nil {
 		return fmt.Errorf("cancel active executions: %w", err)
@@ -844,81 +853,6 @@ func (a *App) destroyWorkload(ctx context.Context, appCtx *sdk.AppCtx, db *sql.D
 	return deleteWorkloadRows(db, id)
 }
 
-func (a *App) probeWorkload(ctx context.Context, appCtx *sdk.AppCtx, db *sql.DB, id string) error {
-	ctx, unlock, err := a.lockWorkload(ctx, id, false)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return a.probeWorkloadUnlocked(ctx, appCtx, db, id)
-}
-func (a *App) probeWorkloadUnlocked(ctx context.Context, appCtx *sdk.AppCtx, db *sql.DB, id string) error {
-	var pending int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM containers_runtime_cleanup WHERE workload_id=?`, id).Scan(&pending); err != nil {
-		return err
-	}
-	if pending > 0 {
-		return errConflict
-	}
-	w, err := requireWorkload(db, id)
-	if err != nil {
-		return err
-	}
-	if w.Status == StatusDestroyed || w.Status == StatusDestroying || w.Status == StatusCreating {
-		return errConflict
-	}
-	backend, err := a.backendForWorkload(appCtx, w)
-	if err != nil {
-		_ = updateWorkload(db, id, map[string]any{"status": StatusError, "health_status": "error", "last_health_at": nowUTC(), "last_error": err.Error(), "updated_at": nowUTC()})
-		return err
-	}
-	state, err := backend.Inspect(ctx, w.ContainerName)
-	if err != nil {
-		_ = updateWorkload(db, id, map[string]any{"status": StatusError, "health_status": "error", "last_health_at": nowUTC(), "last_error": err.Error(), "updated_at": nowUTC()})
-		return err
-	}
-	status := StatusStopped
-	if state.Running {
-		status = StatusRunning
-	}
-	if state.Running && len(w.Ports) > 0 && len(state.portsJSON) > 0 {
-		a.refreshPortsFromInspect(appCtx, db, w, state)
-	}
-	health := state.Health
-	if health == "" {
-		var healthSpec RunSpec
-		_ = json.Unmarshal([]byte(w.ConfigJSON), &healthSpec)
-		if state.Running && !healthSpec.DisableHealthCheck && (healthSpec.HealthPath != "" || w.HealthURL != "") {
-			hctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			if prober, ok := backend.(workloadHealthProber); ok && healthSpec.HealthPath != "" {
-				err = prober.ProbeService(hctx, w, healthSpec)
-			} else {
-				err = probeHTTP(hctx, w.HealthURL)
-			}
-			cancel()
-			if err == nil {
-				health = "healthy"
-			} else {
-				health = "unhealthy"
-			}
-		} else if state.Running {
-			health = "running"
-		} else {
-			health = "stopped"
-		}
-	}
-	fields := map[string]any{
-		"status": status, "container_id": state.ID, "health_status": health,
-		"last_health_at": nowUTC(), "updated_at": nowUTC(),
-	}
-	if health == "unhealthy" && err != nil {
-		fields["last_error"] = err.Error()
-	} else {
-		fields["last_error"] = ""
-	}
-	return updateWorkload(db, id, fields)
-}
-
 // refreshPortsFromInspect keeps stored host ports and URLs in step with Docker:
 // automatic host ports change on every start and restart, including restarts
 // Docker or the host does on its own. URLs are also recomputed once per
@@ -942,41 +876,6 @@ func (a *App) refreshPortsFromInspect(appCtx *sdk.AppCtx, db *sql.DB, w *Workloa
 		_ = recordEvent(db, w.ID, "ports_changed", "runtime", map[string]any{"ports": describePorts(current)})
 	}
 	w.Ports = current
-}
-
-func (a *App) pollHealth(ctx context.Context, appCtx *sdk.AppCtx, db *sql.DB) error {
-	project := ""
-	if appCtx != nil {
-		project = appCtx.CurrentProject()
-	}
-	rows, err := queryWorkloads(db, "", &project, nil, 0, 0)
-	if err != nil {
-		return err
-	}
-	sem := make(chan struct{}, 4)
-	var wg sync.WaitGroup
-	for _, w := range rows {
-		if w.Status == StatusDestroyed || w.Status == StatusDestroying || w.Status == StatusCreating {
-			continue
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			wg.Wait()
-			return ctx.Err()
-		}
-		wg.Add(1)
-		go func(id string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			_ = a.probeWorkload(ctx, appCtx, db, id)
-		}(w.ID)
-	}
-	wg.Wait()
-	return ctx.Err()
 }
 
 func (a *App) workloadUsage(ctx context.Context, appCtx *sdk.AppCtx, db *sql.DB, id string) (*WorkloadUsage, error) {
@@ -1091,7 +990,7 @@ func requireWorkload(db *sql.DB, id string) (*Workload, error) {
 		return nil, err
 	}
 	if w == nil {
-		return nil, fmt.Errorf("workload %q not found", id)
+		return nil, fmt.Errorf("%w: %s", errWorkloadNotFound, id)
 	}
 	return w, nil
 }
@@ -1303,7 +1202,7 @@ func writeResult(w http.ResponseWriter, v any, err error) {
 		status := http.StatusInternalServerError
 		if errors.Is(err, errWorkloadNotFound) {
 			status = http.StatusNotFound
-		} else if errors.Is(err, errConflict) || strings.Contains(strings.ToLower(err.Error()), "unique") {
+		} else if errors.Is(err, errConflict) {
 			status = http.StatusConflict
 		} else if isInputError(err) {
 			status = http.StatusBadRequest

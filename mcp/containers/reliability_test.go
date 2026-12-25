@@ -214,9 +214,13 @@ func TestCancellationAndRetentionRetryFailures(t *testing.T) {
 	}
 	e, _ = getExecution(db, e.ID)
 	out, _ := executionLogs(db, e)
-	if e.RuntimeContainerName == "" || out != "kept" {
+	if e.RuntimeContainerName == "" {
 		t.Fatal("cleanup failure erased retry metadata")
 	}
+	if out != "" {
+		t.Fatal("expired output was kept because its container could not be cleaned")
+	}
+	a.polls.cleanup = nil // skip the retry delay
 	if err = retainExecutionLogs(context.Background(), app, a); err != nil {
 		t.Fatal(err)
 	}

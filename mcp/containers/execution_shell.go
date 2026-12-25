@@ -528,7 +528,7 @@ func (m *persistentShellManager) CloseSession(containerName, key string) error {
 	}
 	s.mu.Unlock()
 	if busy {
-		return errors.New("session has an active execution")
+		return fmt.Errorf("%w: session has an active execution", errConflict)
 	}
 	s.close()
 	return nil

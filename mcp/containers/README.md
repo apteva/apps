@@ -1,4 +1,57 @@
-Containers manages individual Docker workloads locally and on hosts supplied by the Instances app. Version 0.5.0 contains the audit fixes based on `containers/v0.4.0` and pins installation source to `containers/v0.5.0`. See [RELEASE-0.5.0.md](RELEASE-0.5.0.md) for changes and upgrade notes.
+Containers manages individual Docker workloads locally and on hosts supplied by the Instances app. The newest changes are listed first.
+
+## v0.9.0
+
+A rebuilt panel, much lighter health checks, and nine reliability fixes.
+
+Fixes:
+
+- **The panel uses the default host.** New containers created in the panel
+  always went to the local machine, whatever `default_host_id` said.
+- **A lost connection no longer blocks a container.** When Docker or the
+  host did not answer one check, the workload became `error` and commands
+  were refused. It now keeps its status and gets `health_status:
+  unreachable`. `error` is kept for containers that really are gone.
+- **Log retention cannot jam.** 100 old runs in stopped containers used to
+  stop clean-up for everything else. Expired output is now always dropped,
+  and run folders are removed in one call per container once it runs.
+- **Destroy is fast after many runs.** It no longer cleans each old run
+  separately after the container that held them is gone.
+- **Retries work at the run limit.** A repeated `idempotency_key` (or tool
+  call) returns the accepted run even with 64 runs active.
+- **Start-up survives one bad container.** A failed clean-up of an old shell
+  session is logged instead of keeping the app from starting.
+- **Volume size checks leave no helpers behind** when they are cancelled.
+- **HTTP errors are classed by type, not by words.** Docker failures are no
+  longer reported as HTTP 400.
+- **Environment values stay off the command line.** Creates pass them in
+  private files, removed right after, on local and remote hosts. The two
+  exceptions are values that hold line breaks or are over 60 KB and whose
+  name would change the `docker` command itself (such as `PATH`).
+
+Performance:
+
+- One inspect call per host and poll instead of one per container. Services
+  are checked over HTTP directly; a helper container is only used when that
+  is not possible, and then every 2 minutes while the result is steady.
+- A host that does not answer is retried after 30 seconds, then less and
+  less often, up to every 5 minutes.
+- One slow host no longer holds up creates on other hosts.
+- New setting `record_retention_days` (default 90): finished run records,
+  events, and destroyed containers without a retained volume are deleted
+  after that. The first clean-up runs an hour after the app starts, so raise
+  it right after upgrading to keep older history.
+- Successful Docker commands are only logged when they take over 5 seconds.
+
+Panel:
+
+- A compact list with one clear state per container, and a details page with
+  overview, logs, runs and volumes.
+- Logs update live, with search, copy and a choice of length. Runs show their
+  command, result, exit code, time and duration.
+- "New container" is its own page. Errors are explained in plain words, with
+  the technical text behind them. Deleting volumes warns that it is permanent.
+- Host warnings are shown, and a hidden tab stops polling.
 
 ## v0.8.3
 

@@ -236,9 +236,12 @@ func TestExecutionRunsInsideOwnedWorkloadContainerAndRetainsLogs(t *testing.T) {
 	if err := app.destroyWorkload(context.Background(), appCtx, db, w.ID, true); err != nil {
 		t.Fatalf("destroy workload with retained execution: %v", err)
 	}
-	removed := backend.removedExecutions()
-	if len(removed) != 1 || removed[0] != execution.RuntimeContainerName {
-		t.Fatalf("destroy removed execution containers %v, want %q", removed, execution.RuntimeContainerName)
+	// The run lived in the container that was just removed.
+	if removed := backend.removedExecutions(); len(removed) != 0 {
+		t.Fatalf("destroy cleaned runs one by one: %v", removed)
+	}
+	if after, _ := getExecution(db, execution.ID); after.RuntimeContainerName != "" {
+		t.Fatalf("destroyed run still points at %q", after.RuntimeContainerName)
 	}
 }
 
