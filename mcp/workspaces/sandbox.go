@@ -36,7 +36,7 @@ const seatbeltPath = "/usr/bin/sandbox-exec"
 // credentials, and Apteva's own config (which holds API keys).
 var secretHomePaths = []string{
 	".ssh", ".aws", ".gnupg", ".docker", ".kube", ".netrc", ".npmrc", ".pypirc",
-	".apteva", ".apteva-prod", ".codex", ".claude", ".config/gh", ".config/gcloud",
+	".apteva", ".apteva-prod", ".codex", ".claude", ".neo", ".config",
 	".git-credentials", "Library/Keychains",
 }
 
@@ -226,6 +226,10 @@ func sbString(value string) string {
 func seatbeltProfile(workloadDir, home, network string) string {
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n")
+	// Every command is a sandbox of its own, so this protects the user's own
+	// programs, other workspaces and earlier commands of the same workspace.
+	// Workspaces itself signals those from outside (workspace_processes).
+	b.WriteString("(deny signal)\n(allow signal (target same-sandbox))\n")
 	b.WriteString("(deny file-write*)\n")
 	b.WriteString(`(allow file-write*
   (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom")

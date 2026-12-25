@@ -42,7 +42,29 @@ func requireSandbox(t *testing.T) *localDriver {
 	if kind == sandboxNone {
 		t.Skip("no OS sandbox on this machine")
 	}
-	return newLocalDriver(testLocalRoot(t, kind), kind, "open")
+	d := newLocalDriver(testLocalRoot(t, kind), kind, "open")
+	// Runs before the temp folder is removed: a command that is still ending
+	// writes its last state there.
+	t.Cleanup(func() {
+		busy := func() []*localProc {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			var procs []*localProc
+			for _, set := range []map[string]*localProc{d.running, d.background} {
+				for _, proc := range set {
+					procs = append(procs, proc)
+				}
+			}
+			return procs
+		}
+		for _, proc := range busy() {
+			proc.kill("cancelled")
+		}
+		for deadline := time.Now().Add(10 * time.Second); len(busy()) > 0 && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	return d
 }
 
 func localRun(t *testing.T, d *localDriver, input map[string]any) string {
