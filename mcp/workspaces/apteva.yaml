@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: workspaces
 display_name: Workspaces
-version: 0.14.0
+version: 0.14.1
 description: |
   Control room for durable development environments. Workspaces owns
   lifecycle, assignment, TTL, command history, activity, and the operator
@@ -115,6 +115,10 @@ description: |
   interrupted destroy is finished, and each command's end is recorded once.
   Status checks and lists do far less work, and responses carry
   source_path_count instead of the source_paths list.
+  v0.14.1: on macOS a local command can no longer signal processes outside
+  itself (other workspaces, or any program of the user); use
+  workspace_processes to stop background processes of earlier commands.
+  ~/.neo and all of ~/.config are hidden from local commands.
   v0.3.0 gives each workspace a persistent
   PTY shell session inside its durable container, so current directory, exported
   variables, installed tools, writable files, and background services remain
@@ -161,7 +165,7 @@ provides:
       description: "Fetch preview readiness, its url (a link through Apteva) and local_url. Args: workspace_id."
       requires: workspaces.read
     - name: workspace_processes
-      description: "List a local workspace's processes and optionally signal one (kill: pid) or all (kill_all). Args: workspace_id, kill?, kill_all?, signal?."
+      description: "List a local workspace's processes and optionally signal one (kill: pid) or all (kill_all). On macOS this is the only way to stop a process an earlier command left running. Args: workspace_id, kill?, kill_all?, signal?."
       requires: workspaces.write
     - name: workspace_preview_logs
       description: "Tail bounded preview logs. Args: workspace_id, tail?."
@@ -373,23 +377,10 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: workspaces/v0.14.0
+    ref: workspaces/v0.14.1
     entry: mcp/workspaces
   port: 8080
   health_check: /health
-  artifacts:
-    linux-amd64:
-      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.14.0/workspaces-v0.14.0-linux-amd64.tar.gz
-      sha256: 4a72aa82c4e326d609c7cf19d6781ad8347caef7b469f4b393c291060818387a
-    linux-arm64:
-      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.14.0/workspaces-v0.14.0-linux-arm64.tar.gz
-      sha256: af8070217c0e43a4e514fd9b52248b9f8292be67cc1f66b8cedfabe88e7a16f0
-    darwin-arm64:
-      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.14.0/workspaces-v0.14.0-darwin-arm64.tar.gz
-      sha256: eba1b017abaed703ff1432c4038cd519734b7aad65010482f65b0920fbe05905
-    darwin-amd64:
-      url: https://github.com/apteva/apps/releases/download/workspaces%2Fv0.14.0/workspaces-v0.14.0-darwin-amd64.tar.gz
-      sha256: 8e5ac321dfd3b4645efb6ef76cbd9c31534711ae7356875a36ad238c86120319
 
 db:
   driver: sqlite

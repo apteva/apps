@@ -1,5 +1,21 @@
 # Workspaces
 
+## v0.14.1
+
+Local workspaces only.
+
+- On macOS a command could signal any process of the user running Apteva:
+  other workspaces' processes and unrelated programs. It can now signal only
+  processes it started itself. To stop a background process of an earlier
+  command, use `workspace_processes`. Linux was not affected: bubblewrap gives
+  each command its own process space, container mode its own user.
+- `~/.neo` and all of `~/.config` (before: only `gh` and `gcloud`) are hidden
+  from commands, like `~/.ssh` and the other credential folders. A
+  `local_root` inside them is refused.
+
+Still shared with the machine: the network, including localhost, and read
+access to the rest of the home folder.
+
 ## v0.14.0
 
 Fixes, isolation and speed. No new tools; migration 010 adds one column.

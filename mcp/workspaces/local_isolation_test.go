@@ -363,3 +363,72 @@ func TestWorkloadUpdatesAreNotLost(t *testing.T) {
 		t.Fatalf("temporary files left: %v", leftovers)
 	}
 }
+
+func hostPids(t *testing.T, pattern string) []string {
+	t.Helper()
+	out, _ := exec.Command("pgrep", "-f", pattern).Output()
+	return strings.Fields(string(out))
+}
+
+func TestLocalCommandsCannotSignalOthers(t *testing.T) {
+	d := requireSandbox(t)
+	a, b := localRun(t, d, map[string]any{"name": "a"}), localRun(t, d, map[string]any{"name": "b"})
+	// Each target is found by a duration no other process uses.
+	mark := strconv.Itoa(300000 + os.Getpid())
+	startLocal(t, d, b, "exec sleep "+mark)
+	pattern := "^sleep " + mark + "$"
+	waitFor(t, "the other workspace's process", 5*time.Second, func() bool { return len(hostPids(t, pattern)) > 0 })
+	mine := exec.Command("sleep", "60")
+	if err := mine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { _ = mine.Wait(); close(exited) }()
+	defer func() { _ = mine.Process.Kill(); <-exited }()
+
+	targets := append(hostPids(t, pattern), strconv.Itoa(mine.Process.Pid))
+	for _, pid := range targets {
+		localExecWait(t, d, map[string]any{"workload_id": a, "argv": []string{"/bin/sh", "-c", "kill -9 " + pid + "; kill -TERM " + pid}})
+	}
+	select {
+	case <-exited:
+		t.Error("killed a process outside every workspace")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if len(hostPids(t, pattern)) == 0 {
+		t.Error("killed another workspace's process")
+	}
+	if e, logs := localExecWait(t, d, map[string]any{"workload_id": a, "argv": []string{"/bin/sh", "-c", "sleep 60 & p=$!; kill -9 $p; wait $p; test $? = 137"}}); e.Status != "succeeded" {
+		t.Errorf("a command must be able to stop its own children: %s", logs)
+	}
+	// Workspaces itself still can: stopping b ends its process.
+	if err := d.Call("containers_stop", map[string]any{"workload_id": b}, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "stop to end the process", 10*time.Second, func() bool { return len(hostPids(t, pattern)) == 0 })
+}
+
+func TestLocalCommandsCannotReadHiddenHomeFolders(t *testing.T) {
+	d := requireSandbox(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	files := []string{".neo/auth.json", ".config/gh/hosts.yml", ".config/other/token", ".ssh/id_test"}
+	for _, rel := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(home, rel)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, rel), []byte("hush-42"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := localRun(t, d, map[string]any{"name": "a", "env": map[string]string{"HOME": "/workspace/.home"}})
+	for _, rel := range files {
+		if _, logs := localExecWait(t, d, map[string]any{"workload_id": id, "argv": []string{"/bin/cat", filepath.Join(home, rel)}}); strings.Contains(logs, "hush-42") {
+			t.Errorf("~/%s is readable", rel)
+		}
+	}
+	// The workspace's own ~/.config keeps working.
+	if e, logs := localExecWait(t, d, map[string]any{"workload_id": id, "argv": []string{"/bin/sh", "-c", `mkdir -p ~/.config/x && echo ok > ~/.config/x/y && cat ~/.config/x/y`}}); e.Status != "succeeded" {
+		t.Errorf("own ~/.config: %s", logs)
+	}
+}
