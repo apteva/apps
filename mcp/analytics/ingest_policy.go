@@ -43,8 +43,10 @@ func prepareEvent(db sqlRunner, ev EventInsert) (EventInsert, validationOutcome,
 		return ev, validationOutcome{}, nil, err
 	}
 	if spec != nil {
+		// The issues table is nearly always empty. CROSS JOIN makes SQLite start
+		// from it; the other order reads the topic's whole history per event.
 		var unresolved int
-		if err := db.QueryRow(`SELECT COUNT(*) FROM analytics_migration_issues i JOIN events e ON e.id=i.event_id WHERE e.project_id=? AND e.app=? AND (e.topic=? OR e.topic=?)`, ev.ProjectID, ev.App, ev.Topic, rollupTopic(spec)).Scan(&unresolved); err != nil {
+		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM analytics_migration_issues i CROSS JOIN events e ON e.id=i.event_id WHERE e.project_id=? AND e.app=? AND (e.topic=? OR e.topic=?))`, ev.ProjectID, ev.App, ev.Topic, rollupTopic(spec)).Scan(&unresolved); err != nil {
 			return ev, validationOutcome{}, spec, err
 		}
 		if unresolved > 0 {
@@ -74,6 +76,15 @@ func rollupTopic(spec *EventSpec) string {
 		}
 	}
 	return spec.Topic + "_rollup"
+}
+
+// receiptSource marks which receipts may expire: history loads can be run
+// again at any time, so theirs are kept.
+func receiptSource(ev EventInsert) string {
+	if strings.HasPrefix(ev.DeliveryID, "history:") {
+		return ""
+	}
+	return ev.Source
 }
 
 // errDeliveryReused reports a delivery_id that already recorded different data.
@@ -143,7 +154,7 @@ func insertEventWithPolicy(db sqlDatabase, original EventInsert) (int64, error) 
 		}
 	}
 	if original.DeliveryID != "" {
-		_, err = tx.Exec(`INSERT INTO ingest_receipts VALUES(?,?,?,?,?,?,?)`, original.ProjectID, original.App, original.Topic, original.DeliveryID, id, fingerprint, time.Now().UnixMilli())
+		_, err = tx.Exec(`INSERT INTO ingest_receipts(project_id,app,topic,delivery_id,event_id,fingerprint,created_at,source) VALUES(?,?,?,?,?,?,?,?)`, original.ProjectID, original.App, original.Topic, original.DeliveryID, id, fingerprint, time.Now().UnixMilli(), receiptSource(original))
 		if err != nil {
 			return 0, err
 		}

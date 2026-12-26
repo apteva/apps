@@ -234,12 +234,12 @@ func (a *App) handleEventSpecItem(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, saved)
 	case http.MethodDelete:
-		result, err := requestWriteDB(r).Exec(`DELETE FROM event_specs WHERE id=? AND project_id=?`, id, projectID)
+		found, err := deleteEventSpec(requestWriteDB(r), projectID, id)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if changed, _ := result.RowsAffected(); changed == 0 {
+		if !found {
 			http.NotFound(w, r)
 			return
 		}
@@ -612,6 +612,9 @@ func upsertEventSpec(db sqlDatabase, spec EventSpec, replaceProperties bool) (*E
 		return nil, fmt.Errorf("key stored events: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if err := retryFailedCaptures(db, spec.ProjectID, spec.App, spec.Topic); err != nil {
 		return nil, err
 	}
 	return getEventSpecByID(db, id)
@@ -1001,4 +1004,20 @@ func joinViolationMessages(violations []EventSpecViolation) string {
 		}
 	}
 	return strings.Join(parts, "; ")
+}
+
+// deleteEventSpec removes a spec and retries the events it kept out.
+func deleteEventSpec(db sqlRunner, project string, id int64) (bool, error) {
+	var app, topic string
+	err := db.QueryRow(`SELECT app,topic FROM event_specs WHERE id=? AND project_id=?`, id, project).Scan(&app, &topic)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := db.Exec(`DELETE FROM event_specs WHERE id=? AND project_id=?`, id, project); err != nil {
+		return false, err
+	}
+	return true, retryFailedCaptures(db, project, app, topic)
 }

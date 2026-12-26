@@ -108,6 +108,20 @@ func windowRange(window string, loc *time.Location, now time.Time) (since, until
 	return until - ms, until, true
 }
 
+// windowPeriodEnd is when the calendar period containing a window is over:
+// the end of this month for this_month. Other windows end at until.
+func windowPeriodEnd(window string, loc *time.Location, until int64) int64 {
+	cw, isCal := parseCalendarWindow(window)
+	if !isCal || cw.offset > 0 {
+		return until
+	}
+	last := time.UnixMilli(until - 1).In(loc)
+	if cw.unit == "week" {
+		return cw.shift(startOfWeek(last), 1).UnixMilli()
+	}
+	return cw.shift(startOfMonth(last), 1).UnixMilli()
+}
+
 // previousWindowRange is the period a stat compares against: the same
 // window moved back by its own length. Calendar windows move by calendar
 // units, so this_month compares the same days of last month.
@@ -115,7 +129,10 @@ func previousWindowRange(window string, loc *time.Location, since, until int64) 
 	if cw, isCal := parseCalendarWindow(window); isCal {
 		s := time.UnixMilli(since).In(loc)
 		u := time.UnixMilli(until).In(loc)
-		return cw.shift(s, -cw.count).UnixMilli(), cw.shift(u, -cw.count).UnixMilli(), true
+		// The last days of a long month have no counterpart in a shorter one
+		// and AddDate would spill into the current period: stop where it starts.
+		end := min(cw.shift(u, -cw.count).UnixMilli(), since)
+		return cw.shift(s, -cw.count).UnixMilli(), end, true
 	}
 	period := windowMillis(window)
 	if period <= 0 || since <= 0 {
@@ -161,6 +178,22 @@ func (g timeGrid) bucketEnd(i int) int64 {
 		return g.Starts[i+1]
 	}
 	return g.End
+}
+
+// bucketPeriodEnd is when bucket i is over, also for the last one, which the
+// series cuts off at the end of its range.
+func (g timeGrid) bucketPeriodEnd(i int) int64 {
+	if !g.calendar() {
+		return g.Starts[i] + g.Step
+	}
+	t := time.UnixMilli(g.Starts[i]).In(g.Loc)
+	switch g.Interval {
+	case "day":
+		return t.AddDate(0, 0, 1).UnixMilli()
+	case "week":
+		return t.AddDate(0, 0, 7).UnixMilli()
+	}
+	return t.AddDate(0, 1, 0).UnixMilli()
 }
 
 // label is a human bucket name in the grid's timezone: 2026-03 for a

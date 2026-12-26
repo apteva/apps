@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
-import { scopedAppURL } from "./dashboard-ui";
+import { useCallback, useEffect, useId, useState } from "react";
+import { propertyNames, scopedAppURL, windowLabel } from "./dashboard-ui";
+import { FinancialRefresh } from "./FinancialRefresh";
 import HistoryLoads from "./HistoryLoads";
-const input = "border border-border bg-bg-input rounded px-2 py-1 text-sm";
-const button =
-  "border border-border rounded px-3 py-1 text-sm hover:text-accent";
+import { button, ConfirmButton, errorText, input, primary, Problem } from "./parts";
+import type { DashboardFilter } from "./types";
 export async function analyticsRequest(
   project: string,
   path: string,
@@ -26,12 +26,17 @@ function Field({
   value,
   set,
   type = "text",
+  options,
+  placeholder,
 }: {
   name: string;
   value: any;
   set: (v: string) => void;
   type?: string;
+  options?: string[];
+  placeholder?: string;
 }) {
+  const list = useId();
   return (
     <label className="flex flex-col gap-1 text-xs text-text-dim">
       {name}
@@ -41,46 +46,99 @@ function Field({
         type={type}
         step={type === "number" ? "any" : undefined}
         value={value ?? ""}
+        placeholder={placeholder}
+        list={options?.length ? list : undefined}
         onChange={(e) => set(e.target.value)}
       />
+      {!!options?.length && <datalist id={list}>{options.map((o) => <option key={o} value={o} />)}</datalist>}
     </label>
   );
 }
+
+// Choice keeps a saved value that is not on the list, so opening a form never
+// changes a setting made elsewhere.
+function Choice({ name, value, set, options }: {
+  name: string; value: any; set: (v: string) => void; options: Array<[string, string]>;
+}) {
+  const current = String(value ?? "");
+  return (
+    <label className="flex flex-col gap-1 text-xs text-text-dim">
+      {name}
+      <select aria-label={name} className={input} value={current} onChange={(e) => set(e.target.value)}>
+        {!options.some(([v]) => v === current) && <option value={current}>{current || "Not set"}</option>}
+        {options.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+      </select>
+    </label>
+  );
+}
+
+const AGGREGATIONS: Array<[string, string]> = [
+  ["count", "Count events"], ["distinct", "Count different values"], ["sum", "Add up"], ["sum_money", "Add up money"],
+  ["average", "Average"], ["min", "Lowest"], ["max", "Highest"], ["latest", "Latest value"], ["change", "Change over the period"],
+];
+const WINDOWS = ["24h", "7d", "30d", "90d", "this_week", "last_week", "this_month", "last_month", "12mo", "all"];
+
+type Metric = { key: string; label: string };
+export type Lists = { apps: string[]; topics: string[]; metrics: Metric[]; fields: string[] };
+
+// useLists offers what this project already has, so nobody types a key from
+// memory. Every list is a suggestion: a form works without it.
+export function useLists(project: string, app = "", topic = ""): Lists {
+  const [lists, setLists] = useState<Lists>({ apps: [], topics: [], metrics: [], fields: [] });
+  useEffect(() => {
+    let active = true;
+    const add = (part: Partial<Lists>) => { if (active) setLists((l) => ({ ...l, ...part })); };
+    analyticsRequest(project, "/dimensions").then((d) => add({ apps: d.apps ?? [], topics: d.topics ?? [] })).catch(() => {});
+    analyticsRequest(project, "/metrics").then((d) => add({ metrics: d.metrics ?? [] })).catch(() => {});
+    return () => { active = false; };
+  }, [project]);
+  useEffect(() => {
+    let active = true;
+    const timer = setTimeout(() => {
+      const q = new URLSearchParams({ limit: "20", ...(app ? { app } : {}), ...(topic ? { topic } : {}) });
+      analyticsRequest(project, `/feed?${q}`)
+        .then((d) => { if (active) setLists((l) => ({ ...l, fields: propertyNames(d.events ?? []) })); })
+        .catch(() => {});
+    }, 300);
+    return () => { active = false; clearTimeout(timer); };
+  }, [project, app, topic]);
+  return lists;
+}
+
 export function MetricFields({
   config,
   set,
+  lists,
+  calculations = AGGREGATIONS.map(([key]) => key),
 }: {
   config: Record<string, any>;
   set: (cfg: Record<string, any>) => void;
+  lists: Lists;
+  calculations?: string[]; // empty where the widget always counts
 }) {
   const update = (k: string, v: unknown) => set({ ...config, [k]: v });
   const agg = String(config.aggregation || "count");
+  const metrics: Array<[string, string]> = lists.metrics.map((m) => [m.key, m.label || m.key]);
   return (
     <div
       className="grid gap-2"
       style={{ gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))" }}
     >
-      <Field name="App" value={config.app} set={(v) => update("app", v)} />
-      <Field
-        name="Event topic"
-        value={config.topic}
-        set={(v) => update("topic", v)}
-      />
-      <Field
-        name="Calculated metric key (optional)"
-        value={config.metric}
-        set={(v) => update("metric", v)}
-      />
-      <label className="flex flex-col gap-1 text-xs">
-        Aggregation
-        <select
-          className={input}
+      {calculations.length > 0 && (metrics.length > 0 || config.metric) && (
+        <Choice name="Saved metric" value={config.metric} set={(v) => update("metric", v)} options={[["", "None, use events"], ...metrics]} />
+      )}
+      {!config.metric && <>
+        <Field name="App" value={config.app} set={(v) => update("app", v)} options={lists.apps} placeholder="All apps" />
+        <Field name="Event topic" value={config.topic} set={(v) => update("topic", v)} options={lists.topics} placeholder="All events" />
+        {calculations.length > 0 && <Choice
+          name="Calculation"
           value={agg}
-          onChange={(e) =>
+          options={AGGREGATIONS.filter(([key]) => calculations.includes(key))}
+          set={(aggregation) =>
             set({
               ...config,
-              aggregation: e.target.value,
-              ...(e.target.value === "sum_money"
+              aggregation,
+              ...(aggregation === "sum_money"
                 ? {
                     amount_unit: config.amount_unit || "minor",
                     currency_field: config.currency_field || "props.currency",
@@ -90,84 +148,33 @@ export function MetricFields({
                 : {}),
             })
           }
-        >
-          {[
-            "count",
-            "distinct",
-            "sum",
-            "sum_money",
-            "average",
-            "min",
-            "max",
-            "latest",
-            "change",
-          ].map((v) => (
-            <option key={v}>{v}</option>
-          ))}
-        </select>
-      </label>
-      <label className="flex flex-col gap-1 text-xs">
-        Source
-        <select
-          className={input}
-          value={config.source || ""}
-          onChange={(e) => update("source", e.target.value)}
-        >
-          {["", "track", "bus", "web", "rollup", "auto"].map((v) => (
-            <option key={v} value={v}>
-              {v || "All sources"}
-            </option>
-          ))}
-        </select>
-      </label>
-      {!["count", "distinct"].includes(agg) && (
-        <Field
-          name="Value field"
-          value={config.value}
-          set={(v) => update("value", v)}
+        />}
+        {calculations.length > 0 && !["count", "distinct"].includes(agg) && (
+          <Field name="Value field" value={config.value} set={(v) => update("value", v)} options={lists.fields} />
+        )}
+        {calculations.length > 0 && agg === "distinct" && (
+          <Field name="Distinct field" value={config.by} set={(v) => update("by", v)} options={["session_id", "user_id", ...lists.fields]} />
+        )}
+        {calculations.length > 0 && agg === "sum_money" && (
+          <>
+            <Field name="Currency field" value={config.currency_field} set={(v) => update("currency_field", v)} options={lists.fields} />
+            <Field name="Reporting currency" value={config.reporting_currency} set={(v) => update("reporting_currency", v.toUpperCase())} />
+            <Choice name="Input amount unit" value={config.amount_unit || "minor"} set={(v) => update("amount_unit", v)} options={[["minor", "Minor (cents)"], ["major", "Major"]]} />
+            <Field name="Exchange rate date field" placeholder="Event time" value={config.rate_date_field} set={(v) => update("rate_date_field", v)} options={lists.fields} />
+          </>
+        )}
+        <Choice
+          name="Recorded by"
+          value={config.source}
+          set={(v) => update("source", v)}
+          options={[["", "Any source"], ["web", "Tracking tag"], ["bus", "Capture"], ["track", "Tools and API"], ["rollup", "Rollups"], ["auto", "Automatic"]]}
         />
-      )}
-      {agg === "distinct" && (
-        <Field
-          name="Distinct field"
-          value={config.by}
-          set={(v) => update("by", v)}
-        />
-      )}
-      {agg === "sum_money" && (
-        <>
-          <Field
-            name="Currency field"
-            value={config.currency_field}
-            set={(v) => update("currency_field", v)}
-          />
-          <Field
-            name="Reporting currency"
-            value={config.reporting_currency}
-            set={(v) => update("reporting_currency", v.toUpperCase())}
-          />
-          <label className="flex flex-col gap-1 text-xs">
-            Input amount unit
-            <select
-              className={input}
-              value={config.amount_unit || "minor"}
-              onChange={(e) => update("amount_unit", e.target.value)}
-            >
-              <option value="minor">Minor (cents)</option>
-              <option value="major">Major</option>
-            </select>
-          </label>
-          <Field
-            name="FX date field (blank uses event time)"
-            value={config.rate_date_field}
-            set={(v) => update("rate_date_field", v)}
-          />
-        </>
-      )}
+      </>}
       <div className="col-span-full">
         <WhereFields
           value={config.where || {}}
           set={(where) => update("where", where)}
+          fields={lists.fields}
         />
       </div>
     </div>
@@ -176,10 +183,13 @@ export function MetricFields({
 function WhereFields({
   value,
   set,
+  fields,
 }: {
   value: Record<string, any>;
+  fields: string[];
   set: (v: Record<string, any>) => void;
 }) {
+  const list = useId();
   const [rows, setRows] = useState(() =>
     Object.entries(value).map(([key, v]) => ({
       key,
@@ -226,12 +236,14 @@ function WhereFields({
   };
   return (
     <fieldset className="space-y-2">
-      <legend className="text-xs">Property filters</legend>
+      <legend className="text-xs text-text-dim">Only events where</legend>
+      <datalist id={list}>{fields.map((f) => <option key={f} value={f} />)}</datalist>
       {rows.map((r, i) => (
-        <div className="flex gap-2" key={i}>
+        <div className="flex flex-wrap gap-2" key={i}>
           <input
             aria-label={`Filter field ${i + 1}`}
             placeholder="props.plan"
+            list={list}
             required
             className={input}
             value={r.key}
@@ -300,174 +312,125 @@ function WhereFields({
     </fieldset>
   );
 }
+// What each widget can work out; the others offer every calculation.
+const CALCULATIONS: Record<string, string[] | undefined> = {
+  top: [], breakdown: [], feed: [],
+  table: ["count", "sum", "average", "min", "max", "latest"],
+};
+
 export function WidgetEditor({
   project,
   widget,
+  filters = [],
+  onClose,
   onSaved,
 }: {
   project: string;
   widget: any;
+  filters?: DashboardFilter[];
+  onClose: () => void;
   onSaved: () => void;
 }) {
-  const [open, setOpen] = useState(false),
-    [draft, setDraft] = useState(widget),
-    [error, setError] = useState("");
-  if (!open)
-    return (
-      <button
-        className={button}
-        onClick={() => {
-          setDraft(widget);
-          setOpen(true);
-        }}
-      >
-        Edit widget
-      </button>
-    );
-  const save = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const [draft, setDraft] = useState(widget),
+    [error, setError] = useState(""),
+    [busy, setBusy] = useState(false);
+  const config = draft.config ?? {};
+  const lists = useLists(project, config.app, config.topic);
+  const change = (patch: Record<string, unknown>) => setDraft({ ...draft, config: { ...config, ...patch } });
+  const run = async (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    setError("");
     try {
-      await analyticsRequest(project, `/widgets/${widget.id}`, "PUT", draft);
-      setOpen(false);
+      await fn();
+      onClose();
       onSaved();
     } catch (e) {
-      setError(String(e));
+      setError(errorText(e));
+      setBusy(false);
     }
   };
+  const windows: Array<[string, string]> = [
+    ...filters.filter((f) => f.type === "date_window").map((f): [string, string] => [`$filters.${f.key}`, `Follows the "${f.label}" filter`]),
+    ...WINDOWS.map((w): [string, string] => [w, windowLabel(w)]),
+  ];
+  const multi = draft.type === "timeseries" && Array.isArray(config.series) && config.series.length > 0;
   return (
     <form
-      onSubmit={save}
-      className="col-span-full space-y-3 border border-border p-3 rounded"
+      onSubmit={(e) => { e.preventDefault(); void run(() => analyticsRequest(project, `/widgets/${widget.id}`, "PUT", draft)); }}
+      className="space-y-3 border-t border-border pt-3"
     >
-      <Field
-        name="Widget title"
-        value={draft.title}
-        set={(title) => setDraft({ ...draft, title })}
-      />
-      <MetricFields
-        config={draft.config}
-        set={(config) => setDraft({ ...draft, config })}
-      />
-      <div className="flex flex-wrap gap-2">
-        <Field
-          name="Window (24h, 7d, this_month, last_month, 12mo, all or $filters.window)"
-          value={draft.config.window}
-          set={(window) =>
-            setDraft({ ...draft, config: { ...draft.config, window } })
-          }
-        />
-        {["timeseries"].includes(draft.type) && (
-          <Field
-            name="Interval (minute, hour, day, week, month)"
-            value={draft.config.interval}
-            set={(interval) =>
-              setDraft({ ...draft, config: { ...draft.config, interval } })
-            }
-          />
-        )}
-        <Field
-          name="Timezone for weeks and months (default UTC)"
-          value={draft.config.timezone}
-          set={(timezone) =>
-            setDraft({ ...draft, config: { ...draft.config, timezone: timezone || undefined } })
-          }
-        />
-        <Field
-          name="Display format (number, percent, currency, compact)"
-          value={draft.config.format}
-          set={(format) =>
-            setDraft({ ...draft, config: { ...draft.config, format } })
-          }
-        />
-        {draft.config.format === "percent" && (
-          <label>
-            Percentage input
-            <select
-              className={input}
-              value={draft.config.percent_input || "fraction"}
-              onChange={(e) =>
-                setDraft({
-                  ...draft,
-                  config: { ...draft.config, percent_input: e.target.value },
-                })
-              }
-            >
-              <option value="fraction">Fraction (0.25 = 25%)</option>
-              <option value="points">Points (25 = 25%)</option>
-            </select>
-          </label>
+      <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fit,minmax(150px,1fr))" }}>
+        <Field name="Widget title" value={draft.title} set={(title) => setDraft({ ...draft, title })} />
+        <Choice name="Period" value={config.window || "24h"} set={(window) => change({ window })} options={windows} />
+        {draft.type === "timeseries" && (
+          <Choice name="One point per" value={config.interval || "day"} set={(interval) => change({ interval })}
+            options={["minute", "hour", "day", "week", "month"].map((v) => [v, v[0].toUpperCase() + v.slice(1)])} />
         )}
         {["top", "breakdown", "table"].includes(draft.type) && (
-          <Field
-            name="Group field"
-            value={draft.config.by}
-            set={(by) =>
-              setDraft({ ...draft, config: { ...draft.config, by } })
-            }
-          />
+          <Field name="Group by" value={config.by} set={(by) => change({ by })} options={["app", "topic", "source", ...lists.fields]} />
+        )}
+        {!["top", "breakdown", "feed"].includes(draft.type) && (
+          <Choice name="Show as" value={config.format || "number"} set={(format) => change({ format })}
+            options={[["number", "Number"], ["compact", "Short number (1.2K)"], ["currency", "Money"], ["percent", "Percent"]]} />
+        )}
+        {config.format === "percent" && (
+          <Choice name="Percent values are" value={config.percent_input || "fraction"} set={(percent_input) => change({ percent_input })}
+            options={[["fraction", "Fractions (0.25 is 25%)"], ["points", "Points (25 is 25%)"]]} />
         )}
       </div>
+      {!multi && <MetricFields config={config} lists={lists} calculations={CALCULATIONS[draft.type]} set={(next) => setDraft({ ...draft, config: next })} />}
+      {draft.type === "stat" && (
+        <label className="flex items-center gap-2 text-sm text-text-muted">
+          <input type="checkbox" checked={config.comparison === "previous_period"} onChange={(e) => change({ comparison: e.target.checked ? "previous_period" : undefined })} />
+          Compare with the period before
+        </label>
+      )}
       {draft.type === "timeseries" && (
         <SeriesFields
-          series={Array.isArray(draft.config.series) ? draft.config.series : []}
-          set={(series) =>
-            setDraft({ ...draft, config: { ...draft.config, series: series.length ? series : undefined } })
-          }
+          metrics={lists.metrics}
+          series={Array.isArray(config.series) ? config.series : []}
+          set={(series) => change({ series: series.length ? series : undefined })}
         />
       )}
-      {error && (
-        <p role="alert" className="text-error">
-          {error}
-        </p>
-      )}
-      <div className="flex gap-2">
-        <button className={button}>Save widget</button>
-        <button type="button" className={button} onClick={() => setOpen(false)}>
+      <details className="text-xs text-text-dim">
+        <summary className="cursor-pointer">More</summary>
+        <div className="mt-2" style={{ maxWidth: 260 }}>
+          <Field name="Timezone for days, weeks and months" value={config.timezone} placeholder="UTC" options={timezones()} set={(timezone) => change({ timezone: timezone || undefined })} />
+        </div>
+      </details>
+      <Problem text={error} />
+      <div className="flex flex-wrap items-center gap-2">
+        <button className={primary} disabled={busy}>Save widget</button>
+        <button type="button" className={button} onClick={onClose}>
           Cancel
         </button>
-        <button
-          type="button"
-          className={button}
-          onClick={async () => {
-            if (!confirm("Delete this widget?")) return;
-            try {
-              await analyticsRequest(
-                project,
-                `/widgets/${widget.id}`,
-                "DELETE",
-              );
-              onSaved();
-            } catch (e) {
-              setError(String(e));
-            }
-          }}
-        >
-          Delete widget
-        </button>
+        <span className="ml-auto">
+          <ConfirmButton label="Delete widget" question="Remove it from this dashboard?" onConfirm={() => void run(() => analyticsRequest(project, `/widgets/${widget.id}`, "DELETE"))} />
+        </span>
       </div>
     </form>
   );
 }
+
+function timezones(): string[] {
+  const all = (Intl as any).supportedValuesOf;
+  return typeof all === "function" ? ["UTC", ...all("timeZone")] : ["UTC"];
+}
+
 export function ObjectiveEditor({
   project,
   objective,
+  onClose,
   onSaved,
 }: {
   project: string;
   objective: any;
+  onClose: () => void;
   onSaved: () => void;
 }) {
-  const [draft, setDraft] = useState<any>(null),
+  const [draft, setDraft] = useState<any>(() => structuredClone(objective)),
     [error, setError] = useState("");
-  if (!draft)
-    return (
-      <button
-        className={button}
-        onClick={() => setDraft(structuredClone(objective))}
-      >
-        Edit objective
-      </button>
-    );
+  const lists = useLists(project);
   const update = (i: number, patch: any) =>
     setDraft({
       ...draft,
@@ -477,7 +440,7 @@ export function ObjectiveEditor({
     });
   return (
     <form
-      className="space-y-3 border border-border rounded p-3"
+      className="space-y-3 border-b border-border p-3"
       onSubmit={async (e) => {
         e.preventDefault();
         if (
@@ -495,7 +458,7 @@ export function ObjectiveEditor({
             "PUT",
             draft,
           );
-          setDraft(null);
+          onClose();
           onSaved();
         } catch (e) {
           setError(String(e));
@@ -510,7 +473,7 @@ export function ObjectiveEditor({
       {draft.targets.map((t: any, i: number) => (
         <fieldset className="space-y-2 border border-border p-2" key={t.id}>
           <legend>{t.name}</legend>
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fit,minmax(170px,1fr))" }}>
             <Field
               name="Target name"
               value={t.name}
@@ -524,22 +487,8 @@ export function ObjectiveEditor({
                 update(i, { target_value: v === "" ? null : Number(v) })
               }
             />
-            <label>
-              Direction
-              <select
-                className={input}
-                value={t.direction}
-                onChange={(e) => update(i, { direction: e.target.value })}
-              >
-                <option value="at_least">At least</option>
-                <option value="at_most">At most</option>
-              </select>
-            </label>
-            <Field
-              name="Unit"
-              value={t.unit}
-              set={(unit) => update(i, { unit })}
-            />
+            <Choice name="Direction" value={t.direction} set={(direction) => update(i, { direction })} options={[["at_least", "At least"], ["at_most", "At most"]]} />
+            <Choice name="Unit" value={t.unit} set={(unit) => update(i, { unit })} options={[["count", "Count"], ["money", "Money"], ["percent", "Percent"], ["number", "Number"]]} />
             {t.unit === "money" && (
               <Field
                 name="Target currency"
@@ -570,6 +519,7 @@ export function ObjectiveEditor({
           </div>
           <MetricFields
             config={t.query}
+            lists={lists}
             set={(query) => update(i, { query })}
           />
           <button
@@ -592,19 +542,23 @@ export function ObjectiveEditor({
           {error}
         </p>
       )}
-      <button className={button}>Save objective</button>{" "}
-      <button type="button" className={button} onClick={() => setDraft(null)}>
+      <button className={primary}>Save objective</button>{" "}
+      <button type="button" className={button} onClick={onClose}>
         Cancel
       </button>
       <p className="text-xs text-text-dim">
-        Percent targets use percentage points (25 means 25%). Target IDs are
-        preserved on save.
+        Percent targets use percentage points: 25 means 25%.
       </p>
     </form>
   );
 }
+const SECTIONS = [
+  ["retention", "Data retention"], ["past events", "Past events"], ["FX rates", "Exchange rates"],
+  ["references", "Reference sets"], ["financial", "Financial reporting"],
+] as const;
+
 export function ManagementTab({ project }: { project: string }) {
-  const [tab, setTab] = useState("references"),
+  const [tab, setTab] = useState<(typeof SECTIONS)[number][0]>("retention"),
     [error, setError] = useState(""),
     [status, setStatus] = useState("");
   const [sets, setSets] = useState<any[]>([]),
@@ -690,10 +644,16 @@ export function ManagementTab({ project }: { project: string }) {
   }, [project, set, search]);
   return (
     <section className="flex-1 overflow-auto p-4 space-y-4">
-      <nav className="flex gap-2">
-        {["references", "FX rates", "past events", "retention"].map((v) => (
-          <button key={v} className={button} onClick={() => setTab(v)}>
-            {v}
+      <nav aria-label="Manage" className="flex flex-wrap gap-2">
+        {SECTIONS.map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            aria-current={tab === key ? "page" : undefined}
+            onClick={() => { setTab(key); setError(""); setStatus(""); }}
+            className={"px-3 py-1 text-sm rounded " + (tab === key ? "bg-bg-hover text-text font-medium" : "text-text-muted hover:text-text")}
+          >
+            {label}
           </button>
         ))}
       </nav>
@@ -705,9 +665,12 @@ export function ManagementTab({ project }: { project: string }) {
       {status && <p role="status">{status}</p>}
       {tab === "references" && (
         <>
-          <h3>Reference sets</h3>
+          <h3 className="text-text font-medium">Reference sets</h3>
+          <p className="text-sm text-text-dim">
+            Readable names for values your events carry, such as sites or plans.
+          </p>
           <form
-            className="flex gap-2 items-end"
+            className="flex flex-wrap gap-2 items-end"
             onSubmit={(e) => {
               e.preventDefault();
               void run(async () => {
@@ -723,7 +686,7 @@ export function ManagementTab({ project }: { project: string }) {
           >
             <Field name="Set key" value={key} set={setKey} />
             <Field name="Set label" value={label} set={setLabel} />
-            <button className={button}>Save set</button>
+            <button className={primary}>Save set</button>
           </form>
           <select
             aria-label="Reference set"
@@ -745,7 +708,7 @@ export function ManagementTab({ project }: { project: string }) {
             <>
               <Field name="Search values" value={search} set={setSearch} />
               <form
-                className="flex gap-2 items-end"
+                className="flex flex-wrap gap-2 items-end"
                 onSubmit={(e) => {
                   e.preventDefault();
                   void run(async () => {
@@ -777,7 +740,7 @@ export function ManagementTab({ project }: { project: string }) {
                   <option value="active">Active</option>
                   <option value="inactive">Inactive</option>
                 </select>
-                <button className={button}>Save value</button>
+                <button className={primary}>Save value</button>
               </form>
               <p>
                 {values.length} of {total} values
@@ -820,13 +783,13 @@ export function ManagementTab({ project }: { project: string }) {
         </>
       )}
       {tab === "past events" && <HistoryLoads project={project} />}
+      {tab === "financial" && <FinancialRefresh project={project} />}
       {tab === "FX rates" && (
         <>
-          <h3>Exchange rates</h3>
+          <h3 className="text-text font-medium">Exchange rates</h3>
           <p className="text-sm text-text-dim">
-            Each edit creates an immutable revision. Reports identify the
-            revisions used. The latest applicable direct or inverse quote wins;
-            direct wins ties.
+            Used to convert amounts. Saving a rate for a date that has one adds a revision; the
+            earlier one stays on record.
           </p>
           <form
             className="flex flex-wrap items-end gap-2"
@@ -859,11 +822,11 @@ export function ManagementTab({ project }: { project: string }) {
               set={setDate}
             />
             <Field name="Rate" type="number" value={rate} set={setRate} />
-            <button className={button}>Save rate</button>
+            <button className={primary}>Save rate</button>
           </form>
           <table className="w-full text-sm">
             <thead>
-              <tr>
+              <tr className="text-left text-text-dim text-xs">
                 <th>Pair</th>
                 <th>Date</th>
                 <th>Rate</th>
@@ -872,7 +835,7 @@ export function ManagementTab({ project }: { project: string }) {
             </thead>
             <tbody>
               {rates.map((r) => (
-                <tr key={r.id}>
+                <tr key={r.id} className="border-t border-border">
                   <td>
                     {r.base_currency}/{r.quote_currency}
                   </td>
@@ -887,11 +850,11 @@ export function ManagementTab({ project }: { project: string }) {
       )}
       {tab === "retention" && (
         <>
-          <h3>Retention and diagnostics</h3>
-          <p className="text-sm">
-            Raw event expiry is disabled by default (0 days). Expired raw events
-            enter a recoverable archive, then are permanently removed after the
-            archive period. Rollup inputs and snapshots are retained.
+          <h3 className="text-text font-medium">Data retention</h3>
+          <p className="text-sm text-text-dim">
+            Events are kept for good unless you set a number of days. Expired events wait in an
+            archive, where they can be restored, and are deleted when the archive period ends.
+            Daily totals built from them stay.
           </p>
           <form
             className="flex flex-wrap items-end gap-2"
@@ -907,9 +870,9 @@ export function ManagementTab({ project }: { project: string }) {
           >
             {(
               [
-                ["event_days", "Raw event days (0 keeps all)"],
-                ["diagnostic_days", "Diagnostic days"],
-                ["archive_days", "Archive days"],
+                ["event_days", "Keep events for (days, 0 keeps all)"],
+                ["diagnostic_days", "Keep diagnostics for (days)"],
+                ["archive_days", "Keep the archive for (days)"],
               ] as const
             ).map(([key, label]) => (
               <Field
@@ -922,7 +885,7 @@ export function ManagementTab({ project }: { project: string }) {
                 }
               />
             ))}
-            <button className={button}>Save retention</button>
+            <button className={primary}>Save retention</button>
           </form>
           <form
             className="flex items-end gap-2"
@@ -944,8 +907,10 @@ export function ManagementTab({ project }: { project: string }) {
             />
             <button className={button}>Restore event</button>
           </form>
+          <details className="text-sm space-y-3">
+          <summary className="cursor-pointer text-text-dim">Diagnostics</summary>
           {health && (
-            <dl className="grid grid-cols-2 gap-2 text-sm">
+            <dl className="grid gap-3 text-sm" style={{ gridTemplateColumns: "repeat(auto-fit,minmax(180px,1fr))" }}>
               {Object.entries(health).map(([key, value]) => (
                 <div key={key}>
                   <dt className="text-text-dim">{key.replaceAll("_", " ")}</dt>
@@ -964,6 +929,7 @@ export function ManagementTab({ project }: { project: string }) {
           >
             Refresh diagnostics
           </button>
+          </details>
         </>
       )}
     </section>
@@ -974,15 +940,17 @@ type SeriesEntry = { metric?: string; label?: string; style?: "bar" | "line"; [k
 
 // Several series on one chart: each a saved metric shown as bars or a line.
 // With no entries the widget charts its own single series as before.
-function SeriesFields({ series, set }: { series: SeriesEntry[]; set: (s: SeriesEntry[]) => void }) {
+function SeriesFields({ series, metrics, set }: { series: SeriesEntry[]; metrics: Metric[]; set: (s: SeriesEntry[]) => void }) {
   const update = (i: number, patch: Partial<SeriesEntry>) =>
     set(series.map((entry, j) => (j === i ? { ...entry, ...patch } : entry)));
   return (
     <fieldset className="space-y-2 text-xs text-text-dim">
-      <legend>Series on this chart (saved metrics; leave empty for one series)</legend>
+      <legend>Compare several saved metrics on this chart</legend>
       {series.map((entry, i) => (
         <div key={i} className="flex flex-wrap items-end gap-2">
-          <Field name="Metric key" value={entry.metric} set={(metric) => update(i, { metric })} />
+          {entry.metric !== undefined || !entry.topic
+            ? <Choice name="Metric" value={entry.metric} set={(metric) => update(i, { metric })} options={metrics.map((m) => [m.key, m.label || m.key])} />
+            : <span className="py-1 text-sm text-text-muted">{String(entry.topic)}</span>}
           <Field name="Label" value={entry.label} set={(label) => update(i, { label })} />
           <label className="flex flex-col gap-1">
             Style
@@ -996,8 +964,9 @@ function SeriesFields({ series, set }: { series: SeriesEntry[]; set: (s: SeriesE
           </button>
         </div>
       ))}
-      {series.length < 8 && (
-        <button type="button" className={button} onClick={() => set([...series, { metric: "", style: series.length ? "line" : "bar" }])}>
+      {!metrics.length && !series.length && <p>This project has no saved metrics yet.</p>}
+      {series.length < 8 && metrics.length > 0 && (
+        <button type="button" className={button} onClick={() => set([...series, { metric: metrics[0].key, style: series.length ? "line" : "bar" }])}>
           Add series
         </button>
       )}

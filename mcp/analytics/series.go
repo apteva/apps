@@ -134,6 +134,12 @@ func evaluateMultiSeries(db sqlRunner, projectID string, projectIDs []string, w 
 				cfg[k] = v
 			}
 		}
+		// An entry's own filter applies on top of the widget's.
+		if _, own := entry["where"]; own {
+			if where, ok := w.Config["where"]; ok {
+				cfg[sharedWhere] = where
+			}
+		}
 		for k, v := range shared {
 			cfg[k] = v
 		}
@@ -165,6 +171,7 @@ func evaluateMultiSeries(db sqlRunner, projectID string, projectIDs []string, w 
 const (
 	sharedRangeSince = "__range_since"
 	sharedRangeUntil = "__range_until"
+	sharedWhere      = "__where"
 )
 
 // sharedSeriesRange spans the events of every entry when the window has no

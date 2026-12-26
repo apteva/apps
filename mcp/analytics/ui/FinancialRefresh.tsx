@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { useAppEvents } from "./use-app-events";
 import { analyticsRequest } from "./Management";
+import { button, input } from "./parts";
 import { useLiveRefresh } from "./use-live-refresh";
 
-const input = "border border-border bg-bg-input rounded px-2 py-1 text-sm";
-const button =
-  "border border-border rounded px-3 py-1 text-sm hover:text-accent disabled:opacity-50";
 const date = (v: number) =>
   v > 0 && v < 8e15 ? new Date(v).toLocaleString() : "—";
 export const financialStateLabel = (state?: string, pending?: boolean) =>
@@ -259,6 +257,8 @@ export function FinancialRefresh({ project }: { project: string }) {
               </button>
             </div>
           </details>
+          <details className="space-y-3">
+          <summary className="cursor-pointer text-sm">Combine targets from several projects</summary>
           <h4 className="font-medium">Share a source target</h4>
           <p className="text-xs text-text-dim">
             Approve one target for one destination project. The destination must
@@ -427,6 +427,7 @@ export function FinancialRefresh({ project }: { project: string }) {
               </button>
             </div>
           ))}
+          </details>
         </>
       )}
     </section>

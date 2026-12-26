@@ -15,6 +15,8 @@ test("create dashboard and configure a custom widget", async ({ page }) => {
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto("/");
   await page.getByRole("button", { name: "Dashboards", exact: true }).click();
+  // With nothing saved yet, the tab opens on the choices for a first one.
+  await expect(page.getByText("Or start from a template")).toBeVisible();
   await page.getByLabel("New dashboard name").fill("Browser audit");
   await page
     .getByRole("button", { name: "Create dashboard", exact: true })
@@ -22,15 +24,12 @@ test("create dashboard and configure a custom widget", async ({ page }) => {
   await expect(
     page.getByRole("button", { name: "Browser audit", exact: true }),
   ).toBeVisible();
-  await page
-    .locator("select")
-    .filter({ has: page.locator('option[value="stat"]') })
-    .selectOption("stat");
-  await page.getByRole("button", { name: "Edit widget" }).click();
+  // A new widget opens ready to edit.
+  await page.getByLabel("Add widget").selectOption("stat");
   await page.getByLabel("Widget title").fill("Audit event count");
   await page.getByLabel("App", { exact: true }).fill("browser");
   await page.getByLabel("Event topic", { exact: true }).fill("visit");
-  await page.getByLabel("Window (24h, 7d, all or $filters.window)").fill("all");
+  await page.getByLabel("Period", { exact: true }).selectOption("all");
   await page.getByRole("button", { name: "Add filter" }).click();
   await page.getByLabel("Filter field 1").fill("props.number");
   await page.getByLabel("Filter type 1").selectOption("number");
@@ -147,6 +146,7 @@ test("reference management preserves inactive status and FX creates revisions", 
 }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "Manage", exact: true }).click();
+  await page.getByRole("button", { name: "Reference sets", exact: true }).click();
   await page.getByLabel("Set key").fill("browser-sites");
   await page.getByLabel("Set label").fill("Browser sites");
   await page.getByRole("button", { name: "Save set", exact: true }).click();
@@ -158,7 +158,7 @@ test("reference management preserves inactive status and FX creates revisions", 
   await expect(
     page.getByRole("button", { name: "Retired site · retired · inactive" }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "FX rates", exact: true }).click();
+  await page.getByRole("button", { name: "Exchange rates", exact: true }).click();
   await page.getByLabel("Rate", { exact: true }).fill("0.9");
   await page.getByRole("button", { name: "Save rate", exact: true }).click();
   await expect(page.getByText("Rate revision saved")).toBeVisible();
@@ -312,6 +312,7 @@ test("background financial worker updates an open Objectives tab", async ({
     );
   await expect(section.getByText(/42/).first()).toBeVisible();
   await page.getByRole("button", { name: "Manage", exact: true }).click();
+  await page.getByRole("button", { name: "Financial reporting", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Automatic financial reporting" }),
   ).toBeVisible();

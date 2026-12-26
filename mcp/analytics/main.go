@@ -20,7 +20,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: analytics
 display_name: Analytics
-version: 0.21.3
+version: 0.22.0
 description: |
   Generic event analytics for Apteva apps. Other apps call
   analytics_track to record typed events; analytics_query / count /
@@ -149,6 +149,17 @@ description: |
   v0.21.3 drops "All, combined" from Ranking widgets: with a filter, "All"
   lists every value's rows, each tagged with its value. Trend widgets keep
   both choices.
+
+  v0.22.0 fixes wrong numbers and lost events, and reworks the panel. New
+  projects capture every event once capture is on; an event that cannot be
+  stored is set aside with its reason and no longer stops capture. A metric's
+  own filter now combines with the dashboard's, metric tables group by numbers
+  and by (none), each line of a chart follows the dashboard filters, and
+  this_month compares with whole days of last month. Restored events stay
+  restored. Metric tables, ingestion with specs and filter lists are much
+  faster on large projects, and delivery receipts expire after 30 days.
+  Tables can count, and take min and max. The Overview leads with visitors,
+  sessions and pages; dashboards, widgets and settings are edited from lists.
 
   v0.21.2 gives Trend and Ranking widgets an "All, by <filter>" choice next to
   "All, combined": the trend draws one line per filter value and the ranking
@@ -545,7 +556,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: analytics/v0.21.3
+    ref: analytics/v0.22.0
     entry: mcp/analytics
   port: 8080
   health_check: /health

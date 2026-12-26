@@ -312,7 +312,7 @@ func (a *App) handleDashboardFilterOptions(w http.ResponseWriter, r *http.Reques
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
-	options, err := dashboardFilterOptions(requestReadDB(r), projectID, body.Filter)
+	options, err := cachedFilterOptions(r, projectID, body.Filter)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -402,7 +402,7 @@ func (a *App) handleDashboardGet(w http.ResponseWriter, r *http.Request, project
 func (a *App) handleDashboardUpdate(w http.ResponseWriter, r *http.Request, projectID string, id int64) {
 	var body struct {
 		Name        string         `json:"name"`
-		Description string         `json:"description"`
+		Description *string        `json:"description"`
 		Config      map[string]any `json:"config"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -414,10 +414,15 @@ func (a *App) handleDashboardUpdate(w http.ResponseWriter, r *http.Request, proj
 		http.Error(w, "name required", http.StatusBadRequest)
 		return
 	}
-	cfg, _ := json.Marshal(nonNilConfig(body.Config))
+	// Settings the caller leaves out keep their value, so a rename cannot
+	// drop the dashboard's filters.
+	var cfg any
+	if body.Config != nil {
+		cfg = mustConfigJSON(body.Config)
+	}
 	result, err := requestWriteDB(r).Exec(
-		`UPDATE dashboards SET name=?, description=?, config_json=?, updated_at=? WHERE id=? AND project_id=?`,
-		body.Name, body.Description, string(cfg), time.Now().UnixMilli(), id, projectID,
+		`UPDATE dashboards SET name=?, description=COALESCE(?,description), config_json=COALESCE(?,config_json), updated_at=? WHERE id=? AND project_id=?`,
+		body.Name, body.Description, cfg, time.Now().UnixMilli(), id, projectID,
 	)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -443,6 +448,8 @@ func (a *App) handleDashboardDelete(w http.ResponseWriter, r *http.Request, proj
 	writeJSON(w, map[string]any{"ok": true})
 }
 
+var widgetTypes = []string{"stat", "timeseries", "top", "breakdown", "table", "feed"}
+
 func (a *App) handleWidgetCreate(w http.ResponseWriter, r *http.Request, projectID string, dashboardID int64) {
 	if _, err := getDashboardForProject(requestReadDB(r), dashboardID, projectID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -457,8 +464,8 @@ func (a *App) handleWidgetCreate(w http.ResponseWriter, r *http.Request, project
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	if body.Type == "" {
-		http.Error(w, "type required", http.StatusBadRequest)
+	if !stringIn(body.Type, widgetTypes) {
+		http.Error(w, "type must be one of "+strings.Join(widgetTypes, ", "), http.StatusBadRequest)
 		return
 	}
 	if body.Title == "" {
@@ -486,8 +493,8 @@ func (a *App) handleWidgetUpdate(w http.ResponseWriter, r *http.Request, project
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	if body.Type == "" {
-		http.Error(w, "type required", http.StatusBadRequest)
+	if !stringIn(body.Type, widgetTypes) {
+		http.Error(w, "type must be one of "+strings.Join(widgetTypes, ", "), http.StatusBadRequest)
 		return
 	}
 	if body.Title == "" {
@@ -694,9 +701,12 @@ func evaluateWidgetScoped(db sqlRunner, projectID string, projectIDs []string, w
 			f.Since, f.Until = since, until
 		}
 	}
+	if f.Until > 0 {
+		f.PeriodEnd = windowPeriodEnd(stringConfig(cfg, "window", "24h"), loc, f.Until)
+	}
 	limit := intConfig(cfg, "limit", 10)
 	if entries, ok := widgetSeriesEntries(cfg); ok && w.Type == "timeseries" {
-		return evaluateMultiSeries(db, projectID, projectIDs, DashboardWidget{Type: w.Type, Config: cfg}, nil, entries)
+		return evaluateMultiSeries(db, projectID, projectIDs, DashboardWidget{Type: w.Type, Config: cfg}, selectedFilters, entries)
 	}
 	if metric, ok, err := metricFromConfig(db, projectID, cfg); err != nil {
 		return nil, err
@@ -712,6 +722,7 @@ func evaluateWidgetScoped(db sqlRunner, projectID string, projectIDs []string, w
 				if since, until, ok := previousWindowRange(stringConfig(cfg, "window", ""), loc, f.Since, f.Until); ok {
 					pf := f
 					pf.Since, pf.Until = since, until
+					pf.PeriodEnd = windowPeriodEnd(stringConfig(cfg, "window", ""), loc, until)
 					previous, err := evaluateMetric(db, projectID, metric, pf, map[string]bool{})
 					if err != nil {
 						return nil, err
@@ -824,30 +835,39 @@ func groupedMetricRows(db sqlRunner, f Filter, by, value, aggregation string, li
 	if !ok || by == "" {
 		return nil, fmt.Errorf("table grouping requires a valid by field")
 	}
-	valueExpr, numericPredicate, ok := numericValueExtract(value)
-	if !ok || value == "" {
-		return nil, fmt.Errorf("table aggregation requires a numeric event field or props.X")
-	}
-	if aggregation != "sum" && aggregation != "average" && aggregation != "latest" {
-		return nil, fmt.Errorf("table supports sum, average, or latest aggregation")
-	}
 	where, args, err := f.buildWhere()
 	if err != nil {
 		return nil, err
 	}
-	base := " FROM events WHERE " + numericPredicate + " AND " + valueExpr + " IS NOT NULL"
+	conditions := []string{}
 	if where != "" {
-		base += " AND " + where
+		conditions = append(conditions, where)
+	}
+	valueExpr := ""
+	if aggregation != "count" {
+		expr, numericPredicate, ok := numericValueExtract(value)
+		if !ok || value == "" {
+			return nil, fmt.Errorf("table aggregation requires a numeric event field or props.X")
+		}
+		valueExpr = "CAST(" + expr + " AS REAL)"
+		conditions = append([]string{numericPredicate, expr + " IS NOT NULL"}, conditions...)
+	}
+	base := " FROM events"
+	if len(conditions) > 0 {
+		base += " WHERE " + strings.Join(conditions, " AND ")
 	}
 	var query string
 	if aggregation == "latest" {
-		query = "WITH ranked AS (SELECT " + groupExpr + " AS group_value, CAST(" + valueExpr + " AS REAL) AS value, ts, id, ROW_NUMBER() OVER (PARTITION BY " + groupExpr + " ORDER BY ts DESC, id DESC) AS rn" + base + ") SELECT group_value, value, 1 AS count FROM ranked WHERE rn=1 ORDER BY value DESC LIMIT ?"
+		query = "WITH ranked AS (SELECT " + groupExpr + " AS group_value, " + valueExpr + " AS value, ts, id, ROW_NUMBER() OVER (PARTITION BY " + groupExpr + " ORDER BY ts DESC, id DESC) AS rn" + base + ") SELECT group_value, value, 1 AS count FROM ranked WHERE rn=1 ORDER BY value DESC LIMIT ?"
 	} else {
-		fn := "SUM"
-		if aggregation == "average" {
-			fn = "AVG"
+		measure, ok := map[string]string{
+			"count": "COUNT(*)", "sum": "SUM(" + valueExpr + ")", "average": "AVG(" + valueExpr + ")",
+			"min": "MIN(" + valueExpr + ")", "max": "MAX(" + valueExpr + ")",
+		}[aggregation]
+		if !ok {
+			return nil, fmt.Errorf("table supports count, sum, average, min, max, or latest aggregation")
 		}
-		query = "SELECT " + groupExpr + " AS group_value, " + fn + "(CAST(" + valueExpr + " AS REAL)) AS value, COUNT(*) AS count" + base + " GROUP BY group_value ORDER BY value DESC LIMIT ?"
+		query = "SELECT " + groupExpr + " AS group_value, " + measure + " AS value, COUNT(*) AS count" + base + " GROUP BY group_value ORDER BY value DESC, group_value LIMIT ?"
 	}
 	args = append(args, limit)
 	rows, err := db.Query(query, args...)
@@ -906,7 +926,10 @@ func addPreviousPeriodComparison(db sqlRunner, result map[string]any, current Fi
 	if !previousCountOK {
 		previousCount, _ = numericMapValue(previousResult["value"])
 	}
-	if currentCount <= 0 || previousCount <= 0 {
+	// Nothing this period is a real drop for a count or a total; an average or
+	// a latest value over no events has nothing to compare.
+	additive := aggregation == "count" || aggregation == "distinct" || aggregation == "sum" || aggregation == "sum_money"
+	if previousCount <= 0 || (currentCount <= 0 && !additive) {
 		return nil
 	}
 	currentValue, currentOK := numericMapValue(result["value"])
@@ -922,7 +945,7 @@ func addPreviousPeriodComparison(db sqlRunner, result map[string]any, current Fi
 		"change":         change,
 	}
 	if previousValue != 0 {
-		comparison["change_percent"] = change / previousValue * 100
+		comparison["change_percent"] = change / math.Abs(previousValue) * 100
 	}
 	result["comparison"] = comparison
 	return nil
@@ -1029,6 +1052,9 @@ func filterFromWidget(projectID string, cfg map[string]any) Filter {
 	}
 	if raw, ok := cfg["where"].(map[string]any); ok {
 		f.Where = raw
+	}
+	if raw, ok := cfg[sharedWhere].(map[string]any); ok {
+		f = f.narrowed(raw)
 	}
 	return f
 }
@@ -1506,21 +1532,24 @@ func dashboardFilterOptions(db sqlRunner, projectID string, filter map[string]an
 	if filterErr != nil {
 		return nil, filterErr
 	}
-	typedExpr := "json_quote(" + valueExpr + ")"
+	// Group on the raw value and its JSON type, and shape only the groups that
+	// come back: quoting and casting every event is most of the work.
+	kindExpr := "typeof(" + valueExpr + ")"
+	present := valueExpr + " IS NOT NULL"
 	if path, ok := propsJSONPath(valueField); ok {
-		typedExpr = "CASE json_type(props, '" + path + "') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE json_quote(" + valueExpr + ") END"
+		kindExpr = "json_type(props, '" + path + "')"
+		present = "kind IS NOT NULL"
 	}
-	presentPredicate := valueExpr + " IS NOT NULL"
-	if path, ok := propsJSONPath(valueField); ok {
-		presentPredicate = "json_type(props, '" + path + "') IS NOT NULL"
+	labelSelect := "NULL"
+	if labelField != "" && labelField != valueField {
+		labelSelect = "MAX(CAST(" + labelExpr + " AS TEXT))"
 	}
-	q := "SELECT " + typedExpr + " AS value, MAX(CAST(" + labelExpr + " AS TEXT)) AS label, COUNT(*) AS count FROM events"
+	q := "SELECT CASE kind WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE json_quote(value) END, label, count FROM (SELECT " +
+		kindExpr + " AS kind, " + valueExpr + " AS value, " + labelSelect + " AS label, COUNT(*) AS count FROM events WHERE "
 	if where != "" {
-		q += " WHERE " + where + " AND " + presentPredicate
-	} else {
-		q += " WHERE " + presentPredicate
+		q += where + " AND "
 	}
-	q += " GROUP BY value ORDER BY label COLLATE NOCASE LIMIT 200"
+	q += present + " GROUP BY kind, value) ORDER BY COALESCE(label, CAST(value AS TEXT)) COLLATE NOCASE LIMIT 200"
 	rows, err := db.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -1565,7 +1594,7 @@ func templateWidgets(name string) []DashboardWidget {
 		return nil
 	}
 	return []DashboardWidget{
-		{Type: "stat", Title: "Page Views Today", Config: map[string]any{"topic": "page_view", "window": "24h", "aggregation": "count", "format": "number"}},
+		{Type: "stat", Title: "Page Views", Config: map[string]any{"topic": "page_view", "window": "24h", "aggregation": "count", "format": "number"}},
 		{Type: "stat", Title: "Active Sessions", Config: map[string]any{"topic": "page_view", "window": "5m", "by": "session_id", "aggregation": "distinct", "format": "number"}},
 		{Type: "timeseries", Title: "Live Page Views", Config: map[string]any{"topic": "page_view", "window": "30m", "interval": "minute", "aggregation": "count", "format": "number"}},
 		{Type: "top", Title: "Top Pages", Config: map[string]any{"topic": "page_view", "window": "24h", "by": "props.path", "limit": 8}},

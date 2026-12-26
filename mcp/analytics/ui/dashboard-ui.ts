@@ -540,3 +540,28 @@ export function withPeriod(widget: { type: string; title: string; config: Record
   }
   return { ...widget, config };
 }
+
+// propertyFilter turns the Overview's "property = value" boxes into a where
+// clause. Events keep 5 and "5" apart, and nobody typing in a box knows which
+// one an app sent, so both readings are asked for.
+export function propertyFilter(key: string, value: string): Record<string, unknown> | undefined {
+  const name = key.trim().replace(/^props\./, "");
+  const text = value.trim();
+  if (!name || !text) return undefined;
+  const readings: unknown[] = [text];
+  if (text === "true" || text === "false") readings.push(text === "true");
+  else if (Number.isFinite(Number(text))) readings.push(Number(text));
+  return { [`props.${name}`]: readings.length > 1 ? readings : text };
+}
+
+// propertyNames lists the simple properties seen on some events, most common
+// first, as the "props.x" names every query uses.
+export function propertyNames(events: Array<{ props?: Record<string, unknown> }>): string[] {
+  const seen = new Map<string, number>();
+  for (const event of events) {
+    for (const [key, value] of Object.entries(event.props ?? {})) {
+      if (value === null || typeof value !== "object") seen.set(key, (seen.get(key) ?? 0) + 1);
+    }
+  }
+  return [...seen].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([key]) => `props.${key}`);
+}

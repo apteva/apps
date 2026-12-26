@@ -14,6 +14,8 @@ import {
 	resolveMetricConfig,
 	resolvedWindow,
 	scopedAppURL,
+  propertyFilter,
+  propertyNames,
 } from "./dashboard-ui";
 
 describe("dashboard UI helpers", () => {
@@ -116,4 +118,18 @@ describe("dashboard UI helpers", () => {
     const { start, end } = objectiveMonthBounds("2026-08");
     expect(formatObjectivePeriod(start, end, "UTC")).toBe("Aug 1, 2026 - Aug 31, 2026");
   });
+});
+
+test("a typed property filter matches however the app sent the value", () => {
+  expect(propertyFilter("seats", "5")).toEqual({ "props.seats": ["5", 5] });
+  expect(propertyFilter(" props.paid ", "true")).toEqual({ "props.paid": ["true", true] });
+  expect(propertyFilter("props.country", "FR")).toEqual({ "props.country": "FR" });
+  expect(propertyFilter("props.", "x")).toBeUndefined();
+  expect(propertyFilter("country", " ")).toBeUndefined();
+});
+
+test("property suggestions skip nested values and start with the common ones", () => {
+  expect(propertyNames([
+    { props: { b: 1, nested: { x: 1 } } }, { props: { a: null, b: 2 } }, {},
+  ])).toEqual(["props.b", "props.a"]);
 });

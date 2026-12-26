@@ -15,30 +15,24 @@ import (
 // are project-scoped, so across several projects each project converts with
 // its own rates and the results are added.
 func moneySourceSum(db sqlRunner, f Filter, source map[string]any, currency string) (float64, error) {
+	node, err := moneySourceGroups(db, f, source, "", currency)
+	if err != nil {
+		return 0, err
+	}
+	return node.at("")
+}
+
+// metricMoneyQuery reads a money source, reporting in the metric's currency.
+func metricMoneyQuery(source map[string]any, currency string) (MoneyQuery, error) {
 	if !validCurrencyCode(currency) {
-		return 0, errors.New("a metric with a sum_money source needs a currency")
+		return MoneyQuery{}, errors.New("a metric with a sum_money source needs a currency")
 	}
 	cfg := map[string]any{}
 	for k, v := range source {
 		cfg[k] = v
 	}
 	cfg["reporting_currency"] = currency
-	projects := []string{f.ProjectID}
-	if len(f.ProjectIDs) > 0 {
-		projects = f.ProjectIDs
-	}
-	total := 0.0
-	for _, project := range projects {
-		pf := f
-		pf.ProjectID, pf.ProjectIDs = project, nil
-		out, err := moneyScalarForWidget(db, pf, cfg)
-		if err != nil {
-			return 0, err
-		}
-		n, _ := numericMapValue(out["value"])
-		total += n
-	}
-	return total, nil
+	return moneyQueryFromConfig(cfg)
 }
 
 type metricKind int

@@ -15,6 +15,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -244,10 +246,19 @@ func streamFirehose(ctx *sdk.AppCtx, gateway, token string, lastSeq *uint64) err
 		return &httpStatusError{resp.StatusCode}
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 4096), 512*1024)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+	for {
+		line, tooLong, err := readBoundedLine(reader, maxFirehoseLine)
+		if err != nil {
+			return err
+		}
+		if tooLong {
+			// Larger than any event we could store. Reconnecting would only
+			// meet the same line again, so say so and read on.
+			captureError(ctx, errors.New("skipped a bus event larger than 512 KiB"))
+			continue
+		}
+		line = bytes.TrimSpace(line)
 		if !bytes.HasPrefix(line, []byte("data:")) {
 			continue
 		}
@@ -257,7 +268,8 @@ func streamFirehose(ctx *sdk.AppCtx, gateway, token string, lastSeq *uint64) err
 		}
 		var ev captureEnvelope
 		if err := json.Unmarshal(payload, &ev); err != nil {
-			return fmt.Errorf("invalid firehose event: %w", err)
+			captureError(ctx, fmt.Errorf("skipped an unreadable bus event: %w", err))
+			continue
 		}
 		canonical, _ := json.Marshal(ev)
 		identity := fmt.Sprintf("%x", sha256.Sum256(canonical))
@@ -301,10 +313,30 @@ func streamFirehose(ctx *sdk.AppCtx, gateway, token string, lastSeq *uint64) err
 			*lastSeq = ev.Seq
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return err
+}
+
+const maxFirehoseLine = 512 * 1024
+
+// readBoundedLine reads one line without its newline. A line longer than max
+// is consumed to its end and reported as too long rather than as an error.
+func readBoundedLine(r *bufio.Reader, max int) (line []byte, tooLong bool, err error) {
+	for {
+		part, err := r.ReadSlice('\n')
+		if !tooLong {
+			if len(line)+len(part) > max {
+				line, tooLong = nil, true
+			} else {
+				line = append(line, part...)
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err == io.EOF && (len(line) > 0 || tooLong) {
+			return line, tooLong, nil
+		}
+		return line, tooLong, err
 	}
-	return io.EOF
 }
 
 type captureEnvelope struct {
@@ -370,7 +402,7 @@ func processCaptureEnvelope(ctx *sdk.AppCtx, identity string, ev captureEnvelope
 		if ev.Time != "" {
 			t, err := time.Parse(time.RFC3339Nano, ev.Time)
 			if err != nil {
-				return fmt.Errorf("invalid producer timestamp: %w", err)
+				return failCapture(ctx, identity, ev, fmt.Errorf("invalid producer timestamp: %w", err))
 			}
 			ts = t.UnixMilli()
 		}
@@ -384,7 +416,10 @@ func processCaptureEnvelope(ctx *sdk.AppCtx, identity string, ev captureEnvelope
 		if err != nil {
 			var rejected *rejectedEventError
 			if !errors.As(err, &rejected) {
-				return err
+				if retryableStoreError(err) {
+					return err
+				}
+				return failCapture(ctx, identity, ev, err)
 			}
 		} else {
 			capturedTotal.Add(1)
@@ -395,10 +430,57 @@ func processCaptureEnvelope(ctx *sdk.AppCtx, identity string, ev captureEnvelope
 	return err
 }
 
-func replayCaptureInbox(ctx *sdk.AppCtx) error {
-	rows, err := ctx.AppDB().Query(`SELECT identity,payload FROM capture_inbox WHERE processed_at IS NULL ORDER BY received_at LIMIT 256`)
-	if err != nil {
+// retryableStoreError reports whether storing an event failed for a reason
+// that has nothing to do with the event (a busy or closed database, a
+// cancelled request), so trying again later can succeed.
+func retryableStoreError(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, sql.ErrConnDone) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, driver.ErrBadConn) {
+		return true
+	}
+	// Any SQLite error is about the write, not the event: events are checked
+	// before they reach a table.
+	var stored interface{ Code() int }
+	return errors.As(err, &stored)
+}
+
+// failCapture sets aside an accepted event that cannot be recorded, so it
+// never holds up the events behind it. The reason is kept on the inbox row
+// and shown with the topic's spec issues.
+func failCapture(ctx *sdk.AppCtx, identity string, ev captureEnvelope, cause error) error {
+	now := time.Now().UnixMilli()
+	if _, err := ctx.AppDB().Exec(`UPDATE capture_inbox SET processed_at=?,error=? WHERE identity=?`, now, cause.Error(), identity); err != nil {
 		return err
+	}
+	return recordEventSpecViolations(ctx.AppDB(), 0, []EventSpecViolation{{
+		ProjectID: ev.ProjectID, App: ev.App, Topic: ev.Topic, ViolationType: "capture_failed", Message: cause.Error(), SeenAt: now,
+	}})
+}
+
+// retryFailedCaptures puts a topic's set-aside events back in the queue after
+// its spec changed. The inbox worker picks them up within a minute.
+func retryFailedCaptures(db sqlRunner, project, app, topic string) error {
+	_, err := db.Exec(`UPDATE capture_inbox SET processed_at=NULL,error='' WHERE error!=''
+		AND json_extract(payload,'$.project_id')=? AND json_extract(payload,'$.app')=? AND json_extract(payload,'$.topic')=?`, project, app, topic)
+	return err
+}
+
+// replayCaptureInbox records every event still waiting in the inbox.
+func replayCaptureInbox(ctx *sdk.AppCtx) error {
+	for {
+		n, err := replayCaptureBatch(ctx)
+		if err != nil || n < captureReplayBatch {
+			return err
+		}
+	}
+}
+
+const captureReplayBatch = 256
+
+func replayCaptureBatch(ctx *sdk.AppCtx) (int, error) {
+	rows, err := ctx.AppDB().Query(`SELECT identity,payload FROM capture_inbox WHERE processed_at IS NULL ORDER BY received_at LIMIT ?`, captureReplayBatch)
+	if err != nil {
+		return 0, err
 	}
 	type pending struct{ id, raw string }
 	items := []pending{}
@@ -406,25 +488,29 @@ func replayCaptureInbox(ctx *sdk.AppCtx) error {
 		var p pending
 		if err = rows.Scan(&p.id, &p.raw); err != nil {
 			rows.Close()
-			return err
+			return 0, err
 		}
 		items = append(items, p)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for _, p := range items {
 		var ev captureEnvelope
 		if err = json.Unmarshal([]byte(p.raw), &ev); err != nil {
-			return err
+			err = failCapture(ctx, p.id, ev, fmt.Errorf("unreadable event: %w", err))
+			if err != nil {
+				return 0, err
+			}
+			continue
 		}
 		if err = processCaptureEnvelope(ctx, p.id, ev); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return nil
+	return len(items), nil
 }
 
 var captureEmits = struct {
@@ -486,7 +572,16 @@ func projectCaptureConfig(project string) captureConfig {
 	if captureProjects == nil {
 		return captureCfg
 	}
-	return captureProjects[project]
+	if cfg, ok := captureProjects[project]; ok {
+		return cfg
+	}
+	return defaultCaptureConfig()
+}
+
+// defaultCaptureConfig is what a project has before anyone saves its policy:
+// off, and keeping every event once it is switched on.
+func defaultCaptureConfig() captureConfig {
+	return captureConfig{Mode: "denylist", SampleRate: 1}
 }
 func anyCaptureEnabled() bool {
 	captureMu.RLock()
@@ -529,18 +624,19 @@ func (a *App) handleCaptureGet(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := projectCaptureConfig(projectID)
 	var captured int64
-	q := "SELECT COUNT(*) FROM events WHERE source = 'bus'"
+	q := "SELECT COUNT(*) FROM events WHERE source='bus'"
 	var args []any
 	if pid := projectID; pid != "" {
 		q += " AND project_id = ?"
 		args = append(args, pid)
 	}
 	_ = globalCtx.AppDB().QueryRow(q, args...).Scan(&captured)
-	var gaps int64
+	var gaps, failed int64
 	var lastError string
+	_ = globalCtx.AppDB().QueryRow(`SELECT COUNT(*) FROM capture_inbox WHERE error!='' AND json_extract(payload,'$.project_id')=?`, projectID).Scan(&failed)
 	_ = globalCtx.AppDB().QueryRow(`SELECT gaps,last_error FROM capture_state WHERE id=1`).Scan(&gaps, &lastError)
 	writeJSON(w, map[string]any{
-		"scope": "project", "delivery": "best_effort_with_durable_inbox", "gaps": gaps, "last_error": lastError,
+		"scope": "project", "delivery": "best_effort_with_durable_inbox", "gaps": gaps, "last_error": lastError, "failed": failed,
 		"continuity":     "The platform firehose has a finite replay buffer. Offline gaps cannot always be recovered.",
 		"enabled":        cfg.Enabled,
 		"mode":           cfg.Mode,
@@ -560,13 +656,17 @@ func (a *App) handleCaptureSet(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var c captureConfig
+	c := defaultCaptureConfig()
 	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
 	if !stringIn(c.Mode, []string{"all", "allowlist", "denylist"}) || c.SampleRate < 0 || c.SampleRate > 1 || len(c.Topics) > 100 {
 		http.Error(w, "invalid capture policy", http.StatusBadRequest)
+		return
+	}
+	if c.Enabled && c.SampleRate == 0 {
+		http.Error(w, "a sample of 0% would record nothing; raise it, or turn capture off", http.StatusBadRequest)
 		return
 	}
 	raw, _ := json.Marshal(c)

@@ -7,6 +7,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -56,6 +57,16 @@ func scopedFilterFromRequest(r *http.Request) (Filter, error) {
 	return f, nil
 }
 
+// queryError answers a failed read: 400 with the reason when the filter is
+// wrong, 500 otherwise.
+func queryError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	if errors.Is(err, errBadFilter) {
+		status = http.StatusBadRequest
+	}
+	http.Error(w, err.Error(), status)
+}
+
 func parseInt64(s string) int64 {
 	n, _ := strconv.ParseInt(s, 10, 64)
 	return n
@@ -86,12 +97,12 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	ov, err := overview(db, f)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		queryError(w, err)
 		return
 	}
 	topics, err := topicsWindowed(db, f, queryLimit(r, 50, 500))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		queryError(w, err)
 		return
 	}
 	ov["topics_list"] = topics
@@ -192,7 +203,7 @@ func (a *App) handleSeries(w http.ResponseWriter, r *http.Request) {
 	}
 	series, err := dailySeries(requestReadDB(r), f)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		queryError(w, err)
 		return
 	}
 	writeJSON(w, map[string]any{"series": series})
@@ -236,7 +247,7 @@ func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	rows, err := queryRows(requestReadDB(r), f, queryLimit(r, 50, 500))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		queryError(w, err)
 		return
 	}
 	writeJSON(w, map[string]any{"events": rows})

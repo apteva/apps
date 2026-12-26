@@ -19,4 +19,5 @@ for ((i=0;i<120;i++)); do
  sleep 1
 done
 if [[ ! -s "$ANALYTICS_BROWSER_DIR/url" ]]; then cat "$ANALYTICS_BROWSER_DIR/server.log"; kill "$server_pid"; exit 1; fi
-bunx --no-install playwright test
+# Pass a file name to run only that file; each run has its own server and data.
+bunx --no-install playwright test "$@"

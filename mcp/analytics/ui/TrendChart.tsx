@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { areaChartEndMarkerPath, areaChartGeometry, formatMetric } from "./dashboard-ui";
+import { bucketLabel } from "./SeriesChart";
 import type { WidgetConfig } from "./standalone-config";
 
 export default function TrendChart({ rows, config, gradientId }: {
@@ -19,22 +20,24 @@ export default function TrendChart({ rows, config, gradientId }: {
   const positions = timestamps.map(time => last > first ? 8 + (time - first) / (last - first) * 284 : 150);
   const date = (index: number, full = false) => {
     const row = rows[index];
-    const ts = Number(row.ts) || Date.parse(String(row.bucket));
-    return Number.isFinite(ts) ? new Date(ts).toLocaleDateString(undefined, {
-      month: "short", day: "numeric", ...(full ? { year: "numeric" } : {}),
-      ...(config.interval === "hour" ? { hour: "numeric", minute: "2-digit" } : {}),
-    }) : String(row.bucket);
+    const day = /^\d{4}-\d{2}-\d{2}$/.exec(String(row.label || row.bucket || ""));
+    if (day) return new Date(`${day[0]}T12:00:00Z`).toLocaleDateString(undefined, { month: "short", day: "numeric", ...(full ? { year: "numeric" } : {}), timeZone: "UTC" });
+    return bucketLabel(row, config.interval);
   };
   const index = active != null && active < rows.length ? active : null;
   const x = index == null ? 0 : positions[index] / 3;
   const point = points.find(point => point.index === index);
+  // Four steps over a small range round to the same whole number; label only
+  // the steps that are one.
+  const steps = [0, 1, 2, 3].map(step => max - (max - min) * step / 3);
+  const whole = max - min >= 10 || config.format === "percent" || config.format === "currency" || config.aggregation === "sum_money";
   const tooltipID = `${gradientId}-tooltip`;
 
   return <div className="flex min-h-0 flex-1 flex-col">
     <div className="flex flex-1 gap-2" style={{ minHeight: 176 }}>
-      <div className="relative shrink-0 text-right text-[10px] tabular-nums text-text-dim" style={{ width: 48 }} aria-hidden="true">
-        {[0, 1, 2, 3].map(step => <span key={step} className="absolute right-0" style={{ top: `${(8 + step * 26) / 92 * 100}%`, transform: "translateY(-50%)" }}>
-          {formatMetric(max - (max - min) * step / 3, { ...config, compact: true, decimals: 0 })}
+      <div className="relative shrink-0 text-right tabular-nums text-text-dim" style={{ width: 48, fontSize: 10 }} aria-hidden="true">
+        {steps.map((value, step) => <span key={step} className="absolute right-0" style={{ top: `${(8 + step * 26) / 92 * 100}%`, transform: "translateY(-50%)" }}>
+          {whole || Number.isInteger(value) ? formatMetric(value, { ...config, compact: true, decimals: 0 }) : ""}
         </span>)}
       </div>
       <div className="relative min-w-0 flex-1">
@@ -67,13 +70,13 @@ export default function TrendChart({ rows, config, gradientId }: {
           <div id={tooltipID} role="tooltip" className="pointer-events-none absolute z-10 rounded border border-border bg-bg-card px-3 py-2 text-xs shadow-lg" style={{
             top: 0, left: `${x}%`, maxWidth: "100%", transform: x < 20 ? "translateX(0)" : x > 80 ? "translateX(-100%)" : "translateX(-50%)",
           }}>
-            <div className="whitespace-nowrap text-[10px] text-text-muted">{date(index, true)}</div>
+            <div className="whitespace-nowrap text-text-muted" style={{ fontSize: 10 }}>{date(index, true)}</div>
             <div className="font-bold tabular-nums text-text">{values[index] == null ? "No observation" : formatMetric(values[index], config)}</div>
           </div>
         </>}
       </div>
     </div>
-    <div className="mt-1 flex shrink-0 justify-between text-[10px] text-text-dim" style={{ marginLeft: 56 }}><span>{date(0)}</span><span>{date(rows.length - 1)}</span></div>
-    <div className="mt-3 flex shrink-0 items-center justify-between gap-2 text-xs text-text-muted"><span>Latest: <span className="tabular-nums text-text">{formatMetric(values.at(-1) ?? null, config)}</span></span><span className="text-[10px] text-text-dim">Hover for details</span></div>
+    <div className="mt-1 flex shrink-0 justify-between text-text-dim" style={{ marginLeft: 56, fontSize: 10 }}><span>{date(0)}</span><span>{date(rows.length - 1)}</span></div>
+    <div className="mt-3 flex shrink-0 items-center justify-between gap-2 text-xs text-text-muted"><span>Latest: <span className="tabular-nums text-text">{formatMetric(values.at(-1) ?? null, config)}</span></span><span className="text-text-dim" style={{ fontSize: 10 }}>Hover for details</span></div>
   </div>;
 }

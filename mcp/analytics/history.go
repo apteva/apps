@@ -213,8 +213,17 @@ func advanceHistoryLoad(ctx context.Context, db sqlDatabase, api sdk.EventHistor
 				stored++
 			case errors.As(err, &rejected), errors.Is(err, errDeliveryReused):
 				h.Skipped++
-			default:
+			case retryableStoreError(err):
 				return finish("failed", err.Error())
+			default:
+				// One event the topic's spec cannot store does not cost the rest
+				// of the history; the reason is listed with the spec's issues.
+				h.Skipped++
+				if err := recordEventSpecViolations(db, 0, []EventSpecViolation{{
+					ProjectID: h.ProjectID, App: h.App, Topic: h.Topic, ViolationType: "history_skipped", Message: err.Error(), SeenAt: time.Now().UnixMilli(),
+				}}); err != nil {
+					return err
+				}
 			}
 		}
 		h.cursor = result.NextCursor

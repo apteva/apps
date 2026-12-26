@@ -413,11 +413,11 @@ func (a *App) toolEventSpecDelete(ctx *sdk.AppCtx, args map[string]any) (any, er
 	if err != nil {
 		return nil, err
 	}
-	res, err := toolWriter(ctx).Exec(`DELETE FROM event_specs WHERE id=? AND project_id=?`, id, projectID)
+	found, err := deleteEventSpec(toolWriter(ctx), projectID, id)
 	if err != nil {
 		return nil, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if !found {
 		return nil, errors.New("event spec not found in current project")
 	}
 	return map[string]any{"ok": true}, nil

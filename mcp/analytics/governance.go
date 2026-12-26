@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	sdk "github.com/apteva/app-sdk"
 	"net/http"
@@ -75,7 +76,8 @@ func pruneProject(ctx context.Context, db *sql.DB, project string, now int64) (i
 		rows, err := tx.Query(`SELECT e.id,json_object('id',e.id,'ts',e.ts,'app',e.app,'topic',e.topic,'project_id',e.project_id,'install_id',e.install_id,'user_id',e.user_id,'session_id',e.session_id,'source',e.source,'upsert_key',e.upsert_key,'props',json(e.props))
           FROM events e WHERE e.project_id=? AND e.ts<? AND e.source!='rollup'
           AND NOT EXISTS(SELECT 1 FROM financial_mappings fm WHERE fm.component_event_id=e.id)
-          AND NOT EXISTS(SELECT 1 FROM event_specs s WHERE s.project_id=e.project_id AND s.app=e.app AND s.topic=e.topic AND s.ingest_mode IN ('upsert','raw_plus_rollup')) ORDER BY e.ts,e.id LIMIT 1000`, project, now-int64(policy.EventDays)*86400000)
+          AND NOT EXISTS(SELECT 1 FROM restored_events re WHERE re.event_id=e.id)
+          AND NOT EXISTS(SELECT 1 FROM event_specs s WHERE s.project_id=e.project_id AND s.app=e.app AND s.topic=e.topic AND s.ingest_mode IN ('upsert','raw_plus_rollup')) ORDER BY e.ts,e.id LIMIT ?`, project, now-int64(policy.EventDays)*86400000, retentionBatch)
 		if err != nil {
 			return 0, err
 		}
@@ -122,8 +124,94 @@ func (a *App) retentionWorker(ctx context.Context, app *sdk.AppCtx) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	_, err := pruneProject(ctx, app.AppDB(), project, time.Now().UnixMilli())
-	return err
+	// Batches keep each write lock short; several per run keep up with sites
+	// that receive more events than one batch between two runs.
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		n, err := pruneProject(ctx, app.AppDB(), project, time.Now().UnixMilli())
+		if err != nil || n < retentionBatch || time.Now().After(deadline) {
+			return err
+		}
+	}
+}
+
+const (
+	retentionBatch = 1000
+	receiptKeep    = 30 * 24 * time.Hour
+	receiptEvery   = time.Hour
+)
+
+var receiptRun time.Time // guarded by captureInboxRun
+
+// pruneReceipts forgets website and bus deliveries old enough that no retry
+// can still arrive (the tag gives up after a day, the bus inbox after a
+// week), and the per-key counting marks that go with them.
+func pruneReceipts(ctx context.Context, db *sql.DB, cutoff int64, batch int, budget time.Duration) (int64, error) {
+	deadline := time.Now().Add(budget)
+	var total int64
+	for {
+		res, err := db.ExecContext(ctx, `DELETE FROM ingest_receipts WHERE rowid IN (
+			SELECT rowid FROM ingest_receipts WHERE source IN ('web','bus') AND created_at<? ORDER BY created_at LIMIT ?)`, cutoff, batch)
+		if err != nil {
+			return total, err
+		}
+		n, err := res.RowsAffected()
+		total += n
+		if err != nil || time.Now().After(deadline) {
+			return total, err
+		}
+		if n < int64(batch) {
+			break
+		}
+	}
+	// Every mark below the oldest delivery still remembered is past its use.
+	var oldest int64
+	err := db.QueryRowContext(ctx, `SELECT event_id FROM ingest_receipts WHERE source IN ('web','bus') ORDER BY created_at,event_id LIMIT 1`).Scan(&oldest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return total, nil
+	}
+	if err != nil {
+		return total, err
+	}
+	keys, err := int64Column(ctx, db, `SELECT id FROM write_keys`)
+	if err != nil {
+		return total, err
+	}
+	for _, key := range keys {
+		for !time.Now().After(deadline) {
+			res, err := db.ExecContext(ctx, `DELETE FROM collected_key_events WHERE rowid IN (
+				SELECT rowid FROM collected_key_events WHERE key_id=? AND event_id<? LIMIT ?)`, key, oldest, batch)
+			if err != nil {
+				return total, err
+			}
+			n, err := res.RowsAffected()
+			total += n
+			if err != nil {
+				return total, err
+			}
+			if n < int64(batch) {
+				break
+			}
+		}
+	}
+	return total, nil
+}
+
+func int64Column(ctx context.Context, db *sql.DB, query string) ([]int64, error) {
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var n int64
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
 }
 
 const (
@@ -152,7 +240,19 @@ func (a *App) captureInboxWorker(ctx context.Context, app *sdk.AppCtx) error {
 		return nil
 	}
 	captureInboxRun.last = now
-	_, err := pruneCaptureInbox(ctx, app.AppDB(), now.Add(-captureInboxKeep).UnixMilli(), captureInboxBatch, captureInboxBudget)
+	// Picks up events set aside by a spec that has since been corrected, and
+	// anything left waiting while the bus connection is healthy.
+	if err := replayCaptureInbox(app); err != nil {
+		return err
+	}
+	if _, err := pruneCaptureInbox(ctx, app.AppDB(), now.Add(-captureInboxKeep).UnixMilli(), captureInboxBatch, captureInboxBudget); err != nil {
+		return err
+	}
+	if now.Sub(receiptRun) < receiptEvery {
+		return nil
+	}
+	receiptRun = now
+	_, err := pruneReceipts(ctx, app.AppDB(), now.Add(-receiptKeep).UnixMilli(), captureInboxBatch, captureInboxBudget)
 	return err
 }
 
@@ -239,6 +339,10 @@ func (a *App) handleArchiveRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err = tx.Exec(`DELETE FROM event_archive WHERE id=?`, row.ID); err == nil {
+		// Without this the next retention run would archive it again.
+		_, err = tx.Exec(`INSERT OR REPLACE INTO restored_events VALUES(?,?)`, row.ID, time.Now().UnixMilli())
+	}
+	if err == nil {
 		err = tx.Commit()
 	}
 	if err != nil {
@@ -271,7 +375,7 @@ func (a *App) handleHealth(w http.ResponseWriter, r *http.Request) {
 	_ = db.QueryRow(`SELECT gaps,last_error FROM capture_state WHERE id=1`).Scan(&gaps, &lastError)
 	_ = db.QueryRow(`PRAGMA page_count`).Scan(&pageCount)
 	_ = db.QueryRow(`PRAGMA page_size`).Scan(&pageSize)
-	_ = db.QueryRow(`SELECT COUNT(*) FROM analytics_migration_issues i JOIN events e ON e.id=i.event_id WHERE e.project_id=?`, project).Scan(&migrationIssues)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM analytics_migration_issues i CROSS JOIN events e ON e.id=i.event_id WHERE e.project_id=?`, project).Scan(&migrationIssues)
 	writeJSON(w, map[string]any{"migration_issues": migrationIssues, "events": events, "violations": violations, "archived": archived, "capture_pending": pending, "capture_gaps": gaps, "capture_error": lastError, "database_bytes_global": pageCount * pageSize, "query_count_global": queryCount.Load(), "query_total_ms_global": queryMillis.Load(), "delivery_guarantee": "best effort; upstream firehose is not durable"})
 }
 func (a *App) handleFX(w http.ResponseWriter, r *http.Request) {

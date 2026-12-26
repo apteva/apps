@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { analyticsRequest } from "./Management";
+import { button, input } from "./parts";
 
 // The In / Out / Net template form. It names no app: the operator lists
 // the topics that bring money in and send it out, previews what Analytics
@@ -12,9 +13,6 @@ export type FlowSource = {
 export type FlowTemplate = {
   name: string; label: string; currency: string; timezone: string; in: FlowSource[]; out: FlowSource[];
 };
-
-const input = "border border-border bg-bg-input rounded px-2 py-1 text-sm min-w-0";
-const button = "border border-border rounded px-3 py-1 text-sm hover:text-accent";
 
 export const emptySource = (): FlowSource => ({ app: "", topic: "", amount_field: "", amount_unit: "minor", currency_field: "", id_field: "", date_field: "" });
 
@@ -145,7 +143,7 @@ export default function FlowTemplateForm({ projectId, onApplied, onCancel }: {
       </ul>
       {plan.warning && <div className="text-warn">{plan.warning}</div>}
       <div className="text-text-dim text-xs">{loadHistory
-        ? "Past events load in the background; Management › past events shows progress. An app that offers no history adds only new events."
+        ? "Past events load in the background; Manage, Past events shows progress. An app that offers no history adds only new events."
         : "Only events from now on are counted."}</div>
     </div>}
     {error && <div role="alert" className="text-error text-sm">{error}</div>}

@@ -298,7 +298,9 @@ func currencyMinorDigits(currency string) int {
 	return 2
 }
 
-func moneyAggregate(db sqlRunner, f Filter, q MoneyQuery, bucketExpr string) (map[string]*moneyBucket, error) {
+// moneyAggregate sums converted amounts per bucket. A row that cannot be
+// converted fails the whole sum, or only its own bucket when failed is given.
+func moneyAggregate(db sqlRunner, f Filter, q MoneyQuery, bucketExpr string, failed map[string]error) (map[string]*moneyBucket, error) {
 	valueExpr, numericPredicate, _ := numericValueExtract(q.Value)
 	currencyExpr, _ := propsExtract(q.CurrencyField)
 	dateExpr := "CAST(ts AS TEXT)"
@@ -343,60 +345,71 @@ func moneyAggregate(db sqlRunner, f Filter, q MoneyQuery, bucketExpr string) (ma
 		if err := rows.Scan(&id, &eventTS, &bucket, &amountText, &numeric, &currency, &rawRateDate); err != nil {
 			return nil, err
 		}
-		amount, _ = strconv.ParseFloat(amountText, 64)
-		if numeric == 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
-			return nil, fmt.Errorf("sum_money value %q contains a non-numeric row at event %d", q.Value, id)
-		}
-		currency = strings.ToUpper(strings.TrimSpace(currency))
-		if !validCurrencyCode(currency) {
-			return nil, fmt.Errorf("sum_money currency_field %q contains invalid currency %q at event %d", q.CurrencyField, currency, id)
-		}
-		if q.RateDateField != "" && rawRateDate == "" {
-			return nil, fmt.Errorf("missing rate_date_field %q at event %d", q.RateDateField, id)
-		}
-		rateDate, err := parseMoneyRateDate(rawRateDate, eventTS)
-		if err != nil {
-			return nil, fmt.Errorf("sum_money rate_date_field %q at event %d: %w", q.RateDateField, id, err)
-		}
-		_, used, err := idx.resolve(currency, q.ReportingCurrency, rateDate)
-		if err != nil {
-			return nil, err
-		}
-		sourceMajor := amount
-		if q.AmountUnit == "minor" {
-			sourceMajor /= math.Pow10(currencyMinorDigits(currency))
-		}
-		conversionKey := fmt.Sprintf("%s/%s/%d/%g/%t", amountText, currency, used.RevisionID, used.QuotedRate, used.Inverse)
-		convertedMinor, found := conversions[conversionKey]
-		if !found {
-			convertedMinor, err = convertMinor(amountText, used, currencyMinorDigits(currency), currencyMinorDigits(q.ReportingCurrency), q.AmountUnit)
+		err := func() error {
+			amount, _ = strconv.ParseFloat(amountText, 64)
+			if numeric == 0 || math.IsNaN(amount) || math.IsInf(amount, 0) {
+				return fmt.Errorf("sum_money value %q contains a non-numeric row at event %d", q.Value, id)
+			}
+			currency = strings.ToUpper(strings.TrimSpace(currency))
+			if !validCurrencyCode(currency) {
+				return fmt.Errorf("sum_money currency_field %q contains invalid currency %q at event %d", q.CurrencyField, currency, id)
+			}
+			if q.RateDateField != "" && rawRateDate == "" {
+				return fmt.Errorf("missing rate_date_field %q at event %d", q.RateDateField, id)
+			}
+			rateDate, err := parseMoneyRateDate(rawRateDate, eventTS)
 			if err != nil {
-				return nil, fmt.Errorf("sum_money event %d: %w", id, err)
+				return fmt.Errorf("sum_money rate_date_field %q at event %d: %w", q.RateDateField, id, err)
 			}
-			if len(conversions) < 2048 {
-				conversions[conversionKey] = convertedMinor
+			_, used, err := idx.resolve(currency, q.ReportingCurrency, rateDate)
+			if err != nil {
+				return err
+			}
+			sourceMajor := amount
+			if q.AmountUnit == "minor" {
+				sourceMajor /= math.Pow10(currencyMinorDigits(currency))
+			}
+			conversionKey := fmt.Sprintf("%s/%s/%d/%g/%t", amountText, currency, used.RevisionID, used.QuotedRate, used.Inverse)
+			convertedMinor, found := conversions[conversionKey]
+			if !found {
+				convertedMinor, err = convertMinor(amountText, used, currencyMinorDigits(currency), currencyMinorDigits(q.ReportingCurrency), q.AmountUnit)
+				if err != nil {
+					return fmt.Errorf("sum_money event %d: %w", id, err)
+				}
+				if len(conversions) < 2048 {
+					conversions[conversionKey] = convertedMinor
+				}
+			}
+			entry := buckets[bucket]
+			if entry == nil {
+				entry = &moneyBucket{Breakdown: map[string]*moneyBreakdown{}, Rates: map[string]moneyRateUse{}}
+				buckets[bucket] = entry
+			}
+			if (convertedMinor > 0 && entry.ValueMinor > math.MaxInt64-convertedMinor) || (convertedMinor < 0 && entry.ValueMinor < math.MinInt64-convertedMinor) {
+				return errors.New("sum_money total overflows")
+			}
+			entry.ValueMinor += convertedMinor
+			entry.Count++
+			line := entry.Breakdown[currency]
+			if line == nil {
+				line = &moneyBreakdown{Currency: currency}
+				entry.Breakdown[currency] = line
+			}
+			line.OriginalValue += sourceMajor
+			line.ConvertedValue += float64(convertedMinor) / targetScale
+			line.Count++
+			rateKey := fmt.Sprintf("%s/%s/%d/%.12g", used.BaseCurrency, used.QuoteCurrency, used.AsOf, used.Rate)
+			entry.Rates[rateKey] = used
+			return nil
+		}()
+		if err != nil {
+			if failed == nil {
+				return nil, err
+			}
+			if failed[bucket] == nil {
+				failed[bucket] = err
 			}
 		}
-		entry := buckets[bucket]
-		if entry == nil {
-			entry = &moneyBucket{Breakdown: map[string]*moneyBreakdown{}, Rates: map[string]moneyRateUse{}}
-			buckets[bucket] = entry
-		}
-		if (convertedMinor > 0 && entry.ValueMinor > math.MaxInt64-convertedMinor) || (convertedMinor < 0 && entry.ValueMinor < math.MinInt64-convertedMinor) {
-			return nil, errors.New("sum_money total overflows")
-		}
-		entry.ValueMinor += convertedMinor
-		entry.Count++
-		line := entry.Breakdown[currency]
-		if line == nil {
-			line = &moneyBreakdown{Currency: currency}
-			entry.Breakdown[currency] = line
-		}
-		line.OriginalValue += sourceMajor
-		line.ConvertedValue += float64(convertedMinor) / targetScale
-		line.Count++
-		rateKey := fmt.Sprintf("%s/%s/%d/%.12g", used.BaseCurrency, used.QuoteCurrency, used.AsOf, used.Rate)
-		entry.Rates[rateKey] = used
 	}
 	return buckets, rows.Err()
 }
@@ -444,7 +457,7 @@ func moneyScalarForWidget(db sqlRunner, f Filter, cfg map[string]any) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	buckets, err := moneyAggregate(db, f, q, "")
+	buckets, err := moneyAggregate(db, f, q, "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -467,7 +480,7 @@ func moneySeriesForWidget(db sqlRunner, f Filter, interval string, cfg map[strin
 	if len(g.Starts) == 0 {
 		return []map[string]any{}, moneyBucketResult(&moneyBucket{Breakdown: map[string]*moneyBreakdown{}, Rates: map[string]moneyRateUse{}}, q), nil
 	}
-	buckets, err := moneyAggregate(db, g.clip(f), q, g.bucketExpr())
+	buckets, err := moneyAggregate(db, g.clip(f), q, g.bucketExpr(), nil)
 	if err != nil {
 		return nil, nil, err
 	}

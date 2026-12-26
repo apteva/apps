@@ -56,6 +56,9 @@ func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		}
 		in.ProjectID = project
 		in.Currency = strings.ToUpper(strings.TrimSpace(in.Currency))
+		if strings.TrimSpace(in.Label) == "" {
+			in.Label = in.Key
+		}
 		if err := validateMetricDefinition(in); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
@@ -70,8 +73,29 @@ func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, out)
+	case http.MethodDelete:
+		key := r.URL.Query().Get("key")
+		user, err := metricUser(requestReadDB(r), project, key)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if user != "" {
+			http.Error(w, "still used by "+user, http.StatusConflict)
+			return
+		}
+		result, err := requestWriteDB(r).Exec(`DELETE FROM metric_definitions WHERE project_id=? AND key=?`, project, key)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if n, _ := result.RowsAffected(); n == 0 {
+			http.Error(w, "metric not found", 404)
+			return
+		}
+		writeJSON(w, map[string]any{"deleted": key})
 	default:
-		http.Error(w, "GET, POST or PUT only", http.StatusMethodNotAllowed)
+		http.Error(w, "GET, POST, PUT or DELETE only", http.StatusMethodNotAllowed)
 	}
 }
 
@@ -216,7 +240,7 @@ func listMetricDefinitions(db sqlRunner, project string) ([]MetricDefinition, er
 		return nil, err
 	}
 	defer rows.Close()
-	var out []MetricDefinition
+	out := []MetricDefinition{}
 	for rows.Next() {
 		var m MetricDefinition
 		var raw string
@@ -228,7 +252,20 @@ func listMetricDefinitions(db sqlRunner, project string) ([]MetricDefinition, er
 		}
 		out = append(out, m)
 	}
-	return out, nil
+	return out, rows.Err()
+}
+
+// metricUser names one thing in the project that reads a metric, or "".
+func metricUser(db sqlRunner, project, key string) (string, error) {
+	var user string
+	err := db.QueryRow(`SELECT 'the metric '||m.label FROM metric_definitions m, json_tree(m.expression_json) j
+		 WHERE m.project_id=? AND m.key!=? AND j.key='metric' AND j.value=?
+		UNION ALL SELECT 'the widget '||w.title||' on '||d.name FROM dashboard_widgets w JOIN dashboards d ON d.id=w.dashboard_id, json_tree(w.config_json) j
+		 WHERE d.project_id=? AND j.key='metric' AND j.value=? LIMIT 1`, project, key, key, project, key).Scan(&user)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return user, err
 }
 
 func getMetricDefinition(db sqlRunner, project, key string) (MetricDefinition, error) {
@@ -258,9 +295,6 @@ func validateMetricDefinition(m MetricDefinition) error {
 	if strings.TrimSpace(m.Key) == "" || strings.ContainsAny(m.Key, " /") {
 		return errors.New("metric key must be a non-empty identifier")
 	}
-	if m.Label == "" {
-		m.Label = m.Key
-	}
 	if len(m.Expression) == 0 {
 		return errors.New("metric expression is required")
 	}
@@ -279,6 +313,12 @@ func validateMetricExpr(expr map[string]any, stack map[string]bool) error {
 		}
 		if stack[key] {
 			return fmt.Errorf("metric dependency cycle at %q", key)
+		}
+		return nil
+	}
+	if name, ok := expr["context"].(string); ok {
+		if name != "elapsed_days" && name != "days_in_period" {
+			return fmt.Errorf("unsupported metric context %q; use elapsed_days or days_in_period", name)
 		}
 		return nil
 	}
@@ -314,23 +354,8 @@ func evaluateMetric(db sqlRunner, project string, metric MetricDefinition, f Fil
 // reporting currency of the metric being evaluated; money sources convert
 // into it.
 func evaluateMetricExpr(db sqlRunner, project string, expr map[string]any, f Filter, stack map[string]bool, currency string) (float64, error) {
-	if contextName, ok := expr["context"].(string); ok {
-		now := time.Now().UnixMilli()
-		start := f.Since
-		if start <= 0 {
-			start = now - 24*3600*1000
-		}
-		switch contextName {
-		case "elapsed_days":
-			return float64(maxInt64(1, (now-start)/(24*3600*1000))), nil
-		case "days_in_period":
-			t := time.Now().UTC()
-			next := time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, time.UTC)
-			current := time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
-			return next.Sub(current).Hours() / 24, nil
-		default:
-			return 0, fmt.Errorf("unsupported metric context %q", contextName)
-		}
+	if name, ok := expr["context"].(string); ok {
+		return metricContextValue(name, filterPeriod(f))
 	}
 	if key, ok := expr["metric"].(string); ok {
 		m, err := getMetricDefinition(db, project, key)
@@ -340,24 +365,9 @@ func evaluateMetricExpr(db sqlRunner, project string, expr map[string]any, f Fil
 		return evaluateMetric(db, project, m, f, stack)
 	}
 	if source, ok := expr["source"].(map[string]any); ok {
-		sf := f
-		if v, s := source["app"].(string); s {
-			sf.App = v
-		}
-		if v, s := source["topic"].(string); s {
-			sf.Topic = v
-		}
-		if v, s := source["source"].(string); s {
-			sf.Source = v
-		}
-		if raw, s := source["where"].(map[string]any); s {
-			sf.Where = raw
-		}
+		sf := metricSourceFilter(f, source)
 		value, _ := source["value"].(string)
-		agg, _ := source["aggregation"].(string)
-		if agg == "" {
-			agg = "sum"
-		}
+		agg := metricSourceAggregation(source)
 		if agg == "sum_money" {
 			return moneySourceSum(db, sf, source, currency)
 		}
@@ -378,7 +388,7 @@ func evaluateMetricExpr(db sqlRunner, project string, expr map[string]any, f Fil
 		}
 		n, ok := numericMapValue(out["value"])
 		if !ok {
-			return 0, errors.New("metric source returned no numeric value")
+			return 0, errNoMetricValue
 		}
 		return n, nil
 	}
@@ -393,25 +403,7 @@ func evaluateMetricExpr(db sqlRunner, project string, expr map[string]any, f Fil
 		return 0, err
 	}
 	op, _ := expr["op"].(string)
-	switch op {
-	case "add":
-		return left + right, nil
-	case "subtract":
-		return left - right, nil
-	case "multiply":
-		return left * right, nil
-	case "divide":
-		if right == 0 {
-			return 0, errors.New("division by zero")
-		}
-		return left / right, nil
-	case "safe_divide":
-		if right == 0 {
-			return 0, nil
-		}
-		return left / right, nil
-	}
-	return 0, fmt.Errorf("unsupported metric operator %q", op)
+	return applyMetricOp(op, left, right)
 }
 
 func weightedSourceSum(db sqlRunner, f Filter, valueKey, weightKey string) (float64, error) {
@@ -438,13 +430,6 @@ func weightedSourceSum(db sqlRunner, f Filter, valueKey, weightKey string) (floa
 	return out, nil
 }
 
-func maxInt64(a, b int64) int64 {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 func metricFromConfig(db sqlRunner, project string, cfg map[string]any) (MetricDefinition, bool, error) {
 	key, _ := cfg["metric"].(string)
 	if strings.TrimSpace(key) == "" {
@@ -454,158 +439,14 @@ func metricFromConfig(db sqlRunner, project string, cfg map[string]any) (MetricD
 	return m, true, err
 }
 
-func metricWindowFilter(cfg map[string]any) Filter { f := filterFromWidget("", cfg); return f }
-
-func metricSeries(db sqlRunner, project string, metric MetricDefinition, f Filter, interval string, loc *time.Location) ([]map[string]any, error) {
-	g, err := buildGrid(db, f, interval, loc)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]map[string]any, 0, len(g.Starts))
-	for i, bucket := range g.Starts {
-		bf := f
-		bf.Since = bucket
-		bf.Until = g.bucketEnd(i)
-		value, evalErr := evaluateMetric(db, project, metric, bf, map[string]bool{})
-		row := map[string]any{"bucket": time.UnixMilli(bucket).UTC().Format("2006-01-02"), "ts": bucket, "interval_ms": bf.Until - bucket, "aggregation": "calculated"}
-		if label := g.label(bucket); label != "" {
-			row["label"] = label
-		}
-		if evalErr != nil {
-			row["error"] = evalErr.Error()
-		} else {
-			row["value"] = value
-		}
-		out = append(out, row)
-	}
-	return out, nil
-}
-
-func groupedCalculatedMetricRows(db sqlRunner, project string, metric MetricDefinition, f Filter, by string, limit int) ([]map[string]any, error) {
-	groupExpr, ok := dashboardGroupExpr(by)
-	if !ok {
-		return nil, errors.New("invalid metric table group")
-	}
-	// The candidate groups are the ones any of the metric's sources has
-	// events for (through referenced metrics too), so net = in - out lists a
-	// project that only paid money out, and skips projects with neither.
-	sources := allResolvedMetricSources(db, project, metric.Expression, map[string]bool{metric.Key: true})
-	candidates := []Filter{f}
-	if len(sources) > 0 {
-		candidates = candidates[:0]
-		for _, source := range sources {
-			c := f
-			if value, ok := source["app"].(string); ok && value != "" {
-				c.App = value
-			}
-			if value, ok := source["topic"].(string); ok && value != "" {
-				c.Topic = value
-			}
-			if value, ok := source["source"].(string); ok && value != "" {
-				c.Source = value
-			}
-			candidates = append(candidates, c)
-		}
-	}
-	seenGroup := map[string]bool{}
-	var groups []sql.NullString
-	for _, candidate := range candidates {
-		where, args, err := candidate.buildWhere()
-		if err != nil {
-			return nil, err
-		}
-		q := "SELECT DISTINCT " + groupExpr + " FROM events"
-		if where != "" {
-			q += " WHERE " + where
-		}
-		// Read every group before evaluating: each evaluation queries again,
-		// and a read connection held by this cursor would block it.
-		rows, err := db.Query(q, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var group sql.NullString
-			if err := rows.Scan(&group); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			key := fmt.Sprintf("%t:%s", group.Valid, group.String)
-			if !seenGroup[key] {
-				seenGroup[key] = true
-				groups = append(groups, group)
-			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
-	}
-	out := make([]map[string]any, 0, len(groups))
-	for _, group := range groups {
-		label := "(none)"
-		if group.Valid && group.String != "" {
-			label = group.String
-		}
-		gf := f
-		if by == "project_id" {
-			// One project per row, not the whole visible set.
-			gf.ProjectID, gf.ProjectIDs = group.String, nil
-		} else {
-			gf.Where = map[string]any{}
-			for k, v := range f.Where {
-				gf.Where[k] = v
-			}
-			gf.Where[by] = group.String
-		}
-		value, evalErr := evaluateMetric(db, project, metric, gf, map[string]bool{})
-		row := map[string]any{"group": label, "value": value, "count": 0}
-		if evalErr != nil {
-			row["error"] = evalErr.Error()
-		}
-		out = append(out, row)
-	}
-	// Calculated metric tables are used for rankings such as conversion rate
-	// by page. Sort by the evaluated value so the useful rows are visible
-	// within the widget's compact first-page rendering; keep labels stable for
-	// equal values.
-	sort.SliceStable(out, func(i, j int) bool {
-		left, _ := numericMapValue(out[i]["value"])
-		right, _ := numericMapValue(out[j]["value"])
+// sortMetricRows ranks rows by value, largest first, then by name.
+func sortMetricRows(rows []map[string]any) {
+	sort.SliceStable(rows, func(i, j int) bool {
+		left, _ := numericMapValue(rows[i]["value"])
+		right, _ := numericMapValue(rows[j]["value"])
 		if left != right {
 			return left > right
 		}
-		return fmt.Sprint(out[i]["group"]) < fmt.Sprint(out[j]["group"])
+		return fmt.Sprint(rows[i]["group"]) < fmt.Sprint(rows[j]["group"])
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
-}
-
-// allResolvedMetricSources lists every event source of an expression,
-// following referenced metrics.
-func allResolvedMetricSources(db sqlRunner, project string, expr map[string]any, seen map[string]bool) []map[string]any {
-	if source, ok := expr["source"].(map[string]any); ok {
-		return []map[string]any{source}
-	}
-	if key, ok := expr["metric"].(string); ok {
-		if seen[key] {
-			return nil
-		}
-		seen[key] = true
-		m, err := getMetricDefinition(db, project, key)
-		if err != nil {
-			return nil
-		}
-		return allResolvedMetricSources(db, project, m.Expression, seen)
-	}
-	var out []map[string]any
-	for _, side := range []string{"left", "right"} {
-		if child, ok := expr[side].(map[string]any); ok {
-			out = append(out, allResolvedMetricSources(db, project, child, seen)...)
-		}
-	}
-	return out
 }

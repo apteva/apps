@@ -41,6 +41,10 @@ export function bucketLabel(row: Record<string, any> | undefined, interval?: str
     if (day) return new Date(Date.UTC(+day[1], +day[2] - 1, +day[3], 12)).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
     return row.label;
   }
+  // A bucket named by its day is that day everywhere, not midnight UTC.
+  if (/^\d{4}-\d{2}-\d{2}$/.test(String(row.bucket ?? ""))) {
+    return new Date(`${row.bucket}T12:00:00Z`).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  }
   const ts = Number(row.ts) || Date.parse(String(row.bucket));
   if (!Number.isFinite(ts)) return String(row.bucket ?? "");
   return new Date(ts).toLocaleDateString(undefined, {

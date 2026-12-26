@@ -7,7 +7,9 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -137,6 +139,25 @@ type Filter struct {
 	// Where keys must be of the form "props.<jsonkey>" — equality only.
 	// Other keys are silently ignored to keep the surface small.
 	Where map[string]any
+	// Also holds further conditions that apply together with Where, so a
+	// metric's own filter narrows the widget's filter instead of replacing it.
+	Also []map[string]any
+
+	// PeriodEnd is when the window's calendar period is over (the end of the
+	// month for a month to date); 0 means it is over at Until. Only calculated
+	// metrics' days_in_period reads it.
+	PeriodEnd int64
+}
+
+// errBadFilter marks filter mistakes that are the caller's to correct.
+var errBadFilter = errors.New("invalid filter")
+
+// narrowed returns f with one more set of conditions.
+func (f Filter) narrowed(where map[string]any) Filter {
+	if len(where) > 0 {
+		f.Also = append(append([]map[string]any(nil), f.Also...), where)
+	}
+	return f
 }
 
 // buildWhere returns the WHERE clause (no leading WHERE) and the
@@ -175,10 +196,27 @@ func (f Filter) buildWhere() (string, []any, error) {
 		conds = append(conds, "ts < ?")
 		args = append(args, f.Until)
 	}
-	for k, v := range f.Where {
+	for _, where := range append([]map[string]any{f.Where}, f.Also...) {
+		more, moreArgs, err := propsConditions(where)
+		if err != nil {
+			return "", nil, err
+		}
+		conds = append(conds, more...)
+		args = append(args, moreArgs...)
+	}
+	if len(conds) == 0 {
+		return "", nil, nil
+	}
+	return strings.Join(conds, " AND "), args, nil
+}
+
+func propsConditions(where map[string]any) ([]string, []any, error) {
+	var conds []string
+	var args []any
+	for k, v := range where {
 		expr, ok := propsExtract(k)
 		if !ok {
-			return "", nil, fmt.Errorf("invalid filter path %q", k)
+			return nil, nil, fmt.Errorf("%w: field %q must look like props.country", errBadFilter, k)
 		}
 		path, _ := propsJSONPath(k)
 		values := []any{v}
@@ -186,7 +224,7 @@ func (f Filter) buildWhere() (string, []any, error) {
 			values = list
 		}
 		if len(values) > 100 {
-			return "", nil, fmt.Errorf("filter %q exceeds 100 values", k)
+			return nil, nil, fmt.Errorf("%w: %q exceeds 100 values", errBadFilter, k)
 		}
 		parts := []string{}
 		for _, value := range values {
@@ -205,12 +243,12 @@ func (f Filter) buildWhere() (string, []any, error) {
 			case float64, float32, int, int64, json.Number:
 				n, valid := numericValue(x)
 				if !valid {
-					return "", nil, fmt.Errorf("non-finite filter %q", k)
+					return nil, nil, fmt.Errorf("%w: %q is not a finite number", errBadFilter, k)
 				}
 				parts = append(parts, "(json_type(props, '"+path+"') IN ('integer','real') AND "+expr+" = ?)")
 				args = append(args, n)
 			default:
-				return "", nil, fmt.Errorf("filter %q requires a scalar or scalar list", k)
+				return nil, nil, fmt.Errorf("%w: %q requires a scalar or scalar list", errBadFilter, k)
 			}
 		}
 		if len(parts) == 0 {
@@ -219,10 +257,7 @@ func (f Filter) buildWhere() (string, []any, error) {
 			conds = append(conds, "("+strings.Join(parts, " OR ")+")")
 		}
 	}
-	if len(conds) == 0 {
-		return "", nil, nil
-	}
-	return strings.Join(conds, " AND "), args, nil
+	return conds, args, nil
 }
 
 // propsExtract returns a json_extract expression for a "props.<key>"
@@ -691,11 +726,46 @@ func topicsWindowed(db sqlRunner, f Filter, limit int) ([]map[string]any, error)
 // distinctDimensions returns the set of app and topic values seen for a
 // project (or all when projectID == ""), for the panel's filter dropdowns.
 func distinctDimensions(db sqlRunner, projectID string) (apps, topics []string, err error) {
+	if projectID != "" {
+		return projectDimensions(db, projectID)
+	}
 	if apps, err = distinctColumn(db, "app", projectID); err != nil {
 		return nil, nil, err
 	}
 	topics, err = distinctColumn(db, "topic", projectID)
 	return apps, topics, err
+}
+
+// projectDimensions hops through the (project, app, topic) index from one
+// distinct value to the next, so its cost follows the number of topics and
+// not the number of events.
+func projectDimensions(db sqlRunner, projectID string) (apps, topics []string, err error) {
+	hop := func(query string, args ...any) (string, bool, error) {
+		var next sql.NullString
+		err := db.QueryRow(query, args...).Scan(&next)
+		return next.String, next.Valid, err
+	}
+	apps, topics = []string{}, []string{}
+	seen := map[string]bool{}
+	app, more, err := hop(`SELECT MIN(app) FROM events WHERE project_id=?`, projectID)
+	for ; more && err == nil; app, more, err = hop(`SELECT MIN(app) FROM events WHERE project_id=? AND app>?`, projectID, app) {
+		apps = append(apps, app)
+		topic, found, topicErr := hop(`SELECT MIN(topic) FROM events WHERE project_id=? AND app=?`, projectID, app)
+		for ; found && topicErr == nil; topic, found, topicErr = hop(`SELECT MIN(topic) FROM events WHERE project_id=? AND app=? AND topic>?`, projectID, app, topic) {
+			if !seen[topic] {
+				seen[topic] = true
+				topics = append(topics, topic)
+			}
+		}
+		if topicErr != nil {
+			return nil, nil, topicErr
+		}
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	sort.Strings(topics)
+	return apps, topics, nil
 }
 
 // distinctColumn lists distinct non-null values of one column, optionally
