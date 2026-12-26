@@ -191,7 +191,10 @@ func runAutoCapture(ctx *sdk.AppCtx) {
 			continue
 		}
 		if err := streamFirehose(ctx, gateway, token, &lastSeq); err != nil {
-			captureError(ctx, err)
+			// Stopping the app cancels the stream; that is not a failure.
+			if !errors.Is(err, context.Canceled) {
+				captureError(ctx, err)
+			}
 			log.Warn("auto-capture stream ended", "err", err, "retry_in", backoff)
 		}
 		if !captureWait(ctx, backoff) {
@@ -244,6 +247,11 @@ func streamFirehose(ctx *sdk.AppCtx, gateway, token string, lastSeq *uint64) err
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return &httpStatusError{resp.StatusCode}
+	}
+	// Connected: whatever ended the last connection is over. The count of
+	// interruptions stays.
+	if _, err := ctx.AppDB().Exec(`UPDATE capture_state SET last_error='',updated_at=? WHERE id=1 AND last_error!=''`, time.Now().UnixMilli()); err != nil {
+		return err
 	}
 
 	reader := bufio.NewReaderSize(resp.Body, 64*1024)

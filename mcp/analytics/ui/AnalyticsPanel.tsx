@@ -935,6 +935,7 @@ function CaptureTab({ projectId }: { projectId: string }) {
   >([]);
   const [sampleRate, setSampleRate] = useState(1);
   const [captureWarning, setCaptureWarning] = useState("");
+  const [gaps, setGaps] = useState(0);
   const [captured, setCaptured] = useState(0);
   const [failed, setFailed] = useState(0);
   const [status, setStatus] = useState("");
@@ -963,14 +964,8 @@ function CaptureTab({ projectId }: { projectId: string }) {
       setSampleRate(typeof d.sample_rate === "number" ? d.sample_rate : 1);
       setCaptured(d.captured ?? 0);
       setFailed(d.failed ?? 0);
-      setCaptureWarning(
-        [
-          d.last_error,
-          d.gaps ? `${fmt(d.gaps)} interruptions recorded` : "",
-        ]
-          .filter(Boolean)
-          .join(" · "),
-      );
+      setCaptureWarning(d.last_error || "");
+      setGaps(d.gaps ?? 0);
     } catch (e) {
       setStatus((e as Error).message);
     }
@@ -1048,6 +1043,7 @@ function CaptureTab({ projectId }: { projectId: string }) {
         </label>
         <p className="text-text-dim text-xs">
           Events sent while Analytics is stopped can be missed if it stays down for long.
+          {gaps > 0 && ` Interruptions so far, across all projects: ${fmt(gaps)}.`}
         </p>
         {enabled && sampleRate === 0 && (
           <p role="alert" className="text-warn text-sm">

@@ -509,3 +509,35 @@ func TestDeletingASpecRetriesItsFailedEvents(t *testing.T) {
 		t.Fatalf("waiting again: %d", n)
 	}
 }
+
+func TestReconnectingClearsTheLastCaptureError(t *testing.T) {
+	ctx := tk.NewAppCtx(t, "apteva.yaml", tk.WithProjectID("p1"))
+	withCaptureConfig(t, captureConfig{Enabled: true, Mode: "all", SampleRate: 1}, nil)
+	if _, err := ctx.AppDB().Exec(`UPDATE capture_state SET last_error='context canceled',gaps=3 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	state := func() string {
+		var gaps int
+		var last string
+		if err := ctx.AppDB().QueryRow(`SELECT gaps,last_error FROM capture_state WHERE id=1`).Scan(&gaps, &last); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%d %q", gaps, last)
+	}
+	var cursor uint64
+	// A refused connection has not recovered anything.
+	refused := httptest.NewServer(http.NotFoundHandler())
+	defer refused.Close()
+	if err := streamFirehose(ctx, refused.URL, "test", &cursor); err == nil || state() != `3 "context canceled"` {
+		t.Fatalf("after a refusal: %v %s", err, state())
+	}
+	_ = streamFirehose(ctx, firehose(t).URL, "test", &cursor)
+	if got := state(); got != `3 ""` {
+		t.Fatalf("after reconnecting: %s", got)
+	}
+	// A problem met on the new connection still shows.
+	_ = streamFirehose(ctx, firehose(t, `{not json`).URL, "test", &cursor)
+	if got := state(); !strings.Contains(got, "unreadable") {
+		t.Fatalf("new problem hidden: %s", got)
+	}
+}

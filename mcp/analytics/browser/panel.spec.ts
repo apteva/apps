@@ -123,3 +123,14 @@ test("every tab fits a phone, and nothing overlaps on Dashboards", async ({ page
   const title = (await page.getByRole("heading", { level: 2 }).boundingBox())!;
   expect(title.y).toBeGreaterThanOrEqual(list.y + list.height);
 });
+
+test("capture shows past interruptions as information, and only a current error as a warning", async ({ page }) => {
+  let last_error = "";
+  await page.route("**/capture?**", (r) => r.fulfill({ json: { enabled: true, mode: "all", sample_rate: 1, captured: 5, failed: 0, gaps: 480, last_error } }));
+  await open(page, "gaps", "Capture");
+  await expect(page.getByText(/Interruptions so far, across all projects: 480/)).toBeVisible();
+  await expect(page.getByRole("status")).toHaveCount(0);
+  last_error = "unexpected status 503";
+  await open(page, "gaps", "Capture");
+  await expect(page.getByRole("status")).toContainText("503");
+});
