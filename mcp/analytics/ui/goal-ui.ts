@@ -36,6 +36,19 @@ export function goalPace(progress?: Partial<TargetProgress> | null): string {
   return `On pace for ${show(progress.projected_value)}${expected}`;
 }
 
+// goalPerMonth: what the months still to come have to bring, or may still use.
+export function goalPerMonth(progress?: Partial<TargetProgress> | null): string {
+  if (!progress || progress.per_month == null) return "";
+  const show = formatObjectiveValue(progress.unit === "count" ? Math.ceil(progress.per_month) : progress.per_month, progress.unit ?? "", progress.currency);
+  return progress.direction === "at_most" ? `${show} a month left to use` : `Needs ${show} a month`;
+}
+
+// quietText names the projects that stopped recording what a goal reads.
+export function quietText(quiet: Array<{ project_id: string; name?: string; topic: string; last_at: number }>, timezone = "UTC"): string {
+  const day = (ms: number) => new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: timezone }).format(new Date(ms));
+  return `This may be incomplete. Nothing new since: ${quiet.map((q) => `${q.name ? `${q.name}, ` : ""}${q.topic} (${day(q.last_at)})`).join("; ")}.`;
+}
+
 const NEEDS_ATTENTION = ["over", "behind", "heading_over", "error", "not_met", "no_data", "early", "on_track", "met", "reached", "upcoming", "missed"];
 
 // goalRank orders goals: the ones that need something first. A finished
@@ -91,8 +104,9 @@ export interface MetricInfo { key: string; label?: string; format?: string; curr
 export function goalUnit(query: Partial<ObjectiveMetricQuery>, metrics: MetricInfo[] = []): { unit: string; currency: string } {
   if (query.metric) {
     const m = metrics.find((x) => x.key === query.metric);
-    if (m?.currency) return { unit: "money", currency: m.currency };
-    return { unit: m?.format === "percent" ? "percent" : "", currency: "" };
+    // A share of two amounts carries their currency and is still a share.
+    if (m?.format === "percent") return { unit: "percent", currency: "" };
+    return m?.currency ? { unit: "money", currency: m.currency } : { unit: "", currency: "" };
   }
   if (query.aggregation === "sum_money") return { unit: "money", currency: query.reporting_currency || "EUR" };
   if (!query.aggregation || query.aggregation === "count" || query.aggregation === "distinct") return { unit: "count", currency: "" };

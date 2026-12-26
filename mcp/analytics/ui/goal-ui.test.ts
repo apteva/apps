@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { dayIn, describeQuery, goalPace, goalQuery, goalRank, goalState, goalUnit, historySummary, periodDays, periodName, sortGoals, widgetGoal } from "./goal-ui";
+import { dayIn, describeQuery, goalPace, goalPerMonth, goalQuery, goalRank, goalState, goalUnit, historySummary, periodDays, periodName, quietText, sortGoals, widgetGoal } from "./goal-ui";
 
 const active = { period_state: "active" as const, unit: "count", direction: "at_least" as const };
 
@@ -67,4 +67,21 @@ describe("goal measurements", () => {
 test("a widget's dashboard filters are filled in, and all means no filter", () => {
   const config = { metric: "", topic: "sale", app: "$filters.app", where: { "props.site": "$filters.site", "props.kind": "x" }, source: "$filters.source|web" };
   expect(widgetGoal(config, { app: "all", site: "blog" })).toEqual({ topic: "sale", source: "web", where: { "props.site": "blog", "props.kind": "x" } });
+});
+
+describe("goals over several months", () => {
+  const money = { unit: "money", currency: "EUR" };
+  test("say what each month needs, or may still use", () => {
+    expect(goalPerMonth({ ...money, direction: "at_least", per_month: 3750 })).toMatch(/^Needs .*3,750.* a month$/);
+    expect(goalPerMonth({ ...money, direction: "at_most", per_month: 900 })).toMatch(/900.* a month left to use$/);
+    expect(goalPerMonth({ unit: "count", direction: "at_least", per_month: 4.2 })).toBe("Needs 5 a month");
+    expect(goalPerMonth({ unit: "percent" })).toBe("");
+  });
+  test("a share of two amounts is a percentage, not money", () => {
+    expect(goalUnit({ metric: "costs" }, [{ key: "costs", format: "percent", currency: "EUR" }])).toEqual({ unit: "percent", currency: "" });
+  });
+  test("name what stopped arriving", () => {
+    expect(quietText([{ project_id: "m", name: "Office", topic: "bill.paid", last_at: Date.UTC(2026, 9, 7) }]))
+      .toBe("This may be incomplete. Nothing new since: Office, bill.paid (7 Oct 2026).");
+  });
 });

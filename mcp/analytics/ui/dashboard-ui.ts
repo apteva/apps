@@ -284,8 +284,13 @@ export function isCurrentRequest(
   return responseSequence === currentSequence;
 }
 
+// ALL_PROJECTS stands for "every project the viewer can see" wherever a
+// screen takes a project.
+export const ALL_PROJECTS = "__global__";
+
 export function scopedAppURL(path: string, projectID: string): string {
   const separator = path.includes("?") ? "&" : "?";
+  if (projectID === ALL_PROJECTS) return `${path}${separator}scope=global`;
   return `${path}${separator}project_id=${encodeURIComponent(projectID)}`;
 }
 

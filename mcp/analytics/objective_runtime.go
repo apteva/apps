@@ -27,7 +27,9 @@ func evaluateObjectiveWithPools(ctx context.Context, read *sql.DB, writer sqlRun
 	}
 	out := []TargetProgress{}
 	for _, target := range objective.Targets {
-		out = append(out, measureObjectiveTarget(plan, project, target, false))
+		progress := measureObjectiveTarget(plan, project, target, false)
+		addGoalDetails(ctx, tx, project, target, &progress)
+		out = append(out, progress)
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err

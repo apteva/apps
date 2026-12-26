@@ -4,15 +4,15 @@ import { useCallback, useEffect, useState } from "react";
 import { Archive, Pencil, Plus, RefreshCw } from "lucide-react";
 import { useAppEvents } from "./use-app-events";
 import { useLiveRefresh } from "./use-live-refresh";
-import { formatObjectiveValue, objectiveProgressWidth } from "./dashboard-ui";
+import { ALL_PROJECTS, formatObjectiveValue, objectiveProgressWidth } from "./dashboard-ui";
 import { financialStateLabel } from "./FinancialRefresh";
 import {
-  dayIn, describeQuery, goalPace, goalQuery, goalState, goalUnit, historySummary, periodDays, periodName, sortGoals,
+  dayIn, describeQuery, goalPace, goalPerMonth, goalQuery, goalState, goalUnit, historySummary, periodDays, periodName, quietText, sortGoals,
   type MetricInfo, type PeriodChoice, type Tone,
 } from "./goal-ui";
 import { analyticsRequest, Choice, Field, MetricFields, timezones, useLists } from "./Management";
 import { button, ConfirmButton, Empty, errorText, input, primary, Problem, relTime } from "./parts";
-import type { Objective, ObjectiveTarget, TargetPeriod, TargetProgress } from "./types";
+import type { Objective, ObjectiveTarget, ProjectInfo, TargetPeriod, TargetProgress } from "./types";
 
 const TEXT: Record<Tone, string> = { good: "text-success", warn: "text-warn", bad: "text-error", plain: "text-text-dim" };
 const BAR: Record<Tone, string> = { good: "bg-success", warn: "bg-warn", bad: "bg-error", plain: "bg-accent" };
@@ -32,7 +32,7 @@ function useAgents(project: string): Agent[] {
   const [agents, setAgents] = useState<Agent[]>([]);
   useEffect(() => {
     let active = true;
-    fetch(`/api/agents?project_id=${encodeURIComponent(project)}`, { credentials: "same-origin" })
+    fetch(project === ALL_PROJECTS ? "/api/agents" : `/api/agents?project_id=${encodeURIComponent(project)}`, { credentials: "same-origin" })
       .then((r) => (r.ok ? r.json() : []))
       .then((rows) => { if (active && Array.isArray(rows)) setAgents(rows); })
       .catch(() => {});
@@ -104,8 +104,9 @@ function targetPeriod(t: TargetDraft): Record<string, unknown> {
   return periodDays(t.period as "this_month" | "this_quarter", dayIn(Date.now(), t.timezone));
 }
 
-export function GoalForm({ project, objective, initial, onClose, onSaved }: {
+export function GoalForm({ project, projects = [], objective, initial, onClose, onSaved }: {
   project: string;
+  projects?: ProjectInfo[]; // to choose from, for a goal across projects
   objective?: Objective;
   initial?: { name: string; config: Record<string, any> };
   onClose: () => void;
@@ -117,6 +118,9 @@ export function GoalForm({ project, objective, initial, onClose, onSaved }: {
   const [ownerID, setOwnerID] = useState(objective?.owner_id ?? "");
   const [status, setStatus] = useState<string>(objective?.status ?? "active");
   const [targets, setTargets] = useState<TargetDraft[]>(() => objective ? objective.targets.map(savedTarget) : [newTarget(initial ? goalQuery(initial.config) : undefined)]);
+  const all = project === ALL_PROJECTS;
+  const [some, setSome] = useState(!!objective?.project_ids?.length);
+  const [chosen, setChosen] = useState<string[]>(objective?.project_ids ?? []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const lists = useLists(project, targets[0]?.config.app, targets[0]?.config.topic);
@@ -126,10 +130,12 @@ export function GoalForm({ project, objective, initial, onClose, onSaved }: {
   const save = async () => {
     if (!name.trim()) return setError("Give the objective a name.");
     if (targets.some((t) => !t.value.trim() || !Number.isFinite(Number(t.value)))) return setError("Every target needs a value to reach.");
+    if (all && some && !chosen.length) return setError("Choose at least one project.");
     setBusy(true);
     setError("");
     try {
       const body = {
+        ...(all ? { project_ids: some ? chosen : [] } : {}),
         name: name.trim(), description: description.trim(), status, owner_type: ownerType, owner_id: ownerType ? ownerID.trim() : "",
         targets: targets.map((t) => {
           const query = goalQuery(t.config);
@@ -155,6 +161,21 @@ export function GoalForm({ project, objective, initial, onClose, onSaved }: {
   return (
     <form aria-label={objective ? "Edit objective" : "New objective"} className="flex flex-col gap-4 border-t border-border p-3" onSubmit={(e) => { e.preventDefault(); void save(); }}>
       <Field name="Objective name" value={name} set={setName} placeholder="Grow the site" />
+      {all && (
+        <div className="flex flex-col gap-2">
+          <Choice name="Projects" value={some ? "some" : "all"} set={(v) => setSome(v === "some")} options={[["all", "All projects, also new ones"], ["some", "Chosen projects"]]} />
+          {some && (
+            <div role="group" aria-label="Chosen projects" className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill,minmax(150px,1fr))" }}>
+              {[...projects, ...chosen.filter((id) => !projects.some((p) => p.id === id)).map((id) => ({ id, name: "Deleted project" }))].map((p) => (
+                <label key={p.id} className="flex items-center gap-2 text-sm text-text min-w-0">
+                  <input type="checkbox" checked={chosen.includes(p.id)} onChange={(e) => setChosen((ids) => e.target.checked ? [...ids, p.id] : ids.filter((id) => id !== p.id))} />
+                  <span className="truncate" title={p.name}>{p.name}</span>
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       {targets.map((t, i) => {
         const { unit, currency, fixed } = targetUnit(t, lists.metrics);
         return (
@@ -240,10 +261,53 @@ function PastPeriods({ target, history }: { target: ObjectiveTarget; history: Ta
   );
 }
 
+function Parts({ target }: { target: ObjectiveTarget }) {
+  const { projects, months } = target.last_progress?.details ?? {};
+  const show = (v?: number) => (v == null ? "—" : formatObjectiveValue(v, target.unit, target.currency));
+  // An even share of the target, for the months the period spans.
+  const share = target.target_value / Math.max(1, Math.round((target.period_end - target.period_start) / 2629746000));
+  return <>
+    {!!projects?.length && (
+      <details className="mt-2 text-xs text-text-dim">
+        <summary className="cursor-pointer">By project</summary>
+        <table className="mt-2 text-xs w-full" style={{ maxWidth: 520 }}>
+          <thead><tr className="text-left"><th className="font-normal pb-1">Project</th><th className="font-normal pb-1 text-right">Result</th></tr></thead>
+          <tbody>
+            {projects.map((p) => (
+              <tr key={p.project_id} className="border-t border-border">
+                <td className="py-1 text-text">{p.name || "Deleted project"}</td>
+                <td className="py-1 text-right tabular-nums text-text">{show(p.value)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
+    )}
+    {!!months?.length && (
+      <details className="mt-2 text-xs text-text-dim">
+        <summary className="cursor-pointer">Month by month</summary>
+        <table className="mt-2 text-xs w-full" style={{ maxWidth: 520 }}>
+          <thead><tr className="text-left"><th className="font-normal pb-1">Month</th><th className="font-normal pb-1 text-right">Result</th><th className="font-normal pb-1 text-right">Even share</th></tr></thead>
+          <tbody>
+            {[...months].reverse().map((m) => (
+              <tr key={m.start} className="border-t border-border">
+                <td className="py-1 text-text">{periodName(m.start, m.end, "month", target.timezone)}</td>
+                <td className="py-1 text-right tabular-nums text-text">{show(m.value)}</td>
+                <td className="py-1 text-right tabular-nums">{show(share)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
+    )}
+  </>;
+}
+
 function TargetRow({ target, metrics }: { target: ObjectiveTarget; metrics: MetricInfo[] }) {
   const p = target.last_progress;
   const show = (v: number) => formatObjectiveValue(v, target.unit, target.currency);
   const pace = goalPace(p);
+  const quiet = p?.details?.quiet ?? [];
   const marker = pace && p?.expected_value != null && target.target_value > 0 ? (p.expected_value / target.target_value) * 100 : null;
   // A limit fills up as it is used; reaching the end of the bar is bad.
   const width = target.direction === "at_most" && p?.actual_value != null && target.target_value > 0
@@ -271,15 +335,18 @@ function TargetRow({ target, metrics }: { target: ObjectiveTarget; metrics: Metr
         {marker != null && <span title="An even pace would be here now" className="absolute bg-text" style={{ left: `${Math.min(100, marker)}%`, top: -3, width: 2, height: 12 }} />}
       </div>
       <div className="flex items-center justify-between gap-3 flex-wrap text-text-dim text-xs mt-1.5">
-        <span>{[periodName(target.period_start, target.period_end, target.repeat, target.timezone), pace].filter(Boolean).join(" · ")}</span>
+        <span>{[periodName(target.period_start, target.period_end, target.repeat, target.timezone), pace, goalPerMonth(p)].filter(Boolean).join(" · ")}</span>
         <span>{measured}</span>
       </div>
+      {quiet.length > 0 && <p className="text-warn text-xs mt-1.5">{quietText(quiet, target.timezone)}</p>}
+      <Parts target={target} />
       {!!target.history?.length && <PastPeriods target={target} history={target.history} />}
     </div>
   );
 }
 
-export default function ObjectivesTab({ projectId }: { projectId: string }) {
+export default function ObjectivesTab({ projectId, projects }: { projectId: string; projects: ProjectInfo[] }) {
+  const all = projectId === ALL_PROJECTS;
   const [objectives, setObjectives] = useState<Objective[] | null>(null);
   const [metrics, setMetrics] = useState<MetricInfo[]>([]);
   const [creating, setCreating] = useState(false);
@@ -300,7 +367,7 @@ export default function ObjectivesTab({ projectId }: { projectId: string }) {
     void load();
     analyticsRequest(projectId, "/metrics").then((d) => setMetrics(d.metrics ?? [])).catch(() => {});
   }, [load, projectId]);
-  useAppEvents("analytics", projectId, useLiveRefresh(load));
+  useAppEvents("analytics", all ? null : projectId, useLiveRefresh(load));
 
   const attempt = async (fn: () => Promise<unknown>) => {
     try { await fn(); await load(); } catch (e) { setError(errorText(e)); }
@@ -308,7 +375,7 @@ export default function ObjectivesTab({ projectId }: { projectId: string }) {
   const refresh = async (id: number) => {
     setRefreshing(id);
     await attempt(async () => {
-      await analyticsRequest(projectId, "/financial-refresh", "POST", { objective_id: id });
+      if (!all) await analyticsRequest(projectId, "/financial-refresh", "POST", { objective_id: id });
       await analyticsRequest(projectId, `/objectives/${id}/progress`, "POST");
     });
     setRefreshing(0);
@@ -328,19 +395,19 @@ export default function ObjectivesTab({ projectId }: { projectId: string }) {
       <Problem text={error} />
       {creating && (
         <section className="border border-border rounded">
-          <GoalForm project={projectId} onClose={() => setCreating(false)} onSaved={() => void load()} />
+          <GoalForm project={projectId} projects={projects} onClose={() => setCreating(false)} onSaved={() => void load()} />
         </section>
       )}
       {objectives === null ? <Empty label={error ? "" : "Loading"} /> : !objectives.length && !creating ? (
-        <Empty label="No objectives yet. An objective follows a number, such as signups or income, towards a target every week, month, quarter or year." />
+        <Empty label={all ? "No objectives across projects yet. One can cover every project or the ones you choose, such as the income of the whole business this year." : "No objectives yet. An objective follows a number, such as signups or income, towards a target every week, month, quarter or year."} />
       ) : sortGoals(objectives).map((o) => (
         <section key={o.id} aria-label={o.name} className="border border-border rounded">
           <div className="flex items-center gap-2 px-3 py-2 flex-wrap">
             <div className="min-w-0 flex-1">
               <h3 className="text-text text-sm font-medium truncate" title={o.name}>{o.name}</h3>
-              {(o.description || owner(o) || o.status !== "active") && (
+              {(all || o.description || owner(o) || o.status !== "active") && (
                 <div className="text-text-dim text-xs truncate" title={o.description}>
-                  {[o.status === "active" ? "" : o.status === "paused" ? "Paused" : "Draft", owner(o) && `Owner: ${owner(o)}`, o.description].filter(Boolean).join(" · ")}
+                  {[all && (o.project_ids?.length ? o.project_ids.map((id) => projects.find((p) => p.id === id)?.name || "Deleted project").join(", ") : "All projects"), o.status === "active" ? "" : o.status === "paused" ? "Paused" : "Draft", owner(o) && `Owner: ${owner(o)}`, o.description].filter(Boolean).join(" · ")}
                 </div>
               )}
             </div>
@@ -352,7 +419,7 @@ export default function ObjectivesTab({ projectId }: { projectId: string }) {
               onConfirm={() => void attempt(() => analyticsRequest(projectId, `/objectives/${o.id}`, "DELETE"))}><Archive size={14} /></ConfirmButton>
           </div>
           {o.targets.map((t) => <TargetRow key={t.id} target={t} metrics={metrics} />)}
-          {editing === o.id && <GoalForm project={projectId} objective={o} onClose={() => setEditing(0)} onSaved={() => void load()} />}
+          {editing === o.id && <GoalForm project={projectId} projects={projects} objective={o} onClose={() => setEditing(0)} onSaved={() => void load()} />}
         </section>
       ))}
     </main>

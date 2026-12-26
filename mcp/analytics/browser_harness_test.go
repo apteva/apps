@@ -19,8 +19,12 @@ func TestBrowserHarness(t *testing.T) {
 		t.Skip("browser fixture only")
 	}
 	rec := tk.NewEmitRecorder()
-	ctx := tk.NewAppCtx(t, "apteva.yaml", tk.WithProjectID("p1"), tk.WithEmitter(rec))
-	globalCtx = ctx
+	// A global install, as in production; a test names the viewer's projects
+	// through /__test/projects.
+	platform := &viewerPlatform{}
+	global := tk.NewAppCtx(t, "apteva.yaml", tk.WithPlatform(platform), tk.WithEmitter(rec))
+	globalCtx = global
+	ctx := global.WithProject("p1")
 	loadCaptureProjects(ctx.AppDB())
 	a := &App{}
 	routes := http.NewServeMux()
@@ -44,19 +48,29 @@ func TestBrowserHarness(t *testing.T) {
 		if project == "" {
 			project = "p1"
 		}
-		r.Header.Set(trustedProjectHeader, project)
+		if r.URL.Query().Get("scope") != "global" {
+			r.Header.Set(trustedProjectHeader, project)
+		}
 		r.Header.Set("X-User-ID", "fixture-user")
 		r.URL.Path = strings.TrimPrefix(r.URL.Path, "/api/apps/analytics")
 		routes.ServeHTTP(w, r)
 	})
 	mux.HandleFunc("/api/apps", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []any{}) })
 	mux.HandleFunc("/__test/reset", func(w http.ResponseWriter, r *http.Request) {
-		for _, table := range []string{"financial_mappings", "financial_shares", "financial_targets", "financial_fx_requests", "financial_projects", "dashboard_target_links", "dashboard_widgets", "dashboards", "objective_periods", "objective_progress", "objective_targets", "objectives", "reference_values", "reference_sets", "event_spec_violations", "event_property_specs", "event_specs", "ingest_receipts", "events", "write_keys", "fx_rates"} {
+		for _, table := range []string{"financial_mappings", "financial_shares", "financial_targets", "financial_fx_requests", "financial_projects", "dashboard_target_links", "dashboard_widgets", "dashboards", "objective_periods", "objective_progress", "objective_targets", "objectives", "reference_values", "reference_sets", "event_spec_violations", "event_property_specs", "event_specs", "platform_projects", "ingest_receipts", "events", "write_keys", "fx_rates"} {
 			if _, err := ctx.AppDB().Exec("DELETE FROM " + table); err != nil {
 				http.Error(w, err.Error(), 500)
 				return
 			}
 		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /__test/projects", func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&platform.projects); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		platformSync.db = nil
 		writeJSON(w, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("POST /__test/financial-worker", func(w http.ResponseWriter, r *http.Request) {

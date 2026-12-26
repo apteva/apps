@@ -8,7 +8,9 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,14 +49,27 @@ func filterFromQuery(r *http.Request) Filter {
 	return f
 }
 
-func scopedFilterFromRequest(r *http.Request) (Filter, error) {
-	projectID, err := requestProjectID(r)
-	if err != nil {
-		return Filter{}, err
-	}
+// scopedFilterFromRequest reads one project, or with scope=global every
+// project the viewer can see; project_id then narrows it to one of those. It
+// writes the error response itself.
+func scopedFilterFromRequest(w http.ResponseWriter, r *http.Request) (Filter, bool) {
 	f := filterFromQuery(r)
-	f.ProjectID = projectID
-	return f, nil
+	if r.URL.Query().Get("scope") == "" {
+		projectID, err := requestProjectID(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return Filter{}, false
+		}
+		f.ProjectID = projectID
+		return f, true
+	}
+	scope, ok := requestScope(w, r)
+	if !ok {
+		return Filter{}, false
+	}
+	f.ProjectIDs, ok = globalProjectIDs(w, scope.Viewer, f.ProjectID)
+	f.ProjectID = ""
+	return f, ok
 }
 
 // queryError answers a failed read: 400 with the reason when the filter is
@@ -90,9 +105,8 @@ func (a *App) handleSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	db := requestReadDB(r)
-	f, err := scopedFilterFromRequest(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+	f, ok := scopedFilterFromRequest(w, r)
+	if !ok {
 		return
 	}
 	ov, err := overview(db, f)
@@ -196,9 +210,8 @@ func (a *App) handleSeries(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
 		return
 	}
-	f, err := scopedFilterFromRequest(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+	f, ok := scopedFilterFromRequest(w, r)
+	if !ok {
 		return
 	}
 	series, err := dailySeries(requestReadDB(r), f)
@@ -219,9 +232,8 @@ func (a *App) handleTop(w http.ResponseWriter, r *http.Request) {
 	if by == "" {
 		by = "props.platform"
 	}
-	f, err := scopedFilterFromRequest(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+	f, ok := scopedFilterFromRequest(w, r)
+	if !ok {
 		return
 	}
 	rows, err := topByPropsKey(requestReadDB(r), f, by, queryLimit(r, 10, 200))
@@ -240,9 +252,8 @@ func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
 		return
 	}
-	f, err := scopedFilterFromRequest(r)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+	f, ok := scopedFilterFromRequest(w, r)
+	if !ok {
 		return
 	}
 	rows, err := queryRows(requestReadDB(r), f, queryLimit(r, 50, 500))
@@ -261,14 +272,23 @@ func (a *App) handleDimensions(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
 		return
 	}
-	projectID, ok := requireRequestProject(w, r)
+	f, ok := scopedFilterFromRequest(w, r)
 	if !ok {
 		return
 	}
-	apps, topics, err := distinctDimensions(requestReadDB(r), projectID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	apps, topics := map[string]bool{}, map[string]bool{}
+	for _, projectID := range filterProjects(f) {
+		a, t, err := distinctDimensions(requestReadDB(r), projectID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		for _, v := range a {
+			apps[v] = true
+		}
+		for _, v := range t {
+			topics[v] = true
+		}
 	}
-	writeJSON(w, map[string]any{"apps": apps, "topics": topics})
+	writeJSON(w, map[string]any{"apps": slices.Sorted(maps.Keys(apps)), "topics": slices.Sorted(maps.Keys(topics))})
 }

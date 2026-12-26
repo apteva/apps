@@ -322,11 +322,17 @@ func moneyAggregate(db sqlRunner, f Filter, q MoneyQuery, bucketExpr string, fai
 	}
 	query := `SELECT id, ts, ` + selectBucket + `, COALESCE(CAST(` + valueExpr + ` AS TEXT), ''),
 		CASE WHEN ` + numericPredicate + ` THEN 1 ELSE 0 END,
-		COALESCE(CAST(` + currencyExpr + ` AS TEXT), ''), ` + dateExpr + `
+		COALESCE(CAST(` + currencyExpr + ` AS TEXT), ''), ` + dateExpr + `, COALESCE(project_id,'')
 		FROM events WHERE ` + strings.Join(conditions, " AND ") + ` ORDER BY ts, id`
-	idx, err := loadFXRateIndex(db, f.ProjectID)
-	if err != nil {
-		return nil, err
+	// Each project converts with its own rates. They are read up front: the
+	// database may have a single connection, which the rows below occupy.
+	rates := map[string]*fxRateIndex{}
+	for _, project := range filterProjects(f) {
+		idx, err := loadFXRateIndex(db, project)
+		if err != nil {
+			return nil, err
+		}
+		rates[project] = idx
 	}
 	rows, err := db.Query(query, args...)
 	if err != nil {
@@ -338,11 +344,11 @@ func moneyAggregate(db sqlRunner, f Filter, q MoneyQuery, bucketExpr string, fai
 	conversions := map[string]int64{}
 	for rows.Next() {
 		var id, eventTS int64
-		var bucket, currency, rawRateDate string
+		var bucket, currency, rawRateDate, project string
 		var amountText string
 		var amount float64
 		var numeric int
-		if err := rows.Scan(&id, &eventTS, &bucket, &amountText, &numeric, &currency, &rawRateDate); err != nil {
+		if err := rows.Scan(&id, &eventTS, &bucket, &amountText, &numeric, &currency, &rawRateDate, &project); err != nil {
 			return nil, err
 		}
 		err := func() error {
@@ -360,6 +366,10 @@ func moneyAggregate(db sqlRunner, f Filter, q MoneyQuery, bucketExpr string, fai
 			rateDate, err := parseMoneyRateDate(rawRateDate, eventTS)
 			if err != nil {
 				return fmt.Errorf("sum_money rate_date_field %q at event %d: %w", q.RateDateField, id, err)
+			}
+			idx := rates[project]
+			if idx == nil {
+				idx = rates[f.ProjectID]
 			}
 			_, used, err := idx.resolve(currency, q.ReportingCurrency, rateDate)
 			if err != nil {

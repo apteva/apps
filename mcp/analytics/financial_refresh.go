@@ -38,13 +38,19 @@ func financialBackoff(failures int) time.Duration {
 	return time.Minute * time.Duration(1<<uint(failures-1))
 }
 
-// The SDK dispatches this once per project. No project enumeration or ambient
-// global-install authority is used to evaluate source objectives.
+// The SDK dispatches this once per project; the first of a round also refreshes
+// the goals across projects.
 func (a *App) financialRefreshWorker(parent context.Context, app *sdk.AppCtx) error {
 	project := app.CurrentProject()
 	if project == "" {
 		return nil
 	}
+	err := a.refreshProjectGoals(parent, app, project)
+	return errors.Join(err, a.refreshGlobalGoals(parent, app))
+}
+
+// refreshProjectGoals measures the goals of one project, or of globalMetricProject.
+func (a *App) refreshProjectGoals(parent context.Context, app *sdk.AppCtx, project string) error {
 	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
 	db := contextualDB{db: app.AppDB(), ctx: ctx}
@@ -107,7 +113,7 @@ func (a *App) financialRefreshWorker(parent context.Context, app *sdk.AppCtx) er
 		if e != nil {
 			failures = append(failures, e.Error())
 		}
-		if changed {
+		if changed && project != globalMetricProject { // no project listens to the others
 			app.EmitWithProject("objective.progress.updated", project, map[string]any{"objective_id": v.objective, "target_id": v.id})
 		}
 	}
@@ -160,6 +166,7 @@ func refreshFinancialTarget(ctx context.Context, app *sdk.AppCtx, project string
 			progress.Error = e.Error()
 		}
 	}
+	addGoalDetails(evaluationCtx, read, project, target, &progress)
 	if err = read.Commit(); err != nil {
 		read.Rollback()
 		if evaluationCtx.Err() == nil || ctx.Err() != nil {

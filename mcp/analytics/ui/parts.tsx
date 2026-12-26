@@ -1,5 +1,6 @@
 // Small pieces shared by the panel's tabs.
 import { useState, type ReactNode } from "react";
+import type { ProjectInfo } from "./types";
 
 export const input = "border border-border bg-bg-input rounded px-2 py-1 text-sm text-text min-w-0";
 export const button = "border border-border rounded px-3 py-1 text-sm text-text-muted hover:text-text disabled:opacity-50";
@@ -8,6 +9,7 @@ export const primary = "px-3 py-1 text-sm bg-accent text-bg rounded font-bold di
 export interface EventRow {
   id: number;
   ts: number;
+  project_id?: string;
   app: string;
   topic: string;
   source: string;
@@ -104,7 +106,7 @@ export function TopBars({ rows, onPick }: { rows: TopRow[]; onPick?: (value: str
   );
 }
 
-export function EventFeed({ rows }: { rows: EventRow[] }) {
+export function EventFeed({ rows, projects }: { rows: EventRow[]; projects?: ProjectInfo[] }) {
   if (!rows.length) return <Empty label="No events in this period." />;
   return (
     <div style={{ maxHeight: 320, overflow: "auto" }}>
@@ -113,7 +115,7 @@ export function EventFeed({ rows }: { rows: EventRow[] }) {
           <summary className="flex items-center gap-3 py-1.5 cursor-pointer">
             <span className="shrink-0 text-text-dim tabular-nums" style={{ width: 56 }} title={new Date(e.ts).toLocaleString()}>{relTime(e.ts)}</span>
             <span className="shrink-0 text-text font-medium truncate" style={{ width: 116 }}>{e.topic}</span>
-            <span className="text-text-muted truncate flex-1 min-w-0">{eventSummary(e)}</span>
+            <span className="text-text-muted truncate flex-1 min-w-0">{projects && <span className="text-text">{projects.find((p) => p.id === e.project_id)?.name ?? "Another project"} · </span>}{eventSummary(e)}</span>
           </summary>
           <pre className="bg-bg-input rounded p-2 mb-2 text-text-muted overflow-auto" style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
             {JSON.stringify({ app: e.app, source: e.source, user_id: e.user_id || undefined, session_id: e.session_id || undefined, props: e.props }, null, 2)}

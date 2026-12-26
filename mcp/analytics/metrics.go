@@ -34,7 +34,11 @@ func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	// widgets read. Decide that before writing anything, so the request gets
 	// one answer, not an error followed by a body.
 	project := globalMetricProject
-	if requestHasProjectContext(r) {
+	if r.URL.Query().Get("scope") == "global" {
+		if _, ok := requestScope(w, r); !ok {
+			return
+		}
+	} else if requestHasProjectContext(r) && r.URL.Query().Get("project_id") != globalMetricProject {
 		var ok bool
 		if project, ok = requireRequestProject(w, r); !ok {
 			return

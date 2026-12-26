@@ -526,7 +526,7 @@ func scopedProject(ctx *sdk.AppCtx, args map[string]any) (string, error) {
 	if ctx != nil {
 		current = strings.TrimSpace(ctx.CurrentProject())
 	}
-	if current == "" {
+	if current == "" || current == globalMetricProject {
 		return "", errors.New("analytics tools require a platform project context")
 	}
 	supplied := strings.TrimSpace(stringArg(args, "project_id"))

@@ -15,6 +15,7 @@ import (
 )
 
 type financialFXNeed struct {
+	Project          string // whose rates convert it
 	Base, Quote, Day string
 	At, LastAt       int64
 }
@@ -84,14 +85,42 @@ type moneyRead struct {
 
 func moneyReads(db sqlRunner, project string, target ObjectiveTarget) ([]moneyRead, error) {
 	q := target.Query
-	f := Filter{ProjectID: project, App: q.App, Topic: q.Topic, Source: q.Source, Where: q.Where, Since: target.PeriodStart, Until: target.PeriodEnd}
-	if q.Aggregation == "sum_money" {
-		return []moneyRead{{f, MoneyQuery{Value: q.Value, CurrencyField: q.CurrencyField, ReportingCurrency: q.ReportingCurrency, AmountUnit: q.AmountUnit, RateDateField: q.RateDateField}}}, nil
-	}
-	if q.Aggregation != "metric" {
+	if !oneOf(q.Aggregation, "sum_money", "metric") {
 		return nil, nil
 	}
+	f, err := targetFilter(db, project, target)
+	if err != nil {
+		return nil, err
+	}
 	out := []moneyRead{}
+	// Rates belong to the project the money was recorded in.
+	add := func(f Filter, query MoneyQuery) {
+		for _, id := range filterProjects(f) {
+			pf := f
+			pf.ProjectID, pf.ProjectIDs = id, nil
+			out = append(out, moneyRead{pf, query})
+		}
+	}
+	if q.Aggregation == "sum_money" {
+		add(f, MoneyQuery{Value: q.Value, CurrencyField: q.CurrencyField, ReportingCurrency: q.ReportingCurrency, AmountUnit: q.AmountUnit, RateDateField: q.RateDateField})
+		return out, nil
+	}
+	err = walkMetricSources(db, project, q.Metric, func(source map[string]any, currency string) error {
+		if metricSourceAggregation(source) != "sum_money" {
+			return nil
+		}
+		query, err := metricMoneyQuery(source, currency)
+		if err == nil {
+			add(metricSourceFilter(f, source), query)
+		}
+		return err
+	})
+	return out, err
+}
+
+// walkMetricSources visits every event source inside a saved metric, with the
+// currency of the metric that holds it.
+func walkMetricSources(db sqlRunner, project, key string, visit func(source map[string]any, currency string) error) error {
 	var walk func(expr map[string]any, currency string, depth int) error
 	walk = func(expr map[string]any, currency string, depth int) error {
 		if depth > 32 {
@@ -105,15 +134,7 @@ func moneyReads(db sqlRunner, project string, target ObjectiveTarget) ([]moneyRe
 			return walk(m.Expression, m.Currency, depth+1)
 		}
 		if source, ok := expr["source"].(map[string]any); ok {
-			if metricSourceAggregation(source) != "sum_money" {
-				return nil
-			}
-			query, err := metricMoneyQuery(source, currency)
-			if err != nil {
-				return err
-			}
-			out = append(out, moneyRead{metricSourceFilter(f, source), query})
-			return nil
+			return visit(source, currency)
 		}
 		for _, side := range []string{"left", "right"} {
 			if child, ok := expr[side].(map[string]any); ok {
@@ -124,7 +145,7 @@ func moneyReads(db sqlRunner, project string, target ObjectiveTarget) ([]moneyRe
 		}
 		return nil
 	}
-	return out, walk(map[string]any{"metric": q.Metric}, "", 0)
+	return walk(map[string]any{"metric": key}, "", 0)
 }
 
 func financialNeeds(db sqlRunner, project string, target ObjectiveTarget) ([]financialFXNeed, error) {
@@ -137,6 +158,9 @@ func financialNeeds(db sqlRunner, project string, target ObjectiveTarget) ([]fin
 		found, err := moneyReadNeeds(db, read)
 		if err != nil {
 			return nil, err
+		}
+		for i := range found {
+			found[i].Project = read.filter.ProjectID
 		}
 		needs = append(needs, found...)
 	}
@@ -253,11 +277,15 @@ func financialFXCoverage(db sqlRunner, project string, target ObjectiveTarget) e
 	if len(needs) == 0 {
 		return nil
 	}
-	idx, err := loadFXRateIndex(db, project)
-	if err != nil {
-		return err
-	}
+	rates := map[string]*fxRateIndex{}
 	for _, need := range needs {
+		idx := rates[need.Project]
+		if idx == nil {
+			if idx, err = loadFXRateIndex(db, need.Project); err != nil {
+				return err
+			}
+			rates[need.Project] = idx
+		}
 		for _, at := range []int64{need.At, need.LastAt} {
 			need.At = at
 			_, used, e := idx.resolve(need.Base, need.Quote, need.At)
@@ -354,7 +382,7 @@ func maintainFinancialFX(ctx context.Context, app *sdk.AppCtx, project string) e
 		cancel()
 		if e == nil {
 			for _, n := range needs {
-				if _, err = db.Exec(`INSERT INTO financial_fx_requests(project_id,base,quote,day,required_at) VALUES(?,?,?,?,?) ON CONFLICT(project_id,base,quote,day) DO UPDATE SET required_at=MAX(required_at,excluded.required_at),next_retry=CASE WHEN excluded.required_at>required_at THEN 0 ELSE next_retry END`, project, n.Base, n.Quote, n.Day, n.LastAt); err != nil {
+				if _, err = db.Exec(`INSERT INTO financial_fx_requests(project_id,base,quote,day,required_at) VALUES(?,?,?,?,?) ON CONFLICT(project_id,base,quote,day) DO UPDATE SET required_at=MAX(required_at,excluded.required_at),next_retry=CASE WHEN excluded.required_at>required_at THEN 0 ELSE next_retry END`, n.Project, n.Base, n.Quote, n.Day, n.LastAt); err != nil {
 					return err
 				}
 			}

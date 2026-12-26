@@ -4,12 +4,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useAppEvents } from "./use-app-events";
 import { useLiveRefresh } from "./use-live-refresh";
 import { ManagementTab, analyticsRequest } from "./Management";
-import { scopedAppURL } from "./dashboard-ui";
+import { ALL_PROJECTS, scopedAppURL } from "./dashboard-ui";
 import DashboardsTab from "./Dashboards";
 import ObjectivesTab from "./Objectives";
 import Overview from "./Overview";
 import { ConfirmButton, Empty, fmt, relTime } from "./parts";
-import type { Dimensions, EventIngestPolicy, EventPropertySpec, EventSpec, EventViolation } from "./types";
+import type { ProjectInfo, Dimensions, EventIngestPolicy, EventPropertySpec, EventSpec, EventViolation } from "./types";
 
 const API = "/api/apps/analytics";
 
@@ -1164,12 +1164,24 @@ type View = "overview" | "dashboards" | "objectives" | "tracking" | "capture" | 
 const READ: Array<[View, string]> = [["overview", "Overview"], ["dashboards", "Dashboards"], ["objectives", "Objectives"]];
 const SET_UP: Array<[View, string]> = [["tracking", "Tracking"], ["capture", "Capture"], ["catalog", "Catalog"], ["manage", "Manage"]];
 
+const ACROSS: View[] = ["overview", "objectives"];
+
 export default function AnalyticsPanel(props: NativePanelProps) {
   return <AnalyticsPanelContent key={props.projectId} {...props} />;
 }
 
 function AnalyticsPanelContent({ projectId }: NativePanelProps) {
-  const [view, setView] = useState<View>("overview");
+  const [chosen, setView] = useState<View>("overview");
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [all, setAll] = useState(false);
+  useEffect(() => {
+    let active = true;
+    analyticsRequest(projectId, "/projects").then((d) => { if (active) setProjects(d.projects ?? []); }).catch(() => {});
+    return () => { active = false; };
+  }, [projectId]);
+  // Dashboards, tracking and the rest belong to one project.
+  const scope = all ? ALL_PROJECTS : projectId;
+  const view = all && !ACROSS.includes(chosen) ? "overview" : chosen;
   const tab = ([key, label]: [View, string], quiet: boolean) => (
     <button
       key={key}
@@ -1193,19 +1205,31 @@ function AnalyticsPanelContent({ projectId }: NativePanelProps) {
           Analytics
         </span>
         <nav aria-label="Analytics" className="flex items-center gap-2 flex-1">
-          {READ.map((item) => tab(item, false))}
-          <span className="ml-auto flex items-center gap-2 border-l border-border pl-3" role="group" aria-label="Set up">
-            {SET_UP.map((item) => tab(item, true))}
-          </span>
+          {READ.filter(([key]) => !all || ACROSS.includes(key)).map((item) => tab(item, false))}
+          {!all && (
+            <span className="ml-auto flex items-center gap-2 border-l border-border pl-3" role="group" aria-label="Set up">
+              {SET_UP.map((item) => tab(item, true))}
+            </span>
+          )}
         </nav>
+        {projects.length > 1 && (
+          <div role="group" aria-label="Projects shown" className="inline-flex border border-border rounded overflow-hidden shrink-0">
+            {([[false, "This project"], [true, "All projects"]] as const).map(([value, label]) => (
+              <button key={label} type="button" aria-pressed={all === value} onClick={() => setAll(value)}
+                className={"px-3 py-1 text-xs " + (all === value ? "bg-bg-hover text-text font-medium" : "text-text-muted hover:text-text")}>
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
       </header>
       {view === "manage" ? <ManagementTab project={projectId} />
         : view === "tracking" ? <TrackingTab projectId={projectId} />
         : view === "capture" ? <CaptureTab projectId={projectId} />
         : view === "dashboards" ? <DashboardsTab projectId={projectId} />
-        : view === "objectives" ? <ObjectivesTab projectId={projectId} />
+        : view === "objectives" ? <ObjectivesTab key={scope} projectId={scope} projects={projects} />
         : view === "catalog" ? <CatalogTab projectId={projectId} />
-        : <Overview projectId={projectId} onSetUp={() => setView("tracking")} />}
+        : <Overview key={scope} projectId={scope} projects={projects} onSetUp={() => setView("tracking")} />}
     </div>
   );
 }

@@ -4,9 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAppEvents } from "./use-app-events";
 import { useLiveRefresh } from "./use-live-refresh";
 import { analyticsRequest } from "./Management";
-import { comparisonText, propertyFilter, propertyNames } from "./dashboard-ui";
+import { ALL_PROJECTS, comparisonText, propertyFilter, propertyNames } from "./dashboard-ui";
 import { button, Card, Empty, errorText, EventFeed, fmt, input, Problem, relTime, TopBars, type EventRow, type TopRow } from "./parts";
 import TrendChart from "./TrendChart";
+import type { ProjectInfo } from "./types";
 
 const PERIODS = [
   { key: "24h", label: "24h", ms: 24 * 3600e3, interval: "hour" },
@@ -31,7 +32,9 @@ function browserTimezone(): string {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; }
 }
 
-export default function Overview({ projectId, onSetUp }: { projectId: string; onSetUp: () => void }) {
+export default function Overview({ projectId, projects, onSetUp }: { projectId: string; projects: ProjectInfo[]; onSetUp: () => void }) {
+  const all = projectId === ALL_PROJECTS;
+  const [only, setOnly] = useState(""); // one of all projects
   const [period, setPeriod] = useState("7d");
   const [app, setApp] = useState("");
   const [topic, setTopic] = useState("");
@@ -63,13 +66,15 @@ export default function Overview({ projectId, onSetUp }: { projectId: string; on
       if (app) p.set("app", app);
       if (topic) p.set("topic", topic);
       if (where) p.set("where", JSON.stringify(where));
+      if (only) p.set("project_id", only);
       if (chosen.ms) p.set("since", String(now - chosen.ms));
       p.set("until", String(now));
       return analyticsRequest(projectId, `${path}?${p}`);
     };
-    const ask = (type: string, only: string, config: Record<string, unknown>) =>
+    const ask = (type: string, eventTopic: string, config: Record<string, unknown>) =>
       analyticsRequest(projectId, "/query-widget", "POST", {
-        widget: { type, title: "", config: { window: period, app, topic: only, ...(where ? { where } : {}), ...config } },
+        widget: { type, title: "", config: { window: period, app, topic: eventTopic, ...(where ? { where } : {}), ...config } },
+        ...(only ? { project_id: only } : {}),
       });
     setLoading(true);
     try {
@@ -78,11 +83,11 @@ export default function Overview({ projectId, onSetUp }: { projectId: string; on
       const events: EventRow[] = feed.events ?? [];
       const fields = propertyNames(events);
       const web = topics.some((t) => t.topic === "page_view");
-      const only = web ? "page_view" : topic;
+      const main = web ? "page_view" : topic;
       const breakdown = applied.by.trim() || (web ? "props.country" : fields[0] ?? "");
-      const top = (key: string, only: string) => ask("top", only, { by: key, limit: 8 }).then((r) => (r.top ?? []) as TopRow[]);
-      const stat = async (label: string, only: string, config: Record<string, unknown>): Promise<Tile> => {
-        const r = await ask("stat", only, { comparison: "previous_period", ...config });
+      const top = (key: string) => ask("top", main, { by: key, limit: 8 }).then((r) => (r.top ?? []) as TopRow[]);
+      const stat = async (label: string, eventTopic: string, config: Record<string, unknown>): Promise<Tile> => {
+        const r = await ask("stat", eventTopic, { comparison: "previous_period", ...config });
         return { label, value: Number(r.value) || 0, note: comparisonText(r.comparison) };
       };
       const pages = web
@@ -90,18 +95,18 @@ export default function Overview({ projectId, onSetUp }: { projectId: string; on
         : [];
       const [tiles, series, lists, broken] = await Promise.all([
         Promise.all(web ? [
-          stat("Visitors", only, { aggregation: "distinct", by: "props.visitor_id" }),
-          stat("Sessions", only, { aggregation: "distinct", by: "session_id" }),
-          stat("Page views", only, { aggregation: "count" }),
+          stat("Visitors", main, { aggregation: "distinct", by: "props.visitor_id" }),
+          stat("Sessions", main, { aggregation: "distinct", by: "session_id" }),
+          stat("Page views", main, { aggregation: "count" }),
           stat("All events", topic, { aggregation: "count" }),
         ] : [
           stat("Events", topic, { aggregation: "count" }),
           Promise.resolve({ label: "Event types", value: summary.topics ?? 0 }),
           Promise.resolve({ label: "Apps", value: summary.apps ?? 0 }),
         ]),
-        ask("timeseries", only, { aggregation: "count", interval: chosen.interval, timezone: browserTimezone() }).then((r) => r.series ?? []),
-        Promise.all(pages.map(async ([title, key]) => ({ title, by: key, rows: (await top(key, only)).filter((r) => r.value) }))),
-        breakdown ? top(breakdown.startsWith("props.") || ["app", "topic", "source", "session_id", "user_id"].includes(breakdown) ? breakdown : `props.${breakdown}`, only) : Promise.resolve([]),
+        ask("timeseries", main, { aggregation: "count", interval: chosen.interval, timezone: browserTimezone() }).then((r) => r.series ?? []),
+        Promise.all(pages.map(async ([title, key]) => ({ title, by: key, rows: (await top(key)).filter((r) => r.value) }))),
+        breakdown ? top(breakdown.startsWith("props.") || ["app", "topic", "source", "session_id", "user_id"].includes(breakdown) ? breakdown : `props.${breakdown}`) : Promise.resolve([]),
       ]);
       if (mine !== sequence.current) return;
       setData({
@@ -118,20 +123,21 @@ export default function Overview({ projectId, onSetUp }: { projectId: string; on
     } finally {
       if (mine === sequence.current) setLoading(false);
     }
-  }, [projectId, period, app, topic, where, applied.by]);
+  }, [projectId, only, period, app, topic, where, applied.by]);
 
   useEffect(() => { void load(); }, [load]);
   useEffect(() => () => { sequence.current++; }, []);
   const loadDims = useCallback(() => {
-    analyticsRequest(projectId, "/dimensions")
+    analyticsRequest(projectId, only ? `/dimensions?project_id=${encodeURIComponent(only)}` : "/dimensions")
       .then((d) => setDims({ apps: d.apps ?? [], topics: d.topics ?? [] }))
       .catch(() => {});
-  }, [projectId]);
+  }, [projectId, only]);
   useEffect(loadDims, [loadDims]);
 
   const queue = useLiveRefresh(load);
   const onEvent = useCallback(() => { setLastEventAt(Date.now()); queue(); }, [queue]);
-  useAppEvents("analytics", projectId, onEvent);
+  // No live channel spans projects; the refresh queue re-reads on its own.
+  useAppEvents("analytics", all ? null : projectId, onEvent);
 
   const filtered = !!(app || topic || field || value);
   const clear = () => { setApp(""); setTopic(""); setField(""); setValue(""); setApplied({ field: "", value: "", by }); };
@@ -150,6 +156,12 @@ export default function Overview({ projectId, onSetUp }: { projectId: string; on
             </button>
           ))}
         </div>
+        {all && (
+          <select aria-label="Project filter" value={only} onChange={(e) => setOnly(e.target.value)} className={input + " text-xs"}>
+            <option value="">All projects</option>
+            {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        )}
         <select aria-label="App filter" value={app} onChange={(e) => setApp(e.target.value)} className={input + " text-xs"}>
           <option value="">All apps</option>
           {dims.apps.map((a) => <option key={a}>{a}</option>)}
@@ -165,7 +177,7 @@ export default function Overview({ projectId, onSetUp }: { projectId: string; on
         {filtered && <button type="button" onClick={clear} className="px-2 py-1 text-xs text-text-muted hover:text-text">Clear</button>}
         <span className="ml-auto flex items-center gap-2 text-xs text-text-dim" aria-live="polite">
           <svg width="8" height="8" viewBox="0 0 8 8" className="text-success" aria-hidden="true"><circle cx="4" cy="4" r="4" fill="currentColor" /></svg>
-          {loading ? "Updating" : lastEventAt ? `Live, last event ${relTime(lastEventAt)}` : "Live"}
+          {loading ? "Updating" : lastEventAt ? `Live, last event ${relTime(lastEventAt)}` : all ? "Updates by itself" : "Live"}
         </span>
         <button type="button" onClick={() => void load()} disabled={loading} className={button}>Refresh</button>
       </div>
@@ -205,7 +217,7 @@ export default function Overview({ projectId, onSetUp }: { projectId: string; on
             ))}
           </div>
 
-          <Card title="Recent events"><EventFeed rows={data.events} /></Card>
+          <Card title="Recent events"><EventFeed rows={data.events} projects={all && !only ? projects : undefined} /></Card>
 
           <Card title="Event types">
             {data.topics.length ? (

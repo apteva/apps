@@ -25,6 +25,9 @@ func requestProjectID(r *http.Request) (string, error) {
 	if authorized == "" {
 		authorized = current
 	}
+	if authorized == globalMetricProject || query == globalMetricProject {
+		return "", errors.New("use scope=global for all projects")
+	}
 	if authorized != "" {
 		if query != "" && query != authorized {
 			return "", fmt.Errorf("project_id %q does not match authorized project", query)

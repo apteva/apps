@@ -12,6 +12,7 @@ import {
 	partitionDashboardWidgets,
 	resolveMetricConfig,
 	resolvedWindow,
+	ALL_PROJECTS,
 	scopedAppURL,
   propertyFilter,
   propertyNames,
@@ -76,6 +77,8 @@ describe("dashboard UI helpers", () => {
   test("adds project scope to both plain and parameterized app routes", () => {
     expect(scopedAppURL("/api/apps/analytics/dashboards/7", "H Sites")).toBe("/api/apps/analytics/dashboards/7?project_id=H%20Sites");
     expect(scopedAppURL("/api/apps/analytics/feed?limit=50", "p1")).toBe("/api/apps/analytics/feed?limit=50&project_id=p1");
+    expect(scopedAppURL("/feed", ALL_PROJECTS)).toBe("/feed?scope=global");
+    expect(scopedAppURL("/feed?project_id=p1", ALL_PROJECTS)).toBe("/feed?project_id=p1&scope=global");
   });
 
   test("preserves per-widget errors instead of converting them to zero", () => {

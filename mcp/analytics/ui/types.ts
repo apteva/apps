@@ -130,7 +130,17 @@ export interface TargetProgress {
   projected_value?: number;
   repeat?: string;
   timezone?: string;
+  per_month?: number;
+  months_left?: number;
+  updated_at?: number;
+  details?: {
+    projects?: Array<{ project_id: string; name?: string; value?: number }>;
+    months?: Array<{ start: number; end: number; value: number }>;
+    quiet?: Array<{ project_id: string; name?: string; app?: string; topic: string; last_at: number }>;
+  };
 }
+
+export interface ProjectInfo { id: string; name: string }
 
 export interface TargetPeriod {
   period_start: number;
@@ -175,6 +185,8 @@ export interface Objective {
   id: number;
   name: string;
   description: string;
+  scope?: string;
+  project_ids?: string[];
   owner_type?: string;
   owner_id?: string;
   status: "draft" | "active" | "paused" | "archived";

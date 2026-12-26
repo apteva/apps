@@ -125,7 +125,11 @@ func settleTargetPeriod(t *ObjectiveTarget) error {
 }
 
 func targetDefinition(t ObjectiveTarget) string {
-	raw, _ := json.Marshal([]any{t.Query, t.Repeat, t.Timezone, t.Unit, t.Currency})
+	parts := []any{t.Query, t.Repeat, t.Timezone, t.Unit, t.Currency}
+	if len(t.Projects) > 0 {
+		parts = append(parts, t.Projects)
+	}
+	raw, _ := json.Marshal(parts)
 	return fmt.Sprintf("%x", sha256.Sum256(raw))[:32]
 }
 
@@ -184,7 +188,11 @@ func (a *App) goalPeriodsWorker(parent context.Context, app *sdk.AppCtx) error {
 	}
 	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
 	defer cancel()
-	return recordGoalPeriods(ctx, app, project, time.Now().UnixMilli())
+	err := recordGoalPeriods(ctx, app, project, time.Now().UnixMilli())
+	if periodsTurn.take(app.AppDB()) {
+		err = errors.Join(err, recordGoalPeriods(ctx, app, globalMetricProject, time.Now().UnixMilli()))
+	}
+	return err
 }
 
 // recordGoalPeriods measures finished periods, a few per call.
@@ -209,13 +217,13 @@ func recordGoalPeriods(ctx context.Context, app *sdk.AppCtx, project string, now
 	if err != nil || len(targets) == 0 {
 		return err
 	}
-	policy, err := getRetention(read, project)
-	if err != nil {
-		return err
-	}
 	budget := 12
 	var failed error
 	for _, t := range targets {
+		eventDays, err := goalRetentionDays(read, project, t)
+		if err != nil {
+			return err
+		}
 		history, err := targetHistory(read, t, goalHistoryKept)
 		if err != nil {
 			return err
@@ -229,7 +237,7 @@ func recordGoalPeriods(ctx context.Context, app *sdk.AppCtx, project string, now
 				return errors.Join(failed, ctx.Err())
 			}
 			_, exists := known[period.PeriodStart]
-			erased := policy.EventDays > 0 && period.PeriodStart < now-int64(policy.EventDays)*86400000
+			erased := eventDays > 0 && period.PeriodStart < now-int64(eventDays)*86400000
 			if erased && exists {
 				// Measuring again would only lose the events deleted since.
 				continue
@@ -238,7 +246,7 @@ func recordGoalPeriods(ctx context.Context, app *sdk.AppCtx, project string, now
 			result := measureClosedPeriod(ctx, app, project, period)
 			if erased {
 				result.ActualValue, result.Status = nil, "error"
-				result.Error = fmt.Sprintf("Part of this period was already deleted: data retention keeps %d days", policy.EventDays)
+				result.Error = fmt.Sprintf("Part of this period was already deleted: data retention keeps %d days", eventDays)
 			}
 			if err := saveGoalPeriod(ctx, app, period, result, now); err != nil {
 				failed = errors.Join(failed, err)

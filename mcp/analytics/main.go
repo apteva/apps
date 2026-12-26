@@ -20,7 +20,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: analytics
 display_name: Analytics
-version: 0.23.0
+version: 0.24.0
 description: |
   Generic event analytics for Apteva apps. Other apps call
   analytics_track to record typed events; analytics_query / count /
@@ -163,6 +163,15 @@ description: |
 
   v0.22.1 clears the Capture tab's last error once capture reconnects, so a
   restart no longer leaves a "context canceled" warning behind.
+
+  v0.24.0 adds an All projects mode. The panel switches between this project
+  and all of the viewer's projects for activity and objectives. An objective
+  can cover every project, also later ones, or the ones you choose, on events
+  or on the metrics shared by all projects. Amounts convert with each
+  project's own exchange rates, any project's data refreshes it, and only
+  people who can see every covered project see it. Objectives now show each
+  project's part, the result month by month, what every remaining month needs,
+  and sources that stopped sending data.
 
   v0.23.0 reworks goals. Targets can repeat every week, month, quarter or
   year and keep the result of each finished period; totals show whether they
@@ -568,7 +577,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: analytics/v0.23.0
+    ref: analytics/v0.24.0
     entry: mcp/analytics
   port: 8080
   health_check: /health
@@ -636,6 +645,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		// ingestion (run.go) — registering it here panics the mux at boot.
 		{Pattern: "/feed", Handler: a.handleEvents},
 		{Pattern: "/dimensions", Handler: a.handleDimensions},
+		{Pattern: "/projects", Handler: a.handleProjects},
 
 		// Public static-site tracking. Keep /ui/tag.js stable because existing
 		// customer sites already embed that URL. Both routes are also declared

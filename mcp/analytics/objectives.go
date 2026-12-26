@@ -61,11 +61,15 @@ type ObjectiveTarget struct {
 	// Write-only: the period as days in Timezone, the last one included.
 	FirstDay string `json:"first_day,omitempty"`
 	LastDay  string `json:"last_day,omitempty"`
+	// Projects are the chosen projects of a goal across projects.
+	Projects []string `json:"-"`
 }
 
 type Objective struct {
 	ID          int64             `json:"id"`
 	ProjectID   string            `json:"project_id"`
+	Scope       string            `json:"scope,omitempty"` // global when it covers several projects
+	ProjectIDs  []string          `json:"project_ids,omitempty"`
 	Name        string            `json:"name"`
 	Description string            `json:"description"`
 	OwnerType   string            `json:"owner_type,omitempty"`
@@ -80,6 +84,7 @@ type Objective struct {
 
 type ObjectiveWrite struct {
 	ProjectID   string            `json:"project_id,omitempty"`
+	ProjectIDs  []string          `json:"project_ids,omitempty"`
 	Name        string            `json:"name"`
 	Description string            `json:"description,omitempty"`
 	OwnerType   string            `json:"owner_type,omitempty"`
@@ -118,8 +123,12 @@ type TargetProgress struct {
 	Health         string   `json:"health"`
 	ExpectedValue  *float64 `json:"expected_value,omitempty"`
 	ProjectedValue *float64 `json:"projected_value,omitempty"`
-	Repeat         string   `json:"repeat,omitempty"`
-	Timezone       string   `json:"timezone,omitempty"`
+	// PerMonth is what every remaining month has to bring to reach the target,
+	// or may still use of a limit, when the period spans several months.
+	PerMonth   *float64 `json:"per_month,omitempty"`
+	MonthsLeft *float64 `json:"months_left,omitempty"`
+	Repeat     string   `json:"repeat,omitempty"`
+	Timezone   string   `json:"timezone,omitempty"`
 }
 
 type ObjectiveMetricDefinition struct {
@@ -318,6 +327,9 @@ func validateTargetMetrics(db sqlRunner, project string, targets []ObjectiveTarg
 		}
 		m, err := getMetricDefinition(db, project, t.Query.Metric)
 		if errors.Is(err, sql.ErrNoRows) {
+			if project == globalMetricProject {
+				return fmt.Errorf("target %q: no saved metric %q for all projects", t.Name, t.Query.Metric)
+			}
 			return fmt.Errorf("target %q: no saved metric %q in this project", t.Name, t.Query.Metric)
 		}
 		if err != nil {
@@ -353,6 +365,10 @@ func createObjective(db sqlDatabase, projectID string, in ObjectiveWrite) (*Obje
 	if err := validateTargetMetrics(db, projectID, in.Targets); err != nil {
 		return nil, err
 	}
+	projects, err := normalizeGoalProjects(projectID, in.ProjectIDs)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UnixMilli()
 	tx, err := db.Begin()
 	if err != nil {
@@ -360,8 +376,8 @@ func createObjective(db sqlDatabase, projectID string, in ObjectiveWrite) (*Obje
 	}
 	defer tx.Rollback()
 	res, err := tx.Exec(`INSERT INTO objectives
-		(project_id, name, description, owner_type, owner_id, status, created_by, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, projectID, in.Name, in.Description, in.OwnerType, in.OwnerID, in.Status, in.CreatedBy, now, now)
+		(project_id, project_ids, name, description, owner_type, owner_id, status, created_by, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, projectID, encodeProjects(projects), in.Name, in.Description, in.OwnerType, in.OwnerID, in.Status, in.CreatedBy, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -385,6 +401,10 @@ func updateObjective(db sqlDatabase, projectID string, id int64, in ObjectiveWri
 	if err := validateTargetMetrics(db, projectID, in.Targets); err != nil {
 		return nil, err
 	}
+	projects, err := normalizeGoalProjects(projectID, in.ProjectIDs)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UnixMilli()
 	tx, err := db.Begin()
 	if err != nil {
@@ -405,6 +425,21 @@ func updateObjective(db sqlDatabase, projectID string, id int64, in ObjectiveWri
 		}
 		if err := updateObjectiveTargets(tx, id, in.Targets, now); err != nil {
 			return nil, err
+		}
+	}
+	if projects != nil {
+		// Other projects are another measurement: start it afresh.
+		res, err := tx.Exec(`UPDATE objectives SET project_ids=? WHERE id=? AND project_ids!=?`, encodeProjects(projects), id, encodeProjects(projects))
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			if _, err := tx.Exec(`DELETE FROM objective_progress WHERE target_id IN (SELECT id FROM objective_targets WHERE objective_id=?)`, id); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(`UPDATE objective_targets SET updated_at=MAX(updated_at+1,?) WHERE objective_id=? AND retired_at IS NULL`, now, id); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -432,14 +467,21 @@ func replaceObjectiveTargets(tx *sql.Tx, objectiveID int64, targets []ObjectiveT
 func getObjective(db sqlRunner, projectID string, id int64) (*Objective, error) {
 	var o Objective
 	var archived sql.NullInt64
-	err := db.QueryRow(`SELECT id, project_id, name, description, owner_type, owner_id, status, created_by, created_at, updated_at, archived_at
-		FROM objectives WHERE id=? AND project_id=?`, id, projectID).Scan(&o.ID, &o.ProjectID, &o.Name, &o.Description, &o.OwnerType,
+	var projects string
+	err := db.QueryRow(`SELECT id, project_id, project_ids, name, description, owner_type, owner_id, status, created_by, created_at, updated_at, archived_at
+		FROM objectives WHERE id=? AND project_id=?`, id, projectID).Scan(&o.ID, &o.ProjectID, &projects, &o.Name, &o.Description, &o.OwnerType,
 		&o.OwnerID, &o.Status, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt, &archived)
 	if err != nil {
 		return nil, err
 	}
 	if archived.Valid {
 		o.ArchivedAt = &archived.Int64
+	}
+	if o.ProjectID == globalMetricProject {
+		o.Scope = "global"
+		if err := json.Unmarshal([]byte(projects), &o.ProjectIDs); err != nil {
+			return nil, err
+		}
 	}
 	targets, err := listObjectiveTargets(db, projectID, o.ID)
 	if err != nil {
@@ -501,18 +543,21 @@ func listObjectives(db sqlRunner, projectID, status, search string, includeArchi
 
 // targetColumns and scanTarget read one target; a repeating one comes back
 // with its current period.
-const targetColumns = `t.id,t.objective_id,t.name,t.metric_key,t.target_value,t.unit,t.currency,t.direction,t.period_start,t.period_end,t.timezone,t.query_json,t.repeat,t.created_at,t.updated_at`
+const targetColumns = `t.id,t.objective_id,t.name,t.metric_key,t.target_value,t.unit,t.currency,t.direction,t.period_start,t.period_end,t.timezone,t.query_json,t.repeat,t.created_at,t.updated_at,(SELECT project_ids FROM objectives WHERE id=t.objective_id)`
 
 func scanTarget(row interface{ Scan(...any) error }, now int64, extra ...any) (ObjectiveTarget, error) {
 	var t ObjectiveTarget
-	var raw string
+	var raw, projects string
 	dest := append([]any{&t.ID, &t.ObjectiveID, &t.Name, &t.MetricKey, &t.TargetValue, &t.Unit, &t.Currency, &t.Direction,
-		&t.PeriodStart, &t.PeriodEnd, &t.Timezone, &raw, &t.Repeat, &t.CreatedAt, &t.UpdatedAt}, extra...)
+		&t.PeriodStart, &t.PeriodEnd, &t.Timezone, &raw, &t.Repeat, &t.CreatedAt, &t.UpdatedAt, &projects}, extra...)
 	if err := row.Scan(dest...); err != nil {
 		return t, err
 	}
 	if err := json.Unmarshal([]byte(raw), &t.Query); err != nil {
 		return t, fmt.Errorf("decode objective target %d query: %w", t.ID, err)
+	}
+	if err := json.Unmarshal([]byte(projects), &t.Projects); err != nil {
+		return t, err
 	}
 	t.resolvePeriod(now)
 	return t, nil
@@ -587,15 +632,20 @@ func evaluateObjectiveTarget(db sqlRunner, projectID string, target ObjectiveTar
 // read-only dashboard refresh into objective-progress history writes.
 func measureObjectiveTarget(db sqlRunner, projectID string, target ObjectiveTarget, persist bool) TargetProgress {
 	progress := measureTargetValue(db, projectID, target, persist)
-	setTargetHealth(&progress, targetAccumulates(db, projectID, target.Query))
+	total := targetAccumulates(db, projectID, target.Query)
+	setTargetHealth(&progress, total)
+	setMonthlyNeed(&progress, total)
 	return progress
 }
 
 func measureTargetValue(db sqlRunner, projectID string, target ObjectiveTarget, persist bool) TargetProgress {
 	now := time.Now().UnixMilli()
 	progress := progressBase(target, now)
-	f := Filter{ProjectID: projectID, App: target.Query.App, Topic: target.Query.Topic, Source: target.Query.Source,
-		Since: target.PeriodStart, Until: target.PeriodEnd, PeriodEnd: target.PeriodEnd, Where: target.Query.Where}
+	f, err := targetFilter(db, projectID, target)
+	if err != nil {
+		progress.Error = err.Error()
+		return progress
+	}
 	noData := func(details map[string]any) TargetProgress {
 		progress.Status = "no_data"
 		if persist {
@@ -606,7 +656,6 @@ func measureTargetValue(db sqlRunner, projectID string, target ObjectiveTarget, 
 	}
 	var actual float64
 	details := map[string]any{"aggregation": target.Query.Aggregation}
-	var err error
 	switch target.Query.Aggregation {
 	case "count":
 		var count int64
@@ -940,7 +989,9 @@ func cachedTargetProgress(db sqlRunner, project string, target ObjectiveTarget) 
 		p.MeasuredAt = &measured.Int64
 	}
 	_ = json.Unmarshal([]byte(detailsJSON), &p.Details)
-	setTargetHealth(&p, targetAccumulates(db, project, target.Query))
+	total := targetAccumulates(db, project, target.Query)
+	setTargetHealth(&p, total)
+	setMonthlyNeed(&p, total)
 	var state string
 	var input, revision, definition, lastSuccess, verified, through int64
 	if err := db.QueryRow(`SELECT f.state,f.input_revision,p.revision,f.definition_revision,f.last_success,f.verified_revision,f.verified_through FROM financial_targets f JOIN objective_targets t ON t.id=f.target_id JOIN objectives o ON o.id=t.objective_id JOIN financial_projects p ON p.project_id=o.project_id WHERE t.id=?`, target.ID).Scan(&state, &input, &revision, &definition, &lastSuccess, &verified, &through); err == nil {
@@ -967,10 +1018,11 @@ func (a *App) handleObjectives(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	projectID, ok := requireRequestProject(w, r)
+	scope, ok := objectiveScope(w, r)
 	if !ok {
 		return
 	}
+	projectID := scope.Project
 	switch r.Method {
 	case http.MethodGet:
 		includeArchived := r.URL.Query().Get("include_archived") == "true"
@@ -979,7 +1031,16 @@ func (a *App) handleObjectives(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		writeJSON(w, map[string]any{"objectives": rows})
+		shown := make([]Objective, 0, len(rows))
+		for _, o := range rows {
+			if ok, err := scope.sees(requestReadDB(r), o.ProjectIDs); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			} else if ok {
+				shown = append(shown, o)
+			}
+		}
+		writeJSON(w, map[string]any{"objectives": shown})
 	case http.MethodPost:
 		var body ObjectiveWrite
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -987,6 +1048,10 @@ func (a *App) handleObjectives(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if _, err := assignRequestProject(body.ProjectID, projectID); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		if err := scope.mayWrite(requestReadDB(r), body.ProjectIDs); err != nil {
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
@@ -1007,10 +1072,11 @@ func (a *App) handleObjectiveItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	projectID, ok := requireRequestProject(w, r)
+	scope, ok := objectiveScope(w, r)
 	if !ok {
 		return
 	}
+	projectID := scope.Project
 	parts := splitPath(strings.TrimPrefix(r.URL.Path, "/objectives/"))
 	if len(parts) == 0 {
 		http.NotFound(w, r)
@@ -1020,6 +1086,15 @@ func (a *App) handleObjectiveItem(w http.ResponseWriter, r *http.Request) {
 	if err != nil || id <= 0 {
 		http.Error(w, "invalid objective id", http.StatusBadRequest)
 		return
+	}
+	if scope.global() {
+		if _, err := scope.objective(requestReadDB(r), id); errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		} else if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 	}
 	if len(parts) == 2 && parts[1] == "progress" {
 		if r.Method != http.MethodGet && r.Method != http.MethodPost {
@@ -1064,6 +1139,12 @@ func (a *App) handleObjectiveItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
+		if body.ProjectIDs != nil {
+			if err := scope.mayWrite(requestReadDB(r), body.ProjectIDs); err != nil {
+				http.Error(w, err.Error(), http.StatusForbidden)
+				return
+			}
+		}
 		o, err := updateObjective(requestWriteDB(r), projectID, id, body)
 		if errors.Is(err, sql.ErrNoRows) {
 			http.NotFound(w, r)
@@ -1096,7 +1177,7 @@ func (a *App) handleObjectiveMetrics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
 		return
 	}
-	if _, ok := requireRequestProject(w, r); !ok {
+	if _, ok := requestScope(w, r); !ok {
 		return
 	}
 	writeJSON(w, map[string]any{"metrics": objectiveMetricDefinitions()})
