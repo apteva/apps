@@ -134,3 +134,97 @@ test("capture shows past interruptions as information, and only a current error 
   await open(page, "gaps", "Capture");
   await expect(page.getByRole("status")).toContainText("503");
 });
+
+const DAY = 86400000;
+const monthsAgo = (n: number, day = 2) => { const d = new Date(); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - n, day, 12); };
+const goals = async (request: APIRequestContext, project: string) => (await (await request.get(`/api/apps/analytics/objectives?project_id=${project}`)).json()).objectives;
+const addGoal = async (request: APIRequestContext, project: string, name: string, target: object, extra: object = {}) => {
+  const r = await request.post(`/api/apps/analytics/objectives?project_id=${project}`, { data: { name, targets: [{ name, unit: "count", direction: "at_least", timezone: "UTC", query: { aggregation: "count", topic: "signup" }, ...target }], ...extra } });
+  expect(r.ok(), await r.text()).toBeTruthy();
+};
+
+test("a monthly goal is made in one form, in the viewer's timezone", async ({ page, request }) => {
+  await track(request, "newgoal", "signup", {});
+  await open(page, "newgoal", "Objectives");
+  await page.getByRole("button", { name: "New objective" }).click();
+  await page.getByLabel("Objective name").fill("Grow");
+  await page.getByLabel("Event topic").fill("signup");
+  await page.getByLabel("Target value").fill("500");
+  await page.getByText("Owner, notes and status").click();
+  await page.getByLabel("Owner", { exact: true }).selectOption("user");
+  await page.getByLabel("Owner name").fill("Sam");
+  await page.getByRole("button", { name: "Create objective" }).click();
+  const card = page.getByRole("region", { name: "Grow" });
+  await expect(card).toContainText("Number of signup events");
+  await expect(card).toContainText("1 of 500");
+  await expect(card).toContainText("Owner: Sam");
+  const [goal] = await goals(request, "newgoal");
+  expect(goal.targets[0].repeat).toBe("month");
+  expect(goal.targets[0].timezone).toBe(await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone));
+
+  // Editing one thing changes nothing else.
+  await card.getByRole("button", { name: "Edit objective" }).click();
+  await card.getByLabel("Target value").fill("600");
+  await card.getByRole("button", { name: "Save objective" }).click();
+  await expect(card).toContainText("1 of 600");
+  const [edited] = await goals(request, "newgoal");
+  const same = ({ target_value, updated_at, last_progress, ...t }: any) => t;
+  expect(same(edited.targets[0])).toEqual(same(goal.targets[0]));
+  expect(edited.owner_id).toBe("Sam");
+});
+
+test("goals that are behind come first and past periods are listed", async ({ page, request }) => {
+  for (const [ago, n] of [[2, 3], [1, 1]]) for (let i = 0; i < n; i++) await track(request, "history", "signup", {}, { ts: monthsAgo(ago) });
+  await track(request, "history", "trial", {});
+  for (let i = 0; i < 2; i++) await track(request, "history", "signup", {});
+  await addGoal(request, "history", "Fine", { target_value: 0, repeat: "month" });
+  await addGoal(request, "history", "Late", { target_value: 100, query: { aggregation: "count", topic: "trial" }, period_start: Date.now() - 20 * DAY, period_end: Date.now() + 5 * DAY });
+  await addGoal(request, "history", "Monthly", { target_value: 2, repeat: "month", first_day: new Date(monthsAgo(2)).toISOString().slice(0, 10) });
+  expect((await request.post("/__test/goal-periods?project_id=history")).ok()).toBeTruthy();
+  await open(page, "history", "Objectives");
+  await expect(page.getByRole("heading", { level: 3 }).first()).toHaveText("Late");
+  await expect(page.getByRole("region", { name: "Late" })).toContainText(/Behind.*On pace for 1, should be 80 by now/);
+  const card = page.getByRole("region", { name: "Monthly" });
+  await expect(card).toContainText("Met 1 of the last 2 months");
+  await card.getByText("Met 1 of the last 2 months").click();
+  await expect(card.getByRole("row").nth(1)).toContainText("Missed");
+  await expect(card.getByRole("row").nth(2)).toContainText("Met");
+});
+
+test("a goal can follow a saved metric and switch back to events", async ({ page, request }) => {
+  await track(request, "metricgoal", "signup", {});
+  const count = (topic: string) => ({ source: { topic, aggregation: "count" } });
+  expect((await request.post("/api/apps/analytics/metrics?project_id=metricgoal", { data: { key: "rate", label: "Conversion rate", format: "percent", expression: { op: "safe_divide", left: count("signup"), right: count("signup") } } })).ok()).toBeTruthy();
+  await open(page, "metricgoal", "Objectives");
+  await page.getByRole("button", { name: "New objective" }).click();
+  await page.getByLabel("Objective name").fill("Convert");
+  await page.getByLabel("Saved metric").selectOption("rate");
+  await page.getByLabel("Target value (25 means 25%)").fill("30");
+  await page.getByRole("button", { name: "Create objective" }).click();
+  const card = page.getByRole("region", { name: "Convert" });
+  await expect(card).toContainText("100% of 30%");
+  await card.getByRole("button", { name: "Edit objective" }).click();
+  await card.getByLabel("Saved metric").selectOption("");
+  await card.getByLabel("Target value").fill("5");
+  await card.getByRole("button", { name: "Save objective" }).click();
+  await expect(card).toContainText("1 of 5");
+});
+
+test("a goal set from a widget is filled in and linked to it", async ({ page, request }) => {
+  await track(request, "widgetgoal", "signup", {});
+  const d = await (await request.post("/api/apps/analytics/dashboards?project_id=widgetgoal", { data: { project_id: "widgetgoal", name: "Main" } })).json();
+  const w = await request.post(`/api/apps/analytics/dashboards/${d.id}/widgets?project_id=widgetgoal`, { data: { type: "stat", title: "Signups", config: { topic: "signup", aggregation: "count", window: "30d" } } });
+  expect(w.ok(), await w.text()).toBeTruthy();
+  await open(page, "widgetgoal", "Dashboards");
+  await page.getByText("Goals", { exact: true }).click();
+  await page.getByRole("button", { name: "Set a goal for this" }).click();
+  await expect(page.getByLabel("Objective name")).toHaveValue("Signups");
+  await expect(page.getByLabel("Event topic")).toHaveValue("signup");
+  await page.getByLabel("Target value").fill("40");
+  await page.getByRole("button", { name: "Create objective" }).click();
+  await expect(page.getByText("Goals (1)")).toBeVisible();
+  await expect(page.getByText("1 · ≥ 40")).toBeVisible();
+  // The period is named in the goal's own timezone.
+  const month = await page.evaluate(() => new Date().toLocaleDateString("en-GB", { month: "long", year: "numeric" }));
+  await expect(page.getByText(month, { exact: true })).toBeVisible();
+});

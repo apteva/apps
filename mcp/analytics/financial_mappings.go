@@ -15,14 +15,7 @@ import (
 )
 
 func financialTarget(db sqlRunner, project string, id int64) (ObjectiveTarget, error) {
-	var target ObjectiveTarget
-	var raw string
-	err := db.QueryRow(`SELECT t.id,t.objective_id,t.name,t.metric_key,t.target_value,t.unit,t.currency,t.direction,t.period_start,t.period_end,t.timezone,t.query_json,t.created_at,t.updated_at FROM objective_targets t JOIN objectives o ON o.id=t.objective_id WHERE t.id=? AND o.project_id=? AND t.retired_at IS NULL AND o.status='active'`, id, project).Scan(&target.ID, &target.ObjectiveID, &target.Name, &target.MetricKey, &target.TargetValue, &target.Unit, &target.Currency, &target.Direction, &target.PeriodStart, &target.PeriodEnd, &target.Timezone, &raw, &target.CreatedAt, &target.UpdatedAt)
-	if err != nil {
-		return target, err
-	}
-	err = json.Unmarshal([]byte(raw), &target.Query)
-	return target, err
+	return scanTarget(db.QueryRow(`SELECT `+targetColumns+` FROM objective_targets t JOIN objectives o ON o.id=t.objective_id WHERE t.id=? AND o.project_id=? AND t.retired_at IS NULL AND o.status='active'`, id, project), time.Now().UnixMilli())
 }
 
 func grantFinancialShare(db sqlRunner, project string, targetID int64, destination, meaning, actor, economicKey string) (string, error) {
@@ -42,6 +35,9 @@ func grantFinancialShare(db sqlRunner, project string, targetID int64, destinati
 	}
 	if target.Unit != "money" {
 		return "", errors.New("financial sharing requires a money target")
+	}
+	if target.Repeat != "" {
+		return "", errors.New("a repeating target cannot be shared; combined goals need one saved period")
 	}
 	id := uuid.NewString()
 	_, err = db.Exec(`INSERT INTO financial_shares(id,source_project,target_id,destination_project,definition_revision,metric_meaning,approved_by,approved_at,economic_key) VALUES(?,?,?,?,?,?,?,?,?)`, id, project, targetID, destination, target.UpdatedAt, meaning, actor, time.Now().UnixMilli(), economicKey)
@@ -131,6 +127,9 @@ func createFinancialMapping(ctx context.Context, db *sql.DB, project, shareID st
 	dest, err := financialTarget(tx, project, destinationTarget)
 	if err != nil {
 		return "", errors.New("destination target not found")
+	}
+	if source.Repeat != "" || dest.Repeat != "" {
+		return "", errors.New("combined goals need one saved period, not a repeating target")
 	}
 	if source.Currency != dest.Currency || source.PeriodStart != dest.PeriodStart || source.PeriodEnd != dest.PeriodEnd || source.Timezone != dest.Timezone {
 		return "", errors.New("source and destination must use the same saved period, timezone and reporting currency")
@@ -248,7 +247,7 @@ func refreshFinancialMapping(ctx context.Context, db *sql.DB, project, id, token
 	}
 	// Only this approved target's cached measurement is exported. No cross-project
 	// event query/evaluation is performed by the destination worker.
-	p, err := cachedTargetProgress(tx, source)
+	p, err := cachedTargetProgress(tx, share.Source, source)
 	if err != nil {
 		return err
 	}

@@ -21,7 +21,7 @@ export async function analyticsRequest(
     throw new Error((await r.text()).trim() || `Request failed (${r.status})`);
   return r.json();
 }
-function Field({
+export function Field({
   name,
   value,
   set,
@@ -57,7 +57,7 @@ function Field({
 
 // Choice keeps a saved value that is not on the list, so opening a form never
 // changes a setting made elsewhere.
-function Choice({ name, value, set, options }: {
+export function Choice({ name, value, set, options }: {
   name: string; value: any; set: (v: string) => void; options: Array<[string, string]>;
 }) {
   const current = String(value ?? "");
@@ -78,7 +78,7 @@ const AGGREGATIONS: Array<[string, string]> = [
 ];
 const WINDOWS = ["24h", "7d", "30d", "90d", "this_week", "last_week", "this_month", "last_month", "12mo", "all"];
 
-type Metric = { key: string; label: string };
+type Metric = { key: string; label?: string; format?: string; currency?: string };
 export type Lists = { apps: string[]; topics: string[]; metrics: Metric[]; fields: string[] };
 
 // useLists offers what this project already has, so nobody types a key from
@@ -412,146 +412,11 @@ export function WidgetEditor({
   );
 }
 
-function timezones(): string[] {
+export function timezones(): string[] {
   const all = (Intl as any).supportedValuesOf;
   return typeof all === "function" ? ["UTC", ...all("timeZone")] : ["UTC"];
 }
 
-export function ObjectiveEditor({
-  project,
-  objective,
-  onClose,
-  onSaved,
-}: {
-  project: string;
-  objective: any;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [draft, setDraft] = useState<any>(() => structuredClone(objective)),
-    [error, setError] = useState("");
-  const lists = useLists(project);
-  const update = (i: number, patch: any) =>
-    setDraft({
-      ...draft,
-      targets: draft.targets.map((t: any, j: number) =>
-        i === j ? { ...t, ...patch } : t,
-      ),
-    });
-  return (
-    <form
-      className="space-y-3 border-b border-border p-3"
-      onSubmit={async (e) => {
-        e.preventDefault();
-        if (
-          draft.targets.some(
-            (t: any) => t.target_value === "" || t.target_value == null,
-          )
-        ) {
-          setError("Target values are required");
-          return;
-        }
-        try {
-          await analyticsRequest(
-            project,
-            `/objectives/${draft.id}`,
-            "PUT",
-            draft,
-          );
-          onClose();
-          onSaved();
-        } catch (e) {
-          setError(String(e));
-        }
-      }}
-    >
-      <Field
-        name="Objective name"
-        value={draft.name}
-        set={(name) => setDraft({ ...draft, name })}
-      />
-      {draft.targets.map((t: any, i: number) => (
-        <fieldset className="space-y-2 border border-border p-2" key={t.id}>
-          <legend>{t.name}</legend>
-          <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fit,minmax(170px,1fr))" }}>
-            <Field
-              name="Target name"
-              value={t.name}
-              set={(name) => update(i, { name })}
-            />
-            <Field
-              name="Target value"
-              type="number"
-              value={t.target_value}
-              set={(v) =>
-                update(i, { target_value: v === "" ? null : Number(v) })
-              }
-            />
-            <Choice name="Direction" value={t.direction} set={(direction) => update(i, { direction })} options={[["at_least", "At least"], ["at_most", "At most"]]} />
-            <Choice name="Unit" value={t.unit} set={(unit) => update(i, { unit })} options={[["count", "Count"], ["money", "Money"], ["percent", "Percent"], ["number", "Number"]]} />
-            {t.unit === "money" && (
-              <Field
-                name="Target currency"
-                value={t.currency}
-                set={(currency) =>
-                  update(i, { currency: currency.toUpperCase() })
-                }
-              />
-            )}
-            <Field
-              name="Period start (UTC)"
-              type="datetime-local"
-              value={new Date(t.period_start).toISOString().slice(0, 16)}
-              set={(v) => {
-                const ms = Date.parse(v + "Z");
-                if (Number.isFinite(ms)) update(i, { period_start: ms });
-              }}
-            />
-            <Field
-              name="Period end exclusive (UTC)"
-              type="datetime-local"
-              value={new Date(t.period_end).toISOString().slice(0, 16)}
-              set={(v) => {
-                const ms = Date.parse(v + "Z");
-                if (Number.isFinite(ms)) update(i, { period_end: ms });
-              }}
-            />
-          </div>
-          <MetricFields
-            config={t.query}
-            lists={lists}
-            set={(query) => update(i, { query })}
-          />
-          <button
-            type="button"
-            className={button}
-            disabled={draft.targets.length === 1}
-            onClick={() =>
-              setDraft({
-                ...draft,
-                targets: draft.targets.filter((_: any, j: number) => j !== i),
-              })
-            }
-          >
-            Retire target
-          </button>
-        </fieldset>
-      ))}
-      {error && (
-        <p role="alert" className="text-error">
-          {error}
-        </p>
-      )}
-      <button className={primary}>Save objective</button>{" "}
-      <button type="button" className={button} onClick={onClose}>
-        Cancel
-      </button>
-      <p className="text-xs text-text-dim">
-        Percent targets use percentage points: 25 means 25%.
-      </p>
-    </form>
-  );
-}
 const SECTIONS = [
   ["retention", "Data retention"], ["past events", "Past events"], ["FX rates", "Exchange rates"],
   ["references", "Reference sets"], ["financial", "Financial reporting"],

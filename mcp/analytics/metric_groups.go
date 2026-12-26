@@ -62,7 +62,7 @@ func applyMetricOp(op string, left, right float64) (float64, error) {
 		return left * right, nil
 	case "divide":
 		if right == 0 {
-			return 0, errors.New("division by zero")
+			return 0, errDivisionByZero
 		}
 		return left / right, nil
 	case "safe_divide":
@@ -169,6 +169,7 @@ func metricExprGroups(db sqlRunner, project string, expr map[string]any, f Filte
 }
 
 var errNoMetricValue = errors.New("metric source returned no numeric value")
+var errDivisionByZero = errors.New("division by zero")
 
 func metricSourceGroups(db sqlRunner, f Filter, source map[string]any, groupExpr, currency string) (metricNode, error) {
 	agg := metricSourceAggregation(source)

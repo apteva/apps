@@ -178,7 +178,7 @@ test("blank objective target is rejected; existing targets can be edited", async
   await page.getByRole("button", { name: /create objective/i }).click();
   await expect(
     page.getByText(
-      "Objective name, target name and target value are required.",
+      "Every target needs a value to reach.",
     ),
   ).toBeVisible();
   await page.getByLabel("Target value", { exact: true }).fill("10");
@@ -192,6 +192,7 @@ test("blank objective target is rejected; existing targets can be edited", async
   await page.getByRole("button", { name: "Edit objective" }).click();
   await page.getByLabel("Target value", { exact: true }).fill("20");
   await page.getByRole("button", { name: "Save objective" }).click();
+  await expect(page.getByRole("button", { name: "Save objective" })).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Edit objective" }),
   ).toBeVisible();

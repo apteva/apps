@@ -63,11 +63,11 @@ func updateObjectiveTargets(tx *sql.Tx, objectiveID int64, targets []ObjectiveTa
 		}
 		used[target.ID] = true
 		// Clear cached measurements whenever query or accounting period changes.
-		_, err = tx.Exec(`DELETE FROM objective_progress WHERE target_id=? AND EXISTS(SELECT 1 FROM objective_targets WHERE id=? AND (query_json!=? OR period_start!=? OR period_end!=?))`, target.ID, target.ID, string(raw), target.PeriodStart, target.PeriodEnd)
+		_, err = tx.Exec(`DELETE FROM objective_progress WHERE target_id=? AND EXISTS(SELECT 1 FROM objective_targets WHERE id=? AND (query_json!=? OR period_start!=? OR period_end!=? OR repeat!=?))`, target.ID, target.ID, string(raw), target.PeriodStart, target.PeriodEnd, target.Repeat)
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(`UPDATE objective_targets SET name=?,metric_key=?,target_value=?,unit=?,currency=?,direction=?,period_start=?,period_end=?,timezone=?,query_json=?,updated_at=MAX(updated_at+1,?) WHERE id=? AND objective_id=?`, target.Name, target.MetricKey, target.TargetValue, target.Unit, target.Currency, target.Direction, target.PeriodStart, target.PeriodEnd, target.Timezone, string(raw), now, target.ID, objectiveID)
+		_, err = tx.Exec(`UPDATE objective_targets SET name=?,metric_key=?,target_value=?,unit=?,currency=?,direction=?,period_start=?,period_end=?,timezone=?,query_json=?,repeat=?,updated_at=MAX(updated_at+1,?) WHERE id=? AND objective_id=?`, target.Name, target.MetricKey, target.TargetValue, target.Unit, target.Currency, target.Direction, target.PeriodStart, target.PeriodEnd, target.Timezone, string(raw), target.Repeat, now, target.ID, objectiveID)
 		if err != nil {
 			return err
 		}

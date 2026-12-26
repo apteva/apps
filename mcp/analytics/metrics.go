@@ -261,7 +261,9 @@ func metricUser(db sqlRunner, project, key string) (string, error) {
 	err := db.QueryRow(`SELECT 'the metric '||m.label FROM metric_definitions m, json_tree(m.expression_json) j
 		 WHERE m.project_id=? AND m.key!=? AND j.key='metric' AND j.value=?
 		UNION ALL SELECT 'the widget '||w.title||' on '||d.name FROM dashboard_widgets w JOIN dashboards d ON d.id=w.dashboard_id, json_tree(w.config_json) j
-		 WHERE d.project_id=? AND j.key='metric' AND j.value=? LIMIT 1`, project, key, key, project, key).Scan(&user)
+		 WHERE d.project_id=? AND j.key='metric' AND j.value=?
+		UNION ALL SELECT 'the goal '||t.name||' of '||o.name FROM objective_targets t JOIN objectives o ON o.id=t.objective_id
+		 WHERE o.project_id=? AND o.status!='archived' AND t.retired_at IS NULL AND json_extract(t.query_json,'$.metric')=? LIMIT 1`, project, key, key, project, key, project, key).Scan(&user)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

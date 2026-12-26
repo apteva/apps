@@ -332,19 +332,6 @@ export function partitionDashboardWidgets<T extends { type: string }>(
   };
 }
 
-export function objectiveMonthBounds(month: string): {
-  start: number;
-  end: number;
-} {
-  if (!/^\d{4}-\d{2}$/.test(month)) throw new Error("month must be YYYY-MM");
-  const [year, monthNumber] = month.split("-").map(Number);
-  if (monthNumber < 1 || monthNumber > 12) throw new Error("invalid month");
-  return {
-    start: Date.UTC(year, monthNumber - 1, 1),
-    end: Date.UTC(year, monthNumber, 1),
-  };
-}
-
 export function objectiveProgressWidth(percent?: number): number {
   if (!Number.isFinite(percent)) return 0;
   return Math.max(0, Math.min(100, percent as number));

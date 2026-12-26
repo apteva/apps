@@ -52,7 +52,7 @@ func runFinancial(t *testing.T, app *sdk.AppCtx) {
 }
 func financialProgress(t *testing.T, app *sdk.AppCtx, o *Objective, want float64) *TargetProgress {
 	t.Helper()
-	p, err := cachedTargetProgress(app.AppDB(), o.Targets[0])
+	p, err := cachedTargetProgress(app.AppDB(), o.ProjectID, o.Targets[0])
 	if err != nil || p == nil || p.ActualValue == nil || *p.ActualValue != want {
 		t.Fatalf("progress=%+v err=%v want=%v", p, err, want)
 	}
@@ -71,7 +71,7 @@ func TestFinancialWorkerPaymentCorrectionDeleteAndScope(t *testing.T) {
 	if p.Status != "ok" {
 		t.Fatal(p)
 	}
-	if otherP, _ := cachedTargetProgress(app.AppDB(), other.Targets[0]); otherP != nil {
+	if otherP, _ := cachedTargetProgress(app.AppDB(), other.ProjectID, other.Targets[0]); otherP != nil {
 		t.Fatal("cross-project refresh", otherP)
 	}
 	if _, err := app.AppDB().Exec(`UPDATE events SET props='{"amount":7,"currency":"EUR"}' WHERE id=?`, id); err != nil {
@@ -115,7 +115,7 @@ func TestFinancialFXFailureRecoveryAndUnchangedImports(t *testing.T) {
 		return nil, errors.New("provider offline")
 	}
 	runFinancial(t, app)
-	p, _ := cachedTargetProgress(app.AppDB(), o.Targets[0])
+	p, _ := cachedTargetProgress(app.AppDB(), o.ProjectID, o.Targets[0])
 	if p == nil || p.Status != "error" || p.ActualValue != nil {
 		t.Fatal(p)
 	}
@@ -166,7 +166,7 @@ func TestFinancialLeaseAndRestart(t *testing.T) {
 	financialPayment(t, app.AppDB(), "p1", time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC).UnixMilli(), 11, "EUR", "")
 	app.AppDB().Exec(`UPDATE financial_projects SET lease_token='other-worker',lease_until=? WHERE project_id='p1'`, time.Now().Add(time.Minute).UnixMilli())
 	runFinancial(t, app)
-	p, _ := cachedTargetProgress(app.AppDB(), o.Targets[0])
+	p, _ := cachedTargetProgress(app.AppDB(), o.ProjectID, o.Targets[0])
 	if p != nil {
 		t.Fatal("overlapped lease")
 	}
@@ -233,7 +233,7 @@ func TestFinancialSharingAdoptsExistingComponentAndRevokes(t *testing.T) {
 		t.Fatal(err)
 	}
 	runFinancial(t, app.WithProject("management"))
-	p, _ := cachedTargetProgress(app.AppDB(), dest.Targets[0])
+	p, _ := cachedTargetProgress(app.AppDB(), dest.ProjectID, dest.Targets[0])
 	if p == nil || p.Status != "error" {
 		t.Fatal("unavailable source treated as zero", p)
 	}
@@ -417,7 +417,7 @@ func TestFinancialMissingProviderDoesNotBlockEURGoal(t *testing.T) {
 	if p.Status != "ok" {
 		t.Fatal("optional dependency blocked EUR", p)
 	}
-	p, _ = cachedTargetProgress(app.AppDB(), fx.Targets[0])
+	p, _ = cachedTargetProgress(app.AppDB(), fx.ProjectID, fx.Targets[0])
 	if p == nil || p.Status != "error" {
 		t.Fatal("missing FX silently succeeded", p)
 	}

@@ -2,6 +2,7 @@ import { FilterControl, requestFilters } from "./FilterControl";
 import { useLiveRefresh } from "./use-live-refresh";
 import SeriesChart from "./SeriesChart";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { goalState } from "./goal-ui";
 import {
   areaChartEndMarkerPath,
   areaChartGeometry,
@@ -104,6 +105,9 @@ const PREVIEW_SUMMARY: ActivitySummary = {
     },
   ],
 };
+
+const GOAL_TEXT = { good: "text-success", warn: "text-warn", bad: "text-error", plain: "text-text-dim" };
+const GOAL_BAR = { good: "bg-success", warn: "bg-warn", bad: "bg-error", plain: "bg-accent" };
 
 function settingNumber(
   settings: Record<string, unknown> | undefined,
@@ -267,6 +271,7 @@ function GoalProgressRows({
               >
                 {goal.objective_name}: {goal.name}
               </span>
+              <span className={`shrink-0 ${GOAL_TEXT[goalState(goal).tone]}`}>{goalState(goal).label}</span>
               <span className="shrink-0 tabular-nums text-text">
                 {actual} · {goal.direction === "at_most" ? "≤" : "≥"} {target}
               </span>
@@ -282,7 +287,7 @@ function GoalProgressRows({
               aria-valuemax={100}
             >
               <div
-                className={`h-full ${goal.status === "error" ? "bg-error" : goal.achieved ? "bg-success" : "bg-accent"}`}
+                className={`h-full ${GOAL_BAR[goalState(goal).tone]}`}
                 style={{ width: `${progress}%` }}
               />
             </div>

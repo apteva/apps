@@ -20,7 +20,7 @@ import (
 const manifestYAML = `schema: apteva-app/v1
 name: analytics
 display_name: Analytics
-version: 0.22.1
+version: 0.23.0
 description: |
   Generic event analytics for Apteva apps. Other apps call
   analytics_track to record typed events; analytics_query / count /
@@ -164,6 +164,13 @@ description: |
   v0.22.1 clears the Capture tab's last error once capture reconnects, so a
   restart no longer leaves a "context canceled" warning behind.
 
+  v0.23.0 reworks goals. Targets can repeat every week, month, quarter or
+  year and keep the result of each finished period; totals show whether they
+  are ahead or behind and where the current pace ends; a target can follow a
+  saved calculated metric. Goals are created and edited in one form, in your
+  own timezone, or straight from a dashboard widget, and those that are
+  behind come first.
+
   v0.21.2 gives Trend and Ranking widgets an "All, by <filter>" choice next to
   "All, combined": the trend draws one line per filter value and the ranking
   tags each row with the value it comes from. Chart date labels no longer
@@ -225,6 +232,8 @@ provides:
       schedule: "@every 1m"
     - name: analytics-history
       schedule: "@every 30s"
+    - name: analytics-goal-periods
+      schedule: "@every 1m"
   http_routes:
     - prefix: /
     - method: GET
@@ -559,7 +568,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: analytics/v0.22.1
+    ref: analytics/v0.23.0
     entry: mcp/analytics
   port: 8080
   health_check: /health
@@ -676,7 +685,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 }
 func (a *App) Channels() []sdk.ChannelFactory { return nil }
 func (a *App) Workers() []sdk.Worker {
-	return []sdk.Worker{{Name: "analytics-retention", Schedule: "@every 5m", Run: a.retentionWorker}, {Name: "analytics-capture-inbox", Schedule: "@every 1m", Run: a.captureInboxWorker}, {Name: "analytics-financial-refresh", Schedule: "@every 1m", Run: a.financialRefreshWorker}, {Name: "analytics-history", Schedule: "@every 30s", Run: a.historyWorker}}
+	return []sdk.Worker{{Name: "analytics-retention", Schedule: "@every 5m", Run: a.retentionWorker}, {Name: "analytics-capture-inbox", Schedule: "@every 1m", Run: a.captureInboxWorker}, {Name: "analytics-financial-refresh", Schedule: "@every 1m", Run: a.financialRefreshWorker}, {Name: "analytics-history", Schedule: "@every 30s", Run: a.historyWorker}, {Name: "analytics-goal-periods", Schedule: "@every 1m", Run: a.goalPeriodsWorker}}
 }
 func (a *App) EventHandlers() []sdk.EventHandler { return nil }
 

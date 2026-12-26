@@ -7,7 +7,6 @@ import {
 	isCurrentRequest,
 	metricAggregation,
 	objectiveMatchesMetric,
-	objectiveMonthBounds,
 	objectiveProgressWidth,
 	objectiveTargetIDs,
 	partitionDashboardWidgets,
@@ -95,13 +94,6 @@ describe("dashboard UI helpers", () => {
     expect(charts).toHaveLength(4);
   });
 
-  test("builds an exclusive UTC month range for objective targets", () => {
-    expect(objectiveMonthBounds("2026-08")).toEqual({
-      start: Date.UTC(2026, 7, 1),
-      end: Date.UTC(2026, 8, 1),
-    });
-    expect(() => objectiveMonthBounds("2026-13")).toThrow("invalid month");
-  });
 
   test("clamps objective progress bars while preserving the real percentage elsewhere", () => {
     expect(objectiveProgressWidth(142)).toBe(100);
@@ -115,7 +107,7 @@ describe("dashboard UI helpers", () => {
   });
 
   test("renders an exclusive UTC month end without leaking into the local timezone", () => {
-    const { start, end } = objectiveMonthBounds("2026-08");
+    const [start, end] = [Date.UTC(2026, 7, 1), Date.UTC(2026, 8, 1)];
     expect(formatObjectivePeriod(start, end, "UTC")).toBe("Aug 1, 2026 - Aug 31, 2026");
   });
 });

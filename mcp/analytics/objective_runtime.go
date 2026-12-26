@@ -52,6 +52,9 @@ func persistObjectiveMeasurement(db sqlRunner, target ObjectiveTarget, progress 
 }
 
 func persistObjectiveMeasurementAtRevision(db sqlRunner, target ObjectiveTarget, progress TargetProgress, now int64, project string, revision, started int64) error {
+	if target.Repeat != "" && now >= target.PeriodEnd {
+		return nil // the next period began while this one was being read
+	}
 	raw, err := json.Marshal(progress.Details)
 	if err != nil {
 		return err

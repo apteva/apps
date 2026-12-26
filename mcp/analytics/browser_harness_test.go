@@ -51,7 +51,7 @@ func TestBrowserHarness(t *testing.T) {
 	})
 	mux.HandleFunc("/api/apps", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []any{}) })
 	mux.HandleFunc("/__test/reset", func(w http.ResponseWriter, r *http.Request) {
-		for _, table := range []string{"financial_mappings", "financial_shares", "financial_targets", "financial_fx_requests", "financial_projects", "dashboard_target_links", "dashboard_widgets", "dashboards", "objective_progress", "objective_targets", "objectives", "reference_values", "reference_sets", "event_spec_violations", "event_property_specs", "event_specs", "ingest_receipts", "events", "write_keys", "fx_rates"} {
+		for _, table := range []string{"financial_mappings", "financial_shares", "financial_targets", "financial_fx_requests", "financial_projects", "dashboard_target_links", "dashboard_widgets", "dashboards", "objective_periods", "objective_progress", "objective_targets", "objectives", "reference_values", "reference_sets", "event_spec_violations", "event_property_specs", "event_specs", "ingest_receipts", "events", "write_keys", "fx_rates"} {
 			if _, err := ctx.AppDB().Exec("DELETE FROM " + table); err != nil {
 				http.Error(w, err.Error(), 500)
 				return
@@ -67,6 +67,13 @@ func TestBrowserHarness(t *testing.T) {
 		}
 		writeJSON(w, map[string]any{"events": rec.Events()[before:]})
 	})
+	mux.HandleFunc("POST /__test/goal-periods", func(w http.ResponseWriter, r *http.Request) {
+		if err := recordGoalPeriods(r.Context(), ctx, r.URL.Query().Get("project_id"), time.Now().UnixMilli()); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
 	mux.HandleFunc("/__test/track", func(w http.ResponseWriter, r *http.Request) {
 		var args map[string]any
 		if json.NewDecoder(r.Body).Decode(&args) != nil {
@@ -76,7 +83,7 @@ func TestBrowserHarness(t *testing.T) {
 		// Tools always write to the platform's current project; a test that
 		// wants a project of its own stores the event directly.
 		if project := r.URL.Query().Get("project_id"); project != "" {
-			id, err := insertEvent(ctx.AppDB(), EventInsert{ProjectID: project, App: stringArg(args, "app"), Topic: stringArg(args, "event"),
+			id, err := insertEvent(ctx.AppDB(), EventInsert{ProjectID: project, TS: int64Arg(args, "ts"), App: stringArg(args, "app"), Topic: stringArg(args, "event"),
 				Source: "web", SessionID: stringArg(args, "session_id"), Props: mustJSON(args["props"])})
 			if err != nil {
 				http.Error(w, err.Error(), 400)

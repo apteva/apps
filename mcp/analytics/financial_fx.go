@@ -75,23 +75,87 @@ var financialFetch = func(ctx context.Context, app *sdk.AppCtx, need financialFX
 	}
 }
 
+// moneyReads lists what a target adds up as money: its own query, or every
+// money source inside its saved metric.
+type moneyRead struct {
+	filter Filter
+	query  MoneyQuery
+}
+
+func moneyReads(db sqlRunner, project string, target ObjectiveTarget) ([]moneyRead, error) {
+	q := target.Query
+	f := Filter{ProjectID: project, App: q.App, Topic: q.Topic, Source: q.Source, Where: q.Where, Since: target.PeriodStart, Until: target.PeriodEnd}
+	if q.Aggregation == "sum_money" {
+		return []moneyRead{{f, MoneyQuery{Value: q.Value, CurrencyField: q.CurrencyField, ReportingCurrency: q.ReportingCurrency, AmountUnit: q.AmountUnit, RateDateField: q.RateDateField}}}, nil
+	}
+	if q.Aggregation != "metric" {
+		return nil, nil
+	}
+	out := []moneyRead{}
+	var walk func(expr map[string]any, currency string, depth int) error
+	walk = func(expr map[string]any, currency string, depth int) error {
+		if depth > 32 {
+			return errors.New("metric is nested too deeply")
+		}
+		if key, ok := expr["metric"].(string); ok {
+			m, err := getMetricDefinition(db, project, key)
+			if err != nil {
+				return err
+			}
+			return walk(m.Expression, m.Currency, depth+1)
+		}
+		if source, ok := expr["source"].(map[string]any); ok {
+			if metricSourceAggregation(source) != "sum_money" {
+				return nil
+			}
+			query, err := metricMoneyQuery(source, currency)
+			if err != nil {
+				return err
+			}
+			out = append(out, moneyRead{metricSourceFilter(f, source), query})
+			return nil
+		}
+		for _, side := range []string{"left", "right"} {
+			if child, ok := expr[side].(map[string]any); ok {
+				if err := walk(child, currency, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return out, walk(map[string]any{"metric": q.Metric}, "", 0)
+}
+
 func financialNeeds(db sqlRunner, project string, target ObjectiveTarget) ([]financialFXNeed, error) {
 	needs := []financialFXNeed{}
-	if target.Query.Aggregation != "sum_money" {
-		return needs, nil
-	}
-	f := Filter{ProjectID: project, App: target.Query.App, Topic: target.Query.Topic, Source: target.Query.Source, Where: target.Query.Where, Since: target.PeriodStart, Until: target.PeriodEnd}
-	where, args, err := f.buildWhere()
+	reads, err := moneyReads(db, project, target)
 	if err != nil {
 		return nil, err
 	}
-	currency, ok := propsExtract(target.Query.CurrencyField)
+	for _, read := range reads {
+		found, err := moneyReadNeeds(db, read)
+		if err != nil {
+			return nil, err
+		}
+		needs = append(needs, found...)
+	}
+	return needs, nil
+}
+
+func moneyReadNeeds(db sqlRunner, read moneyRead) ([]financialFXNeed, error) {
+	needs := []financialFXNeed{}
+	where, args, err := read.filter.buildWhere()
+	if err != nil {
+		return nil, err
+	}
+	currency, ok := propsExtract(read.query.CurrencyField)
 	if !ok {
 		return nil, errors.New("invalid currency field")
 	}
 	date := "CAST(ts AS TEXT)"
-	if target.Query.RateDateField != "" {
-		date, ok = propsExtract(target.Query.RateDateField)
+	if read.query.RateDateField != "" {
+		date, ok = propsExtract(read.query.RateDateField)
 		if !ok {
 			return nil, errors.New("invalid rate date field")
 		}
@@ -115,7 +179,7 @@ func financialNeeds(db sqlRunner, project string, target ObjectiveTarget) ([]fin
 		if !validCurrencyCode(base) {
 			return nil, errors.New("invalid source currency")
 		}
-		if base == target.Query.ReportingCurrency {
+		if base == read.query.ReportingCurrency {
 			continue
 		}
 		at, e := parseMoneyRateDate(raw, 0)
@@ -136,7 +200,7 @@ func financialNeeds(db sqlRunner, project string, target ObjectiveTarget) ([]fin
 			continue
 		}
 		seen[key] = len(needs)
-		needs = append(needs, financialFXNeed{Base: base, Quote: target.Query.ReportingCurrency, Day: day, At: at, LastAt: at})
+		needs = append(needs, financialFXNeed{Base: base, Quote: read.query.ReportingCurrency, Day: day, At: at, LastAt: at})
 	}
 	return needs, rows.Err()
 }
@@ -211,6 +275,35 @@ func financialFXCoverage(db sqlRunner, project string, target ObjectiveTarget) e
 	return nil
 }
 
+// closedPeriodNeeds covers finished periods whose result still waits for rates:
+// the one that just ended, and any that failed.
+func closedPeriodNeeds(db sqlRunner, project string, target ObjectiveTarget, now int64) ([]financialFXNeed, error) {
+	if target.Repeat == "" || !oneOf(target.Query.Aggregation, "sum_money", "metric") {
+		return nil, nil
+	}
+	history, err := targetHistory(db, target, goalHistoryKept)
+	if err != nil {
+		return nil, err
+	}
+	known := map[int64]TargetPeriod{}
+	for _, p := range history {
+		if p.Status == "error" {
+			p.MeasuredAt = 0
+		}
+		known[p.PeriodStart] = p
+	}
+	due := duePeriods(target, known, now)
+	needs := []financialFXNeed{}
+	for i := len(due) - 1; i >= 0 && i >= len(due)-3; i-- {
+		found, err := financialNeeds(db, project, due[i])
+		if err != nil {
+			return nil, err
+		}
+		needs = append(needs, found...)
+	}
+	return needs, nil
+}
+
 func maintainFinancialFX(ctx context.Context, app *sdk.AppCtx, project string) error {
 	db := contextualDB{db: app.AppDB(), ctx: ctx}
 	var enabled bool
@@ -251,7 +344,13 @@ func maintainFinancialFX(ctx context.Context, app *sdk.AppCtx, project string) e
 			return e
 		}
 		discovery, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		needs, e := financialNeeds(contextualDB{db: readPool(app), ctx: discovery}, project, target)
+		read := contextualDB{db: readPool(app), ctx: discovery}
+		needs, e := financialNeeds(read, project, target)
+		if e == nil {
+			var past []financialFXNeed
+			past, e = closedPeriodNeeds(read, project, target, time.Now().UnixMilli())
+			needs = append(needs, past...)
+		}
 		cancel()
 		if e == nil {
 			for _, n := range needs {

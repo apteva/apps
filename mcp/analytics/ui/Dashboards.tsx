@@ -6,10 +6,12 @@ import { useLiveRefresh } from "./use-live-refresh";
 import { analyticsRequest, WidgetEditor } from "./Management";
 import { FilterControl, requestFilters } from "./FilterControl";
 import {
-  batchResultsByID, comparisonText, formatMetric, formatObjectivePeriod, formatObjectiveValue, isCurrentRequest,
+  batchResultsByID, comparisonText, formatMetric, formatObjectiveValue, isCurrentRequest,
   objectiveMatchesMetric, objectiveProgressWidth, objectiveTargetIDs, partitionDashboardWidgets, resolveMetricConfig,
   resolvedWindow, windowLabel, WINDOW_OPTIONS,
 } from "./dashboard-ui";
+import { describeQuery, goalPace, periodName, widgetGoal } from "./goal-ui";
+import { barTone, GoalForm, StateLabel } from "./Objectives";
 import SeriesChart from "./SeriesChart";
 import TrendChart from "./TrendChart";
 import FlowTemplateForm from "./FlowTemplateForm";
@@ -54,6 +56,7 @@ function GoalProgressRows({
               >
                 {goal.objective_name}: {goal.name}
               </span>
+              <StateLabel progress={goal} />
               <span className="ml-auto shrink-0 tabular-nums text-text">
                 {actual} · {goal.direction === "at_most" ? "≤" : "≥"} {target}
               </span>
@@ -66,16 +69,16 @@ function GoalProgressRows({
               aria-valuemax={100}
             >
               <div
-                className={`h-full ${goal.status === "error" ? "bg-error" : goal.achieved ? "bg-success" : "bg-accent"}`}
+                className={`h-full ${barTone(goal)}`}
                 style={{ width: `${progress}%` }}
               />
             </div>
             {!compact && (
               <div className="mt-1 flex items-center justify-between text-xs text-text-dim">
                 <span>
-                  {formatObjectivePeriod(goal.period_start, goal.period_end)}
+                  {periodName(goal.period_start, goal.period_end, goal.repeat, goal.timezone)}
                 </span>
-                <span>{goal.error || goal.period_state}</span>
+                <span>{goal.error || goalPace(goal)}</span>
               </div>
             )}
           </div>
@@ -89,9 +92,11 @@ function GoalPicker({
   widget,
   targets,
   onChange,
+  onNew,
 }: {
   widget: DashboardWidget;
   targets: ObjectiveTargetChoice[];
+  onNew?: () => void;
   onChange: (ids: number[]) => void;
 }) {
   const selected = objectiveTargetIDs(widget.config);
@@ -108,9 +113,14 @@ function GoalPicker({
         Goals{selected.length ? ` (${selected.length})` : ""}
       </summary>
       <div className="absolute right-0 z-20 mt-1 max-h-64 w-72 overflow-auto rounded border border-border bg-bg-card p-2 shadow-lg">
+        {onNew && (
+          <button type="button" className={button + " w-full mb-2"} onClick={(e) => { e.currentTarget.closest("details")?.removeAttribute("open"); onNew(); }}>
+            Set a goal for this
+          </button>
+        )}
         {!ordered.length ? (
           <div className="p-2 text-xs text-text-dim">
-            Create an objective first.
+            No goals to link yet.
           </div>
         ) : (
           ordered.map((target) => {
@@ -140,8 +150,7 @@ function GoalPicker({
                     {target.objective_name}: {target.name}
                   </span>
                   <span className="block truncate text-text-dim">
-                    {target.query.aggregation} ·{" "}
-                    {target.query.topic || target.query.app || "all events"}
+                    {describeQuery(target.query)}
                   </span>
                 </span>
                 {suggested && (
@@ -273,8 +282,10 @@ function WidgetView({ project, widget, data, filters, filterKeys, objectiveTarge
   onChanged: () => void;
   onGoalLinksChange: (ids: number[]) => void;
 }) {
+  const [settingGoal, setSettingGoal] = useState(false);
+  const single = !Array.isArray(widget.config.series);
   return (
-    <section className="border border-border rounded p-4 flex flex-col gap-3 min-w-0" style={editing ? { gridColumn: "1 / -1" } : undefined}>
+    <section className="border border-border rounded p-4 flex flex-col gap-3 min-w-0" style={editing || settingGoal ? { gridColumn: "1 / -1" } : undefined}>
       <div className="flex items-start gap-3">
         <div className="min-w-0">
           <h3 className="text-text text-sm font-medium truncate" title={widget.title}>{widget.title}</h3>
@@ -282,7 +293,7 @@ function WidgetView({ project, widget, data, filters, filterKeys, objectiveTarge
         </div>
         <div className="ml-auto flex items-center gap-3 shrink-0">
           {(widget.type === "stat" || widget.type === "timeseries") && (
-            <GoalPicker widget={widget} targets={objectiveTargets} onChange={onGoalLinksChange} />
+            <GoalPicker widget={widget} targets={objectiveTargets} onChange={onGoalLinksChange} onNew={single ? () => setSettingGoal(true) : undefined} />
           )}
           <button type="button" aria-label="Edit widget" aria-expanded={editing} title="Edit widget" onClick={() => setEditing(!editing)}
             className="w-7 h-7 inline-flex items-center justify-center border border-border rounded text-text-muted hover:text-text">
@@ -292,6 +303,14 @@ function WidgetView({ project, widget, data, filters, filterKeys, objectiveTarge
       </div>
       <WidgetBody widget={widget} data={data} config={resolveMetricConfig(widget.config, filters)} />
       <GoalProgressRows goals={data?.goals} error={data?.goal_error} />
+      {settingGoal && (
+        <GoalForm
+          project={project}
+          initial={{ name: widget.title, config: widgetGoal(widget.config, filters) }}
+          onClose={() => setSettingGoal(false)}
+          onSaved={(goal) => onGoalLinksChange([...objectiveTargetIDs(widget.config), ...goal.targets.map((t) => t.id)])}
+        />
+      )}
       {editing && (
         <WidgetEditor project={project} widget={widget} filters={filterKeys} onClose={() => setEditing(false)} onSaved={onChanged} />
       )}
@@ -377,6 +396,13 @@ export default function DashboardsTab({ projectId }: { projectId: string }) {
     setSelectedId((current) => rows.some((d) => d.id === current) ? current : rows[0]?.id ?? 0);
   }, [projectId]);
 
+  // Goals are optional here: without them the widgets still work.
+  const loadGoals = useCallback(() => {
+    analyticsRequest(projectId, "/objectives?limit=500").then((r) => setObjectiveTargets(
+      (r.objectives ?? []).flatMap((o: Objective) => o.targets.map((t) => ({ ...t, objective_name: o.name, objective_status: o.status }))),
+    )).catch(() => {});
+  }, [projectId]);
+
   // keep: the same dashboard after an edit, so the viewer's filters stay.
   const loadDashboard = useCallback(async (id: number, keep = false) => {
     const sequence = ++dashboardRequest.current;
@@ -433,11 +459,8 @@ export default function DashboardsTab({ projectId }: { projectId: string }) {
   useEffect(() => {
     loadList().catch((e) => { setDashboards([]); setError(errorText(e)); });
     analyticsRequest(projectId, "/dimensions").then((d) => setWeb((d.topics ?? []).includes("page_view"))).catch(() => {});
-    // Goals are optional here: without them the widgets still work.
-    analyticsRequest(projectId, "/objectives?limit=500").then((r) => setObjectiveTargets(
-      (r.objectives ?? []).flatMap((o: Objective) => o.targets.map((t) => ({ ...t, objective_name: o.name, objective_status: o.status }))),
-    )).catch(() => {});
-  }, [loadList, projectId]);
+    loadGoals();
+  }, [loadList, loadGoals, projectId]);
   useEffect(() => { void loadDashboard(selectedId); }, [selectedId, loadDashboard]);
   useEffect(() => { void loadFilterOptions(selected); }, [selected, loadFilterOptions]);
   useEffect(() => { void refreshWidgets(selected, filterValues); }, [filterValues, selected, refreshWidgets]);
@@ -464,6 +487,7 @@ export default function DashboardsTab({ projectId }: { projectId: string }) {
       onGoalLinksChange={(ids) => void attempt(async () => {
         await analyticsRequest(projectId, `/widgets/${widget.id}`, "PUT", { ...widget, config: { ...widget.config, objective_target_ids: ids } });
         changed();
+        loadGoals();
       })}
     />
   );

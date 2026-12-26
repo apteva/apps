@@ -24,6 +24,8 @@ type ObjectiveMetricQuery struct {
 	ReportingCurrency string         `json:"reporting_currency,omitempty"`
 	AmountUnit        string         `json:"amount_unit,omitempty"`
 	RateDateField     string         `json:"rate_date_field,omitempty"`
+	// Metric names a saved calculated metric to measure instead of events.
+	Metric string `json:"metric,omitempty"`
 
 	// These selectors are owned by the target and platform context. Keeping
 	// them in the decoder lets us reject attempts to smuggle scope into a query.
@@ -49,6 +51,16 @@ type ObjectiveTarget struct {
 	CreatedAt    int64                `json:"created_at,omitempty"`
 	UpdatedAt    int64                `json:"updated_at,omitempty"`
 	LastProgress *TargetProgress      `json:"last_progress,omitempty"`
+
+	// Repeat is empty or week, month, quarter or year. PeriodStart and
+	// PeriodEnd then describe the current period and RepeatFrom the start of
+	// the first one.
+	Repeat     string         `json:"repeat,omitempty"`
+	RepeatFrom int64          `json:"repeat_from,omitempty"`
+	History    []TargetPeriod `json:"history,omitempty"`
+	// Write-only: the period as days in Timezone, the last one included.
+	FirstDay string `json:"first_day,omitempty"`
+	LastDay  string `json:"last_day,omitempty"`
 }
 
 type Objective struct {
@@ -100,6 +112,14 @@ type TargetProgress struct {
 	Details         map[string]any       `json:"details,omitempty"`
 	MeasuredAt      *int64               `json:"measured_at,omitempty"`
 	UpdatedAt       int64                `json:"updated_at"`
+
+	// Health is one word for the target's state. Expected and Projected are
+	// where an even pace would be now and where the current pace ends.
+	Health         string   `json:"health"`
+	ExpectedValue  *float64 `json:"expected_value,omitempty"`
+	ProjectedValue *float64 `json:"projected_value,omitempty"`
+	Repeat         string   `json:"repeat,omitempty"`
+	Timezone       string   `json:"timezone,omitempty"`
 }
 
 type ObjectiveMetricDefinition struct {
@@ -201,14 +221,12 @@ func validateObjectiveTarget(t *ObjectiveTarget) error {
 	if !oneOf(t.Direction, "at_least", "at_most") {
 		return errors.New("direction must be at_least or at_most")
 	}
-	if t.PeriodStart <= 0 || t.PeriodEnd <= t.PeriodStart {
-		return errors.New("period_end must be after period_start")
-	}
 	if t.Timezone == "" {
 		t.Timezone = "UTC"
 	}
-	if _, err := time.LoadLocation(t.Timezone); err != nil {
-		return fmt.Errorf("invalid timezone %q", t.Timezone)
+	t.Repeat = strings.ToLower(strings.TrimSpace(t.Repeat))
+	if err := settleTargetPeriod(t); err != nil {
+		return err
 	}
 	if err := validateObjectiveMetricQuery(&t.Query); err != nil {
 		return err
@@ -241,14 +259,23 @@ func validateObjectiveMetricQuery(q *ObjectiveMetricQuery) error {
 	if q.ProjectID != "" || q.Since != 0 || q.Until != 0 || q.Window != "" {
 		return errors.New("project_id and time range are assigned by the objective target")
 	}
-	if !oneOf(q.Aggregation, "count", "distinct", "sum", "sum_money", "average", "min", "max", "latest", "change") {
+	q.Metric = strings.TrimSpace(q.Metric)
+	if q.Metric != "" {
+		if !oneOf(q.Aggregation, "", "metric") || q.App != "" || q.Topic != "" || q.Source != "" {
+			return errors.New("a target on a saved metric takes only metric and where; the metric defines its own events")
+		}
+		q.Aggregation = "metric"
+	} else if q.Aggregation == "metric" {
+		return errors.New("query metric names the saved metric to measure")
+	}
+	if q.Aggregation != "metric" && !oneOf(q.Aggregation, "count", "distinct", "sum", "sum_money", "average", "min", "max", "latest", "change") {
 		return errors.New("query aggregation must be count, distinct, sum_money, sum, average, min, max, latest or change")
 	}
 	if q.Source != "" && !oneOf(q.Source, "track", "auto", "web", "bus", "rollup") {
 		return errors.New("query source must be track, auto, web, bus or rollup")
 	}
 	switch q.Aggregation {
-	case "count":
+	case "count", "metric":
 		q.Value, q.By = "", ""
 		q.CurrencyField, q.ReportingCurrency, q.AmountUnit, q.RateDateField = "", "", "", ""
 	case "sum", "average", "min", "max", "latest", "change":
@@ -282,6 +309,34 @@ func validateObjectiveMetricQuery(q *ObjectiveMetricQuery) error {
 	return nil
 }
 
+// validateTargetMetrics checks targets on saved metrics against the metric's
+// own unit, which only the database knows.
+func validateTargetMetrics(db sqlRunner, project string, targets []ObjectiveTarget) error {
+	for _, t := range targets {
+		if t.Query.Metric == "" {
+			continue
+		}
+		m, err := getMetricDefinition(db, project, t.Query.Metric)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("target %q: no saved metric %q in this project", t.Name, t.Query.Metric)
+		}
+		if err != nil {
+			return err
+		}
+		kind, err := metricExprKind(db, project, m.Expression, strings.ToUpper(m.Currency), map[string]bool{m.Key: true})
+		if err != nil {
+			return fmt.Errorf("target %q: %w", t.Name, err)
+		}
+		if kind == kindMoney && (t.Unit != "money" || !strings.EqualFold(t.Currency, m.Currency)) {
+			return fmt.Errorf("target %q: the metric %q is money in %s, so the target must be too", t.Name, m.Key, m.Currency)
+		}
+		if m.Format == "percent" && t.Unit != "percent" {
+			return fmt.Errorf("target %q: the metric %q is a percentage, so the target must use the percent unit", t.Name, m.Key)
+		}
+	}
+	return nil
+}
+
 func oneOf(value string, allowed ...string) bool {
 	for _, candidate := range allowed {
 		if value == candidate {
@@ -293,6 +348,9 @@ func oneOf(value string, allowed ...string) bool {
 
 func createObjective(db sqlDatabase, projectID string, in ObjectiveWrite) (*Objective, error) {
 	if err := validateObjectiveWrite(&in, true); err != nil {
+		return nil, err
+	}
+	if err := validateTargetMetrics(db, projectID, in.Targets); err != nil {
 		return nil, err
 	}
 	now := time.Now().UnixMilli()
@@ -322,6 +380,9 @@ func createObjective(db sqlDatabase, projectID string, in ObjectiveWrite) (*Obje
 
 func updateObjective(db sqlDatabase, projectID string, id int64, in ObjectiveWrite) (*Objective, error) {
 	if err := validateObjectiveWrite(&in, false); err != nil {
+		return nil, err
+	}
+	if err := validateTargetMetrics(db, projectID, in.Targets); err != nil {
 		return nil, err
 	}
 	now := time.Now().UnixMilli()
@@ -359,9 +420,9 @@ func replaceObjectiveTargets(tx *sql.Tx, objectiveID int64, targets []ObjectiveT
 			return err
 		}
 		if _, err := tx.Exec(`INSERT INTO objective_targets
-			(objective_id, name, metric_key, target_value, unit, currency, direction, period_start, period_end, timezone, query_json, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, objectiveID, target.Name, target.MetricKey, target.TargetValue,
-			target.Unit, target.Currency, target.Direction, target.PeriodStart, target.PeriodEnd, target.Timezone, string(queryJSON), now, now); err != nil {
+			(objective_id, name, metric_key, target_value, unit, currency, direction, period_start, period_end, timezone, query_json, repeat, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, objectiveID, target.Name, target.MetricKey, target.TargetValue,
+			target.Unit, target.Currency, target.Direction, target.PeriodStart, target.PeriodEnd, target.Timezone, string(queryJSON), target.Repeat, now, now); err != nil {
 			return err
 		}
 	}
@@ -380,7 +441,7 @@ func getObjective(db sqlRunner, projectID string, id int64) (*Objective, error) 
 	if archived.Valid {
 		o.ArchivedAt = &archived.Int64
 	}
-	targets, err := listObjectiveTargets(db, o.ID)
+	targets, err := listObjectiveTargets(db, projectID, o.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -438,24 +499,37 @@ func listObjectives(db sqlRunner, projectID, status, search string, includeArchi
 	return out, nil
 }
 
-func listObjectiveTargets(db sqlRunner, objectiveID int64) ([]ObjectiveTarget, error) {
-	rows, err := db.Query(`SELECT id, objective_id, name, metric_key, target_value, unit, currency, direction,
-		period_start, period_end, timezone, query_json, created_at, updated_at
-		FROM objective_targets WHERE objective_id=? AND retired_at IS NULL ORDER BY period_start, id`, objectiveID)
+// targetColumns and scanTarget read one target; a repeating one comes back
+// with its current period.
+const targetColumns = `t.id,t.objective_id,t.name,t.metric_key,t.target_value,t.unit,t.currency,t.direction,t.period_start,t.period_end,t.timezone,t.query_json,t.repeat,t.created_at,t.updated_at`
+
+func scanTarget(row interface{ Scan(...any) error }, now int64, extra ...any) (ObjectiveTarget, error) {
+	var t ObjectiveTarget
+	var raw string
+	dest := append([]any{&t.ID, &t.ObjectiveID, &t.Name, &t.MetricKey, &t.TargetValue, &t.Unit, &t.Currency, &t.Direction,
+		&t.PeriodStart, &t.PeriodEnd, &t.Timezone, &raw, &t.Repeat, &t.CreatedAt, &t.UpdatedAt}, extra...)
+	if err := row.Scan(dest...); err != nil {
+		return t, err
+	}
+	if err := json.Unmarshal([]byte(raw), &t.Query); err != nil {
+		return t, fmt.Errorf("decode objective target %d query: %w", t.ID, err)
+	}
+	t.resolvePeriod(now)
+	return t, nil
+}
+
+func listObjectiveTargets(db sqlRunner, projectID string, objectiveID int64) ([]ObjectiveTarget, error) {
+	rows, err := db.Query(`SELECT `+targetColumns+` FROM objective_targets t WHERE t.objective_id=? AND t.retired_at IS NULL ORDER BY t.period_start, t.id`, objectiveID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	now := time.Now().UnixMilli()
 	var out []ObjectiveTarget
 	for rows.Next() {
-		var t ObjectiveTarget
-		var raw string
-		if err := rows.Scan(&t.ID, &t.ObjectiveID, &t.Name, &t.MetricKey, &t.TargetValue, &t.Unit, &t.Currency,
-			&t.Direction, &t.PeriodStart, &t.PeriodEnd, &t.Timezone, &raw, &t.CreatedAt, &t.UpdatedAt); err != nil {
+		t, err := scanTarget(rows, now)
+		if err != nil {
 			return nil, err
-		}
-		if err := json.Unmarshal([]byte(raw), &t.Query); err != nil {
-			return nil, fmt.Errorf("decode objective target %d query: %w", t.ID, err)
 		}
 		out = append(out, t)
 	}
@@ -469,11 +543,14 @@ func listObjectiveTargets(db sqlRunner, objectiveID int64) ([]ObjectiveTarget, e
 	// SDK app databases intentionally use one SQLite connection. Finish the
 	// target cursor before reading progress rows to avoid self-deadlock.
 	for i := range out {
-		progress, err := cachedTargetProgress(db, out[i])
+		progress, err := cachedTargetProgress(db, projectID, out[i])
 		if err != nil {
 			return nil, err
 		}
 		out[i].LastProgress = progress
+		if out[i].History, err = targetHistory(db, out[i], goalHistoryShown); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -509,10 +586,24 @@ func evaluateObjectiveTarget(db sqlRunner, projectID string, target ObjectiveTar
 // measureObjectiveTarget powers live dashboard goal badges without turning a
 // read-only dashboard refresh into objective-progress history writes.
 func measureObjectiveTarget(db sqlRunner, projectID string, target ObjectiveTarget, persist bool) TargetProgress {
+	progress := measureTargetValue(db, projectID, target, persist)
+	setTargetHealth(&progress, targetAccumulates(db, projectID, target.Query))
+	return progress
+}
+
+func measureTargetValue(db sqlRunner, projectID string, target ObjectiveTarget, persist bool) TargetProgress {
 	now := time.Now().UnixMilli()
 	progress := progressBase(target, now)
 	f := Filter{ProjectID: projectID, App: target.Query.App, Topic: target.Query.Topic, Source: target.Query.Source,
-		Since: target.PeriodStart, Until: target.PeriodEnd, Where: target.Query.Where}
+		Since: target.PeriodStart, Until: target.PeriodEnd, PeriodEnd: target.PeriodEnd, Where: target.Query.Where}
+	noData := func(details map[string]any) TargetProgress {
+		progress.Status = "no_data"
+		if persist {
+			_, _ = db.Exec(`INSERT INTO objective_progress(target_id,status,updated_at) VALUES(?,'no_data',?) ON CONFLICT(target_id) DO UPDATE SET actual_value=NULL,measured_at=NULL,status='no_data',error='',details_json='{}',updated_at=excluded.updated_at`, target.ID, now)
+		}
+		progress.Details = details
+		return progress
+	}
 	var actual float64
 	details := map[string]any{"aggregation": target.Query.Aggregation}
 	var err error
@@ -527,12 +618,7 @@ func measureObjectiveTarget(db sqlRunner, projectID string, target ObjectiveTarg
 		result, err = numericScalarForWidget(db, f, target.Query.Value, target.Query.Aggregation)
 		if result != nil {
 			if result["value"] == nil {
-				progress.Status = "no_data"
-				if persist {
-					_, _ = db.Exec(`INSERT INTO objective_progress(target_id,status,updated_at) VALUES(?,'no_data',?) ON CONFLICT(target_id) DO UPDATE SET actual_value=NULL,measured_at=NULL,status='no_data',error='',details_json='{}',updated_at=excluded.updated_at`, target.ID, now)
-				}
-				progress.Details = map[string]any{"matched_values": result["count"]}
-				return progress
+				return noData(map[string]any{"matched_values": result["count"]})
 			}
 			actual, _ = result["value"].(float64)
 			details["matched_values"] = result["count"]
@@ -560,6 +646,22 @@ func measureObjectiveTarget(db sqlRunner, projectID string, target ObjectiveTarg
 			details["breakdown"] = result["breakdown"]
 			details["fx"] = result["fx"]
 		}
+	case "metric":
+		var metric MetricDefinition
+		if metric, err = getMetricDefinition(db, projectID, target.Query.Metric); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				err = fmt.Errorf("the saved metric %q no longer exists", target.Query.Metric)
+			}
+			break
+		}
+		details["metric"] = metric.Key
+		if actual, err = evaluateMetric(db, projectID, metric, f, map[string]bool{}); errors.Is(err, errNoMetricValue) || errors.Is(err, errDivisionByZero) {
+			return noData(details)
+		}
+		// Percent metrics are stored as a ratio, percent targets in points.
+		if target.Unit == "percent" && metric.Format == "percent" {
+			actual *= 100
+		}
 	case "distinct":
 		var count int64
 		count, err = distinctCount(db, f, target.Query.By)
@@ -575,7 +677,7 @@ func measureObjectiveTarget(db sqlRunner, projectID string, target ObjectiveTarg
 		if persist {
 			cacheObjectiveProgressError(db, target.ID, progress.Error, now)
 		}
-		if cached, cacheErr := cachedTargetProgress(db, target); cacheErr == nil && cached != nil {
+		if cached, cacheErr := cachedTargetProgress(db, projectID, target); cacheErr == nil && cached != nil {
 			cached.Status = "error"
 			cached.Error = progress.Error
 			cached.UpdatedAt = now
@@ -719,30 +821,22 @@ func dashboardGoalsForWidgets(db sqlRunner, projectID string, widgets []Dashboar
 		placeholders[i] = "?"
 		args = append(args, id)
 	}
-	rows, err := db.Query(`SELECT t.id, t.objective_id, t.name, t.metric_key, t.target_value, t.unit, t.currency,
-		t.direction, t.period_start, t.period_end, t.timezone, t.query_json, t.created_at, t.updated_at,
-		o.name, o.status
+	rows, err := db.Query(`SELECT `+targetColumns+`,o.name,o.status
 		FROM objective_targets t JOIN objectives o ON o.id=t.objective_id
 		WHERE o.project_id=? AND o.status!='archived' AND t.retired_at IS NULL AND t.id IN (`+strings.Join(placeholders, ",")+`)`, args...)
 	if err != nil {
 		return nil, nil, err
 	}
+	now := time.Now().UnixMilli()
 	loaded := map[int64]dashboardGoalTarget{}
 	for rows.Next() {
 		var item dashboardGoalTarget
-		var rawQuery string
-		target := &item.Target
-		if err := rows.Scan(&target.ID, &target.ObjectiveID, &target.Name, &target.MetricKey, &target.TargetValue,
-			&target.Unit, &target.Currency, &target.Direction, &target.PeriodStart, &target.PeriodEnd, &target.Timezone,
-			&rawQuery, &target.CreatedAt, &target.UpdatedAt, &item.ObjectiveName, &item.ObjectiveStatus); err != nil {
+		item.Target, err = scanTarget(rows, now, &item.ObjectiveName, &item.ObjectiveStatus)
+		if err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
-		if err := json.Unmarshal([]byte(rawQuery), &target.Query); err != nil {
-			rows.Close()
-			return nil, nil, fmt.Errorf("decode objective target %d query: %w", target.ID, err)
-		}
-		loaded[target.ID] = item
+		loaded[item.Target.ID] = item
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -781,7 +875,7 @@ func progressBase(target ObjectiveTarget, now int64) TargetProgress {
 	}
 	return TargetProgress{TargetID: target.ID, ObjectiveID: target.ObjectiveID, Name: target.Name, TargetValue: target.TargetValue,
 		Unit: target.Unit, Currency: target.Currency, Direction: target.Direction, PeriodState: state, PeriodStart: target.PeriodStart,
-		PeriodEnd: target.PeriodEnd, Query: target.Query, Status: "error", UpdatedAt: now}
+		PeriodEnd: target.PeriodEnd, Repeat: target.Repeat, Timezone: target.Timezone, Query: target.Query, Status: "error", Health: "error", UpdatedAt: now}
 }
 
 func objectiveCompletion(actual, target float64, direction string) (*float64, bool) {
@@ -820,7 +914,7 @@ func cacheObjectiveProgressError(db sqlRunner, targetID int64, message string, n
 		ON CONFLICT(target_id) DO UPDATE SET status='error', error=excluded.error, updated_at=excluded.updated_at`, targetID, message, now)
 }
 
-func cachedTargetProgress(db sqlRunner, target ObjectiveTarget) (*TargetProgress, error) {
+func cachedTargetProgress(db sqlRunner, project string, target ObjectiveTarget) (*TargetProgress, error) {
 	var actual sql.NullFloat64
 	var measured sql.NullInt64
 	var status, message, detailsJSON string
@@ -833,6 +927,9 @@ func cachedTargetProgress(db sqlRunner, target ObjectiveTarget) (*TargetProgress
 	if err != nil {
 		return nil, err
 	}
+	if target.Repeat != "" && updated < target.PeriodStart {
+		return nil, nil // measured in the previous period
+	}
 	p := progressBase(target, time.Now().UnixMilli())
 	p.Status, p.Error, p.UpdatedAt = status, message, updated
 	if actual.Valid {
@@ -843,6 +940,7 @@ func cachedTargetProgress(db sqlRunner, target ObjectiveTarget) (*TargetProgress
 		p.MeasuredAt = &measured.Int64
 	}
 	_ = json.Unmarshal([]byte(detailsJSON), &p.Details)
+	setTargetHealth(&p, targetAccumulates(db, project, target.Query))
 	var state string
 	var input, revision, definition, lastSuccess, verified, through int64
 	if err := db.QueryRow(`SELECT f.state,f.input_revision,p.revision,f.definition_revision,f.last_success,f.verified_revision,f.verified_through FROM financial_targets f JOIN objective_targets t ON t.id=f.target_id JOIN objectives o ON o.id=t.objective_id JOIN financial_projects p ON p.project_id=o.project_id WHERE t.id=?`, target.ID).Scan(&state, &input, &revision, &definition, &lastSuccess, &verified, &through); err == nil {

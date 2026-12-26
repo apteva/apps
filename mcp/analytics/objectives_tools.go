@@ -12,7 +12,8 @@ func (a *App) objectiveTools() []sdk.Tool {
 	querySchema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"aggregation":        map[string]any{"type": "string", "enum": []string{"count", "distinct", "sum", "sum_money", "average", "min", "max", "latest", "change"}},
+			"aggregation":        map[string]any{"type": "string", "enum": []string{"count", "distinct", "sum", "sum_money", "average", "min", "max", "latest", "change", "metric"}},
+			"metric":             map[string]any{"type": "string", "description": "Key of a saved calculated metric to follow instead of events. Takes only where besides it."},
 			"app":                map[string]any{"type": "string"},
 			"topic":              map[string]any{"type": "string"},
 			"source":             map[string]any{"type": "string", "enum": []string{"track", "auto", "web", "bus", "rollup"}},
@@ -24,7 +25,6 @@ func (a *App) objectiveTools() []sdk.Tool {
 			"amount_unit":        map[string]any{"type": "string", "enum": []string{"minor", "major"}, "description": "Unit stored in value for sum_money."},
 			"rate_date_field":    map[string]any{"type": "string", "description": "Optional props.X date used to select the historical FX rate; event time is the default."},
 		},
-		"required": []string{"aggregation"},
 	}
 	targetSchema := map[string]any{
 		"type": "object",
@@ -35,12 +35,17 @@ func (a *App) objectiveTools() []sdk.Tool {
 			"unit":         map[string]any{"type": "string", "enum": []string{"money", "count", "percent", "number"}},
 			"currency":     map[string]any{"type": "string", "description": "Required for money, for example USD."},
 			"direction":    map[string]any{"type": "string", "enum": []string{"at_least", "at_most"}},
-			"period_start": map[string]any{"type": "integer", "description": "Inclusive Unix milliseconds."},
-			"period_end":   map[string]any{"type": "integer", "description": "Exclusive Unix milliseconds."},
-			"timezone":     map[string]any{"type": "string"},
+			"repeat":       map[string]any{"type": "string", "enum": []string{"", "week", "month", "quarter", "year"}, "description": "Start again every calendar period; finished periods are kept in the target's history. Needs no dates: it starts with the current period, or the one containing first_day."},
+			"first_day":    map[string]any{"type": "string", "description": "YYYY-MM-DD in timezone. For one fixed period, with last_day."},
+			"last_day":     map[string]any{"type": "string", "description": "YYYY-MM-DD in timezone, included."},
+			"period_start": map[string]any{"type": "integer", "description": "Alternative to first_day: inclusive Unix milliseconds."},
+			"period_end":   map[string]any{"type": "integer", "description": "Alternative to last_day: exclusive Unix milliseconds."},
+			"repeat_from":  map[string]any{"type": "integer", "description": "Returned with repeating targets; send it back when updating."},
+			"id":           map[string]any{"type": "integer", "description": "On update, the target to change; it keeps its history."},
+			"timezone":     map[string]any{"type": "string", "description": "IANA name; UTC when omitted."},
 			"query":        querySchema,
 		},
-		"required": []string{"name", "target_value", "unit", "direction", "period_start", "period_end", "query"},
+		"required": []string{"name", "target_value", "unit", "direction", "query"},
 	}
 	writeProps := map[string]any{
 		"name":        map[string]any{"type": "string"},
@@ -53,13 +58,13 @@ func (a *App) objectiveTools() []sdk.Tool {
 	return []sdk.Tool{
 		{
 			Name:        "analytics_objectives_create",
-			Description: "Create an objective with one or more targets over data already ingested into the current project's Analytics event store. Queries support count, distinct, sum, sum_money, average, min, max, latest and change; project and period scope come from the platform and target.",
+			Description: "Create an objective with one or more targets over data already ingested into the current project's Analytics event store. Queries support count, distinct, sum, sum_money, average, min, max, latest and change, or a saved calculated metric. A target covers one period or repeats every week, month, quarter or year.",
 			InputSchema: schemaObject(writeProps, []string{"name", "targets"}),
 			Handler:     a.toolObjectiveCreate,
 		},
 		{
 			Name:        "analytics_objectives_get",
-			Description: "Get one current-project objective, its targets and cached progress.",
+			Description: "Get one current-project objective, its targets, cached progress and, for repeating targets, the results of finished periods.",
 			InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "integer"}}, []string{"id"}),
 			Handler:     a.toolObjectiveGet,
 		},
@@ -88,7 +93,7 @@ func (a *App) objectiveTools() []sdk.Tool {
 		},
 		{
 			Name:        "analytics_objective_progress",
-			Description: "Evaluate every target in one current-project objective against Analytics events for its stored period, cache the result, and return actual versus target progress.",
+			Description: "Evaluate every target in one current-project objective against Analytics events for its stored period, cache the result, and return actual versus target progress. health says how it is doing (on_track, behind, heading_over, reached, over, missed, met, not_met, early, upcoming, no_data, error); projected_value is where the current pace ends.",
 			InputSchema: schemaObject(map[string]any{"id": map[string]any{"type": "integer"}}, []string{"id"}),
 			Handler:     a.toolObjectiveProgress,
 		},

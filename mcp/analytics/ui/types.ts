@@ -92,7 +92,9 @@ export interface ObjectiveMetricQuery {
     | "min"
     | "max"
     | "latest"
-    | "change";
+    | "change"
+    | "metric";
+  metric?: string;
   app?: string;
   topic?: string;
   source?: "track" | "auto" | "web" | "bus" | "rollup";
@@ -123,6 +125,22 @@ export interface TargetProgress {
   measured_at?: number;
   freshness?: string;
   data_verified?: boolean;
+  health?: string;
+  expected_value?: number;
+  projected_value?: number;
+  repeat?: string;
+  timezone?: string;
+}
+
+export interface TargetPeriod {
+  period_start: number;
+  period_end: number;
+  target_value: number;
+  direction: "at_least" | "at_most";
+  actual_value?: number;
+  achieved: boolean;
+  status: "ok" | "error" | "no_data";
+  error?: string;
 }
 
 export interface ObjectiveTarget {
@@ -137,6 +155,9 @@ export interface ObjectiveTarget {
   period_end: number;
   timezone: string;
   query: ObjectiveMetricQuery;
+  repeat?: "" | "week" | "month" | "quarter" | "year";
+  repeat_from?: number;
+  history?: TargetPeriod[];
   last_progress?: TargetProgress;
 }
 
