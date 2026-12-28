@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.17.1 — 2026-12-28
+
+- Managed cleanup reads settings again after app and file cleanup, restores defaults and verifies the result.
+- Standard builds include the signed Android helper. Enrollment still requires explicit confirmation. Account removal and PIN reset require device qualification.
+- Added read-only system_apps discovery for built-in packages, detected roles and cleanup policy. Upgrade remote runners with the app.
+
 ## 0.17.0 — 2026-12-28
 
 - Added private APK and IPA uploads through mobile_app for local and remote runners. Parts support retries. The runner verifies size and SHA-256, binds installs to the uploading session and removes files when it ends.

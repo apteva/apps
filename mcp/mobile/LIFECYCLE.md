@@ -10,17 +10,27 @@ a fallback. No operation performs a factory reset.
 Use a dedicated single-user Android 9+ device on USB ADB, with a working
 operator recovery procedure. Do not enable this preview for shared production
 devices until the reset and data-retention tests pass on that model.
-Ordinary builds omit the helper. Management is an operator function. Restrict
+Standard builds embed the signed helper. It is installed only by an explicit
+prepare request. Management is an operator function. Restrict
 access to Mobile accordingly. Projects with limited device grants cannot prepare
 or release devices. Existing baselines from other projects block enrollment.
 
-1. With JDK, aapt, zipalign and apksigner on PATH, set ANDROID_JAR to API 35 android.jar,
-   D8_JAR to build-tools/lib/d8.jar and MOBILE_KEYSTORE to the operator's stable
-   private keystore path outside source control. For Debian aapt use FRAMEWORK_RES
-   pointing to the matching framework-res.apk. Run `sh android-helper/build.sh`
-   and build the local app or remote runner with `go build -tags mobile_owner .`.
-   Keep the same signing identity for updates. Never commit the keystore or
-   distribute a build signed with a disposable test key.
+1. Upgrade both the app and remote runner to 0.17.1. Open a session and call
+   `mobile_device` with `action=system_apps` before enrollment. This read-only
+   operation requires Android ADB and works on an unmanaged phone.
+
+   ```json
+   {"action":"system_apps","session_id":"ses_…"}
+   ```
+
+   Each entry in `apps` has an `app_id`, detected `roles`, `allowlisted` and
+   `required_on_clean`. The latter reflects the list selected during prepare.
+   Mobile asks the primary user's package manager which built-in apps handle
+   browser, calendar, contacts, files, gallery and messaging intents and lists
+   keyboards. One app may have multiple roles. An empty roles list means no
+   match. See `unavailable_roles` for queries the device could not answer.
+   Discovery never changes configuration. Review each package before clearing
+   it, especially system services and apps with separate data providers.
 2. On the runner, allow only reviewed package IDs in `clean_system_apps`
    (runner flag `-clean-system-apps`). Set a default browser and language.
    Use `prepare` with `confirm=true` on an account-free, credential-free phone.
@@ -37,7 +47,8 @@ or release devices. Existing baselines from other projects block enrollment.
    to replace those rows. Handle historical database backups separately.
 5. Call `clean` with `confirm=true`. Managed cleanup clears every baseline
    third-party package and required system package. Additional `clear_data`
-   targets must be baseline apps or allowlisted system apps. Keep privileged
+   targets must be baseline apps or allowlisted system apps. Mobile reads and
+   restores settings after cleaning apps and files, then checks the result. Keep privileged
    helper data separate. An optional policy example follows.
 
 ```json
@@ -63,3 +74,20 @@ keyboard history, VPN, network, language, default browser, admin privileges
 and recovery from a lost ADB connection on each model. Do not assume a helper
 can restore disabled debugging. Record elapsed reset time and repeat after
 reboot. Devices without management retain the existing baseline comparison.
+
+## Maintaining the signed helper
+
+The release includes `android-helper/owner.apk`. Normal Go builds embed it
+without a special tag. The runner compares installed bytes with the bundled
+APK before granting ownership and before each management command. A preview
+APK signed with another key cannot be updated in place. Decommission such
+devices with their original runner before switching signing identities.
+
+Only rebuild the APK when its source changes. Keep the same signing identity
+and increment the Android version code. Use JDK, aapt, zipalign and apksigner,
+set ANDROID_JAR to API 35 android.jar, D8_JAR to build-tools/lib/d8.jar and
+MOBILE_KEYSTORE to the protected release keystore outside Git. Debian aapt
+may need FRAMEWORK_RES pointing to its matching framework-res.apk.
+Run `sh android-helper/build.sh`. The script verifies the signer against
+`android-helper/signer.sha256`. Review the APK and update the artifact digest
+in TestStandardBuildOwner together. Never commit signing credentials.

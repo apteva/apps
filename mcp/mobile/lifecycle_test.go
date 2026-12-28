@@ -135,9 +135,6 @@ func TestPolicyRefusesUnknownRequirements(t *testing.T) {
 // Exercise the entire public workflow with a scripted transport. This is a
 // protocol regression test, not evidence that a Google authenticator consents.
 func TestPreparedLifecycle(t *testing.T) {
-	saved := ownerAPK
-	ownerAPK = []byte("signed fixture")
-	defer func() { ownerAPK = saved }()
 	e, _ := fixture(t)
 	s := openFixture(t, e, "p")
 	e.drivers.cfg.CleanSystemApps = []string{"example.browser"}
@@ -148,6 +145,10 @@ func TestPreparedLifecycle(t *testing.T) {
 		}
 	}
 	boot, broken := false, false
+	// App data clearing changes the previously correct defaults.
+	browser, language := "example.browser", "en-US"
+	settingsRestored := false
+	wentHome := false
 	cleared := map[string]bool{}
 	e.drivers.command = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		cmd := args[len(args)-1]
@@ -177,11 +178,25 @@ func TestPreparedLifecycle(t *testing.T) {
 				return []byte(`data="mobile_v1_ok"`), nil
 			}
 		case strings.Contains(cmd, "'resolve-activity'"):
-			return []byte("example.browser/.Main"), nil
+			return []byte(browser + "/.Main"), nil
+		case strings.Contains(cmd, "'input' 'keyevent' '3'"):
+			wentHome = true
+		case strings.Contains(cmd, "'add-role-holder'"):
+			if !wentHome || len(cleared) != 2 || !strings.HasSuffix(cmd, "'example.browser'") {
+				t.Fatal("browser restored before cleanup or to wrong package", cmd)
+			}
+			browser = "example.browser"
+		case strings.Contains(cmd, "'settings' 'put' 'system' 'system_locales'"):
+			if !wentHome || !strings.HasSuffix(cmd, "'en-US'") {
+				t.Fatal("locale restoration out of order", cmd)
+			}
+			language = "en-US"
+			settingsRestored = true
 		case strings.Contains(cmd, "'system_locales'"):
-			return []byte("en-US"), nil
+			return []byte(language), nil
 		case strings.Contains(cmd, "'pm' 'clear'"):
 			cleared[cmd] = true
+			browser, language = "other.browser", "fr-FR"
 		case strings.Contains(cmd, "boot_id"):
 			if boot {
 				return []byte(strings.Repeat("b", 36)), nil
@@ -219,7 +234,7 @@ func TestPreparedLifecycle(t *testing.T) {
 	if out := call("clean", false); out["clean"] != true {
 		t.Fatal(out)
 	}
-	if len(cleared) != 2 || !cleared["'pm' 'clear' 'example.browser'"] || !cleared["'pm' 'clear' 'com.example.shop'"] {
+	if !settingsRestored || len(cleared) != 2 || !cleared["'pm' 'clear' 'example.browser'"] || !cleared["'pm' 'clear' 'com.example.shop'"] {
 		t.Fatal(cleared)
 	}
 	if call("reboot", false)["session_id"] != s.ID {

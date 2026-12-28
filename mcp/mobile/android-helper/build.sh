@@ -12,5 +12,10 @@ aapt package -f -M AndroidManifest.xml -S res -I "${FRAMEWORK_RES:-$ANDROID_JAR}
 (cd "$tmp"; aapt add base.apk classes.dex)
 zipalign 4 "$tmp/base.apk" "$tmp/aligned.apk"
 apksigner sign --ks "$MOBILE_KEYSTORE" --out "$tmp/owner.apk" "$tmp/aligned.apk"
-apksigner verify "$tmp/owner.apk"
+apksigner verify --print-certs "$tmp/owner.apk" > "$tmp/cert"
+grep -Fxq "Signer #1 certificate SHA-256 digest: $(cat signer.sha256)" "$tmp/cert" || {
+    echo 'Unexpected Mobile signing identity. The bundled APK was not replaced.' >&2
+    exit 1
+}
+zipalign -c 4 "$tmp/owner.apk"
 cp "$tmp/owner.apk" owner.apk
