@@ -5,6 +5,18 @@ The returned actions describe the driver and build. They do not certify a device
 There is no iOS reset provider yet. Unsupported operations fail without attempting
 a fallback. No operation performs a factory reset.
 
+## Upgrading managed Android devices to 0.18.0
+
+Schedule maintenance between rentals. Finish existing rentals and clean each
+phone with its matching runner before upgrading. Keep the prior runner available
+until migration succeeds. An older APK fails the new runner's integrity check.
+
+Upgrade the app and runner, then run `prepare` with `confirm=true` on each
+unlocked, credential-free, account-free phone. This updates the signed helper
+in place, replaces the reset token and invalidates the old baseline. Capture a
+new baseline before use. The lifecycle actions and database schema are unchanged.
+Unmanaged devices do not receive the helper or these policies.
+
 ## Android management preview
 
 Use a dedicated single-user Android 9+ device on USB ADB, with a working
@@ -15,7 +27,7 @@ prepare request. Management is an operator function. Restrict
 access to Mobile accordingly. Projects with limited device grants cannot prepare
 or release devices. Existing baselines from other projects block enrollment.
 
-1. Upgrade both the app and remote runner to 0.17.2. Open a session and call
+1. Upgrade both the app and remote runner to 0.18.0. Open a session and call
    `mobile_device` with `action=system_apps` before enrollment. This read-only
    operation requires Android ADB and works on an unmanaged phone.
 
@@ -75,6 +87,37 @@ keyboard history, VPN, network, language, default browser, admin privileges
 and recovery from a lost ADB connection on each model. Do not assume a helper
 can restore disabled debugging. Record elapsed reset time and repeat after
 reboot. Devices without management retain the existing baseline comparison.
+
+## Managed recovery and device qualification
+
+On prepared Android devices the owner service observes USB debugging changes
+and requests USB debugging again on change and at boot. This requires a trusted
+USB connection and an authorized host. Protect physical access to the ports.
+The policy cannot restore revoked host authorization or wireless pairing.
+The helper applies the safe boot restriction during preparation, checks it on
+status and removes it on release. Release stops enforcement and leaves the
+current USB debugging setting in place for the operator to review.
+
+During Direct Boot only status and lock reset commands are available. The
+reset token stays encrypted with an Android Keystore key. Only the ciphertext
+and IV are saved in device-protected preferences. A confirmed managed clean
+checks the helper and primary user, clears the credential and waits up to 30
+seconds for Android to report user unlock. It then checks and removes accounts
+before inspecting apps and files. If unlock cannot be confirmed, keep the
+device unavailable. Ordinary reboot and verification never clear credentials.
+
+Qualify each firmware version with a spare device and an operator on site.
+
+1. Disable USB debugging in Settings. Confirm the original authorized runner
+   reconnects without intervention. Restart and check again before first unlock.
+2. Set a test PIN and restart from the phone. Without entering it, run a confirmed
+   clean. Verify unlocked storage, removal of a test file and no remaining PIN.
+3. Add a disposable Google account. Repeat the PIN and restart test and verify
+   account removal independently in Settings. Require a successful `verify_clean`.
+4. Check that safe boot is restricted. Release management on the test phone and
+   confirm the restriction and USB recovery policy are gone.
+
+These checks remain pending on the A17. Power-menu behavior is unchanged.
 
 ## Reboot
 

@@ -15,7 +15,7 @@ import javax.crypto.spec.GCMParameterSpec;
 /** Explicit ordered broadcasts only. Never return account names, tokens or exception messages. */
 public final class Control extends BroadcastReceiver {
     private static final String KEY = "reset-v1";
-    private static final String[] RULES = {UserManager.DISALLOW_FACTORY_RESET,
+    private static final String[] RULES = {UserManager.DISALLOW_FACTORY_RESET, UserManager.DISALLOW_SAFE_BOOT,
         UserManager.DISALLOW_ADD_USER, UserManager.DISALLOW_ADD_MANAGED_PROFILE};
 
     @Override public void onReceive(Context c, Intent i) {
@@ -35,7 +35,8 @@ public final class Control extends BroadcastReceiver {
     private static byte[] token(Context c, boolean create) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        SharedPreferences prefs = c.getSharedPreferences(KEY, Context.MODE_PRIVATE);
+        // Only ciphertext and its IV are accessible before the first unlock.
+        SharedPreferences prefs = c.createDeviceProtectedStorageContext().getSharedPreferences(KEY, Context.MODE_PRIVATE);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         if (create) {
             KeyGenerator gen = KeyGenerator.getInstance("AES", "AndroidKeyStore");
@@ -60,21 +61,29 @@ public final class Control extends BroadcastReceiver {
         ComponentName admin = new ComponentName(c, Admin.class);
         KeyguardManager lock = c.getSystemService(KeyguardManager.class);
         if (!d.isDeviceOwnerApp(c.getPackageName()) || !d.isAdminActive(admin)) return "not_owner";
+        boolean unlocked = c.getSystemService(UserManager.class).isUserUnlocked();
+        if (!unlocked && !"status".equals(op) && !"clear_lock".equals(op)) return "locked";
         if ("release".equals(op)) {
+            if (!ConnectionPolicy.disable(c)) return "failed";
             for (String rule : RULES) d.clearUserRestriction(admin, rule);
             d.clearResetPasswordToken(admin);
             KeyStore store = KeyStore.getInstance("AndroidKeyStore");
             store.load(null);
             store.deleteEntry(KEY);
-            c.getSharedPreferences(KEY, Context.MODE_PRIVATE).edit().clear().commit();
+            c.createDeviceProtectedStorageContext().deleteSharedPreferences(KEY);
+            c.deleteSharedPreferences(KEY);
             d.clearDeviceOwnerApp(c.getPackageName());
             return d.isDeviceOwnerApp(c.getPackageName()) ? "failed" : "released";
         }
         if ("prepare".equals(op)) {
             if (lock.isDeviceSecure()) return "locked";
             if (!d.setResetPasswordToken(admin, token(c, true))) return "token_failed";
+            // Re-enrollment replaces the old token and removes legacy credential-protected data.
+            c.deleteSharedPreferences(KEY);
             for (String rule : RULES) d.addUserRestriction(admin, rule);
+            if (!ConnectionPolicy.enable(c)) return "policy_missing";
         }
+        if (!ConnectionPolicy.ready()) return "policy_missing";
         if (!d.isResetPasswordTokenActive(admin)) return "inactive";
         for (String rule : RULES) if (!d.getUserRestrictions(admin).getBoolean(rule)) return "policy_missing";
         byte[] secret = token(c, false);

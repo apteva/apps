@@ -72,7 +72,11 @@ func TestManagedCleanupChecksBeforeRemoval(t *testing.T) {
 			return []byte(fmt.Sprintf("%x  base.apk", sha256.Sum256(ownerAPK))), nil
 		case strings.Contains(cmd, "'users'"):
 			return []byte("UserInfo{0:user:0}"), nil
+		case strings.Contains(cmd, "get-started-user-state"):
+			events = append(events, "unlocked")
+			return []byte("RUNNING_UNLOCKED"), nil
 		case strings.Contains(cmd, "'account'"):
+			events = append(events, "inventory")
 			if present {
 				return []byte("Accounts: 1\n Account {name=test, type=com.google}"), nil
 			}
@@ -89,18 +93,18 @@ func TestManagedCleanupChecksBeforeRemoval(t *testing.T) {
 		}
 		return []byte(`data="mobile_v1_ok"`), nil
 	}
-	if err := d.managedCheck(context.Background(), "phone", Baseline{}, true); err == nil {
+	if err := d.beginManagedClean(context.Background(), "phone"); err == nil {
 		t.Fatal("helper's false success accepted")
 	}
-	if strings.Join(events, ",") != "status,clear_lock,remove_accounts" {
+	if strings.Join(events, ",") != "status,clear_lock,unlocked,inventory,remove_accounts,inventory" {
 		t.Fatal(events)
 	}
 	present = false
-	if err := d.managedCheck(context.Background(), "phone", Baseline{}, true); err != nil {
+	if err := d.beginManagedClean(context.Background(), "phone"); err != nil {
 		t.Fatal(err)
 	}
 	ownerAPK = nil
-	if err := d.managedCheck(context.Background(), "phone", Baseline{}, true); err == nil {
+	if err := d.beginManagedClean(context.Background(), "phone"); err == nil {
 		t.Fatal("missing helper accepted")
 	}
 }

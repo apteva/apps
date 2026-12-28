@@ -12,7 +12,7 @@ import (
 
 func TestStandardBuildOwner(t *testing.T) {
 	// Digest of the zipaligned APK verified with apksigner at release time.
-	if fmt.Sprintf("%x", sha256.Sum256(ownerAPK)) != "b0cd99ad1c79763db1f37e91c913aa4327f87f6e4718304acb50b1f998eccbe1" {
+	if fmt.Sprintf("%x", sha256.Sum256(ownerAPK)) != "cd1f2fdc8ddf51c93067ce79bb6848015cc1e6fae44263e1979d6ce0b0acfb43" {
 		t.Fatal("bundled signed APK changed")
 	}
 	e, _ := fixture(t)

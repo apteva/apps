@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.0 — 2026-12-28
+
+- Signed Android helper 1.2 requests USB debugging recovery on changes and boot, restricts safe boot and supports credential reset during Direct Boot.
+- Confirmed managed cleanup waits for user unlock before account removal and app or file inspection. Verification rejects inaccessible storage or disabled USB debugging.
+- Upgrade the app and runner together. Prepare existing managed devices again between rentals and recapture their baselines. See LIFECYCLE.md for migration and hardware qualification. No public API or database changes.
+
 ## 0.17.2 — 2026-12-28
 
 - Reboot now survives the expected ADB disconnect and waits for the same session to resume. This also applies to the reboot phase of managed cleanup.
