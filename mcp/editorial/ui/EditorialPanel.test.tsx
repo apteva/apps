@@ -15,6 +15,7 @@ const {
   mergeEdits,
   panelView,
   readableResults,
+  sortItems,
   releaseTone,
 } = await import("./EditorialPanel");
 
@@ -542,4 +543,169 @@ test("renaming a format saves at once and keeps other unsaved settings", async (
   expect(sent.map((c) => JSON.parse(c.body!))).toEqual([{ revision: 1, rename: { formats: { article: "guide" } } }]);
   expect(area("Formats").value).toBe("guide");
   expect(area("Channels").value).toBe("Facebook\nBlog");
+});
+
+const change = async (el: Element | null, value: string) => {
+  await act(async () => {
+    (el as unknown as HTMLSelectElement).value = value;
+    el!.dispatchEvent(new window.Event("change", { bubbles: true }) as unknown as Event);
+    await new Promise((r) => setTimeout(r, 0));
+  });
+};
+const fire = async (el: Element, type: string) => {
+  await act(async () => {
+    el.dispatchEvent(new window.Event(type, { bubbles: true, cancelable: true }) as unknown as Event);
+    await new Promise((r) => setTimeout(r, 0));
+  });
+};
+
+test("a card moves by drag and by its status menu", async () => {
+  const calls = await mountPanel([item()], []);
+  await click(buttons("Board")[0]);
+  const card = document.querySelector(".content-card")!;
+  expect(card.getAttribute("draggable")).toBe("true");
+  const column = document.querySelector('section[aria-label="Published"]')!;
+  await fire(card, "dragstart");
+  await fire(column, "dragover");
+  expect(column.classList.contains("drop")).toBe(true);
+  await fire(column, "drop");
+  expect(patches(calls)).toEqual([{ revision: 1, patch: { status: "published" } }]);
+  expect(document.querySelector('section[aria-label="Published"] .content-card')).not.toBeNull();
+  expect(document.querySelector(".column.drop")).toBeNull();
+  // Dropping where it already is saves nothing.
+  await fire(document.querySelector(".content-card")!, "dragstart");
+  await fire(document.querySelector('section[aria-label="Published"]')!, "drop");
+  expect(patches(calls)).toHaveLength(1);
+  await change(document.querySelector('[aria-label="Status of Launch post"]'), "draft");
+  expect(patches(calls)[1]).toEqual({ revision: 2, patch: { status: "draft" } });
+});
+
+test("busy days fold and open", async () => {
+  const now = new Date();
+  const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-15`;
+  await mountPanel(Array.from({ length: 9 }, (_, n) => item({ id: n + 1, title: `Post ${n + 1}`, planned_at: date })), []);
+  const cell = () => document.querySelector(`.calendar-day[aria-label="${date}"]`)!;
+  expect(cell().querySelectorAll(".event")).toHaveLength(4);
+  await click(buttons("+5 more")[0]);
+  expect(cell().querySelectorAll(".event")).toHaveLength(9);
+  await click(buttons("Show fewer")[0]);
+  expect(cell().querySelectorAll(".event")).toHaveLength(4);
+});
+
+test("sorting follows the workflow and keeps empty values last", () => {
+  const rows = [
+    item({ id: 1, title: "b", status: "ready", planned_at: "" }),
+    item({ id: 2, title: "a", status: "idea", planned_at: "2026-12-05" }),
+    item({ id: 3, title: "c", status: "review", planned_at: "2026-12-01T09:00:00Z" }),
+  ];
+  const ids = (key: any, down = false) => sortItems(rows, { key, down }, ["idea", "review", "ready"], []).map((i) => i.id);
+  expect(ids("title")).toEqual([2, 1, 3]);
+  expect(ids("status")).toEqual([2, 3, 1]);
+  expect(ids("planned")).toEqual([3, 2, 1]);
+  expect(ids("planned", true)).toEqual([2, 3, 1]);
+  expect(sortItems(rows, null, [], [])).toBe(rows);
+});
+
+test("list headers sort and selected rows change together", async () => {
+  const calls = await mountPanel([item({ id: 1, title: "Zed" }), item({ id: 2, title: "Alpha" }), item({ id: 3, title: "Mid" })], []);
+  await click(buttons("List")[0]);
+  const titles = () => [...document.querySelectorAll("button.record-title")].map((b) => b.textContent);
+  await click(document.querySelector("th button.sort")!);
+  expect(titles()).toEqual(["Alpha", "Mid", "Zed"]);
+  expect(document.querySelectorAll("th")[1].getAttribute("aria-sort")).toBe("ascending");
+  await click(document.querySelector('[aria-label="Select Alpha"]')!);
+  await click(document.querySelector('[aria-label="Select Mid"]')!);
+  await change(document.querySelector('[aria-label="What to change"]'), "approval");
+  await change(document.querySelector('[aria-label="New value"]'), "approved");
+  const apply = () => buttons("Apply to 2")[0] as unknown as HTMLButtonElement;
+  // The server refuses an approval without a reviewer, so ask first.
+  expect(apply().disabled).toBe(true);
+  await typeInto(document.querySelector('[aria-label="Reviewer"]')!, "Ana");
+  await click(apply());
+  const sent = calls.filter((c) => c.method === "PATCH");
+  expect(sent.map((c) => c.url.match(/items\/(\d+)/)![1]).sort()).toEqual(["2", "3"]);
+  expect(JSON.parse(sent[0].body!)).toEqual({ revision: 1, patch: { approval: "approved", reviewer: "Ana" } });
+  expect(document.querySelector(".bulk")!.textContent).toContain("2 changed");
+});
+
+test("a link opens its post on the named tab", async () => {
+  window.history.replaceState(null, "", "/?item=2&tab=channels");
+  try {
+    const calls = await mountPanel([item(), item({ id: 2, title: "Linked post" })], []);
+    expect(calls.some((c) => c.url.includes("/items/2?"))).toBe(true);
+    expect(document.querySelector('nav[aria-label="Content sections"] [aria-current=page]')!.textContent).toContain("Channels");
+  } finally {
+    window.history.replaceState(null, "", "/");
+  }
+});
+
+test("changes made elsewhere appear without a refresh, and own saves do not refetch", async () => {
+  let send: (e: unknown) => void = () => {};
+  (window as any).__aptevaAppEvents = {
+    subscribe: (_app: string, _project: string, fn: typeof send) => {
+      send = fn;
+      return () => {};
+    },
+  };
+  const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 340)); });
+  try {
+    const items = [item({ body: "OLD" })];
+    const calls = await mountPanel(items, []);
+    await click(buttons("List")[0]);
+    let before = calls.length;
+    send({ topic: "content.updated", seq: 1, data: { id: 1, revision: 1 } });
+    send({ topic: "release.due", seq: 2, data: { id: 10, item_id: 1, revision: 9 } });
+    await settle();
+    expect(calls).toHaveLength(before);
+    items[0] = item({ title: "Retitled by an agent", body: "NEW", revision: 2 });
+    send({ topic: "content.updated", seq: 3, data: { id: 1, revision: 2 } });
+    await settle();
+    expect(document.querySelector("tbody")!.textContent).toContain("Retitled by an agent");
+    expect(calls.slice(before).map((c) => c.url.split("?")[0])).toEqual(["/api/apps/editorial/items/1"]);
+    // An open editor takes the change in and keeps what is being typed.
+    await openFirst();
+    await typeInto(ownerBox(), "Sam");
+    items[0] = item({ title: "Retitled by an agent", body: "NEWER", revision: 3 });
+    before = calls.length;
+    send({ topic: "content.updated", seq: 4, data: { id: 1, revision: 3 } });
+    await settle();
+    expect(bodyBox().value).toBe("NEWER");
+    expect(ownerBox().value).toBe("Sam");
+    expect(calls.length - before).toBe(1);
+  } finally {
+    delete (window as any).__aptevaAppEvents;
+  }
+});
+
+test("a failed channel can be tried again", async () => {
+  const calls = await mountPanel([item()], [release({ status: "failed", error: "Refused" })]);
+  await openFirst();
+  await click(buttons("Channels")[0]);
+  await click(buttons("Try again")[0]);
+  const sent = calls.find((c) => c.method === "PATCH" && c.url.includes("/releases/10"));
+  expect(JSON.parse(sent!.body!)).toEqual({ revision: 1, patch: { status: "planned" } });
+});
+
+test("a phone starts on the list and shows the month as an agenda", async () => {
+  const now = new Date();
+  const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-15`;
+  (globalThis as any).matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
+  try {
+    await mountPanel([item({ planned_at: date })], []);
+    expect(document.querySelector('nav[aria-label="Editorial views"] [aria-current=page]')!.textContent).toBe("List");
+    await click(buttons("Calendar")[0]);
+    expect(document.querySelector(".calendar")).toBeNull();
+    expect(document.querySelector(`.agenda section[aria-label="${date}"]`)!.textContent).toContain("Launch post");
+  } finally {
+    delete (globalThis as any).matchMedia;
+  }
+});
+
+test("timezone and due time are saved with settings", async () => {
+  const calls = await mountPanel([item()], []);
+  await click(buttons("Settings")[0]);
+  await typeInto(document.querySelector('input[list="editorial-timezones"]')!, "Europe/Paris");
+  await click(buttons("Save settings")[0]);
+  const sent = JSON.parse(calls.find((c) => c.method === "PATCH" && c.url.includes("/settings"))!.body!);
+  expect([sent.timezone, sent.due_time]).toEqual(["Europe/Paris", "09:00"]);
 });

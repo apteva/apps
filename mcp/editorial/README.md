@@ -4,7 +4,15 @@ A standalone content calendar and content-operations app. Install it with **all 
 
 ## Interface
 
-The panel follows the same compact layout and shared components as CRM and Social. Calendar, Board, Content, Backlog and Settings views inherit the dashboard's Terminal or Clean theme in light and dark mode. Select a content item to edit its Brief, Details, Releases or History in a side inspector, with a responsive overlay on smaller screens and a prompt before discarding unsaved changes.
+The panel follows the same compact layout and shared components as CRM and Social. Calendar, Board, List and Settings inherit the dashboard's Terminal or Clean theme in light and dark mode. Select a post to edit it under Post, Channels, Media or History in a side inspector, with a responsive overlay on smaller screens and a prompt before discarding unsaved changes.
+
+- **Calendar** shows four posts per day and folds the rest behind "+N more". On a phone the month is a list of its days.
+- **Board** cards move by dragging or with the status menu on each card, which also works by keyboard and touch.
+- **List** sorts by any column (status in workflow order, empty values last) and changes status, owner, brand, approval or archive state for all selected posts. Rows that could not change stay selected with the reason. Phones open here.
+- **Try again** on a failed channel sets it back to planned, which sends `release.ready` again. The link to a failed Social post is dropped so its old result cannot undo the retry; metrics and the execution log stay.
+- Changes made by agents or other people appear by themselves through the app event stream. An open editor merges them with what is being typed and asks only when both sides changed the same field.
+- `/apps/editorial/page?item=12&tab=channels` opens one post, optionally on a tab (`post`, `channels`, `media`, `history`). `view` picks the view. Rows in the home widgets use these links.
+- **Settings** includes the timezone and due time used for dates without a time.
 
 The monochrome app icon is embedded in the sidecar and served independently of its working directory.
 

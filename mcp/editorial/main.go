@@ -223,7 +223,7 @@ func toolSpecs() []toolSpec {
 		{"items_create", "Create a planning item (a post) and, optionally, its channel releases in the same call: releases is a list like [{channel: \"Facebook\"}, {channel: \"TikTok\", planned_at: \"2026-12-05T18:00:00Z\"}]. A release without planned_at follows the item's date. Only title is required. Omit status and format to use the project's first configured values; call editorial_settings_get before supplying either. The approved value requires a reviewer. Finish reviewable content before approving because later content changes reset approval to pending. Dates: YYYY-MM-DD or RFC3339. No external action. Media is optional: when you have an image or video for the post (a Storage file id or a link), attach it in media and mark the main one role cover; leave media empty for text-only posts.", object(itemProperties(itemFields), "title")},
 		{"items_update", "Patch with current revision. Content changes invalidate an existing approval. A post cannot be set to scheduled or published while approval is pending or changes_requested. Setting approval to approved requires an existing reviewer or one in the patch. media replaces the whole list; changing which files are attached resets approval. Media is optional: when you have an image or video for the post (a Storage file id or a link), attach it in media and mark the main one role cover; leave media empty for text-only posts.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "patch": object(itemProperties(itemFields))}, "id", "revision", "patch")},
 		{"releases_create", "Plan a release; never schedules delivery. Release status is separate from content workflow status and defaults to planned. Omit planned_at to follow the item's date. Optional app/external_id links an existing record. When every active release is scheduled or published, the item's status follows, and it steps back when a release write undoes that. media is this channel's own cut (for example a vertical video for TikTok); omit it to use the post's media.", object(releaseProperties(append(append([]string{}, releaseFields...), "item_id")), "item_id", "channel")},
-		{"releases_update", "Update using current revision. Release status is separate from content workflow status. Set planned_at to \"\" (or to the item's date) to follow the item's date again. Does not change the linked publisher record. To record a publish outcome, prefer editorial_releases_record. To take a release before publishing it, set status to scheduled with the revision from release.ready: a conflict means someone else has it. Setting a failed release back to planned asks for another attempt.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "patch": object(releaseProperties(releaseFields))}, "id", "revision", "patch")},
+		{"releases_update", "Update using current revision. Release status is separate from content workflow status. Set planned_at to \"\" (or to the item's date) to follow the item's date again. Does not change the linked publisher record. To record a publish outcome, prefer editorial_releases_record. To take a release before publishing it, set status to scheduled with the revision from release.ready: a conflict means someone else has it. Setting a failed release back to planned asks for another attempt and drops its link to the failed Social post.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "patch": object(releaseProperties(releaseFields))}, "id", "revision", "patch")},
 		{"releases_get", "Read one release without history. Results are omitted by default; results_keys selects exact top-level result keys. include_results=true explicitly reads all results.", object(releaseReadProperties(), "id")},
 		{"releases_merge_results", "Atomically recursively merge only supplied result keys with a current revision. Unspecified keys/history remain untouched; arrays replace, null is a literal value. Returns compact receipt; never changes the publisher binding or external delivery.", object(map[string]any{"id": properties([]string{"id"})["id"], "revision": properties([]string{"revision"})["revision"], "merge": map[string]any{"type": "object"}}, "id", "revision", "merge")},
 		{"releases_record", "Record what happened to a release after publishing or trying to: status (scheduled, published, failed...), url, app + external_id of the publisher record, published_at, error. No revision needed and safe to repeat. published sets published_at to now when missing and clears error. Moves the item to published once every active release is published.", object(map[string]any{"id": properties([]string{"id"})["id"], "status": releaseProperties([]string{"status"})["status"], "url": map[string]any{"type": "string"}, "app": map[string]any{"type": "string"}, "external_id": properties([]string{"external_id"})["external_id"], "published_at": map[string]any{"type": "string"}, "error": map[string]any{"type": "string", "description": "Why the release failed; shown in Needs attention. Empty clears it."}}, "id")},
@@ -637,11 +637,24 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 				patch["error"] = ""
 			}
 		}
+		// A retry starts clean: still linked to the failed Social post, the next
+		// sync would read the old failure back and undo it.
+		dropped := int64(0)
+		if patch["status"] == "planned" && current.Status == "failed" && current.App == "social" {
+			app, given := patch["app"]
+			if (!given || app == current.App) && (patch["external_id"] == nil || number(patch, "external_id") == current.ExternalID) {
+				dropped = current.ExternalID
+				patch["app"], patch["external_id"] = "", 0
+			}
+		}
 		r, e := saveRelease(db, pid, id, 0, revision, patch, false)
 		if e != nil {
 			return r, e
 		}
 		a.emitRelease(ctx, pid, "release.updated", r)
+		if dropped > 0 {
+			r.Warnings = append(r.Warnings, fmt.Sprintf("Unlinked from Social post #%d, whose failed result would otherwise undo this retry.", dropped))
+		}
 		return a.afterReleaseWrite(ctx, pid, r, before)
 	case "releases_create":
 		id := number(args, "item_id")

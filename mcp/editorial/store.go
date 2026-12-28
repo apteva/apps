@@ -451,7 +451,14 @@ func saveRelease(db *sql.DB, pid string, id, itemID, revision int64, patch map[s
 		return r, e
 	}
 	if oldApp != r.App || oldID != r.ExternalID {
-		r.Results = map[string]any{}
+		if before.Status == "failed" && r.Status == "planned" && r.App == "" {
+			// A retry is still the same release: its metrics and execution log
+			// stay, only what described the failed delivery goes.
+			delete(r.Results, "social")
+			delete(r.Results, "social_delivery")
+		} else {
+			r.Results = map[string]any{}
+		}
 		r.SyncedAt = ""
 	}
 	// A release dated exactly like its item follows the item: it moves when the

@@ -275,3 +275,28 @@ func TestMigrationAddsScheduledOnlyToDefaultWorkflows(t *testing.T) {
 		t.Errorf("old settings %+v", s)
 	}
 }
+
+// Left linked, the next sync would copy the old failure back over the retry.
+func TestRetryDropsTheFailedSocialPost(t *testing.T) {
+	a, c, _ := eventApp(t, nil)
+	i := create(t, a, c, map[string]any{"title": "Post", "status": "ready"})
+	linked := func(app string) Release {
+		r := release(t, a, c, map[string]any{"item_id": i.ID, "channel": "X", "status": "failed", "error": "refused", "app": app, "external_id": 21})
+		return patchRelease(t, a, c, r.ID, map[string]any{"results": map[string]any{"execution": map[string]any{"a": 1}, "social_delivery": map[string]any{"status": "failed"}}})
+	}
+	r := patchRelease(t, a, c, linked("social").ID, map[string]any{"status": "planned"})
+	if r.App != "" || r.ExternalID != 0 || r.Error != "" || len(r.Warnings) != 1 || !strings.Contains(r.Warnings[0], "#21") {
+		t.Fatalf("release %+v warnings %v", r.ReleaseData, r.Warnings)
+	}
+	if len(r.Results) != 1 || r.Results["execution"] == nil {
+		t.Fatalf("a retry must keep the execution log and drop the old delivery: %v", r.Results)
+	}
+	// Choosing another post in the same save is respected, and so are campaigns.
+	r = patchRelease(t, a, c, linked("social").ID, map[string]any{"status": "planned", "app": "social", "external_id": 22})
+	if r.ExternalID != 22 {
+		t.Fatalf("release %+v", r.ReleaseData)
+	}
+	if r = patchRelease(t, a, c, linked("campaigns").ID, map[string]any{"status": "planned"}); r.ExternalID != 21 {
+		t.Fatalf("release %+v", r.ReleaseData)
+	}
+}

@@ -33,6 +33,9 @@ export const brandLogo = (brand: Brand | undefined, projectId: string): string =
 };
 
 const PANEL = "/apps/editorial/page";
+// A row about a channel opens that post's channels; a brand gap has no post.
+export const entryLink = (e: Pick<AttentionEntry, "item_id" | "release_id">) =>
+  e.item_id ? `${PANEL}?item=${e.item_id}${e.release_id ? "&tab=channels" : ""}` : PANEL;
 
 const setting = <T,>(settings: Record<string, unknown> | undefined, key: string, fallback: T): T => {
   const value = settings?.[key];
@@ -175,7 +178,7 @@ export default function EditorialAttentionWidget(props: Props) {
         <ul>
           {shown.map((e) => (
             <li key={`${e.kind}:${e.release_id || e.item_id || e.brand_id}`}>
-              <a className="ea-row" href={PANEL} data-tone={tone[e.kind]}
+              <a className="ea-row" href={entryLink(e)} data-tone={tone[e.kind]}
                 style={brandOf(e.brand_id)?.color ? ({ "--ea-brand": brandOf(e.brand_id)?.color } as Record<string, string>) : undefined}
                 title={[e.label, e.title, e.channel, e.message].filter(Boolean).join(" · ")}>
                 <span className="ea-mark" aria-hidden="true" />
