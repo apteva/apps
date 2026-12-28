@@ -22,7 +22,7 @@ import (
 //go:embed apteva.yaml
 var manifestYAML string
 
-const appVersion = "2.8.0"
+const appVersion = "2.9.0"
 
 type App struct {
 	// quietOffline holds machines marked offline because Instances could not
@@ -176,6 +176,6 @@ func (a *App) MCPTools() []sdk.Tool {
 		// Runs
 		{Name: "hosting_operation_get", Description: "Fetch one run with its steps and log.", InputSchema: schemaObject(map[string]any{"operation_id": strSchema()}, []string{"operation_id"}), Handler: a.toolOperationGet},
 		{Name: "hosting_operation_list", Description: "List runs. Filters: tenant_id, machine_id, status.", InputSchema: schemaObject(map[string]any{"tenant_id": strSchema(), "machine_id": intSchema(), "status": strSchema(), "limit": intSchema()}, nil), Handler: a.toolOperationList},
-		{Name: "hosting_operation_retry", Description: "Retry a failed run after reviewing the machine and the log. Needs reviewed=true.", InputSchema: schemaObject(map[string]any{"operation_id": strSchema(), "reviewed": boolSchema(), "actor": strSchema()}, []string{"operation_id", "reviewed"}), Handler: a.toolOperationRetry},
+		{Name: "hosting_operation_retry", Description: "Retry a failed run after reviewing the machine and the log. A phone reset starts over from its first step. Needs reviewed=true.", InputSchema: schemaObject(map[string]any{"operation_id": strSchema(), "reviewed": boolSchema(), "actor": strSchema()}, []string{"operation_id", "reviewed"}), Handler: a.toolOperationRetry},
 	}
 }

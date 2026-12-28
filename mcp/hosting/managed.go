@@ -147,8 +147,70 @@ func endDeviceSession(ctx *sdk.AppCtx, projectID, sessionID, action, reason stri
 
 // ─── Plans ───────────────────────────────────────────────────────────────
 
-// deviceResetSteps return a phone to its baseline and prove it.
-var deviceResetSteps = []string{"device_stop", "device_check", "device_open", "device_clean", "device_verify_clean", "device_close"}
+// deviceResetSteps return a phone to its baseline and prove it. The reboot
+// closes whatever still runs, so the check covers the state the next renter
+// gets. Mobile keeps the session through it: verify needs the session that
+// cleaned the phone, so nothing opens a new one in between.
+var deviceResetSteps = []string{"device_stop", "device_check", "device_open", "device_clean", "device_reboot", "device_verify_clean", "device_close"}
+
+// isPhoneReset: the run cleans a phone (a release, a clean or a force_clean).
+func isPhoneReset(steps []string) bool { return containsStep(steps, "device_clean") }
+
+// errFinal is a failed clean that a second try cannot cure: a setting is
+// wrong, or a person has to touch the phone.
+type errFinal struct{ err error }
+
+func (e *errFinal) Error() string { return e.err.Error() }
+func (e *errFinal) Unwrap() error { return e.err }
+
+// needsPerson: the differences include one no clean can undo (a PIN, a
+// Bluetooth pairing, an extra user).
+func needsPerson(differences string) bool {
+	for _, kind := range []string{"lock_changed", "bluetooth_bond", "users_added"} {
+		if strings.Contains(differences, kind) {
+			return true
+		}
+	}
+	return false
+}
+
+func dirtyPhone(differences string, err error) error {
+	if needsPerson(differences) {
+		return &errFinal{err}
+	}
+	return err
+}
+
+// phonePaused: Mobile holds the session while the phone is away; it resumes
+// when the phone reconnects.
+func phonePaused(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "session is paused")
+}
+
+// rebootFailure sorts Mobile's reboot errors. Mobile's messages reach Hosting
+// without their codes, so both are matched.
+func rebootFailure(err error) error {
+	s := strings.ToLower(err.Error())
+	has := func(parts ...string) bool {
+		for _, p := range parts {
+			if strings.Contains(s, p) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case phonePaused(err):
+		return pending("the phone is restarting: " + err.Error())
+	case has("device_locked", "pin, pattern or password"):
+		return &errFinal{fmt.Errorf("the phone asks for a PIN, pattern or password after its reboot; remove it by hand: %w", err)}
+	case has("session_stopped", "session was stopped", "session ended", "session is stopping"):
+		return &errFinal{fmt.Errorf("someone ended the session during the reboot: %w", err)}
+	case has("lifecycle action unavailable", "unknown lifecycle action", "action must be"):
+		return &errFinal{fmt.Errorf("Mobile cannot reboot this phone; upgrade the Mobile app and its runner to 0.17.2 or later: %w", err)}
+	}
+	return fmt.Errorf("reboot: %w", err)
+}
 
 func deviceInspectSteps(captureBaseline bool) []string {
 	baseline := "device_baseline"
@@ -299,14 +361,14 @@ func (a *App) runDeviceStep(ctx *sdk.AppCtx, env *stepEnv, step string) error {
 			}
 			if err := mobileCall(ctx, pid, "mobile_device", map[string]any{"action": "clean", "session_id": m.DeviceSession, "confirm": true, "clear_data": batch}, &report); err != nil {
 				if strings.Contains(err.Error(), "clean_system_apps") || strings.Contains(err.Error(), "invalid_argument") {
-					return fmt.Errorf("Mobile refused clear_data (every system app in a profile's clear_system_apps must also be in Mobile's clean_system_apps setting): %w", err)
+					return &errFinal{fmt.Errorf("Mobile refused clear_data (every system app in a profile's clear_system_apps must also be in Mobile's clean_system_apps: the runner's -clean-system-apps flag, or the app setting for local phones): %w", err)}
 				}
 				return err
 			}
 			// Mobile lists what it could not put back (a new PIN, a Bluetooth
 			// pairing): never sell the phone on with those.
 			if notUndone := strings.TrimSpace(string(report.NotUndone)); (report.Clean != nil && !*report.Clean) || (notUndone != "" && notUndone != "null" && notUndone != "[]") || report.VerifyError != "" {
-				return fmt.Errorf("Mobile could not undo everything on the phone: not_undone=%s verify_error=%q", tail(firstNonEmpty(notUndone, "[]"), 400), report.VerifyError)
+				return dirtyPhone(notUndone, fmt.Errorf("Mobile could not undo everything on the phone: not_undone=%s verify_error=%q", tail(firstNonEmpty(notUndone, "[]"), 400), report.VerifyError))
 			}
 			cleared := map[string]bool{}
 			for _, a := range report.DataCleared {
@@ -326,16 +388,32 @@ func (a *App) runDeviceStep(ctx *sdk.AppCtx, env *stepEnv, step string) error {
 			}
 		}
 		return nil
+	case "device_reboot":
+		var out struct {
+			Ready bool `json:"ready"`
+		}
+		// Returns once the phone has restarted, is unlocked and its session is
+		// active again. Repeating it after a Hosting restart only reboots twice.
+		if err := mobileCall(ctx, pid, "mobile_device", map[string]any{"action": "reboot", "session_id": m.DeviceSession}, &out); err != nil {
+			return rebootFailure(err)
+		}
+		if !out.Ready {
+			return errors.New("Mobile did not confirm that the phone is ready after its reboot")
+		}
+		return nil
 	case "device_verify_clean":
 		var out struct {
 			Clean       bool            `json:"clean"`
 			Differences json.RawMessage `json:"differences"`
 		}
 		if err := mobileCall(ctx, pid, "mobile_device", map[string]any{"action": "verify_clean", "session_id": m.DeviceSession}, &out); err != nil {
+			if phonePaused(err) {
+				return pending(err.Error())
+			}
 			return err
 		}
 		if !out.Clean {
-			return fmt.Errorf("phone differs from its baseline: %s", tail(string(out.Differences), 400))
+			return dirtyPhone(string(out.Differences), fmt.Errorf("phone differs from its baseline: %s", tail(string(out.Differences), 400)))
 		}
 		return nil
 	}
