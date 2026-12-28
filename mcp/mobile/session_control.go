@@ -7,78 +7,97 @@ import (
 	"time"
 )
 
-// opRegistry tracks everything that must end when a session is stopped:
-// the in-flight action's context and any live streams. Stop reaches these
-// without taking the phone's lock, so it never queues behind a busy action.
+// The device gate admits one action per session. Its cancellation handle
+// must remain reachable without taking that gate (stop, close and USB loss).
+type sessionAction struct {
+	cancel    context.CancelFunc
+	rebooting bool
+}
 type opRegistry struct {
 	mu       sync.Mutex
-	next     int
-	ops      map[string]map[int]func()
-	stopping map[string]bool
+	ops      map[string]*sessionAction
+	stopping map[string]int
+	closing  map[string]int
 }
 
 func newOpRegistry() *opRegistry {
-	return &opRegistry{ops: map[string]map[int]func(){}, stopping: map[string]bool{}}
+	return &opRegistry{ops: make(map[string]*sessionAction), stopping: make(map[string]int), closing: make(map[string]int)}
 }
 
-// track registers a cancel function for session sid and returns its remover.
-func (r *opRegistry) track(sid string, cancel func()) func() {
+func (r *opRegistry) track(sid string, cancel context.CancelFunc) func() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.next++
-	n := r.next
-	if r.ops[sid] == nil {
-		r.ops[sid] = map[int]func(){}
+	r.ops[sid] = &sessionAction{cancel: cancel}
+	if r.stopping[sid] > 0 {
+		cancel()
 	}
-	r.ops[sid][n] = cancel
 	return func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		delete(r.ops[sid], n)
-		if len(r.ops[sid]) == 0 {
-			delete(r.ops, sid)
-		}
+		delete(r.ops, sid)
 	}
 }
 
-// halt marks sid as stopping and cancels everything registered for it.
-func (r *opRegistry) halt(sid string) {
+// beginReboot covers only the command and readiness checks. A close queued
+// during cleanup must also prevent the subsequent reboot from starting.
+func (r *opRegistry) beginReboot(sid string) (func(), error) {
 	r.mu.Lock()
-	r.stopping[sid] = true
-	cancels := []func(){}
-	for _, c := range r.ops[sid] {
-		cancels = append(cancels, c)
+	defer r.mu.Unlock()
+	op := r.ops[sid]
+	if op == nil || r.stopping[sid] > 0 || r.closing[sid] > 0 {
+		return nil, problem("session_stopped", "session ended before reboot")
 	}
-	r.mu.Unlock()
-	for _, c := range cancels {
-		c()
+	op.rebooting = true
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		op.rebooting = false
+	}, nil
+}
+
+func (r *opRegistry) disconnect(sid string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if op := r.ops[sid]; op != nil && !op.rebooting {
+		op.cancel()
 	}
 }
 
-// cancelAll ends a session's registered work without marking it stopping;
-// used when a session ends normally (close, expiry, device lost).
 func (r *opRegistry) cancelAll(sid string) {
 	r.mu.Lock()
-	cancels := []func(){}
-	for _, c := range r.ops[sid] {
-		cancels = append(cancels, c)
+	defer r.mu.Unlock()
+	if op := r.ops[sid]; op != nil {
+		op.cancel()
 	}
-	r.mu.Unlock()
-	for _, c := range cancels {
-		c()
+}
+
+// Closing normally waits for the current command. A reboot can hold the
+// gate for minutes, so interrupt it just as an explicit stop would.
+func (r *opRegistry) ending(sid string, stop bool) func() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending := r.closing
+	if stop {
+		pending = r.stopping
+	}
+	pending[sid]++
+	if op := r.ops[sid]; op != nil && (stop || op.rebooting) {
+		op.cancel()
+	}
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		pending[sid]--
+		if pending[sid] == 0 {
+			delete(pending, sid)
+		}
 	}
 }
 
 func (r *opRegistry) isStopping(sid string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.stopping[sid]
-}
-
-func (r *opRegistry) done(sid string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.stopping, sid)
+	return r.stopping[sid] > 0 || r.closing[sid] > 0
 }
 
 // endReason maps a terminal session status to the reason reported in events.
@@ -172,8 +191,7 @@ func (e *engine) stopOne(ctx context.Context, s Session, reason, by string) (Ses
 	if s.Status != "active" && s.Status != "opening" && s.Status != "paused" && s.Status != "cleanup_failed" {
 		return s, nil // already ended: stopping is idempotent
 	}
-	e.ops.halt(s.ID)
-	defer e.ops.done(s.ID)
+	defer e.ops.ending(s.ID, true)()
 	e.cancelRunsFor(s.ID)
 	// Lift any finger the cancelled command left on the screen. This runs
 	// beside the lease release; it never blocks a stop on a slow phone.

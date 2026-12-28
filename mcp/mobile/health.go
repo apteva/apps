@@ -47,14 +47,15 @@ type phoneState struct {
 }
 
 type healthMonitor struct {
-	e      *engine
-	mu     sync.Mutex
-	phones map[string]*phoneState // by ADB serial
-	primed bool
+	scanning chan struct{}
+	e        *engine
+	mu       sync.Mutex
+	phones   map[string]*phoneState // by ADB serial
+	primed   bool
 }
 
 func newHealthMonitor(e *engine) *healthMonitor {
-	return &healthMonitor{e: e, phones: map[string]*phoneState{}}
+	return &healthMonitor{scanning: make(chan struct{}, 1), e: e, phones: map[string]*phoneState{}}
 }
 
 // start runs presence checks (fast, for offline detection) and health reads.
@@ -112,13 +113,34 @@ func parseADBDevices(out string) map[string]adbListing {
 	return found
 }
 
-// scan compares adb's device list with the last one and handles transitions.
+func (m *healthMonitor) connection(serial string) (string, time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p := m.phones[serial]; p != nil {
+		return p.transport, p.offlineSince
+	}
+	return "", time.Time{}
+}
+
+// scan compares adb devices with the last list and handles transitions.
 func (m *healthMonitor) scan() {
-	ctx, cancel := context.WithTimeout(m.e.ctx, 5*time.Second)
+	m.refresh(m.e.ctx)
+}
+
+// Serialize the ADB read AND its pause/resume callbacks. A post-boot refresh
+// must drain earlier scans before the next action can acquire the phone.
+func (m *healthMonitor) refresh(parent context.Context) map[string]adbListing {
+	select {
+	case m.scanning <- struct{}{}:
+		defer func() { <-m.scanning }()
+	case <-parent.Done():
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	out, err := m.e.drivers.command(ctx, "adb", "devices", "-l")
 	if err != nil {
-		return // adb itself unavailable: not evidence that phones left
+		return nil // adb itself unavailable: not evidence that phones left
 	}
 	found := parseADBDevices(string(out))
 	now := time.Now()
@@ -177,6 +199,7 @@ func (m *healthMonitor) scan() {
 	for _, serial := range cameBack {
 		m.online(serial)
 	}
+	return found
 }
 
 func (m *healthMonitor) deviceID(serial string) string {
@@ -210,7 +233,7 @@ func (m *healthMonitor) offline(serial string) {
 		_, _ = m.e.db.Exec(`UPDATE mobile_sessions SET status='paused' WHERE id=? AND status='active'`, s.ID)
 		m.e.streams.suspend(s.ID)
 		_, _ = m.e.db.Exec(`INSERT INTO mobile_session_meta(session_id,paused_at) VALUES (?,?) ON CONFLICT(session_id) DO UPDATE SET paused_at=excluded.paused_at`, s.ID, now.Unix())
-		m.e.ops.cancelAll(s.ID)
+		m.e.ops.disconnect(s.ID)
 	}
 	m.e.events.add("", "mobile.device.offline", map[string]any{"device_id": m.deviceID(serial), "time": now.UTC().Format(time.RFC3339)})
 	m.reconnect(serial)
@@ -255,12 +278,12 @@ func (m *healthMonitor) reconnect(serial string) {
 			case <-timer.C:
 			}
 			m.mu.Lock()
-			online, state := p.online, p.adbState
+			online, state, since := p.online, p.adbState, p.offlineSince
 			m.mu.Unlock()
 			if online {
 				return
 			}
-			if m.e.drivers.cfg.OfflineGrace > 0 && len(m.pausedSessions(serial)) == 0 && time.Since(p.offlineSince) > m.e.drivers.cfg.OfflineGrace {
+			if m.e.drivers.cfg.OfflineGrace > 0 && len(m.pausedSessions(serial)) == 0 && time.Since(since) > m.e.drivers.cfg.OfflineGrace {
 				return // nothing waits on this phone any more; scan still notices it
 			}
 			ctx, cancel := context.WithTimeout(m.e.ctx, 5*time.Second)

@@ -1,8 +1,9 @@
 schema: apteva-app/v1
 name: mobile
 display_name: Mobile
-version: 0.17.1
+version: 0.17.2
 description: |
+  v0.17.2 keeps the session through reboot and waits for it to resume before returning ready. Upgrade remote runners with the app.
   v0.17.1 bundles the signed Android management helper. Enrollment remains opt-in.
   Discover built-in apps with mobile_device(action=system_apps). Managed cleanup
   restores settings after app and file cleanup, before final verification.
@@ -134,7 +135,7 @@ runtime:
   kind: source
   source:
     repo: https://github.com/apteva/apps.git
-    ref: mobile/v0.17.1
+    ref: mobile/v0.17.2
     entry: mcp/mobile
   port: 8080
   health_check: /health

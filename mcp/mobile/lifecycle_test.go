@@ -115,11 +115,12 @@ func TestFailedDataClearIsNotClean(t *testing.T) {
 	}
 }
 func TestRebootWaitsForNewBoot(t *testing.T) {
-	d := newDrivers(runnerConfig{})
-	d.command = func(context.Context, string, ...string) ([]byte, error) { return []byte(strings.Repeat("a", 36)), nil }
+	e, _ := fixture(t)
+	s := openFixture(t, e, "p")
+	e.drivers.command = func(context.Context, string, ...string) ([]byte, error) { return []byte(strings.Repeat("a", 36)), nil }
 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*10)
 	defer cancel()
-	if _, err := d.reboot(ctx, Session{}, false); err == nil {
+	if _, err := e.Execute(ctx, "p", "mobile_device", map[string]any{"session_id": s.ID, "action": "reboot"}); err == nil {
 		t.Fatal("same boot accepted")
 	}
 }
@@ -134,8 +135,14 @@ func TestPolicyRefusesUnknownRequirements(t *testing.T) {
 
 // Exercise the entire public workflow with a scripted transport. This is a
 // protocol regression test, not evidence that a Google authenticator consents.
-func TestPreparedLifecycle(t *testing.T) {
-	e, _ := fixture(t)
+type preparedState struct {
+	broken, settingsRestored bool
+	cleared                  map[string]bool
+	call                     func(string, bool) map[string]any
+}
+
+func preparedFixture(t *testing.T) (*engine, Session, *fakeBackend, *preparedState) {
+	e, backend := fixture(t)
 	s := openFixture(t, e, "p")
 	e.drivers.cfg.CleanSystemApps = []string{"example.browser"}
 	phone := strings.Replace(v2Phone, "@apps\n", "@apps\npackage:"+ownerPackage+"\n", 1)
@@ -144,12 +151,13 @@ func TestPreparedLifecycle(t *testing.T) {
 			phone = strings.Replace(phone, "@settings\n", "@settings\n"+key+"=1\n", 1)
 		}
 	}
-	boot, broken := false, false
+	boot := false
+	state := &preparedState{cleared: map[string]bool{}}
 	// App data clearing changes the previously correct defaults.
 	browser, language := "example.browser", "en-US"
-	settingsRestored := false
+
 	wentHome := false
-	cleared := map[string]bool{}
+
 	e.drivers.command = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		cmd := args[len(args)-1]
 		switch {
@@ -160,7 +168,7 @@ func TestPreparedLifecycle(t *testing.T) {
 		case strings.Contains(cmd, "'pm' 'path'"):
 			return []byte("package:/data/app/helper/base.apk"), nil
 		case strings.Contains(cmd, "sha256sum"):
-			if broken {
+			if state.broken {
 				return []byte("wrong helper"), nil
 			}
 			return []byte(fmt.Sprintf("%x  base.apk", sha256.Sum256(ownerAPK))), nil
@@ -182,7 +190,7 @@ func TestPreparedLifecycle(t *testing.T) {
 		case strings.Contains(cmd, "'input' 'keyevent' '3'"):
 			wentHome = true
 		case strings.Contains(cmd, "'add-role-holder'"):
-			if !wentHome || len(cleared) != 2 || !strings.HasSuffix(cmd, "'example.browser'") {
+			if !wentHome || len(state.cleared) != 2 || !strings.HasSuffix(cmd, "'example.browser'") {
 				t.Fatal("browser restored before cleanup or to wrong package", cmd)
 			}
 			browser = "example.browser"
@@ -191,11 +199,11 @@ func TestPreparedLifecycle(t *testing.T) {
 				t.Fatal("locale restoration out of order", cmd)
 			}
 			language = "en-US"
-			settingsRestored = true
+			state.settingsRestored = true
 		case strings.Contains(cmd, "'system_locales'"):
 			return []byte(language), nil
 		case strings.Contains(cmd, "'pm' 'clear'"):
-			cleared[cmd] = true
+			state.cleared[cmd] = true
 			browser, language = "other.browser", "fr-FR"
 		case strings.Contains(cmd, "boot_id"):
 			if boot {
@@ -211,7 +219,7 @@ func TestPreparedLifecycle(t *testing.T) {
 		}
 		return []byte("Success"), nil
 	}
-	call := func(action string, fail bool) map[string]any {
+	state.call = func(action string, fail bool) map[string]any {
 		t.Helper()
 		args := map[string]any{"action": action, "session_id": s.ID, "confirm": true}
 		if action == "prepare" {
@@ -226,26 +234,30 @@ func TestPreparedLifecycle(t *testing.T) {
 		}
 		return v.(map[string]any)
 	}
-	call("prepare", false)
-	call("baseline_capture", false)
-	if call("verify_clean", false)["clean"] != false {
+	state.call("prepare", false)
+	state.call("baseline_capture", false)
+	if state.call("verify_clean", false)["clean"] != false {
 		t.Fatal("missing data-clear evidence accepted")
 	}
-	if out := call("clean", false); out["clean"] != true {
+	return e, s, backend, state
+}
+func TestPreparedLifecycle(t *testing.T) {
+	_, s, _, state := preparedFixture(t)
+	if out := state.call("clean", false); out["clean"] != true {
 		t.Fatal(out)
 	}
-	if !settingsRestored || len(cleared) != 2 || !cleared["'pm' 'clear' 'example.browser'"] || !cleared["'pm' 'clear' 'com.example.shop'"] {
-		t.Fatal(cleared)
+	if !state.settingsRestored || len(state.cleared) != 2 || !state.cleared["'pm' 'clear' 'example.browser'"] || !state.cleared["'pm' 'clear' 'com.example.shop'"] {
+		t.Fatal(state.cleared)
 	}
-	if call("reboot", false)["session_id"] != s.ID {
+	if state.call("reboot", false)["session_id"] != s.ID {
 		t.Fatal("lost lease")
 	}
-	if call("verify_clean", false)["clean"] != true {
+	if state.call("verify_clean", false)["clean"] != true {
 		t.Fatal("not verified")
 	}
-	broken = true
-	call("verify_clean", true)
-	broken = false
-	call("release", false)
-	call("baseline_get", true)
+	state.broken = true
+	state.call("verify_clean", true)
+	state.broken = false
+	state.call("release", false)
+	state.call("baseline_get", true)
 }

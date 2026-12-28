@@ -480,7 +480,7 @@ func (e *engine) withSessionFor(ctx context.Context, limit time.Duration, pid, s
 	defer cancel()
 	defer e.ops.track(s.ID, cancel)()
 	value, err := fn(ctx, s)
-	if err != nil && e.ops.isStopping(s.ID) {
+	if (err != nil || ctx.Err() != nil) && e.ops.isStopping(s.ID) {
 		// The caller asked for this: it is not a phone or host failure.
 		return nil, problem("session_stopped", "the session was stopped while this action ran")
 	}
@@ -609,6 +609,7 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 			if err != nil {
 				return nil, err
 			}
+			defer e.ops.ending(s.ID, false)()
 			g := e.gate(s.DeviceID)
 			g.mu.Lock()
 			defer g.mu.Unlock()
