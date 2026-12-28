@@ -449,7 +449,13 @@ func runSSHOnceWithStdin(client *ssh.Client, cmd, stdin string, timeout time.Dur
 		out := writer.String()
 		return out, -1, fmt.Errorf("command timed out after %s", timeout)
 	case runErr := <-done:
-		return resolveSSHRunResult(writer.String(), marker, runErr)
+		out, code, err := resolveSSHRunResult(writer.String(), marker, runErr)
+		// boundedSSHSession closes the transport at the same deadline and can
+		// get here first. Without an exit status, that is a timeout too.
+		if err != nil && code == -1 && time.Since(started) >= timeout {
+			err = fmt.Errorf("command timed out after %s", timeout)
+		}
+		return out, code, err
 	}
 }
 

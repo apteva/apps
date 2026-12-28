@@ -2,8 +2,9 @@ schema: apteva-app/v1
 
 name: instances
 display_name: Instances
-version: 0.24.0
+version: 0.24.1
 description: |
+  v0.24.1 always reports a command that ran out of time as timed out.
   v0.24.0 pauses and resumes public SSH on tunnel machines without contacting
   them, keeping the same port and limits. Apps can send a command its standard
   input, so a secret stays out of the command line. The public SSH connection
@@ -469,7 +470,7 @@ runtime:
   kind: source
   source:
     repo: github.com/apteva/apps
-    ref: instances/v0.24.0
+    ref: instances/v0.24.1
     entry: mcp/instances
   port: 8080
   health_check: /health

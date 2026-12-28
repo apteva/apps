@@ -186,3 +186,21 @@ func TestCommandStdinRefusesAgents(t *testing.T) {
 		}
 	}
 }
+
+// Two timers end a timed out command: one closes the connection, the other
+// reports the timeout. Whichever wins, the caller must be told it timed out.
+func TestCommandTimeoutIsAlwaysReportedAsTimeout(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 60; i++ {
+		client := auditSSHClient(t, dir)
+		_, code, err := runSSHOnceWithStdin(client, "sleep 0.2", []string{"", "input"}[i%2], 20*time.Millisecond)
+		if code != -1 || err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("run %d: %d %v", i, code, err)
+		}
+	}
+	// A connection lost before the limit is not a timeout.
+	client := auditSSHClient(t, dir, true)
+	if _, code, err := runSSHOnceWithStdin(client, "true", "", 5*time.Second); code != -1 || err == nil || strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("lost connection: %d %v", code, err)
+	}
+}
