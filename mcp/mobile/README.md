@@ -529,7 +529,10 @@ refers to the phone itself.
 Use `mobile_device(action=system_apps)` with a session ID to discover built-in
 Android packages and check the current cleanup allowlist. Standard builds
 bundle the signed management helper. Enrollment requires explicit confirmation.
-See [Device lifecycle](LIFECYCLE.md) for configuration and device qualification.
+Version 0.18.0 adds USB debugging recovery and restricts safe boot on prepared
+Android devices. Upgrade the runner with the app, repeat preparation on each
+unlocked, credential-free and account-free managed device and capture a fresh
+baseline. See [Device lifecycle](LIFECYCLE.md) for configuration and device qualification.
 
 The following describes unmanaged devices.
 

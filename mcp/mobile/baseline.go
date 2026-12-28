@@ -93,6 +93,9 @@ func (e androidLifecycle) execute(ctx context.Context, s Session, args map[strin
 	if managed && m.state != "prepared" {
 		return nil, problem("setup_required", "finish management preparation first")
 	}
+	if managed && (action == "baseline_capture" || action == "verify_clean") && !e.drivers.userUnlocked(ctx, s.Device.UDID) {
+		return nil, problem("device_locked", "cannot inspect locked storage")
+	}
 	switch action {
 	case "reboot":
 		return e.reboot(ctx, s, managed)
@@ -102,7 +105,7 @@ func (e androidLifecycle) execute(ctx context.Context, s Session, args map[strin
 			return nil, err
 		}
 		if managed {
-			if err = e.drivers.managedCheck(ctx, s.Device.UDID, b, false); err != nil {
+			if err = e.drivers.managedCheck(ctx, s.Device.UDID, b); err != nil {
 				return nil, err
 			}
 			if err = e.drivers.preferences(ctx, s.Device.UDID, &b); err != nil {
@@ -132,7 +135,7 @@ func (e androidLifecycle) execute(ctx context.Context, s Session, args map[strin
 			return nil, problem("setup_required", "management state changed")
 		}
 		if managed {
-			if err = e.drivers.managedCheck(ctx, s.Device.UDID, now, false); err != nil {
+			if err = e.drivers.managedCheck(ctx, s.Device.UDID, now); err != nil {
 				return nil, err
 			}
 			if err = e.drivers.preferences(ctx, s.Device.UDID, &now); err != nil {
@@ -205,7 +208,7 @@ func (e androidLifecycle) execute(ctx context.Context, s Session, args map[strin
 				if err != nil {
 					return nil, err
 				}
-				if err = e.drivers.managedCheck(ctx, s.Device.UDID, after, false); err != nil {
+				if err = e.drivers.managedCheck(ctx, s.Device.UDID, after); err != nil {
 					return nil, err
 				}
 				if err = e.drivers.preferences(ctx, s.Device.UDID, &after); err != nil {
@@ -608,10 +611,6 @@ func compareBaseline(want, got Baseline) []map[string]any {
 // and named in clear_data. Everything still different afterwards is listed in
 // not_undone, so a clean that could not finish never reports clean=true.
 func (d *drivers) cleanPhone(ctx context.Context, serial string, b Baseline, args map[string]any) (any, error) {
-	now, err := d.captureBaselineSince(ctx, serial, b.PhoneTime)
-	if err != nil {
-		return nil, err
-	}
 	known := map[string]bool{}
 	for _, a := range b.Apps {
 		known[a] = true
@@ -634,12 +633,16 @@ func (d *drivers) cleanPhone(ctx context.Context, serial string, b Baseline, arg
 		}
 	}
 	if b.Managed {
-		if !now.helperListed {
-			return nil, problem("device_unavailable", "incomplete package inventory")
-		}
-		if err = d.managedCheck(ctx, serial, now, true); err != nil {
+		if err := d.beginManagedClean(ctx, serial); err != nil {
 			return nil, err
 		}
+	}
+	now, err := d.captureBaselineSince(ctx, serial, b.PhoneTime)
+	if err != nil {
+		return nil, err
+	}
+	if b.Managed && !now.helperListed {
+		return nil, problem("device_unavailable", "incomplete package inventory")
 	}
 	report := map[string]any{}
 	coverage := b.Coverage >= baselineCoverage
@@ -789,7 +792,7 @@ func (d *drivers) cleanPhone(ctx context.Context, serial string, b Baseline, arg
 		return report, nil
 	}
 	if b.Managed {
-		if err = d.managedCheck(ctx, serial, after, false); err != nil {
+		if err = d.managedCheck(ctx, serial, after); err != nil {
 			return nil, err
 		}
 		if err = d.preferences(ctx, serial, &after); err != nil {

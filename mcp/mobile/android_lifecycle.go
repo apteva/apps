@@ -40,6 +40,9 @@ func (d *drivers) ownerCall(ctx context.Context, serial, op, want string) error 
 		return err
 	}
 	out, err := d.shell(ctx, serial, "am", "broadcast", "--user", "0", "-n", ownerPackage+"/.Control", "--es", "op", op)
+	if err == nil && strings.Contains(string(out), `data="mobile_v1_locked"`) {
+		return problem("device_locked", "management operation requires an unlocked device or a successful credential reset")
+	}
 	if err != nil || !strings.Contains(string(out), `data="mobile_v1_`+want+`"`) {
 		return problem("device_unavailable", "management check failed: "+op)
 	}
@@ -58,10 +61,17 @@ func accountCount(out string) (int, error) {
 	}
 	return 0, problem("device_unavailable", "incomplete account inventory")
 }
-func (d *drivers) inventory(ctx context.Context, serial string) (int, error) {
+func (d *drivers) primaryUser(ctx context.Context, serial string) error {
 	users, err := d.shell(ctx, serial, "pm", "list", "users")
 	if err != nil || strings.Count(string(users), "UserInfo{") != 1 || !strings.Contains(string(users), "UserInfo{0:") {
-		return 0, problem("unsupported", "management needs exactly one primary user")
+		return problem("unsupported", "management needs exactly one primary user")
+	}
+	return nil
+}
+
+func (d *drivers) inventory(ctx context.Context, serial string) (int, error) {
+	if err := d.primaryUser(ctx, serial); err != nil {
+		return 0, err
 	}
 	out, err := d.shell(ctx, serial, "dumpsys", "account")
 	if err != nil {
@@ -207,8 +217,7 @@ func (a androidLifecycle) reboot(ctx context.Context, s Session, managed bool) (
 		reason = "device reconnected but did not become ready after reboot"
 		// A secure credential may prevent the user from reaching RUNNING_UNLOCKED.
 		// Inspect it before waiting for that state, including during direct boot.
-		unlocked := read("am", "get-started-user-state", "0") == "RUNNING_UNLOCKED" || read("cmd", "user", "is-user-unlocked", "0") == "true"
-		if !unlocked {
+		if !d.userUnlocked(ctx, serial) {
 			if lock, err := d.readLock(ctx, serial); err == nil && lock.Keyguard == "secure" {
 				return nil, problem("device_locked", "device requires a PIN, pattern or password after reboot")
 			}
@@ -260,39 +269,77 @@ func (a androidLifecycle) reboot(ctx context.Context, s Session, managed bool) (
 	}
 }
 
-func (d *drivers) managedCheck(ctx context.Context, serial string, b Baseline, reset bool) error {
+func (d *drivers) userUnlocked(ctx context.Context, serial string) bool {
+	state, err := d.shell(ctx, serial, "am", "get-started-user-state", "0")
+	if err == nil && strings.TrimSpace(string(state)) == "RUNNING_UNLOCKED" {
+		return true
+	}
+	out, err := d.shell(ctx, serial, "cmd", "user", "is-user-unlocked", "0")
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+// Only management metadata is available reliably during Direct Boot. Never
+// interpret inaccessible account or file stores as empty.
+func (d *drivers) beginManagedClean(ctx context.Context, serial string) error {
 	if err := d.ownerCall(ctx, serial, "status", "ready"); err != nil {
 		return err
+	}
+	if err := d.primaryUser(ctx, serial); err != nil {
+		return err
+	}
+	if err := d.ownerCall(ctx, serial, "clear_lock", "ok"); err != nil {
+		return err
+	}
+	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	for !d.userUnlocked(wait, serial) {
+		if err := sleepCtx(wait, 500*time.Millisecond); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return problem("device_locked", "could not confirm user unlock after clearing the screen lock")
+		}
+	}
+	n, err := d.inventory(ctx, serial)
+	if err != nil || n == 0 {
+		return err
+	}
+	if err = d.ownerCall(ctx, serial, "remove_accounts", "ok"); err != nil {
+		return err
+	}
+	n, err = d.inventory(ctx, serial)
+	if err != nil {
+		return err
+	}
+	if n != 0 {
+		return problem("device_unavailable", "accounts remain after removal")
+	}
+	return nil
+}
+
+func (d *drivers) managedCheck(ctx context.Context, serial string, b Baseline) error {
+	if err := d.ownerCall(ctx, serial, "status", "ready"); err != nil {
+		return err
+	}
+	if !d.userUnlocked(ctx, serial) {
+		return problem("device_locked", "cannot verify locked storage")
 	}
 	n, err := d.inventory(ctx, serial)
 	if err != nil {
 		return err
 	}
-	if reset {
-		if err = d.ownerCall(ctx, serial, "clear_lock", "ok"); err != nil {
-			return err
-		}
-		if n > 0 {
-			if err = d.ownerCall(ctx, serial, "remove_accounts", "ok"); err != nil {
-				return err
-			}
-			n, err = d.inventory(ctx, serial)
-			if err != nil {
-				return err
-			}
+	for _, key := range baselineSettings {
+		if b.Settings[key] == "" {
+			return problem("device_unavailable", "incomplete managed settings inventory")
 		}
 	}
-	if !reset {
-		for _, key := range baselineSettings {
-			if b.Settings[key] == "" {
-				return problem("device_unavailable", "incomplete managed settings inventory")
-			}
-		}
+	if b.Settings["global adb_enabled"] != "1" {
+		return problem("device_unavailable", "managed USB debugging unavailable")
 	}
-	if !reset && !b.helperListed {
+	if !b.helperListed {
 		return problem("device_unavailable", "incomplete managed package inventory")
 	}
-	if n != 0 || (!reset && (b.Users != 1 || b.PhoneTime <= 0 || b.Lock == "" || b.Lock == "secure" || len(b.Accounts) > 0 || len(b.Settings) < len(baselineSettings))) {
+	if n != 0 || b.Users != 1 || b.PhoneTime <= 0 || b.Lock == "" || b.Lock == "secure" || len(b.Accounts) > 0 {
 		return problem("device_unavailable", "managed baseline incomplete, locked or contains accounts")
 	}
 	return nil
