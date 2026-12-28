@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.17.0 — 2026-12-28
+
+- Added private APK and IPA uploads through mobile_app for local and remote runners. Parts support retries. The runner verifies size and SHA-256, binds installs to the uploading session and removes files when it ends.
+- Upgrade the app and remote runner together. Managed Android qualification remains pending.
+
+## 0.16.0 — 2026-12-28
+
+- Added lifecycle capabilities, session-preserving reboot and an opt-in Android device-owner build. Hardware qualification is pending.
+- Redacted account identities and report failed app-data clears even when the baseline otherwise matches.
+- Added managed settings restoration, required app clears and post-clean checks. See LIFECYCLE.md.
+
 ## 0.15.0 — 2026-12-23
 
 Recordings

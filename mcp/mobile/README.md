@@ -356,7 +356,8 @@ ADB/Appium clients outside Mobile. Do not run other controllers concurrently.
 | `mobile_session` | open, list, get, renew, close, recover |
 | `mobile_observe` | Screenshot image content; optional UI source |
 | `mobile_action` | navigate, tap, swipe, text, key, tap_element, context |
-| `mobile_app` | install (artifact, store, beta), launch, stop, status, uninstall (confirm required) |
+| `mobile_device` | capabilities, prepare, release, baseline_capture, baseline_get, clean, verify_clean, wake, reboot |
+| `mobile_app` | upload_init, upload_part, upload_complete, upload_abort, install (artifact, store, beta), launch, stop, status, uninstall (confirm required) |
 | `mobile_stream` | Screenshot polling metadata |
 | `mobile_record` | start, stop, mark, get, list, delete, presets, upload |
 | `mobile_record_export` | Export a ready recording with a preset |
@@ -407,7 +408,31 @@ symlink escapes are rejected. Limit: 512 MiB. Android takes an APK, not an AAB;
 use [bundletool](https://developer.android.com/tools/bundletool) externally to
 prepare device APKs. iOS takes a device-compatible signed IPA, not a simulator
 `.app`. Mobile does not build, sign, re-sign or fetch arbitrary artifact URLs.
-Populate remote runner artifacts directly via your existing file-transfer tools.
+### Session-private uploads
+
+The same `mobile_app` calls work through the local app and an authenticated
+remote runner. Upgrade both ends to 0.17.0. Use the same exclusive session
+throughout. There are no shared filenames or download URLs for these uploads.
+
+1. Call `upload_init` with `session_id`, `filename`, `size_bytes` and the file's
+   hex `sha256`. Keep the returned `artifact_id`. Android accepts APKs and
+   physical iOS devices accept signed IPAs. The device validates signing.
+2. Call `upload_part` with `session_id`, `artifact_id`, byte `offset` starting at
+   zero and `content_base64`. Encode each part separately. Use at most 512 KiB
+   of source bytes per call. Choose smaller parts for slower links so each
+   request can arrive within the runner's 10-second read deadline. Retry the
+   same bytes at the same offset after a timeout. Use the returned offset for
+   the next part.
+3. Call `upload_complete` with both IDs. Mobile checks file size, digest and
+   archive layout before accepting an install. For `action=install`, pass
+   `session_id` and `artifact_id` in place of the shared `artifact` path.
+4. Call `upload_abort` with both IDs to discard an incomplete or completed
+   upload. The runner deletes the session directory on close, stop, expiry or
+   interrupted-session recovery. Cleanup failure keeps the lease reserved.
+
+Each session may reserve up to 16 files and 512 MiB total, including partial
+uploads. Do not put files intended for one session in the shared operator
+artifact directory.
 
 ### From the App Store, Play Store or TestFlight
 
@@ -500,6 +525,8 @@ refers to the phone itself.
 
 
 ## Shared phones: lock state, clean and stream owners
+
+See [Device lifecycle](LIFECYCLE.md) for capabilities, reboot and the optional managed Android preview. The following describes unmanaged devices.
 
 - Health and the baseline report the lock (`none`, `swipe`, `secure`).
   `mobile_device action=wake` wakes the phone and dismisses a lock screen

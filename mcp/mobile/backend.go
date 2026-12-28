@@ -111,6 +111,7 @@ func runCommand(ctx context.Context, name string, args ...string) ([]byte, error
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
 
 type drivers struct {
+	privateRoot  string
 	cfg          runnerConfig
 	command      commandFunc
 	commandInput func(context.Context, []byte, string, ...string) ([]byte, error)
@@ -748,6 +749,18 @@ func (d *drivers) installPath(raw string, v Device) (string, error) {
 	if e != nil {
 		return "", problem("invalid_argument", "artifact not found")
 	}
+	// Even an overly broad operator artifact directory must not expose session uploads.
+	if d.privateRoot != "" {
+		private, err := filepath.EvalSymlinks(d.privateRoot)
+		if err != nil {
+			return "", problem("setup_required", "private artifact root unavailable")
+		}
+		abs, _ := filepath.Abs(p)
+		private, _ = filepath.Abs(private)
+		if rel, err := filepath.Rel(private, abs); err != nil || filepath.IsLocal(rel) {
+			return "", problem("forbidden", "use artifact_id for session files")
+		}
+	}
 	rel, e := filepath.Rel(root, p)
 	if e != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", problem("invalid_argument", "artifact must be inside the configured artifact directory")
@@ -783,9 +796,16 @@ func (d *drivers) App(ctx context.Context, s Session, action string, args map[st
 		if source := str(args, "source"); source != "" && source != "artifact" {
 			return d.storeInstall(ctx, s, source, args)
 		}
-		p, e := d.installPath(str(args, "artifact"), s.Device)
-		if e != nil {
-			return nil, e
+		p, _ := ctx.Value(installArtifactKey{}).(string)
+		var e error
+		if p == "" {
+			if _, ok := args["artifact_id"]; ok {
+				return nil, problem("forbidden", "session artifact not resolved")
+			}
+			p, e = d.installPath(str(args, "artifact"), s.Device)
+			if e != nil {
+				return nil, e
+			}
 		}
 		ctx = withCommandLimit(ctx, installLimit)
 		if s.Device.Driver == driverXCTest {

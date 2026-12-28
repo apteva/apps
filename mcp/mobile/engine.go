@@ -15,6 +15,7 @@ import (
 )
 
 type deviceGate struct {
+	artifacts map[string]*sessionArtifact
 	mu        sync.Mutex
 	file      *os.File
 	sessionID string
@@ -59,6 +60,7 @@ func newEngine(db *sql.DB, dataDir string, d *drivers) (*engine, error) {
 	if dataDir == "" {
 		return nil, errors.New("Mobile requires a writable data directory")
 	}
+	d.privateRoot = filepath.Join(dataDir, "session-artifacts")
 	if d.cfg.LockDir == "" {
 		d.cfg.LockDir = defaultLockDir(dataDir)
 	}
@@ -68,7 +70,7 @@ func newEngine(db *sql.DB, dataDir string, d *drivers) (*engine, error) {
 	if d.cfg.ToolDir == "" {
 		d.cfg.ToolDir = filepath.Join(dataDir, "bin")
 	}
-	for _, dir := range []string{d.cfg.LockDir, d.cfg.ArtifactDir, filepath.Join(dataDir, "evidence"), filepath.Join(dataDir, "recordings")} {
+	for _, dir := range []string{d.privateRoot, d.cfg.LockDir, d.cfg.ArtifactDir, filepath.Join(dataDir, "evidence"), filepath.Join(dataDir, "recordings")} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return nil, err
 		}
@@ -236,6 +238,10 @@ func (e *engine) finishWait(ctx context.Context, s Session, g *deviceGate, statu
 	e.ops.cancelAll(s.ID)
 	e.streams.end(s.ID, status)
 	e.stopSessionRecordings(s.ID, recordingWait)
+	if err := e.discardArtifacts(g, s); err != nil {
+		_, _ = e.db.Exec("UPDATE mobile_sessions SET status='cleanup_failed',error='Session file cleanup failed' WHERE id=?", s.ID)
+		return err
+	}
 	if err := e.backend.Close(ctx, s); err != nil {
 		_, dbErr := e.db.Exec(`UPDATE mobile_sessions SET status='cleanup_failed',error=? WHERE id=?`, "Device cleanup failed; retrying before reuse", s.ID)
 		if dbErr != nil {
@@ -646,6 +652,9 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 			if g.sessionID != s.ID {
 				return nil, problem("device_unavailable", "a different session owns this device")
 			}
+			if err := e.discardArtifacts(g, s); err != nil {
+				return nil, err
+			}
 			if _, err = e.db.Exec(`UPDATE mobile_sessions SET status='closed',error='Operator confirmed orphan cleanup' WHERE id=?`, s.ID); err != nil {
 				return nil, err
 			}
@@ -702,10 +711,14 @@ func (e *engine) executeTool(ctx context.Context, pid, tool string, args map[str
 			limit = installLimit
 		}
 		return e.withSessionFor(ctx, limit, pid, str(args, "session_id"), func(ctx context.Context, s Session) (any, error) {
-			return e.backend.App(ctx, s, str(args, "action"), args)
+			return e.sessionApp(ctx, s, args)
 		})
 	case "mobile_device":
-		return e.withSession(ctx, pid, str(args, "session_id"), func(ctx context.Context, s Session) (any, error) {
+		limit := time.Minute
+		if longLifecycle(tool, args) {
+			limit = lifecycleTimeout
+		}
+		return e.withSessionFor(ctx, limit, pid, str(args, "session_id"), func(ctx context.Context, s Session) (any, error) {
 			return e.deviceTool(ctx, s, args)
 		})
 	case "mobile_stream":

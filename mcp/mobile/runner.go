@@ -104,6 +104,9 @@ func (r *remote) Execute(ctx context.Context, pid, tool string, args map[string]
 		body["allowed_devices"] = access.list()
 	}
 	limit := r.client.Timeout
+	if longLifecycle(tool, args) {
+		limit = lifecycleTimeout + time.Minute
+	}
 	if isFileInstall(tool, args) {
 		limit = installLimit + time.Minute
 	}
@@ -197,7 +200,7 @@ func runnerHandler(e *engine, token string) http.Handler {
 		if req.AllowedDevices != nil {
 			ctx = withDeviceAccess(ctx, accessFromList(*req.AllowedDevices))
 		}
-		if isFileInstall(req.Tool, req.Args) {
+		if longLifecycle(req.Tool, req.Args) || isFileInstall(req.Tool, req.Args) {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(installLimit + 30*time.Second))
 		}
 		v, err := e.Execute(ctx, req.ProjectID, req.Tool, req.Args)
