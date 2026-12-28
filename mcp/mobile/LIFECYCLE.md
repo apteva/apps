@@ -15,7 +15,7 @@ prepare request. Management is an operator function. Restrict
 access to Mobile accordingly. Projects with limited device grants cannot prepare
 or release devices. Existing baselines from other projects block enrollment.
 
-1. Upgrade both the app and remote runner to 0.17.1. Open a session and call
+1. Upgrade both the app and remote runner to 0.17.2. Open a session and call
    `mobile_device` with `action=system_apps` before enrollment. This read-only
    operation requires Android ADB and works on an unmanaged phone.
 
@@ -31,8 +31,9 @@ or release devices. Existing baselines from other projects block enrollment.
    match. See `unavailable_roles` for queries the device could not answer.
    Discovery never changes configuration. Review each package before clearing
    it, especially system services and apps with separate data providers.
-2. On the runner, allow only reviewed package IDs in `clean_system_apps`
-   (runner flag `-clean-system-apps`). Set a default browser and language.
+2. Allow only reviewed package IDs. The remote runner uses its own
+   `-clean-system-apps` flag. The app setting `clean_system_apps` applies
+   only to local devices. Set a default browser and language.
    Use `prepare` with `confirm=true` on an account-free, credential-free phone.
    Pass an optional `clear_data` list of required system apps. This persists
    across sessions. An explicit empty list removes the requirement on prepare.
@@ -74,6 +75,25 @@ keyboard history, VPN, network, language, default browser, admin privileges
 and recovery from a lost ADB connection on each model. Do not assume a helper
 can restore disabled debugging. Record elapsed reset time and repeat after
 reboot. Devices without management retain the existing baseline comparison.
+
+## Reboot
+
+Upgrade the runner and app together. The runner handles reconnects. Call
+`mobile_device` with `action=reboot` and the current `session_id`. The session
+and video can pause while the phone restarts. Mobile checks for a new boot,
+an unlocked phone, a ready helper on managed devices and an active session
+before returning `ready=true`. You can immediately call `verify_clean`.
+The four-minute limit covers the entire action, including cleanup when using
+`reboot_after_clean`. An earlier caller deadline still applies.
+
+- `device_locked` requires operator intervention. Do not retry automatically.
+- `device_unavailable` with “did not reconnect after reboot” means Mobile could
+  not confirm reconnection. Check connectivity and session status before a
+  single retry. Wireless debugging can turn off on restart and require USB.
+- `session_stopped` means stop or close interrupted the reboot. Do not retry.
+
+Validate reboot over USB and each intended wireless connection on the target
+model before relying on unattended resets.
 
 ## Maintaining the signed helper
 

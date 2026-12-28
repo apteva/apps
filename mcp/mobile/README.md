@@ -541,8 +541,11 @@ The following describes unmanaged devices.
   pairings, VPN state, users, app permissions and lock state.
   `clean(confirm=true)` undoes what it can and returns `not_undone` for the
   rest (a PIN, pairings, extra users); `clean` is true only when nothing is
-  left. List system apps whose data clean may clear in `clean_system_apps`. On a
-  shared phone, what other projects' baselines recorded is kept.
+  left. Use `clean_system_apps` for local devices. For remote devices, the
+  runner's `-clean-system-apps` flag controls which system apps may be cleared.
+  On a shared phone, what other projects' baselines recorded is kept.
+- Upgrade Mobile and its runner together. After a successful `reboot` the same
+  session is active and ready for `verify_clean`. See [reboot errors](LIFECYCLE.md#reboot).
 - `mobile_stream owner=<subject_type>:<subject_id>` (or `operator:<id>`) binds
   a live-video link to one viewer; others are refused with close code 4003.
 

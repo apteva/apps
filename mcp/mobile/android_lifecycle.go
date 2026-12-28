@@ -162,8 +162,8 @@ func (a androidLifecycle) enroll(ctx context.Context, s Session, args map[string
 	return map[string]any{"prepared": true, "baseline_required": true}, err
 }
 
-func (d *drivers) reboot(ctx context.Context, s Session, managed bool) (any, error) {
-	serial := s.Device.UDID
+func (a androidLifecycle) reboot(ctx context.Context, s Session, managed bool) (any, error) {
+	d, serial := a.drivers, s.Device.UDID
 	read := func(args ...string) string {
 		out, err := d.shell(ctx, serial, args...)
 		if err != nil {
@@ -176,22 +176,84 @@ func (d *drivers) reboot(ctx context.Context, s Session, managed bool) (any, err
 	if len(old) != 36 {
 		return nil, problem("device_unavailable", "cannot verify boot identity")
 	}
+	transport, lastDrop := a.health.connection(serial)
+	finish, err := a.ops.beginReboot(s.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if _, err := d.adb(ctx, serial, "reboot"); err != nil {
 		return nil, problem("device_unavailable", "reboot failed")
 	}
+
+	reason := "did not reconnect after reboot"
 	for {
-		select {
-		case <-ctx.Done():
-			return nil, problem("device_unavailable", "timed out waiting for unlocked device")
-		case <-time.After(2 * time.Second):
+		if err := sleepCtx(ctx, 2*time.Second); err != nil {
+			if ctx.Err() == context.Canceled {
+				return nil, ctx.Err()
+			}
+			return nil, problem("device_unavailable", reason)
 		}
-		if b := boot(); len(b) != 36 || b == old || read("getprop", "sys.boot_completed") != "1" || (read("am", "get-started-user-state", "0") != "RUNNING_UNLOCKED" && read("cmd", "user", "is-user-unlocked", "0") != "true") {
+		if s.ExpiresAt <= time.Now().Unix() {
+			return nil, problem("session_expired", "session expired during reboot")
+		}
+		if b := boot(); len(b) != 36 || b == old {
+			reason = "did not reconnect after reboot"
+			continue
+		}
+		reason = "device reconnected but did not become ready after reboot"
+		// A secure credential may prevent the user from reaching RUNNING_UNLOCKED.
+		// Inspect it before waiting for that state, including during direct boot.
+		unlocked := read("am", "get-started-user-state", "0") == "RUNNING_UNLOCKED" || read("cmd", "user", "is-user-unlocked", "0") == "true"
+		if !unlocked {
+			if lock, err := d.readLock(ctx, serial); err == nil && lock.Keyguard == "secure" {
+				return nil, problem("device_locked", "device requires a PIN, pattern or password after reboot")
+			}
+			continue
+		}
+		if read("getprop", "sys.boot_completed") != "1" {
 			continue
 		}
 		if _, err := d.wake(ctx, serial); err != nil {
+			if errorCode(err) == "device_locked" {
+				// A slow, nonsecure lock screen can also time out in wake.
+				if lock, probeErr := d.readLock(ctx, serial); probeErr == nil && lock.Keyguard == "secure" {
+					return nil, err
+				}
+			}
 			continue
 		}
 		if managed && d.ownerCall(ctx, serial, "status", "ready") != nil {
+			reason = "management helper did not become ready after reboot"
+			continue
+		}
+		if d.cfg.PresenceInterval > 0 {
+			listing := a.health.refresh(ctx)[serial]
+			_, drop := a.health.connection(serial)
+			// A stale pre-reboot transport can still be listed briefly. Wait
+			// for a changed ID or an observed disconnect when IDs are available.
+			if listing.state != "device" || (transport != "" && listing.transport == transport && lastDrop == drop) {
+				reason = "did not reconnect after reboot"
+				continue
+			}
+		}
+		current, err := a.session(s.ProjectID, s.ID)
+		if err != nil {
+			return nil, err
+		}
+		if current.Status == "paused" {
+			continue
+		}
+		if current.Status != "active" || a.ops.isStopping(s.ID) {
+			return nil, problem("session_stopped", "session ended during reboot")
+		}
+		if current.ExpiresAt <= time.Now().Unix() {
+			return nil, problem("session_expired", "session expired during reboot")
+		}
+		if ctx.Err() != nil {
 			continue
 		}
 		return map[string]any{"ready": true, "session_id": s.ID}, nil

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.17.2 — 2026-12-28
+
+- Reboot now survives the expected ADB disconnect and waits for the same session to resume. This also applies to the reboot phase of managed cleanup.
+- Stop and close interrupt reboot. A secure lock returns `device_locked`, a reconnect timeout returns `device_unavailable`, and an interrupted session returns `session_stopped`.
+- Upgrade the app and runner together. Remote runners use `-clean-system-apps`. The call format and database schema are unchanged.
+
 ## 0.17.1 — 2026-12-28
 
 - Managed cleanup reads settings again after app and file cleanup, restores defaults and verifies the result.

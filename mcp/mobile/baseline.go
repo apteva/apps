@@ -95,7 +95,7 @@ func (e androidLifecycle) execute(ctx context.Context, s Session, args map[strin
 	}
 	switch action {
 	case "reboot":
-		return e.drivers.reboot(ctx, s, managed)
+		return e.reboot(ctx, s, managed)
 	case "baseline_capture":
 		b, err := e.drivers.captureBaseline(ctx, s.Device.UDID)
 		if err != nil {
@@ -193,9 +193,12 @@ func (e androidLifecycle) execute(ctx context.Context, s Session, args map[strin
 			args = map[string]any{"clear_data": apps}
 		}
 		out, err := e.drivers.cleanPhone(ctx, s.Device.UDID, b, args)
+		if ctx.Err() != nil {
+			return nil, problem("device_unavailable", "cleanup interrupted before verification")
+		}
 		if report, ok := out.(map[string]any); ok && managed && err == nil && report["clean"] == true {
 			if rebootAfter {
-				if _, err = e.drivers.reboot(ctx, s, true); err != nil {
+				if _, err = e.reboot(ctx, s, true); err != nil {
 					return nil, err
 				}
 				after, err := e.drivers.captureBaselineSince(ctx, s.Device.UDID, b.PhoneTime)
