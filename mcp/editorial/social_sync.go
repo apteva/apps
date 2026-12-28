@@ -94,8 +94,44 @@ func socialPublishedURL(target map[string]any) string {
 	return ""
 }
 
-// Caller holds writes. Re-read after Social responds to detect a concurrent rebind.
+const socialFailureFallback = "Social reports that this delivery failed. Open the post in Social for details."
+
+// socialFailure asks Social why a delivery failed. The compact list the sync
+// reads leaves diagnostics out, so this is one extra read-only call, made only
+// when a release turns failed. Call it without holding writes.
+func (a *App) socialFailure(ctx *sdk.AppCtx, r Release, post map[string]any) string {
+	if r.Status == "failed" && r.Error != "" {
+		return ""
+	}
+	target, err := socialReleaseTarget(r, post)
+	if err != nil || str(target, "status") != "failed" {
+		return ""
+	}
+	var out map[string]any
+	args := map[string]any{"post_id": r.ExternalID, "target_id": number(target, "id")}
+	if err = ctx.PlatformAPI().CallAppResult("social", "post_delivery_inspect", args, &out); err != nil {
+		return socialFailureFallback
+	}
+	raw, _ := json.Marshal(out["targets"])
+	var targets []map[string]any
+	if json.Unmarshal(raw, &targets) == nil {
+		for _, t := range targets {
+			if number(t, "id") == number(target, "id") {
+				if reason := strings.TrimSpace(str(t, "last_error")); reason != "" {
+					return reason
+				}
+			}
+		}
+	}
+	return socialFailureFallback
+}
+
 func (a *App) syncSocialRelease(ctx *sdk.AppCtx, original Release, post map[string]any) (Release, bool, error) {
+	return a.syncSocialReleaseWith(ctx, original, post, "")
+}
+
+// Caller holds writes. Re-read after Social responds to detect a concurrent rebind.
+func (a *App) syncSocialReleaseWith(ctx *sdk.AppCtx, original Release, post map[string]any, failure string) (Release, bool, error) {
 	pid := ctx.CurrentProject()
 	r, err := readRelease(ctx.AppDB(), pid, original.ID)
 	if err != nil {
@@ -136,11 +172,18 @@ func (a *App) syncSocialRelease(ctx *sdk.AppCtx, original Release, post map[stri
 	case "failed", "cancelled":
 		if r.Status != "published" {
 			patch["status"] = status
+			if status == "failed" && failure != "" {
+				patch["error"] = failure
+			}
 		}
 	case "pending", "scheduled":
 		if str(post, "status") == "scheduled" && r.Status != "published" {
 			patch["status"] = "scheduled"
 		}
+	}
+	// An error describes the last attempt; a delivery that moved on has none.
+	if next, ok := patch["status"]; ok && next != "failed" && r.Error != "" {
+		patch["error"] = ""
 	}
 	snapshot := map[string]any{"post_id": r.ExternalID, "target_id": number(target, "id"), "social_account_id": number(target, "social_account_id"), "platform": str(target, "platform"), "status": status, "post_status": str(post, "status"), "native_post_id": str(target, "platform_post_id"), "url": socialPublishedURL(target), "published_at": socialPublishedTime(target)}
 	results := mergeResultObject(mergeResultObject(r.Results, post), map[string]any{"social_delivery": snapshot})
@@ -167,6 +210,25 @@ func (a *App) syncSocialParent(ctx *sdk.AppCtx, itemID int64) error {
 	return err
 }
 
+// socialSettleAfter is how long a published post is still re-read, long enough
+// for the platform to report its link and real publication time.
+const socialSettleAfter = 7 * 24 * time.Hour
+
+// socialSettled says a delivery is old news: published, already read back once,
+// and past the settling period. Refresh results still re-reads it on request.
+func socialSettled(r Release, now time.Time) bool {
+	if r.Status != "published" || r.SyncedAt == "" {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339, r.PublishedAt)
+	if err != nil {
+		if at, err = time.Parse(time.RFC3339, r.UpdatedAt); err != nil {
+			return false
+		}
+	}
+	return now.Sub(at) > socialSettleAfter
+}
+
 func (a *App) runSocialSync(runCtx context.Context, ctx *sdk.AppCtx) error {
 	if strings.TrimSpace(ctx.CurrentProject()) == "" || boundApp(ctx, "social") != nil {
 		return nil
@@ -189,6 +251,9 @@ func (a *App) runSocialSync(runCtx context.Context, ctx *sdk.AppCtx) error {
 		}
 		if err != nil {
 			break
+		}
+		if socialSettled(r, a.clock()) {
+			continue
 		}
 		releases = append(releases, r)
 		wanted[r.ExternalID] = true
@@ -214,8 +279,9 @@ func (a *App) runSocialSync(runCtx context.Context, ctx *sdk.AppCtx) error {
 		if post == nil {
 			continue
 		}
+		failure := a.socialFailure(ctx, r, post)
 		a.writes.Lock()
-		saved, changed, syncErr := a.syncSocialRelease(ctx, r, post)
+		saved, changed, syncErr := a.syncSocialReleaseWith(ctx, r, post, failure)
 		if syncErr == nil {
 			if changed {
 				a.emitRelease(ctx, ctx.CurrentProject(), "release.refreshed", saved)

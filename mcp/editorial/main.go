@@ -71,7 +71,7 @@ func (a *App) HTTPRoutes() []sdk.Route {
 		w.Header().Set("Content-Type", "image/svg+xml")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		w.Write(iconSVG)
-	}}, {Method: "GET", Pattern: "/mobile/calendar-summary", Handler: a.mobileCalendarSummary}, {Pattern: "/items", Handler: a.http}, {Pattern: "/items/", Handler: a.http}, {Pattern: "/releases", Handler: a.http}, {Pattern: "/releases/", Handler: a.http}, {Pattern: "/settings", Handler: a.http}, {Pattern: "/integrations", Handler: a.http}, {Pattern: "/calendar", Handler: a.http}, {Pattern: "/attention", Handler: a.http}, {Pattern: "/cleanup", Handler: a.http}}
+	}}, {Method: "GET", Pattern: "/mobile/calendar-summary", Handler: a.mobileCalendarSummary}, {Pattern: "/items", Handler: a.http}, {Pattern: "/items/", Handler: a.http}, {Pattern: "/releases", Handler: a.http}, {Pattern: "/releases/", Handler: a.http}, {Pattern: "/settings", Handler: a.http}, {Pattern: "/integrations", Handler: a.http}, {Pattern: "/calendar", Handler: a.http}, {Pattern: "/attention", Handler: a.http}, {Pattern: "/cleanup", Handler: a.http}, {Pattern: "/brands/", Handler: a.http}}
 }
 func str(m map[string]any, k string) string { v, _ := m[k].(string); return v }
 func number(m map[string]any, k string) int64 {
@@ -393,16 +393,17 @@ func (a *App) releasePayload(ctx *sdk.AppCtx, pid string, r Release) map[string]
 }
 
 // Archiving is what removes an item from every calendar, so it gets its own
-// topic rather than hiding inside the general update stream.
-func itemTopic(patch map[string]any) string {
-	archived, ok := patch["archived"].(bool)
-	if !ok {
-		return "content.updated"
-	}
-	if archived {
+// topic rather than hiding inside the general update stream. The stored state
+// decides, not the patch: a client that sends archived=false along with an
+// ordinary edit has restored nothing.
+func itemTopic(before, after ItemData) string {
+	switch {
+	case after.Archived && !before.Archived:
 		return "content.archived"
+	case before.Archived && !after.Archived:
+		return "content.restored"
 	}
-	return "content.restored"
+	return "content.updated"
 }
 
 // dispatch turns a missing row into a not-found error that names the record.
@@ -588,11 +589,18 @@ func (a *App) dispatchOp(ctx *sdk.AppCtx, op string, args map[string]any) (any, 
 			return nil, e
 		}
 		if op == "items_update" {
+			before, e := readItem(db, pid, id)
+			if e != nil {
+				return nil, e
+			}
 			i, e := saveItem(db, pid, id, revision, patch)
 			if e != nil {
 				return i, e
 			}
-			a.emitItem(ctx, pid, itemTopic(patch), i)
+			a.emitItem(ctx, pid, itemTopic(before.ItemData, i.ItemData), i)
+			if before.Status != "published" && i.Status == "published" {
+				a.emitItem(ctx, pid, "content.published", i)
+			}
 			return withHints(presentedItem(db, pid, i))
 		}
 		r, e := saveRelease(db, pid, id, 0, revision, patch, false)

@@ -211,6 +211,30 @@ const blankRelease = (id: number, channel: string): Release => ({
 const pick = <T extends object>(value: T, keys: readonly (keyof T)[]) =>
   Object.fromEntries(keys.map((k) => [k, value[k]]));
 
+// Compares stored values whatever their key order, so a server round trip of a
+// custom-field object never reads as an edit.
+const stable = (v: unknown): string =>
+  JSON.stringify(v, (_, x) =>
+    x && typeof x === "object" && !Array.isArray(x)
+      ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1)))
+      : x,
+  ) ?? "";
+type Values = Record<string, unknown>;
+// Three-way merge of an open form with a newer server version. Fields only one
+// side changed merge by themselves; a field both changed differently is a
+// conflict and keeps the user's value until they choose.
+export function mergeEdits(base: Values, mine: Values, theirs: Values, keys: readonly string[]) {
+  const values: Values = {};
+  const conflicts: string[] = [];
+  for (const k of keys) {
+    const edited = stable(mine[k]) !== stable(base[k]);
+    values[k] = edited ? mine[k] : theirs[k];
+    if (edited && stable(theirs[k]) !== stable(base[k]) && stable(theirs[k]) !== stable(mine[k]))
+      conflicts.push(k);
+  }
+  return { values, conflicts };
+}
+
 type Dated = { planned_at: string; effective_planned_at?: string };
 type ChannelRelease = Pick<Release, "item_id" | "channel" | "planned_at" | "status" | "archived">;
 // The date a post actually lands on. Older servers don't send the computed
@@ -458,17 +482,31 @@ function Planner({ appName, installId, projectId }: Props) {
         },
       );
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Request failed");
+      if (!res.ok)
+        throw Object.assign(new Error(data.error || "Request failed"), { status: res.status });
       return data;
     },
     [appName, installId, projectId],
   );
-  const load = useCallback(async () => {
+  // One post changed: put it in place instead of reloading every page.
+  const touched = useRef(0);
+  const upsert = useCallback((item: Item, itsReleases?: Release[]) => {
+    touched.current++;
+    setItems((all) =>
+      all.some((i) => i.id === item.id)
+        ? all.map((i) => (i.id === item.id ? item : i))
+        : [item, ...all],
+    );
+    if (itsReleases)
+      setReleases((all) => [...all.filter((r) => r.item_id !== item.id), ...itsReleases]);
+  }, []);
+  const load = useCallback(async (): Promise<void> => {
     const current = ++seq.current;
+    const before = touched.current;
     setLoading(true);
     try {
       const [s, first] = await Promise.all([
-        api("/settings"),
+        api("/settings?profiles=summary"),
         api("/items?archived=all&limit=500"),
       ]);
       const all: Item[] = [...first.items],
@@ -480,6 +518,8 @@ function Planner({ appName, installId, projectId }: Props) {
         rs.push(...p.releases);
         offset += p.items.length;
       }
+      // A save landed while the pages were loading; they may predate it.
+      if (seq.current === current && touched.current !== before) return await load();
       if (seq.current === current) {
         setItems(all);
         setReleases(rs);
@@ -775,7 +815,7 @@ function Planner({ appName, installId, projectId }: Props) {
         <main className="main" aria-busy={loading}>
           {view === "settings" ? (
             settings && (
-              <SettingsView settings={settings} api={api} onSaved={load} />
+              <SettingsLoader api={api} onSaved={load} />
             )
           ) : !items.length && !loading ? (
             <Empty title="Plan your first piece of content">
@@ -908,7 +948,12 @@ function Planner({ appName, installId, projectId }: Props) {
                       <Button
                         quiet
                         onClick={() =>
-                          settings && open({ ...blank(settings), status: s })
+                          settings &&
+                          open({
+                            ...blank(settings),
+                            brand_id: brand === "unassigned" ? "" : brand,
+                            status: s,
+                          })
                         }
                       >
                         + Add content
@@ -1034,11 +1079,11 @@ function Planner({ appName, installId, projectId }: Props) {
               setPendingSelection(null);
             }}
             onClose={() => open(null)}
-            onSaved={async (i) => {
+            onSaved={(i) => {
               setSelected(i);
-              await load();
+              upsert(i);
             }}
-            onReleasesChanged={load}
+            onDetail={upsert}
           />
         )}
       </div>
@@ -1255,6 +1300,14 @@ function DateField({
     </div>
   );
 }
+const fieldNames: Record<string, string> = {
+  body: "the post text",
+  brand_id: "brand",
+  planned_at: "publication date",
+  fields: "custom fields",
+  sources: "source links",
+  attachments: "attachment links",
+};
 function Inspector({
   item,
   settings,
@@ -1265,7 +1318,7 @@ function Inspector({
   onDiscard,
   onClose,
   onSaved,
-  onReleasesChanged,
+  onDetail,
 }: {
   item: Item;
   settings: Settings;
@@ -1275,8 +1328,8 @@ function Inspector({
   onKeep: () => void;
   onDiscard: () => void;
   onClose: () => void;
-  onSaved: (i: Item) => Promise<void>;
-  onReleasesChanged: () => Promise<void>;
+  onSaved: (i: Item) => void;
+  onDetail: (i: Item, releases: Release[]) => void;
 }) {
   const [draft, setDraft] = useState(item),
     [tab, setTab] = useState<"post" | "channels" | "media" | "history">("post"),
@@ -1305,12 +1358,10 @@ function Inspector({
     [hints, setHints] = useState<string[]>(item.hints || []),
     [refreshing, setRefreshing] = useState(false);
   const { projectId } = useMediaScope();
-  // Server media (missing flags, snapshots) replaces the draft's only while
-  // the user has not edited media since the last save.
-  const mediaTouched = useRef(false);
-  // The last status the server reported, so a settle (all channels published)
-  // can update the header without clobbering a status the user is editing.
-  const serverStatus = useRef(item.status);
+  // The server version this form started from. Edits are measured against it,
+  // so a newer version merges in instead of being overwritten.
+  const base = useRef<Item>(item);
+  const [conflict, setConflict] = useState<{ theirs: Item; keys: string[] } | null>(null);
   const mark = () => {
     setChanged(true);
     dirty(true);
@@ -1320,28 +1371,88 @@ function Inspector({
     mark();
     setDraft((d) => ({ ...d, [k]: v }));
   };
+  const comparable = (i: Item): Values => ({
+    ...pick(i, itemKeys),
+    brand_id: i.brand_id || "",
+    media: writableMedia(i.media || []),
+  });
+  // What the form says now. Two custom fields sharing a name cannot be saved.
+  const formValues = (strict: boolean): Values => {
+    const customFields: Record<string, unknown> = {};
+    for (const f of fields) {
+      const key = f.key.trim();
+      if (strict && (!key || Object.hasOwn(customFields, key)))
+        throw new Error("Custom fields need unique, nonempty names.");
+      try {
+        customFields[key] = JSON.parse(f.value);
+      } catch {
+        customFields[key] = f.value;
+      }
+    }
+    return {
+      ...comparable(draft),
+      sources: lines(sourceText),
+      attachments: lines(attachmentText),
+      tags: split(tagText),
+      fields: customFields,
+    };
+  };
+  const latest = useRef(formValues);
+  latest.current = formValues;
+  // Shows values in the form, on top of a server version. Text boxes already
+  // holding the same value are left alone, so typing is never reformatted.
+  const show = (server: Item, values: Values) => {
+    const now = latest.current(false);
+    const differs = (k: string) => stable(now[k]) !== stable(values[k]);
+    if (differs("sources")) setSourceText((values.sources as string[]).join("\n"));
+    if (differs("attachments")) setAttachmentText((values.attachments as string[]).join("\n"));
+    if (differs("tags")) setTagText((values.tags as string[]).join(", "));
+    if (differs("fields"))
+      setFields(
+        Object.entries(values.fields as object).map(([key, value]) => ({ key, value: JSON.stringify(value) })),
+      );
+    // Media reads carry flags and attachment entries the form never writes.
+    const sameMedia = stable(values.media) === stable(writableMedia(server.media || []));
+    setDraft((d) => ({
+      ...server,
+      ...values,
+      media: sameMedia ? server.media : d.media,
+    }) as Item);
+  };
+  const receive = useCallback((theirs: Item) => {
+    const mine = latest.current(false);
+    const { values, conflicts } = mergeEdits(comparable(base.current), mine, comparable(theirs), itemKeys);
+    if (conflicts.length) {
+      setConflict({ theirs, keys: conflicts });
+      return false;
+    }
+    setConflict(null);
+    base.current = theirs;
+    show(theirs, values);
+    return true;
+  }, []);
+  const resolve = (useTheirs: boolean) => {
+    if (!conflict) return;
+    const theirs = comparable(conflict.theirs);
+    const { values } = mergeEdits(comparable(base.current), latest.current(false), theirs, itemKeys);
+    if (useTheirs) for (const k of conflict.keys) values[k] = theirs[k];
+    base.current = conflict.theirs;
+    show(conflict.theirs, values);
+    setConflict(null);
+  };
   const read = useCallback(async () => {
-    if (!item.id) return;
+    if (!item.id) return true;
     try {
       const d = await api(`/items/${item.id}`);
       setDetail(d);
-      const fresh: Item | undefined = d.item;
-      if (fresh) {
-        setDraft((x) => ({
-          ...x,
-          revision: fresh.revision,
-          effective_planned_at: fresh.effective_planned_at,
-          status: x.status === serverStatus.current ? fresh.status : x.status,
-          ...(mediaTouched.current || fresh.media === undefined
-            ? {}
-            : { media: fresh.media, cover: fresh.cover }),
-        }));
-        serverStatus.current = fresh.status;
-      }
+      if (!d.item) return true;
+      onDetail(d.item, d.releases);
+      return receive(d.item);
     } catch (e) {
       setError((e as Error).message);
+      return false;
     }
-  }, [api, item.id]);
+  }, [api, item.id, onDetail, receive]);
   useEffect(() => {
     read();
   }, [read]);
@@ -1349,45 +1460,41 @@ function Inspector({
     setBusy(true);
     setError("");
     try {
-      const customFields: Record<string, unknown> = {};
-      for (const f of fields) {
-        if (!f.key.trim() || Object.hasOwn(customFields, f.key.trim()))
-          throw new Error("Custom fields need unique, nonempty names.");
-        try {
-          customFields[f.key.trim()] = JSON.parse(f.value);
-        } catch {
-          customFields[f.key.trim()] = f.value;
-        }
+      const values = formValues(true);
+      if (archived !== undefined) values.archived = archived;
+      const stored = comparable(base.current);
+      // Only edited fields travel, so a save never repeats an old value.
+      const patch = draft.id
+        ? Object.fromEntries(Object.entries(values).filter(([k, v]) => stable(v) !== stable(stored[k])))
+        : values;
+      if (draft.id && !Object.keys(patch).length) {
+        setChanged(false);
+        dirty(false);
+        setNotice("Nothing to save");
+        return;
       }
-      const patch = {
-        ...pick(draft, itemKeys),
-        sources: lines(sourceText),
-        attachments: lines(attachmentText),
-        tags: split(tagText),
-        fields: customFields,
-        archived: archived ?? draft.archived,
-        media: draft.media === undefined ? undefined : writableMedia(draft.media),
-      };
+      const wasApproved = base.current.approval === "approved";
       const saved: Item = await api(
         draft.id ? `/items/${draft.id}` : "/items",
         draft.id ? "PATCH" : "POST",
-        draft.id ? { revision: draft.revision, patch } : patch,
+        draft.id ? { revision: base.current.revision, patch } : patch,
       );
-      setDraft(saved);
+      base.current = saved;
+      show(saved, comparable(saved));
       setHints(saved.hints || []);
-      mediaTouched.current = false;
-      serverStatus.current = saved.status;
       setChanged(false);
       dirty(false);
       setNotice(
-        saved.approval === "pending" && draft.approval === "approved"
+        saved.approval === "pending" && wasApproved
           ? "Content changed. Approval reset to pending."
           : "Saved",
       );
-      await onSaved(saved);
+      onSaved(saved);
       await read();
     } catch (e) {
-      setError((e as Error).message);
+      if ((e as { status?: number }).status === 409) {
+        if (await read()) setError("Someone else changed this content. Their changes were added to yours; check and save again.");
+      } else setError((e as Error).message);
     } finally {
       setBusy(false);
     }
@@ -1396,7 +1503,6 @@ function Inspector({
   const released = async (out?: { warnings?: string[] }) => {
     setWarnings(out?.warnings || []);
     await read();
-    await onReleasesChanged();
   };
   const releaseAction = async (f: () => Promise<{ warnings?: string[] }>) => {
     setBusy(true);
@@ -1434,7 +1540,6 @@ function Inspector({
           .filter((l) => !gone.some((g) => g.url === l.trim()))
           .join("\n"),
       );
-    mediaTouched.current = true;
     set("media", next);
   };
   const refreshMedia = async () => {
@@ -1518,6 +1623,19 @@ function Inspector({
       {error && (
         <div className="error" role="alert">
           {error}
+        </div>
+      )}
+      {conflict && (
+        <div className="discard" role="alert">
+          <p>
+            Someone else also changed{" "}
+            {conflict.keys.map((k) => fieldNames[k] || label(k).toLowerCase()).join(", ")}. Which version
+            should stay?
+          </p>
+          <div className="row" style={{ marginTop: 8 }}>
+            <Button onClick={() => resolve(true)}>Use theirs</Button>
+            <Button onClick={() => resolve(false)}>Keep mine</Button>
+          </div>
         </div>
       )}
       <div className="inspector-body">
@@ -1965,7 +2083,7 @@ function Inspector({
         </span>
         <Button
           primary
-          disabled={busy || !draft.title.trim()}
+          disabled={busy || !!conflict || !draft.title.trim()}
           onClick={() => save()}
         >
           Save content
@@ -2346,6 +2464,27 @@ function ReleaseEditor({
         </p>
       )}
     </div>
+  );
+}
+// Brand profiles are long, so the panel lists brands without them. Editing
+// needs the full text, read only when Settings opens.
+function SettingsLoader({ api, onSaved }: { api: API; onSaved: () => Promise<void> }) {
+  const [settings, setSettings] = useState<Settings | null>(null),
+    [error, setError] = useState("");
+  useEffect(() => {
+    let off = false;
+    api("/settings")
+      .then((s) => !off && setSettings({ ...s, brands: s.brands || [] }))
+      .catch((e) => !off && setError((e as Error).message));
+    return () => {
+      off = true;
+    };
+  }, [api]);
+  if (error) return <div className="error" role="alert">{error}</div>;
+  return settings ? (
+    <SettingsView settings={settings} api={api} onSaved={onSaved} />
+  ) : (
+    <p className="pad muted">Loading settings…</p>
   );
 }
 function SettingsView({

@@ -12,6 +12,7 @@ const {
   calendarEntries,
   effectiveDate,
   isUnscheduled,
+  mergeEdits,
   panelView,
   readableResults,
   releaseTone,
@@ -439,4 +440,74 @@ test("channels use the post media unless they pick their own", async () => {
   await click(buttons("Save channel")[0]);
   patch = calls.filter((c) => c.method === "PATCH" && c.url.includes("/releases/10")).pop();
   expect(JSON.parse(patch!.body!).patch.media).toEqual([{ url: "https://cdn.test/a.jpg", role: "asset", kind: "image" }]);
+});
+
+const patches = (calls: { url: string; method: string; body?: string }[]) =>
+  calls.filter((c) => c.method === "PATCH" && c.url.includes("/items/1")).map((c) => JSON.parse(c.body!));
+const bodyBox = () => document.querySelector("textarea.brief") as unknown as HTMLTextAreaElement;
+const ownerBox = () =>
+  [...document.querySelectorAll(".inspector label.field")].find((l) => l.textContent?.startsWith("Owner"))!.querySelector("input")!;
+
+test("merging keeps both sides' edits and reports only real conflicts", () => {
+  const base = { a: 1, b: 1, c: 1, d: { x: 1, y: 2 } };
+  const out = mergeEdits(base, { ...base, a: 2, c: 2 }, { a: 1, b: 3, c: 4, d: { y: 2, x: 1 } }, ["a", "b", "c", "d"]);
+  expect(out.values).toEqual({ a: 2, b: 3, c: 2, d: { x: 1, y: 2 } });
+  expect(out.conflicts).toEqual(["c"]);
+  expect(mergeEdits(base, { ...base, a: 5 }, { ...base, a: 5 }, ["a"]).conflicts).toEqual([]);
+});
+
+test("opening a post shows the server's version, and a save sends only the edit", async () => {
+  const items = [item({ body: "OLD" })];
+  const calls = await mountPanel(items, []);
+  // An agent rewrote the post after the list was loaded.
+  items[0] = item({ body: "AGENT EDIT", owner: "Agent", revision: 2 });
+  await openFirst();
+  expect(bodyBox().value).toBe("AGENT EDIT");
+  await typeInto(ownerBox(), "Sam");
+  const before = calls.length;
+  await click(buttons("Save content")[0]);
+  expect(patches(calls)).toEqual([{ revision: 2, patch: { owner: "Sam" } }]);
+  // One save reads one post back, not every page and every brand profile.
+  expect(calls.slice(before).map((c) => `${c.method} ${c.url.split("?")[0]}`)).toEqual([
+    "PATCH /api/apps/editorial/items/1",
+    "GET /api/apps/editorial/items/1",
+  ]);
+  expect(calls.find((c) => c.url.includes("/settings"))!.url).toContain("profiles=summary");
+});
+
+test("a field both sides changed waits for a choice", async () => {
+  for (const [choice, sent] of [["Keep mine", "MINE"], ["Use theirs", "THEIRS"]] as const) {
+    const items = [item({ body: "OLD" })];
+    const calls = await mountPanel(items, [release({ id: 10 })]);
+    await openFirst();
+    await typeInto(bodyBox(), "MINE");
+    items[0] = item({ body: "THEIRS", owner: "Agent", revision: 5 });
+    // Any release write reads the post again.
+    await click(buttons("Channels")[0]);
+    await click(buttons("Mark published")[0]);
+    expect(document.querySelector(".inspector [role=alert]")!.textContent).toContain("the post text");
+    expect((buttons("Save content")[0] as unknown as HTMLButtonElement).disabled).toBe(true);
+    await click(buttons(choice)[0]);
+    await click(buttons("Post")[0]);
+    expect(bodyBox().value).toBe(sent);
+    expect(ownerBox().value).toBe("Agent");
+    await click(buttons("Save content")[0]);
+    expect(patches(calls)).toEqual(sent === "MINE" ? [{ revision: 5, patch: { body: "MINE" } }] : []);
+    await act(async () => root?.unmount());
+    document.body.innerHTML = "";
+  }
+});
+
+test("new content from the board keeps the brand filter", async () => {
+  await mountPanel([item()], [], {
+    brands: [{ id: "b1", name: "Acme", color: "#ff0000", logo_url: "", social_account_ids: [], campaign_ids: [] }],
+  });
+  const filter = document.querySelector('[aria-label="Filter by brand"]') as unknown as HTMLSelectElement;
+  await act(async () => {
+    filter.value = "b1";
+    filter.dispatchEvent(new window.Event("change", { bubbles: true }) as unknown as Event);
+  });
+  await click(buttons("Board")[0]);
+  await click(buttons("+ Add content")[0]);
+  expect((document.querySelector('[aria-label="Content brand"]') as unknown as HTMLSelectElement).value).toBe("b1");
 });
