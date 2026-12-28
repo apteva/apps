@@ -27,6 +27,8 @@ const (
 	// OpDeviceStop ends Hosting's session on a phone taken from its tenant
 	// (swap). It changes nothing else.
 	OpDeviceStop = "device_stop"
+	// OpPassword holds the run slot while hosting_tenant_password_set works.
+	OpPassword = "password"
 )
 
 const (
@@ -39,6 +41,8 @@ var stepTimeouts = map[string]time.Duration{
 	"verify_clean": time.Hour,
 	"wait_ready":   2 * time.Hour,
 	"wait_access":  15 * time.Minute,
+	// close_public_ssh has no limit on purpose: it is retried until it works.
+	"open_public_ssh": 15 * time.Minute,
 	// A phone that stays offline, or that someone else keeps holding.
 	"device_check":    15 * time.Minute,
 	"device_open":     15 * time.Minute,
@@ -60,6 +64,14 @@ func pending(reason string) error { return &errPending{reason: reason} }
 func pendingUntil(reason string, until time.Time) error {
 	return &errPending{reason: reason, until: until}
 }
+
+// errSkipped: the step is over without having done its work, and the run goes
+// on. The reason stays in the run log.
+type errSkipped struct{ reason string }
+
+func (e *errSkipped) Error() string { return "skipped: " + e.reason }
+
+func skipped(reason string) error { return &errSkipped{reason: reason} }
 
 // newOperationID returns a lowercase UUIDv4. The reset scripts accept only
 // 36-character hex/dash operation IDs.
@@ -168,9 +180,14 @@ func (a *App) drive(ctx *sdk.AppCtx, id string) {
 		runErr := a.runStep(ctx, op, step)
 		stop()
 		var p *errPending
+		var sk *errSkipped
+		result, detail := "ok", ""
+		if errors.As(runErr, &sk) {
+			result, detail, runErr = "skipped", sk.reason, nil
+		}
 		switch {
 		case runErr == nil:
-			if !advanceOperation(db, op, token, step) {
+			if !advanceOperation(db, op, token, step, result, detail) {
 				return // fenced
 			}
 			op, err = dbOperationGet(db, op.ID)
@@ -238,11 +255,11 @@ func appendLog(op *Operation, step, result, detail string) string {
 	return jsonOrEmpty(logs, "[]")
 }
 
-func advanceOperation(db *sql.DB, op *Operation, token, step string) bool {
+func advanceOperation(db *sql.DB, op *Operation, token, step, result, detail string) bool {
 	t := now()
 	res, err := db.Exec(`UPDATE hosting_operations SET step=step+1, step_started_at=?, lease_until=?, error='', log_json=?, updated_at=?
 		WHERE id=? AND lease_token=? AND status='running'`,
-		sqlTime(t), sqlTime(t.Add(leaseDuration)), appendLog(op, step, "ok", ""), sqlTime(t), op.ID, token)
+		sqlTime(t), sqlTime(t.Add(leaseDuration)), appendLog(op, step, result, detail), sqlTime(t), op.ID, token)
 	if err != nil {
 		return false
 	}
@@ -276,7 +293,7 @@ func (a *App) failOperation(ctx *sdk.AppCtx, op *Operation, token, step string, 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return
 	}
-	if op.MachineID > 0 {
+	if op.MachineID > 0 && !keepsMachineOnFailure(db, op) {
 		_ = dbMachineSetState(db, op.MachineID, MachineQuarantined, msg)
 		if m, _ := dbMachineGet(db, op.MachineID); m != nil {
 			emitMachineQuarantined(ctx, m, msg)
@@ -295,6 +312,21 @@ func (a *App) failOperation(ctx *sdk.AppCtx, op *Operation, token, step string, 
 	if errors.As(cause, &he) && op.TenantID != "" && op.MachineID > 0 {
 		a.handoverFailed(ctx, op, he)
 	}
+}
+
+// keepsMachineOnFailure: some failures say nothing about the machine. A
+// password that was not set changes nothing, and an administrator can break a
+// key change or a restart check themselves; neither may take the Mac out of
+// service.
+func keepsMachineOnFailure(db querier, op *Operation) bool {
+	if op.Kind == OpPassword {
+		return true
+	}
+	if op.Kind != OpAccessKeys && op.Kind != OpRestart {
+		return false
+	}
+	t, _ := dbTenantGet(db, op.TenantID)
+	return t.admin()
 }
 
 // finishOperation applies the run's outcome to the tenant and machine.
@@ -327,7 +359,17 @@ func (a *App) finishOperation(ctx *sdk.AppCtx, op *Operation, token string) {
 	}
 	event := ""
 	var waited *int64
-	switch op.Kind {
+	kind := op.Kind
+	if (kind == OpProvision || kind == OpResume) && tenant.admin() {
+		if closed, err := closeWanted(tx, tenant.ID); err != nil {
+			return
+		} else if closed {
+			// Suspended or released meanwhile: the customer was not let in,
+			// and the later request decides the tenant's status.
+			kind = ""
+		}
+	}
+	switch kind {
 	case OpProvision, OpReinstall, OpResume:
 		if tenant != nil && op.Kind == OpProvision && boolFromAny(mapFromAny(tenant.Metadata)["waited"], false) {
 			// A waiting order is served: order to ready, reported once.
@@ -351,7 +393,7 @@ func (a *App) finishOperation(ctx *sdk.AppCtx, op *Operation, token string) {
 			_ = dbTenantSetStatus(tx, tenant.ID, TenantSuspended, "")
 			_ = dbTenantMergeMetadata(tx, tenant.ID, map[string]any{"access_granted": false})
 		}
-		if machine != nil {
+		if machine != nil && machine.State != MachineQuarantined {
 			_ = dbMachineSetState(tx, machine.ID, MachineSuspended, "")
 		}
 		event = "hosting.tenant.suspended"
@@ -362,6 +404,11 @@ func (a *App) finishOperation(ctx *sdk.AppCtx, op *Operation, token string) {
 		event = "hosting.tenant.access_updated"
 	case OpRestart:
 		event = "hosting.tenant.restarted"
+	case OpPassword:
+		if tenant != nil {
+			_, _ = tx.Exec(`UPDATE hosting_tenants SET password_set=1, updated_at=CURRENT_TIMESTAMP WHERE id=?`, tenant.ID)
+		}
+		event = "hosting.tenant.password_set"
 	case OpRelease:
 		if tenant != nil {
 			_ = dbTenantSetStatus(tx, tenant.ID, TenantReleased, "")
@@ -370,7 +417,9 @@ func (a *App) finishOperation(ctx *sdk.AppCtx, op *Operation, token string) {
 		if machine != nil {
 			_, _ = tx.Exec(`UPDATE hosting_machines SET tenant_id=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?`, machine.ID)
 			verified := containsStep(op.Steps, "verify_clean") || containsStep(op.Steps, "device_verify_clean")
-			if verified && machine.Validated {
+			if machine.WipeRequired {
+				_ = dbMachineSetState(tx, machine.ID, MachineQuarantined, wipeRequiredReason)
+			} else if verified && machine.Validated {
 				_ = dbMachineSetState(tx, machine.ID, MachineAvailable, "cleaned after "+op.TenantID)
 			} else if verified {
 				_ = dbMachineSetState(tx, machine.ID, MachineQuarantined, "cleaned, but the machine is not validated")
@@ -411,6 +460,9 @@ func (a *App) finishOperation(ctx *sdk.AppCtx, op *Operation, token string) {
 		payload := map[string]any{"operation_id": op.ID, "tenant_id": op.TenantID, "machine_id": op.MachineID, "external_ref": tenantRef(tenant)}
 		if machine.managed() {
 			payload["managed_by"], payload["device_ref"] = machine.ManagedBy, machine.DeviceRef
+		}
+		if op.Kind == OpRelease && machine != nil && machine.WipeRequired {
+			payload["wipe_required"] = true
 		}
 		if waited != nil {
 			payload["waited_minutes"] = *waited
@@ -479,6 +531,9 @@ func (a *App) retryOperation(ctx *sdk.AppCtx, id string, reviewed bool, actorNam
 	}
 	if op.Status != OpFailed {
 		return nil, fmt.Errorf("operation %s is %s; only failed runs can be retried", id, op.Status)
+	}
+	if op.Kind == OpPassword {
+		return nil, errPasswordAgain
 	}
 	tx, err := db.Begin()
 	if err != nil {

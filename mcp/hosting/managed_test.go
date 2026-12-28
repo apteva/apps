@@ -550,7 +550,7 @@ func TestMigration009KeepsMachines(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	for _, f := range []string{"migrations/009_app_managed.sql", "migrations/010_device_session_owner.sql"} {
+	for _, f := range []string{"migrations/009_app_managed.sql", "migrations/010_device_session_owner.sql", "migrations/012_admin_access.sql"} {
 		raw, err := os.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
@@ -787,12 +787,14 @@ func TestMigration010RecordsRentedPhoneOwner(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	raw, err := os.ReadFile("migrations/010_device_session_owner.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.Exec(string(raw)); err != nil {
-		t.Fatal(err)
+	for _, f := range []string{"migrations/010_device_session_owner.sql", "migrations/012_admin_access.sql"} {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(string(raw)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	a, _ := dbMachineGet(db, 1)
 	b, _ := dbMachineGet(db, 2)

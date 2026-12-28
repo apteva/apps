@@ -91,6 +91,21 @@ func (a *App) toolTenantRestart(ctx *sdk.AppCtx, args map[string]any) (any, erro
 }
 
 func (a *App) toolTenantReinstall(ctx *sdk.AppCtx, args map[string]any) (any, error) {
+	t, err := resolveTenant(ctx.AppDB(), args)
+	if err != nil {
+		return nil, err
+	}
+	if t.admin() {
+		if err := confirmTenant(t, args); err != nil {
+			return nil, err
+		}
+		if t, err = a.requestManualReinstall(ctx, t, actor(args)); err != nil {
+			return nil, err
+		}
+		out := tenantResult(ctx.AppDB(), t, nil)
+		out["manual_required"], out["message"] = true, manualReinstallMessage
+		return out, nil
+	}
 	t, op, err := a.machineTenantOp(ctx, OpReinstall, args)
 	if err != nil {
 		return nil, err
@@ -384,6 +399,9 @@ func validateProfile(db *sql.DB, p *Profile) error {
 		if !product.runsContainer() {
 			return fmt.Errorf("product %q needs a machine backend", product.Key)
 		}
+		if err := validateAccessSettings(p, nil, product); err != nil {
+			return err
+		}
 		p.PoolKey = ""
 	case BackendMachinePool:
 		if p.PoolKey == "" {
@@ -396,8 +414,14 @@ func validateProfile(db *sql.DB, p *Profile) error {
 		if err := validatePhoneSettings(p, pool); err != nil {
 			return err
 		}
+		if err := validateAccessSettings(p, pool, product); err != nil {
+			return err
+		}
 	case BackendMachineOnDemand:
 		if err := validatePhoneSettings(p, nil); err != nil {
+			return err
+		}
+		if err := validateAccessSettings(p, nil, product); err != nil {
 			return err
 		}
 		s := p.onDemand()
@@ -513,15 +537,23 @@ func (a *App) toolPoolUpsert(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 			return nil, errors.New("cannot change the platform or managed_by of a pool that has machines")
 		}
 	}
+	wasAdmin := existing != nil && existing.AdminAccess
+	admin := boolArgDefault(args, "admin_access", wasAdmin)
+	if admin && platform != "macos" {
+		return nil, errors.New("admin_access is only for macOS pools")
+	}
+	if err := checkPoolAdminChange(db, key, wasAdmin, admin); err != nil {
+		return nil, err
+	}
 	meta := "{}"
 	if _, ok := args["metadata"]; ok {
 		meta = jsonOrEmpty(mapArg(args, "metadata"), "{}")
 	} else if existing != nil {
 		meta = stringOrJSON(existing.Metadata, "{}")
 	}
-	if _, err := db.Exec(`INSERT INTO hosting_pools (key, name, platform, managed_by, script_set, metadata_json) VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(key) DO UPDATE SET name=excluded.name, platform=excluded.platform, managed_by=excluded.managed_by, script_set=excluded.script_set, metadata_json=excluded.metadata_json, updated_at=CURRENT_TIMESTAMP`,
-		key, firstNonEmpty(strArg(args, "name"), key), platform, managedBy, platform, meta); err != nil {
+	if _, err := db.Exec(`INSERT INTO hosting_pools (key, name, platform, managed_by, script_set, admin_access, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET name=excluded.name, platform=excluded.platform, managed_by=excluded.managed_by, script_set=excluded.script_set, admin_access=excluded.admin_access, metadata_json=excluded.metadata_json, updated_at=CURRENT_TIMESTAMP`,
+		key, firstNonEmpty(strArg(args, "name"), key), platform, managedBy, platform, boolToInt(admin), meta); err != nil {
 		return nil, err
 	}
 	p, err := dbPoolGet(db, key)
@@ -578,6 +610,18 @@ func (a *App) toolMachineAdd(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 		return nil, fmt.Errorf("instance %d is %s but pool %s is %s", instanceID, inst.Platform, pool.Key, pool.Platform)
 	}
 	manualHost := strings.TrimSpace(strArg(args, "public_host"))
+	if pool.AdminAccess {
+		source := ""
+		if manualHost != "" {
+			source = "manual"
+		}
+		if issue := adminMachineIssue(inst.ConnectMode, strArg(args, "serial"), source); issue != "" {
+			return nil, errors.New(issue)
+		}
+	}
+	if err := checkSerialNotMarked(db, strArg(args, "serial"), pool.Platform, 0); err != nil {
+		return nil, err
+	}
 	if inst.ConnectMode == "reverse_tunnel" && boolArg(args, "enable_public_ssh") && (inst.PublicSSH == nil || !inst.PublicSSH.Enabled) {
 		var out map[string]any
 		if err := ctx.PlatformAPI().CallAppResult("instances", "instance_public_ssh_set", withProject(ctx.CurrentProject(), map[string]any{"id": instanceID, "enabled": true}), &out); err != nil {
@@ -596,11 +640,11 @@ func (a *App) toolMachineAdd(ctx *sdk.AppCtx, args map[string]any) (any, error) 
 		host, port, issue, source = manualHost, intArg(args, "public_port", inst.port()), "", "manual"
 	}
 	res, err := db.Exec(`INSERT INTO hosting_machines (pool_key, instance_id, name, state, state_reason, online, last_seen_at, public_host, public_port,
-		connect_mode, endpoint_source, endpoint_issue, serial, expected_os, management_user)
-		VALUES (?, ?, ?, 'quarantined', 'added; run inspect', ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		connect_mode, endpoint_source, endpoint_issue, serial, expected_os, management_user, public_ssh)
+		VALUES (?, ?, ?, 'quarantined', 'added; run inspect', ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		pool.Key, instanceID, firstNonEmpty(strArg(args, "name"), inst.Name, fmt.Sprintf("instance-%d", instanceID)),
 		boolToInt(inst.online()), inst.online(), host, port, inst.ConnectMode, source, issue,
-		strArg(args, "serial"), strArg(args, "expected_os"), strArg(args, "management_user"))
+		strArg(args, "serial"), strArg(args, "expected_os"), strArg(args, "management_user"), inst.publicSSHState())
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return nil, fmt.Errorf("instance %d is already a machine in a pool", instanceID)
@@ -628,6 +672,8 @@ func notForSaleReason(p *Pool, m *Machine) string {
 	switch {
 	case m.TenantID != "":
 		return "assigned"
+	case m.WipeRequired:
+		return "full wipe required"
 	case m.State != MachineAvailable:
 		return m.State
 	case !m.Online:
@@ -644,6 +690,8 @@ func notForSaleReason(p *Pool, m *Machine) string {
 			return "no public SSH"
 		}
 		return m.EndpointIssue
+	case m.PublicSSH == PublicSSHPaused:
+		return "public SSH paused"
 	case m.PublicHost == "" && !m.managed():
 		return "no customer endpoint"
 	}
@@ -715,6 +763,25 @@ func (a *App) toolMachineUpdate(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	m, err := requireMachine(db, int64Arg(args, "machine_id"))
 	if err != nil {
 		return nil, err
+	}
+	pool, err := requirePool(db, m.PoolKey)
+	if err != nil {
+		return nil, err
+	}
+	if v, ok := args["serial"]; ok {
+		serial := strings.TrimSpace(strFromAny(v))
+		if m.WipeRequired && !strings.EqualFold(serial, m.Serial) {
+			return nil, fmt.Errorf("machine %d is waiting for a full wipe; its serial cannot change", m.ID)
+		}
+		if err := checkSerialNotMarked(db, serial, pool.Platform, m.ID); err != nil {
+			return nil, err
+		}
+		if pool.AdminAccess && serial == "" {
+			return nil, errors.New("an admin_access pool needs the Mac's serial number")
+		}
+	}
+	if pool.AdminAccess && (strings.TrimSpace(strArg(args, "public_host")) != "" || intArg(args, "public_port", 0) > 0) {
+		return nil, errors.New("an admin_access pool cannot use an endpoint set by hand: Hosting could not close it")
 	}
 	sets := []string{}
 	params := []any{}
@@ -803,6 +870,9 @@ func (a *App) toolMachineInspect(ctx *sdk.AppCtx, args map[string]any) (any, err
 	if m.State != MachineQuarantined && m.State != MachineMaintenance && m.State != MachineAvailable {
 		return nil, fmt.Errorf("machine %d is %s; inspect runs on quarantined, maintenance or available machines", m.ID, m.State)
 	}
+	if m.WipeRequired {
+		return nil, fmt.Errorf("machine %d: %s", m.ID, wipeRequiredReason)
+	}
 	pool, err := requirePool(db, m.PoolKey)
 	if err != nil {
 		return nil, err
@@ -815,6 +885,9 @@ func (a *App) toolMachineInspect(ctx *sdk.AppCtx, args map[string]any) (any, err
 		steps = deviceInspectSteps(boolArg(args, "capture_baseline"))
 	} else if boolArg(args, "capture_baseline") {
 		return nil, errors.New("capture_baseline is for phones (app-managed pools)")
+	} else if pool.AdminAccess {
+		// No reset helpers here: a renter could use or change them.
+		steps = []string{"prepare_ssh", "preflight", "check_os", "check_secrets", "check_clean"}
 	} else if pool.Platform == "macos" {
 		steps = []string{"prepare_ssh", "preflight", "check_os", "install_reset_scripts", "check_clean"}
 	}
@@ -853,6 +926,9 @@ func (a *App) toolMachineClean(ctx *sdk.AppCtx, args map[string]any) (any, error
 		m, _ = dbMachineGet(db, m.ID)
 		return map[string]any{"machine": m, "operation": op}, nil
 	}
+	if m.WipeRequired {
+		return nil, fmt.Errorf("clean refused: machine %d: %s", m.ID, wipeRequiredReason)
+	}
 	if pool.Platform != "macos" {
 		return nil, errors.New("automatic cleaning is only available for macOS pools; clean the machine by hand and run inspect")
 	}
@@ -887,6 +963,9 @@ func (a *App) toolMachineSetMaintenance(ctx *sdk.AppCtx, args map[string]any) (a
 	} else {
 		if m.State != MachineMaintenance {
 			return nil, fmt.Errorf("machine %d is %s, not in maintenance", m.ID, m.State)
+		}
+		if m.WipeRequired {
+			return nil, fmt.Errorf("machine %d: %s", m.ID, wipeRequiredReason)
 		}
 		err = dbMachineSetState(db, m.ID, MachineAvailable, "")
 		if err == nil {
@@ -939,6 +1018,9 @@ func (a *App) toolMachineRemove(ctx *sdk.AppCtx, args map[string]any) (any, erro
 	}
 	if m.TenantID != "" {
 		return nil, fmt.Errorf("machine %d has tenant %s; release it first", m.ID, m.TenantID)
+	}
+	if m.WipeRequired {
+		return nil, fmt.Errorf("remove refused, or the Mac could come back unwiped: machine %d: %s", m.ID, wipeRequiredReason)
 	}
 	if active, err := activeOperationFor(db, "", m.ID); err != nil {
 		return nil, err
@@ -1033,8 +1115,13 @@ func (a *App) refreshMachine(ctx *sdk.AppCtx, m *Machine) error {
 			}
 		}
 		if missing {
+			if m.PublicSSH != "" {
+				_ = setPublicSSHState(db, m.ID, PublicSSHOff)
+			}
+			a.trackOffline(ctx, m, false, true)
 			return nil
 		}
+		a.trackOffline(ctx, m, false, false)
 		return err
 	}
 	online := inst.online()
@@ -1054,9 +1141,9 @@ func (a *App) refreshMachine(ctx *sdk.AppCtx, m *Machine) error {
 			_ = recordEvent(db, m.TenantID, "access.endpoint_changed", "instances", map[string]any{"machine_id": m.ID, "host": host, "port": port, "issue": issue})
 		}
 	}
-	res, _ := db.Exec(`UPDATE hosting_machines SET online=?, last_seen_at=NULLIF(?, ''), connect_mode=?, public_host=?, public_port=?, endpoint_issue=?,
+	res, _ := db.Exec(`UPDATE hosting_machines SET online=?, last_seen_at=NULLIF(?, ''), connect_mode=?, public_host=?, public_port=?, endpoint_issue=?, public_ssh=?,
 		updated_at=CASE WHEN online!=? OR public_host!=? OR public_port!=? OR endpoint_issue!=? OR connect_mode!=? THEN CURRENT_TIMESTAMP ELSE updated_at END
-		WHERE id=?`, boolToInt(online), seen, inst.ConnectMode, host, port, issue,
+		WHERE id=?`, boolToInt(online), seen, inst.ConnectMode, host, port, issue, inst.publicSSHState(),
 		boolToInt(online), host, port, issue, inst.ConnectMode, m.ID)
 	wasQuiet := a.setQuietOffline(m.ID, false)
 	switch {
@@ -1066,6 +1153,7 @@ func (a *App) refreshMachine(ctx *sdk.AppCtx, m *Machine) error {
 	default:
 		emitMachineOnline(ctx, m, online, seen, inst.Status)
 	}
+	a.trackOffline(ctx, m, online, true)
 	return nil
 }
 

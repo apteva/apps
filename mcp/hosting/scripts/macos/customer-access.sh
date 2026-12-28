@@ -1,7 +1,9 @@
 #!/bin/sh
 # Apteva Hosting customer access for macOS. Uploaded by Hosting, copied to a
 # root-owned directory and hash-checked before it runs as root.
-# Args: step customer operation serial keys_b64 management
+# Args: step customer operation serial keys_b64 management [access]
+#   access is a comma list: admin (the customer may use sudo) and screen
+#   (Screen Sharing for the customer only). Missing: a standard account.
 #   serial "-" skips the hardware serial check (on-demand machines).
 #   management "-" skips the management-account checks (on-demand machines).
 set -eu
@@ -11,6 +13,7 @@ operation=$3
 serial=$4
 keys_b64=$5
 management=$6
+access=",${7:-},"
 [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Darwin ] || exit 10
 case "$customer" in hst_[a-f0-9]*) ;; *) exit 11;; esac
 [ ${#customer} -eq 24 ] || exit 12
@@ -77,6 +80,53 @@ case "$step" in
   /usr/sbin/chown root:wheel "$tmp"; /bin/chmod 644 "$tmp"; /bin/mv -f "$tmp" "$key_file"
   routed
   if /usr/bin/dscl . -read /Groups/com.apple.access_ssh >/dev/null 2>&1; then /usr/sbin/dseditgroup -o edit -a "$customer" -t user com.apple.access_ssh; fi
+  case "$access" in *,admin,*) /usr/sbin/dseditgroup -o edit -a "$customer" -t user admin;; esac
+  case "$access" in *,screen,*)
+   # Only this customer may open the desktop: rebuild the group from scratch.
+   # Without the group macOS would let every account in.
+   screen_group=com.apple.access_screensharing
+   if ! /usr/bin/dscl . -read "/Groups/$screen_group" >/dev/null 2>&1; then /usr/sbin/dseditgroup -o create -q "$screen_group"; fi
+   for attribute in GroupMembership GroupMembers NestedGroups; do
+    /usr/bin/dscl . -delete "/Groups/$screen_group" "$attribute" >/dev/null 2>&1 || true
+   done
+   /usr/sbin/dseditgroup -o edit -a "$customer" -t user "$screen_group"
+   /bin/launchctl enable system/com.apple.screensharing
+   if ! /bin/launchctl print system/com.apple.screensharing >/dev/null 2>&1; then
+    /bin/launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.screensharing.plist || exit 38
+   fi
+   ;;
+  esac
+  ;;
+ set_password)
+  # The password arrives on standard input only: never in an argument, a file,
+  # an environment variable or the output. Open Directory sets and checks it.
+  /usr/bin/id "$customer" >/dev/null
+  result=$(/usr/bin/osascript -l JavaScript -e '
+ObjC.import("Foundation");
+ObjC.import("OpenDirectory");
+function run(argv) {
+  var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+  if (Number(data.length) === 0) { return "empty"; }
+  var password = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+  if (password.isNil()) { return "empty"; }
+  var node = $.ODNode.nodeWithSessionNameError($.ODSession.defaultSession, "/Local/Default", null);
+  if (node.isNil()) { return "node"; }
+  var user = node.recordWithRecordTypeNameAttributesError("dsRecTypeStandard:Users", argv[0], null, null);
+  if (user.isNil()) { return "user"; }
+  if (!user.changePasswordToPasswordError(null, password, null)) { return "refused"; }
+  if (!user.verifyPasswordError(password, null)) { return "unverified"; }
+  return "ok";
+}' "$customer" 2>/dev/null) || exit 40
+  case "$result" in ok) ;; empty) exit 35;; refused) exit 39;; *) exit 40;; esac
+  ;;
+ check_secrets)
+  # A renter with administrator rights can read everything on the Mac, so
+  # nothing that could erase it or sign in elsewhere may be there.
+  for name in wipe reinstall verify-clean recovery-handoff; do
+   [ ! -e "/usr/local/libexec/apteva-hosting/$name" ] || exit 41
+  done
+  [ ! -e /var/root/.apteva-hosting/recovery.plist ] || exit 42
+  if [ -n "$(/usr/bin/find /var/root/.apteva-hosting -iname '*password*' 2>/dev/null)" ]; then exit 42; fi
   ;;
  revoke)
   if /usr/bin/id "$customer" >/dev/null 2>&1; then
@@ -85,6 +135,7 @@ case "$step" in
    /usr/bin/pkill -KILL -u "$customer" || [ $? -eq 1 ]
    /usr/sbin/dseditgroup -o edit -d "$customer" -t user com.apple.access_ssh >/dev/null 2>&1 || true
    /usr/sbin/dseditgroup -o edit -d "$customer" -t user com.apple.access_screensharing >/dev/null 2>&1 || true
+   case "$access" in *,admin,*) /usr/sbin/dseditgroup -o edit -d "$customer" -t user admin >/dev/null 2>&1 || true;; esac
   fi
   /bin/rm -f "$key_file"
   ;;
@@ -95,6 +146,12 @@ case "$step" in
   [ -s "$key_file" ] || exit 32
   [ "$(/usr/bin/stat -f '%Su:%Lp' "$key_file")" = root:644 ] || exit 32
   if /usr/bin/dscl . -read "/Users/$customer" AuthenticationAuthority 2>/dev/null | /usr/bin/grep -q DisabledUser; then exit 31; fi
+  case "$access" in *,admin,*) /usr/sbin/dseditgroup -o checkmember -m "$customer" admin >/dev/null || exit 36;; esac
+  case "$access" in *,screen,*)
+   /usr/sbin/dseditgroup -o checkmember -m "$customer" com.apple.access_screensharing >/dev/null || exit 37
+   /bin/launchctl print system/com.apple.screensharing >/dev/null 2>&1 || exit 38
+   ;;
+  esac
   /usr/sbin/sshd -t
   routed
   ;;

@@ -2,7 +2,7 @@ schema: apteva-app/v1
 
 name: hosting
 display_name: Hosting
-version: 2.7.0
+version: 2.8.0
 description: |
   Tenants on containers and machines. Hosting gives each customer a
   container or a whole machine and runs its lifecycle: set up, grant SSH
@@ -19,6 +19,10 @@ description: |
   one transaction, run one operation at a time with leases, are wiped and
   verified clean before reuse, and are quarantined for operator review when
   anything fails.
+  A macOS pool can allow administrator access and Screen Sharing: customers
+  are then cut off on the server side, without the Mac, and a Mac an
+  administrator used is not sold again before an operator confirms a full
+  wipe.
   v2.0.0 removes the 1.x checkout, Billing, Subscriptions, Orders,
   Entitlements, Auth and LLM add-on flows; callers own selling and billing.
 
@@ -63,19 +67,21 @@ provides:
     - name: hosting_tenant_list
       description: "List tenants. Filters: status, profile_key, backend, owner_email, external_ref, include_released."
     - name: hosting_tenant_suspend
-      description: "Suspend a tenant: stop its container, remove SSH access to its machine, or stop the session on its phone. Never wipes. Repeating it is a no-op."
+      description: "Suspend a tenant: stop its container, remove SSH access to its machine, or stop the session on its phone. An administrator is cut off on the server side, without the machine. Never wipes. Repeating it is a no-op."
     - name: hosting_tenant_resume
       description: "Resume a suspended tenant: start its container, restore SSH access, or open a new session on its phone. Repeating it is a no-op."
     - name: hosting_tenant_release
-      description: "End a tenant now: destroy its container, wipe and recycle its pool machine, clean its phone back to its baseline, or destroy its on-demand machine. Needs confirm equal to the tenant id. Repeat calls are no-ops."
+      description: "End a tenant now: destroy its container, wipe and recycle its pool machine, clean its phone back to its baseline, or destroy its on-demand machine. A Mac whose renter was an administrator stays off sale until its wipe is confirmed. Needs confirm equal to the tenant id. Repeat calls are no-ops."
     - name: hosting_tenant_swap
       description: "Move a phone tenant to a free phone in the same pool; the old phone is quarantined. Needs confirm equal to the tenant id."
     - name: hosting_tenant_restart
       description: "Restart a tenant's container or reboot its machine."
     - name: hosting_tenant_reinstall
-      description: "Erase and reinstall a macOS pool machine for the same tenant, then restore access. Destroys the customer's data. Needs confirm equal to the tenant id."
+      description: "Erase and reinstall a macOS pool machine for the same tenant, then restore access. Destroys the customer's data. Needs confirm equal to the tenant id. Tenants with administrator rights get manual_required: support does it."
     - name: hosting_tenant_access_keys_set
       description: "Replace a machine tenant's SSH public keys. An empty list removes access."
+    - name: hosting_tenant_password_set
+      description: "Set the account password of a tenant with administrator rights or Screen Sharing (sudo and Screen Sharing; SSH stays key-only). The password goes straight to the machine and is never stored, logged or returned. Agents cannot call it."
     - name: hosting_tenant_logs
       description: "Container logs, or a machine tenant's run log and events."
     - name: hosting_tenant_health
@@ -93,11 +99,11 @@ provides:
     - name: hosting_profile_list
       description: "List runtime profiles (where a tenant runs and what runs on it)."
     - name: hosting_profile_upsert
-      description: "Create or update a runtime profile: backend (container, machine_pool, machine_on_demand), product, pool or provider settings, and presale_limit / presale_note / presale_ready_minutes (wins over presale_ready_days) for pool profiles."
+      description: "Create or update a runtime profile: backend (container, machine_pool, machine_on_demand), product, pool or provider settings, settings.customer_role / screen_sharing / offline_alert_minutes for dedicated machines, and presale_limit / presale_note / presale_ready_minutes (wins over presale_ready_days) for pool profiles."
     - name: hosting_pool_list
       description: "List machine pools with machine counts per state."
     - name: hosting_pool_upsert
-      description: "Create or update a machine pool: macos or linux Instances hosts, or Android phones with managed_by mobile. New pools start with execution switched off."
+      description: "Create or update a machine pool: macos or linux Instances hosts, or Android phones with managed_by mobile. admin_access allows administrator profiles on a macOS pool. New pools start with execution switched off."
     - name: hosting_pool_set_execution
       description: "Switch command execution on or off for a pool. While off, no command runs on its machines and nothing from it is for sale."
     - name: hosting_machine_add
@@ -118,6 +124,8 @@ provides:
       description: "Stop assigning a machine and stop every unfinished run on it."
     - name: hosting_machine_remove
       description: "Remove a machine without a tenant from its pool. The Instances host is not touched. Needs confirm equal to the machine id."
+    - name: hosting_machine_wipe_confirm
+      description: "Confirm the full wipe of a Mac whose last renter was an administrator, naming its new instance. Needs actor, confirm equal to the machine id and every confirmation true; then run inspect to sell it again."
     - name: hosting_operation_get
       description: "Fetch one run with its steps and log."
     - name: hosting_operation_list

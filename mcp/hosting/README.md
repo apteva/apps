@@ -199,6 +199,82 @@ Limits:
 - Android phones on Mobile's ADB driver only (clean and verify_clean need
   ADB).
 
+## Administrator access and Screen Sharing
+
+Off by default. A profile on a macOS pool of Instances hosts takes:
+
+| Setting | Values | Meaning |
+|---|---|---|
+| `customer_role` | `standard` (default), `admin` | `admin`: the customer's account may use `sudo`. Needs a pool with `admin_access` |
+| `screen_sharing` | `false` (default), `true` | the customer may open the desktop, through SSH |
+| `offline_alert_minutes` | 0 to 10080 | send `hosting.machine.unreachable` after this long. 0 is off. Unset: 15 for admin tenants, off for others. Any pool of Instances hosts |
+
+A tenant keeps the role and Screen Sharing it was created with; changing the
+profile affects new tenants only. Needs Instances 0.24.0 or later.
+
+The rule behind all of this: once a customer has had administrator rights,
+trust nothing that runs on the Mac, or is reported by it, until it was wiped
+from outside.
+
+```
+hosting_pool_upsert         key=admin-macs, platform=macos, admin_access=true
+hosting_pool_set_execution  key=admin-macs, enabled=true
+hosting_machine_add         pool_key=admin-macs, instance_id, serial, management_user, enable_public_ssh=true
+hosting_machine_update      validated=true, confirm=<machine id>
+hosting_machine_inspect
+hosting_profile_upsert      settings: {"customer_role": "admin", "screen_sharing": true}
+```
+
+- **An `admin_access` pool** takes only reverse-tunnel Macs with a serial
+  number and no `public_host` set by hand, because Instances' public SSH is
+  the only connection Hosting can close without the Mac. Hosting installs no
+  reset helpers there, and inspect and handover fail while reset helpers,
+  `recovery.plist`, a password file or `recovery-handoff` are on the Mac.
+  Keep nothing else of value on it, and give each Mac its own management
+  password.
+- **Handover**: the account is set up and verified over the management
+  tunnel; public SSH is opened last.
+- **Suspend and release** first pause public SSH in Instances, at once, even
+  behind another run, on a quarantined Mac or with execution switched off.
+  A failed pause is retried until it works and never counts as done. Disabling
+  the account on the Mac is then tried once; when that fails the run still
+  finishes, with the reason in its log (`skipped`) and an
+  `access.revoke_failed` tenant event.
+- **Failures of a key change or a restart** do not quarantine the Mac: an
+  administrator can cause them. Setting an empty key list asks the Mac to
+  remove access, so use suspend to be sure.
+- **Password**: `hosting_tenant_password_set` sets the account's password,
+  for `sudo` and Screen Sharing. SSH stays key-only. The password reaches the
+  machine on standard input and is not stored, logged, returned or put in an
+  event. A failed or interrupted call has to be made again. Agents cannot
+  call it. A Function or app that forwards a password must not record its
+  inputs. `password_set` means "set through Hosting": the customer can
+  change it on the Mac.
+- **Screen Sharing** has no public port. `access.screen_sharing_command`
+  opens an SSH tunnel; then the customer opens `access.screen_sharing_url`.
+  Only the customer's account may use it. macOS may only allow control of the
+  screen after Screen Sharing was turned on once in System Settings, so do
+  that while preparing the Mac.
+- **Reinstall** runs nothing: it emits `hosting.tenant.reinstall_requested`
+  once and returns `manual_required`. Support does it by releasing the tenant
+  and creating a new one with the same `external_ref`.
+
+**Wipe before resale.** A Mac is marked `wipe_required` when it is given to an
+admin tenant, not when the tenant leaves. While marked it cannot be sold,
+held, inspected, cleaned or removed, and its serial cannot be added as another
+machine. After the release:
+
+1. Remove the old instance from Instances.
+2. Erase the Mac and reinstall macOS from outside its running system. Check
+   that Activation Lock is off and disk encryption is as expected, and set a
+   new management password.
+3. Add the Mac to Instances as a new machine with public SSH on.
+4. `hosting_machine_wipe_confirm` with the new `instance_id`, `actor`,
+   `confirm` = the machine id and all four `confirmations` true. Hosting checks
+   that the old instance is gone and that the new one was created after the
+   customer was cut off. Who, when and what stays in the machine's `wipe_log`.
+5. `hosting_machine_inspect`. The Mac is sold only after it passes.
+
 ## Machine scripts
 
 `scripts/<platform>/customer-access.sh` creates the customer account
@@ -268,8 +344,13 @@ chat message. Nothing needs polling.
 
 | Event | When |
 |---|---|
-| `hosting.operation.failed` | a run failed (step and error included); its machine is quarantined |
+| `hosting.operation.failed` | a run failed (step and error included); its machine is quarantined, except after a password, or a key change or restart of an admin tenant |
 | `hosting.machine.offline` / `hosting.machine.online` | the minute refresh sees a machine drop off or come back. Not sent while the machine is being erased (state `cleaning`): that run reports its own failure |
+| `hosting.machine.unreachable` / `hosting.machine.recovered` | a rented Mac or server was offline for `offline_alert_minutes`, and when it is back. Once per outage, with `machine_id`, `tenant_id`, `external_ref`, `profile`, `since`. Time in which Instances could not be asked does not count |
+| `hosting.machine.management_lost` / `hosting.machine.management_restored` | Hosting's own login or `sudo` failed three checks in a row (one every 10 minutes) on an online Mac rented to an administrator, and when it works again. Same fields |
+| `hosting.machine.wipe_confirmed` | an operator confirmed the full wipe of a Mac (`actor`, `instance_id`, `old_instance_id`) |
+| `hosting.tenant.password_set` | a password was set through Hosting (never the password) |
+| `hosting.tenant.reinstall_requested` | an admin tenant asked for a reinstall, which support does by hand. Once per tenant |
 | `hosting.machine.quarantined` | a run failed on a machine (a phone that failed its handover included), or a phone was swapped away from its tenant |
 | `hosting.tenant.degraded` / `hosting.tenant.recovered` | a rented phone is offline longer than `degraded_after_minutes`, or held by someone else; and when that is over |
 | `hosting.tenant.swapped` | `hosting_tenant_swap` moved a tenant to another phone (`from_device_ref`, `device_ref`) |
@@ -307,8 +388,19 @@ test it on the first machine before marking machines `validated`.
 The panel has three views: tenants (create, suspend, resume, restart,
 reinstall, swap phone, release, run log), machines (pools, phone pools,
 execution switch, add, inspect, validate, maintenance, quarantine, clean,
-remove, reviewed retry, resolve a stuck tenant)
+remove, reviewed retry, resolve a stuck tenant, confirm a wipe)
 and profiles (with availability).
+
+## Upgrading to 2.8.0
+
+Migration 012 only adds columns. Existing pools, profiles and tenants keep
+working as before: administrator access, Screen Sharing and the new offline
+alert are off until a profile sets them. A machine whose public SSH is paused
+in Instances is no longer sold or held (`not_for_sale`: `public SSH paused`),
+and `access.issue` says so to its tenant.
+
+Administrator access needs Instances 0.24.0 or later. Try it on a separate
+pool, on a real Mac, before enabling it on a live profile.
 
 ## Upgrading to 2.7.0
 

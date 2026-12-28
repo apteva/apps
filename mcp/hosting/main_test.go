@@ -26,6 +26,7 @@ import (
 func TestMain(m *testing.M) {
 	// Runs execute synchronously so tests can assert on their outcome.
 	kickOperation = func(a *App, ctx *sdk.AppCtx, id string) { a.drive(ctx, id) }
+	runManagementCheck = func(fn func()) { fn() }
 	now = func() time.Time { return time.Now().UTC().Add(time.Duration(clockOffset.Load())) }
 	os.Exit(m.Run())
 }
@@ -55,6 +56,9 @@ type platformStub struct {
 	onCall         map[string]func() // hooks run before a tool, outside the lock
 	runErrStarted  bool              // containers_run fails after starting the container
 	workloads      []map[string]any  // what containers_list returns
+	pauseErr       error             // instance_public_ssh_pause fails
+	commandErr     error             // instance_run_command fails (Mac unreachable)
+	mgmtBroken     bool              // the management login has no sudo
 	mobile         *fakeMobile       // nil: the Mobile app is not installed
 }
 
@@ -74,7 +78,7 @@ func (p *platformStub) addInstance(id int64, platform, status string) {
 
 var opIDRE = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}`)
 
-var allMarkerSteps = []string{"prepare", "preflight", "grant", "verify_access", "revoke", "verify_revoked", "check_clean", "reboot",
+var allMarkerSteps = []string{"prepare", "preflight", "grant", "verify_access", "revoke", "verify_revoked", "check_clean", "check_secrets", "set_password", "reboot",
 	"wipe", "reinstall", "verify_clean", "install_wipe", "install_reinstall", "install_verify-clean"}
 
 func (p *platformStub) CallAppResult(appName, tool string, input map[string]any, out any) error {
@@ -158,6 +162,19 @@ func (p *platformStub) CallAppResult(appName, tool string, input map[string]any,
 		}
 		inst.PublicSSH = &publicSSHInfo{Enabled: boolFromAny(input["enabled"], false), Host: "gw.example.com", Port: 40022}
 		return reply(map[string]any{"instance": inst.instanceInfo})
+	case "instance_public_ssh_pause":
+		if p.pauseErr != nil {
+			return p.pauseErr
+		}
+		inst, ok := p.instances[int64Arg(input, "id")]
+		if !ok {
+			return errors.New("instance not found")
+		}
+		if inst.PublicSSH == nil || !inst.PublicSSH.Enabled {
+			return errors.New("public SSH is off for this machine; turn it on with instance_public_ssh_set first")
+		}
+		inst.PublicSSH.Paused = boolFromAny(input["paused"], false)
+		return reply(map[string]any{"instance": inst.instanceInfo})
 	case "instance_upload_file":
 		return reply(map[string]any{"ok": true})
 	case "instance_metrics":
@@ -166,6 +183,15 @@ func (p *platformStub) CallAppResult(appName, tool string, input map[string]any,
 		cmd := strFromAny(input["cmd"])
 		p.commands = append(p.commands, cmd)
 		op := opIDRE.FindString(cmd)
+		if p.commandErr != nil {
+			return p.commandErr
+		}
+		if strings.Contains(cmd, marker("health", "management")) {
+			if p.mgmtBroken {
+				return reply(map[string]any{"output": "sudo: a password is required", "exit_code": 1})
+			}
+			return reply(map[string]any{"output": marker("health", "management") + "\n", "exit_code": 0})
+		}
 		if strings.Contains(cmd, "sw_vers") || strings.Contains(cmd, "os-release") {
 			return reply(map[string]any{"output": firstNonEmpty(p.osVersion, "15.3") + "\n", "exit_code": 0})
 		}
@@ -366,7 +392,7 @@ func TestMCPToolsMatchManifest(t *testing.T) {
 	}
 	handlers := map[string]bool{}
 	for _, tool := range a.MCPTools() {
-		if tool.Handler == nil {
+		if tool.Handler == nil && tool.HandlerCtx == nil {
 			t.Fatalf("%s has no handler", tool.Name)
 		}
 		handlers[tool.Name] = true
