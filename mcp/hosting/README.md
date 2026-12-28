@@ -122,7 +122,7 @@ hosting_machine_update      validated=true, confirm=<machine id>
 hosting_machine_inspect     records the baseline the first time, verifies it
 hosting_profile_upsert      backend machine_pool, pool_key=phones, product ssh-access
                             settings (optional): require_unlocked_handover,
-                            clear_system_apps, wipe_mode
+                            clear_system_apps, wipe_mode, require_managed
 ```
 
 Phone pools need Mobile 0.12.0 or later.
@@ -177,6 +177,21 @@ Phone pools need Mobile 0.12.0 or later.
   refuses a phone whose baseline has a PIN, pattern or password
   (`lock: secure`), more than one user, or that Mobile recorded before
   0.12.0 (coverage below 2: run inspect with `capture_baseline: true`).
+- **Prepared phones**: with profile setting `require_managed: true` Hosting
+  sells only phones enrolled with Mobile's `prepare`; on any other phone
+  Mobile cannot remove a Google account or a PIN the renter added. If one
+  active profile of the pool sets it, it holds for every phone in the pool:
+  inspect, clean and release refuse to put an unprepared phone on sale (a
+  release still completes for the renter; the phone is cleaned, then
+  quarantined). Each
+  new rental checks again that the phone is prepared and its management
+  helper answers; if not, the phone is quarantined and the renter moves to
+  another free phone (`hosting.tenant.handover_failed`, reason
+  `phone_not_prepared`). Resume does not check: the phone then holds the
+  renter's own accounts. Prepare first, then inspect with
+  `capture_baseline: true`: prepare deletes the old baseline. Inspect also
+  **cleans** a prepared phone (app data and newer files), because Mobile
+  verifies one only in the session that cleaned it.
 - **Wipe mode**: `deep_clean` (the default and only mode). Mobile has no
   throwaway-user sessions, so `wipe_mode: ephemeral_user` is refused.
 - **Health**: every minute Hosting reads `mobile_devices`. A phone Mobile does
@@ -398,6 +413,18 @@ reinstall, swap phone, release, run log), machines (pools, phone pools,
 execution switch, add, inspect, validate, maintenance, quarantine, clean,
 remove, reviewed retry, resolve a stuck tenant, confirm a wipe)
 and profiles (with availability).
+
+## Upgrading to 2.10.0
+
+- New phone profile setting `require_managed`, off by default. Turn it on
+  before adding phones. For phones already on sale, run inspect again: until
+  then an unprepared one is only refused when somebody rents it.
+- Inspect passes on phones enrolled with Mobile's `prepare`. In 2.9.0 it
+  always failed on them (`app_data_unverified`).
+
+The system apps given to `prepare` are cleared by every clean of that phone,
+so `clear_system_apps` can stay empty. If you set both, every app must be in
+Mobile's `clean_system_apps`, or cleans fail. No migration.
 
 ## Upgrading to 2.9.0
 

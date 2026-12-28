@@ -212,12 +212,14 @@ func rebootFailure(err error) error {
 	return fmt.Errorf("reboot: %w", err)
 }
 
+// deviceInspectSteps: Mobile only verifies a prepared phone in the session that
+// cleaned it, so inspect cleans those first; other phones are only compared.
 func deviceInspectSteps(captureBaseline bool) []string {
 	baseline := "device_baseline"
 	if captureBaseline {
 		baseline = "device_baseline_capture"
 	}
-	return []string{"device_check", "device_stop", "device_open", baseline, "device_verify_clean", "device_close"}
+	return []string{"device_check", "device_stop", "device_open", baseline, "device_clean_managed", "device_verify_clean", "device_close"}
 }
 
 func planDeviceSteps(kind string) ([]string, error) {
@@ -331,15 +333,26 @@ func (a *App) runDeviceStep(ctx *sdk.AppCtx, env *stepEnv, step string) error {
 		if err := mobileCall(ctx, pid, "mobile_device", map[string]any{"action": "baseline_get", "session_id": m.DeviceSession}, &got); err != nil {
 			return fmt.Errorf("baseline: %w", err)
 		}
-		return got.Baseline.saleProblem(captured)
+		if err := got.Baseline.saleProblem(captured); err != nil {
+			return err
+		}
+		return a.managedProblem(ctx, env, got.Baseline)
 	case "device_handover":
 		return a.deviceHandover(ctx, env)
-	case "device_clean":
+	case "device_clean", "device_clean_managed":
 		var got struct {
 			Baseline phoneBaseline `json:"baseline"`
 		}
 		if err := mobileCall(ctx, pid, "mobile_device", map[string]any{"action": "baseline_get", "session_id": m.DeviceSession}, &got); err != nil {
 			return fmt.Errorf("baseline: %w", err)
+		}
+		if step == "device_clean_managed" {
+			if !got.Baseline.Managed {
+				return skipped("not a prepared phone: compared with its baseline only")
+			}
+			if m.TenantID != "" {
+				return fmt.Errorf("inspect would erase tenant %s's data on this phone; release or resolve the tenant first", m.TenantID)
+			}
 		}
 		systemApps, err := poolSystemApps(ctx.AppDB(), m.PoolKey, env.profile)
 		if err != nil {
@@ -415,7 +428,24 @@ func (a *App) runDeviceStep(ctx *sdk.AppCtx, env *stepEnv, step string) error {
 		if !out.Clean {
 			return dirtyPhone(string(out.Differences), fmt.Errorf("phone differs from its baseline: %s", tail(string(out.Differences), 400)))
 		}
-		return nil
+		// Every run that puts a phone on sale ends here. Checked last, so a
+		// returned phone is cleaned before it is refused.
+		if on, err := poolRequiresManaged(ctx.AppDB(), m.PoolKey, env.profile); err != nil || !on {
+			return err
+		}
+		var got struct {
+			Baseline phoneBaseline `json:"baseline"`
+		}
+		if err := mobileCall(ctx, pid, "mobile_device", map[string]any{"action": "baseline_get", "session_id": m.DeviceSession}, &got); err != nil {
+			return fmt.Errorf("baseline: %w", err)
+		}
+		err := a.managedProblem(ctx, env, got.Baseline)
+		if err != nil && env.op.Kind == OpRelease {
+			// The phone is clean and the renter is done: let the release
+			// finish. finishOperation keeps the phone off sale.
+			return skipped(err.Error())
+		}
+		return err
 	}
 	return fmt.Errorf("unknown step %q", step)
 }
@@ -432,6 +462,36 @@ type phoneBaseline struct {
 	Coverage int      `json:"coverage"`
 	Lock     string   `json:"lock"`
 	Users    int      `json:"users"`
+	// Managed: captured on a phone enrolled with Mobile's prepare. Prepare and
+	// release both delete the baseline, so it cannot outlive the enrolment.
+	Managed bool `json:"managed"`
+}
+
+const notPrepared = "the phone is not prepared (require_managed): run Mobile's prepare on it, then run inspect with capture_baseline=true"
+
+// refusedAfterRelease is why a phone that was cleaned must not be sold again.
+func refusedAfterRelease(op *Operation) string {
+	for i := len(op.Log) - 1; i >= 0; i-- {
+		if op.Log[i].Step == "device_verify_clean" {
+			if op.Log[i].Result == "skipped" {
+				return op.Log[i].Detail
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// managedProblem refuses an unprepared phone when the pool needs prepared ones.
+func (a *App) managedProblem(ctx *sdk.AppCtx, env *stepEnv, b phoneBaseline) error {
+	on, err := poolRequiresManaged(ctx.AppDB(), env.machine.PoolKey, env.profile)
+	if err != nil {
+		return err
+	}
+	if on && !b.Managed {
+		return &errFinal{errors.New(notPrepared)}
+	}
+	return nil
 }
 
 // saleProblem is why inspect must not put the phone on sale, or nil.
@@ -459,7 +519,10 @@ func (e *handoverError) Error() string { return e.reason + ": " + e.detail }
 // deviceHandover wakes the phone in the tenant's session and refuses it
 // while a lock screen with a secret stands in the way.
 func (a *App) deviceHandover(ctx *sdk.AppCtx, env *stepEnv) error {
-	if !env.profile.phone().requireUnlocked() {
+	settings := env.profile.phone()
+	// Only a new rental: on resume the phone holds the renter's own accounts.
+	checkManaged := settings.RequireManaged && env.op.Kind == OpProvision
+	if !settings.requireUnlocked() && !checkManaged {
 		return nil
 	}
 	m, pid := env.machine, env.projectID
@@ -481,8 +544,18 @@ func (a *App) deviceHandover(ctx *sdk.AppCtx, env *stepEnv) error {
 		Locked   *bool  `json:"locked"`
 	}
 	var fail *handoverError
-	err := mobileCall(ctx, pid, "mobile_device", map[string]any{"action": "wake", "session_id": m.DeviceSession}, &out)
-	if err != nil {
+	var err error
+	if checkManaged {
+		if fail, err = phoneManagedNow(ctx, pid, m.DeviceSession); err != nil {
+			return err
+		}
+	}
+	if fail == nil && settings.requireUnlocked() {
+		err = mobileCall(ctx, pid, "mobile_device", map[string]any{"action": "wake", "session_id": m.DeviceSession}, &out)
+	}
+	if fail != nil || !settings.requireUnlocked() {
+		// Refused already, or no lock check wanted.
+	} else if err != nil {
 		s := strings.ToLower(err.Error())
 		switch {
 		case strings.Contains(s, "device_locked") || strings.Contains(s, "locked with a pin") || strings.Contains(s, "lock screen did not go away"):
@@ -505,6 +578,34 @@ func (a *App) deviceHandover(ctx *sdk.AppCtx, env *stepEnv) error {
 		}
 	}
 	return fail
+}
+
+// phoneManagedNow checks before a rental that the phone is prepared: its saved
+// baseline says so, and verify_clean finds the management helper working. Only
+// verify's refusal counts here: in a new session it always reports that app
+// data was not cleared in it.
+func phoneManagedNow(ctx *sdk.AppCtx, projectID, session string) (*handoverError, error) {
+	var got struct {
+		Baseline phoneBaseline `json:"baseline"`
+	}
+	err := mobileCall(ctx, projectID, "mobile_device", map[string]any{"action": "baseline_get", "session_id": session}, &got)
+	if err == nil && !got.Baseline.Managed {
+		return &handoverError{"phone_not_prepared", notPrepared}, nil
+	}
+	if err == nil {
+		var out map[string]any
+		err = mobileCall(ctx, projectID, "mobile_device", map[string]any{"action": "verify_clean", "session_id": session}, &out)
+	}
+	if err == nil {
+		return nil, nil
+	}
+	s := strings.ToLower(err.Error())
+	for _, part := range []string{"no baseline", "managed", "management", "default browser"} {
+		if strings.Contains(s, part) {
+			return &handoverError{"phone_not_prepared", err.Error()}, nil
+		}
+	}
+	return nil, pending("Mobile could not check the phone: " + err.Error())
 }
 
 // handoverFailed runs after failOperation for a failed handover: it moves the
@@ -543,24 +644,49 @@ func (a *App) handoverFailed(ctx *sdk.AppCtx, op *Operation, he *handoverError) 
 	ctx.Emit("hosting.tenant.handover_failed", payload)
 }
 
-// poolSystemApps are the system apps a clean on this pool clears: every
-// active profile's clear_system_apps, plus the tenant's own profile.
-func poolSystemApps(db *sql.DB, poolKey string, profile *Profile) ([]string, error) {
+// poolRequiresManaged: a phone goes back to the pool, not to one profile, so
+// any active profile that needs prepared phones decides for all of them.
+func poolRequiresManaged(db *sql.DB, poolKey string, profile *Profile) (bool, error) {
+	if profile != nil && profile.PoolKey == poolKey && profile.phone().RequireManaged {
+		return true, nil
+	}
+	list, err := poolPhoneSettings(db, poolKey)
+	for _, s := range list {
+		if s.RequireManaged {
+			return true, err
+		}
+	}
+	return false, err
+}
+
+// poolPhoneSettings are the phone settings of the pool's active profiles.
+func poolPhoneSettings(db *sql.DB, poolKey string) ([]PhoneSettings, error) {
 	rows, err := db.Query(`SELECT settings_json FROM hosting_profiles WHERE pool_key=? AND status='active' ORDER BY key`, poolKey)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []string
+	var out []PhoneSettings
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {
 			return nil, err
 		}
-		out = unionStrings(out, (&Profile{Settings: json.RawMessage(raw)}).phone().ClearSystemApps)
+		out = append(out, (&Profile{Settings: json.RawMessage(raw)}).phone())
 	}
-	if err := rows.Err(); err != nil {
+	return out, rows.Err()
+}
+
+// poolSystemApps are the system apps a clean on this pool clears: every
+// active profile's clear_system_apps, plus the tenant's own profile.
+func poolSystemApps(db *sql.DB, poolKey string, profile *Profile) ([]string, error) {
+	list, err := poolPhoneSettings(db, poolKey)
+	if err != nil {
 		return nil, err
+	}
+	var out []string
+	for _, s := range list {
+		out = unionStrings(out, s.ClearSystemApps)
 	}
 	if profile != nil && profile.PoolKey == poolKey {
 		out = unionStrings(out, profile.phone().ClearSystemApps)
@@ -590,7 +716,7 @@ func validatePhoneSettings(p *Profile, pool *Pool) error {
 	var raw map[string]json.RawMessage
 	_ = json.Unmarshal(p.Settings, &raw)
 	has := false
-	for _, k := range []string{"require_unlocked_handover", "wipe_mode", "clear_system_apps"} {
+	for _, k := range []string{"require_unlocked_handover", "wipe_mode", "clear_system_apps", "require_managed"} {
 		if _, ok := raw[k]; ok {
 			has = true
 		}
@@ -599,7 +725,7 @@ func validatePhoneSettings(p *Profile, pool *Pool) error {
 		return nil
 	}
 	if pool == nil || pool.ManagedBy != managedByMobile {
-		return errors.New("require_unlocked_handover, wipe_mode and clear_system_apps are settings for phone pools (managed_by mobile)")
+		return errors.New("require_unlocked_handover, wipe_mode, clear_system_apps and require_managed are settings for phone pools (managed_by mobile)")
 	}
 	var s PhoneSettings
 	if err := json.Unmarshal(p.Settings, &s); err != nil {
